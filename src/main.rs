@@ -2861,7 +2861,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                 // Write a kernel command line at 0x80000 (below boot_params): force a
                 // fixed decompression address (nokaslr) and serial console so we see
                 // the boot log. cmd_line_ptr = 0x80000; cmdline_size = len.
-                let cmd = b"earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 keep_bootcon nokaslr nopti clocksource=tsc tsc=reliable idle=poll lpj=5750000 tsc_early_khz=2900000 nmi_watchdog=0 nohz=off ignore_loglevel nosmp nr_cpus=1 maxcpus=1 root=/dev/vda rw init=/init";
+                let cmd = b"earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 keep_bootcon nokaslr nopti clocksource=tsc tsc=reliable idle=poll lpj=5750000 tsc_early_khz=2900000 nmi_watchdog=0 nohz=off ignore_loglevel nr_cpus=1 maxcpus=1 root=/dev/vda rw init=/init";
                 let cptr = unsafe { base.add(0x80000) };
                 unsafe {
                     core::ptr::copy_nonoverlapping(cmd.as_ptr(), cptr, cmd.len());
@@ -2898,11 +2898,14 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                     let istart = &_binary_testprog_initramfs_cpio_start as *const u8;
                     let iend = &_binary_testprog_initramfs_cpio_end as *const u8;
                     let ilen = (iend as usize).wrapping_sub(istart as usize);
-                    let initrd_gpa = 0x6000000usize; // above the decompressed kernel (init_size=0x44c3000 ends ~0x54c3000) so unpacking does not corrupt it
-                    core::ptr::copy_nonoverlapping(istart, base.add(initrd_gpa), ilen);
-                    *bp.add(0x210) = 0xFF;
-                    core::ptr::write_unaligned(bp.add(0x218) as *mut u32, initrd_gpa as u32);
-                    core::ptr::write_unaligned(bp.add(0x21c) as *mut u32, ilen as u32);
+                    let initrd_gpa = 0x6000000usize;
+                    const STAGE_INITRAMFS: bool = false; // boot ext4 /dev/vda directly as root
+                    if STAGE_INITRAMFS {
+                        core::ptr::copy_nonoverlapping(istart, base.add(initrd_gpa), ilen);
+                        *bp.add(0x210) = 0xFF;
+                        core::ptr::write_unaligned(bp.add(0x218) as *mut u32, initrd_gpa as u32);
+                        core::ptr::write_unaligned(bp.add(0x21c) as *mut u32, ilen as u32);
+                    } else { let _=(istart,ilen); *bp.add(0x210)=0x00; }
                     core::ptr::write_unaligned(bp.add(0x22c) as *mut u32, 0xfeff000u32);
                     let ver = core::ptr::read_unaligned(bp.add(0x206) as *const u16);
                     if ver < 0x0200 { core::ptr::write_unaligned(bp.add(0x206) as *mut u16, 0x020f); }
