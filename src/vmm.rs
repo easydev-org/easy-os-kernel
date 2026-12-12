@@ -436,11 +436,18 @@ pub fn create() -> Option<u64> {
                 // TSC (read), APIC_BASE (read), TSC_AUX, TSC_DEADLINE (write).
                 for m in [
                     0xc000_0080u32, 0xc000_0081, 0xc000_0082, 0xc000_0083, 0xc000_0084,
-                    0xc000_0100, 0xc000_0101, 0xc000_0102, 0xc000_0103,
+                    0xc000_0102, 0xc000_0103,
                     0x0000_0010, 0x0000_001b, 0x0000_06e0,
                 ] {
                     trap_msr(id, m, true);
                 }
+                // FS_BASE (0xc0000100) and GS_BASE (0xc0000101) are deliberately NOT trapped: they have
+                // VMCS guest fields (0x680e/0x6810) that L0 KVM maintains correctly for the L2 guest. When
+                // we trapped the GS_BASE *read*, entry_SYSCALL_64/paranoid_entry's `rdmsr MSR_GS_BASE` (to
+                // decide user-vs-kernel GS for swapgs) VM-exited and our emulated value came from a nested
+                // VMCS field that is not reliably re-saved on exit, so the paranoid check took the wrong
+                // branch (wrong swapgs) and the handler faulted in a loop at exactly 0x...14b5. Passing
+                // these through lets L0 supply the correct value natively, so syscalls can complete.
                 return Some(id);
             }
         }
