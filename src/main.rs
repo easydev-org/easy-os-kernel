@@ -2750,7 +2750,13 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                 //   @0x20 = virtio-mmio blk MMIO base GPA, @0x28 = capacity (512B sectors).
                 // (0x1000/0x1008/0x1010 hold entry/PVH/start_info; 0x20 is free.)
                 unsafe {
-                    core::ptr::write_unaligned(base.add(0x1020) as *mut u64, 0xF0000000); // virtio-mmio @256MB (just past 256MB EPT RAM -> traps)
+                    {
+                        // QEMU microvm places virtio-mmio at 0xFEB00000; NetBSD's `virtio at pv?`
+                        // scans that base (Linux instead uses the ACPI DSDT LNRO0005 node). Stage it
+                        // there for the PVH/BSD path; Linux keeps 0xF0000000.
+                        let vb = if PVH_GUEST { 0xFEB0_0000u64 } else { 0xF000_0000u64 };
+                        core::ptr::write_unaligned(base.add(0x1020) as *mut u64, vb);
+                    }
                     core::ptr::write_unaligned(base.add(0x1028) as *mut u64, (disk_len / 512) as u64);
                 }
                 // bzImage protected-mode payload lives at file offset (setup_sects+1)*512;
@@ -3031,7 +3037,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                         let mut res = [0u8; 40]; let mut rl = 0usize;
                         // Memory32Fixed (0x86): tag, len u16=9, info=0x01 RW, base u32, len u32.
                         res[rl]=0x86; rl+=1; res[rl]=9; res[rl+1]=0; rl+=2; res[rl]=0x01; rl+=1;
-                        let base32 = 0xF000_0000u32; let len32 = 0x1000u32;
+                        let base32 = if PVH_GUEST { 0xFEB0_0000u32 } else { 0xF000_0000u32 }; let len32 = 0x1000u32;
                         for k in 0..4 { res[rl]=((base32>>(k*8))&0xff) as u8; rl+=1; }
                         for k in 0..4 { res[rl]=((len32>>(k*8))&0xff) as u8; rl+=1; }
                         // ExtendedInterrupt (0x89): tag, len u16=6, flags=0x01, count=1, irq u32=24.
@@ -3180,8 +3186,12 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                         // Floating pointer (16 bytes) at 0xF0000:
                         //   signature(4)@0="_MP_", physptr(u32)@4=0xF1000, length(1)@8=1,
                         //   spec(1)@9=4, checksum(1)@10, feature bytes @11..16 = 0.
-                        wb(0, b"_MP_");
-                        wu32(4, 0xF1000);
+                        // The floating pointer (16 bytes @0xF0000) goes into `fp`, NOT `mpc`
+                        // (wb/wu32 write into `mpc` = the config table @0xF1000). Writing it to the wrong
+                        // pointer left 0xF0000 zero, so a guest scanning for "_MP_" (NetBSD) found no MP
+                        // table and never attached an IOAPIC.
+                        core::ptr::copy_nonoverlapping(b"_MP_".as_ptr(), fp.add(0), 4);
+                        core::ptr::write_unaligned(fp.add(4) as *mut u32, 0xF1000u32);
                         *fp.add(8) = 1;   // length (in 16-byte units)
                         *fp.add(9) = 4;   // MP spec version
                         *fp.add(10) = 0;  // checksum placeholder
@@ -3320,7 +3330,11 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                             // Guest-specific cmdline. NetBSD uses `console=com` (NOT com0) and
                             // `root=ld0a`; FreeBSD uses `console=comconsole` + UFS root hint.
                             let cmd: &[u8] = if PVH_USE_NETBSD {
-                                b"console=com root=ld0a"
+                                // QEMU microvm appends "virtio_mmio.device=512@0xfeb00000:irq" to the kernel
+                                // cmdline; NetBSD's pv0 virtio scan reads that to find the transports (it
+                                // trusts neither ACPI nor an FDT here). Our hvm_start_info cmdline carries the
+                                // same, at base 0xFEB00000 and IRQ 5 (microvm virtio_irq_base). root=ld0a.
+                                b"console=com root=ld0a virtio_mmio.device=512@0xfeb00000:5"
                             } else {
                                 b"console=comconsole boot_verbose=1 machdep.tsc_freq=2900000000 vfs.root.mountfrom=ufs:/dev/vtbd0 hint.uart.0.at=isa hint.uart.0.port=0x3f8 hint.uart.0.irq=4 hint.uart.0.flags=0x10"
                             };
@@ -3330,7 +3344,18 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                             // rsdp_paddr: point at the ACPI RSDP (0xE0000) so FreeBSD finds the
                             // MADT and registers the LAPIC event timer. Without it FreeBSD panics
                             // "No usable event timer found!". The tables are still built for PVH.
-                            core::ptr::write_unaligned(si_p.add(32) as *mut u64, 0xE0000); // rsdp_paddr
+                            // rsdp_paddr: FreeBSD needs ACPI (MADT) for its LAPIC event timer (0xE0000).
+                            // NetBSD MICROVM must NOT see ACPI: with an RSDP it enumerates via ACPI and
+                            // never scans pv0 for virtio-mmio (no disk). rsdp=0 + fail its ROM scan (below)
+                            // makes it use the MP table + pv0 virtio discovery, like -machine microvm,acpi=off.
+                            let rsdp: u64 = if PVH_USE_NETBSD { 0 } else { 0xE0000 };
+                            core::ptr::write_unaligned(si_p.add(32) as *mut u64, rsdp); // rsdp_paddr
+                            // NetBSD scans the EBDA/BIOS ROM for "RSD PTR " regardless of rsdp_paddr; zero
+                            // the signature so that scan fails and it falls back to the MP table.
+                            if PVH_USE_NETBSD { core::ptr::write_bytes(base.add(0xE0000), 0, 16); }
+                            // NetBSD mode flag @0x1030: keep the IOAPIC TRAPPED so the VMM captures the
+                            // GSI-5 vector NetBSD wires the virtio IRQ to. FreeBSD (0) EPT-maps the IOAPIC.
+                            core::ptr::write_unaligned(base.add(0x1030) as *mut u64, if PVH_USE_NETBSD { 1 } else { 0 });
                             core::ptr::write_unaligned(si_p.add(40) as *mut u64, 0x20200); // memmap_paddr
                             core::ptr::write_unaligned(si_p.add(48) as *mut u32, 3);       // memmap_entries
                             // Tell VMM: entry@0x1000, 32-bit PVH mode@0x1008=1, start_info@0x1010.
