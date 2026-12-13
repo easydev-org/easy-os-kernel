@@ -180,6 +180,7 @@ pub struct Vcpu {
     // entry and save it back on exit; this makes the guest's `swapgs` correct.
     pub guest_gs_base: u64,
     pub guest_kernel_gs: u64,
+    pub guest_kernel_gs_seen: bool,
     pub guest_fs_base: u64,
     // Virtualized syscall MSRs (STAR/LSTAR/CSTAR/FMASK). easyos uses its own for
     // its syscall fastpath, so we save easyos's, load the guest's before entry,
@@ -193,7 +194,7 @@ pub struct Vcpu {
 
 const MAX_VCPU: usize = 16;
 static mut VCPUS: [Vcpu; MAX_VCPU] = [const {
-    Vcpu { last_exit_reason: 0, last_exit_qual: 0, launched: 0, marker: 0, guest_rax: 0, vmcs_pa: 0, host_cr3: 0, vmcs_rev: 0, _pad: 0, io_bitmap_pa: 0, msr_bitmap_pa: 0, host_stack_pa: 0, live: 0, guest_esi: 0, guest_rbx: 0, guest_rcx: 0, guest_rdx: 0, guest_rsi: 0, guest_rdi: 0, guest_rbp: 0, guest_r8: 0, guest_r9: 0, guest_r10: 0, guest_r11: 0, guest_r12: 0, guest_r13: 0, guest_r14: 0, guest_r15: 0, guest_gs_base: 0, guest_kernel_gs: 0, guest_fs_base: 0, guest_star: 0, guest_lstar: 0, guest_cstar: 0, guest_fmask: 0 }
+    Vcpu { last_exit_reason: 0, last_exit_qual: 0, launched: 0, marker: 0, guest_rax: 0, vmcs_pa: 0, host_cr3: 0, vmcs_rev: 0, _pad: 0, io_bitmap_pa: 0, msr_bitmap_pa: 0, host_stack_pa: 0, live: 0, guest_esi: 0, guest_rbx: 0, guest_rcx: 0, guest_rdx: 0, guest_rsi: 0, guest_rdi: 0, guest_rbp: 0, guest_r8: 0, guest_r9: 0, guest_r10: 0, guest_r11: 0, guest_r12: 0, guest_r13: 0, guest_r14: 0, guest_r15: 0, guest_gs_base: 0, guest_kernel_gs: 0, guest_kernel_gs_seen: false, guest_fs_base: 0, guest_star: 0, guest_lstar: 0, guest_cstar: 0, guest_fmask: 0 }
 }; MAX_VCPU];
 
 fn cpuid_vmx() -> bool {
@@ -427,7 +428,7 @@ pub fn create() -> Option<u64> {
                     host_cr3: crate::paging::read_cr3(),
                     vmcs_rev: rev, _pad: 0, io_bitmap_pa: io_pa, msr_bitmap_pa: msr_pa,
                     host_stack_pa, live: 1, guest_esi: 0, guest_rbx: 0, guest_rcx: 0, guest_rdx: 0, guest_rsi: 0, guest_rdi: 0, guest_rbp: 0, guest_r8: 0, guest_r9: 0, guest_r10: 0, guest_r11: 0, guest_r12: 0, guest_r13: 0, guest_r14: 0, guest_r15: 0,
-                    guest_gs_base: 0, guest_kernel_gs: 0, guest_fs_base: 0, guest_star: 0, guest_lstar: 0, guest_cstar: 0, guest_fmask: 0,
+                    guest_gs_base: 0, guest_kernel_gs: 0, guest_kernel_gs_seen: false, guest_fs_base: 0, guest_star: 0, guest_lstar: 0, guest_cstar: 0, guest_fmask: 0,
                 };
                 let id = i as u64;
                 // Trap only the MSRs the ring-3 VMM emulates; all others pass through natively so a
@@ -575,7 +576,7 @@ pub fn set_guest_msr_shadow(id: u64, which: u32, val: u64) {
     if let Some(v) = vcpu(id) {
         match which {
             0 => v.guest_gs_base = val,
-            1 => v.guest_kernel_gs = val,
+            1 => { v.guest_kernel_gs = val; v.guest_kernel_gs_seen = true; }
             2 => v.guest_fs_base = val,
             3 => v.guest_star = val,
             4 => v.guest_lstar = val,
@@ -664,9 +665,12 @@ pub fn run(id: u64) -> Option<u64> {
     // entry. Save easyos's value and restore it after exit. Without this the guest's #PF/#GP entry
     // `swapgs` produces a bad GS -> recursive fault in the handler -> double fault as init starts.
     let host_kgs = rdmsr(0xc0000102);
-    if v.guest_kernel_gs != 0 {
-        wrmsr(0xc0000102, v.guest_kernel_gs);
-    }
+    // Load the guest's KERNEL_GS_BASE unconditionally once the guest has ever programmed it (its
+    // legal value may be 0, e.g. a user %gs). The old `!= 0` guard skipped loading 0, leaving the
+    // physical KGS = easyos's stale value; the guest's next `swapgs` then swapped in the WRONG GS
+    // and the entry stub (native_load_gs_index at 0x...14b7) spun. `kgs_seen` gates only the very
+    // first entries before the guest's first WRMSR(KERNEL_GS_BASE).
+    if v.guest_kernel_gs_seen { wrmsr(0xc0000102, v.guest_kernel_gs); }
     // Only load the guest's values once it has actually programmed them; before
     // that (v.guest_*==0) keep easyos's host values so the guest's early boot
     // (which may still syscall/sysret through its own setup) isn't broken by STAR=0.
@@ -691,9 +695,7 @@ pub fn run(id: u64) -> Option<u64> {
     // The guest's physical KERNEL_GS_BASE may have been swapped by a guest `swapgs`. Preserve the
     // current physical KGS as the guest's shadow (so the next entry re-loads the right value), then
     // restore easyos's KERNEL_GS_BASE.
-    if v.guest_kernel_gs != 0 {
-        v.guest_kernel_gs = pkgs;
-    }
+    if v.guest_kernel_gs_seen { v.guest_kernel_gs = pkgs; }
     wrmsr(0xc0000102, host_kgs);
     // Restore easyos's syscall MSRs immediately after the guest exits.
     wrmsr(0xc0000081, host_star);
