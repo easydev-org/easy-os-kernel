@@ -3336,7 +3336,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                                 // same, at base 0xFEB00000 and IRQ 5 (microvm virtio_irq_base). root=ld0a.
                                 b"console=com root=ld0a virtio_mmio.device=512@0xfeb00000:5"
                             } else {
-                                b"console=comconsole boot_verbose=1 machdep.tsc_freq=2900000000 vfs.root.mountfrom=ufs:/dev/vtbd0 hint.uart.0.at=isa hint.uart.0.port=0x3f8 hint.uart.0.irq=4 hint.uart.0.flags=0x10"
+                                b"console=comconsole boot_verbose=1 machdep.tsc_freq=2900000000 vfs.root.mountfrom=ufs:/dev/vtbd0 hint.uart.0.at=isa hint.uart.0.port=0x3f8 hint.uart.0.irq=4 hint.uart.0.flags=0x10 virtio_mmio.device=512@0xfeb00000:5"
                             };
                             core::ptr::copy_nonoverlapping(cmd.as_ptr(), base.add(0x20400), cmd.len());
                             *base.add(0x20400+cmd.len()) = 0;
