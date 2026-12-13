@@ -3355,7 +3355,11 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                             if PVH_USE_NETBSD { core::ptr::write_bytes(base.add(0xE0000), 0, 16); }
                             // NetBSD mode flag @0x1030: keep the IOAPIC TRAPPED so the VMM captures the
                             // GSI-5 vector NetBSD wires the virtio IRQ to. FreeBSD (0) EPT-maps the IOAPIC.
-                            core::ptr::write_unaligned(base.add(0x1030) as *mut u64, if PVH_USE_NETBSD { 1 } else { 0 });
+                            // 0 => EPT-map the IOAPIC (FreeBSD-style). The trapped variant panics in NetBSD
+                            // ioapic attach: the minimal service_ioapic model returns 0 for the ID register,
+                            // so bus_space_map yields a bogus handle and NetBSD writes through NULL. The
+                            // EPT-mapped variant lets NetBSD attach ioapic0 and reach "waiting for devices".
+                            core::ptr::write_unaligned(base.add(0x1030) as *mut u64, 0u64);
                             core::ptr::write_unaligned(si_p.add(40) as *mut u64, 0x20200); // memmap_paddr
                             core::ptr::write_unaligned(si_p.add(48) as *mut u32, 3);       // memmap_entries
                             // Tell VMM: entry@0x1000, 32-bit PVH mode@0x1008=1, start_info@0x1010.
