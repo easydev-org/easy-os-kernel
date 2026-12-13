@@ -2867,7 +2867,17 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                 // Write a kernel command line at 0x80000 (below boot_params): force a
                 // fixed decompression address (nokaslr) and serial console so we see
                 // the boot log. cmd_line_ptr = 0x80000; cmdline_size = len.
-                let cmd = b"earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 keep_bootcon nokaslr nopti clocksource=tsc tsc=reliable idle=poll lpj=5750000 tsc_early_khz=2900000 nmi_watchdog=0 nohz=off ignore_loglevel nr_cpus=1 maxcpus=1 root=/dev/vda rw init=/init";
+                //
+                // tsc_early_khz MUST be the REAL host TSC frequency. The guest's CPUID
+                // leaf 0x16/0x15 reports the host nominal base (2900 MHz here), but the TSC
+                // actually ticks at the host's true rate (~2279 MHz on this Xeon 8336C).
+                // Trusting the CPUID hint (or omitting tsc_early_khz, which falls back to it)
+                // makes the kernel calibrate every udelay/BogoMIPS ~27% too fast, so early
+                // device probes (md/ata autorun) busy-wait far longer and userspace entry is
+                // delayed from ~8s to ~19s+. Forcing the measured value roughly halves boot.
+                // idle=poll keeps the single-vCPU guest from HLT-waiting on interrupts we
+                // cannot reliably deliver under nested VMX.
+                let cmd = b"earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 keep_bootcon nokaslr nopti clocksource=tsc tsc=reliable idle=poll tsc_early_khz=2279000 nmi_watchdog=0 nohz=off ignore_loglevel nr_cpus=1 maxcpus=1 root=/dev/vda rw init=/init";
                 let cptr = unsafe { base.add(0x80000) };
                 unsafe {
                     core::ptr::copy_nonoverlapping(cmd.as_ptr(), cptr, cmd.len());
