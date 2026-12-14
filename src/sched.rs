@@ -1216,13 +1216,11 @@ fn ep(idx: u64) -> &'static mut Endpoint {
 /// mapped to its allocated EPS slot. Calls from the kernel/test path (already
 /// small) pass through unchanged.
 pub fn resolve_ep(idx: u64) -> u64 {
-    if idx < MAX_EP as u64 {
-        idx
-    } else {
-        match crate::object::endpoint_slot(idx) {
-            Some(s) => s as u64,
-            None => idx, // unknown: leave as-is (will fail the cap check)
-        }
+    // seL4 model: an endpoint argument is ALWAYS an Endpoint-object id, resolved
+    // to its EPS rendezvous slot. There are no legacy numeric endpoint ids.
+    match crate::object::endpoint_slot(idx) {
+        Some(s) => s as u64,
+        None => u64::MAX, // unknown endpoint -> never matches a valid slot (cap check fails)
     }
 }
 
@@ -1300,10 +1298,15 @@ fn deliver(from: usize, rid: usize, msg: &Msg) {
     rt.msg.len = take;
     rt.result = if take > 0 { rt.msg.words[0] } else { 0 };
     rt.last_badge = msg.badge;
-    // Install the one-shot reply binding (or clear it for a plain send). A
-    // subsequent SYS_REPLY can only target this binding.
-    rt.pending_reply_to = msg.reply_to;
-    rt.pending_reply_ep = msg.reply_ep;
+    // Install the one-shot reply binding ONLY for an incoming Call (reply_to >= 0).
+    // A plain send (reply_to < 0: e.g. a server's nested IPC to a driver) must NOT
+    // clear the pending Call reply: the server may be mid-Call doing nested
+    // send/recv yet still owes the original caller a reply. (seL4 keeps the reply
+    // capability in the thread context across such nesting.)
+    if msg.reply_to >= 0 {
+        rt.pending_reply_to = msg.reply_to;
+        rt.pending_reply_ep = msg.reply_ep;
+    }
     if msg.xfer.n > 0 {
         install_xfer(rid, &msg.xfer, from);
     }

@@ -3760,8 +3760,15 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                                         }
                                     }
                                 }
-                                for &ep in &[50u64, 51u64, 60u64, 61u64, 95u64] {
-                                    let _ = sched::give_cap(t, ObjKind::Endpoint(ep), Rights::SEND | Rights::RECV | Rights::GRANT, 0);
+                                // seL4 model: NO endpoint numbers. Mint real Endpoint
+                                // OBJECTS and grant bootinit caps to them, in a fixed
+                                // order (nth). bootinit discovers them via
+                                // find_endpoint_nth(k) and forwards caps by objid.
+                                //   nth0=blk_req nth1=blk_rep nth2=fs_req nth3=fs_rep nth4=init_ctl
+                                for _ in 0..5 {
+                                    if let Some(id) = object::create(object::ObjType::Endpoint) {
+                                        let _ = sched::give_cap(t, ObjKind::Endpoint(id), Rights::SEND | Rights::RECV | Rights::GRANT, 0);
+                                    }
                                 }
                                 serial::write_str("[mk]   granted root task service endpoint caps\n");
                                 padding_selftest_marker();
