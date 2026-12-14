@@ -2373,6 +2373,70 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         "disk-backed fs server served real files from disk (client unchanged)",
     );
 
+    // M1-VFS: load a SERVICE from the filesystem BY PATH. The kernel starts the
+    // ring-3 blk driver + easyfs server over the disk, then hands init a manifest
+    // whose service is a *path* ("/bin/hello") instead of inline ELF bytes. init
+    // asks easyfs (PATH_OPEN+READ_CHUNK) for the image, reassembles it in the
+    // shared page, and spawns it. Proves "service = a file" (M1 milestone).
+    serial::write_str("[mk] M1-VFS: load a service by path from the filesystem\n");
+    {
+        let init = unsafe {
+            let s = &_binary_build_init_rs_elf_start as *const u8;
+            let e = &_binary_build_init_rs_elf_end as *const u8;
+            core::slice::from_raw_parts(s, e as usize - s as usize)
+        };
+        let dpage = spawn_blkdriver().expect("blk driver for M1-VFS");
+        let fs_img = unsafe {
+            let s = &_binary_build_easyfs_rs_elf_start as *const u8;
+            let e = &_binary_build_easyfs_rs_elf_end as *const u8;
+            core::slice::from_raw_parts(s, e as usize - s as usize)
+        };
+        let fs_tid = sched::spawn(fs_img).expect("spawn easyfs (M1-VFS)");
+        sched::give_cap(fs_tid, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(50), Rights::RECV, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(51), Rights::SEND, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(60), Rights::SEND, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(61), Rights::RECV, 0);
+
+        let it = sched::spawn(init).expect("spawn init (M1-VFS)");
+
+        // PATH manifest: one service "/bin/hello", need NONE, elf_len = PATH_MARKER.
+        const MAGIC: u64 = 0x4541_5359_4d46_5354;
+        let path = b"/bin/hello";
+        let npad = (path.len() + 7) & !7usize;
+        let total = 24 + 8 + npad + 8 + 8 + 8;
+        let pages = ((total + 4095) / 4096).max(16);
+        let rgn = object::create_region(pages).expect("M1-VFS manifest region");
+        let (frame, _) = object::region_info(rgn).expect("M1-VFS manifest info");
+        unsafe {
+            let p = frame as *mut u8;
+            core::ptr::write_bytes(p, 0, pages * 4096);
+            core::ptr::write_unaligned(p as *mut u64, MAGIC);
+            core::ptr::write_unaligned(p.add(8) as *mut u64, 1u64);
+            core::ptr::write_unaligned(p.add(16) as *mut u64, 1u64);
+            let mut off = 24usize;
+            core::ptr::write_unaligned(p.add(off) as *mut u64, path.len() as u64);
+            off += 8;
+            core::ptr::copy_nonoverlapping(path.as_ptr(), p.add(off), path.len());
+            off += npad;
+            core::ptr::write_unaligned(p.add(off) as *mut u64, 0u64); // need = NONE
+            off += 8;
+            core::ptr::write_unaligned(p.add(off) as *mut u64, 0u64); // flags = task
+            off += 8;
+            core::ptr::write_unaligned(p.add(off) as *mut u64, u64::MAX); // PATH_MARKER
+        }
+        sched::give_cap(it, ObjKind::SharedRegion(rgn), Rights::READ | Rights::WRITE, 0);
+        sched::give_cap(it, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
+        sched::give_cap(it, ObjKind::Endpoint(50), Rights::SEND, 0);
+        sched::give_cap(it, ObjKind::Endpoint(51), Rights::RECV, 0);
+        serial::write_str("[mk]   M1-VFS session (init loads /bin/hello from disk):\n");
+        sched::run();
+    }
+    pass(
+        idt::M1VFS_OK.load(core::sync::atomic::Ordering::SeqCst),
+        "init loaded a service BY PATH from the filesystem and ran it (M1 VFS)",
+    );
+
     // M21: multiple, coexisting filesystem servers, selected purely by capability
     // set. One client mounts BOTH a disk easyfs server and an in-memory memfs
     // server (different endpoint caps + different data pages) at the same time.

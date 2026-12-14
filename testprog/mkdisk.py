@@ -23,6 +23,10 @@ FILES = [
     # 4th file: multi-sector (>2 KiB) so multi-sector reads can be tested.
     ("big.txt", b"multi-sector file line one\n" + b"padding-" * 400),
 ]
+import os
+_H = os.environ.get("EASY_HELLO_ELF")
+if _H and os.path.exists(_H):
+    FILES.append(("/bin/hello", open(_H, "rb").read()))
 
 def main(path):
     img = bytearray(SECTOR)  # sector 0 superblock placeholder

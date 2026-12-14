@@ -90,6 +90,8 @@ pub static PAGE_FAULTS: AtomicU64 = AtomicU64::new(0);
 pub static GPAULTS: AtomicU64 = AtomicU64::new(0);
 /// Userspace init test: set when a ring-3 init supervised its manifest services.
 pub static INIT_RS_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// M1 VFS load-by-path: set when init loaded a service FROM disk by path.
+pub static M1VFS_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// One-shot reply-capability test: set when the server replied only via the
 /// kernel-installed binding (first ok, second denied).
 pub static REPLY_CAP_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -459,7 +461,7 @@ fn syscall(f: &mut TrapFrame) {
             // trace, which floods the serial. Keeps guest output readable while letting the
             // VMM report VM-entry/PVH/boot progress.
             const LOG_SPAM: bool = false;
-            let show = matches!((f.rdi >> 8) & 0xff, 0xDE | 0xC7 | 0xC8 | 0xDC | 0xDB | 0xDA | 0xE0 | 0xD0 | 0xE1 | 0xFA | 0xBE | 0xCC);
+            let show = matches!((f.rdi >> 8) & 0xff, 0xDE | 0xC7 | 0xC8 | 0xDC | 0xDB | 0xDA | 0xE0 | 0xD0 | 0xE1 | 0xFA | 0xBE | 0xCC | 0xEF);
             if LOG_SPAM || show {
                 serial::write_str("[mk]   syscall#1 log from task ");
                 serial::write_u32(tid as u32);
@@ -632,6 +634,9 @@ fn syscall(f: &mut TrapFrame) {
             }
             if (f.rdi & 0xffff) == 0xEF03 {
                 INIT_RS_OK.store(true, Ordering::SeqCst);
+            }
+            if (f.rdi & 0xffff) == 0xEF10 {
+                M1VFS_OK.store(true, Ordering::SeqCst);
             }
             if f.rdi == 0xF102 {
                 REPLY_CAP_OK.store(true, Ordering::SeqCst);
