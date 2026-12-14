@@ -6,7 +6,7 @@ extern crate alloc;
 use core::panic::PanicInfo;
 
 mod arch_asm;
-mod easyfs_ro;
+mod cpio_ro;
 mod boot;
 mod acpi;
 mod cap;
@@ -558,7 +558,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         let shared_page = object::create(object::ObjType::SharedPage).expect("fs page for M3");
         let startup_page = object::create(object::ObjType::SharedPage).expect("startup page for M3");
 
-        let fs_img = unsafe { core::slice::from_raw_parts(_binary_build_easyfs_rs_elf_start as *const u8, _binary_build_easyfs_rs_elf_end as usize - _binary_build_easyfs_rs_elf_start as usize) };
+        let fs_img = unsafe { core::slice::from_raw_parts(_binary_build_sqfs_rs_elf_start as *const u8, _binary_build_sqfs_rs_elf_end as usize - _binary_build_sqfs_rs_elf_start as usize) };
         let fs_tid = sched::spawn(fs_img).expect("spawn easyfs (M3)");
         sched::give_cap(fs_tid, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
         sched::give_cap(fs_tid, ObjKind::Endpoint(50), Rights::RECV, 0);
@@ -2418,8 +2418,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     serial::write_str("[mk] M19: disk-backed filesystem server (swappable)\n");
     {
         let fs_img = unsafe {
-            let s = &_binary_build_easyfs_rs_elf_start as *const u8;
-            let e = &_binary_build_easyfs_rs_elf_end as *const u8;
+            let s = &_binary_build_sqfs_rs_elf_start as *const u8;
+            let e = &_binary_build_sqfs_rs_elf_end as *const u8;
             core::slice::from_raw_parts(s, e as usize - s as usize)
         };
         let fc_img = unsafe {
@@ -2466,8 +2466,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         };
         let dpage = spawn_blkdriver().expect("blk driver for M1-VFS");
         let fs_img = unsafe {
-            let s = &_binary_build_easyfs_rs_elf_start as *const u8;
-            let e = &_binary_build_easyfs_rs_elf_end as *const u8;
+            let s = &_binary_build_sqfs_rs_elf_start as *const u8;
+            let e = &_binary_build_sqfs_rs_elf_end as *const u8;
             core::slice::from_raw_parts(s, e as usize - s as usize)
         };
         let fs_tid = sched::spawn(fs_img).expect("spawn easyfs (M1-VFS)");
@@ -2523,8 +2523,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     {
         let dpage = spawn_blkdriver().expect("blk driver for M2-VFS");
         let fs_img = unsafe {
-            let s = &_binary_build_easyfs_rs_elf_start as *const u8;
-            let e = &_binary_build_easyfs_rs_elf_end as *const u8;
+            let s = &_binary_build_sqfs_rs_elf_start as *const u8;
+            let e = &_binary_build_sqfs_rs_elf_end as *const u8;
             core::slice::from_raw_parts(s, e as usize - s as usize)
         };
         let fs_tid = sched::spawn(fs_img).expect("spawn easyfs (M2-VFS)");
@@ -2558,8 +2558,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     serial::write_str("[mk] M21: multiple FS servers coexist (mount by capability)\n");
     {
         let dsk_img = unsafe {
-            let s = &_binary_build_easyfs_rs_elf_start as *const u8;
-            let e = &_binary_build_easyfs_rs_elf_end as *const u8;
+            let s = &_binary_build_sqfs_rs_elf_start as *const u8;
+            let e = &_binary_build_sqfs_rs_elf_end as *const u8;
             core::slice::from_raw_parts(s, e as usize - s as usize)
         };
         let mem_img = unsafe {
@@ -2619,8 +2619,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     serial::write_str("[mk] M23: transfer a complete fs handle (multi-cap message)\n");
     {
         let fs_img = unsafe {
-            let s = &_binary_build_easyfs_rs_elf_start as *const u8;
-            let e = &_binary_build_easyfs_rs_elf_end as *const u8;
+            let s = &_binary_build_sqfs_rs_elf_start as *const u8;
+            let e = &_binary_build_sqfs_rs_elf_end as *const u8;
             core::slice::from_raw_parts(s, e as usize - s as usize)
         };
         let ms_img = unsafe {
@@ -3715,14 +3715,17 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                 serial::write_str(" size=");
                 serial::write_u64(size as u64);
                 serial::write_str("\n");
-                // The module is an easyfs image (preferred — the SAME format as the
-                // rootfs, so there is one filesystem everywhere), or a raw ELF for
-                // the minimal "boot one program" case. Transport is a PVH module
-                // (standard). (cpio is intentionally not supported: one fs format.)
-                let is_fs = crate::easyfs_ro::is_fs(paddr, size);
+                // The module is a standard CPIO (newc) initramfs — the same format
+                // the Linux kernel and seL4's elfloader use — or a raw ELF for the
+                // minimal "boot one program" case. CPIO is a flat self-describing
+                // record stream (no filesystem); the kernel only walks records to
+                // locate the root-task ELF. All other files are extracted by
+                // bootinit in userspace from the same archive. The kernel knows no
+                // filesystem format.
+                let is_fs = crate::cpio_ro::is_fs(paddr, size);
                 let init_img: Option<(*const u8, usize)> = if is_fs {
-                    serial::write_str("[mk]   easyfs initramfs; locating /init\n");
-                    crate::easyfs_ro::find_init(paddr, size)
+                    serial::write_str("[mk]   cpio initramfs; locating /init\n");
+                    crate::cpio_ro::find_init(paddr, size)
                 } else {
                     Some((paddr as *const u8, size))
                 };
@@ -3740,12 +3743,20 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                                 // into a SharedRegion granted to init so init parses it
                                 // and loads blk/fs/etc. itself — in userspace.
                                 if archive {
-                                    let pages = (size + 4095) / 4096;
+                                    // Layout the granted region as: [u64 module_size][archive bytes].
+                                    // bootinit reads the exact byte length from offset 0 (a CPIO
+                                    // archive is self-terminating, but the mapped region is
+                                    // page-rounded, so the length lets bootinit bound its walk
+                                    // without knowing page counts or guessing).
+                                    let pages = (size + 8 + 4095) / 4096;
                                     if let Some(rgn) = object::create_region(pages) {
                                         if let Some((phys, _)) = object::region_info(rgn) {
-                                            unsafe { core::ptr::copy_nonoverlapping(paddr as *const u8, phys as *mut u8, size); }
+                                            unsafe {
+                                                core::ptr::write_unaligned(phys as *mut u64, size as u64);
+                                                core::ptr::copy_nonoverlapping(paddr as *const u8, (phys + 8) as *mut u8, size);
+                                            }
                                             let _ = sched::give_cap(t, ObjKind::SharedRegion(rgn), Rights::READ | Rights::WRITE, 0);
-                                            serial::write_str("[mk]   granted boot archive region to init\n");
+                                            serial::write_str("[mk]   granted boot archive region to init (size@0)\n");
                                         }
                                     }
                                 }
@@ -3837,8 +3848,8 @@ extern "C" {
     static _binary_build_servman_test_rs_elf_end: u8;
     static _binary_build_m2test_rs_elf_start: u8;
     static _binary_build_m2test_rs_elf_end: u8;
-    static _binary_build_easyfs_rs_elf_start: u8;
-    static _binary_build_easyfs_rs_elf_end: u8;
+    static _binary_build_sqfs_rs_elf_start: u8;
+    static _binary_build_sqfs_rs_elf_end: u8;
     static _binary_build_fsdiskclient_elf_start: u8;
     static _binary_build_fsdiskclient_elf_end: u8;
     static _binary_build_memfs_elf_start: u8;

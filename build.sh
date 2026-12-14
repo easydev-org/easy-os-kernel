@@ -39,7 +39,7 @@ cp "$UL/virtio_net_rs_elf.o" "$OUT/virtio_net_rs_elf.o"
 cp "$UL/virtio_gpu_rs_elf.o" "$OUT/virtio_gpu_rs_elf.o"
 cp "$UL/wayland_compositor_rs_elf.o" "$OUT/wayland_compositor_rs_elf.o"
 cp "$UL/wayland_client_rs_elf.o" "$OUT/wayland_client_rs_elf.o"
-cp "$UL/easyfs_rs_elf.o" "$OUT/easyfs_rs_elf.o"
+cp "$UL/sqfs_rs_elf.o" "$OUT/sqfs_rs_elf.o"
 cp "$UL/m2test_rs_elf.o" "$OUT/m2test_rs_elf.o"
 cp "$UL/servman_rs_elf.o" "$OUT/servman_rs_elf.o"
 cp "$UL/servman_test_rs_elf.o" "$OUT/servman_test_rs_elf.o"
@@ -197,7 +197,7 @@ rustc \
   -C link-arg="$OUT/shell_elf.o" \
   -C link-arg="$OUT/blkclient_elf.o" \
   -C link-arg="$OUT/vmm_rs_elf.o" \
-  -C link-arg="$OUT/easyfs_rs_elf.o" \
+  -C link-arg="$OUT/sqfs_rs_elf.o" \
   -C link-arg="$OUT/m2test_rs_elf.o" \
   -C link-arg="$OUT/servman_rs_elf.o" \
   -C link-arg="$OUT/servman_test_rs_elf.o" \
