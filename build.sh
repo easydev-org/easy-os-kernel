@@ -258,13 +258,24 @@ rustc \
 
 echo "[build] linking kernel (product, no self-tests)"
 link_kernel "" "kernel.elf"
-echo "[build] linking kernel_debug (with self-tests)"
-link_kernel "--cfg selftest" "kernel_debug.elf"
 
+# kernel_debug = the SAME kernel with --cfg selftest: it links the HISTORICAL
+# in-kernel self-test cascade (VMX/SMP/ELF-loader/IPC/cap demos, the old
+# desktop_boot, and embedded test ELFs + guest images). That path is SUPERSEDED by
+# the product design (root-task boot + declarative init + userspace fs/desktop) and
+# is kept only as a historical mechanism snapshot for reference. It is NOT built by
+# default (it is ~36MB and irrelevant to normal use); build it only when needed with
+# `./build.sh debug`.
+if [[ "${1:-}" == "debug" ]]; then
+  echo "[build] linking kernel_debug (SELF-TEST SNAPSHOT, not the product path)"
+  link_kernel "--cfg selftest" "kernel_debug.elf"
+  ls -l "$OUT/kernel_debug.elf"
+  file "$OUT/kernel_debug.elf" 2>/dev/null || true
+fi
 
-echo "[build] done: $OUT/kernel.elf and $OUT/kernel_debug.elf"
-ls -l "$OUT/kernel.elf" "$OUT/kernel_debug.elf"
-file "$OUT/kernel.elf" "$OUT/kernel_debug.elf" 2>/dev/null || true
+echo "[build] done: $OUT/kernel.elf"
+ls -l "$OUT/kernel.elf"
+file "$OUT/kernel.elf" 2>/dev/null || true
 
 if [[ "${1:-}" == "run" ]]; then
   # KVM + socket-netdev ARP peer so virtio-net RX is verified deterministically.
