@@ -172,6 +172,7 @@ pub const SYS_SLEEP: u64 = 53; // sleep rdi ticks
 pub const SYS_REGION_CREATE: u64 = 60; // create a shared region of rdi pages -> id
 pub const SYS_REGION_MAP: u64 = 61; // map region cap slot rdi into caller -> va
 pub const SYS_REGION_PHYS: u64 = 62; // region cap slot rdi -> physical base
+pub const SYS_REGION_FRAME: u64 = 63; // region cap slot rdi, page idx rsi -> host phys of that page
 pub const SYS_NOTIFY: u64 = 70; // signal notification cap slot rdi
 pub const SYS_WAIT_NOTIFY: u64 = 71; // block until notification cap slot rdi signals
 pub const SYS_IRQ_BIND: u64 = 72; // bind IRQ rsi to notification cap slot rdi
@@ -466,7 +467,7 @@ fn syscall(f: &mut TrapFrame) {
             // trace, which floods the serial. Keeps guest output readable while letting the
             // VMM report VM-entry/PVH/boot progress.
             const LOG_SPAM: bool = false;
-            let show = matches!((f.rdi >> 8) & 0xff, 0xDE | 0xC7 | 0xC8 | 0xDC | 0xDB | 0xDA | 0xE0 | 0xD0 | 0xE1 | 0xFA | 0xBE | 0xCC | 0xEF | 0xA0 | 0xB0 | 0xC0 | 0xF0 | 0x70);
+            let show = matches!((f.rdi >> 8) & 0xff, 0xDE | 0xC7 | 0xC8 | 0xDC | 0xDB | 0xDA | 0xE0 | 0xD0 | 0xE1 | 0xFA | 0xBE | 0xCC | 0xEF | 0xA0 | 0xB0 | 0xC0 | 0xF0 | 0x70 | 0x5C);
             if LOG_SPAM || show {
                 serial::write_str("[mk]   syscall#1 log from task ");
                 serial::write_u32(tid as u32);
@@ -737,8 +738,11 @@ fn syscall(f: &mut TrapFrame) {
             let uslot = f.rsi;
             let off = f.rdx;
             let carved = if uslot == u64::MAX {
-                // legacy kernel-chosen allocation
+                // legacy kernel-chosen allocation; if a contiguous run isn't
+                // available, fall back to a non-contiguous (scatter) region so a
+                // large guest RAM does not require one physically contiguous run.
                 crate::object::create_region(pages)
+                    .or_else(|| crate::object::create_region_scatter(pages))
             } else {
                 match unsafe { sched::task_mut_ref(tid).caps.get(uslot as usize) } {
                     Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
@@ -779,6 +783,21 @@ fn syscall(f: &mut TrapFrame) {
             match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::SharedRegion(id) => sched::region_phys(id).unwrap_or(u64::MAX),
+                    _ => u64::MAX,
+                },
+                None => u64::MAX,
+            }
+        }
+        SYS_REGION_FRAME => {
+            // rdi = region cap slot, rsi = page index -> host-physical address of
+            // that page (uniform for contiguous and scatter regions).
+            let slot = f.rdi as usize;
+            let p = f.rsi as usize;
+            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                Some(c) => match c.kind {
+                    crate::cap::ObjKind::SharedRegion(id) => {
+                        crate::object::region_frame(id, p).unwrap_or(u64::MAX)
+                    }
                     _ => u64::MAX,
                 },
                 None => u64::MAX,

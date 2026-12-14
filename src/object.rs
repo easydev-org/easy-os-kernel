@@ -138,6 +138,10 @@ fn reserve_objs(n: usize) {
     if ub.len() < v.len() {
         ub.resize_with(v.len(), alloc::vec::Vec::new);
     }
+    let rf = rframes();
+    if rf.len() < v.len() {
+        rf.resize_with(v.len(), alloc::vec::Vec::new);
+    }
 }
 
 /// Allocation bitmap for untyped objects (which of their pages have been carved
@@ -148,6 +152,25 @@ fn reserve_objs(n: usize) {
 /// Per-untyped page bitmap, DYNAMICALLY sized to the region's page count (one bit
 /// per 4 KiB page). No fixed upper bound: a 512 MiB untyped gets a 131072-bit map.
 static mut UNTYPED_BITS: Option<alloc::vec::Vec<alloc::vec::Vec<u64>>> = None;
+
+/// Per-object scatter frame lists. A SharedRegion may be backed by NON-contiguous
+/// physical frames (issue #1: guest RAM is physically fragmented / has MMIO holes).
+/// For such regions this holds the host-physical frame of each page in order; an
+/// empty list means the region is one contiguous physical run (classic path).
+static mut REGION_FRAMES: Option<alloc::vec::Vec<alloc::vec::Vec<u64>>> = None;
+
+#[inline]
+fn rframes() -> &'static mut alloc::vec::Vec<alloc::vec::Vec<u64>> {
+    unsafe {
+        if REGION_FRAMES.is_none() {
+            let mut v = alloc::vec::Vec::with_capacity(MAX_OBJ);
+            for _ in 0..MAX_OBJ { v.push(alloc::vec::Vec::new()); }
+            REGION_FRAMES = Some(v);
+        }
+        REGION_FRAMES.as_mut().unwrap()
+    }
+}
+
 
 #[inline]
 fn ubits() -> &'static mut alloc::vec::Vec<alloc::vec::Vec<u64>> {
@@ -842,6 +865,92 @@ pub fn region_info(id: u64) -> Option<(u64, u64)> {
     }
 }
 
+/// Number of frames backing region `id`.
+pub fn region_pages(id: u64) -> Option<usize> {
+    let i = idx(id)?;
+    unsafe {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::SharedRegion {
+            Some(((*objs())[i].mmio_len as usize + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE)
+        } else {
+            None
+        }
+    }
+}
+
+/// Host-physical frame of page `p` of region `id`. For a contiguous region this is
+/// base + p*FRAME_SIZE; for a scatter region it is the p-th recorded frame.
+pub fn region_frame(id: u64, p: usize) -> Option<u64> {
+    let i = idx(id)?;
+    let contiguous_base = unsafe {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::SharedRegion {
+            (*objs())[i].frame
+        } else {
+            return None;
+        }
+    };
+    let list = unsafe { &(*rframes())[i] };
+    if list.is_empty() {
+        Some(contiguous_base + (p as u64) * pmm::FRAME_SIZE as u64)
+    } else {
+        list.get(p).copied()
+    }
+}
+
+/// True if region `id` is backed by a (non-contiguous) frame list.
+pub fn region_is_scatter(id: u64) -> bool {
+    match idx(id) {
+        Some(i) => unsafe { !(*rframes())[i].is_empty() },
+        None => false,
+    }
+}
+
+/// Create a SharedRegion of `pages` pages backed by `pages` INDIVIDUAL frames
+/// (non-contiguous). This is the seL4 root-task pattern: a region is a set of
+/// frames, not one physical run. Returns the region id or None.
+pub fn create_region_scatter(pages: usize) -> Option<u64> {
+    if pages == 0 || pages > 262144 {
+        return None;
+    }
+    let mut frames: alloc::vec::Vec<u64> = alloc::vec::Vec::with_capacity(pages);
+    for _ in 0..pages {
+        match pmm::alloc_frame() {
+            Some(f) => frames.push(f),
+            None => {
+                // roll back the partial allocation
+                for &g in frames.iter() { pmm::free_frame(g); }
+                return None;
+            }
+        }
+    }
+    // Zero each frame (the kernel identity-maps all RAM, so this dereferences fine).
+    for &f in frames.iter() {
+        unsafe { core::ptr::write_bytes(f as *mut u8, 0, pmm::FRAME_SIZE) };
+    }
+    unsafe {
+        reserve_one_obj();
+        for i in 0..objs().len() {
+            if !(*objs())[i].live {
+                (*objs())[i] = Entry {
+                    live: true,
+                    ty: ObjType::SharedRegion,
+                    frame: frames[0],
+                    mmio_base: 0,
+                    mmio_len: (pages * pmm::FRAME_SIZE) as u64,
+                    pending: 0,
+                    waiter: -1,
+                    irq: 255,
+                    ep_slot: 0,
+                    from_untyped: false,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
+                };
+                (*rframes())[i] = frames;
+                return Some(OBJ_ID_BASE + (i as u64) + 1);
+            }
+        }
+    }
+    None
+}
+
 /// Is `frame` inside any live shared region OR untyped region (for
 /// free_user_space)? A frame carved from untyped is owned by the untyped, so it
 /// must not be freed here (that would double-free when the untyped is destroyed).
@@ -982,11 +1091,13 @@ pub fn destroy(id: u64) -> usize {
         Some(i) => i,
         None => return 0,
     };
-    let (frame, ty, region_len, from_untyped, vspace_root) = unsafe {
+    let (frame, ty, region_len, from_untyped, vspace_root, scatter_frames) = unsafe {
         if !(*objs())[i].live {
             return 0;
         }
         (*objs())[i].live = false;
+        // Move the scatter frame list out (if any) so we can free those exact frames.
+        let sf = core::mem::take(&mut (*rframes())[i]);
         let f = (*objs())[i].frame;
         let t = (*objs())[i].ty;
         let rl = (*objs())[i].mmio_len;
@@ -998,7 +1109,7 @@ pub fn destroy(id: u64) -> usize {
             crate::sched::free_ep_slot((*objs())[i].ep_slot as usize);
         }
         (*objs())[i].frame = 0;
-        (f, t, rl, fu, vr)
+        (f, t, rl, fu, vr, sf)
     };
     // Free a VSpace's page-table root and any tables it holds (allocated
     // separately from the untyped backing page).
@@ -1006,6 +1117,14 @@ pub fn destroy(id: u64) -> usize {
         crate::paging::free_user_space(vspace_root);
     }
     let n = crate::sched::revoke_object_everywhere(id);
+    if !scatter_frames.is_empty() {
+        // Non-contiguous region: unmap + free each recorded frame.
+        for &f in scatter_frames.iter() {
+            crate::sched::unmap_frame_everywhere(f);
+            pmm::free_frame(f);
+        }
+        return n;
+    }
     if frame != 0 && from_untyped {
         // Carved from untyped: unmap but do NOT free the frames (the untyped owns
         // them). Frame/Tcb/SchedContext occupy one page; a SharedRegion occupies

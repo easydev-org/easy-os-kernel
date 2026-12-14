@@ -2144,13 +2144,22 @@ pub fn map_region_with_rights(tid: usize, id: u64, rights: Rights) -> Option<u64
     if rights.contains(Rights::WRITE) {
         flags |= crate::paging::PTE_WRITE;
     }
-    for p in 0..pages {
-        crate::paging::map_page(
-            cr3,
-            va + (p as u64) * crate::paging::PAGE,
-            base + (p as u64) * crate::paging::PAGE,
-            flags,
-        );
+    if crate::object::region_is_scatter(id) {
+        // Scatter region: each page maps to its own recorded host frame.
+        for p in 0..pages {
+            let f = crate::object::region_frame(id, p).unwrap_or(0);
+            if f == 0 { return None; }
+            crate::paging::map_page(cr3, va + (p as u64) * crate::paging::PAGE, f, flags);
+        }
+    } else {
+        for p in 0..pages {
+            crate::paging::map_page(
+                cr3,
+                va + (p as u64) * crate::paging::PAGE,
+                base + (p as u64) * crate::paging::PAGE,
+                flags,
+            );
+        }
     }
     Some(va)
 }
