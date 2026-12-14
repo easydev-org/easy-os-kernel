@@ -3746,7 +3746,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                                 // seL4-style: grant the root task caps to the standard service
                                 // endpoints (fs 50/51, blk 60/61) so init can cap_copy them to the
                                 // children it spawns. Static small-id endpoints need no object.
-                                for &ep in &[50u64, 51u64, 60u64, 61u64] {
+                                for &ep in &[50u64, 51u64, 60u64, 61u64, 95u64] {
                                     let _ = sched::give_cap(t, ObjKind::Endpoint(ep), Rights::SEND | Rights::RECV | Rights::GRANT, 0);
                                 }
                                 serial::write_str("[mk]   granted root task service endpoint caps
