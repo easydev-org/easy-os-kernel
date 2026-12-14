@@ -751,7 +751,7 @@ fn syscall(f: &mut TrapFrame) {
                 }
             };
             match carved {
-                Some(id) => match unsafe { sched::task_mut_ref(tid).caps.mint(crate::cap::ObjKind::SharedRegion(id), crate::cap::Rights::READ | crate::cap::Rights::WRITE, 0) } {
+                Some(id) => match unsafe { sched::task_mut_ref(tid).caps.mint(crate::cap::ObjKind::SharedRegion(id), crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0) } {
                     Some(slot) => slot as u64,
                     None => u64::MAX,
                 },
