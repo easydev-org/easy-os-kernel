@@ -1394,11 +1394,16 @@ pub fn recv_words(tid: usize, idx: u64, nwords: usize) -> u64 {
         let _l = crate::sync::sched_lock();
         let e = ep(idx);
         if let Some(sid) = e.senders.pop() {
-            // FASTPATH: a sender is already queued; take its message inline (no
-            // scheduling round-trip) and wake it to run later.
+            // FASTPATH: a sender is already queued; take its message inline.
             let m = task(sid).msg;
             deliver(sid, tid, &m);
-            wake(sid);
+            // A plain sender is unblocked once its message is accepted. A CALLER
+            // (BLK_CALL) must NOT be woken here: it is waiting for the REPLY, not
+            // for its request to be accepted. Waking it would make call_expect
+            // return an empty result (the first-calls-return-0 bug).
+            if task(sid).blk_kind != BLK_CALL {
+                wake(sid);
+            }
             bump_ipc_msg();
             bump_ipc_fast();
             return task(tid).result;
@@ -1434,7 +1439,9 @@ pub fn try_recv_words(tid: usize, idx: u64, out: &mut Msg, nwords: usize) -> usi
     if let Some(sid) = e.senders.pop() {
         let m = task(sid).msg;
         deliver(sid, tid, &m);
-        wake(sid);
+        if task(sid).blk_kind != BLK_CALL {
+            wake(sid);
+        }
         bump_ipc_msg();
         bump_ipc_fast();
         let n = task(tid).msg.len.min(nwords).min(MSG_WORDS);
