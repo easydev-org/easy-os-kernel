@@ -92,6 +92,8 @@ pub static GPAULTS: AtomicU64 = AtomicU64::new(0);
 pub static INIT_RS_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// M1 VFS load-by-path: set when init loaded a service FROM disk by path.
 pub static M1VFS_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// M2 VFS: set when the fd-style open(create)+write+readback test passed (tag 0xDE20).
+pub static M2VFS_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// One-shot reply-capability test: set when the server replied only via the
 /// kernel-installed binding (first ok, second denied).
 pub static REPLY_CAP_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -637,6 +639,12 @@ fn syscall(f: &mut TrapFrame) {
             }
             if (f.rdi & 0xffff) == 0xEF10 {
                 M1VFS_OK.store(true, Ordering::SeqCst);
+            }
+            if (f.rdi & 0xffff) == 0xDE20 {
+                M2VFS_OK.store(true, Ordering::SeqCst);
+            }
+            if (f.rdi & 0xffff) == 0xDE2F {
+                // step code in hi16 for diagnosis
             }
             if f.rdi == 0xF102 {
                 REPLY_CAP_OK.store(true, Ordering::SeqCst);

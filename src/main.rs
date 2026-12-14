@@ -2437,6 +2437,41 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         "init loaded a service BY PATH from the filesystem and ran it (M1 VFS)",
     );
 
+    // M2-VFS: fd-style write path. A client opens a file with CREATE, writes a
+    // 512B chunk, reads it back via PATH_OPEN+READ_CHUNK, and verifies the bytes.
+    // Proves "open -> handle, write, persist, read" (the fd half of M2).
+    serial::write_str("[mk] M2-VFS: create+write+readback a file via the fs server\n");
+    {
+        let dpage = spawn_blkdriver().expect("blk driver for M2-VFS");
+        let fs_img = unsafe {
+            let s = &_binary_build_easyfs_rs_elf_start as *const u8;
+            let e = &_binary_build_easyfs_rs_elf_end as *const u8;
+            core::slice::from_raw_parts(s, e as usize - s as usize)
+        };
+        let fs_tid = sched::spawn(fs_img).expect("spawn easyfs (M2-VFS)");
+        sched::give_cap(fs_tid, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(50), Rights::RECV, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(51), Rights::SEND, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(60), Rights::SEND, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(61), Rights::RECV, 0);
+
+        let cli = unsafe {
+            let s = &_binary_build_m2test_rs_elf_start as *const u8;
+            let e = &_binary_build_m2test_rs_elf_end as *const u8;
+            core::slice::from_raw_parts(s, e as usize - s as usize)
+        };
+        let c = sched::spawn(cli).expect("spawn m2test (M2-VFS)");
+        sched::give_cap(c, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
+        sched::give_cap(c, ObjKind::Endpoint(50), Rights::SEND, 0);
+        sched::give_cap(c, ObjKind::Endpoint(51), Rights::RECV, 0);
+        serial::write_str("[mk]   M2-VFS session (create+write+readback /tmp/m2):\n");
+        sched::run();
+    }
+    pass(
+        idt::M2VFS_OK.load(core::sync::atomic::Ordering::SeqCst),
+        "M2 VFS: open(create)+write+readback of a file on disk (fd path)",
+    );
+
     // M21: multiple, coexisting filesystem servers, selected purely by capability
     // set. One client mounts BOTH a disk easyfs server and an in-memory memfs
     // server (different endpoint caps + different data pages) at the same time.
@@ -3640,6 +3675,8 @@ extern "C" {
     static _binary_build_blockserver_elf_end: u8;
     static _binary_build_blkclient_elf_start: u8;
     static _binary_build_blkclient_elf_end: u8;
+    static _binary_build_m2test_rs_elf_start: u8;
+    static _binary_build_m2test_rs_elf_end: u8;
     static _binary_build_easyfs_rs_elf_start: u8;
     static _binary_build_easyfs_rs_elf_end: u8;
     static _binary_build_fsdisk_elf_start: u8;
