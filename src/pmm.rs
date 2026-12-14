@@ -17,6 +17,14 @@ struct Bitmap {
     free: usize,    // currently free frames
 }
 
+/// Highest physical address (exclusive, frame-aligned) of any RAM region seen at
+/// boot. The kernel identity-maps [0, ram_top()) so it can dereference every frame
+/// it manages (frame zeroing, ELF copies, etc.). Bounded by MAX_FRAMES.
+static mut RAM_TOP: u64 = 0;
+
+/// Highest managed physical address (exclusive). The identity map must cover this.
+pub fn ram_top() -> u64 { unsafe { RAM_TOP } }
+
 static mut BITMAP: Bitmap = Bitmap { bits: [0xff; BITMAP_BYTES], total: 0, free: 0 };
 
 static LOCK: AtomicBool = AtomicBool::new(false);
@@ -64,6 +72,11 @@ pub fn init(start_info: u64) {
         // align begin up, end down to frame boundaries
         let first = ((begin + FRAME_SIZE as u64 - 1) / FRAME_SIZE as u64) as usize;
         let last = (end / FRAME_SIZE as u64) as usize;
+        // Track the top of managed RAM so the identity map can cover it.
+        let top_bytes = (last.min(MAX_FRAMES) as u64) * FRAME_SIZE as u64;
+        if top_bytes > (unsafe { RAM_TOP }) {
+            unsafe { RAM_TOP = top_bytes; }
+        }
         for f in first..last.min(MAX_FRAMES) {
             if bit_get(f) {
                 bit_clear(f);

@@ -94,8 +94,21 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     pmm::init(start_info);
     // Carve a boot untyped pool (root-task memory) for kernel-internal image
     // regions, so boot allocation is untyped-backed rather than ad-hoc.
-    object::init_boot_untyped(131072); // 512 MiB pool (large enough for 256 MiB contiguous guest RAM)
+    object::init_boot_untyped(65536); // 256 MiB boot pool (boot image regions only)
     pmm::report();
+    // The bootloader set up a fixed 1 GiB identity map. Now that PMM knows the real
+    // RAM extent, extend the LIVE boot CR3 to cover all managed RAM (> 1 GiB), so
+    // the kernel can dereference/zero every frame it hands out (large guest RAM).
+    {
+        let top = pmm::ram_top();
+        if top > (1u64 << 30) {
+            let cr3 = paging::read_cr3() & !0xfff;
+            paging::map_identity_range(cr3, 1u64 << 30, top);
+            serial::write_str("[mk]   extended identity map to RAM top=");
+            serial::write_u64(top);
+            serial::write_str("\n");
+        }
+    }
     let (free0, _) = pmm::stats();
     pass(free0 > 1000, "PMM has free frames");
 

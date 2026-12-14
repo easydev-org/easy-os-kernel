@@ -55,24 +55,38 @@ fn alloc_table() -> u64 {
 pub fn new_kernel_space() -> u64 {
     let pml4 = alloc_table();
     let pdpt = alloc_table();
-    let pd = alloc_table();
 
     unsafe {
         let pml4p = pml4 as *mut u64;
         let pdptp = pdpt as *mut u64;
-        let pdp = pd as *mut u64;
-
-        // PGE: only LEAF entries may carry the G bit (as Linux does — _PAGE_GLOBAL is
-        // part of the leaf __PAGE_KERNEL prot). Intermediate directory entries
-        // (PML4/PDPT/PDE pointing at a lower table) must NOT set G: the bit is
-        // architecturally meaningless there, and AMD is stricter than Intel about
-        // it (this was the source of the AMD-only AP triple-fault).
+        // PGE: only LEAF entries may carry the G bit. Intermediate directory entries
+        // (PML4/PDPT/PDE pointing at a lower table) must NOT set G (AMD is strict).
         *pml4p.add(0) = pdpt | PTE_PRESENT | PTE_WRITE;
-        *pdptp.add(0) = pd | PTE_PRESENT | PTE_WRITE;
+    }
 
-        // 1 GiB identity map: 512 x 2 MiB huge pages (LEAF entries -> GLOBAL ok).
-        for i in 0..512u64 {
-            *pdp.add(i as usize) = (i * 0x20_0000) | PTE_PRESENT | PTE_WRITE | PTE_HUGE | PTE_GLOBAL;
+    // Identity-map ALL managed RAM with 2 MiB huge pages, not a fixed 1 GiB: a
+    // guest can be handed > 1 GiB of RAM (seL4-style: many frames), and the kernel
+    // must be able to dereference every frame it manages (zeroing, ELF copies).
+    // Cover [0, ram_top()) rounded up to 1 GiB boundaries, using as many
+    // PDPT/PD pairs as needed (each PD covers 1 GiB via 512 x 2 MiB leaves).
+    let ram_top = crate::pmm::ram_top();
+    let cover = core::cmp::max(ram_top + 0xFFF, 0x4000_0000); // at least the historic 1 GiB
+    // number of 1 GiB PDPT slots to fill
+    let gigs = ((cover + 0x3FFF_FFFF) / 0x4000_0000) as usize; // ceil to GiB
+    unsafe {
+        let pdptp = pdpt as *mut u64;
+        for gi in 0..gigs {
+            let pd = alloc_table();
+            *pdptp.add(gi) = pd | PTE_PRESENT | PTE_WRITE;
+            let pdp = pd as *mut u64;
+            let base_gib = (gi as u64) * 0x4000_0000;
+            for i in 0..512u64 {
+                let pa = base_gib + i * 0x20_0000;
+                // Only map up to `cover` (round up); the rest stays unmapped so a
+                // stray access to non-existent RAM still faults rather than aliasing.
+                if pa >= cover { break; }
+                *pdp.add(i as usize) = pa | PTE_PRESENT | PTE_WRITE | PTE_HUGE | PTE_GLOBAL;
+            }
         }
     }
     // The local APIC page lives above 1 GiB; map it supervisor-only so that
@@ -169,6 +183,45 @@ pub fn map_mmio_user(pml4: u64, vaddr: u64, paddr: u64) {
         paddr & !0xfff,
         PTE_PRESENT | PTE_WRITE | PTE_USER | PTE_PCD,
     );
+}
+
+/// Extend an existing identity map so `[from, to)` (2 MiB aligned) is mapped with
+/// 2 MiB huge pages. Safe to call on the live boot CR3 after PMM init to cover RAM
+/// above the bootloader's fixed 1 GiB identity map, so the kernel can dereference
+/// every frame it manages (zeroing, ELF copies). Only fills holes: an already
+/// present huge-page entry is left as-is.
+pub fn map_identity_range(pml4: u64, from: u64, to: u64) {
+    let flags = PTE_PRESENT | PTE_WRITE | PTE_HUGE | PTE_GLOBAL;
+    let mut pa = from & !0x1F_FFFF; // 2 MiB align down
+    while pa < to {
+        let i4 = PageTable::idx(pa, 3);
+        let i3 = PageTable::idx(pa, 2);
+        let i2 = PageTable::idx(pa, 1);
+        // Walk/create PML4[i4] -> PDPT and PDPT[i3] -> PD (2 MiB granularity: a 1 GiB
+        // PDPT entry holds a PD of 512 x 2 MiB leaves; i2 indexes it).
+        unsafe {
+            let pml4e = (pml4 as *mut u64).add(i4);
+            let pdpt = if *pml4e & PTE_PRESENT == 0 {
+                let t = alloc_table();
+                *pml4e = t | PTE_PRESENT | PTE_WRITE;
+                t
+            } else { *pml4e & !0xfff };
+            let pdpte = (pdpt as *mut u64).add(i3);
+            let pd = if *pdpte & PTE_PRESENT == 0 {
+                let t = alloc_table();
+                *pdpte = t | PTE_PRESENT | PTE_WRITE;
+                t
+            } else if *pdpte & PTE_HUGE != 0 {
+                // Already a 1 GiB huge leaf covering this range — skip.
+                pa += 0x20_0000; continue;
+            } else { *pdpte & !0xfff };
+            let pde = (pd as *mut u64).add(i2);
+            if *pde & PTE_PRESENT == 0 {
+                *pde = pa | flags;
+            }
+        }
+        pa += 0x20_0000;
+    }
 }
 
 pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
