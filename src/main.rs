@@ -513,6 +513,13 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         desktop_boot();
     }
 
+    // The self-test cascade (M4/M5 ... M29 ... VFS ... guest boot) is DEVELOPMENT
+    // scaffolding: it references embedded test ELFs and guest images. It is built
+    // ONLY with `--cfg selftest` (the kernel_debug variant). The product kernel
+    // (default) omits it entirely so none of that payload is linked in.
+    #[cfg(selftest)]
+    {
+
     // The clock page is now mapped read-only in every task address space.
     let ccimg = unsafe {
         let s = &_binary_build_clockclient_elf_start as *const u8;
@@ -2472,6 +2479,51 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         "M2 VFS: open(create)+write+readback of a file on disk (fd path)",
     );
 
+    // M3: SERVICE MANAGER — spawn-by-path + argv delivery via the startup channel.
+    // Starts blk driver + easyfs + servman; a client tells servman to spawn
+    // "/bin/m3argv" with argv=["hello-argv"]. servman loads the ELF from VFS, fills a
+    // startup page with argv, spawns, and MAP_INTOs the startup page at STARTUP_VA;
+    // the child reads argv from there and logs M3_ARGV(0xDE30). Then the client LSes
+    // servman's process table. Proves spawn-by-path + argv + process-tree (P0-2).
+    serial::write_str("[mk] M3-SVCMAN: spawn-by-path + argv via startup channel\n");
+    {
+        let dpage = spawn_blkdriver().expect("blk driver for M3");
+        let shared_page = object::create(object::ObjType::SharedPage).expect("fs page for M3");
+        let startup_page = object::create(object::ObjType::SharedPage).expect("startup page for M3");
+
+        let fs_img = unsafe { core::slice::from_raw_parts(_binary_build_easyfs_rs_elf_start as *const u8, _binary_build_easyfs_rs_elf_end as usize - _binary_build_easyfs_rs_elf_start as usize) };
+        let fs_tid = sched::spawn(fs_img).expect("spawn easyfs (M3)");
+        sched::give_cap(fs_tid, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(50), Rights::RECV, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(51), Rights::SEND, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(60), Rights::SEND, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(61), Rights::RECV, 0);
+
+        let svm_img = unsafe { core::slice::from_raw_parts(_binary_build_servman_rs_elf_start as *const u8, _binary_build_servman_rs_elf_end as usize - _binary_build_servman_rs_elf_start as usize) };
+        let svm = sched::spawn(svm_img).expect("spawn servman (M3)");
+        // servman: SharedPage#0 = fs data page (same as fs), #1 = startup page it owns.
+        sched::give_cap(svm, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
+        sched::give_cap(svm, ObjKind::SharedPage(startup_page), Rights::READ | Rights::WRITE, 0);
+        sched::give_cap(svm, ObjKind::Endpoint(50), Rights::SEND, 0);
+        sched::give_cap(svm, ObjKind::Endpoint(51), Rights::RECV, 0);
+        sched::give_cap(svm, ObjKind::Endpoint(90), Rights::RECV, 0);
+        sched::give_cap(svm, ObjKind::Endpoint(91), Rights::SEND, 0);
+
+        let tst_img = unsafe { core::slice::from_raw_parts(_binary_build_servman_test_rs_elf_start as *const u8, _binary_build_servman_test_rs_elf_end as usize - _binary_build_servman_test_rs_elf_start as usize) };
+        let tst = sched::spawn(tst_img).expect("spawn servman_test (M3)");
+        // client: SharedPage#0 = request/fs page (same page as servman/fs).
+        sched::give_cap(tst, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
+        sched::give_cap(tst, ObjKind::Endpoint(90), Rights::SEND, 0);
+        sched::give_cap(tst, ObjKind::Endpoint(91), Rights::RECV, 0);
+        let _ = shared_page;
+        serial::write_str("[mk]   M3 session (servman spawns /bin/m3argv with argv):\n");
+        sched::run();
+    }
+    pass(
+        idt::M3_OK.load(core::sync::atomic::Ordering::SeqCst),
+        "M3: service manager spawned a program BY PATH with argv + process table",
+    );
+
     // M21: multiple, coexisting filesystem servers, selected purely by capability
     // set. One client mounts BOTH a disk easyfs server and an in-memory memfs
     // server (different endpoint caps + different data pages) at the same time.
@@ -3617,6 +3669,15 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     }
 
 
+    }
+
+    #[cfg(not(selftest))]
+    {
+        // Product kernel: if a desktop was requested, desktop_boot() already ran
+        // (and never returned). Otherwise there is nothing to do but idle.
+        serial::write_str("[mk] easyos running (product kernel; no self-tests)\n");
+    }
+
     serial::write_str("\nRUST-MK-M1-OK\n");
 
     loop {
@@ -3675,6 +3736,10 @@ extern "C" {
     static _binary_build_blockserver_elf_end: u8;
     static _binary_build_blkclient_elf_start: u8;
     static _binary_build_blkclient_elf_end: u8;
+    static _binary_build_servman_rs_elf_start: u8;
+    static _binary_build_servman_rs_elf_end: u8;
+    static _binary_build_servman_test_rs_elf_start: u8;
+    static _binary_build_servman_test_rs_elf_end: u8;
     static _binary_build_m2test_rs_elf_start: u8;
     static _binary_build_m2test_rs_elf_end: u8;
     static _binary_build_easyfs_rs_elf_start: u8;

@@ -27,6 +27,9 @@ import os
 _H = os.environ.get("EASY_HELLO_ELF")
 if _H and os.path.exists(_H):
     FILES.append(("/bin/hello", open(_H, "rb").read()))
+_M = os.environ.get("EASY_M3ARGV_ELF")
+if _M and os.path.exists(_M):
+    FILES.append(("/bin/m3argv", open(_M, "rb").read()))
 
 def main(path):
     img = bytearray(SECTOR)  # sector 0 superblock placeholder

@@ -17,7 +17,13 @@ pub const SHARED_VA_BASE: u64 = 0x81_0000_0000;
 /// table level can be U/S=1 without exposing the kernel's low identity map).
 pub const DEVICE_VA_BASE: u64 = 0x84_0000_0000;
 /// User VA base for multi-page shared regions.
-pub const REGION_VA_BASE: u64 = 0x85_0000_0000;/// Spacing between shared-page slots (one 4 KiB page each, page apart).
+pub const REGION_VA_BASE: u64 = 0x85_0000_0000;
+/// User VA where a parent maps a child's STARTUP CHANNEL page (argv/env/inherited
+/// handles). A child reads its launch parameters from here; the parent fills a
+/// shared page and MAP_INTOs it at this VA before the child runs. Fixed so a child
+/// needs no argument from iretq (which carries none).
+pub const STARTUP_VA: u64 = 0x86_0000_0000;
+/// Spacing between shared-page slots (one 4 KiB page each, page apart).
 pub const SHARED_VA_STRIDE: u64 = 0x1000;
 const USER_STACK_PAGES: u64 = 32; // 128 KiB: compositors/servers need more than a page
 

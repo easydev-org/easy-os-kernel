@@ -94,6 +94,9 @@ pub static INIT_RS_OK: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 pub static M1VFS_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// M2 VFS: set when the fd-style open(create)+write+readback test passed (tag 0xDE20).
 pub static M2VFS_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// M3: set when servman spawned a path program with argv and the process table listed it.
+pub static M3_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub static M3_ARGV_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// One-shot reply-capability test: set when the server replied only via the
 /// kernel-installed binding (first ok, second denied).
 pub static REPLY_CAP_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -642,6 +645,13 @@ fn syscall(f: &mut TrapFrame) {
             }
             if (f.rdi & 0xffff) == 0xDE20 {
                 M2VFS_OK.store(true, Ordering::SeqCst);
+            }
+            if (f.rdi & 0xffff) == 0xDE30 {
+                M3_ARGV_OK.store(true, Ordering::SeqCst);
+            }
+            if (f.rdi & 0xffff) == 0xDE40 {
+                // servman_test ok; require argv delivery to have happened too.
+                if M3_ARGV_OK.load(Ordering::SeqCst) { M3_OK.store(true, Ordering::SeqCst); }
             }
             if (f.rdi & 0xffff) == 0xDE2F {
                 // step code in hi16 for diagnosis

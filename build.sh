@@ -41,6 +41,9 @@ cp "$UL/wayland_compositor_rs_elf.o" "$OUT/wayland_compositor_rs_elf.o"
 cp "$UL/wayland_client_rs_elf.o" "$OUT/wayland_client_rs_elf.o"
 cp "$UL/easyfs_rs_elf.o" "$OUT/easyfs_rs_elf.o"
 cp "$UL/m2test_rs_elf.o" "$OUT/m2test_rs_elf.o"
+cp "$UL/servman_rs_elf.o" "$OUT/servman_rs_elf.o"
+cp "$UL/servman_test_rs_elf.o" "$OUT/servman_test_rs_elf.o"
+cp "$UL/m3argv_rs_elf.o" "$OUT/m3argv_rs_elf.o"
 cp "$UL/vmm_rs_elf.o" "$OUT/vmm_rs_elf.o"
 cp "$UL/hello_rs_elf.o" "$OUT/hello_rs_elf.o"
 cp "$UL/asyncdemo_elf.o" "$OUT/asyncdemo_elf.o"
@@ -117,6 +120,8 @@ cp testprog/build/blkdrvclient_elf.o "$OUT/blkdrvclient_elf.o"
 echo "[build] assembling (embedded via global_asm!)"
 
 echo "[build] compiling + linking kernel (no_std, x86_64-unknown-none)"
+link_kernel() {
+  local CFGFLAG="$1"; local OUTNAME="$2"; local OUT=build
 rustc \
   --edition 2021 \
   --target x86_64-unknown-none \
@@ -194,6 +199,9 @@ rustc \
   -C link-arg="$OUT/vmm_rs_elf.o" \
   -C link-arg="$OUT/easyfs_rs_elf.o" \
   -C link-arg="$OUT/m2test_rs_elf.o" \
+  -C link-arg="$OUT/servman_rs_elf.o" \
+  -C link-arg="$OUT/servman_test_rs_elf.o" \
+  -C link-arg="$OUT/m3argv_rs_elf.o" \
   -C link-arg="$OUT/fsdisk_elf.o" \
   -C link-arg="$OUT/fsdiskclient_elf.o" \
   -C link-arg="$OUT/memfs_elf.o" \
@@ -244,12 +252,19 @@ rustc \
   -C link-arg="$OUT/init_elf.o" \
   -C link-arg="$OUT/svc_elf.o" \
   -C link-arg="$OUT/blkdrvclient_elf.o" \
-  -o "$OUT/kernel.elf" \
-  src/main.rs
+  -o "$OUT/$OUTNAME" \
+  $CFGFLAG src/main.rs
+}
 
-echo "[build] done: $OUT/kernel.elf"
-ls -l "$OUT/kernel.elf"
-file "$OUT/kernel.elf" 2>/dev/null || true
+echo "[build] linking kernel (product, no self-tests)"
+link_kernel "" "kernel.elf"
+echo "[build] linking kernel_debug (with self-tests)"
+link_kernel "--cfg selftest" "kernel_debug.elf"
+
+
+echo "[build] done: $OUT/kernel.elf and $OUT/kernel_debug.elf"
+ls -l "$OUT/kernel.elf" "$OUT/kernel_debug.elf"
+file "$OUT/kernel.elf" "$OUT/kernel_debug.elf" 2>/dev/null || true
 
 if [[ "${1:-}" == "run" ]]; then
   # KVM + socket-netdev ARP peer so virtio-net RX is verified deterministically.
