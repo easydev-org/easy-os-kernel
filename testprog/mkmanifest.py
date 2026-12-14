@@ -35,7 +35,9 @@ def main(argv):
         blob += struct.pack("<Q", len(name))
         blob += name + b"\0" * (align8(len(name)) - len(name))
         blob += struct.pack("<Q", need & 0xffffffff)
-        blob += struct.pack("<Q", persist)
+        role = int(sv.get("role", "0"))
+        flags = (persist & 1) | ((role & 0xffffff) << 8)
+        blob += struct.pack("<Q", flags)
         blob += struct.pack("<Q", PATH_MARKER)  # path service, no inline elf
     open(out, "wb").write(blob)
     print(f"wrote {out}: {len(blob)} bytes, {len(svcs)} services")

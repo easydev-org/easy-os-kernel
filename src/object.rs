@@ -136,7 +136,7 @@ fn reserve_objs(n: usize) {
     }
     let ub = ubits();
     if ub.len() < v.len() {
-        ub.resize(v.len(), [0u64; 4]);
+        ub.resize_with(v.len(), alloc::vec::Vec::new);
     }
 }
 
@@ -145,14 +145,16 @@ fn reserve_objs(n: usize) {
 /// the untyped page limit. Bit set = page already retyped (so a second retype of
 /// the same offset is refused — no overlapping typed objects). This is the core of
 /// a retype-on-demand model: the untyped tracks its own subdivision.
-static mut UNTYPED_BITS: Option<alloc::vec::Vec<[u64; 4]>> = None;
+/// Per-untyped page bitmap, DYNAMICALLY sized to the region's page count (one bit
+/// per 4 KiB page). No fixed upper bound: a 512 MiB untyped gets a 131072-bit map.
+static mut UNTYPED_BITS: Option<alloc::vec::Vec<alloc::vec::Vec<u64>>> = None;
 
 #[inline]
-fn ubits() -> &'static mut alloc::vec::Vec<[u64; 4]> {
+fn ubits() -> &'static mut alloc::vec::Vec<alloc::vec::Vec<u64>> {
     unsafe {
         if UNTYPED_BITS.is_none() {
             let mut v = alloc::vec::Vec::with_capacity(MAX_OBJ);
-            for _ in 0..MAX_OBJ { v.push([0u64; 4]); }
+            for _ in 0..MAX_OBJ { v.push(alloc::vec::Vec::new()); }
             UNTYPED_BITS = Some(v);
         }
         UNTYPED_BITS.as_mut().unwrap()
@@ -325,7 +327,7 @@ pub fn create_untyped(pages: usize) -> Option<u64> {
         reserve_one_obj();
         for i in 0..objs().len() {
             if !(*objs())[i].live {
-                (*ubits())[i] = [0; 4];
+                (*ubits())[i] = alloc::vec![0u64; (pages + 63) / 64];
                 (*objs())[i] = Entry {
                     live: true,
                     ty: ObjType::Untyped,
@@ -372,7 +374,7 @@ pub fn untyped_retype_frame(untyped_id: u64, offset: u64) -> Option<u64> {
     let page = (offset / pmm::FRAME_SIZE as u64) as usize;
     // Retype-on-demand: refuse to carve a page already subdivided (no overlap).
     unsafe {
-        if page >= 256 || ((*ubits())[uidx][page / 64] >> (page % 64)) & 1 != 0 {
+        if page / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][page / 64] >> (page % 64)) & 1 != 0 {
             return None;
         }
         (*ubits())[uidx][page / 64] |= 1 << (page % 64);
@@ -434,7 +436,7 @@ pub fn untyped_retype_region(untyped_id: u64, offset: u64, pages: usize) -> Opti
     unsafe {
         for p in 0..pages {
             let pg = first + p;
-            if pg >= 256 || ((*ubits())[uidx][pg / 64] >> (pg % 64)) & 1 != 0 {
+            if pg / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][pg / 64] >> (pg % 64)) & 1 != 0 {
                 return None;
             }
         }
@@ -518,7 +520,7 @@ fn retype_metadata_obj(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64>
     let uidx = idx(untyped_id)?;
     let page = (offset / pmm::FRAME_SIZE as u64) as usize;
     unsafe {
-        if page >= 256 || ((*ubits())[uidx][page / 64] >> (page % 64)) & 1 != 0 {
+        if page / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][page / 64] >> (page % 64)) & 1 != 0 {
             return None;
         }
         (*ubits())[uidx][page / 64] |= 1 << (page % 64);
@@ -633,7 +635,7 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
     let uidx = idx(untyped_id)?;
     let page = (offset / pmm::FRAME_SIZE as u64) as usize;
     unsafe {
-        if page >= 256 || ((*ubits())[uidx][page / 64] >> (page % 64)) & 1 != 0 {
+        if page / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][page / 64] >> (page % 64)) & 1 != 0 {
             return None;
         }
         (*ubits())[uidx][page / 64] |= 1 << (page % 64);
@@ -716,7 +718,7 @@ pub fn untyped_split(parent_id: u64, offset: u64, pages: usize) -> Option<u64> {
     unsafe {
         for p in 0..pages {
             let pg = first + p;
-            if pg >= 256 || ((*ubits())[pidx][pg / 64] >> (pg % 64)) & 1 != 0 {
+            if pg / 64 >= (*ubits())[pidx].len() || ((*ubits())[pidx][pg / 64] >> (pg % 64)) & 1 != 0 {
                 return None;
             }
         }
@@ -729,7 +731,7 @@ pub fn untyped_split(parent_id: u64, offset: u64, pages: usize) -> Option<u64> {
         reserve_one_obj();
         for i in 0..objs().len() {
             if !(*objs())[i].live {
-                (*ubits())[i] = [0; 4];
+                (*ubits())[i] = alloc::vec![0u64; (pages + 63) / 64];
                 (*objs())[i] = Entry {
                     live: true,
                     ty: ObjType::Untyped,
@@ -775,7 +777,7 @@ fn clear_untyped_bits_for(frame: u64, pages: usize) {
                     let first = ((frame - ub) / pmm::FRAME_SIZE as u64) as usize;
                     for p in 0..pages {
                         let pg = first + p;
-                        if pg < 256 {
+                        if pg / 64 < (*ubits())[i].len() {
                             (*ubits())[i][pg / 64] &= !(1u64 << (pg % 64));
                         }
                     }

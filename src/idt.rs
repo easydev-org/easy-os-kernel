@@ -466,7 +466,7 @@ fn syscall(f: &mut TrapFrame) {
             // trace, which floods the serial. Keeps guest output readable while letting the
             // VMM report VM-entry/PVH/boot progress.
             const LOG_SPAM: bool = false;
-            let show = matches!((f.rdi >> 8) & 0xff, 0xDE | 0xC7 | 0xC8 | 0xDC | 0xDB | 0xDA | 0xE0 | 0xD0 | 0xE1 | 0xFA | 0xBE | 0xCC | 0xEF);
+            let show = matches!((f.rdi >> 8) & 0xff, 0xDE | 0xC7 | 0xC8 | 0xDC | 0xDB | 0xDA | 0xE0 | 0xD0 | 0xE1 | 0xFA | 0xBE | 0xCC | 0xEF | 0xA0 | 0xB0 | 0xC0);
             if LOG_SPAM || show {
                 serial::write_str("[mk]   syscall#1 log from task ");
                 serial::write_u32(tid as u32);
