@@ -3343,8 +3343,11 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                                 // QEMU microvm appends "virtio_mmio.device=512@0xfeb00000:irq" to the kernel
                                 // cmdline; NetBSD's pv0 virtio scan reads that to find the transports (it
                                 // trusts neither ACPI nor an FDT here). Our hvm_start_info cmdline carries the
-                                // same, at base 0xFEB00000 and IRQ 5 (microvm virtio_irq_base). root=ld0a.
-                                b"console=com root=ld0a virtio_mmio.device=512@0xfeb00000:5"
+                                // same, but at base 0xF0000000 — the SAME base the VMM backs virtio-mmio at (region 0x1020 =
+                                // 0xF0000000 since PVH_GUEST is false). A 0xFEB00000 cmdline base did not match
+                                // virt_base, so every NetBSD virtio MMIO decoded to a huge offset and was dropped
+                                // (ld0 never attached). root=ld0a.
+                                b"console=com root=ld0a virtio_mmio.device=512@0xf0000000:5"
                             } else {
                                 b"console=comconsole boot_verbose=1 machdep.tsc_freq=2900000000 vfs.root.mountfrom=ufs:/dev/vtbd0 hint.uart.0.at=isa hint.uart.0.port=0x3f8 hint.uart.0.irq=4 hint.uart.0.flags=0x10 virtio_mmio.device=512@0xfeb00000:5"
                             };
