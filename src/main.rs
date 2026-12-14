@@ -6,7 +6,7 @@ extern crate alloc;
 use core::panic::PanicInfo;
 
 mod arch_asm;
-mod cpio;
+mod easyfs_ro;
 mod boot;
 mod acpi;
 mod cap;
@@ -3702,19 +3702,18 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                 serial::write_str(" size=");
                 serial::write_u64(size as u64);
                 serial::write_str("\n");
-                // The module is a cpio/initramfs archive (Linux-style) or a raw ELF.
-                let is_cpio = crate::cpio::parse(paddr, size).is_some();
-                // Find /init (in the archive) or use the whole module as an ELF.
-                let init_img: Option<(*const u8, usize)> = if is_cpio {
-                    let a = crate::cpio::parse(paddr, size).unwrap();
-                    serial::write_str("[mk]   cpio initramfs; locating /init\n");
-                    crate::cpio::find(&a, b"init")
-                        .or_else(|| crate::cpio::find(&a, b"/init"))
-                        .or_else(|| crate::cpio::find(&a, b"bin/init"))
-                        .or_else(|| crate::cpio::find(&a, b"/bin/init"))
+                // The module is an easyfs image (preferred — the SAME format as the
+                // rootfs, so there is one filesystem everywhere), or a raw ELF for
+                // the minimal "boot one program" case. Transport is a PVH module
+                // (standard). (cpio is intentionally not supported: one fs format.)
+                let is_fs = crate::easyfs_ro::is_fs(paddr, size);
+                let init_img: Option<(*const u8, usize)> = if is_fs {
+                    serial::write_str("[mk]   easyfs initramfs; locating /init\n");
+                    crate::easyfs_ro::find_init(paddr, size)
                 } else {
                     Some((paddr as *const u8, size))
                 };
+                let archive = is_fs;
                 match init_img {
                     Some((ptr, len)) => {
                         let img = unsafe { core::slice::from_raw_parts(ptr, len) };
@@ -3723,42 +3722,32 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                                 serial::write_str("[mk]   spawned root task init tid=");
                                 serial::write_u32(t as u32);
                                 serial::write_str("\n");
-                                // seL4 model: the kernel hands the root task the boot
-                                // image(s) and nothing else. If the module is a cpio
-                                // archive, copy it into a SharedRegion and grant it to
-                                // init so init can parse it and load the blk/fs/etc.
-                                // programs from it — all in userspace. The kernel never
-                                // spawns those services itself.
-                                if is_cpio {
+                                // seL4 model: hand the root task the boot image(s) and
+                                // nothing else. For an archive (easyfs/cpio) copy it
+                                // into a SharedRegion granted to init so init parses it
+                                // and loads blk/fs/etc. itself — in userspace.
+                                if archive {
                                     let pages = (size + 4095) / 4096;
                                     if let Some(rgn) = object::create_region(pages) {
                                         if let Some((phys, _)) = object::region_info(rgn) {
-                                            unsafe {
-                                                core::ptr::copy_nonoverlapping(
-                                                    paddr as *const u8, phys as *mut u8, size);
-                                            }
-                                            let _ = sched::give_cap(t, ObjKind::SharedRegion(rgn),
-                                                Rights::READ | Rights::WRITE, 0);
+                                            unsafe { core::ptr::copy_nonoverlapping(paddr as *const u8, phys as *mut u8, size); }
+                                            let _ = sched::give_cap(t, ObjKind::SharedRegion(rgn), Rights::READ | Rights::WRITE, 0);
                                             serial::write_str("[mk]   granted boot archive region to init\n");
                                         }
                                     }
                                 }
-                                // seL4-style: grant the root task caps to the standard service
-                                // endpoints (fs 50/51, blk 60/61) so init can cap_copy them to the
-                                // children it spawns. Static small-id endpoints need no object.
                                 for &ep in &[50u64, 51u64, 60u64, 61u64, 95u64] {
                                     let _ = sched::give_cap(t, ObjKind::Endpoint(ep), Rights::SEND | Rights::RECV | Rights::GRANT, 0);
                                 }
-                                serial::write_str("[mk]   granted root task service endpoint caps
-");
+                                serial::write_str("[mk]   granted root task service endpoint caps\n");
                                 padding_selftest_marker();
-                                sched::set_persistent(); // blocked idle services are live, not deadlock
+                                sched::set_persistent();
                                 sched::run();
                             }
                             None => serial::write_str("[mk] PANIC: bootstrap is not a loadable ELF\n"),
                         }
                     }
-                    None => serial::write_str("[mk] PANIC: cpio initramfs has no /init\n"),
+                    None => serial::write_str("[mk] PANIC: initramfs has no /init\n"),
                 }
             }
             None => {
