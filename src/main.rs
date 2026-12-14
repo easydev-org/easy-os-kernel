@@ -2935,7 +2935,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                 // PVH guests (FreeBSD/NetBSD) need a FADT+DSDT to load the ACPI namespace;
                 // Linux boots fine with just the MADT and its ACPI interpreter is unhappy with
                 // a minimal/partial FADT (AE_BAD_ADDRESS), so only add FADT for PVH guests.
-                const PVH_GUEST: bool = false; // true only when booting a FreeBSD/NetBSD PVH guest (keeps Linux ACPI clean)
+                const PVH_GUEST: bool = true; // true only when booting a FreeBSD/NetBSD PVH guest (keeps Linux ACPI clean)
                 unsafe {
                     let acpi = base.add(0xE0000); // RSDP in the EBDA region (identity-mapped)
                     // RSDP (v2), 36 bytes at 0xE0000
@@ -3347,7 +3347,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                                 // 0xF0000000 since PVH_GUEST is false). A 0xFEB00000 cmdline base did not match
                                 // virt_base, so every NetBSD virtio MMIO decoded to a huge offset and was dropped
                                 // (ld0 never attached). root=ld0a.
-                                b"console=com root=ld0a virtio_mmio.device=512@0xf0000000:5"
+                                b"console=com root=ld0a virtio_mmio.device=512@0xfeb00000:24"
                             } else {
                                 b"console=comconsole boot_verbose=1 machdep.tsc_freq=2900000000 vfs.root.mountfrom=ufs:/dev/vtbd0 hint.uart.0.at=isa hint.uart.0.port=0x3f8 hint.uart.0.irq=4 hint.uart.0.flags=0x10 virtio_mmio.device=512@0xfeb00000:5"
                             };
