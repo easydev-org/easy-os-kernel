@@ -3037,10 +3037,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                     // This is how the microvm bzImage (no CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES) learns
                     // about the disk transport.
                     let dsdt = base.add(0xE4000);
-                    core::ptr::write_bytes(dsdt, 0, 0x200);
+                    core::ptr::write_bytes(dsdt, 0, 0x400);
                     let wd = |o: usize, v: &[u8]| { core::ptr::copy_nonoverlapping(v.as_ptr(), dsdt.add(o), v.len()); };
                     // Build AML into a stack buffer, then copy to dsdt+36.
-                    let mut aml = [0u8; 0x120];
+                    let mut aml = [0u8; 0x200];
                     let mut al = 0usize;
                     {
                         // _CRS resource template body.
@@ -3083,15 +3083,43 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                                 nbytes = need;
                             }
                         }
-                        let mut dev = [0u8; 0xC0]; let mut dl=0usize;
+                        let mut dev = [0u8; 0x160]; let mut dl=0usize;
                         dev[dl]=0x5B; dl+=1; dev[dl]=0x82; dl+=1; // DeviceOp
                         dl += pkg(content_len, &mut dev[dl..]);
                         for &c in name { dev[dl]=c; dl+=1; }
                         for k in 0..bl { dev[dl]=body[k]; dl+=1; }
+                        // ---- COM1 (PNP0501) device: exact qemu/ACPICA encoding proven to make a Unix
+                        // uart(4) attach ttyu0 (so /dev/console is a real tty). _CRS BufferOp with
+                        // PkgLength(2+res), BytePrefix 0x0A, IO tag 0x47 (min==max==0x3F8, align1,len8),
+                        // IRQNoFlags 0x22 with 2-byte MASK (1<<4 = IRQ4).
+                        {
+                            let mut cb = [0u8; 0x80]; let mut cl=0usize;
+                            macro_rules! cbp { ($b:expr) => { cb[cl]=$b; cl+=1; }; }
+                            macro_rules! cbs { ($x:expr) => { for &c in $x { cb[cl]=c; cl+=1; } }; }
+                            cbp!(0x08); cbs!(b"_HID"); cbp!(0x0D); cbs!(b"PNP0501"); cbp!(0x00);
+                            cbp!(0x08); cbs!(b"_STA"); cbp!(0x0A); cbp!(0x0F);
+                            cbp!(0x08); cbs!(b"_UID"); cbp!(0x0A); cbp!(0x01);
+                            cbp!(0x08); cbs!(b"_CRS");
+                            let mut res = [0u8; 16]; let mut rl=0usize;
+                            res[rl]=0x47; rl+=1; res[rl]=0x01; rl+=1;
+                            res[rl]=0xF8; res[rl+1]=0x03; rl+=2;
+                            res[rl]=0xF8; res[rl+1]=0x03; rl+=2;
+                            res[rl]=0x01; rl+=1; res[rl]=0x08; rl+=1;
+                            res[rl]=0x22; rl+=1; res[rl]=0x10; res[rl+1]=0x00; rl+=2;
+                            res[rl]=0x79; rl+=1; res[rl]=0x00; rl+=1;
+                            let bl2 = 2 + rl;
+                            cbp!(0x11); cbp!((bl2 + 1) as u8);
+                            cbp!(0x0A); cbp!(rl as u8); cbs!(&res[..rl]);
+                            let cname = b"COM1"; let cclen = cname.len() + cl;
+                            dev[dl]=0x5B; dl+=1; dev[dl]=0x82; dl+=1;
+                            dl += pkg(cclen, &mut dev[dl..]);
+                            for &c in cname { dev[dl]=c; dl+=1; }
+                            for k in 0..cl { dev[dl]=cb[k]; dl+=1; }
+                        }
                         // Now wrap in Scope(\_SB): 0x10 ScopeOp, pkglen(name+dev), name "\_SB_", dev.
                         let sname = [0x5Cu8,0x5F,0x53,0x42,0x5F]; // "\_SB_" = RootChar + NameSeg _SB_ (5 bytes)
                         let scope_content = sname.len() + dl;
-                        let mut out = [0u8; 0xD0]; let mut ol=0usize;
+                        let mut out = [0u8; 0x180]; let mut ol=0usize;
                         out[ol]=0x10; ol+=1; // ScopeOp
                         ol += pkg(scope_content, &mut out[ol..]);
                         for &c in &sname { out[ol]=c; ol+=1; }
