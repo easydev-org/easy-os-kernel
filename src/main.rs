@@ -225,6 +225,9 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     // (Product kernel compiles none of this; it boots a bootstrap from a PVH
     //  module instead. Only --cfg selftest builds these embedded test ELFs.)
     let mut have_vmx = false;
+    let mut recv_tid: usize = 0;
+    let mut fpu_tid: usize = 0;
+    let _ = (&mut recv_tid, &mut fpu_tid);
     #[cfg(selftest)]
     {
     // ---- Stage 1a: Intel VMX probe (falsifiable "can we do VT-x here?") ----
@@ -447,7 +450,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         core::slice::from_raw_parts(s, e as usize - s as usize)
     };
 
-    let recv_tid = sched::spawn(rimg).expect("spawn recv task");
+    recv_tid = sched::spawn(rimg).expect("spawn recv task");
     let send_tid = sched::spawn(simg).expect("spawn send task");
     sched::give_cap(recv_tid, ObjKind::Endpoint(1), Rights::RECV, 0);
     sched::give_cap(send_tid, ObjKind::Endpoint(1), Rights::SEND | Rights::GRANT, 0);
@@ -469,7 +472,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         let e = &_binary_build_fputest_elf_end as *const u8;
         core::slice::from_raw_parts(s, e as usize - s as usize)
     };
-    let fpu_tid = sched::spawn(fpimg).expect("spawn fputest task");
+    fpu_tid = sched::spawn(fpimg).expect("spawn fputest task");
 
     serial::write_str("[mk]   spawned recv_task=");
     serial::write_u32(recv_tid as u32);
