@@ -1128,7 +1128,7 @@ fn syscall(f: &mut TrapFrame) {
                     match crate::object::create_full(crate::object::ObjType::Device, base, len) {
                         Some(id) => {
                             let kind = crate::cap::ObjKind::Device(id);
-                            match unsafe { sched::task_mut_ref(tid).caps.mint(kind, crate::cap::Rights::READ | crate::cap::Rights::WRITE, 0) } {
+                            match unsafe { sched::task_mut_ref(tid).caps.mint(kind, crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0) } {
                                 Some(slot) => {
                                     unsafe { sched::task_mut_ref(tid).last_obj = id };
                                     slot as u64

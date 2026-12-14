@@ -3696,32 +3696,63 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         serial::write_str("[mk] product boot: loading bootstrap from PVH module\n");
         match bootstrap_mod {
             Some((paddr, size)) => {
+                let size = size as usize;
                 serial::write_str("[mk]   bootstrap module paddr=");
                 serial::write_hex(paddr);
                 serial::write_str(" size=");
-                serial::write_u64(size);
+                serial::write_u64(size as u64);
                 serial::write_str("\n");
-                // The module is either a cpio/initramfs archive (find /init inside,
-                // Linux-style) or a raw stripped ELF (backward compat).
-                let img: Option<(*const u8, usize)> = if let Some(archive) = crate::cpio::parse(paddr, size as usize) {
-                    serial::write_str("[mk]   module is a cpio initramfs; locating /init\n");
-                    crate::cpio::find(&archive, b"init")
-                        .or_else(|| crate::cpio::find(&archive, b"/init"))
-                        .or_else(|| crate::cpio::find(&archive, b"bin/init"))
-                        .or_else(|| crate::cpio::find(&archive, b"/bin/init"))
+                // The module is a cpio/initramfs archive (Linux-style) or a raw ELF.
+                let is_cpio = crate::cpio::parse(paddr, size).is_some();
+                // Find /init (in the archive) or use the whole module as an ELF.
+                let init_img: Option<(*const u8, usize)> = if is_cpio {
+                    let a = crate::cpio::parse(paddr, size).unwrap();
+                    serial::write_str("[mk]   cpio initramfs; locating /init\n");
+                    crate::cpio::find(&a, b"init")
+                        .or_else(|| crate::cpio::find(&a, b"/init"))
+                        .or_else(|| crate::cpio::find(&a, b"bin/init"))
+                        .or_else(|| crate::cpio::find(&a, b"/bin/init"))
                 } else {
-                    Some((paddr as *const u8, core::cmp::min(size, 8 * 1024 * 1024) as usize))
+                    Some((paddr as *const u8, size))
                 };
-                match img {
+                match init_img {
                     Some((ptr, len)) => {
                         let img = unsafe { core::slice::from_raw_parts(ptr, len) };
                         match sched::spawn(img) {
                             Some(t) => {
-                                serial::write_str("[mk]   spawned bootstrap init tid=");
+                                serial::write_str("[mk]   spawned root task init tid=");
                                 serial::write_u32(t as u32);
                                 serial::write_str("\n");
+                                // seL4 model: the kernel hands the root task the boot
+                                // image(s) and nothing else. If the module is a cpio
+                                // archive, copy it into a SharedRegion and grant it to
+                                // init so init can parse it and load the blk/fs/etc.
+                                // programs from it — all in userspace. The kernel never
+                                // spawns those services itself.
+                                if is_cpio {
+                                    let pages = (size + 4095) / 4096;
+                                    if let Some(rgn) = object::create_region(pages) {
+                                        if let Some((phys, _)) = object::region_info(rgn) {
+                                            unsafe {
+                                                core::ptr::copy_nonoverlapping(
+                                                    paddr as *const u8, phys as *mut u8, size);
+                                            }
+                                            let _ = sched::give_cap(t, ObjKind::SharedRegion(rgn),
+                                                Rights::READ | Rights::WRITE, 0);
+                                            serial::write_str("[mk]   granted boot archive region to init\n");
+                                        }
+                                    }
+                                }
+                                // seL4-style: grant the root task caps to the standard service
+                                // endpoints (fs 50/51, blk 60/61) so init can cap_copy them to the
+                                // children it spawns. Static small-id endpoints need no object.
+                                for &ep in &[50u64, 51u64, 60u64, 61u64] {
+                                    let _ = sched::give_cap(t, ObjKind::Endpoint(ep), Rights::SEND | Rights::RECV | Rights::GRANT, 0);
+                                }
+                                serial::write_str("[mk]   granted root task service endpoint caps
+");
                                 padding_selftest_marker();
-                                sched::set_persistent(); // product system: idle services are live, not deadlock
+                                sched::set_persistent(); // blocked idle services are live, not deadlock
                                 sched::run();
                             }
                             None => serial::write_str("[mk] PANIC: bootstrap is not a loadable ELF\n"),
