@@ -3180,6 +3180,12 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                         *mpc.add(o+1) = 0;      // bus id 0
                         wb(o+2, b"ISA   ");
                         o += 8;
+                        // One PCI bus (bus id 1): the virtio-mmio block IRQ (GSI 24) is described as a
+                        // PCI INTSRC below so NetBSD binds it (else "interrupting on -1").
+                        *mpc.add(o+0) = 1;      // MP_BUS
+                        *mpc.add(o+1) = 1;      // bus id 1
+                        wb(o+2, b"PCI   ");
+                        o += 8;
                         // One IOAPIC at 0xFEC00000.
                         // MpcIoapic: type(0) apicid(1) apicver(2) flags(3) apicaddr(4..8) = 8 bytes
                         *mpc.add(o+0) = 2;      // MP_IOAPIC
@@ -3201,12 +3207,23 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                             *mpc.add(o+7) = i;   // dest ioapic pin
                             o += 8;
                         }
+                        // GSI 24: the virtio-mmio block IRQ (cmdline virtio_mmio.device=...:24). Without
+                        // this MP INTSRC, NetBSD reports "interrupting on -1" (no IRQ mapping). Declare
+                        // it PCI/active-high/edge so NetBSD binds the virtio IRQ.
+                        *mpc.add(o+0) = 3;   // MP_INTSRC
+                        *mpc.add(o+1) = 0;   // MP_INT
+                        wu16(o+2, 0x000c);   // active-high | edge-triggered (PCI)
+                        *mpc.add(o+4) = 1;   // src bus 1 (PCI)
+                        *mpc.add(o+5) = 24;  // src bus irq 24
+                        *mpc.add(o+6) = 2;   // dest ioapic id
+                        *mpc.add(o+7) = 24;  // dest ioapic pin 24
+                        o += 8;
                         // LINT0 = ExtINT, LINT1 = NMI.
                         // MpcLintsrc: type(0) irqtype(1) irqflag(2..4) srcbusid(4) srcbusirq(5)
                         //             destapic(6) destapiclint(7) = 8 bytes
                         *mpc.add(o+0) = 4; *mpc.add(o+1) = 3; wu16(o+2,0); *mpc.add(o+4)=0; *mpc.add(o+5)=0; *mpc.add(o+6)=0; *mpc.add(o+7)=0; o += 8; // ExtINT
                         *mpc.add(o+0) = 4; *mpc.add(o+1) = 1; wu16(o+2,0); *mpc.add(o+4)=0; *mpc.add(o+5)=0; *mpc.add(o+6)=0xFF; *mpc.add(o+7)=1; o += 8; // NMI
-                        let entry_count: u16 = 1 + 1 + 1 + 16 + 2;
+                        let entry_count: u16 = 1 + 2 + 1 + 17 + 2; // cpu + {ISA,PCI} buses + ioapic + {16 ISA +1 PCI(24)} intsrc + 2 lint
                         // Config table header (44 bytes).
                         wb(0, b"PCMP");
                         wu16(4, o as u16);   // table length
