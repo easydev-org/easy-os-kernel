@@ -2414,7 +2414,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             let e = &_binary_build_fsdiskclient_elf_end as *const u8;
             core::slice::from_raw_parts(s, e as usize - s as usize)
         };
-        let fs_tid = sched::spawn(fs_img).expect("spawn fsdisk server");
+        let fs_tid = sched::spawn(fs_img).expect("spawn disk fs server (easyfs)");
         let fc_tid = sched::spawn(fc_img).expect("spawn fsdisk client");
         let dpage = spawn_blkdriver().expect("spawn blk driver for fs");
         // fs server: 0=clock, 1=page, 2=ep50 RECV, 3=ep51 SEND, 4=ep60 SEND(drv), 5=ep61 RECV(drv)
@@ -3826,8 +3826,6 @@ extern "C" {
     static _binary_build_m2test_rs_elf_end: u8;
     static _binary_build_easyfs_rs_elf_start: u8;
     static _binary_build_easyfs_rs_elf_end: u8;
-    static _binary_build_fsdisk_elf_start: u8;
-    static _binary_build_fsdisk_elf_end: u8;
     static _binary_build_fsdiskclient_elf_start: u8;
     static _binary_build_fsdiskclient_elf_end: u8;
     static _binary_build_memfs_elf_start: u8;

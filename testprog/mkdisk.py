@@ -1,61 +1,71 @@
 #!/usr/bin/env python3
-"""Build a 1 MiB disk image with a tiny easyfs layout supporting multi-sector files.
+"""Build a 1 MiB easyfs v3 disk image (self-test disk).
 
-Sector 0 (superblock + file table):
-  [0:8]   magic "EASYFS01"
-  [8:16]  file count (u64 LE)
-  [16:]   file entries, 64 bytes each:
-            name[32]
-            data_sector (u64) at +32
-            length      (u64) at +40
-
-File data is laid out sequentially starting at sector 1; each file occupies
-ceil(length/512) sectors (multi-sector supported).
+Layout (identical to tools/mkfs.py — the single on-disk format now):
+  sector 0: superblock + file table
+    [0:8]   magic "EASYFS03"
+    [8:16]  entry count (u64 LE)
+    [16:]   entries, 64 bytes each: name[48], data_sector(u64)@48, length(u64)@56
+            (length bit63 = directory flag)
+  file data laid sequentially from sector 1.
 """
-import struct, sys
+import os
+import struct
+import sys
 
 SECTOR = 512
-# A deliberately >512-byte file (3 sectors) plus small ones.
+MAGIC = b"EASYFS03"
+NAME_FIELD = 48
+DSEC_OFF = 48
+LEN_OFF = 56
+ENTRY = 64
+TABLE_OFF = 16
+DIR_BIT = 1 << 63
+
+# A deliberately >512-byte file (multi-sector) plus small ones, and a directory.
 FILES = [
-    ("welcome.txt", b"hello from easyos fs\n"),
-    ("caps.txt", b"capability filesystem\n"),
-    ("zerocopy.txt", b"zero-copy data plane\n"),
-    # 4th file: multi-sector (>2 KiB) so multi-sector reads can be tested.
-    ("big.txt", b"multi-sector file line one\n" + b"padding-" * 400),
+    ("/welcome.txt", b"hello from easyos fs\n", False),
+    ("/caps.txt", b"capability filesystem\n", False),
+    ("/zerocopy.txt", b"zero-copy data plane\n", False),
+    # multi-sector (>2 KiB) so multi-sector reads can be tested.
+    ("/big.txt", b"multi-sector file line one\n" + b"padding-" * 400, False),
+    ("/bin", b"", True),  # a directory entry (DIR bit, no data)
 ]
-import os
 _H = os.environ.get("EASY_HELLO_ELF")
 if _H and os.path.exists(_H):
-    FILES.append(("/bin/hello", open(_H, "rb").read()))
+    FILES.append(("/bin/hello", open(_H, "rb").read(), False))
 _M = os.environ.get("EASY_M3ARGV_ELF")
 if _M and os.path.exists(_M):
-    FILES.append(("/bin/m3argv", open(_M, "rb").read()))
+    FILES.append(("/bin/m3argv", open(_M, "rb").read(), False))
+
 
 def main(path):
-    img = bytearray(SECTOR)  # sector 0 superblock placeholder
-    # superblock
-    img[0:8] = b"EASYFS01"
-    struct.pack_into("<Q", img, 8, len(FILES))
-    cursector = 1
-    for i, (name, content) in enumerate(FILES):
-        entry = bytearray(64)
-        nb = name.encode()[:31]
-        entry[0:len(nb)] = nb
-        struct.pack_into("<Q", entry, 32, cursector)
-        struct.pack_into("<Q", entry, 40, len(content))
-        img[16 + i*64: 16 + i*64 + 64] = entry
-        # write data sector(s)
-        off = cursector * SECTOR
-        need = off + ((len(content) + SECTOR - 1)//SECTOR)*SECTOR
-        if len(img) < need:
-            img.extend(b"\x00" * (need - len(img)))
-        img[off:off+len(content)] = content
-        cursector += (len(content) + SECTOR - 1)//SECTOR
-    if len(img) < 1024*1024:
-        img.extend(b"\x00" * (1024*1024 - len(img)))
+    # Compute the data placement first so the table can be written once.
+    data_start = (TABLE_OFF + len(FILES) * ENTRY + SECTOR - 1) // SECTOR
+    placements = []
+    cur = data_start
+    for name, data, is_dir in FILES:
+        placements.append((name, data, is_dir, cur))
+        if not is_dir:
+            cur += (len(data) + SECTOR - 1) // SECTOR
+    total = max(cur, data_start)
+
+    img = bytearray(total * SECTOR)
+    img[0:8] = MAGIC
+    struct.pack_into("<Q", img, 8, len(placements))
+    for i, (name, data, is_dir, dsec) in enumerate(placements):
+        off = TABLE_OFF + i * ENTRY
+        nb = name.encode()[:NAME_FIELD]
+        img[off:off + len(nb)] = nb
+        struct.pack_into("<Q", img, off + DSEC_OFF, dsec)
+        struct.pack_into("<Q", img, off + LEN_OFF, (DIR_BIT if is_dir else len(data)))
+        if not is_dir and data:
+            img[dsec * SECTOR: dsec * SECTOR + len(data)] = data
+
     with open(path, "wb") as f:
         f.write(img)
-    print(f"wrote {path}: {len(img)} bytes, {len(FILES)} files")
+    print(f"wrote {path}: {len(img)} bytes, {len(placements)} entries (easyfs v3)")
+
 
 if __name__ == "__main__":
     main(sys.argv[1] if len(sys.argv) > 1 else "build/disk.img")

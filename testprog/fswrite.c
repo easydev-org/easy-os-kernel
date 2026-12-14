@@ -26,10 +26,19 @@
 #define DRV_REP 61
 #define REQ_EP 50
 #define REP_EP 51
-#define MAX_FILES 8
+/* flush_super writes ONLY sector 0 (512 B), so the table must fit one sector:
+ * TABLE_OFF(16) + MAX_FILES*64 <= 512  =>  MAX_FILES <= 7. */
+#define MAX_FILES 7
 #define NAME_OFF 1024
-#define DIR_ENTRY 40
+#define DIR_ENTRY 40       /* IPC ls entry: name[32] + length(u64) */
 #define SECSIZE 512
+/* easyfs v3 on-disk entry geometry (must match tools/mkfs.py / easyfs_rs). */
+#define NAME_FIELD 48
+#define DSEC_OFF   48
+#define LEN_OFF    56
+#define ENTRY      64
+#define TABLE_OFF  16
+#define DIR_BIT    (1UL << 63)
 
 static inline long sc1(long n, long a) {
     long r;
@@ -72,7 +81,7 @@ static void wr64(unsigned char *p, unsigned long v) {
     for (int i = 0; i < 8; i++) { p[i] = (unsigned char)(v & 0xff); v >>= 8; }
 }
 
-struct entry { unsigned long data_sector, length; char name[32]; };
+struct entry { unsigned long data_sector, length; char name[NAME_FIELD]; };
 
 static struct entry ents[MAX_FILES];
 static unsigned long count;
@@ -80,13 +89,13 @@ static unsigned long count;
 /* Build the superblock into the page and write it to sector 0. */
 static long flush_super(volatile unsigned char *page) {
     for (int i = 0; i < SECSIZE; i++) page[i] = 0;
-    page[0]='E';page[1]='A';page[2]='S';page[3]='Y';page[4]='F';page[5]='S';page[6]='0';page[7]='1';
+    page[0]='E';page[1]='A';page[2]='S';page[3]='Y';page[4]='F';page[5]='S';page[6]='0';page[7]='3';
     wr64((unsigned char*)(page + 8), count);
     for (unsigned long i = 0; i < count; i++) {
-        unsigned char *e = (unsigned char*)(page + 16 + i*64);
-        for (int k = 0; k < 32; k++) e[k] = (unsigned char)ents[i].name[k];
-        wr64(e + 32, ents[i].data_sector);
-        wr64(e + 40, ents[i].length);
+        unsigned char *e = (unsigned char*)(page + TABLE_OFF + i*ENTRY);
+        for (int k = 0; k < NAME_FIELD; k++) e[k] = (unsigned char)ents[i].name[k];
+        wr64(e + DSEC_OFF, ents[i].data_sector);
+        wr64(e + LEN_OFF, ents[i].length);
     }
     return drv_write(0, 0);   /* flush superblock (page slot 0) to sector 0 */
 }
@@ -99,14 +108,15 @@ long _start(void) {
 
     long rc = drv_read(0, 0);
     if (rc != 0) { sys_log(0xABAD); sys_exit(); }
-    if (!(page[0]=='E'&&page[1]=='A'&&page[2]=='S'&&page[3]=='Y')) { sys_log(0xABAD); sys_exit(); }
+    if (!(page[0]=='E'&&page[1]=='A'&&page[2]=='S'&&page[3]=='Y'&&
+          page[4]=='F'&&page[5]=='S'&&page[6]=='0'&&page[7]=='3')) { sys_log(0xABAD); sys_exit(); }
     count = rd64((const unsigned char*)(page + 8));
     if (count > MAX_FILES) count = MAX_FILES;
     for (unsigned long i = 0; i < count; i++) {
-        const unsigned char *e = (const unsigned char*)(page + 16 + i*64);
-        ents[i].data_sector = rd64(e + 32);
-        ents[i].length = rd64(e + 40);
-        for (int k = 0; k < 32; k++) ents[i].name[k] = (char)e[k];
+        const unsigned char *e = (const unsigned char*)(page + TABLE_OFF + i*ENTRY);
+        ents[i].data_sector = rd64(e + DSEC_OFF);
+        ents[i].length = rd64(e + LEN_OFF);
+        for (int k = 0; k < NAME_FIELD; k++) ents[i].name[k] = (char)e[k];
     }
     sys_log(0xA002);                         /* FS_WR_PARSED */
     sys_log(0xA100 + (long)count);
@@ -134,11 +144,17 @@ long _start(void) {
         if (req == -4) {                     /* create begin */
             if (count >= MAX_FILES) { sc3(SYS_SEND, REP_EP, 0, -1); continue; }
             struct entry *e = &ents[count];
-            for (int k = 0; k < 32; k++) e->name[k] = (char)page[k];
+            for (int k = 0; k < NAME_FIELD; k++) e->name[k] = 0;
+            /* create protocol: name is page[0..32], length at page[32..40]. */
+            for (int k = 0; k < 32; k++) {
+                e->name[k] = (char)page[k];
+                if (!page[k]) break;
+            }
             e->length = rd64((const unsigned char*)(page + 32));
-            /* allocate a data sector after all existing files' data */
+            /* allocate a data sector past every existing FILE's data (dirs use none) */
             unsigned long cursor = 1;
             for (unsigned long j = 0; j < count; j++) {
+                if (ents[j].length & DIR_BIT) continue;
                 unsigned long ns = (ents[j].length + SECSIZE - 1) / SECSIZE;
                 if (ns == 0) ns = 1;
                 unsigned long endj = ents[j].data_sector + ns;

@@ -44,7 +44,7 @@ long _start(void) {
     /* sector 0: expect the disk marker. */
     sc3(SYS_SEND, REQ_EP, 0, -1);
     long rc0 = sc1(SYS_RECV, REP_EP);
-    if (rc0 == 0 && starts_with(page, "EASYFS01")) ok++;
+    if (rc0 == 0 && starts_with(page, "EASYFS03")) ok++;
 
     /* sector 1: just request it (content unspecified) to exercise the path. */
     sc3(SYS_SEND, REQ_EP, 1, -1);
