@@ -221,9 +221,14 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         serial::write_u32(sc_ok as u32);
         serial::write_str("\n");
     }
+    // ---- Self-test region: VMX probe + SMP demo + ELF-loader/IPC/FU tests ----
+    // (Product kernel compiles none of this; it boots a bootstrap from a PVH
+    //  module instead. Only --cfg selftest builds these embedded test ELFs.)
+    let mut have_vmx = false;
+    #[cfg(selftest)]
+    {
     // ---- Stage 1a: Intel VMX probe (falsifiable "can we do VT-x here?") ----
     serial::write_str("[mk] VMX probe (Stage 1a)\n");
-    let mut have_vmx = false;
     {
         let p = vmx::probe();
         have_vmx = p.cpuid_vmx && p.vmxon_ok;
@@ -496,6 +501,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         }
     }
 
+    }
     // Program the PIT at 100 Hz and enable interrupts for preemption.
     timer::init(100);
     clock::init(100);
@@ -509,6 +515,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
 
     // Declarative desktop mode: if the boot cmdline requests it, declare the
     // desktop in a manifest and let ring-3 init activate it (never returns).
+    #[cfg(selftest)]
     if boot::cmdline_has(start_info, "desktop") {
         desktop_boot();
     }
@@ -519,6 +526,53 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     // (default) omits it entirely so none of that payload is linked in.
     #[cfg(selftest)]
     {
+
+    // M3: SERVICE MANAGER — spawn-by-path + argv delivery via the startup channel.
+    // Starts blk driver + easyfs + servman; a client tells servman to spawn
+    // "/bin/m3argv" with argv=["hello-argv"]. servman loads the ELF from VFS, fills a
+    // startup page with argv, spawns, and MAP_INTOs the startup page at STARTUP_VA;
+    // the child reads argv from there and logs M3_ARGV(0xDE30). Then the client LSes
+    // servman's process table. Proves spawn-by-path + argv + process-tree (P0-2).
+    serial::write_str("[mk] M3-SVCMAN: spawn-by-path + argv via startup channel\n");
+    { let cr3 = crate::paging::read_cr3(); let mut p = 0xfeb0_0000u64; while p < 0xfeb0_4000 { crate::paging::map_mmio(cr3, p); p += 0x1000; } } // M3: map virtio-mmio window for the blk driver
+    {
+        let dpage = spawn_blkdriver().expect("blk driver for M3");
+        let shared_page = object::create(object::ObjType::SharedPage).expect("fs page for M3");
+        let startup_page = object::create(object::ObjType::SharedPage).expect("startup page for M3");
+
+        let fs_img = unsafe { core::slice::from_raw_parts(_binary_build_easyfs_rs_elf_start as *const u8, _binary_build_easyfs_rs_elf_end as usize - _binary_build_easyfs_rs_elf_start as usize) };
+        let fs_tid = sched::spawn(fs_img).expect("spawn easyfs (M3)");
+        sched::give_cap(fs_tid, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(50), Rights::RECV, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(51), Rights::SEND, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(60), Rights::SEND, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(61), Rights::RECV, 0);
+
+        let svm_img = unsafe { core::slice::from_raw_parts(_binary_build_servman_rs_elf_start as *const u8, _binary_build_servman_rs_elf_end as usize - _binary_build_servman_rs_elf_start as usize) };
+        let svm = sched::spawn(svm_img).expect("spawn servman (M3)");
+        // servman: SharedPage#0 = fs data page (same as fs), #1 = startup page it owns.
+        sched::give_cap(svm, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
+        sched::give_cap(svm, ObjKind::SharedPage(startup_page), Rights::READ | Rights::WRITE, 0);
+        sched::give_cap(svm, ObjKind::Endpoint(50), Rights::SEND, 0);
+        sched::give_cap(svm, ObjKind::Endpoint(51), Rights::RECV, 0);
+        sched::give_cap(svm, ObjKind::Endpoint(90), Rights::RECV, 0);
+        sched::give_cap(svm, ObjKind::Endpoint(91), Rights::SEND, 0);
+
+        let tst_img = unsafe { core::slice::from_raw_parts(_binary_build_servman_test_rs_elf_start as *const u8, _binary_build_servman_test_rs_elf_end as usize - _binary_build_servman_test_rs_elf_start as usize) };
+        let tst = sched::spawn(tst_img).expect("spawn servman_test (M3)");
+        // client: SharedPage#0 = request/fs page (same page as servman/fs).
+        sched::give_cap(tst, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
+        sched::give_cap(tst, ObjKind::Endpoint(90), Rights::SEND, 0);
+        sched::give_cap(tst, ObjKind::Endpoint(91), Rights::RECV, 0);
+        let _ = shared_page;
+        serial::write_str("[mk]   M3 session (servman spawns /bin/m3argv with argv):\n");
+        sched::run();
+    }
+    pass(
+        idt::M3_OK.load(core::sync::atomic::Ordering::SeqCst),
+        "M3: service manager spawned a program BY PATH with argv + process table",
+    );
+
 
     // The clock page is now mapped read-only in every task address space.
     let ccimg = unsafe {
@@ -2479,50 +2533,6 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         "M2 VFS: open(create)+write+readback of a file on disk (fd path)",
     );
 
-    // M3: SERVICE MANAGER — spawn-by-path + argv delivery via the startup channel.
-    // Starts blk driver + easyfs + servman; a client tells servman to spawn
-    // "/bin/m3argv" with argv=["hello-argv"]. servman loads the ELF from VFS, fills a
-    // startup page with argv, spawns, and MAP_INTOs the startup page at STARTUP_VA;
-    // the child reads argv from there and logs M3_ARGV(0xDE30). Then the client LSes
-    // servman's process table. Proves spawn-by-path + argv + process-tree (P0-2).
-    serial::write_str("[mk] M3-SVCMAN: spawn-by-path + argv via startup channel\n");
-    {
-        let dpage = spawn_blkdriver().expect("blk driver for M3");
-        let shared_page = object::create(object::ObjType::SharedPage).expect("fs page for M3");
-        let startup_page = object::create(object::ObjType::SharedPage).expect("startup page for M3");
-
-        let fs_img = unsafe { core::slice::from_raw_parts(_binary_build_easyfs_rs_elf_start as *const u8, _binary_build_easyfs_rs_elf_end as usize - _binary_build_easyfs_rs_elf_start as usize) };
-        let fs_tid = sched::spawn(fs_img).expect("spawn easyfs (M3)");
-        sched::give_cap(fs_tid, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(fs_tid, ObjKind::Endpoint(50), Rights::RECV, 0);
-        sched::give_cap(fs_tid, ObjKind::Endpoint(51), Rights::SEND, 0);
-        sched::give_cap(fs_tid, ObjKind::Endpoint(60), Rights::SEND, 0);
-        sched::give_cap(fs_tid, ObjKind::Endpoint(61), Rights::RECV, 0);
-
-        let svm_img = unsafe { core::slice::from_raw_parts(_binary_build_servman_rs_elf_start as *const u8, _binary_build_servman_rs_elf_end as usize - _binary_build_servman_rs_elf_start as usize) };
-        let svm = sched::spawn(svm_img).expect("spawn servman (M3)");
-        // servman: SharedPage#0 = fs data page (same as fs), #1 = startup page it owns.
-        sched::give_cap(svm, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(svm, ObjKind::SharedPage(startup_page), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(svm, ObjKind::Endpoint(50), Rights::SEND, 0);
-        sched::give_cap(svm, ObjKind::Endpoint(51), Rights::RECV, 0);
-        sched::give_cap(svm, ObjKind::Endpoint(90), Rights::RECV, 0);
-        sched::give_cap(svm, ObjKind::Endpoint(91), Rights::SEND, 0);
-
-        let tst_img = unsafe { core::slice::from_raw_parts(_binary_build_servman_test_rs_elf_start as *const u8, _binary_build_servman_test_rs_elf_end as usize - _binary_build_servman_test_rs_elf_start as usize) };
-        let tst = sched::spawn(tst_img).expect("spawn servman_test (M3)");
-        // client: SharedPage#0 = request/fs page (same page as servman/fs).
-        sched::give_cap(tst, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(tst, ObjKind::Endpoint(90), Rights::SEND, 0);
-        sched::give_cap(tst, ObjKind::Endpoint(91), Rights::RECV, 0);
-        let _ = shared_page;
-        serial::write_str("[mk]   M3 session (servman spawns /bin/m3argv with argv):\n");
-        sched::run();
-    }
-    pass(
-        idt::M3_OK.load(core::sync::atomic::Ordering::SeqCst),
-        "M3: service manager spawned a program BY PATH with argv + process table",
-    );
 
     // M21: multiple, coexisting filesystem servers, selected purely by capability
     // set. One client mounts BOTH a disk easyfs server and an in-memory memfs
@@ -3673,9 +3683,39 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
 
     #[cfg(not(selftest))]
     {
-        // Product kernel: if a desktop was requested, desktop_boot() already ran
-        // (and never returned). Otherwise there is nothing to do but idle.
-        serial::write_str("[mk] easyos running (product kernel; no self-tests)\n");
+        // Product kernel: load the bootstrap image from a PVH boot module (qemu
+        // `-initrd`, or any PVH bootloader-provided module) and run it. The kernel
+        // embeds NO user programs; the bootstrap (init) then loads all services
+        // from the rootfs. This is the Linux/Genode/seL4 model: kernel is just the
+        // kernel; userland arrives as a separate module.
+        serial::write_str("[mk] product boot: loading bootstrap from PVH module\n");
+        match boot::module(start_info, 0) {
+            Some((paddr, size)) => {
+                serial::write_str("[mk]   bootstrap module paddr=");
+                serial::write_hex(paddr);
+                serial::write_str(" size=");
+                serial::write_u64(size);
+                serial::write_str("\n");
+                let img = unsafe {
+                    core::slice::from_raw_parts(paddr as *const u8, core::cmp::min(size, 8 * 1024 * 1024) as usize)
+                };
+                match sched::spawn(img) {
+                    Some(t) => {
+                        serial::write_str("[mk]   spawned bootstrap init tid=");
+                        serial::write_u32(t as u32);
+                        serial::write_str("\n");
+                        padding_selftest_marker();
+                        sched::run();
+                    }
+                    None => {
+                        serial::write_str("[mk] PANIC: bootstrap module is not a loadable ELF\n");
+                    }
+                }
+            }
+            None => {
+                serial::write_str("[mk] no PVH module present; provide bootstrap via -initrd\n");
+            }
+        }
     }
 
     serial::write_str("\nRUST-MK-M1-OK\n");
@@ -3684,6 +3724,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         unsafe { core::arch::asm!("hlt", options(nomem, nostack)) }
     }
 }
+
+
+#[cfg(not(selftest))]
+fn padding_selftest_marker() {}
 
 extern "C" {
     static _binary_testprog_bzImage_bin_start: u8;
@@ -4077,6 +4121,7 @@ fn panic(info: &PanicInfo) -> ! {
 /// mints the generic capsule capabilities (fb region, input ring, notifications,
 /// device caps) and hands them to init; init decides who gets what. Never returns
 /// (persistent services keep the system alive = a running desktop).
+#[cfg(selftest)]
 fn desktop_boot() -> ! {
     serial::write_str("[mk] DESKTOP MODE: declarative manifest + ring-3 init\n");
     // Map the virtio-mmio window (0xfeb00000, 32 slots) into the kernel CR3 so the

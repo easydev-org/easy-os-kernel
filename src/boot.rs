@@ -150,3 +150,35 @@ pub fn cmdline_has(start_info: u64, word: &str) -> bool {
     }
     false
 }
+
+/// A PVH boot module (e.g. an initrd / bootstrap image loaded by `qemu -initrd`).
+/// Per the PVH spec each entry in the module list is `{ paddr: u64, size: u64,
+/// reserved: u64 }`. Returns module index `i` as a (paddr, size) pair, or None.
+pub fn module(start_info: u64, i: usize) -> Option<(u64, u64)> {
+    if start_info == 0 {
+        return None;
+    }
+    let si = unsafe { &*(start_info as *const HvmStartInfo) };
+    if si.magic != PVH_MAGIC || si.modlist_paddr == 0 || i >= si.nr_modules as usize {
+        return None;
+    }
+    let e = (si.modlist_paddr as usize + i * 24) as *const u64;
+    let paddr = unsafe { core::ptr::read_volatile(e) };
+    let size = unsafe { core::ptr::read_volatile(e.add(1)) };
+    if paddr == 0 || size == 0 {
+        return None;
+    }
+    Some((paddr, size))
+}
+
+/// Number of PVH boot modules.
+pub fn module_count(start_info: u64) -> usize {
+    if start_info == 0 {
+        return 0;
+    }
+    let si = unsafe { &*(start_info as *const HvmStartInfo) };
+    if si.magic != PVH_MAGIC {
+        return 0;
+    }
+    si.nr_modules as usize
+}
