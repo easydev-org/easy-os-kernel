@@ -1210,6 +1210,21 @@ fn ep(idx: u64) -> &'static mut Endpoint {
     unsafe { &mut EPS[i] }
 }
 
+/// Map a small logical endpoint id (used only by the kernel self-tests) to a
+/// real Endpoint OBJECT id, creating and caching it on first use. Archived with
+/// the self-test snapshot: the product path never calls this (no numeric ids).
+pub fn ep_for(logical: u64) -> u64 {
+    if logical >= 1024 { return logical; } // already an object id (or sentinel)
+    static mut EPFOR: [u64; 1024] = [0u64; 1024];
+    unsafe {
+        let slot = &mut EPFOR[logical as usize];
+        if *slot == 0 {
+            *slot = crate::object::create(crate::object::ObjType::Endpoint).unwrap_or(u64::MAX);
+        }
+        *slot
+    }
+}
+
 /// Resolve an IPC endpoint argument from user space to its rendezvous key. The
 /// kernel/test's static endpoints use small numbers (used directly); a
 /// dynamically-created Endpoint object has a high id (>= OBJ_ID_BASE) and is

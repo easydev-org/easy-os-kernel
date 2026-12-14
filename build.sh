@@ -267,10 +267,15 @@ link_kernel "" "kernel.elf"
 # default (it is ~36MB and irrelevant to normal use); build it only when needed with
 # `./build.sh debug`.
 if [[ "${1:-}" == "debug" ]]; then
-  echo "[build] linking kernel_debug (SELF-TEST SNAPSHOT, not the product path)"
-  link_kernel "--cfg selftest" "kernel_debug.elf"
-  ls -l "$OUT/kernel_debug.elf"
-  file "$OUT/kernel_debug.elf" 2>/dev/null || true
+  # The in-kernel self-test cascade is a HISTORICAL snapshot superseded by the
+  # product design (root-task boot + declarative init + userspace fs). It predates
+  # the endpoint-object migration (endpoints are now Endpoint objects discovered by
+  # capability, with NO numeric endpoint ids) and is NOT maintained against the
+  # current service binaries. Building/running it is intentionally unsupported:
+  # validation is done by the product regressions (tests/fs_regress.sh, net_regress,
+  # minix_write, simplefetch_regress) against the real boot chain.
+  echo "[build] NOTE: kernel self-test (debug) target is archived and NOT maintained."
+  echo "[build]       Use the product kernel + userspace regressions instead."
 fi
 
 echo "[build] done: $OUT/kernel.elf"

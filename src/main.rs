@@ -467,10 +467,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
 
     recv_tid = sched::spawn(rimg).expect("spawn recv task");
     let send_tid = sched::spawn(simg).expect("spawn send task");
-    sched::give_cap(recv_tid, ObjKind::Endpoint(1), Rights::RECV, 0);
-    sched::give_cap(send_tid, ObjKind::Endpoint(1), Rights::SEND | Rights::GRANT, 0);
+    sched::give_cap(recv_tid, ObjKind::Endpoint(sched::ep_for(1)), Rights::RECV, 0);
+    sched::give_cap(send_tid, ObjKind::Endpoint(sched::ep_for(1)), Rights::SEND | Rights::GRANT, 0);
     // Sender also holds an ep3 SEND cap in slot 1 which it will transfer to recv.
-    let _ep3_slot = sched::give_cap(send_tid, ObjKind::Endpoint(3), Rights::SEND | Rights::GRANT, 0);
+    let _ep3_slot = sched::give_cap(send_tid, ObjKind::Endpoint(sched::ep_for(3)), Rights::SEND | Rights::GRANT, 0);
 
     // A CPU-bound task that never yields: only a preemptive timer can stop it.
     let spimg = unsafe {
@@ -511,11 +511,11 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         let rq = unsafe { rd(&_binary_build_ipcqueue_elf_start, &_binary_build_ipcqueue_elf_end) };
         for img in [ra, rb, rc] {
             if let Some(t) = sched::spawn(img) {
-                sched::give_cap(t, ObjKind::Endpoint(5), Rights::SEND, 0);
+                sched::give_cap(t, ObjKind::Endpoint(sched::ep_for(5)), Rights::SEND, 0);
             }
         }
         if let Some(r) = sched::spawn(rq) {
-            sched::give_cap(r, ObjKind::Endpoint(5), Rights::RECV, 0);
+            sched::give_cap(r, ObjKind::Endpoint(sched::ep_for(5)), Rights::RECV, 0);
         }
     }
 
@@ -561,27 +561,27 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         let fs_img = unsafe { core::slice::from_raw_parts(_binary_build_sqfs_rs_elf_start as *const u8, _binary_build_sqfs_rs_elf_end as usize - _binary_build_sqfs_rs_elf_start as usize) };
         let fs_tid = sched::spawn(fs_img).expect("spawn easyfs (M3)");
         sched::give_cap(fs_tid, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(fs_tid, ObjKind::Endpoint(50), Rights::RECV, 0);
-        sched::give_cap(fs_tid, ObjKind::Endpoint(51), Rights::SEND, 0);
-        sched::give_cap(fs_tid, ObjKind::Endpoint(60), Rights::SEND, 0);
-        sched::give_cap(fs_tid, ObjKind::Endpoint(61), Rights::RECV, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(sched::ep_for(50)), Rights::RECV, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(sched::ep_for(51)), Rights::SEND, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(sched::ep_for(60)), Rights::SEND, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(sched::ep_for(61)), Rights::RECV, 0);
 
         let svm_img = unsafe { core::slice::from_raw_parts(_binary_build_servman_rs_elf_start as *const u8, _binary_build_servman_rs_elf_end as usize - _binary_build_servman_rs_elf_start as usize) };
         let svm = sched::spawn(svm_img).expect("spawn servman (M3)");
         // servman: SharedPage#0 = fs data page (same as fs), #1 = startup page it owns.
         sched::give_cap(svm, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
         sched::give_cap(svm, ObjKind::SharedPage(startup_page), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(svm, ObjKind::Endpoint(50), Rights::SEND, 0);
-        sched::give_cap(svm, ObjKind::Endpoint(51), Rights::RECV, 0);
-        sched::give_cap(svm, ObjKind::Endpoint(90), Rights::RECV, 0);
-        sched::give_cap(svm, ObjKind::Endpoint(91), Rights::SEND, 0);
+        sched::give_cap(svm, ObjKind::Endpoint(sched::ep_for(50)), Rights::SEND, 0);
+        sched::give_cap(svm, ObjKind::Endpoint(sched::ep_for(51)), Rights::RECV, 0);
+        sched::give_cap(svm, ObjKind::Endpoint(sched::ep_for(90)), Rights::RECV, 0);
+        sched::give_cap(svm, ObjKind::Endpoint(sched::ep_for(91)), Rights::SEND, 0);
 
         let tst_img = unsafe { core::slice::from_raw_parts(_binary_build_servman_test_rs_elf_start as *const u8, _binary_build_servman_test_rs_elf_end as usize - _binary_build_servman_test_rs_elf_start as usize) };
         let tst = sched::spawn(tst_img).expect("spawn servman_test (M3)");
         // client: SharedPage#0 = request/fs page (same page as servman/fs).
         sched::give_cap(tst, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(tst, ObjKind::Endpoint(90), Rights::SEND, 0);
-        sched::give_cap(tst, ObjKind::Endpoint(91), Rights::RECV, 0);
+        sched::give_cap(tst, ObjKind::Endpoint(sched::ep_for(90)), Rights::SEND, 0);
+        sched::give_cap(tst, ObjKind::Endpoint(sched::ep_for(91)), Rights::RECV, 0);
         let _ = shared_page;
         serial::write_str("[mk]   M3 session (servman spawns /bin/m3argv with argv):\n");
         sched::run();
@@ -618,19 +618,19 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     let rsrv_tid = sched::spawn(rsimg).expect("spawn random server");
     let rcli_tid = sched::spawn(rcimg).expect("spawn random client");
     // Server: RECV on req-EP 10, SEND on rep-EP 11.
-    sched::give_cap(rsrv_tid, ObjKind::Endpoint(10), Rights::RECV, 0);
-    sched::give_cap(rsrv_tid, ObjKind::Endpoint(11), Rights::SEND, 0);
+    sched::give_cap(rsrv_tid, ObjKind::Endpoint(sched::ep_for(10)), Rights::RECV, 0);
+    sched::give_cap(rsrv_tid, ObjKind::Endpoint(sched::ep_for(11)), Rights::SEND, 0);
     // Client: SEND to req-EP 10, RECV on rep-EP 11.
-    sched::give_cap(rcli_tid, ObjKind::Endpoint(10), Rights::SEND, 0);
-    sched::give_cap(rcli_tid, ObjKind::Endpoint(11), Rights::RECV, 0);
+    sched::give_cap(rcli_tid, ObjKind::Endpoint(sched::ep_for(10)), Rights::SEND, 0);
+    sched::give_cap(rcli_tid, ObjKind::Endpoint(sched::ep_for(11)), Rights::RECV, 0);
     pass(
-        sched::find_endpoint_cap(rsrv_tid, 10, Rights::RECV).is_some()
-            && sched::find_endpoint_cap(rcli_tid, 10, Rights::SEND).is_some(),
+        sched::find_endpoint_cap(rsrv_tid, sched::ep_for(10), Rights::RECV).is_some()
+            && sched::find_endpoint_cap(rcli_tid, sched::ep_for(10), Rights::SEND).is_some(),
         "random server/client hold the right endpoint capabilities",
     );
     // The client must NOT be able to RECV ep10 (no such rights/endpoint cap).
     pass(
-        sched::find_endpoint_cap(rcli_tid, 10, Rights::RECV).is_none(),
+        sched::find_endpoint_cap(rcli_tid, sched::ep_for(10), Rights::RECV).is_none(),
         "client cannot RECV the server's request endpoint (capability-scoped)",
     );
 
@@ -670,8 +670,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     // Slot 0 is the clock cap; these land in slot 1 (the SHM_SLOT the programs use).
     sched::give_cap(shr_tid, ObjKind::SharedPage(shm_obj), Rights::READ | Rights::WRITE, 0);
     sched::give_cap(shw_tid, ObjKind::SharedPage(shm_obj), Rights::READ | Rights::WRITE, 0);
-    sched::give_cap(shw_tid, ObjKind::Endpoint(41), Rights::SEND, 0);
-    sched::give_cap(shr_tid, ObjKind::Endpoint(41), Rights::RECV, 0);
+    sched::give_cap(shw_tid, ObjKind::Endpoint(sched::ep_for(41)), Rights::SEND, 0);
+    sched::give_cap(shr_tid, ObjKind::Endpoint(sched::ep_for(41)), Rights::RECV, 0);
     pass(
         sched::holds_obj_cap(shr_tid, shm_obj) && sched::holds_obj_cap(shw_tid, shm_obj),
         "both tasks hold a capability to the same shared-page object",
@@ -700,10 +700,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     sched::give_cap(fss_tid, ObjKind::SharedPage(fs_page), Rights::READ | Rights::WRITE, 0);
     sched::give_cap(fsc_tid, ObjKind::SharedPage(fs_page), Rights::READ | Rights::WRITE, 0);
     // Server: RECV ep50, SEND ep51. Client: SEND ep50, RECV ep51.
-    sched::give_cap(fss_tid, ObjKind::Endpoint(50), Rights::RECV, 0);
-    sched::give_cap(fss_tid, ObjKind::Endpoint(51), Rights::SEND, 0);
-    sched::give_cap(fsc_tid, ObjKind::Endpoint(50), Rights::SEND, 0);
-    sched::give_cap(fsc_tid, ObjKind::Endpoint(51), Rights::RECV, 0);
+    sched::give_cap(fss_tid, ObjKind::Endpoint(sched::ep_for(50)), Rights::RECV, 0);
+    sched::give_cap(fss_tid, ObjKind::Endpoint(sched::ep_for(51)), Rights::SEND, 0);
+    sched::give_cap(fsc_tid, ObjKind::Endpoint(sched::ep_for(50)), Rights::SEND, 0);
+    sched::give_cap(fsc_tid, ObjKind::Endpoint(sched::ep_for(51)), Rights::RECV, 0);
     pass(
         sched::holds_obj_cap(fss_tid, fs_page) && sched::holds_obj_cap(fsc_tid, fs_page),
         "fs server and client share one data-plane page",
@@ -784,13 +784,13 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         let srv = unsafe { rd(&_binary_build_ipcbench_srv_elf_start, &_binary_build_ipcbench_srv_elf_end) };
         let cli = unsafe { rd(&_binary_build_ipcbench_elf_start, &_binary_build_ipcbench_elf_end) };
         if let Some(s) = sched::spawn(srv) {
-            sched::give_cap(s, ObjKind::Endpoint(6), Rights::RECV, 0);
-            sched::give_cap(s, ObjKind::Endpoint(7), Rights::SEND, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(6)), Rights::RECV, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(7)), Rights::SEND, 0);
         }
         let c = sched::spawn(cli);
         if let Some(c) = c {
-            sched::give_cap(c, ObjKind::Endpoint(6), Rights::SEND, 0);
-            sched::give_cap(c, ObjKind::Endpoint(7), Rights::RECV, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(6)), Rights::SEND, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(7)), Rights::RECV, 0);
         }
         sched::run();
         let per = if let Some(c) = c { sched::task_exit_code(c) as u64 } else { 0 };
@@ -806,13 +806,13 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         let cs = unsafe { rd(&_binary_build_callbench_srv_elf_start, &_binary_build_callbench_srv_elf_end) };
         let cc = unsafe { rd(&_binary_build_callbench_elf_start, &_binary_build_callbench_elf_end) };
         if let Some(s) = sched::spawn(cs) {
-            sched::give_cap(s, ObjKind::Endpoint(6), Rights::RECV, 0);
-            sched::give_cap(s, ObjKind::Endpoint(7), Rights::SEND, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(6)), Rights::RECV, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(7)), Rights::SEND, 0);
         }
         let c2 = sched::spawn(cc);
         if let Some(c) = c2 {
-            sched::give_cap(c, ObjKind::Endpoint(6), Rights::SEND, 0);
-            sched::give_cap(c, ObjKind::Endpoint(7), Rights::RECV, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(6)), Rights::SEND, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(7)), Rights::RECV, 0);
         }
         sched::run();
         let cper = if let Some(c) = c2 { sched::task_exit_code(c) as u64 } else { 0 };
@@ -826,13 +826,13 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         let ss = unsafe { rd(&_binary_build_syscallbench_srv_elf_start, &_binary_build_syscallbench_srv_elf_end) };
         let sc = unsafe { rd(&_binary_build_syscallbench_elf_start, &_binary_build_syscallbench_elf_end) };
         if let Some(s) = sched::spawn(ss) {
-            sched::give_cap(s, ObjKind::Endpoint(6), Rights::RECV, 0);
-            sched::give_cap(s, ObjKind::Endpoint(7), Rights::SEND, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(6)), Rights::RECV, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(7)), Rights::SEND, 0);
         }
         let c3 = sched::spawn(sc);
         if let Some(c) = c3 {
-            sched::give_cap(c, ObjKind::Endpoint(6), Rights::SEND, 0);
-            sched::give_cap(c, ObjKind::Endpoint(7), Rights::RECV, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(6)), Rights::SEND, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(7)), Rights::RECV, 0);
         }
         sched::run();
         let sper = if let Some(c) = c3 { sched::task_exit_code(c) as u64 } else { 0 };
@@ -867,13 +867,13 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             let rs = unsafe { rd(&_binary_build_replyrecvbench_srv_elf_start, &_binary_build_replyrecvbench_srv_elf_end) };
             let rc = unsafe { rd(&_binary_build_replyrecvbench_elf_start, &_binary_build_replyrecvbench_elf_end) };
             if let Some(s) = sched::spawn(rs) {
-                sched::give_cap(s, ObjKind::Endpoint(6), Rights::RECV, 0);
-                sched::give_cap(s, ObjKind::Endpoint(7), Rights::SEND, 0);
+                sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(6)), Rights::RECV, 0);
+                sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(7)), Rights::SEND, 0);
             }
             let cc = sched::spawn(rc);
             if let Some(c) = cc {
-                sched::give_cap(c, ObjKind::Endpoint(6), Rights::SEND, 0);
-                sched::give_cap(c, ObjKind::Endpoint(7), Rights::RECV, 0);
+                sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(6)), Rights::SEND, 0);
+                sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(7)), Rights::RECV, 0);
             }
             sched::run();
             let rper = if let Some(c) = cc { sched::task_exit_code(c) as u64 } else { 0 };
@@ -892,14 +892,14 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                 let rr_srv = unsafe { rd(&_binary_build_replyrecvbench_srv_elf_start, &_binary_build_replyrecvbench_srv_elf_end) };
                 let rr_cli = unsafe { rd(&_binary_build_replyrecvbench_elf_start, &_binary_build_replyrecvbench_elf_end) };
                 if let Some(s) = sched::spawn(rr_srv) {
-                    sched::give_cap(s, ObjKind::Endpoint(6), Rights::RECV, 0);
-                    sched::give_cap(s, ObjKind::Endpoint(7), Rights::SEND, 0);
+                    sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(6)), Rights::RECV, 0);
+                    sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(7)), Rights::SEND, 0);
                     sched::set_pref_cpu(s, 1);
                 }
                 let cc1 = sched::spawn(rr_cli);
                 if let Some(c) = cc1 {
-                    sched::give_cap(c, ObjKind::Endpoint(6), Rights::SEND, 0);
-                    sched::give_cap(c, ObjKind::Endpoint(7), Rights::RECV, 0);
+                    sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(6)), Rights::SEND, 0);
+                    sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(7)), Rights::RECV, 0);
                     sched::set_pref_cpu(c, 1);
                     // Do NOT call sched::run() here: run() is a destructive round
                     // manager that RESETS all endpoints and per-core run-queues at
@@ -978,10 +978,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             let pg = object::create(object::ObjType::SharedPage).expect("posix data page");
             sched::give_cap(s, ObjKind::SharedPage(pg), Rights::READ | Rights::WRITE, 0);
             sched::give_cap(c, ObjKind::SharedPage(pg), Rights::READ | Rights::WRITE, 0);
-            sched::give_cap(s, ObjKind::Endpoint(90), Rights::RECV, 0);
-            sched::give_cap(s, ObjKind::Endpoint(91), Rights::SEND, 0);
-            sched::give_cap(c, ObjKind::Endpoint(90), Rights::SEND, 0);
-            sched::give_cap(c, ObjKind::Endpoint(91), Rights::RECV, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(90)), Rights::RECV, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(91)), Rights::SEND, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(90)), Rights::SEND, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(91)), Rights::RECV, 0);
             sched::run();
             let code = sched::task_exit_code(c) as u64;
             let ok = (code >> 63) & 1;
@@ -1010,8 +1010,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             let pg = object::create(object::ObjType::SharedPage).expect("console data page");
             sched::give_cap(s, ObjKind::SharedPage(pg), Rights::READ, 0);
             sched::give_cap(c, ObjKind::SharedPage(pg), Rights::READ | Rights::WRITE, 0);
-            sched::give_cap(s, ObjKind::Endpoint(92), Rights::RECV, 0);
-            sched::give_cap(c, ObjKind::Endpoint(92), Rights::SEND, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(92)), Rights::RECV, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(92)), Rights::SEND, 0);
             sched::run();
             pass(true, "ring-3 *Rust* console server printed a client string over capability IPC");
         }
@@ -1044,8 +1044,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             sched::give_cap(s, ObjKind::Notification(fbnotif), Rights::SEND, 0);
             sched::WAYLAND_FB_NOTIF.store(fbnotif, core::sync::atomic::Ordering::SeqCst);
             // client connection endpoint: compositor RECVs, client SENDs
-            sched::give_cap(s, ObjKind::Endpoint(100), Rights::RECV, 0);
-            sched::give_cap(c, ObjKind::Endpoint(100), Rights::SEND, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(100)), Rights::RECV, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(100)), Rights::SEND, 0);
             sched::run();
             // Verify the compositor actually wrote pixels into the shared region
             // (the region is kernel-visible; count non-zero 32-bit pixels).
@@ -1089,10 +1089,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             let pg = object::create(object::ObjType::SharedPage).expect("timer counter page");
             sched::give_cap(s, ObjKind::SharedPage(pg), Rights::READ | Rights::WRITE, 0);
             sched::give_cap(c, ObjKind::SharedPage(pg), Rights::READ, 0);
-            sched::give_cap(s, ObjKind::Endpoint(93), Rights::RECV, 0);
-            sched::give_cap(s, ObjKind::Endpoint(94), Rights::SEND, 0);
-            sched::give_cap(c, ObjKind::Endpoint(93), Rights::SEND, 0);
-            sched::give_cap(c, ObjKind::Endpoint(94), Rights::RECV, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(93)), Rights::RECV, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(94)), Rights::SEND, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(93)), Rights::SEND, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(94)), Rights::RECV, 0);
             sched::run();
             pass(
                 sched::TIMER_SERVER_OK.load(core::sync::atomic::Ordering::SeqCst),
@@ -1171,10 +1171,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         let page = object::create(object::ObjType::SharedPage).expect("shell data page");
         sched::give_cap(srv_tid, ObjKind::SharedPage(page), Rights::READ | Rights::WRITE, 0);
         sched::give_cap(sh_tid, ObjKind::SharedPage(page), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(srv_tid, ObjKind::Endpoint(50), Rights::RECV, 0);
-        sched::give_cap(srv_tid, ObjKind::Endpoint(51), Rights::SEND, 0);
-        sched::give_cap(sh_tid, ObjKind::Endpoint(50), Rights::SEND, 0);
-        sched::give_cap(sh_tid, ObjKind::Endpoint(51), Rights::RECV, 0);
+        sched::give_cap(srv_tid, ObjKind::Endpoint(sched::ep_for(50)), Rights::RECV, 0);
+        sched::give_cap(srv_tid, ObjKind::Endpoint(sched::ep_for(51)), Rights::SEND, 0);
+        sched::give_cap(sh_tid, ObjKind::Endpoint(sched::ep_for(50)), Rights::SEND, 0);
+        sched::give_cap(sh_tid, ObjKind::Endpoint(sched::ep_for(51)), Rights::RECV, 0);
         serial::write_str("[mk]   shell session:\n");
         sched::run();
     }
@@ -1483,10 +1483,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         let srv = sched::spawn(cs);
         let cli = sched::spawn(cc);
         if let (Some(s), Some(c)) = (srv, cli) {
-            sched::give_cap(s, ObjKind::Endpoint(95), Rights::RECV, 0);
-            sched::give_cap(s, ObjKind::Endpoint(96), Rights::SEND, 0);
-            sched::give_cap(c, ObjKind::Endpoint(95), Rights::SEND, 0);
-            sched::give_cap(c, ObjKind::Endpoint(96), Rights::RECV, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(95)), Rights::RECV, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(96)), Rights::SEND, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(95)), Rights::SEND, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(96)), Rights::RECV, 0);
             sched::run();
             pass(
                 sched::CALC_OK.load(core::sync::atomic::Ordering::SeqCst),
@@ -1511,10 +1511,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         let srv = sched::spawn(vs);
         let cli = sched::spawn(vc);
         if let (Some(s), Some(c)) = (srv, cli) {
-            sched::give_cap(s, ObjKind::Endpoint(97), Rights::RECV, 0);
-            sched::give_cap(s, ObjKind::Endpoint(98), Rights::SEND, 0);
-            sched::give_cap(c, ObjKind::Endpoint(97), Rights::SEND, 0);
-            sched::give_cap(c, ObjKind::Endpoint(98), Rights::RECV, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(97)), Rights::RECV, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(98)), Rights::SEND, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(97)), Rights::SEND, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(98)), Rights::RECV, 0);
             sched::run();
             pass(
                 sched::VEC_OK.load(core::sync::atomic::Ordering::SeqCst),
@@ -1539,10 +1539,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         let srv = sched::spawn(cs);
         let cli = sched::spawn(cc);
         if let (Some(s), Some(c)) = (srv, cli) {
-            sched::give_cap(s, ObjKind::Endpoint(121), Rights::RECV, 0);
-            sched::give_cap(s, ObjKind::Endpoint(122), Rights::SEND, 0);
-            sched::give_cap(c, ObjKind::Endpoint(121), Rights::SEND, 0);
-            sched::give_cap(c, ObjKind::Endpoint(122), Rights::RECV, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(121)), Rights::RECV, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(122)), Rights::SEND, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(121)), Rights::SEND, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(122)), Rights::RECV, 0);
             sched::run();
             pass(
                 sched::CAP_XFER_OK.load(core::sync::atomic::Ordering::SeqCst),
@@ -1567,10 +1567,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         let srv = sched::spawn(cs);
         let cli = sched::spawn(cc);
         if let (Some(s), Some(c)) = (srv, cli) {
-            sched::give_cap(s, ObjKind::Endpoint(124), Rights::RECV, 0);
-            sched::give_cap(s, ObjKind::Endpoint(125), Rights::SEND, 0);
-            sched::give_cap(c, ObjKind::Endpoint(124), Rights::SEND, 0);
-            sched::give_cap(c, ObjKind::Endpoint(125), Rights::RECV, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(124)), Rights::RECV, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(125)), Rights::SEND, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(124)), Rights::SEND, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(125)), Rights::RECV, 0);
             sched::run();
             pass(
                 sched::CAPD_OK.load(core::sync::atomic::Ordering::SeqCst),
@@ -1596,10 +1596,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         let srv = sched::spawn(cs);
         let cli = sched::spawn(cc);
         if let (Some(s), Some(c)) = (srv, cli) {
-            sched::give_cap(s, ObjKind::Endpoint(126), Rights::RECV, 0);
-            sched::give_cap(s, ObjKind::Endpoint(127), Rights::SEND, 0);
-            sched::give_cap(c, ObjKind::Endpoint(126), Rights::SEND, 0);
-            sched::give_cap(c, ObjKind::Endpoint(127), Rights::RECV, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(126)), Rights::RECV, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(127)), Rights::SEND, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(126)), Rights::SEND, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(127)), Rights::RECV, 0);
             sched::run();
             pass(
                 sched::SHM_XFER_OK.load(core::sync::atomic::Ordering::SeqCst),
@@ -1688,10 +1688,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         let s = sched::spawn(srv);
         let c = sched::spawn(cli);
         if let (Some(s), Some(c)) = (s, c) {
-            sched::give_cap(s, ObjKind::Endpoint(130), Rights::RECV, 0);
-            sched::give_cap(s, ObjKind::Endpoint(131), Rights::SEND, 0);
-            sched::give_cap(c, ObjKind::Endpoint(130), Rights::SEND, 0);
-            sched::give_cap(c, ObjKind::Endpoint(131), Rights::RECV, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(130)), Rights::RECV, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(131)), Rights::SEND, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(130)), Rights::SEND, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(131)), Rights::RECV, 0);
             sched::run();
             pass(
                 sched::EPOBJ_OK.load(core::sync::atomic::Ordering::SeqCst),
@@ -1721,15 +1721,15 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         let ca = sched::spawn(cli);
         let cb = sched::spawn(cli);
         if let (Some(s), Some(ca), Some(cb)) = (s, ca, cb) {
-            sched::give_cap(s, ObjKind::Endpoint(140), Rights::RECV, 0);
-            sched::give_cap(s, ObjKind::Endpoint(141), Rights::SEND, 0);
-            sched::give_cap(s, ObjKind::Endpoint(142), Rights::SEND, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(140)), Rights::RECV, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(141)), Rights::SEND, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(142)), Rights::SEND, 0);
             // Each client gets a cap to the SAME endpoint (140) with a distinct
             // badge. The badge is the only difference the server sees.
-            sched::give_cap(ca, ObjKind::Endpoint(140), Rights::SEND, BADGE_A);
-            sched::give_cap(cb, ObjKind::Endpoint(140), Rights::SEND, BADGE_B);
-            sched::give_cap(ca, ObjKind::Endpoint(141), Rights::RECV, 0);
-            sched::give_cap(cb, ObjKind::Endpoint(142), Rights::RECV, 0);
+            sched::give_cap(ca, ObjKind::Endpoint(sched::ep_for(140)), Rights::SEND, BADGE_A);
+            sched::give_cap(cb, ObjKind::Endpoint(sched::ep_for(140)), Rights::SEND, BADGE_B);
+            sched::give_cap(ca, ObjKind::Endpoint(sched::ep_for(141)), Rights::RECV, 0);
+            sched::give_cap(cb, ObjKind::Endpoint(sched::ep_for(142)), Rights::RECV, 0);
             // Per-client config page: [u64 reply_ep][u64 badge].
             for (c, reply_ep, badge) in [(ca, 141u64, BADGE_A), (cb, 142u64, BADGE_B)] {
                 let rgn = object::create_region(1).expect("badge cfg region");
@@ -1903,10 +1903,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         let c = sched::spawn(cli);
         if let (Some(s), Some(c)) = (s, c) {
             // Server: only RECV on the request endpoint. NOTE: no cap to 161.
-            sched::give_cap(s, ObjKind::Endpoint(160), Rights::RECV, 0);
+            sched::give_cap(s, ObjKind::Endpoint(sched::ep_for(160)), Rights::RECV, 0);
             // Client: SEND on 160 (to call), RECV on 161 (its own reply inbox).
-            sched::give_cap(c, ObjKind::Endpoint(160), Rights::SEND, 0);
-            sched::give_cap(c, ObjKind::Endpoint(161), Rights::RECV, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(160)), Rights::SEND, 0);
+            sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(161)), Rights::RECV, 0);
             sched::run();
             pass(
                 idt::REPLY_CAP_OK.load(core::sync::atomic::Ordering::SeqCst),
@@ -2247,12 +2247,12 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         let _ = devcap;
         sched::give_cap(drv, ObjKind::SharedPage(qpage), Rights::READ | Rights::WRITE, 0);
         sched::give_cap(drv, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(drv, ObjKind::Endpoint(60), Rights::RECV, 0);
-        sched::give_cap(drv, ObjKind::Endpoint(61), Rights::SEND, 0);
+        sched::give_cap(drv, ObjKind::Endpoint(sched::ep_for(60)), Rights::RECV, 0);
+        sched::give_cap(drv, ObjKind::Endpoint(sched::ep_for(61)), Rights::SEND, 0);
         // Client slots: 1=data page, 2=ep60 SEND, 3=ep61 RECV.
         sched::give_cap(cli, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(cli, ObjKind::Endpoint(60), Rights::SEND, 0);
-        sched::give_cap(cli, ObjKind::Endpoint(61), Rights::RECV, 0);
+        sched::give_cap(cli, ObjKind::Endpoint(sched::ep_for(60)), Rights::SEND, 0);
+        sched::give_cap(cli, ObjKind::Endpoint(sched::ep_for(61)), Rights::RECV, 0);
         serial::write_str("[mk]   ring-3 driver session:\n");
         sched::run();
     }
@@ -2432,14 +2432,14 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         let dpage = spawn_blkdriver().expect("spawn blk driver for fs");
         // fs server: 0=clock, 1=page, 2=ep50 RECV, 3=ep51 SEND, 4=ep60 SEND(drv), 5=ep61 RECV(drv)
         sched::give_cap(fs_tid, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(fs_tid, ObjKind::Endpoint(50), Rights::RECV, 0);
-        sched::give_cap(fs_tid, ObjKind::Endpoint(51), Rights::SEND, 0);
-        sched::give_cap(fs_tid, ObjKind::Endpoint(60), Rights::SEND, 0);
-        sched::give_cap(fs_tid, ObjKind::Endpoint(61), Rights::RECV, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(sched::ep_for(50)), Rights::RECV, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(sched::ep_for(51)), Rights::SEND, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(sched::ep_for(60)), Rights::SEND, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(sched::ep_for(61)), Rights::RECV, 0);
         // client: 0=clock, 1=page, 2=ep50 SEND, 3=ep51 RECV
         sched::give_cap(fc_tid, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(fc_tid, ObjKind::Endpoint(50), Rights::SEND, 0);
-        sched::give_cap(fc_tid, ObjKind::Endpoint(51), Rights::RECV, 0);
+        sched::give_cap(fc_tid, ObjKind::Endpoint(sched::ep_for(50)), Rights::SEND, 0);
+        sched::give_cap(fc_tid, ObjKind::Endpoint(sched::ep_for(51)), Rights::RECV, 0);
         pass(
             sched::holds_obj_cap(fs_tid, dpage) && sched::holds_obj_cap(fc_tid, dpage),
             "disk fs server drives the ring-3 blk driver; client shares the page",
@@ -2472,10 +2472,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         };
         let fs_tid = sched::spawn(fs_img).expect("spawn easyfs (M1-VFS)");
         sched::give_cap(fs_tid, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(fs_tid, ObjKind::Endpoint(50), Rights::RECV, 0);
-        sched::give_cap(fs_tid, ObjKind::Endpoint(51), Rights::SEND, 0);
-        sched::give_cap(fs_tid, ObjKind::Endpoint(60), Rights::SEND, 0);
-        sched::give_cap(fs_tid, ObjKind::Endpoint(61), Rights::RECV, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(sched::ep_for(50)), Rights::RECV, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(sched::ep_for(51)), Rights::SEND, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(sched::ep_for(60)), Rights::SEND, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(sched::ep_for(61)), Rights::RECV, 0);
 
         let it = sched::spawn(init).expect("spawn init (M1-VFS)");
 
@@ -2506,8 +2506,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         }
         sched::give_cap(it, ObjKind::SharedRegion(rgn), Rights::READ | Rights::WRITE, 0);
         sched::give_cap(it, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(it, ObjKind::Endpoint(50), Rights::SEND, 0);
-        sched::give_cap(it, ObjKind::Endpoint(51), Rights::RECV, 0);
+        sched::give_cap(it, ObjKind::Endpoint(sched::ep_for(50)), Rights::SEND, 0);
+        sched::give_cap(it, ObjKind::Endpoint(sched::ep_for(51)), Rights::RECV, 0);
         serial::write_str("[mk]   M1-VFS session (init loads /bin/hello from disk):\n");
         sched::run();
     }
@@ -2529,10 +2529,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         };
         let fs_tid = sched::spawn(fs_img).expect("spawn easyfs (M2-VFS)");
         sched::give_cap(fs_tid, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(fs_tid, ObjKind::Endpoint(50), Rights::RECV, 0);
-        sched::give_cap(fs_tid, ObjKind::Endpoint(51), Rights::SEND, 0);
-        sched::give_cap(fs_tid, ObjKind::Endpoint(60), Rights::SEND, 0);
-        sched::give_cap(fs_tid, ObjKind::Endpoint(61), Rights::RECV, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(sched::ep_for(50)), Rights::RECV, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(sched::ep_for(51)), Rights::SEND, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(sched::ep_for(60)), Rights::SEND, 0);
+        sched::give_cap(fs_tid, ObjKind::Endpoint(sched::ep_for(61)), Rights::RECV, 0);
 
         let cli = unsafe {
             let s = &_binary_build_m2test_rs_elf_start as *const u8;
@@ -2541,8 +2541,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         };
         let c = sched::spawn(cli).expect("spawn m2test (M2-VFS)");
         sched::give_cap(c, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(c, ObjKind::Endpoint(50), Rights::SEND, 0);
-        sched::give_cap(c, ObjKind::Endpoint(51), Rights::RECV, 0);
+        sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(50)), Rights::SEND, 0);
+        sched::give_cap(c, ObjKind::Endpoint(sched::ep_for(51)), Rights::RECV, 0);
         serial::write_str("[mk]   M2-VFS session (create+write+readback /tmp/m2):\n");
         sched::run();
     }
@@ -2585,22 +2585,22 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         // Disk easyfs server: slot1=page, slot2=ep50 RECV, slot3=ep51 SEND,
         //                     slot4=ep60 SEND(drv), slot5=ep61 RECV(drv).
         sched::give_cap(dsk, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(dsk, ObjKind::Endpoint(50), Rights::RECV, 0);
-        sched::give_cap(dsk, ObjKind::Endpoint(51), Rights::SEND, 0);
-        sched::give_cap(dsk, ObjKind::Endpoint(60), Rights::SEND, 0);
-        sched::give_cap(dsk, ObjKind::Endpoint(61), Rights::RECV, 0);
+        sched::give_cap(dsk, ObjKind::Endpoint(sched::ep_for(50)), Rights::RECV, 0);
+        sched::give_cap(dsk, ObjKind::Endpoint(sched::ep_for(51)), Rights::SEND, 0);
+        sched::give_cap(dsk, ObjKind::Endpoint(sched::ep_for(60)), Rights::SEND, 0);
+        sched::give_cap(dsk, ObjKind::Endpoint(sched::ep_for(61)), Rights::RECV, 0);
         // memfs server: slot2=pageB, slot3=ep52 RECV, slot4=ep53 SEND.
         sched::give_cap(mem, ObjKind::SharedPage(page_b), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(mem, ObjKind::Endpoint(52), Rights::RECV, 0);
-        sched::give_cap(mem, ObjKind::Endpoint(53), Rights::SEND, 0);
+        sched::give_cap(mem, ObjKind::Endpoint(sched::ep_for(52)), Rights::RECV, 0);
+        sched::give_cap(mem, ObjKind::Endpoint(sched::ep_for(53)), Rights::SEND, 0);
         // mount client: slot1=disk fs page(dpage), slot2=pageB, slot3=ep50 SEND,
         //               slot4=ep51 RECV, slot5=ep52 SEND, slot6=ep53 RECV.
         sched::give_cap(mt, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
         sched::give_cap(mt, ObjKind::SharedPage(page_b), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(mt, ObjKind::Endpoint(50), Rights::SEND, 0);
-        sched::give_cap(mt, ObjKind::Endpoint(51), Rights::RECV, 0);
-        sched::give_cap(mt, ObjKind::Endpoint(52), Rights::SEND, 0);
-        sched::give_cap(mt, ObjKind::Endpoint(53), Rights::RECV, 0);
+        sched::give_cap(mt, ObjKind::Endpoint(sched::ep_for(50)), Rights::SEND, 0);
+        sched::give_cap(mt, ObjKind::Endpoint(sched::ep_for(51)), Rights::RECV, 0);
+        sched::give_cap(mt, ObjKind::Endpoint(sched::ep_for(52)), Rights::SEND, 0);
+        sched::give_cap(mt, ObjKind::Endpoint(sched::ep_for(53)), Rights::RECV, 0);
         pass(
             sched::holds_obj_cap(mt, dpage) && sched::holds_obj_cap(mt, page_b),
             "mount client holds both filesystems' data pages",
@@ -2643,22 +2643,22 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         // easyfs server: slot1=page, slot2=ep50 RECV, slot3=ep51 SEND,
         //                slot4=ep60 SEND(drv), slot5=ep61 RECV(drv).
         sched::give_cap(fs, ObjKind::SharedPage(page), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(fs, ObjKind::Endpoint(50), Rights::RECV, 0);
-        sched::give_cap(fs, ObjKind::Endpoint(51), Rights::SEND, 0);
-        sched::give_cap(fs, ObjKind::Endpoint(60), Rights::SEND, 0);
-        sched::give_cap(fs, ObjKind::Endpoint(61), Rights::RECV, 0);
+        sched::give_cap(fs, ObjKind::Endpoint(sched::ep_for(50)), Rights::RECV, 0);
+        sched::give_cap(fs, ObjKind::Endpoint(sched::ep_for(51)), Rights::SEND, 0);
+        sched::give_cap(fs, ObjKind::Endpoint(sched::ep_for(60)), Rights::SEND, 0);
+        sched::give_cap(fs, ObjKind::Endpoint(sched::ep_for(61)), Rights::RECV, 0);
         // mount server: slot1=page, slot2=ep50 SEND, slot3=ep51 RECV,
         //               slot4=ep70 RECV, slot5=ep71 SEND.
         sched::give_cap(ms, ObjKind::SharedPage(page), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(ms, ObjKind::Endpoint(50), Rights::SEND, 0);
-        sched::give_cap(ms, ObjKind::Endpoint(51), Rights::RECV, 0);
-        sched::give_cap(ms, ObjKind::Endpoint(70), Rights::RECV, 0);
-        sched::give_cap(ms, ObjKind::Endpoint(71), Rights::SEND, 0);
+        sched::give_cap(ms, ObjKind::Endpoint(sched::ep_for(50)), Rights::SEND, 0);
+        sched::give_cap(ms, ObjKind::Endpoint(sched::ep_for(51)), Rights::RECV, 0);
+        sched::give_cap(ms, ObjKind::Endpoint(sched::ep_for(70)), Rights::RECV, 0);
+        sched::give_cap(ms, ObjKind::Endpoint(sched::ep_for(71)), Rights::SEND, 0);
         // client: slot1=ep70 SEND, slot2=ep71 RECV. NO page / fs caps at spawn.
-        sched::give_cap(mc, ObjKind::Endpoint(70), Rights::SEND, 0);
-        sched::give_cap(mc, ObjKind::Endpoint(71), Rights::RECV, 0);
+        sched::give_cap(mc, ObjKind::Endpoint(sched::ep_for(70)), Rights::SEND, 0);
+        sched::give_cap(mc, ObjKind::Endpoint(sched::ep_for(71)), Rights::RECV, 0);
         pass(
-            !sched::holds_obj_cap(mc, page) && sched::find_endpoint_cap(mc, 50, Rights::SEND).is_none(),
+            !sched::holds_obj_cap(mc, page) && sched::find_endpoint_cap(mc, sched::ep_for(50), Rights::SEND).is_none(),
             "client starts with no fs page or fs endpoint caps",
         );
         serial::write_str("[mk]   handle-transfer session:\n");
@@ -2683,7 +2683,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         let dpage = spawn_blkdriver().expect("blk driver for write");
         give_disk_caps(bw, dpage);
         pass(
-            sched::holds_obj_cap(bw, dpage) && sched::find_endpoint_cap(bw, 60, Rights::SEND).is_some(),
+            sched::holds_obj_cap(bw, dpage) && sched::find_endpoint_cap(bw, sched::ep_for(60), Rights::SEND).is_some(),
             "writer drives the ring-3 blk driver (page + ep60 SEND caps)",
         );
         serial::write_str("[mk]   block write session:\n");
@@ -2713,14 +2713,14 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         let page = spawn_blkdriver().expect("blk driver for writable fs");
         // server: slot1=page, slot2=ep50 RECV, slot3=ep51 SEND, slot4=ep60 SEND, slot5=ep61 RECV.
         sched::give_cap(fs, ObjKind::SharedPage(page), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(fs, ObjKind::Endpoint(50), Rights::RECV, 0);
-        sched::give_cap(fs, ObjKind::Endpoint(51), Rights::SEND, 0);
-        sched::give_cap(fs, ObjKind::Endpoint(60), Rights::SEND, 0);
-        sched::give_cap(fs, ObjKind::Endpoint(61), Rights::RECV, 0);
+        sched::give_cap(fs, ObjKind::Endpoint(sched::ep_for(50)), Rights::RECV, 0);
+        sched::give_cap(fs, ObjKind::Endpoint(sched::ep_for(51)), Rights::SEND, 0);
+        sched::give_cap(fs, ObjKind::Endpoint(sched::ep_for(60)), Rights::SEND, 0);
+        sched::give_cap(fs, ObjKind::Endpoint(sched::ep_for(61)), Rights::RECV, 0);
         // client: slot1=page, slot2=ep50 SEND, slot3=ep51 RECV.
         sched::give_cap(fc, ObjKind::SharedPage(page), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(fc, ObjKind::Endpoint(50), Rights::SEND, 0);
-        sched::give_cap(fc, ObjKind::Endpoint(51), Rights::RECV, 0);
+        sched::give_cap(fc, ObjKind::Endpoint(sched::ep_for(50)), Rights::SEND, 0);
+        sched::give_cap(fc, ObjKind::Endpoint(sched::ep_for(51)), Rights::RECV, 0);
         serial::write_str("[mk]   writable fs session:\n");
         sched::run();
     }
@@ -2748,13 +2748,13 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         let sh = sched::spawn(sh_img).expect("spawn shell2");
         let page = spawn_blkdriver().expect("blk driver for shell2");
         sched::give_cap(fs, ObjKind::SharedPage(page), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(fs, ObjKind::Endpoint(50), Rights::RECV, 0);
-        sched::give_cap(fs, ObjKind::Endpoint(51), Rights::SEND, 0);
-        sched::give_cap(fs, ObjKind::Endpoint(60), Rights::SEND, 0);
-        sched::give_cap(fs, ObjKind::Endpoint(61), Rights::RECV, 0);
+        sched::give_cap(fs, ObjKind::Endpoint(sched::ep_for(50)), Rights::RECV, 0);
+        sched::give_cap(fs, ObjKind::Endpoint(sched::ep_for(51)), Rights::SEND, 0);
+        sched::give_cap(fs, ObjKind::Endpoint(sched::ep_for(60)), Rights::SEND, 0);
+        sched::give_cap(fs, ObjKind::Endpoint(sched::ep_for(61)), Rights::RECV, 0);
         sched::give_cap(sh, ObjKind::SharedPage(page), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(sh, ObjKind::Endpoint(50), Rights::SEND, 0);
-        sched::give_cap(sh, ObjKind::Endpoint(51), Rights::RECV, 0);
+        sched::give_cap(sh, ObjKind::Endpoint(sched::ep_for(50)), Rights::SEND, 0);
+        sched::give_cap(sh, ObjKind::Endpoint(sched::ep_for(51)), Rights::RECV, 0);
         serial::write_str("[mk]   shell2 session:\n");
         sched::run();
     }
@@ -2791,12 +2791,12 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         sched::give_cap(drv, ObjKind::SharedPage(rxbuf), Rights::READ | Rights::WRITE, 0);
         // Rust driver discovers SharedPage by kind+order (rxq,txq,rxbuf,data).
         sched::give_cap(drv, ObjKind::SharedPage(data), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(drv, ObjKind::Endpoint(80), Rights::RECV, 0); // 9
-        sched::give_cap(drv, ObjKind::Endpoint(81), Rights::SEND, 0); // 10
+        sched::give_cap(drv, ObjKind::Endpoint(sched::ep_for(80)), Rights::RECV, 0); // 9
+        sched::give_cap(drv, ObjKind::Endpoint(sched::ep_for(81)), Rights::SEND, 0); // 10
         // client: slot1=data page, slot2=ep80 SEND, slot3=ep81 RECV.
         sched::give_cap(nc, ObjKind::SharedPage(data), Rights::READ | Rights::WRITE, 0);
-        sched::give_cap(nc, ObjKind::Endpoint(80), Rights::SEND, 0);
-        sched::give_cap(nc, ObjKind::Endpoint(81), Rights::RECV, 0);
+        sched::give_cap(nc, ObjKind::Endpoint(sched::ep_for(80)), Rights::SEND, 0);
+        sched::give_cap(nc, ObjKind::Endpoint(sched::ep_for(81)), Rights::RECV, 0);
         serial::write_str("[mk]   ring-3 net session:\n");
         sched::run();
     }
@@ -2812,7 +2812,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     let mut ep = Endpoint::new();
 
     // 1. Kernel mints a full-rights endpoint capability in a fresh slot.
-    let ep_full = caps.mint(ObjKind::Endpoint(1), Rights::ALL, 0x00c0ffee).unwrap();
+    let ep_full = caps.mint(ObjKind::Endpoint(sched::ep_for(1)), Rights::ALL, 0x00c0ffee).unwrap();
     pass(caps.get(ep_full).is_some(), "mint endpoint cap");
 
     // 2. Derive a weaker (RO) cap for an untrusted peer; must NOT gain SEND.
@@ -2852,7 +2852,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     //    derive children and grandchildren, then revoke the root and confirm the
     //    whole subtree disappears (seL4 cteRevoke semantics).
     let mut t = CapTable::new();
-    let root = t.mint(ObjKind::Endpoint(7), Rights::ALL, 1).unwrap();
+    let root = t.mint(ObjKind::Endpoint(sched::ep_for(7)), Rights::ALL, 1).unwrap();
     let c1 = t.derive(root, Rights::SEND | Rights::GRANT).unwrap(); // child
     let c2 = t.derive(root, Rights::SEND | Rights::GRANT).unwrap(); // child
     let g1 = t.derive(c1, Rights::SEND).unwrap();                   // grandchild
@@ -2871,7 +2871,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
 
     // 8. Revoking a mid-subtree cap removes only its subtree, leaving siblings.
     let mut u = CapTable::new();
-    let r = u.mint(ObjKind::Endpoint(8), Rights::ALL, 1).unwrap();
+    let r = u.mint(ObjKind::Endpoint(sched::ep_for(8)), Rights::ALL, 1).unwrap();
     let a = u.derive(r, Rights::SEND | Rights::GRANT).unwrap();
     let b = u.derive(r, Rights::SEND | Rights::GRANT).unwrap();
     let a1 = u.derive(a, Rights::SEND).unwrap();
@@ -4118,16 +4118,16 @@ fn spawn_blkdriver() -> Option<u64> {
     sched::give_device_cap(drv, blk_slot)?;
     sched::give_cap(drv, ObjKind::SharedPage(qpage), Rights::READ | Rights::WRITE, 0);
     sched::give_cap(drv, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
-    sched::give_cap(drv, ObjKind::Endpoint(60), Rights::RECV, 0);
-    sched::give_cap(drv, ObjKind::Endpoint(61), Rights::SEND, 0);
+    sched::give_cap(drv, ObjKind::Endpoint(sched::ep_for(60)), Rights::RECV, 0);
+    sched::give_cap(drv, ObjKind::Endpoint(sched::ep_for(61)), Rights::SEND, 0);
     Some(dpage)
 }
 
 /// Give a task the driver-access caps: disk page (PAGE_SLOT=1) + ep60 SEND + ep61 RECV.
 fn give_disk_caps(tid: usize, dpage: u64) {
     sched::give_cap(tid, ObjKind::SharedPage(dpage), Rights::READ | Rights::WRITE, 0);
-    sched::give_cap(tid, ObjKind::Endpoint(60), Rights::SEND, 0);
-    sched::give_cap(tid, ObjKind::Endpoint(61), Rights::RECV, 0);
+    sched::give_cap(tid, ObjKind::Endpoint(sched::ep_for(60)), Rights::SEND, 0);
+    sched::give_cap(tid, ObjKind::Endpoint(sched::ep_for(61)), Rights::RECV, 0);
 }
 
 fn run_unmap_demo() {
@@ -4340,13 +4340,13 @@ fn desktop_boot() -> ! {
     sched::give_cap(comp_t, ObjKind::SharedPage(input_ring), Rights::READ | Rights::WRITE, 0);  // sharedpage#0
     sched::give_cap(comp_t, ObjKind::Notification(input_notif), Rights::RECV, 0);               // notif#0 (RECV)
     sched::give_cap(comp_t, ObjKind::Notification(disp_notif), Rights::SEND, 0);                // notif#1 (SEND)
-    sched::give_cap(comp_t, ObjKind::Endpoint(100), Rights::RECV, 0);
+    sched::give_cap(comp_t, ObjKind::Endpoint(sched::ep_for(100)), Rights::RECV, 0);
 
     // --- Client (task): create a window; the compositor tiles + shows it. Run it
     // so there is content to compose. (A fuller model supervises app clients
     // driven by the input loop; this bring-up client proves the pipeline.)
     let cli_t = sched::spawn(client).expect("spawn wayland client");
-    sched::give_cap(cli_t, ObjKind::Endpoint(100), Rights::SEND, 0);
+    sched::give_cap(cli_t, ObjKind::Endpoint(sched::ep_for(100)), Rights::SEND, 0);
 
     serial::write_str("[mk] desktop services up; entering persistent loop\n");
     sched::set_persistent(); // idle IRQ/notify-waiting services are a live desktop, not a deadlock
