@@ -3705,6 +3705,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                         serial::write_u32(t as u32);
                         serial::write_str("\n");
                         padding_selftest_marker();
+                        sched::set_persistent(); // product system: idle-blocked services are live, not deadlock
                         sched::run();
                     }
                     None => {
