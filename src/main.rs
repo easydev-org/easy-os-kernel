@@ -6,6 +6,7 @@ extern crate alloc;
 use core::panic::PanicInfo;
 
 mod arch_asm;
+mod cpio;
 mod boot;
 mod acpi;
 mod cap;
@@ -61,6 +62,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     // ---- M2a: parse PVH boot info / memory map ----
     serial::write_str("[mk] M2a: PVH boot info / memory map\n");
     let si = unsafe { &*(start_info as *const boot::HvmStartInfo) };
+    let bootstrap_mod: Option<(u64, u64)> = boot::module(start_info, 0); // captured early (start_info low page is only identity-mapped before paging setup)
     serial::write_str("[mk]   hvm_start_info @ ");
     serial::write_hex(start_info);
     serial::write_str(" magic=");
@@ -3692,28 +3694,40 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         // from the rootfs. This is the Linux/Genode/seL4 model: kernel is just the
         // kernel; userland arrives as a separate module.
         serial::write_str("[mk] product boot: loading bootstrap from PVH module\n");
-        match boot::module(start_info, 0) {
+        match bootstrap_mod {
             Some((paddr, size)) => {
                 serial::write_str("[mk]   bootstrap module paddr=");
                 serial::write_hex(paddr);
                 serial::write_str(" size=");
                 serial::write_u64(size);
                 serial::write_str("\n");
-                let img = unsafe {
-                    core::slice::from_raw_parts(paddr as *const u8, core::cmp::min(size, 8 * 1024 * 1024) as usize)
+                // The module is either a cpio/initramfs archive (find /init inside,
+                // Linux-style) or a raw stripped ELF (backward compat).
+                let img: Option<(*const u8, usize)> = if let Some(archive) = crate::cpio::parse(paddr, size as usize) {
+                    serial::write_str("[mk]   module is a cpio initramfs; locating /init\n");
+                    crate::cpio::find(&archive, b"init")
+                        .or_else(|| crate::cpio::find(&archive, b"/init"))
+                        .or_else(|| crate::cpio::find(&archive, b"bin/init"))
+                        .or_else(|| crate::cpio::find(&archive, b"/bin/init"))
+                } else {
+                    Some((paddr as *const u8, core::cmp::min(size, 8 * 1024 * 1024) as usize))
                 };
-                match sched::spawn(img) {
-                    Some(t) => {
-                        serial::write_str("[mk]   spawned bootstrap init tid=");
-                        serial::write_u32(t as u32);
-                        serial::write_str("\n");
-                        padding_selftest_marker();
-                        sched::set_persistent(); // product system: idle-blocked services are live, not deadlock
-                        sched::run();
+                match img {
+                    Some((ptr, len)) => {
+                        let img = unsafe { core::slice::from_raw_parts(ptr, len) };
+                        match sched::spawn(img) {
+                            Some(t) => {
+                                serial::write_str("[mk]   spawned bootstrap init tid=");
+                                serial::write_u32(t as u32);
+                                serial::write_str("\n");
+                                padding_selftest_marker();
+                                sched::set_persistent(); // product system: idle services are live, not deadlock
+                                sched::run();
+                            }
+                            None => serial::write_str("[mk] PANIC: bootstrap is not a loadable ELF\n"),
+                        }
                     }
-                    None => {
-                        serial::write_str("[mk] PANIC: bootstrap module is not a loadable ELF\n");
-                    }
+                    None => serial::write_str("[mk] PANIC: cpio initramfs has no /init\n"),
                 }
             }
             None => {
