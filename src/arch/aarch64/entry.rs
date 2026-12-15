@@ -204,10 +204,15 @@ pub extern "C" fn svc_handler(f: &mut TrapFrame) {
 /// now re-arm the timer and yield so user tasks make progress).
 #[no_mangle]
 pub extern "C" fn irq_handler_arm(_f: &mut TrapFrame) {
-    // ack + re-arm the generic timer
-    crate::arch::aarch64::timer::init(100);
-    // EOI is handled by the GIC if configured; for the core-boot marker stage,
-    // preemption is not yet needed.
+    // GICv2: acknowledge, re-arm the CNTP timer, EOI. Then wake sleepers and charge
+    // a preemption so a blocked/sleeping task yields to the next runnable one.
+    let iar = crate::arch::aarch64::timer::irq_ack();
+    crate::arch::aarch64::timer::rearm();
+    if (iar & 0x3ff) != 1023 {
+        crate::arch::aarch64::timer::irq_eoi(iar);
+    }
+    crate::sched::wake_sleepers();
+    crate::sched::preempt(true);
 }
 
 #[no_mangle]

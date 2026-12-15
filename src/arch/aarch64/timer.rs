@@ -15,3 +15,56 @@ pub fn mask_all() { unsafe { core::arch::asm!("msr daifset, #0x2", options(nomem
 pub fn unmask_timer() {}
 pub fn enable_interrupts() { crate::arch::aarch64::cpu::enable_interrupts() }
 pub fn disable_interrupts() { crate::arch::aarch64::cpu::disable_interrupts() }
+
+// ---- GICv2 (group0) init: the recipe proven in the mini-kernel (src/arch/aarch64/
+//      main.rs). Enables the distributor + CPU interface and the CNTP/CNTV PPIs so
+//      the generic timer IRQ is actually delivered to EL1. QEMU virt: GICD 0x0800_0000,
+//      GICC 0x0801_0000; CNTP PPI=30, CNTV PPI=27.
+const GICD: usize = 0x0800_0000;
+const GICC: usize = 0x0801_0000;
+const PPI_CNTP: u32 = 30;
+const PPI_CNTV: u32 = 27;
+
+pub fn gic_init() {
+    unsafe {
+        let w = |off: usize, v: u32| core::ptr::write_volatile((GICD + off) as *mut u32, v);
+        let w8 = |off: usize, v: u8| core::ptr::write_volatile((GICD + off) as *mut u8, v);
+        w(0x000, 0); // disable distributor while configuring
+        w(0x080, 0);
+        w8(0x400 + PPI_CNTP as usize, 0); // group0
+        w8(0x400 + PPI_CNTV as usize, 0);
+        w(0x0C04, 0); // CPU interface: SGI/PPI priority mask region? clear
+        w(0x100, (1 << PPI_CNTP) | (1 << PPI_CNTV)); // enable PPIs
+        w(0x000, 1); // enable distributor
+        core::arch::asm!("dsb sy", "isb");
+        // CPU interface: priority mask, acknowledge, enable.
+        core::ptr::write_volatile((GICC + 0x004) as *mut u32, 0xff);
+        core::ptr::write_volatile((GICC + 0x008) as *mut u32, 0);
+        core::ptr::write_volatile((GICC + 0x000) as *mut u32, 1);
+        core::arch::asm!("dsb sy", "isb");
+    }
+}
+
+pub fn irq_ack() -> u32 {
+    unsafe { core::ptr::read_volatile((GICC + 0x00C) as *const u32) }
+}
+pub fn irq_eoi(iar: u32) {
+    unsafe { core::ptr::write_volatile((GICC + 0x010) as *mut u32, iar); core::arch::asm!("dsb sy"); }
+}
+pub fn rearm() {
+    let period = CNTFRQ / 100;
+    unsafe {
+        core::arch::asm!("msr cntp_tval_el0, {}", in(reg) period, options(nomem, nostack));
+    }
+}
+
+/// Full bring-up: GIC init + arm CNTP + unmask IRQs (DAIF.I). Call once at boot.
+pub fn bring_up() {
+    gic_init();
+    unsafe {
+        core::arch::asm!("msr cntp_ctl_el0, {}", in(reg) 1u64, options(nomem, nostack));
+    }
+    rearm();
+    // NOTE: do not unmask IRQs here; sched::run() enables them at each loop iteration
+    // after the scheduler state is set up.
+}
