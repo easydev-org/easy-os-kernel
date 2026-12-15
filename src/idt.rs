@@ -1081,7 +1081,10 @@ fn syscall(f: &mut TrapFrame) {
                 Some(c) if c.rights.contains(rights)
                     && c.rights.contains(crate::cap::Rights::GRANT)
                     && target != 0 && target < sched::MAX_TASKS => {
-                    match unsafe { sched::task_mut_ref(target).caps.mint(c.kind, rights, tid as u64) } {
+                    // Inherit the source cap's NAME tag, so a plain cap_copy of a
+                    // named endpoint keeps its name and stays resolvable by name in
+                    // the receiver (no "grant forgot to tag -> endpoint_named fails").
+                    match unsafe { sched::task_mut_ref(target).caps.mint_named(c.kind, rights, tid as u64, c.name) } {
                         Some(s) => s as u64,
                         None => u64::MAX,
                     }
