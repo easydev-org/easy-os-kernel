@@ -74,5 +74,78 @@ pub fn find_main_ram(_si: u64) -> Option<(u64, u64, u32)> {
 pub fn dtb(_si: u64) -> Option<&'static [u8]> { None }
 pub fn cmdline(_si: u64) -> Option<&'static [u8]> { None }
 pub fn cmdline_has(_si: u64, _w: &str) -> bool { false }
-pub fn module(_si: u64, _i: usize) -> Option<(u64, u64)> { None }
-pub fn module_count(_si: u64) -> usize { 0 }
+/// The initrd (qemu -initrd) is exposed at /chosen/linux,initrd-start/end. We
+/// present it as module 0: (paddr, size). This is how the root task / initramfs
+/// is discovered on aarch64 (no PVH).
+pub fn module(_si: u64, i: usize) -> Option<(u64, u64)> {
+    if i != 0 { return None; }
+    chosen_initrd().map(|(a, b)| (a, b - a))
+}
+pub fn module_count(_si: u64) -> usize {
+    if chosen_initrd().is_some() { 1 } else { 0 }
+}
+
+// ---- /chosen initrd discovery (qemu -initrd => chosen/linux,initrd-start/end) ----
+fn fdt_prop_str<'a>(p: *const u8, want: &[u8]) -> Option<&'a [u8]> {
+    // p -> property name (NUL-terminated); compare. (helper unused directly)
+    let _ = (p, want);
+    None
+}
+
+/// Walk the DTB and find the /chosen node's linux,initrd-start/end (or
+/// linux,initrd-start/end under /chosen). Returns (start, end) physical range.
+pub fn chosen_initrd() -> Option<(u64, u64)> {
+    let dtb = DTB_ADDR;
+    unsafe {
+        let base = dtb as *const u8;
+        if be32(base) != 0xd00d_feed { return None; }
+        let total = be32(base.add(4)) as usize;
+        let off_rsv = be32(base.add(16)) as usize;
+        let off_struct = dtb + off_rsv;
+        let off_strings = dtb + be32(base.add(12)) as usize;
+        let end = dtb + total;
+        let mut p = off_struct as *const u8;
+        let mut in_chosen = false;
+        let mut start: Option<u64> = None;
+        let mut stop: Option<u64> = None;
+        while (p as usize) < end {
+            let tok = be32(p); p = p.add(4);
+            match tok {
+                1 => { // BEGIN_NODE name
+                    let name = p; let mut l = 0; while *p.add(l) != 0 { l += 1; }
+                    let nm = core::slice::from_raw_parts(name, l);
+                    in_chosen = nm == b"chosen";
+                    p = p.add((l + 1 + 3) & !3);
+                }
+                2 => { in_chosen = false; } // END_NODE (best-effort; chosen is top-level)
+                3 => { // PROP: len, nameoff, value
+                    let len = be32(p) as usize; let no = be32(p.add(4)) as usize;
+                    p = p.add(8);
+                    let val = p; p = p.add((len + 3) & !3);
+                    if !in_chosen { continue; }
+                    let np = (off_strings + no) as *const u8;
+                    let mut nl = 0; while *np.add(nl) != 0 { nl += 1; }
+                    let nm = core::slice::from_raw_parts(np, nl);
+                    // Value is big-endian cell(s). 1 cell (4B) or 2 cells (8B).
+                    let read_cells = |len: usize| -> u64 {
+                        if len >= 8 {
+                            ((be32(val) as u64) << 32) | be32(val.add(4)) as u64
+                        } else if len >= 4 {
+                            be32(val) as u64
+                        } else { 0 }
+                    };
+                    if nm == b"linux,initrd-start" || nm == b"initrd-start" {
+                        start = Some(read_cells(len));
+                    } else if nm == b"linux,initrd-end" || nm == b"initrd-end" {
+                        stop = Some(read_cells(len));
+                    }
+                }
+                4 => {} 9 => break, _ => {}
+            }
+        }
+        match (start, stop) {
+            (Some(a), Some(b)) if b > a => Some((a, b)),
+            _ => None,
+        }
+    }
+}
