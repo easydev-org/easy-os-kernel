@@ -192,6 +192,8 @@ pub const SYS_NOTIFY_TRY: u64 = 123; // non-blocking: take notification cap rdi'
 pub const SYS_TASK_STATE: u64 = 124; // state of task rdi (0 unused,1 runnable,2 blocked,3 dead,4 faulted) -> state
 pub const SYS_SPAWN_SUSPEND: u64 = 125; // spawn a child from an ELF but leave it STOPPED: (ptr, len) -> tid
 pub const SYS_TASK_START: u64 = 126; // release a suspended task rdi to run -> 1/0
+pub const SYS_CAP_COPY_NAMED: u64 = 127; // (src_slot, target_tid, rights | name<<32) -> new slot; grants a cap tagged with a name-hash
+pub const SYS_CAP_FIND_NAME: u64 = 128; // (kind_tag, name_hash) -> slot; resolve a capability BY NAME (order-independent)
 pub const SYS_SET_SUPERVISOR: u64 = 81; // make caller the fault supervisor of tid rdi (notif slot rsi)
 pub const SYS_FAULT_INFO: u64 = 82; // fault info of faulted task rdi -> u64[3] at rsi (addr,rip,err); returns 1/0
 pub const SYS_TASK_KILL: u64 = 83; // kill task rdi (supervisor action)
@@ -1085,6 +1087,35 @@ fn syscall(f: &mut TrapFrame) {
                     }
                 }
                 _ => u64::MAX,
+            }
+        }
+        SYS_CAP_COPY_NAMED => {
+            // rdi = own src slot, rsi = target tid, rdx = rights (low 32) | name-hash
+            // (high 32). Grants the cap tagged with a NAME so the receiver resolves it
+            // by name (SYS_CAP_FIND_NAME), never by ordinal position.
+            let src = f.rdi as usize;
+            let target = f.rsi as usize;
+            let rights = crate::cap::Rights((f.rdx & 0xffff_ffff) as u8);
+            let name = f.rdx >> 32;
+            match unsafe { sched::task_mut_ref(tid).caps.get(src) } {
+                Some(c) if c.rights.contains(rights)
+                    && c.rights.contains(crate::cap::Rights::GRANT)
+                    && target != 0 && target < sched::MAX_TASKS => {
+                    match unsafe { sched::task_mut_ref(target).caps.mint_named(c.kind, rights, tid as u64, name) } {
+                        Some(s) => s as u64,
+                        None => u64::MAX,
+                    }
+                }
+                _ => u64::MAX,
+            }
+        }
+        SYS_CAP_FIND_NAME => {
+            // rdi = kind_tag, rsi = name_hash -> slot (or u64::MAX).
+            let tag = f.rdi;
+            let name = f.rsi;
+            match unsafe { sched::task_mut_ref(tid).caps.find_named(tag, name) } {
+                Some(s) => s as u64,
+                None => u64::MAX,
             }
         }
         SYS_OBJ_CREATE => {

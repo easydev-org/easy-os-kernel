@@ -66,10 +66,15 @@ pub struct Cap {
     pub kind: ObjKind,
     pub rights: Rights,
     pub badge: u64,     // provenance: whom this cap was minted from
+    /// A NAME-HASH tag set when the cap is granted (0 = unnamed). A service resolves
+    /// a capability BY NAME (`SYS_CAP_FIND_NAME`) instead of by its ordinal position
+    /// in the table — so grants can be reordered without breaking anyone. Distinct
+    /// from `badge` (that is provenance/demux); `name` is the capability's identity.
+    pub name: u64,
     pub parent: i16,    // slot of the cap this was derived from; -1 = rooted cap
 }
 
-pub const EMPTY_CAP: Cap = Cap { kind: ObjKind::Empty, rights: Rights::NONE, badge: 0, parent: -1 };
+pub const EMPTY_CAP: Cap = Cap { kind: ObjKind::Empty, rights: Rights::NONE, badge: 0, name: 0, parent: -1 };
 
 impl ObjKind {
     /// Does this object reference the given object id?
@@ -258,6 +263,16 @@ impl CapTable {
     /// Mint a capability that records `parent` as the slot it was derived from.
     /// Grows the table (from the kernel heap) if all current slots are occupied.
     pub fn mint_child(&mut self, kind: ObjKind, rights: Rights, badge: u64, parent: i16) -> Option<usize> {
+        self.mint_full(kind, rights, badge, 0, parent)
+    }
+
+    /// Mint a capability with an explicit NAME-HASH tag (`name`), so it can later be
+    /// resolved by name (`find_named`) rather than by ordinal position.
+    pub fn mint_named(&mut self, kind: ObjKind, rights: Rights, badge: u64, name: u64) -> Option<usize> {
+        self.mint_full(kind, rights, badge, name, -1)
+    }
+
+    fn mint_full(&mut self, kind: ObjKind, rights: Rights, badge: u64, name: u64, parent: i16) -> Option<usize> {
         // Ensure the base slot array exists so capacity() reflects MAX_SLOTS.
         if self.base().is_null() {
             return None;
@@ -269,7 +284,7 @@ impl CapTable {
                 let empty = matches!(self.slot_ref(i).map(|c| c.kind), Some(ObjKind::Empty) | None);
                 if empty {
                     if let Some(c) = self.slot_mut(i) {
-                        *c = Cap { kind, rights, badge, parent };
+                        *c = Cap { kind, rights, badge, name, parent };
                         if let ObjKind::Endpoint(x) = kind {
                             if let Some(k) = ep_key_of(x) {
                                 if self.ep_rights[k] == 0 {
@@ -361,6 +376,31 @@ impl CapTable {
         } else {
             Some(c)
         }
+    }
+
+    /// Find a slot whose capability has object-kind `tag` and NAME-HASH `name`.
+    /// This is the name-based resolver: a service asks for its capability BY NAME,
+    /// independent of the order grants happened to land in the table.
+    pub fn find_named(&self, tag: u64, name: u64) -> Option<usize> {
+        let cap = self.capacity();
+        for i in 0..cap {
+            if let Some(c) = self.slot_ref(i) {
+                if c.name == name {
+                    let kind_tag = match c.kind {
+                        ObjKind::Endpoint(_) => 0u64,
+                        ObjKind::SharedPage(_) => 1,
+                        ObjKind::SharedRegion(_) => 3,
+                        ObjKind::Notification(_) => 4,
+                        ObjKind::Device(_) => 5,
+                        _ => u64::MAX,
+                    };
+                    if kind_tag == tag {
+                        return Some(i);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Revoke every capability in this table that references object `id`.
