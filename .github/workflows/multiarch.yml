@@ -30,12 +30,14 @@ jobs:
             target: aarch64-unknown-none
             cpu: cortex-a57
             bios: ""
+            machine_extra: ",secure=on"
           - arch: riscv64
             qemu: qemu-system-riscv64
             pkg: qemu-system-riscv
             target: riscv64gc-unknown-none-elf
             cpu: rv64
             bios: "-bios none"
+            machine_extra: ""
     steps:
       - uses: actions/checkout@v4
 
@@ -62,7 +64,7 @@ jobs:
           set -euo pipefail
           # -nodefaults avoids QEMU trying to load the efi-virtio.rom that the
           # runner's qemu-system-arm package may not ship (dumpdtb needs no devices).
-          ${{ matrix.qemu }} -nodefaults -machine virt,dumpdtb=/tmp/virt.dtb -m 256M -nographic || true
+          ${{ matrix.qemu }} -nodefaults -machine virt${{ matrix.machine_extra }},dumpdtb=/tmp/virt.dtb -m 256M -nographic || true
           test -s /tmp/virt.dtb
           python3 trim_dtb.py /tmp/virt.dtb /tmp/virt_trim.dtb
 
@@ -71,7 +73,7 @@ jobs:
           set -euo pipefail
           LOG=/tmp/boot-${{ matrix.arch }}.log
           set +e
-          timeout 20 ${{ matrix.qemu }} -machine virt -cpu ${{ matrix.cpu }} -m 256M \
+          timeout 20 ${{ matrix.qemu }} -machine virt${{ matrix.machine_extra }} -cpu ${{ matrix.cpu }} -m 256M \
             -nographic -no-reboot ${{ matrix.bios }} -nic none \
             -device loader,file=/tmp/virt_trim.dtb,addr=0x48000000,force-raw=on \
             -kernel build/kernel-${{ matrix.arch }}.elf > "$LOG" 2>&1
@@ -85,6 +87,9 @@ jobs:
           # riscv now also proves trap + timer + two-task context switch end to end.
           if [ "${{ matrix.arch }}" = "riscv64" ]; then
             grep -q "SCHED_OK" "$LOG" || { echo "::error::riscv multitasking path did not run"; exit 1; }
+          fi
+          if [ "${{ matrix.arch }}" = "aarch64" ]; then
+            grep -q "TIMER_OK" "$LOG" || { echo "::error::aarch64 timer interrupt path did not run"; exit 1; }
           fi
           if grep -q "NOT FOUND" "$LOG"; then echo "::error::a device was not found in the DTB"; exit 1; fi
 
