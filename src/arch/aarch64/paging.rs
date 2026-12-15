@@ -85,21 +85,28 @@ unsafe fn walk_to_l3(root: u64, vaddr: u64) -> Option<(u64, usize)> {
         l1 = alloc_frame()?; zero_table(l1);
         write_entry(root, i0, l1 | D_VALID | D_TABLE);
     } else { l1 = e & 0x0000_FFFF_FFFF_F000; }
-    // L1 -> L2
+    // L1 -> L2: REUSE an existing table (valid + D_TABLE). Only allocate when the
+    // entry is invalid (or a block, which we cannot split here). The old condition
+    // `(e & D_TABLE) != 0` was INVERTED: it reallocated a fresh L2 over an existing
+    // table on every call, wiping prior mappings — so page-by-page mapping kept only
+    // the last page (region page 0 unmapped -> EL0 fault at va).
     e = read_entry(l1, i1);
     let mut l2;
-    if e & D_VALID == 0 || (e & D_TABLE) != 0 {
-        // If it's an existing block (bit1=0) we cannot split to a table here; assume table.
+    if e & D_VALID != 0 && (e & D_TABLE) != 0 {
+        l2 = e & 0x0000_FFFF_FFFF_F000;
+    } else {
         l2 = alloc_frame()?; zero_table(l2);
         write_entry(l1, i1, l2 | D_VALID | D_TABLE);
-    } else { l2 = e & 0x0000_FFFF_FFFF_F000; }
-    // L2 -> L3
+    }
+    // L2 -> L3: same fix.
     e = read_entry(l2, i2);
     let mut l3;
-    if e & D_VALID == 0 || (e & D_TABLE) != 0 {
+    if e & D_VALID != 0 && (e & D_TABLE) != 0 {
+        l3 = e & 0x0000_FFFF_FFFF_F000;
+    } else {
         l3 = alloc_frame()?; zero_table(l3);
         write_entry(l2, i2, l3 | D_VALID | D_TABLE);
-    } else { l3 = e & 0x0000_FFFF_FFFF_F000; }
+    }
     Some((l3, i3))
 }
 
@@ -111,7 +118,9 @@ pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
             if flags & PTE_WRITE == 0 { /* read-only: leave AP[2]=0 means RW at EL1; full RO needs UXN/AP2 */ }
             write_entry(l3, i3, d);
         }
-        core::arch::asm!("dsb sy", "isb", options(nomem, nostack));
+        // Invalidate TLB (a PL1&0 all-E1 range flush) so a stale fault entry from an
+        // earlier access to this VA cannot shadow the new mapping (x86 does invlpg).
+        core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
     }
 }
 
@@ -229,6 +238,8 @@ pub fn map_device_user(pml4: u64, vaddr: u64, paddr: u64) {
             let d = (paddr & !0xfff) | D_VALID | D_AF | D_ATTR_DEVICE | D_TABLE | D_AP_USER;
             write_entry(l3, i3, d);
         }
-        core::arch::asm!("dsb sy", "isb", options(nomem, nostack));
+        // Invalidate TLB (a PL1&0 all-E1 range flush) so a stale fault entry from an
+        // earlier access to this VA cannot shadow the new mapping (x86 does invlpg).
+        core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
     }
 }
