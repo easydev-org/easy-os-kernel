@@ -6,7 +6,7 @@
 //! is then just a memory load: no syscall, no IPC. This is the design rule
 //! "high-frequency clock/random must not cross IPC".
 
-use crate::paging;
+use crate::arch;
 use crate::pmm;
 
 /// Fixed user virtual address where the clock page is mapped read-only.
@@ -74,10 +74,10 @@ pub fn now() -> u64 {
 }
 /// Map the clock page read-only (user-accessible) into an address space.
 pub fn map_into(pml4: u64) {
-    paging::map_page(
+    arch::map_page(
         pml4,
         CLOCK_VA,
         phys(),
-        paging::PTE_PRESENT | paging::PTE_USER, // NOT writable: read-only
+        arch::map::READ | arch::map::USER, // NOT writable: read-only
     );
 }

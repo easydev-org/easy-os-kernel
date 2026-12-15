@@ -1,26 +1,30 @@
 //! Architecture abstraction point.
 //!
-//! The microkernel core (object/cap/ipc/elf/pmm/heap/sync) is architecture
-//! independent and never references this module. Everything that touches the CPU
-//! — boot entry, privilege/context switch, page tables, interrupt controller,
-//! timer, serial, per-CPU state — lives in a per-arch tree selected here.
+//! ARCHITECTURE STRATEGY
+//! =====================
+//! The core (object/cap/ipc/elf/pmm/heap/sync/sched) is architecture independent.
+//! Everything CPU-specific lives under `arch/<target>/`. The core reaches the CPU
+//! ONLY through the flat functions re-exported here (`crate::arch::map_page`,
+//! `crate::arch::enable_interrupts`, ...), which forward to the selected arch's
+//! `Impl` type. This mirrors seL4's `include/arch/<arch>/arch/kernel/*.h` boundary.
 //!
-//! Layout:
-//!   arch/x86_64/  — the full x86_64 microkernel modules (selected below). The x86
-//!                   product kernel is built by ./build.sh and is what the servers
-//!                   regressions boot.
-//!   arch/aarch64/ — a STANDALONE bring-up kernel (src/arch/aarch64/main.rs, own
-//!   arch/riscv64/   _start, own linker script) built by scripts/build-arch.sh. It
-//!                   boots under QEMU virt, parses the device tree to find its UART,
-//!                   and reports KERNEL_BOOT_OK. It is not yet part of the full
-//!                   microkernel crate (that needs paging/GIC/timer/sched ports),
-//!                   so it is a separate entry point, not a `mod` here.
-//!
-//! Growing a tree to a full kernel = porting the primitives the core calls
-//! (paging, timer, context switch, IPI, serial) under the same item names.
+//! Trees:
+//!   arch/x86_64/   the full x86_64 microkernel (built by ./build.sh; what the
+//!                  servers regressions boot).
+//!   arch/aarch64/  standalone bring-up kernel (own _start/linker, built by
+//!   arch/riscv64/  scripts/build-arch.sh); boots under QEMU virt, parses the FDT
+//!                  for its UART, prints KERNEL_BOOT_OK. Not yet a full microkernel.
 
 pub(crate) mod interface;
 pub use interface::Arch;
+
+// Re-export the arch-neutral permission bits and the forwarders at `crate::arch::`.
+pub use interface::map;
+pub use interface::{
+    disable_interrupts, enable_interrupts, free_user_space, interrupts_enabled, map_page,
+    new_kernel_space, page_size, read_space, region_va_base, shared_va_base, shared_va_stride,
+    slot_window, this_cpu, unmap_frame,
+};
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod x86_64;

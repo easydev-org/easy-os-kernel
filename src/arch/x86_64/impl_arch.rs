@@ -1,7 +1,8 @@
 //! x86_64 implementation of the core [`Arch`] interface.
 //!
-//! Pure delegation to the x86 modules; no logic lives here. This is the seL4-style
-//! "arch implementation" that the generic core reaches through the trait.
+//! Pure delegation to the x86 modules; the only logic is translating the
+//! arch-neutral `map::` permission bits into x86 PTE flags. This is the seL4-style
+//! "arch implementation" the generic core reaches through the trait.
 
 use crate::arch::Arch;
 
@@ -24,7 +25,15 @@ impl Arch for X86_64 {
 
     const PAGE: u64 = crate::paging::PAGE;
 
-    fn map_page(space: u64, vaddr: u64, paddr: u64, flags: u64) {
+    fn map_page(space: u64, vaddr: u64, paddr: u64, perms: u64) {
+        use crate::arch::interface::map;
+        let mut flags = crate::paging::PTE_PRESENT;
+        if perms & map::WRITE != 0 {
+            flags |= crate::paging::PTE_WRITE;
+        }
+        if perms & map::USER != 0 {
+            flags |= crate::paging::PTE_USER;
+        }
         crate::paging::map_page(space, vaddr, paddr, flags);
     }
     fn unmap_frame(space: u64, frame: u64) -> usize {

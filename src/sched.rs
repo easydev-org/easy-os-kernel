@@ -2297,26 +2297,26 @@ pub fn map_region_with_rights(tid: usize, id: u64, rights: Rights) -> Option<u64
     // a distinct VA for the life of the system. 256 MiB stride fits the largest
     // region (guest RAM); the user VA space (~128 TiB) has ample room.
     let va_slot = crate::object::region_va_slot(id)? as u64;
-    let va = crate::user::REGION_VA_BASE + va_slot * 0x1000_0000; // 256 MiB stride per region
+    let va = crate::arch::region_va_base() + va_slot * 0x1000_0000; // 256 MiB stride per region
 
-    let pages = (len as usize + crate::paging::PAGE as usize - 1) / crate::paging::PAGE as usize;
-    let mut flags = crate::paging::PTE_PRESENT | crate::paging::PTE_USER;
+    let pages = (len as usize + crate::arch::page_size() as usize - 1) / crate::arch::page_size() as usize;
+    let mut flags = crate::arch::map::READ | crate::arch::map::USER;
     if rights.contains(Rights::WRITE) {
-        flags |= crate::paging::PTE_WRITE;
+        flags |= crate::arch::map::WRITE;
     }
     if crate::object::region_is_scatter(id) {
         // Scatter region: each page maps to its own recorded host frame.
         for p in 0..pages {
             let f = crate::object::region_frame(id, p).unwrap_or(0);
             if f == 0 { return None; }
-            crate::paging::map_page(cr3, va + (p as u64) * crate::paging::PAGE, f, flags);
+            crate::arch::map_page(cr3, va + (p as u64) * crate::arch::page_size(), f, flags);
         }
     } else {
         for p in 0..pages {
-            crate::paging::map_page(
+            crate::arch::map_page(
                 cr3,
-                va + (p as u64) * crate::paging::PAGE,
-                base + (p as u64) * crate::paging::PAGE,
+                va + (p as u64) * crate::arch::page_size(),
+                base + (p as u64) * crate::arch::page_size(),
                 flags,
             );
         }
@@ -2345,13 +2345,13 @@ pub fn map_frame_into(tid: usize, id: u64) -> Option<u64> {
         return None;
     }
     let slot = (id % 256) as u64;
-    let va = crate::user::SHARED_VA_BASE + 0x80 * crate::user::SHARED_VA_STRIDE
-        + slot * crate::user::SHARED_VA_STRIDE;
-    crate::paging::map_page(
+    let va = crate::arch::shared_va_base() + 0x80 * crate::arch::shared_va_stride()
+        + slot * crate::arch::shared_va_stride();
+    crate::arch::map_page(
         cr3,
         va,
         phys,
-        crate::paging::PTE_PRESENT | crate::paging::PTE_WRITE | crate::paging::PTE_USER,
+        crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER,
     );
     Some(va)
 }
@@ -2366,12 +2366,12 @@ pub fn map_shared_with_rights(tid: usize, id: u64, rights: Rights) -> Option<u64
     }
     // Deterministic per-object slot so re-mapping yields the same VA.
     let slot = (id % 256) as u64;
-    let va = crate::user::SHARED_VA_BASE + slot * crate::user::SHARED_VA_STRIDE;
-    let mut flags = crate::paging::PTE_PRESENT | crate::paging::PTE_USER;
+    let va = crate::arch::shared_va_base() + slot * crate::arch::shared_va_stride();
+    let mut flags = crate::arch::map::READ | crate::arch::map::USER;
     if rights.contains(Rights::WRITE) {
-        flags |= crate::paging::PTE_WRITE;
+        flags |= crate::arch::map::WRITE;
     }
-    crate::paging::map_page(cr3, va, frame, flags);
+    crate::arch::map_page(cr3, va, frame, flags);
     Some(va)
 }
 

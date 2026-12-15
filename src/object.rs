@@ -697,7 +697,7 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
     }
     // A new, zeroed page-table root for this VSpace (identity low map so kernel is
     // reachable if it's ever loaded; user mappings go above 1 GiB).
-    let root = crate::paging::new_kernel_space();
+    let root = crate::arch::new_kernel_space();
     unsafe {
         reserve_one_obj();
         for i in 0..objs().len() {
@@ -739,9 +739,9 @@ pub fn vspace_root(id: u64) -> Option<u64> {
 pub fn vspace_map(vspace_id: u64, frame_id: u64, vaddr: u64) -> bool {
     let root = match vspace_root(vspace_id) { Some(r) => r, None => return false };
     let phys = match frame_info(frame_id) { Some(p) => p, None => return false };
-    crate::paging::map_page(
+    crate::arch::map_page(
         root, vaddr, phys,
-        crate::paging::PTE_PRESENT | crate::paging::PTE_WRITE | crate::paging::PTE_USER,
+        crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER,
     );
     true
 }
@@ -751,7 +751,7 @@ pub fn vspace_map(vspace_id: u64, frame_id: u64, vaddr: u64) -> bool {
 pub fn vspace_unmap(vspace_id: u64, frame_id: u64) -> u64 {
     let root = match vspace_root(vspace_id) { Some(r) => r, None => return 0 };
     let phys = match frame_info(frame_id) { Some(p) => p, None => return 0 };
-    crate::paging::unmap_frame(root, phys) as u64
+    crate::arch::unmap_frame(root, phys) as u64
 }
 
 /// Split off a child Untyped object from a parent untyped: the child covers
@@ -1146,7 +1146,7 @@ pub fn destroy(id: u64) -> usize {
     // Free a VSpace's page-table root and any tables it holds (allocated
     // separately from the untyped backing page).
     if vspace_root != 0 {
-        crate::paging::free_user_space(vspace_root);
+        crate::arch::free_user_space(vspace_root);
     }
     let n = crate::sched::revoke_object_everywhere(id);
     if !scatter_frames.is_empty() {
