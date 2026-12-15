@@ -14,6 +14,7 @@ pub(crate) use arch::x86_64::{arch_asm, boot, acpi, ioapic, cpu, paging, percpu,
 mod cpio_ro;
 mod cap;
 mod clock;
+mod syscall;
 mod sync;
 mod elf;
 mod fdt;
