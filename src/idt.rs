@@ -188,6 +188,8 @@ pub const SYS_VCPU_SETMSRSHADOW: u64 = 119; // (cap slot, which, val) -> 0; set 
 pub const SYS_CALL_TIMEOUT: u64 = 120; // Call with a deadline: (send_ep, reply_ep, word, ticks) -> reply or u64::MAX
 pub const SYS_CALL_STATUS: u64 = 121; // why the last Call returned: 0 ok, 1 peer-died, 2 timeout
 pub const SYS_TASK_ALIVE: u64 = 122; // is task rdi alive (not dead/unused)? -> 1/0 (session liveness)
+pub const SYS_NOTIFY_TRY: u64 = 123; // non-blocking: take notification cap rdi's pending bits -> bits (0 if none)
+pub const SYS_TASK_STATE: u64 = 124; // state of task rdi (0 unused,1 runnable,2 blocked,3 dead,4 faulted) -> state
 pub const SYS_SET_SUPERVISOR: u64 = 81; // make caller the fault supervisor of tid rdi (notif slot rsi)
 pub const SYS_FAULT_INFO: u64 = 82; // fault info of faulted task rdi -> u64[3] at rsi (addr,rip,err); returns 1/0
 pub const SYS_TASK_KILL: u64 = 83; // kill task rdi (supervisor action)
@@ -976,6 +978,26 @@ fn syscall(f: &mut TrapFrame) {
                     st != sched::ST_DEAD && st != sched::ST_UNUSED
                 };
             if alive { 1 } else { 0 }
+        }
+        SYS_NOTIFY_TRY => {
+            // Non-blocking notification consume: take the pending bits of the
+            // Notification cap in slot rdi (0 if none). Lets a supervisor poll in
+            // its own loop without blocking on a single notification.
+            let slot = f.rdi as usize;
+            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                Some(c) => match c.kind {
+                    crate::cap::ObjKind::Notification(id) => {
+                        crate::object::try_consume(id).unwrap_or(0)
+                    }
+                    _ => 0,
+                },
+                None => 0,
+            }
+        }
+        SYS_TASK_STATE => {
+            // Raw task state (for supervisors to tell FAULTED from DEAD).
+            let t = f.rdi as usize;
+            if t < sched::MAX_TASKS { sched::task_ref(t).state as u64 } else { 0 }
         }
         SYS_CALLV => {
             // rdi = user ptr to a CallDesc. Full multi-word + capability Call.
