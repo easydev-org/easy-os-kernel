@@ -47,7 +47,7 @@ def ic(ty, arg): return (ty, arg)
 # Mirror of manifest::preset (explicit interface lists).
 PRESET = {
     "gpu": [i(I["GPU_DEVICE"]), i(I["SCRATCH_PAGE_RW"]), i(I["FRAMEBUFFER_RW"]), i(I["DISPLAY_NOTIF_RECV"])],
-    "input": [i(I["INPUT_DEVICE"]), i(I["SCRATCH_PAGE_RW"]), i(I["SCRATCH_PAGE_RW"]), i(I["INPUT_CFG_PAGE"]),
+    "input": [i(I["INPUT_DEVICE"]), ic(I["SCRATCH_PAGE_RW"], 2), i(I["INPUT_CFG_PAGE"]),
               i(I["INPUT_RING_RW"]), i(I["IRQ_NOTIF_RECV"]), i(I["INPUT_NOTIF_SEND"])],
     "compositor": [i(I["FRAMEBUFFER_RW"]), i(I["INPUT_RING_RW"]), i(I["INPUT_NOTIF_RECV"]),
                    i(I["DISPLAY_NOTIF_SEND"]), i(I["CLIENT_EP_RECV"])],
