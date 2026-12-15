@@ -104,7 +104,6 @@ _vectors:
 
 .macro RESTORE_FRAME
     mov sp, x0
-    ldr x18, [sp,#16*17]
     ldp x22,x23,[sp,#16*16]
     ldp x30,x21,[sp,#16*15]
     msr elr_el1, x21
@@ -125,7 +124,10 @@ _vectors:
     ldp x4,x5,[sp,#16*2]
     ldp x2,x3,[sp,#16*1]
     ldp x0,x1,[sp,#16*0]
-    mov sp, x18
+    // Original SP = frame_base + FRAME_SIZE (SAVE did sub sp,#FRAME from it). sp is
+    // still frame_base here (the ldps use offsets, no writeback), so add FRAME_SIZE.
+    // Using x18 for this was the bug: the frame restores x18, clobbering it.
+    add sp, sp, #(36*8)
     eret
 .endm
 
