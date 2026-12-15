@@ -72,11 +72,13 @@ src/platform.rs Platform description only: the virtio-mmio window fact + slot
 (no src/virtio.rs — the kernel contains no device drivers)
 src/cap.rs    Capability table: Rights bitmask, Cap, mint/derive/revoke.
 src/ipc.rs    (archived) endpoint mailbox demo; the live IPC is in src/sched.rs.
-testprog/     hello.elf (loader target), dynprog.elf (rejected), user.elf
-              (ring-3 demo), sender.elf / receiver.elf (IPC + cap transfer),
-              spinner.elf (CPU-bound, proves preemption), clockclient.elf
-              (reads the shared clock page with no syscall).
-build.sh      Assemble + compile + link, optional `run`.
+testprog/     Host-side helpers for the kernel's own boot path only (mkmanifest.py
+              + benchmark scripts). The product kernel embeds NO user programs or
+              guest images — userland arrives via `-initrd`. (The old in-kernel
+              self-test ELFs and the archived debug build were REMOVED; validation
+              is the userspace QEMU regressions.)
+build.sh      rustc + link (self-contained): builds build/kernel.elf from src/ +
+              asm/ + link.ld only. Optional `run` boots it under KVM.
 ```
 
 ## Build & run
