@@ -62,7 +62,7 @@ def align8(n): return (n + 7) & ~7
 
 # Recognized spec keys. `ifaces=` is the only key whose VALUE contains commas, so
 # a key-aware scan is required (a naive `split(",")` shatters `ifaces=22,23`).
-_KEYS = ("name", "path", "need", "persist", "ifaces", "preset", "provides", "wants")
+_KEYS = ("name", "path", "need", "persist", "ifaces", "preset", "provides", "wants", "elf")
 
 def parse_spec(spec):
     """Split a `k=v,k=v,...` spec into a dict, keeping commas inside `ifaces=`'s
@@ -158,7 +158,13 @@ def main(argv):
             for nb in names:
                 blob += struct.pack("<Q", len(nb))
                 blob += nb + b"\0" * (align8(len(nb)) - len(nb))
-        blob += struct.pack("<Q", PATH_MARKER)
+        # Inline ELF (initramfs-style): embed the image bytes so init needs no fs.
+        if sv.get("elf"):
+            data = open(sv["elf"], "rb").read()
+            blob += struct.pack("<Q", len(data))
+            blob += data + b"\0" * (align8(len(data)) - len(data))
+        else:
+            blob += struct.pack("<Q", PATH_MARKER)
     open(out, "wb").write(blob)
     print(f"wrote {out}: {len(blob)} bytes, {len(svcs)} services")
     for sv in svcs:
