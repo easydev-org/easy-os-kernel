@@ -32,7 +32,7 @@ jobs:
             bios: ""
           - arch: riscv64
             qemu: qemu-system-riscv64
-            pkg: qemu-system-misc
+            pkg: qemu-system-riscv
             target: riscv64gc-unknown-none-elf
             cpu: rv64
             bios: "-bios none"
