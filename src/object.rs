@@ -361,8 +361,16 @@ pub fn notification_for_irq(irq: u8) -> Option<u64> {
 
 /// Create an untyped memory region of `pages` frames (seL4-style); returns its id.
 /// The holder can carve frames out of it with `untyped_retype_frame`.
+/// Upper bound (in pages) for a single allocation: it can never exceed the whole
+/// managed physical RAM. This replaces the old hard-coded 262144-page (1 GiB) cap,
+/// so with the dynamic PMM a single untyped/region may now span all of RAM.
+#[inline]
+fn max_alloc_pages() -> usize {
+    (pmm::ram_top() / pmm::FRAME_SIZE as u64) as usize
+}
+
 pub fn create_untyped(pages: usize) -> Option<u64> {
-    if pages == 0 || pages > 262144 {
+    if pages == 0 || pages > max_alloc_pages() {
         return None;
     }
     let base = pmm::alloc_contiguous(pages)?;
@@ -528,7 +536,7 @@ static mut BOOT_UNTYPED_LEN: u64 = 0;
 
 /// Initialise the boot untyped pool with `pages` pages (called once at boot).
 pub fn init_boot_untyped(pages: usize) {
-    if pages == 0 || pages > 262144 {
+    if pages == 0 || pages > max_alloc_pages() {
         return;
     }
     if let Some(base) = pmm::alloc_contiguous(pages) {
@@ -836,7 +844,7 @@ fn clear_untyped_bits_for(frame: u64, pages: usize) {
 
 /// Create a contiguous shared region of `pages` frames; returns its id.
 pub fn create_region(pages: usize) -> Option<u64> {
-    if pages == 0 || pages > 262144 {
+    if pages == 0 || pages > max_alloc_pages() {
         return None;
     }
     // Prefer carving from the boot untyped pool (root-task style). If it is
@@ -932,7 +940,7 @@ pub fn region_is_scatter(id: u64) -> bool {
 /// (non-contiguous). This is the seL4 root-task pattern: a region is a set of
 /// frames, not one physical run. Returns the region id or None.
 pub fn create_region_scatter(pages: usize) -> Option<u64> {
-    if pages == 0 || pages > 262144 {
+    if pages == 0 || pages > max_alloc_pages() {
         return None;
     }
     let mut frames: alloc::vec::Vec<u64> = alloc::vec::Vec::with_capacity(pages);

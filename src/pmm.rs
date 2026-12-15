@@ -1,31 +1,32 @@
 //! Physical frame allocator (bitmap over all RAM, 4 KiB frames).
 //!
-//! M2 keeps the bootstrap identity map (first 1 GiB, 2 MiB pages), so a physical
-//! address is directly usable as a pointer. The bitmap itself lives in .bss.
+//! The bitmap is DYNAMIC: sized at boot to cover the actual physical RAM extent
+//! (rounded up to a page), and stored in a reserved area carved from the first
+//! RAM region just above the kernel image. There is no compile-time 4 GiB ceiling
+//! — the allocator manages however much RAM the host provides (bounded only by
+//! the host's real memory and the kernel's identity-mapped VA space).
 
 use crate::serial;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 pub const FRAME_SIZE: usize = 4096;
-/// Support up to 4 GiB of RAM in M2.
-pub const MAX_FRAMES: usize = 1 << 20; // 1,048,576 frames => 128 KiB bitmap
-const BITMAP_BYTES: usize = MAX_FRAMES / 8;
 
 struct Bitmap {
-    bits: [u8; BITMAP_BYTES],
+    /// Pointer to the byte bitmap (one bit per frame; bit=1 => in use). Points at
+    /// a reserved area above the kernel image, `bitmap_bytes` long.
+    bits: *mut u8,
+    /// Number of frames the bitmap can describe (== number of bits).
+    cap_frames: usize,
     total: usize,   // frames ever marked free at least once
     free: usize,    // currently free frames
 }
 
-/// Highest physical address (exclusive, frame-aligned) of any RAM region seen at
-/// boot. The kernel identity-maps [0, ram_top()) so it can dereference every frame
-/// it manages (frame zeroing, ELF copies, etc.). Bounded by MAX_FRAMES.
+/// Highest managed physical address (exclusive). The identity map must cover this.
 static mut RAM_TOP: u64 = 0;
 
-/// Highest managed physical address (exclusive). The identity map must cover this.
 pub fn ram_top() -> u64 { unsafe { RAM_TOP } }
 
-static mut BITMAP: Bitmap = Bitmap { bits: [0xff; BITMAP_BYTES], total: 0, free: 0 };
+static mut BITMAP: Bitmap = Bitmap { bits: core::ptr::null_mut(), cap_frames: 0, total: 0, free: 0 };
 
 static LOCK: AtomicBool = AtomicBool::new(false);
 
@@ -38,46 +39,69 @@ fn unlock() {
     LOCK.store(false, Ordering::Release);
 }
 
+/// Number of bitmap bytes needed to describe `frames` frames.
+const fn bitmap_bytes_for(frames: usize) -> usize { (frames + 7) / 8 }
+
 #[inline]
 fn bit_get(f: usize) -> bool {
-    unsafe { (BITMAP.bits[f / 8] >> (f % 8)) & 1 != 0 }
+    unsafe { let b = *(BITMAP.bits.add(f / 8)); (b >> (f % 8)) & 1 != 0 }
 }
 #[inline]
 fn bit_set(f: usize) {
-    unsafe { BITMAP.bits[f / 8] |= 1 << (f % 8) }
+    unsafe { let b = BITMAP.bits.add(f / 8); *b |= 1 << (f % 8) }
 }
 #[inline]
 fn bit_clear(f: usize) {
-    unsafe { BITMAP.bits[f / 8] &= !(1 << (f % 8)) }
+    unsafe { let b = BITMAP.bits.add(f / 8); *b &= !(1 << (f % 8)) }
 }
 
 /// Mark all frames used, then free the RAM regions that lie at or above
-/// `reserved_end` (the end of the kernel image).
+/// `reserved_end` (the end of the kernel image + reserved bitmap area).
 pub fn init(start_info: u64) {
-    lock();
+    // Pass 1: find the highest physical byte of RAM to size the bitmap.
+    let mut max_addr: u64 = 0;
+    crate::boot::for_each_ram(start_info, |addr, size| {
+        let end = addr.saturating_add(size);
+        if end > max_addr { max_addr = end; }
+    });
+    // frames needed to describe all RAM (round up).
+    let need_frames = ((max_addr + FRAME_SIZE as u64 - 1) / FRAME_SIZE as u64) as usize;
+
+    // Pass 2: reserve the bitmap storage just above the kernel image (identity-
+    // mapped, below RAM: the kernel image is at 0x100000 in the first RAM region).
+    let reserved_end = kernel_end();
+    let bb = bitmap_bytes_for(need_frames);
+    let bb_pages = ((bb + FRAME_SIZE - 1) / FRAME_SIZE) as u64;
+    // Bitmap lives at [reserved_end, reserved_end + bb_pages*FRAME_SIZE).
+    let bits_ptr = reserved_end as *mut u8;
+    let new_reserved_end = reserved_end + bb_pages * FRAME_SIZE as u64;
+
     unsafe {
-        for b in BITMAP.bits.iter_mut() {
-            *b = 0xff;
+        // Zero the bitmap region (all bits 0 = free representation we toggle later;
+        // we start by marking everything USED, so fill 0xff).
+        for i in 0..(bb_pages as usize * FRAME_SIZE) {
+            *bits_ptr.add(i) = 0xff;
         }
+        BITMAP.bits = bits_ptr;
+        BITMAP.cap_frames = need_frames;
         BITMAP.total = 0;
         BITMAP.free = 0;
     }
-    let reserved_end = kernel_end();
+
+    lock();
     crate::boot::for_each_ram(start_info, |addr, size| {
-        let begin = core::cmp::max(addr, reserved_end);
+        let begin = core::cmp::max(addr, new_reserved_end);
         let end = addr.saturating_add(size);
         if end <= begin {
             return;
         }
-        // align begin up, end down to frame boundaries
         let first = ((begin + FRAME_SIZE as u64 - 1) / FRAME_SIZE as u64) as usize;
-        let last = (end / FRAME_SIZE as u64) as usize;
-        // Track the top of managed RAM so the identity map can cover it.
-        let top_bytes = (last.min(MAX_FRAMES) as u64) * FRAME_SIZE as u64;
+        let last = ((end / FRAME_SIZE as u64) as usize).min(unsafe { BITMAP.cap_frames });
+        let top_bytes = (last as u64) * FRAME_SIZE as u64;
         if top_bytes > (unsafe { RAM_TOP }) {
             unsafe { RAM_TOP = top_bytes; }
         }
-        for f in first..last.min(MAX_FRAMES) {
+        for f in first..last {
             if bit_get(f) {
                 bit_clear(f);
                 unsafe {
@@ -96,7 +120,7 @@ pub fn alloc_frame() -> Option<u64> {
     let mut found = None;
     unsafe {
         if BITMAP.free > 0 {
-            for f in 0..MAX_FRAMES {
+            for f in 0..BITMAP.cap_frames {
                 if bit_get(f) == false {
                     bit_set(f);
                     BITMAP.free -= 1;
@@ -121,16 +145,12 @@ pub fn alloc_contiguous(n: usize) -> Option<u64> {
         if BITMAP.free >= n {
             let mut run = 0usize;
             let mut start = 0usize;
-            for f in 0..MAX_FRAMES {
+            for f in 0..BITMAP.cap_frames {
                 if !bit_get(f) {
-                    if run == 0 {
-                        start = f;
-                    }
+                    if run == 0 { start = f; }
                     run += 1;
                     if run == n {
-                        for g in start..start + n {
-                            bit_set(g);
-                        }
+                        for g in start..start + n { bit_set(g); }
                         BITMAP.free -= n;
                         result = Some((start * FRAME_SIZE) as u64);
                         break;
@@ -145,23 +165,17 @@ pub fn alloc_contiguous(n: usize) -> Option<u64> {
     result
 }
 
-/// Mark an absolute [start, end) physical range as used (e.g. an ELF image we
-/// are about to load at its link address). Frames outside RAM are ignored.
+/// Mark an absolute [start, end) physical range as used.
 pub fn reserve_range(start: u64, end: u64) {
-    if end <= start {
-        return;
-    }
+    if end <= start { return; }
     let first = (start / FRAME_SIZE as u64) as usize;
     let last = ((end + FRAME_SIZE as u64 - 1) / FRAME_SIZE as u64) as usize;
     lock();
-    for f in first..last.min(MAX_FRAMES) {
+    let cap = unsafe { BITMAP.cap_frames };
+    for f in first..last.min(cap) {
         if !bit_get(f) {
             bit_set(f);
-            unsafe {
-                if BITMAP.free > 0 {
-                    BITMAP.free -= 1;
-                }
-            }
+            unsafe { if BITMAP.free > 0 { BITMAP.free -= 1; } }
         }
     }
     unlock();
@@ -169,13 +183,8 @@ pub fn reserve_range(start: u64, end: u64) {
 
 pub fn free_frame(addr: u64) {
     let f = (addr as usize) / FRAME_SIZE;
-    // Never free the kernel image / reserved low memory (never allocated by us).
-    if f >= MAX_FRAMES || addr < kernel_end() {
-        return;
-    }
+    if f >= unsafe { BITMAP.cap_frames } || addr < kernel_end() { return; }
     lock();
-    // Convention: bit=1 means in use (alloc sets it), bit=0 means free. Freeing a
-    // used frame clears its bit; an already-free frame (double free) is ignored.
     if bit_get(f) {
         bit_clear(f);
         unsafe { BITMAP.free += 1 };
@@ -195,7 +204,9 @@ pub fn report() {
     serial::write_u32(total as u32);
     serial::write_str(" frames (");
     serial::write_u32((free * FRAME_SIZE / 1024) as u32);
-    serial::write_str(" KiB free)\n");
+    serial::write_str(" KiB free, cap_frames=");
+    serial::write_u32(unsafe { BITMAP.cap_frames } as u32);
+    serial::write_str(")\n");
 }
 
 extern "C" {
