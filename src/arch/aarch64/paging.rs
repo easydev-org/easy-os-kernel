@@ -124,7 +124,7 @@ pub fn map_identity_range(pml4: u64, from: u64, to: u64) {
     while a < to { map_page(pml4, a, a, PTE_PRESENT | PTE_WRITE); a += PAGE; }
 }
 pub fn map_mmio(pml4: u64, paddr: u64) { map_page(pml4, paddr, paddr, PTE_PRESENT | PTE_WRITE); }
-pub fn map_mmio_user(pml4: u64, vaddr: u64, paddr: u64) { map_page(pml4, vaddr, paddr, PTE_PRESENT | PTE_WRITE | PTE_USER); }
+pub fn map_mmio_user(pml4: u64, vaddr: u64, paddr: u64) { map_device_user(pml4, vaddr, paddr); }
 
 pub fn unmap_frame(pml4: u64, frame: u64) -> usize {
     // Minimal: scan L3s under this root for entries pointing at `frame` and clear.
@@ -217,5 +217,18 @@ pub fn map_user_l1(root: u64, vaddr: u64, paddr: u64) {
         let d = (paddr & !0xfff) | D_VALID | D_AF | D_ATTR_NORMAL | D_SH_INNER | D_TABLE | D_AP_USER;
         write_entry(l3, i3, d);
         core::arch::asm!("dsb sy","isb", options(nomem, nostack));
+    }
+}
+
+/// Map a Device MMIO window into a user address space with DEVICE memory attributes
+/// (Device-nGnRnE). Cacheable mapping of device registers is wrong and hangs the
+/// device. Uses the same 4-level walk as map_page.
+pub fn map_device_user(pml4: u64, vaddr: u64, paddr: u64) {
+    unsafe {
+        if let Some((l3, i3)) = walk_to_l3(pml4, vaddr) {
+            let d = (paddr & !0xfff) | D_VALID | D_AF | D_ATTR_DEVICE | D_TABLE | D_AP_USER;
+            write_entry(l3, i3, d);
+        }
+        core::arch::asm!("dsb sy", "isb", options(nomem, nostack));
     }
 }
