@@ -1,0 +1,1299 @@
+//! Endpoint IPC object + process/capability lifecycle.
+//!
+//! Extracted from sched.rs (pure move) so sched.rs holds only the scheduling
+//! core: Task, runqueue, context switch, schedule. `use super::*` brings in the
+//! shared message types (CapXfer/Msg/WaitQ), Task, task(), cur(), Cap, CURRENT.
+
+#![allow(unused_imports)]
+use super::*;
+
+/// Reset every endpoint to empty (fresh scheduling round).
+pub(crate) fn reset_eps() {
+    unsafe {
+        for e in EPS.iter_mut() {
+            *e = EMPTY_EP;
+        }
+    }
+}
+
+/// Remove `tid` from every endpoint's sender/receiver wait-queue (a dying task must
+/// never be woken later). Operates on the EPS table this module owns.
+pub(crate) fn dequeue_from_eps(tid: usize) {
+    unsafe {
+        for e in EPS.iter_mut() {
+            e.senders.remove(tid);
+            e.receivers.remove(tid);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Endpoint {
+    senders: WaitQ,   // tasks blocked trying to send
+    receivers: WaitQ, // tasks blocked trying to receive
+}
+const EMPTY_EP: Endpoint = Endpoint { senders: WaitQ::new(), receivers: WaitQ::new() };
+static mut EPS: [Endpoint; MAX_EP] = [EMPTY_EP; MAX_EP];
+/// Which EPS slots are owned by dynamically-created Endpoint objects (so their
+/// ids' live in a high range but their rendezvous key is a small EPS slot).
+static mut EP_OWNED: [bool; MAX_EP] = [false; MAX_EP];
+
+/// Allocate a free EPS slot for a dynamically-created Endpoint object. Slots
+/// 0..192 are reserved for the kernel/test's static endpoint numbering (current
+/// static use tops out at 131), so a fresh object endpoint can never alias one.
+pub fn alloc_ep_slot() -> Option<usize> {
+    let _l = crate::sync::SCHED.lock();
+    unsafe {
+        for s in 192..MAX_EP {
+            let slot = EP_OWNED.as_mut_ptr().add(s);
+            if !*slot {
+                *slot = true;
+                EPS[s] = EMPTY_EP;
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+/// Release an EPS slot when its Endpoint object is destroyed.
+pub fn free_ep_slot(slot: usize) {
+    if slot < 192 || slot >= MAX_EP {
+        return;
+    }
+    let _l = crate::sync::SCHED.lock();
+    unsafe {
+        EPS[slot] = EMPTY_EP;
+        *EP_OWNED.as_mut_ptr().add(slot) = false;
+    }
+}
+
+fn ep(idx: u64) -> &'static mut Endpoint {
+    // Endpoints are keyed by their rendezvous slot (< MAX_EP). Static endpoints
+    // use small ids directly; a dynamically-created Endpoint object (high id) is
+    // resolved to the EPS slot allocated at creation. Modulo would alias slots.
+    let key = resolve_ep(idx);
+    let i = (key as usize).min(MAX_EP - 1);
+    unsafe { &mut EPS[i] }
+}
+
+/// Map a small logical endpoint id (used only by the kernel self-tests) to a
+/// real Endpoint OBJECT id, creating and caching it on first use. Archived with
+/// the self-test snapshot: the product path never calls this (no numeric ids).
+pub fn ep_for(logical: u64) -> u64 {
+    if logical >= 1024 { return logical; } // already an object id (or sentinel)
+    static mut EPFOR: [u64; 1024] = [0u64; 1024];
+    unsafe {
+        let slot = &mut EPFOR[logical as usize];
+        if *slot == 0 {
+            *slot = crate::object::create(crate::object::ObjType::Endpoint).unwrap_or(u64::MAX);
+        }
+        *slot
+    }
+}
+
+/// Resolve an IPC endpoint argument from user space to its rendezvous key. The
+/// kernel/test's static endpoints use small numbers (used directly); a
+/// dynamically-created Endpoint object has a high id (>= OBJ_ID_BASE) and is
+/// mapped to its allocated EPS slot. Calls from the kernel/test path (already
+/// small) pass through unchanged.
+pub fn resolve_ep(idx: u64) -> u64 {
+    // seL4 model: an endpoint argument is ALWAYS an Endpoint-object id, resolved
+    // to its EPS rendezvous slot. There are no legacy numeric endpoint ids.
+    match crate::object::endpoint_slot(idx) {
+        Some(s) => s as u64,
+        None => u64::MAX, // unknown endpoint -> never matches a valid slot (cap check fails)
+    }
+}
+
+/// Check that `tid` holds a capability for endpoint `idx` with `need` rights.
+/// The badge of the sender's endpoint capability for `idx` (0 if none). Used as
+/// the delivery badge so a receiver can identify the sender of a message on a
+/// shared endpoint (seL4-style).
+fn ep_cap_badge(tid: usize, idx: u64) -> u64 {
+    // O(1): the cap table maintains an endpoint-key -> badge index (maintained on
+    // mutation), so the send path reads the delivery badge with a single lookup
+    // instead of scanning the slot table.
+    let key = resolve_ep(idx) as usize;
+    task(tid).caps.ep_badge_of(key)
+}
+
+fn check_ep_cap(tid: usize, idx: u64, need: Rights) -> bool {
+    // O(1): the cap table maintains an endpoint-key -> rights index (rebuilt on
+    // mutation), so authorization is a single lookup rather than a linear scan of
+    // all slots — the CNode-style fast path.
+    let want_key = resolve_ep(idx) as usize;
+    task(tid).caps.ep_rights_has(want_key, need)
+}
+
+/// Install a set of transferred caps into a task's table; record the first slot.
+fn install_xfer(tid: usize, xfer: &CapXfer, from: usize) {
+    let rt = task_mut(tid);
+    let mut first = -1i16;
+    for i in 0..xfer.n {
+        let c = xfer.caps[i];
+        if c.kind == ObjKind::Empty {
+            continue;
+        }
+        if let Some(slot) = rt.caps.mint(c.kind, c.rights, from as u64) {
+            if first < 0 {
+                first = slot as i16;
+            }
+            if c.kind == ObjKind::Endpoint(3) {
+                LAST_RECV_TRANSFER_OK.store(true, Ordering::SeqCst);
+            }
+        }
+        CAPS_TRANSFERRED.fetch_add(1, Ordering::SeqCst);
+    }
+    if first >= 0 {
+        rt.last_recv_slot = first;
+        rt.has_cap = true;
+    }
+}
+
+/// send(ep, word, optional single cap). Blocks until a receiver arrives.
+pub fn send(tid: usize, idx: u64, word: u64, cap: Option<Cap>) {
+    let mut m = Msg::one(word);
+    if let Some(c) = cap {
+        m.xfer.caps[0] = c;
+        m.xfer.n = 1;
+    }
+    send_words(tid, idx, m);
+}
+
+/// send with up to MAX_XFER_CAPS capabilities attached. Blocks until a receiver.
+pub fn send_multi(tid: usize, idx: u64, word: u64, xfer: CapXfer) {
+    let mut m = Msg::one(word);
+    m.xfer = xfer;
+    send_words(tid, idx, m);
+}
+
+/// Deliver `msg` from `from` into `rid`'s result slots (capped by how many words
+/// the receiver asked for) and install any transferred capabilities.
+fn deliver(from: usize, rid: usize, msg: &Msg) {
+    let want = task(rid).msg_nwords;
+    let take = if want == 0 { msg.len } else { core::cmp::min(want, msg.len) };
+    let rt = task_mut(rid);
+    for i in 0..take {
+        rt.msg.words[i] = msg.words[i];
+    }
+    rt.msg.len = take;
+    rt.result = if take > 0 { rt.msg.words[0] } else { 0 };
+    rt.last_badge = msg.badge;
+    // Install the one-shot reply binding ONLY for an incoming Call (reply_to >= 0).
+    // A plain send (reply_to < 0: e.g. a server's nested IPC to a driver) must NOT
+    // clear the pending Call reply: the server may be mid-Call doing nested
+    // send/recv yet still owes the original caller a reply. (seL4 keeps the reply
+    // capability in the thread context across such nesting.)
+    if msg.reply_to >= 0 {
+        rt.pending_reply_to = msg.reply_to;
+        rt.pending_reply_ep = msg.reply_ep;
+    }
+    if msg.xfer.n > 0 {
+        install_xfer(rid, &msg.xfer, from);
+    }
+}
+
+/// Send a multi-word message: direct-handoff to the oldest waiting receiver, or
+/// queue this sender (payload stays in its own TCB — concurrent senders don't
+/// overwrite each other). Blocks until a receiver rendezvouses.
+pub fn send_words(tid: usize, idx: u64, msg: Msg) {
+    if !check_ep_cap(tid, idx, Rights::SEND) {
+        serial::write_str("[mk]   IPC denied: no SEND cap for ep ");
+        serial::write_u64(idx);
+        serial::write_str("\n");
+        kill_current();
+    }
+    // Capture the badge of the endpoint capability this sender used. The badge
+    // was attached when the server (or init) granted the client its cap, so the
+    // receiver can demultiplex many clients sharing one endpoint.
+    let mut msg = msg;
+    msg.badge = ep_cap_badge(tid, idx);
+    let mut switch = None;
+    {
+        let _l = crate::sync::sched_lock();
+        let e = ep(idx);
+        if let Some(rid) = e.receivers.pop() {
+            // FASTPATH: a receiver is already blocked. Deliver the message and
+            // hand the CPU straight to it instead of blocking + rescheduling.
+            deliver(tid, rid, &msg);
+            task_mut(rid).state = ST_RUNNABLE; // runnable, not enqueued (direct)
+            bump_ipc_msg();
+            bump_ipc_fast();
+            // Prepare the hand-off to the receiver in the SAME critical section we
+            // delivered in — one lock acquisition instead of two (halves this
+            // core's global-lock traffic, the cost that serializes cores).
+            switch = switch_prep_locked(rid, true);
+        } else {
+            // No receiver waiting: park the sender with its payload in its TCB.
+            task_mut(tid).msg = msg;
+            task_mut(tid).msg_nwords = msg.len;
+            e.senders.push(tid);
+            block_current(idx, 1);
+        }
+    }
+    if let Some((old_slot, new_rsp, old_fpu, new_fpu, meta)) = switch {
+        // Direct hand-off: run the receiver now; this sender resumes (RUNNABLE,
+        // re-enqueued by switch_prep) when the receiver later yields/blocks/exits.
+        unsafe { switch_context(old_slot, new_rsp, old_fpu, new_fpu, &meta) };
+        return;
+    }
+    schedule();
+    bump_ipc_msg();
+}
+
+/// recv(ep, nwords) -> first word. Blocks until a sender arrives; the full
+/// message (up to `nwords`) and any transferred caps land in this task's TCB.
+pub fn recv(tid: usize, idx: u64) -> u64 {
+    recv_words(tid, idx, 1)
+}
+
+/// Multi-word receive: waits for a sender, copies up to `nwords` words into the
+/// caller's TCB, returns the first word. `MSG_WORDS` is the max.
+pub fn recv_words(tid: usize, idx: u64, nwords: usize) -> u64 {
+    if !check_ep_cap(tid, idx, Rights::RECV) {
+        serial::write_str("[mk]   IPC denied: no RECV cap for ep ");
+        serial::write_u32(idx as u32);
+        serial::write_str("\n");
+        kill_current();
+    }
+    {
+        let _l = crate::sync::sched_lock();
+        let e = ep(idx);
+        if let Some(sid) = e.senders.pop() {
+            // FASTPATH: a sender is already queued; take its message inline.
+            let m = task(sid).msg;
+            deliver(sid, tid, &m);
+            // A plain sender is unblocked once its message is accepted. A CALLER
+            // (BLK_CALL) must NOT be woken here: it is waiting for the REPLY, not
+            // for its request to be accepted. Waking it would make call_expect
+            // return an empty result (the first-calls-return-0 bug).
+            if task(sid).blk_kind != BLK_CALL {
+                wake(sid);
+            }
+            bump_ipc_msg();
+            bump_ipc_fast();
+            return task(tid).result;
+        }
+        // No sender waiting: park the receiver, recording how many words it wants.
+        task_mut(tid).msg_nwords = nwords.min(MSG_WORDS);
+        e.receivers.push(tid);
+        block_current(idx, 2);
+    }
+    schedule();
+    bump_ipc_msg();
+    task(tid).result
+}
+
+/// The full message received by `tid` (after a `recv_words`) into `out`.
+pub fn recv_message(tid: usize, out: &mut Msg) -> usize {
+    let t = task(tid);
+    let n = t.msg.len;
+    for i in 0..n { out.words[i] = t.msg.words[i]; }
+    out.len = n;
+    n
+}
+
+/// Non-blocking multi-word receive attempt (seL4-style "poll"). Returns the number
+/// of words copied (0 if no sender is currently waiting). Never blocks, so a server
+/// can multiplex several endpoints + notifications in one loop.
+pub fn try_recv_words(tid: usize, idx: u64, out: &mut Msg, nwords: usize) -> usize {
+    if !check_ep_cap(tid, idx, Rights::RECV) {
+        return 0;
+    }
+    let _l = crate::sync::sched_lock();
+    let e = ep(idx);
+    if let Some(sid) = e.senders.pop() {
+        let m = task(sid).msg;
+        // Set how many words THIS receiver wants BEFORE deliver() copies — otherwise
+        // deliver() caps the copy to a stale msg_nwords (e.g. 1 from a prior recv),
+        // truncating a multi-word session request (op, args, buflen) to just op.
+        task_mut(tid).msg_nwords = nwords.min(MSG_WORDS);
+        deliver(sid, tid, &m);
+        if task(sid).blk_kind != BLK_CALL {
+            wake(sid);
+        }
+        bump_ipc_msg();
+        bump_ipc_fast();
+        let n = task(tid).msg.len.min(nwords).min(MSG_WORDS);
+        for i in 0..n { out.words[i] = task(tid).msg.words[i]; }
+        out.len = n;
+        return n;
+    }
+    0
+}
+
+/// seL4-style `Call`: atomically (1) register this task as the sole waiting
+/// receiver on `reply_ep`, (2) send `msg` on `send_ep`, (3) block for the reply
+/// on `reply_ep`. The server answers with a plain `send(reply_ep, ...)`, which —
+/// because we pre-registered — hits the send fastpath and hands the result back
+/// directly. This collapses a request+reply (2 syscalls + 2 send/recv + 2
+/// scheduler round-trips) into one call and one direct hand-off.
+/// Returns the first reply word.
+pub fn call(tid: usize, send_ep: u64, reply_ep: u64, msg: Msg) -> u64 {
+    call_expect(tid, send_ep, reply_ep, msg, 1)
+}
+
+/// Reply to the caller of the last received `Call` via the installed one-shot
+/// reply binding. Takes NO endpoint argument: the server cannot choose an
+/// arbitrary destination (seL4 reply-capability guarantee — no confused deputy).
+/// Consumes the binding (single use). Returns true if a reply binding was present
+/// and delivered; false if there was no pending call to reply to.
+pub fn reply(tid: usize, word: u64) -> bool {
+    let mut msg = Msg::one(word);
+    let mut target: i16 = -1;
+    let mut rep_ep: u64 = 0;
+    {
+        let _l = crate::sync::sched_lock();
+        let t = task_mut(tid);
+        target = t.pending_reply_to;
+        rep_ep = t.pending_reply_ep;
+        // Consume the binding: a second reply has nowhere to go.
+        t.pending_reply_to = -1;
+        t.pending_reply_ep = 0;
+        if target < 0 {
+            return false;
+        }
+        // Remove the caller from the reply endpoint's receiver queue (it was
+        // pre-registered by call_expect) since we deliver directly, avoiding a
+        // stale queue entry.
+        let caller = target as usize;
+        ep(rep_ep).receivers.remove(caller);
+        // Deliver straight into the waiting caller's reply slot and wake it.
+        msg.badge = 0;
+        msg.reply_to = -1;
+        deliver(tid, caller, &msg);
+        let ct = task_mut(caller);
+        if ct.state == ST_BLOCKED && ct.blk_kind == BLK_CALL {
+            ct.state = ST_RUNNABLE;
+            rq_enqueue_locked(caller);
+        }
+    }
+    bump_ipc_msg();
+    true
+}
+
+/// seL4-style `ReplyRecv`: reply to the caller of the last `Call` (consuming the
+/// one-shot binding) AND block waiting for the next message on `recv_ep`, in a
+/// single syscall. This is the exact seL4 server fastpath: a request/reply
+/// ping-pong costs two syscalls total (client Call, server ReplyRecv), not three.
+/// If the caller is still blocked awaiting the reply we hand off to it directly
+/// (no extra scheduling round); if a new sender is already queued on `recv_ep` we
+/// take it inline and continue without blocking. Returns the first word of the
+/// next message (or the reply word only if there is no pending call).
+pub fn reply_recv(tid: usize, recv_ep: u64, word: u64, nwords: usize) -> u64 {
+    if !check_ep_cap(tid, recv_ep, Rights::RECV) {
+        serial::write_str("[mk]   ReplyRecv denied: no RECV cap for ep ");
+        serial::write_u64(recv_ep);
+        serial::write_str("\n");
+        kill_current();
+    }
+    let mut m = Msg::one(word);
+    let mut switch = None;
+    {
+        let _l = crate::sync::sched_lock();
+        // 1) Deliver the reply to the caller of the last Call (if any), direct.
+        let t = task_mut(tid);
+        let target = t.pending_reply_to;
+        let rep_ep = t.pending_reply_ep;
+        t.pending_reply_to = -1;
+        t.pending_reply_ep = 0;
+        let mut handoff: Option<usize> = None;
+        if target >= 0 {
+            let caller = target as usize;
+            ep(rep_ep).receivers.remove(caller);
+            m.badge = 0;
+            m.reply_to = -1;
+            deliver(tid, caller, &m);
+            let ct = task_mut(caller);
+            if ct.state == ST_BLOCKED && ct.blk_kind == BLK_CALL {
+                // Hand off to the caller so its Call returns immediately.
+                ct.state = ST_RUNNABLE;
+                handoff = Some(caller);
+            }
+        }
+        // 2) Prepare to receive the next request. ALWAYS park ourselves as a
+        // receiver on recv_ep (even when we hand off to the caller): the caller's
+        // next Call will find us queued and hand straight back. If a sender is
+        // already waiting we take it inline and skip the park.
+        let mut taken: Option<u64> = None;
+        {
+            let e = ep(recv_ep);
+            if let Some(sid) = e.senders.pop() {
+                let sm = task(sid).msg;
+                deliver(sid, tid, &sm);
+                wake(sid);
+                bump_ipc_fast();
+                taken = Some(task(tid).result);
+            } else {
+                task_mut(tid).msg_nwords = nwords.min(MSG_WORDS);
+                ep(recv_ep).receivers.push(tid);
+                block_current(recv_ep, 2);
+            }
+        }
+        if taken.is_none() && handoff.is_some() {
+            // Prepare the hand-off to the caller in THIS critical section (one
+            // lock acquisition instead of two). We are parked as a receiver and
+            // blocked, so keep_prev=false does not re-enqueue us.
+            switch = switch_prep_locked(handoff.unwrap(), false);
+        }
+        if let Some(w) = taken {
+            bump_ipc_msg();
+            return w; // got the next request inline; continue without switching
+        }
+    }
+    bump_ipc_msg();
+    if let Some((old_slot, new_rsp, old_fpu, new_fpu, meta)) = switch {
+        // We are parked as a receiver on recv_ep and blocked; run the caller so
+        // its Call returns. Its next Call finds us in recv_ep and hands back.
+        unsafe { switch_context(old_slot, new_rsp, old_fpu, new_fpu, &meta) };
+        return task(tid).result;
+    }
+    schedule();
+    task(tid).result
+}
+
+/// Whether the last received message is an unanswered `Call` (has a reply binding).
+pub fn has_pending_reply(tid: usize) -> bool {
+    task(tid).pending_reply_to >= 0
+}
+
+/// Why the last Call returned: CALL_STATUS_OK (a real reply), or
+/// CALL_STATUS_PEER_DIED / CALL_STATUS_TIMEOUT (the kernel synthesized an error
+/// because the server died or the deadline elapsed). The result word is u64::MAX
+/// in the error cases, so callers must check the status to tell it from data.
+pub fn call_status_of(tid: usize) -> u32 {
+    task(tid).call_status
+}
+
+/// Like `call`, but declares how many reply words the caller wants (the reply is
+/// truncated to this; use MSG_WORDS for the full multi-word reply).
+pub fn call_expect(tid: usize, send_ep: u64, reply_ep: u64, msg: Msg, reply_words: usize) -> u64 {
+    call_expect_timeout(tid, send_ep, reply_ep, msg, reply_words, 0)
+}
+
+/// Like `call_expect`, but with a timeout in timer ticks (0 = block until the peer
+/// replies or dies). On expiry or peer death the Call returns u64::MAX and
+/// `call_status_of()` reports why (CALL_STATUS_TIMEOUT / CALL_STATUS_PEER_DIED).
+pub fn call_expect_timeout(
+    tid: usize,
+    send_ep: u64,
+    reply_ep: u64,
+    msg: Msg,
+    reply_words: usize,
+    timeout_ticks: u64,
+) -> u64 {
+    if !check_ep_cap(tid, send_ep, Rights::SEND) || !check_ep_cap(tid, reply_ep, Rights::RECV) {
+        serial::write_str("[mk]   Call denied: missing cap\n");
+        kill_current();
+    }
+    // Stamp the message with a one-shot reply binding: the server can only reply
+    // to *this* caller on *this* reply endpoint (seL4 reply-capability model).
+    let mut msg = msg;
+    msg.reply_to = tid as i16;
+    msg.reply_ep = reply_ep;
+    // A fresh Call starts in the OK state; the kernel stamps an error status only
+    // if the peer dies or the deadline fires before a reply arrives.
+    task_mut(tid).call_status = CALL_STATUS_OK;
+    task_mut(tid).call_deadline = if timeout_ticks == 0 {
+        0
+    } else {
+        crate::clock::now() + timeout_ticks
+    };
+    let mut fastpath_to: Option<usize> = None;
+    {
+        let _l = crate::sync::sched_lock();
+        // Pre-register as the reply receiver before sending, so the server's
+        // reply (which may happen immediately) finds us queued and can hand off
+        // to us directly without blocking. `reply_words` bounds the reply length.
+        task_mut(tid).msg_nwords = reply_words;
+        {
+            let re = ep(reply_ep);
+            re.receivers.push(tid);
+        }
+        let e = ep(send_ep);
+        if let Some(rid) = e.receivers.pop() {
+            // Server already waiting on the send endpoint: deliver and switch to
+            // it directly (the reply will fastpath back to us via reply_ep).
+            deliver(tid, rid, &msg);
+            task_mut(rid).state = ST_RUNNABLE;
+            bump_ipc_msg();
+            bump_ipc_fast();
+            fastpath_to = Some(rid);
+            // Mark ourselves blocked+call now (we're about to be switched out).
+            task_mut(tid).state = ST_BLOCKED;
+            task_mut(tid).blk_kind = BLK_CALL;
+            task_mut(tid).blk_ep = reply_ep;
+        } else {
+            // Server not yet waiting: queue the message and block as a caller.
+            task_mut(tid).msg = msg;
+            task_mut(tid).msg_nwords = reply_words;
+            e.senders.push(tid);
+            task_mut(tid).state = ST_BLOCKED;
+            task_mut(tid).blk_kind = BLK_CALL;
+            task_mut(tid).blk_ep = reply_ep;
+        }
+    }
+    if let Some(rid) = fastpath_to {
+        switch_to(rid, false); // don't re-enqueue self; we're blocked for reply
+    } else {
+        schedule();
+    }
+    bump_ipc_msg();
+    task(tid).result
+}
+
+pub fn exit_current() -> ! {
+    kill_current()
+}
+
+/// Signal notification `id`: wake the waiter if any. Returns true if consumed a
+/// waiting task.
+pub fn notify(id: u64) -> bool {
+    notify_bits(id, 1)
+}
+/// Signal notification `id` with `bits`; wake a waiter if any. Returns true if a
+/// waiter was woken.
+pub fn notify_bits(id: u64, bits: u64) -> bool {
+    let _l = crate::sync::SCHED.lock();
+    match crate::object::notify_bits(id, bits) {
+        Some(w) => {
+            let t = task_mut(w);
+            if t.state == ST_BLOCKED {
+                t.state = ST_RUNNABLE;
+                rq_enqueue_locked(w);
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// Block until notification `id` is signaled. Returns after waking.
+pub fn wait_notification(id: u64) -> u64 {
+    {
+        let _l = crate::sync::SCHED.lock();
+        if let Some(bits) = crate::object::try_consume_nonzero(id) {
+            return bits;
+        }
+        let me = cur();
+        crate::object::set_waiter(id, me as i16);
+        let t = task_mut(me);
+        t.blk_kind = BLK_NOTIFY;
+        t.state = ST_BLOCKED;
+    }
+    schedule();
+    // On wake, atomically take the accumulated pending bits.
+    let _l = crate::sync::SCHED.lock();
+    crate::object::try_consume(id).unwrap_or(0)
+}
+
+pub const BLK_NOTIFY: u8 = 5;
+pub const BLK_PARK: u8 = 7; // blocked in thread::park()
+
+/// Spawn a child of `parent` from an ELF image. Returns the new tid.
+pub fn spawn_child(parent: usize, image: &[u8]) -> Option<usize> {
+    let tid = spawn(image)?;
+    {
+        let _l = crate::sync::SCHED.lock();
+        task_mut(tid).parent = parent as i16;
+    }
+    Some(tid)
+}
+
+/// Exit the current task with `code`, wake a waiting parent, reschedule.
+pub fn exit_with(code: i64) -> ! {
+    let c = cur_tid();
+    if code == 0xE0A1 {
+        AP_USER_OK.store(true, Ordering::SeqCst);
+    }
+    {
+        let _l = crate::sync::sched_lock();
+        if c != 0 {
+            TASKS_EXITED.fetch_add(1, Ordering::SeqCst);
+            // `c` is RUNNING (we are it): on no endpoint queue, so skip the
+            // all-endpoints scan (it would mutate other cores' endpoint queues
+            // under this core's lock).
+            task_mut(c).exit_code = code;
+            task_mut(c).state = ST_DEAD;
+            let p = task(c).parent;
+            if p >= 0 {
+                let pt = task_mut(p as usize);
+                if pt.state == ST_BLOCKED && pt.blk_kind == BLK_WAIT {
+                    pt.result = code as u64;
+                    pt.state = ST_RUNNABLE;
+                    rq_enqueue_locked(p as usize);
+                }
+            }
+        }
+    }
+    schedule();
+    loop {
+        unsafe { asm!("hlt", options(nomem, nostack)) }
+    }
+}
+
+pub const BLK_WAIT: u8 = 3;
+pub const BLK_SLEEP: u8 = 4;
+pub const BLK_CALL: u8 = 6; // blocked in a Call() awaiting the reply on its reply ep
+
+/// Block until child `tid` exits; returns its exit code (or 0 if already dead).
+pub fn wait(tid: usize) -> i64 {
+    if tid == 0 || tid >= MAX_TASKS {
+        return -1;
+    }
+    // If child already exited, collect immediately.
+    if task(tid).state == ST_DEAD || task(tid).state == ST_UNUSED {
+        return task(tid).exit_code;
+    }
+    let me = cur();
+    {
+        let _l = crate::sync::SCHED.lock();
+        let t = task_mut(me);
+        t.blk_kind = BLK_WAIT;
+        t.state = ST_BLOCKED;
+    }
+    schedule();
+    task(me).result as i64
+}
+
+/// Yield the CPU to another runnable task.
+pub fn yield_now() {
+    schedule();
+}
+
+/// Sleep for `ticks` timer ticks.
+pub fn sleep(ticks: u64) {
+    {
+        let _l = crate::sync::SCHED.lock();
+        let me = cur();
+        let t = task_mut(me);
+        t.waking_at = crate::clock::now() + ticks;
+        t.blk_kind = BLK_SLEEP;
+        t.state = ST_BLOCKED;
+    }
+    schedule();
+}
+
+/// Called from the timer tick: wake any sleeping tasks whose deadline passed.
+pub fn wake_sleepers() {
+    let _l = crate::sync::SCHED.lock();
+    let now = crate::clock::now();
+    for i in 1..MAX_TASKS {
+        let t = task_mut(i);
+        if t.state == ST_BLOCKED && t.blk_kind == BLK_SLEEP && t.waking_at != 0 && now >= t.waking_at {
+            t.waking_at = 0;
+            t.state = ST_RUNNABLE;
+            rq_enqueue_locked(i);
+        }
+        // Liveness backstop: a Call() that set a deadline and got no reply by then
+        // returns CALL_STATUS_TIMEOUT instead of blocking forever. This covers the
+        // case where a server is wedged (alive but not replying) or a caller was
+        // queued on an endpoint whose server is gone but not yet reclaimed.
+        if t.state == ST_BLOCKED && t.blk_kind == BLK_CALL && t.call_deadline != 0 && now >= t.call_deadline {
+            t.call_deadline = 0;
+            t.call_status = CALL_STATUS_TIMEOUT;
+            t.result = u64::MAX;
+            t.blk_kind = 0;
+            // Drop our stale reply-receiver registration so a late reply can't be
+            // mis-delivered into a now-runnable task.
+            let rep_ep = t.blk_ep;
+            if rep_ep != 0 {
+                ep(rep_ep).receivers.remove(i);
+            }
+            t.state = ST_RUNNABLE;
+            rq_enqueue_locked(i);
+        }
+    }
+}
+
+/// park(): block the current thread until unpark() is called on it. If an unpark
+/// already arrived (unpark_pending), consume it and return immediately — no lost
+/// wakeup. This is the primitive behind tokio's thread park/unpark.
+pub fn park_self() {
+    {
+        let _l = crate::sync::SCHED.lock();
+        let me = cur();
+        let t = task_mut(me);
+        if t.unpark_pending {
+            t.unpark_pending = false;
+            return;
+        }
+        t.blk_kind = BLK_PARK;
+        t.state = ST_BLOCKED;
+    }
+    schedule();
+    // Consume the pending unpark that woke us.
+    let _l = crate::sync::SCHED.lock();
+    task_mut(cur()).unpark_pending = false;
+}
+
+/// unpark(tid): wake a specific parked thread, or latch a pending unpark if it is
+/// not yet parked. Safe to call spuriously (multiple unpark => at most one wake).
+pub fn unpark_task(tid: usize) -> bool {
+    if tid == 0 || tid >= MAX_TASKS { return false; }
+    let _l = crate::sync::SCHED.lock();
+    let t = task_mut(tid);
+    if t.state == ST_BLOCKED && t.blk_kind == BLK_PARK {
+        t.blk_kind = 0;
+        t.state = ST_RUNNABLE;
+        rq_enqueue_locked(tid);
+    } else {
+        // Not parked yet: latch so a subsequent park returns immediately.
+        t.unpark_pending = true;
+    }
+    true
+}
+
+/// One loadable segment for SYS_TASK_CREATE: destination vaddr, file bytes to
+/// copy, total span (file + zero-filled bss), and the source pointer (in the
+/// calling task's address space).
+#[derive(Clone, Copy)]
+pub struct Seg {
+    pub vaddr: u64,
+    pub filesz: u64,
+    pub memsz: u64,
+    pub src: u64,
+}
+
+/// Create a task from an explicit list of memory segments (mechanism only — the
+/// kernel does NOT know about ELF; a user-space loader builds `segs`).
+/// Create a new thread in the CALLER's address space (shared CR3), seL4-style
+/// (`seL4_TCB_Configure(vspace_root = parent's vspace)`). The new TCB gets its own
+/// kernel stack and user stack/entry but reuses `parent`'s page tables, so memory
+/// written by one thread is visible to the other — the basis for real threads
+/// (tokio multi-task, one-thread-per-vCPU in easy-hypervisor). Teardown of a
+/// shared-vspace thread does NOT free the page tables (the owner frees them).
+pub fn thread_create(parent: usize, entry: u64, stack_top: u64, arg: u64) -> Option<usize> {
+    let _l = crate::sync::SCHED.lock();
+    let parent_cr3 = task(parent).cr3;
+    let parent_pcid = task(parent).pcid;
+    if parent_cr3 == 0 { return None; }
+    let tid = unsafe {
+        let mut found = None;
+        for i in 1..MAX_TASKS {
+            if task(i).state == ST_UNUSED { found = Some(i); break; }
+        }
+        found?
+    };
+    let t = task_mut(tid);
+    t.cr3 = parent_cr3;        // SHARE the address space
+    t.pcid = parent_pcid;      // same PCID (same page tables)
+    t.shared_vspace = true;
+    t.entry = entry;
+    t.user_rsp = stack_top;
+    t.start_arg = arg;
+    t.state = ST_RUNNABLE;
+    t.blk_kind = 0;
+    t.parent = parent as i16;
+    t.pref_cpu = crate::smp::this_cpu() as u8;
+    let (kphys, ktop) = alloc_kstack().expect("kstack alloc");
+    init_task_kstack(t, kphys, ktop);
+    t.caps.mint(ObjKind::ClockPage, Rights::READ, 0);
+    rq_enqueue_locked(tid);
+    Some(tid)
+}
+
+pub fn spawn_from_segments(parent: usize, entry: u64, stack_top: u64, segs: &[Seg]) -> Option<usize> {
+    let (pml4) = crate::user::build_from_segments(segs, stack_top)?;
+    let _l = crate::sync::SCHED.lock();
+    let tid = unsafe {
+        let mut found = None;
+        for i in 1..MAX_TASKS {
+            if task(i).state == ST_UNUSED {
+                found = Some(i);
+                break;
+            }
+        }
+        found?
+    };
+    let t = task_mut(tid);
+    t.cr3 = pml4;
+    t.pcid = pcid_alloc();
+    t.entry = entry;
+    t.user_rsp = stack_top;
+    t.state = ST_RUNNABLE;
+    t.blk_kind = 0;
+    t.parent = parent as i16;
+    t.pref_cpu = crate::smp::this_cpu() as u8;
+    // Kernel stack is carved from PMM (untyped-managed memory) at creation.
+    let (kphys, ktop) = alloc_kstack().expect("kstack alloc");
+    init_task_kstack(t, kphys, ktop);
+    t.caps.mint(ObjKind::ClockPage, Rights::READ, 0);
+    rq_enqueue_locked(tid);
+    Some(tid)
+}
+
+/// Spawn a ring-3 task from a static ELF image. Returns its tid.
+pub fn spawn(image: &[u8]) -> Option<usize> {
+    spawn_opts(image, true)
+}
+
+/// Spawn an ELF. `run == false` creates the task in a SUSPENDED, not-yet-runnable
+/// state: it is fully constructed (address space, entry, caps can be granted) but
+/// is NOT enqueued, so it cannot execute until `start_task` is called. This lets a
+/// resource manager (init) spawn children STOPPED, wire all their capabilities
+/// (including name-based session routing), and only then release them — eliminating
+/// the boot race where a child runs before its capabilities are granted.
+pub fn spawn_suspended(image: &[u8]) -> Option<usize> {
+    spawn_opts(image, false)
+}
+
+/// Make a suspended task runnable. Idempotent if already runnable.
+pub fn start_task(tid: usize) -> bool {
+    if tid == 0 || tid >= MAX_TASKS { return false; }
+    let _l = crate::sync::SCHED.lock();
+    let t = task_mut(tid);
+    if t.state != ST_SUSPENDED { return false; }
+    t.state = ST_RUNNABLE;
+    rq_enqueue_locked(tid);
+    true
+}
+
+fn spawn_opts(image: &[u8], run: bool) -> Option<usize> {
+    let (pml4, entry) = user::build(image)?;
+    let _l = crate::sync::SCHED.lock();
+    let tid = unsafe {
+        let mut found = None;
+        for i in 1..MAX_TASKS {
+            if task(i).state == ST_UNUSED {
+                found = Some(i);
+                break;
+            }
+        }
+        // Task table full? Reap any DEAD slots inline (a spawn/wait loop never
+        // returns to the idle reclaim path, so dead tasks would otherwise pile up
+        // and exhaust the table).
+        if found.is_none() {
+            let active = paging::read_cr3();
+            for i in 1..MAX_TASKS {
+                let t = task_mut(i);
+                if t.state == ST_DEAD && t.cr3 != 0 && t.cr3 != active {
+                    if !t.shared_vspace { paging::free_user_space(t.cr3); }
+                    free_kstack(t.kstack_phys);
+                    t.cr3 = 0;
+                    t.pcid = 0;
+                    t.kstack_phys = 0;
+                    t.state = ST_UNUSED;
+                    t.caps = CapTable::new();
+                    found = Some(i);
+                    break;
+                }
+            }
+        }
+        found?
+    };
+    let t = task_mut(tid);
+    t.cr3 = pml4;
+    t.pcid = pcid_alloc();
+    t.entry = entry;
+    t.user_rsp = user::USER_STACK_TOP;
+    t.state = if run { ST_RUNNABLE } else { ST_SUSPENDED };
+    t.blk_kind = 0;
+    t.pref_cpu = crate::smp::this_cpu() as u8;
+    // Kernel stack carved from PMM (untyped-managed memory) at creation, so a
+    // task consumes real memory rather than a slot in a pre-committed array.
+    let (kphys, ktop) = alloc_kstack().expect("kstack alloc");
+    init_task_kstack(t, kphys, ktop);
+    // Every task gets a READ-only capability to the shared clock page.
+    t.caps.mint(ObjKind::ClockPage, Rights::READ, 0);
+    if run {
+        rq_enqueue_locked(tid);
+    }
+    Some(tid)
+}
+pub fn spawn_with_arg(image: &[u8], start_arg: u64) -> Option<usize> { let tid = spawn(image)?; task_mut(tid).start_arg = start_arg; Some(tid) }
+/// Grant a capability to a task's table (used at spawn for initial caps).
+pub fn give_cap(tid: usize, kind: ObjKind, rights: Rights, badge: u64) -> Option<usize> {
+    task_mut(tid).caps.mint(kind, rights, badge)
+}
+
+/// Spawn a task that RUNS UNDER a user-minted TCB + SchedContext object: it records
+/// the retyped TCB object id (tcb_obj) and adopts the retyped SC's budget/period as
+/// its live MCS scheduling context — so the executing task is governed by the
+/// retype-minted objects, not merely bound to them as metadata.
+pub fn spawn_with_tcb(image: &[u8], tcb_id: u64, sc_id: u64) -> Option<usize> {
+    let tid = spawn(image)?;
+    let (budget, period) = match crate::object::sc_config(sc_id) {
+        Some(v) => v,
+        None => return Some(tid),
+    };
+    crate::object::tcb_set_tid(tcb_id, tid as i16);
+    {
+        let _l = crate::sync::SCHED.lock();
+        let t = task_mut(tid);
+        t.tcb_obj = tcb_id;
+        t.sc_budget = budget;
+        t.sc_period = period;
+        t.sc_remaining = budget;
+        t.sc_period_end = if period == 0 { 0 } else { crate::clock::now() + period };
+    }
+    Some(tid)
+}
+
+/// The retyped TCB object id a task runs under (0 if not minted via a TCB).
+pub fn tcb_of(tid: usize) -> u64 {
+    if tid >= MAX_TASKS { return 0; }
+    task(tid).tcb_obj
+}
+
+/// Set a task's scheduling priority (0 = highest). The run-queue picks the
+/// highest-priority runnable task; ties are round-robin. Re-enqueueing is not
+/// needed for the common case (the task is already queued); the next pop honours
+/// the new priority.
+pub fn set_priority(tid: usize, prio: u8) {
+    if tid == 0 || tid >= MAX_TASKS {
+        return;
+    }
+    let _l = crate::sync::SCHED.lock();
+    task_mut(tid).prio = prio;
+}
+
+/// Current scheduling priority of a task (for tests/diagnostics).
+pub fn priority_of(tid: usize) -> u8 {
+    if tid == 0 || tid >= MAX_TASKS {
+        return 255;
+    }
+    task(tid).prio
+}
+
+/// Bind an MCS-style scheduling context to a task: it may run at most `budget`
+/// timer ticks per `period` ticks; the budget is replenished each period. A
+/// budget of 0 means unbounded (classic task). This is a simplified seL4 MCS
+/// scheduling context (budget/period with periodic replenishment).
+pub fn set_scheduling_context(tid: usize, budget: u64, period: u64) {
+    if tid == 0 || tid >= MAX_TASKS {
+        return;
+    }
+    let _l = crate::sync::SCHED.lock();
+    let t = task_mut(tid);
+    t.sc_budget = budget;
+    t.sc_period = period;
+    t.sc_remaining = budget;
+    t.sc_period_end = if period == 0 { 0 } else { crate::clock::now() + period };
+}
+
+/// Bind a retyped TCB object and SchedContext object to an existing scheduler
+/// task: the task's MCS scheduling context is set from the SC object's
+/// budget/period, and the TCB object records the task. This demonstrates that
+/// TCB/SC minted via untyped retype are first-class and govern a real task.
+pub fn bind_tcb_sc(tcb_id: u64, sc_id: u64, tid: usize) -> bool {
+    if tid == 0 || tid >= MAX_TASKS {
+        return false;
+    }
+    let (b, p) = match crate::object::sc_config(sc_id) {
+        Some(v) => v,
+        None => return false,
+    };
+    if crate::object::tcb_config(tcb_id).is_none() {
+        return false;
+    }
+    crate::object::tcb_set_tid(tcb_id, tid as i16);
+    set_scheduling_context(tid, b, p);
+    true
+}
+
+/// Total ticks this task has been allowed to run and still has left — for tests.
+pub fn sc_remaining_of(tid: usize) -> u64 {
+    if tid == 0 || tid >= MAX_TASKS {
+        return 0;
+    }
+    task(tid).sc_remaining
+}
+
+/// Ticks this task has actually run (MCS accounting) — for tests.
+pub fn ticks_run_of(tid: usize) -> u64 {
+    if tid >= MAX_TASKS {
+        return 0;
+    }
+    task(tid).ticks_run
+}
+
+/// Deterministic MCS charge/replenish for a specific task — the same logic the
+/// timer's `sc_tick` applies to the running task, exposed for a unit test.
+/// Returns true if the task's budget was exhausted by this charge.
+pub fn sc_charge_for_test(tid: usize, now: u64) -> bool {
+    if tid == 0 || tid >= MAX_TASKS {
+        return false;
+    }
+    let _l = crate::sync::SCHED.lock();
+    let t = task_mut(tid);
+    if t.sc_period == 0 {
+        return false;
+    }
+    // Replenish if the period elapsed.
+    if now >= t.sc_period_end {
+        let mut pe = t.sc_period_end.max(now + t.sc_period); // refill at next period
+        while pe <= now {
+            pe += t.sc_period;
+        }
+        t.sc_remaining = t.sc_budget;
+        t.sc_period_end = pe;
+    }
+    if t.sc_remaining > 0 {
+        t.sc_remaining -= 1;
+    }
+    t.sc_remaining == 0
+}
+
+/// MCS replenishment + budget enforcement, called every timer tick (before
+/// scheduling). Returns true if the current task exhausted its budget and must
+/// be preempted (the caller re-schedules).
+pub fn sc_tick(now: u64) -> bool {
+    // Only account/enforce once the scheduler is running user tasks. During boot
+    // (AP bring-up etc.) there is no current task to charge, and locking SCHED
+    // here could race the boot path.
+    if !SCHED_ACTIVE.load(Ordering::Relaxed) {
+        return false;
+    }
+    let _l = crate::sync::SCHED.lock();
+    // 1. Replenish any task whose period has elapsed.
+    for i in 0..MAX_TASKS {
+        let t = task_mut(i);
+        if t.sc_period != 0 && t.state != ST_UNUSED && now >= t.sc_period_end {
+            // refill budget and advance the period window
+            t.sc_remaining = t.sc_budget;
+            // advance period_end past `now` in whole periods
+            let mut pe = t.sc_period_end;
+            while pe <= now {
+                pe += t.sc_period;
+            }
+            t.sc_period_end = pe;
+        }
+    }
+    // 2. Charge the running task one tick; if it exhausts budget, preempt it.
+    let c = cur();
+    if c != 0 {
+        let t = task_mut(c);
+        t.ticks_run += 1;
+        if t.sc_period != 0 {
+            if t.sc_remaining > 0 {
+                t.sc_remaining -= 1;
+            }
+            if t.sc_remaining == 0 {
+                return true; // budget exhausted -> caller should preempt
+            }
+        }
+    }
+    false
+}
+
+/// Mint a Device capability for virtio-mmio `slot` into `tid`.
+pub fn give_device_cap(tid: usize, slot: u64) -> Option<usize> {
+    give_device_cap_rights(tid, slot, Rights::READ | Rights::WRITE)
+}
+
+/// Like `give_device_cap` but with explicit rights (e.g. include GRANT so an init
+/// can re-distribute the device to a driver).
+pub fn give_device_cap_rights(tid: usize, slot: u64, rights: Rights) -> Option<usize> {
+    let (base, len) = crate::platform::slot_window(slot)?;
+    let id = crate::object::create_full(crate::object::ObjType::Device, base, len)?;
+    task_mut(tid).caps.mint(ObjKind::Device(id), rights, 0)
+}
+
+/// Map a SharedRegion into `tid`'s space at a deterministic high VA; returns VA.
+pub fn map_region_into(tid: usize, id: u64) -> Option<u64> {
+    map_region_with_rights(tid, id, Rights::READ | Rights::WRITE)
+}
+
+/// Map a shared region; writable only if `rights` grants WRITE.
+pub fn map_region_with_rights(tid: usize, id: u64, rights: Rights) -> Option<u64> {
+    let (base, len) = crate::object::region_info(id)?;
+    let cr3 = task(tid).cr3;
+    if cr3 == 0 {
+        return None;
+    }
+    // Stride MUST be >= the largest possible region size, else a later region's mapping overlaps
+    // an earlier one's VA range and clobbers its PTEs. The guest-RAM region is 256 MiB, so a 16 MiB
+    // stride made the disk-region map land inside RAM's span -> the VMM's own region_va access to
+    // high guest RAM (>=16 MiB, e.g. a FreeBSD virtio header/descriptor at GPA ~37 MiB) read a
+    // corrupted/aliased page (zeroed), so virtio headers looked empty and BSD root-mount stalled.
+    // 256 MiB covers the largest region (RAM); smaller regions (disk 64 MiB, fb ~8 MiB) fit.
+    // VA slot comes from the region's UNIQUE monotonic va_slot, NOT from the
+    // object-table index (id & 0xffff): the index is reused on destroy, which used
+    // to hand a fresh region the same VA as a dead one whose PTEs lingered in some
+    // task -> aliasing / spurious #PF. va_slot is never reused, so every region has
+    // a distinct VA for the life of the system. 256 MiB stride fits the largest
+    // region (guest RAM); the user VA space (~128 TiB) has ample room.
+    let va_slot = crate::object::region_va_slot(id)? as u64;
+    let va = crate::arch::region_va_base() + va_slot * 0x1000_0000; // 256 MiB stride per region
+
+    let pages = (len as usize + crate::arch::page_size() as usize - 1) / crate::arch::page_size() as usize;
+    let mut flags = crate::arch::map::READ | crate::arch::map::USER;
+    if rights.contains(Rights::WRITE) {
+        flags |= crate::arch::map::WRITE;
+    }
+    if crate::object::region_is_scatter(id) {
+        // Scatter region: each page maps to its own recorded host frame.
+        for p in 0..pages {
+            let f = crate::object::region_frame(id, p).unwrap_or(0);
+            if f == 0 { return None; }
+            crate::arch::map_page(cr3, va + (p as u64) * crate::arch::page_size(), f, flags);
+        }
+    } else {
+        for p in 0..pages {
+            crate::arch::map_page(
+                cr3,
+                va + (p as u64) * crate::arch::page_size(),
+                base + (p as u64) * crate::arch::page_size(),
+                flags,
+            );
+        }
+    }
+    Some(va)
+}
+
+/// Physical base address of a SharedRegion capability (for DMA).
+pub fn region_phys(id: u64) -> Option<u64> {
+    crate::object::region_info(id).map(|(b, _)| b)
+}
+
+/// Map the shared-page object `id` into task `tid`'s address space (read-write,
+/// user-accessible) and return the user virtual address. Requires `tid` to hold a
+/// capability referencing `id` (checked by the caller/syscall).
+pub fn map_shared_into(tid: usize, id: u64) -> Option<u64> {
+    map_shared_with_rights(tid, id, Rights::READ | Rights::WRITE)
+}
+
+/// Map a Frame object (a 4 KiB page carved from untyped) into `tid` at a
+/// deterministic VA; returns the VA. Writable + user.
+pub fn map_frame_into(tid: usize, id: u64) -> Option<u64> {
+    let phys = crate::object::frame_info(id)?;
+    let cr3 = task(tid).cr3;
+    if cr3 == 0 {
+        return None;
+    }
+    let slot = (id % 256) as u64;
+    let va = crate::arch::shared_va_base() + 0x80 * crate::arch::shared_va_stride()
+        + slot * crate::arch::shared_va_stride();
+    crate::arch::map_page(
+        cr3,
+        va,
+        phys,
+        crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER,
+    );
+    Some(va)
+}
+
+/// Map a shared page with the given rights (W only if `rights` contains WRITE).
+/// The caller must have verified the cap grants at least READ.
+pub fn map_shared_with_rights(tid: usize, id: u64, rights: Rights) -> Option<u64> {
+    let frame = crate::object::shared_frame(id)?;
+    let cr3 = task(tid).cr3;
+    if cr3 == 0 {
+        return None;
+    }
+    // Deterministic per-object slot so re-mapping yields the same VA.
+    let slot = (id % 256) as u64;
+    let va = crate::arch::shared_va_base() + slot * crate::arch::shared_va_stride();
+    let mut flags = crate::arch::map::READ | crate::arch::map::USER;
+    if rights.contains(Rights::WRITE) {
+        flags |= crate::arch::map::WRITE;
+    }
+    crate::arch::map_page(cr3, va, frame, flags);
+    Some(va)
+}
+
+/// Does `tid` hold any capability referencing object `id` with at least READ?
+pub fn holds_obj_cap(tid: usize, id: u64) -> bool {
+    let t = task(tid);
+    for slot in 0..t.caps.capacity() {
+        if let Some(c) = t.caps.get(slot) {
+            if c.kind.references(id) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Unmap `frame` from every task's address space. Returns total mappings cleared.
+/// Called by object::destroy BEFORE the frame is freed, so no task is left
+/// holding a dangling mapping to memory about to be returned to the PMM.
+pub fn unmap_frame_everywhere(frame: u64) -> usize {
+    let mut n = 0;
+    for i in 0..MAX_TASKS {
+        let cr3 = task(i).cr3;
+        if cr3 != 0 {
+            n += crate::paging::unmap_frame(cr3, frame);
+        }
+    }
+    // The active address space may be the boot/idle one (task 0 with cr3 0).
+    let boot = crate::paging::read_cr3();
+    if task(0).cr3 == 0 {
+        n += crate::paging::unmap_frame(boot, frame);
+    }
+    n
+}
+
+pub fn task_state(tid: usize) -> u8 {
+    task(tid).state
+}
+
+pub fn task_exit_code(tid: usize) -> i64 {
+    task(tid).exit_code
+}
+
+/// Reserve a task slot for topology demos: no address space, never scheduled.
+/// Its capability table is fully usable by the declarative topology reconciler.
+pub fn spawn_user_stub() -> Option<usize> {
+    for i in 1..MAX_TASKS {
+        let t = task_mut(i);
+        if t.state == ST_UNUSED {
+            t.state = ST_DEAD; // occupied, never runnable; cr3=0 so reclaim skips
+            t.cr3 = 0;
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Release a stub task created by `spawn_user_stub` (back to UNUSED).
+pub fn free_stub(tid: usize) {
+    if tid == 0 || tid >= MAX_TASKS {
+        return;
+    }
+    let _l = crate::sync::SCHED.lock();
+    let t = task_mut(tid);
+    if t.cr3 == 0 && t.state == ST_DEAD {
+        free_kstack(t.kstack_phys);
+        t.kstack_phys = 0;
+        t.state = ST_UNUSED;
+        t.caps = crate::cap::CapTable::new();
+    }
+}
+
+pub fn cap_count(tid: usize) -> usize {
+    let mut n = 0;
+    for slot in 0..task(tid).caps.capacity() {
+        if task(tid).caps.get(slot).is_some() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Find a cap slot in `tid` matching an endpoint kind + rights.
+pub fn find_endpoint_cap(tid: usize, idx: u64, need: Rights) -> Option<usize> {
+    for slot in 0..task(tid).caps.capacity() {
+        if let Some(c) = task(tid).caps.get(slot) {
+            if c.kind == ObjKind::Endpoint(idx) && c.rights.contains(need) {
+                return Some(slot);
+            }
+        }
+    }
+    None
+}
+
+/// Find the READ-only clock-page capability in `tid`.
+pub fn find_clock_cap(tid: usize) -> Option<usize> {
+    for slot in 0..task(tid).caps.capacity() {
+        if let Some(c) = task(tid).caps.get(slot) {
+            if c.kind == ObjKind::ClockPage && c.rights.contains(Rights::READ) {
+                return Some(slot);
+            }
+        }
+    }
+    None
+}
+
