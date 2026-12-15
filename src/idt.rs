@@ -190,6 +190,8 @@ pub const SYS_CALL_STATUS: u64 = 121; // why the last Call returned: 0 ok, 1 pee
 pub const SYS_TASK_ALIVE: u64 = 122; // is task rdi alive (not dead/unused)? -> 1/0 (session liveness)
 pub const SYS_NOTIFY_TRY: u64 = 123; // non-blocking: take notification cap rdi's pending bits -> bits (0 if none)
 pub const SYS_TASK_STATE: u64 = 124; // state of task rdi (0 unused,1 runnable,2 blocked,3 dead,4 faulted) -> state
+pub const SYS_SPAWN_SUSPEND: u64 = 125; // spawn a child from an ELF but leave it STOPPED: (ptr, len) -> tid
+pub const SYS_TASK_START: u64 = 126; // release a suspended task rdi to run -> 1/0
 pub const SYS_SET_SUPERVISOR: u64 = 81; // make caller the fault supervisor of tid rdi (notif slot rsi)
 pub const SYS_FAULT_INFO: u64 = 82; // fault info of faulted task rdi -> u64[3] at rsi (addr,rip,err); returns 1/0
 pub const SYS_TASK_KILL: u64 = 83; // kill task rdi (supervisor action)
@@ -998,6 +1000,24 @@ fn syscall(f: &mut TrapFrame) {
             // Raw task state (for supervisors to tell FAULTED from DEAD).
             let t = f.rdi as usize;
             if t < sched::MAX_TASKS { sched::task_ref(t).state as u64 } else { 0 }
+        }
+        SYS_SPAWN_SUSPEND => {
+            // Like SYS_SPAWN but the child is left STOPPED (not runnable): the
+            // spawner wires its caps, then releases it with SYS_TASK_START.
+            let ptr = f.rdi as *const u8;
+            let len = f.rsi as usize;
+            if len == 0 || len > 8 * 1024 * 1024 {
+                u64::MAX
+            } else {
+                let img = unsafe { core::slice::from_raw_parts(ptr, len) };
+                match sched::spawn_suspended(img) {
+                    Some(c) => c as u64,
+                    None => u64::MAX,
+                }
+            }
+        }
+        SYS_TASK_START => {
+            if sched::start_task(f.rdi as usize) { 1 } else { 0 }
         }
         SYS_CALLV => {
             // rdi = user ptr to a CallDesc. Full multi-word + capability Call.

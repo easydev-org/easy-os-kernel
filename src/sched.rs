@@ -28,6 +28,11 @@ pub const ST_DEAD: u8 = 3;
 /// A task that took a fatal fault and is being delegated to a supervisor. It is
 /// parked (not runnable) until the supervisor kills it or resumes it.
 pub const ST_FAULTED: u8 = 4;
+/// Spawned but NOT yet released: fully constructed, capabilities may still be
+/// granted, but it is not on any run queue and cannot execute until `start_task`.
+/// This is how a resource manager spawns children STOPPED, wires them (incl. named
+/// session routing), then starts them — no boot race.
+pub const ST_SUSPENDED: u8 = 5;
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
@@ -2002,6 +2007,31 @@ pub fn spawn_from_segments(parent: usize, entry: u64, stack_top: u64, segs: &[Se
 
 /// Spawn a ring-3 task from a static ELF image. Returns its tid.
 pub fn spawn(image: &[u8]) -> Option<usize> {
+    spawn_opts(image, true)
+}
+
+/// Spawn an ELF. `run == false` creates the task in a SUSPENDED, not-yet-runnable
+/// state: it is fully constructed (address space, entry, caps can be granted) but
+/// is NOT enqueued, so it cannot execute until `start_task` is called. This lets a
+/// resource manager (init) spawn children STOPPED, wire all their capabilities
+/// (including name-based session routing), and only then release them — eliminating
+/// the boot race where a child runs before its capabilities are granted.
+pub fn spawn_suspended(image: &[u8]) -> Option<usize> {
+    spawn_opts(image, false)
+}
+
+/// Make a suspended task runnable. Idempotent if already runnable.
+pub fn start_task(tid: usize) -> bool {
+    if tid == 0 || tid >= MAX_TASKS { return false; }
+    let _l = crate::sync::SCHED.lock();
+    let t = task_mut(tid);
+    if t.state != ST_SUSPENDED { return false; }
+    t.state = ST_RUNNABLE;
+    rq_enqueue_locked(tid);
+    true
+}
+
+fn spawn_opts(image: &[u8], run: bool) -> Option<usize> {
     let (pml4, entry) = user::build(image)?;
     let _l = crate::sync::SCHED.lock();
     let tid = unsafe {
@@ -2039,7 +2069,7 @@ pub fn spawn(image: &[u8]) -> Option<usize> {
     t.pcid = pcid_alloc();
     t.entry = entry;
     t.user_rsp = user::USER_STACK_TOP;
-    t.state = ST_RUNNABLE;
+    t.state = if run { ST_RUNNABLE } else { ST_SUSPENDED };
     t.blk_kind = 0;
     t.pref_cpu = crate::smp::this_cpu() as u8;
     // Kernel stack carved from PMM (untyped-managed memory) at creation, so a
@@ -2048,7 +2078,9 @@ pub fn spawn(image: &[u8]) -> Option<usize> {
     init_task_kstack(t, kphys, ktop);
     // Every task gets a READ-only capability to the shared clock page.
     t.caps.mint(ObjKind::ClockPage, Rights::READ, 0);
-    rq_enqueue_locked(tid);
+    if run {
+        rq_enqueue_locked(tid);
+    }
     Some(tid)
 }
 pub fn spawn_with_arg(image: &[u8], start_arg: u64) -> Option<usize> { let tid = spawn(image)?; task_mut(tid).start_arg = start_arg; Some(tid) }
