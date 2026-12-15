@@ -262,23 +262,34 @@ pub extern "C" fn kmain_arm() -> ! {
 
 #[no_mangle]
 pub extern "C" fn el0_ping_selftest() -> ! {
-    use crate::arch::aarch64::paging as pg;
-    unsafe {
-        // movz x8,#57 (SYS_PING) ; svc #0 ; b .
-        let code: [u32; 3] = [0xD2800728, 0xD4000001, 0x1400_0000];
-        let frame = match pg::alloc_frame_zeroed() {
-            Some(f) => f,
-            None => { crate::serial::write_str("[mk-arm] EL0: no frame\n"); loop { core::arch::asm!("wfe", options(nomem, nostack)); } }
-        };
-        let dst = frame as *mut u32;
-        for (i, w) in code.iter().enumerate() { core::ptr::write_volatile(dst.add(i), *w); }
-        // High user VA (0x80_0000_0000) reachable under T0SZ=16 4-level tables.
-        let uva: u64 = 0x80_0000_0000;
-        let root = pg::new_kernel_space();
-        let _ = pg::map_user_low(root, uva, frame);
-        let stk = match pg::alloc_frame_zeroed() { Some(f) => f, None => frame };
-        let _ = pg::map_user_low(root, 0x80_0020_0000, stk);
-        crate::serial::write_str("[mk-arm] entering EL0 (SYS_PING selftest)...\n");
-        crate::arch::aarch64::user::enter_user_iretq(root, uva, 0x80_0020_1000 - 16, 0);
+    match crate::boot::module(0, 0) {
+        Some((pa, sz)) => {
+            crate::serial::write_str("[mk-arm] booting root task from initrd paddr=");
+            crate::serial::write_u32(pa as u32);
+            crate::serial::write_str(" size=");
+            crate::serial::write_u32(sz as u32);
+            crate::serial::write_str("\n");
+            crate::arch::aarch64::timer::bring_up();
+            if !crate::boot_task::load_and_run(pa, sz) {
+                crate::serial::write_str("[mk-arm] boot_task: no loadable root task\n");
+            }
+            loop { crate::arch::idle_halt(); }
+        }
+        None => {
+            crate::serial::write_str("[mk-arm] no initrd; running PING selftest\n");
+            use crate::arch::aarch64::paging as pg;
+            unsafe {
+                let code: [u32; 3] = [0xD2800728, 0xD4000001, 0x1400_0000];
+                let frame = pg::alloc_frame_zeroed().unwrap_or(0);
+                let dst = frame as *mut u32;
+                for (i, w) in code.iter().enumerate() { core::ptr::write_volatile(dst.add(i), *w); }
+                let uva: u64 = 0x80_0000_0000;
+                let root = pg::new_kernel_space();
+                let _ = pg::map_user_low(root, uva, frame);
+                let stk = pg::alloc_frame_zeroed().unwrap_or(frame);
+                let _ = pg::map_user_low(root, 0x80_0020_0000, stk);
+                crate::arch::aarch64::user::enter_user_iretq(root, uva, 0x80_0020_1000 - 16, 0);
+            }
+        }
     }
 }

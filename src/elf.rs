@@ -69,7 +69,7 @@ fn parse_span(bytes: &[u8]) -> Result<(u64, u64, u64, usize), ElfError> {
     if bytes.len() < core::mem::size_of::<ElfHeader>() {
         return Err(ElfError::BadMagic);
     }
-    let hdr = unsafe { &*(bytes.as_ptr() as *const ElfHeader) };
+    let hdr: ElfHeader = unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const ElfHeader) };
     if &hdr.e_ident[0..4] != b"\x7fELF" {
         return Err(ElfError::BadMagic);
     }
@@ -104,8 +104,8 @@ fn parse_span(bytes: &[u8]) -> Result<(u64, u64, u64, usize), ElfError> {
     let mut end = 0u64;
     let mut segments = 0;
     for i in 0..hdr.e_phnum as usize {
-        let ph = unsafe {
-            &*((bytes.as_ptr() as usize + hdr.e_phoff as usize + i * ph_size) as *const ProgramHeader)
+        let ph: ProgramHeader = unsafe {
+            core::ptr::read_unaligned((bytes.as_ptr() as usize + hdr.e_phoff as usize + i * ph_size) as *const ProgramHeader)
         };
         match ph.p_type {
             PT_INTERP => return Err(ElfError::NeedsInterp),
@@ -141,14 +141,14 @@ pub fn layout(bytes: &[u8]) -> Result<(u64, u64, u64, usize), ElfError> {
 /// contiguous physical memory. Returns (entry, base, end, segs).
 pub fn load_into(bytes: &[u8], phys_dst: u64) -> Result<(u64, u64, u64, usize), ElfError> {
     let (base, end, entry, segments) = parse_span(bytes)?;
-    let hdr = unsafe { &*(bytes.as_ptr() as *const ElfHeader) };
+    let hdr: ElfHeader = unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const ElfHeader) };
     let ph_size = core::mem::size_of::<ProgramHeader>();
     let span = (end - base) as usize;
     unsafe { core::ptr::write_bytes(phys_dst as *mut u8, 0, span) };
     let mut done = 0;
     for i in 0..hdr.e_phnum as usize {
-        let ph = unsafe {
-            &*((bytes.as_ptr() as usize + hdr.e_phoff as usize + i * ph_size) as *const ProgramHeader)
+        let ph: ProgramHeader = unsafe {
+            core::ptr::read_unaligned((bytes.as_ptr() as usize + hdr.e_phoff as usize + i * ph_size) as *const ProgramHeader)
         };
         if ph.p_type != PT_LOAD {
             continue;
@@ -175,7 +175,7 @@ pub fn load_in_place(bytes: &[u8]) -> Result<(u64, u64, u64, usize), ElfError> {
     let (base, end, entry, segments) = parse_span(bytes)?;
     // Claim the physical span so the frame allocator never hands it out.
     crate::pmm::reserve_range(base, end);
-    let hdr = unsafe { &*(bytes.as_ptr() as *const ElfHeader) };
+    let hdr: ElfHeader = unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const ElfHeader) };
     let ph_size = core::mem::size_of::<ProgramHeader>();
 
     // Zero the whole span first so BSS / gaps are clean.
@@ -186,8 +186,8 @@ pub fn load_in_place(bytes: &[u8]) -> Result<(u64, u64, u64, usize), ElfError> {
 
     let mut done = 0;
     for i in 0..hdr.e_phnum as usize {
-        let ph = unsafe {
-            &*((bytes.as_ptr() as usize + hdr.e_phoff as usize + i * ph_size) as *const ProgramHeader)
+        let ph: ProgramHeader = unsafe {
+            core::ptr::read_unaligned((bytes.as_ptr() as usize + hdr.e_phoff as usize + i * ph_size) as *const ProgramHeader)
         };
         if ph.p_type != PT_LOAD {
             continue;
