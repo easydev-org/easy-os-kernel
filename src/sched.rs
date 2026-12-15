@@ -18,6 +18,25 @@ use crate::paging;
 use crate::serial;
 use crate::user;
 
+#[inline]
+unsafe fn arch_spin_hint() {
+    #[cfg(target_arch = "x86_64")] core::arch::asm!("pause", options(nomem, nostack));
+    #[cfg(target_arch = "aarch64")] core::arch::asm!("yield", options(nomem, nostack));
+}
+
+
+#[inline]
+unsafe fn arch_idle() {
+    #[cfg(target_arch = "x86_64")] core::arch::asm!("hlt", options(nomem, nostack));
+    #[cfg(target_arch = "aarch64")] core::arch::asm!("wfe", options(nomem, nostack));
+}
+#[inline]
+unsafe fn arch_idle_irq() {
+    #[cfg(target_arch = "x86_64")] core::arch::asm!("sti; hlt", options(nomem, nostack));
+    #[cfg(target_arch = "aarch64")] { core::arch::asm!("msr daifclr, #0xf", "wfe", options(nomem, nostack)); }
+}
+
+
 pub const MAX_TASKS: usize = 64;
 const KSTACK: usize = 32768;
 
@@ -388,6 +407,7 @@ pub static LAST_RECV_TRANSFER_OK: core::sync::atomic::AtomicBool =
 pub fn is_active() -> bool { SCHED_ACTIVE.load(Ordering::Relaxed) }
 pub fn activate() { SCHED_ACTIVE.store(true, Ordering::Relaxed); }
 
+#[cfg(target_arch = "x86_64")]
 global_asm!(
     r#"
     .section .text
@@ -445,6 +465,39 @@ switch_context:
 "#
 );
 
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    r#"
+    .section .text
+    // fn switch_context(old_sp, new_sp, old_fpu, new_fpu, *meta)
+    //   x0=old_sp  x1=new_sp  x2/x3 unused  x4=*meta
+    // Saves callee-saved x19..x30 + sp into *old_sp, installs new_sp, restores.
+    // (aarch64 has no FXSAVE/TSS/GS; FXSAVE region is just the FP regs to save — left
+    //  to a later FPU stage; the GPR/SP switch is what task switching needs.)
+    .global switch_context
+switch_context:
+    sub sp, sp, #(13*8)
+    stp x19, x20, [sp, #16*0]
+    stp x21, x22, [sp, #16*1]
+    stp x23, x24, [sp, #16*2]
+    stp x25, x26, [sp, #16*3]
+    stp x27, x28, [sp, #16*4]
+    stp x29, x30, [sp, #16*5]
+    mov x9, sp
+    str x9, [x0]          // *old_sp = current sp
+    mov sp, x1            // switch to new task's stack
+    ldp x19, x20, [sp, #16*0]
+    ldp x21, x22, [sp, #16*1]
+    ldp x23, x24, [sp, #16*2]
+    ldp x25, x26, [sp, #16*3]
+    ldp x27, x28, [sp, #16*4]
+    ldp x29, x30, [sp, #16*5]
+    add sp, sp, #(13*8)
+    ret
+"#
+);
+
 /// Metadata for the fused asm switch (layout MUST match switch_context above).
 #[repr(C)]
 pub struct SwitchMeta {
@@ -456,8 +509,14 @@ pub struct SwitchMeta {
     pub fpu_flags: u64,
 }
 
+#[cfg(target_arch = "x86_64")]
 extern "C" {
     fn switch_context(old_rsp: *mut u64, new_rsp: u64, old_fpu: *mut u8, new_fpu: *const u8,
+                      meta: *const SwitchMeta);
+}
+#[cfg(target_arch = "aarch64")]
+extern "C" {
+    fn switch_context(old_sp: *mut u64, new_sp: u64, old_fpu: *mut u8, new_fpu: *const u8,
                       meta: *const SwitchMeta);
 }
 
@@ -906,7 +965,7 @@ pub fn kill_current() -> ! {
     }
     schedule();
     loop {
-        unsafe { asm!("hlt", options(nomem, nostack)) }
+        unsafe { arch_idle() }
     }
 }
 
@@ -983,7 +1042,7 @@ pub fn fault_current(addr: u64, rip: u64, err: u64) {
     }
     schedule();
     loop {
-        unsafe { asm!("hlt", options(nomem, nostack)) }
+        unsafe { arch_idle() }
     }
 }
 
@@ -1231,7 +1290,10 @@ pub fn run() {
         }
     }
     let boot_rsp: u64;
+    #[cfg(target_arch = "x86_64")]
     unsafe { asm!("mov {}, rsp", out(reg) boot_rsp, options(nostack, preserves_flags)) };
+    #[cfg(target_arch = "aarch64")]
+    unsafe { asm!("mov {}, sp", out(reg) boot_rsp, options(nostack, preserves_flags)) };
     let me = crate::smp::this_cpu();
     unsafe {
         task_mut(0).state = ST_RUNNABLE;
@@ -1281,7 +1343,7 @@ pub fn run() {
             let quiescent = !has_sender && !has_other;
             no_progress_spins += 1;
             if no_progress_spins < 500_000 {
-                for _ in 0..64 { unsafe { core::arch::asm!("pause", options(nomem, nostack)) } }
+                for _ in 0..64 { unsafe { arch_spin_hint() } }
                 continue;
             }
             // Persistent system: idle services waiting for IRQs/notifications or a
@@ -1291,7 +1353,7 @@ pub fn run() {
             // no matching receiver ever) is still a deadlock and is reported.
             if is_persistent() && !has_sender {
                 no_progress_spins = 0;
-                unsafe { asm!("sti; hlt", options(nomem, nostack)) };
+                unsafe { arch_idle_irq() };
                 continue;
             }
             if quiescent {
@@ -1337,14 +1399,14 @@ pub fn run() {
         // off, exactly like the AP idle loop. `all_user_tasks_done()` above is a
         // lock-free scan, so round completion is still detected each iteration.
         if RQ_ATOMIC[0].0.load(Ordering::Acquire) == 0 {
-            for _ in 0..512 { unsafe { core::arch::asm!("pause", options(nomem, nostack)) } }
+            for _ in 0..512 { unsafe { arch_spin_hint() } }
             continue;
         }
         // If every runnable task is MCS budget-blocked, calling schedule() would just
         // bounce to idle and spin. Instead wait one timer tick so sc_tick replenishes
         // a budget (hlt returns on the next interrupt), then retry.
         if !any_pickable() {
-            unsafe { asm!("sti; hlt", options(nomem, nostack)) };
+            unsafe { arch_idle_irq() };
             continue;
         }
         schedule();
@@ -1461,7 +1523,7 @@ pub fn ap_scheduler_loop(core: usize) -> ! {
     crate::smp::AP_STAGE[core].0.store(10, Ordering::SeqCst);
     // Don't touch shared TASKS until the BSP has finished bring_up.
     while !crate::smp::AP_GO.load(Ordering::SeqCst) {
-        for _ in 0..1024 { unsafe { core::arch::asm!("pause", options(nomem, nostack)) } }
+        for _ in 0..1024 { unsafe { arch_spin_hint() } }
     }
     crate::smp::AP_STAGE[core].0.store(11, Ordering::SeqCst);
     // Enable this AP's LAPIC timer (vector 0x20, same as the BSP's PIT IRQ0) and
@@ -1477,7 +1539,7 @@ pub fn ap_scheduler_loop(core: usize) -> ! {
         // of cross-core cache-line bouncing under load). We only take the lock when
         // there is actually work to pick.
         if RQ_ATOMIC[core].0.load(Ordering::Acquire) == 0 {
-            for _ in 0..8192 { unsafe { core::arch::asm!("pause", options(nomem, nostack)) } }
+            for _ in 0..8192 { unsafe { arch_spin_hint() } }
             continue;
         }
         let has_work = {
@@ -1493,7 +1555,7 @@ pub fn ap_scheduler_loop(core: usize) -> ! {
         } else {
             // No work queued for this core right now: idle, then re-check. An AP
             // is a permanent worker — never retired after one task.
-            for _ in 0..8192 { unsafe { core::arch::asm!("pause", options(nomem, nostack)) } }
+            for _ in 0..8192 { unsafe { arch_spin_hint() } }
         }
     }
 }

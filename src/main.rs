@@ -11,6 +11,9 @@ mod arch;
 // (they live under arch::<target> now).
 #[cfg(target_arch = "x86_64")]
 pub(crate) use arch::x86_64::{arch_asm, boot, acpi, ioapic, cpu, paging, percpu, smp, gdt, idt, timer, serial, user, vmx, vmm, platform};
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) use arch::aarch64::{arch_asm, boot, acpi, ioapic, cpu, paging, percpu, smp, gdt, idt, timer, serial, user, vmx, vmm, platform};
 mod cpio_ro;
 mod cap;
 mod clock;
@@ -330,7 +333,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     serial::write_str("\nRUST-MK-M1-OK\n");
 
     loop {
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack)) }
+        { #[cfg(target_arch="x86_64")] unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
+                 #[cfg(target_arch="aarch64")] unsafe { core::arch::asm!("wfe", options(nomem, nostack)) }; }
     }
 }
 /// Build a minimal valid flattened device tree (DTB) for the platform test.
@@ -408,6 +412,7 @@ fn panic(info: &PanicInfo) -> ! {
     }
     serial::write_str("\n");
     loop {
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack)) }
+        { #[cfg(target_arch="x86_64")] unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
+                 #[cfg(target_arch="aarch64")] unsafe { core::arch::asm!("wfe", options(nomem, nostack)) }; }
     }
 }

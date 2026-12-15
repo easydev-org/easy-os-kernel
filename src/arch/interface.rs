@@ -39,6 +39,8 @@ pub trait Arch {
 
 #[cfg(target_arch = "x86_64")]
 use crate::arch::x86_64::X86_64 as Impl;
+#[cfg(target_arch = "aarch64")]
+use crate::arch::aarch64::AArch64 as Impl;
 
 // ---- free-function forwarders so the core can call crate::arch::map_page(..) ----
 // (Delegating to Impl avoids naming the concrete arch at every call site.)

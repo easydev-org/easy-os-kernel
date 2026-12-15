@@ -1,0 +1,78 @@
+//! aarch64 boot info from the DTB: RAM ranges (memory nodes) and modules.
+//! Same API as x86 boot.rs (PVH) so shared core code is unchanged.
+
+pub const PVH_MAGIC: u32 = 0;
+pub const MEM_RAM: u32 = 1;
+
+#[repr(C)] pub struct HvmStartInfo {
+    pub magic: u32, pub version: u32, pub flags: u32, pub nr_modules: u32,
+    pub modlist_paddr: u64, pub cmdline_paddr: u64, pub rsdp_paddr: u64,
+    pub memmap_paddr: u64, pub memmap_entries: u32, pub reserved: u32,
+}
+#[repr(C)] pub struct MemMapEntry { pub addr: u64, pub size: u64, pub ty: u32, pub reserved: u32 }
+
+// DTB pinned by the harness.
+pub const DTB_ADDR: usize = 0x4800_0000;
+
+fn be32(p: *const u8) -> u32 { unsafe { u32::from_be_bytes([*p,*p.add(1),*p.add(2),*p.add(3)]) } }
+
+/// Walk the DTB `/memory` node reg entries calling f(addr,size) for each RAM range.
+pub fn for_each_ram<F: FnMut(u64, u64)>(_start_info: u64, mut f: F) -> usize {
+    let dtb = DTB_ADDR;
+    unsafe {
+        let base = dtb as *const u8;
+        if be32(base) != 0xd00d_feed { return 0; }
+        let total = be32(base.add(4)) as usize;
+        let off_rsv = be32(base.add(16)) as usize;
+        let off_struct = dtb + off_rsv;
+        let off_strings = dtb + be32(base.add(12)) as usize;
+        let end = dtb + total;
+        let mut p = off_struct as *const u8;
+        let mut node_is_mem = false;
+        let mut count = 0usize;
+        let mut depth = 0i32;
+        while (p as usize) < end {
+            let tok = be32(p); p = p.add(4);
+            match tok {
+                1 => { // BEGIN_NODE: name at p; it's a memory node if name starts "memory"
+                    let name = p; let mut l=0; while *p.add(l)!=0 {l+=1;}
+                    let nm = core::slice::from_raw_parts(name, l);
+                    node_is_mem = nm.starts_with(b"memory");
+                    p = p.add((l+1+3)&!3); depth += 1;
+                }
+                2 => { depth -= 1; node_is_mem = false; }
+                3 => { let len=be32(p) as usize; let no=be32(p.add(4)) as usize; p=p.add(8);
+                    let val=p; p=p.add((len+3)&!3);
+                    if node_is_mem {
+                        // reg: #address-cells=2,#size-cells=2 => (addr_hi,addr_lo,size_hi,size_lo)
+                        let mut off = 0;
+                        while off + 16 <= len {
+                            let ah=be32(val.add(off)) as u64; let al=be32(val.add(off+4)) as u64;
+                            let sh=be32(val.add(off+8)) as u64; let sl=be32(val.add(off+12)) as u64;
+                            let a=(ah<<32)|al; let s=(sh<<32)|sl;
+                            if s>0 { f(a,s); count+=1; }
+                            off += 16;
+                        }
+                    }
+                }
+                4 => {} 9 => break, _ => {}
+            }
+        }
+        let _ = depth;
+        count
+    }
+}
+
+pub fn rsdp_addr(_si: u64) -> u64 { 0 }
+pub fn find_main_ram(_si: u64) -> Option<(u64, u64, u32)> {
+    let mut best: Option<(u64,u64,u32)> = None;
+    for_each_ram(0, |a,s| {
+        if best.map_or(true, |(_,bs,_)| s > bs) { best = Some((a,s,MEM_RAM)); }
+    });
+    best
+}
+pub fn dtb(_si: u64) -> Option<&'static [u8]> { None }
+pub fn cmdline(_si: u64) -> Option<&'static [u8]> { None }
+pub fn cmdline_has(_si: u64, _w: &str) -> bool { false }
+pub fn module(_si: u64, _i: usize) -> Option<(u64, u64)> { None }
+pub fn module_count(_si: u64) -> usize { 0 }

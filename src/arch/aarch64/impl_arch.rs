@@ -1,0 +1,33 @@
+//! aarch64 implementation of the core Arch interface. Delegates to the aarch64
+//! modules; translates map:: perms into aarch64 descriptor bits via paging::map_page
+//! (which takes the same PTE_* numeric flags).
+
+use crate::arch::interface::{Arch, map};
+
+pub struct AArch64;
+
+impl Arch for AArch64 {
+    fn enable_interrupts() { crate::arch::aarch64::cpu::enable_interrupts() }
+    fn disable_interrupts() { crate::arch::aarch64::cpu::disable_interrupts() }
+    fn interrupts_enabled() -> bool { crate::arch::aarch64::cpu::interrupts_enabled() }
+    fn this_cpu() -> usize { crate::arch::aarch64::smp::this_cpu() }
+
+    const PAGE: u64 = crate::arch::aarch64::paging::PAGE;
+
+    fn map_page(space: u64, vaddr: u64, paddr: u64, perms: u64) {
+        let mut flags = crate::arch::aarch64::paging::PTE_PRESENT;
+        if perms & map::WRITE != 0 { flags |= crate::arch::aarch64::paging::PTE_WRITE; }
+        if perms & map::USER != 0 { flags |= crate::arch::aarch64::paging::PTE_USER; }
+        crate::arch::aarch64::paging::map_page(space, vaddr, paddr, flags);
+    }
+    fn unmap_frame(space: u64, frame: u64) -> usize { crate::arch::aarch64::paging::unmap_frame(space, frame) }
+    fn new_kernel_space() -> u64 { crate::arch::aarch64::paging::new_kernel_space() }
+    fn read_space() -> u64 { crate::arch::aarch64::paging::read_cr3() }
+    fn free_user_space(space: u64) { crate::arch::aarch64::paging::free_user_space(space) }
+
+    fn region_va_base() -> u64 { crate::arch::aarch64::user::REGION_VA_BASE }
+    fn shared_va_base() -> u64 { crate::arch::aarch64::user::SHARED_VA_BASE }
+    fn shared_va_stride() -> u64 { crate::arch::aarch64::user::SHARED_VA_STRIDE }
+
+    fn slot_window(i: u64) -> Option<(u64, u64)> { crate::arch::aarch64::platform::slot_window(i) }
+}

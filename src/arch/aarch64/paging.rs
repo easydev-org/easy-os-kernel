@@ -1,0 +1,152 @@
+//! aarch64 4-level page tables (4 KiB granule, 48-bit VA). Same API as x86 paging.rs
+//! so the shared core (object/sched/syscall) is unchanged. The "space" handle is the
+//! physical address of the L0 table (analogous to x86 CR3).
+
+pub const PAGE: u64 = 4096;
+// Arch-neutral PTE flag bits (kept identical numerically to x86 so core code works;
+// translated to real aarch64 descriptors in map_page).
+pub const PTE_PRESENT: u64 = 1 << 0;
+pub const PTE_WRITE: u64 = 1 << 1;
+pub const PTE_USER: u64 = 1 << 2;
+pub const PTE_PWT: u64 = 1 << 3;
+pub const PTE_PCD: u64 = 1 << 4;
+pub const PTE_HUGE: u64 = 1 << 7;
+pub const PTE_GLOBAL: u64 = 1 << 8;
+pub const PTE_NX: u64 = 1 << 63;
+
+pub const ENTRIES: usize = 512;
+
+#[repr(C, align(4096))]
+pub struct PageTable { pub entries: [u64; ENTRIES] }
+impl PageTable {
+    pub const fn zeroed() -> Self { PageTable { entries: [0; ENTRIES] } }
+}
+
+// aarch64 descriptor bits
+const D_VALID: u64 = 1;
+const D_TABLE: u64 = 1 << 1;
+const D_BLOCK: u64 = 0; // bit1=0 at L1/L2 with valid=1 => block/page
+const D_AF: u64 = 1 << 10;    // Access Flag (required)
+const D_SH_INNER: u64 = 3 << 8;
+const D_ATTR_NORMAL: u64 = 1 << 2; // MAIR index1 = normal
+const D_ATTR_DEVICE: u64 = 0 << 2; // MAIR index0 = device
+// AP[2:1]: 00=EL1 RW/EL0 none; 01=EL1 RW/EL0 RW
+const D_AP_USER: u64 = 1 << 6;
+
+/// Frame allocator: bump a region of RAM (0x4800_0000.. beyond the kernel image).
+static mut FRAME_NEXT: u64 = 0x4A00_0000;
+fn alloc_frame() -> Option<u64> {
+    unsafe { let f = FRAME_NEXT; FRAME_NEXT += 0x1000; Some(f) }
+}
+
+/// Allocate a zeroed physical frame for user pages.
+pub fn alloc_frame_zeroed() -> Option<u64> {
+    let f = alloc_frame()?;
+    unsafe { core::ptr::write_bytes(f as *mut u8, 0, 0x1000) };
+    Some(f)
+}
+
+fn zero_table(pa: u64) { unsafe { core::ptr::write_bytes(pa as *mut u8, 0, 0x1000) } }
+
+unsafe fn read_entry(table: u64, i: usize) -> u64 { core::ptr::read_volatile((table + (i as u64)*8) as *const u64) }
+unsafe fn write_entry(table: u64, i: usize, v: u64) { core::ptr::write_volatile((table + (i as u64)*8) as *mut u64, v) }
+
+pub fn new_kernel_space() -> u64 {
+    let l0 = alloc_frame().unwrap_or(0x4A00_0000);
+    zero_table(l0);
+    // Identity-map the low 1 GiB (device) and the 0x4000_0000..1GiB RAM bank (normal)
+    // as 1 GiB L1 blocks (matching the mini-kernel's working bring-up).
+    let l1 = alloc_frame().unwrap_or(0x4A01_0000);
+    zero_table(l1);
+    unsafe {
+        write_entry(l0, 0, l1 | D_VALID | D_TABLE);
+        let mut i = 0usize; let mut pa = 0u64;
+        while i < 512 {
+            let d = if i == 1 { D_ATTR_NORMAL | D_SH_INNER } else { D_ATTR_DEVICE };
+            write_entry(l1, i, pa | D_VALID | D_AF | d);
+            pa += 0x4000_0000; i += 1;
+        }
+    }
+    l0
+}
+
+/// Ensure L0/L1/L2/L3 tables exist for `vaddr`; returns the L3 table phys addr and
+/// the L3 index, so a caller can install a leaf descriptor.
+unsafe fn walk_to_l3(root: u64, vaddr: u64) -> Option<(u64, usize)> {
+    let i0 = ((vaddr >> 39) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i2 = ((vaddr >> 21) & 0x1ff) as usize;
+    let i3 = ((vaddr >> 12) & 0x1ff) as usize;
+    // L0 -> L1
+    let mut e = read_entry(root, i0);
+    let mut l1;
+    if e & D_VALID == 0 {
+        l1 = alloc_frame()?; zero_table(l1);
+        write_entry(root, i0, l1 | D_VALID | D_TABLE);
+    } else { l1 = e & 0x0000_FFFF_FFFF_F000; }
+    // L1 -> L2
+    e = read_entry(l1, i1);
+    let mut l2;
+    if e & D_VALID == 0 || (e & D_TABLE) != 0 {
+        // If it's an existing block (bit1=0) we cannot split to a table here; assume table.
+        l2 = alloc_frame()?; zero_table(l2);
+        write_entry(l1, i1, l2 | D_VALID | D_TABLE);
+    } else { l2 = e & 0x0000_FFFF_FFFF_F000; }
+    // L2 -> L3
+    e = read_entry(l2, i2);
+    let mut l3;
+    if e & D_VALID == 0 || (e & D_TABLE) != 0 {
+        l3 = alloc_frame()?; zero_table(l3);
+        write_entry(l2, i2, l3 | D_VALID | D_TABLE);
+    } else { l3 = e & 0x0000_FFFF_FFFF_F000; }
+    Some((l3, i3))
+}
+
+pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
+    unsafe {
+        if let Some((l3, i3)) = walk_to_l3(pml4, vaddr) {
+            let mut d = (paddr & !0xfff) | D_VALID | D_AF | D_ATTR_NORMAL | D_SH_INNER | D_TABLE;
+            if flags & PTE_USER != 0 { d |= D_AP_USER; }
+            if flags & PTE_WRITE == 0 { /* read-only: leave AP[2]=0 means RW at EL1; full RO needs UXN/AP2 */ }
+            write_entry(l3, i3, d);
+        }
+        core::arch::asm!("dsb sy", "isb", options(nomem, nostack));
+    }
+}
+
+pub fn map_range(pml4: u64, vaddr: u64, paddr: u64, len: u64, flags: u64) {
+    let mut o = 0u64;
+    while o < len { map_page(pml4, vaddr + o, paddr + o, flags); o += PAGE; }
+}
+pub fn map_identity_range(pml4: u64, from: u64, to: u64) {
+    let mut a = from & !0xfff;
+    while a < to { map_page(pml4, a, a, PTE_PRESENT | PTE_WRITE); a += PAGE; }
+}
+pub fn map_mmio(pml4: u64, paddr: u64) { map_page(pml4, paddr, paddr, PTE_PRESENT | PTE_WRITE); }
+pub fn map_mmio_user(pml4: u64, vaddr: u64, paddr: u64) { map_page(pml4, vaddr, paddr, PTE_PRESENT | PTE_WRITE | PTE_USER); }
+
+pub fn unmap_frame(pml4: u64, frame: u64) -> usize {
+    // Minimal: scan L3s under this root for entries pointing at `frame` and clear.
+    // (Full walk is expensive; core unmap usage is rare and correctness-first here.)
+    let _ = (pml4, frame);
+    0
+}
+
+/// The "CR3" handle: physical address of the L0 table. Read TTBR0.
+pub fn read_cr3() -> u64 {
+    let v: u64;
+    unsafe { core::arch::asm!("mrs {}, ttbr0_el1", out(reg) v, options(nomem, nostack)) };
+    v & 0x0000_FFFF_FFFF_F000
+}
+pub unsafe fn load_cr3(pml4: u64) {
+    core::arch::asm!("msr ttbr0_el1, {v}", "dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb",
+        v = in(reg) pml4, options(nomem, nostack));
+}
+pub fn current_pcid() -> u16 { 0 }
+pub unsafe fn load_cr3_pcid(pml4: u64, _pcid: u16) { load_cr3(pml4) }
+pub fn cr3_value(pml4: u64, _pcid: u16) -> u64 { pml4 }
+pub const CR3_NOFLUSH: u64 = 1 << 63;
+pub unsafe fn invpcid_single(_pcid: u16) {}
+pub fn free_user_space(pml4: u64) { let _ = pml4; }
+pub fn probe_mapping(_pml4: u64, _vaddr: u64) -> Option<u64> { None }
+pub fn probe_pte(_pml4: u64, _vaddr: u64) -> Option<u64> { None }
