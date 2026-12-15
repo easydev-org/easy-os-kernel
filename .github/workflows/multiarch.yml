@@ -60,7 +60,9 @@ jobs:
       - name: Dump the machine DTB (trim to totalsize)
         run: |
           set -euo pipefail
-          ${{ matrix.qemu }} -machine virt,dumpdtb=/tmp/virt.dtb -m 256M -nographic || true
+          # -nodefaults avoids QEMU trying to load the efi-virtio.rom that the
+          # runner's qemu-system-arm package may not ship (dumpdtb needs no devices).
+          ${{ matrix.qemu }} -nodefaults -machine virt,dumpdtb=/tmp/virt.dtb -m 256M -nographic || true
           test -s /tmp/virt.dtb
           python3 trim_dtb.py /tmp/virt.dtb /tmp/virt_trim.dtb
 
@@ -70,7 +72,7 @@ jobs:
           LOG=/tmp/boot-${{ matrix.arch }}.log
           set +e
           timeout 20 ${{ matrix.qemu }} -machine virt -cpu ${{ matrix.cpu }} -m 256M \
-            -nographic -no-reboot ${{ matrix.bios }} \
+            -nographic -no-reboot ${{ matrix.bios }} -nic none \
             -device loader,file=/tmp/virt_trim.dtb,addr=0x48000000,force-raw=on \
             -kernel build/kernel-${{ matrix.arch }}.elf > "$LOG" 2>&1
           rc=$?
