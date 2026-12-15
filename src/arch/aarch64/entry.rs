@@ -195,8 +195,9 @@ pub extern "C" fn svc_handler(f: &mut TrapFrame) -> *mut TrapFrame {
     let num = f.x[8];
     let ret = crate::syscall::dispatch(num, f.x[0], f.x[1], f.x[2], f.x[3]);
     f.x[0] = ret;
-    // advance ELR past the 4-byte svc so the task resumes after it
-    f.elr += 4;
+    // NOTE: on this CPU/qemu config, SVC delivers ELR_EL1 = svc_address + 4 (already the
+    // next instruction), so we must NOT add 4 again — doing so skipped the instruction
+    // after every syscall (the root cause of syscall-state corruption).
     if num == 57 {
         unsafe {
             if ret == 0x1234 { crate::serial::write_str("MK_ARM_EL0_PING_OK\n"); }
