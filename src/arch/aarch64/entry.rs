@@ -186,7 +186,7 @@ unsafe fn mmu_on() {
 /// EL0 synchronous exception (svc #0): extract the easyrt aarch64 ABI and run the
 /// shared syscall dispatcher. x8=num, x0..x3=args, result -> x0.
 #[no_mangle]
-pub extern "C" fn svc_handler(f: &mut TrapFrame) {
+pub extern "C" fn svc_handler(f: &mut TrapFrame) -> *mut TrapFrame {
     let num = f.x[8];
     let ret = crate::syscall::dispatch(num, f.x[0], f.x[1], f.x[2], f.x[3]);
     f.x[0] = ret;
@@ -198,12 +198,15 @@ pub extern "C" fn svc_handler(f: &mut TrapFrame) {
             else { crate::serial::write_str("MK_ARM_EL0_PING_BAD\n"); }
         }
     }
+    // Return the frame pointer so RESTORE_FRAME's `mov sp,x0` uses the correct
+    // on-stack TrapFrame even if dispatch/*switch* clobbered x0.
+    f as *mut TrapFrame
 }
 
 /// Timer IRQ: charge a preemption (full preemptive switch is the next stage; for
 /// now re-arm the timer and yield so user tasks make progress).
 #[no_mangle]
-pub extern "C" fn irq_handler_arm(_f: &mut TrapFrame) {
+pub extern "C" fn irq_handler_arm(f: &mut TrapFrame) -> *mut TrapFrame {
     // GICv2: acknowledge, re-arm the CNTP timer, EOI. Then wake sleepers and charge
     // a preemption so a blocked/sleeping task yields to the next runnable one.
     let iar = crate::arch::aarch64::timer::irq_ack();
@@ -213,6 +216,9 @@ pub extern "C" fn irq_handler_arm(_f: &mut TrapFrame) {
     }
     crate::sched::wake_sleepers();
     crate::sched::preempt(true);
+    // If preempt() switched away and later back, execution resumes HERE for THIS task
+    // and we return THIS task's frame. Each task returns its own on-stack frame.
+    f as *mut TrapFrame
 }
 
 #[no_mangle]
