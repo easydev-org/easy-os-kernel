@@ -57,6 +57,75 @@ Freeze rules:
 | 74 | `SYS_CAP_REVOKE` | rdi=slot | revoked count |
 | 75 | `SYS_CAP_COPY` | rdi=src slot, rsi=target tid, rdx=rights | new slot in target |
 | 80 | `SYS_TASK_CREATE` | rdi=entry, rsi=stack, rdx=segments ptr, rcx=nseg | tid |
+| 80 | `SYS_TASK_CREATE` | rdi=entry, rsi=stack, rdx=segments ptr, rcx=nseg | tid |
+| 81 | `SYS_SET_SUPERVISOR` | rdi=child tid, rsi=notif slot | 0 (make caller the fault supervisor) |
+| 82 | `SYS_FAULT_INFO` | rdi=tid, rsi=out u64[3] (addr,rip,err) | 1/0 |
+| 83 | `SYS_TASK_KILL` | rdi=tid | 1/0 |
+| 84 | `SYS_TASK_RESUME` | rdi=tid | 1/0 (resume a parked faulted task) |
+| 85 | `SYS_MAP_INTO` | rdi=tid, rsi=page slot, rdx=va | va (map caller's page into child) |
+| 86 | `SYS_CAP_OBJID` | rdi=cap slot | object id (or u64::MAX) |
+| 87 | `SYS_MSG_BADGE` | — | badge of the last received message's sender |
+| 88 | `SYS_SET_PRIORITY` | rdi=tid, rsi=prio | 1/0 |
+| 89 | `SYS_REPLY` | rdi=word | 0 (reply to the last Call's caller; u64::MAX if no binding) |
+| 66 | `SYS_REPLY_RECV` | rdi=recv_ep, rsi=word | first word of next msg (seL4 ReplyRecv) |
+| 67 | `SYS_DISABLE_FPU` | — | 0 |
+| 90 | `SYS_UNTYPED_CREATE` | rdi=pages | untyped cap slot |
+| 91 | `SYS_UNTYPED_RETYPE` | rdi=untyped slot, rsi=offset | Frame cap slot |
+| 92 | `SYS_MAP_FRAME` | rdi=Frame cap slot | user VA |
+| 93 | `SYS_UNMAP_FRAME` | rdi=Frame cap slot | #mappings cleared |
+| 96 | `SYS_TICKS_RUN` | rdi=tid | ticks charged (MCS observable) |
+| 98 | `SYS_SELF` | — | caller tid |
+| 99 | `SYS_UNMAP_FRAME` | (alias) | — |
+| 100 | `SYS_VSPACE_MAP` | rdi=VSpace slot, rsi=Frame slot, rdx=va | 1/0 |
+| 101 | `SYS_VSPACE_UNMAP` | rdi=VSpace slot, rsi=Frame slot | #cleared |
+| 102 | `SYS_UNTYPED_SPLIT` | rdi=parent untyped, rsi=offset, rdx=pages | child untyped slot |
+| 103 | `SYS_RECVV_NB` | rdi=ep, rsi=out ptr, rdx=count | nwords (0 = none; NON-BLOCKING) |
+| 120 | `SYS_CALL_TIMEOUT` | rdi=send_ep, rsi=reply_ep, rdx=word, r10=ticks | reply, or u64::MAX on peer-death/timeout |
+| 121 | `SYS_CALL_STATUS` | — | 0 ok / 1 peer-died / 2 timeout (liveness) |
+| 122 | `SYS_TASK_ALIVE` | rdi=tid | 1/0 |
+| 123 | `SYS_NOTIFY_TRY` | rdi=notif slot | pending bits (0 none; NON-BLOCKING consume) |
+| 124 | `SYS_TASK_STATE` | rdi=tid | 0 unused,1 runnable,2 blocked,3 dead,4 faulted,5 suspended |
+| 125 | `SYS_SPAWN_SUSPEND` | rdi=ELF ptr, rsi=len | tid (created STOPPED — wire before run) |
+| 126 | `SYS_TASK_START` | rdi=tid | 1/0 (release a suspended task) |
+| 127 | `SYS_CAP_COPY_NAMED` | rdi=src slot, rsi=target tid, rdx=rights(low32)\|name-hash(high32) | new slot (name-tagged) |
+| 128 | `SYS_CAP_FIND_NAME` | rdi=kind tag, rsi=name hash | slot (resolve a cap BY NAME, order-independent) |
+
+### Liveness: Call timeout / peer-death / status (120–122)
+
+`SYS_CALL_TIMEOUT` (120) is `SYS_CALL` with a deadline (in timer ticks). If the
+server dies mid-call or the deadline elapses, the call returns `u64::MAX` and
+`SYS_CALL_STATUS` (121) reports why (`0` real reply, `1` peer died, `2` timeout)
+— so "the service crashed / hung" is a recoverable error, never a permanent
+block. `SYS_TASK_ALIVE` (122) lets a server reap a session whose client died.
+
+### Fault supervision (81–85, 123–126)
+
+A resource manager (init) registers as a service's fault supervisor
+(`SYS_SET_SUPERVISOR`); a fault parks the task `ST_FAULTED` and signals the
+supervisor's notification. `SYS_NOTIFY_TRY` (123, non-blocking) + `SYS_TASK_STATE`
+(124) let the supervisor poll faults alongside its control endpoint;
+`SYS_TASK_KILL`/`SYS_TASK_RESUME` handle the parked task. To eliminate the
+boot race (a child running before its capabilities are wired), `SYS_SPAWN_SUSPEND`
+(125) creates a task **STOPPED**, the parent grants its caps (including named
+sessions), then `SYS_TASK_START` (126) releases it.
+
+### Name-based capabilities (127–128) — order-independent resolution
+
+A capability can carry a **name tag** (a 32-bit FNV-1a hash of a stable name,
+e.g. `"fs-open"`, `"echo"`). Two syscalls make endpoint resolution
+**order-independent**:
+
+- `SYS_CAP_COPY_NAMED` (127) grants a capability tagged with a name.
+- `SYS_CAP_FIND_NAME` (128) resolves a held capability **by name** (kind + hash)
+  regardless of the order grants landed in the table.
+
+**Invariant — a derived cap inherits its source's name.** `SYS_CAP_COPY` (the
+plain grant) copies the source capability's `name` tag to the new cap. So a
+chain of plain re-grants of a named endpoint stays name-resolvable in the final
+receiver — "a grant forgot to tag it, so `endpoint_named` fails" cannot happen.
+`SYS_CAP_COPY_NAMED` is only needed to *change* a cap's name (e.g. a broker that
+re-publishes a provider's endpoint under a session name).
+
 
 `SYS_CALL` (58) is the seL4-style atomic send+reply-recv: the caller is
 pre-registered as the reply receiver, sends once, blocks once; the server's plain

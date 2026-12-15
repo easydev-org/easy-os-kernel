@@ -48,7 +48,10 @@ boot.S        PVH (Xen PHYS32_ENTRY) boot stub: 32-bit entry, sets up page
               tables, enters long mode, forwards hvm_start_info to kmain.
 interrupts.S  Uniform ISR stubs (push GPRs, call isr_dispatch, iretq).
 link.ld       Loads at 0x100000; .note.Xen first; exposes __kernel_end.
-src/main.rs   kmain + M0/M1/M2/M3 demos (panic handler, self-tests).
+src/main.rs   kmain + product boot (parse PVH, init PMM/heap/IDT/paging, then
+              load the bootstrap (init) from a PVH module and run it). Panic handler.
+              The archived in-kernel self-test cascade was REMOVED — validation is
+              the userspace QEMU regressions (easy-os-servers/tests).
 src/serial.rs COM1 (0x3f8) serial driver (polled) + hex/dec helpers.
 src/boot.rs   PVH hvm_start_info + memory-map parsing.
 src/pmm.rs    Physical frame allocator (bitmap, 4 KiB frames), reserve_range.
@@ -68,7 +71,7 @@ src/platform.rs Platform description only: the virtio-mmio window fact + slot
               enumeration (reads MAGIC/DEVICE_ID to build a device tree).
 (no src/virtio.rs — the kernel contains no device drivers)
 src/cap.rs    Capability table: Rights bitmask, Cap, mint/derive/revoke.
-src/ipc.rs    (legacy) endpoint mailbox demo used by the M1 self-test.
+src/ipc.rs    (archived) endpoint mailbox demo; the live IPC is in src/sched.rs.
 testprog/     hello.elf (loader target), dynprog.elf (rejected), user.elf
               (ring-3 demo), sender.elf / receiver.elf (IPC + cap transfer),
               spinner.elf (CPU-bound, proves preemption), clockclient.elf
@@ -94,81 +97,24 @@ Expected console:
 [mk] Rust microkernel M0 booting on qemu -machine microvm
 [mk] long mode + identity map (1 GiB, 2 MiB pages) OK
 RUST-MK-OK
-
 [mk] M2a: PVH boot info / memory map
-[mk]   PASS PVH memory map reports RAM
+[mk]   RAM regions=...
 [mk] M2b: physical page allocator + heap
-[mk]   PASS PMM has free frames
-[mk]   PASS alloc_frame returns distinct frames
-[mk]   PASS alloc_contiguous(16) succeeds
-[mk]   PASS heap alloc: Box + Vec(1000) round-trip
-[mk] M2c: static ELF loader
-[mk]   loaded @ 0x400000..0x403008 segments=4 entry=0x401000
-[mk]   PASS ELF has loadable segments
-[mk]   entry() = 0x4d4b454c73
-[mk]   PASS executed loaded static ELF (.text + .data correct)
-[mk]   PASS loader rejects dynamically linked ELF (no ld.so by design)
-
-[mk] M4/M5: scheduler + blocking IPC + cap transfer + preemption
-[mk]   GDT/TSS + IDT loaded, syscall gate DPL=3
-[mk]   spawned recv_task=1 send_task=2 spin_task=3
-[mk]   PASS tasks hold endpoint caps
+[mk] CPU: ... PCID=1 INVPCID=1
+[mk] SYSCALL=1
 [mk]   PIT @100Hz, IRQ0 -> vector 0x20, interrupts enabled
-[mk]   entering scheduler (preemptive round-robin) ...
-[mk]   syscall#1 log from task 1 (rdi=8193)
-[mk]   syscall#1 log from task 2 (rdi=4097)
-[mk]   syscall#1 log from task 2 (rdi=4098)
-[mk]   task 2 exit
-[mk]   syscall#1 log from task 1 (rdi=8194)
-[mk]   task 1 exit
-[mk]   syscall#1 log from task 3 (rdi=12289)
-[mk]   syscall#1 log from task 3 (rdi=12290)
-[mk]   task 3 exit
-[mk]   syscall#1 log from task 4 (rdi=16385)
-[mk]   syscall#1 log from task 4 (rdi=16386)
-[mk]   syscall#1 log from task 4 (rdi=0)
-[mk]   task 4 exit
-[mk]   PASS multiple syscalls serviced
-[mk]   PASS receiver gained a transferred capability via IPC
-[mk]   PASS transferred cap (ep3 SEND) arrived and was installed in receiver table
-[mk]   PASS all user tasks exited cleanly
-[mk]   preemptions=68
-[mk]   PASS timer preempted user tasks (preemptive scheduling works)
-[mk]   clock ticks=68
-[mk]   PASS shared clock page advanced (read from user memory, no syscall)
-[mk]   PASS dead tasks' address spaces and caps reclaimed (no leak)
-
-[mk] M1: capability table + endpoint IPC demo
-[mk]   PASS mint endpoint cap
-[mk]   PASS derive cannot amplify rights (no SEND on RO cap)
-[mk]   PASS SEND-right cap delivers message
-[mk]   PASS endpoint delivers message intact
-[mk]   PASS revoke invalidates capability
-[mk]   PASS revoked cap can no longer send
-[mk]   PASS derivation tree built (root + children + grandchildren)
-[mk]   PASS recursive revoke removed the whole subtree (5 caps)
-[mk]   PASS no cap in the derivation subtree survives revoke
-[mk]   PASS mid-subtree revoke leaves siblings and root intact
-
-[mk] M10: declarative capability topology (atomic switch)
-[mk]   apply v1 (initial topology):
-[mk]   topology diff: minted=2 revoked=0 unchanged=0
-[mk]   PASS v1: both grants minted from scratch
-[mk]   re-apply identical v1:
-[mk]   topology diff: minted=0 revoked=0 unchanged=2
-[mk]   PASS re-applying the same config changes nothing (idempotent)
-[mk]   apply v2 (drop B's RECV, add A ep21):
-[mk]   topology diff: minted=1 revoked=1 unchanged=1
-[mk]   PASS v2 minted exactly the one new grant (A->ep21)
-[mk]   PASS v2 revoked B's dropped RECV grant
-[mk]   PASS v2 left A's unchanged ep20 grant untouched (no restart)
-[mk]   PASS after v2: A holds ep20 SEND + ep21 SEND
-[mk]   PASS after v2: B no longer holds ep20 RECV (revoked)
-[mk]   PASS infeasible plan rejected (BadTask)
-[mk]   PASS rejected plan applied nothing (atomic: no partial effects)
-
-RUST-MK-M1-OK
+[mk] product boot: loading bootstrap from PVH module
+[mk]   bootstrap module paddr=0x... size=...
+[mk]   cpio initramfs; locating /init
+[mk]   spawned root task init tid=1
+[mk]   granted boot archive region to init (size@0)
+[mk]   granted root task service endpoint caps
+[mk]   syscall#1 log from task 1 (rdi=...)   <- init running; services follow
 ```
+
+The kernel itself boots, sets up memory/IDT/paging, then loads the bootstrap
+(`init`) from the PVH module (`-initrd`) and hands over the system. Everything
+above `product boot:` is machine init; everything after is your userland.
 
 ## Kernel ABI (frozen)
 
