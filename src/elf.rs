@@ -11,6 +11,8 @@
 
 pub const ET_EXEC: u16 = 2;
 pub const EM_X86_64: u16 = 62;
+pub const EM_AARCH64: u16 = 183;
+pub const EM_RISCV: u16 = 243;
 pub const PT_LOAD: u32 = 1;
 pub const PT_INTERP: u32 = 3;
 pub const PT_DYNAMIC: u32 = 2;
@@ -77,7 +79,13 @@ fn parse_span(bytes: &[u8]) -> Result<(u64, u64, u64, usize), ElfError> {
     if hdr.e_type != ET_EXEC {
         return Err(ElfError::NotExec);
     }
-    if hdr.e_machine != EM_X86_64 {
+    #[cfg(target_arch = "aarch64")]
+    let want = EM_AARCH64;
+    #[cfg(target_arch = "riscv64")]
+    let want = EM_RISCV;
+    #[cfg(target_arch = "x86_64")]
+    let want = EM_X86_64;
+    if hdr.e_machine != want {
         return Err(ElfError::NotX86_64);
     }
     if hdr.e_phnum == 0 || hdr.e_phoff == 0 {

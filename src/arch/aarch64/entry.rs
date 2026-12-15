@@ -166,20 +166,20 @@ const D_SH: u64 = 3 << 8;
 const D_NORMAL: u64 = 1 << 2;
 
 unsafe fn mmu_on() {
+    // mmu_on_t0sz16: 4-level page tables (L0-top) with T0SZ=16 (48-bit VA) so the
+    // user VA base 0x80_0000_0000 (512 GiB) is reachable AND the low identity map
+    // (kernel at 0x4000_0000, UART/GIC MMIO) still works. new_kernel_space builds
+    // L0[0]->L1 with 1 GiB blocks: L1[0]=0..1GiB device, L1[1]=1..2GiB normal (kernel).
+    let root = crate::arch::aarch64::paging::new_kernel_space();
     const MAIR: u64 = 0x00FF;
-    const TCR: u64 = 32 | (1 << 8) | (1 << 10) | (3 << 12) | (2u64 << 32);
-    let mut i = 0usize; let mut pa = 0u64;
-    while i < 512 {
-        let d = if i == 1 { D_NORMAL | D_SH } else { 0 };
-        L1.0[i] = pa | 1 | D_AF | d;
-        pa += 0x4000_0000; i += 1;
-    }
+    // T0SZ=16 -> 48-bit VA, 4 levels; IRGN0/ORGN0=WB, SH0=inner; IPS=40-bit.
+    const TCR: u64 = 16 | (1 << 8) | (1 << 10) | (3 << 12) | (2u64 << 32);
     core::arch::asm!(
         "msr mair_el1, {m}", "msr tcr_el1, {t}", "msr ttbr0_el1, {l}",
         "dsb sy", "isb", "ic iallu", "tlbi vmalle1", "dsb sy", "isb",
-        "mrs x0, sctlr_el1", "bic x0, x0, #4", "bic x0, x0, #0x1000",
+        "mrs x0, sctlr_el1", "bic x0, x0, #4", "bic x0, x0, #0x1000", "bic x0, x0, #2",
         "orr x0, x0, #1", "msr sctlr_el1, x0", "isb",
-        m = in(reg) MAIR, t = in(reg) TCR, l = in(reg) (&raw const L1) as u64,
+        m = in(reg) MAIR, t = in(reg) TCR, l = in(reg) root,
     );
 }
 
@@ -255,12 +255,13 @@ pub extern "C" fn el0_ping_selftest() -> ! {
         };
         let dst = frame as *mut u32;
         for (i, w) in code.iter().enumerate() { core::ptr::write_volatile(dst.add(i), *w); }
-        let uva: u64 = 0x8000_0000;
-        let root = pg::new_l1_space();
-        pg::map_user_l1(root, uva, frame);
+        // High user VA (0x80_0000_0000) reachable under T0SZ=16 4-level tables.
+        let uva: u64 = 0x80_0000_0000;
+        let root = pg::new_kernel_space();
+        let _ = pg::map_user_low(root, uva, frame);
         let stk = match pg::alloc_frame_zeroed() { Some(f) => f, None => frame };
-        pg::map_user_l1(root, 0x8000_1000, stk);
+        let _ = pg::map_user_low(root, 0x80_0020_0000, stk);
         crate::serial::write_str("[mk-arm] entering EL0 (SYS_PING selftest)...\n");
-        crate::arch::aarch64::user::enter_user_iretq(root, uva, 0x8000_2000 - 16, 0);
+        crate::arch::aarch64::user::enter_user_iretq(root, uva, 0x80_0020_1000 - 16, 0);
     }
 }

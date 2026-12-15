@@ -26,19 +26,70 @@ pub unsafe fn enter_user_iretq(space: u64, entry: u64, user_rsp: u64, arg: u64) 
     );
 }
 
-pub fn build_from_segments(segs: &[crate::sched::Seg], stack_top: u64) -> Option<u64> {
-    let root = crate::arch::aarch64::paging::new_kernel_space();
-    let _ = stack_top;
+const USER_STACK_PAGES: u64 = 32; // 128 KiB
+
+pub fn build_from_segments(segs: &[crate::sched::Seg], _stack_top: u64) -> Option<u64> {
+    use crate::arch::aarch64::paging as pg;
+    // Determine the vaddr span.
+    let mut base = u64::MAX;
+    let mut end = 0u64;
     for s in segs {
-        let mut off = 0u64;
-        while off < s.memsz {
-            let va = s.vaddr + off;
-            let pa = crate::arch::aarch64::paging::alloc_frame_zeroed()?;
-            crate::arch::aarch64::paging::map_page(root, va, pa,
-                crate::arch::aarch64::paging::PTE_PRESENT | crate::arch::aarch64::paging::PTE_WRITE | crate::arch::aarch64::paging::PTE_USER);
-            off += 0x1000;
+        if s.memsz < s.filesz { return None; }
+        base = base.min(s.vaddr);
+        end = end.max(s.vaddr + s.memsz);
+    }
+    if base == u64::MAX || end <= base || base < USER_BASE { return None; }
+    let root = pg::new_kernel_space();
+    let span = end - base;
+    let frames = ((span + pg::PAGE - 1) / pg::PAGE) as usize;
+    let phys = crate::pmm::alloc_contiguous(frames)?;
+    unsafe { core::ptr::write_bytes(phys as *mut u8, 0, frames * pg::PAGE as usize) };
+    for s in segs {
+        let dst = (phys + (s.vaddr - base)) as *mut u8;
+        if s.filesz > 0 {
+            unsafe { core::ptr::copy_nonoverlapping(s.src as *const u8, dst, s.filesz as usize) };
         }
+    }
+    // Map every page of [base, base+span) user-RWX.
+    let mut off = 0u64;
+    while off < span {
+        let _ = pg::map_user_low(root, base + off, phys + off);
+        off += pg::PAGE;
+    }
+    // User stack.
+    let stack_bytes = USER_STACK_PAGES * pg::PAGE;
+    let stack_phys = crate::pmm::alloc_contiguous(USER_STACK_PAGES as usize)?;
+    let stack_lo = USER_STACK_TOP - stack_bytes;
+    let mut o = 0u64;
+    while o < stack_bytes {
+        let _ = pg::map_user_low(root, stack_lo + o, stack_phys + o);
+        o += pg::PAGE;
     }
     Some(root)
 }
-pub fn build(_image: &[u8]) -> Option<(u64, u64)> { None }
+
+pub fn build(image: &[u8]) -> Option<(u64, u64)> {
+    use crate::arch::aarch64::paging as pg;
+    let (base, end, entry, _n) = crate::elf::layout(image).ok()?;
+    if base < USER_BASE { return None; }
+    let root = pg::new_kernel_space();
+    let span = end - base;
+    let frames = ((span + pg::PAGE - 1) / pg::PAGE) as usize;
+    let phys = crate::pmm::alloc_contiguous(frames)?;
+    let _ = crate::elf::load_into(image, phys).ok()?;
+    let mut off = 0u64;
+    while off < span {
+        let _ = pg::map_user_low(root, base + off, phys + off);
+        off += pg::PAGE;
+    }
+    // User stack.
+    let stack_bytes = USER_STACK_PAGES * pg::PAGE;
+    let stack_phys = crate::pmm::alloc_contiguous(USER_STACK_PAGES as usize)?;
+    let stack_lo = USER_STACK_TOP - stack_bytes;
+    let mut o = 0u64;
+    while o < stack_bytes {
+        let _ = pg::map_user_low(root, stack_lo + o, stack_phys + o);
+        o += pg::PAGE;
+    }
+    Some((root, entry))
+}
