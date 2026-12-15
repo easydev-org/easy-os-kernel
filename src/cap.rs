@@ -109,12 +109,14 @@ pub struct CapTable {
     pub ep_badge: [u64; 256],
 }
 
-/// Resolve a cap's endpoint identifier to its rendezvous key (small static ids are
-/// used directly; high object ids map to their allocated EPS slot). Mirrors
-/// `sched::resolve_ep`; kept here so the index can be built without the scheduler.
+/// Resolve a cap's endpoint identifier to its rendezvous key. This MUST mirror
+/// `sched::resolve_ep` exactly: an endpoint argument is ALWAYS an Endpoint OBJECT
+/// id (>= OBJ_ID_BASE); a small numeric id is NOT a valid endpoint and yields no
+/// key (None). The old `x < 256 => x` shortcut made `mint_child` record rights under
+/// key `x` while `check_ep_cap` looked them up under `resolve_ep(x)=MAX` -> the cap
+/// looked missing. There is no numeric-endpoint model, so both sides must agree.
 fn ep_key_of(x: u64) -> Option<usize> {
-    let k = if x < 256 { x } else { crate::object::endpoint_slot(x)? as u64 };
-    Some(k as usize)
+    crate::object::endpoint_slot(x).map(|s| s as usize)
 }
 
 impl CapTable {
