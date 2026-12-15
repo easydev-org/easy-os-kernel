@@ -9,9 +9,8 @@ name: build
 # kernel repo; there is no userland/easyrt checkout and no git-dependency fetching.
 
 on:
-  push:
-    branches: [ main ]
-  pull_request:
+  # MANUAL ONLY: no push/PR auto-trigger. Run from the Actions tab, or dispatch
+  # via the Actions API workflow_dispatch endpoint.
   workflow_dispatch:
 
 jobs:
