@@ -89,6 +89,7 @@ jobs:
             grep -q "SCHED_OK" "$LOG" || { echo "::error::riscv multitasking path did not run"; exit 1; }
           fi
           if [ "${{ matrix.arch }}" = "aarch64" ]; then
+            grep -q "MMU_ON" "$LOG" || { echo "::error::aarch64 MMU did not enable"; exit 1; }
             grep -q "SCHED_OK" "$LOG" || { echo "::error::aarch64 multitasking path did not run"; exit 1; }
           fi
           if grep -q "NOT FOUND" "$LOG"; then echo "::error::a device was not found in the DTB"; exit 1; fi

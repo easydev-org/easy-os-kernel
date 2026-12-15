@@ -28,6 +28,9 @@ _start:
     eret
 
 el1_entry:
+    mov x0, #(3 << 20)
+    msr cpacr_el1, x0
+    isb
     ldr x1, =_stack_top
     mov sp, x1
     ldr x1, =_vectors
@@ -157,6 +160,30 @@ unsafe fn puts(s:&str){for&b in s.as_bytes(){if b==b'\n'{putc(b'\r');}putc(b);}}
 unsafe fn hex(mut v:u64){puts("0x");let mut b=[0u8;16];let mut i=0;if v==0{putc(b'0');return;}while v>0{let d=(v&0xf)as u8;b[i]=if d<10{b'0'+d}else{b'a'+d-10};i+=1;v>>=4;}while i>0{i-=1;putc(b[i]);}}
 unsafe fn dsb(){core::arch::asm!("dsb sy","isb");}
 
+#[repr(C, align(4096))] struct Table([u64;512]);
+static mut L1: Table = Table([0;512]);
+const MAIR: u64 = 0x00FF;                 // attr0=device, attr1=normal WB
+const TCR: u64 = 32 | (1<<8) | (1<<10) | (3<<12) | (2u64<<32);
+unsafe fn mmu_init() {
+    // attr block bits: valid|AF|attr<<2|SH for normal.
+    let dev  = 1u64 | (1<<10) | (0<<2);
+    let norm = 1u64 | (1<<10) | (3<<8) | (1<<2);
+    let mut i=0usize; let mut pa=0u64;
+    while i<512 {
+        // VA i*1GiB: index1 = 0x4000_0000 (RAM) normal; else device (GIC/UART).
+        let d = if i==1 { norm } else { dev };
+        L1.0[i] = pa | d; pa += 0x4000_0000; i+=1;
+    }
+    core::arch::asm!(
+        "msr mair_el1, {m}", "msr tcr_el1, {t}",
+        "msr ttbr0_el1, {l}", "dsb sy", "isb",
+        "ic iallu", "tlbi vmalle1", "dsb sy", "isb",
+        "mrs x0, sctlr_el1", "bic x0, x0, #4", "bic x0, x0, #0x1000",
+        "orr x0, x0, #1", "msr sctlr_el1, x0", "isb",
+        m=in(reg) MAIR, t=in(reg) TCR, l=in(reg)(&raw const L1) as u64,
+    );
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct TrapFrame {
@@ -220,6 +247,8 @@ pub extern "C" fn kmain(_x0: usize) -> ! {
         if let Some(b) = dtb_uart_base(0x4800_0000) {
             puts("[easyos/aarch64] uart base="); hex(b); puts("\n");
         }
+        mmu_init();
+        puts("MMU_ON\n");
         // GIC init
         ptr::write_volatile((GICD+0x000) as *mut u32, 0); dsb();
         ptr::write_volatile((GICD+0x080) as *mut u32, 0);
