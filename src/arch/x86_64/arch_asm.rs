@@ -12,6 +12,6 @@
 //! `.note.Xen` PVH note, etc.), so the linker script and `extern` decls keep
 //! working.
 
-core::arch::global_asm!(include_str!("../asm/boot.S"));
-core::arch::global_asm!(include_str!("../asm/interrupts.S"));
-core::arch::global_asm!(include_str!("../asm/trampoline.S"));
+core::arch::global_asm!(include_str!("../../../asm/boot.S"));
+core::arch::global_asm!(include_str!("../../../asm/interrupts.S"));
+core::arch::global_asm!(include_str!("../../../asm/trampoline.S"));

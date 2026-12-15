@@ -5,33 +5,23 @@ extern crate alloc;
 
 use core::panic::PanicInfo;
 
-mod arch_asm;
+mod arch;
+
+// Arch modules re-exported at the crate root so crate::<name> still resolves
+// (they live under arch::<target> now).
+#[cfg(target_arch = "x86_64")]
+pub(crate) use arch::x86_64::{arch_asm, boot, acpi, ioapic, cpu, paging, percpu, smp, gdt, idt, timer, serial, user, vmx, vmm, platform};
 mod cpio_ro;
-mod boot;
-mod acpi;
 mod cap;
 mod clock;
-mod cpu;
 mod sync;
 mod elf;
 mod fdt;
-mod gdt;
 mod heap;
-mod idt;
-mod ioapic;
 mod ipc;
 mod object;
-mod paging;
-mod percpu;
 mod pmm;
-mod platform;
 mod sched;
-mod serial;
-mod timer;
-mod smp;
-mod user;
-mod vmx;
-mod vmm;
 use cap::{CapTable, ObjKind, Rights};
 use ipc::{Endpoint, Message};
 
