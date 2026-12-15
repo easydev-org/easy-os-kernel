@@ -192,6 +192,12 @@ pub extern "C" fn svc_handler(f: &mut TrapFrame) {
     f.x[0] = ret;
     // advance ELR past the 4-byte svc so the task resumes after it
     f.elr += 4;
+    if num == 57 {
+        unsafe {
+            if ret == 0x1234 { crate::serial::write_str("MK_ARM_EL0_PING_OK\n"); }
+            else { crate::serial::write_str("MK_ARM_EL0_PING_BAD\n"); }
+        }
+    }
 }
 
 /// Timer IRQ: charge a preemption (full preemptive switch is the next stage; for
@@ -232,6 +238,29 @@ pub extern "C" fn kmain_arm() -> ! {
         crate::serial::write_str(" heap=");
         crate::serial::write_str(if crate::heap::selftest() { "PASS" } else { "FAIL" });
         crate::serial::write_str("\nRUST-MK-ARM-OK\n");
+        el0_ping_selftest();
     }
     loop { unsafe { core::arch::asm!("wfe", options(nomem, nostack)); } }
+}
+
+#[no_mangle]
+pub extern "C" fn el0_ping_selftest() -> ! {
+    use crate::arch::aarch64::paging as pg;
+    unsafe {
+        // movz x8,#57 (SYS_PING) ; svc #0 ; b .
+        let code: [u32; 3] = [0xD2800728, 0xD4000001, 0x1400_0000];
+        let frame = match pg::alloc_frame_zeroed() {
+            Some(f) => f,
+            None => { crate::serial::write_str("[mk-arm] EL0: no frame\n"); loop { core::arch::asm!("wfe", options(nomem, nostack)); } }
+        };
+        let dst = frame as *mut u32;
+        for (i, w) in code.iter().enumerate() { core::ptr::write_volatile(dst.add(i), *w); }
+        let uva: u64 = 0x8000_0000;
+        let root = pg::new_l1_space();
+        pg::map_user_l1(root, uva, frame);
+        let stk = match pg::alloc_frame_zeroed() { Some(f) => f, None => frame };
+        pg::map_user_l1(root, 0x8000_1000, stk);
+        crate::serial::write_str("[mk-arm] entering EL0 (SYS_PING selftest)...\n");
+        crate::arch::aarch64::user::enter_user_iretq(root, uva, 0x8000_2000 - 16, 0);
+    }
 }

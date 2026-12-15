@@ -34,9 +34,10 @@ const D_ATTR_DEVICE: u64 = 0 << 2; // MAIR index0 = device
 const D_AP_USER: u64 = 1 << 6;
 
 /// Frame allocator: bump a region of RAM (0x4800_0000.. beyond the kernel image).
-static mut FRAME_NEXT: u64 = 0x4A00_0000;
 fn alloc_frame() -> Option<u64> {
-    unsafe { let f = FRAME_NEXT; FRAME_NEXT += 0x1000; Some(f) }
+    // Use the shared physical frame allocator so page tables + user pages come from
+    // managed RAM (a private bump collided with pmm and could land outside RAM).
+    crate::pmm::alloc_frame()
 }
 
 /// Allocate a zeroed physical frame for user pages.
@@ -150,3 +151,71 @@ pub unsafe fn invpcid_single(_pcid: u16) {}
 pub fn free_user_space(pml4: u64) { let _ = pml4; }
 pub fn probe_mapping(_pml4: u64, _vaddr: u64) -> Option<u64> { None }
 pub fn probe_pte(_pml4: u64, _vaddr: u64) -> Option<u64> { None }
+
+/// Map a user (EL0) page at `vaddr` -> `paddr`, splitting the covering L1 block into
+/// a table if needed. Intended for a VA region that is currently an unused 1 GiB
+/// device block (e.g. 0x8000_0000 = L1 index 2), so replacing that block loses no
+/// live mapping. Installs an L1->L2->L3 path and a normal, EL0-RWX leaf.
+pub fn map_user_low(root: u64, vaddr: u64, paddr: u64) -> Option<()> {
+    unsafe {
+        let i0 = ((vaddr >> 39) & 0x1ff) as usize;
+        let i1 = ((vaddr >> 30) & 0x1ff) as usize;
+        let i2 = ((vaddr >> 21) & 0x1ff) as usize;
+        let i3 = ((vaddr >> 12) & 0x1ff) as usize;
+        // L0 -> L1 (should already point to a table from new_kernel_space)
+        let mut e = read_entry(root, i0);
+        let l1 = if e & D_VALID == 0 {
+            let t = alloc_frame()?; zero_table(t);
+            write_entry(root, i0, t | D_VALID | D_TABLE); t
+        } else { e & 0x0000_FFFF_FFFF_F000 };
+        // L1: replace block at i1 with a fresh table (the block was an unused device 1GiB).
+        e = read_entry(l1, i1);
+        let l2 = if e & D_VALID != 0 && (e & D_TABLE) != 0 { e & 0x0000_FFFF_FFFF_F000 }
+                 else { let t = alloc_frame()?; zero_table(t); write_entry(l1, i1, t | D_VALID | D_TABLE); t };
+        // L2 -> L3
+        e = read_entry(l2, i2);
+        let l3 = if e & D_VALID != 0 && (e & D_TABLE) != 0 { e & 0x0000_FFFF_FFFF_F000 }
+                 else { let t = alloc_frame()?; zero_table(t); write_entry(l2, i2, t | D_VALID | D_TABLE); t };
+        // Leaf: normal, AF, inner-shareable, EL0 RW (AP=01), executable (no UXN/PXN).
+        let d = (paddr & !0xfff) | D_VALID | D_AF | D_ATTR_NORMAL | D_SH_INNER | D_TABLE | D_AP_USER;
+        write_entry(l3, i3, d);
+        core::arch::asm!("dsb sy", "isb", options(nomem, nostack));
+        Some(())
+    }
+}
+
+/// For T0SZ=32 the translation walk starts at L1 (3 levels). Build a fresh L1 whose
+/// entries mirror the running identity map (1 GiB blocks): index1 = normal RAM,
+/// others = device. Returns the L1 phys addr to install as TTBR0.
+pub fn new_l1_space() -> u64 {
+    let l1 = match alloc_frame() { Some(f) => f, None => return 0 };
+    zero_table(l1);
+    unsafe {
+        let mut i = 0usize; let mut pa = 0u64;
+        while i < 512 {
+            let d = if i == 1 { D_ATTR_NORMAL | D_SH_INNER } else { D_ATTR_DEVICE };
+            write_entry(l1, i, pa | D_VALID | D_AF | d);
+            pa += 0x4000_0000; i += 1;
+        }
+    }
+    l1
+}
+
+/// L1-top user map (T0SZ=32): split L1[i1] block into an L2->L3 path and install a
+/// normal EL0-RWX leaf at `vaddr`->`paddr`.
+pub fn map_user_l1(root: u64, vaddr: u64, paddr: u64) {
+    unsafe {
+        let i1 = ((vaddr >> 30) & 0x1ff) as usize;
+        let i2 = ((vaddr >> 21) & 0x1ff) as usize;
+        let i3 = ((vaddr >> 12) & 0x1ff) as usize;
+        let e = read_entry(root, i1);
+        let l2 = if e & D_VALID != 0 && (e & D_TABLE) != 0 { e & 0x0000_FFFF_FFFF_F000 }
+                 else { match alloc_frame() { Some(t)=>{zero_table(t); write_entry(root,i1,t|D_VALID|D_TABLE); t}, None=>return } };
+        let e2 = read_entry(l2, i2);
+        let l3 = if e2 & D_VALID != 0 && (e2 & D_TABLE) != 0 { e2 & 0x0000_FFFF_FFFF_F000 }
+                 else { match alloc_frame() { Some(t)=>{zero_table(t); write_entry(l2,i2,t|D_VALID|D_TABLE); t}, None=>return } };
+        let d = (paddr & !0xfff) | D_VALID | D_AF | D_ATTR_NORMAL | D_SH_INNER | D_TABLE | D_AP_USER;
+        write_entry(l3, i3, d);
+        core::arch::asm!("dsb sy","isb", options(nomem, nostack));
+    }
+}
