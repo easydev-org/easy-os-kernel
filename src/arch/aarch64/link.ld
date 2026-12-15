@@ -22,6 +22,9 @@ SECTIONS {
   . += 0x10000;
   _stack_top = .;
 
+  . = ALIGN(4096);
+  __kernel_end = .;
+
   /DISCARD/ : {
     *(.comment)
     *(.eh_frame)

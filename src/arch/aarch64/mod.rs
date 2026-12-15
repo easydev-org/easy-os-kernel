@@ -19,3 +19,5 @@ pub(crate) mod stubs;
 pub use stubs::{gdt, idt, ioapic, acpi, vmx, vmm, arch_asm};
 pub(crate) mod impl_arch;
 pub use impl_arch::AArch64;
+
+pub(crate) mod entry;
