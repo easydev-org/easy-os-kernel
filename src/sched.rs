@@ -487,6 +487,19 @@ switch_context:
     mov x9, sp
     str x9, [x0]          // *old_sp = current sp
     mov sp, x1            // switch to new task's stack
+    // Load the incoming task's address space from SwitchMeta[0] (cr3/TTBR0), if set.
+    // This makes each task run in its own page tables after a switch (EL0 context
+    // switch): without it, a task resumed after another would use the wrong TTBR0.
+    ldr x9, [x4, #0]      // meta.cr3 (0 = skip)
+    cbz x9, 1f
+    msr ttbr0_el1, x9
+    // Flush TLB for the new ASID (simple: full invalidate; correctness over speed).
+    tlbi vmalle1
+    dsb sy
+    isb
+1:
+    // At EL1h, sp IS sp_el1; the mov sp,x1 above already installed the incoming
+    // task's kernel stack. Writing sp_el1 here would trap (EC=0 undefined).
     ldp x19, x20, [sp, #16*0]
     ldp x21, x22, [sp, #16*1]
     ldp x23, x24, [sp, #16*2]
@@ -669,14 +682,27 @@ fn free_kstack(phys: u64) {
 fn init_task_kstack(t: &mut Task, phys: u64, top: u64) {
     t.kstack_phys = phys;
     t.kstack_top = top;
-    let ret_slot = (top - 8) as *mut u64;
-    unsafe {
-        *ret_slot = task_bootstrap as usize as u64;
-        for k in 0..6 {
-            *((top - 16 - k * 8) as *mut u64) = 0;
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ret_slot = (top - 8) as *mut u64;
+        unsafe {
+            *ret_slot = task_bootstrap as usize as u64;
+            for k in 0..6 { *((top - 16 - k * 8) as *mut u64) = 0; }
         }
+        t.kctx = top - 56;
     }
-    t.kctx = top - 56;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // switch_context saves/restores 13 quadwords (sub sp,#104): x19..x28 at
+        // [sp+0..72], x29 at [sp+80], x30 at [sp+88]; then add sp,#104; ret (x30).
+        // So kctx = top-104, and x30 (return into task_bootstrap) lives at kctx+88.
+        let frame = (top - 104) as *mut u64;
+        unsafe {
+            for k in 0..13 { *frame.add(k) = 0; }
+            *frame.add(11) = task_bootstrap as usize as u64; // x29:zero, x30 at idx 11
+        }
+        t.kctx = top - 104;
+    }
 }
 
 // ---- Per-CPU ready queue (SMP stage 2) ----
