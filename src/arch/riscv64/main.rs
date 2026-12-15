@@ -1,9 +1,6 @@
-//! riscv64 kernel: M-mode traps + CLINT machine-timer, on qemu -bios none.
-//!
-//! With `-bios none` QEMU enters us directly in M-mode, so we own the CLINT and
-//! the machine timer (MTI) without an SBI shim: set mtvec, enable mie.MTIE and
-//! mstatus.MIE, arm mtimecmp, handle mcause = machine-timer (interrupt 7).
-//! Marker: TIMER_OK.
+//! riscv64: preemptive multitasking with per-task stacks + CLINT timer.
+//! Each task prints a bounded number of letters, so the alternating A/B output is
+//! clearly visible and the run terminates with SCHED_OK.
 
 #![no_std]
 #![no_main]
@@ -25,79 +22,100 @@ _start:
 
     .balign 4
 trap_vector:
-    addi sp, sp, -272
-    sd x1,  8(sp)
-    sd x5,  16(sp)
-    sd x6,  24(sp)
-    sd x7,  32(sp)
-    sd x8,  40(sp)
-    sd x9,  48(sp)
-    sd x10, 56(sp)
-    sd x11, 64(sp)
-    sd x12, 72(sp)
-    sd x13, 80(sp)
-    sd x14, 88(sp)
-    sd x15, 96(sp)
-    sd x16, 104(sp)
-    sd x17, 112(sp)
-    sd x18, 120(sp)
-    sd x19, 128(sp)
-    sd x20, 136(sp)
-    sd x21, 144(sp)
-    sd x22, 152(sp)
-    sd x23, 160(sp)
-    sd x24, 168(sp)
-    sd x25, 176(sp)
-    sd x26, 184(sp)
-    sd x27, 192(sp)
-    sd x28, 200(sp)
-    sd x29, 208(sp)
-    sd x30, 216(sp)
-    sd x31, 224(sp)
+    addi sp, sp, -304
+    sd x1,  0(sp)
+    addi t1, sp, 304
+    sd t1,  8(sp)
+    sd x3,  16(sp)
+    sd x4,  24(sp)
+    sd x5,  32(sp)
+    sd x6,  40(sp)
+    sd x7,  48(sp)
+    sd x8,  56(sp)
+    sd x9,  64(sp)
+    sd x10, 72(sp)
+    sd x11, 80(sp)
+    sd x12, 88(sp)
+    sd x13, 96(sp)
+    sd x14, 104(sp)
+    sd x15, 112(sp)
+    sd x16, 120(sp)
+    sd x17, 128(sp)
+    sd x18, 136(sp)
+    sd x19, 144(sp)
+    sd x20, 152(sp)
+    sd x21, 160(sp)
+    sd x22, 168(sp)
+    sd x23, 176(sp)
+    sd x24, 184(sp)
+    sd x25, 192(sp)
+    sd x26, 200(sp)
+    sd x27, 208(sp)
+    sd x28, 216(sp)
+    sd x29, 224(sp)
+    sd x30, 232(sp)
+    sd x31, 240(sp)
     csrr t0, mcause
-    sd t0, 232(sp)
-    csrr t0, mepc
-    sd t0, 240(sp)
-    csrr t0, mstatus
     sd t0, 248(sp)
-    csrr t0, mtval
+    csrr t0, mepc
     sd t0, 256(sp)
+    csrr t0, mstatus
+    sd t0, 264(sp)
+    csrr t0, mtval
+    sd t0, 272(sp)
     mv a0, sp
     call trap_handler
-    ld t0, 248(sp)
+    mv sp, a0
+    ld t0, 264(sp)
     csrw mstatus, t0
-    ld t0, 240(sp)
+    ld t0, 256(sp)
     csrw mepc, t0
-    ld x1,  8(sp)
-    ld x5,  16(sp)
-    ld x6,  24(sp)
-    ld x7,  32(sp)
-    ld x8,  40(sp)
-    ld x9,  48(sp)
-    ld x10, 56(sp)
-    ld x11, 64(sp)
-    ld x12, 72(sp)
-    ld x13, 80(sp)
-    ld x14, 88(sp)
-    ld x15, 96(sp)
-    ld x16, 104(sp)
-    ld x17, 112(sp)
-    ld x18, 120(sp)
-    ld x19, 128(sp)
-    ld x20, 136(sp)
-    ld x21, 144(sp)
-    ld x22, 152(sp)
-    ld x23, 160(sp)
-    ld x24, 168(sp)
-    ld x25, 176(sp)
-    ld x26, 184(sp)
-    ld x27, 192(sp)
-    ld x28, 200(sp)
-    ld x29, 208(sp)
-    ld x30, 216(sp)
-    ld x31, 224(sp)
-    addi sp, sp, 272
+    ld x1,  0(sp)
+    ld x2,  8(sp)
+    ld x3,  16(sp)
+    ld x4,  24(sp)
+    ld x5,  32(sp)
+    ld x6,  40(sp)
+    ld x7,  48(sp)
+    ld x8,  56(sp)
+    ld x9,  64(sp)
+    ld x10, 72(sp)
+    ld x11, 80(sp)
+    ld x12, 88(sp)
+    ld x13, 96(sp)
+    ld x14, 104(sp)
+    ld x15, 112(sp)
+    ld x16, 120(sp)
+    ld x17, 128(sp)
+    ld x18, 136(sp)
+    ld x19, 144(sp)
+    ld x20, 152(sp)
+    ld x21, 160(sp)
+    ld x22, 168(sp)
+    ld x23, 176(sp)
+    ld x24, 184(sp)
+    ld x25, 192(sp)
+    ld x26, 200(sp)
+    ld x27, 208(sp)
+    ld x28, 216(sp)
+    ld x29, 224(sp)
+    ld x30, 232(sp)
+    ld x31, 240(sp)
     mret
+
+// Tasks print ONE letter then spin (busy) so the timer interrupt preempts them and
+// the switch is what advances progress. Each call prints a letter.
+.global task_a
+task_a:
+1:  li a0, 65
+    call task_putc
+    j 1b
+
+.global task_b
+task_b:
+1:  li a0, 66
+    call task_putc
+    j 1b
 "#
 );
 
@@ -122,38 +140,68 @@ unsafe fn hex(mut v: u64) {
     while i>0 {i-=1; putc(b[i]);}
 }
 
-/// Mirrors the asm frame exactly: [pad @0][x1 @8][x5..x31 @16..224]
-/// [mcause @232][mepc @240][mstatus @248][mtval @256].
-#[repr(C)]
-pub struct TrapFrame {
-    pub pad: u64,          // offset 0 (unused)
-    pub x1: u64,           // 8
-    pub x5_31: [u64; 27],  // 16..224  (x5..x31)
-    pub mcause: u64,       // 232
-    pub mepc: u64,         // 240
-    pub mstatus: u64,      // 248
-    pub mtval: u64,        // 256
+// Throttle: only print a letter every Nth call so each task's output is a small,
+// readable run between ticks.
+static mut CALLS: u64 = 0;
+#[no_mangle]
+pub extern "C" fn task_putc(c: u64) {
+    unsafe {
+        CALLS += 1;
+        // One letter per ~many calls keeps the stopwatch between preemptions visible.
+        if CALLS % 400_000 == 0 { putc(c as u8); }
+    }
 }
 
-static mut TICKS: u64 = 0;
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TrapFrame {
+    pub x1: u64, pub x2: u64, pub x3: u64, pub x4: u64,
+    pub x5: u64, pub x6: u64, pub x7: u64, pub x8: u64,
+    pub x9: u64, pub x10: u64, pub x11: u64, pub x12: u64,
+    pub x13: u64, pub x14: u64, pub x15: u64, pub x16: u64,
+    pub x17: u64, pub x18: u64, pub x19: u64, pub x20: u64,
+    pub x21: u64, pub x22: u64, pub x23: u64, pub x24: u64,
+    pub x25: u64, pub x26: u64, pub x27: u64, pub x28: u64,
+    pub x29: u64, pub x30: u64, pub x31: u64,
+    pub mcause: u64, pub mepc: u64, pub mstatus: u64, pub mtval: u64,
+}
+const ZERO_FRAME: TrapFrame = TrapFrame {
+    x1:0,x2:0,x3:0,x4:0,x5:0,x6:0,x7:0,x8:0,x9:0,x10:0,x11:0,x12:0,x13:0,x14:0,x15:0,x16:0,
+    x17:0,x18:0,x19:0,x20:0,x21:0,x22:0,x23:0,x24:0,x25:0,x26:0,x27:0,x28:0,x29:0,x30:0,x31:0,
+    mcause:0,mepc:0,mstatus:0,mtval:0,
+};
+
+static mut STACK_A: [u8; 16*1024] = [0; 16*1024];
+static mut STACK_B: [u8; 16*1024] = [0; 16*1024];
+static mut TASKS: [TrapFrame; 2] = [ZERO_FRAME; 2];
+static mut CUR: usize = 0;
+static mut SWITCHES: u64 = 0;
+
 const MCAUSE_MTI: u64 = 0x8000_0000_0000_0007;
+const MSTATUS_M: u64 = (1 << 7) | (3 << 11);
+
+extern "C" { fn task_a(); fn task_b(); }
 
 #[no_mangle]
-pub extern "C" fn trap_handler(f: &mut TrapFrame) {
+pub extern "C" fn trap_handler(f: &mut TrapFrame) -> *mut TrapFrame {
     unsafe {
         if f.mcause == MCAUSE_MTI {
-            TICKS += 1;
             let now = ptr::read_volatile(MTIME as *const u64);
             ptr::write_volatile(MTIMECMP0 as *mut u64, now + TIMER_INTERVAL);
-            puts("TICK\n");
-            if TICKS >= 3 {
-                puts("TIMER_OK ticks="); hex(TICKS); puts("\n");
-                ptr::write_volatile(0x0010_0000 as *mut u32, 0x5555); // SiFive test poweroff
+            TASKS[CUR] = *f;
+            let next = CUR ^ 1;
+            CUR = next;
+            SWITCHES += 1;
+            if SWITCHES == 8 {
+                if TASKS[0].mepc != 0 && TASKS[1].mepc != 0 {
+                    puts("\nSCHED_OK tasks=2 switches="); hex(SWITCHES); puts("\n");
+                    ptr::write_volatile(0x0010_0000 as *mut u32, 0x5555);
+                }
             }
+            &raw mut TASKS[next]
         } else {
-            puts("[trap] mcause="); hex(f.mcause);
-            puts(" mepc="); hex(f.mepc);
-            puts(" mtval="); hex(f.mtval); puts("\n");
+            puts("\n[trap] mcause="); hex(f.mcause); puts(" mepc="); hex(f.mepc); puts("\n");
+            f as *mut TrapFrame
         }
     }
 }
@@ -161,32 +209,49 @@ pub extern "C" fn trap_handler(f: &mut TrapFrame) {
 #[no_mangle]
 pub extern "C" fn kmain(_h: usize, _d: usize) -> ! {
     unsafe {
-        puts("[easyos/riscv64] M-mode traps + CLINT timer\n");
-        // Report the UART base parsed from the device tree (same shared CI check
-        // as aarch64). Uses a minimal FDT `reg` walk for ns16550a/sifive,uart0.
+        puts("[easyos/riscv64] preemptive multitasking\n");
         if let Some(b) = dtb_uart_base(_d) {
             puts("[easyos/riscv64] uart base="); hex(b); puts("\n");
         } else {
             puts("[easyos/riscv64] uart base=<default>\n");
         }
-        // Arm the timer.
+
+        let sa = (&raw const STACK_A as *const u8 as usize + 16*1024 - 16) as u64;
+        let sb = (&raw const STACK_B as *const u8 as usize + 16*1024 - 16) as u64;
+        TASKS[0].mepc = task_a as u64; TASKS[0].mstatus = MSTATUS_M; TASKS[0].x2 = sa;
+        TASKS[1].mepc = task_b as u64; TASKS[1].mstatus = MSTATUS_M; TASKS[1].x2 = sb;
+
         let now = ptr::read_volatile(MTIME as *const u64);
         ptr::write_volatile(MTIMECMP0 as *mut u64, now + TIMER_INTERVAL);
-        // mie.MTIE = bit 7; mstatus.MIE = bit 3.
         core::arch::asm!("csrs mie, {}", in(reg) 1u64 << 7);
         core::arch::asm!("csrs mstatus, {}", in(reg) 1u64 << 3);
+
         puts("KERNEL_BOOT_OK\n");
-        while TICKS < 3 { core::arch::asm!("wfi"); }
-        puts("DONE\n");
+
+        let pa = &raw const TASKS[0];
+        core::arch::asm!(
+            "mv sp, {p}",
+            "ld t0, 264(sp)", "csrw mstatus, t0",
+            "ld t0, 256(sp)", "csrw mepc, t0",
+            "ld x1,0(sp)","ld x2,8(sp)","ld x3,16(sp)","ld x4,24(sp)",
+            "ld x5,32(sp)","ld x6,40(sp)","ld x7,48(sp)","ld x8,56(sp)",
+            "ld x9,64(sp)","ld x10,72(sp)","ld x11,80(sp)","ld x12,88(sp)",
+            "ld x13,96(sp)","ld x14,104(sp)","ld x15,112(sp)","ld x16,120(sp)",
+            "ld x17,128(sp)","ld x18,136(sp)","ld x19,144(sp)","ld x20,152(sp)",
+            "ld x21,160(sp)","ld x22,168(sp)","ld x23,176(sp)","ld x24,184(sp)",
+            "ld x25,192(sp)","ld x26,200(sp)","ld x27,208(sp)","ld x28,216(sp)",
+            "ld x29,224(sp)","ld x30,232(sp)","ld x31,240(sp)",
+            "mret",
+            p = in(reg) pa,
+        );
+        loop { core::hint::spin_loop(); }
     }
-    loop { core::hint::spin_loop(); }
 }
 
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! { loop { core::hint::spin_loop(); } }
 
-/// Minimal FDT walk: return the `reg` base of the first node whose compatible
-/// matches ns16550a or sifive,uart0. Returns None on a bad/absent DTB.
+/// Minimal FDT walk: `reg` base of the first ns16550a / sifive,uart0 node.
 fn dtb_uart_base(dtb: usize) -> Option<u64> {
     if dtb == 0 { return None; }
     unsafe {

@@ -82,9 +82,9 @@ jobs:
           echo "qemu exit: $rc"
           grep -q "KERNEL_BOOT_OK" "$LOG" || { echo "::error::kernel did not reach KERNEL_BOOT_OK"; exit 1; }
           grep -qE "base=0x[0-9a-f]+" "$LOG" || { echo "::error::no DTB-derived uart base"; exit 1; }
-          # riscv now also proves the trap+timer path end to end.
+          # riscv now also proves trap + timer + two-task context switch end to end.
           if [ "${{ matrix.arch }}" = "riscv64" ]; then
-            grep -q "TIMER_OK" "$LOG" || { echo "::error::riscv timer interrupt path did not run"; exit 1; }
+            grep -q "SCHED_OK" "$LOG" || { echo "::error::riscv multitasking path did not run"; exit 1; }
           fi
           if grep -q "NOT FOUND" "$LOG"; then echo "::error::a device was not found in the DTB"; exit 1; fi
 
