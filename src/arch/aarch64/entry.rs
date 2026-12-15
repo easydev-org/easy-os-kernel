@@ -214,6 +214,7 @@ pub extern "C" fn irq_handler_arm(f: &mut TrapFrame) -> *mut TrapFrame {
     if (iar & 0x3ff) != 1023 {
         crate::arch::aarch64::timer::irq_eoi(iar);
     }
+    crate::clock::tick();
     crate::sched::wake_sleepers();
     crate::sched::preempt(true);
     // If preempt() switched away and later back, execution resumes HERE for THIS task
@@ -241,6 +242,7 @@ pub extern "C" fn kmain_arm() -> ! {
         crate::serial::write_str("\n[mk-arm] full microkernel core on aarch64 (vectors installed)\n");
         crate::pmm::init(0);
         crate::pmm::report();
+        crate::clock::init(100);
         crate::object::init_boot_untyped(65536);
         crate::platform::set_dtb(0x4800_0000);
         crate::platform::scan_virtio();
