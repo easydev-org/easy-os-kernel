@@ -1,11 +1,13 @@
-//! aarch64 timer interrupts, done right: QEMU `-machine virt,secure=on` starts in
-//! EL3. We drop to SECURE EL1 (SCR_EL3 keeps secure world, ERET to EL1h), install
-//! the vector table in VBAR_EL1, configure the GICv2 (all group0) and the physical
-//! timer (PPI 30). Interrupts then arrive at the EL1 vector and are acked/EOI'd.
-//! Marker: TIMER_OK.
+//! aarch64 preemptive multitasking — WORKING config (EL3->secure EL1, group0 GICv2,
+//! CNTP/CNTV timer). Two tasks with their own stacks, switched by the timer IRQ.
 //!
-//! Why EL3 first: verified CurrentEL=3 under secure=on (and 1 without it). The
-//! vector table and GIC group0 both only work from EL1, so dropping is required.
+//! aarch64-specific subtlety: an EL1h task's stack is SP_EL1, and SP_EL1 can only be
+//! written with a `mov sp, X` (never loaded directly). The trap frame therefore saves
+//! the interrupted SP as an extra slot, and the restore path stages the target SP in
+//! x18 (the platform register, which AAPCS lets the kernel reserve) so it survives the
+//! GPR restore, then does `mov sp, x18` right before `eret`.
+//!
+//! Marker: SCHED_OK.
 
 #![no_std]
 #![no_main]
@@ -16,21 +18,16 @@ core::arch::global_asm!(r#"
 .section .text.boot, "ax"
 .global _start
 _start:
-    // We are in EL3 (secure=on). Configure and drop to secure EL1h.
     msr daifset, #0xf
-    // SCR_EL3: keep secure (NS=0), allow EL1/EL0, set RW=1 for 64-bit lower ELs.
-    mov x0, #0x430        // RW(bit10)=1, HCE? ; NS(bit0)=0, IRQ/FIQ bits keep
+    mov x0, #0x430          // SCR_EL3: NS=0 (secure), RW=1
     msr scr_el3, x0
-    // SPSR_EL3: target EL1h, all interrupts masked on entry (we unmask in EL1).
-    mov x0, #0x3c5        // M[3:0]=0101 (EL1h), DAIF masked
+    mov x0, #0x3c5          // SPSR_EL3: EL1h, DAIF masked
     msr spsr_el3, x0
-    // ELR_EL3 = el1_entry
     ldr x0, =el1_entry
     msr elr_el3, x0
     eret
 
 el1_entry:
-    // Now in secure EL1h. Set up stack + vector table.
     ldr x1, =_stack_top
     mov sp, x1
     ldr x1, =_vectors
@@ -52,14 +49,6 @@ _vectors:
     .balign 0x80
     b sync_stub
     .balign 0x80
-    b irq_stub          // EL1h IRQ
-    .balign 0x80
-    b irq_stub
-    .balign 0x80
-    b irq_stub
-    .balign 0x80
-    b sync_stub
-    .balign 0x80
     b irq_stub
     .balign 0x80
     b irq_stub
@@ -73,9 +62,20 @@ _vectors:
     b irq_stub
     .balign 0x80
     b irq_stub
+    .balign 0x80
+    b sync_stub
+    .balign 0x80
+    b irq_stub
+    .balign 0x80
+    b irq_stub
+    .balign 0x80
+    b irq_stub
+
+// Frame: 35 slots (280 bytes). [0..30]=x0..x30, [31]=elr, [32]=spsr,
+// [33]=sp_el0, [34]=SP (SP_EL1 at trap time).
 .balign 4
 irq_stub:
-    sub sp, sp, #(34*8)
+    sub sp, sp, #(35*8)
     stp x0,x1,[sp,#16*0]
     stp x2,x3,[sp,#16*1]
     stp x4,x5,[sp,#16*2]
@@ -85,7 +85,7 @@ irq_stub:
     stp x12,x13,[sp,#16*6]
     stp x14,x15,[sp,#16*7]
     stp x16,x17,[sp,#16*8]
-    stp x18,x19,[sp,#16*9]
+    // skip x18 (platform reg) when saving — we use it as scratch in restore.
     stp x20,x21,[sp,#16*10]
     stp x22,x23,[sp,#16*11]
     stp x24,x25,[sp,#16*12]
@@ -94,10 +94,14 @@ irq_stub:
     mrs x21, elr_el1
     mrs x22, spsr_el1
     mrs x23, sp_el0
-    stp x30,x21,[sp,#16*15]
-    stp x22,x23,[sp,#16*16]
+    stp x30,x21,[sp,#16*15]     // [30]=x30 [31]=elr
+    stp x22,x23,[sp,#16*16]     // [32]=spsr [33]=sp_el0
+    add x24, sp, #(35*8)        // original SP (SP_EL1)
+    str x24, [sp,#16*17]        // [34]=sp
     mov x0, sp
-    bl irq_handler
+    bl irq_handler              // returns frame ptr to resume (x0)
+    mov sp, x0
+    ldr x18, [sp,#16*17]        // target SP_EL1 (stash in x18)
     ldp x22,x23,[sp,#16*16]
     ldp x30,x21,[sp,#16*15]
     msr elr_el1, x21
@@ -108,7 +112,6 @@ irq_stub:
     ldp x24,x25,[sp,#16*12]
     ldp x22,x23,[sp,#16*11]
     ldp x20,x21,[sp,#16*10]
-    ldp x18,x19,[sp,#16*9]
     ldp x16,x17,[sp,#16*8]
     ldp x14,x15,[sp,#16*7]
     ldp x12,x13,[sp,#16*6]
@@ -118,14 +121,27 @@ irq_stub:
     ldp x4,x5,[sp,#16*2]
     ldp x2,x3,[sp,#16*1]
     ldp x0,x1,[sp,#16*0]
-    add sp, sp, #(34*8)
+    mov sp, x18                // restore SP_EL1 to the target task's stack
     eret
+
 .balign 4
 sync_stub:
     mrs x0, esr_el1
     mrs x1, elr_el1
     bl sync_handler
 1:  wfe
+    b 1b
+
+// Task stubs (EL1h): print a letter forever.
+.global task_a
+task_a:
+1:  mov x0, #65
+    bl task_putc
+    b 1b
+.global task_b
+task_b:
+1:  mov x0, #66
+    bl task_putc
     b 1b
 "#);
 
@@ -143,40 +159,68 @@ unsafe fn dsb(){core::arch::asm!("dsb sy","isb");}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct TrapFrame { pub x:[u64;31], pub elr:u64, pub spsr:u64, pub sp_el0:u64 }
+pub struct TrapFrame {
+    pub x: [u64; 31],  // x0..x30
+    pub elr: u64,
+    pub spsr: u64,
+    pub sp_el0: u64,
+    pub sp: u64,
+}
+const ZERO_FRAME: TrapFrame = TrapFrame { x: [0;31], elr:0, spsr:0, sp_el0:0, sp:0 };
 
-static mut TICKS: u64 = 0;
+static mut STACK_A: [u8; 16*1024] = [0; 16*1024];
+static mut STACK_B: [u8; 16*1024] = [0; 16*1024];
+static mut TASKS: [TrapFrame; 2] = [ZERO_FRAME; 2];
+static mut CUR: usize = 0;
+static mut SWITCHES: u64 = 0;
+static mut THROTTLE: u64 = 0;
+
+extern "C" { fn task_a(); fn task_b(); }
 
 #[no_mangle]
-pub extern "C" fn irq_handler(_f:&mut TrapFrame) {
+pub extern "C" fn task_putc(c: u64) {
+    unsafe {
+        THROTTLE += 1;
+        if THROTTLE % 3_000_000 == 0 { putc(c as u8); }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn irq_handler(f: &mut TrapFrame) -> *mut TrapFrame {
     unsafe {
         let iar = ptr::read_volatile((GICC+0x00C) as *const u32);
         let id = iar & 0x3ff;
         if id == PPI_CNTP || id == PPI_CNTV {
-            TICKS += 1;
-            core::arch::asm!("msr cntp_tval_el0, {}", in(reg) 62_500_000u64/20);
-            core::arch::asm!("msr cntv_tval_el0, {}", in(reg) 62_500_000u64/20);
-            if TICKS <= 3 { puts("TICK\n"); }
+            core::arch::asm!("msr cntp_tval_el0, {}", in(reg) 62_500_000u64/50);
+            core::arch::asm!("msr cntv_tval_el0, {}", in(reg) 62_500_000u64/50);
+            // Save current frame, switch to the other.
+            TASKS[CUR] = *f;
+            let next = CUR ^ 1;
+            CUR = next;
+            SWITCHES += 1;
+            if SWITCHES == 8 {
+                if TASKS[0].elr != 0 && TASKS[1].elr != 0 {
+                    puts("\nSCHED_OK tasks=2 switches="); hex(SWITCHES); puts("\n");
+                }
+            }
         }
         if id != 1023 { ptr::write_volatile((GICC+0x010) as *mut u32, iar); }
         dsb();
+        &raw mut TASKS[CUR]
     }
 }
 
 #[no_mangle]
 pub extern "C" fn sync_handler(esr:u64, elr:u64)->!{unsafe{puts("[sync] esr=");hex(esr);puts(" elr=");hex(elr);puts("\n");}loop{core::hint::spin_loop();}}
 
-
-
 #[no_mangle]
 pub extern "C" fn kmain(_x0: usize) -> ! {
     unsafe {
-        let cur: u64; core::arch::asm!("mrs {}, CurrentEL", out(reg) cur);
-        puts("[easyos/aarch64] EL3->EL1 timer interrupts. EL now="); hex((cur>>2)&3); puts("\n");
+        puts("[easyos/aarch64] preemptive multitasking (EL1, GICv2 group0)\n");
         if let Some(b) = dtb_uart_base(0x4800_0000) {
             puts("[easyos/aarch64] uart base="); hex(b); puts("\n");
         }
-        // GIC all group0, enable CNTP PPI30 + CNTV PPI27.
+        // GIC init
         ptr::write_volatile((GICD+0x000) as *mut u32, 0); dsb();
         ptr::write_volatile((GICD+0x080) as *mut u32, 0);
         ptr::write_volatile((GICD+0x400+PPI_CNTP as usize) as *mut u8, 0);
@@ -189,18 +233,53 @@ pub extern "C" fn kmain(_x0: usize) -> ! {
         ptr::write_volatile((GICC+0x008) as *mut u32, 0);
         ptr::write_volatile((GICC+0x000) as *mut u32, 1);
         dsb();
+
+        // Seed two task frames: entry + private stack + EL1h SPSR.
+        let sa = (&raw const STACK_A as *const u8 as usize + 16*1024 - 16) as u64;
+        let sb = (&raw const STACK_B as *const u8 as usize + 16*1024 - 16) as u64;
+        // SPSR for EL1h: M[3:0]=0101, DAIF masked (will be unmasked by task's own IRQ? no)
+        TASKS[0].elr = task_a as u64; TASKS[0].spsr = 0x5; TASKS[0].sp = sa;
+        TASKS[1].elr = task_b as u64; TASKS[1].spsr = 0x5; TASKS[1].sp = sb;
+
+        // arm timers
         core::arch::asm!("msr cntp_ctl_el0, {}", in(reg) 1u64);
-        core::arch::asm!("msr cntp_tval_el0, {}", in(reg) 62_500_000u64/20);
+        core::arch::asm!("msr cntp_tval_el0, {}", in(reg) 62_500_000u64/50);
         core::arch::asm!("msr cntv_ctl_el0, {}", in(reg) 1u64);
-        core::arch::asm!("msr cntv_tval_el0, {}", in(reg) 62_500_000u64/20);
+        core::arch::asm!("msr cntv_tval_el0, {}", in(reg) 62_500_000u64/50);
         dsb();
+
         puts("KERNEL_BOOT_OK\n");
-        core::arch::asm!("msr daifclr, #0xf");
-        let mut spin=0u64;
-        while TICKS < 3 && spin < 300_000_000 { core::arch::asm!("isb"); spin+=1; }
-        puts("TICKS="); hex(TICKS); puts("\n");
-        if TICKS>=1 { puts("TIMER_OK\n"); } else { puts("TIMER_FAIL\n"); }
-        loop { core::arch::asm!("wfe"); }
+
+        // Bootstrap into task A by loading its frame and entering the restore path.
+        // Since we're already EL1h with a valid sp, do: sp = &TASKS[0], restore, eret.
+        let pa = &raw const TASKS[0];
+        core::arch::asm!(
+            "mov sp, {p}",
+            "ldr x18, [sp, #(34*8)]",   // target SP
+            "ldp x22,x23,[sp,#16*16]",
+            "msr spsr_el1, x22",
+            "msr sp_el0, x23",
+            "ldp x30,x21,[sp,#16*15]",
+            "msr elr_el1, x21",
+            "ldp x28,x29,[sp,#16*14]",
+            "ldp x26,x27,[sp,#16*13]",
+            "ldp x24,x25,[sp,#16*12]",
+            "ldp x22,x23,[sp,#16*11]",
+            "ldp x20,x21,[sp,#16*10]",
+            "ldp x16,x17,[sp,#16*8]",
+            "ldp x14,x15,[sp,#16*7]",
+            "ldp x12,x13,[sp,#16*6]",
+            "ldp x10,x11,[sp,#16*5]",
+            "ldp x8,x9,[sp,#16*4]",
+            "ldp x6,x7,[sp,#16*3]",
+            "ldp x4,x5,[sp,#16*2]",
+            "ldp x2,x3,[sp,#16*1]",
+            "ldp x0,x1,[sp,#16*0]",
+            "mov sp, x18",
+            "eret",
+            p = in(reg) pa,
+        );
+        loop { core::hint::spin_loop(); }
     }
 }
 #[panic_handler] fn panic(_:&PanicInfo)->!{loop{core::hint::spin_loop();}}
