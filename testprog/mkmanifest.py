@@ -10,7 +10,8 @@ use `preset=NAME` (gpu/input/compositor/client/netclient/fetch/vmm/net) which th
 tool expands into the exact interface list that `manifest::preset::NAME` holds —
 the manifest on the wire still carries the explicit list, never a role number.
 You can also give an explicit list: `ifaces=14,6:4,17,18` where `6:4` means
-iface type 6 with arg 4.
+iface type 6 with arg 4 (comma-separated; the parser is key-aware so the commas
+inside `ifaces=` are not mistaken for field separators).
 
 Usage: mkmanifest.py OUT name=blk,path=/bin/blk,persist=1,preset=net ...
 """
@@ -19,12 +20,14 @@ MAGIC = 0x4541_5359_4d46_5354
 VERSION = 3
 PATH_MARKER = (1 << 64) - 1
 
-# Mirror of manifest::iface constants.
+# Mirror of manifest::iface constants (single source of truth:
+# userland/manifest/src/lib.rs `mod iface`). Keep this EXACTLY in sync —
+# end to end verified by `--selfcheck`.
 I = dict(NONE=0, GPU_DEVICE=1, FRAMEBUFFER_RW=2, DISPLAY_NOTIF_RECV=3, DISPLAY_NOTIF_SEND=4,
          INPUT_DEVICE=5, SCRATCH_PAGE_RW=6, INPUT_CFG_PAGE=7, INPUT_RING_RW=8, IRQ_NOTIF_RECV=9,
          INPUT_NOTIF_SEND=10, INPUT_NOTIF_RECV=11, CLIENT_EP_SEND=12, CLIENT_EP_RECV=13,
          NET_DEVICE=14, TCP_REQ_SEND=15, TCP_REP_RECV=16, TCP_REQ_RECV=17, TCP_REP_SEND=18,
-         FS_CTL_PAGE_RW=19, FS_REQ_SEND=20, FS_REP_RECV=21, GUEST_RAM_REGION=22, DISK_REGION=23)
+         FS_CTL_PAGE_RW=19, FS_OPEN_SEND=20, GUEST_RAM_REGION=22, DISK_REGION=23)
 
 def i(ty): return (ty, 0)
 def ic(ty, arg): return (ty, arg)
@@ -38,12 +41,47 @@ PRESET = {
                    i(I["DISPLAY_NOTIF_SEND"]), i(I["CLIENT_EP_RECV"])],
     "client": [i(I["CLIENT_EP_SEND"])],
     "netclient": [i(I["TCP_REQ_SEND"]), i(I["TCP_REP_RECV"])],
-    "fetch": [i(I["TCP_REQ_SEND"]), i(I["TCP_REP_RECV"]), i(I["FS_CTL_PAGE_RW"]), i(I["FS_REQ_SEND"]), i(I["FS_REP_RECV"])],
-    "vmm": [i(I["GUEST_RAM_REGION"]), i(I["DISK_REGION"]), i(I["FS_CTL_PAGE_RW"]), i(I["FS_REQ_SEND"]), i(I["FS_REP_RECV"])],
+    "fetch": [i(I["TCP_REQ_SEND"]), i(I["TCP_REP_RECV"]), i(I["FS_CTL_PAGE_RW"]), i(I["FS_OPEN_SEND"])],
+    "vmm": [i(I["GUEST_RAM_REGION"]), i(I["DISK_REGION"]), i(I["FS_CTL_PAGE_RW"]), i(I["FS_OPEN_SEND"])],
     "net": [i(I["NET_DEVICE"]), ic(I["SCRATCH_PAGE_RW"], 4), i(I["TCP_REQ_RECV"]), i(I["TCP_REP_SEND"])],
 }
 
 def align8(n): return (n + 7) & ~7
+
+# Recognized spec keys. `ifaces=` is the only key whose VALUE contains commas, so
+# a key-aware scan is required (a naive `split(",")` shatters `ifaces=22,23`).
+_KEYS = ("name", "path", "need", "persist", "ifaces", "preset")
+
+def parse_spec(spec):
+    """Split a `k=v,k=v,...` spec into a dict, keeping commas inside `ifaces=`'s
+    value (bug 2: the old parser split on ',' globally and crashed on multi-iface
+    lists). Strategy: find each `KEY=` occurrence at a field boundary, and take the
+    value up to the next recognized `KEY=` (or end)."""
+    d = {}
+    # Positions of "<key>=" at a boundary (start or after a comma).
+    hits = []
+    for k in _KEYS:
+        needle = k + "="
+        idx = 0
+        while True:
+            p = spec.find(needle, idx)
+            if p < 0: break
+            if p == 0 or spec[p - 1] == ",":
+                hits.append((p, k))
+                idx = p + len(needle)
+            else:
+                idx = p + len(needle)
+    if not hits:
+        # Bare "k=v" without a known key: fall back to single split (preserve old
+        # behaviour for anything unexpected).
+        k, v = spec.split("=", 1)
+        return {k: v}
+    hits.sort()
+    for j, (p, k) in enumerate(hits):
+        vstart = p + len(k) + 1
+        vend = hits[j + 1][0] - 1 if j + 1 < len(hits) else len(spec)  # -1 drops the ','
+        d[k] = spec[vstart:vend]
+    return d
 
 def parse_ifaces(sv):
     if "preset" in sv:
@@ -64,11 +102,7 @@ def main(argv):
     out = argv[1]
     svcs = []
     for spec in argv[2:]:
-        d = {}
-        for kv in spec.split(","):
-            k, v = kv.split("=", 1)
-            d[k] = v
-        svcs.append(d)
+        svcs.append(parse_spec(spec))
     blob = bytearray()
     blob += struct.pack("<Q", MAGIC)
     blob += struct.pack("<Q", VERSION)
@@ -94,5 +128,73 @@ def main(argv):
     for sv in svcs:
         print(f"  name={sv.get('name',sv.get('path'))} path={sv.get('path',sv.get('name'))} ifaces={parse_ifaces(sv)}")
 
+
+def selfcheck(lib_rs_path):
+    """Verify this tool's I-table and PRESET bundles match the SINGLE SOURCE OF
+    TRUTH (userland/manifest/src/lib.rs). This is the guard that would have caught
+    bug 1 (a stale mirror that silently diverged when the fs iface became
+    FS_OPEN_SEND=20 and type 21 was removed). Exit non-zero on any mismatch."""
+    import re
+    src = open(lib_rs_path).read()
+    errs = []
+
+    # 1) interface constants: `pub const NAME: u16 = <num>;` inside `mod iface`.
+    body = src[src.find("pub mod iface"):]
+    body = body[:body.find("pub mod preset")]
+    rust_if = {}
+    for m in re.finditer(r"pub const ([A-Z0-9_]+): u16 = (\d+);", body):
+        rust_if[m.group(1)] = int(m.group(2))
+    for name, val in rust_if.items():
+        if I.get(name) != val:
+            errs.append(f"iface {name}: tool={I.get(name)} rust={val}")
+    for name in I:
+        if name not in rust_if and I[name] != 0:
+            errs.append(f"iface {name}: present in tool but NOT in rust")
+
+    # 2) presets: parse each `pub const NAME: &[Iface] = &[ ... ];` list of
+    #    i(I::X) / ic(I::X, n) and compare to the tool's expanded PRESET.
+    pbody = src[src.find("pub mod preset"):]
+    pbody = pbody[:pbody.find("pub const fn is_endpoint_iface")]
+    rust_preset = {}
+    for m in re.finditer(r"pub const ([A-Z_]+): &\[Iface\] = &\[(.*?)\];", pbody, re.S):
+        pname, items = m.group(1), m.group(2)
+        lst = []
+        for im in re.finditer(r"i(?:c)?\(I::([A-Z0-9_]+)(?:\s*,\s*(\d+))?\)", items):
+            lst.append((rust_if[im.group(1)], int(im.group(2)) if im.group(2) else 0))
+        rust_preset[pname.lower()] = lst
+    for pname, rust_list in rust_preset.items():
+        tool_list = PRESET.get(pname)
+        if tool_list != rust_list:
+            errs.append(f"preset {pname}: tool={tool_list} rust={rust_list}")
+
+    if errs:
+        print("SELFCHECK FAIL:")
+        for e in errs: print("  " + e)
+        return 1
+
+    # 3) round-trip: a multi-iface spec must now parse (bug 2 regression guard) and
+    #    emit the expected explicit list.
+    d = parse_spec("name=v,path=/bin/v,ifaces=22,23,19,20")
+    got = parse_ifaces(d)
+    if got != [(22, 0), (23, 0), (19, 0), (20, 0)]:
+        print(f"SELFCHECK FAIL: multi-iface parse -> {got}")
+        return 1
+    d2 = parse_spec("name=vmm,path=/bin/vmm,preset=vmm")
+    if parse_ifaces(d2) != PRESET["vmm"]:
+        print("SELFCHECK FAIL: preset=vmm expansion")
+        return 1
+
+    print(f"SELFCHECK OK: {len(rust_if)} ifaces, {len(rust_preset)} presets match; "
+          f"multi-iface + preset parse OK")
+    return 0
+
+
 if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--selfcheck":
+        # Resolve the source of truth relative to this file (testprog/.. = kernel
+        # repo root; the manifest crate lives in the sibling userland checkout).
+        import os
+        cand = sys.argv[2] if len(sys.argv) >= 3 else os.path.join(
+            os.path.dirname(__file__), "..", "..", "easy-os-userland", "manifest", "src", "lib.rs")
+        sys.exit(selfcheck(cand))
     main(sys.argv)
