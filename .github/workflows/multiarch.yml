@@ -1,18 +1,16 @@
 name: multiarch
 
-# Boot the aarch64 and riscv64 mini-kernels under QEMU (user-mode TCG, no KVM) and
-# assert they reach KERNEL_BOOT_OK with a device-tree-derived UART base.
+# Boot the aarch64 and riscv64 bring-up kernels under QEMU (user-mode TCG, no KVM)
+# and assert they reach KERNEL_BOOT_OK with a device-tree-derived UART base.
 #
 # These are the architecture bring-up kernels (arch/aarch64, arch/riscv64), built
-# standalone by scripts/build-arch.sh. They prove, on every run, that:
-#   * the bare-metal rustc targets compile+link,
-#   * the kernel arrives in the arch's privileged mode,
-#   * it parses the REAL device tree QEMU supplies (not a hard-coded constant) to
-#     locate the UART,
-#   * it powers the machine off cleanly (QEMU exits 0 — no timeout).
+# standalone by scripts/build-arch.sh. They prove, on every run, that the
+# bare-metal targets compile+link, the kernel enters the arch's privileged mode,
+# it parses the REAL device tree QEMU supplies (not a hard-coded constant) to find
+# the UART, and it powers the machine off cleanly (QEMU exits 0 — no timeout).
 #
-# The x86_64 product kernel (the real microkernel + services) is built/verified by
-# the existing kernel/server workflows; this job is the arm/riscv substrate gate.
+# The x86_64 product kernel (the real microkernel + services) is verified by the
+# existing kernel/server workflows; this job is the arm/riscv substrate gate.
 
 on:
   workflow_dispatch:
@@ -31,13 +29,13 @@ jobs:
             pkg: qemu-system-arm
             target: aarch64-unknown-none
             cpu: cortex-a57
-            dtb: virt_x86unused  # not used; each job dumps its own
+            bios: ""
           - arch: riscv64
             qemu: qemu-system-riscv64
             pkg: qemu-system-misc
             target: riscv64gc-unknown-none-elf
             cpu: rv64
-            dtb: virt_x86unused
+            bios: "-bios none"
     steps:
       - uses: actions/checkout@v4
 
@@ -59,38 +57,30 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           bash scripts/build-arch.sh ${{ matrix.arch }} build/kernel-${{ matrix.arch }}.elf
 
-      - name: Dump the machine DTB and boot
+      - name: Dump the machine DTB (trim to totalsize)
         run: |
           set -euo pipefail
-          # Generate the exact DTB QEMU uses for this machine, then pin it at 0x48000000
-          # (QEMU -kernel <ELF> does not pass a DTB in the arg register).
           ${{ matrix.qemu }} -machine virt,dumpdtb=/tmp/virt.dtb -m 256M -nographic || true
           test -s /tmp/virt.dtb
-          python3 - <<'PY'
-          import struct
-          d = open("/tmp/virt.dtb","rb").read()
-          magic, totalsize = struct.unpack(">II", d[:8])
-          assert magic == 0xd00dfeed, hex(magic)
-          open("/tmp/virt_trim.dtb","wb").write(d[:totalsize])
-          print("DTB magic ok, trimmed to", totalsize, "bytes")
-          PY
+          python3 trim_dtb.py /tmp/virt.dtb /tmp/virt_trim.dtb
+
+      - name: Boot ${{ matrix.arch }} kernel
+        run: |
+          set -euo pipefail
           LOG=/tmp/boot-${{ matrix.arch }}.log
-          # riscv needs -bios none to skip OpenSBI and enter our entry directly.
-          BIOS=""
-          if [ "${{ matrix.arch }}" = "riscv64" ]; then BIOS="-bios none"; fi
           set +e
           timeout 20 ${{ matrix.qemu }} -machine virt -cpu ${{ matrix.cpu }} -m 256M \
-            -nographic -no-reboot $BIOS \
+            -nographic -no-reboot ${{ matrix.bios }} \
             -device loader,file=/tmp/virt_trim.dtb,addr=0x48000000,force-raw=on \
             -kernel build/kernel-${{ matrix.arch }}.elf > "$LOG" 2>&1
           rc=$?
           set -e
-          echo "---- serial log ----"; cat "$LOG"
+          echo "---- serial log ----"
+          cat "$LOG"
           echo "qemu exit: $rc"
           grep -q "KERNEL_BOOT_OK" "$LOG" || { echo "::error::kernel did not reach KERNEL_BOOT_OK"; exit 1; }
-          # The UART base must have been parsed from the DTB (nonzero hex after "base=").
           grep -qE "base=0x[0-9a-f]+" "$LOG" || { echo "::error::no DTB-derived uart base"; exit 1; }
-          grep -q "NOT FOUND" "$LOG" && { echo "::error::device not found in DTB"; exit 1; } || true
+          if grep -q "NOT FOUND" "$LOG"; then echo "::error::a device was not found in the DTB"; exit 1; fi
 
       - name: Upload boot log
         if: always()
