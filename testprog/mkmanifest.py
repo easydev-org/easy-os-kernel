@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build an easyos declarative manifest buffer v3 (matches manifest/src/lib.rs).
+"""Build an easyos declarative manifest buffer (interface v0.1) (matches manifest/src/lib.rs).
 
 Wire format (LE u64 words): [magic][version=3][n_services] then per service:
   [name_len][name pad8][path_len][path pad8][need u32][flags u64]
@@ -17,7 +17,7 @@ Usage: mkmanifest.py OUT name=blk,path=/bin/blk,persist=1,preset=net ...
 """
 import sys, struct
 MAGIC = 0x4541_5359_4d46_5354
-VERSION = 5
+VERSION = 1
 PATH_MARKER = (1 << 64) - 1
 
 # Mirror of manifest::iface constants (single source of truth:
@@ -29,7 +29,7 @@ I = dict(NONE=0, GPU_DEVICE=1, FRAMEBUFFER_RW=2, DISPLAY_NOTIF_RECV=3, DISPLAY_N
          NET_DEVICE=14, TCP_REQ_SEND=15, TCP_REP_RECV=16, TCP_REQ_RECV=17, TCP_REP_SEND=18,
          FS_CTL_PAGE_RW=19, FS_OPEN_SEND=20, GUEST_RAM_REGION=22, DISK_REGION=23)
 
-# tag -> stable WIRE NAME (manifest::IFACE_NAMES). v4 puts the NAME on the wire, not
+# tag -> stable WIRE NAME (manifest::IFACE_NAMES). puts the NAME on the wire, not
 # the integer, so a manifest is readable and a third party never needs our tags.
 NAME = {
     1:"gpu-device", 2:"framebuffer-rw", 3:"display-notif-recv", 4:"display-notif-send",
@@ -97,7 +97,7 @@ def parse_spec(spec):
 
 def parse_ifaces(sv):
     """Return a list of (tag, arg). `preset=` expands a bundle; `ifaces=` accepts
-    stable NAMES (`fs-open-send,disk-region`) — the v4 contract — and ALSO numeric
+    stable NAMES (`fs-open-send,disk-region`) — the named contract — and ALSO numeric
     tags (`20,23`) for convenience, mapped to names for emission. Each token may
     carry `:arg` (`scratch-page-rw:4`)."""
     if "preset" in sv:
@@ -151,7 +151,7 @@ def main(argv):
             blob += struct.pack("<Q", len(nb))
             blob += nb + b"\0" * (align8(len(nb)) - len(nb))
             blob += struct.pack("<Q", a & 0xffffffff)
-        # v5: provides / wants name lists (B-class named service sessions).
+        # provides / wants name lists (B-class named service sessions).
         for key in ("provides", "wants"):
             names = [x.strip().encode() for x in sv.get(key, "").split(",") if x.strip()]
             blob += struct.pack("<Q", len(names))

@@ -287,7 +287,7 @@ pub fn notify_bits(id: u64, bits: u64) -> Option<usize> {
     }
 }
 
-/// Back-compat: signal bit 0.
+/// Signal bit 0 (the default notification bit).
 pub fn notify(id: u64) -> Option<usize> {
     notify_bits(id, 1)
 }
@@ -848,7 +848,7 @@ pub fn create_region(pages: usize) -> Option<u64> {
         return None;
     }
     // Prefer carving from the boot untyped pool (root-task style). If it is
-    // exhausted, fall back to a direct contiguous allocation (legacy path).
+    // exhausted, fall back to a direct contiguous allocation.
     let (base, from_untyped) = match carve_boot_untyped(pages) {
         Some(b) => (b, true),
         None => (pmm::alloc_contiguous(pages)?, false),

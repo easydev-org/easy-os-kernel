@@ -689,7 +689,7 @@ fn syscall(f: &mut TrapFrame) {
         }
         SYS_NOTIFY => {
             let slot = f.rdi as usize;
-            // rsi = bits to OR into the notification (0 => bit 0, back-compat).
+            // rsi = bits to OR into the notification (0 => bit 0).
             let bits = if f.rsi == 0 { 1 } else { f.rsi };
             match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
@@ -737,15 +737,15 @@ fn syscall(f: &mut TrapFrame) {
             }
         }
         SYS_REGION_CREATE => {
-            // rdi = pages, rsi = untyped cap slot (u64::MAX = legacy: kernel-chosen).
-            // rdx = byte offset into the untyped (0 for legacy).
+            // rdi = pages, rsi = untyped cap slot (u64::MAX = kernel-chosen allocation).
+            // rdx = byte offset into the untyped (0 for kernel-chosen).
             // Preferred form carves the region from caller-owned untyped memory
-            // (seL4-style); the legacy no-untyped form is kept for the boot tests.
+            // (seL4-style); the kernel-chosen form is used by scatter regions (guest RAM).
             let pages = f.rdi as usize;
             let uslot = f.rsi;
             let off = f.rdx;
             let carved = if uslot == u64::MAX {
-                // legacy kernel-chosen allocation; if a contiguous run isn't
+                // kernel-chosen allocation; if a contiguous run isn't
                 // available, fall back to a non-contiguous (scatter) region so a
                 // large guest RAM does not require one physically contiguous run.
                 crate::object::create_region(pages)
