@@ -670,7 +670,7 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
                 u64::MAX
             } else {
                 let img = unsafe { core::slice::from_raw_parts(ptr, len) };
-                match sched::spawn_suspended(img) {
+                match sched::spawn_child_suspended(tid, img) {
                     Some(c) => c as u64,
                     None => u64::MAX,
                 }

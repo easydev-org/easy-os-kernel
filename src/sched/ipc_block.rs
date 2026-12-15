@@ -601,6 +601,19 @@ pub fn spawn_child(parent: usize, image: &[u8]) -> Option<usize> {
     Some(tid)
 }
 
+/// Like `spawn_child` but the child is left SUSPENDED (STOPPED), and — crucially —
+/// linked to its spawner so a later `wait()`/`exit_with` pairs correctly. The
+/// plain `spawn_suspended` path does NOT set `parent`, so a suspended-spawned task
+/// could never be waited on; init and the name registry rely on this.
+pub fn spawn_child_suspended(parent: usize, image: &[u8]) -> Option<usize> {
+    let tid = spawn_suspended(image)?;
+    {
+        let _l = crate::sync::SCHED.lock();
+        task_mut(tid).parent = parent as i16;
+    }
+    Some(tid)
+}
+
 /// Exit the current task with `code`, wake a waiting parent, reschedule.
 pub fn exit_with(code: i64) -> ! {
     let c = cur_tid();
