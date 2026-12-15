@@ -8,17 +8,6 @@ export PATH=/root/.cargo/bin:$PATH
 OUT=build
 mkdir -p "$OUT"
 
-# User-space runtime lives in a SEPARATE repository (easy-os-userland), not vendored
-# here. Point USERLAND at it (default: sibling checkout ../easy-os-userland; override
-# with the USERLAND env var, e.g. in CI where it is cloned alongside this repo).
-USERLAND="${USERLAND:-$PWD/../easy-os-userland}"
-if [ ! -f "$USERLAND/build.sh" ]; then
-  echo "[build] ERROR: userland repo not found at $USERLAND" >&2
-  echo "[build]        clone easy-os-userland next to this repo, or set USERLAND=/path/to/easy-os-userland" >&2
-  exit 1
-fi
-UL="$USERLAND/build"
-
 echo "[build] wrapping bzImage"
 ld -r -b binary -o "$OUT/bzImage_bin.o" testprog/bzImage.bin
 ld -r -b binary -o "$OUT/vmlinux_bin.o" testprog/vmlinux.bin
@@ -31,19 +20,7 @@ ld -r -b binary -o "$OUT/rootfs_img.o" testprog/rootfs.img
 
 echo "[build] building embedded test server ELF"
 ./testprog/build.sh >/dev/null
-( cd "$USERLAND" && ./build.sh >/dev/null )
 cp testprog/build/hello_elf.o "$OUT/hello_elf.o"
-cp "$UL/virtio_input_rs_elf.o" "$OUT/virtio_input_rs_elf.o" 2>/dev/null || true
-cp "$UL/virtio_blk_rs_elf.o" "$OUT/virtio_blk_rs_elf.o"
-cp "$UL/virtio_gpu_rs_elf.o" "$OUT/virtio_gpu_rs_elf.o" 2>/dev/null || true
-cp "$UL/wayland_compositor_rs_elf.o" "$OUT/wayland_compositor_rs_elf.o" 2>/dev/null || true
-cp "$UL/wayland_client_rs_elf.o" "$OUT/wayland_client_rs_elf.o" 2>/dev/null || true
-cp "$UL/sqfs_rs_elf.o" "$OUT/sqfs_rs_elf.o"
-cp "$UL/vmm_rs_elf.o" "$OUT/vmm_rs_elf.o" 2>/dev/null || true
-cp "$UL/hello_rs_elf.o" "$OUT/hello_rs_elf.o" 2>/dev/null || true
-cp "$UL/calcserver_rs_elf.o" "$OUT/calcserver_rs_elf.o"
-cp "$UL/calcclient_rs_elf.o" "$OUT/calcclient_rs_elf.o"
-cp "$UL/init_rs_elf.o" "$OUT/init_rs_elf.o"
 cp testprog/build/dynprog_elf.o "$OUT/dynprog_elf.o"
 cp testprog/build/user_elf.o "$OUT/user_elf.o"
 cp testprog/build/sender_elf.o "$OUT/sender_elf.o"

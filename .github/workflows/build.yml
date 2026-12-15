@@ -1,13 +1,12 @@
 name: build
 
 # Build the easyos microkernel and publish it as a downloadable artifact so the
-# servers regression workflow can consume a prebuilt kernel.elf instead of building
-# the kernel itself.
+# servers regression workflow can consume a prebuilt kernel.elf.
 #
-# The kernel build embeds userland ELFs (services) into kernel.elf, so it still
-# needs a userland checkout. That checkout's cargo deps (easyrt/manifest/wayland/…)
-# are GIT dependencies in Cargo.toml — cargo fetches them automatically; we do NOT
-# clone them by hand.
+# The PRODUCT kernel is SELF-CONTAINED: build.sh links only the kernel's own
+# testprog blobs — the `#[cfg(not(selftest))]` product build embeds NO user
+# programs (services arrive at boot via `-initrd`). So this job checks out ONLY the
+# kernel repo; there is no userland/easyrt checkout and no git-dependency fetching.
 
 on:
   push:
@@ -15,24 +14,13 @@ on:
   pull_request:
   workflow_dispatch:
 
-env:
-  ORG: easydev-org
-
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     steps:
       - name: Checkout kernel
         uses: actions/checkout@v4
-        with:
-          path: easy-os-kernel
-
-      - name: Checkout userland (kernel embeds its ELFs; cargo fetches its git deps)
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.ORG }}/easy-os-userland
-          path: easy-os-userland
 
       - name: Install toolchain + binutils (rustc builds kernel; gcc/ld embed blobs)
         run: |
@@ -41,23 +29,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential
 
-      - name: Build kernel (USERLAND points at the checkout; cargo pulls git deps)
+      - name: Build kernel (self-contained; no userland needed)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          cd easy-os-kernel
-          EASY_NO_RESET=1 USERLAND="$PWD/../easy-os-userland" ./build.sh
+          ./build.sh
           ls -la build/kernel.elf
           file build/kernel.elf || true
 
       - name: Assemble kernel artifact (kernel.elf + mkmanifest.py + provenance)
         run: |
           mkdir -p out
-          cp easy-os-kernel/build/kernel.elf out/kernel.elf
-          cp easy-os-kernel/testprog/mkmanifest.py out/mkmanifest.py
-          # Record the commits so the consumer can pin reproducibility.
-          echo "kernel=$(git -C easy-os-kernel rev-parse HEAD)"        > out/PROVENANCE
-          echo "userland=$(git -C easy-os-userland rev-parse HEAD)"   >> out/PROVENANCE
-          echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)"                 >> out/PROVENANCE
+          cp build/kernel.elf out/kernel.elf
+          cp testprog/mkmanifest.py out/mkmanifest.py
+          echo "kernel=$(git rev-parse HEAD)" > out/PROVENANCE
+          echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> out/PROVENANCE
           cat out/PROVENANCE
 
       - name: Upload kernel artifact
