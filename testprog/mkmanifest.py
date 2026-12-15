@@ -17,7 +17,7 @@ Usage: mkmanifest.py OUT name=blk,path=/bin/blk,persist=1,preset=net ...
 """
 import sys, struct
 MAGIC = 0x4541_5359_4d46_5354
-VERSION = 3
+VERSION = 5
 PATH_MARKER = (1 << 64) - 1
 
 # Mirror of manifest::iface constants (single source of truth:
@@ -28,6 +28,18 @@ I = dict(NONE=0, GPU_DEVICE=1, FRAMEBUFFER_RW=2, DISPLAY_NOTIF_RECV=3, DISPLAY_N
          INPUT_NOTIF_SEND=10, INPUT_NOTIF_RECV=11, CLIENT_EP_SEND=12, CLIENT_EP_RECV=13,
          NET_DEVICE=14, TCP_REQ_SEND=15, TCP_REP_RECV=16, TCP_REQ_RECV=17, TCP_REP_SEND=18,
          FS_CTL_PAGE_RW=19, FS_OPEN_SEND=20, GUEST_RAM_REGION=22, DISK_REGION=23)
+
+# tag -> stable WIRE NAME (manifest::IFACE_NAMES). v4 puts the NAME on the wire, not
+# the integer, so a manifest is readable and a third party never needs our tags.
+NAME = {
+    1:"gpu-device", 2:"framebuffer-rw", 3:"display-notif-recv", 4:"display-notif-send",
+    5:"input-device", 6:"scratch-page-rw", 7:"input-cfg-page", 8:"input-ring-rw",
+    9:"irq-notif-recv", 10:"input-notif-send", 11:"input-notif-recv",
+    12:"client-ep-send", 13:"client-ep-recv",
+    14:"net-device", 15:"tcp-req-send", 16:"tcp-rep-recv", 17:"tcp-req-recv", 18:"tcp-rep-send",
+    19:"fs-ctl-page-rw", 20:"fs-open-send", 22:"guest-ram-region", 23:"disk-region",
+}
+NAME2TAG = {v: k for k, v in NAME.items()}
 
 def i(ty): return (ty, 0)
 def ic(ty, arg): return (ty, arg)
@@ -50,7 +62,7 @@ def align8(n): return (n + 7) & ~7
 
 # Recognized spec keys. `ifaces=` is the only key whose VALUE contains commas, so
 # a key-aware scan is required (a naive `split(",")` shatters `ifaces=22,23`).
-_KEYS = ("name", "path", "need", "persist", "ifaces", "preset")
+_KEYS = ("name", "path", "need", "persist", "ifaces", "preset", "provides", "wants")
 
 def parse_spec(spec):
     """Split a `k=v,k=v,...` spec into a dict, keeping commas inside `ifaces=`'s
@@ -84,6 +96,10 @@ def parse_spec(spec):
     return d
 
 def parse_ifaces(sv):
+    """Return a list of (tag, arg). `preset=` expands a bundle; `ifaces=` accepts
+    stable NAMES (`fs-open-send,disk-region`) — the v4 contract — and ALSO numeric
+    tags (`20,23`) for convenience, mapped to names for emission. Each token may
+    carry `:arg` (`scratch-page-rw:4`)."""
     if "preset" in sv:
         return list(PRESET[sv["preset"]])
     if "ifaces" in sv and sv["ifaces"]:
@@ -92,9 +108,16 @@ def parse_ifaces(sv):
             tok = tok.strip()
             if not tok: continue
             if ":" in tok:
-                t, a = tok.split(":", 1); out.append((int(t), int(a)))
+                t, a = tok.split(":", 1); a = int(a)
             else:
-                out.append((int(tok), 0))
+                t, a = tok, 0
+            if t.isdigit():
+                tag = int(t)
+            else:
+                if t not in NAME2TAG:
+                    raise ValueError(f"unknown interface name '{t}' (known: {sorted(NAME2TAG)})")
+                tag = NAME2TAG[t]
+            out.append((tag, a))
         return out
     return []
 
@@ -121,7 +144,20 @@ def main(argv):
         blob += struct.pack("<Q", persist & 1)
         blob += struct.pack("<Q", len(ifaces))
         for (t, a) in ifaces:
-            blob += struct.pack("<Q", (t & 0xffff) | ((a & 0xffffffff) << 32))
+            nm = NAME.get(t)
+            if nm is None:
+                raise ValueError(f"iface tag {t} has no wire name (not in NAME)")
+            nb = nm.encode()
+            blob += struct.pack("<Q", len(nb))
+            blob += nb + b"\0" * (align8(len(nb)) - len(nb))
+            blob += struct.pack("<Q", a & 0xffffffff)
+        # v5: provides / wants name lists (B-class named service sessions).
+        for key in ("provides", "wants"):
+            names = [x.strip().encode() for x in sv.get(key, "").split(",") if x.strip()]
+            blob += struct.pack("<Q", len(names))
+            for nb in names:
+                blob += struct.pack("<Q", len(nb))
+                blob += nb + b"\0" * (align8(len(nb)) - len(nb))
         blob += struct.pack("<Q", PATH_MARKER)
     open(out, "wb").write(blob)
     print(f"wrote {out}: {len(blob)} bytes, {len(svcs)} services")
@@ -172,20 +208,39 @@ def selfcheck(lib_rs_path):
         for e in errs: print("  " + e)
         return 1
 
-    # 3) round-trip: a multi-iface spec must now parse (bug 2 regression guard) and
-    #    emit the expected explicit list.
-    d = parse_spec("name=v,path=/bin/v,ifaces=22,23,19,20")
+    # 3) round-trip: a multi-iface spec given as NAMES must resolve, and the
+    #    numeric-tag form must still map to the same tags (bug 2 regression guard).
+    d = parse_spec("name=v,path=/bin/v,ifaces=guest-ram-region,disk-region,fs-ctl-page-rw,fs-open-send")
     got = parse_ifaces(d)
     if got != [(22, 0), (23, 0), (19, 0), (20, 0)]:
-        print(f"SELFCHECK FAIL: multi-iface parse -> {got}")
+        print(f"SELFCHECK FAIL: named multi-iface parse -> {got}")
+        return 1
+    d1 = parse_spec("name=v,path=/bin/v,ifaces=22,23,19,20")
+    if parse_ifaces(d1) != got:
+        print(f"SELFCHECK FAIL: numeric multi-iface parse -> {parse_ifaces(d1)}")
         return 1
     d2 = parse_spec("name=vmm,path=/bin/vmm,preset=vmm")
     if parse_ifaces(d2) != PRESET["vmm"]:
         print("SELFCHECK FAIL: preset=vmm expansion")
         return 1
 
-    print(f"SELFCHECK OK: {len(rust_if)} ifaces, {len(rust_preset)} presets match; "
-          f"multi-iface + preset parse OK")
+    # 4) NAME table must match the Rust IFACE_NAMES exactly.
+    nbody = src[src.find("pub const IFACE_NAMES"):]
+    nbody = nbody[:nbody.find("];")]
+    rust_names = {}
+    for m in re.finditer(r'\(\s*"([a-z0-9-]+)"\s*,\s*iface::([A-Z0-9_]+)\s*\)', nbody):
+        rust_names[m.group(2)] = m.group(1)
+    for const, nm in rust_names.items():
+        tag = rust_if[const]
+        if NAME.get(tag) != nm:
+            errs2 = f"name {const}({tag}): tool={NAME.get(tag)} rust={nm}"
+            print("SELFCHECK FAIL:", errs2); return 1
+    if len(rust_names) != len(NAME):
+        print(f"SELFCHECK FAIL: NAME count tool={len(NAME)} rust={len(rust_names)}")
+        return 1
+
+    print(f"SELFCHECK OK: {len(rust_if)} ifaces, {len(rust_preset)} presets, "
+          f"{len(rust_names)} names match; named+numeric+preset parse OK")
     return 0
 
 
