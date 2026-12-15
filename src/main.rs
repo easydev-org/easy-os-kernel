@@ -332,10 +332,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
 
     serial::write_str("\nRUST-MK-M1-OK\n");
 
-    loop {
-        { #[cfg(target_arch="x86_64")] unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
-                 #[cfg(target_arch="aarch64")] unsafe { core::arch::asm!("wfe", options(nomem, nostack)) }; }
-    }
+    loop { crate::arch::idle_halt(); }
 }
 /// Build a minimal valid flattened device tree (DTB) for the platform test.
 fn build_test_dtb() -> [u8; 512] {
@@ -411,8 +408,5 @@ fn panic(info: &PanicInfo) -> ! {
         serial::write_str(msg);
     }
     serial::write_str("\n");
-    loop {
-        { #[cfg(target_arch="x86_64")] unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
-                 #[cfg(target_arch="aarch64")] unsafe { core::arch::asm!("wfe", options(nomem, nostack)) }; }
-    }
+    loop { crate::arch::idle_halt(); }
 }

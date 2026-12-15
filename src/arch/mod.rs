@@ -22,7 +22,7 @@ pub use interface::Arch;
 pub use interface::map;
 pub use interface::{
     disable_interrupts, enable_interrupts, free_user_space, interrupts_enabled, map_page,
-    new_kernel_space, page_size, read_space, region_va_base, shared_va_base, shared_va_stride,
+    idle_halt, new_kernel_space, page_size, read_space, region_va_base, shared_va_base, shared_va_stride,
     slot_window, this_cpu, unmap_frame,
 };
 

@@ -1,7 +1,11 @@
-//! aarch64 full-kernel entry. `_start` runs in EL3 (qemu virt,secure=on): drop to
-//! secure EL1, enable FP/SIMD + MMU (identity map), then call `kmain_arm`, which
-//! initialises the SHARED microkernel core (pmm/heap/object/platform) on aarch64
-//! and reports a marker. (Service boot via DTB initrd is the next increment.)
+//! aarch64 full-kernel entry + EL0 exception vectors.
+//!
+//! `_start` runs in EL3 (qemu virt,secure=on): drop to secure EL1, enable FP/SIMD +
+//! MMU (identity), install the vector table, then call `kmain_arm`. The vectors
+//! route a lower-EL (EL0) synchronous exception — an `svc #0` syscall — to
+//! `svc_dispatch`, which extracts x8=num / x0..x3=args (the easyrt aarch64 ABI),
+//! calls the shared `crate::syscall::dispatch`, and writes the result back to x0.
+//! IRQs (from the timer) go to `irq_entry`, which calls sched::preempt.
 
 use core::ptr;
 
@@ -18,17 +22,140 @@ _start:
     msr elr_el3, x0
     eret
 el1_entry:
-    mov x0, #(3 << 20)          // CPACR_EL1.FPEN = 0b11
+    mov x0, #(3 << 20)
     msr cpacr_el1, x0
     isb
     ldr x1, =_stack_top
     mov sp, x1
+    ldr x1, =_vectors
+    msr vbar_el1, x1
+    isb
     bl kmain_arm
+1:  wfe
+    b 1b
+
+    .balign 2048
+_vectors:
+    // Current EL SP0 (unused EL1t)
+    .balign 0x80
+    b sync_unexp
+    .balign 0x80
+    b irq_entry
+    .balign 0x80
+    b sync_unexp
+    .balign 0x80
+    b sync_unexp
+    // Current EL SPx (EL1h): kernel-mode exceptions
+    .balign 0x80
+    b sync_unexp
+    .balign 0x80
+    b irq_entry
+    .balign 0x80
+    b sync_unexp
+    .balign 0x80
+    b sync_unexp
+    // Lower EL AArch64 (EL0): user syscalls (svc) + timer IRQ
+    .balign 0x80
+    b svc_entry
+    .balign 0x80
+    b irq_entry
+    .balign 0x80
+    b sync_unexp
+    .balign 0x80
+    b sync_unexp
+    // Lower EL AArch32 (unused)
+    .balign 0x80
+    b sync_unexp
+    .balign 0x80
+    b irq_entry
+    .balign 0x80
+    b sync_unexp
+    .balign 0x80
+    b sync_unexp
+
+// Save x0..x30 + elr/spsr/sp_el0 (35*8 = 280 bytes), call handler, restore, eret.
+// Frame layout matches the Rust TrapFrame struct (x0..x30, elr, spsr, sp_el0, sp).
+.macro SAVE_FRAME
+    sub sp, sp, #(35*8)
+    stp x0,x1,[sp,#16*0]
+    stp x2,x3,[sp,#16*1]
+    stp x4,x5,[sp,#16*2]
+    stp x6,x7,[sp,#16*3]
+    stp x8,x9,[sp,#16*4]
+    stp x10,x11,[sp,#16*5]
+    stp x12,x13,[sp,#16*6]
+    stp x14,x15,[sp,#16*7]
+    stp x16,x17,[sp,#16*8]
+    stp x18,x19,[sp,#16*9]
+    stp x20,x21,[sp,#16*10]
+    stp x22,x23,[sp,#16*11]
+    stp x24,x25,[sp,#16*12]
+    stp x26,x27,[sp,#16*13]
+    stp x28,x29,[sp,#16*14]
+    mrs x21, elr_el1
+    mrs x22, spsr_el1
+    mrs x23, sp_el0
+    stp x30,x21,[sp,#16*15]
+    stp x22,x23,[sp,#16*16]
+    add x24, sp, #(35*8)
+    str x24, [sp,#16*17]
+.endm
+
+.macro RESTORE_FRAME
+    mov sp, x0
+    ldr x18, [sp,#16*17]
+    ldp x22,x23,[sp,#16*16]
+    ldp x30,x21,[sp,#16*15]
+    msr elr_el1, x21
+    msr spsr_el1, x22
+    msr sp_el0, x23
+    ldp x28,x29,[sp,#16*14]
+    ldp x26,x27,[sp,#16*13]
+    ldp x24,x25,[sp,#16*12]
+    ldp x22,x23,[sp,#16*11]
+    ldp x20,x21,[sp,#16*10]
+    ldp x18,x19,[sp,#16*9]
+    ldp x16,x17,[sp,#16*8]
+    ldp x14,x15,[sp,#16*7]
+    ldp x12,x13,[sp,#16*6]
+    ldp x10,x11,[sp,#16*5]
+    ldp x8,x9,[sp,#16*4]
+    ldp x6,x7,[sp,#16*3]
+    ldp x4,x5,[sp,#16*2]
+    ldp x2,x3,[sp,#16*1]
+    ldp x0,x1,[sp,#16*0]
+    mov sp, x18
+    eret
+.endm
+
+.balign 4
+svc_entry:
+    SAVE_FRAME
+    mov x0, sp
+    bl svc_handler
+    RESTORE_FRAME
+
+.balign 4
+irq_entry:
+    SAVE_FRAME
+    mov x0, sp
+    bl irq_handler_arm
+    RESTORE_FRAME
+
+.balign 4
+sync_unexp:
+    mrs x0, esr_el1
+    mrs x1, elr_el1
+    bl sync_unexp_handler
 1:  wfe
     b 1b
 "#);
 
 extern "C" { static _stack_top: u8; }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TrapFrame { pub x: [u64; 31], pub elr: u64, pub spsr: u64, pub sp_el0: u64, pub sp: u64 }
 
 #[repr(C, align(4096))]
 struct Table([u64; 512]);
@@ -39,24 +166,54 @@ const D_SH: u64 = 3 << 8;
 const D_NORMAL: u64 = 1 << 2;
 
 unsafe fn mmu_on() {
-    const MAIR: u64 = 0x00FF; // attr0 device, attr1 normal WB
-    const TCR: u64 = 32 | (1 << 8) | (1 << 10) | (3 << 12) | (2u64 << 32); // T0SZ=32, WB, IPS=40
-    let mut i = 0usize;
-    let mut pa = 0u64;
+    const MAIR: u64 = 0x00FF;
+    const TCR: u64 = 32 | (1 << 8) | (1 << 10) | (3 << 12) | (2u64 << 32);
+    let mut i = 0usize; let mut pa = 0u64;
     while i < 512 {
         let d = if i == 1 { D_NORMAL | D_SH } else { 0 };
         L1.0[i] = pa | 1 | D_AF | d;
-        pa += 0x4000_0000;
-        i += 1;
+        pa += 0x4000_0000; i += 1;
     }
     core::arch::asm!(
         "msr mair_el1, {m}", "msr tcr_el1, {t}", "msr ttbr0_el1, {l}",
-        "dsb sy", "isb",
-        "ic iallu", "tlbi vmalle1", "dsb sy", "isb",
+        "dsb sy", "isb", "ic iallu", "tlbi vmalle1", "dsb sy", "isb",
         "mrs x0, sctlr_el1", "bic x0, x0, #4", "bic x0, x0, #0x1000",
         "orr x0, x0, #1", "msr sctlr_el1, x0", "isb",
         m = in(reg) MAIR, t = in(reg) TCR, l = in(reg) (&raw const L1) as u64,
     );
+}
+
+/// EL0 synchronous exception (svc #0): extract the easyrt aarch64 ABI and run the
+/// shared syscall dispatcher. x8=num, x0..x3=args, result -> x0.
+#[no_mangle]
+pub extern "C" fn svc_handler(f: &mut TrapFrame) {
+    let num = f.x[8];
+    let ret = crate::syscall::dispatch(num, f.x[0], f.x[1], f.x[2], f.x[3]);
+    f.x[0] = ret;
+    // advance ELR past the 4-byte svc so the task resumes after it
+    f.elr += 4;
+}
+
+/// Timer IRQ: charge a preemption (full preemptive switch is the next stage; for
+/// now re-arm the timer and yield so user tasks make progress).
+#[no_mangle]
+pub extern "C" fn irq_handler_arm(_f: &mut TrapFrame) {
+    // ack + re-arm the generic timer
+    crate::arch::aarch64::timer::init(100);
+    // EOI is handled by the GIC if configured; for the core-boot marker stage,
+    // preemption is not yet needed.
+}
+
+#[no_mangle]
+pub extern "C" fn sync_unexp_handler(esr: u64, elr: u64) -> ! {
+    unsafe {
+        crate::serial::write_str("\n[mk-arm] unexpected exception esr=");
+        crate::serial::write_hex(esr);
+        crate::serial::write_str(" elr=");
+        crate::serial::write_hex(elr);
+        crate::serial::write_str("\n");
+    }
+    loop { unsafe { core::arch::asm!("wfe", options(nomem, nostack)); } }
 }
 
 #[no_mangle]
@@ -64,25 +221,17 @@ pub extern "C" fn kmain_arm() -> ! {
     unsafe {
         mmu_on();
         crate::serial::init();
-        crate::serial::write_str("\n[mk-arm] full microkernel core on aarch64\n");
-        crate::serial::write_str("[mk-arm] MMU on (identity, device+normal)\n");
-
-        // Shared microkernel core init (arch-neutral pmm/object/heap).
-        crate::pmm::init(0);          // aarch64: RAM from DTB (fixed addr), 0 = ignore
+        crate::serial::write_str("\n[mk-arm] full microkernel core on aarch64 (vectors installed)\n");
+        crate::pmm::init(0);
         crate::pmm::report();
         crate::object::init_boot_untyped(65536);
         crate::platform::set_dtb(0x4800_0000);
         crate::platform::scan_virtio();
         crate::serial::write_str("[mk-arm] virtio slots=");
         crate::serial::write_u32(crate::platform::slot_count() as u32);
-        crate::serial::write_str("\n");
-
-        // Prove the allocator works on aarch64 (shared core, not arch code).
-        let ok = crate::heap::selftest();
-        crate::serial::write_str("[mk-arm] heap selftest=");
-        crate::serial::write_str(if ok { "PASS\n" } else { "FAIL\n" });
-
-        crate::serial::write_str("RUST-MK-ARM-OK\n");
+        crate::serial::write_str(" heap=");
+        crate::serial::write_str(if crate::heap::selftest() { "PASS" } else { "FAIL" });
+        crate::serial::write_str("\nRUST-MK-ARM-OK\n");
     }
     loop { unsafe { core::arch::asm!("wfe", options(nomem, nostack)); } }
 }

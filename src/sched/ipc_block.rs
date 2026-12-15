@@ -628,9 +628,7 @@ pub fn exit_with(code: i64) -> ! {
         }
     }
     schedule();
-    loop {
-        unsafe { asm!("hlt", options(nomem, nostack)) }
-    }
+    loop { crate::arch::idle_halt(); }
 }
 
 pub const BLK_WAIT: u8 = 3;

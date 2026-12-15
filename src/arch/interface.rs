@@ -75,3 +75,10 @@ pub fn shared_va_base() -> u64 { Impl::shared_va_base() }
 pub fn shared_va_stride() -> u64 { Impl::shared_va_stride() }
 #[inline]
 pub fn slot_window(i: u64) -> Option<(u64, u64)> { Impl::slot_window(i) }
+
+/// Halt this CPU until the next interrupt (arch-neutral; used by idle loops).
+#[inline]
+pub fn idle_halt() {
+    #[cfg(target_arch = "x86_64")] unsafe { core::arch::asm!("hlt", options(nomem, nostack)); }
+    #[cfg(target_arch = "aarch64")] unsafe { core::arch::asm!("wfe", options(nomem, nostack)); }
+}
