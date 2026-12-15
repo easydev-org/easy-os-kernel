@@ -2163,7 +2163,15 @@ pub fn map_region_with_rights(tid: usize, id: u64, rights: Rights) -> Option<u64
     // high guest RAM (>=16 MiB, e.g. a FreeBSD virtio header/descriptor at GPA ~37 MiB) read a
     // corrupted/aliased page (zeroed), so virtio headers looked empty and BSD root-mount stalled.
     // 256 MiB covers the largest region (RAM); smaller regions (disk 64 MiB, fb ~8 MiB) fit.
-    let va = crate::user::REGION_VA_BASE + (id & 0xffff) * 0x1000_0000; // 256 MiB stride per region
+    // VA slot comes from the region's UNIQUE monotonic va_slot, NOT from the
+    // object-table index (id & 0xffff): the index is reused on destroy, which used
+    // to hand a fresh region the same VA as a dead one whose PTEs lingered in some
+    // task -> aliasing / spurious #PF. va_slot is never reused, so every region has
+    // a distinct VA for the life of the system. 256 MiB stride fits the largest
+    // region (guest RAM); the user VA space (~128 TiB) has ample room.
+    let va_slot = crate::object::region_va_slot(id)? as u64;
+    let va = crate::user::REGION_VA_BASE + va_slot * 0x1000_0000; // 256 MiB stride per region
+
     let pages = (len as usize + crate::paging::PAGE as usize - 1) / crate::paging::PAGE as usize;
     let mut flags = crate::paging::PTE_PRESENT | crate::paging::PTE_USER;
     if rights.contains(Rights::WRITE) {

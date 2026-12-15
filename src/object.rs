@@ -75,6 +75,12 @@ struct Entry {
     /// SchedContext objects: budget/period in ticks (bound TCB inherits these).
     sc_budget: u64,
     sc_period: u64,
+    /// SharedRegion: a UNIQUE, monotonic slot used to derive its user VA. This is
+    /// deliberately NOT the object-table index (which is reused on destroy): reusing
+    /// the index for a new region would give it the SAME VA as a dead region whose
+    /// PTEs may still be present in some task -> aliasing and spurious #PF. A fresh
+    /// monotonic slot per region guarantees distinct VAs for the life of the system.
+    va_slot: u32,
 }
 
 const DEAD: Entry = Entry {
@@ -92,7 +98,7 @@ const DEAD: Entry = Entry {
     tcb_entry: 0,
     tcb_stack: 0,
     sc_budget: 0,
-    sc_period: 0,
+    sc_period: 0, va_slot: 0,
 };
 
 /// The object table: a lazily-grown heap vector of Entry (id-indexed). This removes
@@ -187,6 +193,24 @@ fn ubits() -> &'static mut alloc::vec::Vec<alloc::vec::Vec<u64>> {
 /// Object ids live in a high range so they never collide with the small
 /// endpoint indices (1, 3, 10, 11) used directly as `ObjKind::Endpoint(n)`.
 const OBJ_ID_BASE: u64 = 0x1000_0000;
+/// Monotonic SharedRegion VA-slot allocator (never reused). Region VAs are
+/// REGION_VA_BASE + va_slot*stride; using a fresh slot per region prevents two
+/// regions from ever sharing a VA (the old `id & 0xffff` scheme collided when an
+/// object-table index was reused, giving a live region the dead region's VA).
+static mut NEXT_VA_SLOT: u32 = 1; // 0 reserved as "none"
+fn alloc_va_slot() -> u32 {
+    unsafe { let v = NEXT_VA_SLOT; NEXT_VA_SLOT = NEXT_VA_SLOT.wrapping_add(1);
+        v }
+}
+/// The unique VA slot of a live SharedRegion (used by the mapping code).
+pub fn region_va_slot(id: u64) -> Option<u32> {
+    let i = idx(id)?;
+    unsafe {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::SharedRegion {
+            Some((*objs())[i].va_slot)
+        } else { None }
+    }
+}
 
 /// Create a new object of `ty`; returns its object id (used in `ObjKind`).
 /// A SharedPage allocates and owns one physical frame here.
@@ -206,7 +230,7 @@ pub fn create_vcpu() -> Option<u64> {
                 (*objs())[i] = Entry {
                     live: true, ty: ObjType::Vcpu, frame: 0, mmio_base: h, mmio_len: 0,
                     pending: 0, waiter: -1, irq: 255, ep_slot: 0, from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -362,7 +386,7 @@ pub fn create_untyped(pages: usize) -> Option<u64> {
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -418,7 +442,7 @@ pub fn untyped_retype_frame(untyped_id: u64, offset: u64) -> Option<u64> {
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -484,7 +508,7 @@ pub fn untyped_retype_region(untyped_id: u64, offset: u64, pages: usize) -> Opti
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -564,7 +588,7 @@ fn retype_metadata_obj(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64>
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -681,7 +705,7 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -766,7 +790,7 @@ pub fn untyped_split(parent_id: u64, offset: u64, pages: usize) -> Option<u64> {
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -842,7 +866,7 @@ pub fn create_region(pages: usize) -> Option<u64> {
                     // A pool-carved region doesn't free its pages on destroy (the
                     // root untyped owns them; root untyped is permanent).
                     from_untyped,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, va_slot: alloc_va_slot(),
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -941,7 +965,7 @@ pub fn create_region_scatter(pages: usize) -> Option<u64> {
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, va_slot: alloc_va_slot(),
                 };
                 (*rframes())[i] = frames;
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
@@ -999,7 +1023,7 @@ pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
                 };
                 (*objs())[i] = Entry {
                     live: true, ty, frame, mmio_base, mmio_len,
-                    pending: 0, waiter: -1, irq: 255, ep_slot, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
+                    pending: 0, waiter: -1, irq: 255, ep_slot, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
