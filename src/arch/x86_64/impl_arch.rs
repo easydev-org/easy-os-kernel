@@ -1,0 +1,56 @@
+//! x86_64 implementation of the core [`Arch`] interface.
+//!
+//! Pure delegation to the x86 modules; no logic lives here. This is the seL4-style
+//! "arch implementation" that the generic core reaches through the trait.
+
+use crate::arch::Arch;
+
+pub struct X86_64;
+
+impl Arch for X86_64 {
+    fn enable_interrupts() {
+        crate::cpu::enable_interrupts();
+    }
+    fn disable_interrupts() {
+        crate::cpu::disable_interrupts();
+    }
+    fn interrupts_enabled() -> bool {
+        crate::cpu::interrupts_enabled()
+    }
+
+    fn this_cpu() -> usize {
+        crate::smp::this_cpu()
+    }
+
+    const PAGE: u64 = crate::paging::PAGE;
+
+    fn map_page(space: u64, vaddr: u64, paddr: u64, flags: u64) {
+        crate::paging::map_page(space, vaddr, paddr, flags);
+    }
+    fn unmap_frame(space: u64, frame: u64) -> usize {
+        crate::paging::unmap_frame(space, frame)
+    }
+    fn new_kernel_space() -> u64 {
+        crate::paging::new_kernel_space()
+    }
+    fn read_space() -> u64 {
+        crate::paging::read_cr3()
+    }
+    fn free_user_space(space: u64) {
+        crate::paging::free_user_space(space);
+    }
+
+    fn region_va_base() -> u64 {
+        crate::user::REGION_VA_BASE
+    }
+    fn shared_va_base() -> u64 {
+        crate::user::SHARED_VA_BASE
+    }
+    fn shared_va_stride() -> u64 {
+        crate::user::SHARED_VA_STRIDE
+    }
+
+    fn slot_window(i: u64) -> Option<(u64, u64)> {
+        crate::platform::slot_window(i)
+    }
+}

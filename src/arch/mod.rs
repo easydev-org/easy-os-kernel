@@ -19,5 +19,8 @@
 //! Growing a tree to a full kernel = porting the primitives the core calls
 //! (paging, timer, context switch, IPI, serial) under the same item names.
 
+pub(crate) mod interface;
+pub use interface::Arch;
+
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod x86_64;

@@ -16,3 +16,6 @@ pub mod user;
 pub mod vmx;
 pub mod vmm;
 pub mod platform;
+
+pub(crate) mod impl_arch;
+pub use impl_arch::X86_64;
