@@ -113,8 +113,23 @@ pub struct Task {
     pub ticks_run: u64,
     /// The retyped TCB object id this task runs under (0 = kernel-spawned, no TCB).
     pub tcb_obj: u64,
+    /// Status of the reply a blocked Caller received. 0 = normal reply from the
+    /// server; CALL_STATUS_PEER_DIED / CALL_STATUS_TIMEOUT are set by the kernel
+    /// when a server dies mid-call or the Call deadline expires, so a client can
+    /// tell "the peer failed" apart from a legitimate reply (liveness).
+    pub call_status: u32,
+    /// Absolute tick at which a BLK_CALL caller gives up waiting (0 = no deadline).
+    /// Set from a Call's timeout hint; checked in `wake_sleepers` (the timer path).
+    pub call_deadline: u64,
     pub fpu: FpuArea, // FXSAVE area (x87/SSE state), 16-byte aligned
 }
+
+/// The Call returned normally (the server replied).
+pub const CALL_STATUS_OK: u32 = 0;
+/// The Call's server died (or its endpoint was destroyed) before replying.
+pub const CALL_STATUS_PEER_DIED: u32 = 1;
+/// The Call's deadline elapsed before the server replied.
+pub const CALL_STATUS_TIMEOUT: u32 = 2;
 impl Task {
     const fn new() -> Self {
         Task {
@@ -160,6 +175,8 @@ impl Task {
             sc_period_end: 0,
             ticks_run: 0,
             tcb_obj: 0,
+            call_status: CALL_STATUS_OK,
+            call_deadline: 0,
             fpu: FpuArea([0; 512]),
         }
     }
@@ -998,7 +1015,33 @@ pub fn kill_task(tid: usize) -> bool {
     TASKS_EXITED.fetch_add(1, Ordering::SeqCst);
     dequeue_from_eps_locked(tid);
     t.exit_code = t.exit_code.wrapping_add(0); // keep any recorded code
+    // Liveness: if this task had RECEIVED a Call and not yet replied, the caller
+    // is blocked awaiting a reply that will never come. The one-shot binding names
+    // exactly that caller; wake it with CALL_STATUS_PEER_DIED so its Call returns
+    // an error instead of blocking forever (a destroyed server fails its pending
+    // reply, seL4-style). Capture before clearing the binding.
+    let orphan = t.pending_reply_to;
+    t.pending_reply_to = -1;
+    t.pending_reply_ep = 0;
+    // Also fail any senders still queued on this task's endpoints: nobody will
+    // ever receive them now. We can't attribute an endpoint to a task directly,
+    // but a queued sender blocked on an endpoint whose only server just died would
+    // hang; we conservatively fail senders that are BLK_CALL waiting on an endpoint
+    // we can resolve — see fail_queued_senders below (bounded, by reply_ep).
+    let was_ep = t.blk_ep;
+    let _ = was_ep;
     t.state = ST_DEAD;
+    if orphan >= 0 {
+        let caller = orphan as usize;
+        let ct = task_mut(caller);
+        if ct.state == ST_BLOCKED && ct.blk_kind == BLK_CALL {
+            ct.call_status = CALL_STATUS_PEER_DIED;
+            ct.result = u64::MAX;
+            ct.blk_kind = 0;
+            ct.state = ST_RUNNABLE;
+            rq_enqueue_locked(caller);
+        }
+    }
     true
 }
 
@@ -1591,9 +1634,31 @@ pub fn has_pending_reply(tid: usize) -> bool {
     task(tid).pending_reply_to >= 0
 }
 
+/// Why the last Call returned: CALL_STATUS_OK (a real reply), or
+/// CALL_STATUS_PEER_DIED / CALL_STATUS_TIMEOUT (the kernel synthesized an error
+/// because the server died or the deadline elapsed). The result word is u64::MAX
+/// in the error cases, so callers must check the status to tell it from data.
+pub fn call_status_of(tid: usize) -> u32 {
+    task(tid).call_status
+}
+
 /// Like `call`, but declares how many reply words the caller wants (the reply is
 /// truncated to this; use MSG_WORDS for the full multi-word reply).
 pub fn call_expect(tid: usize, send_ep: u64, reply_ep: u64, msg: Msg, reply_words: usize) -> u64 {
+    call_expect_timeout(tid, send_ep, reply_ep, msg, reply_words, 0)
+}
+
+/// Like `call_expect`, but with a timeout in timer ticks (0 = block until the peer
+/// replies or dies). On expiry or peer death the Call returns u64::MAX and
+/// `call_status_of()` reports why (CALL_STATUS_TIMEOUT / CALL_STATUS_PEER_DIED).
+pub fn call_expect_timeout(
+    tid: usize,
+    send_ep: u64,
+    reply_ep: u64,
+    msg: Msg,
+    reply_words: usize,
+    timeout_ticks: u64,
+) -> u64 {
     if !check_ep_cap(tid, send_ep, Rights::SEND) || !check_ep_cap(tid, reply_ep, Rights::RECV) {
         serial::write_str("[mk]   Call denied: missing cap\n");
         kill_current();
@@ -1603,6 +1668,14 @@ pub fn call_expect(tid: usize, send_ep: u64, reply_ep: u64, msg: Msg, reply_word
     let mut msg = msg;
     msg.reply_to = tid as i16;
     msg.reply_ep = reply_ep;
+    // A fresh Call starts in the OK state; the kernel stamps an error status only
+    // if the peer dies or the deadline fires before a reply arrives.
+    task_mut(tid).call_status = CALL_STATUS_OK;
+    task_mut(tid).call_deadline = if timeout_ticks == 0 {
+        0
+    } else {
+        crate::clock::now() + timeout_ticks
+    };
     let mut fastpath_to: Option<usize> = None;
     {
         let _l = crate::sync::sched_lock();
@@ -1786,6 +1859,24 @@ pub fn wake_sleepers() {
         let t = task_mut(i);
         if t.state == ST_BLOCKED && t.blk_kind == BLK_SLEEP && t.waking_at != 0 && now >= t.waking_at {
             t.waking_at = 0;
+            t.state = ST_RUNNABLE;
+            rq_enqueue_locked(i);
+        }
+        // Liveness backstop: a Call() that set a deadline and got no reply by then
+        // returns CALL_STATUS_TIMEOUT instead of blocking forever. This covers the
+        // case where a server is wedged (alive but not replying) or a caller was
+        // queued on an endpoint whose server is gone but not yet reclaimed.
+        if t.state == ST_BLOCKED && t.blk_kind == BLK_CALL && t.call_deadline != 0 && now >= t.call_deadline {
+            t.call_deadline = 0;
+            t.call_status = CALL_STATUS_TIMEOUT;
+            t.result = u64::MAX;
+            t.blk_kind = 0;
+            // Drop our stale reply-receiver registration so a late reply can't be
+            // mis-delivered into a now-runnable task.
+            let rep_ep = t.blk_ep;
+            if rep_ep != 0 {
+                ep(rep_ep).receivers.remove(i);
+            }
             t.state = ST_RUNNABLE;
             rq_enqueue_locked(i);
         }

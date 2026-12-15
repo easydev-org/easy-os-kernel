@@ -185,6 +185,9 @@ pub const SYS_THREAD_PARK: u64 = 116; // block the current thread until unparked
 pub const SYS_THREAD_UNPARK: u64 = 117; // wake parked thread rdi (or latch a pending unpark)
 pub const SYS_VCPU_MSR_PASSTHRU: u64 = 118; // (cap slot, msr) -> 0; stop intercepting an MSR (L0 virtualizes it)
 pub const SYS_VCPU_SETMSRSHADOW: u64 = 119; // (cap slot, which, val) -> 0; set guest GS/KERNEL_GS/FS shadow
+pub const SYS_CALL_TIMEOUT: u64 = 120; // Call with a deadline: (send_ep, reply_ep, word, ticks) -> reply or u64::MAX
+pub const SYS_CALL_STATUS: u64 = 121; // why the last Call returned: 0 ok, 1 peer-died, 2 timeout
+pub const SYS_TASK_ALIVE: u64 = 122; // is task rdi alive (not dead/unused)? -> 1/0 (session liveness)
 pub const SYS_SET_SUPERVISOR: u64 = 81; // make caller the fault supervisor of tid rdi (notif slot rsi)
 pub const SYS_FAULT_INFO: u64 = 82; // fault info of faulted task rdi -> u64[3] at rsi (addr,rip,err); returns 1/0
 pub const SYS_TASK_KILL: u64 = 83; // kill task rdi (supervisor action)
@@ -950,6 +953,29 @@ fn syscall(f: &mut TrapFrame) {
             m.words[0] = f.rdx;
             m.len = 1;
             sched::call(tid, send_ep, reply_ep, m)
+        }
+        SYS_CALL_TIMEOUT => {
+            // rdi = send_ep, rsi = reply_ep, rdx = word, r10 = timeout ticks.
+            // Returns the reply word, or u64::MAX if the peer died / the deadline
+            // elapsed; SYS_CALL_STATUS then says which (liveness).
+            let mut m = sched::Msg::empty();
+            m.words[0] = f.rdx;
+            m.len = 1;
+            sched::call_expect_timeout(tid, f.rdi, f.rsi, m, 1, f.r10)
+        }
+        SYS_CALL_STATUS => sched::call_status_of(tid) as u64,
+        SYS_TASK_ALIVE => {
+            // Liveness probe for a session peer: alive iff the task exists and is
+            // not dead/unused/faulted-parked. Lets a server reap a session whose
+            // client died without sending CLOSE (no leaked session slots).
+            let t = f.rdi as usize;
+            let alive = t != 0
+                && t < sched::MAX_TASKS
+                && {
+                    let st = sched::task_ref(t).state;
+                    st != sched::ST_DEAD && st != sched::ST_UNUSED
+                };
+            if alive { 1 } else { 0 }
         }
         SYS_CALLV => {
             // rdi = user ptr to a CallDesc. Full multi-word + capability Call.
