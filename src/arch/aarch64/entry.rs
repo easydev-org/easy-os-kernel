@@ -192,6 +192,22 @@ unsafe fn mmu_on() {
 /// shared syscall dispatcher. x8=num, x0..x3=args, result -> x0.
 #[no_mangle]
 pub extern "C" fn svc_handler(f: &mut TrapFrame) -> *mut TrapFrame {
+    // The lower-EL synchronous vector serves BOTH svc (EC=0x15) and user faults
+    // (data abort EC=0x24/0x25, instruction abort 0x20/0x21, etc). Non-SVC = a fault:
+    // delegate/kill the offending task (like x86's page-fault path) instead of
+    // dispatching a bogus syscall, so a crashing service does not take the kernel down.
+    let esr: u64;
+    unsafe { core::arch::asm!("mrs {}, esr_el1", out(reg) esr, options(nomem, nostack)); }
+    let ec = (esr >> 26) & 0x3f;
+    if ec != 0x15 {
+        let far: u64;
+        unsafe { core::arch::asm!("mrs {}, far_el1", out(reg) far, options(nomem, nostack)); }
+        crate::sched::fault_current(far, f.elr, esr);
+        // If delegation resumed us (supervisor fixed memory), re-execute the faulting
+        // instruction (do not advance ELR). If the task was killed, fault_current's
+        // schedule() never returns here for us.
+        return f as *mut TrapFrame;
+    }
     let num = f.x[8];
     let ret = crate::syscall::dispatch(num, f.x[0], f.x[1], f.x[2], f.x[3]);
     f.x[0] = ret;
