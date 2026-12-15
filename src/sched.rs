@@ -1438,6 +1438,10 @@ pub fn try_recv_words(tid: usize, idx: u64, out: &mut Msg, nwords: usize) -> usi
     let e = ep(idx);
     if let Some(sid) = e.senders.pop() {
         let m = task(sid).msg;
+        // Set how many words THIS receiver wants BEFORE deliver() copies — otherwise
+        // deliver() caps the copy to a stale msg_nwords (e.g. 1 from a prior recv),
+        // truncating a multi-word session request (op, args, buflen) to just op.
+        task_mut(tid).msg_nwords = nwords.min(MSG_WORDS);
         deliver(sid, tid, &m);
         if task(sid).blk_kind != BLK_CALL {
             wake(sid);
