@@ -133,6 +133,7 @@ _vectors:
 
 .balign 4
 svc_entry:
+    msr daifset, #0x2          // mask IRQs for the whole syscall (no mid-syscall preempt)
     SAVE_FRAME
     mov x0, sp
     bl svc_handler
@@ -220,7 +221,11 @@ pub extern "C" fn irq_handler_arm(f: &mut TrapFrame) -> *mut TrapFrame {
     }
     crate::clock::tick();
     crate::sched::wake_sleepers();
-    crate::sched::preempt(true);
+    // Preempt only when the IRQ interrupted EL0 user code. Taking a preemption inside
+    // the kernel (e.g. during a syscall) can switch away mid-syscall and corrupt the
+    // frame/return value; x86 likewise never preempts kernel code.
+    let from_user = (f.spsr & 0xf) == 0; // EL0t
+    crate::sched::preempt(from_user);
     // If preempt() switched away and later back, execution resumes HERE for THIS task
     // and we return THIS task's frame. Each task returns its own on-stack frame.
     f as *mut TrapFrame
