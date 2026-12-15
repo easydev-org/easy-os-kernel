@@ -27,7 +27,7 @@ I = dict(NONE=0, GPU_DEVICE=1, FRAMEBUFFER_RW=2, DISPLAY_NOTIF_RECV=3, DISPLAY_N
          INPUT_DEVICE=5, SCRATCH_PAGE_RW=6, INPUT_CFG_PAGE=7, INPUT_RING_RW=8, IRQ_NOTIF_RECV=9,
          INPUT_NOTIF_SEND=10, INPUT_NOTIF_RECV=11, CLIENT_EP_SEND=12, CLIENT_EP_RECV=13,
          NET_DEVICE=14, TCP_REQ_SEND=15, TCP_REP_RECV=16, TCP_REQ_RECV=17, TCP_REP_SEND=18,
-         FS_CTL_PAGE_RW=19, FS_OPEN_SEND=20, GUEST_RAM_REGION=22, DISK_REGION=23)
+         FS_CTL_PAGE_RW=19, FS_OPEN_SEND=20, BLK_DATA_RW=21, GUEST_RAM_REGION=22, DISK_REGION=23)
 
 # tag -> stable WIRE NAME (manifest::IFACE_NAMES). puts the NAME on the wire, not
 # the integer, so a manifest is readable and a third party never needs our tags.
@@ -37,7 +37,7 @@ NAME = {
     9:"irq-notif-recv", 10:"input-notif-send", 11:"input-notif-recv",
     12:"client-ep-send", 13:"client-ep-recv",
     14:"net-device", 15:"tcp-req-send", 16:"tcp-rep-recv", 17:"tcp-req-recv", 18:"tcp-rep-send",
-    19:"fs-ctl-page-rw", 20:"fs-open-send", 22:"guest-ram-region", 23:"disk-region",
+    19:"fs-ctl-page-rw", 20:"fs-open-send", 21:"blk-data-rw", 22:"guest-ram-region", 23:"disk-region",
 }
 NAME2TAG = {v: k for k, v in NAME.items()}
 
