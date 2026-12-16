@@ -18,6 +18,7 @@ impl Arch for AArch64 {
         let mut flags = crate::arch::aarch64::paging::PTE_PRESENT;
         if perms & map::WRITE != 0 { flags |= crate::arch::aarch64::paging::PTE_WRITE; }
         if perms & map::USER != 0 { flags |= crate::arch::aarch64::paging::PTE_USER; }
+        if perms & map::UNCACHED != 0 { flags |= crate::arch::aarch64::paging::PTE_UNCACHED; }
         crate::arch::aarch64::paging::map_page(space, vaddr, paddr, flags);
     }
     fn unmap_frame(space: u64, frame: u64) -> usize { crate::arch::aarch64::paging::unmap_frame(space, frame) }

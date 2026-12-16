@@ -14,6 +14,10 @@ pub mod map {
     pub const READ: u64 = 1 << 0;
     pub const WRITE: u64 = 1 << 1;
     pub const USER: u64 = 1 << 2;
+    /// Map non-cacheable (Normal-NC). Required for memory shared with a DMA device on
+    /// aarch64: the CPU may otherwise read stale used-ring/descriptor values written by
+    /// the device (x86 device DMA is coherent, arm is not).
+    pub const UNCACHED: u64 = 1 << 3;
 }
 
 /// The operations an arch implementation must provide.

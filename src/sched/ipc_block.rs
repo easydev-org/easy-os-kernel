@@ -1202,7 +1202,11 @@ pub fn map_shared_with_rights(tid: usize, id: u64, rights: Rights) -> Option<u64
     // Deterministic per-object slot so re-mapping yields the same VA.
     let slot = (id % 256) as u64;
     let va = crate::arch::shared_va_base() + slot * crate::arch::shared_va_stride();
-    let mut flags = crate::arch::map::READ | crate::arch::map::USER;
+    // Shared pages back device DMA rings/buffers (virtio queues, block/net data pages).
+    // Map them NON-CACHEABLE on arm: the CPU must observe device-written used-ring /
+    // descriptor values directly (x86 device DMA is coherent; aarch64 is not, and a
+    // cacheable mapping made the net RX used-ring read as all-zero -> RX stalled).
+    let mut flags = crate::arch::map::READ | crate::arch::map::USER | crate::arch::map::UNCACHED;
     if rights.contains(Rights::WRITE) {
         flags |= crate::arch::map::WRITE;
     }
