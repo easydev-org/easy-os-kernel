@@ -47,9 +47,7 @@ trap_vector:
     // take the kernel stack from it, so the trap frame is always built on the
     // kernel stack (a trap from U-mode otherwise saves onto the user stack, which
     // is unmapped in M-mode -> store fault / recursion).
-    csrrw sp, mscratch, sp
-    // Save x1..x31 (regs[0..30], where regs[1] holds the ORIGINAL sp) then
-    // mepc/mstatus/mcause/mtval. Frame = 35 slots (280) padded to 288.
+    csrrw sp, mscratch, sp   // sp<-exc_top, mscratch<-interrupted sp
     addi sp, sp, -288
     sd x1,   0(sp)
     sd x3,  16(sp)
@@ -81,9 +79,13 @@ trap_vector:
     sd x29,224(sp)
     sd x30,232(sp)
     sd x31,240(sp)
-    // regs[1] = interrupted sp (saved in mscratch by the csrrw above)
+    // regs[1] = interrupted sp (still in mscratch; x-regs already saved above).
     csrr t0, mscratch
     sd t0, 8(sp)
+    // Reset mscratch to the exc-stack top so ANY exit path (mret or switch-away in
+    // schedule() on task exit) leaves it valid for the next trap.
+    la t0, _exc_stack_top
+    csrw mscratch, t0
     csrr t0, mepc
     sd t0, 248(sp)
     csrr t0, mstatus
@@ -131,9 +133,12 @@ trap_vector:
     ld x29,224(sp)
     ld x30,232(sp)
     ld x31,240(sp)
-    addi sp, sp, 288
-    // restore sp<->mscratch: mscratch<-kernel sp(top), sp<-interrupted sp
-    csrrw sp, mscratch, sp
+    // sp <- interrupted sp (regs[1], offset 8); reset mscratch to the exc-stack top
+    // unconditionally so the next trap always swaps to a valid kernel stack.
+    ld t0, 8(sp)
+    la t1, _exc_stack_top
+    csrw mscratch, t1
+    mv sp, t0
     mret
 "#);
 
