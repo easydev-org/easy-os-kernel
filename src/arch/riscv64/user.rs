@@ -11,17 +11,30 @@ pub const SHARED_VA_STRIDE: u64 = 0x1000;
 /// Enter U-mode at `entry` (a0=arg) in `space`, stack `user_rsp`. Never returns.
 pub unsafe fn enter_user_iretq(space: u64, entry: u64, user_rsp: u64, arg: u64) -> ! {
     crate::arch::riscv64::paging::load_cr3(space);
+    // mstatus setup in Rust (clear MIE, set MPIE, clear MPP -> U), then a minimal
+    // asm that only writes mepc/satp/sp/a0 and mret. Clobbering is declared so the
+    // compiler does not place any input operand in a register the asm overwrites
+    // (a previous version used t0..t4 undeclared, corrupting the mepc operand).
+    let mut ms: u64;
+    core::arch::asm!("csrr {}, mstatus", out(reg) ms);
+    ms &= !(1u64 << 3);        // MIE = 0
+    ms |= 1u64 << 7;           // MPIE = 1
+    ms &= !(3u64 << 11);       // MPP = 0 (U)
     let satp: u64;
     core::arch::asm!("csrr {}, satp", out(reg) satp);
     core::arch::asm!(
+        "csrw mstatus, {ms}",
         "csrw mepc, {e}",
-        "li t0, 8", "csrc mstatus, t0",            // clear MIE (bit3): no IRQ until mret
-        "li t0, 128", "csrs mstatus, t0",          // MPIE=1 (bit7) -> IRQ enabled in U
-        "li t0, 6144", "csrc mstatus, t0",         // MPP=U: clear bits 11,12
-        "csrw satp, {s}", "sfence.vma",
-        "mv sp, {sp}", "mv a0, {arg}",
+        "csrw satp, {s}",
+        "sfence.vma",
+        "mv sp, {sp}",
+        "mv a0, {arg}",
         "mret",
-        e = in(reg) entry, s = in(reg) satp, sp = in(reg) user_rsp, arg = in(reg) arg,
+        ms = in(reg) ms,
+        e = in(reg) entry,
+        s = in(reg) satp,
+        sp = in(reg) user_rsp,
+        arg = in(reg) arg,
         options(noreturn),
     );
 }
