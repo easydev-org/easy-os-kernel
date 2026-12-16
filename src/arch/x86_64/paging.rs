@@ -145,6 +145,15 @@ pub fn probe_mapping(pml4: u64, vaddr: u64) -> Option<u64> {
     }
 }
 
+/// Full physical address (page base + low-12-bit offset) for `vaddr` in `pml4`,
+/// for cross-address-space supervisor access (SYS_SUP_READMEM/WRITEMEM).
+pub fn probe_paddr(pml4: u64, vaddr: u64) -> Option<u64> {
+    // probe_mapping returns the 4K leaf base, or (megapage base + in-megapage
+    // offset) for a huge page; OR-in the 4K offset uniformly so both cases land on
+    // the byte-exact physical address.
+    Some(probe_mapping(pml4, vaddr)? | (vaddr & 0xfff))
+}
+
 /// Read the raw leaf PTE for `vaddr` (includes permission bits), or None.
 pub fn probe_pte(pml4: u64, vaddr: u64) -> Option<u64> {
     let i4 = PageTable::idx(vaddr, 3);

@@ -161,6 +161,37 @@ pub const CR3_NOFLUSH: u64 = 1 << 63;
 pub unsafe fn invpcid_single(_pcid: u16) {}
 pub fn free_user_space(pml4: u64) { let _ = pml4; }
 pub fn probe_mapping(_pml4: u64, _vaddr: u64) -> Option<u64> { None }
+/// Full physical address for `vaddr` in the L0 table `l0` (TTBR0, T0SZ=16 => 4 KiB
+/// granule, 4 levels: L0..L3, VA bits [47:0]). Used by SYS_SUP_READMEM/WRITEMEM.
+pub fn probe_paddr(l0: u64, vaddr: u64) -> Option<u64> {
+    let i0 = ((vaddr >> 39) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i2 = ((vaddr >> 21) & 0x1ff) as usize;
+    let i3 = ((vaddr >> 12) & 0x1ff) as usize;
+    const VALID: u64 = 1;
+    const TABLE: u64 = 3; // bits[1:0]==0b11 for a table/last-level descriptor
+    unsafe {
+        let e0 = core::ptr::read_volatile((l0 as *const u64).add(i0));
+        if e0 & VALID == 0 { return None; }
+        let t1 = (e0 & 0x0000_FFFF_FFFF_F000) as *const u64;
+        let e1 = core::ptr::read_volatile(t1.add(i1));
+        if e1 & VALID == 0 { return None; }
+        if e1 & TABLE != TABLE { // 1 GiB block
+            return Some(((e1 & 0x0000_FFFF_C000_0000) | (vaddr & 0x3fff_ffff)));
+        }
+        let t2 = (e1 & 0x0000_FFFF_FFFF_F000) as *const u64;
+        let e2 = core::ptr::read_volatile(t2.add(i2));
+        if e2 & VALID == 0 { return None; }
+        if e2 & TABLE != TABLE { // 2 MiB block
+            return Some(((e2 & 0x0000_FFFF_FFE0_0000) | (vaddr & 0x1f_ffff)));
+        }
+        let t3 = (e2 & 0x0000_FFFF_FFFF_F000) as *const u64;
+        let e3 = core::ptr::read_volatile(t3.add(i3));
+        if e3 & VALID == 0 { return None; }
+        Some((e3 & 0x0000_FFFF_FFFF_F000) | (vaddr & 0xfff))
+    }
+}
+
 pub fn probe_pte(_pml4: u64, _vaddr: u64) -> Option<u64> { None }
 
 /// Map a user (EL0) page at `vaddr` -> `paddr`, splitting the covering L1 block into

@@ -82,6 +82,49 @@ fn copy_user_into(tid: usize, uva: u64, len: usize) -> Option<alloc::vec::Vec<u8
     }
 }
 
+/// Cross-address-space supervisor memory copy (SYS_SUP_READMEM/WRITEMEM).
+/// Copies `len` bytes between the parked guest `gtid`'s address space at `gva`
+/// and the CALLER's (supervisor's) user buffer at `ubuf`.
+///   to_guest == false : guest -> caller  (READMEM; supervisor reads guest args)
+///   to_guest == true  : caller -> guest  (WRITEMEM; supervisor writes guest bufs)
+/// Both sides are translated through their own page tables (probe_paddr), so this
+/// works while the supervisor runs in a different CR3/TTBR0/SATP than the guest —
+/// required for a functional unixulator translator. Returns bytes copied, or
+/// u64::MAX on any unmapped page.
+fn sup_copy_mem(gtid: usize, gva: u64, ubuf: u64, len: usize, to_guest: bool) -> u64 {
+    let me = sched::cur_tid();
+    if gtid == 0 || gtid >= crate::sched::MAX_TASKS || me == 0 { return u64::MAX; }
+    let gspace = crate::sched::task_run_info(gtid).0;
+    let uspace = crate::sched::task_run_info(me).0;
+    if gspace == 0 || uspace == 0 { return u64::MAX; }
+    let mut off = 0usize;
+    while off < len {
+        let gva_i = gva + off as u64;
+        let uva_i = ubuf + off as u64;
+        let gpa = match crate::arch::probe_paddr(gspace, gva_i) { Some(v) => v, None => return u64::MAX };
+        let upa = match crate::arch::probe_paddr(uspace, uva_i) { Some(v) => v, None => return u64::MAX };
+        // Copy up to the end of either current 4 KiB page so we never cross an
+        // unmapped boundary within one physical deref.
+        let chunk = core::cmp::min(
+            core::cmp::min(0x1000 - (gva_i & 0xfff) as usize, 0x1000 - (uva_i & 0xfff) as usize),
+            len - off,
+        );
+        for b in 0..chunk {
+            let gp = (gpa as usize + b) as *mut u8;
+            let up = (upa as usize + b) as *mut u8;
+            // SAFETY: both addresses are validated physical pages reachable via the
+            // kernel's identity map (x86/aarch64) or M-mode direct access (riscv).
+            unsafe {
+                if to_guest { core::ptr::write_volatile(gp, core::ptr::read_volatile(up)); }
+                else { core::ptr::write_volatile(up, core::ptr::read_volatile(gp)); }
+            }
+        }
+        off += chunk;
+    }
+    len as u64
+}
+
+
 pub const SYS_SPAWN: u64 = 50; // spawn a child from an ELF in caller memory: (ptr, len) -> tid
 pub const SYS_WAIT: u64 = 51; // wait for child tid=rdi; returns exit code
 pub const SYS_YIELD: u64 = 52; // yield CPU
@@ -111,11 +154,13 @@ pub const SYS_SPAWN_SUSPEND: u64 = 125; // spawn a child from an ELF but leave i
 pub const SYS_TASK_START: u64 = 126; // release a suspended task rdi to run -> 1/0
 pub const SYS_CAP_COPY_NAMED: u64 = 127; // (src_slot, target_tid, rights | name<<32) -> new slot; grants a cap tagged with a name-hash
 pub const SYS_CAP_FIND_NAME: u64 = 128; // (kind_tag, name_hash) -> slot; resolve a capability BY NAME (order-independent)
-// ---- Linux-syscall delegation (issue #4, option A) -------------------------
-pub const SYS_SET_LINUX_SUP: u64 = 129; // (tid, notif_slot) -> 1/0: caller supervises tid's Linux syscalls
-pub const SYS_SUP_GETREGS: u64  = 130; // (tid, gpr_idx) -> value (task parked in ST_LINUX_SYSCALL)
+// ---- Unix-syscall delegation (issue #4, option A) -------------------------
+pub const SYS_SET_UNIX_SUP: u64 = 129; // (tid, notif_slot) -> 1/0: caller supervises tid's Unix syscalls
+pub const SYS_SUP_GETREGS: u64  = 130; // (tid, gpr_idx) -> value (task parked in ST_UNIX_SYSCALL)
 pub const SYS_SUP_SETREGS: u64  = 131; // (tid, gpr_idx, value) -> 1/0
 pub const SYS_SUP_SET_RET: u64  = 132; // (tid, value) -> 1/0: set return reg (rax), advance RIP, resume
+pub const SYS_SUP_READMEM: u64  = 133; // (tid, guest_va, user_buf, len) -> bytes copied / u64::MAX
+pub const SYS_SUP_WRITEMEM: u64 = 134; // (tid, guest_va, user_buf, len) -> bytes copied / u64::MAX
 pub const SYS_SET_SUPERVISOR: u64 = 81; // make caller the fault supervisor of tid rdi (notif slot rsi)
 pub const SYS_FAULT_INFO: u64 = 82; // fault info of faulted task rdi -> u64[3] at rsi (addr,rip,err); returns 1/0
 pub const SYS_TASK_KILL: u64 = 83; // kill task rdi (supervisor action)
@@ -1588,17 +1633,28 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
                 None => u64::MAX,
             }
         }
-        SYS_SET_LINUX_SUP => {
-            sched::set_linux_sup(a0 as usize, a1 as i16) as u64
+        SYS_SET_UNIX_SUP => {
+            sched::set_unix_sup(a0 as usize, a1 as i16) as u64
         }
         SYS_SUP_GETREGS => {
-            sched::linux_get_reg(a0 as usize, a1 as usize).unwrap_or(u64::MAX)
+            sched::unix_get_reg(a0 as usize, a1 as usize).unwrap_or(u64::MAX)
         }
         SYS_SUP_SETREGS => {
-            sched::linux_set_reg(a0 as usize, a1 as usize, a2) as u64
+            sched::unix_set_reg(a0 as usize, a1 as usize, a2) as u64
         }
         SYS_SUP_SET_RET => {
-            sched::linux_set_ret_and_resume(a0 as usize, a1) as u64
+            sched::unix_set_ret_and_resume(a0 as usize, a1) as u64
+        }
+        SYS_SUP_READMEM => {
+            // Copy len bytes from tid's address space at guest_va into the CALLER's
+            // user buffer at a2. Lets a supervisor read a parked guest's arguments
+            // (write/openat path, read buffer) across address spaces.
+            sup_copy_mem(a0 as usize, a1, a2, a3 as usize, false)
+        }
+        SYS_SUP_WRITEMEM => {
+            // Copy len bytes from the CALLER's user buffer at a2 into tid's address
+            // space at guest_va (e.g. deliver read() results to a guest).
+            sup_copy_mem(a0 as usize, a1, a2, a3 as usize, true)
         }
         n => {
             serial::write_str("[mk]   unknown syscall ");

@@ -80,6 +80,17 @@ pub fn shared_va_stride() -> u64 { Impl::shared_va_stride() }
 #[inline]
 pub fn slot_window(i: u64) -> Option<(u64, u64)> { Impl::slot_window(i) }
 
+/// Full physical address (base + in-page offset) for `vaddr` in `space`, or None.
+/// Arch-neutral: used by cross-address-space supervisor access (READMEM/WRITEMEM).
+pub fn probe_paddr(space: u64, vaddr: u64) -> Option<u64> {
+    #[cfg(target_arch = "x86_64")]
+    { crate::arch::x86_64::paging::probe_paddr(space, vaddr) }
+    #[cfg(target_arch = "aarch64")]
+    { crate::arch::aarch64::paging::probe_paddr(space, vaddr) }
+    #[cfg(target_arch = "riscv64")]
+    { crate::arch::riscv64::paging::probe_paddr(space, vaddr) }
+}
+
 /// Halt this CPU until the next interrupt (arch-neutral; used by idle loops).
 #[inline]
 pub fn idle_halt() {
@@ -88,27 +99,27 @@ pub fn idle_halt() {
     #[cfg(target_arch = "riscv64")] unsafe { core::arch::asm!("wfi", options(nomem, nostack)); }
 }
 
-// ---- Linux-syscall delegation register indices (issue #4, option A) ----------
+// ---- Unix-syscall delegation register indices (issue #4, option A) ----------
 // A delegated task's saved register frame is a raw copy of its arch TrapFrame
 // words. These locate the return register and the program counter within it, plus
 // the syscall instruction length (to advance RIP past it on resume).
 #[cfg(target_arch = "x86_64")]
-pub const LINUX_RET_IDX: usize = 14; // TrapFrame.rax word index
+pub const UNIX_RET_IDX: usize = 14; // TrapFrame.rax word index
 #[cfg(target_arch = "x86_64")]
-pub const LINUX_PC_IDX: usize = 18;  // TrapFrame.rip word index
+pub const UNIX_PC_IDX: usize = 17;  // TrapFrame.rip word index (18 is cs)
 #[cfg(target_arch = "x86_64")]
-pub const LINUX_SYSCALL_LEN: u64 = 2; // int 0x80 / syscall = 2 bytes
+pub const UNIX_SYSCALL_LEN: u64 = 2; // int 0x80 / syscall = 2 bytes
 
 #[cfg(target_arch = "aarch64")]
-pub const LINUX_RET_IDX: usize = 0;  // x[0] (a0) is the first field of TrapFrame.x
+pub const UNIX_RET_IDX: usize = 0;  // x[0] (a0) is the first field of TrapFrame.x
 #[cfg(target_arch = "aarch64")]
-pub const LINUX_PC_IDX: usize = 31;  // elr (after x[0..31])
+pub const UNIX_PC_IDX: usize = 31;  // elr (after x[0..31])
 #[cfg(target_arch = "aarch64")]
-pub const LINUX_SYSCALL_LEN: u64 = 4; // svc #0
+pub const UNIX_SYSCALL_LEN: u64 = 4; // svc #0
 
 #[cfg(target_arch = "riscv64")]
-pub const LINUX_RET_IDX: usize = 9;  // regs[9] = x10 (a0)
+pub const UNIX_RET_IDX: usize = 9;  // regs[9] = x10 (a0)
 #[cfg(target_arch = "riscv64")]
-pub const LINUX_PC_IDX: usize = 31;  // mepc (after regs[0..31])
+pub const UNIX_PC_IDX: usize = 31;  // mepc (after regs[0..31])
 #[cfg(target_arch = "riscv64")]
-pub const LINUX_SYSCALL_LEN: u64 = 4; // ecall
+pub const UNIX_SYSCALL_LEN: u64 = 4; // ecall

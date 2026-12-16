@@ -370,19 +370,19 @@ fn words_apply(f: &mut TrapFrame, w: &[u64; 32]) {
 }
 
 fn syscall(f: &mut TrapFrame) {
-    // Linux-syscall delegation (issue #4, option A): if this task is a supervised
-    // Linux guest, do NOT run it as an easyos syscall. Park it with its register
+    // Unix-syscall delegation (issue #4, option A): if this task is a supervised
+    // Unix guest, do NOT run it as an easyos syscall. Park it with its register
     // frame so the supervisor can translate (nr,args)->ret; the supervisor resumes
     // it via SYS_SUP_SET_RET (which advances RIP past the syscall instruction).
     let tid = crate::sched::cur_tid();
-    if crate::sched::is_linux_guest(tid) {
+    if crate::sched::is_unix_guest(tid) {
         let w = trapwords(f);
-        if crate::sched::linux_syscall_park(&w) {
+        if crate::sched::unix_syscall_park(&w) {
             // Switch away. When the supervisor resumes us, this returns and we
             // reload the (supervisor-updated) frame, then iretq continues at the
             // advanced RIP with rax = the translated return value.
             crate::sched::schedule();
-            if let Some(sw) = crate::sched::linux_guest_frame(tid) {
+            if let Some(sw) = crate::sched::unix_guest_frame(tid) {
                 words_apply(f, &sw);
             }
             return;
