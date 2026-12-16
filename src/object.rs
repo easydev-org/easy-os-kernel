@@ -516,7 +516,7 @@ pub fn untyped_retype_region(untyped_id: u64, offset: u64, pages: usize) -> Opti
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, va_slot: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, va_slot: alloc_va_slot(),
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
