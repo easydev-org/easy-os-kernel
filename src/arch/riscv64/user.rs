@@ -27,6 +27,7 @@ pub unsafe fn enter_user_iretq(space: u64, entry: u64, user_rsp: u64, arg: u64) 
         "csrw mepc, {e}",
         "csrw satp, {s}",
         "sfence.vma",
+        "fence.i",              // I-cache coherence: user code was just written by stores
         "mv sp, {sp}",
         "mv a0, {arg}",
         "mret",
