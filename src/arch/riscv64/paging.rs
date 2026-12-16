@@ -167,3 +167,25 @@ pub fn map_device_user(pml4: u64, vaddr: u64, paddr: u64) {
     let _ = map_user_low(pml4, vaddr, paddr);
     unsafe { core::arch::asm!("sfence.vma", options(nomem, nostack)); }
 }
+
+/// Translate a user virtual address to a physical address by walking Sv39 `root`.
+/// Used to read user pointers from M-mode (which does not translate addresses).
+pub fn translate(root: u64, vaddr: u64) -> Option<u64> {
+    unsafe {
+        let i2 = ((vaddr >> 30) & 0x1ff) as usize;
+        let i1 = ((vaddr >> 21) & 0x1ff) as usize;
+        let i0 = ((vaddr >> 12) & 0x1ff) as usize;
+        let e2 = read_entry(root, i2);
+        if e2 & V == 0 || e2 & (R|W|X) != 0 { return None; }
+        let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+        let e1 = read_entry(l1, i1);
+        if e1 & V == 0 { return None; }
+        if e1 & (R|W|X) != 0 { // 2 MiB megapage
+            return Some((((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12) | (vaddr & 0x1f_ffff));
+        }
+        let l0 = ((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+        let e0 = read_entry(l0, i0);
+        if e0 & V == 0 { return None; }
+        Some((((e0 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12) | (vaddr & 0xfff))
+    }
+}

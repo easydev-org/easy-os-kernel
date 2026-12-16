@@ -53,6 +53,35 @@ pub const SYS_SEND_CAPS: u64 = 34; // send with a cap array: (ep, word, slotptr,
 pub const SYS_DEVICE_MAP: u64 = 40; // map a Device cap's MMIO window into caller (ring-3 driver)
 pub const SYS_SHARED_PHYS: u64 = 41; // get the physical address of a SharedPage cap (for DMA)
 pub const SYS_PLATFORM_DEVICE: u64 = 42; // mint a Device cap for virtio-mmio slot <rdi> into caller
+/// Copy `len` bytes from task `tid`'s user virtual address `uva` into a fresh
+/// kernel buffer. On riscv the kernel runs in M-mode which does not translate
+/// addresses, so it cannot dereference a user VA directly; walk the task's page
+/// table per page. (x86/aarch64 keep user VAs kernel-accessible via identity.)
+fn copy_user_into(tid: usize, uva: u64, len: usize) -> Option<alloc::vec::Vec<u8>> {
+    #[cfg(target_arch = "riscv64")]
+    {
+        let cr3 = crate::sched::task_run_info(tid).0;
+        let mut out = alloc::vec::Vec::with_capacity(len);
+        let mut off = 0usize;
+        while off < len {
+            let va = uva + off as u64;
+            let pa = crate::arch::riscv64::paging::translate(cr3, va)?;
+            let page_off = (va & 0xfff) as usize;
+            let chunk = core::cmp::min(0x1000 - page_off, len - off);
+            for k in 0..chunk { out.push(unsafe { core::ptr::read_volatile((pa as usize + page_off + k) as *const u8) }); }
+            off += chunk;
+        }
+        Some(out)
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let _ = tid;
+        let mut out = alloc::vec::Vec::with_capacity(len);
+        for i in 0..len { out.push(unsafe { core::ptr::read_volatile((uva as *const u8).add(i)) }); }
+        Some(out)
+    }
+}
+
 pub const SYS_SPAWN: u64 = 50; // spawn a child from an ELF in caller memory: (ptr, len) -> tid
 pub const SYS_WAIT: u64 = 51; // wait for child tid=rdi; returns exit code
 pub const SYS_YIELD: u64 = 52; // yield CPU
@@ -513,9 +542,12 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             if len == 0 || len > 8 * 1024 * 1024 {
                 u64::MAX
             } else {
-                let img = unsafe { core::slice::from_raw_parts(ptr, len) };
-                match sched::spawn_child(tid, img) {
-                    Some(c) => c as u64,
+                let _ = ptr;
+                match copy_user_into(tid, a0, len) {
+                    Some(buf) => match sched::spawn_child(tid, &buf) {
+                        Some(c) => c as u64,
+                        None => u64::MAX,
+                    },
                     None => u64::MAX,
                 }
             }
@@ -669,9 +701,12 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             if len == 0 || len > 8 * 1024 * 1024 {
                 u64::MAX
             } else {
-                let img = unsafe { core::slice::from_raw_parts(ptr, len) };
-                match sched::spawn_child_suspended(tid, img) {
-                    Some(c) => c as u64,
+                let _ = ptr;
+                match copy_user_into(tid, a0, len) {
+                    Some(buf) => match sched::spawn_child_suspended(tid, &buf) {
+                        Some(c) => c as u64,
+                        None => u64::MAX,
+                    },
                     None => u64::MAX,
                 }
             }
