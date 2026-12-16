@@ -181,11 +181,11 @@ pub fn translate(root: u64, vaddr: u64) -> Option<u64> {
         let e1 = read_entry(l1, i1);
         if e1 & V == 0 { return None; }
         if e1 & (R|W|X) != 0 { // 2 MiB megapage
-            return Some((((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12) | (vaddr & 0x1f_ffff));
+            // megapage: page base = 2MiB-aligned physical (drop the in-megapage offset)
         }
         let l0 = ((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
         let e0 = read_entry(l0, i0);
         if e0 & V == 0 { return None; }
-        Some((((e0 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12) | (vaddr & 0xfff))
+        Some(((e0 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12)
     }
 }
