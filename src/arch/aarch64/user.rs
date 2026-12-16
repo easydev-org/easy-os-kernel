@@ -26,7 +26,7 @@ pub unsafe fn enter_user_iretq(space: u64, entry: u64, user_rsp: u64, arg: u64) 
     );
 }
 
-const USER_STACK_PAGES: u64 = 32; // 128 KiB
+const USER_STACK_PAGES: u64 = 512; // 2 MiB: netstack/smoltcp + compositors need a deep stack (128 KiB overflowed smoltcp state on arm)
 
 pub fn build_from_segments(segs: &[crate::sched::Seg], _stack_top: u64) -> Option<u64> {
     use crate::arch::aarch64::paging as pg;
