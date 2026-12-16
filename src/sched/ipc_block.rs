@@ -1151,6 +1151,11 @@ pub fn map_region_with_rights(tid: usize, id: u64, rights: Rights) -> Option<u64
             );
         }
     }
+    // aarch64: map_page no longer flushes per page (bulk maps are huge), so flush
+    // once for the whole region here. x86 flushes per page via invlpg in map_page, so
+    // a bulk reload here would clobber its PCID-tagged space mid-operation.
+    #[cfg(target_arch = "aarch64")]
+    crate::arch::tlb_flush_all();
     Some(va)
 }
 

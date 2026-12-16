@@ -118,9 +118,11 @@ pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
             if flags & PTE_WRITE == 0 { /* read-only: leave AP[2]=0 means RW at EL1; full RO needs UXN/AP2 */ }
             write_entry(l3, i3, d);
         }
-        // Invalidate TLB (a PL1&0 all-E1 range flush) so a stale fault entry from an
-        // earlier access to this VA cannot shadow the new mapping (x86 does invlpg).
-        core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
+        // NOTE: no per-page full TLB flush here. map_page is called once per page by
+        // bulk region maps (a 1 GiB region = 262144 pages); a `tlbi vmalle1` on every
+        // page was O(n) full flushes and hung the boot. The bulk mapper
+        // (sched::map_region_with_rights) issues ONE flush after its loop.
+        core::arch::asm!("dsb sy", "isb", options(nomem, nostack));
     }
 }
 

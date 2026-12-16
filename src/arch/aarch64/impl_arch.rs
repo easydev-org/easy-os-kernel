@@ -26,6 +26,7 @@ impl Arch for AArch64 {
     fn free_user_space(space: u64) { crate::arch::aarch64::paging::free_user_space(space) }
 
     fn region_va_base() -> u64 { crate::arch::aarch64::user::REGION_VA_BASE }
+    fn tlb_flush_all() { unsafe { core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack)); } }
     fn shared_va_base() -> u64 { crate::arch::aarch64::user::SHARED_VA_BASE }
     fn shared_va_stride() -> u64 { crate::arch::aarch64::user::SHARED_VA_STRIDE }
 

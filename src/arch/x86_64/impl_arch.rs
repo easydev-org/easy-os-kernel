@@ -52,6 +52,10 @@ impl Arch for X86_64 {
     fn region_va_base() -> u64 {
         crate::user::REGION_VA_BASE
     }
+    fn tlb_flush_all() {
+        // Reload CR3 (no PCID tag) to flush the non-global TLB for the current space.
+        unsafe { crate::arch::x86_64::paging::load_cr3(crate::arch::x86_64::paging::read_cr3() & !0xfff); }
+    }
     fn shared_va_base() -> u64 {
         crate::user::SHARED_VA_BASE
     }

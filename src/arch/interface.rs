@@ -31,6 +31,7 @@ pub trait Arch {
     fn free_user_space(space: u64);
 
     fn region_va_base() -> u64;
+    fn tlb_flush_all();
     fn shared_va_base() -> u64;
     fn shared_va_stride() -> u64;
 
@@ -69,6 +70,7 @@ pub fn read_space() -> u64 { Impl::read_space() }
 pub fn free_user_space(space: u64) { Impl::free_user_space(space) }
 #[inline]
 pub fn region_va_base() -> u64 { Impl::region_va_base() }
+pub fn tlb_flush_all() { Impl::tlb_flush_all() }
 #[inline]
 pub fn shared_va_base() -> u64 { Impl::shared_va_base() }
 #[inline]

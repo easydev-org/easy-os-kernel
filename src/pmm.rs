@@ -28,6 +28,13 @@ pub fn ram_top() -> u64 { unsafe { RAM_TOP } }
 
 static mut BITMAP: Bitmap = Bitmap { bits: core::ptr::null_mut(), cap_frames: 0, total: 0, free: 0 };
 
+/// Rotating allocation cursor: the frame index to start the next alloc_frame scan
+/// from. Without it, alloc_frame scanned from frame 0 on every call, so allocating N
+/// frames (e.g. init's 1 GiB guest region = 262144 frames) was O(N*cap_frames) — a
+/// multi-billion-bit-test hang under TCG. Starting each scan where the last ended
+/// makes a bulk allocation O(cap_frames) total.
+static mut ALLOC_CURSOR: usize = 0;
+
 static LOCK: AtomicBool = AtomicBool::new(false);
 
 fn lock() {
@@ -120,12 +127,21 @@ pub fn alloc_frame() -> Option<u64> {
     let mut found = None;
     unsafe {
         if BITMAP.free > 0 {
-            for f in 0..BITMAP.cap_frames {
-                if bit_get(f) == false {
-                    bit_set(f);
-                    BITMAP.free -= 1;
-                    found = Some((f * FRAME_SIZE) as u64);
-                    break;
+            let cap = BITMAP.cap_frames;
+            if cap > 0 {
+                let start = ALLOC_CURSOR % cap;
+                // Scan from the cursor forward (wrapping once) to the first free frame.
+                let mut i = 0usize;
+                while i < cap {
+                    let f = { let x = start + i; if x >= cap { x - cap } else { x } };
+                    if bit_get(f) == false {
+                        bit_set(f);
+                        BITMAP.free -= 1;
+                        found = Some((f * FRAME_SIZE) as u64);
+                        ALLOC_CURSOR = f + 1;
+                        break;
+                    }
+                    i += 1;
                 }
             }
         }
