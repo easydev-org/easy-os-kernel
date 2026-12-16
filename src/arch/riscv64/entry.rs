@@ -25,6 +25,15 @@ _start:
     // mtvec = trap_vector (direct mode)
     la t0, trap_vector
     csrw mtvec, t0
+    // PMP: with -bios none nothing configures PMP, and RISC-V denies U-mode access
+    // to any physical memory unless a matching PMP entry allows it. Grant R/W/X to
+    // the whole address space with NAPOT entry 0 (0x3fffffffffffffff = all memory),
+    // cfg = R|W|X|A=NAPOT (0x0F... A=NAPOT is 0b11 => 0x1F). This is the usual
+    // "no protection" brings up U-mode. Done before enabling translation.
+    li t0, 0x3FFFFFFFFFFFFFFF
+    csrw pmpaddr0, t0
+    li t0, 0x1F
+    csrw pmpcfg0, t0
     // a1 holds the DTB physical address at boot (qemu).
     mv s0, a1
     call kmain_rv
