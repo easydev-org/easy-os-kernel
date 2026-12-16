@@ -65,6 +65,8 @@ pub fn build_from_segments(segs: &[crate::sched::Seg], _stack_top: u64) -> Optio
         let _ = pg::map_user_low(root, stack_lo + o, stack_phys + o);
         o += pg::PAGE;
     }
+    // Shared read-only clock page into every task (matches x86's user::build).
+    crate::clock::map_into(root);
     Some(root)
 }
 
@@ -91,5 +93,7 @@ pub fn build(image: &[u8]) -> Option<(u64, u64)> {
         let _ = pg::map_user_low(root, stack_lo + o, stack_phys + o);
         o += pg::PAGE;
     }
+    // Shared read-only clock page (see build_from_segments).
+    crate::clock::map_into(root);
     Some((root, entry))
 }
