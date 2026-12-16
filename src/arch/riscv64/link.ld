@@ -17,12 +17,14 @@ SECTIONS {
     __bss_end = .;
   }
 
-  . = ALIGN(4096);
-  __kernel_end = .;
-
+  /* Boot stack, then __kernel_end AFTER it so the PMM bitmap (allocated just above
+     __kernel_end) never overlaps the kernel stack. */
   . = ALIGN(16);
   . += 0x10000;
   _stack_top = .;
+
+  . = ALIGN(4096);
+  __kernel_end = .;
 
   /DISCARD/ : {
     *(.comment)
