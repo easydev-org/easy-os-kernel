@@ -20,7 +20,8 @@ _start:
     // kernel stack when a trap arrives from U-mode (riscv has no automatic
     // kernel-stack switch, unlike x86 TSS / aarch64 SP_EL1).
     la sp, _stack_top
-    csrw mscratch, sp
+    la t0, _exc_stack_top
+    csrw mscratch, t0
     // mtvec = trap_vector (direct mode)
     la t0, trap_vector
     csrw mtvec, t0

@@ -23,6 +23,12 @@ SECTIONS {
   . += 0x10000;
   _stack_top = .;
 
+  /* Dedicated M-mode trap/exception stack, separate from the boot stack so an
+     mscratch stack-swap on trap never collides with the interrupted kernel frame. */
+  . = ALIGN(16);
+  . += 0x10000;
+  _exc_stack_top = .;
+
   . = ALIGN(4096);
   __kernel_end = .;
 
