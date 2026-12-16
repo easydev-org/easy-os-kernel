@@ -1253,6 +1253,20 @@ pub fn unix_guest_frame(tid: usize) -> Option<[u64; 32]> {
     Some(t.unix_frame)
 }
 
+/// The supervisor-updated register frame to apply when a delegated guest RESUMES
+/// (issue #6). Unlike `unix_guest_frame`, this does NOT gate on state: by the time
+/// the guest's shim resumes from `schedule()`, the supervisor's SYS_SUP_SET_RET has
+/// already flipped the task to ST_RUNNABLE, so a state-gated read returned None and
+/// the translated %rax / advanced PC were silently dropped. Here we return the
+/// frame for any live delegated guest; the shim only calls this right after its own
+/// park+resume, so the frame is exactly the one the supervisor wrote.
+pub fn unix_resume_frame(tid: usize) -> Option<[u64; 32]> {
+    if tid == 0 || tid >= MAX_TASKS { return None; }
+    let t = task(tid);
+    if t.unix_sup < 0 { return None; }
+    Some(t.unix_frame)
+}
+
 /// SYS_SUP_SET_RET: set the guest's return register, advance its saved RIP past the
 /// syscall instruction, and resume it. Returns true on success.
 pub fn unix_set_ret_and_resume(tid: usize, val: u64) -> bool {

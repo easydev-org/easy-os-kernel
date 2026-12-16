@@ -382,7 +382,10 @@ fn syscall(f: &mut TrapFrame) {
             // reload the (supervisor-updated) frame, then iretq continues at the
             // advanced RIP with rax = the translated return value.
             crate::sched::schedule();
-            if let Some(sw) = crate::sched::unix_guest_frame(tid) {
+            // Apply the supervisor-updated frame (translated %rax + RIP nudged past
+            // the syscall) exactly once, unconditionally: SYS_SUP_SET_RET already
+            // flipped us to ST_RUNNABLE, so a state-gated read would miss it (#6).
+            if let Some(sw) = crate::sched::unix_resume_frame(tid) {
                 words_apply(f, &sw);
             }
             return;
