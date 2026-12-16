@@ -208,6 +208,22 @@ pub extern "C" fn svc_handler(f: &mut TrapFrame) -> *mut TrapFrame {
         // schedule() never returns here for us.
         return f as *mut TrapFrame;
     }
+    let tid = crate::sched::cur_tid();
+    // Unix-syscall delegation (issue #4/#6): same park/resume semantics as x86.
+    if crate::sched::is_unix_guest(tid) {
+        // aarch64 TrapFrame: x[0..30] are words 0..30, elr is word 31.
+        let mut w = [0u64; 32];
+        for i in 0..31 { w[i] = f.x[i]; }
+        w[31] = f.elr;
+        if crate::sched::unix_syscall_park(&w) {
+            crate::sched::schedule();
+            if let Some(sw) = crate::sched::unix_resume_frame(tid) {
+                for i in 0..31 { f.x[i] = sw[i]; }
+                f.elr = sw[31];
+            }
+            return f as *mut TrapFrame;
+        }
+    }
     let num = f.x[8];
     let ret = crate::syscall::dispatch(num, f.x[0], f.x[1], f.x[2], f.x[3]);
     f.x[0] = ret;

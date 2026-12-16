@@ -194,6 +194,23 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
         return f;
     }
     if cause == MCAUSE_ECALL_U {
+        let tid = crate::sched::cur_tid();
+        // Unix-syscall delegation (issue #4/#6): a supervised guest's ecall is NOT
+        // dispatched as an easyos syscall — park it with its register frame, let the
+        // supervisor translate, then apply the frame on resume.
+        if crate::sched::is_unix_guest(tid) {
+            let mut w = [0u64; 32];
+            for i in 0..31 { w[i] = f.regs[i]; }
+            w[31] = f.mepc;
+            if crate::sched::unix_syscall_park(&w) {
+                crate::sched::schedule();
+                if let Some(sw) = crate::sched::unix_resume_frame(tid) {
+                    for i in 0..31 { f.regs[i] = sw[i]; }
+                    f.mepc = sw[31];
+                }
+                return f;
+            }
+        }
         let num = f.x(17); // a7
         let ret = crate::syscall::dispatch(num, f.x(10), f.x(11), f.x(12), f.x(13));
         f.set_x(10, ret);
