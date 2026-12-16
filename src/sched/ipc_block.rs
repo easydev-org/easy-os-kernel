@@ -129,6 +129,12 @@ fn check_ep_cap(tid: usize, idx: u64, need: Rights) -> bool {
 /// Install a set of transferred caps into a task's table; record the first slot.
 fn install_xfer(tid: usize, xfer: &CapXfer, from: usize) {
     let rt = task_mut(tid);
+    // Clear the "last received cap" FIRST: if this message carries no caps, the
+    // caller's last_cap_slot() must report none, not a STALE slot from an earlier
+    // message. Under concurrent sessions (e.g. sqfs serve_server_session with 2
+    // clients) a stale slot made the server read the wrong shared buffer -> fault.
+    rt.last_recv_slot = -1;
+    rt.has_cap = false;
     let mut first = -1i16;
     for i in 0..xfer.n {
         let c = xfer.caps[i];
