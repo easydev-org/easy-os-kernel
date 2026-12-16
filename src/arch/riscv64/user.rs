@@ -15,8 +15,9 @@ pub unsafe fn enter_user_iretq(space: u64, entry: u64, user_rsp: u64, arg: u64) 
     core::arch::asm!("csrr {}, satp", out(reg) satp);
     core::arch::asm!(
         "csrw mepc, {e}",
-        "li t0, (1<<7)", "csrs mstatus, t0",       // MPIE=1
-        "li t0, (3<<11)", "csrc mstatus, t0",      // MPP=U (00)
+        "li t0, 8", "csrc mstatus, t0",            // clear MIE (bit3): no IRQ until mret
+        "li t0, 128", "csrs mstatus, t0",          // MPIE=1 (bit7) -> IRQ enabled in U
+        "li t0, 6144", "csrc mstatus, t0",         // MPP=U: clear bits 11,12
         "csrw satp, {s}", "sfence.vma",
         "mv sp, {sp}", "mv a0, {arg}",
         "mret",
