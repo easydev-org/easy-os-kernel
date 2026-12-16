@@ -29,7 +29,7 @@ const G: u64 = 1 << 5;
 const A: u64 = 1 << 6;
 const D: u64 = 1 << 7;
 
-fn pte_ppn(pa: u64) -> u64 { (pa >> 12) & 0x0000_000F_FFFF_FFFF }
+fn pte_ppn(pa: u64) -> u64 { (pa >> 12) & 0x0000_0FFF_FFFF_FFFF }
 
 fn alloc_frame() -> Option<u64> { crate::pmm::alloc_frame() }
 pub fn alloc_frame_zeroed() -> Option<u64> {
@@ -79,7 +79,7 @@ unsafe fn walk_to_l0(root: u64, vaddr: u64) -> Option<(u64, usize)> {
     // L2 -> L1
     let mut e = read_entry(root, i2);
     let l1 = if e & V != 0 && (e & (R|W|X)) == 0 {
-        ((e >> 10) & 0x0000_000F_FFFF_FFFF) << 12
+        ((e >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12
     } else {
         let t = alloc_frame()?; zero_table(t);
         write_entry(root, i2, (pte_ppn(t) << 10) | V); t
@@ -87,7 +87,7 @@ unsafe fn walk_to_l0(root: u64, vaddr: u64) -> Option<(u64, usize)> {
     // L1 -> L0
     e = read_entry(l1, i1);
     let l0 = if e & V != 0 && (e & (R|W|X)) == 0 {
-        ((e >> 10) & 0x0000_000F_FFFF_FFFF) << 12
+        ((e >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12
     } else {
         let t = alloc_frame()?; zero_table(t);
         write_entry(l1, i1, (pte_ppn(t) << 10) | V); t
