@@ -19,7 +19,14 @@ case "$ARCH" in
       -C link-arg=-static \
       -o "$OUT" src/main.rs
     ;;
-  *) echo "unknown arch: $ARCH (only aarch64 full kernel is wired) " >&2; exit 2 ;;
+  riscv64)
+    rustc --edition 2021 --target riscv64gc-unknown-none-elf \
+      -C opt-level=2 -C panic=abort \
+      -C link-arg=-Tsrc/arch/riscv64/link.ld -C link-arg=-nostdlib \
+      -C link-arg=-static \
+      -o "$OUT" src/main.rs
+    ;;
+  *) echo "unknown arch: $ARCH (aarch64/riscv64 wired)" >&2; exit 2 ;;
 esac
 echo "[build-full-arch] $ARCH -> $OUT"
 ls -l "$OUT"

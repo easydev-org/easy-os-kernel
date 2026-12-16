@@ -42,6 +42,8 @@ pub trait Arch {
 use crate::arch::x86_64::X86_64 as Impl;
 #[cfg(target_arch = "aarch64")]
 use crate::arch::aarch64::AArch64 as Impl;
+#[cfg(target_arch = "riscv64")]
+use crate::arch::riscv64::Riscv64 as Impl;
 
 // ---- free-function forwarders so the core can call crate::arch::map_page(..) ----
 // (Delegating to Impl avoids naming the concrete arch at every call site.)
@@ -83,4 +85,5 @@ pub fn slot_window(i: u64) -> Option<(u64, u64)> { Impl::slot_window(i) }
 pub fn idle_halt() {
     #[cfg(target_arch = "x86_64")] unsafe { core::arch::asm!("hlt", options(nomem, nostack)); }
     #[cfg(target_arch = "aarch64")] unsafe { core::arch::asm!("wfe", options(nomem, nostack)); }
+    #[cfg(target_arch = "riscv64")] unsafe { core::arch::asm!("wfi", options(nomem, nostack)); }
 }

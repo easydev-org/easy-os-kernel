@@ -1,0 +1,162 @@
+//! riscv64 Sv39 page tables (3-level, 4 KiB granule, 39-bit VA). Same API as the
+//! x86/aarch64 paging.rs so the shared core (object/sched/syscall) is unchanged.
+//! The "space" handle is the physical address of the L2 (top) table (analogous to CR3).
+//!
+//! Sv39 PTE: bit0 V, bit1 R, bit2 W, bit3 X, bit4 U, bit5 G, bit7 D, bit6 A,
+//! bits[53:10] PPN. A leaf has R|W|X != 0; a non-leaf (pointer) has them 0.
+//! VA layout at 39 bits: [38:30]=L2 idx, [29:21]=L1 idx, [20:12]=L0 idx, [11:0]=offset.
+
+pub const PAGE: u64 = 4096;
+pub const PTE_PRESENT: u64 = 1 << 0;
+pub const PTE_WRITE: u64 = 1 << 1;
+pub const PTE_USER: u64 = 1 << 2;
+pub const PTE_UNCACHED: u64 = 1 << 5; // VMAttribute (riscv has no per-page cache attr here; ignored)
+pub const PTE_PWT: u64 = 1 << 3;
+pub const PTE_PCD: u64 = 1 << 4;
+pub const PTE_HUGE: u64 = 1 << 7;
+pub const PTE_GLOBAL: u64 = 1 << 8;
+pub const PTE_NX: u64 = 1 << 63;
+
+pub const ENTRIES: usize = 512;
+
+// Sv39 PTE bits.
+const V: u64 = 1 << 0;
+const R: u64 = 1 << 1;
+const W: u64 = 1 << 2;
+const X: u64 = 1 << 3;
+const U: u64 = 1 << 4;
+const G: u64 = 1 << 5;
+const A: u64 = 1 << 6;
+const D: u64 = 1 << 7;
+
+fn pte_ppn(pa: u64) -> u64 { (pa >> 12) & 0x0000_000F_FFFF_FFFF }
+
+fn alloc_frame() -> Option<u64> { crate::pmm::alloc_frame() }
+pub fn alloc_frame_zeroed() -> Option<u64> {
+    let f = alloc_frame()?;
+    unsafe { core::ptr::write_bytes(f as *mut u8, 0, 0x1000) };
+    Some(f)
+}
+fn zero_table(pa: u64) { unsafe { core::ptr::write_bytes(pa as *mut u8, 0, 0x1000) } }
+
+unsafe fn read_entry(table: u64, i: usize) -> u64 { core::ptr::read_volatile((table + (i as u64) * 8) as *const u64) }
+unsafe fn write_entry(table: u64, i: usize, v: u64) { core::ptr::write_volatile((table + (i as u64) * 8) as *mut u64, v) }
+
+/// Build a fresh top (L2) table with a 1 GiB identity map of the low address space
+/// (device + kernel RAM) using megapage leaves, then (below) finer user maps.
+pub fn new_kernel_space() -> u64 {
+    let l2 = alloc_frame().unwrap_or(0x8020_0000);
+    zero_table(l2);
+    // Identity-map the low 1 GiB with an L2->L1 table of 2 MiB megapages.
+    let l1 = alloc_frame().unwrap_or(0x8020_1000);
+    zero_table(l1);
+    unsafe {
+        // L2[0] -> L1 table (non-leaf: V only).
+        write_entry(l2, 0, (pte_ppn(l1) << 10) | V);
+        let mut i = 0usize;
+        while i < 512 {
+            // 2 MiB leaf: R|W|X|A|D|G for the whole identity window.
+            let pa = (i as u64) * 0x20_0000;
+            write_entry(l1, i, (pte_ppn(pa) << 10) | V | R | W | X | A | D | G);
+            i += 1;
+        }
+    }
+    l2
+}
+
+/// Walk/create L2->L1->L0 for `vaddr`; returns (L0 table phys, L0 index).
+unsafe fn walk_to_l0(root: u64, vaddr: u64) -> Option<(u64, usize)> {
+    let i2 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 21) & 0x1ff) as usize;
+    let i0 = ((vaddr >> 12) & 0x1ff) as usize;
+    // L2 -> L1
+    let mut e = read_entry(root, i2);
+    let l1 = if e & V != 0 && (e & (R|W|X)) == 0 {
+        ((e >> 10) & 0x0000_000F_FFFF_FFFF) << 12
+    } else {
+        let t = alloc_frame()?; zero_table(t);
+        write_entry(root, i2, (pte_ppn(t) << 10) | V); t
+    };
+    // L1 -> L0
+    e = read_entry(l1, i1);
+    let l0 = if e & V != 0 && (e & (R|W|X)) == 0 {
+        ((e >> 10) & 0x0000_000F_FFFF_FFFF) << 12
+    } else {
+        let t = alloc_frame()?; zero_table(t);
+        write_entry(l1, i1, (pte_ppn(t) << 10) | V); t
+    };
+    Some((l0, i0))
+}
+
+pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
+    unsafe {
+        if let Some((l0, i0)) = walk_to_l0(pml4, vaddr) {
+            let mut d = (pte_ppn(paddr) << 10) | V | R | W | X | A | D;
+            if flags & PTE_USER != 0 { d |= U; }
+            if flags & PTE_WRITE == 0 { d &= !W; }
+            write_entry(l0, i0, d);
+        }
+        core::arch::asm!("sfence.vma", options(nomem, nostack));
+    }
+}
+
+pub fn map_range(pml4: u64, vaddr: u64, paddr: u64, len: u64, flags: u64) {
+    let mut o = 0u64;
+    while o < len { map_page(pml4, vaddr + o, paddr + o, flags); o += PAGE; }
+}
+pub fn map_identity_range(pml4: u64, from: u64, to: u64) {
+    let mut a = from & !0xfff;
+    while a < to { map_page(pml4, a, a, PTE_PRESENT | PTE_WRITE); a += PAGE; }
+}
+pub fn map_mmio(pml4: u64, paddr: u64) { map_page(pml4, paddr, paddr, PTE_PRESENT | PTE_WRITE); }
+pub fn map_mmio_user(pml4: u64, vaddr: u64, paddr: u64) { map_device_user(pml4, vaddr, paddr); }
+
+pub fn unmap_frame(_pml4: u64, _frame: u64) -> usize { 0 }
+
+/// The "CR3" handle: physical address of the L2 top table. Read satp (PPN<<12).
+pub fn read_cr3() -> u64 {
+    let s: u64;
+    unsafe { core::arch::asm!("csrr {}, satp", out(reg) s, options(nomem, nostack)); }
+    (s & 0x0FFF_FFFF_FFFF) << 12
+}
+pub unsafe fn load_cr3(pml4: u64) {
+    // satp = MODE(8=Sv39)<<60 | ASID<<44 | PPN. ASID 0; PPU = pml4>>12.
+    let satp = (8u64 << 60) | ((pml4 >> 12) & 0x0FFF_FFFF_FFFF);
+    core::arch::asm!("csrw satp, {}", "sfence.vma", in(reg) satp, options(nomem, nostack));
+}
+pub fn current_pcid() -> u16 { 0 }
+pub unsafe fn load_cr3_pcid(pml4: u64, _pcid: u16) { load_cr3(pml4) }
+pub fn cr3_value(pml4: u64, _pcid: u16) -> u64 { pml4 }
+pub const CR3_NOFLUSH: u64 = 1 << 63;
+pub unsafe fn invpcid_single(_pcid: u16) {}
+pub fn free_user_space(_pml4: u64) {}
+pub fn probe_mapping(_pml4: u64, _vaddr: u64) -> Option<u64> { None }
+pub fn probe_pte(_pml4: u64, _vaddr: u64) -> Option<u64> { None }
+
+/// Map a user page (U-mode) at `vaddr`->`paddr`, normal RWX.
+pub fn map_user_low(root: u64, vaddr: u64, paddr: u64) -> Option<()> {
+    unsafe {
+        if let Some((l0, i0)) = walk_to_l0(root, vaddr) {
+            let d = (pte_ppn(paddr) << 10) | V | R | W | X | A | D | U;
+            write_entry(l0, i0, d);
+            core::arch::asm!("sfence.vma", options(nomem, nostack));
+        }
+    }
+    Some(())
+}
+
+/// Enable Sv39 paging: build a fresh root (1 GiB identity), install satp, sfence.
+pub fn mmu_on() {
+    let root = new_kernel_space();
+    unsafe { load_cr3(root); }
+}
+
+pub fn new_l1_space() -> u64 { new_kernel_space() }
+pub fn map_user_l1(root: u64, vaddr: u64, paddr: u64) { let _ = map_user_low(root, vaddr, paddr); }
+
+/// Map a Device MMIO window into a user address space (identity/dev attrs — riscv
+/// has no separate device memory type here, so it is the same as a user map).
+pub fn map_device_user(pml4: u64, vaddr: u64, paddr: u64) {
+    let _ = map_user_low(pml4, vaddr, paddr);
+    unsafe { core::arch::asm!("sfence.vma", options(nomem, nostack)); }
+}

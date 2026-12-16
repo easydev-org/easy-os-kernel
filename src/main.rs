@@ -14,6 +14,8 @@ pub(crate) use arch::x86_64::{arch_asm, boot, acpi, ioapic, cpu, paging, percpu,
 
 #[cfg(target_arch = "aarch64")]
 pub(crate) use arch::aarch64::{arch_asm, boot, acpi, ioapic, cpu, paging, percpu, smp, gdt, idt, timer, serial, user, vmx, vmm, platform};
+#[cfg(target_arch = "riscv64")]
+pub(crate) use arch::riscv64::{arch_asm, boot, acpi, ioapic, cpu, paging, percpu, smp, gdt, idt, timer, serial, user, vmx, vmm, platform};
 mod boot_task;
 mod cpio_ro;
 mod cap;

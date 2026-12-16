@@ -533,6 +533,70 @@ extern "C" {
                       meta: *const SwitchMeta);
 }
 
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    r#"
+    .section .text
+    // fn switch_context(old_sp, new_sp, old_fpu, new_fpu, *meta)
+    //   a0=old_sp  a1=new_sp  a2/a3 unused  a4=*meta
+    // Saves callee-saved s0..s11 (x8,x9,x18..x27) + ra (x1) + sp into *old_sp,
+    // installs new_sp, writes satp from meta.cr3 (if nonzero), restores.
+    .global switch_context
+switch_context:
+    addi sp, sp, -112
+    sd ra,   0(sp)
+    sd s0,   8(sp)
+    sd s1,  16(sp)
+    sd s2,  24(sp)
+    sd s3,  32(sp)
+    sd s4,  40(sp)
+    sd s5,  48(sp)
+    sd s6,  56(sp)
+    sd s7,  64(sp)
+    sd s8,  72(sp)
+    sd s9,  80(sp)
+    sd s10, 88(sp)
+    sd s11, 96(sp)
+    mv t0, sp
+    sd t0, 0(a0)         // *old_sp = current sp
+    mv sp, a1            // switch to new task's stack
+    // Load incoming task's satp from meta.cr3 (0 = skip).
+    ld t0, 0(a4)
+    beqz t0, 1f
+    // satp = MODE(8=Sv39)<<60 | PPN. cr3 is already a phys root; set satp.
+    li t1, 8
+    slli t1, t1, 60
+    srli t2, t0, 12
+    li t3, 0x0FFFFFFFFFFFF
+    and t2, t2, t3
+    or t1, t1, t2
+    csrw satp, t1
+    sfence.vma
+1:
+    ld ra,   0(sp)
+    ld s0,   8(sp)
+    ld s1,  16(sp)
+    ld s2,  24(sp)
+    ld s3,  32(sp)
+    ld s4,  40(sp)
+    ld s5,  48(sp)
+    ld s6,  56(sp)
+    ld s7,  64(sp)
+    ld s8,  72(sp)
+    ld s9,  80(sp)
+    ld s10, 88(sp)
+    ld s11, 96(sp)
+    addi sp, sp, 112
+    ret
+"#
+);
+
+#[cfg(target_arch = "riscv64")]
+extern "C" {
+    fn switch_context(old_sp: *mut u64, new_sp: u64, old_fpu: *mut u8, new_fpu: *const u8,
+                      meta: *const SwitchMeta);
+}
+
 // ---- Task bootstrap: first code a freshly scheduled task runs (in ring 0). ----
 #[no_mangle]
 pub extern "C" fn task_bootstrap() -> ! {
@@ -1320,6 +1384,8 @@ pub fn run() {
     unsafe { asm!("mov {}, rsp", out(reg) boot_rsp, options(nostack, preserves_flags)) };
     #[cfg(target_arch = "aarch64")]
     unsafe { asm!("mov {}, sp", out(reg) boot_rsp, options(nostack, preserves_flags)) };
+    #[cfg(target_arch = "riscv64")]
+    unsafe { asm!("mv {}, sp", out(reg) boot_rsp, options(nostack, preserves_flags)) };
     let me = crate::smp::this_cpu();
     unsafe {
         task_mut(0).state = ST_RUNNABLE;

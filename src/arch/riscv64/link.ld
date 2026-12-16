@@ -17,6 +17,9 @@ SECTIONS {
     __bss_end = .;
   }
 
+  . = ALIGN(4096);
+  __kernel_end = .;
+
   . = ALIGN(16);
   . += 0x10000;
   _stack_top = .;
