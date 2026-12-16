@@ -16,8 +16,11 @@ _start:
     // Only hart 0 boots; park the rest (mhartid in a0 is not meaningful for smp yet).
     csrr t0, mhartid
     bnez t0, park
-    // sp = _stack_top
+    // sp = _stack_top; also keep it in mscratch so trap_vector can swap to a
+    // kernel stack when a trap arrives from U-mode (riscv has no automatic
+    // kernel-stack switch, unlike x86 TSS / aarch64 SP_EL1).
     la sp, _stack_top
+    csrw mscratch, sp
     // mtvec = trap_vector (direct mode)
     la t0, trap_vector
     csrw mtvec, t0
@@ -30,6 +33,11 @@ park:
 
     .balign 4
 trap_vector:
+    // riscv traps do not switch stacks. Swap the interrupted sp into mscratch and
+    // take the kernel stack from it, so the trap frame is always built on the
+    // kernel stack (a trap from U-mode otherwise saves onto the user stack, which
+    // is unmapped in M-mode -> store fault / recursion).
+    csrrw sp, mscratch, sp
     // Save x1..x31 (regs[0..30], where regs[1] holds the ORIGINAL sp) then
     // mepc/mstatus/mcause/mtval. Frame = 35 slots (280) padded to 288.
     addi sp, sp, -288
@@ -63,8 +71,8 @@ trap_vector:
     sd x29,224(sp)
     sd x30,232(sp)
     sd x31,240(sp)
-    // regs[1] = original sp (sp + 288)
-    addi t0, sp, 288
+    // regs[1] = interrupted sp (saved in mscratch by the csrrw above)
+    csrr t0, mscratch
     sd t0, 8(sp)
     csrr t0, mepc
     sd t0, 248(sp)
@@ -114,6 +122,8 @@ trap_vector:
     ld x30,232(sp)
     ld x31,240(sp)
     addi sp, sp, 288
+    // restore sp<->mscratch: mscratch<-kernel sp(top), sp<-interrupted sp
+    csrrw sp, mscratch, sp
     mret
 "#);
 
