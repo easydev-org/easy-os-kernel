@@ -84,6 +84,82 @@ fn copy_user_into(tid: usize, uva: u64, len: usize) -> Option<alloc::vec::Vec<u8
     }
 }
 
+/// Write `data` into `tid`'s address space at `uva`. On riscv64 M-mode does not
+/// translate user VAs, so walk the task's page tables and store to physical; on
+/// x86/aarch64 the current CR3/TTBR0 is the task's, so a direct store works.
+fn copy_user_out(tid: usize, uva: u64, data: &[u8]) -> bool {
+    #[cfg(target_arch = "riscv64")]
+    {
+        let cr3 = crate::sched::task_run_info(tid).0;
+        let mut off = 0usize;
+        while off < data.len() {
+            let va = uva + off as u64;
+            let pa = match crate::arch::riscv64::paging::translate(cr3, va) { Some(p) => p, None => return false };
+            let page_off = (va & 0xfff) as usize;
+            let chunk = core::cmp::min(0x1000 - page_off, data.len() - off);
+            for kk in 0..chunk {
+                unsafe { core::ptr::write_volatile((pa as usize + kk) as *mut u8, data[off + kk]); }
+            }
+            off += chunk;
+        }
+        true
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let _ = tid;
+        for i in 0..data.len() { unsafe { core::ptr::write_volatile((uva as *mut u8).add(i), data[i]); } }
+        true
+    }
+}
+
+/// Read `len` u64 words from `tid`'s user pointer `uva` (cross-arch safe).
+fn read_user_words(tid: usize, uva: u64, count: usize, out: &mut [u64]) {
+    #[cfg(target_arch = "riscv64")]
+    {
+        let cr3 = crate::sched::task_run_info(tid).0;
+        for i in 0..count {
+            let va = uva + (i as u64) * 8;
+            if let Some(pa) = crate::arch::riscv64::paging::translate(cr3, va) {
+                for b in 0..8 {
+                    // 8-byte read may straddle a page boundary; translate per byte.
+                    let vab = va + b as u64;
+                    let pb = crate::arch::riscv64::paging::translate(cr3, vab).unwrap_or(pa);
+                    let byte = unsafe { core::ptr::read_volatile(pb as *const u8) };
+                    out[i] = (out[i] & !(0xffu64 << (b * 8))) | ((byte as u64) << (b * 8));
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let _ = tid;
+        for i in 0..count { out[i] = unsafe { *((uva as *const u64).add(i)) }; }
+    }
+}
+
+/// Write `count` u64 words to `tid`'s user pointer `uva` (cross-arch safe).
+fn write_user_words(tid: usize, uva: u64, words: &[u64], count: usize) {
+    #[cfg(target_arch = "riscv64")]
+    {
+        let cr3 = crate::sched::task_run_info(tid).0;
+        for i in 0..count {
+            let va = uva + (i as u64) * 8;
+            for b in 0..8 {
+                let vab = va + b as u64;
+                if let Some(pb) = crate::arch::riscv64::paging::translate(cr3, vab) {
+                    unsafe { core::ptr::write_volatile(pb as *mut u8, (words[i] >> (b * 8)) as u8); }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let _ = tid;
+        for i in 0..count { unsafe { *((uva as *mut u64).add(i)) = words[i]; } }
+    }
+}
+
+
 /// Cross-address-space supervisor memory copy (SYS_SUP_READMEM/WRITEMEM).
 /// Copies `len` bytes between the parked guest `gtid`'s address space at `gva`
 /// and the CALLER's (supervisor's) user buffer at `ubuf`.
@@ -135,6 +211,7 @@ pub const SYS_REGION_CREATE: u64 = 60; // create a shared region of rdi pages ->
 pub const SYS_REGION_MAP: u64 = 61; // map region cap slot rdi into caller -> va
 pub const SYS_REGION_PHYS: u64 = 62; // region cap slot rdi -> physical base
 pub const SYS_REGION_FRAME: u64 = 63; // region cap slot rdi, page idx rsi -> host phys of that page
+pub const SYS_REGION_PAGES: u64 = 64; // region cap slot rdi -> number of 4 KiB pages
 pub const SYS_NOTIFY: u64 = 70; // signal notification cap slot rdi
 pub const SYS_WAIT_NOTIFY: u64 = 71; // block until notification cap slot rdi signals
 pub const SYS_IRQ_BIND: u64 = 72; // bind IRQ rsi to notification cap slot rdi
@@ -536,6 +613,19 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
                 None => u64::MAX,
             }
         }
+        SYS_REGION_PAGES => {
+            // rdi = region cap slot -> number of 4 KiB pages in the region.
+            let slot = a0 as usize;
+            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                Some(c) => match c.kind {
+                    crate::cap::ObjKind::SharedRegion(id) => {
+                        crate::object::region_pages(id).unwrap_or(0) as u64
+                    }
+                    _ => u64::MAX,
+                },
+                None => u64::MAX,
+            }
+        }
         SYS_REGION_FRAME => {
             // rdi = region cap slot, rsi = page index -> host-physical address of
             // that page (uniform for contiguous and scatter regions).
@@ -565,12 +655,15 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             } else {
                 let mut segs: [crate::sched::Seg; 16] = [crate::sched::Seg { vaddr: 0, filesz: 0, memsz: 0, src: 0 }; 16];
                 let mut ok = true;
+                // Read the caller's seg array through its page tables (riscv M-mode
+                // does not translate user VAs).
+                let mut words = [0u64; 64];
+                read_user_words(tid, a2, n * 4, &mut words);
                 for i in 0..n {
-                    let b = unsafe { ptr.add(i * 4) };
-                    let vaddr = unsafe { *b };
-                    let filesz = unsafe { *b.add(1) };
-                    let memsz = unsafe { *b.add(2) };
-                    let src = unsafe { *b.add(3) };
+                    let vaddr = words[i * 4];
+                    let filesz = words[i * 4 + 1];
+                    let memsz = words[i * 4 + 2];
+                    let src = words[i * 4 + 3];
                     if memsz < filesz {
                         ok = false;
                         break;
@@ -657,12 +750,11 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         SYS_SENDV => {
             // rdi = ep, rsi = user ptr to u64 words, rdx = count (<= MSG_WORDS).
             let ep = a0;
-            let ptr = a1 as *const u64;
             let count = (a2 as usize).min(sched::MSG_WORDS);
             let mut m = sched::Msg::empty();
-            for i in 0..count {
-                m.words[i] = unsafe { *ptr.add(i) };
-            }
+            // Read the caller's word array through its page tables (riscv M-mode
+            // does not translate user VAs).
+            read_user_words(tid, a1, count, &mut m.words);
             m.len = count;
             sched::send_words(tid, ep, m);
             0
@@ -670,27 +762,21 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         SYS_RECVV => {
             // rdi = ep, rsi = user ptr to out u64 array, rdx = want count.
             let ep = a0;
-            let out = a1 as *mut u64;
             let want = (a2 as usize).min(sched::MSG_WORDS);
             sched::recv_words(tid, ep, want);
             let mut m = sched::Msg::empty();
             let n = sched::recv_message(tid, &mut m);
             let ncopy = n.min(want);
-            for i in 0..ncopy {
-                unsafe { *out.add(i) = m.words[i]; }
-            }
+            write_user_words(tid, a1, &m.words, ncopy);
             ncopy as u64
         }
         SYS_RECVV_NB => {
             // rdi = ep, rsi = out u64 array, rdx = want count. Non-blocking.
             let ep = a0;
-            let out = a1 as *mut u64;
             let want = (a2 as usize).min(sched::MSG_WORDS);
             let mut m = sched::Msg::empty();
             let n = sched::try_recv_words(tid, ep, &mut m, want);
-            for i in 0..n {
-                unsafe { *out.add(i) = m.words[i]; }
-            }
+            write_user_words(tid, a1, &m.words, n);
             n as u64
         }
         SYS_CALL => {
@@ -768,18 +854,31 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         }
         SYS_CALLV => {
             // rdi = user ptr to a crate::idt::CallDesc. Full multi-word + capability Call.
-            let d = unsafe { &*(a0 as *const crate::idt::CallDesc) };
+            // Read the descriptor and its pointed-to arrays through the caller's page
+            // tables (riscv M-mode does not translate user VAs).
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct CD { send_ep: u64, reply_ep: u64, in_words: u64, in_nwords: u64,
+                        in_caps: u64, in_ncaps: u64, out_words: u64, out_nwords: u64,
+                        out_caps: u64, out_ncaps: u64 }
+            let mut cw = [0u64; 10];
+            read_user_words(tid, a0, 10, &mut cw);
+            let d = CD { send_ep: cw[0], reply_ep: cw[1], in_words: cw[2], in_nwords: cw[3],
+                         in_caps: cw[4], in_ncaps: cw[5], out_words: cw[6], out_nwords: cw[7],
+                         out_caps: cw[8], out_ncaps: cw[9] };
             let mut m = sched::Msg::empty();
             let in_n = (d.in_nwords as usize).min(sched::MSG_WORDS);
-            for i in 0..in_n {
-                m.words[i] = unsafe { *(d.in_words as *const u64).add(i) };
-            }
+            read_user_words(tid, d.in_words, in_n, &mut m.words);
             m.len = in_n;
             let cap_n = (d.in_ncaps as usize).min(sched::MAX_XFER_CAPS);
-            for i in 0..cap_n {
-                let slot = unsafe { *(d.in_caps as *const u64).add(i) } as usize;
-                if let Some(c) = unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
-                    m.xfer.push(c);
+            if cap_n > 0 {
+                let mut cs = [0u64; 16];
+                read_user_words(tid, d.in_caps, cap_n, &mut cs);
+                for i in 0..cap_n {
+                    let slot = cs[i] as usize;
+                    if let Some(c) = unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                        m.xfer.push(c);
+                    }
                 }
             }
             sched::call_expect(tid, d.send_ep, d.reply_ep, m, (d.out_nwords as usize).min(sched::MSG_WORDS));
@@ -787,14 +886,12 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             let mut rm = sched::Msg::empty();
             let rn = sched::recv_message(tid, &mut rm);
             let out_n = (d.out_nwords as usize).min(rn).min(sched::MSG_WORDS);
-            for i in 0..out_n {
-                unsafe { *(d.out_words as *mut u64).add(i) = rm.words[i]; }
-            }
+            write_user_words(tid, d.out_words, &rm.words, out_n);
             // A capability delivered with the reply was minted into this task's
             // table by install_xfer; expose its slot (the most recent one).
             let last_slot = unsafe { sched::task_mut_ref(tid).last_recv_slot };
             if last_slot >= 0 && (d.out_ncaps as usize) >= 1 {
-                unsafe { *(d.out_caps as *mut u64) = last_slot as u64; }
+                write_user_words(tid, d.out_caps, &[last_slot as u64], 1);
             }
             out_n as u64
         }
@@ -950,16 +1047,27 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         }
         SYS_PUTS => {
             // rdi = user pointer to a NUL-terminated string. Writes it to console.
-            let p = a0 as *const u8;
+            // Read through the caller's page tables (riscv M-mode).
             let mut i = 0usize;
+            let mut buf = [0u8; 256];
+            let mut total = 0usize;
             loop {
-                let c = unsafe { *p.add(i) };
-                if c == 0 || i > 4096 {
-                    break;
+                let chunk = core::cmp::min(256, 4096 - total);
+                if chunk == 0 { break; }
+                let got = match copy_user_into(tid, a0 + total as u64, chunk) {
+                    Some(v) => v, None => break,
+                };
+                let mut done = false;
+                for b in got.iter() {
+                    if *b == 0 { done = true; break; }
+                    crate::serial::write_byte(*b);
+                    i += 1;
                 }
-                crate::serial::write_byte(c);
-                i += 1;
+                total += got.len();
+                if done || got.len() < chunk { break; }
+                let _ = &mut buf;
             }
+            let _ = i;
             0
         }
         SYS_CONSOLE_PUT => {
@@ -972,11 +1080,13 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             // rdi=ep, rsi=word, rdx=user ptr to array of u64 cap slots, r10=count.
             let ep = a0;
             let word = a1;
-            let ptr = a2 as *const u64;
             let count = (a3 as usize).min(sched::MAX_XFER_CAPS);
             let mut x = sched::CapXfer::empty();
+            // Read the caller's cap-slot array through its page tables.
+            let mut slots = [0u64; 16];
+            if count > 0 { read_user_words(tid, a2, count, &mut slots); }
             for i in 0..count {
-                let slot = unsafe { *ptr.add(i) } as usize;
+                let slot = slots[i] as usize;
                 if let Some(c) = unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
                     x.push(c);
                 }

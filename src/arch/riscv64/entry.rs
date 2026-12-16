@@ -43,11 +43,16 @@ park:
 
     .balign 4
 trap_vector:
-    // riscv traps do not switch stacks. Swap the interrupted sp into mscratch and
-    // take the kernel stack from it, so the trap frame is always built on the
-    // kernel stack (a trap from U-mode otherwise saves onto the user stack, which
-    // is unmapped in M-mode -> store fault / recursion).
-    csrrw sp, mscratch, sp   // sp<-exc_top, mscratch<-interrupted sp
+    // Swap to the per-task kernel stack ONLY for a U-mode trap (mstatus.MPP==0).
+    // A trap taken in M-mode (idle/schedule) is already on a kernel stack; the
+    // idle task runs on the boot stack whose top == task0.kstack_top, so swapping
+    // would overwrite live frames and store-fault at the first sd.
+    csrr t0, mstatus
+    srli t0, t0, 11
+    andi t0, t0, 3
+    bnez t0, 1f              // MPP != U (M-mode trap): keep current sp
+    csrrw sp, mscratch, sp   // U trap: sp<-task kernel top, mscratch<-user sp
+1:
     addi sp, sp, -288
     sd x1,   0(sp)
     sd x3,  16(sp)
@@ -79,8 +84,16 @@ trap_vector:
     sd x29,224(sp)
     sd x30,232(sp)
     sd x31,240(sp)
-    // regs[1] = interrupted sp (still in mscratch; x-regs already saved above).
+    // regs[1] = interrupted sp. U trap: user sp is in mscratch; M trap: sp+288.
+    csrr t0, mstatus
+    srli t0, t0, 11
+    andi t0, t0, 3
+    bnez t0, 2f
     csrr t0, mscratch
+    j 3f
+2:
+    addi t0, sp, 288
+3:
     sd t0, 8(sp)
     // Leave mscratch holding the interrupted sp; the epilogue sets it to this
     // frame's stack top. (A switch-away from schedule() sets mscratch to the next
@@ -132,12 +145,16 @@ trap_vector:
     ld x29,224(sp)
     ld x30,232(sp)
     ld x31,240(sp)
-    // sp <- interrupted sp (regs[1], offset 8); mscratch <- THIS frame's stack top
-    // (sp+288), so the task resumes on its own kernel stack and the next trap it
-    // takes builds its frame there — not on a shared global exception stack.
+    // Epilogue: restore mscratch per origin mode. U-origin -> this task's kernel
+    // top (sp+288); M-origin -> leave mscratch as switch_context set it.
     ld t0, 8(sp)
+    csrr t1, mstatus
+    srli t1, t1, 11
+    andi t1, t1, 3
+    bnez t1, 2f
     addi t1, sp, 288
     csrw mscratch, t1
+2:
     mv sp, t0
     mret
 "#);
