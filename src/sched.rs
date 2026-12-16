@@ -52,6 +52,7 @@ pub const ST_FAULTED: u8 = 4;
 /// This is how a resource manager spawns children STOPPED, wires them (incl. named
 /// session routing), then starts them — no boot race.
 pub const ST_SUSPENDED: u8 = 5;
+pub const ST_LINUX_SYSCALL: u8 = 6; // parked awaiting supervisor syscall translation
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
@@ -112,6 +113,18 @@ pub struct Task {
     /// of the task being killed unconditionally. -1 = no supervisor.
     pub sup_tid: i16,
     pub sup_notif: i16, // slot in the supervisor's cap table of the fault Notification
+    /// Linux-syscall delegation (issue #4, option A): if `linux_sup >= 0`, this task
+    /// is a guest whose `int 0x80`/`syscall` is NOT dispatched as an easyos syscall.
+    /// Instead its saved register frame is parked in ST_LINUX_SYSCALL and the
+    /// supervisor (task `linux_sup`) is notified; the supervisor reads (nr, args)
+    /// via SYS_SUP_GETREGS, translates, then SYS_SUP_SET_RET writes rax and advances
+    /// the saved RIP past the syscall instruction. -1 = normal easyos task.
+    pub linux_sup: i16,
+    /// The supervisor's notification cap slot to signal on a delegated syscall.
+    pub linux_notif: i16,
+    /// Saved register frame (arch TrapFrame, opaque 256 bytes) of a task parked in
+    /// ST_LINUX_SYSCALL so the supervisor can read/write its GPRs.
+    pub linux_frame: [u64; 32],
     pub fault_addr: u64, // CR2 of the last fault (valid while BLK_FAULTED)
     pub fault_rip: u64,  // instruction pointer at the fault
     pub fault_err: u64,  // error code / vector
@@ -185,6 +198,9 @@ impl Task {
             parent: -1,
             sup_tid: -1,
             sup_notif: -1,
+            linux_sup: -1,
+            linux_notif: -1,
+            linux_frame: [0; 32],
             fault_addr: 0,
             fault_rip: 0,
             fault_err: 0,
@@ -1146,6 +1162,102 @@ pub fn fault_current(addr: u64, rip: u64, err: u64) {
     loop {
         unsafe { arch_idle() }
     }
+}
+
+/// Called from the arch syscall shim when the running task is a delegated Linux
+/// guest (`linux_sup >= 0`). Saves the caller's trap frame (32 u64s), parks the
+/// task in ST_LINUX_SYSCALL, and signals the supervisor's notification. The shim
+/// then calls schedule() to switch away; the task resumes when the supervisor has
+/// called SYS_SUP_SET_RET and SYS_SUP_SET_RET enqueued it.
+/// `frame_words` is the arch TrapFrame viewed as up to 32 u64 words; the shim lays
+/// them out so `linux_frame[i]` is GPR index i (arch-specific mapping done by the
+/// caller's arch::reg_read/write helpers).
+pub fn linux_syscall_park(words: &[u64; 32]) -> bool {
+    let c = cur();
+    if c == 0 { return false; }
+    let _l = crate::sync::SCHED.lock();
+    let sup = task(c).linux_sup;
+    let nslot = task(c).linux_notif;
+    if sup < 0 || nslot < 0 { return false; }
+    let nid = match task(sup as usize).caps.get(nslot as usize) {
+        Some(nc) => match nc.kind { crate::cap::ObjKind::Notification(id) => id, _ => return false },
+        None => return false,
+    };
+    dequeue_from_eps_locked(c);
+    {
+        let t = task_mut(c);
+        t.linux_frame = *words;
+        t.state = ST_LINUX_SYSCALL;
+    }
+    if let Some(w) = crate::object::notify(nid) {
+        let st = task_mut(w);
+        if st.state == ST_BLOCKED {
+            st.state = ST_RUNNABLE;
+            rq_enqueue_locked(w);
+        }
+    }
+    true
+}
+
+/// Mark `tid` as a delegated Linux guest supervised by the CALLER; `notif_slot` is
+/// the caller's own notification cap slot to signal on each guest syscall.
+pub fn set_linux_sup(tid: usize, notif_slot: i16) -> bool {
+    if tid == 0 || tid >= MAX_TASKS { return false; }
+    let me = cur();
+    if me == tid { return false; }
+    let _l = crate::sync::SCHED.lock();
+    let t = task_mut(tid);
+    t.linux_sup = me as i16;
+    t.linux_notif = notif_slot;
+    true
+}
+
+/// Read GPR `idx` of a task parked in ST_LINUX_SYSCALL.
+pub fn linux_get_reg(tid: usize, idx: usize) -> Option<u64> {
+    if tid == 0 || tid >= MAX_TASKS || idx >= 32 { return None; }
+    let t = task(tid);
+    if t.state != ST_LINUX_SYSCALL { return None; }
+    Some(t.linux_frame[idx])
+}
+
+/// Write GPR `idx` of a parked task; does NOT resume it.
+pub fn linux_set_reg(tid: usize, idx: usize, val: u64) -> bool {
+    if tid == 0 || tid >= MAX_TASKS || idx >= 32 { return false; }
+    let _l = crate::sync::SCHED.lock();
+    let t = task_mut(tid);
+    if t.state != ST_LINUX_SYSCALL { return false; }
+    t.linux_frame[idx] = val;
+    true
+}
+
+/// True if `tid` is a supervised Linux guest (its syscalls are delegated).
+pub fn is_linux_guest(tid: usize) -> bool {
+    tid != 0 && tid < MAX_TASKS && task(tid).linux_sup >= 0
+}
+
+/// The saved register frame of a guest parked in ST_LINUX_SYSCALL (for the shim to
+/// reload after the supervisor resumes it). None if not parked.
+pub fn linux_guest_frame(tid: usize) -> Option<[u64; 32]> {
+    if tid == 0 || tid >= MAX_TASKS { return None; }
+    let t = task(tid);
+    if t.state != ST_LINUX_SYSCALL { return None; }
+    Some(t.linux_frame)
+}
+
+/// SYS_SUP_SET_RET: set the guest's return register, advance its saved RIP past the
+/// syscall instruction, and resume it. Returns true on success.
+pub fn linux_set_ret_and_resume(tid: usize, val: u64) -> bool {
+    if tid == 0 || tid >= MAX_TASKS { return false; }
+    let ri = crate::arch::LINUX_RET_IDX;
+    let pi = crate::arch::LINUX_PC_IDX;
+    let _l = crate::sync::SCHED.lock();
+    let t = task_mut(tid);
+    if t.state != ST_LINUX_SYSCALL { return false; }
+    t.linux_frame[ri] = val;
+    t.linux_frame[pi] = t.linux_frame[pi].wrapping_add(crate::arch::LINUX_SYSCALL_LEN);
+    t.state = ST_RUNNABLE;
+    rq_enqueue_locked(tid);
+    true
 }
 
 /// Read fault info of a parked ST_FAULTED task: (addr, rip, err). Returns false

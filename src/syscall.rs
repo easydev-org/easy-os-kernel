@@ -111,6 +111,11 @@ pub const SYS_SPAWN_SUSPEND: u64 = 125; // spawn a child from an ELF but leave i
 pub const SYS_TASK_START: u64 = 126; // release a suspended task rdi to run -> 1/0
 pub const SYS_CAP_COPY_NAMED: u64 = 127; // (src_slot, target_tid, rights | name<<32) -> new slot; grants a cap tagged with a name-hash
 pub const SYS_CAP_FIND_NAME: u64 = 128; // (kind_tag, name_hash) -> slot; resolve a capability BY NAME (order-independent)
+// ---- Linux-syscall delegation (issue #4, option A) -------------------------
+pub const SYS_SET_LINUX_SUP: u64 = 129; // (tid, notif_slot) -> 1/0: caller supervises tid's Linux syscalls
+pub const SYS_SUP_GETREGS: u64  = 130; // (tid, gpr_idx) -> value (task parked in ST_LINUX_SYSCALL)
+pub const SYS_SUP_SETREGS: u64  = 131; // (tid, gpr_idx, value) -> 1/0
+pub const SYS_SUP_SET_RET: u64  = 132; // (tid, value) -> 1/0: set return reg (rax), advance RIP, resume
 pub const SYS_SET_SUPERVISOR: u64 = 81; // make caller the fault supervisor of tid rdi (notif slot rsi)
 pub const SYS_FAULT_INFO: u64 = 82; // fault info of faulted task rdi -> u64[3] at rsi (addr,rip,err); returns 1/0
 pub const SYS_TASK_KILL: u64 = 83; // kill task rdi (supervisor action)
@@ -1582,6 +1587,18 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
                 },
                 None => u64::MAX,
             }
+        }
+        SYS_SET_LINUX_SUP => {
+            sched::set_linux_sup(a0 as usize, a1 as i16) as u64
+        }
+        SYS_SUP_GETREGS => {
+            sched::linux_get_reg(a0 as usize, a1 as usize).unwrap_or(u64::MAX)
+        }
+        SYS_SUP_SETREGS => {
+            sched::linux_set_reg(a0 as usize, a1 as usize, a2) as u64
+        }
+        SYS_SUP_SET_RET => {
+            sched::linux_set_ret_and_resume(a0 as usize, a1) as u64
         }
         n => {
             serial::write_str("[mk]   unknown syscall ");

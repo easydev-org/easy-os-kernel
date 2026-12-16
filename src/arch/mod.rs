@@ -25,6 +25,7 @@ pub use interface::{
     idle_halt, new_kernel_space, page_size, read_space, region_va_base, shared_va_base, shared_va_stride,
     slot_window, this_cpu, tlb_flush_all, unmap_frame,
 };
+pub use interface::{LINUX_RET_IDX, LINUX_PC_IDX, LINUX_SYSCALL_LEN};
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod x86_64;

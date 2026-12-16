@@ -356,7 +356,38 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
 
 /// Parse a user grant descriptor array into a Plan. Returns None if malformed.
 
+fn trapwords(f: &TrapFrame) -> [u64; 32] {
+    // Copy the TrapFrame as raw u64 words. Field order matches the struct layout
+    // (see TrapFrame); indices used by delegation live in crate::arch::LINUX_*.
+    let p = f as *const TrapFrame as *const u64;
+    let mut w = [0u64; 32];
+    for i in 0..22 { w[i] = unsafe { core::ptr::read(p.add(i)) }; }
+    w
+}
+fn words_apply(f: &mut TrapFrame, w: &[u64; 32]) {
+    let p = f as *mut TrapFrame as *mut u64;
+    for i in 0..22 { unsafe { core::ptr::write(p.add(i), w[i]) }; }
+}
+
 fn syscall(f: &mut TrapFrame) {
+    // Linux-syscall delegation (issue #4, option A): if this task is a supervised
+    // Linux guest, do NOT run it as an easyos syscall. Park it with its register
+    // frame so the supervisor can translate (nr,args)->ret; the supervisor resumes
+    // it via SYS_SUP_SET_RET (which advances RIP past the syscall instruction).
+    let tid = crate::sched::cur_tid();
+    if crate::sched::is_linux_guest(tid) {
+        let w = trapwords(f);
+        if crate::sched::linux_syscall_park(&w) {
+            // Switch away. When the supervisor resumes us, this returns and we
+            // reload the (supervisor-updated) frame, then iretq continues at the
+            // advanced RIP with rax = the translated return value.
+            crate::sched::schedule();
+            if let Some(sw) = crate::sched::linux_guest_frame(tid) {
+                words_apply(f, &sw);
+            }
+            return;
+        }
+    }
     // Arch-neutral dispatch lives in crate::syscall; this shim only
     // extracts the x86_64 ABI registers and writes the result back.
     let r = crate::syscall::dispatch(f.rax, f.rdi, f.rsi, f.rdx, f.r10);

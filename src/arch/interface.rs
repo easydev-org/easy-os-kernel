@@ -87,3 +87,28 @@ pub fn idle_halt() {
     #[cfg(target_arch = "aarch64")] unsafe { core::arch::asm!("wfe", options(nomem, nostack)); }
     #[cfg(target_arch = "riscv64")] unsafe { core::arch::asm!("wfi", options(nomem, nostack)); }
 }
+
+// ---- Linux-syscall delegation register indices (issue #4, option A) ----------
+// A delegated task's saved register frame is a raw copy of its arch TrapFrame
+// words. These locate the return register and the program counter within it, plus
+// the syscall instruction length (to advance RIP past it on resume).
+#[cfg(target_arch = "x86_64")]
+pub const LINUX_RET_IDX: usize = 14; // TrapFrame.rax word index
+#[cfg(target_arch = "x86_64")]
+pub const LINUX_PC_IDX: usize = 18;  // TrapFrame.rip word index
+#[cfg(target_arch = "x86_64")]
+pub const LINUX_SYSCALL_LEN: u64 = 2; // int 0x80 / syscall = 2 bytes
+
+#[cfg(target_arch = "aarch64")]
+pub const LINUX_RET_IDX: usize = 0;  // x[0] (a0) is the first field of TrapFrame.x
+#[cfg(target_arch = "aarch64")]
+pub const LINUX_PC_IDX: usize = 31;  // elr (after x[0..31])
+#[cfg(target_arch = "aarch64")]
+pub const LINUX_SYSCALL_LEN: u64 = 4; // svc #0
+
+#[cfg(target_arch = "riscv64")]
+pub const LINUX_RET_IDX: usize = 9;  // regs[9] = x10 (a0)
+#[cfg(target_arch = "riscv64")]
+pub const LINUX_PC_IDX: usize = 31;  // mepc (after regs[0..31])
+#[cfg(target_arch = "riscv64")]
+pub const LINUX_SYSCALL_LEN: u64 = 4; // ecall
