@@ -42,24 +42,31 @@ fn zero_table(pa: u64) { unsafe { core::ptr::write_bytes(pa as *mut u8, 0, 0x100
 unsafe fn read_entry(table: u64, i: usize) -> u64 { core::ptr::read_volatile((table + (i as u64) * 8) as *const u64) }
 unsafe fn write_entry(table: u64, i: usize, v: u64) { core::ptr::write_volatile((table + (i as u64) * 8) as *mut u64, v) }
 
-/// Build a fresh top (L2) table with a 1 GiB identity map of the low address space
-/// (device + kernel RAM) using megapage leaves, then (below) finer user maps.
+/// Build a fresh top (L2) table mapping the qemu-virt identity window so the
+/// kernel (loaded at 0x8000_0000), RAM (0x8000_0000..), and MMIO keep working after
+/// Sv39 is enabled. QEMU virt places everything in [0, 0x1_0000_0000) (4 GiB): the
+/// CLINT/PLIC/PCIe at low addresses, RAM at 0x8000_0000. We identity-map the first
+/// 4 GiB with 2 MiB megapage leaves (L2 indices 0..3, each backed by an L1 table).
+/// This covers device MMIO + the kernel image + the loader-pinned DTB at 0x8700_0000.
 pub fn new_kernel_space() -> u64 {
     let l2 = alloc_frame().unwrap_or(0x8020_0000);
     zero_table(l2);
-    // Identity-map the low 1 GiB with an L2->L1 table of 2 MiB megapages.
-    let l1 = alloc_frame().unwrap_or(0x8020_1000);
-    zero_table(l1);
-    unsafe {
-        // L2[0] -> L1 table (non-leaf: V only).
-        write_entry(l2, 0, (pte_ppn(l1) << 10) | V);
-        let mut i = 0usize;
-        while i < 512 {
-            // 2 MiB leaf: R|W|X|A|D|G for the whole identity window.
-            let pa = (i as u64) * 0x20_0000;
-            write_entry(l1, i, (pte_ppn(pa) << 10) | V | R | W | X | A | D | G);
-            i += 1;
+    // Cover L2[0..4] => VA 0..4 GiB. Each L2 entry points at an L1 table of 512
+    // 2 MiB megapages; leaf = R|W|X|A|D|G (kernel identity: full access).
+    let mut l2i = 0usize;
+    while l2i < 4 {
+        let l1 = match alloc_frame() { Some(f) => f, None => break };
+        zero_table(l1);
+        unsafe {
+            write_entry(l2, l2i, (pte_ppn(l1) << 10) | V);
+            let mut i = 0usize;
+            while i < 512 {
+                let pa = ((l2i as u64) << 30) | ((i as u64) * 0x20_0000);
+                write_entry(l1, i, (pte_ppn(pa) << 10) | V | R | W | X | A | D | G);
+                i += 1;
+            }
         }
+        l2i += 1;
     }
     l2
 }

@@ -30,42 +30,42 @@ park:
 
     .balign 4
 trap_vector:
-    // Save x1..x31 into a TrapFrame on the stack. We reserve 34 slots (16 GPRs of
-    // interest + mepc/mstatus/mcause/mtval) = 272 bytes; 16-byte aligned.
+    // Save x1..x31 (regs[0..30], where regs[1] holds the ORIGINAL sp) then
+    // mepc/mstatus/mcause/mtval. Frame = 35 slots (280) padded to 288.
     addi sp, sp, -288
     sd x1,   0(sp)
-    sd x3,   8(sp)
-    sd x4,  16(sp)
-    sd x5,  24(sp)
-    sd x6,  32(sp)
-    sd x7,  40(sp)
-    sd x8,  48(sp)
-    sd x9,  56(sp)
-    sd x10, 64(sp)
-    sd x11, 72(sp)
-    sd x12, 80(sp)
-    sd x13, 88(sp)
-    sd x14, 96(sp)
-    sd x15,104(sp)
-    sd x16,112(sp)
-    sd x17,120(sp)
-    sd x18,128(sp)
-    sd x19,136(sp)
-    sd x20,144(sp)
-    sd x21,152(sp)
-    sd x22,160(sp)
-    sd x23,168(sp)
-    sd x24,176(sp)
-    sd x25,184(sp)
-    sd x26,192(sp)
-    sd x27,200(sp)
-    sd x28,208(sp)
-    sd x29,216(sp)
-    sd x30,224(sp)
-    sd x31,232(sp)
-    // save the original sp (before this frame) at slot 240
+    sd x3,  16(sp)
+    sd x4,  24(sp)
+    sd x5,  32(sp)
+    sd x6,  40(sp)
+    sd x7,  48(sp)
+    sd x8,  56(sp)
+    sd x9,  64(sp)
+    sd x10, 72(sp)
+    sd x11, 80(sp)
+    sd x12, 88(sp)
+    sd x13, 96(sp)
+    sd x14,104(sp)
+    sd x15,112(sp)
+    sd x16,120(sp)
+    sd x17,128(sp)
+    sd x18,136(sp)
+    sd x19,144(sp)
+    sd x20,152(sp)
+    sd x21,160(sp)
+    sd x22,168(sp)
+    sd x23,176(sp)
+    sd x24,184(sp)
+    sd x25,192(sp)
+    sd x26,200(sp)
+    sd x27,208(sp)
+    sd x28,216(sp)
+    sd x29,224(sp)
+    sd x30,232(sp)
+    sd x31,240(sp)
+    // regs[1] = original sp (sp + 288)
     addi t0, sp, 288
-    sd t0, 240(sp)
+    sd t0, 8(sp)
     csrr t0, mepc
     sd t0, 248(sp)
     csrr t0, mstatus
@@ -79,41 +79,40 @@ trap_vector:
     call trap_handler_rv
     mv sp, a0
 
-    // restore
     ld t0, 248(sp)
     csrw mepc, t0
     ld t0, 256(sp)
     csrw mstatus, t0
     ld x1,   0(sp)
-    ld x3,   8(sp)
-    ld x4,  16(sp)
-    ld x5,  24(sp)
-    ld x6,  32(sp)
-    ld x7,  40(sp)
-    ld x8,  48(sp)
-    ld x9,  56(sp)
-    ld x10, 64(sp)
-    ld x11, 72(sp)
-    ld x12, 80(sp)
-    ld x13, 88(sp)
-    ld x14, 96(sp)
-    ld x15,104(sp)
-    ld x16,112(sp)
-    ld x17,120(sp)
-    ld x18,128(sp)
-    ld x19,136(sp)
-    ld x20,144(sp)
-    ld x21,152(sp)
-    ld x22,160(sp)
-    ld x23,168(sp)
-    ld x24,176(sp)
-    ld x25,184(sp)
-    ld x26,192(sp)
-    ld x27,200(sp)
-    ld x28,208(sp)
-    ld x29,216(sp)
-    ld x30,224(sp)
-    ld x31,232(sp)
+    ld x3,  16(sp)
+    ld x4,  24(sp)
+    ld x5,  32(sp)
+    ld x6,  40(sp)
+    ld x7,  48(sp)
+    ld x8,  56(sp)
+    ld x9,  64(sp)
+    ld x10, 72(sp)
+    ld x11, 80(sp)
+    ld x12, 88(sp)
+    ld x13, 96(sp)
+    ld x14,104(sp)
+    ld x15,112(sp)
+    ld x16,120(sp)
+    ld x17,128(sp)
+    ld x18,136(sp)
+    ld x19,144(sp)
+    ld x20,152(sp)
+    ld x21,160(sp)
+    ld x22,168(sp)
+    ld x23,176(sp)
+    ld x24,184(sp)
+    ld x25,192(sp)
+    ld x26,200(sp)
+    ld x27,208(sp)
+    ld x28,216(sp)
+    ld x29,224(sp)
+    ld x30,232(sp)
+    ld x31,240(sp)
     addi sp, sp, 288
     mret
 "#);
@@ -125,20 +124,17 @@ extern "C" { static _stack_top: u8; }
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct TrapFrame {
-    pub regs: [u64; 31], // x1..x31 but we store x1,x3..x31 (x2/sp is implied)
-    pub orig_sp: u64,
+    /// regs[i] = register x(i+1): regs[0]=x1(ra) .. regs[30]=x31. regs[1] is the
+    /// saved original sp (x2) so the frame is a full 31-GPR snapshot.
+    pub regs: [u64; 31],
     pub mepc: u64,
     pub mstatus: u64,
     pub mcause: u64,
     pub mtval: u64,
 }
 impl TrapFrame {
-    #[inline] pub fn a(&self, i: usize) -> u64 {
-        // a0..a7 = x10..x17 => regs index (x-1) for x>=3 is x-2... we stored x1,x3,x4..x31
-        // regs[0]=x1, regs[1]=x3, regs[2]=x4, ..., so xN (N>=3) is regs[N-2].
-        if i >= 3 { self.regs[i - 2] } else { 0 }
-    }
-    #[inline] pub fn set_a(&mut self, i: usize, v: u64) { if i >= 3 { self.regs[i - 2] = v; } }
+    #[inline] pub fn x(&self, n: usize) -> u64 { if n >= 1 && n <= 31 { self.regs[n - 1] } else { 0 } }
+    #[inline] pub fn set_x(&mut self, n: usize, v: u64) { if n >= 1 && n <= 31 { self.regs[n - 1] = v; } }
 }
 
 const MCAUSE_MTI: u64 = 0x8000_0000_0000_0007;
@@ -156,9 +152,9 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
         return f;
     }
     if cause == MCAUSE_ECALL_U {
-        let num = f.a(17); // a7
-        let ret = crate::syscall::dispatch(num, f.a(10), f.a(11), f.a(12), f.a(13));
-        f.set_a(10, ret);
+        let num = f.x(17); // a7
+        let ret = crate::syscall::dispatch(num, f.x(10), f.x(11), f.x(12), f.x(13));
+        f.set_x(10, ret);
         // mepc already points to the instruction AFTER ecall on riscv (the CSR is
         // set to the faulting PC; ecall is 4 bytes, so advance past it).
         f.mepc = f.mepc.wrapping_add(4);
@@ -182,15 +178,19 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
 }
 
 #[no_mangle]
-pub extern "C" fn kmain_rv(dtb: usize) -> ! {
+pub extern "C" fn kmain_rv(dtb_arg: usize) -> ! {
+    // qemu -bios none gives a1=0; fall back to the loader-pinned DTB address.
+    let dtb = if dtb_arg != 0 { dtb_arg } else { 0x8700_0000usize };
     crate::serial::init();
     crate::serial::write_str("\n[mk-rv] full microkernel core on riscv64\n");
+    crate::serial::write_str("[mk-rv] dtb="); crate::serial::write_hex(dtb as u64); crate::serial::write_str("\n");
     // The DTB address must be known BEFORE pmm::init (it walks /memory to size RAM).
     crate::arch::riscv64::boot::set_dtb(dtb);
     crate::arch::riscv64::platform::set_dtb(dtb);
     crate::arch::riscv64::paging::mmu_on();
     crate::serial::write_str("[mk-rv] Sv39 MMU on\n");
     crate::pmm::init(0);
+    crate::serial::write_str("[mk-rv] pmm done\n");
     crate::pmm::report();
     crate::clock::init(100);
     crate::object::init_boot_untyped(65536);
