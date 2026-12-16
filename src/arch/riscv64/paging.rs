@@ -174,6 +174,9 @@ pub fn map_device_user(pml4: u64, vaddr: u64, paddr: u64) {
 /// (no in-page offset). Callers add `vaddr & 0xfff` (a 4 KiB leaf and a 2 MiB
 /// megapage share the same low 12 bits of offset).
 pub fn translate(root: u64, vaddr: u64) -> Option<u64> {
+    // Returns the FULL physical address (page base | correct in-page offset) so
+    // callers never add an offset themselves (a 4K leaf, 2MiB and 1GiB megapages
+    // all fold their own sub-page offset here — no double-offset possible).
     unsafe {
         let i2 = ((vaddr >> 30) & 0x1ff) as usize;
         let i1 = ((vaddr >> 21) & 0x1ff) as usize;
@@ -181,25 +184,25 @@ pub fn translate(root: u64, vaddr: u64) -> Option<u64> {
         let e2 = read_entry(root, i2);
         if e2 & V == 0 { return None; }
         if e2 & (R|W|X) != 0 {
-            // 1 GiB gigapage (unused here, but handled): 1 GiB-aligned base.
-            return Some((((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12) & !0x3fff_ffff);
+            // 1 GiB gigapage
+            return Some((((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12) | (vaddr & 0x3fff_ffff));
         }
         let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
         let e1 = read_entry(l1, i1);
         if e1 & V == 0 { return None; }
         if e1 & (R|W|X) != 0 {
-            // 2 MiB megapage: 2 MiB-aligned base.
-            return Some((((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12) & !0x1f_ffff);
+            // 2 MiB megapage
+            return Some((((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12) | (vaddr & 0x1f_ffff));
         }
         let l0 = ((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
         let e0 = read_entry(l0, i0);
         if e0 & V == 0 { return None; }
-        Some(((e0 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12)
+        Some((((e0 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12) | (vaddr & 0xfff))
     }
 }
 
 /// Full physical address (page base + low-12-bit offset) for `vaddr` in `root`.
 /// For cross-address-space supervisor access (SYS_SUP_READMEM/WRITEMEM).
 pub fn probe_paddr(root: u64, vaddr: u64) -> Option<u64> {
-    Some(translate(root, vaddr)? | (vaddr & 0xfff))
+    translate(root, vaddr)
 }

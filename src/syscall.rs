@@ -68,7 +68,9 @@ fn copy_user_into(tid: usize, uva: u64, len: usize) -> Option<alloc::vec::Vec<u8
             let pa = crate::arch::riscv64::paging::translate(cr3, va)?;
             let page_off = (va & 0xfff) as usize;
             let chunk = core::cmp::min(0x1000 - page_off, len - off);
-            for k in 0..chunk { out.push(unsafe { core::ptr::read_volatile((pa as usize + page_off + k) as *const u8) }); }
+            // translate() returns the FULL physical address (already includes the
+            // in-page offset); only add the loop index k.
+            for k in 0..chunk { out.push(unsafe { core::ptr::read_volatile((pa as usize + k) as *const u8) }); }
             off += chunk;
         }
         Some(out)

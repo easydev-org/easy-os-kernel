@@ -82,10 +82,9 @@ trap_vector:
     // regs[1] = interrupted sp (still in mscratch; x-regs already saved above).
     csrr t0, mscratch
     sd t0, 8(sp)
-    // Reset mscratch to the exc-stack top so ANY exit path (mret or switch-away in
-    // schedule() on task exit) leaves it valid for the next trap.
-    la t0, _exc_stack_top
-    csrw mscratch, t0
+    // Leave mscratch holding the interrupted sp; the epilogue sets it to this
+    // frame's stack top. (A switch-away from schedule() sets mscratch to the next
+    // task's kstack_top inside switch_context.)
     csrr t0, mepc
     sd t0, 248(sp)
     csrr t0, mstatus
@@ -133,10 +132,11 @@ trap_vector:
     ld x29,224(sp)
     ld x30,232(sp)
     ld x31,240(sp)
-    // sp <- interrupted sp (regs[1], offset 8); reset mscratch to the exc-stack top
-    // unconditionally so the next trap always swaps to a valid kernel stack.
+    // sp <- interrupted sp (regs[1], offset 8); mscratch <- THIS frame's stack top
+    // (sp+288), so the task resumes on its own kernel stack and the next trap it
+    // takes builds its frame there — not on a shared global exception stack.
     ld t0, 8(sp)
-    la t1, _exc_stack_top
+    addi t1, sp, 288
     csrw mscratch, t1
     mv sp, t0
     mret

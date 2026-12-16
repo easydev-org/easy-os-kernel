@@ -589,6 +589,15 @@ switch_context:
     csrw satp, t1
     sfence.vma
 1:
+    // Point mscratch at THIS task's kernel-stack top so a trap taken while it
+    // runs builds its TrapFrame on its own stack. Without this every task shared
+    // one _exc_stack_top, so a preempting task's trap overwrote the previous
+    // task's saved frame and the resume mret'd through a corrupt frame (bootinit
+    // stalled right after spawning the fs once blk preempted it).
+    ld t0, 24(a4)        // meta.kstack_top
+    beqz t0, 2f
+    csrw mscratch, t0
+2:
     ld ra,   0(sp)
     ld s0,   8(sp)
     ld s1,  16(sp)
