@@ -767,6 +767,18 @@ fn init_task_kstack(t: &mut Task, phys: u64, top: u64) {
         }
         t.kctx = top - 104;
     }
+    #[cfg(target_arch = "riscv64")]
+    {
+        // riscv switch_context does `addi sp,sp,-112`, saves ra at [sp+0], s0..s11 at
+        // [sp+8..96], then restores and `addi sp,sp,112; ret` (jumps to ra). So
+        // kctx = top-112 and ra (return into task_bootstrap) lives at kctx+0.
+        let frame = (top - 112) as *mut u64;
+        unsafe {
+            for k in 0..14 { *frame.add(k) = 0; }
+            *frame.add(0) = task_bootstrap as usize as u64; // ra
+        }
+        t.kctx = top - 112;
+    }
 }
 
 // ---- Per-CPU ready queue (SMP stage 2) ----
