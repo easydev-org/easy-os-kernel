@@ -176,8 +176,7 @@ unsafe fn mmu_on() {
     // (kernel at 0x4000_0000, UART/GIC MMIO) still works. new_kernel_space builds
     // L0[0]->L1 with 1 GiB blocks: L1[0]=0..1GiB device, L1[1]=1..2GiB normal (kernel).
     let root = crate::arch::aarch64::paging::new_kernel_space();
-    // byte0 idx0=device(nGnRnE)=0x00, byte1 idx1=normal-WB=0xFF, byte2 idx2=Normal-NC=0x44.
-    const MAIR: u64 = 0x4400FF;
+    const MAIR: u64 = 0x00FF;
     // T0SZ=16 -> 48-bit VA, 4 levels; IRGN0/ORGN0=WB, SH0=inner; IPS=40-bit.
     const TCR: u64 = 16 | (1 << 8) | (1 << 10) | (3 << 12) | (2u64 << 32);
     core::arch::asm!(

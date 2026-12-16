@@ -29,11 +29,7 @@ const D_BLOCK: u64 = 0; // bit1=0 at L1/L2 with valid=1 => block/page
 const D_AF: u64 = 1 << 10;    // Access Flag (required)
 const D_SH_INNER: u64 = 3 << 8;
 const D_ATTR_NORMAL: u64 = 1 << 2; // MAIR index1 = normal
-const D_ATTR_DEVICE: u64 = 0 << 2; // MAIR index0 = device (nGnRnE)
-const D_ATTR_NC: u64 = 2 << 2;     // MAIR index2 = Normal Non-Cacheable (DMA-shared)
-// Arch-neutral PTE flag bit (distinct from the CORE flag bits already defined) that
-// tell map_page to emit a Normal-NC leaf instead of Normal-WB.
-pub const PTE_UNCACHED: u64 = 1 << 6;
+const D_ATTR_DEVICE: u64 = 0 << 2; // MAIR index0 = device
 // AP[2:1]: 00=EL1 RW/EL0 none; 01=EL1 RW/EL0 RW
 const D_AP_USER: u64 = 1 << 6;
 
@@ -117,8 +113,7 @@ unsafe fn walk_to_l3(root: u64, vaddr: u64) -> Option<(u64, usize)> {
 pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
     unsafe {
         if let Some((l3, i3)) = walk_to_l3(pml4, vaddr) {
-            let attr = if flags & PTE_UNCACHED != 0 { D_ATTR_NC } else { D_ATTR_NORMAL | D_SH_INNER };
-            let mut d = (paddr & !0xfff) | D_VALID | D_AF | attr | D_TABLE;
+            let mut d = (paddr & !0xfff) | D_VALID | D_AF | D_ATTR_NORMAL | D_SH_INNER | D_TABLE;
             if flags & PTE_USER != 0 { d |= D_AP_USER; }
             if flags & PTE_WRITE == 0 { /* read-only: leave AP[2]=0 means RW at EL1; full RO needs UXN/AP2 */ }
             write_entry(l3, i3, d);
