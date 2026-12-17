@@ -276,6 +276,27 @@ pub fn syscall_count() -> u64 {
     n
 }
 
+/// Issue #5: may `caller` perform a task-CONTROL action (kill/resume/map/regs/...)
+/// on `target`? Currently: only the target's direct parent, or the target itself.
+/// This makes task control a per-process-tree authority (cap/zone isolation without
+/// a new kernel object) — a foreign zone cannot kill or hijack another zone's task.
+#[inline]
+fn may_control(caller: usize, target: usize) -> bool {
+    if target == 0 || target >= crate::sched::MAX_TASKS { return false; }
+    if caller == target { return true; }
+    let t = crate::sched::task_ref(target);
+    t.parent as usize == caller
+}
+
+/// Issue #5: a supervisor may touch a delegated guest's registers / memory only if
+/// it is that guest's registered unix supervisor.
+#[inline]
+fn is_supervisor_of(caller: usize, target: usize) -> bool {
+    if target == 0 || target >= crate::sched::MAX_TASKS { return false; }
+    let t = crate::sched::task_ref(target);
+    t.unix_sup >= 0 && t.unix_sup as usize == caller
+}
+
 pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
     // Relaxed: this is a statistics counter on the hot path; it needs no ordering
     // relative to other memory ops (SeqCst here just slowed every syscall).
@@ -711,9 +732,14 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             0
         }
         SYS_THREAD_UNPARK => {
-            if sched::unpark_task(a0 as usize) { 0 } else { u64::MAX }
+            // Issue #5: only unpark a thread you own.
+            if !may_control(tid, a0 as usize) { u64::MAX }
+            else if sched::unpark_task(a0 as usize) { 0 } else { u64::MAX }
         }
-        SYS_WAIT => sched::wait(a0 as usize) as u64,
+        SYS_WAIT => {
+            // Issue #5: only wait a task you are the parent of (no cross-zone wait).
+            if !may_control(tid, a0 as usize) { u64::MAX } else { sched::wait(a0 as usize) as u64 }
+        }
         SYS_YIELD => {
             sched::yield_now();
             0
@@ -1474,10 +1500,14 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             }
         }
         SYS_TASK_KILL => {
-            if sched::kill_task(a0 as usize) { 0 } else { u64::MAX }
+            // Issue #5: only kill a task in your own subtree (parent check).
+            if !may_control(tid, a0 as usize) { u64::MAX }
+            else if sched::kill_task(a0 as usize) { 0 } else { u64::MAX }
         }
         SYS_TASK_RESUME => {
-            if sched::resume_task(a0 as usize) { 0 } else { u64::MAX }
+            // Issue #5: only resume a task you own.
+            if !may_control(tid, a0 as usize) { u64::MAX }
+            else if sched::resume_task(a0 as usize) { 0 } else { u64::MAX }
         }
         SYS_MAP_INTO => {
             // rdi = target tid, rsi = caller's SharedPage cap slot, rdx = VA.
@@ -1486,7 +1516,7 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             let target = a0 as usize;
             let slot = a1 as usize;
             let va = a2;
-            if target == 0 || target >= sched::MAX_TASKS {
+            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) {
                 u64::MAX
             } else {
                 match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
@@ -1746,24 +1776,32 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             }
         }
         SYS_SET_UNIX_SUP => {
-            sched::set_unix_sup(a0 as usize, a1 as i16) as u64
+            // Issue #5: only make a task YOUR delegated guest if you own it.
+            if !may_control(tid, a0 as usize) { 0 }
+            else { sched::set_unix_sup(a0 as usize, a1 as i16) as u64 }
         }
         SYS_SUP_GETREGS => {
-            sched::unix_get_reg(a0 as usize, a1 as usize).unwrap_or(u64::MAX)
+            // Issue #5: only the registered supervisor may read a guest's regs.
+            if !is_supervisor_of(tid, a0 as usize) { u64::MAX }
+            else { sched::unix_get_reg(a0 as usize, a1 as usize).unwrap_or(u64::MAX) }
         }
         SYS_SUP_SETREGS => {
-            sched::unix_set_reg(a0 as usize, a1 as usize, a2) as u64
+            if !is_supervisor_of(tid, a0 as usize) { 0 }
+            else { sched::unix_set_reg(a0 as usize, a1 as usize, a2) as u64 }
         }
         SYS_SUP_SET_RET => {
-            sched::unix_set_ret_and_resume(a0 as usize, a1) as u64
+            if !is_supervisor_of(tid, a0 as usize) { 0 }
+            else { sched::unix_set_ret_and_resume(a0 as usize, a1) as u64 }
         }
         SYS_SUP_READMEM => {
+            if !is_supervisor_of(tid, a0 as usize) { return u64::MAX; }
             // Copy len bytes from tid's address space at guest_va into the CALLER's
             // user buffer at a2. Lets a supervisor read a parked guest's arguments
             // (write/openat path, read buffer) across address spaces.
             sup_copy_mem(a0 as usize, a1, a2, a3 as usize, false)
         }
         SYS_SUP_WRITEMEM => {
+            if !is_supervisor_of(tid, a0 as usize) { return u64::MAX; }
             // Copy len bytes from the CALLER's user buffer at a2 into tid's address
             // space at guest_va (e.g. deliver read() results to a guest).
             sup_copy_mem(a0 as usize, a1, a2, a3 as usize, true)
