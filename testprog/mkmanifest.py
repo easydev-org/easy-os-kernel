@@ -17,7 +17,7 @@ Usage: mkmanifest.py OUT name=blk,path=/bin/blk,persist=1,preset=net ...
 """
 import sys, struct
 MAGIC = 0x4541_5359_4d46_5354
-VERSION = 1
+VERSION = 2
 PATH_MARKER = (1 << 64) - 1
 
 # Mirror of manifest::iface constants (single source of truth:
@@ -62,7 +62,7 @@ def align8(n): return (n + 7) & ~7
 
 # Recognized spec keys. `ifaces=` is the only key whose VALUE contains commas, so
 # a key-aware scan is required (a naive `split(",")` shatters `ifaces=22,23`).
-_KEYS = ("name", "path", "need", "persist", "ifaces", "preset", "provides", "wants", "elf")
+_KEYS = ("name", "zone", "path", "need", "persist", "ifaces", "preset", "provides", "wants", "elf")
 
 def parse_spec(spec):
     """Split a `k=v,k=v,...` spec into a dict, keeping commas inside `ifaces=`'s
@@ -133,11 +133,17 @@ def main(argv):
     for sv in svcs:
         path = sv.get("path", sv.get("name", "")).encode()
         name = sv.get("name", path.decode() if path else "").encode()
+        zone = sv.get("zone", "").encode()
+        if len(zone) > 31: raise ValueError("zone name too long (max 31)")
         need = int(sv.get("need", "0"))
         persist = int(sv.get("persist", "0"))
         ifaces = parse_ifaces(sv)
         blob += struct.pack("<Q", len(name))
         blob += name + b"\0" * (align8(len(name)) - len(name))
+        # v2: zone name (empty = root zone). Zones are a policy boundary (cap
+        # isolation + own init subtree), not a kernel object.
+        blob += struct.pack("<Q", len(zone))
+        blob += zone + b"\0" * (align8(len(zone)) - len(zone))
         blob += struct.pack("<Q", len(path))
         blob += path + b"\0" * (align8(len(path)) - len(path))
         blob += struct.pack("<Q", need & 0xffffffff)
