@@ -10,6 +10,13 @@ use crate::arch;
 use crate::pmm;
 
 /// Fixed user virtual address where the clock page is mapped read-only.
+/// Arch-specific: riscv64 Sv39 has a 39-bit VA (user window below 0x40_0000_0000),
+/// so 0x80_2000_0000 is non-canonical there (a user load faulted at 0x8020000020 in
+/// netstack's clock_millis). Place it in the gap between the user stack top
+/// (0x20_2000_0000) and SHARED_VA_BASE (0x24_0000_0000).
+#[cfg(target_arch = "riscv64")]
+pub const CLOCK_VA: u64 = 0x23_0000_0000;
+#[cfg(not(target_arch = "riscv64"))]
 pub const CLOCK_VA: u64 = 0x80_2000_0000;
 
 /// Layout of the clock page (must match what user programs read).
