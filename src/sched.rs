@@ -427,6 +427,15 @@ pub static LAST_RECV_TRANSFER_OK: core::sync::atomic::AtomicBool =
 pub fn is_active() -> bool { SCHED_ACTIVE.load(Ordering::Relaxed) }
 pub fn activate() { SCHED_ACTIVE.store(true, Ordering::Relaxed); }
 
+/// True when the arch uses XSAVE/XRSTOR for task switches (x86 with AVX).
+#[inline]
+fn xsave_on() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    { crate::cpu::XSAVE_ENABLED.load(Ordering::Relaxed) }
+    #[cfg(not(target_arch = "x86_64"))]
+    { false }
+}
+
 #[cfg(target_arch = "x86_64")]
 global_asm!(
     r#"
@@ -1040,7 +1049,7 @@ fn switch_prep_locked(next: usize, keep_prev: bool) -> Option<SwitchSet> {
             kstack_top: ntop,
             fpu_flags: (if prev != 0 && task(prev).fpu_disabled { 1 } else { 0 })
                      | (if next != 0 && task(next).fpu_disabled { 2 } else { 0 })
-                     | (if crate::cpu::XSAVE_ENABLED.load(Ordering::Relaxed) { 4 } else { 0 }),
+                     | (if xsave_on() { 4 } else { 0 }),
             tls_base: if next != 0 { task(next).tls_base } else { 0 },
         };
         let new_rsp = if next == 0 { IDLE_KCTX[c] } else { task(next).kctx };
@@ -1113,7 +1122,7 @@ pub fn schedule() {
                     kstack_top: ntop,
                     fpu_flags: (if prev != 0 && task(prev).fpu_disabled { 1 } else { 0 })
                              | (if next != 0 && task(next).fpu_disabled { 2 } else { 0 })
-                             | (if crate::cpu::XSAVE_ENABLED.load(Ordering::Relaxed) { 4 } else { 0 }),
+                             | (if xsave_on() { 4 } else { 0 }),
                     tls_base: if next != 0 { task(next).tls_base } else { 0 },
                 };
                 let new_rsp = if next == 0 { IDLE_KCTX[c] } else { task(next).kctx };
