@@ -876,7 +876,11 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             }
         }
         SYS_TASK_START => {
-            if sched::start_task(a0 as usize) { 1 } else { 0 }
+            // Ownership gate (issue #5 pattern): only the spawner/parent (or the
+            // task itself) may release a suspended task. Without this any task
+            // could start any other zone's suspended task.
+            if !may_control(tid, a0 as usize) { 0 }
+            else if sched::start_task(a0 as usize) { 1 } else { 0 }
         }
         SYS_CALLV => {
             // rdi = user ptr to a crate::idt::CallDesc. Full multi-word + capability Call.
@@ -948,7 +952,8 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
                 // GRANT to be handed to another task (seL4 rule).
                 Some(c) if c.rights.contains(rights)
                     && c.rights.contains(crate::cap::Rights::GRANT)
-                    && target != 0 && target < sched::MAX_TASKS => {
+                    && target != 0 && target < sched::MAX_TASKS
+                    && may_control(tid, target) => {
                     // Inherit the source cap's NAME tag, so a plain cap_copy of a
                     // named endpoint keeps its name and stays resolvable by name in
                     // the receiver (no "grant forgot to tag -> endpoint_named fails").
@@ -971,7 +976,8 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             match unsafe { sched::task_mut_ref(tid).caps.get(src) } {
                 Some(c) if c.rights.contains(rights)
                     && c.rights.contains(crate::cap::Rights::GRANT)
-                    && target != 0 && target < sched::MAX_TASKS => {
+                    && target != 0 && target < sched::MAX_TASKS
+                    && may_control(tid, target) => {
                     match unsafe { sched::task_mut_ref(target).caps.mint_named(c.kind, rights, tid as u64, name) } {
                         Some(s) => s as u64,
                         None => u64::MAX,
@@ -1411,7 +1417,7 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         SYS_SET_SCHED_CONTEXT => {
             // rdi = target tid, rsi = budget (ticks/period), rdx = period (ticks).
             let target = a0 as usize;
-            if target == 0 || target >= sched::MAX_TASKS {
+            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) {
                 u64::MAX
             } else {
                 sched::set_scheduling_context(target, a1, a2);
@@ -1455,6 +1461,7 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             // retyped TCB+SC objects to an existing task (sets the task's MCS
             // scheduling context from the SC object and records the TCB) — proving
             // the retyped objects actually govern a running task.
+            if !may_control(tid, a2 as usize) { return u64::MAX; }
             let tcb_kind = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) }
                 .map(|c| c.kind);
             let sc_kind = unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) }
@@ -1471,7 +1478,7 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             // order on the target's run-queue; same-prio tasks stay round-robin.
             let target = a0 as usize;
             let p = a1 as u8;
-            if target == 0 || target >= sched::MAX_TASKS {
+            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) {
                 u64::MAX
             } else {
                 sched::set_priority(target, p);
@@ -1482,10 +1489,16 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             // rdi = child tid, rsi = caller's slot of the fault Notification cap.
             let child = a0 as usize;
             let nslot = a1 as i16;
-            if sched::set_supervisor(child, tid, nslot) { 0 } else { u64::MAX }
+            // Only the child's owner (its spawner/parent) may register as its
+            // fault supervisor; otherwise a foreign zone could become supervisor
+            // and use SUP_* to read/write the child's memory.
+            if !may_control(tid, child) { u64::MAX }
+            else if sched::set_supervisor(child, tid, nslot) { 0 } else { u64::MAX }
         }
         SYS_FAULT_INFO => {
             // rdi = faulted tid, rsi = user ptr to [u64;3] (addr,rip,err).
+            // Only the faulted task's supervisor or owner may inspect its fault.
+            if !is_supervisor_of(tid, a0 as usize) && !may_control(tid, a0 as usize) { return 0; }
             let out = a1 as *mut u64;
             match sched::fault_info(a0 as usize) {
                 Some((addr, rip, err)) => {
