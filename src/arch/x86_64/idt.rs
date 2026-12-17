@@ -118,6 +118,11 @@ extern "C" {
     fn isr_page_fault();
     fn isr_gp();
     fn isr_df();
+    fn isr_de();
+    fn isr_ud();
+    fn isr_nm();
+    fn isr_mf();
+    fn isr_xm();
     fn isr_syscall();
     fn isr_timer();
     fn isr_spurious();
@@ -160,6 +165,14 @@ pub fn init() {
         IDT.0[14].set(isr_page_fault as u64, crate::gdt::KCODE, 0x8E, 1);
         IDT.0[13].set(isr_gp as u64, crate::gdt::KCODE, 0x8E, 0);
         IDT.0[8].set(isr_df as u64, crate::gdt::KCODE, 0x8E, 1);
+        // User-fault delegation exceptions: #DE, #UD, #NM, #MF, #XM. Without
+        // these, an unhandled vector falls into isr_spurious which iretq's back
+        // to the same instruction (infinite spin, e.g. xgetbv #UD in glibc).
+        IDT.0[0].set(isr_de as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[6].set(isr_ud as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[7].set(isr_nm as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[16].set(isr_mf as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[19].set(isr_xm as u64, crate::gdt::KCODE, 0x8E, 0);
         // Trap gate (0xEF) so IF stays set on entry: the timer must keep firing
         // even while a syscall runs (e.g. a task blocks in SYS_SLEEP and the CPU
         // idles). Preemption only happens on ring3 (checked in the tick handler),
@@ -271,6 +284,7 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
             unsafe { crate::smp::lapic_eoi() };
         }
         14 => page_fault(f),
+        0 | 6 | 7 | 16 | 19 => user_exception(f),
         13 => {
             GPAULTS.fetch_add(1, Ordering::SeqCst);
             serial::write_str("[mk]   #GP rip=");
@@ -398,6 +412,35 @@ fn syscall(f: &mut TrapFrame) {
     // extracts the x86_64 ABI registers and writes the result back.
     let r = crate::syscall::dispatch(f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8);
     f.rax = r;
+}
+
+/// CPU exceptions that carry no error code and can be raised by user code
+/// (#DE 0, #UD 6, #NM 7, #MF 16, #XM 19). A user-mode exception is delegated to
+/// the task's fault supervisor/handler (shared trap frame) exactly like #PF/#GP;
+/// a kernel-mode one is a kernel bug -> diagnostic + halt.
+fn user_exception(f: &mut TrapFrame) {
+    let v = f.vector;
+    serial::write_str("[mk]   user exception vector ");
+    serial::write_u32(v as u32);
+    serial::write_str(" rip=");
+    serial::write_hex(f.rip);
+    serial::write_str(" err=");
+    serial::write_hex(f.error);
+    serial::write_str("\n");
+    if f.cs & 3 == 3 {
+        if sched::is_delegated(crate::sched::cur_tid()) {
+            let w = trapwords(f);
+            sched::delegate_fault_park(&w, 0, f.rip, f.error);
+            if let Some(sw) = sched::delegated_frame(crate::sched::cur_tid()) {
+                words_apply(f, &sw);
+            }
+        } else {
+            sched::fault_current(0, f.rip, f.error);
+        }
+    } else {
+        serial::write_str("[mk]   (kernel) -> halt\n");
+        halt();
+    }
 }
 
 fn page_fault(f: &mut TrapFrame) {

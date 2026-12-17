@@ -49,7 +49,22 @@ pub fn enable_fpu() {
         if has_pcid() {
             cr4 |= 1 << 17;
         }
+        // XSAVE/AVX: set CR4.OSXSAVE (bit 18) and XCR0 = x87|SSE|AVX (0x7) when
+        // the CPU supports XSAVE/OSXSAVE/AVX. This makes `xgetbv` legal (glibc's
+        // rtld probes it when OSXSAVE is advertised) and lets task switches save
+        // the full YMM state via XSAVE/XRSTOR.
+        let xsave_ok = has_xsave();
+        if xsave_ok {
+            cr4 |= 1 << 18; // OSXSAVE
+        }
         asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
+        if xsave_ok {
+            // xsetbv: XCR0 = x87 (bit0) | SSE (bit1) | AVX (bit2).
+            let lo: u32 = 0x7;
+            let hi: u32 = 0;
+            asm!("xsetbv", in("ecx") 0u32, in("eax") lo, in("edx") hi, options(nostack));
+        }
+        XSAVE_ENABLED.store(xsave_ok, Ordering::Relaxed);
         // Cache capability results so hot paths never run CPUID (a VM-exit under
         // KVM). PCID is on iff we set CR4.PCIDE above.
         PCID_ENABLED.store(has_pcid(), Ordering::Relaxed);
@@ -116,6 +131,31 @@ pub fn has_pcid() -> bool {
 /// this instead of executing CPUID, which is a VM-exit under virtualisation
 /// (~1000s of cycles — fatal if paid on every context switch).
 pub static PCID_ENABLED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// True if the CPU supports XSAVE + AVX: CPUID.1:ECX[26] and [28].
+/// Note: CPUID.1:ECX[27] (OSXSAVE) is only set by hardware AFTER the OS sets
+/// CR4.OSXSAVE, so it must not be required before enabling it.
+#[inline]
+pub fn has_xsave() -> bool {
+    let ecx: u32;
+    unsafe {
+        asm!(
+            "push rbx",
+            "cpuid",
+            "pop rbx",
+            inout("eax") 1u32 => _,
+            inout("ecx") 0u32 => ecx,
+            out("edx") _,
+        );
+    }
+    ecx & (1 << 26) != 0 && ecx & (1 << 28) != 0
+}
+
+/// True if XSAVE/AVX state is enabled (CR4.OSXSAVE set + XCR0 = x87|SSE|AVX).
+/// When set, task switches use XSAVE/XRSTOR (saving YMM0-15) instead of
+/// FXSAVE/FXRSTOR. Set once per CPU in `enable_fpu`.
+pub static XSAVE_ENABLED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 /// Cached result of INVPCID support (set once in `enable_fpu`).

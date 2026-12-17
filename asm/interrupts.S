@@ -24,6 +24,40 @@ isr_df:
     pushq $8
     jmp isr_common
 
+/* No-error-code CPU exceptions used by the user-fault delegation path:
+ *   #DE(0) divide error, #UD(6) invalid opcode, #NM(7) device not available,
+ *   #MF(16) x87 FP error, #XM(19) SIMD FP error.
+ * Push a fake error code 0 then the vector (same layout as isr_syscall). */
+    .global isr_de
+isr_de:
+    pushq $0
+    pushq $0
+    jmp isr_common
+
+    .global isr_ud
+isr_ud:
+    pushq $0
+    pushq $6
+    jmp isr_common
+
+    .global isr_nm
+isr_nm:
+    pushq $0
+    pushq $7
+    jmp isr_common
+
+    .global isr_mf
+isr_mf:
+    pushq $0
+    pushq $16
+    jmp isr_common
+
+    .global isr_xm
+isr_xm:
+    pushq $0
+    pushq $19
+    jmp isr_common
+
     .global isr_syscall
 isr_syscall:
     pushq $0            /* fake error code */

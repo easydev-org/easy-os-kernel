@@ -54,11 +54,13 @@ pub const ST_FAULTED: u8 = 4;
 pub const ST_SUSPENDED: u8 = 5;
 pub const ST_UNIX_SYSCALL: u8 = 6; // parked awaiting supervisor syscall translation
 
-#[repr(C, align(16))]
+/// Per-task FPU/vector state area. Large enough for XSAVE with x87|SSE|AVX
+/// (832 bytes) and 64-byte aligned as XSAVE requires.
+#[repr(C, align(64))]
 #[derive(Clone, Copy)]
-pub struct FpuArea(pub [u8; 512]);
+pub struct FpuArea(pub [u8; 1024]);
 
-#[repr(C, align(16))]
+#[repr(C, align(64))]
 pub struct Task {
     pub state: u8,
     pub cr3: u64,
@@ -219,7 +221,7 @@ impl Task {
             tcb_obj: 0,
             call_status: CALL_STATUS_OK,
             call_deadline: 0,
-            fpu: FpuArea([0; 512]),
+            fpu: FpuArea([0; 1024]),
         }
     }
 }
@@ -295,7 +297,7 @@ const MAX_CORES: usize = 8;
 pub struct Pad64<T>(pub T);
 static mut CUR_BY_CORE: [Pad64<usize>; MAX_CORES] = [const { Pad64(0) }; MAX_CORES];
 static mut IDLE_KCTX: [u64; MAX_CORES] = [0; MAX_CORES];
-static mut IDLE_FPU: [FpuArea; MAX_CORES] = [const { FpuArea([0; 512]) }; MAX_CORES];
+static mut IDLE_FPU: [FpuArea; MAX_CORES] = [const { FpuArea([0; 1024]) }; MAX_CORES];
 static mut BOOT_CR3_BY_CORE: [u64; MAX_CORES] = [0; MAX_CORES];
 static mut IDLE_CR3: [u64; MAX_CORES] = [0; MAX_CORES];
 static AP_READY: [Pad64<core::sync::atomic::AtomicBool>; MAX_CORES] = [
@@ -456,11 +458,22 @@ switch_context:
     mov [rax], r9               /* gs:[8] = kstack top (syscall entry stack) */
     mov rax, [r8 + 8]           /* tss_rsp0 addr */
     mov [rax], r9               /* TSS.rsp0 = kstack top (int-trap stack) */
-    /* Skip FXSAVE if prev task has FPU disabled (meta bit0). */
+    /* Save FPU/vector state: XSAVE (YMM included) when enabled (meta bit2),
+       else legacy FXSAVE. Skip when prev task has FPU disabled (meta bit0). */
+    test qword ptr [r8 + 32], 4
+    jz 2f
     test qword ptr [r8 + 32], 1
-    jnz 5f
+    jnz 8f
+    mov r10, rdx
+    mov eax, -1
+    mov edx, -1
+    xsave [r10]
+    jmp 8f
+2:
+    test qword ptr [r8 + 32], 1
+    jnz 8f
     fxsave [rdx]
-5:
+8:
     mov [rdi], rsp
     mov rax, [r8]               /* cr3 value */
     test rax, rax
@@ -468,11 +481,22 @@ switch_context:
     mov cr3, rax
 1:
     mov rsp, rsi
-    /* Skip FXRSTOR if next task has FPU disabled (meta bit1). */
+    /* Restore FPU/vector state: XRSTOR when enabled (meta bit2), else FXRSTOR.
+       Skip when next task has FPU disabled (meta bit1). */
+    test qword ptr [r8 + 32], 4
+    jz 3f
     test qword ptr [r8 + 32], 2
-    jnz 6f
+    jnz 9f
+    mov r10, rcx
+    mov eax, -1
+    mov edx, -1
+    xrstor [r10]
+    jmp 9f
+3:
+    test qword ptr [r8 + 32], 2
+    jnz 9f
     fxrstor [rcx]
-6:
+9:
     /* Load the incoming task's TLS base (FS_BASE) when nonzero. */
     mov rax, [r8 + 40]
     test rax, rax
@@ -1015,7 +1039,8 @@ fn switch_prep_locked(next: usize, keep_prev: bool) -> Option<SwitchSet> {
             gs_rsp_addr: crate::smp::gs_rsp_addr(me),
             kstack_top: ntop,
             fpu_flags: (if prev != 0 && task(prev).fpu_disabled { 1 } else { 0 })
-                     | (if next != 0 && task(next).fpu_disabled { 2 } else { 0 }),
+                     | (if next != 0 && task(next).fpu_disabled { 2 } else { 0 })
+                     | (if crate::cpu::XSAVE_ENABLED.load(Ordering::Relaxed) { 4 } else { 0 }),
             tls_base: if next != 0 { task(next).tls_base } else { 0 },
         };
         let new_rsp = if next == 0 { IDLE_KCTX[c] } else { task(next).kctx };
@@ -1087,7 +1112,8 @@ pub fn schedule() {
                     gs_rsp_addr: crate::smp::gs_rsp_addr(me),
                     kstack_top: ntop,
                     fpu_flags: (if prev != 0 && task(prev).fpu_disabled { 1 } else { 0 })
-                             | (if next != 0 && task(next).fpu_disabled { 2 } else { 0 }),
+                             | (if next != 0 && task(next).fpu_disabled { 2 } else { 0 })
+                             | (if crate::cpu::XSAVE_ENABLED.load(Ordering::Relaxed) { 4 } else { 0 }),
                     tls_base: if next != 0 { task(next).tls_base } else { 0 },
                 };
                 let new_rsp = if next == 0 { IDLE_KCTX[c] } else { task(next).kctx };
