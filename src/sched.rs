@@ -60,6 +60,29 @@ pub const ST_UNIX_SYSCALL: u8 = 6; // parked awaiting supervisor syscall transla
 #[derive(Clone, Copy)]
 pub struct FpuArea(pub [u8; 1024]);
 
+impl FpuArea {
+    /// Default architectural FPU/vector state for a fresh task (issue #15).
+    ///
+    /// A zeroed XSAVE area restores MXCSR=0 (all SSE exceptions unmasked,
+    /// default handler) and x87 FCW=0, so the first SSE instruction that
+    /// raises a masked-by-default exception (denormal/inexact/underflow)
+    /// delivers #XM (vector 19). Linux initialises every new task with
+    /// FCW=0x037f (all x87 exceptions masked), FTW=0xffff (all regs empty),
+    /// MXCSR=0x1f80 (all SSE exception masks set, round-to-nearest), and the
+    /// XSAVE header's XSTATE_BV = x87|SSE|AVX (0x7) so XRSTOR loads this
+    /// state instead of treating the area as uninitialised.
+    pub const fn init_state() -> Self {
+        let mut b = [0u8; 1024];
+        // Legacy FXSAVE region (bytes 0..512):
+        b[0] = 0x7f; b[1] = 0x03; // FCW = 0x037f
+        b[4] = 0xff; b[5] = 0xff; // FTW (abridged) = all empty
+        b[24] = 0x80; b[25] = 0x1f; // MXCSR = 0x1f80
+        // XSAVE header (bytes 512..576): XSTATE_BV = x87|SSE|AVX.
+        b[512] = 0x07;
+        FpuArea(b)
+    }
+}
+
 #[repr(C, align(64))]
 pub struct Task {
     pub state: u8,
@@ -221,7 +244,7 @@ impl Task {
             tcb_obj: 0,
             call_status: CALL_STATUS_OK,
             call_deadline: 0,
-            fpu: FpuArea([0; 1024]),
+            fpu: FpuArea::init_state(),
         }
     }
 }
@@ -297,7 +320,7 @@ const MAX_CORES: usize = 8;
 pub struct Pad64<T>(pub T);
 static mut CUR_BY_CORE: [Pad64<usize>; MAX_CORES] = [const { Pad64(0) }; MAX_CORES];
 static mut IDLE_KCTX: [u64; MAX_CORES] = [0; MAX_CORES];
-static mut IDLE_FPU: [FpuArea; MAX_CORES] = [const { FpuArea([0; 1024]) }; MAX_CORES];
+static mut IDLE_FPU: [FpuArea; MAX_CORES] = [const { FpuArea::init_state() }; MAX_CORES];
 static mut BOOT_CR3_BY_CORE: [u64; MAX_CORES] = [0; MAX_CORES];
 static mut IDLE_CR3: [u64; MAX_CORES] = [0; MAX_CORES];
 static AP_READY: [Pad64<core::sync::atomic::AtomicBool>; MAX_CORES] = [
