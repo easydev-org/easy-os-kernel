@@ -194,7 +194,7 @@ rights; `revoke` is recursive over the derivation subtree.
     vs. seL4 measured on this same host, see the exact same-host comparison below
     (we are ~3.7× slower on the fair Call+Reply round-trip, dominated by the
     `int 0x80` trap path — seL4 uses `syscall`/`sysret`).
-    Reproduce with `testprog/bench_compare.sh` (injects a static benchmark into a
+    Reproduce with the userspace benchmark harness (injects a static benchmark into a
     Debian qcow2 for the Linux side). This is a **micro-benchmark**, not a
     general application benchmark (Phoronix/lmbench need POSIX/libc, which a
     no-POSIX microkernel does not provide by design).
@@ -339,7 +339,7 @@ rights; `revoke` is recursive over the derivation subtree.
     (`reply_recv()` in sched.rs): deliver the pending reply, park the server as a
     receiver on the recv endpoint *before* handing off to the caller (so the next
     `Call` hands straight back), and take an already-queued sender inline. This is
-    the exact sel4bench server shape; `testprog/replyrecvbench.c` measures it.
+    the exact sel4bench server shape.
   - **Lazy FPU switch — attempted, reverted (this session).** A lazy-FPU scheme
     (save at switch-out only if the task owns the live registers; defer the load
     via `CR0.TS` + a `#NM` vector-7 handler) cut ~100 cycles/switch **locally**,
@@ -401,7 +401,7 @@ rights; `revoke` is recursive over the derivation subtree.
     measures the **same** cycles/op as on the BSP and is **rock-stable across boots**
     (e.g. @core1 = 1436, 1435, 1437, 1442, 1449 while the BSP single pair is
     ~1470). We have a real concurrent multi-pair *throughput* harness now
-    (`testprog/mcbench.c`): N independent pinned pairs on N AP cores, each with its
+    (the userspace benchmark): N independent pinned pairs on N AP cores, each with its
     own endpoints, plus a **lock-free compute probe**.
 
     **Two real, verified multi-core wins this session (each 101 PASS):**
@@ -489,11 +489,11 @@ rights; `revoke` is recursive over the derivation subtree.
     -initrd sel4benchapp-image-x86_64-pc99 -nographic -serial mon:stdio`; read the
     `JSON OUTPUT` IPC block. easyos —
     `qemu-system-x86_64 -machine microvm,accel=kvm -cpu host -kernel build/kernel.elf`
-    and read the `switch-only`/`call+reply round-trip cycles/op` lines.  - **Minimal POSIX server (user space).** `testprog/posixserver.c` is a ring-3
+    and read the `switch-only`/`call+reply round-trip cycles/op` lines.  - **Minimal POSIX server (user space).** The userspace POSIX server is a ring-3
     service that owns a tiny ramfs and exposes a POSIX-shaped API (open/read/
     write/close) over capability IPC (control on endpoints 90/91, data in a
     shared page) — the MINIX/Hurd pattern: the kernel stays POSIX-free and a
-    server provides the interface. `testprog/posixbench.c` runs an
+    server provides the interface. The userspace POSIX benchmark runs an
     open->read->close workload through it (measured above: ~18.8k cycles/op,
     slower than Linux VFS because each op is several blocking IPC round-trips).
     This is a *mechanism demonstration* of putting POSIX in user space, not a
@@ -710,7 +710,7 @@ capability-native shell. New functionality is added here, not in the kernel.
   dynamically sized per-CPU run-queues with finer-grained locking.
 - ~~A ring-3 console server and timer service~~ — **done.** `testprog/
   consoleserver.c` (console policy + buffering in user space; kernel keeps only
-  a one-byte `SYS_CONSOLE_PUT` arch primitive) and `testprog/timerserver.c`
+  a one-byte `SYS_CONSOLE_PUT` arch primitive) and the userspace timer server
   (binds IRQ0 to a Notification, counts ticks in user space, publishes a
   zero-copy shared counter read by clients). Kernel boot/panic diagnostics stay
   in-kernel by necessity. Fixed a latent bug found here: `object::bind_irq` now

@@ -137,9 +137,9 @@ functionality is added by writing ring-3 servers; the kernel ABI only grows
     MMIO window with `SYS_DEVICE_MAP` (at a high user VA so every page-table level
     is U/S=1), learn shared pages' physical addresses with `SYS_SHARED_PHYS` for
     DMA rings, then program the device and poll it themselves.
-  - **Block** (`testprog/blkdriver.c`): all disk access goes through this ring-3
+  - **Block** (userland `virtio_blk_rs`): all disk access goes through a ring-3
     driver over IPC (fs servers hold ep60/ep61 + a shared page; `SYS_BLK_*` do not
-    exist). **Net** (`testprog/netdriver.c`): the ring-3 driver initialises the
+    exist). **Net** (userland `netstack_rs`): the ring-3 driver initialises the
     device and reads its MAC via the same Device-cap/DMA path. The kernel has
     **zero virtio code** (`virtio.rs` deleted).
 
@@ -199,7 +199,7 @@ functionality is added by writing ring-3 servers; the kernel ABI only grows
   from every task's page tables (and invalidates the TLB), then revokes caps, then
   frees the frame — so no task keeps a dangling mapping to freed memory. Task exit
   likewise only frees frames it owns, never a live object's frame or the clock page.
-- **Capability-native shell (M15):** `testprog/shell.c` gives a POSIX-shaped UX
+- **Capability-native shell (M15):** the userspace shell gives a POSIX-shaped UX
   (`easyos>` prompt, `ls`, `cat <n>`) while doing everything through capabilities:
   it talks to an fs server over IPC endpoints it holds caps for and reads file
   bytes from a shared-page object. No POSIX, no libc, no path resolution — the

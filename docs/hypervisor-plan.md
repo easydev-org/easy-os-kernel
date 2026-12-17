@@ -155,9 +155,9 @@ Status: kernel VT-x mechanism + userland VMM (EPT build, full VMCS, all as
 cap-protected syscalls) is proven and green (105 PASS/0 FAIL). VM-entry itself is
 the remaining WIP.
 
-## A/B result (host-side harness) — tools/kvm_ab_guest.c
+## A/B result (host-side harness) — kvm_ab_guest (removed)
 
-Built a standalone /dev/kvm mini-VM (`tools/kvm_ab_guest.c`, no easyos involved)
+Built a standalone /dev/kvm mini-VM (no easyos involved)
 that enters the SAME 64-bit long-mode guest via KVM_SET_SREGS/REGS (KVM builds the
 VMCS itself) and runs it:
 
