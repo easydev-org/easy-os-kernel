@@ -814,6 +814,55 @@ pub fn thread_create(parent: usize, entry: u64, stack_top: u64, arg: u64) -> Opt
     Some(tid)
 }
 
+/// Create a user task running in an EXISTING page-table root (`root`, from a
+/// VSpace cap) — the seL4 TCB+VSpace model: a user-space loader builds the
+/// VSpace from Frames, then creates a TCB bound to it. The task starts
+/// SUSPENDED (the caller wires caps / trap frame / handler, then TCB.Resume).
+pub fn create_task_in_space(parent: usize, root: u64, entry: u64, stack_top: u64, arg: u64) -> Option<usize> {
+    if root == 0 { return None; }
+    let _l = crate::sync::SCHED.lock();
+    let tid = unsafe {
+        let mut found = None;
+        for i in 1..MAX_TASKS {
+            if task(i).state == ST_UNUSED { found = Some(i); break; }
+        }
+        found?
+    };
+    let t = task_mut(tid);
+    t.cr3 = root;
+    t.pcid = pcid_alloc();
+    t.shared_vspace = false;
+    t.entry = entry;
+    t.user_rsp = stack_top;
+    t.start_arg = arg;
+    t.state = ST_SUSPENDED;
+    t.blk_kind = 0;
+    t.parent = parent as i16;
+    t.pref_cpu = crate::smp::this_cpu() as u8;
+    let (kphys, ktop) = alloc_kstack().expect("kstack alloc");
+    init_task_kstack(t, kphys, ktop);
+    t.caps.mint(ObjKind::ClockPage, Rights::READ, 0);
+    Some(tid)
+}
+
+/// Set a task's user TLS base (x86 FS_BASE / aarch64 TPIDR_EL0 / riscv tp),
+/// loaded on every context switch into that task.
+pub fn set_tls_base(tid: usize, base: u64) {
+    if tid == 0 || tid >= MAX_TASKS { return; }
+    let _l = crate::sync::SCHED.lock();
+    task_mut(tid).tls_base = base;
+}
+
+/// Switch a task's address space to another VSpace root (page-table root).
+pub fn set_task_space(tid: usize, root: u64) {
+    if tid == 0 || tid >= MAX_TASKS || root == 0 { return; }
+    let _l = crate::sync::SCHED.lock();
+    let t = task_mut(tid);
+    t.cr3 = root;
+    t.pcid = pcid_alloc();
+    t.shared_vspace = false;
+}
+
 pub fn spawn_from_segments(parent: usize, entry: u64, stack_top: u64, segs: &[Seg]) -> Option<usize> {
     let (pml4) = crate::user::build_from_segments(segs, stack_top)?;
     let _l = crate::sync::SCHED.lock();

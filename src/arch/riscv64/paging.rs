@@ -172,6 +172,49 @@ pub fn free_user_space(_pml4: u64) {}
 pub fn probe_mapping(_pml4: u64, _vaddr: u64) -> Option<u64> { None }
 pub fn probe_pte(_pml4: u64, _vaddr: u64) -> Option<u64> { None }
 
+/// Non-allocating walk to the L0 leaf entry for `vaddr`.
+unsafe fn walk_leaf(root: u64, vaddr: u64) -> Option<(u64, usize)> {
+    let i2 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 21) & 0x1ff) as usize;
+    let i0 = ((vaddr >> 12) & 0x1ff) as usize;
+    let e2 = read_entry(root, i2);
+    if e2 & V == 0 || e2 & (R | W | X) != 0 { return None; }
+    let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+    let e1 = read_entry(l1, i1);
+    if e1 & V == 0 || e1 & (R | W | X) != 0 { return None; }
+    let l0 = ((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+    Some((l0, i0))
+}
+
+pub fn unmap_va(root: u64, vaddr: u64) -> bool {
+    let va = vaddr & !0xfff;
+    unsafe {
+        let (l0, i0) = match walk_leaf(root, va) { Some(x) => x, None => return false };
+        let e = read_entry(l0, i0);
+        if e & V == 0 { return false; }
+        write_entry(l0, i0, 0);
+        core::arch::asm!("sfence.vma", options(nomem, nostack));
+        true
+    }
+}
+
+pub fn protect_va(root: u64, vaddr: u64, flags: u64) -> bool {
+    let va = vaddr & !0xfff;
+    unsafe {
+        let (l0, i0) = match walk_leaf(root, va) { Some(x) => x, None => return false };
+        let e = read_entry(l0, i0);
+        if e & V == 0 { return false; }
+        // Sv39 PTE: bit1=R bit2=W bit3=X bit4=U. A leaf needs R|W or X.
+        let mut d = e & !(W | U | X);
+        if flags & PTE_USER != 0 { d |= U; }
+        if flags & PTE_WRITE != 0 { d |= W; }
+        if flags & PTE_NX == 0 { d |= X; }
+        write_entry(l0, i0, d);
+        core::arch::asm!("sfence.vma", options(nomem, nostack));
+        true
+    }
+}
+
 /// Map a user page (U-mode) at `vaddr`->`paddr`, normal RWX.
 pub fn map_user_low(root: u64, vaddr: u64, paddr: u64) -> Option<()> {
     unsafe {

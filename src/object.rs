@@ -75,6 +75,9 @@ struct Entry {
     /// SchedContext objects: budget/period in ticks (bound TCB inherits these).
     sc_budget: u64,
     sc_period: u64,
+    /// Frame reference count: number of live VSpace mappings of a Frame-backed
+    /// object (seL4-style frame cap sharing). A Frame is not freed while mapped.
+    frame_refs: u32,
     /// SharedRegion: a UNIQUE, monotonic slot used to derive its user VA. This is
     /// deliberately NOT the object-table index (which is reused on destroy): reusing
     /// the index for a new region would give it the SAME VA as a dead region whose
@@ -98,7 +101,7 @@ const DEAD: Entry = Entry {
     tcb_entry: 0,
     tcb_stack: 0,
     sc_budget: 0,
-    sc_period: 0, va_slot: 0,
+    sc_period: 0, frame_refs: 0, va_slot: 0,
 };
 
 /// The object table: a lazily-grown heap vector of Entry (id-indexed). This removes
@@ -234,7 +237,49 @@ pub fn region_va_slot(id: u64) -> Option<u32> {
 /// Create a new object of `ty`; returns its object id (used in `ObjKind`).
 /// A SharedPage allocates and owns one physical frame here.
 pub fn create(ty: ObjType) -> Option<u64> {
-    create_full(ty, 0, 0)
+    match ty {
+        ObjType::Frame => {
+            // A fresh zeroed 4 KiB Frame owned by this object (freed on destroy).
+            let f = pmm::alloc_frame()?;
+            unsafe { core::ptr::write_bytes(f as *mut u8, 0, pmm::FRAME_SIZE) };
+            unsafe {
+                reserve_one_obj();
+                for i in 0..objs().len() {
+                    if !(*objs())[i].live {
+                        (*objs())[i] = Entry {
+                            live: true, ty: ObjType::Frame, frame: f, mmio_base: 0, mmio_len: 0,
+                            pending: 0, waiter: -1, irq: 255, ep_slot: 0, from_untyped: false,
+                            tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
+                            frame_refs: 0, va_slot: 0,
+                        };
+                        return Some(OBJ_ID_BASE + (i as u64) + 1);
+                    }
+                }
+            }
+            pmm::free_frame(f);
+            None
+        }
+        ObjType::VSpace => {
+            // A fresh page-table root (destroy frees the tables via free_user_space).
+            let root = crate::arch::new_kernel_space();
+            unsafe {
+                reserve_one_obj();
+                for i in 0..objs().len() {
+                    if !(*objs())[i].live {
+                        (*objs())[i] = Entry {
+                            live: true, ty: ObjType::VSpace, frame: 0, mmio_base: root, mmio_len: 0,
+                            pending: 0, waiter: -1, irq: 255, ep_slot: 0, from_untyped: false,
+                            tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
+                            frame_refs: 0, va_slot: 0,
+                        };
+                        return Some(OBJ_ID_BASE + (i as u64) + 1);
+                    }
+                }
+            }
+            None
+        }
+        _ => create_full(ty, 0, 0),
+    }
 }
 
 /// Create a Vcpu object (VMX). The kernel-side Vcpu handle is stored in the
@@ -249,7 +294,7 @@ pub fn create_vcpu() -> Option<u64> {
                 (*objs())[i] = Entry {
                     live: true, ty: ObjType::Vcpu, frame: 0, mmio_base: h, mmio_len: 0,
                     pending: 0, waiter: -1, irq: 255, ep_slot: 0, from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, va_slot: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -413,7 +458,7 @@ pub fn create_untyped(pages: usize) -> Option<u64> {
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, va_slot: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -469,7 +514,7 @@ pub fn untyped_retype_frame(untyped_id: u64, offset: u64) -> Option<u64> {
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, va_slot: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -535,7 +580,7 @@ pub fn untyped_retype_region(untyped_id: u64, offset: u64, pages: usize) -> Opti
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, va_slot: alloc_va_slot(),
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, va_slot: alloc_va_slot(),
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -615,7 +660,7 @@ fn retype_metadata_obj(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64>
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, va_slot: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -732,7 +777,7 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, va_slot: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -753,16 +798,22 @@ pub fn vspace_root(id: u64) -> Option<u64> {
     }
 }
 
+/// Map a Frame object's physical page into a VSpace at `vaddr` with explicit
+/// arch-neutral permissions (map::READ|WRITE|USER). Returns true on success.
+pub fn vspace_map_rights(vspace_id: u64, frame_id: u64, vaddr: u64, perms: u64) -> bool {
+    let root = match vspace_root(vspace_id) { Some(r) => r, None => return false };
+    let phys = match frame_info(frame_id) { Some(p) => p, None => return false };
+    if vaddr & 0xfff != 0 { return false; }
+    crate::arch::map_page(root, vaddr, phys, perms);
+    bump_frame_refs(frame_id, 1);
+    true
+}
+
 /// Map a Frame object's physical page into a VSpace at `vaddr` (read/write/user).
 /// Returns true on success.
 pub fn vspace_map(vspace_id: u64, frame_id: u64, vaddr: u64) -> bool {
-    let root = match vspace_root(vspace_id) { Some(r) => r, None => return false };
-    let phys = match frame_info(frame_id) { Some(p) => p, None => return false };
-    crate::arch::map_page(
-        root, vaddr, phys,
-        crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER,
-    );
-    true
+    vspace_map_rights(vspace_id, frame_id, vaddr,
+        crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER)
 }
 
 /// Unmap `frame_id`'s physical page from a VSpace. Returns the number of mappings
@@ -770,7 +821,44 @@ pub fn vspace_map(vspace_id: u64, frame_id: u64, vaddr: u64) -> bool {
 pub fn vspace_unmap(vspace_id: u64, frame_id: u64) -> u64 {
     let root = match vspace_root(vspace_id) { Some(r) => r, None => return 0 };
     let phys = match frame_info(frame_id) { Some(p) => p, None => return 0 };
-    crate::arch::unmap_frame(root, phys) as u64
+    let n = crate::arch::unmap_frame(root, phys) as u64;
+    if n > 0 { bump_frame_refs(frame_id, -(n as i32)); }
+    n
+}
+
+/// Unmap the single page at `vaddr` from the VSpace (page granularity).
+pub fn vspace_unmap_va(vspace_id: u64, vaddr: u64) -> bool {
+    let root = match vspace_root(vspace_id) { Some(r) => r, None => return false };
+    crate::arch::unmap_va(root, vaddr)
+}
+
+/// Change permissions of the page at `vaddr` in the VSpace.
+pub fn vspace_protect(vspace_id: u64, vaddr: u64, perms: u64) -> bool {
+    let root = match vspace_root(vspace_id) { Some(r) => r, None => return false };
+    crate::arch::protect_va(root, vaddr, perms)
+}
+
+/// Frame reference-count bump (saturating at 0). Caller holds the BKL.
+fn bump_frame_refs(frame_id: u64, delta: i32) {
+    if let Some(i) = idx(frame_id) {
+        unsafe {
+            if (*objs())[i].live {
+                let cur = (*objs())[i].frame_refs as i32;
+                let next = (cur + delta).max(0) as u32;
+                (*objs())[i].frame_refs = next;
+            }
+        }
+    }
+}
+
+/// Reference count of a Frame object.
+pub fn frame_refs(frame_id: u64) -> u32 {
+    match idx(frame_id) {
+        Some(i) => unsafe {
+            if (*objs())[i].live { (*objs())[i].frame_refs } else { 0 }
+        },
+        None => 0,
+    }
 }
 
 /// Split off a child Untyped object from a parent untyped: the child covers
@@ -817,7 +905,7 @@ pub fn untyped_split(parent_id: u64, offset: u64, pages: usize) -> Option<u64> {
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, va_slot: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -893,7 +981,7 @@ pub fn create_region(pages: usize) -> Option<u64> {
                     // A pool-carved region doesn't free its pages on destroy (the
                     // root untyped owns them; root untyped is permanent).
                     from_untyped,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, va_slot: alloc_va_slot(),
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, va_slot: alloc_va_slot(),
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -992,7 +1080,7 @@ pub fn create_region_scatter(pages: usize) -> Option<u64> {
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, va_slot: alloc_va_slot(),
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, va_slot: alloc_va_slot(),
                 };
                 (*rframes())[i] = frames;
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
@@ -1050,7 +1138,7 @@ pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
                 };
                 (*objs())[i] = Entry {
                     live: true, ty, frame, mmio_base, mmio_len,
-                    pending: 0, waiter: -1, irq: 255, ep_slot, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, va_slot: 0,
+                    pending: 0, waiter: -1, irq: 255, ep_slot, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }

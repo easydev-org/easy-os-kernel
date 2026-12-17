@@ -80,17 +80,20 @@ pub const TCB_M_TASK_KILL: u32 = 24;
 pub const TCB_M_TASK_RESUME: u32 = 25;
 pub const TCB_M_SET_SUPERVISOR: u32 = 26;
 pub const TCB_M_FAULT_INFO: u32 = 27;
-pub const TCB_M_SET_UNIX_SUP: u32 = 28;
-pub const TCB_M_SUP_GETREGS: u32 = 29;
-pub const TCB_M_SUP_SETREGS: u32 = 30;
-pub const TCB_M_SUP_SET_RET: u32 = 31;
-pub const TCB_M_SUP_READMEM: u32 = 32;
-pub const TCB_M_SUP_WRITEMEM: u32 = 33;
 pub const TCB_M_MAP_INTO: u32 = 34;
 pub const TCB_M_SPAWN: u32 = 35;
+// seL4-style minimal task/delegation mechanism (shared trap frame + handler).
+pub const TCB_M_CREATE: u32 = 50;        // (vspace cap, entry, stack, arg) -> tid
+pub const TCB_M_SET_TRAP_FRAME: u32 = 51; // (tid, frame cap) bind shared trap-frame page
+pub const TCB_M_SET_HANDLER: u32 = 52;    // (tid, notif cap) handler notification
+pub const TCB_M_SET_TLS: u32 = 53;        // (tid, tls base)
+pub const TCB_M_RESUME: u32 = 54;         // (tid) resume delegated syscall/fault
+pub const TCB_M_SET_SPACE: u32 = 55;      // (tid, vspace cap) switch a task's address space
 
-pub const VSPACE_M_MAP: u32 = 10;
-pub const VSPACE_M_UNMAP: u32 = 11;
+pub const VSPACE_M_MAP: u32 = 10;      // (frame cap, va, rights)
+pub const VSPACE_M_UNMAP: u32 = 11;    // (va)
+pub const VSPACE_M_PROTECT: u32 = 12;  // (va, rights)
+pub const VSPACE_M_UNMAP_FRAME: u32 = 13; // (frame cap)
 pub const FRAME_M_MAP: u32 = 10;
 pub const FRAME_M_UNMAP: u32 = 11;
 pub const UNTYPED_M_RETYPE: u32 = 10;
@@ -194,12 +197,6 @@ pub const OP_SPAWN_SUSPEND: u64 = 125;
 pub const OP_TASK_START: u64 = 126;
 pub const OP_CAP_COPY_NAMED: u64 = 127;
 pub const OP_CAP_FIND_NAME: u64 = 128;
-pub const OP_SUP_GETREGS: u64 = 130;
-pub const OP_SUP_SETREGS: u64 = 131;
-pub const OP_SUP_SET_RET: u64 = 132;
-pub const OP_SUP_READMEM: u64 = 133;
-pub const OP_SET_UNIX_SUP: u64 = 129;
-pub const OP_SUP_WRITEMEM: u64 = 134;
 pub const OP_SET_SUPERVISOR: u64 = 81;
 pub const OP_FAULT_INFO: u64 = 82;
 pub const OP_TASK_KILL: u64 = 83;
@@ -219,6 +216,14 @@ pub const OP_TICKS_RUN: u64 = 94;
 pub const OP_TCB_CONFIGURE: u64 = 95;
 pub const OP_SC_CONFIGURE: u64 = 96;
 pub const OP_TCB_BIND_RUN: u64 = 97;
+pub const OP_TCB_CREATE: u64 = 140;
+pub const OP_TCB_SET_TRAP_FRAME: u64 = 141;
+pub const OP_TCB_SET_HANDLER: u64 = 142;
+pub const OP_TCB_SET_TLS: u64 = 143;
+pub const OP_TCB_RESUME: u64 = 144;
+pub const OP_TCB_SET_SPACE: u64 = 145;
+pub const OP_VSPACE_PROTECT: u64 = 146;
+pub const OP_VSPACE_UNMAP_FRAME: u64 = 147;
 
 /// Per-CPU syscall counts (plain, lock-free).
 pub static mut SYSCALLS_PERCPU: [u64; crate::smp::MAX_CPUS] = [0; crate::smp::MAX_CPUS];
@@ -340,49 +345,6 @@ fn write_user_words(tid: usize, uva: u64, words: &[u64], count: usize) {
 }
 
 
-/// Cross-address-space supervisor memory copy (SYS_SUP_READMEM/WRITEMEM).
-/// Copies `len` bytes between the parked guest `gtid`'s address space at `gva`
-/// and the CALLER's (supervisor's) user buffer at `ubuf`.
-///   to_guest == false : guest -> caller  (READMEM; supervisor reads guest args)
-///   to_guest == true  : caller -> guest  (WRITEMEM; supervisor writes guest bufs)
-/// Both sides are translated through their own page tables (probe_paddr), so this
-/// works while the supervisor runs in a different CR3/TTBR0/SATP than the guest —
-/// required for a functional unixulator translator. Returns bytes copied, or
-/// u64::MAX on any unmapped page.
-fn sup_copy_mem(gtid: usize, gva: u64, ubuf: u64, len: usize, to_guest: bool) -> u64 {
-    let me = sched::cur_tid();
-    if gtid == 0 || gtid >= crate::sched::MAX_TASKS || me == 0 { return u64::MAX; }
-    let gspace = crate::sched::task_run_info(gtid).0;
-    let uspace = crate::sched::task_run_info(me).0;
-    if gspace == 0 || uspace == 0 { return u64::MAX; }
-    let mut off = 0usize;
-    while off < len {
-        let gva_i = gva + off as u64;
-        let uva_i = ubuf + off as u64;
-        let gpa = match crate::arch::probe_paddr(gspace, gva_i) { Some(v) => v, None => return u64::MAX };
-        let upa = match crate::arch::probe_paddr(uspace, uva_i) { Some(v) => v, None => return u64::MAX };
-        // Copy up to the end of either current 4 KiB page so we never cross an
-        // unmapped boundary within one physical deref.
-        let chunk = core::cmp::min(
-            core::cmp::min(0x1000 - (gva_i & 0xfff) as usize, 0x1000 - (uva_i & 0xfff) as usize),
-            len - off,
-        );
-        for b in 0..chunk {
-            let gp = (gpa as usize + b) as *mut u8;
-            let up = (upa as usize + b) as *mut u8;
-            // SAFETY: both addresses are validated physical pages reachable via the
-            // kernel's identity map (x86/aarch64) or M-mode direct access (riscv).
-            unsafe {
-                if to_guest { core::ptr::write_volatile(gp, core::ptr::read_volatile(up)); }
-                else { core::ptr::write_volatile(up, core::ptr::read_volatile(gp)); }
-            }
-        }
-        off += chunk;
-    }
-    len as u64
-}
-
-
 // ---- Unix-syscall delegation (issue #4, option A) -------------------------
 
 /// Per-CPU syscall counts (plain, lock-free): each core increments ONLY its own
@@ -401,16 +363,6 @@ fn may_control(caller: usize, target: usize) -> bool {
     let t = crate::sched::task_ref(target);
     t.parent as usize == caller
 }
-
-/// Issue #5: a supervisor may touch a delegated guest's registers / memory only if
-/// it is that guest's registered unix supervisor.
-#[inline]
-fn is_supervisor_of(caller: usize, target: usize) -> bool {
-    if target == 0 || target >= crate::sched::MAX_TASKS { return false; }
-    let t = crate::sched::task_ref(target);
-    t.unix_sup >= 0 && t.unix_sup as usize == caller
-}
-
 
 /// ABI v2 top-level dispatch: 25 core syscalls + `INVOKE`.
 pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
@@ -485,12 +437,12 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             TCB_M_TASK_RESUME => op(tid, OP_TASK_RESUME, a1, 0, 0, 0, 0),
             TCB_M_SET_SUPERVISOR => op(tid, OP_SET_SUPERVISOR, a1, a2, 0, 0, 0),
             TCB_M_FAULT_INFO => op(tid, OP_FAULT_INFO, a1, a2, 0, 0, 0),
-            TCB_M_SET_UNIX_SUP => op(tid, OP_SET_UNIX_SUP, a1, a2, 0, 0, 0),
-            TCB_M_SUP_GETREGS => op(tid, OP_SUP_GETREGS, a1, a2, 0, 0, 0),
-            TCB_M_SUP_SETREGS => op(tid, OP_SUP_SETREGS, a1, a2, a3, 0, 0),
-            TCB_M_SUP_SET_RET => op(tid, OP_SUP_SET_RET, a1, a2, 0, 0, 0),
-            TCB_M_SUP_READMEM => op(tid, OP_SUP_READMEM, a1, a2, a3, a4, 0),
-            TCB_M_SUP_WRITEMEM => op(tid, OP_SUP_WRITEMEM, a1, a2, a3, a4, 0),
+            TCB_M_CREATE => op(tid, OP_TCB_CREATE, a1, a2, a3, a4, 0),
+            TCB_M_SET_TRAP_FRAME => op(tid, OP_TCB_SET_TRAP_FRAME, a1, a2, 0, 0, 0),
+            TCB_M_SET_HANDLER => op(tid, OP_TCB_SET_HANDLER, a1, a2, 0, 0, 0),
+            TCB_M_SET_TLS => op(tid, OP_TCB_SET_TLS, a1, a2, 0, 0, 0),
+            TCB_M_RESUME => op(tid, OP_TCB_RESUME, a1, 0, 0, 0, 0),
+            TCB_M_SET_SPACE => op(tid, OP_TCB_SET_SPACE, a1, a2, 0, 0, 0),
             TCB_M_MAP_INTO => op(tid, OP_MAP_INTO, a1, a2, a3, 0, 0),
             TCB_M_SPAWN => op(tid, OP_SPAWN, a1, a2, 0, 0, 0),
             TCB_M_SET_PRIORITY => op(tid, OP_SET_PRIORITY, a1, a2, 0, 0, 0),
@@ -519,8 +471,10 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
 
         (crate::cap::ObjKind::Tcb(_), TCB_M_CONFIGURE) => op(tid, OP_TCB_CONFIGURE, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_BIND_RUN) => op(tid, OP_TCB_BIND_RUN, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_MAP) => op(tid, OP_VSPACE_MAP, slot as u64, a1, a2, 0, 0),
+        (crate::cap::ObjKind::VSpace(_), VSPACE_M_MAP) => op(tid, OP_VSPACE_MAP, slot as u64, a1, a2, a3, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP) => op(tid, OP_VSPACE_UNMAP, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::VSpace(_), VSPACE_M_PROTECT) => op(tid, OP_VSPACE_PROTECT, slot as u64, a1, a2, 0, 0),
+        (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP_FRAME) => op(tid, OP_VSPACE_UNMAP_FRAME, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Frame(_), FRAME_M_MAP) => op(tid, OP_MAP_FRAME, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Frame(_), FRAME_M_UNMAP) => op(tid, OP_UNMAP_FRAME, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Untyped(_), UNTYPED_M_RETYPE) => op(tid, OP_UNTYPED_RETYPE, slot as u64, a1, a2, 0, 0),
@@ -811,12 +765,14 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             0
         }
         OP_OBJ_CREATE => {
-            // rdi = type (0 = endpoint, 1 = shared page, 2 = block), rsi = rights.
-            // Creates the object AND installs a capability to it in the caller's
-            // table, returning the cap slot (or u64::MAX on failure).
+            // a0 = type (0 endpoint, 1 shared page, 5 notification, 6 frame,
+            // 7 vspace), a1 = rights. Creates the object AND installs a cap in the
+            // caller's table, returning the cap slot (or u64::MAX on failure).
             let ty = match a0 {
                 0 => crate::object::ObjType::Endpoint,
                 5 => crate::object::ObjType::Notification,
+                6 => crate::object::ObjType::Frame,
+                7 => crate::object::ObjType::VSpace,
                 _ => crate::object::ObjType::SharedPage,
             };
             let rights = crate::cap::Rights(a1 as u8);
@@ -1386,14 +1342,14 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let nslot = a1 as i16;
             // Only the child's owner (its spawner/parent) may register as its
             // fault supervisor; otherwise a foreign zone could become supervisor
-            // and use SUP_* to read/write the child's memory.
+            // and take over the child's execution.
             if !may_control(tid, child) { u64::MAX }
             else if sched::set_supervisor(child, tid, nslot) { 0 } else { u64::MAX }
         }
         OP_FAULT_INFO => {
             // rdi = faulted tid, rsi = user ptr to [u64;3] (addr,rip,err).
             // Only the faulted task's supervisor or owner may inspect its fault.
-            if !is_supervisor_of(tid, a0 as usize) && !may_control(tid, a0 as usize) { return 0; }
+            if !may_control(tid, a0 as usize) { return 0; }
             let out = a1 as *mut u64;
             match sched::fault_info(a0 as usize) {
                 Some((addr, rip, err)) => {
@@ -1642,19 +1598,45 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             }
         }
         OP_VSPACE_MAP => {
-            // rdi = VSpace cap slot, rsi = Frame cap slot, rdx = vaddr. Map the
-            // frame into the VSpace object's page tables (through the VSpace cap).
+            // a0 = VSpace cap slot, a1 = Frame cap slot, a2 = vaddr, a3 = rights
+            // (map::READ|WRITE|USER; 0 => READ|WRITE|USER). Maps the frame into the
+            // VSpace object's page tables through the VSpace cap (seL4 Page_Map).
             let vk = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) }.map(|c| c.kind);
             let fk = unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) }.map(|c| c.kind);
             match (vk, fk) {
                 (Some(crate::cap::ObjKind::VSpace(vid)), Some(crate::cap::ObjKind::Frame(fid))) => {
-                    if crate::object::vspace_map(vid, fid, a2) { 0 } else { u64::MAX }
+                    let mut perms = a3;
+                    if perms == 0 { perms = crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER; }
+                    if crate::object::vspace_map_rights(vid, fid, a2, perms) { 0 } else { u64::MAX }
                 }
                 _ => u64::MAX,
             }
         }
         OP_VSPACE_UNMAP => {
-            // rdi = VSpace cap slot, rsi = Frame cap slot -> unmap; returns cleared.
+            // a0 = VSpace cap slot, a1 = vaddr -> unmap that page (1/0).
+            let vk = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) }.map(|c| c.kind);
+            match vk {
+                Some(crate::cap::ObjKind::VSpace(vid)) => {
+                    if crate::object::vspace_unmap_va(vid, a1) { 1 } else { 0 }
+                }
+                _ => 0,
+            }
+        }
+        OP_VSPACE_PROTECT => {
+            // a0 = VSpace cap slot, a1 = vaddr, a2 = rights -> 1/0.
+            let vk = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) }.map(|c| c.kind);
+            match vk {
+                Some(crate::cap::ObjKind::VSpace(vid)) => {
+                    let mut perms = a2;
+                    if perms == 0 { perms = crate::arch::map::READ | crate::arch::map::USER; }
+                    if crate::object::vspace_protect(vid, a1, perms) { 1 } else { 0 }
+                }
+                _ => 0,
+            }
+        }
+        OP_VSPACE_UNMAP_FRAME => {
+            // a0 = VSpace cap slot, a1 = Frame cap slot -> unmap every mapping of
+            // that frame from the VSpace; returns count cleared.
             let vk = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) }.map(|c| c.kind);
             let fk = unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) }.map(|c| c.kind);
             match (vk, fk) {
@@ -2043,36 +2025,81 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 None => u64::MAX,
             }
         }
-        OP_SET_UNIX_SUP => {
-            // Issue #5: only make a task YOUR delegated guest if you own it.
-            if !may_control(tid, a0 as usize) { 0 }
-            else { sched::set_unix_sup(a0 as usize, a1 as i16) as u64 }
+        OP_TCB_CREATE => {
+            // a0 = VSpace cap slot, a1 = entry, a2 = stack top, a3 = arg.
+            // Create a user task running in that VSpace (seL4 TCB+VSpace model: a
+            // user-space loader builds the VSpace from Frames, then creates a TCB
+            // bound to it). The caller owns the task (parent = caller).
+            let vs = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::VSpace(vid) => Some(vid),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match vs.and_then(|vid| crate::object::vspace_root(vid)) {
+                Some(root) => match sched::create_task_in_space(tid, root, a1, a2, a3) {
+                    Some(c) => c as u64,
+                    None => u64::MAX,
+                },
+                None => u64::MAX,
+            }
         }
-        OP_SUP_GETREGS => {
-            // Issue #5: only the registered supervisor may read a guest's regs.
-            if !is_supervisor_of(tid, a0 as usize) { u64::MAX }
-            else { sched::unix_get_reg(a0 as usize, a1 as usize).unwrap_or(u64::MAX) }
+        OP_TCB_SET_TRAP_FRAME => {
+            // a0 = tid, a1 = Frame cap slot (u64::MAX clears). Bind a shared trap
+            // frame page: syscalls/faults of the task are delegated to the handler.
+            let target = a0 as usize;
+            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) { return u64::MAX; }
+            if a1 == u64::MAX {
+                sched::set_trap_frame(target, 0);
+                return 0;
+            }
+            match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
+                    crate::cap::ObjKind::Frame(fid) => match crate::object::frame_info(fid) {
+                        Some(phys) => { if sched::set_trap_frame(target, phys) { 0 } else { u64::MAX } }
+                        None => u64::MAX,
+                    },
+                    _ => u64::MAX,
+                },
+                _ => u64::MAX,
+            }
         }
-        OP_SUP_SETREGS => {
-            if !is_supervisor_of(tid, a0 as usize) { 0 }
-            else { sched::unix_set_reg(a0 as usize, a1 as usize, a2) as u64 }
+        OP_TCB_SET_HANDLER => {
+            // a0 = tid, a1 = caller's Notification cap slot. Registers the caller
+            // as the task's syscall/fault handler (sup_tid/sup_notif).
+            let target = a0 as usize;
+            let nslot = a1 as i16;
+            if !may_control(tid, target) { return u64::MAX; }
+            if sched::set_supervisor(target, tid, nslot) { 0 } else { u64::MAX }
         }
-        OP_SUP_SET_RET => {
-            if !is_supervisor_of(tid, a0 as usize) { 0 }
-            else { sched::unix_set_ret_and_resume(a0 as usize, a1) as u64 }
+        OP_TCB_SET_TLS => {
+            // a0 = tid, a1 = TLS base (x86 FS_BASE / aarch64 TPIDR_EL0 / riscv tp).
+            let target = a0 as usize;
+            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) { return u64::MAX; }
+            sched::set_tls_base(target, a1);
+            0
         }
-        OP_SUP_READMEM => {
-            if !is_supervisor_of(tid, a0 as usize) { return u64::MAX; }
-            // Copy len bytes from tid's address space at guest_va into the CALLER's
-            // user buffer at a2. Lets a supervisor read a parked guest's arguments
-            // (write/openat path, read buffer) across address spaces.
-            sup_copy_mem(a0 as usize, a1, a2, a3 as usize, false)
+        OP_TCB_RESUME => {
+            // a0 = tid: resume a task parked in a delegated syscall or fault.
+            let target = a0 as usize;
+            if !may_control(tid, target) { return 0; }
+            if sched::resume_task(target) { 1 } else { 0 }
         }
-        OP_SUP_WRITEMEM => {
-            if !is_supervisor_of(tid, a0 as usize) { return u64::MAX; }
-            // Copy len bytes from the CALLER's user buffer at a2 into tid's address
-            // space at guest_va (e.g. deliver read() results to a guest).
-            sup_copy_mem(a0 as usize, a1, a2, a3 as usize, true)
+        OP_TCB_SET_SPACE => {
+            // a0 = tid, a1 = VSpace cap slot: switch a task's address space.
+            let target = a0 as usize;
+            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) { return u64::MAX; }
+            match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::VSpace(vid) => match crate::object::vspace_root(vid) {
+                        Some(root) => { sched::set_task_space(target, root); 0 }
+                        None => u64::MAX,
+                    },
+                    _ => u64::MAX,
+                },
+                _ => u64::MAX,
+            }
         }
         n => {
             serial::write_str("[mk]   unknown op ");

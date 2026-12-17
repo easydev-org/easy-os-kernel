@@ -288,7 +288,15 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
                 serial::write_str(" rflags="); serial::write_hex(f.rflags);
                 serial::write_str(" (user) -> delegate/kill task\n");
                 crate::vmm::dump_exit_log();
-                sched::fault_current(0, f.rip, f.error);
+                if sched::is_delegated(crate::sched::cur_tid()) {
+                    let w = trapwords(f);
+                    sched::delegate_fault_park(&w, 0, f.rip, f.error);
+                    if let Some(sw) = sched::delegated_frame(crate::sched::cur_tid()) {
+                        words_apply(f, &sw);
+                    }
+                } else {
+                    sched::fault_current(0, f.rip, f.error);
+                }
                 return;
             }
             crate::vmm::dump_exit_log();
@@ -356,36 +364,31 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
 
 /// Parse a user grant descriptor array into a Plan. Returns None if malformed.
 
-fn trapwords(f: &TrapFrame) -> [u64; 32] {
+fn trapwords(f: &TrapFrame) -> [u64; crate::sched::TF_PAGE_WORDS] {
     // Copy the TrapFrame as raw u64 words. Field order matches the struct layout
     // (see TrapFrame); indices used by delegation live in crate::arch::LINUX_*.
     let p = f as *const TrapFrame as *const u64;
-    let mut w = [0u64; 32];
+    let mut w = [0u64; crate::sched::TF_PAGE_WORDS];
     for i in 0..22 { w[i] = unsafe { core::ptr::read(p.add(i)) }; }
     w
 }
-fn words_apply(f: &mut TrapFrame, w: &[u64; 32]) {
+fn words_apply(f: &mut TrapFrame, w: &[u64]) {
     let p = f as *mut TrapFrame as *mut u64;
-    for i in 0..22 { unsafe { core::ptr::write(p.add(i), w[i]) }; }
+    for i in 0..22 { if i < w.len() { unsafe { core::ptr::write(p.add(i), w[i]) }; } }
 }
 
 fn syscall(f: &mut TrapFrame) {
-    // Unix-syscall delegation (issue #4, option A): if this task is a supervised
-    // Unix guest, do NOT run it as an easyos syscall. Park it with its register
-    // frame so the supervisor can translate (nr,args)->ret; the supervisor resumes
-    // it via SYS_SUP_SET_RET (which advances RIP past the syscall instruction).
+    // Syscall delegation: if this task has a shared trap-frame page bound, do NOT
+    // run it as an easyos syscall. Write the trap frame + syscall event into the
+    // shared page, park the task, and signal the handler notification. The handler
+    // edits the shared frame and resumes the task (TCB.Resume); on return we reload
+    // the (handler-edited) frame and iretq continues at the advanced RIP.
     let tid = crate::sched::cur_tid();
-    if crate::sched::is_unix_guest(tid) {
+    if crate::sched::is_delegated(tid) {
         let w = trapwords(f);
-        if crate::sched::unix_syscall_park(&w) {
-            // Switch away. When the supervisor resumes us, this returns and we
-            // reload the (supervisor-updated) frame, then iretq continues at the
-            // advanced RIP with rax = the translated return value.
+        if crate::sched::delegate_syscall_park(&w) {
             crate::sched::schedule();
-            // Apply the supervisor-updated frame (translated %rax + RIP nudged past
-            // the syscall) exactly once, unconditionally: SYS_SUP_SET_RET already
-            // flipped us to ST_RUNNABLE, so a state-gated read would miss it (#6).
-            if let Some(sw) = crate::sched::unix_resume_frame(tid) {
+            if let Some(sw) = crate::sched::delegated_frame(tid) {
                 words_apply(f, &sw);
             }
             return;
@@ -409,7 +412,17 @@ fn page_fault(f: &mut TrapFrame) {
         serial::write_str(" (user) -> delegate/kill task\n");
         // A user fault is not a kernel bug: delegate to the task's supervisor if
         // it has one (which may fix memory and resume), else kill only this task.
-        sched::fault_current(cr2, f.rip, f.error);
+        // A delegated task's trap frame is first written into its shared page so
+        // the handler sees the faulting context and can fix it (pager).
+        if sched::is_delegated(crate::sched::cur_tid()) {
+            let w = trapwords(f);
+            sched::delegate_fault_park(&w, cr2, f.rip, f.error);
+            if let Some(sw) = sched::delegated_frame(crate::sched::cur_tid()) {
+                words_apply(f, &sw);
+            }
+        } else {
+            sched::fault_current(cr2, f.rip, f.error);
+        }
     } else {
         serial::write_str(" (kernel) -> halt\n");
         halt();

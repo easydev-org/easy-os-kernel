@@ -154,6 +154,65 @@ pub fn probe_paddr(pml4: u64, vaddr: u64) -> Option<u64> {
     Some(probe_mapping(pml4, vaddr)? | (vaddr & 0xfff))
 }
 
+/// Clear the leaf PTE mapping `vaddr` (page granularity). Returns true if a
+/// mapping was removed. Invalidates the TLB entry when this is the active space.
+pub fn unmap_va(pml4: u64, vaddr: u64) -> bool {
+    let va = vaddr & !0xfff;
+    let i4 = PageTable::idx(va, 3);
+    let i3 = PageTable::idx(va, 2);
+    let i2 = PageTable::idx(va, 1);
+    let i1 = PageTable::idx(va, 0);
+    unsafe {
+        let e4 = *((pml4 as *const u64).add(i4));
+        if e4 & PTE_PRESENT == 0 { return false; }
+        let pdpt = (e4 & !0xfff) as *const u64;
+        let e3 = *pdpt.add(i3);
+        if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 { return false; }
+        let pd = (e3 & !0xfff) as *const u64;
+        let e2 = *pd.add(i2);
+        if e2 & PTE_PRESENT == 0 || e2 & PTE_HUGE != 0 { return false; }
+        let pt = (e2 & !0xfff) as *mut u64;
+        let e1 = *pt.add(i1);
+        if e1 & PTE_PRESENT == 0 { return false; }
+        *pt.add(i1) = 0;
+        if read_cr3() == pml4 {
+            core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack));
+        }
+        true
+    }
+}
+
+/// Change the leaf PTE permission bits of `vaddr` (keeps the physical frame).
+/// Returns false if `vaddr` is not mapped.
+pub fn protect_va(pml4: u64, vaddr: u64, flags: u64) -> bool {
+    let va = vaddr & !0xfff;
+    let i4 = PageTable::idx(va, 3);
+    let i3 = PageTable::idx(va, 2);
+    let i2 = PageTable::idx(va, 1);
+    let i1 = PageTable::idx(va, 0);
+    unsafe {
+        let e4 = *((pml4 as *const u64).add(i4));
+        if e4 & PTE_PRESENT == 0 { return false; }
+        let pdpt = (e4 & !0xfff) as *const u64;
+        let e3 = *pdpt.add(i3);
+        if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 { return false; }
+        let pd = (e3 & !0xfff) as *const u64;
+        let e2 = *pd.add(i2);
+        if e2 & PTE_PRESENT == 0 || e2 & PTE_HUGE != 0 { return false; }
+        let pt = (e2 & !0xfff) as *mut u64;
+        let e1 = *pt.add(i1);
+        if e1 & PTE_PRESENT == 0 { return false; }
+        // Keep the frame address + global bit; replace the permission bits.
+        let frame = e1 & !0xfff;
+        let g = e1 & PTE_GLOBAL;
+        *pt.add(i1) = frame | g | (flags & 0xfff) | PTE_PRESENT;
+        if read_cr3() == pml4 {
+            core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack));
+        }
+        true
+    }
+}
+
 /// Read the raw leaf PTE for `vaddr` (includes permission bits), or None.
 pub fn probe_pte(pml4: u64, vaddr: u64) -> Option<u64> {
     let i4 = PageTable::idx(vaddr, 3);

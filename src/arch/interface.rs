@@ -26,6 +26,8 @@ pub trait Arch {
     const PAGE: u64;
     fn map_page(space: u64, vaddr: u64, paddr: u64, perms: u64);
     fn unmap_frame(space: u64, frame: u64) -> usize;
+    fn unmap_va(space: u64, vaddr: u64) -> bool;
+    fn protect_va(space: u64, vaddr: u64, perms: u64) -> bool;
     fn new_kernel_space() -> u64;
     fn read_space() -> u64;
     fn free_user_space(space: u64);
@@ -64,6 +66,10 @@ pub fn map_page(space: u64, vaddr: u64, paddr: u64, perms: u64) {
 }
 #[inline]
 pub fn unmap_frame(space: u64, frame: u64) -> usize { Impl::unmap_frame(space, frame) }
+#[inline]
+pub fn unmap_va(space: u64, vaddr: u64) -> bool { Impl::unmap_va(space, vaddr) }
+#[inline]
+pub fn protect_va(space: u64, vaddr: u64, perms: u64) -> bool { Impl::protect_va(space, vaddr, perms) }
 #[inline]
 pub fn new_kernel_space() -> u64 { Impl::new_kernel_space() }
 #[inline]
@@ -123,3 +129,11 @@ pub const UNIX_RET_IDX: usize = 9;  // regs[9] = x10 (a0)
 pub const UNIX_PC_IDX: usize = 31;  // mepc (after regs[0..31])
 #[cfg(target_arch = "riscv64")]
 pub const UNIX_SYSCALL_LEN: u64 = 4; // ecall: saved mepc points AT ecall -> +4
+
+/// Number of u64 words in the arch TrapFrame (shared trap-frame page layout).
+#[cfg(target_arch = "x86_64")]
+pub const TRAP_WORDS: usize = 22;
+#[cfg(target_arch = "aarch64")]
+pub const TRAP_WORDS: usize = 36;
+#[cfg(target_arch = "riscv64")]
+pub const TRAP_WORDS: usize = 35;

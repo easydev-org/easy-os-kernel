@@ -188,6 +188,23 @@ unsafe fn mmu_on() {
     );
 }
 
+fn trapwords_arm(f: &TrapFrame) -> [u64; crate::sched::TF_PAGE_WORDS] {
+    let mut w = [0u64; crate::sched::TF_PAGE_WORDS];
+    for i in 0..31 { w[i] = f.x[i]; }
+    w[31] = f.elr;
+    w[32] = f.spsr;
+    w[33] = f.sp_el0;
+    w[34] = f.sp;
+    w
+}
+fn words_apply_arm(f: &mut TrapFrame, w: &[u64]) {
+    for i in 0..31 { if i < w.len() { f.x[i] = w[i]; } }
+    if w.len() > 31 { f.elr = w[31]; }
+    if w.len() > 32 { f.spsr = w[32]; }
+    if w.len() > 33 { f.sp_el0 = w[33]; }
+    if w.len() > 34 { f.sp = w[34]; }
+}
+
 /// EL0 synchronous exception (svc #0): extract the easyrt aarch64 ABI and run the
 /// shared syscall dispatcher. x8=num, x0..x4=args, result -> x0.
 #[no_mangle]
@@ -202,24 +219,26 @@ pub extern "C" fn svc_handler(f: &mut TrapFrame) -> *mut TrapFrame {
     if ec != 0x15 {
         let far: u64;
         unsafe { core::arch::asm!("mrs {}, far_el1", out(reg) far, options(nomem, nostack)); }
-        crate::sched::fault_current(far, f.elr, esr);
-        // If delegation resumed us (supervisor fixed memory), re-execute the faulting
-        // instruction (do not advance ELR). If the task was killed, fault_current's
-        // schedule() never returns here for us.
+        let tid = crate::sched::cur_tid();
+        if crate::sched::is_delegated(tid) {
+            let w = trapwords_arm(f);
+            crate::sched::delegate_fault_park(&w, far, f.elr, esr);
+            if let Some(sw) = crate::sched::delegated_frame(tid) {
+                words_apply_arm(f, &sw);
+            }
+        } else {
+            crate::sched::fault_current(far, f.elr, esr);
+        }
         return f as *mut TrapFrame;
     }
     let tid = crate::sched::cur_tid();
-    // Unix-syscall delegation (issue #4/#6): same park/resume semantics as x86.
-    if crate::sched::is_unix_guest(tid) {
-        // aarch64 TrapFrame: x[0..30] are words 0..30, elr is word 31.
-        let mut w = [0u64; 32];
-        for i in 0..31 { w[i] = f.x[i]; }
-        w[31] = f.elr;
-        if crate::sched::unix_syscall_park(&w) {
+    // Syscall delegation: shared trap-frame page (same semantics as x86).
+    if crate::sched::is_delegated(tid) {
+        let w = trapwords_arm(f);
+        if crate::sched::delegate_syscall_park(&w) {
             crate::sched::schedule();
-            if let Some(sw) = crate::sched::unix_resume_frame(tid) {
-                for i in 0..31 { f.x[i] = sw[i]; }
-                f.elr = sw[31];
+            if let Some(sw) = crate::sched::delegated_frame(tid) {
+                words_apply_arm(f, &sw);
             }
             return f as *mut TrapFrame;
         }

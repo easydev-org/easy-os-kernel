@@ -189,6 +189,19 @@ impl TrapFrame {
     #[inline] pub fn set_x(&mut self, n: usize, v: u64) { if n >= 1 && n <= 31 { self.regs[n - 1] = v; } }
 }
 
+fn trapwords_rv(f: &TrapFrame) -> [u64; crate::sched::TF_PAGE_WORDS] {
+    let mut w = [0u64; crate::sched::TF_PAGE_WORDS];
+    for i in 0..31 { w[i] = f.regs[i]; }
+    w[31] = f.mepc;
+    w[32] = f.mstatus;
+    w
+}
+fn words_apply_rv(f: &mut TrapFrame, w: &[u64]) {
+    for i in 0..31 { if i < w.len() { f.regs[i] = w[i]; } }
+    if w.len() > 31 { f.mepc = w[31]; }
+    if w.len() > 32 { f.mstatus = w[32]; }
+}
+
 const MCAUSE_MTI: u64 = 0x8000_0000_0000_0007;
 const MCAUSE_ECALL_U: u64 = 8;
 
@@ -205,18 +218,13 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
     }
     if cause == MCAUSE_ECALL_U {
         let tid = crate::sched::cur_tid();
-        // Unix-syscall delegation (issue #4/#6): a supervised guest's ecall is NOT
-        // dispatched as an easyos syscall — park it with its register frame, let the
-        // supervisor translate, then apply the frame on resume.
-        if crate::sched::is_unix_guest(tid) {
-            let mut w = [0u64; 32];
-            for i in 0..31 { w[i] = f.regs[i]; }
-            w[31] = f.mepc;
-            if crate::sched::unix_syscall_park(&w) {
+        // Syscall delegation: shared trap-frame page (same semantics as x86).
+        if crate::sched::is_delegated(tid) {
+            let w = trapwords_rv(f);
+            if crate::sched::delegate_syscall_park(&w) {
                 crate::sched::schedule();
-                if let Some(sw) = crate::sched::unix_resume_frame(tid) {
-                    for i in 0..31 { f.regs[i] = sw[i]; }
-                    f.mepc = sw[31];
+                if let Some(sw) = crate::sched::delegated_frame(tid) {
+                    words_apply_rv(f, &sw);
                 }
                 return f;
             }
@@ -233,7 +241,16 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
     let far = f.mtval;
     let is_user_fault = matches!(cause, 12 | 13 | 15) || cause == 2; // inst/load/store/page fault
     if is_user_fault && (f.mstatus & (3 << 11)) == 0 {
-        crate::sched::fault_current(far, f.mepc, cause);
+        let tid = crate::sched::cur_tid();
+        if crate::sched::is_delegated(tid) {
+            let w = trapwords_rv(f);
+            crate::sched::delegate_fault_park(&w, far, f.mepc, cause);
+            if let Some(sw) = crate::sched::delegated_frame(tid) {
+                words_apply_rv(f, &sw);
+            }
+        } else {
+            crate::sched::fault_current(far, f.mepc, cause);
+        }
         return f;
     }
     unsafe {

@@ -84,7 +84,7 @@ TCB selector for task-control, object-creation and cap-table methods.
 | `0x1006` | `CAP_FIND_NAME` | kind_tag, name_hash |
 | `0x1008` | `CAP_LAST` | — |
 | `0x1009` | `CAP_COUNT` | — |
-| 40 | `OBJ_CREATE` | type (0 ep, 1 page, 5 notif), rights |
+| 40 | `OBJ_CREATE` | type (0 ep, 1 page, 5 notif, 6 frame, 7 vspace), rights |
 | 41 | `OBJ_DESTROY` | objid (0 = last created) |
 | 42 | `OBJ_MSG_BADGE` | — |
 | 43 | `OBJ_MSR` | write?, msr \| value<<32 (write) |
@@ -102,16 +102,16 @@ TCB selector for task-control, object-creation and cap-table methods.
 | 23 | `TCB_TASK_STATE` | tid |
 | 24 | `TCB_TASK_KILL` | tid |
 | 25 | `TCB_TASK_RESUME` | tid |
-| 26 | `TCB_SET_SUPERVISOR` | tid, notif cap slot |
+| 26 | `TCB_SET_SUPERVISOR` | tid, notif cap slot (fault notification) |
 | 27 | `TCB_FAULT_INFO` | tid, out `[u64;3]` ptr |
-| 28 | `TCB_SET_UNIX_SUP` | tid, notif cap slot |
-| 29 | `TCB_SUP_GETREGS` | tid, gpr_idx |
-| 30 | `TCB_SUP_SETREGS` | tid, gpr_idx, value |
-| 31 | `TCB_SUP_SET_RET` | tid, value |
-| 32 | `TCB_SUP_READMEM` | tid, guest_va, ubuf, len |
-| 33 | `TCB_SUP_WRITEMEM` | tid, guest_va, ubuf, len |
 | 34 | `TCB_MAP_INTO` | tid, page cap slot, va |
 | 35 | `TCB_SPAWN` | ELF ptr, len |
+| 50 | `TCB_CREATE` | vspace cap slot, entry, stack, arg |
+| 51 | `TCB_SET_TRAP_FRAME` | tid, frame cap slot (`u64::MAX` clears) |
+| 52 | `TCB_SET_HANDLER` | tid, notif cap slot |
+| 53 | `TCB_SET_TLS` | tid, tls base |
+| 54 | `TCB_RESUME` | tid |
+| 55 | `TCB_SET_SPACE` | tid, vspace cap slot |
 | 10 | `UNTYPED_CREATE` | pages |
 | 14 | `REGION_CREATE` | pages, untyped slot (or `u64::MAX`), offset |
 | 11 | `DEVICE_PLATFORM` | virtio-mmio slot index |
@@ -123,8 +123,10 @@ TCB selector for task-control, object-creation and cap-table methods.
 |---|---|---|---|
 | Tcb | 10 | `TCB_CONFIGURE` | entry, stack_top |
 | Tcb | 11 | `TCB_BIND_RUN` | sc cap slot, target tid |
-| VSpace | 10 | `VSPACE_MAP` | frame cap slot, vaddr |
-| VSpace | 11 | `VSPACE_UNMAP` | frame cap slot |
+| VSpace | 10 | `VSPACE_MAP` | frame cap slot, vaddr, rights (0 = RW|USER) |
+| VSpace | 11 | `VSPACE_UNMAP` | vaddr |
+| VSpace | 12 | `VSPACE_PROTECT` | vaddr, rights |
+| VSpace | 13 | `VSPACE_UNMAP_FRAME` | frame cap slot |
 | Frame | 10 | `FRAME_MAP` | — |
 | Frame | 11 | `FRAME_UNMAP` | — |
 | Untyped | 10 | `UNTYPED_RETYPE` | byte offset, type (0 frame,1 tcb,2 sc,3 vspace) |
@@ -149,6 +151,32 @@ TCB selector for task-control, object-creation and cap-table methods.
 | Vcpu | 19 | `VCPU_TRAPIO` | port, trap? |
 | Vcpu | 20 | `VCPU_MSR_PASSTHRU` | msr |
 | Vcpu | 21 | `VCPU_SETMSRSHADOW` | which, value |
+
+## Delegated syscalls / faults: shared trap-frame page
+
+A task with a bound trap-frame page (`TCB_SET_TRAP_FRAME`) has its syscalls and
+faults delegated to a user-space handler (seL4-style: the kernel provides the
+mechanism, all OS policy is in the handler):
+
+- The handler creates a `Frame` (`OBJ_CREATE` type 6), maps it into itself,
+  binds it with `TCB_SET_TRAP_FRAME(tid, frame_cap)`, registers itself with
+  `TCB_SET_HANDLER(tid, notif_cap)` and starts the task.
+- On a delegated syscall or fault the kernel writes the arch `TrapFrame` words
+  at offset 0 of the page and an event header at word 48: `event` (1 = syscall,
+  2 = fault), `fault_addr` (49), `fault_err` (50), `fault_pc` (51). It parks the
+  task and signals the handler notification.
+- The handler edits the frame in place (return value, PC, registers), maps or
+  protects guest frames with `VSPACE_MAP` / `VSPACE_UNMAP` / `VSPACE_PROTECT`,
+  and resumes with `TCB_RESUME`. On resume the kernel reloads the trap frame
+  from the shared page and advances the saved PC past the syscall (per-arch
+  `UNIX_SYSCALL_LEN`: x86/aarch64 = 0, riscv = 4).
+- The handler is a normal task: it needs the Frame cap, the VSpace cap and the
+  TCB/tid ownership (`may_control`). No per-register syscalls and no
+  cross-address-space memory copy exist: guest memory is mapped zero-copy with
+  `VSPACE_MAP`, and fork/COW/mmap policies live entirely in the user-space
+  server.
+- `TCB_SET_TLS` sets the user TLS base (x86 FS_BASE / aarch64 TPIDR_EL0 /
+  riscv tp), loaded on every context switch.
 
 ## Rights (bitmask)
 

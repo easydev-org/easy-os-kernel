@@ -115,7 +115,8 @@ pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
         if let Some((l3, i3)) = walk_to_l3(pml4, vaddr) {
             let mut d = (paddr & !0xfff) | D_VALID | D_AF | D_ATTR_NORMAL | D_SH_INNER | D_TABLE;
             if flags & PTE_USER != 0 { d |= D_AP_USER; }
-            if flags & PTE_WRITE == 0 { /* read-only: leave AP[2]=0 means RW at EL1; full RO needs UXN/AP2 */ }
+            // AP[2] (bit 7) = 1 => read-only at EL0/EL1.
+            if flags & PTE_WRITE == 0 { d |= 1 << 7; }
             write_entry(l3, i3, d);
         }
         // NOTE: no per-page full TLB flush here. map_page is called once per page by
@@ -193,6 +194,53 @@ pub fn probe_paddr(l0: u64, vaddr: u64) -> Option<u64> {
 }
 
 pub fn probe_pte(_pml4: u64, _vaddr: u64) -> Option<u64> { None }
+
+/// Non-allocating walk to the L3 leaf descriptor for `vaddr`. Returns the L3
+/// table address and index, or None if any level is absent or a block.
+unsafe fn walk_leaf(root: u64, vaddr: u64) -> Option<(u64, usize)> {
+    let i0 = ((vaddr >> 39) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i2 = ((vaddr >> 21) & 0x1ff) as usize;
+    let i3 = ((vaddr >> 12) & 0x1ff) as usize;
+    let e0 = read_entry(root, i0);
+    if e0 & D_VALID == 0 || (e0 & D_TABLE) == 0 { return None; }
+    let l1 = e0 & 0x0000_FFFF_FFFF_F000;
+    let e1 = read_entry(l1, i1);
+    if e1 & D_VALID == 0 || (e1 & D_TABLE) == 0 { return None; }
+    let l2 = e1 & 0x0000_FFFF_FFFF_F000;
+    let e2 = read_entry(l2, i2);
+    if e2 & D_VALID == 0 || (e2 & D_TABLE) == 0 { return None; }
+    let l3 = e2 & 0x0000_FFFF_FFFF_F000;
+    Some((l3, i3))
+}
+
+pub fn unmap_va(root: u64, vaddr: u64) -> bool {
+    let va = vaddr & !0xfff;
+    unsafe {
+        let (l3, i3) = match walk_leaf(root, va) { Some(x) => x, None => return false };
+        let e = read_entry(l3, i3);
+        if e & D_VALID == 0 { return false; }
+        write_entry(l3, i3, 0);
+        core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
+        true
+    }
+}
+
+/// Change leaf permissions for `vaddr` (perms uses the arch-neutral PTE_* bits).
+pub fn protect_va(root: u64, vaddr: u64, flags: u64) -> bool {
+    let va = vaddr & !0xfff;
+    unsafe {
+        let (l3, i3) = match walk_leaf(root, va) { Some(x) => x, None => return false };
+        let e = read_entry(l3, i3);
+        if e & D_VALID == 0 { return false; }
+        let mut d = e & !((1 << 6) | (1 << 7));
+        if flags & PTE_USER != 0 { d |= D_AP_USER; }
+        if flags & PTE_WRITE == 0 { d |= 1 << 7; }
+        write_entry(l3, i3, d);
+        core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
+        true
+    }
+}
 
 /// Map a user (EL0) page at `vaddr` -> `paddr`, splitting the covering L1 block into
 /// a table if needed. Intended for a VA region that is currently an unused 1 GiB

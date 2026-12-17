@@ -39,6 +39,16 @@ impl Arch for X86_64 {
     fn unmap_frame(space: u64, frame: u64) -> usize {
         crate::paging::unmap_frame(space, frame)
     }
+    fn unmap_va(space: u64, vaddr: u64) -> bool {
+        crate::paging::unmap_va(space, vaddr)
+    }
+    fn protect_va(space: u64, vaddr: u64, perms: u64) -> bool {
+        use crate::arch::interface::map;
+        let mut flags = crate::paging::PTE_PRESENT;
+        if perms & map::WRITE != 0 { flags |= crate::paging::PTE_WRITE; }
+        if perms & map::USER != 0 { flags |= crate::paging::PTE_USER; }
+        crate::paging::protect_va(space, vaddr, flags)
+    }
     fn new_kernel_space() -> u64 {
         crate::paging::new_kernel_space()
     }

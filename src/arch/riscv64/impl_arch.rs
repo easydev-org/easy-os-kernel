@@ -18,6 +18,8 @@ impl Arch for Riscv64 {
         crate::arch::riscv64::paging::map_page(space, vaddr, paddr, flags);
     }
     fn unmap_frame(space: u64, frame: u64) -> usize { crate::arch::riscv64::paging::unmap_frame(space, frame) }
+    fn unmap_va(space: u64, vaddr: u64) -> bool { crate::arch::riscv64::paging::unmap_va(space, vaddr) }
+    fn protect_va(space: u64, vaddr: u64, perms: u64) -> bool { crate::arch::riscv64::paging::protect_va(space, vaddr, perms) }
     fn new_kernel_space() -> u64 { crate::arch::riscv64::paging::new_kernel_space() }
     fn read_space() -> u64 { crate::arch::riscv64::paging::read_cr3() }
     fn free_user_space(space: u64) { crate::arch::riscv64::paging::free_user_space(space) }

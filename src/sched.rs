@@ -113,18 +113,16 @@ pub struct Task {
     /// of the task being killed unconditionally. -1 = no supervisor.
     pub sup_tid: i16,
     pub sup_notif: i16, // slot in the supervisor's cap table of the fault Notification
-    /// Unix-syscall delegation (issue #4, option A): if `unix_sup >= 0`, this task
-    /// is a guest whose `int 0x80`/`syscall` is NOT dispatched as an easyos syscall.
-    /// Instead its saved register frame is parked in ST_UNIX_SYSCALL and the
-    /// supervisor (task `unix_sup`) is notified; the supervisor reads (nr, args)
-    /// via SYS_SUP_GETREGS, translates, then SYS_SUP_SET_RET writes rax and advances
-    /// the saved RIP past the syscall instruction. -1 = normal easyos task.
-    pub unix_sup: i16,
-    /// The supervisor's notification cap slot to signal on a delegated syscall.
-    pub unix_notif: i16,
-    /// Saved register frame (arch TrapFrame, opaque 256 bytes) of a task parked in
-    /// ST_UNIX_SYSCALL so the supervisor can read/write its GPRs.
-    pub unix_frame: [u64; 32],
+    /// Delegated-syscall guest: when true, the task's syscalls are not dispatched
+    /// as easyos syscalls. The kernel writes the full arch TrapFrame into the
+    /// shared trap-frame page (`trap_frame`, a Frame bound with TCB.SetTrapFrame),
+    /// parks the task, and signals the handler notification (`sup_tid`/`sup_notif`).
+    /// The handler edits the shared frame and resumes via TCB resume.
+    pub delegate_syscalls: bool,
+    /// Physical address of the shared trap-frame page (0 = none bound).
+    pub trap_frame: u64,
+    /// User TLS base (x86 FS_BASE / aarch64 TPIDR_EL0 / riscv tp), loaded on switch.
+    pub tls_base: u64,
     pub fault_addr: u64, // CR2 of the last fault (valid while BLK_FAULTED)
     pub fault_rip: u64,  // instruction pointer at the fault
     pub fault_err: u64,  // error code / vector
@@ -198,9 +196,9 @@ impl Task {
             parent: -1,
             sup_tid: -1,
             sup_notif: -1,
-            unix_sup: -1,
-            unix_notif: -1,
-            unix_frame: [0; 32],
+            delegate_syscalls: false,
+            trap_frame: 0,
+            tls_base: 0,
             fault_addr: 0,
             fault_rip: 0,
             fault_err: 0,
@@ -471,6 +469,15 @@ switch_context:
     jnz 6f
     fxrstor [rcx]
 6:
+    /* Load the incoming task's TLS base (FS_BASE) when nonzero. */
+    mov rax, [r8 + 40]
+    test rax, rax
+    jz 7f
+    mov rdx, rax
+    shr rdx, 32
+    mov rcx, 0xC0000100
+    wrmsr
+7:
     pop r15
     pop r14
     pop r13
@@ -514,6 +521,11 @@ switch_context:
     dsb sy
     isb
 1:
+    // Load the incoming task's TLS base (TPIDR_EL0) when nonzero.
+    ldr x9, [x4, #40]
+    cbz x9, 2f
+    msr tpidr_el0, x9
+2:
     // At EL1h, sp IS sp_el1; the mov sp,x1 above already installed the incoming
     // task's kernel stack. Writing sp_el1 here would trap (EC=0 undefined).
     ldp x19, x20, [sp, #16*0]
@@ -536,6 +548,8 @@ pub struct SwitchMeta {
     pub kstack_top: u64,
     /// bit0 = skip FXSAVE (prev FPU-disabled), bit1 = skip FXRSTOR (next FPU-disabled).
     pub fpu_flags: u64,
+    /// User TLS base for the incoming task (x86 FS_BASE / aarch64 TPIDR_EL0 / riscv tp).
+    pub tls_base: u64,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -598,6 +612,11 @@ switch_context:
     beqz t0, 2f
     csrw mscratch, t0
 2:
+    // Load the incoming task's TLS base (tp) when nonzero.
+    ld t0, 40(a4)
+    beqz t0, 3f
+    mv tp, t0
+3:
     ld ra,   0(sp)
     ld s0,   8(sp)
     ld s1,  16(sp)
@@ -971,6 +990,7 @@ fn switch_prep_locked(next: usize, keep_prev: bool) -> Option<SwitchSet> {
             kstack_top: ntop,
             fpu_flags: (if prev != 0 && task(prev).fpu_disabled { 1 } else { 0 })
                      | (if next != 0 && task(next).fpu_disabled { 2 } else { 0 }),
+            tls_base: if next != 0 { task(next).tls_base } else { 0 },
         };
         let new_rsp = if next == 0 { IDLE_KCTX[c] } else { task(next).kctx };
         let old_slot = if prev == 0 { &mut IDLE_KCTX[c] as *mut u64 }
@@ -1037,6 +1057,7 @@ pub fn schedule() {
                     kstack_top: ntop,
                     fpu_flags: (if prev != 0 && task(prev).fpu_disabled { 1 } else { 0 })
                              | (if next != 0 && task(next).fpu_disabled { 2 } else { 0 }),
+                    tls_base: if next != 0 { task(next).tls_base } else { 0 },
                 };
                 let new_rsp = if next == 0 { IDLE_KCTX[c] } else { task(next).kctx };
                 let old_slot = if prev == 0 { &mut IDLE_KCTX[c] as *mut u64 }
@@ -1173,31 +1194,85 @@ pub fn fault_current(addr: u64, rip: u64, err: u64) {
     }
 }
 
-/// Called from the arch syscall shim when the running task is a delegated Linux
-/// guest (`unix_sup >= 0`). Saves the caller's trap frame (32 u64s), parks the
-/// task in ST_UNIX_SYSCALL, and signals the supervisor's notification. The shim
-/// then calls schedule() to switch away; the task resumes when the supervisor has
-/// called SYS_SUP_SET_RET and SYS_SUP_SET_RET enqueued it.
-/// `frame_words` is the arch TrapFrame viewed as up to 32 u64 words; the shim lays
-/// them out so `unix_frame[i]` is GPR index i (arch-specific mapping done by the
-/// caller's arch::reg_read/write helpers).
-pub fn unix_syscall_park(words: &[u64; 32]) -> bool {
+/// Shared trap-frame page layout: the kernel writes the arch TrapFrame (up to
+/// TRAP_WORDS u64 words) at the start of the bound Frame, plus a header:
+///   [0..TRAP_WORDS)  arch TrapFrame words (opaque; GPR/PC layout is arch-defined)
+///   [32]             event kind: 1 = syscall, 2 = fault
+///   [33]             fault addr (fault only)
+///   [34]             fault err  (fault only)
+///   [35]             fault pc   (fault only)
+/// The handler (a user-space server holding the same Frame cap) reads the event,
+/// edits registers in place, and resumes the task via TCB.Resume.
+pub const TF_EVENT: usize = 48;
+pub const TF_FAULT_ADDR: usize = 49;
+pub const TF_FAULT_ERR: usize = 50;
+pub const TF_FAULT_PC: usize = 51;
+/// Total u64 words used in the shared trap-frame page (max arch TrapFrame + header).
+pub const TF_PAGE_WORDS: usize = 64;
+pub const TF_EVENT_SYSCALL: u64 = 1;
+pub const TF_EVENT_FAULT: u64 = 2;
+
+/// True if `tid` has a shared trap-frame page bound (syscall delegation).
+pub fn is_delegated(tid: usize) -> bool {
+    tid != 0 && tid < MAX_TASKS && task(tid).trap_frame != 0
+}
+
+/// Bind (or clear, phys=0) the shared trap-frame page for `tid`.
+pub fn set_trap_frame(tid: usize, phys: u64) -> bool {
+    if tid == 0 || tid >= MAX_TASKS { return false; }
+    let _l = crate::sync::SCHED.lock();
+    task_mut(tid).trap_frame = phys & !0xfff;
+    true
+}
+
+/// Write the arch trap frame words + event header into `tid`'s shared trap page.
+fn write_trap_page(tid: usize, phys: u64, words: &[u64], event: u64, fault: Option<(u64,u64,u64)>) {
+    let n = crate::arch::TRAP_WORDS.min(words.len());
+    let p = phys as *mut u64;
+    unsafe {
+        for i in 0..n { core::ptr::write_volatile(p.add(i), words[i]); }
+        core::ptr::write_volatile(p.add(TF_EVENT), event);
+        let (a, e, pc) = fault.unwrap_or((0, 0, 0));
+        core::ptr::write_volatile(p.add(TF_FAULT_ADDR), a);
+        core::ptr::write_volatile(p.add(TF_FAULT_ERR), e);
+        core::ptr::write_volatile(p.add(TF_FAULT_PC), pc);
+    }
+}
+
+/// Read the arch trap frame words back out of `tid`'s shared trap page.
+fn read_trap_page(phys: u64, words: &mut [u64]) {
+    let n = crate::arch::TRAP_WORDS.min(words.len());
+    let p = phys as *const u64;
+    unsafe {
+        for i in 0..n { words[i] = core::ptr::read_volatile(p.add(i)); }
+    }
+}
+
+/// Called from the arch syscall shim when the running task has a shared trap
+/// frame. Writes the frame + event into the shared page, parks the task, and
+/// signals the supervisor's notification. Returns true if parked.
+pub fn delegate_syscall_park(words: &[u64]) -> bool {
     let c = cur();
     if c == 0 { return false; }
     let _l = crate::sync::SCHED.lock();
-    let sup = task(c).unix_sup;
-    let nslot = task(c).unix_notif;
+    let t = task(c);
+    let phys = t.trap_frame;
+    if phys == 0 { return false; }
+    let sup = t.sup_tid;
+    let nslot = t.sup_notif;
     if sup < 0 || nslot < 0 { return false; }
     let nid = match task(sup as usize).caps.get(nslot as usize) {
         Some(nc) => match nc.kind { crate::cap::ObjKind::Notification(id) => id, _ => return false },
         None => return false,
     };
+    write_trap_page(c, phys, words, TF_EVENT_SYSCALL, None);
     dequeue_from_eps_locked(c);
-    {
-        let t = task_mut(c);
-        t.unix_frame = *words;
-        t.state = ST_UNIX_SYSCALL;
-    }
+    task_mut(c).state = ST_UNIX_SYSCALL;
+    signal_notif_locked(nid);
+    true
+}
+
+fn signal_notif_locked(nid: u64) {
     if let Some(w) = crate::object::notify(nid) {
         let st = task_mut(w);
         if st.state == ST_BLOCKED {
@@ -1205,82 +1280,71 @@ pub fn unix_syscall_park(words: &[u64; 32]) -> bool {
             rq_enqueue_locked(w);
         }
     }
-    true
 }
 
-/// Mark `tid` as a delegated Unix guest supervised by the CALLER; `notif_slot` is
-/// the caller's own notification cap slot to signal on each guest syscall.
-pub fn set_unix_sup(tid: usize, notif_slot: i16) -> bool {
+/// Resume a task parked in ST_UNIX_SYSCALL (syscall delegation): reload the
+/// arch trap frame from its shared page (the handler edited it in place),
+/// advance the saved PC past the syscall instruction, and enqueue it.
+pub fn resume_delegated(tid: usize) -> bool {
     if tid == 0 || tid >= MAX_TASKS { return false; }
-    let me = cur();
-    if me == tid { return false; }
-    let _l = crate::sync::SCHED.lock();
-    let t = task_mut(tid);
-    t.unix_sup = me as i16;
-    t.unix_notif = notif_slot;
-    true
-}
-
-/// Read GPR `idx` of a task parked in ST_UNIX_SYSCALL.
-pub fn unix_get_reg(tid: usize, idx: usize) -> Option<u64> {
-    if tid == 0 || tid >= MAX_TASKS || idx >= 32 { return None; }
-    let t = task(tid);
-    if t.state != ST_UNIX_SYSCALL { return None; }
-    Some(t.unix_frame[idx])
-}
-
-/// Write GPR `idx` of a parked task; does NOT resume it.
-pub fn unix_set_reg(tid: usize, idx: usize, val: u64) -> bool {
-    if tid == 0 || tid >= MAX_TASKS || idx >= 32 { return false; }
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(tid);
     if t.state != ST_UNIX_SYSCALL { return false; }
-    t.unix_frame[idx] = val;
-    true
-}
-
-/// True if `tid` is a supervised Unix guest (its syscalls are delegated).
-pub fn is_unix_guest(tid: usize) -> bool {
-    tid != 0 && tid < MAX_TASKS && task(tid).unix_sup >= 0
-}
-
-/// The saved register frame of a guest parked in ST_UNIX_SYSCALL (for the shim to
-/// reload after the supervisor resumes it). None if not parked.
-pub fn unix_guest_frame(tid: usize) -> Option<[u64; 32]> {
-    if tid == 0 || tid >= MAX_TASKS { return None; }
-    let t = task(tid);
-    if t.state != ST_UNIX_SYSCALL { return None; }
-    Some(t.unix_frame)
-}
-
-/// The supervisor-updated register frame to apply when a delegated guest RESUMES
-/// (issue #6). Unlike `unix_guest_frame`, this does NOT gate on state: by the time
-/// the guest's shim resumes from `schedule()`, the supervisor's SYS_SUP_SET_RET has
-/// already flipped the task to ST_RUNNABLE, so a state-gated read returned None and
-/// the translated %rax / advanced PC were silently dropped. Here we return the
-/// frame for any live delegated guest; the shim only calls this right after its own
-/// park+resume, so the frame is exactly the one the supervisor wrote.
-pub fn unix_resume_frame(tid: usize) -> Option<[u64; 32]> {
-    if tid == 0 || tid >= MAX_TASKS { return None; }
-    let t = task(tid);
-    if t.unix_sup < 0 { return None; }
-    Some(t.unix_frame)
-}
-
-/// SYS_SUP_SET_RET: set the guest's return register, advance its saved RIP past the
-/// syscall instruction, and resume it. Returns true on success.
-pub fn unix_set_ret_and_resume(tid: usize, val: u64) -> bool {
-    if tid == 0 || tid >= MAX_TASKS { return false; }
-    let ri = crate::arch::UNIX_RET_IDX;
-    let pi = crate::arch::UNIX_PC_IDX;
-    let _l = crate::sync::SCHED.lock();
-    let t = task_mut(tid);
-    if t.state != ST_UNIX_SYSCALL { return false; }
-    t.unix_frame[ri] = val;
-    t.unix_frame[pi] = t.unix_frame[pi].wrapping_add(crate::arch::UNIX_SYSCALL_LEN);
+    let phys = t.trap_frame;
+    if phys != 0 {
+        let mut w = [0u64; TF_PAGE_WORDS];
+        read_trap_page(phys, &mut w);
+        let pi = crate::arch::UNIX_PC_IDX;
+        if pi < w.len() {
+            w[pi] = w[pi].wrapping_add(crate::arch::UNIX_SYSCALL_LEN);
+        }
+        let n = crate::arch::TRAP_WORDS.min(w.len());
+        let p = phys as *mut u64;
+        unsafe { for i in 0..n { core::ptr::write_volatile(p.add(i), w[i]); } }
+    }
     t.state = ST_RUNNABLE;
+    t.blk_kind = 0;
     rq_enqueue_locked(tid);
     true
+}
+
+/// Called from the arch fault shim when the faulting task has a shared trap
+/// frame: write the interrupted frame + fault event into the shared page, then
+/// park the task via the normal fault-delegation path (which notifies the
+/// supervisor).
+pub fn delegate_fault_park(words: &[u64], addr: u64, rip: u64, err: u64) {
+    let c = cur();
+    if c != 0 {
+        let phys = task(c).trap_frame;
+        if phys != 0 {
+            write_trap_page(c, phys, words, TF_EVENT_FAULT, Some((addr, err, rip)));
+        }
+    }
+    fault_current(addr, rip, err);
+}
+
+/// Resume a faulted task: reload the trap frame from the shared page (the
+/// handler may have edited registers/PC) and enqueue it.
+pub fn resume_delegated_fault(tid: usize) -> bool {
+    if tid == 0 || tid >= MAX_TASKS { return false; }
+    let _l = crate::sync::SCHED.lock();
+    let t = task_mut(tid);
+    if t.state != ST_FAULTED { return false; }
+    t.state = ST_RUNNABLE;
+    t.blk_kind = 0;
+    rq_enqueue_locked(tid);
+    true
+}
+
+/// The arch trap frame words of a delegated task (for the shim to apply on
+/// resume). Reads the shared page.
+pub fn delegated_frame(tid: usize) -> Option<[u64; TF_PAGE_WORDS]> {
+    if tid == 0 || tid >= MAX_TASKS { return None; }
+    let phys = task(tid).trap_frame;
+    if phys == 0 { return None; }
+    let mut w = [0u64; TF_PAGE_WORDS];
+    read_trap_page(phys, &mut w);
+    Some(w)
 }
 
 /// Read fault info of a parked ST_FAULTED task: (addr, rip, err). Returns false
@@ -1387,6 +1451,10 @@ fn kill_children_locked(tid: usize) {
 pub fn resume_task(tid: usize) -> bool {
     if tid == 0 || tid >= MAX_TASKS {
         return false;
+    }
+    {
+        let st = task(tid).state;
+        if st == ST_UNIX_SYSCALL { return resume_delegated(tid); }
     }
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(tid);
