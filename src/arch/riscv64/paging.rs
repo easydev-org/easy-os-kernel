@@ -118,7 +118,39 @@ pub fn map_identity_range(pml4: u64, from: u64, to: u64) {
 pub fn map_mmio(pml4: u64, paddr: u64) { map_page(pml4, paddr, paddr, PTE_PRESENT | PTE_WRITE); }
 pub fn map_mmio_user(pml4: u64, vaddr: u64, paddr: u64) { map_device_user(pml4, vaddr, paddr); }
 
-pub fn unmap_frame(_pml4: u64, _frame: u64) -> usize { 0 }
+/// Clear every Sv39 leaf PTE in `pml4` that maps `frame` (L2->L1->L0 walk).
+/// Returns the number of mappings cleared. Needed so destroying a SharedRegion
+/// (e.g. a per-read SharedBuffer in concurrent fs clients) does not leave a
+/// stale user PTE pointing at freed/reused memory and so its VA slot can be
+/// safely recycled.
+pub fn unmap_frame(pml4: u64, frame: u64) -> usize {
+    let want = pte_ppn(frame & !0xfff);
+    let mut cleared = 0usize;
+    unsafe {
+        for i2 in 0..ENTRIES {
+            let e2 = read_entry(pml4, i2);
+            if e2 & V == 0 || e2 & (R | W | X) != 0 { continue; }
+            let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+            for i1 in 0..ENTRIES {
+                let e1 = read_entry(l1, i1);
+                if e1 & V == 0 || e1 & (R | W | X) != 0 { continue; }
+                let l0 = ((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+                for i0 in 0..ENTRIES {
+                    let e0 = read_entry(l0, i0);
+                    if e0 & V == 0 { continue; }
+                    if ((e0 >> 10) & 0x0000_0FFF_FFFF_FFFF) == want {
+                        write_entry(l0, i0, 0);
+                        cleared += 1;
+                    }
+                }
+            }
+        }
+        if cleared > 0 {
+            core::arch::asm!("sfence.vma", options(nomem, nostack));
+        }
+    }
+    cleared
+}
 
 /// The "CR3" handle: physical address of the L2 top table. Read satp (PPN<<12).
 pub fn read_cr3() -> u64 {
