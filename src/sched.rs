@@ -1339,7 +1339,45 @@ pub fn kill_task(tid: usize) -> bool {
             rq_enqueue_locked(caller);
         }
     }
+    // Zone/subtree teardown: when a task dies, its children are killed too (their
+    // own children are killed recursively). This is what makes a zone manager's
+    // death reclaim its whole zone subtree — no orphan tasks left behind, and a
+    // foreign task can never keep running under a dead owner.
+    kill_children_locked(tid);
     true
+}
+
+/// Kill every task whose `parent == tid` (recursively). Caller holds SCHED lock.
+pub fn kill_descendants_locked(tid: usize) { kill_children_locked(tid); }
+fn kill_children_locked(tid: usize) {
+    for i in 1..MAX_TASKS {
+        if i == tid { continue; }
+        let is_child = task(i).parent as usize == tid;
+        if !is_child { continue; }
+        let st = task(i).state;
+        if st == ST_UNUSED || st == ST_DEAD { continue; }
+        TASKS_EXITED.fetch_add(1, Ordering::SeqCst);
+        dequeue_from_eps_locked(i);
+        {
+            let c = task_mut(i);
+            let orphan = c.pending_reply_to;
+            c.pending_reply_to = -1;
+            c.pending_reply_ep = 0;
+            c.state = ST_DEAD;
+            if orphan >= 0 {
+                let caller = orphan as usize;
+                let ct = task_mut(caller);
+                if ct.state == ST_BLOCKED && ct.blk_kind == BLK_CALL {
+                    ct.call_status = CALL_STATUS_PEER_DIED;
+                    ct.result = u64::MAX;
+                    ct.blk_kind = 0;
+                    ct.state = ST_RUNNABLE;
+                    rq_enqueue_locked(caller);
+                }
+            }
+        }
+        kill_children_locked(i);
+    }
 }
 
 /// Resume a parked ST_FAULTED task: make it runnable again (e.g. after the

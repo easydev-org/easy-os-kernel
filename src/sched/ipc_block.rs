@@ -635,6 +635,9 @@ pub fn exit_with(code: i64) -> ! {
             // under this core's lock).
             task_mut(c).exit_code = code;
             task_mut(c).state = ST_DEAD;
+            // Kill descendants: a zone manager exiting takes its zone subtree with
+            // it (no orphan services surviving a dead manager).
+            crate::sched::kill_descendants_locked(c);
             let p = task(c).parent;
             if p >= 0 {
                 let pt = task_mut(p as usize);
