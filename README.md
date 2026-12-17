@@ -118,12 +118,13 @@ The kernel itself boots, sets up memory/IDT/paging, then loads the bootstrap
 (`init`) from the PVH module (`-initrd`) and hands over the system. Everything
 above `product boot:` is machine init; everything after is your userland.
 
-## Kernel ABI (frozen)
+## Kernel ABI (v2)
 
-The userspace ABI is **frozen** — see [`docs/KERNEL-ABI.md`](docs/KERNEL-ABI.md)
-for the syscall table, object kinds, rights, and the freeze rules. New
-functionality is added by writing ring-3 servers; the kernel ABI only grows
-(additive), never breaks.
+The userspace ABI is **ABI v2** — see [`docs/KERNEL-ABI.md`](docs/KERNEL-ABI.md)
+for the 25 core syscalls, the `INVOKE` capability-invocation method tables,
+object kinds, rights, and the freeze rules. Object operations are `INVOKE`
+methods on a capability (slot + method number), so new functionality is added
+by adding methods or writing ring-3 servers, not by growing the syscall table.
 
 ## Design notes embedded here
 
