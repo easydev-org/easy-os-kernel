@@ -111,6 +111,20 @@ trap_vector:
     call trap_handler_rv
     mv sp, a0
 
+    // Epilogue: restore mscratch per origin mode. U-origin -> this task's kernel
+    // top (sp+288); M-origin -> leave mscratch as switch_context set it.
+    // Compute mscratch BEFORE restoring the GPRs: the old code used t0/t1 after
+    // restoring x5/x6, clobbering the user's t0/t1 on every trap return (timer
+    // preemption / syscall) and corrupting live user registers (miniz
+    // decompress_fast -> wild-address store fault in fs_conc). Read the SAVED
+    // mstatus from the frame (256(sp)).
+    ld t1, 256(sp)
+    srli t1, t1, 11
+    andi t1, t1, 3
+    bnez t1, 2f
+    addi t1, sp, 288
+    csrw mscratch, t1
+2:
     ld t0, 248(sp)
     csrw mepc, t0
     ld t0, 256(sp)
@@ -145,17 +159,8 @@ trap_vector:
     ld x29,224(sp)
     ld x30,232(sp)
     ld x31,240(sp)
-    // Epilogue: restore mscratch per origin mode. U-origin -> this task's kernel
-    // top (sp+288); M-origin -> leave mscratch as switch_context set it.
-    ld t0, 8(sp)
-    csrr t1, mstatus
-    srli t1, t1, 11
-    andi t1, t1, 3
-    bnez t1, 2f
-    addi t1, sp, 288
-    csrw mscratch, t1
-2:
-    mv sp, t0
+    // Restore user sp last: ld sp, 8(sp) switches sp after reading the frame.
+    ld sp, 8(sp)
     mret
 "#);
 
