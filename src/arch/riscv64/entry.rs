@@ -43,6 +43,10 @@ park:
 
     .balign 4
 trap_vector:
+    // Preserve the interrupted t0 (x5) BEFORE using any register: stash it in
+    // sscratch (unused by U-mode; M-mode has it). Using t0 before saving it
+    // corrupted the user's t0 on every trap (timer preemption / syscall).
+    csrw sscratch, t0
     // Swap to the per-task kernel stack ONLY for a U-mode trap (mstatus.MPP==0).
     // A trap taken in M-mode (idle/schedule) is already on a kernel stack; the
     // idle task runs on the boot stack whose top == task0.kstack_top, so swapping
@@ -54,6 +58,7 @@ trap_vector:
     csrrw sp, mscratch, sp   // U trap: sp<-task kernel top, mscratch<-user sp
 1:
     addi sp, sp, -288
+    csrrw t0, sscratch, t0   // restore interrupted t0 into t0
     sd x1,   0(sp)
     sd x3,  16(sp)
     sd x4,  24(sp)
@@ -251,10 +256,17 @@ pub extern "C" fn kmain_rv(dtb_arg: usize) -> ! {
     // The DTB address must be known BEFORE pmm::init (it walks /memory to size RAM).
     crate::arch::riscv64::boot::set_dtb(dtb);
     crate::arch::riscv64::platform::set_dtb(dtb);
-    crate::arch::riscv64::paging::mmu_on();
-    crate::serial::write_str("[mk-rv] Sv39 MMU on\n");
+    // PMM MUST be initialised BEFORE mmu_on(): new_kernel_space() allocates the
+    // kernel page tables via pmm::alloc_frame(), which before pmm::init() has an
+    // empty bitmap and falls back to a fixed 0x8020_0000. pmm::init then treats
+    // that address as free RAM and hands it out (boot untyped / user data),
+    // overwriting the root page table with garbage (fs_conc: L2 entries became
+    // random PPNs). With no satp loaded yet, M-mode runs on bare physical
+    // addresses, so pmm init is safe before the MMU is on.
     crate::pmm::init(0);
     crate::serial::write_str("[mk-rv] pmm done\n");
+    crate::arch::riscv64::paging::mmu_on();
+    crate::serial::write_str("[mk-rv] Sv39 MMU on\n");
     crate::pmm::report();
     crate::clock::init(100);
     crate::object::init_boot_untyped(65536);

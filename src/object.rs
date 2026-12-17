@@ -198,9 +198,28 @@ const OBJ_ID_BASE: u64 = 0x1000_0000;
 /// regions from ever sharing a VA (the old `id & 0xffff` scheme collided when an
 /// object-table index was reused, giving a live region the dead region's VA).
 static mut NEXT_VA_SLOT: u32 = 1; // 0 reserved as "none"
+/// Recycled region VA slots. Sv39 (riscv64) has a 256 GiB user VA window and a
+/// 256 MiB region stride, so only ~384 distinct slots exist; a monotonic,
+/// never-reused allocator ran past the Sv39 canonical limit (VA 0x40_0000_0000)
+/// in concurrent fs clients that create/destroy a SharedBuffer per read. Slots
+/// are returned on destroy AFTER unmap_frame_everywhere cleared the PTEs.
+static mut FREE_VA_SLOTS: Option<alloc::vec::Vec<u32>> = None;
 fn alloc_va_slot() -> u32 {
-    unsafe { let v = NEXT_VA_SLOT; NEXT_VA_SLOT = NEXT_VA_SLOT.wrapping_add(1);
-        v }
+    unsafe {
+        if FREE_VA_SLOTS.is_none() { FREE_VA_SLOTS = Some(alloc::vec::Vec::new()); }
+        if let Some(f) = FREE_VA_SLOTS.as_mut() {
+            if let Some(v) = f.pop() { return v; }
+        }
+        let v = NEXT_VA_SLOT; NEXT_VA_SLOT = NEXT_VA_SLOT.wrapping_add(1);
+        v
+    }
+}
+fn free_va_slot(v: u32) {
+    if v == 0 { return; }
+    unsafe {
+        if FREE_VA_SLOTS.is_none() { FREE_VA_SLOTS = Some(alloc::vec::Vec::new()); }
+        if let Some(f) = FREE_VA_SLOTS.as_mut() { f.push(v); }
+    }
 }
 /// The unique VA slot of a live SharedRegion (used by the mapping code).
 pub fn region_va_slot(id: u64) -> Option<u32> {
@@ -1123,11 +1142,12 @@ pub fn destroy(id: u64) -> usize {
         Some(i) => i,
         None => return 0,
     };
-    let (frame, ty, region_len, from_untyped, vspace_root, scatter_frames) = unsafe {
+    let (frame, ty, region_len, from_untyped, vspace_root, scatter_frames, dead_va_slot) = unsafe {
         if !(*objs())[i].live {
             return 0;
         }
         (*objs())[i].live = false;
+        let vs = if (*objs())[i].ty == ObjType::SharedRegion { (*objs())[i].va_slot } else { 0 };
         // Move the scatter frame list out (if any) so we can free those exact frames.
         let sf = core::mem::take(&mut (*rframes())[i]);
         let f = (*objs())[i].frame;
@@ -1141,7 +1161,8 @@ pub fn destroy(id: u64) -> usize {
             crate::sched::free_ep_slot((*objs())[i].ep_slot as usize);
         }
         (*objs())[i].frame = 0;
-        (f, t, rl, fu, vr, sf)
+        (*objs())[i].va_slot = 0;
+        (f, t, rl, fu, vr, sf, vs)
     };
     // Free a VSpace's page-table root and any tables it holds (allocated
     // separately from the untyped backing page).
@@ -1155,6 +1176,7 @@ pub fn destroy(id: u64) -> usize {
             crate::sched::unmap_frame_everywhere(f);
             pmm::free_frame(f);
         }
+        if dead_va_slot != 0 { free_va_slot(dead_va_slot); }
         return n;
     }
     if frame != 0 && from_untyped {
@@ -1195,6 +1217,8 @@ pub fn destroy(id: u64) -> usize {
             }
         }
     }
+    // Recycle the VA slot only after every task's stale PTEs were cleared.
+    if dead_va_slot != 0 { free_va_slot(dead_va_slot); }
     n
 }
 
