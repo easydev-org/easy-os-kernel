@@ -1302,7 +1302,12 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                     // Inherit the source cap's NAME tag, so a plain cap_copy of a
                     // named endpoint keeps its name and stays resolvable by name in
                     // the receiver (no "grant forgot to tag -> endpoint_named fails").
-                    match unsafe { sched::task_mut_ref(target).caps.mint_named(c.kind, rights, tid as u64, c.name) } {
+                    // Preserve the source cap's BADGE (seL4: a copied cap keeps
+                    // its badge; the badge carries the delegation label, e.g. a
+                    // zone's fs-root label set by the zone manager). Fall back to
+                    // the granter tid for legacy caps that never had a badge.
+                    let badge = c.badge;
+                    match unsafe { sched::task_mut_ref(target).caps.mint_named(c.kind, rights, badge, c.name) } {
                         Some(s) => s as u64,
                         None => u64::MAX,
                     }
@@ -2016,12 +2021,18 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let target = a1 as usize;
             let rights = crate::cap::Rights((a2 & 0xffff_ffff) as u8);
             let name = a2 >> 32;
+            // a3 = explicit BADGE override when minting (0 = preserve the source
+            // cap's badge, or the granter tid if it had none). A badge is the
+            // delegation label the receiver's messages carry (seL4 mint badge),
+            // e.g. the zone manager labels a zone-fs-open cap with its zone id.
+            let want_badge = a3;
             match unsafe { sched::task_mut_ref(tid).caps.get(src) } {
                 Some(c) if c.rights.contains(rights)
                     && c.rights.contains(crate::cap::Rights::GRANT)
                     && target != 0 && target < sched::MAX_TASKS
                     && may_control(tid, target) => {
-                    match unsafe { sched::task_mut_ref(target).caps.mint_named(c.kind, rights, tid as u64, name) } {
+                    let badge = if want_badge != 0 { want_badge } else { c.badge };
+                    match unsafe { sched::task_mut_ref(target).caps.mint_named(c.kind, rights, badge, name) } {
                         Some(s) => s as u64,
                         None => u64::MAX,
                     }
