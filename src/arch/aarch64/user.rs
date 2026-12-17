@@ -8,6 +8,39 @@ pub const REGION_VA_BASE: u64 = 0x85_0000_0000;
 pub const STARTUP_VA: u64 = 0x86_0000_0000;
 pub const SHARED_VA_STRIDE: u64 = 0x1000;
 
+/// Enter EL0 with the full register frame from a shared trap-frame page
+/// (36 u64 words: x0..x30, elr, spsr, sp_el0, sp, pad).
+pub unsafe fn enter_user_frame(space: u64, frame: *const u64) -> ! {
+    crate::arch::aarch64::paging::load_cr3(space);
+    let f = frame as usize;
+    core::arch::asm!(
+        "ldr x16, [{f}, #31*8]", "msr elr_el1, x16",
+        "ldr x16, [{f}, #32*8]", "msr spsr_el1, x16",
+        "ldr x16, [{f}, #33*8]", "msr sp_el0, x16",
+        "ldp x0, x1, [{f}, #0*8]",
+        "ldp x2, x3, [{f}, #2*8]",
+        "ldp x4, x5, [{f}, #4*8]",
+        "ldp x6, x7, [{f}, #6*8]",
+        "ldp x8, x9, [{f}, #8*8]",
+        "ldp x10, x11, [{f}, #10*8]",
+        "ldp x12, x13, [{f}, #12*8]",
+        "ldp x14, x15, [{f}, #14*8]",
+        "ldr x17, [{f}, #17*8]",
+        "ldp x18, x19, [{f}, #18*8]",
+        "ldp x20, x21, [{f}, #20*8]",
+        "ldp x22, x23, [{f}, #22*8]",
+        "ldp x24, x25, [{f}, #24*8]",
+        "ldp x26, x27, [{f}, #26*8]",
+        "ldr x28, [{f}, #28*8]",
+        "ldr x29, [{f}, #29*8]",
+        "ldr x30, [{f}, #30*8]",
+        "ldr x16, [{f}, #16*8]",
+        "eret",
+        f = in(reg) f,
+        options(noreturn),
+    );
+}
+
 /// Enter EL0 at `entry` with user stack `user_rsp`, in address space `space`,
 /// passing `arg` in x0. Never returns (control comes back via the EL0 vector).
 pub unsafe fn enter_user_iretq(space: u64, entry: u64, user_rsp: u64, arg: u64) -> ! {

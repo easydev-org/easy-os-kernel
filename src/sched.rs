@@ -123,6 +123,9 @@ pub struct Task {
     pub trap_frame: u64,
     /// User TLS base (x86 FS_BASE / aarch64 TPIDR_EL0 / riscv tp), loaded on switch.
     pub tls_base: u64,
+    /// Last VSpace TLB generation this task saw at switch-in. If the VSpace was
+    /// mutated while the task was not running, the switch forces a TLB flush.
+    pub tlb_seen: u32,
     pub fault_addr: u64, // CR2 of the last fault (valid while BLK_FAULTED)
     pub fault_rip: u64,  // instruction pointer at the fault
     pub fault_err: u64,  // error code / vector
@@ -199,6 +202,7 @@ impl Task {
             delegate_syscalls: false,
             trap_frame: 0,
             tls_base: 0,
+            tlb_seen: 0,
             fault_addr: 0,
             fault_rip: 0,
             fault_err: 0,
@@ -650,12 +654,27 @@ pub extern "C" fn task_bootstrap() -> ! {
         AP_USER_OK.store(true, Ordering::SeqCst);
     }
     let me = cur();
-    let (cr3, entry, user_rsp, start_arg) = { let t = task(me); (t.cr3, t.entry, t.user_rsp, t.start_arg) };
+    let (cr3, entry, user_rsp, start_arg, tf) = { let t = task(me); (t.cr3, t.entry, t.user_rsp, t.start_arg, t.trap_frame) };
     // Record that a user task is entering ring-3, and on which core.
     if crate::smp::this_cpu() != 0 {
         AP_USER_OK.store(true, Ordering::SeqCst);
     }
-    unsafe { user::enter_user_iretq(cr3, entry, user_rsp, start_arg) }
+    // A task with a bound shared trap-frame page starts from that FULL register
+    // frame (fork/exec/signal need all GPRs, not just entry/stack/arg). The
+    // handler fills the frame before the first resume.
+    if tf != 0 {
+        let mut w = [0u64; TF_PAGE_WORDS];
+        read_trap_page(tf, &mut w);
+        // Only use the shared frame if the handler has initialised it (a nonzero
+        // PC): an empty page means "use the entry/stack/arg from TCB_CREATE".
+        if w[crate::arch::UNIX_PC_IDX] != 0 {
+            unsafe { user::enter_user_frame(cr3, w.as_ptr()) }
+        } else {
+            unsafe { user::enter_user_iretq(cr3, entry, user_rsp, start_arg) }
+        }
+    } else {
+        unsafe { user::enter_user_iretq(cr3, entry, user_rsp, start_arg) }
+    }
 }
 
 fn cur() -> usize {
@@ -983,8 +1002,15 @@ fn switch_prep_locked(next: usize, keep_prev: bool) -> Option<SwitchSet> {
             let n = task(next);
             (n.cr3, n.pcid, n.kstack_top)
         };
+        // If the incoming VSpace was mutated from another address space since
+        // this task last ran, force a TLB flush on this switch (PCID 0, no NOFLUSH).
+        let need_flush = next != 0 && new_cr3 != 0
+            && crate::object::vspace_tlb_gen(new_cr3) != task(next).tlb_seen;
+        if need_flush { task_mut(next).tlb_seen = crate::object::vspace_tlb_gen(new_cr3); }
         let meta = SwitchMeta {
-            cr3: if new_cr3 != 0 { paging::cr3_value(new_cr3, new_pcid) } else { 0 },
+            cr3: if new_cr3 != 0 {
+                if need_flush { paging::cr3_value(new_cr3, 0) } else { paging::cr3_value(new_cr3, new_pcid) }
+            } else { 0 },
             tss_rsp0_addr: gdt::tss_rsp0_addr(me),
             gs_rsp_addr: crate::smp::gs_rsp_addr(me),
             kstack_top: ntop,
@@ -1050,8 +1076,13 @@ pub fn schedule() {
                     let n = task(next);
                     (n.cr3, n.pcid, n.kstack_top)
                 };
+                let need_flush = next != 0 && new_cr3 != 0
+                    && crate::object::vspace_tlb_gen(new_cr3) != task(next).tlb_seen;
+                if need_flush { task_mut(next).tlb_seen = crate::object::vspace_tlb_gen(new_cr3); }
                 let meta = SwitchMeta {
-                    cr3: if new_cr3 != 0 { paging::cr3_value(new_cr3, new_pcid) } else { 0 },
+                    cr3: if new_cr3 != 0 {
+                        if need_flush { paging::cr3_value(new_cr3, 0) } else { paging::cr3_value(new_cr3, new_pcid) }
+                    } else { 0 },
                     tss_rsp0_addr: gdt::tss_rsp0_addr(me),
                     gs_rsp_addr: crate::smp::gs_rsp_addr(me),
                     kstack_top: ntop,
@@ -1330,10 +1361,38 @@ pub fn resume_delegated_fault(tid: usize) -> bool {
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(tid);
     if t.state != ST_FAULTED { return false; }
+    // Do NOT advance the PC: the handler either fixed the faulting page (re-execute
+    // the instruction) or wrote a new PC into the shared frame, which the arch
+    // shim reloads on resume (seL4: Resume uses the TCB register context as-is).
     t.state = ST_RUNNABLE;
     t.blk_kind = 0;
     rq_enqueue_locked(tid);
     true
+}
+
+/// Write `n` words into `tid`'s shared trap-frame page (seL4 WriteRegisters).
+/// Returns false if the task has no shared trap frame.
+pub fn write_delegated_frame(tid: usize, words: &[u64], n: usize) -> bool {
+    if tid == 0 || tid >= MAX_TASKS { return false; }
+    let phys = task(tid).trap_frame;
+    if phys == 0 { return false; }
+    let k = core::cmp::min(n, crate::arch::TRAP_WORDS).min(words.len());
+    let p = phys as *mut u64;
+    unsafe { for i in 0..k { core::ptr::write_volatile(p.add(i), words[i]); } }
+    true
+}
+
+/// The user TLS base of `tid` (seL4 TCB_GetTLSBase analogue).
+pub fn get_tls_base(tid: usize) -> Option<u64> {
+    if tid == 0 || tid >= MAX_TASKS { return None; }
+    Some(task(tid).tls_base)
+}
+
+/// Exit code of a dead task, None if still alive/unused.
+pub fn task_exit_code_opt(tid: usize) -> Option<u64> {
+    if tid == 0 || tid >= MAX_TASKS { return None; }
+    let t = task(tid);
+    if t.state == ST_DEAD { Some(t.exit_code as u64) } else { None }
 }
 
 /// The arch trap frame words of a delegated task (for the shim to apply on

@@ -53,40 +53,50 @@ syscall_entry:
     movq %rsp, %gs:16
     /* Switch to the kernel stack for this task/core. */
     movq %gs:8, %rsp
-    /* Minimal TrapFrame. We allocate the full 176-byte frame so offsets match the
-     * Rust TrapFrame, but we only SAVE/RESTORE the registers that are (a) read by
-     * the handler or (b) user-visible and must be preserved across a syscall.
-     * Per the syscall ABI, rcx and r11 are clobbered by `syscall` itself, and the
-     * callee-saved regs (rbx, rbp, r12-r15) are preserved by the C handler/switch,
-     * so none of those need saving. What must be saved+restored: rax(return),
-     * rdi,rsi,rdx,r8,r9,r10 (user-visible args the C handler clobbers). */
+    /* Full TrapFrame (22 words, same layout as the int-0x80 path): the syscall
+     * delegation / OS-server model needs EVERY GPR in the shared trap-frame page,
+     * including callee-saved r12-r15/rbp/rbx, so save and restore the complete
+     * register set. Per the syscall ABI rcx/r11 are clobbered by `syscall` itself
+     * (they carry return RIP/RFLAGS). */
     subq $176, %rsp
-    movq %rax, 112(%rsp)        /* rax = syscall number / return value */
+    movq %r15, 0(%rsp)
+    movq %r14, 8(%rsp)
+    movq %r13, 16(%rsp)
+    movq %r12, 24(%rsp)
+    movq %r10, 40(%rsp)
+    movq %r9,  48(%rsp)
+    movq %r8,  56(%rsp)
+    movq %rbp, 64(%rsp)
     movq %rdi, 72(%rsp)
     movq %rsi, 80(%rsp)
     movq %rdx, 88(%rsp)
-    movq %r8,  56(%rsp)
-    movq %r9,  48(%rsp)
-    movq %r10, 40(%rsp)
+    movq %rbx, 104(%rsp)
+    movq %rax, 112(%rsp)        /* rax = syscall number / return value */
     movq $0x80, 120(%rsp)       /* vector = syscall */
     movq %rcx, 136(%rsp)        /* rip   (syscall saved return RIP) */
     movq %r11, 152(%rsp)        /* rflags */
     movq %gs:16, %rax
     movq %rax, 160(%rsp)        /* rsp   (user stack) */
     /* error(128)/cs(144)/ss(168) are NOT stored: the syscall handler never reads
-     * them and sysretq builds CS/SS from STAR. Leaves fewer stores on the hot path. */
+     * them and sysretq builds CS/SS from STAR. */
     movq %rsp, %rdi             /* arg0 = *mut TrapFrame */
     sti                         /* interrupts on now (we were masked by FMASK) */
     call isr_dispatch
     cli
-    /* Restore user-visible caller-saved regs + return value, then sysretq. */
-    movq 112(%rsp), %rax        /* return value */
+    /* Restore the full user register set + return value, then sysretq. */
+    movq 0(%rsp),  %r15
+    movq 8(%rsp),  %r14
+    movq 16(%rsp), %r13
+    movq 24(%rsp), %r12
+    movq 40(%rsp), %r10
+    movq 48(%rsp), %r9
+    movq 56(%rsp), %r8
+    movq 64(%rsp), %rbp
     movq 72(%rsp), %rdi
     movq 80(%rsp), %rsi
     movq 88(%rsp), %rdx
-    movq 56(%rsp), %r8
-    movq 48(%rsp), %r9
-    movq 40(%rsp), %r10
+    movq 104(%rsp), %rbx
+    movq 112(%rsp), %rax        /* return value */
     movq 136(%rsp), %rcx        /* user RIP */
     movq 152(%rsp), %r11        /* user RFLAGS */
     movq 160(%rsp), %rsp        /* user RSP (last) */

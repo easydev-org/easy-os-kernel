@@ -89,6 +89,11 @@ pub const TCB_M_SET_HANDLER: u32 = 52;    // (tid, notif cap) handler notificati
 pub const TCB_M_SET_TLS: u32 = 53;        // (tid, tls base)
 pub const TCB_M_RESUME: u32 = 54;         // (tid) resume delegated syscall/fault
 pub const TCB_M_SET_SPACE: u32 = 55;      // (tid, vspace cap) switch a task's address space
+// seL4-style register access (full TrapFrame/UserContext) + TLS/exit queries.
+pub const TCB_M_READ_REGS: u32 = 56;      // (tid, out ptr, count) -> nwords copied
+pub const TCB_M_WRITE_REGS: u32 = 57;     // (tid, in ptr, count) -> nwords written
+pub const TCB_M_GET_TLS: u32 = 58;        // (tid) -> tls base / u64::MAX
+pub const TCB_M_TASK_EXIT_CODE: u32 = 59; // (tid) -> exit code / u64::MAX if alive
 
 pub const VSPACE_M_MAP: u32 = 10;      // (frame cap, va, rights)
 pub const VSPACE_M_UNMAP: u32 = 11;    // (va)
@@ -224,6 +229,10 @@ pub const OP_TCB_RESUME: u64 = 144;
 pub const OP_TCB_SET_SPACE: u64 = 145;
 pub const OP_VSPACE_PROTECT: u64 = 146;
 pub const OP_VSPACE_UNMAP_FRAME: u64 = 147;
+pub const OP_TCB_READ_REGS: u64 = 148;
+pub const OP_TCB_WRITE_REGS: u64 = 149;
+pub const OP_TCB_GET_TLS: u64 = 150;
+pub const OP_TCB_TASK_EXIT_CODE: u64 = 151;
 
 /// Per-CPU syscall counts (plain, lock-free).
 pub static mut SYSCALLS_PERCPU: [u64; crate::smp::MAX_CPUS] = [0; crate::smp::MAX_CPUS];
@@ -443,6 +452,10 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             TCB_M_SET_TLS => op(tid, OP_TCB_SET_TLS, a1, a2, 0, 0, 0),
             TCB_M_RESUME => op(tid, OP_TCB_RESUME, a1, 0, 0, 0, 0),
             TCB_M_SET_SPACE => op(tid, OP_TCB_SET_SPACE, a1, a2, 0, 0, 0),
+            TCB_M_READ_REGS => op(tid, OP_TCB_READ_REGS, a1, a2, a3, 0, 0),
+            TCB_M_WRITE_REGS => op(tid, OP_TCB_WRITE_REGS, a1, a2, a3, 0, 0),
+            TCB_M_GET_TLS => op(tid, OP_TCB_GET_TLS, a1, 0, 0, 0, 0),
+            TCB_M_TASK_EXIT_CODE => op(tid, OP_TCB_TASK_EXIT_CODE, a1, 0, 0, 0, 0),
             TCB_M_MAP_INTO => op(tid, OP_MAP_INTO, a1, a2, a3, 0, 0),
             TCB_M_SPAWN => op(tid, OP_SPAWN, a1, a2, 0, 0, 0),
             TCB_M_SET_PRIORITY => op(tid, OP_SET_PRIORITY, a1, a2, 0, 0, 0),
@@ -2100,6 +2113,41 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 },
                 _ => u64::MAX,
             }
+        }
+        OP_TCB_READ_REGS => {
+            // a0 = tid, a1 = caller out ptr, a2 = count (<= TRAP_WORDS).
+            // Reads the task's shared trap-frame page (seL4 TCB.ReadRegisters).
+            let target = a0 as usize;
+            if !may_control(tid, target) { return u64::MAX; }
+            let n = core::cmp::min(a2 as usize, crate::arch::TRAP_WORDS);
+            if n == 0 { return 0; }
+            match sched::delegated_frame(target) {
+                Some(w) => {
+                    write_user_words(tid, a1, &w, n);
+                    n as u64
+                }
+                None => u64::MAX,
+            }
+        }
+        OP_TCB_WRITE_REGS => {
+            // a0 = tid, a1 = caller in ptr, a2 = count (<= TRAP_WORDS).
+            let target = a0 as usize;
+            if !may_control(tid, target) { return u64::MAX; }
+            let n = core::cmp::min(a2 as usize, crate::arch::TRAP_WORDS);
+            if n == 0 { return 0; }
+            let mut w = [0u64; sched::TF_PAGE_WORDS];
+            read_user_words(tid, a1, n, &mut w);
+            if sched::write_delegated_frame(target, &w, n) { n as u64 } else { u64::MAX }
+        }
+        OP_TCB_GET_TLS => {
+            let target = a0 as usize;
+            if !may_control(tid, target) { return u64::MAX; }
+            sched::get_tls_base(target).unwrap_or(u64::MAX)
+        }
+        OP_TCB_TASK_EXIT_CODE => {
+            let target = a0 as usize;
+            if target == 0 || target >= sched::MAX_TASKS { return u64::MAX; }
+            sched::task_exit_code_opt(target).unwrap_or(u64::MAX)
         }
         n => {
             serial::write_str("[mk]   unknown op ");

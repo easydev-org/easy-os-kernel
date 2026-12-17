@@ -322,6 +322,22 @@ pub unsafe fn load_cr3(pml4: u64) {
     core::arch::asm!("mov cr3, {}", in(reg) v, options(nostack, preserves_flags));
 }
 
+/// Invalidate all TLB entries for address space `pml4` tagged with `pcid`.
+/// Used when another task mapped/unmapped/protected pages in that space while it
+/// was not the active CR3 (the remote space's TLB may still hold stale entries).
+pub fn flush_space_tlb(pml4: u64, pcid: u16) {
+    if crate::cpu::INVPCID_ENABLED.load(core::sync::atomic::Ordering::Relaxed) && pcid != 0 {
+        unsafe { invpcid_single(pcid) };
+    } else if read_cr3() == pml4 {
+        // Active space without INVPCID: reload CR3 (full flush).
+        unsafe { load_cr3(pml4) };
+    } else {
+        // Inactive space: invalidate all non-global entries on next load by
+        // clearing the PCID tag (CR3 without NOFLUSH).
+        unsafe { load_cr3(pml4) };
+    }
+}
+
 /// Invalidate all TLB entries tagged with `pcid` (INVPCID type 1, "single
 /// address-space"), so a recycled PCID cannot resolve to a freed address
 /// space's stale mappings. Call before reusing a PCID or freeing a space.

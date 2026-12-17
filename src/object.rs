@@ -78,6 +78,10 @@ struct Entry {
     /// Frame reference count: number of live VSpace mappings of a Frame-backed
     /// object (seL4-style frame cap sharing). A Frame is not freed while mapped.
     frame_refs: u32,
+    /// VSpace: generation bumped on every map/unmap/protect performed from a
+    /// different address space (the target VSpace's TLB must be flushed before
+    /// its task runs). 0 for other object kinds.
+    tlb_gen: u32,
     /// SharedRegion: a UNIQUE, monotonic slot used to derive its user VA. This is
     /// deliberately NOT the object-table index (which is reused on destroy): reusing
     /// the index for a new region would give it the SAME VA as a dead region whose
@@ -101,7 +105,7 @@ const DEAD: Entry = Entry {
     tcb_entry: 0,
     tcb_stack: 0,
     sc_budget: 0,
-    sc_period: 0, frame_refs: 0, va_slot: 0,
+    sc_period: 0, frame_refs: 0, tlb_gen: 0, va_slot: 0,
 };
 
 /// The object table: a lazily-grown heap vector of Entry (id-indexed). This removes
@@ -250,7 +254,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                             live: true, ty: ObjType::Frame, frame: f, mmio_base: 0, mmio_len: 0,
                             pending: 0, waiter: -1, irq: 255, ep_slot: 0, from_untyped: false,
                             tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
-                            frame_refs: 0, va_slot: 0,
+                            frame_refs: 0, tlb_gen: 0, va_slot: 0,
                         };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
@@ -270,7 +274,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                             live: true, ty: ObjType::VSpace, frame: 0, mmio_base: root, mmio_len: 0,
                             pending: 0, waiter: -1, irq: 255, ep_slot: 0, from_untyped: false,
                             tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
-                            frame_refs: 0, va_slot: 0,
+                            frame_refs: 0, tlb_gen: 0, va_slot: 0,
                         };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
@@ -294,7 +298,7 @@ pub fn create_vcpu() -> Option<u64> {
                 (*objs())[i] = Entry {
                     live: true, ty: ObjType::Vcpu, frame: 0, mmio_base: h, mmio_len: 0,
                     pending: 0, waiter: -1, irq: 255, ep_slot: 0, from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, va_slot: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, tlb_gen: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -458,7 +462,7 @@ pub fn create_untyped(pages: usize) -> Option<u64> {
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, va_slot: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, tlb_gen: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -514,7 +518,7 @@ pub fn untyped_retype_frame(untyped_id: u64, offset: u64) -> Option<u64> {
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, va_slot: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, tlb_gen: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -580,7 +584,7 @@ pub fn untyped_retype_region(untyped_id: u64, offset: u64, pages: usize) -> Opti
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, va_slot: alloc_va_slot(),
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, tlb_gen: 0, va_slot: alloc_va_slot(),
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -660,7 +664,7 @@ fn retype_metadata_obj(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64>
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, va_slot: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, tlb_gen: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -777,13 +781,42 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, va_slot: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, tlb_gen: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
     }
     None
+}
+
+/// Per-root TLB generation (bumped when a VSpace is mutated from another
+/// address space). The scheduler forces a TLB flush when switching to a task
+/// whose VSpace generation changed since it last ran.
+static mut VSPACE_GENS: Option<alloc::vec::Vec<(u64, u32)>> = None;
+fn vspace_gens() -> &'static mut alloc::vec::Vec<(u64, u32)> {
+    unsafe {
+        if VSPACE_GENS.is_none() { VSPACE_GENS = Some(alloc::vec::Vec::new()); }
+        VSPACE_GENS.as_mut().unwrap()
+    }
+}
+pub fn vspace_tlb_gen(root: u64) -> u32 {
+    let v = vspace_gens();
+    for &(r, g) in v.iter() { if r == root { return g; } }
+    0
+}
+pub fn bump_vspace_tlb(root: u64) {
+    let v = vspace_gens();
+    for e in v.iter_mut() {
+        if e.0 == root { e.1 = e.1.wrapping_add(1); return; }
+    }
+    v.push((root, 1));
+}
+#[inline]
+fn note_vspace_mutation(root: u64) {
+    if root != crate::arch::read_space() {
+        bump_vspace_tlb(root);
+    }
 }
 
 /// The PML4 root address of a VSpace object.
@@ -804,8 +837,13 @@ pub fn vspace_map_rights(vspace_id: u64, frame_id: u64, vaddr: u64, perms: u64) 
     let root = match vspace_root(vspace_id) { Some(r) => r, None => return false };
     let phys = match frame_info(frame_id) { Some(p) => p, None => return false };
     if vaddr & 0xfff != 0 { return false; }
+    // Overwriting an existing mapping: drop the old frame's refcount first.
+    if let Some(old) = crate::arch::probe_paddr(root, vaddr) {
+        if let Some(old_id) = frame_id_by_phys(old) { bump_frame_refs(old_id, -1); }
+    }
     crate::arch::map_page(root, vaddr, phys, perms);
     bump_frame_refs(frame_id, 1);
+    note_vspace_mutation(root);
     true
 }
 
@@ -822,20 +860,45 @@ pub fn vspace_unmap(vspace_id: u64, frame_id: u64) -> u64 {
     let root = match vspace_root(vspace_id) { Some(r) => r, None => return 0 };
     let phys = match frame_info(frame_id) { Some(p) => p, None => return 0 };
     let n = crate::arch::unmap_frame(root, phys) as u64;
-    if n > 0 { bump_frame_refs(frame_id, -(n as i32)); }
+    if n > 0 { bump_frame_refs(frame_id, -(n as i32)); note_vspace_mutation(root); }
     n
 }
 
-/// Unmap the single page at `vaddr` from the VSpace (page granularity).
+/// Unmap the single page at `vaddr` from the VSpace (page granularity). If the
+/// page was backed by a Frame object, drop its mapping refcount.
 pub fn vspace_unmap_va(vspace_id: u64, vaddr: u64) -> bool {
     let root = match vspace_root(vspace_id) { Some(r) => r, None => return false };
-    crate::arch::unmap_va(root, vaddr)
+    let phys = crate::arch::probe_paddr(root, vaddr);
+    let ok = crate::arch::unmap_va(root, vaddr);
+    if ok {
+        note_vspace_mutation(root);
+        if let Some(p) = phys {
+            if let Some(fid) = frame_id_by_phys(p) { bump_frame_refs(fid, -1); }
+        }
+    }
+    ok
+}
+
+/// Find the Frame object id backed by physical page `phys` (if any).
+fn frame_id_by_phys(phys: u64) -> Option<u64> {
+    let f = phys & !0xfff;
+    unsafe {
+        for i in 0..objs().len() {
+            let e = &(*objs())[i];
+            if e.live && e.ty == ObjType::Frame && e.frame != 0 && (e.frame & !0xfff) == f {
+                return Some(OBJ_ID_BASE + (i as u64) + 1);
+            }
+        }
+    }
+    None
 }
 
 /// Change permissions of the page at `vaddr` in the VSpace.
 pub fn vspace_protect(vspace_id: u64, vaddr: u64, perms: u64) -> bool {
     let root = match vspace_root(vspace_id) { Some(r) => r, None => return false };
-    crate::arch::protect_va(root, vaddr, perms)
+    let ok = crate::arch::protect_va(root, vaddr, perms);
+    if ok { note_vspace_mutation(root); }
+    ok
 }
 
 /// Frame reference-count bump (saturating at 0). Caller holds the BKL.
@@ -905,7 +968,7 @@ pub fn untyped_split(parent_id: u64, offset: u64, pages: usize) -> Option<u64> {
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, va_slot: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, tlb_gen: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -981,7 +1044,7 @@ pub fn create_region(pages: usize) -> Option<u64> {
                     // A pool-carved region doesn't free its pages on destroy (the
                     // root untyped owns them; root untyped is permanent).
                     from_untyped,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, va_slot: alloc_va_slot(),
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, tlb_gen: 0, va_slot: alloc_va_slot(),
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -1080,7 +1143,7 @@ pub fn create_region_scatter(pages: usize) -> Option<u64> {
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, va_slot: alloc_va_slot(),
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, tlb_gen: 0, va_slot: alloc_va_slot(),
                 };
                 (*rframes())[i] = frames;
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
@@ -1138,7 +1201,7 @@ pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
                 };
                 (*objs())[i] = Entry {
                     live: true, ty, frame, mmio_base, mmio_len,
-                    pending: 0, waiter: -1, irq: 255, ep_slot, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, va_slot: 0,
+                    pending: 0, waiter: -1, irq: 255, ep_slot, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, tlb_gen: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -1295,10 +1358,14 @@ pub fn destroy(id: u64) -> usize {
                     pmm::free_frame(f);
                 }
             }
-            // A Frame carved from an Untyped does NOT own its physical memory
-            // (the parent Untyped does); just unmap it, don't free.
+            // Frame: a PMM-backed Frame (OBJ_CREATE type 6) owns its page and
+            // frees it when destroyed (unless still mapped: refcount > 0 keeps the
+            // page alive until the last VSpace mapping is gone; we unmap from every
+            // VSpace here so the refcount is cleared). An untyped-backed Frame is
+            // handled in the from_untyped branch above.
             ObjType::Frame => {
                 crate::sched::unmap_frame_everywhere(frame);
+                pmm::free_frame(frame);
             }
             // SharedPage owns a single frame.
             _ => {
@@ -1319,13 +1386,17 @@ pub fn destroy(id: u64) -> usize {
     n
 }
 
-/// Is `frame` the backing frame of any live shared-page object?
+/// Is `frame` the backing frame of any live object that owns it (SharedPage or
+/// a Frame carved from PMM)? free_user_space must never free such a page: the
+/// object's capability holder still owns it (seL4: Frame is an independent
+/// object; VSpace does not own mapped Frames).
 pub fn is_live_object_frame(frame: u64) -> bool {
     let f = frame & !0xfff;
     unsafe {
         for i in 0..objs().len() {
-            if (*objs())[i].live && (*objs())[i].ty == ObjType::SharedPage && (*objs())[i].frame != 0
-                && ((*objs())[i].frame & !0xfff) == f
+            let e = &(*objs())[i];
+            if e.live && (e.ty == ObjType::SharedPage || e.ty == ObjType::Frame) && e.frame != 0
+                && (e.frame & !0xfff) == f
             {
                 return true;
             }

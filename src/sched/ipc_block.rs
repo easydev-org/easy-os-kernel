@@ -831,7 +831,11 @@ pub fn create_task_in_space(parent: usize, root: u64, entry: u64, stack_top: u64
     let t = task_mut(tid);
     t.cr3 = root;
     t.pcid = pcid_alloc();
-    t.shared_vspace = false;
+    // The VSpace is owned by the caller (server) that created it via OBJ_CREATE;
+    // the TCB only runs in it. Task exit must NOT free the page tables — the
+    // VSpace cap holder destroys the VSpace explicitly (seL4: TCB does not own
+    // VSpace).
+    t.shared_vspace = true;
     t.entry = entry;
     t.user_rsp = stack_top;
     t.start_arg = arg;
@@ -842,6 +846,9 @@ pub fn create_task_in_space(parent: usize, root: u64, entry: u64, stack_top: u64
     let (kphys, ktop) = alloc_kstack().expect("kstack alloc");
     init_task_kstack(t, kphys, ktop);
     t.caps.mint(ObjKind::ClockPage, Rights::READ, 0);
+    // Make the read-only clock page available in the task's VSpace (idempotent;
+    // a VSpace created by a server via OBJ_CREATE does not get it automatically).
+    crate::clock::map_into(root);
     Some(tid)
 }
 
@@ -860,7 +867,9 @@ pub fn set_task_space(tid: usize, root: u64) {
     let t = task_mut(tid);
     t.cr3 = root;
     t.pcid = pcid_alloc();
-    t.shared_vspace = false;
+    // Externally-owned VSpace: the task does not free it on exit.
+    t.shared_vspace = true;
+    crate::clock::map_into(root);
 }
 
 pub fn spawn_from_segments(parent: usize, entry: u64, stack_top: u64, segs: &[Seg]) -> Option<usize> {

@@ -8,6 +8,54 @@ pub const REGION_VA_BASE: u64 = 0x28_0000_0000;
 pub const STARTUP_VA: u64 = 0x2C_0000_0000;
 pub const SHARED_VA_STRIDE: u64 = 0x1000;
 
+/// Enter U-mode with the full register frame from a shared trap-frame page
+/// (35 u64 words: regs[0..31] = x1..x31, mepc, mstatus, mcause, mtval).
+pub unsafe fn enter_user_frame(space: u64, frame: *const u64) -> ! {
+    crate::arch::riscv64::paging::load_cr3(space);
+    // Use a scratch register (t4) to address the frame so every load can use
+    // the same base; restore all x registers last.
+    let f = frame as usize;
+    core::arch::asm!(
+        "mv t4, {f}",
+        "ld t3, 248(t4)", "csrw mepc, t3",
+        "ld t3, 256(t4)", "csrw mstatus, t3",
+        "ld x1, 0(t4)",
+        "ld x2, 8(t4)",
+        "ld x3, 16(t4)",
+        "ld x4, 24(t4)",
+        "ld x5, 32(t4)",
+        "ld x6, 40(t4)",
+        "ld x7, 48(t4)",
+        "ld x8, 56(t4)",
+        "ld x9, 64(t4)",
+        "ld x10, 72(t4)",
+        "ld x11, 80(t4)",
+        "ld x12, 88(t4)",
+        "ld x13, 96(t4)",
+        "ld x14, 104(t4)",
+        "ld x15, 112(t4)",
+        "ld x16, 120(t4)",
+        "ld x17, 128(t4)",
+        "ld x18, 136(t4)",
+        "ld x19, 144(t4)",
+        "ld x20, 152(t4)",
+        "ld x21, 160(t4)",
+        "ld x22, 168(t4)",
+        "ld x23, 176(t4)",
+        "ld x24, 184(t4)",
+        "ld x25, 192(t4)",
+        "ld x26, 200(t4)",
+        "ld x27, 208(t4)",
+        "ld x28, 216(t4)",
+        "ld x29, 224(t4)",
+        "ld x30, 232(t4)",
+        "ld x31, 240(t4)",
+        "mret",
+        f = in(reg) f,
+        options(noreturn),
+    );
+}
+
 /// Enter U-mode at `entry` (a0=arg) in `space`, stack `user_rsp`. Never returns.
 pub unsafe fn enter_user_iretq(space: u64, entry: u64, user_rsp: u64, arg: u64) -> ! {
     crate::arch::riscv64::paging::load_cr3(space);
