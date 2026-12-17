@@ -222,7 +222,7 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
             }
         }
         let num = f.x(17); // a7
-        let ret = crate::syscall::dispatch(num, f.x(10), f.x(11), f.x(12), f.x(13));
+        let ret = crate::syscall::dispatch(num, f.x(10), f.x(11), f.x(12), f.x(13), f.x(14));
         f.set_x(10, ret);
         // mepc already points to the instruction AFTER ecall on riscv (the CSR is
         // set to the faulting PC; ecall is 4 bytes, so advance past it).

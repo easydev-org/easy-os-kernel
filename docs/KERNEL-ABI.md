@@ -1,135 +1,154 @@
-# Kernel ABI (frozen)
+# Kernel ABI (v2)
 
-This document **freezes** the easyos microkernel's userspace ABI. The kernel
+This document describes the easyos microkernel's userspace ABI. The kernel
 provides *mechanisms only*; all policy (drivers, filesystems, networking,
-shell, configuration) lives in ring-3 servers. From here, new functionality is
-added by writing new user-space servers — the syscall numbers, argument order,
-and object kinds below must not change incompatibly.
+shell, configuration) lives in ring-3 servers.
 
-Freeze rules:
-- Additions are allowed (new syscall numbers, new object kinds).
-- Existing numbers, argument/return conventions, and object semantics are
-  stable; a breaking change requires a documented `ABI version` bump.
+ABI v2 (seL4/Genode-shaped) replaced the old per-operation syscall table:
+- **25 core syscalls** (IPC, scheduling, task lifecycle, console) plus one
+  generic **`INVOKE`** capability-invocation entrypoint.
+- Every object operation (TCB, VSpace, Frame, Untyped, SharedRegion,
+  SharedPage, Device, Vcpu, Cap, Notification, SchedContext) is an `INVOKE`
+  method selected by the capability at the slot: `a0 = slot | (method << 32)`,
+  `a1..a4` = arguments. Authorization is holding the cap (and its rights), not a
+  numeric object id. Adding a method never consumes a syscall number.
+- Task-control / kernel-root methods (spawn, kill, priority, object creation,
+  cap-table queries) use `INVOKE` with the root selector `0xffff_ffff`.
+- The old ABI v1 numbers were removed (not aliased); every in-tree user was
+  rebuilt against v2.
 
-## Calling convention
+Note: later sections of this document describe kernel mechanisms using the
+historical operation names (e.g. `SYS_VSPACE_MAP`, `SYS_TASK_KILL`). Under v2
+each of those is an `INVOKE` method in the tables above — the mechanism and
+semantics are unchanged.
 
-`int $0x80` (trap gate, DPL=3, IF preserved). Arguments: `rax` = syscall number,
-`rdi, rsi, rdx, r10` = args 1..4. Return: `rax` (with `u64::MAX` = error).
+## Calling convention (5 argument registers)
 
-## Syscalls
+- **x86_64**: `int $0x80`; `rax` = number, `rdi, rsi, rdx, r10, r8` = a0..a4,
+  result in `rax` (`u64::MAX` = error).
+- **aarch64**: `svc #0`; `x8` = number, `x0..x4` = a0..a4, result in `x0`.
+- **riscv64**: `ecall`; `a7` = number, `a0..a4` = a0..a4, result in `a0`.
 
-**ABI version: 1** (frozen 2026-12; see top of this document).
+## Core syscalls
 
 | # | Name | Args | Returns |
 |---|---|---|---|
-| 1 | `SYS_LOG` | rdi=tag | 0 |
-| 2 | `SYS_EXIT` | rdi=exit code | (does not return) |
-| 10 | `SYS_SEND` | rdi=ep, rsi=word, rdx=cap slot or -1 | 0 |
-| 11 | `SYS_RECV` | rdi=ep, rcx=nwords(0/1=single) | word |
-| 12 | `SYS_GRANT` | (legacy no-op) | 0 |
-| 20 | `SYS_OBJ_CREATE` | rdi=type(0 ep,1 page,2 block,3 net,5 notif), rsi=rights | cap slot |
-| 21 | `SYS_OBJ_DESTROY` | rdi=object id (0 = last created) | revoked count |
-| 22 | `SYS_CAP_COUNT` | — | count of held caps |
-| 24 | `SYS_SHARED_MAP` | rdi=cap slot | user VA |
-| 27 | `SYS_PUTS` | rdi=ptr to NUL-terminated string | 0 |
-| 28 | `SYS_CONSOLE_PUT` | rdi=char | 0 (one-byte console primitive) |
-| 32 | `SYS_CAP_FIND` | rdi=kind tag, rsi=id (u64::MAX=any) | slot |
-| 33 | `SYS_CAP_LAST` | — | slot of last received transferred cap |
-| 34 | `SYS_SEND_CAPS` | rdi=ep, rsi=word, rdx=slot array ptr, rcx=count | 0 |
-| 40 | `SYS_DEVICE_MAP` | rdi=Device cap slot | MMIO user VA |
-| 41 | `SYS_SHARED_PHYS` | rdi=SharedPage cap slot | physical addr |
-| 42 | `SYS_PLATFORM_DEVICE` | rdi=virtio-mmio slot | Device cap slot |
-| 50 | `SYS_SPAWN` | rdi=ELF ptr, rsi=len | child tid |
-| 51 | `SYS_WAIT` | rdi=child tid | exit code |
-| 52 | `SYS_YIELD` | — | 0 |
-| 53 | `SYS_SLEEP` | rdi=ticks | 0 |
-| 55 | `SYS_SENDV` | rdi=ep, rsi=word-array ptr, rdx=count | 0 |
-| 56 | `SYS_RECVV` | rdi=ep, rsi=out-array ptr, rdx=count | nwords |
-| 57 | `SYS_PING` | — | 0x1234 (benchmark no-op) |
-| 58 | `SYS_CALL` | rdi=send_ep, rsi=reply_ep, rdx=word | reply word (atomic send+recv) |
-| 60 | `SYS_REGION_CREATE` | rdi=pages | SharedRegion cap slot |
-| 61 | `SYS_REGION_MAP` | rdi=region cap slot | user VA |
-| 62 | `SYS_REGION_PHYS` | rdi=region cap slot | physical base |
-| 70 | `SYS_NOTIFY` | rdi=Notification cap slot | 0 |
-| 71 | `SYS_WAIT_NOTIFY` | rdi=Notification cap slot | 0 (after signaled) |
-| 72 | `SYS_IRQ_BIND` | rdi=notif slot, rsi=irq | 0 |
-| 73 | `SYS_CAP_DERIVE` | rdi=src slot, rsi=rights | new slot |
-| 74 | `SYS_CAP_REVOKE` | rdi=slot | revoked count |
-| 75 | `SYS_CAP_COPY` | rdi=src slot, rsi=target tid, rdx=rights | new slot in target |
-| 80 | `SYS_TASK_CREATE` | rdi=entry, rsi=stack, rdx=segments ptr, rcx=nseg | tid |
-| 80 | `SYS_TASK_CREATE` | rdi=entry, rsi=stack, rdx=segments ptr, rcx=nseg | tid |
-| 81 | `SYS_SET_SUPERVISOR` | rdi=child tid, rsi=notif slot | 0 (make caller the fault supervisor) |
-| 82 | `SYS_FAULT_INFO` | rdi=tid, rsi=out u64[3] (addr,rip,err) | 1/0 |
-| 83 | `SYS_TASK_KILL` | rdi=tid | 1/0 |
-| 84 | `SYS_TASK_RESUME` | rdi=tid | 1/0 (resume a parked faulted task) |
-| 85 | `SYS_MAP_INTO` | rdi=tid, rsi=page slot, rdx=va | va (map caller's page into child) |
-| 86 | `SYS_CAP_OBJID` | rdi=cap slot | object id (or u64::MAX) |
-| 87 | `SYS_MSG_BADGE` | — | badge of the last received message's sender |
-| 88 | `SYS_SET_PRIORITY` | rdi=tid, rsi=prio | 1/0 |
-| 89 | `SYS_REPLY` | rdi=word | 0 (reply to the last Call's caller; u64::MAX if no binding) |
-| 66 | `SYS_REPLY_RECV` | rdi=recv_ep, rsi=word | first word of next msg (seL4 ReplyRecv) |
-| 67 | `SYS_DISABLE_FPU` | — | 0 |
-| 90 | `SYS_UNTYPED_CREATE` | rdi=pages | untyped cap slot |
-| 91 | `SYS_UNTYPED_RETYPE` | rdi=untyped slot, rsi=offset | Frame cap slot |
-| 92 | `SYS_MAP_FRAME` | rdi=Frame cap slot | user VA |
-| 93 | `SYS_UNMAP_FRAME` | rdi=Frame cap slot | #mappings cleared |
-| 96 | `SYS_TICKS_RUN` | rdi=tid | ticks charged (MCS observable) |
-| 98 | `SYS_SELF` | — | caller tid |
-| 99 | `SYS_UNMAP_FRAME` | (alias) | — |
-| 100 | `SYS_VSPACE_MAP` | rdi=VSpace slot, rsi=Frame slot, rdx=va | 1/0 |
-| 101 | `SYS_VSPACE_UNMAP` | rdi=VSpace slot, rsi=Frame slot | #cleared |
-| 102 | `SYS_UNTYPED_SPLIT` | rdi=parent untyped, rsi=offset, rdx=pages | child untyped slot |
-| 103 | `SYS_RECVV_NB` | rdi=ep, rsi=out ptr, rdx=count | nwords (0 = none; NON-BLOCKING) |
-| 120 | `SYS_CALL_TIMEOUT` | rdi=send_ep, rsi=reply_ep, rdx=word, r10=ticks | reply, or u64::MAX on peer-death/timeout |
-| 121 | `SYS_CALL_STATUS` | — | 0 ok / 1 peer-died / 2 timeout (liveness) |
-| 122 | `SYS_TASK_ALIVE` | rdi=tid | 1/0 |
-| 123 | `SYS_NOTIFY_TRY` | rdi=notif slot | pending bits (0 none; NON-BLOCKING consume) |
-| 124 | `SYS_TASK_STATE` | rdi=tid | 0 unused,1 runnable,2 blocked,3 dead,4 faulted,5 suspended |
-| 125 | `SYS_SPAWN_SUSPEND` | rdi=ELF ptr, rsi=len | tid (created STOPPED — wire before run) |
-| 126 | `SYS_TASK_START` | rdi=tid | 1/0 (release a suspended task) |
-| 127 | `SYS_CAP_COPY_NAMED` | rdi=src slot, rsi=target tid, rdx=rights(low32)\|name-hash(high32) | new slot (name-tagged) |
-| 128 | `SYS_CAP_FIND_NAME` | rdi=kind tag, rsi=name hash | slot (resolve a cap BY NAME, order-independent) |
+| 1 | `SYS_LOG` | a0=tag | 0 |
+| 2 | `SYS_EXIT` | a0=exit code | (does not return) |
+| 3 | `SYS_YIELD` | — | 0 |
+| 4 | `SYS_SLEEP` | a0=ticks | 0 |
+| 5 | `SYS_SEND` | a0=ep, a1=word, a2=cap slot or `u64::MAX` | 0 |
+| 6 | `SYS_RECV` | a0=ep | word |
+| 7 | `SYS_CALL` | a0=send_ep, a1=reply_ep, a2=word | reply word |
+| 8 | `SYS_REPLY` | a0=word | 0 / `u64::MAX` |
+| 9 | `SYS_REPLY_RECV` | a0=ep, a1=word | reply / recv result |
+| 10 | `SYS_SENDV` | a0=ep, a1=word ptr, a2=count | 0 |
+| 11 | `SYS_RECVV` | a0=ep, a1=out ptr, a2=want | nwords |
+| 12 | `SYS_RECVV_NB` | a0=ep, a1=out ptr, a2=want | nwords (0 = none) |
+| 13 | `SYS_CALL_TIMEOUT` | a0=send_ep, a1=reply_ep, a2=word, a3=ticks | reply / `u64::MAX` |
+| 14 | `SYS_CALL_STATUS` | — | 0 ok, 1 peer died, 2 timeout |
+| 15 | `SYS_NOTIFY` | a0=notif cap, a1=bits | 0 / `u64::MAX` |
+| 16 | `SYS_WAIT_NOTIFY` | a0=notif cap | pending bits |
+| 17 | `SYS_NOTIFY_TRY` | a0=notif cap | pending bits (0 = none) |
+| 18 | `SYS_SELF` | — | caller tid |
+| 19 | `SYS_INVOKE` | a0=slot\|method<<32, a1..a4 | method result |
+| 20 | `SYS_PING` | — | 0x1234 |
+| 21 | `SYS_CONSOLE_PUT` | a0=byte | 0 |
+| 22 | `SYS_SPAWN` | a0=ELF ptr, a1=len | child tid / `u64::MAX` |
+| 23 | `SYS_WAIT` | a0=child tid | exit code |
+| 24 | `SYS_SEND_CAPS` | a0=ep, a1=word, a2=slot ptr, a3=count | 0 |
+| 25 | `SYS_CALLV` | a0=CallDesc ptr | reply nwords |
 
-### Liveness: Call timeout / peer-death / status (120–122)
+## INVOKE methods
 
-`SYS_CALL_TIMEOUT` (120) is `SYS_CALL` with a deadline (in timer ticks). If the
-server dies mid-call or the deadline elapses, the call returns `u64::MAX` and
-`SYS_CALL_STATUS` (121) reports why (`0` real reply, `1` peer died, `2` timeout)
-— so "the service crashed / hung" is a recoverable error, never a permanent
-block. `SYS_TASK_ALIVE` (122) lets a server reap a session whose client died.
+`a0 = (cap_slot & 0xffff_ffff) | ((method as u64) << 32)`. The capability at
+`cap_slot` selects the object kind (the kernel rejects a method whose kind does
+not match the cap). `a0 = 0xffff_ffff | method<<32` is the kernel root / caller
+TCB selector for task-control, object-creation and cap-table methods.
 
-### Fault supervision (81–85, 123–126)
+### Generic capability methods (any cap slot)
 
-A resource manager (init) registers as a service's fault supervisor
-(`SYS_SET_SUPERVISOR`); a fault parks the task `ST_FAULTED` and signals the
-supervisor's notification. `SYS_NOTIFY_TRY` (123, non-blocking) + `SYS_TASK_STATE`
-(124) let the supervisor poll faults alongside its control endpoint;
-`SYS_TASK_KILL`/`SYS_TASK_RESUME` handle the parked task. To eliminate the
-boot race (a child running before its capabilities are wired), `SYS_SPAWN_SUSPEND`
-(125) creates a task **STOPPED**, the parent grants its caps (including named
-sessions), then `SYS_TASK_START` (126) releases it.
+| Method | Name | Args (a1..a4) |
+|---|---|---|
+| `0x1001` | `CAP_COPY` | target tid, rights |
+| `0x1002` | `CAP_COPY_NAMED` | target tid, rights \| name_hash<<32 |
+| `0x1003` | `CAP_DERIVE` | rights |
+| `0x1004` | `CAP_REVOKE` | — |
+| `0x1007` | `CAP_OBJID` | — |
 
-### Name-based capabilities (127–128) — order-independent resolution
+### Root methods (`0xffff_ffff`)
 
-A capability can carry a **name tag** (a 32-bit FNV-1a hash of a stable name,
-e.g. `"fs-open"`, `"echo"`). Two syscalls make endpoint resolution
-**order-independent**:
+| Method | Name | Args (a1..a4) |
+|---|---|---|
+| `0x1005` | `CAP_FIND` | kind_tag, id (or `u64::MAX`), nth |
+| `0x1006` | `CAP_FIND_NAME` | kind_tag, name_hash |
+| `0x1008` | `CAP_LAST` | — |
+| `0x1009` | `CAP_COUNT` | — |
+| 40 | `OBJ_CREATE` | type (0 ep, 1 page, 5 notif), rights |
+| 41 | `OBJ_DESTROY` | objid (0 = last created) |
+| 42 | `OBJ_MSG_BADGE` | — |
+| 43 | `OBJ_MSR` | write?, msr \| value<<32 (write) |
+| 12 | `TCB_SET_PRIORITY` | tid, priority |
+| 13 | `TCB_SET_SCHED_CONTEXT` | tid, budget, period |
+| 14 | `TCB_TICKS_RUN` | tid |
+| 15 | `TCB_DISABLE_FPU` | — |
+| 16 | `TCB_THREAD_CREATE` | entry, stack_top, arg |
+| 17 | `TCB_THREAD_PARK` | — |
+| 18 | `TCB_THREAD_UNPARK` | tid |
+| 19 | `TCB_TASK_CREATE` | entry, stack_top, segptr, nseg |
+| 20 | `TCB_SPAWN_SUSPEND` | ELF ptr, len |
+| 21 | `TCB_TASK_START` | tid |
+| 22 | `TCB_TASK_ALIVE` | tid |
+| 23 | `TCB_TASK_STATE` | tid |
+| 24 | `TCB_TASK_KILL` | tid |
+| 25 | `TCB_TASK_RESUME` | tid |
+| 26 | `TCB_SET_SUPERVISOR` | tid, notif cap slot |
+| 27 | `TCB_FAULT_INFO` | tid, out `[u64;3]` ptr |
+| 28 | `TCB_SET_UNIX_SUP` | tid, notif cap slot |
+| 29 | `TCB_SUP_GETREGS` | tid, gpr_idx |
+| 30 | `TCB_SUP_SETREGS` | tid, gpr_idx, value |
+| 31 | `TCB_SUP_SET_RET` | tid, value |
+| 32 | `TCB_SUP_READMEM` | tid, guest_va, ubuf, len |
+| 33 | `TCB_SUP_WRITEMEM` | tid, guest_va, ubuf, len |
+| 34 | `TCB_MAP_INTO` | tid, page cap slot, va |
+| 35 | `TCB_SPAWN` | ELF ptr, len |
+| 10 | `UNTYPED_CREATE` | pages |
+| 14 | `REGION_CREATE` | pages, untyped slot (or `u64::MAX`), offset |
+| 11 | `DEVICE_PLATFORM` | virtio-mmio slot index |
+| 10 | `VCPU_CREATE` | — |
 
-- `SYS_CAP_COPY_NAMED` (127) grants a capability tagged with a name.
-- `SYS_CAP_FIND_NAME` (128) resolves a held capability **by name** (kind + hash)
-  regardless of the order grants landed in the table.
+### Object-kind methods (the cap's kind must match)
 
-**Invariant — a derived cap inherits its source's name.** `SYS_CAP_COPY` (the
-plain grant) copies the source capability's `name` tag to the new cap. So a
-chain of plain re-grants of a named endpoint stays name-resolvable in the final
-receiver — "a grant forgot to tag it, so `endpoint_named` fails" cannot happen.
-`SYS_CAP_COPY_NAMED` is only needed to *change* a cap's name (e.g. a broker that
-re-publishes a provider's endpoint under a session name).
-
-
-`SYS_CALL` (58) is the seL4-style atomic send+reply-recv: the caller is
-pre-registered as the reply receiver, sends once, blocks once; the server's plain
-`send(reply_ep)` fastpaths the result back.
+| Object | Method | Name | Args (a1..a4) |
+|---|---|---|---|
+| Tcb | 10 | `TCB_CONFIGURE` | entry, stack_top |
+| Tcb | 11 | `TCB_BIND_RUN` | sc cap slot, target tid |
+| VSpace | 10 | `VSPACE_MAP` | frame cap slot, vaddr |
+| VSpace | 11 | `VSPACE_UNMAP` | frame cap slot |
+| Frame | 10 | `FRAME_MAP` | — |
+| Frame | 11 | `FRAME_UNMAP` | — |
+| Untyped | 10 | `UNTYPED_RETYPE` | byte offset, type (0 frame,1 tcb,2 sc,3 vspace) |
+| Untyped | 11 | `UNTYPED_SPLIT` | offset, pages |
+| SchedContext | 10 | `SC_CONFIGURE` | budget, period |
+| SharedRegion | 10 | `REGION_MAP` | — |
+| SharedRegion | 11 | `REGION_PHYS` | — |
+| SharedRegion | 12 | `REGION_FRAME` | page index |
+| SharedRegion | 13 | `REGION_PAGES` | — |
+| SharedPage | 10 | `PAGE_MAP` | — |
+| SharedPage | 11 | `PAGE_PHYS` | — |
+| Device | 10 | `DEVICE_MAP` | — |
+| Notification | 10 | `NOTIF_BIND_IRQ` | irq |
+| Vcpu | 11 | `VCPU_VMWRITE` | field, value |
+| Vcpu | 12 | `VCPU_VMREAD` | field |
+| Vcpu | 13 | `VCPU_RUN` | — |
+| Vcpu | 14 | `VCPU_EXITINFO` | which |
+| Vcpu | 15 | `VCPU_CAPMSR` | msr |
+| Vcpu | 16 | `VCPU_SETESI` | value |
+| Vcpu | 17 | `VCPU_GETGPR` | gpr index |
+| Vcpu | 18 | `VCPU_SETGPR` | gpr index, value |
+| Vcpu | 19 | `VCPU_TRAPIO` | port, trap? |
+| Vcpu | 20 | `VCPU_MSR_PASSTHRU` | msr |
+| Vcpu | 21 | `VCPU_SETMSRSHADOW` | which, value |
 
 ## Rights (bitmask)
 

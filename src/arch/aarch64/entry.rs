@@ -189,7 +189,7 @@ unsafe fn mmu_on() {
 }
 
 /// EL0 synchronous exception (svc #0): extract the easyrt aarch64 ABI and run the
-/// shared syscall dispatcher. x8=num, x0..x3=args, result -> x0.
+/// shared syscall dispatcher. x8=num, x0..x4=args, result -> x0.
 #[no_mangle]
 pub extern "C" fn svc_handler(f: &mut TrapFrame) -> *mut TrapFrame {
     // The lower-EL synchronous vector serves BOTH svc (EC=0x15) and user faults
@@ -225,12 +225,12 @@ pub extern "C" fn svc_handler(f: &mut TrapFrame) -> *mut TrapFrame {
         }
     }
     let num = f.x[8];
-    let ret = crate::syscall::dispatch(num, f.x[0], f.x[1], f.x[2], f.x[3]);
+    let ret = crate::syscall::dispatch(num, f.x[0], f.x[1], f.x[2], f.x[3], f.x[4]);
     f.x[0] = ret;
     // NOTE: on this CPU/qemu config, SVC delivers ELR_EL1 = svc_address + 4 (already the
     // next instruction), so we must NOT add 4 again — doing so skipped the instruction
     // after every syscall (the root cause of syscall-state corruption).
-    if num == 57 {
+    if num == 20 {
         unsafe {
             if ret == 0x1234 { crate::serial::write_str("MK_ARM_EL0_PING_OK\n"); }
             else { crate::serial::write_str("MK_ARM_EL0_PING_BAD\n"); }
@@ -317,7 +317,7 @@ pub extern "C" fn el0_ping_selftest() -> ! {
             crate::serial::write_str("[mk-arm] no initrd; running PING selftest\n");
             use crate::arch::aarch64::paging as pg;
             unsafe {
-                let code: [u32; 3] = [0xD2800728, 0xD4000001, 0x1400_0000];
+                let code: [u32; 3] = [0xD2800028 /* mov x8,#20 = SYS_PING */, 0xD4000001, 0x1400_0000];
                 let frame = pg::alloc_frame_zeroed().unwrap_or(0);
                 let dst = frame as *mut u32;
                 for (i, w) in code.iter().enumerate() { core::ptr::write_volatile(dst.add(i), *w); }
