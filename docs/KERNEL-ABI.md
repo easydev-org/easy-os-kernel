@@ -112,6 +112,10 @@ TCB selector for task-control, object-creation and cap-table methods.
 | 53 | `TCB_SET_TLS` | tid, tls base |
 | 54 | `TCB_RESUME` | tid |
 | 55 | `TCB_SET_SPACE` | tid, vspace cap slot |
+| 56 | `TCB_READ_REGS` | tid, out ptr, count (<= TRAP_WORDS) |
+| 57 | `TCB_WRITE_REGS` | tid, in ptr, count |
+| 58 | `TCB_GET_TLS` | tid -> tls base / `u64::MAX` |
+| 59 | `TCB_TASK_EXIT_CODE` | tid -> exit code / `u64::MAX` if alive |
 | 10 | `UNTYPED_CREATE` | pages |
 | 14 | `REGION_CREATE` | pages, untyped slot (or `u64::MAX`), offset |
 | 11 | `DEVICE_PLATFORM` | virtio-mmio slot index |
@@ -176,7 +180,32 @@ mechanism, all OS policy is in the handler):
   `VSPACE_MAP`, and fork/COW/mmap policies live entirely in the user-space
   server.
 - `TCB_SET_TLS` sets the user TLS base (x86 FS_BASE / aarch64 TPIDR_EL0 /
-  riscv tp), loaded on every context switch.
+  riscv tp), loaded on every context switch; `TCB_GET_TLS` reads it back.
+- `TCB_READ_REGS` / `TCB_WRITE_REGS` read/write the full arch TrapFrame
+  (`TRAP_WORDS` u64 words) in the shared page (seL4 `TCB.ReadRegisters` /
+  `WriteRegisters`). They are the canonical register access; `TCB_SET_TLS`
+  is the TLS convenience on top.
+- A task created with `TCB_CREATE` in a caller-owned `VSpace` starts SUSPENDED
+  and its VSpace is owned by the caller (task exit does not free it; destroy
+  the VSpace with `OBJ_DESTROY`). If the task has a bound trap-frame page with
+  a nonzero PC, its first entry restores that full register frame; otherwise
+  it starts at the `entry`/`stack`/`arg` given to `TCB_CREATE`. The read-only
+  clock page is mapped into the VSpace.
+- `TCB_TASK_EXIT_CODE` is a non-blocking exit-code query (easyos extension over
+  the seL4 TCB).
+
+## Ownership and lifetime
+
+- **Frame** is an independent object (`OBJ_CREATE` type 6 or untyped retype).
+  A VSpace does not own mapped Frames: destroying a VSpace frees only its
+  page-table structure; a live Frame object's physical page is never freed by
+  VSpace teardown. `destroy(Frame)` frees the page (PMM-backed) once unmapped.
+- **VSpace** is owned by whoever holds its capability; `TCB_CREATE` /
+  `TCB_SET_SPACE` bind a TCB to it without taking ownership, so a task exit
+  never frees the server's VSpace. VSpace mutations performed from a different
+  address space invalidate the target's TLB on the next switch to it.
+- **TCB** is owned by the task table; the creating task is its parent and may
+  control it (`may_control`).
 
 ## Rights (bitmask)
 
