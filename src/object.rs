@@ -1176,7 +1176,9 @@ pub fn destroy(id: u64) -> usize {
             crate::sched::unmap_frame_everywhere(f);
             pmm::free_frame(f);
         }
+        #[cfg(target_arch = "riscv64")]
         if dead_va_slot != 0 { free_va_slot(dead_va_slot); }
+        let _ = dead_va_slot;
         return n;
     }
     if frame != 0 && from_untyped {
@@ -1217,8 +1219,15 @@ pub fn destroy(id: u64) -> usize {
             }
         }
     }
-    // Recycle the VA slot only after every task's stale PTEs were cleared.
+    // Recycle the VA slot only on riscv64, where Sv39 has ~384 slots below the
+    // 39-bit user VA limit and concurrent fs clients otherwise exhaust them.
+    // On x86/aarch64 the slot space is huge; recycling there reuses a VA while
+    // other tasks' PCID-tagged TLB entries may still point at the old frame
+    // (unmap_frame only invlpg's the active address space), which showed up as
+    // rare cross-client data mismatches in fs_conc_regress on x86.
+    #[cfg(target_arch = "riscv64")]
     if dead_va_slot != 0 { free_va_slot(dead_va_slot); }
+    let _ = dead_va_slot;
     n
 }
 
