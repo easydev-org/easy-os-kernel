@@ -28,7 +28,9 @@ I = dict(NONE=0, GPU_DEVICE=1, FRAMEBUFFER_RW=2, DISPLAY_NOTIF_RECV=3, DISPLAY_N
          INPUT_NOTIF_SEND=10, INPUT_NOTIF_RECV=11, CLIENT_EP_SEND=12, CLIENT_EP_RECV=13,
          NET_DEVICE=14, TCP_REQ_SEND=15, TCP_REP_RECV=16, TCP_REQ_RECV=17, TCP_REP_SEND=18,
          FS_CTL_PAGE_RW=19, FS_OPEN_SEND=20, BLK_DATA_RW=21, GUEST_RAM_REGION=22, DISK_REGION=23,
-         ZONE_CFG_REGION=24, ZONE_ADMIN=25, SUBZONE_ADMIN=26)
+         ZONE_CFG_REGION=24, ZONE_ADMIN=25, SUBZONE_ADMIN=26,
+         NET_SESSION_OPEN_RECV=27, NET_SESSION_OPEN_SEND=28, NET_SESSION=29,
+         NET_POLICY_RECV=30, NET_POLICY_SEND=31)
 
 # tag -> stable WIRE NAME (manifest::IFACE_NAMES). puts the NAME on the wire, not
 # the integer, so a manifest is readable and a third party never needs our tags.
@@ -40,6 +42,8 @@ NAME = {
     14:"net-device", 15:"tcp-req-send", 16:"tcp-rep-recv", 17:"tcp-req-recv", 18:"tcp-rep-send",
     19:"fs-ctl-page-rw", 20:"fs-open-send", 21:"blk-data-rw", 22:"guest-ram-region", 23:"disk-region",
     24:"zone-cfg-region", 25:"zone-admin", 26:"subzone-admin",
+    27:"net-open-recv", 28:"net-open-send", 29:"net-session",
+    30:"net-policy-recv", 31:"net-policy-send",
 }
 NAME2TAG = {v: k for k, v in NAME.items()}
 
@@ -57,7 +61,8 @@ PRESET = {
     "netclient": [i(I["TCP_REQ_SEND"]), i(I["TCP_REP_RECV"])],
     "fetch": [i(I["TCP_REQ_SEND"]), i(I["TCP_REP_RECV"]), i(I["FS_CTL_PAGE_RW"]), i(I["FS_OPEN_SEND"])],
     "vmm": [i(I["GUEST_RAM_REGION"]), i(I["DISK_REGION"]), i(I["FS_CTL_PAGE_RW"]), i(I["FS_OPEN_SEND"])],
-    "net": [i(I["NET_DEVICE"]), ic(I["SCRATCH_PAGE_RW"], 4), i(I["TCP_REQ_RECV"]), i(I["TCP_REP_SEND"])],
+    "net": [i(I["NET_DEVICE"]), ic(I["SCRATCH_PAGE_RW"], 4), i(I["TCP_REQ_RECV"]), i(I["TCP_REP_SEND"]),
+            i(I["NET_SESSION_OPEN_RECV"]), i(I["NET_POLICY_RECV"])],
 }
 
 def align8(n): return (n + 7) & ~7
