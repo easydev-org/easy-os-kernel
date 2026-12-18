@@ -460,7 +460,9 @@ its previous contents.
     slot, rights — no amplification, needs GRANT), `CNODE_M_MINT` (11, src slot,
     dst slot, rights, badge), `CNODE_M_GET` (12, slot -> object id),
     `CNODE_M_DELETE` (13, slot), `CNODE_M_REVOKE` (14, slot — revokes that cap
-    and its whole derivation subtree across all task tables and CNodes). Caps in
+    and its whole derivation subtree across all task tables and CNodes),
+    `CNODE_M_MOVE` (15, src slot, dst slot), `CNODE_M_ROTATE` (16, slot a,
+    slot b), `CNODE_M_MUTATE` (17, slot, rights, badge or 0 to keep). Caps in
     a CNode are ordinary children in the global derivation tree.
   - **O(1) object/cap slot allocation (issue #25).** The object table keeps a
     `LIVE_OBJS` counter (growth check without scanning all entries) and a free

@@ -80,6 +80,9 @@ pub const CNODE_M_MINT: u32 = 11;    // (caller_src_slot, dst_slot, rights, badg
 pub const CNODE_M_GET: u32 = 12;     // (slot) -> object id or u64::MAX
 pub const CNODE_M_DELETE: u32 = 13;  // (slot) -> 0/u64::MAX
 pub const CNODE_M_REVOKE: u32 = 14;  // (slot) -> revoked count/u64::MAX
+pub const CNODE_M_MOVE: u32 = 15;    // (src_slot, dst_slot) -> 0/u64::MAX (in this CNode)
+pub const CNODE_M_ROTATE: u32 = 16;  // (slot_a, slot_b) -> 0/u64::MAX (in this CNode)
+pub const CNODE_M_MUTATE: u32 = 17;  // (slot, rights, badge) -> 0/u64::MAX (in this CNode)
 
 pub const TCB_M_CONFIGURE: u32 = 10;
 pub const TCB_M_BIND_RUN: u32 = 11;
@@ -342,6 +345,9 @@ pub const OP_CNODE_MINT: u64 = 171;
 pub const OP_CNODE_GET: u64 = 172;
 pub const OP_CNODE_DELETE: u64 = 173;
 pub const OP_CNODE_REVOKE: u64 = 174;
+pub const OP_CNODE_MOVE: u64 = 199;
+pub const OP_CNODE_ROTATE: u64 = 200;
+pub const OP_CNODE_MUTATE: u64 = 201;
 pub const OP_TCB_CREATE_THREAD: u64 = 175;
 pub const OP_TASK_SUSPEND: u64 = 176;
 pub const OP_TCB_CAP_SET_TLS: u64 = 177;
@@ -673,6 +679,9 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::CNode(_), CNODE_M_GET) => op(tid, OP_CNODE_GET, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::CNode(_), CNODE_M_DELETE) => op(tid, OP_CNODE_DELETE, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::CNode(_), CNODE_M_REVOKE) => op(tid, OP_CNODE_REVOKE, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::CNode(_), CNODE_M_MOVE) => op(tid, OP_CNODE_MOVE, slot as u64, a1, a2, 0, 0),
+        (crate::cap::ObjKind::CNode(_), CNODE_M_ROTATE) => op(tid, OP_CNODE_ROTATE, slot as u64, a1, a2, 0, 0),
+        (crate::cap::ObjKind::CNode(_), CNODE_M_MUTATE) => op(tid, OP_CNODE_MUTATE, slot as u64, a1, a2, a3, 0),
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_VMWRITE) => op(tid, OP_VCPU_VMWRITE, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_VMREAD) => op(tid, OP_VCPU_VMREAD, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_RUN) => op(tid, OP_VCPU_RUN, slot as u64, 0, 0, 0, 0),
@@ -2114,6 +2123,60 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                     let id = t.cap_id_of(a1 as usize);
                     if id == 0 { return u64::MAX; }
                     if t.revoke_local(id) > 0 { 0 } else { u64::MAX }
+                }
+                None => u64::MAX,
+            }
+        }
+        OP_CNODE_MOVE => {
+            // a0 = CNode cap slot, a1 = src slot in the CNode, a2 = dst slot.
+            let cnode_id = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) => match c.kind {
+                    crate::cap::ObjKind::CNode(x) => x,
+                    _ => return u64::MAX,
+                },
+                None => return u64::MAX,
+            };
+            let ok = match crate::object::cnode_table(cnode_id) {
+                Some(t) => t.move_cap(a1 as usize, a2 as usize),
+                None => return u64::MAX,
+            };
+            if ok { 0 } else { u64::MAX }
+        }
+        OP_CNODE_ROTATE => {
+            // a0 = CNode cap slot, a1 = slot A in the CNode, a2 = slot B.
+            let cnode_id = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) => match c.kind {
+                    crate::cap::ObjKind::CNode(x) => x,
+                    _ => return u64::MAX,
+                },
+                None => return u64::MAX,
+            };
+            let ok = match crate::object::cnode_table(cnode_id) {
+                Some(t) => t.rotate_caps(a1 as usize, a2 as usize),
+                None => return u64::MAX,
+            };
+            if ok { 0 } else { u64::MAX }
+        }
+        OP_CNODE_MUTATE => {
+            // a0 = CNode cap slot, a1 = slot in the CNode, a2 = new rights,
+            // a3 = new badge (0 keeps the current badge).
+            let cnode_id = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) => match c.kind {
+                    crate::cap::ObjKind::CNode(x) => x,
+                    _ => return u64::MAX,
+                },
+                None => return u64::MAX,
+            };
+            let rights = crate::cap::Rights(a2 as u8);
+            let badge = a3;
+            match crate::object::cnode_table(cnode_id) {
+                Some(t) => {
+                    let cur = match t.get(a1 as usize) {
+                        Some(c) => c,
+                        None => return u64::MAX,
+                    };
+                    let nb = if badge == 0 { cur.badge } else { badge };
+                    if t.mutate_cap(a1 as usize, rights, nb) { 0 } else { u64::MAX }
                 }
                 None => u64::MAX,
             }

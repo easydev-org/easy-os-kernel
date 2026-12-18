@@ -62,6 +62,9 @@ const CNODE_MINT: u32 = 11;
 const CNODE_GET: u32 = 12;
 const CNODE_DELETE: u32 = 13;
 const CNODE_REVOKE: u32 = 14;
+const CNODE_MOVE: u32 = 15;
+const CNODE_ROTATE: u32 = 16;
+const CNODE_MUTATE: u32 = 17;
 
 // Root methods
 const OBJ_CREATE: u32 = 40;
@@ -1491,6 +1494,22 @@ unsafe fn main() -> ! {
         // Delete slot 5 → GET returns u64::MAX (empty).
         check(invoke1(inv(cn, CNODE_DELETE), 5) == 0, "cnode_delete");
         check(invoke1(inv(cn, CNODE_GET), 5) == u64::MAX, "cnode_get_empty_after_delete");
+        // Slot 6 still holds the earlier minted cap; recreate slot 5 (copy) and
+        // exercise Move / Rotate / Mutate on the CNode object (seL4 CNode_Move
+        // / CNode_Rotate / CNode_Mutate).
+        // Copy with GRANT included so the copied cap may later change its
+        // badge via CNode_Mutate (badge change requires GRANT, seL4 rule).
+        check(invoke3(inv(cn, CNODE_COPY), ep_cn, 5, R_SEND | R_RECV | R_GRANT) == 0, "cnode_recreate_5");
+        check(invoke2(inv(cn, CNODE_MOVE), 5, 9) == 0, "cnode_move");
+        check(invoke1(inv(cn, CNODE_GET), 5) == u64::MAX, "cnode_move_src_empty");
+        check(invoke1(inv(cn, CNODE_GET), 9) == ep_cn_id, "cnode_move_dst_same_obj");
+        check(invoke2(inv(cn, CNODE_ROTATE), 6, 9) == 0, "cnode_rotate");
+        check(invoke1(inv(cn, CNODE_GET), 6) == ep_cn_id && invoke1(inv(cn, CNODE_GET), 9) == ep_cn_id, "cnode_rotate_both");
+        // After rotate(6,9), slot 6 holds the copied cap (R_SEND|R_RECV with
+        // GRANT): mutate reduces rights to SEND and changes its badge; then
+        // amplification must fail.
+        check(invoke3(inv(cn, CNODE_MUTATE), 6, R_SEND, 0x77) == 0, "cnode_mutate");
+        check(invoke3(inv(cn, CNODE_MUTATE), 6, R_READ | R_WRITE, 0) == u64::MAX, "cnode_mutate_no_amplify");
         // Revoke slot 6's subtree (removes the cap from the CNode).
         let rn = invoke1(inv(cn, CNODE_REVOKE), 6);
         check(rn != u64::MAX && rn >= 1, "cnode_revoke");
