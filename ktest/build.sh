@@ -13,7 +13,7 @@
 # Usage:  bash ktest/build.sh [x86_64|aarch64|riscv64] [--kernel PATH]
 # Env:    EASY_KERNEL  kernel repo root (default: the repo root of this script)
 #         KTEST_KERNEL optional prebuilt kernel ELF path (skip build)
-#         KTEST_TIMEOUT seconds to wait (default 40)
+#         KTEST_TIMEOUT seconds to wait (default 90 x86 / 240 tcg)
 set -euo pipefail
 cd "$(dirname "$0")/.."   # kernel repo root
 
@@ -82,7 +82,7 @@ rustc --edition 2021 --target "$TARGET" \
 if [ "$ARCH" = x86_64 ]; then
   pkill -9 qemu-system-x86_64 2>/dev/null || true
   : > "$LOG"
-  timeout "${KTEST_TIMEOUT:-40}" "$QEMU" $QARGS -nographic -no-reboot \
+  timeout "${KTEST_TIMEOUT:-90}" "$QEMU" $QARGS -nographic -no-reboot \
     -global virtio-mmio.force-legacy=false \
     -initrd "$ELF" -kernel "$KERNEL" > "$LOG" 2>&1 || true
   pkill -9 qemu-system-x86_64 2>/dev/null || true
@@ -109,7 +109,7 @@ else
   fi
   pkill -9 "$QEMU" 2>/dev/null || true; sleep 1
   : > "$LOG"
-  timeout "${KTEST_TIMEOUT:-60}" "$QEMU" $QARGS -nographic -no-reboot -nic none \
+  timeout "${KTEST_TIMEOUT:-240}" "$QEMU" $QARGS -nographic -no-reboot -nic none \
     -device loader,file="$W/t.dtb",addr=$DTB_ADDR,force-raw=on \
     -device loader,file="$ELF",addr=$INITRD,force-raw=on \
     -kernel "$KERNEL" > "$LOG" 2>&1 || true

@@ -910,6 +910,13 @@ fn free_kstack(phys: u64) {
     }
 }
 
+/// Wake a task blocked in send/recv (used by Endpoint_YieldTo).
+pub fn wake_task(tid: usize) {
+    if tid == 0 || tid >= MAX_TASKS { return; }
+    let _l = crate::sync::sched_lock();
+    wake(tid);
+}
+
 /// Public wrapper to release a PMM kernel stack (used by spawn_with_tcb when
 /// switching a task onto its TCB object's untyped-backed stack).
 pub fn free_kstack_pub(phys: u64) { free_kstack(phys); }

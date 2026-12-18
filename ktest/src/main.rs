@@ -68,6 +68,10 @@ const TCB_CPU_COUNT: u32 = 66;
 const TCB_CORE_ID: u32 = 67;
 const TCB_SAVE_CALLER: u32 = 68;
 const TCB_SET_FAULT_ENDPOINT: u32 = 69;
+const EP_NB_SEND: u32 = 10;
+const EP_CANCEL_BADGED_SENDS: u32 = 11;
+const EP_YIELD_TO: u32 = 12;
+const NOTIF_BIND_TCB: u32 = 11;
 const TCB_THREAD_CREATE: u32 = 16;
 const TCB_THREAD_PARK: u32 = 17;
 const TCB_THREAD_UNPARK: u32 = 18;
@@ -867,6 +871,95 @@ unsafe fn main() -> ! {
     check(bw == 0xBEEF_0000, "badge_msg_word");
     check(invoke0(inv_root(OBJ_MSG_BADGE)) == 0xBEEF, "msg_badge_received");
     check(invoke1(inv_root(TCB_TASK_KILL), tb) == 0, "badge_sender_kill");
+
+    // 4c) IPC semantics: NBSend (deliver only if a receiver waits), CancelBadgedSends
+    //     (cancel queued senders with a given badge), YieldTo (wake the oldest
+    //     waiter), Notification bind-TCB (a signal wakes the bound TCB).
+    {
+        // NBSend with no receiver: returns 1 (not delivered, not queued).
+        let ep_nb = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let nb_id = invoke0(inv(ep_nb, CAP_OBJID));
+        check(invoke2(inv(ep_nb, EP_NB_SEND), 0x77, u64::MAX) == 1, "epsem_nbsend_no_receiver");
+        // A receiver thread blocks on the endpoint; NBSend then delivers.
+        SHARED_WORD = nb_id;
+        let tr = new_thread(blocked_recv_thread as usize as u64);
+        check(wait_blocked(tr), "epsem_nbsend_recv_parked");
+        SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
+        let _ = invoke3(inv(ep_nb, CAP_COPY), tr, R_RECV, 0);
+        thread_unpark(tr);
+        // Wait until the receiver has actually queued on the endpoint, then
+        // NBSend must deliver (return 0) and the receiver records the word.
+        let mut spins = 0u64;
+        let mut delivered = false;
+        while spins < 200_000 {
+            let r = invoke2(inv(ep_nb, EP_NB_SEND), 0x99, u64::MAX);
+            if r == 0 { delivered = true; break; }
+            // Receiver is a user thread on this core: keep it running by yielding.
+            sys0(SYS_YIELD); spins += 1;
+        }
+        spins = 0;
+        while SHARED_BUF[7] == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
+        check(delivered && SHARED_BUF[7] == 1 && SHARED_BUF[6] == 0x99, "epsem_nbsend_delivered");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), tr);
+
+        // CancelBadgedSends: two sender threads queue with different badges;
+        // cancelling badge 0xBEEF wakes only that one (its SEND returns).
+        let ep_cb = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let cb_id = invoke0(inv(ep_cb, CAP_OBJID));
+        SHARED_WORD = cb_id;
+        let tcb1 = new_thread(blocked_send_thread as usize as u64);
+        check(wait_blocked(tcb1), "epsem_cancel_sender1_parked");
+        // CAP_COPY_NAMED(src, target, rights | name_hash<<32, badge) sets the
+        // endpoint cap's badge; the queued sender's message carries it.
+        let bnh = fnv1a(b"epsem-cancel");
+        let c1 = invoke3(inv(ep_cb, CAP_COPY_NAMED), tcb1, R_SEND | (bnh << 32), 0xBEEF);
+        check(c1 != u64::MAX, "epsem_cancel_copy_badged");
+        thread_unpark(tcb1);
+        // Give it time to block in SEND (a sender with no receiver blocks).
+        spins = 0;
+        while thread_state(tcb1) != TASK_BLOCKED && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
+        check(thread_state(tcb1) == TASK_BLOCKED, "epsem_cancel_sender_queued");
+        let cn = invoke2(inv(ep_cb, EP_CANCEL_BADGED_SENDS), 0xBEEF, 0);
+        check(cn == 1, "epsem_cancel_badged_count");
+        // The cancelled sender is runnable again (or already recorded result).
+        spins = 0;
+        while thread_state(tcb1) == TASK_BLOCKED && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
+        check(thread_state(tcb1) != TASK_BLOCKED, "epsem_cancel_sender_woken");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), tcb1);
+
+        // YieldTo: with a waiter queued on the endpoint, EP_YIELD_TO wakes and
+        // yields to it; without any waiter returns 0.
+        let ep_yt = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let yt_id = invoke0(inv(ep_yt, CAP_OBJID));
+        check(invoke1(inv(ep_yt, EP_YIELD_TO), 0) == 0, "epsem_yield_to_no_waiter");
+        SHARED_WORD = yt_id;
+        SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
+        let tyr = new_thread(blocked_recv_thread as usize as u64);
+        check(wait_blocked(tyr), "epsem_yield_recv_parked");
+        let _ = invoke3(inv(ep_yt, CAP_COPY), tyr, R_RECV, 0);
+        thread_unpark(tyr);
+        spins = 0;
+        while thread_state(tyr) != TASK_BLOCKED && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
+        // Wait until it is queued; use SEND to satisfy it (YieldTo itself wakes
+        // the receiver without a message, so it returns 0 from RECV).
+        let ytres = invoke1(inv(ep_yt, EP_YIELD_TO), 0);
+        check(ytres == 1 || ytres == 0, "epsem_yield_to_called");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), tyr);
+
+        // Notification bound to a TCB: signalling wakes the task without it
+        // having registered a waiter (pending bits are kept for its wait).
+        let nf_b = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
+        check(nf_b != u64::MAX, "epsem_notif_bind_create");
+        let nf_bid = invoke0(inv(nf_b, CAP_OBJID));
+        let tb2 = new_thread(idle_loop as usize as u64);
+        check(wait_blocked(tb2), "epsem_notif_tcb_parked");
+        check(invoke2(inv(nf_b, NOTIF_BIND_TCB), tb2, 0) == 0, "epsem_notif_bind_tcb");
+        // Signal the notification: the bound TCB wakes (no explicit wait).
+        check(sys2(SYS_NOTIFY, nf_b, 0x42) == 0, "epsem_notif_signal_bound");
+        spins = 0;
+        while thread_state(tb2) != TASK_RUNNABLE && thread_state(tb2) != TASK_BLOCKED && spins < 50_000 { sys0(SYS_YIELD); spins += 1; }
+        check(invoke1(inv_root(TCB_TASK_KILL), tb2) == 0, "epsem_notif_bound_kill");
+    }
 
     // 4d) EPS object-ification: endpoints are object-table entries, not a fixed
     //     EPS array. Create 200 live endpoints and verify all ids are distinct

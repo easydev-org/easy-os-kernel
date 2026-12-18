@@ -64,6 +64,10 @@ struct Entry {
     pending: u64,
     /// Notification: task blocked waiting on it (-1 none).
     waiter: i16,
+    /// Notification: TCB bound to it via Notification_Bind (seL4 bound-TCB
+    /// notification): signalling wakes this task even when it is not the
+    /// registered waiter (-1 none).
+    bound_tcb: i16,
     /// Notification: bound IRQ number (255 = none).
     irq: u8,
     /// True if this object's physical memory was carved from an Untyped (so it
@@ -111,6 +115,7 @@ const DEAD: Entry = Entry {
     mmio_len: 0,
     pending: 0,
     waiter: -1,
+    bound_tcb: -1,
     irq: 255,
     from_untyped: false,
     tcb_tid: -1,
@@ -328,7 +333,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                     if !(*objs())[i].live {
                         (*objs())[i] = Entry {
                             live: true, ty: ObjType::Frame, frame: f, mmio_base: 0, mmio_len: 0,
-                            pending: 0, waiter: -1, irq: 255, from_untyped: false,
+                            pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
                             tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
                             frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
@@ -347,7 +352,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                     if !(*objs())[i].live {
                         (*objs())[i] = Entry {
                             live: true, ty: ObjType::VSpace, frame: 0, mmio_base: root, mmio_len: 0,
-                            pending: 0, waiter: -1, irq: 255, from_untyped: false,
+                            pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
                             tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
                             frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
@@ -376,7 +381,7 @@ pub fn create_vcpu() -> Option<u64> {
             if !(*objs())[i].live {
                 (*objs())[i] = Entry {
                     live: true, ty: ObjType::Vcpu, frame: 0, mmio_base: h, mmio_len: 0,
-                    pending: 0, waiter: -1, irq: 255, from_untyped: false,
+                    pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
                     tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -427,9 +432,23 @@ pub fn notify_bits(id: u64, bits: u64) -> Option<usize> {
         // Wake the waiter; the wait will atomically take the whole pending word.
         let w = e.waiter as usize;
         e.waiter = -1;
-        Some(w)
-    } else {
-        None
+        return Some(w);
+    }
+    // Bound-TCB notification (seL4 Notification_Bind): a signal wakes the bound
+    // TCB directly even if it registered no waiter (the pending bits stay set
+    // for the task to consume on its next wait/notify_try).
+    if e.bound_tcb >= 0 {
+        let w = e.bound_tcb as usize;
+        return Some(w);
+    }
+    None
+}
+
+/// Bind (or unbind, tid < 0) a TCB to a Notification object.
+pub fn bind_notification_tcb(notif_id: u64, tid: i16) -> bool {
+    match entry(notif_id) {
+        Some(e) if e.ty == ObjType::Notification => { e.bound_tcb = tid; true }
+        _ => false,
     }
 }
 
@@ -545,7 +564,7 @@ pub fn create_untyped(pages: usize) -> Option<u64> {
                     mmio_base: 0,
                     mmio_len: (pages * pmm::FRAME_SIZE) as u64,
                     pending: 0,
-                    waiter: -1,
+                    waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: false,
                     tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
@@ -628,7 +647,7 @@ pub fn untyped_retype_frame_sized(untyped_id: u64, offset: u64, size: u64) -> Op
                     mmio_base: 0,
                     mmio_len: 0,
                     pending: 0,
-                    waiter: -1,
+                    waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: true,
                     tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: size, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
@@ -706,7 +725,7 @@ pub fn untyped_retype_region(untyped_id: u64, offset: u64, pages: usize) -> Opti
                     mmio_base: 0,
                     mmio_len: bytes,
                     pending: 0,
-                    waiter: -1,
+                    waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: true,
                     tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0 };
@@ -815,7 +834,7 @@ fn retype_metadata_obj(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64>
                     mmio_base: 0,
                     mmio_len: 0,
                     pending: 0,
-                    waiter: -1,
+                    waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: true,
                     tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
@@ -940,7 +959,7 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
                     mmio_base: root,      // the PML4 root physical address
                     mmio_len: 0,
                     pending: 0,
-                    waiter: -1,
+                    waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: true,
                     tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
@@ -1381,7 +1400,7 @@ pub fn untyped_split(parent_id: u64, offset: u64, pages: usize) -> Option<u64> {
                     mmio_base: parent_id, // back-pointer: capability-graph parent
                     mmio_len: bytes,
                     pending: 0,
-                    waiter: -1,
+                    waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: true,
                     tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
@@ -1453,7 +1472,7 @@ pub fn create_region(pages: usize) -> Option<u64> {
                     mmio_base: 0,
                     mmio_len: (pages * pmm::FRAME_SIZE) as u64,
                     pending: 0,
-                    waiter: -1,
+                    waiter: -1, bound_tcb: -1,
                     irq: 255,
                     // A pool-carved region doesn't free its pages on destroy (the
                     // root untyped owns them; root untyped is permanent).
@@ -1552,7 +1571,7 @@ pub fn create_region_scatter(pages: usize) -> Option<u64> {
                     mmio_base: 0,
                     mmio_len: (pages * pmm::FRAME_SIZE) as u64,
                     pending: 0,
-                    waiter: -1,
+                    waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: false,
                     tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0 };
@@ -1601,7 +1620,7 @@ pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
             if !(*objs())[i].live {
                 (*objs())[i] = Entry {
                     live: true, ty, frame, mmio_base, mmio_len,
-                    pending: 0, waiter: -1, irq: 255, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
+                    pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
                 if ty == ObjType::Endpoint {
                     if !ensure_epq(i) { (*objs())[i].live = false; return None; }
                     let q = alloc_ep_queue();

@@ -264,6 +264,77 @@ pub fn send_words(tid: usize, idx: u64, msg: Msg) {
     schedule();
 }
 
+/// Non-blocking send (seL4 NBSend): if a receiver is already waiting on the
+/// endpoint, deliver the message directly (and wake it) without blocking;
+/// otherwise return false and do NOT queue the message.
+pub fn nb_send(tid: usize, idx: u64, msg: Msg) -> bool {
+    if !check_ep_cap(tid, idx, Rights::SEND) { return false; }
+    let mut msg = msg;
+    msg.badge = ep_cap_badge(tid, idx);
+    let _l = crate::sync::sched_lock();
+    let e = ep(idx);
+    if let Some(rid) = e.receivers.pop() {
+        clear_queue_slot(rid, false);
+        deliver(tid, rid, &msg);
+        task_mut(rid).state = ST_RUNNABLE;
+        rq_enqueue_locked(rid);
+        return true;
+    }
+    false
+}
+
+/// Cancel every blocked sender on endpoint `idx` whose message badge == `badge`
+/// (seL4 Endpoint_CancelBadgedSends). Cancelled senders are woken (their SEND
+/// returns); other senders stay queued. Returns the number cancelled.
+pub fn cancel_badged_sends(tid: usize, idx: u64, badge: u64) -> u64 {
+    if !check_ep_cap(tid, idx, Rights::SEND) { return 0; }
+    let _l = crate::sync::sched_lock();
+    let e = ep(idx);
+    let mut n = 0u64;
+    // Drain the queue and re-push the survivors (preserves FIFO order).
+    let mut keep: [usize; 64] = [0; 64];
+    let mut kn = 0usize;
+    while let Some(sid) = e.senders.pop() {
+        if sid < MAX_TASKS && task(sid).msg.badge == badge && task(sid).blk_kind == 1 {
+            clear_queue_slot(sid, true);
+            if task(sid).state == ST_BLOCKED {
+                task_mut(sid).blk_kind = 0;
+                task_mut(sid).result = u64::MAX;
+                task_mut(sid).state = ST_RUNNABLE;
+                rq_enqueue_locked(sid);
+            }
+            n += 1;
+        } else if kn < 64 {
+            keep[kn] = sid; kn += 1;
+        }
+    }
+    for k in 0..kn { e.senders.push(keep[k]); }
+    n
+}
+
+/// seL4 YieldTo: yield the CPU to the oldest task blocked on endpoint `idx`
+/// (receiver or sender), if any. Returns true if a task was woken.
+pub fn yield_to(tid: usize, idx: u64) -> bool {
+    let _l = crate::sync::sched_lock();
+    let e = ep(idx);
+    let woken = if let Some(rid) = e.receivers.pop() {
+        clear_queue_slot(rid, false);
+        Some(rid)
+    } else if let Some(sid) = e.senders.pop() {
+        clear_queue_slot(sid, true);
+        Some(sid)
+    } else { None };
+    drop(_l);
+    let _ = tid;
+    if let Some(w) = woken {
+        crate::sched::wake_task(w);
+        crate::sched::yield_now();
+        true
+    } else {
+        false
+    }
+}
+
 /// recv(ep, nwords) -> first word. Blocks until a sender arrives; the full
 /// message (up to `nwords`) and any transferred caps land in this task's TCB.
 pub fn recv(tid: usize, idx: u64) -> u64 {

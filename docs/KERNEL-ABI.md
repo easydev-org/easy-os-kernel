@@ -386,6 +386,16 @@ its previous contents.
     holder) / `TCB_TASK_KILL`. `TCB_FAULT_INFO` is readable by the parent or the
     fault handler. The older supervisor + shared trap-frame delegation remains
     for linuxserver syscall delegation.
+  - **Endpoint invocations (seL4 Endpoint_*).** Endpoint capabilities expose
+    methods: `EP_M_NB_SEND` (10, `word, cap_slot?`) delivers only if a receiver
+    is already waiting (returns 0) and never queues the sender (returns 1);
+    `EP_M_CANCEL_BADGED_SENDS` (11, `badge`) wakes and cancels queued senders
+    whose message badge matches, leaving others queued (returns count);
+    `EP_M_YIELD_TO` (12) yields to the oldest task blocked on the endpoint
+    (returns 1 if one was woken, 0 if none).
+  - **Notification bind-TCB.** `NOTIF_M_BIND_TCB` (11, `tid`; `u64::MAX`
+    clears) binds a Notification to a TCB: signalling wakes the bound TCB even
+    when it has not registered a wait (pending bits stay for its next wait).
   - **Endpoint destruction aborts waiters.** Destroying an endpoint
     (`SYS_OBJ_DESTROY` / last-cap revocation) wakes every blocked sender and
     receiver with `u64::MAX` and revokes all caps to it.

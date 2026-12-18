@@ -137,6 +137,13 @@ pub const PAGE_M_PHYS: u32 = 11;
 pub const DEVICE_M_MAP: u32 = 10;
 pub const DEVICE_M_PLATFORM: u32 = 11;
 pub const NOTIF_M_BIND_IRQ: u32 = 10;
+/// Bind a Notification to a TCB (seL4 Notification_Bind): signalling wakes it.
+pub const NOTIF_M_BIND_TCB: u32 = 11;
+/// Endpoint capability methods (seL4 Endpoint_*): non-blocking send, cancel
+/// badged sends, yield-to.
+pub const EP_M_NB_SEND: u32 = 10;
+pub const EP_M_CANCEL_BADGED_SENDS: u32 = 11;
+pub const EP_M_YIELD_TO: u32 = 12;
 pub const VCPU_M_CREATE: u32 = 10;
 pub const VCPU_M_VMWRITE: u32 = 11;
 pub const VCPU_M_VMREAD: u32 = 12;
@@ -263,6 +270,10 @@ pub const OP_CORE_ID: u64 = 156;
 pub const OP_SAVE_CALLER: u64 = 157;
 pub const OP_REPLY_CAP: u64 = 158;
 pub const OP_SET_FAULT_ENDPOINT: u64 = 159;
+pub const OP_EP_NB_SEND: u64 = 160;
+pub const OP_EP_CANCEL_BADGED_SENDS: u64 = 161;
+pub const OP_EP_YIELD_TO: u64 = 162;
+pub const OP_NOTIF_BIND_TCB: u64 = 163;
 
 /// Per-CPU syscall counts (plain, lock-free).
 pub static mut SYSCALLS_PERCPU: [u64; crate::smp::MAX_CPUS] = [0; crate::smp::MAX_CPUS];
@@ -530,6 +541,10 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::SharedPage(_), PAGE_M_PHYS) => op(tid, OP_SHARED_PHYS, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Device(_), DEVICE_M_MAP) => op(tid, OP_DEVICE_MAP, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Notification(_), NOTIF_M_BIND_IRQ) => op(tid, OP_IRQ_BIND, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::Notification(_), NOTIF_M_BIND_TCB) => op(tid, OP_NOTIF_BIND_TCB, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::Endpoint(_), EP_M_NB_SEND) => op(tid, OP_EP_NB_SEND, slot as u64, a1, a2, a3, 0),
+        (crate::cap::ObjKind::Endpoint(_), EP_M_CANCEL_BADGED_SENDS) => op(tid, OP_EP_CANCEL_BADGED_SENDS, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::Endpoint(_), EP_M_YIELD_TO) => op(tid, OP_EP_YIELD_TO, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_VMWRITE) => op(tid, OP_VCPU_VMWRITE, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_VMREAD) => op(tid, OP_VCPU_VMREAD, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_RUN) => op(tid, OP_VCPU_RUN, slot as u64, 0, 0, 0, 0),
@@ -1187,6 +1202,67 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         }
                     }
                 }
+            }
+        }
+        OP_EP_NB_SEND => {
+            // a0 = Endpoint cap slot, a1 = word, a2 = optional cap slot (u64::MAX none).
+            let slot = a0 as usize;
+            let eid = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                Some(c) => match c.kind {
+                    crate::cap::ObjKind::Endpoint(x) => x,
+                    _ => return u64::MAX,
+                },
+                None => return u64::MAX,
+            };
+            let mut m = sched::Msg::one(a1);
+            if a2 != u64::MAX {
+                if let Some(c) = unsafe { sched::task_mut_ref(tid).caps.get(a2 as usize) } {
+                    m.xfer.push(c);
+                }
+            }
+            // Returns 0 on delivered, 1 if no receiver was waiting (not queued).
+            if sched::nb_send(tid, eid, m) { 0 } else { 1 }
+        }
+        OP_EP_CANCEL_BADGED_SENDS => {
+            // a0 = Endpoint cap slot, a1 = badge to cancel.
+            let slot = a0 as usize;
+            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                Some(c) => match c.kind {
+                    crate::cap::ObjKind::Endpoint(eid) => sched::cancel_badged_sends(tid, eid, a1),
+                    _ => u64::MAX,
+                },
+                None => u64::MAX,
+            }
+        }
+        OP_EP_YIELD_TO => {
+            // a0 = Endpoint cap slot: yield to the oldest task blocked on it.
+            let slot = a0 as usize;
+            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                Some(c) => match c.kind {
+                    crate::cap::ObjKind::Endpoint(eid) => {
+                        if sched::yield_to(tid, eid) { 1 } else { 0 }
+                    }
+                    _ => u64::MAX,
+                },
+                None => u64::MAX,
+            }
+        }
+        OP_NOTIF_BIND_TCB => {
+            // a0 = Notification cap slot, a1 = target tid (u64::MAX clears).
+            let slot = a0 as usize;
+            let nid = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                Some(c) => match c.kind {
+                    crate::cap::ObjKind::Notification(x) => x,
+                    _ => return u64::MAX,
+                },
+                None => return u64::MAX,
+            };
+            if a1 == u64::MAX {
+                if crate::object::bind_notification_tcb(nid, -1) { 0 } else { u64::MAX }
+            } else {
+                let target = a1 as usize;
+                if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) { return u64::MAX; }
+                if crate::object::bind_notification_tcb(nid, target as i16) { 0 } else { u64::MAX }
             }
         }
         OP_SET_FAULT_ENDPOINT => {
