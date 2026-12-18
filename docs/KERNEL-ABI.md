@@ -491,6 +491,16 @@ its previous contents.
     object bound to it is unbound (`SC_M_CONFIGURE`/`SC_M_BIND` work again), and
     any Notification bound to that TCB is unbound, so a recycled task slot never
     inherits a dead thread's object bindings.
+  - **IRQHandler capability (seL4 IRQControl / IRQHandler).** Root method
+    `IRQ_M_GET` (74, irq line) mints an `IrqHandler` object capability for one
+    IRQ line (or `OBJ_CREATE` type 10, default IRQ 0); `CAP_M_KIND` = 14.
+    Methods on the handler cap: `IRQ_H_BIND_NOTIFICATION` (10, caller's
+    Notification cap slot — binds that Notification to the handler's IRQ line,
+    replacing any prior notification on the line, and routes the x86 GSI) and
+    `IRQ_H_UNBIND` (11, Notification cap slot). Destroying the handler detaches
+    any Notification bound to its line. This is the capability-authority
+    alternative to `NOTIF_M_BIND_IRQ` (10 on a Notification cap, still supported
+    for existing servers).
   - **Timer IRQ delivery on all architectures.** A ring-3 timer server binds a
     Notification to IRQ 0 via `NOTIF_M_BIND_IRQ` (10); the timer ISR delivers
     each tick to that Notification on x86_64 (PIT IRQ0), aarch64 (GIC PPI 30)

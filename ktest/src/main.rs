@@ -57,6 +57,7 @@ const CAP_MOVE: u32 = 0x100b;
 const CAP_MUTATE: u32 = 0x100c;
 const CAP_ROTATE: u32 = 0x100d;
 const CAP_KIND: u32 = 0x1010;
+const CAP_KIND_IRQ: u32 = 0x1010;
 const CNODE_COPY: u32 = 10;
 const CNODE_MINT: u32 = 11;
 const CNODE_GET: u32 = 12;
@@ -84,10 +85,13 @@ const TCB_SET_TIMEOUT_ENDPOINT: u32 = 70;
 const TCB_SC_REMAINING: u32 = 71;
 const TCB_SET_MCP: u32 = 72;
 const TCB_GET_MCP: u32 = 73;
+const IRQ_GET: u32 = 74;
 const EP_NB_SEND: u32 = 10;
 const EP_CANCEL_BADGED_SENDS: u32 = 11;
 const EP_YIELD_TO: u32 = 12;
 const NOTIF_BIND_TCB: u32 = 11;
+const IRQ_BIND_NOTIFICATION: u32 = 10;
+const IRQ_UNBIND: u32 = 11;
 const TCB_THREAD_CREATE: u32 = 16;
 const TCB_THREAD_PARK: u32 = 17;
 const TCB_THREAD_UNPARK: u32 = 18;
@@ -183,6 +187,7 @@ const OT_FRAME: u64 = 6;
 const OT_VSPACE: u64 = 7;
 const OT_REPLY: u64 = 8;
 const OT_CNODE: u64 = 9;
+const OT_IRQHANDLER: u64 = 10;
 
 // Untyped retype types
 const RT_FRAME: u64 = 0;
@@ -2316,6 +2321,45 @@ unsafe fn main() -> ! {
         check(invoke2(inv(scf, SC_BIND), tf2, 0) == 0, "finalise_sc_bind_new_thread");
         check(invoke1(inv_root(TCB_TASK_START), tf2) == 1, "finalise_thread2_start");
         check(sys1(SYS_WAIT, tf2) == 9, "finalise_thread2_exit");
+    }
+
+    // 8cA) IRQHandler capability (seL4 IRQControl_Get / IRQHandler_SetNotification):
+    //      an IRQHandler object authorizes one IRQ line; binding a Notification
+    //      to it via the handler cap delivers that line (use IRQ 0 = timer, which
+    //      we can observe without a device); unbinding/clearing stops delivery.
+    {
+        let h = invoke1(inv_root(IRQ_GET), 0);
+        check(h != u64::MAX, "irqhandler_get");
+        check(invoke1(inv(h, CAP_KIND_IRQ), h) == 14, "irqhandler_cap_kind");
+        let nirq = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
+        check(nirq != u64::MAX, "irqhandler_notif_create");
+        check(invoke3(inv(h, IRQ_BIND_NOTIFICATION), nirq, 0, 0) == 0, "irqhandler_bind_notif");
+        let _ = sys1(SYS_NOTIFY_TRY, nirq);
+        sys1(SYS_SLEEP, 3);
+        let bits = sys1(SYS_NOTIFY_TRY, nirq);
+        check(bits != 0 && bits != u64::MAX, "irqhandler_timer_delivered");
+        // Unbind: the timer no longer signals this notification.
+        check(invoke3(inv(h, IRQ_UNBIND), nirq, 0, 0) == 0, "irqhandler_unbind");
+        let _ = sys1(SYS_NOTIFY_TRY, nirq);
+        sys1(SYS_SLEEP, 3);
+        check(sys1(SYS_NOTIFY_TRY, nirq) == 0, "irqhandler_after_unbind_silent");
+        // Deleting the handler detaches its notification (destroy path).
+        check(invoke3(inv(h, IRQ_BIND_NOTIFICATION), nirq, 0, 0) == 0, "irqhandler_rebind");
+        let hid = invoke0(inv(h, CAP_OBJID));
+        check(hid != u64::MAX, "irqhandler_objid");
+        check(invoke1(inv_root(OBJ_DESTROY), hid) != u64::MAX, "irqhandler_destroy");
+        let _ = sys1(SYS_NOTIFY_TRY, nirq);
+        sys1(SYS_SLEEP, 3);
+        check(sys1(SYS_NOTIFY_TRY, nirq) == 0, "irqhandler_after_destroy_silent");
+        // OBJ_CREATE type 10 also creates an IRQHandler object (irq 0 default).
+        let h2 = obj_create(OT_IRQHANDLER, R_READ | R_WRITE | R_GRANT);
+        check(h2 != u64::MAX && invoke1(inv(h2, CAP_KIND_IRQ), h2) == 14, "irqhandler_obj_create");
+        // A non-IrqHandler cap cannot invoke IRQHandler methods: on an Endpoint
+        // cap method 10 is EP_NB_SEND and fails with u64::MAX (it requires an
+        // Endpoint object, and a Notification cap method 10 is the legacy
+        // NOTIF_BIND_IRQ). Use the created IrqHandler cap with a bad arg instead.
+        let nbad = invoke3(inv(h2, IRQ_BIND_NOTIFICATION), 9000, 0, 0);
+        check(nbad == u64::MAX, "irqhandler_bad_notif_refused");
     }
 
     // 8d) SharedRegion: kernel-chosen create/map/phys/frame/pages + untyped carve.

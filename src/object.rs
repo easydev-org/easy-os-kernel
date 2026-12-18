@@ -50,6 +50,8 @@ pub enum ObjType {
     Reply,
     /// A CNode object (seL4 CNode): a capability table owned by an object.
     CNode,
+    /// An IRQ handler object (seL4 IRQHandler): authority over one IRQ line.
+    IrqHandler,
 }
 
 /// Maximum refill entries in a SchedContext object's refill list.
@@ -434,6 +436,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
             // call sequence are filled by TCB_SaveCaller.
             create_full(ObjType::Reply, 0, 0)
         }
+        ObjType::IrqHandler => create_full(ObjType::IrqHandler, 0, 0),
         ObjType::CNode => {
             // A CNode owns a heap-allocated capability table (seL4 CNode).
             if let Some(id) = create_full(ObjType::CNode, 0, 0) {
@@ -611,6 +614,65 @@ pub fn try_consume_nonzero(id: u64) -> Option<u64> {
         }
     }
     None
+}
+
+/// Create an IRQHandler object for IRQ line `irq` (seL4 IRQControl_Get).
+pub fn create_irq_handler(irq: u8) -> Option<u64> {
+    let id = create(ObjType::IrqHandler)?;
+    let i = idx(id)?;
+    unsafe {
+        (*objs())[i].irq = irq;
+        (*objs())[i].waiter = -1;
+        (*objs())[i].bound_tcb = -1;
+    }
+    Some(id)
+}
+
+/// The IRQ line an IRQHandler object controls (255 if not a live handler).
+pub fn irq_of_handler(id: u64) -> u8 {
+    match idx(id) {
+        Some(i) => unsafe {
+            if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler { (*objs())[i].irq } else { 255 }
+        },
+        None => 255,
+    }
+}
+
+/// Bind a Notification object to the IRQ line of an IRQHandler object (seL4
+/// IRQHandler_SetNotification — the handler capability authorizes the binding).
+/// Any previous notification on that IRQ is detached; returns true on success.
+pub fn bind_irq_via_handler(handler_id: u64, notif_id: u64) -> bool {
+    let irq = irq_of_handler(handler_id);
+    if irq == 255 { return false; }
+    match idx(notif_id) {
+        Some(ni) => unsafe {
+            if !(*objs())[ni].live || (*objs())[ni].ty != ObjType::Notification { return false; }
+            // Detach any other notification already bound to this IRQ.
+            for i in 0..objs().len() {
+                if i != ni && (*objs())[i].live && (*objs())[i].ty == ObjType::Notification
+                    && (*objs())[i].irq == irq
+                {
+                    (*objs())[i].irq = 255;
+                }
+            }
+            (*objs())[ni].irq = irq;
+            true
+        },
+        None => false,
+    }
+}
+
+/// Unbind a Notification from its IRQ (seL4 IRQHandler_UnbindNotification).
+pub fn unbind_notification_irq(notif_id: u64) -> bool {
+    match idx(notif_id) {
+        Some(ni) => unsafe {
+            if (*objs())[ni].live && (*objs())[ni].ty == ObjType::Notification {
+                (*objs())[ni].irq = 255;
+                true
+            } else { false }
+        },
+        None => false,
+    }
 }
 
 /// Register `tid` as the waiter (-1 to clear). Used when blocking on notify.
@@ -2237,6 +2299,20 @@ pub fn destroy(id: u64) -> usize {
             let bound = (*objs())[i].tcb_tid;
             if bound > 0 && (bound as usize) < crate::sched::MAX_TASKS {
                 let _ = crate::sched::kill_task(bound as usize);
+            }
+        }
+        // Deleting an IRQHandler detaches any Notification bound to its IRQ line
+        // (seL4: finalising the handler removes the IRQ binding).
+        if t == ObjType::IrqHandler {
+            let irq = (*objs())[i].irq;
+            unsafe {
+                for k in 0..objs().len() {
+                    if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Notification
+                        && (*objs())[k].irq == irq
+                    {
+                        (*objs())[k].irq = 255;
+                    }
+                }
             }
         }
         // Deleting a Notification aborts a thread blocked waiting on it (seL4:

@@ -63,6 +63,9 @@ pub enum ObjKind {
     Reply(u64),
     /// A CNode object (seL4 CNode): a capability table with its own slots.
     CNode(u64),
+    /// An IRQ handler capability (seL4 IRQHandler): authority over one IRQ
+    /// line; a Notification can be bound to it to receive that IRQ.
+    IrqHandler(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -107,6 +110,7 @@ impl ObjKind {
             ObjKind::Vcpu(x) => x == id,
             ObjKind::Reply(x) => x == id,
             ObjKind::CNode(x) => x == id,
+            ObjKind::IrqHandler(x) => x == id,
             ObjKind::Frame(x) => x == id,
             ObjKind::ClockPage | ObjKind::Empty => false,
         }

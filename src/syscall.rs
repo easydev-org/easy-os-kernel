@@ -122,6 +122,8 @@ pub const TCB_M_SET_PRIORITY: u32 = 61;
 /// seL4 TCB_SetMCPriority / TCB_GetMCPriority (root methods on a tid).
 pub const TCB_M_SET_MCP: u32 = 72;
 pub const TCB_M_GET_MCP: u32 = 73;
+/// seL4 IRQControl_Get: create an IRQHandler capability for IRQ line a2.
+pub const IRQ_M_GET: u32 = 74;
 pub const TCB_M_SET_SCHED_CONTEXT: u32 = 62;
 pub const TCB_M_TICKS_RUN: u32 = 63;
 pub const TCB_M_DISABLE_FPU: u32 = 64;
@@ -203,6 +205,9 @@ pub const DEVICE_M_PLATFORM: u32 = 11;
 pub const NOTIF_M_BIND_IRQ: u32 = 10;
 /// Bind a Notification to a TCB (seL4 Notification_Bind): signalling wakes it.
 pub const NOTIF_M_BIND_TCB: u32 = 11;
+/// IRQHandler capability methods (seL4 IRQHandler_*):
+pub const IRQ_H_BIND_NOTIFICATION: u32 = 10; // (caller's Notification cap slot)
+pub const IRQ_H_UNBIND: u32 = 11;            // (caller's Notification cap slot)
 /// Endpoint capability methods (seL4 Endpoint_*): non-blocking send, cancel
 /// badged sends, yield-to.
 pub const EP_M_NB_SEND: u32 = 10;
@@ -374,6 +379,9 @@ pub const OP_TCB_CAP_SAVE_CALLER: u64 = 197;
 pub const OP_TCB_CAP_RESUME: u64 = 198;
 pub const OP_SET_MCP: u64 = 202;
 pub const OP_GET_MCP: u64 = 203;
+pub const OP_IRQ_HANDLER_GET: u64 = 204;
+pub const OP_IRQ_BIND_NOTIF: u64 = 205;
+pub const OP_IRQ_UNBIND_NOTIF: u64 = 206;
 pub const OP_UNTYPED_REVOKE: u64 = 184;
 pub const OP_SC_ADD_REFILL: u64 = 185;
 pub const OP_TCB_SC_REMAINING: u64 = 186;
@@ -608,6 +616,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             TCB_M_SC_REMAINING => op(tid, OP_TCB_SC_REMAINING, a1, 0, 0, 0, 0),
             TCB_M_SET_MCP => op(tid, OP_SET_MCP, a1, a2, 0, 0, 0),
             TCB_M_GET_MCP => op(tid, OP_GET_MCP, a1, 0, 0, 0, 0),
+            IRQ_M_GET => op(tid, OP_IRQ_HANDLER_GET, a1, 0, 0, 0, 0),
             _ => unknown_method(method),
         };
     }
@@ -678,6 +687,8 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::Device(_), DEVICE_M_MAP) => op(tid, OP_DEVICE_MAP, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Notification(_), NOTIF_M_BIND_IRQ) => op(tid, OP_IRQ_BIND, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Notification(_), NOTIF_M_BIND_TCB) => op(tid, OP_NOTIF_BIND_TCB, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::IrqHandler(_), IRQ_H_BIND_NOTIFICATION) => op(tid, OP_IRQ_BIND_NOTIF, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::IrqHandler(_), IRQ_H_UNBIND) => op(tid, OP_IRQ_UNBIND_NOTIF, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Endpoint(_), EP_M_NB_SEND) => op(tid, OP_EP_NB_SEND, slot as u64, a1, a2, a3, 0),
         (crate::cap::ObjKind::Endpoint(_), EP_M_CANCEL_BADGED_SENDS) => op(tid, OP_EP_CANCEL_BADGED_SENDS, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Endpoint(_), EP_M_YIELD_TO) => op(tid, OP_EP_YIELD_TO, slot as u64, 0, 0, 0, 0),
@@ -780,6 +791,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 7 => crate::object::ObjType::VSpace,
                 8 => crate::object::ObjType::Reply,
                 9 => crate::object::ObjType::CNode,
+                10 => crate::object::ObjType::IrqHandler,
                 _ => crate::object::ObjType::SharedPage,
             };
             let rights = crate::cap::Rights(a1 as u8);
@@ -799,6 +811,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         crate::object::ObjType::Vcpu => crate::cap::ObjKind::Vcpu(id),
                         crate::object::ObjType::Reply => crate::cap::ObjKind::Reply(id),
                         crate::object::ObjType::CNode => crate::cap::ObjKind::CNode(id),
+                        crate::object::ObjType::IrqHandler => crate::cap::ObjKind::IrqHandler(id),
                     };
                     match unsafe { sched::task_mut_ref(tid).caps.mint(kind, rights, 0) } {
                         Some(slot) => {
@@ -1574,7 +1587,10 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                     | crate::cap::ObjKind::Tcb(x)
                     | crate::cap::ObjKind::SchedContext(x)
                     | crate::cap::ObjKind::VSpace(x)
-                    | crate::cap::ObjKind::Vcpu(x) => x,
+                    | crate::cap::ObjKind::Vcpu(x)
+                    | crate::cap::ObjKind::Reply(x)
+                    | crate::cap::ObjKind::CNode(x)
+                    | crate::cap::ObjKind::IrqHandler(x) => x,
                     _ => u64::MAX,
                 },
                 None => u64::MAX,
@@ -1978,6 +1994,68 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             if target == 0 || target >= sched::MAX_TASKS { return u64::MAX; }
             sched::mcp_of(target) as u64
         }
+        OP_IRQ_HANDLER_GET => {
+            // a1 = IRQ line number (0..255). Creates an IRQHandler object and
+            // installs a capability to it in the caller (seL4 IRQControl_Get).
+            let irq = a1 as u8;
+            match crate::object::create_irq_handler(irq) {
+                Some(id) => {
+                    match unsafe { sched::task_mut_ref(tid).caps.mint(
+                        crate::cap::ObjKind::IrqHandler(id),
+                        crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT,
+                        0,
+                    ) } {
+                        Some(slot) => slot as u64,
+                        None => { let _ = crate::object::destroy(id); u64::MAX }
+                    }
+                }
+                None => u64::MAX,
+            }
+        }
+        OP_IRQ_BIND_NOTIF => {
+            // a0 = IRQHandler cap slot, a1 = caller's Notification cap slot.
+            let hid = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::IrqHandler(x) => x,
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            let nid = match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                Some(c) => match c.kind {
+                    crate::cap::ObjKind::Notification(x) => x,
+                    _ => return u64::MAX,
+                },
+                None => return u64::MAX,
+            };
+            if !crate::object::bind_irq_via_handler(hid, nid) { return u64::MAX; }
+            // x86: route the device GSI to vector 0x40+gsi through the IOAPIC.
+            let irq = crate::object::irq_of_handler(hid);
+            if (irq as u32) < 0x20 {
+                crate::ioapic::route(irq as u32, 0x40u8.wrapping_add(irq));
+            }
+            0
+        }
+        OP_IRQ_UNBIND_NOTIF => {
+            // a0 = IRQHandler cap slot (unused beyond authority), a1 = Notification slot.
+            match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::IrqHandler(_) => {
+                        match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                            Some(nc) => match nc.kind {
+                                crate::cap::ObjKind::Notification(nid) => {
+                                    if crate::object::unbind_notification_irq(nid) { 0 } else { u64::MAX }
+                                }
+                                _ => u64::MAX,
+                            },
+                            None => u64::MAX,
+                        }
+                    }
+                    _ => u64::MAX,
+                },
+                _ => u64::MAX,
+            }
+        }
         OP_CAP_KIND => {
             // a0 = invoked cap slot (unused), a1 = slot to identify.
             use crate::cap::ObjKind;
@@ -1997,6 +2075,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                     ObjKind::SharedPage(_) | ObjKind::SharedRegion(_) => 11,
                     ObjKind::Vcpu(_) => 12,
                     ObjKind::ClockPage => 13,
+                    ObjKind::IrqHandler(_) => 14,
                 },
                 None => 0,
             }
@@ -2151,7 +2230,8 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         | crate::cap::ObjKind::VSpace(x)
                         | crate::cap::ObjKind::Vcpu(x)
                         | crate::cap::ObjKind::Reply(x)
-                        | crate::cap::ObjKind::CNode(x) => x,
+                        | crate::cap::ObjKind::CNode(x)
+                        | crate::cap::ObjKind::IrqHandler(x) => x,
                         crate::cap::ObjKind::ClockPage => u64::MAX,
                     },
                     None => u64::MAX,
