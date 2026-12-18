@@ -1427,6 +1427,33 @@ unsafe fn main() -> ! {
         check(invoke1(inv_root(TCB_TASK_START), t_x) == 1, "exec_task_start");
         check(sys1(SYS_WAIT, t_x) == 7, "exec_code_page_runs");
 
+        // 17b3) issue #22: repeated TCB_SET_SPACE(new VSpace) + OBJ_DESTROY(old
+        // VSpace) on a paused TCB (the execve VSpace-swap pattern). Builds and
+        // destroys 64 VSpaces with mapped frames, swapping the task each time;
+        // the task then runs in the final VSpace. Must not leak page-table
+        // frames or panic the kernel heap.
+        {
+            let (mut vs_cur, t) = make_vspace_task(mc::EXIT7);
+            let mut ok = vs_cur != u64::MAX && t != u64::MAX && t != 0;
+            for _ in 0..64u64 {
+                let vs_new = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
+                let cf_new = make_code_frame(mc::EXIT9);
+                let sf_new = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+                if vs_new == u64::MAX || cf_new == u64::MAX || sf_new == u64::MAX { ok = false; break; }
+                if invoke3(inv(vs_new, VSPACE_MAP), cf_new, arch::CODE_VA, R_READ | R_WRITE | R_EXEC) != 0 { ok = false; break; }
+                if invoke3(inv(vs_new, VSPACE_MAP), sf_new, arch::STACK_TOP - FRAME_SIZE_4K, R_READ | R_WRITE) != 0 { ok = false; break; }
+                if invoke2(inv_root(TCB_SET_SPACE), t, vs_new) != 0 { ok = false; break; }
+                let old = invoke0(inv(vs_cur, CAP_OBJID));
+                if old == u64::MAX { ok = false; break; }
+                let _ = invoke1(inv_root(OBJ_DESTROY), old);
+                vs_cur = vs_new;
+            }
+            check(ok, "vspace_swap_repeated_set_destroy");
+            check(invoke1(inv_root(TCB_TASK_START), t) == 1, "vspace_swap_final_start");
+            check(sys1(SYS_WAIT, t) == 9, "vspace_swap_final_runs");
+            let _ = invoke0(inv_root(OBJ_DESTROY));
+        }
+
         // 17c) TCB_MAP_INTO: map a SharedPage into a child's VSpace; child reads
         //      it and exits with the value.
         let (vs_r, t_r) = make_vspace_task(mc::READEXIT);

@@ -157,7 +157,7 @@ fn reserve_objs(n: usize) {
     }
     let eq = epq();
     if eq.len() < v.len() {
-        eq.resize(v.len(), crate::sched::Endpoint::new());
+        eq.resize(v.len(), core::ptr::null_mut());
     }
 }
 
@@ -170,35 +170,61 @@ fn reserve_objs(n: usize) {
 /// per 4 KiB page). No fixed upper bound: a 512 MiB untyped gets a 131072-bit map.
 static mut UNTYPED_BITS: Option<alloc::vec::Vec<alloc::vec::Vec<u64>>> = None;
 
-/// Per-object endpoint wait queues (parallel to `objs()`): only Endpoint
-/// objects use their slot. This replaces the former static `EPS[1024]` array
-/// and its small rendezvous-slot numbering: an Endpoint IS the object-table
-/// entry, so endpoints are bounded only by memory (seL4: endpoint objects
-/// retyped from untyped), not by a fixed MAX_EP. Allocated lazily, one entry
-/// per object-table slot (an `Endpoint` is two 64-entry WaitQs; only endpoints'
-/// entries are ever initialised/used).
-static mut EPQ: Option<alloc::vec::Vec<crate::sched::Endpoint>> = None;
+/// Per-object endpoint wait-queue POINTERS (parallel to `objs()`): only
+/// Endpoint objects own a queue. Each Endpoint's wait queue (two 64-entry
+/// WaitQs, ~1 KiB) is allocated individually on the kernel heap when the
+/// Endpoint object is created and freed when it is destroyed; the side table
+/// itself is just one pointer per object-table slot (8 bytes). This replaces
+/// the former static `EPS[1024]` array AND the earlier `Vec<Endpoint>` side
+/// table, whose resize needed a single multi-MB physically-contiguous heap
+/// allocation once the object table grew past 512 slots — under memory
+/// fragmentation that allocation failed and `Vec::resize` panicked with
+/// "allocation failed" (issue #22). Endpoints are still bounded only by
+/// memory (seL4: endpoint objects retyped from untyped), not by MAX_EP.
+static mut EPQ: Option<alloc::vec::Vec<*mut crate::sched::Endpoint>> = None;
 
-fn epq() -> &'static mut alloc::vec::Vec<crate::sched::Endpoint> {
+fn epq() -> &'static mut alloc::vec::Vec<*mut crate::sched::Endpoint> {
     unsafe {
         if EPQ.is_none() {
             let mut v = alloc::vec::Vec::with_capacity(MAX_OBJ);
-            for _ in 0..MAX_OBJ { v.push(crate::sched::Endpoint::new()); }
+            for _ in 0..MAX_OBJ { v.push(core::ptr::null_mut()); }
             EPQ = Some(v);
         }
         EPQ.as_mut().unwrap()
     }
 }
 
-/// Make sure the endpoint-queue side table covers object index `i`.
+/// Make sure the endpoint-pointer side table covers object index `i`.
 fn ensure_epq(i: usize) -> bool {
     let q = epq();
     if q.len() <= i {
         let mut newlen = q.len().max(MAX_OBJ);
         while newlen <= i { newlen *= 2; }
-        q.resize(newlen, crate::sched::Endpoint::new());
+        q.resize(newlen, core::ptr::null_mut());
     }
     true
+}
+
+/// Allocate a fresh Endpoint wait-queue object on the kernel heap. Returns
+/// null if the allocator has no memory (caller fails object creation cleanly
+/// instead of panicking).
+fn alloc_ep_queue() -> *mut crate::sched::Endpoint {
+    let layout = core::alloc::Layout::new::<crate::sched::Endpoint>();
+    unsafe {
+        let p = alloc::alloc::alloc(layout) as *mut crate::sched::Endpoint;
+        if p.is_null() { return core::ptr::null_mut(); }
+        core::ptr::write(p, crate::sched::Endpoint::new());
+        p
+    }
+}
+
+/// Free an Endpoint wait-queue object previously returned by alloc_ep_queue.
+fn free_ep_queue(p: *mut crate::sched::Endpoint) {
+    if p.is_null() { return; }
+    unsafe {
+        core::ptr::drop_in_place(p);
+        alloc::alloc::dealloc(p as *mut u8, core::alloc::Layout::new::<crate::sched::Endpoint>());
+    }
 }
 
 /// Per-object scatter frame lists. A SharedRegion may be backed by NON-contiguous
@@ -1414,7 +1440,9 @@ pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
                 };
                 if ty == ObjType::Endpoint {
                     if !ensure_epq(i) { (*objs())[i].live = false; return None; }
-                    (*epq())[i] = crate::sched::Endpoint::new();
+                    let q = alloc_ep_queue();
+                    if q.is_null() { (*epq())[i] = core::ptr::null_mut(); (*objs())[i].live = false; return None; }
+                    (*epq())[i] = q;
                 }
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -1424,7 +1452,7 @@ pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
 }
 
 /// The object-table index of an Endpoint object id (None if not a live endpoint).
-/// The endpoint's wait queues live at `epq()[idx]`.
+/// The endpoint's wait queue is the heap object pointed to by `epq()[idx]`.
 pub fn endpoint_index(id: u64) -> Option<usize> {
     match idx(id) {
         Some(i) => unsafe {
@@ -1442,7 +1470,10 @@ pub fn endpoint_index(id: u64) -> Option<usize> {
 pub fn endpoint_queue(id: u64) -> Option<&'static mut crate::sched::Endpoint> {
     let i = endpoint_index(id)?;
     if !ensure_epq(i) { return None; }
-    unsafe { Some(&mut (*epq())[i]) }
+    unsafe {
+        let p = (*epq())[i];
+        if p.is_null() { None } else { Some(&mut *p) }
+    }
 }
 
 /// The wait-queue object for an object-table index (used by the scheduler's
@@ -1455,7 +1486,10 @@ pub fn endpoint_queue_by_index(i: usize) -> Option<&'static mut crate::sched::En
         if (*objs())[i].ty != ObjType::Endpoint { return None; }
     }
     if !ensure_epq(i) { return None; }
-    unsafe { Some(&mut (*epq())[i]) }
+    unsafe {
+        let p = (*epq())[i];
+        if p.is_null() { None } else { Some(&mut *p) }
+    }
 }
 
 /// Device MMIO base+len for a Device object.
@@ -1548,7 +1582,13 @@ pub fn destroy(id: u64) -> usize {
         if (*objs())[i].ty == ObjType::Endpoint {
             if let Some(q) = endpoint_queue_by_index(i) {
                 crate::sched::abort_endpoint_waiters(q);
-                *q = crate::sched::Endpoint::new();
+            }
+            // Release the per-endpoint wait-queue heap object and clear the
+            // side-table pointer so the slot can be reused cleanly.
+            if i < epq().len() {
+                let p = (*epq())[i];
+                (*epq())[i] = core::ptr::null_mut();
+                free_ep_queue(p);
             }
         }
         (*objs())[i].frame = 0;

@@ -169,15 +169,21 @@ unsafe impl GlobalAlloc for KernelHeap {
 }
 
 unsafe fn grow(want: usize) -> bool {
-    let want = core::cmp::max(want, CHUNK);
-    let frames = (want + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE;
-    match pmm::alloc_contiguous(frames) {
-        Some(b) => {
+    // Try the regular 64 KiB chunk first, but under PMM fragmentation fall back
+    // to progressively smaller physically-contiguous runs (down to the single
+    // run the pending allocation actually needs). A failed grow used to poison
+    // every subsequent allocation inside a `Vec::resize` -> `allocation failed`
+    // panic (issue #22) even though plenty of free frames remained.
+    let min_frames = ((want + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE).max(1);
+    let mut frames = ((core::cmp::max(want, CHUNK) + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE).max(min_frames);
+    loop {
+        if let Some(b) = pmm::alloc_contiguous(frames) {
             STATE.cur = b as usize;
             STATE.end = b as usize + frames * pmm::FRAME_SIZE;
-            true
+            return true;
         }
-        None => false,
+        if frames <= min_frames { return false; }
+        frames = core::cmp::max(min_frames, frames / 2);
     }
 }
 

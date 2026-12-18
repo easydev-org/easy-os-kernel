@@ -415,10 +415,18 @@ pub fn reply_recv(tid: usize, recv_ep: u64, word: u64, nwords: usize) -> u64 {
             let ct = task_mut(caller);
             if ct.call_server == tid as i16 { ct.call_server = -1; }
             if ct.state == ST_BLOCKED && ct.blk_kind == BLK_REPLY {
-                // Hand off to the caller so its Call returns immediately.
                 ct.blk_kind = 0;
                 ct.state = ST_RUNNABLE;
-                handoff = Some(caller);
+                // Direct hand-off is only safe when the caller is pinned to THIS
+                // core (then it has already switched out to us, its kctx is
+                // saved). A caller pinned to another core may still be running
+                // there or racing into switch_to: enqueue it instead and let its
+                // own core pick it up, never switch to an unsaved context.
+                if ct.pref_cpu as usize == crate::smp::this_cpu() {
+                    handoff = Some(caller);
+                } else {
+                    rq_enqueue_locked(caller);
+                }
             }
         }
         // 2) Prepare to receive the next request. ALWAYS park ourselves as a
@@ -514,7 +522,15 @@ pub fn call_expect_timeout(
     let mut fastpath_to: Option<usize> = None;
     {
         let _l = crate::sync::sched_lock();
+        // Mark ourselves blocked-for-reply BEFORE publishing the request to the
+        // server (deliver/queue): an SMP peer on another core may receive and
+        // SYS_REPLY immediately, and reply() only wakes a caller that is already
+        // ST_BLOCKED+BLK_REPLY. Publishing first left a window where the reply
+        // was delivered into a RUNNABLE caller that then blocked forever.
         task_mut(tid).msg_nwords = reply_words;
+        task_mut(tid).state = ST_BLOCKED;
+        task_mut(tid).blk_kind = BLK_REPLY;
+        task_mut(tid).blk_ep = reply_ep;
         let e = ep(send_ep);
         if let Some(rid) = e.receivers.pop() {
             clear_queue_slot(rid, false);
@@ -531,9 +547,6 @@ pub fn call_expect_timeout(
             e.senders.push(tid);
             task_mut(tid).queued_send_ep = ep_obj_index(send_ep).map(|i| i as i32).unwrap_or(NO_EP);
         }
-        task_mut(tid).state = ST_BLOCKED;
-        task_mut(tid).blk_kind = BLK_REPLY;
-        task_mut(tid).blk_ep = reply_ep;
     }
     if let Some(rid) = fastpath_to {
         switch_to(rid, false); // don't re-enqueue self; we're blocked for reply

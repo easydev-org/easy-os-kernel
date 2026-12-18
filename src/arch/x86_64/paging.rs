@@ -781,10 +781,12 @@ pub fn free_user_space(pml4: u64) {
             if e4 & PTE_PRESENT == 0 {
                 continue;
             }
-            if i4 == 0 {
-                // Kernel identity map lives here; never free it.
-                continue;
-            }
+            // PML4[0] holds the kernel identity map (huge leaves) plus any
+            // supervisor-only MMIO mappings (LAPIC/IOAPIC). Its leaf frames are
+            // not PMM-owned, but the PDPT/PD page-table frames WERE allocated by
+            // new_kernel_space() and must be freed with the VSpace (issue #22:
+            // skipping i4==0 leaked them on every VSpace destroy).
+            let kernel_slot = i4 == 0;
             let pdpt = (e4 & !0xfff) as *mut u64;
             for i3 in 0..512usize {
                 let e3 = *pdpt.add(i3);
@@ -819,7 +821,8 @@ pub fn free_user_space(pml4: u64) {
                         let is_mmio = frame >= crate::platform::MMIO_BASE
                             && frame < crate::platform::MMIO_BASE
                                 + crate::platform::MMIO_SLOTS * crate::platform::MMIO_STRIDE;
-                        if frame != skip_frame
+                        if !kernel_slot
+                            && frame != skip_frame
                             && !is_mmio
                             && !crate::object::is_live_object_frame(frame)
                             && !crate::object::is_region_frame(frame)

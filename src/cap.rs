@@ -104,13 +104,19 @@ pub struct CapTable {
     /// Overflow slots (heap-owned) for indices >= MAX_SLOTS. Grown by mint().
     ovf: *mut Cap,
     ovf_len: usize,
-    /// Per-task endpoint index: one entry per distinct Endpoint object the task
-    /// holds a cap to (endpoint id -> OR of rights, first badge). Dynamically
-    /// sized (a task typically holds a handful of endpoint caps). Endpoints
-    /// themselves are object-table entries (see object::endpoint_queue); this
-    /// index is only the per-task lookup for the IPC authorization path.
-    pub ep_idx: Option<alloc::vec::Vec<EpIdx>>,
+    /// Per-task endpoint index: up to EP_IDX_MAX distinct Endpoint objects the
+    /// task holds caps to (endpoint id -> OR of rights, first badge). Inline and
+    /// fixed-size: no heap allocation and no Vec drop, so a concurrent
+    /// `revoke_object`/`reindex` from another core (object destroy) cannot free
+    /// memory another core is reading (the earlier Vec<EpIdx> could UAF there).
+    /// Lookups that miss the index fall back to scanning the cap slots, so a
+    /// capacity overflow or a stale/being-rebuilt index is still correct.
+    pub ep_idx: [EpIdx; EP_IDX_MAX],
+    pub ep_n: u8,
 }
+
+/// Maximum number of distinct Endpoint objects in the inline per-task index.
+pub const EP_IDX_MAX: usize = 16;
 
 /// One endpoint's aggregated rights/badge in a task's capability table.
 #[derive(Clone, Copy)]
@@ -119,6 +125,7 @@ pub struct EpIdx {
     pub rights: u8,  // OR of rights of all caps to this endpoint
     pub badge: u64,  // delivery badge (first cap wins)
 }
+const EMPTY_EPIDX: EpIdx = EpIdx { id: 0, rights: 0, badge: 0 };
 
 impl CapTable {
     pub const fn new() -> Self {
@@ -126,7 +133,8 @@ impl CapTable {
             slots: core::ptr::null_mut(),
             ovf: core::ptr::null_mut(),
             ovf_len: 0,
-            ep_idx: None,
+            ep_idx: [EMPTY_EPIDX; EP_IDX_MAX],
+            ep_n: 0,
         }
     }
 
@@ -217,9 +225,10 @@ impl CapTable {
         true
     }
 
-    /// Rebuild the per-task endpoint index from all slots.
+    /// Rebuild the per-task endpoint index from all slots (inline array; no
+    /// allocation).
     fn reindex(&mut self) {
-        self.ep_idx = None;
+        self.ep_n = 0;
         let cap = self.capacity();
         for s in 0..cap {
             let c = self.slot_ref(s).copied();
@@ -232,25 +241,34 @@ impl CapTable {
     }
 
     fn ep_index_add(&mut self, id: u64, rights: u8, badge: u64) {
-        if self.ep_idx.is_none() {
-            self.ep_idx = Some(alloc::vec::Vec::new());
-        }
-        let v = self.ep_idx.as_mut().unwrap();
-        for e in v.iter_mut() {
-            if e.id == id {
-                e.rights |= rights;
+        let n = self.ep_n as usize;
+        for k in 0..n {
+            if self.ep_idx[k].id == id {
+                self.ep_idx[k].rights |= rights;
                 return;
             }
         }
-        v.push(EpIdx { id, rights, badge });
+        if n < EP_IDX_MAX {
+            self.ep_idx[n] = EpIdx { id, rights, badge };
+            self.ep_n = (n + 1) as u8;
+        }
+        // Index full: lookups fall back to scanning the cap slots.
     }
 
     /// Delivery badge for endpoint object `id` (0 if this task holds no cap to it).
     #[inline]
     pub fn ep_badge_of(&self, id: u64) -> u64 {
-        if let Some(v) = &self.ep_idx {
-            for e in v.iter() {
-                if e.id == id { return e.badge; }
+        let n = (self.ep_n as usize).min(EP_IDX_MAX);
+        for k in 0..n {
+            if self.ep_idx[k].id == id { return self.ep_idx[k].badge; }
+        }
+        // Miss: scan the cap slots (covers index overflow / concurrent reindex).
+        let cap = self.capacity();
+        for s in 0..cap {
+            if let Some(c) = self.slot_ref(s) {
+                if let ObjKind::Endpoint(x) = c.kind {
+                    if x == id { return c.badge; }
+                }
             }
         }
         0
@@ -259,12 +277,21 @@ impl CapTable {
     /// Does this table hold an Endpoint cap on object `id` with rights `need`?
     #[inline]
     pub fn ep_rights_has(&self, id: u64, need: Rights) -> bool {
-        if let Some(v) = &self.ep_idx {
-            for e in v.iter() {
-                if e.id == id { return (e.rights & need.0) == need.0; }
+        let n = (self.ep_n as usize).min(EP_IDX_MAX);
+        for k in 0..n {
+            if self.ep_idx[k].id == id { return (self.ep_idx[k].rights & need.0) == need.0; }
+        }
+        // Miss: scan the cap slots and OR the rights of all Endpoint(id) caps.
+        let cap = self.capacity();
+        let mut have = 0u8;
+        for s in 0..cap {
+            if let Some(c) = self.slot_ref(s) {
+                if let ObjKind::Endpoint(x) = c.kind {
+                    if x == id { have |= c.rights.0; }
+                }
             }
         }
-        false
+        (have & need.0) == need.0
     }
 
     /// Insert a freshly minted capability; returns its slot index or None if full.
