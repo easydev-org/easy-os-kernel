@@ -186,6 +186,11 @@ pub struct Task {
     pub unpark_pending: bool,
     pub pref_cpu: u8,  // core this task is pinned to (SMP)
     pub prio: u8,      // scheduling priority (0 = highest); same-prio is round-robin
+    /// seL4 MCP (maximum controlled priority): the highest priority (smallest
+    /// number) this task may assign to other tasks via the TCB priority setters.
+    /// Default 0 (highest / unrestricted, like the root task); a task can lower
+    /// its own MCP with TCB_SetMCPriority to restrict its delegates.
+    pub mcp: u8,
     // ---- MCS-style scheduling context (bind 1:1 to the TCB) ----
     /// Budget in timer ticks this task may run per `sc_period` (0 = unbounded,
     /// i.e. a classic scheduling-context-free task; default).
@@ -296,6 +301,7 @@ impl Task {
             unpark_pending: false,
             pref_cpu: 0,
             prio: 128,
+            mcp: 0,
             sc_budget: 0,
             sc_period: 0,
             sc_remaining: 0,

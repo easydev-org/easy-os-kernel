@@ -82,6 +82,8 @@ const TCB_SAVE_CALLER: u32 = 68;
 const TCB_SET_FAULT_ENDPOINT: u32 = 69;
 const TCB_SET_TIMEOUT_ENDPOINT: u32 = 70;
 const TCB_SC_REMAINING: u32 = 71;
+const TCB_SET_MCP: u32 = 72;
+const TCB_GET_MCP: u32 = 73;
 const EP_NB_SEND: u32 = 10;
 const EP_CANCEL_BADGED_SENDS: u32 = 11;
 const EP_YIELD_TO: u32 = 12;
@@ -2187,6 +2189,29 @@ unsafe fn main() -> ! {
         check(invoke0(inv(tcb4, TCB_CAP_SAVE_CALLER)) == u64::MAX, "tcbcap2_savecaller_none");
         check(invoke1(inv(tcb4, TCB_CAP_SET_HANDLER), u64::MAX) == 0, "tcbcap2_clear_handler");
         let _ = invoke0(inv(tcb4, TCB_CAP_KILL));
+    }
+
+    // 8c8) seL4 MCP (maximum controlled priority): a task may only assign
+    //      priorities (and MCPs) not higher (numerically smaller) than its own
+    //      effective ceiling. Lowering its MCP then restricts further changes.
+    {
+        let tm = new_thread(idle_loop as usize as u64);
+        check(tm != 0 && tm != u64::MAX && wait_blocked(tm), "mcp_thread");
+        let me = sys0(SYS_SELF);
+        // Root-style default MCP is 0 (unrestricted): setting priority 50 works.
+        check(invoke2(inv_root(TCB_SET_PRIORITY), tm, 50) == 0, "mcp_set_priority_50");
+        check(invoke2(inv_root(TCB_SET_MCP), tm, 100) == 0, "mcp_set_mcp_100");
+        check(invoke1(inv_root(TCB_GET_MCP), tm) == 100, "mcp_get_mcp_100");
+        // Now lower THIS task's MCP to 64: priority 80 (>= 64) is allowed,
+        // priority 10 (< 64) must be refused.
+        check(invoke2(inv_root(TCB_SET_MCP), me, 64) == 0, "mcp_lower_self");
+        check(invoke2(inv_root(TCB_SET_PRIORITY), tm, 80) == 0, "mcp_set_priority_above_ceiling_ok");
+        check(invoke2(inv_root(TCB_SET_PRIORITY), tm, 10) == u64::MAX, "mcp_set_priority_below_ceiling_refused");
+        // Raising its own MCP above the ceiling is refused too.
+        check(invoke2(inv_root(TCB_SET_MCP), me, 10) == u64::MAX, "mcp_raise_self_refused");
+        // Restore (root task: mcp 0).
+        let _ = invoke1(inv_root(TCB_TASK_KILL), tm);
+        let _ = invoke2(inv_root(TCB_SET_MCP), me, 0);
     }
 
     // 8d) SharedRegion: kernel-chosen create/map/phys/frame/pages + untyped carve.

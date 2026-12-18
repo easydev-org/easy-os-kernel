@@ -486,6 +486,12 @@ its previous contents.
     and clears their pages in the untyped bitmap, so the memory can be retyped
     again. Retyping a TCB consumes its object page plus its kernel-stack pages;
     revoking (or destroying) it releases both.
+  - **MCP — maximum controlled priority (seL4 TCB_SetMCPriority/GetMCPriority).**
+    Each TCB has an MCP (default 0 = unrestricted, like the root task).
+    `TCB_SET_PRIORITY` (61) and the Tcb-cap `TCB_M_CAP_SET_PRIORITY` (15) refuse
+    a priority numerically smaller (higher) than the caller's effective ceiling
+    `min(own prio, MCP)`; `TCB_M_SET_MCP` (72) / `TCB_M_GET_MCP` (73) read and
+    change a task's MCP within the same ceiling.
   - **One bound notification per TCB (seL4 TCB_BindNotification).** Binding a
     Notification to a TCB unbinds any other Notification previously bound to
     that same TCB; each Notification is bound to at most one TCB.

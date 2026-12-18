@@ -1369,6 +1369,25 @@ pub fn priority_of(tid: usize) -> u8 {
     task(tid).prio
 }
 
+/// seL4 MCP of a task (maximum controlled priority: the highest priority,
+/// smallest number, it may assign to others).
+pub fn mcp_of(tid: usize) -> u8 {
+    if tid == 0 || tid >= MAX_TASKS { return 255; }
+    task(tid).mcp
+}
+
+/// Set a task's MCP (seL4 TCB_SetMCPriority). Clamped so it cannot exceed its
+/// own priority (a task may not control priorities higher than its own) unless
+/// it is the root/init-style caller with an explicit cap; here: new_mcp may be
+/// anything <= 255, callers check rights.
+pub fn set_mcp(tid: usize, mcp: u8) -> bool {
+    if tid == 0 || tid >= MAX_TASKS { return false; }
+    let _l = crate::sync::SCHED.lock();
+    if task(tid).state == ST_UNUSED { return false; }
+    task_mut(tid).mcp = mcp;
+    true
+}
+
 /// Bind an MCS-style scheduling context to a task: it may run at most `budget`
 /// timer ticks per `period` ticks; the budget is replenished each period. A
 /// budget of 0 means unbounded (classic task). This is a simplified seL4 MCS

@@ -119,6 +119,9 @@ pub const TCB_M_CAP_RESUME: u32 = 31;         // () resume a parked delegated ta
 // SET_PRIORITY was dispatched as UNTYPED_CREATE, DEVICE_PLATFORM as TCB_
 // SET_SCHED_CONTEXT, etc. Moved to the free 61..63 block.
 pub const TCB_M_SET_PRIORITY: u32 = 61;
+/// seL4 TCB_SetMCPriority / TCB_GetMCPriority (root methods on a tid).
+pub const TCB_M_SET_MCP: u32 = 72;
+pub const TCB_M_GET_MCP: u32 = 73;
 pub const TCB_M_SET_SCHED_CONTEXT: u32 = 62;
 pub const TCB_M_TICKS_RUN: u32 = 63;
 pub const TCB_M_DISABLE_FPU: u32 = 64;
@@ -369,6 +372,8 @@ pub const OP_TCB_CAP_READ_REGS: u64 = 195;
 pub const OP_TCB_CAP_WRITE_REGS: u64 = 196;
 pub const OP_TCB_CAP_SAVE_CALLER: u64 = 197;
 pub const OP_TCB_CAP_RESUME: u64 = 198;
+pub const OP_SET_MCP: u64 = 202;
+pub const OP_GET_MCP: u64 = 203;
 pub const OP_UNTYPED_REVOKE: u64 = 184;
 pub const OP_SC_ADD_REFILL: u64 = 185;
 pub const OP_TCB_SC_REMAINING: u64 = 186;
@@ -601,6 +606,8 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             TCB_M_SET_FAULT_ENDPOINT => op(tid, OP_SET_FAULT_ENDPOINT, a1, a2, 0, 0, 0),
             TCB_M_SET_TIMEOUT_ENDPOINT => op(tid, OP_SET_TIMEOUT_ENDPOINT, a1, a2, 0, 0, 0),
             TCB_M_SC_REMAINING => op(tid, OP_TCB_SC_REMAINING, a1, 0, 0, 0, 0),
+            TCB_M_SET_MCP => op(tid, OP_SET_MCP, a1, a2, 0, 0, 0),
+            TCB_M_GET_MCP => op(tid, OP_GET_MCP, a1, 0, 0, 0, 0),
             _ => unknown_method(method),
         };
     }
@@ -1592,9 +1599,21 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_SET_PRIORITY => {
             // rdi = target tid, rsi = priority (0 = highest). Affects scheduling
             // order on the target's run-queue; same-prio tasks stay round-robin.
+            // seL4 MCP: the caller may not assign a priority higher (smaller)
+            // than its own maximum controlled priority (caller's mcp, or its
+            // own priority if mcp is looser — mcp >= own prio is clamped).
             let target = a0 as usize;
             let p = a1 as u8;
-            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) {
+            let limit = {
+                let c = sched::task_ref(tid);
+                let own = c.prio;
+                let mcp = c.mcp;
+                // effective ceiling = the higher-priority of own prio and mcp
+                // (numerically smaller).
+                if mcp < own { mcp } else { own }
+            };
+            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target)
+                || p < limit {
                 u64::MAX
             } else {
                 sched::set_priority(target, p);
@@ -1808,7 +1827,15 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_TCB_CAP_SET_PRIORITY => {
             let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
-            sched::set_priority(target, a1 as u8);
+            let p = a1 as u8;
+            let limit = {
+                let c = sched::task_ref(tid);
+                let own = c.prio;
+                let mcp = c.mcp;
+                if mcp < own { mcp } else { own }
+            };
+            if p < limit { return u64::MAX; }
+            sched::set_priority(target, p);
             0
         }
         OP_TCB_CAP_KILL => {
@@ -1927,6 +1954,29 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_TCB_CAP_RESUME => {
             let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
             if sched::resume_task(target) { 1 } else { 0 }
+        }
+        OP_SET_MCP => {
+            // a0 = target tid, a1 = new MCP. seL4 TCB_SetMCPriority: the new MCP
+            // may not be higher (smaller) than the caller effective ceiling.
+            let target = a0 as usize;
+            let mcp = a1 as u8;
+            let limit = {
+                let c = sched::task_ref(tid);
+                let own = c.prio;
+                let cur = c.mcp;
+                if cur < own { cur } else { own }
+            };
+            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target)
+                || mcp < limit {
+                u64::MAX
+            } else {
+                if sched::set_mcp(target, mcp) { 0 } else { u64::MAX }
+            }
+        }
+        OP_GET_MCP => {
+            let target = a0 as usize;
+            if target == 0 || target >= sched::MAX_TASKS { return u64::MAX; }
+            sched::mcp_of(target) as u64
         }
         OP_CAP_KIND => {
             // a0 = invoked cap slot (unused), a1 = slot to identify.
