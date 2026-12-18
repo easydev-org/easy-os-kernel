@@ -307,6 +307,14 @@ instead of faulting in kernel mode.
     acknowledged** before returning. This is the seL4 `ipi_remote_call`
     synchronous-shootdown analogue and closes the previous fire-and-forget gap.
 
+  **Remote TCB stall (seL4 `remoteTCBStall`).** Before a core modifies another
+  task's TCB fields (kill, set_space, set_tls, set_fault/timeout endpoint,
+  set_priority), it asks the target task's core to stop running user code
+  (`remote_stall`: request flag + TLB-shootdown IPI; the target acknowledges on
+  the IPI/timer path only when it interrupted user mode, so the kernel is never
+  preempted inside a lock; bounded wait with fallback). This closes the window
+  where a task on another core is using its TCB while this core mutates it.
+
   Remote targets come from a **per-VSpace TLB bitmap** (seL4 x86 tlb_bitmap):
   each context switch clears the outgoing core's bit and sets the incoming
   core's bit, and `shootdown_vspace_sync` reads the mask directly instead of

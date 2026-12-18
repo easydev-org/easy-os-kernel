@@ -367,7 +367,7 @@ fn ensure_task(i: usize) -> *mut Task {
 
 // Per-CPU scheduling state (SMP, stage 1). Each core has its own current-task
 // id and idle (boot) context; task placement is pinned by `Task::pref_cpu`.
-const MAX_CORES: usize = 8;
+pub const MAX_CORES: usize = 8;
 /// Cache-line-padded cell: prevents false sharing when each core writes its own
 /// slice of a per-core array. Two adjacent cores' `CUR_BY_CORE[i]` live in the
 /// same 64-byte line without this, so every context switch on core A invalidates
@@ -1135,6 +1135,99 @@ fn pick_next(from: usize) -> usize {
     from
 }
 
+/// seL4 remoteTCBStall: a core can be asked to stop running its current user
+/// task (switch to its idle/scheduler loop) before another core modifies that
+/// task's TCB. STALL_REQ[c] is set by the requester; the target core checks it
+/// in its timer/IPI handler and enters schedule() (away from user code), then
+/// sets STALL_ACK[c]. The requester waits for STALL_ACK with a bounded spin so a
+/// wedged target cannot deadlock the kernel (falls back to the normal path).
+static STALL_REQ: [Pad64<core::sync::atomic::AtomicBool>; MAX_CORES] = [
+    const { Pad64(core::sync::atomic::AtomicBool::new(false)) },
+    const { Pad64(core::sync::atomic::AtomicBool::new(false)) },
+    const { Pad64(core::sync::atomic::AtomicBool::new(false)) },
+    const { Pad64(core::sync::atomic::AtomicBool::new(false)) },
+    const { Pad64(core::sync::atomic::AtomicBool::new(false)) },
+    const { Pad64(core::sync::atomic::AtomicBool::new(false)) },
+    const { Pad64(core::sync::atomic::AtomicBool::new(false)) },
+    const { Pad64(core::sync::atomic::AtomicBool::new(false)) },
+];
+static STALL_ACK: [Pad64<core::sync::atomic::AtomicBool>; MAX_CORES] = [
+    const { Pad64(core::sync::atomic::AtomicBool::new(true)) },
+    const { Pad64(core::sync::atomic::AtomicBool::new(true)) },
+    const { Pad64(core::sync::atomic::AtomicBool::new(true)) },
+    const { Pad64(core::sync::atomic::AtomicBool::new(true)) },
+    const { Pad64(core::sync::atomic::AtomicBool::new(true)) },
+    const { Pad64(core::sync::atomic::AtomicBool::new(true)) },
+    const { Pad64(core::sync::atomic::AtomicBool::new(true)) },
+    const { Pad64(core::sync::atomic::AtomicBool::new(true)) },
+];
+
+/// Target-core side: called from the timer/IPI path. If a stall was requested
+/// for this core AND we interrupted user code (or are idle), acknowledge and
+/// report that the caller should reschedule away from user mode. If we are in a
+/// kernel critical section we leave the request pending: the requester retries
+/// on the target's next user-mode tick, so the kernel is never preempted inside
+/// a lock (no deadlock window).
+pub fn service_stall_request(from_user: bool) -> bool {
+    let me = crate::smp::this_cpu() & (MAX_CORES - 1);
+    if !STALL_REQ[me].0.load(core::sync::atomic::Ordering::Acquire) { return false; }
+    if !from_user { return false; }
+    STALL_ACK[me].0.store(true, core::sync::atomic::Ordering::Release);
+    STALL_REQ[me].0.store(false, core::sync::atomic::Ordering::Release);
+    true
+}
+
+/// Requester side: ask every other core (or just `target_core` if Some) to stop
+/// running user code and wait (bounded) for acknowledgement. Used before
+/// modifying another task's TCB fields from this core (seL4 remoteTCBStall).
+/// Returns true if all targeted cores acknowledged.
+pub fn remote_stall(target_core: Option<usize>) -> bool {
+    let me = crate::smp::this_cpu();
+    if me == 0 && target_core == Some(0) { return true; }
+    let mut targets: [usize; MAX_CORES] = [usize::MAX; MAX_CORES];
+    let mut n = 0usize;
+    match target_core {
+        Some(c) => {
+            if c != me && c < MAX_CORES {
+                targets[0] = c; n = 1;
+            }
+        }
+        None => {
+            for c in 0..MAX_CORES {
+                if c == me { continue; }
+                let tid = unsafe { CUR_BY_CORE[c].0 };
+                if tid == 0 { continue; }
+                targets[n] = c; n += 1;
+            }
+        }
+    }
+    if n == 0 { return true; }
+    for k in 0..n {
+        let c = targets[k];
+        STALL_ACK[c].0.store(false, core::sync::atomic::Ordering::Release);
+        STALL_REQ[c].0.store(true, core::sync::atomic::Ordering::Release);
+        crate::arch::send_tlb_shootdown(c); // wake the target into its IPI handler
+    }
+    let mut ok = true;
+    for k in 0..n {
+        let c = targets[k];
+        // Bounded wait: the target acks on its next user-mode timer tick (100 Hz)
+        // or immediately if the IPI interrupts user code. If it is inside a long
+        // kernel path we give up after ~50 ms rather than risk a stall.
+        let mut spins = 0u32;
+        while !STALL_ACK[c].0.load(core::sync::atomic::Ordering::Acquire) {
+            core::hint::spin_loop();
+            spins += 1;
+            if spins > 40_000_000 {
+                if !STALL_ACK[c].0.load(core::sync::atomic::Ordering::Acquire) { ok = false; }
+                break;
+            }
+        }
+        STALL_REQ[c].0.store(false, core::sync::atomic::Ordering::Release);
+    }
+    ok
+}
+
 /// Global TLB-shootdown epoch and per-core acknowledgement (seL4 SMP
 /// `ipi_remote_call` semantics). The initiator bumps TLB_EPOCH (release) after
 /// writing the page table, sends IPIs, and waits until every target core has
@@ -1370,6 +1463,9 @@ pub fn preempt(from_user: bool) {
     if me != 0 && !AP_READY[me & (MAX_CORES - 1)].0.load(Ordering::Relaxed) {
         return;
     }
+    // A remote stall request takes precedence: the timer interrupted user code,
+    // so it is safe to acknowledge and yield the current task.
+    let _ = service_stall_request(true);
     schedule();
 }
 
@@ -1419,6 +1515,10 @@ pub fn set_supervisor(child: usize, sup: usize, notif_slot: i16) -> bool {
 /// TCB.SetFaultEndpoint). Caller holds SCHED via the wrapper.
 pub fn set_fault_endpoint(child: usize, ep_id: u64) -> bool {
     if child == 0 || child >= MAX_TASKS { return false; }
+    let p = task(child).pref_cpu as usize;
+    if p < MAX_CORES && p != crate::smp::this_cpu() && task(child).state == ST_RUNNABLE {
+        let _ = remote_stall(Some(p));
+    }
     let _l = crate::sync::SCHED.lock();
     if task(child).state == ST_UNUSED { return false; }
     task_mut(child).fault_ep = ep_id;
@@ -1429,6 +1529,10 @@ pub fn set_fault_endpoint(child: usize, ep_id: u64) -> bool {
 /// TCB_SetTimeoutEndpoint).
 pub fn set_timeout_endpoint(child: usize, ep_id: u64) -> bool {
     if child == 0 || child >= MAX_TASKS { return false; }
+    let p = task(child).pref_cpu as usize;
+    if p < MAX_CORES && p != crate::smp::this_cpu() && task(child).state == ST_RUNNABLE {
+        let _ = remote_stall(Some(p));
+    }
     let _l = crate::sync::SCHED.lock();
     if task(child).state == ST_UNUSED { return false; }
     task_mut(child).timeout_ep = ep_id;
@@ -1798,6 +1902,15 @@ pub fn fault_info(tid: usize) -> Option<(u64, u64, u64)> {
 pub fn kill_task(tid: usize) -> bool {
     if tid == 0 || tid >= MAX_TASKS {
         return false;
+    }
+    // Cross-core teardown: ask the core currently running this task to yield
+    // out of user mode first (seL4 remoteTCBStall), so its TCB is not being
+    // used concurrently while we mark it dead and wake its waiters.
+    {
+        let p = task(tid).pref_cpu as usize;
+        if p < MAX_CORES && p != crate::smp::this_cpu() && task(tid).state == ST_RUNNABLE {
+            let _ = remote_stall(Some(p));
+        }
     }
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(tid);

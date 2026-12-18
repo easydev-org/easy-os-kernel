@@ -336,6 +336,9 @@ pub extern "C" fn irq_handler_arm(f: &mut TrapFrame) -> *mut TrapFrame {
     // the kernel (e.g. during a syscall) can switch away mid-syscall and corrupt the
     // frame/return value; x86 likewise never preempts kernel code.
     let from_user = (f.spsr & 0xf) == 0; // EL0t
+    // Remote stall request (seL4 remoteTCBStall): acknowledge only when it is
+    // safe to yield (user mode); the caller reschedules away.
+    let _ = crate::sched::service_stall_request(from_user);
     crate::sched::preempt(from_user);
     // If preempt() switched away and later back, execution resumes HERE for THIS task
     // and we return THIS task's frame. Each task returns its own on-stack frame.

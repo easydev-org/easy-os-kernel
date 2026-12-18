@@ -1035,6 +1035,10 @@ pub fn create_task_in_space(parent: usize, root: u64, entry: u64, stack_top: u64
 /// loaded on every context switch into that task.
 pub fn set_tls_base(tid: usize, base: u64) {
     if tid == 0 || tid >= MAX_TASKS { return; }
+    let p = task(tid).pref_cpu as usize;
+    if p < crate::sched::MAX_CORES && p != crate::smp::this_cpu() && task(tid).state == ST_RUNNABLE {
+        let _ = crate::sched::remote_stall(Some(p));
+    }
     let _l = crate::sync::SCHED.lock();
     task_mut(tid).tls_base = base;
 }
@@ -1042,6 +1046,10 @@ pub fn set_tls_base(tid: usize, base: u64) {
 /// Switch a task's address space to another VSpace root (page-table root).
 pub fn set_task_space(tid: usize, root: u64) {
     if tid == 0 || tid >= MAX_TASKS || root == 0 { return; }
+    let p = task(tid).pref_cpu as usize;
+    if p < crate::sched::MAX_CORES && p != crate::smp::this_cpu() && task(tid).state == ST_RUNNABLE {
+        let _ = crate::sched::remote_stall(Some(p));
+    }
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(tid);
     t.cr3 = root;
@@ -1213,6 +1221,10 @@ pub fn tcb_of(tid: usize) -> u64 {
 pub fn set_priority(tid: usize, prio: u8) {
     if tid == 0 || tid >= MAX_TASKS {
         return;
+    }
+    let p = task(tid).pref_cpu as usize;
+    if p < crate::sched::MAX_CORES && p != crate::smp::this_cpu() && task(tid).state == ST_RUNNABLE {
+        let _ = crate::sched::remote_stall(Some(p));
     }
     let _l = crate::sync::SCHED.lock();
     task_mut(tid).prio = prio;

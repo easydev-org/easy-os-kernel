@@ -273,6 +273,13 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
             let ep = crate::sched::tlb_shootdown_begin();
             crate::paging::flush_current_tlb();
             crate::sched::tlb_shootdown_ack(ep);
+            // A stall request may ride this IPI: if so, park the current user
+            // task and reschedule away (we are in kernel context here).
+            if crate::sched::service_stall_request(f.cs & 3 == 3) {
+                unsafe { crate::smp::lapic_eoi() };
+                crate::sched::preempt(true);
+                return;
+            }
             unsafe { crate::smp::lapic_eoi() };
         }
         0x40..=0x5f => {
