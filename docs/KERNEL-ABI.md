@@ -302,12 +302,33 @@ rights; `revoke` is recursive over the derivation subtree.
 ## Object kinds (`ObjKind`)
 
 - `Endpoint(id)` — synchronous rendezvous IPC endpoint with **per-endpoint waiting
-  queues**: a send meets the oldest blocked receiver (direct handoff) or queues
-  the sender; a receive meets the oldest queued sender or queues. Messages are
-  **multi-word** (`MSG_WORDS = 8`), stored in the sending task's TCB (seL4-style
-  message registers), so concurrent senders never overwrite each other; up to
-  `MAX_XFER_CAPS` capabilities ride along. (`SYS_SENDV`/`SYS_RECVV` for word
-  arrays; `SYS_SEND`/`SYS_RECV` remain single-word compatible.)
+  queues** owned by the endpoint **object** itself (`object::endpoint_queue`,
+  allocated lazily in a side table parallel to the object table — there is no
+  fixed `EPS[]` array or endpoint count limit; endpoints are bounded only by
+  memory, like seL4 endpoints retyped from untyped). A send meets the oldest
+  blocked receiver (direct handoff) or queues the sender; a receive meets the
+  oldest queued sender or queues. Messages are **multi-word** (`MSG_WORDS = 8`),
+  stored in the sending task's TCB (seL4-style message registers), so concurrent
+  senders never overwrite each other; up to `MAX_XFER_CAPS` capabilities ride
+  along. (`SYS_SENDV`/`SYS_RECVV` for word arrays; `SYS_SEND`/`SYS_RECV` remain
+  single-word compatible.)
+  - **Reply capability (seL4 `tcbReply`).** A `Call` installs a one-shot reply
+    capability on the server TCB (`pending_reply_to`/`pending_reply_ep`): the
+    server may reply only to that caller and only once (`SYS_REPLY` /
+    `SYS_REPLY_RECV` consume it). The caller blocks in `BLK_REPLY` and is not
+    queued on the reply endpoint; if the request is not yet received it sits on
+    the send endpoint's sender queue. Timeout (`SYS_CALL_TIMEOUT`) or the
+    server's death revokes the reply capability; the caller returns `u64::MAX`
+    with `CALL_STATUS_TIMEOUT` / `CALL_STATUS_PEER_DIED`.
+  - **Endpoint destruction aborts waiters.** Destroying an endpoint
+    (`SYS_OBJ_DESTROY` / last-cap revocation) wakes every blocked sender and
+    receiver with `u64::MAX` and revokes all caps to it.
+  - **O(1) dequeue.** A dying task records the endpoint object indices it is
+    currently queued on (`Task.queued_send_ep`/`queued_recv_ep`), so removing it
+    from endpoint wait queues is O(1) instead of scanning all endpoints.
+  - **Capability index.** Each task keeps a small dynamic per-endpoint index
+    (`CapTable.ep_idx`: endpoint id -> OR of rights, first badge) instead of a
+    fixed `ep_rights[1024]`/`ep_badge[1024]` array in every TCB.
   - **Fastpath (direct hand-off).** When a send finds a receiver already blocked,
     or a recv finds a sender already queued, the kernel completes the rendezvous
     and switches straight to the peer (`switch_to`, a targeted context switch

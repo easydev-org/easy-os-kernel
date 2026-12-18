@@ -5,9 +5,6 @@
 //! ONLY way to name an object (no global PID/name namespace).
 
 pub const MAX_SLOTS: usize = 256;
-/// Size of the per-endpoint badge/rights index; must be >= the scheduler's
-/// MAX_EP so every dynamic Endpoint rendezvous key has an index entry.
-pub const EP_KEYS: usize = 1024;
 
 /// Rights that can be carried by a capability (seL4-style bitmask).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -107,24 +104,20 @@ pub struct CapTable {
     /// Overflow slots (heap-owned) for indices >= MAX_SLOTS. Grown by mint().
     ovf: *mut Cap,
     ovf_len: usize,
-    /// O(1) endpoint-rights index: for each endpoint rendezvous key (0..256), the
-    /// OR of the rights held via (possibly several) Endpoint caps to that key. It is
-    /// rebuilt whenever the table mutates, so the hot IPC authorization path
-    /// (`check_ep_cap`) is an O(1) lookup rather than a linear slot scan — the seL4
-    /// CNode-style fast path. Index is only valid after a `reindex`.
-    pub ep_rights: [u8; EP_KEYS],
-    /// O(1) endpoint-badge index (first cap for each rendezvous key wins).
-    pub ep_badge: [u64; EP_KEYS],
+    /// Per-task endpoint index: one entry per distinct Endpoint object the task
+    /// holds a cap to (endpoint id -> OR of rights, first badge). Dynamically
+    /// sized (a task typically holds a handful of endpoint caps). Endpoints
+    /// themselves are object-table entries (see object::endpoint_queue); this
+    /// index is only the per-task lookup for the IPC authorization path.
+    pub ep_idx: Option<alloc::vec::Vec<EpIdx>>,
 }
 
-/// Resolve a cap's endpoint identifier to its rendezvous key. This MUST mirror
-/// `sched::resolve_ep` exactly: an endpoint argument is ALWAYS an Endpoint OBJECT
-/// id (>= OBJ_ID_BASE); a small numeric id is NOT a valid endpoint and yields no
-/// key (None). The old `x < 256 => x` shortcut made `mint_child` record rights under
-/// key `x` while `check_ep_cap` looked them up under `resolve_ep(x)=MAX` -> the cap
-/// looked missing. There is no numeric-endpoint model, so both sides must agree.
-fn ep_key_of(x: u64) -> Option<usize> {
-    crate::object::endpoint_slot(x).map(|s| s as usize)
+/// One endpoint's aggregated rights/badge in a task's capability table.
+#[derive(Clone, Copy)]
+pub struct EpIdx {
+    pub id: u64,     // Endpoint object id
+    pub rights: u8,  // OR of rights of all caps to this endpoint
+    pub badge: u64,  // delivery badge (first cap wins)
 }
 
 impl CapTable {
@@ -133,8 +126,7 @@ impl CapTable {
             slots: core::ptr::null_mut(),
             ovf: core::ptr::null_mut(),
             ovf_len: 0,
-            ep_rights: [0; EP_KEYS],
-            ep_badge: [0; EP_KEYS],
+            ep_idx: None,
         }
     }
 
@@ -225,37 +217,54 @@ impl CapTable {
         true
     }
 
-    /// Rebuild the O(1) endpoint-rights index from all slots.
+    /// Rebuild the per-task endpoint index from all slots.
     fn reindex(&mut self) {
-        self.ep_rights = [0u8; EP_KEYS];
-        self.ep_badge = [0u64; EP_KEYS];
+        self.ep_idx = None;
         let cap = self.capacity();
         for s in 0..cap {
             let c = self.slot_ref(s).copied();
             if let Some(c) = c {
                 if let ObjKind::Endpoint(x) = c.kind {
-                    if let Some(k) = ep_key_of(x) {
-                        if self.ep_rights[k] == 0 {
-                            self.ep_badge[k] = c.badge;
-                        }
-                        self.ep_rights[k] |= c.rights.0;
-                    }
+                    self.ep_index_add(x, c.rights.0, c.badge);
                 }
             }
         }
     }
 
-    /// O(1) delivery badge for endpoint rendezvous key `key` (0 if none).
-    #[inline]
-    pub fn ep_badge_of(&self, key: usize) -> u64 {
-        if key < EP_KEYS { self.ep_badge[key] } else { 0 }
+    fn ep_index_add(&mut self, id: u64, rights: u8, badge: u64) {
+        if self.ep_idx.is_none() {
+            self.ep_idx = Some(alloc::vec::Vec::new());
+        }
+        let v = self.ep_idx.as_mut().unwrap();
+        for e in v.iter_mut() {
+            if e.id == id {
+                e.rights |= rights;
+                return;
+            }
+        }
+        v.push(EpIdx { id, rights, badge });
     }
 
-    /// O(1) check: does this table hold an Endpoint cap on rendezvous key `key` with
-    /// rights `need`? Uses the incrementally-maintained index.
+    /// Delivery badge for endpoint object `id` (0 if this task holds no cap to it).
     #[inline]
-    pub fn ep_rights_has(&self, key: usize, need: Rights) -> bool {
-        key < EP_KEYS && (self.ep_rights[key] & need.0) == need.0
+    pub fn ep_badge_of(&self, id: u64) -> u64 {
+        if let Some(v) = &self.ep_idx {
+            for e in v.iter() {
+                if e.id == id { return e.badge; }
+            }
+        }
+        0
+    }
+
+    /// Does this table hold an Endpoint cap on object `id` with rights `need`?
+    #[inline]
+    pub fn ep_rights_has(&self, id: u64, need: Rights) -> bool {
+        if let Some(v) = &self.ep_idx {
+            for e in v.iter() {
+                if e.id == id { return (e.rights & need.0) == need.0; }
+            }
+        }
+        false
     }
 
     /// Insert a freshly minted capability; returns its slot index or None if full.
@@ -289,12 +298,7 @@ impl CapTable {
                     if let Some(c) = self.slot_mut(i) {
                         *c = Cap { kind, rights, badge, name, parent };
                         if let ObjKind::Endpoint(x) = kind {
-                            if let Some(k) = ep_key_of(x) {
-                                if self.ep_rights[k] == 0 {
-                                    self.ep_badge[k] = badge;
-                                }
-                                self.ep_rights[k] |= rights.0;
-                            }
+                            self.ep_index_add(x, rights.0, badge);
                         }
                         return Some(i);
                     }

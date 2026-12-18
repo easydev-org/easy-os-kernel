@@ -62,8 +62,6 @@ struct Entry {
     waiter: i16,
     /// Notification: bound IRQ number (255 = none).
     irq: u8,
-    /// Endpoint: its slot in the scheduler's `EPS[]` rendezvous array (0 = none).
-    ep_slot: u16,
     /// True if this object's physical memory was carved from an Untyped (so it
     /// must not free the frames on destroy — the untyped owns them).
     from_untyped: bool,
@@ -102,7 +100,6 @@ const DEAD: Entry = Entry {
     pending: 0,
     waiter: -1,
     irq: 255,
-    ep_slot: 0,
     from_untyped: false,
     tcb_tid: -1,
     tcb_entry: 0,
@@ -158,6 +155,10 @@ fn reserve_objs(n: usize) {
     if rf.len() < v.len() {
         rf.resize_with(v.len(), alloc::vec::Vec::new);
     }
+    let eq = epq();
+    if eq.len() < v.len() {
+        eq.resize(v.len(), crate::sched::Endpoint::new());
+    }
 }
 
 /// Allocation bitmap for untyped objects (which of their pages have been carved
@@ -168,6 +169,37 @@ fn reserve_objs(n: usize) {
 /// Per-untyped page bitmap, DYNAMICALLY sized to the region's page count (one bit
 /// per 4 KiB page). No fixed upper bound: a 512 MiB untyped gets a 131072-bit map.
 static mut UNTYPED_BITS: Option<alloc::vec::Vec<alloc::vec::Vec<u64>>> = None;
+
+/// Per-object endpoint wait queues (parallel to `objs()`): only Endpoint
+/// objects use their slot. This replaces the former static `EPS[1024]` array
+/// and its small rendezvous-slot numbering: an Endpoint IS the object-table
+/// entry, so endpoints are bounded only by memory (seL4: endpoint objects
+/// retyped from untyped), not by a fixed MAX_EP. Allocated lazily, one entry
+/// per object-table slot (an `Endpoint` is two 64-entry WaitQs; only endpoints'
+/// entries are ever initialised/used).
+static mut EPQ: Option<alloc::vec::Vec<crate::sched::Endpoint>> = None;
+
+fn epq() -> &'static mut alloc::vec::Vec<crate::sched::Endpoint> {
+    unsafe {
+        if EPQ.is_none() {
+            let mut v = alloc::vec::Vec::with_capacity(MAX_OBJ);
+            for _ in 0..MAX_OBJ { v.push(crate::sched::Endpoint::new()); }
+            EPQ = Some(v);
+        }
+        EPQ.as_mut().unwrap()
+    }
+}
+
+/// Make sure the endpoint-queue side table covers object index `i`.
+fn ensure_epq(i: usize) -> bool {
+    let q = epq();
+    if q.len() <= i {
+        let mut newlen = q.len().max(MAX_OBJ);
+        while newlen <= i { newlen *= 2; }
+        q.resize(newlen, crate::sched::Endpoint::new());
+    }
+    true
+}
 
 /// Per-object scatter frame lists. A SharedRegion may be backed by NON-contiguous
 /// physical frames (issue #1: guest RAM is physically fragmented / has MMIO holes).
@@ -255,7 +287,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                     if !(*objs())[i].live {
                         (*objs())[i] = Entry {
                             live: true, ty: ObjType::Frame, frame: f, mmio_base: 0, mmio_len: 0,
-                            pending: 0, waiter: -1, irq: 255, ep_slot: 0, from_untyped: false,
+                            pending: 0, waiter: -1, irq: 255, from_untyped: false,
                             tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
                             frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
                         };
@@ -275,7 +307,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                     if !(*objs())[i].live {
                         (*objs())[i] = Entry {
                             live: true, ty: ObjType::VSpace, frame: 0, mmio_base: root, mmio_len: 0,
-                            pending: 0, waiter: -1, irq: 255, ep_slot: 0, from_untyped: false,
+                            pending: 0, waiter: -1, irq: 255, from_untyped: false,
                             tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
                             frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
                         };
@@ -300,7 +332,7 @@ pub fn create_vcpu() -> Option<u64> {
             if !(*objs())[i].live {
                 (*objs())[i] = Entry {
                     live: true, ty: ObjType::Vcpu, frame: 0, mmio_base: h, mmio_len: 0,
-                    pending: 0, waiter: -1, irq: 255, ep_slot: 0, from_untyped: false,
+                    pending: 0, waiter: -1, irq: 255, from_untyped: false,
                     tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
@@ -472,7 +504,6 @@ pub fn create_untyped(pages: usize) -> Option<u64> {
                     pending: 0,
                     waiter: -1,
                     irq: 255,
-                    ep_slot: 0,
                     from_untyped: false,
                     tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
                 };
@@ -554,7 +585,6 @@ pub fn untyped_retype_frame_sized(untyped_id: u64, offset: u64, size: u64) -> Op
                     pending: 0,
                     waiter: -1,
                     irq: 255,
-                    ep_slot: 0,
                     from_untyped: true,
                     tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: size, tlb_gen: 0, va_slot: 0,
                 };
@@ -633,7 +663,6 @@ pub fn untyped_retype_region(untyped_id: u64, offset: u64, pages: usize) -> Opti
                     pending: 0,
                     waiter: -1,
                     irq: 255,
-                    ep_slot: 0,
                     from_untyped: true,
                     tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(),
                 };
@@ -713,7 +742,6 @@ fn retype_metadata_obj(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64>
                     pending: 0,
                     waiter: -1,
                     irq: 255,
-                    ep_slot: 0,
                     from_untyped: true,
                     tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
                 };
@@ -830,7 +858,6 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
                     pending: 0,
                     waiter: -1,
                     irq: 255,
-                    ep_slot: 0,
                     from_untyped: true,
                     tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
                 };
@@ -1162,7 +1189,6 @@ pub fn untyped_split(parent_id: u64, offset: u64, pages: usize) -> Option<u64> {
                     pending: 0,
                     waiter: -1,
                     irq: 255,
-                    ep_slot: 0,
                     from_untyped: true,
                     tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
                 };
@@ -1236,7 +1262,6 @@ pub fn create_region(pages: usize) -> Option<u64> {
                     pending: 0,
                     waiter: -1,
                     irq: 255,
-                    ep_slot: 0,
                     // A pool-carved region doesn't free its pages on destroy (the
                     // root untyped owns them; root untyped is permanent).
                     from_untyped,
@@ -1337,7 +1362,6 @@ pub fn create_region_scatter(pages: usize) -> Option<u64> {
                     pending: 0,
                     waiter: -1,
                     irq: 255,
-                    ep_slot: 0,
                     from_untyped: false,
                     tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(),
                 };
@@ -1384,21 +1408,14 @@ pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
         reserve_one_obj();
         for i in 0..objs().len() {
             if !(*objs())[i].live {
-                // An Endpoint needs a real slot in the scheduler's EPS[] array so
-                // it can be used as an IPC rendezvous key: id 0x1000xxxx cannot
-                // index EPS (256 entries). Allocate a small EPS slot now.
-                let ep_slot = if ty == ObjType::Endpoint {
-                    match crate::sched::alloc_ep_slot() {
-                        Some(s) => s as u16,
-                        None => return None,
-                    }
-                } else {
-                    0
-                };
                 (*objs())[i] = Entry {
                     live: true, ty, frame, mmio_base, mmio_len,
-                    pending: 0, waiter: -1, irq: 255, ep_slot, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
+                    pending: 0, waiter: -1, irq: 255, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
                 };
+                if ty == ObjType::Endpoint {
+                    if !ensure_epq(i) { (*objs())[i].live = false; return None; }
+                    (*epq())[i] = crate::sched::Endpoint::new();
+                }
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -1406,18 +1423,39 @@ pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
     None
 }
 
-/// The EPS rendezvous slot for an Endpoint object id (None if not an endpoint).
-pub fn endpoint_slot(id: u64) -> Option<u16> {
+/// The object-table index of an Endpoint object id (None if not a live endpoint).
+/// The endpoint's wait queues live at `epq()[idx]`.
+pub fn endpoint_index(id: u64) -> Option<usize> {
     match idx(id) {
         Some(i) => unsafe {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::Endpoint {
-                Some((*objs())[i].ep_slot)
+                Some(i)
             } else {
                 None
             }
         },
         None => None,
     }
+}
+
+/// The wait-queue object for Endpoint `id` (None if not a live endpoint).
+pub fn endpoint_queue(id: u64) -> Option<&'static mut crate::sched::Endpoint> {
+    let i = endpoint_index(id)?;
+    if !ensure_epq(i) { return None; }
+    unsafe { Some(&mut (*epq())[i]) }
+}
+
+/// The wait-queue object for an object-table index (used by the scheduler's
+/// dequeue/timeout paths that store object indices in the TCB).
+pub fn endpoint_queue_by_index(i: usize) -> Option<&'static mut crate::sched::Endpoint> {
+    if i >= objs().len() { return None; }
+    unsafe {
+        // Deliberately no `live` check: object::destroy calls this after marking
+        // the endpoint dead in order to abort its waiters.
+        if (*objs())[i].ty != ObjType::Endpoint { return None; }
+    }
+    if !ensure_epq(i) { return None; }
+    unsafe { Some(&mut (*epq())[i]) }
 }
 
 /// Device MMIO base+len for a Device object.
@@ -1504,10 +1542,14 @@ pub fn destroy(id: u64) -> usize {
         let rl = (*objs())[i].mmio_len;
         let fu = (*objs())[i].from_untyped;
         let vr = if (*objs())[i].ty == ObjType::VSpace { (*objs())[i].mmio_base } else { 0 };
-        // Free the rendezvous slot so a destroyed endpoint's id can't keep
-        // routing IPC (and the slot can be reused).
-        if (*objs())[i].ty == ObjType::Endpoint && (*objs())[i].ep_slot != 0 {
-            crate::sched::free_ep_slot((*objs())[i].ep_slot as usize);
+        // Destroying an endpoint wakes every blocked sender/receiver queued on
+        // it (seL4: deleting an endpoint aborts blocked threads). Its wait
+        // queues live in the per-object EPQ side table.
+        if (*objs())[i].ty == ObjType::Endpoint {
+            if let Some(q) = endpoint_queue_by_index(i) {
+                crate::sched::abort_endpoint_waiters(q);
+                *q = crate::sched::Endpoint::new();
+            }
         }
         (*objs())[i].frame = 0;
         (*objs())[i].va_slot = 0;

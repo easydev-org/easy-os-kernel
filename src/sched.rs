@@ -125,11 +125,18 @@ pub struct Task {
     pub last_obj: u64, // id of the most recently created object (for destroy(0))
     pub last_recv_slot: i16, // slot of the most recently received transferred cap
     pub last_badge: u64, // badge of the most recently received message's sender
-    /// One-shot reply binding: set when the last received message came from a
-    /// Call. SYS_REPLY sends the reply here and then clears it (single-use), so a
-    /// server can only reply to its actual caller — never an arbitrary endpoint.
+    /// One-shot REPLY CAPABILITY (seL4 `tcbReply`): set when the last received
+    /// message came from a Call. It is the server's authority to reply to exactly
+    /// that caller (single use); SYS_REPLY/ReplyRecv consume it and deliver
+    /// straight to the caller's TCB. -1 = no pending reply cap. The caller is
+    /// blocked in BLK_REPLY and is NOT on any endpoint wait queue.
     pub pending_reply_to: i16,
     pub pending_reply_ep: u64,
+    /// For a caller blocked in BLK_REPLY: the tid of the server that currently
+    /// holds our reply capability (-1 while the request is still queued on the
+    /// send endpoint and not yet received). Lets timeout/kill cancel the reply cap
+    /// on the server side without scanning tasks or endpoint queues.
+    pub call_server: i16,
     pub parent: i16,   // parent tid (-1 for root/kernel-spawned)
     /// True when this thread SHARES another TCB's VSpace (CR3). A thread created
     /// via SYS_THREAD_CREATE does not own its page tables, so teardown must NOT
@@ -183,22 +190,23 @@ pub struct Task {
     /// when a server dies mid-call or the Call deadline expires, so a client can
     /// tell "the peer failed" apart from a legitimate reply (liveness).
     pub call_status: u32,
-    /// Absolute tick at which a BLK_CALL caller gives up waiting (0 = no deadline).
+    /// Absolute tick at which a BLK_REPLY caller gives up waiting (0 = no deadline).
     /// Set from a Call's timeout hint; checked in `wake_sleepers` (the timer path).
     pub call_deadline: u64,
-    /// Endpoint rendezvous slot (EPS index) this task is currently queued on as a
-    /// sender / receiver, or NO_EP_SLOT (0xFFFF) when not queued. A task can sit
-    /// on at most one sender queue and at most one receiver queue (a BLK_CALL
-    /// caller with no waiting server is on both: the send endpoint's sender queue
-    /// and its reply endpoint's receiver queue). `dequeue_from_eps` uses these to
-    /// remove a dying task in O(1) instead of scanning all MAX_EP endpoints
-    /// (issue #21: the all-endpoints scan cost ~2 us per delegated syscall).
-    pub queued_send_ep: u16,
-    pub queued_recv_ep: u16,
+    /// Endpoint object-table index this task is currently queued on as a sender
+    /// / receiver, or NO_EP (-1) when not queued. A task can sit on at most one
+    /// sender queue and at most one receiver queue (a BLK_REPLY caller whose
+    /// request is not yet received sits on the send endpoint's sender queue; a
+    /// plain SEND/RECV blocks on one queue). `dequeue_from_eps` uses these to
+    /// remove a dying task in O(1) (issue #21). Endpoints are object-table
+    /// entries (not a fixed EPS array) so the number of endpoints is bounded only
+    /// by memory, like seL4 endpoints retyped from untyped.
+    pub queued_send_ep: i32,
+    pub queued_recv_ep: i32,
     pub fpu: FpuArea, // FXSAVE area (x87/SSE state), 16-byte aligned
 }
-/// No endpoint rendezvous slot: the task is not on any endpoint wait queue.
-pub const NO_EP_SLOT: u16 = 0xFFFF;
+/// No endpoint queue: the task is not on any endpoint wait queue.
+pub const NO_EP: i32 = -1;
 
 /// The Call returned normally (the server replied).
 pub const CALL_STATUS_OK: u32 = 0;
@@ -234,6 +242,7 @@ impl Task {
             last_badge: 0,
             pending_reply_to: -1,
             pending_reply_ep: 0,
+            call_server: -1,
             parent: -1,
             sup_tid: -1,
             sup_notif: -1,
@@ -257,8 +266,8 @@ impl Task {
             tcb_obj: 0,
             call_status: CALL_STATUS_OK,
             call_deadline: 0,
-            queued_send_ep: NO_EP_SLOT,
-            queued_recv_ep: NO_EP_SLOT,
+            queued_send_ep: NO_EP,
+            queued_recv_ep: NO_EP,
             fpu: FpuArea::init_state(),
         }
     }
@@ -1245,7 +1254,7 @@ pub fn preempt(from_user: bool) {
 /// Remove `tid` from any endpoint wait-queue it might be sitting in (called when
 /// a task dies so a later peer can't wake a dead task). Caller holds SCHED.
 fn dequeue_from_eps_locked(tid: usize) {
-    // Endpoint queues live in sched::ipc_block; it owns the EPS table.
+    // Endpoint wait queues are owned by Endpoint objects in the object table.
     ipc_block::dequeue_from_eps(tid);
 }
 
@@ -1563,18 +1572,18 @@ pub fn kill_task(tid: usize) -> bool {
     }
     dequeue_from_eps_locked(tid);
     t.exit_code = t.exit_code.wrapping_add(0); // keep any recorded code
-    // Liveness: if this task had RECEIVED a Call and not yet replied, the caller
-    // is blocked awaiting a reply that will never come. The one-shot binding names
-    // exactly that caller; wake it with CALL_STATUS_PEER_DIED so its Call returns
-    // an error instead of blocking forever (a destroyed server fails its pending
-    // reply, seL4-style). Capture before clearing the binding.
+    // Liveness: if this task held a REPLY CAPABILITY for a caller that has not
+    // received its reply yet, the caller is blocked awaiting a reply that will
+    // never come. Revoke the reply cap and wake the caller with
+    // CALL_STATUS_PEER_DIED so its Call returns an error instead of blocking
+    // forever (seL4: destroying the server revokes its reply caps).
     let orphan = t.pending_reply_to;
     t.pending_reply_to = -1;
     t.pending_reply_ep = 0;
     // Also fail any senders still queued on this task's endpoints: nobody will
     // ever receive them now. We can't attribute an endpoint to a task directly,
     // but a queued sender blocked on an endpoint whose only server just died would
-    // hang; we conservatively fail senders that are BLK_CALL waiting on an endpoint
+    // hang; we conservatively fail senders that are BLK_REPLY waiting on an endpoint
     // we can resolve — see fail_queued_senders below (bounded, by reply_ep).
     let was_ep = t.blk_ep;
     let _ = was_ep;
@@ -1582,7 +1591,8 @@ pub fn kill_task(tid: usize) -> bool {
     if orphan >= 0 {
         let caller = orphan as usize;
         let ct = task_mut(caller);
-        if ct.state == ST_BLOCKED && ct.blk_kind == BLK_CALL {
+        if ct.call_server == tid as i16 { ct.call_server = -1; }
+        if ct.state == ST_BLOCKED && ct.blk_kind == BLK_REPLY {
             ct.call_status = CALL_STATUS_PEER_DIED;
             ct.result = u64::MAX;
             ct.blk_kind = 0;
@@ -1630,7 +1640,8 @@ fn kill_children_locked(tid: usize) {
             if orphan >= 0 {
                 let caller = orphan as usize;
                 let ct = task_mut(caller);
-                if ct.state == ST_BLOCKED && ct.blk_kind == BLK_CALL {
+                if ct.call_server == i as i16 { ct.call_server = -1; }
+                if ct.state == ST_BLOCKED && ct.blk_kind == BLK_REPLY {
                     ct.call_status = CALL_STATUS_PEER_DIED;
                     ct.result = u64::MAX;
                     ct.blk_kind = 0;
@@ -1711,17 +1722,26 @@ fn wake(tid: usize) {
 // TCB (like seL4 message registers), so concurrent senders never overwrite each
 // other. The old design had a single sender+receiver slot (a second concurrent
 // sender corrupted/lost the first) — this removes that hack.
-// Bumped from 256: 192 slots are reserved for the kernel/test static numbering,
-// leaving only 64 for dynamically-created Endpoint objects (each file-system/TCP
-// session and each zone manager's control endpoints consume several). 64 ran
-// out at ~4 zones; 1024 leaves ample room for many zones and sessions.
-const MAX_EP: usize = 1024;
 pub const MAX_XFER_CAPS: usize = 4;
 /// Words carried per IPC message (excludes transferred capabilities).
 pub const MSG_WORDS: usize = 8;
 /// Max tasks that can be simultaneously queued on one direction of an endpoint.
 /// A core can never have more waiting tasks than MAX_TASKS, so this is safe.
 const WAIT_MAX: usize = MAX_TASKS;
+
+/// Per-endpoint wait queues: blocked senders and blocked receivers. A real
+/// Endpoint object in the object table owns one of these (seL4: the endpoint
+/// object holds `epQueue_t`), instead of a fixed static EPS array.
+#[derive(Clone, Copy)]
+pub struct Endpoint {
+    pub senders: WaitQ,   // tasks blocked trying to send
+    pub receivers: WaitQ, // tasks blocked trying to receive
+}
+impl Endpoint {
+    pub const fn new() -> Endpoint {
+        Endpoint { senders: WaitQ::new(), receivers: WaitQ::new() }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct CapXfer {
@@ -1826,8 +1846,9 @@ pub fn run() {
     unsafe {
         for i in 0..MAX_TASKS {
             if !TASKS[i].is_null() {
-                task_mut(i).queued_send_ep = NO_EP_SLOT;
-                task_mut(i).queued_recv_ep = NO_EP_SLOT;
+                task_mut(i).queued_send_ep = NO_EP;
+                task_mut(i).queued_recv_ep = NO_EP;
+                task_mut(i).call_server = -1;
             }
         }
     }

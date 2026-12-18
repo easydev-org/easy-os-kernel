@@ -7,40 +7,11 @@
 #![allow(unused_imports)]
 use super::*;
 
-/// Reset every endpoint to empty (fresh scheduling round).
-pub(crate) fn reset_eps() {
-    unsafe {
-        for e in EPS.iter_mut() {
-            *e = EMPTY_EP;
-        }
-    }
-}
-
-/// EPS rendezvous slot index for endpoint argument `idx` (mirrors `ep()`).
-fn ep_key(idx: u64) -> u16 {
-    (resolve_ep(idx) as usize).min(MAX_EP - 1) as u16
-}
-
-/// Remove `tid` from the endpoint sender/receiver wait-queue(s) it is currently
-/// queued on (a dying task must never be woken later). O(1): the task records
-/// the (at most two) EPS slots it was pushed onto, so we never scan the whole
-/// EPS table (issue #21).
-pub(crate) fn dequeue_from_eps(tid: usize) {
-    if tid == 0 || tid >= MAX_TASKS { return; }
-    unsafe {
-        let t = task_mut(tid);
-        let se = t.queued_send_ep;
-        if se != NO_EP_SLOT {
-            EPS[se as usize].senders.remove(tid);
-            t.queued_send_ep = NO_EP_SLOT;
-        }
-        let re = t.queued_recv_ep;
-        if re != NO_EP_SLOT {
-            EPS[re as usize].receivers.remove(tid);
-            t.queued_recv_ep = NO_EP_SLOT;
-        }
-    }
-}
+/// Reset every endpoint's queues (fresh scheduling round). Endpoint wait
+/// queues live in the object table's EPQ side table now (object::endpoint_queue),
+/// recreated fresh with the object table each kernel round — nothing static to
+/// reset here.
+pub(crate) fn reset_eps() {}
 
 /// Clear a task's "queued on sender/receiver queue" slot (when it is popped or
 /// removed from a queue by someone else).
@@ -48,72 +19,103 @@ pub(crate) fn dequeue_from_eps(tid: usize) {
 fn clear_queue_slot(tid: usize, sender: bool) {
     if tid == 0 || tid >= MAX_TASKS { return; }
     unsafe {
-        if sender { task_mut(tid).queued_send_ep = NO_EP_SLOT; }
-        else { task_mut(tid).queued_recv_ep = NO_EP_SLOT; }
+        if sender { task_mut(tid).queued_send_ep = NO_EP; }
+        else { task_mut(tid).queued_recv_ep = NO_EP; }
     }
 }
 
-#[derive(Clone, Copy)]
-struct Endpoint {
-    senders: WaitQ,   // tasks blocked trying to send
-    receivers: WaitQ, // tasks blocked trying to receive
-}
-const EMPTY_EP: Endpoint = Endpoint { senders: WaitQ::new(), receivers: WaitQ::new() };
-static mut EPS: [Endpoint; MAX_EP] = [EMPTY_EP; MAX_EP];
-/// Which EPS slots are owned by dynamically-created Endpoint objects (so their
-/// ids' live in a high range but their rendezvous key is a small EPS slot).
-static mut EP_OWNED: [bool; MAX_EP] = [false; MAX_EP];
+/// A fallback endpoint queue for an invalid/dead endpoint id (capability checks
+/// reject such ids at the syscall boundary; this keeps a race from panicking).
+static mut DUMMY_EP: Endpoint = Endpoint { senders: WaitQ::new(), receivers: WaitQ::new() };
 
-/// Allocate a free EPS slot for a dynamically-created Endpoint object. Slots
-/// 0..192 are reserved for the kernel/test's static endpoint numbering (current
-/// static use tops out at 131), so a fresh object endpoint can never alias one.
-pub fn alloc_ep_slot() -> Option<usize> {
-    let _l = crate::sync::SCHED.lock();
+/// Endpoint object-table index for endpoint argument `idx`, or None.
+fn ep_obj_index(idx: u64) -> Option<usize> {
+    crate::object::endpoint_index(idx)
+}
+
+/// Endpoint wait-queue object by object-table index.
+fn epq_at(i: usize) -> Option<&'static mut Endpoint> {
+    crate::object::endpoint_queue_by_index(i)
+}
+
+/// Wake every task blocked on endpoint `q` (endpoint destruction): blocked
+/// senders/receivers are unblocked with result u64::MAX. seL4: deleting an
+/// endpoint aborts its waiters.
+pub fn abort_endpoint_waiters(q: &mut Endpoint) {
+    let _l = crate::sync::sched_lock();
     unsafe {
-        for s in 192..MAX_EP {
-            let slot = EP_OWNED.as_mut_ptr().add(s);
-            if !*slot {
-                *slot = true;
-                EPS[s] = EMPTY_EP;
-                return Some(s);
+        for _ in 0..WAIT_MAX {
+            if let Some(tid) = q.senders.pop() {
+                clear_queue_slot(tid, true);
+                if tid < MAX_TASKS {
+                    let t = task_mut(tid);
+                    if t.state == ST_BLOCKED {
+                        t.blk_kind = 0;
+                        t.result = u64::MAX;
+                        t.state = ST_RUNNABLE;
+                        rq_enqueue_locked(tid);
+                    }
+                }
+            } else { break; }
+        }
+        for _ in 0..WAIT_MAX {
+            if let Some(tid) = q.receivers.pop() {
+                clear_queue_slot(tid, false);
+                if tid < MAX_TASKS {
+                    let t = task_mut(tid);
+                    if t.state == ST_BLOCKED {
+                        t.blk_kind = 0;
+                        t.result = u64::MAX;
+                        t.state = ST_RUNNABLE;
+                        rq_enqueue_locked(tid);
+                    }
+                }
+            } else { break; }
+        }
+    }
+}
+
+/// Remove `tid` from the endpoint sender/receiver wait-queue(s) it is currently
+/// queued on (a dying task must never be woken later). O(1): the task records
+/// the (at most two) endpoint object-table indices it was pushed onto, so we
+/// never scan all endpoints (issue #21).
+pub(crate) fn dequeue_from_eps(tid: usize) {
+    if tid == 0 || tid >= MAX_TASKS { return; }
+    unsafe {
+        let t = task_mut(tid);
+        let se = t.queued_send_ep;
+        if se != NO_EP {
+            if let Some(q) = epq_at(se as usize) { q.senders.remove(tid); }
+            t.queued_send_ep = NO_EP;
+        }
+        let re = t.queued_recv_ep;
+        if re != NO_EP {
+            if let Some(q) = epq_at(re as usize) { q.receivers.remove(tid); }
+            t.queued_recv_ep = NO_EP;
+        }
+        // Reply-cap model: if this task is waiting for a reply that a server
+        // already holds, the server's reply capability becomes invalid (its
+        // target is gone) — clear it so a late SYS_REPLY cannot deliver into a
+        // dead/reused TCB.
+        let srv = t.call_server;
+        t.call_server = -1;
+        if srv >= 0 && (srv as usize) < MAX_TASKS {
+            let st = task_mut(srv as usize);
+            if st.pending_reply_to == tid as i16 {
+                st.pending_reply_to = -1;
+                st.pending_reply_ep = 0;
             }
         }
     }
-    None
 }
 
-/// Release an EPS slot when its Endpoint object is destroyed.
-pub fn free_ep_slot(slot: usize) {
-    if slot < 192 || slot >= MAX_EP {
-        return;
-    }
-    let _l = crate::sync::SCHED.lock();
-    unsafe {
-        EPS[slot] = EMPTY_EP;
-        *EP_OWNED.as_mut_ptr().add(slot) = false;
-    }
-}
-
+/// Endpoint wait queues for endpoint argument `idx` (an Endpoint object id).
+/// Invalid/dead ids yield a private dummy queue; capability checks reject such
+/// ids at the syscall boundary before any queue operation.
 fn ep(idx: u64) -> &'static mut Endpoint {
-    // Endpoints are keyed by their rendezvous slot (< MAX_EP). Static endpoints
-    // use small ids directly; a dynamically-created Endpoint object (high id) is
-    // resolved to the EPS slot allocated at creation. Modulo would alias slots.
-    let key = resolve_ep(idx);
-    let i = (key as usize).min(MAX_EP - 1);
-    unsafe { &mut EPS[i] }
-}
-
-/// Resolve an IPC endpoint argument from user space to its rendezvous key. The
-/// kernel/test's static endpoints use small numbers (used directly); a
-/// dynamically-created Endpoint object has a high id (>= OBJ_ID_BASE) and is
-/// mapped to its allocated EPS slot. Calls from the kernel/test path (already
-/// small) pass through unchanged.
-pub fn resolve_ep(idx: u64) -> u64 {
-    // seL4 model: an endpoint argument is ALWAYS an Endpoint-object id, resolved
-    // to its EPS rendezvous slot. There are no legacy numeric endpoint ids.
-    match crate::object::endpoint_slot(idx) {
-        Some(s) => s as u64,
-        None => u64::MAX, // unknown endpoint -> never matches a valid slot (cap check fails)
+    match crate::object::endpoint_queue(idx) {
+        Some(q) => q,
+        None => unsafe { &mut *core::ptr::addr_of_mut!(DUMMY_EP) },
     }
 }
 
@@ -122,19 +124,12 @@ pub fn resolve_ep(idx: u64) -> u64 {
 /// the delivery badge so a receiver can identify the sender of a message on a
 /// shared endpoint (seL4-style).
 fn ep_cap_badge(tid: usize, idx: u64) -> u64 {
-    // O(1): the cap table maintains an endpoint-key -> badge index (maintained on
-    // mutation), so the send path reads the delivery badge with a single lookup
-    // instead of scanning the slot table.
-    let key = resolve_ep(idx) as usize;
-    task(tid).caps.ep_badge_of(key)
+    // Per-task endpoint index (endpoint id -> badge); small dynamic list.
+    task(tid).caps.ep_badge_of(idx)
 }
 
 fn check_ep_cap(tid: usize, idx: u64, need: Rights) -> bool {
-    // O(1): the cap table maintains an endpoint-key -> rights index (rebuilt on
-    // mutation), so authorization is a single lookup rather than a linear scan of
-    // all slots — the CNode-style fast path.
-    let want_key = resolve_ep(idx) as usize;
-    task(tid).caps.ep_rights_has(want_key, need)
+    task(tid).caps.ep_rights_has(idx, need)
 }
 
 /// Install a set of transferred caps into a task's table; record the first slot.
@@ -201,6 +196,11 @@ fn deliver(from: usize, rid: usize, msg: &Msg) {
     if msg.reply_to >= 0 {
         rt.pending_reply_to = msg.reply_to;
         rt.pending_reply_ep = msg.reply_ep;
+        // The caller now waits on this server's reply capability (no endpoint
+        // queue: seL4 reply-cap model).
+        if (msg.reply_to as usize) < MAX_TASKS {
+            task_mut(msg.reply_to as usize).call_server = rid as i16;
+        }
     }
     if msg.xfer.n > 0 {
         install_xfer(rid, &msg.xfer, from);
@@ -241,7 +241,7 @@ pub fn send_words(tid: usize, idx: u64, msg: Msg) {
             task_mut(tid).msg = msg;
             task_mut(tid).msg_nwords = msg.len;
             e.senders.push(tid);
-            task_mut(tid).queued_send_ep = ep_key(idx);
+            task_mut(tid).queued_send_ep = ep_obj_index(idx).map(|i| i as i32).unwrap_or(NO_EP);
             block_current(idx, 1);
         }
     }
@@ -278,10 +278,10 @@ pub fn recv_words(tid: usize, idx: u64, nwords: usize) -> u64 {
             let m = task(sid).msg;
             deliver(sid, tid, &m);
             // A plain sender is unblocked once its message is accepted. A CALLER
-            // (BLK_CALL) must NOT be woken here: it is waiting for the REPLY, not
+            // (BLK_REPLY) must NOT be woken here: it is waiting for the REPLY, not
             // for its request to be accepted. Waking it would make call_expect
             // return an empty result (the first-calls-return-0 bug).
-            if task(sid).blk_kind != BLK_CALL {
+            if task(sid).blk_kind != BLK_REPLY {
                 wake(sid);
             }
             return task(tid).result;
@@ -289,7 +289,7 @@ pub fn recv_words(tid: usize, idx: u64, nwords: usize) -> u64 {
         // No sender waiting: park the receiver, recording how many words it wants.
         task_mut(tid).msg_nwords = nwords.min(MSG_WORDS);
         e.receivers.push(tid);
-        task_mut(tid).queued_recv_ep = ep_key(idx);
+        task_mut(tid).queued_recv_ep = ep_obj_index(idx).map(|i| i as i32).unwrap_or(NO_EP);
         block_current(idx, 2);
     }
     schedule();
@@ -322,7 +322,7 @@ pub fn try_recv_words(tid: usize, idx: u64, out: &mut Msg, nwords: usize) -> usi
         // truncating a multi-word session request (op, args, buflen) to just op.
         task_mut(tid).msg_nwords = nwords.min(MSG_WORDS);
         deliver(sid, tid, &m);
-        if task(sid).blk_kind != BLK_CALL {
+        if task(sid).blk_kind != BLK_REPLY {
             wake(sid);
         }
         let n = task(tid).msg.len.min(nwords).min(MSG_WORDS);
@@ -352,30 +352,27 @@ pub fn call(tid: usize, send_ep: u64, reply_ep: u64, msg: Msg) -> u64 {
 pub fn reply(tid: usize, word: u64) -> bool {
     let mut msg = Msg::one(word);
     let mut target: i16 = -1;
-    let mut rep_ep: u64 = 0;
     {
         let _l = crate::sync::sched_lock();
         let t = task_mut(tid);
         target = t.pending_reply_to;
-        rep_ep = t.pending_reply_ep;
-        // Consume the binding: a second reply has nowhere to go.
+        // Consume the reply capability (one-shot, seL4 tcbReply): a second reply
+        // has nowhere to go.
         t.pending_reply_to = -1;
         t.pending_reply_ep = 0;
         if target < 0 {
             return false;
         }
-        // Remove the caller from the reply endpoint's receiver queue (it was
-        // pre-registered by call_expect) since we deliver directly, avoiding a
-        // stale queue entry.
-        let caller = target as usize;
-        ep(rep_ep).receivers.remove(caller);
-        clear_queue_slot(caller, false);
         // Deliver straight into the waiting caller's reply slot and wake it.
+        // The caller is NOT on any endpoint queue (reply-cap model).
+        let caller = target as usize;
         msg.badge = 0;
         msg.reply_to = -1;
         deliver(tid, caller, &msg);
         let ct = task_mut(caller);
-        if ct.state == ST_BLOCKED && ct.blk_kind == BLK_CALL {
+        if ct.call_server == tid as i16 { ct.call_server = -1; }
+        if ct.state == ST_BLOCKED && ct.blk_kind == BLK_REPLY {
+            ct.blk_kind = 0;
             ct.state = ST_RUNNABLE;
             rq_enqueue_locked(caller);
         }
@@ -409,16 +406,17 @@ pub fn reply_recv(tid: usize, recv_ep: u64, word: u64, nwords: usize) -> u64 {
         t.pending_reply_to = -1;
         t.pending_reply_ep = 0;
         let mut handoff: Option<usize> = None;
+        let _ = rep_ep;
         if target >= 0 {
             let caller = target as usize;
-            ep(rep_ep).receivers.remove(caller);
-            clear_queue_slot(caller, false);
             m.badge = 0;
             m.reply_to = -1;
             deliver(tid, caller, &m);
             let ct = task_mut(caller);
-            if ct.state == ST_BLOCKED && ct.blk_kind == BLK_CALL {
+            if ct.call_server == tid as i16 { ct.call_server = -1; }
+            if ct.state == ST_BLOCKED && ct.blk_kind == BLK_REPLY {
                 // Hand off to the caller so its Call returns immediately.
+                ct.blk_kind = 0;
                 ct.state = ST_RUNNABLE;
                 handoff = Some(caller);
             }
@@ -439,7 +437,7 @@ pub fn reply_recv(tid: usize, recv_ep: u64, word: u64, nwords: usize) -> u64 {
             } else {
                 task_mut(tid).msg_nwords = nwords.min(MSG_WORDS);
                 ep(recv_ep).receivers.push(tid);
-                task_mut(tid).queued_recv_ep = ep_key(recv_ep);
+                task_mut(tid).queued_recv_ep = ep_obj_index(recv_ep).map(|i| i as i32).unwrap_or(NO_EP);
                 block_current(recv_ep, 2);
             }
         }
@@ -497,8 +495,10 @@ pub fn call_expect_timeout(
         serial::write_str("[mk]   Call denied: missing cap\n");
         kill_current();
     }
-    // Stamp the message with a one-shot reply binding: the server can only reply
-    // to *this* caller on *this* reply endpoint (seL4 reply-capability model).
+    // Stamp the message with a one-shot REPLY CAPABILITY: the server receiving
+    // this message acquires the right to reply to *this* caller for this Call only
+    // (seL4 tcbReply model). The caller is NOT queued on the reply endpoint; the
+    // reply endpoint serves only as the authorization object for the reply cap.
     let mut msg = msg;
     msg.reply_to = tid as i16;
     msg.reply_ep = reply_ep;
@@ -510,39 +510,30 @@ pub fn call_expect_timeout(
     } else {
         crate::clock::now() + timeout_ticks
     };
+    task_mut(tid).call_server = -1;
     let mut fastpath_to: Option<usize> = None;
     {
         let _l = crate::sync::sched_lock();
-        // Pre-register as the reply receiver before sending, so the server's
-        // reply (which may happen immediately) finds us queued and can hand off
-        // to us directly without blocking. `reply_words` bounds the reply length.
         task_mut(tid).msg_nwords = reply_words;
-        {
-            let re = ep(reply_ep);
-            re.receivers.push(tid);
-            task_mut(tid).queued_recv_ep = ep_key(reply_ep);
-        }
         let e = ep(send_ep);
         if let Some(rid) = e.receivers.pop() {
-            // Server already waiting on the send endpoint: deliver and switch to
-            // it directly (the reply will fastpath back to us via reply_ep).
+            clear_queue_slot(rid, false);
+            // Server already waiting on the send endpoint: hand it the message
+            // (which installs the reply capability on its TCB) and switch to it.
             deliver(tid, rid, &msg);
             task_mut(rid).state = ST_RUNNABLE;
             fastpath_to = Some(rid);
-            // Mark ourselves blocked+call now (we're about to be switched out).
-            task_mut(tid).state = ST_BLOCKED;
-            task_mut(tid).blk_kind = BLK_CALL;
-            task_mut(tid).blk_ep = reply_ep;
         } else {
-            // Server not yet waiting: queue the message and block as a caller.
+            // Server not yet waiting: queue the message and block as a caller
+            // (BLK_REPLY, not on any endpoint queue until the server receives it).
             task_mut(tid).msg = msg;
             task_mut(tid).msg_nwords = reply_words;
             e.senders.push(tid);
-            task_mut(tid).queued_send_ep = ep_key(send_ep);
-            task_mut(tid).state = ST_BLOCKED;
-            task_mut(tid).blk_kind = BLK_CALL;
-            task_mut(tid).blk_ep = reply_ep;
+            task_mut(tid).queued_send_ep = ep_obj_index(send_ep).map(|i| i as i32).unwrap_or(NO_EP);
         }
+        task_mut(tid).state = ST_BLOCKED;
+        task_mut(tid).blk_kind = BLK_REPLY;
+        task_mut(tid).blk_ep = reply_ep;
     }
     if let Some(rid) = fastpath_to {
         switch_to(rid, false); // don't re-enqueue self; we're blocked for reply
@@ -631,8 +622,34 @@ pub fn exit_with(code: i64) -> ! {
         if c != 0 {
             // `c` is RUNNING (we are it): on no endpoint queue, so skip the
             // all-endpoints scan (it would mutate other cores' endpoint queues
-            // under this core's lock).
+            // under this core's lock). Still revoke any REPLY CAPABILITY we hold
+            // for an unanswered caller (seL4 reply-cap revocation), and cancel
+            // our own outstanding call if we were waiting for a reply.
             task_mut(c).exit_code = code;
+            let orphan = task(c).pending_reply_to;
+            task_mut(c).pending_reply_to = -1;
+            task_mut(c).pending_reply_ep = 0;
+            if orphan >= 0 {
+                let caller = orphan as usize;
+                let ct = task_mut(caller);
+                if ct.call_server == c as i16 { ct.call_server = -1; }
+                if ct.state == ST_BLOCKED && ct.blk_kind == BLK_REPLY {
+                    ct.call_status = CALL_STATUS_PEER_DIED;
+                    ct.result = u64::MAX;
+                    ct.blk_kind = 0;
+                    ct.state = ST_RUNNABLE;
+                    rq_enqueue_locked(caller);
+                }
+            }
+            let srv = task(c).call_server;
+            task_mut(c).call_server = -1;
+            if srv >= 0 && (srv as usize) < MAX_TASKS {
+                let st = task_mut(srv as usize);
+                if st.pending_reply_to == c as i16 {
+                    st.pending_reply_to = -1;
+                    st.pending_reply_ep = 0;
+                }
+            }
             task_mut(c).state = ST_DEAD;
             // Kill descendants: a zone manager exiting takes its zone subtree with
             // it (no orphan services surviving a dead manager).
@@ -654,7 +671,7 @@ pub fn exit_with(code: i64) -> ! {
 
 pub const BLK_WAIT: u8 = 3;
 pub const BLK_SLEEP: u8 = 4;
-pub const BLK_CALL: u8 = 6; // blocked in a Call() awaiting the reply on its reply ep
+pub const BLK_REPLY: u8 = 6; // blocked in a Call() awaiting its REPLY capability to be used
 
 /// Block until child `tid` exits; returns its exit code (or 0 if already dead).
 pub fn wait(tid: usize) -> i64 {
@@ -709,18 +726,29 @@ pub fn wake_sleepers() {
         // returns CALL_STATUS_TIMEOUT instead of blocking forever. This covers the
         // case where a server is wedged (alive but not replying) or a caller was
         // queued on an endpoint whose server is gone but not yet reclaimed.
-        if t.state == ST_BLOCKED && t.blk_kind == BLK_CALL && t.call_deadline != 0 && now >= t.call_deadline {
+        if t.state == ST_BLOCKED && t.blk_kind == BLK_REPLY && t.call_deadline != 0 && now >= t.call_deadline {
             t.call_deadline = 0;
             t.call_status = CALL_STATUS_TIMEOUT;
             t.result = u64::MAX;
             t.blk_kind = 0;
-            // Drop our stale reply-receiver registration so a late reply can't be
-            // mis-delivered into a now-runnable task.
-            let rep_ep = t.blk_ep;
-            if rep_ep != 0 {
-                ep(rep_ep).receivers.remove(i);
+            // Reply-cap model: revoke the server's outstanding reply capability
+            // for this call (if it already received the request) so a late
+            // SYS_REPLY cannot deliver into this now-runnable caller. If the
+            // request is still queued on the send endpoint, dequeue it.
+            let srv = t.call_server;
+            t.call_server = -1;
+            if srv >= 0 && (srv as usize) < MAX_TASKS {
+                let st = task_mut(srv as usize);
+                if st.pending_reply_to == i as i16 {
+                    st.pending_reply_to = -1;
+                    st.pending_reply_ep = 0;
+                }
             }
-            t.queued_recv_ep = NO_EP_SLOT;
+            let se = t.queued_send_ep;
+            if se != NO_EP {
+                unsafe { if let Some(q) = epq_at(se as usize) { q.senders.remove(i); } }
+                t.queued_send_ep = NO_EP;
+            }
             t.state = ST_RUNNABLE;
             rq_enqueue_locked(i);
         }

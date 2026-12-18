@@ -449,6 +449,51 @@ pub extern "C" fn idle_loop(_arg: u64) -> ! {
     }
 }
 
+
+/// Thread that blocks in SYS_RECV on the endpoint id in SHARED_WORD. Used to
+/// verify that destroying an endpoint wakes blocked waiters (seL4 abort).
+#[no_mangle]
+pub extern "C" fn blocked_recv_thread(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let ep = SHARED_WORD;
+        let r = sys1(SYS_RECV, ep);
+        SHARED_BUF[6] = r;
+        SHARED_BUF[7] = 1;
+        loop { sys0(SYS_YIELD); }
+    }
+}
+
+/// Thread that blocks in SYS_SEND on the endpoint id in SHARED_WORD.
+#[no_mangle]
+pub extern "C" fn blocked_send_thread(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let ep = SHARED_WORD;
+        sys2(SYS_SEND, ep, 0x5A);
+        SHARED_BUF[6] = 1;
+        loop { sys0(SYS_YIELD); }
+    }
+}
+
+
+/// Server that replies once normally, then tries a second SYS_REPLY: the reply
+/// capability is one-shot, so the second reply must fail (u64::MAX), which the
+/// thread reports via SHARED_BUF[6].
+#[no_mangle]
+pub extern "C" fn reply_twice_server(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let packed = SHARED_WORD;
+        let req = packed & 0xffff_ffff;
+        let _w = sys1(SYS_RECV, req);
+        sys1(SYS_REPLY, 8);
+        let second = sys1(SYS_REPLY, 9);
+        if second == u64::MAX { SHARED_BUF[6] = 1; }
+        loop { sys0(SYS_YIELD); }
+    }
+}
+
 /// Sends a single word to endpoint id in SHARED_WORD, then parks.
 #[no_mangle]
 pub extern "C" fn send_one_thread(_arg: u64) -> ! {
@@ -737,6 +782,116 @@ unsafe fn main() -> ! {
     check(bw == 0xBEEF_0000, "badge_msg_word");
     check(invoke0(inv_root(OBJ_MSG_BADGE)) == 0xBEEF, "msg_badge_received");
     check(invoke1(inv_root(TCB_TASK_KILL), tb) == 0, "badge_sender_kill");
+
+    // 4d) EPS object-ification: endpoints are object-table entries, not a fixed
+    //     EPS array. Create 200 live endpoints and verify all ids are distinct
+    //     and IPC on the last one still works; then destroy them all (cap
+    //     revocation by object id).
+    {
+        let mut ok = true;
+        let mut ids = [0u64; 200];
+        let mut caps = [0u64; 200];
+        for i in 0..200usize {
+            let e = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+            if e == u64::MAX { ok = false; break; }
+            let id = invoke0(inv(e, CAP_OBJID));
+            if id == u64::MAX { ok = false; break; }
+            for j in 0..i { if ids[j] == id { ok = false; } }
+            ids[i] = id; caps[i] = e;
+        }
+        check(ok, "endpoint_many_live_distinct");
+        if ok {
+            // send/recv roundtrip on the last of the 200 endpoints.
+            let lid = ids[199];
+            SHARED_WORD = lid;
+            SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
+            let tr = new_thread(blocked_recv_thread as usize as u64);
+            check(wait_blocked(tr), "endpoint_many_thread_parked");
+            let _ = invoke3(inv(caps[199], CAP_COPY), tr, R_RECV, 0);
+            thread_unpark(tr);
+            let mut spins = 0u64;
+            while thread_state(tr) != TASK_BLOCKED && spins < 5000 { sys0(SYS_YIELD); spins += 1; }
+            sys2(SYS_SEND, lid, 50);
+            spins = 0;
+            while SHARED_BUF[7] == 0 && spins < 20000 { sys0(SYS_YIELD); spins += 1; }
+            check(SHARED_BUF[7] == 1 && SHARED_BUF[6] == 50, "endpoint_many_roundtrip");
+            let _ = invoke1(inv_root(TCB_TASK_KILL), tr);
+        }
+        let mut all_gone = true;
+        for i in 0..200usize {
+            let _ = invoke1(inv_root(OBJ_DESTROY), ids[i]);
+            if invoke0(inv(caps[i], CAP_OBJID)) != u64::MAX { all_gone = false; }
+        }
+        check(all_gone, "endpoint_many_destroyed");
+    }
+
+    // 4e) Destroying an endpoint wakes blocked senders and receivers (seL4:
+    //     deleting an endpoint aborts its waiters) with u64::MAX.
+    {
+        let ep_d = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let ep_did = invoke0(inv(ep_d, CAP_OBJID));
+        SHARED_WORD = ep_did;
+        SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
+        let tr = new_thread(blocked_recv_thread as usize as u64);
+        check(wait_blocked(tr), "ep_destroy_recv_parked");
+        let _ = invoke3(inv(ep_d, CAP_COPY), tr, R_RECV, 0);
+        thread_unpark(tr);
+        let mut spins = 0u64;
+        while thread_state(tr) != TASK_BLOCKED && spins < 5000 { sys0(SYS_YIELD); spins += 1; }
+        check(thread_state(tr) == TASK_BLOCKED, "ep_destroy_recv_blocked");
+        let _ = invoke1(inv_root(OBJ_DESTROY), ep_did);
+        spins = 0;
+        while SHARED_BUF[7] == 0 && spins < 20000 { sys0(SYS_YIELD); spins += 1; }
+        check(SHARED_BUF[7] == 1, "ep_destroy_recv_woken");
+        check(SHARED_BUF[6] == u64::MAX, "ep_destroy_recv_eof");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), tr);
+
+        // Blocked sender is likewise woken.
+        let ep_s = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let ep_sid = invoke0(inv(ep_s, CAP_OBJID));
+        SHARED_WORD = ep_sid;
+        SHARED_BUF[6] = 0;
+        let ts2 = new_thread(blocked_send_thread as usize as u64);
+        check(wait_blocked(ts2), "ep_destroy_send_parked");
+        let _ = invoke3(inv(ep_s, CAP_COPY), ts2, R_SEND, 0);
+        thread_unpark(ts2);
+        spins = 0;
+        while thread_state(ts2) != TASK_BLOCKED && spins < 5000 { sys0(SYS_YIELD); spins += 1; }
+        check(thread_state(ts2) == TASK_BLOCKED, "ep_destroy_send_blocked");
+        let _ = invoke1(inv_root(OBJ_DESTROY), ep_sid);
+        spins = 0;
+        while SHARED_BUF[6] == 0 && spins < 20000 { sys0(SYS_YIELD); spins += 1; }
+        check(SHARED_BUF[6] == 1, "ep_destroy_send_woken");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), ts2);
+    }
+
+    // 4f) Reply-cap model: the reply capability is one-shot and held by the
+    //     server TCB; after a reply the server holds no cap (a second SYS_REPLY
+    //     fails) and the caller is not blocked on the reply endpoint queue.
+    {
+        // Already covered by 5): after call_reply the server's binding is consumed.
+        // Here verify a second SYS_REPLY from the same server fails.
+        // (5b's reply_recv_server replies repeatedly via REPLY_RECV; 5's call_server
+        // replies once per received call. A stray second SYS_REPLY must return
+        // u64::MAX -> server reports it through SHARED_BUF.)
+        let ep_c2 = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let ep_r2 = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let c2id = invoke0(inv(ep_c2, CAP_OBJID));
+        let r2id = invoke0(inv(ep_r2, CAP_OBJID));
+        SHARED_WORD = c2id | (r2id << 32);
+        SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
+        let ts3 = new_thread(reply_twice_server as usize as u64);
+        check(wait_blocked(ts3), "reply_twice_parked");
+        let _ = invoke3(inv(ep_c2, CAP_COPY), ts3, R_RECV, 0);
+        let _ = invoke3(inv(ep_r2, CAP_COPY), ts3, R_SEND, 0);
+        thread_unpark(ts3);
+        let r = sys3(SYS_CALL, c2id, r2id, 7);
+        check(r == 8, "reply_twice_call_ok");
+        let mut spins = 0u64;
+        while SHARED_BUF[6] == 0 && spins < 20000 { sys0(SYS_YIELD); spins += 1; }
+        check(SHARED_BUF[6] == 1, "reply_twice_second_reply_failed");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), ts3);
+    }
 
     // 4c) SENDV / RECVV / RECVV_NB (multi-word).
     let ep_v = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
