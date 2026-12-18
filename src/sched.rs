@@ -1556,6 +1556,15 @@ pub fn set_supervisor(child: usize, sup: usize, notif_slot: i16) -> bool {
     true
 }
 
+/// Clear a task's handler/supervisor binding (seL4: TCB with no fault handler).
+pub fn clear_supervisor(child: usize) {
+    if child == 0 || child >= MAX_TASKS { return; }
+    let _l = crate::sync::SCHED.lock();
+    let t = task_mut(child);
+    t.sup_tid = -1;
+    t.sup_notif = -1;
+}
+
 /// Register (or clear, ep_id=0) the fault endpoint of task `tid` (seL4
 /// TCB.SetFaultEndpoint). Caller holds SCHED via the wrapper.
 pub fn set_fault_endpoint(child: usize, ep_id: u64) -> bool {

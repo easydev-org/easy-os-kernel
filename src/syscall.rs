@@ -103,6 +103,13 @@ pub const TCB_M_CAP_GET_PRIORITY: u32 = 22;   // () -> priority
 pub const TCB_M_CAP_GET_AFFINITY: u32 = 23;   // () -> core (0xff = pooled)
 pub const TCB_M_CAP_SET_AFFINITY: u32 = 24;   // (core)
 pub const TCB_M_CAP_SET_SPACE: u32 = 25;      // (vspace cap slot)
+/// Tcb-cap authorized seL4 TCB operations on the bound task:
+pub const TCB_M_CAP_SET_TRAP_FRAME: u32 = 26; // (frame cap slot; u64::MAX clears)
+pub const TCB_M_CAP_SET_HANDLER: u32 = 27;    // (notif cap slot; u64::MAX clears)
+pub const TCB_M_CAP_READ_REGS: u32 = 28;      // (out ptr, count) -> nwords
+pub const TCB_M_CAP_WRITE_REGS: u32 = 29;     // (in ptr, count) -> nwords
+pub const TCB_M_CAP_SAVE_CALLER: u32 = 30;    // () -> reply cap slot in caller
+pub const TCB_M_CAP_RESUME: u32 = 31;         // () resume a parked delegated task
 // NOTE: root methods share ONE 32-bit method number space (the dispatch match
 // on `method` below picks ONE arm). These used to be 12..15, colliding with
 // UNTYPED_M_CREATE=12, REGION_M_CREATE=14 and VCPU_M_CREATE=10: TCB_
@@ -350,6 +357,12 @@ pub const OP_TCB_CAP_GET_AFFINITY: u64 = 189;
 pub const OP_TCB_CAP_SET_AFFINITY: u64 = 190;
 pub const OP_CAP_KIND: u64 = 191;
 pub const OP_TCB_CAP_SET_SPACE: u64 = 192;
+pub const OP_TCB_CAP_SET_TRAP_FRAME: u64 = 193;
+pub const OP_TCB_CAP_SET_HANDLER: u64 = 194;
+pub const OP_TCB_CAP_READ_REGS: u64 = 195;
+pub const OP_TCB_CAP_WRITE_REGS: u64 = 196;
+pub const OP_TCB_CAP_SAVE_CALLER: u64 = 197;
+pub const OP_TCB_CAP_RESUME: u64 = 198;
 pub const OP_UNTYPED_REVOKE: u64 = 184;
 pub const OP_SC_ADD_REFILL: u64 = 185;
 pub const OP_TCB_SC_REMAINING: u64 = 186;
@@ -623,6 +636,12 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_GET_AFFINITY) => op(tid, OP_TCB_CAP_GET_AFFINITY, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_AFFINITY) => op(tid, OP_TCB_CAP_SET_AFFINITY, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_SPACE) => op(tid, OP_TCB_CAP_SET_SPACE, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_TRAP_FRAME) => op(tid, OP_TCB_CAP_SET_TRAP_FRAME, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_HANDLER) => op(tid, OP_TCB_CAP_SET_HANDLER, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_READ_REGS) => op(tid, OP_TCB_CAP_READ_REGS, slot as u64, a1, a2, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_WRITE_REGS) => op(tid, OP_TCB_CAP_WRITE_REGS, slot as u64, a1, a2, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SAVE_CALLER) => op(tid, OP_TCB_CAP_SAVE_CALLER, slot as u64, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_RESUME) => op(tid, OP_TCB_CAP_RESUME, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_MAP) => op(tid, OP_VSPACE_MAP, slot as u64, a1, a2, a3, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP) => op(tid, OP_VSPACE_UNMAP, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_PROTECT) => op(tid, OP_VSPACE_PROTECT, slot as u64, a1, a2, 0, 0),
@@ -1824,6 +1843,81 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 },
                 _ => u64::MAX,
             }
+        }
+        OP_TCB_CAP_SET_TRAP_FRAME => {
+            // a0 = Tcb cap slot, a1 = caller's Frame cap slot (u64::MAX clears).
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
+            if a1 == u64::MAX { sched::set_trap_frame(target, 0); return 0; }
+            match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
+                    crate::cap::ObjKind::Frame(fid) => match crate::object::frame_info(fid) {
+                        Some(phys) => { if sched::set_trap_frame(target, phys) { 0 } else { u64::MAX } }
+                        None => u64::MAX,
+                    },
+                    _ => u64::MAX,
+                },
+                _ => u64::MAX,
+            }
+        }
+        OP_TCB_CAP_SET_HANDLER => {
+            // a0 = Tcb cap slot, a1 = caller's Notification cap slot (u64::MAX clears).
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
+            if a1 == u64::MAX {
+                sched::clear_supervisor(target);
+                0
+            } else if sched::set_supervisor(target, tid, a1 as i16) {
+                0
+            } else { u64::MAX }
+        }
+        OP_TCB_CAP_READ_REGS => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
+            let n = core::cmp::min(a2 as usize, crate::arch::TRAP_WORDS);
+            if n == 0 { return 0; }
+            match sched::delegated_frame(target) {
+                Some(w) => {
+                    if !write_user_words(tid, a1, &w, n) { return u64::MAX; }
+                    n as u64
+                }
+                None => u64::MAX,
+            }
+        }
+        OP_TCB_CAP_WRITE_REGS => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
+            let n = core::cmp::min(a2 as usize, crate::arch::TRAP_WORDS);
+            if n == 0 { return 0; }
+            let mut w = [0u64; sched::TF_PAGE_WORDS];
+            if !read_user_words(tid, a1, n, &mut w) { return u64::MAX; }
+            if sched::write_delegated_frame(target, &w, n) { n as u64 } else { u64::MAX }
+        }
+        OP_TCB_CAP_SAVE_CALLER => {
+            // Save the caller's reply binding for the task bound to this Tcb cap
+            // into the invoking task's table (seL4 TCB_SaveCaller on a TCB cap).
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
+            let t = sched::task_mut_ref(target);
+            if t.pending_reply_to < 0 { return u64::MAX; }
+            let caller = t.pending_reply_to;
+            let seq = t.pending_reply_seq;
+            t.pending_reply_to = -1;
+            t.pending_reply_ep = 0;
+            t.pending_reply_seq = 0;
+            match crate::object::create(crate::object::ObjType::Reply) {
+                Some(id) => {
+                    if !crate::object::reply_obj_set(id, caller, seq) { return u64::MAX; }
+                    match unsafe { sched::task_mut_ref(tid).caps.mint(
+                        crate::cap::ObjKind::Reply(id),
+                        crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT,
+                        0,
+                    ) } {
+                        Some(slot) => slot as u64,
+                        None => u64::MAX,
+                    }
+                }
+                None => u64::MAX,
+            }
+        }
+        OP_TCB_CAP_RESUME => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
+            if sched::resume_task(target) { 1 } else { 0 }
         }
         OP_CAP_KIND => {
             // a0 = invoked cap slot (unused), a1 = slot to identify.

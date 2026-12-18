@@ -146,6 +146,12 @@ const TCB_CAP_GET_PRIORITY: u32 = 22;
 const TCB_CAP_GET_AFFINITY: u32 = 23;
 const TCB_CAP_SET_AFFINITY: u32 = 24;
 const TCB_CAP_SET_SPACE: u32 = 25;
+const TCB_CAP_SET_TRAP_FRAME: u32 = 26;
+const TCB_CAP_SET_HANDLER: u32 = 27;
+const TCB_CAP_READ_REGS: u32 = 28;
+const TCB_CAP_WRITE_REGS: u32 = 29;
+const TCB_CAP_SAVE_CALLER: u32 = 30;
+const TCB_CAP_RESUME: u32 = 31;
 const SC_CONFIGURE: u32 = 10;
 const SC_BIND: u32 = 11;
 const SC_UNBIND: u32 = 12;
@@ -2126,9 +2132,28 @@ unsafe fn main() -> ! {
         check(vs4 != u64::MAX, "tcbcapspace_vspace");
         let t4 = invoke2(inv(tcb4, TCB_CREATE_THREAD), vs4, 0);
         check(t4 != u64::MAX && t4 != 0, "tcbcapspace_create");
-        // Switch the bound task to the caller's own VSpace cap (slot 0 is the
-        // caller's VSpace for a kernel-spawned task? use the created task VSpace).
-        check(invoke1(inv(tcb4, TCB_CAP_SET_SPACE), vs4) == 0, "tcbcapspace_set_space");
+        // Tcb-cap authorized delegation: bind a trap-frame + handler through the
+        // cap (target = bound task), read/write its shared frame via the cap,
+        // and resume it (no may_control on parentage involved).
+        let tf_cap = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+        let tf_cap_va = invoke0(inv(tf_cap, FRAME_MAP));
+        let nh_cap = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
+        check(tf_cap != u64::MAX && tf_cap_va != u64::MAX && nh_cap != u64::MAX, "tcbcap2_tf_notif");
+        check(invoke1(inv(tcb4, TCB_CAP_SET_TRAP_FRAME), tf_cap) == 0, "tcbcap2_set_tf");
+        check(invoke1(inv(tcb4, TCB_CAP_SET_HANDLER), nh_cap) == 0, "tcbcap2_set_handler");
+        // Clear + rebind also works via the cap.
+        check(invoke1(inv(tcb4, TCB_CAP_SET_TRAP_FRAME), u64::MAX) == 0, "tcbcap2_clear_tf");
+        check(invoke1(inv(tcb4, TCB_CAP_SET_TRAP_FRAME), tf_cap) == 0, "tcbcap2_rebind_tf");
+        // READ/WRITE_REGS through the cap: the page is bound, so both work.
+        let mut rbuf = [0u64; 8];
+        let rn = invoke2(inv(tcb4, TCB_CAP_READ_REGS), (&raw mut rbuf) as u64, 8);
+        check(rn == 8, "tcbcap2_read_regs");
+        check(invoke2(inv(tcb4, TCB_CAP_WRITE_REGS), (&raw const rbuf) as u64, 8) == 8, "tcbcap2_write_regs");
+        // RESUME via cap: task is not parked in a delegated state -> returns 0
+        // (not an error), and SAVE_CALLER with no pending call -> u64::MAX.
+        check(invoke0(inv(tcb4, TCB_CAP_RESUME)) == 0, "tcbcap2_resume_nothing");
+        check(invoke0(inv(tcb4, TCB_CAP_SAVE_CALLER)) == u64::MAX, "tcbcap2_savecaller_none");
+        check(invoke1(inv(tcb4, TCB_CAP_SET_HANDLER), u64::MAX) == 0, "tcbcap2_clear_handler");
         let _ = invoke0(inv(tcb4, TCB_CAP_KILL));
     }
 

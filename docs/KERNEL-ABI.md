@@ -345,7 +345,11 @@ instead of faulting in kernel mode.
   `TCB_M_CAP_SUSPEND` (20). Cap-authority getters: `TCB_M_CAP_GET_TLS` (21),
   `TCB_M_CAP_GET_PRIORITY` (22), `TCB_M_CAP_GET_AFFINITY` (23),
   `TCB_M_CAP_SET_AFFINITY` (24, core or 0xff), `TCB_M_CAP_SET_SPACE` (25,
-  VSpace cap slot — switch the bound task's address space). `CAP_M_KIND` (0x1010, slot) is
+  VSpace cap slot — switch the bound task's address space),
+  `TCB_M_CAP_SET_TRAP_FRAME` (26, frame cap slot; `u64::MAX` clears),
+  `TCB_M_CAP_SET_HANDLER` (27, notif cap slot; `u64::MAX` clears),
+  `TCB_M_CAP_READ_REGS` (28, out ptr, count), `TCB_M_CAP_WRITE_REGS` (29, in
+  ptr, count), `TCB_M_CAP_SAVE_CALLER` (30), `TCB_M_CAP_RESUME` (31). `CAP_M_KIND` (0x1010, slot) is
   the debug capability-identify operation (seL4 `DebugCapIdentify` style):
   returns 0 empty, 1 endpoint, 2 notification, 3 frame, 4 tcb, 5 schedcontext,
   6 vspace, 7 untyped, 8 cnode, 9 reply, 10 device, 11 shared page/region,
