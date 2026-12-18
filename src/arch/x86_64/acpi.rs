@@ -24,6 +24,45 @@ fn checksum_ok(addr: u64, len: usize) -> bool {
     sum == 0
 }
 
+/// Cached CPU topology from ACPI MADT (parsed once before pmm::init hands out
+/// the top-of-RAM ACPI tables as free frames, which would overwrite them).
+static mut TOPO_COUNT: usize = 0;
+static mut TOPO_IDS: [u8; MAX_CPUS] = [0; MAX_CPUS];
+static mut TOPO_LAPIC: u64 = 0;
+
+pub fn probe_topology(rsdp: u64) -> bool {
+    if let Some(t) = parse(rsdp) {
+        unsafe {
+            TOPO_COUNT = t.cpu_count.min(MAX_CPUS);
+            TOPO_IDS = t.local_apic_ids;
+            TOPO_LAPIC = t.lapic_base;
+        }
+        return true;
+    }
+    // Fallback: qemu microvm puts the ACPI tables at the very top of RAM; a
+    // large initrd loaded there can overwrite the MADT before the kernel runs.
+    // CPUID topology leaves still report the logical CPU count, and QEMU/KVM
+    // assigns consecutive APIC IDs 0..N-1 (BSP = 0), so the APIC ID list is
+    // the index range.
+    let (n, bsp) = crate::cpu::cpuid_topology();
+    if n > 1 && bsp == 0 {
+        unsafe {
+            TOPO_COUNT = n.min(MAX_CPUS);
+            for i in 0..TOPO_COUNT { TOPO_IDS[i] = i as u8; }
+            TOPO_LAPIC = 0xfee0_0000;
+        }
+        serial::write_str("[mk]   ACPI MADT unavailable; CPUID topology cpus=");
+        serial::write_u32(n as u32);
+        serial::write_str("\n");
+        true
+    } else {
+        false
+    }
+}
+pub fn topo_count() -> usize { unsafe { TOPO_COUNT } }
+pub fn topo_ids() -> [u8; MAX_CPUS] { unsafe { TOPO_IDS } }
+pub fn topo_lapic_base() -> u64 { unsafe { TOPO_LAPIC } }
+
 /// Parse ACPI to discover CPUs. `rsdp` is the physical RSDP address from PVH.
 pub fn parse(rsdp: u64) -> Option<Topology> {
     if rsdp == 0 {
@@ -36,15 +75,13 @@ pub fn parse(rsdp: u64) -> Option<Topology> {
     let rev = rd8(rsdp + 15);
     let mut xsdt = 0u64;
     if rev >= 2 {
-        // XSDT address (u64) at offset 24
+        // ACPI 2.0+ RSDP: XSDT address is a 63-bit field at offset 24.
         let lo = rd32(rsdp + 24) as u64;
         let hi = rd32(rsdp + 28) as u64;
         xsdt = lo | (hi << 32);
     } else {
-        // RSDT (u32) at offset 16
-        let lo = rd32(rsdp + 16) as u64;
-        let hi = rd32(rsdp + 20) as u64;
-        xsdt = lo | (hi << 32);
+        // ACPI 1.0 RSDT address: a single 32-bit cell at offset 16.
+        xsdt = rd32(rsdp + 16) as u64;
     }
     if xsdt == 0 {
         return None;

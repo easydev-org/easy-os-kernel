@@ -31,6 +31,15 @@ pub fn wake_core(_core: usize) {}
 pub fn set_gs_core(_core: usize) {}
 pub fn set_syscall_rsp(_core: usize, _top: u64) {}
 pub fn gs_rsp_addr(_core: usize) -> u64 { 0 }
+pub static AP_ONLINE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub fn online_cores() -> usize { 1 + AP_ONLINE.load(core::sync::atomic::Ordering::SeqCst) }
+
+#[repr(C, align(16))]
+pub struct ApStack(pub [u8; 32768]);
+#[no_mangle]
+#[used]
+pub static mut AP_STACKS: [ApStack; MAX_CPUS] = [const { ApStack([0u8; 32768]) }; MAX_CPUS];
+
 pub fn bring_up(_ids: &[u8], _bsp_id: u8) -> usize { 1 }
 
 /// TLB shootdown IPI = machine software interrupt (MSI), mcause
@@ -57,7 +66,8 @@ pub fn send_tlb_shootdown(core: usize) {
 }
 
 pub fn clear_ipi() {
-    unsafe { core::ptr::write_volatile(CLINT as *mut u32, 0); }
+    let c = crate::arch::riscv64::smp::this_cpu();
+    unsafe { core::ptr::write_volatile((CLINT + 4 * c) as *mut u32, 0); }
 }
 
 /// Flush this hart's TLB for the current address space (called from the MSI

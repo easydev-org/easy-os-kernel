@@ -33,6 +33,22 @@ pub fn wake_core(_core: usize) {}
 pub fn set_gs_core(_core: usize) {}
 pub fn set_syscall_rsp(_core: usize, _top: u64) {}
 pub fn gs_rsp_addr(_core: usize) -> u64 { 0 }
+/// Number of APs that have finished their per-core bring-up.
+pub static AP_ONLINE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub fn online_cores() -> usize { 1 + AP_ONLINE.load(core::sync::atomic::Ordering::SeqCst) }
+
+/// Per-core kernel stacks for APs (32 KiB each). BSP uses `_stack_top` from the
+/// linker script; APs pick their slot from MPIDR in `_start` before any Rust runs.
+#[repr(C, align(16))]
+pub struct ApStack(pub [u8; 32768]);
+#[no_mangle]
+#[used]
+pub static mut AP_STACKS: [ApStack; MAX_CPUS] = [const { ApStack([0u8; 32768]) }; MAX_CPUS];
+pub const AP_STACK_SIZE: usize = 32768;
+
+/// BSP releases the APs once the kernel page tables + scheduler are set up.
+pub fn release_aps() { AP_GO.store(true, core::sync::atomic::Ordering::SeqCst); }
+
 pub fn bring_up(_ids: &[u8], _bsp_id: u8) -> usize { 1 }
 
 /// TLB shootdown SGI (GICv2 software-generated interrupt). The IRQ handler in
@@ -52,6 +68,9 @@ pub fn send_tlb_shootdown(core: usize) {
     // GICD_SGIR (0xF00): TargetListFilter=0b00 (use CPU list in bits 23:16),
     // SGIINTID=TLB_SHOOTDOWN_SGI in bits 3:0. Each core is addressed by its bit
     // `core` in the CPU list (GICv2 "list of CPUs" encoding: bit N = CPU N).
+    // GICv2 GICD_SGIR: TargetListFilter=00 (list of targets in bits 23:16).
+    // Each CPU interface is addressed by its own ID bit (cpu interface ID ==
+    // MPIDR.aff0 on qemu virt, i.e. the core index).
     let target = 1u32 << (core & 7);
     unsafe {
         core::arch::asm!("dsb sy", options(nomem, nostack));

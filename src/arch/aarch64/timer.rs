@@ -62,6 +62,27 @@ pub fn rearm() {
 }
 
 /// Full bring-up: GIC init + arm CNTP + unmask IRQs (DAIF.I). Call once at boot.
+/// Per-CPU GICv2 interface setup for an AP: enable the banked CPU interface and
+/// its priority mask. The distributor-side enables (SGI 1, CNTP/CNTV PPIs) are
+/// global and already done by the BSP in `gic_init()`.
+pub fn gic_init_cpu() {
+    unsafe {
+        core::ptr::write_volatile((GICC + 0x004) as *mut u32, 0xff);
+        core::ptr::write_volatile((GICC + 0x008) as *mut u32, 0);
+        core::ptr::write_volatile((GICC + 0x000) as *mut u32, 1);
+        core::arch::asm!("dsb sy", "isb");
+    }
+}
+
+/// Per-CPU timer setup for an AP: enable the CNTP timer and arm the first
+/// period. NN
+pub fn init_cpu() {
+    unsafe {
+        core::arch::asm!("msr cntp_ctl_el0, {}", in(reg) 1u64, options(nomem, nostack));
+    }
+    rearm();
+}
+
 pub fn bring_up() {
     gic_init();
     unsafe {

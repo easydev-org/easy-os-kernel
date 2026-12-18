@@ -14,6 +14,10 @@ core::arch::global_asm!(r#"
 .global _start
 _start:
     msr daifset, #0xf
+    // Every core (BSP + APs) enters here: qemu -machine virt,secure=on starts all
+    // of them at the reset vector in EL3. Read MPIDR.aff0 (core index) early.
+    mrs x10, mpidr_el1
+    and x10, x10, #0xff
     mov x0, #0x430
     msr scr_el3, x0
     mov x0, #0x3c5
@@ -25,14 +29,28 @@ el1_entry:
     mov x0, #(3 << 20)
     msr cpacr_el1, x0
     isb
-    ldr x1, =_stack_top
-    mov sp, x1
     ldr x1, =_vectors
     msr vbar_el1, x1
     isb
+    cbnz x10, ap_entry_asm
+    ldr x1, =_stack_top
+    mov sp, x1
     bl kmain_arm
 1:  wfe
     b 1b
+
+// Application-processor entry (EL1): per-core stack from AP_STACKS[core], then
+// the Rust per-core bring-up (MMU + GIC + timer + scheduler loop).
+ap_entry_asm:
+    ldr x1, =AP_STACKS
+    mov x2, #32768
+    add x1, x1, x2
+    mul x2, x10, x2
+    add sp, x1, x2
+    mov x0, x10
+    bl ap_entry_arm
+2:  wfe
+    b 2b
 
     .balign 2048
 _vectors:
@@ -170,12 +188,22 @@ const D_AF: u64 = 1 << 10;
 const D_SH: u64 = 3 << 8;
 const D_NORMAL: u64 = 1 << 2;
 
+/// Shared kernel page-table root (set by the BSP in `mmu_on`). APs load the
+/// same root into their TTBR0 so kernel identity mappings and every task's
+/// VSpace views are identical on all cores.
+pub static KERNEL_ROOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 unsafe fn mmu_on() {
     // mmu_on_t0sz16: 4-level page tables (L0-top) with T0SZ=16 (48-bit VA) so the
     // user VA base 0x80_0000_0000 (512 GiB) is reachable AND the low identity map
     // (kernel at 0x4000_0000, UART/GIC MMIO) still works. new_kernel_space builds
     // L0[0]->L1 with 1 GiB blocks: L1[0]=0..1GiB device, L1[1]=1..2GiB normal (kernel).
     let root = crate::arch::aarch64::paging::new_kernel_space();
+    KERNEL_ROOT.store(root, core::sync::atomic::Ordering::SeqCst);
+    mmu_on_root(root);
+}
+
+unsafe fn mmu_on_root(root: u64) {
     const MAIR: u64 = 0x00FF;
     // T0SZ=16 -> 48-bit VA, 4 levels; IRGN0/ORGN0=WB, SH0=inner; IPS=40-bit.
     const TCR: u64 = 16 | (1 << 8) | (1 << 10) | (3 << 12) | (2u64 << 32);
@@ -186,6 +214,32 @@ unsafe fn mmu_on() {
         "orr x0, x0, #1", "msr sctlr_el1, x0", "isb",
         m = in(reg) MAIR, t = in(reg) TCR, l = in(reg) root,
     );
+}
+
+/// Per-core bring-up for an application processor (called from `_start` in EL1
+/// on every non-BSP core): waits until the BSP has built the shared kernel page
+/// tables, turns on the MMU with that root, waits for the scheduler release
+/// (`AP_GO`), sets up the banked GIC interface + generic timer, and enters the
+/// per-core scheduler loop.
+#[no_mangle]
+pub extern "C" fn ap_entry_arm(core: u64) -> ! {
+    use core::sync::atomic::Ordering;
+    let c = (core as usize) & 7;
+    loop {
+        if KERNEL_ROOT.load(Ordering::SeqCst) != 0 { break; }
+        unsafe { core::arch::asm!("yield", options(nomem, nostack)); }
+    }
+    unsafe {
+        mmu_on_root(KERNEL_ROOT.load(Ordering::SeqCst));
+        crate::arch::aarch64::cpu::enable_fpu();
+        crate::arch::aarch64::timer::gic_init_cpu();
+        crate::arch::aarch64::timer::init_cpu();
+    }
+    while !crate::smp::AP_GO.load(Ordering::SeqCst) {
+        unsafe { core::arch::asm!("yield", options(nomem, nostack)); }
+    }
+    crate::arch::aarch64::smp::AP_ONLINE.fetch_add(1, Ordering::SeqCst);
+    crate::sched::ap_scheduler_loop(c);
 }
 
 fn trapwords_arm(f: &TrapFrame) -> [u64; crate::sched::TF_PAGE_WORDS] {
@@ -314,6 +368,7 @@ pub extern "C" fn kmain_arm() -> ! {
         crate::serial::write_u32(crate::platform::slot_count() as u32);
 
         crate::serial::write_str("\nRUST-MK-ARM-OK\n");
+        crate::arch::aarch64::smp::AP_GO.store(true, core::sync::atomic::Ordering::SeqCst);
         el0_ping_selftest();
     }
     loop { unsafe { core::arch::asm!("wfe", options(nomem, nostack)); } }

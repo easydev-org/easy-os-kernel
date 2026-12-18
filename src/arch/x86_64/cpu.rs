@@ -20,6 +20,49 @@ pub fn interrupts_enabled() -> bool {
     f & (1 << 9) != 0
 }
 
+/// Raw CPUID leaf/subleaf -> (eax, ebx, ecx, edx).
+#[inline]
+pub fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
+    let mut b: u32 = 0;
+    let a: u32; let c: u32; let d: u32;
+    unsafe {
+        asm!(
+            "push rbx",
+            "cpuid",
+            "mov [{p}], ebx",
+            "pop rbx",
+            p = in(reg) &mut b as *mut u32,
+            inout("eax") leaf => a,
+            inout("ecx") sub => c,
+            out("edx") d,
+            options(nostack),
+        );
+    }
+    (a, b, c, d)
+}
+
+/// Number of logical CPUs from CPUID topology leaves (leaf 0x1f, else 0xb),
+/// encoded as (logical_per_package, bsp_initial_apic_id). Fallback for when the
+/// ACPI MADT is unavailable (e.g. overwritten by a large initrd at the top of
+/// RAM in qemu microvm).
+pub fn cpuid_topology() -> (usize, u8) {
+    let leaf = if cpuid(0, 0).0 >= 0x1f { 0x1f } else { 0xb };
+    let mut total = 0usize;
+    let mut sub = 0u32;
+    loop {
+        let (_, b, c, _) = cpuid(leaf, sub);
+        let level_type = (c >> 8) & 0xff;
+        let ncpus = (b & 0xffff) as usize;
+        if ncpus == 0 { break; }
+        if level_type == 0 || (c & 0xff00) == 0 { total = ncpus; }
+        sub += 1;
+        if sub > 4 { break; }
+    }
+    if total == 0 { total = 1; }
+    let bsp_apic = (cpuid(1, 0).1 >> 24) as u8;
+    (total, bsp_apic)
+}
+
 /// Enable the FPU/SSE for kernel and user mode: CR0.MP=1, CR0.NE=1 (native #MF),
 /// CR0.EM=0, CR0.TS=0, CR4.OSFXSR=1, CR4.OSXMMEXCPT=1. Required before any
 /// `fxsave`/`fxrstor` (per-task FPU context) or SSE instruction. Safe to call on

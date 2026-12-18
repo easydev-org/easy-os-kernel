@@ -54,7 +54,7 @@ case "$ARCH" in
     if [ -z "$KERNEL_OVERRIDE" ]; then
       bash "$EASY_KERNEL/scripts/build-full-arch.sh" aarch64 "$KERNEL" >/dev/null
     fi
-    QARGS="-machine virt,secure=on -cpu cortex-a57 -m 256M"
+    QARGS="-machine virt,secure=on -cpu cortex-a57 -smp 2 -m 256M"
     LOG="$OUT/serial-aarch64.log"
     ;;
   riscv64)
@@ -65,7 +65,7 @@ case "$ARCH" in
     if [ -z "$KERNEL_OVERRIDE" ]; then
       bash "$EASY_KERNEL/scripts/build-full-arch.sh" riscv64 "$KERNEL" >/dev/null
     fi
-    QARGS="-machine virt -bios none -m 512M"
+    QARGS="-machine virt -bios none -smp 2 -m 512M"
     LOG="$OUT/serial-riscv64.log"
     ;;
   *) echo "unknown arch $ARCH (x86_64|aarch64|riscv64)" >&2; exit 2 ;;
@@ -76,6 +76,7 @@ rustc --edition 2021 --target "$TARGET" \
   -C panic=abort -C opt-level=2 -C relocation-model=pic \
   -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-no-pie \
   -C link-arg="--image-base=$BASE" -C link-arg=--build-id=none \
+  -C link-arg=-s \
   -o "$ELF" ktest/src/main.rs
 
 if [ "$ARCH" = x86_64 ]; then
@@ -93,14 +94,14 @@ else
     INITRD=0x44000000; DTB_ADDR=0x48000000
     # Use qemu's own virt DTB (it contains the virtio_mmio nodes the kernel's
     # platform scan enumerates) and patch in /chosen linux,initrd-start/end.
-    qemu-system-aarch64 -machine virt,secure=on,dumpdtb="$W/base.dtb" -cpu cortex-a57 -m 256M -nographic >/dev/null 2>&1 || true
+    qemu-system-aarch64 -machine virt,secure=on,dumpdtb="$W/base.dtb" -cpu cortex-a57 -smp 2 -m 256M -nographic >/dev/null 2>&1 || true
     dtc -I dtb -O dts "$W/base.dtb" -o "$W/base.dts" 2>/dev/null
     sed "s|chosen {|chosen { linux,initrd-start = <0x44000000>; linux,initrd-end = <0x$(printf %x $((INITRD + SZ)))>;|" \
       "$W/base.dts" > "$W/t.dts"
     dtc -I dts -O dtb "$W/t.dts" -o "$W/t.dtb" 2>/dev/null
   else
     INITRD=0x84000000; DTB_ADDR=0x87000000
-    qemu-system-riscv64 -machine virt,dumpdtb="$W/base.dtb" -bios none -m 512M >/dev/null 2>&1 || true
+    qemu-system-riscv64 -machine virt,dumpdtb="$W/base.dtb" -bios none -smp 2 -m 512M >/dev/null 2>&1 || true
     dtc -I dtb -O dts "$W/base.dtb" -o "$W/base.dts" 2>/dev/null
     sed "s|chosen {|chosen { linux,initrd-start = <0x84000000>; linux,initrd-end = <0x$(printf %x $((INITRD + SZ)))>;|" \
       "$W/base.dts" > "$W/t.dts"

@@ -12,7 +12,11 @@ const TIMEBASE: u64 = 10_000_000;
 fn period(hz: u32) -> u64 { if hz > 0 { TIMEBASE / hz as u64 } else { TIMEBASE / 100 } }
 
 fn mtime() -> u64 { unsafe { core::ptr::read_volatile(MTIME as *const u64) } }
-fn set_cmp(v: u64) { unsafe { core::ptr::write_volatile(MTIMECMP0 as *mut u64, v) } }
+/// Each hart has its own mtimecmp at CLINT+0x4000+8*hart (hart 0 = MTIMECMP0).
+fn set_cmp_for(core: usize, v: u64) {
+    unsafe { core::ptr::write_volatile((MTIMECMP0 + 8 * (core & 7)) as *mut u64, v) }
+}
+fn set_cmp(v: u64) { set_cmp_for(crate::arch::riscv64::smp::this_cpu(), v) }
 
 pub fn init(hz: u32) {
     set_cmp(mtime() + period(hz));
@@ -35,6 +39,12 @@ pub fn irq_eoi(_iar: u32) {}
 pub fn rearm() { set_cmp(mtime() + period(100)); }
 
 /// Full bring-up: enable MTIE + arm the comparator. IRQs are unmasked by sched::run.
+/// Per-hart timer setup for an AP: arm this hart's comparator + enable MTIE.
+pub fn init_cpu() {
+    set_cmp(mtime() + period(100));
+    unsafe { core::arch::asm!("csrs mie, {}", in(reg) (1u64 << 7), options(nomem, nostack)); }
+}
+
 pub fn bring_up() {
     init(100);
     crate::arch::riscv64::smp::init_ipi();

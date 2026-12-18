@@ -72,6 +72,11 @@ pub const TCB_M_SET_PRIORITY: u32 = 61;
 pub const TCB_M_SET_SCHED_CONTEXT: u32 = 62;
 pub const TCB_M_TICKS_RUN: u32 = 63;
 pub const TCB_M_DISABLE_FPU: u32 = 64;
+/// Topology / placement mechanisms (seL4_TCB_SetAffinity + read-only queries so
+/// a ring-3 scheduler policy can see the CPU topology and where it runs).
+pub const TCB_M_SET_AFFINITY: u32 = 65; // (tid, cpu) pin task to core (0xff = pooled)
+pub const TCB_M_CPU_COUNT: u32 = 66;    // () -> number of online cores
+pub const TCB_M_CORE_ID: u32 = 67;      // () -> core the caller is running on
 pub const TCB_M_RESUME_WAIT: u32 = 60;
 pub const TCB_M_THREAD_CREATE: u32 = 16;
 pub const TCB_M_THREAD_PARK: u32 = 17;
@@ -244,6 +249,9 @@ pub const OP_TCB_TASK_EXIT_CODE: u64 = 151;
 /// (removes a scheduler round-trip per delegated syscall).
 pub const OP_TCB_RESUME_WAIT: u64 = 152;
 pub const OP_VSPACE_SPLIT: u64 = 153;
+pub const OP_SET_AFFINITY: u64 = 154;
+pub const OP_CPU_COUNT: u64 = 155;
+pub const OP_CORE_ID: u64 = 156;
 
 /// Per-CPU syscall counts (plain, lock-free).
 pub static mut SYSCALLS_PERCPU: [u64; crate::smp::MAX_CPUS] = [0; crate::smp::MAX_CPUS];
@@ -465,6 +473,9 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             TCB_M_SET_SCHED_CONTEXT => op(tid, OP_SET_SCHED_CONTEXT, a1, a2, a3, 0, 0),
             TCB_M_TICKS_RUN => op(tid, OP_TICKS_RUN, a1, 0, 0, 0, 0),
             TCB_M_DISABLE_FPU => op(tid, OP_DISABLE_FPU, 0, 0, 0, 0, 0),
+            TCB_M_SET_AFFINITY => op(tid, OP_SET_AFFINITY, a1, a2, 0, 0, 0),
+            TCB_M_CPU_COUNT => op(tid, OP_CPU_COUNT, 0, 0, 0, 0, 0),
+            TCB_M_CORE_ID => op(tid, OP_CORE_ID, 0, 0, 0, 0, 0),
             _ => unknown_method(method),
         };
     }
@@ -1252,6 +1263,21 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             }
         }
         OP_MSG_BADGE => unsafe { sched::task_mut_ref(tid).last_badge },
+        OP_SET_AFFINITY => {
+            // a0 = target tid, a1 = core (0..online_cores or 0xff = pooled).
+            let target = a0 as usize;
+            let cpu = a1;
+            let n = crate::smp::online_cores() as u64;
+            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target)
+                || !(cpu < n || cpu == 0xff) {
+                u64::MAX
+            } else {
+                sched::set_pref_cpu(target, cpu as u8);
+                0
+            }
+        }
+        OP_CPU_COUNT => crate::smp::online_cores() as u64,
+        OP_CORE_ID => crate::smp::this_cpu() as u64,
         OP_SET_PRIORITY => {
             // rdi = target tid, rsi = priority (0 = highest). Affects scheduling
             // order on the target's run-queue; same-prio tasks stay round-robin.

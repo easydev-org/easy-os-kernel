@@ -485,8 +485,12 @@ pub fn map_user_ex(root: u64, vaddr: u64, paddr: u64, write: bool, exec: bool) -
 }
 
 /// Enable Sv39 paging: build a fresh root (1 GiB identity), install satp, sfence.
+/// Shared Sv39 root (set by the BSP in `mmu_on`); AP harts load the same satp.
+pub static KERNEL_ROOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 pub fn mmu_on() {
     let root = new_kernel_space();
+    KERNEL_ROOT.store(root, core::sync::atomic::Ordering::SeqCst);
     unsafe { load_cr3(root); }
 }
 

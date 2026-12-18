@@ -87,6 +87,9 @@ pub fn bump_core_work(core: usize) {
     CORE_WORK[core & (MAX_CPUS - 1)].0.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Number of online cores (BSP + APs that reached their scheduler loop).
+pub fn online_cores() -> usize { 1 + AP_COUNT.load(Ordering::SeqCst) }
+
 pub fn cores_active() -> usize {
     let mut n = 0;
     for i in 0..MAX_CPUS {

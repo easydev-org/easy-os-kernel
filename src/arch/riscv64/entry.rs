@@ -13,9 +13,11 @@ core::arch::global_asm!(r#"
 .section .text.boot, "ax"
 .global _start
 _start:
-    // Only hart 0 boots; park the rest (mhartid in a0 is not meaningful for smp yet).
-    csrr t0, mhartid
-    bnez t0, park
+    // Every hart (BSP + APs) enters here in M-mode when qemu boots with
+    // -bios none. Hart 0 is the BSP; the rest set up a per-hart stack + mtvec
+    // and wait for the BSP to release them (`ap_entry_rv`).
+    csrr s1, mhartid
+    bnez s1, ap_start_asm
     // sp = _stack_top; also keep it in mscratch so trap_vector can swap to a
     // kernel stack when a trap arrives from U-mode (riscv has no automatic
     // kernel-stack switch, unlike x86 TSS / aarch64 SP_EL1).
@@ -40,6 +42,25 @@ _start:
 park:
 1:  wfi
     j 1b
+
+    // AP hart entry (M-mode): per-hart stack from AP_STACKS[hart], own mtvec,
+    // PMP open, then Rust per-core bring-up.
+ap_start_asm:
+    la sp, AP_STACKS
+    li t0, 32768
+    add sp, sp, t0
+    mul t1, s1, t0
+    add sp, sp, t1
+    la t0, trap_vector
+    csrw mtvec, t0
+    li t0, 0x3FFFFFFFFFFFFFFF
+    csrw pmpaddr0, t0
+    li t0, 0x1F
+    csrw pmpcfg0, t0
+    mv a0, s1
+    call ap_entry_rv
+2:  wfi
+    j 2b
 
     .balign 4
 trap_vector:
@@ -273,6 +294,31 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
     loop { unsafe { core::arch::asm!("wfi", options(nomem, nostack)); } }
 }
 
+/// Per-hart bring-up for an application hart (called from `ap_start_asm` in
+/// M-mode): waits for the BSP's Sv39 root, loads the same satp, enables FP,
+/// arms this hart's CLINT timer comparator, waits for `AP_GO`, then enters the
+/// per-core scheduler loop. The hart id is used as the core index.
+#[no_mangle]
+pub extern "C" fn ap_entry_rv(hart: u64) -> ! {
+    use core::sync::atomic::Ordering;
+    let c = (hart as usize) & 7;
+    loop {
+        if crate::arch::riscv64::paging::KERNEL_ROOT.load(Ordering::SeqCst) != 0 { break; }
+        unsafe { core::arch::asm!("pause", options(nomem, nostack)); }
+    }
+    unsafe {
+        crate::arch::riscv64::paging::load_cr3(crate::arch::riscv64::paging::KERNEL_ROOT.load(Ordering::SeqCst));
+    }
+    crate::arch::riscv64::cpu::enable_fpu();
+    crate::arch::riscv64::timer::init_cpu();
+    crate::arch::riscv64::smp::init_ipi();
+    while !crate::smp::AP_GO.load(Ordering::SeqCst) {
+        unsafe { core::arch::asm!("pause", options(nomem, nostack)); }
+    }
+    crate::arch::riscv64::smp::AP_ONLINE.fetch_add(1, Ordering::SeqCst);
+    crate::sched::ap_scheduler_loop(c);
+}
+
 #[no_mangle]
 pub extern "C" fn kmain_rv(dtb_arg: usize) -> ! {
     // qemu -bios none gives a1=0; fall back to the loader-pinned DTB address.
@@ -304,6 +350,7 @@ pub extern "C" fn kmain_rv(dtb_arg: usize) -> ! {
     crate::serial::write_str(if crate::heap::selftest() { "PASS" } else { "FAIL" });
     crate::serial::write_str("\nRUST-MK-RV-OK\n");
     crate::arch::riscv64::timer::bring_up();
+    crate::arch::riscv64::smp::AP_GO.store(true, core::sync::atomic::Ordering::SeqCst);
     match crate::boot::module(0, 0) {
         Some((pa, sz)) => {
             crate::serial::write_str("[mk-rv] booting root task from initrd\n");

@@ -62,6 +62,9 @@ const TCB_SET_PRIORITY: u32 = 61;
 const TCB_SET_SCHED_CONTEXT: u32 = 62;
 const TCB_TICKS_RUN: u32 = 63;
 const TCB_DISABLE_FPU: u32 = 64;
+const TCB_SET_AFFINITY: u32 = 65;
+const TCB_CPU_COUNT: u32 = 66;
+const TCB_CORE_ID: u32 = 67;
 const TCB_THREAD_CREATE: u32 = 16;
 const TCB_THREAD_PARK: u32 = 17;
 const TCB_THREAD_UNPARK: u32 = 18;
@@ -417,6 +420,21 @@ pub extern "C" fn reply_recv_server(_arg: u64) -> ! {
             // syscall; the return value is the next request word.
             w = sys3(SYS_REPLY_RECV, req, 0, w.wrapping_add(5));
         }
+    }
+}
+
+/// SMP worker thread: park, then when released record the core id we run on
+/// into SMP_RESULT and set SMP_DONE.
+static mut SMP_RESULT: u64 = 0;
+static mut SMP_DONE: u64 = 0;
+#[no_mangle]
+pub extern "C" fn smp_worker(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let core = invoke0(inv_root(TCB_CORE_ID));
+        SMP_RESULT = core;
+        SMP_DONE = 1;
+        loop { sys0(SYS_YIELD); }
     }
 }
 
@@ -1343,6 +1361,37 @@ unsafe fn main() -> ! {
             check(invoke2(inv(vc, VCPU_VMWRITE), 0x4000, 0x1234) == 0, "vcpu_vmwrite");
             check(invoke1(inv(vc, VCPU_VMREAD), 0x4000) == 0x1234, "vcpu_vmread");
         }
+    }
+
+    // 20) SMP: CPU topology visible to ring 3 + a task pinned to core 1 runs
+    //     there (TCB_SET_AFFINITY), reports its actual core (TCB_CORE_ID) and
+    //     exits; this proves APs are online and the per-core scheduler works.
+    {
+        let ncpu = invoke0(inv_root(TCB_CPU_COUNT));
+        check(ncpu >= 2, "smp_cpu_count_ge_2");
+        check(invoke0(inv_root(TCB_CORE_ID)) == 0, "smp_bsp_core_id_0");
+        SMP_DONE = 0;
+        SMP_RESULT = 0xdead;
+        let ts = new_thread(smp_worker as usize as u64);
+        check(ts != 0 && ts != u64::MAX, "smp_worker_create");
+        check(wait_blocked(ts), "smp_worker_parked");
+        check(invoke2(inv_root(TCB_SET_AFFINITY), ts, 1) == 0, "smp_set_affinity_core1");
+        check(invoke2(inv_root(TCB_SET_AFFINITY), ts, 99) == u64::MAX, "smp_set_affinity_bad_cpu_refused");
+        thread_unpark(ts);
+        let mut spins = 0u64;
+        while SMP_DONE == 0 && spins < 2_000_000 { sys0(SYS_YIELD); spins += 1; }
+        check(SMP_DONE == 1, "smp_worker_ran");
+        check(SMP_RESULT == 1, "smp_worker_ran_on_core1");
+        check(invoke1(inv_root(TCB_TASK_KILL), ts) == 0, "smp_worker_kill");
+
+        // 20b) A task built via TCB_CREATE (own VSpace) can be pinned to core 1
+        // and runs there to completion; proves affinity works for non-shared
+        // VSpace tasks too.
+        let (vs_t, t_t) = make_vspace_task(mc::EXIT9);
+        check(vs_t != u64::MAX && t_t != u64::MAX && t_t != 0, "smp_vspace_task_create");
+        check(invoke2(inv_root(TCB_SET_AFFINITY), t_t, 1) == 0, "smp_vspace_task_affinity");
+        check(invoke1(inv_root(TCB_TASK_START), t_t) == 1, "smp_vspace_task_start");
+        check(sys1(SYS_WAIT, t_t) == 9, "smp_vspace_task_runs_core1");
     }
 
     let failed = FAILED;

@@ -130,6 +130,34 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         serial::write_u32(sc_ok as u32);
         serial::write_str("\n");
     }
+    // ---- SMP: x86 enumerates CPUs via ACPI MADT and starts APs via INIT-SIPI.
+    // (aarch64/riscv APs enter their own per-core path directly from the reset
+    // vector and are released by their arch kmain once the scheduler is ready.)
+    #[cfg(target_arch = "x86_64")]
+    {
+        // ---- SMP: enumerate CPUs (ACPI MADT), enable LAPIC, start APs ----
+        let rsdp = boot::rsdp_addr(start_info);
+        acpi::probe_topology(rsdp);
+        let n = acpi::topo_count();
+        if n > 0 {
+            smp::map_lapic();
+            smp::enable_lapic();
+            let apic = smp::apic_id_from_lapic().unwrap_or(0xff);
+            let ids = acpi::topo_ids();
+            let launched = smp::bring_up(&ids[..n], apic);
+            smp::AP_GO.store(true, core::sync::atomic::Ordering::SeqCst);
+            for _ in 0..80_000_000u64 { core::hint::spin_loop(); }
+            let online = smp::AP_COUNT.load(core::sync::atomic::Ordering::SeqCst);
+            serial::write_str("[mk] SMP: cpus=");
+            serial::write_u32(n as u32);
+            serial::write_str(" APs launched=");
+            serial::write_u32(launched as u32);
+            serial::write_str(" online=");
+            serial::write_u32(online as u32);
+            serial::write_str("\n");
+        }
+    }
+
     // Program the PIT at 100 Hz and enable interrupts for preemption.
     timer::init(100);
     clock::init(100);
