@@ -900,6 +900,9 @@ pub fn exit_with(code: i64) -> ! {
                 }
             }
             task_mut(c).state = ST_DEAD;
+            // seL4 finalise: release Tcb/SC/Notification object back-pointers to
+            // this dead slot before the slot can be reclaimed and reused.
+            crate::object::release_task_objects(c);
             // Kill descendants: a zone manager exiting takes its zone subtree with
             // it (no orphan services surviving a dead manager).
             crate::sched::kill_descendants_locked(c);
@@ -1075,18 +1078,35 @@ pub struct Seg {
 /// written by one thread is visible to the other — the basis for real threads
 /// (tokio multi-task, one-thread-per-vCPU in easy-hypervisor). Teardown of a
 /// shared-vspace thread does NOT free the page tables (the owner frees them).
+/// Allocate a free task slot (caller MUST hold SCHED). Picks the first ST_UNUSED
+/// slot; if the table is full, reaps one ST_DEAD slot inline (the idle reclaim
+/// path is not reached in busy spawn/wait or TCB_CREATE loops, so dead slots
+/// would otherwise pile up and exhaust the 64-slot table). Shared by every task
+/// creation path (spawn, thread_create, create_task_in_space,
+/// spawn_from_segments) so TCB_CREATE behaves like spawn under slot pressure.
+fn alloc_task_slot_locked() -> Option<usize> {
+    for i in 1..MAX_TASKS {
+        if task(i).state == ST_UNUSED { return Some(i); }
+    }
+    let active = paging::read_cr3();
+    for i in 1..MAX_TASKS {
+        let t = task_mut(i);
+        if t.state == ST_DEAD && t.cr3 != 0 && t.cr3 != active {
+            if !t.shared_vspace { paging::free_user_space(t.cr3); }
+            if t.tcb_obj == 0 { free_kstack(t.kstack_phys); }
+            crate::sched::reset_task_slot(t);
+            return Some(i);
+        }
+    }
+    None
+}
+
 pub fn thread_create(parent: usize, entry: u64, stack_top: u64, arg: u64) -> Option<usize> {
     let _l = crate::sync::SCHED.lock();
     let parent_cr3 = task(parent).cr3;
     let parent_pcid = task(parent).pcid;
     if parent_cr3 == 0 { return None; }
-    let tid = unsafe {
-        let mut found = None;
-        for i in 1..MAX_TASKS {
-            if task(i).state == ST_UNUSED { found = Some(i); break; }
-        }
-        found?
-    };
+    let tid = alloc_task_slot_locked()?;
     let t = task_mut(tid);
     t.cr3 = parent_cr3;        // SHARE the address space
     t.pcid = crate::object::vspace_pcid(parent_cr3); // same PCID (ASID belongs to the VSpace)
@@ -1112,13 +1132,7 @@ pub fn thread_create(parent: usize, entry: u64, stack_top: u64, arg: u64) -> Opt
 pub fn create_task_in_space(parent: usize, root: u64, entry: u64, stack_top: u64, arg: u64) -> Option<usize> {
     if root == 0 { return None; }
     let _l = crate::sync::SCHED.lock();
-    let tid = unsafe {
-        let mut found = None;
-        for i in 1..MAX_TASKS {
-            if task(i).state == ST_UNUSED { found = Some(i); break; }
-        }
-        found?
-    };
+    let tid = alloc_task_slot_locked()?;
     let t = task_mut(tid);
     t.cr3 = root;
     t.pcid = crate::object::vspace_pcid(root);
@@ -1197,16 +1211,7 @@ pub fn set_task_space(tid: usize, root: u64) {
 pub fn spawn_from_segments(parent: usize, entry: u64, stack_top: u64, segs: &[Seg]) -> Option<usize> {
     let (pml4) = crate::user::build_from_segments(segs, stack_top)?;
     let _l = crate::sync::SCHED.lock();
-    let tid = unsafe {
-        let mut found = None;
-        for i in 1..MAX_TASKS {
-            if task(i).state == ST_UNUSED {
-                found = Some(i);
-                break;
-            }
-        }
-        found?
-    };
+    let tid = alloc_task_slot_locked()?;
     let t = task_mut(tid);
     t.cr3 = pml4;
     t.pcid = crate::object::vspace_pcid(pml4);
@@ -1253,32 +1258,7 @@ pub fn start_task(tid: usize) -> bool {
 fn spawn_opts(image: &[u8], run: bool) -> Option<usize> {
     let (pml4, entry) = user::build(image)?;
     let _l = crate::sync::SCHED.lock();
-    let tid = unsafe {
-        let mut found = None;
-        for i in 1..MAX_TASKS {
-            if task(i).state == ST_UNUSED {
-                found = Some(i);
-                break;
-            }
-        }
-        // Task table full? Reap any DEAD slots inline (a spawn/wait loop never
-        // returns to the idle reclaim path, so dead tasks would otherwise pile up
-        // and exhaust the table).
-        if found.is_none() {
-            let active = paging::read_cr3();
-            for i in 1..MAX_TASKS {
-                let t = task_mut(i);
-                if t.state == ST_DEAD && t.cr3 != 0 && t.cr3 != active {
-                    if !t.shared_vspace { paging::free_user_space(t.cr3); }
-                    if t.tcb_obj == 0 { free_kstack(t.kstack_phys); }
-                    crate::sched::reset_task_slot(t);
-                    found = Some(i);
-                    break;
-                }
-            }
-        }
-        found?
-    };
+    let tid = alloc_task_slot_locked()?;
     let t = task_mut(tid);
     t.cr3 = pml4;
     t.pcid = crate::object::vspace_pcid(pml4);

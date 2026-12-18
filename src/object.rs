@@ -1132,6 +1132,34 @@ pub fn sc_bind(sc_id: u64, tid: usize) -> bool {
         None => false,
     }
 }
+/// Release object back-pointers owned by a task that is dying (seL4 finalise):
+/// the Tcb object bound to `tid` clears its tcb_tid (so the object may be
+/// re-created/re-bound without pointing at a dead slot), the SC object bound
+/// to `tid` is unbound (sc_tcb = -1, so the SC can be configured/bound again),
+/// and notification objects bound to `tid` are unbound (a bound-TCB
+/// notification must not wake a recycled task slot).
+pub fn release_task_objects(tid: usize) {
+    if tid == 0 || tid >= crate::sched::MAX_TASKS { return; }
+    let t = tid as i16;
+    unsafe {
+        for i in 0..objs().len() {
+            if !(*objs())[i].live { continue; }
+            match (*objs())[i].ty {
+                ObjType::Tcb => {
+                    if (*objs())[i].tcb_tid == t { (*objs())[i].tcb_tid = -1; }
+                }
+                ObjType::SchedContext => {
+                    if (*objs())[i].sc_tcb == t { (*objs())[i].sc_tcb = -1; }
+                }
+                ObjType::Notification => {
+                    if (*objs())[i].bound_tcb == t { (*objs())[i].bound_tcb = -1; }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Unbind the SC object currently bound to `tid` (clear sc_tcb on any SC that
 /// names `tid`). Returns the SC object id that was unbound, or 0.
 pub fn sc_unbind_task(tid: usize) -> u64 {

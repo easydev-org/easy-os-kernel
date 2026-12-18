@@ -2214,6 +2214,37 @@ unsafe fn main() -> ! {
         let _ = invoke2(inv_root(TCB_SET_MCP), me, 0);
     }
 
+    // 8c9) seL4 TCB/SC finalise: when a thread exits, the Tcb object bound to it
+    //      and the SC object bound to it release their back-pointers, so the SC
+    //      can be configured/bound again and the Tcb object can create a new
+    //      thread (the recycled slot does not inherit the dead binding).
+    {
+        let utf = invoke1(inv_root(UNTYPED_CREATE), 16);
+        let tcbf = invoke3(inv(utf, UNTYPED_RETYPE), 0, RT_TCB, 0);
+        let scf = invoke3(inv(utf, UNTYPED_RETYPE), 9 * FRAME_SIZE_4K, RT_SC, 0);
+        check(tcbf != u64::MAX && scf != u64::MAX, "finalise_objects");
+        check(invoke2(inv(tcbf, TCB_CONFIGURE), arch::CODE_VA, arch::STACK_TOP) == 0, "finalise_tcb_configure");
+        check(invoke2(inv(scf, SC_CONFIGURE), 5, 10) == 0, "finalise_sc_configure");
+        let (vsf, _) = make_vspace_task(mc::EXIT9);
+        check(vsf != u64::MAX, "finalise_vspace");
+        let tf1 = invoke2(inv(tcbf, TCB_CREATE_THREAD), vsf, 0);
+        check(tf1 != u64::MAX && tf1 != 0, "finalise_thread1_create");
+        check(invoke1(inv_root(TCB_TASK_START), tf1) == 1, "finalise_thread1_start");
+        check(sys1(SYS_WAIT, tf1) == 9, "finalise_thread1_exit");
+        // The thread exited: its Tcb object binding / SC binding are released.
+        // (a) the SC can be reconfigured (was refused while bound);
+        check(invoke2(inv(scf, SC_CONFIGURE), 7, 20) == 0, "finalise_sc_reconfig_after_exit");
+        // (b) the Tcb object creates a new thread (the exited tid binding was cleared).
+        let (vsf2, _) = make_vspace_task(mc::EXIT9);
+        check(vsf2 != u64::MAX, "finalise_vspace2");
+        let tf2 = invoke2(inv(tcbf, TCB_CREATE_THREAD), vsf2, 0);
+        check(tf2 != u64::MAX && tf2 != 0, "finalise_thread2_create");
+        // (c) binding the SC to the new thread works again.
+        check(invoke2(inv(scf, SC_BIND), tf2, 0) == 0, "finalise_sc_bind_new_thread");
+        check(invoke1(inv_root(TCB_TASK_START), tf2) == 1, "finalise_thread2_start");
+        check(sys1(SYS_WAIT, tf2) == 9, "finalise_thread2_exit");
+    }
+
     // 8d) SharedRegion: kernel-chosen create/map/phys/frame/pages + untyped carve.
     let rgn = invoke3(inv_root(REGION_CREATE), 4, u64::MAX, 0);
     check(rgn != u64::MAX, "region_create");

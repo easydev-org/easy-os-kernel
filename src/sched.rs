@@ -885,6 +885,7 @@ pub fn retire_task(tid: usize) {
     let unclaimed = t.pref_cpu == 0xFF;
     if unclaimed && (t.state == ST_RUNNABLE || t.state == ST_BLOCKED) {
         t.state = ST_DEAD;
+        crate::object::release_task_objects(tid);
     }
 }
 
@@ -1537,6 +1538,9 @@ pub fn kill_current() -> ! {
             // task is the only kind enqueued. Skipping the all-endpoints scan avoids
             // mutating other cores' endpoint queues under this core's lock.
             task_mut(c).state = ST_DEAD;
+            // seL4 finalise: release the Tcb/SC/Notification object back-pointers
+            // to this dead slot.
+            crate::object::release_task_objects(c);
         }
     }
     schedule();
@@ -1741,6 +1745,7 @@ pub fn fault_current(addr: u64, rip: u64, err: u64) {
         if c != 0 {
             dequeue_from_eps_locked(c);
             task_mut(c).state = ST_DEAD;
+            crate::object::release_task_objects(c);
             kill_descendants_locked(c);
             // Wake a parent blocked in wait() so it does not hang forever on a
             // child that faulted; report a distinctive non-zero exit status.
@@ -1996,6 +2001,9 @@ pub fn kill_task(tid: usize) -> bool {
     let was_ep = t.blk_ep;
     let _ = was_ep;
     t.state = ST_DEAD;
+    // seL4 finalise: release the Tcb/SC/Notification object back-pointers to
+    // this dead slot so a recycled task cannot inherit them.
+    crate::object::release_task_objects(tid);
     // A dying server that holds a caller's donated scheduling context returns
     // it to the donor (seL4: the SC is not lost when the server dies mid-Call).
     let _ = crate::sched::ipc_block::return_donated_sc_locked(tid);
@@ -2049,6 +2057,7 @@ fn kill_children_locked(tid: usize) {
             c.pending_reply_ep = 0;
             c.pending_reply_seq = 0;
             c.state = ST_DEAD;
+            crate::object::release_task_objects(i);
             if orphan >= 0 {
                 let caller = orphan as usize;
                 let ct = task_mut(caller);

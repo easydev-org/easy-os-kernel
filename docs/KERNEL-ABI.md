@@ -486,6 +486,11 @@ its previous contents.
     and clears their pages in the untyped bitmap, so the memory can be retyped
     again. Retyping a TCB consumes its object page plus its kernel-stack pages;
     revoking (or destroying) it releases both.
+  - **TCB/SC finalise on thread death (seL4 finalise).** When a thread exits or
+    is killed, the Tcb object bound to it clears its bound tid, the SchedContext
+    object bound to it is unbound (`SC_M_CONFIGURE`/`SC_M_BIND` work again), and
+    any Notification bound to that TCB is unbound, so a recycled task slot never
+    inherits a dead thread's object bindings.
   - **MCP — maximum controlled priority (seL4 TCB_SetMCPriority/GetMCPriority).**
     Each TCB has an MCP (default 0 = unrestricted, like the root task).
     `TCB_SET_PRIORITY` (61) and the Tcb-cap `TCB_M_CAP_SET_PRIORITY` (15) refuse
