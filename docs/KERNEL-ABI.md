@@ -283,14 +283,31 @@ instead of faulting in kernel mode.
   (seL4-style: mappings keep frames alive; teardown is O(1)).
 - **VSpace** is owned by whoever holds its capability; `TCB_CREATE` /
   `TCB_SET_SPACE` bind a TCB to it without taking ownership, so a task exit
-  never frees the server's VSpace. VSpace mutations (`VSPACE_MAP/UNMAP/PROTECT`)
-  ALWAYS bump the per-VSpace TLB generation and issue a TLB invalidation: on the
-  local core (`invlpg`/INVPCID) and on every other core currently running the
-  same page-table root via the TLB-shootdown IPI (x86 vector 0x30, seL4
-  shootdown analogue). PCID is a property of the VSpace (ASID), shared by all
-  tasks in the same VSpace. The scheduler also forces a flush on switch when the
-  VSpace generation changed since the task last ran. `VSPACE_MAP`/`PROTECT`
-  rights are `READ|WRITE`; `USER` is implied for any non-zero request.
+  never frees the server's VSpace. VSpace mutations bump the per-VSpace TLB
+  generation always, but the TLB invalidation strategy depends on the operation
+  (issue #23, mirroring seL4's split between Page_Map and Unmap):
+
+  - **Fresh map** (`VSPACE_MAP` into a slot that was previously non-present, or
+    `FRAME_MAP` of an unmapped Frame): a non-present translation cannot be
+    cached in any TLB, so no remote invalidation is needed. Only the generation
+    is bumped; a core that later switches into the VSpace refreshes its TLB.
+    This avoids an IPI per page when a supervisor materialises guest pages while
+    another core runs the guest (e.g. a doorbell-ring fast path).
+  - **Revocation / permission change / replacement** (`VSPACE_UNMAP`,
+    `VSPACE_PROTECT`, `VSPACE_UNMAP_FRAME`, `VSPACE_SPLIT`, and a `VSPACE_MAP`
+    over an existing mapping): the change MUST be globally effective before the
+    invocation returns (seL4 semantics: unmapping/protecting is synchronous
+    across cores). The kernel bumps a global TLB epoch, flushes the local core
+    if needed, sends the TLB-shootdown IPI (x86 vector 0x30 / aarch64 SGI /
+    riscv MSIP) to every other core currently running the same page-table root,
+    and **waits until each target has loaded the epoch, flushed, and
+    acknowledged** before returning. This is the seL4 `ipi_remote_call`
+    synchronous-shootdown analogue and closes the previous fire-and-forget gap.
+
+  PCID is a property of the VSpace (ASID), shared by all tasks in the same
+  VSpace. The scheduler also forces a flush on switch when the VSpace generation
+  changed since the task last ran. `VSPACE_MAP`/`PROTECT` rights are
+  `READ|WRITE`; `USER` is implied for any non-zero request.
 - **TCB** is owned by the task table; the creating task is its parent and may
   control it (`may_control`).
 

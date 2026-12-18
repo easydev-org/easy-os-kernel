@@ -318,8 +318,11 @@ pub extern "C" fn irq_handler_arm(f: &mut TrapFrame) -> *mut TrapFrame {
     let intid = iar & 0x3ff;
     if intid == crate::arch::aarch64::smp::TLB_SHOOTDOWN_SGI {
         // TLB shootdown IPI: flush this core's TLB for the current space, then
-        // EOI + return to the interrupted context (no timer re-arm).
+        // EOI + return to the interrupted context (no timer re-arm). Epoch
+        // begin/ack gives the initiator synchronous completion semantics.
+        let ep = crate::sched::tlb_shootdown_begin();
         crate::arch::aarch64::smp::tlb_shootdown_flush();
+        crate::sched::tlb_shootdown_ack(ep);
         crate::arch::aarch64::timer::irq_eoi(iar);
         return f as *mut TrapFrame;
     }

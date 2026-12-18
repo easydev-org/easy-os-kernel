@@ -267,7 +267,12 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
         0x30 => {
             // TLB shootdown IPI: flush this core's TLB for the current address
             // space (the source core mutated a PTE while we were running it).
+            // Load the epoch BEFORE flushing so the page-table writes are
+            // visible to this core, then ACK after the flush (synchronous
+            // shootdown, seL4 ipi_remote_call semantics).
+            let ep = crate::sched::tlb_shootdown_begin();
             crate::paging::flush_current_tlb();
+            crate::sched::tlb_shootdown_ack(ep);
             unsafe { crate::smp::lapic_eoi() };
         }
         0x40..=0x5f => {

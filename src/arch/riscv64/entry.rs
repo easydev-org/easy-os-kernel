@@ -235,8 +235,11 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
     let cause = f.mcause;
     if cause == crate::arch::riscv64::smp::MSI_CAUSE {
         // TLB shootdown IPI (CLINT MSIP): clear it and flush this hart's TLB.
+        // Epoch begin/ack gives the initiator synchronous completion semantics.
+        let ep = crate::sched::tlb_shootdown_begin();
         crate::arch::riscv64::smp::clear_ipi();
         crate::arch::riscv64::smp::tlb_shootdown_flush();
+        crate::sched::tlb_shootdown_ack(ep);
         return f;
     }
     if cause == MCAUSE_MTI {

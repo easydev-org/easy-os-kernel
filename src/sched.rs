@@ -1066,12 +1066,51 @@ fn pick_next(from: usize) -> usize {
     from
 }
 
-/// Invalidate TLB entries for VSpace `root` (canonical `pcid`) on every core.
-/// Local core: if it currently runs `root`, flush the non-global entries for the
-/// current PCID. Remote cores: send the TLB-shootdown IPI to every core whose
-/// current task uses `root`. Must not take the scheduler lock (the x86 ISR
-/// handler runs with it unlocked; the mutation path already holds BKL).
-pub fn shootdown_vspace(root: u64, pcid: u16) {
+/// Global TLB-shootdown epoch and per-core acknowledgement (seL4 SMP
+/// `ipi_remote_call` semantics). The initiator bumps TLB_EPOCH (release) after
+/// writing the page table, sends IPIs, and waits until every target core has
+/// flushed and published an ack >= that epoch. A core that handles an IPI loads
+/// the epoch (acquire — synchronises with the initiator's page-table writes)
+/// BEFORE flushing its TLB, then stores the ack.
+static TLB_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+static TLB_ACK: [Pad64<core::sync::atomic::AtomicU64>; MAX_CORES] = [
+    const { Pad64(core::sync::atomic::AtomicU64::new(0)) },
+    const { Pad64(core::sync::atomic::AtomicU64::new(0)) },
+    const { Pad64(core::sync::atomic::AtomicU64::new(0)) },
+    const { Pad64(core::sync::atomic::AtomicU64::new(0)) },
+    const { Pad64(core::sync::atomic::AtomicU64::new(0)) },
+    const { Pad64(core::sync::atomic::AtomicU64::new(0)) },
+    const { Pad64(core::sync::atomic::AtomicU64::new(0)) },
+    const { Pad64(core::sync::atomic::AtomicU64::new(0)) },
+];
+
+/// Called by a core's TLB-shootdown interrupt handler BEFORE it flushes: load
+/// the current epoch with acquire ordering so any page-table writes published
+/// before the epoch bump are visible to this core before the flush.
+pub fn tlb_shootdown_begin() -> u64 {
+    TLB_EPOCH.load(core::sync::atomic::Ordering::Acquire)
+}
+/// Called by the TLB-shootdown interrupt handler AFTER flushing.
+pub fn tlb_shootdown_ack(epoch: u64) {
+    let me = crate::smp::this_cpu() & (MAX_CORES - 1);
+    let a = &TLB_ACK[me].0;
+    let mut cur = a.load(core::sync::atomic::Ordering::Relaxed);
+    while cur < epoch {
+        match a.compare_exchange(cur, epoch,
+            core::sync::atomic::Ordering::Release, core::sync::atomic::Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(v) => cur = v,
+        }
+    }
+}
+
+/// Invalidate TLB entries for VSpace `root` (canonical `pcid`) on every core,
+/// SYNCHRONOUSLY: on return every core that currently runs this VSpace has
+/// flushed it. Used for unmap / protect / replacement of an existing mapping
+/// (seL4: revocation and permission changes take effect globally before the
+/// invocation returns). Fresh maps into non-present slots use the generation-
+/// only fast path and do NOT call this (issue #23).
+pub fn shootdown_vspace_sync(root: u64, pcid: u16) {
     if root == 0 { return; }
     let me = crate::smp::this_cpu();
     // Local core: if the current address space is `root`, flush it now.
@@ -1081,22 +1120,36 @@ pub fn shootdown_vspace(root: u64, pcid: u16) {
     }
     #[cfg(not(target_arch = "x86_64"))]
     if root == crate::arch::read_space() {
-        // aarch64/riscv have no PCID tagging here: flush the local TLB for the
-        // current space (matches the arch ISR path).
         crate::arch::tlb_flush_all();
     }
     let _ = pcid;
-    // Remote cores: those running a task whose address space == root. Works for
-    // all architectures: arch::send_tlb_shootdown is an IPI on x86 (LAPIC), a
-    // GICv2 SGI on aarch64, and a CLINT MSIP on riscv. No-op until the arch IPI
-    // path is initialised / APs exist.
+    // Find remote cores currently running a task whose address space == root.
+    // (This is the same information seL4 keeps in the per-VSpace TLB bitmap.)
+    let mut mask: u32 = 0;
     for c in 0..MAX_CORES {
         if c == me { continue; }
         let tid = unsafe { CUR_BY_CORE[c].0 };
         if tid == 0 || tid >= MAX_TASKS { continue; }
         let t = unsafe { &*ensure_task(tid) };
         if t.state != ST_UNUSED && t.cr3 == root {
+            mask |= 1u32 << c;
+        }
+    }
+    if mask == 0 { return; }
+    let epoch = TLB_EPOCH.fetch_add(1, core::sync::atomic::Ordering::AcqRel) + 1;
+    for c in 0..MAX_CORES {
+        if mask & (1u32 << c) != 0 {
             crate::arch::send_tlb_shootdown(c);
+        }
+    }
+    // Wait for every targeted core to flush. The target's handler acks with an
+    // epoch >= ours (possibly from a coalesced later request, which by the
+    // acquire/release ordering also covered our page-table writes).
+    for c in 0..MAX_CORES {
+        if mask & (1u32 << c) != 0 {
+            while TLB_ACK[c].0.load(core::sync::atomic::Ordering::Acquire) < epoch {
+                core::hint::spin_loop();
+            }
         }
     }
 }

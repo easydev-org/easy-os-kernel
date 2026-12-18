@@ -902,6 +902,11 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
 /// `arch` flushes active mappings + sends a shootdown IPI to cores running the
 /// space.
 static mut VSPACE_GENS: Option<alloc::vec::Vec<(u64, u32, u16)>> = None;
+/// Protects VSPACE_GENS: map/unmap/protect can run concurrently on several cores
+/// (e.g. a supervisor mapping into another core's VSpace while it faults), and
+/// the Vec may reallocate. Held only for the short table lookup/update — never
+/// across a shootdown or any lock the shootdown path acquires.
+static VSPACE_LOCK: crate::sync::SpinLock = crate::sync::SpinLock::new();
 fn vspace_gens() -> &'static mut alloc::vec::Vec<(u64, u32, u16)> {
     unsafe {
         if VSPACE_GENS.is_none() { VSPACE_GENS = Some(alloc::vec::Vec::new()); }
@@ -909,6 +914,7 @@ fn vspace_gens() -> &'static mut alloc::vec::Vec<(u64, u32, u16)> {
     }
 }
 pub fn vspace_tlb_gen(root: u64) -> u32 {
+    let _l = VSPACE_LOCK.lock();
     let v = vspace_gens();
     for &(r, g, _) in v.iter() { if r == root { return g; } }
     0
@@ -916,6 +922,7 @@ pub fn vspace_tlb_gen(root: u64) -> u32 {
 /// The canonical PCID for a VSpace root (allocated lazily, monotonic, never
 /// reused). 0 means "no PCID" (CPU lacks PCID or pool exhausted).
 pub fn vspace_pcid(root: u64) -> u16 {
+    let _l = VSPACE_LOCK.lock();
     let v = vspace_gens();
     for &(r, _, p) in v.iter() { if r == root { return p; } }
     let p = crate::sched::alloc_pcid();
@@ -925,10 +932,12 @@ pub fn vspace_pcid(root: u64) -> u16 {
 /// A VSpace object was destroyed: drop its gen/PCID record (the PCID is never
 /// reissued, so stale TLB entries under it remain unreachable).
 pub fn forget_vspace(root: u64) {
+    let _l = VSPACE_LOCK.lock();
     let v = vspace_gens();
     if let Some(pos) = v.iter().position(|(r, _, _)| *r == root) { v.remove(pos); }
 }
 pub fn bump_vspace_tlb(root: u64) {
+    let _l = VSPACE_LOCK.lock();
     let v = vspace_gens();
     for e in v.iter_mut() {
         if e.0 == root { e.1 = e.1.wrapping_add(1); return; }
@@ -937,11 +946,22 @@ pub fn bump_vspace_tlb(root: u64) {
 }
 #[inline]
 fn note_vspace_mutation(root: u64) {
-    // ALWAYS bump: a stale TLB may exist on this core (if it is/was the active
-    // space) or on any other core running this VSpace. The scheduler + shootdown
-    // IPI below make the modification visible everywhere.
+    // Revocation/permission change or replacement of an existing mapping: MUST
+    // be globally effective before the syscall returns (seL4: unmapping/protect
+    // is synchronous across cores). Bump the generation, then flush locally and
+    // wait for every core currently running this VSpace to acknowledge.
     bump_vspace_tlb(root);
-    crate::sched::shootdown_vspace(root, vspace_pcid(root));
+    crate::sched::shootdown_vspace_sync(root, vspace_pcid(root));
+}
+#[inline]
+fn note_vspace_fresh_map(root: u64) {
+    // A mapping installed into a previously non-present slot is NOT visible in
+    // any core's TLB (translations are only cached for present mappings). No
+    // remote invalidation is required: just bump the generation so a core that
+    // later switches into this VSpace refreshes its TLB. This removes the
+    // per-page IPI storm when a supervisor materialises guest pages while the
+    // guest runs on another core (issue #23).
+    bump_vspace_tlb(root);
 }
 
 /// The PML4 root address of a VSpace object.
@@ -968,7 +988,8 @@ pub fn vspace_map_rights(vspace_id: u64, frame_id: u64, vaddr: u64, perms: u64) 
     // 4 KiB pages). A mapping that would overlap a huge leaf of a different size
     // is refused instead (no implicit splitting).
     let existing = crate::arch::probe_mapped_size(root, vaddr);
-    if existing != 0 {
+    let replacing = existing != 0;
+    if replacing {
         if existing != size { return false; }
         if let Some(old) = crate::arch::probe_paddr(root, vaddr) {
             if let Some(old_id) = frame_id_by_phys(old) { bump_frame_refs(old_id, -1); }
@@ -977,7 +998,7 @@ pub fn vspace_map_rights(vspace_id: u64, frame_id: u64, vaddr: u64, perms: u64) 
     }
     if !crate::arch::map_page_size(root, vaddr, phys, perms, size) { return false; }
     bump_frame_refs(frame_id, 1);
-    note_vspace_mutation(root);
+    if replacing { note_vspace_mutation(root); } else { note_vspace_fresh_map(root); }
     true
 }
 
@@ -1008,7 +1029,7 @@ pub fn vspace_map_frame_into_root(root: u64, frame_id: u64, vaddr: u64, size: u6
     }
     if !crate::arch::map_page_size(root, vaddr, phys, perms, size) { return false; }
     bump_frame_refs(frame_id, 1);
-    note_vspace_mutation(root);
+    note_vspace_fresh_map(root);
     true
 }
 

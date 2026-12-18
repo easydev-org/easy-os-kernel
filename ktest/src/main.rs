@@ -649,6 +649,13 @@ mod mc {
         0x48, 0xb8, 0x00, 0x00, 0x00, 0x60, 0x80, 0x00, 0x00, 0x00,
         0x48, 0xc7, 0x00, 0x01, 0x00, 0x00, 0x00, 0xeb, 0xfe,
     ];
+    /// Read the qword at DATA_VA and exit with its low byte (SYS_EXIT=2).
+    /// Used to prove a fresh mapping installed by another core is visible.
+    pub const READ_DATA: &[u8] = &[
+        0x48, 0xbf, 0x00, 0x00, 0x00, 0x50, 0x80, 0x00, 0x00, 0x00,
+        0x48, 0x8b, 0x3f,
+        0xb8, 2, 0, 0, 0, 0xcd, 0x80, 0xeb, 0xfe,
+    ];
     /// Write 0x1111 to a 2 MiB Frame at the fresh-PML4 VA, read it back, and
     /// exit(value). A U/S fault at PML4 level faults the task (issue #20).
     pub const HUGEWRITE: &[u8] = &[
@@ -1643,6 +1650,45 @@ unsafe fn main() -> ! {
         check(invoke2(inv_root(TCB_SET_AFFINITY), t_t, 1) == 0, "smp_vspace_task_affinity");
         check(invoke1(inv_root(TCB_TASK_START), t_t) == 1, "smp_vspace_task_start");
         check(sys1(SYS_WAIT, t_t) == 9, "smp_vspace_task_runs_core1");
+    }
+
+    // 20c) issue #23: a fresh (previously non-present) mapping installed into a
+    // VSpace WHILE another core runs a task in that VSpace must become visible on
+    // that core without a synchronous per-page shootdown (fresh maps only bump
+    // the generation). The child (pinned to core 1) faults on DATA_VA; the parent
+    // (core 0) maps a fresh frame there, resumes it, and the child reads 0x5a.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let (vs_m, t_m) = make_vspace_task(mc::READ_DATA);
+        check(vs_m != u64::MAX && t_m != u64::MAX && t_m != 0, "fresh_xcore_task_create");
+        let tfm = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+        let tfm_va = invoke0(inv(tfm, FRAME_MAP));
+        let nm = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
+        check(tfm_va != u64::MAX && nm != u64::MAX, "fresh_xcore_tf_notif");
+        check(invoke2(inv_root(TCB_SET_TRAP_FRAME), t_m, tfm) == 0, "fresh_xcore_bind_tf");
+        check(invoke2(inv_root(TCB_SET_HANDLER), t_m, nm) == 0, "fresh_xcore_bind_handler");
+        check(invoke2(inv_root(TCB_SET_AFFINITY), t_m, 1) == 0, "fresh_xcore_affinity");
+        check(invoke1(inv_root(TCB_TASK_START), t_m) == 1, "fresh_xcore_start");
+        check(wait_event(nm), "fresh_xcore_fault_event");
+        let evf = *((tfm_va + (TF_EVENT * 8) as u64) as *const u64);
+        let faf = *((tfm_va + (TF_FAULT_ADDR * 8) as u64) as *const u64);
+        check(evf == TF_EVENT_FAULT && faf == arch::DATA_VA, "fresh_xcore_child_faulted");
+        // While the child sits parked on core 1 (its VSpace is NOT current on
+        // core 0 and the child is not running, but the VSpace is still "in use"
+        // by that core), map a FRESH page from core 0 and resume the child.
+        let f = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+        check(f != u64::MAX, "fresh_xcore_frame");
+        let fva = invoke0(inv(f, FRAME_MAP));
+        check(fva != u64::MAX && fva != 0, "fresh_xcore_frame_map");
+        *(fva as *mut u64) = 0x5a;
+        let _ = invoke0(inv(f, FRAME_UNMAP));
+        check(invoke3(inv(vs_m, VSPACE_MAP), f, arch::DATA_VA, R_READ | R_WRITE) == 0,
+              "fresh_xcore_map");
+        check(invoke1(inv_root(TCB_TASK_RESUME), t_m) == 0, "fresh_xcore_resume");
+        check(wait_event(nm), "fresh_xcore_exit_event");
+        let eve = *((tfm_va + (arch::TF_RET * 8) as u64) as *const u64);
+        check(eve == 2, "fresh_xcore_child_exit_syscall");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), t_m);
     }
 
     let failed = FAILED;
