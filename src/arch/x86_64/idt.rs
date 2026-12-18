@@ -246,8 +246,10 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
             crate::percpu::bump_tick(me);
             if me != 0 {
                 // AP: acknowledge its own LAPIC and service its own scheduler
-                // (preempt user code running on this core), then return.
+                // (preempt user code running on this core), then return. MCS
+                // budget accounting/replenishment applies on APs too.
                 unsafe { crate::smp::lapic_eoi() };
+                let _ = sched::sc_tick(crate::clock::now());
                 sched::preempt(f.cs & 3 == 3);
                 return;
             }

@@ -332,6 +332,9 @@ pub extern "C" fn irq_handler_arm(f: &mut TrapFrame) -> *mut TrapFrame {
     }
     crate::clock::tick();
     crate::sched::wake_sleepers();
+    // MCS: charge the running task's scheduling-context budget each tick and
+    // replenish expired periods (same as x86_64's timer path).
+    let _ = crate::sched::sc_tick(crate::clock::now());
     // Preempt only when the IRQ interrupted EL0 user code. Taking a preemption inside
     // the kernel (e.g. during a syscall) can switch away mid-syscall and corrupt the
     // frame/return value; x86 likewise never preempts kernel code.
