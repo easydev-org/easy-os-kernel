@@ -10,8 +10,8 @@ name: ktest
 #   * x86_64  : ubuntu-26.04 amd64 runner, QEMU KVM (real /dev/kvm, no TCG).
 #   * aarch64 : ubuntu-26.04-arm runner, QEMU TCG (qemu-system-aarch64).
 #   * riscv64 : ubuntu-26.04-arm runner, QEMU TCG (qemu-system-riscv64).
-# The 64-bit ARM runner has both cross targets installed so one job covers both
-# TCG boots sequentially (never in parallel).
+# aarch64 and riscv64 run as two separate jobs in PARALLEL (each on its own
+# ubuntu-26.04-arm runner).
 
 on:
   # MANUAL ONLY: no push/PR auto-trigger (same policy as the other workflows).
@@ -89,22 +89,21 @@ jobs:
           gh release upload "$tag" out/kernel.elf out/mkmanifest.py out/PROVENANCE --clobber
           echo "Published: https://github.com/${{ github.repository }}/releases/download/$tag/kernel.elf"
 
-  arm-tcg:
-    name: ktest-arm-riscv-tcg
+  aarch64-tcg:
+    name: ktest-aarch64-tcg
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     steps:
       - name: Checkout kernel
         uses: actions/checkout@v4
 
-      - name: Install Rust cross targets + qemu + dtc
+      - name: Install Rust cross target + qemu + dtc
         run: |
           rustup toolchain install stable --profile minimal
-          rustup target add aarch64-unknown-none riscv64gc-unknown-none-elf
+          rustup target add aarch64-unknown-none
           sudo apt-get update
-          sudo apt-get install -y qemu-system-arm qemu-system-riscv device-tree-compiler python3
+          sudo apt-get install -y qemu-system-arm device-tree-compiler python3
           qemu-system-aarch64 --version | head -1
-          qemu-system-riscv64 --version | head -1
 
       - name: Host-side IDL/cap-table unit tests
         run: bash testprog/idl_test/run.sh
@@ -114,19 +113,46 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           bash ktest/build.sh aarch64 | tee ktest-a64.log
           grep -q "KTEST_SUITE_PASS" ktest-a64.log
+          echo "PASS count: $(grep -c 'KTEST PASS' build/ktest/serial-aarch64.log)"
+
+      - name: Upload ktest serial log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ktest-serial-aarch64
+          path: build/ktest/serial-aarch64.log
+          retention-days: 14
+
+  riscv64-tcg:
+    name: ktest-riscv64-tcg
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout kernel
+        uses: actions/checkout@v4
+
+      - name: Install Rust cross target + qemu + dtc
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add riscv64gc-unknown-none-elf
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-riscv device-tree-compiler python3
+          qemu-system-riscv64 --version | head -1
+
+      - name: Host-side IDL/cap-table unit tests
+        run: bash testprog/idl_test/run.sh
 
       - name: Kernel regression (ktest, riscv64 TCG)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           bash ktest/build.sh riscv64 | tee ktest-rv.log
           grep -q "KTEST_SUITE_PASS" ktest-rv.log
+          echo "PASS count: $(grep -c 'KTEST PASS' build/ktest/serial-riscv64.log)"
 
-      - name: Upload ktest serial logs
+      - name: Upload ktest serial log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ktest-serial-arm-riscv
-          path: |
-            build/ktest/serial-aarch64.log
-            build/ktest/serial-riscv64.log
+          name: ktest-serial-riscv64
+          path: build/ktest/serial-riscv64.log
           retention-days: 14
