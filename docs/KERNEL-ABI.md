@@ -327,7 +327,11 @@ instead of faulting in kernel mode.
 ## Rights (bitmask)
 
 `READ=1, WRITE=2, GRANT=4, SEND=8, RECV=16`. `derive`/`copy` can never amplify
-rights; `revoke` is recursive over the derivation subtree.
+rights; `revoke` is recursive over the derivation subtree. Capability
+invocations also support the seL4 CNode operations: `CAP_MOVE` (0x100b, dst
+slot — moves the cap keeping its global identity), `CAP_MUTATE` (0x100c, new
+rights, new badge or `u64::MAX` — rights only reduce; badge change needs GRANT)
+and `CAP_ROTATE` (0x100d, other slot — atomic swap).
 
 Capability instances carry a **global id** and a **parent id** (seL4 MDB): a
 derived capability, a capability granted/copied to another task (`CAP_COPY` /
@@ -396,6 +400,12 @@ its previous contents.
   - **Notification bind-TCB.** `NOTIF_M_BIND_TCB` (11, `tid`; `u64::MAX`
     clears) binds a Notification to a TCB: signalling wakes the bound TCB even
     when it has not registered a wait (pending bits stay for its next wait).
+  - **MCS timeout endpoint.** `TCB_SET_TIMEOUT_ENDPOINT` (root method 70,
+    `tid, endpoint cap slot`; `u64::MAX` clears) registers an Endpoint where a
+    Call deadline expiry is delivered as a Timeout message `[3,0,0,0]` (one-shot
+    reply cap on the handler), leaving the caller parked until the handler
+    replies; with no waiting handler the Call returns `u64::MAX` with
+    `CALL_STATUS_TIMEOUT` as before.
   - **Endpoint destruction aborts waiters.** Destroying an endpoint
     (`SYS_OBJ_DESTROY` / last-cap revocation) wakes every blocked sender and
     receiver with `u64::MAX` and revokes all caps to it.
