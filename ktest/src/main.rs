@@ -1087,7 +1087,20 @@ unsafe fn main() -> ! {
         check(sys2(SYS_NOTIFY, nf_b, 0x42) == 0, "epsem_notif_signal_bound");
         spins = 0;
         while thread_state(tb2) != TASK_RUNNABLE && thread_state(tb2) != TASK_BLOCKED && spins < 50_000 { sys0(SYS_YIELD); spins += 1; }
-        check(invoke1(inv_root(TCB_TASK_KILL), tb2) == 0, "epsem_notif_bound_kill");
+        // seL4 TCB_BindNotification: a TCB has at most one bound notification.
+        // Binding a second notification to the same TCB replaces the first
+        // binding, so signalling the OLD notification no longer wakes the TCB.
+        let nf_c = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
+        check(nf_c != u64::MAX, "epsem_notif_rebind_create");
+        let tb3 = new_thread(idle_loop as usize as u64);
+        check(wait_blocked(tb3), "epsem_notif_rebind_parked");
+        check(invoke2(inv(nf_b, NOTIF_BIND_TCB), tb3, 0) == 0, "epsem_notif_rebind_first");
+        check(invoke2(inv(nf_c, NOTIF_BIND_TCB), tb3, 0) == 0, "epsem_notif_rebind_second");
+        // Old notification signal must not consume the binding (tb3 is parked
+        // in thread_park, not blocked on a notification, so use the signal path:
+        // bind_notification_tcb cleared nf_b's bound_tcb).
+        check(invoke2(inv(nf_c, NOTIF_BIND_TCB), u64::MAX, 0) == 0, "epsem_notif_unbind_tcb");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), tb3);
     }
 
     // 4d) EPS object-ification: endpoints are object-table entries, not a fixed

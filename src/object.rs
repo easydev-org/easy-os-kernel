@@ -540,9 +540,45 @@ pub fn notify_bits(id: u64, bits: u64) -> Option<usize> {
 pub fn bind_notification_tcb(notif_id: u64, tid: i16) -> bool {
     let _l = NOTIFY_LOCK.lock();
     match entry(notif_id) {
-        Some(e) if e.ty == ObjType::Notification => { e.bound_tcb = tid; true }
+        Some(e) if e.ty == ObjType::Notification => {
+            // seL4 TCB_BindNotification: a TCB has at most ONE bound
+            // notification. Binding this notification to `tid` first unbinds any
+            // other notification currently bound to `tid` (and a notification is
+            // bound to at most one TCB, which the single bound_tcb field already
+            // enforces per notification).
+            if tid >= 0 {
+                unsafe {
+                    for i in 0..objs().len() {
+                        if (*objs())[i].live && (*objs())[i].ty == ObjType::Notification
+                            && (*objs())[i].bound_tcb == tid
+                            && OBJ_ID_BASE + (i as u64) + 1 != notif_id
+                        {
+                            (*objs())[i].bound_tcb = -1;
+                        }
+                    }
+                }
+            }
+            e.bound_tcb = tid;
+            true
+        }
         _ => false,
     }
+}
+
+/// The notification currently bound to TCB `tid` (if any) — diagnostic/invariant.
+pub fn notification_bound_to(tid: i16) -> Option<u64> {
+    if tid < 0 { return None; }
+    let _l = NOTIFY_LOCK.lock();
+    unsafe {
+        for i in 0..objs().len() {
+            if (*objs())[i].live && (*objs())[i].ty == ObjType::Notification
+                && (*objs())[i].bound_tcb == tid
+            {
+                return Some(OBJ_ID_BASE + (i as u64) + 1);
+            }
+        }
+    }
+    None
 }
 
 /// Signal bit 0 (the default notification bit).

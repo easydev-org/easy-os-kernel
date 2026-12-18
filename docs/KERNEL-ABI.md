@@ -486,6 +486,9 @@ its previous contents.
     and clears their pages in the untyped bitmap, so the memory can be retyped
     again. Retyping a TCB consumes its object page plus its kernel-stack pages;
     revoking (or destroying) it releases both.
+  - **One bound notification per TCB (seL4 TCB_BindNotification).** Binding a
+    Notification to a TCB unbinds any other Notification previously bound to
+    that same TCB; each Notification is bound to at most one TCB.
   - **Notification destruction aborts its waiter.** Deleting a Notification
     wakes a thread blocked in `SYS_WAIT_NOTIFY` (seL4: the waiting thread is
     aborted); `SYS_WAIT_NOTIFY` then returns `u64::MAX`. Notification
