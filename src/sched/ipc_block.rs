@@ -16,14 +16,40 @@ pub(crate) fn reset_eps() {
     }
 }
 
-/// Remove `tid` from every endpoint's sender/receiver wait-queue (a dying task must
-/// never be woken later). Operates on the EPS table this module owns.
+/// EPS rendezvous slot index for endpoint argument `idx` (mirrors `ep()`).
+fn ep_key(idx: u64) -> u16 {
+    (resolve_ep(idx) as usize).min(MAX_EP - 1) as u16
+}
+
+/// Remove `tid` from the endpoint sender/receiver wait-queue(s) it is currently
+/// queued on (a dying task must never be woken later). O(1): the task records
+/// the (at most two) EPS slots it was pushed onto, so we never scan the whole
+/// EPS table (issue #21).
 pub(crate) fn dequeue_from_eps(tid: usize) {
+    if tid == 0 || tid >= MAX_TASKS { return; }
     unsafe {
-        for e in EPS.iter_mut() {
-            e.senders.remove(tid);
-            e.receivers.remove(tid);
+        let t = task_mut(tid);
+        let se = t.queued_send_ep;
+        if se != NO_EP_SLOT {
+            EPS[se as usize].senders.remove(tid);
+            t.queued_send_ep = NO_EP_SLOT;
         }
+        let re = t.queued_recv_ep;
+        if re != NO_EP_SLOT {
+            EPS[re as usize].receivers.remove(tid);
+            t.queued_recv_ep = NO_EP_SLOT;
+        }
+    }
+}
+
+/// Clear a task's "queued on sender/receiver queue" slot (when it is popped or
+/// removed from a queue by someone else).
+#[inline]
+fn clear_queue_slot(tid: usize, sender: bool) {
+    if tid == 0 || tid >= MAX_TASKS { return; }
+    unsafe {
+        if sender { task_mut(tid).queued_send_ep = NO_EP_SLOT; }
+        else { task_mut(tid).queued_recv_ep = NO_EP_SLOT; }
     }
 }
 
@@ -203,6 +229,7 @@ pub fn send_words(tid: usize, idx: u64, msg: Msg) {
         if let Some(rid) = e.receivers.pop() {
             // FASTPATH: a receiver is already blocked. Deliver the message and
             // hand the CPU straight to it instead of blocking + rescheduling.
+            clear_queue_slot(rid, false);
             deliver(tid, rid, &msg);
             task_mut(rid).state = ST_RUNNABLE; // runnable, not enqueued (direct)
             // Prepare the hand-off to the receiver in the SAME critical section we
@@ -214,6 +241,7 @@ pub fn send_words(tid: usize, idx: u64, msg: Msg) {
             task_mut(tid).msg = msg;
             task_mut(tid).msg_nwords = msg.len;
             e.senders.push(tid);
+            task_mut(tid).queued_send_ep = ep_key(idx);
             block_current(idx, 1);
         }
     }
@@ -246,6 +274,7 @@ pub fn recv_words(tid: usize, idx: u64, nwords: usize) -> u64 {
         let e = ep(idx);
         if let Some(sid) = e.senders.pop() {
             // FASTPATH: a sender is already queued; take its message inline.
+            clear_queue_slot(sid, true);
             let m = task(sid).msg;
             deliver(sid, tid, &m);
             // A plain sender is unblocked once its message is accepted. A CALLER
@@ -260,6 +289,7 @@ pub fn recv_words(tid: usize, idx: u64, nwords: usize) -> u64 {
         // No sender waiting: park the receiver, recording how many words it wants.
         task_mut(tid).msg_nwords = nwords.min(MSG_WORDS);
         e.receivers.push(tid);
+        task_mut(tid).queued_recv_ep = ep_key(idx);
         block_current(idx, 2);
     }
     schedule();
@@ -285,6 +315,7 @@ pub fn try_recv_words(tid: usize, idx: u64, out: &mut Msg, nwords: usize) -> usi
     let _l = crate::sync::sched_lock();
     let e = ep(idx);
     if let Some(sid) = e.senders.pop() {
+        clear_queue_slot(sid, true);
         let m = task(sid).msg;
         // Set how many words THIS receiver wants BEFORE deliver() copies — otherwise
         // deliver() caps the copy to a stale msg_nwords (e.g. 1 from a prior recv),
@@ -338,6 +369,7 @@ pub fn reply(tid: usize, word: u64) -> bool {
         // stale queue entry.
         let caller = target as usize;
         ep(rep_ep).receivers.remove(caller);
+        clear_queue_slot(caller, false);
         // Deliver straight into the waiting caller's reply slot and wake it.
         msg.badge = 0;
         msg.reply_to = -1;
@@ -380,6 +412,7 @@ pub fn reply_recv(tid: usize, recv_ep: u64, word: u64, nwords: usize) -> u64 {
         if target >= 0 {
             let caller = target as usize;
             ep(rep_ep).receivers.remove(caller);
+            clear_queue_slot(caller, false);
             m.badge = 0;
             m.reply_to = -1;
             deliver(tid, caller, &m);
@@ -398,6 +431,7 @@ pub fn reply_recv(tid: usize, recv_ep: u64, word: u64, nwords: usize) -> u64 {
         {
             let e = ep(recv_ep);
             if let Some(sid) = e.senders.pop() {
+                clear_queue_slot(sid, true);
                 let sm = task(sid).msg;
                 deliver(sid, tid, &sm);
                 wake(sid);
@@ -405,6 +439,7 @@ pub fn reply_recv(tid: usize, recv_ep: u64, word: u64, nwords: usize) -> u64 {
             } else {
                 task_mut(tid).msg_nwords = nwords.min(MSG_WORDS);
                 ep(recv_ep).receivers.push(tid);
+                task_mut(tid).queued_recv_ep = ep_key(recv_ep);
                 block_current(recv_ep, 2);
             }
         }
@@ -485,6 +520,7 @@ pub fn call_expect_timeout(
         {
             let re = ep(reply_ep);
             re.receivers.push(tid);
+            task_mut(tid).queued_recv_ep = ep_key(reply_ep);
         }
         let e = ep(send_ep);
         if let Some(rid) = e.receivers.pop() {
@@ -502,6 +538,7 @@ pub fn call_expect_timeout(
             task_mut(tid).msg = msg;
             task_mut(tid).msg_nwords = reply_words;
             e.senders.push(tid);
+            task_mut(tid).queued_send_ep = ep_key(send_ep);
             task_mut(tid).state = ST_BLOCKED;
             task_mut(tid).blk_kind = BLK_CALL;
             task_mut(tid).blk_ep = reply_ep;
@@ -683,6 +720,7 @@ pub fn wake_sleepers() {
             if rep_ep != 0 {
                 ep(rep_ep).receivers.remove(i);
             }
+            t.queued_recv_ep = NO_EP_SLOT;
             t.state = ST_RUNNABLE;
             rq_enqueue_locked(i);
         }

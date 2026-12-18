@@ -186,8 +186,19 @@ pub struct Task {
     /// Absolute tick at which a BLK_CALL caller gives up waiting (0 = no deadline).
     /// Set from a Call's timeout hint; checked in `wake_sleepers` (the timer path).
     pub call_deadline: u64,
+    /// Endpoint rendezvous slot (EPS index) this task is currently queued on as a
+    /// sender / receiver, or NO_EP_SLOT (0xFFFF) when not queued. A task can sit
+    /// on at most one sender queue and at most one receiver queue (a BLK_CALL
+    /// caller with no waiting server is on both: the send endpoint's sender queue
+    /// and its reply endpoint's receiver queue). `dequeue_from_eps` uses these to
+    /// remove a dying task in O(1) instead of scanning all MAX_EP endpoints
+    /// (issue #21: the all-endpoints scan cost ~2 us per delegated syscall).
+    pub queued_send_ep: u16,
+    pub queued_recv_ep: u16,
     pub fpu: FpuArea, // FXSAVE area (x87/SSE state), 16-byte aligned
 }
+/// No endpoint rendezvous slot: the task is not on any endpoint wait queue.
+pub const NO_EP_SLOT: u16 = 0xFFFF;
 
 /// The Call returned normally (the server replied).
 pub const CALL_STATUS_OK: u32 = 0;
@@ -246,6 +257,8 @@ impl Task {
             tcb_obj: 0,
             call_status: CALL_STATUS_OK,
             call_deadline: 0,
+            queued_send_ep: NO_EP_SLOT,
+            queued_recv_ep: NO_EP_SLOT,
             fpu: FpuArea::init_state(),
         }
     }
@@ -1810,6 +1823,14 @@ pub fn run() {
     // Reset all endpoint rendezvous state: a previous round may have left a
     // stale queued message/sender/receiver, which would corrupt this round.
     ipc_block::reset_eps();
+    unsafe {
+        for i in 0..MAX_TASKS {
+            if !TASKS[i].is_null() {
+                task_mut(i).queued_send_ep = NO_EP_SLOT;
+                task_mut(i).queued_recv_ep = NO_EP_SLOT;
+            }
+        }
+    }
     unsafe {
         // Reset all per-core ready queues for a fresh round, then re-enqueue any
         // task that is already RUNNABLE (tasks are spawned fresh each round, so
