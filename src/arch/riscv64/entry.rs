@@ -246,6 +246,9 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
         crate::arch::riscv64::timer::rearm();
         crate::clock::tick();
         crate::sched::wake_sleepers();
+        if let Some(nid) = crate::object::notification_for_irq(0) {
+            crate::sched::notify(nid);
+        }
         let _ = crate::sched::sc_tick(crate::clock::now());
         let from_user = (f.mstatus & (3 << 11)) == 0; // MPP == U(00)
         let _ = crate::sched::service_stall_request(from_user);

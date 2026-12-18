@@ -332,6 +332,11 @@ pub extern "C" fn irq_handler_arm(f: &mut TrapFrame) -> *mut TrapFrame {
     }
     crate::clock::tick();
     crate::sched::wake_sleepers();
+    // Deliver the timer tick to any notification bound to IRQ 0 (same
+    // convention as x86_64's timer path: a ring-3 timer server binds IRQ 0).
+    if let Some(nid) = crate::object::notification_for_irq(0) {
+        crate::sched::notify(nid);
+    }
     // MCS: charge the running task's scheduling-context budget each tick and
     // replenish expired periods (same as x86_64's timer path).
     let _ = crate::sched::sc_tick(crate::clock::now());

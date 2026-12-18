@@ -491,6 +491,10 @@ its previous contents.
     object bound to it is unbound (`SC_M_CONFIGURE`/`SC_M_BIND` work again), and
     any Notification bound to that TCB is unbound, so a recycled task slot never
     inherits a dead thread's object bindings.
+  - **Timer IRQ delivery on all architectures.** A ring-3 timer server binds a
+    Notification to IRQ 0 via `NOTIF_M_BIND_IRQ` (10); the timer ISR delivers
+    each tick to that Notification on x86_64 (PIT IRQ0), aarch64 (GIC PPI 30)
+    and riscv64 (CLINT MTI), so tick accounting/policy stays in ring 3.
   - **MCP — maximum controlled priority (seL4 TCB_SetMCPriority/GetMCPriority).**
     Each TCB has an MCP (default 0 = unrestricted, like the root task).
     `TCB_SET_PRIORITY` (61) and the Tcb-cap `TCB_M_CAP_SET_PRIORITY` (15) refuse

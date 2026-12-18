@@ -957,6 +957,18 @@ unsafe fn main() -> ! {
     let nf_irq = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
     check(nf_irq != u64::MAX, "notif_irq_create");
     check(invoke1(inv(nf_irq, NOTIF_BIND_IRQ), 5) == 0, "notif_bind_irq");
+    // Timer IRQ delivery: bind a Notification to IRQ 0 (the timer line on every
+    // arch: x86 PIT IRQ0, aarch64 GIC PPI 30, riscv CLINT MTI) and verify the
+    // timer tick signals it (seL4 IRQ handler / notification delivery).
+    {
+        let nf_tmr = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
+        check(nf_tmr != u64::MAX, "timer_irq_notif_create");
+        check(invoke1(inv(nf_tmr, NOTIF_BIND_IRQ), 0) == 0, "timer_irq_bind");
+        let _ = sys1(SYS_NOTIFY_TRY, nf_tmr); // drain any pending
+        sys1(SYS_SLEEP, 3);
+        let bits = sys1(SYS_NOTIFY_TRY, nf_tmr);
+        check(bits != 0 && bits != u64::MAX, "timer_irq_delivered");
+    }
 
     // 3b) Deleting a Notification aborts a blocked waiter (seL4: destroying a
     //     Notification wakes the waiting thread; result u64::MAX).
