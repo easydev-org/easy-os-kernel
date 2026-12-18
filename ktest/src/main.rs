@@ -753,6 +753,17 @@ mod mc {
         0x48, 0xb8, 0x00, 0x00, 0x00, 0x60, 0x80, 0x00, 0x00, 0x00,
         0x48, 0xc7, 0x00, 0x01, 0x00, 0x00, 0x00, 0xeb, 0xfe,
     ];
+    /// x86_64 `syscall` fastpath: SYS_SELF (18) via `syscall`, then exit with
+    /// the returned tid (low byte) via `syscall` SYS_EXIT(2).
+    #[cfg(target_arch = "x86_64")]
+    pub const SYSCALL_SELF_EXIT: &[u8] = &[
+        0xb8, 18, 0, 0, 0,          // mov eax, 18 (SYS_SELF)
+        0x0f, 0x05,                 // syscall
+        0x48, 0x89, 0xc7,           // mov rdi, rax
+        0xb8, 2, 0, 0, 0,           // mov eax, 2 (SYS_EXIT)
+        0x0f, 0x05,                 // syscall
+        0xeb, 0xfe,                 // jmp $
+    ];
     /// Exit with the low byte of the initial %rdx (issue #24: TCB_CREATE arg
     /// must land in the Linux psABI rtld_fini register %rdx).
     pub const RDX_EXIT: &[u8] = &[
@@ -1986,6 +1997,17 @@ unsafe fn main() -> ! {
             check(t_arg != u64::MAX && t_arg != 0, "arg_x86_tcb_create");
             check(invoke1(inv_root(TCB_TASK_START), t_arg) == 1, "arg_x86_start");
             check(sys1(SYS_WAIT, t_arg) == 0x5a, "x86_tcb_create_arg_in_rdx");
+        }
+
+        // x86_64 `syscall`/`sysret` fastpath (IA32_STAR/LSTAR/FMASK +
+        // syscall_entry in asm/interrupts.S): a user task issuing `syscall`
+        // reaches the same syscall dispatch and returns via `sysretq`.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let (vs_sc, t_sc) = make_vspace_task(mc::SYSCALL_SELF_EXIT);
+            check(vs_sc != u64::MAX && t_sc != u64::MAX && t_sc != 0, "syscall_path_create");
+            check(invoke1(inv_root(TCB_TASK_START), t_sc) == 1, "syscall_path_start");
+            check(sys1(SYS_WAIT, t_sc) == t_sc, "syscall_path_self_exit");
         }
 
         // 17b) TCB_CREATE in a caller-built VSpace + TCB_SET_SPACE switch.
