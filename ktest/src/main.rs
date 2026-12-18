@@ -379,7 +379,7 @@ unsafe fn check(cond: bool, name: &str) {
 static mut SHARED_WORD: u64 = 0;
 static mut SHARED_BUF: [u64; 16] = [0; 16];
 static mut RECV_BUF: [u64; 16] = [0; 16];
-static mut CAP_SLOTS: [u64; 4] = [0; 4];
+static mut CAP_SLOTS: [u64; 16] = [0; 16];
 static mut REG_BUF: [u64; 64] = [0; 64];
 
 unsafe fn obj_create(ty: u64, rights: u64) -> u64 {
@@ -698,6 +698,22 @@ pub extern "C" fn send_caps_thread(_arg: u64) -> ! {
         let slot = invoke2(inv_root(CAP_FIND_NAME), 1, h);
         CAP_SLOTS[1] = slot;
         sys4(SYS_SEND_CAPS, ep, 0xCAFE, (&raw const CAP_SLOTS) as u64 + 8, 1);
+        loop { sys0(SYS_YIELD); }
+    }
+}
+
+/// Multi-cap sender (8 caps in one SYS_SEND_CAPS): CAP_SLOTS[0..8] hold the
+/// name hashes of 8 SharedPages granted to this thread; resolves each by name
+/// and transfers all 8 in a single message.
+#[no_mangle]
+pub extern "C" fn send_caps8_thread(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let ep = SHARED_WORD;
+        for k in 0..8usize {
+            CAP_SLOTS[k + 8] = invoke2(inv_root(CAP_FIND_NAME), 1, CAP_SLOTS[k]);
+        }
+        let _ = sys4(SYS_SEND_CAPS, ep, 0xCAFE8, (&raw const CAP_SLOTS) as u64 + 64, 8);
         loop { sys0(SYS_YIELD); }
     }
 }
@@ -1262,6 +1278,51 @@ unsafe fn main() -> ! {
     let got_id = if last != u64::MAX { invoke0(inv(last, CAP_OBJID)) } else { u64::MAX };
     check(got_id == sp_capid, "transferred_cap_objid_matches");
     let _ = invoke1(inv_root(TCB_TASK_KILL), tc);
+
+    // 4d2) Multi-cap transfer beyond the old 4-cap limit: one SYS_SEND_CAPS
+    //      carries 8 capabilities; the receiver gets all 8 (CAP_LAST = first,
+    //      and scanning the receiver table finds every object id).
+    {
+        let ep8 = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let ep8_id = invoke0(inv(ep8, CAP_OBJID));
+        let mut sps = [0u64; 8];
+        let mut spids = [0u64; 8];
+        let mut ok = true;
+        for k in 0..8usize {
+            sps[k] = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
+            if sps[k] == u64::MAX { ok = false; }
+            spids[k] = invoke0(inv(sps[k], CAP_OBJID));
+            if spids[k] == u64::MAX { ok = false; }
+        }
+        check(ok, "xfer8_create_pages");
+        let t8 = new_thread(send_caps8_thread as usize as u64);
+        check(t8 != 0 && t8 != u64::MAX && wait_blocked(t8), "xfer8_thread_parked");
+        // Grant the endpoint (SEND) + the 8 named shared pages to the sender.
+        let _ = invoke3(inv(ep8, CAP_COPY), t8, R_SEND, 0);
+        let mut granted = true;
+        for k in 0..8usize {
+            let h = fnv1a(b"xfer8-sp") ^ (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            CAP_SLOTS[k] = h;
+            if invoke2(inv(sps[k], CAP_COPY_NAMED), t8, R_READ | R_WRITE | (h << 32)) == u64::MAX { granted = false; }
+        }
+        // Wait: CAP_SLOTS[k] must be set BEFORE spawning the thread reads them.
+        // (We set them above before thread_unpark, which is what triggers the run.)
+        check(granted, "xfer8_grant_pages");
+        SHARED_WORD = ep8_id;
+        thread_unpark(t8);
+        let w8 = sys1(SYS_RECV, ep8_id);
+        check(w8 == 0xCAFE8, "xfer8_word");
+        // The receiver's table now contains all 8 transferred SharedPages.
+        let mut found = 0usize;
+        for k in 0..8usize {
+            for slot in 0..64u64 {
+                let id = invoke0(inv(slot, CAP_OBJID));
+                if id == spids[k] { found += 1; break; }
+            }
+        }
+        check(found == 8, "xfer8_all_8_transferred");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), t8);
+    }
 
     // 5) Call/Reply (one-shot reply binding) across a server thread.
     let ep_c = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);

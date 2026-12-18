@@ -2171,7 +2171,7 @@ fn wake(tid: usize) {
 // TCB (like seL4 message registers), so concurrent senders never overwrite each
 // other. The old design had a single sender+receiver slot (a second concurrent
 // sender corrupted/lost the first) — this removes that hack.
-pub const MAX_XFER_CAPS: usize = 4;
+pub const MAX_XFER_CAPS: usize = 8;
 /// Words carried per IPC message (excludes transferred capabilities).
 pub const MSG_WORDS: usize = 8;
 /// Max tasks that can be simultaneously queued on one direction of an endpoint.

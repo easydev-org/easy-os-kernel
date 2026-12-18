@@ -1087,7 +1087,9 @@ capability-native shell. New functionality is added here, not in the kernel.
   zero-copy shared counter read by clients). Kernel boot/panic diagnostics stay
   in-kernel by necessity. Fixed a latent bug found here: `object::bind_irq` now
   steals the IRQ from any prior binding (one IRQ -> one notification).
-- Multi-page IPC capability batching beyond `MAX_XFER_CAPS`.
+- ~~Multi-page IPC capability batching beyond `MAX_XFER_CAPS`~~ — raised
+  `MAX_XFER_CAPS` from 4 to 8: one `SYS_SEND_CAPS` / `SYS_CALLV` message now
+  transfers up to 8 capabilities (ktest `xfer8_*`).
 - **Robustness testing.** A soak test (`soakinit.c`, 40x spawn/wait) and a fault
   injection test (a task writing an unmapped address → #PF kills only it) both
   run in-boot. Host-side **property/round-trip tests** (`testprog/idl_test/run.sh`,
