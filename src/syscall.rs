@@ -2436,12 +2436,23 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // a0 = VSpace cap slot, a1 = Frame cap slot, a2 = vaddr, a3 = rights
             // (map::READ|WRITE|USER; 0 => READ|WRITE|USER). Maps the frame into the
             // VSpace object's page tables through the VSpace cap (seL4 Page_Map).
+            // seL4 Page_Map: the requested mapping rights must be covered by the
+            // Frame capability's own rights (READ/WRITE); a read-only Frame cap
+            // cannot be mapped writable.
+            let fcap = unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) };
             let vk = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) }.map(|c| c.kind);
-            let fk = unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) }.map(|c| c.kind);
+            let fk = fcap.map(|c| c.kind);
             match (vk, fk) {
                 (Some(crate::cap::ObjKind::VSpace(vid)), Some(crate::cap::ObjKind::Frame(fid))) => {
                     let mut perms = a3;
                     if perms == 0 { perms = crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER; }
+                    let cr = fcap.unwrap().rights;
+                    if (perms & crate::arch::map::READ) != 0 && !cr.contains(crate::cap::Rights::READ) {
+                        return u64::MAX;
+                    }
+                    if (perms & crate::arch::map::WRITE) != 0 && !cr.contains(crate::cap::Rights::WRITE) {
+                        return u64::MAX;
+                    }
                     // A VSpace permission request always produces a user-accessible
                     // mapping (cap rights are READ/WRITE/GRANT; USER is implied).
                     perms |= crate::arch::map::USER;

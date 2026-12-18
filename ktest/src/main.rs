@@ -1815,6 +1815,29 @@ unsafe fn main() -> ! {
         }
     }
 
+    // 7a3) seL4 Page_Map rule: the requested mapping rights must be covered by
+    //      the Frame capability's own rights. A read-only Frame cap cannot be
+    //      mapped writable, but can be mapped read-only.
+    {
+        let vsr = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
+        let fr_ro = obj_create(OT_FRAME, R_READ | R_GRANT);
+        check(vsr != u64::MAX && fr_ro != u64::MAX, "vmap_rights_create");
+        let va_probe = arch::TEST_VA + 0x20_000;
+        // Frame cap has READ only: mapping with WRITE must be refused.
+        check(invoke3(inv(vsr, VSPACE_MAP), fr_ro, va_probe, R_READ | R_WRITE) == u64::MAX,
+              "vmap_rights_write_amplifies_refused");
+        // Read-only mapping is allowed.
+        check(invoke3(inv(vsr, VSPACE_MAP), fr_ro, va_probe, R_READ) == 0, "vmap_rights_ro_map_ok");
+        let _ = invoke1(inv(vsr, VSPACE_UNMAP), va_probe);
+        // A write-only Frame cap can be mapped writable but not readable.
+        let fr_wo = obj_create(OT_FRAME, R_WRITE | R_GRANT);
+        check(fr_wo != u64::MAX, "vmap_rights_wo_create");
+        check(invoke3(inv(vsr, VSPACE_MAP), fr_wo, va_probe, R_READ) == u64::MAX,
+              "vmap_rights_read_amplifies_refused");
+        check(invoke3(inv(vsr, VSPACE_MAP), fr_wo, va_probe, R_WRITE) == 0, "vmap_rights_wo_map_ok");
+        let _ = invoke1(inv_root(OBJ_DESTROY), invoke0(inv(vsr, CAP_OBJID)));
+    }
+
     // 7b) Bad user pointers are rejected cleanly (kernel walks page tables;
     //     never dereferences an untrusted user VA, so no kernel fault/hang).
     let ep_bad = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
