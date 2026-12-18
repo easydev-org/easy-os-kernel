@@ -438,6 +438,15 @@ pub fn create_notification() -> Option<u64> {
     Some(id)
 }
 
+/// Leaf lock serializing notification `pending`/`waiter`/`bound_tcb` access.
+/// Callers may hold SCHED/BKL while taking it (lock order: SCHED/BKL ->
+/// NOTIFY); it never takes any other lock, so it cannot deadlock. Without it,
+/// `pending |= bits` in notify_bits and `let p = pending; pending = 0` in
+/// try_consume are unlocked read-modify-writes: on SMP a parent polling
+/// NOTIFY_TRY can clear a bit the event source just set, or race a signal from
+/// another core (lost wakeup / lost notification).
+static NOTIFY_LOCK: crate::sync::SpinLock = crate::sync::SpinLock::new();
+
 fn entry(id: u64) -> Option<&'static mut Entry> {
     let i = idx(id)?;
     unsafe {
@@ -452,6 +461,7 @@ fn entry(id: u64) -> Option<&'static mut Entry> {
 /// Signal a notification with bit `bits` (seL4-style: bits OR into the pending
 /// word). Defaults to bit 0 for IRQ/tick signalling. Returns the waiter to wake.
 pub fn notify_bits(id: u64, bits: u64) -> Option<usize> {
+    let _l = NOTIFY_LOCK.lock();
     let e = entry(id)?;
     if e.ty != ObjType::Notification {
         return None;
@@ -476,6 +486,7 @@ pub fn notify_bits(id: u64, bits: u64) -> Option<usize> {
 
 /// Bind (or unbind, tid < 0) a TCB to a Notification object.
 pub fn bind_notification_tcb(notif_id: u64, tid: i16) -> bool {
+    let _l = NOTIFY_LOCK.lock();
     match entry(notif_id) {
         Some(e) if e.ty == ObjType::Notification => { e.bound_tcb = tid; true }
         _ => false,
@@ -489,6 +500,7 @@ pub fn notify(id: u64) -> Option<usize> {
 
 /// Atomically take (return + clear) the pending signal word (non-blocking).
 pub fn try_consume(id: u64) -> Option<u64> {
+    let _l = NOTIFY_LOCK.lock();
     if let Some(e) = entry(id) {
         if e.ty == ObjType::Notification {
             let p = e.pending;
@@ -502,6 +514,7 @@ pub fn try_consume(id: u64) -> Option<u64> {
 /// Like `try_consume`, but only returns Some when at least one bit was pending
 /// (so a blocking wait blocks when nothing is signalled yet).
 pub fn try_consume_nonzero(id: u64) -> Option<u64> {
+    let _l = NOTIFY_LOCK.lock();
     if let Some(e) = entry(id) {
         if e.ty == ObjType::Notification && e.pending != 0 {
             let p = e.pending;
@@ -514,9 +527,21 @@ pub fn try_consume_nonzero(id: u64) -> Option<u64> {
 
 /// Register `tid` as the waiter (-1 to clear). Used when blocking on notify.
 pub fn set_waiter(id: u64, tid: i16) {
+    let _l = NOTIFY_LOCK.lock();
     if let Some(e) = entry(id) {
         if e.ty == ObjType::Notification {
             e.waiter = tid;
+        }
+    }
+}
+
+/// Clear the registered waiter if it is still `tid` (a task that woke
+/// spuriously / was killed must not leave a stale waiter registered).
+pub fn clear_waiter_if(id: u64, tid: i16) {
+    let _l = NOTIFY_LOCK.lock();
+    if let Some(e) = entry(id) {
+        if e.ty == ObjType::Notification && e.waiter == tid {
+            e.waiter = -1;
         }
     }
 }

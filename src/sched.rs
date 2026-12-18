@@ -2079,6 +2079,16 @@ pub fn resume_task(tid: usize) -> bool {
     true
 }
 
+/// Reset a task slot to the clean `Task::new()` state after it has been fully
+/// torn down, ready for reuse. Every per-task field must reset: a slot that is
+/// recycled while retaining e.g. a previous task's TLS base (a non-canonical
+/// test value) would make switch_context write that value into IA32_FS_BASE
+/// and take a kernel #GP on the next switch. `Task::new()` starts in
+/// ST_UNUSED and resets caps/fpu/wait links/scheduling context/rep state.
+pub fn reset_task_slot(t: &mut Task) {
+    *t = Task::new();
+}
+
 /// Reclaim address spaces of dead tasks whose CR3 is not the currently active
 /// one. Called from a safe context (the idle loop) so we never free page tables
 /// the CPU is actively using.
@@ -2092,11 +2102,7 @@ pub fn reclaim_dead() {
             // A task bound to a retyped TCB object uses the object's untyped-backed
             // kernel stack; the untyped owns those pages, so do not free them here.
             if t.tcb_obj == 0 { free_kstack(t.kstack_phys); }
-            t.cr3 = 0;
-            t.pcid = 0;
-            t.kstack_phys = 0;
-            t.state = ST_UNUSED;
-            t.caps = CapTable::new();
+            reset_task_slot(t);
         }
     }
 }

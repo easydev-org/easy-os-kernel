@@ -1159,11 +1159,7 @@ fn spawn_opts(image: &[u8], run: bool) -> Option<usize> {
                 if t.state == ST_DEAD && t.cr3 != 0 && t.cr3 != active {
                     if !t.shared_vspace { paging::free_user_space(t.cr3); }
                     if t.tcb_obj == 0 { free_kstack(t.kstack_phys); }
-                    t.cr3 = 0;
-                    t.pcid = 0;
-                    t.kstack_phys = 0;
-                    t.state = ST_UNUSED;
-                    t.caps = CapTable::new();
+                    crate::sched::reset_task_slot(t);
                     found = Some(i);
                     break;
                 }
@@ -1656,9 +1652,7 @@ pub fn free_stub(tid: usize) {
     let t = task_mut(tid);
     if t.cr3 == 0 && t.state == ST_DEAD {
         free_kstack(t.kstack_phys);
-        t.kstack_phys = 0;
-        t.state = ST_UNUSED;
-        t.caps = crate::cap::CapTable::new();
+        crate::sched::reset_task_slot(t);
     }
 }
 
