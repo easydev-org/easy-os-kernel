@@ -1698,7 +1698,11 @@ fn wake(tid: usize) {
 // TCB (like seL4 message registers), so concurrent senders never overwrite each
 // other. The old design had a single sender+receiver slot (a second concurrent
 // sender corrupted/lost the first) — this removes that hack.
-const MAX_EP: usize = 256;
+// Bumped from 256: 192 slots are reserved for the kernel/test static numbering,
+// leaving only 64 for dynamically-created Endpoint objects (each file-system/TCP
+// session and each zone manager's control endpoints consume several). 64 ran
+// out at ~4 zones; 1024 leaves ample room for many zones and sessions.
+const MAX_EP: usize = 1024;
 pub const MAX_XFER_CAPS: usize = 4;
 /// Words carried per IPC message (excludes transferred capabilities).
 pub const MSG_WORDS: usize = 8;
