@@ -1888,21 +1888,40 @@ pub fn untyped_revoke(untyped_id: u64) -> usize {
     total
 }
 
-/// Clear the untyped allocation bits covering [frame, frame+pages*4K) in whichever
-/// untyped owns that physical range (retype-on-demand reclaim on destroy).
+/// Clear the untyped allocation bits covering [frame, frame+pages*4K) in the
+/// INNERMOST untyped that owns that physical range (retype-on-demand reclaim on
+/// destroy).
+///
+/// When an untyped has been split (`untyped_split`), the child range is a
+/// sub-range of the parent's, and the parent's bitmap keeps the child's pages
+/// reserved so the parent can never hand out a page owned by a live child. A
+/// destroyed object carved from the child must therefore clear ONLY the child
+/// bitmap (the innermost covering untyped = the smallest range); clearing the
+/// parent too would free pages that the child still owns and allow the parent
+/// to retype them (double allocation of the same physical page).
 fn clear_untyped_bits_for(frame: u64, pages: usize) {
     unsafe {
+        let mut best: Option<usize> = None;
+        let mut best_len = u64::MAX;
         for i in 0..objs().len() {
-            if (*objs())[i].live && (*objs())[i].ty == ObjType::Untyped && (*objs())[i].frame != 0 {
-                let ub = (*objs())[i].frame;
-                let ul = (*objs())[i].mmio_len;
-                if frame >= ub && frame < ub + ul {
-                    let first = ((frame - ub) / pmm::FRAME_SIZE as u64) as usize;
-                    for p in 0..pages {
-                        let pg = first + p;
-                        if pg / 64 < (*ubits())[i].len() {
-                            (*ubits())[i][pg / 64] &= !(1u64 << (pg % 64));
-                        }
+            let e = &(*objs())[i];
+            if e.live && e.ty == ObjType::Untyped && e.frame != 0 {
+                let ub = e.frame;
+                let ul = e.mmio_len;
+                if frame >= ub && frame < ub + ul && ul < best_len {
+                    best = Some(i);
+                    best_len = ul;
+                }
+            }
+        }
+        if let Some(i) = best {
+            let ub = (*objs())[i].frame;
+            if frame >= ub {
+                let first = ((frame - ub) / pmm::FRAME_SIZE as u64) as usize;
+                for p in 0..pages {
+                    let pg = first + p;
+                    if pg / 64 < (*ubits())[i].len() {
+                        (*ubits())[i][pg / 64] &= !(1u64 << (pg % 64));
                     }
                 }
             }

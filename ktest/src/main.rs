@@ -1881,6 +1881,21 @@ unsafe fn main() -> ! {
     check(cframe != u64::MAX, "untyped_child_retype_frame");
     let overlap = invoke3(inv(uts, UNTYPED_RETYPE), 0, RT_FRAME, 0);
     check(overlap == u64::MAX, "untyped_split_parent_overlap_refused");
+    // Destroying an object retyped from a split child must clear the CHILD's
+    // bitmap only: the parent untyped keeps the region reserved for the child
+    // (which still lives), so the parent can never retype pages owned by a live
+    // child; the child itself can retype the freed page again.
+    {
+        // Destroy the FRAME retyped from the child untyped (not the child
+        // untyped itself): the frame object id comes from the frame cap.
+        let cfire = invoke0(inv(cframe, CAP_OBJID));
+        check(cfire != u64::MAX, "untyped_child_frame_objid");
+        check(invoke1(inv_root(OBJ_DESTROY), cfire) != u64::MAX, "untyped_child_frame_destroy");
+        let parent_again = invoke3(inv(uts, UNTYPED_RETYPE), 0, RT_FRAME, 0);
+        check(parent_again == u64::MAX, "untyped_split_parent_still_reserved");
+        let child_again = invoke3(inv(child_ut, UNTYPED_RETYPE), 0, RT_FRAME, 0);
+        check(child_again != u64::MAX, "untyped_child_retype_again");
+    }
 
     // 8b2) Untyped_Revoke (seL4 Untyped_Revoke): revoke every object retyped
     //      from an untyped, clear its bitmap pages and allow retyping again.
