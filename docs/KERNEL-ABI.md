@@ -116,6 +116,7 @@ TCB selector for task-control, object-creation and cap-table methods.
 | 57 | `TCB_WRITE_REGS` | tid, in ptr, count |
 | 58 | `TCB_GET_TLS` | tid -> tls base / `u64::MAX` |
 | 59 | `TCB_TASK_EXIT_CODE` | tid -> exit code / `u64::MAX` if alive |
+| 60 | `TCB_RESUME_WAIT` | tid (client), notif cap slot -> resume + block on handler notif |
 | 10 | `UNTYPED_CREATE` | pages |
 | 14 | `REGION_CREATE` | pages, untyped slot (or `u64::MAX`), offset |
 | 11 | `DEVICE_PLATFORM` | virtio-mmio slot index |
@@ -190,20 +191,40 @@ mechanism, all OS policy is in the handler):
   the VSpace with `OBJ_DESTROY`). If the task has a bound trap-frame page with
   a nonzero PC, its first entry restores that full register frame; otherwise
   it starts at the `entry`/`stack`/`arg` given to `TCB_CREATE`. The read-only
-  clock page is mapped into the VSpace.
+  clock page is mapped into the VSpace. The clock page (`clock.rs::ClockPage`)
+  carries `magic, ticks, hz, seconds, millis, counter, counter_hz, ns`: `counter`
+  is the arch monotonic counter (x86 TSC / aarch64 CNTVCT / riscv time), refreshed
+  every tick, and `ns` / `counter_hz` let userspace compute sub-tick nanosecond
+  time (easyrt `clock_ns` / `clock_counter`).
 - `TCB_TASK_EXIT_CODE` is a non-blocking exit-code query (easyos extension over
   the seL4 TCB).
+- `TCB_RESUME_WAIT(tid, notif_cap)` is the seL4 `ReplyRecv` analogue for the
+  shared-trap-frame protocol: it resumes the parked client and blocks the caller
+  on its handler notification in one invoke, returning the next pending event
+  bits (easyrt `resume_and_wait`). A handler loop uses it instead of
+  `TCB_RESUME` + `WAIT_NOTIFY` (one fewer syscall/scheduler round-trip per
+  delegated event).
 
 ## Ownership and lifetime
 
 - **Frame** is an independent object (`OBJ_CREATE` type 6 or untyped retype).
   A VSpace does not own mapped Frames: destroying a VSpace frees only its
   page-table structure; a live Frame object's physical page is never freed by
-  VSpace teardown. `destroy(Frame)` frees the page (PMM-backed) once unmapped.
+  VSpace teardown. `destroy(Frame)` does NOT scan every task's page tables: if
+  the frame is still mapped (`frame_refs > 0`, refs are incremented by
+  `VSPACE_MAP`/`FRAME_MAP` and decremented by the matching unmap) the physical
+  page is deferred and freed when the last unmap drops the refcount to 0
+  (seL4-style: mappings keep frames alive; teardown is O(1)).
 - **VSpace** is owned by whoever holds its capability; `TCB_CREATE` /
   `TCB_SET_SPACE` bind a TCB to it without taking ownership, so a task exit
-  never frees the server's VSpace. VSpace mutations performed from a different
-  address space invalidate the target's TLB on the next switch to it.
+  never frees the server's VSpace. VSpace mutations (`VSPACE_MAP/UNMAP/PROTECT`)
+  ALWAYS bump the per-VSpace TLB generation and issue a TLB invalidation: on the
+  local core (`invlpg`/INVPCID) and on every other core currently running the
+  same page-table root via the TLB-shootdown IPI (x86 vector 0x30, seL4
+  shootdown analogue). PCID is a property of the VSpace (ASID), shared by all
+  tasks in the same VSpace. The scheduler also forces a flush on switch when the
+  VSpace generation changed since the task last ran. `VSPACE_MAP`/`PROTECT`
+  rights are `READ|WRITE`; `USER` is implied for any non-zero request.
 - **TCB** is owned by the task table; the creating task is its parent and may
   control it (`may_control`).
 

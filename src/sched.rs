@@ -278,6 +278,7 @@ static mut PCID_NEXT: u16 = 1;
 /// Allocate a fresh PCID for a new address space. Monotonic (never reused). An
 /// exhausted pool returns 0 = "no PCID", meaning that space takes the full-flush
 /// path (correct, just slower). Caller holds SCHED or is single-core at spawn.
+pub fn alloc_pcid() -> u16 { pcid_alloc() }
 fn pcid_alloc() -> u16 {
     unsafe {
         if !crate::cpu::PCID_ENABLED.load(core::sync::atomic::Ordering::Relaxed) { return 0; }
@@ -1031,6 +1032,43 @@ fn pick_next(from: usize) -> usize {
     from
 }
 
+/// Invalidate TLB entries for VSpace `root` (canonical `pcid`) on every core.
+/// Local core: if it currently runs `root`, flush the non-global entries for the
+/// current PCID. Remote cores: send the TLB-shootdown IPI to every core whose
+/// current task uses `root`. Must not take the scheduler lock (the x86 ISR
+/// handler runs with it unlocked; the mutation path already holds BKL).
+pub fn shootdown_vspace(root: u64, pcid: u16) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if root == 0 { return; }
+        let me = crate::smp::this_cpu();
+        // Local core: if the current address space is `root`, flush it now.
+        if crate::paging::read_cr3() == root {
+            crate::paging::flush_current_tlb();
+        }
+        let _ = pcid;
+        // Remote cores: those running a task whose cr3 == root.
+        for c in 0..MAX_CORES {
+            if c == me { continue; }
+            let tid = unsafe { CUR_BY_CORE[c].0 };
+            if tid == 0 || tid >= MAX_TASKS { continue; }
+            let t = unsafe { &*ensure_task(tid) };
+            if t.state != ST_UNUSED && t.cr3 == root {
+                crate::smp::send_tlb_shootdown(c);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (root, pcid);
+        // aarch64/riscv switch_context/TLB paths flush on switch; also flush the
+        // local TLB if the mutated space is the active one.
+        if root == crate::arch::read_space() {
+            crate::arch::tlb_flush_all();
+        }
+    }
+}
+
 /// Type of the saved switch data produced under the scheduler lock and consumed by
 /// `switch_context` AFTER the lock is released.
 type SwitchSet = (*mut u64, u64, *mut u8, *const u8, SwitchMeta);
@@ -1056,10 +1094,11 @@ fn switch_prep_locked(next: usize, keep_prev: bool) -> Option<SwitchSet> {
             (IDLE_CR3[c], 0u16, task(0).kstack_top)
         } else {
             let n = task(next);
-            (n.cr3, n.pcid, n.kstack_top)
+            // PCID is a property of the VSpace (ASID), shared by every task in it.
+            (n.cr3, crate::object::vspace_pcid(n.cr3), n.kstack_top)
         };
-        // If the incoming VSpace was mutated from another address space since
-        // this task last ran, force a TLB flush on this switch (PCID 0, no NOFLUSH).
+        // If the incoming VSpace was mutated since this task last ran, force a
+        // TLB flush on this switch (PCID 0, no NOFLUSH).
         let need_flush = next != 0 && new_cr3 != 0
             && crate::object::vspace_tlb_gen(new_cr3) != task(next).tlb_seen;
         if need_flush { task_mut(next).tlb_seen = crate::object::vspace_tlb_gen(new_cr3); }
@@ -1131,7 +1170,7 @@ pub fn schedule() {
                     (IDLE_CR3[c], 0u16, task(0).kstack_top)
                 } else {
                     let n = task(next);
-                    (n.cr3, n.pcid, n.kstack_top)
+                    (n.cr3, crate::object::vspace_pcid(n.cr3), n.kstack_top)
                 };
                 let need_flush = next != 0 && new_cr3 != 0
                     && crate::object::vspace_tlb_gen(new_cr3) != task(next).tlb_seen;

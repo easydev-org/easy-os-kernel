@@ -118,6 +118,7 @@ extern "C" {
     fn isr_page_fault();
     fn isr_gp();
     fn isr_df();
+    fn isr_tlb();
     fn isr_de();
     fn isr_ud();
     fn isr_nm();
@@ -179,6 +180,8 @@ pub fn init() {
         // so kernel syscall code is still never preempted.
         IDT.0[0x80].set(isr_syscall as u64, crate::gdt::KCODE, 0xEF, 0);
         IDT.0[0x20].set(isr_timer as u64, crate::gdt::KCODE, 0x8E, 0);
+        // TLB shootdown IPI (vector 0x30): flush the current space's TLB.
+        IDT.0[0x30].set(isr_tlb as u64, crate::gdt::KCODE, 0x8E, 0);
         IDT.0[0x40].set(isr_dev40 as u64, crate::gdt::KCODE, 0x8E, 0);
         IDT.0[0x41].set(isr_dev41 as u64, crate::gdt::KCODE, 0x8E, 0);
         IDT.0[0x42].set(isr_dev42 as u64, crate::gdt::KCODE, 0x8E, 0);
@@ -273,6 +276,12 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
             // kernel-context preemption here.
             let _ = sched::sc_tick(crate::clock::now());
             sched::preempt(f.cs & 3 == 3);
+        }
+        0x30 => {
+            // TLB shootdown IPI: flush this core's TLB for the current address
+            // space (the source core mutated a PTE while we were running it).
+            crate::paging::flush_current_tlb();
+            unsafe { crate::smp::lapic_eoi() };
         }
         0x40..=0x5f => {
             // Device IRQ: GSI = vector - 0x40. Deliver to the Notification a

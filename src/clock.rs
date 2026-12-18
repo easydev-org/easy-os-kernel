@@ -27,6 +27,37 @@ pub struct ClockPage {
     pub hz: u64,      // timer frequency
     pub seconds: u64, // ticks / hz
     pub millis: u64,  // (ticks % hz) * 1000 / hz
+    /// Monotonic arch counter value (x86 TSC / aarch64 CNTVCT / riscv time),
+    /// refreshed on every tick. A user reads it live via the arch counter
+    /// wherever available; this field is the last tick snapshot for the
+    /// arch-neutral userspace view.
+    pub counter: u64,
+    /// Frequency (Hz) of `counter`'s underlying clock (0 = unavailable; use
+    /// ticks/hz instead).
+    pub counter_hz: u64,
+    /// Nanoseconds since boot at the last tick (ticks * 1e9 / hz).
+    pub ns: u64,
+}
+
+/// Read the arch monotonic counter (NaN-safe: 0 if unavailable).
+#[inline]
+pub fn counter() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    { arch::counter() }
+    #[cfg(target_arch = "aarch64")]
+    { arch::counter() }
+    #[cfg(target_arch = "riscv64")]
+    { arch::counter() }
+}
+
+#[inline]
+pub fn counter_hz() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    { arch::counter_hz() }
+    #[cfg(target_arch = "aarch64")]
+    { arch::counter_hz() }
+    #[cfg(target_arch = "riscv64")]
+    { arch::counter_hz() }
 }
 
 pub const CLOCK_MAGIC: u64 = 0x434c_4f43_4b00_0001; // "CLOCK"
@@ -48,6 +79,9 @@ pub fn init(hz: u32) {
         (*p).hz = hz as u64;
         (*p).seconds = 0;
         (*p).millis = 0;
+        (*p).counter = counter();
+        (*p).counter_hz = counter_hz();
+        (*p).ns = 0;
     }
 }
 
@@ -64,7 +98,10 @@ pub fn tick() {
         if hz != 0 {
             (*p).seconds = t / hz;
             (*p).millis = (t % hz) * 1000 / hz;
+            (*p).ns = t * 1_000_000_000 / hz;
         }
+        (*p).counter = counter();
+        if (*p).counter_hz == 0 { (*p).counter_hz = counter_hz(); }
     }
 }
 

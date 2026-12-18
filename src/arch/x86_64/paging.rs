@@ -433,6 +433,20 @@ pub fn current_pcid() -> u16 {
     (v & 0xfff) as u16
 }
 
+/// Flush the current core's TLB entries for the address space in CR3 (the
+/// TLB-shootdown IPI handler and the same-space mutation path). Prefer INVPCID
+/// for the current PCID so other PCID-tagged entries survive; otherwise reload
+/// CR3 without the NOFLUSH bit (full non-global flush).
+#[inline]
+pub fn flush_current_tlb() {
+    let pcid = current_pcid();
+    if crate::cpu::INVPCID_ENABLED.load(core::sync::atomic::Ordering::Relaxed) && pcid != 0 {
+        unsafe { invpcid_single(pcid) };
+    } else {
+        unsafe { load_cr3(read_cr3()) };
+    }
+}
+
 /// Load `pml4` tagged with `pcid`, WITHOUT flushing the outgoing address space
 /// (CR3.NOFLUSH). This is the hot context-switch write: each task keeps its user
 /// TLB entries under its own PCID, so a switch no longer pays a page-walk for

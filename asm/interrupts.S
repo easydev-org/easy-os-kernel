@@ -144,6 +144,14 @@ isr_timer:
     pushq $0x20         /* vector 32 (IRQ0 remapped) */
     jmp isr_common
 
+/* TLB shootdown IPI (vector 0x30): handler flushes this core's TLB entries for
+ * the current address space, then returns to the interrupted context. */
+    .global isr_tlb
+isr_tlb:
+    pushq $0            /* fake error code */
+    pushq $0x30
+    jmp isr_common
+
 /* Device IRQ stubs (vectors 0x40..0x5f): virtio-mmio GSIs routed by the IOAPIC.
  * GSI = vector - 0x40. isr_dispatch delivers the IRQ to a bound Notification. */
     /* Catch-all spurious handler: any stray hardware vector that lands on an

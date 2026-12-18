@@ -68,6 +68,7 @@ pub const TCB_M_SET_PRIORITY: u32 = 12;
 pub const TCB_M_SET_SCHED_CONTEXT: u32 = 13;
 pub const TCB_M_TICKS_RUN: u32 = 14;
 pub const TCB_M_DISABLE_FPU: u32 = 15;
+pub const TCB_M_RESUME_WAIT: u32 = 60;
 pub const TCB_M_THREAD_CREATE: u32 = 16;
 pub const TCB_M_THREAD_PARK: u32 = 17;
 pub const TCB_M_THREAD_UNPARK: u32 = 18;
@@ -233,6 +234,10 @@ pub const OP_TCB_READ_REGS: u64 = 148;
 pub const OP_TCB_WRITE_REGS: u64 = 149;
 pub const OP_TCB_GET_TLS: u64 = 150;
 pub const OP_TCB_TASK_EXIT_CODE: u64 = 151;
+/// seL4 ReplyRecv analogue for the trap-frame delegation protocol: resume a
+/// parked client and block the server on its handler notification in ONE invoke
+/// (removes a scheduler round-trip per delegated syscall).
+pub const OP_TCB_RESUME_WAIT: u64 = 152;
 
 /// Per-CPU syscall counts (plain, lock-free).
 pub static mut SYSCALLS_PERCPU: [u64; crate::smp::MAX_CPUS] = [0; crate::smp::MAX_CPUS];
@@ -451,6 +456,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             TCB_M_SET_HANDLER => op(tid, OP_TCB_SET_HANDLER, a1, a2, 0, 0, 0),
             TCB_M_SET_TLS => op(tid, OP_TCB_SET_TLS, a1, a2, 0, 0, 0),
             TCB_M_RESUME => op(tid, OP_TCB_RESUME, a1, 0, 0, 0, 0),
+            TCB_M_RESUME_WAIT => op(tid, OP_TCB_RESUME_WAIT, a1, a2, 0, 0, 0),
             TCB_M_SET_SPACE => op(tid, OP_TCB_SET_SPACE, a1, a2, 0, 0, 0),
             TCB_M_READ_REGS => op(tid, OP_TCB_READ_REGS, a1, a2, a3, 0, 0),
             TCB_M_WRITE_REGS => op(tid, OP_TCB_WRITE_REGS, a1, a2, a3, 0, 0),
@@ -1606,7 +1612,11 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                     crate::cap::ObjKind::Frame(fid) => match crate::object::frame_info(fid) {
                         Some(phys) => {
                             let cr3 = unsafe { sched::task_mut_ref(tid).cr3 };
-                            if cr3 == 0 { u64::MAX } else { crate::paging::unmap_frame(cr3, phys) as u64 }
+                            if cr3 == 0 { u64::MAX } else {
+                                let n = crate::paging::unmap_frame(cr3, phys) as u64;
+                                for _ in 0..n { crate::object::frame_unmap_ref(fid); }
+                                n
+                            }
                         }
                         None => u64::MAX,
                     },
@@ -1625,6 +1635,9 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 (Some(crate::cap::ObjKind::VSpace(vid)), Some(crate::cap::ObjKind::Frame(fid))) => {
                     let mut perms = a3;
                     if perms == 0 { perms = crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER; }
+                    // A VSpace permission request always produces a user-accessible
+                    // mapping (cap rights are READ/WRITE/GRANT; USER is implied).
+                    perms |= crate::arch::map::USER;
                     if crate::object::vspace_map_rights(vid, fid, a2, perms) { 0 } else { u64::MAX }
                 }
                 _ => u64::MAX,
@@ -1647,6 +1660,9 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 Some(crate::cap::ObjKind::VSpace(vid)) => {
                     let mut perms = a2;
                     if perms == 0 { perms = crate::arch::map::READ | crate::arch::map::USER; }
+                    // USER is implied: the mapping stays user-accessible; only
+                    // WRITE is toggled by the request.
+                    perms |= crate::arch::map::USER;
                     if crate::object::vspace_protect(vid, a1, perms) { 1 } else { 0 }
                 }
                 _ => 0,
@@ -2109,6 +2125,25 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let target = a0 as usize;
             if !may_control(tid, target) { return 0; }
             if sched::resume_task(target) { 1 } else { 0 }
+        }
+        OP_TCB_RESUME_WAIT => {
+            // a0 = tid (client to resume), a1 = caller's Notification cap slot.
+            // Resume the client and atomically block on the handler notification
+            // (seL4 ReplyRecv shape: the server spends one invoke, not three, per
+            // delegated event). Returns the pending notification bits, or u64::MAX
+            // if the client could not be resumed / the cap is not a Notification.
+            let target = a0 as usize;
+            if !may_control(tid, target) { return u64::MAX; }
+            let slot = a1 as usize;
+            let nid = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                Some(c) => match c.kind {
+                    crate::cap::ObjKind::Notification(id) => id,
+                    _ => return u64::MAX,
+                },
+                None => return u64::MAX,
+            };
+            if !sched::resume_task(target) { return u64::MAX; }
+            sched::wait_notification(nid)
         }
         OP_TCB_SET_SPACE => {
             // a0 = tid, a1 = VSpace cap slot: switch a task's address space.

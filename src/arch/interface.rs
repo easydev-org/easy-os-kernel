@@ -38,6 +38,12 @@ pub trait Arch {
     fn shared_va_stride() -> u64;
 
     fn slot_window(i: u64) -> Option<(u64, u64)>;
+
+    /// Monotonic arch counter value (x86 TSC / aarch64 CNTVCT / riscv time).
+    /// Pure mechanism behind the read-only clock page's high-resolution time.
+    fn counter() -> u64;
+    /// Frequency (Hz) of `counter()`, 0 if unavailable.
+    fn counter_hz() -> u64;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -58,6 +64,10 @@ pub fn disable_interrupts() { Impl::disable_interrupts() }
 pub fn interrupts_enabled() -> bool { Impl::interrupts_enabled() }
 #[inline]
 pub fn this_cpu() -> usize { Impl::this_cpu() }
+#[inline]
+pub fn counter() -> u64 { Impl::counter() }
+#[inline]
+pub fn counter_hz() -> u64 { Impl::counter_hz() }
 #[inline]
 pub const fn page_size() -> u64 { Impl::PAGE }
 #[inline]

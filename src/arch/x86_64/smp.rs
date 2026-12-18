@@ -137,6 +137,7 @@ pub fn map_lapic() {
 }
 
 pub fn enable_lapic() {
+    LAPIC_READY.store(true, Ordering::SeqCst);
     unsafe {
         let mut b = rdmsr(0x1B);
         b = (b & !0xFFFF_F000) | (APIC_BASE & 0xFFFF_F000);
@@ -156,6 +157,26 @@ pub fn wake_core(core: usize) {
     let apic = crate::percpu::APIC_OF_CORE[core & (MAX_CPUS - 1)].load(Ordering::Relaxed);
     if apic != 0xff {
         unsafe { send_ipi(apic, 0x000C_4000 | 0x20) };
+    }
+}
+
+/// Vector of the TLB shootdown IPI: fixed-IPI handler flushes the current
+/// address space's non-global TLB entries (seL4 x86 TLB shootdown analogue).
+pub const TLB_SHOOTDOWN_VEC: u32 = 0x30;
+
+/// True once BSP has mapped/enabled its LAPIC (IPIs usable).
+pub static LAPIC_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// True once at least one AP reached its scheduler loop.
+pub static AP_READY_ANY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Send a TLB shootdown IPI to core `core`. The target ISR flushes its current
+/// address space. No-op before LAPIC/APs are ready (boot/early init).
+pub fn send_tlb_shootdown(core: usize) {
+    let apic = crate::percpu::APIC_OF_CORE[core & (MAX_CPUS - 1)].load(Ordering::Relaxed);
+    if apic == 0xff { return; }
+    if core != 0 && !AP_READY_ANY.load(Ordering::Relaxed) { return; }
+    if LAPIC_READY.load(Ordering::Relaxed) {
+        unsafe { send_ipi(apic, 0x000C_4000 | TLB_SHOOTDOWN_VEC) };
     }
 }
 

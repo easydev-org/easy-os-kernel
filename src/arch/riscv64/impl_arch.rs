@@ -29,5 +29,10 @@ impl Arch for Riscv64 {
     fn shared_va_base() -> u64 { crate::arch::riscv64::user::SHARED_VA_BASE }
     fn shared_va_stride() -> u64 { crate::arch::riscv64::user::SHARED_VA_STRIDE }
 
-    fn slot_window(i: u64) -> Option<(u64, u64)> { crate::arch::riscv64::platform::slot_window(i) }
+    fn slot_window(i: u64) -> Option<(u64, u64)> { crate::arch::riscv64::platform::slot_window(i) }    fn counter() -> u64 {
+        let v: u64;
+        unsafe { core::arch::asm!("rdtime {}", out(reg) v, options(nomem, nostack)); }
+        v
+    }
+    fn counter_hz() -> u64 { 10_000_000 }
 }

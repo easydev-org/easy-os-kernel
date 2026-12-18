@@ -76,4 +76,10 @@ impl Arch for X86_64 {
     fn slot_window(i: u64) -> Option<(u64, u64)> {
         crate::platform::slot_window(i)
     }
+    fn counter() -> u64 {
+        let lo: u32; let hi: u32;
+        unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
+        ((hi as u64) << 32) | lo as u64
+    }
+    fn counter_hz() -> u64 { crate::cpu::tsc_hz() }
 }

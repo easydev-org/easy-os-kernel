@@ -264,3 +264,35 @@ pub fn cpu_identity() -> ([u8; 12], u32) {
     }
     (vb, sig)
 }
+
+
+/// Best-effort TSC frequency in Hz via CPUID leaves 0x15/0x16, cached once.
+/// Falls back to a nominal 1 GHz if the CPU reports none (only used for the
+/// clock page's nanosecond projection; ticks/Hz remain authoritative).
+static TSC_HZ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub fn tsc_hz() -> u64 {
+    let cached = TSC_HZ.load(Ordering::Relaxed);
+    if cached != 0 { return cached; }
+    let (mut a, mut b, mut c, mut d): (u32, u32, u32, u32);
+    unsafe {
+        asm!("push rbx", "cpuid", "mov {ebx:e}, ebx", "pop rbx",
+            inout("eax") 0x15u32 => a, inout("ecx") 0u32 => c,
+            ebx = out(reg) b, out("edx") d);
+    }
+    let mut hz = 0u64;
+    if a != 0 && b != 0 && c != 0 {
+        hz = (c as u64) * (b as u64) / (a as u64);
+    }
+    if hz == 0 {
+        unsafe {
+            asm!("push rbx", "cpuid", "mov {ebx:e}, ebx", "pop rbx",
+                inout("eax") 0x16u32 => a, inout("ecx") 0u32 => c,
+                ebx = out(reg) b, out("edx") d);
+        }
+        let mhz = a & 0xffff;
+        if mhz != 0 { hz = (mhz as u64) * 1_000_000; }
+    }
+    if hz == 0 { hz = 1_000_000_000; }
+    TSC_HZ.store(hz, Ordering::Relaxed);
+    hz
+}

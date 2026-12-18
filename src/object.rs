@@ -790,11 +790,15 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
     None
 }
 
-/// Per-root TLB generation (bumped when a VSpace is mutated from another
-/// address space). The scheduler forces a TLB flush when switching to a task
-/// whose VSpace generation changed since it last ran.
-static mut VSPACE_GENS: Option<alloc::vec::Vec<(u64, u32)>> = None;
-fn vspace_gens() -> &'static mut alloc::vec::Vec<(u64, u32)> {
+/// Per-root TLB generation + canonical PCID (ASID). A VSpace's PCID belongs to
+/// the VSpace, not to a task (seL4: ASID is a property of the address space), so
+/// every task sharing the same page-table root uses the same PCID. The
+/// generation is bumped on EVERY map/unmap/protect (seL4-style: an address-space
+/// modification always invalidates the TLB view of every core running it), and
+/// `arch` flushes active mappings + sends a shootdown IPI to cores running the
+/// space.
+static mut VSPACE_GENS: Option<alloc::vec::Vec<(u64, u32, u16)>> = None;
+fn vspace_gens() -> &'static mut alloc::vec::Vec<(u64, u32, u16)> {
     unsafe {
         if VSPACE_GENS.is_none() { VSPACE_GENS = Some(alloc::vec::Vec::new()); }
         VSPACE_GENS.as_mut().unwrap()
@@ -802,21 +806,38 @@ fn vspace_gens() -> &'static mut alloc::vec::Vec<(u64, u32)> {
 }
 pub fn vspace_tlb_gen(root: u64) -> u32 {
     let v = vspace_gens();
-    for &(r, g) in v.iter() { if r == root { return g; } }
+    for &(r, g, _) in v.iter() { if r == root { return g; } }
     0
+}
+/// The canonical PCID for a VSpace root (allocated lazily, monotonic, never
+/// reused). 0 means "no PCID" (CPU lacks PCID or pool exhausted).
+pub fn vspace_pcid(root: u64) -> u16 {
+    let v = vspace_gens();
+    for &(r, _, p) in v.iter() { if r == root { return p; } }
+    let p = crate::sched::alloc_pcid();
+    v.push((root, 0, p));
+    p
+}
+/// A VSpace object was destroyed: drop its gen/PCID record (the PCID is never
+/// reissued, so stale TLB entries under it remain unreachable).
+pub fn forget_vspace(root: u64) {
+    let v = vspace_gens();
+    if let Some(pos) = v.iter().position(|(r, _, _)| *r == root) { v.remove(pos); }
 }
 pub fn bump_vspace_tlb(root: u64) {
     let v = vspace_gens();
     for e in v.iter_mut() {
         if e.0 == root { e.1 = e.1.wrapping_add(1); return; }
     }
-    v.push((root, 1));
+    v.push((root, 1, 0));
 }
 #[inline]
 fn note_vspace_mutation(root: u64) {
-    if root != crate::arch::read_space() {
-        bump_vspace_tlb(root);
-    }
+    // ALWAYS bump: a stale TLB may exist on this core (if it is/was the active
+    // space) or on any other core running this VSpace. The scheduler + shootdown
+    // IPI below make the modification visible everywhere.
+    bump_vspace_tlb(root);
+    crate::sched::shootdown_vspace(root, vspace_pcid(root));
 }
 
 /// The PML4 root address of a VSpace object.
@@ -901,18 +922,70 @@ pub fn vspace_protect(vspace_id: u64, vaddr: u64, perms: u64) -> bool {
     ok
 }
 
+/// Frames whose owning Frame object was destroyed while still mapped: freed
+/// when the last VSpace mapping drops (it is the unmap path that parks the PTE
+/// cleanup, so destroy stays O(1) and never scans other tasks' page tables).
+static mut DEFERRED_FREE: Option<alloc::vec::Vec<u64>> = None;
+fn deferred_free() -> &'static mut alloc::vec::Vec<u64> {
+    unsafe {
+        if DEFERRED_FREE.is_none() { DEFERRED_FREE = Some(alloc::vec::Vec::new()); }
+        DEFERRED_FREE.as_mut().unwrap()
+    }
+}
+fn defer_free_frame(phys: u64) {
+    let f = phys & !0xfff;
+    let v = deferred_free();
+    if !v.iter().any(|&p| p == f) { v.push(f); }
+}
+fn is_deferred_free(phys: u64) -> bool {
+    let f = phys & !0xfff;
+    deferred_free().iter().any(|&p| p == f)
+}
+fn drop_deferred_free(phys: u64) {
+    let f = phys & !0xfff;
+    let v = deferred_free();
+    if let Some(pos) = v.iter().position(|&p| p == f) { v.remove(pos); }
+}
+/// Count live Frame objects backed by physical page `phys`.
+fn frame_refs_of(phys: u64) -> u32 {
+    let f = phys & !0xfff;
+    let mut n = 0u32;
+    unsafe {
+        for i in 0..objs().len() {
+            let e = &(*objs())[i];
+            if e.live && e.ty == ObjType::Frame && e.frame != 0 && (e.frame & !0xfff) == f {
+                n = n.saturating_add(e.frame_refs);
+            }
+        }
+    }
+    n
+}
+
 /// Frame reference-count bump (saturating at 0). Caller holds the BKL.
 fn bump_frame_refs(frame_id: u64, delta: i32) {
+    let mut phys = 0u64;
+    let mut became_zero = false;
     if let Some(i) = idx(frame_id) {
         unsafe {
             if (*objs())[i].live {
                 let cur = (*objs())[i].frame_refs as i32;
                 let next = (cur + delta).max(0) as u32;
                 (*objs())[i].frame_refs = next;
+                if next == 0 && delta < 0 { became_zero = true; phys = (*objs())[i].frame; }
             }
         }
     }
+    if became_zero && phys != 0 && is_deferred_free(phys) {
+        // Last mapping of a destroyed-but-mapped Frame is gone: free it now.
+        drop_deferred_free(phys);
+        pmm::free_frame(phys);
+    }
 }
+
+/// Account one live mapping of a Frame object (used by TCB.MAP_INTO / FRAME_MAP).
+pub fn frame_map_ref(frame_id: u64) { bump_frame_refs(frame_id, 1); }
+/// Drop one live mapping reference of a Frame object.
+pub fn frame_unmap_ref(frame_id: u64) { bump_frame_refs(frame_id, -1); }
 
 /// Reference count of a Frame object.
 pub fn frame_refs(frame_id: u64) -> u32 {
@@ -1293,10 +1366,11 @@ pub fn destroy(id: u64) -> usize {
         Some(i) => i,
         None => return 0,
     };
-    let (frame, ty, region_len, from_untyped, vspace_root, scatter_frames, dead_va_slot) = unsafe {
+    let (frame, ty, region_len, from_untyped, vspace_root, scatter_frames, dead_va_slot, dead_refs) = unsafe {
         if !(*objs())[i].live {
             return 0;
         }
+        let dr = (*objs())[i].frame_refs;
         (*objs())[i].live = false;
         let vs = if (*objs())[i].ty == ObjType::SharedRegion { (*objs())[i].va_slot } else { 0 };
         // Move the scatter frame list out (if any) so we can free those exact frames.
@@ -1313,12 +1387,13 @@ pub fn destroy(id: u64) -> usize {
         }
         (*objs())[i].frame = 0;
         (*objs())[i].va_slot = 0;
-        (f, t, rl, fu, vr, sf, vs)
+        (f, t, rl, fu, vr, sf, vs, dr)
     };
     // Free a VSpace's page-table root and any tables it holds (allocated
     // separately from the untyped backing page).
     if vspace_root != 0 {
         crate::arch::free_user_space(vspace_root);
+        forget_vspace(vspace_root);
     }
     let n = crate::sched::revoke_object_everywhere(id);
     if !scatter_frames.is_empty() {
@@ -1358,14 +1433,20 @@ pub fn destroy(id: u64) -> usize {
                     pmm::free_frame(f);
                 }
             }
-            // Frame: a PMM-backed Frame (OBJ_CREATE type 6) owns its page and
-            // frees it when destroyed (unless still mapped: refcount > 0 keeps the
-            // page alive until the last VSpace mapping is gone; we unmap from every
-            // VSpace here so the refcount is cleared). An untyped-backed Frame is
-            // handled in the from_untyped branch above.
+            // Frame: a PMM-backed Frame (OBJ_CREATE type 6) owns its page.
+            // seL4-style teardown: destroying the last Frame cap does NOT walk
+            // every task's page tables; if the frame is still mapped (frame_refs
+            // > 0) it stays alive until the last unmap drops the refcount to 0
+            // (deferred_free). Callers must unmap before/after destroy; a leaked
+            // mapping keeps the page valid-but-orphaned instead of UAF/dangling PTE.
             ObjType::Frame => {
-                crate::sched::unmap_frame_everywhere(frame);
-                pmm::free_frame(frame);
+                // dead_refs was captured before marking the object dead.
+                if dead_refs > 0 {
+                    defer_free_frame(frame);
+                } else {
+                    crate::sched::unmap_frame_everywhere(frame);
+                    pmm::free_frame(frame);
+                }
             }
             // SharedPage owns a single frame.
             _ => {

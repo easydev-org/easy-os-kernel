@@ -798,7 +798,7 @@ pub fn thread_create(parent: usize, entry: u64, stack_top: u64, arg: u64) -> Opt
     };
     let t = task_mut(tid);
     t.cr3 = parent_cr3;        // SHARE the address space
-    t.pcid = parent_pcid;      // same PCID (same page tables)
+    t.pcid = crate::object::vspace_pcid(parent_cr3); // same PCID (ASID belongs to the VSpace)
     t.shared_vspace = true;
     t.entry = entry;
     t.user_rsp = stack_top;
@@ -830,7 +830,7 @@ pub fn create_task_in_space(parent: usize, root: u64, entry: u64, stack_top: u64
     };
     let t = task_mut(tid);
     t.cr3 = root;
-    t.pcid = pcid_alloc();
+    t.pcid = crate::object::vspace_pcid(root);
     // The VSpace is owned by the caller (server) that created it via OBJ_CREATE;
     // the TCB only runs in it. Task exit must NOT free the page tables — the
     // VSpace cap holder destroys the VSpace explicitly (seL4: TCB does not own
@@ -866,7 +866,7 @@ pub fn set_task_space(tid: usize, root: u64) {
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(tid);
     t.cr3 = root;
-    t.pcid = pcid_alloc();
+    t.pcid = crate::object::vspace_pcid(root);
     // Externally-owned VSpace: the task does not free it on exit.
     t.shared_vspace = true;
     crate::clock::map_into(root);
@@ -887,7 +887,7 @@ pub fn spawn_from_segments(parent: usize, entry: u64, stack_top: u64, segs: &[Se
     };
     let t = task_mut(tid);
     t.cr3 = pml4;
-    t.pcid = pcid_alloc();
+    t.pcid = crate::object::vspace_pcid(pml4);
     t.entry = entry;
     t.user_rsp = stack_top;
     t.state = ST_RUNNABLE;
@@ -963,7 +963,7 @@ fn spawn_opts(image: &[u8], run: bool) -> Option<usize> {
     };
     let t = task_mut(tid);
     t.cr3 = pml4;
-    t.pcid = pcid_alloc();
+    t.pcid = crate::object::vspace_pcid(pml4);
     t.entry = entry;
     t.user_rsp = user::USER_STACK_TOP;
     t.state = if run { ST_RUNNABLE } else { ST_SUSPENDED };
@@ -1256,6 +1256,9 @@ pub fn map_frame_into(tid: usize, id: u64) -> Option<u64> {
         phys,
         crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER,
     );
+    // A Frame mapped into a task via FRAME_MAP is a live mapping too: count it so
+    // destroying the Frame cap defers the physical free until FRAME_UNMAP.
+    crate::object::frame_map_ref(id);
     Some(va)
 }
 
