@@ -445,6 +445,11 @@ its previous contents.
     refill 0 as the active budget; each replenishment at a period boundary
     advances to the next refill entry (seL4 MCS refill list). `TCB_M_SC_REMAINING`
     (71, tid) reports the remaining budget ticks.
+    **SC donation to passive servers.** When a Call is delivered to a server that
+    has no scheduling context of its own, the caller's SC is moved to the server
+    for the duration of the Call (the caller is blocked awaiting the reply, so
+    it cannot run without its SC) and returned to the caller on Reply (with the
+    remaining budget the server did not use) — the seL4 MCS passive-server model.
   - **CNode object (seL4 CNode).** `OBJ_CREATE` type 9 creates an object that
     owns its own capability table. Methods: `CNODE_M_COPY` (10, src slot, dst
     slot, rights — no amplification, needs GRANT), `CNODE_M_MINT` (11, src slot,

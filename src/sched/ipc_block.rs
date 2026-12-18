@@ -177,6 +177,75 @@ pub fn send_multi(tid: usize, idx: u64, word: u64, xfer: CapXfer) {
     send_words(tid, idx, m);
 }
 
+/// seL4 MCS SC donation: when `caller` issues a Call to a passive server `rid`
+/// (one with no scheduling context of its own), move the caller's SC fields to
+/// the server for the duration of the Call. The caller is blocked waiting for
+/// the reply, so it cannot run without its SC; the server then runs on the
+/// caller's budget. Replenishment (sc_tick) still applies to whichever task
+/// currently holds the SC. Returns true if a donation happened.
+fn donate_sc_to_server_locked(caller: usize, rid: usize) -> bool {
+    let ct = task(caller);
+    if ct.sc_period == 0 { return false; } // caller has no SC (unbounded)
+    let rt = task(rid);
+    if rt.sc_period != 0 || rt.sc_donated_from >= 0 { return false; } // server already has an SC
+    if rid == caller { return false; }
+    // Move the SC state from caller to server.
+    let (b, per, rem, pend, obj, idx) = (
+        ct.sc_budget, ct.sc_period, ct.sc_remaining, ct.sc_period_end, ct.sc_obj, ct.sc_refill_idx,
+    );
+    {
+        let c = task_mut(caller);
+        c.sc_budget = 0;
+        c.sc_period = 0;
+        c.sc_remaining = 0;
+        c.sc_period_end = 0;
+        c.sc_obj = 0;
+        c.sc_refill_idx = 0;
+    }
+    let r = task_mut(rid);
+    r.sc_budget = b;
+    r.sc_period = per;
+    r.sc_remaining = rem;
+    r.sc_period_end = pend;
+    r.sc_obj = obj;
+    r.sc_refill_idx = idx;
+    r.sc_donated_from = caller as i16;
+    true
+}
+
+/// Return a donated SC from server `tid` (after it replies to its caller) to
+/// the donor recorded in sc_donated_from. The remaining budget the server did
+/// not use goes back to the caller (seL4: the SC is returned on Reply).
+fn return_donated_sc_locked(tid: usize) -> bool {
+    let srv = task(tid);
+    let donor = srv.sc_donated_from;
+    if donor < 0 { return false; }
+    let d = donor as usize;
+    let (b, per, rem, pend, obj, idx) = (
+        srv.sc_budget, srv.sc_period, srv.sc_remaining, srv.sc_period_end, srv.sc_obj, srv.sc_refill_idx,
+    );
+    {
+        let s = task_mut(tid);
+        s.sc_budget = 0;
+        s.sc_period = 0;
+        s.sc_remaining = 0;
+        s.sc_period_end = 0;
+        s.sc_obj = 0;
+        s.sc_refill_idx = 0;
+        s.sc_donated_from = -1;
+    }
+    if d < MAX_TASKS && d != 0 {
+        let c = task_mut(d);
+        c.sc_budget = b;
+        c.sc_period = per;
+        c.sc_remaining = rem;
+        c.sc_period_end = pend;
+        c.sc_obj = obj;
+        c.sc_refill_idx = idx;
+    }
+    true
+}
+
 /// Deliver `msg` from `from` into `rid`'s result slots (capped by how many words
 /// the receiver asked for) and install any transferred capabilities.
 pub(crate) fn deliver_pub(from: usize, rid: usize, msg: &Msg) { deliver(from, rid, msg) }
@@ -196,6 +265,10 @@ fn deliver(from: usize, rid: usize, msg: &Msg) {
     // send/recv yet still owes the original caller a reply. (seL4 keeps the reply
     // capability in the thread context across such nesting.)
     if msg.reply_to >= 0 {
+        let caller_u = msg.reply_to as usize;
+        if caller_u != 0 && caller_u < MAX_TASKS && rid != caller_u {
+            let _ = donate_sc_to_server_locked(caller_u, rid);
+        }
         let seq = if (msg.reply_to as usize) < MAX_TASKS {
             task(msg.reply_to as usize).call_seq
         } else { 0 };
@@ -465,6 +538,8 @@ pub fn reply(tid: usize, word: u64) -> bool {
             ct.state = ST_RUNNABLE;
             rq_enqueue_locked(caller);
         }
+        // Return any scheduling context donated to this server for the Call.
+        let _ = return_donated_sc_locked(tid);
     }
     true
 }
@@ -501,6 +576,7 @@ pub fn reply_via_obj(tid: usize, reply_obj: u64, word: u64) -> bool {
         // safe (it will be picked up on that core's next schedule).
         rq_enqueue_locked(caller);
         task_mut(caller).call_server = -1;
+        let _ = return_donated_sc_locked(tid);
     }
     // Consume the one-shot Reply object: revoke its caps and free it.
     let _ = crate::object::destroy(reply_obj);
@@ -558,6 +634,7 @@ pub fn reply_recv(tid: usize, recv_ep: u64, word: u64, nwords: usize) -> u64 {
                     rq_enqueue_locked(caller);
                 }
             }
+            let _ = return_donated_sc_locked(tid);
         }
         // 2) Prepare to receive the next request. ALWAYS park ourselves as a
         // receiver on recv_ep (even when we hand off to the caller): the caller's

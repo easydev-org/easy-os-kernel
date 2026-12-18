@@ -201,6 +201,11 @@ pub struct Task {
     /// and sc_refill_idx is the current refill entry (seL4 MCS refill list).
     pub sc_obj: u64,
     pub sc_refill_idx: u8,
+    /// seL4 MCS scheduling-context donation: when a passive server (no SC of its
+    /// own) receives a Call, the caller's SC is moved to the server for the
+    /// duration of the Call and this records the donor tid (-1 = none). Reply
+    /// moves the (partly consumed) SC back to the caller.
+    pub sc_donated_from: i16,
     /// Total timer ticks this task has actually run (charged in sc_tick) — an
     /// observable measure of CPU share for the MCS budget test.
     pub ticks_run: u64,
@@ -297,6 +302,7 @@ impl Task {
             sc_period_end: 0,
             sc_obj: 0,
             sc_refill_idx: 0,
+            sc_donated_from: -1,
             ticks_run: 0,
             tcb_obj: 0,
             call_status: CALL_STATUS_OK,

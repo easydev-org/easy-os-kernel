@@ -509,6 +509,26 @@ pub extern "C" fn stale_new_server(_arg: u64) -> ! {
 /// SHARED_WORD, saves the reply capability (TCB_SaveCaller -> Reply cap in its
 /// own table), stores the reply cap slot into SHARED_BUF[8], then replies via
 /// CAP_REPLY on that cap. A second CAP_REPLY attempt must fail (one-shot).
+/// Passive-server thread for the MCS SC-donation test: it has NO scheduling
+/// context of its own. On a Call it records (a) its own remaining budget (the
+/// caller's donated SC), (b) the donor's remaining budget (should be 0 while
+/// the SC is donated), then replies.
+static mut SC_DONOR_TID: u64 = 0;
+#[no_mangle]
+pub extern "C" fn sc_donor_server(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let req = SHARED_WORD & 0xffff_ffff;
+        loop {
+            let w = sys1(SYS_RECV, req);
+            let me = sys0(SYS_SELF);
+            SHARED_BUF[6] = invoke1(inv_root(TCB_SC_REMAINING), me);
+            SHARED_BUF[7] = invoke1(inv_root(TCB_SC_REMAINING), SC_DONOR_TID);
+            sys1(SYS_REPLY, w.wrapping_add(1));
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn savecaller_server(_arg: u64) -> ! {
     unsafe {
@@ -2026,6 +2046,49 @@ unsafe fn main() -> ! {
         // Untyped_Revoke reclaims every object created by the batch.
         let rn = invoke0(inv(utb, UNTYPED_REVOKE));
         check(rn >= 7, "bretype_revoke_count");
+    }
+
+    // 8c6) MCS scheduling-context donation (seL4 passive server): a server with
+    //      no SC of its own borrows the caller's SC for the duration of a Call
+    //      (caller's remaining becomes 0, server's remaining is the caller's
+    //      budget), and the SC is returned to the caller on Reply.
+    {
+        let ep_don = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let ep_don_id = invoke0(inv(ep_don, CAP_OBJID));
+        check(ep_don != u64::MAX && ep_don_id != u64::MAX, "scdonate_endpoint");
+        SHARED_WORD = ep_don_id;
+        SHARED_BUF[6] = u64::MAX; SHARED_BUF[7] = u64::MAX;
+        let tsrv = new_thread(sc_donor_server as usize as u64);
+        check(tsrv != 0 && tsrv != u64::MAX && wait_blocked(tsrv), "scdonate_server");
+        let cp = invoke3(inv(ep_don, CAP_COPY), tsrv, R_RECV, 0);
+        check(cp != u64::MAX, "scdonate_server_cap");
+        thread_unpark(tsrv);
+        // The caller (this task) gets an SC: 9 ticks per 100-tick period.
+        let me = sys0(SYS_SELF);
+        SC_DONOR_TID = me;
+        check(invoke3(inv_root(TCB_SET_SCHED_CONTEXT), me, 9, 100) == 0, "scdonate_caller_sc");
+        check(invoke1(inv_root(TCB_SC_REMAINING), me) == 9, "scdonate_caller_remaining_9");
+        // Server is passive: no SC yet.
+        check(invoke1(inv_root(TCB_SC_REMAINING), tsrv) == 0, "scdonate_server_passive");
+        // Call the passive server: during the handler's execution it holds the
+        // caller's SC and the caller holds none.
+        // SYS_CALL(send_ep, reply_ep, word): the reply endpoint must be a cap
+        // the caller holds with RECV. Reuse the same endpoint as reply-ish: make
+        // a dedicated reply endpoint.
+        let rp_don = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let rp_don_id = invoke0(inv(rp_don, CAP_OBJID));
+        check(rp_don != u64::MAX && rp_don_id != u64::MAX, "scdonate_reply_ep");
+        let r = sys3(SYS_CALL, ep_don_id, rp_don_id, 41);
+        check(r == 42, "scdonate_call_replied");
+        check(SHARED_BUF[6] != u64::MAX && SHARED_BUF[6] <= 9, "scdonate_server_held_sc");
+        check(SHARED_BUF[7] == 0, "scdonate_caller_had_none_during_call");
+        // After Reply the SC is back on the caller; the server is passive again.
+        let rem_after = invoke1(inv_root(TCB_SC_REMAINING), me);
+        check(rem_after != u64::MAX && rem_after <= 9, "scdonate_caller_got_sc_back");
+        check(invoke1(inv_root(TCB_SC_REMAINING), tsrv) == 0, "scdonate_server_passive_again");
+        // Restore the caller to unbounded and clean up.
+        check(invoke3(inv_root(TCB_SET_SCHED_CONTEXT), me, 0, 0) == 0, "scdonate_caller_unbounded");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), tsrv);
     }
 
     // 8d) SharedRegion: kernel-chosen create/map/phys/frame/pages + untyped carve.
