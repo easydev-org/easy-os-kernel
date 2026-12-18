@@ -107,12 +107,18 @@ syscall_entry:
     movq %rbx, 104(%rsp)
     movq %rax, 112(%rsp)        /* rax = syscall number / return value */
     movq $0x80, 120(%rsp)       /* vector = syscall */
+    movq $0, 128(%rsp)          /* error = 0 */
     movq %rcx, 136(%rsp)        /* rip   (syscall saved return RIP) */
+    movq $0x23, 144(%rsp)       /* cs = UCODE|3 */
     movq %r11, 152(%rsp)        /* rflags */
     movq %gs:16, %rax
     movq %rax, 160(%rsp)        /* rsp   (user stack) */
-    /* error(128)/cs(144)/ss(168) are NOT stored: the syscall handler never reads
-     * them and sysretq builds CS/SS from STAR. */
+    movq $0x1b, 168(%rsp)       /* ss = UDATA|3 */
+    /* syscall clobbers rcx (-> return RIP) and r11 (-> user RFLAGS). Store
+     * zero in those TrapFrame GPR slots so a delegated syscall never sees
+     * stale kernel-stack words in the shared trap-frame page. */
+    movq $0, 32(%rsp)           /* r11 slot (clobbered by syscall) */
+    movq $0, 96(%rsp)           /* rcx slot (clobbered by syscall) */
     movq %rsp, %rdi             /* arg0 = *mut TrapFrame */
     sti                         /* interrupts on now (we were masked by FMASK) */
     call isr_dispatch

@@ -458,12 +458,17 @@ pub extern "C" fn stale_old_server(_arg: u64) -> ! {
         // Wait until the new server has received the NEW Call and saved its
         // reply cap (caller now blocked in the new Call, new call_seq).
         let mut spins = 0u64;
-        while SHARED_BUF[13] == 0 && spins < 2_000_000 { sys0(SYS_YIELD); spins += 1; }
+        while unsafe { core::ptr::read_volatile(&raw const SHARED_BUF[13]) } == 0 && spins < 2_000_000 { sys0(SYS_YIELD); spins += 1; }
         let rcall2 = if rslot != u64::MAX {
             invoke2(inv(rslot, CAP_REPLY), 556, 0)
         } else { u64::MAX };
-        SHARED_BUF[12] = rcall2;
-        SHARED_BUF[14] = 1;
+        // Weak-memory ordering (riscv64/aarch64): fence the result store before
+        // publishing the completion flag so another core observes the result
+        // once it sees the flag.
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        core::ptr::write_volatile(&raw mut SHARED_BUF[12], rcall2);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        core::ptr::write_volatile(&raw mut SHARED_BUF[14], 1);
         loop { sys0(SYS_YIELD); }
     }
 }
@@ -478,14 +483,17 @@ pub extern "C" fn stale_new_server(_arg: u64) -> ! {
         let req = SHARED_BUF[1];
         let w = sys1(SYS_RECV, req);
         let rslot = invoke0(inv_root(TCB_SAVE_CALLER));
-        SHARED_BUF[13] = 1;
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        core::ptr::write_volatile(&raw mut SHARED_BUF[13], 1);
         let mut spins = 0u64;
-        while SHARED_BUF[14] == 0 && spins < 2_000_000 { sys0(SYS_YIELD); spins += 1; }
+        while unsafe { core::ptr::read_volatile(&raw const SHARED_BUF[14]) } == 0 && spins < 2_000_000 { sys0(SYS_YIELD); spins += 1; }
         let rcall = if rslot != u64::MAX {
             invoke2(inv(rslot, CAP_REPLY), w.wrapping_add(100), 0)
         } else { u64::MAX };
-        SHARED_BUF[13] = rcall;
-        SHARED_BUF[15] = 1;
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        core::ptr::write_volatile(&raw mut SHARED_BUF[13], rcall);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        core::ptr::write_volatile(&raw mut SHARED_BUF[15], 1);
         loop { sys0(SYS_YIELD); }
     }
 }
@@ -1251,9 +1259,16 @@ unsafe fn main() -> ! {
         let r = sys3(SYS_CALL, new_req, new_rep, 77);
         check(r == 177, "stale_new_call_replied");
         spins = 0;
-        while SHARED_BUF[15] == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
-        check(SHARED_BUF[12] == u64::MAX, "stale_old_reply_cap_rejected");
-        check(SHARED_BUF[13] == 0, "stale_new_reply_cap_ok");
+        while unsafe { core::ptr::read_volatile(&raw const SHARED_BUF[15]) } == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
+        // The old server writes SHARED_BUF[12] before SHARED_BUF[14], and the new
+        // server only writes SHARED_BUF[15] after seeing [14]; under weak memory
+        // ordering [12] may still be in flight when [15] is observed, so wait for
+        // its store as well (volatile + bounded) before checking.
+        spins = 0;
+        while unsafe { core::ptr::read_volatile(&raw const SHARED_BUF[12]) } == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        check(unsafe { core::ptr::read_volatile(&raw const SHARED_BUF[12]) } == u64::MAX, "stale_old_reply_cap_rejected");
+        check(unsafe { core::ptr::read_volatile(&raw const SHARED_BUF[13]) } == 0, "stale_new_reply_cap_ok");
         let _ = invoke1(inv_root(TCB_TASK_KILL), told);
         let _ = invoke1(inv_root(TCB_TASK_KILL), tnew);
     }
