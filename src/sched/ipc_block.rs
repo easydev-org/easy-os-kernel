@@ -45,33 +45,29 @@ fn epq_at(i: usize) -> Option<&'static mut Endpoint> {
 pub fn abort_endpoint_waiters(q: &mut Endpoint) {
     let _l = crate::sync::sched_lock();
     unsafe {
-        for _ in 0..WAIT_MAX {
-            if let Some(tid) = q.senders.pop() {
-                clear_queue_slot(tid, true);
-                if tid < MAX_TASKS {
-                    let t = task_mut(tid);
-                    if t.state == ST_BLOCKED {
-                        t.blk_kind = 0;
-                        t.result = u64::MAX;
-                        t.state = ST_RUNNABLE;
-                        rq_enqueue_locked(tid);
-                    }
+        while let Some(tid) = q.senders.pop() {
+            clear_queue_slot(tid, true);
+            if tid < MAX_TASKS {
+                let t = task_mut(tid);
+                if t.state == ST_BLOCKED {
+                    t.blk_kind = 0;
+                    t.result = u64::MAX;
+                    t.state = ST_RUNNABLE;
+                    rq_enqueue_locked(tid);
                 }
-            } else { break; }
+            }
         }
-        for _ in 0..WAIT_MAX {
-            if let Some(tid) = q.receivers.pop() {
-                clear_queue_slot(tid, false);
-                if tid < MAX_TASKS {
-                    let t = task_mut(tid);
-                    if t.state == ST_BLOCKED {
-                        t.blk_kind = 0;
-                        t.result = u64::MAX;
-                        t.state = ST_RUNNABLE;
-                        rq_enqueue_locked(tid);
-                    }
+        while let Some(tid) = q.receivers.pop() {
+            clear_queue_slot(tid, false);
+            if tid < MAX_TASKS {
+                let t = task_mut(tid);
+                if t.state == ST_BLOCKED {
+                    t.blk_kind = 0;
+                    t.result = u64::MAX;
+                    t.state = ST_RUNNABLE;
+                    rq_enqueue_locked(tid);
                 }
-            } else { break; }
+            }
         }
     }
 }
@@ -292,7 +288,7 @@ pub fn cancel_badged_sends(tid: usize, idx: u64, badge: u64) -> u64 {
     let e = ep(idx);
     let mut n = 0u64;
     // Drain the queue and re-push the survivors (preserves FIFO order).
-    let mut keep: [usize; 64] = [0; 64];
+    let mut keep: [usize; MAX_TASKS] = [0; MAX_TASKS];
     let mut kn = 0usize;
     while let Some(sid) = e.senders.pop() {
         if sid < MAX_TASKS && task(sid).msg.badge == badge && task(sid).blk_kind == 1 {
@@ -304,7 +300,7 @@ pub fn cancel_badged_sends(tid: usize, idx: u64, badge: u64) -> u64 {
                 rq_enqueue_locked(sid);
             }
             n += 1;
-        } else if kn < 64 {
+        } else if kn < MAX_TASKS {
             keep[kn] = sid; kn += 1;
         }
     }

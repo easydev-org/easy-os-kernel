@@ -350,6 +350,8 @@ its previous contents.
 - `Endpoint(id)` — synchronous rendezvous IPC endpoint with **per-endpoint waiting
   queues** owned by the endpoint **object** itself (`object::endpoint_queue`,
   each queue individually heap-allocated at Endpoint creation and freed at destroy;
+  the queues are **intrusive lists** over TCB `ep_prev`/`ep_next` links (seL4
+  `tcbEPPrev/tcbEPNext`), so push/pop/remove are O(1) with no fixed capacity;
   the side table parallel to the object table stores only one pointer per slot —
   there is no fixed `EPS[]` array or endpoint count limit, and growing the object
   table never needs a multi-MB contiguous allocation; endpoints are bounded only

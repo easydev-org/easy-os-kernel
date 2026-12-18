@@ -219,6 +219,13 @@ pub struct Task {
     /// by memory, like seL4 endpoints retyped from untyped.
     pub queued_send_ep: i32,
     pub queued_recv_ep: i32,
+    /// Intrusive endpoint wait-queue links (seL4 tcbEPPrev/tcbEPNext): a task
+    /// is on at most one endpoint queue at a time, so one prev/next pair suffices.
+    /// Encoded as tid+1 (0 = none) so a zero-initialised TCB is "not queued".
+    pub ep_prev: u16,
+    pub ep_next: u16,
+    /// Which queue the task is on: 0 none, 1 sender queue, 2 receiver queue.
+    pub ep_side: u8,
     pub fpu: FpuArea, // FXSAVE area (x87/SSE state), 16-byte aligned
 }
 /// No endpoint queue: the task is not on any endpoint wait queue.
@@ -289,6 +296,9 @@ impl Task {
             call_deadline: 0,
             queued_send_ep: NO_EP,
             queued_recv_ep: NO_EP,
+            ep_prev: 0,
+            ep_next: 0,
+            ep_side: 0,
             fpu: FpuArea::init_state(),
         }
     }
@@ -2037,46 +2047,69 @@ impl Msg {
     }
 }
 
-/// Fixed-size FIFO of waiting task ids (a ring). Safe against overflow because a
-/// core cannot have more than MAX_TASKS blocked tasks.
+/// Intrusive FIFO wait queue over TCB prev/next links (seL4 `tcb_queue_t`).
+/// O(1) push/pop/remove, no fixed capacity: bounded only by the number of
+/// tasks (the links live in the TCB, so a task can be on only one queue).
 #[derive(Clone, Copy)]
-struct WaitQ {
-    tids: [usize; WAIT_MAX],
-    head: usize,
-    len: usize,
+pub struct WaitQ {
+    head: u16, // encoded tid+1, 0 = empty
+    tail: u16,
 }
 impl WaitQ {
-    const fn new() -> Self { WaitQ { tids: [usize::MAX; WAIT_MAX], head: 0, len: 0 } }
-    fn push(&mut self, tid: usize) {
-        if self.len >= WAIT_MAX { return; }
-        let idx = (self.head + self.len) % WAIT_MAX;
-        self.tids[idx] = tid;
-        self.len += 1;
-    }
-    fn pop(&mut self) -> Option<usize> {
-        if self.len == 0 { return None; }
-        let tid = self.tids[self.head];
-        self.head = (self.head + 1) % WAIT_MAX;
-        self.len -= 1;
-        Some(tid)
-    }
-    fn is_empty(&self) -> bool { self.len == 0 }
-    fn remove(&mut self, tid: usize) {
-        let mut w = 0usize;
-        let n = self.len;
-        for k in 0..n {
-            let src = (self.head + k) % WAIT_MAX;
-            let t = self.tids[src];
-            if t != tid {
-                let dst = (self.head + w) % WAIT_MAX;
-                self.tids[dst] = t;
-                w += 1;
-            }
+    pub const fn new() -> Self { WaitQ { head: 0, tail: 0 } }
+    fn link_get(v: u16) -> Option<usize> { if v == 0 { None } else { Some((v - 1) as usize) } }
+    fn enc(tid: usize) -> u16 { (tid + 1) as u16 }
+    pub fn push(&mut self, tid: usize) {
+        if tid == 0 || tid >= MAX_TASKS { return; }
+        let t = task_mut(tid);
+        t.ep_prev = self.tail;
+        t.ep_next = 0;
+        if self.tail != 0 {
+            if let Some(pt) = Self::link_get(self.tail) { task_mut(pt).ep_next = Self::enc(tid); }
+        } else {
+            self.head = Self::enc(tid);
         }
-        self.len = w;
+        self.tail = Self::enc(tid);
+    }
+    pub fn pop(&mut self) -> Option<usize> {
+        let h = Self::link_get(self.head)?;
+        self.remove(h);
+        Some(h)
+    }
+    /// Remove `tid` from this queue in O(1) (uses its prev/next links).
+    pub fn remove(&mut self, tid: usize) {
+        if tid == 0 || tid >= MAX_TASKS { return; }
+        let t = task_mut(tid);
+        let prev = t.ep_prev;
+        let next = t.ep_next;
+        t.ep_prev = 0;
+        t.ep_next = 0;
+        t.ep_side = 0;
+        if prev != 0 {
+            if let Some(pt) = Self::link_get(prev) { task_mut(pt).ep_next = next; }
+        } else {
+            self.head = next;
+        }
+        if next != 0 {
+            if let Some(nt) = Self::link_get(next) { task_mut(nt).ep_prev = prev; }
+        } else {
+            self.tail = prev;
+        }
+    }
+    pub fn is_empty(&self) -> bool { self.head == 0 }
+    /// Iterate the queue head-to-tail, calling `f` for each tid; if `f` returns
+    /// false, stop. (Used by cancel_badged_sends / testing.)
+    pub fn for_each<F: FnMut(usize) -> bool>(&self, mut f: F) {
+        let mut cur = self.head;
+        let mut guard = 0usize;
+        while cur != 0 && guard < MAX_TASKS + 1 {
+            let tid = match Self::link_get(cur) { Some(t) => t, None => break };
+            if !f(tid) { break; }
+            cur = task(tid).ep_next;
+            guard += 1;
+        }
     }
 }
-
 // ---- Endpoint IPC + process lifecycle (moved to sched/ipc_block.rs) ----
 mod ipc_block;
 pub use ipc_block::*;
