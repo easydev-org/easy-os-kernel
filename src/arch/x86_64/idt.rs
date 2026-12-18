@@ -163,7 +163,14 @@ extern "C" {
 
 pub fn init() {
     unsafe {
-        IDT.0[14].set(isr_page_fault as u64, crate::gdt::KCODE, 0x8E, 1);
+        // #PF uses a present interrupt gate on the task's own kernel stack (IST=0),
+        // NOT the shared IST1 stack: a delegated task parks inside its #PF handler
+        // (schedule() switches away and later resumes here), so multiple tasks can
+        // have live #PF frames simultaneously. With a single shared IST1 stack the
+        // second faulting task's frame overwrote the parked first task's frame and
+        // it resumed with the wrong registers (issue #18, COW fork trap-frame
+        // corruption). Each task's kernel stack is private (task.kstack_top).
+        IDT.0[14].set(isr_page_fault as u64, crate::gdt::KCODE, 0x8E, 0);
         IDT.0[13].set(isr_gp as u64, crate::gdt::KCODE, 0x8E, 0);
         IDT.0[8].set(isr_df as u64, crate::gdt::KCODE, 0x8E, 1);
         // User-fault delegation exceptions: #DE, #UD, #NM, #MF, #XM. Without
