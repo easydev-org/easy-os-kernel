@@ -1126,6 +1126,54 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
     None
 }
 
+/// Retype a 4 KiB page of the untyped as a first-class Endpoint (seL4
+/// Endpoint) or Notification object. The page is reserved in the untyped bitmap
+/// and zeroed; destroying the object later clears the bitmap page again
+/// (Untyped_Revoke / destroy reclaim path).
+pub fn untyped_retype_ep_notif(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64> {
+    if ty != ObjType::Endpoint && ty != ObjType::Notification { return None; }
+    let (base, len) = untyped_info(untyped_id)?;
+    if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len {
+        return None;
+    }
+    let uidx = idx(untyped_id)?;
+    let page = (offset / pmm::FRAME_SIZE as u64) as usize;
+    unsafe {
+        if page / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][page / 64] >> (page % 64)) & 1 != 0 {
+            return None;
+        }
+        (*ubits())[uidx][page / 64] |= 1 << (page % 64);
+    }
+    let phys = base + offset;
+    unsafe { core::ptr::write_bytes(phys as *mut u8, 0, pmm::FRAME_SIZE) };
+    unsafe {
+        reserve_one_obj();
+        for i in 0..objs().len() {
+            if !(*objs())[i].live {
+                (*objs())[i] = Entry {
+                    live: true,
+                    ty,
+                    frame: phys,
+                    mmio_base: 0,
+                    mmio_len: 0,
+                    pending: 0,
+                    waiter: -1, bound_tcb: -1,
+                    irq: 255,
+                    from_untyped: true,
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                if ty == ObjType::Endpoint {
+                    if !ensure_epq(i) { (*objs())[i].live = false; return None; }
+                    let q = alloc_ep_queue();
+                    if q.is_null() { (*epq())[i] = core::ptr::null_mut(); (*objs())[i].live = false; return None; }
+                    (*epq())[i] = q;
+                }
+                return Some(OBJ_ID_BASE + (i as u64) + 1);
+            }
+        }
+    }
+    None
+}
+
 /// Remove capability instance `root_id` and its whole derivation subtree from
 /// every task's capability table (seL4 MDB revoke across CSpace trees). The
 /// derivation tree is the `parent_id` chain on each `Cap`; we collect the
@@ -2122,6 +2170,7 @@ pub fn destroy(id: u64) -> usize {
             // the whole untyped range can be retyped again (seL4 Untyped_Revoke).
             ObjType::Tcb => 1 + (crate::sched::KSTACK + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE,
             ObjType::SchedContext => 1,
+            ObjType::Endpoint | ObjType::Notification => 1,
             _ => (region_len as usize + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE,
         };
         for p in 0..pages {

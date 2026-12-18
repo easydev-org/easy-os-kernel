@@ -1638,20 +1638,34 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                                 .map(|id| (id, crate::cap::ObjKind::SchedContext(id))),
                             3 => crate::object::untyped_retype_vspace(uid, off)
                                 .map(|id| (id, crate::cap::ObjKind::VSpace(id))),
+                            4 => crate::object::untyped_retype_ep_notif(uid, off, crate::object::ObjType::Endpoint)
+                                .map(|id| (id, crate::cap::ObjKind::Endpoint(id))),
+                            5 => crate::object::untyped_retype_ep_notif(uid, off, crate::object::ObjType::Notification)
+                                .map(|id| (id, crate::cap::ObjKind::Notification(id))),
                             _ => crate::object::untyped_retype_frame_sized(uid, off, fsize)
                                 .map(|id| (id, crate::cap::ObjKind::Frame(id))),
                         };
                         match carved {
-                            Some((_id, kind)) => match unsafe {
-                                sched::task_mut_ref(tid).caps.mint(
-                                    kind,
-                                    crate::cap::Rights::READ | crate::cap::Rights::WRITE,
-                                    0,
-                                )
-                            } {
-                                Some(s) => s as u64,
-                                None => u64::MAX,
-                            },
+                            Some((_id, kind)) => {
+                                // seL4 Retype yields a capability with full rights
+                                // (including GRANT) for the new object; Endpoint /
+                                // Notification need GRANT to be delegable at all.
+                                // Retyped Endpoint/Notification caps carry the full
+                                // authority set (SEND/RECV for IPC, GRANT to delegate),
+                                // matching OBJ_CREATE caps.
+                                use crate::cap::Rights;
+                                let r = match kind {
+                                    crate::cap::ObjKind::Endpoint(_) =>
+                                        Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0 | Rights::SEND.0 | Rights::RECV.0),
+                                    crate::cap::ObjKind::Notification(_) =>
+                                        Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0 | Rights::RECV.0),
+                                    _ => Rights(Rights::READ.0 | Rights::WRITE.0),
+                                };
+                                match unsafe { sched::task_mut_ref(tid).caps.mint(kind, r, 0) } {
+                                    Some(s) => s as u64,
+                                    None => u64::MAX,
+                                }
+                            }
                             None => u64::MAX,
                         }
                     }

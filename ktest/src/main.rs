@@ -172,6 +172,8 @@ const RT_FRAME: u64 = 0;
 const RT_TCB: u64 = 1;
 const RT_SC: u64 = 2;
 const RT_VSPACE: u64 = 3;
+const RT_ENDPOINT: u64 = 4;
+const RT_NOTIFICATION: u64 = 5;
 
 // Rights
 const R_READ: u64 = 1;
@@ -1849,6 +1851,54 @@ unsafe fn main() -> ! {
         check(invoke1(inv(scr, SC_UNBIND), 0) == 0, "screfill_unbind");
         check(invoke1(inv_root(TCB_SC_REMAINING), tsr) == 0, "screfill_remaining_zero_after_unbind");
         let _ = invoke1(inv_root(TCB_TASK_KILL), tsr);
+    }
+
+    // 8c4) Endpoint / Notification retyped from untyped (seL4: all kernel
+    //      objects come from untyped). The retyped objects are live capabilities;
+    //      destroying them clears the untyped bitmap page so the range can be
+    //      retyped again; Untyped_Revoke reclaims them too.
+    {
+        let ute = invoke1(inv_root(UNTYPED_CREATE), 16);
+        check(ute != u64::MAX, "retype_ep_untyped");
+        let epu = invoke3(inv(ute, UNTYPED_RETYPE), 0, RT_ENDPOINT, 0);
+        let nfu = invoke3(inv(ute, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_NOTIFICATION, 0);
+        check(epu != u64::MAX && nfu != u64::MAX, "retype_ep_notif_create");
+        // A retyped endpoint is usable: send + recv roundtrip through it.
+        let epu_id = invoke0(inv(epu, CAP_OBJID));
+        check(epu_id != u64::MAX, "retype_ep_objid");
+        // SYS_SEND / SYS_RECV take the Endpoint OBJECT ID (seL4-style object
+        // lookup through the caller cap table), like the OBJ_CREATE endpoints.
+        SHARED_WORD = epu_id;
+        SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
+        let tre = new_thread(blocked_recv_thread as usize as u64);
+        check(wait_blocked(tre), "retype_ep_recv_parked");
+        check(invoke3(inv(epu, CAP_COPY), tre, R_RECV, 0) != u64::MAX, "retype_ep_cap_copy");
+        thread_unpark(tre);
+        let mut spins = 0u64;
+        while thread_state(tre) != TASK_BLOCKED && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
+        check(sys2(SYS_SEND, epu_id, 0x77) == 0, "retype_ep_send");
+        spins = 0;
+        while SHARED_BUF[7] == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
+        check(SHARED_BUF[7] == 1 && SHARED_BUF[6] == 0x77, "retype_ep_roundtrip");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), tre);
+        // Retyped notification: notify + wait.
+        let nfu_id = invoke0(inv(nfu, CAP_OBJID));
+        check(nfu_id != u64::MAX, "retype_notif_objid");
+        // SYS_NOTIFY / SYS_WAIT_NOTIFY take the caller cap slot (nfu).
+        check(sys2(SYS_NOTIFY, nfu, 0x5) == 0, "retype_notif_notify");
+        check(sys1(SYS_WAIT_NOTIFY, nfu) == 0x5, "retype_notif_wait_bits");
+        // Destroy both: untyped bitmap pages clear -> retype same offsets again.
+        check(invoke1(inv_root(OBJ_DESTROY), epu_id) != u64::MAX, "retype_ep_destroy");
+        check(invoke1(inv_root(OBJ_DESTROY), nfu_id) != u64::MAX, "retype_notif_destroy");
+        let epu2 = invoke3(inv(ute, UNTYPED_RETYPE), 0, RT_ENDPOINT, 0);
+        let nfu2 = invoke3(inv(ute, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_NOTIFICATION, 0);
+        check(epu2 != u64::MAX && nfu2 != u64::MAX, "retype_ep_notif_again");
+        // Untyped_Revoke reclaims all derived objects (count >= 2).
+        let rn = invoke0(inv(ute, UNTYPED_REVOKE));
+        check(rn >= 2, "retype_ep_urevoke_count");
+        check(invoke0(inv(epu2, CAP_OBJID)) == u64::MAX, "retype_ep_urevoke_revoked");
+        let epu3 = invoke3(inv(ute, UNTYPED_RETYPE), 0, RT_ENDPOINT, 0);
+        check(epu3 != u64::MAX, "retype_ep_after_urevoke");
     }
 
     // 8d) SharedRegion: kernel-chosen create/map/phys/frame/pages + untyped carve.

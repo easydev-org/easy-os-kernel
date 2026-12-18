@@ -446,6 +446,11 @@ its previous contents.
     `CNODE_M_DELETE` (13, slot), `CNODE_M_REVOKE` (14, slot — revokes that cap
     and its whole derivation subtree across all task tables and CNodes). Caps in
     a CNode are ordinary children in the global derivation tree.
+  - **Untyped retype of Endpoint / Notification (seL4 objects from untyped).**
+    `UNTYPED_RETYPE` type 4 creates an Endpoint, type 5 a Notification, backed
+    by one reserved (zeroed) untyped page; destroying the object clears its
+    untyped bitmap page so the range can be retyped again (and
+    `UNTYPED_M_REVOKE` reclaims them).
   - **Untyped revocation (seL4 `Untyped_Revoke`).** `UNTYPED_M_REVOKE` (13, on
     an untyped cap with WRITE) destroys every object retyped from that untyped
     (its retype subtree; split child untypeds and the untyped itself are kept)
