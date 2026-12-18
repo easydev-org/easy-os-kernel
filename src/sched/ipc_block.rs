@@ -1091,7 +1091,12 @@ fn alloc_task_slot_locked() -> Option<usize> {
     let active = paging::read_cr3();
     for i in 1..MAX_TASKS {
         let t = task_mut(i);
-        if t.state == ST_DEAD && t.cr3 != 0 && t.cr3 != active {
+        // Shared-VSpace DEAD tasks (thread_create) can be reclaimed immediately:
+        // their cr3 belongs to the parent VSpace and is not freed, and it often
+        // equals the active root so a cr3 != active test would never match.
+        let reclaimable = t.state == ST_DEAD && t.cr3 != 0
+            && (t.shared_vspace || t.cr3 != active);
+        if reclaimable {
             if !t.shared_vspace { paging::free_user_space(t.cr3); }
             if t.tcb_obj == 0 { free_kstack(t.kstack_phys); }
             crate::sched::reset_task_slot(t);

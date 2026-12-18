@@ -2136,7 +2136,15 @@ pub fn reclaim_dead() {
     let _l = crate::sync::SCHED.lock();
     for i in 1..MAX_TASKS {
         let t = task_mut(i);
-        if t.state == ST_DEAD && t.cr3 != 0 && t.cr3 != active {
+        // A DEAD task can be reclaimed when its address space is not the active
+        // one (so we never free page tables a CPU is using), OR immediately when
+        // it SHARES its VSpace (thread_create/shared-thread tasks): their cr3
+        // belongs to the parent VSpace and is NOT freed here, and cr3 often
+        // equals the active root, which would otherwise keep the slot DEAD
+        // forever until the parent's space is switched out.
+        let reclaimable = t.state == ST_DEAD && t.cr3 != 0
+            && (t.shared_vspace || t.cr3 != active);
+        if reclaimable {
             if !t.shared_vspace { paging::free_user_space(t.cr3); }
             // A task bound to a retyped TCB object uses the object's untyped-backed
             // kernel stack; the untyped owns those pages, so do not free them here.
