@@ -131,6 +131,13 @@ const TCB_CONFIGURE: u32 = 10;
 const TCB_BIND_RUN: u32 = 11;
 const TCB_CREATE_THREAD: u32 = 12;
 const TCB_SUSPEND: u32 = 13;
+const TCB_CAP_SET_TLS: u32 = 14;
+const TCB_CAP_SET_PRIORITY: u32 = 15;
+const TCB_CAP_KILL: u32 = 16;
+const TCB_CAP_START: u32 = 17;
+const TCB_CAP_FAULT_EP: u32 = 18;
+const TCB_CAP_TIMEOUT_EP: u32 = 19;
+const TCB_CAP_SUSPEND: u32 = 20;
 const SC_CONFIGURE: u32 = 10;
 const SC_BIND: u32 = 11;
 const SC_UNBIND: u32 = 12;
@@ -1642,6 +1649,41 @@ unsafe fn main() -> ! {
         check(invoke1(inv_root(TCB_TASK_START), tsus) == 1, "tcbsus_resume");
         check(thread_state(tsus) == TASK_RUNNABLE || thread_state(tsus) == TASK_BLOCKED, "tcbsus_runnable_after_resume");
         let _ = invoke1(inv_root(TCB_TASK_KILL), tsus);
+    }
+
+    // 8c1b) TCB capability-authority methods (seL4 TCB cap): the Tcb object
+    //       bound to a thread controls it through the cap (WRITE right) rather
+    //       than by parentage. SetTLS, SetPriority, Suspend, Start, Kill.
+    {
+        let utc2 = invoke1(inv_root(UNTYPED_CREATE), 16);
+        check(utc2 != u64::MAX, "tcbcap_untyped");
+        let tcb3 = invoke3(inv(utc2, UNTYPED_RETYPE), 0, RT_TCB, 0);
+        check(tcb3 != u64::MAX, "tcbcap_retype");
+        check(invoke2(inv(tcb3, TCB_CONFIGURE), arch::CODE_VA, arch::STACK_TOP) == 0, "tcbcap_configure");
+        let (vs_c3, _) = make_vspace_task(mc::EXIT9);
+        check(vs_c3 != u64::MAX, "tcbcap_vspace");
+        let t3 = invoke2(inv(tcb3, TCB_CREATE_THREAD), vs_c3, 0);
+        check(t3 != u64::MAX && t3 != 0, "tcbcap_create");
+        // Cap-authority SetTLS / GetTLS.
+        check(invoke1(inv(tcb3, TCB_CAP_SET_TLS), 0xfeed_face) == 0, "tcbcap_set_tls");
+        check(invoke1(inv_root(TCB_GET_TLS), t3) == 0xfeed_face, "tcbcap_get_tls");
+        // Cap-authority SetPriority.
+        check(invoke1(inv(tcb3, TCB_CAP_SET_PRIORITY), 77) == 0, "tcbcap_set_priority");
+        // Start via cap, suspend via cap, start again via cap.
+        check(invoke0(inv(tcb3, TCB_CAP_START)) == 0, "tcbcap_start");
+        check(invoke0(inv(tcb3, TCB_CAP_SUSPEND)) == 0, "tcbcap_suspend");
+        check(thread_state(t3) == TASK_SUSPENDED, "tcbcap_state_suspended");
+        // Fault endpoint via cap (set then clear).
+        let fep = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        check(fep != u64::MAX, "tcbcap_fault_ep_create");
+        check(invoke1(inv(tcb3, TCB_CAP_FAULT_EP), fep) == 0, "tcbcap_fault_ep_set");
+        check(invoke1(inv(tcb3, TCB_CAP_FAULT_EP), u64::MAX) == 0, "tcbcap_fault_ep_clear");
+        // Timeout endpoint via cap.
+        check(invoke1(inv(tcb3, TCB_CAP_TIMEOUT_EP), fep) == 0, "tcbcap_timeout_ep_set");
+        check(invoke1(inv(tcb3, TCB_CAP_TIMEOUT_EP), u64::MAX) == 0, "tcbcap_timeout_ep_clear");
+        // Kill via cap.
+        check(invoke0(inv(tcb3, TCB_CAP_KILL)) == 0, "tcbcap_kill");
+        check(invoke1(inv_root(TCB_TASK_ALIVE), t3) == 0, "tcbcap_dead_after_kill");
     }
 
     // 8c2) SchedContext object binding (seL4 SchedContext_Bind/Unbind): one SC

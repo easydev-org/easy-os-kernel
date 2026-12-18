@@ -337,6 +337,12 @@ instead of faulting in kernel mode.
   `TCB_M_SUSPEND` (13, invoked on a Tcb cap, arg = target tid) suspends a live
   task (seL4 TCB_Suspend): it stays alive, is removed from endpoint wait queues
   and the run queue, and `TCB_TASK_START` resumes it where it was.
+  Capability-authority TCB methods (invoked on a Tcb cap with WRITE, target =
+  the task bound to the object): `TCB_M_CAP_SET_TLS` (14, base),
+  `TCB_M_CAP_SET_PRIORITY` (15, prio), `TCB_M_CAP_KILL` (16),
+  `TCB_M_CAP_START` (17, resume a suspended task), `TCB_M_CAP_FAULT_EP` (18,
+  endpoint cap slot or `u64::MAX` to clear), `TCB_M_CAP_TIMEOUT_EP` (19, same),
+  `TCB_M_CAP_SUSPEND` (20).
 
 ## Rights (bitmask)
 

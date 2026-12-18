@@ -82,6 +82,16 @@ pub const TCB_M_CREATE_THREAD: u32 = 12;
 /// Suspend a task (seL4 TCB_Suspend): it stays alive, removed from queues; a
 /// later TCB_TASK_START (resume) restarts it where it was.
 pub const TCB_M_SUSPEND: u32 = 13;
+// Capability-authority variants (invoked on a Tcb object cap): the target is
+// the task bound to that Tcb object (tcb_tid), authorized by the cap itself
+// (WRITE right) rather than by parentage (seL4 model).
+pub const TCB_M_CAP_SET_TLS: u32 = 14;        // (tls base)
+pub const TCB_M_CAP_SET_PRIORITY: u32 = 15;   // (prio)
+pub const TCB_M_CAP_KILL: u32 = 16;           // ()
+pub const TCB_M_CAP_START: u32 = 17;          // () resume/start a suspended task
+pub const TCB_M_CAP_FAULT_EP: u32 = 18;       // (caller endpoint cap slot; u64::MAX clears)
+pub const TCB_M_CAP_TIMEOUT_EP: u32 = 19;     // (caller endpoint cap slot; u64::MAX clears)
+pub const TCB_M_CAP_SUSPEND: u32 = 20;        // () suspend the bound task
 // NOTE: root methods share ONE 32-bit method number space (the dispatch match
 // on `method` below picks ONE arm). These used to be 12..15, colliding with
 // UNTYPED_M_CREATE=12, REGION_M_CREATE=14 and VCPU_M_CREATE=10: TCB_
@@ -309,6 +319,13 @@ pub const OP_CNODE_DELETE: u64 = 173;
 pub const OP_CNODE_REVOKE: u64 = 174;
 pub const OP_TCB_CREATE_THREAD: u64 = 175;
 pub const OP_TASK_SUSPEND: u64 = 176;
+pub const OP_TCB_CAP_SET_TLS: u64 = 177;
+pub const OP_TCB_CAP_SET_PRIORITY: u64 = 178;
+pub const OP_TCB_CAP_KILL: u64 = 179;
+pub const OP_TCB_CAP_START: u64 = 180;
+pub const OP_TCB_CAP_FAULT_EP: u64 = 181;
+pub const OP_TCB_CAP_TIMEOUT_EP: u64 = 182;
+pub const OP_TCB_CAP_SUSPEND: u64 = 183;
 pub const OP_SET_TIMEOUT_ENDPOINT: u64 = 167;
 
 /// Per-CPU syscall counts (plain, lock-free).
@@ -565,6 +582,13 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::Tcb(_), TCB_M_BIND_RUN) => op(tid, OP_TCB_BIND_RUN, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_CREATE_THREAD) => op(tid, OP_TCB_CREATE_THREAD, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_SUSPEND) => op(tid, OP_TASK_SUSPEND, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_TLS) => op(tid, OP_TCB_CAP_SET_TLS, slot as u64, a1, a2, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_PRIORITY) => op(tid, OP_TCB_CAP_SET_PRIORITY, slot as u64, a1, a2, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_KILL) => op(tid, OP_TCB_CAP_KILL, slot as u64, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_START) => op(tid, OP_TCB_CAP_START, slot as u64, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_FAULT_EP) => op(tid, OP_TCB_CAP_FAULT_EP, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_TIMEOUT_EP) => op(tid, OP_TCB_CAP_TIMEOUT_EP, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SUSPEND) => op(tid, OP_TCB_CAP_SUSPEND, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_MAP) => op(tid, OP_VSPACE_MAP, slot as u64, a1, a2, a3, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP) => op(tid, OP_VSPACE_UNMAP, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_PROTECT) => op(tid, OP_VSPACE_PROTECT, slot as u64, a1, a2, 0, 0),
@@ -617,6 +641,20 @@ fn unknown_method(m: u32) -> u64 {
 }
 
 /// Operation implementations (one arm per kernel operation).
+/// Resolve a Tcb cap slot to (tcb object id, bound task tid) when the cap has
+/// WRITE and the Tcb object is bound to a live task.
+fn tcb_cap_target(tid: usize, slot: u64) -> Option<(u64, usize)> {
+    let c = unsafe { sched::task_mut_ref(tid).caps.get(slot as usize) }?;
+    if !c.rights.contains(crate::cap::Rights::WRITE) { return None; }
+    let tcb_id = match c.kind {
+        crate::cap::ObjKind::Tcb(x) => x,
+        _ => return None,
+    };
+    let bound = crate::object::tcb_bound_tid(tcb_id);
+    if bound <= 0 || (bound as usize) >= sched::MAX_TASKS { return None; }
+    Some((tcb_id, bound as usize))
+}
+
 fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
     let _ = a4;
     match code {
@@ -1639,6 +1677,60 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 u64::MAX
             } else {
                 sched::ticks_run_of(target)
+            }
+        }
+        OP_TCB_CAP_SET_TLS => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
+            sched::set_tls_base(target, a1);
+            0
+        }
+        OP_TCB_CAP_SET_PRIORITY => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
+            sched::set_priority(target, a1 as u8);
+            0
+        }
+        OP_TCB_CAP_KILL => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
+            if sched::kill_task(target) { 0 } else { u64::MAX }
+        }
+        OP_TCB_CAP_START => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
+            if sched::start_task(target) { 0 } else { u64::MAX }
+        }
+        OP_TCB_CAP_SUSPEND => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
+            if sched::suspend_task(target) { 0 } else { u64::MAX }
+        }
+        OP_TCB_CAP_FAULT_EP => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
+            if a1 == u64::MAX {
+                if sched::set_fault_endpoint(target, 0) { 0 } else { u64::MAX }
+            } else {
+                match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                    Some(c) => match c.kind {
+                        crate::cap::ObjKind::Endpoint(eid) => {
+                            if sched::set_fault_endpoint(target, eid) { 0 } else { u64::MAX }
+                        }
+                        _ => u64::MAX,
+                    },
+                    None => u64::MAX,
+                }
+            }
+        }
+        OP_TCB_CAP_TIMEOUT_EP => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
+            if a1 == u64::MAX {
+                if sched::set_timeout_endpoint(target, 0) { 0 } else { u64::MAX }
+            } else {
+                match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                    Some(c) => match c.kind {
+                        crate::cap::ObjKind::Endpoint(eid) => {
+                            if sched::set_timeout_endpoint(target, eid) { 0 } else { u64::MAX }
+                        }
+                        _ => u64::MAX,
+                    },
+                    None => u64::MAX,
+                }
             }
         }
         OP_TCB_CREATE_THREAD => {

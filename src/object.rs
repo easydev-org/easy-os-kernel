@@ -912,6 +912,16 @@ pub fn tcb_config(tcb_id: u64) -> Option<(u64, u64)> {
     }
 }
 
+/// Task tid bound to a Tcb object (-1 if unbound / not a Tcb).
+pub fn tcb_bound_tid(tcb_id: u64) -> i16 {
+    match idx(tcb_id) {
+        Some(i) => unsafe {
+            if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb { (*objs())[i].tcb_tid } else { -1 }
+        },
+        None => -1,
+    }
+}
+
 /// Record the scheduler task id associated with a TCB object.
 pub fn tcb_set_tid(tcb_id: u64, tid: i16) {
     if let Some(i) = idx(tcb_id) {
