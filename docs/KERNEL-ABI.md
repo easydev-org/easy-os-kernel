@@ -464,6 +464,11 @@ its previous contents.
     `CNODE_M_MOVE` (15, src slot, dst slot), `CNODE_M_ROTATE` (16, slot a,
     slot b), `CNODE_M_MUTATE` (17, slot, rights, badge or 0 to keep). Caps in
     a CNode are ordinary children in the global derivation tree.
+  - **Vcpu object lifecycle.** Destroying a Vcpu object (or the last capability
+    to it) calls `vmm::destroy`: vmclear the VMCS, free the VMCS / I/O-bitmap /
+    MSR-bitmap / host-stack frames back to the PMM and release the vmm
+    side-table slot so a later `VCPU_CREATE` reuses it (previously the slot and
+    frames leaked on every create/destroy cycle).
   - **Mapping rights bounded by the Frame cap (seL4 Page_Map).** `VSPACE_MAP`
     refuses a requested `READ`/`WRITE` permission that the Frame capability
     itself does not hold (a read-only Frame cap cannot be mapped writable), and

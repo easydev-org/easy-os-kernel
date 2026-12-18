@@ -51,6 +51,7 @@ pub mod vmm {
     pub fn msr_write(_msr: u32, _val: u64) {}
     pub fn vmxoff_core() {}
     pub fn create() -> Option<u64> { None }
+    pub fn destroy(_id: u64) -> bool { false }
     pub fn vmwrite_field(_id: u64, _field: u32, _val: u64) -> bool { false }
     pub fn vmread_field(_id: u64, _field: u32) -> Option<u64> { None }
     pub fn exit_reason(_id: u64) -> Option<u64> { None }

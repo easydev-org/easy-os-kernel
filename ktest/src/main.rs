@@ -2905,6 +2905,20 @@ unsafe fn main() -> ! {
             check(invoke2(inv(vc, VCPU_SETMSRSHADOW), 0, 0x1000) == 0, "vcpu_setmsrshadow");
             check(invoke2(inv(vc, VCPU_VMWRITE), 0x4000, 0x1234) == 0, "vcpu_vmwrite");
             check(invoke1(inv(vc, VCPU_VMREAD), 0x4000) == 0x1234, "vcpu_vmread");
+            // Destroying the Vcpu object releases its kernel-side VMX resources
+            // and the vmm side-table slot: a recreated Vcpu works again and the
+            // destroyed cap no longer resolves.
+            let vc_id = invoke0(inv(vc, CAP_OBJID));
+            check(vc_id != u64::MAX, "vcpu_objid");
+            check(invoke1(inv_root(OBJ_DESTROY), vc_id) != u64::MAX, "vcpu_destroy");
+            check(invoke0(inv(vc, CAP_OBJID)) == u64::MAX, "vcpu_cap_revoked");
+            let vc2 = invoke0(inv_root(VCPU_CREATE));
+            if vc2 != u64::MAX {
+                check(invoke2(inv(vc2, VCPU_VMWRITE), 0x4000, 0x5678) == 0, "vcpu_recreate_write");
+                check(invoke1(inv(vc2, VCPU_VMREAD), 0x4000) == 0x5678, "vcpu_recreate_read");
+                let vc2_id = invoke0(inv(vc2, CAP_OBJID));
+                if vc2_id != u64::MAX { let _ = invoke1(inv_root(OBJ_DESTROY), vc2_id); }
+            }
         }
     }
 

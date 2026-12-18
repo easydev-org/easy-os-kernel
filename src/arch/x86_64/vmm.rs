@@ -310,15 +310,39 @@ pub fn msr_write(msr: u32, val: u64) { wrmsr(msr, val) }
 /// Leave VMX root operation on the current core (VMXOFF). Safe to call if not in
 /// VMX operation. Used after a one-shot guest run so scheduling/idle is unaffected.
 pub fn vmxoff_core() {
-    unsafe { asm!("vmxoff", options(nostack, preserves_flags)); }
+    unsafe {
+        asm!("vmxoff", options(nostack, preserves_flags));
+        // Return the VMXON region to the PMM and forget the state so a later
+        // vmxon_core() re-enters VMX root cleanly.
+        let r = core::ptr::read_volatile(&raw const VMXON_REGION);
+        if r != 0 {
+            let _ = crate::pmm::free_frame(r);
+            core::ptr::write_volatile(&raw mut VMXON_REGION, 0);
+        }
+    }
     // Also clear CR4.VMXE so this core is fully out of VMX mode.
     write_cr4(read_cr4() & !(1u64 << 13));
 }
 
 /// Activate VMX root operation on this core (idempotent). Returns the VMCS
 /// revision id, or None if VT-x is unavailable.
+/// The VMXON region this core is currently in VMX root operation with (0 = not
+/// in VMX operation). Kept so a later create()/probe on the same core is
+/// idempotent (VMXON while already in VMX root fails with VMfailValid and used
+/// to leak a page + break Vcpu destroy/recreate) and can be freed on VMXOFF.
+static mut VMXON_REGION: u64 = 0;
+static mut VMXON_REV: u32 = 0;
 fn vmxon_core() -> Option<u32> {
     if !cpuid_vmx() { return None; }
+    let revision = (rdmsr(IA32_VMX_BASIC) & 0x7fff_ffff) as u32;
+    unsafe {
+        if VMXON_REGION != 0 {
+            // Already in VMX root on this core: make sure CR4.VMXE is set (a
+            // VMXOFF elsewhere clears it) and return the live region/revision.
+            write_cr4(read_cr4() | (1 << 13));
+            return Some(VMXON_REV);
+        }
+    }
     let mut fc = rdmsr(IA32_FEATURE_CONTROL);
     if fc & 1 == 0 {
         fc |= (1 << 2) | 1;
@@ -326,7 +350,6 @@ fn vmxon_core() -> Option<u32> {
     } else if fc & (1 << 2) == 0 {
         return None;
     }
-    let revision = (rdmsr(IA32_VMX_BASIC) & 0x7fff_ffff) as u32;
     write_cr4(read_cr4() | (1 << 13));
     let region = crate::pmm::alloc_frame()?;
     let p = region as *mut u8;
@@ -334,7 +357,11 @@ fn vmxon_core() -> Option<u32> {
     let region_pa = region;
     let err: u8;
     unsafe { asm!("vmxon [{r}]", "setna {e}", r = in(reg) &region_pa, e = out(reg_byte) err, options(nostack)); }
-    if err != 0 { return None; }
+    if err != 0 {
+        let _ = crate::pmm::free_frame(region_pa);
+        return None;
+    }
+    unsafe { VMXON_REGION = region_pa; VMXON_REV = revision; }
     crate::serial::write_str("[vmm] vmxon_pa=");
     crate::serial::write_hex(region_pa);
     crate::serial::write_str("\n");
@@ -454,6 +481,49 @@ pub fn create() -> Option<u64> {
         }
     }
     None
+}
+
+/// Destroy a Vcpu handle: free its VMCS/bitmap/host-stack frames and release
+/// the side-table slot so a later create() can reuse it. Drops VMX operation
+/// on this core first if the VMCS is current (vmclear) so the pages are not
+/// referenced. Safe to call with a stale/unknown handle (returns false).
+pub fn destroy(id: u64) -> bool {
+    let i = id as usize;
+    if i >= MAX_VCPU { return false; }
+    unsafe {
+        if VCPUS[i].live == 0 { return false; }
+        let vmcs_pa = VCPUS[i].vmcs_pa;
+        let io_pa = VCPUS[i].io_bitmap_pa;
+        let msr_pa = VCPUS[i].msr_bitmap_pa;
+        let host_stack_pa = VCPUS[i].host_stack_pa;
+        // vmclear requires the VMCS pointer; ignore failure (may not be current).
+        if vmcs_pa != 0 {
+            let vpa = vmcs_pa;
+            let _ = core::arch::asm!("vmclear [{r}]", r = in(reg) &vpa, options(nostack));
+        }
+        // Zero the slot (live = 0) so create() can reuse it.
+        VCPUS[i] = Vcpu {
+            last_exit_reason: 0, last_exit_qual: 0, launched: 0, marker: 0, guest_rax: 0, vmcs_pa: 0,
+            host_cr3: 0, vmcs_rev: 0, _pad: 0, io_bitmap_pa: 0, msr_bitmap_pa: 0, host_stack_pa: 0,
+            live: 0, guest_esi: 0, guest_rbx: 0, guest_rcx: 0, guest_rdx: 0, guest_rsi: 0,
+            guest_rdi: 0, guest_rbp: 0, guest_r8: 0, guest_r9: 0, guest_r10: 0, guest_r11: 0,
+            guest_r12: 0, guest_r13: 0, guest_r14: 0, guest_r15: 0, guest_gs_base: 0,
+            guest_kernel_gs: 0, guest_kernel_gs_seen: false, guest_fs_base: 0, guest_star: 0,
+            guest_lstar: 0, guest_cstar: 0, guest_fmask: 0,
+        };
+        // Return the backing frames to the PMM (mirror create() allocations).
+        let free_run = |pa: u64, pages: usize| {
+            for p in 0..pages { crate::pmm::free_frame(pa + (p * 4096) as u64); }
+        };
+        if vmcs_pa != 0 { crate::pmm::free_frame(vmcs_pa); }
+        if io_pa != 0 { free_run(io_pa, 2); }
+        if msr_pa != 0 { crate::pmm::free_frame(msr_pa); }
+        if host_stack_pa != 0 { free_run(host_stack_pa, HOST_STACK_SIZE / 4096); }
+    }
+    // Leave VMX root operation on this core and release the VMXON region, so a
+    // later VCPU_CREATE can re-enter VMX cleanly.
+    vmxoff_core();
+    true
 }
 
 fn vcpu(id: u64) -> Option<&'static mut Vcpu> {

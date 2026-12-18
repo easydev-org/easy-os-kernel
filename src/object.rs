@@ -2320,6 +2320,12 @@ pub fn destroy(id: u64) -> usize {
                 let _ = crate::sched::kill_task(bound as usize);
             }
         }
+        // Deleting a Vcpu object releases its kernel-side VMX resources (VMCS,
+        // bitmaps, host stack frames) and frees the vmm side-table slot.
+        if t == ObjType::Vcpu {
+            let h = (*objs())[i].mmio_base;
+            if h != 0 { let _ = crate::vmm::destroy(h); }
+        }
         // Deleting an IRQHandler detaches any Notification bound to its IRQ line
         // (seL4: finalising the handler removes the IRQ binding).
         if t == ObjType::IrqHandler {
