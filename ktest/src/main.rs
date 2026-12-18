@@ -180,6 +180,9 @@ mod arch {
     pub const CODE_VA: u64 = 0x80_1000_0000;
     pub const STACK_TOP: u64 = 0x80_0020_0000;
     pub const DATA_VA: u64 = 0x80_5000_0000;
+    /// A VA in a PML4 slot (idx 224) that no other test mapping touches, so a
+    /// 2 MiB Frame mapped here creates a FRESH PML4/PDPT/PD chain (issue #20).
+    pub const FRESH_HUGE_VA: u64 = 0x7000_0000_0000;
 }
 #[cfg(target_arch = "aarch64")]
 mod arch {
@@ -600,6 +603,14 @@ mod mc {
     pub const FAULT: &[u8] = &[
         0x48, 0xb8, 0x00, 0x00, 0x00, 0x60, 0x80, 0x00, 0x00, 0x00,
         0x48, 0xc7, 0x00, 0x01, 0x00, 0x00, 0x00, 0xeb, 0xfe,
+    ];
+    /// Write 0x1111 to a 2 MiB Frame at the fresh-PML4 VA, read it back, and
+    /// exit(value). A U/S fault at PML4 level faults the task (issue #20).
+    pub const HUGEWRITE: &[u8] = &[
+        0x49, 0xbc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x70, 0x00, 0x00,
+        0x49, 0xc7, 0x04, 0x24, 0x11, 0x11, 0x00, 0x00,
+        0x49, 0x8b, 0x3c, 0x24,
+        0xb8, 0x02, 0x00, 0x00, 0x00, 0xcd, 0x80, 0xeb, 0xfe,
     ];
 }
 #[cfg(target_arch = "aarch64")]
@@ -1310,6 +1321,24 @@ unsafe fn main() -> ! {
         let a3 = *((tfh_va + (arch::TF_ARG0 * 8) as u64) as *const u64);
         check(ev3 == TF_EVENT_SYSCALL && a3 == 0x2222, "huge_dp_retry_after_pf");
         check(invoke1(inv_root(TCB_TASK_KILL), t_h) == 0, "huge_dp_kill");
+
+        // 17d2) x86_64 issue #20: a 2 MiB Frame mapped into a VSpace whose PML4
+        // slot is empty must create the whole PML4/PDPT/PD chain with U=1, or
+        // the child store takes a U/S #PF (error 0x7) even though VSPACE_MAP
+        // returned success. Child writes+reads and exits with the value.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let (vs_f, t_f) = make_vspace_task(mc::HUGEWRITE);
+            check(t_f != u64::MAX && t_f != 0, "huge_fresh_task_create");
+            let utf = invoke1(inv_root(UNTYPED_CREATE), 512);
+            let hff = invoke4(inv(utf, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_2M, 0);
+            check(hff != u64::MAX, "huge_fresh_frame");
+            check(invoke3(inv(vs_f, VSPACE_MAP), hff, arch::FRESH_HUGE_VA, R_READ | R_WRITE) == 0,
+                  "huge_fresh_map");
+            check(invoke1(inv_root(TCB_TASK_START), t_f) == 1, "huge_fresh_start");
+            let ec_f = sys1(SYS_WAIT, t_f);
+            check(ec_f == 0x1111, "huge_fresh_user_write_read");
+        }
 
         // 17e) 4 KiB COW data plane: map a shared 4K Frame RW in the child,
         //      PROTECT RO -> write #PF -> map a fresh frame RW over the same VA

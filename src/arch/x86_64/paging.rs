@@ -116,6 +116,13 @@ fn get_or_alloc(table: u64, index: usize, flags: u64) -> u64 {
         if *e & PTE_PRESENT == 0 {
             let next = alloc_table();
             *e = next | PTE_PRESENT | PTE_WRITE | (flags & PTE_USER);
+        } else if flags & PTE_USER != 0 && *e & PTE_USER == 0 {
+            // An existing intermediate entry may have been created by a
+            // supervisor-only mapping (U=0). Hardware requires U=1 at every
+            // level for a user access, so upgrade it when installing a user
+            // mapping below; supervisor leaves underneath keep U=0 and remain
+            // inaccessible to ring 3.
+            *e |= PTE_USER;
         }
         *e & !0xfff
     }
@@ -376,9 +383,14 @@ pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -
         let pml4e = (pml4 as *mut u64).add(i4);
         if *pml4e & PTE_PRESENT == 0 {
             let t = alloc_table();
-            *pml4e = t | PTE_PRESENT | PTE_WRITE;
+            // The intermediate PML4 entry must carry PTE_USER when the leaf is
+            // user-accessible, or the hardware walk fails the U/S check at
+            // level 4 (#PF error code 0x7) even though the PDE has U=1.
+            *pml4e = t | PTE_PRESENT | PTE_WRITE | (flags & PTE_USER);
         } else if *pml4e & PTE_HUGE != 0 {
             return false;
+        } else if flags & PTE_USER != 0 {
+            *pml4e |= PTE_USER;
         }
         let pdpt = (*pml4e & !0xfff) as *mut u64;
         let e3 = pdpt.add(i3);
@@ -387,6 +399,8 @@ pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -
             *e3 = t | PTE_PRESENT | PTE_WRITE | (flags & PTE_USER);
         } else if *e3 & PTE_HUGE != 0 {
             return false;
+        } else if flags & PTE_USER != 0 {
+            *e3 |= PTE_USER;
         }
         let pd = (*e3 & !0xfff) as *mut u64;
         let e2 = pd.add(i2);
@@ -491,7 +505,7 @@ pub fn split_huge(pml4: u64, vaddr: u64) -> bool {
             for i in 0..512usize {
                 *pd.add(i) = (base + (i as u64) * 0x20_0000) | flags | PTE_PRESENT | PTE_HUGE;
             }
-            *pdpt.add(i3) = (pd as u64) | PTE_PRESENT | PTE_WRITE;
+            *pdpt.add(i3) = (pd as u64) | PTE_PRESENT | PTE_WRITE | (flags & PTE_USER);
             if read_cr3() == pml4 { flush_current_tlb(); }
             return true;
         }
