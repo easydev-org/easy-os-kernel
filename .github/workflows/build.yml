@@ -1,7 +1,9 @@
 name: build
 
-# Build the easyos microkernel and publish it as a downloadable artifact so the
-# servers regression workflow can consume a prebuilt kernel.elf.
+# Build the easyos microkernel and upload it as a build artifact. The rolling
+# public release (kernel-latest) is published by ktest.yml ONLY AFTER the
+# kernel regression (ktest) passes, so a failing kernel is never consumed by
+# the servers regression workflow.
 #
 # The PRODUCT kernel is SELF-CONTAINED: build.sh links only the kernel's own
 # testprog blobs — the `#[cfg(not(selftest))]` product build embeds NO user
@@ -50,21 +52,3 @@ jobs:
           name: kernel-build
           path: out/
           retention-days: 14
-
-      # Publish to a rolling GitHub Release so consumers (the servers regression
-      # workflow) can download the kernel.elf from a PUBLIC URL with a plain curl —
-      # no token, no third-party action. Tag `kernel-latest` is moved each build.
-      - name: Publish rolling release (public download URL)
-        if: github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          tag=kernel-latest
-          title="Kernel build (latest)"
-          # Create the release if missing, else reuse it.
-          gh release view "$tag" >/dev/null 2>&1 || \
-            gh release create "$tag" --title "$title" --notes "Rolling latest kernel build." --prerelease
-          # Upload/refresh the assets (--clobber replaces existing names).
-          gh release upload "$tag" out/kernel.elf out/mkmanifest.py out/PROVENANCE --clobber
-          echo "Published: https://github.com/${{ github.repository }}/releases/download/$tag/kernel.elf"

@@ -64,10 +64,15 @@ pub const CAP_M_COUNT: u32 = 0x1009;
 
 pub const TCB_M_CONFIGURE: u32 = 10;
 pub const TCB_M_BIND_RUN: u32 = 11;
-pub const TCB_M_SET_PRIORITY: u32 = 12;
-pub const TCB_M_SET_SCHED_CONTEXT: u32 = 13;
-pub const TCB_M_TICKS_RUN: u32 = 14;
-pub const TCB_M_DISABLE_FPU: u32 = 15;
+// NOTE: root methods share ONE 32-bit method number space (the dispatch match
+// on `method` below picks ONE arm). These used to be 12..15, colliding with
+// UNTYPED_M_CREATE=12, REGION_M_CREATE=14 and VCPU_M_CREATE=10: TCB_
+// SET_PRIORITY was dispatched as UNTYPED_CREATE, DEVICE_PLATFORM as TCB_
+// SET_SCHED_CONTEXT, etc. Moved to the free 61..63 block.
+pub const TCB_M_SET_PRIORITY: u32 = 61;
+pub const TCB_M_SET_SCHED_CONTEXT: u32 = 62;
+pub const TCB_M_TICKS_RUN: u32 = 63;
+pub const TCB_M_DISABLE_FPU: u32 = 64;
 pub const TCB_M_RESUME_WAIT: u32 = 60;
 pub const TCB_M_THREAD_CREATE: u32 = 16;
 pub const TCB_M_THREAD_PARK: u32 = 17;

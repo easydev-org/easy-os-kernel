@@ -1,0 +1,87 @@
+name: ktest
+
+# Kernel-only regression gate (NO easyrt / userland / servers dependency).
+#
+# Builds the product kernel and the self-contained `ktest` root task (a tiny
+# freestanding user program that talks only to the kernel ABI), boots it under
+# QEMU KVM, and checks the KTEST_* lines. On success (main branch) it publishes
+# the rolling `kernel-latest` release consumed by the servers regression, so a
+# kernel that fails its own regression never becomes the kernel servers test.
+#
+# This is the fast (~1 min) first gate; the servers smoke/full suites are the
+# downstream userland gate.
+
+on:
+  # MANUAL ONLY: no push/PR auto-trigger (same policy as the other workflows).
+  workflow_dispatch:
+
+jobs:
+  ktest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout kernel
+        uses: actions/checkout@v4
+
+      - name: Install Rust bare-metal target + qemu
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add x86_64-unknown-none
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 python3
+
+      - name: Enable KVM access
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo chmod 666 /dev/kvm || true
+          ls -l /dev/kvm || true
+
+      - name: Build kernel
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          ./build.sh
+
+      - name: Host-side IDL/cap-table unit tests
+        run: bash testprog/idl_test/run.sh
+
+      - name: Kernel regression (ktest, self-contained)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          bash ktest/build.sh x86_64 | tee ktest.log
+          grep -q "KTEST_SUITE_PASS" ktest.log
+          echo "PASS count: $(grep -c 'KTEST PASS' build/ktest/serial-x86_64.log)"
+
+      - name: Upload ktest serial log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ktest-serial
+          path: build/ktest/serial-x86_64.log
+          retention-days: 14
+
+      # Publish the rolling release ONLY after ktest passed (green kernel only).
+      - name: Assemble kernel artifact (kernel.elf + mkmanifest.py + provenance)
+        run: |
+          mkdir -p out
+          cp build/kernel.elf out/kernel.elf
+          cp testprog/mkmanifest.py out/mkmanifest.py
+          echo "kernel=$(git rev-parse HEAD)" > out/PROVENANCE
+          echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> out/PROVENANCE
+          echo "ktest=pass" >> out/PROVENANCE
+          cat out/PROVENANCE
+
+      - name: Publish rolling release (public download URL)
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag=kernel-latest
+          title="Kernel build (latest)"
+          gh release view "$tag" >/dev/null 2>&1 || \
+            gh release create "$tag" --title "$title" --notes "Rolling latest kernel build (ktest-gated)." --prerelease
+          gh release upload "$tag" out/kernel.elf out/mkmanifest.py out/PROVENANCE --clobber
+          echo "Published: https://github.com/${{ github.repository }}/releases/download/$tag/kernel.elf"
