@@ -353,6 +353,11 @@ pub fn recv_words(tid: usize, idx: u64, nwords: usize) -> u64 {
             // FASTPATH: a sender is already queued; take its message inline.
             clear_queue_slot(sid, true);
             let m = task(sid).msg;
+            // Record how many words THIS receiver asked for BEFORE deliver()
+            // caps the copy: otherwise the stale msg_nwords from a previous recv
+            // (e.g. 1) truncates a multi-word message (e.g. a 4-word fault
+            // delivered to a fault-endpoint handler that last received 1 word).
+            task_mut(tid).msg_nwords = nwords.min(MSG_WORDS);
             deliver(sid, tid, &m);
             // A plain sender is unblocked once its message is accepted. A CALLER
             // (BLK_REPLY) must NOT be woken here: it is waiting for the REPLY, not
@@ -564,6 +569,7 @@ pub fn reply_recv(tid: usize, recv_ep: u64, word: u64, nwords: usize) -> u64 {
             if let Some(sid) = e.senders.pop() {
                 clear_queue_slot(sid, true);
                 let sm = task(sid).msg;
+                task_mut(tid).msg_nwords = nwords.min(MSG_WORDS);
                 deliver(sid, tid, &sm);
                 // A Caller (BLK_REPLY) must NOT be woken here: it waits for the
                 // REPLY, not for its request to be accepted (same rule as recv_words).
