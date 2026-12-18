@@ -333,6 +333,17 @@ unsafe fn thread_park() { invoke0(inv_root(TCB_THREAD_PARK)); }
 unsafe fn thread_unpark(tid: u64) -> u64 {
     invoke1(inv_root(TCB_THREAD_UNPARK), tid)
 }
+/// Wait for a notification event with a bounded non-blocking poll loop.
+unsafe fn wait_event(nslot: u64) -> bool {
+    let mut tries = 0u64;
+    loop {
+        let b = sys1(SYS_NOTIFY_TRY, nslot);
+        if b != 0 { return true; }
+        sys0(SYS_YIELD);
+        tries += 1;
+        if tries > 500000 { return false; }
+    }
+}
 unsafe fn wait_blocked(tid: u64) -> bool {
     let mut tries = 0u64;
     while thread_state(tid) != TASK_BLOCKED && tries < 5000 {
@@ -537,43 +548,59 @@ pub extern "C" fn deleg_fault_guest(_arg: u64) -> ! {
     }
 }
 
-// ---- x86-64 data-plane guest machine code (raw bytes) ----------------------
-// exit(7): mov eax,2; mov edi,7; int 0x80; jmp .
-static EXIT7_CODE: [u8; 14] = [0xb8, 2, 0, 0, 0, 0xbf, 7, 0, 0, 0, 0xcd, 0x80, 0xeb, 0xfe];
-// exit(9)
-static EXIT9_CODE: [u8; 14] = [0xb8, 2, 0, 0, 0, 0xbf, 9, 0, 0, 0, 0xcd, 0x80, 0xeb, 0xfe];
-// huge data-plane: mov r12, 0x8040000000; mov [r12],0x1111; mov rdi,[r12];
-//   mov eax,0xE0; int 0x80; mov [r12],0x2222; mov rdi,[r12]; mov eax,0xE1; int 0x80; jmp .
-static HUGEDP_CODE: [u8; 50] = [
-    0x49, 0xbc, 0x00, 0x00, 0x00, 0x40, 0x80, 0x00, 0x00, 0x00,
-    0x49, 0xc7, 0x04, 0x24, 0x11, 0x11, 0x00, 0x00,
-    0x49, 0x8b, 0x3c, 0x24,
-    0xb8, 0xe0, 0x00, 0x00, 0x00, 0xcd, 0x80,
-    0x49, 0xc7, 0x04, 0x24, 0x22, 0x22, 0x00, 0x00,
-    0x49, 0x8b, 0x3c, 0x24,
-    0xb8, 0xe1, 0x00, 0x00, 0x00, 0xcd, 0x80, 0xeb, 0xfe,
-];
-// 4K COW data-plane: same shape but data VA = 0x8050000000.
-static COW4K_CODE: [u8; 50] = [
-    0x49, 0xbc, 0x00, 0x00, 0x00, 0x50, 0x80, 0x00, 0x00, 0x00,
-    0x49, 0xc7, 0x04, 0x24, 0x11, 0x11, 0x00, 0x00,
-    0x49, 0x8b, 0x3c, 0x24,
-    0xb8, 0xe0, 0x00, 0x00, 0x00, 0xcd, 0x80,
-    0x49, 0xc7, 0x04, 0x24, 0x22, 0x22, 0x00, 0x00,
-    0x49, 0x8b, 0x3c, 0x24,
-    0xb8, 0xe1, 0x00, 0x00, 0x00, 0xcd, 0x80, 0xeb, 0xfe,
-];
-// read qword at 0x8050000000 -> exit(value)
-// write to unmapped VA -> fault; jmp .
-static FAULT_CODE: [u8; 21] = [
-    0x48, 0xb8, 0x00, 0x00, 0x00, 0x60, 0x80, 0x00, 0x00, 0x00,
-    0x48, 0xc7, 0x00, 0x01, 0x00, 0x00, 0x00, 0xeb, 0xfe, 0x90, 0x90,
-];
-static READEXIT_CODE: [u8; 23] = [
-    0x49, 0xbc, 0x00, 0x00, 0x00, 0x50, 0x80, 0x00, 0x00, 0x00,
-    0x49, 0x8b, 0x3c, 0x24,
-    0xb8, 2, 0, 0, 0, 0xcd, 0x80, 0xeb, 0xfe,
-];
+// ---- data-plane guest machine code (raw bytes, per arch) -------------------
+// Each blob returns/exits via the arch syscall ABI. Values: exit(7), exit(9),
+// read qword at DATA_VA and exit(value), huge-plane E0/E1, 4K-COW E0/E1, fault.
+#[cfg(target_arch = "x86_64")]
+mod mc {
+    pub const EXIT7: &[u8] = &[0xb8, 2, 0, 0, 0, 0xbf, 7, 0, 0, 0, 0xcd, 0x80, 0xeb, 0xfe];
+    pub const EXIT9: &[u8] = &[0xb8, 2, 0, 0, 0, 0xbf, 9, 0, 0, 0, 0xcd, 0x80, 0xeb, 0xfe];
+    pub const READEXIT: &[u8] = &[
+        0x49, 0xbc, 0x00, 0x00, 0x00, 0x50, 0x80, 0x00, 0x00, 0x00,
+        0x49, 0x8b, 0x3c, 0x24,
+        0xb8, 2, 0, 0, 0, 0xcd, 0x80, 0xeb, 0xfe,
+    ];
+    pub const HUGEDP: &[u8] = &[
+        0x49, 0xbc, 0x00, 0x00, 0x00, 0x40, 0x80, 0x00, 0x00, 0x00,
+        0x49, 0xc7, 0x04, 0x24, 0x11, 0x11, 0x00, 0x00,
+        0x49, 0x8b, 0x3c, 0x24,
+        0xb8, 0xe0, 0x00, 0x00, 0x00, 0xcd, 0x80,
+        0x49, 0xc7, 0x04, 0x24, 0x22, 0x22, 0x00, 0x00,
+        0x49, 0x8b, 0x3c, 0x24,
+        0xb8, 0xe1, 0x00, 0x00, 0x00, 0xcd, 0x80, 0xeb, 0xfe,
+    ];
+    pub const COW4K: &[u8] = &[
+        0x49, 0xbc, 0x00, 0x00, 0x00, 0x50, 0x80, 0x00, 0x00, 0x00,
+        0x49, 0xc7, 0x04, 0x24, 0x11, 0x11, 0x00, 0x00,
+        0x49, 0x8b, 0x3c, 0x24,
+        0xb8, 0xe0, 0x00, 0x00, 0x00, 0xcd, 0x80,
+        0x49, 0xc7, 0x04, 0x24, 0x22, 0x22, 0x00, 0x00,
+        0x49, 0x8b, 0x3c, 0x24,
+        0xb8, 0xe1, 0x00, 0x00, 0x00, 0xcd, 0x80, 0xeb, 0xfe,
+    ];
+    pub const FAULT: &[u8] = &[
+        0x48, 0xb8, 0x00, 0x00, 0x00, 0x60, 0x80, 0x00, 0x00, 0x00,
+        0x48, 0xc7, 0x00, 0x01, 0x00, 0x00, 0x00, 0xeb, 0xfe,
+    ];
+}
+#[cfg(target_arch = "aarch64")]
+mod mc {
+    pub const EXIT7: &[u8] = &[0xe0, 0x00, 0x80, 0x52, 0x48, 0x00, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4, 0x00, 0x00, 0x00, 0x14];
+    pub const EXIT9: &[u8] = &[0x20, 0x01, 0x80, 0x52, 0x48, 0x00, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4, 0x00, 0x00, 0x00, 0x14];
+    pub const READEXIT: &[u8] = &[0x09, 0x00, 0xaa, 0xd2, 0x09, 0x10, 0xc0, 0xf2, 0x20, 0x01, 0x40, 0xf9, 0x48, 0x00, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4, 0x00, 0x00, 0x00, 0x14];
+    pub const HUGEDP: &[u8] = &[0x09, 0x00, 0xa8, 0xd2, 0x09, 0x10, 0xc0, 0xf2, 0x2a, 0x22, 0x82, 0xd2, 0x2a, 0x01, 0x00, 0xf9, 0x20, 0x01, 0x40, 0xf9, 0x08, 0x1c, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4, 0x4a, 0x44, 0x84, 0xd2, 0x2a, 0x01, 0x00, 0xf9, 0x20, 0x01, 0x40, 0xf9, 0x28, 0x1c, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4, 0x00, 0x00, 0x00, 0x14];
+    pub const COW4K: &[u8] = &[0x09, 0x00, 0xaa, 0xd2, 0x09, 0x10, 0xc0, 0xf2, 0x2a, 0x22, 0x82, 0xd2, 0x2a, 0x01, 0x00, 0xf9, 0x20, 0x01, 0x40, 0xf9, 0x08, 0x1c, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4, 0x4a, 0x44, 0x84, 0xd2, 0x2a, 0x01, 0x00, 0xf9, 0x20, 0x01, 0x40, 0xf9, 0x28, 0x1c, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4, 0x00, 0x00, 0x00, 0x14];
+    pub const FAULT: &[u8] = &[0x09, 0x00, 0xac, 0xd2, 0x09, 0x10, 0xc0, 0xf2, 0x2a, 0x01, 0x00, 0xf9, 0x00, 0x00, 0x00, 0x14];
+}
+#[cfg(target_arch = "riscv64")]
+mod mc {
+    pub const EXIT7: &[u8] = &[0x1d, 0x45, 0x89, 0x48, 0x73, 0x00, 0x00, 0x00, 0x01, 0xa0];
+    pub const EXIT9: &[u8] = &[0x25, 0x45, 0x89, 0x48, 0x73, 0x00, 0x00, 0x00, 0x01, 0xa0];
+    pub const READEXIT: &[u8] = &[0x93, 0x02, 0x00, 0x02, 0x82, 0x12, 0x37, 0x03, 0x00, 0x50, 0x9a, 0x92, 0x03, 0xb5, 0x02, 0x00, 0x89, 0x48, 0x73, 0x00, 0x00, 0x00, 0x01, 0xa0];
+    pub const HUGEDP: &[u8] = &[0x93, 0x02, 0x00, 0x02, 0x82, 0x12, 0x37, 0x03, 0x00, 0x40, 0x9a, 0x92, 0x05, 0x63, 0x13, 0x03, 0x13, 0x11, 0x23, 0xb0, 0x62, 0x00, 0x03, 0xb5, 0x02, 0x00, 0x93, 0x08, 0x00, 0x0e, 0x73, 0x00, 0x00, 0x00, 0x09, 0x63, 0x13, 0x03, 0x23, 0x22, 0x23, 0xb0, 0x62, 0x00, 0x03, 0xb5, 0x02, 0x00, 0x93, 0x08, 0x10, 0x0e, 0x73, 0x00, 0x00, 0x00, 0x01, 0xa0];
+    pub const COW4K: &[u8] = &[0x93, 0x02, 0x00, 0x02, 0x82, 0x12, 0x37, 0x03, 0x00, 0x50, 0x9a, 0x92, 0x05, 0x63, 0x13, 0x03, 0x13, 0x11, 0x23, 0xb0, 0x62, 0x00, 0x03, 0xb5, 0x02, 0x00, 0x93, 0x08, 0x00, 0x0e, 0x73, 0x00, 0x00, 0x00, 0x09, 0x63, 0x13, 0x03, 0x23, 0x22, 0x23, 0xb0, 0x62, 0x00, 0x03, 0xb5, 0x02, 0x00, 0x93, 0x08, 0x10, 0x0e, 0x73, 0x00, 0x00, 0x00, 0x01, 0xa0];
+    pub const FAULT: &[u8] = &[0x93, 0x02, 0x00, 0x02, 0x82, 0x12, 0x37, 0x03, 0x00, 0x60, 0x9a, 0x92, 0x23, 0xb0, 0x62, 0x00];
+}
 
 /// Fill a fresh 4K Frame with `code` and return its cap slot (mapped into our
 /// own space only during the copy).
@@ -1036,44 +1063,53 @@ unsafe fn main() -> ! {
     let _ = invoke1(inv_root(TCB_TASK_KILL), town);
 
     // 16) Task spawn from a raw ELF (SPAWN_SUSPEND + TASK_START + WAIT; SPAWN).
-    // Build a minimal static ELF64 in a static buffer that exits with code 3.
+    // Build a minimal static ELF64 in a static buffer whose program exits with
+    // code 3. Per-arch e_machine + machine code.
     let mut elf = [0u8; 0x100 + 16];
-    // header
     elf[0] = 0x7f; elf[1] = b'E'; elf[2] = b'L'; elf[3] = b'F';
     elf[4] = 2; // 64-bit
     elf[5] = 1; // little-endian
     elf[6] = 1; // version
-    // e_type = ET_EXEC (2) at 16
-    elf[16] = 2;
-    // e_machine = 62 (x86_64) at 18
-    elf[18] = 62;
-    // e_version = 1 at 20
-    elf[20] = 1;
-    // e_entry = 0x80_1000_0000 at 24
+    elf[16] = 2; // e_type = ET_EXEC
+    #[cfg(target_arch = "x86_64")]
+    let e_machine: u16 = 62;
+    #[cfg(target_arch = "aarch64")]
+    let e_machine: u16 = 183;
+    #[cfg(target_arch = "riscv64")]
+    let e_machine: u16 = 243;
+    elf[18] = (e_machine & 0xff) as u8;
+    elf[19] = (e_machine >> 8) as u8;
+    elf[20] = 1; // e_version
     let entry = arch::CODE_VA;
     for k in 0..8 { elf[24 + k] = (entry >> (k * 8)) as u8; }
-    // e_phoff = 64 at 32
-    elf[32] = 64;
-    // e_ehsize = 64 at 52
-    elf[52] = 64;
-    // e_phentsize = 56 at 54
-    elf[54] = 56;
-    // e_phnum = 1 at 56
-    elf[56] = 1;
+    elf[32] = 64; // e_phoff
+    elf[52] = 64; // e_ehsize
+    elf[54] = 56; // e_phentsize
+    elf[56] = 1;  // e_phnum
     // program header at 64: p_type=1, p_flags=5 (R|X), p_offset=0x100,
-    // p_vaddr=0x80_1000_0000, p_paddr same, p_filesz=14, p_memsz=14, p_align=0x1000
+    // p_vaddr=entry, p_paddr=entry, p_filesz=code.len, p_memsz=code.len,
+    // p_align=0x1000
+    let code: &[u8] = {
+        #[cfg(target_arch = "x86_64")]
+        { &[0xb8, 2, 0, 0, 0, 0xbf, 3, 0, 0, 0, 0xcd, 0x80, 0xeb, 0xfe] }
+        #[cfg(target_arch = "aarch64")]
+        { // movz x0,#3 ; movz x8,#2 ; svc #0 ; b .
+          &[0x60, 0x00, 0x80, 0xd2, 0x48, 0x00, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4, 0x00, 0x00, 0x00, 0x14] }
+        #[cfg(target_arch = "riscv64")]
+        { // addi a0,x0,3 ; addi a7,x0,2 ; ecall ; jal x0,0
+          &[0x13, 0x05, 0x30, 0x00, 0x93, 0x08, 0x20, 0x00, 0x73, 0x00, 0x00, 0x00, 0x6f, 0x00, 0x00, 0x00] }
+    };
+    let code_len = code.len() as u64;
     let ph = 64usize;
     elf[ph] = 1;
     elf[ph + 4] = 5;
     for k in 0..8 { elf[ph + 8 + k] = (0x100u64 >> (k * 8)) as u8; }
     for k in 0..8 { elf[ph + 16 + k] = (entry >> (k * 8)) as u8; }
     for k in 0..8 { elf[ph + 24 + k] = (entry >> (k * 8)) as u8; }
-    for k in 0..8 { elf[ph + 32 + k] = (14u64 >> (k * 8)) as u8; }
-    for k in 0..8 { elf[ph + 40 + k] = (14u64 >> (k * 8)) as u8; }
+    for k in 0..8 { elf[ph + 32 + k] = (code_len >> (k * 8)) as u8; }
+    for k in 0..8 { elf[ph + 40 + k] = (code_len >> (k * 8)) as u8; }
     for k in 0..8 { elf[ph + 48 + k] = (0x1000u64 >> (k * 8)) as u8; }
-    // code at 0x100: mov eax,2; mov edi,3; int 0x80; jmp .
-    let code: [u8; 14] = [0xb8, 2, 0, 0, 0, 0xbf, 3, 0, 0, 0, 0xcd, 0x80, 0xeb, 0xfe];
-    for k in 0..14 { elf[0x100 + k] = code[k]; }
+    for k in 0..code.len() { elf[0x100 + k] = code[k]; }
     let sp_tid = invoke2(inv_root(TCB_SPAWN_SUSPEND), elf.as_ptr() as u64, elf.len() as u64);
     check(sp_tid != u64::MAX && sp_tid != 0, "spawn_suspend");
     check(thread_state(sp_tid) == TASK_SUSPENDED, "spawn_suspend_state");
@@ -1085,15 +1121,11 @@ unsafe fn main() -> ! {
     let wcode2 = sys1(SYS_WAIT, s_tid);
     check(wcode2 == 3, "spawn_syscall_wait");
 
-    // 17) x86-64 data-plane tests (own VSpace, TCB_CREATE, huge/COW faults).
-    #[cfg(target_arch = "x86_64")]
+    // 17) Data-plane tests (all architectures): own VSpace tasks built from raw
+    //     machine code, huge/COW fault paths, TCB_CREATE / SET_SPACE / MAP_INTO.
     {
         // 17a) TCB_TASK_CREATE + SYS_WAIT exit code.
-        let t7 = invoke4(inv_root(TCB_TASK_CREATE), arch::CODE_VA, arch::STACK_TOP,
-                         (&raw const EXIT7_CODE) as u64, 0u64);
-        let _ = t7;
-        // TCB_TASK_CREATE needs a 4-u64 segment descriptor array [vaddr,filesz,memsz,src].
-        let mut segs = [arch::CODE_VA, 14, 14, (&raw const EXIT7_CODE) as u64];
+        let mut segs = [arch::CODE_VA, mc::EXIT7.len() as u64, mc::EXIT7.len() as u64, mc::EXIT7.as_ptr() as u64];
         let t7 = invoke4(inv_root(TCB_TASK_CREATE), arch::CODE_VA, arch::STACK_TOP,
                          segs.as_mut_ptr() as u64, 1);
         check(t7 != u64::MAX && t7 != 0, "task_create_segments");
@@ -1101,11 +1133,11 @@ unsafe fn main() -> ! {
         check(ec == 7, "task_create_wait_exit_code");
 
         // 17b) TCB_CREATE in a caller-built VSpace + TCB_SET_SPACE switch.
-        let (vs_a, t_a) = make_vspace_task(&EXIT7_CODE);
+        let (vs_a, t_a) = make_vspace_task(mc::EXIT7);
         check(vs_a != u64::MAX && t_a != u64::MAX && t_a != 0, "tcb_create_in_vspace");
         check(thread_state(t_a) == TASK_SUSPENDED, "tcb_create_suspended");
         let vs_b = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
-        let cf_b = make_code_frame(&EXIT9_CODE);
+        let cf_b = make_code_frame(mc::EXIT9);
         let sf_b = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
         check(vs_b != u64::MAX && cf_b != u64::MAX && sf_b != u64::MAX, "set_space_vspace_setup");
         check(invoke3(inv(vs_b, VSPACE_MAP), cf_b, arch::CODE_VA, R_READ | R_WRITE) == 0, "set_space_map_code");
@@ -1117,7 +1149,7 @@ unsafe fn main() -> ! {
 
         // 17c) TCB_MAP_INTO: map a SharedPage into a child's VSpace; child reads
         //      it and exits with the value.
-        let (vs_r, t_r) = make_vspace_task(&READEXIT_CODE);
+        let (vs_r, t_r) = make_vspace_task(mc::READEXIT);
         check(t_r != u64::MAX && t_r != 0, "map_into_task_create");
         let sp_m = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
         let spm_va = invoke0(inv(sp_m, PAGE_MAP));
@@ -1131,7 +1163,7 @@ unsafe fn main() -> ! {
 
         // 17d) Huge-page data plane in a child VSpace: map a 2 MiB frame, child
         //      stores/loads, we PROTECT RO -> write #PF -> restore RW -> retry.
-        let (vs_h, t_h) = make_vspace_task(&HUGEDP_CODE);
+        let (vs_h, t_h) = make_vspace_task(mc::HUGEDP);
         check(t_h != u64::MAX && t_h != 0, "huge_dp_task_create");
         let uth = invoke1(inv_root(UNTYPED_CREATE), 512);
         let hf = invoke4(inv(uth, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_2M, 0);
@@ -1144,21 +1176,22 @@ unsafe fn main() -> ! {
         check(invoke2(inv_root(TCB_SET_HANDLER), t_h, nh) == 0, "huge_dp_bind_handler");
         check(invoke1(inv_root(TCB_TASK_START), t_h) == 1, "huge_dp_start");
         // Event 1: syscall 0xE0 with arg 0x1111 (child wrote+read the huge page).
-        check(sys1(SYS_WAIT_NOTIFY, nh) != 0, "huge_dp_event1");
+        let ev1w = wait_event(nh);
+        check(ev1w, "huge_dp_event1");
         let ev1 = *((tfh_va + (TF_EVENT * 8) as u64) as *const u64);
         let a1 = *((tfh_va + (arch::TF_ARG0 * 8) as u64) as *const u64);
         check(ev1 == TF_EVENT_SYSCALL && a1 == 0x1111, "huge_dp_write_read");
         // Protect the huge leaf RO in one call; child's next store #PFs.
         check(invoke2(inv(vs_h, VSPACE_PROTECT), arch::TEST_VA, R_READ) == 1, "huge_dp_protect_ro");
         check(invoke1(inv_root(TCB_TASK_RESUME), t_h) == 0, "huge_dp_resume1");
-        check(sys1(SYS_WAIT_NOTIFY, nh) != 0, "huge_dp_event2");
+        check(wait_event(nh), "huge_dp_event2");
         let ev2 = *((tfh_va + (TF_EVENT * 8) as u64) as *const u64);
         let fa2 = *((tfh_va + (TF_FAULT_ADDR * 8) as u64) as *const u64);
         check(ev2 == TF_EVENT_FAULT && fa2 == arch::TEST_VA, "huge_dp_cow_fault");
         // Restore RW on the huge leaf; the child's store retries and succeeds.
         check(invoke2(inv(vs_h, VSPACE_PROTECT), arch::TEST_VA, R_READ | R_WRITE) == 1, "huge_dp_protect_rw");
         check(invoke1(inv_root(TCB_TASK_RESUME), t_h) == 0, "huge_dp_resume2");
-        check(sys1(SYS_WAIT_NOTIFY, nh) != 0, "huge_dp_event3");
+        check(wait_event(nh), "huge_dp_event3");
         let ev3 = *((tfh_va + (TF_EVENT * 8) as u64) as *const u64);
         let a3 = *((tfh_va + (arch::TF_ARG0 * 8) as u64) as *const u64);
         check(ev3 == TF_EVENT_SYSCALL && a3 == 0x2222, "huge_dp_retry_after_pf");
@@ -1167,7 +1200,7 @@ unsafe fn main() -> ! {
         // 17e) 4 KiB COW data plane: map a shared 4K Frame RW in the child,
         //      PROTECT RO -> write #PF -> map a fresh frame RW over the same VA
         //      (same-size replacement) -> store succeeds.
-        let (vs_c, t_c) = make_vspace_task(&COW4K_CODE);
+        let (vs_c, t_c) = make_vspace_task(mc::COW4K);
         check(t_c != u64::MAX && t_c != 0, "cow_dp_task_create");
         let df = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
         check(invoke3(inv(vs_c, VSPACE_MAP), df, arch::DATA_VA, R_READ | R_WRITE) == 0, "cow_dp_map");
@@ -1177,13 +1210,13 @@ unsafe fn main() -> ! {
         check(invoke2(inv_root(TCB_SET_TRAP_FRAME), t_c, tfc) == 0, "cow_dp_bind_tf");
         check(invoke2(inv_root(TCB_SET_HANDLER), t_c, nc) == 0, "cow_dp_bind_handler");
         check(invoke1(inv_root(TCB_TASK_START), t_c) == 1, "cow_dp_start");
-        check(sys1(SYS_WAIT_NOTIFY, nc) != 0, "cow_dp_event1");
+        check(wait_event(nc), "cow_dp_event1");
         let e1 = *((tfc_va + (TF_EVENT * 8) as u64) as *const u64);
         let v1 = *((tfc_va + (arch::TF_ARG0 * 8) as u64) as *const u64);
         check(e1 == TF_EVENT_SYSCALL && v1 == 0x1111, "cow_dp_first_write");
         check(invoke2(inv(vs_c, VSPACE_PROTECT), arch::DATA_VA, R_READ) == 1, "cow_dp_protect_ro");
         check(invoke1(inv_root(TCB_TASK_RESUME), t_c) == 0, "cow_dp_resume1");
-        check(sys1(SYS_WAIT_NOTIFY, nc) != 0, "cow_dp_event2");
+        check(wait_event(nc), "cow_dp_event2");
         let e2 = *((tfc_va + (TF_EVENT * 8) as u64) as *const u64);
         let fa = *((tfc_va + (TF_FAULT_ADDR * 8) as u64) as *const u64);
         check(e2 == TF_EVENT_FAULT && fa == arch::DATA_VA, "cow_dp_write_fault");
@@ -1192,7 +1225,7 @@ unsafe fn main() -> ! {
         check(invoke3(inv(vs_c, VSPACE_MAP), nf, arch::DATA_VA, R_READ | R_WRITE) == 0, "cow_dp_remap_rw");
         // Old frame still holds 0x1111 (mapping changed, contents preserved).
         check(invoke1(inv_root(TCB_TASK_RESUME), t_c) == 0, "cow_dp_resume2");
-        check(sys1(SYS_WAIT_NOTIFY, nc) != 0, "cow_dp_event3");
+        check(wait_event(nc), "cow_dp_event3");
         let e3 = *((tfc_va + (TF_EVENT * 8) as u64) as *const u64);
         let v3 = *((tfc_va + (arch::TF_ARG0 * 8) as u64) as *const u64);
         check(e3 == TF_EVENT_SYSCALL && v3 == 0x2222, "cow_dp_retry_after_pf");
@@ -1200,12 +1233,12 @@ unsafe fn main() -> ! {
 
         // 17f) Non-delegated supervisor fault: TCB_SET_SUPERVISOR (27) delivers a
         //      fault notification (no trap frame bound).
-        let (vs_s, t_sup) = make_vspace_task(&FAULT_CODE);
+        let (vs_s, t_sup) = make_vspace_task(mc::FAULT);
         check(t_sup != u64::MAX && t_sup != 0, "supervisor_task_create");
         let nsup = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
         check(invoke2(inv_root(TCB_SET_SUPERVISOR), t_sup, nsup) == 0, "set_supervisor");
         check(invoke1(inv_root(TCB_TASK_START), t_sup) == 1, "supervisor_task_start");
-        check(sys1(SYS_WAIT_NOTIFY, nsup) != 0, "supervisor_fault_event");
+        check(wait_event(nsup), "supervisor_fault_event");
         check(thread_state(t_sup) == TASK_FAULTED, "supervisor_task_faulted");
         let mut fi2 = [0u64; 3];
         let fi2_ok = invoke2(inv_root(TCB_FAULT_INFO), t_sup, fi2.as_mut_ptr() as u64) == 1
@@ -1218,15 +1251,23 @@ unsafe fn main() -> ! {
         let _ = vs_s;
     }
 
-    // 18) MSR read via OBJ_MSR (x86 TSC) — mechanism read.
+    // 18) MSR read via OBJ_MSR (x86 TSC) — x86-only mechanism.
     #[cfg(target_arch = "x86_64")]
     {
         let tsc = invoke2(inv_root(OBJ_MSR), 0, 0x10);
         check(tsc != 0 && tsc != u64::MAX, "msr_read_tsc");
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        put_str("KTEST SKIP msr_read_tsc (x86-only)
+");
+    }
 
-    // 19) VCPU mechanism (VT-x): create + capability MSR read; when VT-x is not
-    //     available on the host, report unavailable instead of failing.
+    // 19) VCPU mechanism (VT-x) — x86-only mechanism.
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        put_str("KTEST SKIP vcpu (x86-only)\n");
+    }
     #[cfg(target_arch = "x86_64")]
     {
         let vc = invoke0(inv_root(VCPU_CREATE));

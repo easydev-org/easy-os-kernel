@@ -1361,9 +1361,37 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 if !ok {
                     u64::MAX
                 } else {
-                    match sched::spawn_from_segments(tid, entry, stack, &segs[..n]) {
-                        Some(c) => c as u64,
-                        None => u64::MAX,
+                    // Copy each segment's file bytes into kernel memory first:
+                    // `spawn_from_segments` dereferences `src` directly, which is
+                    // wrong on riscv M-mode (no user-VA translation) and would
+                    // also race a concurrent unmap on x86/aarch64.
+                    let mut bufs: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+                    let mut ok2 = true;
+                    for i in 0..n {
+                        let fsz = segs[i].filesz as usize;
+                        if fsz == 0 {
+                            bufs.push(alloc::vec::Vec::new());
+                            continue;
+                        }
+                        if fsz > 8 * 1024 * 1024 {
+                            ok2 = false;
+                            break;
+                        }
+                        match copy_user_into(tid, segs[i].src, fsz) {
+                            Some(v) => bufs.push(v),
+                            None => { ok2 = false; break; }
+                        }
+                    }
+                    if !ok2 {
+                        u64::MAX
+                    } else {
+                        for i in 0..n {
+                            segs[i].src = bufs[i].as_ptr() as u64;
+                        }
+                        match sched::spawn_from_segments(tid, entry, stack, &segs[..n]) {
+                            Some(c) => c as u64,
+                            None => u64::MAX,
+                        }
                     }
                 }
             }
@@ -1382,14 +1410,12 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // rdi = faulted tid, rsi = user ptr to [u64;3] (addr,rip,err).
             // Only the faulted task's supervisor or owner may inspect its fault.
             if !may_control(tid, a0 as usize) { return 0; }
-            let out = a1 as *mut u64;
             match sched::fault_info(a0 as usize) {
                 Some((addr, rip, err)) => {
-                    unsafe {
-                        *out = addr;
-                        *out.add(1) = rip;
-                        *out.add(2) = err;
-                    }
+                    let words = [addr, rip, err];
+                    // Write through the caller's page tables (riscv M-mode does
+                    // not translate user VAs; a direct store faulted the kernel).
+                    write_user_words(tid, a1, &words, 3);
                     1
                 }
                 None => 0,

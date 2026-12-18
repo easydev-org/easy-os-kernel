@@ -224,10 +224,61 @@ pub fn map_mmio(pml4: u64, paddr: u64) { map_page(pml4, paddr, paddr, PTE_PRESEN
 pub fn map_mmio_user(pml4: u64, vaddr: u64, paddr: u64) { map_device_user(pml4, vaddr, paddr); }
 
 pub fn unmap_frame(pml4: u64, frame: u64) -> usize {
-    // Minimal: scan L3s under this root for entries pointing at `frame` and clear.
-    // (Full walk is expensive; core unmap usage is rare and correctness-first here.)
-    let _ = (pml4, frame);
-    0
+    // Walk every leaf under this root (4 KiB pages, 2 MiB L2 blocks and 1 GiB
+    // L1 blocks) and clear the entries that map physical `frame` (either an
+    // exact 4 KiB page or a huge leaf covering `frame`).
+    let want = frame & !0xfff;
+    let mut cleared = 0usize;
+    unsafe {
+        for i0 in 0..512usize {
+            // L0[0] is the kernel identity map; never touch it (user VAs live in
+            // L0[1..], e.g. 0x80_0000_0000 => i0 = 1).
+            if i0 == 0 { continue; }
+            let e0 = read_entry(pml4, i0);
+            if e0 & D_VALID == 0 || (e0 & D_TABLE) == 0 { continue; }
+            let l1 = e0 & 0x0000_FFFF_FFFF_F000;
+            for i1 in 0..512usize {
+                let e1 = read_entry(l1, i1);
+                if e1 & D_VALID == 0 { continue; }
+                if (e1 & D_TABLE) != D_TABLE {
+                    // 1 GiB block leaf.
+                    let base = e1 & 0x0000_FFFF_C000_0000;
+                    if want >= base && want < base + 0x4000_0000 {
+                        write_entry(l1, i1, 0);
+                        cleared += 1;
+                    }
+                    continue;
+                }
+                let l2 = e1 & 0x0000_FFFF_FFFF_F000;
+                for i2 in 0..512usize {
+                    let e2 = read_entry(l2, i2);
+                    if e2 & D_VALID == 0 { continue; }
+                    if (e2 & D_TABLE) != D_TABLE {
+                        // 2 MiB block leaf.
+                        let base = e2 & 0x0000_FFFF_FFE0_0000;
+                        if want >= base && want < base + 0x20_0000 {
+                            write_entry(l2, i2, 0);
+                            cleared += 1;
+                        }
+                        continue;
+                    }
+                    let l3 = e2 & 0x0000_FFFF_FFFF_F000;
+                    for i3 in 0..512usize {
+                        let e3 = read_entry(l3, i3);
+                        if e3 & D_VALID == 0 { continue; }
+                        if (e3 & 0x0000_FFFF_FFFF_F000) == want {
+                            write_entry(l3, i3, 0);
+                            cleared += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if cleared > 0 {
+            core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
+        }
+    }
+    cleared
 }
 
 /// The "CR3" handle: physical address of the L0 table. Read TTBR0.

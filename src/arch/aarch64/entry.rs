@@ -313,12 +313,14 @@ pub extern "C" fn kmain_arm() -> ! {
         crate::pmm::report();
         crate::clock::init(100);
         crate::object::init_boot_untyped(65536);
+        // Platform (virtio-mmio) description from the boot DTB (qemu pins it at
+        // 0x4800_0000): a ring-3 driver requests a Device cap for a slot.
         crate::platform::set_dtb(0x4800_0000);
-        crate::platform::scan_virtio();
         crate::serial::write_str("[mk-arm] virtio slots=");
         crate::serial::write_u32(crate::platform::slot_count() as u32);
         crate::serial::write_str(" heap=");
         crate::serial::write_str(if crate::heap::selftest() { "PASS" } else { "FAIL" });
+        crate::serial::write_str("\n");
         crate::serial::write_str("\nRUST-MK-ARM-OK\n");
         el0_ping_selftest();
     }

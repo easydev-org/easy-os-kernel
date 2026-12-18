@@ -2,48 +2,120 @@
 # ktest — self-contained kernel regression (no easyrt / userland / servers).
 #
 # Builds the tiny freestanding ktest root task (ktest/src/main.rs, depends only
-# on `core` + raw syscall asm) and boots it directly with the product kernel
-# under QEMU KVM, then checks the KTEST_* lines.
+# on `core` + raw syscall asm) and boots it directly with the product kernel,
+# then checks the KTEST_* lines.
 #
-# Usage:  bash ktest/build.sh [x86_64]
+# Architectures / accelerators (matches the CI policy):
+#   x86_64   : KVM  (ubuntu-26.04 amd64 runner, /dev/kvm, no TCG fallback)
+#   aarch64  : TCG  (ubuntu-26.04-arm runner, qemu-system-aarch64)
+#   riscv64  : TCG  (ubuntu-26.04-arm runner, qemu-system-riscv64)
+#
+# Usage:  bash ktest/build.sh [x86_64|aarch64|riscv64] [--kernel PATH]
 # Env:    EASY_KERNEL  kernel repo root (default: the repo root of this script)
+#         KTEST_KERNEL optional prebuilt kernel ELF path (skip build)
 #         KTEST_TIMEOUT seconds to wait (default 40)
 set -euo pipefail
 cd "$(dirname "$0")/.."   # kernel repo root
 
 ARCH="${1:-x86_64}"
+shift || true
+KERNEL_OVERRIDE="${KTEST_KERNEL:-}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --kernel) KERNEL_OVERRIDE="${2:?}"; shift 2 ;;
+    *) echo "unknown arg $1" >&2; exit 2 ;;
+  esac
+done
+
 : "${EASY_KERNEL:=$(pwd)}"
 export PATH="$HOME/.cargo/bin:$PATH"
 OUT=build/ktest
 mkdir -p "$OUT"
 
-if [ "$ARCH" != "x86_64" ]; then
-  echo "ktest: $ARCH is not wired yet (x86_64 KVM only); ktest/src/main.rs is arch-portable" >&2
-  exit 2
-fi
+case "$ARCH" in
+  x86_64)
+    TARGET=x86_64-unknown-none; BASE=0x8000000000
+    QEMU=qemu-system-x86_64
+    ACCEL=kvm
+    KERNEL="${KERNEL_OVERRIDE:-$EASY_KERNEL/build/kernel.elf}"
+    if [ -z "$KERNEL_OVERRIDE" ]; then bash "$EASY_KERNEL/build.sh" >/dev/null; fi
+    if [[ ! -r /dev/kvm ]] || [[ ! -w /dev/kvm ]]; then
+      echo "ktest: /dev/kvm not accessible; x86 easyos requires KVM (no TCG)" >&2
+      exit 1
+    fi
+    QARGS="-machine microvm,accel=kvm -cpu host -smp 2 -m 512M"
+    LOG="$OUT/serial-x86_64.log"
+    ;;
+  aarch64)
+    TARGET=aarch64-unknown-none; BASE=0x8000000000
+    QEMU=qemu-system-aarch64
+    ACCEL=tcg
+    KERNEL="${KERNEL_OVERRIDE:-$OUT/kernel-aarch64.elf}"
+    if [ -z "$KERNEL_OVERRIDE" ]; then
+      bash "$EASY_KERNEL/scripts/build-full-arch.sh" aarch64 "$KERNEL" >/dev/null
+    fi
+    QARGS="-machine virt,secure=on -cpu cortex-a57 -m 256M"
+    LOG="$OUT/serial-aarch64.log"
+    ;;
+  riscv64)
+    TARGET=riscv64gc-unknown-none-elf; BASE=0x2000000000
+    QEMU=qemu-system-riscv64
+    ACCEL=tcg
+    KERNEL="${KERNEL_OVERRIDE:-$OUT/kernel-riscv64.elf}"
+    if [ -z "$KERNEL_OVERRIDE" ]; then
+      bash "$EASY_KERNEL/scripts/build-full-arch.sh" riscv64 "$KERNEL" >/dev/null
+    fi
+    QARGS="-machine virt -bios none -m 512M"
+    LOG="$OUT/serial-riscv64.log"
+    ;;
+  *) echo "unknown arch $ARCH (x86_64|aarch64|riscv64)" >&2; exit 2 ;;
+esac
 
-rustc --edition 2021 --target x86_64-unknown-none \
+ELF="$OUT/ktest-$ARCH.elf"
+rustc --edition 2021 --target "$TARGET" \
   -C panic=abort -C opt-level=2 -C relocation-model=pic \
   -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-no-pie \
-  -C link-arg=--image-base=0x8000000000 -C link-arg=--build-id=none \
-  -o "$OUT/ktest-x86_64.elf" ktest/src/main.rs
+  -C link-arg="--image-base=$BASE" -C link-arg=--build-id=none \
+  -o "$ELF" ktest/src/main.rs
 
-bash "$EASY_KERNEL/build.sh" >/dev/null
-KERNEL="$EASY_KERNEL/build/kernel.elf"
-if [[ ! -r /dev/kvm ]] || [[ ! -w /dev/kvm ]]; then
-  echo "ktest: /dev/kvm not accessible; easyos requires KVM (no TCG)" >&2
-  exit 1
+if [ "$ARCH" = x86_64 ]; then
+  pkill -9 qemu-system-x86_64 2>/dev/null || true
+  : > "$LOG"
+  timeout "${KTEST_TIMEOUT:-40}" "$QEMU" $QARGS -nographic -no-reboot \
+    -global virtio-mmio.force-legacy=false \
+    -initrd "$ELF" -kernel "$KERNEL" > "$LOG" 2>&1 || true
+  pkill -9 qemu-system-x86_64 2>/dev/null || true
+else
+  # Use a DTB with /chosen linux,initrd-start/end pointing at the loaded ELF.
+  W="$OUT/run-$ARCH"; rm -rf "$W"; mkdir -p "$W"
+  SZ=$(stat -c%s "$ELF")
+  if [ "$ARCH" = aarch64 ]; then
+    INITRD=0x44000000; DTB_ADDR=0x48000000
+    # Use qemu's own virt DTB (it contains the virtio_mmio nodes the kernel's
+    # platform scan enumerates) and patch in /chosen linux,initrd-start/end.
+    qemu-system-aarch64 -machine virt,secure=on,dumpdtb="$W/base.dtb" -cpu cortex-a57 -m 256M -nographic >/dev/null 2>&1 || true
+    dtc -I dtb -O dts "$W/base.dtb" -o "$W/base.dts" 2>/dev/null
+    sed "s|chosen {|chosen { linux,initrd-start = <0x44000000>; linux,initrd-end = <0x$(printf %x $((INITRD + SZ)))>;|" \
+      "$W/base.dts" > "$W/t.dts"
+    dtc -I dts -O dtb "$W/t.dts" -o "$W/t.dtb" 2>/dev/null
+  else
+    INITRD=0x84000000; DTB_ADDR=0x87000000
+    qemu-system-riscv64 -machine virt,dumpdtb="$W/base.dtb" -bios none -m 512M >/dev/null 2>&1 || true
+    dtc -I dtb -O dts "$W/base.dtb" -o "$W/base.dts" 2>/dev/null
+    sed "s|chosen {|chosen { linux,initrd-start = <0x84000000>; linux,initrd-end = <0x$(printf %x $((INITRD + SZ)))>;|" \
+      "$W/base.dts" > "$W/t.dts"
+    dtc -I dts -O dtb "$W/t.dts" -o "$W/t.dtb" 2>/dev/null
+  fi
+  pkill -9 "$QEMU" 2>/dev/null || true; sleep 1
+  : > "$LOG"
+  timeout "${KTEST_TIMEOUT:-60}" "$QEMU" $QARGS -nographic -no-reboot -nic none \
+    -device loader,file="$W/t.dtb",addr=$DTB_ADDR,force-raw=on \
+    -device loader,file="$ELF",addr=$INITRD,force-raw=on \
+    -kernel "$KERNEL" > "$LOG" 2>&1 || true
+  pkill -9 "$QEMU" 2>/dev/null || true
 fi
-pkill -9 qemu-system-x86_64 2>/dev/null || true
-LOG="$OUT/serial-x86_64.log"
-: > "$LOG"
-timeout "${KTEST_TIMEOUT:-40}" qemu-system-x86_64 \
-  -machine microvm,accel=kvm -cpu host -smp 2 -m 512M \
-  -nographic -no-reboot -global virtio-mmio.force-legacy=false \
-  -initrd "$OUT/ktest-x86_64.elf" -kernel "$KERNEL" \
-  > "$LOG" 2>&1 || true
-pkill -9 qemu-system-x86_64 2>/dev/null || true
 
+echo "ktest[$ARCH] accelerator=$ACCEL"
 python3 - "$LOG" <<'PY'
 import sys, re
 d = open(sys.argv[1], "rb").read().decode("latin1")

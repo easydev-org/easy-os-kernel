@@ -12,10 +12,15 @@ static mut SLOTS: [(u64, u64); 32] = [(0, 0); 32];
 static mut NSLOTS: usize = 0;
 
 pub fn init(dtb: Option<&[u8]>) -> bool {
-    // caller passes the DTB slice; we just record that FDT is used.
-    dtb.is_some()
+    // A DTB was passed: keep its address and enumerate the virtio,mmio slots.
+    if let Some(blob) = dtb {
+        unsafe { DTB = blob.as_ptr() as usize; }
+        scan_virtio();
+        return true;
+    }
+    false
 }
-pub fn set_dtb(addr: usize) { unsafe { DTB = addr } }
+pub fn set_dtb(addr: usize) { unsafe { DTB = addr; } scan_virtio(); }
 pub fn source() -> Source { if unsafe { DTB } != 0 { Source::DeviceTree } else { Source::None } }
 pub fn slot_count() -> usize { unsafe { NSLOTS } }
 

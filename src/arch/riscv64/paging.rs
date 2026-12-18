@@ -192,15 +192,37 @@ pub fn map_mmio_user(pml4: u64, vaddr: u64, paddr: u64) { map_device_user(pml4, 
 /// safely recycled.
 pub fn unmap_frame(pml4: u64, frame: u64) -> usize {
     let want = pte_ppn(frame & !0xfff);
+    let fbytes = frame & !0xfff;
     let mut cleared = 0usize;
     unsafe {
         for i2 in 0..ENTRIES {
+            // L2[0..4] is the kernel identity map (low 4 GiB); user VAs live
+            // above that (0x20_0000_0000 => i2 = 128).
+            if i2 < 4 { continue; }
             let e2 = read_entry(pml4, i2);
-            if e2 & V == 0 || e2 & (R | W | X) != 0 { continue; }
+            if e2 & V == 0 { continue; }
+            if e2 & (R | W | X) != 0 {
+                // 1 GiB gigapage leaf: match if it covers `frame`.
+                let base = (((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12) & !0x3fff_ffff;
+                if fbytes >= base && fbytes < base + 0x4000_0000 {
+                    write_entry(pml4, i2, 0);
+                    cleared += 1;
+                }
+                continue;
+            }
             let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
             for i1 in 0..ENTRIES {
                 let e1 = read_entry(l1, i1);
-                if e1 & V == 0 || e1 & (R | W | X) != 0 { continue; }
+                if e1 & V == 0 { continue; }
+                if e1 & (R | W | X) != 0 {
+                    // 2 MiB megapage leaf: match if it covers `frame`.
+                    let base = (((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12) & !0x1f_ffff;
+                    if fbytes >= base && fbytes < base + 0x20_0000 {
+                        write_entry(l1, i1, 0);
+                        cleared += 1;
+                    }
+                    continue;
+                }
                 let l0 = ((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
                 for i0 in 0..ENTRIES {
                     let e0 = read_entry(l0, i0);

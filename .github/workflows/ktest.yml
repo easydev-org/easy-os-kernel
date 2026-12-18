@@ -3,21 +3,24 @@ name: ktest
 # Kernel-only regression gate (NO easyrt / userland / servers dependency).
 #
 # Builds the product kernel and the self-contained `ktest` root task (a tiny
-# freestanding user program that talks only to the kernel ABI), boots it under
-# QEMU KVM, and checks the KTEST_* lines. On success (main branch) it publishes
-# the rolling `kernel-latest` release consumed by the servers regression, so a
-# kernel that fails its own regression never becomes the kernel servers test.
+# freestanding user program that talks only to the kernel ABI), boots it and
+# checks the KTEST_* lines.
 #
-# This is the fast (~1 min) first gate; the servers smoke/full suites are the
-# downstream userland gate.
+# Runner / accelerator policy (matches the servers regress workflow):
+#   * x86_64  : ubuntu-26.04 amd64 runner, QEMU KVM (real /dev/kvm, no TCG).
+#   * aarch64 : ubuntu-26.04-arm runner, QEMU TCG (qemu-system-aarch64).
+#   * riscv64 : ubuntu-26.04-arm runner, QEMU TCG (qemu-system-riscv64).
+# The 64-bit ARM runner has both cross targets installed so one job covers both
+# TCG boots sequentially (never in parallel).
 
 on:
   # MANUAL ONLY: no push/PR auto-trigger (same policy as the other workflows).
   workflow_dispatch:
 
 jobs:
-  ktest:
-    runs-on: ubuntu-latest
+  x86-kvm:
+    name: ktest-x86_64-kvm
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - name: Checkout kernel
@@ -47,22 +50,22 @@ jobs:
       - name: Host-side IDL/cap-table unit tests
         run: bash testprog/idl_test/run.sh
 
-      - name: Kernel regression (ktest, self-contained)
+      - name: Kernel regression (ktest, x86_64 KVM)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          bash ktest/build.sh x86_64 | tee ktest.log
-          grep -q "KTEST_SUITE_PASS" ktest.log
+          bash ktest/build.sh x86_64 | tee ktest-x86.log
+          grep -q "KTEST_SUITE_PASS" ktest-x86.log
           echo "PASS count: $(grep -c 'KTEST PASS' build/ktest/serial-x86_64.log)"
 
       - name: Upload ktest serial log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ktest-serial
+          name: ktest-serial-x86_64
           path: build/ktest/serial-x86_64.log
           retention-days: 14
 
-      # Publish the rolling release ONLY after ktest passed (green kernel only).
+      # Publish the rolling release ONLY after the x86 kernel regression passed.
       - name: Assemble kernel artifact (kernel.elf + mkmanifest.py + provenance)
         run: |
           mkdir -p out
@@ -85,3 +88,45 @@ jobs:
             gh release create "$tag" --title "$title" --notes "Rolling latest kernel build (ktest-gated)." --prerelease
           gh release upload "$tag" out/kernel.elf out/mkmanifest.py out/PROVENANCE --clobber
           echo "Published: https://github.com/${{ github.repository }}/releases/download/$tag/kernel.elf"
+
+  arm-tcg:
+    name: ktest-arm-riscv-tcg
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout kernel
+        uses: actions/checkout@v4
+
+      - name: Install Rust cross targets + qemu + dtc
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add aarch64-unknown-none riscv64gc-unknown-none-elf
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm qemu-system-misc device-tree-compiler python3
+          qemu-system-aarch64 --version | head -1
+          qemu-system-riscv64 --version | head -1
+
+      - name: Host-side IDL/cap-table unit tests
+        run: bash testprog/idl_test/run.sh
+
+      - name: Kernel regression (ktest, aarch64 TCG)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          bash ktest/build.sh aarch64 | tee ktest-a64.log
+          grep -q "KTEST_SUITE_PASS" ktest-a64.log
+
+      - name: Kernel regression (ktest, riscv64 TCG)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          bash ktest/build.sh riscv64 | tee ktest-rv.log
+          grep -q "KTEST_SUITE_PASS" ktest-rv.log
+
+      - name: Upload ktest serial logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ktest-serial-arm-riscv
+          path: |
+            build/ktest/serial-aarch64.log
+            build/ktest/serial-riscv64.log
+          retention-days: 14
