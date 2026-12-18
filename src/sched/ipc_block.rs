@@ -77,21 +77,6 @@ fn ep(idx: u64) -> &'static mut Endpoint {
     unsafe { &mut EPS[i] }
 }
 
-/// Map a small logical endpoint id (used only by the kernel self-tests) to a
-/// real Endpoint OBJECT id, creating and caching it on first use. Archived with
-/// the self-test snapshot: the product path never calls this (no numeric ids).
-pub fn ep_for(logical: u64) -> u64 {
-    if logical >= 1024 { return logical; } // already an object id (or sentinel)
-    static mut EPFOR: [u64; 1024] = [0u64; 1024];
-    unsafe {
-        let slot = &mut EPFOR[logical as usize];
-        if *slot == 0 {
-            *slot = crate::object::create(crate::object::ObjType::Endpoint).unwrap_or(u64::MAX);
-        }
-        *slot
-    }
-}
-
 /// Resolve an IPC endpoint argument from user space to its rendezvous key. The
 /// kernel/test's static endpoints use small numbers (used directly); a
 /// dynamically-created Endpoint object has a high id (>= OBJ_ID_BASE) and is
@@ -145,11 +130,7 @@ fn install_xfer(tid: usize, xfer: &CapXfer, from: usize) {
             if first < 0 {
                 first = slot as i16;
             }
-            if c.kind == ObjKind::Endpoint(3) {
-                LAST_RECV_TRANSFER_OK.store(true, Ordering::SeqCst);
-            }
         }
-        CAPS_TRANSFERRED.fetch_add(1, Ordering::SeqCst);
     }
     if first >= 0 {
         rt.last_recv_slot = first;
@@ -224,8 +205,6 @@ pub fn send_words(tid: usize, idx: u64, msg: Msg) {
             // hand the CPU straight to it instead of blocking + rescheduling.
             deliver(tid, rid, &msg);
             task_mut(rid).state = ST_RUNNABLE; // runnable, not enqueued (direct)
-            bump_ipc_msg();
-            bump_ipc_fast();
             // Prepare the hand-off to the receiver in the SAME critical section we
             // delivered in — one lock acquisition instead of two (halves this
             // core's global-lock traffic, the cost that serializes cores).
@@ -245,7 +224,6 @@ pub fn send_words(tid: usize, idx: u64, msg: Msg) {
         return;
     }
     schedule();
-    bump_ipc_msg();
 }
 
 /// recv(ep, nwords) -> first word. Blocks until a sender arrives; the full
@@ -277,8 +255,6 @@ pub fn recv_words(tid: usize, idx: u64, nwords: usize) -> u64 {
             if task(sid).blk_kind != BLK_CALL {
                 wake(sid);
             }
-            bump_ipc_msg();
-            bump_ipc_fast();
             return task(tid).result;
         }
         // No sender waiting: park the receiver, recording how many words it wants.
@@ -287,7 +263,6 @@ pub fn recv_words(tid: usize, idx: u64, nwords: usize) -> u64 {
         block_current(idx, 2);
     }
     schedule();
-    bump_ipc_msg();
     task(tid).result
 }
 
@@ -319,8 +294,6 @@ pub fn try_recv_words(tid: usize, idx: u64, out: &mut Msg, nwords: usize) -> usi
         if task(sid).blk_kind != BLK_CALL {
             wake(sid);
         }
-        bump_ipc_msg();
-        bump_ipc_fast();
         let n = task(tid).msg.len.min(nwords).min(MSG_WORDS);
         for i in 0..n { out.words[i] = task(tid).msg.words[i]; }
         out.len = n;
@@ -375,7 +348,6 @@ pub fn reply(tid: usize, word: u64) -> bool {
             rq_enqueue_locked(caller);
         }
     }
-    bump_ipc_msg();
     true
 }
 
@@ -429,8 +401,7 @@ pub fn reply_recv(tid: usize, recv_ep: u64, word: u64, nwords: usize) -> u64 {
                 let sm = task(sid).msg;
                 deliver(sid, tid, &sm);
                 wake(sid);
-                bump_ipc_fast();
-                taken = Some(task(tid).result);
+                    taken = Some(task(tid).result);
             } else {
                 task_mut(tid).msg_nwords = nwords.min(MSG_WORDS);
                 ep(recv_ep).receivers.push(tid);
@@ -444,11 +415,9 @@ pub fn reply_recv(tid: usize, recv_ep: u64, word: u64, nwords: usize) -> u64 {
             switch = switch_prep_locked(handoff.unwrap(), false);
         }
         if let Some(w) = taken {
-            bump_ipc_msg();
             return w; // got the next request inline; continue without switching
         }
     }
-    bump_ipc_msg();
     if let Some((old_slot, new_rsp, old_fpu, new_fpu, meta)) = switch {
         // We are parked as a receiver on recv_ep and blocked; run the caller so
         // its Call returns. Its next Call finds us in recv_ep and hands back.
@@ -523,8 +492,6 @@ pub fn call_expect_timeout(
             // it directly (the reply will fastpath back to us via reply_ep).
             deliver(tid, rid, &msg);
             task_mut(rid).state = ST_RUNNABLE;
-            bump_ipc_msg();
-            bump_ipc_fast();
             fastpath_to = Some(rid);
             // Mark ourselves blocked+call now (we're about to be switched out).
             task_mut(tid).state = ST_BLOCKED;
@@ -545,7 +512,6 @@ pub fn call_expect_timeout(
     } else {
         schedule();
     }
-    bump_ipc_msg();
     task(tid).result
 }
 
@@ -623,13 +589,9 @@ pub fn spawn_child_suspended(parent: usize, image: &[u8]) -> Option<usize> {
 /// Exit the current task with `code`, wake a waiting parent, reschedule.
 pub fn exit_with(code: i64) -> ! {
     let c = cur_tid();
-    if code == 0xE0A1 {
-        AP_USER_OK.store(true, Ordering::SeqCst);
-    }
     {
         let _l = crate::sync::sched_lock();
         if c != 0 {
-            TASKS_EXITED.fetch_add(1, Ordering::SeqCst);
             // `c` is RUNNING (we are it): on no endpoint queue, so skip the
             // all-endpoints scan (it would mutate other cores' endpoint queues
             // under this core's lock).
@@ -1243,23 +1205,31 @@ pub fn map_shared_into(tid: usize, id: u64) -> Option<u64> {
 /// deterministic VA; returns the VA. Writable + user.
 pub fn map_frame_into(tid: usize, id: u64) -> Option<u64> {
     let phys = crate::object::frame_info(id)?;
+    let size = crate::object::frame_size(id);
     let cr3 = task(tid).cr3;
     if cr3 == 0 {
         return None;
     }
-    let slot = (id % 256) as u64;
-    let va = crate::arch::shared_va_base() + 0x80 * crate::arch::shared_va_stride()
-        + slot * crate::arch::shared_va_stride();
-    crate::arch::map_page(
-        cr3,
-        va,
-        phys,
-        crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER,
-    );
+    // Deterministic, SIZE-ALIGNED VA slot per Frame object (seL4 Page_Map for
+    // a sized frame): 4 KiB frames in the shared-page window's high half, 2 MiB
+    // and 1 GiB frames in dedicated aligned windows so huge leaves never overlap
+    // shared pages or user images.
+    let va = match size {
+        0x20_0000 => crate::arch::frame_va_base_2m() + (id % 64) * 0x20_0000,
+        0x4000_0000 => crate::arch::frame_va_base_1g() + (id % 16) * 0x4000_0000,
+        _ => {
+            let slot = (id % 256) as u64;
+            crate::arch::shared_va_base() + 0x80 * crate::arch::shared_va_stride()
+                + slot * crate::arch::shared_va_stride()
+        }
+    };
     // A Frame mapped into a task via FRAME_MAP is a live mapping too: count it so
     // destroying the Frame cap defers the physical free until FRAME_UNMAP.
-    crate::object::frame_map_ref(id);
-    Some(va)
+    if crate::object::vspace_map_frame_into_root(cr3, id, va, size) {
+        Some(va)
+    } else {
+        None
+    }
 }
 
 /// Map a shared page with the given rights (W only if `rights` contains WRITE).
@@ -1302,13 +1272,13 @@ pub fn unmap_frame_everywhere(frame: u64) -> usize {
     for i in 0..MAX_TASKS {
         let cr3 = task(i).cr3;
         if cr3 != 0 {
-            n += crate::paging::unmap_frame(cr3, frame);
+            n += crate::arch::unmap_frame(cr3, frame);
         }
     }
     // The active address space may be the boot/idle one (task 0 with cr3 0).
-    let boot = crate::paging::read_cr3();
+    let boot = crate::arch::read_space();
     if task(0).cr3 == 0 {
-        n += crate::paging::unmap_frame(boot, frame);
+        n += crate::arch::unmap_frame(boot, frame);
     }
     n
 }

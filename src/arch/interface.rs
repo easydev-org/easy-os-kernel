@@ -14,6 +14,10 @@ pub mod map {
     pub const READ: u64 = 1 << 0;
     pub const WRITE: u64 = 1 << 1;
     pub const USER: u64 = 1 << 2;
+    /// Execute permission. Pages are non-executable (NX) unless this bit is
+    /// requested: the kernel maps data, stacks, shared pages and MMIO NX by
+    /// default, and user code needs an explicit EXEC request (seL4 VMAttribute).
+    pub const EXEC: u64 = 1 << 3;
 }
 
 /// The operations an arch implementation must provide.
@@ -32,6 +36,13 @@ pub trait Arch {
     /// installing one huge leaf when size > PAGE. Fails if the target leaf is
     /// already occupied (no implicit splitting). seL4 Page_Map for sized frames.
     fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, size: u64) -> bool;
+    /// Unmap every leaf mapping that maps `frame .. frame+size` from `space`;
+    /// returns the number of leaf mappings cleared (matching frame refs).
+    fn unmap_frame_sized(space: u64, frame: u64, size: u64) -> usize;
+    /// Explicitly split the huge leaf (2 MiB or 1 GiB) covering `vaddr` one
+    /// level (2 MiB -> 512 x 4 KiB pages; 1 GiB -> 512 x 2 MiB blocks),
+    /// preserving physical backing and permissions. Returns true on success.
+    fn split_huge(space: u64, vaddr: u64) -> bool;
     /// Leaf mapping size covering `vaddr` (PAGE / 2 MiB / 1 GiB), 0 if unmapped.
     fn probe_mapped_size(space: u64, vaddr: u64) -> u64;
     /// Send a TLB-shootdown IPI to core `core` (x86 LAPIC fixed IPI / aarch64 GIC
@@ -46,6 +57,9 @@ pub trait Arch {
     fn tlb_flush_all();
     fn shared_va_base() -> u64;
     fn shared_va_stride() -> u64;
+    /// Size-aligned VA windows for FRAME_MAP of 2 MiB / 1 GiB frames.
+    fn frame_va_base_2m() -> u64;
+    fn frame_va_base_1g() -> u64;
 
     fn slot_window(i: u64) -> Option<(u64, u64)>;
 
@@ -95,6 +109,12 @@ pub fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, size: u64) 
     Impl::map_page_size(space, vaddr, paddr, perms, size)
 }
 #[inline]
+pub fn unmap_frame_sized(space: u64, frame: u64, size: u64) -> usize {
+    Impl::unmap_frame_sized(space, frame, size)
+}
+#[inline]
+pub fn split_huge(space: u64, vaddr: u64) -> bool { Impl::split_huge(space, vaddr) }
+#[inline]
 pub fn probe_mapped_size(space: u64, vaddr: u64) -> u64 { Impl::probe_mapped_size(space, vaddr) }
 #[inline]
 pub fn send_tlb_shootdown(core: usize) { Impl::send_tlb_shootdown(core) }
@@ -112,6 +132,10 @@ pub fn shared_va_base() -> u64 { Impl::shared_va_base() }
 #[inline]
 pub fn shared_va_stride() -> u64 { Impl::shared_va_stride() }
 #[inline]
+pub fn frame_va_base_2m() -> u64 { Impl::frame_va_base_2m() }
+#[inline]
+pub fn frame_va_base_1g() -> u64 { Impl::frame_va_base_1g() }
+#[inline]
 pub fn slot_window(i: u64) -> Option<(u64, u64)> { Impl::slot_window(i) }
 
 /// Full physical address (base + in-page offset) for `vaddr` in `space`, or None.
@@ -123,6 +147,20 @@ pub fn probe_paddr(space: u64, vaddr: u64) -> Option<u64> {
     { crate::arch::aarch64::paging::probe_paddr(space, vaddr) }
     #[cfg(target_arch = "riscv64")]
     { crate::arch::riscv64::paging::probe_paddr(space, vaddr) }
+}
+
+/// Physical address of a USER-accessible mapping for `vaddr` in `space`, or
+/// None if unmapped / supervisor-only. When `write` is true the leaf must also
+/// be writable. Used by all kernel user-memory helpers so the kernel never
+/// dereferences an untrusted user VA directly (a bad pointer yields a clean
+/// error instead of a kernel-mode page fault).
+pub fn probe_user_paddr(space: u64, vaddr: u64, write: bool) -> Option<u64> {
+    #[cfg(target_arch = "x86_64")]
+    { crate::arch::x86_64::paging::probe_user_paddr(space, vaddr, write) }
+    #[cfg(target_arch = "aarch64")]
+    { crate::arch::aarch64::paging::probe_user_paddr(space, vaddr, write) }
+    #[cfg(target_arch = "riscv64")]
+    { crate::arch::riscv64::paging::probe_user_paddr(space, vaddr, write) }
 }
 
 /// Halt this CPU until the next interrupt (arch-neutral; used by idle loops).

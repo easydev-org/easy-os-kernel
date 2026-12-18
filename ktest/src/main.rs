@@ -34,7 +34,6 @@ const SYS_WAIT_NOTIFY: u64 = 16;
 const SYS_NOTIFY_TRY: u64 = 17;
 const SYS_SELF: u64 = 18;
 const SYS_INVOKE: u64 = 19;
-const SYS_PING: u64 = 20;
 const SYS_CONSOLE_PUT: u64 = 21;
 const SYS_SPAWN: u64 = 22;
 const SYS_WAIT: u64 = 23;
@@ -100,6 +99,7 @@ const VSPACE_MAP: u32 = 10;
 const VSPACE_UNMAP: u32 = 11;
 const VSPACE_PROTECT: u32 = 12;
 const VSPACE_UNMAP_FRAME: u32 = 13;
+const VSPACE_SPLIT: u32 = 14;
 const FRAME_MAP: u32 = 10;
 const FRAME_UNMAP: u32 = 11;
 const PAGE_MAP: u32 = 10;
@@ -144,6 +144,7 @@ const R_WRITE: u64 = 2;
 const R_GRANT: u64 = 4;
 const R_SEND: u64 = 8;
 const R_RECV: u64 = 16;
+const R_EXEC: u64 = 8; // map::EXEC
 const ALL_RIGHTS: u64 = 31;
 
 const FRAME_SIZE_4K: u64 = 4096;
@@ -623,7 +624,7 @@ unsafe fn make_vspace_task(code: &[u8]) -> (u64, u64) {
     let cf = make_code_frame(code);
     let sf = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
     if cf == u64::MAX || sf == u64::MAX { return (vs, u64::MAX); }
-    if invoke3(inv(vs, VSPACE_MAP), cf, arch::CODE_VA, R_READ | R_WRITE) != 0 {
+    if invoke3(inv(vs, VSPACE_MAP), cf, arch::CODE_VA, R_READ | R_WRITE | R_EXEC) != 0 {
         return (vs, u64::MAX);
     }
     if invoke3(inv(vs, VSPACE_MAP), sf, arch::STACK_TOP - FRAME_SIZE_4K, R_READ | R_WRITE) != 0 {
@@ -643,7 +644,6 @@ unsafe fn main() -> ! {
     put_str("KTEST_BEGIN\n");
 
     // 1) Basic syscalls.
-    check(sys0(SYS_PING) == 0x1234, "ping");
     let me = sys0(SYS_SELF);
     check(me != 0 && me != u64::MAX, "self_tid");
     sys0(SYS_YIELD);
@@ -877,6 +877,15 @@ unsafe fn main() -> ! {
     let unmap_n = invoke0(inv(f4, FRAME_UNMAP));
     check(unmap_n >= 1, "frame_unmap");
 
+    // 7b) Bad user pointers are rejected cleanly (kernel walks page tables;
+    //     never dereferences an untrusted user VA, so no kernel fault/hang).
+    let ep_bad = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+    let ep_bad_id = invoke0(inv(ep_bad, CAP_OBJID));
+    check(sys3(SYS_SENDV, ep_bad_id, arch::UNMAPPED_VA, 2) == u64::MAX, "bad_user_ptr_sendv_denied");
+    check(sys3(SYS_RECVV_NB, ep_bad_id, arch::UNMAPPED_VA, 2) == u64::MAX, "bad_user_ptr_recvv_denied");
+    check(sys2(SYS_SPAWN, arch::UNMAPPED_VA, 0x100) == u64::MAX, "bad_user_ptr_spawn_denied");
+    check(sys2(SYS_SPAWN, 0x1000, 0x100) == u64::MAX, "low_kernel_ptr_spawn_denied");
+
     // 8) Untyped + sized frames (2 MiB) + VSpace map/protect/unmap.
     let ut = invoke1(inv_root(UNTYPED_CREATE), 512);
     check(ut != u64::MAX, "untyped_create");
@@ -901,6 +910,29 @@ unsafe fn main() -> ! {
     check(invoke1(inv(vs, VSPACE_UNMAP_FRAME), f2m) == 1, "vspace_unmap_frame_huge");
     check(invoke1(inv(vs, VSPACE_UNMAP), huge_va) == 0, "vspace_unmap_already_gone");
     check(invoke2(inv(vs, VSPACE_PROTECT), huge_va, R_READ) == 0, "vspace_protect_unmapped_fails");
+
+    // 8a2) FRAME_MAP of a 2 MiB Frame returns a size-aligned VA in the caller's
+    //      own VSpace (server zero-copy of huge guest memory), and the huge leaf
+    //      can be explicitly split (no implicit split anywhere).
+    let f2m_va = invoke0(inv(f2m, FRAME_MAP));
+    check(f2m_va != u64::MAX && f2m_va != 0 && (f2m_va & (FRAME_SIZE_2M - 1)) == 0, "frame_map_2m_aligned");
+    if f2m_va != u64::MAX && f2m_va != 0 {
+        let hp = f2m_va as *mut u64;
+        core::ptr::write_volatile(hp, 0x5a5a_1234_abcd_0001);
+        let hp2 = (f2m_va + 0x1f_f000) as *mut u64;
+        core::ptr::write_volatile(hp2, 0x5a5a_1234_abcd_0002);
+        check(core::ptr::read_volatile(hp) == 0x5a5a_1234_abcd_0001
+              && core::ptr::read_volatile(hp2) == 0x5a5a_1234_abcd_0002, "frame_map_2m_rw");
+        check(invoke0(inv(f2m, FRAME_UNMAP)) >= 1, "frame_unmap_2m");
+    }
+    check(invoke3(inv(vs, VSPACE_MAP), f2m, huge_va, R_READ | R_WRITE) == 0, "vspace_map_2m_again");
+    let split_ok = invoke2(inv(vs, VSPACE_SPLIT), huge_va, 0) == 1;
+    check(split_ok, "vspace_split_huge_2m");
+    check(invoke2(inv(vs, VSPACE_SPLIT), huge_va, 0) == 0, "vspace_split_non_huge_fails");
+    // After the explicit split, individual 4 KiB mappings work over the range.
+    let f4c = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+    check(invoke3(inv(vs, VSPACE_MAP), f4c, huge_va + 4096, R_READ | R_WRITE) == 0, "split_then_map_4k");
+    check(invoke1(inv(vs, VSPACE_UNMAP_FRAME), f2m) >= 511, "split_unmap_frame_pages");
 
     // 8b) Untyped split (hierarchical) + retype from split child.
     let uts = invoke1(inv_root(UNTYPED_CREATE), 16);
@@ -1140,12 +1172,36 @@ unsafe fn main() -> ! {
         let cf_b = make_code_frame(mc::EXIT9);
         let sf_b = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
         check(vs_b != u64::MAX && cf_b != u64::MAX && sf_b != u64::MAX, "set_space_vspace_setup");
-        check(invoke3(inv(vs_b, VSPACE_MAP), cf_b, arch::CODE_VA, R_READ | R_WRITE) == 0, "set_space_map_code");
+        check(invoke3(inv(vs_b, VSPACE_MAP), cf_b, arch::CODE_VA, R_READ | R_WRITE | R_EXEC) == 0, "set_space_map_code");
         check(invoke3(inv(vs_b, VSPACE_MAP), sf_b, arch::STACK_TOP - FRAME_SIZE_4K, R_READ | R_WRITE) == 0, "set_space_map_stack");
         check(invoke2(inv_root(TCB_SET_SPACE), t_a, vs_b) == 0, "tcb_set_space");
         check(invoke1(inv_root(TCB_TASK_START), t_a) == 1, "set_space_task_start");
         let ec9 = sys1(SYS_WAIT, t_a);
         check(ec9 == 9, "set_space_runs_new_vspace");
+
+        // 17b2) NX: a code page mapped without EXEC must fault on instruction
+        //       fetch (cannot run), while the same code with EXEC runs to exit(7).
+        let (vs_nx, t_nx) = {
+            let vs = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
+            let cf = make_code_frame(mc::EXIT7);
+            let sf = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+            if vs == u64::MAX || cf == u64::MAX || sf == u64::MAX { (vs, u64::MAX) } else if
+                invoke3(inv(vs, VSPACE_MAP), cf, arch::CODE_VA, R_READ | R_WRITE) != 0 ||
+                invoke3(inv(vs, VSPACE_MAP), sf, arch::STACK_TOP - FRAME_SIZE_4K, R_READ | R_WRITE) != 0 {
+                (vs, u64::MAX)
+            } else {
+                (vs, invoke4(inv_root(TCB_CREATE), vs, arch::CODE_VA, arch::STACK_TOP, 0))
+            }
+        };
+        check(vs_nx != u64::MAX && t_nx != u64::MAX && t_nx != 0, "nx_task_create");
+        check(invoke1(inv_root(TCB_TASK_START), t_nx) == 1, "nx_task_start");
+        let nx_code = sys1(SYS_WAIT, t_nx);
+        check(nx_code != 7, "nx_code_page_cannot_execute");
+        // Same code, explicit EXEC: runs normally and exits 7.
+        let (vs_x, t_x) = make_vspace_task(mc::EXIT7);
+        check(vs_x != u64::MAX && t_x != u64::MAX && t_x != 0, "exec_task_create");
+        check(invoke1(inv_root(TCB_TASK_START), t_x) == 1, "exec_task_start");
+        check(sys1(SYS_WAIT, t_x) == 7, "exec_code_page_runs");
 
         // 17c) TCB_MAP_INTO: map a SharedPage into a child's VSpace; child reads
         //      it and exits with the value.

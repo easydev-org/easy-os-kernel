@@ -87,19 +87,19 @@ pub fn build_from_segments(segs: &[crate::sched::Seg], _stack_top: u64) -> Optio
             unsafe { core::ptr::copy_nonoverlapping(s.src as *const u8, dst, s.filesz as usize) };
         }
     }
-    // Map every page of [base, base+span) user-RWX.
+    // Map every page of [base, base+span) user-RWX (caller-supplied segments).
     let mut off = 0u64;
     while off < span {
         let _ = pg::map_user_low(root, base + off, phys + off);
         off += pg::PAGE;
     }
-    // User stack.
+    // User stack (non-executable).
     let stack_bytes = USER_STACK_PAGES * pg::PAGE;
     let stack_phys = crate::pmm::alloc_contiguous(USER_STACK_PAGES as usize)?;
     let stack_lo = USER_STACK_TOP - stack_bytes;
     let mut o = 0u64;
     while o < stack_bytes {
-        let _ = pg::map_user_low(root, stack_lo + o, stack_phys + o);
+        let _ = pg::map_user_ex(root, stack_lo + o, stack_phys + o, true, false);
         o += pg::PAGE;
     }
     // Shared read-only clock page into every task (matches x86's user::build).
@@ -116,18 +116,21 @@ pub fn build(image: &[u8]) -> Option<(u64, u64)> {
     let frames = ((span + pg::PAGE - 1) / pg::PAGE) as usize;
     let phys = crate::pmm::alloc_contiguous(frames)?;
     let _ = crate::elf::load_into(image, phys).ok()?;
-    let mut off = 0u64;
-    while off < span {
-        let _ = pg::map_user_low(root, base + off, phys + off);
-        off += pg::PAGE;
+    // Per-page permissions from PT_LOAD p_flags: W^X (code RX, data RW NX).
+    let mut va = base & !(pg::PAGE - 1);
+    let end_pg = (end + pg::PAGE - 1) & !(pg::PAGE - 1);
+    while va < end_pg {
+        let fl = crate::elf::flags_at(image, va);
+        let _ = pg::map_user_ex(root, va, phys + (va - base), fl & 2 != 0, fl & 1 != 0);
+        va += pg::PAGE;
     }
-    // User stack.
+    // User stack (non-executable).
     let stack_bytes = USER_STACK_PAGES * pg::PAGE;
     let stack_phys = crate::pmm::alloc_contiguous(USER_STACK_PAGES as usize)?;
     let stack_lo = USER_STACK_TOP - stack_bytes;
     let mut o = 0u64;
     while o < stack_bytes {
-        let _ = pg::map_user_low(root, stack_lo + o, stack_phys + o);
+        let _ = pg::map_user_ex(root, stack_lo + o, stack_phys + o, true, false);
         o += pg::PAGE;
     }
     // Shared read-only clock page (see build_from_segments).

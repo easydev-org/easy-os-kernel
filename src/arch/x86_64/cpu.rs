@@ -58,6 +58,15 @@ pub fn enable_fpu() {
             cr4 |= 1 << 18; // OSXSAVE
         }
         asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
+        // EFER.NXE (bit 11): required before any PTE has bit 63 set. Every data
+        // page mapped by the kernel carries PTE_NX unless EXEC was requested.
+        {
+            let mut lo: u32; let mut hi: u32;
+            asm!("rdmsr", in("ecx") 0xC0000080u32, out("eax") lo, out("edx") hi, options(nostack));
+            let mut efer = ((hi as u64) << 32) | lo as u64;
+            efer |= 1 << 11;
+            asm!("wrmsr", in("ecx") 0xC0000080u32, in("eax") efer as u32, in("edx") (efer >> 32) as u32, options(nostack));
+        }
         if xsave_ok {
             // xsetbv: XCR0 = x87 (bit0) | SSE (bit1) | AVX (bit2).
             let lo: u32 = 0x7;

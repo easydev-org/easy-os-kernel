@@ -22,10 +22,10 @@ pub use interface::Arch;
 pub use interface::map;
 pub use interface::{
     disable_interrupts, enable_interrupts, free_user_space, interrupts_enabled, map_page,
-    idle_halt, new_kernel_space, page_size, read_space, region_va_base, shared_va_base, shared_va_stride,
+    idle_halt, new_kernel_space, page_size, read_space, region_va_base, shared_va_base, shared_va_stride, frame_va_base_2m, frame_va_base_1g,
     slot_window, this_cpu, tlb_flush_all, unmap_frame, probe_paddr,
     counter, counter_hz,
-    unmap_va, protect_va, map_page_size, probe_mapped_size, send_tlb_shootdown,
+    unmap_va, protect_va, map_page_size, probe_mapped_size, send_tlb_shootdown, probe_user_paddr, unmap_frame_sized, split_huge,
 };
 pub use interface::{UNIX_RET_IDX, UNIX_PC_IDX, UNIX_SYSCALL_LEN, TRAP_WORDS};
 

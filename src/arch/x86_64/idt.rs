@@ -88,26 +88,6 @@ pub struct TrapFrame {
 
 pub static PAGE_FAULTS: AtomicU64 = AtomicU64::new(0);
 pub static GPAULTS: AtomicU64 = AtomicU64::new(0);
-/// Userspace init test: set when a ring-3 init supervised its manifest services.
-pub static INIT_RS_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// M1 VFS load-by-path: set when init loaded a service FROM disk by path.
-pub static M1VFS_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// M2 VFS: set when the fd-style open(create)+write+readback test passed (tag 0xDE20).
-pub static M2VFS_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// M3: set when servman spawned a path program with argv and the process table listed it.
-pub static M3_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static M3_ARGV_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// One-shot reply-capability test: set when the server replied only via the
-/// kernel-installed binding (first ok, second denied).
-pub static REPLY_CAP_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// Untyped/retype test: set when carved frames are real, distinct, usable memory.
-pub static UNTYPED_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// TCB/SC-as-first-class-objects test: set when retyped TCB+SC were configured and
-/// bound to a live task.
-pub static TCB_SC_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// VSpace-as-first-class-object test.
-pub static VSPACE_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static LAST_FAULT_ADDR: AtomicU64 = AtomicU64::new(0);
 
 // Syscall numbers.
 #[repr(C, align(16))]
@@ -463,7 +443,6 @@ fn page_fault(f: &mut TrapFrame) {
     PAGE_FAULTS.fetch_add(1, Ordering::SeqCst);
     let cr2: u64;
     unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nostack, preserves_flags)) };
-    LAST_FAULT_ADDR.store(cr2, Ordering::SeqCst);
     let from_user = f.cs & 3 == 3;
     serial::write_str("[mk]   #PF addr=");
     serial::write_hex(cr2);

@@ -133,6 +133,10 @@ trap_vector:
     ld t0, 248(sp)
     csrw mepc, t0
     ld t0, 256(sp)
+    // Always enable U-mode FP (mstatus.FS = Dirty): the kernel switches the
+    // full FP context per task, so FS is never lazily disabled.
+    li t1, 0x6000
+    or t0, t0, t1
     csrw mstatus, t0
     ld x1,   0(sp)
     ld x3,  16(sp)

@@ -9,7 +9,10 @@ pub fn interrupts_enabled() -> bool {
     (s & (1 << 3)) != 0
 }
 pub fn enable_fpu() {
-    unsafe { core::arch::asm!("csrs mstatus, {}", in(reg) (1u64 << 13), options(nomem, nostack)) }
+    // mstatus.FS (bits 13:14) = 11 (Dirty): FP/SIMD enabled for M and U mode.
+    // The kernel saves/restores the full FP context on every task switch, so
+    // FS never needs to be turned off or tracked lazily.
+    unsafe { core::arch::asm!("csrs mstatus, {}", in(reg) (3u64 << 13), options(nomem, nostack)) }
 }
 pub fn lapic_id() -> u8 { 0 }
 pub static PCID_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

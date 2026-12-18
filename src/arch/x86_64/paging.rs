@@ -121,6 +121,10 @@ fn get_or_alloc(table: u64, index: usize, flags: u64) -> u64 {
     }
 }
 
+/// Leaf permission bits are everything in a PTE except the frame address;
+/// protect_va/split carry the full permission set (incl. NX) across.
+const PTE_PERM_MASK: u64 = 0xfff | PTE_NX;
+
 /// True if `table[index]` is a present huge leaf (callers must not silently
 /// replace it with a page table; splitting huge pages is not implicit).
 #[inline]
@@ -143,15 +147,15 @@ pub fn probe_mapping(pml4: u64, vaddr: u64) -> Option<u64> {
         let pdpt = (e4 & !0xfff) as *const u64;
         let e3 = *pdpt.add(i3);
         if e3 & PTE_PRESENT == 0 { return None; }
-        if e3 & PTE_HUGE != 0 { return Some((e3 & !0x3fff_ffff) | (vaddr & 0x3ff_ffff)); }
+        if e3 & PTE_HUGE != 0 { return Some((e3 & 0x0000_FFFF_C000_0000) | (vaddr & 0x3ff_ffff)); }
         let pd = (e3 & !0xfff) as *const u64;
         let e2 = *pd.add(i2);
         if e2 & PTE_PRESENT == 0 { return None; }
-        if e2 & PTE_HUGE != 0 { return Some((e2 & !0x1f_ffff) | (vaddr & 0x1f_ffff)); }
+        if e2 & PTE_HUGE != 0 { return Some((e2 & 0x0000_FFFF_FFE0_0000) | (vaddr & 0x1f_ffff)); }
         let pt = (e2 & !0xfff) as *const u64;
         let e1 = *pt.add(i1);
         if e1 & PTE_PRESENT == 0 { return None; }
-        Some(e1 & !0xfff)
+        Some(e1 & 0x0000_FFFF_FFFF_F000)
     }
 }
 
@@ -223,9 +227,9 @@ pub fn protect_va(pml4: u64, vaddr: u64, flags: u64) -> bool {
         let e3 = *pdpt.add(i3);
         if e3 & PTE_PRESENT == 0 { return false; }
         if e3 & PTE_HUGE != 0 {
-            let frame = e3 & !0x3fff_ffff;
+            let frame = e3 & 0x0000_FFFF_C000_0000;
             let g = e3 & PTE_GLOBAL;
-            *pdpt.add(i3) = frame | g | PTE_HUGE | (flags & 0xfff) | PTE_PRESENT;
+            *pdpt.add(i3) = frame | g | PTE_HUGE | (flags & PTE_PERM_MASK) | PTE_PRESENT;
             if read_cr3() == pml4 {
                 core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack));
             }
@@ -235,9 +239,9 @@ pub fn protect_va(pml4: u64, vaddr: u64, flags: u64) -> bool {
         let e2 = *pd.add(i2);
         if e2 & PTE_PRESENT == 0 { return false; }
         if e2 & PTE_HUGE != 0 {
-            let frame = e2 & !0x1f_ffff;
+            let frame = e2 & 0x0000_FFFF_FFE0_0000;
             let g = e2 & PTE_GLOBAL;
-            *pd.add(i2) = frame | g | PTE_HUGE | (flags & 0xfff) | PTE_PRESENT;
+            *pd.add(i2) = frame | g | PTE_HUGE | (flags & PTE_PERM_MASK) | PTE_PRESENT;
             if read_cr3() == pml4 {
                 core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack));
             }
@@ -247,9 +251,9 @@ pub fn protect_va(pml4: u64, vaddr: u64, flags: u64) -> bool {
         let e1 = *pt.add(i1);
         if e1 & PTE_PRESENT == 0 { return false; }
         // Keep the frame address + global bit; replace the permission bits.
-        let frame = e1 & !0xfff;
+        let frame = e1 & 0x0000_FFFF_FFFF_F000;
         let g = e1 & PTE_GLOBAL;
-        *pt.add(i1) = frame | g | (flags & 0xfff) | PTE_PRESENT;
+        *pt.add(i1) = frame | g | (flags & PTE_PERM_MASK) | PTE_PRESENT;
         if read_cr3() == pml4 {
             core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack));
         }
@@ -361,7 +365,10 @@ pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -
             let pdpt = get_or_alloc(pml4, i4, flags);
             let e3 = (pdpt as *mut u64).add(i3);
             if *e3 & PTE_PRESENT != 0 { return false; }
-            *e3 = (paddr & !0x3fff_ffff) | (flags & 0xfff) | PTE_PRESENT | PTE_HUGE;
+            *e3 = (paddr & !0x3fff_ffff) | (flags & PTE_PERM_MASK) | PTE_PRESENT | PTE_HUGE;
+            if read_cr3() == pml4 {
+                core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack));
+            }
             return true;
         }
         // 2 MiB leaf in the PD. If the PDPT entry is a 1 GiB huge leaf, we'd
@@ -384,9 +391,133 @@ pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -
         let pd = (*e3 & !0xfff) as *mut u64;
         let e2 = pd.add(i2);
         if *e2 & PTE_PRESENT != 0 { return false; }
-        *e2 = (paddr & !0x1f_ffff) | (flags & 0xfff) | PTE_PRESENT | PTE_HUGE;
+        *e2 = (paddr & !0x1f_ffff) | (flags & PTE_PERM_MASK) | PTE_PRESENT | PTE_HUGE;
+        if read_cr3() == pml4 {
+            core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack));
+        }
         true
     }
+}
+
+/// Unmap every leaf mapping covering physical range `[frame, frame+size)` from
+/// `pml4`; returns the number of leaf mappings cleared. For a huge Frame the
+/// physical range is checked against both huge leaves and 4 KiB leaves so a
+/// mapping of any size that points into the Frame is cleared.
+pub fn unmap_frame_sized(pml4: u64, frame: u64, size: u64) -> usize {
+    let sz = if size < PAGE { PAGE } else { size };
+    let lo = frame & !0xfff;
+    let hi = lo + sz;
+    let mut cleared = 0usize;
+    let check_huge = |base: u64, leaf_sz: u64| -> bool {
+        let lhi = base + leaf_sz;
+        lo < lhi && hi > base
+    };
+    unsafe {
+        let pml4p = pml4 as *mut u64;
+        for i4 in 0..512usize {
+            let e4 = *pml4p.add(i4);
+            if e4 & PTE_PRESENT == 0 || i4 == 0 { continue; }
+            let pdpt = (e4 & !0xfff) as *mut u64;
+            for i3 in 0..512usize {
+                let e3 = *pdpt.add(i3);
+                if e3 & PTE_PRESENT == 0 { continue; }
+                if e3 & PTE_HUGE != 0 {
+                    let base = e3 & 0x0000_FFFF_C000_0000;
+                    if check_huge(base, 0x4000_0000) {
+                        *pdpt.add(i3) = 0; cleared += 1;
+                        if read_cr3() == pml4 {
+                            let vaddr = (i4 as u64) << 39 | (i3 as u64) << 30;
+                            core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack));
+                        }
+                    }
+                    continue;
+                }
+                let pd = (e3 & !0xfff) as *mut u64;
+                for i2 in 0..512usize {
+                    let e2 = *pd.add(i2);
+                    if e2 & PTE_PRESENT == 0 { continue; }
+                    if e2 & PTE_HUGE != 0 {
+                        let base = e2 & 0x0000_FFFF_FFE0_0000;
+                        if check_huge(base, 0x20_0000) {
+                            *pd.add(i2) = 0; cleared += 1;
+                            if read_cr3() == pml4 {
+                                let vaddr = (i4 as u64) << 39 | (i3 as u64) << 30 | (i2 as u64) << 21;
+                                core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack));
+                            }
+                        }
+                        continue;
+                    }
+                    let pt = (e2 & !0xfff) as *mut u64;
+                    for i1 in 0..512usize {
+                        let e1 = *pt.add(i1);
+                        if e1 & PTE_PRESENT == 0 { continue; }
+                        let base = e1 & 0x0000_FFFF_FFFF_F000;
+                        if base >= lo && base < hi {
+                            *pt.add(i1) = 0; cleared += 1;
+                            if read_cr3() == pml4 {
+                                let vaddr = (i4 as u64) << 39 | (i3 as u64) << 30
+                                    | (i2 as u64) << 21 | (i1 as u64) << 12;
+                                core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cleared
+}
+
+/// Explicitly split the huge leaf covering `vaddr` one level: a 2 MiB leaf is
+/// replaced by a page table of 512 x 4 KiB PTEs, a 1 GiB leaf by a PD of 512
+/// x 2 MiB leaves (same flags, physical backing unchanged). Returns false when
+/// `vaddr` is not mapped by a huge leaf or table allocation fails — never an
+/// implicit split.
+pub fn split_huge(pml4: u64, vaddr: u64) -> bool {
+    let i4 = PageTable::idx(vaddr, 3);
+    let i3 = PageTable::idx(vaddr, 2);
+    let i2 = PageTable::idx(vaddr, 1);
+    unsafe {
+        let e4 = *((pml4 as *const u64).add(i4));
+        if e4 & PTE_PRESENT == 0 { return false; }
+        let pdpt = (e4 & !0xfff) as *mut u64;
+        let e3 = *pdpt.add(i3);
+        if e3 & PTE_PRESENT == 0 { return false; }
+        if e3 & PTE_HUGE != 0 {
+            // 1 GiB -> 512 x 2 MiB leaf PDEs carrying the same permissions.
+            let base = e3 & 0x0000_FFFF_C000_0000;
+            let flags = e3 & PTE_PERM_MASK;
+            let pd = alloc_table() as *mut u64;
+            for i in 0..512usize {
+                *pd.add(i) = (base + (i as u64) * 0x20_0000) | flags | PTE_PRESENT | PTE_HUGE;
+            }
+            *pdpt.add(i3) = (pd as u64) | PTE_PRESENT | PTE_WRITE;
+            if read_cr3() == pml4 { flush_current_tlb(); }
+            return true;
+        }
+        let pd = (e3 & !0xfff) as *mut u64;
+        let e2 = *pd.add(i2);
+        if e2 & PTE_PRESENT == 0 || e2 & PTE_HUGE == 0 { return false; }
+        // 2 MiB -> 512 x 4 KiB leaf PTEs carrying the same permissions.
+        let base = e2 & 0x0000_FFFF_FFE0_0000;
+        let flags = e2 & PTE_PERM_MASK;
+        let pt = alloc_table() as *mut u64;
+        for i in 0..512usize {
+            *pt.add(i) = (base + (i as u64) * PAGE) | flags | PTE_PRESENT;
+        }
+        *pd.add(i2) = (pt as u64) | PTE_PRESENT | PTE_WRITE | (flags & PTE_USER);
+        if read_cr3() == pml4 { flush_current_tlb(); }
+        true
+    }
+}
+
+/// Physical address of a USER-accessible mapping for `vaddr` (with its in-page
+/// offset), or None if unmapped, supervisor-only, or (when `write`) read-only.
+pub fn probe_user_paddr(pml4: u64, vaddr: u64, write: bool) -> Option<u64> {
+    let flags = probe_pte(pml4, vaddr)?;
+    if flags & PTE_USER == 0 { return None; }
+    if write && flags & PTE_WRITE == 0 { return None; }
+    probe_paddr(pml4, vaddr)
 }
 
 /// Size in bytes of the leaf mapping covering `vaddr` (4096 / 2 MiB / 1 GiB),
@@ -431,6 +562,9 @@ pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
     unsafe {
         let e = (pt as *mut u64).add(i1);
         *e = (paddr & !0xfff) | flags | PTE_PRESENT;
+        if read_cr3() == pml4 {
+            core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack));
+        }
     }
 }
 
@@ -508,7 +642,7 @@ pub fn unmap_frame(pml4: u64, frame: u64) -> usize {
                 }
                 if e3 & PTE_HUGE != 0 {
                     // 1 GiB huge leaf: matches if it maps `want` anywhere.
-                    let base = e3 & !0x3fff_ffff;
+                    let base = e3 & 0x0000_FFFF_C000_0000;
                     if want >= base && want < base + 0x4000_0000 {
                         *pdpt.add(i3) = 0;
                         cleared += 1;
@@ -527,7 +661,7 @@ pub fn unmap_frame(pml4: u64, frame: u64) -> usize {
                     }
                     if e2 & PTE_HUGE != 0 {
                         // 2 MiB huge leaf.
-                        let base = e2 & !0x1f_ffff;
+                        let base = e2 & 0x0000_FFFF_FFE0_0000;
                         if want >= base && want < base + 0x20_0000 {
                             *pd.add(i2) = 0;
                             cleared += 1;
@@ -544,7 +678,7 @@ pub fn unmap_frame(pml4: u64, frame: u64) -> usize {
                         if e1 & PTE_PRESENT == 0 {
                             continue;
                         }
-                        if (e1 & !0xfff) == want {
+                        if (e1 & 0x0000_FFFF_FFFF_F000) == want {
                             *pt.add(i1) = 0;
                             cleared += 1;
                             // Invalidate the TLB for this VA if this is the
@@ -661,7 +795,7 @@ pub fn free_user_space(pml4: u64) {
                         if e1 & PTE_PRESENT == 0 {
                             continue;
                         }
-                        let frame = e1 & !0xfff;
+                        let frame = e1 & 0x0000_FFFF_FFFF_F000;
                         // Only free frames this task *owns* (its image + stack).
                         // The shared clock frame and any shared-page object frames
                         // are owned elsewhere; freeing them here would be a

@@ -111,10 +111,7 @@ pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -
     let i2 = ((vaddr >> 30) & 0x1ff) as usize;
     let i1 = ((vaddr >> 21) & 0x1ff) as usize;
     unsafe {
-        let mut d = (pte_ppn(paddr) << 10) | V | R | W | X | A | D;
-        if flags & PTE_USER != 0 { d |= U; }
-        if flags & PTE_WRITE == 0 { d &= !W; }
-        if flags & PTE_NX != 0 { d &= !(R | W | X); d |= R; } // Sv39: leaf needs R or X
+        let d = (pte_ppn(paddr) << 10) | leaf_flags(flags);
         if size == 0x4000_0000 {
             let e2 = read_entry(pml4, i2);
             if e2 & V != 0 { return false; }
@@ -162,15 +159,132 @@ pub fn probe_mapped_size(pml4: u64, vaddr: u64) -> u64 {
     }
 }
 
+/// Build a leaf PTE: R always set for data pages, W only when requested, X only
+/// when PTE_NX is NOT requested (no implicit executability).
+#[inline]
+fn leaf_flags(flags: u64) -> u64 {
+    let mut d = V | R | A | D;
+    if flags & PTE_USER != 0 { d |= U; }
+    if flags & PTE_WRITE != 0 { d |= W; }
+    if flags & PTE_NX == 0 { d |= X; }
+    d
+}
+
 pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
     unsafe {
         if let Some((l0, i0)) = walk_to_l0(pml4, vaddr) {
-            let mut d = (pte_ppn(paddr) << 10) | V | R | W | X | A | D;
-            if flags & PTE_USER != 0 { d |= U; }
-            if flags & PTE_WRITE == 0 { d &= !W; }
+            let d = (pte_ppn(paddr) << 10) | leaf_flags(flags);
             write_entry(l0, i0, d);
         }
         core::arch::asm!("sfence.vma", options(nomem, nostack));
+    }
+}
+
+/// Unmap every leaf whose physical backing overlaps `[frame, frame+size)`.
+/// Returns the number of leaf mappings cleared.
+pub fn unmap_frame_sized(pml4: u64, frame: u64, size: u64) -> usize {
+    let sz = if size < PAGE { PAGE } else { size };
+    let lo = frame & !0xfff;
+    let hi = lo + sz;
+    let mut cleared = 0usize;
+    unsafe {
+        for i2 in 0..ENTRIES {
+            if i2 < 4 { continue; }
+            let e2 = read_entry(pml4, i2);
+            if e2 & V == 0 { continue; }
+            if e2 & (R | W | X) != 0 {
+                let base = (((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12) & !0x3fff_ffff;
+                if lo < base + 0x4000_0000 && hi > base { write_entry(pml4, i2, 0); cleared += 1; }
+                continue;
+            }
+            let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+            for i1 in 0..ENTRIES {
+                let e1 = read_entry(l1, i1);
+                if e1 & V == 0 { continue; }
+                if e1 & (R | W | X) != 0 {
+                    let base = (((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12) & !0x1f_ffff;
+                    if lo < base + 0x20_0000 && hi > base { write_entry(l1, i1, 0); cleared += 1; }
+                    continue;
+                }
+                let l0 = ((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+                for i0 in 0..ENTRIES {
+                    let e0 = read_entry(l0, i0);
+                    if e0 & V == 0 { continue; }
+                    let base = (((e0 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12);
+                    if base >= lo && base < hi { write_entry(l0, i0, 0); cleared += 1; }
+                }
+            }
+        }
+        if cleared > 0 { core::arch::asm!("sfence.vma", options(nomem, nostack)); }
+    }
+    cleared
+}
+
+/// Explicitly split the huge leaf covering `vaddr` one level (2 MiB -> 512 x
+/// 4 KiB pages, 1 GiB -> 512 x 2 MiB leaves), preserving backing and
+/// permissions. Returns false when no huge leaf covers `vaddr`.
+pub fn split_huge(root: u64, vaddr: u64) -> bool {
+    let i2 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 21) & 0x1ff) as usize;
+    unsafe {
+        let e2 = read_entry(root, i2);
+        if e2 & V == 0 { return false; }
+        const PERM: u64 = R | W | X | U | G | A | D;
+        if e2 & (R | W | X) != 0 {
+            // 1 GiB gigapage -> L1 table of 512 x 2 MiB leaves.
+            let base = (((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12) & !0x3fff_ffff;
+            let perm = e2 & PERM;
+            let l1 = match alloc_frame() { Some(t) => t, None => return false };
+            zero_table(l1);
+            for i in 0..ENTRIES {
+                let pa = base + (i as u64) * 0x20_0000;
+                write_entry(l1, i, (pte_ppn(pa) << 10) | V | perm);
+            }
+            write_entry(root, i2, (pte_ppn(l1) << 10) | V);
+            core::arch::asm!("sfence.vma", options(nomem, nostack));
+            return true;
+        }
+        let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+        let e1 = read_entry(l1, i1);
+        if e1 & V == 0 || e1 & (R | W | X) == 0 { return false; }
+        // 2 MiB megapage -> L0 table of 512 x 4 KiB leaves.
+        let base = (((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12) & !0x1f_ffff;
+        let perm = e1 & PERM;
+        let l0 = match alloc_frame() { Some(t) => t, None => return false };
+        zero_table(l0);
+        for i in 0..ENTRIES {
+            let pa = base + (i as u64) * PAGE;
+            write_entry(l0, i, (pte_ppn(pa) << 10) | V | perm);
+        }
+        write_entry(l1, i1, (pte_ppn(l0) << 10) | V);
+        core::arch::asm!("sfence.vma", options(nomem, nostack));
+        true
+    }
+}
+
+/// Physical address of a USER-accessible mapping for `vaddr` (with offset), or
+/// None if unmapped, supervisor-only, or (when `write`) read-only.
+pub fn probe_user_paddr(root: u64, vaddr: u64, write: bool) -> Option<u64> {
+    let i2 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 21) & 0x1ff) as usize;
+    let i0 = ((vaddr >> 12) & 0x1ff) as usize;
+    unsafe {
+        let e2 = read_entry(root, i2);
+        if e2 & V == 0 { return None; }
+        let d = if e2 & (R | W | X) != 0 { e2 } else {
+            let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+            let e1 = read_entry(l1, i1);
+            if e1 & V == 0 { return None; }
+            if e1 & (R | W | X) != 0 { e1 } else {
+                let l0 = ((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+                let e0 = read_entry(l0, i0);
+                if e0 & V == 0 { return None; }
+                e0
+            }
+        };
+        if d & U == 0 { return None; }
+        if write && d & W == 0 { return None; }
+        translate(root, vaddr)
     }
 }
 
@@ -315,10 +429,8 @@ pub fn protect_va(root: u64, vaddr: u64, flags: u64) -> bool {
         let e2 = read_entry(root, i2);
         if e2 & V == 0 { return false; }
         if e2 & (R | W | X) != 0 {
-            let mut d = e2 & !(W | U | X);
-            if flags & PTE_USER != 0 { d |= U; }
-            if flags & PTE_WRITE != 0 { d |= W; }
-            if flags & PTE_NX == 0 { d |= X; }
+            let mut d = e2 & !(W | U | X | R);
+            d |= leaf_flags(flags);
             write_entry(root, i2, d);
             core::arch::asm!("sfence.vma", options(nomem, nostack));
             return true;
@@ -327,10 +439,8 @@ pub fn protect_va(root: u64, vaddr: u64, flags: u64) -> bool {
         let e1 = read_entry(l1, i1);
         if e1 & V == 0 { return false; }
         if e1 & (R | W | X) != 0 {
-            let mut d = e1 & !(W | U | X);
-            if flags & PTE_USER != 0 { d |= U; }
-            if flags & PTE_WRITE != 0 { d |= W; }
-            if flags & PTE_NX == 0 { d |= X; }
+            let mut d = e1 & !(W | U | X | R);
+            d |= leaf_flags(flags);
             write_entry(l1, i1, d);
             core::arch::asm!("sfence.vma", options(nomem, nostack));
             return true;
@@ -339,10 +449,8 @@ pub fn protect_va(root: u64, vaddr: u64, flags: u64) -> bool {
         let e = read_entry(l0, i0);
         if e & V == 0 { return false; }
         // Sv39 PTE: bit1=R bit2=W bit3=X bit4=U. A leaf needs R|W or X.
-        let mut d = e & !(W | U | X);
-        if flags & PTE_USER != 0 { d |= U; }
-        if flags & PTE_WRITE != 0 { d |= W; }
-        if flags & PTE_NX == 0 { d |= X; }
+        let mut d = e & !(W | U | X | R);
+        d |= leaf_flags(flags);
         write_entry(l0, i0, d);
         core::arch::asm!("sfence.vma", options(nomem, nostack));
         true
@@ -354,6 +462,21 @@ pub fn map_user_low(root: u64, vaddr: u64, paddr: u64) -> Option<()> {
     unsafe {
         if let Some((l0, i0)) = walk_to_l0(root, vaddr) {
             let d = (pte_ppn(paddr) << 10) | V | R | W | X | A | D | U;
+            write_entry(l0, i0, d);
+            core::arch::asm!("sfence.vma", options(nomem, nostack));
+        }
+    }
+    Some(())
+}
+
+/// Map a user (U-mode) page with explicit write/execute permissions (W^X).
+/// `exec=false` leaves X clear so EL0 can read/write but not execute it.
+pub fn map_user_ex(root: u64, vaddr: u64, paddr: u64, write: bool, exec: bool) -> Option<()> {
+    unsafe {
+        if let Some((l0, i0)) = walk_to_l0(root, vaddr) {
+            let mut d = (pte_ppn(paddr) << 10) | V | R | U | A | D;
+            if write { d |= W; }
+            if exec { d |= X; }
             write_entry(l0, i0, d);
             core::arch::asm!("sfence.vma", options(nomem, nostack));
         }

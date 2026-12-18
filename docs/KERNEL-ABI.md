@@ -52,7 +52,6 @@ semantics are unchanged.
 | 17 | `SYS_NOTIFY_TRY` | a0=notif cap | pending bits (0 = none) |
 | 18 | `SYS_SELF` | — | caller tid |
 | 19 | `SYS_INVOKE` | a0=slot\|method<<32, a1..a4 | method result |
-| 20 | `SYS_PING` | — | 0x1234 |
 | 21 | `SYS_CONSOLE_PUT` | a0=byte | 0 |
 | 22 | `SYS_SPAWN` | a0=ELF ptr, a1=len | child tid / `u64::MAX` |
 | 23 | `SYS_WAIT` | a0=child tid | exit code |
@@ -132,6 +131,7 @@ TCB selector for task-control, object-creation and cap-table methods.
 | VSpace | 11 | `VSPACE_UNMAP` | vaddr |
 | VSpace | 12 | `VSPACE_PROTECT` | vaddr, rights |
 | VSpace | 13 | `VSPACE_UNMAP_FRAME` | frame cap slot |
+| VSpace | 14 | `VSPACE_SPLIT` | vaddr (split 2 MiB/1 GiB leaf one level) |
 | Frame | 10 | `FRAME_MAP` | — |
 | Frame | 11 | `FRAME_UNMAP` | — |
 | Untyped | 10 | `UNTYPED_RETYPE` | byte offset, type (0 frame,1 tcb,2 sc,3 vspace) |
@@ -228,8 +228,16 @@ installs one leaf PTE for it.
   occupied slot). A 2 MiB frame installs an L2/PDE leaf (`PTE_HUGE` on x86,
   L2 block on aarch64, L1 megapage on riscv Sv39); a 1 GiB frame installs a
   PDPT/L1/L2 gigapage leaf. `FRAME_MAP` (map into the caller's own space at a
-  kernel-chosen VA) remains 4 KiB only; huge frames are mapped explicitly with
-  `VSPACE_MAP`.
+  kernel-chosen VA) supports all three frame sizes: the returned VA is aligned
+  to the frame size (4 KiB frames live in the shared-page window, 2 MiB/1 GiB
+  frames in dedicated size-aligned windows) and installs one leaf PTE, so a
+  server can map a 2 MiB guest frame and read/write it in place. `FRAME_UNMAP`
+  clears every leaf covering the frame's physical range.
+- `VSPACE_SPLIT` (method 14, `a1 = vaddr`) explicitly splits the huge leaf
+  covering `vaddr` one level (2 MiB -> 512 x 4 KiB pages, 1 GiB -> 512 x 2 MiB
+  blocks), preserving physical backing, permissions and NX/UXN bits; the
+  backing Frame's mapping refcount is adjusted so per-page unmaps release it
+  only when the last leaf is gone. No operation ever splits implicitly.
 - `VSPACE_UNMAP` / `VSPACE_UNMAP_FRAME` / `VSPACE_PROTECT` operate on the leaf
   covering the address, including huge leaves (a single huge leaf is removed /
   its permission bits updated; TLB is invalidated via the same mutation path
@@ -241,6 +249,27 @@ installs one leaf PTE for it.
   supervisor memory access and `TCB` frame walks see the right physical bytes.
 - Frame destroy frees all `size/4KiB` pages (or clears their untyped bits when
   carved from untyped). Deferred-free while mapped remains supported.
+
+## Permissions and NX / W^X
+
+`VSPACE_MAP` / `VSPACE_PROTECT` rights are an arch-neutral `map::` bitmask:
+`READ` (1), `WRITE` (2), `USER` (4, implied for VSpace mappings) and **`EXEC`
+(8)**. Every mapping is **non-executable by default** (x86 PTE.NX, aarch64
+UXN+PXN, riscv X clear); executable mappings require `EXEC`. The kernel maps
+stacks, shared pages, MMIO, the clock page and user data segments NX; ELF
+loader images follow `p_flags` (PF_X -> EXEC, PF_W -> WRITE; pages touched by
+several segments take the OR). x86 enables `EFER.NXE` at boot. `VSPACE_PROTECT`
+with rights without EXEC clears executability on the leaf.
+
+## User-pointer validation
+
+The kernel never dereferences a user virtual address directly. Every syscall
+argument that is a user pointer (`SENDV`, `RECVV`, `RECVV_NB`, `CALLV`,
+`SEND_CAPS`, `SPAWN`/`SPAWN_SUSPEND`, `TASK_CREATE`, `FAULT_INFO`,
+`READ_REGS`/`WRITE_REGS`, `LOG` line) is accessed by walking the task's page
+tables; the leaf must be USER-accessible (and WRITE when writing). An unmapped,
+supervisor-only or read-only pointer returns a syscall error (`u64::MAX` / 0)
+instead of faulting in kernel mode.
 
 ## Ownership and lifetime
 

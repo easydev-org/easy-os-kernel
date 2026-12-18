@@ -935,12 +935,34 @@ pub fn vspace_map(vspace_id: u64, frame_id: u64, vaddr: u64) -> bool {
         crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER)
 }
 
+/// Map a Frame object (any size) into a raw VSpace root at `vaddr` with RW+USER
+/// and bump its mapping refcount. Used by FRAME_MAP (caller's own space).
+pub fn vspace_map_frame_into_root(root: u64, frame_id: u64, vaddr: u64, size: u64) -> bool {
+    let phys = match frame_info(frame_id) { Some(p) => p, None => return false };
+    let perms = crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER;
+    // Overwrite an existing same-size leaf, refuse cross-size overlap (no
+    // implicit split), exactly like vspace_map_rights.
+    let existing = crate::arch::probe_mapped_size(root, vaddr);
+    if existing != 0 {
+        if existing != size { return false; }
+        if let Some(old) = crate::arch::probe_paddr(root, vaddr) {
+            if let Some(old_id) = frame_id_by_phys(old) { bump_frame_refs(old_id, -1); }
+        }
+        if !crate::arch::unmap_va(root, vaddr) { return false; }
+    }
+    if !crate::arch::map_page_size(root, vaddr, phys, perms, size) { return false; }
+    bump_frame_refs(frame_id, 1);
+    note_vspace_mutation(root);
+    true
+}
+
 /// Unmap `frame_id`'s physical page from a VSpace. Returns the number of mappings
 /// cleared.
 pub fn vspace_unmap(vspace_id: u64, frame_id: u64) -> u64 {
     let root = match vspace_root(vspace_id) { Some(r) => r, None => return 0 };
     let phys = match frame_info(frame_id) { Some(p) => p, None => return 0 };
-    let n = crate::arch::unmap_frame(root, phys) as u64;
+    let sz = frame_size(frame_id);
+    let n = crate::arch::unmap_frame_sized(root, phys, sz) as u64;
     // unmap_frame returns the number of leaf mappings cleared (1 per huge leaf,
     // one per 4 KiB mapping); each counted mapping holds one frame ref.
     if n > 0 { bump_frame_refs(frame_id, -(n as i32)); note_vspace_mutation(root); }
@@ -957,9 +979,13 @@ pub fn vspace_unmap_va(vspace_id: u64, vaddr: u64) -> bool {
     if ok {
         note_vspace_mutation(root);
         if let Some(p) = phys {
-            if let Some(fid) = frame_id_by_phys(p) { bump_frame_refs(fid, -1); }
+            if let Some(fid) = frame_id_by_phys(p) {
+                // Unmapping a huge leaf drops that one leaf mapping; a 4 KiB leaf
+                // inside a split huge Frame drops one of its 512 page refs.
+                let _ = size;
+                bump_frame_refs(fid, -1);
+            }
         }
-        let _ = size;
     }
     ok
 }
@@ -987,6 +1013,21 @@ pub fn vspace_protect(vspace_id: u64, vaddr: u64, perms: u64) -> bool {
     let ok = crate::arch::protect_va(root, vaddr, perms);
     if ok { note_vspace_mutation(root); }
     ok
+}
+
+/// Explicitly split the huge leaf covering `vaddr` one level (2 MiB -> 512 x
+/// 4 KiB pages, 1 GiB -> 512 x 2 MiB blocks), preserving backing and
+/// permissions. A split raises the backing Frame's mapping refcount from 1 to
+/// 512 so later per-page unmaps release it only after the last leaf goes.
+pub fn vspace_split(vspace_id: u64, vaddr: u64) -> bool {
+    let root = match vspace_root(vspace_id) { Some(r) => r, None => return false };
+    let size = crate::arch::probe_mapped_size(root, vaddr);
+    if size <= crate::arch::page_size() { return false; }
+    let fid = crate::arch::probe_paddr(root, vaddr).and_then(frame_id_by_phys);
+    if !crate::arch::split_huge(root, vaddr) { return false; }
+    if let Some(f) = fid { bump_frame_refs(f, 511); }
+    note_vspace_mutation(root);
+    true
 }
 
 /// Frames whose owning Frame object was destroyed while still mapped: freed

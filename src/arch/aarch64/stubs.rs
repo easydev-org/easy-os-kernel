@@ -17,7 +17,6 @@ pub mod gdt {
 }
 
 pub mod idt {
-    use core::sync::atomic::AtomicBool;
     pub struct CallDesc {
         pub send_ep: u64, pub reply_ep: u64,
         pub in_words: u64, pub in_nwords: u64,
@@ -25,15 +24,6 @@ pub mod idt {
         pub out_words: u64, pub out_nwords: u64,
         pub out_caps: u64, pub out_ncaps: u64,
     }
-    pub static INIT_RS_OK: AtomicBool = AtomicBool::new(false);
-    pub static M1VFS_OK: AtomicBool = AtomicBool::new(false);
-    pub static M2VFS_OK: AtomicBool = AtomicBool::new(false);
-    pub static M3_OK: AtomicBool = AtomicBool::new(false);
-    pub static M3_ARGV_OK: AtomicBool = AtomicBool::new(false);
-    pub static REPLY_CAP_OK: AtomicBool = AtomicBool::new(false);
-    pub static UNTYPED_OK: AtomicBool = AtomicBool::new(false);
-    pub static TCB_SC_OK: AtomicBool = AtomicBool::new(false);
-    pub static VSPACE_OK: AtomicBool = AtomicBool::new(false);
     pub fn init() {}
     pub fn reload() {}
 }

@@ -32,22 +32,6 @@ mod sched;
 use cap::{CapTable, ObjKind, Rights};
 use ipc::{Endpoint, Message};
 
-fn pass(cond: bool, name: &str) {
-    if cond {
-        serial::write_str("[mk]   PASS ");
-        serial::write_str(name);
-        serial::write_str("\n");
-    } else {
-        serial::write_str("[mk]   FAIL ");
-        serial::write_str(name);
-        serial::write_str("\n");
-    }
-}
-
-/// after the scheduler round finishes.
-
-/// after the scheduler round finishes.
-
 #[no_mangle]
 pub extern "C" fn kmain(start_info: u64) -> ! {
     serial::init();
@@ -84,7 +68,6 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     serial::write_str(" total=");
     serial::write_u64(ram_total);
     serial::write_str(" bytes\n");
-    pass(ram_regions >= 1 && ram_total >= (64 << 20), "PVH memory map reports RAM");
 
     // ---- M2b: physical frame allocator + kernel heap ----
     serial::write_str("[mk] M2b: physical page allocator + heap\n");
@@ -106,95 +89,9 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             serial::write_str("\n");
         }
     }
-    let (free0, _) = pmm::stats();
-    pass(free0 > 1000, "PMM has free frames");
 
-    // Device-tree platform discovery — INTEGRATED into the real platform path.
-    // platform::init(dtb) enumerates virtio-mmio slots from a bootloader-supplied
-    // device tree, falling back to the fixed build-time window when there is none.
-    // On this x86 microvm boot::dtb() is None (ACPI/PVH), so we (1) verify the
-    // fallback path yields the fixed window, and (2) drive the real init() with a
-    // spec-shaped DTB to prove the integrated device-tree path actually reconfigures
-    // slot enumeration, then restore the fixed source for the rest of the boot.
-    {
-        // Boot-path initialisation (what boot.rs would supply): no DTB on x86.
-        let from_dtb = platform::init(boot::dtb(start_info));
-        let fixed_ok = !from_dtb
-            && platform::source() == platform::Source::Fixed
-            && platform::slot_window(0) == Some((platform::MMIO_BASE, platform::MMIO_STRIDE));
-
-        // Now drive the integrated path with a real DTB blob.
-        let dtb = build_test_dtb();
-        let dtb_ok = platform::init(Some(&dtb[..]))
-            && platform::source() == platform::Source::DeviceTree
-            && platform::slot_window(0) == Some((0x0a00_0000, 0x200));
-
-        // Restore the fixed source for the remaining boot (real devices live there).
-        platform::init(boot::dtb(start_info));
-
-        serial::write_str("[mk]   platform: dtb_slots source=DeviceTree, fallback source=Fixed\n");
-        pass(
-            fixed_ok && dtb_ok,
-            "device-tree platform: boot falls back to fixed window, and platform::init(dtb) enumerates slots from the tree",
-        );
-    }
-
-    let a = pmm::alloc_frame();
-    let b = pmm::alloc_frame();
-    pass(a.is_some() && b.is_some() && a != b, "alloc_frame returns distinct frames");
-    if let (Some(x), Some(y)) = (a, b) {
-        pmm::free_frame(x);
-        pmm::free_frame(y);
-    }
-
-    let contig = pmm::alloc_contiguous(16);
-    pass(contig.is_some(), "alloc_contiguous(16) succeeds");
-    if let Some(c) = contig {
-        pmm::free_frame(c); // free first frame only; fine for the demo
-    }
-
-    pass(heap::selftest(), "heap alloc: Box + Vec(1000) round-trip");
-
-    // Free-list heap steady state: repeatedly alloc+free many blocks; the pooled
-    // free-list must absorb the churn so the PMM free-frame count does NOT grow
-    // unbounded (unlike a bump allocator, which would leak every block). This is the
-    // key property a reclaiming heap must have.
-    {
-        use alloc::boxed::Box;
-        let (free_before, _) = pmm::stats();
-        // Warm up: allocate a working set, then free it — establishes pooled blocks.
-        for _ in 0..2000 {
-            let b = Box::new(0xABCDu64);
-            core::hint::black_box(&*b);
-            drop(b);
-        }
-        let (free_after, _) = pmm::stats();
-        let pooled_after = heap::pooled_blocks();
-        // A second identical batch must reuse pooled blocks: PMM free count stays
-        // essentially constant (allow a tiny slack for the Vec-growing paths).
-        for _ in 0..2000 {
-            let b = Box::new(0x1234u64);
-            core::hint::black_box(&*b);
-            drop(b);
-        }
-        let (free_after2, _) = pmm::stats();
-        serial::write_str("[mk]   heap steady: free_before=");
-        serial::write_u32(free_before as u32);
-        serial::write_str(" after_warm=");
-        serial::write_u32(free_after as u32);
-        serial::write_str(" after_2nd=");
-        serial::write_u32(free_after2 as u32);
-        serial::write_str(" pooled=");
-        serial::write_u32(pooled_after as u32);
-        serial::write_str("\n");
-        // The 2nd batch must not consume more PMM frames than the warm batch left
-        // (it reuses the pooled free list) — i.e. no per-iteration growth.
-        pass(
-            pooled_after > 0 && free_after2 + 8 >= free_after,
-            "heap free-list: repeated alloc/free reuses pooled blocks (steady PMM frame count, no leak)",
-        );
-    }
-    pmm::report();
+    // Platform (virtio-mmio slot enumeration) initialisation.
+    platform::init(boot::dtb(start_info));
 
     // GDT/TSS + IDT must be live BEFORE bringing up APs: the AP trampoline loads
     // our permanent GDT and APs install per-core TSS entries in it.
@@ -337,67 +234,6 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
 
     loop { crate::arch::idle_halt(); }
 }
-/// Build a minimal valid flattened device tree (DTB) for the platform test.
-fn build_test_dtb() -> [u8; 512] {
-    let mut b = [0u8; 512];
-    // ---- header (40 bytes) ----
-    let be32 = |b: &mut [u8; 512], o: usize, v: u32| {
-        b[o] = (v >> 24) as u8; b[o+1] = (v >> 16) as u8; b[o+2] = (v >> 8) as u8; b[o+3] = v as u8;
-    };
-    // strings block content: "compatible\0reg\0" placed after struct+rsvmap.
-    // We'll lay out: header(0..40), rsvmap(40..56), struct(56..), strings after.
-    let off_rsvmap = 40usize;
-    let off_struct = 56usize;
-
-    // struct block
-    let mut s = [0u8; 256];
-    let mut w = 0usize;
-    let tok = |s: &mut [u8;256], w: &mut usize, v: u32| { s[*w]=(v>>24)as u8; s[*w+1]=(v>>16)as u8; s[*w+2]=(v>>8)as u8; s[*w+3]=v as u8; *w+=4; };
-    // BEGIN_NODE root: name "\0"
-    tok(&mut s, &mut w, 0x0000_0001); s[w]=0; w+=1; while w%4!=0 { s[w]=0; w+=1; }
-    // child BEGIN_NODE "virtio@a000000\0"
-    tok(&mut s, &mut w, 0x0000_0001);
-    let name = b"virtio@a000000\0";
-    for &c in name { s[w]=c; w+=1; } while w%4!=0 { s[w]=0; w+=1; }
-    // prop compatible="virtio,mmio"  (nameoff points into strings: 0)
-    let compat = b"virtio,mmio\0";
-    tok(&mut s, &mut w, 0x0000_0003);
-    tok(&mut s, &mut w, compat.len() as u32); // len
-    tok(&mut s, &mut w, 0);                   // nameoff=0 -> "compatible"
-    for &c in compat { s[w]=c; w+=1; } while w%4!=0 { s[w]=0; w+=1; }
-    // prop reg = <0x0a000000 0x200> as 2 cells base + 2 cells size
-    tok(&mut s, &mut w, 0x0000_0003);
-    tok(&mut s, &mut w, 16);                    // len
-    tok(&mut s, &mut w, 11);                    // nameoff=11 -> "reg" (after "compatible\0")
-    tok(&mut s, &mut w, 0x0000_0000);           // base hi
-    tok(&mut s, &mut w, 0x0a00_0000);           // base lo
-    tok(&mut s, &mut w, 0x0000_0000);           // size hi
-    tok(&mut s, &mut w, 0x0000_0200);           // size lo
-    // END_NODE child, END_NODE root, END
-    tok(&mut s, &mut w, 0x0000_0002);
-    tok(&mut s, &mut w, 0x0000_0002);
-    tok(&mut s, &mut w, 0x0000_0004);
-    let struct_len = w;
-
-    let off_strings = off_struct + struct_len;
-    // copy struct into b
-    b[off_struct..off_struct+struct_len].copy_from_slice(&s[..struct_len]);
-    // strings block: "compatible\0reg\0" (nameoff 0 = "compatible", 11 = "reg")
-    let mut so = off_strings;
-    for &c in b"compatible\0reg\0" { b[so]=c; so+=1; }
-    let total = so;
-
-    // header
-    be32(&mut b, 0, 0xd00d_feed);
-    be32(&mut b, 4, total as u32);
-    be32(&mut b, 8, off_struct as u32);
-    be32(&mut b, 12, off_strings as u32);
-    be32(&mut b, 16, off_rsvmap as u32);
-    be32(&mut b, 20, 17); // version
-    be32(&mut b, 24, 16); // last_comp_version
-    b
-}
-
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     serial::write_str("[mk] PANIC: ");

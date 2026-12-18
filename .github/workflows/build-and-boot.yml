@@ -79,16 +79,10 @@ jobs:
           echo "===== assertions ====="
           grep -q "RUST-MK-OK" serial.log
           grep -q "RUST-MK-M1-OK" serial.log
-          if grep -q "FAIL" serial.log; then echo "FAIL line present"; exit 1; fi
-          grep -q "PASS ACPI MADT reports CPUs; LAPIC enabled" serial.log
-          grep -q "PASS application processor(s) reached long mode and checked in" serial.log
-          grep -q "PASS multiple cores executing in parallel" serial.log
-          grep -q "PASS ring-3 net driver initialised the device" serial.log
-          grep -q "PASS ring-3 virtio-blk driver read a sector" serial.log
-          grep -q "PASS writable fs (via ring-3 driver)" serial.log
-          passes=$(grep -c "PASS" serial.log)
-          echo "PASS count: $passes"
-          test "$passes" -ge 20
+          # The kernel has no self-test PASS lines any more: validation lives in
+          # ktest (kernel-only ABI/mechanism suite) and the servers regressions.
+          # Here we only check the kernel booted its root task without panicking.
+          if grep -q "PANIC" serial.log; then echo "PANIC line present"; exit 1; fi
 
   # Reference: run the SAME seL4bench (x86_64/pc99) on this nested-KVM runner so
   # the easyos-vs-seL4 ratio can be compared in the CI environment, not only on

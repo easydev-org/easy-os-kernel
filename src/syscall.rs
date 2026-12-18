@@ -44,7 +44,6 @@ pub const SYS_INVOKE: u64 = 19;
 /// `a0` slot sentinel for INVOKE methods that address the caller's own TCB or
 /// the kernel root (task control, object creation, cap-table queries).
 pub const INVOKE_ROOT: u64 = 0xffff_ffff;
-pub const SYS_PING: u64 = 20;
 pub const SYS_CONSOLE_PUT: u64 = 21;
 pub const SYS_SPAWN: u64 = 22;
 pub const SYS_WAIT: u64 = 23;
@@ -105,6 +104,10 @@ pub const VSPACE_M_MAP: u32 = 10;      // (frame cap, va, rights)
 pub const VSPACE_M_UNMAP: u32 = 11;    // (va)
 pub const VSPACE_M_PROTECT: u32 = 12;  // (va, rights)
 pub const VSPACE_M_UNMAP_FRAME: u32 = 13; // (frame cap)
+/// Explicit huge-page split: split the 2 MiB/1 GiB leaf covering `va` into
+/// 512 smaller mappings (4 KiB pages / 2 MiB blocks), preserving backing and
+/// permissions. No implicit splitting happens anywhere else (seL4-style).
+pub const VSPACE_M_SPLIT: u32 = 14;       // (va) -> 1 ok / 0 fail
 pub const FRAME_M_MAP: u32 = 10;
 pub const FRAME_M_UNMAP: u32 = 11;
 pub const UNTYPED_M_RETYPE: u32 = 10;
@@ -159,18 +162,15 @@ pub const OP_MSR: u64 = 113;
 pub const OP_VCPU_TRAPIO: u64 = 114;
 pub const OP_CALL: u64 = 58;
 pub const OP_CALLV: u64 = 59;
-pub const OP_PING: u64 = 57;
 pub const OP_SELF: u64 = 98;
 pub const OP_UNMAP_FRAME: u64 = 99;
 pub const OP_VSPACE_MAP: u64 = 100;
 pub const OP_VSPACE_UNMAP: u64 = 101;
 pub const OP_UNTYPED_SPLIT: u64 = 102;
-pub const OP_GRANT: u64 = 12;
 pub const OP_OBJ_CREATE: u64 = 20;
 pub const OP_OBJ_DESTROY: u64 = 21;
 pub const OP_CAP_COUNT: u64 = 22;
 pub const OP_SHARED_MAP: u64 = 24;
-pub const OP_PUTS: u64 = 27;
 pub const OP_CONSOLE_PUT: u64 = 28;
 pub const OP_CAP_FIND: u64 = 32;
 pub const OP_CAP_LAST: u64 = 33;
@@ -243,6 +243,7 @@ pub const OP_TCB_TASK_EXIT_CODE: u64 = 151;
 /// parked client and block the server on its handler notification in ONE invoke
 /// (removes a scheduler round-trip per delegated syscall).
 pub const OP_TCB_RESUME_WAIT: u64 = 152;
+pub const OP_VSPACE_SPLIT: u64 = 153;
 
 /// Per-CPU syscall counts (plain, lock-free).
 pub static mut SYSCALLS_PERCPU: [u64; crate::smp::MAX_CPUS] = [0; crate::smp::MAX_CPUS];
@@ -258,109 +259,98 @@ pub fn syscall_count() -> u64 {
 }
 
 /// Copy `len` bytes from task `tid`'s user virtual address `uva` into a fresh
-/// kernel buffer. On riscv the kernel runs in M-mode which does not translate
-/// addresses, so it cannot dereference a user VA directly; walk the task's page
-/// table per page. (x86/aarch64 keep user VAs kernel-accessible via identity.)
+/// kernel buffer. The kernel NEVER dereferences a user VA directly: it walks
+/// the task's page tables and requires every byte to be a USER-accessible
+/// mapping (supervisor-only pages are refused), so a bad pointer produces a
+/// clean error instead of a kernel-mode page fault. Works identically on all
+/// three architectures.
 fn copy_user_into(tid: usize, uva: u64, len: usize) -> Option<alloc::vec::Vec<u8>> {
-    #[cfg(target_arch = "riscv64")]
-    {
-        let cr3 = crate::sched::task_run_info(tid).0;
-        let mut out = alloc::vec::Vec::with_capacity(len);
-        let mut off = 0usize;
-        while off < len {
-            let va = uva + off as u64;
-            let pa = crate::arch::riscv64::paging::translate(cr3, va)?;
-            let page_off = (va & 0xfff) as usize;
-            let chunk = core::cmp::min(0x1000 - page_off, len - off);
-            // translate() returns the FULL physical address (already includes the
-            // in-page offset); only add the loop index k.
-            for k in 0..chunk { out.push(unsafe { core::ptr::read_volatile((pa as usize + k) as *const u8) }); }
-            off += chunk;
+    // User address-space root of the target task (shared_vspace threads share
+    // the owner's CR3, so every task has a valid cr3).
+    let cr3 = crate::sched::task_run_info(tid).0;
+    if cr3 == 0 { return None; }
+    // Reject wraps and the non-canonical user range.
+    let end = uva.checked_add(len as u64)?;
+    if uva < crate::user::USER_BASE || end > u64::MAX {
+        // allow low user mappings? all user images live >= USER_BASE.
+        return None;
+    }
+    let mut out = alloc::vec::Vec::with_capacity(len);
+    let mut off = 0usize;
+    while off < len {
+        let va = uva + off as u64;
+        let pa = crate::arch::probe_user_paddr(cr3, va, false)?;
+        let page_off = (va & 0xfff) as usize;
+        let chunk = core::cmp::min(0x1000 - page_off, len - off);
+        for k in 0..chunk {
+            out.push(unsafe { core::ptr::read_volatile((pa as usize + k) as *const u8) });
         }
-        Some(out)
+        off += chunk;
     }
-    #[cfg(not(target_arch = "riscv64"))]
-    {
-        let _ = tid;
-        let mut out = alloc::vec::Vec::with_capacity(len);
-        for i in 0..len { out.push(unsafe { core::ptr::read_volatile((uva as *const u8).add(i)) }); }
-        Some(out)
-    }
+    Some(out)
 }
 
-/// Write `data` into `tid`'s address space at `uva`. On riscv64 M-mode does not
-/// translate user VAs, so walk the task's page tables and store to physical; on
-/// x86/aarch64 the current CR3/TTBR0 is the task's, so a direct store works.
+/// Write `data` into `tid`'s address space at user VA `uva`, walking the page
+/// tables and requiring every byte to be a writable USER mapping. Returns false
+/// on any unmapped/read-only/foreign pointer.
 fn copy_user_out(tid: usize, uva: u64, data: &[u8]) -> bool {
-    #[cfg(target_arch = "riscv64")]
-    {
-        let cr3 = crate::sched::task_run_info(tid).0;
-        let mut off = 0usize;
-        while off < data.len() {
-            let va = uva + off as u64;
-            let pa = match crate::arch::riscv64::paging::translate(cr3, va) { Some(p) => p, None => return false };
-            let page_off = (va & 0xfff) as usize;
-            let chunk = core::cmp::min(0x1000 - page_off, data.len() - off);
-            for kk in 0..chunk {
-                unsafe { core::ptr::write_volatile((pa as usize + kk) as *mut u8, data[off + kk]); }
-            }
-            off += chunk;
+    let cr3 = crate::sched::task_run_info(tid).0;
+    if cr3 == 0 { return false; }
+    if data.is_empty() { return true; }
+    if uva < crate::user::USER_BASE || uva.checked_add(data.len() as u64).is_none() { return false; }
+    let mut off = 0usize;
+    while off < data.len() {
+        let va = uva + off as u64;
+        let pa = match crate::arch::probe_user_paddr(cr3, va, true) { Some(p) => p, None => return false };
+        let page_off = (va & 0xfff) as usize;
+        let chunk = core::cmp::min(0x1000 - page_off, data.len() - off);
+        for k in 0..chunk {
+            unsafe { core::ptr::write_volatile((pa as usize + k) as *mut u8, data[off + k]); }
         }
-        true
+        off += chunk;
     }
-    #[cfg(not(target_arch = "riscv64"))]
-    {
-        let _ = tid;
-        for i in 0..data.len() { unsafe { core::ptr::write_volatile((uva as *mut u8).add(i), data[i]); } }
-        true
-    }
+    true
 }
 
-/// Read `len` u64 words from `tid`'s user pointer `uva` (cross-arch safe).
-fn read_user_words(tid: usize, uva: u64, count: usize, out: &mut [u64]) {
-    #[cfg(target_arch = "riscv64")]
-    {
-        let cr3 = crate::sched::task_run_info(tid).0;
-        for i in 0..count {
-            let va = uva + (i as u64) * 8;
-            if let Some(pa) = crate::arch::riscv64::paging::translate(cr3, va) {
-                for b in 0..8 {
-                    // 8-byte read may straddle a page boundary; translate per byte.
-                    let vab = va + b as u64;
-                    let pb = crate::arch::riscv64::paging::translate(cr3, vab).unwrap_or(pa);
-                    let byte = unsafe { core::ptr::read_volatile(pb as *const u8) };
-                    out[i] = (out[i] & !(0xffu64 << (b * 8))) | ((byte as u64) << (b * 8));
-                }
-            }
+/// Read `count` u64 words from `tid`'s user pointer `uva` through its page
+/// tables. Returns false if any byte is not a readable USER mapping (out is
+/// left unchanged in that case). Cross-arch: never dereferences the user VA.
+fn read_user_words(tid: usize, uva: u64, count: usize, out: &mut [u64]) -> bool {
+    if count == 0 { return true; }
+    let cr3 = crate::sched::task_run_info(tid).0;
+    if cr3 == 0 { return false; }
+    if uva < crate::user::USER_BASE || count > out.len() { return false; }
+    if uva.checked_add((count as u64) * 8).is_none() { return false; }
+    for i in 0..count {
+        let va = uva + (i as u64) * 8;
+        let mut v = 0u64;
+        for b in 0..8u64 {
+            let pb = match crate::arch::probe_user_paddr(cr3, va + b, false) { Some(p) => p, None => return false };
+            let byte = unsafe { core::ptr::read_volatile(pb as *const u8) };
+            v |= (byte as u64) << (b * 8);
         }
+        out[i] = v;
     }
-    #[cfg(not(target_arch = "riscv64"))]
-    {
-        let _ = tid;
-        for i in 0..count { out[i] = unsafe { *((uva as *const u64).add(i)) }; }
-    }
+    true
 }
 
-/// Write `count` u64 words to `tid`'s user pointer `uva` (cross-arch safe).
-fn write_user_words(tid: usize, uva: u64, words: &[u64], count: usize) {
-    #[cfg(target_arch = "riscv64")]
-    {
-        let cr3 = crate::sched::task_run_info(tid).0;
-        for i in 0..count {
-            let va = uva + (i as u64) * 8;
-            for b in 0..8 {
-                let vab = va + b as u64;
-                if let Some(pb) = crate::arch::riscv64::paging::translate(cr3, vab) {
-                    unsafe { core::ptr::write_volatile(pb as *mut u8, (words[i] >> (b * 8)) as u8); }
-                }
-            }
+/// Write `count` u64 words to `tid`'s user pointer `uva` through its page
+/// tables. Returns false if any byte is not a writable USER mapping.
+fn write_user_words(tid: usize, uva: u64, words: &[u64], count: usize) -> bool {
+    if count == 0 { return true; }
+    let cr3 = crate::sched::task_run_info(tid).0;
+    if cr3 == 0 { return false; }
+    let n = count.min(words.len());
+    if uva < crate::user::USER_BASE || uva.checked_add((n as u64) * 8).is_none() { return false; }
+    for i in 0..n {
+        let va = uva + (i as u64) * 8;
+        let w = words[i];
+        for b in 0..8u64 {
+            let pb = match crate::arch::probe_user_paddr(cr3, va + b, true) { Some(p) => p, None => return false };
+            unsafe { core::ptr::write_volatile(pb as *mut u8, (w >> (b * 8)) as u8); }
         }
     }
-    #[cfg(not(target_arch = "riscv64"))]
-    {
-        let _ = tid;
-        for i in 0..count { unsafe { *((uva as *mut u64).add(i)) = words[i]; } }
-    }
+    true
 }
 
 
@@ -409,7 +399,6 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         SYS_WAIT_NOTIFY => op(tid, OP_WAIT_NOTIFY, a0, a1, a2, a3, a4),
         SYS_NOTIFY_TRY => op(tid, OP_NOTIFY_TRY, a0, a1, a2, a3, a4),
         SYS_SELF => op(tid, OP_SELF, a0, a1, a2, a3, a4),
-        SYS_PING => op(tid, OP_PING, a0, a1, a2, a3, a4),
         SYS_CONSOLE_PUT => op(tid, OP_CONSOLE_PUT, a0, a1, a2, a3, a4),
         SYS_SPAWN => op(tid, OP_SPAWN, a0, a1, a2, a3, a4),
         SYS_WAIT => op(tid, OP_WAIT, a0, a1, a2, a3, a4),
@@ -502,6 +491,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP) => op(tid, OP_VSPACE_UNMAP, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_PROTECT) => op(tid, OP_VSPACE_PROTECT, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP_FRAME) => op(tid, OP_VSPACE_UNMAP_FRAME, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::VSpace(_), VSPACE_M_SPLIT) => op(tid, OP_VSPACE_SPLIT, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Frame(_), FRAME_M_MAP) => op(tid, OP_MAP_FRAME, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Frame(_), FRAME_M_UNMAP) => op(tid, OP_UNMAP_FRAME, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Untyped(_), UNTYPED_M_RETYPE) => op(tid, OP_UNTYPED_RETYPE, slot as u64, a1, a2, a3, a4),
@@ -542,223 +532,17 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
     let _ = a4;
     match code {
         OP_LOG => {
-            // Silent by default: this fires for every SYS_LOG and floods the shared UART,
-            // interleaving/corrupting the guest's serial output (BSD/Linux console).
-            // Set EASYOS_LOG_SPAM=1 to re-enable the trace.
-            // Print only high-value VMM diagnostic tags (0xDE00..0xDEFF) — not the per-syscall
-            // trace, which floods the serial. Keeps guest output readable while letting the
-            // VMM report VM-entry/PVH/boot progress.
-            const LOG_SPAM: bool = false;
+            // Ring-3 diagnostic tag line ("[mk] syscall#1 log from task T
+            // (rdi=tag)"). Mechanism only — the kernel keeps no marker state
+            // and does not interpret tags. High-frequency trace tags are
+            // filtered so the shared UART stays readable for the guest.
             let show = matches!((a0 >> 8) & 0xff, 0xDE | 0xC7 | 0xC8 | 0xDC | 0xDB | 0xDA | 0xE0 | 0xD0 | 0xE1 | 0xFA | 0xBE | 0xCC | 0xEF | 0xA0 | 0xB0 | 0xC0 | 0xF0 | 0x70 | 0x61 | 0x62 | 0x63 | 0x64 | 0x71);
-            if LOG_SPAM || show {
+            if show {
                 serial::write_str("[mk]   syscall#1 log from task ");
                 serial::write_u32(tid as u32);
                 serial::write_str(" (rdi=");
-                serial::write_u32(a0 as u32);
+                serial::write_u64(a0);
                 serial::write_str(")\n");
-            }
-            let _ = tid;
-            if a0 == 0xB002 {
-                sched::SHM_READER_OK.store(true, Ordering::SeqCst);
-            }
-            // Wayland compositor: log tag 0xA001 in the low 16 bits = a frame was
-            // committed & composited (high bits carry the frame counter).
-            if (a0 & 0xffff) == 0xA001 {
-                sched::WAYLAND_OK.store(true, Ordering::SeqCst);
-            }
-            // virtio-gpu driver: GPU_UP = 0xB00A tag with 0xFFFF in bits 32..48.
-            if (a0 & 0xffff) == 0xB00A && ((a0 >> 32) & 0xffff) == 0xFFFF {
-                sched::GPU_OK.store(true, Ordering::SeqCst);
-            }
-            // virtio-input driver: INPUT_READY = 0xC0FF tag with got>0 in bits 16+.
-            if (a0 & 0xffff) == 0xC0FF && ((a0 >> 16) & 0xffff) != 0 {
-                sched::INPUT_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xC0D0 {
-                sched::INPUT_SETUP_OK.store(true, Ordering::SeqCst);
-            }
-            // virtio-input bound its device IRQ to a Notification via the IOAPIC.
-            if a0 == 0xC0D1 {
-                sched::INPUT_IRQ_OK.store(true, Ordering::SeqCst);
-            }
-            // Userland VMM: 0xDE01 = VM-entry happened, 0xDE02|reason<<16 = the
-            // observed VM-exit reason (low 16 bits). HLT exit reason == 12.
-            if a0 == 0xDE01 {
-                sched::VMM_ENTERED.store(true, Ordering::SeqCst);
-            }
-            // 0xDE20 = userland VMM wrote all VMCS fields through the kernel
-            // mechanism (vcpu_create + vmwrite) — the mechanism/policy split works.
-            if a0 == 0xDE20 {
-                sched::VMM_MECH_OK.store(true, Ordering::SeqCst);
-            }
-            // 0xDE0A = guest executed CPUID and VM-exited back (end-to-end proof).
-            if a0 == 0xDE0A {
-                sched::VMM_OK.store(true, Ordering::SeqCst);
-            }
-            // 0xDE0C|value<<16 = guest wrote `value` to memory, VMM read it back.
-            if (a0 & 0xffff) == 0xDE0C {
-                let val = (a0 >> 16) & 0xffff;
-                if val == 5050 {
-                    sched::VMM_OK.store(true, Ordering::SeqCst);
-                    serial::write_str("[mk]   PASS userland VMM ran a mini-kernel image: VMM loaded it at GPA 0x100000, guest set up its own stack, called a function (call/ret) computing sum 1..100=5050, VMM verified\n");
-                }
-            }
-            // 0xDE0B|count<<16 = exit-dispatch loop handled `count` CPUID exits.
-            if (a0 & 0xffff) == 0xDE0B {
-                let n = (a0 >> 16) & 0xffff;
-                if n >= 3 {
-                    sched::VMM_OK.store(true, Ordering::SeqCst);
-                    serial::write_str("[mk]   PASS userland VMM ran a guest through an exit-dispatch loop: VM-entry + 3x (CPUID VM-exit -> RIP advance -> VMRESUME) + final exit\n");
-                }
-            }
-            if (a0 & 0xffff) == 0xDE02 && ((a0 >> 16) & 0xffff) == 12 {
-                sched::VMM_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xD103 {
-                sched::FS_CLIENT_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xE002 {
-                sched::SHELL_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xF102 {
-                sched::BLK_CLIENT_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0x7521 {
-                sched::FSDISK_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0x7716 {
-                sched::MOUNT_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0x81A0 {
-                sched::DYMOUNT_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0x8401 {
-                sched::HANDLE_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0x9003 {
-                sched::BLKWRITE_OK.store(true, Ordering::SeqCst);
-            }
-            // Writable-fs result bitmask: 0xB100 + grew*64 + saw_name*32 +
-            // content_ok*16 + multi_ok. Require the core success bits (file was
-            // created AND read back correctly = grew|content = 0x50); the
-            // secondary saw_name/multi_ok bits are host-timing sensitive and not
-            // essential (the shell fs test independently exercises them).
-            if a0 & 0xFF00 == 0xB100 && a0 & 0x50 == 0x50 {
-                sched::FSWRITE_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xE203 {
-                sched::SHELL2_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xF002 {
-                sched::NETDRV_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0x912A {
-                sched::P1_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xA004 {
-                sched::P2_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xB004 {
-                sched::P4_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xD101 {
-                sched::TOPO_V1_OK.store(true, Ordering::SeqCst);
-            }            if a0 == 0xD102 {
-                sched::TOPO_IDEM_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xD103 {
-                sched::TOPO_V2_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xC107 {
-                sched::P3_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xE0A1 {
-                sched::AP_USER_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0x3001 {
-                sched::IPCQ_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0x940A {
-                sched::TIMER_SERVER_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xA0_0001 {
-                sched::RUST_USER_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0x9710 {
-                sched::CALC_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0x9820 {
-                sched::VEC_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xC010 {
-                sched::CAP_XFER_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xD010 {
-                sched::CAPD_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xE010 {
-                sched::SHM_XFER_OK.store(true, Ordering::SeqCst);
-            }
-            // Fault-delegation demo markers.
-            if a0 == 0xF502 {
-                sched::FAULT_RESUME_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xF604 {
-                sched::FAULT_KILL_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xF603 {
-                sched::FAULT_DELEGATED.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xE803 {
-                sched::EPOBJ_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xEB03 {
-                sched::BADGE_COUNT.fetch_add(1, Ordering::SeqCst);
-            }
-            // Priority-ordering: log ids 0xED11/12/13 encode which task ran; record
-            // the observed order into PRIO_ORDER as successive decimal digits.
-            if a0 == 0xEE02 {
-                sched::NOTIF_BITS_OK.store(true, Ordering::SeqCst);
-            }
-            if (a0 & 0xffff) == 0xEF03 {
-                crate::idt::INIT_RS_OK.store(true, Ordering::SeqCst);
-            }
-            if (a0 & 0xffff) == 0xEF10 {
-                crate::idt::M1VFS_OK.store(true, Ordering::SeqCst);
-            }
-            if (a0 & 0xffff) == 0xDE20 {
-                crate::idt::M2VFS_OK.store(true, Ordering::SeqCst);
-            }
-            if (a0 & 0xffff) == 0xDE30 {
-                crate::idt::M3_ARGV_OK.store(true, Ordering::SeqCst);
-            }
-            if (a0 & 0xffff) == 0xDE40 {
-                // servman_test ok; require argv delivery to have happened too.
-                if crate::idt::M3_ARGV_OK.load(Ordering::SeqCst) { crate::idt::M3_OK.store(true, Ordering::SeqCst); }
-            }
-            if (a0 & 0xffff) == 0xDE2F {
-                // step code in hi16 for diagnosis
-            }
-            if a0 == 0xF102 {
-                crate::idt::REPLY_CAP_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xEA01 {
-                crate::idt::UNTYPED_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xEC01 {
-                crate::idt::TCB_SC_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 == 0xED01 {
-                crate::idt::VSPACE_OK.store(true, Ordering::SeqCst);
-            }
-            if a0 >= 0xED11 && a0 <= 0xED13 {
-                let id = (a0 - 0xED10) as u32; // 1,2,3
-                let cur = sched::PRIO_ORDER.load(Ordering::SeqCst);
-                sched::PRIO_ORDER.store(cur * 10 + id, Ordering::SeqCst);
-                sched::PRIO_SEQ.fetch_add(1, Ordering::SeqCst);
-            }
-            if a0 == 0xD102 {
-                sched::BLKDRV_OK.store(true, Ordering::SeqCst);
             }
             0
         }
@@ -786,10 +570,6 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let ep = a0;
             let w = sched::recv_words(tid, ep, 1);
             w
-        }
-        OP_GRANT => {
-            // rdi = target tid, rsi = endpoint idx, rdx = rights bits
-            0
         }
         OP_OBJ_CREATE => {
             // a0 = type (0 endpoint, 1 shared page, 5 notification, 6 frame,
@@ -838,9 +618,6 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 a0
             };
             let n = crate::object::destroy(id);
-            if by_last && n >= 1 {
-                sched::USER_OBJ_OK.store(true, Ordering::SeqCst);
-            }
             n as u64
         }
         OP_CAP_COUNT => {
@@ -874,31 +651,6 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 },
                 None => u64::MAX,
             }
-        }
-        OP_PUTS => {
-            // rdi = user pointer to a NUL-terminated string. Writes it to console.
-            // Read through the caller's page tables (riscv M-mode).
-            let mut i = 0usize;
-            let mut buf = [0u8; 256];
-            let mut total = 0usize;
-            loop {
-                let chunk = core::cmp::min(256, 4096 - total);
-                if chunk == 0 { break; }
-                let got = match copy_user_into(tid, a0 + total as u64, chunk) {
-                    Some(v) => v, None => break,
-                };
-                let mut done = false;
-                for b in got.iter() {
-                    if *b == 0 { done = true; break; }
-                    crate::serial::write_byte(*b);
-                    i += 1;
-                }
-                total += got.len();
-                if done || got.len() < chunk { break; }
-                let _ = &mut buf;
-            }
-            let _ = i;
-            0
         }
         OP_CONSOLE_PUT => {
             // rdi = char. The minimal console primitive: emit one byte. Policy
@@ -948,7 +700,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let mut x = sched::CapXfer::empty();
             // Read the caller's cap-slot array through its page tables.
             let mut slots = [0u64; 16];
-            if count > 0 { read_user_words(tid, a2, count, &mut slots); }
+            if count > 0 && !read_user_words(tid, a2, count, &mut slots) { return u64::MAX; }
             for i in 0..count {
                 let slot = slots[i] as usize;
                 if let Some(c) = unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
@@ -1071,9 +823,14 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let ep = a0;
             let count = (a2 as usize).min(sched::MSG_WORDS);
             let mut m = sched::Msg::empty();
-            // Read the caller's word array through its page tables (riscv M-mode
-            // does not translate user VAs).
-            read_user_words(tid, a1, count, &mut m.words);
+            // Read the caller's word array through its page tables; a bad
+            // pointer is an error, never a kernel fault.
+            if count > 0 {
+                let cr3 = unsafe { sched::task_mut_ref(tid).cr3 };
+                if cr3 == 0 || a1 < crate::user::USER_BASE
+                    || crate::arch::probe_user_paddr(cr3, a1, false).is_none() { return u64::MAX; }
+            }
+            if !read_user_words(tid, a1, count, &mut m.words) { return u64::MAX; }
             m.len = count;
             sched::send_words(tid, ep, m);
             0
@@ -1082,14 +839,20 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // rdi = ep, rsi = user ptr to out u64 array, rdx = want count.
             let ep = a0;
             let want = (a2 as usize).min(sched::MSG_WORDS);
+            // Reject an invalid output pointer before blocking (consistent error
+            // whether or not a message is pending).
+            if want > 0 {
+                let cr3 = unsafe { sched::task_mut_ref(tid).cr3 };
+                if cr3 == 0 || a1 < crate::user::USER_BASE
+                    || crate::arch::probe_user_paddr(cr3, a1, true).is_none() { return u64::MAX; }
+            }
             sched::recv_words(tid, ep, want);
             let mut m = sched::Msg::empty();
             let n = sched::recv_message(tid, &mut m);
             let ncopy = n.min(want);
-            write_user_words(tid, a1, &m.words, ncopy);
+            if !write_user_words(tid, a1, &m.words, ncopy) { return u64::MAX; }
             ncopy as u64
         }
-        OP_PING => 0x1234,
         OP_CALL => {
             // rdi = send_ep, rsi = reply_ep, rdx = word. Atomic send+recv.
             let send_ep = a0;
@@ -1109,18 +872,18 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         in_caps: u64, in_ncaps: u64, out_words: u64, out_nwords: u64,
                         out_caps: u64, out_ncaps: u64 }
             let mut cw = [0u64; 10];
-            read_user_words(tid, a0, 10, &mut cw);
+            if !read_user_words(tid, a0, 10, &mut cw) { return u64::MAX; }
             let d = CD { send_ep: cw[0], reply_ep: cw[1], in_words: cw[2], in_nwords: cw[3],
                          in_caps: cw[4], in_ncaps: cw[5], out_words: cw[6], out_nwords: cw[7],
                          out_caps: cw[8], out_ncaps: cw[9] };
             let mut m = sched::Msg::empty();
             let in_n = (d.in_nwords as usize).min(sched::MSG_WORDS);
-            read_user_words(tid, d.in_words, in_n, &mut m.words);
+            if !read_user_words(tid, d.in_words, in_n, &mut m.words) { return u64::MAX; }
             m.len = in_n;
             let cap_n = (d.in_ncaps as usize).min(sched::MAX_XFER_CAPS);
             if cap_n > 0 {
                 let mut cs = [0u64; 16];
-                read_user_words(tid, d.in_caps, cap_n, &mut cs);
+                if !read_user_words(tid, d.in_caps, cap_n, &mut cs) { return u64::MAX; }
                 for i in 0..cap_n {
                     let slot = cs[i] as usize;
                     if let Some(c) = unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
@@ -1133,13 +896,14 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let mut rm = sched::Msg::empty();
             let rn = sched::recv_message(tid, &mut rm);
             let out_n = (d.out_nwords as usize).min(rn).min(sched::MSG_WORDS);
-            write_user_words(tid, d.out_words, &rm.words, out_n);
+            let mut wok = write_user_words(tid, d.out_words, &rm.words, out_n);
             // A capability delivered with the reply was minted into this task's
             // table by install_xfer; expose its slot (the most recent one).
             let last_slot = unsafe { sched::task_mut_ref(tid).last_recv_slot };
             if last_slot >= 0 && (d.out_ncaps as usize) >= 1 {
-                write_user_words(tid, d.out_caps, &[last_slot as u64], 1);
+                wok &= write_user_words(tid, d.out_caps, &[last_slot as u64], 1);
             }
+            if !wok { return u64::MAX; }
             out_n as u64
         }
         OP_REGION_CREATE => {
@@ -1346,7 +1110,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 // Read the caller's seg array through its page tables (riscv M-mode
                 // does not translate user VAs).
                 let mut words = [0u64; 64];
-                read_user_words(tid, a2, n * 4, &mut words);
+                if !read_user_words(tid, a2, n * 4, &mut words) { words[0] = 0; ok = false; }
                 for i in 0..n {
                     let vaddr = words[i * 4];
                     let filesz = words[i * 4 + 1];
@@ -1413,9 +1177,8 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             match sched::fault_info(a0 as usize) {
                 Some((addr, rip, err)) => {
                     let words = [addr, rip, err];
-                    // Write through the caller's page tables (riscv M-mode does
-                    // not translate user VAs; a direct store faulted the kernel).
-                    write_user_words(tid, a1, &words, 3);
+                    // Write through the caller's page tables; bad pointer => failure.
+                    if !write_user_words(tid, a1, &words, 3) { return 0; }
                     1
                 }
                 None => 0,
@@ -1449,13 +1212,13 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                                 if cr3 == 0 {
                                     u64::MAX
                                 } else {
-                                    crate::paging::map_page(
+                                    crate::arch::map_page(
                                         cr3,
                                         va & !0xfff,
                                         frame,
-                                        crate::paging::PTE_PRESENT
-                                            | crate::paging::PTE_WRITE
-                                            | crate::paging::PTE_USER,
+                                        crate::arch::map::READ
+                                            | crate::arch::map::WRITE
+                                            | crate::arch::map::USER,
                                     );
                                     va
                                 }
@@ -1571,16 +1334,13 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             }
         }
         OP_MAP_FRAME => {
-            // rdi = Frame cap slot. Map the page into the caller; return its VA.
+            // rdi = Frame cap slot. Map the frame (4 KiB / 2 MiB / 1 GiB) into the
+            // caller's VSpace at a size-aligned VA and return that VA.
             let slot = a0 as usize;
             match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::Frame(fid) => {
-                        if crate::object::frame_size(fid) != crate::object::FRAME_SIZE_SMALL {
-                            u64::MAX // huge Frame: map it through its VSpace at an explicit VA
-                        } else {
-                            sched::map_frame_into(tid, fid).unwrap_or(u64::MAX)
-                        }
+                        sched::map_frame_into(tid, fid).unwrap_or(u64::MAX)
                     }
                     _ => u64::MAX,
                 },
@@ -1656,8 +1416,9 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                     crate::cap::ObjKind::Frame(fid) => match crate::object::frame_info(fid) {
                         Some(phys) => {
                             let cr3 = unsafe { sched::task_mut_ref(tid).cr3 };
+                            let sz = crate::object::frame_size(fid);
                             if cr3 == 0 { u64::MAX } else {
-                                let n = crate::paging::unmap_frame(cr3, phys) as u64;
+                                let n = crate::arch::unmap_frame_sized(cr3, phys, sz) as u64;
                                 for _ in 0..n { crate::object::frame_unmap_ref(fid); }
                                 n
                             }
@@ -1712,6 +1473,16 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 _ => 0,
             }
         }
+        OP_VSPACE_SPLIT => {
+            // a0 = VSpace cap slot, a1 = vaddr inside a huge leaf -> 1/0.
+            let vk = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) }.map(|c| c.kind);
+            match vk {
+                Some(crate::cap::ObjKind::VSpace(vid)) => {
+                    if crate::object::vspace_split(vid, a1) { 1 } else { 0 }
+                }
+                _ => 0,
+            }
+        }
         OP_VSPACE_UNMAP_FRAME => {
             // a0 = VSpace cap slot, a1 = Frame cap slot -> unmap every mapping of
             // that frame from the VSpace; returns count cleared.
@@ -1753,9 +1524,14 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // rdi = ep, rsi = out u64 array, rdx = want count. Non-blocking.
             let ep = a0;
             let want = (a2 as usize).min(sched::MSG_WORDS);
+            if want > 0 {
+                let cr3 = unsafe { sched::task_mut_ref(tid).cr3 };
+                if cr3 == 0 || a1 < crate::user::USER_BASE
+                    || crate::arch::probe_user_paddr(cr3, a1, true).is_none() { return u64::MAX; }
+            }
             let mut m = sched::Msg::empty();
             let n = sched::try_recv_words(tid, ep, &mut m, want);
-            write_user_words(tid, a1, &m.words, n);
+            if !write_user_words(tid, a1, &m.words, n) { return u64::MAX; }
             n as u64
         }
         OP_VCPU_CREATE => {
@@ -1810,13 +1586,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         Some(h) => {
                             let opt = crate::vmm::run(h);
                             if opt.is_none() { crate::serial::write_str("[mk]   RUN: run()=None\n"); }
-                            let r = opt.unwrap_or(u64::MAX);
-
-                            if (r & 0xffff) == 10 && !sched::VMM_OK.load(core::sync::atomic::Ordering::Relaxed) {
-                                sched::VMM_OK.store(true, core::sync::atomic::Ordering::SeqCst);
-                                crate::serial::write_str("[mk]   PASS userland VMM ran a guest: VM-entry + guest CPUID + VM-exit (reason 10) end to end\n");
-                            }
-                            r
+                            opt.unwrap_or(u64::MAX)
                         }
                         None => u64::MAX,
                     },
@@ -2213,7 +1983,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             if n == 0 { return 0; }
             match sched::delegated_frame(target) {
                 Some(w) => {
-                    write_user_words(tid, a1, &w, n);
+                    if !write_user_words(tid, a1, &w, n) { return u64::MAX; }
                     n as u64
                 }
                 None => u64::MAX,
@@ -2226,7 +1996,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let n = core::cmp::min(a2 as usize, crate::arch::TRAP_WORDS);
             if n == 0 { return 0; }
             let mut w = [0u64; sched::TF_PAGE_WORDS];
-            read_user_words(tid, a1, n, &mut w);
+            if !read_user_words(tid, a1, n, &mut w) { return u64::MAX; }
             if sched::write_delegated_frame(target, &w, n) { n as u64 } else { u64::MAX }
         }
         OP_TCB_GET_TLS => {

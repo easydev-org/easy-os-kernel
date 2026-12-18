@@ -116,9 +116,11 @@ pub fn build_from_segments(segs: &[crate::sched::Seg], stack_top: u64) -> Option
             unsafe { core::ptr::copy_nonoverlapping(s.src as *const u8, dst, s.filesz as usize) };
         }
     }
+    // Caller-supplied segments: executable image (RWX for compatibility with
+    // user-space loaders that do not pass per-segment permissions); stack NX.
     paging::map_range(pml4, base, phys, span as u64, PTE_PRESENT | PTE_WRITE | PTE_USER);
 
-    // Stack.
+    // Stack (non-executable).
     let stack_pages = USER_STACK_PAGES;
     let stack_phys = pmm::alloc_contiguous(stack_pages as usize)?;
     paging::map_range(
@@ -126,7 +128,7 @@ pub fn build_from_segments(segs: &[crate::sched::Seg], stack_top: u64) -> Option
         stack_top - stack_pages * PAGE,
         stack_phys,
         stack_pages * PAGE,
-        PTE_PRESENT | PTE_WRITE | PTE_USER,
+        PTE_PRESENT | PTE_WRITE | PTE_USER | paging::PTE_NX,
     );
     Some(pml4)
 }
@@ -142,7 +144,17 @@ pub fn build(image: &[u8]) -> Option<(u64, u64)> {
     let frames = ((span + PAGE - 1) / PAGE) as usize;
     let phys = pmm::alloc_contiguous(frames)?;
     let _ = crate::elf::load_into(image, phys).ok()?;
-    paging::map_range(pml4, base, phys, span, PTE_PRESENT | PTE_WRITE | PTE_USER);
+    // Per-page permissions from PT_LOAD p_flags: W^X (code RX, data RW NX).
+    let mut va = base & !(PAGE - 1);
+    let end_pg = (end + PAGE - 1) & !(PAGE - 1);
+    while va < end_pg {
+        let fl = crate::elf::flags_at(image, va);
+        let mut f = PTE_PRESENT | PTE_USER;
+        if fl & 2 != 0 { f |= PTE_WRITE; }        // PF_W
+        if fl & 1 == 0 { f |= paging::PTE_NX; }   // !PF_X
+        paging::map_page(pml4, va, phys + (va - base), f);
+        va += PAGE;
+    }
 
     // Every task's address space gets the shared read-only clock page.
     crate::clock::map_into(pml4);
@@ -158,7 +170,7 @@ pub fn build(image: &[u8]) -> Option<(u64, u64)> {
         USER_STACK_TOP - USER_STACK_PAGES * PAGE,
         stack_phys,
         USER_STACK_PAGES * PAGE,
-        PTE_PRESENT | PTE_WRITE | PTE_USER,
+        PTE_PRESENT | PTE_WRITE | PTE_USER | paging::PTE_NX,
     );
 
     Some((pml4, entry))

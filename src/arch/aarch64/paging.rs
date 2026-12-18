@@ -32,6 +32,13 @@ const D_ATTR_NORMAL: u64 = 1 << 2; // MAIR index1 = normal
 const D_ATTR_DEVICE: u64 = 0 << 2; // MAIR index0 = device
 // AP[2:1]: 00=EL1 RW/EL0 none; 01=EL1 RW/EL0 RW
 const D_AP_USER: u64 = 1 << 6;
+// Execute-never bits at every level: UXN = EL0 never executes, PXN = EL1 never
+// executes. Data/stack/shared/MMIO leaves carry UXN|PXN unless map::EXEC was
+// requested (PTE_NX is set by impl_arch for that case).
+const D_UXN: u64 = 1 << 54;
+const D_PXN: u64 = 1 << 53;
+/// Leaf permission bits preserved across protect/split operations.
+const D_LEAF_PERM: u64 = (1 << 6) | (1 << 7) | D_UXN | D_PXN; // AP[2:1] + UXN/PXN (keep AttrIndx/SH/AF)
 
 /// Frame allocator: bump a region of RAM (0x4800_0000.. beyond the kernel image).
 fn alloc_frame() -> Option<u64> {
@@ -63,8 +70,10 @@ pub fn new_kernel_space() -> u64 {
         write_entry(l0, 0, l1 | D_VALID | D_TABLE);
         let mut i = 0usize; let mut pa = 0u64;
         while i < 512 {
+            // UXN: EL0 may never execute the supervisor identity map (kernel text
+            // is EL1-only). PXN stays clear: the kernel executes from this block.
             let d = if i == 1 { D_ATTR_NORMAL | D_SH_INNER } else { D_ATTR_DEVICE };
-            write_entry(l1, i, pa | D_VALID | D_AF | d);
+            write_entry(l1, i, pa | D_VALID | D_AF | D_UXN | d);
             pa += 0x4000_0000; i += 1;
         }
     }
@@ -144,6 +153,7 @@ pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -
             d |= if size == 0x4000_0000 { D_BLOCK } else { 0 };
             if flags & PTE_USER != 0 { d |= D_AP_USER; }
             if flags & PTE_WRITE == 0 { d |= 1 << 7; }
+            if flags & PTE_NX != 0 { d |= D_UXN | D_PXN; }
             let _ = D_ATTR_NORMAL; let _ = D_SH_INNER;
             d |= D_ATTR_NORMAL | D_SH_INNER;
             write_entry(l1, i1, d);
@@ -165,6 +175,7 @@ pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -
         let mut d = (paddr & !0x1f_ffff) | D_VALID | D_AF | D_ATTR_NORMAL | D_SH_INNER;
         if flags & PTE_USER != 0 { d |= D_AP_USER; }
         if flags & PTE_WRITE == 0 { d |= 1 << 7; }
+        if flags & PTE_NX != 0 { d |= D_UXN | D_PXN; }
         write_entry(l2, i2, d);
         core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
         true
@@ -202,6 +213,7 @@ pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
             if flags & PTE_USER != 0 { d |= D_AP_USER; }
             // AP[2] (bit 7) = 1 => read-only at EL0/EL1.
             if flags & PTE_WRITE == 0 { d |= 1 << 7; }
+            if flags & PTE_NX != 0 { d |= D_UXN | D_PXN; }
             write_entry(l3, i3, d);
         }
         // NOTE: no per-page full TLB flush here. map_page is called once per page by
@@ -399,9 +411,10 @@ pub fn protect_va(root: u64, vaddr: u64, flags: u64) -> bool {
         if e1 & D_VALID == 0 { return false; }
         // 1 GiB block.
         if (e1 & D_TABLE) != D_TABLE {
-            let mut d = e1 & !((1 << 6) | (1 << 7));
+            let mut d = e1 & !D_LEAF_PERM;
             if flags & PTE_USER != 0 { d |= D_AP_USER; }
             if flags & PTE_WRITE == 0 { d |= 1 << 7; }
+            if flags & PTE_NX != 0 { d |= D_UXN | D_PXN; }
             write_entry(l1, i1, d);
             core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
             return true;
@@ -411,9 +424,10 @@ pub fn protect_va(root: u64, vaddr: u64, flags: u64) -> bool {
         if e2 & D_VALID == 0 { return false; }
         // 2 MiB block.
         if (e2 & D_TABLE) != D_TABLE {
-            let mut d = e2 & !((1 << 6) | (1 << 7));
+            let mut d = e2 & !D_LEAF_PERM;
             if flags & PTE_USER != 0 { d |= D_AP_USER; }
             if flags & PTE_WRITE == 0 { d |= 1 << 7; }
+            if flags & PTE_NX != 0 { d |= D_UXN | D_PXN; }
             write_entry(l2, i2, d);
             core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
             return true;
@@ -422,12 +436,137 @@ pub fn protect_va(root: u64, vaddr: u64, flags: u64) -> bool {
         let i3 = ((va >> 12) & 0x1ff) as usize;
         let e = read_entry(l3, i3);
         if e & D_VALID == 0 { return false; }
-        let mut d = e & !((1 << 6) | (1 << 7));
+        let mut d = e & !D_LEAF_PERM;
         if flags & PTE_USER != 0 { d |= D_AP_USER; }
         if flags & PTE_WRITE == 0 { d |= 1 << 7; }
+        if flags & PTE_NX != 0 { d |= D_UXN | D_PXN; }
         write_entry(l3, i3, d);
         core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
         true
+    }
+}
+
+/// Unmap every leaf whose physical backing overlaps `[frame, frame+size)`.
+/// Returns the number of leaf mappings cleared.
+pub fn unmap_frame_sized(pml4: u64, frame: u64, size: u64) -> usize {
+    let sz = if size < PAGE { PAGE } else { size };
+    let lo = frame & !0xfff;
+    let hi = lo + sz;
+    let mut cleared = 0usize;
+    unsafe {
+        for i0 in 0..512usize {
+            if i0 == 0 { continue; }
+            let e0 = read_entry(pml4, i0);
+            if e0 & D_VALID == 0 || (e0 & D_TABLE) == 0 { continue; }
+            let l1 = e0 & 0x0000_FFFF_FFFF_F000;
+            for i1 in 0..512usize {
+                let e1 = read_entry(l1, i1);
+                if e1 & D_VALID == 0 { continue; }
+                if (e1 & D_TABLE) != D_TABLE {
+                    let base = e1 & 0x0000_FFFF_C000_0000;
+                    if lo < base + 0x4000_0000 && hi > base { write_entry(l1, i1, 0); cleared += 1; }
+                    continue;
+                }
+                let l2 = e1 & 0x0000_FFFF_FFFF_F000;
+                for i2 in 0..512usize {
+                    let e2 = read_entry(l2, i2);
+                    if e2 & D_VALID == 0 { continue; }
+                    if (e2 & D_TABLE) != D_TABLE {
+                        let base = e2 & 0x0000_FFFF_FFE0_0000;
+                        if lo < base + 0x20_0000 && hi > base { write_entry(l2, i2, 0); cleared += 1; }
+                        continue;
+                    }
+                    let l3 = e2 & 0x0000_FFFF_FFFF_F000;
+                    for i3 in 0..512usize {
+                        let e3 = read_entry(l3, i3);
+                        if e3 & D_VALID == 0 { continue; }
+                        let base = e3 & 0x0000_FFFF_FFFF_F000;
+                        if base >= lo && base < hi { write_entry(l3, i3, 0); cleared += 1; }
+                    }
+                }
+            }
+        }
+        if cleared > 0 {
+            core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
+        }
+    }
+    cleared
+}
+
+/// Explicitly split the huge block covering `vaddr` one level (2 MiB block ->
+/// 512 x 4 KiB pages, 1 GiB block -> 512 x 2 MiB blocks), preserving backing
+/// and permissions. Returns false when no block leaf exists there.
+pub fn split_huge(root: u64, vaddr: u64) -> bool {
+    let i0 = ((vaddr >> 39) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i2 = ((vaddr >> 21) & 0x1ff) as usize;
+    unsafe {
+        let e0 = read_entry(root, i0);
+        if e0 & D_VALID == 0 || (e0 & D_TABLE) == 0 { return false; }
+        let l1 = e0 & 0x0000_FFFF_FFFF_F000;
+        let e1 = read_entry(l1, i1);
+        if e1 & D_VALID == 0 { return false; }
+        if (e1 & D_TABLE) != D_TABLE {
+            // 1 GiB block -> L2 table of 512 x 2 MiB blocks.
+            let base = e1 & 0x0000_FFFF_C000_0000;
+            let perm = e1 & !0x0000_FFFF_FFFF_F000;
+            let l2 = match alloc_frame() { Some(t) => t, None => return false };
+            zero_table(l2);
+            for i in 0..512usize {
+                let pa = base + (i as u64) * 0x20_0000;
+                write_entry(l2, i, pa | perm | D_VALID);
+            }
+            write_entry(l1, i1, l2 | D_VALID | D_TABLE);
+            core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
+            return true;
+        }
+        let l2 = e1 & 0x0000_FFFF_FFFF_F000;
+        let e2 = read_entry(l2, i2);
+        if e2 & D_VALID == 0 || (e2 & D_TABLE) == D_TABLE { return false; }
+        // 2 MiB block -> L3 table of 512 x 4 KiB pages.
+        let base = e2 & 0x0000_FFFF_FFE0_0000;
+        let perm = e2 & !0x0000_FFFF_FFFF_F000;
+        let l3 = match alloc_frame() { Some(t) => t, None => return false };
+        zero_table(l3);
+        for i in 0..512usize {
+            let pa = base + (i as u64) * PAGE;
+            write_entry(l3, i, pa | perm | D_VALID | D_TABLE);
+        }
+        write_entry(l2, i2, l3 | D_VALID | D_TABLE);
+        core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
+        true
+    }
+}
+
+/// Physical address of a USER-accessible mapping for `vaddr` (with offset), or
+/// None if unmapped, supervisor-only, or (when `write`) read-only.
+pub fn probe_user_paddr(root: u64, vaddr: u64, write: bool) -> Option<u64> {
+    let i0 = ((vaddr >> 39) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i2 = ((vaddr >> 21) & 0x1ff) as usize;
+    let i3 = ((vaddr >> 12) & 0x1ff) as usize;
+    unsafe {
+        let e0 = read_entry(root, i0);
+        if e0 & D_VALID == 0 || (e0 & D_TABLE) == 0 { return None; }
+        let e1 = read_entry(e0 & 0x0000_FFFF_FFFF_F000, i1);
+        if e1 & D_VALID == 0 { return None; }
+        let (d, size) = if (e1 & D_TABLE) != D_TABLE {
+            (e1, 0x4000_0000u64)
+        } else {
+            let e2 = read_entry(e1 & 0x0000_FFFF_FFFF_F000, i2);
+            if e2 & D_VALID == 0 { return None; }
+            if (e2 & D_TABLE) != D_TABLE {
+                (e2, 0x20_0000u64)
+            } else {
+                let e3 = read_entry(e2 & 0x0000_FFFF_FFFF_F000, i3);
+                if e3 & D_VALID == 0 { return None; }
+                (e3, PAGE)
+            }
+        };
+        if d & D_AP_USER == 0 { return None; }
+        if write && d & (1 << 7) != 0 { return None; }
+        let _ = size;
+        probe_paddr(root, vaddr)
     }
 }
 
@@ -463,6 +602,18 @@ pub fn map_user_low(root: u64, vaddr: u64, paddr: u64) -> Option<()> {
     }
 }
 
+/// Map a user (EL0) page with explicit execute permission (W^X): `exec=false`
+/// installs UXN|PXN (non-executable data/stack), `exec=true` allows EL0
+/// execution. Used by the EL0 image/stack builder.
+pub fn map_user_ex(root: u64, vaddr: u64, paddr: u64, write: bool, exec: bool) -> Option<()> {
+    // Reuse map_user_low's walk by mapping RWX, then protect the leaf.
+    map_user_low(root, vaddr, paddr)?;
+    let mut flags = PTE_PRESENT | PTE_USER;
+    if write { flags |= PTE_WRITE; }
+    if !exec { flags |= PTE_NX; }
+    if protect_va(root, vaddr, flags) { Some(()) } else { None }
+}
+
 /// For T0SZ=32 the translation walk starts at L1 (3 levels). Build a fresh L1 whose
 /// entries mirror the running identity map (1 GiB blocks): index1 = normal RAM,
 /// others = device. Returns the L1 phys addr to install as TTBR0.
@@ -473,7 +624,7 @@ pub fn new_l1_space() -> u64 {
         let mut i = 0usize; let mut pa = 0u64;
         while i < 512 {
             let d = if i == 1 { D_ATTR_NORMAL | D_SH_INNER } else { D_ATTR_DEVICE };
-            write_entry(l1, i, pa | D_VALID | D_AF | d);
+            write_entry(l1, i, pa | D_VALID | D_AF | D_UXN | d);
             pa += 0x4000_0000; i += 1;
         }
     }

@@ -73,6 +73,8 @@ impl FpuArea {
     /// state instead of treating the area as uninitialised.
     pub const fn init_state() -> Self {
         let mut b = [0u8; 1024];
+        #[cfg(not(target_arch = "x86_64"))]
+        { return FpuArea(b); } // FP/SIMD regs: all zero, FPSR/FPCR/fcsr = 0
         // Legacy FXSAVE region (bytes 0..512):
         b[0] = 0x7f; b[1] = 0x03; // FCW = 0x037f
         b[4] = 0xff; b[5] = 0xff; // FTW (abridged) = all empty
@@ -341,113 +343,6 @@ static PERSISTENT: AtomicBool = AtomicBool::new(false);
 pub fn set_persistent() { PERSISTENT.store(true, Ordering::Relaxed); }
 pub fn is_persistent() -> bool { PERSISTENT.load(Ordering::Relaxed) }
 
-pub static PREEMPTIONS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-/// Snapshot stats recorded at task death, before its table is reclaimed.
-pub static CAPS_TRANSFERRED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-pub static IPC_MSGS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-/// IPC fastpath hits: rendezvous satisfied immediately (peer already waiting), so
-/// the kernel switched straight to the peer instead of blocking + rescheduling.
-pub static IPC_FASTPATH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-/// Per-CPU plain IPC counters. The hot IPC path bumps ONLY the local core's slot
-/// (no `lock xadd` / cross-core contention), removing ~20-40 cycles per IPC that
-/// the global atomic's fetch_add cost. Summed on read for reporting/tests.
-/// Cache-line padded (Pad64): without it, all cores' counters share ONE 64-byte
-/// line, and since every core bumps its slice on every IPC the line ping-pongs
-/// between cores — false sharing directly on the IPC fastpath.
-static mut IPC_MSGS_PC: [Pad64<u64>; MAX_CORES] = [const { Pad64(0) }; MAX_CORES];
-static mut IPC_FAST_PC: [Pad64<u64>; MAX_CORES] = [const { Pad64(0) }; MAX_CORES];
-#[inline]
-fn bump_ipc_msg() {
-    let c = crate::smp::this_cpu() & (MAX_CORES - 1);
-    unsafe { IPC_MSGS_PC[c].0 = IPC_MSGS_PC[c].0.wrapping_add(1); }
-}
-#[inline]
-fn bump_ipc_fast() {
-    let c = crate::smp::this_cpu() & (MAX_CORES - 1);
-    unsafe { IPC_FAST_PC[c].0 = IPC_FAST_PC[c].0.wrapping_add(1); }
-}
-pub fn ipc_msg_count() -> u64 {
-    let mut n = IPC_MSGS.load(Ordering::Relaxed);
-    for i in 0..MAX_CORES { unsafe { n = n.wrapping_add(IPC_MSGS_PC[i].0); } }
-    n
-}
-pub fn ipc_fastpath_count() -> u64 {
-    let mut n = IPC_FASTPATH.load(Ordering::Relaxed);
-    for i in 0..MAX_CORES { unsafe { n = n.wrapping_add(IPC_FAST_PC[i].0); } }
-    n
-}
-pub static USER_OBJ_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static TOPO_APPLIES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-pub static TOPO_ROLLBACKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-pub static LAST_TOPO_MINTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-pub static LAST_TOPO_REVOKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-pub static SHM_READER_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static WAYLAND_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static GPU_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static INPUT_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// A userland VMM performed a real VM-entry from ring 3 (VM-exit HLT observed).
-pub static VMM_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// The userland VMM at least performed a VM-entry attempt (didn't fail to launch).
-pub static VMM_ENTERED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static VMM_MECH_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);pub static INPUT_SETUP_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static INPUT_IRQ_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// Region object id of the Wayland compositor framebuffer, so the GPU driver can
-/// scan out the SAME pixels the compositor composed (end-to-end display link).
-pub static WAYLAND_FB_OBJ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-pub static WAYLAND_FB_NOTIF: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-pub static WAYLAND_FB_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static FS_CLIENT_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static SHELL_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static BLK_CLIENT_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static FSDISK_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static MOUNT_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static DYMOUNT_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static HANDLE_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static BLKWRITE_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static FSWRITE_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static SHELL2_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static NET_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static NETDRV_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static P1_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static P2_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static P4_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static P3_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static AP_USER_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static IPCQ_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static TIMER_SERVER_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static RUST_USER_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static CALC_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static VEC_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static CAP_XFER_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static CAPD_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static SHM_XFER_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// Fault-delegation demo: set when the supervisor logs SUP_FIXED_OK (the faulted
-/// child was resumed and re-executed the faulting instruction successfully) and
-/// SUP_KILLED_BAD (the second fault was delegated and the supervisor killed it).
-pub static FAULT_RESUME_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static FAULT_KILL_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static FAULT_DELEGATED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// Set when a client sent to a dynamically-created Endpoint object and got the
-/// reply (the object-id -> EPS-slot resolution path works end to end).
-pub static EPOBJ_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// Counts clients that verified the badge-demultiplexed reply (expect 2).
-pub static BADGE_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-/// Priority-ordering test: records the order the priolog tasks logged their ids.
-pub static PRIO_ORDER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-pub static PRIO_SEQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-/// Notification bitmap test: set when the waiter observed both signal bits.
-pub static NOTIF_BITS_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static AP_LAST_TID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-pub static TOPO_V1_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static TOPO_IDEM_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static TOPO_V2_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static BLKDRV_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static TASKS_EXITED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-pub static LAST_RECV_TRANSFER_OK: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
 pub fn is_active() -> bool { SCHED_ACTIVE.load(Ordering::Relaxed) }
 pub fn activate() { SCHED_ACTIVE.store(true, Ordering::Relaxed); }
 
@@ -555,10 +450,11 @@ core::arch::global_asm!(
     r#"
     .section .text
     // fn switch_context(old_sp, new_sp, old_fpu, new_fpu, *meta)
-    //   x0=old_sp  x1=new_sp  x2/x3 unused  x4=*meta
-    // Saves callee-saved x19..x30 + sp into *old_sp, installs new_sp, restores.
-    // (aarch64 has no FXSAVE/TSS/GS; FXSAVE region is just the FP regs to save — left
-    //  to a later FPU stage; the GPR/SP switch is what task switching needs.)
+    //   x0=old_sp  x1=new_sp  x2=old_fpu  x3=new_fpu  x4=*meta
+    // Saves callee-saved x19..x30 + sp into *old_sp, the 32 q-registers
+    // (v0..v31) + FPSR + FPCR into *old_fpu, installs new_sp, restores the
+    // incoming task's FP/SIMD state from *new_fpu. CPACR_EL1.FPEN=0b11 is set
+    // at boot so these EL1 accesses are legal.
     .global switch_context
 switch_context:
     sub sp, sp, #(13*8)
@@ -570,6 +466,27 @@ switch_context:
     stp x29, x30, [sp, #16*5]
     mov x9, sp
     str x9, [x0]          // *old_sp = current sp
+    // Save outgoing FP/SIMD: 32 x 128-bit q regs (512 bytes) + FPSR/FPCR.
+    stp q0,  q1,  [x2, #0]
+    stp q2,  q3,  [x2, #32]
+    stp q4,  q5,  [x2, #64]
+    stp q6,  q7,  [x2, #96]
+    stp q8,  q9,  [x2, #128]
+    stp q10, q11, [x2, #160]
+    stp q12, q13, [x2, #192]
+    stp q14, q15, [x2, #224]
+    stp q16, q17, [x2, #256]
+    stp q18, q19, [x2, #288]
+    stp q20, q21, [x2, #320]
+    stp q22, q23, [x2, #352]
+    stp q24, q25, [x2, #384]
+    stp q26, q27, [x2, #416]
+    stp q28, q29, [x2, #448]
+    stp q30, q31, [x2, #480]
+    mrs x10, fpsr
+    mrs x11, fpcr
+    str x10, [x2, #512]
+    str x11, [x2, #520]
     mov sp, x1            // switch to new task's stack
     // Load the incoming task's address space from SwitchMeta[0] (cr3/TTBR0), if set.
     // This makes each task run in its own page tables after a switch (EL0 context
@@ -587,6 +504,28 @@ switch_context:
     cbz x9, 2f
     msr tpidr_el0, x9
 2:
+    // Restore incoming FP/SIMD state from *new_fpu (x3 was preserved through
+    // the ttbr0/tpidr loads, which only touch x9).
+    ldp q0,  q1,  [x3, #0]
+    ldp q2,  q3,  [x3, #32]
+    ldp q4,  q5,  [x3, #64]
+    ldp q6,  q7,  [x3, #96]
+    ldp q8,  q9,  [x3, #128]
+    ldp q10, q11, [x3, #160]
+    ldp q12, q13, [x3, #192]
+    ldp q14, q15, [x3, #224]
+    ldp q16, q17, [x3, #256]
+    ldp q18, q19, [x3, #288]
+    ldp q20, q21, [x3, #320]
+    ldp q22, q23, [x3, #352]
+    ldp q24, q25, [x3, #384]
+    ldp q26, q27, [x3, #416]
+    ldp q28, q29, [x3, #448]
+    ldp q30, q31, [x3, #480]
+    ldr x10, [x3, #512]
+    ldr x11, [x3, #520]
+    msr fpsr, x10
+    msr fpcr, x11
     // At EL1h, sp IS sp_el1; the mov sp,x1 above already installed the incoming
     // task's kernel stack. Writing sp_el1 here would trap (EC=0 undefined).
     ldp x19, x20, [sp, #16*0]
@@ -650,6 +589,47 @@ switch_context:
     sd s11, 96(sp)
     mv t0, sp
     sd t0, 0(a0)         // *old_sp = current sp
+    // Save outgoing FP state (f0..f31, fcsr, frm) into *old_fpu (a2) when the
+    // FPU is enabled (mstatus.FS != 0; cpu::enable_fpu sets FS=Dirty).
+    csrr t0, mstatus
+    srli t0, t0, 13
+    andi t0, t0, 3
+    beqz t0, .Lrv_fp_saved
+    fsd f0,   0(a2)
+    fsd f1,   8(a2)
+    fsd f2,  16(a2)
+    fsd f3,  24(a2)
+    fsd f4,  32(a2)
+    fsd f5,  40(a2)
+    fsd f6,  48(a2)
+    fsd f7,  56(a2)
+    fsd f8,  64(a2)
+    fsd f9,  72(a2)
+    fsd f10, 80(a2)
+    fsd f11, 88(a2)
+    fsd f12, 96(a2)
+    fsd f13,104(a2)
+    fsd f14,112(a2)
+    fsd f15,120(a2)
+    fsd f16,128(a2)
+    fsd f17,136(a2)
+    fsd f18,144(a2)
+    fsd f19,152(a2)
+    fsd f20,160(a2)
+    fsd f21,168(a2)
+    fsd f22,176(a2)
+    fsd f23,184(a2)
+    fsd f24,192(a2)
+    fsd f25,200(a2)
+    fsd f26,208(a2)
+    fsd f27,216(a2)
+    fsd f28,224(a2)
+    fsd f29,232(a2)
+    fsd f30,240(a2)
+    fsd f31,248(a2)
+    frcsr t0
+    sd t0, 256(a2)
+.Lrv_fp_saved:
     mv sp, a1            // switch to new task's stack
     // Load incoming task's satp from meta.cr3 (0 = skip).
     ld t0, 0(a4)
@@ -664,6 +644,46 @@ switch_context:
     csrw satp, t1
     sfence.vma
 1:
+    // Restore incoming FP state from *new_fpu (a3) when the FPU is enabled.
+    csrr t0, mstatus
+    srli t0, t0, 13
+    andi t0, t0, 3
+    beqz t0, .Lrv_fp_restored
+    fld f0,   0(a3)
+    fld f1,   8(a3)
+    fld f2,  16(a3)
+    fld f3,  24(a3)
+    fld f4,  32(a3)
+    fld f5,  40(a3)
+    fld f6,  48(a3)
+    fld f7,  56(a3)
+    fld f8,  64(a3)
+    fld f9,  72(a3)
+    fld f10, 80(a3)
+    fld f11, 88(a3)
+    fld f12, 96(a3)
+    fld f13,104(a3)
+    fld f14,112(a3)
+    fld f15,120(a3)
+    fld f16,128(a3)
+    fld f17,136(a3)
+    fld f18,144(a3)
+    fld f19,152(a3)
+    fld f20,160(a3)
+    fld f21,168(a3)
+    fld f22,176(a3)
+    fld f23,184(a3)
+    fld f24,192(a3)
+    fld f25,200(a3)
+    fld f26,208(a3)
+    fld f27,216(a3)
+    fld f28,224(a3)
+    fld f29,232(a3)
+    fld f30,240(a3)
+    fld f31,248(a3)
+    ld t0, 256(a3)
+    fscsr t0
+.Lrv_fp_restored:
     // Point mscratch at THIS task's kernel-stack top so a trap taken while it
     // runs builds its TrapFrame on its own stack. Without this every task shared
     // one _exc_stack_top, so a preempting task's trap overwrote the previous
@@ -706,16 +726,8 @@ extern "C" {
 #[no_mangle]
 pub extern "C" fn task_bootstrap() -> ! {
     // Reached after switch_context dispatches this task on whatever core runs it.
-    // If that core is not the BSP, a user task is being dispatched on an AP.
-    if crate::smp::this_cpu() != 0 {
-        AP_USER_OK.store(true, Ordering::SeqCst);
-    }
     let me = cur();
     let (cr3, entry, user_rsp, start_arg, tf) = { let t = task(me); (t.cr3, t.entry, t.user_rsp, t.start_arg, t.trap_frame) };
-    // Record that a user task is entering ring-3, and on which core.
-    if crate::smp::this_cpu() != 0 {
-        AP_USER_OK.store(true, Ordering::SeqCst);
-    }
     // A task with a bound shared trap-frame page starts from that FULL register
     // frame (fork/exec/signal need all GPRs, not just entry/stack/arg). The
     // handler fills the frame before the first resume.
@@ -1213,7 +1225,6 @@ pub fn preempt(from_user: bool) {
     if me != 0 && !AP_READY[me & (MAX_CORES - 1)].0.load(Ordering::Relaxed) {
         return;
     }
-    PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
     schedule();
 }
 
@@ -1230,7 +1241,6 @@ pub fn kill_current() -> ! {
         let _l = crate::sync::sched_lock();
         let c = cur();
         if c != 0 {
-            TASKS_EXITED.fetch_add(1, Ordering::SeqCst);
             // `c` is RUNNING (we are it), so it is on NO endpoint queue — a blocked
             // task is the only kind enqueued. Skipping the all-endpoints scan avoids
             // mutating other cores' endpoint queues under this core's lock.
@@ -1309,9 +1319,20 @@ pub fn fault_current(addr: u64, rip: u64, err: u64) {
     {
         let _l = crate::sync::SCHED.lock();
         if c != 0 {
-            TASKS_EXITED.fetch_add(1, Ordering::SeqCst);
             dequeue_from_eps_locked(c);
             task_mut(c).state = ST_DEAD;
+            kill_descendants_locked(c);
+            // Wake a parent blocked in wait() so it does not hang forever on a
+            // child that faulted; report a distinctive non-zero exit status.
+            let p = task(c).parent;
+            if p >= 0 {
+                let pt = task_mut(p as usize);
+                if pt.state == ST_BLOCKED && pt.blk_kind == BLK_WAIT {
+                    pt.result = u64::MAX;
+                    pt.state = ST_RUNNABLE;
+                    rq_enqueue_locked(p as usize);
+                }
+            }
         }
     }
     schedule();
@@ -1527,7 +1548,6 @@ pub fn kill_task(tid: usize) -> bool {
     if t.state == ST_UNUSED || t.state == ST_DEAD {
         return false;
     }
-    TASKS_EXITED.fetch_add(1, Ordering::SeqCst);
     dequeue_from_eps_locked(tid);
     t.exit_code = t.exit_code.wrapping_add(0); // keep any recorded code
     // Liveness: if this task had RECEIVED a Call and not yet replied, the caller
@@ -1557,6 +1577,19 @@ pub fn kill_task(tid: usize) -> bool {
             rq_enqueue_locked(caller);
         }
     }
+    // A parent blocked in wait() must be woken when its child is killed (or
+    // faults / exits), otherwise it would block forever.
+    {
+        let p = task(tid).parent;
+        if p >= 0 {
+            let pt = task_mut(p as usize);
+            if pt.state == ST_BLOCKED && pt.blk_kind == BLK_WAIT {
+                pt.result = task(tid).exit_code as u64;
+                pt.state = ST_RUNNABLE;
+                rq_enqueue_locked(p as usize);
+            }
+        }
+    }
     // Zone/subtree teardown: when a task dies, its children are killed too (their
     // own children are killed recursively). This is what makes a zone manager's
     // death reclaim its whole zone subtree — no orphan tasks left behind, and a
@@ -1574,7 +1607,6 @@ fn kill_children_locked(tid: usize) {
         if !is_child { continue; }
         let st = task(i).state;
         if st == ST_UNUSED || st == ST_DEAD { continue; }
-        TASKS_EXITED.fetch_add(1, Ordering::SeqCst);
         dequeue_from_eps_locked(i);
         {
             let c = task_mut(i);
@@ -1986,7 +2018,6 @@ pub fn task_run_info(tid: usize) -> (u64,u64,u64,u64) { let n = task(tid); (n.cr
 pub unsafe fn ap_prepare(core: usize, tid: usize, kstack_top: u64) {
     CUR_BY_CORE[core & (MAX_CORES - 1)].0 = tid;
     gdt::set_rsp0_for(core, kstack_top);
-    AP_LAST_TID.store(tid as u64, Ordering::SeqCst);
 }
 pub unsafe fn ap_enter(cr3: u64, pcid: u16, entry: u64, user_rsp: u64, start_arg: u64) -> ! { paging::load_cr3_pcid(cr3, pcid); user::enter_user_iretq(cr3, entry, user_rsp, start_arg) }
 pub fn run_task_on_core(core: usize, tid: usize) {
@@ -1997,7 +2028,6 @@ pub fn run_task_on_core(core: usize, tid: usize) {
         gdt::set_rsp0_for(core, kstack_top);
         paging::load_cr3_pcid(cr3, pcid);
     }
-    AP_LAST_TID.store(tid as u64, Ordering::SeqCst);
     unsafe { user::enter_user_iretq(cr3, entry, user_rsp, start_arg) }
 }
 

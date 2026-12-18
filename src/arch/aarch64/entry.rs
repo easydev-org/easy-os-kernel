@@ -249,12 +249,6 @@ pub extern "C" fn svc_handler(f: &mut TrapFrame) -> *mut TrapFrame {
     // NOTE: on this CPU/qemu config, SVC delivers ELR_EL1 = svc_address + 4 (already the
     // next instruction), so we must NOT add 4 again — doing so skipped the instruction
     // after every syscall (the root cause of syscall-state corruption).
-    if num == 20 {
-        unsafe {
-            if ret == 0x1234 { crate::serial::write_str("MK_ARM_EL0_PING_OK\n"); }
-            else { crate::serial::write_str("MK_ARM_EL0_PING_BAD\n"); }
-        }
-    }
     // Return the frame pointer so RESTORE_FRAME's `mov sp,x0` uses the correct
     // on-stack TrapFrame even if dispatch/*switch* clobbered x0.
     f as *mut TrapFrame
@@ -318,9 +312,7 @@ pub extern "C" fn kmain_arm() -> ! {
         crate::platform::set_dtb(0x4800_0000);
         crate::serial::write_str("[mk-arm] virtio slots=");
         crate::serial::write_u32(crate::platform::slot_count() as u32);
-        crate::serial::write_str(" heap=");
-        crate::serial::write_str(if crate::heap::selftest() { "PASS" } else { "FAIL" });
-        crate::serial::write_str("\n");
+
         crate::serial::write_str("\nRUST-MK-ARM-OK\n");
         el0_ping_selftest();
     }
@@ -343,20 +335,8 @@ pub extern "C" fn el0_ping_selftest() -> ! {
             loop { crate::arch::idle_halt(); }
         }
         None => {
-            crate::serial::write_str("[mk-arm] no initrd; running PING selftest\n");
-            use crate::arch::aarch64::paging as pg;
-            unsafe {
-                let code: [u32; 3] = [0xD2800028 /* mov x8,#20 = SYS_PING */, 0xD4000001, 0x1400_0000];
-                let frame = pg::alloc_frame_zeroed().unwrap_or(0);
-                let dst = frame as *mut u32;
-                for (i, w) in code.iter().enumerate() { core::ptr::write_volatile(dst.add(i), *w); }
-                let uva: u64 = 0x80_0000_0000;
-                let root = pg::new_kernel_space();
-                let _ = pg::map_user_low(root, uva, frame);
-                let stk = pg::alloc_frame_zeroed().unwrap_or(frame);
-                let _ = pg::map_user_low(root, 0x80_0020_0000, stk);
-                crate::arch::aarch64::user::enter_user_iretq(root, uva, 0x80_0020_1000 - 16, 0);
-            }
+            crate::serial::write_str("[mk-arm] no initrd; idle\n");
+            loop { crate::arch::idle_halt(); }
         }
     }
 }

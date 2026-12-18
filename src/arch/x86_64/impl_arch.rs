@@ -34,6 +34,9 @@ impl Arch for X86_64 {
         if perms & map::USER != 0 {
             flags |= crate::paging::PTE_USER;
         }
+        if perms & map::EXEC == 0 {
+            flags |= crate::paging::PTE_NX;
+        }
         crate::paging::map_page(space, vaddr, paddr, flags);
     }
     fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, size: u64) -> bool {
@@ -41,8 +44,13 @@ impl Arch for X86_64 {
         let mut flags = crate::paging::PTE_PRESENT;
         if perms & map::WRITE != 0 { flags |= crate::paging::PTE_WRITE; }
         if perms & map::USER != 0 { flags |= crate::paging::PTE_USER; }
+        if perms & map::EXEC == 0 { flags |= crate::paging::PTE_NX; }
         crate::paging::map_page_size(space, vaddr, paddr, flags, size)
     }
+    fn unmap_frame_sized(space: u64, frame: u64, size: u64) -> usize {
+        crate::paging::unmap_frame_sized(space, frame, size)
+    }
+    fn split_huge(space: u64, vaddr: u64) -> bool { crate::paging::split_huge(space, vaddr) }
     fn probe_mapped_size(space: u64, vaddr: u64) -> u64 {
         crate::paging::probe_mapped_size(space, vaddr)
     }
@@ -60,6 +68,7 @@ impl Arch for X86_64 {
         let mut flags = crate::paging::PTE_PRESENT;
         if perms & map::WRITE != 0 { flags |= crate::paging::PTE_WRITE; }
         if perms & map::USER != 0 { flags |= crate::paging::PTE_USER; }
+        if perms & map::EXEC == 0 { flags |= crate::paging::PTE_NX; }
         crate::paging::protect_va(space, vaddr, flags)
     }
     fn new_kernel_space() -> u64 {
@@ -86,7 +95,9 @@ impl Arch for X86_64 {
         crate::user::SHARED_VA_STRIDE
     }
 
-    fn slot_window(i: u64) -> Option<(u64, u64)> {
+    fn frame_va_base_2m() -> u64 { 0x82_0000_0000u64 }
+    fn frame_va_base_1g() -> u64 { 0x88_0000_0000u64 }
+        fn slot_window(i: u64) -> Option<(u64, u64)> {
         crate::platform::slot_window(i)
     }
     fn counter() -> u64 {

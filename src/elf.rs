@@ -136,6 +136,30 @@ pub fn layout(bytes: &[u8]) -> Result<(u64, u64, u64, usize), ElfError> {
     parse_span(bytes)
 }
 
+/// OR of ELF `p_flags` (PF_X=1, PF_W=2, PF_R=4) of every PT_LOAD segment that
+/// overlaps the 4 KiB page containing `vaddr`. Page granularity matters: a
+/// linker may put the start of .text (or .data) in the same page as the tail of
+/// another segment, so a page inherits the OR of all segments touching it.
+pub fn flags_at(bytes: &[u8], vaddr: u64) -> u32 {
+    if bytes.len() < core::mem::size_of::<ElfHeader>() { return 0; }
+    let hdr: ElfHeader = unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const ElfHeader) };
+    let ph_size = core::mem::size_of::<ProgramHeader>();
+    let page = vaddr & !0xfff;
+    let page_end = page + 0x1000;
+    let mut f = 0u32;
+    for i in 0..hdr.e_phnum as usize {
+        let ph: ProgramHeader = unsafe {
+            core::ptr::read_unaligned((bytes.as_ptr() as usize + hdr.e_phoff as usize + i * ph_size) as *const ProgramHeader)
+        };
+        if ph.p_type != PT_LOAD || ph.p_memsz == 0 { continue; }
+        let seg_end = ph.p_vaddr.saturating_add(ph.p_memsz);
+        if page < seg_end && page_end > ph.p_vaddr {
+            f |= ph.p_flags;
+        }
+    }
+    f
+}
+
 /// Copy an ELF's PT_LOAD segments into `phys_dst`, preserving offsets relative
 /// to the link-time base. `phys_dst` must hold at least (end - base) bytes of
 /// contiguous physical memory. Returns (entry, base, end, segs).

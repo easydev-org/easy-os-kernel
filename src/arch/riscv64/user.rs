@@ -19,7 +19,7 @@ pub unsafe fn enter_user_frame(space: u64, frame: *const u64) -> ! {
         "fence.i",
         "mv t4, {f}",
         "ld t3, 248(t4)", "csrw mepc, t3",
-        "ld t3, 256(t4)", "csrw mstatus, t3",
+        "ld t3, 256(t4)", "li t5, 0x6000", "or t3, t3, t5", "csrw mstatus, t3",
         "ld x1, 0(t4)",
         "ld x2, 8(t4)",
         "ld x3, 16(t4)",
@@ -70,6 +70,7 @@ pub unsafe fn enter_user_iretq(space: u64, entry: u64, user_rsp: u64, arg: u64) 
     ms &= !(1u64 << 3);        // MIE = 0
     ms |= 1u64 << 7;           // MPIE = 1
     ms &= !(3u64 << 11);       // MPP = 0 (U)
+    ms |= 3u64 << 13;          // FS = Dirty (U-mode FP enabled)
     let satp: u64;
     core::arch::asm!("csrr {}, satp", out(reg) satp);
     core::arch::asm!(
@@ -115,7 +116,7 @@ pub fn build_from_segments(segs: &[crate::sched::Seg], _stack_top: u64) -> Optio
     let stack_phys = crate::pmm::alloc_contiguous(USER_STACK_PAGES as usize)?;
     let stack_lo = USER_STACK_TOP - stack_bytes;
     let mut o = 0u64;
-    while o < stack_bytes { let _ = pg::map_user_low(root, stack_lo + o, stack_phys + o); o += pg::PAGE; }
+    while o < stack_bytes { let _ = pg::map_user_ex(root, stack_lo + o, stack_phys + o, true, false); o += pg::PAGE; }
     crate::clock::map_into(root);
     Some(root)
 }
@@ -129,13 +130,19 @@ pub fn build(image: &[u8]) -> Option<(u64, u64)> {
     let frames = ((span + pg::PAGE - 1) / pg::PAGE) as usize;
     let phys = crate::pmm::alloc_contiguous(frames)?;
     let _ = crate::elf::load_into(image, phys).ok()?;
-    let mut off = 0u64;
-    while off < span { let _ = pg::map_user_low(root, base + off, phys + off); off += pg::PAGE; }
+    // Per-page permissions from PT_LOAD p_flags: W^X (code RX, data RW NX).
+    let mut va = base & !(pg::PAGE - 1);
+    let end_pg = (end + pg::PAGE - 1) & !(pg::PAGE - 1);
+    while va < end_pg {
+        let fl = crate::elf::flags_at(image, va);
+        let _ = pg::map_user_ex(root, va, phys + (va - base), fl & 2 != 0, fl & 1 != 0);
+        va += pg::PAGE;
+    }
     let stack_bytes = USER_STACK_PAGES * pg::PAGE;
     let stack_phys = crate::pmm::alloc_contiguous(USER_STACK_PAGES as usize)?;
     let stack_lo = USER_STACK_TOP - stack_bytes;
     let mut o = 0u64;
-    while o < stack_bytes { let _ = pg::map_user_low(root, stack_lo + o, stack_phys + o); o += pg::PAGE; }
+    while o < stack_bytes { let _ = pg::map_user_ex(root, stack_lo + o, stack_phys + o, true, false); o += pg::PAGE; }
     crate::clock::map_into(root);
     Some((root, entry))
 }
