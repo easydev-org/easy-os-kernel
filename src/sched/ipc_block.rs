@@ -1210,19 +1210,37 @@ pub fn map_frame_into(tid: usize, id: u64) -> Option<u64> {
     if cr3 == 0 {
         return None;
     }
-    // Deterministic, SIZE-ALIGNED VA slot per Frame object (seL4 Page_Map for
-    // a sized frame): 4 KiB frames in the shared-page window's high half, 2 MiB
-    // and 1 GiB frames in dedicated aligned windows so huge leaves never overlap
-    // shared pages or user images.
-    let va = match size {
-        0x20_0000 => crate::arch::frame_va_base_2m() + (id % 64) * 0x20_0000,
-        0x4000_0000 => crate::arch::frame_va_base_1g() + (id % 16) * 0x4000_0000,
-        _ => {
-            let slot = (id % 256) as u64;
-            crate::arch::shared_va_base() + 0x80 * crate::arch::shared_va_stride()
-                + slot * crate::arch::shared_va_stride()
-        }
+    // Unique, size-aligned VA per live FRAME_MAP. Frame objects are far more
+    // numerous than a fixed 256-slot id-modulo window (a linuxserver maps
+    // hundreds of guest pages at once), so a colliding slot would silently
+    // remap the VA to a DIFFERENT Frame: writes through a cached fva would
+    // corrupt the other frame (e.g. trap-frame page clobbered with code bytes)
+    // and the replaced frame would lose a mapping ref. Scan the window for a
+    // free VA, reusing the VA when it already maps this same Frame (idempotent
+    // re-map). FRAME_UNMAP clears the PTE, which frees the slot again.
+    let (base, stride, slots) = match size {
+        0x20_0000 => (crate::arch::frame_va_base_2m(), 0x20_0000u64, 512u64),
+        0x4000_0000 => (crate::arch::frame_va_base_1g(), 0x4000_0000u64, 16u64),
+        _ => (crate::arch::shared_va_base() + 0x80 * crate::arch::shared_va_stride(),
+              crate::arch::shared_va_stride(), 4096u64),
     };
+    let start = (id % slots) as u64;
+    let mut chosen = None;
+    for k in 0..slots {
+        let va = base + ((start + k) % slots) * stride;
+        let existing = crate::arch::probe_mapped_size(cr3, va);
+        if existing == 0 {
+            chosen = Some(va);
+            break;
+        }
+        if existing == size
+            && crate::arch::probe_paddr(cr3, va).map(|p| p & !0xfff) == Some(phys & !0xfff)
+        {
+            chosen = Some(va);
+            break;
+        }
+    }
+    let va = chosen?;
     // A Frame mapped into a task via FRAME_MAP is a live mapping too: count it so
     // destroying the Frame cap defers the physical free until FRAME_UNMAP.
     if crate::object::vspace_map_frame_into_root(cr3, id, va, size) {

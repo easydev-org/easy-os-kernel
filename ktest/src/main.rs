@@ -895,6 +895,46 @@ unsafe fn main() -> ! {
     let unmap_n = invoke0(inv(f4, FRAME_UNMAP));
     check(unmap_n >= 1, "frame_unmap");
 
+    // 7a) More live FRAME_MAPs than the old 256-slot id-modulo window: every
+    //     mapping must get its own VA and stay intact (a collision would alias
+    //     one frame over another and drop its mapping ref -> premature reuse).
+    {
+        let mut fr = [0u64; 300];
+        let mut va = [0u64; 300];
+        let mut ok = true;
+        for i in 0..300usize {
+            fr[i] = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+            if fr[i] == u64::MAX { ok = false; break; }
+            va[i] = invoke0(inv(fr[i], FRAME_MAP));
+            if va[i] == u64::MAX || va[i] == 0 { ok = false; break; }
+            *(va[i] as *mut u64) = 0xF000_0000_0000_0000 | (i as u64);
+        }
+        check(ok, "frame_map_many_create");
+        let mut distinct = true;
+        for i in 0..300usize {
+            for j in (i + 1)..300usize {
+                if va[i] == va[j] { distinct = false; }
+            }
+        }
+        check(distinct, "frame_map_many_distinct_vas");
+        let mut intact = true;
+        for i in 0..300usize {
+            if *(va[i] as *const u64) != (0xF000_0000_0000_0000 | (i as u64)) { intact = false; }
+        }
+        check(intact, "frame_map_many_no_alias");
+        for i in 0..300usize {
+            if fr[i] != u64::MAX { let _ = invoke0(inv(fr[i], FRAME_UNMAP)); }
+        }
+        // Destroying all the frames must still succeed (refcounts balanced).
+        let mut all_dead = true;
+        for i in 0..300usize {
+            if fr[i] != u64::MAX {
+                if invoke1(inv_root(OBJ_DESTROY), fr[i]) == u64::MAX { all_dead = false; }
+            }
+        }
+        check(all_dead, "frame_map_many_destroy");
+    }
+
     // 7b) Bad user pointers are rejected cleanly (kernel walks page tables;
     //     never dereferences an untrusted user VA, so no kernel fault/hang).
     let ep_bad = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);

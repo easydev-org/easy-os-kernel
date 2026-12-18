@@ -940,15 +940,18 @@ pub fn vspace_map(vspace_id: u64, frame_id: u64, vaddr: u64) -> bool {
 pub fn vspace_map_frame_into_root(root: u64, frame_id: u64, vaddr: u64, size: u64) -> bool {
     let phys = match frame_info(frame_id) { Some(p) => p, None => return false };
     let perms = crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER;
-    // Overwrite an existing same-size leaf, refuse cross-size overlap (no
-    // implicit split), exactly like vspace_map_rights.
+    // Refuse cross-size overlap (no implicit split), and never overwrite a
+    // mapping of a DIFFERENT frame: FRAME_MAP requires a free or same-frame VA
+    // (map_frame_into picks one). Silently replacing another frame's PTE would
+    // alias that frame's VA to this one and drop its mapping ref.
     let existing = crate::arch::probe_mapped_size(root, vaddr);
     if existing != 0 {
         if existing != size { return false; }
-        if let Some(old) = crate::arch::probe_paddr(root, vaddr) {
-            if let Some(old_id) = frame_id_by_phys(old) { bump_frame_refs(old_id, -1); }
-        }
-        if !crate::arch::unmap_va(root, vaddr) { return false; }
+        let same = crate::arch::probe_paddr(root, vaddr)
+            .map(|p| p & !0xfff) == Some(phys & !0xfff);
+        if !same { return false; }
+        // Idempotent re-map of the same Frame: keep the existing mapping/ref.
+        return true;
     }
     if !crate::arch::map_page_size(root, vaddr, phys, perms, size) { return false; }
     bump_frame_refs(frame_id, 1);
