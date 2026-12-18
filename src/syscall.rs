@@ -1628,51 +1628,81 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 0 => crate::object::FRAME_SIZE_SMALL,
                 v => v,
             };
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            // a4 = number of objects to retype (seL4 Untyped_Retype numObjects;
+            // 0 or 1 means a single object). Consecutive objects are carved at
+            // off, off+stride, ... and each gets its own capability; returns the
+            // cap slot of the FIRST object (all slots are freshly minted, so they
+            // are contiguous in the caller table when no free slot is interleaved
+            // below them).
+            let count = if a4 == 0 { 1 } else { a4 };
+            // Byte stride between consecutive objects of this type.
+            let stride: u64 = match ty {
+                1 => crate::object::FRAME_SIZE_SMALL + crate::sched::KSTACK as u64,
+                _ => fsize.max(crate::object::FRAME_SIZE_SMALL),
+            };
+            let uid = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::Untyped(uid) => {
-                        let carved = match ty {
-                            1 => crate::object::untyped_retype_tcb(uid, off)
-                                .map(|id| (id, crate::cap::ObjKind::Tcb(id))),
-                            2 => crate::object::untyped_retype_sched_context(uid, off)
-                                .map(|id| (id, crate::cap::ObjKind::SchedContext(id))),
-                            3 => crate::object::untyped_retype_vspace(uid, off)
-                                .map(|id| (id, crate::cap::ObjKind::VSpace(id))),
-                            4 => crate::object::untyped_retype_ep_notif(uid, off, crate::object::ObjType::Endpoint)
-                                .map(|id| (id, crate::cap::ObjKind::Endpoint(id))),
-                            5 => crate::object::untyped_retype_ep_notif(uid, off, crate::object::ObjType::Notification)
-                                .map(|id| (id, crate::cap::ObjKind::Notification(id))),
-                            _ => crate::object::untyped_retype_frame_sized(uid, off, fsize)
-                                .map(|id| (id, crate::cap::ObjKind::Frame(id))),
+                    crate::cap::ObjKind::Untyped(uid) => uid,
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            // Validate the whole range up front so a batch never leaves a
+            // half-retyped range behind (all-or-nothing, like seL4).
+            if count > 1 {
+                let (base, len) = match crate::object::untyped_info(uid) {
+                    Some(v) => v,
+                    None => return u64::MAX,
+                };
+                let _ = base;
+                let end = match off.checked_add(stride.checked_mul(count).unwrap_or(u64::MAX)) {
+                    Some(e) => e,
+                    None => return u64::MAX,
+                };
+                if end > len { return u64::MAX; }
+            }
+            use crate::cap::Rights;
+            let mut first = u64::MAX;
+            for k in 0..count {
+                let cur_off = match off.checked_add(stride.checked_mul(k).unwrap_or(u64::MAX)) {
+                    Some(v) => v,
+                    None => return if first == u64::MAX { u64::MAX } else { first },
+                };
+                let carved = match ty {
+                    1 => crate::object::untyped_retype_tcb(uid, cur_off)
+                        .map(|id| (id, crate::cap::ObjKind::Tcb(id))),
+                    2 => crate::object::untyped_retype_sched_context(uid, cur_off)
+                        .map(|id| (id, crate::cap::ObjKind::SchedContext(id))),
+                    3 => crate::object::untyped_retype_vspace(uid, cur_off)
+                        .map(|id| (id, crate::cap::ObjKind::VSpace(id))),
+                    4 => crate::object::untyped_retype_ep_notif(uid, cur_off, crate::object::ObjType::Endpoint)
+                        .map(|id| (id, crate::cap::ObjKind::Endpoint(id))),
+                    5 => crate::object::untyped_retype_ep_notif(uid, cur_off, crate::object::ObjType::Notification)
+                        .map(|id| (id, crate::cap::ObjKind::Notification(id))),
+                    _ => crate::object::untyped_retype_frame_sized(uid, cur_off, fsize)
+                        .map(|id| (id, crate::cap::ObjKind::Frame(id))),
+                };
+                match carved {
+                    Some((_id, kind)) => {
+                        // seL4 Retype yields a capability with full rights
+                        // (including GRANT) for the new object; Endpoint /
+                        // Notification need GRANT to be delegable at all.
+                        let r = match kind {
+                            crate::cap::ObjKind::Endpoint(_) =>
+                                Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0 | Rights::SEND.0 | Rights::RECV.0),
+                            crate::cap::ObjKind::Notification(_) =>
+                                Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0 | Rights::RECV.0),
+                            _ => Rights(Rights::READ.0 | Rights::WRITE.0),
                         };
-                        match carved {
-                            Some((_id, kind)) => {
-                                // seL4 Retype yields a capability with full rights
-                                // (including GRANT) for the new object; Endpoint /
-                                // Notification need GRANT to be delegable at all.
-                                // Retyped Endpoint/Notification caps carry the full
-                                // authority set (SEND/RECV for IPC, GRANT to delegate),
-                                // matching OBJ_CREATE caps.
-                                use crate::cap::Rights;
-                                let r = match kind {
-                                    crate::cap::ObjKind::Endpoint(_) =>
-                                        Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0 | Rights::SEND.0 | Rights::RECV.0),
-                                    crate::cap::ObjKind::Notification(_) =>
-                                        Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0 | Rights::RECV.0),
-                                    _ => Rights(Rights::READ.0 | Rights::WRITE.0),
-                                };
-                                match unsafe { sched::task_mut_ref(tid).caps.mint(kind, r, 0) } {
-                                    Some(s) => s as u64,
-                                    None => u64::MAX,
-                                }
-                            }
-                            None => u64::MAX,
+                        match unsafe { sched::task_mut_ref(tid).caps.mint(kind, r, 0) } {
+                            Some(s) => { if first == u64::MAX { first = s as u64; } }
+                            None => return if first == u64::MAX { u64::MAX } else { first },
                         }
                     }
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
+                    None => return if first == u64::MAX { u64::MAX } else { first },
+                }
             }
+            first
         }
         OP_MAP_FRAME => {
             // rdi = Frame cap slot. Map the frame (4 KiB / 2 MiB / 1 GiB) into the

@@ -451,6 +451,12 @@ its previous contents.
     slot hint; `CapTable::mint_full` scans from `next_free` (moved back on every
     revoke/delete/move) instead of slot 0. Creating N frames is O(N) rather than
     O(N^2) in both tables; the hint is reset whenever a slot is freed.
+  - **Batched `UNTYPED_RETYPE` (seL4 `numObjects`).** The 4th argument `a4` is
+    the number of objects to carve (0/1 = one): consecutive objects at
+    `off + k*stride` (stride = frame size, or 4 KiB + KSTACK for TCBs) are
+    each given their own capability and the invocation returns the cap slot of
+    the first. The whole range is validated up front, so an out-of-range batch
+    creates nothing.
   - **Untyped retype of Endpoint / Notification (seL4 objects from untyped).**
     `UNTYPED_RETYPE` type 4 creates an Endpoint, type 5 a Notification, backed
     by one reserved (zeroed) untyped page; destroying the object clears its

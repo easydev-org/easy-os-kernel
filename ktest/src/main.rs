@@ -1944,6 +1944,57 @@ unsafe fn main() -> ! {
         check(epu3 != u64::MAX, "retype_ep_after_urevoke");
     }
 
+    // 8c5) Batched Untyped_Retype (seL4 numObjects, a4): carve N consecutive
+    //      objects in one invoke, each with its own cap; all-or-nothing range
+    //      validation; the caller may use the cap slots first..first+N-1.
+    {
+        let utb = invoke1(inv_root(UNTYPED_CREATE), 16);
+        check(utb != u64::MAX, "bretype_untyped");
+        // 4 consecutive 4 KiB frames at offset 0 in one call.
+        let first = invoke4(inv(utb, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 4);
+        check(first != u64::MAX, "bretype_4frames");
+        let mut ids = [0u64; 4];
+        let mut ok = true;
+        for k in 0..4usize {
+            let slot = first + k as u64;
+            ids[k] = invoke0(inv(slot, CAP_OBJID));
+            if ids[k] == u64::MAX { ok = false; }
+            for j in 0..k { if ids[j] == ids[k] { ok = false; } }
+        }
+        check(ok, "bretype_4frames_distinct_caps");
+        // Every frame is usable: FRAME_MAP gives a distinct VA and is writable.
+        let mut vas = [0u64; 4];
+        let mut mapok = true;
+        for k in 0..4usize {
+            vas[k] = invoke0(inv(first + k as u64, FRAME_MAP));
+            if vas[k] == u64::MAX || vas[k] == 0 { mapok = false; }
+        }
+        check(mapok, "bretype_4frames_map");
+        for k in 0..4usize { *(vas[k] as *mut u64) = 0xB000 + k as u64; }
+        let mut rwok = true;
+        for k in 0..4usize {
+            if *(vas[k] as *const u64) != 0xB000 + k as u64 { rwok = false; }
+            let _ = invoke0(inv(first + k as u64, FRAME_UNMAP));
+        }
+        check(rwok, "bretype_4frames_rw_distinct");
+        // Out-of-range batch (8 frames would exceed 16 pages - 8 already used):
+        // refused without creating partial objects.
+        let bad = invoke4(inv(utb, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 32);
+        check(bad == u64::MAX, "bretype_out_of_range_refused");
+        // Batch of 2 Endpoints at 8 pages.
+        let epfirst = invoke4(inv(utb, UNTYPED_RETYPE), 8 * FRAME_SIZE_4K, RT_ENDPOINT, 0, 2);
+        check(epfirst != u64::MAX, "bretype_2endpoints");
+        let e0 = invoke0(inv(epfirst, CAP_OBJID));
+        let e1 = invoke0(inv(epfirst + 1, CAP_OBJID));
+        check(e0 != u64::MAX && e1 != u64::MAX && e0 != e1, "bretype_2endpoints_distinct");
+        // Single-object retype with count=0 behaves like count=1 (backward compat).
+        let one = invoke4(inv(utb, UNTYPED_RETYPE), 12 * FRAME_SIZE_4K, RT_FRAME, FRAME_SIZE_4K, 0);
+        check(one != u64::MAX, "bretype_count0_is_one");
+        // Untyped_Revoke reclaims every object created by the batch.
+        let rn = invoke0(inv(utb, UNTYPED_REVOKE));
+        check(rn >= 7, "bretype_revoke_count");
+    }
+
     // 8d) SharedRegion: kernel-chosen create/map/phys/frame/pages + untyped carve.
     let rgn = invoke3(inv_root(REGION_CREATE), 4, u64::MAX, 0);
     check(rgn != u64::MAX, "region_create");
