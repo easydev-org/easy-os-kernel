@@ -22,8 +22,8 @@ The kernel's authority model is capabilities, not uid/root/paths.
 | **M7** | User-mode random resource server: client reaches it only via endpoint capabilities, over blocking IPC | ✅ |
 | **M8** | First-class kernel objects (endpoint/shared page): create/destroy, object-triggered revocation across all task tables | ✅ |
 | **M9** | Capability derivation tree + recursive revoke (seL4 `cteRevoke` semantics) | ✅ |
-| **M10** | Declarative capability topology + atomic switch: plan reconcile (mint/revoke/unchanged), idempotent re-apply | ✅ |
-| **M11** | Two-phase atomic apply (plan-first, reject-on-infeasible, no partial effects) + `SYS_TOPO_APPLY` user-space interface | ✅ |
+| **M10** | Declarative capability topology + atomic switch (archived; declarative policy now lives in ring 3: `manifest` + `init_rs`, see `docs/KERNEL-ABI.md`) | ↪ userland |
+| **M11** | Two-phase atomic apply + `SYS_TOPO_APPLY` user-space interface (archived with the in-kernel topology module) | ↪ userland |
 | **M12** | Shared-page objects bound to physical frames; zero-copy mapping into multiple tasks (`SYS_SHARED_MAP`) | ✅ |
 | **M13** | `fs` resource server (ring-3 ramdisk) serving files through the shared-page data plane; IPC carries only request/length | ✅ |
 | **M14** | Destroy unmaps a shared page's frame from all address spaces before freeing (no dangling mapping); task exit no longer frees foreign frames | ✅ |
@@ -66,7 +66,6 @@ src/sched.rs  Preemptive/cooperative scheduler, per-task kernel stacks +
 src/timer.rs  8259 PIC remap + 8254 PIT programming for IRQ0 preemption.
 src/clock.rs  Shared read-only clock page (vDSO-style) + mapping into tasks.
 src/object.rs First-class kernel objects + lifecycle (create/destroy/revoke).
-src/topology.rs Declarative capability topology + atomic switch (plan reconcile).
 src/platform.rs Platform description only: the virtio-mmio window fact + slot
               enumeration (reads MAGIC/DEVICE_ID to build a device tree).
 (no src/virtio.rs — the kernel contains no device drivers)
@@ -258,7 +257,7 @@ by adding methods or writing ring-3 servers, not by growing the syscall table.
 - **Networking as a capability (M27/M28):** a polled virtio-net driver (legacy
   v1 layout, TX + RX queues) lets a ring-3 network server transmit and poll for
   Ethernet frames. A client writes a frame into a shared page and asks the server
-  over IPC; the server sends it with `SYS_NET_SEND(net, len, page)`, gated by a
+  over IPC; the ring-3 netstack server sends it through its device capability (archived M27/M28 ABI v1 name: `SYS_NET_SEND`), gated by a
   `Net` capability. TX is verified via a pcap dump; RX is implemented (buffers
   posted, used-ring polled) and runs safely, though the available QEMU netdev
   setups in CI do not inject a reply frame.
@@ -266,18 +265,13 @@ by adding methods or writing ring-3 servers, not by growing the syscall table.
   with a socket-netdev peer that injects an ARP reply; the guest's virtio-net RX
   ring receives it and the client verifies it (this required using the legacy
   10-byte virtio-net header, not the modern 12).
-- **Declarative topology + atomic switch (M10):** instead of imperatively minting
-  and revoking, a caller declares the *desired* set of `Grant { task, object,
-  rights }` and `topology::apply()` reconciles every live capability table to it:
-  satisfied grants are left untouched (the server keeps running — no restart),
-  missing ones are minted, stale ones revoked. Re-applying the same plan is a
-  no-op (idempotent). Only the deltas move. This is "declarative config →
-  capability diff → atomic switch" made executable.
-- **Two-phase atomic apply + user interface (M11):** `apply_atomic()` plans the
-  whole action set read-only first (validating task ids and mint capacity) and
-  only then commits; if the plan is infeasible it is rejected with **zero partial
-  effects**. User space drives it via `SYS_TOPO_APPLY` (a pointer to an array of
-  `[tid, kind, id, rights]` grants), so a config service can own the switch.
+- **Declarative configuration is ring-3 policy.** The earlier in-kernel
+  declarative topology prototype (M10/M11: `topology::apply`, `SYS_TOPO_APPLY`,
+  generations) was archived; the kernel only offers the capability primitives
+  (`CAP_COPY/DERIVE/REVOKE`). The declarative layer is now the user-space
+  `manifest` crate + `init_rs` (desired state, reconcile loop, generations,
+  switch/rollback) and `zonemgr_rs` (per-zone fragments with quotas) — see the
+  userland `docs/declarative.md`.
 - **Capability = authority.** Slots are per-object handles; `derive` only weakens
   rights (`GRANT` required, no amplification). `revoke` empties the slot.
 - **IPC is capability-gated.** Sending requires `SEND`; a read-only derived cap
@@ -299,10 +293,8 @@ by adding methods or writing ring-3 servers, not by growing the syscall table.
 - ~~**M8**~~: ✅ first-class kernel objects with create/destroy + object-triggered
   revocation across task tables.
 - ~~**M9**~~: ✅ capability derivation tree + recursive revoke (seL4 `cteRevoke`).
-- ~~**M10**~~: ✅ declarative capability topology + atomic switch (plan reconcile:
-  mint/revoke/unchanged, idempotent re-apply, only deltas move).
-- ~~**M11**~~: ✅ two-phase atomic apply (plan all actions first, reject on
-  infeasible with zero partial effects) + `SYS_TOPO_APPLY` user-space interface.
+- ~~**M10/M11**~~: ↪ archived; declarative configuration moved to ring 3
+  (`manifest` crate + `init_rs` reconcile/generations in easy-os-userland).
 - ~~**M12**~~: ✅ shared-page objects bound to physical frames, mapped zero-copy
   into multiple tasks (`SYS_SHARED_MAP`); data never crosses IPC.
 - ~~**M13**~~: ✅ `fs` resource server (ring-3 ramdisk) serving files through the
