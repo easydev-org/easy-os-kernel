@@ -401,7 +401,10 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         SYS_RECVV => op(tid, OP_RECVV, a0, a1, a2, a3, a4),
         SYS_RECVV_NB => op(tid, OP_RECVV_NB, a0, a1, a2, a3, a4),
         SYS_CALL_TIMEOUT => op(tid, OP_CALL_TIMEOUT, a0, a1, a2, a3, a4),
-        SYS_CALL_STATUS => op(tid, OP_CALL_STATUS, a0, a1, a2, a3, a4),
+        // OP_CALL_STATUS (121) is an internal opcode. The old dispatch passed
+        // SYS_CALL_STATUS (=14) as the opcode, which is another internal op and
+        // never reached the call_status read (SYS_CALL_STATUS always returned 0).
+        SYS_CALL_STATUS => op(tid, OP_CALL_STATUS, 0, 0, 0, 0, 0),
         SYS_NOTIFY => op(tid, OP_NOTIFY, a0, a1, a2, a3, a4),
         SYS_WAIT_NOTIFY => op(tid, OP_WAIT_NOTIFY, a0, a1, a2, a3, a4),
         SYS_NOTIFY_TRY => op(tid, OP_NOTIFY_TRY, a0, a1, a2, a3, a4),

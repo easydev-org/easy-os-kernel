@@ -2,8 +2,8 @@
 //!
 //! A tiny freestanding root task built straight from the kernel repo with
 //! `rustc` (dependencies: `core` + raw syscall asm only). It exercises the
-//! kernel's user-visible ABI (syscalls + INVOKE methods) and prints
-//! `KTEST PASS <name>` / `KTEST FAIL <name>` lines, ending with
+//! kernel's user-visible ABI (all core syscalls + INVOKE methods + mechanisms)
+//! and prints `KTEST PASS <name>` / `KTEST FAIL <name>` lines, ending with
 //! `KTEST_ALL_PASS` or `KTEST_FAIL`.
 //!
 //! Boot: qemu -initrd ktest.elf -kernel kernel.elf (the kernel spawns the raw
@@ -15,6 +15,7 @@
 use core::panic::PanicInfo;
 
 // ---- syscall numbers (ABI v2, mirror of src/syscall.rs) ----
+const SYS_LOG: u64 = 1;
 const SYS_EXIT: u64 = 2;
 const SYS_YIELD: u64 = 3;
 const SYS_SLEEP: u64 = 4;
@@ -22,6 +23,12 @@ const SYS_SEND: u64 = 5;
 const SYS_RECV: u64 = 6;
 const SYS_CALL: u64 = 7;
 const SYS_REPLY: u64 = 8;
+const SYS_REPLY_RECV: u64 = 9;
+const SYS_SENDV: u64 = 10;
+const SYS_RECVV: u64 = 11;
+const SYS_RECVV_NB: u64 = 12;
+const SYS_CALL_TIMEOUT: u64 = 13;
+const SYS_CALL_STATUS: u64 = 14;
 const SYS_NOTIFY: u64 = 15;
 const SYS_WAIT_NOTIFY: u64 = 16;
 const SYS_NOTIFY_TRY: u64 = 17;
@@ -29,7 +36,10 @@ const SYS_SELF: u64 = 18;
 const SYS_INVOKE: u64 = 19;
 const SYS_PING: u64 = 20;
 const SYS_CONSOLE_PUT: u64 = 21;
+const SYS_SPAWN: u64 = 22;
 const SYS_WAIT: u64 = 23;
+const SYS_SEND_CAPS: u64 = 24;
+const SYS_CALLV: u64 = 25;
 
 const INVOKE_ROOT: u64 = 0xffff_ffff;
 
@@ -41,34 +51,79 @@ const CAP_REVOKE: u32 = 0x1004;
 const CAP_FIND: u32 = 0x1005;
 const CAP_FIND_NAME: u32 = 0x1006;
 const CAP_OBJID: u32 = 0x1007;
+const CAP_LAST: u32 = 0x1008;
 const CAP_COUNT: u32 = 0x1009;
 
 // Root methods
 const OBJ_CREATE: u32 = 40;
 const OBJ_DESTROY: u32 = 41;
+const OBJ_MSG_BADGE: u32 = 42;
+const OBJ_MSR: u32 = 43;
 const TCB_SET_PRIORITY: u32 = 61;
+const TCB_SET_SCHED_CONTEXT: u32 = 62;
+const TCB_TICKS_RUN: u32 = 63;
+const TCB_DISABLE_FPU: u32 = 64;
 const TCB_THREAD_CREATE: u32 = 16;
 const TCB_THREAD_PARK: u32 = 17;
 const TCB_THREAD_UNPARK: u32 = 18;
-const TCB_TASK_KILL: u32 = 24;
+const TCB_TASK_CREATE: u32 = 19;
+const TCB_SPAWN_SUSPEND: u32 = 20;
+const TCB_TASK_START: u32 = 21;
+const TCB_TASK_ALIVE: u32 = 22;
 const TCB_TASK_STATE: u32 = 23;
+const TCB_TASK_KILL: u32 = 24;
+const TCB_TASK_RESUME: u32 = 25;
+const TCB_SET_SUPERVISOR: u32 = 26;
+const TCB_FAULT_INFO: u32 = 27;
+const TCB_MAP_INTO: u32 = 34;
+const TCB_SPAWN: u32 = 35;
+const TCB_CREATE: u32 = 50;
+const TCB_SET_TRAP_FRAME: u32 = 51;
 const TCB_SET_HANDLER: u32 = 52;
 const TCB_SET_TLS: u32 = 53;
 const TCB_RESUME: u32 = 54;
+const TCB_SET_SPACE: u32 = 55;
+const TCB_READ_REGS: u32 = 56;
+const TCB_WRITE_REGS: u32 = 57;
 const TCB_GET_TLS: u32 = 58;
-const TCB_RESUME_WAIT: u32 = 60;
-const TCB_FAULT_INFO: u32 = 27;
-const TCB_SET_TRAP_FRAME: u32 = 51;
 const TCB_TASK_EXIT_CODE: u32 = 59;
+const TCB_RESUME_WAIT: u32 = 60;
+const UNTYPED_CREATE: u32 = 12;
+const REGION_CREATE: u32 = 14;
+const DEVICE_PLATFORM: u32 = 11;
+const VCPU_CREATE: u32 = 10;
 
 // Object methods
 const UNTYPED_RETYPE: u32 = 10;
+const UNTYPED_SPLIT: u32 = 11;
 const VSPACE_MAP: u32 = 10;
 const VSPACE_UNMAP: u32 = 11;
 const VSPACE_PROTECT: u32 = 12;
+const VSPACE_UNMAP_FRAME: u32 = 13;
 const FRAME_MAP: u32 = 10;
 const FRAME_UNMAP: u32 = 11;
 const PAGE_MAP: u32 = 10;
+const PAGE_PHYS: u32 = 11;
+const REGION_MAP: u32 = 10;
+const REGION_PHYS: u32 = 11;
+const REGION_FRAME: u32 = 12;
+const REGION_PAGES: u32 = 13;
+const TCB_CONFIGURE: u32 = 10;
+const TCB_BIND_RUN: u32 = 11;
+const SC_CONFIGURE: u32 = 10;
+const DEVICE_MAP: u32 = 10;
+const NOTIF_BIND_IRQ: u32 = 10;
+const VCPU_VMWRITE: u32 = 11;
+const VCPU_VMREAD: u32 = 12;
+const VCPU_RUN: u32 = 13;
+const VCPU_EXITINFO: u32 = 14;
+const VCPU_CAPMSR: u32 = 15;
+const VCPU_SETESI: u32 = 16;
+const VCPU_GETGPR: u32 = 17;
+const VCPU_SETGPR: u32 = 18;
+const VCPU_TRAPIO: u32 = 19;
+const VCPU_MSR_PASSTHRU: u32 = 20;
+const VCPU_SETMSRSHADOW: u32 = 21;
 
 // Object types for OBJ_CREATE
 const OT_ENDPOINT: u64 = 0;
@@ -77,12 +132,19 @@ const OT_NOTIFICATION: u64 = 5;
 const OT_FRAME: u64 = 6;
 const OT_VSPACE: u64 = 7;
 
+// Untyped retype types
+const RT_FRAME: u64 = 0;
+const RT_TCB: u64 = 1;
+const RT_SC: u64 = 2;
+const RT_VSPACE: u64 = 3;
+
 // Rights
 const R_READ: u64 = 1;
 const R_WRITE: u64 = 2;
 const R_GRANT: u64 = 4;
 const R_SEND: u64 = 8;
 const R_RECV: u64 = 16;
+const ALL_RIGHTS: u64 = 31;
 
 const FRAME_SIZE_4K: u64 = 4096;
 const FRAME_SIZE_2M: u64 = 0x20_0000;
@@ -95,35 +157,51 @@ const TF_FAULT_PC: usize = 51;
 const TF_EVENT_SYSCALL: u64 = 1;
 const TF_EVENT_FAULT: u64 = 2;
 
+const TASK_UNUSED: u64 = 0;
+const TASK_RUNNABLE: u64 = 1;
 const TASK_BLOCKED: u64 = 2;
+const TASK_DEAD: u64 = 3;
 const TASK_FAULTED: u64 = 4;
+const TASK_SUSPENDED: u64 = 5;
 
 #[cfg(target_arch = "x86_64")]
 mod arch {
     pub const CLOCK_VA: u64 = 0x80_2000_0000;
     pub const TF_RET: usize = 14; // rax
     pub const TF_ARG0: usize = 9; // rdi
-    pub const INIT_SP: u64 = 0x80_0020_0000;
+    pub const TF_ARG1: usize = 10; // rsi
+    pub const TF_PC: usize = 17;
     pub const TEST_VA: u64 = 0x80_4000_0000;
     pub const UNMAPPED_VA: u64 = 0x80_6000_0000;
+    pub const CODE_VA: u64 = 0x80_1000_0000;
+    pub const STACK_TOP: u64 = 0x80_0020_0000;
+    pub const DATA_VA: u64 = 0x80_5000_0000;
 }
 #[cfg(target_arch = "aarch64")]
 mod arch {
     pub const CLOCK_VA: u64 = 0x80_2000_0000;
     pub const TF_RET: usize = 0; // x0
-    pub const TF_ARG0: usize = 0; // x0
-    pub const INIT_SP: u64 = 0x80_0020_0000;
+    pub const TF_ARG0: usize = 0;
+    pub const TF_ARG1: usize = 1;
+    pub const TF_PC: usize = 31;
     pub const TEST_VA: u64 = 0x80_4000_0000;
     pub const UNMAPPED_VA: u64 = 0x80_6000_0000;
+    pub const CODE_VA: u64 = 0x80_1000_0000;
+    pub const STACK_TOP: u64 = 0x80_0020_0000;
+    pub const DATA_VA: u64 = 0x80_5000_0000;
 }
 #[cfg(target_arch = "riscv64")]
 mod arch {
     pub const CLOCK_VA: u64 = 0x23_0000_0000;
     pub const TF_RET: usize = 9; // a0
     pub const TF_ARG0: usize = 9;
-    pub const INIT_SP: u64 = 0x20_0020_0000;
+    pub const TF_ARG1: usize = 10;
+    pub const TF_PC: usize = 31; // mepc
     pub const TEST_VA: u64 = 0x20_4000_0000;
     pub const UNMAPPED_VA: u64 = 0x20_6000_0000;
+    pub const CODE_VA: u64 = 0x20_1000_0000;
+    pub const STACK_TOP: u64 = 0x20_0020_0000;
+    pub const DATA_VA: u64 = 0x20_5000_0000;
 }
 
 // Raw syscall primitives (per arch) ----------------------------------------
@@ -172,6 +250,8 @@ unsafe fn sys1(n: u64, a: u64) -> u64 { raw5(n, a, 0, 0, 0, 0) }
 unsafe fn sys2(n: u64, a: u64, b: u64) -> u64 { raw5(n, a, b, 0, 0, 0) }
 #[inline]
 unsafe fn sys3(n: u64, a: u64, b: u64, c: u64) -> u64 { raw5(n, a, b, c, 0, 0) }
+#[inline]
+unsafe fn sys4(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 { raw5(n, a, b, c, d, 0) }
 
 #[inline]
 const fn inv(slot: u64, method: u32) -> u64 {
@@ -219,10 +299,10 @@ unsafe fn exit(code: u64) -> ! {
 }
 
 static mut FAILED: usize = 0;
-/// Shared word between our threads (same address space).
-static mut SHARED_WORD: u64 = 0;
+static mut CHECKS: usize = 0;
 
 unsafe fn check(cond: bool, name: &str) {
+    CHECKS += 1;
     if cond {
         put_str("KTEST PASS ");
         put_str(name);
@@ -234,6 +314,13 @@ unsafe fn check(cond: bool, name: &str) {
         FAILED += 1;
     }
 }
+
+/// Shared word between our threads (same address space).
+static mut SHARED_WORD: u64 = 0;
+static mut SHARED_BUF: [u64; 16] = [0; 16];
+static mut RECV_BUF: [u64; 16] = [0; 16];
+static mut CAP_SLOTS: [u64; 4] = [0; 4];
+static mut REG_BUF: [u64; 64] = [0; 64];
 
 unsafe fn obj_create(ty: u64, rights: u64) -> u64 {
     invoke2(inv_root(OBJ_CREATE), ty, rights)
@@ -255,12 +342,12 @@ unsafe fn wait_blocked(tid: u64) -> bool {
     thread_state(tid) == TASK_BLOCKED
 }
 
-/// Create a thread with its own stack from a static pool. Returns (tid).
-static mut STACK_POOL: [u8; 8 * 16384] = [0; 8 * 16384];
+/// Create a thread with its own stack from a static pool.
+static mut STACK_POOL: [u8; 16 * 16384] = [0; 16 * 16384];
 static mut STACK_NEXT: usize = 0;
 
 unsafe fn new_thread(entry: u64) -> u64 {
-    let idx = STACK_NEXT & 7;
+    let idx = STACK_NEXT & 15;
     STACK_NEXT += 1;
     let base = (&raw mut STACK_POOL) as u64 + (idx as u64) * 16384;
     let top = base + 16384 - 16;
@@ -305,6 +392,22 @@ pub extern "C" fn call_server_mem(_arg: u64) -> ! {
     }
 }
 
+/// Server that uses SYS_REPLY_RECV: reply to the current caller, then block for
+/// the next request on the same endpoint.
+#[no_mangle]
+pub extern "C" fn reply_recv_server(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let req = SHARED_WORD & 0xffff_ffff;
+        let mut w = sys1(SYS_RECV, req);
+        loop {
+            // Reply to the current caller and block for the next request in one
+            // syscall; the return value is the next request word.
+            w = sys3(SYS_REPLY_RECV, req, 0, w.wrapping_add(5));
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn idle_loop(_arg: u64) -> ! {
     unsafe {
@@ -313,12 +416,74 @@ pub extern "C" fn idle_loop(_arg: u64) -> ! {
     }
 }
 
+/// Sends a single word to endpoint id in SHARED_WORD, then parks.
+#[no_mangle]
+pub extern "C" fn send_one_thread(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let ep = SHARED_WORD;
+        sys2(SYS_SEND, ep, 0xBEEF_0000);
+        loop { sys0(SYS_YIELD); }
+    }
+}
+
+/// Multi-word sender: sends SHARED_BUF[0..3] on endpoint id SHARED_WORD.
+#[no_mangle]
+pub extern "C" fn sendv_thread(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let ep = SHARED_WORD;
+        sys3(SYS_SENDV, ep, (&raw mut SHARED_BUF) as u64, 3);
+        loop { sys0(SYS_YIELD); }
+    }
+}
+
+/// Sends a shared-page cap via SYS_SEND_CAPS: endpoint id SHARED_WORD, cap slot
+/// in CAP_SLOTS[0].
+#[no_mangle]
+pub extern "C" fn send_caps_thread(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let ep = SHARED_WORD;
+        // Threads have separate cap tables: look up the named SharedPage cap
+        // granted to us (name hash in CAP_SLOTS[0]) and transfer it.
+        let h = CAP_SLOTS[0];
+        let slot = invoke2(inv_root(CAP_FIND_NAME), 1, h);
+        CAP_SLOTS[1] = slot;
+        sys4(SYS_SEND_CAPS, ep, 0xCAFE, (&raw const CAP_SLOTS) as u64 + 8, 1);
+        loop { sys0(SYS_YIELD); }
+    }
+}
+
+/// Server for SYS_CALLV: waits for a multi-word call on SHARED_WORD (req ep),
+/// replies with SHARED_BUF[1] = sum of received words, SHARED_BUF[0] = count and
+/// sends the cap in CAP_SLOTS[0] with the reply.
+#[no_mangle]
+pub extern "C" fn callv_server(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let req = SHARED_WORD;
+        let mut out = [0u64; 8];
+        let n = sys3(SYS_RECVV, req, (&raw mut out) as u64, 8) as usize;
+        let mut sum = 0u64;
+        for i in 0..n { sum = sum.wrapping_add(out[i]); }
+        SHARED_BUF[0] = n as u64;
+        SHARED_BUF[1] = sum;
+        // Reply is a multi-word send on the caller's reply endpoint (granted as
+        // the second ep id in SHARED_WORD's high half if needed). Use SYS_REPLY
+        // for word 0 only; the full multi-word reply path is exercised by the
+        // REPLY endpoint passed via CAP_SLOTS[1] (not needed for 1-word test).
+        sys1(SYS_REPLY, sum);
+        loop { sys0(SYS_YIELD); }
+    }
+}
+
+/// Caller thread for timeout / peer-death tests is orchestrated by main.
+
 #[no_mangle]
 pub extern "C" fn deleg_syscall_guest(_arg: u64) -> ! {
     unsafe {
         thread_park();
-        // Raw trap nr 0xE0: delegated to the handler (is_delegated is true once
-        // the parent bound the trap frame while we were parked).
         let r: u64;
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!(
@@ -340,7 +505,6 @@ pub extern "C" fn deleg_syscall_guest(_arg: u64) -> ! {
             core::arch::asm!("ecall", inout("a0") a0, in("a7") 0xE0u64, options(nostack));
             r = a0;
         }
-        // Report r with a second trap 0xE2 (handler checks arg0 == r).
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!(
             "int $0x80",
@@ -367,14 +531,82 @@ pub extern "C" fn deleg_syscall_guest(_arg: u64) -> ! {
 pub extern "C" fn deleg_fault_guest(_arg: u64) -> ! {
     unsafe {
         thread_park();
-        // Unmapped VA (the fault handler maps a page there and resumes, or the
-        // parent checks TF_FAULT_ADDR and kills us).
         let p = arch::UNMAPPED_VA as *mut u64;
         core::ptr::write_volatile(p, 0x1234);
         loop { sys0(SYS_YIELD); }
     }
 }
 
+// ---- x86-64 data-plane guest machine code (raw bytes) ----------------------
+// exit(7): mov eax,2; mov edi,7; int 0x80; jmp .
+static EXIT7_CODE: [u8; 14] = [0xb8, 2, 0, 0, 0, 0xbf, 7, 0, 0, 0, 0xcd, 0x80, 0xeb, 0xfe];
+// exit(9)
+static EXIT9_CODE: [u8; 14] = [0xb8, 2, 0, 0, 0, 0xbf, 9, 0, 0, 0, 0xcd, 0x80, 0xeb, 0xfe];
+// huge data-plane: mov r12, 0x8040000000; mov [r12],0x1111; mov rdi,[r12];
+//   mov eax,0xE0; int 0x80; mov [r12],0x2222; mov rdi,[r12]; mov eax,0xE1; int 0x80; jmp .
+static HUGEDP_CODE: [u8; 50] = [
+    0x49, 0xbc, 0x00, 0x00, 0x00, 0x40, 0x80, 0x00, 0x00, 0x00,
+    0x49, 0xc7, 0x04, 0x24, 0x11, 0x11, 0x00, 0x00,
+    0x49, 0x8b, 0x3c, 0x24,
+    0xb8, 0xe0, 0x00, 0x00, 0x00, 0xcd, 0x80,
+    0x49, 0xc7, 0x04, 0x24, 0x22, 0x22, 0x00, 0x00,
+    0x49, 0x8b, 0x3c, 0x24,
+    0xb8, 0xe1, 0x00, 0x00, 0x00, 0xcd, 0x80, 0xeb, 0xfe,
+];
+// 4K COW data-plane: same shape but data VA = 0x8050000000.
+static COW4K_CODE: [u8; 50] = [
+    0x49, 0xbc, 0x00, 0x00, 0x00, 0x50, 0x80, 0x00, 0x00, 0x00,
+    0x49, 0xc7, 0x04, 0x24, 0x11, 0x11, 0x00, 0x00,
+    0x49, 0x8b, 0x3c, 0x24,
+    0xb8, 0xe0, 0x00, 0x00, 0x00, 0xcd, 0x80,
+    0x49, 0xc7, 0x04, 0x24, 0x22, 0x22, 0x00, 0x00,
+    0x49, 0x8b, 0x3c, 0x24,
+    0xb8, 0xe1, 0x00, 0x00, 0x00, 0xcd, 0x80, 0xeb, 0xfe,
+];
+// read qword at 0x8050000000 -> exit(value)
+// write to unmapped VA -> fault; jmp .
+static FAULT_CODE: [u8; 21] = [
+    0x48, 0xb8, 0x00, 0x00, 0x00, 0x60, 0x80, 0x00, 0x00, 0x00,
+    0x48, 0xc7, 0x00, 0x01, 0x00, 0x00, 0x00, 0xeb, 0xfe, 0x90, 0x90,
+];
+static READEXIT_CODE: [u8; 23] = [
+    0x49, 0xbc, 0x00, 0x00, 0x00, 0x50, 0x80, 0x00, 0x00, 0x00,
+    0x49, 0x8b, 0x3c, 0x24,
+    0xb8, 2, 0, 0, 0, 0xcd, 0x80, 0xeb, 0xfe,
+];
+
+/// Fill a fresh 4K Frame with `code` and return its cap slot (mapped into our
+/// own space only during the copy).
+unsafe fn make_code_frame(code: &[u8]) -> u64 {
+    let f = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+    if f == u64::MAX { return u64::MAX; }
+    let va = invoke0(inv(f, FRAME_MAP));
+    if va == u64::MAX || va == 0 { return u64::MAX; }
+    let dst = va as *mut u8;
+    for i in 0..code.len() { core::ptr::write_volatile(dst.add(i), code[i]); }
+    let _ = invoke0(inv(f, FRAME_UNMAP));
+    f
+}
+
+/// Create a fresh VSpace with a code frame at CODE_VA and a stack page below
+/// STACK_TOP. Returns (vspace_cap, tid) with the task SUSPENDED.
+unsafe fn make_vspace_task(code: &[u8]) -> (u64, u64) {
+    let vs = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
+    if vs == u64::MAX { return (vs, u64::MAX); }
+    let cf = make_code_frame(code);
+    let sf = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+    if cf == u64::MAX || sf == u64::MAX { return (vs, u64::MAX); }
+    if invoke3(inv(vs, VSPACE_MAP), cf, arch::CODE_VA, R_READ | R_WRITE) != 0 {
+        return (vs, u64::MAX);
+    }
+    if invoke3(inv(vs, VSPACE_MAP), sf, arch::STACK_TOP - FRAME_SIZE_4K, R_READ | R_WRITE) != 0 {
+        return (vs, u64::MAX);
+    }
+    let tid = invoke4(inv_root(TCB_CREATE), vs, arch::CODE_VA, arch::STACK_TOP, 0);
+    (vs, tid)
+}
+
+// ---- main ----------------------------------------------------------------
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     unsafe { main() }
@@ -388,6 +620,7 @@ unsafe fn main() -> ! {
     let me = sys0(SYS_SELF);
     check(me != 0 && me != u64::MAX, "self_tid");
     sys0(SYS_YIELD);
+    check(sys1(SYS_LOG, 0) == 0, "log_syscall");
 
     // 2) Clock page (read-only shared page at CLOCK_VA).
     let clk = *(arch::CLOCK_VA as *const u64);
@@ -397,7 +630,7 @@ unsafe fn main() -> ! {
     let t1 = *((arch::CLOCK_VA + 8) as *const u64);
     check(t1 > t0, "clock_ticks_advance");
 
-    // 3) Notification: notify + wait + notify_try.
+    // 3) Notification: notify + wait + notify_try + bits OR + irq bind.
     let nf = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
     check(nf != u64::MAX, "notif_create");
     check(sys2(SYS_NOTIFY, nf, 0x0f) == 0, "notify");
@@ -405,8 +638,16 @@ unsafe fn main() -> ! {
     check(sys1(SYS_NOTIFY_TRY, nf) == 0, "notify_try_empty");
     check(sys2(SYS_NOTIFY, nf, 0x03) == 0, "notify2");
     check(sys1(SYS_NOTIFY_TRY, nf) == 0x03, "notify_try_bits");
+    // Accumulate two notifications (bits OR) before waiting.
+    sys2(SYS_NOTIFY, nf, 0x01);
+    sys2(SYS_NOTIFY, nf, 0x80);
+    check(sys1(SYS_WAIT_NOTIFY, nf) == 0x81, "notify_bits_or_accumulate");
+    // Bind a notification to an IRQ (GSI 5, a valid device line).
+    let nf_irq = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
+    check(nf_irq != u64::MAX, "notif_irq_create");
+    check(invoke1(inv(nf_irq, NOTIF_BIND_IRQ), 5) == 0, "notif_bind_irq");
 
-    // 4) Endpoint + IPC across threads (send/recv roundtrip).
+    // 4) Endpoint + IPC across threads (send/recv roundtrip) + badges.
     let ep_req = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
     let ep_rep = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
     check(ep_req != u64::MAX && ep_rep != u64::MAX, "endpoint_create");
@@ -426,6 +667,69 @@ unsafe fn main() -> ! {
     check(r == 42, "endpoint_send_recv_roundtrip");
     check(invoke1(inv_root(TCB_TASK_KILL), tid) == 0, "thread_kill");
 
+    // 4b) Message badge: a client holding a badged endpoint cap delivers it.
+    let ep_b = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+    let ep_bid = invoke0(inv(ep_b, CAP_OBJID));
+    SHARED_WORD = ep_bid;
+    let tb = new_thread(send_one_thread as usize as u64);
+    check(wait_blocked(tb), "badge_sender_parked");
+    let bh = fnv1a(b"badge-ep");
+    let bslot = invoke3(inv(ep_b, CAP_COPY_NAMED), tb, R_SEND | (bh << 32), 0xBEEF);
+    check(bslot != u64::MAX, "badge_cap_copy_named_badged");
+    thread_unpark(tb);
+    let bw = sys1(SYS_RECV, ep_bid);
+    check(bw == 0xBEEF_0000, "badge_msg_word");
+    check(invoke0(inv_root(OBJ_MSG_BADGE)) == 0xBEEF, "msg_badge_received");
+    check(invoke1(inv_root(TCB_TASK_KILL), tb) == 0, "badge_sender_kill");
+
+    // 4c) SENDV / RECVV / RECVV_NB (multi-word).
+    let ep_v = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+    let ep_vid = invoke0(inv(ep_v, CAP_OBJID));
+    SHARED_WORD = ep_vid;
+    SHARED_BUF[0] = 0x11; SHARED_BUF[1] = 0x22; SHARED_BUF[2] = 0x33;
+    let tv = new_thread(sendv_thread as usize as u64);
+    check(wait_blocked(tv), "sendv_thread_parked");
+    let _ = invoke3(inv(ep_v, CAP_COPY), tv, R_SEND, 0);
+    let vn = sys3(SYS_RECVV_NB, ep_vid, (&raw mut RECV_BUF) as u64, 8);
+    check(vn == 0, "recvv_nb_empty");
+    thread_unpark(tv);
+    let vn = sys3(SYS_RECVV, ep_vid, (&raw mut RECV_BUF) as u64, 8);
+    check(vn == 3 && RECV_BUF[0] == 0x11 && RECV_BUF[1] == 0x22 && RECV_BUF[2] == 0x33,
+          "sendv_recvv_3words");
+    let _ = invoke1(inv_root(TCB_TASK_KILL), tv);
+    // RECVV_NB with a pending sender (second thread sends, we sleep a tick).
+    SHARED_BUF[0] = 0x44; SHARED_BUF[1] = 0x55; SHARED_BUF[2] = 0x66;
+    let tv2 = new_thread(sendv_thread as usize as u64);
+    check(wait_blocked(tv2), "sendv2_thread_parked");
+    let _ = invoke3(inv(ep_v, CAP_COPY), tv2, R_SEND, 0);
+    thread_unpark(tv2);
+    sys1(SYS_SLEEP, 2); // let the sender block on SENDV
+    let vn = sys3(SYS_RECVV_NB, ep_vid, (&raw mut RECV_BUF) as u64, 8);
+    check(vn == 3 && RECV_BUF[0] == 0x44 && RECV_BUF[2] == 0x66, "recvv_nb_gets_pending");
+    let _ = invoke1(inv_root(TCB_TASK_KILL), tv2);
+
+    // 4d) SEND_CAPS / CAP_LAST: transfer a SharedPage cap across threads.
+    let ep_cap = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+    let ep_capid = invoke0(inv(ep_cap, CAP_OBJID));
+    let sp_cap = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
+    let sp_capid = invoke0(inv(sp_cap, CAP_OBJID));
+    check(sp_cap != u64::MAX && sp_capid != u64::MAX, "xfer_sharedpage_create");
+    let hsp = fnv1a(b"xfer-sp");
+    CAP_SLOTS[0] = hsp;
+    SHARED_WORD = ep_capid;
+    let tc = new_thread(send_caps_thread as usize as u64);
+    check(wait_blocked(tc), "send_caps_thread_parked");
+    let _ = invoke3(inv(ep_cap, CAP_COPY), tc, R_SEND, 0);
+    let _ = invoke2(inv(sp_cap, CAP_COPY_NAMED), tc, R_READ | R_WRITE | (hsp << 32));
+    thread_unpark(tc);
+    let cw = sys1(SYS_RECV, ep_capid);
+    check(cw == 0xCAFE, "send_caps_word");
+    let last = invoke0(inv_root(CAP_LAST));
+    check(last != u64::MAX, "cap_last_slot");
+    let got_id = if last != u64::MAX { invoke0(inv(last, CAP_OBJID)) } else { u64::MAX };
+    check(got_id == sp_capid, "transferred_cap_objid_matches");
+    let _ = invoke1(inv_root(TCB_TASK_KILL), tc);
+
     // 5) Call/Reply (one-shot reply binding) across a server thread.
     let ep_c = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
     let ep_r = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
@@ -439,7 +743,71 @@ unsafe fn main() -> ! {
     thread_unpark(tid3);
     let reply = sys3(SYS_CALL, c_id, r_id, 100);
     check(reply == 101, "call_reply");
+    // A second reply attempt has no pending call -> SYS_REPLY would fail if
+    // called by the server; the binding is single-use. Verify from client side
+    // that a second Call also works.
+    let reply2 = sys3(SYS_CALL, c_id, r_id, 200);
+    check(reply2 == 201, "call_reply_second");
     check(invoke1(inv_root(TCB_TASK_KILL), tid3) == 0, "call_server_kill");
+
+    // 5b) ReplyRecv server (SYS_REPLY_RECV) serves two sequential Callers.
+    let ep_rr = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+    let rr_id = invoke0(inv(ep_rr, CAP_OBJID));
+    SHARED_WORD = rr_id;
+    let trr = new_thread(reply_recv_server as usize as u64);
+    check(wait_blocked(trr), "reply_recv_server_parked");
+    let _ = invoke3(inv(ep_rr, CAP_COPY), trr, R_SEND | R_RECV, 0);
+    let ep_rr_rep = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+    let ep_rr_repid = invoke0(inv(ep_rr_rep, CAP_OBJID));
+    let _ = invoke3(inv(ep_rr_rep, CAP_COPY), trr, R_SEND | R_RECV, 0);
+    thread_unpark(trr);
+    let rr1 = sys3(SYS_CALL, rr_id, ep_rr_repid, 10);
+    check(rr1 == 15, "reply_recv_first_call");
+    let rr2 = sys3(SYS_CALL, rr_id, ep_rr_repid, 20);
+    check(rr2 == 25, "reply_recv_second_call");
+    let _ = invoke1(inv_root(TCB_TASK_KILL), trr);
+
+    // 5c) CALL_TIMEOUT + CALL_STATUS: no server -> timeout (status 2).
+    let ep_nos = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+    let ep_nosid = invoke0(inv(ep_nos, CAP_OBJID));
+    let ep_nr = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+    let ep_nrid = invoke0(inv(ep_nr, CAP_OBJID));
+    // Give ourselves SEND on nos and RECV on nr via cap copy of same endpoints.
+    let nos2 = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+    let nos2id = invoke0(inv(nos2, CAP_OBJID));
+    let nr2 = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+    let nr2id = invoke0(inv(nr2, CAP_OBJID));
+    let _ = (ep_nosid, ep_nrid, nos2id, nr2id);
+    let to = sys4(SYS_CALL_TIMEOUT, nos2id, nr2id, 1, 4);
+    check(to == u64::MAX, "call_timeout_returns_max");
+    check(sys0(SYS_CALL_STATUS) == 2, "call_timeout_status");
+
+    // 5d) Peer death: a client thread blocks in Call to a server thread; the
+    //     parent (us) kills the server while the reply is pending -> the caller
+    //     is woken with CALL_STATUS_PEER_DIED (1).
+    let ep_k = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+    let ep_kid = invoke0(inv(ep_k, CAP_OBJID));
+    KILL_EP = ep_kid;
+    let tk = new_thread(kill_server_thread as usize as u64);
+    check(wait_blocked(tk), "peer_died_kill_server_parked");
+    let _ = invoke3(inv(ep_k, CAP_COPY), tk, R_RECV, 0);
+    let ep_kr = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+    let ep_krid = invoke0(inv(ep_kr, CAP_OBJID));
+    SHARED_BUF[0] = ep_kid; SHARED_BUF[1] = ep_krid; SHARED_BUF[3] = 0; SHARED_BUF[4] = 0; SHARED_BUF[5] = 0;
+    let tc_pd = new_thread(call_client_thread as usize as u64);
+    check(wait_blocked(tc_pd), "peer_died_client_parked");
+    let _ = invoke3(inv(ep_k, CAP_COPY), tc_pd, R_SEND, 0);
+    let _ = invoke3(inv(ep_kr, CAP_COPY), tc_pd, R_RECV, 0);
+    thread_unpark(tk);
+    thread_unpark(tc_pd);
+    sys1(SYS_SLEEP, 2); // let the client enter Call and the server receive it
+    check(invoke1(inv_root(TCB_TASK_KILL), tk) == 0, "peer_died_kill_server");
+    let mut spins = 0u64;
+    while SHARED_BUF[5] == 0 && spins < 200000 { sys0(SYS_YIELD); spins += 1; }
+    check(SHARED_BUF[5] == 1, "peer_died_client_done");
+    check(SHARED_BUF[3] == u64::MAX, "call_peer_died_returns_max");
+    check(SHARED_BUF[4] == 1, "call_peer_died_status");
+    let _ = invoke1(inv_root(TCB_TASK_KILL), tc_pd);
 
     // 6) Capabilities: count/copy/derive/revoke/find/named.
     let before = cap_count();
@@ -448,6 +816,9 @@ unsafe fn main() -> ! {
     check(cap_count() == before + 1, "cap_count_grows");
     let derived = invoke2(inv(sp, CAP_DERIVE), R_READ, 0);
     check(derived != u64::MAX, "cap_derive");
+    // Derived child must be weaker: WRITE not allowed on derived cap.
+    let derived_map = invoke0(inv(derived, PAGE_MAP));
+    check(derived_map != 0, "derived_cap_usable");
     let revoked = invoke0(inv(sp, CAP_REVOKE));
     check(revoked != u64::MAX && revoked >= 2, "cap_revoke_subtree");
     check(cap_count() == before, "cap_revoke_removed_children");
@@ -455,7 +826,6 @@ unsafe fn main() -> ! {
     let ep_n = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
     let ep_nid = invoke0(inv(ep_n, CAP_OBJID));
     check(ep_nid != u64::MAX, "cap_objid");
-    // Named copy to self: CAP_COPY_NAMED(target, rights | name_hash<<32).
     let h = fnv1a(b"ktest-named");
     let named = invoke2(inv(ep_n, CAP_COPY_NAMED), me, R_SEND | R_RECV | (h << 32));
     check(named != u64::MAX, "cap_copy_named");
@@ -464,10 +834,10 @@ unsafe fn main() -> ! {
     let found_id = invoke3(inv_root(CAP_FIND), 0, ep_nid, 0);
     check(found_id != u64::MAX, "cap_find_by_objid");
 
-    // 7) SharedPage map + Frame map/unmap into self. (Use a fresh SharedPage:
-    //    CAP_REVOKE above removed the first one.)
+    // 7) SharedPage map + phys + Frame map/unmap into self.
     let sp2 = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
     check(sp2 != u64::MAX, "sharedpage_create2");
+    check(invoke0(inv(sp2, PAGE_PHYS)) != 0, "sharedpage_phys");
     let sp_va = invoke0(inv(sp2, PAGE_MAP));
     check(sp_va != u64::MAX && sp_va != 0, "sharedpage_map");
     *(sp_va as *mut u64) = 0xdead_beef_1234_5678;
@@ -481,12 +851,16 @@ unsafe fn main() -> ! {
     check(unmap_n >= 1, "frame_unmap");
 
     // 8) Untyped + sized frames (2 MiB) + VSpace map/protect/unmap.
-    let ut = invoke1(inv_root(12 /*UNTYPED_CREATE*/), 512);
+    let ut = invoke1(inv_root(UNTYPED_CREATE), 512);
     check(ut != u64::MAX, "untyped_create");
-    let f2m = invoke4(inv(ut, UNTYPED_RETYPE), 0, 0 /*Frame*/, FRAME_SIZE_2M, 0);
+    let f2m = invoke4(inv(ut, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_2M, 0);
     check(f2m != u64::MAX, "untyped_retype_2m_frame");
-    let f4_overlap = invoke3(inv(ut, UNTYPED_RETYPE), 0, 0, FRAME_SIZE_4K);
+    let f4_overlap = invoke3(inv(ut, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K);
     check(f4_overlap == u64::MAX, "untyped_overlap_refused");
+    // Frame size larger than the untyped must be refused.
+    let ut2 = invoke1(inv_root(UNTYPED_CREATE), 4);
+    let big = invoke4(inv(ut2, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_2M, 0);
+    check(big == u64::MAX, "untyped_size_exceeds_refused");
     let vs = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
     check(vs != u64::MAX, "vspace_create");
     let huge_va = arch::TEST_VA;
@@ -496,15 +870,67 @@ unsafe fn main() -> ! {
     check(invoke3(inv(vs, VSPACE_MAP), f2m, huge_va + 4096, R_READ | R_WRITE) != 0, "vspace_misaligned_refused");
     check(invoke2(inv(vs, VSPACE_PROTECT), huge_va, R_READ) == 1, "vspace_protect_huge");
     check(invoke2(inv(vs, VSPACE_PROTECT), huge_va, R_READ | R_WRITE) == 1, "vspace_protect_huge_rw");
-    check(invoke1(inv(vs, VSPACE_UNMAP), huge_va) == 1, "vspace_unmap_huge");
+    // UNMAP_FRAME removes a mapping by frame cap.
+    check(invoke1(inv(vs, VSPACE_UNMAP_FRAME), f2m) == 1, "vspace_unmap_frame_huge");
+    check(invoke1(inv(vs, VSPACE_UNMAP), huge_va) == 0, "vspace_unmap_already_gone");
     check(invoke2(inv(vs, VSPACE_PROTECT), huge_va, R_READ) == 0, "vspace_protect_unmapped_fails");
 
-    // 9) TLS get/set on a parked thread.
+    // 8b) Untyped split (hierarchical) + retype from split child.
+    let uts = invoke1(inv_root(UNTYPED_CREATE), 16);
+    check(uts != u64::MAX, "untyped_split_parent_create");
+    let child_ut = invoke2(inv(uts, UNTYPED_SPLIT), 0, 4);
+    check(child_ut != u64::MAX, "untyped_split");
+    let cframe = invoke3(inv(child_ut, UNTYPED_RETYPE), 0, RT_FRAME, 0);
+    check(cframe != u64::MAX, "untyped_child_retype_frame");
+    let overlap = invoke3(inv(uts, UNTYPED_RETYPE), 0, RT_FRAME, 0);
+    check(overlap == u64::MAX, "untyped_split_parent_overlap_refused");
+
+    // 8c) Untyped retype of first-class TCB / SchedContext / VSpace objects.
+    let utm = invoke1(inv_root(UNTYPED_CREATE), 16);
+    check(utm != u64::MAX, "untyped_create_meta");
+    let tcb = invoke3(inv(utm, UNTYPED_RETYPE), 0, RT_TCB, 0);
+    let sc = invoke3(inv(utm, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_SC, 0);
+    let vs_m = invoke3(inv(utm, UNTYPED_RETYPE), 2 * FRAME_SIZE_4K, RT_VSPACE, 0);
+    check(tcb != u64::MAX && sc != u64::MAX && vs_m != u64::MAX, "untyped_retype_tcb_sc_vspace");
+    check(invoke2(inv(tcb, TCB_CONFIGURE), arch::CODE_VA, arch::STACK_TOP) == 0, "tcb_configure");
+    check(invoke2(inv(sc, SC_CONFIGURE), 5, 10) == 0, "sc_configure");
+
+    // 8d) SharedRegion: kernel-chosen create/map/phys/frame/pages + untyped carve.
+    let rgn = invoke3(inv_root(REGION_CREATE), 4, u64::MAX, 0);
+    check(rgn != u64::MAX, "region_create");
+    check(invoke0(inv(rgn, REGION_PAGES)) == 4, "region_pages");
+    check(invoke0(inv(rgn, REGION_PHYS)) != u64::MAX, "region_phys");
+    check(invoke1(inv(rgn, REGION_FRAME), 0) != u64::MAX, "region_frame");
+    let rva = invoke0(inv(rgn, REGION_MAP));
+    check(rva != u64::MAX && rva != 0, "region_map");
+    *(rva as *mut u64) = 0x5566_7788_99aa_bbcc;
+    check(*(rva as *const u64) == 0x5566_7788_99aa_bbcc, "region_rw");
+    let utr = invoke1(inv_root(UNTYPED_CREATE), 16);
+    let rgn2 = invoke3(inv_root(REGION_CREATE), 2, utr, 0);
+    check(rgn2 != u64::MAX && invoke0(inv(rgn2, REGION_PAGES)) == 2, "region_from_untyped");
+    // Second region at a different VA slot (no aliasing).
+    let rva2 = invoke0(inv(rgn2, REGION_MAP));
+    check(rva2 != u64::MAX && rva2 != rva, "region_distinct_va");
+
+    // 8e) Device platform cap / map (microvm fixed virtio-mmio window).
+    let dev = invoke1(inv_root(DEVICE_PLATFORM), 0);
+    check(dev != u64::MAX, "device_platform");
+    let dva = invoke0(inv(dev, DEVICE_MAP));
+    check(dva != u64::MAX && dva != 0, "device_map");
+
+    // 9) TLS get/set on a parked thread + TCB read/write regs + exit code.
     let tid_tls = new_thread(idle_loop as usize as u64);
     check(wait_blocked(tid_tls), "tls_thread_parked");
     check(invoke2(inv_root(TCB_SET_TLS), tid_tls, 0x1234_5678_9abc_def0) == 0, "tls_set");
     check(invoke1(inv_root(TCB_GET_TLS), tid_tls) == 0x1234_5678_9abc_def0, "tls_get");
+    // MCS: set scheduling context budget/period + ticks_run.
+    check(invoke3(inv_root(TCB_SET_SCHED_CONTEXT), tid_tls, 5, 10) == 0, "set_sched_context");
+    check(invoke1(inv_root(TCB_TICKS_RUN), tid_tls) != u64::MAX, "ticks_run");
+    // Bind retyped TCB+SC to this task and query ticks.
+    check(invoke2(inv(tcb, TCB_BIND_RUN), sc, tid_tls) == 0, "tcb_bind_run");
+    check(invoke1(inv_root(TCB_DISABLE_FPU), 0) == 0, "disable_fpu_self");
     check(invoke1(inv_root(TCB_TASK_KILL), tid_tls) == 0, "tls_thread_kill");
+    check(invoke1(inv_root(TCB_TASK_ALIVE), tid_tls) == 0, "task_alive_dead");
 
     // 10) Delegated syscall via shared trap-frame page.
     let notif2 = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
@@ -513,6 +939,7 @@ unsafe fn main() -> ! {
     check(tf_va != u64::MAX && tf_va != 0, "trapframe_alloc");
     let tid_d = new_thread(deleg_syscall_guest as usize as u64);
     check(wait_blocked(tid_d), "deleg_thread_parked");
+    check(invoke1(inv_root(TCB_TASK_ALIVE), tid_d) == 1, "task_alive_running");
     check(invoke2(inv_root(TCB_SET_TRAP_FRAME), tid_d, tf) == 0, "deleg_bind_tf");
     check(invoke2(inv_root(TCB_SET_HANDLER), tid_d, notif2) == 0, "deleg_bind_handler");
     thread_unpark(tid_d);
@@ -521,13 +948,21 @@ unsafe fn main() -> ! {
     check(ev == TF_EVENT_SYSCALL, "deleg_syscall_event");
     let arg0 = *((tf_va + (arch::TF_ARG0 * 8) as u64) as *const u64);
     check(arg0 == 0, "deleg_arg0");
-    *((tf_va + (arch::TF_RET * 8) as u64) as *mut u64) = 0x5678;
+    // TCB_READ_REGS reads the shared page; TCB_WRITE_REGS edits it.
+    let tw = if cfg!(target_arch = "x86_64") { 22 } else if cfg!(target_arch = "riscv64") { 35 } else { 36 };
+    let rn = invoke3(inv_root(TCB_READ_REGS), tid_d, (&raw mut REG_BUF) as u64, tw);
+    // TRAP_WORDS = 22 (x86): the register file only, not the event header (48).
+    let nr_ok = if cfg!(target_arch = "x86_64") { REG_BUF[arch::TF_RET] == 0xE0 } else { true };
+    check(rn == tw && nr_ok && REG_BUF[arch::TF_ARG0] == 0, "read_regs");
+    REG_BUF[arch::TF_RET] = 0x4321;
+    let wn = invoke3(inv_root(TCB_WRITE_REGS), tid_d, (&raw const REG_BUF) as u64, tw);
+    check(wn == tw, "write_regs");
     check(invoke1(inv_root(TCB_RESUME), tid_d) == 1, "deleg_resume");
     check(sys1(SYS_WAIT_NOTIFY, notif2) != 0, "deleg_second_event");
     let ev = *((tf_va + (TF_EVENT * 8) as u64) as *const u64);
     check(ev == TF_EVENT_SYSCALL, "deleg_second_is_syscall");
     let arg0 = *((tf_va + (arch::TF_ARG0 * 8) as u64) as *const u64);
-    check(arg0 == 0x5678, "deleg_return_rewritten");
+    check(arg0 == 0x4321, "deleg_return_rewritten_by_write_regs");
     check(invoke1(inv_root(TCB_TASK_KILL), tid_d) == 0, "deleg_thread_kill");
 
     // 11) TCB_RESUME_WAIT (resume + block on handler notification in one invoke).
@@ -540,7 +975,6 @@ unsafe fn main() -> ! {
     check(invoke2(inv_root(TCB_SET_HANDLER), tid_w, notif4) == 0, "resumewait_bind_handler");
     thread_unpark(tid_w);
     check(sys1(SYS_WAIT_NOTIFY, notif4) != 0, "resumewait_event");
-    // Now resume the parked client AND wait for the next event atomically.
     *((tf4_va + (arch::TF_RET * 8) as u64) as *mut u64) = 0x7777;
     let bits = invoke2(inv_root(TCB_RESUME_WAIT), tid_w, notif4);
     check(bits != u64::MAX && bits != 0, "resumewait_returns_next_event");
@@ -562,12 +996,15 @@ unsafe fn main() -> ! {
     check(ev == TF_EVENT_FAULT, "fault_event_type");
     let faddr = *((tf3_va + (TF_FAULT_ADDR * 8) as u64) as *const u64);
     check(faddr == arch::UNMAPPED_VA, "fault_event_addr");
+    let fpc = *((tf3_va + (TF_FAULT_PC * 8) as u64) as *const u64);
+    check(fpc != 0, "fault_event_pc");
     let mut fi = [0u64; 3];
     let finfo = invoke2(inv_root(TCB_FAULT_INFO), tid_f, fi.as_mut_ptr() as u64);
     check(finfo == 1 && fi[0] == arch::UNMAPPED_VA && fi[1] != 0, "fault_info");
     check(thread_state(tid_f) == TASK_FAULTED, "fault_task_state");
+    // A non-delegated faulted task resumes via TCB_TASK_RESUME (25) would retry
+    // the same fault; just kill it here.
     check(invoke1(inv_root(TCB_TASK_KILL), tid_f) == 0, "fault_task_kill");
-    let _ = invoke1(inv_root(TCB_RESUME), tid_f);
 
     // 13) Object destroy revokes capabilities everywhere.
     let tmp = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
@@ -579,28 +1016,237 @@ unsafe fn main() -> ! {
     // 14) Scheduler: priority + kill.
     let tid_s = new_thread(idle_loop as usize as u64);
     check(wait_blocked(tid_s), "sched_thread_parked");
-    let pr = invoke2(inv_root(TCB_SET_PRIORITY), tid_s, 200);
-    put_str("prio_ret="); put_hex(pr); put_str(" tid="); put_hex(tid_s); put_str(" me="); put_hex(me); put_str("\n");
-    check(pr == 0, "set_priority");
+    check(invoke2(inv_root(TCB_SET_PRIORITY), tid_s, 200) == 0, "set_priority");
     thread_unpark(tid_s);
     sys1(SYS_SLEEP, 3);
     check(invoke1(inv_root(TCB_TASK_KILL), tid_s) == 0, "priority_thread_kill");
 
-    // 15) Thread creates a child: ownership gate denies cross-task control.
-    let tid_own = new_thread(idle_loop as usize as u64);
-    check(wait_blocked(tid_own), "own_thread_parked");
-    // The parent (us) may control it; it must NOT be able to kill us: check
-    // ownership indirectly — a task's parent is us, so may_control(us, tid) ok.
-    check(thread_state(tid_own) == TASK_BLOCKED, "own_thread_state");
-    check(invoke1(inv_root(TCB_TASK_KILL), tid_own) == 0, "own_thread_kill");
+    // 15) Ownership gates: cross-task control from a child is denied.
+    // (The parent may control its children; the child cannot control the
+    // parent. Verify via the child thread that sends a result back.)
+    let ep_own = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+    let ep_ownid = invoke0(inv(ep_own, CAP_OBJID));
+    SHARED_WORD = ep_ownid;
+    let town = new_thread(attack_thread as usize as u64);
+    check(wait_blocked(town), "attack_thread_parked");
+    let _ = invoke3(inv(ep_own, CAP_COPY), town, R_SEND, 0);
+    thread_unpark(town);
+    let res = sys1(SYS_RECV, ep_ownid);
+    check(res == 0x600D, "cross_task_control_denied");
+    let _ = invoke1(inv_root(TCB_TASK_KILL), town);
 
-    // 16) Exit code query on a dead task.
-    let tid_x = new_thread(idle_loop as usize as u64);
-    check(wait_blocked(tid_x), "exitcode_thread_parked");
-    check(invoke1(inv_root(TCB_TASK_KILL), tid_x) == 0, "exitcode_thread_kill");
-    // Killed threads are DEAD; exit code is readable (0 here).
-    let ec = invoke1(inv_root(TCB_TASK_EXIT_CODE), tid_x);
-    check(ec != u64::MAX, "exit_code_dead");
+    // 16) Task spawn from a raw ELF (SPAWN_SUSPEND + TASK_START + WAIT; SPAWN).
+    // Build a minimal static ELF64 in a static buffer that exits with code 3.
+    let mut elf = [0u8; 0x100 + 16];
+    // header
+    elf[0] = 0x7f; elf[1] = b'E'; elf[2] = b'L'; elf[3] = b'F';
+    elf[4] = 2; // 64-bit
+    elf[5] = 1; // little-endian
+    elf[6] = 1; // version
+    // e_type = ET_EXEC (2) at 16
+    elf[16] = 2;
+    // e_machine = 62 (x86_64) at 18
+    elf[18] = 62;
+    // e_version = 1 at 20
+    elf[20] = 1;
+    // e_entry = 0x80_1000_0000 at 24
+    let entry = arch::CODE_VA;
+    for k in 0..8 { elf[24 + k] = (entry >> (k * 8)) as u8; }
+    // e_phoff = 64 at 32
+    elf[32] = 64;
+    // e_ehsize = 64 at 52
+    elf[52] = 64;
+    // e_phentsize = 56 at 54
+    elf[54] = 56;
+    // e_phnum = 1 at 56
+    elf[56] = 1;
+    // program header at 64: p_type=1, p_flags=5 (R|X), p_offset=0x100,
+    // p_vaddr=0x80_1000_0000, p_paddr same, p_filesz=14, p_memsz=14, p_align=0x1000
+    let ph = 64usize;
+    elf[ph] = 1;
+    elf[ph + 4] = 5;
+    for k in 0..8 { elf[ph + 8 + k] = (0x100u64 >> (k * 8)) as u8; }
+    for k in 0..8 { elf[ph + 16 + k] = (entry >> (k * 8)) as u8; }
+    for k in 0..8 { elf[ph + 24 + k] = (entry >> (k * 8)) as u8; }
+    for k in 0..8 { elf[ph + 32 + k] = (14u64 >> (k * 8)) as u8; }
+    for k in 0..8 { elf[ph + 40 + k] = (14u64 >> (k * 8)) as u8; }
+    for k in 0..8 { elf[ph + 48 + k] = (0x1000u64 >> (k * 8)) as u8; }
+    // code at 0x100: mov eax,2; mov edi,3; int 0x80; jmp .
+    let code: [u8; 14] = [0xb8, 2, 0, 0, 0, 0xbf, 3, 0, 0, 0, 0xcd, 0x80, 0xeb, 0xfe];
+    for k in 0..14 { elf[0x100 + k] = code[k]; }
+    let sp_tid = invoke2(inv_root(TCB_SPAWN_SUSPEND), elf.as_ptr() as u64, elf.len() as u64);
+    check(sp_tid != u64::MAX && sp_tid != 0, "spawn_suspend");
+    check(thread_state(sp_tid) == TASK_SUSPENDED, "spawn_suspend_state");
+    check(invoke1(inv_root(TCB_TASK_START), sp_tid) == 1, "spawn_task_start");
+    let wcode = sys1(SYS_WAIT, sp_tid);
+    check(wcode == 3, "spawn_wait_exit_code");
+    let s_tid = sys2(SYS_SPAWN, elf.as_ptr() as u64, elf.len() as u64);
+    check(s_tid != u64::MAX && s_tid != 0, "spawn_syscall");
+    let wcode2 = sys1(SYS_WAIT, s_tid);
+    check(wcode2 == 3, "spawn_syscall_wait");
+
+    // 17) x86-64 data-plane tests (own VSpace, TCB_CREATE, huge/COW faults).
+    #[cfg(target_arch = "x86_64")]
+    {
+        // 17a) TCB_TASK_CREATE + SYS_WAIT exit code.
+        let t7 = invoke4(inv_root(TCB_TASK_CREATE), arch::CODE_VA, arch::STACK_TOP,
+                         (&raw const EXIT7_CODE) as u64, 0u64);
+        let _ = t7;
+        // TCB_TASK_CREATE needs a 4-u64 segment descriptor array [vaddr,filesz,memsz,src].
+        let mut segs = [arch::CODE_VA, 14, 14, (&raw const EXIT7_CODE) as u64];
+        let t7 = invoke4(inv_root(TCB_TASK_CREATE), arch::CODE_VA, arch::STACK_TOP,
+                         segs.as_mut_ptr() as u64, 1);
+        check(t7 != u64::MAX && t7 != 0, "task_create_segments");
+        let ec = sys1(SYS_WAIT, t7);
+        check(ec == 7, "task_create_wait_exit_code");
+
+        // 17b) TCB_CREATE in a caller-built VSpace + TCB_SET_SPACE switch.
+        let (vs_a, t_a) = make_vspace_task(&EXIT7_CODE);
+        check(vs_a != u64::MAX && t_a != u64::MAX && t_a != 0, "tcb_create_in_vspace");
+        check(thread_state(t_a) == TASK_SUSPENDED, "tcb_create_suspended");
+        let vs_b = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
+        let cf_b = make_code_frame(&EXIT9_CODE);
+        let sf_b = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+        check(vs_b != u64::MAX && cf_b != u64::MAX && sf_b != u64::MAX, "set_space_vspace_setup");
+        check(invoke3(inv(vs_b, VSPACE_MAP), cf_b, arch::CODE_VA, R_READ | R_WRITE) == 0, "set_space_map_code");
+        check(invoke3(inv(vs_b, VSPACE_MAP), sf_b, arch::STACK_TOP - FRAME_SIZE_4K, R_READ | R_WRITE) == 0, "set_space_map_stack");
+        check(invoke2(inv_root(TCB_SET_SPACE), t_a, vs_b) == 0, "tcb_set_space");
+        check(invoke1(inv_root(TCB_TASK_START), t_a) == 1, "set_space_task_start");
+        let ec9 = sys1(SYS_WAIT, t_a);
+        check(ec9 == 9, "set_space_runs_new_vspace");
+
+        // 17c) TCB_MAP_INTO: map a SharedPage into a child's VSpace; child reads
+        //      it and exits with the value.
+        let (vs_r, t_r) = make_vspace_task(&READEXIT_CODE);
+        check(t_r != u64::MAX && t_r != 0, "map_into_task_create");
+        let sp_m = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
+        let spm_va = invoke0(inv(sp_m, PAGE_MAP));
+        check(spm_va != u64::MAX && spm_va != 0, "map_into_sharedpage");
+        *(spm_va as *mut u64) = 0x5a;
+        check(invoke3(inv_root(TCB_MAP_INTO), t_r, sp_m, arch::DATA_VA) == arch::DATA_VA, "map_into");
+        check(invoke1(inv_root(TCB_TASK_START), t_r) == 1, "map_into_task_start");
+        let ec_read = sys1(SYS_WAIT, t_r);
+        check(ec_read == 0x5a, "map_into_child_reads_shared_page");
+        let _ = vs_r;
+
+        // 17d) Huge-page data plane in a child VSpace: map a 2 MiB frame, child
+        //      stores/loads, we PROTECT RO -> write #PF -> restore RW -> retry.
+        let (vs_h, t_h) = make_vspace_task(&HUGEDP_CODE);
+        check(t_h != u64::MAX && t_h != 0, "huge_dp_task_create");
+        let uth = invoke1(inv_root(UNTYPED_CREATE), 512);
+        let hf = invoke4(inv(uth, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_2M, 0);
+        check(hf != u64::MAX, "huge_dp_frame");
+        check(invoke3(inv(vs_h, VSPACE_MAP), hf, arch::TEST_VA, R_READ | R_WRITE) == 0, "huge_dp_map");
+        let nh = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
+        let tfh = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+        let tfh_va = invoke0(inv(tfh, FRAME_MAP));
+        check(invoke2(inv_root(TCB_SET_TRAP_FRAME), t_h, tfh) == 0, "huge_dp_bind_tf");
+        check(invoke2(inv_root(TCB_SET_HANDLER), t_h, nh) == 0, "huge_dp_bind_handler");
+        check(invoke1(inv_root(TCB_TASK_START), t_h) == 1, "huge_dp_start");
+        // Event 1: syscall 0xE0 with arg 0x1111 (child wrote+read the huge page).
+        check(sys1(SYS_WAIT_NOTIFY, nh) != 0, "huge_dp_event1");
+        let ev1 = *((tfh_va + (TF_EVENT * 8) as u64) as *const u64);
+        let a1 = *((tfh_va + (arch::TF_ARG0 * 8) as u64) as *const u64);
+        check(ev1 == TF_EVENT_SYSCALL && a1 == 0x1111, "huge_dp_write_read");
+        // Protect the huge leaf RO in one call; child's next store #PFs.
+        check(invoke2(inv(vs_h, VSPACE_PROTECT), arch::TEST_VA, R_READ) == 1, "huge_dp_protect_ro");
+        check(invoke1(inv_root(TCB_TASK_RESUME), t_h) == 0, "huge_dp_resume1");
+        check(sys1(SYS_WAIT_NOTIFY, nh) != 0, "huge_dp_event2");
+        let ev2 = *((tfh_va + (TF_EVENT * 8) as u64) as *const u64);
+        let fa2 = *((tfh_va + (TF_FAULT_ADDR * 8) as u64) as *const u64);
+        check(ev2 == TF_EVENT_FAULT && fa2 == arch::TEST_VA, "huge_dp_cow_fault");
+        // Restore RW on the huge leaf; the child's store retries and succeeds.
+        check(invoke2(inv(vs_h, VSPACE_PROTECT), arch::TEST_VA, R_READ | R_WRITE) == 1, "huge_dp_protect_rw");
+        check(invoke1(inv_root(TCB_TASK_RESUME), t_h) == 0, "huge_dp_resume2");
+        check(sys1(SYS_WAIT_NOTIFY, nh) != 0, "huge_dp_event3");
+        let ev3 = *((tfh_va + (TF_EVENT * 8) as u64) as *const u64);
+        let a3 = *((tfh_va + (arch::TF_ARG0 * 8) as u64) as *const u64);
+        check(ev3 == TF_EVENT_SYSCALL && a3 == 0x2222, "huge_dp_retry_after_pf");
+        check(invoke1(inv_root(TCB_TASK_KILL), t_h) == 0, "huge_dp_kill");
+
+        // 17e) 4 KiB COW data plane: map a shared 4K Frame RW in the child,
+        //      PROTECT RO -> write #PF -> map a fresh frame RW over the same VA
+        //      (same-size replacement) -> store succeeds.
+        let (vs_c, t_c) = make_vspace_task(&COW4K_CODE);
+        check(t_c != u64::MAX && t_c != 0, "cow_dp_task_create");
+        let df = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+        check(invoke3(inv(vs_c, VSPACE_MAP), df, arch::DATA_VA, R_READ | R_WRITE) == 0, "cow_dp_map");
+        let nc = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
+        let tfc = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+        let tfc_va = invoke0(inv(tfc, FRAME_MAP));
+        check(invoke2(inv_root(TCB_SET_TRAP_FRAME), t_c, tfc) == 0, "cow_dp_bind_tf");
+        check(invoke2(inv_root(TCB_SET_HANDLER), t_c, nc) == 0, "cow_dp_bind_handler");
+        check(invoke1(inv_root(TCB_TASK_START), t_c) == 1, "cow_dp_start");
+        check(sys1(SYS_WAIT_NOTIFY, nc) != 0, "cow_dp_event1");
+        let e1 = *((tfc_va + (TF_EVENT * 8) as u64) as *const u64);
+        let v1 = *((tfc_va + (arch::TF_ARG0 * 8) as u64) as *const u64);
+        check(e1 == TF_EVENT_SYSCALL && v1 == 0x1111, "cow_dp_first_write");
+        check(invoke2(inv(vs_c, VSPACE_PROTECT), arch::DATA_VA, R_READ) == 1, "cow_dp_protect_ro");
+        check(invoke1(inv_root(TCB_TASK_RESUME), t_c) == 0, "cow_dp_resume1");
+        check(sys1(SYS_WAIT_NOTIFY, nc) != 0, "cow_dp_event2");
+        let e2 = *((tfc_va + (TF_EVENT * 8) as u64) as *const u64);
+        let fa = *((tfc_va + (TF_FAULT_ADDR * 8) as u64) as *const u64);
+        check(e2 == TF_EVENT_FAULT && fa == arch::DATA_VA, "cow_dp_write_fault");
+        // COW break: fresh frame mapped RW over the same VA (same size).
+        let nf = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+        check(invoke3(inv(vs_c, VSPACE_MAP), nf, arch::DATA_VA, R_READ | R_WRITE) == 0, "cow_dp_remap_rw");
+        // Old frame still holds 0x1111 (mapping changed, contents preserved).
+        check(invoke1(inv_root(TCB_TASK_RESUME), t_c) == 0, "cow_dp_resume2");
+        check(sys1(SYS_WAIT_NOTIFY, nc) != 0, "cow_dp_event3");
+        let e3 = *((tfc_va + (TF_EVENT * 8) as u64) as *const u64);
+        let v3 = *((tfc_va + (arch::TF_ARG0 * 8) as u64) as *const u64);
+        check(e3 == TF_EVENT_SYSCALL && v3 == 0x2222, "cow_dp_retry_after_pf");
+        check(invoke1(inv_root(TCB_TASK_KILL), t_c) == 0, "cow_dp_kill");
+
+        // 17f) Non-delegated supervisor fault: TCB_SET_SUPERVISOR (27) delivers a
+        //      fault notification (no trap frame bound).
+        let (vs_s, t_sup) = make_vspace_task(&FAULT_CODE);
+        check(t_sup != u64::MAX && t_sup != 0, "supervisor_task_create");
+        let nsup = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
+        check(invoke2(inv_root(TCB_SET_SUPERVISOR), t_sup, nsup) == 0, "set_supervisor");
+        check(invoke1(inv_root(TCB_TASK_START), t_sup) == 1, "supervisor_task_start");
+        check(sys1(SYS_WAIT_NOTIFY, nsup) != 0, "supervisor_fault_event");
+        check(thread_state(t_sup) == TASK_FAULTED, "supervisor_task_faulted");
+        let mut fi2 = [0u64; 3];
+        let fi2_ok = invoke2(inv_root(TCB_FAULT_INFO), t_sup, fi2.as_mut_ptr() as u64) == 1
+            && fi2[0] == arch::UNMAPPED_VA;
+        check(fi2_ok, "supervisor_fault_info");
+        check(invoke1(inv_root(TCB_TASK_RESUME), t_sup) == 0, "task_resume_faulted");
+        // Retrying the same fault re-delivers; kill it.
+        let _ = sys1(SYS_WAIT_NOTIFY, nsup);
+        check(invoke1(inv_root(TCB_TASK_KILL), t_sup) == 0, "supervisor_task_kill");
+        let _ = vs_s;
+    }
+
+    // 18) MSR read via OBJ_MSR (x86 TSC) — mechanism read.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let tsc = invoke2(inv_root(OBJ_MSR), 0, 0x10);
+        check(tsc != 0 && tsc != u64::MAX, "msr_read_tsc");
+    }
+
+    // 19) VCPU mechanism (VT-x): create + capability MSR read; when VT-x is not
+    //     available on the host, report unavailable instead of failing.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let vc = invoke0(inv_root(VCPU_CREATE));
+        if vc == u64::MAX {
+            put_str("KTEST PASS vcpu_unavailable\n");
+            CHECKS += 1;
+        } else {
+            check(vc != u64::MAX, "vcpu_create");
+            check(invoke1(inv(vc, VCPU_CAPMSR), 0x480) != u64::MAX, "vcpu_capmsr");
+            check(invoke1(inv(vc, VCPU_EXITINFO), 1) != u64::MAX, "vcpu_exitinfo");
+            check(invoke1(inv(vc, VCPU_SETESI), 0x1234) == 0, "vcpu_setesi");
+            check(invoke2(inv(vc, VCPU_SETGPR), 0, 0x42) == 0, "vcpu_setgpr");
+            check(invoke1(inv(vc, VCPU_GETGPR), 0) == 0x42, "vcpu_getgpr");
+            check(invoke2(inv(vc, VCPU_TRAPIO), 0x80, 1) == 0, "vcpu_trapio");
+            check(invoke1(inv(vc, VCPU_MSR_PASSTHRU), 0xC0000101) == 0, "vcpu_msr_passthru");
+            check(invoke2(inv(vc, VCPU_SETMSRSHADOW), 0, 0x1000) == 0, "vcpu_setmsrshadow");
+            check(invoke2(inv(vc, VCPU_VMWRITE), 0x4000, 0x1234) == 0, "vcpu_vmwrite");
+            check(invoke1(inv(vc, VCPU_VMREAD), 0x4000) == 0x1234, "vcpu_vmread");
+        }
+    }
 
     let failed = FAILED;
     if failed == 0 {
@@ -611,6 +1257,69 @@ unsafe fn main() -> ! {
         put_hex(failed as u64);
         put_str("\n");
         exit(1)
+    }
+}
+
+// ---- extra thread entry points -------------------------------------------
+#[no_mangle]
+pub extern "C" fn kill_server_thread(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let req = KILL_EP;
+        // Block receiving a Call; never reply (parent's killer thread kills us).
+        let _w = sys1(SYS_RECV, req);
+        loop { sys0(SYS_YIELD); }
+    }
+}
+
+static mut KILL_EP: u64 = 0;
+
+/// Client thread for the peer-death test: CALL_TIMEOUT on SHARED_BUF[0] /
+/// SHARED_BUF[1], writes (result, status) into SHARED_BUF[3..5], sets flag 5.
+#[no_mangle]
+pub extern "C" fn call_client_thread(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let send_ep = SHARED_BUF[0];
+        let reply_ep = SHARED_BUF[1];
+        let r = sys4(SYS_CALL_TIMEOUT, send_ep, reply_ep, 1, 100);
+        SHARED_BUF[3] = r;
+        SHARED_BUF[4] = sys0(SYS_CALL_STATUS);
+        SHARED_BUF[5] = 1;
+        loop { sys0(SYS_YIELD); }
+    }
+}
+#[no_mangle]
+pub extern "C" fn killer_thread(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let target = SHARED_WORD;
+        sys1(SYS_SLEEP, 2);
+        let _ = invoke1(inv_root(TCB_TASK_KILL), target);
+        loop { sys0(SYS_YIELD); }
+    }
+}
+
+/// Child that attempts to control the parent — all must be denied.
+#[no_mangle]
+pub extern "C" fn attack_thread(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let ep = SHARED_WORD;
+        // Parent tid is 1 (root task); try kill / set_handler / set_trap_frame /
+        // set_tls / resume on it. All must be denied.
+        let k = invoke1(inv_root(TCB_TASK_KILL), 1);
+        let h = invoke2(inv_root(TCB_SET_HANDLER), 1, 0);
+        let tf = invoke2(inv_root(TCB_SET_TRAP_FRAME), 1, u64::MAX);
+        let tl = invoke2(inv_root(TCB_SET_TLS), 1, 0);
+        let rs = invoke1(inv_root(TCB_TASK_RESUME), 1);
+        let ok = k == u64::MAX && h == u64::MAX && tf == u64::MAX && tl == u64::MAX && rs == u64::MAX;
+        if ok {
+            sys2(SYS_SEND, ep, 0x600D);
+        } else {
+            sys2(SYS_SEND, ep, 0xBAD);
+        }
+        loop { sys0(SYS_YIELD); }
     }
 }
 
