@@ -420,6 +420,70 @@ impl CapTable {
         n
     }
 
+    /// Move the capability in `src` to `dst` (seL4 CNode_Move). `dst` must be
+    /// empty (or equal to `src`). The capability keeps its identity (global id),
+    /// rights and derivation parent. Returns true on success.
+    pub fn move_cap(&mut self, src: usize, dst: usize) -> bool {
+        if src == dst {
+            return matches!(self.slot_ref(src).map(|c| c.kind), Some(k) if k != ObjKind::Empty);
+        }
+        let c = match self.slot_ref(src).copied() {
+            Some(c) if c.kind != ObjKind::Empty => c,
+            _ => return false,
+        };
+        let dst_empty = matches!(self.slot_ref(dst).map(|c| c.kind), Some(ObjKind::Empty) | None);
+        if !dst_empty { return false; }
+        // Ensure dst is addressable (grow overflow if needed).
+        if self.slot_ref(dst).is_none() {
+            while self.capacity() <= dst {
+                if !self.grow_ovf() { return false; }
+            }
+        }
+        if let Some(d) = self.slot_mut(dst) { *d = c; } else { return false; }
+        if let Some(o) = self.slot_mut(src) { *o = EMPTY_CAP; }
+        self.reindex();
+        true
+    }
+
+    /// Mutate the capability in `slot` in place: apply new rights/badge (seL4
+    /// CNode_Mutate). Rights may only be reduced (no amplification); a badge may
+    /// be replaced only when the cap currently has GRANT. Keeps the global id
+    /// and derivation parent so revoke still finds it. Returns true on success.
+    pub fn mutate_cap(&mut self, slot: usize, new_rights: Rights, new_badge: u64) -> bool {
+        let c = match self.slot_ref(slot).copied() {
+            Some(c) if c.kind != ObjKind::Empty => c,
+            _ => return false,
+        };
+        if !c.rights.contains(new_rights) { return false; }
+        if new_badge != c.badge && !c.rights.contains(Rights::GRANT) { return false; }
+        if let Some(m) = self.slot_mut(slot) {
+            m.rights = new_rights;
+            m.badge = new_badge;
+        }
+        self.reindex();
+        true
+    }
+
+    /// Atomically swap the capabilities in slots `a` and `b` (seL4
+    /// CNode_Rotate). Either may be empty. Returns true if at least one was
+    /// non-empty.
+    pub fn rotate_caps(&mut self, a: usize, b: usize) -> bool {
+        if a == b { return self.get(a).is_some(); }
+        let ca = self.slot_ref(a).copied().unwrap_or(EMPTY_CAP);
+        let cb = self.slot_ref(b).copied().unwrap_or(EMPTY_CAP);
+        if ca.kind == ObjKind::Empty && cb.kind == ObjKind::Empty { return false; }
+        for (i, c) in [(a, cb), (b, ca)] {
+            if self.slot_ref(i).is_none() {
+                while self.capacity() <= i {
+                    if !self.grow_ovf() { return false; }
+                }
+            }
+            if let Some(m) = self.slot_mut(i) { *m = c; }
+        }
+        self.reindex();
+        true
+    }
+
     #[inline]
     pub fn get(&self, slot: usize) -> Option<Cap> {
         let c = *self.slot_ref(slot)?;

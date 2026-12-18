@@ -172,6 +172,10 @@ pub struct Task {
     /// Fault endpoint object id (0 = none): a fault is delivered as an IPC Call
     /// to a receiver waiting on this endpoint (seL4 fault endpoint).
     pub fault_ep: u64,
+    /// Timeout endpoint object id (0 = none): a Call timeout on this task is
+    /// delivered as a Timeout fault (seL4 MCS timeout endpoint) instead of
+    /// returning CALL_STATUS_TIMEOUT directly.
+    pub timeout_ep: u64,
     /// True while the task is parked in a fault-endpoint delivery (waiting for
     /// the handler's Reply or a TCB.Resume).
     pub faulting: bool,
@@ -268,6 +272,7 @@ impl Task {
             fault_rip: 0,
             fault_err: 0,
             fault_ep: 0,
+            timeout_ep: 0,
             faulting: false,
             exit_code: 0,
             waking_at: 0,
@@ -1407,6 +1412,53 @@ pub fn set_fault_endpoint(child: usize, ep_id: u64) -> bool {
     let _l = crate::sync::SCHED.lock();
     if task(child).state == ST_UNUSED { return false; }
     task_mut(child).fault_ep = ep_id;
+    true
+}
+
+/// Register (or clear, ep_id=0) the timeout endpoint of task `tid` (seL4 MCS
+/// TCB_SetTimeoutEndpoint).
+pub fn set_timeout_endpoint(child: usize, ep_id: u64) -> bool {
+    if child == 0 || child >= MAX_TASKS { return false; }
+    let _l = crate::sync::SCHED.lock();
+    if task(child).state == ST_UNUSED { return false; }
+    task_mut(child).timeout_ep = ep_id;
+    true
+}
+
+/// Deliver a Timeout fault to `c`'s timeout endpoint (if someone is waiting on
+/// it). Caller MUST hold the SCHED lock (wake_sleepers timer path).
+pub fn route_timeout_fault_locked(c: usize) -> bool {
+    let ep_id = task(c).timeout_ep;
+    if ep_id == 0 { return false; }
+    if crate::object::endpoint_index(ep_id).is_none() { return false; }
+    let e = crate::sched::ipc_block::ep_obj_mut(ep_id);
+    let rid = match e.receivers.pop() {
+        Some(r) => r,
+        None => return false, // nobody listening: fall back to timeout return
+    };
+    crate::sched::ipc_block::clear_queue_slot_pub(rid, false);
+    let mut msg = Msg::empty();
+    msg.words[0] = 3; // Timeout
+    msg.words[1] = 0;
+    msg.words[2] = 0;
+    msg.words[3] = 0;
+    msg.len = 4;
+    let t = task_mut(c);
+    t.call_seq = t.call_seq.wrapping_add(1);
+    msg.reply_to = c as i16;
+    msg.reply_ep = 0;
+    t.faulting = true;
+    t.fault_addr = 0;
+    t.fault_rip = 0;
+    t.fault_err = 3;
+    t.call_status = CALL_STATUS_TIMEOUT;
+    t.state = ST_BLOCKED;
+    t.blk_kind = crate::sched::ipc_block::BLK_REPLY;
+    t.msg_nwords = 4;
+    crate::sched::ipc_block::deliver_pub(c, rid, &msg);
+    let rt = task_mut(rid);
+    rt.state = ST_RUNNABLE;
+    rq_enqueue_locked(rid);
     true
 }
 

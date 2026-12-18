@@ -53,6 +53,9 @@ const CAP_OBJID: u32 = 0x1007;
 const CAP_LAST: u32 = 0x1008;
 const CAP_COUNT: u32 = 0x1009;
 const CAP_REPLY: u32 = 0x100a;
+const CAP_MOVE: u32 = 0x100b;
+const CAP_MUTATE: u32 = 0x100c;
+const CAP_ROTATE: u32 = 0x100d;
 
 // Root methods
 const OBJ_CREATE: u32 = 40;
@@ -68,6 +71,7 @@ const TCB_CPU_COUNT: u32 = 66;
 const TCB_CORE_ID: u32 = 67;
 const TCB_SAVE_CALLER: u32 = 68;
 const TCB_SET_FAULT_ENDPOINT: u32 = 69;
+const TCB_SET_TIMEOUT_ENDPOINT: u32 = 70;
 const EP_NB_SEND: u32 = 10;
 const EP_CANCEL_BADGED_SENDS: u32 = 11;
 const EP_YIELD_TO: u32 = 12;
@@ -731,6 +735,13 @@ mod mc {
         0x48, 0xb8, 0x00, 0x00, 0x00, 0x60, 0x80, 0x00, 0x00, 0x00,
         0x48, 0xc7, 0x00, 0x01, 0x00, 0x00, 0x00, 0xeb, 0xfe,
     ];
+    /// Exit with the low byte of the initial %rdx (issue #24: TCB_CREATE arg
+    /// must land in the Linux psABI rtld_fini register %rdx).
+    pub const RDX_EXIT: &[u8] = &[
+        0x48, 0x89, 0xd7,          // mov rdi, rdx
+        0xb8, 2, 0, 0, 0,          // mov eax, 2 (SYS_EXIT)
+        0xcd, 0x80, 0xeb, 0xfe,    // int 0x80; jmp $
+    ];
     /// Read the qword at DATA_VA and exit with its low byte (SYS_EXIT=2).
     /// Used to prove a fresh mapping installed by another core is visible.
     pub const READ_DATA: &[u8] = &[
@@ -1216,6 +1227,43 @@ unsafe fn main() -> ! {
         let _ = invoke1(inv_root(TCB_TASK_KILL), tnew);
     }
 
+    // 5a4) Timeout endpoint (seL4 MCS Timeout fault): when a Call deadline
+    //      expires and the caller registered a timeout endpoint with a waiting
+    //      handler, a Timeout message [3,0,0,0] is delivered to the handler
+    //      (one-shot reply cap), the caller stays parked, and the handler's
+    //      Reply resumes it (Call returns u64::MAX with CALL_STATUS_TIMEOUT).
+    {
+        let ep_to = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let to_id = invoke0(inv(ep_to, CAP_OBJID));
+        let ep_tos = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let to_send = invoke0(inv(ep_tos, CAP_OBJID));
+        let ep_tor = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let to_rep = invoke0(inv(ep_tor, CAP_OBJID));
+        SHARED_BUF[0] = to_send; SHARED_BUF[1] = to_rep;
+        SHARED_BUF[3] = 0; SHARED_BUF[4] = 0; SHARED_BUF[5] = 0;
+        let tto = new_thread(timeout_client_thread as usize as u64);
+        check(tto != 0 && tto != u64::MAX, "timeout_ep_client_create");
+        check(wait_blocked(tto), "timeout_ep_client_parked");
+        let _ = invoke3(inv(ep_tos, CAP_COPY), tto, R_SEND, 0);
+        let _ = invoke3(inv(ep_tor, CAP_COPY), tto, R_RECV, 0);
+        check(invoke2(inv_root(TCB_SET_TIMEOUT_ENDPOINT), tto, ep_to) == 0, "timeout_ep_set");
+        thread_unpark(tto);
+        // Parent blocks as the timeout handler; the timer tick will fire the
+        // deadline and deliver the Timeout fault to us.
+        let mut out = [0u64; 8];
+        let n = sys3(SYS_RECVV, to_id, (&raw mut out) as u64, 8) as usize;
+        check(n == 4 && out[0] == 3, "timeout_ep_msg_type");
+        // Caller must still be parked (waiting for our reply).
+        check(SHARED_BUF[5] == 0, "timeout_ep_caller_still_parked");
+        // The handler reply becomes the faulting Call result word.
+        check(sys1(SYS_REPLY, u64::MAX) == 0, "timeout_ep_reply_ok");
+        let mut spins = 0u64;
+        while SHARED_BUF[5] == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
+        check(SHARED_BUF[5] == 1, "timeout_ep_caller_resumed");
+        check(SHARED_BUF[3] == u64::MAX && SHARED_BUF[4] == 2, "timeout_ep_caller_status_timeout");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), tto);
+    }
+
     // 5b) ReplyRecv server (SYS_REPLY_RECV) serves two sequential Callers.
     let ep_rr = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
     let rr_id = invoke0(inv(ep_rr, CAP_OBJID));
@@ -1325,6 +1373,38 @@ unsafe fn main() -> ! {
         put_str(" revoked="); put_hex(xn); put_str("\n");
         check(after_rev < before_rev, "xrev_revoke_removes_receiver_copy");
         let _ = invoke1(inv_root(TCB_TASK_KILL), tx);
+    }
+
+    // 6a2) seL4 CNode ops: Move (same cap identity, src empty), Mutate (reduce
+    //      rights / change badge in place), Rotate (atomic swap of two slots).
+    {
+        let ep_mv = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let mv_id = invoke0(inv(ep_mv, CAP_OBJID));
+        let cnt0 = cap_count();
+        let d = invoke2(inv(ep_mv, CAP_DERIVE), R_SEND | R_RECV, 0);
+        check(d != u64::MAX, "capop_derive");
+        // Move derived cap d to a fresh slot: returns the dst slot; count same.
+        let dst = d + 40;
+        let moved = invoke2(inv(d, CAP_MOVE), dst, 0);
+        check(moved == dst, "capop_move_returns_dst");
+        check(invoke0(inv(d, CAP_OBJID)) == u64::MAX, "capop_move_src_empty");
+        check(invoke0(inv(dst, CAP_OBJID)) == mv_id, "capop_move_same_obj");
+        check(cap_count() == cnt0 + 1, "capop_move_count_same");
+        // Mutate: reduce rights to SEND only (subset); badge change without
+        // GRANT is refused.
+        check(invoke3(inv(dst, CAP_MUTATE), R_SEND, 0xBEEF, 0) == u64::MAX, "capop_mutate_badge_needs_grant");
+        check(invoke3(inv(dst, CAP_MUTATE), R_SEND, u64::MAX, 0) == 0, "capop_mutate_rights");
+        let c = invoke2(inv(dst, CAP_DERIVE), R_SEND | R_RECV, 0);
+        check(c == u64::MAX, "capop_mutate_no_amplify");
+        // Rotate: swap ep_mv (root, ALL) with dst (SEND only).
+        check(invoke2(inv(ep_mv, CAP_ROTATE), dst, 0) == 0, "capop_rotate_ok");
+        // The root (ALL rights) is now in dst; ep_mv holds the SEND-only cap.
+        let s2 = invoke2(inv(dst, CAP_DERIVE), R_SEND | R_RECV, 0);
+        check(s2 != u64::MAX, "capop_rotate_rights_moved");
+        // Cleanup: revoke the root now in dst (also revokes s2); the SEND-only
+        // cap in ep_mv had parent == the old root's id? It was derived from root,
+        // so it is in root's subtree and gets revoked too.
+        let _ = invoke2(inv(dst, CAP_REVOKE), 0, 0);
     }
 
     // 6c) seL4 retype clearing: carve a Frame from an Untyped, write a pattern,
@@ -1706,6 +1786,31 @@ unsafe fn main() -> ! {
         check(t7 != u64::MAX && t7 != 0, "task_create_segments");
         let ec = sys1(SYS_WAIT, t7);
         check(ec == 7, "task_create_wait_exit_code");
+
+        // 17a2) issue #24: the TCB_CREATE `arg` must reach the guest entry in
+        // the SysV %rdi / Linux psABI %rdx (rtld_fini) registers; static glibc
+        // _start copies %rdx into rtld_fini and registers it with atexit, so a
+        // stale stack_top in %rdx made it jump to the stack on exit.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let (vs_rdx, t_rdx) = make_vspace_task(mc::RDX_EXIT);
+            check(vs_rdx != u64::MAX && t_rdx != u64::MAX && t_rdx != 0, "arg_x86_task_create");
+            // Overwrite the TCB's start_arg via TCB_CREATE? make_vspace_task
+            // passes arg 0; instead create a second task with an explicit arg.
+            let _ = vs_rdx;
+            let _ = t_rdx;
+            // Build a VSpace task with explicit arg via TCB_CREATE.
+            let vs_arg = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
+            let cf_arg = make_code_frame(mc::RDX_EXIT);
+            let sf_arg = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+            check(vs_arg != u64::MAX && cf_arg != u64::MAX && sf_arg != u64::MAX, "arg_x86_setup");
+            check(invoke3(inv(vs_arg, VSPACE_MAP), cf_arg, arch::CODE_VA, R_READ | R_WRITE | R_EXEC) == 0, "arg_x86_map_code");
+            check(invoke3(inv(vs_arg, VSPACE_MAP), sf_arg, arch::STACK_TOP - FRAME_SIZE_4K, R_READ | R_WRITE) == 0, "arg_x86_map_stack");
+            let t_arg = invoke4(inv_root(TCB_CREATE), vs_arg, arch::CODE_VA, arch::STACK_TOP, 0x5a);
+            check(t_arg != u64::MAX && t_arg != 0, "arg_x86_tcb_create");
+            check(invoke1(inv_root(TCB_TASK_START), t_arg) == 1, "arg_x86_start");
+            check(sys1(SYS_WAIT, t_arg) == 0x5a, "x86_tcb_create_arg_in_rdx");
+        }
 
         // 17b) TCB_CREATE in a caller-built VSpace + TCB_SET_SPACE switch.
         let (vs_a, t_a) = make_vspace_task(mc::EXIT7);
@@ -2102,6 +2207,23 @@ pub extern "C" fn xrev_thread(_arg: u64) -> ! {
         // Tell parent we are ready for the revoke race window.
         sys2(SYS_SEND, ep, 2);
         loop { sys1(SYS_SLEEP, 10); }
+    }
+}
+
+/// Caller for the timeout-endpoint test: CALL_TIMEOUT with a 5-tick deadline
+/// to endpoints with no server. Records (result, call_status) in SHARED_BUF[3],
+/// SHARED_BUF[4] and sets SHARED_BUF[5]=1.
+#[no_mangle]
+pub extern "C" fn timeout_client_thread(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let send_ep = SHARED_BUF[0];
+        let reply_ep = SHARED_BUF[1];
+        let r = sys4(SYS_CALL_TIMEOUT, send_ep, reply_ep, 11, 5);
+        SHARED_BUF[3] = r;
+        SHARED_BUF[4] = sys0(SYS_CALL_STATUS);
+        SHARED_BUF[5] = 1;
+        loop { sys0(SYS_YIELD); }
     }
 }
 

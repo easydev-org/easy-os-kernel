@@ -62,6 +62,12 @@ pub const CAP_M_LAST: u32 = 0x1008;
 pub const CAP_M_COUNT: u32 = 0x1009;
 /// Reply through a saved one-shot Reply capability (invoked on a Reply cap).
 pub const CAP_M_REPLY: u32 = 0x100a;
+/// Move a capability to another slot of the caller's table (seL4 CNode_Move).
+pub const CAP_M_MOVE: u32 = 0x100b;
+/// Mutate a capability in place: new rights/badge (seL4 CNode_Mutate).
+pub const CAP_M_MUTATE: u32 = 0x100c;
+/// Atomically swap two capability slots (seL4 CNode_Rotate).
+pub const CAP_M_ROTATE: u32 = 0x100d;
 
 pub const TCB_M_CONFIGURE: u32 = 10;
 pub const TCB_M_BIND_RUN: u32 = 11;
@@ -84,6 +90,8 @@ pub const TCB_M_CORE_ID: u32 = 67;      // () -> core the caller is running on
 pub const TCB_M_SAVE_CALLER: u32 = 68; // () -> reply cap slot or u64::MAX
 /// Register an Endpoint as a TCB's fault endpoint (seL4 TCB_SetFaultEndpoint).
 pub const TCB_M_SET_FAULT_ENDPOINT: u32 = 69; // (tid, endpoint cap slot; u64::MAX clears)
+/// Register an Endpoint as a TCB's timeout endpoint (seL4 MCS Timeout endpoint).
+pub const TCB_M_SET_TIMEOUT_ENDPOINT: u32 = 70; // (tid, endpoint cap slot; u64::MAX clears)
 /// Register an Endpoint as a TCB's fault endpoint (seL4 TCB_SetFaultEndpoint).
 pub const TCB_M_RESUME_WAIT: u32 = 60;
 pub const TCB_M_THREAD_CREATE: u32 = 16;
@@ -274,6 +282,10 @@ pub const OP_EP_NB_SEND: u64 = 160;
 pub const OP_EP_CANCEL_BADGED_SENDS: u64 = 161;
 pub const OP_EP_YIELD_TO: u64 = 162;
 pub const OP_NOTIF_BIND_TCB: u64 = 163;
+pub const OP_CAP_MOVE: u64 = 164;
+pub const OP_CAP_MUTATE: u64 = 165;
+pub const OP_CAP_ROTATE: u64 = 166;
+pub const OP_SET_TIMEOUT_ENDPOINT: u64 = 167;
 
 /// Per-CPU syscall counts (plain, lock-free).
 pub static mut SYSCALLS_PERCPU: [u64; crate::smp::MAX_CPUS] = [0; crate::smp::MAX_CPUS];
@@ -500,6 +512,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             TCB_M_CORE_ID => op(tid, OP_CORE_ID, 0, 0, 0, 0, 0),
             TCB_M_SAVE_CALLER => op(tid, OP_SAVE_CALLER, a1, 0, 0, 0, 0),
             TCB_M_SET_FAULT_ENDPOINT => op(tid, OP_SET_FAULT_ENDPOINT, a1, a2, 0, 0, 0),
+            TCB_M_SET_TIMEOUT_ENDPOINT => op(tid, OP_SET_TIMEOUT_ENDPOINT, a1, a2, 0, 0, 0),
             _ => unknown_method(method),
         };
     }
@@ -517,6 +530,9 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         CAP_M_REVOKE => return op(tid, OP_CAP_REVOKE, slot as u64, a1, a2, a3, 0),
         CAP_M_OBJID => return op(tid, OP_CAP_OBJID, slot as u64, a1, a2, a3, 0),
         CAP_M_REPLY => return op(tid, OP_REPLY_CAP, slot as u64, a1, a2, a3, 0),
+        CAP_M_MOVE => return op(tid, OP_CAP_MOVE, slot as u64, a1, 0, 0, 0),
+        CAP_M_MUTATE => return op(tid, OP_CAP_MUTATE, slot as u64, a1, a2, 0, 0),
+        CAP_M_ROTATE => return op(tid, OP_CAP_ROTATE, slot as u64, a1, 0, 0, 0),
         _ => {}
     }
     match (kind, method) {
@@ -1096,6 +1112,23 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 None => u64::MAX,
             }
         }
+        OP_CAP_MOVE => {
+            // a0 = src slot, a1 = dst slot in the caller's table.
+            let ok = unsafe { sched::task_mut_ref(tid).caps.move_cap(a0 as usize, a1 as usize) };
+            if ok { a1 } else { u64::MAX }
+        }
+        OP_CAP_MUTATE => {
+            // a0 = slot, a1 = new rights mask, a2 = new badge (u64::MAX keeps).
+            let cur = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) };
+            let badge = if a2 == u64::MAX { cur.map(|c| c.badge).unwrap_or(0) } else { a2 };
+            let ok = unsafe { sched::task_mut_ref(tid).caps.mutate_cap(a0 as usize, crate::cap::Rights(a1 as u8), badge) };
+            if ok { 0 } else { u64::MAX }
+        }
+        OP_CAP_ROTATE => {
+            // a0 = slot A (the invoked cap), a1 = slot B.
+            let ok = unsafe { sched::task_mut_ref(tid).caps.rotate_caps(a0 as usize, a1 as usize) };
+            if ok { 0 } else { u64::MAX }
+        }
         OP_CAP_DERIVE => {
             // rdi = src slot, rsi = rights bits -> new slot (weaker) or u64::MAX.
             match unsafe { sched::task_mut_ref(tid).caps.derive(a0 as usize, crate::cap::Rights(a1 as u8)) } {
@@ -1263,6 +1296,24 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 let target = a1 as usize;
                 if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) { return u64::MAX; }
                 if crate::object::bind_notification_tcb(nid, target as i16) { 0 } else { u64::MAX }
+            }
+        }
+        OP_SET_TIMEOUT_ENDPOINT => {
+            // a0 = target tid, a1 = caller's Endpoint cap slot (u64::MAX clears).
+            let target = a0 as usize;
+            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) { return u64::MAX; }
+            if a1 == u64::MAX {
+                if sched::set_timeout_endpoint(target, 0) { 0 } else { u64::MAX }
+            } else {
+                match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                    Some(c) => match c.kind {
+                        crate::cap::ObjKind::Endpoint(eid) => {
+                            if sched::set_timeout_endpoint(target, eid) { 0 } else { u64::MAX }
+                        }
+                        _ => u64::MAX,
+                    },
+                    None => u64::MAX,
+                }
             }
         }
         OP_SET_FAULT_ENDPOINT => {

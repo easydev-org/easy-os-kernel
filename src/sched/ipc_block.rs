@@ -876,6 +876,12 @@ pub fn wake_sleepers() {
         // queued on an endpoint whose server is gone but not yet reclaimed.
         if t.state == ST_BLOCKED && t.blk_kind == BLK_REPLY && t.call_deadline != 0 && now >= t.call_deadline {
             t.call_deadline = 0;
+            // seL4 MCS timeout endpoint: deliver a Timeout fault and leave the
+            // task parked in BLK_REPLY until its handler replies. If nobody is
+            // waiting on the endpoint, fall back to the normal timeout return.
+            if t.timeout_ep != 0 && crate::sched::route_timeout_fault_locked(i) {
+                continue;
+            }
             t.call_status = CALL_STATUS_TIMEOUT;
             t.result = u64::MAX;
             t.blk_kind = 0;
@@ -890,6 +896,7 @@ pub fn wake_sleepers() {
                 if st.pending_reply_to == i as i16 {
                     st.pending_reply_to = -1;
                     st.pending_reply_ep = 0;
+                    st.pending_reply_seq = 0;
                 }
             }
             let se = t.queued_send_ep;

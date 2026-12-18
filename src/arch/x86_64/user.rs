@@ -41,16 +41,23 @@ core::arch::global_asm!(
     .section .text
     .global enter_user_iretq
 enter_user_iretq:
-    mov rdi, rcx
+    // rdi = pml4 (unused; CR3 is already loaded with its PCID tag by the
+    // scheduler/caller), rsi = entry, rdx = stack_top, rcx = start_arg.
     // CR3 is already loaded (with its PCID tag) by the scheduler / caller before
     // this point. Writing it again here would flush the TLB and drop the PCID,
-    // re-introducing the per-switch page-walk cost. rdi (pml4) is kept only for
-    // ABI compatibility; the caller guarantees the address space is active.
+    // re-introducing the per-switch page-walk cost.
     push 0x1b          // user SS (UDATA|3)
-    push rdx           // user RSP
+    push rdx           // user RSP (must happen BEFORE rdx is overwritten)
     push 0x202         // RFLAGS (IF)
     push 0x23          // user CS (UCODE|3)
     push rsi           // user RIP
+    // Guest entry arguments: SysV first arg in %rdi; Linux process entry ABI also
+    // requires %rdx = rtld_fini (function pointer registered with atexit; must be
+    // 0 for a statically linked program -- glibc _start copies %rdx to %r9 and
+    // calls __libc_start_main, which registers it via __cxa_atexit; leaving the
+    // old stack_top in %rdx made glibc call the stack on exit -> #PF issue #24).
+    mov rdi, rcx
+    mov rdx, rcx
     iretq
 
     .global enter_user_frame
