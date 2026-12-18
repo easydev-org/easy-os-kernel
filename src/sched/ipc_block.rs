@@ -826,10 +826,13 @@ pub fn wait_notification(id: u64) -> u64 {
         t.blk_kind = BLK_NOTIFY;
         t.state = ST_BLOCKED;
     }
+    let me = cur();
     schedule();
-    // On wake, atomically take the accumulated pending bits; if the object is
-    // gone (destroyed while we were blocked) report the abort as u64::MAX.
+    // On wake, clear any still-registered waiter (spurious/abort wake) and
+    // atomically take the accumulated pending bits; if the object is gone
+    // (destroyed while we were blocked) report the abort as u64::MAX.
     let _l = crate::sync::SCHED.lock();
+    crate::object::clear_waiter_if(id, me as i16);
     match crate::object::try_consume(id) {
         Some(bits) if bits != 0 => bits,
         Some(_) => 0,

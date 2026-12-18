@@ -1153,6 +1153,11 @@ pub fn release_task_objects(tid: usize) {
                 }
                 ObjType::Notification => {
                     if (*objs())[i].bound_tcb == t { (*objs())[i].bound_tcb = -1; }
+                    // A stale registered waiter on a dying task must be cleared:
+                    // if the slot is later recycled and blocked elsewhere, a
+                    // notification signal would otherwise spuriously wake it.
+                    let _nl = NOTIFY_LOCK.lock();
+                    if (*objs())[i].waiter == t { (*objs())[i].waiter = -1; }
                 }
                 _ => {}
             }
