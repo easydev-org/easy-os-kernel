@@ -331,6 +331,9 @@ instead of faulting in kernel mode.
   second retype overlapping those stack pages is refused). `TCB_BIND_RUN`
   adopts the object's stack for the bound task; deleting the Tcb object
   (`OBJ_DESTROY`) finalises the bound thread (kills it and revokes its caps).
+  `TCB_M_CREATE_THREAD` (12, `vspace cap slot, arg` -> tid) creates a suspended
+  thread from a configured Tcb object (entry/stack from `TCB_M_CONFIGURE`, the
+  TCB object's untyped kernel stack), the seL4 TCB_Configure + TCB_Resume shape.
 
 ## Rights (bitmask)
 

@@ -77,6 +77,8 @@ pub const CNODE_M_REVOKE: u32 = 14;  // (slot) -> revoked count/u64::MAX
 
 pub const TCB_M_CONFIGURE: u32 = 10;
 pub const TCB_M_BIND_RUN: u32 = 11;
+/// Create a thread from a configured Tcb object: (vspace cap slot, arg) -> tid.
+pub const TCB_M_CREATE_THREAD: u32 = 12;
 // NOTE: root methods share ONE 32-bit method number space (the dispatch match
 // on `method` below picks ONE arm). These used to be 12..15, colliding with
 // UNTYPED_M_CREATE=12, REGION_M_CREATE=14 and VCPU_M_CREATE=10: TCB_
@@ -302,6 +304,7 @@ pub const OP_CNODE_MINT: u64 = 171;
 pub const OP_CNODE_GET: u64 = 172;
 pub const OP_CNODE_DELETE: u64 = 173;
 pub const OP_CNODE_REVOKE: u64 = 174;
+pub const OP_TCB_CREATE_THREAD: u64 = 175;
 pub const OP_SET_TIMEOUT_ENDPOINT: u64 = 167;
 
 /// Per-CPU syscall counts (plain, lock-free).
@@ -556,6 +559,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
 
         (crate::cap::ObjKind::Tcb(_), TCB_M_CONFIGURE) => op(tid, OP_TCB_CONFIGURE, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_BIND_RUN) => op(tid, OP_TCB_BIND_RUN, slot as u64, a1, a2, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CREATE_THREAD) => op(tid, OP_TCB_CREATE_THREAD, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_MAP) => op(tid, OP_VSPACE_MAP, slot as u64, a1, a2, a3, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP) => op(tid, OP_VSPACE_UNMAP, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_PROTECT) => op(tid, OP_VSPACE_PROTECT, slot as u64, a1, a2, 0, 0),
@@ -1624,6 +1628,30 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 u64::MAX
             } else {
                 sched::ticks_run_of(target)
+            }
+        }
+        OP_TCB_CREATE_THREAD => {
+            // a0 = Tcb cap slot, a1 = VSpace cap slot, a2 = arg -> tid or u64::MAX.
+            let tcb_id = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::Tcb(x) => x,
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            let vs = match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::VSpace(vid) => crate::object::vspace_root(vid),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match vs {
+                Some(root) => match sched::create_task_with_tcb(tid, tcb_id, root, a2) {
+                    Some(t) => t as u64,
+                    None => u64::MAX,
+                },
+                None => u64::MAX,
             }
         }
         OP_TCB_CONFIGURE => {

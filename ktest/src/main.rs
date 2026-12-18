@@ -129,6 +129,7 @@ const REGION_FRAME: u32 = 12;
 const REGION_PAGES: u32 = 13;
 const TCB_CONFIGURE: u32 = 10;
 const TCB_BIND_RUN: u32 = 11;
+const TCB_CREATE_THREAD: u32 = 12;
 const SC_CONFIGURE: u32 = 10;
 const SC_BIND: u32 = 11;
 const SC_UNBIND: u32 = 12;
@@ -1607,6 +1608,28 @@ unsafe fn main() -> ! {
     check(tcb != u64::MAX && sc != u64::MAX && vs_m != u64::MAX, "untyped_retype_tcb_sc_vspace");
     check(invoke2(inv(tcb, TCB_CONFIGURE), arch::CODE_VA, arch::STACK_TOP) == 0, "tcb_configure");
     check(invoke2(inv(sc, SC_CONFIGURE), 5, 10) == 0, "sc_configure");
+
+    // 8c1) A configured Tcb object creates the thread (seL4 TCB_Configure +
+    //      TCB_Resume): TCB_CREATE_THREAD(tcb, vspace cap, arg) -> tid. The task
+    //      starts SUSPENDED on the TCB object's untyped kernel stack, runs, and
+    //      exits with its code; the TCB object records the bound tid.
+    {
+        let utc = invoke1(inv_root(UNTYPED_CREATE), 16);
+        check(utc != u64::MAX, "tcbcr_untyped");
+        let tcb2 = invoke3(inv(utc, UNTYPED_RETYPE), 0, RT_TCB, 0);
+        check(tcb2 != u64::MAX, "tcbcr_retype_tcb");
+        // Configure the TCB object with an entry/stack (both unused by the raw
+        // stub's own VSpace? they must be non-zero for the creation to pass).
+        check(invoke2(inv(tcb2, TCB_CONFIGURE), arch::CODE_VA, arch::STACK_TOP) == 0, "tcbcr_configure");
+        let (vs_c2, _) = make_vspace_task(mc::EXIT9);
+        check(vs_c2 != u64::MAX, "tcbcr_vspace_cap");
+        let vscap = vs_c2; // cap slot for the VSpace
+        let t2 = invoke2(inv(tcb2, TCB_CREATE_THREAD), vscap, 0);
+        check(t2 != u64::MAX && t2 != 0, "tcbcr_create_thread");
+        check(thread_state(t2) == TASK_SUSPENDED, "tcbcr_thread_suspended");
+        check(invoke1(inv_root(TCB_TASK_START), t2) == 1, "tcbcr_thread_start");
+        check(sys1(SYS_WAIT, t2) == 9, "tcbcr_thread_runs_and_exits");
+    }
 
     // 8c2) SchedContext object binding (seL4 SchedContext_Bind/Unbind): one SC
     //      per thread; configure refused once bound; unbind + destroy clear the

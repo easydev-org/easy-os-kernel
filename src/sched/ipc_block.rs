@@ -1031,6 +1031,29 @@ pub fn create_task_in_space(parent: usize, root: u64, entry: u64, stack_top: u64
     Some(tid)
 }
 
+/// Create a user task from a configured TCB object (seL4 TCB_Configure +
+/// TCB_Resume model): the TCB object supplies entry/stack, the caller supplies
+/// the VSpace root and the initial arg; the task starts SUSPENDED and runs on
+/// the TCB object's untyped-backed kernel stack (the temporary PMM stack is
+/// released). Returns the tid, or None.
+pub fn create_task_with_tcb(parent: usize, tcb_id: u64, root: u64, arg: u64) -> Option<usize> {
+    let (entry, stack) = crate::object::tcb_config(tcb_id)?;
+    if entry == 0 || stack == 0 { return None; }
+    let tid = create_task_in_space(parent, root, entry, stack, arg)?;
+    let kphys = crate::object::tcb_kstack(tcb_id);
+    if kphys != 0 {
+        let old_phys = task(tid).kstack_phys;
+        crate::sched::init_task_kstack_on(tid, kphys);
+        if old_phys != 0 && old_phys != kphys { crate::sched::free_kstack_pub(old_phys); }
+    }
+    crate::object::tcb_set_tid(tcb_id, tid as i16);
+    {
+        let _l = crate::sync::SCHED.lock();
+        task_mut(tid).tcb_obj = tcb_id;
+    }
+    Some(tid)
+}
+
 /// Set a task's user TLS base (x86 FS_BASE / aarch64 TPIDR_EL0 / riscv tp),
 /// loaded on every context switch into that task.
 pub fn set_tls_base(tid: usize, base: u64) {
