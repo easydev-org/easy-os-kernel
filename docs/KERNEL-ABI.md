@@ -446,6 +446,11 @@ its previous contents.
     `CNODE_M_DELETE` (13, slot), `CNODE_M_REVOKE` (14, slot — revokes that cap
     and its whole derivation subtree across all task tables and CNodes). Caps in
     a CNode are ordinary children in the global derivation tree.
+  - **O(1) object/cap slot allocation (issue #25).** The object table keeps a
+    `LIVE_OBJS` counter (growth check without scanning all entries) and a free
+    slot hint; `CapTable::mint_full` scans from `next_free` (moved back on every
+    revoke/delete/move) instead of slot 0. Creating N frames is O(N) rather than
+    O(N^2) in both tables; the hint is reset whenever a slot is freed.
   - **Untyped retype of Endpoint / Notification (seL4 objects from untyped).**
     `UNTYPED_RETYPE` type 4 creates an Endpoint, type 5 a Notification, backed
     by one reserved (zeroed) untyped page; destroying the object clears its

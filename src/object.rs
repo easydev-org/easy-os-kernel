@@ -165,13 +165,65 @@ fn objs() -> &'static mut alloc::vec::Vec<Entry> {
     }
 }
 
-/// Ensure the object table has at least one dead slot, growing it (doubling) if all
-/// current slots are live. Keeps object creation unbounded (no fixed MAX_OBJ cap).
+/// Number of live objects and the free-slot hint (issue #25). Previously every
+/// create did `reserve_one_obj()`'s `all(|e| e.live)` scan plus a from-0 scan
+/// for the first dead slot -> O(N^2) across N creations (30k cycles per Frame
+/// at 5000 live frames). Now: live count decides growth in O(1), and
+/// `FreeObjSlots` scans from the hint; destroy/reset moves the hint back.
+static mut LIVE_OBJS: usize = 0;
+static mut OBJ_HINT: usize = 0;
+
+/// Ensure the object table has at least one dead slot, growing it (doubling)
+/// when every slot is live (O(1) via LIVE_OBJS; no full-table scan).
 fn reserve_one_obj() {
-    let all_live = objs().iter().all(|e| e.live);
-    if all_live {
-        let n = objs().len() * 2;
+    let len = objs().len();
+    if unsafe { LIVE_OBJS } >= len {
+        let n = len * 2;
         reserve_objs(n.max(MAX_OBJ));
+    }
+}
+
+/// Mark object slot `i` dead and let future allocations reuse it.
+fn free_obj_slot(i: usize) {
+    unsafe {
+        if (*objs())[i].live {
+            (*objs())[i].live = false;
+            if LIVE_OBJS > 0 { LIVE_OBJS -= 1; }
+        }
+        if i < OBJ_HINT { OBJ_HINT = i; }
+    }
+}
+
+/// Iterator over dead object-table slots starting at the hint. Each yielded
+/// slot is marked live and counted; callers overwrite the entry with the new
+/// object. Stops after one full pass (the table is guaranteed to have at least
+/// one dead slot after reserve_one_obj()).
+struct FreeObjSlots { idx: usize, end: usize }
+impl FreeObjSlots {
+    fn new() -> Self {
+        let len = objs().len();
+        FreeObjSlots { idx: unsafe { OBJ_HINT }, end: len }
+    }
+}
+impl Iterator for FreeObjSlots {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        unsafe {
+            let v = objs();
+            while self.idx < self.end && self.idx < v.len() {
+                let i = self.idx;
+                self.idx += 1;
+                if !v[i].live {
+                    // Leave live=false: the caller body guards on that and then
+                    // overwrites the whole Entry with live=true. Count it now and
+                    // advance the hint so the next allocation starts past it.
+                    LIVE_OBJS += 1;
+                    OBJ_HINT = self.idx;
+                    return Some(i);
+                }
+            }
+            None
+        }
     }
 }
 fn reserve_objs(n: usize) {
@@ -345,7 +397,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
             unsafe { core::ptr::write_bytes(f as *mut u8, 0, pmm::FRAME_SIZE) };
             unsafe {
                 reserve_one_obj();
-                for i in 0..objs().len() {
+                for i in FreeObjSlots::new() {
                     if !(*objs())[i].live {
                         (*objs())[i] = Entry {
                             live: true, ty: ObjType::Frame, frame: f, mmio_base: 0, mmio_len: 0,
@@ -364,7 +416,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
             let root = crate::arch::new_kernel_space();
             unsafe {
                 reserve_one_obj();
-                for i in 0..objs().len() {
+                for i in FreeObjSlots::new() {
                     if !(*objs())[i].live {
                         (*objs())[i] = Entry {
                             live: true, ty: ObjType::VSpace, frame: 0, mmio_base: root, mmio_len: 0,
@@ -407,7 +459,7 @@ pub fn create_vcpu() -> Option<u64> {
     let _bkl = crate::sync::BKL.lock();
     unsafe {
         reserve_one_obj();
-        for i in 0..objs().len() {
+        for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
                 (*objs())[i] = Entry {
                     live: true, ty: ObjType::Vcpu, frame: 0, mmio_base: h, mmio_len: 0,
@@ -609,7 +661,7 @@ pub fn create_untyped(pages: usize) -> Option<u64> {
     unsafe { core::ptr::write_bytes(base as *mut u8, 0, pages * pmm::FRAME_SIZE) };
     unsafe {
         reserve_one_obj();
-        for i in 0..objs().len() {
+        for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
                 (*ubits())[i] = alloc::vec![0u64; (pages + 63) / 64];
                 (*objs())[i] = Entry {
@@ -693,7 +745,7 @@ pub fn untyped_retype_frame_sized(untyped_id: u64, offset: u64, size: u64) -> Op
     }
     unsafe {
         reserve_one_obj();
-        for i in 0..objs().len() {
+        for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
                 (*objs())[i] = Entry {
                     live: true,
@@ -771,7 +823,7 @@ pub fn untyped_retype_region(untyped_id: u64, offset: u64, pages: usize) -> Opti
     unsafe { core::ptr::write_bytes(phys as *mut u8, 0, bytes as usize) };
     unsafe {
         reserve_one_obj();
-        for i in 0..objs().len() {
+        for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
                 (*objs())[i] = Entry {
                     live: true,
@@ -879,7 +931,7 @@ fn retype_metadata_obj(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64>
     }
     unsafe {
         reserve_one_obj();
-        for i in 0..objs().len() {
+        for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
                 (*objs())[i] = Entry {
                     live: true,
@@ -1106,7 +1158,7 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
     let root = crate::arch::new_kernel_space();
     unsafe {
         reserve_one_obj();
-        for i in 0..objs().len() {
+        for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
                 (*objs())[i] = Entry {
                     live: true,
@@ -1148,7 +1200,7 @@ pub fn untyped_retype_ep_notif(untyped_id: u64, offset: u64, ty: ObjType) -> Opt
     unsafe { core::ptr::write_bytes(phys as *mut u8, 0, pmm::FRAME_SIZE) };
     unsafe {
         reserve_one_obj();
-        for i in 0..objs().len() {
+        for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
                 (*objs())[i] = Entry {
                     live: true,
@@ -1162,9 +1214,9 @@ pub fn untyped_retype_ep_notif(untyped_id: u64, offset: u64, ty: ObjType) -> Opt
                     from_untyped: true,
                     tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                 if ty == ObjType::Endpoint {
-                    if !ensure_epq(i) { (*objs())[i].live = false; return None; }
+                    if !ensure_epq(i) { free_obj_slot(i); return None; }
                     let q = alloc_ep_queue();
-                    if q.is_null() { (*epq())[i] = core::ptr::null_mut(); (*objs())[i].live = false; return None; }
+                    if q.is_null() { (*epq())[i] = core::ptr::null_mut(); free_obj_slot(i); return None; }
                     (*epq())[i] = q;
                 }
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
@@ -1622,7 +1674,7 @@ pub fn untyped_split(parent_id: u64, offset: u64, pages: usize) -> Option<u64> {
             (*ubits())[pidx][pg / 64] |= 1 << (pg % 64);
         }
         reserve_one_obj();
-        for i in 0..objs().len() {
+        for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
                 (*ubits())[i] = alloc::vec![0u64; (pages + 63) / 64];
                 (*objs())[i] = Entry {
@@ -1737,7 +1789,7 @@ pub fn create_region(pages: usize) -> Option<u64> {
     unsafe { core::ptr::write_bytes(base as *mut u8, 0, pages * pmm::FRAME_SIZE) };
     unsafe {
         reserve_one_obj();
-        for i in 0..objs().len() {
+        for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
                 (*objs())[i] = Entry {
                     live: true,
@@ -1836,7 +1888,7 @@ pub fn create_region_scatter(pages: usize) -> Option<u64> {
     }
     unsafe {
         reserve_one_obj();
-        for i in 0..objs().len() {
+        for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
                 (*objs())[i] = Entry {
                     live: true,
@@ -1890,15 +1942,15 @@ pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
     };
     unsafe {
         reserve_one_obj();
-        for i in 0..objs().len() {
+        for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
                 (*objs())[i] = Entry {
                     live: true, ty, frame, mmio_base, mmio_len,
                     pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                 if ty == ObjType::Endpoint {
-                    if !ensure_epq(i) { (*objs())[i].live = false; return None; }
+                    if !ensure_epq(i) { free_obj_slot(i); return None; }
                     let q = alloc_ep_queue();
-                    if q.is_null() { (*epq())[i] = core::ptr::null_mut(); (*objs())[i].live = false; return None; }
+                    if q.is_null() { (*epq())[i] = core::ptr::null_mut(); free_obj_slot(i); return None; }
                     (*epq())[i] = q;
                 }
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
@@ -2077,7 +2129,7 @@ pub fn destroy(id: u64) -> usize {
         }
         let dr = (*objs())[i].frame_refs;
         let dfs = (*objs())[i].frame_size;
-        (*objs())[i].live = false;
+        free_obj_slot(i);
         let vs = if (*objs())[i].ty == ObjType::SharedRegion { (*objs())[i].va_slot } else { 0 };
         // Move the scatter frame list out (if any) so we can free those exact frames.
         let sf = core::mem::take(&mut (*rframes())[i]);

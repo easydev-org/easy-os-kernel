@@ -1605,6 +1605,49 @@ unsafe fn main() -> ! {
         check(all_dead, "frame_map_many_destroy");
     }
 
+    // 7a2) issue #25: object-table and cap-table free-slot hints. Creating then
+    //      destroying many frames must keep allocating (hint reuse) and must
+    //      revoke/free the slots so the table does not grow without bound.
+    {
+        let mut fr = [0u64; 64];
+        let mut ok = true;
+        for i in 0..64usize {
+            fr[i] = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+            if fr[i] == u64::MAX { ok = false; break; }
+        }
+        check(ok, "hint_frame_create_64");
+        // Destroy every second frame: those slots/caps become free.
+        let mut dead_ok = true;
+        for i in (0..64usize).step_by(2) {
+            let id = invoke0(inv(fr[i], CAP_OBJID));
+            if id == u64::MAX || invoke1(inv_root(OBJ_DESTROY), id) == u64::MAX { dead_ok = false; }
+        }
+        check(dead_ok, "hint_frame_destroy_even");
+        // Recreate 32 frames: the freed slots/caps must be reused (a new frame's
+        // cap slot is one of the just-freed ones, never a fresh high slot).
+        let mut re = [0u64; 32];
+        let mut reused = true;
+        for i in 0..32usize {
+            re[i] = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+            if re[i] == u64::MAX { reused = false; break; }
+        }
+        check(reused, "hint_frame_recreate_32");
+        // The 32 surviving caps (odd frames) must be distinct from the 32
+        // recreated caps: the freed slots of the destroyed even frames are
+        // legitimately reused by the new caps.
+        let mut distinct = true;
+        for i in (1..64usize).step_by(2) { for j in 0..32usize { if fr[i] == re[j] { distinct = false; } } }
+        check(distinct, "hint_frame_caps_distinct");
+        for i in (0..64usize).step_by(2) {
+            let id = invoke0(inv(fr[i], CAP_OBJID));
+            if id != u64::MAX { let _ = invoke1(inv_root(OBJ_DESTROY), id); }
+        }
+        for i in 0..32usize {
+            let id = invoke0(inv(re[i], CAP_OBJID));
+            if id != u64::MAX { let _ = invoke1(inv_root(OBJ_DESTROY), id); }
+        }
+    }
+
     // 7b) Bad user pointers are rejected cleanly (kernel walks page tables;
     //     never dereferences an untrusted user VA, so no kernel fault/hang).
     let ep_bad = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);

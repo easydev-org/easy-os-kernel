@@ -131,6 +131,11 @@ pub struct CapTable {
     /// capacity overflow or a stale/being-rebuilt index is still correct.
     pub ep_idx: [EpIdx; EP_IDX_MAX],
     pub ep_n: u8,
+    /// Free-slot hint (issue #25): mint_full scans from here instead of slot 0,
+    /// so creating N capability caps is O(N) rather than O(N^2). Any slot free
+    /// resets the hint to min(hint, slot), so the next mint finds it before
+    /// reaching the end; the hint only advances past occupied slots.
+    pub next_free: usize,
 }
 
 /// Maximum number of distinct Endpoint objects in the inline per-task index.
@@ -173,7 +178,14 @@ impl CapTable {
             ovf_len: 0,
             ep_idx: [EMPTY_EPIDX; EP_IDX_MAX],
             ep_n: 0,
+            next_free: 0,
         }
+    }
+
+    /// Note that slot `i` is now free so the next mint can reuse it.
+    #[inline]
+    fn note_free(&mut self, i: usize) {
+        if i < self.next_free { self.next_free = i; }
     }
 
     /// Lazily allocate the base slot array (heap). Returns the slots pointer, or null.
@@ -355,7 +367,7 @@ impl CapTable {
         if self.base().is_null() {
             return None;
         }
-        let mut i = 0usize;
+        let mut i = self.next_free;
         let mut cap = self.capacity();
         loop {
             while i < cap {
@@ -366,12 +378,15 @@ impl CapTable {
                         if let ObjKind::Endpoint(x) = kind {
                             self.ep_index_add(x, rights.0, badge);
                         }
+                        self.next_free = i + 1;
                         return Some(i);
                     }
                 }
                 i += 1;
             }
-            // Table full: grow the overflow region and retry.
+            // No free slot above the hint: if any slot below it was freed, the
+            // hint would have been moved back there by note_free, so the table is
+            // full; grow the overflow region and retry.
             if !self.grow_ovf() {
                 return None;
             }
@@ -415,6 +430,7 @@ impl CapTable {
             };
             if hit {
                 if let Some(c) = self.slot_mut(i) { *c = EMPTY_CAP; }
+                self.note_free(i);
                 n += 1;
             }
         }
@@ -437,6 +453,7 @@ impl CapTable {
             };
             if hit {
                 if let Some(c) = self.slot_mut(i) { *c = EMPTY_CAP; }
+                self.note_free(i);
                 n += 1;
             }
         }
@@ -494,6 +511,7 @@ impl CapTable {
         }
         if let Some(d) = self.slot_mut(dst) { *d = c; } else { return false; }
         if let Some(o) = self.slot_mut(src) { *o = EMPTY_CAP; }
+        self.note_free(src);
         self.reindex();
         true
     }
@@ -583,6 +601,7 @@ impl CapTable {
             if references {
                 if let Some(c) = self.slot_mut(i) {
                     *c = EMPTY_CAP;
+                    self.note_free(i);
                     n += 1;
                 }
             }
