@@ -56,6 +56,11 @@ const CAP_REPLY: u32 = 0x100a;
 const CAP_MOVE: u32 = 0x100b;
 const CAP_MUTATE: u32 = 0x100c;
 const CAP_ROTATE: u32 = 0x100d;
+const CNODE_COPY: u32 = 10;
+const CNODE_MINT: u32 = 11;
+const CNODE_GET: u32 = 12;
+const CNODE_DELETE: u32 = 13;
+const CNODE_REVOKE: u32 = 14;
 
 // Root methods
 const OBJ_CREATE: u32 = 40;
@@ -148,6 +153,7 @@ const OT_NOTIFICATION: u64 = 5;
 const OT_FRAME: u64 = 6;
 const OT_VSPACE: u64 = 7;
 const OT_REPLY: u64 = 8;
+const OT_CNODE: u64 = 9;
 
 // Untyped retype types
 const RT_FRAME: u64 = 0;
@@ -1349,6 +1355,36 @@ unsafe fn main() -> ! {
     check(found_name != u64::MAX, "cap_find_name");
     let found_id = invoke3(inv_root(CAP_FIND), 0, ep_nid, 0);
     check(found_id != u64::MAX, "cap_find_by_objid");
+
+    // 6a3) CNode object (seL4 CNode): a capability table owned by an object.
+    //      Copy a cap into it, read it back by slot, delete it, revoke it.
+    {
+        let cn = obj_create(OT_CNODE, R_READ | R_WRITE | R_GRANT);
+        check(cn != u64::MAX, "cnode_create");
+        let ep_cn = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let ep_cn_id = invoke0(inv(ep_cn, CAP_OBJID));
+        check(ep_cn_id != u64::MAX, "cnode_endpoint_create");
+        // Copy endpoint cap into CNode slot 5.
+        check(invoke3(inv(cn, CNODE_COPY), ep_cn, 5, R_SEND | R_RECV) == 0, "cnode_copy");
+        check(invoke1(inv(cn, CNODE_GET), 5) == ep_cn_id, "cnode_get_returns_objid");
+        // Slot 5 is occupied: a second copy to the same slot is refused.
+        check(invoke3(inv(cn, CNODE_COPY), ep_cn, 5, R_SEND) == u64::MAX, "cnode_slot_occupied_refused");
+        // Mint with an explicit badge into slot 6.
+        check(invoke4(inv(cn, CNODE_MINT), ep_cn, 6, R_SEND, 0xBEEF) == 0, "cnode_mint");
+        check(invoke1(inv(cn, CNODE_GET), 6) == ep_cn_id, "cnode_mint_get_objid");
+        // No amplification: derive rights not held by the source.
+        check(invoke3(inv(cn, CNODE_COPY), ep_cn, 7, R_READ | R_WRITE) == u64::MAX, "cnode_copy_no_amplify");
+        // Delete slot 5 → GET returns u64::MAX (empty).
+        check(invoke1(inv(cn, CNODE_DELETE), 5) == 0, "cnode_delete");
+        check(invoke1(inv(cn, CNODE_GET), 5) == u64::MAX, "cnode_get_empty_after_delete");
+        // Revoke slot 6's subtree (removes the cap from the CNode).
+        let rn = invoke1(inv(cn, CNODE_REVOKE), 6);
+        check(rn != u64::MAX && rn >= 1, "cnode_revoke");
+        check(invoke1(inv(cn, CNODE_GET), 6) == u64::MAX, "cnode_revoke_removed");
+        // Deleting the CNode object works and revokes its caps.
+        let cn_id = invoke0(inv(cn, CAP_OBJID));
+        check(invoke1(inv_root(OBJ_DESTROY), cn_id) != u64::MAX, "cnode_destroy");
+    }
 
     // 6b) Cross-task derivation tree (seL4 MDB): a cap granted to another task
     //     is a child of the granter's cap; CAP_REVOKE on the granter removes the

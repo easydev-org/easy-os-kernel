@@ -68,6 +68,12 @@ pub const CAP_M_MOVE: u32 = 0x100b;
 pub const CAP_M_MUTATE: u32 = 0x100c;
 /// Atomically swap two capability slots (seL4 CNode_Rotate).
 pub const CAP_M_ROTATE: u32 = 0x100d;
+/// CNode object methods (invoked on a CNode capability).
+pub const CNODE_M_COPY: u32 = 10;    // (caller_src_slot, dst_slot, rights) -> 0/u64::MAX
+pub const CNODE_M_MINT: u32 = 11;    // (caller_src_slot, dst_slot, rights, badge) -> 0/u64::MAX
+pub const CNODE_M_GET: u32 = 12;     // (slot) -> object id or u64::MAX
+pub const CNODE_M_DELETE: u32 = 13;  // (slot) -> 0/u64::MAX
+pub const CNODE_M_REVOKE: u32 = 14;  // (slot) -> revoked count/u64::MAX
 
 pub const TCB_M_CONFIGURE: u32 = 10;
 pub const TCB_M_BIND_RUN: u32 = 11;
@@ -291,6 +297,11 @@ pub const OP_CAP_MUTATE: u64 = 165;
 pub const OP_CAP_ROTATE: u64 = 166;
 pub const OP_SC_BIND: u64 = 168;
 pub const OP_SC_UNBIND: u64 = 169;
+pub const OP_CNODE_COPY: u64 = 170;
+pub const OP_CNODE_MINT: u64 = 171;
+pub const OP_CNODE_GET: u64 = 172;
+pub const OP_CNODE_DELETE: u64 = 173;
+pub const OP_CNODE_REVOKE: u64 = 174;
 pub const OP_SET_TIMEOUT_ENDPOINT: u64 = 167;
 
 /// Per-CPU syscall counts (plain, lock-free).
@@ -569,6 +580,11 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::Endpoint(_), EP_M_NB_SEND) => op(tid, OP_EP_NB_SEND, slot as u64, a1, a2, a3, 0),
         (crate::cap::ObjKind::Endpoint(_), EP_M_CANCEL_BADGED_SENDS) => op(tid, OP_EP_CANCEL_BADGED_SENDS, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Endpoint(_), EP_M_YIELD_TO) => op(tid, OP_EP_YIELD_TO, slot as u64, 0, 0, 0, 0),
+        (crate::cap::ObjKind::CNode(_), CNODE_M_COPY) => op(tid, OP_CNODE_COPY, slot as u64, a1, a2, a3, 0),
+        (crate::cap::ObjKind::CNode(_), CNODE_M_MINT) => op(tid, OP_CNODE_MINT, slot as u64, a1, a2, a3, a4),
+        (crate::cap::ObjKind::CNode(_), CNODE_M_GET) => op(tid, OP_CNODE_GET, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::CNode(_), CNODE_M_DELETE) => op(tid, OP_CNODE_DELETE, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::CNode(_), CNODE_M_REVOKE) => op(tid, OP_CNODE_REVOKE, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_VMWRITE) => op(tid, OP_VCPU_VMWRITE, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_VMREAD) => op(tid, OP_VCPU_VMREAD, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_RUN) => op(tid, OP_VCPU_RUN, slot as u64, 0, 0, 0, 0),
@@ -645,6 +661,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 6 => crate::object::ObjType::Frame,
                 7 => crate::object::ObjType::VSpace,
                 8 => crate::object::ObjType::Reply,
+                9 => crate::object::ObjType::CNode,
                 _ => crate::object::ObjType::SharedPage,
             };
             let rights = crate::cap::Rights(a1 as u8);
@@ -663,6 +680,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         crate::object::ObjType::VSpace => crate::cap::ObjKind::VSpace(id),
                         crate::object::ObjType::Vcpu => crate::cap::ObjKind::Vcpu(id),
                         crate::object::ObjType::Reply => crate::cap::ObjKind::Reply(id),
+                        crate::object::ObjType::CNode => crate::cap::ObjKind::CNode(id),
                     };
                     match unsafe { sched::task_mut_ref(tid).caps.mint(kind, rights, 0) } {
                         Some(slot) => {
@@ -1619,6 +1637,128 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 },
                 _ => u64::MAX,
             }
+        }
+        OP_CNODE_COPY => {
+            // a0 = CNode cap slot, a1 = caller's source cap slot, a2 = dst slot
+            // in the CNode, a3 = rights mask. Copies a (weakened) cap into the
+            // CNode; the new cap is a child in the global derivation tree.
+            let cnode_id = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) => match c.kind {
+                    crate::cap::ObjKind::CNode(x) => x,
+                    _ => return u64::MAX,
+                },
+                None => return u64::MAX,
+            };
+            let src = match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                Some(c) => c,
+                None => return u64::MAX,
+            };
+            let rights = crate::cap::Rights(a3 as u8);
+            if !src.rights.contains(rights) || !src.rights.contains(crate::cap::Rights::GRANT) {
+                return u64::MAX;
+            }
+            match crate::object::cnode_table(cnode_id) {
+                Some(t) => {
+                    if t.mint_at(a2 as usize, src.kind, rights, src.badge, src.name, src.id) { 0 } else { u64::MAX }
+                }
+                None => u64::MAX,
+            }
+        }
+        OP_CNODE_MINT => {
+            // a0 = CNode cap slot, a1 = caller src cap slot, a2 = dst slot,
+            // a3 = rights, a4 = badge override (0 keeps source badge).
+            let cnode_id = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) => match c.kind {
+                    crate::cap::ObjKind::CNode(x) => x,
+                    _ => return u64::MAX,
+                },
+                None => return u64::MAX,
+            };
+            let src = match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                Some(c) => c,
+                None => return u64::MAX,
+            };
+            let rights = crate::cap::Rights(a3 as u8);
+            let want_badge = a4;
+            if !src.rights.contains(rights) || !src.rights.contains(crate::cap::Rights::GRANT) {
+                return u64::MAX;
+            }
+            let badge = if want_badge != 0 { want_badge } else { src.badge };
+            match crate::object::cnode_table(cnode_id) {
+                Some(t) => {
+                    if t.mint_at(a2 as usize, src.kind, rights, badge, src.name, src.id) { 0 } else { u64::MAX }
+                }
+                None => u64::MAX,
+            }
+        }
+        OP_CNODE_GET => {
+            // a0 = CNode cap slot, a1 = slot in the CNode -> object id (or u64::MAX).
+            let cnode_id = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) => match c.kind {
+                    crate::cap::ObjKind::CNode(x) => x,
+                    _ => return u64::MAX,
+                },
+                None => return u64::MAX,
+            };
+            match crate::object::cnode_table(cnode_id) {
+                Some(t) => match t.get(a1 as usize) {
+                    Some(c) => match c.kind {
+                        crate::cap::ObjKind::Empty => u64::MAX,
+                        crate::cap::ObjKind::Endpoint(x)
+                        | crate::cap::ObjKind::Frame(x)
+                        | crate::cap::ObjKind::SharedPage(x)
+                        | crate::cap::ObjKind::Device(x)
+                        | crate::cap::ObjKind::SharedRegion(x)
+                        | crate::cap::ObjKind::Notification(x)
+                        | crate::cap::ObjKind::Untyped(x)
+                        | crate::cap::ObjKind::Tcb(x)
+                        | crate::cap::ObjKind::SchedContext(x)
+                        | crate::cap::ObjKind::VSpace(x)
+                        | crate::cap::ObjKind::Vcpu(x)
+                        | crate::cap::ObjKind::Reply(x)
+                        | crate::cap::ObjKind::CNode(x) => x,
+                        crate::cap::ObjKind::ClockPage => u64::MAX,
+                    },
+                    None => u64::MAX,
+                },
+                None => u64::MAX,
+            }
+        }
+        OP_CNODE_DELETE => {
+            // a0 = CNode cap slot, a1 = slot in the CNode -> 0 if deleted.
+            let cnode_id = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) => match c.kind {
+                    crate::cap::ObjKind::CNode(x) => x,
+                    _ => return u64::MAX,
+                },
+                None => return u64::MAX,
+            };
+            match crate::object::cnode_table(cnode_id) {
+                Some(t) => {
+                    let id = t.cap_id_of(a1 as usize);
+                    if id == 0 { return u64::MAX; }
+                    if t.revoke_local(id) > 0 { 0 } else { u64::MAX }
+                }
+                None => u64::MAX,
+            }
+        }
+        OP_CNODE_REVOKE => {
+            // a0 = CNode cap slot, a1 = slot in the CNode: revoke that cap and its
+            // derivation subtree across all tables (seL4 CNode_Revoke).
+            let cnode_id = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) => match c.kind {
+                    crate::cap::ObjKind::CNode(x) => x,
+                    _ => return u64::MAX,
+                },
+                None => return u64::MAX,
+            };
+            let id = match crate::object::cnode_table(cnode_id) {
+                Some(t) => t.cap_id_of(a1 as usize),
+                None => return u64::MAX,
+            };
+            if id == 0 { return u64::MAX; }
+            let n = crate::object::revoke_cap_subtree(id);
+            if n == 0 { u64::MAX } else { n as u64 }
         }
         OP_SC_BIND => {
             // a0 = SC cap slot, a1 = target tid. Binds this SC to the task (one

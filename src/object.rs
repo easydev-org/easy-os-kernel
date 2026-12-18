@@ -48,6 +48,8 @@ pub enum ObjType {
     /// server from the last received Call (`TCB_SaveCaller`) so the reply
     /// binding becomes a first-class, transferable, revocable capability.
     Reply,
+    /// A CNode object (seL4 CNode): a capability table owned by an object.
+    CNode,
 }
 
 #[derive(Clone, Copy)]
@@ -107,6 +109,8 @@ struct Entry {
     /// into an unrelated call).
     reply_to: i16,
     reply_seq: u64,
+    /// CNode object: heap-allocated capability table (null for other kinds).
+    cnode: *mut crate::cap::CapTable,
 }
 
 const DEAD: Entry = Entry {
@@ -128,6 +132,7 @@ const DEAD: Entry = Entry {
     sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: 0,
     reply_to: -1,
     reply_seq: 0,
+    cnode: core::ptr::null_mut(),
 };
 
 /// The object table: a lazily-grown heap vector of Entry (id-indexed). This removes
@@ -337,7 +342,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                             live: true, ty: ObjType::Frame, frame: f, mmio_base: 0, mmio_len: 0,
                             pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
                             tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1,
-                            frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
+                            frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
                 }
@@ -356,7 +361,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                             live: true, ty: ObjType::VSpace, frame: 0, mmio_base: root, mmio_len: 0,
                             pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
                             tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1,
-                            frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
+                            frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
                 }
@@ -367,6 +372,20 @@ pub fn create(ty: ObjType) -> Option<u64> {
             // A Reply object is pure metadata (no physical frame): caller tid and
             // call sequence are filled by TCB_SaveCaller.
             create_full(ObjType::Reply, 0, 0)
+        }
+        ObjType::CNode => {
+            // A CNode owns a heap-allocated capability table (seL4 CNode).
+            if let Some(id) = create_full(ObjType::CNode, 0, 0) {
+                if let Some(i) = idx(id) {
+                    let t = alloc::boxed::Box::new(crate::cap::CapTable::new());
+                    let ptr = alloc::boxed::Box::into_raw(t);
+                    unsafe { (*objs())[i].cnode = ptr; }
+                    return Some(id);
+                }
+                let _ = destroy(id);
+                return None;
+            }
+            None
         }
         _ => create_full(ty, 0, 0),
     }
@@ -384,7 +403,7 @@ pub fn create_vcpu() -> Option<u64> {
                 (*objs())[i] = Entry {
                     live: true, ty: ObjType::Vcpu, frame: 0, mmio_base: h, mmio_len: 0,
                     pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -569,7 +588,7 @@ pub fn create_untyped(pages: usize) -> Option<u64> {
                     waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -652,7 +671,7 @@ pub fn untyped_retype_frame_sized(untyped_id: u64, offset: u64, size: u64) -> Op
                     waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: size, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: size, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -730,7 +749,7 @@ pub fn untyped_retype_region(untyped_id: u64, offset: u64, pages: usize) -> Opti
                     waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0 };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -839,7 +858,7 @@ fn retype_metadata_obj(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64>
                     waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -1009,7 +1028,7 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
                     waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -1030,6 +1049,8 @@ pub fn revoke_cap_subtree(root_id: u64) -> usize {
     ids.push(root_id);
     loop {
         let mut changed = false;
+        // Scan every task capability table AND every CNode object table: a cap in
+        // a CNode is a child of the same global derivation tree.
         for t in 0..crate::sched::MAX_TASKS {
             let caps = &crate::sched::task_ref(t).caps;
             let cap = caps.capacity();
@@ -1044,6 +1065,24 @@ pub fn revoke_cap_subtree(root_id: u64) -> usize {
                 }
             }
         }
+        unsafe {
+            for i in 0..objs().len() {
+                let e = &(*objs())[i];
+                if !e.live || e.ty != ObjType::CNode || e.cnode.is_null() { continue; }
+                let caps = &*e.cnode;
+                let cap = caps.capacity();
+                for s in 0..cap {
+                    if let Some(c) = caps.get(s) {
+                        if c.kind == crate::cap::ObjKind::Empty { continue; }
+                        if ids.contains(&c.id) { continue; }
+                        if ids.contains(&c.parent_id) {
+                            ids.push(c.id);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
         if !changed { break; }
         // Safety valve: bounded by total caps in the system, but guard against a
         // cyclic corruption.
@@ -1054,6 +1093,14 @@ pub fn revoke_cap_subtree(root_id: u64) -> usize {
     for t in 0..crate::sched::MAX_TASKS {
         let caps = &mut crate::sched::task_mut_ref(t).caps;
         n += caps.revoke_descendants(root_id, &pred);
+    }
+    // Also remove the descendants from every CNode object table.
+    unsafe {
+        for i in 0..objs().len() {
+            let e = &mut (*objs())[i];
+            if !e.live || e.ty != ObjType::CNode || e.cnode.is_null() { continue; }
+            n += (*e.cnode).revoke_descendants(root_id, &pred);
+        }
     }
     n
 }
@@ -1450,7 +1497,7 @@ pub fn untyped_split(parent_id: u64, offset: u64, pages: usize) -> Option<u64> {
                     waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -1524,7 +1571,7 @@ pub fn create_region(pages: usize) -> Option<u64> {
                     // A pool-carved region doesn't free its pages on destroy (the
                     // root untyped owns them; root untyped is permanent).
                     from_untyped,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0 };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -1621,7 +1668,7 @@ pub fn create_region_scatter(pages: usize) -> Option<u64> {
                     waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0 };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                 (*rframes())[i] = frames;
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -1667,7 +1714,7 @@ pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
             if !(*objs())[i].live {
                 (*objs())[i] = Entry {
                     live: true, ty, frame, mmio_base, mmio_len,
-                    pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
+                    pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                 if ty == ObjType::Endpoint {
                     if !ensure_epq(i) { (*objs())[i].live = false; return None; }
                     let q = alloc_ep_queue();
@@ -1742,6 +1789,18 @@ pub fn reply_obj_info(id: u64) -> Option<(i16, u64)> {
         Some(i) => unsafe {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply && (*objs())[i].reply_to >= 0 {
                 Some(((*objs())[i].reply_to, (*objs())[i].reply_seq))
+            } else { None }
+        },
+        None => None,
+    }
+}
+
+/// Capability table of a live CNode object (mutable).
+pub fn cnode_table(id: u64) -> Option<&'static mut crate::cap::CapTable> {
+    match idx(id) {
+        Some(i) => unsafe {
+            if (*objs())[i].live && (*objs())[i].ty == ObjType::CNode && !(*objs())[i].cnode.is_null() {
+                Some(&mut *(*objs())[i].cnode)
             } else { None }
         },
         None => None,
@@ -1832,6 +1891,15 @@ pub fn destroy(id: u64) -> usize {
         let rl = (*objs())[i].mmio_len;
         let fu = (*objs())[i].from_untyped;
         let vr = if (*objs())[i].ty == ObjType::VSpace { (*objs())[i].mmio_base } else { 0 };
+        // Deleting a CNode drops its capability table (all caps in it are
+        // revoked with the object; the derivation tree cleanup follows below).
+        if t == ObjType::CNode {
+            let cp = (*objs())[i].cnode;
+            (*objs())[i].cnode = core::ptr::null_mut();
+            if !cp.is_null() {
+                unsafe { drop(alloc::boxed::Box::from_raw(cp)); }
+            }
+        }
         // Deleting a SchedContext unbinds it from its task (seL4: the thread
         // loses its scheduling context and becomes passive/unbounded).
         if t == ObjType::SchedContext {

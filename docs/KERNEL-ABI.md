@@ -421,6 +421,13 @@ its previous contents.
     task's budget/period come from the SC. `SC_M_CONFIGURE` (10) is refused once
     bound; binding an SC held by another thread is refused; `SC_M_UNBIND` (12) or
     deleting the SC object clears the task's scheduling context.
+  - **CNode object (seL4 CNode).** `OBJ_CREATE` type 9 creates an object that
+    owns its own capability table. Methods: `CNODE_M_COPY` (10, src slot, dst
+    slot, rights — no amplification, needs GRANT), `CNODE_M_MINT` (11, src slot,
+    dst slot, rights, badge), `CNODE_M_GET` (12, slot -> object id),
+    `CNODE_M_DELETE` (13, slot), `CNODE_M_REVOKE` (14, slot — revokes that cap
+    and its whole derivation subtree across all task tables and CNodes). Caps in
+    a CNode are ordinary children in the global derivation tree.
   - **Endpoint destruction aborts waiters.** Destroying an endpoint
     (`SYS_OBJ_DESTROY` / last-cap revocation) wakes every blocked sender and
     receiver with `u64::MAX` and revokes all caps to it.

@@ -61,6 +61,8 @@ pub enum ObjKind {
     Vcpu(u64),
     /// A one-shot reply capability object (seL4 MCS reply_t).
     Reply(u64),
+    /// A CNode object (seL4 CNode): a capability table with its own slots.
+    CNode(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +106,7 @@ impl ObjKind {
             ObjKind::VSpace(x) => x == id,
             ObjKind::Vcpu(x) => x == id,
             ObjKind::Reply(x) => x == id,
+            ObjKind::CNode(x) => x == id,
             ObjKind::Frame(_) | ObjKind::ClockPage | ObjKind::Empty => false,
         }
     }
@@ -140,6 +143,26 @@ pub struct EpIdx {
     pub badge: u64,  // delivery badge (first cap wins)
 }
 const EMPTY_EPIDX: EpIdx = EpIdx { id: 0, rights: 0, badge: 0 };
+
+impl Drop for CapTable {
+    fn drop(&mut self) {
+        if !self.slots.is_null() {
+            unsafe {
+                let v = alloc::vec::Vec::from_raw_parts(self.slots, MAX_SLOTS, MAX_SLOTS);
+                drop(v);
+            }
+            self.slots = core::ptr::null_mut();
+        }
+        if !self.ovf.is_null() {
+            unsafe {
+                let v = alloc::vec::Vec::from_raw_parts(self.ovf, self.ovf_len, self.ovf_len);
+                drop(v);
+            }
+            self.ovf = core::ptr::null_mut();
+            self.ovf_len = 0;
+        }
+    }
+}
 
 impl CapTable {
     pub const fn new() -> Self {
@@ -418,6 +441,35 @@ impl CapTable {
         }
         if n > 0 { self.reindex(); }
         n
+    }
+
+    /// Make `slot` addressable in this table (allocating the base and growing
+    /// the overflow region as needed). Used by CNode objects whose table starts
+    /// empty and must accept caps at arbitrary slot indices.
+    pub fn ensure_slot(&mut self, slot: usize) -> bool {
+        if self.base().is_null() { return false; }
+        while self.capacity() <= slot {
+            if !self.grow_ovf() { return false; }
+        }
+        true
+    }
+
+    /// Insert a capability at an EXACT empty slot (used by CNode_Copy/Mint).
+    /// Returns false if the slot is out of range or already occupied.
+    pub fn mint_at(&mut self, slot: usize, kind: ObjKind, rights: Rights, badge: u64, name: u64, parent_id: u64) -> bool {
+        if !self.ensure_slot(slot) { return false; }
+        match self.slot_ref(slot) {
+            Some(c) if c.kind != ObjKind::Empty => return false,
+            _ => {}
+        }
+        if let Some(c) = self.slot_mut(slot) {
+            *c = Cap { kind, rights, badge, name, id: next_cap_id(), parent_id };
+            if let ObjKind::Endpoint(x) = kind {
+                self.ep_index_add(x, rights.0, badge);
+            }
+            return true;
+        }
+        false
     }
 
     /// Move the capability in `src` to `dst` (seL4 CNode_Move). `dst` must be
