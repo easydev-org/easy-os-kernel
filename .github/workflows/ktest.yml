@@ -102,7 +102,7 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup target add aarch64-unknown-none riscv64gc-unknown-none-elf
           sudo apt-get update
-          sudo apt-get install -y qemu-system-arm qemu-system-misc device-tree-compiler python3
+          sudo apt-get install -y qemu-system-arm qemu-system-riscv device-tree-compiler python3
           qemu-system-aarch64 --version | head -1
           qemu-system-riscv64 --version | head -1
 
