@@ -408,6 +408,11 @@ its previous contents.
     reply cap on the handler), leaving the caller parked until the handler
     replies; with no waiting handler the Call returns `u64::MAX` with
     `CALL_STATUS_TIMEOUT` as before.
+  - **SchedContext binding (seL4 SchedContext_Bind/Unbind).** A retyped SC
+    object can be bound to at most one thread via `SC_M_BIND` (11, `tid`); the
+    task's budget/period come from the SC. `SC_M_CONFIGURE` (10) is refused once
+    bound; binding an SC held by another thread is refused; `SC_M_UNBIND` (12) or
+    deleting the SC object clears the task's scheduling context.
   - **Endpoint destruction aborts waiters.** Destroying an endpoint
     (`SYS_OBJ_DESTROY` / last-cap revocation) wakes every blocked sender and
     receiver with `u64::MAX` and revokes all caps to it.

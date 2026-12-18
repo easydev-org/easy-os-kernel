@@ -79,12 +79,34 @@ rustc --edition 2021 --target "$TARGET" \
   -C link-arg=-s \
   -o "$ELF" ktest/src/main.rs
 
+# Run QEMU in the background and stop it as soon as the suite reports its
+# verdict (KTEST_ALL_PASS / KTEST_FAIL): otherwise a passing TCG run would sit
+# until the full timeout (the guest idles after the root task exits).
+run_qemu_until_done() {
+  local qemu_bin="$1"; shift
+  local log="$1"; shift
+  local limit="$1"; shift
+  : > "$log"
+  "$qemu_bin" "$@" > "$log" 2>&1 &
+  local qp=$!
+  local t0; t0=$(date +%s)
+  while kill -0 "$qp" 2>/dev/null; do
+    if grep -aqE "KTEST_ALL_PASS|KTEST_FAIL|KTEST PANIC" "$log" 2>/dev/null; then
+      sleep 1
+      break
+    fi
+    if [ $(( $(date +%s) - t0 )) -ge "$limit" ]; then break; fi
+    sleep 1
+  done
+  kill -9 "$qp" 2>/dev/null || true
+  wait "$qp" 2>/dev/null || true
+}
+
 if [ "$ARCH" = x86_64 ]; then
   pkill -9 qemu-system-x86_64 2>/dev/null || true
-  : > "$LOG"
-  timeout "${KTEST_TIMEOUT:-90}" "$QEMU" $QARGS -nographic -no-reboot \
+  run_qemu_until_done "$QEMU" "$LOG" "${KTEST_TIMEOUT:-90}" $QARGS -nographic -no-reboot \
     -global virtio-mmio.force-legacy=false \
-    -initrd "$ELF" -kernel "$KERNEL" > "$LOG" 2>&1 || true
+    -initrd "$ELF" -kernel "$KERNEL"
   pkill -9 qemu-system-x86_64 2>/dev/null || true
 else
   # Use a DTB with /chosen linux,initrd-start/end pointing at the loaded ELF.
@@ -108,11 +130,10 @@ else
     dtc -I dts -O dtb "$W/t.dts" -o "$W/t.dtb" 2>/dev/null
   fi
   pkill -9 "$QEMU" 2>/dev/null || true; sleep 1
-  : > "$LOG"
-  timeout "${KTEST_TIMEOUT:-600}" "$QEMU" $QARGS -nographic -no-reboot -nic none \
+  run_qemu_until_done "$QEMU" "$LOG" "${KTEST_TIMEOUT:-600}" $QARGS -nographic -no-reboot -nic none \
     -device loader,file="$W/t.dtb",addr=$DTB_ADDR,force-raw=on \
     -device loader,file="$ELF",addr=$INITRD,force-raw=on \
-    -kernel "$KERNEL" > "$LOG" 2>&1 || true
+    -kernel "$KERNEL"
   pkill -9 "$QEMU" 2>/dev/null || true
 fi
 

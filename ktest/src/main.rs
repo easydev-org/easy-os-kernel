@@ -125,6 +125,8 @@ const REGION_PAGES: u32 = 13;
 const TCB_CONFIGURE: u32 = 10;
 const TCB_BIND_RUN: u32 = 11;
 const SC_CONFIGURE: u32 = 10;
+const SC_BIND: u32 = 11;
+const SC_UNBIND: u32 = 12;
 const DEVICE_MAP: u32 = 10;
 const NOTIF_BIND_IRQ: u32 = 10;
 const VCPU_VMWRITE: u32 = 11;
@@ -1569,6 +1571,36 @@ unsafe fn main() -> ! {
     check(tcb != u64::MAX && sc != u64::MAX && vs_m != u64::MAX, "untyped_retype_tcb_sc_vspace");
     check(invoke2(inv(tcb, TCB_CONFIGURE), arch::CODE_VA, arch::STACK_TOP) == 0, "tcb_configure");
     check(invoke2(inv(sc, SC_CONFIGURE), 5, 10) == 0, "sc_configure");
+
+    // 8c2) SchedContext object binding (seL4 SchedContext_Bind/Unbind): one SC
+    //      per thread; configure refused once bound; unbind + destroy clear the
+    //      task's scheduling context.
+    {
+        let utsc = invoke1(inv_root(UNTYPED_CREATE), 16);
+        check(utsc != u64::MAX, "scobj_untyped");
+        let sc2 = invoke3(inv(utsc, UNTYPED_RETYPE), 0, RT_SC, 0);
+        let tsc = new_thread(idle_loop as usize as u64);
+        check(sc2 != u64::MAX && tsc != 0 && tsc != u64::MAX, "scobj_create");
+        check(wait_blocked(tsc), "scobj_thread_parked");
+        check(invoke2(inv(sc2, SC_CONFIGURE), 5, 10) == 0, "scobj_configure");
+        check(invoke2(inv(sc2, SC_BIND), tsc, 0) == 0, "scobj_bind");
+        // Configure after bind is refused (seL4 SchedControl before bind only).
+        check(invoke2(inv(sc2, SC_CONFIGURE), 7, 10) == u64::MAX, "scobj_configure_after_bind_refused");
+        // Binding the same SC to a different thread is refused.
+        let tsc2 = new_thread(idle_loop as usize as u64);
+        check(wait_blocked(tsc2), "scobj_thread2_parked");
+        check(invoke2(inv(sc2, SC_BIND), tsc2, 0) == u64::MAX, "scobj_bind_second_task_refused");
+        // Unbind clears the task's SC.
+        check(invoke1(inv(sc2, SC_UNBIND), 0) == 0, "scobj_unbind");
+        check(invoke1(inv_root(TCB_TICKS_RUN), 0) != u64::MAX, "scobj_ticks_still_ok");
+        // Re-bind then destroy the SC object: the task loses its SC (unbounded).
+        check(invoke2(inv(sc2, SC_BIND), tsc, 0) == 0, "scobj_rebind");
+        let sc2_id = invoke0(inv(sc2, CAP_OBJID));
+        check(sc2_id != u64::MAX, "scobj_objid");
+        check(invoke1(inv_root(OBJ_DESTROY), sc2_id) != u64::MAX, "scobj_destroy");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), tsc);
+        let _ = invoke1(inv_root(TCB_TASK_KILL), tsc2);
+    }
 
     // 8d) SharedRegion: kernel-chosen create/map/phys/frame/pages + untyped carve.
     let rgn = invoke3(inv_root(REGION_CREATE), 4, u64::MAX, 0);

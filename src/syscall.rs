@@ -135,6 +135,10 @@ pub const UNTYPED_M_RETYPE: u32 = 10;
 pub const UNTYPED_M_SPLIT: u32 = 11;
 pub const UNTYPED_M_CREATE: u32 = 12;
 pub const SC_M_CONFIGURE: u32 = 10;
+/// Bind this SchedContext to a TCB/task (seL4 SchedContext_Bind): one SC per thread.
+pub const SC_M_BIND: u32 = 11;      // (tid) -> 0/u64::MAX
+/// Unbind this SchedContext from its thread (seL4 SchedContext_Unbind).
+pub const SC_M_UNBIND: u32 = 12;
 pub const REGION_M_MAP: u32 = 10;
 pub const REGION_M_PHYS: u32 = 11;
 pub const REGION_M_FRAME: u32 = 12;
@@ -285,6 +289,8 @@ pub const OP_NOTIF_BIND_TCB: u64 = 163;
 pub const OP_CAP_MOVE: u64 = 164;
 pub const OP_CAP_MUTATE: u64 = 165;
 pub const OP_CAP_ROTATE: u64 = 166;
+pub const OP_SC_BIND: u64 = 168;
+pub const OP_SC_UNBIND: u64 = 169;
 pub const OP_SET_TIMEOUT_ENDPOINT: u64 = 167;
 
 /// Per-CPU syscall counts (plain, lock-free).
@@ -549,6 +555,8 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::Untyped(_), UNTYPED_M_RETYPE) => op(tid, OP_UNTYPED_RETYPE, slot as u64, a1, a2, a3, a4),
         (crate::cap::ObjKind::Untyped(_), UNTYPED_M_SPLIT) => op(tid, OP_UNTYPED_SPLIT, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::SchedContext(_), SC_M_CONFIGURE) => op(tid, OP_SC_CONFIGURE, slot as u64, a1, a2, 0, 0),
+        (crate::cap::ObjKind::SchedContext(_), SC_M_BIND) => op(tid, OP_SC_BIND, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::SchedContext(_), SC_M_UNBIND) => op(tid, OP_SC_UNBIND, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::SharedRegion(_), REGION_M_MAP) => op(tid, OP_REGION_MAP, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::SharedRegion(_), REGION_M_PHYS) => op(tid, OP_REGION_PHYS, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::SharedRegion(_), REGION_M_FRAME) => op(tid, OP_REGION_FRAME, slot as u64, a1, 0, 0, 0),
@@ -1606,6 +1614,48 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Tcb(id) => {
                         if crate::object::tcb_configure(id, a1, a2) { 0 } else { u64::MAX }
+                    }
+                    _ => u64::MAX,
+                },
+                _ => u64::MAX,
+            }
+        }
+        OP_SC_BIND => {
+            // a0 = SC cap slot, a1 = target tid. Binds this SC to the task (one
+            // SC per thread; refuses if the SC is held by another task).
+            match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::SchedContext(id) => {
+                        let target = a1 as usize;
+                        if !may_control(tid, target) { return u64::MAX; }
+                        // Unbind the target's previous SC first if different.
+                        let prev = crate::object::sc_unbind_task(target);
+                        if prev != 0 && prev != id { sched::unbind_sc_from_task(target); }
+                        let (b, p) = match crate::object::sc_config(id) {
+                            Some(v) => v,
+                            None => return u64::MAX,
+                        };
+                        if crate::object::sc_bind(id, target) {
+                            sched::set_scheduling_context(target, b, p);
+                            0
+                        } else { u64::MAX }
+                    }
+                    _ => u64::MAX,
+                },
+                _ => u64::MAX,
+            }
+        }
+        OP_SC_UNBIND => {
+            // a0 = SC cap slot: unbind the SC from whatever task holds it.
+            match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::SchedContext(id) => {
+                        let bound = crate::object::sc_bound_task(id);
+                        if bound <= 0 { return u64::MAX; }
+                        if !may_control(tid, bound as usize) { return u64::MAX; }
+                        crate::object::sc_unbind_task(bound as usize);
+                        sched::unbind_sc_from_task(bound as usize);
+                        0
                     }
                     _ => u64::MAX,
                 },

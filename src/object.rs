@@ -80,9 +80,11 @@ struct Entry {
     tcb_entry: u64,
     tcb_stack: u64,
     tcb_kstack: u64,
-    /// SchedContext objects: budget/period in ticks (bound TCB inherits these).
+    /// SchedContext objects: budget/period in ticks (bound TCB inherits these),
+    /// and the task tid this SC is bound to (-1 = unbound).
     sc_budget: u64,
     sc_period: u64,
+    sc_tcb: i16,
     /// Frame reference count: number of live VSpace mappings of a Frame-backed
     /// object (seL4-style frame cap sharing). A Frame is not freed while mapped.
     frame_refs: u32,
@@ -123,7 +125,7 @@ const DEAD: Entry = Entry {
     tcb_stack: 0,
     tcb_kstack: 0,
     sc_budget: 0,
-    sc_period: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: 0,
+    sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: 0,
     reply_to: -1,
     reply_seq: 0,
 };
@@ -334,7 +336,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                         (*objs())[i] = Entry {
                             live: true, ty: ObjType::Frame, frame: f, mmio_base: 0, mmio_len: 0,
                             pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
-                            tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
+                            tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1,
                             frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
@@ -353,7 +355,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                         (*objs())[i] = Entry {
                             live: true, ty: ObjType::VSpace, frame: 0, mmio_base: root, mmio_len: 0,
                             pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
-                            tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
+                            tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1,
                             frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
@@ -382,7 +384,7 @@ pub fn create_vcpu() -> Option<u64> {
                 (*objs())[i] = Entry {
                     live: true, ty: ObjType::Vcpu, frame: 0, mmio_base: h, mmio_len: 0,
                     pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -567,7 +569,7 @@ pub fn create_untyped(pages: usize) -> Option<u64> {
                     waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -650,7 +652,7 @@ pub fn untyped_retype_frame_sized(untyped_id: u64, offset: u64, size: u64) -> Op
                     waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: size, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: size, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -728,7 +730,7 @@ pub fn untyped_retype_region(untyped_id: u64, offset: u64, pages: usize) -> Opti
                     waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0 };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -837,7 +839,7 @@ fn retype_metadata_obj(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64>
                     waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -906,13 +908,58 @@ pub fn tcb_set_tid(tcb_id: u64, tid: i16) {
 pub fn sc_configure(sc_id: u64, budget: u64, period: u64) -> bool {
     match idx(sc_id) {
         Some(i) => unsafe {
-            if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext {
+            if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext
+                && (*objs())[i].sc_tcb < 0
+            {
                 (*objs())[i].sc_budget = budget;
                 (*objs())[i].sc_period = period;
                 true
             } else { false }
         },
         None => false,
+    }
+}
+
+/// Bind SC object `sc_id` to task `tid` (seL4 SchedContext_Bind). Refuses when
+/// the SC is already bound to a different task.
+pub fn sc_bind(sc_id: u64, tid: usize) -> bool {
+    match idx(sc_id) {
+        Some(i) => unsafe {
+            if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext {
+                let cur = (*objs())[i].sc_tcb;
+                if cur >= 0 && cur as usize != tid { return false; }
+                (*objs())[i].sc_tcb = tid as i16;
+                true
+            } else { false }
+        },
+        None => false,
+    }
+}
+/// Unbind the SC object currently bound to `tid` (clear sc_tcb on any SC that
+/// names `tid`). Returns the SC object id that was unbound, or 0.
+pub fn sc_unbind_task(tid: usize) -> u64 {
+    if tid == 0 || tid >= crate::sched::MAX_TASKS { return 0; }
+    unsafe {
+        for i in 0..objs().len() {
+            if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext
+                && (*objs())[i].sc_tcb == tid as i16
+            {
+                (*objs())[i].sc_tcb = -1;
+                return OBJ_ID_BASE + (i as u64) + 1;
+            }
+        }
+    }
+    0
+}
+/// Task tid an SC object is bound to (-1 = unbound / not an SC).
+pub fn sc_bound_task(sc_id: u64) -> i16 {
+    match idx(sc_id) {
+        Some(i) => unsafe {
+            if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext {
+                (*objs())[i].sc_tcb
+            } else { -1 }
+        },
+        None => -1,
     }
 }
 
@@ -962,7 +1009,7 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
                     waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -1403,7 +1450,7 @@ pub fn untyped_split(parent_id: u64, offset: u64, pages: usize) -> Option<u64> {
                     waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -1477,7 +1524,7 @@ pub fn create_region(pages: usize) -> Option<u64> {
                     // A pool-carved region doesn't free its pages on destroy (the
                     // root untyped owns them; root untyped is permanent).
                     from_untyped,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0 };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -1574,7 +1621,7 @@ pub fn create_region_scatter(pages: usize) -> Option<u64> {
                     waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0 };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0 };
                 (*rframes())[i] = frames;
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -1620,7 +1667,7 @@ pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
             if !(*objs())[i].live {
                 (*objs())[i] = Entry {
                     live: true, ty, frame, mmio_base, mmio_len,
-                    pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
+                    pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
                 if ty == ObjType::Endpoint {
                     if !ensure_epq(i) { (*objs())[i].live = false; return None; }
                     let q = alloc_ep_queue();
@@ -1785,6 +1832,14 @@ pub fn destroy(id: u64) -> usize {
         let rl = (*objs())[i].mmio_len;
         let fu = (*objs())[i].from_untyped;
         let vr = if (*objs())[i].ty == ObjType::VSpace { (*objs())[i].mmio_base } else { 0 };
+        // Deleting a SchedContext unbinds it from its task (seL4: the thread
+        // loses its scheduling context and becomes passive/unbounded).
+        if t == ObjType::SchedContext {
+            let bound = (*objs())[i].sc_tcb;
+            if bound > 0 && (bound as usize) < crate::sched::MAX_TASKS {
+                crate::sched::unbind_sc_from_task(bound as usize);
+            }
+        }
         // Deleting a TCB object destroys the thread bound to it (seL4 TCB
         // finalise: the thread is removed from scheduling and its wait queues).
         if t == ObjType::Tcb {

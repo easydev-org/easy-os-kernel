@@ -1257,9 +1257,25 @@ pub fn bind_tcb_sc(tcb_id: u64, sc_id: u64, tid: usize) -> bool {
     if crate::object::tcb_config(tcb_id).is_none() {
         return false;
     }
+    // seL4 SchedContext_Bind: one SC per thread; rebinding to the same task is
+    // idempotent, binding an SC already held by another task is refused.
+    if !crate::object::sc_bind(sc_id, tid) {
+        return false;
+    }
     crate::object::tcb_set_tid(tcb_id, tid as i16);
     set_scheduling_context(tid, b, p);
     true
+}
+
+/// Clear the scheduling context of `tid` (called when its SC object is deleted).
+pub fn unbind_sc_from_task(tid: usize) {
+    if tid == 0 || tid >= MAX_TASKS { return; }
+    let _l = crate::sync::SCHED.lock();
+    let t = task_mut(tid);
+    t.sc_budget = 0;
+    t.sc_period = 0;
+    t.sc_remaining = 0;
+    t.sc_period_end = 0;
 }
 
 /// Total ticks this task has been allowed to run and still has left — for tests.
