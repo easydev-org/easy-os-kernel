@@ -715,6 +715,29 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
     }
 }
 
+/// True if the caller holds a capability referencing object `id`: in its own
+/// table, or inside the capability table of any CNode object it holds.
+fn caller_holds_object(tid: usize, id: u64) -> bool {
+    let caps = &unsafe { sched::task_mut_ref(tid) }.caps;
+    let cap = caps.capacity();
+    for slot in 0..cap {
+        if let Some(c) = caps.get(slot) {
+            if c.kind.references(id) { return true; }
+            if let crate::cap::ObjKind::CNode(cn_id) = c.kind {
+                if let Some(t) = crate::object::cnode_table(cn_id) {
+                    let n = t.capacity();
+                    for s2 in 0..n {
+                        if let Some(c2) = t.get(s2) {
+                            if c2.kind.references(id) { return true; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn unknown_method(m: u32) -> u64 {
     serial::write_str("[mk]   unknown invoke method ");
     serial::write_u32(m);
@@ -825,13 +848,22 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             }
         }
         OP_OBJ_DESTROY => {
-            // rdi = object id, or 0 to mean "the object this task last created".
+            // rdi = object id (or a cap slot whose capability references the
+            // object), or 0 to mean "the object this task last created".
             let by_last = a0 == 0;
             let id = if by_last {
                 unsafe { sched::task_mut_ref(tid).last_obj }
             } else {
                 a0
             };
+            // Capability authority (seL4: deleting an object is a finalise on
+            // an object you hold a capability to, not an id-addressed global
+            // delete): the caller must hold a capability referencing `id`, in
+            // its own table or in a CNode object it holds. `id == 0` (by_last)
+            // keeps the owner convention for the root task.
+            if !by_last && id != 0 {
+                if !caller_holds_object(tid, id) { return u64::MAX; }
+            }
             let n = crate::object::destroy(id);
             n as u64
         }

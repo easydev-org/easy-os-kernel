@@ -464,6 +464,11 @@ its previous contents.
     `CNODE_M_MOVE` (15, src slot, dst slot), `CNODE_M_ROTATE` (16, slot a,
     slot b), `CNODE_M_MUTATE` (17, slot, rights, badge or 0 to keep). Caps in
     a CNode are ordinary children in the global derivation tree.
+  - **Capability-authorized object destruction.** `OBJ_DESTROY` (root method 41)
+    requires the caller to hold a capability referencing the object — in its own
+    table or in a CNode object it holds (id-addressed destruction is refused
+    with `u64::MAX` otherwise; `id == 0` keeps the "last object this task
+    created" owner convention).
   - **Vcpu object lifecycle.** Destroying a Vcpu object (or the last capability
     to it) calls `vmm::destroy`: vmclear the VMCS, free the VMCS / I/O-bitmap /
     MSR-bitmap / host-stack frames back to the PMM and release the vmm

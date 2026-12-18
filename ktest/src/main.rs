@@ -723,6 +723,23 @@ pub extern "C" fn send_caps8_thread(_arg: u64) -> ! {
     }
 }
 
+/// Child for the OBJ_DESTROY authorization test: create an Endpoint, copy its
+/// capability into the CNode cap in SHARED_BUF[0] at slot 3, report the object
+/// id in SHARED_BUF[1], done flag SHARED_BUF[2].
+#[no_mangle]
+pub extern "C" fn dauth_child(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let cn = SHARED_BUF[0];
+        let ep = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let id = invoke0(inv(ep, CAP_OBJID));
+        let ok = invoke3(inv(cn, CNODE_COPY), ep, 3, R_SEND | R_RECV) == 0;
+        SHARED_BUF[1] = id;
+        SHARED_BUF[2] = if ok { 1 } else { 0 };
+        loop { sys0(SYS_YIELD); }
+    }
+}
+
 /// Server for SYS_CALLV: waits for a multi-word call on SHARED_WORD (req ep),
 /// replies with SHARED_BUF[1] = sum of received words, SHARED_BUF[0] = count and
 /// sends the cap in CAP_SLOTS[0] with the reply.
@@ -1766,7 +1783,12 @@ unsafe fn main() -> ! {
         let mut all_dead = true;
         for i in 0..300usize {
             if fr[i] != u64::MAX {
-                if invoke1(inv_root(OBJ_DESTROY), fr[i]) == u64::MAX { all_dead = false; }
+                // OBJ_DESTROY takes the OBJECT ID (not the cap slot); the old
+                // code passed the slot, which destroy() treated as an unknown id
+                // and returned 0 for, so the check passed vacuously. Use the
+                // object id behind the Frame cap.
+                let fid = invoke0(inv(fr[i], CAP_OBJID));
+                if fid == u64::MAX || invoke1(inv_root(OBJ_DESTROY), fid) == u64::MAX { all_dead = false; }
             }
         }
         check(all_dead, "frame_map_many_destroy");
@@ -2517,6 +2539,49 @@ unsafe fn main() -> ! {
     // A non-delegated faulted task resumes via TCB_TASK_RESUME (25) would retry
     // the same fault; just kill it here.
     check(invoke1(inv_root(TCB_TASK_KILL), tid_f) == 0, "fault_task_kill");
+
+    // 12b) OBJ_DESTROY is capability-authorized: a caller that holds no
+    //      capability referencing an object cannot destroy it by guessing its id
+    //      (it gets u64::MAX); the holder can, and a cap inside a CNode object
+    //      the caller holds counts as authority too.
+    {
+        // The parent holds only a CNode object; a child thread creates an
+        // endpoint and copies its cap into that CNode. The parent has no direct
+        // cap to the object, so OBJ_DESTROY is authorized only through the
+        // CNode-held capability; the child's direct cap is not authority for
+        // the parent.
+        let cn_auth = obj_create(OT_CNODE, R_READ | R_WRITE | R_GRANT);
+        check(cn_auth != u64::MAX, "dauth_cnode");
+        SHARED_BUF[1] = 0; SHARED_BUF[2] = 0;
+        let tda = new_thread(dauth_child as usize as u64);
+        check(tda != 0 && tda != u64::MAX && wait_blocked(tda), "dauth_child_parked");
+        // The child needs its own cap to the CNode: copy it into the child
+        // table (CNODE_COPY/MINT use the CNode cap slot of the caller, and the
+        // child thread has a separate capability table).
+        let cn_child = invoke3(inv(cn_auth, CAP_COPY), tda, R_READ | R_WRITE | R_GRANT, 0);
+        check(cn_child != u64::MAX, "dauth_cnode_grant_child");
+        SHARED_BUF[0] = cn_child;
+        thread_unpark(tda);
+        // Wait until the child has created the endpoint + copied into the CNode.
+        let mut spins = 0u64;
+        while SHARED_BUF[2] == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
+        let ep_victim_id = SHARED_BUF[1];
+        check(SHARED_BUF[2] == 1 && ep_victim_id != 0, "dauth_child_created");
+        // The parent holds no direct cap to the endpoint: find it in its table
+        // -> must not be found.
+        check(invoke3(inv_root(CAP_FIND), 0, ep_victim_id, 0) == u64::MAX, "dauth_parent_has_no_direct_cap");
+        // ...but the CNode cap references it: OBJ_DESTROY is authorized.
+        check(invoke1(inv_root(OBJ_DESTROY), ep_victim_id) != u64::MAX, "dauth_cnode_authority_ok");
+        check(invoke1(inv(cn_auth, CNODE_GET), 3) == u64::MAX, "dauth_cnode_cap_revoked");
+        // Destroying an unknown / never-held id is refused.
+        check(invoke1(inv_root(OBJ_DESTROY), ep_victim_id + 100000) == u64::MAX, "dauth_unknown_id_refused");
+        // The holder can destroy its own object.
+        let ep_own2 = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let ep_own2_id = invoke0(inv(ep_own2, CAP_OBJID));
+        check(ep_own2 != u64::MAX && ep_own2_id != u64::MAX, "dauth_endpoint");
+        check(invoke1(inv_root(OBJ_DESTROY), ep_own2_id) != u64::MAX, "dauth_holder_ok");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), tda);
+    }
 
     // 13) Object destroy revokes capabilities everywhere.
     let tmp = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
