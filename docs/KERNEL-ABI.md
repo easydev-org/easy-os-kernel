@@ -452,6 +452,11 @@ its previous contents.
     and clears their pages in the untyped bitmap, so the memory can be retyped
     again. Retyping a TCB consumes its object page plus its kernel-stack pages;
     revoking (or destroying) it releases both.
+  - **Notification destruction aborts its waiter.** Deleting a Notification
+    wakes a thread blocked in `SYS_WAIT_NOTIFY` (seL4: the waiting thread is
+    aborted); `SYS_WAIT_NOTIFY` then returns `u64::MAX`. Notification
+    `pending`/`waiter`/`bound_tcb` updates are serialized by a leaf lock so
+    concurrent notify/wait on different cores cannot lose a bit.
   - **Endpoint destruction aborts waiters.** Destroying an endpoint
     (`SYS_OBJ_DESTROY` / last-cap revocation) wakes every blocked sender and
     receiver with `u64::MAX` and revokes all caps to it.

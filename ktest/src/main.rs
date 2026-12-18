@@ -567,6 +567,20 @@ pub extern "C" fn idle_loop(_arg: u64) -> ! {
 /// Thread that blocks in SYS_RECV on the endpoint id in SHARED_WORD. Used to
 /// verify that destroying an endpoint wakes blocked waiters (seL4 abort).
 #[no_mangle]
+/// Thread that blocks in SYS_WAIT_NOTIFY on the notification id in
+/// SHARED_WORD; writes the result to SHARED_BUF[6] and done flag SHARED_BUF[7].
+#[no_mangle]
+pub extern "C" fn wait_notif_thread(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let nid = SHARED_WORD;
+        let r = sys1(SYS_WAIT_NOTIFY, nid);
+        SHARED_BUF[6] = r;
+        SHARED_BUF[7] = 1;
+        loop { sys0(SYS_YIELD); }
+    }
+}
+
 pub extern "C" fn blocked_recv_thread(_arg: u64) -> ! {
     unsafe {
         thread_park();
@@ -886,6 +900,32 @@ unsafe fn main() -> ! {
     let nf_irq = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
     check(nf_irq != u64::MAX, "notif_irq_create");
     check(invoke1(inv(nf_irq, NOTIF_BIND_IRQ), 5) == 0, "notif_bind_irq");
+
+    // 3b) Deleting a Notification aborts a blocked waiter (seL4: destroying a
+    //     Notification wakes the waiting thread; result u64::MAX).
+    {
+        let nf_ab = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
+        let nf_ab_id = invoke0(inv(nf_ab, CAP_OBJID));
+        check(nf_ab != u64::MAX && nf_ab_id != u64::MAX, "notif_abort_create");
+        SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
+        let tw = new_thread(wait_notif_thread as usize as u64);
+        check(wait_blocked(tw), "notif_abort_thread_parked");
+        let c = invoke3(inv(nf_ab, CAP_COPY), tw, R_RECV, 0);
+        check(c != u64::MAX, "notif_abort_cap_copy");
+        // SYS_WAIT_NOTIFY takes a slot in the CALLER own cap table: use the slot
+        // CAP_COPY installed in the waiter thread.
+        SHARED_WORD = c;
+        thread_unpark(tw);
+        let mut spins = 0u64;
+        while thread_state(tw) != TASK_BLOCKED && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
+        check(thread_state(tw) == TASK_BLOCKED, "notif_abort_thread_blocked");
+        let _ = invoke1(inv_root(OBJ_DESTROY), nf_ab_id);
+        spins = 0;
+        while SHARED_BUF[7] == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
+        check(SHARED_BUF[7] == 1, "notif_abort_woken");
+        check(SHARED_BUF[6] == u64::MAX, "notif_abort_result_eof");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), tw);
+    }
 
     // 4) Endpoint + IPC across threads (send/recv roundtrip) + badges.
     let ep_req = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);

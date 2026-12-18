@@ -2063,6 +2063,16 @@ pub fn destroy(id: u64) -> usize {
                 let _ = crate::sched::kill_task(bound as usize);
             }
         }
+        // Deleting a Notification aborts a thread blocked waiting on it (seL4:
+        // finalising a Notification wakes the waiting thread with a fault/error
+        // result). The single registered waiter is recorded in Entry.waiter.
+        if t == ObjType::Notification {
+            let w = (*objs())[i].waiter;
+            (*objs())[i].waiter = -1;
+            if w >= 0 && (w as usize) < crate::sched::MAX_TASKS {
+                crate::sched::abort_notification_waiter(w as usize);
+            }
+        }
         // Destroying an endpoint wakes every blocked sender/receiver queued on
         // it (seL4: deleting an endpoint aborts blocked threads). Its wait
         // queues live in the per-object EPQ side table.

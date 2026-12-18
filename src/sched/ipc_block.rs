@@ -713,7 +713,24 @@ pub fn notify_bits(id: u64, bits: u64) -> bool {
     }
 }
 
-/// Block until notification `id` is signaled. Returns after waking.
+/// Wake a task whose Notification was destroyed (seL4: deleting a Notification
+/// aborts the blocked waiter; result u64::MAX, same convention as endpoint
+/// destruction). Caller may hold BKL (object::destroy) — takes SCHED lock.
+pub fn abort_notification_waiter(tid: usize) {
+    if tid == 0 || tid >= MAX_TASKS { return; }
+    let _l = crate::sync::SCHED.lock();
+    let t = task_mut(tid);
+    if t.state == ST_BLOCKED && t.blk_kind == BLK_NOTIFY {
+        t.blk_kind = 0;
+        t.result = u64::MAX;
+        t.state = ST_RUNNABLE;
+        rq_enqueue_locked(tid);
+    }
+}
+
+/// Block until notification `id` is signaled. Returns after waking. If the
+/// Notification object was destroyed while we waited, returns u64::MAX (seL4
+/// abort semantics).
 pub fn wait_notification(id: u64) -> u64 {
     {
         let _l = crate::sync::SCHED.lock();
@@ -727,9 +744,14 @@ pub fn wait_notification(id: u64) -> u64 {
         t.state = ST_BLOCKED;
     }
     schedule();
-    // On wake, atomically take the accumulated pending bits.
+    // On wake, atomically take the accumulated pending bits; if the object is
+    // gone (destroyed while we were blocked) report the abort as u64::MAX.
     let _l = crate::sync::SCHED.lock();
-    crate::object::try_consume(id).unwrap_or(0)
+    match crate::object::try_consume(id) {
+        Some(bits) if bits != 0 => bits,
+        Some(_) => 0,
+        None => u64::MAX,
+    }
 }
 
 pub const BLK_NOTIFY: u8 = 5;
