@@ -925,6 +925,32 @@ fn free_kstack(phys: u64) {
     }
 }
 
+/// seL4 TCB_Suspend: suspend a live task (runnable or blocked). A suspended
+/// task is removed from its endpoint wait queues and its run queue; blocked
+/// waiters on it get the normal abort treatment if it was a server. A later
+/// TCB_Resume restarts it from where it was suspended (saved kctx), not from
+/// entry. Returns true if the task was live.
+pub fn suspend_task(tid: usize) -> bool {
+    if tid == 0 || tid >= MAX_TASKS { return false; }
+    let p = task(tid).pref_cpu as usize;
+    if p < MAX_CORES && p != crate::smp::this_cpu() && task(tid).state == ST_RUNNABLE {
+        let _ = remote_stall(Some(p));
+    }
+    let _l = crate::sync::SCHED.lock();
+    let t = task_mut(tid);
+    match t.state {
+        ST_UNUSED | ST_DEAD | ST_FAULTED | ST_UNIX_SYSCALL => return false,
+        _ => {}
+    }
+    // Remove from endpoint queues so a peer cannot rendezvous with it while
+    // suspended.
+    ipc_block::dequeue_from_eps(tid);
+    rq_remove_locked(tid);
+    t.state = ST_SUSPENDED;
+    t.blk_kind = 0;
+    true
+}
+
 /// Wake a task blocked in send/recv (used by Endpoint_YieldTo).
 pub fn wake_task(tid: usize) {
     if tid == 0 || tid >= MAX_TASKS { return; }

@@ -130,6 +130,7 @@ const REGION_PAGES: u32 = 13;
 const TCB_CONFIGURE: u32 = 10;
 const TCB_BIND_RUN: u32 = 11;
 const TCB_CREATE_THREAD: u32 = 12;
+const TCB_SUSPEND: u32 = 13;
 const SC_CONFIGURE: u32 = 10;
 const SC_BIND: u32 = 11;
 const SC_UNBIND: u32 = 12;
@@ -1629,6 +1630,18 @@ unsafe fn main() -> ! {
         check(thread_state(t2) == TASK_SUSPENDED, "tcbcr_thread_suspended");
         check(invoke1(inv_root(TCB_TASK_START), t2) == 1, "tcbcr_thread_start");
         check(sys1(SYS_WAIT, t2) == 9, "tcbcr_thread_runs_and_exits");
+
+        // TCB_SUSPEND (seL4 TCB_Suspend): a live parked task becomes SUSPENDED
+        // (still alive, off queues); TCB_TASK_START resumes it.
+        let tsus = new_thread(idle_loop as usize as u64);
+        check(tsus != 0 && tsus != u64::MAX, "tcbsus_create");
+        check(wait_blocked(tsus), "tcbsus_parked");
+        check(invoke2(inv(tcb2, TCB_SUSPEND), tsus, 0) == 0, "tcbsus_suspend");
+        check(thread_state(tsus) == TASK_SUSPENDED, "tcbsus_state_suspended");
+        check(invoke1(inv_root(TCB_TASK_ALIVE), tsus) == 1, "tcbsus_still_alive");
+        check(invoke1(inv_root(TCB_TASK_START), tsus) == 1, "tcbsus_resume");
+        check(thread_state(tsus) == TASK_RUNNABLE || thread_state(tsus) == TASK_BLOCKED, "tcbsus_runnable_after_resume");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), tsus);
     }
 
     // 8c2) SchedContext object binding (seL4 SchedContext_Bind/Unbind): one SC

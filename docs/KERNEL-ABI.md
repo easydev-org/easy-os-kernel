@@ -334,6 +334,9 @@ instead of faulting in kernel mode.
   `TCB_M_CREATE_THREAD` (12, `vspace cap slot, arg` -> tid) creates a suspended
   thread from a configured Tcb object (entry/stack from `TCB_M_CONFIGURE`, the
   TCB object's untyped kernel stack), the seL4 TCB_Configure + TCB_Resume shape.
+  `TCB_M_SUSPEND` (13, invoked on a Tcb cap, arg = target tid) suspends a live
+  task (seL4 TCB_Suspend): it stays alive, is removed from endpoint wait queues
+  and the run queue, and `TCB_TASK_START` resumes it where it was.
 
 ## Rights (bitmask)
 

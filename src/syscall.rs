@@ -79,6 +79,9 @@ pub const TCB_M_CONFIGURE: u32 = 10;
 pub const TCB_M_BIND_RUN: u32 = 11;
 /// Create a thread from a configured Tcb object: (vspace cap slot, arg) -> tid.
 pub const TCB_M_CREATE_THREAD: u32 = 12;
+/// Suspend a task (seL4 TCB_Suspend): it stays alive, removed from queues; a
+/// later TCB_TASK_START (resume) restarts it where it was.
+pub const TCB_M_SUSPEND: u32 = 13;
 // NOTE: root methods share ONE 32-bit method number space (the dispatch match
 // on `method` below picks ONE arm). These used to be 12..15, colliding with
 // UNTYPED_M_CREATE=12, REGION_M_CREATE=14 and VCPU_M_CREATE=10: TCB_
@@ -305,6 +308,7 @@ pub const OP_CNODE_GET: u64 = 172;
 pub const OP_CNODE_DELETE: u64 = 173;
 pub const OP_CNODE_REVOKE: u64 = 174;
 pub const OP_TCB_CREATE_THREAD: u64 = 175;
+pub const OP_TASK_SUSPEND: u64 = 176;
 pub const OP_SET_TIMEOUT_ENDPOINT: u64 = 167;
 
 /// Per-CPU syscall counts (plain, lock-free).
@@ -560,6 +564,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::Tcb(_), TCB_M_CONFIGURE) => op(tid, OP_TCB_CONFIGURE, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_BIND_RUN) => op(tid, OP_TCB_BIND_RUN, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_CREATE_THREAD) => op(tid, OP_TCB_CREATE_THREAD, slot as u64, a1, a2, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_SUSPEND) => op(tid, OP_TASK_SUSPEND, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_MAP) => op(tid, OP_VSPACE_MAP, slot as u64, a1, a2, a3, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP) => op(tid, OP_VSPACE_UNMAP, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_PROTECT) => op(tid, OP_VSPACE_PROTECT, slot as u64, a1, a2, 0, 0),
@@ -1397,6 +1402,12 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // Issue #5: only kill a task in your own subtree (parent check).
             if !may_control(tid, a0 as usize) { u64::MAX }
             else if sched::kill_task(a0 as usize) { 0 } else { u64::MAX }
+        }
+        OP_TASK_SUSPEND => {
+            // a0 = Tcb cap slot (Tcb object cap) or tid?  Use a1 = target tid.
+            let target = a1 as usize;
+            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) { return u64::MAX; }
+            if sched::suspend_task(target) { 0 } else { u64::MAX }
         }
         OP_TASK_RESUME => {
             // Issue #5: only resume a task you own.
