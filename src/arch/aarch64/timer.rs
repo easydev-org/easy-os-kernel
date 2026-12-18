@@ -34,7 +34,9 @@ pub fn gic_init() {
         w8(0x400 + PPI_CNTP as usize, 0); // group0
         w8(0x400 + PPI_CNTV as usize, 0);
         w(0x0C04, 0); // CPU interface: SGI/PPI priority mask region? clear
-        w(0x100, (1 << PPI_CNTP) | (1 << PPI_CNTV)); // enable PPIs
+        // Enable SGI 1 (TLB shootdown IPI) + the CNTP/CNTV PPIs.
+        w(0x100, (1 << crate::arch::aarch64::smp::TLB_SHOOTDOWN_SGI) | (1 << PPI_CNTP) | (1 << PPI_CNTV));
+        w8(0x404 + 1, 0); // SGI 1 priority
         w(0x000, 1); // enable distributor
         core::arch::asm!("dsb sy", "isb");
         // CPU interface: priority mask, acknowledge, enable.
@@ -42,6 +44,7 @@ pub fn gic_init() {
         core::ptr::write_volatile((GICC + 0x008) as *mut u32, 0);
         core::ptr::write_volatile((GICC + 0x000) as *mut u32, 1);
         core::arch::asm!("dsb sy", "isb");
+        crate::arch::aarch64::smp::SGI_READY.store(true, core::sync::atomic::Ordering::SeqCst);
     }
 }
 

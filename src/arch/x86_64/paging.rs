@@ -121,6 +121,16 @@ fn get_or_alloc(table: u64, index: usize, flags: u64) -> u64 {
     }
 }
 
+/// True if `table[index]` is a present huge leaf (callers must not silently
+/// replace it with a page table; splitting huge pages is not implicit).
+#[inline]
+fn is_huge_leaf(table: u64, index: usize) -> bool {
+    unsafe {
+        let e = *((table as *const u64).add(index));
+        e & PTE_PRESENT != 0 && e & PTE_HUGE != 0
+    }
+}
+
 /// Return the physical frame mapped at `vaddr` (if present), else None.
 pub fn probe_mapping(pml4: u64, vaddr: u64) -> Option<u64> {
     let i4 = PageTable::idx(vaddr, 3);
@@ -409,14 +419,18 @@ pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
     let i3 = PageTable::idx(vaddr, 2);
     let i2 = PageTable::idx(vaddr, 1);
     let i1 = PageTable::idx(vaddr, 0);
+    // Refuse to map a 4 KiB page over an existing 1 GiB / 2 MiB huge leaf: the
+    // walk would otherwise install a fresh page table entry in place of the leaf
+    // (silently discarding the huge mapping). No implicit page splitting.
+    if is_huge_leaf(pml4, i4) { return; }
     let pdpt = get_or_alloc(pml4, i4, flags);
+    if is_huge_leaf(pdpt, i3) { return; }
     let pd = get_or_alloc(pdpt, i3, flags);
+    if is_huge_leaf(pd, i2) { return; }
     let pt = get_or_alloc(pd, i2, flags);
     unsafe {
         let e = (pt as *mut u64).add(i1);
         *e = (paddr & !0xfff) | flags | PTE_PRESENT;
-        // If this overlaps a 2 MiB huge page, split is not handled; callers must
-        // keep user mappings above the 1 GiB identity region (they do).
     }
 }
 

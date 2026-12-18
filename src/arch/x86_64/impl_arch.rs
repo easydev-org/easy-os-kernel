@@ -46,6 +46,9 @@ impl Arch for X86_64 {
     fn probe_mapped_size(space: u64, vaddr: u64) -> u64 {
         crate::paging::probe_mapped_size(space, vaddr)
     }
+    fn send_tlb_shootdown(core: usize) {
+        crate::arch::x86_64::smp::send_tlb_shootdown(core)
+    }
     fn unmap_frame(space: u64, frame: u64) -> usize {
         crate::paging::unmap_frame(space, frame)
     }

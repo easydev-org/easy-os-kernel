@@ -85,24 +85,26 @@ unsafe fn walk_to_l3(root: u64, vaddr: u64) -> Option<(u64, usize)> {
         l1 = alloc_frame()?; zero_table(l1);
         write_entry(root, i0, l1 | D_VALID | D_TABLE);
     } else { l1 = e & 0x0000_FFFF_FFFF_F000; }
-    // L1 -> L2: REUSE an existing table (valid + D_TABLE). Only allocate when the
-    // entry is invalid (or a block, which we cannot split here). The old condition
-    // `(e & D_TABLE) != 0` was INVERTED: it reallocated a fresh L2 over an existing
-    // table on every call, wiping prior mappings — so page-by-page mapping kept only
-    // the last page (region page 0 unmapped -> EL0 fault at va).
+    // L1 -> L2: REUSE an existing table (valid + D_TABLE). If the slot holds a
+    // 1 GiB BLOCK leaf we cannot split it here: return None instead of silently
+    // replacing the block with an empty table (which dropped the block mapping).
     e = read_entry(l1, i1);
     let mut l2;
     if e & D_VALID != 0 && (e & D_TABLE) != 0 {
         l2 = e & 0x0000_FFFF_FFFF_F000;
+    } else if e & D_VALID != 0 {
+        return None; // block leaf present
     } else {
         l2 = alloc_frame()?; zero_table(l2);
         write_entry(l1, i1, l2 | D_VALID | D_TABLE);
     }
-    // L2 -> L3: same fix.
+    // L2 -> L3: same rule (never wipe a 2 MiB block leaf).
     e = read_entry(l2, i2);
     let mut l3;
     if e & D_VALID != 0 && (e & D_TABLE) != 0 {
         l3 = e & 0x0000_FFFF_FFFF_F000;
+    } else if e & D_VALID != 0 {
+        return None; // 2 MiB block leaf present
     } else {
         l3 = alloc_frame()?; zero_table(l3);
         write_entry(l2, i2, l3 | D_VALID | D_TABLE);

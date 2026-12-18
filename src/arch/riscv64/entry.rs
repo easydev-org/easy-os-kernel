@@ -208,6 +208,12 @@ const MCAUSE_ECALL_U: u64 = 8;
 #[no_mangle]
 pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
     let cause = f.mcause;
+    if cause == crate::arch::riscv64::smp::MSI_CAUSE {
+        // TLB shootdown IPI (CLINT MSIP): clear it and flush this hart's TLB.
+        crate::arch::riscv64::smp::clear_ipi();
+        crate::arch::riscv64::smp::tlb_shootdown_flush();
+        return f;
+    }
     if cause == MCAUSE_MTI {
         crate::arch::riscv64::timer::rearm();
         crate::clock::tick();

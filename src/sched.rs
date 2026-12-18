@@ -1038,33 +1038,31 @@ fn pick_next(from: usize) -> usize {
 /// current task uses `root`. Must not take the scheduler lock (the x86 ISR
 /// handler runs with it unlocked; the mutation path already holds BKL).
 pub fn shootdown_vspace(root: u64, pcid: u16) {
+    if root == 0 { return; }
+    let me = crate::smp::this_cpu();
+    // Local core: if the current address space is `root`, flush it now.
     #[cfg(target_arch = "x86_64")]
-    {
-        if root == 0 { return; }
-        let me = crate::smp::this_cpu();
-        // Local core: if the current address space is `root`, flush it now.
-        if crate::paging::read_cr3() == root {
-            crate::paging::flush_current_tlb();
-        }
-        let _ = pcid;
-        // Remote cores: those running a task whose cr3 == root.
-        for c in 0..MAX_CORES {
-            if c == me { continue; }
-            let tid = unsafe { CUR_BY_CORE[c].0 };
-            if tid == 0 || tid >= MAX_TASKS { continue; }
-            let t = unsafe { &*ensure_task(tid) };
-            if t.state != ST_UNUSED && t.cr3 == root {
-                crate::smp::send_tlb_shootdown(c);
-            }
-        }
+    if crate::paging::read_cr3() == root {
+        crate::paging::flush_current_tlb();
     }
     #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (root, pcid);
-        // aarch64/riscv switch_context/TLB paths flush on switch; also flush the
-        // local TLB if the mutated space is the active one.
-        if root == crate::arch::read_space() {
-            crate::arch::tlb_flush_all();
+    if root == crate::arch::read_space() {
+        // aarch64/riscv have no PCID tagging here: flush the local TLB for the
+        // current space (matches the arch ISR path).
+        crate::arch::tlb_flush_all();
+    }
+    let _ = pcid;
+    // Remote cores: those running a task whose address space == root. Works for
+    // all architectures: arch::send_tlb_shootdown is an IPI on x86 (LAPIC), a
+    // GICv2 SGI on aarch64, and a CLINT MSIP on riscv. No-op until the arch IPI
+    // path is initialised / APs exist.
+    for c in 0..MAX_CORES {
+        if c == me { continue; }
+        let tid = unsafe { CUR_BY_CORE[c].0 };
+        if tid == 0 || tid >= MAX_TASKS { continue; }
+        let t = unsafe { &*ensure_task(tid) };
+        if t.state != ST_UNUSED && t.cr3 == root {
+            crate::arch::send_tlb_shootdown(c);
         }
     }
 }

@@ -34,6 +34,10 @@ pub trait Arch {
     fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, size: u64) -> bool;
     /// Leaf mapping size covering `vaddr` (PAGE / 2 MiB / 1 GiB), 0 if unmapped.
     fn probe_mapped_size(space: u64, vaddr: u64) -> u64;
+    /// Send a TLB-shootdown IPI to core `core` (x86 LAPIC fixed IPI / aarch64 GIC
+    /// SGI / riscv CLINT MSIP). The target's IRQ handler flushes its current
+    /// address space's TLB. No-op before IPIs/SMP are usable.
+    fn send_tlb_shootdown(core: usize);
     fn new_kernel_space() -> u64;
     fn read_space() -> u64;
     fn free_user_space(space: u64);
@@ -92,6 +96,8 @@ pub fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, size: u64) 
 }
 #[inline]
 pub fn probe_mapped_size(space: u64, vaddr: u64) -> u64 { Impl::probe_mapped_size(space, vaddr) }
+#[inline]
+pub fn send_tlb_shootdown(core: usize) { Impl::send_tlb_shootdown(core) }
 #[inline]
 pub fn new_kernel_space() -> u64 { Impl::new_kernel_space() }
 #[inline]

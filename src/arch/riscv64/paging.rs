@@ -76,17 +76,20 @@ unsafe fn walk_to_l0(root: u64, vaddr: u64) -> Option<(u64, usize)> {
     let i2 = ((vaddr >> 30) & 0x1ff) as usize;
     let i1 = ((vaddr >> 21) & 0x1ff) as usize;
     let i0 = ((vaddr >> 12) & 0x1ff) as usize;
-    // L2 -> L1
+    // L2 -> L1. A valid leaf (1 GiB gigapage) cannot be split here: return
+    // None instead of silently replacing it with an empty table.
     let mut e = read_entry(root, i2);
-    let l1 = if e & V != 0 && (e & (R|W|X)) == 0 {
+    if e & V != 0 && (e & (R|W|X)) != 0 { return None; }
+    let l1 = if e & V != 0 {
         ((e >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12
     } else {
         let t = alloc_frame()?; zero_table(t);
         write_entry(root, i2, (pte_ppn(t) << 10) | V); t
     };
-    // L1 -> L0
+    // L1 -> L0: same rule for a 2 MiB megapage leaf.
     e = read_entry(l1, i1);
-    let l0 = if e & V != 0 && (e & (R|W|X)) == 0 {
+    if e & V != 0 && (e & (R|W|X)) != 0 { return None; }
+    let l0 = if e & V != 0 {
         ((e >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12
     } else {
         let t = alloc_frame()?; zero_table(t);

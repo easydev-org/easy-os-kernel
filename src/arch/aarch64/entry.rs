@@ -267,8 +267,16 @@ pub extern "C" fn irq_handler_arm(f: &mut TrapFrame) -> *mut TrapFrame {
     // GICv2: acknowledge, re-arm the CNTP timer, EOI. Then wake sleepers and charge
     // a preemption so a blocked/sleeping task yields to the next runnable one.
     let iar = crate::arch::aarch64::timer::irq_ack();
+    let intid = iar & 0x3ff;
+    if intid == crate::arch::aarch64::smp::TLB_SHOOTDOWN_SGI {
+        // TLB shootdown IPI: flush this core's TLB for the current space, then
+        // EOI + return to the interrupted context (no timer re-arm).
+        crate::arch::aarch64::smp::tlb_shootdown_flush();
+        crate::arch::aarch64::timer::irq_eoi(iar);
+        return f as *mut TrapFrame;
+    }
     crate::arch::aarch64::timer::rearm();
-    if (iar & 0x3ff) != 1023 {
+    if intid != 1023 {
         crate::arch::aarch64::timer::irq_eoi(iar);
     }
     crate::clock::tick();

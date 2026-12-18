@@ -37,4 +37,5 @@ pub fn rearm() { set_cmp(mtime() + period(100)); }
 /// Full bring-up: enable MTIE + arm the comparator. IRQs are unmasked by sched::run.
 pub fn bring_up() {
     init(100);
+    crate::arch::riscv64::smp::init_ipi();
 }

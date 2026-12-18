@@ -32,3 +32,36 @@ pub fn set_gs_core(_core: usize) {}
 pub fn set_syscall_rsp(_core: usize, _top: u64) {}
 pub fn gs_rsp_addr(_core: usize) -> u64 { 0 }
 pub fn bring_up(_ids: &[u8], _bsp_id: u8) -> usize { 1 }
+
+/// TLB shootdown IPI = machine software interrupt (MSI), mcause
+/// 0x8000_0000_0000_0003. Delivered by writing CLINT MSIP bit 0 of the target
+/// hart (CLINT @ 0x0200_0000 + 4*hart).
+pub const CLINT: usize = 0x0200_0000;
+pub const MSI_CAUSE: u64 = 0x8000_0000_0000_0003;
+
+/// True once the CLINT IPI path is usable (set at boot on the BSP).
+pub static IPI_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn init_ipi() {
+    // Enable machine software interrupt (mie.MSIE = bit 3) and mark ready.
+    unsafe { core::arch::asm!("csrs mie, {}", in(reg) (1u64 << 3), options(nomem, nostack)); }
+    IPI_READY.store(true, core::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn send_tlb_shootdown(core: usize) {
+    if !IPI_READY.load(core::sync::atomic::Ordering::Relaxed) { return; }
+    if core >= MAX_CPUS { return; }
+    unsafe {
+        core::ptr::write_volatile((CLINT + 4 * core) as *mut u32, 1);
+    }
+}
+
+pub fn clear_ipi() {
+    unsafe { core::ptr::write_volatile(CLINT as *mut u32, 0); }
+}
+
+/// Flush this hart's TLB for the current address space (called from the MSI
+/// trap handler and the local mutation path).
+pub fn tlb_shootdown_flush() {
+    unsafe { core::arch::asm!("sfence.vma", options(nomem, nostack)); }
+}

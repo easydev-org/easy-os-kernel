@@ -34,3 +34,39 @@ pub fn set_gs_core(_core: usize) {}
 pub fn set_syscall_rsp(_core: usize, _top: u64) {}
 pub fn gs_rsp_addr(_core: usize) -> u64 { 0 }
 pub fn bring_up(_ids: &[u8], _bsp_id: u8) -> usize { 1 }
+
+/// TLB shootdown SGI (GICv2 software-generated interrupt). The IRQ handler in
+/// entry.rs recognizes this INTID and invalidates the local TLB for the current
+/// address space (`tlbi vmalle1`).
+pub const TLB_SHOOTDOWN_SGI: u32 = 1;
+
+/// True once the GIC CPU interface is up (SGI sends are meaningful).
+pub static SGI_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Send an SGI TLB shootdown to `core` (GICv2: write GICD_SGIR with the target
+/// CPU list — the MPIDR affinity level-0 bits of the destination). The target's
+/// IRQ handler runs `tlb_shootdown_flush`. No-op until the GIC is initialised.
+pub fn send_tlb_shootdown(core: usize) {
+    if !SGI_READY.load(core::sync::atomic::Ordering::Relaxed) { return; }
+    if core >= MAX_CPUS { return; }
+    // GICD_SGIR (0xF00): TargetListFilter=0b00 (use CPU list in bits 23:16),
+    // SGIINTID=TLB_SHOOTDOWN_SGI in bits 3:0. Each core is addressed by its bit
+    // `core` in the CPU list (GICv2 "list of CPUs" encoding: bit N = CPU N).
+    let target = 1u32 << (core & 7);
+    unsafe {
+        core::arch::asm!("dsb sy", options(nomem, nostack));
+        core::ptr::write_volatile((0x0800_0000usize + 0xF00) as *mut u32, target << 16 | TLB_SHOOTDOWN_SGI);
+        core::arch::asm!("dsb sy", options(nomem, nostack));
+    }
+}
+
+/// Flush this core's TLB entries for the current address space (called from the
+/// SGI IRQ handler and the local mutation path).
+pub fn tlb_shootdown_flush() {
+    unsafe {
+        core::arch::asm!(
+            "dsb ish", "tlbi vmalle1", "dsb ish", "isb",
+            options(nomem, nostack)
+        );
+    }
+}

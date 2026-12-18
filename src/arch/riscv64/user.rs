@@ -12,10 +12,11 @@ pub const SHARED_VA_STRIDE: u64 = 0x1000;
 /// (35 u64 words: regs[0..31] = x1..x31, mepc, mstatus, mcause, mtval).
 pub unsafe fn enter_user_frame(space: u64, frame: *const u64) -> ! {
     crate::arch::riscv64::paging::load_cr3(space);
-    // Use a scratch register (t4) to address the frame so every load can use
-    // the same base; restore all x registers last.
+    // t4 (x29) is the frame base during the restore, then the base itself is
+    // preserved in x5 (t0) while x29/x30/x31 are loaded (x5 restored last).
     let f = frame as usize;
     core::arch::asm!(
+        "fence.i",
         "mv t4, {f}",
         "ld t3, 248(t4)", "csrw mepc, t3",
         "ld t3, 256(t4)", "csrw mstatus, t3",
@@ -23,7 +24,6 @@ pub unsafe fn enter_user_frame(space: u64, frame: *const u64) -> ! {
         "ld x2, 8(t4)",
         "ld x3, 16(t4)",
         "ld x4, 24(t4)",
-        "ld x5, 32(t4)",
         "ld x6, 40(t4)",
         "ld x7, 48(t4)",
         "ld x8, 56(t4)",
@@ -47,9 +47,11 @@ pub unsafe fn enter_user_frame(space: u64, frame: *const u64) -> ! {
         "ld x26, 200(t4)",
         "ld x27, 208(t4)",
         "ld x28, 216(t4)",
-        "ld x29, 224(t4)",
-        "ld x30, 232(t4)",
-        "ld x31, 240(t4)",
+        "mv x5, t4",
+        "ld x29, 224(x5)",
+        "ld x30, 232(x5)",
+        "ld x31, 240(x5)",
+        "ld x5, 32(x5)",
         "mret",
         f = in(reg) f,
         options(noreturn),

@@ -27,6 +27,7 @@ impl Arch for AArch64 {
         crate::arch::aarch64::paging::map_page_size(space, vaddr, paddr, flags, size)
     }
     fn probe_mapped_size(space: u64, vaddr: u64) -> u64 { crate::arch::aarch64::paging::probe_mapped_size(space, vaddr) }
+    fn send_tlb_shootdown(core: usize) { crate::arch::aarch64::smp::send_tlb_shootdown(core) }
     fn unmap_frame(space: u64, frame: u64) -> usize { crate::arch::aarch64::paging::unmap_frame(space, frame) }
     fn unmap_va(space: u64, vaddr: u64) -> bool { crate::arch::aarch64::paging::unmap_va(space, vaddr) }
     fn protect_va(space: u64, vaddr: u64, perms: u64) -> bool { crate::arch::aarch64::paging::protect_va(space, vaddr, perms) }
