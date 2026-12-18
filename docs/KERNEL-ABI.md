@@ -344,7 +344,8 @@ instead of faulting in kernel mode.
   endpoint cap slot or `u64::MAX` to clear), `TCB_M_CAP_TIMEOUT_EP` (19, same),
   `TCB_M_CAP_SUSPEND` (20). Cap-authority getters: `TCB_M_CAP_GET_TLS` (21),
   `TCB_M_CAP_GET_PRIORITY` (22), `TCB_M_CAP_GET_AFFINITY` (23),
-  `TCB_M_CAP_SET_AFFINITY` (24, core or 0xff). `CAP_M_KIND` (0x1010, slot) is
+  `TCB_M_CAP_SET_AFFINITY` (24, core or 0xff), `TCB_M_CAP_SET_SPACE` (25,
+  VSpace cap slot — switch the bound task's address space). `CAP_M_KIND` (0x1010, slot) is
   the debug capability-identify operation (seL4 `DebugCapIdentify` style):
   returns 0 empty, 1 endpoint, 2 notification, 3 frame, 4 tcb, 5 schedcontext,
   6 vspace, 7 untyped, 8 cnode, 9 reply, 10 device, 11 shared page/region,
@@ -468,11 +469,11 @@ its previous contents.
     each given their own capability and the invocation returns the cap slot of
     the first. The whole range is validated up front, so an out-of-range batch
     creates nothing.
-  - **Untyped retype of Endpoint / Notification (seL4 objects from untyped).**
-    `UNTYPED_RETYPE` type 4 creates an Endpoint, type 5 a Notification, backed
-    by one reserved (zeroed) untyped page; destroying the object clears its
-    untyped bitmap page so the range can be retyped again (and
-    `UNTYPED_M_REVOKE` reclaims them).
+  - **Untyped retype of Endpoint / Notification / Reply / CNode (seL4 objects
+    from untyped).** `UNTYPED_RETYPE` type 4 creates an Endpoint, 5 a
+    Notification, 6 a Reply, 7 a CNode, each backed by one reserved (zeroed)
+    untyped page; destroying the object clears its untyped bitmap page so the
+    range can be retyped again (and `UNTYPED_M_REVOKE` reclaims them).
   - **Untyped revocation (seL4 `Untyped_Revoke`).** `UNTYPED_M_REVOKE` (13, on
     an untyped cap with WRITE) destroys every object retyped from that untyped
     (its retype subtree; split child untypeds and the untyped itself are kept)

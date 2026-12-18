@@ -1183,7 +1183,8 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
 /// and zeroed; destroying the object later clears the bitmap page again
 /// (Untyped_Revoke / destroy reclaim path).
 pub fn untyped_retype_ep_notif(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64> {
-    if ty != ObjType::Endpoint && ty != ObjType::Notification { return None; }
+    if ty != ObjType::Endpoint && ty != ObjType::Notification
+        && ty != ObjType::Reply && ty != ObjType::CNode { return None; }
     let (base, len) = untyped_info(untyped_id)?;
     if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len {
         return None;
@@ -1218,6 +1219,12 @@ pub fn untyped_retype_ep_notif(untyped_id: u64, offset: u64, ty: ObjType) -> Opt
                     let q = alloc_ep_queue();
                     if q.is_null() { (*epq())[i] = core::ptr::null_mut(); free_obj_slot(i); return None; }
                     (*epq())[i] = q;
+                }
+                if ty == ObjType::CNode {
+                    // A CNode owns a heap-allocated capability table (seL4 CNode).
+                    let t = alloc::boxed::Box::new(crate::cap::CapTable::new());
+                    let ptr = alloc::boxed::Box::into_raw(t);
+                    (*objs())[i].cnode = ptr;
                 }
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -2222,7 +2229,7 @@ pub fn destroy(id: u64) -> usize {
             // the whole untyped range can be retyped again (seL4 Untyped_Revoke).
             ObjType::Tcb => 1 + (crate::sched::KSTACK + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE,
             ObjType::SchedContext => 1,
-            ObjType::Endpoint | ObjType::Notification => 1,
+            ObjType::Endpoint | ObjType::Notification | ObjType::Reply | ObjType::CNode => 1,
             _ => (region_len as usize + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE,
         };
         for p in 0..pages {

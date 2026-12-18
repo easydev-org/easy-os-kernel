@@ -102,6 +102,7 @@ pub const TCB_M_CAP_GET_TLS: u32 = 21;        // () -> TLS base
 pub const TCB_M_CAP_GET_PRIORITY: u32 = 22;   // () -> priority
 pub const TCB_M_CAP_GET_AFFINITY: u32 = 23;   // () -> core (0xff = pooled)
 pub const TCB_M_CAP_SET_AFFINITY: u32 = 24;   // (core)
+pub const TCB_M_CAP_SET_SPACE: u32 = 25;      // (vspace cap slot)
 // NOTE: root methods share ONE 32-bit method number space (the dispatch match
 // on `method` below picks ONE arm). These used to be 12..15, colliding with
 // UNTYPED_M_CREATE=12, REGION_M_CREATE=14 and VCPU_M_CREATE=10: TCB_
@@ -348,6 +349,7 @@ pub const OP_TCB_CAP_GET_PRIORITY: u64 = 188;
 pub const OP_TCB_CAP_GET_AFFINITY: u64 = 189;
 pub const OP_TCB_CAP_SET_AFFINITY: u64 = 190;
 pub const OP_CAP_KIND: u64 = 191;
+pub const OP_TCB_CAP_SET_SPACE: u64 = 192;
 pub const OP_UNTYPED_REVOKE: u64 = 184;
 pub const OP_SC_ADD_REFILL: u64 = 185;
 pub const OP_TCB_SC_REMAINING: u64 = 186;
@@ -620,6 +622,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_GET_PRIORITY) => op(tid, OP_TCB_CAP_GET_PRIORITY, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_GET_AFFINITY) => op(tid, OP_TCB_CAP_GET_AFFINITY, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_AFFINITY) => op(tid, OP_TCB_CAP_SET_AFFINITY, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_SPACE) => op(tid, OP_TCB_CAP_SET_SPACE, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_MAP) => op(tid, OP_VSPACE_MAP, slot as u64, a1, a2, a3, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP) => op(tid, OP_VSPACE_UNMAP, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_PROTECT) => op(tid, OP_VSPACE_PROTECT, slot as u64, a1, a2, 0, 0),
@@ -1699,6 +1702,10 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         .map(|id| (id, crate::cap::ObjKind::Endpoint(id))),
                     5 => crate::object::untyped_retype_ep_notif(uid, cur_off, crate::object::ObjType::Notification)
                         .map(|id| (id, crate::cap::ObjKind::Notification(id))),
+                    6 => crate::object::untyped_retype_ep_notif(uid, cur_off, crate::object::ObjType::Reply)
+                        .map(|id| (id, crate::cap::ObjKind::Reply(id))),
+                    7 => crate::object::untyped_retype_ep_notif(uid, cur_off, crate::object::ObjType::CNode)
+                        .map(|id| (id, crate::cap::ObjKind::CNode(id))),
                     _ => crate::object::untyped_retype_frame_sized(uid, cur_off, fsize)
                         .map(|id| (id, crate::cap::ObjKind::Frame(id))),
                 };
@@ -1712,6 +1719,8 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                                 Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0 | Rights::SEND.0 | Rights::RECV.0),
                             crate::cap::ObjKind::Notification(_) =>
                                 Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0 | Rights::RECV.0),
+                            crate::cap::ObjKind::Reply(_) | crate::cap::ObjKind::CNode(_) =>
+                                Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0),
                             _ => Rights(Rights::READ.0 | Rights::WRITE.0),
                         };
                         match unsafe { sched::task_mut_ref(tid).caps.mint(kind, r, 0) } {
@@ -1800,6 +1809,21 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             if !(a1 < n || a1 == 0xff) { return u64::MAX; }
             sched::set_pref_cpu(target, a1 as u8);
             0
+        }
+        OP_TCB_CAP_SET_SPACE => {
+            // a0 = Tcb cap slot, a1 = caller VSpace cap slot. Switch the bound
+            // task address space (seL4 TCB_SetSpace) authorized by the TCB cap.
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
+            match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::VSpace(vid) => match crate::object::vspace_root(vid) {
+                        Some(root) => { sched::set_task_space(target, root); 0 }
+                        None => u64::MAX,
+                    },
+                    _ => u64::MAX,
+                },
+                _ => u64::MAX,
+            }
         }
         OP_CAP_KIND => {
             // a0 = invoked cap slot (unused), a1 = slot to identify.

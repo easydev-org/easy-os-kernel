@@ -145,6 +145,7 @@ const TCB_CAP_GET_TLS: u32 = 21;
 const TCB_CAP_GET_PRIORITY: u32 = 22;
 const TCB_CAP_GET_AFFINITY: u32 = 23;
 const TCB_CAP_SET_AFFINITY: u32 = 24;
+const TCB_CAP_SET_SPACE: u32 = 25;
 const SC_CONFIGURE: u32 = 10;
 const SC_BIND: u32 = 11;
 const SC_UNBIND: u32 = 12;
@@ -179,6 +180,8 @@ const RT_SC: u64 = 2;
 const RT_VSPACE: u64 = 3;
 const RT_ENDPOINT: u64 = 4;
 const RT_NOTIFICATION: u64 = 5;
+const RT_REPLY: u64 = 6;
+const RT_CNODE: u64 = 7;
 
 // Rights
 const R_READ: u64 = 1;
@@ -2089,6 +2092,44 @@ unsafe fn main() -> ! {
         // Restore the caller to unbounded and clean up.
         check(invoke3(inv_root(TCB_SET_SCHED_CONTEXT), me, 0, 0) == 0, "scdonate_caller_unbounded");
         let _ = invoke1(inv_root(TCB_TASK_KILL), tsrv);
+    }
+
+    // 8c7) CNode / Reply retyped from untyped, and TCB cap SetSpace.
+    {
+        let utc = invoke1(inv_root(UNTYPED_CREATE), 16);
+        check(utc != u64::MAX, "retypecnode_untyped");
+        let rp = invoke3(inv(utc, UNTYPED_RETYPE), 0, RT_REPLY, 0);
+        let cnr = invoke3(inv(utc, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_CNODE, 0);
+        check(rp != u64::MAX && cnr != u64::MAX, "retypecnode_reply_cnode_create");
+        check(invoke1(inv(rp, CAP_KIND), rp) == 9, "retypecnode_kind_reply");
+        check(invoke1(inv(cnr, CAP_KIND), cnr) == 8, "retypecnode_kind_cnode");
+        // The retyped CNode is a usable capability table: copy an endpoint in.
+        let epr = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let epr_id = invoke0(inv(epr, CAP_OBJID));
+        check(invoke3(inv(cnr, CNODE_COPY), epr, 4, R_SEND | R_RECV) == 0, "retypecnode_cnode_copy");
+        check(invoke1(inv(cnr, CNODE_GET), 4) == epr_id, "retypecnode_cnode_get");
+        // Untyped_Revoke reclaims both retyped objects and retype again works.
+        let rn = invoke0(inv(utc, UNTYPED_REVOKE));
+        check(rn >= 2, "retypecnode_urevoke_count");
+        check(invoke0(inv(cnr, CAP_OBJID)) == u64::MAX, "retypecnode_urevoke_revoked");
+        let cnr2 = invoke3(inv(utc, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_CNODE, 0);
+        check(cnr2 != u64::MAX, "retypecnode_again");
+        let _ = invoke0(inv(utc, UNTYPED_REVOKE));
+
+        // TCB cap SetSpace: create a Tcb object bound to a thread with its own
+        // VSpace task, then switch that task's address space through the cap.
+        let uts2 = invoke1(inv_root(UNTYPED_CREATE), 16);
+        let tcb4 = invoke3(inv(uts2, UNTYPED_RETYPE), 0, RT_TCB, 0);
+        check(tcb4 != u64::MAX, "tcbcapspace_tcb");
+        check(invoke2(inv(tcb4, TCB_CONFIGURE), arch::CODE_VA, arch::STACK_TOP) == 0, "tcbcapspace_configure");
+        let (vs4, _) = make_vspace_task(mc::EXIT9);
+        check(vs4 != u64::MAX, "tcbcapspace_vspace");
+        let t4 = invoke2(inv(tcb4, TCB_CREATE_THREAD), vs4, 0);
+        check(t4 != u64::MAX && t4 != 0, "tcbcapspace_create");
+        // Switch the bound task to the caller's own VSpace cap (slot 0 is the
+        // caller's VSpace for a kernel-spawned task? use the created task VSpace).
+        check(invoke1(inv(tcb4, TCB_CAP_SET_SPACE), vs4) == 0, "tcbcapspace_set_space");
+        let _ = invoke0(inv(tcb4, TCB_CAP_KILL));
     }
 
     // 8d) SharedRegion: kernel-chosen create/map/phys/frame/pages + untyped carve.
