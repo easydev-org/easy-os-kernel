@@ -132,6 +132,12 @@ pub struct Task {
     /// blocked in BLK_REPLY and is NOT on any endpoint wait queue.
     pub pending_reply_to: i16,
     pub pending_reply_ep: u64,
+    /// Sequence number of the Call whose reply binding this is (matches the
+    /// caller's `call_seq`), so a saved Reply object cannot deliver into a
+    /// later, unrelated Call from the same caller.
+    pub pending_reply_seq: u64,
+    /// Monotonic per-task Call sequence (incremented on every Call).
+    pub call_seq: u64,
     /// For a caller blocked in BLK_REPLY: the tid of the server that currently
     /// holds our reply capability (-1 while the request is still queued on the
     /// send endpoint and not yet received). Lets timeout/kill cancel the reply cap
@@ -163,6 +169,12 @@ pub struct Task {
     pub fault_addr: u64, // CR2 of the last fault (valid while BLK_FAULTED)
     pub fault_rip: u64,  // instruction pointer at the fault
     pub fault_err: u64,  // error code / vector
+    /// Fault endpoint object id (0 = none): a fault is delivered as an IPC Call
+    /// to a receiver waiting on this endpoint (seL4 fault endpoint).
+    pub fault_ep: u64,
+    /// True while the task is parked in a fault-endpoint delivery (waiting for
+    /// the handler's Reply or a TCB.Resume).
+    pub faulting: bool,
     pub exit_code: i64,
     pub waking_at: u64, // tick to wake from sleep (0 = not sleeping)
     /// park()/unpark(): a pending unpark that arrived before/independently of a
@@ -242,6 +254,8 @@ impl Task {
             last_badge: 0,
             pending_reply_to: -1,
             pending_reply_ep: 0,
+            pending_reply_seq: 0,
+            call_seq: 0,
             call_server: -1,
             parent: -1,
             sup_tid: -1,
@@ -253,6 +267,8 @@ impl Task {
             fault_addr: 0,
             fault_rip: 0,
             fault_err: 0,
+            fault_ep: 0,
+            faulting: false,
             exit_code: 0,
             waking_at: 0,
             unpark_pending: false,
@@ -1346,7 +1362,62 @@ pub fn set_supervisor(child: usize, sup: usize, notif_slot: i16) -> bool {
     true
 }
 
-/// Handle a fatal fault taken by the current task. If it has a supervisor, park
+/// Register (or clear, ep_id=0) the fault endpoint of task `tid` (seL4
+/// TCB.SetFaultEndpoint). Caller holds SCHED via the wrapper.
+pub fn set_fault_endpoint(child: usize, ep_id: u64) -> bool {
+    if child == 0 || child >= MAX_TASKS { return false; }
+    let _l = crate::sync::SCHED.lock();
+    if task(child).state == ST_UNUSED { return false; }
+    task_mut(child).fault_ep = ep_id;
+    true
+}
+
+/// Route a fault to `tid`'s fault endpoint as a one-shot IPC Call. The fault
+/// message is [1=VM fault | 2=user exception, addr, rip, err], with the reply
+/// capability installed on the receiving handler's TCB. Returns true if
+/// delivered/queued (caller parks the task).
+fn route_fault_to_endpoint(c: usize, addr: u64, rip: u64, err: u64) -> bool {
+    let _l = crate::sync::SCHED.lock();
+    let t = task_mut(c);
+    let ep_id = t.fault_ep;
+    if ep_id == 0 { return false; }
+    if crate::object::endpoint_index(ep_id).is_none() { return false; }
+    t.fault_addr = addr;
+    t.fault_rip = rip;
+    t.fault_err = err;
+    t.faulting = true;
+    t.call_seq = t.call_seq.wrapping_add(1);
+    let mut msg = Msg::empty();
+    msg.words[0] = if addr != 0 { 1 } else { 2 };
+    msg.words[1] = addr;
+    msg.words[2] = rip;
+    msg.words[3] = err;
+    msg.len = 4;
+    msg.reply_to = c as i16;
+    msg.reply_ep = 0;
+    // Park the faulting task waiting for the handler's reply (same one-shot
+    // reply-capability machinery as Call).
+    t.state = ST_BLOCKED;
+    t.blk_kind = crate::sched::ipc_block::BLK_REPLY;
+    t.blk_ep = 0;
+    t.msg_nwords = 4;
+    let e = crate::sched::ipc_block::ep_obj_mut(ep_id);
+    if let Some(rid) = e.receivers.pop() {
+        crate::sched::ipc_block::clear_queue_slot_pub(rid, false);
+        crate::sched::ipc_block::deliver_pub(c, rid, &msg);
+        let rt = task_mut(rid);
+        rt.state = ST_RUNNABLE;
+        rq_enqueue_locked(rid);
+    } else {
+        t.msg = msg;
+        e.senders.push(c);
+        t.queued_send_ep = crate::object::endpoint_index(ep_id).map(|i| i as i32).unwrap_or(NO_EP);
+    }
+    true
+}
+
+/// Handle a fatal fault taken by the current task. If it has a fault endpoint,
+/// deliver the fault as an IPC Call; else if it has a supervisor, park
 /// it in ST_FAULTED, record the fault, and signal the supervisor's notification
 /// (so the supervisor can inspect and kill/resume it). Otherwise kill it as
 /// before. Never returns if the task is killed; returns to the caller if the
@@ -1354,6 +1425,15 @@ pub fn set_supervisor(child: usize, sup: usize, notif_slot: i16) -> bool {
 /// task here, so it never returns to it).
 pub fn fault_current(addr: u64, rip: u64, err: u64) {
     let c = cur();
+    // seL4 fault endpoint: deliver the fault as a one-shot IPC Call to the
+    // handler blocked on the endpoint; park until the handler Replies (or
+    // Resumes/kills). Falls through to the supervisor/kill paths if none.
+    if c != 0 && task(c).fault_ep != 0 {
+        if route_fault_to_endpoint(c, addr, rip, err) {
+            schedule();
+            return;
+        }
+    }
     let mut delegated = false;
     if c != 0 {
         let _l = crate::sync::SCHED.lock();
@@ -1605,7 +1685,7 @@ pub fn fault_info(tid: usize) -> Option<(u64, u64, u64)> {
         return None;
     }
     let t = task(tid);
-    if t.state == ST_FAULTED {
+    if t.state == ST_FAULTED || t.faulting {
         Some((t.fault_addr, t.fault_rip, t.fault_err))
     } else {
         None
@@ -1634,6 +1714,7 @@ pub fn kill_task(tid: usize) -> bool {
     let orphan = t.pending_reply_to;
     t.pending_reply_to = -1;
     t.pending_reply_ep = 0;
+    t.pending_reply_seq = 0;
     // Also fail any senders still queued on this task's endpoints: nobody will
     // ever receive them now. We can't attribute an endpoint to a task directly,
     // but a queued sender blocked on an endpoint whose only server just died would
@@ -1690,6 +1771,7 @@ fn kill_children_locked(tid: usize) {
             let orphan = c.pending_reply_to;
             c.pending_reply_to = -1;
             c.pending_reply_ep = 0;
+            c.pending_reply_seq = 0;
             c.state = ST_DEAD;
             if orphan >= 0 {
                 let caller = orphan as usize;
@@ -1721,6 +1803,26 @@ pub fn resume_task(tid: usize) -> bool {
         if st == ST_UNIX_SYSCALL { return resume_delegated(tid); }
     }
     let _l = crate::sync::SCHED.lock();
+    // Fault-endpoint parked task: revoke the handler's reply capability for
+    // this fault and wake the task (seL4 TCB.Resume on a faulting thread).
+    if task(tid).faulting && task(tid).state == ST_BLOCKED && task(tid).blk_kind == BLK_REPLY {
+        let srv = task(tid).call_server;
+        task_mut(tid).call_server = -1;
+        task_mut(tid).faulting = false;
+        if srv >= 0 && (srv as usize) < MAX_TASKS {
+            let st = task_mut(srv as usize);
+            if st.pending_reply_to == tid as i16 {
+                st.pending_reply_to = -1;
+                st.pending_reply_ep = 0;
+                st.pending_reply_seq = 0;
+            }
+        }
+        let t = task_mut(tid);
+        t.state = ST_RUNNABLE;
+        t.blk_kind = 0;
+        rq_enqueue_locked(tid);
+        return true;
+    }
     let t = task_mut(tid);
     if t.state != ST_FAULTED {
         return false;

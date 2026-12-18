@@ -16,6 +16,7 @@ pub(crate) fn reset_eps() {}
 /// Clear a task's "queued on sender/receiver queue" slot (when it is popped or
 /// removed from a queue by someone else).
 #[inline]
+pub(crate) fn clear_queue_slot_pub(tid: usize, sender: bool) { clear_queue_slot(tid, sender) }
 fn clear_queue_slot(tid: usize, sender: bool) {
     if tid == 0 || tid >= MAX_TASKS { return; }
     unsafe {
@@ -112,6 +113,7 @@ pub(crate) fn dequeue_from_eps(tid: usize) {
 /// Endpoint wait queues for endpoint argument `idx` (an Endpoint object id).
 /// Invalid/dead ids yield a private dummy queue; capability checks reject such
 /// ids at the syscall boundary before any queue operation.
+pub(crate) fn ep_obj_mut(idx: u64) -> &'static mut Endpoint { ep(idx) }
 fn ep(idx: u64) -> &'static mut Endpoint {
     match crate::object::endpoint_queue(idx) {
         Some(q) => q,
@@ -181,6 +183,7 @@ pub fn send_multi(tid: usize, idx: u64, word: u64, xfer: CapXfer) {
 
 /// Deliver `msg` from `from` into `rid`'s result slots (capped by how many words
 /// the receiver asked for) and install any transferred capabilities.
+pub(crate) fn deliver_pub(from: usize, rid: usize, msg: &Msg) { deliver(from, rid, msg) }
 fn deliver(from: usize, rid: usize, msg: &Msg) {
     let want = task(rid).msg_nwords;
     let take = if want == 0 { msg.len } else { core::cmp::min(want, msg.len) };
@@ -197,8 +200,12 @@ fn deliver(from: usize, rid: usize, msg: &Msg) {
     // send/recv yet still owes the original caller a reply. (seL4 keeps the reply
     // capability in the thread context across such nesting.)
     if msg.reply_to >= 0 {
+        let seq = if (msg.reply_to as usize) < MAX_TASKS {
+            task(msg.reply_to as usize).call_seq
+        } else { 0 };
         rt.pending_reply_to = msg.reply_to;
         rt.pending_reply_ep = msg.reply_ep;
+        rt.pending_reply_seq = seq;
         // The caller now waits on this server's reply capability (no endpoint
         // queue: seL4 reply-cap model).
         if (msg.reply_to as usize) < MAX_TASKS {
@@ -359,11 +366,17 @@ pub fn reply(tid: usize, word: u64) -> bool {
         let _l = crate::sync::sched_lock();
         let t = task_mut(tid);
         target = t.pending_reply_to;
+        let seq = t.pending_reply_seq;
         // Consume the reply capability (one-shot, seL4 tcbReply): a second reply
         // has nowhere to go.
         t.pending_reply_to = -1;
         t.pending_reply_ep = 0;
+        t.pending_reply_seq = 0;
         if target < 0 {
+            return false;
+        }
+        if seq != 0 && task(target as usize).call_seq != seq {
+            // The caller has moved on (timed out and started a new Call).
             return false;
         }
         // Deliver straight into the waiting caller's reply slot and wake it.
@@ -376,10 +389,49 @@ pub fn reply(tid: usize, word: u64) -> bool {
         if ct.call_server == tid as i16 { ct.call_server = -1; }
         if ct.state == ST_BLOCKED && ct.blk_kind == BLK_REPLY {
             ct.blk_kind = 0;
+            ct.faulting = false;
             ct.state = ST_RUNNABLE;
             rq_enqueue_locked(caller);
         }
     }
+    true
+}
+
+/// Reply through a saved one-shot Reply capability object (`reply_obj` is the
+/// Reply object id). Validated: the object must target a caller still blocked
+/// in BLK_REPLY for the same Call sequence. On success the caller is woken with
+/// the reply and the Reply object is consumed (destroyed, revoking its caps).
+/// Returns true if the reply was delivered.
+pub fn reply_via_obj(tid: usize, reply_obj: u64, word: u64) -> bool {
+    let (caller_i, seq) = match crate::object::reply_obj_info(reply_obj) {
+        Some(v) => v,
+        None => return false,
+    };
+    if caller_i < 0 { return false; }
+    let caller = caller_i as usize;
+    if caller == 0 || caller >= MAX_TASKS { return false; }
+    let mut msg = Msg::one(word);
+    {
+        let _l = crate::sync::sched_lock();
+        let ct = task(caller);
+        if ct.call_seq != seq || ct.state != ST_BLOCKED || ct.blk_kind != BLK_REPLY {
+            return false;
+        }
+        msg.badge = 0;
+        msg.reply_to = -1;
+        deliver(tid, caller, &msg);
+        let ct = task_mut(caller);
+        if ct.call_server == tid as i16 { ct.call_server = -1; }
+        ct.blk_kind = 0;
+        ct.faulting = false;
+        ct.state = ST_RUNNABLE;
+        // The caller is blocked, so enqueueing it for its pinned core is always
+        // safe (it will be picked up on that core's next schedule).
+        rq_enqueue_locked(caller);
+        task_mut(caller).call_server = -1;
+    }
+    // Consume the one-shot Reply object: revoke its caps and free it.
+    let _ = crate::object::destroy(reply_obj);
     true
 }
 
@@ -406,11 +458,13 @@ pub fn reply_recv(tid: usize, recv_ep: u64, word: u64, nwords: usize) -> u64 {
         let t = task_mut(tid);
         let target = t.pending_reply_to;
         let rep_ep = t.pending_reply_ep;
+        let seq = t.pending_reply_seq;
         t.pending_reply_to = -1;
         t.pending_reply_ep = 0;
+        t.pending_reply_seq = 0;
         let mut handoff: Option<usize> = None;
         let _ = rep_ep;
-        if target >= 0 {
+        if target >= 0 && (seq == 0 || task(target as usize).call_seq == seq) {
             let caller = target as usize;
             m.badge = 0;
             m.reply_to = -1;
@@ -419,6 +473,7 @@ pub fn reply_recv(tid: usize, recv_ep: u64, word: u64, nwords: usize) -> u64 {
             if ct.call_server == tid as i16 { ct.call_server = -1; }
             if ct.state == ST_BLOCKED && ct.blk_kind == BLK_REPLY {
                 ct.blk_kind = 0;
+                ct.faulting = false;
                 ct.state = ST_RUNNABLE;
                 // Direct hand-off is only safe when the caller is pinned to THIS
                 // core (then it has already switched out to us, its kctx is
@@ -443,8 +498,12 @@ pub fn reply_recv(tid: usize, recv_ep: u64, word: u64, nwords: usize) -> u64 {
                 clear_queue_slot(sid, true);
                 let sm = task(sid).msg;
                 deliver(sid, tid, &sm);
-                wake(sid);
-                    taken = Some(task(tid).result);
+                // A Caller (BLK_REPLY) must NOT be woken here: it waits for the
+                // REPLY, not for its request to be accepted (same rule as recv_words).
+                if task(sid).blk_kind != BLK_REPLY {
+                    wake(sid);
+                }
+                taken = Some(task(tid).result);
             } else {
                 task_mut(tid).msg_nwords = nwords.min(MSG_WORDS);
                 ep(recv_ep).receivers.push(tid);
@@ -516,6 +575,8 @@ pub fn call_expect_timeout(
     // A fresh Call starts in the OK state; the kernel stamps an error status only
     // if the peer dies or the deadline fires before a reply arrives.
     task_mut(tid).call_status = CALL_STATUS_OK;
+    let prev_seq = task(tid).call_seq;
+    task_mut(tid).call_seq = prev_seq.wrapping_add(1);
     task_mut(tid).call_deadline = if timeout_ticks == 0 {
         0
     } else {

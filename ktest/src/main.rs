@@ -52,6 +52,7 @@ const CAP_FIND_NAME: u32 = 0x1006;
 const CAP_OBJID: u32 = 0x1007;
 const CAP_LAST: u32 = 0x1008;
 const CAP_COUNT: u32 = 0x1009;
+const CAP_REPLY: u32 = 0x100a;
 
 // Root methods
 const OBJ_CREATE: u32 = 40;
@@ -65,6 +66,8 @@ const TCB_DISABLE_FPU: u32 = 64;
 const TCB_SET_AFFINITY: u32 = 65;
 const TCB_CPU_COUNT: u32 = 66;
 const TCB_CORE_ID: u32 = 67;
+const TCB_SAVE_CALLER: u32 = 68;
+const TCB_SET_FAULT_ENDPOINT: u32 = 69;
 const TCB_THREAD_CREATE: u32 = 16;
 const TCB_THREAD_PARK: u32 = 17;
 const TCB_THREAD_UNPARK: u32 = 18;
@@ -134,6 +137,7 @@ const OT_SHAREDPAGE: u64 = 1;
 const OT_NOTIFICATION: u64 = 5;
 const OT_FRAME: u64 = 6;
 const OT_VSPACE: u64 = 7;
+const OT_REPLY: u64 = 8;
 
 // Untyped retype types
 const RT_FRAME: u64 = 0;
@@ -407,6 +411,80 @@ pub extern "C" fn call_server_mem(_arg: u64) -> ! {
             let w = sys1(SYS_RECV, req);
             sys1(SYS_REPLY, w.wrapping_add(1));
         }
+    }
+}
+
+/// Old server for the stale-reply test: receives from endpoint SHARED_BUF[0],
+/// saves the caller's reply cap (SHARED_BUF[8]=1), then waits until the new
+/// server has saved the new caller cap (SHARED_BUF[13]), then tries its stale
+/// cap: must fail (caller's call_seq changed). Records the result in
+/// SHARED_BUF[12] and sets SHARED_BUF[14]=1.
+#[no_mangle]
+pub extern "C" fn stale_old_server(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let req = SHARED_BUF[0];
+        let _w = sys1(SYS_RECV, req);
+        let rslot = invoke0(inv_root(TCB_SAVE_CALLER));
+        SHARED_BUF[8] = 1;
+        // Wait until the new server has received the NEW Call and saved its
+        // reply cap (caller now blocked in the new Call, new call_seq).
+        let mut spins = 0u64;
+        while SHARED_BUF[13] == 0 && spins < 2_000_000 { sys0(SYS_YIELD); spins += 1; }
+        let rcall2 = if rslot != u64::MAX {
+            invoke2(inv(rslot, CAP_REPLY), 556, 0)
+        } else { u64::MAX };
+        SHARED_BUF[12] = rcall2;
+        SHARED_BUF[14] = 1;
+        loop { sys0(SYS_YIELD); }
+    }
+}
+
+/// New server for the stale-reply test: receives the NEW Call, saves its reply
+/// cap (SHARED_BUF[13]=1), waits for the old server's stale attempt
+/// (SHARED_BUF[14]), then replies through its own cap: must succeed.
+#[no_mangle]
+pub extern "C" fn stale_new_server(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let req = SHARED_BUF[1];
+        let w = sys1(SYS_RECV, req);
+        let rslot = invoke0(inv_root(TCB_SAVE_CALLER));
+        SHARED_BUF[13] = 1;
+        let mut spins = 0u64;
+        while SHARED_BUF[14] == 0 && spins < 2_000_000 { sys0(SYS_YIELD); spins += 1; }
+        let rcall = if rslot != u64::MAX {
+            invoke2(inv(rslot, CAP_REPLY), w.wrapping_add(100), 0)
+        } else { u64::MAX };
+        SHARED_BUF[13] = rcall;
+        SHARED_BUF[15] = 1;
+        loop { sys0(SYS_YIELD); }
+    }
+}
+
+/// Server thread for the Reply-object test: receives a Call on the endpoint in
+/// SHARED_WORD, saves the reply capability (TCB_SaveCaller -> Reply cap in its
+/// own table), stores the reply cap slot into SHARED_BUF[8], then replies via
+/// CAP_REPLY on that cap. A second CAP_REPLY attempt must fail (one-shot).
+#[no_mangle]
+pub extern "C" fn savecaller_server(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let req = SHARED_WORD & 0xffff_ffff;
+        let w = sys1(SYS_RECV, req);
+        let rslot = invoke0(inv_root(TCB_SAVE_CALLER));
+        SHARED_BUF[8] = rslot;
+        let rcall = if rslot != u64::MAX {
+            invoke2(inv(rslot, CAP_REPLY), w.wrapping_add(100), 0)
+        } else { u64::MAX };
+        SHARED_BUF[9] = rcall;
+        // Second reply through the consumed Reply cap must fail.
+        let rcall2 = if rslot != u64::MAX {
+            invoke2(inv(rslot, CAP_REPLY), 999, 0)
+        } else { u64::MAX };
+        SHARED_BUF[10] = rcall2;
+        SHARED_BUF[7] = 1;
+        loop { sys0(SYS_YIELD); }
     }
 }
 
@@ -967,6 +1045,83 @@ unsafe fn main() -> ! {
     let reply2 = sys3(SYS_CALL, c_id, r_id, 200);
     check(reply2 == 201, "call_reply_second");
     check(invoke1(inv_root(TCB_TASK_KILL), tid3) == 0, "call_server_kill");
+
+    // 5a2) Reply capability as a first-class object (seL4 MCS reply_t):
+    //      the server saves the caller binding via TCB_SaveCaller and replies
+    //      through the saved Reply cap (CAP_REPLY). One-shot: a second use of
+    //      the consumed cap fails.
+    {
+        let ep_sv = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let sv_req = invoke0(inv(ep_sv, CAP_OBJID));
+        let ep_sv_r = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let sv_rep = invoke0(inv(ep_sv_r, CAP_OBJID));
+        SHARED_WORD = sv_req;
+        SHARED_BUF[7] = 0; SHARED_BUF[8] = 0; SHARED_BUF[9] = u64::MAX; SHARED_BUF[10] = 0;
+        let tsv = new_thread(savecaller_server as usize as u64);
+        check(tsv != 0 && tsv != u64::MAX, "savecaller_thread_create");
+        check(wait_blocked(tsv), "savecaller_thread_parked");
+        let _ = invoke3(inv(ep_sv, CAP_COPY), tsv, R_RECV, 0);
+        // Server needs a reply endpoint cap only for the Call authorization;
+        // the reply itself goes through the saved Reply object.
+        let _ = invoke3(inv(ep_sv_r, CAP_COPY), tsv, R_SEND | R_RECV, 0);
+        thread_unpark(tsv);
+        let r = sys3(SYS_CALL, sv_req, sv_rep, 7);
+        check(r == 107, "savecaller_reply_via_obj");
+        // Wait for server to record its slot/result state.
+        let mut spins = 0u64;
+        while SHARED_BUF[7] == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
+        check(SHARED_BUF[8] != u64::MAX, "savecaller_returns_cap");
+        check(SHARED_BUF[9] == 0, "savecaller_cap_reply_ok");
+        check(SHARED_BUF[10] == u64::MAX, "savecaller_second_reply_fails");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), tsv);
+    }
+
+    // 5a3) Stale Reply object across a NEW Call from the SAME caller: the old
+    //      server saved a Reply cap for an earlier Call (seq N). The caller
+    //      timed out and started a new Call (seq N+1) to another server. The
+    //      stale Reply cap must be rejected (seL4: the reply cap belongs to one
+    //      specific call), while the new server's saved cap replies fine.
+    {
+        let ep_old = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let old_req = invoke0(inv(ep_old, CAP_OBJID));
+        let ep_oldr = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let old_rep = invoke0(inv(ep_oldr, CAP_OBJID));
+        let ep_new = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let new_req = invoke0(inv(ep_new, CAP_OBJID));
+        let ep_newr = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let new_rep = invoke0(inv(ep_newr, CAP_OBJID));
+        for k in 7..16 { SHARED_BUF[k] = 0; }
+        SHARED_BUF[0] = old_req; SHARED_BUF[1] = new_req;
+        let told = new_thread(stale_old_server as usize as u64);
+        check(told != 0 && told != u64::MAX, "stale_old_server_create");
+        check(wait_blocked(told), "stale_old_server_parked");
+        let _ = invoke3(inv(ep_old, CAP_COPY), told, R_RECV, 0);
+        let _ = invoke3(inv(ep_oldr, CAP_COPY), told, R_SEND | R_RECV, 0);
+        thread_unpark(told);
+        // First Call to the old server times out (it saves the cap but waits).
+        let to = sys4(SYS_CALL_TIMEOUT, old_req, old_rep, 5, 3);
+        check(to == u64::MAX && sys0(SYS_CALL_STATUS) == 2, "stale_call_timed_out");
+        let mut spins = 0u64;
+        while SHARED_BUF[8] == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
+        check(SHARED_BUF[8] == 1, "stale_old_server_saved_cap");
+        // Start the new server, then do a new Call (new call_seq) from the SAME
+        // calling task. The old server tries its stale cap while we are blocked
+        // in the new Call.
+        let tnew = new_thread(stale_new_server as usize as u64);
+        check(tnew != 0 && tnew != u64::MAX, "stale_new_server_create");
+        check(wait_blocked(tnew), "stale_new_server_parked");
+        let _ = invoke3(inv(ep_new, CAP_COPY), tnew, R_RECV, 0);
+        let _ = invoke3(inv(ep_newr, CAP_COPY), tnew, R_SEND | R_RECV, 0);
+        thread_unpark(tnew);
+        let r = sys3(SYS_CALL, new_req, new_rep, 77);
+        check(r == 177, "stale_new_call_replied");
+        spins = 0;
+        while SHARED_BUF[15] == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
+        check(SHARED_BUF[12] == u64::MAX, "stale_old_reply_cap_rejected");
+        check(SHARED_BUF[13] == 0, "stale_new_reply_cap_ok");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), told);
+        let _ = invoke1(inv_root(TCB_TASK_KILL), tnew);
+    }
 
     // 5b) ReplyRecv server (SYS_REPLY_RECV) serves two sequential Callers.
     let ep_rr = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
@@ -1578,6 +1733,35 @@ unsafe fn main() -> ! {
             check(invoke1(inv_root(TCB_TASK_START), t_f) == 1, "huge_fresh_start");
             let ec_f = sys1(SYS_WAIT, t_f);
             check(ec_f == 0x1111, "huge_fresh_user_write_read");
+        }
+
+        // 17d3) seL4 fault endpoint: a task's fault is delivered as a one-shot
+        // IPC Call to a receiver waiting on the fault endpoint (message =
+        // [type, addr, rip, err]); the handler replies via the reply
+        // capability and the task resumes (and refaults on the same instruction
+        // until killed).
+        {
+            let ep_f = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+            check(ep_f != u64::MAX, "faultep_endpoint_create");
+            let ep_fid = invoke0(inv(ep_f, CAP_OBJID));
+            let (vs_fe, t_fe) = make_vspace_task(mc::FAULT);
+            check(vs_fe != u64::MAX && t_fe != u64::MAX && t_fe != 0, "faultep_task_create");
+            check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), t_fe, ep_f) == 0, "faultep_set");
+            check(invoke1(inv_root(TCB_TASK_START), t_fe) == 1, "faultep_task_start");
+            let mut out = [0u64; 8];
+            let n = sys3(SYS_RECVV, ep_fid, (&raw mut out) as u64, 8) as usize;
+            check(n == 4, "faultep_msg_len");
+            check(out[0] == 1 || out[0] == 2, "faultep_msg_type");
+            check(out[1] == arch::UNMAPPED_VA, "faultep_msg_addr");
+            // rip is the faulting store instruction inside the FAULT stub (its
+            // offset within the stub is arch-specific).
+            check(out[2] >= arch::CODE_VA && out[2] < arch::CODE_VA + 32, "faultep_msg_rip");
+            check(out[3] != 0, "faultep_msg_err");
+            // Reply to the faulting task: it resumes and re-executes the fault.
+            check(sys1(SYS_REPLY, 0) == 0, "faultep_reply_ok");
+            let n2 = sys3(SYS_RECVV, ep_fid, (&raw mut out) as u64, 8) as usize;
+            check(n2 == 4 && out[1] == arch::UNMAPPED_VA, "faultep_refault_delivered");
+            check(invoke1(inv_root(TCB_TASK_KILL), t_fe) == 0, "faultep_task_kill");
         }
 
         // 17e) 4 KiB COW data plane: map a shared 4K Frame RW in the child,

@@ -44,6 +44,10 @@ pub enum ObjType {
     /// A virtualization CPU object (VMX): VMCS + VMXON + bitmaps + host stack.
     /// The capability is the only authority to run/vmwrite this vCPU.
     Vcpu,
+    /// A one-shot reply capability object (seL4 MCS `reply_t`): saved by a
+    /// server from the last received Call (`TCB_SaveCaller`) so the reply
+    /// binding becomes a first-class, transferable, revocable capability.
+    Reply,
 }
 
 #[derive(Clone, Copy)]
@@ -89,6 +93,12 @@ struct Entry {
     /// PTEs may still be present in some task -> aliasing and spurious #PF. A fresh
     /// monotonic slot per region guarantees distinct VAs for the life of the system.
     va_slot: u32,
+    /// Reply object: the caller tid this reply capability targets, and the caller's
+    /// call sequence number at the time the binding was saved (a later Call from the
+    /// same caller has a different seq, so a stale saved reply cap cannot deliver
+    /// into an unrelated call).
+    reply_to: i16,
+    reply_seq: u64,
 }
 
 const DEAD: Entry = Entry {
@@ -106,6 +116,8 @@ const DEAD: Entry = Entry {
     tcb_stack: 0,
     sc_budget: 0,
     sc_period: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: 0,
+    reply_to: -1,
+    reply_seq: 0,
 };
 
 /// The object table: a lazily-grown heap vector of Entry (id-indexed). This removes
@@ -315,8 +327,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                             live: true, ty: ObjType::Frame, frame: f, mmio_base: 0, mmio_len: 0,
                             pending: 0, waiter: -1, irq: 255, from_untyped: false,
                             tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
-                            frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
-                        };
+                            frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
                 }
@@ -335,13 +346,17 @@ pub fn create(ty: ObjType) -> Option<u64> {
                             live: true, ty: ObjType::VSpace, frame: 0, mmio_base: root, mmio_len: 0,
                             pending: 0, waiter: -1, irq: 255, from_untyped: false,
                             tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
-                            frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
-                        };
+                            frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
                 }
             }
             None
+        }
+        ObjType::Reply => {
+            // A Reply object is pure metadata (no physical frame): caller tid and
+            // call sequence are filled by TCB_SaveCaller.
+            create_full(ObjType::Reply, 0, 0)
         }
         _ => create_full(ty, 0, 0),
     }
@@ -359,8 +374,7 @@ pub fn create_vcpu() -> Option<u64> {
                 (*objs())[i] = Entry {
                     live: true, ty: ObjType::Vcpu, frame: 0, mmio_base: h, mmio_len: 0,
                     pending: 0, waiter: -1, irq: 255, from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
-                };
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -531,8 +545,7 @@ pub fn create_untyped(pages: usize) -> Option<u64> {
                     waiter: -1,
                     irq: 255,
                     from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
-                };
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -615,8 +628,7 @@ pub fn untyped_retype_frame_sized(untyped_id: u64, offset: u64, size: u64) -> Op
                     waiter: -1,
                     irq: 255,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: size, tlb_gen: 0, va_slot: 0,
-                };
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: size, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -694,8 +706,7 @@ pub fn untyped_retype_region(untyped_id: u64, offset: u64, pages: usize) -> Opti
                     waiter: -1,
                     irq: 255,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(),
-                };
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -777,8 +788,7 @@ fn retype_metadata_obj(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64>
                     waiter: -1,
                     irq: 255,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
-                };
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -893,8 +903,7 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
                     waiter: -1,
                     irq: 255,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
-                };
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -1126,6 +1135,15 @@ pub fn vspace_map_frame_into_root(root: u64, frame_id: u64, vaddr: u64, size: u6
 /// cleared.
 pub fn vspace_unmap(vspace_id: u64, frame_id: u64) -> u64 {
     let root = match vspace_root(vspace_id) { Some(r) => r, None => return 0 };
+    vspace_unmap_in_root(root, frame_id)
+}
+
+/// Unmap `frame_id`'s physical mappings from a raw page-table root, dropping
+/// the frame mapping refs and performing a synchronous TLB shootdown when any
+/// mapping was removed. Shared by VSPACE_UNMAP_FRAME and UNMAP_FRAME so no unmap
+/// path can skip revocation semantics.
+pub fn vspace_unmap_in_root(root: u64, frame_id: u64) -> u64 {
+    if root == 0 { return 0; }
     let phys = match frame_info(frame_id) { Some(p) => p, None => return 0 };
     let sz = frame_size(frame_id);
     let n = crate::arch::unmap_frame_sized(root, phys, sz) as u64;
@@ -1326,8 +1344,7 @@ pub fn untyped_split(parent_id: u64, offset: u64, pages: usize) -> Option<u64> {
                     waiter: -1,
                     irq: 255,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
-                };
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -1401,8 +1418,7 @@ pub fn create_region(pages: usize) -> Option<u64> {
                     // A pool-carved region doesn't free its pages on destroy (the
                     // root untyped owns them; root untyped is permanent).
                     from_untyped,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(),
-                };
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -1499,8 +1515,7 @@ pub fn create_region_scatter(pages: usize) -> Option<u64> {
                     waiter: -1,
                     irq: 255,
                     from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(),
-                };
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0 };
                 (*rframes())[i] = frames;
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -1546,8 +1561,7 @@ pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
             if !(*objs())[i].live {
                 (*objs())[i] = Entry {
                     live: true, ty, frame, mmio_base, mmio_len,
-                    pending: 0, waiter: -1, irq: 255, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
-                };
+                    pending: 0, waiter: -1, irq: 255, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0 };
                 if ty == ObjType::Endpoint {
                     if !ensure_epq(i) { (*objs())[i].live = false; return None; }
                     let q = alloc_ep_queue();
@@ -1599,6 +1613,32 @@ pub fn endpoint_queue_by_index(i: usize) -> Option<&'static mut crate::sched::En
     unsafe {
         let p = (*epq())[i];
         if p.is_null() { None } else { Some(&mut *p) }
+    }
+}
+
+/// Fill a freshly-created Reply object with its target caller and call sequence.
+pub fn reply_obj_set(id: u64, caller: i16, seq: u64) -> bool {
+    match idx(id) {
+        Some(i) => unsafe {
+            if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply {
+                (*objs())[i].reply_to = caller;
+                (*objs())[i].reply_seq = seq;
+                true
+            } else { false }
+        },
+        None => false,
+    }
+}
+
+/// (caller tid, call sequence) of a live Reply object.
+pub fn reply_obj_info(id: u64) -> Option<(i16, u64)> {
+    match idx(id) {
+        Some(i) => unsafe {
+            if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply && (*objs())[i].reply_to >= 0 {
+                Some(((*objs())[i].reply_to, (*objs())[i].reply_seq))
+            } else { None }
+        },
+        None => None,
     }
 }
 

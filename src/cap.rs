@@ -59,6 +59,8 @@ pub enum ObjKind {
     VSpace(u64),
     /// A VMX vCPU object (VMCS + supporting pages); capability = authority to run.
     Vcpu(u64),
+    /// A one-shot reply capability object (seL4 MCS reply_t).
+    Reply(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -101,6 +103,7 @@ impl ObjKind {
             ObjKind::SchedContext(x) => x == id,
             ObjKind::VSpace(x) => x == id,
             ObjKind::Vcpu(x) => x == id,
+            ObjKind::Reply(x) => x == id,
             ObjKind::Frame(_) | ObjKind::ClockPage | ObjKind::Empty => false,
         }
     }

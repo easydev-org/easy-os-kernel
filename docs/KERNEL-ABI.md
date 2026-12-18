@@ -238,6 +238,9 @@ installs one leaf PTE for it.
   blocks), preserving physical backing, permissions and NX/UXN bits; the
   backing Frame's mapping refcount is adjusted so per-page unmaps release it
   only when the last leaf is gone. No operation ever splits implicitly.
+- `UNMAP_FRAME` / `VSPACE_UNMAP_FRAME` both go through the same root-level
+  unmap that drops frame mapping refs AND performs the synchronous TLB
+  shootdown (an earlier `UNMAP_FRAME` path bypassed both).
 - `VSPACE_UNMAP` / `VSPACE_UNMAP_FRAME` / `VSPACE_PROTECT` operate on the leaf
   covering the address, including huge leaves (a single huge leaf is removed /
   its permission bits updated; TLB is invalidated via the same mutation path
@@ -349,13 +352,35 @@ its previous contents.
   along. (`SYS_SENDV`/`SYS_RECVV` for word arrays; `SYS_SEND`/`SYS_RECV` remain
   single-word compatible.)
   - **Reply capability (seL4 `tcbReply`).** A `Call` installs a one-shot reply
-    capability on the server TCB (`pending_reply_to`/`pending_reply_ep`): the
-    server may reply only to that caller and only once (`SYS_REPLY` /
-    `SYS_REPLY_RECV` consume it). The caller blocks in `BLK_REPLY` and is not
-    queued on the reply endpoint; if the request is not yet received it sits on
-    the send endpoint's sender queue. Timeout (`SYS_CALL_TIMEOUT`) or the
-    server's death revokes the reply capability; the caller returns `u64::MAX`
-    with `CALL_STATUS_TIMEOUT` / `CALL_STATUS_PEER_DIED`.
+    capability on the server TCB (`pending_reply_to`/`pending_reply_ep`, plus the
+    caller's call sequence `pending_reply_seq`): the server may reply only to
+    that caller and only once (`SYS_REPLY` / `SYS_REPLY_RECV` consume it). The
+    caller blocks in `BLK_REPLY` and is not queued on the reply endpoint; if the
+    request is not yet received it sits on the send endpoint's sender queue.
+    Timeout (`SYS_CALL_TIMEOUT`) or the server's death revokes the reply
+    capability; the caller returns `u64::MAX` with `CALL_STATUS_TIMEOUT` /
+    `CALL_STATUS_PEER_DIED`.
+  - **Reply object (seL4 MCS `reply_t`).** `TCB_SAVE_CALLER` (root method 68)
+    turns the server's implicit one-shot reply binding into a first-class
+    `Reply(id)` object capability in its own cap table; `CAP_REPLY` (cap method
+    0x100a) delivers the reply through it and consumes/destroys the object
+    (one-shot). The object records the caller tid and the caller's `call_seq` at
+    save time: a reply through a saved cap is rejected unless the caller is still
+    blocked in `BLK_REPLY` for that exact call sequence, so a stale saved cap
+    can never deliver into a later, unrelated Call. `Reply` objects are ordinary
+    capabilities (derivable, transferable, revocable via the MDB tree).
+  - **Fault endpoint (seL4 fault endpoint).** `TCB_SET_FAULT_ENDPOINT`
+    (root method 69; `tid, endpoint cap slot`, `u64::MAX` clears) registers an
+    Endpoint as a TCB's fault endpoint. A fault in that task is delivered as a
+    one-shot IPC Call to the receiver blocked on the endpoint: message words
+    `[kind (1=VMFault, 2=user exception), addr, rip, err]`, with the reply
+    capability installed on the handler's TCB. The faulting task parks in the
+    same reply-capability state as a Caller. The handler either replies
+    (`SYS_REPLY` / `TCB_SAVE_CALLER` + `CAP_REPLY`) to resume the task at the
+    faulting instruction, or `TCB_TASK_RESUME` (permitted for the reply-cap
+    holder) / `TCB_TASK_KILL`. `TCB_FAULT_INFO` is readable by the parent or the
+    fault handler. The older supervisor + shared trap-frame delegation remains
+    for linuxserver syscall delegation.
   - **Endpoint destruction aborts waiters.** Destroying an endpoint
     (`SYS_OBJ_DESTROY` / last-cap revocation) wakes every blocked sender and
     receiver with `u64::MAX` and revokes all caps to it.

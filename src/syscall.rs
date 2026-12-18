@@ -60,6 +60,8 @@ pub const CAP_M_FIND_NAME: u32 = 0x1006;
 pub const CAP_M_OBJID: u32 = 0x1007;
 pub const CAP_M_LAST: u32 = 0x1008;
 pub const CAP_M_COUNT: u32 = 0x1009;
+/// Reply through a saved one-shot Reply capability (invoked on a Reply cap).
+pub const CAP_M_REPLY: u32 = 0x100a;
 
 pub const TCB_M_CONFIGURE: u32 = 10;
 pub const TCB_M_BIND_RUN: u32 = 11;
@@ -77,6 +79,12 @@ pub const TCB_M_DISABLE_FPU: u32 = 64;
 pub const TCB_M_SET_AFFINITY: u32 = 65; // (tid, cpu) pin task to core (0xff = pooled)
 pub const TCB_M_CPU_COUNT: u32 = 66;    // () -> number of online cores
 pub const TCB_M_CORE_ID: u32 = 67;      // () -> core the caller is running on
+/// Save the one-shot reply capability of the last received Call into a new
+/// first-class Reply object in the caller's cap table (seL4 TCB_SaveCaller).
+pub const TCB_M_SAVE_CALLER: u32 = 68; // () -> reply cap slot or u64::MAX
+/// Register an Endpoint as a TCB's fault endpoint (seL4 TCB_SetFaultEndpoint).
+pub const TCB_M_SET_FAULT_ENDPOINT: u32 = 69; // (tid, endpoint cap slot; u64::MAX clears)
+/// Register an Endpoint as a TCB's fault endpoint (seL4 TCB_SetFaultEndpoint).
 pub const TCB_M_RESUME_WAIT: u32 = 60;
 pub const TCB_M_THREAD_CREATE: u32 = 16;
 pub const TCB_M_THREAD_PARK: u32 = 17;
@@ -252,6 +260,9 @@ pub const OP_VSPACE_SPLIT: u64 = 153;
 pub const OP_SET_AFFINITY: u64 = 154;
 pub const OP_CPU_COUNT: u64 = 155;
 pub const OP_CORE_ID: u64 = 156;
+pub const OP_SAVE_CALLER: u64 = 157;
+pub const OP_REPLY_CAP: u64 = 158;
+pub const OP_SET_FAULT_ENDPOINT: u64 = 159;
 
 /// Per-CPU syscall counts (plain, lock-free).
 pub static mut SYSCALLS_PERCPU: [u64; crate::smp::MAX_CPUS] = [0; crate::smp::MAX_CPUS];
@@ -476,6 +487,8 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             TCB_M_SET_AFFINITY => op(tid, OP_SET_AFFINITY, a1, a2, 0, 0, 0),
             TCB_M_CPU_COUNT => op(tid, OP_CPU_COUNT, 0, 0, 0, 0, 0),
             TCB_M_CORE_ID => op(tid, OP_CORE_ID, 0, 0, 0, 0, 0),
+            TCB_M_SAVE_CALLER => op(tid, OP_SAVE_CALLER, a1, 0, 0, 0, 0),
+            TCB_M_SET_FAULT_ENDPOINT => op(tid, OP_SET_FAULT_ENDPOINT, a1, a2, 0, 0, 0),
             _ => unknown_method(method),
         };
     }
@@ -492,6 +505,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         CAP_M_DERIVE => return op(tid, OP_CAP_DERIVE, slot as u64, a1, a2, a3, 0),
         CAP_M_REVOKE => return op(tid, OP_CAP_REVOKE, slot as u64, a1, a2, a3, 0),
         CAP_M_OBJID => return op(tid, OP_CAP_OBJID, slot as u64, a1, a2, a3, 0),
+        CAP_M_REPLY => return op(tid, OP_REPLY_CAP, slot as u64, a1, a2, a3, 0),
         _ => {}
     }
     match (kind, method) {
@@ -591,6 +605,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 5 => crate::object::ObjType::Notification,
                 6 => crate::object::ObjType::Frame,
                 7 => crate::object::ObjType::VSpace,
+                8 => crate::object::ObjType::Reply,
                 _ => crate::object::ObjType::SharedPage,
             };
             let rights = crate::cap::Rights(a1 as u8);
@@ -608,6 +623,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         crate::object::ObjType::SchedContext => crate::cap::ObjKind::SchedContext(id),
                         crate::object::ObjType::VSpace => crate::cap::ObjKind::VSpace(id),
                         crate::object::ObjType::Vcpu => crate::cap::ObjKind::Vcpu(id),
+                        crate::object::ObjType::Reply => crate::cap::ObjKind::Reply(id),
                     };
                     match unsafe { sched::task_mut_ref(tid).caps.mint(kind, rights, 0) } {
                         Some(slot) => {
@@ -1173,6 +1189,24 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 }
             }
         }
+        OP_SET_FAULT_ENDPOINT => {
+            // a0 = target tid, a1 = caller's Endpoint cap slot (u64::MAX clears).
+            let target = a0 as usize;
+            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) { return u64::MAX; }
+            if a1 == u64::MAX {
+                if sched::set_fault_endpoint(target, 0) { 0 } else { u64::MAX }
+            } else {
+                match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                    Some(c) => match c.kind {
+                        crate::cap::ObjKind::Endpoint(eid) => {
+                            if sched::set_fault_endpoint(target, eid) { 0 } else { u64::MAX }
+                        }
+                        _ => u64::MAX,
+                    },
+                    None => u64::MAX,
+                }
+            }
+        }
         OP_SET_SUPERVISOR => {
             // rdi = child tid, rsi = caller's slot of the fault Notification cap.
             let child = a0 as usize;
@@ -1185,8 +1219,13 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_FAULT_INFO => {
             // rdi = faulted tid, rsi = user ptr to [u64;3] (addr,rip,err).
-            // Only the faulted task's supervisor or owner may inspect its fault.
-            if !may_control(tid, a0 as usize) { return 0; }
+            // The faulted task's parent OR the handler currently holding its
+            // fault reply capability (fault endpoint receiver) may inspect it.
+            let ftarget = a0 as usize;
+            let is_handler = ftarget != 0 && ftarget < sched::MAX_TASKS
+                && sched::task_ref(ftarget).call_server == tid as i16
+                && sched::task_ref(ftarget).faulting;
+            if !is_handler && !may_control(tid, ftarget) { return 0; }
             match sched::fault_info(a0 as usize) {
                 Some((addr, rip, err)) => {
                     let words = [addr, rip, err];
@@ -1290,6 +1329,47 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             } else {
                 sched::set_priority(target, p);
                 0
+            }
+        }
+        OP_SAVE_CALLER => {
+            // Turn the caller's pending one-shot reply binding (from the last
+            // received Call) into a first-class Reply object cap in its own
+            // table. seL4 TCB_SaveCaller. Consumes the implicit binding.
+            let t = sched::task_mut_ref(tid);
+            if t.pending_reply_to < 0 { return u64::MAX; }
+            let caller = t.pending_reply_to;
+            let seq = t.pending_reply_seq;
+            t.pending_reply_to = -1;
+            t.pending_reply_ep = 0;
+            t.pending_reply_seq = 0;
+            match crate::object::create(crate::object::ObjType::Reply) {
+                Some(id) => {
+                    if !crate::object::reply_obj_set(id, caller, seq) { return u64::MAX; }
+                    match t.caps.mint(
+                        crate::cap::ObjKind::Reply(id),
+                        crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT,
+                        0,
+                    ) {
+                        Some(slot) => slot as u64,
+                        None => u64::MAX,
+                    }
+                }
+                None => u64::MAX,
+            }
+        }
+        OP_REPLY_CAP => {
+            // a0 = Reply cap slot, a1 = reply word. Validates the cap and the
+            // still-pending Call (same caller + call sequence), delivers the
+            // reply and consumes the Reply object (one-shot).
+            let slot = a0 as usize;
+            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                Some(c) if c.kind != crate::cap::ObjKind::Empty => match c.kind {
+                    crate::cap::ObjKind::Reply(rid) => {
+                        if sched::reply_via_obj(tid, rid, a1) { 0 } else { u64::MAX }
+                    }
+                    _ => u64::MAX,
+                },
+                _ => u64::MAX,
             }
         }
         OP_REPLY => {
@@ -1441,18 +1521,14 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // mappings cleared.
             match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::Frame(fid) => match crate::object::frame_info(fid) {
-                        Some(phys) => {
-                            let cr3 = unsafe { sched::task_mut_ref(tid).cr3 };
-                            let sz = crate::object::frame_size(fid);
-                            if cr3 == 0 { u64::MAX } else {
-                                let n = crate::arch::unmap_frame_sized(cr3, phys, sz) as u64;
-                                for _ in 0..n { crate::object::frame_unmap_ref(fid); }
-                                n
-                            }
-                        }
-                        None => u64::MAX,
-                    },
+                    crate::cap::ObjKind::Frame(fid) => {
+                        let cr3 = unsafe { sched::task_mut_ref(tid).cr3 };
+                        if cr3 == 0 { return u64::MAX; }
+                        // Goes through vspace_unmap_in_root: drops frame refs and
+                        // performs the synchronous TLB shootdown (revocation must
+                        // be globally effective before returning).
+                        crate::object::vspace_unmap_in_root(cr3, fid)
+                    }
                     _ => u64::MAX,
                 },
                 _ => u64::MAX,
@@ -1513,7 +1589,10 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_VSPACE_UNMAP_FRAME => {
             // a0 = VSpace cap slot, a1 = Frame cap slot -> unmap every mapping of
-            // that frame from the VSpace; returns count cleared.
+            // that frame from the VSpace; returns count cleared. Goes through
+            // object::vspace_unmap so frame refs are dropped AND a synchronous
+            // TLB shootdown is performed (the old direct arch::unmap_frame_sized
+            // skipped both).
             let vk = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) }.map(|c| c.kind);
             let fk = unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) }.map(|c| c.kind);
             match (vk, fk) {
@@ -1964,8 +2043,13 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_TCB_RESUME => {
             // a0 = tid: resume a task parked in a delegated syscall or fault.
+            // Allowed for the owner (may_control) or the fault-endpoint handler
+            // holding the task's reply capability.
             let target = a0 as usize;
-            if !may_control(tid, target) { return 0; }
+            let is_handler = target != 0 && target < sched::MAX_TASKS
+                && sched::task_ref(target).call_server == tid as i16
+                && sched::task_ref(target).faulting;
+            if !is_handler && !may_control(tid, target) { return 0; }
             if sched::resume_task(target) { 1 } else { 0 }
         }
         OP_TCB_RESUME_WAIT => {
