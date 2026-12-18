@@ -216,7 +216,7 @@ fn donate_sc_to_server_locked(caller: usize, rid: usize) -> bool {
 /// Return a donated SC from server `tid` (after it replies to its caller) to
 /// the donor recorded in sc_donated_from. The remaining budget the server did
 /// not use goes back to the caller (seL4: the SC is returned on Reply).
-fn return_donated_sc_locked(tid: usize) -> bool {
+pub(crate) fn return_donated_sc_locked(tid: usize) -> bool {
     let srv = task(tid);
     let donor = srv.sc_donated_from;
     if donor < 0 { return false; }
@@ -998,6 +998,13 @@ pub fn wake_sleepers() {
                     st.pending_reply_to = -1;
                     st.pending_reply_ep = 0;
                     st.pending_reply_seq = 0;
+                }
+                // If the server was holding this caller's donated SC for the
+                // timed-out Call, reclaim it back to the caller (otherwise the
+                // SC is lost: the server won't reply and the caller runs with
+                // no scheduling context while the server keeps it).
+                if st.sc_donated_from == i as i16 {
+                    let _ = return_donated_sc_locked(srv as usize);
                 }
             }
             let se = t.queued_send_ep;

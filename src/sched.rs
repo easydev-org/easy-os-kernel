@@ -1990,6 +1990,9 @@ pub fn kill_task(tid: usize) -> bool {
     let was_ep = t.blk_ep;
     let _ = was_ep;
     t.state = ST_DEAD;
+    // A dying server that holds a caller's donated scheduling context returns
+    // it to the donor (seL4: the SC is not lost when the server dies mid-Call).
+    let _ = crate::sched::ipc_block::return_donated_sc_locked(tid);
     if orphan >= 0 {
         let caller = orphan as usize;
         let ct = task_mut(caller);
