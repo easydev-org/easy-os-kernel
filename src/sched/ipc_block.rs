@@ -1053,7 +1053,7 @@ fn spawn_opts(image: &[u8], run: bool) -> Option<usize> {
                 let t = task_mut(i);
                 if t.state == ST_DEAD && t.cr3 != 0 && t.cr3 != active {
                     if !t.shared_vspace { paging::free_user_space(t.cr3); }
-                    free_kstack(t.kstack_phys);
+                    if t.tcb_obj == 0 { free_kstack(t.kstack_phys); }
                     t.cr3 = 0;
                     t.pcid = 0;
                     t.kstack_phys = 0;
@@ -1097,11 +1097,23 @@ pub fn give_cap(tid: usize, kind: ObjKind, rights: Rights, badge: u64) -> Option
 /// retype-minted objects, not merely bound to them as metadata.
 pub fn spawn_with_tcb(image: &[u8], tcb_id: u64, sc_id: u64) -> Option<usize> {
     let tid = spawn(image)?;
+    // A retyped TCB object owns its kernel stack (carved from the untyped):
+    // adopt it so the task runs on the object's stack instead of the PMM stack
+    // that spawn() allocated, then release the PMM stack.
+    let kphys = crate::object::tcb_kstack(tcb_id);
+    if kphys != 0 {
+        let old_phys = task(tid).kstack_phys;
+        crate::sched::init_task_kstack_on(tid, kphys);
+        if old_phys != 0 && old_phys != kphys {
+            // old PMM stack is no longer used; free it
+            crate::sched::free_kstack_pub(old_phys);
+        }
+    }
+    crate::object::tcb_set_tid(tcb_id, tid as i16);
     let (budget, period) = match crate::object::sc_config(sc_id) {
         Some(v) => v,
         None => return Some(tid),
     };
-    crate::object::tcb_set_tid(tcb_id, tid as i16);
     {
         let _l = crate::sync::SCHED.lock();
         let t = task_mut(tid);

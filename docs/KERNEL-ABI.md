@@ -317,7 +317,12 @@ instead of faulting in kernel mode.
   changed since the task last ran. `VSPACE_MAP`/`PROTECT` rights are
   `READ|WRITE`; `USER` is implied for any non-zero request.
 - **TCB** is owned by the task table; the creating task is its parent and may
-  control it (`may_control`).
+  control it (`may_control`). A retyped `Tcb` object (`UNTYPED_RETYPE` type 1)
+  consumes its metadata page **plus its 32 KiB kernel stack** from the same
+  Untyped (seL4: the TCB's stack is part of the object's untyped allocation; a
+  second retype overlapping those stack pages is refused). `TCB_BIND_RUN`
+  adopts the object's stack for the bound task; deleting the Tcb object
+  (`OBJ_DESTROY`) finalises the bound thread (kills it and revokes its caps).
 
 ## Rights (bitmask)
 

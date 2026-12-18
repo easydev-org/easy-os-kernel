@@ -12,14 +12,8 @@ extern crate alloc;
 mod cap;
 use cap::*;
 
-// Minimal host shim for the kernel `object` module that cap.rs references for the
-// endpoint-key index (only needed for high object-id endpoints; the property tests
-// use small static ids, so this is never actually hit).
-mod object {
-    pub fn endpoint_slot(_id: u64) -> Option<u16> {
-        None
-    }
-}
+// cap.rs is self-contained on the host (endpoint index is inline; no object
+// module dependency).
 
 fn rng(x: &mut u64) -> u64 {
     *x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -64,8 +58,27 @@ fn revoke_removes_subtree_keeps_siblings() {
     let c2 = t.derive(root, Rights::WRITE).unwrap();
     let g1 = t.derive(c1, Rights::READ).unwrap();
     let sib = t.mint(ObjKind::Endpoint(9), Rights::ALL, 0).unwrap();
-    // Revoke c1 → c1 + g1 gone; root, c2, sib remain.
-    let n = t.revoke(c1);
+    // MDB derivation tree is keyed by global capability ids: c1's children are
+    // those whose parent_id chain reaches c1.id (g1 here). Revoking c1 removes
+    // c1 + g1 in this table (the kernel walks other tables in revoke_cap_subtree).
+    let c1_id = t.cap_id_of(c1);
+    // Precompute the set of ids in c1's subtree (parent chain reaches c1_id).
+    let mut ids = alloc::vec::Vec::new();
+    for s in 0..t.capacity() {
+        if let Some(c) = t.get(s) { ids.push((c.id, c.parent_id)); }
+    }
+    let in_sub = |id: u64| {
+        let mut cur = id;
+        for _ in 0..64 {
+            if cur == c1_id { return true; }
+            match ids.iter().find(|(i, _)| *i == cur).map(|(_, p)| *p) {
+                Some(p) if p != 0 && p != cur => cur = p,
+                _ => return false,
+            }
+        }
+        false
+    };
+    let n = t.revoke_descendants(c1_id, &in_sub);
     assert_eq!(n, 2);
     assert!(t.get(c1).is_none());
     assert!(t.get(g1).is_none());

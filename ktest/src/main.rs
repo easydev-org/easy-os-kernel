@@ -1382,11 +1382,17 @@ unsafe fn main() -> ! {
     check(overlap == u64::MAX, "untyped_split_parent_overlap_refused");
 
     // 8c) Untyped retype of first-class TCB / SchedContext / VSpace objects.
+    // A TCB object consumes 1 metadata page + its 32 KiB kernel stack (8 pages)
+    // from the untyped (seL4: the TCB owns its kernel stack), so later objects
+    // must be carved at non-overlapping offsets.
     let utm = invoke1(inv_root(UNTYPED_CREATE), 16);
     check(utm != u64::MAX, "untyped_create_meta");
     let tcb = invoke3(inv(utm, UNTYPED_RETYPE), 0, RT_TCB, 0);
-    let sc = invoke3(inv(utm, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_SC, 0);
-    let vs_m = invoke3(inv(utm, UNTYPED_RETYPE), 2 * FRAME_SIZE_4K, RT_VSPACE, 0);
+    // Retyping a second TCB overlapping the first TCB's stack pages is refused.
+    let tcb_overlap = invoke3(inv(utm, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_TCB, 0);
+    check(tcb_overlap == u64::MAX, "tcb_kstack_overlap_refused");
+    let sc = invoke3(inv(utm, UNTYPED_RETYPE), 9 * FRAME_SIZE_4K, RT_SC, 0);
+    let vs_m = invoke3(inv(utm, UNTYPED_RETYPE), 10 * FRAME_SIZE_4K, RT_VSPACE, 0);
     check(tcb != u64::MAX && sc != u64::MAX && vs_m != u64::MAX, "untyped_retype_tcb_sc_vspace");
     check(invoke2(inv(tcb, TCB_CONFIGURE), arch::CODE_VA, arch::STACK_TOP) == 0, "tcb_configure");
     check(invoke2(inv(sc, SC_CONFIGURE), 5, 10) == 0, "sc_configure");
@@ -1425,7 +1431,14 @@ unsafe fn main() -> ! {
     // Bind retyped TCB+SC to this task and query ticks.
     check(invoke2(inv(tcb, TCB_BIND_RUN), sc, tid_tls) == 0, "tcb_bind_run");
     check(invoke1(inv_root(TCB_DISABLE_FPU), 0) == 0, "disable_fpu_self");
-    check(invoke1(inv_root(TCB_TASK_KILL), tid_tls) == 0, "tls_thread_kill");
+    // Deleting a TCB object finalises the thread bound to it (seL4 TCB
+    // finalise): the bound task is killed and its caps referencing the TCB are
+    // revoked.
+    let tcb_objid = invoke0(inv(tcb, CAP_OBJID));
+    check(tcb_objid != u64::MAX, "tcb_objid");
+    let tk_n = invoke1(inv_root(OBJ_DESTROY), tcb_objid);
+    check(tk_n != u64::MAX, "tcb_destroy_ok");
+    check(thread_state(tid_tls) == TASK_DEAD || thread_state(tid_tls) == TASK_UNUSED, "tcb_destroy_kills_bound_task");
     check(invoke1(inv_root(TCB_TASK_ALIVE), tid_tls) == 0, "task_alive_dead");
 
     // 10) Delegated syscall via shared trap-frame page.

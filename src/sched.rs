@@ -38,7 +38,7 @@ unsafe fn arch_idle_irq() {
 
 
 pub const MAX_TASKS: usize = 64;
-const KSTACK: usize = 32768;
+pub const KSTACK: usize = 32768;
 
 pub const ST_UNUSED: u8 = 0;
 pub const ST_RUNNABLE: u8 = 1;
@@ -908,6 +908,37 @@ fn free_kstack(phys: u64) {
     for p in 0..KSTACK_FRAMES {
         crate::pmm::free_frame(phys + (p * crate::pmm::FRAME_SIZE) as u64);
     }
+}
+
+/// Public wrapper to release a PMM kernel stack (used by spawn_with_tcb when
+/// switching a task onto its TCB object's untyped-backed stack).
+pub fn free_kstack_pub(phys: u64) { free_kstack(phys); }
+
+/// Re-initialise task `tid`'s saved kernel context on stack base `kphys`.
+pub fn init_task_kstack_on(tid: usize, kphys: u64) {
+    if tid == 0 || tid >= MAX_TASKS || kphys == 0 { return; }
+    let _l = crate::sync::SCHED.lock();
+    let t = task_mut(tid);
+    let top = (kphys + KSTACK as u64) & !0xF;
+    t.kstack_phys = kphys;
+    t.kstack_top = top;
+    init_task_kstack(t, kphys, top);
+}
+
+/// Bind an existing task to a kernel stack owned by a TCB object (physical
+/// base `kphys`, `KSTACK` bytes). Used when a thread is spawned from a retyped
+/// TCB object: the object's untyped page backs the stack, so the task does not
+/// allocate/release its own. Re-initialises the task's saved context and stack
+/// top just like a fresh allocation.
+pub fn set_task_kstack(tid: usize, kphys: u64) -> bool {
+    if tid == 0 || tid >= MAX_TASKS || kphys == 0 { return false; }
+    let _l = crate::sync::SCHED.lock();
+    let t = task_mut(tid);
+    let top = (kphys + KSTACK as u64) & !0xF;
+    t.kstack_phys = kphys;
+    t.kstack_top = top;
+    let _ = top;
+    true
 }
 
 /// Initialise a task's kernel context on its freshly-allocated stack: 6 zeroed
@@ -1843,7 +1874,9 @@ pub fn reclaim_dead() {
         let t = task_mut(i);
         if t.state == ST_DEAD && t.cr3 != 0 && t.cr3 != active {
             if !t.shared_vspace { paging::free_user_space(t.cr3); }
-            free_kstack(t.kstack_phys);
+            // A task bound to a retyped TCB object uses the object's untyped-backed
+            // kernel stack; the untyped owns those pages, so do not free them here.
+            if t.tcb_obj == 0 { free_kstack(t.kstack_phys); }
             t.cr3 = 0;
             t.pcid = 0;
             t.kstack_phys = 0;
