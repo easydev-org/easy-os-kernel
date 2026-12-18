@@ -1221,12 +1221,12 @@ pub fn spawn_with_tcb(image: &[u8], tcb_id: u64, sc_id: u64) -> Option<usize> {
     };
     {
         let _l = crate::sync::SCHED.lock();
-        let t = task_mut(tid);
-        t.tcb_obj = tcb_id;
-        t.sc_budget = budget;
-        t.sc_period = period;
-        t.sc_remaining = budget;
-        t.sc_period_end = if period == 0 { 0 } else { crate::clock::now() + period };
+        task_mut(tid).tcb_obj = tcb_id;
+    }
+    if crate::object::sc_bind(sc_id, tid) {
+        bind_sc_refills(tid, sc_id, budget, period);
+    } else {
+        set_scheduling_context(tid, budget, period);
     }
     Some(tid)
 }
@@ -1275,6 +1275,26 @@ pub fn set_scheduling_context(tid: usize, budget: u64, period: u64) {
     t.sc_period = period;
     t.sc_remaining = budget;
     t.sc_period_end = if period == 0 { 0 } else { crate::clock::now() + period };
+    t.sc_obj = 0;
+    t.sc_refill_idx = 0;
+}
+
+/// Bind task `tid` to SchedContext object `sc_id`: installs refill 0 as the
+/// active budget/period and remembers the SC object so replenishment cycles
+/// through its whole refill list.
+fn bind_sc_refills(tid: usize, sc_id: u64, fallback_budget: u64, fallback_period: u64) {
+    let (mut b, mut p) = (fallback_budget, fallback_period);
+    if let Some((refills, n)) = crate::object::sc_refills(sc_id) {
+        if n > 0 { b = refills[0].0; p = refills[0].1; }
+    }
+    let _l = crate::sync::SCHED.lock();
+    let t = task_mut(tid);
+    t.sc_budget = b;
+    t.sc_period = p;
+    t.sc_remaining = b;
+    t.sc_period_end = if p == 0 { 0 } else { crate::clock::now() + p };
+    t.sc_obj = sc_id;
+    t.sc_refill_idx = 0;
 }
 
 /// Bind a retyped TCB object and SchedContext object to an existing scheduler
@@ -1298,8 +1318,14 @@ pub fn bind_tcb_sc(tcb_id: u64, sc_id: u64, tid: usize) -> bool {
         return false;
     }
     crate::object::tcb_set_tid(tcb_id, tid as i16);
-    set_scheduling_context(tid, b, p);
+    bind_sc_refills(tid, sc_id, b, p);
     true
+}
+
+/// Public entry to install an SC object's refill list on a task (SC_M_BIND).
+pub fn bind_sc_refills_pub(tid: usize, sc_id: u64, budget: u64, period: u64) {
+    if tid == 0 || tid >= MAX_TASKS { return; }
+    bind_sc_refills(tid, sc_id, budget, period);
 }
 
 /// Clear the scheduling context of `tid` (called when its SC object is deleted).
@@ -1311,6 +1337,8 @@ pub fn unbind_sc_from_task(tid: usize) {
     t.sc_period = 0;
     t.sc_remaining = 0;
     t.sc_period_end = 0;
+    t.sc_obj = 0;
+    t.sc_refill_idx = 0;
 }
 
 /// Total ticks this task has been allowed to run and still has left — for tests.
@@ -1367,10 +1395,25 @@ pub fn sc_tick(now: u64) -> bool {
         return false;
     }
     let _l = crate::sync::SCHED.lock();
-    // 1. Replenish any task whose period has elapsed.
+    // 1. Replenish any task whose period has elapsed. When the task is bound
+    // to a SchedContext object with a multi-entry refill list, advance to the
+    // next refill entry (seL4 MCS refill list) instead of repeating one window.
     for i in 0..MAX_TASKS {
         let t = task_mut(i);
         if t.sc_period != 0 && t.state != ST_UNUSED && now >= t.sc_period_end {
+            let mut cycle = false;
+            if t.sc_obj != 0 && crate::object::sc_live(t.sc_obj) {
+                if let Some((refills, n)) = crate::object::sc_refills(t.sc_obj) {
+                    if n > 1 {
+                        let cur = (t.sc_refill_idx as usize) % n;
+                        let nxt = (cur + 1) % n;
+                        t.sc_refill_idx = nxt as u8;
+                        t.sc_budget = refills[nxt].0;
+                        t.sc_period = refills[nxt].1;
+                        cycle = true;
+                    }
+                }
+            }
             // refill budget and advance the period window
             t.sc_remaining = t.sc_budget;
             // advance period_end past `now` in whole periods
@@ -1379,6 +1422,7 @@ pub fn sc_tick(now: u64) -> bool {
                 pe += t.sc_period;
             }
             t.sc_period_end = pe;
+            let _ = cycle;
         }
     }
     // 2. Charge the running task one tick; if it exhausts budget, preempt it.

@@ -112,7 +112,9 @@ pub const TCB_M_SAVE_CALLER: u32 = 68; // () -> reply cap slot or u64::MAX
 /// Register an Endpoint as a TCB's fault endpoint (seL4 TCB_SetFaultEndpoint).
 pub const TCB_M_SET_FAULT_ENDPOINT: u32 = 69; // (tid, endpoint cap slot; u64::MAX clears)
 /// Register an Endpoint as a TCB's timeout endpoint (seL4 MCS Timeout endpoint).
-pub const TCB_M_SET_TIMEOUT_ENDPOINT: u32 = 70; // (tid, endpoint cap slot; u64::MAX clears)
+pub const TCB_M_SET_TIMEOUT_ENDPOINT: u32 = 70;
+/// Remaining MCS budget ticks of a task's scheduling context (diagnostic).
+pub const TCB_M_SC_REMAINING: u32 = 71; // (tid, endpoint cap slot; u64::MAX clears)
 /// Register an Endpoint as a TCB's fault endpoint (seL4 TCB_SetFaultEndpoint).
 pub const TCB_M_RESUME_WAIT: u32 = 60;
 pub const TCB_M_THREAD_CREATE: u32 = 16;
@@ -162,6 +164,9 @@ pub const SC_M_CONFIGURE: u32 = 10;
 pub const SC_M_BIND: u32 = 11;      // (tid) -> 0/u64::MAX
 /// Unbind this SchedContext from its thread (seL4 SchedContext_Unbind).
 pub const SC_M_UNBIND: u32 = 12;
+/// Append a (budget, period) refill to this SC's refill list (seL4 MCS refill
+/// list); refused once bound or when the list is full.
+pub const SC_M_ADD_REFILL: u32 = 13;
 pub const REGION_M_MAP: u32 = 10;
 pub const REGION_M_PHYS: u32 = 11;
 pub const REGION_M_FRAME: u32 = 12;
@@ -329,6 +334,8 @@ pub const OP_TCB_CAP_FAULT_EP: u64 = 181;
 pub const OP_TCB_CAP_TIMEOUT_EP: u64 = 182;
 pub const OP_TCB_CAP_SUSPEND: u64 = 183;
 pub const OP_UNTYPED_REVOKE: u64 = 184;
+pub const OP_SC_ADD_REFILL: u64 = 185;
+pub const OP_TCB_SC_REMAINING: u64 = 186;
 pub const OP_SET_TIMEOUT_ENDPOINT: u64 = 167;
 
 /// Per-CPU syscall counts (plain, lock-free).
@@ -557,6 +564,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             TCB_M_SAVE_CALLER => op(tid, OP_SAVE_CALLER, a1, 0, 0, 0, 0),
             TCB_M_SET_FAULT_ENDPOINT => op(tid, OP_SET_FAULT_ENDPOINT, a1, a2, 0, 0, 0),
             TCB_M_SET_TIMEOUT_ENDPOINT => op(tid, OP_SET_TIMEOUT_ENDPOINT, a1, a2, 0, 0, 0),
+            TCB_M_SC_REMAINING => op(tid, OP_TCB_SC_REMAINING, a1, 0, 0, 0, 0),
             _ => unknown_method(method),
         };
     }
@@ -605,6 +613,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::SchedContext(_), SC_M_CONFIGURE) => op(tid, OP_SC_CONFIGURE, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::SchedContext(_), SC_M_BIND) => op(tid, OP_SC_BIND, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::SchedContext(_), SC_M_UNBIND) => op(tid, OP_SC_UNBIND, slot as u64, 0, 0, 0, 0),
+        (crate::cap::ObjKind::SchedContext(_), SC_M_ADD_REFILL) => op(tid, OP_SC_ADD_REFILL, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::SharedRegion(_), REGION_M_MAP) => op(tid, OP_REGION_MAP, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::SharedRegion(_), REGION_M_PHYS) => op(tid, OP_REGION_PHYS, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::SharedRegion(_), REGION_M_FRAME) => op(tid, OP_REGION_FRAME, slot as u64, a1, 0, 0, 0),
@@ -1683,6 +1692,14 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 sched::ticks_run_of(target)
             }
         }
+        OP_TCB_SC_REMAINING => {
+            let target = a0 as usize;
+            if target == 0 || target >= sched::MAX_TASKS {
+                u64::MAX
+            } else {
+                sched::sc_remaining_of(target)
+            }
+        }
         OP_TCB_CAP_SET_TLS => {
             let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
             sched::set_tls_base(target, a1);
@@ -1911,7 +1928,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                             None => return u64::MAX,
                         };
                         if crate::object::sc_bind(id, target) {
-                            sched::set_scheduling_context(target, b, p);
+                            sched::bind_sc_refills_pub(target, id, b, p);
                             0
                         } else { u64::MAX }
                     }
@@ -1931,6 +1948,18 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         crate::object::sc_unbind_task(bound as usize);
                         sched::unbind_sc_from_task(bound as usize);
                         0
+                    }
+                    _ => u64::MAX,
+                },
+                _ => u64::MAX,
+            }
+        }
+        OP_SC_ADD_REFILL => {
+            // a0 = SC cap slot, a1 = budget, a2 = period. Append a refill entry.
+            match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::SchedContext(id) => {
+                        if crate::object::sc_add_refill(id, a1, a2) { 0 } else { u64::MAX }
                     }
                     _ => u64::MAX,
                 },

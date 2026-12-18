@@ -433,6 +433,12 @@ its previous contents.
     task's budget/period come from the SC. `SC_M_CONFIGURE` (10) is refused once
     bound; binding an SC held by another thread is refused; `SC_M_UNBIND` (12) or
     deleting the SC object clears the task's scheduling context.
+    **MCS refill list.** `SC_M_CONFIGURE` (10) sets the primary `(budget, period)`
+    refill; `SC_M_ADD_REFILL` (13, budget, period) appends up to 4 refills
+    (refused before configure, after bind, or when full). Binding installs
+    refill 0 as the active budget; each replenishment at a period boundary
+    advances to the next refill entry (seL4 MCS refill list). `TCB_M_SC_REMAINING`
+    (71, tid) reports the remaining budget ticks.
   - **CNode object (seL4 CNode).** `OBJ_CREATE` type 9 creates an object that
     owns its own capability table. Methods: `CNODE_M_COPY` (10, src slot, dst
     slot, rights — no amplification, needs GRANT), `CNODE_M_MINT` (11, src slot,

@@ -196,6 +196,11 @@ pub struct Task {
     pub sc_remaining: u64,
     /// Tick at which the current period ends (replenishment point).
     pub sc_period_end: u64,
+    /// SchedContext *object* bound to this task (0 = none). When non-zero, the
+    /// SC's refill list (multiple (budget, period) pairs) drives replenishment,
+    /// and sc_refill_idx is the current refill entry (seL4 MCS refill list).
+    pub sc_obj: u64,
+    pub sc_refill_idx: u8,
     /// Total timer ticks this task has actually run (charged in sc_tick) — an
     /// observable measure of CPU share for the MCS budget test.
     pub ticks_run: u64,
@@ -290,6 +295,8 @@ impl Task {
             sc_period: 0,
             sc_remaining: 0,
             sc_period_end: 0,
+            sc_obj: 0,
+            sc_refill_idx: 0,
             ticks_run: 0,
             tcb_obj: 0,
             call_status: CALL_STATUS_OK,

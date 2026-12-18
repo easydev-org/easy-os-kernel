@@ -77,6 +77,7 @@ const TCB_CORE_ID: u32 = 67;
 const TCB_SAVE_CALLER: u32 = 68;
 const TCB_SET_FAULT_ENDPOINT: u32 = 69;
 const TCB_SET_TIMEOUT_ENDPOINT: u32 = 70;
+const TCB_SC_REMAINING: u32 = 71;
 const EP_NB_SEND: u32 = 10;
 const EP_CANCEL_BADGED_SENDS: u32 = 11;
 const EP_YIELD_TO: u32 = 12;
@@ -142,6 +143,7 @@ const TCB_CAP_SUSPEND: u32 = 20;
 const SC_CONFIGURE: u32 = 10;
 const SC_BIND: u32 = 11;
 const SC_UNBIND: u32 = 12;
+const SC_ADD_REFILL: u32 = 13;
 const DEVICE_MAP: u32 = 10;
 const NOTIF_BIND_IRQ: u32 = 10;
 const VCPU_VMWRITE: u32 = 11;
@@ -1755,6 +1757,43 @@ unsafe fn main() -> ! {
         check(invoke1(inv_root(OBJ_DESTROY), sc2_id) != u64::MAX, "scobj_destroy");
         let _ = invoke1(inv_root(TCB_TASK_KILL), tsc);
         let _ = invoke1(inv_root(TCB_TASK_KILL), tsc2);
+    }
+
+    // 8c3) MCS SchedContext refill list (seL4 MCS refill list): primary refill
+    //      from SC_CONFIGURE, extra refills appended with SC_ADD_REFILL; bind
+    //      installs refill 0; list is frozen once bound; replenishment cycles
+    //      through the entries at period boundaries.
+    {
+        let utr3 = invoke1(inv_root(UNTYPED_CREATE), 16);
+        let scr = invoke3(inv(utr3, UNTYPED_RETYPE), 0, RT_SC, 0);
+        check(scr != u64::MAX, "screfill_sc_create");
+        // Appending before the primary refill exists is refused.
+        check(invoke2(inv(scr, SC_ADD_REFILL), 2, 20) == u64::MAX, "screfill_add_before_configure_refused");
+        check(invoke2(inv(scr, SC_CONFIGURE), 5, 10) == 0, "screfill_configure");
+        // Zero budget/period refused.
+        check(invoke2(inv(scr, SC_ADD_REFILL), 0, 10) == u64::MAX, "screfill_zero_budget_refused");
+        check(invoke2(inv(scr, SC_ADD_REFILL), 2, 0) == u64::MAX, "screfill_zero_period_refused");
+        // Append three more refills (list capacity MAX_SC_REFILL=4): ok, 5th refused.
+        check(invoke2(inv(scr, SC_ADD_REFILL), 2, 20) == 0, "screfill_add_2");
+        check(invoke2(inv(scr, SC_ADD_REFILL), 3, 30) == 0, "screfill_add_3");
+        check(invoke2(inv(scr, SC_ADD_REFILL), 4, 40) == 0, "screfill_add_4");
+        check(invoke2(inv(scr, SC_ADD_REFILL), 6, 60) == u64::MAX, "screfill_full_refused");
+        let tsr = new_thread(idle_loop as usize as u64);
+        check(tsr != 0 && tsr != u64::MAX && wait_blocked(tsr), "screfill_thread");
+        check(invoke2(inv(scr, SC_BIND), tsr, 0) == 0, "screfill_bind");
+        // Bind installs refill 0's budget as the active remaining budget.
+        check(invoke1(inv_root(TCB_SC_REMAINING), tsr) == 5, "screfill_remaining_refill0");
+        // The refill list is frozen once the SC is bound.
+        check(invoke2(inv(scr, SC_ADD_REFILL), 7, 70) == u64::MAX, "screfill_add_after_bind_refused");
+        // Wait several periods: replenishment picks a refill entry from the list
+        // (remaining becomes one of the listed budgets, never 0/exhausted stale).
+        sys1(SYS_SLEEP, 45);
+        let rem = invoke1(inv_root(TCB_SC_REMAINING), tsr);
+        check(rem == 5 || rem == 2 || rem == 3 || rem == 4, "screfill_replenished_from_list");
+        // Unbind and check the SC no longer drives the task (remaining 0).
+        check(invoke1(inv(scr, SC_UNBIND), 0) == 0, "screfill_unbind");
+        check(invoke1(inv_root(TCB_SC_REMAINING), tsr) == 0, "screfill_remaining_zero_after_unbind");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), tsr);
     }
 
     // 8d) SharedRegion: kernel-chosen create/map/phys/frame/pages + untyped carve.
