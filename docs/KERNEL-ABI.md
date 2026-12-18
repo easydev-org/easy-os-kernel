@@ -440,6 +440,12 @@ its previous contents.
     `CNODE_M_DELETE` (13, slot), `CNODE_M_REVOKE` (14, slot — revokes that cap
     and its whole derivation subtree across all task tables and CNodes). Caps in
     a CNode are ordinary children in the global derivation tree.
+  - **Untyped revocation (seL4 `Untyped_Revoke`).** `UNTYPED_M_REVOKE` (13, on
+    an untyped cap with WRITE) destroys every object retyped from that untyped
+    (its retype subtree; split child untypeds and the untyped itself are kept)
+    and clears their pages in the untyped bitmap, so the memory can be retyped
+    again. Retyping a TCB consumes its object page plus its kernel-stack pages;
+    revoking (or destroying) it releases both.
   - **Endpoint destruction aborts waiters.** Destroying an endpoint
     (`SYS_OBJ_DESTROY` / last-cap revocation) wakes every blocked sender and
     receiver with `u64::MAX` and revokes all caps to it.

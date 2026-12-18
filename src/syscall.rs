@@ -155,6 +155,8 @@ pub const FRAME_M_UNMAP: u32 = 11;
 pub const UNTYPED_M_RETYPE: u32 = 10;
 pub const UNTYPED_M_SPLIT: u32 = 11;
 pub const UNTYPED_M_CREATE: u32 = 12;
+/// Revoke every object retyped from this untyped (seL4 Untyped_Revoke).
+pub const UNTYPED_M_REVOKE: u32 = 13;
 pub const SC_M_CONFIGURE: u32 = 10;
 /// Bind this SchedContext to a TCB/task (seL4 SchedContext_Bind): one SC per thread.
 pub const SC_M_BIND: u32 = 11;      // (tid) -> 0/u64::MAX
@@ -326,6 +328,7 @@ pub const OP_TCB_CAP_START: u64 = 180;
 pub const OP_TCB_CAP_FAULT_EP: u64 = 181;
 pub const OP_TCB_CAP_TIMEOUT_EP: u64 = 182;
 pub const OP_TCB_CAP_SUSPEND: u64 = 183;
+pub const OP_UNTYPED_REVOKE: u64 = 184;
 pub const OP_SET_TIMEOUT_ENDPOINT: u64 = 167;
 
 /// Per-CPU syscall counts (plain, lock-free).
@@ -598,6 +601,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::Frame(_), FRAME_M_UNMAP) => op(tid, OP_UNMAP_FRAME, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Untyped(_), UNTYPED_M_RETYPE) => op(tid, OP_UNTYPED_RETYPE, slot as u64, a1, a2, a3, a4),
         (crate::cap::ObjKind::Untyped(_), UNTYPED_M_SPLIT) => op(tid, OP_UNTYPED_SPLIT, slot as u64, a1, a2, 0, 0),
+        (crate::cap::ObjKind::Untyped(_), UNTYPED_M_REVOKE) => op(tid, OP_UNTYPED_REVOKE, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::SchedContext(_), SC_M_CONFIGURE) => op(tid, OP_SC_CONFIGURE, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::SchedContext(_), SC_M_BIND) => op(tid, OP_SC_BIND, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::SchedContext(_), SC_M_UNBIND) => op(tid, OP_SC_UNBIND, slot as u64, 0, 0, 0, 0),
@@ -2049,6 +2053,19 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 }
                 _ => u64::MAX,
             }
+        }
+        OP_UNTYPED_REVOKE => {
+            // a0 = untyped cap slot (needs WRITE). Destroy every object retyped
+            // from this untyped and clear its bitmap pages; returns the count.
+            let slot = a0 as usize;
+            let uid = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::Untyped(uid) => uid,
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            crate::object::untyped_revoke(uid) as u64
         }
         OP_UNTYPED_SPLIT => {
             // rdi = parent untyped cap, rsi = offset, rdx = pages. Carve a child

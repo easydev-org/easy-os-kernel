@@ -114,6 +114,7 @@ const VCPU_CREATE: u32 = 10;
 // Object methods
 const UNTYPED_RETYPE: u32 = 10;
 const UNTYPED_SPLIT: u32 = 11;
+const UNTYPED_REVOKE: u32 = 13;
 const VSPACE_MAP: u32 = 10;
 const VSPACE_UNMAP: u32 = 11;
 const VSPACE_PROTECT: u32 = 12;
@@ -1600,6 +1601,35 @@ unsafe fn main() -> ! {
     check(cframe != u64::MAX, "untyped_child_retype_frame");
     let overlap = invoke3(inv(uts, UNTYPED_RETYPE), 0, RT_FRAME, 0);
     check(overlap == u64::MAX, "untyped_split_parent_overlap_refused");
+
+    // 8b2) Untyped_Revoke (seL4 Untyped_Revoke): revoke every object retyped
+    //      from an untyped, clear its bitmap pages and allow retyping again.
+    {
+        let utr2 = invoke1(inv_root(UNTYPED_CREATE), 16);
+        check(utr2 != u64::MAX, "urevoke_untyped");
+        let fr_a = invoke4(inv(utr2, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 0);
+        let tcb_a = invoke3(inv(utr2, UNTYPED_RETYPE), 4 * FRAME_SIZE_4K, RT_TCB, 0);
+        let fr_b = invoke4(inv(utr2, UNTYPED_RETYPE), 13 * FRAME_SIZE_4K, RT_FRAME, FRAME_SIZE_4K, 0);
+        check(fr_a != u64::MAX && tcb_a != u64::MAX && fr_b != u64::MAX, "urevoke_retype");
+        let fr_a_id = invoke0(inv(fr_a, CAP_OBJID));
+        let tcb_a_id = invoke0(inv(tcb_a, CAP_OBJID));
+        check(fr_a_id != u64::MAX && tcb_a_id != u64::MAX, "urevoke_objids");
+        let n = invoke0(inv(utr2, UNTYPED_REVOKE));
+        check(n >= 3, "urevoke_count");
+        // If the frames were mapped anywhere, destroying them revokes caps; the
+        // same slots must now read as empty (object gone) and the untyped pages
+        // must be retypeable again.
+        check(invoke0(inv(fr_a, CAP_OBJID)) == u64::MAX, "urevoke_cap_revoked");
+        check(invoke0(inv(tcb_a, CAP_OBJID)) == u64::MAX, "urevoke_tcb_cap_revoked");
+        // Whole untyped range usable again: frame at 0 and TCB at 4 pages (the
+        // TCB's old kernel-stack pages were released too).
+        let fr_c = invoke4(inv(utr2, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 0);
+        check(fr_c != u64::MAX, "urevoke_retype_after_0");
+        let tcb_c = invoke3(inv(utr2, UNTYPED_RETYPE), 4 * FRAME_SIZE_4K, RT_TCB, 0);
+        check(tcb_c != u64::MAX, "urevoke_retype_after_tcb_kstack");
+        // Revoke on a non-untyped cap is refused.
+        check(invoke0(inv(fr_c, UNTYPED_REVOKE)) == u64::MAX, "urevoke_non_untyped_refused");
+    }
 
     // 8c) Untyped retype of first-class TCB / SchedContext / VSpace objects.
     // A TCB object consumes 1 metadata page + its 32 KiB kernel stack (8 pages)

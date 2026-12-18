@@ -1528,6 +1528,48 @@ pub fn untyped_parent(id: u64) -> Option<u64> {
     }
 }
 
+/// seL4 Untyped_Revoke: destroy every object retyped from `untyped_id` (its
+/// whole retype subtree) and clear their pages in the untyped bitmap so the
+/// memory can be retyped again. Split child untyped caps are left intact (their
+/// own page ranges stay reserved in this untyped); the untyped itself and any
+/// parent untyped in the capability graph are never destroyed. Returns the
+/// number of derived objects revoked.
+pub fn untyped_revoke(untyped_id: u64) -> usize {
+    let (base, len) = match untyped_info(untyped_id) {
+        Some(v) => v,
+        None => return 0,
+    };
+    let mut total = 0usize;
+    // Repeated passes: destroying an object can revoke caps and in turn make
+    // more work (e.g. a TCB finalise); loop until no live derived object remains
+    // in this untyped's physical range.
+    loop {
+        let mut victims = alloc::vec::Vec::new();
+        unsafe {
+            for i in 0..objs().len() {
+                let e = &(*objs())[i];
+                if !e.live || !e.from_untyped || e.frame == 0 { continue; }
+                // Never destroy an untyped container from here (the revoke
+                // target itself or a split child shares the physical range).
+                if e.ty == ObjType::Untyped { continue; }
+                if e.frame >= base && e.frame < base + len {
+                    victims.push(OBJ_ID_BASE + (i as u64) + 1);
+                }
+            }
+        }
+        if victims.is_empty() { break; }
+        for id in victims {
+            let n = destroy(id);
+            total += 1;
+            let _ = n;
+        }
+        // Defensive: if a victim could not be destroyed (should not happen), bail
+        // rather than loop forever.
+        if total > 1024 { break; }
+    }
+    total
+}
+
 /// Clear the untyped allocation bits covering [frame, frame+pages*4K) in whichever
 /// untyped owns that physical range (retype-on-demand reclaim on destroy).
 fn clear_untyped_bits_for(frame: u64, pages: usize) {
@@ -1805,6 +1847,21 @@ pub fn reply_obj_info(id: u64) -> Option<(i16, u64)> {
     }
 }
 
+/// Number of object table entries (for scanners that must walk them).
+pub fn object_count() -> usize {
+    unsafe { objs().len() }
+}
+
+/// Capability table of a live CNode object by raw table index.
+pub fn cnode_table_at(i: usize) -> Option<&'static mut crate::cap::CapTable> {
+    unsafe {
+        let e = &mut (*objs())[i];
+        if e.live && e.ty == ObjType::CNode && !e.cnode.is_null() {
+            Some(&mut *e.cnode)
+        } else { None }
+    }
+}
+
 /// Capability table of a live CNode object (mutable).
 pub fn cnode_table(id: u64) -> Option<&'static mut crate::cap::CapTable> {
     match idx(id) {
@@ -1970,7 +2027,11 @@ pub fn destroy(id: u64) -> usize {
         // region_len/FRAME_SIZE.
         let pages = match ty {
             ObjType::Frame => core::cmp::max(1, (dead_fsize as usize) / pmm::FRAME_SIZE),
-            ObjType::Tcb | ObjType::SchedContext => 1,
+            // A TCB retyped from untyped also reserved its kernel-stack pages
+            // immediately after the object page (KSTACK bytes): release both so
+            // the whole untyped range can be retyped again (seL4 Untyped_Revoke).
+            ObjType::Tcb => 1 + (crate::sched::KSTACK + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE,
+            ObjType::SchedContext => 1,
             _ => (region_len as usize + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE,
         };
         for p in 0..pages {

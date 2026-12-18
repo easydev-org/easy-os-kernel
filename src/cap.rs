@@ -107,7 +107,8 @@ impl ObjKind {
             ObjKind::Vcpu(x) => x == id,
             ObjKind::Reply(x) => x == id,
             ObjKind::CNode(x) => x == id,
-            ObjKind::Frame(_) | ObjKind::ClockPage | ObjKind::Empty => false,
+            ObjKind::Frame(x) => x == id,
+            ObjKind::ClockPage | ObjKind::Empty => false,
         }
     }
 }

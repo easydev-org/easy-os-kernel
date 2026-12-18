@@ -2585,6 +2585,15 @@ pub fn revoke_object_everywhere(id: u64) -> usize {
     for i in 0..MAX_TASKS {
         n += task_mut(i).caps.revoke_object(id);
     }
+    // Caps to the destroyed object may also live in CNode object tables.
+    unsafe {
+        let len = crate::object::object_count();
+        for i in 0..len {
+            if let Some(t) = crate::object::cnode_table_at(i) {
+                n += t.revoke_object(id);
+            }
+        }
+    }
     n
 }
 
