@@ -47,16 +47,20 @@ pub fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
 /// RAM in qemu microvm).
 pub fn cpuid_topology() -> (usize, u8) {
     let leaf = if cpuid(0, 0).0 >= 0x1f { 0x1f } else { 0xb };
+    // Walk the topology subleaves (SMT -> core -> package...). Each valid level
+    // reports the number of logical processors at that level in EBX[15:0]; the
+    // LAST valid level is the package-wide logical CPU count (Linux/seL4 do the
+    // same). A level with type 0 (invalid) or count 0 ends the walk.
     let mut total = 0usize;
     let mut sub = 0u32;
     loop {
         let (_, b, c, _) = cpuid(leaf, sub);
         let level_type = (c >> 8) & 0xff;
         let ncpus = (b & 0xffff) as usize;
-        if ncpus == 0 { break; }
-        if level_type == 0 || (c & 0xff00) == 0 { total = ncpus; }
+        if ncpus == 0 || level_type == 0 { break; }
+        total = ncpus;
         sub += 1;
-        if sub > 4 { break; }
+        if sub > 6 { break; }
     }
     if total == 0 { total = 1; }
     let bsp_apic = (cpuid(1, 0).1 >> 24) as u8;

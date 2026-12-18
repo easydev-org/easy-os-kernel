@@ -1052,6 +1052,57 @@ unsafe fn main() -> ! {
     let found_id = invoke3(inv_root(CAP_FIND), 0, ep_nid, 0);
     check(found_id != u64::MAX, "cap_find_by_objid");
 
+    // 6b) Cross-task derivation tree (seL4 MDB): a cap granted to another task
+    //     is a child of the granter's cap; CAP_REVOKE on the granter removes the
+    //     copy in the receiver's table too (cap_count returns to baseline).
+    {
+        let ep_x = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        check(ep_x != u64::MAX, "xrev_endpoint_create");
+        let ep_xid = invoke0(inv(ep_x, CAP_OBJID));
+        SHARED_WORD = ep_xid;
+        let tx = new_thread(xrev_thread as usize as u64);
+        check(tx != 0 && tx != u64::MAX, "xrev_thread_create");
+        check(wait_blocked(tx), "xrev_thread_parked");
+        // Grant a copy of ep_x to tx (child of the root's cap).
+        let xcopy = invoke3(inv(ep_x, CAP_COPY), tx, R_SEND | R_RECV, 0);
+        check(xcopy != u64::MAX, "xrev_cross_copy");
+        let before_rev = cap_count();
+        check(before_rev >= 2, "xrev_before_count");
+        // Revoke the root's cap: must remove BOTH the root cap and tx's copy.
+        let xn = invoke0(inv(ep_x, CAP_REVOKE));
+        check(xn != u64::MAX && xn >= 2, "xrev_revoke_cross_task_count");
+        let after_rev = cap_count();
+        put_str("xrev counts: before="); put_hex(before_rev);
+        put_str(" after="); put_hex(after_rev);
+        put_str(" revoked="); put_hex(xn); put_str("\n");
+        check(after_rev < before_rev, "xrev_revoke_removes_receiver_copy");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), tx);
+    }
+
+    // 6c) seL4 retype clearing: carve a Frame from an Untyped, write a pattern,
+    //     destroy the Frame, then retype the SAME untyped offset to a new Frame;
+    //     the new owner must observe zeroed memory (no stale data leak).
+    {
+        let u1 = invoke1(inv_root(UNTYPED_CREATE), 4);
+        check(u1 != u64::MAX, "xzero_untyped_create");
+        let f1 = invoke4(inv(u1, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 0);
+        check(f1 != u64::MAX, "xzero_frame_retype1");
+        let va1 = invoke0(inv(f1, FRAME_MAP));
+        check(va1 != u64::MAX && va1 != 0, "xzero_frame_map1");
+        *(va1 as *mut u64) = 0xDEAD_BEEF_CAFE_BABE;
+        *((va1 + 0x800) as *mut u64) = 0xAAAA_BBBB_CCCC_DDDD;
+        let _ = invoke0(inv(f1, FRAME_UNMAP));
+        let f1id = invoke0(inv(f1, CAP_OBJID));
+        let _ = invoke1(inv_root(OBJ_DESTROY), f1id);
+        // Retype the same untyped offset into a new Frame; must be zero-filled.
+        let f2 = invoke4(inv(u1, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 0);
+        check(f2 != u64::MAX, "xzero_frame_retype2");
+        let va2 = invoke0(inv(f2, FRAME_MAP));
+        check(va2 != u64::MAX && va2 != 0, "xzero_frame_map2");
+        let zero_ok = *(va2 as *const u64) == 0 && *((va2 + 0x800) as *const u64) == 0;
+        check(zero_ok, "xzero_retype_clears_memory");
+    }
+
     // 7) SharedPage map + phys + Frame map/unmap into self.
     let sp2 = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
     check(sp2 != u64::MAX, "sharedpage_create2");
@@ -1740,6 +1791,27 @@ pub extern "C" fn killer_thread(_arg: u64) -> ! {
         sys1(SYS_SLEEP, 2);
         let _ = invoke1(inv_root(TCB_TASK_KILL), target);
         loop { sys0(SYS_YIELD); }
+    }
+}
+
+/// Worker for the cross-task cap revoke test: signals READY on ep `SHARED_WORD`
+/// then blocks receiving on the same ep; the parent grants it a cap via
+/// CAP_COPY, then revokes the parent's cap; the worker tries to use its copy.
+static mut XREV_BUF: [u64; 8] = [0; 8];
+#[no_mangle]
+pub extern "C" fn xrev_thread(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let ep = SHARED_WORD;
+        // Wait for the parent to grant a cap (signal word 1), then block on the
+        // same ep for the "go" word.
+        loop {
+            let w = sys1(SYS_RECV, ep);
+            if w == 1 { break; }
+        }
+        // Tell parent we are ready for the revoke race window.
+        sys2(SYS_SEND, ep, 2);
+        loop { sys1(SYS_SLEEP, 10); }
     }
 }
 

@@ -71,10 +71,21 @@ pub struct Cap {
     /// in the table — so grants can be reordered without breaking anyone. Distinct
     /// from `badge` (that is provenance/demux); `name` is the capability's identity.
     pub name: u64,
-    pub parent: i16,    // slot of the cap this was derived from; -1 = rooted cap
+    /// Global capability-instance id (unique across all tasks) and the id of the
+    /// capability this was derived/copied from (0 = rooted). Global ids make the
+    /// derivation tree span tasks (seL4 MDB), so `CapRevoke` on a parent removes
+    /// descendants that were copied/granted to other tasks, not just local slots.
+    pub id: u64,
+    pub parent_id: u64,
 }
 
-pub const EMPTY_CAP: Cap = Cap { kind: ObjKind::Empty, rights: Rights::NONE, badge: 0, name: 0, parent: -1 };
+/// Global capability-instance id allocator (ids are never reused).
+static NEXT_CAP_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+fn next_cap_id() -> u64 {
+    NEXT_CAP_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
+
+pub const EMPTY_CAP: Cap = Cap { kind: ObjKind::Empty, rights: Rights::NONE, badge: 0, name: 0, id: 0, parent_id: 0 };
 
 impl ObjKind {
     /// Does this object reference the given object id?
@@ -294,24 +305,25 @@ impl CapTable {
         (have & need.0) == need.0
     }
 
-    /// Insert a freshly minted capability; returns its slot index or None if full.
+    /// Insert a freshly minted capability with no parent (rooted).
     pub fn mint(&mut self, kind: ObjKind, rights: Rights, badge: u64) -> Option<usize> {
-        self.mint_child(kind, rights, badge, -1)
+        self.mint_full(kind, rights, badge, 0, 0)
     }
 
-    /// Mint a capability that records `parent` as the slot it was derived from.
-    /// Grows the table (from the kernel heap) if all current slots are occupied.
-    pub fn mint_child(&mut self, kind: ObjKind, rights: Rights, badge: u64, parent: i16) -> Option<usize> {
-        self.mint_full(kind, rights, badge, 0, parent)
+    /// Insert a capability derived from the capability instance `parent_id`
+    /// (global id) with the given rights/badge/name. Used for local derive and
+    /// for cross-task grant/copy so the derivation tree spans tasks.
+    pub fn mint_from(&mut self, kind: ObjKind, rights: Rights, badge: u64, name: u64, parent_id: u64) -> Option<usize> {
+        self.mint_full(kind, rights, badge, name, parent_id)
     }
 
     /// Mint a capability with an explicit NAME-HASH tag (`name`), so it can later be
     /// resolved by name (`find_named`) rather than by ordinal position.
     pub fn mint_named(&mut self, kind: ObjKind, rights: Rights, badge: u64, name: u64) -> Option<usize> {
-        self.mint_full(kind, rights, badge, name, -1)
+        self.mint_full(kind, rights, badge, name, 0)
     }
 
-    fn mint_full(&mut self, kind: ObjKind, rights: Rights, badge: u64, name: u64, parent: i16) -> Option<usize> {
+    fn mint_full(&mut self, kind: ObjKind, rights: Rights, badge: u64, name: u64, parent_id: u64) -> Option<usize> {
         // Ensure the base slot array exists so capacity() reflects MAX_SLOTS.
         if self.base().is_null() {
             return None;
@@ -323,7 +335,7 @@ impl CapTable {
                 let empty = matches!(self.slot_ref(i).map(|c| c.kind), Some(ObjKind::Empty) | None);
                 if empty {
                     if let Some(c) = self.slot_mut(i) {
-                        *c = Cap { kind, rights, badge, name, parent };
+                        *c = Cap { kind, rights, badge, name, id: next_cap_id(), parent_id };
                         if let ObjKind::Endpoint(x) = kind {
                             self.ep_index_add(x, rights.0, badge);
                         }
@@ -342,63 +354,66 @@ impl CapTable {
 
     /// Derive a weaker capability from `src`. Fails if `src` lacks GRANT or
     /// the requested rights exceed the source rights (no amplification). The new
-    /// cap records `src` as its parent so it can be revoked recursively.
+    /// cap records `src`'s global id as its parent so it can be revoked
+    /// recursively (across tasks).
     pub fn derive(&mut self, src: usize, rights: Rights) -> Option<usize> {
         let c = *self.slot_ref(src)?;
         if c.kind != ObjKind::Empty && c.rights.contains(Rights::GRANT) && c.rights.contains(rights) {
-            self.mint_child(c.kind, rights, c.badge, src as i16)
+            let parent_id = c.id;
+            self.mint_full(c.kind, rights, c.badge, c.name, parent_id)
         } else {
             None
         }
     }
 
-    /// Revoke a capability and, recursively, every capability derived from it
-    /// (seL4 `cteRevoke` semantics). Returns the total number revoked.
-    pub fn revoke(&mut self, slot: usize) -> usize {
-        if self.slot_ref(slot).map(|c| c.kind == ObjKind::Empty).unwrap_or(true) {
-            return 0;
+    /// Global-id of the capability in `slot` (0 if empty).
+    pub fn cap_id_of(&self, slot: usize) -> u64 {
+        match self.slot_ref(slot) {
+            Some(c) if c.kind != ObjKind::Empty => c.id,
+            _ => 0,
         }
-        let n = self.revoke_subtree(slot as i16);
-        self.reindex();
+    }
+
+    /// Revoke `slot` and the whole derivation subtree rooted at it. Only the
+    /// capability in THIS table is removed here; the caller (syscall layer) must
+    /// also remove descendants in every other task's table via
+    /// `revoke_descendants`. Returns the number removed from this table.
+    pub fn revoke_local(&mut self, root_id: u64) -> usize {
+        let cap = self.capacity();
+        let mut n = 0;
+        for i in 0..cap {
+            let hit = match self.slot_ref(i) {
+                Some(c) if c.kind != ObjKind::Empty => c.id == root_id,
+                _ => false,
+            };
+            if hit {
+                if let Some(c) = self.slot_mut(i) { *c = EMPTY_CAP; }
+                n += 1;
+            }
+        }
+        if n > 0 { self.reindex(); }
         n
     }
 
-    fn revoke_subtree(&mut self, root: i16) -> usize {
-        // Collect every slot in the derivation subtree of `root` (root + transitive
-        // descendants) using a heap-backed visited set sized to the table.
+    /// Remove every capability in this table whose ancestry contains `root_id`
+    /// (including `root_id` itself). `is_descendant(id, root_id)` is supplied by
+    /// the caller so the multi-task traversal lives in one place. Returns count.
+    pub fn revoke_descendants(&mut self, root_id: u64, is_desc: &dyn Fn(u64) -> bool) -> usize {
         let cap = self.capacity();
-        let mut in_tree: alloc::vec::Vec<bool> = alloc::vec::Vec::new();
-        in_tree.resize(cap, false);
-        in_tree[root as usize] = true;
-        loop {
-            let mut changed = false;
-            for i in 0..cap {
-                if in_tree[i] {
-                    continue;
-                }
-                let empty = self.slot_ref(i).map(|c| c.kind == ObjKind::Empty).unwrap_or(true);
-                if empty {
-                    continue;
-                }
-                let p = self.slot_ref(i).unwrap().parent;
-                if p >= 0 && (p as usize) < cap && in_tree[p as usize] {
-                    in_tree[i] = true;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
         let mut n = 0;
         for i in 0..cap {
-            if in_tree[i] {
-                if let Some(c) = self.slot_mut(i) {
-                    *c = EMPTY_CAP;
-                    n += 1;
+            let hit = match self.slot_ref(i) {
+                Some(c) if c.kind != ObjKind::Empty => {
+                    c.id == root_id || is_desc(c.id)
                 }
+                _ => false,
+            };
+            if hit {
+                if let Some(c) = self.slot_mut(i) { *c = EMPTY_CAP; }
+                n += 1;
             }
         }
+        if n > 0 { self.reindex(); }
         n
     }
 

@@ -715,6 +715,8 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             for i in 0..count {
                 let slot = slots[i] as usize;
                 if let Some(c) = unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                    // Capability transfer is a derivation too: record this cap's
+                    // parent so revoking the sender's cap revokes the received one.
                     x.push(c);
                 }
             }
@@ -1071,13 +1073,20 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             }
         }
         OP_CAP_REVOKE => {
-            // rdi = slot; recursively revoke. Returns count or u64::MAX.
-            let n = unsafe { sched::task_mut_ref(tid).caps.revoke(a0 as usize) };
+            // rdi = slot; recursively revoke the derivation subtree across ALL
+            // task tables (seL4 cteRevoke: descendants granted/copied to other
+            // tasks are revoked too). Returns total count or u64::MAX.
+            let slot = a0 as usize;
+            let root_id = unsafe { sched::task_mut_ref(tid).caps.cap_id_of(slot) };
+            if root_id == 0 { return u64::MAX; }
+            let n = crate::object::revoke_cap_subtree(root_id);
             if n == 0 { u64::MAX } else { n as u64 }
         }
         OP_CAP_COPY => {
             // rdi = own src slot, rsi = target tid, rdx = rights bits.
-            // Grant a (derived) capability to another task's table.
+            // Grant a (derived) capability to another task's table. The new cap
+            // records the source cap's global id as parent (seL4 MDB), so a
+            // later CAP_REVOKE on the source removes the granted copy.
             let src = a0 as usize;
             let target = a1 as usize;
             let rights = crate::cap::Rights(a2 as u8);
@@ -1088,15 +1097,8 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                     && c.rights.contains(crate::cap::Rights::GRANT)
                     && target != 0 && target < sched::MAX_TASKS
                     && may_control(tid, target) => {
-                    // Inherit the source cap's NAME tag, so a plain cap_copy of a
-                    // named endpoint keeps its name and stays resolvable by name in
-                    // the receiver (no "grant forgot to tag -> endpoint_named fails").
-                    // Preserve the source cap's BADGE (seL4: a copied cap keeps
-                    // its badge; the badge carries the delegation label, e.g. a
-                    // zone's fs-root label set by the zone manager). Fall back to
-                    // the granter tid for legacy caps that never had a badge.
                     let badge = c.badge;
-                    match unsafe { sched::task_mut_ref(target).caps.mint_named(c.kind, rights, badge, c.name) } {
+                    match unsafe { sched::task_mut_ref(target).caps.mint_from(c.kind, rights, badge, c.name, c.id) } {
                         Some(s) => s as u64,
                         None => u64::MAX,
                     }
@@ -1888,7 +1890,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                     && target != 0 && target < sched::MAX_TASKS
                     && may_control(tid, target) => {
                     let badge = if want_badge != 0 { want_badge } else { c.badge };
-                    match unsafe { sched::task_mut_ref(target).caps.mint_named(c.kind, rights, badge, name) } {
+                    match unsafe { sched::task_mut_ref(target).caps.mint_from(c.kind, rights, badge, name, c.id) } {
                         Some(s) => s as u64,
                         None => u64::MAX,
                     }

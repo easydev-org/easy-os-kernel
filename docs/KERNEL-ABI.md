@@ -304,6 +304,11 @@ instead of faulting in kernel mode.
     acknowledged** before returning. This is the seL4 `ipi_remote_call`
     synchronous-shootdown analogue and closes the previous fire-and-forget gap.
 
+  Remote targets come from a **per-VSpace TLB bitmap** (seL4 x86 tlb_bitmap):
+  each context switch clears the outgoing core's bit and sets the incoming
+  core's bit, and `shootdown_vspace_sync` reads the mask directly instead of
+  scanning other cores.
+
   PCID is a property of the VSpace (ASID), shared by all tasks in the same
   VSpace. The scheduler also forces a flush on switch when the VSpace generation
   changed since the task last ran. `VSPACE_MAP`/`PROTECT` rights are
@@ -315,6 +320,18 @@ instead of faulting in kernel mode.
 
 `READ=1, WRITE=2, GRANT=4, SEND=8, RECV=16`. `derive`/`copy` can never amplify
 rights; `revoke` is recursive over the derivation subtree.
+
+Capability instances carry a **global id** and a **parent id** (seL4 MDB): a
+derived capability, a capability granted/copied to another task (`CAP_COPY` /
+`CAP_COPY_NAMED`), and a capability transferred in an IPC message all record the
+source capability instance as their parent. `CAP_REVOKE` therefore removes the
+whole derivation subtree **across all task tables**, not just the caller's
+slots.
+
+Untyped retype (**retype clearing**): carving a Frame / SharedRegion / TCB /
+SchedContext / VSpace from an Untyped zeroes the backing memory before the new
+capability is installed, so a page recycled from another domain never exposes
+its previous contents.
 
 ## Object kinds (`ObjKind`)
 

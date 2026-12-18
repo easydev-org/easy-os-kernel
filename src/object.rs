@@ -597,6 +597,9 @@ pub fn untyped_retype_frame_sized(untyped_id: u64, offset: u64, size: u64) -> Op
             let pg = first_page + p;
             (*ubits())[uidx][pg / 64] |= 1 << (pg % 64);
         }
+        // seL4 retype clearing: zero the whole frame so no stale data from a
+        // previous owner is readable by the new capability holder.
+        core::ptr::write_bytes(phys as *mut u8, 0, size as usize);
     }
     unsafe {
         reserve_one_obj();
@@ -676,6 +679,7 @@ pub fn untyped_retype_region(untyped_id: u64, offset: u64, pages: usize) -> Opti
         }
     }
     let phys = base + offset;
+    unsafe { core::ptr::write_bytes(phys as *mut u8, 0, bytes as usize) };
     unsafe {
         reserve_one_obj();
         for i in 0..objs().len() {
@@ -755,6 +759,10 @@ fn retype_metadata_obj(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64>
         (*ubits())[uidx][page / 64] |= 1 << (page % 64);
     }
     let phys = base + offset;
+    // seL4: retype clears the object memory before handing it to the new owner,
+    // so a page recycled from another security domain never leaks its old
+    // contents (issue: untyped_retype previously left stale bytes readable).
+    unsafe { core::ptr::write_bytes(phys as *mut u8, 0, pmm::FRAME_SIZE) };
     unsafe {
         reserve_one_obj();
         for i in 0..objs().len() {
@@ -894,6 +902,47 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
     None
 }
 
+/// Remove capability instance `root_id` and its whole derivation subtree from
+/// every task's capability table (seL4 MDB revoke across CSpace trees). The
+/// derivation tree is the `parent_id` chain on each `Cap`; we collect the
+/// descendant id set with a fixpoint over the live tables, then clear those
+/// caps in each table. Returns the total number of capabilities revoked.
+pub fn revoke_cap_subtree(root_id: u64) -> usize {
+    use alloc::vec::Vec;
+    if root_id == 0 { return 0; }
+    // Collect all descendant ids (including root_id). Iterate until no growth.
+    let mut ids: Vec<u64> = Vec::new();
+    ids.push(root_id);
+    loop {
+        let mut changed = false;
+        for t in 0..crate::sched::MAX_TASKS {
+            let caps = &crate::sched::task_ref(t).caps;
+            let cap = caps.capacity();
+            for s in 0..cap {
+                if let Some(c) = caps.get(s) {
+                    if c.kind == crate::cap::ObjKind::Empty { continue; }
+                    if ids.contains(&c.id) { continue; }
+                    if ids.contains(&c.parent_id) {
+                        ids.push(c.id);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed { break; }
+        // Safety valve: bounded by total caps in the system, but guard against a
+        // cyclic corruption.
+        if ids.len() > 1_000_000 { break; }
+    }
+    let mut n = 0;
+    let pred = |id: u64| ids.contains(&id);
+    for t in 0..crate::sched::MAX_TASKS {
+        let caps = &mut crate::sched::task_mut_ref(t).caps;
+        n += caps.revoke_descendants(root_id, &pred);
+    }
+    n
+}
+
 /// Per-root TLB generation + canonical PCID (ASID). A VSpace's PCID belongs to
 /// the VSpace, not to a task (seL4: ASID is a property of the address space), so
 /// every task sharing the same page-table root uses the same PCID. The
@@ -901,13 +950,19 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
 /// modification always invalidates the TLB view of every core running it), and
 /// `arch` flushes active mappings + sends a shootdown IPI to cores running the
 /// space.
-static mut VSPACE_GENS: Option<alloc::vec::Vec<(u64, u32, u16)>> = None;
-/// Protects VSPACE_GENS: map/unmap/protect can run concurrently on several cores
-/// (e.g. a supervisor mapping into another core's VSpace while it faults), and
-/// the Vec may reallocate. Held only for the short table lookup/update — never
-/// across a shootdown or any lock the shootdown path acquires.
+/// Per-VSpace record: (root, tlb_gen, pcid, tlbbitmap). `tlbbitmap` is seL4's
+/// x86 TLB bitmap: a mask of the cores that currently have this VSpace loaded
+/// (maintained on every context switch). A shootdown reads the mask directly
+/// instead of scanning other cores' current task, eliminating the race where a
+/// core switches into the VSpace between the scan and the IPI.
+struct VSpaceInfo { root: u64, gen: u32, pcid: u16, tlbbitmap: u64 }
+static mut VSPACE_GENS: Option<alloc::vec::Vec<VSpaceInfo>> = None;
+/// Protects VSPACE_GENS: map/unmap/protect and context switches on several cores
+/// touch it concurrently, and the Vec may reallocate. Held only for the short
+/// table lookup/update — never across a shootdown or any lock the shootdown
+/// path acquires.
 static VSPACE_LOCK: crate::sync::SpinLock = crate::sync::SpinLock::new();
-fn vspace_gens() -> &'static mut alloc::vec::Vec<(u64, u32, u16)> {
+fn vspace_gens() -> &'static mut alloc::vec::Vec<VSpaceInfo> {
     unsafe {
         if VSPACE_GENS.is_none() { VSPACE_GENS = Some(alloc::vec::Vec::new()); }
         VSPACE_GENS.as_mut().unwrap()
@@ -916,7 +971,7 @@ fn vspace_gens() -> &'static mut alloc::vec::Vec<(u64, u32, u16)> {
 pub fn vspace_tlb_gen(root: u64) -> u32 {
     let _l = VSPACE_LOCK.lock();
     let v = vspace_gens();
-    for &(r, g, _) in v.iter() { if r == root { return g; } }
+    for e in v.iter() { if e.root == root { return e.gen; } }
     0
 }
 /// The canonical PCID for a VSpace root (allocated lazily, monotonic, never
@@ -924,9 +979,9 @@ pub fn vspace_tlb_gen(root: u64) -> u32 {
 pub fn vspace_pcid(root: u64) -> u16 {
     let _l = VSPACE_LOCK.lock();
     let v = vspace_gens();
-    for &(r, _, p) in v.iter() { if r == root { return p; } }
+    for e in v.iter() { if e.root == root { return e.pcid; } }
     let p = crate::sched::alloc_pcid();
-    v.push((root, 0, p));
+    v.push(VSpaceInfo { root, gen: 0, pcid: p, tlbbitmap: 0 });
     p
 }
 /// A VSpace object was destroyed: drop its gen/PCID record (the PCID is never
@@ -934,15 +989,49 @@ pub fn vspace_pcid(root: u64) -> u16 {
 pub fn forget_vspace(root: u64) {
     let _l = VSPACE_LOCK.lock();
     let v = vspace_gens();
-    if let Some(pos) = v.iter().position(|(r, _, _)| *r == root) { v.remove(pos); }
+    if let Some(pos) = v.iter().position(|e| e.root == root) { v.remove(pos); }
 }
 pub fn bump_vspace_tlb(root: u64) {
     let _l = VSPACE_LOCK.lock();
     let v = vspace_gens();
     for e in v.iter_mut() {
-        if e.0 == root { e.1 = e.1.wrapping_add(1); return; }
+        if e.root == root { e.gen = e.gen.wrapping_add(1); return; }
     }
-    v.push((root, 1, 0));
+    v.push(VSpaceInfo { root, gen: 1, pcid: 0, tlbbitmap: 0 });
+}
+/// Record that core `core` now has VSpace `root` loaded (context switch in).
+/// Also returns the VSpace's PCID (one lock acquisition for both).
+pub fn vspace_switch_in(root: u64, core: usize) -> u16 {
+    if root == 0 { return 0; }
+    let _l = VSPACE_LOCK.lock();
+    let v = vspace_gens();
+    let bit = 1u64 << (core & 63);
+    for e in v.iter_mut() {
+        if e.root == root {
+            e.tlbbitmap |= bit;
+            return e.pcid;
+        }
+    }
+    let p = crate::sched::alloc_pcid();
+    v.push(VSpaceInfo { root, gen: 0, pcid: p, tlbbitmap: bit });
+    p
+}
+/// Record that core `core` no longer has VSpace `root` loaded (context switch out).
+pub fn vspace_switch_out(root: u64, core: usize) {
+    if root == 0 { return; }
+    let _l = VSPACE_LOCK.lock();
+    let v = vspace_gens();
+    let bit = 1u64 << (core & 63);
+    for e in v.iter_mut() {
+        if e.root == root { e.tlbbitmap &= !bit; return; }
+    }
+}
+/// Current TLB-bitmap mask for VSpace `root` (cores with it loaded).
+pub fn vspace_tlbbitmap(root: u64) -> u64 {
+    let _l = VSPACE_LOCK.lock();
+    let v = vspace_gens();
+    for e in v.iter() { if e.root == root { return e.tlbbitmap; } }
+    0
 }
 #[inline]
 fn note_vspace_mutation(root: u64) {

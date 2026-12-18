@@ -1123,18 +1123,13 @@ pub fn shootdown_vspace_sync(root: u64, pcid: u16) {
         crate::arch::tlb_flush_all();
     }
     let _ = pcid;
-    // Find remote cores currently running a task whose address space == root.
-    // (This is the same information seL4 keeps in the per-VSpace TLB bitmap.)
-    let mut mask: u32 = 0;
-    for c in 0..MAX_CORES {
-        if c == me { continue; }
-        let tid = unsafe { CUR_BY_CORE[c].0 };
-        if tid == 0 || tid >= MAX_TASKS { continue; }
-        let t = unsafe { &*ensure_task(tid) };
-        if t.state != ST_UNUSED && t.cr3 == root {
-            mask |= 1u32 << c;
-        }
-    }
+    // Remote targets come from the per-VSpace TLB bitmap (seL4 x86 tlb_bitmap):
+    // the mask of cores that have this VSpace currently loaded, maintained on
+    // every context switch. Excludes this core. Cleared bits are racy only in
+    // the safe direction (a core that switches in after we read the mask bumps
+    // the generation and forces a flush on its switch; a core that switches out
+    // needs no flush).
+    let mask = (crate::object::vspace_tlbbitmap(root) & !(1u64 << (me & 63))) as u32;
     if mask == 0 { return; }
     let epoch = TLB_EPOCH.fetch_add(1, core::sync::atomic::Ordering::AcqRel) + 1;
     for c in 0..MAX_CORES {
@@ -1174,6 +1169,9 @@ fn switch_prep_locked(next: usize, keep_prev: bool) -> Option<SwitchSet> {
         rq_enqueue_locked(prev);
     }
     unsafe {
+        // Update the per-VSpace TLB bitmap: this core no longer has prev's
+        // address space loaded, and now has next's.
+        if prev != 0 && task(prev).cr3 != 0 { crate::object::vspace_switch_out(task(prev).cr3, c); }
         CUR_BY_CORE[c].0 = next;
         let (new_cr3, new_pcid, ntop) = if next == 0 {
             (IDLE_CR3[c], 0u16, task(0).kstack_top)
@@ -1182,6 +1180,7 @@ fn switch_prep_locked(next: usize, keep_prev: bool) -> Option<SwitchSet> {
             // PCID is a property of the VSpace (ASID), shared by every task in it.
             (n.cr3, crate::object::vspace_pcid(n.cr3), n.kstack_top)
         };
+        if next != 0 && new_cr3 != 0 { crate::object::vspace_switch_in(new_cr3, c); }
         // If the incoming VSpace was mutated since this task last ran, force a
         // TLB flush on this switch (PCID 0, no NOFLUSH).
         let need_flush = next != 0 && new_cr3 != 0
@@ -1246,6 +1245,7 @@ pub fn schedule() {
         let next = pick_next(prev);
         if next != prev {
             unsafe {
+                if prev != 0 && task(prev).cr3 != 0 { crate::object::vspace_switch_out(task(prev).cr3, c); }
                 CUR_BY_CORE[c].0 = next;
                 // Idle (task 0) uses this core's saved idle CR3, NOT TASKS[0].cr3:
                 // TASKS[0].cr3 is only meaningful on the BSP (set by run()); on an
@@ -1257,6 +1257,7 @@ pub fn schedule() {
                     let n = task(next);
                     (n.cr3, crate::object::vspace_pcid(n.cr3), n.kstack_top)
                 };
+                if next != 0 && new_cr3 != 0 { crate::object::vspace_switch_in(new_cr3, c); }
                 let need_flush = next != 0 && new_cr3 != 0
                     && crate::object::vspace_tlb_gen(new_cr3) != task(next).tlb_seen;
                 if need_flush { task_mut(next).tlb_seen = crate::object::vspace_tlb_gen(new_cr3); }
@@ -2115,7 +2116,9 @@ pub fn ap_take_task(_core: usize) -> Option<usize> {
 /// switch_context path, so SYS_EXIT returns cleanly to this core's idle context.
 pub fn task_run_info(tid: usize) -> (u64,u64,u64,u64) { let n = task(tid); (n.cr3, n.entry, n.user_rsp, n.kstack_top) }
 pub unsafe fn ap_prepare(core: usize, tid: usize, kstack_top: u64) {
-    CUR_BY_CORE[core & (MAX_CORES - 1)].0 = tid;
+    let c = core & (MAX_CORES - 1);
+    if tid != 0 && tid < MAX_TASKS && task(tid).cr3 != 0 { crate::object::vspace_switch_in(task(tid).cr3, c); }
+    CUR_BY_CORE[c].0 = tid;
     gdt::set_rsp0_for(core, kstack_top);
 }
 pub unsafe fn ap_enter(cr3: u64, pcid: u16, entry: u64, user_rsp: u64, start_arg: u64) -> ! { paging::load_cr3_pcid(cr3, pcid); user::enter_user_iretq(cr3, entry, user_rsp, start_arg) }
@@ -2123,7 +2126,9 @@ pub fn run_task_on_core(core: usize, tid: usize) {
     AP_READY[core & (MAX_CORES - 1)].0.store(true, Ordering::Relaxed);
     let (cr3, pcid, entry, user_rsp, kstack_top, start_arg) = { let n = task(tid); (n.cr3, n.pcid, n.entry, n.user_rsp, n.kstack_top, n.start_arg) };
     unsafe {
-        CUR_BY_CORE[core & (MAX_CORES - 1)].0 = tid;
+        let c = core & (MAX_CORES - 1);
+        if cr3 != 0 { crate::object::vspace_switch_in(cr3, c); }
+        CUR_BY_CORE[c].0 = tid;
         gdt::set_rsp0_for(core, kstack_top);
         paging::load_cr3_pcid(cr3, pcid);
     }
