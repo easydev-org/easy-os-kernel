@@ -181,6 +181,45 @@ pub fn alloc_contiguous(n: usize) -> Option<u64> {
     result
 }
 
+/// Allocate `n` physically contiguous frames whose base is aligned to
+/// `align_bytes` (a power of two, >= FRAME_SIZE). Used for large/huge Frame
+/// objects (2 MiB, 1 GiB): the hardware requires the leaf's physical base to be
+/// aligned to the page size. Returns the base physical address.
+pub fn alloc_contiguous_aligned(n: usize, align_bytes: u64) -> Option<u64> {
+    if n == 0 || align_bytes == 0 || !align_bytes.is_power_of_two() {
+        return None;
+    }
+    let align_frames = core::cmp::max(1usize, (align_bytes / FRAME_SIZE as u64) as usize);
+    lock();
+    let mut result = None;
+    unsafe {
+        if BITMAP.free >= n {
+            let mut run = 0usize;
+            let mut start = 0usize;
+            for f in 0..BITMAP.cap_frames {
+                // Only start a run on an alignment boundary.
+                if run == 0 && f % align_frames != 0 {
+                    continue;
+                }
+                if !bit_get(f) {
+                    if run == 0 { start = f; }
+                    run += 1;
+                    if run == n {
+                        for g in start..start + n { bit_set(g); }
+                        BITMAP.free -= n;
+                        result = Some((start * FRAME_SIZE) as u64);
+                        break;
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+        }
+    }
+    unlock();
+    result
+}
+
 /// Mark an absolute [start, end) physical range as used.
 pub fn reserve_range(start: u64, end: u64) {
     if end <= start { return; }

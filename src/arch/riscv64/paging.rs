@@ -95,6 +95,70 @@ unsafe fn walk_to_l0(root: u64, vaddr: u64) -> Option<(u64, usize)> {
     Some((l0, i0))
 }
 
+/// Map a huge Frame of `size` bytes (4096, 2 MiB, 1 GiB) at `vaddr` -> `paddr`
+/// with an L1 megapage leaf or L2 gigapage leaf when the target slot is empty.
+/// Returns true on success. (seL4 Page_Map for a large frame object.)
+pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -> bool {
+    if size == PAGE {
+        map_page(pml4, vaddr, paddr, flags);
+        return true;
+    }
+    if size != 0x20_0000 && size != 0x4000_0000 { return false; }
+    if vaddr & (size - 1) != 0 || paddr & (size - 1) != 0 { return false; }
+    let i2 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 21) & 0x1ff) as usize;
+    unsafe {
+        let mut d = (pte_ppn(paddr) << 10) | V | R | W | X | A | D;
+        if flags & PTE_USER != 0 { d |= U; }
+        if flags & PTE_WRITE == 0 { d &= !W; }
+        if flags & PTE_NX != 0 { d &= !(R | W | X); d |= R; } // Sv39: leaf needs R or X
+        if size == 0x4000_0000 {
+            let e2 = read_entry(pml4, i2);
+            if e2 & V != 0 { return false; }
+            write_entry(pml4, i2, d);
+            core::arch::asm!("sfence.vma", options(nomem, nostack));
+            return true;
+        }
+        // 2 MiB: need an L1 table; if the L2 entry is a 1 GiB leaf, refuse.
+        let mut e = read_entry(pml4, i2);
+        let l1 = if e & V == 0 {
+            let t = match alloc_frame() { Some(t) => t, None => return false };
+            zero_table(t);
+            write_entry(pml4, i2, (pte_ppn(t) << 10) | V);
+            t
+        } else if e & (R | W | X) != 0 {
+            return false;
+        } else {
+            ((e >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12
+        };
+        e = read_entry(l1, i1);
+        if e & V != 0 { return false; }
+        write_entry(l1, i1, d);
+        core::arch::asm!("sfence.vma", options(nomem, nostack));
+        true
+    }
+}
+
+/// Size in bytes of the leaf mapping covering `vaddr` (4096 / 2 MiB / 1 GiB), 0 if none.
+pub fn probe_mapped_size(pml4: u64, vaddr: u64) -> u64 {
+    let i2 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 21) & 0x1ff) as usize;
+    let i0 = ((vaddr >> 12) & 0x1ff) as usize;
+    unsafe {
+        let e2 = read_entry(pml4, i2);
+        if e2 & V == 0 { return 0; }
+        if e2 & (R | W | X) != 0 { return 0x4000_0000; }
+        let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+        let e1 = read_entry(l1, i1);
+        if e1 & V == 0 { return 0; }
+        if e1 & (R | W | X) != 0 { return 0x20_0000; }
+        let l0 = ((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+        let e0 = read_entry(l0, i0);
+        if e0 & V == 0 { return 0; }
+        PAGE
+    }
+}
+
 pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
     unsafe {
         if let Some((l0, i0)) = walk_to_l0(pml4, vaddr) {
@@ -189,7 +253,26 @@ unsafe fn walk_leaf(root: u64, vaddr: u64) -> Option<(u64, usize)> {
 pub fn unmap_va(root: u64, vaddr: u64) -> bool {
     let va = vaddr & !0xfff;
     unsafe {
-        let (l0, i0) = match walk_leaf(root, va) { Some(x) => x, None => return false };
+        // Huge/leaf at L2 (1 GiB) or L1 (2 MiB) takes precedence over lower levels.
+        let i2 = ((va >> 30) & 0x1ff) as usize;
+        let i1 = ((va >> 21) & 0x1ff) as usize;
+        let i0 = ((va >> 12) & 0x1ff) as usize;
+        let e2 = read_entry(root, i2);
+        if e2 & V == 0 { return false; }
+        if e2 & (R | W | X) != 0 {
+            write_entry(root, i2, 0);
+            core::arch::asm!("sfence.vma", options(nomem, nostack));
+            return true;
+        }
+        let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+        let e1 = read_entry(l1, i1);
+        if e1 & V == 0 { return false; }
+        if e1 & (R | W | X) != 0 {
+            write_entry(l1, i1, 0);
+            core::arch::asm!("sfence.vma", options(nomem, nostack));
+            return true;
+        }
+        let l0 = ((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
         let e = read_entry(l0, i0);
         if e & V == 0 { return false; }
         write_entry(l0, i0, 0);
@@ -201,7 +284,33 @@ pub fn unmap_va(root: u64, vaddr: u64) -> bool {
 pub fn protect_va(root: u64, vaddr: u64, flags: u64) -> bool {
     let va = vaddr & !0xfff;
     unsafe {
-        let (l0, i0) = match walk_leaf(root, va) { Some(x) => x, None => return false };
+        let i2 = ((va >> 30) & 0x1ff) as usize;
+        let i1 = ((va >> 21) & 0x1ff) as usize;
+        let i0 = ((va >> 12) & 0x1ff) as usize;
+        let e2 = read_entry(root, i2);
+        if e2 & V == 0 { return false; }
+        if e2 & (R | W | X) != 0 {
+            let mut d = e2 & !(W | U | X);
+            if flags & PTE_USER != 0 { d |= U; }
+            if flags & PTE_WRITE != 0 { d |= W; }
+            if flags & PTE_NX == 0 { d |= X; }
+            write_entry(root, i2, d);
+            core::arch::asm!("sfence.vma", options(nomem, nostack));
+            return true;
+        }
+        let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+        let e1 = read_entry(l1, i1);
+        if e1 & V == 0 { return false; }
+        if e1 & (R | W | X) != 0 {
+            let mut d = e1 & !(W | U | X);
+            if flags & PTE_USER != 0 { d |= U; }
+            if flags & PTE_WRITE != 0 { d |= W; }
+            if flags & PTE_NX == 0 { d |= X; }
+            write_entry(l1, i1, d);
+            core::arch::asm!("sfence.vma", options(nomem, nostack));
+            return true;
+        }
+        let l0 = ((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
         let e = read_entry(l0, i0);
         if e & V == 0 { return false; }
         // Sv39 PTE: bit1=R bit2=W bit3=X bit4=U. A leaf needs R|W or X.

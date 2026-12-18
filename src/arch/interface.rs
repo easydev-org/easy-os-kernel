@@ -28,6 +28,12 @@ pub trait Arch {
     fn unmap_frame(space: u64, frame: u64) -> usize;
     fn unmap_va(space: u64, vaddr: u64) -> bool;
     fn protect_va(space: u64, vaddr: u64, perms: u64) -> bool;
+    /// Map a `size`-byte Frame (PAGE, 2 MiB or 1 GiB) at `vaddr` with `perms`,
+    /// installing one huge leaf when size > PAGE. Fails if the target leaf is
+    /// already occupied (no implicit splitting). seL4 Page_Map for sized frames.
+    fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, size: u64) -> bool;
+    /// Leaf mapping size covering `vaddr` (PAGE / 2 MiB / 1 GiB), 0 if unmapped.
+    fn probe_mapped_size(space: u64, vaddr: u64) -> u64;
     fn new_kernel_space() -> u64;
     fn read_space() -> u64;
     fn free_user_space(space: u64);
@@ -80,6 +86,12 @@ pub fn unmap_frame(space: u64, frame: u64) -> usize { Impl::unmap_frame(space, f
 pub fn unmap_va(space: u64, vaddr: u64) -> bool { Impl::unmap_va(space, vaddr) }
 #[inline]
 pub fn protect_va(space: u64, vaddr: u64, perms: u64) -> bool { Impl::protect_va(space, vaddr, perms) }
+#[inline]
+pub fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, size: u64) -> bool {
+    Impl::map_page_size(space, vaddr, paddr, perms, size)
+}
+#[inline]
+pub fn probe_mapped_size(space: u64, vaddr: u64) -> u64 { Impl::probe_mapped_size(space, vaddr) }
 #[inline]
 pub fn new_kernel_space() -> u64 { Impl::new_kernel_space() }
 #[inline]

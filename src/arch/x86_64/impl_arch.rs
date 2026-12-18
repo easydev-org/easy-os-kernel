@@ -36,6 +36,16 @@ impl Arch for X86_64 {
         }
         crate::paging::map_page(space, vaddr, paddr, flags);
     }
+    fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, size: u64) -> bool {
+        use crate::arch::interface::map;
+        let mut flags = crate::paging::PTE_PRESENT;
+        if perms & map::WRITE != 0 { flags |= crate::paging::PTE_WRITE; }
+        if perms & map::USER != 0 { flags |= crate::paging::PTE_USER; }
+        crate::paging::map_page_size(space, vaddr, paddr, flags, size)
+    }
+    fn probe_mapped_size(space: u64, vaddr: u64) -> u64 {
+        crate::paging::probe_mapped_size(space, vaddr)
+    }
     fn unmap_frame(space: u64, frame: u64) -> usize {
         crate::paging::unmap_frame(space, frame)
     }

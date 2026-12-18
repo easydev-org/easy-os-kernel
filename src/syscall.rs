@@ -496,7 +496,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP_FRAME) => op(tid, OP_VSPACE_UNMAP_FRAME, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Frame(_), FRAME_M_MAP) => op(tid, OP_MAP_FRAME, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Frame(_), FRAME_M_UNMAP) => op(tid, OP_UNMAP_FRAME, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Untyped(_), UNTYPED_M_RETYPE) => op(tid, OP_UNTYPED_RETYPE, slot as u64, a1, a2, 0, 0),
+        (crate::cap::ObjKind::Untyped(_), UNTYPED_M_RETYPE) => op(tid, OP_UNTYPED_RETYPE, slot as u64, a1, a2, a3, a4),
         (crate::cap::ObjKind::Untyped(_), UNTYPED_M_SPLIT) => op(tid, OP_UNTYPED_SPLIT, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::SchedContext(_), SC_M_CONFIGURE) => op(tid, OP_SC_CONFIGURE, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::SharedRegion(_), REGION_M_MAP) => op(tid, OP_REGION_MAP, slot as u64, 0, 0, 0, 0),
@@ -1498,6 +1498,12 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let slot = a0 as usize;
             let off = a1;
             let ty = a2;
+            // a3 = frame size in bytes (0 => 4 KiB; 2 MiB / 1 GiB for large/huge
+            // Frame objects, seL4-sized frames). Ignored for non-Frame types.
+            let fsize = match a3 {
+                0 => crate::object::FRAME_SIZE_SMALL,
+                v => v,
+            };
             match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Untyped(uid) => {
@@ -1508,7 +1514,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                                 .map(|id| (id, crate::cap::ObjKind::SchedContext(id))),
                             3 => crate::object::untyped_retype_vspace(uid, off)
                                 .map(|id| (id, crate::cap::ObjKind::VSpace(id))),
-                            _ => crate::object::untyped_retype_frame(uid, off)
+                            _ => crate::object::untyped_retype_frame_sized(uid, off, fsize)
                                 .map(|id| (id, crate::cap::ObjKind::Frame(id))),
                         };
                         match carved {
@@ -1536,7 +1542,11 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::Frame(fid) => {
-                        sched::map_frame_into(tid, fid).unwrap_or(u64::MAX)
+                        if crate::object::frame_size(fid) != crate::object::FRAME_SIZE_SMALL {
+                            u64::MAX // huge Frame: map it through its VSpace at an explicit VA
+                        } else {
+                            sched::map_frame_into(tid, fid).unwrap_or(u64::MAX)
+                        }
                     }
                     _ => u64::MAX,
                 },

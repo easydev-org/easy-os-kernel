@@ -25,7 +25,7 @@ pub use interface::{
     idle_halt, new_kernel_space, page_size, read_space, region_va_base, shared_va_base, shared_va_stride,
     slot_window, this_cpu, tlb_flush_all, unmap_frame, probe_paddr,
     counter, counter_hz,
-    unmap_va, protect_va,
+    unmap_va, protect_va, map_page_size, probe_mapped_size,
 };
 pub use interface::{UNIX_RET_IDX, UNIX_PC_IDX, UNIX_SYSCALL_LEN, TRAP_WORDS};
 

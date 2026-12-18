@@ -78,6 +78,9 @@ struct Entry {
     /// Frame reference count: number of live VSpace mappings of a Frame-backed
     /// object (seL4-style frame cap sharing). A Frame is not freed while mapped.
     frame_refs: u32,
+    /// Frame object size in bytes: 4096 (4 KiB), 0x20_0000 (2 MiB) or 0x4000_0000
+    /// (1 GiB) — seL4-style sized frame objects. 0 for non-Frame kinds.
+    frame_size: u64,
     /// VSpace: generation bumped on every map/unmap/protect performed from a
     /// different address space (the target VSpace's TLB must be flushed before
     /// its task runs). 0 for other object kinds.
@@ -105,7 +108,7 @@ const DEAD: Entry = Entry {
     tcb_entry: 0,
     tcb_stack: 0,
     sc_budget: 0,
-    sc_period: 0, frame_refs: 0, tlb_gen: 0, va_slot: 0,
+    sc_period: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: 0,
 };
 
 /// The object table: a lazily-grown heap vector of Entry (id-indexed). This removes
@@ -254,7 +257,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                             live: true, ty: ObjType::Frame, frame: f, mmio_base: 0, mmio_len: 0,
                             pending: 0, waiter: -1, irq: 255, ep_slot: 0, from_untyped: false,
                             tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
-                            frame_refs: 0, tlb_gen: 0, va_slot: 0,
+                            frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
                         };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
@@ -274,7 +277,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                             live: true, ty: ObjType::VSpace, frame: 0, mmio_base: root, mmio_len: 0,
                             pending: 0, waiter: -1, irq: 255, ep_slot: 0, from_untyped: false,
                             tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0,
-                            frame_refs: 0, tlb_gen: 0, va_slot: 0,
+                            frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
                         };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
@@ -298,7 +301,7 @@ pub fn create_vcpu() -> Option<u64> {
                 (*objs())[i] = Entry {
                     live: true, ty: ObjType::Vcpu, frame: 0, mmio_base: h, mmio_len: 0,
                     pending: 0, waiter: -1, irq: 255, ep_slot: 0, from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, tlb_gen: 0, va_slot: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -441,7 +444,16 @@ pub fn create_untyped(pages: usize) -> Option<u64> {
     if pages == 0 || pages > max_alloc_pages() {
         return None;
     }
-    let base = pmm::alloc_contiguous(pages)?;
+    // seL4-style untyped alignment: a power-of-two-sized untyped is itself
+    // aligned to its size (up to 16 MiB, so a 512-page = 2 MiB untyped starts on
+    // a 2 MiB boundary and can back 2 MiB large Frame objects). Non-power-of-two
+    // sizes stay 4 KiB aligned.
+    let align = if pages.is_power_of_two() && pages <= 4096 {
+        (pages as u64) * pmm::FRAME_SIZE as u64
+    } else {
+        pmm::FRAME_SIZE as u64
+    };
+    let base = pmm::alloc_contiguous_aligned(pages, align)?;
     if base == 0 {
         return None;
     }
@@ -462,7 +474,7 @@ pub fn create_untyped(pages: usize) -> Option<u64> {
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, tlb_gen: 0, va_slot: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -485,24 +497,50 @@ pub fn untyped_info(id: u64) -> Option<(u64, u64)> {
     }
 }
 
+/// Supported Frame object sizes (seL4-sized frames): 4 KiB, 2 MiB, 1 GiB.
+pub const FRAME_SIZE_SMALL: u64 = 4096;
+pub const FRAME_SIZE_LARGE: u64 = 0x20_0000;
+pub const FRAME_SIZE_HUGE: u64 = 0x4000_0000;
+
 /// Carve a single 4 KiB Frame out of the untyped region `untyped_id` at byte
-/// offset `offset` (page-aligned, within the region). Creates a Frame object for
-/// that physical page; the caller maps it via SYS_MAP_FRAME.
+/// `offset`.
 pub fn untyped_retype_frame(untyped_id: u64, offset: u64) -> Option<u64> {
-    let (base, len) = untyped_info(untyped_id)?;
-    if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len {
+    untyped_retype_frame_sized(untyped_id, offset, FRAME_SIZE_SMALL)
+}
+
+/// Carve a Frame of `size` bytes (4096, 2 MiB, 1 GiB) out of the untyped region
+/// `untyped_id` at byte `offset` (aligned to `size`, within the region). All
+/// pages of the frame are marked as subdivided in the untyped bitmap; the
+/// physical base must be aligned to `size` (the untyped base is page-aligned, so
+/// we verify the resulting physical address alignment as well).
+pub fn untyped_retype_frame_sized(untyped_id: u64, offset: u64, size: u64) -> Option<u64> {
+    if size != FRAME_SIZE_SMALL && size != FRAME_SIZE_LARGE && size != FRAME_SIZE_HUGE {
         return None;
     }
-    let uidx = idx(untyped_id)?;
-    let page = (offset / pmm::FRAME_SIZE as u64) as usize;
-    // Retype-on-demand: refuse to carve a page already subdivided (no overlap).
-    unsafe {
-        if page / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][page / 64] >> (page % 64)) & 1 != 0 {
-            return None;
-        }
-        (*ubits())[uidx][page / 64] |= 1 << (page % 64);
+    let (base, len) = untyped_info(untyped_id)?;
+    if offset % size != 0 || offset + size > len {
+        return None;
     }
     let phys = base + offset;
+    if phys % size != 0 {
+        return None; // hardware requires a leaf's PA aligned to its size
+    }
+    let uidx = idx(untyped_id)?;
+    let first_page = (offset / pmm::FRAME_SIZE as u64) as usize;
+    let npages = (size / pmm::FRAME_SIZE as u64) as usize;
+    // Retype-on-demand: refuse to carve pages already subdivided (no overlap).
+    unsafe {
+        for p in 0..npages {
+            let pg = first_page + p;
+            if pg / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][pg / 64] >> (pg % 64)) & 1 != 0 {
+                return None;
+            }
+        }
+        for p in 0..npages {
+            let pg = first_page + p;
+            (*ubits())[uidx][pg / 64] |= 1 << (pg % 64);
+        }
+    }
     unsafe {
         reserve_one_obj();
         for i in 0..objs().len() {
@@ -518,13 +556,26 @@ pub fn untyped_retype_frame(untyped_id: u64, offset: u64) -> Option<u64> {
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, tlb_gen: 0, va_slot: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: size, tlb_gen: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
     }
     None
+}
+
+/// Size in bytes of a Frame object (4096 for non-Frame / unknown).
+pub fn frame_size(id: u64) -> u64 {
+    match idx(id) {
+        Some(i) => unsafe {
+            if (*objs())[i].live && (*objs())[i].ty == ObjType::Frame {
+                let sz = (*objs())[i].frame_size;
+                if sz == 0 { FRAME_SIZE_SMALL } else { sz }
+            } else { FRAME_SIZE_SMALL }
+        },
+        None => FRAME_SIZE_SMALL,
+    }
 }
 
 /// (physical base) of a Frame object, or None.
@@ -584,7 +635,7 @@ pub fn untyped_retype_region(untyped_id: u64, offset: u64, pages: usize) -> Opti
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, tlb_gen: 0, va_slot: alloc_va_slot(),
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(),
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -664,7 +715,7 @@ fn retype_metadata_obj(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64>
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, tlb_gen: 0, va_slot: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -781,7 +832,7 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, tlb_gen: 0, va_slot: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -857,12 +908,21 @@ pub fn vspace_root(id: u64) -> Option<u64> {
 pub fn vspace_map_rights(vspace_id: u64, frame_id: u64, vaddr: u64, perms: u64) -> bool {
     let root = match vspace_root(vspace_id) { Some(r) => r, None => return false };
     let phys = match frame_info(frame_id) { Some(p) => p, None => return false };
-    if vaddr & 0xfff != 0 { return false; }
-    // Overwriting an existing mapping: drop the old frame's refcount first.
-    if let Some(old) = crate::arch::probe_paddr(root, vaddr) {
-        if let Some(old_id) = frame_id_by_phys(old) { bump_frame_refs(old_id, -1); }
+    let size = frame_size(frame_id);
+    if vaddr & (size - 1) != 0 { return false; }
+    // Overwriting an existing mapping is allowed only when the existing leaf has
+    // the SAME size (replaces the old mapping, e.g. COW break map-over-VA for
+    // 4 KiB pages). A mapping that would overlap a huge leaf of a different size
+    // is refused instead (no implicit splitting).
+    let existing = crate::arch::probe_mapped_size(root, vaddr);
+    if existing != 0 {
+        if existing != size { return false; }
+        if let Some(old) = crate::arch::probe_paddr(root, vaddr) {
+            if let Some(old_id) = frame_id_by_phys(old) { bump_frame_refs(old_id, -1); }
+        }
+        if !crate::arch::unmap_va(root, vaddr) { return false; }
     }
-    crate::arch::map_page(root, vaddr, phys, perms);
+    if !crate::arch::map_page_size(root, vaddr, phys, perms, size) { return false; }
     bump_frame_refs(frame_id, 1);
     note_vspace_mutation(root);
     true
@@ -881,6 +941,8 @@ pub fn vspace_unmap(vspace_id: u64, frame_id: u64) -> u64 {
     let root = match vspace_root(vspace_id) { Some(r) => r, None => return 0 };
     let phys = match frame_info(frame_id) { Some(p) => p, None => return 0 };
     let n = crate::arch::unmap_frame(root, phys) as u64;
+    // unmap_frame returns the number of leaf mappings cleared (1 per huge leaf,
+    // one per 4 KiB mapping); each counted mapping holds one frame ref.
     if n > 0 { bump_frame_refs(frame_id, -(n as i32)); note_vspace_mutation(root); }
     n
 }
@@ -889,6 +951,7 @@ pub fn vspace_unmap(vspace_id: u64, frame_id: u64) -> u64 {
 /// page was backed by a Frame object, drop its mapping refcount.
 pub fn vspace_unmap_va(vspace_id: u64, vaddr: u64) -> bool {
     let root = match vspace_root(vspace_id) { Some(r) => r, None => return false };
+    let size = crate::arch::probe_mapped_size(root, vaddr);
     let phys = crate::arch::probe_paddr(root, vaddr);
     let ok = crate::arch::unmap_va(root, vaddr);
     if ok {
@@ -896,6 +959,7 @@ pub fn vspace_unmap_va(vspace_id: u64, vaddr: u64) -> bool {
         if let Some(p) = phys {
             if let Some(fid) = frame_id_by_phys(p) { bump_frame_refs(fid, -1); }
         }
+        let _ = size;
     }
     ok
 }
@@ -906,8 +970,11 @@ fn frame_id_by_phys(phys: u64) -> Option<u64> {
     unsafe {
         for i in 0..objs().len() {
             let e = &(*objs())[i];
-            if e.live && e.ty == ObjType::Frame && e.frame != 0 && (e.frame & !0xfff) == f {
-                return Some(OBJ_ID_BASE + (i as u64) + 1);
+            if e.live && e.ty == ObjType::Frame && e.frame != 0 {
+                let sz = if e.frame_size == 0 { FRAME_SIZE_SMALL } else { e.frame_size };
+                if f >= e.frame && f < e.frame + sz {
+                    return Some(OBJ_ID_BASE + (i as u64) + 1);
+                }
             }
         }
     }
@@ -925,26 +992,29 @@ pub fn vspace_protect(vspace_id: u64, vaddr: u64, perms: u64) -> bool {
 /// Frames whose owning Frame object was destroyed while still mapped: freed
 /// when the last VSpace mapping drops (it is the unmap path that parks the PTE
 /// cleanup, so destroy stays O(1) and never scans other tasks' page tables).
-static mut DEFERRED_FREE: Option<alloc::vec::Vec<u64>> = None;
-fn deferred_free() -> &'static mut alloc::vec::Vec<u64> {
+static mut DEFERRED_FREE: Option<alloc::vec::Vec<(u64, u64)>> = None; // (phys_base, size)
+fn deferred_free() -> &'static mut alloc::vec::Vec<(u64, u64)> {
     unsafe {
         if DEFERRED_FREE.is_none() { DEFERRED_FREE = Some(alloc::vec::Vec::new()); }
         DEFERRED_FREE.as_mut().unwrap()
     }
 }
-fn defer_free_frame(phys: u64) {
+fn defer_free_frame(phys: u64, size: u64) {
     let f = phys & !0xfff;
     let v = deferred_free();
-    if !v.iter().any(|&p| p == f) { v.push(f); }
+    if !v.iter().any(|&(p, _)| p == f) { v.push((f, size)); }
 }
 fn is_deferred_free(phys: u64) -> bool {
     let f = phys & !0xfff;
-    deferred_free().iter().any(|&p| p == f)
+    deferred_free().iter().any(|&(p, _)| p == f)
 }
-fn drop_deferred_free(phys: u64) {
+fn drop_deferred_free(phys: u64) -> u64 {
     let f = phys & !0xfff;
     let v = deferred_free();
-    if let Some(pos) = v.iter().position(|&p| p == f) { v.remove(pos); }
+    if let Some(pos) = v.iter().position(|&(p, _)| p == f) {
+        let (_, sz) = v.remove(pos);
+        sz
+    } else { 0 }
 }
 /// Count live Frame objects backed by physical page `phys`.
 fn frame_refs_of(phys: u64) -> u32 {
@@ -977,8 +1047,17 @@ fn bump_frame_refs(frame_id: u64, delta: i32) {
     }
     if became_zero && phys != 0 && is_deferred_free(phys) {
         // Last mapping of a destroyed-but-mapped Frame is gone: free it now.
-        drop_deferred_free(phys);
-        pmm::free_frame(phys);
+        let sz = drop_deferred_free(phys);
+        let pages = core::cmp::max(1, (sz as usize) / pmm::FRAME_SIZE);
+        // A huge frame may still be mapped in other spaces via unmap_frame-based
+        // paths; unmap the whole range first, then free every 4 KiB page.
+        for p in 0..pages {
+            let f = phys + (p * pmm::FRAME_SIZE) as u64;
+            crate::sched::unmap_frame_everywhere(f);
+        }
+        for p in 0..pages {
+            pmm::free_frame(phys + (p * pmm::FRAME_SIZE) as u64);
+        }
     }
 }
 
@@ -1041,7 +1120,7 @@ pub fn untyped_split(parent_id: u64, offset: u64, pages: usize) -> Option<u64> {
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, tlb_gen: 0, va_slot: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -1117,7 +1196,7 @@ pub fn create_region(pages: usize) -> Option<u64> {
                     // A pool-carved region doesn't free its pages on destroy (the
                     // root untyped owns them; root untyped is permanent).
                     from_untyped,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, tlb_gen: 0, va_slot: alloc_va_slot(),
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(),
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -1216,7 +1295,7 @@ pub fn create_region_scatter(pages: usize) -> Option<u64> {
                     irq: 255,
                     ep_slot: 0,
                     from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, tlb_gen: 0, va_slot: alloc_va_slot(),
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(),
                 };
                 (*rframes())[i] = frames;
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
@@ -1274,7 +1353,7 @@ pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
                 };
                 (*objs())[i] = Entry {
                     live: true, ty, frame, mmio_base, mmio_len,
-                    pending: 0, waiter: -1, irq: 255, ep_slot, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, tlb_gen: 0, va_slot: 0,
+                    pending: 0, waiter: -1, irq: 255, ep_slot, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0,
                 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -1366,11 +1445,12 @@ pub fn destroy(id: u64) -> usize {
         Some(i) => i,
         None => return 0,
     };
-    let (frame, ty, region_len, from_untyped, vspace_root, scatter_frames, dead_va_slot, dead_refs) = unsafe {
+    let (frame, ty, region_len, from_untyped, vspace_root, scatter_frames, dead_va_slot, dead_refs, dead_fsize) = unsafe {
         if !(*objs())[i].live {
             return 0;
         }
         let dr = (*objs())[i].frame_refs;
+        let dfs = (*objs())[i].frame_size;
         (*objs())[i].live = false;
         let vs = if (*objs())[i].ty == ObjType::SharedRegion { (*objs())[i].va_slot } else { 0 };
         // Move the scatter frame list out (if any) so we can free those exact frames.
@@ -1387,7 +1467,8 @@ pub fn destroy(id: u64) -> usize {
         }
         (*objs())[i].frame = 0;
         (*objs())[i].va_slot = 0;
-        (f, t, rl, fu, vr, sf, vs, dr)
+        (*objs())[i].frame_size = 0;
+        (f, t, rl, fu, vr, sf, vs, dr, dfs)
     };
     // Free a VSpace's page-table root and any tables it holds (allocated
     // separately from the untyped backing page).
@@ -1412,7 +1493,8 @@ pub fn destroy(id: u64) -> usize {
         // them). Frame/Tcb/SchedContext occupy one page; a SharedRegion occupies
         // region_len/FRAME_SIZE.
         let pages = match ty {
-            ObjType::Frame | ObjType::Tcb | ObjType::SchedContext => 1,
+            ObjType::Frame => core::cmp::max(1, (dead_fsize as usize) / pmm::FRAME_SIZE),
+            ObjType::Tcb | ObjType::SchedContext => 1,
             _ => (region_len as usize + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE,
         };
         for p in 0..pages {
@@ -1442,10 +1524,16 @@ pub fn destroy(id: u64) -> usize {
             ObjType::Frame => {
                 // dead_refs was captured before marking the object dead.
                 if dead_refs > 0 {
-                    defer_free_frame(frame);
+                    defer_free_frame(frame, dead_fsize);
                 } else {
-                    crate::sched::unmap_frame_everywhere(frame);
-                    pmm::free_frame(frame);
+                    let fsz = if dead_fsize == 0 { FRAME_SIZE_SMALL } else { dead_fsize };
+                    let pages = (fsz / pmm::FRAME_SIZE as u64) as usize;
+                    for p in 0..pages {
+                        crate::sched::unmap_frame_everywhere(frame + (p * pmm::FRAME_SIZE) as u64);
+                    }
+                    for p in 0..pages {
+                        pmm::free_frame(frame + (p * pmm::FRAME_SIZE) as u64);
+                    }
                 }
             }
             // SharedPage owns a single frame.
@@ -1476,10 +1564,9 @@ pub fn is_live_object_frame(frame: u64) -> bool {
     unsafe {
         for i in 0..objs().len() {
             let e = &(*objs())[i];
-            if e.live && (e.ty == ObjType::SharedPage || e.ty == ObjType::Frame) && e.frame != 0
-                && (e.frame & !0xfff) == f
-            {
-                return true;
+            if e.live && (e.ty == ObjType::SharedPage || e.ty == ObjType::Frame) && e.frame != 0 {
+                let sz = if e.ty == ObjType::Frame && e.frame_size != 0 { e.frame_size } else { FRAME_SIZE_SMALL };
+                if f >= (e.frame & !0xfff) && f < e.frame + sz { return true; }
             }
         }
     }

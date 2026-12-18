@@ -205,6 +205,43 @@ mechanism, all OS policy is in the handler):
   `TCB_RESUME` + `WAIT_NOTIFY` (one fewer syscall/scheduler round-trip per
   delegated event).
 
+## Large / huge pages (seL4-sized Frame objects)
+
+Aligned with seL4's `seL4_ARM_LargePage` / `seL4_X86_LargePage` and
+`seL4_X86_HugePage`: a **Frame** is sized at retype time, and `VSPACE_MAP`
+installs one leaf PTE for it.
+
+- `UNTYPED_RETYPE` (method 10 on an Untyped cap) takes `a1 = byte offset`,
+  `a2 = type` (0 Frame, 1 TCB, 2 SchedContext, 3 VSpace) and, for type 0,
+  `a3 = frame size in bytes`: `4096` (4 KiB), `0x200000` (2 MiB) or
+  `0x40000000` (1 GiB). `0`/omitted means 4 KiB. The offset must be aligned to
+  the size, the untyped must cover `[offset, offset+size)` and the resulting
+  physical base must be aligned to the size. All pages of the frame are
+  marked subdivided in the untyped bitmap (retype-on-demand, no overlap).
+  `UNTYPED_CREATE` allocates power-of-two-sized untypeds aligned to their size
+  (up to 16 MiB), so a 512-page untyped yields 2 MiB-aligned memory for large
+  frames.
+- `VSPACE_MAP` (method 10 on a VSpace cap, `a1 = Frame cap`, `a2 = vaddr`,
+  `a3 = rights`) uses the frame's size: `vaddr` must be aligned to the size,
+  and the destination leaf must be empty (**no implicit splitting** of an
+  existing mapping — `VSPACE_MAP` fails, like seL4 returning an error for an
+  occupied slot). A 2 MiB frame installs an L2/PDE leaf (`PTE_HUGE` on x86,
+  L2 block on aarch64, L1 megapage on riscv Sv39); a 1 GiB frame installs a
+  PDPT/L1/L2 gigapage leaf. `FRAME_MAP` (map into the caller's own space at a
+  kernel-chosen VA) remains 4 KiB only; huge frames are mapped explicitly with
+  `VSPACE_MAP`.
+- `VSPACE_UNMAP` / `VSPACE_UNMAP_FRAME` / `VSPACE_PROTECT` operate on the leaf
+  covering the address, including huge leaves (a single huge leaf is removed /
+  its permission bits updated; TLB is invalidated via the same mutation path
+  and shootdown as 4 KiB pages). `VSPACE_UNMAP_FRAME` matches a huge frame's
+  whole physical range.
+- `VSPACE_PROTECT` on a huge leaf changes write/user permissions for the whole
+  leaf (e.g. COW-protect a 2 MiB mapping RO in one call).
+- `PROBE`/`probe_paddr` already fold the sub-page offset for huge leaves, so
+  supervisor memory access and `TCB` frame walks see the right physical bytes.
+- Frame destroy frees all `size/4KiB` pages (or clears their untyped bits when
+  carved from untyped). Deferred-free while mapped remains supported.
+
 ## Ownership and lifetime
 
 - **Frame** is an independent object (`OBJ_CREATE` type 6 or untyped retype).

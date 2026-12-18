@@ -110,6 +110,89 @@ unsafe fn walk_to_l3(root: u64, vaddr: u64) -> Option<(u64, usize)> {
     Some((l3, i3))
 }
 
+/// Map a huge Frame of `size` bytes (4096, 2 MiB, 1 GiB) at `vaddr` -> `paddr`
+/// with a single block descriptor (L2 block for 2 MiB, L1 block for 1 GiB) when
+/// the target slot is empty. Returns true on success. (seL4 Page_Map for a
+/// large frame object.)
+pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -> bool {
+    if size == PAGE {
+        map_page(pml4, vaddr, paddr, flags);
+        return true;
+    }
+    if size != 0x20_0000 && size != 0x4000_0000 { return false; }
+    if vaddr & (size - 1) != 0 || paddr & (size - 1) != 0 { return false; }
+    let i0 = ((vaddr >> 39) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i2 = ((vaddr >> 21) & 0x1ff) as usize;
+    unsafe {
+        // L0 -> L1
+        let mut e = read_entry(pml4, i0);
+        let l1 = if e & D_VALID == 0 {
+            let t = match alloc_frame() { Some(t) => t, None => return false };
+            zero_table(t);
+            write_entry(pml4, i0, t | D_VALID | D_TABLE);
+            t
+        } else if (e & D_TABLE) == 0 {
+            return false; // L1 block present; refusing implicit split
+        } else { e & 0x0000_FFFF_FFFF_F000 };
+        if size == 0x4000_0000 {
+            e = read_entry(l1, i1);
+            if e & D_VALID != 0 { return false; } // slot occupied
+            let mut d = (paddr & !0x3fff_ffff) | D_VALID | D_AF;
+            d |= if size == 0x4000_0000 { D_BLOCK } else { 0 };
+            if flags & PTE_USER != 0 { d |= D_AP_USER; }
+            if flags & PTE_WRITE == 0 { d |= 1 << 7; }
+            let _ = D_ATTR_NORMAL; let _ = D_SH_INNER;
+            d |= D_ATTR_NORMAL | D_SH_INNER;
+            write_entry(l1, i1, d);
+            core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
+            return true;
+        }
+        // 2 MiB: L1 must point at an L2 table (create if absent).
+        e = read_entry(l1, i1);
+        let l2 = if e & D_VALID == 0 {
+            let t = match alloc_frame() { Some(t) => t, None => return false };
+            zero_table(t);
+            write_entry(l1, i1, t | D_VALID | D_TABLE);
+            t
+        } else if (e & D_TABLE) == 0 {
+            return false; // 1 GiB block present; refusing implicit split
+        } else { e & 0x0000_FFFF_FFFF_F000 };
+        let e2 = read_entry(l2, i2);
+        if e2 & D_VALID != 0 { return false; }
+        let mut d = (paddr & !0x1f_ffff) | D_VALID | D_AF | D_ATTR_NORMAL | D_SH_INNER;
+        if flags & PTE_USER != 0 { d |= D_AP_USER; }
+        if flags & PTE_WRITE == 0 { d |= 1 << 7; }
+        write_entry(l2, i2, d);
+        core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
+        true
+    }
+}
+
+/// Size in bytes of the leaf mapping covering `vaddr` (4096 / 2 MiB / 1 GiB), 0 if none.
+pub fn probe_mapped_size(pml4: u64, vaddr: u64) -> u64 {
+    let i0 = ((vaddr >> 39) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i2 = ((vaddr >> 21) & 0x1ff) as usize;
+    let i3 = ((vaddr >> 12) & 0x1ff) as usize;
+    unsafe {
+        let e0 = read_entry(pml4, i0);
+        if e0 & D_VALID == 0 || (e0 & D_TABLE) == 0 { return 0; }
+        let l1 = e0 & 0x0000_FFFF_FFFF_F000;
+        let e1 = read_entry(l1, i1);
+        if e1 & D_VALID == 0 { return 0; }
+        if (e1 & D_TABLE) != D_TABLE { return 0x4000_0000; }
+        let l2 = e1 & 0x0000_FFFF_FFFF_F000;
+        let e2 = read_entry(l2, i2);
+        if e2 & D_VALID == 0 { return 0; }
+        if (e2 & D_TABLE) != D_TABLE { return 0x20_0000; }
+        let l3 = e2 & 0x0000_FFFF_FFFF_F000;
+        let e3 = read_entry(l3, i3);
+        if e3 & D_VALID == 0 { return 0; }
+        PAGE
+    }
+}
+
 pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
     unsafe {
         if let Some((l3, i3)) = walk_to_l3(pml4, vaddr) {
@@ -217,7 +300,30 @@ unsafe fn walk_leaf(root: u64, vaddr: u64) -> Option<(u64, usize)> {
 pub fn unmap_va(root: u64, vaddr: u64) -> bool {
     let va = vaddr & !0xfff;
     unsafe {
-        let (l3, i3) = match walk_leaf(root, va) { Some(x) => x, None => return false };
+        // Huge/block leaves first: 1 GiB block at L1, 2 MiB block at L2.
+        let i0 = ((va >> 39) & 0x1ff) as usize;
+        let i1 = ((va >> 30) & 0x1ff) as usize;
+        let i2 = ((va >> 21) & 0x1ff) as usize;
+        let e0 = read_entry(root, i0);
+        if e0 & D_VALID == 0 || (e0 & D_TABLE) == 0 { return false; }
+        let l1 = e0 & 0x0000_FFFF_FFFF_F000;
+        let e1 = read_entry(l1, i1);
+        if e1 & D_VALID == 0 { return false; }
+        if (e1 & D_TABLE) != D_TABLE {
+            write_entry(l1, i1, 0);
+            core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
+            return true;
+        }
+        let l2 = e1 & 0x0000_FFFF_FFFF_F000;
+        let e2 = read_entry(l2, i2);
+        if e2 & D_VALID == 0 { return false; }
+        if (e2 & D_TABLE) != D_TABLE {
+            write_entry(l2, i2, 0);
+            core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
+            return true;
+        }
+        let l3 = e2 & 0x0000_FFFF_FFFF_F000;
+        let i3 = ((va >> 12) & 0x1ff) as usize;
         let e = read_entry(l3, i3);
         if e & D_VALID == 0 { return false; }
         write_entry(l3, i3, 0);
@@ -230,7 +336,37 @@ pub fn unmap_va(root: u64, vaddr: u64) -> bool {
 pub fn protect_va(root: u64, vaddr: u64, flags: u64) -> bool {
     let va = vaddr & !0xfff;
     unsafe {
-        let (l3, i3) = match walk_leaf(root, va) { Some(x) => x, None => return false };
+        let i0 = ((va >> 39) & 0x1ff) as usize;
+        let i1 = ((va >> 30) & 0x1ff) as usize;
+        let i2 = ((va >> 21) & 0x1ff) as usize;
+        let e0 = read_entry(root, i0);
+        if e0 & D_VALID == 0 || (e0 & D_TABLE) == 0 { return false; }
+        let l1 = e0 & 0x0000_FFFF_FFFF_F000;
+        let e1 = read_entry(l1, i1);
+        if e1 & D_VALID == 0 { return false; }
+        // 1 GiB block.
+        if (e1 & D_TABLE) != D_TABLE {
+            let mut d = e1 & !((1 << 6) | (1 << 7));
+            if flags & PTE_USER != 0 { d |= D_AP_USER; }
+            if flags & PTE_WRITE == 0 { d |= 1 << 7; }
+            write_entry(l1, i1, d);
+            core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
+            return true;
+        }
+        let l2 = e1 & 0x0000_FFFF_FFFF_F000;
+        let e2 = read_entry(l2, i2);
+        if e2 & D_VALID == 0 { return false; }
+        // 2 MiB block.
+        if (e2 & D_TABLE) != D_TABLE {
+            let mut d = e2 & !((1 << 6) | (1 << 7));
+            if flags & PTE_USER != 0 { d |= D_AP_USER; }
+            if flags & PTE_WRITE == 0 { d |= 1 << 7; }
+            write_entry(l2, i2, d);
+            core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
+            return true;
+        }
+        let l3 = e2 & 0x0000_FFFF_FFFF_F000;
+        let i3 = ((va >> 12) & 0x1ff) as usize;
         let e = read_entry(l3, i3);
         if e & D_VALID == 0 { return false; }
         let mut d = e & !((1 << 6) | (1 << 7));

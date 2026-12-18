@@ -133,11 +133,11 @@ pub fn probe_mapping(pml4: u64, vaddr: u64) -> Option<u64> {
         let pdpt = (e4 & !0xfff) as *const u64;
         let e3 = *pdpt.add(i3);
         if e3 & PTE_PRESENT == 0 { return None; }
-        if e3 & PTE_HUGE != 0 { return Some((e3 & !0xfff) + (vaddr & 0x3ff_ffff)); }
+        if e3 & PTE_HUGE != 0 { return Some((e3 & !0x3fff_ffff) | (vaddr & 0x3ff_ffff)); }
         let pd = (e3 & !0xfff) as *const u64;
         let e2 = *pd.add(i2);
         if e2 & PTE_PRESENT == 0 { return None; }
-        if e2 & PTE_HUGE != 0 { return Some((e2 & !0xfff) + (vaddr & 0x1f_ffff)); }
+        if e2 & PTE_HUGE != 0 { return Some((e2 & !0x1f_ffff) | (vaddr & 0x1f_ffff)); }
         let pt = (e2 & !0xfff) as *const u64;
         let e1 = *pt.add(i1);
         if e1 & PTE_PRESENT == 0 { return None; }
@@ -165,12 +165,28 @@ pub fn unmap_va(pml4: u64, vaddr: u64) -> bool {
     unsafe {
         let e4 = *((pml4 as *const u64).add(i4));
         if e4 & PTE_PRESENT == 0 { return false; }
-        let pdpt = (e4 & !0xfff) as *const u64;
+        let pdpt = (e4 & !0xfff) as *mut u64;
         let e3 = *pdpt.add(i3);
-        if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 { return false; }
-        let pd = (e3 & !0xfff) as *const u64;
+        if e3 & PTE_PRESENT == 0 { return false; }
+        if e3 & PTE_HUGE != 0 {
+            // 1 GiB huge leaf: unmap the whole leaf covering `va`.
+            *pdpt.add(i3) = 0;
+            if read_cr3() == pml4 {
+                core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack));
+            }
+            return true;
+        }
+        let pd = (e3 & !0xfff) as *mut u64;
         let e2 = *pd.add(i2);
-        if e2 & PTE_PRESENT == 0 || e2 & PTE_HUGE != 0 { return false; }
+        if e2 & PTE_PRESENT == 0 { return false; }
+        if e2 & PTE_HUGE != 0 {
+            // 2 MiB huge leaf: unmap the whole leaf covering `va`.
+            *pd.add(i2) = 0;
+            if read_cr3() == pml4 {
+                core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack));
+            }
+            return true;
+        }
         let pt = (e2 & !0xfff) as *mut u64;
         let e1 = *pt.add(i1);
         if e1 & PTE_PRESENT == 0 { return false; }
@@ -193,12 +209,30 @@ pub fn protect_va(pml4: u64, vaddr: u64, flags: u64) -> bool {
     unsafe {
         let e4 = *((pml4 as *const u64).add(i4));
         if e4 & PTE_PRESENT == 0 { return false; }
-        let pdpt = (e4 & !0xfff) as *const u64;
+        let pdpt = (e4 & !0xfff) as *mut u64;
         let e3 = *pdpt.add(i3);
-        if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 { return false; }
-        let pd = (e3 & !0xfff) as *const u64;
+        if e3 & PTE_PRESENT == 0 { return false; }
+        if e3 & PTE_HUGE != 0 {
+            let frame = e3 & !0x3fff_ffff;
+            let g = e3 & PTE_GLOBAL;
+            *pdpt.add(i3) = frame | g | PTE_HUGE | (flags & 0xfff) | PTE_PRESENT;
+            if read_cr3() == pml4 {
+                core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack));
+            }
+            return true;
+        }
+        let pd = (e3 & !0xfff) as *mut u64;
         let e2 = *pd.add(i2);
-        if e2 & PTE_PRESENT == 0 || e2 & PTE_HUGE != 0 { return false; }
+        if e2 & PTE_PRESENT == 0 { return false; }
+        if e2 & PTE_HUGE != 0 {
+            let frame = e2 & !0x1f_ffff;
+            let g = e2 & PTE_GLOBAL;
+            *pd.add(i2) = frame | g | PTE_HUGE | (flags & 0xfff) | PTE_PRESENT;
+            if read_cr3() == pml4 {
+                core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack));
+            }
+            return true;
+        }
         let pt = (e2 & !0xfff) as *mut u64;
         let e1 = *pt.add(i1);
         if e1 & PTE_PRESENT == 0 { return false; }
@@ -225,9 +259,11 @@ pub fn probe_pte(pml4: u64, vaddr: u64) -> Option<u64> {
         let pdpt = (e4 & !0xfff) as *const u64;
         let e3 = *pdpt.add(i3);
         if e3 & PTE_PRESENT == 0 { return None; }
+        if e3 & PTE_HUGE != 0 { return Some(e3); }
         let pd = (e3 & !0xfff) as *const u64;
         let e2 = *pd.add(i2);
         if e2 & PTE_PRESENT == 0 { return None; }
+        if e2 & PTE_HUGE != 0 { return Some(e2); }
         let pt = (e2 & !0xfff) as *const u64;
         let e1 = *pt.add(i1);
         if e1 & PTE_PRESENT == 0 { return None; }
@@ -289,6 +325,82 @@ pub fn map_identity_range(pml4: u64, from: u64, to: u64) {
             }
         }
         pa += 0x20_0000;
+    }
+}
+
+/// Map a huge Frame of `size` bytes (4096, 2 MiB, 1 GiB) at `vaddr` -> `paddr`.
+/// The VA and PA must be aligned to `size`, and the destination leaf must be
+/// empty (no implicit splitting/overwrite of an existing mapping). Installs a
+/// leaf PTE with PTE_HUGE at the appropriate level (seL4 Page_Map with a large
+/// frame object). Returns true on success.
+pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -> bool {
+    if size == PAGE {
+        if vaddr & 0xfff != 0 || paddr & 0xfff != 0 { return false; }
+        map_page(pml4, vaddr, paddr, flags);
+        return true;
+    }
+    if (size != 0x20_0000 && size != 0x4000_0000) || vaddr & (size - 1) != 0 || paddr & (size - 1) != 0 {
+        return false;
+    }
+    let i4 = PageTable::idx(vaddr, 3);
+    let i3 = PageTable::idx(vaddr, 2);
+    let i2 = PageTable::idx(vaddr, 1);
+    unsafe {
+        if size == 0x4000_0000 {
+            // 1 GiB leaf in the PDPT.
+            let pdpt = get_or_alloc(pml4, i4, flags);
+            let e3 = (pdpt as *mut u64).add(i3);
+            if *e3 & PTE_PRESENT != 0 { return false; }
+            *e3 = (paddr & !0x3fff_ffff) | (flags & 0xfff) | PTE_PRESENT | PTE_HUGE;
+            return true;
+        }
+        // 2 MiB leaf in the PD. If the PDPT entry is a 1 GiB huge leaf, we'd
+        // have to split it; refuse instead (explicit, no implicit split).
+        let pml4e = (pml4 as *mut u64).add(i4);
+        if *pml4e & PTE_PRESENT == 0 {
+            let t = alloc_table();
+            *pml4e = t | PTE_PRESENT | PTE_WRITE;
+        } else if *pml4e & PTE_HUGE != 0 {
+            return false;
+        }
+        let pdpt = (*pml4e & !0xfff) as *mut u64;
+        let e3 = pdpt.add(i3);
+        if *e3 & PTE_PRESENT == 0 {
+            let t = alloc_table();
+            *e3 = t | PTE_PRESENT | PTE_WRITE | (flags & PTE_USER);
+        } else if *e3 & PTE_HUGE != 0 {
+            return false;
+        }
+        let pd = (*e3 & !0xfff) as *mut u64;
+        let e2 = pd.add(i2);
+        if *e2 & PTE_PRESENT != 0 { return false; }
+        *e2 = (paddr & !0x1f_ffff) | (flags & 0xfff) | PTE_PRESENT | PTE_HUGE;
+        true
+    }
+}
+
+/// Size in bytes of the leaf mapping covering `vaddr` (4096 / 2 MiB / 1 GiB),
+/// or 0 if unmapped. Used by the core to refuse overlapping or misaligned maps.
+pub fn probe_mapped_size(pml4: u64, vaddr: u64) -> u64 {
+    let i4 = PageTable::idx(vaddr, 3);
+    let i3 = PageTable::idx(vaddr, 2);
+    let i2 = PageTable::idx(vaddr, 1);
+    let i1 = PageTable::idx(vaddr, 0);
+    unsafe {
+        let e4 = *((pml4 as *const u64).add(i4));
+        if e4 & PTE_PRESENT == 0 { return 0; }
+        let pdpt = (e4 & !0xfff) as *const u64;
+        let e3 = *pdpt.add(i3);
+        if e3 & PTE_PRESENT == 0 { return 0; }
+        if e3 & PTE_HUGE != 0 { return 0x4000_0000; }
+        let pd = (e3 & !0xfff) as *const u64;
+        let e2 = *pd.add(i2);
+        if e2 & PTE_PRESENT == 0 { return 0; }
+        if e2 & PTE_HUGE != 0 { return 0x20_0000; }
+        let pt = (e2 & !0xfff) as *const u64;
+        let e1 = *pt.add(i1);
+        if e1 & PTE_PRESENT == 0 { return 0; }
+        PAGE
     }
 }
 
@@ -377,13 +489,39 @@ pub fn unmap_frame(pml4: u64, frame: u64) -> usize {
             let pdpt = (e4 & !0xfff) as *mut u64;
             for i3 in 0..512usize {
                 let e3 = *pdpt.add(i3);
-                if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 {
+                if e3 & PTE_PRESENT == 0 {
+                    continue;
+                }
+                if e3 & PTE_HUGE != 0 {
+                    // 1 GiB huge leaf: matches if it maps `want` anywhere.
+                    let base = e3 & !0x3fff_ffff;
+                    if want >= base && want < base + 0x4000_0000 {
+                        *pdpt.add(i3) = 0;
+                        cleared += 1;
+                        if read_cr3() == pml4 {
+                            let vaddr = (i4 as u64) << 39 | (i3 as u64) << 30;
+                            core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack));
+                        }
+                    }
                     continue;
                 }
                 let pd = (e3 & !0xfff) as *mut u64;
                 for i2 in 0..512usize {
                     let e2 = *pd.add(i2);
-                    if e2 & PTE_PRESENT == 0 || e2 & PTE_HUGE != 0 {
+                    if e2 & PTE_PRESENT == 0 {
+                        continue;
+                    }
+                    if e2 & PTE_HUGE != 0 {
+                        // 2 MiB huge leaf.
+                        let base = e2 & !0x1f_ffff;
+                        if want >= base && want < base + 0x20_0000 {
+                            *pd.add(i2) = 0;
+                            cleared += 1;
+                            if read_cr3() == pml4 {
+                                let vaddr = (i4 as u64) << 39 | (i3 as u64) << 30 | (i2 as u64) << 21;
+                                core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack));
+                            }
+                        }
                         continue;
                     }
                     let pt = (e2 & !0xfff) as *mut u64;

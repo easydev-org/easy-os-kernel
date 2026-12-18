@@ -20,6 +20,13 @@ impl Arch for AArch64 {
         if perms & map::USER != 0 { flags |= crate::arch::aarch64::paging::PTE_USER; }
         crate::arch::aarch64::paging::map_page(space, vaddr, paddr, flags);
     }
+    fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, size: u64) -> bool {
+        let mut flags = crate::arch::aarch64::paging::PTE_PRESENT;
+        if perms & map::WRITE != 0 { flags |= crate::arch::aarch64::paging::PTE_WRITE; }
+        if perms & map::USER != 0 { flags |= crate::arch::aarch64::paging::PTE_USER; }
+        crate::arch::aarch64::paging::map_page_size(space, vaddr, paddr, flags, size)
+    }
+    fn probe_mapped_size(space: u64, vaddr: u64) -> u64 { crate::arch::aarch64::paging::probe_mapped_size(space, vaddr) }
     fn unmap_frame(space: u64, frame: u64) -> usize { crate::arch::aarch64::paging::unmap_frame(space, frame) }
     fn unmap_va(space: u64, vaddr: u64) -> bool { crate::arch::aarch64::paging::unmap_va(space, vaddr) }
     fn protect_va(space: u64, vaddr: u64, perms: u64) -> bool { crate::arch::aarch64::paging::protect_va(space, vaddr, perms) }
