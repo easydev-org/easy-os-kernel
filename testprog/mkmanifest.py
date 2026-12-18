@@ -30,7 +30,8 @@ I = dict(NONE=0, GPU_DEVICE=1, FRAMEBUFFER_RW=2, DISPLAY_NOTIF_RECV=3, DISPLAY_N
          FS_CTL_PAGE_RW=19, FS_OPEN_SEND=20, BLK_DATA_RW=21, GUEST_RAM_REGION=22, DISK_REGION=23,
          ZONE_CFG_REGION=24, ZONE_ADMIN=25, SUBZONE_ADMIN=26,
          NET_SESSION_OPEN_RECV=27, NET_SESSION_OPEN_SEND=28, NET_SESSION=29,
-         NET_POLICY_RECV=30, NET_POLICY_SEND=31)
+         NET_POLICY_RECV=30, NET_POLICY_SEND=31,
+         NET_LOCAL=32, NET_PUBLISH=33)
 
 # tag -> stable WIRE NAME (manifest::IFACE_NAMES). puts the NAME on the wire, not
 # the integer, so a manifest is readable and a third party never needs our tags.
@@ -44,6 +45,7 @@ NAME = {
     24:"zone-cfg-region", 25:"zone-admin", 26:"subzone-admin",
     27:"net-open-recv", 28:"net-open-send", 29:"net-session",
     30:"net-policy-recv", 31:"net-policy-send",
+    32:"net-local", 33:"net-publish",
 }
 NAME2TAG = {v: k for k, v in NAME.items()}
 
@@ -115,7 +117,12 @@ def parse_ifaces(sv):
             tok = tok.strip()
             if not tok: continue
             if ":" in tok:
-                t, a = tok.split(":", 1); a = int(a)
+                t, a = tok.split(":", 1)
+                if t in ("net-publish", "33") and ":" in a:
+                    e_, l_ = a.split(":", 1)
+                    a = (int(e_) << 16) | int(l_)
+                else:
+                    a = int(a)
             else:
                 t, a = tok, 0
             if t.isdigit():
