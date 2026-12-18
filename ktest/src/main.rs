@@ -56,6 +56,7 @@ const CAP_REPLY: u32 = 0x100a;
 const CAP_MOVE: u32 = 0x100b;
 const CAP_MUTATE: u32 = 0x100c;
 const CAP_ROTATE: u32 = 0x100d;
+const CAP_KIND: u32 = 0x1010;
 const CNODE_COPY: u32 = 10;
 const CNODE_MINT: u32 = 11;
 const CNODE_GET: u32 = 12;
@@ -140,6 +141,10 @@ const TCB_CAP_START: u32 = 17;
 const TCB_CAP_FAULT_EP: u32 = 18;
 const TCB_CAP_TIMEOUT_EP: u32 = 19;
 const TCB_CAP_SUSPEND: u32 = 20;
+const TCB_CAP_GET_TLS: u32 = 21;
+const TCB_CAP_GET_PRIORITY: u32 = 22;
+const TCB_CAP_GET_AFFINITY: u32 = 23;
+const TCB_CAP_SET_AFFINITY: u32 = 24;
 const SC_CONFIGURE: u32 = 10;
 const SC_BIND: u32 = 11;
 const SC_UNBIND: u32 = 12;
@@ -1466,6 +1471,27 @@ unsafe fn main() -> ! {
         check(invoke1(inv_root(OBJ_DESTROY), cn_id) != u64::MAX, "cnode_destroy");
     }
 
+    // 6a4) Debug capability kind identification (seL4 DebugCapIdentify style):
+    //      CAP_M_KIND on any cap returns the kind tag of the cap in a1.
+    {
+        let e = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let n = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
+        let fr = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+        let cn = obj_create(OT_CNODE, R_READ | R_WRITE | R_GRANT);
+        let ut = invoke1(inv_root(UNTYPED_CREATE), 4);
+        let vs = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
+        check(e != u64::MAX && n != u64::MAX && fr != u64::MAX && cn != u64::MAX && ut != u64::MAX && vs != u64::MAX, "capkind_create");
+        check(invoke1(inv(e, CAP_KIND), e) == 1, "capkind_endpoint");
+        check(invoke1(inv(e, CAP_KIND), n) == 2, "capkind_notification");
+        check(invoke1(inv(e, CAP_KIND), fr) == 3, "capkind_frame");
+        check(invoke1(inv(e, CAP_KIND), cn) == 8, "capkind_cnode");
+        check(invoke1(inv(e, CAP_KIND), ut) == 7, "capkind_untyped");
+        check(invoke1(inv(e, CAP_KIND), vs) == 6, "capkind_vspace");
+        // Empty slot and out-of-range slot identify as 0.
+        let big = 9000u64;
+        check(invoke1(inv(e, CAP_KIND), big) == 0, "capkind_empty_refused");
+    }
+
     // 6b) Cross-task derivation tree (seL4 MDB): a cap granted to another task
     //     is a child of the granter's cap; CAP_REVOKE on the granter removes the
     //     copy in the receiver's table too (cap_count returns to baseline).
@@ -1824,6 +1850,13 @@ unsafe fn main() -> ! {
         // Timeout endpoint via cap.
         check(invoke1(inv(tcb3, TCB_CAP_TIMEOUT_EP), fep) == 0, "tcbcap_timeout_ep_set");
         check(invoke1(inv(tcb3, TCB_CAP_TIMEOUT_EP), u64::MAX) == 0, "tcbcap_timeout_ep_clear");
+        // Cap-authority getters (seL4 TCB_GetTLS/GetPriority/GetAffinity style).
+        check(invoke0(inv(tcb3, TCB_CAP_GET_TLS)) == 0xfeed_face, "tcbget_tls");
+        check(invoke0(inv(tcb3, TCB_CAP_GET_PRIORITY)) == 77, "tcbget_priority");
+        check(invoke0(inv(tcb3, TCB_CAP_GET_AFFINITY)) == 0, "tcbget_affinity_0");
+        check(invoke1(inv(tcb3, TCB_CAP_SET_AFFINITY), 1) == 0, "tcbget_set_affinity_1");
+        check(invoke0(inv(tcb3, TCB_CAP_GET_AFFINITY)) == 1, "tcbget_affinity_1");
+        check(invoke1(inv(tcb3, TCB_CAP_SET_AFFINITY), 99) == u64::MAX, "tcbget_set_affinity_bad_refused");
         // Kill via cap.
         check(invoke0(inv(tcb3, TCB_CAP_KILL)) == 0, "tcbcap_kill");
         check(invoke1(inv_root(TCB_TASK_ALIVE), t3) == 0, "tcbcap_dead_after_kill");

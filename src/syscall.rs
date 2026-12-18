@@ -68,6 +68,12 @@ pub const CAP_M_MOVE: u32 = 0x100b;
 pub const CAP_M_MUTATE: u32 = 0x100c;
 /// Atomically swap two capability slots (seL4 CNode_Rotate).
 pub const CAP_M_ROTATE: u32 = 0x100d;
+/// Debug capability kind identification (seL4 DebugCapIdentify style): returns
+/// a small kind tag for the capability in slot a1 (0 = empty, 1 = endpoint,
+/// 2 = notification, 3 = frame, 4 = tcb, 5 = schedcontext, 6 = vspace,
+/// 7 = untyped, 8 = cnode, 9 = reply, 10 = device, 11 = sharedpage/region,
+/// 12 = vcpu, 13 = clock page).
+pub const CAP_M_KIND: u32 = 0x1010;
 /// CNode object methods (invoked on a CNode capability).
 pub const CNODE_M_COPY: u32 = 10;    // (caller_src_slot, dst_slot, rights) -> 0/u64::MAX
 pub const CNODE_M_MINT: u32 = 11;    // (caller_src_slot, dst_slot, rights, badge) -> 0/u64::MAX
@@ -92,6 +98,10 @@ pub const TCB_M_CAP_START: u32 = 17;          // () resume/start a suspended tas
 pub const TCB_M_CAP_FAULT_EP: u32 = 18;       // (caller endpoint cap slot; u64::MAX clears)
 pub const TCB_M_CAP_TIMEOUT_EP: u32 = 19;     // (caller endpoint cap slot; u64::MAX clears)
 pub const TCB_M_CAP_SUSPEND: u32 = 20;        // () suspend the bound task
+pub const TCB_M_CAP_GET_TLS: u32 = 21;        // () -> TLS base
+pub const TCB_M_CAP_GET_PRIORITY: u32 = 22;   // () -> priority
+pub const TCB_M_CAP_GET_AFFINITY: u32 = 23;   // () -> core (0xff = pooled)
+pub const TCB_M_CAP_SET_AFFINITY: u32 = 24;   // (core)
 // NOTE: root methods share ONE 32-bit method number space (the dispatch match
 // on `method` below picks ONE arm). These used to be 12..15, colliding with
 // UNTYPED_M_CREATE=12, REGION_M_CREATE=14 and VCPU_M_CREATE=10: TCB_
@@ -333,6 +343,11 @@ pub const OP_TCB_CAP_START: u64 = 180;
 pub const OP_TCB_CAP_FAULT_EP: u64 = 181;
 pub const OP_TCB_CAP_TIMEOUT_EP: u64 = 182;
 pub const OP_TCB_CAP_SUSPEND: u64 = 183;
+pub const OP_TCB_CAP_GET_TLS: u64 = 187;
+pub const OP_TCB_CAP_GET_PRIORITY: u64 = 188;
+pub const OP_TCB_CAP_GET_AFFINITY: u64 = 189;
+pub const OP_TCB_CAP_SET_AFFINITY: u64 = 190;
+pub const OP_CAP_KIND: u64 = 191;
 pub const OP_UNTYPED_REVOKE: u64 = 184;
 pub const OP_SC_ADD_REFILL: u64 = 185;
 pub const OP_TCB_SC_REMAINING: u64 = 186;
@@ -585,6 +600,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         CAP_M_MOVE => return op(tid, OP_CAP_MOVE, slot as u64, a1, 0, 0, 0),
         CAP_M_MUTATE => return op(tid, OP_CAP_MUTATE, slot as u64, a1, a2, 0, 0),
         CAP_M_ROTATE => return op(tid, OP_CAP_ROTATE, slot as u64, a1, 0, 0, 0),
+        CAP_M_KIND => return op(tid, OP_CAP_KIND, slot as u64, a1, 0, 0, 0),
         _ => {}
     }
     match (kind, method) {
@@ -600,6 +616,10 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_FAULT_EP) => op(tid, OP_TCB_CAP_FAULT_EP, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_TIMEOUT_EP) => op(tid, OP_TCB_CAP_TIMEOUT_EP, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SUSPEND) => op(tid, OP_TCB_CAP_SUSPEND, slot as u64, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_GET_TLS) => op(tid, OP_TCB_CAP_GET_TLS, slot as u64, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_GET_PRIORITY) => op(tid, OP_TCB_CAP_GET_PRIORITY, slot as u64, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_GET_AFFINITY) => op(tid, OP_TCB_CAP_GET_AFFINITY, slot as u64, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_AFFINITY) => op(tid, OP_TCB_CAP_SET_AFFINITY, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_MAP) => op(tid, OP_VSPACE_MAP, slot as u64, a1, a2, a3, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP) => op(tid, OP_VSPACE_UNMAP, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_PROTECT) => op(tid, OP_VSPACE_PROTECT, slot as u64, a1, a2, 0, 0),
@@ -1761,6 +1781,48 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_TCB_CAP_START => {
             let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
             if sched::start_task(target) { 0 } else { u64::MAX }
+        }
+        OP_TCB_CAP_GET_TLS => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
+            sched::get_tls_base(target).unwrap_or(u64::MAX)
+        }
+        OP_TCB_CAP_GET_PRIORITY => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
+            sched::priority_of(target) as u64
+        }
+        OP_TCB_CAP_GET_AFFINITY => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
+            sched::pref_cpu_of(target) as u64
+        }
+        OP_TCB_CAP_SET_AFFINITY => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
+            let n = crate::smp::online_cores() as u64;
+            if !(a1 < n || a1 == 0xff) { return u64::MAX; }
+            sched::set_pref_cpu(target, a1 as u8);
+            0
+        }
+        OP_CAP_KIND => {
+            // a0 = invoked cap slot (unused), a1 = slot to identify.
+            use crate::cap::ObjKind;
+            match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                Some(c) => match c.kind {
+                    ObjKind::Empty => 0,
+                    ObjKind::Endpoint(_) => 1,
+                    ObjKind::Notification(_) => 2,
+                    ObjKind::Frame(_) => 3,
+                    ObjKind::Tcb(_) => 4,
+                    ObjKind::SchedContext(_) => 5,
+                    ObjKind::VSpace(_) => 6,
+                    ObjKind::Untyped(_) => 7,
+                    ObjKind::CNode(_) => 8,
+                    ObjKind::Reply(_) => 9,
+                    ObjKind::Device(_) => 10,
+                    ObjKind::SharedPage(_) | ObjKind::SharedRegion(_) => 11,
+                    ObjKind::Vcpu(_) => 12,
+                    ObjKind::ClockPage => 13,
+                },
+                None => 0,
+            }
         }
         OP_TCB_CAP_SUSPEND => {
             let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };

@@ -342,7 +342,13 @@ instead of faulting in kernel mode.
   `TCB_M_CAP_SET_PRIORITY` (15, prio), `TCB_M_CAP_KILL` (16),
   `TCB_M_CAP_START` (17, resume a suspended task), `TCB_M_CAP_FAULT_EP` (18,
   endpoint cap slot or `u64::MAX` to clear), `TCB_M_CAP_TIMEOUT_EP` (19, same),
-  `TCB_M_CAP_SUSPEND` (20).
+  `TCB_M_CAP_SUSPEND` (20). Cap-authority getters: `TCB_M_CAP_GET_TLS` (21),
+  `TCB_M_CAP_GET_PRIORITY` (22), `TCB_M_CAP_GET_AFFINITY` (23),
+  `TCB_M_CAP_SET_AFFINITY` (24, core or 0xff). `CAP_M_KIND` (0x1010, slot) is
+  the debug capability-identify operation (seL4 `DebugCapIdentify` style):
+  returns 0 empty, 1 endpoint, 2 notification, 3 frame, 4 tcb, 5 schedcontext,
+  6 vspace, 7 untyped, 8 cnode, 9 reply, 10 device, 11 shared page/region,
+  12 vcpu, 13 clock page.
 
 ## Rights (bitmask)
 

@@ -818,6 +818,12 @@ pub fn cur_tid() -> usize {
     cur()
 }
 
+/// Current preferred core of a task (0xff = pooled).
+pub fn pref_cpu_of(tid: usize) -> u8 {
+    if tid == 0 || tid >= MAX_TASKS { return 0xff; }
+    task(tid).pref_cpu
+}
+
 /// Pin a task to a specific core (used to place user work on APs).
 /// Pin `tid` to `cpu`. If it is RUNNABLE, move it to that core's ready queue.
 /// `cpu == 0xFF` means "pooled": leave it off any core queue; the BSP's
