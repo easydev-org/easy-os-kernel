@@ -2393,6 +2393,26 @@ unsafe fn main() -> ! {
         let rn = invoke0(inv(utc, UNTYPED_REVOKE));
         check(rn >= 2, "retypecnode_urevoke_count");
         check(invoke0(inv(cnr, CAP_OBJID)) == u64::MAX, "retypecnode_urevoke_revoked");
+        // Object method rights: CNode and Vcpu methods require the capability to
+        // carry READ (queries) or WRITE (mutations); a derived READ-only CNode cap
+        // can GET but not COPY/MOVE/DELETE/MUTATE/REVOKE, and a READ-only Vcpu
+        // cap can VMREAD but not VMWRITE/RUN/TRAPIO.
+        {
+            let cn_r = obj_create(OT_CNODE, R_READ | R_WRITE | R_GRANT);
+            let ep_r = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+            check(cn_r != u64::MAX && ep_r != u64::MAX, "objrights_cnode_create");
+            let cn_ro = invoke1(inv(cn_r, CAP_DERIVE), R_READ);
+            check(cn_ro != u64::MAX, "objrights_cnode_derive_ro");
+            check(invoke3(inv(cn_r, CNODE_COPY), ep_r, 3, R_SEND | R_RECV) == 0, "objrights_cnode_copy_rw");
+            check(invoke1(inv(cn_ro, CNODE_GET), 3) != u64::MAX, "objrights_cnode_get_ro_ok");
+            check(invoke3(inv(cn_ro, CNODE_COPY), ep_r, 4, R_SEND | R_RECV) == u64::MAX, "objrights_cnode_copy_ro_refused");
+            check(invoke2(inv(cn_ro, CNODE_MOVE), 3, 5) == u64::MAX, "objrights_cnode_move_ro_refused");
+            check(invoke1(inv(cn_ro, CNODE_DELETE), 3) == u64::MAX, "objrights_cnode_delete_ro_refused");
+            check(invoke3(inv(cn_ro, CNODE_MUTATE), 3, R_SEND, 0) == u64::MAX, "objrights_cnode_mutate_ro_refused");
+            check(invoke1(inv(cn_ro, CNODE_REVOKE), 3) == u64::MAX, "objrights_cnode_revoke_ro_refused");
+            let cn_r_id = invoke0(inv(cn_r, CAP_OBJID));
+            check(invoke1(inv_root(OBJ_DESTROY), cn_r_id) != u64::MAX, "objrights_cnode_destroy");
+        }
         let cnr2 = invoke3(inv(utc, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_CNODE, 0);
         check(cnr2 != u64::MAX, "retypecnode_again");
         let _ = invoke0(inv(utc, UNTYPED_REVOKE));
