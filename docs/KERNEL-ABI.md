@@ -559,15 +559,6 @@ its previous contents.
     into a supervised task's VSpace requires READ on the SharedPage cap and
     grants WRITE in the target only if the cap carries WRITE (a READ-only cap
     maps read-only).
-  - **Batch VSpace map/unmap (issue #23 doorbell ring).**
-    `VSPACE_M_MAP_RANGE` (method 15) maps `a4` (1..=64) consecutive 4 KiB Frame
-    caps from a user array (`a1`) at `a2 + i*4 KiB` with explicit `a3` rights;
-    every Frame cap must cover the requested READ/WRITE (no amplification) and
-    the batch is all-or-nothing (a bad frame maps nothing). One TLB
-    notification is issued for the whole batch: a synchronous shootdown only if
-    a page replaced an existing mapping, otherwise a single generation bump.
-    `VSPACE_M_UNMAP_RANGE` (method 16) unmaps `a2` consecutive 4 KiB pages from
-    `a1` and performs ONE synchronous shootdown for the range. ktest `vbatch_*`.
   - **VSpace methods require WRITE|READ on the VSpace cap (seL4).**
     `VSPACE_MAP`, `VSPACE_UNMAP`, `VSPACE_PROTECT`, `VSPACE_UNMAP_FRAME` and
     `VSPACE_SPLIT` refuse a VSpace capability that lacks WRITE or READ (a

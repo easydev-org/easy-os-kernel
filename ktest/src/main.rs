@@ -138,8 +138,6 @@ const VSPACE_UNMAP: u32 = 11;
 const VSPACE_PROTECT: u32 = 12;
 const VSPACE_UNMAP_FRAME: u32 = 13;
 const VSPACE_SPLIT: u32 = 14;
-const VSPACE_MAP_RANGE: u32 = 15;
-const VSPACE_UNMAP_RANGE: u32 = 16;
 const FRAME_MAP: u32 = 10;
 const FRAME_UNMAP: u32 = 11;
 const PAGE_MAP: u32 = 10;
@@ -394,7 +392,6 @@ static mut SHARED_WORD: u64 = 0;
 static mut SHARED_BUF: [u64; 16] = [0; 16];
 static mut RECV_BUF: [u64; 16] = [0; 16];
 static mut CAP_SLOTS: [u64; 16] = [0; 16];
-static mut BATCH_SLOTS: [u64; 64] = [0; 64];
 static mut REG_BUF: [u64; 64] = [0; 64];
 
 unsafe fn obj_create(ty: u64, rights: u64) -> u64 {
@@ -2048,97 +2045,6 @@ unsafe fn main() -> ! {
         check(invoke1(inv(vs_ro, VSPACE_SPLIT), va_c) == u64::MAX, "vspace_cap_ro_split_refused");
         // The WRITE|READ cap still unmaps.
         check(invoke1(inv(vs_rw, VSPACE_UNMAP), va_c) == 1, "vspace_cap_rw_unmap_ok");
-        // Batch VSpace map/unmap (issue #23): MAP_RANGE maps N consecutive 4 KiB
-        // frames with one TLB notification; UNMAP_RANGE unmaps N consecutive pages
-        // with one shootdown. Rights are bounded by each Frame cap (no amplification)
-        // and a bad batch is refused without mapping anything.
-        {
-            let vs_r = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
-            check(vs_r != u64::MAX, "vbatch_vs_create");
-            let va_b = arch::TEST_VA + 0x40_0000;
-            let mut fr = [u64::MAX; 4];
-            let mut ok = true;
-            for i in 0..4usize {
-                fr[i] = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-                if fr[i] == u64::MAX { ok = false; }
-                BATCH_SLOTS[i] = fr[i];
-            }
-            check(ok, "vbatch_frames_create");
-            let ptr = (&raw const BATCH_SLOTS) as u64;
-            // Count 0 and >64 are refused.
-            check(invoke4(inv(vs_r, VSPACE_MAP_RANGE), ptr, va_b, R_READ | R_WRITE, 0) == u64::MAX,
-                  "vbatch_count0_refused");
-            check(invoke4(inv(vs_r, VSPACE_MAP_RANGE), ptr, va_b, R_READ | R_WRITE, 65) == u64::MAX,
-                  "vbatch_count65_refused");
-            // Map 4 consecutive pages in one invoke.
-            check(invoke4(inv(vs_r, VSPACE_MAP_RANGE), ptr, va_b, R_READ | R_WRITE, 4) == 4,
-                  "vbatch_map_range_4");
-            let mut all_mapped = true;
-            for i in 0..4usize {
-                if invoke2(inv(vs_r, VSPACE_PROTECT), va_b + (i as u64) * 4096, R_READ | R_WRITE) != 1 {
-                    all_mapped = false;
-                }
-            }
-            check(all_mapped, "vbatch_all_pages_mapped");
-            // A read-only Frame cap cannot be batch-mapped writable (no amplification):
-            // the whole batch is refused atomically.
-            let fr_ro = invoke1(inv(fr[0], CAP_DERIVE), R_READ);
-            check(fr_ro != u64::MAX, "vbatch_ro_derive");
-            let saved0 = BATCH_SLOTS[0];
-            BATCH_SLOTS[0] = fr_ro;
-            let va_b2 = va_b + 0x10_0000;
-            check(invoke4(inv(vs_r, VSPACE_MAP_RANGE), ptr, va_b2, R_READ | R_WRITE, 4) == u64::MAX,
-                  "vbatch_ro_write_refused");
-            check(invoke2(inv(vs_r, VSPACE_PROTECT), va_b2, R_READ) == 0,
-                  "vbatch_refused_maps_nothing");
-            BATCH_SLOTS[0] = saved0;
-            // Unmap all 4 pages in one invoke: returns 4, pages are gone.
-            check(invoke2(inv(vs_r, VSPACE_UNMAP_RANGE), va_b, 4) == 4, "vbatch_unmap_range_4");
-            let mut all_gone = true;
-            for i in 0..4usize {
-                if invoke2(inv(vs_r, VSPACE_PROTECT), va_b + (i as u64) * 4096, R_READ) != 0 {
-                    all_gone = false;
-                }
-            }
-            check(all_gone, "vbatch_all_pages_unmapped");
-            // A READ-only VSpace cap cannot use the batch methods.
-            let vs_ro = invoke1(inv(vs_r, CAP_DERIVE), R_READ);
-            check(vs_ro != u64::MAX, "vbatch_vs_derive_ro");
-            check(invoke4(inv(vs_ro, VSPACE_MAP_RANGE), ptr, va_b, R_READ | R_WRITE, 4) == u64::MAX,
-                  "vbatch_vs_ro_map_refused");
-            check(invoke2(inv(vs_ro, VSPACE_UNMAP_RANGE), va_b, 4) == u64::MAX,
-                  "vbatch_vs_ro_unmap_refused");
-            for i in 0..4usize {
-                let id = invoke0(inv(fr[i], CAP_OBJID));
-                if id != u64::MAX { let _ = invoke1(inv_root(OBJ_DESTROY), id); }
-            }
-            let _ = invoke1(inv_root(OBJ_DESTROY), invoke0(inv(vs_r, CAP_OBJID)));
-        }
-        // Batch map delivers real data: fill a Frame via FRAME_MAP, unmap it,
-        // then MAP_RANGE it into a child's VSpace at DATA_VA; the child reads it.
-        {
-            let fv = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-            let fva = invoke0(inv(fv, FRAME_MAP));
-            check(fv != u64::MAX && fva != u64::MAX && fva != 0, "vbatch_data_frame");
-            *((fva + (arch::DATA_VA & 0xfff)) as *mut u64) = 0x42;
-            let _ = invoke0(inv(fv, FRAME_UNMAP));
-            let (vs_child, _) = make_vspace_task(mc::READEXIT);
-            check(vs_child != u64::MAX, "vbatch_child_vs");
-            BATCH_SLOTS[0] = fv;
-            let ptr2 = (&raw const BATCH_SLOTS) as u64;
-            check(invoke4(inv(vs_child, VSPACE_MAP_RANGE), ptr2, arch::DATA_VA, R_READ | R_WRITE, 1) == 1,
-                  "vbatch_child_map");
-            let t_child = invoke4(inv_root(TCB_CREATE), vs_child, arch::CODE_VA, arch::STACK_TOP, 0);
-            check(t_child != u64::MAX && t_child != 0, "vbatch_child_create");
-            // Stack is mapped by VSPACE_MAP inside make_vspace_task only for the
-            // template; re-map stack via single map is not needed: make_vspace_task
-            // already created a task on this VSpace? No: it only made the VSpace.
-            check(invoke1(inv_root(TCB_TASK_START), t_child) == 1, "vbatch_child_start");
-            check(sys1(SYS_WAIT, t_child) == 0x42, "vbatch_child_reads_data");
-            let id = invoke0(inv(fv, CAP_OBJID));
-            if id != u64::MAX { let _ = invoke1(inv_root(OBJ_DESTROY), id); }
-            let _ = invoke1(inv_root(OBJ_DESTROY), invoke0(inv(vs_child, CAP_OBJID)));
-        }
         // FRAME_MAP bounds mapping rights by the Frame cap rights: a READ-only
         // Frame cap maps read-only (PROTECT to R_READ|R_WRITE over it must not be
         // needed; the PTE is already read-only, verified by the arch probe).
