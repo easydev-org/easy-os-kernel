@@ -229,6 +229,10 @@ pub const OBJ_M_CREATE: u32 = 40;
 pub const OBJ_M_DESTROY: u32 = 41;
 pub const OBJ_M_MSG_BADGE: u32 = 42;
 pub const OBJ_M_MSR: u32 = 43;
+/// Kernel debug stats (root method): a1 = selector -> value:
+///   0 PMM free frames, 1 PMM total frames, 2 live objects,
+///   3 object table capacity, 4 syscall count, 5 live tasks.
+pub const OBJ_M_STATS: u32 = 44;
 
 // ---- Internal operation codes (dispatch targets of core syscalls + INVOKE) ----
 pub const OP_LOG: u64 = 1;
@@ -382,6 +386,7 @@ pub const OP_GET_MCP: u64 = 203;
 pub const OP_IRQ_HANDLER_GET: u64 = 204;
 pub const OP_IRQ_BIND_NOTIF: u64 = 205;
 pub const OP_IRQ_UNBIND_NOTIF: u64 = 206;
+pub const OP_OBJ_STATS: u64 = 207;
 pub const OP_UNTYPED_REVOKE: u64 = 184;
 pub const OP_SC_ADD_REFILL: u64 = 185;
 pub const OP_TCB_SC_REMAINING: u64 = 186;
@@ -618,6 +623,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             OBJ_M_DESTROY => op(tid, OP_OBJ_DESTROY, a1, 0, 0, 0, 0),
             OBJ_M_MSG_BADGE => op(tid, OP_MSG_BADGE, 0, 0, 0, 0, 0),
             OBJ_M_MSR => op(tid, OP_MSR, a1, a2, 0, 0, 0),
+            OBJ_M_STATS => op(tid, OP_OBJ_STATS, a1, 0, 0, 0, 0),
             UNTYPED_M_CREATE => op(tid, OP_UNTYPED_CREATE, a1, 0, 0, 0, 0),
             VCPU_M_CREATE => op(tid, OP_VCPU_CREATE, 0, 0, 0, 0, 0),
             DEVICE_M_PLATFORM => op(tid, OP_PLATFORM_DEVICE, a1, 0, 0, 0, 0),
@@ -2875,6 +2881,25 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                     _ => u64::MAX,
                 },
                 None => u64::MAX,
+            }
+        }
+        OP_OBJ_STATS => {
+            // Kernel debug statistics (read-only resource accounting for ring-3
+            // monitors/soak tests): selector in a0.
+            match a0 {
+                0 => { let (free, _) = crate::pmm::stats(); free as u64 }
+                1 => { let (_, total) = crate::pmm::stats(); total as u64 }
+                2 => crate::object::live_object_count() as u64,
+                3 => crate::object::object_count() as u64,
+                4 => syscall_count(),
+                _ => {
+                    let mut n = 0u64;
+                    for i in 1..sched::MAX_TASKS {
+                        let st = sched::task_ref(i).state;
+                        if st != 0 && st != 3 { n += 1; }
+                    }
+                    n
+                }
             }
         }
         OP_MSR => {

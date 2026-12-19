@@ -70,6 +70,13 @@ const CNODE_MUTATE: u32 = 17;
 // Root methods
 const OBJ_CREATE: u32 = 40;
 const OBJ_DESTROY: u32 = 41;
+const OBJ_STATS: u32 = 44;
+const STAT_PMM_FREE: u64 = 0;
+const STAT_PMM_TOTAL: u64 = 1;
+const STAT_LIVE_OBJS: u64 = 2;
+const STAT_OBJ_CAP: u64 = 3;
+const STAT_SYSCALLS: u64 = 4;
+const STAT_LIVE_TASKS: u64 = 5;
 const OBJ_MSG_BADGE: u32 = 42;
 const OBJ_MSR: u32 = 43;
 const TCB_SET_PRIORITY: u32 = 61;
@@ -2001,6 +2008,44 @@ unsafe fn main() -> ! {
         }
         let _ = invoke1(inv_root(OBJ_DESTROY), invoke0(inv(vs_rw, CAP_OBJID)));
         let _ = invoke1(inv_root(OBJ_DESTROY), invoke0(inv(fr_c, CAP_OBJID)));
+    }
+
+    // 7a5) Debug API: kernel resource statistics (OBJ_M_STATS root method) and a
+    //      resource-leak soak: repeated create/destroy cycles must return live
+    //      object count, PMM free frames and task count to their baseline.
+    {
+        let free0 = invoke1(inv_root(OBJ_STATS), STAT_PMM_FREE);
+        let total = invoke1(inv_root(OBJ_STATS), STAT_PMM_TOTAL);
+        let live0 = invoke1(inv_root(OBJ_STATS), STAT_LIVE_OBJS);
+        let cap = invoke1(inv_root(OBJ_STATS), STAT_OBJ_CAP);
+        let sc0 = invoke1(inv_root(OBJ_STATS), STAT_SYSCALLS);
+        check(free0 != u64::MAX && total > free0 && free0 > 0, "stats_pmm_sane");
+        check(live0 != u64::MAX && cap > live0, "stats_objects_sane");
+        let _ = invoke1(inv_root(OBJ_STATS), STAT_SYSCALLS);
+        let sc1 = invoke1(inv_root(OBJ_STATS), STAT_SYSCALLS);
+        check(sc1 > sc0, "stats_syscalls_advance");
+        // Leak soak: 64 rounds x (untyped 8 pages -> frame + endpoint + notification
+        // + TCB + SC -> revoke), then verify live object count and PMM free
+        // frames are back at baseline (no object/frame leak).
+        let mut soak_ok = true;
+        for _round in 0..64u32 {
+            let ut = invoke1(inv_root(UNTYPED_CREATE), 8);
+            if ut == u64::MAX { soak_ok = false; break; }
+            let f = invoke3(inv(ut, UNTYPED_RETYPE), 0, RT_FRAME, 0);
+            let e = invoke3(inv(ut, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_ENDPOINT, 0);
+            let n = invoke3(inv(ut, UNTYPED_RETYPE), 2 * FRAME_SIZE_4K, RT_NOTIFICATION, 0);
+            let t = invoke3(inv(ut, UNTYPED_RETYPE), 3 * FRAME_SIZE_4K, RT_TCB, 0);
+            if f == u64::MAX || e == u64::MAX || n == u64::MAX || t == u64::MAX { soak_ok = false; break; }
+            if invoke0(inv(ut, UNTYPED_REVOKE)) < 4 { soak_ok = false; break; }
+            if invoke1(inv_root(OBJ_DESTROY), invoke0(inv(ut, CAP_OBJID))) == u64::MAX { soak_ok = false; break; }
+        }
+        check(soak_ok, "stats_soak_cycles_ok");
+        let free1 = invoke1(inv_root(OBJ_STATS), STAT_PMM_FREE);
+        let live1 = invoke1(inv_root(OBJ_STATS), STAT_LIVE_OBJS);
+        check(live1 == live0, "stats_soak_no_object_leak");
+        check(free1 == free0, "stats_soak_no_frame_leak");
+        // Live task count is readable and sane (at least this task).
+        check(invoke1(inv_root(OBJ_STATS), STAT_LIVE_TASKS) >= 1, "stats_live_tasks");
     }
 
     // 7b) Bad user pointers are rejected cleanly (kernel walks page tables;

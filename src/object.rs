@@ -2197,6 +2197,11 @@ pub fn object_count() -> usize {
     unsafe { objs().len() }
 }
 
+/// Number of currently live objects (debug API: kernel resource accounting).
+pub fn live_object_count() -> usize {
+    unsafe { LIVE_OBJS }
+}
+
 /// Capability table of a live CNode object by raw table index.
 pub fn cnode_table_at(i: usize) -> Option<&'static mut crate::cap::CapTable> {
     unsafe {
