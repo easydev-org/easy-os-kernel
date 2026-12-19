@@ -48,11 +48,9 @@ pub const SYS_CALLV: u64 = 25;
 
 // ---- INVOKE method numbers (per object kind; 32-bit) -----------------------
 pub const CAP_M_COPY: u32 = 0x1001;
-pub const CAP_M_COPY_NAMED: u32 = 0x1002;
 pub const CAP_M_DERIVE: u32 = 0x1003;
 pub const CAP_M_REVOKE: u32 = 0x1004;
 pub const CAP_M_FIND: u32 = 0x1005;
-pub const CAP_M_FIND_NAME: u32 = 0x1006;
 pub const CAP_M_OBJID: u32 = 0x1007;
 pub const CAP_M_LAST: u32 = 0x1008;
 pub const CAP_M_COUNT: u32 = 0x1009;
@@ -284,8 +282,6 @@ pub const OP_TASK_STATE: u64 = 124;
 pub const OP_TCB_SET_DELEGATE: u64 = 211;
 pub const OP_SPAWN_SUSPEND: u64 = 125;
 pub const OP_TASK_START: u64 = 126;
-pub const OP_CAP_COPY_NAMED: u64 = 127;
-pub const OP_CAP_FIND_NAME: u64 = 128;
 pub const OP_FAULT_INFO: u64 = 82;
 pub const OP_TASK_KILL: u64 = 83;
 pub const OP_TASK_RESUME: u64 = 84;
@@ -592,7 +588,6 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         return match method {
 
             CAP_M_FIND => op(tid, OP_CAP_FIND, a1, a2, a3, 0, 0),
-            CAP_M_FIND_NAME => op(tid, OP_CAP_FIND_NAME, a1, a2, a3, 0, 0),
             CAP_M_LAST => op(tid, OP_CAP_LAST, 0, 0, 0, 0, 0),
             CAP_M_COUNT => op(tid, OP_CAP_COUNT, 0, 0, 0, 0, 0),
             // Forward both argument words: a1 = selector (0 read / 1 write),
@@ -649,8 +644,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
     // Generic capability methods (valid on every capability kind).
     match method {
 
-        CAP_M_COPY => return op(tid, OP_CAP_COPY, slot as u64, a1, a2, a3, 0),
-        CAP_M_COPY_NAMED => return op(tid, OP_CAP_COPY_NAMED, slot as u64, a1, a2, a3, 0),
+        CAP_M_COPY => return op(tid, OP_CAP_COPY, slot as u64, a1, a2, a3, a4),
         CAP_M_DERIVE => return op(tid, OP_CAP_DERIVE, slot as u64, a1, a2, a3, 0),
         CAP_M_REVOKE => return op(tid, OP_CAP_REVOKE, slot as u64, a1, a2, a3, 0),
         CAP_M_OBJID => return op(tid, OP_CAP_OBJID, slot as u64, a1, a2, a3, 0),
@@ -1346,13 +1340,17 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             if n == 0 { u64::MAX } else { n as u64 }
         }
         OP_CAP_COPY => {
-            // rdi = own src slot, rsi = target tid, rdx = rights bits.
-            // Grant a (derived) capability to another task's table. The new cap
-            // records the source cap's global id as parent (seL4 MDB), so a
-            // later CAP_REVOKE on the source removes the granted copy.
+            // seL4 CNode_Copy / CNode_Mint: rdi = own src slot, rsi = target tid,
+            // rdx = rights bits, rcx = badge override (0 keeps the source badge,
+            // i.e. mint), r8 = destination slot in the target's CNode (u64::MAX
+            // lets the kernel pick a free slot). The new cap records the source
+            // cap's global id as parent (seL4 MDB), so a later CAP_REVOKE on the
+            // source removes the granted copy.
             let src = a0 as usize;
             let target = a1 as usize;
             let rights = crate::cap::Rights(a2 as u8);
+            let want_badge = a3;
+            let dest = a4;
             match unsafe { sched::task_mut_ref(tid).caps.get(src) } {
                 // No amplification (rights ⊆ source) AND the source must carry
                 // GRANT to be handed to another task (seL4 rule).
@@ -1360,10 +1358,16 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                     && c.rights.contains(crate::cap::Rights::GRANT)
                     && target != 0 && target < sched::MAX_TASKS
                     && may_control(tid, target) => {
-                    let badge = c.badge;
-                    match unsafe { sched::task_mut_ref(target).caps.mint_from(c.kind, rights, badge, c.name, c.id) } {
-                        Some(s) => s as u64,
-                        None => u64::MAX,
+                    let badge = if want_badge != 0 { want_badge } else { c.badge };
+                    if dest == u64::MAX || dest == 0 {
+                        match unsafe { sched::task_mut_ref(target).caps.mint_from(c.kind, rights, badge, c.id) } {
+                            Some(s) => s as u64,
+                            None => u64::MAX,
+                        }
+                    } else if unsafe { sched::task_mut_ref(target).caps.mint_at(dest as usize, c.kind, rights, badge, c.id) } {
+                        dest
+                    } else {
+                        u64::MAX
                     }
                 }
                 _ => u64::MAX,
@@ -1836,7 +1840,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         let r = Rights::ALL;
                         if let Some(s0) = reserved {
                             // Place into the reserved contiguous range.
-                            let ok = unsafe { sched::task_mut_ref(tid).caps.mint_at(s0 + k as usize, kind, r, 0, 0, 0) };
+                            let ok = unsafe { sched::task_mut_ref(tid).caps.mint_at(s0 + k as usize, kind, r, 0, 0) };
                             if !ok {
                                 // Roll back the caps already placed in the range.
                                 for j in 0..k {
@@ -2136,7 +2140,8 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                     ObjKind::CNode(_) => 8,
                     ObjKind::Reply(_) => 9,
                     ObjKind::Device(_) => 10,
-                    ObjKind::SharedPage(_) | ObjKind::SharedRegion(_) => 11,
+                    ObjKind::SharedPage(_) => 11,
+                    ObjKind::SharedRegion(_) => 15,
                     ObjKind::Vcpu(_) => 12,
                     ObjKind::ClockPage => 13,
                     ObjKind::IrqHandler(_) => 14,
@@ -2239,7 +2244,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             }
             match crate::object::cnode_table(cnode_id) {
                 Some(t) => {
-                    if t.mint_at(a2 as usize, src.kind, rights, src.badge, src.name, src.id) { 0 } else { u64::MAX }
+                    if t.mint_at(a2 as usize, src.kind, rights, src.badge, src.id) { 0 } else { u64::MAX }
                 }
                 None => u64::MAX,
             }
@@ -2266,7 +2271,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let badge = if want_badge != 0 { want_badge } else { src.badge };
             match crate::object::cnode_table(cnode_id) {
                 Some(t) => {
-                    if t.mint_at(a2 as usize, src.kind, rights, badge, src.name, src.id) { 0 } else { u64::MAX }
+                    if t.mint_at(a2 as usize, src.kind, rights, badge, src.id) { 0 } else { u64::MAX }
                 }
                 None => u64::MAX,
             }
@@ -3015,42 +3020,6 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // could start any other zone's suspended task.
             if !may_control(tid, a0 as usize) { 0 }
             else if sched::start_task(a0 as usize) { 1 } else { 0 }
-        }
-        OP_CAP_COPY_NAMED => {
-            // rdi = own src slot, rsi = target tid, rdx = rights (low 32) | name-hash
-            // (high 32). Grants the cap tagged with a NAME so the receiver resolves it
-            // by name (SYS_CAP_FIND_NAME), never by ordinal position.
-            let src = a0 as usize;
-            let target = a1 as usize;
-            let rights = crate::cap::Rights((a2 & 0xffff_ffff) as u8);
-            let name = a2 >> 32;
-            // a3 = explicit BADGE override when minting (0 = preserve the source
-            // cap's badge, or the granter tid if it had none). A badge is the
-            // delegation label the receiver's messages carry (seL4 mint badge),
-            // e.g. the zone manager labels a zone-fs-open cap with its zone id.
-            let want_badge = a3;
-            match unsafe { sched::task_mut_ref(tid).caps.get(src) } {
-                Some(c) if c.rights.contains(rights)
-                    && c.rights.contains(crate::cap::Rights::GRANT)
-                    && target != 0 && target < sched::MAX_TASKS
-                    && may_control(tid, target) => {
-                    let badge = if want_badge != 0 { want_badge } else { c.badge };
-                    match unsafe { sched::task_mut_ref(target).caps.mint_from(c.kind, rights, badge, name, c.id) } {
-                        Some(s) => s as u64,
-                        None => u64::MAX,
-                    }
-                }
-                _ => u64::MAX,
-            }
-        }
-        OP_CAP_FIND_NAME => {
-            // rdi = kind_tag, rsi = name_hash -> slot (or u64::MAX).
-            let tag = a0;
-            let name = a1;
-            match unsafe { sched::task_mut_ref(tid).caps.find_named(tag, name) } {
-                Some(s) => s as u64,
-                None => u64::MAX,
-            }
         }
         OP_TCB_CREATE => {
             // a0 = VSpace cap slot, a1 = entry, a2 = stack top, a3 = arg.

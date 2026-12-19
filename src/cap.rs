@@ -73,11 +73,6 @@ pub struct Cap {
     pub kind: ObjKind,
     pub rights: Rights,
     pub badge: u64,     // provenance: whom this cap was minted from
-    /// A NAME-HASH tag set when the cap is granted (0 = unnamed). A service resolves
-    /// a capability BY NAME (`SYS_CAP_FIND_NAME`) instead of by its ordinal position
-    /// in the table — so grants can be reordered without breaking anyone. Distinct
-    /// from `badge` (that is provenance/demux); `name` is the capability's identity.
-    pub name: u64,
     /// Global capability-instance id (unique across all tasks) and the id of the
     /// capability this was derived/copied from (0 = rooted). Global ids make the
     /// derivation tree span tasks (seL4 MDB), so `CapRevoke` on a parent removes
@@ -92,7 +87,7 @@ fn next_cap_id() -> u64 {
     NEXT_CAP_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
-pub const EMPTY_CAP: Cap = Cap { kind: ObjKind::Empty, rights: Rights::NONE, badge: 0, name: 0, id: 0, parent_id: 0 };
+pub const EMPTY_CAP: Cap = Cap { kind: ObjKind::Empty, rights: Rights::NONE, badge: 0, id: 0, parent_id: 0 };
 
 impl ObjKind {
     /// Does this object reference the given object id?
@@ -388,23 +383,17 @@ impl CapTable {
 
     /// Insert a freshly minted capability with no parent (rooted).
     pub fn mint(&mut self, kind: ObjKind, rights: Rights, badge: u64) -> Option<usize> {
-        self.mint_full(kind, rights, badge, 0, 0)
+        self.mint_full(kind, rights, badge, 0)
     }
 
     /// Insert a capability derived from the capability instance `parent_id`
-    /// (global id) with the given rights/badge/name. Used for local derive and
+    /// (global id) with the given rights/badge. Used for local derive and
     /// for cross-task grant/copy so the derivation tree spans tasks.
-    pub fn mint_from(&mut self, kind: ObjKind, rights: Rights, badge: u64, name: u64, parent_id: u64) -> Option<usize> {
-        self.mint_full(kind, rights, badge, name, parent_id)
+    pub fn mint_from(&mut self, kind: ObjKind, rights: Rights, badge: u64, parent_id: u64) -> Option<usize> {
+        self.mint_full(kind, rights, badge, parent_id)
     }
 
-    /// Mint a capability with an explicit NAME-HASH tag (`name`), so it can later be
-    /// resolved by name (`find_named`) rather than by ordinal position.
-    pub fn mint_named(&mut self, kind: ObjKind, rights: Rights, badge: u64, name: u64) -> Option<usize> {
-        self.mint_full(kind, rights, badge, name, 0)
-    }
-
-    fn mint_full(&mut self, kind: ObjKind, rights: Rights, badge: u64, name: u64, parent_id: u64) -> Option<usize> {
+    fn mint_full(&mut self, kind: ObjKind, rights: Rights, badge: u64, parent_id: u64) -> Option<usize> {
         // Ensure the base slot array exists so capacity() reflects MAX_SLOTS.
         if self.base().is_null() {
             return None;
@@ -416,7 +405,7 @@ impl CapTable {
                 let empty = matches!(self.slot_ref(i).map(|c| c.kind), Some(ObjKind::Empty) | None);
                 if empty {
                     if let Some(c) = self.slot_mut(i) {
-                        *c = Cap { kind, rights, badge, name, id: next_cap_id(), parent_id };
+                        *c = Cap { kind, rights, badge, id: next_cap_id(), parent_id };
                         if let ObjKind::Endpoint(x) = kind {
                             self.ep_index_add(x, rights.0, badge);
                         }
@@ -444,7 +433,7 @@ impl CapTable {
         let c = *self.slot_ref(src)?;
         if c.kind != ObjKind::Empty && c.rights.contains(Rights::GRANT) && c.rights.contains(rights) {
             let parent_id = c.id;
-            self.mint_full(c.kind, rights, c.badge, c.name, parent_id)
+            self.mint_full(c.kind, rights, c.badge, parent_id)
         } else {
             None
         }
@@ -516,14 +505,14 @@ impl CapTable {
 
     /// Insert a capability at an EXACT empty slot (used by CNode_Copy/Mint).
     /// Returns false if the slot is out of range or already occupied.
-    pub fn mint_at(&mut self, slot: usize, kind: ObjKind, rights: Rights, badge: u64, name: u64, parent_id: u64) -> bool {
+    pub fn mint_at(&mut self, slot: usize, kind: ObjKind, rights: Rights, badge: u64, parent_id: u64) -> bool {
         if !self.ensure_slot(slot) { return false; }
         match self.slot_ref(slot) {
             Some(c) if c.kind != ObjKind::Empty => return false,
             _ => {}
         }
         if let Some(c) = self.slot_mut(slot) {
-            *c = Cap { kind, rights, badge, name, id: next_cap_id(), parent_id };
+            *c = Cap { kind, rights, badge, id: next_cap_id(), parent_id };
             if let ObjKind::Endpoint(x) = kind {
                 self.ep_index_add(x, rights.0, badge);
             }
@@ -605,31 +594,6 @@ impl CapTable {
         } else {
             Some(c)
         }
-    }
-
-    /// Find a slot whose capability has object-kind `tag` and NAME-HASH `name`.
-    /// This is the name-based resolver: a service asks for its capability BY NAME,
-    /// independent of the order grants happened to land in the table.
-    pub fn find_named(&self, tag: u64, name: u64) -> Option<usize> {
-        let cap = self.capacity();
-        for i in 0..cap {
-            if let Some(c) = self.slot_ref(i) {
-                if c.name == name {
-                    let kind_tag = match c.kind {
-                        ObjKind::Endpoint(_) => 0u64,
-                        ObjKind::SharedPage(_) => 1,
-                        ObjKind::SharedRegion(_) => 3,
-                        ObjKind::Notification(_) => 4,
-                        ObjKind::Device(_) => 5,
-                        _ => u64::MAX,
-                    };
-                    if kind_tag == tag {
-                        return Some(i);
-                    }
-                }
-            }
-        }
-        None
     }
 
     /// Revoke every capability in this table that references object `id`.

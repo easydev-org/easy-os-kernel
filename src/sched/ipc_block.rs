@@ -148,7 +148,7 @@ fn install_xfer(tid: usize, xfer: &CapXfer, from: usize) {
         // Preserve the derivation link: the receiver's copy is a child of the
         // sender's capability instance, and the badge is the sender's badge when
         // it has one (seL4: transfer mints a badged cap, revocable via the parent).
-        if let Some(slot) = rt.caps.mint_from(c.kind, c.rights, from as u64, c.name, c.id) {
+        if let Some(slot) = rt.caps.mint_from(c.kind, c.rights, from as u64, c.id) {
             if first < 0 {
                 first = slot as i16;
             }

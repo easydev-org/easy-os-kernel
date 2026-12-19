@@ -42,11 +42,9 @@ const INVOKE_ROOT: u64 = 0xffff_ffff;
 
 // Capability methods
 const CAP_COPY: u32 = 0x1001;
-const CAP_COPY_NAMED: u32 = 0x1002;
 const CAP_DERIVE: u32 = 0x1003;
 const CAP_REVOKE: u32 = 0x1004;
 const CAP_FIND: u32 = 0x1005;
-const CAP_FIND_NAME: u32 = 0x1006;
 const CAP_OBJID: u32 = 0x1007;
 const CAP_LAST: u32 = 0x1008;
 const CAP_COUNT: u32 = 0x1009;
@@ -776,26 +774,23 @@ pub extern "C" fn send_caps_thread(_arg: u64) -> ! {
     unsafe {
         thread_park();
         let ep = SHARED_WORD;
-        // Threads have separate cap tables: look up the named SharedPage cap
-        // granted to us (name hash in CAP_SLOTS[0]) and transfer it.
-        let h = CAP_SLOTS[0];
-        let slot = invoke2(inv_root(CAP_FIND_NAME), 1, h);
-        CAP_SLOTS[1] = slot;
+        // Threads have separate cap tables: the SharedPage cap was placed in the
+        // agreed fixed slot (CAP_SLOTS[0]) by the grantor's explicit-slot mint.
+        CAP_SLOTS[1] = CAP_SLOTS[0];
         sys4(SYS_SEND_CAPS, ep, 0xCAFE, (&raw const CAP_SLOTS) as u64 + 8, 1);
         loop { sys0(SYS_YIELD); }
     }
 }
 
-/// Multi-cap sender (8 caps in one SYS_SEND_CAPS): CAP_SLOTS[0..8] hold the
-/// name hashes of 8 SharedPages granted to this thread; resolves each by name
-/// and transfers all 8 in a single message.
+/// Multi-cap sender (8 caps in one SYS_SEND_CAPS): the 8 SharedPages were placed
+/// in fixed slots (CAP_SLOTS[0]..=CAP_SLOTS[0]+7) by explicit-slot mint.
 #[no_mangle]
 pub extern "C" fn send_caps8_thread(_arg: u64) -> ! {
     unsafe {
         thread_park();
         let ep = SHARED_WORD;
         for k in 0..8usize {
-            CAP_SLOTS[k + 8] = invoke2(inv_root(CAP_FIND_NAME), 1, CAP_SLOTS[k]);
+            CAP_SLOTS[k + 8] = CAP_SLOTS[0] + k as u64;
         }
         let _ = sys4(SYS_SEND_CAPS, ep, 0xCAFE8, (&raw const CAP_SLOTS) as u64 + 64, 8);
         loop { sys0(SYS_YIELD); }
@@ -1162,9 +1157,9 @@ unsafe fn main() -> ! {
     SHARED_WORD = ep_bid;
     let tb = new_thread(send_one_thread as usize as u64);
     check(wait_blocked(tb), "badge_sender_parked");
-    let bh = fnv1a(b"badge-ep");
-    let bslot = invoke3(inv(ep_b, CAP_COPY_NAMED), tb, R_SEND | (bh << 32), 0xBEEF);
-    check(bslot != u64::MAX, "badge_cap_copy_named_badged");
+    // seL4 CNode_Mint: copy to a fixed destination slot with an explicit badge.
+    let bslot = invoke4(inv(ep_b, CAP_COPY), tb, R_SEND, 0xBEEF, 40);
+    check(bslot == 40, "badge_cap_mint_badged");
     thread_unpark(tb);
     let mut bbadge = 0u64;
     let bw = recv1_badge(ep_bid, &mut bbadge);
@@ -1238,11 +1233,10 @@ unsafe fn main() -> ! {
         SHARED_WORD = cb_id;
         let tcb1 = new_thread(blocked_send_thread as usize as u64);
         check(wait_blocked(tcb1), "epsem_cancel_sender1_parked");
-        // CAP_COPY_NAMED(src, target, rights | name_hash<<32, badge) sets the
-        // endpoint cap's badge; the queued sender's message carries it.
-        let bnh = fnv1a(b"epsem-cancel");
-        let c1 = invoke3(inv(ep_cb, CAP_COPY_NAMED), tcb1, R_SEND | (bnh << 32), 0xBEEF);
-        check(c1 != u64::MAX, "epsem_cancel_copy_badged");
+        // CAP_COPY with an explicit badge (seL4 CNode_Mint) sets the endpoint
+        // cap's badge; the queued sender's message carries it.
+        let c1 = invoke4(inv(ep_cb, CAP_COPY), tcb1, R_SEND, 0xBEEF, 41);
+        check(c1 == 41, "epsem_cancel_copy_badged");
         thread_unpark(tcb1);
         // Give it time to block in SEND (a sender with no receiver blocks).
         spins = 0;
@@ -1445,15 +1439,16 @@ unsafe fn main() -> ! {
     let sp_cap = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
     let sp_capid = invoke0(inv(sp_cap, CAP_OBJID));
     check(sp_cap != u64::MAX && sp_capid != u64::MAX, "xfer_sharedpage_create");
-    let hsp = fnv1a(b"xfer-sp");
-    CAP_SLOTS[0] = hsp;
+    const XFER_SLOT: u64 = 50;
+    CAP_SLOTS[0] = XFER_SLOT;
     SHARED_WORD = ep_capid;
     let tc = new_thread(send_caps_thread as usize as u64);
     check(wait_blocked(tc), "send_caps_thread_parked");
     let _ = invoke3(inv(ep_cap, CAP_COPY), tc, R_SEND, 0);
     // The sender intends to TRANSFER this cap over IPC, so the granted cap must
     // carry GRANT (seL4: transfer requires the Grant right on the source cap).
-    let _ = invoke2(inv(sp_cap, CAP_COPY_NAMED), tc, R_READ | R_WRITE | R_GRANT | (hsp << 32));
+    // Mint it into the fixed slot XFER_SLOT in the sender's CNode.
+    let _ = invoke4(inv(sp_cap, CAP_COPY), tc, R_READ | R_WRITE | R_GRANT, 0, XFER_SLOT);
     thread_unpark(tc);
     let cw = recv1(ep_capid);
     check(cw == 0xCAFE, "send_caps_word");
@@ -1481,13 +1476,12 @@ unsafe fn main() -> ! {
         check(ok, "xfer8_create_pages");
         let t8 = new_thread(send_caps8_thread as usize as u64);
         check(t8 != 0 && t8 != u64::MAX && wait_blocked(t8), "xfer8_thread_parked");
-        // Grant the endpoint (SEND) + the 8 named shared pages to the sender.
+        // Grant the endpoint (SEND) + the 8 shared pages into fixed slots 60..67.
         let _ = invoke3(inv(ep8, CAP_COPY), t8, R_SEND, 0);
+        CAP_SLOTS[0] = 60;
         let mut granted = true;
         for k in 0..8usize {
-            let h = fnv1a(b"xfer8-sp") ^ (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            CAP_SLOTS[k] = h;
-            if invoke2(inv(sps[k], CAP_COPY_NAMED), t8, R_READ | R_WRITE | R_GRANT | (h << 32)) == u64::MAX { granted = false; }
+            if invoke4(inv(sps[k], CAP_COPY), t8, R_READ | R_WRITE | R_GRANT, 0, 60 + k as u64) == u64::MAX { granted = false; }
         }
         // Wait: CAP_SLOTS[k] must be set BEFORE spawning the thread reads them.
         // (We set them above before thread_unpark, which is what triggers the run.)
@@ -1756,11 +1750,13 @@ unsafe fn main() -> ! {
     let ep_n = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
     let ep_nid = invoke0(inv(ep_n, CAP_OBJID));
     check(ep_nid != u64::MAX, "cap_objid");
-    let h = fnv1a(b"ktest-named");
-    let named = invoke2(inv(ep_n, CAP_COPY_NAMED), me, R_SEND | R_RECV | (h << 32));
-    check(named != u64::MAX, "cap_copy_named");
-    let found_name = invoke2(inv_root(CAP_FIND_NAME), 0, h);
-    check(found_name != u64::MAX, "cap_find_name");
+    // seL4 CNode_Copy / CNode_Mint: copy to an explicit destination slot, with
+    // an optional badge override; unsupported destination (occupied) refused.
+    let minted = invoke4(inv(ep_n, CAP_COPY), me, R_SEND | R_RECV, 0x42, 220);
+    check(minted == 220, "cap_mint_explicit_slot");
+    check(invoke0(inv(220, CAP_OBJID)) == ep_nid, "cap_mint_slot_objid");
+    check(invoke1(inv(220, CAP_KIND), 220) == 1, "cap_mint_slot_kind");
+    check(invoke4(inv(ep_n, CAP_COPY), me, R_SEND, 0, 220) == u64::MAX, "cap_mint_occupied_slot_refused");
     let found_id = invoke3(inv_root(CAP_FIND), 0, ep_nid, 0);
     check(found_id != u64::MAX, "cap_find_by_objid");
 
