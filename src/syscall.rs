@@ -503,16 +503,60 @@ fn write_user_words(tid: usize, uva: u64, words: &[u64], count: usize) -> bool {
 /// global `SYSCALLS` atomic's `lock xadd` cost ~10-25 cycles/syscall). Read via
 /// `syscall_count()`, which sums the slots.
 
-/// Issue #5: may `caller` perform a task-CONTROL action (kill/resume/map/regs/...)
-/// on `target`? Currently: only the target's direct parent, or the target itself.
-/// This makes task control a per-process-tree authority (cap/zone isolation without
-/// a new kernel object) — a foreign zone cannot kill or hijack another zone's task.
+/// May `caller` perform a task-CONTROL action (kill/resume/map/regs/...) on
+/// `target`?
+///
+/// Two authorities (mirroring seL4's capability model while keeping the
+/// root-task spawn convention):
+///  1. **Tcb capability** — the caller holds a capability to the Tcb object
+///     bound to `target` with WRITE (seL4 TCB authority). This makes task
+///     control capability-based: handing a Tcb cap delegates control, and a
+///     cap without WRITE only observes.
+///  2. **Parentage** — `target`'s direct parent (the spawner) may always
+///     control its own child, so a process tree can supervise its children
+///     without needing a Tcb object for each (the root/init convention).
+///
+/// A foreign zone that has neither is denied (cross-zone isolation).
 #[inline]
 fn may_control(caller: usize, target: usize) -> bool {
     if target == 0 || target >= crate::sched::MAX_TASKS { return false; }
     if caller == target { return true; }
     let t = crate::sched::task_ref(target);
-    t.parent as usize == caller
+    if t.parent as usize == caller { return true; }
+    // Tcb capability authority: a WRITE Tcb cap bound to `target`.
+    let caps = &unsafe { sched::task_mut_ref(caller) }.caps;
+    let cap = caps.capacity();
+    for slot in 0..cap {
+        if let Some(c) = caps.get(slot) {
+            if !c.rights.contains(crate::cap::Rights::WRITE) { continue; }
+            if let crate::cap::ObjKind::Tcb(obj_id) = c.kind {
+                if crate::object::tcb_bound_tid(obj_id) == target as i16 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// True if `caller` controls `target` through a WRITE Tcb capability (not
+/// parentage). Used by tests to prove cap-based delegation.
+#[inline]
+fn tcb_cap_controls(caller: usize, target: usize) -> bool {
+    if target == 0 || target >= crate::sched::MAX_TASKS { return false; }
+    let caps = &unsafe { sched::task_mut_ref(caller) }.caps;
+    let cap = caps.capacity();
+    for slot in 0..cap {
+        if let Some(c) = caps.get(slot) {
+            if !c.rights.contains(crate::cap::Rights::WRITE) { continue; }
+            if let crate::cap::ObjKind::Tcb(obj_id) = c.kind {
+                if crate::object::tcb_bound_tid(obj_id) == target as i16 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// ABI v2 top-level dispatch: 25 core syscalls + `INVOKE`.

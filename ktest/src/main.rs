@@ -601,6 +601,26 @@ pub extern "C" fn smp_worker(_arg: u64) -> ! {
     }
 }
 
+/// Agent for the Tcb-capability control delegation test: a non-parent task that
+/// tries TCB_SET_TLS on a target tid using the Tcb cap slot in SHARED_BUF[8].
+/// Sends the result word (0 ok / u64::MAX denied) on the Endpoint id in
+/// SHARED_BUF[9].
+#[no_mangle]
+pub extern "C" fn tcbdeleg_agent(_arg: u64) -> ! {
+    unsafe {
+        // Serve repeated requests: park, read the cap slot/endpoint from the
+        // shared words, invoke the Tcb-cap method, send the result, repeat.
+        loop {
+            thread_park();
+            let tcb_slot = SHARED_BUF[8];
+            let ep = SHARED_BUF[9];
+            // Tcb-capability method (requires WRITE): SetTLS on the bound task.
+            let r = invoke1(inv(tcb_slot, TCB_CAP_SET_TLS), 0x1234);
+            sys3(SYS_SEND, ep, r, u64::MAX);
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn idle_loop(_arg: u64) -> ! {
     unsafe {
@@ -2470,6 +2490,57 @@ unsafe fn main() -> ! {
         check(invoke0(inv(tcb4, TCB_CAP_SAVE_CALLER)) == u64::MAX, "tcbcap2_savecaller_none");
         check(invoke1(inv(tcb4, TCB_CAP_SET_HANDLER), u64::MAX) == 0, "tcbcap2_clear_handler");
         let _ = invoke0(inv(tcb4, TCB_CAP_KILL));
+    }
+
+    // 8cB) Tcb-capability control delegation: may_control accepts (a) parentage
+    //      and (b) a WRITE Tcb capability bound to the target. A non-parent task
+    //      holding a WRITE Tcb cap can control the bound task through the root
+    //      TCB methods (e.g. TCB_SET_TLS); a READ-only Tcb cap cannot.
+    {
+        let ep_d = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let ep_d_id = invoke0(inv(ep_d, CAP_OBJID));
+        // Target 1: thread bound to a Tcb object, given a WRITE cap to the agent.
+        let utd = invoke1(inv_root(UNTYPED_CREATE), 16);
+        let tcbd = invoke3(inv(utd, UNTYPED_RETYPE), 0, RT_TCB, 0);
+        check(tcbd != u64::MAX, "tcbdeleg_tcb1");
+        check(invoke2(inv(tcbd, TCB_CONFIGURE), arch::CODE_VA, arch::STACK_TOP) == 0, "tcbdeleg_configure1");
+        let (vsd, _) = make_vspace_task(mc::EXIT9);
+        check(vsd != u64::MAX, "tcbdeleg_vspace1");
+        let td1 = invoke2(inv(tcbd, TCB_CREATE_THREAD), vsd, 0);
+        check(td1 != u64::MAX && td1 != 0, "tcbdeleg_target1");
+        // Target 2: same, for the READ-only cap check.
+        // TCB 1 occupies page 0 + its KSTACK (8 pages of 4 KiB): next free page 9.
+        let tcbd2 = invoke3(inv(utd, UNTYPED_RETYPE), 9 * FRAME_SIZE_4K, RT_TCB, 0);
+        check(tcbd2 != u64::MAX, "tcbdeleg_tcb2");
+        check(invoke2(inv(tcbd2, TCB_CONFIGURE), arch::CODE_VA, arch::STACK_TOP) == 0, "tcbdeleg_configure2");
+        let (vsd2, _) = make_vspace_task(mc::EXIT9);
+        check(vsd2 != u64::MAX, "tcbdeleg_vspace2");
+        let td2 = invoke2(inv(tcbd2, TCB_CREATE_THREAD), vsd2, 0);
+        check(td2 != u64::MAX && td2 != 0, "tcbdeleg_target2");
+
+        let agent = new_thread(tcbdeleg_agent as usize as u64);
+        check(agent != 0 && agent != u64::MAX && wait_blocked(agent), "tcbdeleg_agent_parked");
+        let _ = invoke3(inv(ep_d, CAP_COPY), agent, R_SEND, 0);
+
+        // (a) WRITE Tcb cap for td1 -> agent's TCB_SET_TLS(td1) succeeds.
+        let wslot = invoke3(inv(tcbd, CAP_COPY), agent, R_WRITE | R_READ | R_GRANT, 0);
+        check(wslot != u64::MAX, "tcbdeleg_copy_write");
+        SHARED_BUF[8] = wslot; SHARED_BUF[9] = ep_d_id; SHARED_BUF[10] = td1;
+        thread_unpark(agent);
+        let r1 = sys1(SYS_RECV, ep_d_id);
+        check(r1 == 0, "tcbdeleg_write_cap_controls");
+        // (b) READ-only Tcb cap for td2 -> agent's TCB_SET_TLS(td2) is denied.
+        let rslot = invoke3(inv(tcbd2, CAP_COPY), agent, R_READ, 0);
+        check(rslot != u64::MAX, "tcbdeleg_copy_read");
+        let _ = wait_blocked(agent);
+        SHARED_BUF[8] = rslot; SHARED_BUF[9] = ep_d_id; SHARED_BUF[10] = td2;
+        thread_unpark(agent);
+        let r2 = sys1(SYS_RECV, ep_d_id);
+        check(r2 == u64::MAX, "tcbdeleg_read_cap_denied");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), agent);
+        let _ = invoke0(inv(tcbd, TCB_CAP_KILL));
+        let _ = invoke0(inv(tcbd2, TCB_CAP_KILL));
+        let _ = invoke1(inv_root(OBJ_DESTROY), ep_d_id);
     }
 
     // 8c8) seL4 MCP (maximum controlled priority): a task may only assign

@@ -495,6 +495,12 @@ its previous contents.
     `MSR_PASSTHRU`/`SETESI`/`SETGPR`/`SETMSRSHADOW` and READ for `VMREAD`/
     `EXITINFO`/`CAPMSR`/`GETGPR`. A READ-only derived capability can observe but
     not mutate.
+  - **Capability-based task control (Tcb cap delegation).** Task-control
+    authority (`may_control`) is granted by (a) parentage — the spawner may
+    control its own child — or (b) holding a **WRITE** Tcb capability bound to
+    the target, so control can be delegated to a non-parent task through a Tcb
+    cap (a READ-only Tcb cap cannot control, only the Tcb-cap methods that
+    require READ). Cross-zone tasks with neither authority are denied.
   - **TCB endpoint-binding and bind-run rights.** `TCB_SET_FAULT_ENDPOINT` and
     `TCB_SET_TIMEOUT_ENDPOINT` require SEND (or GRANT) on the Endpoint cap;
     `TCB_BIND_RUN` requires WRITE on both the Tcb and SchedContext caps;
