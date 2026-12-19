@@ -486,6 +486,12 @@ its previous contents.
     `set_waiter` took the leaf lock separately, so a signal arriving between
     them set pending without a waiter and the waiter blocked until another
     signal arrived.
+  - **Unique SharedPage user VAs.** `PAGE_MAP` places each SharedPage at a
+    unique monotonic VA slot (never reused, offset past the FRAME_MAP window)
+    instead of `shared_va_base + (id % 256) * stride`; two live SharedPages 256
+    objects apart previously aliased the same VA (and the window overlapped
+    FRAME_MAP's 4 KiB slots). ktest `sharedpage_many_*` maps 260 live pages and
+    checks all VAs are distinct and alias-free.
   - **Region query and Tcb-cap endpoint-binding rights.** `REGION_M_PHYS`,
     `REGION_M_FRAME` and `REGION_M_PAGES` require READ on the SharedRegion cap;
     `TCB_M_CAP_FAULT_EP` and `TCB_M_CAP_TIMEOUT_EP` require SEND or GRANT on the

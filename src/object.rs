@@ -379,6 +379,16 @@ fn free_va_slot(v: u32) {
         if let Some(f) = FREE_VA_SLOTS.as_mut() { f.push(v); }
     }
 }
+/// The unique VA slot of a live SharedPage (used by PAGE_MAP).
+pub fn shared_va_slot(id: u64) -> Option<u32> {
+    let i = idx(id)?;
+    unsafe {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::SharedPage {
+            Some((*objs())[i].va_slot)
+        } else { None }
+    }
+}
+
 /// The unique VA slot of a live SharedRegion (used by the mapping code).
 pub fn region_va_slot(id: u64) -> Option<u32> {
     let i = idx(id)?;
@@ -2131,9 +2141,15 @@ pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
         reserve_one_obj();
         for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
+                // A SharedPage gets a unique monotonic VA slot (never reused) so
+                // two live shared pages never map at the same user VA (the old
+                // `id % 256` scheme collided for objects 256 apart and with
+                // FRAME_MAP's 4 KiB window; a destroyed page's VA is not reused
+                // while another task's PCID-tagged TLB may still hold it).
+                let vslot = if ty == ObjType::SharedPage { alloc_va_slot() } else { 0 };
                 (*objs())[i] = Entry {
                     live: true, ty, frame, mmio_base, mmio_len,
-                    pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                    pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: vslot, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                 if ty == ObjType::Endpoint {
                     if !ensure_epq(i) { free_obj_slot(i); return None; }
                     let q = alloc_ep_queue();

@@ -1712,9 +1712,12 @@ pub fn map_shared_with_rights(tid: usize, id: u64, rights: Rights) -> Option<u64
     if cr3 == 0 {
         return None;
     }
-    // Deterministic per-object slot so re-mapping yields the same VA.
-    let slot = (id % 256) as u64;
-    let va = crate::arch::shared_va_base() + slot * crate::arch::shared_va_stride();
+    // Unique per-object slot so re-mapping yields the same VA and two live
+    // SharedPages never collide. FRAME_MAP's 4 KiB window uses slots
+    // 0x80..0x1080 (shared_va_base + 0x80*stride .. 4096 slots), so shared-page
+    // slots start at 0x2000 to stay disjoint from it.
+    let slot = crate::object::shared_va_slot(id)? as u64;
+    let va = crate::arch::shared_va_base() + (0x2000 + slot) * crate::arch::shared_va_stride();
     let mut flags = crate::arch::map::READ | crate::arch::map::USER;
     if rights.contains(Rights::WRITE) {
         flags |= crate::arch::map::WRITE;

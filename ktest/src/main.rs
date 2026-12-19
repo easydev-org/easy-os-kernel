@@ -1864,6 +1864,39 @@ unsafe fn main() -> ! {
     }
     let sp_va = invoke0(inv(sp2, PAGE_MAP));
     check(sp_va != u64::MAX && sp_va != 0, "sharedpage_map");
+    // SharedPage VA uniqueness: 260 live SharedPages (more than the old 256-slot
+    // id%256 window) must map at distinct user VAs; two objects 256 apart used to
+    // alias the same VA.
+    {
+        let mut sps = [0u64; 260];
+        let mut vas = [0u64; 260];
+        let mut ok = true;
+        let mut distinct = true;
+        for i in 0..260usize {
+            sps[i] = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
+            if sps[i] == u64::MAX { ok = false; break; }
+            vas[i] = invoke0(inv(sps[i], PAGE_MAP));
+            if vas[i] == u64::MAX || vas[i] == 0 { ok = false; break; }
+            for j in 0..i { if vas[j] == vas[i] { distinct = false; } }
+        }
+        check(ok, "sharedpage_many_map_ok");
+        check(distinct, "sharedpage_many_va_distinct");
+        // Writing through each VA hits its own frame (no aliasing).
+        let mut own = true;
+        for i in 0..260usize {
+            if sps[i] != u64::MAX && vas[i] != u64::MAX { *(vas[i] as *mut u64) = 0xA000 + i as u64; }
+        }
+        for i in 0..260usize {
+            if sps[i] != u64::MAX && vas[i] != u64::MAX && *(vas[i] as *const u64) != 0xA000 + i as u64 { own = false; }
+        }
+        check(own, "sharedpage_many_no_alias");
+        for i in 0..260usize {
+            if sps[i] != u64::MAX {
+                let id = invoke0(inv(sps[i], CAP_OBJID));
+                if id != u64::MAX { let _ = invoke1(inv_root(OBJ_DESTROY), id); }
+            }
+        }
+    }
     *(sp_va as *mut u64) = 0xdead_beef_1234_5678;
     check(*(sp_va as *const u64) == 0xdead_beef_1234_5678, "sharedpage_rw");
     let f4 = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
