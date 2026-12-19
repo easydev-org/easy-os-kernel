@@ -500,7 +500,12 @@ pub fn map_user_l1(root: u64, vaddr: u64, paddr: u64) { let _ = map_user_low(roo
 /// Map a Device MMIO window into a user address space (identity/dev attrs — riscv
 /// has no separate device memory type here, so it is the same as a user map).
 pub fn map_device_user(pml4: u64, vaddr: u64, paddr: u64) {
-    let _ = map_user_low(pml4, vaddr, paddr);
+    map_device_user_rw(pml4, vaddr, paddr, true);
+}
+
+/// Map a device MMIO page into a user space with explicit write permission.
+pub fn map_device_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) {
+    let _ = map_user_ex(pml4, vaddr, paddr, write, false);
     unsafe { core::arch::asm!("sfence.vma", options(nomem, nostack)); }
 }
 

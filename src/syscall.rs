@@ -1026,14 +1026,16 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // caller's address space (user-accessible, cache disabled). Returns
             // the virtual address of the window (= physical, identity-mapped).
             let slot = a0 as usize;
-            let dev_id = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
-                // Rights enforcement: a device cap must grant READ or WRITE to map.
+            // Rights enforcement: a device cap must grant READ or WRITE to map,
+            // and the mapping is writable only if the cap carries WRITE (seL4
+            // Page_Map: no rights amplification from a read-only Device cap).
+            let (dev_id, dev_write) = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ)
                     || c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::Device(id) => id,
-                    _ => u64::MAX,
+                    crate::cap::ObjKind::Device(id) => (id, c.rights.contains(crate::cap::Rights::WRITE)),
+                    _ => (u64::MAX, false),
                 },
-                _ => u64::MAX,
+                _ => (u64::MAX, false),
             };
             let r = if dev_id == u64::MAX {
                 u64::MAX
@@ -1051,7 +1053,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                             let mut off = 0u64;
                             let end = (len + 0xfff) & !0xfff;
                             while off < end {
-                                crate::paging::map_mmio_user(cr3, va_base + off, base + off);
+                                crate::paging::map_mmio_user_rw(cr3, va_base + off, base + off, dev_write);
                                 off += 0x1000;
                             }
                             va_base
@@ -1067,13 +1069,13 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // page (identity-mapped, so a ring-3 driver can put it in DMA rings).
             let slot = a0 as usize;
             match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
+                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::SharedPage(id) => {
                         crate::object::shared_frame(id).unwrap_or(u64::MAX)
                     }
                     _ => u64::MAX,
                 },
-                None => u64::MAX,
+                _ => u64::MAX,
             }
         }
         OP_PLATFORM_DEVICE => {

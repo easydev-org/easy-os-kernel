@@ -530,6 +530,10 @@ its previous contents.
     WRITE Tcb cap holder); `TCB_TICKS_RUN(0)` (the idle/boot context) stays
     readable by any task, and `TCB_SC_REMAINING` is also readable by a server
     currently holding the SC donated from that task.
+  - **`DEVICE_MAP` and `PAGE_PHYS` are rights-bounded.** `DEVICE_MAP` maps the
+    device MMIO window writable only when the Device cap carries WRITE (a
+    read-only Device cap maps read-only, on all three archs); `PAGE_PHYS`
+    returns the physical address only for a SharedPage cap carrying READ.
   - **`TCB_MAP_INTO` is rights-bounded (seL4 Page_Map).** Mapping a SharedPage
     into a supervised task's VSpace requires READ on the SharedPage cap and
     grants WRITE in the target only if the cap carries WRITE (a READ-only cap

@@ -302,12 +302,15 @@ pub fn map_mmio(pml4: u64, paddr: u64) {
 /// accessible + cache-disabled. Used to hand a device's register window to a
 /// ring-3 driver at a high (PML4[1]) address so all levels can be U/S=1.
 pub fn map_mmio_user(pml4: u64, vaddr: u64, paddr: u64) {
-    map_page(
-        pml4,
-        vaddr & !0xfff,
-        paddr & !0xfff,
-        PTE_PRESENT | PTE_WRITE | PTE_USER | PTE_PCD,
-    );
+    map_mmio_user_rw(pml4, vaddr, paddr, true);
+}
+
+/// Map a device MMIO page into a user space with explicit write permission
+/// (DEVICE_MAP must not make a read-only Device cap writable).
+pub fn map_mmio_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) {
+    let mut flags = PTE_PRESENT | PTE_USER | PTE_PCD;
+    if write { flags |= PTE_WRITE; }
+    map_page(pml4, vaddr & !0xfff, paddr & !0xfff, flags);
 }
 
 /// Extend an existing identity map so `[from, to)` (2 MiB aligned) is mapped with

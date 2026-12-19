@@ -1852,6 +1852,16 @@ unsafe fn main() -> ! {
     let sp2 = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
     check(sp2 != u64::MAX, "sharedpage_create2");
     check(invoke0(inv(sp2, PAGE_PHYS)) != 0, "sharedpage_phys");
+    // PAGE_PHYS requires READ on the SharedPage cap: a WRITE-only derived cap is
+    // refused (no physical-address leak via a cap without READ).
+    {
+        let sp_wo = invoke1(inv(sp2, CAP_DERIVE), R_WRITE);
+        check(sp_wo != u64::MAX, "sharedpage_phys_derive_wo");
+        check(invoke0(inv(sp_wo, PAGE_PHYS)) == u64::MAX, "sharedpage_phys_wo_refused");
+        let sp_ro = invoke1(inv(sp2, CAP_DERIVE), R_READ);
+        check(sp_ro != u64::MAX && invoke0(inv(sp_ro, PAGE_PHYS)) != 0 && invoke0(inv(sp_ro, PAGE_PHYS)) != u64::MAX,
+              "sharedpage_phys_ro_ok");
+    }
     let sp_va = invoke0(inv(sp2, PAGE_MAP));
     check(sp_va != u64::MAX && sp_va != 0, "sharedpage_map");
     *(sp_va as *mut u64) = 0xdead_beef_1234_5678;

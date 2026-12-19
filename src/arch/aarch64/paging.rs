@@ -654,13 +654,18 @@ pub fn map_user_l1(root: u64, vaddr: u64, paddr: u64) {
 /// (Device-nGnRnE). Cacheable mapping of device registers is wrong and hangs the
 /// device. Uses the same 4-level walk as map_page.
 pub fn map_device_user(pml4: u64, vaddr: u64, paddr: u64) {
+    map_device_user_rw(pml4, vaddr, paddr, true);
+}
+
+/// Map a device MMIO page into a user space with explicit write permission.
+/// AP[2] (bit 7) set = EL0 read-only; clear = read/write.
+pub fn map_device_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) {
     unsafe {
         if let Some((l3, i3)) = walk_to_l3(pml4, vaddr) {
-            let d = (paddr & !0xfff) | D_VALID | D_AF | D_ATTR_DEVICE | D_TABLE | D_AP_USER;
+            let mut d = (paddr & !0xfff) | D_VALID | D_AF | D_ATTR_DEVICE | D_TABLE | D_AP_USER;
+            if !write { d |= 1 << 7; }
             write_entry(l3, i3, d);
         }
-        // Invalidate TLB (a PL1&0 all-E1 range flush) so a stale fault entry from an
-        // earlier access to this VA cannot shadow the new mapping (x86 does invlpg).
         core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
     }
 }
