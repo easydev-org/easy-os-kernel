@@ -1706,7 +1706,7 @@ pub fn map_frame_into_rights(tid: usize, id: u64, rights: Rights) -> Option<u64>
         0x20_0000 => (crate::arch::frame_va_base_2m(), 0x20_0000u64, 512u64),
         0x4000_0000 => (crate::arch::frame_va_base_1g(), 0x4000_0000u64, 16u64),
         _ => (crate::arch::shared_va_base() + 0x80 * crate::arch::shared_va_stride(),
-              crate::arch::shared_va_stride(), 4096u64),
+              crate::arch::shared_va_stride(), 16384u64),
     };
     let start = (id % slots) as u64;
     let mut chosen = None;
