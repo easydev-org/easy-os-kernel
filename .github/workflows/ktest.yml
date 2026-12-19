@@ -93,6 +93,10 @@ jobs:
     name: ktest-aarch64-tcg
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
+    env:
+      # TCG emulation on shared runners is slow (750+ checks); allow the suite to
+      # finish instead of hitting the default 600s watchdog.
+      KTEST_TIMEOUT: "900"
     steps:
       - name: Checkout kernel
         uses: actions/checkout@v4
@@ -127,6 +131,8 @@ jobs:
     name: ktest-riscv64-tcg
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
+    env:
+      KTEST_TIMEOUT: "900"
     steps:
       - name: Checkout kernel
         uses: actions/checkout@v4
