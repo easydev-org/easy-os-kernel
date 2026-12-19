@@ -2941,6 +2941,25 @@ unsafe fn main() -> ! {
         check(ec_read == 0x5a, "map_into_child_reads_shared_page");
         let _ = vs_r;
 
+        // 17c2) TCB_MAP_INTO is capability-authorized and rights-bounded: a
+        // READ-only SharedPage cap maps into the child (child reads the value),
+        // a WRITE-only cap (no READ) is refused.
+        {
+            let sp_rw2 = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
+            let sp_ro = invoke1(inv(sp_rw2, CAP_DERIVE), R_READ);
+            let sp_wo = invoke1(inv(sp_rw2, CAP_DERIVE), R_WRITE);
+            check(sp_rw2 != u64::MAX && sp_ro != u64::MAX && sp_wo != u64::MAX, "map_into_rights_derive");
+            let (vs_r2, t_r2) = make_vspace_task(mc::READEXIT);
+            check(vs_r2 != u64::MAX && t_r2 != u64::MAX && t_r2 != 0, "map_into_rights_task");
+            check(invoke3(inv_root(TCB_MAP_INTO), t_r2, sp_wo, arch::DATA_VA) == u64::MAX,
+                  "map_into_rights_wo_refused");
+            let va_ro2 = invoke3(inv_root(TCB_MAP_INTO), t_r2, sp_ro, arch::DATA_VA);
+            check(va_ro2 == arch::DATA_VA, "map_into_rights_ro_ok");
+            check(invoke1(inv_root(TCB_TASK_START), t_r2) == 1, "map_into_rights_start");
+            check(sys1(SYS_WAIT, t_r2) == 0, "map_into_rights_child_read");
+            let _ = vs_r2;
+        }
+
         // 17d) Huge-page data plane in a child VSpace: map a 2 MiB frame, child
         //      stores/loads, we PROTECT RO -> write #PF -> restore RW -> retry.
         let (vs_h, t_h) = make_vspace_task(mc::HUGEDP);

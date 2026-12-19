@@ -495,6 +495,10 @@ its previous contents.
     `MSR_PASSTHRU`/`SETESI`/`SETGPR`/`SETMSRSHADOW` and READ for `VMREAD`/
     `EXITINFO`/`CAPMSR`/`GETGPR`. A READ-only derived capability can observe but
     not mutate.
+  - **`TCB_MAP_INTO` is rights-bounded (seL4 Page_Map).** Mapping a SharedPage
+    into a supervised task's VSpace requires READ on the SharedPage cap and
+    grants WRITE in the target only if the cap carries WRITE (a READ-only cap
+    maps read-only).
   - **VSpace methods require WRITE|READ on the VSpace cap (seL4).**
     `VSPACE_MAP`, `VSPACE_UNMAP`, `VSPACE_PROTECT`, `VSPACE_UNMAP_FRAME` and
     `VSPACE_SPLIT` refuse a VSpace capability that lacks WRITE or READ (a

@@ -1609,21 +1609,21 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 u64::MAX
             } else {
                 match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
-                    Some(c) => match c.kind {
+                    Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                         crate::cap::ObjKind::SharedPage(id) => match crate::object::shared_frame(id) {
                             Some(frame) => {
                                 let cr3 = unsafe { sched::task_mut_ref(target).cr3 };
                                 if cr3 == 0 {
                                     u64::MAX
                                 } else {
-                                    crate::arch::map_page(
-                                        cr3,
-                                        va & !0xfff,
-                                        frame,
-                                        crate::arch::map::READ
-                                            | crate::arch::map::WRITE
-                                            | crate::arch::map::USER,
-                                    );
+                                    // seL4 Page_Map: permissions bounded by the
+                                    // SharedPage cap rights (a READ-only cap is
+                                    // mapped read-only, not writable).
+                                    let mut flags = crate::arch::map::READ | crate::arch::map::USER;
+                                    if c.rights.contains(crate::cap::Rights::WRITE) {
+                                        flags |= crate::arch::map::WRITE;
+                                    }
+                                    crate::arch::map_page(cr3, va & !0xfff, frame, flags);
                                     va
                                 }
                             }
@@ -1631,7 +1631,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         },
                         _ => u64::MAX,
                     },
-                    None => u64::MAX,
+                    _ => u64::MAX,
                 }
             }
         }
