@@ -915,6 +915,7 @@ pub fn exit_with(code: i64) -> ! {
             let p = task(c).parent;
             if p >= 0 {
                 let pt = task_mut(p as usize);
+                crate::sched::record_exit_locked(p, c, code);
                 if pt.state == ST_BLOCKED && pt.blk_kind == BLK_WAIT {
                     pt.result = code as u64;
                     pt.state = ST_RUNNABLE;
@@ -936,9 +937,18 @@ pub fn wait(tid: usize) -> i64 {
     if tid == 0 || tid >= MAX_TASKS {
         return -1;
     }
-    // If child already exited, collect immediately.
-    if task(tid).state == ST_DEAD || task(tid).state == ST_UNUSED {
-        return task(tid).exit_code;
+    // If the child has already exited (slot DEAD/UNUSED), collect its pending
+    // exit record (survives slot recycling) or the slot exit code. Only consult
+    // the record while the slot is not running a live task: a recycled tid may
+    // belong to a different live task now.
+    {
+        let st = task(tid).state;
+        if st == ST_DEAD || st == ST_UNUSED {
+            if let Some(code) = crate::sched::take_exit(cur(), tid) {
+                return code;
+            }
+            return task(tid).exit_code;
+        }
     }
     let me = cur();
     {

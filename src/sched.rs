@@ -148,16 +148,20 @@ pub struct Task {
     /// via SYS_THREAD_CREATE does not own its page tables, so teardown must NOT
     /// free_cr3 (the owner's exit does). Mirrors seL4's TCB VSpace sharing.
     pub shared_vspace: bool,
-    /// Fault delegation (seL4-style): if `sup_tid >= 0`, a fault in this task is
-    /// reported to that supervisor (its notification cap at `sup_notif`) instead
-    /// of the task being killed unconditionally. -1 = no supervisor.
-    pub sup_tid: i16,
-    pub sup_notif: i16, // slot in the supervisor's cap table of the fault Notification
+    /// Shared-trap-frame delegation handler (seL4-style OS-server protocol):
+    /// if `handler_tid >= 0`, a delegated syscall/fault in this task is parked
+    /// and that handler's Notification (`handler_notif`, a slot in the handler's
+    /// cap table) is signalled. Used only when a trap frame is bound
+    /// (`trap_frame != 0`); plain faults without a trap frame use the seL4
+    /// fault endpoint (`fault_ep`). -1 = no handler.
+    pub handler_tid: i16,
+    pub handler_notif: i16, // slot in the handler's cap table of the Notification
     /// Delegated-syscall guest: when true, the task's syscalls are not dispatched
     /// as easyos syscalls. The kernel writes the full arch TrapFrame into the
     /// shared trap-frame page (`trap_frame`, a Frame bound with TCB.SetTrapFrame),
-    /// parks the task, and signals the handler notification (`sup_tid`/`sup_notif`).
-    /// The handler edits the shared frame and resumes via TCB resume.
+    /// parks the task, and signals the handler notification (`handler_tid`/
+    /// `handler_notif`). The handler edits the shared frame and resumes via TCB
+    /// resume.
     pub delegate_syscalls: bool,
     /// Physical address of the shared trap-frame page (0 = none bound).
     pub trap_frame: u64,
@@ -284,8 +288,8 @@ impl Task {
             call_seq: 0,
             call_server: -1,
             parent: -1,
-            sup_tid: -1,
-            sup_notif: -1,
+            handler_tid: -1,
+            handler_notif: -1,
             delegate_syscalls: false,
             trap_frame: 0,
             tls_base: 0,
@@ -1549,30 +1553,31 @@ pub fn kill_current() -> ! {
     }
 }
 
-/// Set `child`'s supervisor to `sup` with the fault `Notification` cap at slot
-/// `notif_slot`. A later fault in `child` is then reported to `sup` (which owns
-/// that notification cap) instead of the kernel killing `child`. Returns true on
-/// success. The child must be alive; -1 in `notif_slot` clears the supervisor.
-pub fn set_supervisor(child: usize, sup: usize, notif_slot: i16) -> bool {
-    if child == 0 || child >= MAX_TASKS || sup == 0 || sup >= MAX_TASKS {
+/// Register `child`'s shared-trap-frame delegation handler: `handler` with its
+/// Notification cap at slot `notif_slot` in the handler's cap table. Used when
+/// the child has a trap-frame page bound (syscall delegation, delegated
+/// faults). Returns true on success. Fault supervision of tasks without a trap
+/// frame goes through the seL4 fault endpoint (`set_fault_endpoint`).
+pub fn set_handler(child: usize, handler: usize, notif_slot: i16) -> bool {
+    if child == 0 || child >= MAX_TASKS || handler == 0 || handler >= MAX_TASKS {
         return false;
     }
     let _l = crate::sync::SCHED.lock();
     if task(child).state == ST_UNUSED {
         return false;
     }
-    task_mut(child).sup_tid = sup as i16;
-    task_mut(child).sup_notif = notif_slot;
+    task_mut(child).handler_tid = handler as i16;
+    task_mut(child).handler_notif = notif_slot;
     true
 }
 
-/// Clear a task's handler/supervisor binding (seL4: TCB with no fault handler).
-pub fn clear_supervisor(child: usize) {
+/// Clear a task's trap-frame delegation handler binding.
+pub fn clear_handler(child: usize) {
     if child == 0 || child >= MAX_TASKS { return; }
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(child);
-    t.sup_tid = -1;
-    t.sup_notif = -1;
+    t.handler_tid = -1;
+    t.handler_notif = -1;
 }
 
 /// Register (or clear, ep_id=0) the fault endpoint of task `tid` (seL4
@@ -1661,6 +1666,10 @@ fn route_fault_to_endpoint(c: usize, addr: u64, rip: u64, err: u64) -> bool {
     msg.words[2] = rip;
     msg.words[3] = err;
     msg.len = 4;
+    // seL4 fault badge: the fault message carries the faulting thread's tid as
+    // its badge so one handler endpoint can demultiplex faults from many tasks
+    // (the handler reads it with SYS_MSG_BADGE).
+    msg.badge = c as u64;
     msg.reply_to = c as i16;
     msg.reply_ep = 0;
     // Park the faulting task waiting for the handler's reply (same one-shot
@@ -1695,7 +1704,8 @@ pub fn fault_current(addr: u64, rip: u64, err: u64) {
     let c = cur();
     // seL4 fault endpoint: deliver the fault as a one-shot IPC Call to the
     // handler blocked on the endpoint; park until the handler Replies (or
-    // Resumes/kills). Falls through to the supervisor/kill paths if none.
+    // Resumes/kills). Falls through to the trap-frame delegation handler / kill
+    // paths if none.
     if c != 0 && task(c).fault_ep != 0 {
         if route_fault_to_endpoint(c, addr, rip, err) {
             schedule();
@@ -1703,12 +1713,14 @@ pub fn fault_current(addr: u64, rip: u64, err: u64) {
         }
     }
     let mut delegated = false;
-    if c != 0 {
+    if c != 0 && task(c).trap_frame != 0 {
+        // Shared-trap-frame delegation: park the task and signal its delegation
+        // handler's Notification (the trap frame itself was written by the arch
+        // shim before calling here).
         let _l = crate::sync::SCHED.lock();
-        let sup = task(c).sup_tid;
-        let nslot = task(c).sup_notif;
+        let sup = task(c).handler_tid;
+        let nslot = task(c).handler_notif;
         if sup >= 0 && nslot >= 0 {
-            // Resolve the notification id in the SUPERVISOR's cap table.
             if let Some(nc) = task(sup as usize).caps.get(nslot as usize) {
                 if let crate::cap::ObjKind::Notification(nid) = nc.kind {
                     dequeue_from_eps_locked(c);
@@ -1717,9 +1729,6 @@ pub fn fault_current(addr: u64, rip: u64, err: u64) {
                     t.fault_addr = addr;
                     t.fault_rip = rip;
                     t.fault_err = err;
-                    // Signal the supervisor's notification and wake it if it is
-                    // already waiting (we hold the scheduler lock, so do the wake
-                    // inline rather than through sched::notify which re-locks).
                     if let Some(w) = crate::object::notify(nid) {
                         let st = task_mut(w);
                         if st.state == ST_BLOCKED {
@@ -1750,6 +1759,7 @@ pub fn fault_current(addr: u64, rip: u64, err: u64) {
             // Wake a parent blocked in wait() so it does not hang forever on a
             // child that faulted; report a distinctive non-zero exit status.
             let p = task(c).parent;
+            record_exit_locked(p, c, u64::MAX as i64);
             if p >= 0 {
                 let pt = task_mut(p as usize);
                 if pt.state == ST_BLOCKED && pt.blk_kind == BLK_WAIT {
@@ -1830,8 +1840,8 @@ pub fn delegate_syscall_park(words: &[u64]) -> bool {
     let t = task(c);
     let phys = t.trap_frame;
     if phys == 0 { return false; }
-    let sup = t.sup_tid;
-    let nslot = t.sup_notif;
+    let sup = t.handler_tid;
+    let nslot = t.handler_notif;
     if sup < 0 || nslot < 0 { return false; }
     let nid = match task(sup as usize).caps.get(nslot as usize) {
         Some(nc) => match nc.kind { crate::cap::ObjKind::Notification(id) => id, _ => return false },
@@ -2020,9 +2030,11 @@ pub fn kill_task(tid: usize) -> bool {
         }
     }
     // A parent blocked in wait() must be woken when its child is killed (or
-    // faults / exits), otherwise it would block forever.
+    // faults / exits), otherwise it would block forever. The exit is also kept
+    // in the pending exit table for a parent that waits later.
     {
         let p = task(tid).parent;
+        record_exit_locked(p, tid, task(tid).exit_code);
         if p >= 0 {
             let pt = task_mut(p as usize);
             if pt.state == ST_BLOCKED && pt.blk_kind == BLK_WAIT {
@@ -2057,6 +2069,9 @@ fn kill_children_locked(tid: usize) {
             c.pending_reply_ep = 0;
             c.pending_reply_seq = 0;
             c.state = ST_DEAD;
+            let cp = c.parent;
+            let cc = c.exit_code;
+            record_exit_locked(cp, i, cc);
             crate::object::release_task_objects(i);
             if orphan >= 0 {
                 let caller = orphan as usize;
@@ -2131,6 +2146,54 @@ pub fn reset_task_slot(t: &mut Task) {
 /// Reclaim address spaces of dead tasks whose CR3 is not the currently active
 /// one. Called from a safe context (the idle loop) so we never free page tables
 /// the CPU is actively using.
+// ---- pending exit records -------------------------------------------------
+// A dead task's slot is reclaimed immediately (so the fixed TASKS table never
+// leaks), but its parent may still call SYS_WAIT: the exit code and the
+// (parent, child) relationship survive in this small table until collected.
+#[derive(Clone, Copy)]
+struct ExitRec { parent: i16, child: i16, code: i64 }
+const EMPTY_EXIT: ExitRec = ExitRec { parent: -1, child: -1, code: 0 };
+static mut EXIT_RECS: [ExitRec; MAX_TASKS] = [EMPTY_EXIT; MAX_TASKS];
+
+/// Record the exit of `child` for its parent (caller holds SCHED).
+pub fn record_exit_locked(parent: i16, child: usize, code: i64) {
+    if parent < 0 { return; }
+    unsafe {
+        for r in EXIT_RECS.iter_mut() {
+            if r.parent == parent && r.child == child as i16 { r.code = code; return; }
+        }
+        for r in EXIT_RECS.iter_mut() {
+            if r.parent < 0 { *r = ExitRec { parent, child: child as i16, code }; return; }
+        }
+        // Table full: overwrite the first record.
+        EXIT_RECS[0] = ExitRec { parent, child: child as i16, code };
+    }
+}
+
+/// Consume a pending exit record for (parent, child). Returns the exit code.
+pub fn take_exit(parent: usize, child: usize) -> Option<i64> {
+    let _l = crate::sync::SCHED.lock();
+    unsafe {
+        for r in EXIT_RECS.iter_mut() {
+            if r.parent == parent as i16 && r.child == child as i16 {
+                let c = r.code; *r = EMPTY_EXIT; return Some(c);
+            }
+        }
+    }
+    None
+}
+
+/// Is there a pending (uncollected) exit record for child?
+pub fn has_exit_record(parent: usize, child: usize) -> bool {
+    let _l = crate::sync::SCHED.lock();
+    unsafe {
+        for r in EXIT_RECS.iter() {
+            if r.parent == parent as i16 && r.child == child as i16 { return true; }
+        }
+    }
+    false
+}
+
 pub fn reclaim_dead() {
     let active = paging::read_cr3();
     let _l = crate::sync::SCHED.lock();

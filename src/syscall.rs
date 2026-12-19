@@ -134,7 +134,9 @@ pub const TCB_M_CORE_ID: u32 = 67;      // () -> core the caller is running on
 /// first-class Reply object in the caller's cap table (seL4 TCB_SaveCaller).
 pub const TCB_M_SAVE_CALLER: u32 = 68; // () -> reply cap slot or u64::MAX
 /// Register an Endpoint as a TCB's fault endpoint (seL4 TCB_SetFaultEndpoint).
-pub const TCB_M_SET_FAULT_ENDPOINT: u32 = 69; // (tid, endpoint cap slot; u64::MAX clears)
+/// seL4 TCB_SetFaultEndpoint: (tid, endpoint cap slot; u64::MAX clears). This is
+/// the only fault-supervision interface (fault message badge = faulting tid).
+pub const TCB_M_SET_FAULT_ENDPOINT: u32 = 69;
 /// Register an Endpoint as a TCB's timeout endpoint (seL4 MCS Timeout endpoint).
 pub const TCB_M_SET_TIMEOUT_ENDPOINT: u32 = 70;
 /// Remaining MCS budget ticks of a task's scheduling context (diagnostic).
@@ -151,7 +153,6 @@ pub const TCB_M_TASK_ALIVE: u32 = 22;
 pub const TCB_M_TASK_STATE: u32 = 23;
 pub const TCB_M_TASK_KILL: u32 = 24;
 pub const TCB_M_TASK_RESUME: u32 = 25;
-pub const TCB_M_SET_SUPERVISOR: u32 = 26;
 pub const TCB_M_FAULT_INFO: u32 = 27;
 pub const TCB_M_MAP_INTO: u32 = 34;
 pub const TCB_M_SPAWN: u32 = 35;
@@ -292,7 +293,6 @@ pub const OP_SPAWN_SUSPEND: u64 = 125;
 pub const OP_TASK_START: u64 = 126;
 pub const OP_CAP_COPY_NAMED: u64 = 127;
 pub const OP_CAP_FIND_NAME: u64 = 128;
-pub const OP_SET_SUPERVISOR: u64 = 81;
 pub const OP_FAULT_INFO: u64 = 82;
 pub const OP_TASK_KILL: u64 = 83;
 pub const OP_TASK_RESUME: u64 = 84;
@@ -627,7 +627,6 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             TCB_M_TASK_STATE => op(tid, OP_TASK_STATE, a1, 0, 0, 0, 0),
             TCB_M_TASK_KILL => op(tid, OP_TASK_KILL, a1, 0, 0, 0, 0),
             TCB_M_TASK_RESUME => op(tid, OP_TASK_RESUME, a1, 0, 0, 0, 0),
-            TCB_M_SET_SUPERVISOR => op(tid, OP_SET_SUPERVISOR, a1, a2, 0, 0, 0),
             TCB_M_FAULT_INFO => op(tid, OP_FAULT_INFO, a1, a2, 0, 0, 0),
             TCB_M_CREATE => op(tid, OP_TCB_CREATE, a1, a2, a3, a4, 0),
             TCB_M_SET_TRAP_FRAME => op(tid, OP_TCB_SET_TRAP_FRAME, a1, a2, 0, 0, 0),
@@ -1101,7 +1100,14 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_WAIT => {
             // Issue #5: only wait a task you are the parent of (no cross-zone wait).
-            if !may_control(tid, a0 as usize) { u64::MAX } else { sched::wait(a0 as usize) as u64 }
+            // A child that already exited and whose slot was reclaimed is still
+            // waitable while its pending exit record exists.
+            let target = a0 as usize;
+            if !may_control(tid, target) && !sched::has_exit_record(tid, target) {
+                u64::MAX
+            } else {
+                sched::wait(target) as u64
+            }
         }
         OP_YIELD => {
             sched::yield_now();
@@ -1567,16 +1573,6 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 }
             }
         }
-        OP_SET_SUPERVISOR => {
-            // rdi = child tid, rsi = caller's slot of the fault Notification cap.
-            let child = a0 as usize;
-            let nslot = a1 as i16;
-            // Only the child's owner (its spawner/parent) may register as its
-            // fault supervisor; otherwise a foreign zone could become supervisor
-            // and take over the child's execution.
-            if !may_control(tid, child) { u64::MAX }
-            else if sched::set_supervisor(child, tid, nslot) { 0 } else { u64::MAX }
-        }
         OP_FAULT_INFO => {
             // rdi = faulted tid, rsi = user ptr to [u64;3] (addr,rip,err).
             // The faulted task's parent OR the handler currently holding its
@@ -2001,9 +1997,9 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // a0 = Tcb cap slot, a1 = caller's Notification cap slot (u64::MAX clears).
             let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
             if a1 == u64::MAX {
-                sched::clear_supervisor(target);
+                sched::clear_handler(target);
                 0
-            } else if sched::set_supervisor(target, tid, a1 as i16) {
+            } else if sched::set_handler(target, tid, a1 as i16) {
                 0
             } else { u64::MAX }
         }
@@ -3116,7 +3112,10 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_TCB_SET_HANDLER => {
             // a0 = tid, a1 = caller's Notification cap slot. Registers the caller
-            // as the task's syscall/fault handler (sup_tid/sup_notif).
+            // as the task's shared-trap-frame delegation handler (handler_tid/
+            // handler_notif): delegated syscalls/faults park the task and signal
+            // this Notification. Fault supervision of tasks without a trap frame
+            // uses the seL4 fault endpoint (TCB_SET_FAULT_ENDPOINT).
             // a1 is a slot in the CALLER's cap table that will later be resolved
             // to a Notification when the task faults/delegates: it must name a
             // Notification cap the caller holds with signal authority
@@ -3136,7 +3135,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 },
                 _ => return u64::MAX,
             }
-            if sched::set_supervisor(target, tid, nslot) { 0 } else { u64::MAX }
+            if sched::set_handler(target, tid, nslot) { 0 } else { u64::MAX }
         }
         OP_TCB_SET_TLS => {
             // a0 = tid, a1 = TLS base (x86 FS_BASE / aarch64 TPIDR_EL0 / riscv tp).

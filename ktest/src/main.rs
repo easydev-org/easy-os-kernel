@@ -100,7 +100,6 @@ const TCB_TASK_ALIVE: u32 = 22;
 const TCB_TASK_STATE: u32 = 23;
 const TCB_TASK_KILL: u32 = 24;
 const TCB_TASK_RESUME: u32 = 25;
-const TCB_SET_SUPERVISOR: u32 = 26;
 const TCB_FAULT_INFO: u32 = 27;
 const TCB_MAP_INTO: u32 = 34;
 const TCB_SPAWN: u32 = 35;
@@ -3328,22 +3327,28 @@ unsafe fn main() -> ! {
         check(e3 == TF_EVENT_SYSCALL && v3 == 0x2222, "cow_dp_retry_after_pf");
         check(invoke1(inv_root(TCB_TASK_KILL), t_c) == 0, "cow_dp_kill");
 
-        // 17f) Non-delegated supervisor fault: TCB_SET_SUPERVISOR (27) delivers a
-        //      fault notification (no trap frame bound).
+        // 17f) Fault supervision is exclusively the seL4 fault endpoint: a task
+        //      with TCB_SET_FAULT_ENDPOINT and NO trap frame delivers its fault
+        //      as an IPC Call carrying the faulting tid as the message badge; the
+        //      handler replies (resume -> re-fault) and finally kills it. The
+        //      former supervisor-notification binding no longer exists.
         let (vs_s, t_sup) = make_vspace_task(mc::FAULT);
         check(t_sup != u64::MAX && t_sup != 0, "supervisor_task_create");
-        let nsup = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
-        check(invoke2(inv_root(TCB_SET_SUPERVISOR), t_sup, nsup) == 0, "set_supervisor");
+        let ep_sup = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let ep_sup_id = invoke0(inv(ep_sup, CAP_OBJID));
+        check(ep_sup != u64::MAX, "supervisor_fault_ep_create");
+        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), t_sup, ep_sup) == 0, "supervisor_fault_ep_set");
         check(invoke1(inv_root(TCB_TASK_START), t_sup) == 1, "supervisor_task_start");
-        check(wait_event(nsup), "supervisor_fault_event");
-        check(thread_state(t_sup) == TASK_FAULTED, "supervisor_task_faulted");
-        let mut fi2 = [0u64; 3];
-        let fi2_ok = invoke2(inv_root(TCB_FAULT_INFO), t_sup, fi2.as_mut_ptr() as u64) == 1
-            && fi2[0] == arch::UNMAPPED_VA;
-        check(fi2_ok, "supervisor_fault_info");
-        check(invoke1(inv_root(TCB_TASK_RESUME), t_sup) == 0, "task_resume_faulted");
-        // Retrying the same fault re-delivers; kill it.
-        let _ = sys1(SYS_WAIT_NOTIFY, nsup);
+        let mut sfw = [0u64; 8];
+        let sfn = sys3(SYS_RECVV, ep_sup_id, (&raw mut sfw) as u64, 8) as usize;
+        check(sfn == 4 && (sfw[0] == 1 || sfw[0] == 2), "supervisor_fault_msg");
+        check(sfw[1] == arch::UNMAPPED_VA, "supervisor_fault_addr");
+        check(invoke0(inv_root(OBJ_MSG_BADGE)) == t_sup, "supervisor_fault_badge_tid");
+        check(sys1(SYS_REPLY, 0) == 0, "supervisor_fault_reply_ok");
+        // Re-fault after the reply: delivered again (same task, badge again).
+        let sfn2 = sys3(SYS_RECVV, ep_sup_id, (&raw mut sfw) as u64, 8) as usize;
+        check(sfn2 == 4 && sfw[1] == arch::UNMAPPED_VA, "supervisor_refault_delivered");
+        check(invoke0(inv_root(OBJ_MSG_BADGE)) == t_sup, "supervisor_refault_badge_tid");
         check(invoke1(inv_root(TCB_TASK_KILL), t_sup) == 0, "supervisor_task_kill");
         let _ = vs_s;
     }

@@ -99,7 +99,6 @@ TCB selector for task-control, object-creation and cap-table methods.
 | 23 | `TCB_TASK_STATE` | tid |
 | 24 | `TCB_TASK_KILL` | tid |
 | 25 | `TCB_TASK_RESUME` | tid |
-| 26 | `TCB_SET_SUPERVISOR` | tid, notif cap slot (fault notification) |
 | 27 | `TCB_FAULT_INFO` | tid, out `[u64;3]` ptr |
 | 34 | `TCB_MAP_INTO` | tid, page cap slot, va |
 | 35 | `TCB_SPAWN` | ELF ptr, len |
@@ -419,8 +418,12 @@ its previous contents.
     (`SYS_REPLY` / `TCB_SAVE_CALLER` + `CAP_REPLY`) to resume the task at the
     faulting instruction, or `TCB_TASK_RESUME` (permitted for the reply-cap
     holder) / `TCB_TASK_KILL`. `TCB_FAULT_INFO` is readable by the parent or the
-    fault handler. The older supervisor + shared trap-frame delegation remains
-    for linuxserver syscall delegation.
+    fault handler. The fault message carries the faulting thread's tid as its
+    badge (`SYS_MSG_BADGE`) so one fault endpoint can serve many tasks. This is
+    the only fault-supervision interface (the former supervisor-notification
+    binding was removed). The shared trap-frame page + `TCB_SET_TRAP_FRAME` /
+    `TCB_SET_HANDLER` remains for syscall delegation servers (an OS-server
+    protocol layered on the same reply-capability machinery).
   - **Endpoint invocations (seL4 Endpoint_*).** Endpoint capabilities expose
     methods: `EP_M_NB_SEND` (10, `word, cap_slot?`) delivers only if a receiver
     is already waiting (returns 0) and never queues the sender (returns 1);
@@ -1095,8 +1098,8 @@ very first user process.
 ordered — `SYS_SET_PRIORITY`), virtual memory + address spaces (PCID-free; global
 pages for the kernel map), capability tables + derivation/revoke, synchronous
 endpoint IPC (+ fastpath, Call) with **badge delivery** (one endpoint serves many
-clients; `SYS_MSG_BADGE`), **fault delegation** to a supervisor
-(`SYS_SET_SUPERVISOR`/`SYS_FAULT_INFO`/`SYS_TASK_KILL`/`SYS_TASK_RESUME`/
+clients; `SYS_MSG_BADGE`), **fault delegation** to a fault endpoint
+(`TCB_SET_FAULT_ENDPOINT`/`SYS_FAULT_INFO`/`SYS_TASK_KILL`/`SYS_TASK_RESUME`/
 `SYS_MAP_INTO`), a **dynamic object table** (a heap vector that grows on demand —
 object count is bounded by memory, not a fixed table size), **bitmap notifications**
 + IRQ binding, per-CPU
@@ -1115,7 +1118,7 @@ rebuilt on mutation — the CNode-style fast path, not a linear slot scan), ✓ 
 endpoint demultiplexing, ✓ **notification bitmaps** (multi-source), ✓ **fault
 endpoints** (a ring-3 supervisor inspects/resumes/kills a faulted task), ✓
 **priorities**. A **userspace init** (`init_rs`) now reads a manifest, spawns
-services, grants them capabilities, and supervises them by fault delegation — the
+services, grants them capabilities, and supervises them through seL4 fault endpoints — the
 Genode/seL4 root-task structure. Additional aligned mechanisms: ✓ **one-shot
 reply capability** (`SYS_REPLY` — the server replies only through the
 kernel-installed binding, no endpoint argument, single-use: seL4's confused-deputy
