@@ -348,6 +348,44 @@ impl CapTable {
         (have & need.0) == need.0
     }
 
+    /// Find a run of `count` contiguous EMPTY slots, growing the overflow
+    /// region as needed. Used by batched Untyped_Retype: seL4 retypes into a
+    /// contiguous destination range, and callers rely on `first..first+count-1`
+    /// being the new caps (issue: when a slot inside the range was occupied by
+    /// an unrelated cap, per-object mint() silently skipped it and returned a
+    /// non-contiguous range).
+    pub fn find_contiguous(&mut self, count: usize) -> Option<usize> {
+        if count == 0 { return None; }
+        if self.base().is_null() { return None; }
+        let mut cap = self.capacity();
+        let mut first_pass = true;
+        let mut hint = self.next_free;
+        loop {
+            let mut run = 0usize;
+            let mut start = 0usize;
+            let mut i = hint;
+            while i < cap {
+                let empty = matches!(self.slot_ref(i).map(|c| c.kind), Some(ObjKind::Empty) | None);
+                if empty {
+                    if run == 0 { start = i; }
+                    run += 1;
+                    if run == count { return Some(start); }
+                } else {
+                    run = 0;
+                }
+                i += 1;
+            }
+            // Not enough room: grow overflow (one MAX_SLOTS block) and rescan
+            // from the beginning so a run straddling or below the old end is
+            // found too.
+            if !self.grow_ovf() { return None; }
+            cap = self.capacity();
+            hint = 0;
+            first_pass = false;
+            let _ = first_pass;
+        }
+    }
+
     /// Insert a freshly minted capability with no parent (rooted).
     pub fn mint(&mut self, kind: ObjKind, rights: Rights, badge: u64) -> Option<usize> {
         self.mint_full(kind, rights, badge, 0, 0)

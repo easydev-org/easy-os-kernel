@@ -1772,7 +1772,18 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 if end > len { return u64::MAX; }
             }
             use crate::cap::Rights;
-            let mut first = u64::MAX;
+            // seL4 Untyped_Retype installs the new caps into a CONTIGUOUS
+            // destination range. Reserve N contiguous free slots up front so an
+            // unrelated cap sitting inside the range cannot make us skip it
+            // (that returned a non-contiguous first..first+N-1 and broke callers
+            // that index first+k; issue seen on aarch64/riscv).
+            let reserved = if count > 1 {
+                match unsafe { sched::task_mut_ref(tid).caps.find_contiguous(count as usize) } {
+                    Some(s0) => Some(s0),
+                    None => return u64::MAX,
+                }
+            } else { None };
+            let mut first = reserved.map(|s0| s0 as u64).unwrap_or(u64::MAX);
             for k in 0..count {
                 let cur_off = match off.checked_add(stride.checked_mul(k).unwrap_or(u64::MAX)) {
                     Some(v) => v,
@@ -1806,12 +1817,35 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         // rights (including GRANT); callers weaken it with
                         // CAP_DERIVE / CAP_MUTATE as needed.
                         let r = Rights::ALL;
-                        match unsafe { sched::task_mut_ref(tid).caps.mint(kind, r, 0) } {
-                            Some(s) => { if first == u64::MAX { first = s as u64; } }
-                            None => return if first == u64::MAX { u64::MAX } else { first },
+                        if let Some(s0) = reserved {
+                            // Place into the reserved contiguous range.
+                            let ok = unsafe { sched::task_mut_ref(tid).caps.mint_at(s0 + k as usize, kind, r, 0, 0, 0) };
+                            if !ok {
+                                // Roll back the caps already placed in the range.
+                                for j in 0..k {
+                                    unsafe { sched::task_mut_ref(tid).caps.revoke_local(
+                                        sched::task_mut_ref(tid).caps.cap_id_of(s0 + j as usize)); }
+                                }
+                                return u64::MAX;
+                            }
+                            if first == u64::MAX { first = s0 as u64; }
+                        } else {
+                            match unsafe { sched::task_mut_ref(tid).caps.mint(kind, r, 0) } {
+                                Some(s) => { if first == u64::MAX { first = s as u64; } }
+                                None => return if first == u64::MAX { u64::MAX } else { first },
+                            }
                         }
                     }
-                    None => return if first == u64::MAX { u64::MAX } else { first },
+                    None => {
+                        if let Some(s0) = reserved {
+                            for j in 0..k {
+                                unsafe { sched::task_mut_ref(tid).caps.revoke_local(
+                                    sched::task_mut_ref(tid).caps.cap_id_of(s0 + j as usize)); }
+                            }
+                            return u64::MAX;
+                        }
+                        return if first == u64::MAX { u64::MAX } else { first };
+                    }
                 }
             }
             first

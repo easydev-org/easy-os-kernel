@@ -2473,6 +2473,31 @@ unsafe fn main() -> ! {
             for j in 0..k { if ids[j] == ids[k] { ok = false; } }
         }
         check(ok, "bretype_4frames_distinct_caps");
+        // Contiguity invariant: the batch must fill first..first+N-1 even when a
+        // slot in the middle of the allocator's scan range is already occupied by
+        // an unrelated cap (issue: per-object mint() skipped occupied slots and
+        // returned a non-contiguous range, breaking callers that index first+k).
+        {
+            let utc2 = invoke1(inv_root(UNTYPED_CREATE), 8);
+            check(utc2 != u64::MAX, "bretype_contig_untyped");
+            // Fill 4 slots with distinct untypes, then revoke the 2nd..4th so a
+            // hole opens at the middle with occupied slots right after it.
+            let t0 = invoke1(inv_root(UNTYPED_CREATE), 1);
+            let t1 = invoke1(inv_root(UNTYPED_CREATE), 1);
+            let t2 = invoke1(inv_root(UNTYPED_CREATE), 1);
+            let t3 = invoke1(inv_root(UNTYPED_CREATE), 1);
+            check(t0 != u64::MAX && t1 != u64::MAX && t2 != u64::MAX && t3 != u64::MAX, "bretype_contig_occupy");
+            // Free the middle slot (t1) while t2/t3 stay occupied right after it.
+            check(invoke0(inv(t1, CAP_REVOKE)) != u64::MAX, "bretype_contig_free_mid");
+            let cf = invoke4(inv(utc2, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 3);
+            check(cf != u64::MAX, "bretype_contig_first");
+            let mut cok = true;
+            for k in 0..3usize {
+                let kind = invoke1(inv(cf + k as u64, CAP_KIND), cf + k as u64);
+                if kind != 3 { cok = false; } // 3 = Frame
+            }
+            check(cok, "bretype_contig_slots_are_frames");
+        }
         // Every frame is usable: FRAME_MAP gives a distinct VA and is writable.
         let mut vas = [0u64; 4];
         let mut mapok = true;
