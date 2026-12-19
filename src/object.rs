@@ -1635,16 +1635,14 @@ pub fn vspace_map_range(vspace_id: u64, frames: &[u64], vaddr: u64, perms: u64) 
     if frames.is_empty() || frames.len() > 64 { return 0; }
     if vaddr & (FRAME_SIZE_SMALL - 1) != 0 { return 0; }
     if vaddr.checked_add((frames.len() as u64) * FRAME_SIZE_SMALL).is_none() { return 0; }
-    // Validate the whole batch up front (every frame must exist and be 4 KiB,
-    // and no target page may overlap a huge leaf of a different size).
-    for (i, &fid) in frames.iter().enumerate() {
+    // Validate the whole batch up front (every frame must exist and be 4 KiB).
+    for &fid in frames {
         match frame_info(fid) {
             Some(p) if p & (FRAME_SIZE_SMALL - 1) == 0 => {}
             _ => return 0,
         }
         if frame_size(fid) != FRAME_SIZE_SMALL { return 0; }
-        let va = vaddr + (i as u64) * FRAME_SIZE_SMALL;
-        if crate::arch::probe_mapped_size(root, va) > FRAME_SIZE_SMALL { return 0; }
+        if crate::arch::probe_mapped_size(root, vaddr) > FRAME_SIZE_SMALL { return 0; }
     }
     let mut any_replacing = false;
     let mut mapped = 0u64;
