@@ -426,21 +426,22 @@ fn syscall(f: &mut TrapFrame) {
 /// a kernel-mode one is a kernel bug -> diagnostic + halt.
 fn user_exception(f: &mut TrapFrame) {
     let v = f.vector;
-    serial::write_str("[mk]   user exception vector ");
-    serial::write_u32(v as u32);
-    serial::write_str(" rip=");
-    serial::write_hex(f.rip);
-    serial::write_str(" err=");
-    serial::write_hex(f.error);
-    serial::write_str("\n");
     if f.cs & 3 == 3 {
+        // User-mode exception: deliver it to the task's fault endpoint
+        // (kind 2 = user exception); the handler inspects the TCB registers.
         let w = trapwords(f);
         sched::delegate_fault_park(&w, 0, f.rip, f.error);
         if let Some(sw) = sched::delegated_frame(crate::sched::cur_tid()) {
             words_apply(f, &sw);
         }
     } else {
-        serial::write_str("[mk]   (kernel) -> halt\n");
+        serial::write_str("[mk]   user exception vector ");
+        serial::write_u32(v as u32);
+        serial::write_str(" rip=");
+        serial::write_hex(f.rip);
+        serial::write_str(" err=");
+        serial::write_hex(f.error);
+        serial::write_str(" (kernel) -> halt\n");
         halt();
     }
 }
@@ -450,20 +451,19 @@ fn page_fault(f: &mut TrapFrame) {
     let cr2: u64;
     unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nostack, preserves_flags)) };
     let from_user = f.cs & 3 == 3;
-    serial::write_str("[mk]   #PF addr=");
-    serial::write_hex(cr2);
     if from_user {
-        serial::write_str(" (user) -> delegate/kill task\n");
-        // A user fault is not a kernel bug: delegate to the task's supervisor if
-        // it has one (which may fix memory and resume), else kill only this task.
-        // A delegated task's trap frame is first written into its shared page so
-        // the handler sees the faulting context and can fix it (pager).
+        // A user fault is not a kernel bug: delegate it to the task's fault
+        // endpoint / supervisor (which may fix memory and resume), else kill
+        // only this task. This is the normal demand-paging path for a Linux
+        // server, so it must not log to the (slow) serial console.
         let w = trapwords(f);
         sched::delegate_fault_park(&w, cr2, f.rip, f.error);
         if let Some(sw) = sched::delegated_frame(crate::sched::cur_tid()) {
             words_apply(f, &sw);
         }
     } else {
+        serial::write_str("[mk]   #PF addr=");
+        serial::write_hex(cr2);
         serial::write_str(" (kernel) -> halt\n");
         halt();
     }
