@@ -1272,11 +1272,11 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_REGION_PHYS => {
             let slot = a0 as usize;
             match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
+                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::SharedRegion(id) => sched::region_phys(id).unwrap_or(u64::MAX),
                     _ => u64::MAX,
                 },
-                None => u64::MAX,
+                _ => u64::MAX,
             }
         }
         OP_REGION_FRAME => {
@@ -1285,26 +1285,26 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let slot = a0 as usize;
             let p = a1 as usize;
             match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
+                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::SharedRegion(id) => {
                         crate::object::region_frame(id, p).unwrap_or(u64::MAX)
                     }
                     _ => u64::MAX,
                 },
-                None => u64::MAX,
+                _ => u64::MAX,
             }
         }
         OP_REGION_PAGES => {
             // rdi = region cap slot -> number of 4 KiB pages in the region.
             let slot = a0 as usize;
             match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
+                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::SharedRegion(id) => {
                         crate::object::region_pages(id).unwrap_or(0) as u64
                     }
                     _ => u64::MAX,
                 },
-                None => u64::MAX,
+                _ => u64::MAX,
             }
         }
         OP_REPLY_RECV => {
@@ -1786,7 +1786,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // reply and consumes the Reply object (one-shot).
             let slot = a0 as usize;
             match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) if c.kind != crate::cap::ObjKind::Empty => match c.kind {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Reply(rid) => {
                         if sched::reply_via_obj(tid, rid, a1) { 0 } else { u64::MAX }
                     }
@@ -2152,11 +2152,13 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 _ => return u64::MAX,
             };
             let nid = match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
-                Some(c) => match c.kind {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE)
+                    || c.rights.contains(crate::cap::Rights::RECV)
+                    || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
                     crate::cap::ObjKind::Notification(x) => x,
                     _ => return u64::MAX,
                 },
-                None => return u64::MAX,
+                _ => return u64::MAX,
             };
             if !crate::object::bind_irq_via_handler(hid, nid) { return u64::MAX; }
             // x86: route the device GSI to vector 0x40+gsi through the IOAPIC.
@@ -2220,13 +2222,14 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 if sched::set_fault_endpoint(target, 0) { 0 } else { u64::MAX }
             } else {
                 match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
-                    Some(c) => match c.kind {
+                    Some(c) if c.rights.contains(crate::cap::Rights::SEND)
+                        || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
                         crate::cap::ObjKind::Endpoint(eid) => {
                             if sched::set_fault_endpoint(target, eid) { 0 } else { u64::MAX }
                         }
                         _ => u64::MAX,
                     },
-                    None => u64::MAX,
+                    _ => u64::MAX,
                 }
             }
         }
@@ -2236,13 +2239,14 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 if sched::set_timeout_endpoint(target, 0) { 0 } else { u64::MAX }
             } else {
                 match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
-                    Some(c) => match c.kind {
+                    Some(c) if c.rights.contains(crate::cap::Rights::SEND)
+                        || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
                         crate::cap::ObjKind::Endpoint(eid) => {
                             if sched::set_timeout_endpoint(target, eid) { 0 } else { u64::MAX }
                         }
                         _ => u64::MAX,
                     },
-                    None => u64::MAX,
+                    _ => u64::MAX,
                 }
             }
         }

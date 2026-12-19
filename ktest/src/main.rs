@@ -2255,6 +2255,14 @@ unsafe fn main() -> ! {
         // Timeout endpoint via cap.
         check(invoke1(inv(tcb3, TCB_CAP_TIMEOUT_EP), fep) == 0, "tcbcap_timeout_ep_set");
         check(invoke1(inv(tcb3, TCB_CAP_TIMEOUT_EP), u64::MAX) == 0, "tcbcap_timeout_ep_clear");
+        // Tcb-cap fault/timeout endpoint binding requires SEND (or GRANT) on
+        // the Endpoint cap: a RECV-only derived cap is refused.
+        {
+            let fep_ro = invoke1(inv(fep, CAP_DERIVE), R_RECV);
+            check(fep_ro != u64::MAX, "tcbcap_ep_rights_derive_recv");
+            check(invoke1(inv(tcb3, TCB_CAP_FAULT_EP), fep_ro) == u64::MAX, "tcbcap_fault_ep_no_send_refused");
+            check(invoke1(inv(tcb3, TCB_CAP_TIMEOUT_EP), fep_ro) == u64::MAX, "tcbcap_timeout_ep_no_send_refused");
+        }
         // Cap-authority getters (seL4 TCB_GetTLS/GetPriority/GetAffinity style).
         check(invoke0(inv(tcb3, TCB_CAP_GET_TLS)) == 0xfeed_face, "tcbget_tls");
         check(invoke0(inv(tcb3, TCB_CAP_GET_PRIORITY)) == 77, "tcbget_priority");
@@ -2703,6 +2711,14 @@ unsafe fn main() -> ! {
     check(invoke0(inv(rgn, REGION_PAGES)) == 4, "region_pages");
     check(invoke0(inv(rgn, REGION_PHYS)) != u64::MAX, "region_phys");
     check(invoke1(inv(rgn, REGION_FRAME), 0) != u64::MAX, "region_frame");
+    // REGION_PHYS / REGION_FRAME / REGION_PAGES require READ on the region cap.
+    {
+        let rgn_wo = invoke1(inv(rgn, CAP_DERIVE), R_WRITE);
+        check(rgn_wo != u64::MAX, "region_rights_derive_wo");
+        check(invoke0(inv(rgn_wo, REGION_PHYS)) == u64::MAX, "region_rights_phys_wo_refused");
+        check(invoke1(inv(rgn_wo, REGION_FRAME), 0) == u64::MAX, "region_rights_frame_wo_refused");
+        check(invoke0(inv(rgn_wo, REGION_PAGES)) == u64::MAX, "region_rights_pages_wo_refused");
+    }
     let rva = invoke0(inv(rgn, REGION_MAP));
     check(rva != u64::MAX && rva != 0, "region_map");
     *(rva as *mut u64) = 0x5566_7788_99aa_bbcc;
