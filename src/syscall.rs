@@ -178,6 +178,15 @@ pub const VSPACE_M_UNMAP_FRAME: u32 = 13; // (frame cap)
 /// 512 smaller mappings (4 KiB pages / 2 MiB blocks), preserving backing and
 /// permissions. No implicit splitting happens anywhere else (seL4-style).
 pub const VSPACE_M_SPLIT: u32 = 14;       // (va) -> 1 ok / 0 fail
+/// Batch map: a1 = user pointer to an array of u64 Frame cap slots (4 KiB
+/// frames), a2 = start VA, a3 = map rights, a4 = count (1..=64). Maps consecutive
+/// frames at va + i*4 KiB with ONE TLB generation bump (or one shootdown if a
+/// mapping is replaced). Returns number of pages mapped, or u64::MAX on bad args.
+pub const VSPACE_M_MAP_RANGE: u32 = 15;
+/// Batch unmap: a1 = start VA, a2 = count (1..=4096) of consecutive 4 KiB pages.
+/// Performs ONE synchronous TLB shootdown for the whole range; returns the count
+/// of pages unmapped.
+pub const VSPACE_M_UNMAP_RANGE: u32 = 16;
 pub const FRAME_M_MAP: u32 = 10;
 pub const FRAME_M_UNMAP: u32 = 11;
 pub const UNTYPED_M_RETYPE: u32 = 10;
@@ -387,6 +396,8 @@ pub const OP_IRQ_HANDLER_GET: u64 = 204;
 pub const OP_IRQ_BIND_NOTIF: u64 = 205;
 pub const OP_IRQ_UNBIND_NOTIF: u64 = 206;
 pub const OP_OBJ_STATS: u64 = 207;
+pub const OP_VSPACE_MAP_RANGE: u64 = 208;
+pub const OP_VSPACE_UNMAP_RANGE: u64 = 209;
 pub const OP_UNTYPED_REVOKE: u64 = 184;
 pub const OP_SC_ADD_REFILL: u64 = 185;
 pub const OP_TCB_SC_REMAINING: u64 = 186;
@@ -721,6 +732,8 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_PROTECT) => op(tid, OP_VSPACE_PROTECT, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP_FRAME) => op(tid, OP_VSPACE_UNMAP_FRAME, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_SPLIT) => op(tid, OP_VSPACE_SPLIT, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::VSpace(_), VSPACE_M_MAP_RANGE) => op(tid, OP_VSPACE_MAP_RANGE, slot as u64, a1, a2, a3, a4),
+        (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP_RANGE) => op(tid, OP_VSPACE_UNMAP_RANGE, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Frame(_), FRAME_M_MAP) => op(tid, OP_MAP_FRAME, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Frame(_), FRAME_M_UNMAP) => op(tid, OP_UNMAP_FRAME, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Untyped(_), UNTYPED_M_RETYPE) => op(tid, OP_UNTYPED_RETYPE, slot as u64, a1, a2, a3, a4),
@@ -2657,6 +2670,64 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 }
                 _ => 0,
             }
+        }
+        OP_VSPACE_MAP_RANGE => {
+            // a0 = VSpace cap slot (WRITE|READ), a1 = user ptr to u64 frame slots,
+            // a2 = start VA, a3 = rights, a4 = count (1..=64). All frames must be
+            // legitimate Frame caps covering the requested rights (seL4 Page_Map:
+            // no amplification). One TLB notification for the batch.
+            let vcap = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) };
+            if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
+                && c.rights.contains(crate::cap::Rights::READ)).unwrap_or(false) {
+                return u64::MAX;
+            }
+            let vid = match vcap.map(|c| c.kind) {
+                Some(crate::cap::ObjKind::VSpace(vid)) => vid,
+                _ => return u64::MAX,
+            };
+            let count = a4 as usize;
+            if count == 0 || count > 64 { return u64::MAX; }
+            let mut slots = [0u64; 64];
+            if !read_user_words(tid, a1, count, &mut slots) { return u64::MAX; }
+            let mut perms = a3;
+            if perms == 0 {
+                perms = crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER;
+            }
+            perms |= crate::arch::map::USER;
+            let mut frames = [0u64; 64];
+            for i in 0..count {
+                let c = match unsafe { sched::task_mut_ref(tid).caps.get(slots[i] as usize) } {
+                    Some(c) => c,
+                    None => return u64::MAX,
+                };
+                let fid = match c.kind {
+                    crate::cap::ObjKind::Frame(fid) => fid,
+                    _ => return u64::MAX,
+                };
+                if (perms & crate::arch::map::READ) != 0 && !c.rights.contains(crate::cap::Rights::READ) {
+                    return u64::MAX;
+                }
+                if (perms & crate::arch::map::WRITE) != 0 && !c.rights.contains(crate::cap::Rights::WRITE) {
+                    return u64::MAX;
+                }
+                frames[i] = fid;
+            }
+            let n = crate::object::vspace_map_range(vid, &frames[..count], a2, perms);
+            if n == count as u64 { n } else { u64::MAX }
+        }
+        OP_VSPACE_UNMAP_RANGE => {
+            // a0 = VSpace cap slot (WRITE|READ), a1 = start VA, a2 = count of
+            // consecutive 4 KiB pages. One synchronous shootdown for the range.
+            let vcap = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) };
+            if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
+                && c.rights.contains(crate::cap::Rights::READ)).unwrap_or(false) {
+                return u64::MAX;
+            }
+            let vid = match vcap.map(|c| c.kind) {
+                Some(crate::cap::ObjKind::VSpace(vid)) => vid,
+                _ => return u64::MAX,
+            };
+            crate::object::vspace_unmap_range(vid, a1, a2)
         }
         OP_VSPACE_UNMAP_FRAME => {
             // a0 = VSpace cap slot, a1 = Frame cap slot -> unmap every mapping of
