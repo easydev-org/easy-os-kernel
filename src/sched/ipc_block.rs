@@ -959,6 +959,21 @@ pub fn wait(tid: usize) -> i64 {
         let t = task_mut(me);
         t.blk_kind = BLK_WAIT;
         t.state = ST_BLOCKED;
+        // Close the cross-core check-then-sleep window: the child may have
+        // exited on another core in the gap between the state check above and
+        // setting BLK_WAIT here. In that case the exiting core saw the parent
+        // as RUNNABLE and did not wake it; re-check now and unblock immediately.
+        let st2 = task(tid).state;
+        if st2 == ST_DEAD || st2 == ST_UNUSED || crate::sched::has_exit_record(me, tid) {
+            let code = match crate::sched::take_exit(me, tid) {
+                Some(c) => c,
+                None => task(tid).exit_code,
+            };
+            let t = task_mut(me);
+            t.blk_kind = 0;
+            t.state = ST_RUNNABLE;
+            return code;
+        }
     }
     schedule();
     task(me).result as i64
