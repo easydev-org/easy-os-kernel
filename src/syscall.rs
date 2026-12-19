@@ -622,7 +622,9 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             OBJ_M_CREATE => op(tid, OP_OBJ_CREATE, a1, a2, a3, 0, 0),
             OBJ_M_DESTROY => op(tid, OP_OBJ_DESTROY, a1, 0, 0, 0, 0),
             OBJ_M_MSG_BADGE => op(tid, OP_MSG_BADGE, 0, 0, 0, 0, 0),
-            OBJ_M_MSR => op(tid, OP_MSR, a1, a2, 0, 0, 0),
+            // Forward both argument words: a1 = selector (0 read / 1 write),
+            // a2 = MSR (or packed msr|value<<32 for write), a3 = value (writes).
+            OBJ_M_MSR => op(tid, OP_MSR, a1, a2, a3, 0, 0),
             OBJ_M_STATS => op(tid, OP_OBJ_STATS, a1, 0, 0, 0, 0),
             UNTYPED_M_CREATE => op(tid, OP_UNTYPED_CREATE, a1, 0, 0, 0, 0),
             VCPU_M_CREATE => op(tid, OP_VCPU_CREATE, 0, 0, 0, 0, 0),
@@ -2912,11 +2914,42 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             }
         }
         OP_MSR => {
-            // Generic host MSR read/write mechanism (ring-0 privilege). rdi=1 => write
-            // (rsi=msr, rdx=value); rdi=0 => read (rsi=msr) -> value.
+            // Host MSR mechanism. rdi=0 => read (rsi=msr); rdi=1 => write (rsi=msr,
+            // rdx=value).
+            //
+            // Reads go through vmm::msr_read, which only services an allowlist of
+            // architectural MSRs (others read as 0), so a read cannot #GP the host.
+            //
+            // Writes are a ring-0 privilege: an arbitrary wrmsr (LSTAR/EFER/
+            // APIC_BASE/...) would let any task hijack the kernel or wedge a CPU.
+            // The only legitimate writer is a ring-3 VMM emulating guest MSR
+            // writes (the syscall/segment-base MSRs of a Vcpu it owns), so a write
+            // requires:
+            //   (1) the caller holds a WRITE capability to a Vcpu object, and
+            //   (2) the MSR is in the guest-emulation allowlist (STAR/LSTAR/CSTAR/
+            //       FMASK and FS_BASE/GS_BASE/KERNEL_GS_BASE).
             let msr = a1 as u32;
+            // Write value: explicit third argument (a2) when supplied, else the
+            // packed msr|value<<32 form used by easyrt msr_write.
+            let val = if a2 != 0 { a2 } else { a1 >> 32 };
             if a0 == 1 {
-                crate::vmm::msr_write(msr, a2);
+                let allowed = matches!(msr,
+                    0xc0000081..=0xc0000084 | 0xc0000100..=0xc0000103);
+                let has_vcpu = {
+                    let caps = &unsafe { sched::task_mut_ref(tid) }.caps;
+                    let cap = caps.capacity();
+                    let mut found = false;
+                    for slot in 0..cap {
+                        if let Some(c) = caps.get(slot) {
+                            if c.rights.contains(crate::cap::Rights::WRITE) {
+                                if let crate::cap::ObjKind::Vcpu(_) = c.kind { found = true; break; }
+                            }
+                        }
+                    }
+                    found
+                };
+                if !allowed || !has_vcpu { return u64::MAX; }
+                crate::vmm::msr_write(msr, val);
                 0
             } else {
                 crate::vmm::msr_read(msr)

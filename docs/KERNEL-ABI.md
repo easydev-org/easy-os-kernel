@@ -495,6 +495,15 @@ its previous contents.
     `MSR_PASSTHRU`/`SETESI`/`SETGPR`/`SETMSRSHADOW` and READ for `VMREAD`/
     `EXITINFO`/`CAPMSR`/`GETGPR`. A READ-only derived capability can observe but
     not mutate.
+  - **Host MSR writes require a Vcpu capability (`OBJ_M_MSR`).** `OBJ_M_MSR`
+    read (selector 0) services only an allowlist of architectural MSRs (others
+    read as 0, so a read cannot #GP the host). Write (selector 1) is a ring-0
+    privilege restricted to a ring-3 VMM emulating guest MSR writes: it requires
+    a WRITE capability to a Vcpu object and the MSR must be in the
+    guest-emulation allowlist (STAR/LSTAR/CSTAR/FMASK, FS_BASE/GS_BASE/
+    KERNEL_GS_BASE); any other write (e.g. IA32_EFER) is refused with
+    `u64::MAX` because an arbitrary `wrmsr` could hijack the kernel or wedge a
+    CPU.
   - **Debug API: kernel resource statistics (`OBJ_M_STATS`, root method 44).**
     Read-only accounting for ring-3 monitors/soak tests: selector 0 = PMM free
     frames, 1 = PMM total frames, 2 = live objects, 3 = object table capacity,

@@ -3245,6 +3245,28 @@ unsafe fn main() -> ! {
     {
         let tsc = invoke2(inv_root(OBJ_MSR), 0, 0x10);
         check(tsc != 0 && tsc != u64::MAX, "msr_read_tsc");
+        // Host MSR writes are a ring-0 privilege: they require a WRITE Vcpu
+        // capability and are restricted to the guest-emulation allowlist
+        // (syscall/segment-base MSRs). A task without a Vcpu cap cannot write any
+        // MSR, and a Vcpu owner cannot write an arbitrary host MSR (e.g. EFER).
+        check(invoke3(inv_root(OBJ_MSR), 1, 0xc0000082, 0xffff_8000_0000_0000) == u64::MAX,
+              "msr_write_no_vcpu_refused");
+        if invoke0(inv_root(VCPU_CREATE)) != u64::MAX {
+            let vc_m = invoke0(inv_root(VCPU_CREATE));
+            if vc_m != u64::MAX {
+                // Non-allowlisted host MSR (IA32_EFER 0xc0000080) refused even
+                // with a Vcpu capability.
+                check(invoke3(inv_root(OBJ_MSR), 1, 0xc0000080, 0) == u64::MAX,
+                      "msr_write_host_msr_refused");
+                // Allowlisted LSTAR write with a Vcpu cap succeeds (read back).
+                check(invoke3(inv_root(OBJ_MSR), 1, 0xc0000082, 0xffff_8000_1234_0000) == 0,
+                      "msr_write_vcpu_allowlisted_ok");
+                check(invoke2(inv_root(OBJ_MSR), 0, 0xc0000082) == 0xffff_8000_1234_0000,
+                      "msr_write_readback");
+                let id = invoke0(inv(vc_m, CAP_OBJID));
+                if id != u64::MAX { let _ = invoke1(inv_root(OBJ_DESTROY), id); }
+            }
+        }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
