@@ -1850,7 +1850,9 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::Frame(fid) => {
-                        sched::map_frame_into(tid, fid).unwrap_or(u64::MAX)
+                        // seL4 Page_Map: mapping rights bounded by the Frame cap
+                        // rights (a read-only Frame cap maps read-only).
+                        sched::map_frame_into_rights(tid, fid, c.rights).unwrap_or(u64::MAX)
                     }
                     _ => u64::MAX,
                 },

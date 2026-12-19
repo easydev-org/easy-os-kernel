@@ -487,7 +487,9 @@ its previous contents.
   - **Mapping rights bounded by the Frame cap (seL4 Page_Map).** `VSPACE_MAP`
     refuses a requested `READ`/`WRITE` permission that the Frame capability
     itself does not hold (a read-only Frame cap cannot be mapped writable), and
-    likewise write-only cannot be mapped readable.
+    likewise write-only cannot be mapped readable. `FRAME_MAP` (the convenience
+    map into the caller's own VSpace) likewise bounds the PTE permissions by the
+    Frame cap rights instead of always mapping read/write.
   - **O(1) object/cap slot allocation (issue #25).** The object table keeps a
     `LIVE_OBJS` counter (growth check without scanning all entries) and a free
     slot hint; `CapTable::mint_full` scans from `next_free` (moved back on every

@@ -1643,6 +1643,14 @@ pub fn map_shared_into(tid: usize, id: u64) -> Option<u64> {
 /// Map a Frame object (a 4 KiB page carved from untyped) into `tid` at a
 /// deterministic VA; returns the VA. Writable + user.
 pub fn map_frame_into(tid: usize, id: u64) -> Option<u64> {
+    map_frame_into_rights(tid, id, Rights(Rights::READ.0 | Rights::WRITE.0))
+}
+
+/// Map a Frame into the caller's VSpace with permissions bounded by the Frame
+/// cap's own rights (seL4 Page_Map): READ only when the cap has READ, WRITE
+/// only when the cap has WRITE. Previously FRAME_MAP always mapped writable,
+/// amplifying a read-only Frame cap into a writable mapping.
+pub fn map_frame_into_rights(tid: usize, id: u64, rights: Rights) -> Option<u64> {
     let phys = crate::object::frame_info(id)?;
     let size = crate::object::frame_size(id);
     let cr3 = task(tid).cr3;
@@ -1682,7 +1690,11 @@ pub fn map_frame_into(tid: usize, id: u64) -> Option<u64> {
     let va = chosen?;
     // A Frame mapped into a task via FRAME_MAP is a live mapping too: count it so
     // destroying the Frame cap defers the physical free until FRAME_UNMAP.
-    if crate::object::vspace_map_frame_into_root(cr3, id, va, size) {
+    let mut perms = 0u64;
+    if rights.contains(Rights::READ) { perms |= crate::arch::map::READ; }
+    if rights.contains(Rights::WRITE) { perms |= crate::arch::map::WRITE; }
+    if perms == 0 { return None; }
+    if crate::object::vspace_map_frame_into_root_rights(cr3, id, va, size, perms) {
         Some(va)
     } else {
         None

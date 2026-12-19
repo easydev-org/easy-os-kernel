@@ -1591,8 +1591,16 @@ pub fn vspace_map(vspace_id: u64, frame_id: u64, vaddr: u64) -> bool {
 /// Map a Frame object (any size) into a raw VSpace root at `vaddr` with RW+USER
 /// and bump its mapping refcount. Used by FRAME_MAP (caller's own space).
 pub fn vspace_map_frame_into_root(root: u64, frame_id: u64, vaddr: u64, size: u64) -> bool {
+    vspace_map_frame_into_root_rights(root, frame_id, vaddr, size,
+        crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER)
+}
+
+/// Like vspace_map_frame_into_root but with explicit mapping permissions
+/// (FRAME_MAP must not amplify the Frame cap's rights: a read-only Frame cap
+/// maps read-only, not writable).
+pub fn vspace_map_frame_into_root_rights(root: u64, frame_id: u64, vaddr: u64, size: u64, perms: u64) -> bool {
     let phys = match frame_info(frame_id) { Some(p) => p, None => return false };
-    let perms = crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER;
+    let perms = perms | crate::arch::map::USER;
     // Refuse cross-size overlap (no implicit split), and never overwrite a
     // mapping of a DIFFERENT frame: FRAME_MAP requires a free or same-frame VA
     // (map_frame_into picks one). Silently replacing another frame's PTE would

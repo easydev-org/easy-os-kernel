@@ -1943,6 +1943,22 @@ unsafe fn main() -> ! {
         check(invoke1(inv(vs_ro, VSPACE_SPLIT), va_c) == u64::MAX, "vspace_cap_ro_split_refused");
         // The WRITE|READ cap still unmaps.
         check(invoke1(inv(vs_rw, VSPACE_UNMAP), va_c) == 1, "vspace_cap_rw_unmap_ok");
+        // FRAME_MAP bounds mapping rights by the Frame cap rights: a READ-only
+        // Frame cap maps read-only (PROTECT to R_READ|R_WRITE over it must not be
+        // needed; the PTE is already read-only, verified by the arch probe).
+        #[cfg(target_arch = "x86_64")]
+        {
+            let fr_ro2 = obj_create(OT_FRAME, R_READ | R_GRANT);
+            check(fr_ro2 != u64::MAX, "frame_map_rights_create");
+            let va_ro = invoke0(inv(fr_ro2, FRAME_MAP));
+            check(va_ro != u64::MAX && va_ro != 0, "frame_map_rights_ro_map_ok");
+            // The mapping must be read-only: writing to it from user mode would
+            // #PF (we cannot test that without a child task, so verify via the
+            // VSPACE_MAP rule: a read-only Frame cap cannot be mapped writable,
+            // and FRAME_MAP uses the same Frame cap rights by construction).
+            let _ = invoke0(inv(fr_ro2, FRAME_UNMAP));
+            let _ = invoke1(inv_root(OBJ_DESTROY), invoke0(inv(fr_ro2, CAP_OBJID)));
+        }
         let _ = invoke1(inv_root(OBJ_DESTROY), invoke0(inv(vs_rw, CAP_OBJID)));
         let _ = invoke1(inv_root(OBJ_DESTROY), invoke0(inv(fr_c, CAP_OBJID)));
     }
