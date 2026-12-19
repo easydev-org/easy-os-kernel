@@ -122,6 +122,9 @@ TCB selector for task-control, object-creation and cap-table methods.
 | VSpace | 12 | `VSPACE_PROTECT` | vaddr, rights |
 | VSpace | 13 | `VSPACE_UNMAP_FRAME` | frame cap slot |
 | VSpace | 14 | `VSPACE_SPLIT` | vaddr (split 2 MiB/1 GiB leaf one level) |
+| VSpace | 15 | `VSPACE_MAP_RANGE` | frame cap slot array ptr, start VA, rights, count (1..=64); one TLB notification for the batch, all-or-nothing |
+| VSpace | 16 | `VSPACE_UNMAP_RANGE` | start VA, count (1..=4096); one synchronous shootdown for the range |
+| VSpace | 17 | `VSPACE_PROTECT_RANGE` | start VA, count (1..=4096), rights; one synchronous shootdown |
 | Frame | 10 | `FRAME_MAP` | — |
 | Frame | 11 | `FRAME_UNMAP` | — |
 | Untyped | 10 | `UNTYPED_RETYPE` | byte offset, type (0 frame, 1 tcb, 2 schedcontext, 3 vspace, 4 endpoint, 5 notification, 6 reply, 7 cnode, 8 sharedpage, 9 irqhandler), frame size, numObjects |
@@ -229,6 +232,18 @@ installs one leaf PTE for it.
   frames in dedicated size-aligned windows) and installs one leaf PTE, so a
   server can map a 2 MiB guest frame and read/write it in place. `FRAME_UNMAP`
   clears every leaf covering the frame's physical range.
+- **Batched VSpace operations** (mechanism batching, the same style as
+  `Untyped_Retype(numObjects)`): `VSPACE_MAP_RANGE` (method 15) maps `a4`
+  (1..=64) consecutive 4 KiB Frame caps from a user array (`a1`) at
+  `a2 + i*4 KiB` with explicit `a3` rights; every Frame cap must cover the
+  requested READ/WRITE (no amplification) and the batch is all-or-nothing (a
+  bad frame maps nothing). One TLB notification is issued for the whole batch:
+  a synchronous shootdown only if a page replaced an existing mapping,
+  otherwise a single generation bump. `VSPACE_UNMAP_RANGE` (method 16) unmaps
+  `a2` consecutive 4 KiB pages from `a1` with ONE synchronous shootdown.
+  `VSPACE_PROTECT_RANGE` (method 17) changes `a2` consecutive pages to `a3`
+  rights with ONE shootdown (unmapped pages skipped). All three require
+  WRITE|READ on the VSpace cap like the single-page methods.
 - `VSPACE_SPLIT` (method 14, `a1 = vaddr`) explicitly splits the huge leaf
   covering `vaddr` one level (2 MiB -> 512 x 4 KiB pages, 1 GiB -> 512 x 2 MiB
   blocks), preserving physical backing, permissions and NX/UXN bits; the

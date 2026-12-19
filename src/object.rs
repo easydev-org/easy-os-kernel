@@ -1576,9 +1576,22 @@ pub fn vspace_root(id: u64) -> Option<u64> {
 /// arch-neutral permissions (map::READ|WRITE|USER). Returns true on success.
 pub fn vspace_map_rights(vspace_id: u64, frame_id: u64, vaddr: u64, perms: u64) -> bool {
     let root = match vspace_root(vspace_id) { Some(r) => r, None => return false };
-    let phys = match frame_info(frame_id) { Some(p) => p, None => return false };
+    let replacing = match vspace_map_one(root, frame_id, vaddr, perms) {
+        Some(r) => r,
+        None => return false,
+    };
+    if replacing { note_vspace_mutation(root); } else { note_vspace_fresh_map(root); }
+    true
+}
+
+/// Map one Frame into raw VSpace root `root` without a TLB notification.
+/// Returns Some(true) when an existing mapping of the same size was replaced
+/// (caller must perform a synchronous shootdown), Some(false) for a fresh map
+/// (generation bump only), or None on failure.
+fn vspace_map_one(root: u64, frame_id: u64, vaddr: u64, perms: u64) -> Option<bool> {
+    let phys = frame_info(frame_id)?;
     let size = frame_size(frame_id);
-    if vaddr & (size - 1) != 0 { return false; }
+    if vaddr & (size - 1) != 0 { return None; }
     // Overwriting an existing mapping is allowed only when the existing leaf has
     // the SAME size (replaces the old mapping, e.g. COW break map-over-VA for
     // 4 KiB pages). A mapping that would overlap a huge leaf of a different size
@@ -1586,16 +1599,53 @@ pub fn vspace_map_rights(vspace_id: u64, frame_id: u64, vaddr: u64, perms: u64) 
     let existing = crate::arch::probe_mapped_size(root, vaddr);
     let replacing = existing != 0;
     if replacing {
-        if existing != size { return false; }
+        if existing != size { return None; }
         if let Some(old) = crate::arch::probe_paddr(root, vaddr) {
             if let Some(old_id) = frame_id_by_phys(old) { bump_frame_refs(old_id, -1); }
         }
-        if !crate::arch::unmap_va(root, vaddr) { return false; }
+        if !crate::arch::unmap_va(root, vaddr) { return None; }
     }
-    if !crate::arch::map_page_size(root, vaddr, phys, perms, size) { return false; }
+    if !crate::arch::map_page_size(root, vaddr, phys, perms, size) { return None; }
     bump_frame_refs(frame_id, 1);
-    if replacing { note_vspace_mutation(root); } else { note_vspace_fresh_map(root); }
-    true
+    Some(replacing)
+}
+
+/// Batch map (seL4 mechanism batching, like batched Untyped_Retype): map
+/// `frames` as consecutive 4 KiB pages starting at `vaddr`. The caller has
+/// already validated each Frame cap's rights against `perms` (no amplification).
+/// All-or-nothing: every frame is validated before anything is mapped. One TLB
+/// notification is issued for the whole batch: a synchronous shootdown only if
+/// a page replaced an existing mapping, otherwise a single generation bump
+/// (fresh mappings cannot be cached in any TLB). Returns the number of pages
+/// mapped, or 0 on validation failure (nothing mapped).
+pub fn vspace_map_range(vspace_id: u64, frames: &[u64], vaddr: u64, perms: u64) -> u64 {
+    let root = match vspace_root(vspace_id) { Some(r) => r, None => return 0 };
+    if frames.is_empty() || frames.len() > 64 { return 0; }
+    if vaddr & (FRAME_SIZE_SMALL - 1) != 0 { return 0; }
+    if vaddr.checked_add((frames.len() as u64) * FRAME_SIZE_SMALL).is_none() { return 0; }
+    for (i, &fid) in frames.iter().enumerate() {
+        match frame_info(fid) {
+            Some(p) if p & (FRAME_SIZE_SMALL - 1) == 0 => {}
+            _ => return 0,
+        }
+        if frame_size(fid) != FRAME_SIZE_SMALL { return 0; }
+        let va = vaddr + (i as u64) * FRAME_SIZE_SMALL;
+        // No implicit split: refuse a target that overlaps a huge leaf.
+        if crate::arch::probe_mapped_size(root, va) > FRAME_SIZE_SMALL { return 0; }
+    }
+    let mut any_replacing = false;
+    let mut mapped = 0u64;
+    for (i, &fid) in frames.iter().enumerate() {
+        let va = vaddr + (i as u64) * FRAME_SIZE_SMALL;
+        match vspace_map_one(root, fid, va, perms) {
+            Some(replacing) => { if replacing { any_replacing = true; } mapped += 1; }
+            None => break,
+        }
+    }
+    if mapped > 0 {
+        if any_replacing { note_vspace_mutation(root); } else { note_vspace_fresh_map(root); }
+    }
+    mapped
 }
 
 /// Map a Frame object's physical page into a VSpace at `vaddr` (read/write/user).
@@ -1663,21 +1713,46 @@ pub fn vspace_unmap_in_root(root: u64, frame_id: u64) -> u64 {
 /// page was backed by a Frame object, drop its mapping refcount.
 pub fn vspace_unmap_va(vspace_id: u64, vaddr: u64) -> bool {
     let root = match vspace_root(vspace_id) { Some(r) => r, None => return false };
+    if vspace_unmap_one(root, vaddr) {
+        note_vspace_mutation(root);
+        true
+    } else {
+        false
+    }
+}
+
+/// Unmap one leaf at `vaddr` without a TLB notification; drops its Frame ref.
+fn vspace_unmap_one(root: u64, vaddr: u64) -> bool {
     let size = crate::arch::probe_mapped_size(root, vaddr);
     let phys = crate::arch::probe_paddr(root, vaddr);
-    let ok = crate::arch::unmap_va(root, vaddr);
-    if ok {
-        note_vspace_mutation(root);
-        if let Some(p) = phys {
-            if let Some(fid) = frame_id_by_phys(p) {
-                // Unmapping a huge leaf drops that one leaf mapping; a 4 KiB leaf
-                // inside a split huge Frame drops one of its 512 page refs.
-                let _ = size;
-                bump_frame_refs(fid, -1);
-            }
+    if !crate::arch::unmap_va(root, vaddr) { return false; }
+    if let Some(p) = phys {
+        if let Some(fid) = frame_id_by_phys(p) {
+            // Unmapping a huge leaf drops that one leaf mapping; a 4 KiB leaf
+            // inside a split huge Frame drops one of its 512 page refs.
+            let _ = size;
+            bump_frame_refs(fid, -1);
         }
     }
-    ok
+    true
+}
+
+/// Batch unmap (seL4 mechanism batching): unmap `count` consecutive 4 KiB pages
+/// starting at `vaddr`, drop their Frame references, and perform ONE
+/// synchronous TLB shootdown for the whole range. Returns the number of pages
+/// unmapped.
+pub fn vspace_unmap_range(vspace_id: u64, vaddr: u64, count: u64) -> u64 {
+    let root = match vspace_root(vspace_id) { Some(r) => r, None => return 0 };
+    if count == 0 || count > 4096 { return 0; }
+    if vaddr & (FRAME_SIZE_SMALL - 1) != 0 { return 0; }
+    if vaddr.checked_add(count * FRAME_SIZE_SMALL).is_none() { return 0; }
+    let mut n = 0u64;
+    for i in 0..count {
+        let va = vaddr + i * FRAME_SIZE_SMALL;
+        if vspace_unmap_one(root, va) { n += 1; }
+    }
+    if n > 0 { note_vspace_mutation(root); }
+    n
 }
 
 /// Find the Frame object id backed by physical page `phys` (if any).
@@ -1703,6 +1778,25 @@ pub fn vspace_protect(vspace_id: u64, vaddr: u64, perms: u64) -> bool {
     let ok = crate::arch::protect_va(root, vaddr, perms);
     if ok { note_vspace_mutation(root); }
     ok
+}
+
+/// Batch protect (seL4 mechanism batching): change the permissions of `count`
+/// consecutive 4 KiB pages starting at `vaddr`, with ONE synchronous TLB
+/// shootdown for the whole range. Pages that are not mapped are skipped.
+/// Returns the number of pages whose permissions were changed.
+pub fn vspace_protect_range(vspace_id: u64, vaddr: u64, count: u64, perms: u64) -> u64 {
+    let root = match vspace_root(vspace_id) { Some(r) => r, None => return 0 };
+    if count == 0 || count > 4096 { return 0; }
+    if vaddr & (FRAME_SIZE_SMALL - 1) != 0 { return 0; }
+    if vaddr.checked_add(count * FRAME_SIZE_SMALL).is_none() { return 0; }
+    let mut n = 0u64;
+    for i in 0..count {
+        let va = vaddr + i * FRAME_SIZE_SMALL;
+        if crate::arch::probe_mapped_size(root, va) > FRAME_SIZE_SMALL { continue; }
+        if crate::arch::protect_va(root, va, perms) { n += 1; }
+    }
+    if n > 0 { note_vspace_mutation(root); }
+    n
 }
 
 /// Explicitly split the huge leaf covering `vaddr` one level (2 MiB -> 512 x
