@@ -675,6 +675,28 @@ pub fn unbind_notification_irq(notif_id: u64) -> bool {
     }
 }
 
+/// Atomically either consume pending bits (return Some(bits)) or register `tid`
+/// as the waiter (-1 on no pending). Both happen under NOTIFY_LOCK, closing the
+/// lost-wakeup race where a signal arriving between `try_consume_nonzero` and
+/// `set_waiter` set pending without a waiter (the waiter then blocked forever
+/// until another signal arrived). Returns None if the object is not a live
+/// Notification.
+pub fn wait_or_consume(id: u64, tid: i16) -> Option<u64> {
+    let _l = NOTIFY_LOCK.lock();
+    let e = entry(id)?;
+    if e.ty != ObjType::Notification { return None; }
+    if e.pending != 0 {
+        let p = e.pending;
+        e.pending = 0;
+        // We consumed bits, so we will not block; make sure no stale waiter is
+        // left behind for this task.
+        if e.waiter == tid { e.waiter = -1; }
+        return Some(p);
+    }
+    e.waiter = tid;
+    Some(0)
+}
+
 /// Register `tid` as the waiter (-1 to clear). Used when blocking on notify.
 pub fn set_waiter(id: u64, tid: i16) {
     let _l = NOTIFY_LOCK.lock();

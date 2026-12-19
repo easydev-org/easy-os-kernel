@@ -817,11 +817,14 @@ pub fn abort_notification_waiter(tid: usize) {
 pub fn wait_notification(id: u64) -> u64 {
     {
         let _l = crate::sync::SCHED.lock();
-        if let Some(bits) = crate::object::try_consume_nonzero(id) {
-            return bits;
-        }
         let me = cur();
-        crate::object::set_waiter(id, me as i16);
+        match crate::object::wait_or_consume(id, me as i16) {
+            Some(bits) if bits != 0 => return bits,
+            // Not a live Notification: behave as abort (u64::MAX).
+            None => return u64::MAX,
+            // Registered as the waiter atomically with the pending check.
+            Some(_) => {}
+        }
         let t = task_mut(me);
         t.blk_kind = BLK_NOTIFY;
         t.state = ST_BLOCKED;

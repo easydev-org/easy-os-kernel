@@ -480,6 +480,12 @@ its previous contents.
     MSR-bitmap / host-stack frames back to the PMM and release the vmm
     side-table slot so a later `VCPU_CREATE` reuses it (previously the slot and
     frames leaked on every create/destroy cycle).
+  - **Atomic notification wait (no lost wakeup).** `wait_notification` checks
+    for pending bits and registers the waiter in one `NOTIFY_LOCK` critical
+    section (`object::wait_or_consume`); previously `try_consume_nonzero` and
+    `set_waiter` took the leaf lock separately, so a signal arriving between
+    them set pending without a waiter and the waiter blocked until another
+    signal arrived.
   - **Notification/Endpoint method rights (seL4).** `SYS_NOTIFY` requires the
     Notification cap to carry WRITE or SEND; `SYS_WAIT_NOTIFY` requires READ or
     RECV; `NOTIF_M_BIND_IRQ` requires WRITE or RECV; `NOTIF_M_BIND_TCB`
