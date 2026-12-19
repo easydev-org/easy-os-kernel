@@ -102,8 +102,6 @@ const TCB_FAULT_INFO: u32 = 27;
 const TCB_MAP_INTO: u32 = 34;
 const TCB_SPAWN: u32 = 35;
 const TCB_CREATE: u32 = 50;
-const TCB_SET_TRAP_FRAME: u32 = 51;
-const TCB_SET_HANDLER: u32 = 52;
 const TCB_SET_TLS: u32 = 53;
 const TCB_RESUME: u32 = 54;
 const TCB_SET_SPACE: u32 = 55;
@@ -111,7 +109,7 @@ const TCB_READ_REGS: u32 = 56;
 const TCB_WRITE_REGS: u32 = 57;
 const TCB_GET_TLS: u32 = 58;
 const TCB_TASK_EXIT_CODE: u32 = 59;
-const TCB_RESUME_WAIT: u32 = 60;
+const TCB_SET_DELEGATE: u32 = 75;
 const UNTYPED_CREATE: u32 = 12;
 const REGION_CREATE: u32 = 14;
 const DEVICE_PLATFORM: u32 = 11;
@@ -208,12 +206,9 @@ const FRAME_SIZE_4K: u64 = 4096;
 const FRAME_SIZE_2M: u64 = 0x20_0000;
 
 // Trap-frame page layout (mirrors kernel src/sched.rs TF_*)
-const TF_EVENT: usize = 48;
-const TF_FAULT_ADDR: usize = 49;
-const TF_FAULT_ERR: usize = 50;
-const TF_FAULT_PC: usize = 51;
-const TF_EVENT_SYSCALL: u64 = 1;
-const TF_EVENT_FAULT: u64 = 2;
+// seL4 fault-endpoint message kinds (word 0 of the fault Call message).
+const TF_EVENT_FAULT: u64 = 1;   // VM fault / user exception
+const TF_EVENT_SYSCALL: u64 = 3; // delegated syscall
 
 const TASK_UNUSED: u64 = 0;
 const TASK_RUNNABLE: u64 = 1;
@@ -2621,28 +2616,20 @@ unsafe fn main() -> ! {
         check(vs4 != u64::MAX, "tcbcapspace_vspace");
         let t4 = invoke2(inv(tcb4, TCB_CREATE_THREAD), vs4, 0);
         check(t4 != u64::MAX && t4 != 0, "tcbcapspace_create");
-        // Tcb-cap authorized delegation: bind a trap-frame + handler through the
-        // cap (target = bound task), read/write its shared frame via the cap,
-        // and resume it (no may_control on parentage involved).
-        let tf_cap = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-        let tf_cap_va = invoke0(inv(tf_cap, FRAME_MAP));
-        let nh_cap = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
-        check(tf_cap != u64::MAX && tf_cap_va != u64::MAX && nh_cap != u64::MAX, "tcbcap2_tf_notif");
-        check(invoke1(inv(tcb4, TCB_CAP_SET_TRAP_FRAME), tf_cap) == 0, "tcbcap2_set_tf");
-        check(invoke1(inv(tcb4, TCB_CAP_SET_HANDLER), nh_cap) == 0, "tcbcap2_set_handler");
-        // Clear + rebind also works via the cap.
-        check(invoke1(inv(tcb4, TCB_CAP_SET_TRAP_FRAME), u64::MAX) == 0, "tcbcap2_clear_tf");
-        check(invoke1(inv(tcb4, TCB_CAP_SET_TRAP_FRAME), tf_cap) == 0, "tcbcap2_rebind_tf");
-        // READ/WRITE_REGS through the cap: the page is bound, so both work.
+        // Tcb-cap authorized register access: WRITE_REGS seeds the TCB register
+        // context through the cap (seL4 TCB_WriteRegisters) and READ_REGS reads
+        // it back; no shared trap-frame page is involved.
         let mut rbuf = [0u64; 8];
-        let rn = invoke2(inv(tcb4, TCB_CAP_READ_REGS), (&raw mut rbuf) as u64, 8);
-        check(rn == 8, "tcbcap2_read_regs");
+        rbuf[0] = 0x1111_2222_3333_4444;
+        rbuf[7] = 0x5555_6666_7777_8888;
         check(invoke2(inv(tcb4, TCB_CAP_WRITE_REGS), (&raw const rbuf) as u64, 8) == 8, "tcbcap2_write_regs");
+        let mut obuf = [0u64; 8];
+        let rn = invoke2(inv(tcb4, TCB_CAP_READ_REGS), (&raw mut obuf) as u64, 8);
+        check(rn == 8 && obuf[0] == 0x1111_2222_3333_4444 && obuf[7] == 0x5555_6666_7777_8888, "tcbcap2_read_regs");
         // RESUME via cap: task is not parked in a delegated state -> returns 0
         // (not an error), and SAVE_CALLER with no pending call -> u64::MAX.
         check(invoke0(inv(tcb4, TCB_CAP_RESUME)) == 0, "tcbcap2_resume_nothing");
         check(invoke0(inv(tcb4, TCB_CAP_SAVE_CALLER)) == u64::MAX, "tcbcap2_savecaller_none");
-        check(invoke1(inv(tcb4, TCB_CAP_SET_HANDLER), u64::MAX) == 0, "tcbcap2_clear_handler");
         let _ = invoke0(inv(tcb4, TCB_CAP_KILL));
     }
 
@@ -2883,95 +2870,127 @@ unsafe fn main() -> ! {
     check(thread_state(tid_tls) == TASK_DEAD || thread_state(tid_tls) == TASK_UNUSED, "tcb_destroy_kills_bound_task");
     check(invoke1(inv_root(TCB_TASK_ALIVE), tid_tls) == 0, "task_alive_dead");
 
-    // 10) Delegated syscall via shared trap-frame page.
-    let notif2 = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
-    let tf = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-    let tf_va = invoke0(inv(tf, FRAME_MAP));
-    check(tf_va != u64::MAX && tf_va != 0, "trapframe_alloc");
+    // 10) Delegated syscall via the seL4 fault endpoint. The task's fault
+    //     endpoint receives a one-shot Call of kind 3 (delegated syscall) with
+    //     the task tid as the badge; the handler reads/edits the TCB register
+    //     context with TCB_READ_REGS / TCB_WRITE_REGS and answers SYS_REPLY.
+    let ep_d = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+    let ep_d_id = invoke0(inv(ep_d, CAP_OBJID));
+    check(ep_d != u64::MAX && ep_d_id != u64::MAX, "deleg_ep_create");
     let tid_d = new_thread(deleg_syscall_guest as usize as u64);
     check(wait_blocked(tid_d), "deleg_thread_parked");
     check(invoke1(inv_root(TCB_TASK_ALIVE), tid_d) == 1, "task_alive_running");
-    check(invoke2(inv_root(TCB_SET_TRAP_FRAME), tid_d, tf) == 0, "deleg_bind_tf");
-    check(invoke2(inv_root(TCB_SET_HANDLER), tid_d, notif2) == 0, "deleg_bind_handler");
-    // TCB_SET_HANDLER requires a1 to name a Notification cap held by the caller
-    // with signal authority (WRITE/RECV/SEND/GRANT). A non-Notification cap
-    // (e.g. an Endpoint cap slot) or a READ-only derived Notification cap is
-    // refused.
+    check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_d, ep_d) == 0, "deleg_bind_faultep");
+    check(invoke2(inv_root(TCB_SET_DELEGATE), tid_d, 1) == 0, "deleg_bind_delegate");
+    // TCB_SET_FAULT_ENDPOINT requires a SEND/GRANT endpoint cap: a RECV-only
+    // derived cap is refused, a non-endpoint cap is refused.
     {
-        let ep_sh = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
-        check(ep_sh != u64::MAX, "sethandler_rights_ep");
-        check(invoke2(inv_root(TCB_SET_HANDLER), tid_d, ep_sh) == u64::MAX,
-              "sethandler_rights_non_notif_refused");
-        let notif_ro = invoke1(inv(notif2, CAP_DERIVE), R_READ);
-        check(notif_ro != u64::MAX, "sethandler_rights_derive_ro");
-        check(invoke2(inv_root(TCB_SET_HANDLER), tid_d, notif_ro) == u64::MAX,
-              "sethandler_rights_ro_notif_refused");
-        check(invoke2(inv_root(TCB_SET_HANDLER), tid_d, notif2) == 0,
-              "sethandler_rights_full_notif_ok");
+        let ep_ro = invoke1(inv(ep_d, CAP_DERIVE), R_RECV);
+        check(ep_ro != u64::MAX, "deleg_faultep_derive_ro");
+        let nf_sh = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
+        check(nf_sh != u64::MAX, "deleg_faultep_notif");
+        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_d, ep_ro) == u64::MAX,
+              "deleg_faultep_ro_refused");
+        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_d, nf_sh) == u64::MAX,
+              "deleg_faultep_non_ep_refused");
+        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_d, ep_d) == 0,
+              "deleg_faultep_full_ok");
+        let _ = invoke0(inv(nf_sh, CAP_DELETE));
+        // NOTE: ep_ro is a derived cap on the SAME Endpoint object as ep_d;
+        // CAP_DELETE finalises the object, so only revoke the derived cap.
+        let _ = invoke0(inv(ep_ro, CAP_REVOKE));
     }
     thread_unpark(tid_d);
-    check(sys1(SYS_WAIT_NOTIFY, notif2) != 0, "deleg_event");
-    let ev = *((tf_va + (TF_EVENT * 8) as u64) as *const u64);
-    check(ev == TF_EVENT_SYSCALL, "deleg_syscall_event");
-    let arg0 = *((tf_va + (arch::TF_ARG0 * 8) as u64) as *const u64);
-    check(arg0 == 0, "deleg_arg0");
-    // TCB_READ_REGS reads the shared page; TCB_WRITE_REGS edits it.
+    let mut dfw = [0u64; 8];
+    let mut dbadge = 0u64;
+    let dn = sys4(SYS_RECVV, ep_d_id, (&raw mut dfw) as u64, 8, (&raw mut dbadge) as u64) as usize;
+    check(dn == 4 && dfw[0] == TF_EVENT_SYSCALL, "deleg_syscall_event");
+    check(dbadge == tid_d, "deleg_event_badge_tid");
+    check(dfw[2] != 0, "deleg_event_pc");
+    // TCB_READ_REGS reads the saved register context; TCB_WRITE_REGS edits it.
     let tw = if cfg!(target_arch = "x86_64") { 22 } else if cfg!(target_arch = "riscv64") { 35 } else { 36 };
+    for i in 0..64 { REG_BUF[i] = 0; }
     let rn = invoke3(inv_root(TCB_READ_REGS), tid_d, (&raw mut REG_BUF) as u64, tw);
-    // TRAP_WORDS = 22 (x86): the register file only, not the event header (48).
     let nr_ok = if cfg!(target_arch = "x86_64") { REG_BUF[arch::TF_RET] == 0xE0 } else { true };
     check(rn == tw && nr_ok && REG_BUF[arch::TF_ARG0] == 0, "read_regs");
     REG_BUF[arch::TF_RET] = 0x4321;
     let wn = invoke3(inv_root(TCB_WRITE_REGS), tid_d, (&raw const REG_BUF) as u64, tw);
     check(wn == tw, "write_regs");
-    check(invoke1(inv_root(TCB_RESUME), tid_d) == 1, "deleg_resume");
-    check(sys1(SYS_WAIT_NOTIFY, notif2) != 0, "deleg_second_event");
-    let ev = *((tf_va + (TF_EVENT * 8) as u64) as *const u64);
-    check(ev == TF_EVENT_SYSCALL, "deleg_second_is_syscall");
-    let arg0 = *((tf_va + (arch::TF_ARG0 * 8) as u64) as *const u64);
-    check(arg0 == 0x4321, "deleg_return_rewritten_by_write_regs");
+    check(sys1(SYS_REPLY, 0) == 0, "deleg_reply_resume");
+    let dn2 = sys4(SYS_RECVV, ep_d_id, (&raw mut dfw) as u64, 8, (&raw mut dbadge) as u64) as usize;
+    check(dn2 == 4 && dfw[0] == TF_EVENT_SYSCALL, "deleg_second_is_syscall");
+    check(dbadge == tid_d, "deleg_second_badge_tid");
+    for i in 0..64 { REG_BUF[i] = 0; }
+    check(invoke3(inv_root(TCB_READ_REGS), tid_d, (&raw mut REG_BUF) as u64, tw) == tw, "read_regs_second");
+    check(REG_BUF[arch::TF_ARG0] == 0x4321, "deleg_return_rewritten_by_write_regs");
+    check(sys1(SYS_REPLY, 0) == 0, "deleg_reply_second");
     check(invoke1(inv_root(TCB_TASK_KILL), tid_d) == 0, "deleg_thread_kill");
 
-    // 11) TCB_RESUME_WAIT (resume + block on handler notification in one invoke).
-    let notif4 = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
-    let tf4 = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-    let tf4_va = invoke0(inv(tf4, FRAME_MAP));
-    let tid_w = new_thread(deleg_syscall_guest as usize as u64);
-    check(wait_blocked(tid_w), "resumewait_thread_parked");
-    check(invoke2(inv_root(TCB_SET_TRAP_FRAME), tid_w, tf4) == 0, "resumewait_bind_tf");
-    check(invoke2(inv_root(TCB_SET_HANDLER), tid_w, notif4) == 0, "resumewait_bind_handler");
-    thread_unpark(tid_w);
-    check(sys1(SYS_WAIT_NOTIFY, notif4) != 0, "resumewait_event");
-    *((tf4_va + (arch::TF_RET * 8) as u64) as *mut u64) = 0x7777;
-    let bits = invoke2(inv_root(TCB_RESUME_WAIT), tid_w, notif4);
-    check(bits != u64::MAX && bits != 0, "resumewait_returns_next_event");
-    let arg0 = *((tf4_va + (arch::TF_ARG0 * 8) as u64) as *const u64);
-    check(arg0 == 0x7777, "resumewait_value_propagated");
-    check(invoke1(inv_root(TCB_TASK_KILL), tid_w) == 0, "resumewait_thread_kill");
+    // 11) TCB_SET_DELEGATE is a per-task toggle bound to the fault endpoint:
+    //     turning it off makes the task's syscalls run in-kernel again (no more
+    //     kind-3 messages are delivered to the endpoint).
+    {
+        let ep_t = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let ep_t_id = invoke0(inv(ep_t, CAP_OBJID));
+        let tid_w = new_thread(deleg_syscall_guest as usize as u64);
+        check(wait_blocked(tid_w), "setdeleg_thread_parked");
+        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_w, ep_t) == 0, "setdeleg_bind_faultep");
+        check(invoke2(inv_root(TCB_SET_DELEGATE), tid_w, 1) == 0, "setdeleg_on");
+        thread_unpark(tid_w);
+        let mut w = [0u64; 8];
+        let mut b = 0u64;
+        let n = sys4(SYS_RECVV, ep_t_id, (&raw mut w) as u64, 8, (&raw mut b) as u64) as usize;
+        check(n == 4 && w[0] == TF_EVENT_SYSCALL && b == tid_w, "setdeleg_event");
+        for i in 0..64 { REG_BUF[i] = 0; }
+        let _ = invoke3(inv_root(TCB_READ_REGS), tid_w, (&raw mut REG_BUF) as u64, tw);
+        REG_BUF[arch::TF_RET] = 0x7777;
+        let _ = invoke3(inv_root(TCB_WRITE_REGS), tid_w, (&raw const REG_BUF) as u64, tw);
+        check(invoke2(inv_root(TCB_SET_DELEGATE), tid_w, 0) == 0, "setdeleg_off");
+        check(sys1(SYS_REPLY, 0) == 0, "setdeleg_reply");
+        // The guest now loops on SYS_YIELD: with delegation off those yield
+        // syscalls are dispatched by the kernel, so no kind-3 event arrives.
+        let mut spins = 0u64;
+        let mut extra = 0usize;
+        while spins < 20000 {
+            let mut w2 = [0u64; 8];
+            let mut b2 = 0u64;
+            let k = sys4(SYS_RECVV_NB, ep_t_id, (&raw mut w2) as u64, 8, (&raw mut b2) as u64) as usize;
+            if k > 0 { extra += 1; }
+            sys0(SYS_YIELD);
+            spins += 1;
+            if spins > 200 && extra > 0 { break; }
+        }
+        check(extra == 0, "setdeleg_off_no_more_events");
+        check(invoke1(inv_root(TCB_TASK_KILL), tid_w) == 0, "setdeleg_thread_kill");
+        let _ = invoke0(inv(ep_t, CAP_DELETE));
+    }
 
-    // 12) Delegated fault via shared trap-frame page.
-    let notif3 = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
-    let tf3 = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-    let tf3_va = invoke0(inv(tf3, FRAME_MAP));
+    // 12) Delegated fault via the fault endpoint (kind 1 = VM fault / user
+    //     exception). The handler receives the fault message with the faulting
+    //     tid as badge, reads the TCB register context, and can inspect the
+    //     fault info; the task stays parked in BLK_REPLY until reply/resume/kill.
+    let ep_f = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+    let ep_f_id = invoke0(inv(ep_f, CAP_OBJID));
     let tid_f = new_thread(deleg_fault_guest as usize as u64);
     check(wait_blocked(tid_f), "fault_thread_parked");
-    check(invoke2(inv_root(TCB_SET_TRAP_FRAME), tid_f, tf3) == 0, "fault_bind_tf");
-    check(invoke2(inv_root(TCB_SET_HANDLER), tid_f, notif3) == 0, "fault_bind_handler");
+    check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_f, ep_f) == 0, "fault_bind_faultep");
     thread_unpark(tid_f);
-    check(sys1(SYS_WAIT_NOTIFY, notif3) != 0, "fault_event");
-    let ev = *((tf3_va + (TF_EVENT * 8) as u64) as *const u64);
-    check(ev == TF_EVENT_FAULT, "fault_event_type");
-    let faddr = *((tf3_va + (TF_FAULT_ADDR * 8) as u64) as *const u64);
-    check(faddr == arch::UNMAPPED_VA, "fault_event_addr");
-    let fpc = *((tf3_va + (TF_FAULT_PC * 8) as u64) as *const u64);
-    check(fpc != 0, "fault_event_pc");
+    let mut ffw = [0u64; 8];
+    let mut fbadge = 0u64;
+    let fnr = sys4(SYS_RECVV, ep_f_id, (&raw mut ffw) as u64, 8, (&raw mut fbadge) as u64) as usize;
+    check(fnr == 4 && ffw[0] == TF_EVENT_FAULT, "fault_event_type");
+    check(ffw[1] == arch::UNMAPPED_VA, "fault_event_addr");
+    check(ffw[2] != 0, "fault_event_pc");
+    check(fbadge == tid_f, "fault_event_badge_tid");
+    for i in 0..64 { REG_BUF[i] = 0; }
+    let frn = invoke3(inv_root(TCB_READ_REGS), tid_f, (&raw mut REG_BUF) as u64, tw);
+    check(frn == tw && REG_BUF[arch::TF_PC] != 0, "fault_read_regs_pc");
     let mut fi = [0u64; 3];
     let finfo = invoke2(inv_root(TCB_FAULT_INFO), tid_f, fi.as_mut_ptr() as u64);
     check(finfo == 1 && fi[0] == arch::UNMAPPED_VA && fi[1] != 0, "fault_info");
-    check(thread_state(tid_f) == TASK_FAULTED, "fault_task_state");
-    // A non-delegated faulted task resumes via TCB_TASK_RESUME (25) would retry
-    // the same fault; just kill it here.
+    check(thread_state(tid_f) == TASK_BLOCKED, "fault_task_state");
     check(invoke1(inv_root(TCB_TASK_KILL), tid_f) == 0, "fault_task_kill");
+    let _ = invoke0(inv(ep_f, CAP_DELETE));
 
     // 12b) CAP_DELETE is capability-authorized: a caller that holds no
     //      capability referencing an object cannot destroy it by guessing its id
@@ -3030,22 +3049,21 @@ unsafe fn main() -> ! {
     ] {
         let (vs_fc, t_fc) = make_vspace_task(code);
         check(vs_fc != u64::MAX && t_fc != u64::MAX && t_fc != 0, "faultclass_create");
-        let tf_fc = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-        let tf_fc_va = invoke0(inv(tf_fc, FRAME_MAP));
-        let nh_fc = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
-        check(tf_fc != u64::MAX && tf_fc_va != u64::MAX && nh_fc != u64::MAX, "faultclass_bind_objs");
-        check(invoke2(inv_root(TCB_SET_TRAP_FRAME), t_fc, tf_fc) == 0, "faultclass_bind_tf");
-        check(invoke2(inv_root(TCB_SET_HANDLER), t_fc, nh_fc) == 0, "faultclass_bind_handler");
+        let ep_fc = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let ep_fc_id = invoke0(inv(ep_fc, CAP_OBJID));
+        check(ep_fc != u64::MAX && ep_fc_id != u64::MAX, "faultclass_bind_objs");
+        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), t_fc, ep_fc) == 0, "faultclass_bind_faultep");
         check(invoke1(inv_root(TCB_TASK_START), t_fc) == 1, "faultclass_start");
-        let got = wait_event(nh_fc);
-        check(got, "faultclass_event");
-        let ev = *((tf_fc_va + (TF_EVENT * 8) as u64) as *const u64);
-        check(ev == TF_EVENT_FAULT, "faultclass_event_type");
-        check(thread_state(t_fc) == TASK_BLOCKED || thread_state(t_fc) == TASK_FAULTED, "faultclass_parked");
+        let mut fc_w = [0u64; 8];
+        let mut fc_b = 0u64;
+        let fc_n = sys4(SYS_RECVV, ep_fc_id, (&raw mut fc_w) as u64, 8, (&raw mut fc_b) as u64) as usize;
+        check(fc_n == 4, "faultclass_event");
+        check(fc_w[0] == 1 || fc_w[0] == 2, "faultclass_event_type");
+        check(fc_b == t_fc, "faultclass_event_badge");
+        check(thread_state(t_fc) == TASK_BLOCKED, "faultclass_parked");
         check(invoke1(inv_root(TCB_TASK_KILL), t_fc) == 0, "faultclass_kill");
         let _ = invoke0(inv(vs_fc, CAP_DELETE));
-        let _ = invoke0(inv(tf_fc, CAP_DELETE));
-        let _ = invoke0(inv(nh_fc, CAP_DELETE));
+        let _ = invoke0(inv(ep_fc, CAP_DELETE));
         let _ = name;
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -3295,33 +3313,38 @@ unsafe fn main() -> ! {
         let hf = invoke4(inv(uth, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_2M, 0);
         check(hf != u64::MAX, "huge_dp_frame");
         check(invoke3(inv(vs_h, VSPACE_MAP), hf, arch::TEST_VA, R_READ | R_WRITE) == 0, "huge_dp_map");
-        let nh = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
-        let tfh = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-        let tfh_va = invoke0(inv(tfh, FRAME_MAP));
-        check(invoke2(inv_root(TCB_SET_TRAP_FRAME), t_h, tfh) == 0, "huge_dp_bind_tf");
-        check(invoke2(inv_root(TCB_SET_HANDLER), t_h, nh) == 0, "huge_dp_bind_handler");
+        let ep_h = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let ep_h_id = invoke0(inv(ep_h, CAP_OBJID));
+        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), t_h, ep_h) == 0, "huge_dp_bind_faultep");
+        check(invoke2(inv_root(TCB_SET_DELEGATE), t_h, 1) == 0, "huge_dp_bind_delegate");
         check(invoke1(inv_root(TCB_TASK_START), t_h) == 1, "huge_dp_start");
+        let twh = if cfg!(target_arch = "x86_64") { 22 } else if cfg!(target_arch = "riscv64") { 35 } else { 36 };
         // Event 1: syscall 0xE0 with arg 0x1111 (child wrote+read the huge page).
-        let ev1w = wait_event(nh);
-        check(ev1w, "huge_dp_event1");
-        let ev1 = *((tfh_va + (TF_EVENT * 8) as u64) as *const u64);
-        let a1 = *((tfh_va + (arch::TF_ARG0 * 8) as u64) as *const u64);
-        check(ev1 == TF_EVENT_SYSCALL && a1 == 0x1111, "huge_dp_write_read");
+        let mut hw = [0u64; 8];
+        let mut hb = 0u64;
+        let hn1 = sys4(SYS_RECVV, ep_h_id, (&raw mut hw) as u64, 8, (&raw mut hb) as u64) as usize;
+        check(hn1 == 4 && hw[0] == TF_EVENT_SYSCALL && hb == t_h, "huge_dp_event1");
+        for i in 0..64 { REG_BUF[i] = 0; }
+        let _ = invoke3(inv_root(TCB_READ_REGS), t_h, (&raw mut REG_BUF) as u64, twh);
+        let a1 = REG_BUF[arch::TF_ARG0];
+        check(hw[0] == TF_EVENT_SYSCALL && a1 == 0x1111, "huge_dp_write_read");
         // Protect the huge leaf RO in one call; child's next store #PFs.
         check(invoke2(inv(vs_h, VSPACE_PROTECT), arch::TEST_VA, R_READ) == 1, "huge_dp_protect_ro");
-        check(invoke1(inv_root(TCB_TASK_RESUME), t_h) == 0, "huge_dp_resume1");
-        check(wait_event(nh), "huge_dp_event2");
-        let ev2 = *((tfh_va + (TF_EVENT * 8) as u64) as *const u64);
-        let fa2 = *((tfh_va + (TF_FAULT_ADDR * 8) as u64) as *const u64);
-        check(ev2 == TF_EVENT_FAULT && fa2 == arch::TEST_VA, "huge_dp_cow_fault");
+        check(sys1(SYS_REPLY, 0) == 0, "huge_dp_resume1");
+        let hn2 = sys4(SYS_RECVV, ep_h_id, (&raw mut hw) as u64, 8, (&raw mut hb) as u64) as usize;
+        check(hn2 == 4 && hw[0] == TF_EVENT_FAULT && hw[1] == arch::TEST_VA, "huge_dp_cow_fault");
         // Restore RW on the huge leaf; the child's store retries and succeeds.
         check(invoke2(inv(vs_h, VSPACE_PROTECT), arch::TEST_VA, R_READ | R_WRITE) == 1, "huge_dp_protect_rw");
-        check(invoke1(inv_root(TCB_TASK_RESUME), t_h) == 0, "huge_dp_resume2");
-        check(wait_event(nh), "huge_dp_event3");
-        let ev3 = *((tfh_va + (TF_EVENT * 8) as u64) as *const u64);
-        let a3 = *((tfh_va + (arch::TF_ARG0 * 8) as u64) as *const u64);
-        check(ev3 == TF_EVENT_SYSCALL && a3 == 0x2222, "huge_dp_retry_after_pf");
+        check(sys1(SYS_REPLY, 0) == 0, "huge_dp_resume2");
+        let hn3 = sys4(SYS_RECVV, ep_h_id, (&raw mut hw) as u64, 8, (&raw mut hb) as u64) as usize;
+        check(hn3 == 4 && hw[0] == TF_EVENT_SYSCALL, "huge_dp_event3");
+        for i in 0..64 { REG_BUF[i] = 0; }
+        let _ = invoke3(inv_root(TCB_READ_REGS), t_h, (&raw mut REG_BUF) as u64, twh);
+        let a3 = REG_BUF[arch::TF_ARG0];
+        check(hw[0] == TF_EVENT_SYSCALL && a3 == 0x2222, "huge_dp_retry_after_pf");
+        check(sys1(SYS_REPLY, 0) == 0, "huge_dp_final_reply");
         check(invoke1(inv_root(TCB_TASK_KILL), t_h) == 0, "huge_dp_kill");
+        let _ = invoke0(inv(ep_h, CAP_DELETE));
 
         // 17d2) x86_64 issue #20: a 2 MiB Frame mapped into a VSpace whose PML4
         // slot is empty must create the whole PML4/PDPT/PD chain with U=1, or
@@ -3377,32 +3400,38 @@ unsafe fn main() -> ! {
         check(t_c != u64::MAX && t_c != 0, "cow_dp_task_create");
         let df = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
         check(invoke3(inv(vs_c, VSPACE_MAP), df, arch::DATA_VA, R_READ | R_WRITE) == 0, "cow_dp_map");
-        let nc = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
-        let tfc = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-        let tfc_va = invoke0(inv(tfc, FRAME_MAP));
-        check(invoke2(inv_root(TCB_SET_TRAP_FRAME), t_c, tfc) == 0, "cow_dp_bind_tf");
-        check(invoke2(inv_root(TCB_SET_HANDLER), t_c, nc) == 0, "cow_dp_bind_handler");
+        let ep_c = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let ep_c_id = invoke0(inv(ep_c, CAP_OBJID));
+        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), t_c, ep_c) == 0, "cow_dp_bind_faultep");
+        check(invoke2(inv_root(TCB_SET_DELEGATE), t_c, 1) == 0, "cow_dp_bind_delegate");
         check(invoke1(inv_root(TCB_TASK_START), t_c) == 1, "cow_dp_start");
-        check(wait_event(nc), "cow_dp_event1");
-        let e1 = *((tfc_va + (TF_EVENT * 8) as u64) as *const u64);
-        let v1 = *((tfc_va + (arch::TF_ARG0 * 8) as u64) as *const u64);
-        check(e1 == TF_EVENT_SYSCALL && v1 == 0x1111, "cow_dp_first_write");
+        let twc = if cfg!(target_arch = "x86_64") { 22 } else if cfg!(target_arch = "riscv64") { 35 } else { 36 };
+        let mut cw = [0u64; 8];
+        let mut cb = 0u64;
+        let cn1 = sys4(SYS_RECVV, ep_c_id, (&raw mut cw) as u64, 8, (&raw mut cb) as u64) as usize;
+        check(cn1 == 4 && cw[0] == TF_EVENT_SYSCALL && cb == t_c, "cow_dp_event1");
+        for i in 0..64 { REG_BUF[i] = 0; }
+        let _ = invoke3(inv_root(TCB_READ_REGS), t_c, (&raw mut REG_BUF) as u64, twc);
+        let v1 = REG_BUF[arch::TF_ARG0];
+        check(cw[0] == TF_EVENT_SYSCALL && v1 == 0x1111, "cow_dp_first_write");
         check(invoke2(inv(vs_c, VSPACE_PROTECT), arch::DATA_VA, R_READ) == 1, "cow_dp_protect_ro");
-        check(invoke1(inv_root(TCB_TASK_RESUME), t_c) == 0, "cow_dp_resume1");
-        check(wait_event(nc), "cow_dp_event2");
-        let e2 = *((tfc_va + (TF_EVENT * 8) as u64) as *const u64);
-        let fa = *((tfc_va + (TF_FAULT_ADDR * 8) as u64) as *const u64);
-        check(e2 == TF_EVENT_FAULT && fa == arch::DATA_VA, "cow_dp_write_fault");
+        check(sys1(SYS_REPLY, 0) == 0, "cow_dp_resume1");
+        let cn2 = sys4(SYS_RECVV, ep_c_id, (&raw mut cw) as u64, 8, (&raw mut cb) as u64) as usize;
+        check(cn2 == 4 && cw[0] == TF_EVENT_FAULT && cw[1] == arch::DATA_VA, "cow_dp_write_fault");
         // COW break: fresh frame mapped RW over the same VA (same size).
         let nf = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
         check(invoke3(inv(vs_c, VSPACE_MAP), nf, arch::DATA_VA, R_READ | R_WRITE) == 0, "cow_dp_remap_rw");
         // Old frame still holds 0x1111 (mapping changed, contents preserved).
-        check(invoke1(inv_root(TCB_TASK_RESUME), t_c) == 0, "cow_dp_resume2");
-        check(wait_event(nc), "cow_dp_event3");
-        let e3 = *((tfc_va + (TF_EVENT * 8) as u64) as *const u64);
-        let v3 = *((tfc_va + (arch::TF_ARG0 * 8) as u64) as *const u64);
-        check(e3 == TF_EVENT_SYSCALL && v3 == 0x2222, "cow_dp_retry_after_pf");
+        check(sys1(SYS_REPLY, 0) == 0, "cow_dp_resume2");
+        let cn3 = sys4(SYS_RECVV, ep_c_id, (&raw mut cw) as u64, 8, (&raw mut cb) as u64) as usize;
+        check(cn3 == 4 && cw[0] == TF_EVENT_SYSCALL, "cow_dp_event3");
+        for i in 0..64 { REG_BUF[i] = 0; }
+        let _ = invoke3(inv_root(TCB_READ_REGS), t_c, (&raw mut REG_BUF) as u64, twc);
+        let v3 = REG_BUF[arch::TF_ARG0];
+        check(cw[0] == TF_EVENT_SYSCALL && v3 == 0x2222, "cow_dp_retry_after_pf");
+        check(sys1(SYS_REPLY, 0) == 0, "cow_dp_final_reply");
         check(invoke1(inv_root(TCB_TASK_KILL), t_c) == 0, "cow_dp_kill");
+        let _ = invoke0(inv(ep_c, CAP_DELETE));
 
         // 17f) Fault supervision is exclusively the seL4 fault endpoint: a task
         //      with TCB_SET_FAULT_ENDPOINT and NO trap frame delivers its fault
@@ -3544,17 +3573,18 @@ unsafe fn main() -> ! {
     {
         let (vs_m, t_m) = make_vspace_task(mc::READ_DATA);
         check(vs_m != u64::MAX && t_m != u64::MAX && t_m != 0, "fresh_xcore_task_create");
-        let tfm = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-        let tfm_va = invoke0(inv(tfm, FRAME_MAP));
-        let nm = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
-        check(tfm_va != u64::MAX && nm != u64::MAX, "fresh_xcore_tf_notif");
-        check(invoke2(inv_root(TCB_SET_TRAP_FRAME), t_m, tfm) == 0, "fresh_xcore_bind_tf");
-        check(invoke2(inv_root(TCB_SET_HANDLER), t_m, nm) == 0, "fresh_xcore_bind_handler");
+        let nm = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let nm_id = invoke0(inv(nm, CAP_OBJID));
+        check(nm != u64::MAX && nm_id != u64::MAX, "fresh_xcore_faultep");
+        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), t_m, nm) == 0, "fresh_xcore_bind_faultep");
         check(invoke2(inv_root(TCB_SET_AFFINITY), t_m, 1) == 0, "fresh_xcore_affinity");
         check(invoke1(inv_root(TCB_TASK_START), t_m) == 1, "fresh_xcore_start");
-        check(wait_event(nm), "fresh_xcore_fault_event");
-        let evf = *((tfm_va + (TF_EVENT * 8) as u64) as *const u64);
-        let faf = *((tfm_va + (TF_FAULT_ADDR * 8) as u64) as *const u64);
+        let mut mw = [0u64; 8];
+        let mut mb = 0u64;
+        let mn = sys4(SYS_RECVV, nm_id, (&raw mut mw) as u64, 8, (&raw mut mb) as u64) as usize;
+        check(mn == 4 && mw[0] == TF_EVENT_FAULT && mb == t_m, "fresh_xcore_fault_event");
+        let evf = mw[0];
+        let faf = mw[1];
         check(evf == TF_EVENT_FAULT && faf == arch::DATA_VA, "fresh_xcore_child_faulted");
         // While the child sits parked on core 1 (its VSpace is NOT current on
         // core 0 and the child is not running, but the VSpace is still "in use"
@@ -3567,11 +3597,13 @@ unsafe fn main() -> ! {
         let _ = invoke0(inv(f, FRAME_UNMAP));
         check(invoke3(inv(vs_m, VSPACE_MAP), f, arch::DATA_VA, R_READ | R_WRITE) == 0,
               "fresh_xcore_map");
-        check(invoke1(inv_root(TCB_TASK_RESUME), t_m) == 0, "fresh_xcore_resume");
-        check(wait_event(nm), "fresh_xcore_exit_event");
-        let eve = *((tfm_va + (arch::TF_RET * 8) as u64) as *const u64);
-        check(eve == 2, "fresh_xcore_child_exit_syscall");
+        check(sys1(SYS_REPLY, 0) == 0, "fresh_xcore_resume");
+        // With no delegation toggle, the child's exit syscall runs in-kernel and
+        // reports the freshly mapped value (0x5a) as its exit code.
+        let eve = sys1(SYS_WAIT, t_m);
+        check(eve == 0x5a, "fresh_xcore_child_read_fresh_map");
         let _ = invoke1(inv_root(TCB_TASK_KILL), t_m);
+        let _ = invoke0(inv(nm, CAP_DELETE));
     }
 
     let failed = FAILED;
@@ -3670,11 +3702,11 @@ pub extern "C" fn attack_thread(_arg: u64) -> ! {
     unsafe {
         thread_park();
         let ep = SHARED_WORD;
-        // Parent tid is 1 (root task); try kill / set_handler / set_trap_frame /
+        // Parent tid is 1 (root task); try kill / set_delegate / set_fault_ep /
         // set_tls / resume on it. All must be denied.
         let k = invoke1(inv_root(TCB_TASK_KILL), 1);
-        let h = invoke2(inv_root(TCB_SET_HANDLER), 1, 0);
-        let tf = invoke2(inv_root(TCB_SET_TRAP_FRAME), 1, u64::MAX);
+        let h = invoke2(inv_root(TCB_SET_DELEGATE), 1, 1);
+        let tf = invoke2(inv_root(TCB_SET_DELEGATE), 1, 0);
         let tl = invoke2(inv_root(TCB_SET_TLS), 1, 0);
         let rs = invoke1(inv_root(TCB_TASK_RESUME), 1);
         // Read-only TCB queries for a foreign task are denied too (no cross-task

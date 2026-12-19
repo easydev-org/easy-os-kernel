@@ -52,7 +52,6 @@ pub const ST_FAULTED: u8 = 4;
 /// This is how a resource manager spawns children STOPPED, wires them (incl. named
 /// session routing), then starts them — no boot race.
 pub const ST_SUSPENDED: u8 = 5;
-pub const ST_UNIX_SYSCALL: u8 = 6; // parked awaiting supervisor syscall translation
 
 /// Per-task FPU/vector state area. Large enough for XSAVE with x87|SSE|AVX
 /// (832 bytes) and 64-byte aligned as XSAVE requires.
@@ -147,23 +146,20 @@ pub struct Task {
     /// via SYS_THREAD_CREATE does not own its page tables, so teardown must NOT
     /// free_cr3 (the owner's exit does). Mirrors seL4's TCB VSpace sharing.
     pub shared_vspace: bool,
-    /// Shared-trap-frame delegation handler (seL4-style OS-server protocol):
-    /// if `handler_tid >= 0`, a delegated syscall/fault in this task is parked
-    /// and that handler's Notification (`handler_notif`, a slot in the handler's
-    /// cap table) is signalled. Used only when a trap frame is bound
-    /// (`trap_frame != 0`); plain faults without a trap frame use the seL4
-    /// fault endpoint (`fault_ep`). -1 = no handler.
-    pub handler_tid: i16,
-    pub handler_notif: i16, // slot in the handler's cap table of the Notification
-    /// Delegated-syscall guest: when true, the task's syscalls are not dispatched
-    /// as easyos syscalls. The kernel writes the full arch TrapFrame into the
-    /// shared trap-frame page (`trap_frame`, a Frame bound with TCB.SetTrapFrame),
-    /// parks the task, and signals the handler notification (`handler_tid`/
-    /// `handler_notif`). The handler edits the shared frame and resumes via TCB
-    /// resume.
-    pub delegate_syscalls: bool,
-    /// Physical address of the shared trap-frame page (0 = none bound).
-    pub trap_frame: u64,
+    /// Syscall delegation (seL4 OS-server protocol on the fault endpoint): when
+    /// true the task's syscalls are not dispatched as easyos syscalls; the
+    /// kernel saves the arch register context in `regs` and delivers it to the
+    /// task's fault endpoint as a one-shot IPC Call with kind=3 (seL4 fault
+    /// message shape). The handler inspects/edits `regs` with TCB_READ_REGS /
+    /// TCB_WRITE_REGS and answers with SYS_REPLY to resume the task.
+    pub delegating: bool,
+    /// Saved arch TrapFrame register context of this TCB (seL4 register model):
+    /// used for delegated syscalls/faults and for seeding a fresh task's
+    /// initial register state (TCB_WRITE_REGS before first start).
+    pub regs: [u64; crate::arch::TRAP_WORDS],
+    /// True once `regs` holds a valid register context (handler-initialised or
+    /// saved on delegation); task_bootstrap then enters user mode from `regs`.
+    pub regs_valid: bool,
     /// User TLS base (x86 FS_BASE / aarch64 TPIDR_EL0 / riscv tp), loaded on switch.
     pub tls_base: u64,
     /// Last VSpace TLB generation this task saw at switch-in. If the VSpace was
@@ -286,10 +282,9 @@ impl Task {
             call_seq: 0,
             call_server: -1,
             parent: -1,
-            handler_tid: -1,
-            handler_notif: -1,
-            delegate_syscalls: false,
-            trap_frame: 0,
+            delegating: false,
+            regs: [0u64; crate::arch::TRAP_WORDS],
+            regs_valid: false,
             tls_base: 0,
             tlb_seen: 0,
             fault_addr: 0,
@@ -801,20 +796,12 @@ extern "C" {
 pub extern "C" fn task_bootstrap() -> ! {
     // Reached after switch_context dispatches this task on whatever core runs it.
     let me = cur();
-    let (cr3, entry, user_rsp, start_arg, tf) = { let t = task(me); (t.cr3, t.entry, t.user_rsp, t.start_arg, t.trap_frame) };
-    // A task with a bound shared trap-frame page starts from that FULL register
-    // frame (fork/exec/signal need all GPRs, not just entry/stack/arg). The
-    // handler fills the frame before the first resume.
-    if tf != 0 {
-        let mut w = [0u64; TF_PAGE_WORDS];
-        read_trap_page(tf, &mut w);
-        // Only use the shared frame if the handler has initialised it (a nonzero
-        // PC): an empty page means "use the entry/stack/arg from TCB_CREATE".
-        if w[crate::arch::UNIX_PC_IDX] != 0 {
-            unsafe { user::enter_user_frame(cr3, w.as_ptr()) }
-        } else {
-            unsafe { user::enter_user_iretq(cr3, entry, user_rsp, start_arg) }
-        }
+    let (cr3, entry, user_rsp, start_arg) = { let t = task(me); (t.cr3, t.entry, t.user_rsp, t.start_arg) };
+    // A task whose register context was seeded (TCB_WRITE_REGS before first
+    // start, e.g. a fork child with all GPRs) enters user mode from `regs`.
+    if task(me).regs_valid && task(me).regs[crate::arch::UNIX_PC_IDX] != 0 {
+        let w = task(me).regs;
+        unsafe { user::enter_user_frame(cr3, w.as_ptr()) }
     } else {
         unsafe { user::enter_user_iretq(cr3, entry, user_rsp, start_arg) }
     }
@@ -967,7 +954,7 @@ pub fn suspend_task(tid: usize) -> bool {
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(tid);
     match t.state {
-        ST_UNUSED | ST_DEAD | ST_FAULTED | ST_UNIX_SYSCALL => return false,
+        ST_UNUSED | ST_DEAD | ST_FAULTED => return false,
         _ => {}
     }
     // Remove from endpoint queues so a peer cannot rendezvous with it while
@@ -1551,33 +1538,6 @@ pub fn kill_current() -> ! {
     }
 }
 
-/// Register `child`'s shared-trap-frame delegation handler: `handler` with its
-/// Notification cap at slot `notif_slot` in the handler's cap table. Used when
-/// the child has a trap-frame page bound (syscall delegation, delegated
-/// faults). Returns true on success. Fault supervision of tasks without a trap
-/// frame goes through the seL4 fault endpoint (`set_fault_endpoint`).
-pub fn set_handler(child: usize, handler: usize, notif_slot: i16) -> bool {
-    if child == 0 || child >= MAX_TASKS || handler == 0 || handler >= MAX_TASKS {
-        return false;
-    }
-    let _l = crate::sync::SCHED.lock();
-    if task(child).state == ST_UNUSED {
-        return false;
-    }
-    task_mut(child).handler_tid = handler as i16;
-    task_mut(child).handler_notif = notif_slot;
-    true
-}
-
-/// Clear a task's trap-frame delegation handler binding.
-pub fn clear_handler(child: usize) {
-    if child == 0 || child >= MAX_TASKS { return; }
-    let _l = crate::sync::SCHED.lock();
-    let t = task_mut(child);
-    t.handler_tid = -1;
-    t.handler_notif = -1;
-}
-
 /// Register (or clear, ep_id=0) the fault endpoint of task `tid` (seL4
 /// TCB.SetFaultEndpoint). Caller holds SCHED via the wrapper.
 pub fn set_fault_endpoint(child: usize, ep_id: u64) -> bool {
@@ -1648,18 +1608,28 @@ pub fn route_timeout_fault_locked(c: usize) -> bool {
 /// capability installed on the receiving handler's TCB. Returns true if
 /// delivered/queued (caller parks the task).
 fn route_fault_to_endpoint(c: usize, addr: u64, rip: u64, err: u64) -> bool {
+    let kind = if addr != 0 { 1u64 } else { 2u64 };
+    route_to_fault_endpoint(c, kind, addr, rip, err)
+}
+
+/// Deliver a fault-endpoint message of `kind` (1=VM fault, 2=user exception,
+/// 3=delegated syscall) as a one-shot IPC Call, parking `c` awaiting the
+/// handler's reply. Caller holds nothing; takes SCHED internally.
+fn route_to_fault_endpoint(c: usize, kind: u64, addr: u64, rip: u64, err: u64) -> bool {
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(c);
     let ep_id = t.fault_ep;
     if ep_id == 0 { return false; }
     if crate::object::endpoint_index(ep_id).is_none() { return false; }
-    t.fault_addr = addr;
-    t.fault_rip = rip;
-    t.fault_err = err;
+    if kind != 3 {
+        t.fault_addr = addr;
+        t.fault_rip = rip;
+        t.fault_err = err;
+    }
     t.faulting = true;
     t.call_seq = t.call_seq.wrapping_add(1);
     let mut msg = Msg::empty();
-    msg.words[0] = if addr != 0 { 1 } else { 2 };
+    msg.words[0] = kind;
     msg.words[1] = addr;
     msg.words[2] = rip;
     msg.words[3] = err;
@@ -1710,43 +1680,7 @@ pub fn fault_current(addr: u64, rip: u64, err: u64) {
             return;
         }
     }
-    let mut delegated = false;
-    if c != 0 && task(c).trap_frame != 0 {
-        // Shared-trap-frame delegation: park the task and signal its delegation
-        // handler's Notification (the trap frame itself was written by the arch
-        // shim before calling here).
-        let _l = crate::sync::SCHED.lock();
-        let sup = task(c).handler_tid;
-        let nslot = task(c).handler_notif;
-        if sup >= 0 && nslot >= 0 {
-            if let Some(nc) = task(sup as usize).caps.get(nslot as usize) {
-                if let crate::cap::ObjKind::Notification(nid) = nc.kind {
-                    dequeue_from_eps_locked(c);
-                    let t = task_mut(c);
-                    t.state = ST_FAULTED;
-                    t.fault_addr = addr;
-                    t.fault_rip = rip;
-                    t.fault_err = err;
-                    if let Some(w) = crate::object::notify(nid) {
-                        let st = task_mut(w);
-                        if st.state == ST_BLOCKED {
-                            st.state = ST_RUNNABLE;
-                            rq_enqueue_locked(w);
-                        }
-                    }
-                    delegated = true;
-                }
-            }
-        }
-    }
-    if delegated {
-        // Park: switch to another task. If the supervisor later resumes us, this
-        // returns and we fall back through the trap handler to `iretq`, which
-        // re-executes the faulting instruction now that memory is fixed.
-        schedule();
-        return;
-    }
-    // No supervisor: kill only this task (the system keeps running).
+    // No fault endpoint: kill only this task (the system keeps running).
     {
         let _l = crate::sync::SCHED.lock();
         if c != 0 {
@@ -1774,161 +1708,87 @@ pub fn fault_current(addr: u64, rip: u64, err: u64) {
     }
 }
 
-/// Shared trap-frame page layout: the kernel writes the arch TrapFrame (up to
-/// TRAP_WORDS u64 words) at the start of the bound Frame, plus a header:
-///   [0..TRAP_WORDS)  arch TrapFrame words (opaque; GPR/PC layout is arch-defined)
-///   [32]             event kind: 1 = syscall, 2 = fault
-///   [33]             fault addr (fault only)
-///   [34]             fault err  (fault only)
-///   [35]             fault pc   (fault only)
-/// The handler (a user-space server holding the same Frame cap) reads the event,
-/// edits registers in place, and resumes the task via TCB.Resume.
-pub const TF_EVENT: usize = 48;
-pub const TF_FAULT_ADDR: usize = 49;
-pub const TF_FAULT_ERR: usize = 50;
-pub const TF_FAULT_PC: usize = 51;
-/// Total u64 words used in the shared trap-frame page (max arch TrapFrame + header).
-pub const TF_PAGE_WORDS: usize = 64;
-pub const TF_EVENT_SYSCALL: u64 = 1;
-pub const TF_EVENT_FAULT: u64 = 2;
+/// seL4 fault-endpoint message kinds (word 0 of the fault Call message).
+pub const FAULT_KIND_VM: u64 = 1;
+pub const FAULT_KIND_USER: u64 = 2;
+/// Delegated syscall delivered on the fault endpoint (OS-server protocol).
+pub const FAULT_KIND_SYSCALL: u64 = 3;
 
-/// True if `tid` has a shared trap-frame page bound (syscall delegation).
+/// True if `tid` has syscall delegation enabled (`TCB_SET_DELEGATE`).
 pub fn is_delegated(tid: usize) -> bool {
-    tid != 0 && tid < MAX_TASKS && task(tid).trap_frame != 0
+    tid != 0 && tid < MAX_TASKS && task(tid).delegating
 }
 
-/// Bind (or clear, phys=0) the shared trap-frame page for `tid`.
-pub fn set_trap_frame(tid: usize, phys: u64) -> bool {
+/// Enable/disable syscall delegation for `tid` (routes the task's syscalls to
+/// its fault endpoint as kind-3 fault messages; requires a fault endpoint).
+pub fn set_delegating(tid: usize, on: bool) -> bool {
     if tid == 0 || tid >= MAX_TASKS { return false; }
     let _l = crate::sync::SCHED.lock();
-    task_mut(tid).trap_frame = phys & !0xfff;
+    if task(tid).state == ST_UNUSED { return false; }
+    let t = task_mut(tid);
+    t.delegating = on;
+    if !on { t.regs_valid = false; }
     true
 }
 
-/// Write the arch trap frame words + event header into `tid`'s shared trap page.
-fn write_trap_page(tid: usize, phys: u64, words: &[u64], event: u64, fault: Option<(u64,u64,u64)>) {
-    let n = crate::arch::TRAP_WORDS.min(words.len());
-    let p = phys as *mut u64;
-    unsafe {
-        for i in 0..n { core::ptr::write_volatile(p.add(i), words[i]); }
-        core::ptr::write_volatile(p.add(TF_EVENT), event);
-        let (a, e, pc) = fault.unwrap_or((0, 0, 0));
-        core::ptr::write_volatile(p.add(TF_FAULT_ADDR), a);
-        core::ptr::write_volatile(p.add(TF_FAULT_ERR), e);
-        core::ptr::write_volatile(p.add(TF_FAULT_PC), pc);
-    }
-}
-
-/// Read the arch trap frame words back out of `tid`'s shared trap page.
-fn read_trap_page(phys: u64, words: &mut [u64]) {
-    let n = crate::arch::TRAP_WORDS.min(words.len());
-    let p = phys as *const u64;
-    unsafe {
-        for i in 0..n { words[i] = core::ptr::read_volatile(p.add(i)); }
-    }
-}
-
-/// Called from the arch syscall shim when the running task has a shared trap
-/// frame. Writes the frame + event into the shared page, parks the task, and
-/// signals the supervisor's notification. Returns true if parked.
+/// Called from the arch syscall shim when the running task has delegation
+/// enabled. Saves the register context into the TCB and delivers it to the
+/// fault endpoint as a kind-3 Call, parking the task until the handler replies
+/// (SYS_REPLY). Returns true if parked.
 pub fn delegate_syscall_park(words: &[u64]) -> bool {
     let c = cur();
     if c == 0 { return false; }
-    let _l = crate::sync::SCHED.lock();
-    let t = task(c);
-    let phys = t.trap_frame;
-    if phys == 0 { return false; }
-    let sup = t.handler_tid;
-    let nslot = t.handler_notif;
-    if sup < 0 || nslot < 0 { return false; }
-    let nid = match task(sup as usize).caps.get(nslot as usize) {
-        Some(nc) => match nc.kind { crate::cap::ObjKind::Notification(id) => id, _ => return false },
-        None => return false,
-    };
-    write_trap_page(c, phys, words, TF_EVENT_SYSCALL, None);
-    dequeue_from_eps_locked(c);
-    task_mut(c).state = ST_UNIX_SYSCALL;
-    signal_notif_locked(nid);
-    true
-}
-
-fn signal_notif_locked(nid: u64) {
-    if let Some(w) = crate::object::notify(nid) {
-        let st = task_mut(w);
-        if st.state == ST_BLOCKED {
-            st.state = ST_RUNNABLE;
-            rq_enqueue_locked(w);
-        }
+    let n = crate::arch::TRAP_WORDS.min(words.len());
+    // Save the frame and advance the PC past the syscall instruction (riscv
+    // ecall saves mepc AT the ecall; x86/aarch64 LEN is 0).
+    let mut regs = [0u64; crate::arch::TRAP_WORDS];
+    for i in 0..n { regs[i] = words[i]; }
+    let pi = crate::arch::UNIX_PC_IDX;
+    if pi < regs.len() { regs[pi] = regs[pi].wrapping_add(crate::arch::UNIX_SYSCALL_LEN); }
+    if task(c).fault_ep == 0 { return false; }
+    {
+        let _l = crate::sync::SCHED.lock();
+        let t = task_mut(c);
+        t.regs = regs;
+        t.regs_valid = true;
     }
+    let rip = if pi < regs.len() { regs[pi] } else { 0 };
+    route_to_fault_endpoint(c, FAULT_KIND_SYSCALL, 0, rip, 0)
 }
 
-/// Resume a task parked in ST_UNIX_SYSCALL (syscall delegation): reload the
-/// arch trap frame from its shared page (the handler edited it in place),
-/// advance the saved PC past the syscall instruction, and enqueue it.
-pub fn resume_delegated(tid: usize) -> bool {
-    if tid == 0 || tid >= MAX_TASKS { return false; }
-    let _l = crate::sync::SCHED.lock();
-    let t = task_mut(tid);
-    if t.state != ST_UNIX_SYSCALL { return false; }
-    let phys = t.trap_frame;
-    if phys != 0 {
-        let mut w = [0u64; TF_PAGE_WORDS];
-        read_trap_page(phys, &mut w);
-        let pi = crate::arch::UNIX_PC_IDX;
-        if pi < w.len() {
-            w[pi] = w[pi].wrapping_add(crate::arch::UNIX_SYSCALL_LEN);
-        }
-        let n = crate::arch::TRAP_WORDS.min(w.len());
-        let p = phys as *mut u64;
-        unsafe { for i in 0..n { core::ptr::write_volatile(p.add(i), w[i]); } }
-    }
-    t.state = ST_RUNNABLE;
-    t.blk_kind = 0;
-    rq_enqueue_locked(tid);
-    true
-}
-
-/// Called from the arch fault shim when the faulting task has a shared trap
-/// frame: write the interrupted frame + fault event into the shared page, then
-/// park the task via the normal fault-delegation path (which notifies the
-/// supervisor).
+/// Called from the arch fault shim: save the interrupted register context into
+/// the TCB, then route the fault to the fault endpoint (kind 1/2).
 pub fn delegate_fault_park(words: &[u64], addr: u64, rip: u64, err: u64) {
     let c = cur();
-    if c != 0 {
-        let phys = task(c).trap_frame;
-        if phys != 0 {
-            write_trap_page(c, phys, words, TF_EVENT_FAULT, Some((addr, err, rip)));
-        }
+    if c == 0 { return; }
+    let n = crate::arch::TRAP_WORDS.min(words.len());
+    {
+        let _l = crate::sync::SCHED.lock();
+        let t = task_mut(c);
+        for i in 0..n { t.regs[i] = words[i]; }
+        t.regs_valid = true;
     }
     fault_current(addr, rip, err);
 }
 
-/// Resume a faulted task: reload the trap frame from the shared page (the
-/// handler may have edited registers/PC) and enqueue it.
-pub fn resume_delegated_fault(tid: usize) -> bool {
+/// Write `n` words into `tid`'s TCB register context (seL4 WriteRegisters).
+/// Seeds a fresh task (before its first start) or edits a parked one.
+pub fn write_delegated_frame(tid: usize, words: &[u64], n: usize) -> bool {
     if tid == 0 || tid >= MAX_TASKS { return false; }
+    let k = core::cmp::min(n, crate::arch::TRAP_WORDS).min(words.len());
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(tid);
-    if t.state != ST_FAULTED { return false; }
-    // Do NOT advance the PC: the handler either fixed the faulting page (re-execute
-    // the instruction) or wrote a new PC into the shared frame, which the arch
-    // shim reloads on resume (seL4: Resume uses the TCB register context as-is).
-    t.state = ST_RUNNABLE;
-    t.blk_kind = 0;
-    rq_enqueue_locked(tid);
+    for i in 0..k { t.regs[i] = words[i]; }
+    t.regs_valid = true;
     true
 }
 
-/// Write `n` words into `tid`'s shared trap-frame page (seL4 WriteRegisters).
-/// Returns false if the task has no shared trap frame.
-pub fn write_delegated_frame(tid: usize, words: &[u64], n: usize) -> bool {
-    if tid == 0 || tid >= MAX_TASKS { return false; }
-    let phys = task(tid).trap_frame;
-    if phys == 0 { return false; }
-    let k = core::cmp::min(n, crate::arch::TRAP_WORDS).min(words.len());
-    let p = phys as *mut u64;
-    unsafe { for i in 0..k { core::ptr::write_volatile(p.add(i), words[i]); } }
-    true
+/// The arch register context of a delegated/faulted task (seL4 ReadRegisters).
+pub fn delegated_frame(tid: usize) -> Option<[u64; crate::arch::TRAP_WORDS]> {
+    if tid == 0 || tid >= MAX_TASKS { return None; }
+    let t = task(tid);
+    if !t.regs_valid && t.state != ST_FAULTED && !t.faulting && !t.delegating { return None; }
+    Some(t.regs)
 }
 
 /// The user TLS base of `tid` (seL4 TCB_GetTLSBase analogue).
@@ -1942,17 +1802,6 @@ pub fn task_exit_code_opt(tid: usize) -> Option<u64> {
     if tid == 0 || tid >= MAX_TASKS { return None; }
     let t = task(tid);
     if t.state == ST_DEAD { Some(t.exit_code as u64) } else { None }
-}
-
-/// The arch trap frame words of a delegated task (for the shim to apply on
-/// resume). Reads the shared page.
-pub fn delegated_frame(tid: usize) -> Option<[u64; TF_PAGE_WORDS]> {
-    if tid == 0 || tid >= MAX_TASKS { return None; }
-    let phys = task(tid).trap_frame;
-    if phys == 0 { return None; }
-    let mut w = [0u64; TF_PAGE_WORDS];
-    read_trap_page(phys, &mut w);
-    Some(w)
 }
 
 /// Read fault info of a parked ST_FAULTED task: (addr, rip, err). Returns false
@@ -2095,10 +1944,6 @@ fn kill_children_locked(tid: usize) {
 pub fn resume_task(tid: usize) -> bool {
     if tid == 0 || tid >= MAX_TASKS {
         return false;
-    }
-    {
-        let st = task(tid).state;
-        if st == ST_UNIX_SYSCALL { return resume_delegated(tid); }
     }
     let _l = crate::sync::SCHED.lock();
     // Fault-endpoint parked task: revoke the handler's reply capability for

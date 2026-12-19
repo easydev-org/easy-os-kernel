@@ -214,8 +214,8 @@ impl TrapFrame {
     #[inline] pub fn set_x(&mut self, n: usize, v: u64) { if n >= 1 && n <= 31 { self.regs[n - 1] = v; } }
 }
 
-fn trapwords_rv(f: &TrapFrame) -> [u64; crate::sched::TF_PAGE_WORDS] {
-    let mut w = [0u64; crate::sched::TF_PAGE_WORDS];
+fn trapwords_rv(f: &TrapFrame) -> [u64; crate::arch::TRAP_WORDS] {
+    let mut w = [0u64; crate::arch::TRAP_WORDS];
     for i in 0..31 { w[i] = f.regs[i]; }
     w[31] = f.mepc;
     w[32] = f.mstatus;
@@ -281,14 +281,10 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
     let is_user_fault = matches!(cause, 12 | 13 | 15) || cause == 2; // inst/load/store/page fault
     if is_user_fault && (f.mstatus & (3 << 11)) == 0 {
         let tid = crate::sched::cur_tid();
-        if crate::sched::is_delegated(tid) {
-            let w = trapwords_rv(f);
-            crate::sched::delegate_fault_park(&w, far, f.mepc, cause);
-            if let Some(sw) = crate::sched::delegated_frame(tid) {
-                words_apply_rv(f, &sw);
-            }
-        } else {
-            crate::sched::fault_current(far, f.mepc, cause);
+        let w = trapwords_rv(f);
+        crate::sched::delegate_fault_park(&w, far, f.mepc, cause);
+        if let Some(sw) = crate::sched::delegated_frame(tid) {
+            words_apply_rv(f, &sw);
         }
         return f;
     }

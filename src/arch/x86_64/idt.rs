@@ -312,14 +312,10 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
                 serial::write_str(" rflags="); serial::write_hex(f.rflags);
                 serial::write_str(" (user) -> delegate/kill task\n");
                 crate::vmm::dump_exit_log();
-                if sched::is_delegated(crate::sched::cur_tid()) {
-                    let w = trapwords(f);
-                    sched::delegate_fault_park(&w, 0, f.rip, f.error);
-                    if let Some(sw) = sched::delegated_frame(crate::sched::cur_tid()) {
-                        words_apply(f, &sw);
-                    }
-                } else {
-                    sched::fault_current(0, f.rip, f.error);
+                let w = trapwords(f);
+                sched::delegate_fault_park(&w, 0, f.rip, f.error);
+                if let Some(sw) = sched::delegated_frame(crate::sched::cur_tid()) {
+                    words_apply(f, &sw);
                 }
                 return;
             }
@@ -388,17 +384,17 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
 
 /// Parse a user grant descriptor array into a Plan. Returns None if malformed.
 
-fn trapwords(f: &TrapFrame) -> [u64; crate::sched::TF_PAGE_WORDS] {
+fn trapwords(f: &TrapFrame) -> [u64; crate::arch::TRAP_WORDS] {
     // Copy the TrapFrame as raw u64 words. Field order matches the struct layout
-    // (see TrapFrame); indices used by delegation live in crate::arch::LINUX_*.
+    // (see TrapFrame); indices used by delegation live in crate::arch::UNIX_*.
     let p = f as *const TrapFrame as *const u64;
-    let mut w = [0u64; crate::sched::TF_PAGE_WORDS];
-    for i in 0..22 { w[i] = unsafe { core::ptr::read(p.add(i)) }; }
+    let mut w = [0u64; crate::arch::TRAP_WORDS];
+    for i in 0..crate::arch::TRAP_WORDS { w[i] = unsafe { core::ptr::read(p.add(i)) }; }
     w
 }
 fn words_apply(f: &mut TrapFrame, w: &[u64]) {
     let p = f as *mut TrapFrame as *mut u64;
-    for i in 0..22 { if i < w.len() { unsafe { core::ptr::write(p.add(i), w[i]) }; } }
+    for i in 0..crate::arch::TRAP_WORDS { if i < w.len() { unsafe { core::ptr::write(p.add(i), w[i]) }; } }
 }
 
 fn syscall(f: &mut TrapFrame) {
@@ -438,14 +434,10 @@ fn user_exception(f: &mut TrapFrame) {
     serial::write_hex(f.error);
     serial::write_str("\n");
     if f.cs & 3 == 3 {
-        if sched::is_delegated(crate::sched::cur_tid()) {
-            let w = trapwords(f);
-            sched::delegate_fault_park(&w, 0, f.rip, f.error);
-            if let Some(sw) = sched::delegated_frame(crate::sched::cur_tid()) {
-                words_apply(f, &sw);
-            }
-        } else {
-            sched::fault_current(0, f.rip, f.error);
+        let w = trapwords(f);
+        sched::delegate_fault_park(&w, 0, f.rip, f.error);
+        if let Some(sw) = sched::delegated_frame(crate::sched::cur_tid()) {
+            words_apply(f, &sw);
         }
     } else {
         serial::write_str("[mk]   (kernel) -> halt\n");
@@ -466,14 +458,10 @@ fn page_fault(f: &mut TrapFrame) {
         // it has one (which may fix memory and resume), else kill only this task.
         // A delegated task's trap frame is first written into its shared page so
         // the handler sees the faulting context and can fix it (pager).
-        if sched::is_delegated(crate::sched::cur_tid()) {
-            let w = trapwords(f);
-            sched::delegate_fault_park(&w, cr2, f.rip, f.error);
-            if let Some(sw) = sched::delegated_frame(crate::sched::cur_tid()) {
-                words_apply(f, &sw);
-            }
-        } else {
-            sched::fault_current(cr2, f.rip, f.error);
+        let w = trapwords(f);
+        sched::delegate_fault_park(&w, cr2, f.rip, f.error);
+        if let Some(sw) = sched::delegated_frame(crate::sched::cur_tid()) {
+            words_apply(f, &sw);
         }
     } else {
         serial::write_str(" (kernel) -> halt\n");

@@ -106,8 +106,6 @@ pub const TCB_M_CAP_GET_AFFINITY: u32 = 23;   // () -> core (0xff = pooled)
 pub const TCB_M_CAP_SET_AFFINITY: u32 = 24;   // (core)
 pub const TCB_M_CAP_SET_SPACE: u32 = 25;      // (vspace cap slot)
 /// Tcb-cap authorized seL4 TCB operations on the bound task:
-pub const TCB_M_CAP_SET_TRAP_FRAME: u32 = 26; // (frame cap slot; u64::MAX clears)
-pub const TCB_M_CAP_SET_HANDLER: u32 = 27;    // (notif cap slot; u64::MAX clears)
 pub const TCB_M_CAP_READ_REGS: u32 = 28;      // (out ptr, count) -> nwords
 pub const TCB_M_CAP_WRITE_REGS: u32 = 29;     // (in ptr, count) -> nwords
 pub const TCB_M_CAP_SAVE_CALLER: u32 = 30;    // () -> reply cap slot in caller
@@ -143,7 +141,6 @@ pub const TCB_M_SET_TIMEOUT_ENDPOINT: u32 = 70;
 /// Remaining MCS budget ticks of a task's scheduling context (diagnostic).
 pub const TCB_M_SC_REMAINING: u32 = 71; // (tid, endpoint cap slot; u64::MAX clears)
 /// Register an Endpoint as a TCB's fault endpoint (seL4 TCB_SetFaultEndpoint).
-pub const TCB_M_RESUME_WAIT: u32 = 60;
 pub const TCB_M_THREAD_CREATE: u32 = 16;
 pub const TCB_M_THREAD_PARK: u32 = 17;
 pub const TCB_M_THREAD_UNPARK: u32 = 18;
@@ -159,8 +156,6 @@ pub const TCB_M_MAP_INTO: u32 = 34;
 pub const TCB_M_SPAWN: u32 = 35;
 // seL4-style minimal task/delegation mechanism (shared trap frame + handler).
 pub const TCB_M_CREATE: u32 = 50;        // (vspace cap, entry, stack, arg) -> tid
-pub const TCB_M_SET_TRAP_FRAME: u32 = 51; // (tid, frame cap) bind shared trap-frame page
-pub const TCB_M_SET_HANDLER: u32 = 52;    // (tid, notif cap) handler notification
 pub const TCB_M_SET_TLS: u32 = 53;        // (tid, tls base)
 pub const TCB_M_RESUME: u32 = 54;         // (tid) resume delegated syscall/fault
 pub const TCB_M_SET_SPACE: u32 = 55;      // (tid, vspace cap) switch a task's address space
@@ -168,6 +163,7 @@ pub const TCB_M_SET_SPACE: u32 = 55;      // (tid, vspace cap) switch a task's a
 pub const TCB_M_READ_REGS: u32 = 56;      // (tid, out ptr, count) -> nwords copied
 pub const TCB_M_WRITE_REGS: u32 = 57;     // (tid, in ptr, count) -> nwords written
 pub const TCB_M_GET_TLS: u32 = 58;        // (tid) -> tls base / u64::MAX
+pub const TCB_M_SET_DELEGATE: u32 = 75;  // (tid, on) route syscalls to fault endpoint
 pub const TCB_M_TASK_EXIT_CODE: u32 = 59; // (tid) -> exit code / u64::MAX if alive
 
 pub const VSPACE_M_MAP: u32 = 10;      // (frame cap, va, rights)
@@ -285,6 +281,7 @@ pub const OP_CALL_STATUS: u64 = 121;
 pub const OP_TASK_ALIVE: u64 = 122;
 pub const OP_NOTIFY_TRY: u64 = 123;
 pub const OP_TASK_STATE: u64 = 124;
+pub const OP_TCB_SET_DELEGATE: u64 = 211;
 pub const OP_SPAWN_SUSPEND: u64 = 125;
 pub const OP_TASK_START: u64 = 126;
 pub const OP_CAP_COPY_NAMED: u64 = 127;
@@ -307,8 +304,6 @@ pub const OP_TCB_CONFIGURE: u64 = 95;
 pub const OP_SC_CONFIGURE: u64 = 96;
 pub const OP_TCB_BIND_RUN: u64 = 97;
 pub const OP_TCB_CREATE: u64 = 140;
-pub const OP_TCB_SET_TRAP_FRAME: u64 = 141;
-pub const OP_TCB_SET_HANDLER: u64 = 142;
 pub const OP_TCB_SET_TLS: u64 = 143;
 pub const OP_TCB_RESUME: u64 = 144;
 pub const OP_TCB_SET_SPACE: u64 = 145;
@@ -321,7 +316,6 @@ pub const OP_TCB_TASK_EXIT_CODE: u64 = 151;
 /// seL4 ReplyRecv analogue for the trap-frame delegation protocol: resume a
 /// parked client and block the server on its handler notification in ONE invoke
 /// (removes a scheduler round-trip per delegated syscall).
-pub const OP_TCB_RESUME_WAIT: u64 = 152;
 pub const OP_VSPACE_SPLIT: u64 = 153;
 pub const OP_SET_AFFINITY: u64 = 154;
 pub const OP_CPU_COUNT: u64 = 155;
@@ -362,8 +356,6 @@ pub const OP_TCB_CAP_GET_AFFINITY: u64 = 189;
 pub const OP_TCB_CAP_SET_AFFINITY: u64 = 190;
 pub const OP_CAP_KIND: u64 = 191;
 pub const OP_TCB_CAP_SET_SPACE: u64 = 192;
-pub const OP_TCB_CAP_SET_TRAP_FRAME: u64 = 193;
-pub const OP_TCB_CAP_SET_HANDLER: u64 = 194;
 pub const OP_TCB_CAP_READ_REGS: u64 = 195;
 pub const OP_TCB_CAP_WRITE_REGS: u64 = 196;
 pub const OP_TCB_CAP_SAVE_CALLER: u64 = 197;
@@ -622,15 +614,13 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             TCB_M_TASK_RESUME => op(tid, OP_TASK_RESUME, a1, 0, 0, 0, 0),
             TCB_M_FAULT_INFO => op(tid, OP_FAULT_INFO, a1, a2, 0, 0, 0),
             TCB_M_CREATE => op(tid, OP_TCB_CREATE, a1, a2, a3, a4, 0),
-            TCB_M_SET_TRAP_FRAME => op(tid, OP_TCB_SET_TRAP_FRAME, a1, a2, 0, 0, 0),
-            TCB_M_SET_HANDLER => op(tid, OP_TCB_SET_HANDLER, a1, a2, 0, 0, 0),
             TCB_M_SET_TLS => op(tid, OP_TCB_SET_TLS, a1, a2, 0, 0, 0),
             TCB_M_RESUME => op(tid, OP_TCB_RESUME, a1, 0, 0, 0, 0),
-            TCB_M_RESUME_WAIT => op(tid, OP_TCB_RESUME_WAIT, a1, a2, 0, 0, 0),
             TCB_M_SET_SPACE => op(tid, OP_TCB_SET_SPACE, a1, a2, 0, 0, 0),
             TCB_M_READ_REGS => op(tid, OP_TCB_READ_REGS, a1, a2, a3, 0, 0),
             TCB_M_WRITE_REGS => op(tid, OP_TCB_WRITE_REGS, a1, a2, a3, 0, 0),
             TCB_M_GET_TLS => op(tid, OP_TCB_GET_TLS, a1, 0, 0, 0, 0),
+            TCB_M_SET_DELEGATE => op(tid, OP_TCB_SET_DELEGATE, a1, a2, 0, 0, 0),
             TCB_M_TASK_EXIT_CODE => op(tid, OP_TCB_TASK_EXIT_CODE, a1, 0, 0, 0, 0),
             TCB_M_MAP_INTO => op(tid, OP_MAP_INTO, a1, a2, a3, 0, 0),
             TCB_M_SPAWN => op(tid, OP_SPAWN, a1, a2, 0, 0, 0),
@@ -690,8 +680,6 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_GET_AFFINITY) => op(tid, OP_TCB_CAP_GET_AFFINITY, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_AFFINITY) => op(tid, OP_TCB_CAP_SET_AFFINITY, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_SPACE) => op(tid, OP_TCB_CAP_SET_SPACE, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_TRAP_FRAME) => op(tid, OP_TCB_CAP_SET_TRAP_FRAME, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_HANDLER) => op(tid, OP_TCB_CAP_SET_HANDLER, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_READ_REGS) => op(tid, OP_TCB_CAP_READ_REGS, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_WRITE_REGS) => op(tid, OP_TCB_CAP_WRITE_REGS, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SAVE_CALLER) => op(tid, OP_TCB_CAP_SAVE_CALLER, slot as u64, 0, 0, 0, 0),
@@ -779,6 +767,15 @@ fn unknown_method(m: u32) -> u64 {
 /// Operation implementations (one arm per kernel operation).
 /// Resolve a Tcb cap slot to (tcb object id, bound task tid) when the cap has
 /// WRITE and the Tcb object is bound to a live task.
+/// True if `caller` is the fault-endpoint handler currently servicing `target`
+/// (target parked on a one-shot reply to caller). seL4 grants the fault
+/// handler TCB register access through the reply capability, not parentage.
+fn fault_handler_for(caller: usize, target: usize) -> bool {
+    if target == 0 || target >= sched::MAX_TASKS { return false; }
+    let t = sched::task_ref(target);
+    t.faulting && t.call_server == caller as i16
+}
+
 fn tcb_cap_target(tid: usize, slot: u64) -> Option<(u64, usize)> {
     let c = unsafe { sched::task_mut_ref(tid).caps.get(slot as usize) }?;
     if !c.rights.contains(crate::cap::Rights::WRITE) { return None; }
@@ -1979,31 +1976,6 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 _ => u64::MAX,
             }
         }
-        OP_TCB_CAP_SET_TRAP_FRAME => {
-            // a0 = Tcb cap slot, a1 = caller's Frame cap slot (u64::MAX clears).
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
-            if a1 == u64::MAX { sched::set_trap_frame(target, 0); return 0; }
-            match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::Frame(fid) => match crate::object::frame_info(fid) {
-                        Some(phys) => { if sched::set_trap_frame(target, phys) { 0 } else { u64::MAX } }
-                        None => u64::MAX,
-                    },
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_TCB_CAP_SET_HANDLER => {
-            // a0 = Tcb cap slot, a1 = caller's Notification cap slot (u64::MAX clears).
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
-            if a1 == u64::MAX {
-                sched::clear_handler(target);
-                0
-            } else if sched::set_handler(target, tid, a1 as i16) {
-                0
-            } else { u64::MAX }
-        }
         OP_TCB_CAP_READ_REGS => {
             let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
             let n = core::cmp::min(a2 as usize, crate::arch::TRAP_WORDS);
@@ -2020,7 +1992,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
             let n = core::cmp::min(a2 as usize, crate::arch::TRAP_WORDS);
             if n == 0 { return 0; }
-            let mut w = [0u64; sched::TF_PAGE_WORDS];
+            let mut w = [0u64; crate::arch::TRAP_WORDS];
             if !read_user_words(tid, a1, n, &mut w) { return u64::MAX; }
             if sched::write_delegated_frame(target, &w, n) { n as u64 } else { u64::MAX }
         }
@@ -3100,52 +3072,13 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 None => u64::MAX,
             }
         }
-        OP_TCB_SET_TRAP_FRAME => {
-            // a0 = tid, a1 = Frame cap slot (u64::MAX clears). Bind a shared trap
-            // frame page: syscalls/faults of the task are delegated to the handler.
+        OP_TCB_SET_DELEGATE => {
+            // a0 = tid, a1 = 0/1: enable (or clear) syscall delegation. When on,
+            // the task's syscalls are saved into its TCB register context and
+            // delivered to its fault endpoint as kind-3 fault messages.
             let target = a0 as usize;
             if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) { return u64::MAX; }
-            if a1 == u64::MAX {
-                sched::set_trap_frame(target, 0);
-                return 0;
-            }
-            match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::Frame(fid) => match crate::object::frame_info(fid) {
-                        Some(phys) => { if sched::set_trap_frame(target, phys) { 0 } else { u64::MAX } }
-                        None => u64::MAX,
-                    },
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_TCB_SET_HANDLER => {
-            // a0 = tid, a1 = caller's Notification cap slot. Registers the caller
-            // as the task's shared-trap-frame delegation handler (handler_tid/
-            // handler_notif): delegated syscalls/faults park the task and signal
-            // this Notification. Fault supervision of tasks without a trap frame
-            // uses the seL4 fault endpoint (TCB_SET_FAULT_ENDPOINT).
-            // a1 is a slot in the CALLER's cap table that will later be resolved
-            // to a Notification when the task faults/delegates: it must name a
-            // Notification cap the caller holds with signal authority
-            // (WRITE/RECV/SEND/GRANT), otherwise the binding could target a
-            // non-Notification or a read-only cap.
-            let target = a0 as usize;
-            let nslot = a1 as i16;
-            if target == 0 || target >= sched::MAX_TASKS || nslot < 0 { return u64::MAX; }
-            if !may_control(tid, target) { return u64::MAX; }
-            match unsafe { sched::task_mut_ref(tid).caps.get(nslot as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE)
-                    || c.rights.contains(crate::cap::Rights::RECV)
-                    || c.rights.contains(crate::cap::Rights::SEND)
-                    || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
-                    crate::cap::ObjKind::Notification(_) => {}
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            }
-            if sched::set_handler(target, tid, nslot) { 0 } else { u64::MAX }
+            if sched::set_delegating(target, a1 != 0) { 0 } else { u64::MAX }
         }
         OP_TCB_SET_TLS => {
             // a0 = tid, a1 = TLS base (x86 FS_BASE / aarch64 TPIDR_EL0 / riscv tp).
@@ -3165,27 +3098,6 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             if !is_handler && !may_control(tid, target) { return 0; }
             if sched::resume_task(target) { 1 } else { 0 }
         }
-        OP_TCB_RESUME_WAIT => {
-            // a0 = tid (client to resume), a1 = caller's Notification cap slot.
-            // Resume the client and atomically block on the handler notification
-            // (seL4 ReplyRecv shape: the server spends one invoke, not three, per
-            // delegated event). Returns the pending notification bits, or u64::MAX
-            // if the client could not be resumed / the cap is not a Notification.
-            let target = a0 as usize;
-            if !may_control(tid, target) { return u64::MAX; }
-            let slot = a1 as usize;
-            let nid = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ)
-                    || c.rights.contains(crate::cap::Rights::RECV)
-                    || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
-                    crate::cap::ObjKind::Notification(id) => id,
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            if !sched::resume_task(target) { return u64::MAX; }
-            sched::wait_notification(nid)
-        }
         OP_TCB_SET_SPACE => {
             // a0 = tid, a1 = VSpace cap slot: switch a task's address space.
             let target = a0 as usize;
@@ -3203,9 +3115,9 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_TCB_READ_REGS => {
             // a0 = tid, a1 = caller out ptr, a2 = count (<= TRAP_WORDS).
-            // Reads the task's shared trap-frame page (seL4 TCB.ReadRegisters).
+            // Reads the task's TCB register context (seL4 TCB.ReadRegisters).
             let target = a0 as usize;
-            if !may_control(tid, target) { return u64::MAX; }
+            if !may_control(tid, target) && !fault_handler_for(tid, target) { return u64::MAX; }
             let n = core::cmp::min(a2 as usize, crate::arch::TRAP_WORDS);
             if n == 0 { return 0; }
             match sched::delegated_frame(target) {
@@ -3219,10 +3131,10 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_TCB_WRITE_REGS => {
             // a0 = tid, a1 = caller in ptr, a2 = count (<= TRAP_WORDS).
             let target = a0 as usize;
-            if !may_control(tid, target) { return u64::MAX; }
+            if !may_control(tid, target) && !fault_handler_for(tid, target) { return u64::MAX; }
             let n = core::cmp::min(a2 as usize, crate::arch::TRAP_WORDS);
             if n == 0 { return 0; }
-            let mut w = [0u64; sched::TF_PAGE_WORDS];
+            let mut w = [0u64; crate::arch::TRAP_WORDS];
             if !read_user_words(tid, a1, n, &mut w) { return u64::MAX; }
             if sched::write_delegated_frame(target, &w, n) { n as u64 } else { u64::MAX }
         }

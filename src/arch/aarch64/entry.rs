@@ -242,8 +242,8 @@ pub extern "C" fn ap_entry_arm(core: u64) -> ! {
     crate::sched::ap_scheduler_loop(c);
 }
 
-fn trapwords_arm(f: &TrapFrame) -> [u64; crate::sched::TF_PAGE_WORDS] {
-    let mut w = [0u64; crate::sched::TF_PAGE_WORDS];
+fn trapwords_arm(f: &TrapFrame) -> [u64; crate::arch::TRAP_WORDS] {
+    let mut w = [0u64; crate::arch::TRAP_WORDS];
     for i in 0..31 { w[i] = f.x[i]; }
     w[31] = f.elr;
     w[32] = f.spsr;
@@ -274,14 +274,10 @@ pub extern "C" fn svc_handler(f: &mut TrapFrame) -> *mut TrapFrame {
         let far: u64;
         unsafe { core::arch::asm!("mrs {}, far_el1", out(reg) far, options(nomem, nostack)); }
         let tid = crate::sched::cur_tid();
-        if crate::sched::is_delegated(tid) {
-            let w = trapwords_arm(f);
-            crate::sched::delegate_fault_park(&w, far, f.elr, esr);
-            if let Some(sw) = crate::sched::delegated_frame(tid) {
-                words_apply_arm(f, &sw);
-            }
-        } else {
-            crate::sched::fault_current(far, f.elr, esr);
+        let w = trapwords_arm(f);
+        crate::sched::delegate_fault_park(&w, far, f.elr, esr);
+        if let Some(sw) = crate::sched::delegated_frame(tid) {
+            words_apply_arm(f, &sw);
         }
         return f as *mut TrapFrame;
     }
