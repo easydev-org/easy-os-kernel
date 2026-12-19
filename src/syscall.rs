@@ -1450,6 +1450,10 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let mut m = sched::Msg::one(a1);
             if a2 != u64::MAX {
                 if let Some(c) = unsafe { sched::task_mut_ref(tid).caps.get(a2 as usize) } {
+                    // seL4 Grant rule: NBSend capability transfer requires GRANT
+                    // on the source capability (consistent with SYS_SEND /
+                    // SYS_SEND_CAPS / SYS_CALLV).
+                    if !c.rights.contains(crate::cap::Rights::GRANT) { return u64::MAX; }
                     m.xfer.push(c);
                 }
             }

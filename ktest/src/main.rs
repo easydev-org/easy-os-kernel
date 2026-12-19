@@ -1082,6 +1082,35 @@ unsafe fn main() -> ! {
         while SHARED_BUF[7] == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
         check(delivered && SHARED_BUF[7] == 1 && SHARED_BUF[6] == 0x99, "epsem_nbsend_delivered");
         let _ = invoke1(inv_root(TCB_TASK_KILL), tr);
+        // NBSend capability transfer obeys the Grant rule: a cap without GRANT is
+        // refused (u64::MAX), a cap with GRANT is delivered to a waiting receiver.
+        {
+            let sp_ng = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
+            check(sp_ng != u64::MAX, "epsem_nbsend_grant_create");
+            let ng = invoke1(inv(sp_ng, CAP_DERIVE), R_READ | R_WRITE);
+            check(ng != u64::MAX, "epsem_nbsend_grant_derive_no_grant");
+            // No receiver is needed: the GRANT check happens before delivery, so
+            // a no-GRANT cap is refused with u64::MAX (not 1).
+            check(invoke2(inv(ep_nb, EP_NB_SEND), 0x88, ng) == u64::MAX, "epsem_nbsend_no_grant_refused");
+            let wg = invoke1(inv(sp_ng, CAP_DERIVE), R_READ | R_WRITE | R_GRANT);
+            check(wg != u64::MAX, "epsem_nbsend_grant_derive_grant");
+            // With a receiver waiting, the GRANT cap is delivered (return 0).
+            SHARED_WORD = nb_id;
+            let tg2 = new_thread(blocked_recv_thread as usize as u64);
+            check(wait_blocked(tg2), "epsem_nbsend_grant_recv_parked");
+            let _ = invoke3(inv(ep_nb, CAP_COPY), tg2, R_RECV, 0);
+            SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
+            thread_unpark(tg2);
+            let mut sp2 = 0u64;
+            let mut ok = false;
+            while sp2 < 200_000 {
+                let r = invoke2(inv(ep_nb, EP_NB_SEND), 0x66, wg);
+                if r == 0 { ok = true; break; }
+                sys0(SYS_YIELD); sp2 += 1;
+            }
+            check(ok, "epsem_nbsend_grant_delivered");
+            let _ = invoke1(inv_root(TCB_TASK_KILL), tg2);
+        }
 
         // CancelBadgedSends: two sender threads queue with different badges;
         // cancelling badge 0xBEEF wakes only that one (its SEND returns).

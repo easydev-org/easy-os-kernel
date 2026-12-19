@@ -466,7 +466,8 @@ its previous contents.
     a CNode are ordinary children in the global derivation tree.
   - **Grant rule for IPC capability transfer (seL4 `Grant`).** Transferring a
     capability over IPC (`SYS_SEND_CAPS`, `SYS_CALLV` in_caps, `SYS_SEND` cap
-    argument) requires the GRANT right on the source capability; otherwise the
+    argument, `EP_M_NB_SEND` cap argument) requires the GRANT right on the
+    source capability; otherwise the
     syscall fails (`u64::MAX`) and nothing is sent. Derived caps without GRANT
     can be used locally but not delegated.
   - **Capability-authorized object destruction.** `OBJ_DESTROY` (root method 41)
