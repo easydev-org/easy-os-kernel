@@ -14,8 +14,6 @@
 //!   aarch64: x8=num,  x0..x4              = a0..a4, result in x0
 //!   riscv64: a7=num,  a0..a4              = a0..a4, result in a0
 //!
-//! Legacy ABI v1 numbers are kept as thin aliases in `dispatch_legacy` so an
-//! old binary still works while the tree migrates; they are not part of v2.
 
 use core::sync::atomic::Ordering;
 use crate::sched;

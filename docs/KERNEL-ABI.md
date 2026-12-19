@@ -1004,7 +1004,6 @@ its previous contents.
 - `SharedRegion(id)` — contiguous N-page region (DMA rings, big buffers).
 - `Notification(id)` — wake-up primitive; may be bound to an IRQ.
 - `Device(id)` — a device MMIO window (ring-3 driver maps it via `SYS_DEVICE_MAP`).
-- `Block(id)`, `Net(id)` — legacy device tags (kept for compatibility).
 - `ClockPage` — kernel-updated read-only time page (vDSO-style).
 - `Frame(u64)` — reserved.
 
