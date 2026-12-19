@@ -2598,6 +2598,33 @@ unsafe fn main() -> ! {
     check(invoke1(inv_root(TCB_TICKS_RUN), tid_tls) != u64::MAX, "ticks_run");
     // Bind retyped TCB+SC to this task and query ticks.
     check(invoke2(inv(tcb, TCB_BIND_RUN), sc, tid_tls) == 0, "tcb_bind_run");
+    // TCB_BIND_RUN requires WRITE on both the Tcb cap and the SC cap: a READ-only
+    // derived copy is refused.
+    {
+        let ut_m = invoke1(inv_root(UNTYPED_CREATE), 16);
+        let tcb_m = invoke3(inv(ut_m, UNTYPED_RETYPE), 0, RT_TCB, 0);
+        let sc_m = invoke3(inv(ut_m, UNTYPED_RETYPE), 9 * FRAME_SIZE_4K, RT_SC, 0);
+        check(tcb_m != u64::MAX && sc_m != u64::MAX, "bindrun_rights_objects");
+        let tcb_m_ro = invoke1(inv(tcb_m, CAP_DERIVE), R_READ);
+        let sc_m_ro = invoke1(inv(sc_m, CAP_DERIVE), R_READ);
+        check(tcb_m_ro != u64::MAX && sc_m_ro != u64::MAX, "bindrun_rights_derive_ro");
+        check(invoke2(inv(tcb_m_ro, TCB_BIND_RUN), sc_m, tid_tls) == u64::MAX,
+              "bindrun_rights_tcb_ro_refused");
+        check(invoke2(inv(tcb_m, TCB_BIND_RUN), sc_m_ro, tid_tls) == u64::MAX,
+              "bindrun_rights_sc_ro_refused");
+    }
+    // SET_FAULT_ENDPOINT requires SEND (or GRANT) on the Endpoint cap.
+    {
+        let ep_fr = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        check(ep_fr != u64::MAX, "faultep_rights_ep_create");
+        // Derive a RECV-only cap (no SEND, no GRANT): not usable as a fault endpoint.
+        let ep_fr_ro = invoke1(inv(ep_fr, CAP_DERIVE), R_RECV);
+        check(ep_fr_ro != u64::MAX, "faultep_rights_ep_derive_ro");
+        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_tls, ep_fr_ro) == u64::MAX,
+              "faultep_rights_ro_refused");
+        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_tls, u64::MAX) == 0,
+              "faultep_rights_clear_ok");
+    }
     check(invoke1(inv_root(TCB_DISABLE_FPU), 0) == 0, "disable_fpu_self");
     // Deleting a TCB object finalises the thread bound to it (seL4 TCB
     // finalise): the bound task is killed and its caps referencing the TCB are

@@ -1525,13 +1525,14 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 if sched::set_timeout_endpoint(target, 0) { 0 } else { u64::MAX }
             } else {
                 match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
-                    Some(c) => match c.kind {
+                    Some(c) if c.rights.contains(crate::cap::Rights::SEND)
+                        || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
                         crate::cap::ObjKind::Endpoint(eid) => {
                             if sched::set_timeout_endpoint(target, eid) { 0 } else { u64::MAX }
                         }
                         _ => u64::MAX,
                     },
-                    None => u64::MAX,
+                    _ => u64::MAX,
                 }
             }
         }
@@ -1543,13 +1544,14 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 if sched::set_fault_endpoint(target, 0) { 0 } else { u64::MAX }
             } else {
                 match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
-                    Some(c) => match c.kind {
+                    Some(c) if c.rights.contains(crate::cap::Rights::SEND)
+                        || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
                         crate::cap::ObjKind::Endpoint(eid) => {
                             if sched::set_fault_endpoint(target, eid) { 0 } else { u64::MAX }
                         }
                         _ => u64::MAX,
                     },
-                    None => u64::MAX,
+                    _ => u64::MAX,
                 }
             }
         }
@@ -1844,7 +1846,8 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                                 Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0 | Rights::SEND.0 | Rights::RECV.0),
                             crate::cap::ObjKind::Notification(_) =>
                                 Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0 | Rights::RECV.0),
-                            crate::cap::ObjKind::Reply(_) | crate::cap::ObjKind::CNode(_) =>
+                            crate::cap::ObjKind::Reply(_) | crate::cap::ObjKind::CNode(_)
+                            | crate::cap::ObjKind::Tcb(_) | crate::cap::ObjKind::SchedContext(_) =>
                                 Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0),
                             _ => Rights(Rights::READ.0 | Rights::WRITE.0),
                         };
@@ -2465,10 +2468,13 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // scheduling context from the SC object and records the TCB) — proving
             // the retyped objects actually govern a running task.
             if !may_control(tid, a2 as usize) { return u64::MAX; }
-            let tcb_kind = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) }
-                .map(|c| c.kind);
-            let sc_kind = unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) }
-                .map(|c| c.kind);
+            let tcb_cap = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) };
+            let sc_cap = unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) };
+            let tcb_ok = tcb_cap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)).unwrap_or(false);
+            let sc_ok = sc_cap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)).unwrap_or(false);
+            if !tcb_ok || !sc_ok { return u64::MAX; }
+            let tcb_kind = tcb_cap.map(|c| c.kind);
+            let sc_kind = sc_cap.map(|c| c.kind);
             match (tcb_kind, sc_kind) {
                 (Some(crate::cap::ObjKind::Tcb(tcb_id)), Some(crate::cap::ObjKind::SchedContext(sc_id))) => {
                     if sched::bind_tcb_sc(tcb_id, sc_id, a2 as usize) { 0 } else { u64::MAX }
@@ -3083,11 +3089,13 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             if !may_control(tid, target) { return u64::MAX; }
             let slot = a1 as usize;
             let nid = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
+                Some(c) if c.rights.contains(crate::cap::Rights::READ)
+                    || c.rights.contains(crate::cap::Rights::RECV)
+                    || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
                     crate::cap::ObjKind::Notification(id) => id,
                     _ => return u64::MAX,
                 },
-                None => return u64::MAX,
+                _ => return u64::MAX,
             };
             if !sched::resume_task(target) { return u64::MAX; }
             sched::wait_notification(nid)

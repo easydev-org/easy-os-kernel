@@ -495,6 +495,10 @@ its previous contents.
     `MSR_PASSTHRU`/`SETESI`/`SETGPR`/`SETMSRSHADOW` and READ for `VMREAD`/
     `EXITINFO`/`CAPMSR`/`GETGPR`. A READ-only derived capability can observe but
     not mutate.
+  - **TCB endpoint-binding and bind-run rights.** `TCB_SET_FAULT_ENDPOINT` and
+    `TCB_SET_TIMEOUT_ENDPOINT` require SEND (or GRANT) on the Endpoint cap;
+    `TCB_BIND_RUN` requires WRITE on both the Tcb and SchedContext caps;
+    `TCB_RESUME_WAIT` requires READ/RECV (or GRANT) on the Notification cap.
   - **`TCB_MAP_INTO` is rights-bounded (seL4 Page_Map).** Mapping a SharedPage
     into a supervised task's VSpace requires READ on the SharedPage cap and
     grants WRITE in the target only if the cap carries WRITE (a READ-only cap
