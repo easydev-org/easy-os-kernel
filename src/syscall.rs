@@ -223,7 +223,6 @@ pub const VCPU_M_SETGPR: u32 = 18;
 pub const VCPU_M_TRAPIO: u32 = 19;
 pub const VCPU_M_MSR_PASSTHRU: u32 = 20;
 pub const VCPU_M_SETMSRSHADOW: u32 = 21;
-pub const OBJ_M_CREATE: u32 = 40;
 pub const OBJ_M_DESTROY: u32 = 41;
 pub const OBJ_M_MSG_BADGE: u32 = 42;
 pub const OBJ_M_MSR: u32 = 43;
@@ -253,7 +252,6 @@ pub const OP_UNMAP_FRAME: u64 = 99;
 pub const OP_VSPACE_MAP: u64 = 100;
 pub const OP_VSPACE_UNMAP: u64 = 101;
 pub const OP_UNTYPED_SPLIT: u64 = 102;
-pub const OP_OBJ_CREATE: u64 = 20;
 pub const OP_OBJ_DESTROY: u64 = 21;
 pub const OP_CAP_COUNT: u64 = 22;
 pub const OP_SHARED_MAP: u64 = 24;
@@ -607,7 +605,6 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             CAP_M_FIND_NAME => op(tid, OP_CAP_FIND_NAME, a1, a2, a3, 0, 0),
             CAP_M_LAST => op(tid, OP_CAP_LAST, 0, 0, 0, 0, 0),
             CAP_M_COUNT => op(tid, OP_CAP_COUNT, 0, 0, 0, 0, 0),
-            OBJ_M_CREATE => op(tid, OP_OBJ_CREATE, a1, a2, a3, 0, 0),
             OBJ_M_DESTROY => op(tid, OP_OBJ_DESTROY, a1, 0, 0, 0, 0),
             OBJ_M_MSG_BADGE => op(tid, OP_MSG_BADGE, 0, 0, 0, 0, 0),
             // Forward both argument words: a1 = selector (0 read / 1 write),
@@ -838,50 +835,6 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             };
             sched::send(tid, ep, word, cap);
             0
-        }
-        OP_OBJ_CREATE => {
-            // a0 = type (0 endpoint, 1 shared page, 5 notification, 6 frame,
-            // 7 vspace), a1 = rights. Creates the object AND installs a cap in the
-            // caller's table, returning the cap slot (or u64::MAX on failure).
-            let ty = match a0 {
-                0 => crate::object::ObjType::Endpoint,
-                5 => crate::object::ObjType::Notification,
-                6 => crate::object::ObjType::Frame,
-                7 => crate::object::ObjType::VSpace,
-                8 => crate::object::ObjType::Reply,
-                9 => crate::object::ObjType::CNode,
-                10 => crate::object::ObjType::IrqHandler,
-                _ => crate::object::ObjType::SharedPage,
-            };
-            let rights = crate::cap::Rights(a1 as u8);
-            match crate::object::create(ty) {
-                Some(id) => {
-                    let kind = match ty {
-                        crate::object::ObjType::Endpoint => crate::cap::ObjKind::Endpoint(id),
-                        crate::object::ObjType::SharedPage => crate::cap::ObjKind::SharedPage(id),
-                        crate::object::ObjType::Device => crate::cap::ObjKind::Device(id),
-                        crate::object::ObjType::SharedRegion => crate::cap::ObjKind::SharedRegion(id),
-                        crate::object::ObjType::Notification => crate::cap::ObjKind::Notification(id),
-                        crate::object::ObjType::Untyped => crate::cap::ObjKind::Untyped(id),
-                        crate::object::ObjType::Frame => crate::cap::ObjKind::Frame(id),
-                        crate::object::ObjType::Tcb => crate::cap::ObjKind::Tcb(id),
-                        crate::object::ObjType::SchedContext => crate::cap::ObjKind::SchedContext(id),
-                        crate::object::ObjType::VSpace => crate::cap::ObjKind::VSpace(id),
-                        crate::object::ObjType::Vcpu => crate::cap::ObjKind::Vcpu(id),
-                        crate::object::ObjType::Reply => crate::cap::ObjKind::Reply(id),
-                        crate::object::ObjType::CNode => crate::cap::ObjKind::CNode(id),
-                        crate::object::ObjType::IrqHandler => crate::cap::ObjKind::IrqHandler(id),
-                    };
-                    match unsafe { sched::task_mut_ref(tid).caps.mint(kind, rights, 0) } {
-                        Some(slot) => {
-                            unsafe { sched::task_mut_ref(tid).last_obj = id };
-                            slot as u64
-                        }
-                        None => u64::MAX,
-                    }
-                }
-                None => u64::MAX,
-            }
         }
         OP_OBJ_DESTROY => {
             // rdi = object id (or a cap slot whose capability references the
@@ -1773,10 +1726,11 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_UNTYPED_RETYPE => {
             // rdi = untyped cap slot, rsi = byte offset, rdx = type
-            // (0 = Frame, 1 = TCB, 2 = SchedContext). Carves one page-sized object
-            // and installs a capability to it in the caller (needs the untyped
-            // with WRITE). TCB/SchedContext are first-class objects retyped from
-            // untyped, exactly like seL4.
+            // (0 = Frame, 1 = TCB, 2 = SchedContext, 3 = VSpace, 4 = Endpoint,
+            // 5 = Notification, 6 = Reply, 7 = CNode, 8 = SharedPage,
+            // 9 = IrqHandler). Carves one page-sized object and installs a
+            // capability to it in the caller (needs the untyped with WRITE).
+            // Every kernel object is retyped from untyped, exactly like seL4.
             let slot = a0 as usize;
             let off = a1;
             let ty = a2;
@@ -1841,24 +1795,19 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         .map(|id| (id, crate::cap::ObjKind::Reply(id))),
                     7 => crate::object::untyped_retype_ep_notif(uid, cur_off, crate::object::ObjType::CNode)
                         .map(|id| (id, crate::cap::ObjKind::CNode(id))),
+                    8 => crate::object::untyped_retype_ep_notif(uid, cur_off, crate::object::ObjType::SharedPage)
+                        .map(|id| (id, crate::cap::ObjKind::SharedPage(id))),
+                    9 => crate::object::untyped_retype_ep_notif(uid, cur_off, crate::object::ObjType::IrqHandler)
+                        .map(|id| (id, crate::cap::ObjKind::IrqHandler(id))),
                     _ => crate::object::untyped_retype_frame_sized(uid, cur_off, fsize)
                         .map(|id| (id, crate::cap::ObjKind::Frame(id))),
                 };
                 match carved {
                     Some((_id, kind)) => {
-                        // seL4 Retype yields a capability with full rights
-                        // (including GRANT) for the new object; Endpoint /
-                        // Notification need GRANT to be delegable at all.
-                        let r = match kind {
-                            crate::cap::ObjKind::Endpoint(_) =>
-                                Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0 | Rights::SEND.0 | Rights::RECV.0),
-                            crate::cap::ObjKind::Notification(_) =>
-                                Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0 | Rights::RECV.0),
-                            crate::cap::ObjKind::Reply(_) | crate::cap::ObjKind::CNode(_)
-                            | crate::cap::ObjKind::Tcb(_) | crate::cap::ObjKind::SchedContext(_) =>
-                                Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0),
-                            _ => Rights(Rights::READ.0 | Rights::WRITE.0),
-                        };
+                        // seL4 Untyped_Retype yields a capability with full
+                        // rights (including GRANT); callers weaken it with
+                        // CAP_DERIVE / CAP_MUTATE as needed.
+                        let r = Rights::ALL;
                         match unsafe { sched::task_mut_ref(tid).caps.mint(kind, r, 0) } {
                             Some(s) => { if first == u64::MAX { first = s as u64; } }
                             None => return if first == u64::MAX { u64::MAX } else { first },

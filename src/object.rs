@@ -1327,7 +1327,8 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
 /// (Untyped_Revoke / destroy reclaim path).
 pub fn untyped_retype_ep_notif(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64> {
     if ty != ObjType::Endpoint && ty != ObjType::Notification
-        && ty != ObjType::Reply && ty != ObjType::CNode { return None; }
+        && ty != ObjType::Reply && ty != ObjType::CNode
+        && ty != ObjType::SharedPage && ty != ObjType::IrqHandler { return None; }
     let (base, len) = untyped_info(untyped_id)?;
     if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len {
         return None;
@@ -1346,6 +1347,10 @@ pub fn untyped_retype_ep_notif(untyped_id: u64, offset: u64, ty: ObjType) -> Opt
         reserve_one_obj();
         for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
+                // SharedPage needs a unique user VA slot (same rule as create_full);
+                // IrqHandler retyped from untyped defaults to IRQ line 0.
+                let vslot = if ty == ObjType::SharedPage { alloc_va_slot() } else { 0 };
+                let irq0 = if ty == ObjType::IrqHandler { 0u8 } else { 255u8 };
                 (*objs())[i] = Entry {
                     live: true,
                     ty,
@@ -1354,9 +1359,9 @@ pub fn untyped_retype_ep_notif(untyped_id: u64, offset: u64, ty: ObjType) -> Opt
                     mmio_len: 0,
                     pending: 0,
                     waiter: -1, bound_tcb: -1,
-                    irq: 255,
+                    irq: irq0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: vslot, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                 if ty == ObjType::Endpoint {
                     if !ensure_epq(i) { free_obj_slot(i); return None; }
                     let q = alloc_ep_queue();
@@ -2425,7 +2430,8 @@ pub fn destroy(id: u64) -> usize {
             // the whole untyped range can be retyped again (seL4 Untyped_Revoke).
             ObjType::Tcb => 1 + (crate::sched::KSTACK + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE,
             ObjType::SchedContext => 1,
-            ObjType::Endpoint | ObjType::Notification | ObjType::Reply | ObjType::CNode => 1,
+            ObjType::Endpoint | ObjType::Notification | ObjType::Reply | ObjType::CNode
+            | ObjType::SharedPage | ObjType::IrqHandler => 1,
             _ => (region_len as usize + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE,
         };
         for p in 0..pages {

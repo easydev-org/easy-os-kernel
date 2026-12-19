@@ -81,7 +81,6 @@ TCB selector for task-control, object-creation and cap-table methods.
 | `0x1006` | `CAP_FIND_NAME` | kind_tag, name_hash |
 | `0x1008` | `CAP_LAST` | — |
 | `0x1009` | `CAP_COUNT` | — |
-| 40 | `OBJ_CREATE` | type (0 ep, 1 page, 5 notif, 6 frame, 7 vspace), rights |
 | 41 | `OBJ_DESTROY` | objid (0 = last created) |
 | 42 | `OBJ_MSG_BADGE` | — |
 | 43 | `OBJ_MSR` | write?, msr \| value<<32 (write) |
@@ -131,7 +130,7 @@ TCB selector for task-control, object-creation and cap-table methods.
 | VSpace | 14 | `VSPACE_SPLIT` | vaddr (split 2 MiB/1 GiB leaf one level) |
 | Frame | 10 | `FRAME_MAP` | — |
 | Frame | 11 | `FRAME_UNMAP` | — |
-| Untyped | 10 | `UNTYPED_RETYPE` | byte offset, type (0 frame,1 tcb,2 sc,3 vspace) |
+| Untyped | 10 | `UNTYPED_RETYPE` | byte offset, type (0 frame, 1 tcb, 2 schedcontext, 3 vspace, 4 endpoint, 5 notification, 6 reply, 7 cnode, 8 sharedpage, 9 irqhandler), frame size, numObjects |
 | Untyped | 11 | `UNTYPED_SPLIT` | offset, pages |
 | SchedContext | 10 | `SC_CONFIGURE` | budget, period |
 | SharedRegion | 10 | `REGION_MAP` | — |
@@ -159,7 +158,7 @@ A task with a bound trap-frame page (`TCB_SET_TRAP_FRAME`) has its syscalls and
 faults delegated to a user-space handler (seL4-style: the kernel provides the
 mechanism, all OS policy is in the handler):
 
-- The handler creates a `Frame` (`OBJ_CREATE` type 6), maps it into itself,
+- The handler retypes a `Frame` from untyped (`UNTYPED_RETYPE` type 0), maps it into itself,
   binds it with `TCB_SET_TRAP_FRAME(tid, frame_cap)`, registers itself with
   `TCB_SET_HANDLER(tid, notif_cap)` and starts the task.
 - On a delegated syscall or fault the kernel writes the arch `TrapFrame` words
@@ -200,6 +199,17 @@ mechanism, all OS policy is in the handler):
   bits (easyrt `resume_and_wait`). A handler loop uses it instead of
   `TCB_RESUME` + `WAIT_NOTIFY` (one fewer syscall/scheduler round-trip per
   delegated event).
+
+## Object creation: Untyped_Retype only (seL4 model)
+
+There is no `OBJ_CREATE` root method: every kernel object (Frame, TCB,
+SchedContext, VSpace, Endpoint, Notification, Reply, CNode, SharedPage,
+IrqHandler) is carved from an Untyped region with `UNTYPED_RETYPE` (type 0..9,
+see the table above) and the retyped capability starts with ALL rights;
+`CAP_MUTATE` (0x100c) narrows rights. Device/Vcpu objects are obtained through
+their dedicated capability interfaces (`DEVICE_PLATFORM`, `VCPU_CREATE`).
+easyrt's `create_endpoint` / `create_notification` / `create_shared_page` /
+`frame_create` / `vspace_create` retype from per-arena untypeds internally.
 
 ## Large / huge pages (seL4-sized Frame objects)
 
@@ -272,7 +282,7 @@ instead of faulting in kernel mode.
 
 ## Ownership and lifetime
 
-- **Frame** is an independent object (`OBJ_CREATE` type 6 or untyped retype).
+- **Frame** is an independent object retyped from untyped (`UNTYPED_RETYPE` type 0).
   A VSpace does not own mapped Frames: destroying a VSpace frees only its
   page-table structure; a live Frame object's physical page is never freed by
   VSpace teardown. `destroy(Frame)` does NOT scan every task's page tables: if
@@ -456,7 +466,7 @@ its previous contents.
     for the duration of the Call (the caller is blocked awaiting the reply, so
     it cannot run without its SC) and returned to the caller on Reply (with the
     remaining budget the server did not use) — the seL4 MCS passive-server model.
-  - **CNode object (seL4 CNode).** `OBJ_CREATE` type 9 creates an object that
+  - **CNode object (seL4 CNode).** `UNTYPED_RETYPE` type 7 creates an object that
     owns its own capability table. Methods: `CNODE_M_COPY` (10, src slot, dst
     slot, rights — no amplification, needs GRANT), `CNODE_M_MINT` (11, src slot,
     dst slot, rights, badge), `CNODE_M_GET` (12, slot -> object id),
@@ -592,7 +602,7 @@ its previous contents.
     inherits a dead thread's object bindings.
   - **IRQHandler capability (seL4 IRQControl / IRQHandler).** Root method
     `IRQ_M_GET` (74, irq line) mints an `IrqHandler` object capability for one
-    IRQ line (or `OBJ_CREATE` type 10, default IRQ 0); `CAP_M_KIND` = 14.
+    IRQ line (or `UNTYPED_RETYPE` type 9, default IRQ 0); `CAP_M_KIND` = 14.
     Methods on the handler cap: `IRQ_H_BIND_NOTIFICATION` (10, caller's
     Notification cap slot — binds that Notification to the handler's IRQ line,
     replacing any prior notification on the line, and routes the x86 GSI) and

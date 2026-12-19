@@ -66,7 +66,6 @@ const CNODE_ROTATE: u32 = 16;
 const CNODE_MUTATE: u32 = 17;
 
 // Root methods
-const OBJ_CREATE: u32 = 40;
 const OBJ_DESTROY: u32 = 41;
 const OBJ_MSG_BADGE: u32 = 42;
 const OBJ_MSR: u32 = 43;
@@ -175,7 +174,7 @@ const VCPU_TRAPIO: u32 = 19;
 const VCPU_MSR_PASSTHRU: u32 = 20;
 const VCPU_SETMSRSHADOW: u32 = 21;
 
-// Object types for OBJ_CREATE
+// Object kinds (all kernel objects are retyped from untyped)
 const OT_ENDPOINT: u64 = 0;
 const OT_SHAREDPAGE: u64 = 1;
 const OT_NOTIFICATION: u64 = 5;
@@ -185,7 +184,7 @@ const OT_REPLY: u64 = 8;
 const OT_CNODE: u64 = 9;
 const OT_IRQHANDLER: u64 = 10;
 
-// Untyped retype types
+// Untyped retype types (seL4 Untyped_Retype)
 const RT_FRAME: u64 = 0;
 const RT_TCB: u64 = 1;
 const RT_SC: u64 = 2;
@@ -194,6 +193,8 @@ const RT_ENDPOINT: u64 = 4;
 const RT_NOTIFICATION: u64 = 5;
 const RT_REPLY: u64 = 6;
 const RT_CNODE: u64 = 7;
+const RT_SHAREDPAGE: u64 = 8;
+const RT_IRQHANDLER: u64 = 9;
 
 // Rights
 const R_READ: u64 = 1;
@@ -392,8 +393,57 @@ static mut RECV_BUF: [u64; 16] = [0; 16];
 static mut CAP_SLOTS: [u64; 16] = [0; 16];
 static mut REG_BUF: [u64; 64] = [0; 64];
 
+/// Create an object from untyped memory (seL4 Untyped_Retype) and then narrow
+/// the retyped capability to the requested rights with CAP_MUTATE.
 unsafe fn obj_create(ty: u64, rights: u64) -> u64 {
-    invoke2(inv_root(OBJ_CREATE), ty, rights)
+    let rt = match ty {
+        OT_ENDPOINT => RT_ENDPOINT,
+        OT_SHAREDPAGE => RT_SHAREDPAGE,
+        OT_NOTIFICATION => RT_NOTIFICATION,
+        OT_FRAME => RT_FRAME,
+        OT_VSPACE => RT_VSPACE,
+        OT_REPLY => RT_REPLY,
+        OT_CNODE => RT_CNODE,
+        OT_IRQHANDLER => RT_IRQHANDLER,
+        _ => return u64::MAX,
+    };
+    // Try bump-allocated untyped pages until a free page is found. Arenas are
+    // small (8/4/2/1 pages) so a fragmented PMM can still provide one. Each
+    // arena slot is checked to still be an Untyped cap (a later test may have
+    // destroyed/recycled the slot); a stale slot is replaced with a fresh arena.
+    const ARENA_PAGES: u64 = 8;
+    const MAX_ARENAS: usize = 256;
+    static mut ARENAS: [u64; MAX_ARENAS] = [u64::MAX; MAX_ARENAS];
+    static mut ACAP: [u64; MAX_ARENAS] = [0; MAX_ARENAS];
+    static mut CURSOR: usize = 0;
+    let total = MAX_ARENAS * (ARENA_PAGES as usize);
+    for _ in 0..total {
+        let idx = CURSOR;
+        CURSOR = (CURSOR + 1) % total;
+        let ai = idx / (ARENA_PAGES as usize);
+        let page = (idx % (ARENA_PAGES as usize)) as u64;
+        let stale = ARENAS[ai] == u64::MAX
+            || invoke1(inv(ARENAS[ai], CAP_KIND), ARENAS[ai]) != 7;
+        let u = if stale {
+            let mut nu = invoke1(inv_root(UNTYPED_CREATE), ARENA_PAGES);
+            let mut cap = ARENA_PAGES;
+            if nu == u64::MAX { nu = invoke1(inv_root(UNTYPED_CREATE), 4); cap = 4; }
+            if nu == u64::MAX { nu = invoke1(inv_root(UNTYPED_CREATE), 2); cap = 2; }
+            if nu == u64::MAX { nu = invoke1(inv_root(UNTYPED_CREATE), 1); cap = 1; }
+            if nu == u64::MAX { return u64::MAX; }
+            ARENAS[ai] = nu;
+            ACAP[ai] = cap;
+            nu
+        } else { ARENAS[ai] };
+        if page >= ACAP[ai] { continue; }
+        let c = invoke3(inv(u, UNTYPED_RETYPE), page * FRAME_SIZE_4K, rt, 0);
+        if c == u64::MAX { continue; }
+        if rights != 0 && invoke2(inv(c, CAP_MUTATE), rights, u64::MAX) != 0 {
+            return u64::MAX;
+        }
+        return c;
+    }
+    u64::MAX
 }
 unsafe fn cap_count() -> u64 { invoke0(inv_root(CAP_COUNT)) }
 unsafe fn thread_state(tid: u64) -> u64 {
