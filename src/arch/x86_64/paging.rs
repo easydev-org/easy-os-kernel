@@ -777,6 +777,7 @@ pub fn cr3_value(pml4: u64, pcid: u16) -> u64 {
 /// identity huge pages (not PMM-owned frames) and the shared clock page.
 pub fn free_user_space(pml4: u64) {
     let skip_frame = crate::clock::phys();
+    let owned = crate::object::owned_frame_ranges();
     unsafe {
         let pml4p = pml4 as *mut u64;
         for i4 in 0..512usize {
@@ -827,9 +828,7 @@ pub fn free_user_space(pml4: u64) {
                         if !kernel_slot
                             && frame != skip_frame
                             && !is_mmio
-                            && !crate::object::is_live_object_frame(frame)
-                            && !crate::object::is_region_frame(frame)
-                            && !crate::object::is_untyped_frame(frame)
+                            && !crate::object::frame_in_ranges(&owned, frame)
                         {
                             pmm::free_frame(frame);
                         }

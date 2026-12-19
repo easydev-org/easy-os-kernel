@@ -2510,6 +2510,90 @@ pub fn is_live_object_frame(frame: u64) -> bool {
     false
 }
 
+/// True if `frame` is owned by any live object (Frame, SharedPage, SharedRegion
+/// or Untyped backing range) and therefore must NOT be freed by page-table
+/// teardown. One pass over the object table instead of three separate scans
+/// (free_user_space calls this for every leaf PTE of a dying VSpace).
+pub fn frame_owned_by_object(frame: u64) -> bool {
+    let f = frame & !0xfff;
+    unsafe {
+        for i in 0..objs().len() {
+            let e = &(*objs())[i];
+            if !e.live || e.frame == 0 { continue; }
+            match e.ty {
+                ObjType::SharedPage => {
+                    if f == (e.frame & !0xfff) { return true; }
+                }
+                ObjType::Frame => {
+                    let sz = if e.frame_size != 0 { e.frame_size } else { FRAME_SIZE_SMALL };
+                    let b = e.frame & !0xfff;
+                    if f >= b && f < b + sz { return true; }
+                }
+                ObjType::SharedRegion | ObjType::Untyped => {
+                    let b = e.frame & !0xfff;
+                    if f >= b && f < b + e.mmio_len { return true; }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Snapshot of every physical range owned by a live object (Frame, SharedPage,
+/// SharedRegion, Untyped), sorted by base. Page-table teardown of a large
+/// VSpace then tests each leaf with a binary search instead of an O(objects)
+/// scan per leaf (O(leaves * objects) -> O(objects log objects + leaves log)).
+pub fn owned_frame_ranges() -> alloc::vec::Vec<(u64, u64)> {
+    let mut v: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+    unsafe {
+        for i in 0..objs().len() {
+            let e = &(*objs())[i];
+            if !e.live || e.frame == 0 { continue; }
+            match e.ty {
+                ObjType::SharedPage => {
+                    let b = e.frame & !0xfff;
+                    v.push((b, b + FRAME_SIZE_SMALL));
+                }
+                ObjType::Frame => {
+                    let sz = if e.frame_size != 0 { e.frame_size } else { FRAME_SIZE_SMALL };
+                    let b = e.frame & !0xfff;
+                    v.push((b, b + sz));
+                }
+                ObjType::SharedRegion | ObjType::Untyped => {
+                    let b = e.frame & !0xfff;
+                    if e.mmio_len != 0 { v.push((b, b + e.mmio_len)); }
+                }
+                _ => {}
+            }
+        }
+    }
+    v.sort_unstable();
+    // Merge overlapping/adjacent ranges.
+    let mut out: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+    for (b, e) in v {
+        if let Some(last) = out.last_mut() {
+            if b <= last.1 { if e > last.1 { last.1 = e; } continue; }
+        }
+        out.push((b, e));
+    }
+    out
+}
+
+/// True if `frame` lies in one of the sorted ranges from `owned_frame_ranges`.
+#[inline]
+pub fn frame_in_ranges(ranges: &[(u64, u64)], frame: u64) -> bool {
+    let f = frame & !0xfff;
+    let mut lo = 0usize;
+    let mut hi = ranges.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let (b, e) = ranges[mid];
+        if f < b { hi = mid; } else if f >= e { lo = mid + 1; } else { return true; }
+    }
+    false
+}
+
 /// True if `frame` lies inside an Untyped region (so it is owned by the untyped
 /// bitmap, NOT by a standalone PMM allocation). Page-table teardown must not call
 /// pmm::free_frame on such a page: doing so would hand an untyped-owned frame to
