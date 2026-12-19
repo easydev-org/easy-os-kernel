@@ -1779,7 +1779,12 @@ pub fn holds_obj_cap(tid: usize, id: u64) -> bool {
 pub fn unmap_frame_everywhere(frame: u64) -> usize {
     let mut n = 0;
     for i in 0..MAX_TASKS {
-        let cr3 = task(i).cr3;
+        let t = task(i);
+        // A DEAD/UNUSED task never runs again: its cr3 may already point at a
+        // VSpace whose page tables were freed (CNode_Delete on the server-held
+        // VSpace cap), so walking it here would dereference reclaimed pages.
+        if t.state == ST_DEAD || t.state == ST_UNUSED { continue; }
+        let cr3 = t.cr3;
         if cr3 != 0 {
             n += crate::arch::unmap_frame(cr3, frame);
         }
