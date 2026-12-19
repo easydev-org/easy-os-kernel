@@ -791,7 +791,13 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let cap = if a2 == u64::MAX {
                 None
             } else {
-                unsafe { sched::task_mut_ref(tid).caps.get(a2 as usize) }
+                match unsafe { sched::task_mut_ref(tid).caps.get(a2 as usize) } {
+                    Some(c) => {
+                        if !c.rights.contains(crate::cap::Rights::GRANT) { return u64::MAX; }
+                        Some(c)
+                    }
+                    None => None,
+                }
             };
             sched::send(tid, ep, word, cap);
             0
@@ -951,6 +957,10 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             for i in 0..count {
                 let slot = slots[i] as usize;
                 if let Some(c) = unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                    // seL4: transferring a capability over IPC requires the GRANT
+                    // right on the source capability (no amplification: the
+                    // receiver gets a cap no stronger than the source).
+                    if !c.rights.contains(crate::cap::Rights::GRANT) { return u64::MAX; }
                     // Capability transfer is a derivation too: record this cap's
                     // parent so revoking the sender's cap revokes the received one.
                     x.push(c);
@@ -1136,6 +1146,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 for i in 0..cap_n {
                     let slot = cs[i] as usize;
                     if let Some(c) = unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                        if !c.rights.contains(crate::cap::Rights::GRANT) { return u64::MAX; }
                         m.xfer.push(c);
                     }
                 }

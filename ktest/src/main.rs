@@ -450,7 +450,7 @@ pub extern "C" fn echo_server_mem(_arg: u64) -> ! {
         let rep = packed >> 32;
         loop {
             let w = sys1(SYS_RECV, req);
-            sys2(SYS_SEND, rep, w.wrapping_add(1));
+            sys3(SYS_SEND, rep, w.wrapping_add(1), u64::MAX);
         }
     }
 }
@@ -644,7 +644,7 @@ pub extern "C" fn blocked_send_thread(_arg: u64) -> ! {
     unsafe {
         thread_park();
         let ep = SHARED_WORD;
-        sys2(SYS_SEND, ep, 0x5A);
+        sys3(SYS_SEND, ep, 0x5A, u64::MAX);
         SHARED_BUF[6] = 1;
         loop { sys0(SYS_YIELD); }
     }
@@ -674,7 +674,7 @@ pub extern "C" fn send_one_thread(_arg: u64) -> ! {
     unsafe {
         thread_park();
         let ep = SHARED_WORD;
-        sys2(SYS_SEND, ep, 0xBEEF_0000);
+        sys3(SYS_SEND, ep, 0xBEEF_0000, u64::MAX);
         loop { sys0(SYS_YIELD); }
     }
 }
@@ -1033,7 +1033,7 @@ unsafe fn main() -> ! {
     let c2 = invoke3(inv(ep_rep, CAP_COPY), tid, R_SEND | R_RECV, 0);
     check(c1 != u64::MAX && c2 != u64::MAX, "cap_copy_to_thread");
     check(thread_unpark(tid) != u64::MAX, "thread_unpark");
-    sys2(SYS_SEND, req_id, 41);
+    sys3(SYS_SEND, req_id, 41, u64::MAX);
     let r = sys1(SYS_RECV, rep_id);
     check(r == 42, "endpoint_send_recv_roundtrip");
     check(invoke1(inv_root(TCB_TASK_KILL), tid) == 0, "thread_kill");
@@ -1183,7 +1183,7 @@ unsafe fn main() -> ! {
             thread_unpark(tr);
             let mut spins = 0u64;
             while thread_state(tr) != TASK_BLOCKED && spins < 5000 { sys0(SYS_YIELD); spins += 1; }
-            sys2(SYS_SEND, lid, 50);
+            sys3(SYS_SEND, lid, 50, u64::MAX);
             spins = 0;
             while SHARED_BUF[7] == 0 && spins < 20000 { sys0(SYS_YIELD); spins += 1; }
             check(SHARED_BUF[7] == 1 && SHARED_BUF[6] == 50, "endpoint_many_roundtrip");
@@ -1303,7 +1303,9 @@ unsafe fn main() -> ! {
     let tc = new_thread(send_caps_thread as usize as u64);
     check(wait_blocked(tc), "send_caps_thread_parked");
     let _ = invoke3(inv(ep_cap, CAP_COPY), tc, R_SEND, 0);
-    let _ = invoke2(inv(sp_cap, CAP_COPY_NAMED), tc, R_READ | R_WRITE | (hsp << 32));
+    // The sender intends to TRANSFER this cap over IPC, so the granted cap must
+    // carry GRANT (seL4: transfer requires the Grant right on the source cap).
+    let _ = invoke2(inv(sp_cap, CAP_COPY_NAMED), tc, R_READ | R_WRITE | R_GRANT | (hsp << 32));
     thread_unpark(tc);
     let cw = sys1(SYS_RECV, ep_capid);
     check(cw == 0xCAFE, "send_caps_word");
@@ -1337,7 +1339,7 @@ unsafe fn main() -> ! {
         for k in 0..8usize {
             let h = fnv1a(b"xfer8-sp") ^ (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             CAP_SLOTS[k] = h;
-            if invoke2(inv(sps[k], CAP_COPY_NAMED), t8, R_READ | R_WRITE | (h << 32)) == u64::MAX { granted = false; }
+            if invoke2(inv(sps[k], CAP_COPY_NAMED), t8, R_READ | R_WRITE | R_GRANT | (h << 32)) == u64::MAX { granted = false; }
         }
         // Wait: CAP_SLOTS[k] must be set BEFORE spawning the thread reads them.
         // (We set them above before thread_unpark, which is what triggers the run.)
@@ -1356,6 +1358,37 @@ unsafe fn main() -> ! {
         }
         check(found == 8, "xfer8_all_8_transferred");
         let _ = invoke1(inv_root(TCB_TASK_KILL), t8);
+    }
+
+    // 4d3) seL4 Grant rule: transferring a capability over IPC requires the
+    //      GRANT right on the source capability (SYS_SEND_CAPS / SYS_CALLV /
+    //      SYS_SEND cap transfer refuse a cap lacking GRANT).
+    {
+        let ep_g = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let ep_gid = invoke0(inv(ep_g, CAP_OBJID));
+        let sp_g = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
+        check(ep_g != u64::MAX && sp_g != u64::MAX, "grant_xfer_create");
+        // Derive a copy WITHOUT GRANT (R_READ|R_WRITE only).
+        let no_grant = invoke1(inv(sp_g, CAP_DERIVE), R_READ | R_WRITE);
+        check(no_grant != u64::MAX, "grant_xfer_derive_no_grant");
+        // Sending the no-GRANT cap via SYS_SEND_CAPS must be refused (u64::MAX).
+        let slots = [no_grant];
+        let r1 = sys4(SYS_SEND_CAPS, ep_gid, 0x1111, (&raw const slots) as u64, 1);
+        check(r1 == u64::MAX, "grant_xfer_send_caps_refused");
+        // Sending a cap WITH GRANT still works.
+        let with_grant = invoke1(inv(sp_g, CAP_DERIVE), R_READ | R_WRITE | R_GRANT);
+        check(with_grant != u64::MAX, "grant_xfer_derive_with_grant");
+        let slots2 = [with_grant];
+        // Spawn a receiver so the send is accepted; then read the word back.
+        SHARED_WORD = ep_gid;
+        let tg = new_thread(blocked_recv_thread as usize as u64);
+        check(tg != 0 && tg != u64::MAX && wait_blocked(tg), "grant_xfer_recv_parked");
+        let _ = invoke3(inv(ep_g, CAP_COPY), tg, R_RECV | R_GRANT, 0);
+        SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
+        thread_unpark(tg);
+        let r2 = sys4(SYS_SEND_CAPS, ep_gid, 0x2222, (&raw const slots2) as u64, 1);
+        check(r2 == 0, "grant_xfer_send_caps_with_grant_ok");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), tg);
     }
 
     // 5) Call/Reply (one-shot reply binding) across a server thread.
@@ -2153,7 +2186,7 @@ unsafe fn main() -> ! {
         thread_unpark(tre);
         let mut spins = 0u64;
         while thread_state(tre) != TASK_BLOCKED && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
-        check(sys2(SYS_SEND, epu_id, 0x77) == 0, "retype_ep_send");
+        check(sys3(SYS_SEND, epu_id, 0x77, u64::MAX) == 0, "retype_ep_send");
         spins = 0;
         while SHARED_BUF[7] == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
         check(SHARED_BUF[7] == 1 && SHARED_BUF[6] == 0x77, "retype_ep_roundtrip");
@@ -3125,7 +3158,7 @@ pub extern "C" fn xrev_thread(_arg: u64) -> ! {
             if w == 1 { break; }
         }
         // Tell parent we are ready for the revoke race window.
-        sys2(SYS_SEND, ep, 2);
+        sys3(SYS_SEND, ep, 2, u64::MAX);
         loop { sys1(SYS_SLEEP, 10); }
     }
 }
@@ -3162,9 +3195,9 @@ pub extern "C" fn attack_thread(_arg: u64) -> ! {
         let rs = invoke1(inv_root(TCB_TASK_RESUME), 1);
         let ok = k == u64::MAX && h == u64::MAX && tf == u64::MAX && tl == u64::MAX && rs == u64::MAX;
         if ok {
-            sys2(SYS_SEND, ep, 0x600D);
+            sys3(SYS_SEND, ep, 0x600D, u64::MAX);
         } else {
-            sys2(SYS_SEND, ep, 0xBAD);
+            sys3(SYS_SEND, ep, 0xBAD, u64::MAX);
         }
         loop { sys0(SYS_YIELD); }
     }
