@@ -179,7 +179,7 @@ by adding methods or writing ring-3 servers, not by growing the syscall table.
   objects with a lifecycle (`object::create` / `object::destroy`). Destroying an
   object revokes every capability that references it across *all* task tables —
   the "object lifetime + revoke" half of the capability design, exercised from
-  user space via `SYS_OBJ_CREATE` / `SYS_OBJ_DESTROY`.
+  user space via `SYS_INVOKE` (Untyped_Retype / CAP_M_DELETE).
 - **Derivation tree + recursive revoke (M9):** every capability records the slot
   it was derived from (`parent`). `CapTable::revoke` collects the whole derivation
   subtree (root + descendants, via fixed-point parent-link expansion) and clears

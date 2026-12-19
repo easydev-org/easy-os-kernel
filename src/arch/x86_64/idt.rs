@@ -398,11 +398,11 @@ fn words_apply(f: &mut TrapFrame, w: &[u64]) {
 }
 
 fn syscall(f: &mut TrapFrame) {
-    // Syscall delegation: if this task has a shared trap-frame page bound, do NOT
-    // run it as an easyos syscall. Write the trap frame + syscall event into the
-    // shared page, park the task, and signal the handler notification. The handler
-    // edits the shared frame and resumes the task (TCB.Resume); on return we reload
-    // the (handler-edited) frame and iretq continues at the advanced RIP.
+    // Syscall delegation: if this task delegates its syscalls, do NOT run it as
+    // an easyos syscall. Save the register frame into the TCB, deliver it to the
+    // task's fault endpoint as a kind-3 Call, and park the task. When the handler
+    // replies/resumes, reload the (handler-edited) TCB register context and iretq
+    // continues at the saved RIP.
     let tid = crate::sched::cur_tid();
     if crate::sched::is_delegated(tid) {
         let w = trapwords(f);

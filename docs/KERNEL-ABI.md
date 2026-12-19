@@ -67,8 +67,7 @@ TCB selector for task-control, object-creation and cap-table methods.
 
 | Method | Name | Args (a1..a4) |
 |---|---|---|
-| `0x1001` | `CAP_COPY` | target tid, rights |
-| `0x1002` | `CAP_COPY_NAMED` | target tid, rights \| name_hash<<32 |
+| `0x1001` | `CAP_COPY` | target tid, rights, badge override (0 = keep), dest slot (`u64::MAX`/0 = allocate) — seL4 CNode_Copy / CNode_Mint |
 | `0x1003` | `CAP_DERIVE` | rights |
 | `0x1004` | `CAP_REVOKE` | — |
 | `0x1007` | `CAP_OBJID` | — |
@@ -78,11 +77,8 @@ TCB selector for task-control, object-creation and cap-table methods.
 | Method | Name | Args (a1..a4) |
 |---|---|---|
 | `0x1005` | `CAP_FIND` | kind_tag, id (or `u64::MAX`), nth |
-| `0x1006` | `CAP_FIND_NAME` | kind_tag, name_hash |
 | `0x1008` | `CAP_LAST` | — |
 | `0x1009` | `CAP_COUNT` | — |
-| 41 | `OBJ_DESTROY` | objid (0 = last created) |
-| 42 | `OBJ_MSG_BADGE` | — |
 | 43 | `OBJ_MSR` | write?, msr \| value<<32 (write) |
 | 12 | `TCB_SET_PRIORITY` | tid, priority |
 | 13 | `TCB_SET_SCHED_CONTEXT` | tid, budget, period |
@@ -102,8 +98,6 @@ TCB selector for task-control, object-creation and cap-table methods.
 | 34 | `TCB_MAP_INTO` | tid, page cap slot, va |
 | 35 | `TCB_SPAWN` | ELF ptr, len |
 | 50 | `TCB_CREATE` | vspace cap slot, entry, stack, arg |
-| 51 | `TCB_SET_TRAP_FRAME` | tid, frame cap slot (`u64::MAX` clears) |
-| 52 | `TCB_SET_HANDLER` | tid, notif cap slot |
 | 53 | `TCB_SET_TLS` | tid, tls base |
 | 54 | `TCB_RESUME` | tid |
 | 55 | `TCB_SET_SPACE` | tid, vspace cap slot |
@@ -111,7 +105,7 @@ TCB selector for task-control, object-creation and cap-table methods.
 | 57 | `TCB_WRITE_REGS` | tid, in ptr, count |
 | 58 | `TCB_GET_TLS` | tid -> tls base / `u64::MAX` |
 | 59 | `TCB_TASK_EXIT_CODE` | tid -> exit code / `u64::MAX` if alive |
-| 60 | `TCB_RESUME_WAIT` | tid (client), notif cap slot -> resume + block on handler notif |
+| 75 | `TCB_SET_DELEGATE` | tid, on (0/1): route syscalls to the fault endpoint as kind-3 messages |
 | 10 | `UNTYPED_CREATE` | pages |
 | 14 | `REGION_CREATE` | pages, untyped slot (or `u64::MAX`), offset |
 | 11 | `DEVICE_PLATFORM` | virtio-mmio slot index |
@@ -152,40 +146,38 @@ TCB selector for task-control, object-creation and cap-table methods.
 | Vcpu | 20 | `VCPU_MSR_PASSTHRU` | msr |
 | Vcpu | 21 | `VCPU_SETMSRSHADOW` | which, value |
 
-## Delegated syscalls / faults: shared trap-frame page
+## Delegated syscalls / faults: seL4 fault endpoint + TCB registers
 
-A task with a bound trap-frame page (`TCB_SET_TRAP_FRAME`) has its syscalls and
-faults delegated to a user-space handler (seL4-style: the kernel provides the
-mechanism, all OS policy is in the handler):
+A task with a fault endpoint (`TCB_SET_FAULT_ENDPOINT`) has its faults — and,
+with `TCB_SET_DELEGATE(tid, 1)`, its syscalls — delegated to a user-space
+handler through the seL4 fault mechanism (kernel: mechanism only; policy lives
+in ring 3):
 
-- The handler retypes a `Frame` from untyped (`UNTYPED_RETYPE` type 0), maps it into itself,
-  binds it with `TCB_SET_TRAP_FRAME(tid, frame_cap)`, registers itself with
-  `TCB_SET_HANDLER(tid, notif_cap)` and starts the task.
-- On a delegated syscall or fault the kernel writes the arch `TrapFrame` words
-  at offset 0 of the page and an event header at word 48: `event` (1 = syscall,
-  2 = fault), `fault_addr` (49), `fault_err` (50), `fault_pc` (51). It parks the
-  task and signals the handler notification.
-- The handler edits the frame in place (return value, PC, registers), maps or
-  protects guest frames with `VSPACE_MAP` / `VSPACE_UNMAP` / `VSPACE_PROTECT`,
-  and resumes with `TCB_RESUME`. On resume the kernel reloads the trap frame
-  from the shared page and advances the saved PC past the syscall (per-arch
-  `UNIX_SYSCALL_LEN`: x86/aarch64 = 0, riscv = 4).
-- The handler is a normal task: it needs the Frame cap, the VSpace cap and the
-  TCB/tid ownership (`may_control`). No per-register syscalls and no
-  cross-address-space memory copy exist: guest memory is mapped zero-copy with
-  `VSPACE_MAP`, and fork/COW/mmap policies live entirely in the user-space
-  server.
+- The handler registers an Endpoint cap on the task with
+  `TCB_SET_FAULT_ENDPOINT(tid, ep_cap)` and (for syscall delegation) enables
+  `TCB_SET_DELEGATE(tid, 1)`. No shared trap-frame page or handler notification
+  exists any more.
+- On a user fault (1 = VM fault, 2 = user exception) or delegated syscall
+  (3 = syscall) the kernel saves the arch register context into the task's TCB
+  (`Task.regs`, `TRAP_WORDS` u64 words; on riscv the saved PC is advanced past
+  `ecall` by `UNIX_SYSCALL_LEN`) and delivers a one-shot IPC Call to the fault
+  endpoint with message words `[kind, addr, rip, err]` and the faulting tid as
+  the message badge. The task parks in the reply-capability state.
+- The handler reads/edits the TCB register context with `TCB_READ_REGS` /
+  `TCB_WRITE_REGS` (authorized for the fault-endpoint handler holding the
+  one-shot reply cap, or the task's owner), maps/protects guest frames with
+  `VSPACE_MAP` / `VSPACE_UNMAP` / `VSPACE_PROTECT`, and answers `SYS_REPLY`
+  (or `TCB_RESUME`) to resume the task from the edited register context.
+- `TCB_WRITE_REGS` also seeds a fresh task's initial register context before its
+  first start (fork children with all GPRs): `task_bootstrap` enters user mode
+  from `regs` when `regs_valid` is set and the saved PC is nonzero; otherwise
+  it starts at the `entry`/`stack`/`arg` given to `TCB_CREATE`/`TCB_CONFIGURE`.
+- On resume the arch shim reloads the (handler-edited) register context.
 - `TCB_SET_TLS` sets the user TLS base (x86 FS_BASE / aarch64 TPIDR_EL0 /
   riscv tp), loaded on every context switch; `TCB_GET_TLS` reads it back.
-- `TCB_READ_REGS` / `TCB_WRITE_REGS` read/write the full arch TrapFrame
-  (`TRAP_WORDS` u64 words) in the shared page (seL4 `TCB.ReadRegisters` /
-  `WriteRegisters`). They are the canonical register access; `TCB_SET_TLS`
-  is the TLS convenience on top.
 - A task created with `TCB_CREATE` in a caller-owned `VSpace` starts SUSPENDED
-  and its VSpace is owned by the caller (task exit does not free it; destroy
-  the VSpace with `OBJ_DESTROY`). If the task has a bound trap-frame page with
-  a nonzero PC, its first entry restores that full register frame; otherwise
-  it starts at the `entry`/`stack`/`arg` given to `TCB_CREATE`. The read-only
+  and its VSpace is owned by the caller (task exit does not free it; delete
+  the VSpace cap with `CAP_M_DELETE`). The read-only
   clock page is mapped into the VSpace. The clock page (`clock.rs::ClockPage`)
   carries `magic, ticks, hz, seconds, millis, counter, counter_hz, ns`: `counter`
   is the arch monotonic counter (x86 TSC / aarch64 CNTVCT / riscv time), refreshed
@@ -193,12 +185,10 @@ mechanism, all OS policy is in the handler):
   time (easyrt `clock_ns` / `clock_counter`).
 - `TCB_TASK_EXIT_CODE` is a non-blocking exit-code query (easyos extension over
   the seL4 TCB).
-- `TCB_RESUME_WAIT(tid, notif_cap)` is the seL4 `ReplyRecv` analogue for the
-  shared-trap-frame protocol: it resumes the parked client and blocks the caller
-  on its handler notification in one invoke, returning the next pending event
-  bits (easyrt `resume_and_wait`). A handler loop uses it instead of
-  `TCB_RESUME` + `WAIT_NOTIFY` (one fewer syscall/scheduler round-trip per
-  delegated event).
+- A delegated syscall/fault handler resumes the parked task with `SYS_REPLY`
+  (consuming the one-shot reply capability installed with the fault message) or
+  `TCB_RESUME`; the next event is received with `SYS_RECVV` on the endpoint
+  (seL4 `ReplyRecv` is available for servers that want one round-trip).
 
 ## Object creation: Untyped_Retype only (seL4 model)
 
@@ -335,8 +325,8 @@ instead of faulting in kernel mode.
   consumes its metadata page **plus its 32 KiB kernel stack** from the same
   Untyped (seL4: the TCB's stack is part of the object's untyped allocation; a
   second retype overlapping those stack pages is refused). `TCB_BIND_RUN`
-  adopts the object's stack for the bound task; deleting the Tcb object
-  (`OBJ_DESTROY`) finalises the bound thread (kills it and revokes its caps).
+  adopts the object's stack for the bound task; deleting the Tcb object with
+  `CAP_M_DELETE` finalises the bound thread (kills it and revokes its caps).
   `TCB_M_CREATE_THREAD` (12, `vspace cap slot, arg` -> tid) creates a suspended
   thread from a configured Tcb object (entry/stack from `TCB_M_CONFIGURE`, the
   TCB object's untyped kernel stack), the seL4 TCB_Configure + TCB_Resume shape.
@@ -352,14 +342,12 @@ instead of faulting in kernel mode.
   `TCB_M_CAP_GET_PRIORITY` (22), `TCB_M_CAP_GET_AFFINITY` (23),
   `TCB_M_CAP_SET_AFFINITY` (24, core or 0xff), `TCB_M_CAP_SET_SPACE` (25,
   VSpace cap slot — switch the bound task's address space),
-  `TCB_M_CAP_SET_TRAP_FRAME` (26, frame cap slot; `u64::MAX` clears),
-  `TCB_M_CAP_SET_HANDLER` (27, notif cap slot; `u64::MAX` clears),
   `TCB_M_CAP_READ_REGS` (28, out ptr, count), `TCB_M_CAP_WRITE_REGS` (29, in
   ptr, count), `TCB_M_CAP_SAVE_CALLER` (30), `TCB_M_CAP_RESUME` (31). `CAP_M_KIND` (0x1010, slot) is
   the debug capability-identify operation (seL4 `DebugCapIdentify` style):
   returns 0 empty, 1 endpoint, 2 notification, 3 frame, 4 tcb, 5 schedcontext,
-  6 vspace, 7 untyped, 8 cnode, 9 reply, 10 device, 11 shared page/region,
-  12 vcpu, 13 clock page.
+  6 vspace, 7 untyped, 8 cnode, 9 reply, 10 device, 11 shared page,
+  12 vcpu, 13 clock page, 14 irq handler, 15 shared region.
 
 ## Rights (bitmask)
 
@@ -371,9 +359,9 @@ rights, new badge or `u64::MAX` — rights only reduce; badge change needs GRANT
 and `CAP_ROTATE` (0x100d, other slot — atomic swap).
 
 Capability instances carry a **global id** and a **parent id** (seL4 MDB): a
-derived capability, a capability granted/copied to another task (`CAP_COPY` /
-`CAP_COPY_NAMED`), and a capability transferred in an IPC message all record the
-source capability instance as their parent. `CAP_REVOKE` therefore removes the
+derived capability, a capability granted/copied to another task (`CAP_COPY`),
+and a capability transferred in an IPC message all record the source capability
+instance as their parent. `CAP_REVOKE` therefore removes the
 whole derivation subtree **across all task tables**, not just the caller's
 slots.
 
@@ -429,11 +417,10 @@ its previous contents.
     faulting instruction, or `TCB_TASK_RESUME` (permitted for the reply-cap
     holder) / `TCB_TASK_KILL`. `TCB_FAULT_INFO` is readable by the parent or the
     fault handler. The fault message carries the faulting thread's tid as its
-    badge (`SYS_MSG_BADGE`) so one fault endpoint can serve many tasks. This is
-    the only fault-supervision interface (the former supervisor-notification
-    binding was removed). The shared trap-frame page + `TCB_SET_TRAP_FRAME` /
-    `TCB_SET_HANDLER` remains for syscall delegation servers (an OS-server
-    protocol layered on the same reply-capability machinery).
+    badge (returned by `SYS_RECVV`'s badge out-pointer) so one fault endpoint
+    can serve many tasks. This is the only fault-supervision and syscall-
+    delegation interface; the register context lives in the TCB (`TCB_READ_REGS`
+    / `TCB_WRITE_REGS`).
   - **Endpoint invocations (seL4 Endpoint_*).** Endpoint capabilities expose
     methods: `EP_M_NB_SEND` (10, `word, cap_slot?`) delivers only if a receiver
     is already waiting (returns 0) and never queues the sender (returns 1);
@@ -481,11 +468,11 @@ its previous contents.
     source capability; otherwise the
     syscall fails (`u64::MAX`) and nothing is sent. Derived caps without GRANT
     can be used locally but not delegated.
-  - **Capability-authorized object destruction.** `OBJ_DESTROY` (root method 41)
-    requires the caller to hold a capability referencing the object — in its own
-    table or in a CNode object it holds (id-addressed destruction is refused
-    with `u64::MAX` otherwise; `id == 0` keeps the "last object this task
-    created" owner convention).
+  - **Capability-authorized object destruction (seL4 CNode_Delete).**
+    `CAP_M_DELETE` (0x100e) is invoked on a capability: it destroys the object
+    that capability refers to and revokes every capability to it everywhere.
+    Holding the capability is the authority; there is no id-addressed delete and
+    no "last created object" convention.
   - **Vcpu object lifecycle.** Destroying a Vcpu object (or the last capability
     to it) calls `vmm::destroy`: vmclear the VMCS, free the VMCS / I/O-bitmap /
     MSR-bitmap / host-stack frames back to the PMM and release the vmm
@@ -534,9 +521,8 @@ its previous contents.
     CPU.
   - **Fault classes beyond #PF.** User-mode `#UD` (invalid opcode), `#DE`
     (divide error) and `#GP` (software `int 13`) are delivered through the same
-    fault path as `#PF` (delegated trap-frame event / fault endpoint / parked
-    supervisor fault), never halting the kernel; ktest `faultclass_*` covers
-    all three on x86_64.
+    fault path as `#PF` (saved TCB register context + fault endpoint message),
+    never halting the kernel; ktest `faultclass_*` covers all three on x86_64.
   - **Capability-based task control (Tcb cap delegation).** Task-control
     authority (`may_control`) is granted by (a) parentage — the spawner may
     control its own child — or (b) holding a **WRITE** Tcb capability bound to
@@ -545,11 +531,7 @@ its previous contents.
     require READ). Cross-zone tasks with neither authority are denied.
   - **TCB endpoint-binding and bind-run rights.** `TCB_SET_FAULT_ENDPOINT` and
     `TCB_SET_TIMEOUT_ENDPOINT` require SEND (or GRANT) on the Endpoint cap;
-    `TCB_BIND_RUN` requires WRITE on both the Tcb and SchedContext caps;
-    `TCB_RESUME_WAIT` requires READ/RECV (or GRANT) on the Notification cap;
-    `TCB_SET_HANDLER` requires a1 to name a Notification cap the caller holds
-    with WRITE/RECV/SEND/GRANT (a non-Notification slot or a READ-only derived
-    Notification cap is refused).
+    `TCB_BIND_RUN` requires WRITE on both the Tcb and SchedContext caps.
     Read-only TCB queries (`TCB_TICKS_RUN`, `TCB_SC_REMAINING`, `TCB_GET_MCP`,
     `TCB_TASK_EXIT_CODE`) are restricted to the task's controller (parent or
     WRITE Tcb cap holder); `TCB_TICKS_RUN(0)` (the idle/boot context) stays
@@ -628,8 +610,8 @@ its previous contents.
     aborted); `SYS_WAIT_NOTIFY` then returns `u64::MAX`. Notification
     `pending`/`waiter`/`bound_tcb` updates are serialized by a leaf lock so
     concurrent notify/wait on different cores cannot lose a bit.
-  - **Endpoint destruction aborts waiters.** Destroying an endpoint
-    (`SYS_OBJ_DESTROY` / last-cap revocation) wakes every blocked sender and
+  - **Endpoint destruction aborts waiters.** Deleting an endpoint
+    (`CAP_M_DELETE` / last-cap revocation) wakes every blocked sender and
     receiver with `u64::MAX` and revokes all caps to it.
   - **O(1) dequeue.** A dying task records the endpoint object indices it is
     currently queued on (`Task.queued_send_ep`/`queued_recv_ep`), so removing it
@@ -1107,9 +1089,9 @@ very first user process.
 ordered — `SYS_SET_PRIORITY`), virtual memory + address spaces (PCID-free; global
 pages for the kernel map), capability tables + derivation/revoke, synchronous
 endpoint IPC (+ fastpath, Call) with **badge delivery** (one endpoint serves many
-clients; `SYS_MSG_BADGE`), **fault delegation** to a fault endpoint
-(`TCB_SET_FAULT_ENDPOINT`/`SYS_FAULT_INFO`/`SYS_TASK_KILL`/`SYS_TASK_RESUME`/
-`SYS_MAP_INTO`), a **dynamic object table** (a heap vector that grows on demand —
+clients; badge returned by `SYS_RECVV`), **fault delegation** to a fault endpoint
+(`TCB_SET_FAULT_ENDPOINT`/`TCB_SET_DELEGATE`/`TCB_READ_REGS`/`TCB_WRITE_REGS`/
+`SYS_FAULT_INFO`/`SYS_TASK_KILL`/`SYS_TASK_RESUME`/`SYS_MAP_INTO`), a **dynamic object table** (a heap vector that grows on demand —
 object count is bounded by memory, not a fixed table size), **bitmap notifications**
 + IRQ binding, per-CPU
 TSS/GS, and the arch primitives a server cannot do itself: **boot/panic

@@ -8,7 +8,7 @@ pub const REGION_VA_BASE: u64 = 0x85_0000_0000;
 pub const STARTUP_VA: u64 = 0x86_0000_0000;
 pub const SHARED_VA_STRIDE: u64 = 0x1000;
 
-/// Enter EL0 with the full register frame from a shared trap-frame page
+/// Enter EL0 with the full register frame from the TCB register context
 /// (36 u64 words: x0..x30, elr, spsr, sp_el0, sp, pad).
 pub unsafe fn enter_user_frame(space: u64, frame: *const u64) -> ! {
     crate::arch::aarch64::paging::load_cr3(space);

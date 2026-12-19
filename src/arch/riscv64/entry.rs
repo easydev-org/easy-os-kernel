@@ -257,7 +257,7 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
     }
     if cause == MCAUSE_ECALL_U {
         let tid = crate::sched::cur_tid();
-        // Syscall delegation: shared trap-frame page (same semantics as x86).
+        // Syscall delegation: TCB register context + fault endpoint (same as x86).
         if crate::sched::is_delegated(tid) {
             let w = trapwords_rv(f);
             if crate::sched::delegate_syscall_park(&w) {

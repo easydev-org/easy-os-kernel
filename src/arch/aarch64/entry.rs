@@ -282,7 +282,7 @@ pub extern "C" fn svc_handler(f: &mut TrapFrame) -> *mut TrapFrame {
         return f as *mut TrapFrame;
     }
     let tid = crate::sched::cur_tid();
-    // Syscall delegation: shared trap-frame page (same semantics as x86).
+    // Syscall delegation: TCB register context + fault endpoint (same as x86).
     if crate::sched::is_delegated(tid) {
         let w = trapwords_arm(f);
         if crate::sched::delegate_syscall_park(&w) {

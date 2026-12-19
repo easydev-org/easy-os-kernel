@@ -196,7 +196,7 @@ pub const UNIX_PC_IDX: usize = 31;  // mepc (after regs[0..31])
 #[cfg(target_arch = "riscv64")]
 pub const UNIX_SYSCALL_LEN: u64 = 4; // ecall: saved mepc points AT ecall -> +4
 
-/// Number of u64 words in the arch TrapFrame (shared trap-frame page layout).
+/// Number of u64 words in the arch TrapFrame (TCB register context layout).
 #[cfg(target_arch = "x86_64")]
 pub const TRAP_WORDS: usize = 22;
 #[cfg(target_arch = "aarch64")]

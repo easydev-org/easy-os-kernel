@@ -1636,7 +1636,7 @@ fn route_to_fault_endpoint(c: usize, kind: u64, addr: u64, rip: u64, err: u64) -
     msg.len = 4;
     // seL4 fault badge: the fault message carries the faulting thread's tid as
     // its badge so one handler endpoint can demultiplex faults from many tasks
-    // (the handler reads it with SYS_MSG_BADGE).
+    // (returned by SYS_RECVV's badge out-pointer).
     msg.badge = c as u64;
     msg.reply_to = c as i16;
     msg.reply_ep = 0;
@@ -1672,8 +1672,7 @@ pub fn fault_current(addr: u64, rip: u64, err: u64) {
     let c = cur();
     // seL4 fault endpoint: deliver the fault as a one-shot IPC Call to the
     // handler blocked on the endpoint; park until the handler Replies (or
-    // Resumes/kills). Falls through to the trap-frame delegation handler / kill
-    // paths if none.
+    // Resumes/kills). Otherwise the task is killed.
     if c != 0 && task(c).fault_ep != 0 {
         if route_fault_to_endpoint(c, addr, rip, err) {
             schedule();

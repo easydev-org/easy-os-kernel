@@ -31,7 +31,7 @@ extern "C" {
     /// Enter ring 3 at `entry` with user stack `stack_top`, using the current
     /// kernel stack (already set as TSS.rsp0 by the scheduler).
     pub fn enter_user_iretq(pml4: u64, entry: u64, stack_top: u64, start_arg: u64) -> !;
-    /// Enter ring 3 with the FULL register frame from a shared trap-frame page
+    /// Enter ring 3 with the FULL register frame from the TCB register context
     /// (22 u64 words, TrapFrame layout: r15..r15, ..., rip, cs, rflags, rsp, ss).
     pub fn enter_user_frame(pml4: u64, frame: *const u64) -> !;
 }
