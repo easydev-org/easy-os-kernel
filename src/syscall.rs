@@ -454,19 +454,41 @@ fn copy_user_out(tid: usize, uva: u64, data: &[u8]) -> bool {
 /// Read `count` u64 words from `tid`'s user pointer `uva` through its page
 /// tables. Returns false if any byte is not a readable USER mapping (out is
 /// left unchanged in that case). Cross-arch: never dereferences the user VA.
+///
+/// A word that does not cross a page boundary is fetched with ONE page-table
+/// probe (the probe returns the byte-exact physical address), instead of one
+/// probe per byte (the register read/write paths copy 22 words at a time).
 fn read_user_words(tid: usize, uva: u64, count: usize, out: &mut [u64]) -> bool {
     if count == 0 { return true; }
     let cr3 = crate::sched::task_run_info(tid).0;
     if cr3 == 0 { return false; }
     if uva < crate::user::USER_BASE || count > out.len() { return false; }
     if uva.checked_add((count as u64) * 8).is_none() { return false; }
+    let mut cached_page = u64::MAX; // virtual page base
+    let mut cached_phys = 0u64;     // matching physical page base
     for i in 0..count {
         let va = uva + (i as u64) * 8;
+        let page = va & !0xfff;
         let mut v = 0u64;
-        for b in 0..8u64 {
-            let pb = match crate::arch::probe_user_paddr(cr3, va + b, false) { Some(p) => p, None => return false };
-            let byte = unsafe { core::ptr::read_volatile(pb as *const u8) };
-            v |= (byte as u64) << (b * 8);
+        if (va & 0xfff) <= 0xff8 {
+            if page != cached_page {
+                let pa = match crate::arch::probe_user_paddr(cr3, va, false) { Some(p) => p, None => return false };
+                cached_page = page;
+                cached_phys = pa & !0xfff;
+            }
+            let pa = cached_phys + (va & 0xfff);
+            unsafe {
+                let src = pa as *const u8;
+                for b in 0..8usize {
+                    v |= (core::ptr::read_volatile(src.add(b)) as u64) << (b * 8);
+                }
+            }
+        } else {
+            for b in 0..8u64 {
+                let pb = match crate::arch::probe_user_paddr(cr3, va + b, false) { Some(p) => p, None => return false };
+                let byte = unsafe { core::ptr::read_volatile(pb as *const u8) };
+                v |= (byte as u64) << (b * 8);
+            }
         }
         out[i] = v;
     }
@@ -481,12 +503,30 @@ fn write_user_words(tid: usize, uva: u64, words: &[u64], count: usize) -> bool {
     if cr3 == 0 { return false; }
     let n = count.min(words.len());
     if uva < crate::user::USER_BASE || uva.checked_add((n as u64) * 8).is_none() { return false; }
+    let mut cached_page = u64::MAX;
+    let mut cached_phys = 0u64;
     for i in 0..n {
         let va = uva + (i as u64) * 8;
+        let page = va & !0xfff;
         let w = words[i];
-        for b in 0..8u64 {
-            let pb = match crate::arch::probe_user_paddr(cr3, va + b, true) { Some(p) => p, None => return false };
-            unsafe { core::ptr::write_volatile(pb as *mut u8, (w >> (b * 8)) as u8); }
+        if (va & 0xfff) <= 0xff8 {
+            if page != cached_page {
+                let pa = match crate::arch::probe_user_paddr(cr3, va, true) { Some(p) => p, None => return false };
+                cached_page = page;
+                cached_phys = pa & !0xfff;
+            }
+            let pa = cached_phys + (va & 0xfff);
+            unsafe {
+                let dst = pa as *mut u8;
+                for b in 0..8usize {
+                    core::ptr::write_volatile(dst.add(b), (w >> (b * 8)) as u8);
+                }
+            }
+        } else {
+            for b in 0..8u64 {
+                let pb = match crate::arch::probe_user_paddr(cr3, va + b, true) { Some(p) => p, None => return false };
+                unsafe { core::ptr::write_volatile(pb as *mut u8, (w >> (b * 8)) as u8); }
+            }
         }
     }
     true
