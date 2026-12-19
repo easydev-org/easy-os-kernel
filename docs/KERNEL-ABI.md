@@ -495,8 +495,9 @@ its previous contents.
   - **Region query and Tcb-cap endpoint-binding rights.** `REGION_M_PHYS`,
     `REGION_M_FRAME` and `REGION_M_PAGES` require READ on the SharedRegion cap;
     `TCB_M_CAP_FAULT_EP` and `TCB_M_CAP_TIMEOUT_EP` require SEND or GRANT on the
-    Endpoint cap; `IRQ_H_BIND_NOTIFICATION` requires WRITE/RECV (or GRANT) on
-    the Notification cap; `CAP_M_REPLY` requires WRITE on the Reply cap.
+    Endpoint cap; `IRQ_H_BIND_NOTIFICATION` and `IRQ_H_UNBIND_NOTIFICATION`
+    require WRITE/RECV (or GRANT) on the Notification cap; `CAP_M_REPLY`
+    requires WRITE on the Reply cap.
   - **Notification/Endpoint method rights (seL4).** `SYS_NOTIFY` requires the
     Notification cap to carry WRITE or SEND; `SYS_WAIT_NOTIFY` requires READ or
     RECV; `NOTIF_M_BIND_IRQ` requires WRITE or RECV; `NOTIF_M_BIND_TCB`

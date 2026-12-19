@@ -2833,6 +2833,22 @@ unsafe fn main() -> ! {
         // NOTIF_BIND_IRQ). Use the created IrqHandler cap with a bad arg instead.
         let nbad = invoke3(inv(h2, IRQ_BIND_NOTIFICATION), 9000, 0, 0);
         check(nbad == u64::MAX, "irqhandler_bad_notif_refused");
+        // IRQ_UNBIND_NOTIF requires WRITE/RECV (or GRANT) on the Notification cap:
+        // a READ-only notification cap is refused; the full cap succeeds.
+        {
+            let hr = invoke1(inv_root(IRQ_GET), 0);
+            let nfull = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
+            check(hr != u64::MAX && nfull != u64::MAX, "irqunbind_rights_objs");
+            let nro = invoke1(inv(nfull, CAP_DERIVE), R_READ);
+            check(nro != u64::MAX, "irqunbind_rights_derive_ro");
+            check(invoke3(inv(hr, IRQ_BIND_NOTIFICATION), nfull, 0, 0) == 0, "irqunbind_rights_bind");
+            check(invoke3(inv(hr, IRQ_UNBIND), nro, 0, 0) == u64::MAX, "irqunbind_rights_ro_refused");
+            check(invoke3(inv(hr, IRQ_UNBIND), nfull, 0, 0) == 0, "irqunbind_rights_full_ok");
+            let hidr = invoke0(inv(hr, CAP_OBJID));
+            let nidr = invoke0(inv(nfull, CAP_OBJID));
+            if hidr != u64::MAX { let _ = invoke1(inv_root(OBJ_DESTROY), hidr); }
+            if nidr != u64::MAX { let _ = invoke1(inv_root(OBJ_DESTROY), nidr); }
+        }
     }
 
     // 8d) SharedRegion: kernel-chosen create/map/phys/frame/pages + untyped carve.
