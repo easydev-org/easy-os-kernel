@@ -1922,6 +1922,31 @@ unsafe fn main() -> ! {
         let _ = invoke1(inv_root(OBJ_DESTROY), invoke0(inv(vsr, CAP_OBJID)));
     }
 
+    // 7a4) VSpace methods require WRITE|READ on the VSpace capability: a read-only
+    //      VSpace cap cannot map/unmap/protect/split/unmap_frame into it.
+    {
+        let vs_rw = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
+        let fr_c = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+        check(vs_rw != u64::MAX && fr_c != u64::MAX, "vspace_cap_create");
+        let vs_ro = invoke1(inv(vs_rw, CAP_DERIVE), R_READ);
+        check(vs_ro != u64::MAX, "vspace_cap_derive_ro");
+        let va_c = arch::TEST_VA + 0x30_000;
+        // Read-only VSpace cap: MAP refused.
+        check(invoke3(inv(vs_ro, VSPACE_MAP), fr_c, va_c, R_READ | R_WRITE) == u64::MAX,
+              "vspace_cap_ro_map_refused");
+        // Mapping with the WRITE|READ VSpace cap works; then read-only cap cannot
+        // unmap/protect/unmap_frame/split.
+        check(invoke3(inv(vs_rw, VSPACE_MAP), fr_c, va_c, R_READ | R_WRITE) == 0, "vspace_cap_rw_map_ok");
+        check(invoke2(inv(vs_ro, VSPACE_PROTECT), va_c, R_READ) == u64::MAX, "vspace_cap_ro_protect_refused");
+        check(invoke2(inv(vs_ro, VSPACE_UNMAP_FRAME), fr_c, 0) == u64::MAX, "vspace_cap_ro_unmap_frame_refused");
+        check(invoke1(inv(vs_ro, VSPACE_UNMAP), va_c) == u64::MAX, "vspace_cap_ro_unmap_refused");
+        check(invoke1(inv(vs_ro, VSPACE_SPLIT), va_c) == u64::MAX, "vspace_cap_ro_split_refused");
+        // The WRITE|READ cap still unmaps.
+        check(invoke1(inv(vs_rw, VSPACE_UNMAP), va_c) == 1, "vspace_cap_rw_unmap_ok");
+        let _ = invoke1(inv_root(OBJ_DESTROY), invoke0(inv(vs_rw, CAP_OBJID)));
+        let _ = invoke1(inv_root(OBJ_DESTROY), invoke0(inv(fr_c, CAP_OBJID)));
+    }
+
     // 7b) Bad user pointers are rejected cleanly (kernel walks page tables;
     //     never dereferences an untrusted user VA, so no kernel fault/hang).
     let ep_bad = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);

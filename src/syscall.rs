@@ -2487,7 +2487,14 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // Frame capability's own rights (READ/WRITE); a read-only Frame cap
             // cannot be mapped writable.
             let fcap = unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) };
-            let vk = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) }.map(|c| c.kind);
+            let vcap = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) };
+            // seL4 Page_Map: the VSpace capability must carry WRITE (mapping
+            // modifies the address space) and READ (the mapping is usable).
+            if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
+                && c.rights.contains(crate::cap::Rights::READ)).unwrap_or(false) {
+                return u64::MAX;
+            }
+            let vk = vcap.map(|c| c.kind);
             let fk = fcap.map(|c| c.kind);
             match (vk, fk) {
                 (Some(crate::cap::ObjKind::VSpace(vid)), Some(crate::cap::ObjKind::Frame(fid))) => {
@@ -2509,6 +2516,12 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             }
         }
         OP_VSPACE_UNMAP => {
+            // seL4: mutating a VSpace requires WRITE on the VSpace capability.
+            let vcap = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) };
+            if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
+                && c.rights.contains(crate::cap::Rights::READ)).unwrap_or(false) {
+                return u64::MAX;
+            }
             // a0 = VSpace cap slot, a1 = vaddr -> unmap that page (1/0).
             let vk = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) }.map(|c| c.kind);
             match vk {
@@ -2519,6 +2532,12 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             }
         }
         OP_VSPACE_PROTECT => {
+            // seL4: mutating a VSpace requires WRITE on the VSpace capability.
+            let vcap = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) };
+            if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
+                && c.rights.contains(crate::cap::Rights::READ)).unwrap_or(false) {
+                return u64::MAX;
+            }
             // a0 = VSpace cap slot, a1 = vaddr, a2 = rights -> 1/0.
             let vk = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) }.map(|c| c.kind);
             match vk {
@@ -2534,6 +2553,12 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             }
         }
         OP_VSPACE_SPLIT => {
+            // seL4: mutating a VSpace requires WRITE on the VSpace capability.
+            let vcap = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) };
+            if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
+                && c.rights.contains(crate::cap::Rights::READ)).unwrap_or(false) {
+                return u64::MAX;
+            }
             // a0 = VSpace cap slot, a1 = vaddr inside a huge leaf -> 1/0.
             let vk = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) }.map(|c| c.kind);
             match vk {
@@ -2549,7 +2574,12 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // object::vspace_unmap so frame refs are dropped AND a synchronous
             // TLB shootdown is performed (the old direct arch::unmap_frame_sized
             // skipped both).
-            let vk = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) }.map(|c| c.kind);
+            let vcap = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) };
+            if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
+                && c.rights.contains(crate::cap::Rights::READ)).unwrap_or(false) {
+                return u64::MAX;
+            }
+            let vk = vcap.map(|c| c.kind);
             let fk = unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) }.map(|c| c.kind);
             match (vk, fk) {
                 (Some(crate::cap::ObjKind::VSpace(vid)), Some(crate::cap::ObjKind::Frame(fid))) => {

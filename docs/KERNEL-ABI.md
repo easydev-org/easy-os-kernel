@@ -480,6 +480,10 @@ its previous contents.
     MSR-bitmap / host-stack frames back to the PMM and release the vmm
     side-table slot so a later `VCPU_CREATE` reuses it (previously the slot and
     frames leaked on every create/destroy cycle).
+  - **VSpace methods require WRITE|READ on the VSpace cap (seL4).**
+    `VSPACE_MAP`, `VSPACE_UNMAP`, `VSPACE_PROTECT`, `VSPACE_UNMAP_FRAME` and
+    `VSPACE_SPLIT` refuse a VSpace capability that lacks WRITE or READ (a
+    read-only VSpace cap cannot mutate the address space).
   - **Mapping rights bounded by the Frame cap (seL4 Page_Map).** `VSPACE_MAP`
     refuses a requested `READ`/`WRITE` permission that the Frame capability
     itself does not hold (a read-only Frame cap cannot be mapped writable), and
