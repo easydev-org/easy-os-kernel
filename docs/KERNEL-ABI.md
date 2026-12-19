@@ -511,6 +511,11 @@ its previous contents.
     `TCB_SET_TIMEOUT_ENDPOINT` require SEND (or GRANT) on the Endpoint cap;
     `TCB_BIND_RUN` requires WRITE on both the Tcb and SchedContext caps;
     `TCB_RESUME_WAIT` requires READ/RECV (or GRANT) on the Notification cap.
+    Read-only TCB queries (`TCB_TICKS_RUN`, `TCB_SC_REMAINING`, `TCB_GET_MCP`,
+    `TCB_TASK_EXIT_CODE`) are restricted to the task's controller (parent or
+    WRITE Tcb cap holder); `TCB_TICKS_RUN(0)` (the idle/boot context) stays
+    readable by any task, and `TCB_SC_REMAINING` is also readable by a server
+    currently holding the SC donated from that task.
   - **`TCB_MAP_INTO` is rights-bounded (seL4 Page_Map).** Mapping a SharedPage
     into a supervised task's VSpace requires READ on the SharedPage cap and
     grants WRITE in the target only if the cap carries WRITE (a READ-only cap

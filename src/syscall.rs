@@ -1938,8 +1938,10 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             }
         }
         OP_TICKS_RUN => {
+            // Read-only CPU-share accounting. Target 0 (the idle/boot context)
+            // is readable by anyone; another task only by its controller.
             let target = a0 as usize;
-            if target >= sched::MAX_TASKS {
+            if target >= sched::MAX_TASKS || (target != 0 && !may_control(tid, target)) {
                 u64::MAX
             } else {
                 sched::ticks_run_of(target)
@@ -1947,7 +1949,12 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_TCB_SC_REMAINING => {
             let target = a0 as usize;
-            if target == 0 || target >= sched::MAX_TASKS {
+            // Readable by the task controller, or by a server currently holding
+            // the SC donated from `target` (seL4 MCS: the donated SC belongs to
+            // the server for the duration of the Call).
+            let donated_here = target != 0 && sched::task_ref(tid).sc_donated_from == target as i16;
+            if target == 0 || target >= sched::MAX_TASKS
+                || !(may_control(tid, target) || donated_here) {
                 u64::MAX
             } else {
                 sched::sc_remaining_of(target)
@@ -2108,7 +2115,9 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_GET_MCP => {
             let target = a0 as usize;
-            if target == 0 || target >= sched::MAX_TASKS { return u64::MAX; }
+            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) {
+                return u64::MAX;
+            }
             sched::mcp_of(target) as u64
         }
         OP_IRQ_HANDLER_GET => {
@@ -3216,7 +3225,11 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_TCB_TASK_EXIT_CODE => {
             let target = a0 as usize;
-            if target == 0 || target >= sched::MAX_TASKS { return u64::MAX; }
+            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) {
+                return u64::MAX;
+            }
+            // A full u64::MAX is also the "not available" sentinel: report a
+            // recorded -1 exit code as u64::MAX (indistinguishable, same value).
             sched::task_exit_code_opt(target).unwrap_or(u64::MAX)
         }
         n => {

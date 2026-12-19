@@ -3465,7 +3465,17 @@ pub extern "C" fn attack_thread(_arg: u64) -> ! {
         let tf = invoke2(inv_root(TCB_SET_TRAP_FRAME), 1, u64::MAX);
         let tl = invoke2(inv_root(TCB_SET_TLS), 1, 0);
         let rs = invoke1(inv_root(TCB_TASK_RESUME), 1);
-        let ok = k == u64::MAX && h == u64::MAX && tf == u64::MAX && tl == u64::MAX && rs == u64::MAX;
+        // Read-only TCB queries for a foreign task are denied too (no cross-task
+        // information leak): TICKS_RUN / SC_REMAINING / GET_MCP / EXIT_CODE.
+        let tk = invoke1(inv_root(TCB_TICKS_RUN), 1);
+        let sr = invoke1(inv_root(TCB_SC_REMAINING), 1);
+        let gm = invoke1(inv_root(TCB_GET_MCP), 1);
+        let ec = invoke1(inv_root(TCB_TASK_EXIT_CODE), 1);
+        // TICKS_RUN of the idle/boot context (0) stays readable to anyone.
+        let tk0 = invoke1(inv_root(TCB_TICKS_RUN), 0);
+        let ok = k == u64::MAX && h == u64::MAX && tf == u64::MAX && tl == u64::MAX && rs == u64::MAX
+            && tk == u64::MAX && sr == u64::MAX && gm == u64::MAX && ec == u64::MAX
+            && tk0 != u64::MAX;
         if ok {
             sys3(SYS_SEND, ep, 0x600D, u64::MAX);
         } else {
