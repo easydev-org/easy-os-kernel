@@ -542,7 +542,10 @@ its previous contents.
   - **TCB endpoint-binding and bind-run rights.** `TCB_SET_FAULT_ENDPOINT` and
     `TCB_SET_TIMEOUT_ENDPOINT` require SEND (or GRANT) on the Endpoint cap;
     `TCB_BIND_RUN` requires WRITE on both the Tcb and SchedContext caps;
-    `TCB_RESUME_WAIT` requires READ/RECV (or GRANT) on the Notification cap.
+    `TCB_RESUME_WAIT` requires READ/RECV (or GRANT) on the Notification cap;
+    `TCB_SET_HANDLER` requires a1 to name a Notification cap the caller holds
+    with WRITE/RECV/SEND/GRANT (a non-Notification slot or a READ-only derived
+    Notification cap is refused).
     Read-only TCB queries (`TCB_TICKS_RUN`, `TCB_SC_REMAINING`, `TCB_GET_MCP`,
     `TCB_TASK_EXIT_CODE`) are restricted to the task's controller (parent or
     WRITE Tcb cap holder); `TCB_TICKS_RUN(0)` (the idle/boot context) stays

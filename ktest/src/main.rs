@@ -2946,6 +2946,22 @@ unsafe fn main() -> ! {
     check(invoke1(inv_root(TCB_TASK_ALIVE), tid_d) == 1, "task_alive_running");
     check(invoke2(inv_root(TCB_SET_TRAP_FRAME), tid_d, tf) == 0, "deleg_bind_tf");
     check(invoke2(inv_root(TCB_SET_HANDLER), tid_d, notif2) == 0, "deleg_bind_handler");
+    // TCB_SET_HANDLER requires a1 to name a Notification cap held by the caller
+    // with signal authority (WRITE/RECV/SEND/GRANT). A non-Notification cap
+    // (e.g. an Endpoint cap slot) or a READ-only derived Notification cap is
+    // refused.
+    {
+        let ep_sh = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        check(ep_sh != u64::MAX, "sethandler_rights_ep");
+        check(invoke2(inv_root(TCB_SET_HANDLER), tid_d, ep_sh) == u64::MAX,
+              "sethandler_rights_non_notif_refused");
+        let notif_ro = invoke1(inv(notif2, CAP_DERIVE), R_READ);
+        check(notif_ro != u64::MAX, "sethandler_rights_derive_ro");
+        check(invoke2(inv_root(TCB_SET_HANDLER), tid_d, notif_ro) == u64::MAX,
+              "sethandler_rights_ro_notif_refused");
+        check(invoke2(inv_root(TCB_SET_HANDLER), tid_d, notif2) == 0,
+              "sethandler_rights_full_notif_ok");
+    }
     thread_unpark(tid_d);
     check(sys1(SYS_WAIT_NOTIFY, notif2) != 0, "deleg_event");
     let ev = *((tf_va + (TF_EVENT * 8) as u64) as *const u64);

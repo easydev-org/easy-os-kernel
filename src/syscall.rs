@@ -3249,9 +3249,25 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_TCB_SET_HANDLER => {
             // a0 = tid, a1 = caller's Notification cap slot. Registers the caller
             // as the task's syscall/fault handler (sup_tid/sup_notif).
+            // a1 is a slot in the CALLER's cap table that will later be resolved
+            // to a Notification when the task faults/delegates: it must name a
+            // Notification cap the caller holds with signal authority
+            // (WRITE/RECV/SEND/GRANT), otherwise the binding could target a
+            // non-Notification or a read-only cap.
             let target = a0 as usize;
             let nslot = a1 as i16;
+            if target == 0 || target >= sched::MAX_TASKS || nslot < 0 { return u64::MAX; }
             if !may_control(tid, target) { return u64::MAX; }
+            match unsafe { sched::task_mut_ref(tid).caps.get(nslot as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE)
+                    || c.rights.contains(crate::cap::Rights::RECV)
+                    || c.rights.contains(crate::cap::Rights::SEND)
+                    || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
+                    crate::cap::ObjKind::Notification(_) => {}
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            }
             if sched::set_supervisor(target, tid, nslot) { 0 } else { u64::MAX }
         }
         OP_TCB_SET_TLS => {
