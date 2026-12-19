@@ -527,12 +527,6 @@ its previous contents.
     fault path as `#PF` (delegated trap-frame event / fault endpoint / parked
     supervisor fault), never halting the kernel; ktest `faultclass_*` covers
     all three on x86_64.
-  - **Debug API: kernel resource statistics (`OBJ_M_STATS`, root method 44).**
-    Read-only accounting for ring-3 monitors/soak tests: selector 0 = PMM free
-    frames, 1 = PMM total frames, 2 = live objects, 3 = object table capacity,
-    4 = cumulative syscall count, 5 = live (non-dead, non-unused) tasks. Used by
-    the ktest resource-leak soak (64 create/retype/revoke cycles; live object
-    count and PMM free frames return to baseline).
   - **Capability-based task control (Tcb cap delegation).** Task-control
     authority (`may_control`) is granted by (a) parentage — the spawner may
     control its own child — or (b) holding a **WRITE** Tcb capability bound to
