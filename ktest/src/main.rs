@@ -894,6 +894,12 @@ mod mc {
         0x0f, 0x05,                 // syscall
         0xeb, 0xfe,                 // jmp $
     ];
+    /// Fault class #UD: `ud2` (raises invalid-opcode exception).
+    pub const UD2_FAULT: &[u8] = &[0x0f, 0x0b, 0xeb, 0xfe];
+    /// Fault class #DE: `xor ecx,ecx; div ecx` (divide by zero).
+    pub const DIV0_FAULT: &[u8] = &[0x31, 0xc9, 0xf7, 0xf1, 0xeb, 0xfe];
+    /// Fault class #GP: `int $13` (software-raised general protection).
+    pub const GP_FAULT: &[u8] = &[0xcd, 0x0d, 0xeb, 0xfe];
     /// Exit with the low byte of the initial %rdx (issue #24: TCB_CREATE arg
     /// must land in the Linux psABI rtld_fini register %rdx).
     pub const RDX_EXIT: &[u8] = &[
@@ -2867,6 +2873,40 @@ unsafe fn main() -> ! {
         check(ep_own2 != u64::MAX && ep_own2_id != u64::MAX, "dauth_endpoint");
         check(invoke1(inv_root(OBJ_DESTROY), ep_own2_id) != u64::MAX, "dauth_holder_ok");
         let _ = invoke1(inv_root(TCB_TASK_KILL), tda);
+    }
+
+    // 12c) More user fault classes (x86): #UD (invalid opcode), #DE (divide
+    //      error) and #GP (software int 13) are delegated/parked as faults like
+    //      #PF, without taking down the kernel; the faulted task is then killed.
+    #[cfg(target_arch = "x86_64")]
+    for (code, name) in [
+        (mc::UD2_FAULT, "fault_ud"),
+        (mc::DIV0_FAULT, "fault_de"),
+        (mc::GP_FAULT, "fault_gp"),
+    ] {
+        let (vs_fc, t_fc) = make_vspace_task(code);
+        check(vs_fc != u64::MAX && t_fc != u64::MAX && t_fc != 0, "faultclass_create");
+        let tf_fc = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+        let tf_fc_va = invoke0(inv(tf_fc, FRAME_MAP));
+        let nh_fc = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
+        check(tf_fc != u64::MAX && tf_fc_va != u64::MAX && nh_fc != u64::MAX, "faultclass_bind_objs");
+        check(invoke2(inv_root(TCB_SET_TRAP_FRAME), t_fc, tf_fc) == 0, "faultclass_bind_tf");
+        check(invoke2(inv_root(TCB_SET_HANDLER), t_fc, nh_fc) == 0, "faultclass_bind_handler");
+        check(invoke1(inv_root(TCB_TASK_START), t_fc) == 1, "faultclass_start");
+        let got = wait_event(nh_fc);
+        check(got, "faultclass_event");
+        let ev = *((tf_fc_va + (TF_EVENT * 8) as u64) as *const u64);
+        check(ev == TF_EVENT_FAULT, "faultclass_event_type");
+        check(thread_state(t_fc) == TASK_BLOCKED || thread_state(t_fc) == TASK_FAULTED, "faultclass_parked");
+        check(invoke1(inv_root(TCB_TASK_KILL), t_fc) == 0, "faultclass_kill");
+        let _ = invoke1(inv_root(OBJ_DESTROY), invoke0(inv(vs_fc, CAP_OBJID)));
+        let _ = invoke1(inv_root(OBJ_DESTROY), invoke0(inv(tf_fc, CAP_OBJID)));
+        let _ = invoke1(inv_root(OBJ_DESTROY), invoke0(inv(nh_fc, CAP_OBJID)));
+        let _ = name;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        put_str("KTEST SKIP fault_classes (x86-only)\n");
     }
 
     // 13) Object destroy revokes capabilities everywhere.

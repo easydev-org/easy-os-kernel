@@ -504,6 +504,11 @@ its previous contents.
     KERNEL_GS_BASE); any other write (e.g. IA32_EFER) is refused with
     `u64::MAX` because an arbitrary `wrmsr` could hijack the kernel or wedge a
     CPU.
+  - **Fault classes beyond #PF.** User-mode `#UD` (invalid opcode), `#DE`
+    (divide error) and `#GP` (software `int 13`) are delivered through the same
+    fault path as `#PF` (delegated trap-frame event / fault endpoint / parked
+    supervisor fault), never halting the kernel; ktest `faultclass_*` covers
+    all three on x86_64.
   - **Debug API: kernel resource statistics (`OBJ_M_STATS`, root method 44).**
     Read-only accounting for ring-3 monitors/soak tests: selector 0 = PMM free
     frames, 1 = PMM total frames, 2 = live objects, 3 = object table capacity,
