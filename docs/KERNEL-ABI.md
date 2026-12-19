@@ -144,7 +144,6 @@ TCB selector for task-control, object-creation and cap-table methods.
 | SharedPage | 10 | `PAGE_MAP` | — |
 | SharedPage | 11 | `PAGE_PHYS` | — |
 | Device | 10 | `DEVICE_MAP` | — |
-| Notification | 10 | `NOTIF_BIND_IRQ` | irq |
 | Vcpu | 11 | `VCPU_VMWRITE` | field, value |
 | Vcpu | 12 | `VCPU_VMREAD` | field |
 | Vcpu | 13 | `VCPU_RUN` | — |
@@ -500,8 +499,7 @@ its previous contents.
     requires WRITE on the Reply cap.
   - **Notification/Endpoint method rights (seL4).** `SYS_NOTIFY` requires the
     Notification cap to carry WRITE or SEND; `SYS_WAIT_NOTIFY` requires READ or
-    RECV; `NOTIF_M_BIND_IRQ` requires WRITE or RECV; `NOTIF_M_BIND_TCB`
-    requires WRITE; `EP_M_YIELD_TO` requires SEND on the Endpoint cap (same as
+    RECV; `NOTIF_M_BIND_TCB` requires WRITE; `EP_M_YIELD_TO` requires SEND on the Endpoint cap (same as
     `EP_M_CANCEL_BADGED_SENDS`/`EP_M_NB_SEND` via the endpoint cap check). A
     cap carrying GRANT is treated as satisfying these checks: a GRANT holder
     can already mint a full-rights derived copy, so it has equivalent
@@ -597,13 +595,13 @@ its previous contents.
     Notification cap slot — binds that Notification to the handler's IRQ line,
     replacing any prior notification on the line, and routes the x86 GSI) and
     `IRQ_H_UNBIND` (11, Notification cap slot). Destroying the handler detaches
-    any Notification bound to its line. This is the capability-authority
-    alternative to `NOTIF_M_BIND_IRQ` (10 on a Notification cap, still supported
-    for existing servers).
-  - **Timer IRQ delivery on all architectures.** A ring-3 timer server binds a
-    Notification to IRQ 0 via `NOTIF_M_BIND_IRQ` (10); the timer ISR delivers
-    each tick to that Notification on x86_64 (PIT IRQ0), aarch64 (GIC PPI 30)
-    and riscv64 (CLINT MTI), so tick accounting/policy stays in ring 3.
+    any Notification bound to its line. This is the only IRQ-binding interface
+    (the former direct Notification->IRQ method was removed).
+  - **Timer IRQ delivery on all architectures.** A ring-3 timer server mints an
+    IRQHandler for IRQ 0 (`IRQ_M_GET`) and binds its Notification via
+    `IRQ_H_BIND_NOTIFICATION`; the timer ISR delivers each tick to that
+    Notification on x86_64 (PIT IRQ0), aarch64 (GIC PPI 30) and riscv64 (CLINT
+    MTI), so tick accounting/policy stays in ring 3.
   - **MCP — maximum controlled priority (seL4 TCB_SetMCPriority/GetMCPriority).**
     Each TCB has an MCP (default 0 = unrestricted, like the root task).
     `TCB_SET_PRIORITY` (61) and the Tcb-cap `TCB_M_CAP_SET_PRIORITY` (15) refuse
@@ -1198,8 +1196,8 @@ capability-native shell. New functionality is added here, not in the kernel.
   a one-byte `SYS_CONSOLE_PUT` arch primitive) and the userspace timer server
   (binds IRQ0 to a Notification, counts ticks in user space, publishes a
   zero-copy shared counter read by clients). Kernel boot/panic diagnostics stay
-  in-kernel by necessity. Fixed a latent bug found here: `object::bind_irq` now
-  steals the IRQ from any prior binding (one IRQ -> one notification).
+  in-kernel by necessity. IRQ line 0 is bound via an IRQHandler capability
+  (`IRQ_M_GET` + `IRQ_H_BIND_NOTIFICATION`), one IRQ -> one notification.
 - ~~Multi-page IPC capability batching beyond `MAX_XFER_CAPS`~~ — raised
   `MAX_XFER_CAPS` from 4 to 8: one `SYS_SEND_CAPS` / `SYS_CALLV` message now
   transfers up to 8 capabilities (ktest `xfer8_*`).

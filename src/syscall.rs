@@ -202,7 +202,6 @@ pub const PAGE_M_MAP: u32 = 10;
 pub const PAGE_M_PHYS: u32 = 11;
 pub const DEVICE_M_MAP: u32 = 10;
 pub const DEVICE_M_PLATFORM: u32 = 11;
-pub const NOTIF_M_BIND_IRQ: u32 = 10;
 /// Bind a Notification to a TCB (seL4 Notification_Bind): signalling wakes it.
 pub const NOTIF_M_BIND_TCB: u32 = 11;
 /// IRQHandler capability methods (seL4 IRQHandler_*):
@@ -278,7 +277,6 @@ pub const OP_REGION_FRAME: u64 = 63;
 pub const OP_REGION_PAGES: u64 = 64;
 pub const OP_NOTIFY: u64 = 70;
 pub const OP_WAIT_NOTIFY: u64 = 71;
-pub const OP_IRQ_BIND: u64 = 72;
 pub const OP_CAP_DERIVE: u64 = 73;
 pub const OP_CAP_REVOKE: u64 = 74;
 pub const OP_CAP_COPY: u64 = 75;
@@ -731,7 +729,6 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::SharedPage(_), PAGE_M_MAP) => op(tid, OP_SHARED_MAP, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::SharedPage(_), PAGE_M_PHYS) => op(tid, OP_SHARED_PHYS, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Device(_), DEVICE_M_MAP) => op(tid, OP_DEVICE_MAP, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Notification(_), NOTIF_M_BIND_IRQ) => op(tid, OP_IRQ_BIND, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Notification(_), NOTIF_M_BIND_TCB) => op(tid, OP_NOTIF_BIND_TCB, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::IrqHandler(_), IRQ_H_BIND_NOTIFICATION) => op(tid, OP_IRQ_BIND_NOTIF, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::IrqHandler(_), IRQ_H_UNBIND) => op(tid, OP_IRQ_UNBIND_NOTIF, slot as u64, a1, 0, 0, 0),
@@ -1341,31 +1338,6 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                     {
                         // Return the accumulated pending bits (seL4-style word).
                         sched::wait_notification(id)
-                    }
-                    _ => u64::MAX,
-                },
-                None => u64::MAX,
-            }
-        }
-        OP_IRQ_BIND => {
-            let slot = a0 as usize;
-            let irq = a1 as u8;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::Notification(id)
-                        if c.rights.contains(crate::cap::Rights::WRITE)
-                            || c.rights.contains(crate::cap::Rights::RECV)
-                            || c.rights.contains(crate::cap::Rights::GRANT) =>
-                    {
-                        if crate::object::bind_irq(id, irq) {
-                            // Route the device GSI to vector 0x40+gsi via the IOAPIC
-                            // so the ISR delivers it to this Notification. GSIs above
-                            // 0x1f don't fit our stub range; ignore those.
-                            if (irq as u32) < 0x20 {
-                                crate::ioapic::route(irq as u32, 0x40u8.wrapping_add(irq));
-                            }
-                            0
-                        } else { u64::MAX }
                     }
                     _ => u64::MAX,
                 },

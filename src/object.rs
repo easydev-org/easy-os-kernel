@@ -729,26 +729,6 @@ pub fn clear_waiter_if(id: u64, tid: i16) {
 }
 
 /// Bind IRQ `irq` to notification `id`. Returns true on success.
-pub fn bind_irq(id: u64, irq: u8) -> bool {
-    let my_idx = id.wrapping_sub(OBJ_ID_BASE).wrapping_sub(1) as usize;
-    unsafe {
-        // The IRQ can be bound to only ONE notification at a time: clear any prior
-        // binding so a stale (possibly dead) server doesn't keep receiving it.
-        for i in 0..objs().len() {
-            if i != my_idx && (*objs())[i].live && (*objs())[i].ty == ObjType::Notification && (*objs())[i].irq == irq {
-                (*objs())[i].irq = 255;
-            }
-        }
-    }
-    if let Some(e) = entry(id) {
-        if e.ty == ObjType::Notification {
-            e.irq = irq;
-            return true;
-        }
-    }
-    false
-}
-
 /// Find the notification object bound to `irq` (for IRQ delivery in the kernel).
 pub fn notification_for_irq(irq: u8) -> Option<u64> {
     unsafe {

@@ -166,7 +166,6 @@ const SC_BIND: u32 = 11;
 const SC_UNBIND: u32 = 12;
 const SC_ADD_REFILL: u32 = 13;
 const DEVICE_MAP: u32 = 10;
-const NOTIF_BIND_IRQ: u32 = 10;
 const VCPU_VMWRITE: u32 = 11;
 const VCPU_VMREAD: u32 = 12;
 const VCPU_RUN: u32 = 13;
@@ -1010,9 +1009,14 @@ unsafe fn main() -> ! {
     // Bind a notification to an IRQ (GSI 5, a valid device line).
     let nf_irq = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
     check(nf_irq != u64::MAX, "notif_irq_create");
-    check(invoke1(inv(nf_irq, NOTIF_BIND_IRQ), 5) == 0, "notif_bind_irq");
+    // seL4 IRQHandler model: mint a handler capability for GSI 5 and bind the
+    // Notification to it (no direct Notification->IRQ method).
+    let h_irq5 = invoke1(inv_root(IRQ_GET), 5);
+    check(h_irq5 != u64::MAX, "notif_irq_handler_get");
+    check(invoke1(inv(h_irq5, IRQ_BIND_NOTIFICATION), nf_irq) == 0, "notif_bind_irq");
     // Notification method rights: NOTIFY needs WRITE|SEND, WAIT_NOTIFY needs
-    // READ|RECV, NOTIF_BIND_IRQ/NOTIF_BIND_TCB need WRITE (or RECV for IRQ).
+    // READ|RECV, NOTIF_BIND_TCB needs WRITE; the handler bind needs a
+    // WRITE/RECV/GRANT notification cap.
     {
         let nf_r = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV | R_SEND);
         check(nf_r != u64::MAX, "notifrights_create");
@@ -1022,7 +1026,7 @@ unsafe fn main() -> ! {
         // Read-only notification cap can wait/try but cannot signal or bind IRQ/TCB.
         check(sys2(SYS_NOTIFY, nf_ro, 0x1) == u64::MAX, "notifrights_notify_ro_refused");
         check(invoke1(inv(nf_ro, NOTIF_BIND_TCB), u64::MAX) == u64::MAX, "notifrights_bind_tcb_ro_refused");
-        check(invoke1(inv(nf_ro, NOTIF_BIND_IRQ), 5) == u64::MAX, "notifrights_bind_irq_ro_refused");
+        check(invoke1(inv(h_irq5, IRQ_BIND_NOTIFICATION), nf_ro) == u64::MAX, "notifrights_bind_irq_ro_refused");
         // Write-only notification cap can signal but cannot wait.
         check(sys2(SYS_NOTIFY, nf_wo, 0x7) == 0, "notifrights_notify_wo_ok");
         check(sys1(SYS_WAIT_NOTIFY, nf_wo) == u64::MAX, "notifrights_wait_wo_refused");
@@ -1037,7 +1041,9 @@ unsafe fn main() -> ! {
     {
         let nf_tmr = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
         check(nf_tmr != u64::MAX, "timer_irq_notif_create");
-        check(invoke1(inv(nf_tmr, NOTIF_BIND_IRQ), 0) == 0, "timer_irq_bind");
+        let h_tmr = invoke1(inv_root(IRQ_GET), 0);
+        check(h_tmr != u64::MAX, "timer_irq_handler_get");
+        check(invoke1(inv(h_tmr, IRQ_BIND_NOTIFICATION), nf_tmr) == 0, "timer_irq_bind");
         let _ = sys1(SYS_NOTIFY_TRY, nf_tmr); // drain any pending
         sys1(SYS_SLEEP, 3);
         let bits = sys1(SYS_NOTIFY_TRY, nf_tmr);
@@ -2696,8 +2702,8 @@ unsafe fn main() -> ! {
         check(h2 != u64::MAX && invoke1(inv(h2, CAP_KIND_IRQ), h2) == 14, "irqhandler_obj_create");
         // A non-IrqHandler cap cannot invoke IRQHandler methods: on an Endpoint
         // cap method 10 is EP_NB_SEND and fails with u64::MAX (it requires an
-        // Endpoint object, and a Notification cap method 10 is the legacy
-        // NOTIF_BIND_IRQ). Use the created IrqHandler cap with a bad arg instead.
+        // Endpoint object; method 10 on a Notification cap is now unassigned).
+        // Use the created IrqHandler cap with a bad arg instead.
         let nbad = invoke3(inv(h2, IRQ_BIND_NOTIFICATION), 9000, 0, 0);
         check(nbad == u64::MAX, "irqhandler_bad_notif_refused");
         // IRQ_UNBIND_NOTIF requires WRITE/RECV (or GRANT) on the Notification cap:
