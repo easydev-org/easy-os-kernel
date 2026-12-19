@@ -480,6 +480,15 @@ its previous contents.
     MSR-bitmap / host-stack frames back to the PMM and release the vmm
     side-table slot so a later `VCPU_CREATE` reuses it (previously the slot and
     frames leaked on every create/destroy cycle).
+  - **Notification/Endpoint method rights (seL4).** `SYS_NOTIFY` requires the
+    Notification cap to carry WRITE or SEND; `SYS_WAIT_NOTIFY` requires READ or
+    RECV; `NOTIF_M_BIND_IRQ` requires WRITE or RECV; `NOTIF_M_BIND_TCB`
+    requires WRITE; `EP_M_YIELD_TO` requires SEND on the Endpoint cap (same as
+    `EP_M_CANCEL_BADGED_SENDS`/`EP_M_NB_SEND` via the endpoint cap check). A
+    cap carrying GRANT is treated as satisfying these checks: a GRANT holder
+    can already mint a full-rights derived copy, so it has equivalent
+    authority (existing servers pass a GRANT-only notification cap to
+    supervisors).
   - **Object methods check the capability rights (seL4).** CNode methods require
     WRITE for `COPY`/`MINT`/`DELETE`/`MOVE`/`ROTATE`/`MUTATE`/`REVOKE` and READ
     for `GET`; Vcpu methods require WRITE for `VMWRITE`/`RUN`/`TRAPIO`/

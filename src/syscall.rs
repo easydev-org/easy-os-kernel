@@ -1269,7 +1269,11 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let bits = if a1 == 0 { 1 } else { a1 };
             match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
-                    crate::cap::ObjKind::Notification(id) => {
+                    crate::cap::ObjKind::Notification(id)
+                        if c.rights.contains(crate::cap::Rights::WRITE)
+                            || c.rights.contains(crate::cap::Rights::SEND)
+                            || c.rights.contains(crate::cap::Rights::GRANT) =>
+                    {
                         sched::notify_bits(id, bits);
                         0
                     }
@@ -1282,7 +1286,11 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let slot = a0 as usize;
             match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
-                    crate::cap::ObjKind::Notification(id) => {
+                    crate::cap::ObjKind::Notification(id)
+                        if c.rights.contains(crate::cap::Rights::READ)
+                            || c.rights.contains(crate::cap::Rights::RECV)
+                            || c.rights.contains(crate::cap::Rights::GRANT) =>
+                    {
                         // Return the accumulated pending bits (seL4-style word).
                         sched::wait_notification(id)
                     }
@@ -1296,7 +1304,11 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let irq = a1 as u8;
             match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
-                    crate::cap::ObjKind::Notification(id) => {
+                    crate::cap::ObjKind::Notification(id)
+                        if c.rights.contains(crate::cap::Rights::WRITE)
+                            || c.rights.contains(crate::cap::Rights::RECV)
+                            || c.rights.contains(crate::cap::Rights::GRANT) =>
+                    {
                         if crate::object::bind_irq(id, irq) {
                             // Route the device GSI to vector 0x40+gsi via the IOAPIC
                             // so the ISR delivers it to this Notification. GSIs above
@@ -1476,7 +1488,9 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let slot = a0 as usize;
             match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
-                    crate::cap::ObjKind::Endpoint(eid) => {
+                    crate::cap::ObjKind::Endpoint(eid)
+                        if c.rights.contains(crate::cap::Rights::SEND) =>
+                    {
                         if sched::yield_to(tid, eid) { 1 } else { 0 }
                     }
                     _ => u64::MAX,
@@ -1488,11 +1502,12 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // a0 = Notification cap slot, a1 = target tid (u64::MAX clears).
             let slot = a0 as usize;
             let nid = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE)
+                    || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
                     crate::cap::ObjKind::Notification(x) => x,
                     _ => return u64::MAX,
                 },
-                None => return u64::MAX,
+                _ => return u64::MAX,
             };
             if a1 == u64::MAX {
                 if crate::object::bind_notification_tcb(nid, -1) { 0 } else { u64::MAX }
@@ -2913,7 +2928,12 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let slot = a0 as usize;
             match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
-                    crate::cap::ObjKind::Notification(id) => {
+                    crate::cap::ObjKind::Notification(id)
+                        if c.rights.contains(crate::cap::Rights::READ)
+                            || c.rights.contains(crate::cap::Rights::WRITE)
+                            || c.rights.contains(crate::cap::Rights::SEND)
+                            || c.rights.contains(crate::cap::Rights::GRANT) =>
+                    {
                         crate::object::try_consume(id).unwrap_or(0)
                     }
                     _ => 0,

@@ -979,6 +979,26 @@ unsafe fn main() -> ! {
     let nf_irq = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
     check(nf_irq != u64::MAX, "notif_irq_create");
     check(invoke1(inv(nf_irq, NOTIF_BIND_IRQ), 5) == 0, "notif_bind_irq");
+    // Notification method rights: NOTIFY needs WRITE|SEND, WAIT_NOTIFY needs
+    // READ|RECV, NOTIF_BIND_IRQ/NOTIF_BIND_TCB need WRITE (or RECV for IRQ).
+    {
+        let nf_r = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV | R_SEND);
+        check(nf_r != u64::MAX, "notifrights_create");
+        let nf_ro = invoke1(inv(nf_r, CAP_DERIVE), R_READ);
+        let nf_wo = invoke1(inv(nf_r, CAP_DERIVE), R_WRITE);
+        check(nf_ro != u64::MAX && nf_wo != u64::MAX, "notifrights_derive");
+        // Read-only notification cap can wait/try but cannot signal or bind IRQ/TCB.
+        check(sys2(SYS_NOTIFY, nf_ro, 0x1) == u64::MAX, "notifrights_notify_ro_refused");
+        check(invoke1(inv(nf_ro, NOTIF_BIND_TCB), u64::MAX) == u64::MAX, "notifrights_bind_tcb_ro_refused");
+        check(invoke1(inv(nf_ro, NOTIF_BIND_IRQ), 5) == u64::MAX, "notifrights_bind_irq_ro_refused");
+        // Write-only notification cap can signal but cannot wait.
+        check(sys2(SYS_NOTIFY, nf_wo, 0x7) == 0, "notifrights_notify_wo_ok");
+        check(sys1(SYS_WAIT_NOTIFY, nf_wo) == u64::MAX, "notifrights_wait_wo_refused");
+        // The full cap can do both.
+        check(sys1(SYS_WAIT_NOTIFY, nf_r) == 0x7, "notifrights_full_wait_ok");
+        check(sys2(SYS_NOTIFY, nf_r, 0x2) == 0, "notifrights_full_notify_ok");
+        check(sys1(SYS_NOTIFY_TRY, nf_r) == 0x2, "notifrights_full_try_ok");
+    }
     // Timer IRQ delivery: bind a Notification to IRQ 0 (the timer line on every
     // arch: x86 PIT IRQ0, aarch64 GIC PPI 30, riscv CLINT MTI) and verify the
     // timer tick signals it (seL4 IRQ handler / notification delivery).
