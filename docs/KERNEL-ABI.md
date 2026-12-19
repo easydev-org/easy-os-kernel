@@ -38,7 +38,6 @@ semantics are unchanged.
 | 3 | `SYS_YIELD` | — | 0 |
 | 4 | `SYS_SLEEP` | a0=ticks | 0 |
 | 5 | `SYS_SEND` | a0=ep, a1=word, a2=cap slot or `u64::MAX` | 0 |
-| 6 | `SYS_RECV` | a0=ep | word |
 | 7 | `SYS_CALL` | a0=send_ep, a1=reply_ep, a2=word | reply word |
 | 8 | `SYS_REPLY` | a0=word | 0 / `u64::MAX` |
 | 9 | `SYS_REPLY_RECV` | a0=ep, a1=word | reply / recv result |
@@ -53,7 +52,6 @@ semantics are unchanged.
 | 18 | `SYS_SELF` | — | caller tid |
 | 19 | `SYS_INVOKE` | a0=slot\|method<<32, a1..a4 | method result |
 | 21 | `SYS_CONSOLE_PUT` | a0=byte | 0 |
-| 22 | `SYS_SPAWN` | a0=ELF ptr, a1=len | child tid / `u64::MAX` |
 | 23 | `SYS_WAIT` | a0=child tid | exit code |
 | 24 | `SYS_SEND_CAPS` | a0=ep, a1=word, a2=slot ptr, a3=count | 0 |
 | 25 | `SYS_CALLV` | a0=CallDesc ptr | reply nwords |
@@ -390,8 +388,9 @@ its previous contents.
   oldest queued sender or queues. Messages are **multi-word** (`MSG_WORDS = 8`),
   stored in the sending task's TCB (seL4-style message registers), so concurrent
   senders never overwrite each other; up to `MAX_XFER_CAPS` capabilities ride
-  along. (`SYS_SENDV`/`SYS_RECVV` for word arrays; `SYS_SEND`/`SYS_RECV` remain
-  single-word compatible.)
+  along. (`SYS_SENDV`/`SYS_RECVV` for word arrays; `SYS_SEND` sends a single
+  word and `SYS_RECVV` with count 1 receives one word — the former single-word
+  receive syscall was removed.)
   - **Reply capability (seL4 `tcbReply`).** A `Call` installs a one-shot reply
     capability on the server TCB (`pending_reply_to`/`pending_reply_ep`, plus the
     caller's call sequence `pending_reply_seq`): the server may reply only to
@@ -1001,7 +1000,7 @@ its previous contents.
 paging, physical-frame allocator, heap, GDT/IDT/ring-3 entry, preemptive
 scheduler (ring-3 time slices), blocking IPC + capability transfer, capability
 table + object lifecycle (mint/derive/copy/revoke/destroy), clock/PIT,
-ACPI enumeration, LAPIC/SMP bring-up, and the `SYS_SPAWN` bootstrap ELF loader.
+ACPI enumeration, LAPIC/SMP bring-up, and the `TCB_M_SPAWN` bootstrap ELF loader.
 
 ### Purity boundary (what is mechanism vs. what moved to user space)
 
@@ -1015,7 +1014,7 @@ atomic switch / generations are a user-space library over the cap primitives
 (`SYS_CAP_DERIVE/REVOKE/COPY`). The kernel only offers those primitives.
 
 **ELF loading is user space.** `SYS_TASK_CREATE` only copies memory segments; a
-ring-3 loader parses ELF and calls it. `SYS_SPAWN` remains solely to bootstrap the
+ring-3 loader parses ELF and calls it. `TCB_M_SPAWN` remains solely to bootstrap the
 very first user process.
 
 **Deliberately in-kernel (mechanism, not policy):**

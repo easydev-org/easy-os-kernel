@@ -20,7 +20,6 @@ const SYS_EXIT: u64 = 2;
 const SYS_YIELD: u64 = 3;
 const SYS_SLEEP: u64 = 4;
 const SYS_SEND: u64 = 5;
-const SYS_RECV: u64 = 6;
 const SYS_CALL: u64 = 7;
 const SYS_REPLY: u64 = 8;
 const SYS_REPLY_RECV: u64 = 9;
@@ -35,7 +34,6 @@ const SYS_NOTIFY_TRY: u64 = 17;
 const SYS_SELF: u64 = 18;
 const SYS_INVOKE: u64 = 19;
 const SYS_CONSOLE_PUT: u64 = 21;
-const SYS_SPAWN: u64 = 22;
 const SYS_WAIT: u64 = 23;
 const SYS_SEND_CAPS: u64 = 24;
 const SYS_CALLV: u64 = 25;
@@ -340,6 +338,15 @@ unsafe fn invoke4(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
     raw5(SYS_INVOKE, a0, a1, a2, a3, a4)
 }
 
+/// Blocking single-word receive on endpoint `ep` (via SYS_RECVV, the only
+/// receive-based syscall; the former single-word receive syscall is gone).
+#[inline]
+unsafe fn recv1(ep: u64) -> u64 {
+    let mut out = [0u64; 1];
+    let n = sys3(SYS_RECVV, ep, out.as_mut_ptr() as u64, 1);
+    if n == u64::MAX { u64::MAX } else if n == 0 { 0 } else { out[0] }
+}
+
 unsafe fn put_str(s: &str) {
     for &b in s.as_bytes() { sys1(SYS_CONSOLE_PUT, b as u64); }
 }
@@ -448,7 +455,7 @@ pub extern "C" fn echo_server_mem(_arg: u64) -> ! {
         let req = packed & 0xffff_ffff;
         let rep = packed >> 32;
         loop {
-            let w = sys1(SYS_RECV, req);
+            let w = recv1(req);
             sys3(SYS_SEND, rep, w.wrapping_add(1), u64::MAX);
         }
     }
@@ -461,7 +468,7 @@ pub extern "C" fn call_server_mem(_arg: u64) -> ! {
         let packed = SHARED_WORD;
         let req = packed & 0xffff_ffff;
         loop {
-            let w = sys1(SYS_RECV, req);
+            let w = recv1(req);
             sys1(SYS_REPLY, w.wrapping_add(1));
         }
     }
@@ -477,7 +484,7 @@ pub extern "C" fn stale_old_server(_arg: u64) -> ! {
     unsafe {
         thread_park();
         let req = SHARED_BUF[0];
-        let _w = sys1(SYS_RECV, req);
+        let _w = recv1(req);
         let rslot = invoke0(inv_root(TCB_SAVE_CALLER));
         SHARED_BUF[8] = 1;
         // Wait until the new server has received the NEW Call and saved its
@@ -506,7 +513,7 @@ pub extern "C" fn stale_new_server(_arg: u64) -> ! {
     unsafe {
         thread_park();
         let req = SHARED_BUF[1];
-        let w = sys1(SYS_RECV, req);
+        let w = recv1(req);
         let rslot = invoke0(inv_root(TCB_SAVE_CALLER));
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         core::ptr::write_volatile(&raw mut SHARED_BUF[13], 1);
@@ -538,7 +545,7 @@ pub extern "C" fn sc_donor_server(_arg: u64) -> ! {
         thread_park();
         let req = SHARED_WORD & 0xffff_ffff;
         loop {
-            let w = sys1(SYS_RECV, req);
+            let w = recv1(req);
             let me = sys0(SYS_SELF);
             SHARED_BUF[6] = invoke1(inv_root(TCB_SC_REMAINING), me);
             SHARED_BUF[7] = invoke1(inv_root(TCB_SC_REMAINING), SC_DONOR_TID);
@@ -552,7 +559,7 @@ pub extern "C" fn savecaller_server(_arg: u64) -> ! {
     unsafe {
         thread_park();
         let req = SHARED_WORD & 0xffff_ffff;
-        let w = sys1(SYS_RECV, req);
+        let w = recv1(req);
         let rslot = invoke0(inv_root(TCB_SAVE_CALLER));
         SHARED_BUF[8] = rslot;
         let rcall = if rslot != u64::MAX {
@@ -576,7 +583,7 @@ pub extern "C" fn reply_recv_server(_arg: u64) -> ! {
     unsafe {
         thread_park();
         let req = SHARED_WORD & 0xffff_ffff;
-        let mut w = sys1(SYS_RECV, req);
+        let mut w = recv1(req);
         loop {
             // Reply to the current caller and block for the next request in one
             // syscall; the return value is the next request word.
@@ -629,7 +636,7 @@ pub extern "C" fn idle_loop(_arg: u64) -> ! {
 }
 
 
-/// Thread that blocks in SYS_RECV on the endpoint id in SHARED_WORD. Used to
+/// Thread that blocks in SYS_RECVV on the endpoint id in SHARED_WORD. Used to
 /// verify that destroying an endpoint wakes blocked waiters (seL4 abort).
 #[no_mangle]
 /// Thread that blocks in SYS_WAIT_NOTIFY on the notification id in
@@ -650,7 +657,7 @@ pub extern "C" fn blocked_recv_thread(_arg: u64) -> ! {
     unsafe {
         thread_park();
         let ep = SHARED_WORD;
-        let r = sys1(SYS_RECV, ep);
+        let r = recv1(ep);
         SHARED_BUF[6] = r;
         SHARED_BUF[7] = 1;
         loop { sys0(SYS_YIELD); }
@@ -679,7 +686,7 @@ pub extern "C" fn reply_twice_server(_arg: u64) -> ! {
         thread_park();
         let packed = SHARED_WORD;
         let req = packed & 0xffff_ffff;
-        let _w = sys1(SYS_RECV, req);
+        let _w = recv1(req);
         sys1(SYS_REPLY, 8);
         let second = sys1(SYS_REPLY, 9);
         if second == u64::MAX { SHARED_BUF[6] = 1; }
@@ -1092,7 +1099,7 @@ unsafe fn main() -> ! {
     check(c1 != u64::MAX && c2 != u64::MAX, "cap_copy_to_thread");
     check(thread_unpark(tid) != u64::MAX, "thread_unpark");
     sys3(SYS_SEND, req_id, 41, u64::MAX);
-    let r = sys1(SYS_RECV, rep_id);
+    let r = recv1(rep_id);
     check(r == 42, "endpoint_send_recv_roundtrip");
     check(invoke1(inv_root(TCB_TASK_KILL), tid) == 0, "thread_kill");
 
@@ -1106,7 +1113,7 @@ unsafe fn main() -> ! {
     let bslot = invoke3(inv(ep_b, CAP_COPY_NAMED), tb, R_SEND | (bh << 32), 0xBEEF);
     check(bslot != u64::MAX, "badge_cap_copy_named_badged");
     thread_unpark(tb);
-    let bw = sys1(SYS_RECV, ep_bid);
+    let bw = recv1(ep_bid);
     check(bw == 0xBEEF_0000, "badge_msg_word");
     check(invoke0(inv_root(OBJ_MSG_BADGE)) == 0xBEEF, "msg_badge_received");
     check(invoke1(inv_root(TCB_TASK_KILL), tb) == 0, "badge_sender_kill");
@@ -1394,7 +1401,7 @@ unsafe fn main() -> ! {
     // carry GRANT (seL4: transfer requires the Grant right on the source cap).
     let _ = invoke2(inv(sp_cap, CAP_COPY_NAMED), tc, R_READ | R_WRITE | R_GRANT | (hsp << 32));
     thread_unpark(tc);
-    let cw = sys1(SYS_RECV, ep_capid);
+    let cw = recv1(ep_capid);
     check(cw == 0xCAFE, "send_caps_word");
     let last = invoke0(inv_root(CAP_LAST));
     check(last != u64::MAX, "cap_last_slot");
@@ -1433,7 +1440,7 @@ unsafe fn main() -> ! {
         check(granted, "xfer8_grant_pages");
         SHARED_WORD = ep8_id;
         thread_unpark(t8);
-        let w8 = sys1(SYS_RECV, ep8_id);
+        let w8 = recv1(ep8_id);
         check(w8 == 0xCAFE8, "xfer8_word");
         // The receiver's table now contains all 8 transferred SharedPages.
         let mut found = 0usize;
@@ -2070,8 +2077,8 @@ unsafe fn main() -> ! {
     let ep_bad_id = invoke0(inv(ep_bad, CAP_OBJID));
     check(sys3(SYS_SENDV, ep_bad_id, arch::UNMAPPED_VA, 2) == u64::MAX, "bad_user_ptr_sendv_denied");
     check(sys3(SYS_RECVV_NB, ep_bad_id, arch::UNMAPPED_VA, 2) == u64::MAX, "bad_user_ptr_recvv_denied");
-    check(sys2(SYS_SPAWN, arch::UNMAPPED_VA, 0x100) == u64::MAX, "bad_user_ptr_spawn_denied");
-    check(sys2(SYS_SPAWN, 0x1000, 0x100) == u64::MAX, "low_kernel_ptr_spawn_denied");
+    check(invoke2(inv_root(TCB_SPAWN), arch::UNMAPPED_VA, 0x100) == u64::MAX, "bad_user_ptr_spawn_denied");
+    check(invoke2(inv_root(TCB_SPAWN), 0x1000, 0x100) == u64::MAX, "low_kernel_ptr_spawn_denied");
 
     // 8) Untyped + sized frames (2 MiB) + VSpace map/protect/unmap.
     let ut = invoke1(inv_root(UNTYPED_CREATE), 512);
@@ -2355,7 +2362,7 @@ unsafe fn main() -> ! {
         // A retyped endpoint is usable: send + recv roundtrip through it.
         let epu_id = invoke0(inv(epu, CAP_OBJID));
         check(epu_id != u64::MAX, "retype_ep_objid");
-        // SYS_SEND / SYS_RECV take the Endpoint OBJECT ID (seL4-style object
+        // SYS_SEND / SYS_RECVV take the Endpoint OBJECT ID (seL4-style object
         // lookup through the caller cap table), like the OBJ_CREATE endpoints.
         SHARED_WORD = epu_id;
         SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
@@ -2599,7 +2606,7 @@ unsafe fn main() -> ! {
         check(wslot != u64::MAX, "tcbdeleg_copy_write");
         SHARED_BUF[8] = wslot; SHARED_BUF[9] = ep_d_id; SHARED_BUF[10] = td1;
         thread_unpark(agent);
-        let r1 = sys1(SYS_RECV, ep_d_id);
+        let r1 = recv1(ep_d_id);
         check(r1 == 0, "tcbdeleg_write_cap_controls");
         // (b) READ-only Tcb cap for td2 -> agent's TCB_SET_TLS(td2) is denied.
         let rslot = invoke3(inv(tcbd2, CAP_COPY), agent, R_READ, 0);
@@ -2607,7 +2614,7 @@ unsafe fn main() -> ! {
         let _ = wait_blocked(agent);
         SHARED_BUF[8] = rslot; SHARED_BUF[9] = ep_d_id; SHARED_BUF[10] = td2;
         thread_unpark(agent);
-        let r2 = sys1(SYS_RECV, ep_d_id);
+        let r2 = recv1(ep_d_id);
         check(r2 == u64::MAX, "tcbdeleg_read_cap_denied");
         let _ = invoke1(inv_root(TCB_TASK_KILL), agent);
         let _ = invoke0(inv(tcbd, TCB_CAP_KILL));
@@ -2995,7 +3002,7 @@ unsafe fn main() -> ! {
     check(wait_blocked(town), "attack_thread_parked");
     let _ = invoke3(inv(ep_own, CAP_COPY), town, R_SEND, 0);
     thread_unpark(town);
-    let res = sys1(SYS_RECV, ep_ownid);
+    let res = recv1(ep_ownid);
     check(res == 0x600D, "cross_task_control_denied");
     let _ = invoke1(inv_root(TCB_TASK_KILL), town);
 
@@ -3053,7 +3060,7 @@ unsafe fn main() -> ! {
     check(invoke1(inv_root(TCB_TASK_START), sp_tid) == 1, "spawn_task_start");
     let wcode = sys1(SYS_WAIT, sp_tid);
     check(wcode == 3, "spawn_wait_exit_code");
-    let s_tid = sys2(SYS_SPAWN, elf.as_ptr() as u64, elf.len() as u64);
+    let s_tid = invoke2(inv_root(TCB_SPAWN), elf.as_ptr() as u64, elf.len() as u64);
     check(s_tid != u64::MAX && s_tid != 0, "spawn_syscall");
     let wcode2 = sys1(SYS_WAIT, s_tid);
     check(wcode2 == 3, "spawn_syscall_wait");
@@ -3504,7 +3511,7 @@ pub extern "C" fn kill_server_thread(_arg: u64) -> ! {
         thread_park();
         let req = KILL_EP;
         // Block receiving a Call; never reply (parent's killer thread kills us).
-        let _w = sys1(SYS_RECV, req);
+        let _w = recv1(req);
         loop { sys0(SYS_YIELD); }
     }
 }
@@ -3549,7 +3556,7 @@ pub extern "C" fn xrev_thread(_arg: u64) -> ! {
         // Wait for the parent to grant a cap (signal word 1), then block on the
         // same ep for the "go" word.
         loop {
-            let w = sys1(SYS_RECV, ep);
+            let w = recv1(ep);
             if w == 1 { break; }
         }
         // Tell parent we are ready for the revoke race window.

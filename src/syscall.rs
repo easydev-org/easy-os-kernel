@@ -27,7 +27,6 @@ pub const SYS_EXIT: u64 = 2;
 pub const SYS_YIELD: u64 = 3;
 pub const SYS_SLEEP: u64 = 4;
 pub const SYS_SEND: u64 = 5;
-pub const SYS_RECV: u64 = 6;
 pub const SYS_CALL: u64 = 7;
 pub const SYS_REPLY: u64 = 8;
 pub const SYS_REPLY_RECV: u64 = 9;
@@ -45,7 +44,6 @@ pub const SYS_INVOKE: u64 = 19;
 /// the kernel root (task control, object creation, cap-table queries).
 pub const INVOKE_ROOT: u64 = 0xffff_ffff;
 pub const SYS_CONSOLE_PUT: u64 = 21;
-pub const SYS_SPAWN: u64 = 22;
 pub const SYS_WAIT: u64 = 23;
 pub const SYS_SEND_CAPS: u64 = 24;
 pub const SYS_CALLV: u64 = 25;
@@ -233,7 +231,6 @@ pub const OBJ_M_MSR: u32 = 43;
 pub const OP_LOG: u64 = 1;
 pub const OP_EXIT: u64 = 2;
 pub const OP_SEND: u64 = 10;
-pub const OP_RECV: u64 = 11;
 pub const OP_SENDV: u64 = 55;
 pub const OP_RECVV: u64 = 56;
 pub const OP_RECVV_NB: u64 = 103;
@@ -567,7 +564,6 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         SYS_YIELD => op(tid, OP_YIELD, a0, a1, a2, a3, a4),
         SYS_SLEEP => op(tid, OP_SLEEP, a0, a1, a2, a3, a4),
         SYS_SEND => op(tid, OP_SEND, a0, a1, a2, a3, a4),
-        SYS_RECV => op(tid, OP_RECV, a0, a1, a2, a3, a4),
         SYS_CALL => op(tid, OP_CALL, a0, a1, a2, a3, a4),
         SYS_REPLY => op(tid, OP_REPLY, a0, a1, a2, a3, a4),
         SYS_REPLY_RECV => op(tid, OP_REPLY_RECV, a0, a1, a2, a3, a4),
@@ -584,7 +580,6 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         SYS_NOTIFY_TRY => op(tid, OP_NOTIFY_TRY, a0, a1, a2, a3, a4),
         SYS_SELF => op(tid, OP_SELF, a0, a1, a2, a3, a4),
         SYS_CONSOLE_PUT => op(tid, OP_CONSOLE_PUT, a0, a1, a2, a3, a4),
-        SYS_SPAWN => op(tid, OP_SPAWN, a0, a1, a2, a3, a4),
         SYS_WAIT => op(tid, OP_WAIT, a0, a1, a2, a3, a4),
         SYS_SEND_CAPS => op(tid, OP_SEND_CAPS, a0, a1, a2, a3, a4),
         SYS_CALLV => op(tid, OP_CALLV, a0, a1, a2, a3, a4),
@@ -845,13 +840,6 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             sched::send(tid, ep, word, cap);
             0
         }
-        OP_RECV => {
-            // rdi = ep. Legacy single-word receive (multi-word uses RECVV, whose
-            // count is the 3rd arg rdx). Capabilities still land in the TCB.
-            let ep = a0;
-            let w = sched::recv_words(tid, ep, 1);
-            w
-        }
         OP_OBJ_CREATE => {
             // a0 = type (0 endpoint, 1 shared page, 5 notification, 6 frame,
             // 7 vspace), a1 = rights. Creates the object AND installs a cap in the
@@ -1094,7 +1082,8 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             }
         }
         OP_SPAWN => {
-            // rdi = user ptr to an ELF image, rsi = length. Returns child tid or u64::MAX.
+            // TCB_M_SPAWN (root method 35): a1 = user ptr to an ELF image, a2 = length.
+            // Returns child tid or u64::MAX.
             let ptr = a0 as *const u8;
             let len = a1 as usize;
             if len == 0 || len > 8 * 1024 * 1024 {
@@ -1150,7 +1139,10 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 if cr3 == 0 || a1 < crate::user::USER_BASE
                     || crate::arch::probe_user_paddr(cr3, a1, true).is_none() { return u64::MAX; }
             }
-            sched::recv_words(tid, ep, want);
+            // seL4 abort semantics: an endpoint/notification destroyed while
+            // waiting unblocks the waiter with u64::MAX (same as the removed
+            // single-word receive syscall).
+            if sched::recv_words(tid, ep, want) == u64::MAX { return u64::MAX; }
             let mut m = sched::Msg::empty();
             let n = sched::recv_message(tid, &mut m);
             let ncopy = n.min(want);
@@ -3022,8 +3014,8 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             if t < sched::MAX_TASKS { sched::task_ref(t).state as u64 } else { 0 }
         }
         OP_SPAWN_SUSPEND => {
-            // Like SYS_SPAWN but the child is left STOPPED (not runnable): the
-            // spawner wires its caps, then releases it with SYS_TASK_START.
+            // Like TCB_M_SPAWN but the child is left STOPPED (not runnable): the
+            // spawner wires its caps, then releases it with TCB_M_TASK_START.
             let ptr = a0 as *const u8;
             let len = a1 as usize;
             if len == 0 || len > 8 * 1024 * 1024 {
