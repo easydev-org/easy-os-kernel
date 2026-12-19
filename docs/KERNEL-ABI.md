@@ -55,6 +55,7 @@ semantics are unchanged.
 | 23 | `SYS_WAIT` | a0=child tid | exit code |
 | 24 | `SYS_SEND_CAPS` | a0=ep, a1=word, a2=slot ptr, a3=count | 0 |
 | 25 | `SYS_CALLV` | a0=CallDesc ptr | reply nwords |
+| 26 | `SYS_REPLY_RECV_REGS` | a0=recv_ep, a1=reply word, a2=out ptr, a3=want\|regs_n<<16, a4=regs ptr (0=none) | nwords; writes badge at out[want] |
 
 ## INVOKE methods
 

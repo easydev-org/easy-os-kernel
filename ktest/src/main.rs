@@ -37,6 +37,7 @@ const SYS_CONSOLE_PUT: u64 = 21;
 const SYS_WAIT: u64 = 23;
 const SYS_SEND_CAPS: u64 = 24;
 const SYS_CALLV: u64 = 25;
+const SYS_REPLY_RECV_REGS: u64 = 26;
 
 const INVOKE_ROOT: u64 = 0xffff_ffff;
 
@@ -3017,6 +3018,42 @@ unsafe fn main() -> ! {
     check(REG_BUF[arch::TF_ARG0] == 0x4321, "deleg_return_rewritten_by_write_regs");
     check(sys1(SYS_REPLY, 0) == 0, "deleg_reply_second");
     check(invoke1(inv_root(TCB_TASK_KILL), tid_d) == 0, "deleg_thread_kill");
+
+    // 10b) SYS_REPLY_RECV_REGS: one syscall writes the replied task's TCB
+    //      registers, replies to it, and blocks receiving the next fault-
+    //      endpoint message (L4 reply_and_wait + seL4 ReplyRecv).
+    {
+        let ep_r = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let ep_r_id = invoke0(inv(ep_r, CAP_OBJID));
+        let tid_r = new_thread(deleg_syscall_guest as usize as u64);
+        check(wait_blocked(tid_r), "rrregs_thread_parked");
+        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_r, ep_r) == 0, "rrregs_bind_faultep");
+        check(invoke2(inv_root(TCB_SET_DELEGATE), tid_r, 1) == 0, "rrregs_bind_delegate");
+        thread_unpark(tid_r);
+        let mut out = [0u64; 10];
+        let mut b = 0u64;
+        let n1 = sys4(SYS_RECVV, ep_r_id, (&raw mut out) as u64, 8, (&raw mut b) as u64) as usize;
+        check(n1 == 4 && out[0] == TF_EVENT_SYSCALL && b == tid_r, "rrregs_first_event");
+        for i in 0..64 { REG_BUF[i] = 0; }
+        let rn1 = invoke3(inv_root(TCB_READ_REGS), tid_r, (&raw mut REG_BUF) as u64, tw);
+        check(rn1 == tw, "rrregs_read_regs");
+        REG_BUF[arch::TF_RET] = 0x4321;
+        let mut out2 = [0u64; 10];
+        let packed = 8u64 | ((tw as u64) << 16);
+        let n2 = raw5(SYS_REPLY_RECV_REGS, ep_r_id, 0,
+                      (&raw mut out2) as u64, packed, (&raw const REG_BUF) as u64) as usize;
+        check(n2 == 4, "rrregs_returns_next_nwords");
+        check(out2[0] == TF_EVENT_SYSCALL, "rrregs_second_event_kind");
+        check(out2[8] == tid_r, "rrregs_second_event_badge");
+        for i in 0..64 { REG_BUF[i] = 0; }
+        check(invoke3(inv_root(TCB_READ_REGS), tid_r, (&raw mut REG_BUF) as u64, tw) == tw,
+              "rrregs_read_regs_second");
+        check(REG_BUF[arch::TF_ARG0] == 0x4321, "rrregs_register_write_back_visible");
+        // Finish the second event with a plain reply (no register write-back).
+        check(sys1(SYS_REPLY, 0) == 0, "rrregs_final_reply");
+        check(invoke1(inv_root(TCB_TASK_KILL), tid_r) == 0, "rrregs_thread_kill");
+        let _ = invoke0(inv(ep_r, CAP_DELETE));
+    }
 
     // 11) TCB_SET_DELEGATE is a per-task toggle bound to the fault endpoint:
     //     turning it off makes the task's syscalls run in-kernel again (no more

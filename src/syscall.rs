@@ -45,6 +45,14 @@ pub const SYS_CONSOLE_PUT: u64 = 21;
 pub const SYS_WAIT: u64 = 23;
 pub const SYS_SEND_CAPS: u64 = 24;
 pub const SYS_CALLV: u64 = 25;
+/// ReplyRecv with TCB register write-back (L4 `reply_and_wait` + seL4
+/// ReplyRecv): a0=recv_ep, a1=reply word, a2=out ptr (u64 words), a3 packs
+/// want_nwords (low 16 bits) and regs_nwords (high 16 bits), a4=regs ptr
+/// (0 = no register write-back). Writes the register context of the task
+/// being replied to, replies to it, then blocks receiving the next message on
+/// recv_ep; writes up to want_nwords into out[0..n] and the message badge
+/// into out[want_nwords]. Returns the number of words received, or u64::MAX.
+pub const SYS_REPLY_RECV_REGS: u64 = 26;
 
 // ---- INVOKE method numbers (per object kind; 32-bit) -----------------------
 pub const CAP_M_COPY: u32 = 0x1001;
@@ -305,6 +313,7 @@ pub const OP_CAP_OBJID: u64 = 86;
 pub const OP_SET_PRIORITY: u64 = 88;
 pub const OP_REPLY: u64 = 89;
 pub const OP_REPLY_RECV: u64 = 66;
+pub const OP_REPLY_RECV_REGS: u64 = 215;
 pub const OP_DISABLE_FPU: u64 = 67;
 pub const OP_UNTYPED_CREATE: u64 = 90;
 pub const OP_UNTYPED_RETYPE: u64 = 91;
@@ -609,6 +618,7 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         SYS_CALL => op(tid, OP_CALL, a0, a1, a2, a3, a4),
         SYS_REPLY => op(tid, OP_REPLY, a0, a1, a2, a3, a4),
         SYS_REPLY_RECV => op(tid, OP_REPLY_RECV, a0, a1, a2, a3, a4),
+        SYS_REPLY_RECV_REGS => op(tid, OP_REPLY_RECV_REGS, a0, a1, a2, a3, a4),
         SYS_SENDV => op(tid, OP_SENDV, a0, a1, a2, a3, a4),
         SYS_RECVV => op(tid, OP_RECVV, a0, a1, a2, a3, a4),
         SYS_RECVV_NB => op(tid, OP_RECVV_NB, a0, a1, a2, a3, a4),
@@ -1287,6 +1297,49 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_REPLY_RECV => {
             // seL4 ReplyRecv: reply to caller (rdx=word) + receive next on ep (rdi).
             sched::reply_recv(tid, a0, a2, 1)
+        }
+        OP_REPLY_RECV_REGS => {
+            // a0 = recv_ep, a1 = reply word, a2 = out ptr, a3 = want | regs_n<<16,
+            // a4 = regs ptr (0 = none). Write the replied task's TCB registers,
+            // reply, then receive the next message on recv_ep.
+            let recv_ep = a0;
+            let word = a1;
+            let out_ptr = a2;
+            let want = (a3 & 0xffff) as usize;
+            let regs_n = ((a3 >> 16) & 0xffff) as usize;
+            let regs_ptr = a4;
+            if want > sched::MSG_WORDS { return u64::MAX; }
+            let mut regs = [0u64; crate::arch::TRAP_WORDS];
+            let mut have_regs = false;
+            if regs_ptr != 0 {
+                if regs_n == 0 || regs_n > crate::arch::TRAP_WORDS { return u64::MAX; }
+                if !read_user_words(tid, regs_ptr, regs_n, &mut regs[..regs_n]) { return u64::MAX; }
+                have_regs = true;
+            }
+            if have_regs {
+                // The task awaiting our reply is the caller of the last Call /
+                // fault-endpoint message (its one-shot reply binding).
+                let target = unsafe { sched::task_mut_ref(tid).pending_reply_to };
+                if target >= 0 {
+                    let t = target as usize;
+                    if !sched::write_delegated_frame(t, &regs[..regs_n], regs_n) {
+                        return u64::MAX;
+                    }
+                }
+            }
+            let r = sched::reply_recv(tid, recv_ep, word, want.max(1));
+            if r == u64::MAX { return u64::MAX; }
+            let mut m = sched::Msg::empty();
+            let n = sched::recv_message(tid, &mut m);
+            let ncopy = n.min(want);
+            if ncopy > 0 && out_ptr != 0 {
+                if !write_user_words(tid, out_ptr, &m.words, ncopy) { return u64::MAX; }
+            }
+            if out_ptr != 0 {
+                let b = [m.badge];
+                if !write_user_words(tid, out_ptr + (want as u64) * 8, &b, 1) { return u64::MAX; }
+            }
+            ncopy as u64
         }
         OP_DISABLE_FPU => {
             // seL4_TCBFlag_fpuDisabled for the caller: subsequent switches skip its

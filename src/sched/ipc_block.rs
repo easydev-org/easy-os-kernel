@@ -668,6 +668,12 @@ pub fn reply_recv(tid: usize, recv_ep: u64, word: u64, nwords: usize) -> u64 {
             // lock acquisition instead of two). We are parked as a receiver and
             // blocked, so keep_prev=false does not re-enqueue us.
             switch = switch_prep_locked(handoff.unwrap(), false);
+        } else if taken.is_some() && handoff.is_some() {
+            // A different sender was already queued, so we take its message
+            // inline and do NOT switch to the replied caller. The caller was
+            // removed from the ready queue for the hand-off, so enqueue it now
+            // (otherwise the replied task is runnable but never scheduled).
+            rq_enqueue_locked(handoff.unwrap());
         }
         if let Some(w) = taken {
             return w; // got the next request inline; continue without switching
