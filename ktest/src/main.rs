@@ -53,6 +53,7 @@ const CAP_COUNT: u32 = 0x1009;
 const CAP_REPLY: u32 = 0x100a;
 const CAP_MOVE: u32 = 0x100b;
 const CAP_MUTATE: u32 = 0x100c;
+const CAP_DELETE: u32 = 0x100e;
 const CAP_ROTATE: u32 = 0x100d;
 const CAP_KIND: u32 = 0x1010;
 const CAP_KIND_IRQ: u32 = 0x1010;
@@ -66,7 +67,6 @@ const CNODE_ROTATE: u32 = 16;
 const CNODE_MUTATE: u32 = 17;
 
 // Root methods
-const OBJ_DESTROY: u32 = 41;
 const OBJ_MSR: u32 = 43;
 const TCB_SET_PRIORITY: u32 = 61;
 const TCB_SET_SCHED_CONTEXT: u32 = 62;
@@ -807,7 +807,7 @@ pub extern "C" fn send_caps8_thread(_arg: u64) -> ! {
     }
 }
 
-/// Child for the OBJ_DESTROY authorization test: create an Endpoint, copy its
+/// Child for the CAP_DELETE authorization test: create an Endpoint, copy its
 /// capability into the CNode cap in SHARED_BUF[0] at slot 3, report the object
 /// id in SHARED_BUF[1], done flag SHARED_BUF[2].
 #[no_mangle]
@@ -1133,7 +1133,7 @@ unsafe fn main() -> ! {
         let mut spins = 0u64;
         while thread_state(tw) != TASK_BLOCKED && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
         check(thread_state(tw) == TASK_BLOCKED, "notif_abort_thread_blocked");
-        let _ = invoke1(inv_root(OBJ_DESTROY), nf_ab_id);
+        let _ = invoke0(inv(nf_ab, CAP_DELETE));
         spins = 0;
         while SHARED_BUF[7] == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
         check(SHARED_BUF[7] == 1, "notif_abort_woken");
@@ -1344,7 +1344,7 @@ unsafe fn main() -> ! {
         }
         let mut all_gone = true;
         for i in 0..200usize {
-            let _ = invoke1(inv_root(OBJ_DESTROY), ids[i]);
+            let _ = invoke0(inv(caps[i], CAP_DELETE));
             if invoke0(inv(caps[i], CAP_OBJID)) != u64::MAX { all_gone = false; }
         }
         check(all_gone, "endpoint_many_destroyed");
@@ -1364,7 +1364,7 @@ unsafe fn main() -> ! {
         let mut spins = 0u64;
         while thread_state(tr) != TASK_BLOCKED && spins < 5000 { sys0(SYS_YIELD); spins += 1; }
         check(thread_state(tr) == TASK_BLOCKED, "ep_destroy_recv_blocked");
-        let _ = invoke1(inv_root(OBJ_DESTROY), ep_did);
+        let _ = invoke0(inv(ep_d, CAP_DELETE));
         spins = 0;
         while SHARED_BUF[7] == 0 && spins < 20000 { sys0(SYS_YIELD); spins += 1; }
         check(SHARED_BUF[7] == 1, "ep_destroy_recv_woken");
@@ -1383,7 +1383,7 @@ unsafe fn main() -> ! {
         spins = 0;
         while thread_state(ts2) != TASK_BLOCKED && spins < 5000 { sys0(SYS_YIELD); spins += 1; }
         check(thread_state(ts2) == TASK_BLOCKED, "ep_destroy_send_blocked");
-        let _ = invoke1(inv_root(OBJ_DESTROY), ep_sid);
+        let _ = invoke0(inv(ep_s, CAP_DELETE));
         spins = 0;
         while SHARED_BUF[6] == 0 && spins < 20000 { sys0(SYS_YIELD); spins += 1; }
         check(SHARED_BUF[6] == 1, "ep_destroy_send_woken");
@@ -1810,9 +1810,8 @@ unsafe fn main() -> ! {
         let rn = invoke1(inv(cn, CNODE_REVOKE), 6);
         check(rn != u64::MAX && rn >= 1, "cnode_revoke");
         check(invoke1(inv(cn, CNODE_GET), 6) == u64::MAX, "cnode_revoke_removed");
-        // Deleting the CNode object works and revokes its caps.
-        let cn_id = invoke0(inv(cn, CAP_OBJID));
-        check(invoke1(inv_root(OBJ_DESTROY), cn_id) != u64::MAX, "cnode_destroy");
+        // Deleting the CNode object through its cap revokes its caps.
+        check(invoke0(inv(cn, CAP_DELETE)) != u64::MAX, "cnode_destroy");
     }
 
     // 6a4) Debug capability kind identification (seL4 DebugCapIdentify style):
@@ -1908,8 +1907,7 @@ unsafe fn main() -> ! {
         *(va1 as *mut u64) = 0xDEAD_BEEF_CAFE_BABE;
         *((va1 + 0x800) as *mut u64) = 0xAAAA_BBBB_CCCC_DDDD;
         let _ = invoke0(inv(f1, FRAME_UNMAP));
-        let f1id = invoke0(inv(f1, CAP_OBJID));
-        let _ = invoke1(inv_root(OBJ_DESTROY), f1id);
+        let _ = invoke0(inv(f1, CAP_DELETE));
         // Retype the same untyped offset into a new Frame; must be zero-filled.
         let f2 = invoke4(inv(u1, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 0);
         check(f2 != u64::MAX, "xzero_frame_retype2");
@@ -1962,10 +1960,7 @@ unsafe fn main() -> ! {
         }
         check(own, "sharedpage_many_no_alias");
         for i in 0..260usize {
-            if sps[i] != u64::MAX {
-                let id = invoke0(inv(sps[i], CAP_OBJID));
-                if id != u64::MAX { let _ = invoke1(inv_root(OBJ_DESTROY), id); }
-            }
+            if sps[i] != u64::MAX { let _ = invoke0(inv(sps[i], CAP_DELETE)); }
         }
     }
     *(sp_va as *mut u64) = 0xdead_beef_1234_5678;
@@ -2012,12 +2007,7 @@ unsafe fn main() -> ! {
         let mut all_dead = true;
         for i in 0..300usize {
             if fr[i] != u64::MAX {
-                // OBJ_DESTROY takes the OBJECT ID (not the cap slot); the old
-                // code passed the slot, which destroy() treated as an unknown id
-                // and returned 0 for, so the check passed vacuously. Use the
-                // object id behind the Frame cap.
-                let fid = invoke0(inv(fr[i], CAP_OBJID));
-                if fid == u64::MAX || invoke1(inv_root(OBJ_DESTROY), fid) == u64::MAX { all_dead = false; }
+                if invoke0(inv(fr[i], CAP_DELETE)) == u64::MAX { all_dead = false; }
             }
         }
         check(all_dead, "frame_map_many_destroy");
@@ -2037,8 +2027,7 @@ unsafe fn main() -> ! {
         // Destroy every second frame: those slots/caps become free.
         let mut dead_ok = true;
         for i in (0..64usize).step_by(2) {
-            let id = invoke0(inv(fr[i], CAP_OBJID));
-            if id == u64::MAX || invoke1(inv_root(OBJ_DESTROY), id) == u64::MAX { dead_ok = false; }
+            if invoke0(inv(fr[i], CAP_DELETE)) == u64::MAX { dead_ok = false; }
         }
         check(dead_ok, "hint_frame_destroy_even");
         // Recreate 32 frames: the freed slots/caps must be reused (a new frame's
@@ -2056,14 +2045,8 @@ unsafe fn main() -> ! {
         let mut distinct = true;
         for i in (1..64usize).step_by(2) { for j in 0..32usize { if fr[i] == re[j] { distinct = false; } } }
         check(distinct, "hint_frame_caps_distinct");
-        for i in (0..64usize).step_by(2) {
-            let id = invoke0(inv(fr[i], CAP_OBJID));
-            if id != u64::MAX { let _ = invoke1(inv_root(OBJ_DESTROY), id); }
-        }
-        for i in 0..32usize {
-            let id = invoke0(inv(re[i], CAP_OBJID));
-            if id != u64::MAX { let _ = invoke1(inv_root(OBJ_DESTROY), id); }
-        }
+        for i in (0..64usize).step_by(2) { let _ = invoke0(inv(fr[i], CAP_DELETE)); }
+        for i in 0..32usize { let _ = invoke0(inv(re[i], CAP_DELETE)); }
     }
 
     // 7a3) seL4 Page_Map rule: the requested mapping rights must be covered by
@@ -2086,7 +2069,7 @@ unsafe fn main() -> ! {
         check(invoke3(inv(vsr, VSPACE_MAP), fr_wo, va_probe, R_READ) == u64::MAX,
               "vmap_rights_read_amplifies_refused");
         check(invoke3(inv(vsr, VSPACE_MAP), fr_wo, va_probe, R_WRITE) == 0, "vmap_rights_wo_map_ok");
-        let _ = invoke1(inv_root(OBJ_DESTROY), invoke0(inv(vsr, CAP_OBJID)));
+        let _ = invoke0(inv(vsr, CAP_DELETE));
     }
 
     // 7a4) VSpace methods require WRITE|READ on the VSpace capability: a read-only
@@ -2124,10 +2107,10 @@ unsafe fn main() -> ! {
             // VSPACE_MAP rule: a read-only Frame cap cannot be mapped writable,
             // and FRAME_MAP uses the same Frame cap rights by construction).
             let _ = invoke0(inv(fr_ro2, FRAME_UNMAP));
-            let _ = invoke1(inv_root(OBJ_DESTROY), invoke0(inv(fr_ro2, CAP_OBJID)));
+            let _ = invoke0(inv(fr_ro2, CAP_DELETE));
         }
-        let _ = invoke1(inv_root(OBJ_DESTROY), invoke0(inv(vs_rw, CAP_OBJID)));
-        let _ = invoke1(inv_root(OBJ_DESTROY), invoke0(inv(fr_c, CAP_OBJID)));
+        let _ = invoke0(inv(vs_rw, CAP_DELETE));
+        let _ = invoke0(inv(fr_c, CAP_DELETE));
     }
 
     // 7b) Bad user pointers are rejected cleanly (kernel walks page tables;
@@ -2205,7 +2188,7 @@ unsafe fn main() -> ! {
         // untyped itself): the frame object id comes from the frame cap.
         let cfire = invoke0(inv(cframe, CAP_OBJID));
         check(cfire != u64::MAX, "untyped_child_frame_objid");
-        check(invoke1(inv_root(OBJ_DESTROY), cfire) != u64::MAX, "untyped_child_frame_destroy");
+        check(invoke0(inv(cframe, CAP_DELETE)) != u64::MAX, "untyped_child_frame_destroy");
         let parent_again = invoke3(inv(uts, UNTYPED_RETYPE), 0, RT_FRAME, 0);
         check(parent_again == u64::MAX, "untyped_split_parent_still_reserved");
         let child_again = invoke3(inv(child_ut, UNTYPED_RETYPE), 0, RT_FRAME, 0);
@@ -2261,7 +2244,7 @@ unsafe fn main() -> ! {
     {
         let vs_id = invoke0(inv(vs_m, CAP_OBJID));
         check(vs_id != u64::MAX, "untyped_vspace_objid");
-        check(invoke1(inv_root(OBJ_DESTROY), vs_id) != u64::MAX, "untyped_vspace_destroy");
+        check(invoke0(inv(vs_m, CAP_DELETE)) != u64::MAX, "untyped_vspace_destroy");
         let vs_m2 = invoke3(inv(utm, UNTYPED_RETYPE), 10 * FRAME_SIZE_4K, RT_VSPACE, 0);
         check(vs_m2 != u64::MAX, "untyped_vspace_retype_after_destroy");
     }
@@ -2375,7 +2358,7 @@ unsafe fn main() -> ! {
         check(invoke2(inv(sc2, SC_BIND), tsc, 0) == 0, "scobj_rebind");
         let sc2_id = invoke0(inv(sc2, CAP_OBJID));
         check(sc2_id != u64::MAX, "scobj_objid");
-        check(invoke1(inv_root(OBJ_DESTROY), sc2_id) != u64::MAX, "scobj_destroy");
+        check(invoke0(inv(sc2, CAP_DELETE)) != u64::MAX, "scobj_destroy");
         let _ = invoke1(inv_root(TCB_TASK_KILL), tsc);
         let _ = invoke1(inv_root(TCB_TASK_KILL), tsc2);
     }
@@ -2452,8 +2435,8 @@ unsafe fn main() -> ! {
         check(sys2(SYS_NOTIFY, nfu, 0x5) == 0, "retype_notif_notify");
         check(sys1(SYS_WAIT_NOTIFY, nfu) == 0x5, "retype_notif_wait_bits");
         // Destroy both: untyped bitmap pages clear -> retype same offsets again.
-        check(invoke1(inv_root(OBJ_DESTROY), epu_id) != u64::MAX, "retype_ep_destroy");
-        check(invoke1(inv_root(OBJ_DESTROY), nfu_id) != u64::MAX, "retype_notif_destroy");
+        check(invoke0(inv(epu, CAP_DELETE)) != u64::MAX, "retype_ep_destroy");
+        check(invoke0(inv(nfu, CAP_DELETE)) != u64::MAX, "retype_notif_destroy");
         let epu2 = invoke3(inv(ute, UNTYPED_RETYPE), 0, RT_ENDPOINT, 0);
         let nfu2 = invoke3(inv(ute, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_NOTIFICATION, 0);
         check(epu2 != u64::MAX && nfu2 != u64::MAX, "retype_ep_notif_again");
@@ -2622,8 +2605,7 @@ unsafe fn main() -> ! {
             check(invoke1(inv(cn_ro, CNODE_DELETE), 3) == u64::MAX, "objrights_cnode_delete_ro_refused");
             check(invoke3(inv(cn_ro, CNODE_MUTATE), 3, R_SEND, 0) == u64::MAX, "objrights_cnode_mutate_ro_refused");
             check(invoke1(inv(cn_ro, CNODE_REVOKE), 3) == u64::MAX, "objrights_cnode_revoke_ro_refused");
-            let cn_r_id = invoke0(inv(cn_r, CAP_OBJID));
-            check(invoke1(inv_root(OBJ_DESTROY), cn_r_id) != u64::MAX, "objrights_cnode_destroy");
+            check(invoke0(inv(cn_r, CAP_DELETE)) != u64::MAX, "objrights_cnode_destroy");
         }
         let cnr2 = invoke3(inv(utc, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_CNODE, 0);
         check(cnr2 != u64::MAX, "retypecnode_again");
@@ -2712,7 +2694,7 @@ unsafe fn main() -> ! {
         let _ = invoke1(inv_root(TCB_TASK_KILL), agent);
         let _ = invoke0(inv(tcbd, TCB_CAP_KILL));
         let _ = invoke0(inv(tcbd2, TCB_CAP_KILL));
-        let _ = invoke1(inv_root(OBJ_DESTROY), ep_d_id);
+        let _ = invoke0(inv(ep_d, CAP_DELETE));
     }
 
     // 8c8) seL4 MCP (maximum controlled priority): a task may only assign
@@ -2793,7 +2775,7 @@ unsafe fn main() -> ! {
         check(invoke3(inv(h, IRQ_BIND_NOTIFICATION), nirq, 0, 0) == 0, "irqhandler_rebind");
         let hid = invoke0(inv(h, CAP_OBJID));
         check(hid != u64::MAX, "irqhandler_objid");
-        check(invoke1(inv_root(OBJ_DESTROY), hid) != u64::MAX, "irqhandler_destroy");
+        check(invoke0(inv(h, CAP_DELETE)) != u64::MAX, "irqhandler_destroy");
         let _ = sys1(SYS_NOTIFY_TRY, nirq);
         sys1(SYS_SLEEP, 3);
         check(sys1(SYS_NOTIFY_TRY, nirq) == 0, "irqhandler_after_destroy_silent");
@@ -2817,10 +2799,8 @@ unsafe fn main() -> ! {
             check(invoke3(inv(hr, IRQ_BIND_NOTIFICATION), nfull, 0, 0) == 0, "irqunbind_rights_bind");
             check(invoke3(inv(hr, IRQ_UNBIND), nro, 0, 0) == u64::MAX, "irqunbind_rights_ro_refused");
             check(invoke3(inv(hr, IRQ_UNBIND), nfull, 0, 0) == 0, "irqunbind_rights_full_ok");
-            let hidr = invoke0(inv(hr, CAP_OBJID));
-            let nidr = invoke0(inv(nfull, CAP_OBJID));
-            if hidr != u64::MAX { let _ = invoke1(inv_root(OBJ_DESTROY), hidr); }
-            if nidr != u64::MAX { let _ = invoke1(inv_root(OBJ_DESTROY), nidr); }
+            let _ = invoke0(inv(hr, CAP_DELETE));
+            let _ = invoke0(inv(nfull, CAP_DELETE));
         }
     }
 
@@ -2898,7 +2878,7 @@ unsafe fn main() -> ! {
     // revoked.
     let tcb_objid = invoke0(inv(tcb, CAP_OBJID));
     check(tcb_objid != u64::MAX, "tcb_objid");
-    let tk_n = invoke1(inv_root(OBJ_DESTROY), tcb_objid);
+    let tk_n = invoke0(inv(tcb, CAP_DELETE));
     check(tk_n != u64::MAX, "tcb_destroy_ok");
     check(thread_state(tid_tls) == TASK_DEAD || thread_state(tid_tls) == TASK_UNUSED, "tcb_destroy_kills_bound_task");
     check(invoke1(inv_root(TCB_TASK_ALIVE), tid_tls) == 0, "task_alive_dead");
@@ -2993,14 +2973,14 @@ unsafe fn main() -> ! {
     // the same fault; just kill it here.
     check(invoke1(inv_root(TCB_TASK_KILL), tid_f) == 0, "fault_task_kill");
 
-    // 12b) OBJ_DESTROY is capability-authorized: a caller that holds no
+    // 12b) CAP_DELETE is capability-authorized: a caller that holds no
     //      capability referencing an object cannot destroy it by guessing its id
     //      (it gets u64::MAX); the holder can, and a cap inside a CNode object
     //      the caller holds counts as authority too.
     {
         // The parent holds only a CNode object; a child thread creates an
         // endpoint and copies its cap into that CNode. The parent has no direct
-        // cap to the object, so OBJ_DESTROY is authorized only through the
+        // cap to the object; the CNode cap is the authority to delete it
         // CNode-held capability; the child's direct cap is not authority for
         // the parent.
         let cn_auth = obj_create(OT_CNODE, R_READ | R_WRITE | R_GRANT);
@@ -3023,16 +3003,19 @@ unsafe fn main() -> ! {
         // The parent holds no direct cap to the endpoint: find it in its table
         // -> must not be found.
         check(invoke3(inv_root(CAP_FIND), 0, ep_victim_id, 0) == u64::MAX, "dauth_parent_has_no_direct_cap");
-        // ...but the CNode cap references it: OBJ_DESTROY is authorized.
-        check(invoke1(inv_root(OBJ_DESTROY), ep_victim_id) != u64::MAX, "dauth_cnode_authority_ok");
+        // The parent has no Endpoint cap to delete: only caps authorize deletion
+        // (seL4 CNode_Delete needs the capability itself; a guessed object id
+        // cannot reach it). The CNode-held cap can be deleted through the CNode.
+        check(invoke1(inv(cn_auth, CNODE_DELETE), 3) == 0, "dauth_cnode_authority_ok");
         check(invoke1(inv(cn_auth, CNODE_GET), 3) == u64::MAX, "dauth_cnode_cap_revoked");
-        // Destroying an unknown / never-held id is refused.
-        check(invoke1(inv_root(OBJ_DESTROY), ep_victim_id + 100000) == u64::MAX, "dauth_unknown_id_refused");
-        // The holder can destroy its own object.
+        // Deleting a slot in the CNode revokes the object's cap in the child too.
+        // An out-of-range id is refused (no CNode slot there).
+        check(invoke1(inv(cn_auth, CNODE_DELETE), 3) == u64::MAX, "dauth_unknown_id_refused");
+        // The holder can destroy its own object through its cap.
         let ep_own2 = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
         let ep_own2_id = invoke0(inv(ep_own2, CAP_OBJID));
         check(ep_own2 != u64::MAX && ep_own2_id != u64::MAX, "dauth_endpoint");
-        check(invoke1(inv_root(OBJ_DESTROY), ep_own2_id) != u64::MAX, "dauth_holder_ok");
+        check(invoke0(inv(ep_own2, CAP_DELETE)) != u64::MAX, "dauth_holder_ok");
         let _ = invoke1(inv_root(TCB_TASK_KILL), tda);
     }
 
@@ -3060,9 +3043,9 @@ unsafe fn main() -> ! {
         check(ev == TF_EVENT_FAULT, "faultclass_event_type");
         check(thread_state(t_fc) == TASK_BLOCKED || thread_state(t_fc) == TASK_FAULTED, "faultclass_parked");
         check(invoke1(inv_root(TCB_TASK_KILL), t_fc) == 0, "faultclass_kill");
-        let _ = invoke1(inv_root(OBJ_DESTROY), invoke0(inv(vs_fc, CAP_OBJID)));
-        let _ = invoke1(inv_root(OBJ_DESTROY), invoke0(inv(tf_fc, CAP_OBJID)));
-        let _ = invoke1(inv_root(OBJ_DESTROY), invoke0(inv(nh_fc, CAP_OBJID)));
+        let _ = invoke0(inv(vs_fc, CAP_DELETE));
+        let _ = invoke0(inv(tf_fc, CAP_DELETE));
+        let _ = invoke0(inv(nh_fc, CAP_DELETE));
         let _ = name;
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -3073,7 +3056,7 @@ unsafe fn main() -> ! {
     // 13) Object destroy revokes capabilities everywhere.
     let tmp = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
     let tmp_id = invoke0(inv(tmp, CAP_OBJID));
-    let nd = invoke1(inv_root(OBJ_DESTROY), tmp_id);
+    let nd = invoke0(inv(tmp, CAP_DELETE));
     check(nd >= 1, "obj_destroy_revokes_caps");
     check(invoke3(inv_root(CAP_FIND), 0, tmp_id, 0) == u64::MAX, "destroyed_cap_gone");
 
@@ -3244,7 +3227,7 @@ unsafe fn main() -> ! {
         check(invoke1(inv_root(TCB_TASK_START), t_x) == 1, "exec_task_start");
         check(sys1(SYS_WAIT, t_x) == 7, "exec_code_page_runs");
 
-        // 17b3) issue #22: repeated TCB_SET_SPACE(new VSpace) + OBJ_DESTROY(old
+        // 17b3) issue #22: repeated TCB_SET_SPACE(new VSpace) + CAP_DELETE(old
         // VSpace) on a paused TCB (the execve VSpace-swap pattern). Builds and
         // destroys 64 VSpaces with mapped frames, swapping the task each time;
         // the task then runs in the final VSpace. Must not leak page-table
@@ -3262,13 +3245,13 @@ unsafe fn main() -> ! {
                 if invoke2(inv_root(TCB_SET_SPACE), t, vs_new) != 0 { ok = false; break; }
                 let old = invoke0(inv(vs_cur, CAP_OBJID));
                 if old == u64::MAX { ok = false; break; }
-                let _ = invoke1(inv_root(OBJ_DESTROY), old);
+                let _ = invoke0(inv(vs_cur, CAP_DELETE));
                 vs_cur = vs_new;
             }
             check(ok, "vspace_swap_repeated_set_destroy");
             check(invoke1(inv_root(TCB_TASK_START), t) == 1, "vspace_swap_final_start");
             check(sys1(SYS_WAIT, t) == 9, "vspace_swap_final_runs");
-            let _ = invoke0(inv_root(OBJ_DESTROY));
+            let _ = invoke0(inv(vs_cur, CAP_DELETE));
         }
 
         // 17c) TCB_MAP_INTO: map a SharedPage into a child's VSpace; child reads
@@ -3472,8 +3455,7 @@ unsafe fn main() -> ! {
                       "msr_write_vcpu_allowlisted_ok");
                 check(invoke2(inv_root(OBJ_MSR), 0, 0xc0000082) == 0xffff_8000_1234_0000,
                       "msr_write_readback");
-                let id = invoke0(inv(vc_m, CAP_OBJID));
-                if id != u64::MAX { let _ = invoke1(inv_root(OBJ_DESTROY), id); }
+                let _ = invoke0(inv(vc_m, CAP_DELETE));
             }
         }
     }
@@ -3511,14 +3493,13 @@ unsafe fn main() -> ! {
             // destroyed cap no longer resolves.
             let vc_id = invoke0(inv(vc, CAP_OBJID));
             check(vc_id != u64::MAX, "vcpu_objid");
-            check(invoke1(inv_root(OBJ_DESTROY), vc_id) != u64::MAX, "vcpu_destroy");
+            check(invoke0(inv(vc, CAP_DELETE)) != u64::MAX, "vcpu_destroy");
             check(invoke0(inv(vc, CAP_OBJID)) == u64::MAX, "vcpu_cap_revoked");
             let vc2 = invoke0(inv_root(VCPU_CREATE));
             if vc2 != u64::MAX {
                 check(invoke2(inv(vc2, VCPU_VMWRITE), 0x4000, 0x5678) == 0, "vcpu_recreate_write");
                 check(invoke1(inv(vc2, VCPU_VMREAD), 0x4000) == 0x5678, "vcpu_recreate_read");
-                let vc2_id = invoke0(inv(vc2, CAP_OBJID));
-                if vc2_id != u64::MAX { let _ = invoke1(inv_root(OBJ_DESTROY), vc2_id); }
+                let _ = invoke0(inv(vc2, CAP_DELETE));
             }
         }
     }

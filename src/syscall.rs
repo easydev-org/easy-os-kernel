@@ -64,6 +64,9 @@ pub const CAP_M_MOVE: u32 = 0x100b;
 pub const CAP_M_MUTATE: u32 = 0x100c;
 /// Atomically swap two capability slots (seL4 CNode_Rotate).
 pub const CAP_M_ROTATE: u32 = 0x100d;
+/// seL4 CNode_Delete: finalise the object the invoked capability refers to and
+/// revoke every capability to it. Replaces the old id-addressed OBJ_DESTROY.
+pub const CAP_M_DELETE: u32 = 0x100e;
 /// Debug capability kind identification (seL4 DebugCapIdentify style): returns
 /// a small kind tag for the capability in slot a1 (0 = empty, 1 = endpoint,
 /// 2 = notification, 3 = frame, 4 = tcb, 5 = schedcontext, 6 = vspace,
@@ -221,7 +224,6 @@ pub const VCPU_M_SETGPR: u32 = 18;
 pub const VCPU_M_TRAPIO: u32 = 19;
 pub const VCPU_M_MSR_PASSTHRU: u32 = 20;
 pub const VCPU_M_SETMSRSHADOW: u32 = 21;
-pub const OBJ_M_DESTROY: u32 = 41;
 pub const OBJ_M_MSR: u32 = 43;
 
 // ---- Internal operation codes (dispatch targets of core syscalls + INVOKE) ----
@@ -249,7 +251,6 @@ pub const OP_UNMAP_FRAME: u64 = 99;
 pub const OP_VSPACE_MAP: u64 = 100;
 pub const OP_VSPACE_UNMAP: u64 = 101;
 pub const OP_UNTYPED_SPLIT: u64 = 102;
-pub const OP_OBJ_DESTROY: u64 = 21;
 pub const OP_CAP_COUNT: u64 = 22;
 pub const OP_SHARED_MAP: u64 = 24;
 pub const OP_CONSOLE_PUT: u64 = 28;
@@ -332,6 +333,7 @@ pub const OP_EP_NB_SEND: u64 = 160;
 pub const OP_EP_CANCEL_BADGED_SENDS: u64 = 161;
 pub const OP_EP_YIELD_TO: u64 = 162;
 pub const OP_NOTIF_BIND_TCB: u64 = 163;
+pub const OP_CAP_DELETE: u64 = 210;
 pub const OP_CAP_MOVE: u64 = 164;
 pub const OP_CAP_MUTATE: u64 = 165;
 pub const OP_CAP_ROTATE: u64 = 166;
@@ -601,7 +603,6 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             CAP_M_FIND_NAME => op(tid, OP_CAP_FIND_NAME, a1, a2, a3, 0, 0),
             CAP_M_LAST => op(tid, OP_CAP_LAST, 0, 0, 0, 0, 0),
             CAP_M_COUNT => op(tid, OP_CAP_COUNT, 0, 0, 0, 0, 0),
-            OBJ_M_DESTROY => op(tid, OP_OBJ_DESTROY, a1, 0, 0, 0, 0),
             // Forward both argument words: a1 = selector (0 read / 1 write),
             // a2 = MSR (or packed msr|value<<32 for write), a3 = value (writes).
             OBJ_M_MSR => op(tid, OP_MSR, a1, a2, a3, 0, 0),
@@ -667,6 +668,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         CAP_M_MOVE => return op(tid, OP_CAP_MOVE, slot as u64, a1, 0, 0, 0),
         CAP_M_MUTATE => return op(tid, OP_CAP_MUTATE, slot as u64, a1, a2, 0, 0),
         CAP_M_ROTATE => return op(tid, OP_CAP_ROTATE, slot as u64, a1, 0, 0, 0),
+        CAP_M_DELETE => return op(tid, OP_CAP_DELETE, slot as u64, 0, 0, 0, 0),
         CAP_M_KIND => return op(tid, OP_CAP_KIND, slot as u64, a1, 0, 0, 0),
         _ => {}
     }
@@ -830,26 +832,6 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             };
             sched::send(tid, ep, word, cap);
             0
-        }
-        OP_OBJ_DESTROY => {
-            // rdi = object id (or a cap slot whose capability references the
-            // object), or 0 to mean "the object this task last created".
-            let by_last = a0 == 0;
-            let id = if by_last {
-                unsafe { sched::task_mut_ref(tid).last_obj }
-            } else {
-                a0
-            };
-            // Capability authority (seL4: deleting an object is a finalise on
-            // an object you hold a capability to, not an id-addressed global
-            // delete): the caller must hold a capability referencing `id`, in
-            // its own table or in a CNode object it holds. `id == 0` (by_last)
-            // keeps the owner convention for the root task.
-            if !by_last && id != 0 {
-                if !caller_holds_object(tid, id) { return u64::MAX; }
-            }
-            let n = crate::object::destroy(id);
-            n as u64
         }
         OP_CAP_COUNT => {
             let mut n = 0u64;
@@ -1015,10 +997,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         Some(id) => {
                             let kind = crate::cap::ObjKind::Device(id);
                             match unsafe { sched::task_mut_ref(tid).caps.mint(kind, crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0) } {
-                                Some(slot) => {
-                                    unsafe { sched::task_mut_ref(tid).last_obj = id };
-                                    slot as u64
-                                }
+                                Some(slot) => slot as u64,
                                 None => u64::MAX,
                             }
                         }
@@ -1298,6 +1277,42 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 },
                 None => u64::MAX,
             }
+        }
+        OP_CAP_DELETE => {
+            // a0 = invoked cap slot. seL4 CNode_Delete: finalise the object this
+            // capability refers to (destroy it and revoke every capability to it
+            // in every task/CNode). Requires the cap to carry WRITE (the right to
+            // destroy), and the object is addressed ONLY through the cap — a
+            // guessed numeric id can no longer reach it.
+            let slot = a0 as usize;
+            // seL4 CNode_Delete: holding the cap is the authority (no extra
+            // right beyond the cap itself), unlike operations the cap gates.
+            let (id, ok) = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                Some(c) if c.kind != crate::cap::ObjKind::Empty => {
+                    let id = match c.kind {
+                        crate::cap::ObjKind::Endpoint(x)
+                        | crate::cap::ObjKind::SharedPage(x)
+                        | crate::cap::ObjKind::Device(x)
+                        | crate::cap::ObjKind::SharedRegion(x)
+                        | crate::cap::ObjKind::Notification(x)
+                        | crate::cap::ObjKind::Untyped(x)
+                        | crate::cap::ObjKind::Frame(x)
+                        | crate::cap::ObjKind::Tcb(x)
+                        | crate::cap::ObjKind::SchedContext(x)
+                        | crate::cap::ObjKind::VSpace(x)
+                        | crate::cap::ObjKind::Vcpu(x)
+                        | crate::cap::ObjKind::Reply(x)
+                        | crate::cap::ObjKind::CNode(x)
+                        | crate::cap::ObjKind::IrqHandler(x) => x,
+                        _ => 0,
+                    };
+                    (id, true)
+                }
+                _ => (0, false),
+            };
+            if id == 0 || !ok { return u64::MAX; }
+            let n = crate::object::destroy(id);
+            n as u64
         }
         OP_CAP_MOVE => {
             // a0 = src slot, a1 = dst slot in the caller's table.

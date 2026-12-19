@@ -122,7 +122,6 @@ pub struct Task {
     pub has_cap: bool,
     pub pend_cap: Cap,
     pub pend_caps: CapXfer,
-    pub last_obj: u64, // id of the most recently created object (for destroy(0))
     pub last_recv_slot: i16, // slot of the most recently received transferred cap
     pub last_badge: u64, // badge of the most recently received message's sender
     /// One-shot REPLY CAPABILITY (seL4 `tcbReply`): set when the last received
@@ -279,7 +278,6 @@ impl Task {
             has_cap: false,
             pend_cap: crate::cap::EMPTY_CAP,
             pend_caps: EMPTY_XFER,
-            last_obj: 0,
             last_recv_slot: -1,
             last_badge: 0,
             pending_reply_to: -1,
