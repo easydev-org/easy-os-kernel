@@ -2394,8 +2394,14 @@ unsafe fn main() -> ! {
         check(invoke0(inv(tcb3, TCB_CAP_GET_TLS)) == 0xfeed_face, "tcbget_tls");
         check(invoke0(inv(tcb3, TCB_CAP_GET_PRIORITY)) == 77, "tcbget_priority");
         check(invoke0(inv(tcb3, TCB_CAP_GET_AFFINITY)) == 0, "tcbget_affinity_0");
-        check(invoke1(inv(tcb3, TCB_CAP_SET_AFFINITY), 1) == 0, "tcbget_set_affinity_1");
-        check(invoke0(inv(tcb3, TCB_CAP_GET_AFFINITY)) == 1, "tcbget_affinity_1");
+        if invoke0(inv_root(TCB_CPU_COUNT)) >= 2 {
+            check(invoke1(inv(tcb3, TCB_CAP_SET_AFFINITY), 1) == 0, "tcbget_set_affinity_1");
+            check(invoke0(inv(tcb3, TCB_CAP_GET_AFFINITY)) == 1, "tcbget_affinity_1");
+        } else {
+            // Single-vCPU runner: pinning to a non-existent core 1 is exercised
+            // by the bad-core check below; core-1 affinity is SKIPped.
+            put_str("KTEST SKIP tcbget_set_affinity_1 tcbget_affinity_1 (single vCPU)\n");
+        }
         check(invoke1(inv(tcb3, TCB_CAP_SET_AFFINITY), 99) == u64::MAX, "tcbget_set_affinity_bad_refused");
         // Kill via cap.
         check(invoke0(inv(tcb3, TCB_CAP_KILL)) == 0, "tcbcap_kill");
@@ -3531,8 +3537,14 @@ unsafe fn main() -> ! {
     //     exits; this proves APs are online and the per-core scheduler works.
     {
         let ncpu = invoke0(inv_root(TCB_CPU_COUNT));
-        check(ncpu >= 2, "smp_cpu_count_ge_2");
         check(invoke0(inv_root(TCB_CORE_ID)) == 0, "smp_bsp_core_id_0");
+        if ncpu < 2 {
+            // Single-vCPU KVM runner (or uniprocessor build): AP-dependent SMP
+            // checks cannot run. Report SKIP explicitly instead of failing.
+            put_str("KTEST SKIP smp_cpu_count_ge_2 smp_set_affinity_core1 smp_worker_ran_on_core1 smp_vspace_task_affinity fresh_xcore_affinity (single vCPU)\n");
+            put_str("KTEST SKIP smp_section (single vCPU)\n");
+        } else {
+        check(ncpu >= 2, "smp_cpu_count_ge_2");
         SMP_DONE = 0;
         SMP_RESULT = 0xdead;
         let ts = new_thread(smp_worker as usize as u64);
@@ -3555,6 +3567,7 @@ unsafe fn main() -> ! {
         check(invoke2(inv_root(TCB_SET_AFFINITY), t_t, 1) == 0, "smp_vspace_task_affinity");
         check(invoke1(inv_root(TCB_TASK_START), t_t) == 1, "smp_vspace_task_start");
         check(sys1(SYS_WAIT, t_t) == 9, "smp_vspace_task_runs_core1");
+        }
     }
 
     // 20c) issue #23: a fresh (previously non-present) mapping installed into a
@@ -3562,8 +3575,9 @@ unsafe fn main() -> ! {
     // that core without a synchronous per-page shootdown (fresh maps only bump
     // the generation). The child (pinned to core 1) faults on DATA_VA; the parent
     // (core 0) maps a fresh frame there, resumes it, and the child reads 0x5a.
+    // Requires a second online CPU (SKIP on single-vCPU runners).
     #[cfg(target_arch = "x86_64")]
-    {
+    if invoke0(inv_root(TCB_CPU_COUNT)) >= 2 {
         let (vs_m, t_m) = make_vspace_task(mc::READ_DATA);
         check(vs_m != u64::MAX && t_m != u64::MAX && t_m != 0, "fresh_xcore_task_create");
         let tfm = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
