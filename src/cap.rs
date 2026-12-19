@@ -543,7 +543,7 @@ impl CapTable {
         if let Some(d) = self.slot_mut(dst) { *d = c; } else { return false; }
         if let Some(o) = self.slot_mut(src) { *o = EMPTY_CAP; }
         self.note_free(src);
-        self.reindex();
+        if let ObjKind::Endpoint(_) = c.kind { self.reindex(); }
         true
     }
 
@@ -562,7 +562,10 @@ impl CapTable {
             m.rights = new_rights;
             m.badge = new_badge;
         }
-        self.reindex();
+        // Only Endpoint caps live in ep_idx; re-scanning the whole table for a
+        // Frame/Notification/... mutation is O(cap table) per object creation
+        // (O(N^2) for a server with thousands of Frames).
+        if let ObjKind::Endpoint(_) = c.kind { self.reindex(); }
         true
     }
 
@@ -582,7 +585,9 @@ impl CapTable {
             }
             if let Some(m) = self.slot_mut(i) { *m = c; }
         }
-        self.reindex();
+        if matches!(ca.kind, ObjKind::Endpoint(_)) || matches!(cb.kind, ObjKind::Endpoint(_)) {
+            self.reindex();
+        }
         true
     }
 
