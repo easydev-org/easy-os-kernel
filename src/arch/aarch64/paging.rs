@@ -235,6 +235,10 @@ pub fn map_identity_range(pml4: u64, from: u64, to: u64) {
 pub fn map_mmio(pml4: u64, paddr: u64) { map_page(pml4, paddr, paddr, PTE_PRESENT | PTE_WRITE); }
 pub fn map_mmio_user(pml4: u64, vaddr: u64, paddr: u64) { map_device_user(pml4, vaddr, paddr); }
 
+/// Map a device MMIO page with explicit write permission (DEVICE_MAP must not
+/// make a read-only Device cap writable).
+pub fn map_mmio_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) { map_device_user_rw(pml4, vaddr, paddr, write); }
+
 pub fn unmap_frame(pml4: u64, frame: u64) -> usize {
     // Walk every leaf under this root (4 KiB pages, 2 MiB L2 blocks and 1 GiB
     // L1 blocks) and clear the entries that map physical `frame` (either an

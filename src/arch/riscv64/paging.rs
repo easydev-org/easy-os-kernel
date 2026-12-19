@@ -299,6 +299,10 @@ pub fn map_identity_range(pml4: u64, from: u64, to: u64) {
 pub fn map_mmio(pml4: u64, paddr: u64) { map_page(pml4, paddr, paddr, PTE_PRESENT | PTE_WRITE); }
 pub fn map_mmio_user(pml4: u64, vaddr: u64, paddr: u64) { map_device_user(pml4, vaddr, paddr); }
 
+/// Map a device MMIO page with explicit write permission (DEVICE_MAP must not
+/// make a read-only Device cap writable).
+pub fn map_mmio_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) { map_device_user_rw(pml4, vaddr, paddr, write); }
+
 /// Clear every Sv39 leaf PTE in `pml4` that maps `frame` (L2->L1->L0 walk).
 /// Returns the number of mappings cleared. Needed so destroying a SharedRegion
 /// (e.g. a per-read SharedBuffer in concurrent fs clients) does not leave a
