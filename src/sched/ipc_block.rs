@@ -457,6 +457,7 @@ pub fn recv_message(tid: usize, out: &mut Msg) -> usize {
     let n = t.msg.len;
     for i in 0..n { out.words[i] = t.msg.words[i]; }
     out.len = n;
+    out.badge = t.last_badge;
     n
 }
 
@@ -483,6 +484,7 @@ pub fn try_recv_words(tid: usize, idx: u64, out: &mut Msg, nwords: usize) -> usi
         let n = task(tid).msg.len.min(nwords).min(MSG_WORDS);
         for i in 0..n { out.words[i] = task(tid).msg.words[i]; }
         out.len = n;
+        out.badge = task(tid).last_badge;
         return n;
     }
     0

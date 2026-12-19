@@ -222,7 +222,6 @@ pub const VCPU_M_TRAPIO: u32 = 19;
 pub const VCPU_M_MSR_PASSTHRU: u32 = 20;
 pub const VCPU_M_SETMSRSHADOW: u32 = 21;
 pub const OBJ_M_DESTROY: u32 = 41;
-pub const OBJ_M_MSG_BADGE: u32 = 42;
 pub const OBJ_M_MSR: u32 = 43;
 
 // ---- Internal operation codes (dispatch targets of core syscalls + INVOKE) ----
@@ -294,7 +293,6 @@ pub const OP_TASK_KILL: u64 = 83;
 pub const OP_TASK_RESUME: u64 = 84;
 pub const OP_MAP_INTO: u64 = 85;
 pub const OP_CAP_OBJID: u64 = 86;
-pub const OP_MSG_BADGE: u64 = 87;
 pub const OP_SET_PRIORITY: u64 = 88;
 pub const OP_REPLY: u64 = 89;
 pub const OP_REPLY_RECV: u64 = 66;
@@ -604,7 +602,6 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             CAP_M_LAST => op(tid, OP_CAP_LAST, 0, 0, 0, 0, 0),
             CAP_M_COUNT => op(tid, OP_CAP_COUNT, 0, 0, 0, 0, 0),
             OBJ_M_DESTROY => op(tid, OP_OBJ_DESTROY, a1, 0, 0, 0, 0),
-            OBJ_M_MSG_BADGE => op(tid, OP_MSG_BADGE, 0, 0, 0, 0, 0),
             // Forward both argument words: a1 = selector (0 read / 1 write),
             // a2 = MSR (or packed msr|value<<32 for write), a3 = value (writes).
             OBJ_M_MSR => op(tid, OP_MSR, a1, a2, a3, 0, 0),
@@ -1086,16 +1083,21 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             0
         }
         OP_RECVV => {
-            // rdi = ep, rsi = user ptr to out u64 array, rdx = want count.
+            // rdi = ep, rsi = user ptr to out u64 array, rdx = want count,
+            // rcx = optional user ptr to receive the sender's BADGE (0 = skip).
+            // seL4 seL4_Recv returns the capability badge with the message; this
+            // replaces the former root OBJ_MSG_BADGE query.
             let ep = a0;
             let want = (a2 as usize).min(sched::MSG_WORDS);
             // Reject an invalid output pointer before blocking (consistent error
             // whether or not a message is pending).
+            let cr3 = unsafe { sched::task_mut_ref(tid).cr3 };
             if want > 0 {
-                let cr3 = unsafe { sched::task_mut_ref(tid).cr3 };
                 if cr3 == 0 || a1 < crate::user::USER_BASE
                     || crate::arch::probe_user_paddr(cr3, a1, true).is_none() { return u64::MAX; }
             }
+            if a3 != 0 && (cr3 == 0 || a3 < crate::user::USER_BASE
+                || crate::arch::probe_user_paddr(cr3, a3, true).is_none()) { return u64::MAX; }
             // seL4 abort semantics: an endpoint/notification destroyed while
             // waiting unblocks the waiter with u64::MAX (same as the removed
             // single-word receive syscall).
@@ -1104,6 +1106,10 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let n = sched::recv_message(tid, &mut m);
             let ncopy = n.min(want);
             if !write_user_words(tid, a1, &m.words, ncopy) { return u64::MAX; }
+            if a3 != 0 {
+                let b = [m.badge];
+                if !write_user_words(tid, a3, &b, 1) { return u64::MAX; }
+            }
             ncopy as u64
         }
         OP_CALL => {
@@ -1619,7 +1625,6 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 None => u64::MAX,
             }
         }
-        OP_MSG_BADGE => unsafe { sched::task_mut_ref(tid).last_badge },
         OP_SET_AFFINITY => {
             // a0 = target tid, a1 = core (0..online_cores or 0xff = pooled).
             let target = a0 as usize;
@@ -2657,17 +2662,26 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             }
         }
         OP_RECVV_NB => {
-            // rdi = ep, rsi = out u64 array, rdx = want count. Non-blocking.
+            // rdi = ep, rsi = out u64 array, rdx = want count, rcx = optional
+            // badge out ptr (0 = skip). Non-blocking.
             let ep = a0;
             let want = (a2 as usize).min(sched::MSG_WORDS);
+            let cr3 = unsafe { sched::task_mut_ref(tid).cr3 };
             if want > 0 {
-                let cr3 = unsafe { sched::task_mut_ref(tid).cr3 };
                 if cr3 == 0 || a1 < crate::user::USER_BASE
                     || crate::arch::probe_user_paddr(cr3, a1, true).is_none() { return u64::MAX; }
             }
+            if a3 != 0 && (cr3 == 0 || a3 < crate::user::USER_BASE
+                || crate::arch::probe_user_paddr(cr3, a3, true).is_none()) { return u64::MAX; }
             let mut m = sched::Msg::empty();
             let n = sched::try_recv_words(tid, ep, &mut m, want);
             if !write_user_words(tid, a1, &m.words, n) { return u64::MAX; }
+            // Only write the badge when a message was actually consumed (n > 0);
+            // otherwise leave the caller's out word untouched.
+            if n > 0 && a3 != 0 {
+                let b = [m.badge];
+                if !write_user_words(tid, a3, &b, 1) { return u64::MAX; }
+            }
             n as u64
         }
         OP_VCPU_CREATE => {

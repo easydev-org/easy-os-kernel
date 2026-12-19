@@ -67,7 +67,6 @@ const CNODE_MUTATE: u32 = 17;
 
 // Root methods
 const OBJ_DESTROY: u32 = 41;
-const OBJ_MSG_BADGE: u32 = 42;
 const OBJ_MSR: u32 = 43;
 const TCB_SET_PRIORITY: u32 = 61;
 const TCB_SET_SCHED_CONTEXT: u32 = 62;
@@ -344,6 +343,16 @@ unsafe fn invoke4(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
 unsafe fn recv1(ep: u64) -> u64 {
     let mut out = [0u64; 1];
     let n = sys3(SYS_RECVV, ep, out.as_mut_ptr() as u64, 1);
+    if n == u64::MAX { u64::MAX } else if n == 0 { 0 } else { out[0] }
+}
+
+/// Blocking single-word receive that also returns the sender's message badge
+/// (seL4 seL4_Recv badge out-parameter).
+#[inline]
+unsafe fn recv1_badge(ep: u64, badge: &mut u64) -> u64 {
+    let mut out = [0u64; 1];
+    *badge = 0;
+    let n = sys4(SYS_RECVV, ep, out.as_mut_ptr() as u64, 1, badge as *mut u64 as u64);
     if n == u64::MAX { u64::MAX } else if n == 0 { 0 } else { out[0] }
 }
 
@@ -1162,9 +1171,10 @@ unsafe fn main() -> ! {
     let bslot = invoke3(inv(ep_b, CAP_COPY_NAMED), tb, R_SEND | (bh << 32), 0xBEEF);
     check(bslot != u64::MAX, "badge_cap_copy_named_badged");
     thread_unpark(tb);
-    let bw = recv1(ep_bid);
+    let mut bbadge = 0u64;
+    let bw = recv1_badge(ep_bid, &mut bbadge);
     check(bw == 0xBEEF_0000, "badge_msg_word");
-    check(invoke0(inv_root(OBJ_MSG_BADGE)) == 0xBEEF, "msg_badge_received");
+    check(bbadge == 0xBEEF, "msg_badge_received");
     check(invoke1(inv_root(TCB_TASK_KILL), tb) == 0, "badge_sender_kill");
 
     // 4c) IPC semantics: NBSend (deliver only if a receiver waits), CancelBadgedSends
@@ -3424,15 +3434,17 @@ unsafe fn main() -> ! {
         check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), t_sup, ep_sup) == 0, "supervisor_fault_ep_set");
         check(invoke1(inv_root(TCB_TASK_START), t_sup) == 1, "supervisor_task_start");
         let mut sfw = [0u64; 8];
-        let sfn = sys3(SYS_RECVV, ep_sup_id, (&raw mut sfw) as u64, 8) as usize;
+        let mut sbadge = 0u64;
+        let sfn = sys4(SYS_RECVV, ep_sup_id, (&raw mut sfw) as u64, 8, (&raw mut sbadge) as u64) as usize;
         check(sfn == 4 && (sfw[0] == 1 || sfw[0] == 2), "supervisor_fault_msg");
         check(sfw[1] == arch::UNMAPPED_VA, "supervisor_fault_addr");
-        check(invoke0(inv_root(OBJ_MSG_BADGE)) == t_sup, "supervisor_fault_badge_tid");
+        check(sbadge == t_sup, "supervisor_fault_badge_tid");
         check(sys1(SYS_REPLY, 0) == 0, "supervisor_fault_reply_ok");
         // Re-fault after the reply: delivered again (same task, badge again).
-        let sfn2 = sys3(SYS_RECVV, ep_sup_id, (&raw mut sfw) as u64, 8) as usize;
+        let mut sbadge2 = 0u64;
+        let sfn2 = sys4(SYS_RECVV, ep_sup_id, (&raw mut sfw) as u64, 8, (&raw mut sbadge2) as u64) as usize;
         check(sfn2 == 4 && sfw[1] == arch::UNMAPPED_VA, "supervisor_refault_delivered");
-        check(invoke0(inv_root(OBJ_MSG_BADGE)) == t_sup, "supervisor_refault_badge_tid");
+        check(sbadge2 == t_sup, "supervisor_refault_badge_tid");
         check(invoke1(inv_root(TCB_TASK_KILL), t_sup) == 0, "supervisor_task_kill");
         let _ = vs_s;
     }
