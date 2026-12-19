@@ -2431,7 +2431,7 @@ pub fn destroy(id: u64) -> usize {
             ObjType::Tcb => 1 + (crate::sched::KSTACK + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE,
             ObjType::SchedContext => 1,
             ObjType::Endpoint | ObjType::Notification | ObjType::Reply | ObjType::CNode
-            | ObjType::SharedPage | ObjType::IrqHandler => 1,
+            | ObjType::SharedPage | ObjType::IrqHandler | ObjType::VSpace => 1,
             _ => (region_len as usize + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE,
         };
         for p in 0..pages {
@@ -2504,6 +2504,24 @@ pub fn is_live_object_frame(frame: u64) -> bool {
             if e.live && (e.ty == ObjType::SharedPage || e.ty == ObjType::Frame) && e.frame != 0 {
                 let sz = if e.ty == ObjType::Frame && e.frame_size != 0 { e.frame_size } else { FRAME_SIZE_SMALL };
                 if f >= (e.frame & !0xfff) && f < e.frame + sz { return true; }
+            }
+        }
+    }
+    false
+}
+
+/// True if `frame` lies inside an Untyped region (so it is owned by the untyped
+/// bitmap, NOT by a standalone PMM allocation). Page-table teardown must not call
+/// pmm::free_frame on such a page: doing so would hand an untyped-owned frame to
+/// the PMM allocator while the untyped can still retype it (double ownership ->
+/// later reuse corrupts the new owner; exec VSpace swap segfault, issue #22).
+pub fn is_untyped_frame(frame: u64) -> bool {
+    let f = frame & !0xfff;
+    unsafe {
+        for i in 0..objs().len() {
+            let e = &(*objs())[i];
+            if e.live && e.ty == ObjType::Untyped && e.frame != 0 && e.mmio_len != 0 {
+                if f >= (e.frame & !0xfff) && f < e.frame + e.mmio_len { return true; }
             }
         }
     }

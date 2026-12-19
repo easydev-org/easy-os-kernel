@@ -2246,6 +2246,15 @@ unsafe fn main() -> ! {
     check(tcb != u64::MAX && sc != u64::MAX && vs_m != u64::MAX, "untyped_retype_tcb_sc_vspace");
     check(invoke2(inv(tcb, TCB_CONFIGURE), arch::CODE_VA, arch::STACK_TOP) == 0, "tcb_configure");
     check(invoke2(inv(sc, SC_CONFIGURE), 5, 10) == 0, "sc_configure");
+    // Destroying an untyped-retyped VSpace must release its untyped metadata page
+    // so the same offset can be retyped again (issue #22 untyped VSpace swap).
+    {
+        let vs_id = invoke0(inv(vs_m, CAP_OBJID));
+        check(vs_id != u64::MAX, "untyped_vspace_objid");
+        check(invoke1(inv_root(OBJ_DESTROY), vs_id) != u64::MAX, "untyped_vspace_destroy");
+        let vs_m2 = invoke3(inv(utm, UNTYPED_RETYPE), 10 * FRAME_SIZE_4K, RT_VSPACE, 0);
+        check(vs_m2 != u64::MAX, "untyped_vspace_retype_after_destroy");
+    }
 
     // 8c1) A configured Tcb object creates the thread (seL4 TCB_Configure +
     //      TCB_Resume): TCB_CREATE_THREAD(tcb, vspace cap, arg) -> tid. The task

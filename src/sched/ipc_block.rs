@@ -941,18 +941,19 @@ pub fn wait(tid: usize) -> i64 {
     // exit record (survives slot recycling) or the slot exit code. Only consult
     // the record while the slot is not running a live task: a recycled tid may
     // belong to a different live task now.
-    {
-        let st = task(tid).state;
-        if st == ST_DEAD || st == ST_UNUSED {
-            if let Some(code) = crate::sched::take_exit(cur(), tid) {
-                return code;
-            }
-            return task(tid).exit_code;
-        }
-    }
     let me = cur();
     {
         let _l = crate::sync::SCHED.lock();
+        let st = task(tid).state;
+        if st == ST_DEAD || st == ST_UNUSED {
+            // Collect under the lock so the child cannot be recycled between
+            // the state check and the exit-code read.
+            let code = match crate::sched::take_exit(me, tid) {
+                Some(c) => c,
+                None => task(tid).exit_code,
+            };
+            return code;
+        }
         let t = task_mut(me);
         t.blk_kind = BLK_WAIT;
         t.state = ST_BLOCKED;
@@ -1102,7 +1103,12 @@ pub struct Seg {
 /// spawn_from_segments) so TCB_CREATE behaves like spawn under slot pressure.
 fn alloc_task_slot_locked() -> Option<usize> {
     for i in 1..MAX_TASKS {
-        if task(i).state == ST_UNUSED { return Some(i); }
+        if task(i).state == ST_UNUSED {
+            // A freshly allocated tid must not inherit an uncollected exit
+            // record from a previous occupant.
+            crate::sched::clear_exit_for_child(i);
+            return Some(i);
+        }
     }
     let active = paging::read_cr3();
     for i in 1..MAX_TASKS {
@@ -1115,6 +1121,7 @@ fn alloc_task_slot_locked() -> Option<usize> {
         if reclaimable {
             if !t.shared_vspace { paging::free_user_space(t.cr3); }
             if t.tcb_obj == 0 { free_kstack(t.kstack_phys); }
+            crate::sched::clear_exit_for_child(i);
             crate::sched::reset_task_slot(t);
             return Some(i);
         }

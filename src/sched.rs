@@ -2139,6 +2139,17 @@ pub fn resume_task(tid: usize) -> bool {
 /// test value) would make switch_context write that value into IA32_FS_BASE
 /// and take a kernel #GP on the next switch. `Task::new()` starts in
 /// ST_UNUSED and resets caps/fpu/wait links/scheduling context/rep state.
+/// Drop any uncollected exit record for `child` (its tid is being reused by a
+/// new task, so a later wait must refer to the new occupant, not the old exit).
+pub fn clear_exit_for_child(child: usize) {
+    let _l = EXIT_LOCK.lock();
+    unsafe {
+        for r in EXIT_RECS.iter_mut() {
+            if r.child == child as i16 { *r = EMPTY_EXIT; }
+        }
+    }
+}
+
 pub fn reset_task_slot(t: &mut Task) {
     *t = Task::new();
 }
@@ -2154,10 +2165,16 @@ pub fn reset_task_slot(t: &mut Task) {
 struct ExitRec { parent: i16, child: i16, code: i64 }
 const EMPTY_EXIT: ExitRec = ExitRec { parent: -1, child: -1, code: 0 };
 static mut EXIT_RECS: [ExitRec; MAX_TASKS] = [EMPTY_EXIT; MAX_TASKS];
+/// Dedicated lock for EXIT_RECS. Callers of `record_exit_locked` hold their
+/// per-core scheduler lock while waiters (take_exit/has_exit_record) ran under
+/// the global SCHED lock — different locks synchronised nothing, so the table
+/// was a data race across cores. Every access now synchronises on EXIT_LOCK.
+static EXIT_LOCK: crate::sync::SpinLock = crate::sync::SpinLock::new();
 
 /// Record the exit of `child` for its parent (caller holds SCHED).
 pub fn record_exit_locked(parent: i16, child: usize, code: i64) {
     if parent < 0 { return; }
+    let _l = EXIT_LOCK.lock();
     unsafe {
         for r in EXIT_RECS.iter_mut() {
             if r.parent == parent && r.child == child as i16 { r.code = code; return; }
@@ -2172,7 +2189,7 @@ pub fn record_exit_locked(parent: i16, child: usize, code: i64) {
 
 /// Consume a pending exit record for (parent, child). Returns the exit code.
 pub fn take_exit(parent: usize, child: usize) -> Option<i64> {
-    let _l = crate::sync::SCHED.lock();
+    let _l = EXIT_LOCK.lock();
     unsafe {
         for r in EXIT_RECS.iter_mut() {
             if r.parent == parent as i16 && r.child == child as i16 {
@@ -2185,7 +2202,7 @@ pub fn take_exit(parent: usize, child: usize) -> Option<i64> {
 
 /// Is there a pending (uncollected) exit record for child?
 pub fn has_exit_record(parent: usize, child: usize) -> bool {
-    let _l = crate::sync::SCHED.lock();
+    let _l = EXIT_LOCK.lock();
     unsafe {
         for r in EXIT_RECS.iter() {
             if r.parent == parent as i16 && r.child == child as i16 { return true; }

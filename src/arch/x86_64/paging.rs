@@ -829,6 +829,7 @@ pub fn free_user_space(pml4: u64) {
                             && !is_mmio
                             && !crate::object::is_live_object_frame(frame)
                             && !crate::object::is_region_frame(frame)
+                            && !crate::object::is_untyped_frame(frame)
                         {
                             pmm::free_frame(frame);
                         }
