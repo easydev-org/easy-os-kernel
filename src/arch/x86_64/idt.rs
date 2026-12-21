@@ -241,18 +241,24 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
     match f.vector {
         0x80 => syscall(f),
         0x20 => {
-            crate::clock::tick();
             let me = crate::smp::this_cpu();
             crate::percpu::bump_tick(me);
             if me != 0 {
                 // AP: acknowledge its own LAPIC and service its own scheduler
                 // (preempt user code running on this core), then return. MCS
                 // budget accounting/replenishment applies on APs too.
+                //
+                // The global wall clock is advanced ONLY by the BSP's PIT
+                // (100 Hz). The AP's LAPIC timer is a much faster preemption
+                // source; letting it call clock::tick() inflated guest time by
+                // ~30x under -smp 2 (and raced the non-atomic tick counter),
+                // breaking every guest sleep/timeout.
                 unsafe { crate::smp::lapic_eoi() };
                 let _ = sched::sc_tick(crate::clock::now());
                 sched::preempt(f.cs & 3 == 3);
                 return;
             }
+            crate::clock::tick();
             sched::wake_sleepers();
             // Deliver the timer IRQ (line 0) to any notification bound to it.
             if let Some(nid) = crate::object::notification_for_irq(0) {

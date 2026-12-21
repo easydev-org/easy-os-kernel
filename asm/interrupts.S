@@ -83,6 +83,7 @@ isr_syscall:
  */
     .global syscall_entry
 syscall_entry:
+    cld                 /* FMASK clears DF on entry; keep kernel DF=0 explicitly */
     /* Save user RSP into GS scratch (gs:[16]) so we can reload it on return. */
     movq %rsp, %gs:16
     /* Switch to the kernel stack for this task/core. */
@@ -364,6 +365,10 @@ isr_dev5f:
 
 
 isr_common:
+    cld                 /* kernel code must run with DF=0: a user task may have
+                         * set DF (e.g. backward memmove) when the interrupt
+                         * hit; the saved RFLAGS on the stack still restores
+                         * the user's DF on iretq. */
     pushq %rax
     pushq %rbx
     pushq %rcx
