@@ -81,6 +81,17 @@ pub mod vmm {
     pub fn set_guest_msr_shadow(_id: u64, _which: u32, _val: u64) {}
     pub fn run(_id: u64) -> Option<u64> { None }
     pub fn probe_revision() -> Option<u32> { None }
+    pub fn set_tcb(_id: u64, _tcb: u64) -> bool { false }
+    pub fn get_tcb(_id: u64) -> Option<u64> { None }
+    pub fn inject_irq(_id: u64, _vector: u8) -> bool { false }
+    pub fn fault_gpa(_id: u64) -> Option<u64> { None }
+    pub fn ept_create() -> Option<u64> { None }
+    pub fn ept_destroy(_root: u64) {}
+    pub fn ept_map(_root: u64, _gpa: u64, _hpa: u64, _size: u64, _perms: u64) -> bool { false }
+    pub fn ept_unmap(_root: u64, _gpa: u64) -> bool { false }
+    pub fn ept_translate(_root: u64, _gpa: u64) -> Option<(u64, u64)> { None }
+    pub fn set_eptp(_id: u64, _root: u64) -> bool { false }
+    pub fn get_eptp(_id: u64) -> Option<u64> { None }
 }
 
 pub mod arch_asm {}
