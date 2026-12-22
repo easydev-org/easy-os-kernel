@@ -12,7 +12,11 @@
 set -euo pipefail
 
 cd "$(dirname "$0")"
-export PATH=/root/.cargo/bin:$PATH
+if [ -d /root/.cargo/bin ]; then
+  export PATH=/root/.cargo/bin:$PATH
+elif [ -d /disks/work/rust/bin ]; then
+  export PATH=/disks/work/rust/bin:$PATH
+fi
 
 OUT=build
 mkdir -p "$OUT"
