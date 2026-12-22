@@ -39,6 +39,33 @@ _start:
     msr icc_sre_el3, x0
     isb
 1:
+    // If the machine implements EL2 (e.g. qemu virt,virtualization=on), run the
+    // kernel at EL2 with VHE (HCR_EL2.E2H=1, TGE=1): the kernel uses the same
+    // EL1-named system registers (aliased) and gains stage-2 virtualization
+    // for VCPU objects. Without EL2, stay at EL1 as before.
+    mrs x0, id_aa64pfr0_el1
+    lsr x0, x0, #8
+    and x0, x0, #0xf
+    cbz x0, el1_drop
+    // Enable EL2 in Secure state (SCR_EL3.EEL2, bit 18).
+    mov x0, #0x430
+    orr x0, x0, #(1 << 18)
+    msr scr_el3, x0
+    mov x0, #0x3c9
+    msr spsr_el3, x0
+    ldr x0, =el2_entry
+    msr elr_el3, x0
+    eret
+el2_entry:
+    // VHE host: RW(31) | TGE(27) | E2H(34)
+    mov x0, #(1 << 27)
+    orr x0, x0, #(1 << 31)
+    movk x0, #4, lsl #32
+    msr hcr_el2, x0
+    msr cptr_el2, xzr
+    isb
+    b el1_entry
+el1_drop:
     mov x0, #0x3c5
     msr spsr_el3, x0
     ldr x0, =el1_entry
@@ -72,6 +99,7 @@ ap_entry_asm:
     b 2b
 
     .balign 2048
+.global _vectors
 _vectors:
     // Current EL SP0 (unused EL1t): sync, IRQ, FIQ, SError
     .balign 0x80
@@ -402,6 +430,7 @@ pub extern "C" fn kmain_arm() -> ! {
         // Platform (virtio-mmio) description from the boot DTB (qemu pins it at
         // 0x4800_0000): a ring-3 driver requests a Device cap for a slot.
         crate::platform::set_dtb(0x4800_0000);
+        crate::vmm::init();
         crate::serial::write_str("[mk-arm] virtio slots=");
         crate::serial::write_u32(crate::platform::slot_count() as u32);
 

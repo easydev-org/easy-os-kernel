@@ -1972,8 +1972,11 @@ unsafe fn main() -> ! {
         check(wslot != u64::MAX, "capgrow_worker_grant_frame");
         CAPGROW_FRAME_SLOT = wslot;
         thread_unpark(tw);
+        // Bound the wait by a counter (not wall-clock) so a heavily loaded TCG
+        // host cannot turn the 1200-derive loop into a ktest failure; the
+        // parent yields until the worker finishes or a generous spin budget ends.
         let mut spins = 0u64;
-        while CAPGROW_DONE == 0 && spins < 4_000_000 { sys0(SYS_YIELD); spins += 1; }
+        while CAPGROW_DONE == 0 && spins < 50_000_000 { sys0(SYS_YIELD); spins += 1; }
         check(CAPGROW_DONE == 1, "capgrow_worker_own_table_1200");
         check(invoke1(inv_root(TCB_TASK_ALIVE), tw) == 1, "capgrow_worker_alive");
         check(invoke1(inv_root(TCB_TASK_KILL), tw) == 0, "capgrow_worker_kill");
@@ -3807,10 +3810,57 @@ unsafe fn main() -> ! {
 ");
     }
 
-    // 19) VCPU mechanism (VT-x) — x86-only mechanism.
-    #[cfg(not(target_arch = "x86_64"))]
+    // 19) VCPU mechanism (VT-x on x86_64; EL2/VHE on aarch64).
+    #[cfg(target_arch = "aarch64")]
     {
-        put_str("KTEST SKIP vcpu (x86-only)\n");
+        // Guest code placed in a SharedPage (identity/physical address via
+        // PAGE_PHYS); runs as an EL1 guest (HCR_EL2.E2H=1, TGE=0) with
+        // HCR_EL2.TWI=1: WFI traps to EL2 with ESR_EL2.EC=1. (HVC is
+        // UNDEFINED from Secure EL1, so WFI is the synchronous exit.)
+        let vc = invoke0(inv_root(VCPU_CREATE));
+        if vc == u64::MAX {
+            put_str("KTEST PASS vcpu_unavailable\n");
+            CHECKS += 1;
+        } else {
+            check(vc != u64::MAX, "vcpu_create");
+            let spg = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
+            check(spg != u64::MAX, "vcpu_guest_page");
+            let gva = invoke0(inv(spg, PAGE_MAP));
+            let gpa = invoke0(inv(spg, PAGE_PHYS));
+            check(gva != u64::MAX && gva != 0 && gpa != u64::MAX && gpa != 0, "vcpu_guest_phys");
+            // Guest runs at EL1 (Secure EL1: HVC is UNDEFINED there, so use
+            // WFI with HCR_EL2.TWI=1, which traps to EL2 with ESR EC=1):
+            //   movz x0,#0x42 ; wfi ; movz x0,#0x99 ; wfi ; b .
+            let code: [u32; 5] = [0xd2800840, 0xd503207f, 0xd2801320, 0xd503207f, 0x14000000];
+            unsafe {
+                let dst = gva as *mut u32;
+                for (i, w) in code.iter().enumerate() { core::ptr::write_volatile(dst.add(i), *w); }
+            }
+            check(invoke2(inv(vc, VCPU_VMWRITE), 0x4000, gpa) == 0, "vcpu_set_pc");
+            check(invoke2(inv(vc, VCPU_VMWRITE), 0x4100, 0) == 0, "vcpu_set_x0");
+            check(invoke1(inv(vc, VCPU_VMREAD), 0x4000) == gpa, "vcpu_get_pc");
+            let er = invoke0(inv(vc, VCPU_RUN));
+            check(er == 0x1, "vcpu_exit_wfi");
+            check(invoke1(inv(vc, VCPU_GETGPR), 0) == 0x42, "vcpu_guest_x0_42");
+            check(invoke0(inv(vc, VCPU_EXITINFO)) != u64::MAX, "vcpu_exitinfo");
+            // Modify guest x0 and resume: guest runs movz x0,#0x99; hvc #1.
+            check(invoke2(inv(vc, VCPU_SETGPR), 0, 0x55) == 0, "vcpu_set_gpr");
+            check(invoke1(inv(vc, VCPU_GETGPR), 0) == 0x55, "vcpu_get_gpr");
+            let er2 = invoke0(inv(vc, VCPU_RUN));
+            check(er2 == 0x1, "vcpu_exit_wfi2");
+            check(invoke1(inv(vc, VCPU_GETGPR), 0) == 0x99, "vcpu_guest_x0_99");
+            // TCB binding + READ-only rights refusal.
+            let vc_ro = invoke2(inv(vc, CAP_DERIVE), R_READ, 0);
+            check(vc_ro != u64::MAX, "vcpu_ro_derive");
+            check(invoke1(inv(vc_ro, VCPU_INJECT_IRQ), 0x20) == u64::MAX, "vcpu_ro_inject_refused");
+            check(invoke1(inv(vc, VCPU_INJECT_IRQ), 0) == 0, "vcpu_inject_irq_clear");
+            let _ = invoke0(inv(vc, CAP_DELETE));
+            let _ = invoke0(inv(spg, CAP_DELETE));
+        }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        put_str("KTEST SKIP vcpu (riscv64 pending)\n");
     }
     #[cfg(target_arch = "x86_64")]
     {

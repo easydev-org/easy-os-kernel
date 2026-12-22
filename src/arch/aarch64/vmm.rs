@@ -1,0 +1,396 @@
+//! aarch64 EL2 virtualization mechanism (VCPU objects).
+//!
+//! The kernel runs at EL2 (Secure, with VHE: HCR_EL2.E2H=1, TGE=1) when the
+//! machine implements EL2 (`qemu -machine virt,virtualization=on`); otherwise
+//! this module is inert (`create()` returns None). Same pure-mechanism contract
+//! as the x86 VMX module: ring 3 configures guest state via vmwrite/vmread and
+//! `run()` enters the guest at EL1, returning the raw exit reason/qualification
+//! and guest registers; no instruction emulation or policy lives in the kernel.
+//!
+//! Field numbers (pseudo-VMCS, stable for the aarch64 VMM):
+//!   0x4000 guest PC (ELR_EL2)        0x4001 guest PSTATE (SPSR_EL2)
+//!   0x4100 + i guest X[i] (i=0..30)  0x4200 SP_EL0   0x4201 SP_EL1
+//!   0x4202 HCR_EL2 (read-only)       0x4203 guest SCTLR (read-only 0)
+//! Exit: last_exit_reason = ESR_EL2.EC, last_exit_qual = ESR_EL2, marker = guest PC.
+
+use core::sync::atomic::{AtomicBool, Ordering};
+
+pub const MAX_VCPU: usize = 8;
+
+pub const F_PC: u32 = 0x4000;
+pub const F_SPSR: u32 = 0x4001;
+pub const F_X0: u32 = 0x4100;
+pub const F_SP_EL0: u32 = 0x4200;
+pub const F_SP_EL1: u32 = 0x4201;
+pub const F_HCR: u32 = 0x4202;
+
+#[repr(C)]
+pub struct Vcpu {
+    pub x: [u64; 31],      // 0..247
+    pub sp_el0: u64,       // 248
+    pub sp_el1: u64,       // 256
+    pub pc: u64,           // 264
+    pub spsr: u64,         // 272
+    pub esr: u64,          // 280
+    pub exit_pc: u64,      // 288
+    pub live: u64,         // 296
+    pub last_exit_reason: u64, // 304
+    pub last_exit_qual: u64,   // 312
+    pub bound_tcb: u64,        // 320
+    pub hcr: u64,              // 328
+    pub marker: u64,           // 336
+    pub saved_hcr: u64,        // 344
+}
+
+const ZERO_VCPU: Vcpu = Vcpu {
+    x: [0; 31], sp_el0: 0, sp_el1: 0, pc: 0, spsr: 0, esr: 0, exit_pc: 0, live: 0,
+    last_exit_reason: 0, last_exit_qual: 0, bound_tcb: 0, hcr: 0, marker: 0, saved_hcr: 0,
+};
+
+static mut VCPUS: [Vcpu; MAX_VCPU] = [ZERO_VCPU; MAX_VCPU];
+
+/// Current vcpu pointer per core (read by the exit trampoline).
+#[no_mangle]
+pub static mut VCPU_CUR: [u64; 8] = [0; 8];
+
+/// True when EL2 is available and the kernel is running at EL2 with VHE.
+static EL2_READY: AtomicBool = AtomicBool::new(false);
+
+fn el_is_el2() -> bool {
+    let cur: u64;
+    unsafe { core::arch::asm!("mrs {}, CurrentEL", out(reg) cur, options(nomem, nostack)); }
+    ((cur >> 2) & 3) == 2
+}
+
+pub fn init() {
+    let pfr0: u64;
+    unsafe { core::arch::asm!("mrs {}, id_aa64pfr0_el1", out(reg) pfr0, options(nomem, nostack)); }
+    let has_el2 = ((pfr0 >> 8) & 0xf) != 0;
+    EL2_READY.store(has_el2 && el_is_el2(), Ordering::SeqCst);
+}
+
+pub fn el2_available() -> bool { EL2_READY.load(Ordering::SeqCst) }
+
+pub fn create() -> Option<u64> {
+    if !EL2_READY.load(Ordering::SeqCst) { return None; }
+    unsafe {
+        for i in 0..MAX_VCPU {
+            if VCPUS[i].live == 0 {
+                VCPUS[i] = ZERO_VCPU;
+                VCPUS[i].live = 1;
+                VCPUS[i].pc = 0;
+                // Guest PSTATE: EL1h, DAIF masked (interrupts stay with the host).
+                VCPUS[i].spsr = 0x3c5;
+                // Guest HCR: E2H(34) | RW(31) (VHE host, EL2&0 regime stays
+                // intact), TGE=0 so EL1 runs as a guest with its own EL1
+                // register file, plus TWI(13) | TWE(14) (trap WFI/WFE to EL2)
+                // and TID3(29) (trap ID-register reads). HVC is UNDEFINED from
+                // Secure EL1, so WFI/WFE is the synchronous exit used by ktest
+                // (seL4 uses the same trap controls for its VCPU exits).
+                VCPUS[i].hcr = (1 << 34) | (1 << 31) | (1 << 13) | (1 << 14) | (1 << 29);
+                return Some(i as u64);
+            }
+        }
+    }
+    None
+}
+
+pub fn destroy(id: u64) -> bool {
+    let i = id as usize;
+    if i >= MAX_VCPU { return false; }
+    unsafe {
+        if VCPUS[i].live == 0 { return false; }
+        VCPUS[i] = ZERO_VCPU;
+    }
+    true
+}
+
+fn vcpu(id: u64) -> Option<&'static mut Vcpu> {
+    let i = id as usize;
+    if i >= MAX_VCPU { return None; }
+    unsafe { if VCPUS[i].live != 0 { Some(&mut VCPUS[i]) } else { None } }
+}
+
+pub fn vmwrite_field(id: u64, field: u32, val: u64) -> bool {
+    let v = match vcpu(id) { Some(v) => v, None => return false };
+    if field == F_PC { v.pc = val; return true; }
+    if field == F_SPSR { v.spsr = val; return true; }
+    if field == F_SP_EL0 { v.sp_el0 = val; return true; }
+    if field == F_SP_EL1 { v.sp_el1 = val; return true; }
+    if field >= F_X0 && field < F_X0 + 31 {
+        v.x[(field - F_X0) as usize] = val;
+        return true;
+    }
+    false
+}
+
+pub fn vmread_field(id: u64, field: u32) -> Option<u64> {
+    let v = vcpu(id)?;
+    if field == F_PC { return Some(v.pc); }
+    if field == F_SPSR { return Some(v.spsr); }
+    if field == F_SP_EL0 { return Some(v.sp_el0); }
+    if field == F_SP_EL1 { return Some(v.sp_el1); }
+    if field == F_HCR { return Some(v.hcr); }
+    if field >= F_X0 && field < F_X0 + 31 { return Some(v.x[(field - F_X0) as usize]); }
+    None
+}
+
+pub fn exit_reason(id: u64) -> Option<u64> { vcpu(id).map(|v| v.last_exit_reason) }
+pub fn exit_qual(id: u64) -> Option<u64> { vcpu(id).map(|v| v.last_exit_qual) }
+pub fn fault_gpa(id: u64) -> Option<u64> { vcpu(id).map(|v| v.marker) }
+pub fn host_cr3(_id: u64) -> Option<u64> { None }
+pub fn last_cr2(_id: u64) -> Option<u64> { None }
+pub fn last_pgs(_id: u64) -> Option<u64> { None }
+pub fn last_pkgs(_id: u64) -> Option<u64> { None }
+pub fn io_qual(id: u64) -> Option<u64> { vcpu(id).map(|v| v.last_exit_qual) }
+pub fn set_launched(_id: u64, _launched: bool) {}
+pub fn set_guest_esi(id: u64, esi: u64) { if let Some(v) = vcpu(id) { v.x[4] = esi; } }
+pub fn set_guest_msr_shadow(_id: u64, _which: u32, _val: u64) {}
+pub fn cap_msr(_msr: u32) -> u64 { 0 }
+pub fn trap_io(_id: u64, _port: u16, _trap: bool) {}
+pub fn trap_msr(_id: u64, _msr: u32, _trap: bool) {}
+pub fn msr_passthrough(_id: u64, _msr: u32) {}
+pub fn msr_read(_msr: u32) -> u64 { 0 }
+pub fn msr_write(_msr: u32, _val: u64) {}
+pub fn vmxoff_core() {}
+pub fn probe_revision() -> Option<u32> {
+    if el2_available() { Some(1) } else { None }
+}
+
+pub fn guest_rax(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[0]) }
+pub fn guest_rbx(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[1]) }
+pub fn guest_rcx(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[2]) }
+pub fn guest_rdx(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[3]) }
+pub fn guest_rsi(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[4]) }
+pub fn guest_rdi(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[5]) }
+pub fn guest_rbp(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[6]) }
+pub fn guest_r8(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[8]) }
+pub fn guest_r9(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[9]) }
+pub fn guest_r10(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[10]) }
+pub fn guest_r11(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[11]) }
+pub fn guest_r12(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[12]) }
+pub fn guest_r13(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[13]) }
+pub fn guest_r14(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[14]) }
+pub fn guest_r15(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[15]) }
+
+/// Guest GPR index 0..30 = X0..X30 (aarch64 encoding).
+pub fn guest_gpr(id: u64, idx: u64) -> Option<u64> {
+    let v = vcpu(id)?;
+    if idx < 31 { Some(v.x[idx as usize]) } else { Some(0) }
+}
+pub fn set_guest_gpr(id: u64, idx: u64, val: u64) {
+    if let Some(v) = vcpu(id) { if idx < 31 { v.x[idx as usize] = val; } }
+}
+
+pub fn set_tcb(id: u64, tcb_id: u64) -> bool {
+    match vcpu(id) { Some(v) => { v.bound_tcb = tcb_id; true } None => false }
+}
+pub fn get_tcb(id: u64) -> Option<u64> { vcpu(id).map(|v| v.bound_tcb) }
+
+/// Inject a virtual IRQ into the guest on the next entry (sets HCR_EL2.VI).
+pub fn inject_irq(id: u64, vector: u8) -> bool {
+    match vcpu(id) {
+        Some(v) => { if vector == 0 { v.hcr &= !(1 << 7); } else { v.hcr |= 1 << 7; } true }
+        None => false,
+    }
+}
+
+// ---- stage-2 (VTTBR) / EPT / IOMMU: not yet implemented on aarch64 ----
+pub fn ept_create() -> Option<u64> { None }
+pub fn ept_destroy(_root: u64) {}
+pub fn ept_map(_root: u64, _gpa: u64, _hpa: u64, _size: u64, _perms: u64) -> bool { false }
+pub fn ept_unmap(_root: u64, _gpa: u64) -> bool { false }
+pub fn ept_translate(_root: u64, _gpa: u64) -> Option<(u64, u64)> { None }
+pub fn set_eptp(_id: u64, _root: u64) -> bool { false }
+pub fn get_eptp(_id: u64) -> Option<u64> { None }
+pub fn iommu_create() -> Option<u64> { None }
+pub fn iommu_destroy(_root: u64) {}
+pub fn iommu_map(_root: u64, _iova: u64, _hpa: u64, _size: u64, _perms: u64) -> bool { false }
+pub fn iommu_unmap(_root: u64, _iova: u64) -> bool { false }
+pub fn iommu_translate(_root: u64, _iova: u64) -> Option<(u64, u64)> { None }
+
+extern "C" { fn vcpu_run_asm(v: *mut Vcpu) -> u64; }
+
+/// Enter the guest at EL1 and return the exit reason (ESR_EL2.EC).
+pub fn run(id: u64) -> Option<u64> {
+    let v = vcpu(id)?;
+    // Per-entry HCR is stored in v.hcr (E2H|RW|TWI|TWE|TID3, TGE=0).
+    let _ = &v.hcr;
+    unsafe {
+        let r = vcpu_run_asm(v as *mut Vcpu);
+        // A trapped WFI/WFE (EC=1) leaves ELR_EL2 pointing AT the instruction
+        // (unlike HVC/aborts which point after it): advance the guest PC by 4
+        // so the next entry resumes after the wait. The VMM sees the exit
+        // reason and decides, exactly like x86's VM-exit instruction length.
+        if r == 1 { v.pc = v.pc.wrapping_add(4); }
+        Some(r)
+    }
+}
+
+core::arch::global_asm!(r#"
+.section .text
+.global vcpu_run_asm
+vcpu_run_asm:
+    stp x29, x30, [sp, #-16]!
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    stp x25, x26, [sp, #-16]!
+    stp x27, x28, [sp, #-16]!
+    mov x19, x0
+    // VCPU_CUR[core] = vcpu
+    mrs x1, mpidr_el1
+    and x1, x1, #0xff
+    adrp x2, VCPU_CUR
+    add x2, x2, :lo12:VCPU_CUR
+    str x0, [x2, x1, lsl #3]
+    // VBAR_EL2 = vcpu vector table (guest EL1 exits land here)
+    adrp x2, vcpu_vecs
+    add x2, x2, :lo12:vcpu_vecs
+    msr vbar_el2, x2
+    isb
+    // Save host HCR_EL2 (VHE: TGE|RW|E2H), then run the guest with TGE=0
+    // (E2H stays 1 so the host keeps its EL2&0 translation regime and page
+    // tables): EL1 then executes as a guest with its own EL1 register file.
+    mrs x2, hcr_el2
+    str x2, [x19, #344]
+    ldr x2, [x19, #328]
+    msr hcr_el2, x2
+    isb
+    // guest PC / PSTATE / SPs
+    ldr x2, [x19, #264]
+    msr elr_el2, x2
+    ldr x2, [x19, #272]
+    msr spsr_el2, x2
+    ldr x2, [x19, #256]
+    msr sp_el1, x2
+    ldr x2, [x19, #248]
+    msr sp_el0, x2
+    // guest X0..X30 (X19 loaded last: it is our base pointer)
+    ldp x0, x1, [x19, #0]
+    ldp x2, x3, [x19, #16]
+    ldp x4, x5, [x19, #32]
+    ldp x6, x7, [x19, #48]
+    ldp x8, x9, [x19, #64]
+    ldp x10, x11, [x19, #80]
+    ldp x12, x13, [x19, #96]
+    ldp x14, x15, [x19, #112]
+    ldp x16, x17, [x19, #128]
+    ldr x18, [x19, #144]
+    ldp x20, x21, [x19, #160]
+    ldp x22, x23, [x19, #176]
+    ldp x24, x25, [x19, #192]
+    ldp x26, x27, [x19, #208]
+    ldp x28, x29, [x19, #224]
+    ldr x30, [x19, #240]
+    ldr x19, [x19, #152]
+    eret
+
+    .balign 2048
+vcpu_vecs:
+    // Current EL with SP0 / SPx (host bugs: sync, IRQ, FIQ, SError)
+    .balign 0x80
+    b vcpu_bad
+    .balign 0x80
+    b vcpu_bad
+    .balign 0x80
+    b vcpu_bad
+    .balign 0x80
+    b vcpu_bad
+    .balign 0x80
+    b vcpu_bad
+    .balign 0x80
+    b vcpu_bad
+    .balign 0x80
+    b vcpu_bad
+    .balign 0x80
+    b vcpu_bad
+    // Lower EL AArch64 (the guest): sync/IRQ/FIQ/SError all exit to the host
+    .balign 0x80
+    b vcpu_exit
+    .balign 0x80
+    b vcpu_exit
+    .balign 0x80
+    b vcpu_exit
+    .balign 0x80
+    b vcpu_exit
+    .balign 0x80
+    b vcpu_exit
+    .balign 0x80
+    b vcpu_exit
+    .balign 0x80
+    b vcpu_exit
+    .balign 0x80
+    b vcpu_exit
+
+vcpu_bad:
+    mov w2, #'?'
+    str w2, [x1]
+    mov w2, #'\n'
+    str w2, [x1]
+    b vcpu_bad
+
+vcpu_exit:
+    // Guest X0..X30 live; SP_EL2 is the host stack. Spill X0/X1 to free two regs.
+    stp x0, x1, [sp, #-16]!
+    mrs x0, mpidr_el1
+    and x0, x0, #0xff
+    adrp x1, VCPU_CUR
+    add x1, x1, :lo12:VCPU_CUR
+    ldr x0, [x1, x0, lsl #3]      // x0 = vcpu ptr
+    // save guest x2..x30
+    stp x2, x3, [x0, #16]
+    stp x4, x5, [x0, #32]
+    stp x6, x7, [x0, #48]
+    stp x8, x9, [x0, #64]
+    stp x10, x11, [x0, #80]
+    stp x12, x13, [x0, #96]
+    stp x14, x15, [x0, #112]
+    stp x16, x17, [x0, #128]
+    str x18, [x0, #144]
+    stp x20, x21, [x0, #160]
+    stp x22, x23, [x0, #176]
+    stp x24, x25, [x0, #192]
+    stp x26, x27, [x0, #208]
+    stp x28, x29, [x0, #224]
+    str x30, [x0, #240]
+    // restore saved guest x0,x1 from stack into struct
+    ldp x1, x2, [sp], #16
+    stp x1, x2, [x0, #0]
+    // guest PC / PSTATE / ESR
+    mrs x1, elr_el2
+    mrs x2, spsr_el2
+    str x1, [x0, #264]
+    str x2, [x0, #272]
+    mrs x3, esr_el2
+    str x3, [x0, #280]
+    lsr x4, x3, #26
+    str x4, [x0, #304]
+    str x3, [x0, #312]
+    str x1, [x0, #336]
+    str x1, [x0, #288]
+    // clear VCPU_CUR[core]
+    mrs x1, mpidr_el1
+    and x1, x1, #0xff
+    adrp x2, VCPU_CUR
+    add x2, x2, :lo12:VCPU_CUR
+    str xzr, [x2, x1, lsl #3]
+    // restore kernel vector table
+    adrp x1, _vectors
+    add x1, x1, :lo12:_vectors
+    msr vbar_el2, x1
+    isb
+    // restore the host HCR_EL2 saved on entry (VHE: TGE|RW|E2H)
+    ldr x1, [x0, #344]
+    msr hcr_el2, x1
+    isb
+    // return exit reason in x0
+    mov x0, x4
+    ldp x27, x28, [sp], #16
+    ldp x25, x26, [sp], #16
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+"#);

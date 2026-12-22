@@ -6,9 +6,9 @@ authority-model alignment with seL4 in the kernel repository, verified by
 
 | target | accelerator | ktest |
 |---|---|---|
-| x86_64 | KVM | 874 PASS |
-| aarch64 | TCG (virt, secure=on) | 748 PASS |
-| riscv64 | TCG (virt) | 748 PASS |
+| x86_64 | KVM | 893 PASS |
+| aarch64 | TCG (virt, secure=on) | 768 PASS (EL1) / 784 PASS (EL2, virtualization=on) |
+| riscv64 | TCG (virt) | 768 PASS |
 
 ## Done
 
@@ -61,6 +61,22 @@ authority-model alignment with seL4 in the kernel repository, verified by
   raw VMCS EPTP vmwrite is refused, so ring 3 never touches the EPTP or EPT
   tables directly. EPT map/unmap issue INVEPT single-context (guarded on
   CR4.VMXE) to drop stale guest TLB entries.
+- **aarch64 EL2/VHE VCPU objects**: when the machine implements EL2
+  (`qemu -machine virt,virtualization=on`), `_start` enables EL2 in EL3
+  (`SCR_EL3.EEL2`) and runs the kernel at EL2 with VHE (`HCR_EL2.E2H=1,
+  TGE=1`); without EL2 the kernel stays at EL1 as before. `src/arch/aarch64/vmm.rs`
+  provides `Vcpu` objects (`VCPU_CREATE`/`VCPU_RUN`/`VCPU_VMWRITE`/`VCPU_VMREAD`/
+  `VCPU_GETGPR`/`VCPU_SETGPR`/`VCPU_EXITINFO`/`VCPU_INJECT_IRQ`/`VCPU_SET_TCB`/
+  `VCPU_GET_TCB`) using pseudo-VMCS fields (`0x4000` guest PC, `0x4001` PSTATE,
+  `0x4100+i` X[i], `0x4200` SP_EL0, `0x4201` SP_EL1). `run()` saves the host
+  `HCR_EL2`, sets the guest `HCR_EL2` (`E2H|RW|TWI|TWE|TID3`, `TGE=0`) so EL1
+  executes as a guest with its own EL1 register file, enters at EL1, and on a
+  trapped `WFI`/`WFE` (EC=1) captures guest GPRs/PC/PSTATE/ESR and advances the
+  guest PC past the instruction. ktest runs a real guest (`movz x0,#0x42; wfi;
+  movz x0,#0x99; wfi`) and checks the exits and guest X0 across two runs.
+  aarch64 timer now reads the real `CNTFRQ_EL0` (QEMU `-cpu max` reports 1 GHz)
+  and enables the EL2 physical timer PPI (CNTHP, PPI 26) needed when running at
+  EL2 with VHE.
 - **aarch64 GICv3 + GICv2**: runtime GIC version probe; on GICv3 the kernel
   drives the distributor/redistributor (group 0, secure) and the ICC_*_EL1
   system registers, routes SPIs via GICD_IROUTER, sends SGIs via
@@ -103,8 +119,9 @@ authority-model alignment with seL4 in the kernel repository, verified by
   SMMU tables) to the kernel Iommu object for real hardware DMA isolation;
   on QEMU microvm there is no emulated IOMMU, so the object model is verified
   by ktest only.
-- Native **aarch64 EL2 / riscv64 H** virtualization (x86_64 only today);
-  aarch64/riscv64 interrupt controllers/ACPI/VMX are still stubs.
+- Native **riscv64 H** virtualization (aarch64 EL2/VHE VCPU objects are done;
+  riscv64 VS-mode VCPU objects are next); aarch64/riscv64 stage-2 / IOMMU
+  wiring and ACPI are still stubs.
 - **IOMMU/VT-d/SMMU DMA objects** for device isolation.
 - Eliminate the remaining kernel-internal PMM allocations behind `create()`
   (Frame/VSpace/Tcb metadata) in favour of static pools; kstack OOM panics

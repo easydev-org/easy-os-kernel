@@ -1,10 +1,17 @@
 //! aarch64 timer (ARM Generic Timer, CNTP) — same API as x86 timer.rs.
 
 pub const IRQ_TIMER: u8 = 0x20;
-const CNTFRQ: u64 = 62_500_000;
+/// Read the real counter frequency (QEMU -cpu max reports 1 GHz; cortex-a57
+/// reports 62.5 MHz). Hardcoding it made the timer fire 16x too fast on `max`.
+#[inline]
+fn cntfrq() -> u64 {
+    let v: u64;
+    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) v, options(nomem, nostack)); }
+    if v == 0 { 62_500_000 } else { v }
+}
 
 pub fn init(hz: u32) {
-    let period = if hz > 0 { CNTFRQ / hz as u64 } else { CNTFRQ / 100 };
+    let period = if hz > 0 { cntfrq() / hz as u64 } else { cntfrq() / 100 };
     unsafe {
         core::arch::asm!("msr cntp_ctl_el0, {}", in(reg) 1u64, options(nomem, nostack));
         core::arch::asm!("msr cntp_tval_el0, {}", in(reg) period, options(nomem, nostack));
@@ -26,6 +33,9 @@ const GICR: usize = 0x080a_0000;
 const GICR_STRIDE: usize = 0x20000;
 const PPI_CNTP: u32 = 30;
 const PPI_CNTV: u32 = 27;
+/// EL2 physical timer (used when the kernel runs at EL2 with VHE: EL2 accesses
+/// to CNTP_*_EL0 are redirected to CNTHP_*_EL2, which signals PPI 26).
+const PPI_CNTHP: u32 = 26;
 
 /// GIC version probe: GICD_PIDR2[7:4] is the architecture revision (2 = GICv2,
 /// 3 = GICv3). Read at runtime so the same kernel image boots either machine.
@@ -73,8 +83,9 @@ unsafe fn gicv3_init() {
     core::ptr::write_volatile(p.add(crate::arch::aarch64::smp::TLB_SHOOTDOWN_SGI as usize), 0);
     core::ptr::write_volatile(p.add(PPI_CNTP as usize), 0);
     core::ptr::write_volatile(p.add(PPI_CNTV as usize), 0);
+    core::ptr::write_volatile(p.add(PPI_CNTHP as usize), 0);
     core::ptr::write_volatile((sgi + 0x100) as *mut u32,
-        (1 << crate::arch::aarch64::smp::TLB_SHOOTDOWN_SGI) | (1 << PPI_CNTP) | (1 << PPI_CNTV));
+        (1 << crate::arch::aarch64::smp::TLB_SHOOTDOWN_SGI) | (1 << PPI_CNTP) | (1 << PPI_CNTV) | (1 << PPI_CNTHP));
     // CPU interface: enable system-register access, priority mask, group 0.
     core::arch::asm!("msr icc_sre_el1, {}", in(reg) 7u64, options(nomem, nostack));
     core::arch::asm!("isb", options(nomem, nostack));
@@ -98,9 +109,10 @@ pub fn gic_init() {
         w(0x080, 0);
         w8(0x400 + PPI_CNTP as usize, 0); // group0
         w8(0x400 + PPI_CNTV as usize, 0);
+        w8(0x400 + PPI_CNTHP as usize, 0);
         w(0x0C04, 0); // CPU interface: SGI/PPI priority mask region? clear
-        // Enable SGI 1 (TLB shootdown IPI) + the CNTP/CNTV PPIs.
-        w(0x100, (1 << crate::arch::aarch64::smp::TLB_SHOOTDOWN_SGI) | (1 << PPI_CNTP) | (1 << PPI_CNTV));
+        // Enable SGI 1 (TLB shootdown IPI) + the CNTP/CNTV/CNTHP PPIs.
+        w(0x100, (1 << crate::arch::aarch64::smp::TLB_SHOOTDOWN_SGI) | (1 << PPI_CNTP) | (1 << PPI_CNTV) | (1 << PPI_CNTHP));
         w8(0x404 + 1, 0); // SGI 1 priority
         w(0x000, 1); // enable distributor
         core::arch::asm!("dsb sy", "isb");
@@ -172,7 +184,7 @@ pub fn irq_eoi(iar: u32) {
     unsafe { core::ptr::write_volatile((GICC + 0x010) as *mut u32, iar); core::arch::asm!("dsb sy"); }
 }
 pub fn rearm() {
-    let period = CNTFRQ / 100;
+    let period = cntfrq() / 100;
     unsafe {
         core::arch::asm!("msr cntp_tval_el0, {}", in(reg) period, options(nomem, nostack));
     }
