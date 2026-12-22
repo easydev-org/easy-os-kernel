@@ -2,7 +2,13 @@
 
 Formal verification is explicitly out of scope; this tracks functional /
 authority-model alignment with seL4 in the kernel repository, verified by
-`ktest` (837 PASS on x86_64 KVM) and userland E2E in the out-of-tree repos.
+`ktest` on all three targets:
+
+| target | accelerator | ktest |
+|---|---|---|
+| x86_64 | KVM | 854 PASS |
+| aarch64 | TCG (virt, secure=on) | 743 PASS |
+| riscv64 | TCG (virt) | 740 PASS |
 
 ## Done
 
@@ -47,10 +53,17 @@ authority-model alignment with seL4 in the kernel repository, verified by
   EPT violation GPA kept separate from exit qualification (`VCPU_FAULT_GPA`),
   `VCPU_SetTCB`/`GetTCB`, `VCPU_InjectIRQ` (VM-entry int-info 0x4016), guest
   FPU/XSAVE context saved/restored around VM entry.
+- **EPT object model** (seL4 EPT page table): `src/arch/x86_64/ept.rs` builds
+  and owns the 4-level EPT; `ObjType::Ept` / `ObjKind::Ept` (retypable from
+  untyped, RT=10) with `EPT_MAP` / `EPT_UNMAP` / `EPT_TRANSLATE` (4 KiB and
+  2 MiB leaves, R/W/X perms, conflict/alignment checks, WRITE/READ cap
+  checks); `VCPU_SET_EPT`/`VCPU_GET_EPT` program/read EPTP (WB + 4-level);
+  raw VMCS EPTP vmwrite is refused, so ring 3 never touches the EPTP or EPT
+  tables directly.
 
 ## Remaining (not yet done)
-- Real seL4-style **EPT object model** (EPT page-table objects + map/unmap +
-  INVEPT) instead of a VMM-built EPTP; vCPU scheduling driven by TCB state.
+- **INVEPT** on EPT map/unmap for running vCPUs (single-vCPU path works; an
+  active vCPU keeps stale EPT TLB entries until VM-entry/INVEPT).
 - Native **aarch64 EL2 / riscv64 H** virtualization (x86_64 only today);
   aarch64/riscv64 interrupt controllers/ACPI/VMX are still stubs.
 - **IOMMU/VT-d/SMMU DMA objects** for device isolation.
@@ -59,3 +72,5 @@ authority-model alignment with seL4 in the kernel repository, verified by
 - Full PageTable/VSpace object split (PT objects) as in seL4.
 - Architecture full bring-up parity for aarch64/riscv64 (GICv3, PLIC/SBI,
   device-tree ACPI).
+- Update `easy-os-easyrt` / userland to the new bootinfo + Root-cap ABI
+  (kernel no longer honours the `0xffffffff` magic root slot).
