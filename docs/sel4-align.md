@@ -7,7 +7,7 @@ authority-model alignment with seL4 in the kernel repository, verified by
 | target | accelerator | ktest |
 |---|---|---|
 | x86_64 | KVM | 893 PASS |
-| aarch64 | TCG (virt, secure=on) | 768 PASS (EL1) / 784 PASS (EL2, virtualization=on) |
+| aarch64 | TCG (virt, secure=on) | 769 PASS (EL1) / 797 PASS (EL2, virtualization=on) |
 | riscv64 | TCG (virt) | 785 PASS |
 
 ## Done
@@ -77,6 +77,15 @@ authority-model alignment with seL4 in the kernel repository, verified by
   aarch64 timer now reads the real `CNTFRQ_EL0` (QEMU `-cpu max` reports 1 GHz)
   and enables the EL2 physical timer PPI (CNTHP, PPI 26) needed when running at
   EL2 with VHE.
+- **aarch64 stage-2 (VTTBR_EL2) Ept object model**: `src/arch/aarch64/stage2.rs`
+  implements the aarch64 analogue of the x86 EPT — a 4-level 4 KiB-granule
+  stage-2 table (L0..L3, 4 KiB pages and 2 MiB blocks, S2AP read-only/read-write,
+  XN, AF, inner-shareable normal memory) with map/unmap/translate and tree
+  destroy. It reuses the cross-arch `Ept` object + `EPT_MAP`/`EPT_UNMAP`/
+  `EPT_TRANSLATE` capabilities; `VCPU_SET_EPT` stores the validated root and
+  `run()` programs `VTTBR_EL2` + sets `HCR_EL2.VM` when a stage-2 table is
+  attached. ktest `s2_*` covers 4K/2M map/translate, conflict/unmapped/rights
+  refusal and attaching the table to the vCPU.
 - **riscv64 H-extension VCPU objects**: when the CPU implements the H
   extension (`misa.H`, default on QEMU virt), `src/arch/riscv64/vmm.rs`
   provides `Vcpu` objects with the same pseudo-VMCS fields as aarch64
@@ -130,10 +139,9 @@ authority-model alignment with seL4 in the kernel repository, verified by
   SMMU tables) to the kernel Iommu object for real hardware DMA isolation;
   on QEMU microvm there is no emulated IOMMU, so the object model is verified
   by ktest only.
-- Stage-2 translation / IOMMU platform wiring and ACPI for aarch64/riscv64;
-  VCPU objects (aarch64 EL2/VHE and riscv64 H/VS-mode) are done, but aarch64
-  VTTBR_EL2 stage-2 page tables and riscv64 hgatp G-stage tables are still
-  stubs.
+- Stage-2 translation for riscv64 (hgatp G-stage tables; aarch64 VTTBR_EL2
+  stage-2 Ept model is done) and IOMMU platform wiring / ACPI for
+  aarch64/riscv64.
 - **IOMMU/VT-d/SMMU DMA objects** for device isolation.
 - Eliminate the remaining kernel-internal PMM allocations behind `create()`
   (Frame/VSpace/Tcb metadata) in favour of static pools; kstack OOM panics

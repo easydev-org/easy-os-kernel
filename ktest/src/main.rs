@@ -3854,6 +3854,33 @@ unsafe fn main() -> ! {
             check(vc_ro != u64::MAX, "vcpu_ro_derive");
             check(invoke1(inv(vc_ro, VCPU_INJECT_IRQ), 0x20) == u64::MAX, "vcpu_ro_inject_refused");
             check(invoke1(inv(vc, VCPU_INJECT_IRQ), 0) == 0, "vcpu_inject_irq_clear");
+            // Stage-2 object model (aarch64 VTTBR_EL2 analogue of x86 EPT):
+            // an Ept object owns a 4-level stage-2 table; map IPA->HPA, translate,
+            // conflict/rights checks, then attach it to the vCPU via VCPU_SET_EPT.
+            {
+                let ute = alloc_untyped(16);
+                check(ute != u64::MAX, "s2_untyped");
+                let ept = invoke3(inv(ute, UNTYPED_RETYPE), 0, RT_EPT, 0);
+                check(ept != u64::MAX, "s2_create");
+                check(invoke1(inv(ept, CAP_KIND), ept) == 17, "s2_cap_kind");
+                check(invoke4(inv(ept, EPT_MAP), 0x4000_0000, 0x2000_0000, FRAME_SIZE_4K, 7) == 0, "s2_map_4k");
+                let tr = invoke1(inv(ept, EPT_TRANSLATE), 0x4000_0123);
+                check(tr != u64::MAX && (tr & 0x000f_ffff_ffff_f000) == 0x2000_0000 && (tr & 0xfff) == 0x123,
+                      "s2_translate_4k");
+                check(invoke4(inv(ept, EPT_MAP), 0x4000_0000, 0x2000_0000, FRAME_SIZE_4K, 7) == u64::MAX, "s2_map_conflict");
+                check(invoke4(inv(ept, EPT_MAP), 0x6000_0000, 0x4000_0000, FRAME_SIZE_2M, 3) == 0, "s2_map_2m");
+                let tr2 = invoke1(inv(ept, EPT_TRANSLATE), 0x6000_0000 + 0x12345);
+                check(tr2 != u64::MAX && (tr2 & 0x000f_ffff_ffe0_0000) == 0x4000_0000 && (tr2 & 0x1f_ffff) == 0x12345,
+                      "s2_translate_2m");
+                check(invoke1(inv(ept, EPT_UNMAP), 0x4000_0000) == 0, "s2_unmap_4k");
+                check(invoke1(inv(ept, EPT_TRANSLATE), 0x4000_0000) == u64::MAX, "s2_translate_unmapped");
+                let ept_ro = invoke2(inv(ept, CAP_DERIVE), R_READ, 0);
+                check(ept_ro != u64::MAX, "s2_ro_derive");
+                check(invoke4(inv(ept_ro, EPT_MAP), 0x5000_0000, 0x2000_0000, FRAME_SIZE_4K, 7) == u64::MAX, "s2_ro_map_refused");
+                check(invoke1(inv(vc, VCPU_SET_EPT), ept) == 0, "s2_set_vttbr");
+                check(invoke0(inv(vc, VCPU_GET_EPT)) != u64::MAX, "s2_get_vttbr");
+                let _ = invoke0(inv(ept, CAP_DELETE));
+            }
             let _ = invoke0(inv(vc, CAP_DELETE));
             let _ = invoke0(inv(spg, CAP_DELETE));
         }

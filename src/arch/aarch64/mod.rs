@@ -16,6 +16,7 @@ pub(crate) mod user;
 pub(crate) mod percpu;
 pub(crate) mod stubs;
 pub mod vmm;
+pub mod stage2;
 
 pub use stubs::{gdt, idt, ioapic, acpi, vmx, arch_asm};
 pub(crate) mod impl_arch;

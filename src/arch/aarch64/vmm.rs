@@ -40,11 +40,12 @@ pub struct Vcpu {
     pub hcr: u64,              // 328
     pub marker: u64,           // 336
     pub saved_hcr: u64,        // 344
+    pub vttbr: u64,            // 352 (stage-2 root PA, 0 = none)
 }
 
 const ZERO_VCPU: Vcpu = Vcpu {
     x: [0; 31], sp_el0: 0, sp_el1: 0, pc: 0, spsr: 0, esr: 0, exit_pc: 0, live: 0,
-    last_exit_reason: 0, last_exit_qual: 0, bound_tcb: 0, hcr: 0, marker: 0, saved_hcr: 0,
+    last_exit_reason: 0, last_exit_qual: 0, bound_tcb: 0, hcr: 0, marker: 0, saved_hcr: 0, vttbr: 0,
 };
 
 static mut VCPUS: [Vcpu; MAX_VCPU] = [ZERO_VCPU; MAX_VCPU];
@@ -195,29 +196,47 @@ pub fn inject_irq(id: u64, vector: u8) -> bool {
     }
 }
 
-// ---- stage-2 (VTTBR) / EPT / IOMMU: not yet implemented on aarch64 ----
-pub fn ept_create() -> Option<u64> { None }
-pub fn ept_destroy(_root: u64) {}
-pub fn ept_map(_root: u64, _gpa: u64, _hpa: u64, _size: u64, _perms: u64) -> bool { false }
-pub fn ept_unmap(_root: u64, _gpa: u64) -> bool { false }
-pub fn ept_translate(_root: u64, _gpa: u64) -> Option<(u64, u64)> { None }
-pub fn set_eptp(_id: u64, _root: u64) -> bool { false }
-pub fn get_eptp(_id: u64) -> Option<u64> { None }
+// ---- stage-2 (VTTBR_EL2) object model: the aarch64 analogue of x86 EPT ----
+pub fn ept_create() -> Option<u64> { crate::arch::aarch64::stage2::create_root() }
+pub fn ept_destroy(root: u64) { crate::arch::aarch64::stage2::destroy_root(root) }
+pub fn ept_map(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
+    crate::arch::aarch64::stage2::map(root, gpa, hpa, size, perms)
+}
+pub fn ept_unmap(root: u64, gpa: u64) -> bool { crate::arch::aarch64::stage2::unmap(root, gpa) }
+pub fn ept_translate(root: u64, gpa: u64) -> Option<(u64, u64)> { crate::arch::aarch64::stage2::translate(root, gpa) }
+
+/// Program the vCPU's VTTBR_EL2 to the stage-2 root (seL4 VCPU_SetEPTP):
+/// the kernel validates the Ept object's root and writes the register.
+pub fn set_eptp(id: u64, root: u64) -> bool {
+    if root == 0 { return false; }
+    match vcpu(id) {
+        Some(v) => { v.vttbr = crate::arch::aarch64::stage2::vttbr(root); true }
+        None => false,
+    }
+}
+pub fn get_eptp(id: u64) -> Option<u64> { vcpu(id).map(|v| v.vttbr) }
 pub fn iommu_create() -> Option<u64> { None }
 pub fn iommu_destroy(_root: u64) {}
 pub fn iommu_map(_root: u64, _iova: u64, _hpa: u64, _size: u64, _perms: u64) -> bool { false }
 pub fn iommu_unmap(_root: u64, _iova: u64) -> bool { false }
 pub fn iommu_translate(_root: u64, _iova: u64) -> Option<(u64, u64)> { None }
 
-extern "C" { fn vcpu_run_asm(v: *mut Vcpu) -> u64; }
+extern "C" { fn vcpu_run_asm(v: *mut Vcpu, guest_hcr: u64) -> u64; }
 
 /// Enter the guest at EL1 and return the exit reason (ESR_EL2.EC).
 pub fn run(id: u64) -> Option<u64> {
     let v = vcpu(id)?;
     // Per-entry HCR is stored in v.hcr (E2H|RW|TWI|TWE|TID3, TGE=0).
-    let _ = &v.hcr;
+    // Program VTTBR_EL2 when a stage-2 table was attached (0 = stage-2 off,
+    // guest physical addresses are used directly as HPAs) and set HCR_EL2.VM
+    // so the guest's EL1&0 accesses are translated through the stage-2 table.
+    let guest_hcr = if v.vttbr != 0 { v.hcr | 1 } else { v.hcr & !1 };
     unsafe {
-        let r = vcpu_run_asm(v as *mut Vcpu);
+        if v.vttbr != 0 {
+            core::arch::asm!("msr vttbr_el2, {}", in(reg) v.vttbr, options(nomem, nostack));
+            core::arch::asm!("isb", options(nomem, nostack));
+        }
+        let r = vcpu_run_asm(v as *mut Vcpu, guest_hcr);
         // A trapped WFI/WFE (EC=1) leaves ELR_EL2 pointing AT the instruction
         // (unlike HVC/aborts which point after it): advance the guest PC by 4
         // so the next entry resumes after the wait. The VMM sees the exit
@@ -238,6 +257,7 @@ vcpu_run_asm:
     stp x25, x26, [sp, #-16]!
     stp x27, x28, [sp, #-16]!
     mov x19, x0
+    mov x20, x1                    // guest HCR_EL2 for this entry
     // VCPU_CUR[core] = vcpu
     mrs x1, mpidr_el1
     and x1, x1, #0xff
@@ -254,8 +274,7 @@ vcpu_run_asm:
     // tables): EL1 then executes as a guest with its own EL1 register file.
     mrs x2, hcr_el2
     str x2, [x19, #344]
-    ldr x2, [x19, #328]
-    msr hcr_el2, x2
+    msr hcr_el2, x20
     isb
     // guest PC / PSTATE / SPs
     ldr x2, [x19, #264]
