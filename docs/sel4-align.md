@@ -1,0 +1,61 @@
+# seL4 alignment status (branch `sel4-align`)
+
+Formal verification is explicitly out of scope; this tracks functional /
+authority-model alignment with seL4 in the kernel repository, verified by
+`ktest` (837 PASS on x86_64 KVM) and userland E2E in the out-of-tree repos.
+
+## Done
+
+### Authority & boot model
+- **Root capability** (`ObjKind::Root`, boot slot 1) replaces the legacy magic
+  root slot `0xffffffff` (now rejected). Kernel-root methods are invoked on the
+  Root cap; child tasks inherit it only explicitly (`inherit_root_cap`, slot 1
+  in every child CSpace). Revocable like any capability.
+- **Boot untyped**: after PMM init the kernel hands the root task ONE
+  2 MiB-aligned Untyped cap (slot 2) covering the remaining RAM (kernel keeps a
+  32 MiB PMM reserve as its static-pool analogue). `UNTYPED_CREATE` root method
+  removed: user memory exists only via `Untyped_Split` / `Untyped_Retype`.
+  `untyped_split` accepts up to 4096 pages.
+- **Bootinfo page**: read-only page mapped at `user::STARTUP_VA` (magic
+  `BOOTINFO`, version, untyped phys/bytes/slot, Root slot, archive info, CPU
+  count, PMM stats).
+
+### Objects / CSpace
+- All capability operations (Copy/Mint/Delete/Move/Rotate/Mutate/Revoke/
+  Derive) are cap-invoked; CNode objects with Mint/Copy/Get/Delete/Revoke/
+  Move/Rotate/Mutate; derivation-tree revoke spans tasks and CNode tables.
+- VSpace/Frame/Untyped/Endpoint/Notification/Reply/CNode/IrqHandler/TCB/
+  SchedContext/Vcpu retypable from Untyped; sized Frames (4K/2M/1G), huge-page
+  split, map-range batches, frame refcounts and deferred free.
+- Fault-endpoint / syscall-delegation (seL4 fault endpoint + TCB register
+  context, 22/36/35-word trap frames).
+- MCS SchedContext (Configure/Bind/Unbind, multi-entry refill list, SC
+  donation), reply objects (SaveCaller/Reply cap), IRQHandler
+  (Get/BindNotification/Unbind), Notification/Tcb bind, Endpoint
+  NBSend/CancelBadgedSends/YieldTo.
+
+### Scheduling
+- seL4 **domain scheduler**: `Task.domain` (default 0xFF unrestricted);
+  `SCHED_DOMAIN_SCHEDULE` (root method 78), `TCB_SetDomain` (76),
+  `TCB_GetDomain` (77); domain gating enforced in runqueue pick and pick_next.
+- Priorities + MCP (SetMCPriority/GetMCPriority), affinity, MCS budgets.
+
+### Kernel hardening (x86_64)
+- SMEP/SMAP/UMIP + CR0.WP enabled at CPU init (user memory only reached via
+  supervisor identity-mapped physical aliases).
+- VT-x: host-state VMCS fields are kernel-owned (`vmwrite_field` allowlist),
+  EPT violation GPA kept separate from exit qualification (`VCPU_FAULT_GPA`),
+  `VCPU_SetTCB`/`GetTCB`, `VCPU_InjectIRQ` (VM-entry int-info 0x4016), guest
+  FPU/XSAVE context saved/restored around VM entry.
+
+## Remaining (not yet done)
+- Real seL4-style **EPT object model** (EPT page-table objects + map/unmap +
+  INVEPT) instead of a VMM-built EPTP; vCPU scheduling driven by TCB state.
+- Native **aarch64 EL2 / riscv64 H** virtualization (x86_64 only today);
+  aarch64/riscv64 interrupt controllers/ACPI/VMX are still stubs.
+- **IOMMU/VT-d/SMMU DMA objects** for device isolation.
+- Eliminate the remaining kernel-internal PMM allocations behind `create()`
+  (Frame/VSpace/Tcb metadata and kstacks) in favour of static pools.
+- Full PageTable/VSpace object split (PT objects) as in seL4.
+- Architecture full bring-up parity for aarch64/riscv64 (GICv3, PLIC/SBI,
+  device-tree ACPI).
