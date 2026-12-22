@@ -9,6 +9,7 @@ extern crate alloc;
 
 use core::panic::PanicInfo;
 
+mod abi;
 mod arch;
 
 // Arch modules re-exported at the crate root so crate::<name> still resolves
