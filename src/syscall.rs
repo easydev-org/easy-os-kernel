@@ -308,6 +308,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u
         (crate::cap::ObjKind::Tcb(_), TCB_M_CREATE_THREAD) => op(tid, OP_TCB_CREATE_THREAD, slot as u64, a1, a2, 0, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_TID) => op(tid, OP_TCB_CAP_TID, slot as u64, 0, 0, 0, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_GET_SPACE) => op(tid, OP_TCB_CAP_GET_SPACE, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_IPC_BUF) => op(tid, OP_TCB_CAP_IPC_BUF, slot as u64, 0, 0, 0, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_TLS) => op(tid, OP_TCB_CAP_SET_TLS, slot as u64, a1, 0, 0, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_PRIORITY) => op(tid, OP_TCB_CAP_SET_PRIORITY, slot as u64, a1, 0, 0, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_KILL) => op(tid, OP_TCB_CAP_KILL, slot as u64, 0, 0, 0, 0, 0),

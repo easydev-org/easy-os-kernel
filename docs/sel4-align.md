@@ -31,6 +31,15 @@ authority-model alignment with seL4 in the kernel repository, verified by
   node_index|node_depth<<32, node_offset, num_objects|untyped_offset<<32)`
   (easyos keeps the explicit untyped offset in the upper 32 bits of a5 and
   returns the first destination slot).
+- **CPtr + MessageInfo/MR/IPC buffer**: every task has a per-thread IPC buffer
+  page mapped at `IPC_BUF_VA` (`0x23_1000_0000` on riscv64; shared-VSpace
+  threads at `IPC_BUF_VA + tid*0x1000`). Layout: word 0 `msgInfo`
+  (`length[6:0], extraCaps[11:7], capsUnwrapped[15:12], label[51:16]`),
+  words 2..9 MR0..MR7, words 14..21 extraCaps CPtrs, word 22 receive badge.
+  `SYS_SEND/SENDV/SEND_CAPS`, `SYS_RECVV/RECVV_NB`, `SYS_CALL/CALLV/
+  CALL_TIMEOUT`, `SYS_REPLY/REPLY_RECV/REPLY_RECV_REGS` all take the endpoint
+  **CPtr** (`a0`) and carry the message through the IPC buffer; `SYS_WAIT`
+  takes the target's Tcb cap slot. `TCB_CAP_IPC_BUF` (36) reports the VA.
 - **Bootinfo page**: read-only page mapped at `user::STARTUP_VA` (magic
   `BOOTINFO`, version, untyped phys/bytes/slot, IRQControl slot, archive info,
   CPU count, PMM stats, `[13] Tcb slot [14] VSpace slot [15] CNode-root slot`).

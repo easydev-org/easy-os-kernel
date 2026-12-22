@@ -139,6 +139,7 @@ pub(crate) fn install_xfer(tid: usize, xfer: &CapXfer, from: usize) {
     // clients) a stale slot made the server read the wrong shared buffer -> fault.
     rt.last_recv_slot = -1;
     rt.has_cap = false;
+    rt.recv_cap_n = 0;
     let mut first = -1i16;
     let root = task_caps_mut(tid);
     for i in 0..xfer.n {
@@ -153,6 +154,11 @@ pub(crate) fn install_xfer(tid: usize, xfer: &CapXfer, from: usize) {
             if first < 0 {
                 first = slot as i16;
             }
+            let n = rt.recv_cap_n as usize;
+            if n < MAX_XFER_CAPS {
+                rt.recv_cap_slots[n] = slot as u16;
+                rt.recv_cap_n = (n + 1) as u8;
+            }
         }
     }
     if first >= 0 {
@@ -162,20 +168,22 @@ pub(crate) fn install_xfer(tid: usize, xfer: &CapXfer, from: usize) {
 }
 
 /// send(ep, word, optional single cap). Blocks until a receiver arrives.
+#[allow(dead_code)]
 pub fn send(tid: usize, idx: u64, word: u64, cap: Option<Cap>) {
     let mut m = Msg::one(word);
     if let Some(c) = cap {
         m.xfer.caps[0] = c;
         m.xfer.n = 1;
     }
-    send_words(tid, idx, m);
+    send_words_badged(tid, idx, ep_cap_badge(tid, idx), m);
 }
 
 /// send with up to MAX_XFER_CAPS capabilities attached. Blocks until a receiver.
+#[allow(dead_code)]
 pub fn send_multi(tid: usize, idx: u64, word: u64, xfer: CapXfer) {
     let mut m = Msg::one(word);
     m.xfer = xfer;
-    send_words(tid, idx, m);
+    send_words_badged(tid, idx, ep_cap_badge(tid, idx), m);
 }
 
 /// seL4 MCS SC donation: when `caller` issues a Call to a passive server `rid`
@@ -258,6 +266,7 @@ pub(crate) fn deliver(from: usize, rid: usize, msg: &Msg) {
         rt.msg.words[i] = msg.words[i];
     }
     rt.msg.len = take;
+    rt.msg.label = msg.label;
     rt.result = if take > 0 { rt.msg.words[0] } else { 0 };
     rt.last_badge = msg.badge;
     // Install the one-shot reply binding ONLY for an incoming Call (reply_to >= 0).
@@ -290,18 +299,22 @@ pub(crate) fn deliver(from: usize, rid: usize, msg: &Msg) {
 /// Send a multi-word message: direct-handoff to the oldest waiting receiver, or
 /// queue this sender (payload stays in its own TCB — concurrent senders don't
 /// overwrite each other). Blocks until a receiver rendezvouses.
+#[allow(dead_code)]
 pub fn send_words(tid: usize, idx: u64, msg: Msg) {
+    send_words_badged(tid, idx, ep_cap_badge(tid, idx), msg);
+}
+
+/// seL4 Send: the badge comes from the exact endpoint capability (slot) the
+/// sender used, so a client holding a distinctly-badged cap is demultiplexed.
+pub fn send_words_badged(tid: usize, idx: u64, badge: u64, msg: Msg) {
     if !check_ep_cap(tid, idx, Rights::WRITE) {
         serial::write_str("[mk]   IPC denied: no SEND cap for ep ");
         serial::write_u64(idx);
         serial::write_str("\n");
         kill_current();
     }
-    // Capture the badge of the endpoint capability this sender used. The badge
-    // was attached when the server (or init) granted the client its cap, so the
-    // receiver can demultiplex many clients sharing one endpoint.
     let mut msg = msg;
-    msg.badge = ep_cap_badge(tid, idx);
+    msg.badge = badge;
     let mut switch = None;
     {
         let _l = crate::sync::sched_lock();
@@ -337,6 +350,7 @@ pub fn send_words(tid: usize, idx: u64, msg: Msg) {
 /// Non-blocking send (seL4 NBSend): if a receiver is already waiting on the
 /// endpoint, deliver the message directly (and wake it) without blocking;
 /// otherwise return false and do NOT queue the message.
+#[allow(dead_code)]
 pub fn nb_send(tid: usize, idx: u64, msg: Msg) -> bool {
     if !check_ep_cap(tid, idx, Rights::WRITE) { return false; }
     let mut msg = msg;
@@ -492,6 +506,7 @@ pub fn try_recv_words(tid: usize, idx: u64, out: &mut Msg, nwords: usize) -> usi
 /// directly. This collapses a request+reply (2 syscalls + 2 send/recv + 2
 /// scheduler round-trips) into one call and one direct hand-off.
 /// Returns the first reply word.
+#[allow(dead_code)]
 pub fn call(tid: usize, send_ep: u64, reply_ep: u64, msg: Msg) -> u64 {
     call_expect(tid, send_ep, reply_ep, msg, 1)
 }
@@ -501,8 +516,15 @@ pub fn call(tid: usize, send_ep: u64, reply_ep: u64, msg: Msg) -> u64 {
 /// arbitrary destination (seL4 reply-capability guarantee — no confused deputy).
 /// Consumes the binding (single use). Returns true if a reply binding was present
 /// and delivered; false if there was no pending call to reply to.
+#[allow(dead_code)]
 pub fn reply(tid: usize, word: u64) -> bool {
-    let mut msg = Msg::one(word);
+    reply_msg(tid, Msg::one(word))
+}
+
+/// seL4 Reply: reply with a full message (MessageInfo + MRs) to the caller of
+/// the last received Call, via the one-shot reply binding. Consumes it.
+pub fn reply_msg(tid: usize, msg: Msg) -> bool {
+    let mut msg = msg;
     let target: i16;
     {
         let _l = crate::sync::sched_lock();
@@ -546,7 +568,13 @@ pub fn reply(tid: usize, word: u64) -> bool {
 /// in BLK_REPLY for the same Call sequence. On success the caller is woken with
 /// the reply and the Reply object is consumed (destroyed, revoking its caps).
 /// Returns true if the reply was delivered.
+#[allow(dead_code)]
 pub fn reply_via_obj(tid: usize, reply_obj: u64, word: u64) -> bool {
+    reply_via_obj_msg(tid, reply_obj, Msg::one(word))
+}
+
+/// seL4 reply via a saved Reply capability with a full message (MessageInfo+MRs).
+pub fn reply_via_obj_msg(tid: usize, reply_obj: u64, msg: Msg) -> bool {
     let (caller_i, seq) = match crate::object::reply_obj_info(reply_obj) {
         Some(v) => v,
         None => return false,
@@ -554,7 +582,7 @@ pub fn reply_via_obj(tid: usize, reply_obj: u64, word: u64) -> bool {
     if caller_i < 0 { return false; }
     let caller = caller_i as usize;
     if caller == 0 || caller >= MAX_TASKS { return false; }
-    let mut msg = Msg::one(word);
+    let mut msg = msg;
     {
         let _l = crate::sync::sched_lock();
         let ct = task(caller);
@@ -588,14 +616,20 @@ pub fn reply_via_obj(tid: usize, reply_obj: u64, word: u64) -> bool {
 /// (no extra scheduling round); if a new sender is already queued on `recv_ep` we
 /// take it inline and continue without blocking. Returns the first word of the
 /// next message (or the reply word only if there is no pending call).
+#[allow(dead_code)]
 pub fn reply_recv(tid: usize, recv_ep: u64, word: u64, nwords: usize) -> u64 {
+    reply_recv_msg(tid, recv_ep, Msg::one(word), nwords)
+}
+
+/// seL4 ReplyRecv with a full reply message (MessageInfo + MRs).
+pub fn reply_recv_msg(tid: usize, recv_ep: u64, m: Msg, nwords: usize) -> u64 {
     if !check_ep_cap(tid, recv_ep, Rights::READ) {
         serial::write_str("[mk]   ReplyRecv denied: no RECV cap for ep ");
         serial::write_u64(recv_ep);
         serial::write_str("\n");
         kill_current();
     }
-    let mut m = Msg::one(word);
+    let mut m = m;
     let mut switch = None;
     {
         let _l = crate::sync::sched_lock();
@@ -686,6 +720,7 @@ pub fn reply_recv(tid: usize, recv_ep: u64, word: u64, nwords: usize) -> u64 {
 
 /// Like `call`, but declares how many reply words the caller wants (the reply is
 /// truncated to this; use MSG_WORDS for the full multi-word reply).
+#[allow(dead_code)]
 pub fn call_expect(tid: usize, send_ep: u64, reply_ep: u64, msg: Msg, reply_words: usize) -> u64 {
     call_expect_timeout(tid, send_ep, reply_ep, msg, reply_words, 0)
 }
@@ -693,6 +728,7 @@ pub fn call_expect(tid: usize, send_ep: u64, reply_ep: u64, msg: Msg, reply_word
 /// Like `call_expect`, but with a timeout in timer ticks (0 = block until the peer
 /// replies or dies). On expiry or peer death the Call returns ERR_TIMEOUT /
 /// ERR_PEER_DIED.
+#[allow(dead_code)]
 pub fn call_expect_timeout(
     tid: usize,
     send_ep: u64,
@@ -701,15 +737,28 @@ pub fn call_expect_timeout(
     reply_words: usize,
     timeout_ticks: u64,
 ) -> u64 {
-    if !check_ep_cap(tid, send_ep, Rights::WRITE) || !check_ep_cap(tid, reply_ep, Rights::READ) {
+    call_expect_timeout_badged(tid, send_ep, ep_cap_badge(tid, send_ep), reply_ep, msg, reply_words, timeout_ticks)
+}
+
+/// seL4 Call with an explicit capability badge (from the endpoint cap slot).
+pub fn call_expect_timeout_badged(
+    tid: usize,
+    send_ep: u64,
+    send_badge: u64,
+    reply_ep: u64,
+    mut msg: Msg,
+    reply_words: usize,
+    timeout_ticks: u64,
+) -> u64 {
+    if !check_ep_cap(tid, send_ep, Rights::WRITE) {
         serial::write_str("[mk]   Call denied: missing cap\n");
         kill_current();
     }
+    msg.badge = send_badge;
     // Stamp the message with a one-shot REPLY CAPABILITY: the server receiving
     // this message acquires the right to reply to *this* caller for this Call only
     // (seL4 tcbReply model). The caller is NOT queued on the reply endpoint; the
     // reply endpoint serves only as the authorization object for the reply cap.
-    let mut msg = msg;
     msg.reply_to = tid as i16;
     msg.reply_ep = reply_ep;
     let prev_seq = task(tid).call_seq;
@@ -755,6 +804,23 @@ pub fn call_expect_timeout(
         schedule();
     }
     task(tid).result
+}
+
+/// seL4 NBSend with an explicit capability badge.
+pub fn nb_send_badged(tid: usize, idx: u64, badge: u64, msg: Msg) -> bool {
+    if !check_ep_cap(tid, idx, Rights::WRITE) { return false; }
+    let mut msg = msg;
+    msg.badge = badge;
+    let _l = crate::sync::sched_lock();
+    let e = ep(idx);
+    if let Some(rid) = e.receivers.pop() {
+        clear_queue_slot(rid, false);
+        deliver(tid, rid, &msg);
+        task_mut(rid).state = ST_RUNNABLE;
+        rq_enqueue_locked(rid);
+        return true;
+    }
+    false
 }
 
 /// Signal notification `id`: wake the waiter if any. Returns true if consumed a

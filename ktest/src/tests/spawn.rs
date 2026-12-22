@@ -227,7 +227,8 @@ pub(crate) unsafe fn run() {
         // Event 1: syscall 0xE0 with arg 0x1111 (child wrote+read the huge page).
         let mut hw = [0u64; 8];
         let mut hb = 0u64;
-        let hn1 = sys4(SYS_RECVV, ep_h_id, (&raw mut hw) as u64, 8, (&raw mut hb) as u64) as usize;
+        let _ = ep_h_id;
+        let hn1 = recv_into(ep_h, &mut hw, Some(&mut hb));
         check(hn1 == 4 && hw[0] == TF_EVENT_SYSCALL && hb == t_h, "huge_dp_event1");
         for i in 0..64 { REG_BUF[i] = 0; }
         let _ = invoke2(inv(tcb_slot(t_h), TCB_READ_REGS), (&raw mut REG_BUF) as u64, twh);
@@ -235,19 +236,19 @@ pub(crate) unsafe fn run() {
         check(hw[0] == TF_EVENT_SYSCALL && a1 == 0x1111, "huge_dp_write_read");
         // Protect the huge leaf RO in one call; child's next store #PFs.
         check(invoke2(inv(vs_h, VSPACE_PROTECT), arch::TEST_VA, R_READ) == 1, "huge_dp_protect_ro");
-        check(sys1(SYS_REPLY, 0) == 0, "huge_dp_resume1");
-        let hn2 = sys4(SYS_RECVV, ep_h_id, (&raw mut hw) as u64, 8, (&raw mut hb) as u64) as usize;
+        check(reply1(0) == 0, "huge_dp_resume1");
+        let hn2 = recv_into(ep_h, &mut hw, Some(&mut hb));
         check(hn2 == 4 && hw[0] == TF_EVENT_FAULT && hw[1] == arch::TEST_VA, "huge_dp_cow_fault");
         // Restore RW on the huge leaf; the child's store retries and succeeds.
         check(invoke2(inv(vs_h, VSPACE_PROTECT), arch::TEST_VA, R_READ | R_WRITE) == 1, "huge_dp_protect_rw");
-        check(sys1(SYS_REPLY, 0) == 0, "huge_dp_resume2");
-        let hn3 = sys4(SYS_RECVV, ep_h_id, (&raw mut hw) as u64, 8, (&raw mut hb) as u64) as usize;
+        check(reply1(0) == 0, "huge_dp_resume2");
+        let hn3 = recv_into(ep_h, &mut hw, Some(&mut hb));
         check(hn3 == 4 && hw[0] == TF_EVENT_SYSCALL, "huge_dp_event3");
         for i in 0..64 { REG_BUF[i] = 0; }
         let _ = invoke2(inv(tcb_slot(t_h), TCB_READ_REGS), (&raw mut REG_BUF) as u64, twh);
         let a3 = REG_BUF[arch::TF_ARG0];
         check(hw[0] == TF_EVENT_SYSCALL && a3 == 0x2222, "huge_dp_retry_after_pf");
-        check(sys1(SYS_REPLY, 0) == 0, "huge_dp_final_reply");
+        check(reply1(0) == 0, "huge_dp_final_reply");
         check(invoke0(inv(tcb_slot(t_h), TCB_TASK_KILL)) == 0, "huge_dp_kill");
         let _ = invoke0(inv(ep_h, CAP_DELETE));
 
@@ -283,7 +284,8 @@ pub(crate) unsafe fn run() {
             check(invoke1(inv(tcb_slot(t_fe), TCB_SET_FAULT_ENDPOINT), ep_f) == 0, "faultep_set");
             check(invoke0(inv(tcb_slot(t_fe), TCB_TASK_START)) == 1, "faultep_task_start");
             let mut out = [0u64; 8];
-            let n = sys3(SYS_RECVV, ep_fid, (&raw mut out) as u64, 8) as usize;
+            let _ = ep_fid;
+            let n = recv_into(ep_f, &mut out, None);
             check(n == 4, "faultep_msg_len");
             check(out[0] == 1 || out[0] == 2, "faultep_msg_type");
             check(out[1] == arch::UNMAPPED_VA, "faultep_msg_addr");
@@ -292,8 +294,8 @@ pub(crate) unsafe fn run() {
             check(out[2] >= arch::CODE_VA && out[2] < arch::CODE_VA + 32, "faultep_msg_rip");
             check(out[3] != 0, "faultep_msg_err");
             // Reply to the faulting task: it resumes and re-executes the fault.
-            check(sys1(SYS_REPLY, 0) == 0, "faultep_reply_ok");
-            let n2 = sys3(SYS_RECVV, ep_fid, (&raw mut out) as u64, 8) as usize;
+            check(reply1(0) == 0, "faultep_reply_ok");
+            let n2 = recv_into(ep_f, &mut out, None);
             check(n2 == 4 && out[1] == arch::UNMAPPED_VA, "faultep_refault_delivered");
             check(invoke0(inv(tcb_slot(t_fe), TCB_TASK_KILL)) == 0, "faultep_task_kill");
         }
@@ -313,28 +315,29 @@ pub(crate) unsafe fn run() {
         let twc = if cfg!(target_arch = "x86_64") { 22 } else if cfg!(target_arch = "riscv64") { 35 } else { 36 };
         let mut cw = [0u64; 8];
         let mut cb = 0u64;
-        let cn1 = sys4(SYS_RECVV, ep_c_id, (&raw mut cw) as u64, 8, (&raw mut cb) as u64) as usize;
+        let _ = ep_c_id;
+        let cn1 = recv_into(ep_c, &mut cw, Some(&mut cb));
         check(cn1 == 4 && cw[0] == TF_EVENT_SYSCALL && cb == t_c, "cow_dp_event1");
         for i in 0..64 { REG_BUF[i] = 0; }
         let _ = invoke2(inv(tcb_slot(t_c), TCB_READ_REGS), (&raw mut REG_BUF) as u64, twc);
         let v1 = REG_BUF[arch::TF_ARG0];
         check(cw[0] == TF_EVENT_SYSCALL && v1 == 0x1111, "cow_dp_first_write");
         check(invoke2(inv(vs_c, VSPACE_PROTECT), arch::DATA_VA, R_READ) == 1, "cow_dp_protect_ro");
-        check(sys1(SYS_REPLY, 0) == 0, "cow_dp_resume1");
-        let cn2 = sys4(SYS_RECVV, ep_c_id, (&raw mut cw) as u64, 8, (&raw mut cb) as u64) as usize;
+        check(reply1(0) == 0, "cow_dp_resume1");
+        let cn2 = recv_into(ep_c, &mut cw, Some(&mut cb));
         check(cn2 == 4 && cw[0] == TF_EVENT_FAULT && cw[1] == arch::DATA_VA, "cow_dp_write_fault");
         // COW break: fresh frame mapped RW over the same VA (same size).
         let nf = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
         check(invoke3(inv(vs_c, VSPACE_MAP), nf, arch::DATA_VA, R_READ | R_WRITE) == 0, "cow_dp_remap_rw");
         // Old frame still holds 0x1111 (mapping changed, contents preserved).
-        check(sys1(SYS_REPLY, 0) == 0, "cow_dp_resume2");
-        let cn3 = sys4(SYS_RECVV, ep_c_id, (&raw mut cw) as u64, 8, (&raw mut cb) as u64) as usize;
+        check(reply1(0) == 0, "cow_dp_resume2");
+        let cn3 = recv_into(ep_c, &mut cw, Some(&mut cb));
         check(cn3 == 4 && cw[0] == TF_EVENT_SYSCALL, "cow_dp_event3");
         for i in 0..64 { REG_BUF[i] = 0; }
         let _ = invoke2(inv(tcb_slot(t_c), TCB_READ_REGS), (&raw mut REG_BUF) as u64, twc);
         let v3 = REG_BUF[arch::TF_ARG0];
         check(cw[0] == TF_EVENT_SYSCALL && v3 == 0x2222, "cow_dp_retry_after_pf");
-        check(sys1(SYS_REPLY, 0) == 0, "cow_dp_final_reply");
+        check(reply1(0) == 0, "cow_dp_final_reply");
         check(invoke0(inv(tcb_slot(t_c), TCB_TASK_KILL)) == 0, "cow_dp_kill");
         let _ = invoke0(inv(ep_c, CAP_DELETE));
 
@@ -352,14 +355,15 @@ pub(crate) unsafe fn run() {
         check(invoke0(inv(tcb_slot(t_sup), TCB_TASK_START)) == 1, "supervisor_task_start");
         let mut sfw = [0u64; 8];
         let mut sbadge = 0u64;
-        let sfn = sys4(SYS_RECVV, ep_sup_id, (&raw mut sfw) as u64, 8, (&raw mut sbadge) as u64) as usize;
+        let _ = ep_sup_id;
+        let sfn = recv_into(ep_sup, &mut sfw, Some(&mut sbadge));
         check(sfn == 4 && (sfw[0] == 1 || sfw[0] == 2), "supervisor_fault_msg");
         check(sfw[1] == arch::UNMAPPED_VA, "supervisor_fault_addr");
         check(sbadge == t_sup, "supervisor_fault_badge_tid");
-        check(sys1(SYS_REPLY, 0) == 0, "supervisor_fault_reply_ok");
+        check(reply1(0) == 0, "supervisor_fault_reply_ok");
         // Re-fault after the reply: delivered again (same task, badge again).
         let mut sbadge2 = 0u64;
-        let sfn2 = sys4(SYS_RECVV, ep_sup_id, (&raw mut sfw) as u64, 8, (&raw mut sbadge2) as u64) as usize;
+        let sfn2 = recv_into(ep_sup, &mut sfw, Some(&mut sbadge2));
         check(sfn2 == 4 && sfw[1] == arch::UNMAPPED_VA, "supervisor_refault_delivered");
         check(sbadge2 == t_sup, "supervisor_refault_badge_tid");
         check(invoke0(inv(tcb_slot(t_sup), TCB_TASK_KILL)) == 0, "supervisor_task_kill");

@@ -198,6 +198,7 @@ pub(crate) const TCB_CAP_SAVE_CALLER: u32 = 30;
 pub(crate) const TCB_CAP_RESUME: u32 = 31;
 pub(crate) const TCB_CAP_TID: u32 = 32;
 pub(crate) const TCB_CAP_GET_SPACE: u32 = 33;
+pub(crate) const TCB_CAP_IPC_BUF: u32 = 36;
 pub(crate) const IRQCONTROL_M_GET: u32 = 10;
 pub(crate) const CNODE_SET_SIZE: u32 = 19;
 pub(crate) const SC_CONFIGURE: u32 = 10;
@@ -489,23 +490,202 @@ pub(crate) unsafe fn cap_release(slot: u64) {
     let _ = invoke1(inv(SELF_CNODE, CNODE_DELETE), slot);
 }
 
-/// Blocking single-word receive on endpoint `ep` (via SYS_RECVV, the only
-/// receive-based syscall; the former single-word receive syscall is gone).
+/// Per-thread IPC buffer (seL4): mapped by the kernel at IPC_BUF_VA (own
+/// VSpace) or IPC_BUF_VA + tid*0x1000 (shared-VSpace threads). Word layout:
+/// [0] msgInfo, [2..10] MR0..MR7, [14..22] extraCaps CPtrs, [22] recv badge.
+pub(crate) const IPC_BUF_VA: u64 = 0x80_3000_0000;
+pub(crate) const IPC_W_MSGINFO: usize = 0;
+pub(crate) const IPC_W_MR0: usize = 2;
+pub(crate) const IPC_W_CAPS: usize = 14;
+pub(crate) const IPC_W_BADGE: usize = 22;
+pub(crate) const MSG_WORDS: usize = 8;
+
+/// The calling thread's IPC buffer base address.
 #[inline]
-pub(crate) unsafe fn recv1(ep: u64) -> u64 {
-    let mut out = [0u64; 1];
-    let n = sys3(SYS_RECVV, ep, out.as_mut_ptr() as u64, 1);
-    if is_err(n) { ERR_FAILED_LOOKUP } else if n == 0 { 0 } else { out[0] }
+pub(crate) unsafe fn ipc_buf() -> u64 {
+    // Own Tcb cap -> bound task's IPC buffer VA (own VSpace or shared).
+    invoke0(inv(SELF_TCB, TCB_CAP_IPC_BUF))
+}
+#[inline]
+pub(crate) unsafe fn ipc_msg_info_write(label: u64, length: u64, extra_caps: u64) {
+    let p = ipc_buf() as *mut u64;
+    *p.add(IPC_W_MSGINFO) = ((label & 0xffff_ffff_ffff) << 16) | ((extra_caps & 0x1f) << 7) | (length & 0x7f);
+}
+#[inline]
+pub(crate) unsafe fn ipc_mr_write(idx: usize, v: u64) {
+    let p = ipc_buf() as *mut u64;
+    *p.add(IPC_W_MR0 + idx) = v;
+}
+#[inline]
+pub(crate) unsafe fn ipc_mr_read(idx: usize) -> u64 {
+    let p = ipc_buf() as *const u64;
+    *p.add(IPC_W_MR0 + idx)
+}
+#[inline]
+pub(crate) unsafe fn ipc_cap_write(idx: usize, slot: u64) {
+    let p = ipc_buf() as *mut u64;
+    *p.add(IPC_W_CAPS + idx) = slot;
+}
+#[inline]
+pub(crate) unsafe fn ipc_badge() -> u64 {
+    let p = ipc_buf() as *const u64;
+    *p.add(IPC_W_BADGE)
+}
+/// Load a message into the calling thread's IPC buffer (label + MRs + extra
+/// caps) for a Send/Call.
+pub(crate) unsafe fn ipc_set_msg(label: u64, words: &[u64], caps: &[u64]) {
+    let n = words.len().min(MSG_WORDS);
+    let nc = caps.len().min(8);
+    for i in 0..n { ipc_mr_write(i, words[i]); }
+    for i in 0..nc { ipc_cap_write(i, caps[i]); }
+    ipc_msg_info_write(label, n as u64, nc as u64);
+}
+/// seL4 Send: send the message currently in the IPC buffer on endpoint CPtr `ep`.
+#[inline]
+pub(crate) unsafe fn send_msg(ep: u64) -> u64 {
+    raw5(SYS_SEND, ep, 0, 0, 0, 0)
+}
+/// seL4 Call: send the IPC-buffer message on endpoint CPtr `ep`, then read the
+/// reply into the IPC buffer. Returns 0 or ERR_*.
+#[inline]
+pub(crate) unsafe fn call_msg(ep: u64) -> u64 {
+    raw5(SYS_CALL, ep, 0, 0, 0, 0)
+}
+/// seL4 Call with a timeout (ticks).
+#[inline]
+pub(crate) unsafe fn call_timeout_msg(ep: u64, ticks: u64) -> u64 {
+    raw5(SYS_CALL_TIMEOUT, ep, ticks, 0, 0, 0)
+}
+/// seL4 Recv: receive on endpoint CPtr `ep` into the IPC buffer.
+#[inline]
+pub(crate) unsafe fn recv_msg(ep: u64) -> u64 {
+    raw5(SYS_RECVV, ep, 0, 0, 0, 0)
+}
+/// seL4 Reply: reply with the IPC-buffer message to the last caller.
+#[inline]
+pub(crate) unsafe fn reply_msg() -> u64 {
+    raw5(SYS_REPLY, 0, 0, 0, 0, 0)
 }
 
-/// Blocking single-word receive that also returns the sender's message badge
-/// (seL4 seL4_Recv badge out-parameter).
+/// Single-word Send on endpoint CPtr `ep` (seL4 Send via the IPC buffer).
+#[inline]
+pub(crate) unsafe fn send1(ep: u64, word: u64) -> u64 {
+    ipc_set_msg(0, &[word], &[]);
+    send_msg(ep)
+}
+/// Single-word Reply to the last caller (seL4 Reply via the IPC buffer).
+#[inline]
+pub(crate) unsafe fn reply1(word: u64) -> u64 {
+    ipc_set_msg(0, &[word], &[]);
+    reply_msg()
+}
+/// Single-word Call on endpoint CPtr `ep`; returns MR0 of the reply (or ERR).
+#[inline]
+pub(crate) unsafe fn call1(ep: u64, word: u64) -> u64 {
+    ipc_set_msg(0, &[word], &[]);
+    let r = call_msg(ep);
+    if is_err(r) { r } else { ipc_mr_read(0) }
+}
+/// Single-word Call with timeout ticks; returns MR0 of the reply (or ERR).
+#[inline]
+pub(crate) unsafe fn call_timeout1(ep: u64, word: u64, ticks: u64) -> u64 {
+    ipc_set_msg(0, &[word], &[]);
+    let r = call_timeout_msg(ep, ticks);
+    if is_err(r) { r } else { ipc_mr_read(0) }
+}
+/// Multi-word Send (label + MRs) on endpoint CPtr `ep`.
+#[inline]
+pub(crate) unsafe fn send_words(ep: u64, label: u64, words: &[u64]) -> u64 {
+    ipc_set_msg(label, words, &[]);
+    send_msg(ep)
+}
+/// Multi-word Send with extra capability CPtrs.
+#[inline]
+pub(crate) unsafe fn send_words_caps(ep: u64, label: u64, words: &[u64], caps: &[u64]) -> u64 {
+    ipc_set_msg(label, words, caps);
+    send_msg(ep)
+}
+/// Non-blocking receive attempt (returns 0 or 1).
+#[inline]
+pub(crate) unsafe fn recv_nb(ep: u64) -> u64 {
+    raw5(SYS_RECVV_NB, ep, 0, 0, 0, 0)
+}
+/// Multi-word Recv returning (count, badge) and MRs into out.
+#[inline]
+pub(crate) unsafe fn recv_badge(ep: u64, out: &mut [u64]) -> (usize, u64) {
+    let r = recv_msg(ep);
+    if is_err(r) { return (0, r); }
+    let p = ipc_buf() as *const u64;
+    let mi = *p.add(IPC_W_MSGINFO);
+    let n = ((mi & 0x7f) as usize).min(out.len()).min(MSG_WORDS);
+    for i in 0..n { out[i] = *p.add(IPC_W_MR0 + i); }
+    (n, *p.add(IPC_W_BADGE))
+}
+/// Multi-word Recv into the IPC buffer: returns (label, MRs copied into out).
+#[inline]
+pub(crate) unsafe fn recv_words(ep: u64, out: &mut [u64]) -> (u64, usize) {
+    let r = recv_msg(ep);
+    if is_err(r) { return (ERR_FAILED_LOOKUP, 0); }
+    let p = ipc_buf() as *const u64;
+    let mi = *p.add(IPC_W_MSGINFO);
+    let n = ((mi & 0x7f) as usize).min(out.len()).min(MSG_WORDS);
+    for i in 0..n { out[i] = *p.add(IPC_W_MR0 + i); }
+    ((mi >> 16) & 0xffff_ffff_ffff, n)
+}
+
+/// Receive into a caller array + optional badge out-pointer (seL4 Recv; the
+/// message is delivered into the IPC buffer and copied out here).
+#[inline]
+pub(crate) unsafe fn recv_into(ep: u64, out: &mut [u64], badge: Option<&mut u64>) -> usize {
+    let r = recv_msg(ep);
+    if is_err(r) { return usize::MAX; }
+    let p = ipc_buf() as *const u64;
+    let mi = *p.add(IPC_W_MSGINFO);
+    let n = ((mi & 0x7f) as usize).min(out.len()).min(MSG_WORDS);
+    for i in 0..n { out[i] = *p.add(IPC_W_MR0 + i); }
+    if let Some(b) = badge { *b = *p.add(IPC_W_BADGE); }
+    n
+}
+/// Non-blocking receive into a caller array (returns 0 if no message).
+#[inline]
+pub(crate) unsafe fn recv_nb_into(ep: u64, out: &mut [u64], badge: Option<&mut u64>) -> usize {
+    let r = recv_nb(ep);
+    if is_err(r) { return usize::MAX; }
+    if r == 0 { return 0; }
+    let p = ipc_buf() as *const u64;
+    let mi = *p.add(IPC_W_MSGINFO);
+    let n = ((mi & 0x7f) as usize).min(out.len()).min(MSG_WORDS);
+    for i in 0..n { out[i] = *p.add(IPC_W_MR0 + i); }
+    if let Some(b) = badge { *b = *p.add(IPC_W_BADGE); }
+    n
+}
+/// seL4 NBSend on endpoint CPtr `ep` with one word (returns 0 delivered / 1 not).
+#[inline]
+pub(crate) unsafe fn nbsend1(ep: u64, word: u64) -> u64 {
+    ipc_set_msg(0, &[word], &[]);
+    invoke0(inv(ep, EP_NB_SEND))
+}
+/// seL4 NBSend with one word + one extra capability CPtr.
+#[inline]
+pub(crate) unsafe fn nbsend1_cap(ep: u64, word: u64, cap: u64) -> u64 {
+    ipc_set_msg(0, &[word], &[cap]);
+    invoke0(inv(ep, EP_NB_SEND))
+}
+
+/// Blocking single-word receive on endpoint CPtr `ep` (seL4 Recv into the IPC
+/// buffer; returns MR0, or ERR_* on failure).
+#[inline]
+pub(crate) unsafe fn recv1(ep: u64) -> u64 {
+    let r = recv_msg(ep);
+    if is_err(r) { r } else { ipc_mr_read(0) }
+}
+
+/// Blocking single-word receive that also returns the sender's message badge.
 #[inline]
 pub(crate) unsafe fn recv1_badge(ep: u64, badge: &mut u64) -> u64 {
-    let mut out = [0u64; 1];
-    *badge = 0;
-    let n = sys4(SYS_RECVV, ep, out.as_mut_ptr() as u64, 1, badge as *mut u64 as u64);
-    if is_err(n) { ERR_FAILED_LOOKUP } else if n == 0 { 0 } else { out[0] }
+    let r = recv_msg(ep);
+    *badge = if is_err(r) { 0 } else { ipc_badge() };
+    if is_err(r) { r } else { ipc_mr_read(0) }
 }
 
 pub(crate) unsafe fn put_str(s: &str) {

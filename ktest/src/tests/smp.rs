@@ -53,7 +53,8 @@ pub(crate) unsafe fn run() {
         check(invoke0(inv(tcb_slot(t_m), TCB_TASK_START)) == 1, "fresh_xcore_start");
         let mut mw = [0u64; 8];
         let mut mb = 0u64;
-        let mn = sys4(SYS_RECVV, nm_id, (&raw mut mw) as u64, 8, (&raw mut mb) as u64) as usize;
+        let _ = nm_id;
+        let mn = recv_into(nm, &mut mw, Some(&mut mb));
         check(mn == 4 && mw[0] == TF_EVENT_FAULT && mb == t_m, "fresh_xcore_fault_event");
         let evf = mw[0];
         let faf = mw[1];
@@ -69,7 +70,7 @@ pub(crate) unsafe fn run() {
         let _ = invoke0(inv(f, FRAME_UNMAP));
         check(invoke3(inv(vs_m, VSPACE_MAP), f, arch::DATA_VA, R_READ | R_WRITE) == 0,
               "fresh_xcore_map");
-        check(sys1(SYS_REPLY, 0) == 0, "fresh_xcore_resume");
+        check(reply1(0) == 0, "fresh_xcore_resume");
         // With no delegation toggle, the child's exit syscall runs in-kernel and
         // reports the freshly mapped value (0x5a) as its exit code.
         let eve = sys1(SYS_WAIT, tcb_slot(t_m));

@@ -90,7 +90,8 @@ pub(crate) unsafe fn run() {
     thread_unpark(tid_d);
     let mut dfw = [0u64; 8];
     let mut dbadge = 0u64;
-    let dn = sys4(SYS_RECVV, ep_d_id, (&raw mut dfw) as u64, 8, (&raw mut dbadge) as u64) as usize;
+    let _ = ep_d_id;
+    let dn = recv_into(ep_d, &mut dfw, Some(&mut dbadge));
     check(dn == 4 && dfw[0] == TF_EVENT_SYSCALL, "deleg_syscall_event");
     check(dbadge == tid_d, "deleg_event_badge_tid");
     check(dfw[2] != 0, "deleg_event_pc");
@@ -103,14 +104,14 @@ pub(crate) unsafe fn run() {
     REG_BUF[arch::TF_RET] = 0x4321;
     let wn = invoke2(inv(tcb_slot(tid_d), TCB_WRITE_REGS), (&raw const REG_BUF) as u64, tw);
     check(wn == tw, "write_regs");
-    check(sys1(SYS_REPLY, 0) == 0, "deleg_reply_resume");
-    let dn2 = sys4(SYS_RECVV, ep_d_id, (&raw mut dfw) as u64, 8, (&raw mut dbadge) as u64) as usize;
+    check(reply1(0) == 0, "deleg_reply_resume");
+    let dn2 = recv_into(ep_d, &mut dfw, Some(&mut dbadge));
     check(dn2 == 4 && dfw[0] == TF_EVENT_SYSCALL, "deleg_second_is_syscall");
     check(dbadge == tid_d, "deleg_second_badge_tid");
     for i in 0..64 { REG_BUF[i] = 0; }
     check(invoke2(inv(tcb_slot(tid_d), TCB_READ_REGS), (&raw mut REG_BUF) as u64, tw) == tw, "read_regs_second");
     check(REG_BUF[arch::TF_ARG0] == 0x4321, "deleg_return_rewritten_by_write_regs");
-    check(sys1(SYS_REPLY, 0) == 0, "deleg_reply_second");
+    check(reply1(0) == 0, "deleg_reply_second");
     check(invoke0(inv(tcb_slot(tid_d), TCB_TASK_KILL)) == 0, "deleg_thread_kill");
 
 
@@ -127,25 +128,34 @@ pub(crate) unsafe fn run() {
         thread_unpark(tid_r);
         let mut out = [0u64; 10];
         let mut b = 0u64;
-        let n1 = sys4(SYS_RECVV, ep_r_id, (&raw mut out) as u64, 8, (&raw mut b) as u64) as usize;
+        let _ = ep_r_id;
+        let n1 = recv_into(ep_r, &mut out, Some(&mut b));
         check(n1 == 4 && out[0] == TF_EVENT_SYSCALL && b == tid_r, "rrregs_first_event");
         for i in 0..64 { REG_BUF[i] = 0; }
         let rn1 = invoke2(inv(tcb_slot(tid_r), TCB_READ_REGS), (&raw mut REG_BUF) as u64, tw);
         check(rn1 == tw, "rrregs_read_regs");
         REG_BUF[arch::TF_RET] = 0x4321;
+        // seL4 ReplyRecv with TCB register write-back: reply with the IPC-buffer
+        // message, write the replied task's registers (a1 = regs ptr, a2 = count),
+        // and block receiving the next message on a0 (endpoint CPtr).
+        ipc_set_msg(0, &[0], &[]);
+        let rr = raw5(SYS_REPLY_RECV_REGS, ep_r, (&raw const REG_BUF) as u64, tw as u64, 0, 0);
+        check(rr == 0, "rrregs_returns_next_nwords");
+        // The next message was delivered into the IPC buffer by ReplyRecv.
         let mut out2 = [0u64; 10];
-        let packed = 8u64 | ((tw as u64) << 16);
-        let n2 = raw5(SYS_REPLY_RECV_REGS, ep_r_id, 0,
-                      (&raw mut out2) as u64, packed, (&raw const REG_BUF) as u64) as usize;
-        check(n2 == 4, "rrregs_returns_next_nwords");
-        check(out2[0] == TF_EVENT_SYSCALL, "rrregs_second_event_kind");
-        check(out2[8] == tid_r, "rrregs_second_event_badge");
+        let p = ipc_buf() as *const u64;
+        let mi = *p.add(IPC_W_MSGINFO);
+        let n2 = ((mi & 0x7f) as usize).min(8);
+        for i in 0..n2 { out2[i] = *p.add(IPC_W_MR0 + i); }
+        let b2 = *p.add(IPC_W_BADGE);
+        check(n2 == 4 && out2[0] == TF_EVENT_SYSCALL, "rrregs_second_event_kind");
+        check(b2 == tid_r, "rrregs_second_event_badge");
         for i in 0..64 { REG_BUF[i] = 0; }
         check(invoke2(inv(tcb_slot(tid_r), TCB_READ_REGS), (&raw mut REG_BUF) as u64, tw) == tw,
               "rrregs_read_regs_second");
         check(REG_BUF[arch::TF_ARG0] == 0x4321, "rrregs_register_write_back_visible");
         // Finish the second event with a plain reply (no register write-back).
-        check(sys1(SYS_REPLY, 0) == 0, "rrregs_final_reply");
+        check(reply1(0) == 0, "rrregs_final_reply");
         check(invoke0(inv(tcb_slot(tid_r), TCB_TASK_KILL)) == 0, "rrregs_thread_kill");
         let _ = invoke0(inv(ep_r, CAP_DELETE));
     }
@@ -164,14 +174,15 @@ pub(crate) unsafe fn run() {
         thread_unpark(tid_w);
         let mut w = [0u64; 8];
         let mut b = 0u64;
-        let n = sys4(SYS_RECVV, ep_t_id, (&raw mut w) as u64, 8, (&raw mut b) as u64) as usize;
+        let _ = ep_t_id;
+        let n = recv_into(ep_t, &mut w, Some(&mut b));
         check(n == 4 && w[0] == TF_EVENT_SYSCALL && b == tid_w, "setdeleg_event");
         for i in 0..64 { REG_BUF[i] = 0; }
         let _ = invoke2(inv(tcb_slot(tid_w), TCB_READ_REGS), (&raw mut REG_BUF) as u64, tw);
         REG_BUF[arch::TF_RET] = 0x7777;
         let _ = invoke2(inv(tcb_slot(tid_w), TCB_WRITE_REGS), (&raw const REG_BUF) as u64, tw);
         check(invoke1(inv(tcb_slot(tid_w), TCB_SET_DELEGATE), 0) == 0, "setdeleg_off");
-        check(sys1(SYS_REPLY, 0) == 0, "setdeleg_reply");
+        check(reply1(0) == 0, "setdeleg_reply");
         // The guest now loops on SYS_YIELD: with delegation off those yield
         // syscalls are dispatched by the kernel, so no kind-3 event arrives.
         let mut spins = 0u64;
@@ -179,7 +190,7 @@ pub(crate) unsafe fn run() {
         while spins < 20000 {
             let mut w2 = [0u64; 8];
             let mut b2 = 0u64;
-            let k = sys4(SYS_RECVV_NB, ep_t_id, (&raw mut w2) as u64, 8, (&raw mut b2) as u64) as usize;
+            let k = recv_nb_into(ep_t, &mut w2, Some(&mut b2));
             if k > 0 { extra += 1; }
             sys0(SYS_YIELD);
             spins += 1;
@@ -203,7 +214,8 @@ pub(crate) unsafe fn run() {
     thread_unpark(tid_f);
     let mut ffw = [0u64; 8];
     let mut fbadge = 0u64;
-    let fnr = sys4(SYS_RECVV, ep_f_id, (&raw mut ffw) as u64, 8, (&raw mut fbadge) as u64) as usize;
+    let _ = ep_f_id;
+    let fnr = recv_into(ep_f, &mut ffw, Some(&mut fbadge));
     check(fnr == 4 && ffw[0] == TF_EVENT_FAULT, "fault_event_type");
     check(ffw[1] == arch::UNMAPPED_VA, "fault_event_addr");
     check(ffw[2] != 0, "fault_event_pc");
@@ -284,7 +296,8 @@ pub(crate) unsafe fn run() {
         check(invoke0(inv(tcb_slot(t_fc), TCB_TASK_START)) == 1, "faultclass_start");
         let mut fc_w = [0u64; 8];
         let mut fc_b = 0u64;
-        let fc_n = sys4(SYS_RECVV, ep_fc_id, (&raw mut fc_w) as u64, 8, (&raw mut fc_b) as u64) as usize;
+        let _ = ep_fc_id;
+        let fc_n = recv_into(ep_fc, &mut fc_w, Some(&mut fc_b));
         check(fc_n == 4, "faultclass_event");
         check(fc_w[0] == 1 || fc_w[0] == 2, "faultclass_event_type");
         check(fc_b == t_fc, "faultclass_event_badge");
@@ -322,12 +335,14 @@ pub(crate) unsafe fn run() {
     // parent. Verify via the child thread that sends a result back.)
     let ep_own = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
     let ep_ownid = invoke0(inv(ep_own, CAP_OBJID));
-    SHARED_WORD = ep_ownid;
+    let _ = ep_ownid;
+    let own_slot: u64 = 30;
+    SHARED_WORD = own_slot;
     let town = new_thread(attack_thread as usize as u64);
     check(wait_blocked(town), "attack_thread_parked");
-    let _ = cap_copy_to(town, ep_own, R_SEND, 0, u64::MAX);
+    let _ = cap_copy_to(town, ep_own, R_SEND, 0, own_slot);
     thread_unpark(town);
-    let res = recv1(ep_ownid);
+    let res = recv1(ep_own);
     check(res == 0x600D, "cross_task_control_denied");
     let _ = invoke0(inv(tcb_slot(town), TCB_TASK_KILL));
 

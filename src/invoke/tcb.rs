@@ -940,6 +940,13 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                 None => ERR_OUT_OF_MEMORY,
             }
         }
+        OP_TCB_CAP_IPC_BUF => {
+            // The bound task's IPC buffer user VA (seL4 IPC buffer pointer).
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            if target >= sched::MAX_TASKS { return Some(ERR_FAILED_LOOKUP); }
+            let va = sched::task_ref(target).ipcbuf_va;
+            if va == 0 { ERR_FAILED_LOOKUP } else { va }
+        }
         _ => return None,
     })
 }

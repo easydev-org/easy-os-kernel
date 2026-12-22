@@ -155,6 +155,8 @@ pub const TCB_M_TASK_KILL: u32 = 108;
 pub const TCB_M_TASK_RESUME: u32 = 109;
 pub const TCB_M_FAULT_INFO: u32 = 27;
 pub const TCB_M_MAP_INTO: u32 = 34;
+/// Query the bound task's IPC buffer user VA (seL4 IPC buffer pointer).
+pub const TCB_M_CAP_IPC_BUF: u32 = 36;
 pub const TCB_M_SPAWN: u32 = 35;
 // seL4-style minimal task/delegation mechanism (shared trap frame + handler).
 pub const TCB_M_CREATE: u32 = 50;        // (vspace cap, entry, stack, arg) -> tid
@@ -497,3 +499,4 @@ pub const OP_TCB_CAP_SC_REMAINING: u64 = 260;
 pub const OP_TCB_CAP_TID: u64 = 262;
 pub const OP_TCB_CAP_UNPARK: u64 = 263;
 pub const OP_TCB_CAP_GET_SPACE: u64 = 264;
+pub const OP_TCB_CAP_IPC_BUF: u64 = 265;

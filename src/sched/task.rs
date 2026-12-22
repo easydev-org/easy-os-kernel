@@ -327,8 +327,54 @@ pub fn thread_create(parent: usize, entry: u64, stack_top: u64, arg: u64) -> Opt
     };
     init_task_kstack(t, kphys, ktop);
     let _ = create_task_cspace(tid);
+    // Shared VSpace: give the thread its own IPC buffer page at a distinct VA
+    // (IPC_BUF_VA + tid*0x1000) so threads do not clobber each other's buffers.
+    let ipb_va = crate::sched::IPC_BUF_VA + (tid as u64) * 0x1000;
+    let p = alloc_ipc_buffer_at(parent_cr3, ipb_va);
+    task_mut(tid).ipcbuf_phys = p;
+    task_mut(tid).ipcbuf_va = if p != 0 { ipb_va } else { 0 };
     rq_enqueue_locked(tid);
     Some(tid)
+}
+
+
+/// Allocate and map a per-thread IPC buffer page at IPC_BUF_VA in `root`
+/// (seL4 IPC buffer). The page is zeroed and user-readable/writable. Returns
+/// the physical frame base (stored in the task for teardown), or 0 on failure.
+pub fn alloc_ipc_buffer(root: u64) -> u64 {
+    alloc_ipc_buffer_at(root, crate::sched::IPC_BUF_VA)
+}
+
+/// Allocate and map a per-thread IPC buffer at `va` in `root`. Returns the
+/// physical frame base (stored in the task), or 0 on failure.
+pub fn alloc_ipc_buffer_at(root: u64, va: u64) -> u64 {
+    if root == 0 { return 0; }
+    let phys = match crate::pmm::alloc_frame() { Some(p) => p, None => return 0 };
+    unsafe { core::ptr::write_bytes(phys as *mut u8, 0, crate::pmm::FRAME_SIZE) };
+    crate::arch::map_page(root, va, phys,
+        crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER);
+    phys
+}
+
+/// Free a task's IPC buffer frame (after unmapping it from its VSpace when the
+/// VSpace is still alive; shared-VSpace threads do not own the mapping).
+pub fn free_ipc_buffer(t: &mut Task) {
+    let p = t.ipcbuf_phys;
+    if p == 0 { return; }
+    t.ipcbuf_phys = 0;
+    if !t.shared_vspace {
+        crate::pmm::free_frame(p);
+    }
+}
+
+/// Re-map the IPC buffer into a new VSpace root (TCB_SetSpace / VSpace swap).
+#[allow(dead_code)]
+pub fn remap_ipc_buffer(tid: usize, root: u64) {
+    if tid == 0 || tid >= MAX_TASKS || root == 0 { return; }
+    let t = task(tid);
+    if t.ipcbuf_phys == 0 || t.ipcbuf_va == 0 { return; }
+    crate::arch::map_page(root, t.ipcbuf_va, t.ipcbuf_phys,
+        crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER);
 }
 
 /// Create a user task running in an EXISTING page-table root (`root`, from a
@@ -363,6 +409,9 @@ pub fn create_task_in_space(parent: usize, root: u64, entry: u64, stack_top: u64
     // Make the read-only clock page available in the task's VSpace (idempotent;
     // a VSpace created by a server via OBJ_CREATE does not get it automatically).
     crate::clock::map_into(root);
+    // Per-thread IPC buffer at IPC_BUF_VA (seL4 IPC buffer).
+    t.ipcbuf_phys = alloc_ipc_buffer(root);
+    t.ipcbuf_va = if t.ipcbuf_phys != 0 { crate::sched::IPC_BUF_VA } else { 0 };
     Some(tid)
 }
 
@@ -452,6 +501,12 @@ pub fn set_task_space(tid: usize, root: u64) {
     // Externally-owned VSpace: the task does not free it on exit.
     t.shared_vspace = true;
     crate::clock::map_into(root);
+    let ipb = t.ipcbuf_phys;
+    let va = t.ipcbuf_va;
+    if ipb != 0 && va != 0 {
+        crate::arch::map_page(root, va, ipb,
+            crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER);
+    }
 }
 
 /// Per-task CSpace root CNode (seL4: every TCB's CSpace is a CNode object).
@@ -495,6 +550,8 @@ pub fn spawn_from_segments(parent: usize, entry: u64, stack_top: u64, segs: &[Se
     };
     init_task_kstack(t, kphys, ktop);
     let _ = create_task_cspace(tid);
+    t.ipcbuf_phys = alloc_ipc_buffer(pml4);
+    t.ipcbuf_va = if t.ipcbuf_phys != 0 { crate::sched::IPC_BUF_VA } else { 0 };
     rq_enqueue_locked(tid);
     Some(tid)
 }
@@ -537,6 +594,8 @@ fn spawn_opts_parent(_parent: usize, image: &[u8], run: bool) -> Option<usize> {
     init_task_kstack(t, kphys, ktop);
     // Every task gets a READ-only capability to the shared clock page.
     let _ = create_task_cspace(tid);
+    t.ipcbuf_phys = alloc_ipc_buffer(pml4);
+    t.ipcbuf_va = if t.ipcbuf_phys != 0 { crate::sched::IPC_BUF_VA } else { 0 };
     if run {
         rq_enqueue_locked(tid);
     }

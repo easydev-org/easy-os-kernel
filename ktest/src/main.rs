@@ -47,7 +47,7 @@ pub extern "C" fn echo_server_mem(_arg: u64) -> ! {
         let rep = packed >> 32;
         loop {
             let w = recv1(req);
-            sys3(SYS_SEND, rep, w.wrapping_add(1), u64::MAX);
+            let _ = send1(rep, w.wrapping_add(1));
         }
     }
 }
@@ -60,7 +60,7 @@ pub extern "C" fn call_server_mem(_arg: u64) -> ! {
         let req = packed & 0xffff_ffff;
         loop {
             let w = recv1(req);
-            sys1(SYS_REPLY, w.wrapping_add(1));
+            let _ = reply1(w.wrapping_add(1));
         }
     }
 }
@@ -83,7 +83,8 @@ pub extern "C" fn stale_old_server(_arg: u64) -> ! {
         let mut spins = 0u64;
         while unsafe { core::ptr::read_volatile(&raw const SHARED_BUF[13]) } == 0 && spins < 2_000_000 { sys0(SYS_YIELD); spins += 1; }
         let rcall2 = if !is_err(rslot) {
-            invoke2(inv(rslot, CAP_REPLY), 556, 0)
+            ipc_set_msg(0, &[556], &[]);
+            invoke1(inv(rslot, CAP_REPLY), 0)
         } else { ERR_FAILED_LOOKUP };
         // Weak-memory ordering (riscv64/aarch64): fence the result store before
         // publishing the completion flag so another core observes the result
@@ -111,7 +112,8 @@ pub extern "C" fn stale_new_server(_arg: u64) -> ! {
         let mut spins = 0u64;
         while unsafe { core::ptr::read_volatile(&raw const SHARED_BUF[14]) } == 0 && spins < 2_000_000 { sys0(SYS_YIELD); spins += 1; }
         let rcall = if !is_err(rslot) {
-            invoke2(inv(rslot, CAP_REPLY), w.wrapping_add(100), 0)
+            ipc_set_msg(0, &[w.wrapping_add(100)], &[]);
+            invoke1(inv(rslot, CAP_REPLY), 0)
         } else { ERR_FAILED_LOOKUP };
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         core::ptr::write_volatile(&raw mut SHARED_BUF[13], rcall);
@@ -141,7 +143,7 @@ pub extern "C" fn sc_donor_server(_arg: u64) -> ! {
             // The donor's remaining budget is not observable from here without a
             // Tcb capability for the donor (seL4 capability model); report 0.
             SHARED_BUF[7] = 0;
-            sys1(SYS_REPLY, w.wrapping_add(1));
+            let _ = reply1(w.wrapping_add(1));
         }
     }
 }
@@ -155,12 +157,14 @@ pub extern "C" fn savecaller_server(_arg: u64) -> ! {
         let rslot = invoke0(inv(SELF_TCB, TCB_SAVE_CALLER));
         SHARED_BUF[8] = rslot;
         let rcall = if !is_err(rslot) {
-            invoke2(inv(rslot, CAP_REPLY), w.wrapping_add(100), 0)
+            ipc_set_msg(0, &[w.wrapping_add(100)], &[]);
+            invoke1(inv(rslot, CAP_REPLY), 0)
         } else { ERR_FAILED_LOOKUP };
         SHARED_BUF[9] = rcall;
         // Second reply through the consumed Reply cap must fail.
         let rcall2 = if !is_err(rslot) {
-            invoke2(inv(rslot, CAP_REPLY), 999, 0)
+            ipc_set_msg(0, &[999], &[]);
+            invoke1(inv(rslot, CAP_REPLY), 0)
         } else { ERR_FAILED_LOOKUP };
         SHARED_BUF[10] = rcall2;
         SHARED_BUF[7] = 1;
@@ -177,9 +181,12 @@ pub extern "C" fn reply_recv_server(_arg: u64) -> ! {
         let req = SHARED_WORD & 0xffff_ffff;
         let mut w = recv1(req);
         loop {
-            // Reply to the current caller and block for the next request in one
-            // syscall; the return value is the next request word.
-            w = sys3(SYS_REPLY_RECV, req, 0, w.wrapping_add(5));
+            // seL4 ReplyRecv: reply with w+5 (IPC buffer msgInfo+MR0) and block
+            // receiving the next request on `req` into the IPC buffer.
+            ipc_set_msg(0, &[w.wrapping_add(5)], &[]);
+            let r = raw5(SYS_REPLY_RECV, req, 0, 0, 0, 0);
+            if is_err(r) { loop { sys0(SYS_YIELD); } }
+            w = ipc_mr_read(0);
         }
     }
 }
@@ -234,7 +241,7 @@ pub extern "C" fn tcbdeleg_agent(_arg: u64) -> ! {
             let ep = SHARED_BUF[9];
             // Tcb-capability method (requires WRITE): SetTLS on the bound task.
             let r = invoke1(inv(tcb_slot, TCB_CAP_SET_TLS), 0x1234);
-            sys3(SYS_SEND, ep, r, u64::MAX);
+            let _ = send1(ep, r);
         }
     }
 }
@@ -282,7 +289,7 @@ pub extern "C" fn blocked_send_thread(_arg: u64) -> ! {
     unsafe {
         thread_park();
         let ep = SHARED_WORD;
-        sys3(SYS_SEND, ep, 0x5A, u64::MAX);
+        let _ = send1(ep, 0x5A);
         SHARED_BUF[6] = 1;
         loop { sys0(SYS_YIELD); }
     }
@@ -299,8 +306,8 @@ pub extern "C" fn reply_twice_server(_arg: u64) -> ! {
         let packed = SHARED_WORD;
         let req = packed & 0xffff_ffff;
         let _w = recv1(req);
-        sys1(SYS_REPLY, 8);
-        let second = sys1(SYS_REPLY, 9);
+        let _ = reply1(8);
+        let second = reply1(9);
         if is_err(second) { SHARED_BUF[6] = 1; }
         loop { sys0(SYS_YIELD); }
     }
@@ -312,7 +319,7 @@ pub extern "C" fn send_one_thread(_arg: u64) -> ! {
     unsafe {
         thread_park();
         let ep = SHARED_WORD;
-        sys3(SYS_SEND, ep, 0xBEEF_0000, u64::MAX);
+        let _ = send1(ep, 0xBEEF_0000);
         loop { sys0(SYS_YIELD); }
     }
 }
@@ -323,7 +330,7 @@ pub extern "C" fn sendv_thread(_arg: u64) -> ! {
     unsafe {
         thread_park();
         let ep = SHARED_WORD;
-        sys3(SYS_SENDV, ep, (&raw mut SHARED_BUF) as u64, 3);
+        let _ = send_words(ep, 0, &[SHARED_BUF[0], SHARED_BUF[1], SHARED_BUF[2]]);
         loop { sys0(SYS_YIELD); }
     }
 }
@@ -337,8 +344,7 @@ pub extern "C" fn send_caps_thread(_arg: u64) -> ! {
         let ep = SHARED_WORD;
         // Threads have separate cap tables: the SharedPage cap was placed in the
         // agreed fixed slot (CAP_SLOTS[0]) by the grantor's explicit-slot mint.
-        CAP_SLOTS[1] = CAP_SLOTS[0];
-        sys4(SYS_SEND_CAPS, ep, 0xCAFE, (&raw const CAP_SLOTS) as u64 + 8, 1);
+        let _ = send_words_caps(ep, 0, &[0xCAFE], &[CAP_SLOTS[0]]);
         loop { sys0(SYS_YIELD); }
     }
 }
@@ -350,10 +356,9 @@ pub extern "C" fn send_caps8_thread(_arg: u64) -> ! {
     unsafe {
         thread_park();
         let ep = SHARED_WORD;
-        for k in 0..8usize {
-            CAP_SLOTS[k + 8] = CAP_SLOTS[0] + k as u64;
-        }
-        let _ = sys4(SYS_SEND_CAPS, ep, 0xCAFE8, (&raw const CAP_SLOTS) as u64 + 64, 8);
+        let mut caps = [0u64; 8];
+        for k in 0..8usize { caps[k] = CAP_SLOTS[0] + k as u64; }
+        let _ = send_words_caps(ep, 0, &[0xCAFE8], &caps);
         loop { sys0(SYS_YIELD); }
     }
 }
@@ -384,16 +389,12 @@ pub extern "C" fn callv_server(_arg: u64) -> ! {
         thread_park();
         let req = SHARED_WORD;
         let mut out = [0u64; 8];
-        let n = sys3(SYS_RECVV, req, (&raw mut out) as u64, 8) as usize;
+        let (_label, n) = recv_words(req, &mut out);
         let mut sum = 0u64;
         for i in 0..n { sum = sum.wrapping_add(out[i]); }
         SHARED_BUF[0] = n as u64;
         SHARED_BUF[1] = sum;
-        // Reply is a multi-word send on the caller's reply endpoint (granted as
-        // the second ep id in SHARED_WORD's high half if needed). Use SYS_REPLY
-        // for word 0 only; the full multi-word reply path is exercised by the
-        // REPLY endpoint passed via CAP_SLOTS[1] (not needed for 1-word test).
-        sys1(SYS_REPLY, sum);
+        let _ = reply1(sum);
         loop { sys0(SYS_YIELD); }
     }
 }
@@ -638,8 +639,7 @@ pub extern "C" fn call_client_thread(_arg: u64) -> ! {
     unsafe {
         thread_park();
         let send_ep = SHARED_BUF[0];
-        let reply_ep = SHARED_BUF[1];
-        let r = sys4(SYS_CALL_TIMEOUT, send_ep, reply_ep, 1, 100);
+        let r = call_timeout1(send_ep, 1, 100);
         SHARED_BUF[3] = r;
         SHARED_BUF[5] = 1;
         loop { sys0(SYS_YIELD); }
@@ -672,7 +672,7 @@ pub extern "C" fn xrev_thread(_arg: u64) -> ! {
             if w == 1 { break; }
         }
         // Tell parent we are ready for the revoke race window.
-        sys3(SYS_SEND, ep, 2, u64::MAX);
+        let _ = send1(ep, 2);
         loop { sys1(SYS_SLEEP, 10); }
     }
 }
@@ -685,8 +685,7 @@ pub extern "C" fn timeout_client_thread(_arg: u64) -> ! {
     unsafe {
         thread_park();
         let send_ep = SHARED_BUF[0];
-        let reply_ep = SHARED_BUF[1];
-        let r = sys4(SYS_CALL_TIMEOUT, send_ep, reply_ep, 11, 5);
+        let r = call_timeout1(send_ep, 11, 5);
         SHARED_BUF[3] = r;
         SHARED_BUF[5] = 1;
         loop { sys0(SYS_YIELD); }
@@ -719,9 +718,9 @@ pub extern "C" fn attack_thread(_arg: u64) -> ! {
             && is_err(tk) && is_err(sr) && is_err(gm) && is_err(ec)
             && !is_err(tk0);
         if ok {
-            sys3(SYS_SEND, ep, 0x600D, u64::MAX);
+            let _ = send1(ep, 0x600D);
         } else {
-            sys3(SYS_SEND, ep, 0xBAD, u64::MAX);
+            let _ = send1(ep, 0xBAD);
         }
         loop { sys0(SYS_YIELD); }
     }

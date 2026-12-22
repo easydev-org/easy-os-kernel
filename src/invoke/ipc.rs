@@ -2,11 +2,119 @@
 
 use crate::sched;
 use crate::serial;
-use crate::error::{is_err, ERR_FAILED_LOOKUP, ERR_INVALID_CAPABILITY, ERR_INVALID_STATE, ERR_MISSING_CAPABILITY, ERR_OUT_OF_MEMORY, ERR_RANGE_ERROR};
+use crate::error::{is_err, ERR_FAILED_LOOKUP, ERR_INVALID_CAPABILITY, ERR_INVALID_STATE, ERR_MISSING_CAPABILITY, ERR_OUT_OF_MEMORY};
 use crate::syscall::*;
 
+
+/// Resolve a CPtr (raw cap slot word) to a live capability in the caller's
+/// CSpace. Returns (slot, cap).
+fn cptr_cap(tid: usize, raw: u64) -> Option<(usize, crate::cap::Cap)> {
+    let slot = sched::cs_slot(tid, raw & 0xffff_ffff)?;
+    let c = sched::task_caps(tid).get(slot)?;
+    Some((slot, c))
+}
+
+/// Resolve an Endpoint CPtr to its object id and the capability's badge.
+fn ep_cptr(tid: usize, raw: u64, need: crate::cap::Rights) -> Option<(u64, u64)> {
+    let (_, c) = cptr_cap(tid, raw)?;
+    if !c.rights.contains(need) { return None; }
+    match c.kind {
+        crate::cap::ObjKind::Endpoint(id) => Some((id, c.badge)),
+        _ => None,
+    }
+}
+
+/// Read the caller's IPC buffer words (word 0 = msgInfo, 1 = recv msgInfo,
+/// 2.. = MRs, 14.. = extraCaps CPtrs, 22 = recv badge).
+fn ipcbuf_read(tid: usize, idx: usize, count: usize, out: &mut [u64]) -> bool {
+    let va = sched::task_ref(tid).ipcbuf_va;
+    if va == 0 { return false; }
+    read_user_words(tid, va + (idx as u64) * 8, count, out)
+}
+fn ipcbuf_write(tid: usize, idx: usize, words: &[u64], count: usize) -> bool {
+    let va = sched::task_ref(tid).ipcbuf_va;
+    if va == 0 { return false; }
+    write_user_words(tid, va + (idx as u64) * 8, words, count)
+}
+
+/// Build a message from the caller's IPC buffer (seL4 message model):
+/// msgInfo word 0 -> label/length/extraCaps; MR0..MRs from words 2..; the
+/// extraCaps CPtrs from words 14.. must each carry GRANT (seL4 rule).
+fn ipc_load_msg(tid: usize) -> Result<sched::Msg, u64> {
+    let mut hdr = [0u64; 2];
+    if !ipcbuf_read(tid, sched::IPC_MSGINFO, 2, &mut hdr) { return Err(ERR_FAILED_LOOKUP); }
+    let mi = sched::MessageInfo(hdr[0]);
+    let len = (mi.length() as usize).min(sched::MSG_WORDS);
+    let mut m = sched::Msg::empty();
+    m.label = mi.label();
+    m.len = len;
+    if len > 0 && !ipcbuf_read(tid, sched::IPC_MR0, len, &mut m.words) { return Err(ERR_FAILED_LOOKUP); }
+    let extra = (mi.extra_caps() as usize).min(sched::MAX_XFER_CAPS);
+    if extra > 0 {
+        let mut cps = [0u64; sched::MAX_XFER_CAPS];
+        if !ipcbuf_read(tid, sched::IPC_EXTRA_CAPS, extra, &mut cps) { return Err(ERR_FAILED_LOOKUP); }
+        for i in 0..extra {
+            match cptr_cap(tid, cps[i]) {
+                Some((_, c)) => {
+                    if !c.rights.contains(crate::cap::Rights::GRANT) { return Err(ERR_MISSING_CAPABILITY); }
+                    m.xfer.push(c);
+                }
+                None => return Err(ERR_INVALID_CAPABILITY),
+            }
+        }
+    }
+    Ok(m)
+}
+
+/// Write a received message into the caller's IPC buffer (seL4 Recv model):
+/// msgInfo (label/length/extraCaps/capsUnwrapped) at word 0, MR0.. at word 2,
+/// installed cap slots as CPtrs at words 14.., badge at word 22. Returns the
+/// number of MRs written.
+fn ipc_store_msg(tid: usize, m: &sched::Msg, want: usize, reply_info: bool) -> Result<usize, u64> {
+    let n = m.len.min(want).min(sched::MSG_WORDS);
+    let cap_n = {
+        let t = sched::task_ref(tid);
+        (t.recv_cap_n as usize).min(sched::MAX_XFER_CAPS)
+    };
+    let mi = sched::MessageInfo::new(m.label, n as u64, cap_n as u64);
+    let hdr = if reply_info {
+        // word 0 = delivered msgInfo; word 1 = tag of the received message
+        // (seL4 writes the received tag into word 1 on ReplyRecv/Call).
+        [mi.raw(), sched::MessageInfo::new(m.label, n as u64, cap_n as u64).raw()]
+    } else {
+        [mi.raw(), 0]
+    };
+    if !ipcbuf_write(tid, sched::IPC_MSGINFO, &hdr, 2) { return Err(ERR_FAILED_LOOKUP); }
+    if n > 0 && !ipcbuf_write(tid, sched::IPC_MR0, &m.words, n) { return Err(ERR_FAILED_LOOKUP); }
+    if cap_n > 0 {
+        let t = sched::task_ref(tid);
+        let mut cps = [0u64; sched::MAX_XFER_CAPS];
+        for i in 0..cap_n { cps[i] = t.recv_cap_slots[i] as u64; }
+        if !ipcbuf_write(tid, sched::IPC_EXTRA_CAPS, &cps, cap_n) { return Err(ERR_FAILED_LOOKUP); }
+    }
+    let badge = [m.badge];
+    if !ipcbuf_write(tid, sched::IPC_RECV_BADGE, &badge, 1) { return Err(ERR_FAILED_LOOKUP); }
+    Ok(n)
+}
+
+/// Resolve a CPtr against another task's CSpace (used for CAP_M_REPLY: the
+/// Reply capability may live in a different task's CNode).
+fn cptr_cap_in(owner: usize, raw: u64) -> Option<(usize, crate::cap::Cap)> {
+    let slot = sched::cs_slot(owner, raw & 0xffff_ffff)?;
+    let c = sched::task_caps(owner).get(slot)?;
+    Some((slot, c))
+}
+
+/// Clear the receive-capability slots recorded on the task (before a new recv).
+fn ipc_clear_recv_caps(tid: usize) {
+    let t = sched::task_mut_ref(tid);
+    t.recv_cap_n = 0;
+    t.last_recv_slot = -1;
+    t.has_cap = false;
+}
+
 pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Option<u64> {
-    let _ = a4; let _ = a5;
+    let _ = a3; let _ = a4; let _ = a5;
     Some(match code {
         OP_LOG => {
             // Ring-3 diagnostic tag line ("[mk] syscall#1 log from task T
@@ -29,220 +137,133 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             serial::write_str(" exit\n");
             sched::exit_with(a0 as i64);
         }
-        OP_SEND => {
-            // rdi = ep, rsi = word, rdx = cap slot to transfer (or u64::MAX)
-            let ep = a0;
-            let word = a1;
-            let cap = if a2 == u64::MAX {
-                None
-            } else {
-                match  { sched::task_caps_mut(tid).get(a2 as usize) } {
-                    Some(c) => {
-                        if !c.rights.contains(crate::cap::Rights::GRANT) { return Some(ERR_MISSING_CAPABILITY); }
-                        Some(c)
-                    }
-                    None => None,
-                }
+        OP_SEND | OP_SENDV | OP_SEND_CAPS => {
+            // seL4 Send: a0 = endpoint capability CPtr; the message (msgInfo,
+            // MRs, extraCaps) comes from the caller's IPC buffer.
+            let (eid, badge) = match ep_cptr(tid, a0, crate::cap::Rights::WRITE) {
+                Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY),
             };
-            sched::send(tid, ep, word, cap);
-            0
-        }
-        OP_SENDV => {
-            // rdi = ep, rsi = user ptr to u64 words, rdx = count (<= MSG_WORDS).
-            let ep = a0;
-            let count = (a2 as usize).min(sched::MSG_WORDS);
-            let mut m = sched::Msg::empty();
-            // Read the caller's word array through its page tables; a bad
-            // pointer is an error, never a kernel fault.
-            if count > 0 {
-                let cr3 =  { sched::task_mut_ref(tid).cr3 };
-                if cr3 == 0 || a1 < crate::user::USER_BASE
-                    || crate::arch::probe_user_paddr(cr3, a1, false).is_none() { return Some(ERR_FAILED_LOOKUP); }
-            }
-            if !read_user_words(tid, a1, count, &mut m.words) { return Some(ERR_FAILED_LOOKUP); }
-            m.len = count;
-            sched::send_words(tid, ep, m);
+            let m = match ipc_load_msg(tid) { Ok(m) => m, Err(e) => return Some(e) };
+            sched::send_words_badged(tid, eid, badge, m);
             0
         }
         OP_RECVV => {
-            // rdi = ep, rsi = user ptr to out u64 array, rdx = want count,
-            // rcx = optional user ptr to receive the sender's BADGE (0 = skip).
-            // seL4 seL4_Recv returns the capability badge with the message; this
-            // replaces the former root OBJ_MSG_BADGE query.
-            let ep = a0;
-            let want = (a2 as usize).min(sched::MSG_WORDS);
-            // Reject an invalid output pointer before blocking (consistent error
-            // whether or not a message is pending).
-            let cr3 =  { sched::task_mut_ref(tid).cr3 };
-            if want > 0 {
-                if cr3 == 0 || a1 < crate::user::USER_BASE
-                    || crate::arch::probe_user_paddr(cr3, a1, true).is_none() { return Some(ERR_FAILED_LOOKUP); }
-            }
-            if a3 != 0 && (cr3 == 0 || a3 < crate::user::USER_BASE
-                || crate::arch::probe_user_paddr(cr3, a3, true).is_none()) { return Some(ERR_FAILED_LOOKUP); }
-            // seL4 abort semantics: an endpoint/notification destroyed while
-            // waiting unblocks the waiter with ERR_REVOKED (same as the removed
-            // single-word receive syscall).
-            let r = sched::recv_words(tid, ep, want);
+            // seL4 Recv: a0 = endpoint capability CPtr; the message is written
+            // into the caller's IPC buffer (msgInfo word 0, MRs word 2, badge 22).
+            let (eid, _) = match ep_cptr(tid, a0, crate::cap::Rights::READ) {
+                Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY),
+            };
+            ipc_clear_recv_caps(tid);
+            let r = sched::recv_words(tid, eid, sched::MSG_WORDS);
             if is_err(r) { return Some(r); }
             let mut m = sched::Msg::empty();
-            let n = sched::recv_message(tid, &mut m);
-            let ncopy = n.min(want);
-            if !write_user_words(tid, a1, &m.words, ncopy) { return Some(ERR_FAILED_LOOKUP); }
-            if a3 != 0 {
-                let b = [m.badge];
-                if !write_user_words(tid, a3, &b, 1) { return Some(ERR_FAILED_LOOKUP); }
-            }
-            ncopy as u64
+            sched::recv_message(tid, &mut m);
+            if let Err(e) = ipc_store_msg(tid, &m, sched::MSG_WORDS, false) { return Some(e); }
+            0
         }
         OP_RECVV_NB => {
-            // rdi = ep, rsi = out u64 array, rdx = want count, rcx = optional
-            // badge out ptr (0 = skip). Non-blocking.
-            let ep = a0;
-            let want = (a2 as usize).min(sched::MSG_WORDS);
-            let cr3 =  { sched::task_mut_ref(tid).cr3 };
-            if want > 0 {
-                if cr3 == 0 || a1 < crate::user::USER_BASE
-                    || crate::arch::probe_user_paddr(cr3, a1, true).is_none() { return Some(ERR_FAILED_LOOKUP); }
-            }
-            if a3 != 0 && (cr3 == 0 || a3 < crate::user::USER_BASE
-                || crate::arch::probe_user_paddr(cr3, a3, true).is_none()) { return Some(ERR_FAILED_LOOKUP); }
+            // Non-blocking receive attempt: a0 = endpoint CPtr. Returns 1 if a
+            // message was delivered into the IPC buffer, 0 if none.
+            let (eid, _) = match ep_cptr(tid, a0, crate::cap::Rights::READ) {
+                Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY),
+            };
+            ipc_clear_recv_caps(tid);
             let mut m = sched::Msg::empty();
-            let n = sched::try_recv_words(tid, ep, &mut m, want);
-            if !write_user_words(tid, a1, &m.words, n) { return Some(ERR_FAILED_LOOKUP); }
-            // Only write the badge when a message was actually consumed (n > 0);
-            // otherwise leave the caller's out word untouched.
-            if n > 0 && a3 != 0 {
-                let b = [m.badge];
-                if !write_user_words(tid, a3, &b, 1) { return Some(ERR_FAILED_LOOKUP); }
-            }
-            n as u64
+            let n = sched::try_recv_words(tid, eid, &mut m, sched::MSG_WORDS);
+            if n == 0 { return Some(0); }
+            if let Err(e) = ipc_store_msg(tid, &m, sched::MSG_WORDS, false) { return Some(e); }
+            1
         }
-        OP_CALL => {
-            // rdi = send_ep, rsi = reply_ep, rdx = word. Atomic send+recv.
-            let send_ep = a0;
-            let reply_ep = a1;
-            let mut m = sched::Msg::empty();
-            m.words[0] = a2;
-            m.len = 1;
-            sched::call(tid, send_ep, reply_ep, m)
-        }
-        OP_CALLV => {
-            // rdi = user ptr to a crate::idt::CallDesc. Full multi-word + capability Call.
-            // Read the descriptor and its pointed-to arrays through the caller's page
-            // tables (riscv M-mode does not translate user VAs).
-            #[repr(C)]
-            #[derive(Clone, Copy)]
-            struct CD { send_ep: u64, reply_ep: u64, in_words: u64, in_nwords: u64,
-                        in_caps: u64, in_ncaps: u64, out_words: u64, out_nwords: u64,
-                        out_caps: u64, out_ncaps: u64 }
-            let mut cw = [0u64; 10];
-            if !read_user_words(tid, a0, 10, &mut cw) { return Some(ERR_FAILED_LOOKUP); }
-            let d = CD { send_ep: cw[0], reply_ep: cw[1], in_words: cw[2], in_nwords: cw[3],
-                         in_caps: cw[4], in_ncaps: cw[5], out_words: cw[6], out_nwords: cw[7],
-                         out_caps: cw[8], out_ncaps: cw[9] };
-            let mut m = sched::Msg::empty();
-            let in_n = (d.in_nwords as usize).min(sched::MSG_WORDS);
-            if !read_user_words(tid, d.in_words, in_n, &mut m.words) { return Some(ERR_FAILED_LOOKUP); }
-            m.len = in_n;
-            let cap_n = (d.in_ncaps as usize).min(sched::MAX_XFER_CAPS);
-            if cap_n > 0 {
-                let mut cs = [0u64; 16];
-                if !read_user_words(tid, d.in_caps, cap_n, &mut cs) { return Some(ERR_FAILED_LOOKUP); }
-                for i in 0..cap_n {
-                    let slot = cs[i] as usize;
-                    if let Some(c) = sched::task_caps_mut(tid).get(slot) {
-                        if !c.rights.contains(crate::cap::Rights::GRANT) { return Some(ERR_MISSING_CAPABILITY); }
-                        m.xfer.push(c);
-                    }
-                }
-            }
-            sched::call_expect(tid, d.send_ep, d.reply_ep, m, (d.out_nwords as usize).min(sched::MSG_WORDS));
-            // Copy the full reply message back to the caller's out arrays.
+        OP_CALL | OP_CALLV => {
+            // seL4 Call: a0 = endpoint CPtr; message from the IPC buffer; the
+            // reply message is written back into the IPC buffer. Returns 0 on
+            // success, or a tagged error (ERR_PEER_DIED / ...).
+            let (eid, badge) = match ep_cptr(tid, a0, crate::cap::Rights::WRITE) {
+                Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY),
+            };
+            let m = match ipc_load_msg(tid) { Ok(m) => m, Err(e) => return Some(e) };
+            ipc_clear_recv_caps(tid);
+            let r = sched::call_expect_timeout_badged(tid, eid, badge, 0, m, sched::MSG_WORDS, 0);
+            if is_err(r) { return Some(r); }
             let mut rm = sched::Msg::empty();
-            let rn = sched::recv_message(tid, &mut rm);
-            let out_n = (d.out_nwords as usize).min(rn).min(sched::MSG_WORDS);
-            let mut wok = write_user_words(tid, d.out_words, &rm.words, out_n);
-            // A capability delivered with the reply was minted into this task's
-            // table by install_xfer; expose its slot (the most recent one).
-            let last_slot =  { sched::task_mut_ref(tid).last_recv_slot };
-            if last_slot >= 0 && (d.out_ncaps as usize) >= 1 {
-                wok &= write_user_words(tid, d.out_caps, &[last_slot as u64], 1);
-            }
-            if !wok { return Some(ERR_INVALID_CAPABILITY); }
-            out_n as u64
+            sched::recv_message(tid, &mut rm);
+            if let Err(e) = ipc_store_msg(tid, &rm, sched::MSG_WORDS, false) { return Some(e); }
+            0
         }
         OP_CALL_TIMEOUT => {
-            // rdi = send_ep, rsi = reply_ep, rdx = word, r10 = timeout ticks.
-            // Returns the reply word, or ERR_PEER_DIED / ERR_TIMEOUT if the peer
-            // died / the deadline elapsed (liveness).
-            let mut m = sched::Msg::empty();
-            m.words[0] = a2;
-            m.len = 1;
-            sched::call_expect_timeout(tid, a0, a1, m, 1, a3)
+            // seL4 Call with a deadline: a0 = endpoint CPtr, a1 = timeout ticks.
+            let (eid, badge) = match ep_cptr(tid, a0, crate::cap::Rights::WRITE) {
+                Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY),
+            };
+            let m = match ipc_load_msg(tid) { Ok(m) => m, Err(e) => return Some(e) };
+            ipc_clear_recv_caps(tid);
+            let r = sched::call_expect_timeout_badged(tid, eid, badge, 0, m, sched::MSG_WORDS, a1);
+            if is_err(r) { return Some(r); }
+            let mut rm = sched::Msg::empty();
+            sched::recv_message(tid, &mut rm);
+            if let Err(e) = ipc_store_msg(tid, &rm, sched::MSG_WORDS, false) { return Some(e); }
+            0
         }
         OP_REPLY_RECV => {
-            // seL4 ReplyRecv: reply to caller (rdx=word) + receive next on ep (rdi).
-            sched::reply_recv(tid, a0, a2, 1)
+            // seL4 ReplyRecv: reply with the message in the IPC buffer, then
+            // block receiving the next message on a0 (endpoint CPtr) into it.
+            let (eid, _) = match ep_cptr(tid, a0, crate::cap::Rights::READ) {
+                Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY),
+            };
+            let m = match ipc_load_msg(tid) { Ok(m) => m, Err(e) => return Some(e) };
+            ipc_clear_recv_caps(tid);
+            let r = sched::reply_recv_msg(tid, eid, m, sched::MSG_WORDS);
+            if is_err(r) { return Some(r); }
+            let mut rm = sched::Msg::empty();
+            sched::recv_message(tid, &mut rm);
+            if let Err(e) = ipc_store_msg(tid, &rm, sched::MSG_WORDS, false) { return Some(e); }
+            0
         }
         OP_REPLY_RECV_REGS => {
-            // a0 = recv_ep, a1 = reply word, a2 = out ptr, a3 = want | regs_n<<16,
-            // a4 = regs ptr (0 = none). Write the replied task's TCB registers,
-            // reply, then receive the next message on recv_ep.
-            let recv_ep = a0;
-            let word = a1;
-            let out_ptr = a2;
-            let want = (a3 & 0xffff) as usize;
-            let regs_n = ((a3 >> 16) & 0xffff) as usize;
-            let regs_ptr = a4;
-            if want > sched::MSG_WORDS { return Some(ERR_RANGE_ERROR); }
-            let mut regs = [0u64; crate::arch::TRAP_WORDS];
-            let mut have_regs = false;
-            if regs_ptr != 0 {
-                if regs_n == 0 || regs_n > crate::arch::TRAP_WORDS { return Some(ERR_RANGE_ERROR); }
-                if !read_user_words(tid, regs_ptr, regs_n, &mut regs[..regs_n]) { return Some(ERR_FAILED_LOOKUP); }
-                have_regs = true;
-            }
-            if have_regs {
-                // The task awaiting our reply is the caller of the last Call /
-                // fault-endpoint message (its one-shot reply binding).
-                let target =  { sched::task_mut_ref(tid).pending_reply_to };
+            // a0 = recv endpoint CPtr, a1 = regs ptr, a2 = regs count (<= TRAP_WORDS).
+            // Write the replied task's TCB registers, reply with the IPC-buffer
+            // message, then receive the next message on a0 into the IPC buffer.
+            let (eid, _) = match ep_cptr(tid, a0, crate::cap::Rights::READ) {
+                Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY),
+            };
+            let regs_n = (a2 as usize).min(crate::arch::TRAP_WORDS);
+            if a1 != 0 && regs_n > 0 {
+                let mut regs = [0u64; crate::arch::TRAP_WORDS];
+                if !read_user_words(tid, a1, regs_n, &mut regs[..regs_n]) { return Some(ERR_FAILED_LOOKUP); }
+                let target = { sched::task_mut_ref(tid).pending_reply_to };
                 if target >= 0 {
-                    let t = target as usize;
-                    if !sched::write_delegated_frame(t, &regs[..regs_n], regs_n) {
+                    if !sched::write_delegated_frame(target as usize, &regs[..regs_n], regs_n) {
                         return Some(ERR_INVALID_CAPABILITY);
                     }
                 }
             }
-            let r = sched::reply_recv(tid, recv_ep, word, want.max(1));
+            let m = match ipc_load_msg(tid) { Ok(m) => m, Err(e) => return Some(e) };
+            ipc_clear_recv_caps(tid);
+            let r = sched::reply_recv_msg(tid, eid, m, sched::MSG_WORDS);
             if is_err(r) { return Some(r); }
-            let mut m = sched::Msg::empty();
-            let n = sched::recv_message(tid, &mut m);
-            let ncopy = n.min(want);
-            if ncopy > 0 && out_ptr != 0 {
-                if !write_user_words(tid, out_ptr, &m.words, ncopy) { return Some(ERR_FAILED_LOOKUP); }
-            }
-            if out_ptr != 0 {
-                let b = [m.badge];
-                if !write_user_words(tid, out_ptr + (want as u64) * 8, &b, 1) { return Some(ERR_FAILED_LOOKUP); }
-            }
-            ncopy as u64
+            let mut rm = sched::Msg::empty();
+            sched::recv_message(tid, &mut rm);
+            if let Err(e) = ipc_store_msg(tid, &rm, sched::MSG_WORDS, false) { return Some(e); }
+            0
         }
         OP_REPLY => {
-            // rdi = reply word. Replies ONLY to the caller of the last Call via the
-            // kernel-installed one-shot binding — no endpoint argument, so the
-            // server cannot target an arbitrary endpoint (no confused deputy).
-            if sched::reply(tid, a0) { 0 } else { ERR_INVALID_STATE }
+            // seL4 Reply: reply to the caller of the last Call with the message
+            // in the caller's IPC buffer, via the kernel one-shot reply binding.
+            let m = match ipc_load_msg(tid) { Ok(m) => m, Err(e) => return Some(e) };
+            if sched::reply_msg(tid, m) { 0 } else { ERR_INVALID_STATE }
         }
         OP_REPLY_CAP => {
-            // a0 = Reply cap slot, a1 = reply word. Validates the cap and the
-            // still-pending Call (same caller + call sequence), delivers the
-            // reply and consumes the Reply object (one-shot).
-            let slot = a0 as usize;
-            match  { sched::task_caps_mut(tid).get(slot) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+            // a0 = Reply cap CPtr in the caller's CSpace (or in the CSpace of
+            // the task named by a1, when a1 != 0: the reply cap is used by the
+            // task that owns it). The reply message comes from the caller's IPC
+            // buffer. Validates the still-pending Call (same caller+seq) and
+            // consumes the Reply object (one-shot).
+            let owner = if a1 != 0 && (a1 as usize) < sched::MAX_TASKS { a1 as usize } else { tid };
+            match cptr_cap_in(owner, a0) {
+                Some((_, c)) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Reply(rid) => {
-                        if sched::reply_via_obj(tid, rid, a1) { 0 } else { ERR_INVALID_STATE }
+                        let m = match ipc_load_msg(tid) { Ok(m) => m, Err(e) => return Some(e) };
+                        if sched::reply_via_obj_msg(tid, rid, m) { 0 } else { ERR_INVALID_STATE }
                     }
                     _ => ERR_INVALID_CAPABILITY,
                 },
@@ -284,7 +305,6 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Notification(id) => {
                         if c.rights.contains(crate::cap::Rights::WRITE)
-                            || c.rights.contains(crate::cap::Rights::WRITE)
                             || c.rights.contains(crate::cap::Rights::GRANT) {
                             sched::notify_bits_badged(id, bits, c.badge);
                             0
@@ -303,7 +323,6 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Notification(id) => {
                         if c.rights.contains(crate::cap::Rights::READ)
-                            || c.rights.contains(crate::cap::Rights::READ)
                             || c.rights.contains(crate::cap::Rights::GRANT) {
                             // Return the accumulated pending bits (seL4-style word)
                             // and, when the caller passes a badge out pointer in
@@ -334,7 +353,6 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                     crate::cap::ObjKind::Notification(id)
                         if c.rights.contains(crate::cap::Rights::READ)
                             || c.rights.contains(crate::cap::Rights::WRITE)
-                            || c.rights.contains(crate::cap::Rights::WRITE)
                             || c.rights.contains(crate::cap::Rights::GRANT) =>
                     {
                         crate::object::try_consume(id).unwrap_or(0)
@@ -344,52 +362,15 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                 None => ERR_INVALID_CAPABILITY,
             }
         }
-        OP_SEND_CAPS => {
-            // rdi=ep, rsi=word, rdx=user ptr to array of u64 cap slots, r10=count.
-            let ep = a0;
-            let word = a1;
-            let count = (a3 as usize).min(sched::MAX_XFER_CAPS);
-            let mut x = sched::CapXfer::empty();
-            // Read the caller's cap-slot array through its page tables.
-            let mut slots = [0u64; 16];
-            if count > 0 && !read_user_words(tid, a2, count, &mut slots) { return Some(ERR_FAILED_LOOKUP); }
-            for i in 0..count {
-                let slot = slots[i] as usize;
-                if let Some(c) = sched::task_caps_mut(tid).get(slot) {
-                    // seL4: transferring a capability over IPC requires the GRANT
-                    // right on the source capability (no amplification: the
-                    // receiver gets a cap no stronger than the source).
-                    if !c.rights.contains(crate::cap::Rights::GRANT) { return Some(ERR_MISSING_CAPABILITY); }
-                    // Capability transfer is a derivation too: record this cap's
-                    // parent so revoking the sender's cap revokes the received one.
-                    x.push(c);
-                }
-            }
-            sched::send_multi(tid, ep, word, x);
-            0
-        }
         OP_EP_NB_SEND => {
-            // a0 = Endpoint cap slot, a1 = word, a2 = optional cap slot (u64::MAX none).
-            let slot = a0 as usize;
-            let eid = match  { sched::task_caps_mut(tid).get(slot) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::Endpoint(x) => x,
-                    _ => return Some(ERR_INVALID_CAPABILITY),
-                },
-                None => return Some(ERR_INVALID_CAPABILITY),
+            // seL4 NBSend (invoked on an Endpoint cap): message from the IPC
+            // buffer; delivered only if a receiver is already waiting. Returns 0
+            // on delivery, 1 if not delivered (never queued).
+            let (eid, badge) = match ep_cptr(tid, a0, crate::cap::Rights::WRITE) {
+                Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY),
             };
-            let mut m = sched::Msg::one(a1);
-            if a2 != u64::MAX {
-                if let Some(c) =  { sched::task_caps_mut(tid).get(a2 as usize) } {
-                    // seL4 Grant rule: NBSend capability transfer requires GRANT
-                    // on the source capability (consistent with SYS_SEND /
-                    // SYS_SEND_CAPS / SYS_CALLV).
-                    if !c.rights.contains(crate::cap::Rights::GRANT) { return Some(ERR_MISSING_CAPABILITY); }
-                    m.xfer.push(c);
-                }
-            }
-            // Returns 0 on delivered, 1 if no receiver was waiting (not queued).
-            if sched::nb_send(tid, eid, m) { 0 } else { 1 }
+            let m = match ipc_load_msg(tid) { Ok(m) => m, Err(e) => return Some(e) };
+            if sched::nb_send_badged(tid, eid, badge, m) { 0 } else { 1 }
         }
         OP_EP_CANCEL_BADGED_SENDS => {
             // a0 = Endpoint cap slot, a1 = badge to cancel.

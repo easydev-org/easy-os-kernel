@@ -138,8 +138,13 @@ invocation”。
    src_index|src_depth<<32, rights[, badge]`；`CAP_M_COPY(target_tid)` 删除。
 6. [x] **Untyped_Retype seL4 签名**：`(type|size_bits<<32, root, node_index|node_depth<<32,
    node_offset, num_objects|untyped_offset<<32)`；删除旧的 `UNTYPED_RETYPE_INTO`。
-7. [x] **aarch64/riscv64 隔离**：aarch64 在 FEAT_PAN CPU 上开启 `SCTLR_EL1.PAN` + `SPAN=0`。
-8. [x] 验收：三架构 ktest 1008/875/918 PASS、0 warning；easyrt `base_linux_regress.sh`
+7. [x] **CPtr 寻址 + MessageInfo/MR/IPC buffer**：每个任务在内核映射一张 IPC buffer
+   （`IPC_BUF_VA`，共享 VSpace 线程 `+tid*0x1000`；`TCB_CAP_IPC_BUF` 查询 VA），
+   `SYS_SEND/SENDV/SEND_CAPS/RECVV/RECVV_NB/CALL/CALLV/CALL_TIMEOUT/REPLY/
+   REPLY_RECV/REPLY_RECV_REGS` 统一为 seL4 形态（a0 = 端点 CPtr；msgInfo + MR0..MR7 +
+   extraCaps CPtrs + badge 经 IPC buffer 传递），`SYS_WAIT` 用 Tcb cap 槽。
+8. [x] **aarch64/riscv64 隔离**：aarch64 在 FEAT_PAN CPU 上开启 `SCTLR_EL1.PAN` + `SPAN=0`。
+9. [x] 验收：三架构 ktest 1009/875/918 PASS、0 warning；easyrt `base_linux_regress.sh`
    `BASELINUX_ALL_PASS`、`abi_check.py` `ABI_CHECK_PASS`；文档更新。
 
 ---

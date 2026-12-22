@@ -63,7 +63,49 @@ results are untagged, so `is_err(v)` (`(v & 0xFFFF_FFFF_0000_0000) ==
 bound is passed (e.g. `SYS_SEND` cap slot, "any id" for `CAP_FIND`, "clear"
 for endpoint binding); it is never a failure return.
 
-## Core syscalls
+## IPC message model (seL4 CPtr + MessageInfo + IPC buffer)
+
+Every task has a **per-thread IPC buffer**: one 4 KiB page mapped by the kernel
+at `IPC_BUF_VA` (`0x80_3000_0000`, or `0x23_1000_0000` on riscv64) in the task's
+VSpace. Shared-VSpace threads (`TCB_THREAD_CREATE`) get distinct VAs
+(`IPC_BUF_VA + tid*0x1000`) so their buffers do not collide. The task's own Tcb
+capability reports the VA via `TCB_CAP_IPC_BUF` (36). Layout (u64 words):
+
+| Word | Meaning |
+|---|---|
+| 0 | `msgInfo` (`seL4_MessageInfo`: length[6:0], extraCaps[11:7], capsUnwrapped[15:12], label[51:16]) |
+| 2..9 | MR0..MR7 (message registers) |
+| 14..21 | extraCaps: CPtrs of capabilities transferred with the message |
+| 22 | receive badge (sender capability badge, 0 = none) |
+
+IPC syscalls take **capability CPtrs** (cap slots), never object ids, and carry
+their message through the IPC buffer (seL4 model):
+
+- `SYS_SEND` / `SYS_SENDV` / `SYS_SEND_CAPS` — all the same seL4 `Send`:
+  `a0 = endpoint CPtr`; the message is read from the caller's IPC buffer
+  (msgInfo, MRs, extraCaps). Transferring an extra cap requires `GRANT` on it.
+- `SYS_RECVV` — seL4 `Recv`: `a0 = endpoint CPtr`; the received message is
+  written into the caller's IPC buffer (msgInfo, MRs, extraCaps CPtrs, badge).
+- `SYS_RECVV_NB` — non-blocking `Recv`: returns 1 if a message was delivered
+  into the IPC buffer, 0 if none.
+- `SYS_CALL` / `SYS_CALLV` — seL4 `Call`: `a0 = endpoint CPtr`; send the
+  IPC-buffer message, block for the reply, and write the reply message into the
+  IPC buffer. Returns 0 or `ERR_PEER_DIED`.
+- `SYS_CALL_TIMEOUT` — `Call` with a deadline: `a0 = endpoint CPtr`,
+  `a1 = ticks`.
+- `SYS_REPLY` — seL4 `Reply`: reply with the IPC-buffer message to the caller
+  of the last received `Call` via the kernel one-shot reply binding.
+- `SYS_REPLY_RECV` — seL4 `ReplyRecv`: `a0 = endpoint CPtr`; reply with the
+  IPC-buffer message, then block receiving the next message on `a0` into the
+  IPC buffer.
+- `SYS_REPLY_RECV_REGS` — `ReplyRecv` with TCB register write-back:
+  `a0 = endpoint CPtr`, `a1 = regs ptr`, `a2 = regs count`.
+- `SYS_NOTIFY` / `SYS_WAIT_NOTIFY` / `SYS_NOTIFY_TRY` — Notification CPtr
+  (`a0`), bits (`a1` for Notify; optional badge out-pointer `a1` for Wait).
+- `SYS_WAIT` — `a0 = Tcb cap slot` of the task to wait on (seL4 capability
+  authority; no parentage). Returns its exit code.
+
+### Core syscalls
 
 | # | Name | Args | Returns |
 |---|---|---|---|
@@ -71,24 +113,24 @@ for endpoint binding); it is never a failure return.
 | 2 | `SYS_EXIT` | a0=exit code | (does not return) |
 | 3 | `SYS_YIELD` | — | 0 |
 | 4 | `SYS_SLEEP` | a0=ticks | 0 |
-| 5 | `SYS_SEND` | a0=ep, a1=word, a2=cap slot or `u64::MAX` | 0 |
-| 7 | `SYS_CALL` | a0=send_ep, a1=reply_ep, a2=word | reply word |
-| 8 | `SYS_REPLY` | a0=word | 0 / `ERR_INVALID_STATE` |
-| 9 | `SYS_REPLY_RECV` | a0=ep, a1=word | reply / recv result |
-| 10 | `SYS_SENDV` | a0=ep, a1=word ptr, a2=count | 0 |
-| 11 | `SYS_RECVV` | a0=ep, a1=out ptr, a2=want | nwords |
-| 12 | `SYS_RECVV_NB` | a0=ep, a1=out ptr, a2=want | nwords (0 = none) |
-| 13 | `SYS_CALL_TIMEOUT` | a0=send_ep, a1=reply_ep, a2=word, a3=ticks | reply / `ERR_TIMEOUT` / `ERR_PEER_DIED` |
-| 15 | `SYS_NOTIFY` | a0=notif cap, a1=bits | 0 / `ERR_MISSING_CAPABILITY` |
-| 16 | `SYS_WAIT_NOTIFY` | a0=notif cap | pending bits |
-| 17 | `SYS_NOTIFY_TRY` | a0=notif cap | pending bits (0 = none) |
+| 5 | `SYS_SEND` | a0=endpoint CPtr; message in IPC buffer | 0 |
+| 7 | `SYS_CALL` | a0=endpoint CPtr; message in IPC buffer | 0 / `ERR_PEER_DIED` |
+| 8 | `SYS_REPLY` | message in IPC buffer | 0 / `ERR_INVALID_STATE` |
+| 9 | `SYS_REPLY_RECV` | a0=endpoint CPtr; reply message in IPC buffer | 0 / ERR |
+| 10 | `SYS_SENDV` | alias of `SYS_SEND` (seL4 Send) | 0 |
+| 11 | `SYS_RECVV` | a0=endpoint CPtr; message written to IPC buffer | 0 / ERR |
+| 12 | `SYS_RECVV_NB` | a0=endpoint CPtr | 1 delivered / 0 none |
+| 13 | `SYS_CALL_TIMEOUT` | a0=endpoint CPtr, a1=ticks | 0 / `ERR_TIMEOUT` / `ERR_PEER_DIED` |
+| 15 | `SYS_NOTIFY` | a0=notif CPtr, a1=bits | 0 / `ERR_MISSING_CAPABILITY` |
+| 16 | `SYS_WAIT_NOTIFY` | a0=notif CPtr, a1=badge out ptr (0=skip) | pending bits |
+| 17 | `SYS_NOTIFY_TRY` | a0=notif CPtr | pending bits (0 = none) |
 | 18 | `SYS_SELF` | — | caller tid |
-| 19 | `SYS_INVOKE` | a0=slot\|method<<32, a1..a4 | method result |
+| 19 | `SYS_INVOKE` | a0=slot\|method<<32, a1..a5 | method result |
 | 21 | `SYS_CONSOLE_PUT` | a0=byte | 0 |
-| 23 | `SYS_WAIT` | a0=child tid | exit code |
-| 24 | `SYS_SEND_CAPS` | a0=ep, a1=word, a2=slot ptr, a3=count | 0 |
-| 25 | `SYS_CALLV` | a0=CallDesc ptr | reply nwords |
-| 26 | `SYS_REPLY_RECV_REGS` | a0=recv_ep, a1=reply word, a2=out ptr, a3=want\|regs_n<<16, a4=regs ptr (0=none) | nwords; writes badge at out[want] |
+| 23 | `SYS_WAIT` | a0=Tcb cap slot | exit code |
+| 24 | `SYS_SEND_CAPS` | alias of `SYS_SEND` (seL4 Send) | 0 |
+| 25 | `SYS_CALLV` | alias of `SYS_CALL` (seL4 Call) | 0 / ERR |
+| 26 | `SYS_REPLY_RECV_REGS` | a0=endpoint CPtr, a1=regs ptr, a2=regs count | 0 / ERR |
 
 ## INVOKE methods
 

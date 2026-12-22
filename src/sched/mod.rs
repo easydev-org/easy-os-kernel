@@ -102,6 +102,11 @@ pub struct Task {
     /// (which uses the bootstrap stack). Task creation thus consumes untyped
     /// memory rather than a pre-committed static array.
     pub kstack_phys: u64,
+    /// Physical frame backing this task's per-thread IPC buffer and the user
+    /// VA it is mapped at (seL4 IPC buffer). Shared-VSpace threads get distinct
+    /// VAs (IPC_BUF_VA + tid*0x1000) so their buffers do not collide.
+    pub ipcbuf_phys: u64,
+    pub ipcbuf_va: u64,
     pub kctx: u64, // saved kernel RSP while switched out
     pub entry: u64,
     pub user_rsp: u64,
@@ -130,6 +135,10 @@ pub struct Task {
     pub pend_cap: Cap,
     pub pend_caps: CapXfer,
     pub last_recv_slot: i16, // slot of the most recently received transferred cap
+    /// All capability slots installed by the last received message (seL4
+    /// extraCaps; written into the receiver's IPC buffer extraCaps area).
+    pub recv_cap_slots: [u16; MAX_XFER_CAPS],
+    pub recv_cap_n: u8,
     pub last_badge: u64, // badge of the most recently received message's sender
     /// One-shot REPLY CAPABILITY (seL4 `tcbReply`): set when the last received
     /// message came from a Call. It is the server's authority to reply to exactly
@@ -260,6 +269,8 @@ impl Task {
             pcid: 0,
             kstack_top: 0,
             kstack_phys: 0,
+            ipcbuf_phys: 0,
+            ipcbuf_va: 0,
             kctx: 0,
             entry: 0,
             user_rsp: 0,
@@ -277,6 +288,8 @@ impl Task {
             pend_cap: crate::cap::EMPTY_CAP,
             pend_caps: EMPTY_XFER,
             last_recv_slot: -1,
+            recv_cap_slots: [0; MAX_XFER_CAPS],
+            recv_cap_n: 0,
             last_badge: 0,
             pending_reply_to: -1,
             pending_reply_ep: 0,
@@ -2135,6 +2148,7 @@ pub fn reclaim_dead() {
             // A task bound to a retyped TCB object uses the object's untyped-backed
             // kernel stack; the untyped owns those pages, so do not free them here.
             if t.tcb_obj == 0 { free_kstack(t.kstack_phys); }
+            free_ipc_buffer(t);
             reset_task_slot(i, t);
         }
     }
@@ -2172,23 +2186,26 @@ pub const MSG_WORDS: usize = 8;
 #[allow(dead_code)]
 pub const MR_COUNT: usize = 4;
 
-/// seL4-compatible MessageInfo word: bits 12..7 = label (6 bits),
-/// bits 6..0 = length (7 bits), bits 12..7=label? Standard seL4 layout:
-/// [12..7] label, [6..0] length, [19..20] extraCaps, [31..21] capsUnwrapped,
-/// remaining bits unused. `extraCaps` at bits 17..12 (seL4 32-bit MessageInfo:
-/// length[6:0], extraCaps[12:7], capUnwrapped[15:13], label[51:16] in 64-bit).
-#[allow(dead_code)]
+/// seL4 `seL4_MessageInfo` word layout (64-bit):
+///   bits  6..0  : length (number of message registers in the message)
+///   bits 11..7  : extraCaps (number of extra capabilities in the IPC buffer)
+///   bits 15..12 : capsUnwrapped
+///   bits 51..16 : label
 #[derive(Clone, Copy, Debug)]
 pub struct MessageInfo(pub u64);
-#[allow(dead_code)]
 impl MessageInfo {
     #[inline] pub const fn new(label: u64, length: u64, extra_caps: u64) -> Self {
-        MessageInfo((label << 16) | (extra_caps << 7) | (length & 0x7f))
+        MessageInfo(((label & 0xffff_ffff_ffff) << 16) | ((extra_caps & 0x1f) << 7) | (length & 0x7f))
     }
-    #[inline] pub const fn label(self) -> u64 { (self.0 >> 16) & 0xffff_ffff_ff }
+    #[inline] pub const fn label(self) -> u64 { (self.0 >> 16) & 0xffff_ffff_ffff }
     #[inline] pub const fn length(self) -> u64 { self.0 & 0x7f }
     #[inline] pub const fn extra_caps(self) -> u64 { (self.0 >> 7) & 0x1f }
-    #[inline] pub const fn caps_unwrapped(self) -> u64 { (self.0 >> 12) & 0x7 }
+    #[allow(dead_code)]
+    #[inline] pub const fn caps_unwrapped(self) -> u64 { (self.0 >> 12) & 0xf }
+    #[allow(dead_code)]
+    #[inline] pub const fn set_caps_unwrapped(self, n: u64) -> Self {
+        MessageInfo((self.0 & !(0xf << 12)) | ((n & 0xf) << 12))
+    }
     #[inline] pub const fn raw(self) -> u64 { self.0 }
 }
 /// Per-endpoint wait queues: blocked senders and blocked receivers. A real
@@ -2211,6 +2228,7 @@ pub struct CapXfer {
     pub n: usize,
 }
 impl CapXfer {
+    #[allow(dead_code)]
     pub const fn empty() -> Self {
         CapXfer { caps: [crate::cap::EMPTY_CAP; MAX_XFER_CAPS], n: 0 }
     }
@@ -2223,19 +2241,38 @@ impl CapXfer {
 }
 const EMPTY_XFER: CapXfer = CapXfer { caps: [crate::cap::EMPTY_CAP; MAX_XFER_CAPS], n: 0 };
 
-/// Per-thread IPC buffer (seL4 style): mapped at IPC_BUF_VA in the task's
-/// VSpace. Word 0 = MessageInfo; words 1..=MR_COUNT = message registers;
-/// words 5.. = user data area (badge, extra caps/words).
-#[allow(dead_code)]
+/// Per-thread IPC buffer (seL4 style): one 4 KiB page mapped at IPC_BUF_VA in
+/// every task's VSpace. Layout (u64 words, matching seL4's seL4_IPCBuffer):
+///   word 0        : msgInfo (MessageInfo)
+///   word 1        : msgInfo after the last receive (delivered MessageInfo)
+///   words 2..6    : MR0..MR3 (inline message registers, MR_COUNT = 4)
+///   words 6..14   : user data area (scratch for the thread's own use)
+///   words 14..   : extra capability CPtrs (extraCaps slots, up to 8)
+///   word 14+8     : receive badge (sender's capability badge; 0 = none)
+#[cfg(target_arch = "riscv64")]
+pub const IPC_BUF_VA: u64 = 0x23_1000_0000;
+#[cfg(not(target_arch = "riscv64"))]
 pub const IPC_BUF_VA: u64 = 0x80_3000_0000;
 #[allow(dead_code)]
 pub const IPC_BUF_WORDS: usize = 512;
+/// Word index of msgInfo in the IPC buffer (written by the sender before
+/// Send/Call and overwritten by the kernel with the delivered MessageInfo on
+/// Recv/Call).
+pub const IPC_MSGINFO: usize = 0;
+/// Word index of MR0 in the IPC buffer (MR0..MR7 occupy words 2..10).
+pub const IPC_MR0: usize = 2;
+/// Word index of the first extra-capability CPtr (words 14..22).
+pub const IPC_EXTRA_CAPS: usize = 14;
+/// Word index where the receive badge is written.
+pub const IPC_RECV_BADGE: usize = IPC_EXTRA_CAPS + MAX_XFER_CAPS;
 
 /// A multi-word IPC message plus any transferred capabilities.
 #[derive(Clone, Copy)]
 pub struct Msg {
     pub words: [u64; MSG_WORDS],
     pub len: usize,
+    /// seL4 MessageInfo label (opcode / message tag).
+    pub label: u64,
     pub xfer: CapXfer,
     /// seL4-style delivery badge: the badge of the endpoint capability the sender
     /// used to address the receiver. Lets one server endpoint demultiplex many
@@ -2250,12 +2287,12 @@ pub struct Msg {
 }
 impl Msg {
     pub const fn empty() -> Self {
-        Msg { words: [0; MSG_WORDS], len: 0, xfer: EMPTY_XFER, badge: 0, reply_to: -1, reply_ep: 0 }
+        Msg { words: [0; MSG_WORDS], len: 0, label: 0, xfer: EMPTY_XFER, badge: 0, reply_to: -1, reply_ep: 0 }
     }
     pub fn one(word: u64) -> Self {
         let mut w = [0u64; MSG_WORDS];
         w[0] = word;
-        Msg { words: w, len: 1, xfer: EMPTY_XFER, badge: 0, reply_to: -1, reply_ep: 0 }
+        Msg { words: w, len: 1, label: 0, xfer: EMPTY_XFER, badge: 0, reply_to: -1, reply_ep: 0 }
     }
 }
 

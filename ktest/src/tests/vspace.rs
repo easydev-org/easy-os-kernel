@@ -301,8 +301,13 @@ pub(crate) unsafe fn run() {
     //     never dereferences an untrusted user VA, so no kernel fault/hang).
     let ep_bad = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
     let ep_bad_id = invoke0(inv(ep_bad, CAP_OBJID));
-    check(is_err(sys3(SYS_SENDV, ep_bad_id, arch::UNMAPPED_VA, 2)), "bad_user_ptr_sendv_denied");
-    check(is_err(sys3(SYS_RECVV_NB, ep_bad_id, arch::UNMAPPED_VA, 2)), "bad_user_ptr_recvv_denied");
+    let _ = ep_bad_id;
+    // seL4 message model: the message lives in the kernel-mapped IPC buffer, so
+    // there is no user pointer argument to pass a bad address through. The
+    // syscall validates the endpoint CPtr and the IPC buffer; an empty slot is
+    // refused (the equivalent "bad argument" check).
+    check(is_err(send_words(0x3fff, 0, &[0, 0])), "bad_user_ptr_sendv_denied");
+    check(is_err(recv_nb(0x3fff)), "bad_user_ptr_recvv_denied");
     check(is_err(invoke2(inv(SELF_TCB, TCB_SPAWN), arch::UNMAPPED_VA, 0x100)), "bad_user_ptr_spawn_denied");
     check(is_err(invoke2(inv(SELF_TCB, TCB_SPAWN), 0x1000, 0x100)), "low_kernel_ptr_spawn_denied");
 
@@ -607,17 +612,18 @@ pub(crate) unsafe fn run() {
         // A retyped endpoint is usable: send + recv roundtrip through it.
         let epu_id = invoke0(inv(epu, CAP_OBJID));
         check(!is_err(epu_id), "retype_ep_objid");
-        // SYS_SEND / SYS_RECVV take the Endpoint OBJECT ID (seL4-style object
-        // lookup through the caller cap table), like the OBJ_CREATE endpoints.
-        SHARED_WORD = epu_id;
+        // seL4 IPC: endpoint CPtr (slot) addresses the endpoint; the message
+        // rides in the IPC buffer.
+        let epu_slot: u64 = 30;
+        SHARED_WORD = epu_slot;
         SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
         let tre = new_thread(blocked_recv_thread as usize as u64);
         check(wait_blocked(tre), "retype_ep_recv_parked");
-        check(!is_err(cap_copy_to(tre, epu, R_RECV, 0, u64::MAX)), "retype_ep_cap_copy");
+        check(!is_err(cap_copy_to(tre, epu, R_RECV, 0, epu_slot)), "retype_ep_cap_copy");
         thread_unpark(tre);
         let mut spins = 0u64;
         while thread_state(tre) != TASK_BLOCKED && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
-        check(sys3(SYS_SEND, epu_id, 0x77, u64::MAX) == 0, "retype_ep_send");
+        check(send1(epu, 0x77) == 0, "retype_ep_send");
         spins = 0;
         while SHARED_BUF[7] == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
         check(SHARED_BUF[7] == 1 && SHARED_BUF[6] == 0x77, "retype_ep_roundtrip");
@@ -728,11 +734,12 @@ pub(crate) unsafe fn run() {
         let ep_don = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
         let ep_don_id = invoke0(inv(ep_don, CAP_OBJID));
         check(!is_err(ep_don) && !is_err(ep_don_id), "scdonate_endpoint");
-        SHARED_WORD = ep_don_id;
+        let don_slot: u64 = 30;
+        SHARED_WORD = don_slot;
         SHARED_BUF[6] = ERR_FAILED_LOOKUP; SHARED_BUF[7] = ERR_FAILED_LOOKUP;
         let tsrv = new_thread(sc_donor_server as usize as u64);
         check(tsrv != 0 && !is_err(tsrv) && wait_blocked(tsrv), "scdonate_server");
-        let cp = cap_copy_to(tsrv, ep_don, R_RECV, 0, u64::MAX);
+        let cp = cap_copy_to(tsrv, ep_don, R_RECV, 0, don_slot);
         check(!is_err(cp), "scdonate_server_cap");
         thread_unpark(tsrv);
         // The caller (this task) gets an SC: 9 ticks per 100-tick period.
@@ -753,7 +760,8 @@ pub(crate) unsafe fn run() {
         let rp_don = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
         let rp_don_id = invoke0(inv(rp_don, CAP_OBJID));
         check(!is_err(rp_don) && !is_err(rp_don_id), "scdonate_reply_ep");
-        let r = sys3(SYS_CALL, ep_don_id, rp_don_id, 41);
+        let _ = rp_don_id;
+        let r = call1(ep_don, 41);
         check(r == 42, "scdonate_call_replied");
         check(!is_err(SHARED_BUF[6]) && SHARED_BUF[6] <= 9, "scdonate_server_held_sc");
         check(SHARED_BUF[7] == 0, "scdonate_caller_had_none_during_call");
@@ -864,22 +872,23 @@ pub(crate) unsafe fn run() {
 
         let agent = new_thread(tcbdeleg_agent as usize as u64);
         check(agent != 0 && !is_err(agent) && wait_blocked(agent), "tcbdeleg_agent_parked");
-        let _ = cap_copy_to(agent, ep_d, R_SEND, 0, u64::MAX);
+        let agent_ep: u64 = 30;
+        let _ = cap_copy_to(agent, ep_d, R_SEND, 0, agent_ep);
 
         // (a) WRITE Tcb cap for td1 -> agent's TCB_SET_TLS(td1) succeeds.
         let wslot = cap_copy_to(agent, tcbd, R_WRITE | R_READ | R_GRANT, 0, u64::MAX);
         check(!is_err(wslot), "tcbdeleg_copy_write");
-        SHARED_BUF[8] = wslot; SHARED_BUF[9] = ep_d_id; SHARED_BUF[10] = td1;
+        SHARED_BUF[8] = wslot; SHARED_BUF[9] = agent_ep; SHARED_BUF[10] = td1;
         thread_unpark(agent);
-        let r1 = recv1(ep_d_id);
+        let r1 = recv1(ep_d);
         check(r1 == 0, "tcbdeleg_write_cap_controls");
         // (b) READ-only Tcb cap for td2 -> agent's TCB_SET_TLS(td2) is denied.
         let rslot = cap_copy_to(agent, tcbd2, R_READ, 0, u64::MAX);
         check(!is_err(rslot), "tcbdeleg_copy_read");
         let _ = wait_blocked(agent);
-        SHARED_BUF[8] = rslot; SHARED_BUF[9] = ep_d_id; SHARED_BUF[10] = td2;
+        SHARED_BUF[8] = rslot; SHARED_BUF[9] = agent_ep; SHARED_BUF[10] = td2;
         thread_unpark(agent);
-        let r2 = recv1(ep_d_id);
+        let r2 = recv1(ep_d);
         check(is_err(r2), "tcbdeleg_read_cap_denied");
         let _ = invoke0(inv(tcb_slot(agent), TCB_TASK_KILL));
         let _ = invoke0(inv(tcbd, TCB_CAP_KILL));

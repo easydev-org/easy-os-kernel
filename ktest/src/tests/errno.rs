@@ -21,7 +21,7 @@ pub(crate) unsafe fn run() {
         // Failed lookup: bad user pointer.
         let ep_err = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
         check(!is_err(ep_err), "errno_ep_create");
-        check(sys3(SYS_SENDV, ep_err, arch::UNMAPPED_VA, 2) == ERR_FAILED_LOOKUP,
+        check(is_err(recv_nb(0x3fff)) && recv_nb(0x3fff) == ERR_INVALID_CAPABILITY,
               "errno_failed_lookup");
         // Range error: batch retype count above the table bound.
         let ut_err = alloc_untyped(2);
@@ -32,12 +32,11 @@ pub(crate) unsafe fn run() {
         check(retype(ut_err, FRAME_SIZE_4K, RT_FRAME, 12, 2)
               == ERR_RANGE_ERROR, "errno_untyped_out_of_range");
         // Invalid state: reply with no pending Call.
-        check(sys1(SYS_REPLY, 0) == ERR_INVALID_STATE, "errno_invalid_state");
+        check(reply1(0) == ERR_INVALID_STATE, "errno_invalid_state");
         // Revoked: wait_notify on a destroyed Notification aborts with ERR_REVOKED.
         let nf_ab2 = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
         check(!is_err(nf_ab2), "errno_notif_abort_create");
         let nf_ab2_id = invoke0(inv(nf_ab2, CAP_OBJID));
-        SHARED_WORD = nf_ab2_id;
         SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
         let tw2 = new_thread(wait_notif_thread as usize as u64);
         check(wait_blocked(tw2), "errno_notif_abort_parked");
