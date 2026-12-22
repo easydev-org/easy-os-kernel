@@ -83,25 +83,25 @@
 目标：把巨型单文件分发拆成可维护的对象模块，贴近 seL4 的“薄 API 层 + 每对象
 invocation”。
 
-- [ ] **拆分 `src/syscall.rs`**
+- [x] **拆分 `src/syscall.rs`**
   - 保留 `dispatch()`（核心 syscall 分派）与 `invoke()`（`(kind, method)` 路由）；
   - 将 `op()` 的 175 个臂按对象移到 `src/invoke/{ipc,cap,cnode,tcb,vspace,
     frame,untyped,sched,irq,vcpu,ept,iommu,pagetable,device,region}.rs`；
   - 每个模块只暴露 `pub fn dispatch(tid, slot, a1..a4) -> u64`。
-- [ ] **拆分 `src/object.rs`**（3,129 行）
+- [x] **拆分 `src/object.rs`**（3,129 行）
   - `object/table.rs`（Entry/OBJS/ubits/rframes/epq 等表管理）
   - `object/untyped.rs`（retype/split/revoke）
   - `object/frame.rs` / `object/vspace.rs` / `object/tcb.rs` / `object/irq.rs`
     / `object/notify.rs` / `object/cnode.rs` / `object/virt.rs`（Vcpu/Ept/Iommu/PageTable）
-- [ ] **拆分 `src/sched.rs` + `src/sched/ipc_block.rs`**
+- [x] **拆分 `src/sched.rs` + `src/sched/ipc_block.rs`**
   - 调度器（runqueue/domain/switch/shootdown）与 IPC（endpoint/notification/reply）分离，
     每块不超过 ~1,000 行。
-- [ ] **架构层收敛**
+- [x] **架构层收敛（第一轮）**
   - 抽公共启动骨架（`arch/aarch64/main.rs` 与 `riscv64/main.rs` 约 537 行重复 diff）；
   - 把共享核心里的 36 处 `cfg(target_arch)` 与 x86 专属调用
     （`paging::read_cr3/flush_current_tlb/map_mmio_user_rw`、`cpu::PCID_ENABLED/XSAVE_ENABLED`）
     收进 `Arch` trait 或 `arch/interface.rs`。
-- [ ] **ktest 拆分**：把 4,604 行单文件拆为 `ktest/src/tests/*.rs`（按对象/子系统），
+- [x] **ktest 拆分**：把 4,604 行单文件拆为 `ktest/src/tests/*.rs`（按对象/子系统），
   保持输出格式与现有 1,031 个 check 不变。
 - 验收：三架构 ktest 通过数不下降；`syscall.rs` < 600 行；`op()` 巨型函数消失；
   `cargo build` 告警清零（或 <20）。
