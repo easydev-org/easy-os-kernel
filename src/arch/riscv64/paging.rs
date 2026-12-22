@@ -375,9 +375,64 @@ pub unsafe fn load_cr3_pcid(pml4: u64, _pcid: u16) { load_cr3(pml4) }
 pub fn cr3_value(pml4: u64, _pcid: u16) -> u64 { pml4 }
 pub const CR3_NOFLUSH: u64 = 1 << 63;
 pub unsafe fn invpcid_single(_pcid: u16) {}
-pub fn free_user_space(_pml4: u64) {}
-pub fn probe_mapping(_pml4: u64, _vaddr: u64) -> Option<u64> { None }
-pub fn probe_pte(_pml4: u64, _vaddr: u64) -> Option<u64> { None }
+/// Free the Sv39 page-table tree of a dying VSpace (L2 root, L1/L0 tables).
+/// Leaf frames are owned by Frame/SharedPage/SharedRegion/Untyped objects and
+/// are never freed here (seL4: VSpace does not own mapped frames); legacy
+/// task-owned image/stack frames are freed unless an object owns them.
+pub fn free_user_space(pml4: u64) {
+    if pml4 == 0 { return; }
+    let owned = crate::object::owned_frame_ranges();
+    let clock_frame = crate::clock::phys();
+    unsafe {
+        for i2 in 0..ENTRIES {
+            let e2 = read_entry(pml4, i2);
+            if e2 & V == 0 || e2 & (R | W | X) != 0 { continue; }
+            let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+            for i1 in 0..ENTRIES {
+                let e1 = read_entry(l1, i1);
+                if e1 & V == 0 || e1 & (R | W | X) != 0 { continue; }
+                let l0 = ((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+                for i0 in 0..ENTRIES {
+                    let e0 = read_entry(l0, i0);
+                    if e0 & V == 0 || e0 & (R | W | X) == 0 { continue; }
+                    let fr = ((e0 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+                    // Kernel identity map lives in L2[0..4] (i2 < 4): never free.
+                    if i2 >= 4 && fr != clock_frame && !crate::object::frame_in_ranges(&owned, fr) {
+                        crate::pmm::free_frame(fr);
+                    }
+                }
+                crate::pmm::free_frame(l0);
+            }
+            crate::pmm::free_frame(l1);
+        }
+        crate::pmm::free_frame(pml4);
+    }
+}
+
+/// Physical page mapped at `vaddr` (page base), or None if unmapped.
+pub fn probe_mapping(pml4: u64, vaddr: u64) -> Option<u64> {
+    probe_paddr(pml4, vaddr).map(|p| p & !0xfff)
+}
+
+/// Raw leaf PTE covering `vaddr` (includes permission bits), or None.
+pub fn probe_pte(pml4: u64, vaddr: u64) -> Option<u64> {
+    let i2 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 21) & 0x1ff) as usize;
+    let i0 = ((vaddr >> 12) & 0x1ff) as usize;
+    unsafe {
+        let e2 = read_entry(pml4, i2);
+        if e2 & V == 0 { return None; }
+        if e2 & (R | W | X) != 0 { return Some(e2); }
+        let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+        let e1 = read_entry(l1, i1);
+        if e1 & V == 0 { return None; }
+        if e1 & (R | W | X) != 0 { return Some(e1); }
+        let l0 = ((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+        let e0 = read_entry(l0, i0);
+        if e0 & V == 0 { return None; }
+        Some(e0)
+    }
+}
 
 /// Non-allocating walk to the L0 leaf entry for `vaddr`.
 unsafe fn walk_leaf(root: u64, vaddr: u64) -> Option<(u64, usize)> {

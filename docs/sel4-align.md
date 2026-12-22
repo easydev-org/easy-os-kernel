@@ -66,6 +66,11 @@ authority-model alignment with seL4 in the kernel repository, verified by
   system registers, routes SPIs via GICD_IROUTER, sends SGIs via
   ICC_SGI0R_EL1, and routes FIQ vector slots to the IRQ handler (GICv3 group 0
   interrupts arrive as FIQ). GICv2 path unchanged; ktest passes on both.
+- **aarch64/riscv64 VSpace teardown + probes**: `free_user_space` now walks
+  and frees the page-table tree on aarch64 (L0..L3) and riscv64 (L2..L0) —
+  leaf frames are never freed (owned by Frame/SharedPage/SharedRegion/Untyped
+  objects), only table frames, fixing a table leak on every VSpace destroy;
+  `probe_mapping`/`probe_pte` are implemented on both arches.
 - **Multi-arch device IRQ delivery**: the DTB `interrupts` property is parsed
   into the platform slot table (`slot_irq`), `Device` caps expose their line
   via `DEVICE_M_IRQ` (12), and `IRQHandler_BindNotification` routes the line
