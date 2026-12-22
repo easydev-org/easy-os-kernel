@@ -154,6 +154,7 @@ const VSPACE_SPLIT: u32 = 14;
 const VSPACE_MAP_RANGE: u32 = 15;
 const VSPACE_UNMAP_RANGE: u32 = 16;
 const VSPACE_PROTECT_RANGE: u32 = 17;
+const VSPACE_PT_AT: u32 = 18;
 const FRAME_MAP: u32 = 10;
 const FRAME_UNMAP: u32 = 11;
 const PAGE_MAP: u32 = 10;
@@ -4198,6 +4199,25 @@ unsafe fn main() -> ! {
         check(invoke1(inv(child_pt, PT_ENTRY), va + 0x1000) == 0, "pt_leaf_cleared");
         check(invoke1(inv(root_pt, PT_UNMAP), va) == 1, "pt_unmap_child");
         check(invoke1(inv(root_pt, PT_ENTRY), va) == 0, "pt_child_cleared");
+        // VSpace/PageTable split hook: locate a VSpace's lower page tables.
+        {
+            let vs_pt = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
+            let fr_pt2 = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+            check(vs_pt != u64::MAX && fr_pt2 != u64::MAX, "vspace_pt_at_objs");
+            let pva = arch::TEST_VA + 0x40_000;
+            check(invoke3(inv(vs_pt, VSPACE_MAP), fr_pt2, pva, R_READ | R_WRITE) == 0, "vspace_pt_at_map");
+            let l0 = invoke2(inv(vs_pt, VSPACE_PT_AT), 0, pva);
+            let l1 = invoke2(inv(vs_pt, VSPACE_PT_AT), 1, pva);
+            let l2 = invoke2(inv(vs_pt, VSPACE_PT_AT), 2, pva);
+            let l3 = invoke2(inv(vs_pt, VSPACE_PT_AT), 3, pva);
+            check(l0 != u64::MAX && l1 != u64::MAX && l2 != u64::MAX, "vspace_pt_at_tables");
+            check(l3 != u64::MAX, "vspace_pt_at_leaf_table");
+            check(invoke2(inv(vs_pt, VSPACE_PT_AT), 4, pva) == u64::MAX, "vspace_pt_at_bad_level");
+            // Unmapped vaddr: no lower table exists at leaf level.
+            let none = invoke2(inv(vs_pt, VSPACE_PT_AT), 3, arch::TEST_VA + 0x7ff_000);
+            check(none == u64::MAX, "vspace_pt_at_unmapped");
+            let _ = invoke0(inv(vs_pt, CAP_DELETE));
+        }
         // READ-only cap cannot map/unmap/setlevel.
         let pt_ro = invoke2(inv(root_pt, CAP_DERIVE), R_READ, 0);
         check(pt_ro != u64::MAX, "pt_ro_derive");

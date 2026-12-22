@@ -72,6 +72,31 @@ fn emergency_table() -> u64 {
     }
 }
 
+/// Physical address of the page-table page at `level` (0=PML4, 1=PDPT, 2=PD,
+/// 3=PT) that covers `vaddr` in `pml4`, or None when that level does not exist
+/// (or a huge leaf stops the walk). Used to expose a VSpace's lower tables as
+/// PageTable capabilities (seL4-style VSpace/PageTable split).
+pub fn pt_table_at(pml4: u64, level: u64, vaddr: u64) -> Option<u64> {
+    if pml4 == 0 { return None; }
+    let i4 = PageTable::idx(vaddr, 3);
+    let i3 = PageTable::idx(vaddr, 2);
+    let i2 = PageTable::idx(vaddr, 1);
+    unsafe {
+        if level == 0 { return Some(pml4); }
+        let e4 = *((pml4 as *const u64).add(i4));
+        if e4 & PTE_PRESENT == 0 { return None; }
+        let pdpt = e4 & !0xfff;
+        if level == 1 { return Some(pdpt); }
+        let e3 = *((pdpt as *const u64).add(i3));
+        if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 { return None; }
+        let pd = e3 & !0xfff;
+        if level == 2 { return Some(pd); }
+        let e2 = *((pd as *const u64).add(i2));
+        if e2 & PTE_PRESENT == 0 || e2 & PTE_HUGE != 0 { return None; }
+        Some(e2 & !0xfff)
+    }
+}
+
 /// A new address space: identity-map low 1 GiB with 2 MiB huge pages (kernel
 /// region, supervisor only), which is enough for the kernel + heap + PMM.
 pub fn new_kernel_space() -> u64 {

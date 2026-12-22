@@ -6,9 +6,9 @@ authority-model alignment with seL4 in the kernel repository, verified by
 
 | target | accelerator | ktest |
 |---|---|---|
-| x86_64 | KVM | 919 PASS |
-| aarch64 | TCG (virt, secure=on) | 790 PASS (EL1) / 829 PASS (EL2, virtualization=on) |
-| riscv64 | TCG (virt) | 830 PASS |
+| x86_64 | KVM | 926 PASS |
+| aarch64 | TCG (virt, secure=on) | 796 PASS (EL1) / 835 PASS (EL2, virtualization=on) |
+| riscv64 | TCG (virt) | 820 PASS |
 
 ## Done
 
@@ -110,6 +110,12 @@ authority-model alignment with seL4 in the kernel repository, verified by
   system registers, routes SPIs via GICD_IROUTER, sends SGIs via
   ICC_SGI0R_EL1, and routes FIQ vector slots to the IRQ handler (GICv3 group 0
   interrupts arrive as FIQ). GICv2 path unchanged; ktest passes on both.
+- **VSpace/PageTable split hook**: `VSPACE_M_PT_AT(18)` on a VSpace capability
+  returns the physical address of the page-table page at a requested level
+  (0=root..3=PT) covering a vaddr, on all three architectures
+  (`arch::pt_table_at`). Ring 3 can now locate and inspect the lower tables
+  the kernel built for a VSpace (the explicit PageTable objects above are the
+  capability side of the same split).
 - **PageTable objects** (seL4-style explicit paging-structure capabilities):
   `src/pagetable.rs` + `ObjType::PageTable`/`ObjKind::PageTable` (kind tag
   19, retypable from Untyped RT=12). A PageTable object owns one zeroed

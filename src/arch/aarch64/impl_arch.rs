@@ -48,6 +48,7 @@ impl Arch for AArch64 {
     fn new_kernel_space() -> u64 { crate::arch::aarch64::paging::new_kernel_space() }
     fn read_space() -> u64 { crate::arch::aarch64::paging::read_cr3() }
     fn free_user_space(space: u64) { crate::arch::aarch64::paging::free_user_space(space) }
+    fn pt_table_at(space: u64, level: u64, vaddr: u64) -> Option<u64> { crate::arch::aarch64::paging::pt_table_at(space, level, vaddr) }
 
     fn region_va_base() -> u64 { crate::arch::aarch64::user::REGION_VA_BASE }
     fn tlb_flush_all() { unsafe { core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack)); } }

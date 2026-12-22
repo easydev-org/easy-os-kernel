@@ -312,6 +312,29 @@ pub unsafe fn load_cr3_pcid(pml4: u64, _pcid: u16) { load_cr3(pml4) }
 pub fn cr3_value(pml4: u64, _pcid: u16) -> u64 { pml4 }
 pub const CR3_NOFLUSH: u64 = 1 << 63;
 pub unsafe fn invpcid_single(_pcid: u16) {}
+/// Physical address of the page-table page at `level` (0=L0 root, 1=L1,
+/// 2=L2, 3=L3) covering `vaddr`, or None when absent / a block leaf stops it.
+pub fn pt_table_at(root: u64, level: u64, vaddr: u64) -> Option<u64> {
+    if root == 0 { return None; }
+    if level == 0 { return Some(root); }
+    let i0 = ((vaddr >> 39) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i2 = ((vaddr >> 21) & 0x1ff) as usize;
+    unsafe {
+        let e0 = read_entry(root, i0);
+        if e0 & D_VALID == 0 || (e0 & D_TABLE) == 0 { return None; }
+        let l1 = e0 & 0x0000_FFFF_FFFF_F000;
+        if level == 1 { return Some(l1); }
+        let e1 = read_entry(l1, i1);
+        if e1 & D_VALID == 0 || (e1 & D_TABLE) == 0 { return None; }
+        let l2 = e1 & 0x0000_FFFF_FFFF_F000;
+        if level == 2 { return Some(l2); }
+        let e2 = read_entry(l2, i2);
+        if e2 & D_VALID == 0 || (e2 & D_TABLE) == 0 { return None; }
+        Some(e2 & 0x0000_FFFF_FFFF_F000)
+    }
+}
+
 /// Free the L0..L3 page-table tree of a dying VSpace. Leaf frames are NOT
 /// freed here: they are owned by Frame/SharedPage/SharedRegion/Untyped objects
 /// (seL4: VSpace does not own mapped frames). Only the table frames (L0 root,

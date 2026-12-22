@@ -197,6 +197,12 @@ pub const VSPACE_M_UNMAP_RANGE: u32 = 16;
 /// pages, a3 = new rights. ONE synchronous TLB shootdown for the range; pages
 /// that are not mapped are skipped. Returns the number of pages changed.
 pub const VSPACE_M_PROTECT_RANGE: u32 = 17;
+/// Query a VSpace's paging structure: (level 0..3, vaddr) -> physical address
+/// of the page-table page at that level covering vaddr, or u64::MAX when the
+/// table does not exist (or a huge leaf stops the walk). This is the
+/// VSpace/PageTable split hook: ring 3 can locate the lower tables the kernel
+/// built (seL4 PageTable_Map/Unmap work through PageTable capabilities).
+pub const VSPACE_M_PT_AT: u32 = 18;
 pub const FRAME_M_MAP: u32 = 10;
 pub const FRAME_M_UNMAP: u32 = 11;
 pub const UNTYPED_M_RETYPE: u32 = 10;
@@ -388,6 +394,7 @@ pub const OP_VSPACE_UNMAP_FRAME: u64 = 147;
 pub const OP_VSPACE_MAP_RANGE: u64 = 212;
 pub const OP_VSPACE_UNMAP_RANGE: u64 = 213;
 pub const OP_VSPACE_PROTECT_RANGE: u64 = 214;
+pub const OP_VSPACE_PT_AT: u64 = 241;
 pub const OP_TCB_READ_REGS: u64 = 148;
 pub const OP_TCB_WRITE_REGS: u64 = 149;
 pub const OP_TCB_GET_TLS: u64 = 150;
@@ -818,6 +825,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_MAP_RANGE) => op(tid, OP_VSPACE_MAP_RANGE, slot as u64, a1, a2, a3, a4),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP_RANGE) => op(tid, OP_VSPACE_UNMAP_RANGE, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_PROTECT_RANGE) => op(tid, OP_VSPACE_PROTECT_RANGE, slot as u64, a1, a2, a3, 0),
+        (crate::cap::ObjKind::VSpace(_), VSPACE_M_PT_AT) => op(tid, OP_VSPACE_PT_AT, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Frame(_), FRAME_M_MAP) => op(tid, OP_MAP_FRAME, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Frame(_), FRAME_M_UNMAP) => op(tid, OP_UNMAP_FRAME, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Untyped(_), UNTYPED_M_RETYPE) => op(tid, OP_UNTYPED_RETYPE, slot as u64, a1, a2, a3, a4),
@@ -2961,6 +2969,23 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             if perms == 0 { perms = crate::arch::map::READ | crate::arch::map::USER; }
             perms |= crate::arch::map::USER;
             crate::object::vspace_protect_range(vid, a1, a2, perms)
+        }
+        OP_VSPACE_PT_AT => {
+            // a0 = VSpace cap slot (READ), a1 = level (0=root..3=PT), a2 = vaddr
+            // -> physical PA of the page-table page at that level covering
+            // vaddr, or u64::MAX. Exposes the VSpace's lower page tables to
+            // ring 3 (VSpace/PageTable split).
+            let vid = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
+                    crate::cap::ObjKind::VSpace(x) => x,
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            let root = match crate::object::vspace_root(vid) { Some(r) => r, None => return u64::MAX };
+            let level = a1;
+            if level > 3 { return u64::MAX; }
+            crate::arch::pt_table_at(root, level, a2).unwrap_or(u64::MAX)
         }
         OP_UNTYPED_REVOKE => {
             // a0 = untyped cap slot (needs WRITE). Destroy every object retyped

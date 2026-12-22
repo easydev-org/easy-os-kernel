@@ -80,6 +80,9 @@ impl Arch for X86_64 {
     fn free_user_space(space: u64) {
         crate::paging::free_user_space(space);
     }
+    fn pt_table_at(space: u64, level: u64, vaddr: u64) -> Option<u64> {
+        crate::paging::pt_table_at(space, level, vaddr)
+    }
 
     fn region_va_base() -> u64 {
         crate::user::REGION_VA_BASE

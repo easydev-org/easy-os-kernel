@@ -377,6 +377,24 @@ pub unsafe fn load_cr3_pcid(pml4: u64, _pcid: u16) { load_cr3(pml4) }
 pub fn cr3_value(pml4: u64, _pcid: u16) -> u64 { pml4 }
 pub const CR3_NOFLUSH: u64 = 1 << 63;
 pub unsafe fn invpcid_single(_pcid: u16) {}
+/// Physical address of the page-table page at `level` (0=L2 root, 1=L1,
+/// 2=L0) covering `vaddr`, or None when absent / a megapage leaf stops it.
+pub fn pt_table_at(root: u64, level: u64, vaddr: u64) -> Option<u64> {
+    if root == 0 { return None; }
+    if level == 0 { return Some(root); }
+    let i2 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 21) & 0x1ff) as usize;
+    unsafe {
+        let e2 = read_entry(root, i2);
+        if e2 & V == 0 || e2 & (R | W | X) != 0 { return None; }
+        let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+        if level == 1 { return Some(l1); }
+        let e1 = read_entry(l1, i1);
+        if e1 & V == 0 || e1 & (R | W | X) != 0 { return None; }
+        Some(((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12)
+    }
+}
+
 /// Free the Sv39 page-table tree of a dying VSpace (L2 root, L1/L0 tables).
 /// Leaf frames are owned by Frame/SharedPage/SharedRegion/Untyped objects and
 /// are never freed here (seL4: VSpace does not own mapped frames); legacy

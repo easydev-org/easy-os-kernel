@@ -52,6 +52,8 @@ pub trait Arch {
     fn new_kernel_space() -> u64;
     fn read_space() -> u64;
     fn free_user_space(space: u64);
+    /// Physical PA of the page-table page at `level` covering `vaddr`.
+    fn pt_table_at(space: u64, level: u64, vaddr: u64) -> Option<u64>;
 
     fn region_va_base() -> u64;
     fn tlb_flush_all();
@@ -124,6 +126,8 @@ pub fn new_kernel_space() -> u64 { Impl::new_kernel_space() }
 pub fn read_space() -> u64 { Impl::read_space() }
 #[inline]
 pub fn free_user_space(space: u64) { Impl::free_user_space(space) }
+#[inline]
+pub fn pt_table_at(space: u64, level: u64, vaddr: u64) -> Option<u64> { Impl::pt_table_at(space, level, vaddr) }
 #[inline]
 pub fn region_va_base() -> u64 { Impl::region_va_base() }
 pub fn tlb_flush_all() { Impl::tlb_flush_all() }
