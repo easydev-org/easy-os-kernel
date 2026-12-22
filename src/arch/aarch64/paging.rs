@@ -8,19 +8,8 @@ pub const PAGE: u64 = 4096;
 pub const PTE_PRESENT: u64 = 1 << 0;
 pub const PTE_WRITE: u64 = 1 << 1;
 pub const PTE_USER: u64 = 1 << 2;
-pub const PTE_PWT: u64 = 1 << 3;
-pub const PTE_PCD: u64 = 1 << 4;
-pub const PTE_HUGE: u64 = 1 << 7;
-pub const PTE_GLOBAL: u64 = 1 << 8;
 pub const PTE_NX: u64 = 1 << 63;
 
-pub const ENTRIES: usize = 512;
-
-#[repr(C, align(4096))]
-pub struct PageTable { pub entries: [u64; ENTRIES] }
-impl PageTable {
-    pub const fn zeroed() -> Self { PageTable { entries: [0; ENTRIES] } }
-}
 
 // aarch64 descriptor bits
 const D_VALID: u64 = 1;
@@ -45,13 +34,6 @@ fn alloc_frame() -> Option<u64> {
     // Prefer the kernel metadata pool so page-table tables are independent of
     // PMM fragmentation (fallback to the PMM when the pool is empty).
     crate::pmm::alloc_meta_frame().or_else(crate::pmm::alloc_frame)
-}
-
-/// Allocate a zeroed physical frame for user pages.
-pub fn alloc_frame_zeroed() -> Option<u64> {
-    let f = alloc_frame()?;
-    unsafe { core::ptr::write_bytes(f as *mut u8, 0, 0x1000) };
-    Some(f)
 }
 
 fn zero_table(pa: u64) { unsafe { core::ptr::write_bytes(pa as *mut u8, 0, 0x1000) } }
@@ -90,7 +72,7 @@ unsafe fn walk_to_l3(root: u64, vaddr: u64) -> Option<(u64, usize)> {
     let i3 = ((vaddr >> 12) & 0x1ff) as usize;
     // L0 -> L1
     let mut e = read_entry(root, i0);
-    let mut l1;
+    let l1;
     if e & D_VALID == 0 {
         l1 = alloc_frame()?; zero_table(l1);
         let _ = crate::object::register_pagetable_page(l1, 1);
@@ -100,7 +82,7 @@ unsafe fn walk_to_l3(root: u64, vaddr: u64) -> Option<(u64, usize)> {
     // 1 GiB BLOCK leaf we cannot split it here: return None instead of silently
     // replacing the block with an empty table (which dropped the block mapping).
     e = read_entry(l1, i1);
-    let mut l2;
+    let l2;
     if e & D_VALID != 0 && (e & D_TABLE) != 0 {
         l2 = e & 0x0000_FFFF_FFFF_F000;
     } else if e & D_VALID != 0 {
@@ -112,7 +94,7 @@ unsafe fn walk_to_l3(root: u64, vaddr: u64) -> Option<(u64, usize)> {
     }
     // L2 -> L3: same rule (never wipe a 2 MiB block leaf).
     e = read_entry(l2, i2);
-    let mut l3;
+    let l3;
     if e & D_VALID != 0 && (e & D_TABLE) != 0 {
         l3 = e & 0x0000_FFFF_FFFF_F000;
     } else if e & D_VALID != 0 {
@@ -228,17 +210,11 @@ pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
     }
 }
 
-pub fn map_range(pml4: u64, vaddr: u64, paddr: u64, len: u64, flags: u64) {
-    let mut o = 0u64;
-    while o < len { map_page(pml4, vaddr + o, paddr + o, flags); o += PAGE; }
-}
 pub fn map_identity_range(pml4: u64, from: u64, to: u64) {
     let mut a = from & !0xfff;
     while a < to { map_page(pml4, a, a, PTE_PRESENT | PTE_WRITE); a += PAGE; }
 }
 pub fn map_mmio(pml4: u64, paddr: u64) { map_page(pml4, paddr, paddr, PTE_PRESENT | PTE_WRITE); }
-pub fn map_mmio_user(pml4: u64, vaddr: u64, paddr: u64) { map_device_user(pml4, vaddr, paddr); }
-
 /// Map a device MMIO page with explicit write permission (DEVICE_MAP must not
 /// make a read-only Device cap writable).
 pub fn map_mmio_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) { map_device_user_rw(pml4, vaddr, paddr, write); }
@@ -311,11 +287,7 @@ pub unsafe fn load_cr3(pml4: u64) {
     core::arch::asm!("msr ttbr0_el1, {v}", "dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb",
         v = in(reg) pml4, options(nomem, nostack));
 }
-pub fn current_pcid() -> u16 { 0 }
-pub unsafe fn load_cr3_pcid(pml4: u64, _pcid: u16) { load_cr3(pml4) }
 pub fn cr3_value(pml4: u64, _pcid: u16) -> u64 { pml4 }
-pub const CR3_NOFLUSH: u64 = 1 << 63;
-pub unsafe fn invpcid_single(_pcid: u16) {}
 /// Install `child_pa` into the parent table at `level` (1=L1 in L0, 2=L2 in
 /// L1, 3=L3 in L2) for `vaddr`; parent tables must exist and the slot be empty.
 pub fn attach_table(root: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
@@ -416,10 +388,6 @@ pub fn free_user_space(pml4: u64) {
     }
 }
 
-/// Physical page mapped at `vaddr` (page base), or None if unmapped.
-pub fn probe_mapping(pml4: u64, vaddr: u64) -> Option<u64> {
-    probe_paddr(pml4, vaddr).map(|p| p & !0xfff)
-}
 /// Full physical address for `vaddr` in the L0 table `l0` (TTBR0, T0SZ=16 => 4 KiB
 /// granule, 4 levels: L0..L3, VA bits [47:0]). Used by SYS_SUP_READMEM/WRITEMEM.
 pub fn probe_paddr(l0: u64, vaddr: u64) -> Option<u64> {
@@ -436,59 +404,19 @@ pub fn probe_paddr(l0: u64, vaddr: u64) -> Option<u64> {
         let e1 = core::ptr::read_volatile(t1.add(i1));
         if e1 & VALID == 0 { return None; }
         if e1 & TABLE != TABLE { // 1 GiB block
-            return Some(((e1 & 0x0000_FFFF_C000_0000) | (vaddr & 0x3fff_ffff)));
+            return Some((e1 & 0x0000_FFFF_C000_0000) | (vaddr & 0x3fff_ffff));
         }
         let t2 = (e1 & 0x0000_FFFF_FFFF_F000) as *const u64;
         let e2 = core::ptr::read_volatile(t2.add(i2));
         if e2 & VALID == 0 { return None; }
         if e2 & TABLE != TABLE { // 2 MiB block
-            return Some(((e2 & 0x0000_FFFF_FFE0_0000) | (vaddr & 0x1f_ffff)));
+            return Some((e2 & 0x0000_FFFF_FFE0_0000) | (vaddr & 0x1f_ffff));
         }
         let t3 = (e2 & 0x0000_FFFF_FFFF_F000) as *const u64;
         let e3 = core::ptr::read_volatile(t3.add(i3));
         if e3 & VALID == 0 { return None; }
         Some((e3 & 0x0000_FFFF_FFFF_F000) | (vaddr & 0xfff))
     }
-}
-
-/// Raw leaf descriptor covering `vaddr` (includes permission bits), or None.
-pub fn probe_pte(pml4: u64, vaddr: u64) -> Option<u64> {
-    let i0 = ((vaddr >> 39) & 0x1ff) as usize;
-    let i1 = ((vaddr >> 30) & 0x1ff) as usize;
-    let i2 = ((vaddr >> 21) & 0x1ff) as usize;
-    let i3 = ((vaddr >> 12) & 0x1ff) as usize;
-    unsafe {
-        let e0 = read_entry(pml4, i0);
-        if e0 & D_VALID == 0 || (e0 & D_TABLE) == 0 { return None; }
-        let e1 = read_entry(e0 & 0x0000_FFFF_FFFF_F000, i1);
-        if e1 & D_VALID == 0 { return None; }
-        if (e1 & D_TABLE) != D_TABLE { return Some(e1); }
-        let e2 = read_entry(e1 & 0x0000_FFFF_FFFF_F000, i2);
-        if e2 & D_VALID == 0 { return None; }
-        if (e2 & D_TABLE) != D_TABLE { return Some(e2); }
-        let e3 = read_entry(e2 & 0x0000_FFFF_FFFF_F000, i3);
-        if e3 & D_VALID == 0 { return None; }
-        Some(e3)
-    }
-}
-
-/// Non-allocating walk to the L3 leaf descriptor for `vaddr`. Returns the L3
-/// table address and index, or None if any level is absent or a block.
-unsafe fn walk_leaf(root: u64, vaddr: u64) -> Option<(u64, usize)> {
-    let i0 = ((vaddr >> 39) & 0x1ff) as usize;
-    let i1 = ((vaddr >> 30) & 0x1ff) as usize;
-    let i2 = ((vaddr >> 21) & 0x1ff) as usize;
-    let i3 = ((vaddr >> 12) & 0x1ff) as usize;
-    let e0 = read_entry(root, i0);
-    if e0 & D_VALID == 0 || (e0 & D_TABLE) == 0 { return None; }
-    let l1 = e0 & 0x0000_FFFF_FFFF_F000;
-    let e1 = read_entry(l1, i1);
-    if e1 & D_VALID == 0 || (e1 & D_TABLE) == 0 { return None; }
-    let l2 = e1 & 0x0000_FFFF_FFFF_F000;
-    let e2 = read_entry(l2, i2);
-    if e2 & D_VALID == 0 || (e2 & D_TABLE) == 0 { return None; }
-    let l3 = e2 & 0x0000_FFFF_FFFF_F000;
-    Some((l3, i3))
 }
 
 pub fn unmap_va(root: u64, vaddr: u64) -> bool {
@@ -741,49 +669,6 @@ pub fn map_user_ex(root: u64, vaddr: u64, paddr: u64, write: bool, exec: bool) -
     if write { flags |= PTE_WRITE; }
     if !exec { flags |= PTE_NX; }
     if protect_va(root, vaddr, flags) { Some(()) } else { None }
-}
-
-/// For T0SZ=32 the translation walk starts at L1 (3 levels). Build a fresh L1 whose
-/// entries mirror the running identity map (1 GiB blocks): index1 = normal RAM,
-/// others = device. Returns the L1 phys addr to install as TTBR0.
-pub fn new_l1_space() -> u64 {
-    let l1 = match alloc_frame() { Some(f) => f, None => return 0 };
-    zero_table(l1);
-    unsafe {
-        let mut i = 0usize; let mut pa = 0u64;
-        while i < 512 {
-            let d = if i == 1 { D_ATTR_NORMAL | D_SH_INNER } else { D_ATTR_DEVICE };
-            write_entry(l1, i, pa | D_VALID | D_AF | D_UXN | d);
-            pa += 0x4000_0000; i += 1;
-        }
-    }
-    l1
-}
-
-/// L1-top user map (T0SZ=32): split L1[i1] block into an L2->L3 path and install a
-/// normal EL0-RWX leaf at `vaddr`->`paddr`.
-pub fn map_user_l1(root: u64, vaddr: u64, paddr: u64) {
-    unsafe {
-        let i1 = ((vaddr >> 30) & 0x1ff) as usize;
-        let i2 = ((vaddr >> 21) & 0x1ff) as usize;
-        let i3 = ((vaddr >> 12) & 0x1ff) as usize;
-        let e = read_entry(root, i1);
-        let l2 = if e & D_VALID != 0 && (e & D_TABLE) != 0 { e & 0x0000_FFFF_FFFF_F000 }
-                 else { match alloc_frame() { Some(t)=>{zero_table(t); write_entry(root,i1,t|D_VALID|D_TABLE); t}, None=>return } };
-        let e2 = read_entry(l2, i2);
-        let l3 = if e2 & D_VALID != 0 && (e2 & D_TABLE) != 0 { e2 & 0x0000_FFFF_FFFF_F000 }
-                 else { match alloc_frame() { Some(t)=>{zero_table(t); write_entry(l2,i2,t|D_VALID|D_TABLE); t}, None=>return } };
-        let d = (paddr & !0xfff) | D_VALID | D_AF | D_ATTR_NORMAL | D_SH_INNER | D_TABLE | D_AP_USER;
-        write_entry(l3, i3, d);
-        core::arch::asm!("dsb sy","isb", options(nomem, nostack));
-    }
-}
-
-/// Map a Device MMIO window into a user address space with DEVICE memory attributes
-/// (Device-nGnRnE). Cacheable mapping of device registers is wrong and hangs the
-/// device. Uses the same 4-level walk as map_page.
-pub fn map_device_user(pml4: u64, vaddr: u64, paddr: u64) {
-    map_device_user_rw(pml4, vaddr, paddr, true);
 }
 
 /// Map a device MMIO page into a user space with explicit write permission.

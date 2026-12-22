@@ -7,8 +7,6 @@
 //! calls the shared `crate::syscall::dispatch`, and writes the result back to x0.
 //! IRQs (from the timer) go to `irq_entry`, which calls sched::preempt.
 
-use core::ptr;
-
 core::arch::global_asm!(r#"
 .section .text.boot, "ax"
 .global _start
@@ -222,18 +220,10 @@ sync_unexp:
 
 extern "C" { static _stack_top: u8; }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
 #[repr(C, align(16))]
+#[derive(Clone, Copy)]
 pub struct TrapFrame { pub x: [u64; 31], pub elr: u64, pub spsr: u64, pub sp_el0: u64, pub sp: u64, pub _pad536: u64 }
 
-#[repr(C, align(4096))]
-struct Table([u64; 512]);
-static mut L1: Table = Table([0; 512]);
-
-const D_AF: u64 = 1 << 10;
-const D_SH: u64 = 3 << 8;
-const D_NORMAL: u64 = 1 << 2;
 
 /// Shared kernel page-table root (set by the BSP in `mmu_on`). APs load the
 /// same root into their TTBR0 so kernel identity mappings and every task's
@@ -408,13 +398,11 @@ pub extern "C" fn irq_handler_arm(f: &mut TrapFrame) -> *mut TrapFrame {
 
 #[no_mangle]
 pub extern "C" fn sync_unexp_handler(esr: u64, elr: u64) -> ! {
-    unsafe {
-        crate::serial::write_str("\n[mk-arm] unexpected exception esr=");
-        crate::serial::write_hex(esr);
-        crate::serial::write_str(" elr=");
-        crate::serial::write_hex(elr);
-        crate::serial::write_str("\n");
-    }
+    crate::serial::write_str("\n[mk-arm] unexpected exception esr=");
+    crate::serial::write_hex(esr);
+    crate::serial::write_str(" elr=");
+    crate::serial::write_hex(elr);
+    crate::serial::write_str("\n");
     loop { unsafe { core::arch::asm!("wfe", options(nomem, nostack)); } }
 }
 
@@ -438,9 +426,8 @@ pub extern "C" fn kmain_arm() -> ! {
 
         crate::serial::write_str("\nRUST-MK-ARM-OK\n");
         crate::arch::aarch64::smp::AP_GO.store(true, core::sync::atomic::Ordering::SeqCst);
-        el0_ping_selftest();
     }
-    loop { unsafe { core::arch::asm!("wfe", options(nomem, nostack)); } }
+    el0_ping_selftest();
 }
 
 #[no_mangle]

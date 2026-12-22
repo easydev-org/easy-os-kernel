@@ -1,12 +1,5 @@
 //! aarch64 platform device discovery from the DTB (virtio,mmio windows).
 
-pub const MMIO_BASE: u64 = 0x0a00_0000;
-pub const MMIO_STRIDE: u64 = 0x200;
-pub const MMIO_SLOTS: u64 = 32;
-
-#[derive(Clone, Copy, PartialEq)]
-pub enum Source { Fixed, DeviceTree, None }
-
 static mut DTB: usize = 0;
 static mut SLOTS: [(u64, u64, u32); 32] = [(0, 0, 0xFFFF_FFFF); 32];
 static mut NSLOTS: usize = 0;
@@ -21,7 +14,6 @@ pub fn init(dtb: Option<&[u8]>) -> bool {
     false
 }
 pub fn set_dtb(addr: usize) { unsafe { DTB = addr; } scan_virtio(); }
-pub fn source() -> Source { if unsafe { DTB } != 0 { Source::DeviceTree } else { Source::None } }
 pub fn slot_count() -> usize { unsafe { NSLOTS } }
 
 /// The harness pins the virt DTB at 0x4800_0000; walk it for virtio,mmio nodes.
@@ -82,5 +74,3 @@ pub fn slot_irq(i: u64) -> Option<u32> {
         None
     }
 }
-pub fn find_slot(_dev_id: u32) -> Option<u64> { None }
-pub fn find_slot_nth(_dev_id: u32, _nth: usize) -> Option<u64> { None }

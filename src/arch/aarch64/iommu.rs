@@ -103,15 +103,6 @@ pub fn context_entry(s2_root: u64, sid: u16) -> Option<(bool, u64, u64)> {
     }
 }
 
-/// Program the platform SMMUv3 with this domain's stream table: map the SMMU
-/// registers (identity, from the device-tree node `arm,smmu-v3`), disable
-/// translation (SMMU_CR0 = 0), write STRTAB_BASE (the STE table PA, 64-byte
-/// aligned, linear format) and STRTAB_BASE_CFG (log2 size = 6 for 64 entries),
-/// then enable translation (SMMU_CR0 = 1 | 0x10 CMDQ/EVTQ enable bits).
-/// Returns false when no SMMU node is described (QEMU virt without
-/// `-device arm-smmuv3`), so only the software STE tables are built there.
-pub fn platform_attach(s2_root: u64) -> bool { platform_attach_at(s2_root, 0) }
-
 /// Program the SMMUv3 at `override_base` when non-zero, else the platform
 /// node from the DT/ACPI IORT. `override_base` lets platforms without an SMMU
 /// node (and ktest on a scratch page) exercise the register programming path.
@@ -138,7 +129,3 @@ pub fn platform_attach_at(s2_root: u64, override_base: u64) -> bool {
     true
 }
 
-pub fn unit_bound(s2_root: u64) -> Option<u64> {
-    let i = dom_index(s2_root)?;
-    unsafe { if DOMAINS[i].bound { Some(0) } else { None } }
-}

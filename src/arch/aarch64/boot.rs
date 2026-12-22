@@ -1,15 +1,11 @@
 //! aarch64 boot info from the DTB: RAM ranges (memory nodes) and modules.
 //! Same API as x86 boot.rs (PVH) so shared core code is unchanged.
 
-pub const PVH_MAGIC: u32 = 0;
-pub const MEM_RAM: u32 = 1;
-
 #[repr(C)] pub struct HvmStartInfo {
     pub magic: u32, pub version: u32, pub flags: u32, pub nr_modules: u32,
     pub modlist_paddr: u64, pub cmdline_paddr: u64, pub rsdp_paddr: u64,
     pub memmap_paddr: u64, pub memmap_entries: u32, pub reserved: u32,
 }
-#[repr(C)] pub struct MemMapEntry { pub addr: u64, pub size: u64, pub ty: u32, pub reserved: u32 }
 
 // DTB pinned by the harness.
 pub const DTB_ADDR: usize = 0x4800_0000;
@@ -25,7 +21,6 @@ pub fn for_each_ram<F: FnMut(u64, u64)>(_start_info: u64, mut f: F) -> usize {
         let total = be32(base.add(4)) as usize;
         let off_rsv = be32(base.add(16)) as usize;
         let off_struct = dtb + off_rsv;
-        let off_strings = dtb + be32(base.add(12)) as usize;
         let end = dtb + total;
         let mut p = off_struct as *const u8;
         let mut node_is_mem = false;
@@ -41,7 +36,7 @@ pub fn for_each_ram<F: FnMut(u64, u64)>(_start_info: u64, mut f: F) -> usize {
                     p = p.add((l+1+3)&!3); depth += 1;
                 }
                 2 => { depth -= 1; node_is_mem = false; }
-                3 => { let len=be32(p) as usize; let no=be32(p.add(4)) as usize; p=p.add(8);
+                3 => { let len=be32(p) as usize; p=p.add(8);
                     let val=p; p=p.add((len+3)&!3);
                     if node_is_mem {
                         // reg: #address-cells=2,#size-cells=2 => (addr_hi,addr_lo,size_hi,size_lo)
@@ -63,17 +58,7 @@ pub fn for_each_ram<F: FnMut(u64, u64)>(_start_info: u64, mut f: F) -> usize {
     }
 }
 
-pub fn rsdp_addr(_si: u64) -> u64 { 0 }
-pub fn find_main_ram(_si: u64) -> Option<(u64, u64, u32)> {
-    let mut best: Option<(u64,u64,u32)> = None;
-    for_each_ram(0, |a,s| {
-        if best.map_or(true, |(_,bs,_)| s > bs) { best = Some((a,s,MEM_RAM)); }
-    });
-    best
-}
 pub fn dtb(_si: u64) -> Option<&'static [u8]> { None }
-pub fn cmdline(_si: u64) -> Option<&'static [u8]> { None }
-pub fn cmdline_has(_si: u64, _w: &str) -> bool { false }
 /// The initrd (qemu -initrd) is exposed at /chosen/linux,initrd-start/end. We
 /// present it as module 0: (paddr, size). This is how the root task / initramfs
 /// is discovered on aarch64 (no PVH).
@@ -81,17 +66,7 @@ pub fn module(_si: u64, i: usize) -> Option<(u64, u64)> {
     if i != 0 { return None; }
     chosen_initrd().map(|(a, b)| (a, b - a))
 }
-pub fn module_count(_si: u64) -> usize {
-    if chosen_initrd().is_some() { 1 } else { 0 }
-}
-
 // ---- /chosen initrd discovery (qemu -initrd => chosen/linux,initrd-start/end) ----
-fn fdt_prop_str<'a>(p: *const u8, want: &[u8]) -> Option<&'a [u8]> {
-    // p -> property name (NUL-terminated); compare. (helper unused directly)
-    let _ = (p, want);
-    None
-}
-
 /// Walk the DTB and find the /chosen node's linux,initrd-start/end (or
 /// linux,initrd-start/end under /chosen). Returns (start, end) physical range.
 pub fn chosen_initrd() -> Option<(u64, u64)> {

@@ -2,7 +2,6 @@
 //! the aarch64/x86 timer modules. QEMU virt: CLINT @ 0x0200_0000, mtimecmp0 @ +0x4000,
 //! mtime @ +0xBFF8. The machine timer interrupt is M-mode cause 7 (MTI).
 
-pub const IRQ_TIMER: u8 = 0x20;
 const CLINT: usize = 0x0200_0000;
 const MTIMECMP0: usize = CLINT + 0x4000;
 const MTIME: usize = CLINT + 0xBFF8;
@@ -30,18 +29,6 @@ pub fn init(hz: u32) {
     // Enable machine timer interrupt (mie.MTIE = bit 7).
     unsafe { core::arch::asm!("csrs mie, {}", in(reg) (1u64 << 7), options(nomem, nostack)); }
 }
-pub fn eoi() {}
-pub fn mask_all() { unsafe { core::arch::asm!("csrc mstatus, {}", in(reg) (1u64 << 3), options(nomem, nostack)); } }
-pub fn unmask_timer() {}
-pub fn enable_interrupts() { crate::arch::riscv64::cpu::enable_interrupts() }
-pub fn disable_interrupts() { crate::arch::riscv64::cpu::disable_interrupts() }
-
-/// No GIC on riscv; the PLIC handles external IRQs. GIC-style helpers are no-ops
-/// except ack/eoi which map onto the PLIC claim/complete if used.
-pub fn gic_init() {}
-pub fn irq_ack() -> u32 { 0 }
-pub fn irq_eoi(_iar: u32) {}
-
 /// Re-arm for the next period (called from the trap handler on MTI/STI).
 pub fn rearm() {
     let deadline = mtime() + period(100);

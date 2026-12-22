@@ -5,17 +5,11 @@
 //! The core (object/cap/ipc/elf/pmm/heap/sync/sched) is architecture independent.
 //! Everything CPU-specific lives under `arch/<target>/`. The core reaches the CPU
 //! ONLY through the flat functions re-exported here (`crate::arch::map_page`,
-//! `crate::arch::enable_interrupts`, ...), which forward to the selected arch's
-//! `Impl` type. This mirrors seL4's `include/arch/<arch>/arch/kernel/*.h` boundary.
-//!
-//! Trees:
-//!   arch/x86_64/   the full x86_64 microkernel (built by ./build.sh; what the
-//!                  servers regressions boot).
-//!   arch/aarch64/  standalone bring-up kernel (own _start/linker, built by
-//!   arch/riscv64/  scripts/build-arch.sh); boots under QEMU virt, parses the FDT
-//!                  for its UART, prints KERNEL_BOOT_OK. Not yet a full microkernel.
+//! ...), which forward to the selected arch's `Impl` type. This mirrors seL4's
+//! `include/arch/<arch>/arch/kernel/*.h` boundary.
 
 pub(crate) mod interface;
+#[allow(unused_imports)]
 pub use interface::Arch;
 
 // Re-export the arch-neutral permission bits and the forwarders at `crate::arch::`.

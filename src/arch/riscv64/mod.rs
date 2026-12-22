@@ -16,7 +16,7 @@ pub mod iommu;
 pub mod acpi;
 pub mod sbi;
 
-pub use stubs::{gdt, idt, ioapic, arch_asm};
+pub use stubs::{gdt, idt, ioapic};
 pub(crate) mod impl_arch;
 pub use impl_arch::Riscv64;
 

@@ -70,8 +70,6 @@ pub fn init() {
     EL2_READY.store(has_el2 && el_is_el2(), Ordering::SeqCst);
 }
 
-pub fn el2_available() -> bool { EL2_READY.load(Ordering::SeqCst) }
-
 pub fn create() -> Option<u64> {
     if !EL2_READY.load(Ordering::SeqCst) { return None; }
     unsafe {
@@ -144,20 +142,13 @@ pub fn last_cr2(_id: u64) -> Option<u64> { None }
 pub fn last_pgs(_id: u64) -> Option<u64> { None }
 pub fn last_pkgs(_id: u64) -> Option<u64> { None }
 pub fn io_qual(id: u64) -> Option<u64> { vcpu(id).map(|v| v.last_exit_qual) }
-pub fn set_launched(_id: u64, _launched: bool) {}
 pub fn set_guest_esi(id: u64, esi: u64) { if let Some(v) = vcpu(id) { v.x[4] = esi; } }
 pub fn set_guest_msr_shadow(_id: u64, _which: u32, _val: u64) {}
 pub fn cap_msr(_msr: u32) -> u64 { 0 }
 pub fn trap_io(_id: u64, _port: u16, _trap: bool) {}
-pub fn trap_msr(_id: u64, _msr: u32, _trap: bool) {}
 pub fn msr_passthrough(_id: u64, _msr: u32) {}
 pub fn msr_read(_msr: u32) -> u64 { 0 }
 pub fn msr_write(_msr: u32, _val: u64) {}
-pub fn vmxoff_core() {}
-pub fn probe_revision() -> Option<u32> {
-    if el2_available() { Some(1) } else { None }
-}
-
 pub fn guest_rax(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[0]) }
 pub fn guest_rbx(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[1]) }
 pub fn guest_rcx(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[2]) }
@@ -171,9 +162,6 @@ pub fn guest_r10(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[10]) }
 pub fn guest_r11(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[11]) }
 pub fn guest_r12(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[12]) }
 pub fn guest_r13(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[13]) }
-pub fn guest_r14(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[14]) }
-pub fn guest_r15(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[15]) }
-
 /// Guest GPR index 0..30 = X0..X30 (aarch64 encoding).
 pub fn guest_gpr(id: u64, idx: u64) -> Option<u64> {
     let v = vcpu(id)?;
@@ -224,10 +212,7 @@ pub fn iommu_unmap(root: u64, iova: u64) -> bool { crate::arch::aarch64::iommu::
 pub fn iommu_translate(root: u64, iova: u64) -> Option<(u64, u64)> { crate::arch::aarch64::iommu::translate(root, iova) }
 pub fn iommu_attach(root: u64, rid: u16) -> bool { crate::arch::aarch64::iommu::attach_device(root, rid) }
 pub fn iommu_context(root: u64, rid: u16) -> Option<(bool, u64, u64)> { crate::arch::aarch64::iommu::context_entry(root, rid) }
-pub fn iommu_platform_attach(root: u64) -> bool { crate::arch::aarch64::iommu::platform_attach(root) }
 pub fn iommu_platform_attach_at(root: u64, base: u64) -> bool { crate::arch::aarch64::iommu::platform_attach_at(root, base) }
-pub fn iommu_unit_bound(root: u64) -> Option<u64> { crate::arch::aarch64::iommu::unit_bound(root) }
-
 extern "C" { fn vcpu_run_asm(v: *mut Vcpu, guest_hcr: u64) -> u64; }
 
 /// Enter the guest at EL1 and return the exit reason (ESR_EL2.EC).

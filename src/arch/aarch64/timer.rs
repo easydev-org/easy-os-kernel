@@ -1,6 +1,5 @@
 //! aarch64 timer (ARM Generic Timer, CNTP) — same API as x86 timer.rs.
 
-pub const IRQ_TIMER: u8 = 0x20;
 /// Read the real counter frequency (QEMU -cpu max reports 1 GHz; cortex-a57
 /// reports 62.5 MHz). Hardcoding it made the timer fire 16x too fast on `max`.
 #[inline]
@@ -17,12 +16,6 @@ pub fn init(hz: u32) {
         core::arch::asm!("msr cntp_tval_el0, {}", in(reg) period, options(nomem, nostack));
     }
 }
-pub fn eoi() {}
-pub fn mask_all() { unsafe { core::arch::asm!("msr daifset, #0x2", options(nomem, nostack)) } }
-pub fn unmask_timer() {}
-pub fn enable_interrupts() { crate::arch::aarch64::cpu::enable_interrupts() }
-pub fn disable_interrupts() { crate::arch::aarch64::cpu::disable_interrupts() }
-
 // ---- GICv2 (group0) init: the recipe proven in the mini-kernel (src/arch/aarch64/
 //      main.rs). Enables the distributor + CPU interface and the CNTP/CNTV PPIs so
 //      the generic timer IRQ is actually delivered to EL1. QEMU virt: GICD 0x0800_0000,

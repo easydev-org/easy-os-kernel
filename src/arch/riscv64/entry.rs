@@ -7,8 +7,6 @@
 //!   * anything else                                         -> fault/unexpected
 //! Syscall ABI matches easyrt riscv64: a7=num, a0..a3=args, a0=result.
 
-use core::ptr;
-
 core::arch::global_asm!(r#"
 .section .text.boot, "ax"
 .global _start
@@ -319,13 +317,11 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
         }
         return f;
     }
-    unsafe {
-        crate::serial::write_str("\n[mk-rv] unexpected trap mcause=");
-        crate::serial::write_hex(cause);
-        crate::serial::write_str(" mepc=");
-        crate::serial::write_hex(f.mepc);
-        crate::serial::write_str("\n");
-    }
+    crate::serial::write_str("\n[mk-rv] unexpected trap mcause=");
+    crate::serial::write_hex(cause);
+    crate::serial::write_str(" mepc=");
+    crate::serial::write_hex(f.mepc);
+    crate::serial::write_str("\n");
     loop { unsafe { core::arch::asm!("wfi", options(nomem, nostack)); } }
 }
 

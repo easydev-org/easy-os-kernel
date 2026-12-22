@@ -9,7 +9,7 @@
 //! stack; resuming it returns from `schedule()`, back through `isr_dispatch`, and
 //! the interrupt stub `iretq`s to user space as if nothing happened.
 
-use core::arch::{asm, global_asm};
+use core::arch::asm;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::cap::{Cap, CapTable, ObjKind, Rights};
@@ -71,16 +71,19 @@ impl FpuArea {
     /// XSAVE header's XSTATE_BV = x87|SSE|AVX (0x7) so XRSTOR loads this
     /// state instead of treating the area as uninitialised.
     pub const fn init_state() -> Self {
-        let mut b = [0u8; 1024];
         #[cfg(not(target_arch = "x86_64"))]
-        { return FpuArea(b); } // FP/SIMD regs: all zero, FPSR/FPCR/fcsr = 0
-        // Legacy FXSAVE region (bytes 0..512):
-        b[0] = 0x7f; b[1] = 0x03; // FCW = 0x037f
-        b[4] = 0xff; b[5] = 0xff; // FTW (abridged) = all empty
-        b[24] = 0x80; b[25] = 0x1f; // MXCSR = 0x1f80
-        // XSAVE header (bytes 512..576): XSTATE_BV = x87|SSE|AVX.
-        b[512] = 0x07;
-        FpuArea(b)
+        { FpuArea([0u8; 1024]) } // FP/SIMD regs: all zero, FPSR/FPCR/fcsr = 0
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut b = [0u8; 1024];
+            // Legacy FXSAVE region (bytes 0..512):
+            b[0] = 0x7f; b[1] = 0x03; // FCW = 0x037f
+            b[4] = 0xff; b[5] = 0xff; // FTW (abridged) = all empty
+            b[24] = 0x80; b[25] = 0x1f; // MXCSR = 0x1f80
+            // XSAVE header (bytes 512..576): XSTATE_BV = x87|SSE|AVX.
+            b[512] = 0x07;
+            FpuArea(b)
+        }
     }
 }
 
@@ -424,7 +427,7 @@ fn xsave_on() -> bool {
 }
 
 #[cfg(target_arch = "x86_64")]
-global_asm!(
+core::arch::global_asm!(
     r#"
     .section .text
     // fn switch_context(old_rsp, new_rsp, old_fpu, new_fpu, *meta)
@@ -972,7 +975,7 @@ fn init_task_kstack(t: &mut Task, phys: u64, top: u64) {
         let frame = (top - 104) as *mut u64;
         unsafe {
             for k in 0..13 { *frame.add(k) = 0; }
-            *frame.add(11) = task_bootstrap as usize as u64; // x29:zero, x30 at idx 11
+            *frame.add(11) = task_bootstrap as *const () as usize as u64; // x29:zero, x30 at idx 11
         }
         t.kctx = top - 104;
     }
@@ -984,7 +987,7 @@ fn init_task_kstack(t: &mut Task, phys: u64, top: u64) {
         let frame = (top - 112) as *mut u64;
         unsafe {
             for k in 0..14 { *frame.add(k) = 0; }
-            *frame.add(0) = task_bootstrap as usize as u64; // ra
+            *frame.add(0) = task_bootstrap as *const () as usize as u64; // ra
         }
         t.kctx = top - 112;
     }

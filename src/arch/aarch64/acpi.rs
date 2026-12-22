@@ -8,20 +8,6 @@ use crate::serial;
 
 pub const MAX_CPUS: usize = 8;
 
-pub struct Topology {
-    pub cpu_count: usize,
-    pub lapic_base: u64,            // GIC distributor base (ARM analogue)
-    pub local_apic_ids: [u8; MAX_CPUS],
-}
-
-#[derive(Clone, Copy)]
-pub struct DmarUnit {
-    pub base: u64,
-    pub segment: u16,
-    pub flags: u8,
-    pub scope_count: u8,
-}
-
 static mut TOPO_COUNT: usize = 0;
 static mut TOPO_IDS: [u8; MAX_CPUS] = [0; MAX_CPUS];
 static mut TOPO_GICD: u64 = 0;
@@ -32,18 +18,6 @@ static mut TOPO_RTC: u64 = 0;
 static mut TOPO_PSM: u64 = 0;
 static mut TOPO_IOMMU: u64 = 0;
 
-static mut DMAR_UNITS: [DmarUnit; 4] = [DmarUnit { base: 0, segment: 0, flags: 0, scope_count: 0 }; 4];
-static mut DMAR_COUNT: usize = 0;
-
-pub fn topo_count() -> usize { unsafe { TOPO_COUNT } }
-pub fn topo_ids() -> [u8; MAX_CPUS] { unsafe { TOPO_IDS } }
-pub fn topo_lapic_base() -> u64 { unsafe { TOPO_GICD } }
-pub fn gicd_base() -> u64 { unsafe { TOPO_GICD } }
-pub fn gicc_base() -> u64 { unsafe { TOPO_GICC } }
-pub fn gicr_base() -> u64 { unsafe { TOPO_GICR } }
-pub fn uart_base() -> u64 { unsafe { TOPO_UART } }
-pub fn rtc_base() -> u64 { unsafe { TOPO_RTC } }
-pub fn psci_method() -> u64 { unsafe { TOPO_PSM } }
 /// Base address of the platform IOMMU/SMMU node from the device tree (0 when
 /// no IOMMU is described, e.g. QEMU virt without `-device arm-smmuv3`).
 pub fn iommu_base() -> u64 {
@@ -51,11 +25,6 @@ pub fn iommu_base() -> u64 {
     if dt != 0 { return dt; }
     parse_iort()
 }
-pub fn dmar_count() -> usize { unsafe { DMAR_COUNT } }
-pub fn dmar_unit(i: usize) -> Option<DmarUnit> {
-    unsafe { if i < DMAR_COUNT { Some(DMAR_UNITS[i]) } else { None } }
-}
-
 fn be32(p: *const u8) -> u32 {
     unsafe { u32::from_be_bytes([*p, *p.add(1), *p.add(2), *p.add(3)]) }
 }
@@ -169,15 +138,6 @@ unsafe fn parse_dtb_inner(dtb: usize) -> usize {
 pub fn probe_topology(dtb: u64) -> bool {
     parse_dtb(dtb as usize) > 0
 }
-
-/// ACPI is not used on aarch64 virt; the device tree is the platform table.
-/// Kept for API parity with x86: returns 0 units.
-pub fn parse_dmar(_rsdp: u64) -> usize { 0 }
-
-pub fn init(_rsdp: u64) -> bool { false }
-
-/// Parse a synthetic ACPI table blob (used by tests / future ACPI boot).
-pub fn parse(_rsdp: u64) -> Option<Topology> { None }
 
 // ---- ACPI IORT SMMU discovery (ARM servers; QEMU virt uses the DT) ----
 //

@@ -93,12 +93,6 @@ pub fn context_entry(g_root: u64, did: u16) -> Option<(bool, u64, u64)> {
     }
 }
 
-/// Program the platform IOMMU (from the device-tree node `riscv,iommu`) with
-/// this domain's context table: map its registers and write the context-table
-/// base register (first 64-bit MMIO word), then mark the domain bound.
-/// Returns false when no IOMMU node is described (QEMU virt without an IOMMU).
-pub fn platform_attach(g_root: u64) -> bool { platform_attach_at(g_root, 0) }
-
 /// Program the platform IOMMU at `override_base` when non-zero, else the
 /// platform node from the DT/ACPI table.
 pub fn platform_attach_at(g_root: u64, override_base: u64) -> bool {
@@ -117,7 +111,3 @@ pub fn platform_attach_at(g_root: u64, override_base: u64) -> bool {
     true
 }
 
-pub fn unit_bound(g_root: u64) -> Option<u64> {
-    let i = dom_index(g_root)?;
-    unsafe { if DOMAINS[i].bound { Some(0) } else { None } }
-}

@@ -1,20 +1,9 @@
-//! riscv64 platform device discovery from the DTB (virtio,mmio windows). Same API
-//! as the aarch64 platform.rs. QEMU virt virtio-mmio starts at 0x1000_1000 (stride
-//! 0x1000) — but we enumerate from the DTB so slot order matches the -device order.
-pub const MMIO_BASE: u64 = 0x1000_1000;
-pub const MMIO_STRIDE: u64 = 0x1000;
-pub const MMIO_SLOTS: u64 = 32;
-
-#[derive(Clone, Copy, PartialEq)]
-pub enum Source { Fixed, DeviceTree, None }
-
 static mut DTB: usize = 0;
 static mut SLOTS: [(u64, u64, u32); 32] = [(0, 0, 0xFFFF_FFFF); 32];
 static mut NSLOTS: usize = 0;
 
 pub fn init(dtb: Option<&[u8]>) -> bool { dtb.is_some() }
 pub fn set_dtb(addr: usize) { unsafe { DTB = addr } }
-pub fn source() -> Source { if unsafe { DTB } != 0 { Source::DeviceTree } else { Source::None } }
 pub fn slot_count() -> usize { unsafe { NSLOTS } }
 
 pub fn scan_virtio() {
@@ -71,5 +60,3 @@ pub fn slot_irq(i: u64) -> Option<u32> {
         None
     }
 }
-pub fn find_slot(_dev_id: u32) -> Option<u64> { None }
-pub fn find_slot_nth(_dev_id: u32, _nth: usize) -> Option<u64> { None }

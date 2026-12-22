@@ -14,11 +14,8 @@ pub fn enable_fpu() {
     unsafe { core::arch::asm!("msr cpacr_el1, {v}", "isb", v = in(reg) (3u64 << 20), options(nomem, nostack)) }
 }
 
-pub fn lapic_id() -> u8 { 0 }
-
 // aarch64 has no PCID/INVPCID/SYSCALL-MSR/fpu-idle features; report absent.
 pub static PCID_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static INVPCID_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub static SYSCALL_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 pub fn has_pge() -> bool { false }

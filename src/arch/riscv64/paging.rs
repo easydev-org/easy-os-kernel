@@ -10,11 +10,7 @@ pub const PAGE: u64 = 4096;
 pub const PTE_PRESENT: u64 = 1 << 0;
 pub const PTE_WRITE: u64 = 1 << 1;
 pub const PTE_USER: u64 = 1 << 2;
-pub const PTE_UNCACHED: u64 = 1 << 5; // VMAttribute (riscv has no per-page cache attr here; ignored)
-pub const PTE_PWT: u64 = 1 << 3;
-pub const PTE_PCD: u64 = 1 << 4;
-pub const PTE_HUGE: u64 = 1 << 7;
-pub const PTE_GLOBAL: u64 = 1 << 8;
+ // VMAttribute (riscv has no per-page cache attr here; ignored)
 pub const PTE_NX: u64 = 1 << 63;
 
 pub const ENTRIES: usize = 512;
@@ -33,11 +29,6 @@ fn pte_ppn(pa: u64) -> u64 { (pa >> 12) & 0x0000_0FFF_FFFF_FFFF }
 
 fn alloc_frame() -> Option<u64> {
     crate::pmm::alloc_meta_frame().or_else(crate::pmm::alloc_frame)
-}
-pub fn alloc_frame_zeroed() -> Option<u64> {
-    let f = alloc_frame()?;
-    unsafe { core::ptr::write_bytes(f as *mut u8, 0, 0x1000) };
-    Some(f)
 }
 fn zero_table(pa: u64) { unsafe { core::ptr::write_bytes(pa as *mut u8, 0, 0x1000) } }
 
@@ -215,7 +206,7 @@ pub fn unmap_frame_sized(pml4: u64, frame: u64, size: u64) -> usize {
                 for i0 in 0..ENTRIES {
                     let e0 = read_entry(l0, i0);
                     if e0 & V == 0 { continue; }
-                    let base = (((e0 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12);
+                    let base = ((e0 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
                     if base >= lo && base < hi { write_entry(l0, i0, 0); cleared += 1; }
                 }
             }
@@ -293,17 +284,11 @@ pub fn probe_user_paddr(root: u64, vaddr: u64, write: bool) -> Option<u64> {
     }
 }
 
-pub fn map_range(pml4: u64, vaddr: u64, paddr: u64, len: u64, flags: u64) {
-    let mut o = 0u64;
-    while o < len { map_page(pml4, vaddr + o, paddr + o, flags); o += PAGE; }
-}
 pub fn map_identity_range(pml4: u64, from: u64, to: u64) {
     let mut a = from & !0xfff;
     while a < to { map_page(pml4, a, a, PTE_PRESENT | PTE_WRITE); a += PAGE; }
 }
 pub fn map_mmio(pml4: u64, paddr: u64) { map_page(pml4, paddr, paddr, PTE_PRESENT | PTE_WRITE); }
-pub fn map_mmio_user(pml4: u64, vaddr: u64, paddr: u64) { map_device_user(pml4, vaddr, paddr); }
-
 /// Map a device MMIO page with explicit write permission (DEVICE_MAP must not
 /// make a read-only Device cap writable).
 pub fn map_mmio_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) { map_device_user_rw(pml4, vaddr, paddr, write); }
@@ -375,11 +360,7 @@ pub unsafe fn load_cr3(pml4: u64) {
     let satp = (8u64 << 60) | ((pml4 >> 12) & 0x0FFF_FFFF_FFFF);
     core::arch::asm!("csrw satp, {}", "sfence.vma", in(reg) satp, options(nomem, nostack));
 }
-pub fn current_pcid() -> u16 { 0 }
-pub unsafe fn load_cr3_pcid(pml4: u64, _pcid: u16) { load_cr3(pml4) }
 pub fn cr3_value(pml4: u64, _pcid: u16) -> u64 { pml4 }
-pub const CR3_NOFLUSH: u64 = 1 << 63;
-pub unsafe fn invpcid_single(_pcid: u16) {}
 /// Install `child_pa` into the parent table at `level` (1=L1 in L2 root,
 /// 2=L0 in L1) for `vaddr`; parent tables must exist and the slot be empty.
 pub fn attach_table(root: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
@@ -455,45 +436,6 @@ pub fn free_user_space(pml4: u64) {
         }
         crate::pmm::free_meta_or_frame(pml4);
     }
-}
-
-/// Physical page mapped at `vaddr` (page base), or None if unmapped.
-pub fn probe_mapping(pml4: u64, vaddr: u64) -> Option<u64> {
-    probe_paddr(pml4, vaddr).map(|p| p & !0xfff)
-}
-
-/// Raw leaf PTE covering `vaddr` (includes permission bits), or None.
-pub fn probe_pte(pml4: u64, vaddr: u64) -> Option<u64> {
-    let i2 = ((vaddr >> 30) & 0x1ff) as usize;
-    let i1 = ((vaddr >> 21) & 0x1ff) as usize;
-    let i0 = ((vaddr >> 12) & 0x1ff) as usize;
-    unsafe {
-        let e2 = read_entry(pml4, i2);
-        if e2 & V == 0 { return None; }
-        if e2 & (R | W | X) != 0 { return Some(e2); }
-        let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
-        let e1 = read_entry(l1, i1);
-        if e1 & V == 0 { return None; }
-        if e1 & (R | W | X) != 0 { return Some(e1); }
-        let l0 = ((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
-        let e0 = read_entry(l0, i0);
-        if e0 & V == 0 { return None; }
-        Some(e0)
-    }
-}
-
-/// Non-allocating walk to the L0 leaf entry for `vaddr`.
-unsafe fn walk_leaf(root: u64, vaddr: u64) -> Option<(u64, usize)> {
-    let i2 = ((vaddr >> 30) & 0x1ff) as usize;
-    let i1 = ((vaddr >> 21) & 0x1ff) as usize;
-    let i0 = ((vaddr >> 12) & 0x1ff) as usize;
-    let e2 = read_entry(root, i2);
-    if e2 & V == 0 || e2 & (R | W | X) != 0 { return None; }
-    let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
-    let e1 = read_entry(l1, i1);
-    if e1 & V == 0 || e1 & (R | W | X) != 0 { return None; }
-    let l0 = ((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
-    Some((l0, i0))
 }
 
 pub fn unmap_va(root: u64, vaddr: u64) -> bool {
@@ -599,15 +541,6 @@ pub fn mmu_on() {
     let root = new_kernel_space();
     KERNEL_ROOT.store(root, core::sync::atomic::Ordering::SeqCst);
     unsafe { load_cr3(root); }
-}
-
-pub fn new_l1_space() -> u64 { new_kernel_space() }
-pub fn map_user_l1(root: u64, vaddr: u64, paddr: u64) { let _ = map_user_low(root, vaddr, paddr); }
-
-/// Map a Device MMIO window into a user address space (identity/dev attrs — riscv
-/// has no separate device memory type here, so it is the same as a user map).
-pub fn map_device_user(pml4: u64, vaddr: u64, paddr: u64) {
-    map_device_user_rw(pml4, vaddr, paddr, true);
 }
 
 /// Map a device MMIO page into a user space with explicit write permission.

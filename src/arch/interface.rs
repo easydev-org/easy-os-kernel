@@ -176,14 +176,10 @@ pub const UNIX_PC_IDX: usize = 17;  // TrapFrame.rip word index (18 is cs)
 pub const UNIX_SYSCALL_LEN: u64 = 0; // int 0x80/syscall: HW-saved RIP is already the next insn
 
 #[cfg(target_arch = "aarch64")]
-pub const UNIX_RET_IDX: usize = 0;  // x[0] (a0) is the first field of TrapFrame.x
-#[cfg(target_arch = "aarch64")]
 pub const UNIX_PC_IDX: usize = 31;  // elr (after x[0..31])
 #[cfg(target_arch = "aarch64")]
 pub const UNIX_SYSCALL_LEN: u64 = 0; // svc: saved ELR is already the next insn
 
-#[cfg(target_arch = "riscv64")]
-pub const UNIX_RET_IDX: usize = 9;  // regs[9] = x10 (a0)
 #[cfg(target_arch = "riscv64")]
 pub const UNIX_PC_IDX: usize = 31;  // mepc (after regs[0..31])
 #[cfg(target_arch = "riscv64")]

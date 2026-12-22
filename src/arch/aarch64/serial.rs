@@ -32,7 +32,3 @@ pub fn write_hex(mut v: u64) {
     while v > 0 { let d = (v & 0xf) as u8; buf[i] = if d < 10 { b'0'+d } else { b'a'+d-10 }; i += 1; v >>= 4; }
     while i > 0 { i -= 1; write_byte(buf[i]); }
 }
-pub fn io_seq() {}
-pub fn debug_con(b: u8) { write_byte(b) }
-pub fn debug_str(s: &str) { write_str(s) }
-pub fn debug_hex(v: u64) { write_hex(v) }
