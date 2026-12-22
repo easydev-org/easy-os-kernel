@@ -1,0 +1,11 @@
+//! ktest suites split by subsystem.
+
+pub(crate) mod boot;
+pub(crate) mod cap;
+pub(crate) mod errno;
+pub(crate) mod ipc;
+pub(crate) mod smp;
+pub(crate) mod spawn;
+pub(crate) mod tcb;
+pub(crate) mod virt;
+pub(crate) mod vspace;
