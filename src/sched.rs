@@ -185,6 +185,10 @@ pub struct Task {
     pub unpark_pending: bool,
     pub pref_cpu: u8,  // core this task is pinned to (SMP)
     pub prio: u8,      // scheduling priority (0 = highest); same-prio is round-robin
+    /// seL4 domain scheduler: a domain is a set of threads that share a time
+    /// slice; only one domain runs at a time on a core (sched_domain = -1
+    /// means "no domain restriction"). Domain numbers 0..=DOMAIN_MAX.
+    pub domain: u8,
     /// seL4 MCP (maximum controlled priority): the highest priority (smallest
     /// number) this task may assign to other tasks via the TCB priority setters.
     /// Default 0 (highest / unrestricted, like the root task); a task can lower
@@ -298,6 +302,7 @@ impl Task {
             unpark_pending: false,
             pref_cpu: 0,
             prio: 128,
+            domain: 0,
             mcp: 0,
             sc_budget: 0,
             sc_period: 0,
@@ -395,6 +400,16 @@ static mut IDLE_KCTX: [u64; MAX_CORES] = [0; MAX_CORES];
 static mut IDLE_FPU: [FpuArea; MAX_CORES] = [const { FpuArea::init_state() }; MAX_CORES];
 static mut BOOT_CR3_BY_CORE: [u64; MAX_CORES] = [0; MAX_CORES];
 static mut IDLE_CR3: [u64; MAX_CORES] = [0; MAX_CORES];
+/// seL4 domain scheduler state: the domain currently scheduled on the BSP
+/// (sched_domain = -1 means no domain scheduling — every thread is runnable
+/// regardless of domain). Domain bits advance only on timer ticks, via a
+/// per-image schedule of 8 domain slots (seL4 `sched_domain_schedule`).
+pub const MAX_DOMAINS: usize = 16;
+static mut SCHED_DOMAIN: i16 = -1; // -1 = domain scheduling disabled
+static mut DOMAIN_SCHEDULE: [u8; 16] = [0; 16];
+static mut DOMAIN_SCHEDULE_LEN: usize = 0;
+static mut DOMAIN_SCHEDULE_IDX: usize = 0;
+
 static AP_READY: [Pad64<core::sync::atomic::AtomicBool>; MAX_CORES] = [
     const { Pad64(core::sync::atomic::AtomicBool::new(false)) }, const { Pad64(core::sync::atomic::AtomicBool::new(false)) },
     const { Pad64(core::sync::atomic::AtomicBool::new(false)) }, const { Pad64(core::sync::atomic::AtomicBool::new(false)) },
@@ -1132,6 +1147,14 @@ fn rq_pop_locked(core: usize) -> usize {
                 if sc_blocked {
                     continue;
                 }
+                // Domain scheduling: only threads of the current domain may run.
+                if t < MAX_TASKS && task(t).domain != 0 {
+                    if unsafe { SCHED_DOMAIN } < 0 { /* disabled */ }
+                    else {
+                        let d = task(t).domain - 1; // domain 1..=MAX_DOMAINS map to 0..
+                        if d as usize >= MAX_DOMAINS || d != unsafe { SCHED_DOMAIN as u8 } { continue; }
+                    }
+                }
                 let p = if t < MAX_TASKS { task(t).prio as u16 } else { u16::MAX };
                 if p < best_prio {
                     best_prio = p;
@@ -1495,6 +1518,50 @@ pub fn schedule() {
 /// Timer-tick preemption. Only preempt when the CPU was running user code
 /// (cs&3==3); preempting inside a kernel syscall risks re-entrancy since the
 /// interrupted context would resume mid-lock. `from_user` tells us which.
+/// seL4 sched_domain: advance to the next domain in the schedule (called from
+/// the timer tick path when a domain schedule is configured). Returns true if
+/// a reschedule is needed.
+pub fn domain_tick() -> bool {
+    unsafe {
+        if SCHED_DOMAIN < 0 || DOMAIN_SCHEDULE_LEN == 0 { return false; }
+        DOMAIN_SCHEDULE_IDX = (DOMAIN_SCHEDULE_IDX + 1) % DOMAIN_SCHEDULE_LEN;
+        let d = DOMAIN_SCHEDULE[DOMAIN_SCHEDULE_IDX];
+        if d as i16 == SCHED_DOMAIN { return false; }
+        SCHED_DOMAIN = d as i16;
+        true
+    }
+}
+
+/// Configure the BSP domain schedule (seL4 sched_domain: an array of domain ids,
+/// one per time slice) and enable domain scheduling. Empty schedule disables it.
+pub fn set_domain_schedule(domains: &[u8]) -> bool {
+    if domains.len() > MAX_DOMAINS { return false; }
+    for &d in domains { if d as usize >= MAX_DOMAINS { return false; } }
+    unsafe {
+        DOMAIN_SCHEDULE_LEN = domains.len();
+        for i in 0..domains.len() { DOMAIN_SCHEDULE[i] = domains[i]; }
+        DOMAIN_SCHEDULE_IDX = 0;
+        if domains.is_empty() { SCHED_DOMAIN = -1; }
+        else { SCHED_DOMAIN = domains[0] as i16; }
+    }
+    true
+}
+
+/// Current domain on the BSP (-1 if domain scheduling is disabled).
+pub fn cur_domain() -> i16 { unsafe { SCHED_DOMAIN } }
+
+/// Set a task's domain (0 = no domain restriction; 1..=MAX_DOMAINS-1).
+pub fn set_task_domain(tid: usize, domain: u8) -> bool {
+    if tid == 0 || tid >= MAX_TASKS || domain as usize > MAX_DOMAINS { return false; }
+    let _l = crate::sync::SCHED.lock();
+    task_mut(tid).domain = domain;
+    true
+}
+pub fn task_domain_of(tid: usize) -> u8 {
+    if tid >= MAX_TASKS { return 0; }
+    task(tid).domain
+}
+
 pub fn preempt(from_user: bool) {
     if !SCHED_ACTIVE.load(Ordering::Relaxed) || !from_user {
         return;

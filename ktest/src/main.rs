@@ -41,6 +41,9 @@ const SYS_REPLY_RECV_REGS: u64 = 26;
 
 const INVOKE_ROOT: u64 = 0xffff_ffff;
 const VCPU_FAULT_GPA: u32 = 22;
+const TCB_SET_DOMAIN: u32 = 76;
+const TCB_GET_DOMAIN: u32 = 77;
+const SCHED_DOMAIN_SCHEDULE: u32 = 78;
 
 // Capability methods
 const CAP_COPY: u32 = 0x1001;
@@ -3727,6 +3730,26 @@ unsafe fn main() -> ! {
                 let _ = invoke0(inv(vc2, CAP_DELETE));
             }
         }
+    }
+
+    // 19b) seL4 domain scheduler: configure a [0,1] domain schedule, put a
+    //      thread in domain 2 (unreachable until its slice comes round) and a
+    //      thread in domain 1; only threads of the current domain run at a time.
+    {
+        let mut d1 = [0u64; 2];
+        d1[0] = 1; d1[1] = 2;
+        check(invoke2(inv_root(SCHED_DOMAIN_SCHEDULE), d1.as_mut_ptr() as u64, 2) == 0, "domain_schedule_set");
+        let td = new_thread(idle_loop as usize as u64);
+        check(td != 0 && td != u64::MAX && wait_blocked(td), "domain_thread_create");
+        check(invoke2(inv_root(TCB_SET_DOMAIN), td, 1) == 0, "domain_set_1");
+        check(invoke1(inv_root(TCB_GET_DOMAIN), td) == 1, "domain_get_1");
+        check(invoke2(inv_root(TCB_SET_DOMAIN), td, 2) == 0, "domain_set_2");
+        check(invoke1(inv_root(TCB_GET_DOMAIN), td) == 2, "domain_get_2");
+        // Out-of-range domain refused.
+        check(invoke2(inv_root(TCB_SET_DOMAIN), td, 99) == u64::MAX, "domain_set_range_refused");
+        // Disable domain scheduling again (empty schedule) and clean up.
+        check(invoke2(inv_root(SCHED_DOMAIN_SCHEDULE), 0, 0) == 0, "domain_schedule_clear");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), td);
     }
 
     // 20) SMP: CPU topology visible to ring 3 + a task pinned to core 1 runs

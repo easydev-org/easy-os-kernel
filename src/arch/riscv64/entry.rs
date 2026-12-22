@@ -250,6 +250,7 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
             crate::sched::notify(nid);
         }
         let _ = crate::sched::sc_tick(crate::clock::now());
+    let _ = crate::sched::domain_tick();
         let from_user = (f.mstatus & (3 << 11)) == 0; // MPP == U(00)
         let _ = crate::sched::service_stall_request(from_user);
         crate::sched::preempt(from_user);

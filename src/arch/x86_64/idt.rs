@@ -270,6 +270,7 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
             // task is skipped until replenished) rather than by forcing an unsafe
             // kernel-context preemption here.
             let _ = sched::sc_tick(crate::clock::now());
+            let _ = sched::domain_tick();
             sched::preempt(f.cs & 3 == 3);
         }
         0x30 => {

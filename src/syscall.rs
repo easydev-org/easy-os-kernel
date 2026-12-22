@@ -123,6 +123,8 @@ pub const TCB_M_CAP_RESUME: u32 = 31;         // () resume a parked delegated ta
 // SET_SCHED_CONTEXT, etc. Moved to the free 61..63 block.
 pub const TCB_M_SET_PRIORITY: u32 = 61;
 /// seL4 TCB_SetMCPriority / TCB_GetMCPriority (root methods on a tid).
+pub const TCB_M_SET_DOMAIN: u32 = 76;  // (tid, domain)
+pub const TCB_M_GET_DOMAIN: u32 = 77;  // (tid) -> domain
 pub const TCB_M_SET_MCP: u32 = 72;
 pub const TCB_M_GET_MCP: u32 = 73;
 /// seL4 IRQControl_Get: create an IRQHandler capability for IRQ line a2.
@@ -387,6 +389,9 @@ pub const OP_TCB_CAP_SAVE_CALLER: u64 = 197;
 pub const OP_TCB_CAP_RESUME: u64 = 198;
 pub const OP_SET_MCP: u64 = 202;
 pub const OP_GET_MCP: u64 = 203;
+pub const OP_SET_DOMAIN: u64 = 217;
+pub const OP_GET_DOMAIN: u64 = 218;
+pub const OP_DOMAIN_SCHEDULE: u64 = 219;
 pub const OP_IRQ_HANDLER_GET: u64 = 204;
 pub const OP_IRQ_BIND_NOTIF: u64 = 205;
 pub const OP_IRQ_UNBIND_NOTIF: u64 = 206;
@@ -725,6 +730,9 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::Root, TCB_M_SC_REMAINING) => op(tid, OP_TCB_SC_REMAINING, a1, 0, 0, 0, 0),
         (crate::cap::ObjKind::Root, TCB_M_SET_MCP) => op(tid, OP_SET_MCP, a1, a2, 0, 0, 0),
         (crate::cap::ObjKind::Root, TCB_M_GET_MCP) => op(tid, OP_GET_MCP, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_SET_DOMAIN) => op(tid, OP_SET_DOMAIN, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_GET_DOMAIN) => op(tid, OP_GET_DOMAIN, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, 78) => op(tid, OP_DOMAIN_SCHEDULE, a1, a2, 0, 0, 0), // SCHED_DOMAIN_SCHEDULE
         (crate::cap::ObjKind::Root, IRQ_M_GET) => op(tid, OP_IRQ_HANDLER_GET, a1, 0, 0, 0, 0),
         // UNTYPED_CREATE is intentionally NOT available: all memory reaches
         // tasks solely through the boot untyped capability (split only).
@@ -2173,6 +2181,38 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 return u64::MAX;
             }
             sched::mcp_of(target) as u64
+        }
+        OP_SET_DOMAIN => {
+            // a0 = target tid, a1 = domain (0 = unrestricted, 1..=MAX_DOMAINS-1).
+            // seL4 TCB_SetDomain: caller controls domain of a task it controls.
+            let target = a0 as usize;
+            let domain = a1 as u8;
+            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target)
+                || domain as usize > sched::MAX_DOMAINS {
+                u64::MAX
+            } else if sched::set_task_domain(target, domain) { 0 } else { u64::MAX }
+        }
+        OP_GET_DOMAIN => {
+            let target = a0 as usize;
+            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) {
+                return u64::MAX;
+            }
+            sched::task_domain_of(target) as u64
+        }
+        OP_DOMAIN_SCHEDULE => {
+            // a0 = user ptr to domain list (u64 words, 0..=MAX_DOMAINS entries),
+            // a1 = count. Configures the BSP domain schedule (seL4 sched_domain)
+            // or disables it when count == 0. Requires Root cap (dispatch).
+            let count = a1 as usize;
+            if count > sched::MAX_DOMAINS { return u64::MAX; }
+            let mut words = [0u64; sched::MAX_DOMAINS];
+            if count > 0 && !read_user_words(tid, a0, count, &mut words) { return u64::MAX; }
+            let mut doms = [0u8; sched::MAX_DOMAINS];
+            for i in 0..count {
+                if words[i] as usize >= sched::MAX_DOMAINS { return u64::MAX; }
+                doms[i] = words[i] as u8;
+            }
+            if sched::set_domain_schedule(&doms[..count]) { 0 } else { u64::MAX }
         }
         OP_IRQ_HANDLER_GET => {
             // a1 = IRQ line number (0..255). Creates an IRQHandler object and
