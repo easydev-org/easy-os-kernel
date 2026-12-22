@@ -135,6 +135,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         // ---- SMP: enumerate CPUs (ACPI MADT), enable LAPIC, start APs ----
         let rsdp = boot::rsdp_addr(start_info);
         acpi::probe_topology(rsdp);
+        acpi::parse_dmar(rsdp);
         let n = acpi::topo_count();
         if n > 0 {
             smp::map_lapic();

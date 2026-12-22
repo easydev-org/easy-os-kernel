@@ -220,6 +220,10 @@ pub fn iommu_destroy(_root: u64) {}
 pub fn iommu_map(_root: u64, _iova: u64, _hpa: u64, _size: u64, _perms: u64) -> bool { false }
 pub fn iommu_unmap(_root: u64, _iova: u64) -> bool { false }
 pub fn iommu_translate(_root: u64, _iova: u64) -> Option<(u64, u64)> { None }
+pub fn iommu_attach(_root: u64, _rid: u16) -> bool { false }
+pub fn iommu_context(_root: u64, _rid: u16) -> Option<(bool, u64, u64)> { None }
+pub fn iommu_platform_attach(_root: u64) -> bool { false }
+pub fn iommu_unit_bound(_root: u64) -> Option<u64> { None }
 
 extern "C" { fn vcpu_run_asm(v: *mut Vcpu, guest_hcr: u64) -> u64; }
 

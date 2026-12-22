@@ -55,6 +55,9 @@ const RT_IOMMU: u64 = 11;
 const IOMMU_MAP: u32 = 10;
 const IOMMU_UNMAP: u32 = 11;
 const IOMMU_TRANSLATE: u32 = 12;
+const IOMMU_ATTACH: u32 = 13;
+const IOMMU_CONTEXT: u32 = 14;
+const IOMMU_PLATFORM: u32 = 15;
 const TCB_GET_DOMAIN: u32 = 77;
 const SCHED_DOMAIN_SCHEDULE: u32 = 78;
 
@@ -4083,6 +4086,21 @@ unsafe fn main() -> ! {
                 check(invoke4(inv(iom_ro, IOMMU_MAP), 0x3000_0000, 0x5000_0000, FRAME_SIZE_4K, 3) == u64::MAX, "iommu_ro_map_refused");
                 check(invoke1(inv(iom_ro, IOMMU_TRANSLATE), 0x2000_0000) != u64::MAX, "iommu_ro_translate_ok");
                 check(invoke1(inv(iom, IOMMU_UNMAP), 0x2000_0000) == 0, "iommu_unmap_2m");
+                // Platform wiring: attach a PCI requester id to the domain ->
+                // VT-d root/context entry built pointing at the domain's
+                // second-level root; query it back; platform_attach returns 1
+                // when a DMAR remapping unit exists, 0 on QEMU microvm (no
+                // emulated IOMMU), never a failure.
+                check(invoke1(inv(iom, IOMMU_ATTACH), 0x0210) == 0, "iommu_attach_device");
+                let ctx = invoke1(inv(iom, IOMMU_CONTEXT), 0x0210);
+                check(ctx != u64::MAX && (ctx & 1) == 1, "iommu_context_present");
+                // Different bus: no root entry -> context absent.
+                check(invoke1(inv(iom, IOMMU_CONTEXT), 0x0310) == u64::MAX, "iommu_context_other_bus_absent");
+                // READ-only cap cannot attach.
+                let iom_ro2 = invoke2(inv(iom, CAP_DERIVE), R_READ, 0);
+                check(invoke1(inv(iom_ro2, IOMMU_ATTACH), 0x0211) == u64::MAX, "iommu_attach_ro_refused");
+                let plat = invoke0(inv(iom, IOMMU_PLATFORM));
+                check(plat == 0 || plat == 1, "iommu_platform_attach");
                 let _ = invoke0(inv(iom, CAP_DELETE));
             }
             // Destroying the Vcpu object releases its kernel-side VMX resources

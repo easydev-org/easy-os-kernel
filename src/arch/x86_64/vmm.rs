@@ -709,6 +709,10 @@ pub fn iommu_map(root: u64, iova: u64, hpa: u64, size: u64, perms: u64) -> bool 
 }
 pub fn iommu_unmap(root: u64, iova: u64) -> bool { crate::arch::x86_64::iommu::unmap(root, iova) }
 pub fn iommu_translate(root: u64, iova: u64) -> Option<(u64, u64)> { crate::arch::x86_64::iommu::translate(root, iova) }
+pub fn iommu_attach(root: u64, rid: u16) -> bool { crate::arch::x86_64::iommu::attach_device(root, rid) }
+pub fn iommu_context(root: u64, rid: u16) -> Option<(bool, u64, u64)> { crate::arch::x86_64::iommu::context_entry(root, rid) }
+pub fn iommu_platform_attach(root: u64) -> bool { crate::arch::x86_64::iommu::platform_attach(root) }
+pub fn iommu_unit_bound(root: u64) -> Option<u64> { crate::arch::x86_64::iommu::unit_bound(root) }
 
 /// Create an EPT root (zeroed 4-level table) — kernel-owned EPT object.
 pub fn ept_create() -> Option<u64> { crate::arch::x86_64::ept::create_root() }

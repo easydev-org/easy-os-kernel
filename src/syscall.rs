@@ -252,6 +252,15 @@ pub const VCPU_M_GET_EPT: u32 = 27;
 pub const IOMMU_M_MAP: u32 = 10;
 pub const IOMMU_M_UNMAP: u32 = 11;
 pub const IOMMU_M_TRANSLATE: u32 = 12;
+/// Attach a PCI requester id (bus<<8|dev<<3|fn) to this DMA domain: builds the
+/// VT-d root/context entries pointing at the domain's second-level page table.
+pub const IOMMU_M_ATTACH: u32 = 13;
+/// Query the context entry for a requester id: returns
+/// `(present ? 1 : 0) | (s2_root << 1) | (aw << 57)` or u64::MAX.
+pub const IOMMU_M_CONTEXT: u32 = 14;
+/// Program the platform IOMMU unit (from ACPI DMAR) with this domain's root
+/// table (returns 1 if a unit was programmed, 0 if no unit / not supported).
+pub const IOMMU_M_PLATFORM: u32 = 15;
 pub const EPT_M_MAP: u32 = 10;
 pub const EPT_M_UNMAP: u32 = 11;
 pub const EPT_M_TRANSLATE: u32 = 12;
@@ -271,6 +280,9 @@ pub const OP_VCPU_FAULT_GPA: u64 = 216;
 pub const OP_IOMMU_MAP: u64 = 228;
 pub const OP_IOMMU_UNMAP: u64 = 229;
 pub const OP_IOMMU_TRANSLATE: u64 = 230;
+pub const OP_IOMMU_ATTACH: u64 = 231;
+pub const OP_IOMMU_CONTEXT: u64 = 232;
+pub const OP_IOMMU_PLATFORM: u64 = 233;
 pub const OP_VCPU_SET_EPT: u64 = 223;
 pub const OP_VCPU_GET_EPT: u64 = 224;
 pub const OP_EPT_MAP: u64 = 225;
@@ -846,6 +858,9 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::Iommu(_), IOMMU_M_MAP) => op(tid, OP_IOMMU_MAP, slot as u64, a1, a2, a3, a4),
         (crate::cap::ObjKind::Iommu(_), IOMMU_M_UNMAP) => op(tid, OP_IOMMU_UNMAP, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Iommu(_), IOMMU_M_TRANSLATE) => op(tid, OP_IOMMU_TRANSLATE, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::Iommu(_), IOMMU_M_ATTACH) => op(tid, OP_IOMMU_ATTACH, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::Iommu(_), IOMMU_M_CONTEXT) => op(tid, OP_IOMMU_CONTEXT, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::Iommu(_), IOMMU_M_PLATFORM) => op(tid, OP_IOMMU_PLATFORM, slot as u64, 0, 0, 0, 0),
         _ => unknown_method(method),
     }
 }
@@ -3105,6 +3120,48 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 Some((hpa, perms)) => (hpa & 0x000f_ffff_ffff_ffff) | ((perms & 7) << 56),
                 None => u64::MAX,
             }
+        }
+        OP_IOMMU_ATTACH => {
+            // a0 = Iommu cap slot (WRITE), a1 = PCI requester id. Builds the
+            // VT-d root/context entries pointing at this domain's second-level
+            // page table (seL4 IOMMU/DMA-domain attach).
+            let root = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return u64::MAX },
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            if crate::vmm::iommu_attach(root, a1 as u16) { 0 } else { u64::MAX }
+        }
+        OP_IOMMU_CONTEXT => {
+            // a0 = Iommu cap slot (READ), a1 = requester id -> encoded context
+            // entry or u64::MAX when the bus/context entry is absent.
+            let root = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
+                    crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return u64::MAX },
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            match crate::vmm::iommu_context(root, a1 as u16) {
+                Some((present, s2, aw)) => (if present { 1u64 } else { 0 }) | (s2 << 1) | (aw << 57),
+                None => u64::MAX,
+            }
+        }
+        OP_IOMMU_PLATFORM => {
+            // a0 = Iommu cap slot (WRITE): program the platform remapping unit
+            // (from ACPI DMAR) with this domain's root table. Returns 1 if a
+            // hardware unit was programmed, 0 when no unit exists, u64::MAX on
+            // a bad cap.
+            let root = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return u64::MAX },
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            if crate::vmm::iommu_platform_attach(root) { 1 } else { 0 }
         }
         OP_VCPU_SET_EPT => {
             // a0 = Vcpu cap slot (WRITE), a1 = Ept cap slot (READ). seL4

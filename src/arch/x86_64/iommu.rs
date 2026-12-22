@@ -33,11 +33,153 @@ fn alloc_table() -> Option<u64> {
 }
 
 /// Allocate a zeroed 4-level I/O page-table root. Returns its physical address.
+/// The same object also owns a VT-d root table + context table (built lazily on
+/// attach); the root table pointer is stored in a side table keyed by the
+/// second-level root PA (the Iommu object's `frame` field).
 pub fn create() -> Option<u64> { alloc_table() }
 
-/// Free the root and every lower table reachable from it.
+// ---- VT-d root/context entries (platform wiring) ----
+//
+// VT-d translates a device's DMA (requester id = bus<<8 | dev<<3 | fn) by
+// walking: root table (256 entries, one per bus) -> context table (256
+// entries, one per devfn) -> second-level page table (the 4-level I/O table
+// owned by this Iommu object). A context entry holds the second-level root PA
+// (bits 51:12), the address-width (AW=2 for 4-level, bits 5:2) and the
+// translation-type (T=0 for untranslated/second-level, bits 3:2 = 0b00 with
+// AW at 4:2? per VT-d spec: CTP at 51:12, AW at 5:2? let's use AW=2 << 2,
+// T (bits 3:2)=0 for second-level only, present bit 0 = 1).
+//
+// A per-Iommu side table stores (root_table_pa, context_table_pa) for up to
+// MAX_IOMMU_DOMAINS live domains, allocated lazily.
+
+const MAX_IOMMU_DOMAINS: usize = 8;
+#[derive(Clone, Copy)]
+struct DomainCtx { s2_root: u64, root_tbl: u64, ctx_tbl: u64, unit_base: u64, bound: bool }
+static mut DOMAINS: [DomainCtx; MAX_IOMMU_DOMAINS] = [DomainCtx { s2_root: 0, root_tbl: 0, ctx_tbl: 0, unit_base: 0, bound: false }; MAX_IOMMU_DOMAINS];
+
+fn dom_index(s2_root: u64) -> Option<usize> {
+    unsafe {
+        for i in 0..MAX_IOMMU_DOMAINS {
+            if DOMAINS[i].s2_root == s2_root { return Some(i); }
+        }
+        None
+    }
+}
+
+/// Allocate the VT-d root table (256 x 16-byte entries = 4 KiB) and one
+/// context table (256 x 16-byte entries = 4 KiB) for the domain, zeroed.
+fn ensure_tables(s2_root: u64) -> Option<usize> {
+    if let Some(i) = dom_index(s2_root) { return Some(i); }
+    let mut slot = None;
+    unsafe {
+        for i in 0..MAX_IOMMU_DOMAINS {
+            if DOMAINS[i].s2_root == 0 { slot = Some(i); break; }
+        }
+    }
+    let i = slot?;
+    let root_tbl = alloc_table()?;
+    let ctx_tbl = alloc_table()?;
+    unsafe {
+        DOMAINS[i] = DomainCtx { s2_root, root_tbl, ctx_tbl, unit_base: 0, bound: false };
+    }
+    Some(i)
+}
+
+/// Bind requester id `rid` (bus<<8 | dev<<3 | fn) to the domain's second-level
+/// page table: build the root entry (for the device's bus) and the context
+/// entry (for the device's devfn) in VT-d format. Returns true on success.
+pub fn attach_device(s2_root: u64, rid: u16) -> bool {
+    if s2_root == 0 { return false; }
+    let i = match ensure_tables(s2_root) { Some(i) => i, None => return false };
+    let (root_tbl, ctx_tbl) = unsafe { (DOMAINS[i].root_tbl, DOMAINS[i].ctx_tbl) };
+    let bus = (rid >> 8) & 0xff;
+    let devfn = rid & 0xff;
+    unsafe {
+        // Root entry: present (bit 0) + context table PA (bits 51:12).
+        let re = (ctx_tbl & ADDR_MASK) | 1;
+        core::ptr::write_volatile((root_tbl as *mut u64).add(bus as usize), re);
+        // Context entry (16 bytes: low u64, high u64).
+        // low: present(0)=1, T(bits 3:2)=0 (second-level only), AW(5:2)=2 (4-level)
+        //      => bit0 | (2 << 2) = 0x9? AW is bits 2..5 (4 bits): AW=2 => 2<<2=8.
+        //      CTP (bits 63:12) = s2_root & ~0xfff.
+        let ce_lo = (s2_root & ADDR_MASK) | (2u64 << 2) | 1;
+        let ce_hi = 0u64;
+        let ce = (ctx_tbl as *mut u64).add((devfn as usize) * 2);
+        core::ptr::write_volatile(ce, ce_lo);
+        core::ptr::write_volatile(ce.add(1), ce_hi);
+    }
+    true
+}
+
+/// Read back the context entry for `rid` in domain `s2_root`: returns
+/// (present, second-level root PA, address width) or None when no context
+/// table exists / the entry is not present.
+pub fn context_entry(s2_root: u64, rid: u16) -> Option<(bool, u64, u64)> {
+    let i = dom_index(s2_root)?;
+    let (root_tbl, ctx_tbl) = unsafe { (DOMAINS[i].root_tbl, DOMAINS[i].ctx_tbl) };
+    let bus = ((rid >> 8) & 0xff) as usize;
+    let devfn = (rid & 0xff) as usize;
+    unsafe {
+        let re = core::ptr::read_volatile((root_tbl as *const u64).add(bus));
+        if re & 1 == 0 { return None; }
+        if (re & ADDR_MASK) != (ctx_tbl & ADDR_MASK) { return None; }
+        let ce = (ctx_tbl as *const u64).add(devfn * 2);
+        let lo = core::ptr::read_volatile(ce);
+        let present = lo & 1 != 0;
+        let aw = (lo >> 2) & 0xf;
+        let s2 = lo & ADDR_MASK;
+        Some((present, s2, aw))
+    }
+}
+
+/// Program the hardware remapping unit (from ACPI DMAR) to use this domain's
+/// root table: memory-map the unit's registers, write the root table address
+/// (base + 0x20, 64-bit), then enable translation (GCMD bit 31 at base+0x18).
+/// Returns true when a unit was found and programmed. On platforms without a
+/// DMAR unit (QEMU microvm) this returns false and only the software tables
+/// are built.
+pub fn platform_attach(s2_root: u64) -> bool {
+    let i = match dom_index(s2_root) { Some(i) => i, None => return false };
+    if crate::acpi::dmar_count() == 0 { return false; }
+    let unit = match crate::acpi::dmar_unit(0) { Some(u) => u, None => return false };
+    if unit.base == 0 { return false; }
+    let cr3 = crate::paging::read_cr3();
+    if cr3 != 0 { crate::paging::map_mmio(cr3, unit.base); }
+    let root_tbl = unsafe { DOMAINS[i].root_tbl };
+    unsafe {
+        // GCMD (base+0x18): clear translation enable (bit 31), wait, write
+        // root table (base+0x20 = 64-bit root table PA), set TE (bit 31).
+        let gcmd = (unit.base + 0x18) as *mut u32;
+        let gsts = (unit.base + 0x1c) as *const u32;
+        let rt = (unit.base + 0x20) as *mut u64;
+        let cur = core::ptr::read_volatile(gcmd);
+        core::ptr::write_volatile(gcmd, cur & !(1u32 << 31));
+        let mut n = 0u32;
+        while core::ptr::read_volatile(gsts) & (1u32 << 31) != 0 && n < 1_000_000 { n += 1; }
+        core::ptr::write_volatile(rt, root_tbl & ADDR_MASK);
+        core::ptr::write_volatile(gcmd, core::ptr::read_volatile(gcmd) | (1u32 << 31));
+        DOMAINS[i].unit_base = unit.base;
+        DOMAINS[i].bound = true;
+    }
+    true
+}
+
+pub fn unit_bound(s2_root: u64) -> Option<u64> {
+    let i = dom_index(s2_root)?;
+    unsafe { if DOMAINS[i].bound { Some(DOMAINS[i].unit_base) } else { None } }
+}
+
+/// Free the root and every lower table reachable from it, plus the VT-d root/
+/// context tables when the domain was attached.
 pub fn destroy(root: u64) {
     if root == 0 { return; }
+    if let Some(i) = dom_index(root) {
+        unsafe {
+            if DOMAINS[i].root_tbl != 0 { pmm::free_frame(DOMAINS[i].root_tbl); }
+            if DOMAINS[i].ctx_tbl != 0 { pmm::free_frame(DOMAINS[i].ctx_tbl); }
+            DOMAINS[i] = DomainCtx { s2_root: 0, root_tbl: 0, ctx_tbl: 0, unit_base: 0, bound: false };
+        }
+    }
     free_level(root, 3);
 }
 

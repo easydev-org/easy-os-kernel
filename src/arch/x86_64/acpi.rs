@@ -63,6 +63,131 @@ pub fn topo_count() -> usize { unsafe { TOPO_COUNT } }
 pub fn topo_ids() -> [u8; MAX_CPUS] { unsafe { TOPO_IDS } }
 pub fn topo_lapic_base() -> u64 { unsafe { TOPO_LAPIC } }
 
+// ---- ACPI DMAR (DMA Remapping Reporting) table discovery ----
+//
+// DMAR is the VT-d platform description: one or more DMA remapping hardware
+// units (DRHD, each with its register base and a device scope = the PCI
+// requester IDs it translates) plus optionally a RMRR (reserved memory).
+// The kernel parses it so the Iommu (DMA domain) object can be wired to the
+// hardware unit that owns a device, rather than only existing as a table.
+
+#[derive(Clone, Copy)]
+pub struct DmarUnit {
+    /// Register base of the remapping hardware unit (DRHD base_address).
+    pub base: u64,
+    /// Segment number (PCI segment).
+    pub segment: u16,
+    /// Flags: bit0 = INCLUDE_PCI_ALL (translates every device not claimed by
+    /// another unit).
+    pub flags: u8,
+    /// Number of device-scope entries (PCI requester IDs) parsed.
+    pub scope_count: u8,
+}
+
+const MAX_DMAR_UNITS: usize = 8;
+static mut DMAR_UNITS: [DmarUnit; MAX_DMAR_UNITS] = [DmarUnit { base: 0, segment: 0, flags: 0, scope_count: 0 }; MAX_DMAR_UNITS];
+static mut DMAR_COUNT: usize = 0;
+
+pub fn dmar_count() -> usize { unsafe { DMAR_COUNT } }
+pub fn dmar_unit(i: usize) -> Option<DmarUnit> {
+    unsafe { if i < DMAR_COUNT { Some(DMAR_UNITS[i]) } else { None } }
+}
+
+/// Locate the DMAR table through RSDP->XSDT/RSDT and parse its DRHD entries.
+/// Returns the number of DMA remapping units discovered (0 when no IOMMU is
+/// described, e.g. QEMU microvm without `-device intel-iommu`).
+pub fn parse_dmar(rsdp: u64) -> usize {
+    unsafe { DMAR_COUNT = 0; }
+    if rsdp == 0 { return 0; }
+    if rd8(rsdp) != b'R' || rd8(rsdp + 1) != b'S' || rd8(rsdp + 2) != b'D' { return 0; }
+    let rev = rd8(rsdp + 15);
+    let xsdt = if rev >= 2 {
+        (rd32(rsdp + 24) as u64) | ((rd32(rsdp + 28) as u64) << 32)
+    } else {
+        rd32(rsdp + 16) as u64
+    };
+    if xsdt == 0 { return 0; }
+    let is_xsdt = rev >= 2;
+    let sdt_len = rd32(xsdt + 4) as usize;
+    if sdt_len < 36 || !checksum_ok(xsdt, sdt_len) { return 0; }
+    let entries_start = xsdt + 36;
+    let mut dmar = 0u64;
+    if is_xsdt {
+        let count = (sdt_len - 36) / 8;
+        for i in 0..count {
+            let p = entries_start + (i as u64) * 8;
+            let tbl = (rd32(p) as u64) | ((rd32(p + 4) as u64) << 32);
+            if rd8(tbl) == b'D' && rd8(tbl + 1) == b'M' && rd8(tbl + 2) == b'A' && rd8(tbl + 3) == b'R' {
+                dmar = tbl; break;
+            }
+        }
+    } else {
+        let count = (sdt_len - 36) / 4;
+        for i in 0..count {
+            let p = entries_start + (i as u64) * 4;
+            let tbl = rd32(p) as u64;
+            if rd8(tbl) == b'D' && rd8(tbl + 1) == b'M' && rd8(tbl + 2) == b'A' && rd8(tbl + 3) == b'R' {
+                dmar = tbl; break;
+            }
+        }
+    }
+    if dmar == 0 { return 0; }
+    let len = rd32(dmar + 4) as usize;
+    if len < 48 || !checksum_ok(dmar, len) { return 0; }
+    // DMAR header: 36-byte ACPI header + host_address_width(1) + flags(1) +
+    // reserved(10) = 48 bytes; then remapping structures, each with
+    // type(2) length(2) then structure-specific fields.
+    let mut off = 48usize;
+    while off + 4 <= len {
+        let ty = rd16(dmar + off as u64);
+        let slen = rd16(dmar + off as u64 + 2) as usize;
+        if slen < 4 || off + slen > len { break; }
+        if ty == 0 && slen >= 24 {
+            // DRHD: flags(1) reserved(1) segment(2) base(8) reserved(1)...
+            // Layout: type(2) len(2) flags(1) size(1) segment(2) base(8)
+            //         device_scope_offset(1) reserved(1) device_scope[..]
+            let flags = rd8(dmar + off as u64 + 4);
+            let segment = rd16(dmar + off as u64 + 6);
+            let base = (rd32(dmar + off as u64 + 8) as u64)
+                | ((rd32(dmar + off as u64 + 12) as u64) << 32);
+            // DeviceScopeOffset (byte at +16) is the offset from the start of
+            // this DRHD structure to the first device-scope entry (0 = none).
+            // Each scope entry: type(1) length(1) enumeration_id(2) ...
+            let scope_off = rd8(dmar + off as u64 + 16) as usize;
+            let mut scopes = 0u8;
+            if scope_off >= 18 && scope_off < slen {
+                let mut so = scope_off;
+                while so + 6 <= slen {
+                    let dlen = rd8(dmar + off as u64 + so as u64 + 1) as usize;
+                    if dlen < 6 || so + dlen > slen { break; }
+                    scopes = scopes.saturating_add(1);
+                    so += dlen;
+                }
+            }
+            unsafe {
+                if DMAR_COUNT < MAX_DMAR_UNITS {
+                    DMAR_UNITS[DMAR_COUNT] = DmarUnit { base, segment, flags, scope_count: scopes };
+                    DMAR_COUNT += 1;
+                }
+            }
+        }
+        off += slen;
+    }
+    if unsafe { DMAR_COUNT } > 0 {
+        serial::write_str("[mk]   ACPI DMAR: units=");
+        serial::write_u32(unsafe { DMAR_COUNT } as u32);
+        serial::write_str(" base0=");
+        serial::write_hex(unsafe { DMAR_UNITS[0].base });
+        serial::write_str(" scopes0=");
+        serial::write_u32(unsafe { DMAR_UNITS[0].scope_count } as u32);
+        serial::write_str("\n");
+    }
+    unsafe { DMAR_COUNT }
+}
+
+#[inline]
+fn rd16(a: u64) -> u16 { unsafe { core::ptr::read_unaligned(a as *const u16) } }
+
 /// Parse ACPI to discover CPUs. `rsdp` is the physical RSDP address from PVH.
 pub fn parse(rsdp: u64) -> Option<Topology> {
     if rsdp == 0 {
