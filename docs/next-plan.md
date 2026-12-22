@@ -110,13 +110,15 @@ invocation”。
 
 ## 阶段 4：并发/一致性增强（3-5 天）
 
-- [ ] **domain 调度 per-core**：`SCHED_DOMAIN`/`DOMAIN_SCHEDULE*` 从全局静态改为
-  每核状态（或明确文档化“仅 BSP 生效”并在 SMP 下返回不支持）。
-- [ ] **revoke 性能**：`revoke_cap_subtree` 的全表不动点扫描改为按 `parent_id`
-  建索引（或 MDB 双向链表），复杂度从 O(全表²) 降到 O(子树)。
-- [ ] **`OP_CAP_FIND` 覆盖全部 kind**（目前只支持 0/1/3/4/5），并考虑按 kind 建索引。
+- [x] **domain 调度 per-core**：`SCHED_DOMAIN` 与 `DOMAIN_SCHEDULE_IDX` 改为每核数组，
+  每个核心在自己的 timer tick 推进共享 schedule；`set_domain_schedule` 初始化全部核心。
+- [x] **revoke 性能**：`revoke_cap_subtree` 改为单次扫描建 parent->child 边表 + BFS，
+  不再做全表不动点重复扫描。
+- [x] **`OP_CAP_FIND` 覆盖全部 kind**（0..=18：endpoint/sharedpage/frame/region/notif/device/
+  untyped/tcb/sc/vspace/vcpu/reply/cnode/irq/ept/iommu/pagetable/root/clockpage），ktest 覆盖新增 kind。
 - [ ] **静态状态治理**：把 `static mut` 收敛到 `SyncCell<T>`/`UnsafeCell` 包装，
-  目标 < 50 处；对共享核心模块标注锁/中断假设。
+  目标 < 50 处；对共享核心模块标注锁/中断假设。（当前 136 处，主要分布在
+  `object/table.rs`、`sched/mod.rs`、`pmm.rs` 与各架构目录，尚未开始）
 - [ ] 验收：新增 SMP domain / revoke 性能 / cap_find kind 覆盖 ktest。
 
 ---
