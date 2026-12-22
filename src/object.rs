@@ -52,6 +52,10 @@ pub enum ObjType {
     CNode,
     /// An IRQ handler object (seL4 IRQHandler): authority over one IRQ line.
     IrqHandler,
+    /// An Intel EPT page-table root (seL4 EPT page table): maps GPA->HPA for a
+    /// vCPU. The kernel owns the EPT tables; ring-3 maps/unmaps through the
+    /// Ept capability methods (EPT_MAP/UNMAP/TRANSLATE).
+    Ept,
 }
 
 /// Maximum refill entries in a SchedContext object's refill list.
@@ -447,6 +451,26 @@ pub fn create(ty: ObjType) -> Option<u64> {
             create_full(ObjType::Reply, 0, 0)
         }
         ObjType::IrqHandler => create_full(ObjType::IrqHandler, 0, 0),
+        ObjType::Ept => {
+            // EPT root table: a zeroed PMM frame; lower tables are allocated
+            // on demand by ept::map. Freed by destroy() (ept::destroy_root).
+            let root = crate::vmm::ept_create()?;
+            unsafe {
+                reserve_one_obj();
+                for i in FreeObjSlots::new() {
+                    if !(*objs())[i].live {
+                        (*objs())[i] = Entry {
+                            live: true, ty: ObjType::Ept, frame: root, mmio_base: 0, mmio_len: 0,
+                            pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
+                            tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
+                            frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                        return Some(OBJ_ID_BASE + (i as u64) + 1);
+                    }
+                }
+            }
+            crate::vmm::ept_destroy(root);
+            None
+        }
         ObjType::CNode => {
             // A CNode owns a heap-allocated capability table (seL4 CNode).
             if let Some(id) = create_full(ObjType::CNode, 0, 0) {
@@ -1363,6 +1387,35 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
 /// Endpoint) or Notification object. The page is reserved in the untyped bitmap
 /// and zeroed; destroying the object later clears the bitmap page again
 /// (Untyped_Revoke / destroy reclaim path).
+pub fn untyped_retype_ept(untyped_id: u64, offset: u64) -> Option<u64> {
+    // Reserve one untyped page as the Ept object's backing slot, then allocate
+    // the EPT root table (like VSpace/NOTIF) from PMM.
+    let (base, len) = untyped_info(untyped_id)?;
+    if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len { return None; }
+    let uidx = idx(untyped_id)?;
+    let page = (offset / pmm::FRAME_SIZE as u64) as usize;
+    unsafe {
+        if page / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][page / 64] >> (page % 64)) & 1 != 0 { return None; }
+        (*ubits())[uidx][page / 64] |= 1 << (page % 64);
+    }
+    let root = crate::vmm::ept_create()?;
+    unsafe {
+        reserve_one_obj();
+        for i in FreeObjSlots::new() {
+            if !(*objs())[i].live {
+                (*objs())[i] = Entry {
+                    live: true, ty: ObjType::Ept, frame: root, mmio_base: 0, mmio_len: 0,
+                    pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: true,
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
+                    frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                return Some(OBJ_ID_BASE + (i as u64) + 1);
+            }
+        }
+    }
+    crate::vmm::ept_destroy(root);
+    None
+}
+
 pub fn untyped_retype_ep_notif(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64> {
     if ty != ObjType::Endpoint && ty != ObjType::Notification
         && ty != ObjType::Reply && ty != ObjType::CNode
@@ -1599,6 +1652,16 @@ fn note_vspace_fresh_map(root: u64) {
 }
 
 /// The PML4 root address of a VSpace object.
+/// Physical address of an Ept object's root table.
+pub fn ept_root(id: u64) -> Option<u64> {
+    match idx(id) {
+        Some(i) => unsafe {
+            if (*objs())[i].live && (*objs())[i].ty == ObjType::Ept { Some((*objs())[i].frame) } else { None }
+        },
+        None => None,
+    }
+}
+
 pub fn vspace_root(id: u64) -> Option<u64> {
     match idx(id) {
         Some(i) => unsafe {
@@ -2533,6 +2596,12 @@ pub fn destroy(id: u64) -> usize {
         (*objs())[i].frame_size = 0;
         (f, t, rl, fu, vr, sf, vs, dr, dfs)
     };
+    // Free an EPT object's whole table tree (root + every reachable table).
+    if ty == ObjType::Ept && frame != 0 {
+        crate::vmm::ept_destroy(frame);
+        let n = crate::sched::revoke_object_everywhere(id);
+        return n;
+    }
     // Free a VSpace's page-table root and any tables it holds (allocated
     // separately from the untyped backing page).
     if vspace_root != 0 {

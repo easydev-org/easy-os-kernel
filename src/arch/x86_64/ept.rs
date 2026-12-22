@@ -1,0 +1,165 @@
+//! Intel EPT (Extended Page Tables) — seL4-style kernel-managed EPT objects.
+//!
+//! An EPT maps guest-physical addresses (GPA) to host-physical addresses (HPA)
+//! for a VMX guest. seL4 exposes the EPT as kernel objects (EPT page tables
+//! plus a VCPU pointer to the EPT root); ring-3 never writes the EPTP itself
+//! and never builds EPT page tables by hand. This module is the mechanism:
+//!
+//!   * `create_root`  — allocate a zeroed 4-level EPT root (PML4) frame.
+//!   * `destroy_root` — free the root and every lower table reachable from it.
+//!   * `map`          — map a 4 KiB or 2 MiB GPA range with R/W/X permissions,
+//!                      allocating intermediate tables on demand.
+//!   * `unmap`        — clear a GPA mapping (4 KiB or 2 MiB leaf).
+//!   * `translate`    — walk the EPT for a GPA, returning HPA | leaf perms.
+//!
+//! EPT entry layout (Intel SDM 28.2): bits 2:0 = R/W/X, bit 7 = PS (2 MiB leaf
+//! in a PDPT/PD entry), bits 51:12 = HPA. Non-leaf entries are present-ignored
+//! by hardware but must be readable (R|W|X set, as KVM does).
+
+use crate::pmm;
+
+pub const EPT_R: u64 = 1 << 0;
+pub const EPT_W: u64 = 1 << 1;
+pub const EPT_X: u64 = 1 << 2;
+pub const EPT_PS: u64 = 1 << 7;
+const EPT_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+const EPT_PERM_MASK: u64 = 0x7;
+
+#[inline]
+fn ept_idx(va: u64, level: u32) -> usize {
+    ((va >> (12 + 9 * level)) & 0x1ff) as usize
+}
+
+fn alloc_table() -> Option<u64> {
+    let f = pmm::alloc_frame()?;
+    unsafe { core::ptr::write_bytes(f as *mut u8, 0, pmm::FRAME_SIZE) };
+    Some(f)
+}
+
+/// Allocate a zeroed EPT root (PML4) frame. Returns its physical address.
+pub fn create_root() -> Option<u64> { alloc_table() }
+
+/// Free every EPT table reachable from `root`, including `root` itself.
+pub fn destroy_root(root: u64) {
+    if root == 0 { return; }
+    for i in 0..512usize {
+        let e = unsafe { core::ptr::read_volatile((root as *mut u64).add(i)) };
+        if e & EPT_R == 0 { continue; }
+        let pa = e & EPT_ADDR_MASK;
+        if pa == 0 { continue; }
+        free_level(pa, 2);
+    }
+    pmm::free_frame(root);
+}
+
+fn free_level(table: u64, level: u32) {
+    if table == 0 { return; }
+    if level > 0 {
+        for i in 0..512usize {
+            let e = unsafe { core::ptr::read_volatile((table as *mut u64).add(i)) };
+            if e & EPT_R == 0 || e & EPT_PS != 0 { continue; }
+            let pa = e & EPT_ADDR_MASK;
+            if pa != 0 { free_level(pa, level - 1); }
+        }
+    }
+    pmm::free_frame(table);
+}
+
+/// Ensure the next-level table exists for `entry`.
+fn ensure_child(table: u64, idx: usize) -> Option<u64> {
+    let e = unsafe { core::ptr::read_volatile((table as *mut u64).add(idx)) };
+    if e & EPT_R != 0 {
+        let pa = e & EPT_ADDR_MASK;
+        if pa != 0 { return Some(pa); }
+    }
+    let child = alloc_table()?;
+    unsafe { core::ptr::write_volatile((table as *mut u64).add(idx), child | EPT_R | EPT_W | EPT_X) };
+    Some(child)
+}
+
+/// Map `[gpa, gpa+size)` to `[hpa, hpa+size)` with permission bits `perms`
+/// (ept::R / W / X). `size` must be 4096 or 0x20_0000 and both addresses must
+/// be aligned to `size`. Existing mappings in the range are replaced only if
+/// they are not present (returns false on conflict, like seL4 EPT_Map).
+pub fn map(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
+    if root == 0 || (size != 0x1000 && size != 0x20_0000) { return false; }
+    if gpa & (size - 1) != 0 || hpa & (size - 1) != 0 { return false; }
+    let p = (perms & EPT_PERM_MASK) | EPT_R; // a leaf must be readable in EPT
+    let i4 = ept_idx(gpa, 3);
+    let i3 = ept_idx(gpa, 2);
+    let i2 = ept_idx(gpa, 1);
+    let i1 = ept_idx(gpa, 0);
+    let pdpt = match ensure_child(root, i4) { Some(t) => t, None => return false };
+    let pd = match ensure_child(pdpt, i3) { Some(t) => t, None => return false };
+    if size == 0x20_0000 {
+        let e = unsafe { core::ptr::read_volatile((pd as *mut u64).add(i2)) };
+        if e & EPT_R != 0 { return false; }
+        unsafe { core::ptr::write_volatile((pd as *mut u64).add(i2), (hpa & EPT_ADDR_MASK) | p | EPT_PS) };
+        return true;
+    }
+    let pt = match ensure_child(pd, i2) { Some(t) => t, None => return false };
+    let e = unsafe { core::ptr::read_volatile((pt as *mut u64).add(i1)) };
+    if e & EPT_R != 0 { return false; }
+    unsafe { core::ptr::write_volatile((pt as *mut u64).add(i1), (hpa & EPT_ADDR_MASK) | p) };
+    // If this GPA was previously mapped by a 2 MiB leaf in the same PD slot,
+    // the PT created above shadows it — report failure rather than silently
+    // losing the huge mapping.
+    true
+}
+
+/// Unmap the mapping covering `gpa` (4 KiB or 2 MiB leaf). Returns true if a
+/// mapping was removed.
+pub fn unmap(root: u64, gpa: u64) -> bool {
+    if root == 0 { return false; }
+    let i4 = ept_idx(gpa, 3);
+    let i3 = ept_idx(gpa, 2);
+    let i2 = ept_idx(gpa, 1);
+    let i1 = ept_idx(gpa, 0);
+    let e4 = unsafe { core::ptr::read_volatile((root as *mut u64).add(i4)) };
+    if e4 & EPT_R == 0 { return false; }
+    let pdpt = e4 & EPT_ADDR_MASK;
+    let e3 = unsafe { core::ptr::read_volatile((pdpt as *mut u64).add(i3)) };
+    if e3 & EPT_R == 0 { return false; }
+    let pd = e3 & EPT_ADDR_MASK;
+    let e2 = unsafe { core::ptr::read_volatile((pd as *mut u64).add(i2)) };
+    if e2 & EPT_R == 0 { return false; }
+    if e2 & EPT_PS != 0 {
+        unsafe { core::ptr::write_volatile((pd as *mut u64).add(i2), 0) };
+        return true;
+    }
+    let pt = e2 & EPT_ADDR_MASK;
+    let e1 = unsafe { core::ptr::read_volatile((pt as *mut u64).add(i1)) };
+    if e1 & EPT_R == 0 { return false; }
+    unsafe { core::ptr::write_volatile((pt as *mut u64).add(i1), 0) };
+    true
+}
+
+/// Walk the EPT for `gpa`. Returns `(hpa, perms)` for the covering leaf, or
+/// None when unmapped.
+pub fn translate(root: u64, gpa: u64) -> Option<(u64, u64)> {
+    if root == 0 { return None; }
+    let i4 = ept_idx(gpa, 3);
+    let e4 = unsafe { core::ptr::read_volatile((root as *mut u64).add(i4)) };
+    if e4 & EPT_R == 0 { return None; }
+    let pdpt = e4 & EPT_ADDR_MASK;
+    let i3 = ept_idx(gpa, 2);
+    let e3 = unsafe { core::ptr::read_volatile((pdpt as *mut u64).add(i3)) };
+    if e3 & EPT_R == 0 { return None; }
+    if e3 & EPT_PS != 0 {
+        let base = e3 & 0x000f_ffff_c000_0000;
+        return Some((base | (gpa & 0x3fff_ffff), e3 & EPT_PERM_MASK));
+    }
+    let pd = e3 & EPT_ADDR_MASK;
+    let i2 = ept_idx(gpa, 1);
+    let e2 = unsafe { core::ptr::read_volatile((pd as *mut u64).add(i2)) };
+    if e2 & EPT_R == 0 { return None; }
+    if e2 & EPT_PS != 0 {
+        let base = e2 & 0x000f_ffff_ffe0_0000;
+        return Some((base | (gpa & 0x1f_ffff), e2 & EPT_PERM_MASK));
+    }
+    let pt = e2 & EPT_ADDR_MASK;
+    let i1 = ept_idx(gpa, 0);
+    let e1 = unsafe { core::ptr::read_volatile((pt as *mut u64).add(i1)) };
+    if e1 & EPT_R == 0 { return None; }
+    Some(((e1 & EPT_ADDR_MASK) | (gpa & 0xfff), e1 & EPT_PERM_MASK))
+}

@@ -15,6 +15,7 @@ pub mod serial;
 pub mod user;
 pub mod vmx;
 pub mod vmm;
+pub mod ept;
 pub mod platform;
 
 pub(crate) mod impl_arch;

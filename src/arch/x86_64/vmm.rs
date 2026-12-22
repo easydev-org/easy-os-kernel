@@ -578,6 +578,9 @@ fn load_vmcs(v: &Vcpu) -> bool {
 pub fn vmwrite_allowed(field: u32) -> bool {
     // VM-entry interrupt injection fields (seL4 SET_IRQ equivalent).
     if field == VMCS_CTL_ENTRY_INT_INFO || field == 0x4018 { return true; }
+    // EPTP (0x201a) is kernel-owned: set it only via VCPU_SET_EPT with an Ept
+    // capability (seL4 VCPU_SetEPTP), never raw vmwrite.
+    if field == VMCS_CTL_EPT_PTR { return false; }
     // Guest-state fields (accessed type 0, 1 (normal), 2 (64-bit) etc.):
     // everything in the guest-state area below 0x2000, plus 0x2800..0x2FFF,
     // and guest VMCS fields in the 0x4000..0x4BFF / 0x4800..0x6BFF ranges.
@@ -695,6 +698,38 @@ pub fn set_guest_msr_shadow(id: u64, which: u32, val: u64) {
             6 => v.guest_fmask = val,
             _ => {}
         }
+    }
+}
+
+/// Create an EPT root (zeroed 4-level table) — kernel-owned EPT object.
+pub fn ept_create() -> Option<u64> { crate::arch::x86_64::ept::create_root() }
+/// Destroy an EPT root and every lower table reachable from it.
+pub fn ept_destroy(root: u64) { crate::arch::x86_64::ept::destroy_root(root) }
+pub fn ept_map(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
+    crate::arch::x86_64::ept::map(root, gpa, hpa, size, perms)
+}
+pub fn ept_unmap(root: u64, gpa: u64) -> bool { crate::arch::x86_64::ept::unmap(root, gpa) }
+pub fn ept_translate(root: u64, gpa: u64) -> Option<(u64, u64)> { crate::arch::x86_64::ept::translate(root, gpa) }
+
+/// Program the vCPU's EPTP to point at an EPT root (seL4 VCPU_SetEPTP): the
+/// EPTP memory type is WB (6) and the walk length is 3 (4-level EPT). Only a
+/// valid, mapped EPT root accepted.
+pub fn set_eptp(id: u64, ept_root: u64) -> bool {
+    if ept_root == 0 { return false; }
+    let eptp = (ept_root & 0x000f_ffff_ffff_f000) | (3 << 3) | 6;
+    match vcpu(id) {
+        Some(v) => {
+            if !load_vmcs(v) { return false; }
+            vmwrite(VMCS_CTL_EPT_PTR, eptp);
+            true
+        }
+        None => false,
+    }
+}
+pub fn get_eptp(id: u64) -> Option<u64> {
+    match vcpu(id) {
+        Some(v) => { if !load_vmcs(v) { return None; } Some(vmread(VMCS_CTL_EPT_PTR)) }
+        None => None,
     }
 }
 

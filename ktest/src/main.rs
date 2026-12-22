@@ -45,6 +45,12 @@ const TCB_SET_DOMAIN: u32 = 76;
 const VCPU_SET_TCB: u32 = 23;
 const VCPU_GET_TCB: u32 = 24;
 const VCPU_INJECT_IRQ: u32 = 25;
+const VCPU_SET_EPT: u32 = 26;
+const VCPU_GET_EPT: u32 = 27;
+const EPT_MAP: u32 = 10;
+const EPT_UNMAP: u32 = 11;
+const EPT_TRANSLATE: u32 = 12;
+const RT_EPT: u64 = 10;
 const TCB_GET_DOMAIN: u32 = 77;
 const SCHED_DOMAIN_SCHEDULE: u32 = 78;
 
@@ -3741,6 +3747,57 @@ unsafe fn main() -> ! {
                 check(invoke1(inv(vc_ro, VCPU_SET_TCB), u64::MAX) == u64::MAX, "vcpu_ro_settcb_refused");
                 check(invoke1(inv(vc, VCPU_INJECT_IRQ), 0x20) == 0, "vcpu_inject_irq");
                 check(invoke1(inv(vc, VCPU_INJECT_IRQ), 0) == 0, "vcpu_inject_irq_clear");
+            }
+            // seL4-style EPT object model: an Ept object owns a kernel-built
+            // 4-level EPT; ring-3 maps/unmaps/translates through its capability
+            // and programs EPTP only via VCPU_SET_EPT (raw EPTP vmwrite is refused).
+            {
+                let ute = alloc_untyped(16);
+                check(ute != u64::MAX, "ept_untyped");
+                let ept = invoke3(inv(ute, UNTYPED_RETYPE), 0, RT_EPT, 0);
+                check(ept != u64::MAX, "ept_create");
+                check(invoke1(inv(ept, CAP_KIND), ept) == 17, "ept_cap_kind");
+                // Map a 4 KiB GPA -> HPA, translate it back with perms in bits 59:56.
+                let uth = alloc_untyped(4);
+                let hpa = if uth != u64::MAX {
+                    let fr = invoke4(inv(uth, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 1);
+                    if fr != u64::MAX { invoke0(inv(fr, CAP_OBJID)).wrapping_add(0) } else { 0 }
+                } else { 0 };
+                let _ = hpa;
+                // Use an arbitrary aligned HPA (the page frame of a fresh Frame via
+                // its physical address is opaque; use a fixed identity HPA < 512 GiB).
+                let g_hpa: u64 = 0x0010_0000;
+                check(invoke4(inv(ept, EPT_MAP), 0x4000_0000, g_hpa, FRAME_SIZE_4K, 7) == 0, "ept_map_4k");
+                let tr = invoke1(inv(ept, EPT_TRANSLATE), 0x4000_0100);
+                check(tr != u64::MAX && (tr & 0x00ff_ffff_ffff_f000) == g_hpa && (tr & 0xfff) == 0x100 && ((tr >> 56) & 7) == 7,
+                      "ept_translate_4k");
+                // Conflict: mapping the same GPA again is refused.
+                check(invoke4(inv(ept, EPT_MAP), 0x4000_0000, g_hpa, FRAME_SIZE_4K, 7) == u64::MAX, "ept_map_conflict_refused");
+                // Unmap then translate misses.
+                check(invoke1(inv(ept, EPT_UNMAP), 0x4000_0000) == 0, "ept_unmap_4k");
+                check(invoke1(inv(ept, EPT_TRANSLATE), 0x4000_0000) == u64::MAX, "ept_translate_unmapped");
+                // 2 MiB leaf mapping at a fresh GPA region (no lower PT there).
+                check(invoke4(inv(ept, EPT_MAP), 0x6000_0000, 0x4000_0000, FRAME_SIZE_2M, 3) == 0, "ept_map_2m");
+                let tr2 = invoke1(inv(ept, EPT_TRANSLATE), 0x6000_0000 + 0x12_3456);
+                check(tr2 != u64::MAX && (tr2 & 0x00ff_ffff_ffff_f000) == (0x4000_0000 + 0x12_3000) && ((tr2 >> 56) & 7) == 3,
+                      "ept_translate_2m");
+                // Misaligned map refused.
+                check(invoke4(inv(ept, EPT_MAP), 0x4000_1000, 0x4000_0000, FRAME_SIZE_2M, 3) == u64::MAX, "ept_map_misaligned_refused");
+                // READ-only Ept cap cannot map/unmap.
+                let ept_ro = invoke2(inv(ept, CAP_DERIVE), R_READ, 0);
+                check(ept_ro != u64::MAX, "ept_ro_derive");
+                check(invoke4(inv(ept_ro, EPT_MAP), 0x5000_0000, g_hpa, FRAME_SIZE_4K, 7) == u64::MAX, "ept_ro_map_refused");
+                check(invoke1(inv(ept_ro, EPT_TRANSLATE), 0x6000_0000) != u64::MAX, "ept_ro_translate_ok");
+                // VCPU_SET_EPT: program EPTP from the Ept object; GET_EPT returns it
+                // with walk-length 3 and memory type 6 (WB).
+                check(invoke1(inv(vc, VCPU_SET_EPT), ept) == 0, "vcpu_set_ept");
+                let eptp = invoke0(inv(vc, VCPU_GET_EPT));
+                check(eptp != u64::MAX && (eptp & 7) == 6 && ((eptp >> 3) & 7) == 3, "vcpu_get_ept");
+                // Raw VMCS EPTP vmwrite is refused (kernel-owned field).
+                check(invoke2(inv(vc, VCPU_VMWRITE), 0x201a, 0x1234) == u64::MAX, "vcpu_vmwrite_eptp_refused");
+                // Nested: translating at a higher level still works after 2M mapping.
+                check(invoke1(inv(ept, EPT_UNMAP), 0x6000_0000) == 0, "ept_unmap_2m");
+                let _ = invoke0(inv(ept, CAP_DELETE));
             }
             // Destroying the Vcpu object releases its kernel-side VMX resources
             // and the vmm side-table slot: a recreated Vcpu works again and the

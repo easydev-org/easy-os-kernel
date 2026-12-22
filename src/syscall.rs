@@ -244,6 +244,11 @@ pub const VCPU_M_TRAPIO: u32 = 19;
 pub const VCPU_M_MSR_PASSTHRU: u32 = 20;
 pub const VCPU_M_SETMSRSHADOW: u32 = 21;
 pub const VCPU_M_FAULT_GPA: u32 = 22;
+pub const VCPU_M_SET_EPT: u32 = 26;
+pub const VCPU_M_GET_EPT: u32 = 27;
+pub const EPT_M_MAP: u32 = 10;
+pub const EPT_M_UNMAP: u32 = 11;
+pub const EPT_M_TRANSLATE: u32 = 12;
 pub const VCPU_M_SET_TCB: u32 = 23;
 pub const VCPU_M_GET_TCB: u32 = 24;
 pub const VCPU_M_INJECT_IRQ: u32 = 25;
@@ -257,6 +262,11 @@ pub const OP_SENDV: u64 = 55;
 pub const OP_RECVV: u64 = 56;
 pub const OP_RECVV_NB: u64 = 103;
 pub const OP_VCPU_FAULT_GPA: u64 = 216;
+pub const OP_VCPU_SET_EPT: u64 = 223;
+pub const OP_VCPU_GET_EPT: u64 = 224;
+pub const OP_EPT_MAP: u64 = 225;
+pub const OP_EPT_UNMAP: u64 = 226;
+pub const OP_EPT_TRANSLATE: u64 = 227;
 pub const OP_VCPU_SET_TCB: u64 = 220;
 pub const OP_VCPU_GET_TCB: u64 = 221;
 pub const OP_VCPU_INJECT_IRQ: u64 = 222;
@@ -817,6 +827,11 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_SET_TCB) => op(tid, OP_VCPU_SET_TCB, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_GET_TCB) => op(tid, OP_VCPU_GET_TCB, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_INJECT_IRQ) => op(tid, OP_VCPU_INJECT_IRQ, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_SET_EPT) => op(tid, OP_VCPU_SET_EPT, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_GET_EPT) => op(tid, OP_VCPU_GET_EPT, slot as u64, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Ept(_), EPT_M_MAP) => op(tid, OP_EPT_MAP, slot as u64, a1, a2, a3, a4),
+        (crate::cap::ObjKind::Ept(_), EPT_M_UNMAP) => op(tid, OP_EPT_UNMAP, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::Ept(_), EPT_M_TRANSLATE) => op(tid, OP_EPT_TRANSLATE, slot as u64, a1, 0, 0, 0),
         _ => unknown_method(method),
     }
 }
@@ -1965,6 +1980,8 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         .map(|id| (id, crate::cap::ObjKind::SharedPage(id))),
                     9 => crate::object::untyped_retype_ep_notif(uid, cur_off, crate::object::ObjType::IrqHandler)
                         .map(|id| (id, crate::cap::ObjKind::IrqHandler(id))),
+                    10 => crate::object::untyped_retype_ept(uid, cur_off)
+                        .map(|id| (id, crate::cap::ObjKind::Ept(id))),
                     _ => crate::object::untyped_retype_frame_sized(uid, cur_off, fsize)
                         .map(|id| (id, crate::cap::ObjKind::Frame(id))),
                 };
@@ -2314,6 +2331,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                     ObjKind::ClockPage => 13,
                     ObjKind::IrqHandler(_) => 14,
                     ObjKind::Root => 16,
+                    ObjKind::Ept(_) => 17,
                 },
                 None => 0,
             }
@@ -2472,6 +2490,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         | crate::cap::ObjKind::Reply(x)
                         | crate::cap::ObjKind::CNode(x)
                         | crate::cap::ObjKind::IrqHandler(x) => x,
+                        crate::cap::ObjKind::Ept(x) => x,
                         crate::cap::ObjKind::ClockPage | crate::cap::ObjKind::Root => u64::MAX,
                     },
                     None => u64::MAX,
@@ -3002,6 +3021,81 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                     }
                     _ => u64::MAX,
                 },
+                None => u64::MAX,
+            }
+        }
+        OP_VCPU_SET_EPT => {
+            // a0 = Vcpu cap slot (WRITE), a1 = Ept cap slot (READ). seL4
+            // VCPU_SetEPTP: the kernel programs EPTP from a validated Ept object
+            // (the VMM never writes EPTP itself).
+            let vid = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::Vcpu(x) => x,
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            let eid = match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
+                    crate::cap::ObjKind::Ept(x) => x,
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            let ept_root = match crate::object::ept_root(eid) { Some(r) => r, None => return u64::MAX };
+            let vh = match crate::object::vcpu_handle(vid) { Some(h) => h, None => return u64::MAX };
+            if crate::vmm::set_eptp(vh, ept_root) { 0 } else { u64::MAX }
+        }
+        OP_VCPU_GET_EPT => {
+            let vid = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
+                    crate::cap::ObjKind::Vcpu(x) => x,
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            crate::object::vcpu_handle(vid)
+                .and_then(|h| crate::vmm::get_eptp(h))
+                .unwrap_or(u64::MAX)
+        }
+        OP_EPT_MAP => {
+            // a0 = Ept cap slot (WRITE), a1 = gpa, a2 = hpa, a3 = size
+            // (4096 or 2 MiB), a4 = perms bucket (bit0=R, bit1=W, bit2=X; 0 = RWX).
+            // seL4 EPT_Map: kernel allocates the lower tables, validates
+            // alignment and replaces nothing.
+            let root = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::Ept(x) => match crate::object::ept_root(x) { Some(r) => r, None => return u64::MAX },
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            let size = if a3 == 0 { 4096u64 } else { a3 };
+            let perms = if a4 == 0 { 7u64 } else { a4 };
+            if crate::vmm::ept_map(root, a1, a2, size, perms) { 0 } else { u64::MAX }
+        }
+        OP_EPT_UNMAP => {
+            let root = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::Ept(x) => match crate::object::ept_root(x) { Some(r) => r, None => return u64::MAX },
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            if crate::vmm::ept_unmap(root, a1) { 0 } else { u64::MAX }
+        }
+        OP_EPT_TRANSLATE => {
+            // a0 = Ept cap slot (READ), a1 = gpa -> HPA | (perms << 56), or
+            // u64::MAX when unmapped.
+            let root = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
+                    crate::cap::ObjKind::Ept(x) => match crate::object::ept_root(x) { Some(r) => r, None => return u64::MAX },
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            match crate::vmm::ept_translate(root, a1) {
+                Some((hpa, perms)) => (hpa & 0x000f_ffff_ffff_ffff) | ((perms & 7) << 56),
                 None => u64::MAX,
             }
         }
