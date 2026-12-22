@@ -2052,7 +2052,10 @@ pub fn clear_exit_for_child(child: usize) {
     }
 }
 
-pub fn reset_task_slot(t: &mut Task) {
+pub fn reset_task_slot(tid: usize, t: &mut Task) {
+    // A recycled tid must not be reachable through a Tcb capability bound to
+    // the previous occupant (seL4: TCB caps identify a specific thread).
+    crate::object::unbind_tcb_task(tid);
     *t = Task::new();
 }
 
@@ -2132,7 +2135,7 @@ pub fn reclaim_dead() {
             // A task bound to a retyped TCB object uses the object's untyped-backed
             // kernel stack; the untyped owns those pages, so do not free them here.
             if t.tcb_obj == 0 { free_kstack(t.kstack_phys); }
-            reset_task_slot(t);
+            reset_task_slot(i, t);
         }
     }
 }
@@ -2165,6 +2168,29 @@ fn wake(tid: usize) {
 pub const MAX_XFER_CAPS: usize = 8;
 /// Words carried per IPC message (excludes transferred capabilities).
 pub const MSG_WORDS: usize = 8;
+/// Maximum number of MRs carried inline in MessageInfo/MR registers.
+#[allow(dead_code)]
+pub const MR_COUNT: usize = 4;
+
+/// seL4-compatible MessageInfo word: bits 12..7 = label (6 bits),
+/// bits 6..0 = length (7 bits), bits 12..7=label? Standard seL4 layout:
+/// [12..7] label, [6..0] length, [19..20] extraCaps, [31..21] capsUnwrapped,
+/// remaining bits unused. `extraCaps` at bits 17..12 (seL4 32-bit MessageInfo:
+/// length[6:0], extraCaps[12:7], capUnwrapped[15:13], label[51:16] in 64-bit).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub struct MessageInfo(pub u64);
+#[allow(dead_code)]
+impl MessageInfo {
+    #[inline] pub const fn new(label: u64, length: u64, extra_caps: u64) -> Self {
+        MessageInfo((label << 16) | (extra_caps << 7) | (length & 0x7f))
+    }
+    #[inline] pub const fn label(self) -> u64 { (self.0 >> 16) & 0xffff_ffff_ff }
+    #[inline] pub const fn length(self) -> u64 { self.0 & 0x7f }
+    #[inline] pub const fn extra_caps(self) -> u64 { (self.0 >> 7) & 0x1f }
+    #[inline] pub const fn caps_unwrapped(self) -> u64 { (self.0 >> 12) & 0x7 }
+    #[inline] pub const fn raw(self) -> u64 { self.0 }
+}
 /// Per-endpoint wait queues: blocked senders and blocked receivers. A real
 /// Endpoint object in the object table owns one of these (seL4: the endpoint
 /// object holds `epQueue_t`), instead of a fixed static EPS array.
@@ -2196,6 +2222,14 @@ impl CapXfer {
     }
 }
 const EMPTY_XFER: CapXfer = CapXfer { caps: [crate::cap::EMPTY_CAP; MAX_XFER_CAPS], n: 0 };
+
+/// Per-thread IPC buffer (seL4 style): mapped at IPC_BUF_VA in the task's
+/// VSpace. Word 0 = MessageInfo; words 1..=MR_COUNT = message registers;
+/// words 5.. = user data area (badge, extra caps/words).
+#[allow(dead_code)]
+pub const IPC_BUF_VA: u64 = 0x80_3000_0000;
+#[allow(dead_code)]
+pub const IPC_BUF_WORDS: usize = 512;
 
 /// A multi-word IPC message plus any transferred capabilities.
 #[derive(Clone, Copy)]

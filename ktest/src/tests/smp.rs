@@ -8,31 +8,31 @@ pub(crate) unsafe fn run() {
     //     there (TCB_SET_AFFINITY), reports its actual core (TCB_CORE_ID) and
     //     exits; this proves APs are online and the per-core scheduler works.
     {
-        let ncpu = invoke0(inv_root(TCB_CPU_COUNT));
+        let ncpu = invoke0(inv(SELF_TCB, TCB_CPU_COUNT));
         check(ncpu >= 2, "smp_cpu_count_ge_2");
-        check(invoke0(inv_root(TCB_CORE_ID)) == 0, "smp_bsp_core_id_0");
+        check(invoke0(inv(SELF_TCB, TCB_CORE_ID)) == 0, "smp_bsp_core_id_0");
         SMP_DONE = 0;
         SMP_RESULT = 0xdead;
         let ts = new_thread(smp_worker as usize as u64);
         check(ts != 0 && !is_err(ts), "smp_worker_create");
         check(wait_blocked(ts), "smp_worker_parked");
-        check(invoke2(inv_root(TCB_SET_AFFINITY), ts, 1) == 0, "smp_set_affinity_core1");
-        check(is_err(invoke2(inv_root(TCB_SET_AFFINITY), ts, 99)), "smp_set_affinity_bad_cpu_refused");
+        check(invoke1(inv(tcb_slot(ts), TCB_SET_AFFINITY), 1) == 0, "smp_set_affinity_core1");
+        check(is_err(invoke1(inv(tcb_slot(ts), TCB_SET_AFFINITY), 99)), "smp_set_affinity_bad_cpu_refused");
         thread_unpark(ts);
         let mut spins = 0u64;
         while SMP_DONE == 0 && spins < 2_000_000 { sys0(SYS_YIELD); spins += 1; }
         check(SMP_DONE == 1, "smp_worker_ran");
         check(SMP_RESULT == 1, "smp_worker_ran_on_core1");
-        check(invoke1(inv_root(TCB_TASK_KILL), ts) == 0, "smp_worker_kill");
+        check(invoke0(inv(tcb_slot(ts), TCB_TASK_KILL)) == 0, "smp_worker_kill");
 
         // 20b) A task built via TCB_CREATE (own VSpace) can be pinned to core 1
         // and runs there to completion; proves affinity works for non-shared
         // VSpace tasks too.
         let (vs_t, t_t) = make_vspace_task(mc::EXIT9);
         check(!is_err(vs_t) && !is_err(t_t) && t_t != 0, "smp_vspace_task_create");
-        check(invoke2(inv_root(TCB_SET_AFFINITY), t_t, 1) == 0, "smp_vspace_task_affinity");
-        check(invoke1(inv_root(TCB_TASK_START), t_t) == 1, "smp_vspace_task_start");
-        check(sys1(SYS_WAIT, t_t) == 9, "smp_vspace_task_runs_core1");
+        check(invoke1(inv(tcb_slot(t_t), TCB_SET_AFFINITY), 1) == 0, "smp_vspace_task_affinity");
+        check(invoke0(inv(tcb_slot(t_t), TCB_TASK_START)) == 1, "smp_vspace_task_start");
+        check(sys1(SYS_WAIT, tcb_slot(t_t)) == 9, "smp_vspace_task_runs_core1");
     }
 
 
@@ -48,9 +48,9 @@ pub(crate) unsafe fn run() {
         let nm = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
         let nm_id = invoke0(inv(nm, CAP_OBJID));
         check(!is_err(nm) && !is_err(nm_id), "fresh_xcore_faultep");
-        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), t_m, nm) == 0, "fresh_xcore_bind_faultep");
-        check(invoke2(inv_root(TCB_SET_AFFINITY), t_m, 1) == 0, "fresh_xcore_affinity");
-        check(invoke1(inv_root(TCB_TASK_START), t_m) == 1, "fresh_xcore_start");
+        check(invoke1(inv(tcb_slot(t_m), TCB_SET_FAULT_ENDPOINT), nm) == 0, "fresh_xcore_bind_faultep");
+        check(invoke1(inv(tcb_slot(t_m), TCB_SET_AFFINITY), 1) == 0, "fresh_xcore_affinity");
+        check(invoke0(inv(tcb_slot(t_m), TCB_TASK_START)) == 1, "fresh_xcore_start");
         let mut mw = [0u64; 8];
         let mut mb = 0u64;
         let mn = sys4(SYS_RECVV, nm_id, (&raw mut mw) as u64, 8, (&raw mut mb) as u64) as usize;
@@ -72,9 +72,9 @@ pub(crate) unsafe fn run() {
         check(sys1(SYS_REPLY, 0) == 0, "fresh_xcore_resume");
         // With no delegation toggle, the child's exit syscall runs in-kernel and
         // reports the freshly mapped value (0x5a) as its exit code.
-        let eve = sys1(SYS_WAIT, t_m);
+        let eve = sys1(SYS_WAIT, tcb_slot(t_m));
         check(eve == 0x5a, "fresh_xcore_child_read_fresh_map");
-        let _ = invoke1(inv_root(TCB_TASK_KILL), t_m);
+        let _ = invoke0(inv(tcb_slot(t_m), TCB_TASK_KILL));
         let _ = invoke0(inv(nm, CAP_DELETE));
     }
 

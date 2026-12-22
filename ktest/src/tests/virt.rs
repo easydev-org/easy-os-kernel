@@ -8,25 +8,25 @@ pub(crate) unsafe fn run() {
     // 18) MSR read via OBJ_MSR (x86 TSC) — x86-only mechanism.
     #[cfg(target_arch = "x86_64")]
     {
-        let tsc = invoke2(inv_root(OBJ_MSR), 0, 0x10);
+        let tsc = invoke2(inv(SELF_TCB, OBJ_MSR), 0, 0x10);
         check(tsc != 0 && !is_err(tsc), "msr_read_tsc");
         // Host MSR writes are a ring-0 privilege: they require a WRITE Vcpu
         // capability and are restricted to the guest-emulation allowlist
         // (syscall/segment-base MSRs). A task without a Vcpu cap cannot write any
         // MSR, and a Vcpu owner cannot write an arbitrary host MSR (e.g. EFER).
-        check(is_err(invoke3(inv_root(OBJ_MSR), 1, 0xc0000082, 0xffff_8000_0000_0000)),
+        check(is_err(invoke3(inv(SELF_TCB, OBJ_MSR), 1, 0xc0000082, 0xffff_8000_0000_0000)),
               "msr_write_no_vcpu_refused");
-        if !is_err(invoke0(inv_root(VCPU_CREATE))) {
-            let vc_m = invoke0(inv_root(VCPU_CREATE));
+        if !is_err(invoke0(inv(SELF_TCB, VCPU_CREATE))) {
+            let vc_m = invoke0(inv(SELF_TCB, VCPU_CREATE));
             if !is_err(vc_m) {
                 // Non-allowlisted host MSR (IA32_EFER 0xc0000080) refused even
                 // with a Vcpu capability.
-                check(is_err(invoke3(inv_root(OBJ_MSR), 1, 0xc0000080, 0)),
+                check(is_err(invoke3(inv(SELF_TCB, OBJ_MSR), 1, 0xc0000080, 0)),
                       "msr_write_host_msr_refused");
                 // Allowlisted LSTAR write with a Vcpu cap succeeds (read back).
-                check(invoke3(inv_root(OBJ_MSR), 1, 0xc0000082, 0xffff_8000_1234_0000) == 0,
+                check(invoke3(inv(SELF_TCB, OBJ_MSR), 1, 0xc0000082, 0xffff_8000_1234_0000) == 0,
                       "msr_write_vcpu_allowlisted_ok");
-                check(invoke2(inv_root(OBJ_MSR), 0, 0xc0000082) == 0xffff_8000_1234_0000,
+                check(invoke2(inv(SELF_TCB, OBJ_MSR), 0, 0xc0000082) == 0xffff_8000_1234_0000,
                       "msr_write_readback");
                 let _ = invoke0(inv(vc_m, CAP_DELETE));
             }
@@ -46,7 +46,7 @@ pub(crate) unsafe fn run() {
         // PAGE_PHYS); runs as an EL1 guest (HCR_EL2.E2H=1, TGE=0) with
         // HCR_EL2.TWI=1: WFI traps to EL2 with ESR_EL2.EC=1. (HVC is
         // UNDEFINED from Secure EL1, so WFI is the synchronous exit.)
-        let vc = invoke0(inv_root(VCPU_CREATE));
+        let vc = invoke0(inv(SELF_TCB, VCPU_CREATE));
         if is_err(vc) {
             put_str("KTEST PASS vcpu_unavailable\n");
             CHECKS += 1;
@@ -89,7 +89,7 @@ pub(crate) unsafe fn run() {
             {
                 let ute = alloc_untyped(16);
                 check(!is_err(ute), "s2_untyped");
-                let ept = invoke3(inv(ute, UNTYPED_RETYPE), 0, RT_EPT, 0);
+                let ept = retype(ute, 0, RT_EPT, 12, 1);
                 check(!is_err(ept), "s2_create");
                 check(invoke1(inv(ept, CAP_KIND), ept) == 17, "s2_cap_kind");
                 check(invoke4(inv(ept, EPT_MAP), 0x4000_0000, 0x2000_0000, FRAME_SIZE_4K, 7) == 0, "s2_map_4k");
@@ -113,7 +113,7 @@ pub(crate) unsafe fn run() {
                 // stage-2 I/O page tables): map/translate + attach StreamID.
                 let uti = alloc_untyped(16);
                 check(!is_err(uti), "aio_untyped");
-                let iom = invoke3(inv(uti, UNTYPED_RETYPE), 0, RT_IOMMU, 0);
+                let iom = retype(uti, 0, RT_IOMMU, 12, 1);
                 check(!is_err(iom), "aio_create");
                 check(invoke1(inv(iom, CAP_KIND), iom) == 18, "aio_cap_kind");
                 check(invoke4(inv(iom, IOMMU_MAP), 0x1000_0000, 0x2000_0000, FRAME_SIZE_4K, 3) == 0, "aio_map_4k");
@@ -158,7 +158,7 @@ pub(crate) unsafe fn run() {
         // Guest code in a SharedPage, run in VS-mode (H extension): ecall from
         // VS-mode traps to M-mode with mcause=10. Guest:
         //   li a0,0x42 ; ecall ; li a0,0x99 ; ecall ; j .
-        let vc = invoke0(inv_root(VCPU_CREATE));
+        let vc = invoke0(inv(SELF_TCB, VCPU_CREATE));
         if is_err(vc) {
             put_str("KTEST PASS vcpu_unavailable\n");
             CHECKS += 1;
@@ -201,7 +201,7 @@ pub(crate) unsafe fn run() {
             {
                 let ute = alloc_untyped(16);
                 check(!is_err(ute), "g2_untyped");
-                let ept = invoke3(inv(ute, UNTYPED_RETYPE), 0, RT_EPT, 0);
+                let ept = retype(ute, 0, RT_EPT, 12, 1);
                 check(!is_err(ept), "g2_create");
                 check(invoke1(inv(ept, CAP_KIND), ept) == 17, "g2_cap_kind");
                 check(invoke4(inv(ept, EPT_MAP), 0x4000_0000, 0x2000_0000, FRAME_SIZE_4K, 7) == 0, "g2_map_4k");
@@ -225,7 +225,7 @@ pub(crate) unsafe fn run() {
                 // page tables): map/translate + attach device id.
                 let uti = alloc_untyped(16);
                 check(!is_err(uti), "rio_untyped");
-                let iom = invoke3(inv(uti, UNTYPED_RETYPE), 0, RT_IOMMU, 0);
+                let iom = retype(uti, 0, RT_IOMMU, 12, 1);
                 check(!is_err(iom), "rio_create");
                 check(invoke1(inv(iom, CAP_KIND), iom) == 18, "rio_cap_kind");
                 check(invoke4(inv(iom, IOMMU_MAP), 0x1000_0000, 0x2000_0000, FRAME_SIZE_4K, 3) == 0, "rio_map_4k");
@@ -262,7 +262,7 @@ pub(crate) unsafe fn run() {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let vc = invoke0(inv_root(VCPU_CREATE));
+        let vc = invoke0(inv(SELF_TCB, VCPU_CREATE));
         if is_err(vc) {
             put_str("KTEST PASS vcpu_unavailable\n");
             CHECKS += 1;
@@ -292,7 +292,7 @@ pub(crate) unsafe fn run() {
             {
                 let utv = alloc_untyped(16);
                 check(!is_err(utv), "vcpu_tcb_untyped");
-                let tcbv = invoke3(inv(utv, UNTYPED_RETYPE), 0, RT_TCB, 0);
+                let tcbv = retype(utv, 0, RT_TCB, 12, 1);
                 check(!is_err(tcbv), "vcpu_tcb_retype");
                 check(invoke1(inv(vc, VCPU_SET_TCB), tcbv) == 0, "vcpu_set_tcb");
                 let tcb_objid = invoke0(inv(tcbv, CAP_OBJID));
@@ -315,13 +315,13 @@ pub(crate) unsafe fn run() {
             {
                 let ute = alloc_untyped(16);
                 check(!is_err(ute), "ept_untyped");
-                let ept = invoke3(inv(ute, UNTYPED_RETYPE), 0, RT_EPT, 0);
+                let ept = retype(ute, 0, RT_EPT, 12, 1);
                 check(!is_err(ept), "ept_create");
                 check(invoke1(inv(ept, CAP_KIND), ept) == 17, "ept_cap_kind");
                 // Map a 4 KiB GPA -> HPA, translate it back with perms in bits 59:56.
                 let uth = alloc_untyped(4);
                 let hpa = if !is_err(uth) {
-                    let fr = invoke4(inv(uth, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 1);
+                    let fr = retype(uth, 0, RT_FRAME, 12, 1);
                     if !is_err(fr) { invoke0(inv(fr, CAP_OBJID)).wrapping_add(0) } else { 0 }
                 } else { 0 };
                 let _ = hpa;
@@ -366,7 +366,7 @@ pub(crate) unsafe fn run() {
             {
                 let uti = alloc_untyped(16);
                 check(!is_err(uti), "iommu_untyped");
-                let iom = invoke3(inv(uti, UNTYPED_RETYPE), 0, RT_IOMMU, 0);
+                let iom = retype(uti, 0, RT_IOMMU, 12, 1);
                 check(!is_err(iom), "iommu_create");
                 check(invoke1(inv(iom, CAP_KIND), iom) == 18, "iommu_cap_kind");
                 check(invoke4(inv(iom, IOMMU_MAP), 0x1000_0000, 0x2000_0000, FRAME_SIZE_4K, 3) == 0, "iommu_map_4k");
@@ -427,7 +427,7 @@ pub(crate) unsafe fn run() {
             check(!is_err(vc_id), "vcpu_objid");
             check(!is_err(invoke0(inv(vc, CAP_DELETE))), "vcpu_destroy");
             check(is_err(invoke0(inv(vc, CAP_OBJID))), "vcpu_cap_revoked");
-            let vc2 = invoke0(inv_root(VCPU_CREATE));
+            let vc2 = invoke0(inv(SELF_TCB, VCPU_CREATE));
             if !is_err(vc2) {
                 check(invoke2(inv(vc2, VCPU_VMWRITE), 0x4000, 0x5678) == 0, "vcpu_recreate_write");
                 check(invoke1(inv(vc2, VCPU_VMREAD), 0x4000) == 0x5678, "vcpu_recreate_read");
@@ -444,8 +444,8 @@ pub(crate) unsafe fn run() {
     {
         let utp = alloc_untyped(16);
         check(!is_err(utp), "pt_untyped");
-        let root_pt = invoke3(inv(utp, UNTYPED_RETYPE), 0, RT_PAGETABLE, 0);
-        let child_pt = invoke3(inv(utp, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_PAGETABLE, 0);
+        let root_pt = retype(utp, 0, RT_PAGETABLE, 12, 1);
+        let child_pt = retype(utp, FRAME_SIZE_4K, RT_PAGETABLE, 12, 1);
         check(!is_err(root_pt) && !is_err(child_pt), "pt_create");
         check(invoke1(inv(root_pt, CAP_KIND), root_pt) == 19, "pt_cap_kind");
         check(!is_err(invoke1(inv(root_pt, PT_PHYS), root_pt)), "pt_phys");
@@ -521,9 +521,9 @@ pub(crate) unsafe fn run() {
             check(invoke1(inv(vs_ex, VSPACE_EXPLICIT), 1) == 0, "vspace_explicit_on");
             let ute = alloc_untyped(16);
             check(!is_err(ute), "vspace_explicit_untyped");
-            let pt1 = invoke3(inv(ute, UNTYPED_RETYPE), 0, RT_PAGETABLE, 0);
-            let pt2 = invoke3(inv(ute, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_PAGETABLE, 0);
-            let pt3 = invoke3(inv(ute, UNTYPED_RETYPE), 2 * FRAME_SIZE_4K, RT_PAGETABLE, 0);
+            let pt1 = retype(ute, 0, RT_PAGETABLE, 12, 1);
+            let pt2 = retype(ute, FRAME_SIZE_4K, RT_PAGETABLE, 12, 1);
+            let pt3 = retype(ute, 2 * FRAME_SIZE_4K, RT_PAGETABLE, 12, 1);
             check(!is_err(pt1) && !is_err(pt2) && !is_err(pt3), "vspace_explicit_pts");
             check(invoke1(inv(pt1, PT_SETLEVEL), 1) == 0, "vspace_explicit_lvl1");
             check(invoke1(inv(pt2, PT_SETLEVEL), 2) == 0, "vspace_explicit_lvl2");
@@ -570,15 +570,15 @@ pub(crate) unsafe fn run() {
     {
         let mut d1 = [0u64; 2];
         d1[0] = 1; d1[1] = 2;
-        check(invoke2(inv_root(SCHED_DOMAIN_SCHEDULE), d1.as_mut_ptr() as u64, 2) == 0, "domain_schedule_set");
+        check(invoke2(inv(SELF_TCB, SCHED_DOMAIN_SCHEDULE), d1.as_mut_ptr() as u64, 2) == 0, "domain_schedule_set");
         let td = new_thread(idle_loop as usize as u64);
         check(td != 0 && !is_err(td) && wait_blocked(td), "domain_thread_create");
-        check(invoke2(inv_root(TCB_SET_DOMAIN), td, 1) == 0, "domain_set_1");
-        check(invoke1(inv_root(TCB_GET_DOMAIN), td) == 1, "domain_get_1");
-        check(invoke2(inv_root(TCB_SET_DOMAIN), td, 2) == 0, "domain_set_2");
-        check(invoke1(inv_root(TCB_GET_DOMAIN), td) == 2, "domain_get_2");
+        check(invoke1(inv(tcb_slot(td), TCB_SET_DOMAIN), 1) == 0, "domain_set_1");
+        check(invoke0(inv(tcb_slot(td), TCB_GET_DOMAIN)) == 1, "domain_get_1");
+        check(invoke1(inv(tcb_slot(td), TCB_SET_DOMAIN), 2) == 0, "domain_set_2");
+        check(invoke0(inv(tcb_slot(td), TCB_GET_DOMAIN)) == 2, "domain_get_2");
         // Out-of-range domain refused.
-        check(is_err(invoke2(inv_root(TCB_SET_DOMAIN), td, 99)), "domain_set_range_refused");
+        check(is_err(invoke1(inv(tcb_slot(td), TCB_SET_DOMAIN), 99)), "domain_set_range_refused");
         // Domain scheduling really gates execution: make the ONLY runnable
         // thread belong to domain 2 while the schedule is [1,2], so the BSP is
         // in domain 1 and must not run it; then disable domain scheduling and
@@ -591,28 +591,28 @@ pub(crate) unsafe fn run() {
             // lets it run so the sleep completes and the thread exits.
             let (vs_d, t_d) = make_vspace_task(mc::EXIT7);
             check(!is_err(vs_d) && !is_err(t_d) && t_d != 0, "domain_gate_task");
-            check(invoke2(inv_root(TCB_SET_DOMAIN), t_d, 2) == 0, "domain_gate_set2");
+            check(invoke1(inv(tcb_slot(t_d), TCB_SET_DOMAIN), 2) == 0, "domain_gate_set2");
             // Configure the domain schedule BEFORE making the task runnable, so
             // the other core cannot pick it up before the domain filter is live.
             let mut solo = [0u64; 1];
             solo[0] = 1;
-            check(invoke2(inv_root(SCHED_DOMAIN_SCHEDULE), solo.as_mut_ptr() as u64, 1) == 0, "domain_gate_sched1");
-            check(invoke1(inv_root(TCB_TASK_START), t_d) == 1, "domain_gate_start");
+            check(invoke2(inv(SELF_TCB, SCHED_DOMAIN_SCHEDULE), solo.as_mut_ptr() as u64, 1) == 0, "domain_gate_sched1");
+            check(invoke0(inv(tcb_slot(t_d), TCB_TASK_START)) == 1, "domain_gate_start");
             let t0 = *((arch::CLOCK_VA + 8) as *const u64);
             sys1(SYS_SLEEP, 3); // BSP idles in domain 1 while we sleep
             let t1 = *((arch::CLOCK_VA + 8) as *const u64);
             let _ = (t0, t1);
             // While we slept the BSP could not run the domain-2 thread, so it
             // is still alive (it would have exited with EXIT7 otherwise).
-            check(invoke1(inv_root(TCB_TASK_ALIVE), t_d) == 1, "domain_gate_not_run_in_other_domain");
-            check(invoke2(inv_root(SCHED_DOMAIN_SCHEDULE), 0, 0) == 0, "domain_gate_clear");
+            check(invoke0(inv(tcb_slot(t_d), TCB_TASK_ALIVE)) == 1, "domain_gate_not_run_in_other_domain");
+            check(invoke2(inv(SELF_TCB, SCHED_DOMAIN_SCHEDULE), 0, 0) == 0, "domain_gate_clear");
             let mut spins = 0u64;
-            while invoke1(inv_root(TCB_TASK_ALIVE), t_d) != 0 && spins < 4000 { sys0(SYS_YIELD); spins += 1; }
-            check(invoke1(inv_root(TCB_TASK_ALIVE), t_d) == 0, "domain_gate_runs_after_clear");
+            while invoke0(inv(tcb_slot(t_d), TCB_TASK_ALIVE)) != 0 && spins < 4000 { sys0(SYS_YIELD); spins += 1; }
+            check(invoke0(inv(tcb_slot(t_d), TCB_TASK_ALIVE)) == 0, "domain_gate_runs_after_clear");
             let _ = invoke0(inv(vs_d, CAP_DELETE));
-            let _ = invoke2(inv_root(TCB_SET_DOMAIN), me, 0xFF);
+            let _ = invoke1(inv(tcb_slot(me), TCB_SET_DOMAIN), 0xFF);
         }
-        let _ = invoke1(inv_root(TCB_TASK_KILL), td);
+        let _ = invoke0(inv(tcb_slot(td), TCB_TASK_KILL));
     }
 
 }

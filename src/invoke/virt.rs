@@ -4,8 +4,8 @@ use crate::sched;
 use crate::error::{ERR_FAILED_LOOKUP, ERR_INVALID_ARGUMENT, ERR_INVALID_CAPABILITY, ERR_INVALID_STATE, ERR_NOT_SUPPORTED, ERR_OUT_OF_MEMORY, ERR_RANGE_ERROR};
 use crate::syscall::*;
 
-pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Option<u64> {
-    let _ = a4;
+pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Option<u64> {
+    let _ = a4; let _ = a5;
     Some(match code {
         OP_VCPU_CREATE => {
             // Pure mechanism: build a Vcpu object (VMXON/VMPTRLD + host return

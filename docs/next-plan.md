@@ -33,18 +33,10 @@
   - 删除 `UNTYPED_M_CREATE` 常量、`OP_UNTYPED_CREATE` 分支及 `object::create_untyped`
     的不可达路径（保留 `untyped_split`/`retype`）；
   - 删除 `TCB_M_CONFIGURE` 的重复匹配臂（`syscall.rs:816-817`）。
-- [ ] **Root / Tcb-cap 方法号去碰撞**
-  - 当前 16..25 共 10 个编号在 Root 方法（`TCB_M_THREAD_CREATE` 等）与
-    Tcb-cap 方法（`TCB_M_CAP_KILL` 等）间复用；
-  - 方案：Root 方法号统一移到 100+ 段（或引入 `ROOT_M_*` 命名空间常量），
-    同步 `easyrt` 常量、`tests/abi_check.py`、`ktest`、`docs/KERNEL-ABI.md`。
-- [ ] **文档同步**
-  - `docs/KERNEL-ABI.md`：Root 槽 1、bootinfo 布局、删除 `0xffff_ffff` /
-    `UNTYPED_CREATE`、更新 Root 方法表编号（61/62/63/…）、补
-    `SCHED_DOMAIN_SCHEDULE`/`SET_DOMAIN`/`GET_DOMAIN`/`SET_MCP`/`GET_MCP`/
-    `IRQ_GET`/`VCPU_SET_EPT`/`VCPU_GET_EPT`/`IOMMU_*`/`PT_*`/`VSPACE_M_PT_*`；
-  - `docs/sel4-align.md`：删除 Remaining 段中已完成项，只保留真实剩余
-    （ACPI IORT 硬件验证、平台 IOMMU 实机、easyrt/server 迁移）。
+- [x] **Root / Tcb-cap 方法号去碰撞**（阶段 5 彻底 seL4 化时一并完成：Root 已删除，
+  所有 TCB 方法都在 Tcb cap 上，easyos 扩展为 200..203）
+- [x] **文档同步**（`docs/KERNEL-ABI.md`、`docs/sel4-align.md` 已更新为无 Root /
+  Tcb-cap 寻址 / seL4 CNode 与 Retype 签名）
 - [ ] **告警收敛第一批**
   - 修 `unnecessary unsafe`、函数项转整数、`unreachable pattern`；
   - 在 `src/main.rs` 加 `#![deny(static_mut_refs)]` 前先列出 21 处清单，
@@ -127,25 +119,28 @@ invocation”。
 
 ## 阶段 5：seL4 语义缺口补齐（按用户态影响排序）
 
-1. [x] **每线程 CSpace root**：CNode 支持 guard/depth（`CNODE_M_SET_GUARD`）并可设为任务的
-   CSpace root；`TCB_SetSpace` 同时设置 VSpace 与 CSpace（a3 = CNode cap slot，`u64::MAX`
-   保持、0 清回内联表）；带 guard 的 CNode 作为 CSpace root 时按 32 位槽字解码
-   （`CapTable::decode_slot`/`sched::cs_slot`）。`CNode_Mint/Copy` 已有目标 CNode+slot。
-2. [x] **Notification badge**：Notification 对象累加发送方 cap 的 badge（`NOTIFY` 用
-   `notify_bits_badged`，`WAIT_NOTIFY` 通过 a1 非零 badge out 指针交付并清零）；
-   easyrt 暴露 `wait_notify_badge`，base-linux 同步实现。
-3. [x] **Root 能力细分**：Root 方法按 rights 检查（只读查询需 READ，其余需 WRITE；只读派生
-   Root cap 只能查询），`may_control` 的 parentage 旁路改为显式兼容开关
-   （Root 方法 `TCB_M_PARENT_COMPAT` = 79，默认开启；easyrt `set_parent_compat`）。
-4. [x] **Untyped_Retype 目标**：新增 `UNTYPED_M_RETYPE_INTO`（14），用户指针 u64[6]:
-   `[offset, type, fsize, count, dst_cnode_cap_slot, dst_offset]`，支持目标 CNode、
-   显式目标槽、连续空槽预留、占用槽返回 `ERR_DELETE_FIRST`、未对齐 offset 返回
-   `ERR_ALIGNMENT_ERROR`。
-5. [x] **aarch64/riscv64 隔离**：aarch64 在 FEAT_PAN CPU 上开启 `SCTLR_EL1.PAN` + `SPAN=0`
-   （`entry.rs` `mmu_on_root`）；riscv64 S-mode/PMP/SBI 边界写入
-   `docs/sel4-align.md` Stage 5 段。
-6. [x] 验收：新增 ktest `cspace_*`/`retype_into_*`/`notif_badge_*`/`root_ro_*`/
-   `parent_compat_*`；easyrt `stage5` base-linux 回归 + `abi_check.py` 同步；文档更新。
+1. [x] **每线程 CSpace root**：每个任务（含内核创建的线程/进程）都拥有一个固定大小的
+   CNode 对象作为 CSpace root（`CapTable.bits`，2^bits 槽位；`CNODE_M_SET_SIZE` 设置），
+   支持 guard/depth（`CNODE_M_SET_GUARD`）；`TCB_SetSpace`（Tcb cap）同时设置 VSpace 与
+   CSpace（a1 = VSpace cap，a2 = CNode cap，`u64::MAX` 保持）。
+2. [x] **Notification badge**：Notification 累加发送方 cap 的 badge（`NOTIFY` 用
+   `notify_bits_badged`，`WAIT_NOTIFY` 通过 a1 非零 badge out 指针交付并清零）。
+3. [x] **Root 能力彻底移除**：`ObjKind::Root` 删除，改为独立 `ObjKind::IrqControl`
+   （boot 槽 1，唯一方法 `IRQCONTROL_M_GET` 生成 `IRQHandler`）。所有 TCB 操作改为在
+   **Tcb 能力**上调用（seL4 TCB_*）；`may_control` 删除 parentage 旁路，只认 WRITE Tcb cap
+   或自身。boot 槽位：`[0] ClockPage, [1] IRQControl, [2] Untyped, [3] Archive,
+   [4] Tcb, [5] VSpace, [6] CNode-root, [7] first free`；创建者获得被创建任务的 Tcb cap
+   （槽 `3800 + tid`），每个任务自身 Tcb cap 在槽 60。
+4. [x] **seL4 4 位 rights**：`READ/WRITE/GRANT/GRANT_REPLY`（端点/通知上 Read=收/Wait，
+   Write=发/Notify）。
+5. [x] **CNode 操作 seL4 签名**：`CNODE_M_COPY/MINT/MOVE/ROTATE/DELETE/REVOKE/MUTATE`
+   均以被 invoke 的 CNode 为目标，参数 `dest_index|dest_depth<<32, src_root,
+   src_index|src_depth<<32, rights[, badge]`；`CAP_M_COPY(target_tid)` 删除。
+6. [x] **Untyped_Retype seL4 签名**：`(type|size_bits<<32, root, node_index|node_depth<<32,
+   node_offset, num_objects|untyped_offset<<32)`；删除旧的 `UNTYPED_RETYPE_INTO`。
+7. [x] **aarch64/riscv64 隔离**：aarch64 在 FEAT_PAN CPU 上开启 `SCTLR_EL1.PAN` + `SPAN=0`。
+8. [x] 验收：三架构 ktest 1008/875/918 PASS、0 warning；easyrt `base_linux_regress.sh`
+   `BASELINUX_ALL_PASS`、`abi_check.py` `ABI_CHECK_PASS`；文档更新。
 
 ---
 
@@ -177,7 +172,7 @@ invocation”。
 | M2 | 阶段2 完成 | errno_* ktest 通过，easyrt `last_error()` |
 | M3 | 阶段3 完成 | `syscall.rs` <600 行，ktest 拆模块，三架构全绿 |
 | M4 | 阶段4 完成 | SMP domain/revoke/cap_find 测试通过 |
-| M5 | 阶段5 完成 | 每线程 CSpace、notification badge、Root 细分等 ktest 通过 |
+| M5 | 阶段5 完成 | 每线程 CSpace、notification badge、Root 移除 / Tcb-cap 寻址、seL4 CNode/Retype 签名等 ktest 通过 |
 | M6 | 阶段6 完成 | servers/cube/unixulator 回归通过，issue #22/#27 关闭 |
 
 ## 风险与注意事项
@@ -186,7 +181,7 @@ invocation”。
   建议在 `sel4-align` 合并 main 之前一次完成。
 - 阶段 3 的拆分只移动代码不改语义，必须保持 ktest 的 check 名字与数量不变，
   便于回归对比。
-- 阶段 5 的 Root 细分会影响 `easyrt::inv_root` 与所有 root 调用点，需要与
-  easyrt 仓库协同（easyrt 目前从 bootinfo `[5]` 读 Root 槽位）。
+- 阶段 5 的 Root 移除会影响 easyrt 与所有 root 调用点（已同步：easyrt 改用 Tcb cap 与
+  CNode/Retype 的 seL4 签名；bootinfo `[5]` 现为 IRQControl 槽位）。
 - 硬件相关项（SMMUv3 实机、ACPI IORT、aarch64 PAN）在 QEMU 上只能部分验证，
   需在文档中标注验证边界。

@@ -297,7 +297,7 @@ fn alloc_task_slot_locked() -> Option<usize> {
             if !t.shared_vspace { paging::free_user_space(t.cr3); }
             if t.tcb_obj == 0 { free_kstack(t.kstack_phys); }
             crate::sched::clear_exit_for_child(i);
-            crate::sched::reset_task_slot(t);
+            crate::sched::reset_task_slot(i, t);
             return Some(i);
         }
     }
@@ -326,8 +326,7 @@ pub fn thread_create(parent: usize, entry: u64, stack_top: u64, arg: u64) -> Opt
         None => { t.state = ST_UNUSED; return None; }
     };
     init_task_kstack(t, kphys, ktop);
-    t.caps.mint(ObjKind::ClockPage, Rights::READ, 0);
-    inherit_root_cap(t, parent);
+    let _ = create_task_cspace(tid);
     rq_enqueue_locked(tid);
     Some(tid)
 }
@@ -360,8 +359,7 @@ pub fn create_task_in_space(parent: usize, root: u64, entry: u64, stack_top: u64
         None => { t.state = ST_UNUSED; return None; }
     };
     init_task_kstack(t, kphys, ktop);
-    t.caps.mint(ObjKind::ClockPage, Rights::READ, 0);
-    inherit_root_cap(t, parent);
+    let _ = create_task_cspace(tid);
     // Make the read-only clock page available in the task's VSpace (idempotent;
     // a VSpace created by a server via OBJ_CREATE does not get it automatically).
     crate::clock::map_into(root);
@@ -417,6 +415,21 @@ pub fn set_task_cspace(tid: usize, cnode_id: u64) -> bool {
     true
 }
 
+/// The CNode object id currently installed as `tid`'s CSpace root (0 if none).
+pub fn task_cspace_of(tid: usize) -> Option<u64> {
+    if tid == 0 || tid >= MAX_TASKS { return None; }
+    let cs = task(tid).cspace;
+    if cs != 0 { Some(cs) } else { None }
+}
+
+/// Install a CNode object as the task's CSpace root without validation (used
+/// by the kernel bootstrap, which owns the freshly created CNode).
+pub fn set_task_cspace_existing(tid: usize, cnode_id: u64) {
+    if tid == 0 || tid >= MAX_TASKS { return; }
+    let _l = crate::sync::SCHED.lock();
+    task_mut(tid).cspace = cnode_id;
+}
+
 /// Restore a task's legacy inline capability table as its CSpace root.
 pub fn clear_task_cspace(tid: usize) -> bool {
     if tid == 0 || tid >= MAX_TASKS { return false; }
@@ -441,19 +454,26 @@ pub fn set_task_space(tid: usize, root: u64) {
     crate::clock::map_into(root);
 }
 
-/// Copy the parent's Root capability into a freshly created task's table.
-/// Kernel-root invocation methods are authorized by this capability only; a
-/// child task gets it if and only if its creator holds it (seL4: no ambient
-/// authority). The capability instance keeps the parent's global `id`, so a
-/// revoke on the parent's Root cap removes it in every descendant too.
-pub const ROOT_CAP_SLOT: usize = 1;
-
-pub(crate) fn inherit_root_cap(t: &mut Task, parent: usize) {
-    if parent == 0 || parent >= MAX_TASKS { return; }
-    if let Some(c) = task_caps(parent).find_root() {
-        let _ = t.caps.mint_at(ROOT_CAP_SLOT, ObjKind::Root, c.rights, c.badge, c.id);
-    }
+/// Per-task CSpace root CNode (seL4: every TCB's CSpace is a CNode object).
+/// Creates a 4096-slot CNode, installs it as the task's CSpace root, and mints
+/// the read-only ClockPage cap (slot 0) and a capability to the CNode itself
+/// (slot 61, SELF_CNODE_SLOT). Returns the CNode object id.
+pub fn create_task_cspace(tid: usize) -> Option<u64> {
+    if tid == 0 || tid >= MAX_TASKS { return None; }
+    let cn = crate::object::create_full(crate::object::ObjType::CNode, 0, 0)?;
+    if let Some(t) = crate::object::cnode_table(cn) { t.set_bits(12); }
+    // NOTE: callers hold the SCHED lock (task creation paths); do not take it
+    // again here (would self-deadlock).
+    task_mut(tid).cspace = cn;
+    let _ = give_cap_at(tid, 0, ObjKind::ClockPage, Rights::READ, 0);
+    let _ = give_cap_at(tid, 61, ObjKind::CNode(cn),
+        Rights::READ | Rights::WRITE | Rights::GRANT, 0);
+    Some(cn)
 }
+
+/// No ambient authority: a fresh task inherits nothing but the read-only
+/// clock page. All other capabilities are granted explicitly with real object
+/// caps (seL4: no Root/ambient capability exists).
 
 pub fn spawn_from_segments(parent: usize, entry: u64, stack_top: u64, segs: &[Seg]) -> Option<usize> {
     let pml4 = crate::user::build_from_segments(segs, stack_top)?;
@@ -474,8 +494,7 @@ pub fn spawn_from_segments(parent: usize, entry: u64, stack_top: u64, segs: &[Se
         None => { t.state = ST_UNUSED; paging::free_user_space(pml4); return None; }
     };
     init_task_kstack(t, kphys, ktop);
-    t.caps.mint(ObjKind::ClockPage, Rights::READ, 0);
-    inherit_root_cap(t, parent);
+    let _ = create_task_cspace(tid);
     rq_enqueue_locked(tid);
     Some(tid)
 }
@@ -497,7 +516,7 @@ pub fn start_task(tid: usize) -> bool {
 }
 
 fn spawn_opts(image: &[u8], run: bool) -> Option<usize> { spawn_opts_parent(0, image, run) }
-fn spawn_opts_parent(parent: usize, image: &[u8], run: bool) -> Option<usize> {
+fn spawn_opts_parent(_parent: usize, image: &[u8], run: bool) -> Option<usize> {
     let (pml4, entry) = user::build(image)?;
     let _l = crate::sync::SCHED.lock();
     let tid = alloc_task_slot_locked()?;
@@ -517,14 +536,14 @@ fn spawn_opts_parent(parent: usize, image: &[u8], run: bool) -> Option<usize> {
     };
     init_task_kstack(t, kphys, ktop);
     // Every task gets a READ-only capability to the shared clock page.
-    t.caps.mint(ObjKind::ClockPage, Rights::READ, 0);
-    inherit_root_cap(t, parent);
+    let _ = create_task_cspace(tid);
     if run {
         rq_enqueue_locked(tid);
     }
     Some(tid)
 }
 /// Grant a capability to a task's table (used at spawn for initial caps).
+#[allow(dead_code)]
 pub fn give_cap(tid: usize, kind: ObjKind, rights: Rights, badge: u64) -> Option<usize> {
     task_caps_mut(tid).mint(kind, rights, badge)
 }

@@ -19,15 +19,7 @@ use crate::sched;
 #[path = "invoke/mod.rs"]
 pub(crate) mod invoke;
 use crate::serial;
-use crate::error::{ERR_INVALID_CAPABILITY, ERR_MISSING_CAPABILITY, ERR_NOT_SUPPORTED};
-use core::sync::atomic::{AtomicBool, Ordering};
-
-/// Compatibility switch for the legacy parentage bypass in `may_control`
-/// (root method TCB_M_PARENT_COMPAT, default enabled so existing process-tree
-/// supervision keeps working; a strict seL4 deployment disables it and must
-/// hold a WRITE Tcb capability for cross-thread control).
-static PARENT_COMPAT: AtomicBool = AtomicBool::new(true);
-pub(crate) fn set_parent_compat(on: bool) { PARENT_COMPAT.store(on, Ordering::Relaxed); }
+use crate::error::{ERR_INVALID_CAPABILITY, ERR_NOT_SUPPORTED};
 
 pub use crate::abi::*;
 
@@ -160,27 +152,13 @@ pub(crate) fn write_user_words(tid: usize, uva: u64, words: &[u64], count: usize
 /// global `SYSCALLS` atomic's `lock xadd` cost ~10-25 cycles/syscall). Read via
 /// `syscall_count()`, which sums the slots.
 
-/// May `caller` perform a task-CONTROL action (kill/resume/map/regs/...) on
-/// `target`?
-///
-/// Two authorities (mirroring seL4's capability model while keeping the
-/// root-task spawn convention):
-///  1. **Tcb capability** — the caller holds a capability to the Tcb object
-///     bound to `target` with WRITE (seL4 TCB authority). This makes task
-///     control capability-based: handing a Tcb cap delegates control, and a
-///     cap without WRITE only observes.
-///  2. **Parentage** — `target`'s direct parent (the spawner) may always
-///     control its own child, so a process tree can supervise its children
-///     without needing a Tcb object for each (the root/init convention).
-///
-/// A foreign zone that has neither is denied (cross-zone isolation).
+/// May `caller` perform a task-CONTROL action on `target`? seL4 model: only
+/// with a WRITE capability to the Tcb object bound to `target` (or `caller`
+/// acting on itself). There is no parentage bypass.
 #[inline]
 pub(crate) fn may_control(caller: usize, target: usize) -> bool {
     if target == 0 || target >= crate::sched::MAX_TASKS { return false; }
     if caller == target { return true; }
-    let t = crate::sched::task_ref(target);
-    if PARENT_COMPAT.load(Ordering::Relaxed) && t.parent as usize == caller { return true; }
-    // Tcb capability authority: a WRITE Tcb cap bound to `target`.
     let caps = sched::task_caps(caller);
     let cap = caps.capacity();
     for slot in 0..cap {
@@ -197,32 +175,32 @@ pub(crate) fn may_control(caller: usize, target: usize) -> bool {
 }
 
 /// ABI v2 top-level dispatch: 25 core syscalls + `INVOKE`.
-pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
+pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
     bump_syscall();
     let tid = sched::cur_tid();
     match num {
-        SYS_LOG => op(tid, OP_LOG, a0, a1, a2, a3, a4),
-        SYS_EXIT => op(tid, OP_EXIT, a0, a1, a2, a3, a4),
-        SYS_YIELD => op(tid, OP_YIELD, a0, a1, a2, a3, a4),
-        SYS_SLEEP => op(tid, OP_SLEEP, a0, a1, a2, a3, a4),
-        SYS_SEND => op(tid, OP_SEND, a0, a1, a2, a3, a4),
-        SYS_CALL => op(tid, OP_CALL, a0, a1, a2, a3, a4),
-        SYS_REPLY => op(tid, OP_REPLY, a0, a1, a2, a3, a4),
-        SYS_REPLY_RECV => op(tid, OP_REPLY_RECV, a0, a1, a2, a3, a4),
-        SYS_REPLY_RECV_REGS => op(tid, OP_REPLY_RECV_REGS, a0, a1, a2, a3, a4),
-        SYS_SENDV => op(tid, OP_SENDV, a0, a1, a2, a3, a4),
-        SYS_RECVV => op(tid, OP_RECVV, a0, a1, a2, a3, a4),
-        SYS_RECVV_NB => op(tid, OP_RECVV_NB, a0, a1, a2, a3, a4),
-        SYS_CALL_TIMEOUT => op(tid, OP_CALL_TIMEOUT, a0, a1, a2, a3, a4),
-        SYS_NOTIFY => op(tid, OP_NOTIFY, a0, a1, a2, a3, a4),
-        SYS_WAIT_NOTIFY => op(tid, OP_WAIT_NOTIFY, a0, a1, a2, a3, a4),
-        SYS_NOTIFY_TRY => op(tid, OP_NOTIFY_TRY, a0, a1, a2, a3, a4),
-        SYS_SELF => op(tid, OP_SELF, a0, a1, a2, a3, a4),
-        SYS_CONSOLE_PUT => op(tid, OP_CONSOLE_PUT, a0, a1, a2, a3, a4),
-        SYS_WAIT => op(tid, OP_WAIT, a0, a1, a2, a3, a4),
-        SYS_SEND_CAPS => op(tid, OP_SEND_CAPS, a0, a1, a2, a3, a4),
-        SYS_CALLV => op(tid, OP_CALLV, a0, a1, a2, a3, a4),
-        SYS_INVOKE => invoke(tid, a0, a1, a2, a3, a4),
+        SYS_LOG => op(tid, OP_LOG, a0, a1, a2, a3, a4, a5),
+        SYS_EXIT => op(tid, OP_EXIT, a0, a1, a2, a3, a4, a5),
+        SYS_YIELD => op(tid, OP_YIELD, a0, a1, a2, a3, a4, a5),
+        SYS_SLEEP => op(tid, OP_SLEEP, a0, a1, a2, a3, a4, a5),
+        SYS_SEND => op(tid, OP_SEND, a0, a1, a2, a3, a4, a5),
+        SYS_CALL => op(tid, OP_CALL, a0, a1, a2, a3, a4, a5),
+        SYS_REPLY => op(tid, OP_REPLY, a0, a1, a2, a3, a4, a5),
+        SYS_REPLY_RECV => op(tid, OP_REPLY_RECV, a0, a1, a2, a3, a4, a5),
+        SYS_REPLY_RECV_REGS => op(tid, OP_REPLY_RECV_REGS, a0, a1, a2, a3, a4, a5),
+        SYS_SENDV => op(tid, OP_SENDV, a0, a1, a2, a3, a4, a5),
+        SYS_RECVV => op(tid, OP_RECVV, a0, a1, a2, a3, a4, a5),
+        SYS_RECVV_NB => op(tid, OP_RECVV_NB, a0, a1, a2, a3, a4, a5),
+        SYS_CALL_TIMEOUT => op(tid, OP_CALL_TIMEOUT, a0, a1, a2, a3, a4, a5),
+        SYS_NOTIFY => op(tid, OP_NOTIFY, a0, a1, a2, a3, a4, a5),
+        SYS_WAIT_NOTIFY => op(tid, OP_WAIT_NOTIFY, a0, a1, a2, a3, a4, a5),
+        SYS_NOTIFY_TRY => op(tid, OP_NOTIFY_TRY, a0, a1, a2, a3, a4, a5),
+        SYS_SELF => op(tid, OP_SELF, a0, a1, a2, a3, a4, a5),
+        SYS_CONSOLE_PUT => op(tid, OP_CONSOLE_PUT, a0, a1, a2, a3, a4, a5),
+        SYS_WAIT => op(tid, OP_WAIT, a0, a1, a2, a3, a4, a5),
+        SYS_SEND_CAPS => op(tid, OP_SEND_CAPS, a0, a1, a2, a3, a4, a5),
+        SYS_CALLV => op(tid, OP_CALLV, a0, a1, a2, a3, a4, a5),
+        SYS_INVOKE => invoke(tid, a0, a1, a2, a3, a4, a5),
         n => {
             serial::write_str("[mk]   unknown syscall ");
             serial::write_u32(n as u32);
@@ -236,7 +214,7 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
 /// The capability at `cap_slot` selects the object kind, which selects the
 /// method table (seL4 model). `cap_slot == 0xffff_ffff` addresses the caller's
 /// own TCB / kernel root (task control, object creation, cap-table queries).
-fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
+fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
     let raw_slot = a0 & 0xffff_ffff;
     let method = (a0 >> 32) as u32;
     // seL4 model: there is no magic "root slot". Every invocation names a real
@@ -251,18 +229,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         Some(c) => (c.kind, c.rights),
         None => return ERR_INVALID_CAPABILITY,
     };
-    if matches!(kind, crate::cap::ObjKind::Root) {
-        // Root capability rights: read-only queries need READ; every other
-        // kernel-root method (object/task creation, control, configuration)
-        // needs WRITE. A read-only derived Root cap can only observe.
-        let read_only = matches!(method,
-            CAP_M_FIND | CAP_M_LAST | CAP_M_COUNT | TCB_M_TASK_ALIVE | TCB_M_TASK_STATE
-            | TCB_M_FAULT_INFO | TCB_M_GET_TLS | TCB_M_TICKS_RUN | TCB_M_CPU_COUNT
-            | TCB_M_CORE_ID | TCB_M_GET_MCP | TCB_M_GET_DOMAIN | TCB_M_SC_REMAINING
-            | TCB_M_TASK_EXIT_CODE | OBJ_M_MSR);
-        let need = if read_only { crate::cap::Rights::READ } else { crate::cap::Rights::WRITE };
-        if !cap_rights.contains(need) { return ERR_MISSING_CAPABILITY; }
-    }
+    let _ = cap_rights;
     // Capability methods always address the caller's own CSpace (the root
     // CNode when configured); when a CSpace root is installed, a slot passed
     // directly to a core syscall or flat method is decoded with the same guard
@@ -270,168 +237,193 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
     // Generic capability methods (valid on every capability kind).
     match method {
 
-        CAP_M_COPY => return op(tid, OP_CAP_COPY, slot as u64, a1, a2, a3, a4),
-        CAP_M_DERIVE => return op(tid, OP_CAP_DERIVE, slot as u64, a1, a2, a3, 0),
-        CAP_M_REVOKE => return op(tid, OP_CAP_REVOKE, slot as u64, a1, a2, a3, 0),
-        CAP_M_OBJID => return op(tid, OP_CAP_OBJID, slot as u64, a1, a2, a3, 0),
-        CAP_M_REPLY => return op(tid, OP_REPLY_CAP, slot as u64, a1, a2, a3, 0),
-        CAP_M_MOVE => return op(tid, OP_CAP_MOVE, slot as u64, a1, 0, 0, 0),
-        CAP_M_MUTATE => return op(tid, OP_CAP_MUTATE, slot as u64, a1, a2, 0, 0),
-        CAP_M_ROTATE => return op(tid, OP_CAP_ROTATE, slot as u64, a1, 0, 0, 0),
-        CAP_M_DELETE => return op(tid, OP_CAP_DELETE, slot as u64, 0, 0, 0, 0),
-        CAP_M_KIND => return op(tid, OP_CAP_KIND, slot as u64, a1, 0, 0, 0),
+        CAP_M_COUNT => return op(tid, OP_CAP_COUNT, slot as u64, a1, a2, a3, a4, a5),
+        CAP_M_FIND => return op(tid, OP_CAP_FIND, a1, a2, a3, a4, a5, 0),
+        CAP_M_LAST => return op(tid, OP_CAP_LAST, slot as u64, a1, a2, a3, a4, a5),
+        // seL4 CNode operations addressed at the caller's own CSpace root: the
+        // flat CAP_M_* helpers are equivalent to invoking CNode_Copy/Mint/
+        // Revoke/Delete/Move/Rotate/Mutate on the root CNode capability.
+        CAP_M_COPY => {
+            return op(tid, OP_CNODE_MINT, invoke::cap::OWN_CNODE, a4, u64::MAX, slot as u64, a2, a3);
+        }
+        CAP_M_DERIVE => {
+            return op(tid, OP_CNODE_MINT, invoke::cap::OWN_CNODE, u64::MAX, u64::MAX, slot as u64, a1, 0);
+        }
+        CAP_M_REVOKE => {
+            return op(tid, OP_CNODE_REVOKE, invoke::cap::OWN_CNODE, slot as u64, 0, 0, 0, 0);
+        }
+        CAP_M_OBJID => return op(tid, OP_CAP_OBJID, slot as u64, a1, a2, a3, 0, a5),
+        CAP_M_REPLY => return op(tid, OP_REPLY_CAP, slot as u64, a1, a2, a3, 0, a5),
+        CAP_M_MOVE => {
+            return op(tid, OP_CNODE_MOVE, invoke::cap::OWN_CNODE, a1, u64::MAX, slot as u64, 0, 0);
+        }
+        CAP_M_MUTATE => {
+            return op(tid, OP_CNODE_MUTATE, invoke::cap::OWN_CNODE, slot as u64, a1, a2, 0, 0);
+        }
+        CAP_M_ROTATE => {
+            return op(tid, OP_CNODE_ROTATE, invoke::cap::OWN_CNODE, a1, u64::MAX, slot as u64, 0, 0);
+        }
+        CAP_M_DELETE => {
+            // easyos cleanup helper: finalise the object behind the cap and
+            // revoke every capability to it (seL4 CNode_Delete on a CNode cap
+            // only removes that one cap and finalises on the last reference).
+            return op(tid, OP_CAP_DELETE, slot as u64, 0, 0, 0, 0, 0);
+        }
+        CAP_M_KIND => return op(tid, OP_CAP_KIND, slot as u64, a1, 0, 0, 0, a5),
         _ => {}
     }
     match (kind, method) {
-        // ---- Kernel root capability: all former root-slot methods ----
-        (crate::cap::ObjKind::Root, CAP_M_FIND) => op(tid, OP_CAP_FIND, a1, a2, a3, 0, 0),
-        (crate::cap::ObjKind::Root, CAP_M_LAST) => op(tid, OP_CAP_LAST, 0, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, CAP_M_COUNT) => op(tid, OP_CAP_COUNT, 0, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, OBJ_M_MSR) => op(tid, OP_MSR, a1, a2, a3, 0, 0),
-        (crate::cap::ObjKind::Root, VCPU_M_CREATE) => op(tid, OP_VCPU_CREATE, 0, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, DEVICE_M_PLATFORM) => op(tid, OP_PLATFORM_DEVICE, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, REGION_M_CREATE) => op(tid, OP_REGION_CREATE, a1, a2, a3, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_THREAD_CREATE) => op(tid, OP_THREAD_CREATE, a1, a2, a3, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_THREAD_PARK) => op(tid, OP_THREAD_PARK, 0, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_THREAD_UNPARK) => op(tid, OP_THREAD_UNPARK, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_TASK_CREATE) => op(tid, OP_TASK_CREATE, a1, a2, a3, a4, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SPAWN_SUSPEND) => op(tid, OP_SPAWN_SUSPEND, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_TASK_START) => op(tid, OP_TASK_START, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_TASK_ALIVE) => op(tid, OP_TASK_ALIVE, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_TASK_STATE) => op(tid, OP_TASK_STATE, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_TASK_KILL) => op(tid, OP_TASK_KILL, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_TASK_RESUME) => op(tid, OP_TASK_RESUME, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_FAULT_INFO) => op(tid, OP_FAULT_INFO, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_CREATE) => op(tid, OP_TCB_CREATE, a1, a2, a3, a4, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SET_TLS) => op(tid, OP_TCB_SET_TLS, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_RESUME) => op(tid, OP_TCB_RESUME, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SET_SPACE) => op(tid, OP_TCB_SET_SPACE, a1, a2, a3, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_READ_REGS) => op(tid, OP_TCB_READ_REGS, a1, a2, a3, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_WRITE_REGS) => op(tid, OP_TCB_WRITE_REGS, a1, a2, a3, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_GET_TLS) => op(tid, OP_TCB_GET_TLS, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SET_DELEGATE) => op(tid, OP_TCB_SET_DELEGATE, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_TASK_EXIT_CODE) => op(tid, OP_TCB_TASK_EXIT_CODE, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_MAP_INTO) => op(tid, OP_MAP_INTO, a1, a2, a3, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SPAWN) => op(tid, OP_SPAWN, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SET_PRIORITY) => op(tid, OP_SET_PRIORITY, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SET_SCHED_CONTEXT) => op(tid, OP_SET_SCHED_CONTEXT, a1, a2, a3, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_TICKS_RUN) => op(tid, OP_TICKS_RUN, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_DISABLE_FPU) => op(tid, OP_DISABLE_FPU, 0, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SET_AFFINITY) => op(tid, OP_SET_AFFINITY, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_CPU_COUNT) => op(tid, OP_CPU_COUNT, 0, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_CORE_ID) => op(tid, OP_CORE_ID, 0, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SAVE_CALLER) => op(tid, OP_SAVE_CALLER, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SET_FAULT_ENDPOINT) => op(tid, OP_SET_FAULT_ENDPOINT, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SET_TIMEOUT_ENDPOINT) => op(tid, OP_SET_TIMEOUT_ENDPOINT, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SC_REMAINING) => op(tid, OP_TCB_SC_REMAINING, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SET_MCP) => op(tid, OP_SET_MCP, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_GET_MCP) => op(tid, OP_GET_MCP, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SET_DOMAIN) => op(tid, OP_SET_DOMAIN, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_GET_DOMAIN) => op(tid, OP_GET_DOMAIN, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, 78) => op(tid, OP_DOMAIN_SCHEDULE, a1, a2, 0, 0, 0), // SCHED_DOMAIN_SCHEDULE
-        (crate::cap::ObjKind::Root, TCB_M_PARENT_COMPAT) => op(tid, OP_SET_PARENT_COMPAT, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, IRQ_M_GET) => op(tid, OP_IRQ_HANDLER_GET, a1, 0, 0, 0, 0),
-        // UNTYPED_CREATE is intentionally NOT available: all memory reaches
-        // tasks solely through the boot untyped capability (split only).
-        (crate::cap::ObjKind::Root, _) => unknown_method(method),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CONFIGURE) => op(tid, OP_TCB_CONFIGURE, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_BIND_RUN) => op(tid, OP_TCB_BIND_RUN, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CREATE_THREAD) => op(tid, OP_TCB_CREATE_THREAD, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_SUSPEND) => op(tid, OP_TASK_SUSPEND, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_TLS) => op(tid, OP_TCB_CAP_SET_TLS, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_PRIORITY) => op(tid, OP_TCB_CAP_SET_PRIORITY, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_KILL) => op(tid, OP_TCB_CAP_KILL, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_START) => op(tid, OP_TCB_CAP_START, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_FAULT_EP) => op(tid, OP_TCB_CAP_FAULT_EP, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_TIMEOUT_EP) => op(tid, OP_TCB_CAP_TIMEOUT_EP, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SUSPEND) => op(tid, OP_TCB_CAP_SUSPEND, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_GET_TLS) => op(tid, OP_TCB_CAP_GET_TLS, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_GET_PRIORITY) => op(tid, OP_TCB_CAP_GET_PRIORITY, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_GET_AFFINITY) => op(tid, OP_TCB_CAP_GET_AFFINITY, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_AFFINITY) => op(tid, OP_TCB_CAP_SET_AFFINITY, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_SPACE) => op(tid, OP_TCB_CAP_SET_SPACE, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_READ_REGS) => op(tid, OP_TCB_CAP_READ_REGS, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_WRITE_REGS) => op(tid, OP_TCB_CAP_WRITE_REGS, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SAVE_CALLER) => op(tid, OP_TCB_CAP_SAVE_CALLER, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_RESUME) => op(tid, OP_TCB_CAP_RESUME, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_MAP) => op(tid, OP_VSPACE_MAP, slot as u64, a1, a2, a3, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP) => op(tid, OP_VSPACE_UNMAP, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_PROTECT) => op(tid, OP_VSPACE_PROTECT, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP_FRAME) => op(tid, OP_VSPACE_UNMAP_FRAME, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_SPLIT) => op(tid, OP_VSPACE_SPLIT, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_MAP_RANGE) => op(tid, OP_VSPACE_MAP_RANGE, slot as u64, a1, a2, a3, a4),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP_RANGE) => op(tid, OP_VSPACE_UNMAP_RANGE, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_PROTECT_RANGE) => op(tid, OP_VSPACE_PROTECT_RANGE, slot as u64, a1, a2, a3, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_PT_AT) => op(tid, OP_VSPACE_PT_AT, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_PT_CAP) => op(tid, OP_VSPACE_PT_CAP, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_EXPLICIT) => op(tid, OP_VSPACE_EXPLICIT, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_ATTACH_PT) => op(tid, OP_VSPACE_ATTACH_PT, slot as u64, a1, a2, a3, 0),
-        (crate::cap::ObjKind::Frame(_), FRAME_M_MAP) => op(tid, OP_MAP_FRAME, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Frame(_), FRAME_M_UNMAP) => op(tid, OP_UNMAP_FRAME, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Untyped(_), UNTYPED_M_RETYPE) => op(tid, OP_UNTYPED_RETYPE, slot as u64, a1, a2, a3, a4),
-        (crate::cap::ObjKind::Untyped(_), UNTYPED_M_SPLIT) => op(tid, OP_UNTYPED_SPLIT, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Untyped(_), UNTYPED_M_REVOKE) => op(tid, OP_UNTYPED_REVOKE, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Untyped(_), UNTYPED_M_RETYPE_INTO) => op(tid, OP_UNTYPED_RETYPE_INTO, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::SchedContext(_), SC_M_CONFIGURE) => op(tid, OP_SC_CONFIGURE, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::SchedContext(_), SC_M_BIND) => op(tid, OP_SC_BIND, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::SchedContext(_), SC_M_UNBIND) => op(tid, OP_SC_UNBIND, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::SchedContext(_), SC_M_ADD_REFILL) => op(tid, OP_SC_ADD_REFILL, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::SharedRegion(_), REGION_M_MAP) => op(tid, OP_REGION_MAP, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::SharedRegion(_), REGION_M_PHYS) => op(tid, OP_REGION_PHYS, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::SharedRegion(_), REGION_M_FRAME) => op(tid, OP_REGION_FRAME, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::SharedRegion(_), REGION_M_PAGES) => op(tid, OP_REGION_PAGES, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::SharedPage(_), PAGE_M_MAP) => op(tid, OP_SHARED_MAP, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::SharedPage(_), PAGE_M_PHYS) => op(tid, OP_SHARED_PHYS, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Device(_), DEVICE_M_MAP) => op(tid, OP_DEVICE_MAP, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Device(_), DEVICE_M_IRQ) => op(tid, OP_DEVICE_IRQ, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Notification(_), NOTIF_M_BIND_TCB) => op(tid, OP_NOTIF_BIND_TCB, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::IrqHandler(_), IRQ_H_BIND_NOTIFICATION) => op(tid, OP_IRQ_BIND_NOTIF, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::IrqHandler(_), IRQ_H_UNBIND) => op(tid, OP_IRQ_UNBIND_NOTIF, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Endpoint(_), EP_M_NB_SEND) => op(tid, OP_EP_NB_SEND, slot as u64, a1, a2, a3, 0),
-        (crate::cap::ObjKind::Endpoint(_), EP_M_CANCEL_BADGED_SENDS) => op(tid, OP_EP_CANCEL_BADGED_SENDS, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Endpoint(_), EP_M_YIELD_TO) => op(tid, OP_EP_YIELD_TO, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::CNode(_), CNODE_M_COPY) => op(tid, OP_CNODE_COPY, slot as u64, a1, a2, a3, 0),
-        (crate::cap::ObjKind::CNode(_), CNODE_M_MINT) => op(tid, OP_CNODE_MINT, slot as u64, a1, a2, a3, a4),
-        (crate::cap::ObjKind::CNode(_), CNODE_M_GET) => op(tid, OP_CNODE_GET, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::CNode(_), CNODE_M_DELETE) => op(tid, OP_CNODE_DELETE, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::CNode(_), CNODE_M_REVOKE) => op(tid, OP_CNODE_REVOKE, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::CNode(_), CNODE_M_MOVE) => op(tid, OP_CNODE_MOVE, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::CNode(_), CNODE_M_ROTATE) => op(tid, OP_CNODE_ROTATE, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::CNode(_), CNODE_M_MUTATE) => op(tid, OP_CNODE_MUTATE, slot as u64, a1, a2, a3, 0),
-        (crate::cap::ObjKind::CNode(_), CNODE_M_SET_GUARD) => op(tid, OP_CNODE_SET_GUARD, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_VMWRITE) => op(tid, OP_VCPU_VMWRITE, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_VMREAD) => op(tid, OP_VCPU_VMREAD, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_RUN) => op(tid, OP_VCPU_RUN, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_EXITINFO) => op(tid, OP_VCPU_EXITINFO, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_CAPMSR) => op(tid, OP_VCPU_CAPMSR, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_SETESI) => op(tid, OP_VCPU_SETESI, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_GETGPR) => op(tid, OP_VCPU_GETGPR, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_SETGPR) => op(tid, OP_VCPU_SETGPR, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_TRAPIO) => op(tid, OP_VCPU_TRAPIO, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_MSR_PASSTHRU) => op(tid, OP_VCPU_MSR_PASSTHRU, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_SETMSRSHADOW) => op(tid, OP_VCPU_SETMSRSHADOW, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_FAULT_GPA) => op(tid, OP_VCPU_FAULT_GPA, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_SET_TCB) => op(tid, OP_VCPU_SET_TCB, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_GET_TCB) => op(tid, OP_VCPU_GET_TCB, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_INJECT_IRQ) => op(tid, OP_VCPU_INJECT_IRQ, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_SET_EPT) => op(tid, OP_VCPU_SET_EPT, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_GET_EPT) => op(tid, OP_VCPU_GET_EPT, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::PageTable(_), PT_M_LEVEL) => op(tid, OP_PT_LEVEL, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::PageTable(_), PT_M_PHYS) => op(tid, OP_PT_PHYS, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::PageTable(_), PT_M_MAP) => op(tid, OP_PT_MAP, slot as u64, a1, a2, a3, 0),
-        (crate::cap::ObjKind::PageTable(_), PT_M_UNMAP) => op(tid, OP_PT_UNMAP, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::PageTable(_), PT_M_ENTRY) => op(tid, OP_PT_ENTRY, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::PageTable(_), PT_M_INSTALL) => op(tid, OP_PT_INSTALL, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::PageTable(_), PT_M_SETLEVEL) => op(tid, OP_PT_SETLEVEL, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Ept(_), EPT_M_MAP) => op(tid, OP_EPT_MAP, slot as u64, a1, a2, a3, a4),
-        (crate::cap::ObjKind::Ept(_), EPT_M_UNMAP) => op(tid, OP_EPT_UNMAP, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Ept(_), EPT_M_TRANSLATE) => op(tid, OP_EPT_TRANSLATE, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Iommu(_), IOMMU_M_MAP) => op(tid, OP_IOMMU_MAP, slot as u64, a1, a2, a3, a4),
-        (crate::cap::ObjKind::Iommu(_), IOMMU_M_UNMAP) => op(tid, OP_IOMMU_UNMAP, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Iommu(_), IOMMU_M_TRANSLATE) => op(tid, OP_IOMMU_TRANSLATE, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Iommu(_), IOMMU_M_ATTACH) => op(tid, OP_IOMMU_ATTACH, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Iommu(_), IOMMU_M_CONTEXT) => op(tid, OP_IOMMU_CONTEXT, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Iommu(_), IOMMU_M_PLATFORM) => op(tid, OP_IOMMU_PLATFORM, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::IrqControl, IRQCONTROL_M_GET) => op(tid, OP_IRQ_HANDLER_GET, a1, 0, 0, 0, 0, a5),
+        // Aliases: the historical TCB_M_* numbers map onto the same Tcb-cap
+        // methods (all TCB operations are capability-addressed, seL4 model).
+        (crate::cap::ObjKind::Tcb(_), TCB_M_SET_TLS) => op(tid, OP_TCB_CAP_SET_TLS, slot as u64, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_GET_TLS) => op(tid, OP_TCB_CAP_GET_TLS, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_RESUME) => op(tid, OP_TCB_CAP_RESUME, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_SET_SPACE) => op(tid, OP_TCB_CAP_SET_SPACE, slot as u64, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_READ_REGS) => op(tid, OP_TCB_CAP_READ_REGS, slot as u64, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_WRITE_REGS) => op(tid, OP_TCB_CAP_WRITE_REGS, slot as u64, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_TASK_EXIT_CODE) => op(tid, OP_TCB_CAP_EXIT_CODE, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_SET_PRIORITY) => op(tid, OP_TCB_CAP_SET_PRIORITY, slot as u64, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_SET_SCHED_CONTEXT) => op(tid, OP_TCB_CAP_SET_SC, slot as u64, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_TICKS_RUN) => op(tid, OP_TCB_CAP_TICKS_RUN, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_DISABLE_FPU) => op(tid, OP_TCB_CAP_DISABLE_FPU, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_SET_AFFINITY) => op(tid, OP_TCB_CAP_SET_AFFINITY, slot as u64, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CPU_COUNT) => op(tid, OP_CPU_COUNT, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CORE_ID) => op(tid, OP_CORE_ID, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_SAVE_CALLER) => op(tid, OP_TCB_CAP_SAVE_CALLER, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_SET_FAULT_ENDPOINT) => op(tid, OP_TCB_CAP_FAULT_EP, slot as u64, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_SET_TIMEOUT_ENDPOINT) => op(tid, OP_TCB_CAP_TIMEOUT_EP, slot as u64, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_SC_REMAINING) => op(tid, OP_TCB_CAP_SC_REMAINING, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_SET_MCP) => op(tid, OP_TCB_CAP_SET_MCP, slot as u64, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_GET_MCP) => op(tid, OP_TCB_CAP_GET_MCP, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_SET_DOMAIN) => op(tid, OP_TCB_CAP_SET_DOMAIN, slot as u64, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_GET_DOMAIN) => op(tid, OP_TCB_CAP_GET_DOMAIN, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_TASK_ALIVE) => op(tid, OP_TCB_CAP_ALIVE, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_TASK_STATE) => op(tid, OP_TCB_CAP_STATE, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_TASK_KILL) => op(tid, OP_TCB_CAP_KILL, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_FAULT_INFO) => op(tid, OP_TCB_CAP_FAULT_INFO, slot as u64, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_SET_DELEGATE) => op(tid, OP_TCB_CAP_SET_DELEGATE, slot as u64, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CONFIGURE) => op(tid, OP_TCB_CONFIGURE, slot as u64, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_BIND_RUN) => op(tid, OP_TCB_BIND_RUN, slot as u64, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CREATE_THREAD) => op(tid, OP_TCB_CREATE_THREAD, slot as u64, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_TID) => op(tid, OP_TCB_CAP_TID, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_GET_SPACE) => op(tid, OP_TCB_CAP_GET_SPACE, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_TLS) => op(tid, OP_TCB_CAP_SET_TLS, slot as u64, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_PRIORITY) => op(tid, OP_TCB_CAP_SET_PRIORITY, slot as u64, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_KILL) => op(tid, OP_TCB_CAP_KILL, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_START) => op(tid, OP_TCB_CAP_START, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_FAULT_EP) => op(tid, OP_TCB_CAP_FAULT_EP, slot as u64, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_TIMEOUT_EP) => op(tid, OP_TCB_CAP_TIMEOUT_EP, slot as u64, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SUSPEND) => op(tid, OP_TCB_CAP_SUSPEND, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_GET_TLS) => op(tid, OP_TCB_CAP_GET_TLS, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_GET_PRIORITY) => op(tid, OP_TCB_CAP_GET_PRIORITY, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_GET_AFFINITY) => op(tid, OP_TCB_CAP_GET_AFFINITY, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_AFFINITY) => op(tid, OP_TCB_CAP_SET_AFFINITY, slot as u64, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_SPACE) => op(tid, OP_TCB_CAP_SET_SPACE, slot as u64, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_READ_REGS) => op(tid, OP_TCB_CAP_READ_REGS, slot as u64, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_WRITE_REGS) => op(tid, OP_TCB_CAP_WRITE_REGS, slot as u64, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SAVE_CALLER) => op(tid, OP_TCB_CAP_SAVE_CALLER, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_RESUME) => op(tid, OP_TCB_CAP_RESUME, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_THREAD_CREATE) => op(tid, OP_THREAD_CREATE, slot as u64, a1, a2, a3, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_THREAD_PARK) => op(tid, OP_THREAD_PARK, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_THREAD_UNPARK) => op(tid, OP_TCB_CAP_UNPARK, slot as u64, 0, 0, 0, 0, 0),
+        // seL4 TCB configuration/control, all addressed by the Tcb capability.
+        (crate::cap::ObjKind::Tcb(_), TCB_M_SUSPEND) => op(tid, OP_TCB_CAP_SUSPEND, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_TASK_START) => op(tid, OP_TCB_CAP_RESUME, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_TASK_RESUME) => op(tid, OP_TCB_CAP_RESUME, slot as u64, 0, 0, 0, 0, 0),
+        // Spawn/factory extensions (easyos conveniences invoked on the caller's
+        // own Tcb capability; the kernel loads the ELF/segments and installs a
+        // Tcb capability for the created task into the caller's CSpace).
+        (crate::cap::ObjKind::Tcb(_), TCB_M_SPAWN) => op(tid, OP_SPAWN, slot as u64, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_SPAWN_SUSPEND) => op(tid, OP_SPAWN_SUSPEND, slot as u64, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_TASK_CREATE) => op(tid, OP_TASK_CREATE, slot as u64, a1, a2, a3, a4, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CREATE) => op(tid, OP_TCB_CREATE, slot as u64, a1, a2, a3, a4, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_MAP_INTO) => op(tid, OP_MAP_INTO, slot as u64, a1, a2, 0, 0, 0),
+        // System queries and platform extensions on the caller's Tcb capability.
+        (crate::cap::ObjKind::Tcb(_), OBJ_M_MSR) => op(tid, OP_MSR, a1, a2, a3, a4, a5, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_VCPU_CREATE) => op(tid, OP_VCPU_CREATE, slot as u64, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_REGION_CREATE) => op(tid, OP_REGION_CREATE, a1, a2, a3, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_DEVICE_PLATFORM) => op(tid, OP_PLATFORM_DEVICE, a1, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_DOMAIN_SCHEDULE) => op(tid, OP_DOMAIN_SCHEDULE, a1, a2, 0, 0, 0, 0),
+        (crate::cap::ObjKind::VSpace(_), VSPACE_M_MAP) => op(tid, OP_VSPACE_MAP, slot as u64, a1, a2, a3, 0, a5),
+        (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP) => op(tid, OP_VSPACE_UNMAP, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::VSpace(_), VSPACE_M_PROTECT) => op(tid, OP_VSPACE_PROTECT, slot as u64, a1, a2, 0, 0, a5),
+        (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP_FRAME) => op(tid, OP_VSPACE_UNMAP_FRAME, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::VSpace(_), VSPACE_M_SPLIT) => op(tid, OP_VSPACE_SPLIT, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::VSpace(_), VSPACE_M_MAP_RANGE) => op(tid, OP_VSPACE_MAP_RANGE, slot as u64, a1, a2, a3, a4, a5),
+        (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP_RANGE) => op(tid, OP_VSPACE_UNMAP_RANGE, slot as u64, a1, a2, 0, 0, a5),
+        (crate::cap::ObjKind::VSpace(_), VSPACE_M_PROTECT_RANGE) => op(tid, OP_VSPACE_PROTECT_RANGE, slot as u64, a1, a2, a3, 0, a5),
+        (crate::cap::ObjKind::VSpace(_), VSPACE_M_PT_AT) => op(tid, OP_VSPACE_PT_AT, slot as u64, a1, a2, 0, 0, a5),
+        (crate::cap::ObjKind::VSpace(_), VSPACE_M_PT_CAP) => op(tid, OP_VSPACE_PT_CAP, slot as u64, a1, a2, 0, 0, a5),
+        (crate::cap::ObjKind::VSpace(_), VSPACE_M_EXPLICIT) => op(tid, OP_VSPACE_EXPLICIT, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::VSpace(_), VSPACE_M_ATTACH_PT) => op(tid, OP_VSPACE_ATTACH_PT, slot as u64, a1, a2, a3, 0, a5),
+        (crate::cap::ObjKind::Frame(_), FRAME_M_MAP) => op(tid, OP_MAP_FRAME, slot as u64, 0, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Frame(_), FRAME_M_UNMAP) => op(tid, OP_UNMAP_FRAME, slot as u64, 0, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Untyped(_), UNTYPED_M_RETYPE) => op(tid, OP_UNTYPED_RETYPE, slot as u64, a1, a2, a3, a4, a5),
+        (crate::cap::ObjKind::Untyped(_), UNTYPED_M_SPLIT) => op(tid, OP_UNTYPED_SPLIT, slot as u64, a1, a2, 0, 0, a5),
+        (crate::cap::ObjKind::Untyped(_), UNTYPED_M_REVOKE) => op(tid, OP_UNTYPED_REVOKE, slot as u64, 0, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Untyped(_), UNTYPED_M_RETYPE_INTO) => op(tid, OP_UNTYPED_RETYPE_INTO, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::SchedContext(_), SC_M_CONFIGURE) => op(tid, OP_SC_CONFIGURE, slot as u64, a1, a2, 0, 0, a5),
+        (crate::cap::ObjKind::SchedContext(_), SC_M_BIND) => op(tid, OP_SC_BIND, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::SchedContext(_), SC_M_UNBIND) => op(tid, OP_SC_UNBIND, slot as u64, 0, 0, 0, 0, a5),
+        (crate::cap::ObjKind::SchedContext(_), SC_M_ADD_REFILL) => op(tid, OP_SC_ADD_REFILL, slot as u64, a1, a2, 0, 0, a5),
+        (crate::cap::ObjKind::SharedRegion(_), REGION_M_MAP) => op(tid, OP_REGION_MAP, slot as u64, 0, 0, 0, 0, a5),
+        (crate::cap::ObjKind::SharedRegion(_), REGION_M_PHYS) => op(tid, OP_REGION_PHYS, slot as u64, 0, 0, 0, 0, a5),
+        (crate::cap::ObjKind::SharedRegion(_), REGION_M_FRAME) => op(tid, OP_REGION_FRAME, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::SharedRegion(_), REGION_M_PAGES) => op(tid, OP_REGION_PAGES, slot as u64, 0, 0, 0, 0, a5),
+        (crate::cap::ObjKind::SharedPage(_), PAGE_M_MAP) => op(tid, OP_SHARED_MAP, slot as u64, 0, 0, 0, 0, a5),
+        (crate::cap::ObjKind::SharedPage(_), PAGE_M_PHYS) => op(tid, OP_SHARED_PHYS, slot as u64, 0, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Device(_), DEVICE_M_MAP) => op(tid, OP_DEVICE_MAP, slot as u64, 0, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Device(_), DEVICE_M_IRQ) => op(tid, OP_DEVICE_IRQ, slot as u64, 0, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Notification(_), NOTIF_M_BIND_TCB) => op(tid, OP_NOTIF_BIND_TCB, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::IrqHandler(_), IRQ_H_BIND_NOTIFICATION) => op(tid, OP_IRQ_BIND_NOTIF, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::IrqHandler(_), IRQ_H_UNBIND) => op(tid, OP_IRQ_UNBIND_NOTIF, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Endpoint(_), EP_M_NB_SEND) => op(tid, OP_EP_NB_SEND, slot as u64, a1, a2, a3, 0, a5),
+        (crate::cap::ObjKind::Endpoint(_), EP_M_CANCEL_BADGED_SENDS) => op(tid, OP_EP_CANCEL_BADGED_SENDS, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Endpoint(_), EP_M_YIELD_TO) => op(tid, OP_EP_YIELD_TO, slot as u64, 0, 0, 0, 0, a5),
+        (crate::cap::ObjKind::CNode(_), CNODE_M_COPY) => op(tid, OP_CNODE_COPY, slot as u64, a1, a2, a3, a4, a5),
+        (crate::cap::ObjKind::CNode(_), CNODE_M_MINT) => op(tid, OP_CNODE_MINT, slot as u64, a1, a2, a3, a4, a5),
+        (crate::cap::ObjKind::CNode(_), CNODE_M_GET) => op(tid, OP_CNODE_GET, slot as u64, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::CNode(_), CNODE_M_DELETE) => op(tid, OP_CNODE_DELETE, slot as u64, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::CNode(_), CNODE_M_REVOKE) => op(tid, OP_CNODE_REVOKE, slot as u64, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::CNode(_), CNODE_M_MOVE) => op(tid, OP_CNODE_MOVE, slot as u64, a1, a2, a3, 0, 0),
+        (crate::cap::ObjKind::CNode(_), CNODE_M_ROTATE) => op(tid, OP_CNODE_ROTATE, slot as u64, a1, a2, a3, 0, 0),
+        (crate::cap::ObjKind::CNode(_), CNODE_M_MUTATE) => op(tid, OP_CNODE_MUTATE, slot as u64, a1, a2, a3, 0, 0),
+        (crate::cap::ObjKind::CNode(_), CNODE_M_SET_GUARD) => op(tid, OP_CNODE_SET_GUARD, slot as u64, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::CNode(_), CNODE_M_SET_SIZE) => op(tid, OP_CNODE_SET_SIZE, slot as u64, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_VMWRITE) => op(tid, OP_VCPU_VMWRITE, slot as u64, a1, a2, 0, 0, a5),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_VMREAD) => op(tid, OP_VCPU_VMREAD, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_RUN) => op(tid, OP_VCPU_RUN, slot as u64, 0, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_EXITINFO) => op(tid, OP_VCPU_EXITINFO, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_CAPMSR) => op(tid, OP_VCPU_CAPMSR, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_SETESI) => op(tid, OP_VCPU_SETESI, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_GETGPR) => op(tid, OP_VCPU_GETGPR, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_SETGPR) => op(tid, OP_VCPU_SETGPR, slot as u64, a1, a2, 0, 0, a5),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_TRAPIO) => op(tid, OP_VCPU_TRAPIO, slot as u64, a1, a2, 0, 0, a5),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_MSR_PASSTHRU) => op(tid, OP_VCPU_MSR_PASSTHRU, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_SETMSRSHADOW) => op(tid, OP_VCPU_SETMSRSHADOW, slot as u64, a1, a2, 0, 0, a5),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_FAULT_GPA) => op(tid, OP_VCPU_FAULT_GPA, slot as u64, 0, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_SET_TCB) => op(tid, OP_VCPU_SET_TCB, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_GET_TCB) => op(tid, OP_VCPU_GET_TCB, slot as u64, 0, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_INJECT_IRQ) => op(tid, OP_VCPU_INJECT_IRQ, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_SET_EPT) => op(tid, OP_VCPU_SET_EPT, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_GET_EPT) => op(tid, OP_VCPU_GET_EPT, slot as u64, 0, 0, 0, 0, a5),
+        (crate::cap::ObjKind::PageTable(_), PT_M_LEVEL) => op(tid, OP_PT_LEVEL, slot as u64, 0, 0, 0, 0, a5),
+        (crate::cap::ObjKind::PageTable(_), PT_M_PHYS) => op(tid, OP_PT_PHYS, slot as u64, 0, 0, 0, 0, a5),
+        (crate::cap::ObjKind::PageTable(_), PT_M_MAP) => op(tid, OP_PT_MAP, slot as u64, a1, a2, a3, 0, a5),
+        (crate::cap::ObjKind::PageTable(_), PT_M_UNMAP) => op(tid, OP_PT_UNMAP, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::PageTable(_), PT_M_ENTRY) => op(tid, OP_PT_ENTRY, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::PageTable(_), PT_M_INSTALL) => op(tid, OP_PT_INSTALL, slot as u64, a1, a2, 0, 0, a5),
+        (crate::cap::ObjKind::PageTable(_), PT_M_SETLEVEL) => op(tid, OP_PT_SETLEVEL, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Ept(_), EPT_M_MAP) => op(tid, OP_EPT_MAP, slot as u64, a1, a2, a3, a4, a5),
+        (crate::cap::ObjKind::Ept(_), EPT_M_UNMAP) => op(tid, OP_EPT_UNMAP, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Ept(_), EPT_M_TRANSLATE) => op(tid, OP_EPT_TRANSLATE, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Iommu(_), IOMMU_M_MAP) => op(tid, OP_IOMMU_MAP, slot as u64, a1, a2, a3, a4, a5),
+        (crate::cap::ObjKind::Iommu(_), IOMMU_M_UNMAP) => op(tid, OP_IOMMU_UNMAP, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Iommu(_), IOMMU_M_TRANSLATE) => op(tid, OP_IOMMU_TRANSLATE, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Iommu(_), IOMMU_M_ATTACH) => op(tid, OP_IOMMU_ATTACH, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Iommu(_), IOMMU_M_CONTEXT) => op(tid, OP_IOMMU_CONTEXT, slot as u64, a1, 0, 0, 0, a5),
+        (crate::cap::ObjKind::Iommu(_), IOMMU_M_PLATFORM) => op(tid, OP_IOMMU_PLATFORM, slot as u64, a1, 0, 0, 0, a5),
         _ => unknown_method(method),
     }
 }
@@ -449,6 +441,14 @@ fn unknown_method(m: u32) -> u64 {
 /// True if `caller` is the fault-endpoint handler currently servicing `target`
 /// (target parked on a one-shot reply to caller). seL4 grants the fault
 /// handler TCB register access through the reply capability, not parentage.
+/// The CNode object id that is `tid`'s CSpace root (for seL4 CNode methods on
+/// the caller's own CSpace).
+#[allow(dead_code)]
+pub(crate) fn own_cnode(tid: usize) -> Option<u64> {
+    let cs = sched::task_ref(tid).cspace;
+    if cs != 0 && crate::object::cnode_table(cs).is_some() { Some(cs) } else { None }
+}
+
 pub(crate) fn fault_handler_for(caller: usize, target: usize) -> bool {
     if target == 0 || target >= sched::MAX_TASKS { return false; }
     let t = sched::task_ref(target);
@@ -456,7 +456,22 @@ pub(crate) fn fault_handler_for(caller: usize, target: usize) -> bool {
 }
 
 pub(crate) fn tcb_cap_target(tid: usize, slot: u64) -> Option<(u64, usize)> {
-    let c =  { sched::task_caps_mut(tid).get(slot as usize) }?;
+    let c = sched::task_caps(tid).get(slot as usize)?;
+    if !c.rights.contains(crate::cap::Rights::READ)
+        && !c.rights.contains(crate::cap::Rights::WRITE) { return None; }
+    let tcb_id = match c.kind {
+        crate::cap::ObjKind::Tcb(x) => x,
+        _ => return None,
+    };
+    let bound = crate::object::tcb_bound_tid(tcb_id);
+    if bound <= 0 || (bound as usize) >= sched::MAX_TASKS { return Some((tcb_id, usize::MAX)); }
+    Some((tcb_id, bound as usize))
+}
+
+/// Like `tcb_cap_target` but requires WRITE (seL4 TCB configuration/control
+/// operations need the Write right on the Tcb capability).
+pub(crate) fn tcb_cap_write(tid: usize, slot: u64) -> Option<(u64, usize)> {
+    let c = sched::task_caps(tid).get(slot as usize)?;
     if !c.rights.contains(crate::cap::Rights::WRITE) { return None; }
     let tcb_id = match c.kind {
         crate::cap::ObjKind::Tcb(x) => x,
@@ -467,7 +482,7 @@ pub(crate) fn tcb_cap_target(tid: usize, slot: u64) -> Option<(u64, usize)> {
     Some((tcb_id, bound as usize))
 }
 
-fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
+fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
     for f in [
         invoke::ipc::dispatch,
         invoke::cap::dispatch,
@@ -479,7 +494,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         invoke::sched::dispatch,
         invoke::virt::dispatch,
     ] {
-        if let Some(r) = f(tid, code, a0, a1, a2, a3, a4) {
+        if let Some(r) = f(tid, code, a0, a1, a2, a3, a4, a5) {
             return r;
         }
     }

@@ -34,7 +34,7 @@ pub fn create_region(pages: usize) -> Option<u64> {
                     // A pool-carved region doesn't free its pages on destroy (the
                     // root untyped owns them; root untyped is permanent).
                     from_untyped,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_vspace: 0, tcb_cspace: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -131,7 +131,7 @@ pub fn create_region_scatter(pages: usize) -> Option<u64> {
                     waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_vspace: 0, tcb_cspace: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                 (*rframes())[i] = frames;
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }

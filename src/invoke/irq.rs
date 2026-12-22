@@ -4,8 +4,8 @@ use crate::sched;
 use crate::error::{ERR_INVALID_CAPABILITY, ERR_INVALID_STATE, ERR_MISSING_CAPABILITY, ERR_OUT_OF_MEMORY};
 use crate::syscall::*;
 
-pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Option<u64> {
-    let _ = a4;
+pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Option<u64> {
+    let _ = a4; let _ = a5;
     let _ = a3;
     let _ = a2;
     Some(match code {
@@ -37,9 +37,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                 _ => return Some(ERR_INVALID_CAPABILITY),
             };
             let nid = match  { sched::task_caps_mut(tid).get(a1 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE)
-                    || c.rights.contains(crate::cap::Rights::RECV)
-                    || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Notification(x) => x,
                     _ => return Some(ERR_INVALID_CAPABILITY),
                 },
@@ -66,9 +64,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                             // Unbinding mutates the Notification binding: require
                             // WRITE/RECV/GRANT on the Notification cap (same rule as
                             // IRQ_H_BIND_NOTIFICATION).
-                            Some(nc) if nc.rights.contains(crate::cap::Rights::WRITE)
-                                || nc.rights.contains(crate::cap::Rights::RECV)
-                                || nc.rights.contains(crate::cap::Rights::GRANT) => match nc.kind {
+                            Some(nc) if nc.rights.contains(crate::cap::Rights::WRITE) => match nc.kind {
                                 crate::cap::ObjKind::Notification(nid) => {
                                     if crate::object::unbind_notification_irq(nid) { 0 } else { ERR_INVALID_STATE }
                                 }

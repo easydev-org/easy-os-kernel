@@ -72,7 +72,7 @@ pub(crate) const IOMMU_ATTACH: u32 = 13;
 pub(crate) const IOMMU_CONTEXT: u32 = 14;
 pub(crate) const IOMMU_PLATFORM: u32 = 15;
 pub(crate) const TCB_GET_DOMAIN: u32 = 77;
-pub(crate) const SCHED_DOMAIN_SCHEDULE: u32 = 78;
+pub(crate) const SCHED_DOMAIN_SCHEDULE: u32 = 203;
 
 // Capability methods
 pub(crate) const CAP_COPY: u32 = 0x1001;
@@ -146,9 +146,9 @@ pub(crate) const TCB_GET_TLS: u32 = 58;
 pub(crate) const TCB_TASK_EXIT_CODE: u32 = 59;
 pub(crate) const TCB_SET_DELEGATE: u32 = 75;
 pub(crate) const UNTYPED_CREATE: u32 = 12;
-pub(crate) const REGION_CREATE: u32 = 14;
-pub(crate) const DEVICE_PLATFORM: u32 = 11;
-pub(crate) const VCPU_CREATE: u32 = 10;
+pub(crate) const REGION_CREATE: u32 = 201;
+pub(crate) const DEVICE_PLATFORM: u32 = 202;
+pub(crate) const VCPU_CREATE: u32 = 200;
 
 // Object methods
 pub(crate) const UNTYPED_RETYPE: u32 = 10;
@@ -196,6 +196,10 @@ pub(crate) const TCB_CAP_READ_REGS: u32 = 28;
 pub(crate) const TCB_CAP_WRITE_REGS: u32 = 29;
 pub(crate) const TCB_CAP_SAVE_CALLER: u32 = 30;
 pub(crate) const TCB_CAP_RESUME: u32 = 31;
+pub(crate) const TCB_CAP_TID: u32 = 32;
+pub(crate) const TCB_CAP_GET_SPACE: u32 = 33;
+pub(crate) const IRQCONTROL_M_GET: u32 = 10;
+pub(crate) const CNODE_SET_SIZE: u32 = 19;
 pub(crate) const SC_CONFIGURE: u32 = 10;
 pub(crate) const SC_BIND: u32 = 11;
 pub(crate) const SC_UNBIND: u32 = 12;
@@ -237,12 +241,15 @@ pub(crate) const RT_SHAREDPAGE: u64 = 8;
 pub(crate) const RT_IRQHANDLER: u64 = 9;
 
 // Rights
+// seL4 4-bit CapRights: Read(1) Write(2) Grant(4) GrantReply(8). On endpoints
+// and notifications Read = receive/wait and Write = send/notify.
 pub(crate) const R_READ: u64 = 1;
 pub(crate) const R_WRITE: u64 = 2;
 pub(crate) const R_GRANT: u64 = 4;
-pub(crate) const R_SEND: u64 = 8;
-pub(crate) const R_RECV: u64 = 16;
-pub(crate) const R_EXEC: u64 = 8; // map::EXEC
+pub(crate) const R_GRANT_REPLY: u64 = 8;
+pub(crate) const R_SEND: u64 = R_WRITE;
+pub(crate) const R_RECV: u64 = R_READ;
+pub(crate) const R_EXEC: u64 = 8; // map::EXEC (VSPACE_MAP permission bit)
 pub(crate) const ALL_RIGHTS: u64 = 31;
 
 pub(crate) const FRAME_SIZE_4K: u64 = 4096;
@@ -345,6 +352,43 @@ pub(crate) unsafe fn raw5(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64
     }
 }
 #[inline]
+pub(crate) unsafe fn raw6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let r: u64;
+        core::arch::asm!(
+            "int $0x80",
+            inlateout("rax") n => r,
+            in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, in("r8") e, in("r9") f,
+            lateout("rcx") _, lateout("r11") _,
+            options(nostack),
+        );
+        r
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut x0 = a;
+        core::arch::asm!(
+            "svc #0",
+            inout("x0") x0,
+            in("x1") b, in("x2") c, in("x3") d, in("x4") e, in("x5") f, in("x8") n,
+            options(nostack),
+        );
+        x0
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        let mut a0 = a;
+        core::arch::asm!(
+            "ecall",
+            inout("a0") a0,
+            in("a1") b, in("a2") c, in("a3") d, in("a4") e, in("a5") f, in("a7") n,
+            options(nostack),
+        );
+        a0
+    }
+}
+#[inline]
 pub(crate) unsafe fn sys0(n: u64) -> u64 { raw5(n, 0, 0, 0, 0, 0) }
 #[inline]
 pub(crate) unsafe fn sys1(n: u64, a: u64) -> u64 { raw5(n, a, 0, 0, 0, 0) }
@@ -381,6 +425,68 @@ pub(crate) unsafe fn invoke3(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
 #[inline]
 pub(crate) unsafe fn invoke4(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
     raw5(SYS_INVOKE, a0, a1, a2, a3, a4)
+}
+#[inline]
+pub(crate) unsafe fn invoke5(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
+    raw6(SYS_INVOKE, a0, a1, a2, a3, a4, a5)
+}
+
+/// seL4 model: every task has a Tcb capability. Kernel-created tasks get
+/// their own Tcb capability at slot 60 (SELF_TCB) and the creator receives a
+/// Tcb capability for the task at slot TID_TCB_BASE + tid (the factory
+/// invocations return the scheduler tid). There is no Root capability.
+pub(crate) const SELF_TCB: u64 = 60;
+pub(crate) const SELF_CNODE: u64 = 61;
+pub(crate) const IRQCONTROL_SLOT: u64 = 1;
+pub(crate) const TID_TCB_BASE: u64 = 3800;
+#[inline]
+pub(crate) fn tcb_slot(tid: u64) -> u64 { TID_TCB_BASE + tid }
+
+/// seL4 CNode index word: index in the low 32 bits, depth in the high 32.
+#[inline]
+pub(crate) const fn cptr(index: u64, depth: u32) -> u64 { index | ((depth as u64) << 32) }
+
+/// CNode_Copy/Mint into the CSpace of task `tid`: resolve its CSpace root via
+/// TCB_GetCSpace (seL4 TCB_GetCSpace) and invoke CNode_Mint on that CNode.
+/// `dest` = u64::MAX lets the kernel pick a free slot. Returns 0 or ERR_*.
+pub(crate) unsafe fn cap_copy_to(tid: u64, src_slot: u64, rights: u64, badge: u64, dest: u64) -> u64 {
+    let cn = invoke0(inv(tcb_slot(tid), TCB_CAP_GET_SPACE));
+    if is_err(cn) { return ERR_FAILED_LOOKUP; }
+    let target = if dest == u64::MAX { first_free_after(cn, 62) } else { dest };
+    let r = invoke5(inv(cn, CNODE_MINT), target, SELF_CNODE, src_slot, rights, badge);
+    let _ = invoke1(inv(SELF_CNODE, CNODE_DELETE), cn);
+    if is_err(r) { r } else { target }
+}
+/// Copy a capability within the caller's own CSpace (CNode_Mint on the root).
+/// Returns the destination slot (or ERR_*).
+pub(crate) unsafe fn cap_copy(src_slot: u64, rights: u64, badge: u64, dest: u64) -> u64 {
+    let target = if dest == u64::MAX { first_free_after(SELF_CNODE, 62) } else { dest };
+    let r = invoke5(inv(SELF_CNODE, CNODE_MINT), target, SELF_CNODE, src_slot, rights, badge);
+    if is_err(r) { r } else { target }
+}
+pub(crate) unsafe fn first_free_after(cn: u64, start: u64) -> u64 {
+    let mut s = start;
+    while s < 4096 {
+        if is_err(invoke1(inv(cn, CNODE_GET), s)) { return s; }
+        s += 1;
+    }
+    u64::MAX
+}
+/// The slot of the most recently received/created capability: scan our CSpace
+/// for the highest non-reserved slot that is occupied.
+pub(crate) unsafe fn last_minted_slot() -> u64 {
+    let mut s = 0u64;
+    let mut last = u64::MAX;
+    while s < 4096 {
+        if !is_err(invoke1(inv(SELF_CNODE, CNODE_GET), s)) { last = s; }
+        s += 1;
+    }
+    last
+}
+/// Remove a capability from the caller's own CSpace without destroying the
+/// object (seL4 CNode_Delete on the CSpace root).
+pub(crate) unsafe fn cap_release(slot: u64) {
+    let _ = invoke1(inv(SELF_CNODE, CNODE_DELETE), slot);
 }
 
 /// Blocking single-word receive on endpoint `ep` (via SYS_RECVV, the only
@@ -489,6 +595,33 @@ pub(crate) static mut OBJ_ARENA_OWNER: u64 = 0; // tid that owns the arena cap s
 
 /// Create an object from untyped memory (seL4 Untyped_Retype) and then narrow
 /// the retyped capability to the requested rights with CAP_MUTATE.
+/// The destination slot is chosen deterministically from a per-thread cursor
+/// (the kernel CNode accepts an explicit node_offset).
+pub(crate) static mut OBJ_SLOT_NEXT: u64 = 70;
+/// seL4 Untyped_Retype into the caller's CSpace at an explicit destination
+/// slot (node_offset = dest). size_bits = log2 frame/object size (12 = 4K).
+pub(crate) unsafe fn retype_at(ut: u64, off: u64, ty: u64, size_bits: u32, dest: u64, count: u64) -> u64 {
+    let r = invoke5(inv(ut, UNTYPED_RETYPE), ty | ((size_bits as u64) << 32), u64::MAX, 0,
+                   dest, count | (off << 32));
+    if is_err(r) { r } else { dest }
+}
+/// seL4 Untyped_Retype with a kernel-chosen destination slot (node_offset =
+/// u64::MAX). Returns the destination slot.
+pub(crate) unsafe fn retype(ut: u64, off: u64, ty: u64, size_bits: u32, count: u64) -> u64 {
+    // Reserve a free slot ourselves so the return value is deterministic.
+    let mut dest = OBJ_SLOT_NEXT;
+    while dest < 4000 {
+        if is_err(invoke1(inv(SELF_CNODE, CNODE_GET), dest)) { break; }
+        dest += 1;
+    }
+    if dest >= 4000 { return ERR_FAILED_LOOKUP; }
+    let r = invoke5(inv(ut, UNTYPED_RETYPE), ty | ((size_bits as u64) << 32), u64::MAX, 0,
+                   dest, count | (off << 32));
+    if is_err(r) { return r; }
+    OBJ_SLOT_NEXT = dest + count;
+    dest
+}
+
 pub(crate) unsafe fn obj_create(ty: u64, rights: u64) -> u64 {
     let rt = match ty {
         OT_ENDPOINT => RT_ENDPOINT,
@@ -509,22 +642,33 @@ pub(crate) unsafe fn obj_create(ty: u64, rights: u64) -> u64 {
         OBJ_ARENA_OWNER = me_tid;
         if is_err(OBJ_ARENA) { return ERR_FAILED_LOOKUP; }
         OBJ_ARENA_OFF = 0;
+        OBJ_SLOT_NEXT = 70;
     }
-    let c = invoke4(inv(OBJ_ARENA, UNTYPED_RETYPE), OBJ_ARENA_OFF * FRAME_SIZE_4K, rt, FRAME_SIZE_4K, 1);
-    if is_err(c) { return ERR_FAILED_LOOKUP; }
+    // Find a free destination slot in our own CSpace root CNode.
+    let mut dest = OBJ_SLOT_NEXT;
+    while dest < 4000 {
+        if is_err(invoke1(inv(SELF_CNODE, CNODE_GET), dest)) { break; }
+        dest += 1;
+    }
+    if dest >= 4000 { return ERR_FAILED_LOOKUP; }
+    let untyped_off = OBJ_ARENA_OFF * FRAME_SIZE_4K;
+    let ret = invoke5(inv(OBJ_ARENA, UNTYPED_RETYPE), rt | (12u64 << 32), u64::MAX, 0,
+                      dest, 1 | (untyped_off << 32));
+    if is_err(ret) { return ERR_FAILED_LOOKUP; }
     OBJ_ARENA_OFF += 1;
-    if rights != 0 && invoke2(inv(c, CAP_MUTATE), rights, u64::MAX) != 0 {
+    OBJ_SLOT_NEXT = dest + 1;
+    if rights != 0 && invoke2(inv(dest, CAP_MUTATE), rights, u64::MAX) != 0 {
         return ERR_FAILED_LOOKUP;
     }
-    c
+    dest
 }
-pub(crate) unsafe fn cap_count() -> u64 { invoke0(inv_root(CAP_COUNT)) }
+pub(crate) unsafe fn cap_count() -> u64 { invoke0(inv(SELF_TCB, CAP_COUNT)) }
 pub(crate) unsafe fn thread_state(tid: u64) -> u64 {
-    invoke1(inv_root(TCB_TASK_STATE), tid)
+    invoke0(inv(tcb_slot(tid), TCB_TASK_STATE))
 }
-pub(crate) unsafe fn thread_park() { invoke0(inv_root(TCB_THREAD_PARK)); }
+pub(crate) unsafe fn thread_park() { invoke0(inv(SELF_TCB, TCB_THREAD_PARK)); }
 pub(crate) unsafe fn thread_unpark(tid: u64) -> u64 {
-    invoke1(inv_root(TCB_THREAD_UNPARK), tid)
+    invoke0(inv(tcb_slot(tid), TCB_THREAD_UNPARK))
 }
 /// Wait for a notification event with a bounded non-blocking poll loop.
 pub(crate) unsafe fn wait_event(nslot: u64) -> bool {
@@ -555,12 +699,11 @@ pub(crate) unsafe fn new_thread(entry: u64) -> u64 {
     STACK_NEXT += 1;
     let base = (&raw mut STACK_POOL) as u64 + (idx as u64) * 16384;
     let top = base + 16384 - 16;
-    let tid = invoke3(inv_root(TCB_THREAD_CREATE), entry, top, 0);
+    let tid = invoke3(inv(SELF_TCB, TCB_THREAD_CREATE), entry, top, 0);
     if !is_err(tid) && tid != 0 {
         // Give the child a copy of the boot untyped capability (seL4: memory
         // authority is delegated explicitly, never ambient). It lands at slot 5.
-        let _ = invoke4(inv(BOOT_UNTYPED_SLOT, CAP_COPY), tid,
-                        R_READ | R_WRITE | R_GRANT, 0, UT_SLOT_CHILD);
+        let _ = cap_copy_to(tid, BOOT_UNTYPED_SLOT, R_READ | R_WRITE | R_GRANT, 0, UT_SLOT_CHILD);
     }
     tid
 }

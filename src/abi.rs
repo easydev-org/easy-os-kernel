@@ -69,9 +69,9 @@ pub const CNODE_M_MUTATE: u32 = 17;  // (slot, rights, badge) -> 0 / ERR_* (in t
 /// the CNode is a task's CSpace root, slots are decoded as
 /// `guard(depth bits) | index`. depth 0 disables the guard.
 pub const CNODE_M_SET_GUARD: u32 = 18;
-/// Root method: enable/disable the legacy parentage control bypass (compat
-/// switch for task control without a Tcb capability). a1 = 0 disable, 1 enable.
-pub const TCB_M_PARENT_COMPAT: u32 = 79;
+/// Configure the CNode fixed size (2^bits slots, seL4 CNode size).
+pub const CNODE_M_SET_SIZE: u32 = 19;
+
 
 pub const TCB_M_CONFIGURE: u32 = 10;
 pub const TCB_M_BIND_RUN: u32 = 11;
@@ -99,19 +99,30 @@ pub const TCB_M_CAP_SET_SPACE: u32 = 25;      // (vspace cap slot)
 pub const TCB_M_CAP_READ_REGS: u32 = 28;      // (out ptr, count) -> nwords
 pub const TCB_M_CAP_WRITE_REGS: u32 = 29;     // (in ptr, count) -> nwords
 pub const TCB_M_CAP_SAVE_CALLER: u32 = 30;    // () -> reply cap slot in caller
-pub const TCB_M_CAP_RESUME: u32 = 31;         // () resume a parked delegated task
-// NOTE: root methods live in the same 32-bit method number space as
-// object-capability methods, so they must not collide with any Tcb-cap method
-// (TCB_M_CAP_*). The task-lifecycle root methods are therefore in the 100..109
-// block; the earlier 16..25 values collided with TCB_M_CAP_KILL..TCB_M_CAP_SET_SPACE.
+pub const TCB_M_CAP_RESUME: u32 = 31;
+/// Tcb-cap query: the scheduler task tid bound to this Tcb capability.
+pub const TCB_M_CAP_TID: u32 = 32;
+/// seL4 TCB_GetCSpace: install a CNode cap to the bound task CSpace.
+pub const TCB_M_CAP_GET_SPACE: u32 = 33;
+/// easyos extension methods on the caller's Tcb capability (platform/virt
+/// helpers; distinct numbers so they never collide with TCB_M_CAP_*).
+pub const TCB_M_VCPU_CREATE: u32 = 200;
+pub const TCB_M_REGION_CREATE: u32 = 201;
+pub const TCB_M_DEVICE_PLATFORM: u32 = 202;
+pub const TCB_M_DOMAIN_SCHEDULE: u32 = 203;
+// All TCB methods are invoked on a Tcb object capability (seL4 model); there
+// is no Root/tid-based TCB method anymore.
 pub const TCB_M_SET_PRIORITY: u32 = 61;
 /// seL4 TCB_SetMCPriority / TCB_GetMCPriority (root methods on a tid).
 pub const TCB_M_SET_DOMAIN: u32 = 76;  // (tid, domain)
 pub const TCB_M_GET_DOMAIN: u32 = 77;  // (tid) -> domain
 pub const TCB_M_SET_MCP: u32 = 72;
 pub const TCB_M_GET_MCP: u32 = 73;
-/// seL4 IRQControl_Get: create an IRQHandler capability for IRQ line a2.
-pub const IRQ_M_GET: u32 = 74;
+/// seL4 IRQControl_Get: invoked on the IRQControl capability; a1 = IRQ line.
+pub const IRQCONTROL_M_GET: u32 = 10;
+/// IRQControl_Get (no longer a Root method).
+#[allow(dead_code)]
+pub const IRQ_M_GET: u32 = IRQCONTROL_M_GET;
 pub const TCB_M_SET_SCHED_CONTEXT: u32 = 62;
 pub const TCB_M_TICKS_RUN: u32 = 63;
 pub const TCB_M_DISABLE_FPU: u32 = 64;
@@ -224,10 +235,12 @@ pub const REGION_M_MAP: u32 = 10;
 pub const REGION_M_PHYS: u32 = 11;
 pub const REGION_M_FRAME: u32 = 12;
 pub const REGION_M_PAGES: u32 = 13;
+#[allow(dead_code)]
 pub const REGION_M_CREATE: u32 = 14;
 pub const PAGE_M_MAP: u32 = 10;
 pub const PAGE_M_PHYS: u32 = 11;
 pub const DEVICE_M_MAP: u32 = 10;
+#[allow(dead_code)]
 pub const DEVICE_M_PLATFORM: u32 = 11;
 /// Device capability: query the device's platform IRQ line (GSI / GIC INTID /
 /// PLIC source) so a ring-3 driver can request the matching IRQHandler cap.
@@ -242,6 +255,7 @@ pub const IRQ_H_UNBIND: u32 = 11;            // (caller's Notification cap slot)
 pub const EP_M_NB_SEND: u32 = 10;
 pub const EP_M_CANCEL_BADGED_SENDS: u32 = 11;
 pub const EP_M_YIELD_TO: u32 = 12;
+#[allow(dead_code)]
 pub const VCPU_M_CREATE: u32 = 10;
 pub const VCPU_M_VMWRITE: u32 = 11;
 pub const VCPU_M_VMREAD: u32 = 12;
@@ -432,7 +446,6 @@ pub const OP_CNODE_ROTATE: u64 = 200;
 pub const OP_CNODE_MUTATE: u64 = 201;
 pub const OP_CNODE_SET_GUARD: u64 = 245;
 pub const OP_UNTYPED_RETYPE_INTO: u64 = 246;
-pub const OP_SET_PARENT_COMPAT: u64 = 247;
 pub const OP_TCB_CREATE_THREAD: u64 = 175;
 pub const OP_TASK_SUSPEND: u64 = 176;
 pub const OP_TCB_CAP_SET_TLS: u64 = 177;
@@ -465,3 +478,22 @@ pub const OP_SC_ADD_REFILL: u64 = 185;
 pub const OP_TCB_SC_REMAINING: u64 = 186;
 pub const OP_SET_TIMEOUT_ENDPOINT: u64 = 167;
 
+
+// ---- Tcb-capability methods (seL4 TCB_*), all addressed by the Tcb cap ----
+pub const OP_CNODE_SET_SIZE: u64 = 261;
+pub const OP_TCB_CAP_SET_SC: u64 = 248;
+pub const OP_TCB_CAP_TICKS_RUN: u64 = 249;
+pub const OP_TCB_CAP_DISABLE_FPU: u64 = 250;
+pub const OP_TCB_CAP_SET_MCP: u64 = 251;
+pub const OP_TCB_CAP_GET_MCP: u64 = 252;
+pub const OP_TCB_CAP_SET_DOMAIN: u64 = 253;
+pub const OP_TCB_CAP_GET_DOMAIN: u64 = 254;
+pub const OP_TCB_CAP_SET_DELEGATE: u64 = 255;
+pub const OP_TCB_CAP_EXIT_CODE: u64 = 256;
+pub const OP_TCB_CAP_ALIVE: u64 = 257;
+pub const OP_TCB_CAP_STATE: u64 = 258;
+pub const OP_TCB_CAP_FAULT_INFO: u64 = 259;
+pub const OP_TCB_CAP_SC_REMAINING: u64 = 260;
+pub const OP_TCB_CAP_TID: u64 = 262;
+pub const OP_TCB_CAP_UNPARK: u64 = 263;
+pub const OP_TCB_CAP_GET_SPACE: u64 = 264;

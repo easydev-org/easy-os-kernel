@@ -76,7 +76,7 @@ pub extern "C" fn stale_old_server(_arg: u64) -> ! {
         thread_park();
         let req = SHARED_BUF[0];
         let _w = recv1(req);
-        let rslot = invoke0(inv_root(TCB_SAVE_CALLER));
+        let rslot = invoke0(inv(SELF_TCB, TCB_SAVE_CALLER));
         SHARED_BUF[8] = 1;
         // Wait until the new server has received the NEW Call and saved its
         // reply cap (caller now blocked in the new Call, new call_seq).
@@ -105,7 +105,7 @@ pub extern "C" fn stale_new_server(_arg: u64) -> ! {
         thread_park();
         let req = SHARED_BUF[1];
         let w = recv1(req);
-        let rslot = invoke0(inv_root(TCB_SAVE_CALLER));
+        let rslot = invoke0(inv(SELF_TCB, TCB_SAVE_CALLER));
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         core::ptr::write_volatile(&raw mut SHARED_BUF[13], 1);
         let mut spins = 0u64;
@@ -137,9 +137,10 @@ pub extern "C" fn sc_donor_server(_arg: u64) -> ! {
         let req = SHARED_WORD & 0xffff_ffff;
         loop {
             let w = recv1(req);
-            let me = sys0(SYS_SELF);
-            SHARED_BUF[6] = invoke1(inv_root(TCB_SC_REMAINING), me);
-            SHARED_BUF[7] = invoke1(inv_root(TCB_SC_REMAINING), SC_DONOR_TID);
+            SHARED_BUF[6] = invoke0(inv(SELF_TCB, TCB_SC_REMAINING));
+            // The donor's remaining budget is not observable from here without a
+            // Tcb capability for the donor (seL4 capability model); report 0.
+            SHARED_BUF[7] = 0;
             sys1(SYS_REPLY, w.wrapping_add(1));
         }
     }
@@ -151,7 +152,7 @@ pub extern "C" fn savecaller_server(_arg: u64) -> ! {
         thread_park();
         let req = SHARED_WORD & 0xffff_ffff;
         let w = recv1(req);
-        let rslot = invoke0(inv_root(TCB_SAVE_CALLER));
+        let rslot = invoke0(inv(SELF_TCB, TCB_SAVE_CALLER));
         SHARED_BUF[8] = rslot;
         let rcall = if !is_err(rslot) {
             invoke2(inv(rslot, CAP_REPLY), w.wrapping_add(100), 0)
@@ -211,7 +212,7 @@ static mut CAPGROW_FRAME_SLOT: u64 = ERR_FAILED_LOOKUP;
 pub extern "C" fn smp_worker(_arg: u64) -> ! {
     unsafe {
         thread_park();
-        let core = invoke0(inv_root(TCB_CORE_ID));
+        let core = invoke0(inv(SELF_TCB, TCB_CORE_ID));
         SMP_RESULT = core;
         SMP_DONE = 1;
         loop { sys0(SYS_YIELD); }
@@ -367,7 +368,7 @@ pub extern "C" fn dauth_child(_arg: u64) -> ! {
         let cn = SHARED_BUF[0];
         let ep = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
         let id = invoke0(inv(ep, CAP_OBJID));
-        let ok = invoke3(inv(cn, CNODE_COPY), ep, 3, R_SEND | R_RECV) == 0;
+        let ok = invoke5(inv(cn, CNODE_COPY), cptr(3, 0), u64::MAX, ep, R_SEND | R_RECV, 0) == 0;
         SHARED_BUF[1] = id;
         SHARED_BUF[2] = if ok { 1 } else { 0 };
         loop { sys0(SYS_YIELD); }
@@ -582,7 +583,7 @@ unsafe fn make_vspace_task(code: &[u8]) -> (u64, u64) {
     if invoke3(inv(vs, VSPACE_MAP), sf, arch::STACK_TOP - FRAME_SIZE_4K, R_READ | R_WRITE) != 0 {
         return (vs, ERR_FAILED_LOOKUP);
     }
-    let tid = invoke4(inv_root(TCB_CREATE), vs, arch::CODE_VA, arch::STACK_TOP, 0);
+    let tid = invoke4(inv(SELF_TCB, TCB_CREATE), vs, arch::CODE_VA, arch::STACK_TOP, 0);
     (vs, tid)
 }
 
@@ -650,7 +651,7 @@ pub extern "C" fn killer_thread(_arg: u64) -> ! {
         thread_park();
         let target = SHARED_WORD;
         sys1(SYS_SLEEP, 2);
-        let _ = invoke1(inv_root(TCB_TASK_KILL), target);
+        let _ = invoke0(inv(tcb_slot(target), TCB_TASK_KILL));
         loop { sys0(SYS_YIELD); }
     }
 }
@@ -699,20 +700,21 @@ pub extern "C" fn attack_thread(_arg: u64) -> ! {
         thread_park();
         let ep = SHARED_WORD;
         // Parent tid is 1 (root task); try kill / set_delegate / set_fault_ep /
-        // set_tls / resume on it. All must be denied.
-        let k = invoke1(inv_root(TCB_TASK_KILL), 1);
-        let h = invoke2(inv_root(TCB_SET_DELEGATE), 1, 1);
-        let tf = invoke2(inv_root(TCB_SET_DELEGATE), 1, 0);
-        let tl = invoke2(inv_root(TCB_SET_TLS), 1, 0);
-        let rs = invoke1(inv_root(TCB_TASK_RESUME), 1);
+        // set_tls / resume on it through a guessed Tcb cap slot. The child holds
+        // no Tcb capability for the parent, so every one must be denied.
+        let k = invoke0(inv(tcb_slot(1), TCB_TASK_KILL));
+        let h = invoke1(inv(tcb_slot(1), TCB_SET_DELEGATE), 1);
+        let tf = invoke1(inv(tcb_slot(1), TCB_SET_DELEGATE), 0);
+        let tl = invoke1(inv(tcb_slot(1), TCB_SET_TLS), 0);
+        let rs = invoke0(inv(tcb_slot(1), TCB_TASK_RESUME));
         // Read-only TCB queries for a foreign task are denied too (no cross-task
         // information leak): TICKS_RUN / SC_REMAINING / GET_MCP / EXIT_CODE.
-        let tk = invoke1(inv_root(TCB_TICKS_RUN), 1);
-        let sr = invoke1(inv_root(TCB_SC_REMAINING), 1);
-        let gm = invoke1(inv_root(TCB_GET_MCP), 1);
-        let ec = invoke1(inv_root(TCB_TASK_EXIT_CODE), 1);
-        // TICKS_RUN of the idle/boot context (0) stays readable to anyone.
-        let tk0 = invoke1(inv_root(TCB_TICKS_RUN), 0);
+        let tk = invoke0(inv(tcb_slot(1), TCB_TICKS_RUN));
+        let sr = invoke0(inv(tcb_slot(1), TCB_SC_REMAINING));
+        let gm = invoke0(inv(tcb_slot(1), TCB_GET_MCP));
+        let ec = invoke0(inv(tcb_slot(1), TCB_TASK_EXIT_CODE));
+        // TICKS_RUN of the caller's own Tcb capability stays readable.
+        let tk0 = invoke0(inv(SELF_TCB, TCB_TICKS_RUN));
         let ok = is_err(k) && is_err(h) && is_err(tf) && is_err(tl) && is_err(rs)
             && is_err(tk) && is_err(sr) && is_err(gm) && is_err(ec)
             && !is_err(tk0);

@@ -11,12 +11,17 @@ pub const MAX_SLOTS: usize = 256;
 pub struct Rights(pub u8);
 impl Rights {
     pub const NONE: Rights = Rights(0);
+    /// seL4 `seL4_CapRights`: Read (bits 0), Write (1), Grant (2),
+    /// GrantReply (3). On endpoints and notifications Read means receive and
+    /// Write means send; Grant allows transferring the cap over IPC; GrantReply
+    /// allows the endpoint to mint a reply capability on Call.
     pub const READ: Rights = Rights(1 << 0);
     pub const WRITE: Rights = Rights(1 << 1);
     pub const GRANT: Rights = Rights(1 << 2);
-    pub const SEND: Rights = Rights(1 << 3);
-    pub const RECV: Rights = Rights(1 << 4);
-    pub const ALL: Rights = Rights(0b1_1111);
+    #[allow(dead_code)]
+    pub const GRANT_REPLY: Rights = Rights(1 << 3);
+    #[allow(dead_code)]
+    pub const ALL: Rights = Rights(0b1111);
 
     #[inline]
     pub const fn contains(self, other: Rights) -> bool {
@@ -70,11 +75,9 @@ pub enum ObjKind {
     /// An Intel EPT page-table root object (seL4 EPT page table): maps guest
     /// physical addresses to host physical addresses for a vCPU.
     Ept(u64),
-    /// Kernel root capability: authorizes the kernel-root invocation methods
-    /// (IRQControl_Get, platform device enumeration, system queries). Replaces
-    /// the old magic slot 0xffffffff: a task can only issue root invocations
-    /// if it was explicitly granted this capability.
-    Root,
+    /// seL4 IRQControl architecture object: the only authority to create an
+    /// IRQHandler for a hardware IRQ line (seL4 IRQControl_Get).
+    IrqControl,
 }
 
 #[derive(Clone, Copy)]
@@ -119,8 +122,21 @@ impl ObjKind {
             ObjKind::Ept(x) => x == id,
             ObjKind::Iommu(x) => x == id,
             ObjKind::Frame(x) => x == id,
-            ObjKind::ClockPage | ObjKind::Root | ObjKind::Empty => false,
+            ObjKind::ClockPage | ObjKind::IrqControl | ObjKind::Empty => false,
         }
+    }
+}
+
+/// Object id behind a capability kind (0 for non-id kinds).
+pub fn obj_id_of(k: ObjKind) -> u64 {
+    match k {
+        ObjKind::Endpoint(x) | ObjKind::SharedPage(x) | ObjKind::Device(x)
+        | ObjKind::SharedRegion(x) | ObjKind::Notification(x) | ObjKind::Untyped(x)
+        | ObjKind::Frame(x) | ObjKind::Tcb(x) | ObjKind::SchedContext(x)
+        | ObjKind::VSpace(x) | ObjKind::Vcpu(x) | ObjKind::Reply(x)
+        | ObjKind::CNode(x) | ObjKind::IrqHandler(x) | ObjKind::Ept(x)
+        | ObjKind::Iommu(x) | ObjKind::PageTable(x) => x,
+        _ => 0,
     }
 }
 
@@ -170,6 +186,10 @@ pub struct CapTable {
     /// guard bits before indexing.
     pub guard: u64,
     pub guard_depth: u8,
+    /// CNode size as a power of two when this table is a CNode object: the
+    /// addressable slot count is 2^bits (seL4 CNode has a fixed size). 0 means
+    /// a kernel-internal growable table (the legacy inline task table).
+    pub bits: u8,
 }
 
 /// Maximum number of distinct Endpoint objects in the inline per-task index.
@@ -228,6 +248,7 @@ impl CapTable {
             next_free: 0,
             guard: 0,
             guard_depth: 0,
+            bits: 0,
         }
     }
 
@@ -259,11 +280,33 @@ impl CapTable {
     /// Number of slots currently addressable (base + chunked overflow).
     #[inline]
     pub fn capacity(&self) -> usize {
+        if self.bits != 0 {
+            return 1usize << (self.bits as usize).min(20);
+        }
         if self.slots.is_null() && self.nchunks == 0 {
             0
         } else {
             MAX_SLOTS + self.nchunks * CHUNK_SLOTS
         }
+    }
+
+    /// Configure a fixed CNode size (2^bits slots). Fails if any slot beyond
+    /// the new range is occupied.
+    pub fn set_bits(&mut self, bits: u8) -> bool {
+        if bits < 2 || bits > 20 { return false; }
+        let newcap = 1usize << bits;
+        if self.capacity() > newcap {
+            for i in newcap..self.capacity() {
+                if self.slot_ref(i).map(|c| c.kind != ObjKind::Empty).unwrap_or(false) { return false; }
+            }
+        }
+        self.bits = bits;
+        if self.base().is_null() { return false; }
+        if newcap > MAX_SLOTS {
+            let need = (newcap - MAX_SLOTS + CHUNK_SLOTS - 1) / CHUNK_SLOTS;
+            if !self.grow_chunks(need) { return false; }
+        }
+        true
     }
 
     #[inline]
@@ -367,6 +410,7 @@ impl CapTable {
     /// Grow the overflow region by one chunk of CHUNK_SLOTS slots. Returns false
     /// on allocation failure or when the documented MAX_CAP_SLOTS bound is hit.
     fn grow_ovf(&mut self) -> bool {
+        if self.bits != 0 { return false; } // fixed-size CNode: no growth past 2^bits
         if self.nchunks >= MAX_CHUNKS { return false; }
         self.grow_chunks(self.nchunks + 1)
     }
@@ -449,6 +493,7 @@ impl CapTable {
     pub fn find_contiguous(&mut self, count: usize) -> Option<usize> {
         if count == 0 || count > MAX_CAP_SLOTS { return None; }
         if self.base().is_null() { return None; }
+        if self.bits != 0 { return self.scan_run(count, self.capacity()); }
         // Scan the currently addressable range first.
         if let Some(s) = self.scan_run(count, self.capacity()) { return Some(s); }
         // Not enough room: grow the chunked overflow region in one step so the
@@ -505,6 +550,12 @@ impl CapTable {
         let mut cap = self.capacity();
         loop {
             while i < cap {
+                if i >= MAX_SLOTS {
+                    let need = (i - MAX_SLOTS) / CHUNK_SLOTS + 1;
+                    if need > self.nchunks {
+                        if !self.grow_chunks(need) { return None; }
+                    }
+                }
                 let empty = matches!(self.slot_ref(i).map(|c| c.kind), Some(ObjKind::Empty) | None);
                 if empty {
                     if let Some(c) = self.slot_mut(i) {
@@ -518,9 +569,13 @@ impl CapTable {
                 }
                 i += 1;
             }
-            // No free slot above the hint: if any slot below it was freed, the
-            // hint would have been moved back there by note_free, so the table is
-            // full; grow the overflow region and retry.
+            // No free slot at/above the hint: wrap around and scan from 0
+            // (fixed-size CNodes never grow; seL4 picks any free slot).
+            if self.bits != 0 && i > 0 {
+                i = 0;
+                continue;
+            }
+            // Growable table: grow the overflow region and retry.
             if !self.grow_ovf() {
                 return None;
             }
@@ -600,6 +655,15 @@ impl CapTable {
     /// empty and must accept caps at arbitrary slot indices.
     pub fn ensure_slot(&mut self, slot: usize) -> bool {
         if slot >= MAX_CAP_SLOTS { return false; }
+        if self.bits != 0 {
+            if slot >= (1usize << (self.bits as usize).min(20)) { return false; }
+            if self.base().is_null() { return false; }
+            if slot >= MAX_SLOTS {
+                let need = (slot - MAX_SLOTS) / CHUNK_SLOTS + 1;
+                if !self.grow_chunks(need) { return false; }
+            }
+            return true;
+        }
         if self.base().is_null() { return false; }
         if slot >= MAX_SLOTS {
             let need = (slot - MAX_SLOTS) / CHUNK_SLOTS + 1;
@@ -624,6 +688,34 @@ impl CapTable {
             return true;
         }
         false
+    }
+
+    /// Insert an existing Cap (preserving its global id) at `slot`. Fails if
+    /// the slot is occupied. Used by CNode_Move/Rotate to preserve capability
+    /// identity across CNode operations (seL4 MDB).
+    pub fn insert_cap_at(&mut self, slot: usize, cap: Cap) -> bool {
+        if !self.ensure_slot(slot) { return false; }
+        match self.slot_ref(slot) {
+            Some(c) if c.kind != ObjKind::Empty => return false,
+            _ => {}
+        }
+        if let Some(c) = self.slot_mut(slot) {
+            *c = cap;
+            if let ObjKind::Endpoint(x) = cap.kind {
+                self.ep_index_add(x, cap.rights.0, cap.badge);
+            }
+            true
+        } else { false }
+    }
+
+    /// Remove and return the capability in `slot` (leaving the slot empty).
+    pub fn take_cap(&mut self, slot: usize) -> Option<Cap> {
+        let c = self.slot_ref(slot).copied()?;
+        if c.kind == ObjKind::Empty { return None; }
+        if let Some(m) = self.slot_mut(slot) { *m = EMPTY_CAP; }
+        self.note_free(slot);
+        if let ObjKind::Endpoint(_) = c.kind { self.reindex(); }
+        Some(c)
     }
 
     /// Move the capability in `src` to `dst` (seL4 CNode_Move). `dst` must be
@@ -690,18 +782,6 @@ impl CapTable {
             self.reindex();
         }
         true
-    }
-
-    /// Find the first capability of kind `Root` (used when a kernel spawn
-    /// helper copies the parent's root authority to a child task).
-    pub fn find_root(&self) -> Option<Cap> {
-        let cap = self.capacity();
-        for i in 0..cap {
-            if let Some(c) = self.get(i) {
-                if matches!(c.kind, ObjKind::Root) { return Some(c); }
-            }
-        }
-        None
     }
 
     #[inline]

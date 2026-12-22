@@ -409,7 +409,7 @@ fn syscall(f: &mut TrapFrame) {
     }
     // Arch-neutral dispatch lives in crate::syscall; this shim only
     // extracts the x86_64 ABI registers and writes the result back.
-    let r = crate::syscall::dispatch(f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8);
+    let r = crate::syscall::dispatch(f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
     f.rax = r;
 }
 

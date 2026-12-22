@@ -291,7 +291,7 @@ pub(crate) fn deliver(from: usize, rid: usize, msg: &Msg) {
 /// queue this sender (payload stays in its own TCB — concurrent senders don't
 /// overwrite each other). Blocks until a receiver rendezvouses.
 pub fn send_words(tid: usize, idx: u64, msg: Msg) {
-    if !check_ep_cap(tid, idx, Rights::SEND) {
+    if !check_ep_cap(tid, idx, Rights::WRITE) {
         serial::write_str("[mk]   IPC denied: no SEND cap for ep ");
         serial::write_u64(idx);
         serial::write_str("\n");
@@ -338,7 +338,7 @@ pub fn send_words(tid: usize, idx: u64, msg: Msg) {
 /// endpoint, deliver the message directly (and wake it) without blocking;
 /// otherwise return false and do NOT queue the message.
 pub fn nb_send(tid: usize, idx: u64, msg: Msg) -> bool {
-    if !check_ep_cap(tid, idx, Rights::SEND) { return false; }
+    if !check_ep_cap(tid, idx, Rights::WRITE) { return false; }
     let mut msg = msg;
     msg.badge = ep_cap_badge(tid, idx);
     let _l = crate::sync::sched_lock();
@@ -357,7 +357,7 @@ pub fn nb_send(tid: usize, idx: u64, msg: Msg) -> bool {
 /// (seL4 Endpoint_CancelBadgedSends). Cancelled senders are woken (their SEND
 /// returns); other senders stay queued. Returns the number cancelled.
 pub fn cancel_badged_sends(tid: usize, idx: u64, badge: u64) -> u64 {
-    if !check_ep_cap(tid, idx, Rights::SEND) { return 0; }
+    if !check_ep_cap(tid, idx, Rights::WRITE) { return 0; }
     let _l = crate::sync::sched_lock();
     let e = ep(idx);
     let mut n = 0u64;
@@ -408,7 +408,7 @@ pub fn yield_to(tid: usize, idx: u64) -> bool {
 /// Multi-word receive: waits for a sender, copies up to `nwords` words into the
 /// caller's TCB, returns the first word. `MSG_WORDS` is the max.
 pub fn recv_words(tid: usize, idx: u64, nwords: usize) -> u64 {
-    if !check_ep_cap(tid, idx, Rights::RECV) {
+    if !check_ep_cap(tid, idx, Rights::READ) {
         serial::write_str("[mk]   IPC denied: no RECV cap for ep ");
         serial::write_u32(idx as u32);
         serial::write_str("\n");
@@ -460,7 +460,7 @@ pub fn recv_message(tid: usize, out: &mut Msg) -> usize {
 /// of words copied (0 if no sender is currently waiting). Never blocks, so a server
 /// can multiplex several endpoints + notifications in one loop.
 pub fn try_recv_words(tid: usize, idx: u64, out: &mut Msg, nwords: usize) -> usize {
-    if !check_ep_cap(tid, idx, Rights::RECV) {
+    if !check_ep_cap(tid, idx, Rights::READ) {
         return 0;
     }
     let _l = crate::sync::sched_lock();
@@ -589,7 +589,7 @@ pub fn reply_via_obj(tid: usize, reply_obj: u64, word: u64) -> bool {
 /// take it inline and continue without blocking. Returns the first word of the
 /// next message (or the reply word only if there is no pending call).
 pub fn reply_recv(tid: usize, recv_ep: u64, word: u64, nwords: usize) -> u64 {
-    if !check_ep_cap(tid, recv_ep, Rights::RECV) {
+    if !check_ep_cap(tid, recv_ep, Rights::READ) {
         serial::write_str("[mk]   ReplyRecv denied: no RECV cap for ep ");
         serial::write_u64(recv_ep);
         serial::write_str("\n");
@@ -701,7 +701,7 @@ pub fn call_expect_timeout(
     reply_words: usize,
     timeout_ticks: u64,
 ) -> u64 {
-    if !check_ep_cap(tid, send_ep, Rights::SEND) || !check_ep_cap(tid, reply_ep, Rights::RECV) {
+    if !check_ep_cap(tid, send_ep, Rights::WRITE) || !check_ep_cap(tid, reply_ep, Rights::READ) {
         serial::write_str("[mk]   Call denied: missing cap\n");
         kill_current();
     }

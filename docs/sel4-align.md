@@ -6,30 +6,44 @@ authority-model alignment with seL4 in the kernel repository, verified by
 
 | target | accelerator | ktest |
 |---|---|---|
-| x86_64 | KVM | 956 PASS |
-| aarch64 | TCG (virt, secure=on) | 822 PASS (EL1) / 867 PASS (EL2, virtualization=on) |
-| riscv64 | TCG (virt) | 865 PASS |
+| x86_64 | KVM | 1008 PASS |
+| aarch64 | TCG (virt, secure=on) | 875 PASS |
+| riscv64 | TCG (virt) | 918 PASS |
 
 ## Done
 
 ### Authority & boot model
-- **Root capability** (`ObjKind::Root`, boot slot 1) replaces the legacy magic
-  root slot `0xffffffff` (now rejected). Kernel-root methods are invoked on the
-  Root cap; child tasks inherit it only explicitly (`inherit_root_cap`, slot 1
-  in every child CSpace). Revocable like any capability.
+- **No Root capability** (seL4 model): `ObjKind::Root` is gone. The boot CSpace
+  holds `[0] ClockPage, [1] IRQControl, [2] Untyped, [3] Archive, [4] Tcb,
+  [5] VSpace, [6] CNode-root` (the root task's own CSpace root CNode), `[7]`
+  first free. `IRQControl` is the seL4 architecture object whose only method
+  (`IRQCONTROL_M_GET`) mints an `IRQHandler`. Every task has a Tcb capability
+  for itself (slot 60) and the creator of a task receives a Tcb capability for
+  it (slot `3800 + tid`); all TCB operations are invoked on a Tcb cap and the
+  `may_control` parentage bypass is deleted (authority = WRITE Tcb cap or self).
+  The legacy magic root slot `0xffff_ffff` is rejected.
+- **seL4 4-bit rights**: `READ, WRITE, GRANT, GRANT_REPLY`. On endpoints and
+  notifications Read = receive/wait, Write = send/notify.
 - **Boot untyped**: after PMM init the kernel hands the root task ONE
-  2 MiB-aligned Untyped cap (slot 2) covering the remaining RAM (kernel keeps a
-  32 MiB PMM reserve as its static-pool analogue). `UNTYPED_CREATE` root method
-  removed: user memory exists only via `Untyped_Split` / `Untyped_Retype`.
-  `untyped_split` accepts up to 4096 pages.
+  2 MiB-aligned Untyped cap (slot 2) covering the remaining RAM. `UNTYPED_CREATE`
+  is removed: user memory exists only via `Untyped_Split` / `Untyped_Retype`.
+  `Untyped_Retype` has the seL4 signature `(type|size_bits<<32, root,
+  node_index|node_depth<<32, node_offset, num_objects|untyped_offset<<32)`
+  (easyos keeps the explicit untyped offset in the upper 32 bits of a5 and
+  returns the first destination slot).
 - **Bootinfo page**: read-only page mapped at `user::STARTUP_VA` (magic
-  `BOOTINFO`, version, untyped phys/bytes/slot, Root slot, archive info, CPU
-  count, PMM stats).
+  `BOOTINFO`, version, untyped phys/bytes/slot, IRQControl slot, archive info,
+  CPU count, PMM stats, `[13] Tcb slot [14] VSpace slot [15] CNode-root slot`).
 
 ### Objects / CSpace
-- All capability operations (Copy/Mint/Delete/Move/Rotate/Mutate/Revoke/
-  Derive) are cap-invoked; CNode objects with Mint/Copy/Get/Delete/Revoke/
-  Move/Rotate/Mutate; derivation-tree revoke spans tasks and CNode tables.
+- All capability operations are cap-invoked. CNode objects have a fixed size
+  (`CapTable.bits`, 2^bits slots, `CNODE_M_SET_SIZE`) and the seL4 method
+  signatures: `CNODE_M_COPY/MINT` `(dest_index|dest_depth<<32, src_root,
+  src_index|src_depth<<32, rights[, badge])`, `CNODE_M_MOVE/ROTATE` `(dest,
+  src_root, src)`, `CNODE_M_DELETE/REVOKE` `(index|depth<<32)`; the old
+  `CAP_M_COPY(target_tid)` path is removed. Every task has a per-task CSpace
+  root CNode (created at task creation). Derivation-tree revoke spans tasks and
+  CNode tables.
 - VSpace/Frame/Untyped/Endpoint/Notification/Reply/CNode/IrqHandler/TCB/
   SchedContext/Vcpu retypable from Untyped; sized Frames (4K/2M/1G), huge-page
   split, map-range batches, frame refcounts and deferred free.
@@ -42,8 +56,9 @@ authority-model alignment with seL4 in the kernel repository, verified by
 
 ### Scheduling
 - seL4 **domain scheduler**: `Task.domain` (default 0xFF unrestricted);
-  `SCHED_DOMAIN_SCHEDULE` (root method 78), `TCB_SetDomain` (76),
-  `TCB_GetDomain` (77); domain gating enforced in runqueue pick and pick_next.
+  `TCB_DOMAIN_SCHEDULE` (Tcb-cap extension 203), `TCB_SetDomain` (76),
+  `TCB_GetDomain` (77, Tcb-cap); domain gating enforced in runqueue pick and
+  pick_next.
 - Priorities + MCP (SetMCPriority/GetMCPriority), affinity, MCS budgets.
 
 ### Kernel hardening (x86_64)

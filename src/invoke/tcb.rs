@@ -4,21 +4,59 @@ use crate::sched;
 use crate::error::{ERR_FAILED_LOOKUP, ERR_INVALID_CAPABILITY, ERR_INVALID_STATE, ERR_MISSING_CAPABILITY, ERR_OUT_OF_MEMORY, ERR_RANGE_ERROR};
 use crate::syscall::*;
 
-pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Option<u64> {
-    let _ = a4;
+
+/// Install a Tcb capability bound to task `target` into caller `tid`'s CSpace.
+/// Returns the capability slot, or ERR_* on failure.
+fn install_tcb_cap(tid: usize, target: usize) -> u64 {
+    if target == 0 || target >= sched::MAX_TASKS { return ERR_FAILED_LOOKUP; }
+    let tcb_id = crate::object::tcb_create_for_task(target);
+    if tcb_id == 0 { return ERR_OUT_OF_MEMORY; }
+    // Ensure the target has a CSpace root CNode (all kernel-created tasks get
+    // one at creation; this covers any legacy path).
+    let cspace = match sched::task_cspace_of(target) {
+        Some(cs) => cs,
+        None => match sched::create_task_cspace(target) { Some(cs) => cs, None => 0 },
+    };
+    // Record the bound task's space roots on the TCB object.
+    let cr3 = sched::task_ref(target).cr3;
+    let _ = crate::object::tcb_set_space(tcb_id, cr3, cspace);
+    {
+        let _l = crate::sync::SCHED.lock();
+        sched::task_mut_ref(target).tcb_obj = tcb_id;
+    }
+    // Give the task a capability to its own TCB (slot 60, SELF_TCB_SLOT) so it
+    // can operate on itself through the seL4 TCB capability interface.
+    let _ = sched::give_cap_at(target, 60, crate::cap::ObjKind::Tcb(tcb_id),
+        crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0);
+    // Deterministic slot for the Tcb capability (TID_TCB_SLOT_BASE + tid) so a
+    // caller can address the task it created through its Tcb capability; the
+    // factory invocations return the scheduler tid for convenience only.
+    const TID_TCB_SLOT_BASE: usize = 3800;
+    let slot = TID_TCB_SLOT_BASE + target;
+    // A recycled tid may still have the previous task's Tcb cap in the creator's
+    // CSpace (the old task is dead): replace it with the new binding.
+    let _ = sched::task_caps_mut(tid).take_cap(slot);
+    if !sched::task_caps_mut(tid).mint_at(slot, crate::cap::ObjKind::Tcb(tcb_id),
+        crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0, 0) {
+        let _ = crate::object::destroy(tcb_id);
+        return ERR_OUT_OF_MEMORY;
+    }
+    target as u64
+}
+
+pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Option<u64> {
+    let _ = a4; let _ = a5;
     Some(match code {
         OP_SPAWN => {
-            // TCB_M_SPAWN (root method 35): a1 = user ptr to an ELF image, a2 = length.
-            // Returns child tid or ERR_*.
-            let ptr = a0 as *const u8;
-            let len = a1 as usize;
+            // TCB_M_SPAWN (on caller's Tcb cap): a1 = user ptr to an ELF image,
+            // a2 = length. Returns a Tcb cap slot bound to the child task.
+            let len = a2 as usize;
             if len == 0 || len > 8 * 1024 * 1024 {
                 ERR_RANGE_ERROR
             } else {
-                let _ = ptr;
-                match copy_user_into(tid, a0, len) {
+                match copy_user_into(tid, a1, len) {
                     Some(buf) => match sched::spawn_child(tid, &buf) {
-                        Some(c) => c as u64,
+                        Some(c) => install_tcb_cap(tid, c),
                         None => ERR_OUT_OF_MEMORY,
                     },
                     None => ERR_FAILED_LOOKUP,
@@ -26,17 +64,15 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             }
         }
         OP_SPAWN_SUSPEND => {
-            // Like TCB_M_SPAWN but the child is left STOPPED (not runnable): the
-            // spawner wires its caps, then releases it with TCB_M_TASK_START.
-            let ptr = a0 as *const u8;
-            let len = a1 as usize;
+            // Like TCB_M_SPAWN but the child is left STOPPED (not runnable):
+            // returns a Tcb cap slot bound to the suspended child.
+            let len = a2 as usize;
             if len == 0 || len > 8 * 1024 * 1024 {
                 ERR_RANGE_ERROR
             } else {
-                let _ = ptr;
-                match copy_user_into(tid, a0, len) {
+                match copy_user_into(tid, a1, len) {
                     Some(buf) => match sched::spawn_child_suspended(tid, &buf) {
-                        Some(c) => c as u64,
+                        Some(c) => install_tcb_cap(tid, c),
                         None => ERR_OUT_OF_MEMORY,
                     },
                     None => ERR_FAILED_LOOKUP,
@@ -44,15 +80,13 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             }
         }
         OP_WAIT => {
-            // Issue #5: only wait a task you are the parent of (no cross-zone wait).
-            // A child that already exited and whose slot was reclaimed is still
-            // waitable while its pending exit record exists.
-            let target = a0 as usize;
-            if !may_control(tid, target) && !sched::has_exit_record(tid, target) {
-                ERR_MISSING_CAPABILITY
-            } else {
-                sched::wait(target)
-            }
+            // seL4 model: waiting on a task's exit requires a Tcb capability
+            // for it (there is no parentage bypass). The wait may name either
+            // the Tcb cap slot (a1) or the task's tid (a0) when the caller holds
+            // a Tcb capability bound to that task.
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            let _ = a1;
+            if target >= sched::MAX_TASKS { ERR_FAILED_LOOKUP } else { sched::wait(target) }
         }
         OP_YIELD => {
             sched::yield_now();
@@ -63,14 +97,11 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             0
         }
         OP_TASK_CREATE => {
-            // rdi=entry, rsi=user stack top, rdx=ptr to seg array, rcx=count.
-            // Each seg = 4*u64: [vaddr, filesz, memsz, src]. The kernel copies
-            // file bytes to vaddr and zero-fills to memsz. No ELF knowledge here.
-            let entry = a0;
-            let stack = a1;
-            let _ptr = a2 as *const u64;
-            // 4th arg arrives in r10 (see sc4 in user programs).
-            let n = a3 as usize;
+            // a0 = caller Tcb cap (dispatch), a1=entry, a2=user stack top,
+            // a3=ptr to seg array, a4=count.
+            let entry = a1;
+            let stack = a2;
+            let n = a4 as usize;
             if n == 0 || n > 16 {
                 ERR_RANGE_ERROR
             } else {
@@ -79,7 +110,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                 // Read the caller's seg array through its page tables (riscv M-mode
                 // does not translate user VAs).
                 let mut words = [0u64; 64];
-                if !read_user_words(tid, a2, n * 4, &mut words) { words[0] = 0; ok = false; }
+                if !read_user_words(tid, a3, n * 4, &mut words) { words[0] = 0; ok = false; }
                 for i in 0..n {
                     let vaddr = words[i * 4];
                     let filesz = words[i * 4 + 1];
@@ -122,7 +153,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                             segs[i].src = bufs[i].as_ptr() as u64;
                         }
                         match sched::spawn_from_segments(tid, entry, stack, &segs[..n]) {
-                            Some(c) => c as u64,
+                            Some(c) => install_tcb_cap(tid, c),
                             None => ERR_OUT_OF_MEMORY,
                         }
                     }
@@ -171,11 +202,11 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             if t < sched::MAX_TASKS { sched::task_ref(t).state as u64 } else { 0 }
         }
         OP_THREAD_CREATE => {
-            // rdi = entry, rsi = user stack top, rdx = arg (passed in a register to
-            // the new thread's start). Creates a TCB that SHARES the caller's CR3
-            // (seL4 VSpace sharing): memory is common to both threads. Returns tid.
-            match sched::thread_create(tid, a0, a1, a2) {
-                Some(c) => c as u64,
+            // a0 = caller Tcb cap (dispatch), a1 = entry, a2 = user stack top,
+            // a3 = arg. Creates a task that SHARES the caller's address space
+            // (seL4 VSpace sharing) and returns a Tcb cap slot bound to it.
+            match sched::thread_create(tid, a1, a2, a3) {
+                Some(c) => install_tcb_cap(tid, c),
                 None => ERR_OUT_OF_MEMORY,
             }
         }
@@ -343,11 +374,10 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             }
         }
         OP_TCB_CREATE => {
-            // a0 = VSpace cap slot, a1 = entry, a2 = stack top, a3 = arg.
-            // Create a user task running in that VSpace (seL4 TCB+VSpace model: a
-            // user-space loader builds the VSpace from Frames, then creates a TCB
-            // bound to it). The caller owns the task (parent = caller).
-            let vs = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
+            // a0 = caller Tcb cap (dispatch), a1 = VSpace cap slot, a2 = entry,
+            // a3 = stack top, a4 = arg. Creates a suspended task in that VSpace
+            // and returns a Tcb cap slot bound to it.
+            let vs = match sched::task_caps(tid).get(a1 as usize) {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::VSpace(vid) => Some(vid),
                     _ => None,
@@ -355,8 +385,8 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                 _ => None,
             };
             match vs.and_then(|vid| crate::object::vspace_root(vid)) {
-                Some(root) => match sched::create_task_in_space(tid, root, a1, a2, a3) {
-                    Some(c) => c as u64,
+                Some(root) => match sched::create_task_in_space(tid, root, a2, a3, a4) {
+                    Some(c) => install_tcb_cap(tid, c),
                     None => ERR_OUT_OF_MEMORY,
                 },
                 None => ERR_INVALID_CAPABILITY,
@@ -450,11 +480,6 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             if let Some(r) = root { sched::set_task_space(target, r); }
             0
         }
-        OP_SET_PARENT_COMPAT => {
-            let on = a0 != 0;
-            set_parent_compat(on);
-            1
-        }
         OP_TCB_READ_REGS => {
             // a0 = tid, a1 = caller out ptr, a2 = count (<= TRAP_WORDS).
             // Reads the task's TCB register context (seL4 TCB.ReadRegisters).
@@ -520,19 +545,30 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             };
             match vs {
                 Some(root) => match sched::create_task_with_tcb(tid, tcb_id, root, a2) {
-                    Some(t) => t as u64,
+                    Some(t) => {
+                        let _ = crate::object::tcb_set_space(tcb_id, root, 0);
+                        // Give the new task its own Tcb cap (slot 60) and install
+                        // a Tcb cap for it in the creator's CSpace (slot 300+t).
+                        let _ = sched::give_cap_at(t, 60, crate::cap::ObjKind::Tcb(tcb_id),
+                            crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0);
+                        let slot = 3800 + t;
+                        let _ = sched::task_caps_mut(tid).take_cap(slot);
+                        let _ = sched::task_caps_mut(tid).mint_at(slot, crate::cap::ObjKind::Tcb(tcb_id),
+                            crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0, 0);
+                        t as u64
+                    }
                     None => ERR_OUT_OF_MEMORY,
                 },
                 None => ERR_INVALID_CAPABILITY,
             }
         }
         OP_TCB_CAP_SET_TLS => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            let (_, target) = match tcb_cap_write(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
             sched::set_tls_base(target, a1);
             0
         }
         OP_TCB_CAP_SET_PRIORITY => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            let (_, target) = match tcb_cap_write(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
             let p = a1 as u8;
             let limit = {
                 let c = sched::task_ref(tid);
@@ -545,22 +581,22 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             0
         }
         OP_TCB_CAP_KILL => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            let (_, target) = match tcb_cap_write(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
             if sched::kill_task(target) { 0 } else { ERR_INVALID_STATE }
         }
         OP_TCB_CAP_START => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            let (_, target) = match tcb_cap_write(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
             if sched::start_task(target) { 0 } else { ERR_INVALID_STATE }
         }
         OP_TCB_CAP_FAULT_EP => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            let (_, target) = match tcb_cap_write(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
             if a1 == u64::MAX {
                 if sched::set_fault_endpoint(target, 0) { 0 } else { ERR_INVALID_STATE }
             } else {
                 match  { sched::task_caps_mut(tid).get(a1 as usize) } {
                     Some(c) => match c.kind {
                         crate::cap::ObjKind::Endpoint(eid) => {
-                            if !(c.rights.contains(crate::cap::Rights::SEND)
+                            if !(c.rights.contains(crate::cap::Rights::WRITE)
                                 || c.rights.contains(crate::cap::Rights::GRANT)) {
                                 return Some(ERR_MISSING_CAPABILITY);
                             }
@@ -573,14 +609,14 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             }
         }
         OP_TCB_CAP_TIMEOUT_EP => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            let (_, target) = match tcb_cap_write(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
             if a1 == u64::MAX {
                 if sched::set_timeout_endpoint(target, 0) { 0 } else { ERR_INVALID_STATE }
             } else {
                 match  { sched::task_caps_mut(tid).get(a1 as usize) } {
                     Some(c) => match c.kind {
                         crate::cap::ObjKind::Endpoint(eid) => {
-                            if !(c.rights.contains(crate::cap::Rights::SEND)
+                            if !(c.rights.contains(crate::cap::Rights::WRITE)
                                 || c.rights.contains(crate::cap::Rights::GRANT)) {
                                 return Some(ERR_MISSING_CAPABILITY);
                             }
@@ -593,7 +629,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             }
         }
         OP_TCB_CAP_SUSPEND => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            let (_, target) = match tcb_cap_write(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
             if sched::suspend_task(target) { 0 } else { ERR_INVALID_STATE }
         }
         OP_TCB_CAP_GET_TLS => {
@@ -609,26 +645,54 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             sched::pref_cpu_of(target) as u64
         }
         OP_TCB_CAP_SET_AFFINITY => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            let (_, target) = match tcb_cap_write(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
             let n = crate::smp::online_cores() as u64;
             if !(a1 < n || a1 == 0xff) { return Some(ERR_RANGE_ERROR); }
             sched::set_pref_cpu(target, a1 as u8);
             0
         }
         OP_TCB_CAP_SET_SPACE => {
-            // a0 = Tcb cap slot, a1 = caller VSpace cap slot. Switch the bound
-            // task address space (seL4 TCB_SetSpace) authorized by the TCB cap.
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
-            match  { sched::task_caps_mut(tid).get(a1 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::VSpace(vid) => match crate::object::vspace_root(vid) {
-                        Some(root) => { sched::set_task_space(target, root); 0 }
-                        None => ERR_INVALID_CAPABILITY,
+            // a0 = Tcb cap slot, a1 = VSpace cap slot (u64::MAX keeps), a2 =
+            // CSpace root CNode cap slot (u64::MAX keeps, 0 clears).
+            let (tcb_id, target) = match tcb_cap_write(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            let mut root = 0u64;
+            if a1 != u64::MAX {
+                match sched::task_caps(tid).get(a1 as usize) {
+                    Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                        crate::cap::ObjKind::VSpace(vid) => match crate::object::vspace_root(vid) {
+                            Some(r) => root = r,
+                            None => return Some(ERR_INVALID_CAPABILITY),
+                        },
+                        _ => return Some(ERR_INVALID_CAPABILITY),
                     },
-                    _ => ERR_INVALID_CAPABILITY,
-                },
-                _ => ERR_INVALID_CAPABILITY,
+                    _ => return Some(ERR_INVALID_CAPABILITY),
+                }
             }
+            let mut cspace = u64::MAX;
+            if a2 != u64::MAX && a2 != 0 {
+                {
+                    match sched::task_caps(tid).get(a2 as usize) {
+                        Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                            crate::cap::ObjKind::CNode(cn) => cspace = cn,
+                            _ => return Some(ERR_INVALID_CAPABILITY),
+                        },
+                        _ => return Some(ERR_INVALID_CAPABILITY),
+                    }
+                }
+            }
+            // Store on the TCB object (pending configuration) and, if the task
+            // is already bound, apply immediately.
+            let (_, cur_cs) = crate::object::tcb_space_of(tcb_id).unwrap_or((0, 0));
+            if !crate::object::tcb_set_space(tcb_id, root, if cspace == u64::MAX { cur_cs } else { cspace }) {
+                return Some(ERR_INVALID_CAPABILITY);
+            }
+            if target != 0 && target < sched::MAX_TASKS && sched::task_ref(target).state != sched::ST_UNUSED {
+                if root != 0 { sched::set_task_space(target, root); }
+                if cspace != u64::MAX {
+                    if cspace == 0 { sched::clear_task_cspace(target); } else { sched::set_task_cspace(target, cspace); }
+                }
+            }
+            0
         }
         OP_TCB_CAP_READ_REGS => {
             let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
@@ -643,7 +707,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             }
         }
         OP_TCB_CAP_WRITE_REGS => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            let (_, target) = match tcb_cap_write(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
             let n = core::cmp::min(a2 as usize, crate::arch::TRAP_WORDS);
             if n == 0 { return Some(0); }
             let mut w = [0u64; crate::arch::TRAP_WORDS];
@@ -653,7 +717,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         OP_TCB_CAP_SAVE_CALLER => {
             // Save the caller's reply binding for the task bound to this Tcb cap
             // into the invoking task's table (seL4 TCB_SaveCaller on a TCB cap).
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            let (_, target) = match tcb_cap_write(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
             let t = sched::task_mut_ref(target);
             if t.pending_reply_to < 0 { return Some(ERR_INVALID_STATE); }
             let caller = t.pending_reply_to;
@@ -677,8 +741,31 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             }
         }
         OP_TCB_CAP_RESUME => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
-            if sched::resume_task(target) { 1 } else { ERR_INVALID_STATE }
+            // seL4 TCB_Resume. A TCB object may not be bound to a task yet (the
+            // caller retyped it, configured it, set its space and now resumes it):
+            // bind a fresh scheduler task to it first, then make it runnable.
+            let (tcb_id, target) = match tcb_cap_write(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            if sched::resume_task(target) { return Some(1); }
+            if sched::task_ref(target).state == sched::ST_SUSPENDED {
+                if sched::start_task(target) { return Some(1); }
+            }
+            // Not bound/running: materialize a task from the TCB object.
+            if crate::object::tcb_bound_tid(tcb_id) <= 0
+                || sched::task_ref(crate::object::tcb_bound_tid(tcb_id) as usize).state == sched::ST_UNUSED {
+                let (entry, stack) = match crate::object::tcb_config(tcb_id) { Some(v) => v, None => return Some(ERR_INVALID_STATE) };
+                if entry == 0 || stack == 0 { return Some(ERR_INVALID_STATE); }
+                let (vroot, croot) = crate::object::tcb_space_of(tcb_id).unwrap_or((0, 0));
+                if vroot == 0 { return Some(ERR_INVALID_STATE); }
+                match sched::create_task_with_tcb(tid, tcb_id, vroot, 0) {
+                    Some(nt) => {
+                        if croot != 0 { sched::set_task_cspace(nt, croot); }
+                        if sched::start_task(nt) { return Some(1); }
+                        return Some(ERR_INVALID_STATE);
+                    }
+                    None => return Some(ERR_OUT_OF_MEMORY),
+                }
+            }
+            ERR_INVALID_STATE
         }
         OP_SET_FAULT_ENDPOINT => {
             // a0 = target tid, a1 = caller's Endpoint cap slot (u64::MAX clears).
@@ -690,7 +777,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                 match  { sched::task_caps_mut(tid).get(a1 as usize) } {
                     Some(c) => match c.kind {
                         crate::cap::ObjKind::Endpoint(eid) => {
-                            if !(c.rights.contains(crate::cap::Rights::SEND)
+                            if !(c.rights.contains(crate::cap::Rights::WRITE)
                                 || c.rights.contains(crate::cap::Rights::GRANT)) {
                                 return Some(ERR_MISSING_CAPABILITY);
                             }
@@ -712,7 +799,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                 match  { sched::task_caps_mut(tid).get(a1 as usize) } {
                     Some(c) => match c.kind {
                         crate::cap::ObjKind::Endpoint(eid) => {
-                            if !(c.rights.contains(crate::cap::Rights::SEND)
+                            if !(c.rights.contains(crate::cap::Rights::WRITE)
                                 || c.rights.contains(crate::cap::Rights::GRANT)) {
                                 return Some(ERR_MISSING_CAPABILITY);
                             }
@@ -725,13 +812,11 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             }
         }
         OP_MAP_INTO => {
-            // rdi = target tid, rsi = caller's SharedPage cap slot, rdx = VA.
-            // The capability (caller still holds it) authorizes mapping the same
-            // frame into another task the caller supervises. Zero-copy fix-up.
-            let target = a0 as usize;
+            // a0 = Tcb cap of the target task, a1 = SharedPage cap slot, a2 = VA.
+            let target = match tcb_cap_write(tid, a0) { Some((_, t)) => t, None => return Some(ERR_INVALID_CAPABILITY) };
             let slot = a1 as usize;
             let va = a2;
-            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) {
+            if target == 0 || target >= sched::MAX_TASKS {
                 ERR_MISSING_CAPABILITY
             } else {
                 match  { sched::task_caps_mut(tid).get(slot) } {
@@ -759,6 +844,100 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                     },
                     _ => ERR_INVALID_CAPABILITY,
                 }
+            }
+        }
+        OP_TCB_CAP_SET_SC => {
+            let (_, target) = match tcb_cap_write(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            sched::set_scheduling_context(target, a1, a2);
+            0
+        }
+        OP_TCB_CAP_TICKS_RUN => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            if target >= sched::MAX_TASKS { return Some(0); }
+            sched::ticks_run_of(target)
+        }
+        OP_TCB_CAP_DISABLE_FPU => {
+            let (_, target) = match tcb_cap_write(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            sched::task_mut_ref(target).fpu_disabled = true;
+            0
+        }
+        OP_TCB_CAP_SET_MCP => {
+            let (_, target) = match tcb_cap_write(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            let mcp = a1 as u8;
+            let limit = { let c = sched::task_ref(tid); let own = c.prio; let cur = c.mcp; if cur < own { cur } else { own } };
+            if mcp < limit { return Some(ERR_MISSING_CAPABILITY); }
+            if sched::set_mcp(target, mcp) { 0 } else { ERR_INVALID_STATE }
+        }
+        OP_TCB_CAP_GET_MCP => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            sched::mcp_of(target) as u64
+        }
+        OP_TCB_CAP_SET_DOMAIN => {
+            let (_, target) = match tcb_cap_write(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            let domain = a1 as u8;
+            if domain as usize >= sched::MAX_DOMAINS && domain != 0xFF { return Some(ERR_MISSING_CAPABILITY); }
+            if sched::set_task_domain(target, domain) { 0 } else { ERR_INVALID_STATE }
+        }
+        OP_TCB_CAP_GET_DOMAIN => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            sched::task_domain_of(target) as u64
+        }
+        OP_TCB_CAP_SET_DELEGATE => {
+            let (_, target) = match tcb_cap_write(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            if sched::set_delegating(target, a1 != 0) { 0 } else { ERR_INVALID_STATE }
+        }
+        OP_TCB_CAP_EXIT_CODE => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            if target >= sched::MAX_TASKS { return Some(ERR_FAILED_LOOKUP); }
+            sched::task_exit_code_opt(target).unwrap_or(ERR_FAILED_LOOKUP)
+        }
+        OP_TCB_CAP_ALIVE => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            if target >= sched::MAX_TASKS { return Some(0); }
+            let st = sched::task_ref(target).state;
+            if st != sched::ST_DEAD && st != sched::ST_UNUSED { 1 } else { 0 }
+        }
+        OP_TCB_CAP_STATE => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            if target >= sched::MAX_TASKS { return Some(0); }
+            sched::task_ref(target).state as u64
+        }
+        OP_TCB_CAP_FAULT_INFO => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            if target >= sched::MAX_TASKS { return Some(ERR_FAILED_LOOKUP); }
+            match sched::fault_info(target) {
+                Some((addr, rip, err)) => {
+                    let words = [addr, rip, err];
+                    if !write_user_words(tid, a1, &words, 3) { return Some(ERR_FAILED_LOOKUP); }
+                    1
+                }
+                None => ERR_FAILED_LOOKUP,
+            }
+        }
+        OP_TCB_CAP_SC_REMAINING => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            if target >= sched::MAX_TASKS { return Some(0); }
+            sched::sc_remaining_of(target)
+        }
+        OP_TCB_CAP_TID => {
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            if target >= sched::MAX_TASKS { 0 } else { target as u64 }
+        }
+        OP_TCB_CAP_UNPARK => {
+            let (_, target) = match tcb_cap_write(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            if sched::unpark_task(target) { 0 } else { ERR_INVALID_STATE }
+        }
+        OP_TCB_CAP_GET_SPACE => {
+            // seL4 TCB_GetCSpace: install a CNode capability to the bound task's
+            // CSpace root into the caller's table and return its slot.
+            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
+            if target >= sched::MAX_TASKS { return Some(ERR_FAILED_LOOKUP); }
+            let cn = match sched::task_cspace_of(target) { Some(c) => c, None => return Some(ERR_FAILED_LOOKUP) };
+            match sched::task_caps_mut(tid).mint(
+                crate::cap::ObjKind::CNode(cn),
+                crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0) {
+                Some(s) => s as u64,
+                None => ERR_OUT_OF_MEMORY,
             }
         }
         _ => return None,

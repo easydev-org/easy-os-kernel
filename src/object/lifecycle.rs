@@ -68,6 +68,80 @@ pub fn revoke_cap_subtree(root_id: u64) -> usize {
     n
 }
 
+/// Revoke every capability derived from `root_id` (the cap in the root slot
+/// itself is preserved; seL4 CNode_Revoke semantics).
+#[allow(dead_code)]
+pub fn revoke_cap_descendants(root_id: u64) -> usize {
+    use alloc::vec::Vec;
+    if root_id == 0 { return 0; }
+    let mut children: Vec<(u64, u64)> = Vec::new();
+    let mut record = |caps: &crate::cap::CapTable| {
+        let cap = caps.capacity();
+        for s in 0..cap {
+            if let Some(c) = caps.get(s) {
+                if c.kind == crate::cap::ObjKind::Empty { continue; }
+                if c.parent_id != 0 { children.push((c.parent_id, c.id)); }
+            }
+        }
+    };
+    for t in 0..crate::sched::MAX_TASKS { record(&crate::sched::task_caps(t)); }
+    unsafe {
+        for i in 0..objs().len() {
+            let e = &(*objs())[i];
+            if !e.live || e.ty != ObjType::CNode || e.cnode.is_null() { continue; }
+            record(&*e.cnode);
+        }
+    }
+    let mut ids: Vec<u64> = Vec::new();
+    let mut head = 0usize;
+    while head < children.len() {
+        let (parent, child) = children[head];
+        head += 1;
+        if parent == root_id || ids.contains(&parent) {
+            if child != root_id && !ids.contains(&child) { ids.push(child); }
+        }
+    }
+    if ids.is_empty() { return 0; }
+    let mut n = 0;
+    let pred = |id: u64| ids.contains(&id);
+    for t in 0..crate::sched::MAX_TASKS {
+        let caps = &mut crate::sched::task_caps_mut(t);
+        n += caps.revoke_descendants(root_id, &pred);
+    }
+    unsafe {
+        for i in 0..objs().len() {
+            let e = &mut (*objs())[i];
+            if !e.live || e.ty != ObjType::CNode || e.cnode.is_null() { continue; }
+            n += (*e.cnode).revoke_descendants(root_id, &pred);
+        }
+    }
+    n
+}
+
+/// True if any live capability anywhere still references an object of `kind`
+/// (same object kind+id). Used by CNode_Delete to finalise an object when its
+/// last capability is removed (seL4 finalise).
+pub fn any_cap_to(kind: crate::cap::ObjKind) -> bool {
+    let oid = crate::cap::obj_id_of(kind);
+    if oid == 0 { return false; }
+    let matches = |c: &crate::cap::Cap| c.kind != crate::cap::ObjKind::Empty && crate::cap::obj_id_of(c.kind) == oid;
+    for t in 0..crate::sched::MAX_TASKS {
+        let caps = crate::sched::task_caps(t);
+        let cap = caps.capacity();
+        for s in 0..cap { if let Some(c) = caps.get(s) { if matches(&c) { return true; } } }
+    }
+    unsafe {
+        for i in 0..objs().len() {
+            let e = &(*objs())[i];
+            if !e.live || e.ty != ObjType::CNode || e.cnode.is_null() { continue; }
+            let caps = &*e.cnode;
+            let cap = caps.capacity();
+            for s in 0..cap { if let Some(c) = caps.get(s) { if matches(&c) { return true; } } }
+        }
+    }
+    false
+}
+
 /// Destroy an object: mark it dead, free its frame (for shared pages), and
 /// revoke every capability in every task that references it. Returns the number
 /// of capabilities revoked.

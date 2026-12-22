@@ -5,8 +5,8 @@ use crate::serial;
 use crate::error::{is_err, ERR_FAILED_LOOKUP, ERR_INVALID_CAPABILITY, ERR_INVALID_STATE, ERR_MISSING_CAPABILITY, ERR_OUT_OF_MEMORY, ERR_RANGE_ERROR};
 use crate::syscall::*;
 
-pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Option<u64> {
-    let _ = a4;
+pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Option<u64> {
+    let _ = a4; let _ = a5;
     Some(match code {
         OP_LOG => {
             // Ring-3 diagnostic tag line ("[mk] syscall#1 log from task T
@@ -284,7 +284,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Notification(id) => {
                         if c.rights.contains(crate::cap::Rights::WRITE)
-                            || c.rights.contains(crate::cap::Rights::SEND)
+                            || c.rights.contains(crate::cap::Rights::WRITE)
                             || c.rights.contains(crate::cap::Rights::GRANT) {
                             sched::notify_bits_badged(id, bits, c.badge);
                             0
@@ -303,7 +303,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Notification(id) => {
                         if c.rights.contains(crate::cap::Rights::READ)
-                            || c.rights.contains(crate::cap::Rights::RECV)
+                            || c.rights.contains(crate::cap::Rights::READ)
                             || c.rights.contains(crate::cap::Rights::GRANT) {
                             // Return the accumulated pending bits (seL4-style word)
                             // and, when the caller passes a badge out pointer in
@@ -334,7 +334,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                     crate::cap::ObjKind::Notification(id)
                         if c.rights.contains(crate::cap::Rights::READ)
                             || c.rights.contains(crate::cap::Rights::WRITE)
-                            || c.rights.contains(crate::cap::Rights::SEND)
+                            || c.rights.contains(crate::cap::Rights::WRITE)
                             || c.rights.contains(crate::cap::Rights::GRANT) =>
                     {
                         crate::object::try_consume(id).unwrap_or(0)
@@ -408,7 +408,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Endpoint(eid)
-                        if c.rights.contains(crate::cap::Rights::SEND) =>
+                        if c.rights.contains(crate::cap::Rights::WRITE) =>
                     {
                         if sched::yield_to(tid, eid) { 1 } else { 0 }
                     }

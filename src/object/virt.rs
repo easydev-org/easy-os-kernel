@@ -87,7 +87,7 @@ pub fn create_pagetable_borrowed(pa: u64, level: u64) -> Option<u64> {
                 (*objs())[i] = Entry {
                     live: true, ty: ObjType::PageTable, frame: pa, mmio_base: 0, mmio_len: 0,
                     pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_vspace: 0, tcb_cspace: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
                     frame_refs: 0, frame_size: 0x100 | (level & 0x7), va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }

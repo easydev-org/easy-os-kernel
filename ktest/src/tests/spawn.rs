@@ -52,15 +52,15 @@ pub(crate) unsafe fn run() {
     for k in 0..8 { elf[ph + 40 + k] = (code_len >> (k * 8)) as u8; }
     for k in 0..8 { elf[ph + 48 + k] = (0x1000u64 >> (k * 8)) as u8; }
     for k in 0..code.len() { elf[0x100 + k] = code[k]; }
-    let sp_tid = invoke2(inv_root(TCB_SPAWN_SUSPEND), elf.as_ptr() as u64, elf.len() as u64);
+    let sp_tid = invoke2(inv(SELF_TCB, TCB_SPAWN_SUSPEND), elf.as_ptr() as u64, elf.len() as u64);
     check(!is_err(sp_tid) && sp_tid != 0, "spawn_suspend");
     check(thread_state(sp_tid) == TASK_SUSPENDED, "spawn_suspend_state");
-    check(invoke1(inv_root(TCB_TASK_START), sp_tid) == 1, "spawn_task_start");
-    let wcode = sys1(SYS_WAIT, sp_tid);
+    check(invoke0(inv(tcb_slot(sp_tid), TCB_TASK_START)) == 1, "spawn_task_start");
+    let wcode = sys1(SYS_WAIT, tcb_slot(sp_tid));
     check(wcode == 3, "spawn_wait_exit_code");
-    let s_tid = invoke2(inv_root(TCB_SPAWN), elf.as_ptr() as u64, elf.len() as u64);
+    let s_tid = invoke2(inv(SELF_TCB, TCB_SPAWN), elf.as_ptr() as u64, elf.len() as u64);
     check(!is_err(s_tid) && s_tid != 0, "spawn_syscall");
-    let wcode2 = sys1(SYS_WAIT, s_tid);
+    let wcode2 = sys1(SYS_WAIT, tcb_slot(s_tid));
     check(wcode2 == 3, "spawn_syscall_wait");
 
 
@@ -69,10 +69,10 @@ pub(crate) unsafe fn run() {
     {
         // 17a) TCB_TASK_CREATE + SYS_WAIT exit code.
         let mut segs = [arch::CODE_VA, mc::EXIT7.len() as u64, mc::EXIT7.len() as u64, mc::EXIT7.as_ptr() as u64];
-        let t7 = invoke4(inv_root(TCB_TASK_CREATE), arch::CODE_VA, arch::STACK_TOP,
+        let t7 = invoke4(inv(SELF_TCB, TCB_TASK_CREATE), arch::CODE_VA, arch::STACK_TOP,
                          segs.as_mut_ptr() as u64, 1);
         check(!is_err(t7) && t7 != 0, "task_create_segments");
-        let ec = sys1(SYS_WAIT, t7);
+        let ec = sys1(SYS_WAIT, tcb_slot(t7));
         check(ec == 7, "task_create_wait_exit_code");
 
         // 17a2) issue #24: the TCB_CREATE `arg` must reach the guest entry in
@@ -94,10 +94,10 @@ pub(crate) unsafe fn run() {
             check(!is_err(vs_arg) && !is_err(cf_arg) && !is_err(sf_arg), "arg_x86_setup");
             check(invoke3(inv(vs_arg, VSPACE_MAP), cf_arg, arch::CODE_VA, R_READ | R_WRITE | R_EXEC) == 0, "arg_x86_map_code");
             check(invoke3(inv(vs_arg, VSPACE_MAP), sf_arg, arch::STACK_TOP - FRAME_SIZE_4K, R_READ | R_WRITE) == 0, "arg_x86_map_stack");
-            let t_arg = invoke4(inv_root(TCB_CREATE), vs_arg, arch::CODE_VA, arch::STACK_TOP, 0x5a);
+            let t_arg = invoke4(inv(SELF_TCB, TCB_CREATE), vs_arg, arch::CODE_VA, arch::STACK_TOP, 0x5a);
             check(!is_err(t_arg) && t_arg != 0, "arg_x86_tcb_create");
-            check(invoke1(inv_root(TCB_TASK_START), t_arg) == 1, "arg_x86_start");
-            check(sys1(SYS_WAIT, t_arg) == 0x5a, "x86_tcb_create_arg_in_rdx");
+            check(invoke0(inv(tcb_slot(t_arg), TCB_TASK_START)) == 1, "arg_x86_start");
+            check(sys1(SYS_WAIT, tcb_slot(t_arg)) == 0x5a, "x86_tcb_create_arg_in_rdx");
         }
 
         // x86_64 `syscall`/`sysret` fastpath (IA32_STAR/LSTAR/FMASK +
@@ -107,8 +107,8 @@ pub(crate) unsafe fn run() {
         {
             let (vs_sc, t_sc) = make_vspace_task(mc::SYSCALL_SELF_EXIT);
             check(!is_err(vs_sc) && !is_err(t_sc) && t_sc != 0, "syscall_path_create");
-            check(invoke1(inv_root(TCB_TASK_START), t_sc) == 1, "syscall_path_start");
-            check(sys1(SYS_WAIT, t_sc) == t_sc, "syscall_path_self_exit");
+            check(invoke0(inv(tcb_slot(t_sc), TCB_TASK_START)) == 1, "syscall_path_start");
+            check(sys1(SYS_WAIT, tcb_slot(t_sc)) == t_sc, "syscall_path_self_exit");
         }
 
         // 17b) TCB_CREATE in a caller-built VSpace + TCB_SET_SPACE switch.
@@ -121,9 +121,9 @@ pub(crate) unsafe fn run() {
         check(!is_err(vs_b) && !is_err(cf_b) && !is_err(sf_b), "set_space_vspace_setup");
         check(invoke3(inv(vs_b, VSPACE_MAP), cf_b, arch::CODE_VA, R_READ | R_WRITE | R_EXEC) == 0, "set_space_map_code");
         check(invoke3(inv(vs_b, VSPACE_MAP), sf_b, arch::STACK_TOP - FRAME_SIZE_4K, R_READ | R_WRITE) == 0, "set_space_map_stack");
-        check(invoke2(inv_root(TCB_SET_SPACE), t_a, vs_b) == 0, "tcb_set_space");
-        check(invoke1(inv_root(TCB_TASK_START), t_a) == 1, "set_space_task_start");
-        let ec9 = sys1(SYS_WAIT, t_a);
+        check(invoke1(inv(tcb_slot(t_a), TCB_SET_SPACE), vs_b) == 0, "tcb_set_space");
+        check(invoke0(inv(tcb_slot(t_a), TCB_TASK_START)) == 1, "set_space_task_start");
+        let ec9 = sys1(SYS_WAIT, tcb_slot(t_a));
         check(ec9 == 9, "set_space_runs_new_vspace");
 
         // 17b2) NX: a code page mapped without EXEC must fault on instruction
@@ -137,18 +137,18 @@ pub(crate) unsafe fn run() {
                 invoke3(inv(vs, VSPACE_MAP), sf, arch::STACK_TOP - FRAME_SIZE_4K, R_READ | R_WRITE) != 0 {
                 (vs, ERR_FAILED_LOOKUP)
             } else {
-                (vs, invoke4(inv_root(TCB_CREATE), vs, arch::CODE_VA, arch::STACK_TOP, 0))
+                (vs, invoke4(inv(SELF_TCB, TCB_CREATE), vs, arch::CODE_VA, arch::STACK_TOP, 0))
             }
         };
         check(!is_err(vs_nx) && !is_err(t_nx) && t_nx != 0, "nx_task_create");
-        check(invoke1(inv_root(TCB_TASK_START), t_nx) == 1, "nx_task_start");
-        let nx_code = sys1(SYS_WAIT, t_nx);
+        check(invoke0(inv(tcb_slot(t_nx), TCB_TASK_START)) == 1, "nx_task_start");
+        let nx_code = sys1(SYS_WAIT, tcb_slot(t_nx));
         check(nx_code != 7, "nx_code_page_cannot_execute");
         // Same code, explicit EXEC: runs normally and exits 7.
         let (vs_x, t_x) = make_vspace_task(mc::EXIT7);
         check(!is_err(vs_x) && !is_err(t_x) && t_x != 0, "exec_task_create");
-        check(invoke1(inv_root(TCB_TASK_START), t_x) == 1, "exec_task_start");
-        check(sys1(SYS_WAIT, t_x) == 7, "exec_code_page_runs");
+        check(invoke0(inv(tcb_slot(t_x), TCB_TASK_START)) == 1, "exec_task_start");
+        check(sys1(SYS_WAIT, tcb_slot(t_x)) == 7, "exec_code_page_runs");
 
         // 17b3) issue #22: repeated TCB_SET_SPACE(new VSpace) + CAP_DELETE(old
         // VSpace) on a paused TCB (the execve VSpace-swap pattern). Builds and
@@ -165,15 +165,15 @@ pub(crate) unsafe fn run() {
                 if is_err(vs_new) || is_err(cf_new) || is_err(sf_new) { ok = false; break; }
                 if invoke3(inv(vs_new, VSPACE_MAP), cf_new, arch::CODE_VA, R_READ | R_WRITE | R_EXEC) != 0 { ok = false; break; }
                 if invoke3(inv(vs_new, VSPACE_MAP), sf_new, arch::STACK_TOP - FRAME_SIZE_4K, R_READ | R_WRITE) != 0 { ok = false; break; }
-                if invoke2(inv_root(TCB_SET_SPACE), t, vs_new) != 0 { ok = false; break; }
+                if invoke1(inv(tcb_slot(t), TCB_SET_SPACE), vs_new) != 0 { ok = false; break; }
                 let old = invoke0(inv(vs_cur, CAP_OBJID));
                 if is_err(old) { ok = false; break; }
                 let _ = invoke0(inv(vs_cur, CAP_DELETE));
                 vs_cur = vs_new;
             }
             check(ok, "vspace_swap_repeated_set_destroy");
-            check(invoke1(inv_root(TCB_TASK_START), t) == 1, "vspace_swap_final_start");
-            check(sys1(SYS_WAIT, t) == 9, "vspace_swap_final_runs");
+            check(invoke0(inv(tcb_slot(t), TCB_TASK_START)) == 1, "vspace_swap_final_start");
+            check(sys1(SYS_WAIT, tcb_slot(t)) == 9, "vspace_swap_final_runs");
             let _ = invoke0(inv(vs_cur, CAP_DELETE));
         }
 
@@ -185,9 +185,9 @@ pub(crate) unsafe fn run() {
         let spm_va = invoke0(inv(sp_m, PAGE_MAP));
         check(!is_err(spm_va) && spm_va != 0, "map_into_sharedpage");
         *(spm_va as *mut u64) = 0x5a;
-        check(invoke3(inv_root(TCB_MAP_INTO), t_r, sp_m, arch::DATA_VA) == arch::DATA_VA, "map_into");
-        check(invoke1(inv_root(TCB_TASK_START), t_r) == 1, "map_into_task_start");
-        let ec_read = sys1(SYS_WAIT, t_r);
+        check(invoke2(inv(tcb_slot(t_r), TCB_MAP_INTO), sp_m, arch::DATA_VA) == arch::DATA_VA, "map_into");
+        check(invoke0(inv(tcb_slot(t_r), TCB_TASK_START)) == 1, "map_into_task_start");
+        let ec_read = sys1(SYS_WAIT, tcb_slot(t_r));
         check(ec_read == 0x5a, "map_into_child_reads_shared_page");
         let _ = vs_r;
 
@@ -201,12 +201,12 @@ pub(crate) unsafe fn run() {
             check(!is_err(sp_rw2) && !is_err(sp_ro) && !is_err(sp_wo), "map_into_rights_derive");
             let (vs_r2, t_r2) = make_vspace_task(mc::READEXIT);
             check(!is_err(vs_r2) && !is_err(t_r2) && t_r2 != 0, "map_into_rights_task");
-            check(is_err(invoke3(inv_root(TCB_MAP_INTO), t_r2, sp_wo, arch::DATA_VA)),
+            check(is_err(invoke2(inv(tcb_slot(t_r2), TCB_MAP_INTO), sp_wo, arch::DATA_VA)),
                   "map_into_rights_wo_refused");
-            let va_ro2 = invoke3(inv_root(TCB_MAP_INTO), t_r2, sp_ro, arch::DATA_VA);
+            let va_ro2 = invoke2(inv(tcb_slot(t_r2), TCB_MAP_INTO), sp_ro, arch::DATA_VA);
             check(va_ro2 == arch::DATA_VA, "map_into_rights_ro_ok");
-            check(invoke1(inv_root(TCB_TASK_START), t_r2) == 1, "map_into_rights_start");
-            check(sys1(SYS_WAIT, t_r2) == 0, "map_into_rights_child_read");
+            check(invoke0(inv(tcb_slot(t_r2), TCB_TASK_START)) == 1, "map_into_rights_start");
+            check(sys1(SYS_WAIT, tcb_slot(t_r2)) == 0, "map_into_rights_child_read");
             let _ = vs_r2;
         }
 
@@ -215,14 +215,14 @@ pub(crate) unsafe fn run() {
         let (vs_h, t_h) = make_vspace_task(mc::HUGEDP);
         check(!is_err(t_h) && t_h != 0, "huge_dp_task_create");
         let uth = alloc_untyped(512);
-        let hf = invoke4(inv(uth, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_2M, 0);
+        let hf = retype(uth, 0, RT_FRAME, 21, 1);
         check(!is_err(hf), "huge_dp_frame");
         check(invoke3(inv(vs_h, VSPACE_MAP), hf, arch::TEST_VA, R_READ | R_WRITE) == 0, "huge_dp_map");
         let ep_h = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
         let ep_h_id = invoke0(inv(ep_h, CAP_OBJID));
-        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), t_h, ep_h) == 0, "huge_dp_bind_faultep");
-        check(invoke2(inv_root(TCB_SET_DELEGATE), t_h, 1) == 0, "huge_dp_bind_delegate");
-        check(invoke1(inv_root(TCB_TASK_START), t_h) == 1, "huge_dp_start");
+        check(invoke1(inv(tcb_slot(t_h), TCB_SET_FAULT_ENDPOINT), ep_h) == 0, "huge_dp_bind_faultep");
+        check(invoke1(inv(tcb_slot(t_h), TCB_SET_DELEGATE), 1) == 0, "huge_dp_bind_delegate");
+        check(invoke0(inv(tcb_slot(t_h), TCB_TASK_START)) == 1, "huge_dp_start");
         let twh = if cfg!(target_arch = "x86_64") { 22 } else if cfg!(target_arch = "riscv64") { 35 } else { 36 };
         // Event 1: syscall 0xE0 with arg 0x1111 (child wrote+read the huge page).
         let mut hw = [0u64; 8];
@@ -230,7 +230,7 @@ pub(crate) unsafe fn run() {
         let hn1 = sys4(SYS_RECVV, ep_h_id, (&raw mut hw) as u64, 8, (&raw mut hb) as u64) as usize;
         check(hn1 == 4 && hw[0] == TF_EVENT_SYSCALL && hb == t_h, "huge_dp_event1");
         for i in 0..64 { REG_BUF[i] = 0; }
-        let _ = invoke3(inv_root(TCB_READ_REGS), t_h, (&raw mut REG_BUF) as u64, twh);
+        let _ = invoke2(inv(tcb_slot(t_h), TCB_READ_REGS), (&raw mut REG_BUF) as u64, twh);
         let a1 = REG_BUF[arch::TF_ARG0];
         check(hw[0] == TF_EVENT_SYSCALL && a1 == 0x1111, "huge_dp_write_read");
         // Protect the huge leaf RO in one call; child's next store #PFs.
@@ -244,11 +244,11 @@ pub(crate) unsafe fn run() {
         let hn3 = sys4(SYS_RECVV, ep_h_id, (&raw mut hw) as u64, 8, (&raw mut hb) as u64) as usize;
         check(hn3 == 4 && hw[0] == TF_EVENT_SYSCALL, "huge_dp_event3");
         for i in 0..64 { REG_BUF[i] = 0; }
-        let _ = invoke3(inv_root(TCB_READ_REGS), t_h, (&raw mut REG_BUF) as u64, twh);
+        let _ = invoke2(inv(tcb_slot(t_h), TCB_READ_REGS), (&raw mut REG_BUF) as u64, twh);
         let a3 = REG_BUF[arch::TF_ARG0];
         check(hw[0] == TF_EVENT_SYSCALL && a3 == 0x2222, "huge_dp_retry_after_pf");
         check(sys1(SYS_REPLY, 0) == 0, "huge_dp_final_reply");
-        check(invoke1(inv_root(TCB_TASK_KILL), t_h) == 0, "huge_dp_kill");
+        check(invoke0(inv(tcb_slot(t_h), TCB_TASK_KILL)) == 0, "huge_dp_kill");
         let _ = invoke0(inv(ep_h, CAP_DELETE));
 
         // 17d2) x86_64 issue #20: a 2 MiB Frame mapped into a VSpace whose PML4
@@ -260,12 +260,12 @@ pub(crate) unsafe fn run() {
             let (vs_f, t_f) = make_vspace_task(mc::HUGEWRITE);
             check(!is_err(t_f) && t_f != 0, "huge_fresh_task_create");
             let utf = alloc_untyped(512);
-            let hff = invoke4(inv(utf, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_2M, 0);
+            let hff = retype(utf, 0, RT_FRAME, 21, 1);
             check(!is_err(hff), "huge_fresh_frame");
             check(invoke3(inv(vs_f, VSPACE_MAP), hff, arch::FRESH_HUGE_VA, R_READ | R_WRITE) == 0,
                   "huge_fresh_map");
-            check(invoke1(inv_root(TCB_TASK_START), t_f) == 1, "huge_fresh_start");
-            let ec_f = sys1(SYS_WAIT, t_f);
+            check(invoke0(inv(tcb_slot(t_f), TCB_TASK_START)) == 1, "huge_fresh_start");
+            let ec_f = sys1(SYS_WAIT, tcb_slot(t_f));
             check(ec_f == 0x1111, "huge_fresh_user_write_read");
         }
 
@@ -280,8 +280,8 @@ pub(crate) unsafe fn run() {
             let ep_fid = invoke0(inv(ep_f, CAP_OBJID));
             let (vs_fe, t_fe) = make_vspace_task(mc::FAULT);
             check(!is_err(vs_fe) && !is_err(t_fe) && t_fe != 0, "faultep_task_create");
-            check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), t_fe, ep_f) == 0, "faultep_set");
-            check(invoke1(inv_root(TCB_TASK_START), t_fe) == 1, "faultep_task_start");
+            check(invoke1(inv(tcb_slot(t_fe), TCB_SET_FAULT_ENDPOINT), ep_f) == 0, "faultep_set");
+            check(invoke0(inv(tcb_slot(t_fe), TCB_TASK_START)) == 1, "faultep_task_start");
             let mut out = [0u64; 8];
             let n = sys3(SYS_RECVV, ep_fid, (&raw mut out) as u64, 8) as usize;
             check(n == 4, "faultep_msg_len");
@@ -295,7 +295,7 @@ pub(crate) unsafe fn run() {
             check(sys1(SYS_REPLY, 0) == 0, "faultep_reply_ok");
             let n2 = sys3(SYS_RECVV, ep_fid, (&raw mut out) as u64, 8) as usize;
             check(n2 == 4 && out[1] == arch::UNMAPPED_VA, "faultep_refault_delivered");
-            check(invoke1(inv_root(TCB_TASK_KILL), t_fe) == 0, "faultep_task_kill");
+            check(invoke0(inv(tcb_slot(t_fe), TCB_TASK_KILL)) == 0, "faultep_task_kill");
         }
 
         // 17e) 4 KiB COW data plane: map a shared 4K Frame RW in the child,
@@ -307,16 +307,16 @@ pub(crate) unsafe fn run() {
         check(invoke3(inv(vs_c, VSPACE_MAP), df, arch::DATA_VA, R_READ | R_WRITE) == 0, "cow_dp_map");
         let ep_c = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
         let ep_c_id = invoke0(inv(ep_c, CAP_OBJID));
-        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), t_c, ep_c) == 0, "cow_dp_bind_faultep");
-        check(invoke2(inv_root(TCB_SET_DELEGATE), t_c, 1) == 0, "cow_dp_bind_delegate");
-        check(invoke1(inv_root(TCB_TASK_START), t_c) == 1, "cow_dp_start");
+        check(invoke1(inv(tcb_slot(t_c), TCB_SET_FAULT_ENDPOINT), ep_c) == 0, "cow_dp_bind_faultep");
+        check(invoke1(inv(tcb_slot(t_c), TCB_SET_DELEGATE), 1) == 0, "cow_dp_bind_delegate");
+        check(invoke0(inv(tcb_slot(t_c), TCB_TASK_START)) == 1, "cow_dp_start");
         let twc = if cfg!(target_arch = "x86_64") { 22 } else if cfg!(target_arch = "riscv64") { 35 } else { 36 };
         let mut cw = [0u64; 8];
         let mut cb = 0u64;
         let cn1 = sys4(SYS_RECVV, ep_c_id, (&raw mut cw) as u64, 8, (&raw mut cb) as u64) as usize;
         check(cn1 == 4 && cw[0] == TF_EVENT_SYSCALL && cb == t_c, "cow_dp_event1");
         for i in 0..64 { REG_BUF[i] = 0; }
-        let _ = invoke3(inv_root(TCB_READ_REGS), t_c, (&raw mut REG_BUF) as u64, twc);
+        let _ = invoke2(inv(tcb_slot(t_c), TCB_READ_REGS), (&raw mut REG_BUF) as u64, twc);
         let v1 = REG_BUF[arch::TF_ARG0];
         check(cw[0] == TF_EVENT_SYSCALL && v1 == 0x1111, "cow_dp_first_write");
         check(invoke2(inv(vs_c, VSPACE_PROTECT), arch::DATA_VA, R_READ) == 1, "cow_dp_protect_ro");
@@ -331,11 +331,11 @@ pub(crate) unsafe fn run() {
         let cn3 = sys4(SYS_RECVV, ep_c_id, (&raw mut cw) as u64, 8, (&raw mut cb) as u64) as usize;
         check(cn3 == 4 && cw[0] == TF_EVENT_SYSCALL, "cow_dp_event3");
         for i in 0..64 { REG_BUF[i] = 0; }
-        let _ = invoke3(inv_root(TCB_READ_REGS), t_c, (&raw mut REG_BUF) as u64, twc);
+        let _ = invoke2(inv(tcb_slot(t_c), TCB_READ_REGS), (&raw mut REG_BUF) as u64, twc);
         let v3 = REG_BUF[arch::TF_ARG0];
         check(cw[0] == TF_EVENT_SYSCALL && v3 == 0x2222, "cow_dp_retry_after_pf");
         check(sys1(SYS_REPLY, 0) == 0, "cow_dp_final_reply");
-        check(invoke1(inv_root(TCB_TASK_KILL), t_c) == 0, "cow_dp_kill");
+        check(invoke0(inv(tcb_slot(t_c), TCB_TASK_KILL)) == 0, "cow_dp_kill");
         let _ = invoke0(inv(ep_c, CAP_DELETE));
 
         // 17f) Fault supervision is exclusively the seL4 fault endpoint: a task
@@ -348,8 +348,8 @@ pub(crate) unsafe fn run() {
         let ep_sup = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
         let ep_sup_id = invoke0(inv(ep_sup, CAP_OBJID));
         check(!is_err(ep_sup), "supervisor_fault_ep_create");
-        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), t_sup, ep_sup) == 0, "supervisor_fault_ep_set");
-        check(invoke1(inv_root(TCB_TASK_START), t_sup) == 1, "supervisor_task_start");
+        check(invoke1(inv(tcb_slot(t_sup), TCB_SET_FAULT_ENDPOINT), ep_sup) == 0, "supervisor_fault_ep_set");
+        check(invoke0(inv(tcb_slot(t_sup), TCB_TASK_START)) == 1, "supervisor_task_start");
         let mut sfw = [0u64; 8];
         let mut sbadge = 0u64;
         let sfn = sys4(SYS_RECVV, ep_sup_id, (&raw mut sfw) as u64, 8, (&raw mut sbadge) as u64) as usize;
@@ -362,7 +362,7 @@ pub(crate) unsafe fn run() {
         let sfn2 = sys4(SYS_RECVV, ep_sup_id, (&raw mut sfw) as u64, 8, (&raw mut sbadge2) as u64) as usize;
         check(sfn2 == 4 && sfw[1] == arch::UNMAPPED_VA, "supervisor_refault_delivered");
         check(sbadge2 == t_sup, "supervisor_refault_badge_tid");
-        check(invoke1(inv_root(TCB_TASK_KILL), t_sup) == 0, "supervisor_task_kill");
+        check(invoke0(inv(tcb_slot(t_sup), TCB_TASK_KILL)) == 0, "supervisor_task_kill");
         let _ = vs_s;
     }
 

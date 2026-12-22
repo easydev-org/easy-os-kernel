@@ -19,7 +19,7 @@ pub(crate) unsafe fn run() {
         // Root cap is a Root cap (kind tag 16).
         check(invoke1(inv(ROOT_SLOT, CAP_KIND), ROOT_SLOT) == 16, "root_cap_kind");
         // The legacy magic root slot is refused for a root method.
-        check(!is_err(invoke1(inv_root(CAP_COUNT), 0)), "root_cap_cap_count_ok");
+        check(!is_err(invoke1(inv(SELF_TCB, CAP_COUNT), 0)), "root_cap_cap_count_ok");
         check(is_err(invoke1(INVOKE_ROOT | ((CAP_COUNT as u64) << 32), 0)), "magic_root_slot_refused");
         // A root method on a non-Root cap is refused (e.g. TCB_CPU_COUNT on a Frame cap).
         let f = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
@@ -65,7 +65,7 @@ pub(crate) unsafe fn run() {
         let me = sys0(SYS_SELF);
         let nfb = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
         check(!is_err(nfb), "notif_badge_create");
-        let badged = invoke4(inv(nfb, CAP_COPY), me, R_WRITE | R_RECV, 0xABCD, 230);
+        let badged = cap_copy(nfb, R_WRITE | R_RECV, 0xABCD, 230);
         check(badged == 230, "notif_badge_mint");
         check(sys2(SYS_NOTIFY, badged, 0x5) == 0, "notif_badge_notify");
         let mut b = [0u64; 1];
@@ -80,7 +80,7 @@ pub(crate) unsafe fn run() {
     check(!is_err(nf_irq), "notif_irq_create");
     // seL4 IRQHandler model: mint a handler capability for GSI 5 and bind the
     // Notification to it (no direct Notification->IRQ method).
-    let h_irq5 = invoke1(inv_root(IRQ_GET), 5);
+    let h_irq5 = invoke1(inv(IRQCONTROL_SLOT, IRQCONTROL_M_GET), 5);
     check(!is_err(h_irq5), "notif_irq_handler_get");
     check(invoke1(inv(h_irq5, IRQ_BIND_NOTIFICATION), nf_irq) == 0, "notif_bind_irq");
     // Notification method rights: NOTIFY needs WRITE|SEND, WAIT_NOTIFY needs
@@ -110,7 +110,7 @@ pub(crate) unsafe fn run() {
     {
         let nf_tmr = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
         check(!is_err(nf_tmr), "timer_irq_notif_create");
-        let h_tmr = invoke1(inv_root(IRQ_GET), 0);
+        let h_tmr = invoke1(inv(IRQCONTROL_SLOT, IRQCONTROL_M_GET), 0);
         check(!is_err(h_tmr), "timer_irq_handler_get");
         check(invoke1(inv(h_tmr, IRQ_BIND_NOTIFICATION), nf_tmr) == 0, "timer_irq_bind");
         let _ = sys1(SYS_NOTIFY_TRY, nf_tmr); // drain any pending
@@ -129,7 +129,7 @@ pub(crate) unsafe fn run() {
         SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
         let tw = new_thread(wait_notif_thread as usize as u64);
         check(wait_blocked(tw), "notif_abort_thread_parked");
-        let c = invoke3(inv(nf_ab, CAP_COPY), tw, R_RECV, 0);
+        let c = cap_copy_to(tw, nf_ab, R_RECV, 0, u64::MAX);
         check(!is_err(c), "notif_abort_cap_copy");
         // SYS_WAIT_NOTIFY takes a slot in the CALLER own cap table: use the slot
         // CAP_COPY installed in the waiter thread.
@@ -143,7 +143,7 @@ pub(crate) unsafe fn run() {
         while SHARED_BUF[7] == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
         check(SHARED_BUF[7] == 1, "notif_abort_woken");
         check(is_err(SHARED_BUF[6]), "notif_abort_result_eof");
-        let _ = invoke1(inv_root(TCB_TASK_KILL), tw);
+        let _ = invoke0(inv(tcb_slot(tw), TCB_TASK_KILL));
     }
 
 }

@@ -15,14 +15,14 @@ pub(crate) unsafe fn run() {
     let tid = new_thread(echo_server_mem as usize as u64);
     check(tid != 0 && !is_err(tid), "thread_create");
     check(wait_blocked(tid), "thread_parked");
-    let c1 = invoke3(inv(ep_req, CAP_COPY), tid, R_RECV | R_SEND, 0);
-    let c2 = invoke3(inv(ep_rep, CAP_COPY), tid, R_SEND | R_RECV, 0);
+    let c1 = cap_copy_to(tid, ep_req, R_RECV | R_SEND, 0, u64::MAX);
+    let c2 = cap_copy_to(tid, ep_rep, R_SEND | R_RECV, 0, u64::MAX);
     check(!is_err(c1) && !is_err(c2), "cap_copy_to_thread");
     check(!is_err(thread_unpark(tid)), "thread_unpark");
     sys3(SYS_SEND, req_id, 41, u64::MAX);
     let r = recv1(rep_id);
     check(r == 42, "endpoint_send_recv_roundtrip");
-    check(invoke1(inv_root(TCB_TASK_KILL), tid) == 0, "thread_kill");
+    check(invoke0(inv(tcb_slot(tid), TCB_TASK_KILL)) == 0, "thread_kill");
 
 
     // 4b) Message badge: a client holding a badged endpoint cap delivers it.
@@ -32,14 +32,14 @@ pub(crate) unsafe fn run() {
     let tb = new_thread(send_one_thread as usize as u64);
     check(wait_blocked(tb), "badge_sender_parked");
     // seL4 CNode_Mint: copy to a fixed destination slot with an explicit badge.
-    let bslot = invoke4(inv(ep_b, CAP_COPY), tb, R_SEND, 0xBEEF, 40);
+    let bslot = cap_copy_to(tb, ep_b, R_SEND, 0xBEEF, 40);
     check(bslot == 40, "badge_cap_mint_badged");
     thread_unpark(tb);
     let mut bbadge = 0u64;
     let bw = recv1_badge(ep_bid, &mut bbadge);
     check(bw == 0xBEEF_0000, "badge_msg_word");
     check(bbadge == 0xBEEF, "msg_badge_received");
-    check(invoke1(inv_root(TCB_TASK_KILL), tb) == 0, "badge_sender_kill");
+    check(invoke0(inv(tcb_slot(tb), TCB_TASK_KILL)) == 0, "badge_sender_kill");
 
 
     // 4c) IPC semantics: NBSend (deliver only if a receiver waits), CancelBadgedSends
@@ -55,7 +55,7 @@ pub(crate) unsafe fn run() {
         let tr = new_thread(blocked_recv_thread as usize as u64);
         check(wait_blocked(tr), "epsem_nbsend_recv_parked");
         SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
-        let _ = invoke3(inv(ep_nb, CAP_COPY), tr, R_RECV, 0);
+        let _ = cap_copy_to(tr, ep_nb, R_RECV, 0, u64::MAX);
         thread_unpark(tr);
         // Wait until the receiver has actually queued on the endpoint, then
         // NBSend must deliver (return 0) and the receiver records the word.
@@ -70,7 +70,7 @@ pub(crate) unsafe fn run() {
         spins = 0;
         while SHARED_BUF[7] == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
         check(delivered && SHARED_BUF[7] == 1 && SHARED_BUF[6] == 0x99, "epsem_nbsend_delivered");
-        let _ = invoke1(inv_root(TCB_TASK_KILL), tr);
+        let _ = invoke0(inv(tcb_slot(tr), TCB_TASK_KILL));
         // NBSend capability transfer obeys the Grant rule: a cap without GRANT is
         // refused (u64::MAX), a cap with GRANT is delivered to a waiting receiver.
         {
@@ -87,7 +87,7 @@ pub(crate) unsafe fn run() {
             SHARED_WORD = nb_id;
             let tg2 = new_thread(blocked_recv_thread as usize as u64);
             check(wait_blocked(tg2), "epsem_nbsend_grant_recv_parked");
-            let _ = invoke3(inv(ep_nb, CAP_COPY), tg2, R_RECV, 0);
+            let _ = cap_copy_to(tg2, ep_nb, R_RECV, 0, u64::MAX);
             SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
             thread_unpark(tg2);
             let mut sp2 = 0u64;
@@ -98,7 +98,7 @@ pub(crate) unsafe fn run() {
                 sys0(SYS_YIELD); sp2 += 1;
             }
             check(ok, "epsem_nbsend_grant_delivered");
-            let _ = invoke1(inv_root(TCB_TASK_KILL), tg2);
+            let _ = invoke0(inv(tcb_slot(tg2), TCB_TASK_KILL));
         }
 
         // CancelBadgedSends: two sender threads queue with different badges;
@@ -110,7 +110,7 @@ pub(crate) unsafe fn run() {
         check(wait_blocked(tcb1), "epsem_cancel_sender1_parked");
         // CAP_COPY with an explicit badge (seL4 CNode_Mint) sets the endpoint
         // cap's badge; the queued sender's message carries it.
-        let c1 = invoke4(inv(ep_cb, CAP_COPY), tcb1, R_SEND, 0xBEEF, 41);
+        let c1 = cap_copy_to(tcb1, ep_cb, R_SEND, 0xBEEF, 41);
         check(c1 == 41, "epsem_cancel_copy_badged");
         thread_unpark(tcb1);
         // Give it time to block in SEND (a sender with no receiver blocks).
@@ -123,7 +123,7 @@ pub(crate) unsafe fn run() {
         spins = 0;
         while thread_state(tcb1) == TASK_BLOCKED && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
         check(thread_state(tcb1) != TASK_BLOCKED, "epsem_cancel_sender_woken");
-        let _ = invoke1(inv_root(TCB_TASK_KILL), tcb1);
+        let _ = invoke0(inv(tcb_slot(tcb1), TCB_TASK_KILL));
 
         // YieldTo: with a waiter queued on the endpoint, EP_YIELD_TO wakes and
         // yields to it; without any waiter returns 0.
@@ -134,7 +134,7 @@ pub(crate) unsafe fn run() {
         SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
         let tyr = new_thread(blocked_recv_thread as usize as u64);
         check(wait_blocked(tyr), "epsem_yield_recv_parked");
-        let _ = invoke3(inv(ep_yt, CAP_COPY), tyr, R_RECV, 0);
+        let _ = cap_copy_to(tyr, ep_yt, R_RECV, 0, u64::MAX);
         thread_unpark(tyr);
         spins = 0;
         while thread_state(tyr) != TASK_BLOCKED && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
@@ -142,7 +142,7 @@ pub(crate) unsafe fn run() {
         // the receiver without a message, so it returns 0 from RECV).
         let ytres = invoke1(inv(ep_yt, EP_YIELD_TO), 0);
         check(ytres == 1 || ytres == 0, "epsem_yield_to_called");
-        let _ = invoke1(inv_root(TCB_TASK_KILL), tyr);
+        let _ = invoke0(inv(tcb_slot(tyr), TCB_TASK_KILL));
 
         // Notification bound to a TCB: signalling wakes the task without it
         // having registered a waiter (pending bits are kept for its wait).
@@ -169,7 +169,7 @@ pub(crate) unsafe fn run() {
         // in thread_park, not blocked on a notification, so use the signal path:
         // bind_notification_tcb cleared nf_b's bound_tcb).
         check(invoke2(inv(nf_c, NOTIF_BIND_TCB), u64::MAX, 0) == 0, "epsem_notif_unbind_tcb");
-        let _ = invoke1(inv_root(TCB_TASK_KILL), tb3);
+        let _ = invoke0(inv(tcb_slot(tb3), TCB_TASK_KILL));
     }
 
 
@@ -197,7 +197,7 @@ pub(crate) unsafe fn run() {
             SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
             let tr = new_thread(blocked_recv_thread as usize as u64);
             check(wait_blocked(tr), "endpoint_many_thread_parked");
-            let _ = invoke3(inv(caps[199], CAP_COPY), tr, R_RECV, 0);
+            let _ = cap_copy_to(tr, caps[199], R_RECV, 0, u64::MAX);
             thread_unpark(tr);
             let mut spins = 0u64;
             while thread_state(tr) != TASK_BLOCKED && spins < 5000 { sys0(SYS_YIELD); spins += 1; }
@@ -205,7 +205,7 @@ pub(crate) unsafe fn run() {
             spins = 0;
             while SHARED_BUF[7] == 0 && spins < 20000 { sys0(SYS_YIELD); spins += 1; }
             check(SHARED_BUF[7] == 1 && SHARED_BUF[6] == 50, "endpoint_many_roundtrip");
-            let _ = invoke1(inv_root(TCB_TASK_KILL), tr);
+            let _ = invoke0(inv(tcb_slot(tr), TCB_TASK_KILL));
         }
         let mut all_gone = true;
         for i in 0..200usize {
@@ -225,7 +225,7 @@ pub(crate) unsafe fn run() {
         SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
         let tr = new_thread(blocked_recv_thread as usize as u64);
         check(wait_blocked(tr), "ep_destroy_recv_parked");
-        let _ = invoke3(inv(ep_d, CAP_COPY), tr, R_RECV, 0);
+        let _ = cap_copy_to(tr, ep_d, R_RECV, 0, u64::MAX);
         thread_unpark(tr);
         let mut spins = 0u64;
         while thread_state(tr) != TASK_BLOCKED && spins < 5000 { sys0(SYS_YIELD); spins += 1; }
@@ -235,7 +235,7 @@ pub(crate) unsafe fn run() {
         while SHARED_BUF[7] == 0 && spins < 20000 { sys0(SYS_YIELD); spins += 1; }
         check(SHARED_BUF[7] == 1, "ep_destroy_recv_woken");
         check(is_err(SHARED_BUF[6]), "ep_destroy_recv_eof");
-        let _ = invoke1(inv_root(TCB_TASK_KILL), tr);
+        let _ = invoke0(inv(tcb_slot(tr), TCB_TASK_KILL));
 
         // Blocked sender is likewise woken.
         let ep_s = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
@@ -244,7 +244,7 @@ pub(crate) unsafe fn run() {
         SHARED_BUF[6] = 0;
         let ts2 = new_thread(blocked_send_thread as usize as u64);
         check(wait_blocked(ts2), "ep_destroy_send_parked");
-        let _ = invoke3(inv(ep_s, CAP_COPY), ts2, R_SEND, 0);
+        let _ = cap_copy_to(ts2, ep_s, R_SEND, 0, u64::MAX);
         thread_unpark(ts2);
         spins = 0;
         while thread_state(ts2) != TASK_BLOCKED && spins < 5000 { sys0(SYS_YIELD); spins += 1; }
@@ -253,7 +253,7 @@ pub(crate) unsafe fn run() {
         spins = 0;
         while SHARED_BUF[6] == 0 && spins < 20000 { sys0(SYS_YIELD); spins += 1; }
         check(SHARED_BUF[6] == 1, "ep_destroy_send_woken");
-        let _ = invoke1(inv_root(TCB_TASK_KILL), ts2);
+        let _ = invoke0(inv(tcb_slot(ts2), TCB_TASK_KILL));
     }
 
 
@@ -274,15 +274,15 @@ pub(crate) unsafe fn run() {
         SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
         let ts3 = new_thread(reply_twice_server as usize as u64);
         check(wait_blocked(ts3), "reply_twice_parked");
-        let _ = invoke3(inv(ep_c2, CAP_COPY), ts3, R_RECV, 0);
-        let _ = invoke3(inv(ep_r2, CAP_COPY), ts3, R_SEND, 0);
+        let _ = cap_copy_to(ts3, ep_c2, R_RECV, 0, u64::MAX);
+        let _ = cap_copy_to(ts3, ep_r2, R_SEND, 0, u64::MAX);
         thread_unpark(ts3);
         let r = sys3(SYS_CALL, c2id, r2id, 7);
         check(r == 8, "reply_twice_call_ok");
         let mut spins = 0u64;
         while SHARED_BUF[6] == 0 && spins < 20000 { sys0(SYS_YIELD); spins += 1; }
         check(SHARED_BUF[6] == 1, "reply_twice_second_reply_failed");
-        let _ = invoke1(inv_root(TCB_TASK_KILL), ts3);
+        let _ = invoke0(inv(tcb_slot(ts3), TCB_TASK_KILL));
     }
 
 
@@ -293,24 +293,24 @@ pub(crate) unsafe fn run() {
     SHARED_BUF[0] = 0x11; SHARED_BUF[1] = 0x22; SHARED_BUF[2] = 0x33;
     let tv = new_thread(sendv_thread as usize as u64);
     check(wait_blocked(tv), "sendv_thread_parked");
-    let _ = invoke3(inv(ep_v, CAP_COPY), tv, R_SEND, 0);
+    let _ = cap_copy_to(tv, ep_v, R_SEND, 0, u64::MAX);
     let vn = sys3(SYS_RECVV_NB, ep_vid, (&raw mut RECV_BUF) as u64, 8);
     check(vn == 0, "recvv_nb_empty");
     thread_unpark(tv);
     let vn = sys3(SYS_RECVV, ep_vid, (&raw mut RECV_BUF) as u64, 8);
     check(vn == 3 && RECV_BUF[0] == 0x11 && RECV_BUF[1] == 0x22 && RECV_BUF[2] == 0x33,
           "sendv_recvv_3words");
-    let _ = invoke1(inv_root(TCB_TASK_KILL), tv);
+    let _ = invoke0(inv(tcb_slot(tv), TCB_TASK_KILL));
     // RECVV_NB with a pending sender (second thread sends, we sleep a tick).
     SHARED_BUF[0] = 0x44; SHARED_BUF[1] = 0x55; SHARED_BUF[2] = 0x66;
     let tv2 = new_thread(sendv_thread as usize as u64);
     check(wait_blocked(tv2), "sendv2_thread_parked");
-    let _ = invoke3(inv(ep_v, CAP_COPY), tv2, R_SEND, 0);
+    let _ = cap_copy_to(tv2, ep_v, R_SEND, 0, u64::MAX);
     thread_unpark(tv2);
     sys1(SYS_SLEEP, 2); // let the sender block on SENDV
     let vn = sys3(SYS_RECVV_NB, ep_vid, (&raw mut RECV_BUF) as u64, 8);
     check(vn == 3 && RECV_BUF[0] == 0x44 && RECV_BUF[2] == 0x66, "recvv_nb_gets_pending");
-    let _ = invoke1(inv_root(TCB_TASK_KILL), tv2);
+    let _ = invoke0(inv(tcb_slot(tv2), TCB_TASK_KILL));
 
 
     // 4d) SEND_CAPS / CAP_LAST: transfer a SharedPage cap across threads.
@@ -324,19 +324,19 @@ pub(crate) unsafe fn run() {
     SHARED_WORD = ep_capid;
     let tc = new_thread(send_caps_thread as usize as u64);
     check(wait_blocked(tc), "send_caps_thread_parked");
-    let _ = invoke3(inv(ep_cap, CAP_COPY), tc, R_SEND, 0);
+    let _ = cap_copy_to(tc, ep_cap, R_SEND, 0, u64::MAX);
     // The sender intends to TRANSFER this cap over IPC, so the granted cap must
     // carry GRANT (seL4: transfer requires the Grant right on the source cap).
     // Mint it into the fixed slot XFER_SLOT in the sender's CNode.
-    let _ = invoke4(inv(sp_cap, CAP_COPY), tc, R_READ | R_WRITE | R_GRANT, 0, XFER_SLOT);
+    let _ = cap_copy_to(tc, sp_cap, R_READ | R_WRITE | R_GRANT, 0, XFER_SLOT);
     thread_unpark(tc);
     let cw = recv1(ep_capid);
     check(cw == 0xCAFE, "send_caps_word");
-    let last = invoke0(inv_root(CAP_LAST));
+    let last = invoke0(inv(SELF_TCB, CAP_LAST));
     check(!is_err(last), "cap_last_slot");
     let got_id = if !is_err(last) { invoke0(inv(last, CAP_OBJID)) } else { ERR_FAILED_LOOKUP };
     check(got_id == sp_capid, "transferred_cap_objid_matches");
-    let _ = invoke1(inv_root(TCB_TASK_KILL), tc);
+    let _ = invoke0(inv(tcb_slot(tc), TCB_TASK_KILL));
 
 
     // 4d2) Multi-cap transfer beyond the old 4-cap limit: one SYS_SEND_CAPS
@@ -358,11 +358,11 @@ pub(crate) unsafe fn run() {
         let t8 = new_thread(send_caps8_thread as usize as u64);
         check(t8 != 0 && !is_err(t8) && wait_blocked(t8), "xfer8_thread_parked");
         // Grant the endpoint (SEND) + the 8 shared pages into fixed slots 60..67.
-        let _ = invoke3(inv(ep8, CAP_COPY), t8, R_SEND, 0);
-        CAP_SLOTS[0] = 60;
+        let _ = cap_copy_to(t8, ep8, R_SEND, 0, u64::MAX);
+        CAP_SLOTS[0] = 100;
         let mut granted = true;
         for k in 0..8usize {
-            if is_err(invoke4(inv(sps[k], CAP_COPY), t8, R_READ | R_WRITE | R_GRANT, 0, 60 + k as u64)) { granted = false; }
+            if is_err(cap_copy_to(t8, sps[k], R_READ | R_WRITE | R_GRANT, 0, 100 + k as u64)) { granted = false; }
         }
         // Wait: CAP_SLOTS[k] must be set BEFORE spawning the thread reads them.
         // (We set them above before thread_unpark, which is what triggers the run.)
@@ -374,13 +374,13 @@ pub(crate) unsafe fn run() {
         // The receiver's table now contains all 8 transferred SharedPages.
         let mut found = 0usize;
         for k in 0..8usize {
-            for slot in 0..64u64 {
+            for slot in 0..4096u64 {
                 let id = invoke0(inv(slot, CAP_OBJID));
                 if id == spids[k] { found += 1; break; }
             }
         }
         check(found == 8, "xfer8_all_8_transferred");
-        let _ = invoke1(inv_root(TCB_TASK_KILL), t8);
+        let _ = invoke0(inv(tcb_slot(t8), TCB_TASK_KILL));
     }
 
 
@@ -407,12 +407,12 @@ pub(crate) unsafe fn run() {
         SHARED_WORD = ep_gid;
         let tg = new_thread(blocked_recv_thread as usize as u64);
         check(tg != 0 && !is_err(tg) && wait_blocked(tg), "grant_xfer_recv_parked");
-        let _ = invoke3(inv(ep_g, CAP_COPY), tg, R_RECV | R_GRANT, 0);
+        let _ = cap_copy_to(tg, ep_g, R_RECV | R_GRANT, 0, u64::MAX);
         SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
         thread_unpark(tg);
         let r2 = sys4(SYS_SEND_CAPS, ep_gid, 0x2222, (&raw const slots2) as u64, 1);
         check(r2 == 0, "grant_xfer_send_caps_with_grant_ok");
-        let _ = invoke1(inv_root(TCB_TASK_KILL), tg);
+        let _ = invoke0(inv(tcb_slot(tg), TCB_TASK_KILL));
     }
 
 
@@ -424,8 +424,8 @@ pub(crate) unsafe fn run() {
     SHARED_WORD = c_id | (r_id << 32);
     let tid3 = new_thread(call_server_mem as usize as u64);
     check(wait_blocked(tid3), "call_server_parked");
-    let _ = invoke3(inv(ep_c, CAP_COPY), tid3, R_RECV, 0);
-    let _ = invoke3(inv(ep_r, CAP_COPY), tid3, R_SEND, 0);
+    let _ = cap_copy_to(tid3, ep_c, R_RECV, 0, u64::MAX);
+    let _ = cap_copy_to(tid3, ep_r, R_SEND, 0, u64::MAX);
     thread_unpark(tid3);
     let reply = sys3(SYS_CALL, c_id, r_id, 100);
     check(reply == 101, "call_reply");
@@ -434,7 +434,7 @@ pub(crate) unsafe fn run() {
     // that a second Call also works.
     let reply2 = sys3(SYS_CALL, c_id, r_id, 200);
     check(reply2 == 201, "call_reply_second");
-    check(invoke1(inv_root(TCB_TASK_KILL), tid3) == 0, "call_server_kill");
+    check(invoke0(inv(tcb_slot(tid3), TCB_TASK_KILL)) == 0, "call_server_kill");
 
 
     // 5a2) Reply capability as a first-class object (seL4 MCS reply_t):
@@ -451,10 +451,10 @@ pub(crate) unsafe fn run() {
         let tsv = new_thread(savecaller_server as usize as u64);
         check(tsv != 0 && !is_err(tsv), "savecaller_thread_create");
         check(wait_blocked(tsv), "savecaller_thread_parked");
-        let _ = invoke3(inv(ep_sv, CAP_COPY), tsv, R_RECV, 0);
+        let _ = cap_copy_to(tsv, ep_sv, R_RECV, 0, u64::MAX);
         // Server needs a reply endpoint cap only for the Call authorization;
         // the reply itself goes through the saved Reply object.
-        let _ = invoke3(inv(ep_sv_r, CAP_COPY), tsv, R_SEND | R_RECV, 0);
+        let _ = cap_copy_to(tsv, ep_sv_r, R_SEND | R_RECV, 0, u64::MAX);
         thread_unpark(tsv);
         let r = sys3(SYS_CALL, sv_req, sv_rep, 7);
         check(r == 107, "savecaller_reply_via_obj");
@@ -464,7 +464,7 @@ pub(crate) unsafe fn run() {
         check(!is_err(SHARED_BUF[8]), "savecaller_returns_cap");
         check(SHARED_BUF[9] == 0, "savecaller_cap_reply_ok");
         check(is_err(SHARED_BUF[10]), "savecaller_second_reply_fails");
-        let _ = invoke1(inv_root(TCB_TASK_KILL), tsv);
+        let _ = invoke0(inv(tcb_slot(tsv), TCB_TASK_KILL));
     }
 
 
@@ -487,8 +487,8 @@ pub(crate) unsafe fn run() {
         let told = new_thread(stale_old_server as usize as u64);
         check(told != 0 && !is_err(told), "stale_old_server_create");
         check(wait_blocked(told), "stale_old_server_parked");
-        let _ = invoke3(inv(ep_old, CAP_COPY), told, R_RECV, 0);
-        let _ = invoke3(inv(ep_oldr, CAP_COPY), told, R_SEND | R_RECV, 0);
+        let _ = cap_copy_to(told, ep_old, R_RECV, 0, u64::MAX);
+        let _ = cap_copy_to(told, ep_oldr, R_SEND | R_RECV, 0, u64::MAX);
         thread_unpark(told);
         // First Call to the old server times out (it saves the cap but waits).
         let to = sys4(SYS_CALL_TIMEOUT, old_req, old_rep, 5, 3);
@@ -502,8 +502,8 @@ pub(crate) unsafe fn run() {
         let tnew = new_thread(stale_new_server as usize as u64);
         check(tnew != 0 && !is_err(tnew), "stale_new_server_create");
         check(wait_blocked(tnew), "stale_new_server_parked");
-        let _ = invoke3(inv(ep_new, CAP_COPY), tnew, R_RECV, 0);
-        let _ = invoke3(inv(ep_newr, CAP_COPY), tnew, R_SEND | R_RECV, 0);
+        let _ = cap_copy_to(tnew, ep_new, R_RECV, 0, u64::MAX);
+        let _ = cap_copy_to(tnew, ep_newr, R_SEND | R_RECV, 0, u64::MAX);
         thread_unpark(tnew);
         let r = sys3(SYS_CALL, new_req, new_rep, 77);
         check(r == 177, "stale_new_call_replied");
@@ -518,8 +518,8 @@ pub(crate) unsafe fn run() {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         check(is_err(unsafe { core::ptr::read_volatile(&raw const SHARED_BUF[12]) }), "stale_old_reply_cap_rejected");
         check(unsafe { core::ptr::read_volatile(&raw const SHARED_BUF[13]) } == 0, "stale_new_reply_cap_ok");
-        let _ = invoke1(inv_root(TCB_TASK_KILL), told);
-        let _ = invoke1(inv_root(TCB_TASK_KILL), tnew);
+        let _ = invoke0(inv(tcb_slot(told), TCB_TASK_KILL));
+        let _ = invoke0(inv(tcb_slot(tnew), TCB_TASK_KILL));
     }
 
 
@@ -540,9 +540,9 @@ pub(crate) unsafe fn run() {
         let tto = new_thread(timeout_client_thread as usize as u64);
         check(tto != 0 && !is_err(tto), "timeout_ep_client_create");
         check(wait_blocked(tto), "timeout_ep_client_parked");
-        let _ = invoke3(inv(ep_tos, CAP_COPY), tto, R_SEND, 0);
-        let _ = invoke3(inv(ep_tor, CAP_COPY), tto, R_RECV, 0);
-        check(invoke2(inv_root(TCB_SET_TIMEOUT_ENDPOINT), tto, ep_to) == 0, "timeout_ep_set");
+        let _ = cap_copy_to(tto, ep_tos, R_SEND, 0, u64::MAX);
+        let _ = cap_copy_to(tto, ep_tor, R_RECV, 0, u64::MAX);
+        check(invoke1(inv(tcb_slot(tto), TCB_SET_TIMEOUT_ENDPOINT), ep_to) == 0, "timeout_ep_set");
         thread_unpark(tto);
         // Parent blocks as the timeout handler; the timer tick will fire the
         // deadline and deliver the Timeout fault to us.
@@ -557,7 +557,7 @@ pub(crate) unsafe fn run() {
         while SHARED_BUF[5] == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
         check(SHARED_BUF[5] == 1, "timeout_ep_caller_resumed");
         check(SHARED_BUF[3] == 0xDEAD, "timeout_ep_caller_timeout_reply");
-        let _ = invoke1(inv_root(TCB_TASK_KILL), tto);
+        let _ = invoke0(inv(tcb_slot(tto), TCB_TASK_KILL));
     }
 
 
@@ -567,16 +567,16 @@ pub(crate) unsafe fn run() {
     SHARED_WORD = rr_id;
     let trr = new_thread(reply_recv_server as usize as u64);
     check(wait_blocked(trr), "reply_recv_server_parked");
-    let _ = invoke3(inv(ep_rr, CAP_COPY), trr, R_SEND | R_RECV, 0);
+    let _ = cap_copy_to(trr, ep_rr, R_SEND | R_RECV, 0, u64::MAX);
     let ep_rr_rep = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
     let ep_rr_repid = invoke0(inv(ep_rr_rep, CAP_OBJID));
-    let _ = invoke3(inv(ep_rr_rep, CAP_COPY), trr, R_SEND | R_RECV, 0);
+    let _ = cap_copy_to(trr, ep_rr_rep, R_SEND | R_RECV, 0, u64::MAX);
     thread_unpark(trr);
     let rr1 = sys3(SYS_CALL, rr_id, ep_rr_repid, 10);
     check(rr1 == 15, "reply_recv_first_call");
     let rr2 = sys3(SYS_CALL, rr_id, ep_rr_repid, 20);
     check(rr2 == 25, "reply_recv_second_call");
-    let _ = invoke1(inv_root(TCB_TASK_KILL), trr);
+    let _ = invoke0(inv(tcb_slot(trr), TCB_TASK_KILL));
 
 
     // 5c) CALL_TIMEOUT + CALL_STATUS: no server -> timeout (status 2).
@@ -602,22 +602,22 @@ pub(crate) unsafe fn run() {
     KILL_EP = ep_kid;
     let tk = new_thread(kill_server_thread as usize as u64);
     check(wait_blocked(tk), "peer_died_kill_server_parked");
-    let _ = invoke3(inv(ep_k, CAP_COPY), tk, R_RECV, 0);
+    let _ = cap_copy_to(tk, ep_k, R_RECV, 0, u64::MAX);
     let ep_kr = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
     let ep_krid = invoke0(inv(ep_kr, CAP_OBJID));
     SHARED_BUF[0] = ep_kid; SHARED_BUF[1] = ep_krid; SHARED_BUF[3] = 0; SHARED_BUF[4] = 0; SHARED_BUF[5] = 0;
     let tc_pd = new_thread(call_client_thread as usize as u64);
     check(wait_blocked(tc_pd), "peer_died_client_parked");
-    let _ = invoke3(inv(ep_k, CAP_COPY), tc_pd, R_SEND, 0);
-    let _ = invoke3(inv(ep_kr, CAP_COPY), tc_pd, R_RECV, 0);
+    let _ = cap_copy_to(tc_pd, ep_k, R_SEND, 0, u64::MAX);
+    let _ = cap_copy_to(tc_pd, ep_kr, R_RECV, 0, u64::MAX);
     thread_unpark(tk);
     thread_unpark(tc_pd);
     sys1(SYS_SLEEP, 2); // let the client enter Call and the server receive it
-    check(invoke1(inv_root(TCB_TASK_KILL), tk) == 0, "peer_died_kill_server");
+    check(invoke0(inv(tcb_slot(tk), TCB_TASK_KILL)) == 0, "peer_died_kill_server");
     let mut spins = 0u64;
     while SHARED_BUF[5] == 0 && spins < 200000 { sys0(SYS_YIELD); spins += 1; }
     check(SHARED_BUF[5] == 1, "peer_died_client_done");
     check(SHARED_BUF[3] == ERR_PEER_DIED, "call_peer_died_returns_error");
-    let _ = invoke1(inv_root(TCB_TASK_KILL), tc_pd);
+    let _ = invoke0(inv(tcb_slot(tc_pd), TCB_TASK_KILL));
 
 }

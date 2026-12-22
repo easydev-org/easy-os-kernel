@@ -341,7 +341,7 @@ pub extern "C" fn svc_handler(f: &mut TrapFrame) -> *mut TrapFrame {
         }
     }
     let num = f.x[8];
-    let ret = crate::syscall::dispatch(num, f.x[0], f.x[1], f.x[2], f.x[3], f.x[4]);
+    let ret = crate::syscall::dispatch(num, f.x[0], f.x[1], f.x[2], f.x[3], f.x[4], f.x[5]);
     f.x[0] = ret;
     // NOTE: on this CPU/qemu config, SVC delivers ELR_EL1 = svc_address + 4 (already the
     // next instruction), so we must NOT add 4 again — doing so skipped the instruction

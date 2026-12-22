@@ -55,6 +55,8 @@ pub enum ObjType {
     /// A seL4-style PageTable object: one page-table page at a level of the
     /// paging structure (owned by its capability; see pagetable.rs).
     PageTable,
+    /// seL4 IRQControl object: authority to mint IRQHandler capabilities.
+    IrqControl,
 }
 
 /// Maximum refill entries in a SchedContext object's refill list.
@@ -90,6 +92,10 @@ pub(crate) struct Entry {
     pub(crate) tcb_entry: u64,
     pub(crate) tcb_stack: u64,
     pub(crate) tcb_kstack: u64,
+    /// TCB object: configured VSpace root (page-table root PA) and CSpace root
+    /// (CNode object id), set by TCB_SetSpace before the thread first runs.
+    pub(crate) tcb_vspace: u64,
+    pub(crate) tcb_cspace: u64,
     /// SchedContext objects: budget/period in ticks (bound TCB inherits these),
     /// and the task tid this SC is bound to (-1 = unbound).
     pub(crate) sc_budget: u64,
@@ -141,6 +147,8 @@ pub(crate) const DEAD: Entry = Entry {
     tcb_entry: 0,
     tcb_stack: 0,
     tcb_kstack: 0,
+    tcb_vspace: 0,
+    tcb_cspace: 0,
     sc_budget: 0,
     sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, va_slot: 0,
     reply_to: -1,
@@ -433,7 +441,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                         (*objs())[i] = Entry {
                             live: true, ty: ObjType::Frame, frame: f, mmio_base: 0, mmio_len: 0,
                             pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
-                            tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
+                            tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_vspace: 0, tcb_cspace: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
                             frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
@@ -452,7 +460,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                         (*objs())[i] = Entry {
                             live: true, ty: ObjType::VSpace, frame: 0, mmio_base: root, mmio_len: 0,
                             pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
-                            tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
+                            tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_vspace: 0, tcb_cspace: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
                             frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
@@ -466,6 +474,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
             create_full(ObjType::Reply, 0, 0)
         }
         ObjType::IrqHandler => create_full(ObjType::IrqHandler, 0, 0),
+        ObjType::IrqControl => create_full(ObjType::IrqControl, 0, 0),
         ObjType::PageTable => {
             let frame = crate::pagetable::alloc_table_frame()?;
              {
@@ -475,7 +484,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                         (*objs())[i] = Entry {
                             live: true, ty: ObjType::PageTable, frame, mmio_base: 0, mmio_len: 0,
                             pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
-                            tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
+                            tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_vspace: 0, tcb_cspace: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
                             frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
@@ -493,7 +502,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                         (*objs())[i] = Entry {
                             live: true, ty: ObjType::Iommu, frame: root, mmio_base: 0, mmio_len: 0,
                             pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
-                            tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
+                            tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_vspace: 0, tcb_cspace: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
                             frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
@@ -513,7 +522,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                         (*objs())[i] = Entry {
                             live: true, ty: ObjType::Ept, frame: root, mmio_base: 0, mmio_len: 0,
                             pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
-                            tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
+                            tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_vspace: 0, tcb_cspace: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
                             frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
@@ -540,6 +549,24 @@ pub fn create(ty: ObjType) -> Option<u64> {
     }
 }
 
+/// Wrap an existing page-table root in a VSpace object (used by the kernel
+/// bootstrap to give the root task a capability to its own VSpace).
+pub fn create_vspace_for_root(root: u64) -> Option<u64> {
+    let _bkl = crate::sync::BKL.lock();
+    reserve_one_obj();
+    for i in FreeObjSlots::new() {
+        if !(*objs())[i].live {
+            (*objs())[i] = Entry {
+                live: true, ty: ObjType::VSpace, frame: 0, mmio_base: root, mmio_len: 0,
+                pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
+                tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_vspace: 0, tcb_cspace: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
+                frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
+            return Some(OBJ_ID_BASE + (i as u64) + 1);
+        }
+    }
+    None
+}
+
 /// Create a Vcpu object (VMX). The kernel-side Vcpu handle is stored in the
 /// object Entry's `mmio_base` (unused for Vcpu); `vcpu_handle(id)` retrieves it.
 pub fn create_vcpu() -> Option<u64> {
@@ -552,7 +579,7 @@ pub fn create_vcpu() -> Option<u64> {
                 (*objs())[i] = Entry {
                     live: true, ty: ObjType::Vcpu, frame: 0, mmio_base: h, mmio_len: 0,
                     pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_vspace: 0, tcb_cspace: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -632,12 +659,17 @@ pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
                 let vslot = if ty == ObjType::SharedPage { alloc_va_slot() } else { 0 };
                 (*objs())[i] = Entry {
                     live: true, ty, frame, mmio_base, mmio_len,
-                    pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: vslot, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
+                    pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_vspace: 0, tcb_cspace: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: vslot, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                 if ty == ObjType::Endpoint {
                     if !ensure_epq(i) { free_obj_slot(i); return None; }
                     let q = alloc_ep_queue();
                     if q.is_null() { (*epq())[i] = core::ptr::null_mut(); free_obj_slot(i); return None; }
                     (*epq())[i] = q;
+                }
+                if ty == ObjType::CNode {
+                    // A CNode owns a heap-allocated capability table (seL4 CNode).
+                    let t = alloc::boxed::Box::new(crate::cap::CapTable::new());
+                    (*objs())[i].cnode = alloc::boxed::Box::into_raw(t);
                 }
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }

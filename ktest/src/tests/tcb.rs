@@ -5,25 +5,25 @@ use crate::harness::arch;
 
 pub(crate) unsafe fn run() {
     let ut_tcb = alloc_untyped(16);
-    let tcb = invoke3(inv(ut_tcb, UNTYPED_RETYPE), 0, RT_TCB, 0);
-    let sc = invoke3(inv(ut_tcb, UNTYPED_RETYPE), 9 * FRAME_SIZE_4K, RT_SC, 0);
+    let tcb = retype(ut_tcb, 0, RT_TCB, 12, 1);
+    let sc = retype(ut_tcb, 9 * FRAME_SIZE_4K, RT_SC, 12, 1);
     let _ = invoke2(inv(tcb, TCB_CONFIGURE), arch::CODE_VA, arch::STACK_TOP);
     // 9) TLS get/set on a parked thread + TCB read/write regs + exit code.
     let tid_tls = new_thread(idle_loop as usize as u64);
     check(wait_blocked(tid_tls), "tls_thread_parked");
-    check(invoke2(inv_root(TCB_SET_TLS), tid_tls, 0x1234_5678_9abc_def0) == 0, "tls_set");
-    check(invoke1(inv_root(TCB_GET_TLS), tid_tls) == 0x1234_5678_9abc_def0, "tls_get");
+    check(invoke1(inv(tcb_slot(tid_tls), TCB_SET_TLS), 0x1234_5678_9abc_def0) == 0, "tls_set");
+    check(invoke0(inv(tcb_slot(tid_tls), TCB_GET_TLS)) == 0x1234_5678_9abc_def0, "tls_get");
     // MCS: set scheduling context budget/period + ticks_run.
-    check(invoke3(inv_root(TCB_SET_SCHED_CONTEXT), tid_tls, 5, 10) == 0, "set_sched_context");
-    check(!is_err(invoke1(inv_root(TCB_TICKS_RUN), tid_tls)), "ticks_run");
+    check(invoke2(inv(tcb_slot(tid_tls), TCB_SET_SCHED_CONTEXT), 5, 10) == 0, "set_sched_context");
+    check(!is_err(invoke0(inv(tcb_slot(tid_tls), TCB_TICKS_RUN))), "ticks_run");
     // Bind retyped TCB+SC to this task and query ticks.
     check(invoke2(inv(tcb, TCB_BIND_RUN), sc, tid_tls) == 0, "tcb_bind_run");
     // TCB_BIND_RUN requires WRITE on both the Tcb cap and the SC cap: a READ-only
     // derived copy is refused.
     {
         let ut_m = alloc_untyped(16);
-        let tcb_m = invoke3(inv(ut_m, UNTYPED_RETYPE), 0, RT_TCB, 0);
-        let sc_m = invoke3(inv(ut_m, UNTYPED_RETYPE), 9 * FRAME_SIZE_4K, RT_SC, 0);
+        let tcb_m = retype(ut_m, 0, RT_TCB, 12, 1);
+        let sc_m = retype(ut_m, 9 * FRAME_SIZE_4K, RT_SC, 12, 1);
         check(!is_err(tcb_m) && !is_err(sc_m), "bindrun_rights_objects");
         let tcb_m_ro = invoke1(inv(tcb_m, CAP_DERIVE), R_READ);
         let sc_m_ro = invoke1(inv(sc_m, CAP_DERIVE), R_READ);
@@ -40,12 +40,12 @@ pub(crate) unsafe fn run() {
         // Derive a RECV-only cap (no SEND, no GRANT): not usable as a fault endpoint.
         let ep_fr_ro = invoke1(inv(ep_fr, CAP_DERIVE), R_RECV);
         check(!is_err(ep_fr_ro), "faultep_rights_ep_derive_ro");
-        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_tls, ep_fr_ro) == ERR_MISSING_CAPABILITY,
+        check(invoke1(inv(tcb_slot(tid_tls), TCB_SET_FAULT_ENDPOINT), ep_fr_ro) == ERR_MISSING_CAPABILITY,
               "faultep_rights_ro_refused");
-        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_tls, u64::MAX) == 0,
+        check(invoke1(inv(tcb_slot(tid_tls), TCB_SET_FAULT_ENDPOINT), u64::MAX) == 0,
               "faultep_rights_clear_ok");
     }
-    check(invoke1(inv_root(TCB_DISABLE_FPU), 0) == 0, "disable_fpu_self");
+    check(invoke0(inv(SELF_TCB, TCB_DISABLE_FPU)) == 0, "disable_fpu_self");
     // Deleting a TCB object finalises the thread bound to it (seL4 TCB
     // finalise): the bound task is killed and its caps referencing the TCB are
     // revoked.
@@ -54,7 +54,7 @@ pub(crate) unsafe fn run() {
     let tk_n = invoke0(inv(tcb, CAP_DELETE));
     check(!is_err(tk_n), "tcb_destroy_ok");
     check(thread_state(tid_tls) == TASK_DEAD || thread_state(tid_tls) == TASK_UNUSED, "tcb_destroy_kills_bound_task");
-    check(invoke1(inv_root(TCB_TASK_ALIVE), tid_tls) == 0, "task_alive_dead");
+    check(invoke0(inv(tcb_slot(tid_tls), TCB_TASK_ALIVE)) == 0, "task_alive_dead");
 
 
     // 10) Delegated syscall via the seL4 fault endpoint. The task's fault
@@ -66,9 +66,9 @@ pub(crate) unsafe fn run() {
     check(!is_err(ep_d) && !is_err(ep_d_id), "deleg_ep_create");
     let tid_d = new_thread(deleg_syscall_guest as usize as u64);
     check(wait_blocked(tid_d), "deleg_thread_parked");
-    check(invoke1(inv_root(TCB_TASK_ALIVE), tid_d) == 1, "task_alive_running");
-    check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_d, ep_d) == 0, "deleg_bind_faultep");
-    check(invoke2(inv_root(TCB_SET_DELEGATE), tid_d, 1) == 0, "deleg_bind_delegate");
+    check(invoke0(inv(tcb_slot(tid_d), TCB_TASK_ALIVE)) == 1, "task_alive_running");
+    check(invoke1(inv(tcb_slot(tid_d), TCB_SET_FAULT_ENDPOINT), ep_d) == 0, "deleg_bind_faultep");
+    check(invoke1(inv(tcb_slot(tid_d), TCB_SET_DELEGATE), 1) == 0, "deleg_bind_delegate");
     // TCB_SET_FAULT_ENDPOINT requires a SEND/GRANT endpoint cap: a RECV-only
     // derived cap is refused, a non-endpoint cap is refused.
     {
@@ -76,11 +76,11 @@ pub(crate) unsafe fn run() {
         check(!is_err(ep_ro), "deleg_faultep_derive_ro");
         let nf_sh = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
         check(!is_err(nf_sh), "deleg_faultep_notif");
-        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_d, ep_ro) == ERR_MISSING_CAPABILITY,
+        check(invoke1(inv(tcb_slot(tid_d), TCB_SET_FAULT_ENDPOINT), ep_ro) == ERR_MISSING_CAPABILITY,
               "deleg_faultep_ro_refused");
-        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_d, nf_sh) == ERR_INVALID_CAPABILITY,
+        check(invoke1(inv(tcb_slot(tid_d), TCB_SET_FAULT_ENDPOINT), nf_sh) == ERR_INVALID_CAPABILITY,
               "deleg_faultep_non_ep_refused");
-        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_d, ep_d) == 0,
+        check(invoke1(inv(tcb_slot(tid_d), TCB_SET_FAULT_ENDPOINT), ep_d) == 0,
               "deleg_faultep_full_ok");
         let _ = invoke0(inv(nf_sh, CAP_DELETE));
         // NOTE: ep_ro is a derived cap on the SAME Endpoint object as ep_d;
@@ -97,21 +97,21 @@ pub(crate) unsafe fn run() {
     // TCB_READ_REGS reads the saved register context; TCB_WRITE_REGS edits it.
     let tw = if cfg!(target_arch = "x86_64") { 22 } else if cfg!(target_arch = "riscv64") { 35 } else { 36 };
     for i in 0..64 { REG_BUF[i] = 0; }
-    let rn = invoke3(inv_root(TCB_READ_REGS), tid_d, (&raw mut REG_BUF) as u64, tw);
+    let rn = invoke2(inv(tcb_slot(tid_d), TCB_READ_REGS), (&raw mut REG_BUF) as u64, tw);
     let nr_ok = if cfg!(target_arch = "x86_64") { REG_BUF[arch::TF_RET] == 0xE0 } else { true };
     check(rn == tw && nr_ok && REG_BUF[arch::TF_ARG0] == 0, "read_regs");
     REG_BUF[arch::TF_RET] = 0x4321;
-    let wn = invoke3(inv_root(TCB_WRITE_REGS), tid_d, (&raw const REG_BUF) as u64, tw);
+    let wn = invoke2(inv(tcb_slot(tid_d), TCB_WRITE_REGS), (&raw const REG_BUF) as u64, tw);
     check(wn == tw, "write_regs");
     check(sys1(SYS_REPLY, 0) == 0, "deleg_reply_resume");
     let dn2 = sys4(SYS_RECVV, ep_d_id, (&raw mut dfw) as u64, 8, (&raw mut dbadge) as u64) as usize;
     check(dn2 == 4 && dfw[0] == TF_EVENT_SYSCALL, "deleg_second_is_syscall");
     check(dbadge == tid_d, "deleg_second_badge_tid");
     for i in 0..64 { REG_BUF[i] = 0; }
-    check(invoke3(inv_root(TCB_READ_REGS), tid_d, (&raw mut REG_BUF) as u64, tw) == tw, "read_regs_second");
+    check(invoke2(inv(tcb_slot(tid_d), TCB_READ_REGS), (&raw mut REG_BUF) as u64, tw) == tw, "read_regs_second");
     check(REG_BUF[arch::TF_ARG0] == 0x4321, "deleg_return_rewritten_by_write_regs");
     check(sys1(SYS_REPLY, 0) == 0, "deleg_reply_second");
-    check(invoke1(inv_root(TCB_TASK_KILL), tid_d) == 0, "deleg_thread_kill");
+    check(invoke0(inv(tcb_slot(tid_d), TCB_TASK_KILL)) == 0, "deleg_thread_kill");
 
 
     // 10b) SYS_REPLY_RECV_REGS: one syscall writes the replied task's TCB
@@ -122,15 +122,15 @@ pub(crate) unsafe fn run() {
         let ep_r_id = invoke0(inv(ep_r, CAP_OBJID));
         let tid_r = new_thread(deleg_syscall_guest as usize as u64);
         check(wait_blocked(tid_r), "rrregs_thread_parked");
-        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_r, ep_r) == 0, "rrregs_bind_faultep");
-        check(invoke2(inv_root(TCB_SET_DELEGATE), tid_r, 1) == 0, "rrregs_bind_delegate");
+        check(invoke1(inv(tcb_slot(tid_r), TCB_SET_FAULT_ENDPOINT), ep_r) == 0, "rrregs_bind_faultep");
+        check(invoke1(inv(tcb_slot(tid_r), TCB_SET_DELEGATE), 1) == 0, "rrregs_bind_delegate");
         thread_unpark(tid_r);
         let mut out = [0u64; 10];
         let mut b = 0u64;
         let n1 = sys4(SYS_RECVV, ep_r_id, (&raw mut out) as u64, 8, (&raw mut b) as u64) as usize;
         check(n1 == 4 && out[0] == TF_EVENT_SYSCALL && b == tid_r, "rrregs_first_event");
         for i in 0..64 { REG_BUF[i] = 0; }
-        let rn1 = invoke3(inv_root(TCB_READ_REGS), tid_r, (&raw mut REG_BUF) as u64, tw);
+        let rn1 = invoke2(inv(tcb_slot(tid_r), TCB_READ_REGS), (&raw mut REG_BUF) as u64, tw);
         check(rn1 == tw, "rrregs_read_regs");
         REG_BUF[arch::TF_RET] = 0x4321;
         let mut out2 = [0u64; 10];
@@ -141,12 +141,12 @@ pub(crate) unsafe fn run() {
         check(out2[0] == TF_EVENT_SYSCALL, "rrregs_second_event_kind");
         check(out2[8] == tid_r, "rrregs_second_event_badge");
         for i in 0..64 { REG_BUF[i] = 0; }
-        check(invoke3(inv_root(TCB_READ_REGS), tid_r, (&raw mut REG_BUF) as u64, tw) == tw,
+        check(invoke2(inv(tcb_slot(tid_r), TCB_READ_REGS), (&raw mut REG_BUF) as u64, tw) == tw,
               "rrregs_read_regs_second");
         check(REG_BUF[arch::TF_ARG0] == 0x4321, "rrregs_register_write_back_visible");
         // Finish the second event with a plain reply (no register write-back).
         check(sys1(SYS_REPLY, 0) == 0, "rrregs_final_reply");
-        check(invoke1(inv_root(TCB_TASK_KILL), tid_r) == 0, "rrregs_thread_kill");
+        check(invoke0(inv(tcb_slot(tid_r), TCB_TASK_KILL)) == 0, "rrregs_thread_kill");
         let _ = invoke0(inv(ep_r, CAP_DELETE));
     }
 
@@ -159,18 +159,18 @@ pub(crate) unsafe fn run() {
         let ep_t_id = invoke0(inv(ep_t, CAP_OBJID));
         let tid_w = new_thread(deleg_syscall_guest as usize as u64);
         check(wait_blocked(tid_w), "setdeleg_thread_parked");
-        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_w, ep_t) == 0, "setdeleg_bind_faultep");
-        check(invoke2(inv_root(TCB_SET_DELEGATE), tid_w, 1) == 0, "setdeleg_on");
+        check(invoke1(inv(tcb_slot(tid_w), TCB_SET_FAULT_ENDPOINT), ep_t) == 0, "setdeleg_bind_faultep");
+        check(invoke1(inv(tcb_slot(tid_w), TCB_SET_DELEGATE), 1) == 0, "setdeleg_on");
         thread_unpark(tid_w);
         let mut w = [0u64; 8];
         let mut b = 0u64;
         let n = sys4(SYS_RECVV, ep_t_id, (&raw mut w) as u64, 8, (&raw mut b) as u64) as usize;
         check(n == 4 && w[0] == TF_EVENT_SYSCALL && b == tid_w, "setdeleg_event");
         for i in 0..64 { REG_BUF[i] = 0; }
-        let _ = invoke3(inv_root(TCB_READ_REGS), tid_w, (&raw mut REG_BUF) as u64, tw);
+        let _ = invoke2(inv(tcb_slot(tid_w), TCB_READ_REGS), (&raw mut REG_BUF) as u64, tw);
         REG_BUF[arch::TF_RET] = 0x7777;
-        let _ = invoke3(inv_root(TCB_WRITE_REGS), tid_w, (&raw const REG_BUF) as u64, tw);
-        check(invoke2(inv_root(TCB_SET_DELEGATE), tid_w, 0) == 0, "setdeleg_off");
+        let _ = invoke2(inv(tcb_slot(tid_w), TCB_WRITE_REGS), (&raw const REG_BUF) as u64, tw);
+        check(invoke1(inv(tcb_slot(tid_w), TCB_SET_DELEGATE), 0) == 0, "setdeleg_off");
         check(sys1(SYS_REPLY, 0) == 0, "setdeleg_reply");
         // The guest now loops on SYS_YIELD: with delegation off those yield
         // syscalls are dispatched by the kernel, so no kind-3 event arrives.
@@ -186,7 +186,7 @@ pub(crate) unsafe fn run() {
             if spins > 200 && extra > 0 { break; }
         }
         check(extra == 0, "setdeleg_off_no_more_events");
-        check(invoke1(inv_root(TCB_TASK_KILL), tid_w) == 0, "setdeleg_thread_kill");
+        check(invoke0(inv(tcb_slot(tid_w), TCB_TASK_KILL)) == 0, "setdeleg_thread_kill");
         let _ = invoke0(inv(ep_t, CAP_DELETE));
     }
 
@@ -199,7 +199,7 @@ pub(crate) unsafe fn run() {
     let ep_f_id = invoke0(inv(ep_f, CAP_OBJID));
     let tid_f = new_thread(deleg_fault_guest as usize as u64);
     check(wait_blocked(tid_f), "fault_thread_parked");
-    check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_f, ep_f) == 0, "fault_bind_faultep");
+    check(invoke1(inv(tcb_slot(tid_f), TCB_SET_FAULT_ENDPOINT), ep_f) == 0, "fault_bind_faultep");
     thread_unpark(tid_f);
     let mut ffw = [0u64; 8];
     let mut fbadge = 0u64;
@@ -209,13 +209,13 @@ pub(crate) unsafe fn run() {
     check(ffw[2] != 0, "fault_event_pc");
     check(fbadge == tid_f, "fault_event_badge_tid");
     for i in 0..64 { REG_BUF[i] = 0; }
-    let frn = invoke3(inv_root(TCB_READ_REGS), tid_f, (&raw mut REG_BUF) as u64, tw);
+    let frn = invoke2(inv(tcb_slot(tid_f), TCB_READ_REGS), (&raw mut REG_BUF) as u64, tw);
     check(frn == tw && REG_BUF[arch::TF_PC] != 0, "fault_read_regs_pc");
     let mut fi = [0u64; 3];
-    let finfo = invoke2(inv_root(TCB_FAULT_INFO), tid_f, fi.as_mut_ptr() as u64);
+    let finfo = invoke1(inv(tcb_slot(tid_f), TCB_FAULT_INFO), fi.as_mut_ptr() as u64);
     check(finfo == 1 && fi[0] == arch::UNMAPPED_VA && fi[1] != 0, "fault_info");
     check(thread_state(tid_f) == TASK_BLOCKED, "fault_task_state");
-    check(invoke1(inv_root(TCB_TASK_KILL), tid_f) == 0, "fault_task_kill");
+    check(invoke0(inv(tcb_slot(tid_f), TCB_TASK_KILL)) == 0, "fault_task_kill");
     let _ = invoke0(inv(ep_f, CAP_DELETE));
 
 
@@ -237,7 +237,7 @@ pub(crate) unsafe fn run() {
         // The child needs its own cap to the CNode: copy it into the child
         // table (CNODE_COPY/MINT use the CNode cap slot of the caller, and the
         // child thread has a separate capability table).
-        let cn_child = invoke3(inv(cn_auth, CAP_COPY), tda, R_READ | R_WRITE | R_GRANT, 0);
+        let cn_child = cap_copy_to(tda, cn_auth, R_READ | R_WRITE | R_GRANT, 0, u64::MAX);
         check(!is_err(cn_child), "dauth_cnode_grant_child");
         SHARED_BUF[0] = cn_child;
         thread_unpark(tda);
@@ -248,7 +248,7 @@ pub(crate) unsafe fn run() {
         check(SHARED_BUF[2] == 1 && ep_victim_id != 0, "dauth_child_created");
         // The parent holds no direct cap to the endpoint: find it in its table
         // -> must not be found.
-        check(invoke3(inv_root(CAP_FIND), 0, ep_victim_id, 0) == ERR_FAILED_LOOKUP, "dauth_parent_has_no_direct_cap");
+        check(invoke3(inv(SELF_TCB, CAP_FIND), 0, ep_victim_id, 0) == ERR_FAILED_LOOKUP, "dauth_parent_has_no_direct_cap");
         // The parent has no Endpoint cap to delete: only caps authorize deletion
         // (seL4 CNode_Delete needs the capability itself; a guessed object id
         // cannot reach it). The CNode-held cap can be deleted through the CNode.
@@ -262,7 +262,7 @@ pub(crate) unsafe fn run() {
         let ep_own2_id = invoke0(inv(ep_own2, CAP_OBJID));
         check(!is_err(ep_own2) && !is_err(ep_own2_id), "dauth_endpoint");
         check(!is_err(invoke0(inv(ep_own2, CAP_DELETE))), "dauth_holder_ok");
-        let _ = invoke1(inv_root(TCB_TASK_KILL), tda);
+        let _ = invoke0(inv(tcb_slot(tda), TCB_TASK_KILL));
     }
 
 
@@ -280,8 +280,8 @@ pub(crate) unsafe fn run() {
         let ep_fc = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
         let ep_fc_id = invoke0(inv(ep_fc, CAP_OBJID));
         check(!is_err(ep_fc) && !is_err(ep_fc_id), "faultclass_bind_objs");
-        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), t_fc, ep_fc) == 0, "faultclass_bind_faultep");
-        check(invoke1(inv_root(TCB_TASK_START), t_fc) == 1, "faultclass_start");
+        check(invoke1(inv(tcb_slot(t_fc), TCB_SET_FAULT_ENDPOINT), ep_fc) == 0, "faultclass_bind_faultep");
+        check(invoke0(inv(tcb_slot(t_fc), TCB_TASK_START)) == 1, "faultclass_start");
         let mut fc_w = [0u64; 8];
         let mut fc_b = 0u64;
         let fc_n = sys4(SYS_RECVV, ep_fc_id, (&raw mut fc_w) as u64, 8, (&raw mut fc_b) as u64) as usize;
@@ -289,7 +289,7 @@ pub(crate) unsafe fn run() {
         check(fc_w[0] == 1 || fc_w[0] == 2, "faultclass_event_type");
         check(fc_b == t_fc, "faultclass_event_badge");
         check(thread_state(t_fc) == TASK_BLOCKED, "faultclass_parked");
-        check(invoke1(inv_root(TCB_TASK_KILL), t_fc) == 0, "faultclass_kill");
+        check(invoke0(inv(tcb_slot(t_fc), TCB_TASK_KILL)) == 0, "faultclass_kill");
         let _ = invoke0(inv(vs_fc, CAP_DELETE));
         let _ = invoke0(inv(ep_fc, CAP_DELETE));
         let _ = name;
@@ -305,16 +305,16 @@ pub(crate) unsafe fn run() {
     let tmp_id = invoke0(inv(tmp, CAP_OBJID));
     let nd = invoke0(inv(tmp, CAP_DELETE));
     check(nd >= 1, "obj_destroy_revokes_caps");
-    check(invoke3(inv_root(CAP_FIND), 0, tmp_id, 0) == ERR_FAILED_LOOKUP, "destroyed_cap_gone");
+    check(invoke3(inv(SELF_TCB, CAP_FIND), 0, tmp_id, 0) == ERR_FAILED_LOOKUP, "destroyed_cap_gone");
 
 
     // 14) Scheduler: priority + kill.
     let tid_s = new_thread(idle_loop as usize as u64);
     check(wait_blocked(tid_s), "sched_thread_parked");
-    check(invoke2(inv_root(TCB_SET_PRIORITY), tid_s, 200) == 0, "set_priority");
+    check(invoke1(inv(tcb_slot(tid_s), TCB_SET_PRIORITY), 200) == 0, "set_priority");
     thread_unpark(tid_s);
     sys1(SYS_SLEEP, 3);
-    check(invoke1(inv_root(TCB_TASK_KILL), tid_s) == 0, "priority_thread_kill");
+    check(invoke0(inv(tcb_slot(tid_s), TCB_TASK_KILL)) == 0, "priority_thread_kill");
 
 
     // 15) Ownership gates: cross-task control from a child is denied.
@@ -325,10 +325,10 @@ pub(crate) unsafe fn run() {
     SHARED_WORD = ep_ownid;
     let town = new_thread(attack_thread as usize as u64);
     check(wait_blocked(town), "attack_thread_parked");
-    let _ = invoke3(inv(ep_own, CAP_COPY), town, R_SEND, 0);
+    let _ = cap_copy_to(town, ep_own, R_SEND, 0, u64::MAX);
     thread_unpark(town);
     let res = recv1(ep_ownid);
     check(res == 0x600D, "cross_task_control_denied");
-    let _ = invoke1(inv_root(TCB_TASK_KILL), town);
+    let _ = invoke0(inv(tcb_slot(town), TCB_TASK_KILL));
 
 }

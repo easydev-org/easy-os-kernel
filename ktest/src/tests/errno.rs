@@ -26,10 +26,10 @@ pub(crate) unsafe fn run() {
         // Range error: batch retype count above the table bound.
         let ut_err = alloc_untyped(2);
         check(!is_err(ut_err), "errno_untyped");
-        check(invoke4(inv(ut_err, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 1_000_000)
+        check(retype(ut_err, 0, RT_FRAME, 12, 1_000_000)
               == ERR_RANGE_ERROR, "errno_range_error");
         // Range error: batch retype past the untyped's end.
-        check(invoke4(inv(ut_err, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_FRAME, FRAME_SIZE_4K, 2)
+        check(retype(ut_err, FRAME_SIZE_4K, RT_FRAME, 12, 2)
               == ERR_RANGE_ERROR, "errno_untyped_out_of_range");
         // Invalid state: reply with no pending Call.
         check(sys1(SYS_REPLY, 0) == ERR_INVALID_STATE, "errno_invalid_state");
@@ -41,7 +41,7 @@ pub(crate) unsafe fn run() {
         SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
         let tw2 = new_thread(wait_notif_thread as usize as u64);
         check(wait_blocked(tw2), "errno_notif_abort_parked");
-        let c2 = invoke3(inv(nf_ab2, CAP_COPY), tw2, R_RECV, 0);
+        let c2 = cap_copy_to(tw2, nf_ab2, R_RECV, 0, u64::MAX);
         check(!is_err(c2), "errno_notif_abort_copy");
         SHARED_WORD = c2;
         thread_unpark(tw2);
@@ -51,15 +51,15 @@ pub(crate) unsafe fn run() {
         spins2 = 0;
         while SHARED_BUF[7] == 0 && spins2 < 200_000 { sys0(SYS_YIELD); spins2 += 1; }
         check(SHARED_BUF[6] == ERR_REVOKED, "errno_revoked");
-        let _ = invoke1(inv_root(TCB_TASK_KILL), tw2);
+        let _ = invoke0(inv(tcb_slot(tw2), TCB_TASK_KILL));
         // DeleteFirst: copying into an occupied destination slot.
         let ep_e2 = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
         check(!is_err(ep_e2), "errno_delete_first_ep");
-        check(invoke4(inv(ep_err, CAP_COPY), me, R_SEND, 0, 250) == ERR_DELETE_FIRST,
+        check(cap_copy(ep_err, R_SEND, 0, 250) == ERR_DELETE_FIRST,
               "errno_delete_first");
         // Alignment error: mapping a 2 MiB frame at a misaligned VA.
         let ut_al = alloc_untyped(512);
-        let f2_al = invoke4(inv(ut_al, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_2M, 0);
+        let f2_al = retype(ut_al, 0, RT_FRAME, 21, 1);
         check(!is_err(f2_al), "errno_align_frame");
         let vs_al = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
         check(!is_err(vs_al), "errno_align_vspace");

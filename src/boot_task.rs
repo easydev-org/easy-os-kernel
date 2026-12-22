@@ -33,10 +33,17 @@ fn puts(s: &str) { crate::serial::write_str(s); }
 /// ```
 pub const BOOTINFO_MAGIC: u64 = 0x424f_4f54_494e_464f; // "BOOTINFO"
 
-pub const SLOT_ROOT: usize = 1;
+/// seL4 boot convention: the initial CSpace carries the IRQControl capability
+/// (no "Root" cap exists; task/object authority comes from real object caps).
+pub const SLOT_IRQCONTROL: usize = 1;
+pub const SLOT_ROOT: usize = SLOT_IRQCONTROL;
 pub const SLOT_UNTYPED: usize = 2;
 pub const SLOT_ARCHIVE: usize = 3;
-pub const SLOT_FIRST_FREE: usize = 4;
+/// The root task's own TCB / VSpace / CNode-root capabilities.
+pub const SLOT_TCB: usize = 4;
+pub const SLOT_VSPACE: usize = 5;
+pub const SLOT_CNODE: usize = 6;
+pub const SLOT_FIRST_FREE: usize = 7;
 
 /// Create the boot untyped over the kernel's remaining free RAM and grant it
 /// (+ Root, + archive region) to task `t`, plus the read-only bootinfo page.
@@ -49,6 +56,27 @@ pub fn grant_root_caps(
 ) -> bool {
     let root_cr3 = crate::sched::task_space_root(t);
     if root_cr3 == 0 { return false; }
+
+    // ---- 0. Per-task CSpace root CNode (seL4: every TCB's CSpace is a CNode) ----
+    // The root task gets its own 512-slot CNode object; its CSpace root is that
+    // CNode and a capability to it is installed at SLOT_CNODE.
+    let root_cnode = match crate::sched::task_cspace_of(t) {
+        Some(id) => id,
+        None => match crate::object::create_full(crate::object::ObjType::CNode, 0, 0) {
+            Some(id) => {
+                if let Some(ct) = crate::object::cnode_table(id) { ct.set_bits(12); }
+                crate::sched::set_task_cspace_existing(t, id);
+                let _ = crate::sched::give_cap_at(t, 0, ObjKind::ClockPage, Rights::READ, 0);
+                id
+            }
+            None => { puts("[mk]   root CNode alloc failed\n"); return false; }
+        },
+    };
+    if crate::sched::give_cap_at(t, SLOT_CNODE, ObjKind::CNode(root_cnode),
+        Rights::READ | Rights::WRITE | Rights::GRANT, 0).is_none() {
+        puts("[mk]   root CNode cap grant failed\n");
+        return false;
+    }
 
     // ---- 1. Boot untyped over the largest free RAM run ----
     // Keep a kernel-private PMM reserve: the kernel still allocates page-table
@@ -101,12 +129,31 @@ pub fn grant_root_caps(
     crate::serial::write_u32(SLOT_UNTYPED as u32);
     puts("\n");
 
-    // ---- 2. Root capability (authorizes kernel-root invocations) ----
+    // ---- 2. IRQControl capability (seL4 boot CSpace convention) ----
     if crate::sched::give_cap_at(
-        t, SLOT_ROOT, ObjKind::Root,
+        t, SLOT_IRQCONTROL, ObjKind::IrqControl,
         Rights::READ | Rights::WRITE | Rights::GRANT, 0).is_none() {
-        puts("[mk]   root cap grant failed\n");
+        puts("[mk]   irqcontrol cap grant failed\n");
         return false;
+    }
+
+    // ---- 2b. Self TCB + VSpace capabilities (seL4: a thread's TCB/VSpace are
+    // capabilities, not ambient identity) ----
+    if let Some(tcb) = crate::object::create_full(crate::object::ObjType::Tcb, 0, 0) {
+        crate::object::tcb_set_tid(tcb, t as i16);
+        let _ = crate::object::tcb_set_space(tcb, root_cr3, root_cnode);
+        let _ = crate::sched::give_cap_at(t, SLOT_TCB, ObjKind::Tcb(tcb),
+            Rights::READ | Rights::WRITE | Rights::GRANT, 0);
+        let _ = crate::sched::give_cap_at(t, 60, ObjKind::Tcb(tcb),
+            Rights::READ | Rights::WRITE | Rights::GRANT, 0);
+        let _ = crate::sched::give_cap_at(t, 3800 + t, ObjKind::Tcb(tcb),
+            Rights::READ | Rights::WRITE | Rights::GRANT, 0);
+        let _ = crate::sched::give_cap_at(t, 61, ObjKind::CNode(root_cnode),
+            Rights::READ | Rights::WRITE | Rights::GRANT, 0);
+    }
+    if let Some(vs) = crate::object::create_vspace_for_root(root_cr3) {
+        let _ = crate::sched::give_cap_at(t, SLOT_VSPACE, ObjKind::VSpace(vs),
+            Rights::READ | Rights::WRITE | Rights::GRANT, 0);
     }
 
     // ---- 3. Boot archive SharedRegion (if cpio initramfs) ----
@@ -132,18 +179,8 @@ pub fn grant_root_caps(
         }
     }
 
-    // ---- 4. Root service endpoints expected by easyrt's init (5 endpoints) ----
-    // In seL4 these would be retyped out of the root's untyped; for the ABI the
-    // kernel still mints them from its own reserved pool and installs them in
-    // the root task's CSpace after the fixed slots. They are ordinary Endpoint
-    // capabilities (granted, revocable, transferable).
-    for _ in 0..5 {
-        if let Some(id) = crate::object::create(crate::object::ObjType::Endpoint) {
-            let _ = crate::sched::give_cap(t, ObjKind::Endpoint(id),
-                Rights::SEND | Rights::RECV | Rights::GRANT, 0);
-        }
-    }
-    puts("[mk]   granted root task service endpoint caps\n");
+    // seL4 model: the kernel does not pre-create any service endpoints; the
+    // root task retypes its own objects from the boot untyped.
 
     // ---- 5. Bootinfo page at user::STARTUP_VA (read-only) ----
     if let Some(frame) = crate::pmm::alloc_frame() {
@@ -164,6 +201,9 @@ pub fn grant_root_caps(
             let (free, total) = crate::pmm::stats();
             *p.add(11) = (total.saturating_sub(free) as u64) * crate::pmm::FRAME_SIZE as u64;
             *p.add(12) = (free as u64) * crate::pmm::FRAME_SIZE as u64;
+            *p.add(13) = SLOT_TCB as u64;
+            *p.add(14) = SLOT_VSPACE as u64;
+            *p.add(15) = SLOT_CNODE as u64;
         }
         let va = crate::user::STARTUP_VA;
         crate::arch::map_page(root_cr3, va, frame,
