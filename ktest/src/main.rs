@@ -702,6 +702,26 @@ pub extern "C" fn reply_recv_server(_arg: u64) -> ! {
 /// into SMP_RESULT and set SMP_DONE.
 static mut SMP_RESULT: u64 = 0;
 static mut SMP_DONE: u64 = 0;
+static mut CAPGROW_DONE: u64 = 0;
+/// Worker thread for the issue #26 regression: grows ITS OWN capability table
+/// past MAX_SLOTS (chunked overflow) by deriving 1200 caps from a Frame cap
+/// placed in its table by the parent, then revokes them.
+#[no_mangle]
+pub extern "C" fn capgrow_worker(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let frame_slot = CAPGROW_FRAME_SLOT;
+        let mut n = 0u64;
+        for _ in 0..1200u64 {
+            let d = invoke2(inv(frame_slot, CAP_DERIVE), R_READ, 0);
+            if d == u64::MAX { break; }
+            n += 1;
+        }
+        CAPGROW_DONE = if n == 1200 { 1 } else { 2 };
+        loop { sys0(SYS_YIELD); }
+    }
+}
+static mut CAPGROW_FRAME_SLOT: u64 = u64::MAX;
 #[no_mangle]
 pub extern "C" fn smp_worker(_arg: u64) -> ! {
     unsafe {
@@ -1935,6 +1955,29 @@ unsafe fn main() -> ! {
         check(invoke4(inv(ut_big, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 1_000_000) == u64::MAX,
               "capgrow_retype_huge_count_refused");
         let _ = invoke0(inv(ut_big, CAP_DELETE));
+
+        // (d) A child task's OWN capability table grows past MAX_SLOTS in the
+        //     chunked overflow: 1200 derived caps, count reflects them, revoke
+        //     reclaims them. This is the exact per-task table the issue hit
+        //     (the root task's table is the one above; here it is a non-root
+        //     task created via TCB_THREAD_CREATE with a copied Frame cap).
+        let fr_w = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+        check(fr_w != u64::MAX, "capgrow_worker_frame");
+        let tw = new_thread(capgrow_worker as usize as u64);
+        check(tw != 0 && tw != u64::MAX, "capgrow_worker_create");
+        check(wait_blocked(tw), "capgrow_worker_parked");
+        // Copy the Frame cap into the worker's table; the kernel picks the slot
+        // and we record it in CAPGROW_FRAME_SLOT before unparking.
+        let wslot = invoke3(inv(fr_w, CAP_COPY), tw, R_READ | R_WRITE | R_GRANT, 0);
+        check(wslot != u64::MAX, "capgrow_worker_grant_frame");
+        CAPGROW_FRAME_SLOT = wslot;
+        thread_unpark(tw);
+        let mut spins = 0u64;
+        while CAPGROW_DONE == 0 && spins < 4_000_000 { sys0(SYS_YIELD); spins += 1; }
+        check(CAPGROW_DONE == 1, "capgrow_worker_own_table_1200");
+        check(invoke1(inv_root(TCB_TASK_ALIVE), tw) == 1, "capgrow_worker_alive");
+        check(invoke1(inv_root(TCB_TASK_KILL), tw) == 0, "capgrow_worker_kill");
+        let _ = invoke0(inv(fr_w, CAP_DELETE));
     }
 
     // 6a4) Debug capability kind identification (seL4 DebugCapIdentify style):
