@@ -1169,7 +1169,10 @@ pub fn thread_create(parent: usize, entry: u64, stack_top: u64, arg: u64) -> Opt
     t.blk_kind = 0;
     t.parent = parent as i16;
     t.pref_cpu = crate::smp::this_cpu() as u8;
-    let (kphys, ktop) = alloc_kstack().expect("kstack alloc");
+    let (kphys, ktop) = match alloc_kstack() {
+        Some(v) => v,
+        None => { t.state = ST_UNUSED; return None; }
+    };
     init_task_kstack(t, kphys, ktop);
     t.caps.mint(ObjKind::ClockPage, Rights::READ, 0);
     inherit_root_cap(t, parent);
@@ -1200,7 +1203,10 @@ pub fn create_task_in_space(parent: usize, root: u64, entry: u64, stack_top: u64
     t.blk_kind = 0;
     t.parent = parent as i16;
     t.pref_cpu = crate::smp::this_cpu() as u8;
-    let (kphys, ktop) = alloc_kstack().expect("kstack alloc");
+    let (kphys, ktop) = match alloc_kstack() {
+        Some(v) => v,
+        None => { t.state = ST_UNUSED; return None; }
+    };
     init_task_kstack(t, kphys, ktop);
     t.caps.mint(ObjKind::ClockPage, Rights::READ, 0);
     inherit_root_cap(t, parent);
@@ -1289,7 +1295,10 @@ pub fn spawn_from_segments(parent: usize, entry: u64, stack_top: u64, segs: &[Se
     t.parent = parent as i16;
     t.pref_cpu = crate::smp::this_cpu() as u8;
     // Kernel stack is carved from PMM (untyped-managed memory) at creation.
-    let (kphys, ktop) = alloc_kstack().expect("kstack alloc");
+    let (kphys, ktop) = match alloc_kstack() {
+        Some(v) => v,
+        None => { t.state = ST_UNUSED; paging::free_user_space(pml4); return None; }
+    };
     init_task_kstack(t, kphys, ktop);
     t.caps.mint(ObjKind::ClockPage, Rights::READ, 0);
     inherit_root_cap(t, parent);
@@ -1338,7 +1347,10 @@ fn spawn_opts_parent(parent: usize, image: &[u8], run: bool) -> Option<usize> {
     t.pref_cpu = crate::smp::this_cpu() as u8;
     // Kernel stack carved from PMM (untyped-managed memory) at creation, so a
     // task consumes real memory rather than a slot in a pre-committed array.
-    let (kphys, ktop) = alloc_kstack().expect("kstack alloc");
+    let (kphys, ktop) = match alloc_kstack() {
+        Some(v) => v,
+        None => { t.state = ST_UNUSED; paging::free_user_space(pml4); return None; }
+    };
     init_task_kstack(t, kphys, ktop);
     // Every task gets a READ-only capability to the shared clock page.
     t.caps.mint(ObjKind::ClockPage, Rights::READ, 0);
