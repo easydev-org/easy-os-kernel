@@ -13,8 +13,9 @@ pub(crate) mod stubs;
 pub mod vmm;
 pub mod stage2;
 pub mod iommu;
+pub mod acpi;
 
-pub use stubs::{gdt, idt, ioapic, acpi, vmx, arch_asm};
+pub use stubs::{gdt, idt, ioapic, vmx, arch_asm};
 pub(crate) mod impl_arch;
 pub use impl_arch::Riscv64;
 

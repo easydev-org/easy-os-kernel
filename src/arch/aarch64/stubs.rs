@@ -34,10 +34,6 @@ pub mod ioapic {
     pub fn route(gsi: u32, _vector: u8) -> bool { crate::arch::aarch64::timer::gic_route(gsi) }
 }
 
-pub mod acpi {
-    pub fn init(_rsdp: u64) -> bool { false }
-}
-
 pub mod vmx {
     pub fn init() -> bool { false }
 }

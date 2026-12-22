@@ -164,6 +164,14 @@ authority-model alignment with seL4 in the kernel repository, verified by
   GICv2 SPI enable (`gic_route`) with SPI delivery to the bound Notification in
   `irq_handler_arm`, riscv64 PLIC (`src/arch/riscv64/plic.rs`) enable/claim/
   complete with machine-external-interrupt (MEI) delivery.
+- **aarch64 / riscv64 platform topology from the device tree** (the ARM/RISC-V
+  ACPI-equivalent platform tables): new `src/arch/{aarch64,riscv64}/acpi.rs`
+  walks the DTB with a node stack and exposes the same `Topology` /
+  `probe_topology` / `topo_count` / `topo_ids` / `topo_lapic_base` /
+  `parse_dmar` API as x86 ACPI: CPU count + ids (`cpu@N` reg), GIC/PLIC
+  distributor base, UART, RTC and PSCI node addresses, logged at boot
+  (`DT: cpus=2 gicd=...`). Shared core code now sees a uniform topology API
+  across x86 (ACPI MADT/DMAR) and aarch64/riscv64 (device tree).
 - **aarch64 / riscv64 IOMMU DMA domains**: `src/arch/aarch64/iommu.rs`
   (SMMUv3-style STE table per StreamID + stage-2 I/O page tables) and
   `src/arch/riscv64/iommu.rs` (context table per device id + Sv39x4 G-stage
@@ -193,7 +201,8 @@ authority-model alignment with seL4 in the kernel repository, verified by
   IORT / device tree (the STE/context tables and DMA-domain capability are
   done on all three architectures; QEMU virt/microvm has no emulated IOMMU,
   so the hardware register path is verified only by the software table checks
-  in ktest).
+  in ktest). ACPI on aarch64/riscv64 is represented by the device tree
+  topology parser (ARM virt boots from DT, not ACPI).
 - IOMMU platform wiring / ACPI for aarch64/riscv64; stage-2 translation
   object models are done on all three architectures (x86 EPT, aarch64 VTTBR_EL2,
   riscv64 hgatp Sv39x4).
@@ -205,8 +214,8 @@ authority-model alignment with seL4 in the kernel repository, verified by
   convenience path still allocates intermediate tables implicitly. A full
   split where every lower table is only reachable through a PageTable cap is
   the remaining follow-up.
-- Architecture full bring-up parity for aarch64/riscv64 (SBI timer/IPI calls,
-  ACPI on arm/rv; aarch64 supports GICv2 and GICv3, riscv64 runs M-mode
-  CLINT/PLIC).
+- Architecture full bring-up parity for aarch64/riscv64: SBI timer/IPI calls
+  (riscv64 currently drives CLINT/PLIC directly in M-mode), and ACPI tables
+  on ARM/RISC-V servers (QEMU virt uses DT, parsed by `arch/*/acpi.rs`).
 - Update `easy-os-easyrt` / userland to the new bootinfo + Root-cap ABI
   (kernel no longer honours the `0xffffffff` magic root slot).
