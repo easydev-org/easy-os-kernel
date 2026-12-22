@@ -27,9 +27,37 @@ semantics are unchanged.
 ## Calling convention (5 argument registers)
 
 - **x86_64**: `int $0x80`; `rax` = number, `rdi, rsi, rdx, r10, r8` = a0..a4,
-  result in `rax` (`u64::MAX` = error).
+  result in `rax`.
 - **aarch64**: `svc #0`; `x8` = number, `x0..x4` = a0..a4, result in `x0`.
 - **riscv64**: `ecall`; `a7` = number, `a0..a4` = a0..a4, result in `a0`.
+
+## Structured errors (ABI v2)
+
+A failing operation returns a **tagged error word**:
+`bits 63..32 = 0xE000_0000` (`ERR_TAG`), `bits 31..0 = code`. Successful
+results are untagged, so `is_err(v)` (`(v & 0xFFFF_FFFF_0000_0000) ==
+0xE000_0000_0000_0000`) distinguishes errors from any ordinary value.
+
+| Code | Name | Meaning |
+|---|---|---|
+| 1 | `ERR_INVALID_ARGUMENT` | malformed argument |
+| 2 | `ERR_INVALID_CAPABILITY` | slot empty / wrong object kind |
+| 3 | `ERR_MISSING_CAPABILITY` | capability lacks the required right / authority |
+| 4 | `ERR_FAILED_LOOKUP` | bad user pointer, absent object / mapping |
+| 5 | `ERR_RANGE_ERROR` | index/count/offset out of range |
+| 6 | `ERR_ALIGNMENT_ERROR` | address/offset not aligned to the object size |
+| 7 | `ERR_OUT_OF_MEMORY` | object table / untyped / page-table allocation failed |
+| 8 | `ERR_TRUNCATED` | output truncated |
+| 9 | `ERR_NOT_SUPPORTED` | unknown syscall/method or unsupported on this target |
+| 10 | `ERR_REVOKED` | peer/object destroyed while waiting |
+| 11 | `ERR_TIMEOUT` | Call deadline elapsed |
+| 12 | `ERR_PEER_DIED` | Call's server died before replying |
+| 13 | `ERR_INVALID_STATE` | operation invalid in the current object/task state |
+| 14 | `ERR_DELETE_FIRST` | destination slot/object already occupied |
+
+`u64::MAX` remains an **input sentinel** only where an optional capability or
+bound is passed (e.g. `SYS_SEND` cap slot, "any id" for `CAP_FIND`, "clear"
+for endpoint binding); it is never a failure return.
 
 ## Core syscalls
 
@@ -41,14 +69,13 @@ semantics are unchanged.
 | 4 | `SYS_SLEEP` | a0=ticks | 0 |
 | 5 | `SYS_SEND` | a0=ep, a1=word, a2=cap slot or `u64::MAX` | 0 |
 | 7 | `SYS_CALL` | a0=send_ep, a1=reply_ep, a2=word | reply word |
-| 8 | `SYS_REPLY` | a0=word | 0 / `u64::MAX` |
+| 8 | `SYS_REPLY` | a0=word | 0 / `ERR_INVALID_STATE` |
 | 9 | `SYS_REPLY_RECV` | a0=ep, a1=word | reply / recv result |
 | 10 | `SYS_SENDV` | a0=ep, a1=word ptr, a2=count | 0 |
 | 11 | `SYS_RECVV` | a0=ep, a1=out ptr, a2=want | nwords |
 | 12 | `SYS_RECVV_NB` | a0=ep, a1=out ptr, a2=want | nwords (0 = none) |
-| 13 | `SYS_CALL_TIMEOUT` | a0=send_ep, a1=reply_ep, a2=word, a3=ticks | reply / `u64::MAX` |
-| 14 | `SYS_CALL_STATUS` | — | 0 ok, 1 peer died, 2 timeout |
-| 15 | `SYS_NOTIFY` | a0=notif cap, a1=bits | 0 / `u64::MAX` |
+| 13 | `SYS_CALL_TIMEOUT` | a0=send_ep, a1=reply_ep, a2=word, a3=ticks | reply / `ERR_TIMEOUT` / `ERR_PEER_DIED` |
+| 15 | `SYS_NOTIFY` | a0=notif cap, a1=bits | 0 / `ERR_MISSING_CAPABILITY` |
 | 16 | `SYS_WAIT_NOTIFY` | a0=notif cap | pending bits |
 | 17 | `SYS_NOTIFY_TRY` | a0=notif cap | pending bits (0 = none) |
 | 18 | `SYS_SELF` | — | caller tid |
@@ -121,8 +148,8 @@ not match the cap). Kernel-root methods are invoked on the **Root capability**
 | 55 | `TCB_SET_SPACE` | tid, vspace cap slot |
 | 56 | `TCB_READ_REGS` | tid, out ptr, count (<= TRAP_WORDS) |
 | 57 | `TCB_WRITE_REGS` | tid, in ptr, count |
-| 58 | `TCB_GET_TLS` | tid -> tls base / `u64::MAX` |
-| 59 | `TCB_TASK_EXIT_CODE` | tid -> exit code / `u64::MAX` if alive |
+| 58 | `TCB_GET_TLS` | tid -> tls base / `ERR_FAILED_LOOKUP` |
+| 59 | `TCB_TASK_EXIT_CODE` | tid -> exit code / `ERR_FAILED_LOOKUP` if alive |
 | 14 | `REGION_CREATE` | pages, untyped slot (or `u64::MAX`), offset |
 | 11 | `DEVICE_PLATFORM` | virtio-mmio slot index |
 | 10 | `VCPU_CREATE` | — |
@@ -306,7 +333,7 @@ argument that is a user pointer (`SENDV`, `RECVV`, `RECVV_NB`, `CALLV`,
 `SEND_CAPS`, `SPAWN`/`SPAWN_SUSPEND`, `TASK_CREATE`, `FAULT_INFO`,
 `READ_REGS`/`WRITE_REGS`, `LOG` line) is accessed by walking the task's page
 tables; the leaf must be USER-accessible (and WRITE when writing). An unmapped,
-supervisor-only or read-only pointer returns a syscall error (`u64::MAX` / 0)
+supervisor-only or read-only pointer returns a syscall error (`ERR_FAILED_LOOKUP`)
 instead of faulting in kernel mode.
 
 ## Ownership and lifetime
@@ -434,8 +461,7 @@ its previous contents.
     caller blocks in `BLK_REPLY` and is not queued on the reply endpoint; if the
     request is not yet received it sits on the send endpoint's sender queue.
     Timeout (`SYS_CALL_TIMEOUT`) or the server's death revokes the reply
-    capability; the caller returns `u64::MAX` with `CALL_STATUS_TIMEOUT` /
-    `CALL_STATUS_PEER_DIED`.
+    capability; the caller returns `ERR_TIMEOUT` / `ERR_PEER_DIED`.
   - **Reply object (seL4 MCS `reply_t`).** `TCB_SAVE_CALLER` (root method 68)
     turns the server's implicit one-shot reply binding into a first-class
     `Reply(id)` object capability in its own cap table; `CAP_REPLY` (cap method
@@ -474,8 +500,7 @@ its previous contents.
     `tid, endpoint cap slot`; `u64::MAX` clears) registers an Endpoint where a
     Call deadline expiry is delivered as a Timeout message `[3,0,0,0]` (one-shot
     reply cap on the handler), leaving the caller parked until the handler
-    replies; with no waiting handler the Call returns `u64::MAX` with
-    `CALL_STATUS_TIMEOUT` as before.
+    replies; with no waiting handler the Call returns `ERR_TIMEOUT`.
   - **SchedContext binding (seL4 SchedContext_Bind/Unbind).** A retyped SC
     object can be bound to at most one thread via `SC_M_BIND` (11, `tid`); the
     task's budget/period come from the SC. `SC_M_CONFIGURE` (10) is refused once
@@ -505,7 +530,7 @@ its previous contents.
     capability over IPC (`SYS_SEND_CAPS`, `SYS_CALLV` in_caps, `SYS_SEND` cap
     argument, `EP_M_NB_SEND` cap argument) requires the GRANT right on the
     source capability; otherwise the
-    syscall fails (`u64::MAX`) and nothing is sent. Derived caps without GRANT
+    syscall fails (`ERR_MISSING_CAPABILITY`) and nothing is sent. Derived caps without GRANT
     can be used locally but not delegated.
   - **Capability-authorized object destruction (seL4 CNode_Delete).**
     `CAP_M_DELETE` (0x100e) is invoked on a capability: it destroys the object
@@ -556,7 +581,7 @@ its previous contents.
     a WRITE capability to a Vcpu object and the MSR must be in the
     guest-emulation allowlist (STAR/LSTAR/CSTAR/FMASK, FS_BASE/GS_BASE/
     KERNEL_GS_BASE); any other write (e.g. IA32_EFER) is refused with
-    `u64::MAX` because an arbitrary `wrmsr` could hijack the kernel or wedge a
+    `ERR_NOT_SUPPORTED` because an arbitrary `wrmsr` could hijack the kernel or wedge a
     CPU.
   - **Fault classes beyond #PF.** User-mode `#UD` (invalid opcode), `#DE`
     (divide error) and `#GP` (software `int 13`) are delivered through the same
@@ -646,12 +671,12 @@ its previous contents.
     that same TCB; each Notification is bound to at most one TCB.
   - **Notification destruction aborts its waiter.** Deleting a Notification
     wakes a thread blocked in `SYS_WAIT_NOTIFY` (seL4: the waiting thread is
-    aborted); `SYS_WAIT_NOTIFY` then returns `u64::MAX`. Notification
+    aborted); `SYS_WAIT_NOTIFY` then returns `ERR_REVOKED`. Notification
     `pending`/`waiter`/`bound_tcb` updates are serialized by a leaf lock so
     concurrent notify/wait on different cores cannot lose a bit.
   - **Endpoint destruction aborts waiters.** Deleting an endpoint
     (`CAP_M_DELETE` / last-cap revocation) wakes every blocked sender and
-    receiver with `u64::MAX` and revokes all caps to it.
+    receiver with `ERR_REVOKED` and revokes all caps to it.
   - **O(1) dequeue.** A dying task records the endpoint object indices it is
     currently queued on (`Task.queued_send_ep`/`queued_recv_ep`), so removing it
     from endpoint wait queues is O(1) instead of scanning all endpoints.

@@ -6,6 +6,7 @@
 
 #![allow(unused_imports)]
 use super::*;
+use crate::error::{ERR_PEER_DIED, ERR_REVOKED, ERR_TIMEOUT};
 
 /// Reset every endpoint's queues (fresh scheduling round). Endpoint wait
 /// queues live in the object table's EPQ side table now (object::endpoint_queue),
@@ -40,7 +41,7 @@ fn epq_at(i: usize) -> Option<&'static mut Endpoint> {
 }
 
 /// Wake every task blocked on endpoint `q` (endpoint destruction): blocked
-/// senders/receivers are unblocked with result u64::MAX. seL4: deleting an
+/// senders/receivers are unblocked with ERR_REVOKED. seL4: deleting an
 /// endpoint aborts its waiters.
 pub fn abort_endpoint_waiters(q: &mut Endpoint) {
     let _l = crate::sync::sched_lock();
@@ -51,7 +52,7 @@ pub fn abort_endpoint_waiters(q: &mut Endpoint) {
                 let t = task_mut(tid);
                 if t.state == ST_BLOCKED {
                     t.blk_kind = 0;
-                    t.result = u64::MAX;
+                    t.result = ERR_REVOKED;
                     t.state = ST_RUNNABLE;
                     rq_enqueue_locked(tid);
                 }
@@ -63,7 +64,7 @@ pub fn abort_endpoint_waiters(q: &mut Endpoint) {
                 let t = task_mut(tid);
                 if t.state == ST_BLOCKED {
                     t.blk_kind = 0;
-                    t.result = u64::MAX;
+                    t.result = ERR_REVOKED;
                     t.state = ST_RUNNABLE;
                     rq_enqueue_locked(tid);
                 }
@@ -368,7 +369,7 @@ pub fn cancel_badged_sends(tid: usize, idx: u64, badge: u64) -> u64 {
             clear_queue_slot(sid, true);
             if task(sid).state == ST_BLOCKED {
                 task_mut(sid).blk_kind = 0;
-                task_mut(sid).result = u64::MAX;
+                task_mut(sid).result = ERR_REVOKED;
                 task_mut(sid).state = ST_RUNNABLE;
                 rq_enqueue_locked(sid);
             }
@@ -694,14 +695,6 @@ pub fn has_pending_reply(tid: usize) -> bool {
     task(tid).pending_reply_to >= 0
 }
 
-/// Why the last Call returned: CALL_STATUS_OK (a real reply), or
-/// CALL_STATUS_PEER_DIED / CALL_STATUS_TIMEOUT (the kernel synthesized an error
-/// because the server died or the deadline elapsed). The result word is u64::MAX
-/// in the error cases, so callers must check the status to tell it from data.
-pub fn call_status_of(tid: usize) -> u32 {
-    task(tid).call_status
-}
-
 /// Like `call`, but declares how many reply words the caller wants (the reply is
 /// truncated to this; use MSG_WORDS for the full multi-word reply).
 pub fn call_expect(tid: usize, send_ep: u64, reply_ep: u64, msg: Msg, reply_words: usize) -> u64 {
@@ -709,8 +702,8 @@ pub fn call_expect(tid: usize, send_ep: u64, reply_ep: u64, msg: Msg, reply_word
 }
 
 /// Like `call_expect`, but with a timeout in timer ticks (0 = block until the peer
-/// replies or dies). On expiry or peer death the Call returns u64::MAX and
-/// `call_status_of()` reports why (CALL_STATUS_TIMEOUT / CALL_STATUS_PEER_DIED).
+/// replies or dies). On expiry or peer death the Call returns ERR_TIMEOUT /
+/// ERR_PEER_DIED.
 pub fn call_expect_timeout(
     tid: usize,
     send_ep: u64,
@@ -730,9 +723,6 @@ pub fn call_expect_timeout(
     let mut msg = msg;
     msg.reply_to = tid as i16;
     msg.reply_ep = reply_ep;
-    // A fresh Call starts in the OK state; the kernel stamps an error status only
-    // if the peer dies or the deadline fires before a reply arrives.
-    task_mut(tid).call_status = CALL_STATUS_OK;
     let prev_seq = task(tid).call_seq;
     task_mut(tid).call_seq = prev_seq.wrapping_add(1);
     task_mut(tid).call_deadline = if timeout_ticks == 0 {
@@ -805,31 +795,31 @@ pub fn notify_bits(id: u64, bits: u64) -> bool {
 }
 
 /// Wake a task whose Notification was destroyed (seL4: deleting a Notification
-/// aborts the blocked waiter; result u64::MAX, same convention as endpoint
-/// destruction). Caller may hold BKL (object::destroy) — takes SCHED lock.
+/// aborts the blocked waiter with ERR_REVOKED). Caller may hold BKL
+/// (object::destroy) — takes SCHED lock.
 pub fn abort_notification_waiter(tid: usize) {
     if tid == 0 || tid >= MAX_TASKS { return; }
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(tid);
     if t.state == ST_BLOCKED && t.blk_kind == BLK_NOTIFY {
         t.blk_kind = 0;
-        t.result = u64::MAX;
+        t.result = ERR_REVOKED;
         t.state = ST_RUNNABLE;
         rq_enqueue_locked(tid);
     }
 }
 
 /// Block until notification `id` is signaled. Returns after waking. If the
-/// Notification object was destroyed while we waited, returns u64::MAX (seL4
-/// abort semantics).
+/// Notification object was destroyed while we waited, returns ERR_REVOKED
+/// (seL4 abort semantics).
 pub fn wait_notification(id: u64) -> u64 {
     {
         let _l = crate::sync::SCHED.lock();
         let me = cur();
         match crate::object::wait_or_consume(id, me as i16) {
             Some(bits) if bits != 0 => return bits,
-            // Not a live Notification: behave as abort (u64::MAX).
-            None => return u64::MAX,
+            // Not a live Notification: behave as abort (ERR_REVOKED).
+            None => return ERR_REVOKED,
             // Registered as the waiter atomically with the pending check.
             Some(_) => {}
         }
@@ -841,13 +831,13 @@ pub fn wait_notification(id: u64) -> u64 {
     schedule();
     // On wake, clear any still-registered waiter (spurious/abort wake) and
     // atomically take the accumulated pending bits; if the object is gone
-    // (destroyed while we were blocked) report the abort as u64::MAX.
+    // (destroyed while we were blocked) report the abort as ERR_REVOKED.
     let _l = crate::sync::SCHED.lock();
     crate::object::clear_waiter_if(id, me as i16);
     match crate::object::try_consume(id) {
         Some(bits) if bits != 0 => bits,
         Some(_) => 0,
-        None => u64::MAX,
+        None => ERR_REVOKED,
     }
 }
 
@@ -897,8 +887,7 @@ pub fn exit_with(code: i64) -> ! {
                 let ct = task_mut(caller);
                 if ct.call_server == c as i16 { ct.call_server = -1; }
                 if ct.state == ST_BLOCKED && ct.blk_kind == BLK_REPLY {
-                    ct.call_status = CALL_STATUS_PEER_DIED;
-                    ct.result = u64::MAX;
+                    ct.result = ERR_PEER_DIED;
                     ct.blk_kind = 0;
                     ct.state = ST_RUNNABLE;
                     rq_enqueue_locked(caller);
@@ -940,10 +929,11 @@ pub const BLK_WAIT: u8 = 3;
 pub const BLK_SLEEP: u8 = 4;
 pub const BLK_REPLY: u8 = 6; // blocked in a Call() awaiting its REPLY capability to be used
 
-/// Block until child `tid` exits; returns its exit code (or 0 if already dead).
-pub fn wait(tid: usize) -> i64 {
+/// Block until child `tid` exits; returns its exit code as a u64 (or an
+/// ERR_* tagged error when the tid is invalid).
+pub fn wait(tid: usize) -> u64 {
     if tid == 0 || tid >= MAX_TASKS {
-        return -1;
+        return crate::error::ERR_FAILED_LOOKUP;
     }
     // If the child has already exited (slot DEAD/UNUSED), collect its pending
     // exit record (survives slot recycling) or the slot exit code. Only consult
@@ -960,7 +950,7 @@ pub fn wait(tid: usize) -> i64 {
                 Some(c) => c,
                 None => task(tid).exit_code,
             };
-            return code;
+            return code as u64;
         }
         let t = task_mut(me);
         t.blk_kind = BLK_WAIT;
@@ -978,11 +968,11 @@ pub fn wait(tid: usize) -> i64 {
             let t = task_mut(me);
             t.blk_kind = 0;
             t.state = ST_RUNNABLE;
-            return code;
+            return code as u64;
         }
     }
     schedule();
-    task(me).result as i64
+    task(me).result
 }
 
 /// Yield the CPU to another runnable task.
@@ -1015,7 +1005,7 @@ pub fn wake_sleepers() {
             rq_enqueue_locked(i);
         }
         // Liveness backstop: a Call() that set a deadline and got no reply by then
-        // returns CALL_STATUS_TIMEOUT instead of blocking forever. This covers the
+        // returns ERR_TIMEOUT instead of blocking forever. This covers the
         // case where a server is wedged (alive but not replying) or a caller was
         // queued on an endpoint whose server is gone but not yet reclaimed.
         if t.state == ST_BLOCKED && t.blk_kind == BLK_REPLY && t.call_deadline != 0 && now >= t.call_deadline {
@@ -1026,8 +1016,7 @@ pub fn wake_sleepers() {
             if t.timeout_ep != 0 && crate::sched::route_timeout_fault_locked(i) {
                 continue;
             }
-            t.call_status = CALL_STATUS_TIMEOUT;
-            t.result = u64::MAX;
+            t.result = ERR_TIMEOUT;
             t.blk_kind = 0;
             // Reply-cap model: revoke the server's outstanding reply capability
             // for this call (if it already received the request) so a late

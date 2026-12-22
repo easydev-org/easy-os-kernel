@@ -27,6 +27,7 @@ mod clock;
 mod syscall;
 mod sync;
 mod elf;
+mod error;
 mod fdt;
 mod heap;
 mod ipc;

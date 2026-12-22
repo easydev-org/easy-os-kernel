@@ -173,7 +173,7 @@ pub struct Task {
     pub fault_ep: u64,
     /// Timeout endpoint object id (0 = none): a Call timeout on this task is
     /// delivered as a Timeout fault (seL4 MCS timeout endpoint) instead of
-    /// returning CALL_STATUS_TIMEOUT directly.
+    /// returning ERR_TIMEOUT directly.
     pub timeout_ep: u64,
     /// True while the task is parked in a fault-endpoint delivery (waiting for
     /// the handler's Reply or a TCB.Resume).
@@ -219,11 +219,6 @@ pub struct Task {
     pub ticks_run: u64,
     /// The retyped TCB object id this task runs under (0 = kernel-spawned, no TCB).
     pub tcb_obj: u64,
-    /// Status of the reply a blocked Caller received. 0 = normal reply from the
-    /// server; CALL_STATUS_PEER_DIED / CALL_STATUS_TIMEOUT are set by the kernel
-    /// when a server dies mid-call or the Call deadline expires, so a client can
-    /// tell "the peer failed" apart from a legitimate reply (liveness).
-    pub call_status: u32,
     /// Absolute tick at which a BLK_REPLY caller gives up waiting (0 = no deadline).
     /// Set from a Call's timeout hint; checked in `wake_sleepers` (the timer path).
     pub call_deadline: u64,
@@ -249,12 +244,6 @@ pub struct Task {
 /// No endpoint queue: the task is not on any endpoint wait queue.
 pub const NO_EP: i32 = -1;
 
-/// The Call returned normally (the server replied).
-pub const CALL_STATUS_OK: u32 = 0;
-/// The Call's server died (or its endpoint was destroyed) before replying.
-pub const CALL_STATUS_PEER_DIED: u32 = 1;
-/// The Call's deadline elapsed before the server replied.
-pub const CALL_STATUS_TIMEOUT: u32 = 2;
 impl Task {
     const fn new() -> Self {
         Task {
@@ -313,7 +302,6 @@ impl Task {
             sc_donated_from: -1,
             ticks_run: 0,
             tcb_obj: 0,
-            call_status: CALL_STATUS_OK,
             call_deadline: 0,
             queued_send_ep: NO_EP,
             queued_recv_ep: NO_EP,
@@ -1668,7 +1656,6 @@ pub fn route_timeout_fault_locked(c: usize) -> bool {
     t.fault_addr = 0;
     t.fault_rip = 0;
     t.fault_err = 3;
-    t.call_status = CALL_STATUS_TIMEOUT;
     t.state = ST_BLOCKED;
     t.blk_kind = crate::sched::ipc_block::BLK_REPLY;
     t.msg_nwords = 4;
@@ -1766,11 +1753,11 @@ pub fn fault_current(addr: u64, rip: u64, err: u64) {
             // Wake a parent blocked in wait() so it does not hang forever on a
             // child that faulted; report a distinctive non-zero exit status.
             let p = task(c).parent;
-            record_exit_locked(p, c, u64::MAX as i64);
+            record_exit_locked(p, c, -1);
             if p >= 0 {
                 let pt = task_mut(p as usize);
                 if pt.state == ST_BLOCKED && pt.blk_kind == BLK_WAIT {
-                    pt.result = u64::MAX;
+                    pt.result = crate::error::ERR_REVOKED;
                     pt.state = ST_RUNNABLE;
                     rq_enqueue_locked(p as usize);
                 }
@@ -1919,7 +1906,7 @@ pub fn kill_task(tid: usize) -> bool {
     // Liveness: if this task held a REPLY CAPABILITY for a caller that has not
     // received its reply yet, the caller is blocked awaiting a reply that will
     // never come. Revoke the reply cap and wake the caller with
-    // CALL_STATUS_PEER_DIED so its Call returns an error instead of blocking
+    // ERR_PEER_DIED so its Call returns an error instead of blocking
     // forever (seL4: destroying the server revokes its reply caps).
     let orphan = t.pending_reply_to;
     t.pending_reply_to = -1;
@@ -1944,8 +1931,7 @@ pub fn kill_task(tid: usize) -> bool {
         let ct = task_mut(caller);
         if ct.call_server == tid as i16 { ct.call_server = -1; }
         if ct.state == ST_BLOCKED && ct.blk_kind == BLK_REPLY {
-            ct.call_status = CALL_STATUS_PEER_DIED;
-            ct.result = u64::MAX;
+            ct.result = crate::error::ERR_PEER_DIED;
             ct.blk_kind = 0;
             ct.state = ST_RUNNABLE;
             rq_enqueue_locked(caller);
@@ -2000,8 +1986,7 @@ fn kill_children_locked(tid: usize) {
                 let ct = task_mut(caller);
                 if ct.call_server == i as i16 { ct.call_server = -1; }
                 if ct.state == ST_BLOCKED && ct.blk_kind == BLK_REPLY {
-                    ct.call_status = CALL_STATUS_PEER_DIED;
-                    ct.result = u64::MAX;
+                    ct.result = crate::error::ERR_PEER_DIED;
                     ct.blk_kind = 0;
                     ct.state = ST_RUNNABLE;
                     rq_enqueue_locked(caller);

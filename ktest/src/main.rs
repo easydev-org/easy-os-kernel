@@ -12,6 +12,23 @@
 #![no_main]
 #![allow(unsafe_code)]
 
+// Structured kernel errors: a failure return carries ERR_TAG in the high 32 bits.
+const ERR_TAG: u64 = 0xE000_0000_0000_0000;
+const ERR_TAG_MASK: u64 = 0xFFFF_FFFF_0000_0000;
+const ERR_FAILED_LOOKUP: u64 = ERR_TAG | 4;
+const ERR_TIMEOUT: u64 = ERR_TAG | 11;
+const ERR_PEER_DIED: u64 = ERR_TAG | 12;
+const ERR_INVALID_CAPABILITY: u64 = ERR_TAG | 2;
+const ERR_MISSING_CAPABILITY: u64 = ERR_TAG | 3;
+const ERR_RANGE_ERROR: u64 = ERR_TAG | 5;
+const ERR_ALIGNMENT_ERROR: u64 = ERR_TAG | 6;
+const ERR_OUT_OF_MEMORY: u64 = ERR_TAG | 7;
+const ERR_REVOKED: u64 = ERR_TAG | 10;
+const ERR_INVALID_STATE: u64 = ERR_TAG | 13;
+const ERR_DELETE_FIRST: u64 = ERR_TAG | 14;
+#[inline]
+fn is_err(v: u64) -> bool { (v & ERR_TAG_MASK) == ERR_TAG }
+
 use core::panic::PanicInfo;
 
 // ---- syscall numbers (ABI v2, mirror of src/syscall.rs) ----
@@ -27,7 +44,6 @@ const SYS_SENDV: u64 = 10;
 const SYS_RECVV: u64 = 11;
 const SYS_RECVV_NB: u64 = 12;
 const SYS_CALL_TIMEOUT: u64 = 13;
-const SYS_CALL_STATUS: u64 = 14;
 const SYS_NOTIFY: u64 = 15;
 const SYS_WAIT_NOTIFY: u64 = 16;
 const SYS_NOTIFY_TRY: u64 = 17;
@@ -381,7 +397,7 @@ unsafe fn invoke4(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
 unsafe fn recv1(ep: u64) -> u64 {
     let mut out = [0u64; 1];
     let n = sys3(SYS_RECVV, ep, out.as_mut_ptr() as u64, 1);
-    if n == u64::MAX { u64::MAX } else if n == 0 { 0 } else { out[0] }
+    if is_err(n) { ERR_FAILED_LOOKUP } else if n == 0 { 0 } else { out[0] }
 }
 
 /// Blocking single-word receive that also returns the sender's message badge
@@ -391,7 +407,7 @@ unsafe fn recv1_badge(ep: u64, badge: &mut u64) -> u64 {
     let mut out = [0u64; 1];
     *badge = 0;
     let n = sys4(SYS_RECVV, ep, out.as_mut_ptr() as u64, 1, badge as *mut u64 as u64);
-    if n == u64::MAX { u64::MAX } else if n == 0 { 0 } else { out[0] }
+    if is_err(n) { ERR_FAILED_LOOKUP } else if n == 0 { 0 } else { out[0] }
 }
 
 unsafe fn put_str(s: &str) {
@@ -459,7 +475,7 @@ unsafe fn boot_untyped_range() -> (u64, u64) {
 /// Split an `pages`-page child Untyped out of the boot untyped, aligned to its
 /// size (so 2 MiB Frames can be retyped from it when `pages == 512`).
 unsafe fn alloc_untyped(pages: u64) -> u64 {
-    if pages == 0 { return u64::MAX; }
+    if pages == 0 { return ERR_FAILED_LOOKUP; }
     let (base, total) = boot_untyped_range();
     let bytes = pages * FRAME_SIZE_4K;
     let mut abs = base + UT_NEXT_PAGE * FRAME_SIZE_4K;
@@ -467,15 +483,15 @@ unsafe fn alloc_untyped(pages: u64) -> u64 {
         abs = (abs + bytes - 1) & !(bytes - 1);
     }
     let off = abs - base;
-    if off + bytes > total { return u64::MAX; }
+    if off + bytes > total { return ERR_FAILED_LOOKUP; }
     let c = invoke2(inv(boot_untyped_slot(), UNTYPED_SPLIT), off, pages);
-    if c == u64::MAX { return u64::MAX; }
+    if is_err(c) { return ERR_FAILED_LOOKUP; }
     UT_NEXT_PAGE = (off + bytes) / FRAME_SIZE_4K;
     c
 }
 
 /// Arena for obj_create: one 1024-page child Untyped, objects retyped inside.
-static mut OBJ_ARENA: u64 = u64::MAX;
+static mut OBJ_ARENA: u64 = ERR_FAILED_LOOKUP;
 static mut OBJ_ARENA_OFF: u64 = 0; // pages used inside the arena
 static mut OBJ_ARENA_OWNER: u64 = 0; // tid that owns the arena cap slot
 
@@ -491,22 +507,22 @@ unsafe fn obj_create(ty: u64, rights: u64) -> u64 {
         OT_REPLY => RT_REPLY,
         OT_CNODE => RT_CNODE,
         OT_IRQHANDLER => RT_IRQHANDLER,
-        _ => return u64::MAX,
+        _ => return ERR_FAILED_LOOKUP,
     };
     let me_tid = sys0(SYS_SELF);
     // Capability tables are per thread: an arena cap minted in one thread is
     // not in another thread's table, so each thread needs its own arena.
-    if OBJ_ARENA == u64::MAX || OBJ_ARENA_OWNER != me_tid || OBJ_ARENA_OFF >= 512 {
+    if is_err(OBJ_ARENA) || OBJ_ARENA_OWNER != me_tid || OBJ_ARENA_OFF >= 512 {
         OBJ_ARENA = alloc_untyped(512);
         OBJ_ARENA_OWNER = me_tid;
-        if OBJ_ARENA == u64::MAX { return u64::MAX; }
+        if is_err(OBJ_ARENA) { return ERR_FAILED_LOOKUP; }
         OBJ_ARENA_OFF = 0;
     }
     let c = invoke4(inv(OBJ_ARENA, UNTYPED_RETYPE), OBJ_ARENA_OFF * FRAME_SIZE_4K, rt, FRAME_SIZE_4K, 1);
-    if c == u64::MAX { return u64::MAX; }
+    if is_err(c) { return ERR_FAILED_LOOKUP; }
     OBJ_ARENA_OFF += 1;
     if rights != 0 && invoke2(inv(c, CAP_MUTATE), rights, u64::MAX) != 0 {
-        return u64::MAX;
+        return ERR_FAILED_LOOKUP;
     }
     c
 }
@@ -548,7 +564,7 @@ unsafe fn new_thread(entry: u64) -> u64 {
     let base = (&raw mut STACK_POOL) as u64 + (idx as u64) * 16384;
     let top = base + 16384 - 16;
     let tid = invoke3(inv_root(TCB_THREAD_CREATE), entry, top, 0);
-    if tid != u64::MAX && tid != 0 {
+    if !is_err(tid) && tid != 0 {
         // Give the child a copy of the boot untyped capability (seL4: memory
         // authority is delegated explicitly, never ambient). It lands at slot 5.
         let _ = invoke4(inv(BOOT_UNTYPED_SLOT, CAP_COPY), tid,
@@ -612,9 +628,9 @@ pub extern "C" fn stale_old_server(_arg: u64) -> ! {
         // reply cap (caller now blocked in the new Call, new call_seq).
         let mut spins = 0u64;
         while unsafe { core::ptr::read_volatile(&raw const SHARED_BUF[13]) } == 0 && spins < 2_000_000 { sys0(SYS_YIELD); spins += 1; }
-        let rcall2 = if rslot != u64::MAX {
+        let rcall2 = if !is_err(rslot) {
             invoke2(inv(rslot, CAP_REPLY), 556, 0)
-        } else { u64::MAX };
+        } else { ERR_FAILED_LOOKUP };
         // Weak-memory ordering (riscv64/aarch64): fence the result store before
         // publishing the completion flag so another core observes the result
         // once it sees the flag.
@@ -640,9 +656,9 @@ pub extern "C" fn stale_new_server(_arg: u64) -> ! {
         core::ptr::write_volatile(&raw mut SHARED_BUF[13], 1);
         let mut spins = 0u64;
         while unsafe { core::ptr::read_volatile(&raw const SHARED_BUF[14]) } == 0 && spins < 2_000_000 { sys0(SYS_YIELD); spins += 1; }
-        let rcall = if rslot != u64::MAX {
+        let rcall = if !is_err(rslot) {
             invoke2(inv(rslot, CAP_REPLY), w.wrapping_add(100), 0)
-        } else { u64::MAX };
+        } else { ERR_FAILED_LOOKUP };
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         core::ptr::write_volatile(&raw mut SHARED_BUF[13], rcall);
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -683,14 +699,14 @@ pub extern "C" fn savecaller_server(_arg: u64) -> ! {
         let w = recv1(req);
         let rslot = invoke0(inv_root(TCB_SAVE_CALLER));
         SHARED_BUF[8] = rslot;
-        let rcall = if rslot != u64::MAX {
+        let rcall = if !is_err(rslot) {
             invoke2(inv(rslot, CAP_REPLY), w.wrapping_add(100), 0)
-        } else { u64::MAX };
+        } else { ERR_FAILED_LOOKUP };
         SHARED_BUF[9] = rcall;
         // Second reply through the consumed Reply cap must fail.
-        let rcall2 = if rslot != u64::MAX {
+        let rcall2 = if !is_err(rslot) {
             invoke2(inv(rslot, CAP_REPLY), 999, 0)
-        } else { u64::MAX };
+        } else { ERR_FAILED_LOOKUP };
         SHARED_BUF[10] = rcall2;
         SHARED_BUF[7] = 1;
         loop { sys0(SYS_YIELD); }
@@ -729,14 +745,14 @@ pub extern "C" fn capgrow_worker(_arg: u64) -> ! {
         let mut n = 0u64;
         for _ in 0..1200u64 {
             let d = invoke2(inv(frame_slot, CAP_DERIVE), R_READ, 0);
-            if d == u64::MAX { break; }
+            if is_err(d) { break; }
             n += 1;
         }
         CAPGROW_DONE = if n == 1200 { 1 } else { 2 };
         loop { sys0(SYS_YIELD); }
     }
 }
-static mut CAPGROW_FRAME_SLOT: u64 = u64::MAX;
+static mut CAPGROW_FRAME_SLOT: u64 = ERR_FAILED_LOOKUP;
 #[no_mangle]
 pub extern "C" fn smp_worker(_arg: u64) -> ! {
     unsafe {
@@ -830,7 +846,7 @@ pub extern "C" fn reply_twice_server(_arg: u64) -> ! {
         let _w = recv1(req);
         sys1(SYS_REPLY, 8);
         let second = sys1(SYS_REPLY, 9);
-        if second == u64::MAX { SHARED_BUF[6] = 1; }
+        if is_err(second) { SHARED_BUF[6] = 1; }
         loop { sys0(SYS_YIELD); }
     }
 }
@@ -1089,9 +1105,9 @@ mod mc {
 /// own space only during the copy).
 unsafe fn make_code_frame(code: &[u8]) -> u64 {
     let f = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-    if f == u64::MAX { return u64::MAX; }
+    if is_err(f) { return ERR_FAILED_LOOKUP; }
     let va = invoke0(inv(f, FRAME_MAP));
-    if va == u64::MAX || va == 0 { return u64::MAX; }
+    if is_err(va) || va == 0 { return ERR_FAILED_LOOKUP; }
     let dst = va as *mut u8;
     for i in 0..code.len() { core::ptr::write_volatile(dst.add(i), code[i]); }
     let _ = invoke0(inv(f, FRAME_UNMAP));
@@ -1102,15 +1118,15 @@ unsafe fn make_code_frame(code: &[u8]) -> u64 {
 /// STACK_TOP. Returns (vspace_cap, tid) with the task SUSPENDED.
 unsafe fn make_vspace_task(code: &[u8]) -> (u64, u64) {
     let vs = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
-    if vs == u64::MAX { return (vs, u64::MAX); }
+    if is_err(vs) { return (vs, ERR_FAILED_LOOKUP); }
     let cf = make_code_frame(code);
     let sf = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-    if cf == u64::MAX || sf == u64::MAX { return (vs, u64::MAX); }
+    if is_err(cf) || is_err(sf) { return (vs, ERR_FAILED_LOOKUP); }
     if invoke3(inv(vs, VSPACE_MAP), cf, arch::CODE_VA, R_READ | R_WRITE | R_EXEC) != 0 {
-        return (vs, u64::MAX);
+        return (vs, ERR_FAILED_LOOKUP);
     }
     if invoke3(inv(vs, VSPACE_MAP), sf, arch::STACK_TOP - FRAME_SIZE_4K, R_READ | R_WRITE) != 0 {
-        return (vs, u64::MAX);
+        return (vs, ERR_FAILED_LOOKUP);
     }
     let tid = invoke4(inv_root(TCB_CREATE), vs, arch::CODE_VA, arch::STACK_TOP, 0);
     (vs, tid)
@@ -1140,11 +1156,11 @@ unsafe fn main() -> ! {
         // Root cap is a Root cap (kind tag 16).
         check(invoke1(inv(ROOT_SLOT, CAP_KIND), ROOT_SLOT) == 16, "root_cap_kind");
         // The legacy magic root slot is refused for a root method.
-        check(invoke1(inv_root(CAP_COUNT), 0) != u64::MAX, "root_cap_cap_count_ok");
-        check(invoke1(INVOKE_ROOT | ((CAP_COUNT as u64) << 32), 0) == u64::MAX, "magic_root_slot_refused");
+        check(!is_err(invoke1(inv_root(CAP_COUNT), 0)), "root_cap_cap_count_ok");
+        check(is_err(invoke1(INVOKE_ROOT | ((CAP_COUNT as u64) << 32), 0)), "magic_root_slot_refused");
         // A root method on a non-Root cap is refused (e.g. TCB_CPU_COUNT on a Frame cap).
         let f = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-        check(f != u64::MAX && invoke0(inv(f, TCB_CPU_COUNT)) == u64::MAX, "root_method_needs_root_cap");
+        check(!is_err(f) && is_err(invoke0(inv(f, TCB_CPU_COUNT))), "root_method_needs_root_cap");
         let _ = invoke0(inv(f, CAP_DELETE));
         // A child thread inherits the Root cap explicitly at slot 1 (checked
         // indirectly: the child thread in attack_thread has no ambient authority
@@ -1153,7 +1169,7 @@ unsafe fn main() -> ! {
 
     // 1) Basic syscalls.
     let me = sys0(SYS_SELF);
-    check(me != 0 && me != u64::MAX, "self_tid");
+    check(me != 0 && !is_err(me), "self_tid");
     sys0(SYS_YIELD);
     check(sys1(SYS_LOG, 0) == 0, "log_syscall");
 
@@ -1167,7 +1183,7 @@ unsafe fn main() -> ! {
 
     // 3) Notification: notify + wait + notify_try + bits OR + irq bind.
     let nf = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
-    check(nf != u64::MAX, "notif_create");
+    check(!is_err(nf), "notif_create");
     check(sys2(SYS_NOTIFY, nf, 0x0f) == 0, "notify");
     check(sys1(SYS_WAIT_NOTIFY, nf) == 0x0f, "wait_notify_bits");
     check(sys1(SYS_NOTIFY_TRY, nf) == 0, "notify_try_empty");
@@ -1179,28 +1195,28 @@ unsafe fn main() -> ! {
     check(sys1(SYS_WAIT_NOTIFY, nf) == 0x81, "notify_bits_or_accumulate");
     // Bind a notification to an IRQ (GSI 5, a valid device line).
     let nf_irq = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
-    check(nf_irq != u64::MAX, "notif_irq_create");
+    check(!is_err(nf_irq), "notif_irq_create");
     // seL4 IRQHandler model: mint a handler capability for GSI 5 and bind the
     // Notification to it (no direct Notification->IRQ method).
     let h_irq5 = invoke1(inv_root(IRQ_GET), 5);
-    check(h_irq5 != u64::MAX, "notif_irq_handler_get");
+    check(!is_err(h_irq5), "notif_irq_handler_get");
     check(invoke1(inv(h_irq5, IRQ_BIND_NOTIFICATION), nf_irq) == 0, "notif_bind_irq");
     // Notification method rights: NOTIFY needs WRITE|SEND, WAIT_NOTIFY needs
     // READ|RECV, NOTIF_BIND_TCB needs WRITE; the handler bind needs a
     // WRITE/RECV/GRANT notification cap.
     {
         let nf_r = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV | R_SEND);
-        check(nf_r != u64::MAX, "notifrights_create");
+        check(!is_err(nf_r), "notifrights_create");
         let nf_ro = invoke1(inv(nf_r, CAP_DERIVE), R_READ);
         let nf_wo = invoke1(inv(nf_r, CAP_DERIVE), R_WRITE);
-        check(nf_ro != u64::MAX && nf_wo != u64::MAX, "notifrights_derive");
+        check(!is_err(nf_ro) && !is_err(nf_wo), "notifrights_derive");
         // Read-only notification cap can wait/try but cannot signal or bind IRQ/TCB.
-        check(sys2(SYS_NOTIFY, nf_ro, 0x1) == u64::MAX, "notifrights_notify_ro_refused");
-        check(invoke1(inv(nf_ro, NOTIF_BIND_TCB), u64::MAX) == u64::MAX, "notifrights_bind_tcb_ro_refused");
-        check(invoke1(inv(h_irq5, IRQ_BIND_NOTIFICATION), nf_ro) == u64::MAX, "notifrights_bind_irq_ro_refused");
+        check(is_err(sys2(SYS_NOTIFY, nf_ro, 0x1)), "notifrights_notify_ro_refused");
+        check(invoke1(inv(nf_ro, NOTIF_BIND_TCB), u64::MAX) == ERR_MISSING_CAPABILITY, "notifrights_bind_tcb_ro_refused");
+        check(is_err(invoke1(inv(h_irq5, IRQ_BIND_NOTIFICATION), nf_ro)), "notifrights_bind_irq_ro_refused");
         // Write-only notification cap can signal but cannot wait.
         check(sys2(SYS_NOTIFY, nf_wo, 0x7) == 0, "notifrights_notify_wo_ok");
-        check(sys1(SYS_WAIT_NOTIFY, nf_wo) == u64::MAX, "notifrights_wait_wo_refused");
+        check(is_err(sys1(SYS_WAIT_NOTIFY, nf_wo)), "notifrights_wait_wo_refused");
         // The full cap can do both.
         check(sys1(SYS_WAIT_NOTIFY, nf_r) == 0x7, "notifrights_full_wait_ok");
         check(sys2(SYS_NOTIFY, nf_r, 0x2) == 0, "notifrights_full_notify_ok");
@@ -1211,14 +1227,14 @@ unsafe fn main() -> ! {
     // timer tick signals it (seL4 IRQ handler / notification delivery).
     {
         let nf_tmr = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
-        check(nf_tmr != u64::MAX, "timer_irq_notif_create");
+        check(!is_err(nf_tmr), "timer_irq_notif_create");
         let h_tmr = invoke1(inv_root(IRQ_GET), 0);
-        check(h_tmr != u64::MAX, "timer_irq_handler_get");
+        check(!is_err(h_tmr), "timer_irq_handler_get");
         check(invoke1(inv(h_tmr, IRQ_BIND_NOTIFICATION), nf_tmr) == 0, "timer_irq_bind");
         let _ = sys1(SYS_NOTIFY_TRY, nf_tmr); // drain any pending
         sys1(SYS_SLEEP, 3);
         let bits = sys1(SYS_NOTIFY_TRY, nf_tmr);
-        check(bits != 0 && bits != u64::MAX, "timer_irq_delivered");
+        check(bits != 0 && !is_err(bits), "timer_irq_delivered");
     }
 
     // 3b) Deleting a Notification aborts a blocked waiter (seL4: destroying a
@@ -1226,12 +1242,12 @@ unsafe fn main() -> ! {
     {
         let nf_ab = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
         let nf_ab_id = invoke0(inv(nf_ab, CAP_OBJID));
-        check(nf_ab != u64::MAX && nf_ab_id != u64::MAX, "notif_abort_create");
+        check(!is_err(nf_ab) && !is_err(nf_ab_id), "notif_abort_create");
         SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
         let tw = new_thread(wait_notif_thread as usize as u64);
         check(wait_blocked(tw), "notif_abort_thread_parked");
         let c = invoke3(inv(nf_ab, CAP_COPY), tw, R_RECV, 0);
-        check(c != u64::MAX, "notif_abort_cap_copy");
+        check(!is_err(c), "notif_abort_cap_copy");
         // SYS_WAIT_NOTIFY takes a slot in the CALLER own cap table: use the slot
         // CAP_COPY installed in the waiter thread.
         SHARED_WORD = c;
@@ -1243,25 +1259,25 @@ unsafe fn main() -> ! {
         spins = 0;
         while SHARED_BUF[7] == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
         check(SHARED_BUF[7] == 1, "notif_abort_woken");
-        check(SHARED_BUF[6] == u64::MAX, "notif_abort_result_eof");
+        check(is_err(SHARED_BUF[6]), "notif_abort_result_eof");
         let _ = invoke1(inv_root(TCB_TASK_KILL), tw);
     }
 
     // 4) Endpoint + IPC across threads (send/recv roundtrip) + badges.
     let ep_req = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
     let ep_rep = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
-    check(ep_req != u64::MAX && ep_rep != u64::MAX, "endpoint_create");
+    check(!is_err(ep_req) && !is_err(ep_rep), "endpoint_create");
     let req_id = invoke0(inv(ep_req, CAP_OBJID));
     let rep_id = invoke0(inv(ep_rep, CAP_OBJID));
-    check(req_id != u64::MAX && rep_id != u64::MAX, "endpoint_objid");
+    check(!is_err(req_id) && !is_err(rep_id), "endpoint_objid");
     SHARED_WORD = req_id | (rep_id << 32);
     let tid = new_thread(echo_server_mem as usize as u64);
-    check(tid != 0 && tid != u64::MAX, "thread_create");
+    check(tid != 0 && !is_err(tid), "thread_create");
     check(wait_blocked(tid), "thread_parked");
     let c1 = invoke3(inv(ep_req, CAP_COPY), tid, R_RECV | R_SEND, 0);
     let c2 = invoke3(inv(ep_rep, CAP_COPY), tid, R_SEND | R_RECV, 0);
-    check(c1 != u64::MAX && c2 != u64::MAX, "cap_copy_to_thread");
-    check(thread_unpark(tid) != u64::MAX, "thread_unpark");
+    check(!is_err(c1) && !is_err(c2), "cap_copy_to_thread");
+    check(!is_err(thread_unpark(tid)), "thread_unpark");
     sys3(SYS_SEND, req_id, 41, u64::MAX);
     let r = recv1(rep_id);
     check(r == 42, "endpoint_send_recv_roundtrip");
@@ -1316,14 +1332,14 @@ unsafe fn main() -> ! {
         // refused (u64::MAX), a cap with GRANT is delivered to a waiting receiver.
         {
             let sp_ng = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
-            check(sp_ng != u64::MAX, "epsem_nbsend_grant_create");
+            check(!is_err(sp_ng), "epsem_nbsend_grant_create");
             let ng = invoke1(inv(sp_ng, CAP_DERIVE), R_READ | R_WRITE);
-            check(ng != u64::MAX, "epsem_nbsend_grant_derive_no_grant");
+            check(!is_err(ng), "epsem_nbsend_grant_derive_no_grant");
             // No receiver is needed: the GRANT check happens before delivery, so
             // a no-GRANT cap is refused with u64::MAX (not 1).
-            check(invoke2(inv(ep_nb, EP_NB_SEND), 0x88, ng) == u64::MAX, "epsem_nbsend_no_grant_refused");
+            check(invoke2(inv(ep_nb, EP_NB_SEND), 0x88, ng) == ERR_MISSING_CAPABILITY, "epsem_nbsend_no_grant_refused");
             let wg = invoke1(inv(sp_ng, CAP_DERIVE), R_READ | R_WRITE | R_GRANT);
-            check(wg != u64::MAX, "epsem_nbsend_grant_derive_grant");
+            check(!is_err(wg), "epsem_nbsend_grant_derive_grant");
             // With a receiver waiting, the GRANT cap is delivered (return 0).
             SHARED_WORD = nb_id;
             let tg2 = new_thread(blocked_recv_thread as usize as u64);
@@ -1388,7 +1404,7 @@ unsafe fn main() -> ! {
         // Notification bound to a TCB: signalling wakes the task without it
         // having registered a waiter (pending bits are kept for its wait).
         let nf_b = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
-        check(nf_b != u64::MAX, "epsem_notif_bind_create");
+        check(!is_err(nf_b), "epsem_notif_bind_create");
         let nf_bid = invoke0(inv(nf_b, CAP_OBJID));
         let tb2 = new_thread(idle_loop as usize as u64);
         check(wait_blocked(tb2), "epsem_notif_tcb_parked");
@@ -1401,7 +1417,7 @@ unsafe fn main() -> ! {
         // Binding a second notification to the same TCB replaces the first
         // binding, so signalling the OLD notification no longer wakes the TCB.
         let nf_c = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
-        check(nf_c != u64::MAX, "epsem_notif_rebind_create");
+        check(!is_err(nf_c), "epsem_notif_rebind_create");
         let tb3 = new_thread(idle_loop as usize as u64);
         check(wait_blocked(tb3), "epsem_notif_rebind_parked");
         check(invoke2(inv(nf_b, NOTIF_BIND_TCB), tb3, 0) == 0, "epsem_notif_rebind_first");
@@ -1423,9 +1439,9 @@ unsafe fn main() -> ! {
         let mut caps = [0u64; 200];
         for i in 0..200usize {
             let e = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
-            if e == u64::MAX { ok = false; break; }
+            if is_err(e) { ok = false; break; }
             let id = invoke0(inv(e, CAP_OBJID));
-            if id == u64::MAX { ok = false; break; }
+            if is_err(id) { ok = false; break; }
             for j in 0..i { if ids[j] == id { ok = false; } }
             ids[i] = id; caps[i] = e;
         }
@@ -1450,7 +1466,7 @@ unsafe fn main() -> ! {
         let mut all_gone = true;
         for i in 0..200usize {
             let _ = invoke0(inv(caps[i], CAP_DELETE));
-            if invoke0(inv(caps[i], CAP_OBJID)) != u64::MAX { all_gone = false; }
+            if !is_err(invoke0(inv(caps[i], CAP_OBJID))) { all_gone = false; }
         }
         check(all_gone, "endpoint_many_destroyed");
     }
@@ -1473,7 +1489,7 @@ unsafe fn main() -> ! {
         spins = 0;
         while SHARED_BUF[7] == 0 && spins < 20000 { sys0(SYS_YIELD); spins += 1; }
         check(SHARED_BUF[7] == 1, "ep_destroy_recv_woken");
-        check(SHARED_BUF[6] == u64::MAX, "ep_destroy_recv_eof");
+        check(is_err(SHARED_BUF[6]), "ep_destroy_recv_eof");
         let _ = invoke1(inv_root(TCB_TASK_KILL), tr);
 
         // Blocked sender is likewise woken.
@@ -1554,7 +1570,7 @@ unsafe fn main() -> ! {
     let ep_capid = invoke0(inv(ep_cap, CAP_OBJID));
     let sp_cap = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
     let sp_capid = invoke0(inv(sp_cap, CAP_OBJID));
-    check(sp_cap != u64::MAX && sp_capid != u64::MAX, "xfer_sharedpage_create");
+    check(!is_err(sp_cap) && !is_err(sp_capid), "xfer_sharedpage_create");
     const XFER_SLOT: u64 = 50;
     CAP_SLOTS[0] = XFER_SLOT;
     SHARED_WORD = ep_capid;
@@ -1569,8 +1585,8 @@ unsafe fn main() -> ! {
     let cw = recv1(ep_capid);
     check(cw == 0xCAFE, "send_caps_word");
     let last = invoke0(inv_root(CAP_LAST));
-    check(last != u64::MAX, "cap_last_slot");
-    let got_id = if last != u64::MAX { invoke0(inv(last, CAP_OBJID)) } else { u64::MAX };
+    check(!is_err(last), "cap_last_slot");
+    let got_id = if !is_err(last) { invoke0(inv(last, CAP_OBJID)) } else { ERR_FAILED_LOOKUP };
     check(got_id == sp_capid, "transferred_cap_objid_matches");
     let _ = invoke1(inv_root(TCB_TASK_KILL), tc);
 
@@ -1585,19 +1601,19 @@ unsafe fn main() -> ! {
         let mut ok = true;
         for k in 0..8usize {
             sps[k] = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
-            if sps[k] == u64::MAX { ok = false; }
+            if is_err(sps[k]) { ok = false; }
             spids[k] = invoke0(inv(sps[k], CAP_OBJID));
-            if spids[k] == u64::MAX { ok = false; }
+            if is_err(spids[k]) { ok = false; }
         }
         check(ok, "xfer8_create_pages");
         let t8 = new_thread(send_caps8_thread as usize as u64);
-        check(t8 != 0 && t8 != u64::MAX && wait_blocked(t8), "xfer8_thread_parked");
+        check(t8 != 0 && !is_err(t8) && wait_blocked(t8), "xfer8_thread_parked");
         // Grant the endpoint (SEND) + the 8 shared pages into fixed slots 60..67.
         let _ = invoke3(inv(ep8, CAP_COPY), t8, R_SEND, 0);
         CAP_SLOTS[0] = 60;
         let mut granted = true;
         for k in 0..8usize {
-            if invoke4(inv(sps[k], CAP_COPY), t8, R_READ | R_WRITE | R_GRANT, 0, 60 + k as u64) == u64::MAX { granted = false; }
+            if is_err(invoke4(inv(sps[k], CAP_COPY), t8, R_READ | R_WRITE | R_GRANT, 0, 60 + k as u64)) { granted = false; }
         }
         // Wait: CAP_SLOTS[k] must be set BEFORE spawning the thread reads them.
         // (We set them above before thread_unpark, which is what triggers the run.)
@@ -1625,22 +1641,22 @@ unsafe fn main() -> ! {
         let ep_g = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
         let ep_gid = invoke0(inv(ep_g, CAP_OBJID));
         let sp_g = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
-        check(ep_g != u64::MAX && sp_g != u64::MAX, "grant_xfer_create");
+        check(!is_err(ep_g) && !is_err(sp_g), "grant_xfer_create");
         // Derive a copy WITHOUT GRANT (R_READ|R_WRITE only).
         let no_grant = invoke1(inv(sp_g, CAP_DERIVE), R_READ | R_WRITE);
-        check(no_grant != u64::MAX, "grant_xfer_derive_no_grant");
+        check(!is_err(no_grant), "grant_xfer_derive_no_grant");
         // Sending the no-GRANT cap via SYS_SEND_CAPS must be refused (u64::MAX).
         let slots = [no_grant];
         let r1 = sys4(SYS_SEND_CAPS, ep_gid, 0x1111, (&raw const slots) as u64, 1);
-        check(r1 == u64::MAX, "grant_xfer_send_caps_refused");
+        check(is_err(r1), "grant_xfer_send_caps_refused");
         // Sending a cap WITH GRANT still works.
         let with_grant = invoke1(inv(sp_g, CAP_DERIVE), R_READ | R_WRITE | R_GRANT);
-        check(with_grant != u64::MAX, "grant_xfer_derive_with_grant");
+        check(!is_err(with_grant), "grant_xfer_derive_with_grant");
         let slots2 = [with_grant];
         // Spawn a receiver so the send is accepted; then read the word back.
         SHARED_WORD = ep_gid;
         let tg = new_thread(blocked_recv_thread as usize as u64);
-        check(tg != 0 && tg != u64::MAX && wait_blocked(tg), "grant_xfer_recv_parked");
+        check(tg != 0 && !is_err(tg) && wait_blocked(tg), "grant_xfer_recv_parked");
         let _ = invoke3(inv(ep_g, CAP_COPY), tg, R_RECV | R_GRANT, 0);
         SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
         thread_unpark(tg);
@@ -1681,7 +1697,7 @@ unsafe fn main() -> ! {
         SHARED_WORD = sv_req;
         SHARED_BUF[7] = 0; SHARED_BUF[8] = 0; SHARED_BUF[9] = u64::MAX; SHARED_BUF[10] = 0;
         let tsv = new_thread(savecaller_server as usize as u64);
-        check(tsv != 0 && tsv != u64::MAX, "savecaller_thread_create");
+        check(tsv != 0 && !is_err(tsv), "savecaller_thread_create");
         check(wait_blocked(tsv), "savecaller_thread_parked");
         let _ = invoke3(inv(ep_sv, CAP_COPY), tsv, R_RECV, 0);
         // Server needs a reply endpoint cap only for the Call authorization;
@@ -1693,9 +1709,9 @@ unsafe fn main() -> ! {
         // Wait for server to record its slot/result state.
         let mut spins = 0u64;
         while SHARED_BUF[7] == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
-        check(SHARED_BUF[8] != u64::MAX, "savecaller_returns_cap");
+        check(!is_err(SHARED_BUF[8]), "savecaller_returns_cap");
         check(SHARED_BUF[9] == 0, "savecaller_cap_reply_ok");
-        check(SHARED_BUF[10] == u64::MAX, "savecaller_second_reply_fails");
+        check(is_err(SHARED_BUF[10]), "savecaller_second_reply_fails");
         let _ = invoke1(inv_root(TCB_TASK_KILL), tsv);
     }
 
@@ -1716,14 +1732,14 @@ unsafe fn main() -> ! {
         for k in 7..16 { SHARED_BUF[k] = 0; }
         SHARED_BUF[0] = old_req; SHARED_BUF[1] = new_req;
         let told = new_thread(stale_old_server as usize as u64);
-        check(told != 0 && told != u64::MAX, "stale_old_server_create");
+        check(told != 0 && !is_err(told), "stale_old_server_create");
         check(wait_blocked(told), "stale_old_server_parked");
         let _ = invoke3(inv(ep_old, CAP_COPY), told, R_RECV, 0);
         let _ = invoke3(inv(ep_oldr, CAP_COPY), told, R_SEND | R_RECV, 0);
         thread_unpark(told);
         // First Call to the old server times out (it saves the cap but waits).
         let to = sys4(SYS_CALL_TIMEOUT, old_req, old_rep, 5, 3);
-        check(to == u64::MAX && sys0(SYS_CALL_STATUS) == 2, "stale_call_timed_out");
+        check(to == ERR_TIMEOUT, "stale_call_timed_out");
         let mut spins = 0u64;
         while SHARED_BUF[8] == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
         check(SHARED_BUF[8] == 1, "stale_old_server_saved_cap");
@@ -1731,7 +1747,7 @@ unsafe fn main() -> ! {
         // calling task. The old server tries its stale cap while we are blocked
         // in the new Call.
         let tnew = new_thread(stale_new_server as usize as u64);
-        check(tnew != 0 && tnew != u64::MAX, "stale_new_server_create");
+        check(tnew != 0 && !is_err(tnew), "stale_new_server_create");
         check(wait_blocked(tnew), "stale_new_server_parked");
         let _ = invoke3(inv(ep_new, CAP_COPY), tnew, R_RECV, 0);
         let _ = invoke3(inv(ep_newr, CAP_COPY), tnew, R_SEND | R_RECV, 0);
@@ -1747,7 +1763,7 @@ unsafe fn main() -> ! {
         spins = 0;
         while unsafe { core::ptr::read_volatile(&raw const SHARED_BUF[12]) } == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        check(unsafe { core::ptr::read_volatile(&raw const SHARED_BUF[12]) } == u64::MAX, "stale_old_reply_cap_rejected");
+        check(is_err(unsafe { core::ptr::read_volatile(&raw const SHARED_BUF[12]) }), "stale_old_reply_cap_rejected");
         check(unsafe { core::ptr::read_volatile(&raw const SHARED_BUF[13]) } == 0, "stale_new_reply_cap_ok");
         let _ = invoke1(inv_root(TCB_TASK_KILL), told);
         let _ = invoke1(inv_root(TCB_TASK_KILL), tnew);
@@ -1768,7 +1784,7 @@ unsafe fn main() -> ! {
         SHARED_BUF[0] = to_send; SHARED_BUF[1] = to_rep;
         SHARED_BUF[3] = 0; SHARED_BUF[4] = 0; SHARED_BUF[5] = 0;
         let tto = new_thread(timeout_client_thread as usize as u64);
-        check(tto != 0 && tto != u64::MAX, "timeout_ep_client_create");
+        check(tto != 0 && !is_err(tto), "timeout_ep_client_create");
         check(wait_blocked(tto), "timeout_ep_client_parked");
         let _ = invoke3(inv(ep_tos, CAP_COPY), tto, R_SEND, 0);
         let _ = invoke3(inv(ep_tor, CAP_COPY), tto, R_RECV, 0);
@@ -1782,11 +1798,11 @@ unsafe fn main() -> ! {
         // Caller must still be parked (waiting for our reply).
         check(SHARED_BUF[5] == 0, "timeout_ep_caller_still_parked");
         // The handler reply becomes the faulting Call result word.
-        check(sys1(SYS_REPLY, u64::MAX) == 0, "timeout_ep_reply_ok");
+        check(sys1(SYS_REPLY, 0xDEAD) == 0, "timeout_ep_reply_ok");
         let mut spins = 0u64;
         while SHARED_BUF[5] == 0 && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
         check(SHARED_BUF[5] == 1, "timeout_ep_caller_resumed");
-        check(SHARED_BUF[3] == u64::MAX && SHARED_BUF[4] == 2, "timeout_ep_caller_status_timeout");
+        check(SHARED_BUF[3] == 0xDEAD, "timeout_ep_caller_timeout_reply");
         let _ = invoke1(inv_root(TCB_TASK_KILL), tto);
     }
 
@@ -1819,8 +1835,7 @@ unsafe fn main() -> ! {
     let nr2id = invoke0(inv(nr2, CAP_OBJID));
     let _ = (ep_nosid, ep_nrid, nos2id, nr2id);
     let to = sys4(SYS_CALL_TIMEOUT, nos2id, nr2id, 1, 4);
-    check(to == u64::MAX, "call_timeout_returns_max");
-    check(sys0(SYS_CALL_STATUS) == 2, "call_timeout_status");
+    check(to == ERR_TIMEOUT, "call_timeout_returns_error");
 
     // 5d) Peer death: a client thread blocks in Call to a server thread; the
     //     parent (us) kills the server while the reply is pending -> the caller
@@ -1845,58 +1860,57 @@ unsafe fn main() -> ! {
     let mut spins = 0u64;
     while SHARED_BUF[5] == 0 && spins < 200000 { sys0(SYS_YIELD); spins += 1; }
     check(SHARED_BUF[5] == 1, "peer_died_client_done");
-    check(SHARED_BUF[3] == u64::MAX, "call_peer_died_returns_max");
-    check(SHARED_BUF[4] == 1, "call_peer_died_status");
+    check(SHARED_BUF[3] == ERR_PEER_DIED, "call_peer_died_returns_error");
     let _ = invoke1(inv_root(TCB_TASK_KILL), tc_pd);
 
     // 6) Capabilities: count/copy/derive/revoke/find/named.
     let before = cap_count();
     let sp = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
-    check(sp != u64::MAX, "sharedpage_create");
+    check(!is_err(sp), "sharedpage_create");
     check(cap_count() == before + 1, "cap_count_grows");
     let derived = invoke2(inv(sp, CAP_DERIVE), R_READ, 0);
-    check(derived != u64::MAX, "cap_derive");
+    check(!is_err(derived), "cap_derive");
     // Derived child must be weaker: WRITE not allowed on derived cap.
     let derived_map = invoke0(inv(derived, PAGE_MAP));
     check(derived_map != 0, "derived_cap_usable");
     let revoked = invoke0(inv(sp, CAP_REVOKE));
-    check(revoked != u64::MAX && revoked >= 2, "cap_revoke_subtree");
+    check(!is_err(revoked) && revoked >= 2, "cap_revoke_subtree");
     check(cap_count() == before, "cap_revoke_removed_children");
 
     let ep_n = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
     let ep_nid = invoke0(inv(ep_n, CAP_OBJID));
-    check(ep_nid != u64::MAX, "cap_objid");
+    check(!is_err(ep_nid), "cap_objid");
     // seL4 CNode_Copy / CNode_Mint: copy to an explicit destination slot, with
     // an optional badge override; unsupported destination (occupied) refused.
     let minted = invoke4(inv(ep_n, CAP_COPY), me, R_SEND | R_RECV, 0x42, 220);
     check(minted == 220, "cap_mint_explicit_slot");
     check(invoke0(inv(220, CAP_OBJID)) == ep_nid, "cap_mint_slot_objid");
     check(invoke1(inv(220, CAP_KIND), 220) == 1, "cap_mint_slot_kind");
-    check(invoke4(inv(ep_n, CAP_COPY), me, R_SEND, 0, 220) == u64::MAX, "cap_mint_occupied_slot_refused");
+    check(is_err(invoke4(inv(ep_n, CAP_COPY), me, R_SEND, 0, 220)), "cap_mint_occupied_slot_refused");
     let found_id = invoke3(inv_root(CAP_FIND), 0, ep_nid, 0);
-    check(found_id != u64::MAX, "cap_find_by_objid");
+    check(!is_err(found_id), "cap_find_by_objid");
 
     // 6a3) CNode object (seL4 CNode): a capability table owned by an object.
     //      Copy a cap into it, read it back by slot, delete it, revoke it.
     {
         let cn = obj_create(OT_CNODE, R_READ | R_WRITE | R_GRANT);
-        check(cn != u64::MAX, "cnode_create");
+        check(!is_err(cn), "cnode_create");
         let ep_cn = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
         let ep_cn_id = invoke0(inv(ep_cn, CAP_OBJID));
-        check(ep_cn_id != u64::MAX, "cnode_endpoint_create");
+        check(!is_err(ep_cn_id), "cnode_endpoint_create");
         // Copy endpoint cap into CNode slot 5.
         check(invoke3(inv(cn, CNODE_COPY), ep_cn, 5, R_SEND | R_RECV) == 0, "cnode_copy");
         check(invoke1(inv(cn, CNODE_GET), 5) == ep_cn_id, "cnode_get_returns_objid");
         // Slot 5 is occupied: a second copy to the same slot is refused.
-        check(invoke3(inv(cn, CNODE_COPY), ep_cn, 5, R_SEND) == u64::MAX, "cnode_slot_occupied_refused");
+        check(is_err(invoke3(inv(cn, CNODE_COPY), ep_cn, 5, R_SEND)), "cnode_slot_occupied_refused");
         // Mint with an explicit badge into slot 6.
         check(invoke4(inv(cn, CNODE_MINT), ep_cn, 6, R_SEND, 0xBEEF) == 0, "cnode_mint");
         check(invoke1(inv(cn, CNODE_GET), 6) == ep_cn_id, "cnode_mint_get_objid");
         // No amplification: derive rights not held by the source.
-        check(invoke3(inv(cn, CNODE_COPY), ep_cn, 7, R_READ | R_WRITE) == u64::MAX, "cnode_copy_no_amplify");
+        check(is_err(invoke3(inv(cn, CNODE_COPY), ep_cn, 7, R_READ | R_WRITE)), "cnode_copy_no_amplify");
         // Delete slot 5 → GET returns u64::MAX (empty).
         check(invoke1(inv(cn, CNODE_DELETE), 5) == 0, "cnode_delete");
-        check(invoke1(inv(cn, CNODE_GET), 5) == u64::MAX, "cnode_get_empty_after_delete");
+        check(is_err(invoke1(inv(cn, CNODE_GET), 5)), "cnode_get_empty_after_delete");
         // Slot 6 still holds the earlier minted cap; recreate slot 5 (copy) and
         // exercise Move / Rotate / Mutate on the CNode object (seL4 CNode_Move
         // / CNode_Rotate / CNode_Mutate).
@@ -1904,7 +1918,7 @@ unsafe fn main() -> ! {
         // badge via CNode_Mutate (badge change requires GRANT, seL4 rule).
         check(invoke3(inv(cn, CNODE_COPY), ep_cn, 5, R_SEND | R_RECV | R_GRANT) == 0, "cnode_recreate_5");
         check(invoke2(inv(cn, CNODE_MOVE), 5, 9) == 0, "cnode_move");
-        check(invoke1(inv(cn, CNODE_GET), 5) == u64::MAX, "cnode_move_src_empty");
+        check(is_err(invoke1(inv(cn, CNODE_GET), 5)), "cnode_move_src_empty");
         check(invoke1(inv(cn, CNODE_GET), 9) == ep_cn_id, "cnode_move_dst_same_obj");
         check(invoke2(inv(cn, CNODE_ROTATE), 6, 9) == 0, "cnode_rotate");
         check(invoke1(inv(cn, CNODE_GET), 6) == ep_cn_id && invoke1(inv(cn, CNODE_GET), 9) == ep_cn_id, "cnode_rotate_both");
@@ -1912,13 +1926,13 @@ unsafe fn main() -> ! {
         // GRANT): mutate reduces rights to SEND and changes its badge; then
         // amplification must fail.
         check(invoke3(inv(cn, CNODE_MUTATE), 6, R_SEND, 0x77) == 0, "cnode_mutate");
-        check(invoke3(inv(cn, CNODE_MUTATE), 6, R_READ | R_WRITE, 0) == u64::MAX, "cnode_mutate_no_amplify");
+        check(is_err(invoke3(inv(cn, CNODE_MUTATE), 6, R_READ | R_WRITE, 0)), "cnode_mutate_no_amplify");
         // Revoke slot 6's subtree (removes the cap from the CNode).
         let rn = invoke1(inv(cn, CNODE_REVOKE), 6);
-        check(rn != u64::MAX && rn >= 1, "cnode_revoke");
-        check(invoke1(inv(cn, CNODE_GET), 6) == u64::MAX, "cnode_revoke_removed");
+        check(!is_err(rn) && rn >= 1, "cnode_revoke");
+        check(is_err(invoke1(inv(cn, CNODE_GET), 6)), "cnode_revoke_removed");
         // Deleting the CNode object through its cap revokes its caps.
-        check(invoke0(inv(cn, CAP_DELETE)) != u64::MAX, "cnode_destroy");
+        check(!is_err(invoke0(inv(cn, CAP_DELETE))), "cnode_destroy");
     }
 
     // 6a3b) issue #26: capability tables grow beyond MAX_SLOTS in fixed-size
@@ -1930,44 +1944,44 @@ unsafe fn main() -> ! {
         let cn = obj_create(OT_CNODE, R_READ | R_WRITE | R_GRANT);
         let ep_g = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
         let ep_gid = invoke0(inv(ep_g, CAP_OBJID));
-        check(cn != u64::MAX && ep_g != u64::MAX && ep_gid != u64::MAX, "capgrow_cnode_objs");
+        check(!is_err(cn) && !is_err(ep_g) && !is_err(ep_gid), "capgrow_cnode_objs");
         let big_slot: u64 = 20000;
         check(invoke3(inv(cn, CNODE_COPY), ep_g, big_slot, R_SEND | R_RECV) == 0, "capgrow_cnode_copy_high_slot");
         check(invoke1(inv(cn, CNODE_GET), big_slot) == ep_gid, "capgrow_cnode_get_high_slot");
         check(invoke1(inv(cn, CNODE_DELETE), big_slot) == 0, "capgrow_cnode_delete_high_slot");
-        check(invoke1(inv(cn, CNODE_GET), big_slot) == u64::MAX, "capgrow_cnode_high_slot_empty");
+        check(is_err(invoke1(inv(cn, CNODE_GET), big_slot)), "capgrow_cnode_high_slot_empty");
         let _ = invoke0(inv(cn, CAP_DELETE));
 
         // (b) The caller's own table grows past MAX_SLOTS via derive: 1200
         //     derived caps live in the chunked overflow; count grows, then a
         //     revoke reclaims them.
         let fr_g = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-        check(fr_g != u64::MAX, "capgrow_frame");
+        check(!is_err(fr_g), "capgrow_frame");
         let base_cnt = cap_count();
         let mut grew = 0u64;
-        let mut first_derived = u64::MAX;
+        let mut first_derived = ERR_FAILED_LOOKUP;
         for _ in 0..1200u64 {
             let d = invoke2(inv(fr_g, CAP_DERIVE), R_READ, 0);
-            if d == u64::MAX { break; }
-            if first_derived == u64::MAX { first_derived = d; }
+            if is_err(d) { break; }
+            if is_err(first_derived) { first_derived = d; }
             grew += 1;
         }
         check(grew == 1200, "capgrow_derive_1200");
         check(cap_count() >= base_cnt + 1200, "capgrow_count_reflects_overflow");
-        check(first_derived != u64::MAX && invoke0(inv(first_derived, CAP_OBJID)) != u64::MAX,
+        check(!is_err(first_derived) && !is_err(invoke0(inv(first_derived, CAP_OBJID))),
               "capgrow_overflow_slot_usable");
         // Revoke the SOURCE cap: every derived copy is a descendant and is
         // reclaimed from the caller's table (the source cap itself is also removed).
         let rv = invoke0(inv(fr_g, CAP_REVOKE));
-        check(rv != u64::MAX && rv >= 1200, "capgrow_revoke_reclaims");
+        check(!is_err(rv) && rv >= 1200, "capgrow_revoke_reclaims");
         check(cap_count() <= base_cnt, "capgrow_count_back_after_revoke");
         let _ = invoke0(inv(fr_g, CAP_DELETE));
 
         // (c) Untyped_Retype with an absurd batch count is refused up front
         //     (u64::MAX), never growing the table unboundedly or panicking.
         let ut_big = alloc_untyped(4);
-        check(ut_big != u64::MAX, "capgrow_untyped");
-        check(invoke4(inv(ut_big, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 1_000_000) == u64::MAX,
+        check(!is_err(ut_big), "capgrow_untyped");
+        check(is_err(invoke4(inv(ut_big, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 1_000_000)),
               "capgrow_retype_huge_count_refused");
         let _ = invoke0(inv(ut_big, CAP_DELETE));
 
@@ -1977,14 +1991,14 @@ unsafe fn main() -> ! {
         //     (the root task's table is the one above; here it is a non-root
         //     task created via TCB_THREAD_CREATE with a copied Frame cap).
         let fr_w = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-        check(fr_w != u64::MAX, "capgrow_worker_frame");
+        check(!is_err(fr_w), "capgrow_worker_frame");
         let tw = new_thread(capgrow_worker as usize as u64);
-        check(tw != 0 && tw != u64::MAX, "capgrow_worker_create");
+        check(tw != 0 && !is_err(tw), "capgrow_worker_create");
         check(wait_blocked(tw), "capgrow_worker_parked");
         // Copy the Frame cap into the worker's table; the kernel picks the slot
         // and we record it in CAPGROW_FRAME_SLOT before unparking.
         let wslot = invoke3(inv(fr_w, CAP_COPY), tw, R_READ | R_WRITE | R_GRANT, 0);
-        check(wslot != u64::MAX, "capgrow_worker_grant_frame");
+        check(!is_err(wslot), "capgrow_worker_grant_frame");
         CAPGROW_FRAME_SLOT = wslot;
         thread_unpark(tw);
         // Bound the wait by a counter (not wall-clock) so a heavily loaded TCG
@@ -2007,7 +2021,7 @@ unsafe fn main() -> ! {
         let cn = obj_create(OT_CNODE, R_READ | R_WRITE | R_GRANT);
         let ut = alloc_untyped(4);
         let vs = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
-        check(e != u64::MAX && n != u64::MAX && fr != u64::MAX && cn != u64::MAX && ut != u64::MAX && vs != u64::MAX, "capkind_create");
+        check(!is_err(e) && !is_err(n) && !is_err(fr) && !is_err(cn) && ut != ERR_FAILED_LOOKUP && vs != ERR_FAILED_LOOKUP, "capkind_create");
         check(invoke1(inv(e, CAP_KIND), e) == 1, "capkind_endpoint");
         check(invoke1(inv(e, CAP_KIND), n) == 2, "capkind_notification");
         check(invoke1(inv(e, CAP_KIND), fr) == 3, "capkind_frame");
@@ -2024,20 +2038,20 @@ unsafe fn main() -> ! {
     //     copy in the receiver's table too (cap_count returns to baseline).
     {
         let ep_x = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
-        check(ep_x != u64::MAX, "xrev_endpoint_create");
+        check(!is_err(ep_x), "xrev_endpoint_create");
         let ep_xid = invoke0(inv(ep_x, CAP_OBJID));
         SHARED_WORD = ep_xid;
         let tx = new_thread(xrev_thread as usize as u64);
-        check(tx != 0 && tx != u64::MAX, "xrev_thread_create");
+        check(tx != 0 && !is_err(tx), "xrev_thread_create");
         check(wait_blocked(tx), "xrev_thread_parked");
         // Grant a copy of ep_x to tx (child of the root's cap).
         let xcopy = invoke3(inv(ep_x, CAP_COPY), tx, R_SEND | R_RECV, 0);
-        check(xcopy != u64::MAX, "xrev_cross_copy");
+        check(!is_err(xcopy), "xrev_cross_copy");
         let before_rev = cap_count();
         check(before_rev >= 2, "xrev_before_count");
         // Revoke the root's cap: must remove BOTH the root cap and tx's copy.
         let xn = invoke0(inv(ep_x, CAP_REVOKE));
-        check(xn != u64::MAX && xn >= 2, "xrev_revoke_cross_task_count");
+        check(!is_err(xn) && xn >= 2, "xrev_revoke_cross_task_count");
         let after_rev = cap_count();
         put_str("xrev counts: before="); put_hex(before_rev);
         put_str(" after="); put_hex(after_rev);
@@ -2053,25 +2067,25 @@ unsafe fn main() -> ! {
         let mv_id = invoke0(inv(ep_mv, CAP_OBJID));
         let cnt0 = cap_count();
         let d = invoke2(inv(ep_mv, CAP_DERIVE), R_SEND | R_RECV, 0);
-        check(d != u64::MAX, "capop_derive");
+        check(!is_err(d), "capop_derive");
         // Move derived cap d to a fresh slot: returns the dst slot; count same.
         let dst = d + 40;
         let moved = invoke2(inv(d, CAP_MOVE), dst, 0);
         check(moved == dst, "capop_move_returns_dst");
-        check(invoke0(inv(d, CAP_OBJID)) == u64::MAX, "capop_move_src_empty");
+        check(is_err(invoke0(inv(d, CAP_OBJID))), "capop_move_src_empty");
         check(invoke0(inv(dst, CAP_OBJID)) == mv_id, "capop_move_same_obj");
         check(cap_count() == cnt0 + 1, "capop_move_count_same");
         // Mutate: reduce rights to SEND only (subset); badge change without
         // GRANT is refused.
-        check(invoke3(inv(dst, CAP_MUTATE), R_SEND, 0xBEEF, 0) == u64::MAX, "capop_mutate_badge_needs_grant");
+        check(invoke3(inv(dst, CAP_MUTATE), R_SEND, 0xBEEF, 0) == ERR_MISSING_CAPABILITY, "capop_mutate_badge_needs_grant");
         check(invoke3(inv(dst, CAP_MUTATE), R_SEND, u64::MAX, 0) == 0, "capop_mutate_rights");
         let c = invoke2(inv(dst, CAP_DERIVE), R_SEND | R_RECV, 0);
-        check(c == u64::MAX, "capop_mutate_no_amplify");
+        check(is_err(c), "capop_mutate_no_amplify");
         // Rotate: swap ep_mv (root, ALL) with dst (SEND only).
         check(invoke2(inv(ep_mv, CAP_ROTATE), dst, 0) == 0, "capop_rotate_ok");
         // The root (ALL rights) is now in dst; ep_mv holds the SEND-only cap.
         let s2 = invoke2(inv(dst, CAP_DERIVE), R_SEND | R_RECV, 0);
-        check(s2 != u64::MAX, "capop_rotate_rights_moved");
+        check(!is_err(s2), "capop_rotate_rights_moved");
         // Cleanup: revoke the root now in dst (also revokes s2); the SEND-only
         // cap in ep_mv had parent == the old root's id? It was derived from root,
         // so it is in root's subtree and gets revoked too.
@@ -2083,40 +2097,40 @@ unsafe fn main() -> ! {
     //     the new owner must observe zeroed memory (no stale data leak).
     {
         let u1 = alloc_untyped(4);
-        check(u1 != u64::MAX, "xzero_untyped_create");
+        check(!is_err(u1), "xzero_untyped_create");
         let f1 = invoke4(inv(u1, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 0);
-        check(f1 != u64::MAX, "xzero_frame_retype1");
+        check(!is_err(f1), "xzero_frame_retype1");
         let va1 = invoke0(inv(f1, FRAME_MAP));
-        check(va1 != u64::MAX && va1 != 0, "xzero_frame_map1");
+        check(!is_err(va1) && va1 != 0, "xzero_frame_map1");
         *(va1 as *mut u64) = 0xDEAD_BEEF_CAFE_BABE;
         *((va1 + 0x800) as *mut u64) = 0xAAAA_BBBB_CCCC_DDDD;
         let _ = invoke0(inv(f1, FRAME_UNMAP));
         let _ = invoke0(inv(f1, CAP_DELETE));
         // Retype the same untyped offset into a new Frame; must be zero-filled.
         let f2 = invoke4(inv(u1, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 0);
-        check(f2 != u64::MAX, "xzero_frame_retype2");
+        check(!is_err(f2), "xzero_frame_retype2");
         let va2 = invoke0(inv(f2, FRAME_MAP));
-        check(va2 != u64::MAX && va2 != 0, "xzero_frame_map2");
+        check(!is_err(va2) && va2 != 0, "xzero_frame_map2");
         let zero_ok = *(va2 as *const u64) == 0 && *((va2 + 0x800) as *const u64) == 0;
         check(zero_ok, "xzero_retype_clears_memory");
     }
 
     // 7) SharedPage map + phys + Frame map/unmap into self.
     let sp2 = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
-    check(sp2 != u64::MAX, "sharedpage_create2");
+    check(!is_err(sp2), "sharedpage_create2");
     check(invoke0(inv(sp2, PAGE_PHYS)) != 0, "sharedpage_phys");
     // PAGE_PHYS requires READ on the SharedPage cap: a WRITE-only derived cap is
     // refused (no physical-address leak via a cap without READ).
     {
         let sp_wo = invoke1(inv(sp2, CAP_DERIVE), R_WRITE);
-        check(sp_wo != u64::MAX, "sharedpage_phys_derive_wo");
-        check(invoke0(inv(sp_wo, PAGE_PHYS)) == u64::MAX, "sharedpage_phys_wo_refused");
+        check(!is_err(sp_wo), "sharedpage_phys_derive_wo");
+        check(is_err(invoke0(inv(sp_wo, PAGE_PHYS))), "sharedpage_phys_wo_refused");
         let sp_ro = invoke1(inv(sp2, CAP_DERIVE), R_READ);
-        check(sp_ro != u64::MAX && invoke0(inv(sp_ro, PAGE_PHYS)) != 0 && invoke0(inv(sp_ro, PAGE_PHYS)) != u64::MAX,
+        check(!is_err(sp_ro) && invoke0(inv(sp_ro, PAGE_PHYS)) != 0 && !is_err(invoke0(inv(sp_ro, PAGE_PHYS))),
               "sharedpage_phys_ro_ok");
     }
     let sp_va = invoke0(inv(sp2, PAGE_MAP));
-    check(sp_va != u64::MAX && sp_va != 0, "sharedpage_map");
+    check(!is_err(sp_va) && sp_va != 0, "sharedpage_map");
     // SharedPage VA uniqueness: 260 live SharedPages (more than the old 256-slot
     // id%256 window) must map at distinct user VAs; two objects 256 apart used to
     // alias the same VA.
@@ -2127,9 +2141,9 @@ unsafe fn main() -> ! {
         let mut distinct = true;
         for i in 0..260usize {
             sps[i] = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
-            if sps[i] == u64::MAX { ok = false; break; }
+            if is_err(sps[i]) { ok = false; break; }
             vas[i] = invoke0(inv(sps[i], PAGE_MAP));
-            if vas[i] == u64::MAX || vas[i] == 0 { ok = false; break; }
+            if is_err(vas[i]) || vas[i] == 0 { ok = false; break; }
             for j in 0..i { if vas[j] == vas[i] { distinct = false; } }
         }
         check(ok, "sharedpage_many_map_ok");
@@ -2137,21 +2151,21 @@ unsafe fn main() -> ! {
         // Writing through each VA hits its own frame (no aliasing).
         let mut own = true;
         for i in 0..260usize {
-            if sps[i] != u64::MAX && vas[i] != u64::MAX { *(vas[i] as *mut u64) = 0xA000 + i as u64; }
+            if !is_err(sps[i]) && !is_err(vas[i]) { *(vas[i] as *mut u64) = 0xA000 + i as u64; }
         }
         for i in 0..260usize {
-            if sps[i] != u64::MAX && vas[i] != u64::MAX && *(vas[i] as *const u64) != 0xA000 + i as u64 { own = false; }
+            if !is_err(sps[i]) && !is_err(vas[i]) && *(vas[i] as *const u64) != 0xA000 + i as u64 { own = false; }
         }
         check(own, "sharedpage_many_no_alias");
         for i in 0..260usize {
-            if sps[i] != u64::MAX { let _ = invoke0(inv(sps[i], CAP_DELETE)); }
+            if !is_err(sps[i]) { let _ = invoke0(inv(sps[i], CAP_DELETE)); }
         }
     }
     *(sp_va as *mut u64) = 0xdead_beef_1234_5678;
     check(*(sp_va as *const u64) == 0xdead_beef_1234_5678, "sharedpage_rw");
     let f4 = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
     let f4_va = invoke0(inv(f4, FRAME_MAP));
-    check(f4_va != u64::MAX && f4_va != 0, "frame_map_into_self");
+    check(!is_err(f4_va) && f4_va != 0, "frame_map_into_self");
     *(f4_va as *mut u64) = 0x1122_3344_5566_7788;
     check(*(f4_va as *const u64) == 0x1122_3344_5566_7788, "frame_rw");
     let unmap_n = invoke0(inv(f4, FRAME_UNMAP));
@@ -2166,9 +2180,9 @@ unsafe fn main() -> ! {
         let mut ok = true;
         for i in 0..300usize {
             fr[i] = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-            if fr[i] == u64::MAX { ok = false; break; }
+            if is_err(fr[i]) { ok = false; break; }
             va[i] = invoke0(inv(fr[i], FRAME_MAP));
-            if va[i] == u64::MAX || va[i] == 0 { ok = false; break; }
+            if is_err(va[i]) || va[i] == 0 { ok = false; break; }
             *(va[i] as *mut u64) = 0xF000_0000_0000_0000 | (i as u64);
         }
         check(ok, "frame_map_many_create");
@@ -2185,13 +2199,13 @@ unsafe fn main() -> ! {
         }
         check(intact, "frame_map_many_no_alias");
         for i in 0..300usize {
-            if fr[i] != u64::MAX { let _ = invoke0(inv(fr[i], FRAME_UNMAP)); }
+            if !is_err(fr[i]) { let _ = invoke0(inv(fr[i], FRAME_UNMAP)); }
         }
         // Destroying all the frames must still succeed (refcounts balanced).
         let mut all_dead = true;
         for i in 0..300usize {
-            if fr[i] != u64::MAX {
-                if invoke0(inv(fr[i], CAP_DELETE)) == u64::MAX { all_dead = false; }
+            if !is_err(fr[i]) {
+                if is_err(invoke0(inv(fr[i], CAP_DELETE))) { all_dead = false; }
             }
         }
         check(all_dead, "frame_map_many_destroy");
@@ -2205,13 +2219,13 @@ unsafe fn main() -> ! {
         let mut ok = true;
         for i in 0..64usize {
             fr[i] = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-            if fr[i] == u64::MAX { ok = false; break; }
+            if is_err(fr[i]) { ok = false; break; }
         }
         check(ok, "hint_frame_create_64");
         // Destroy every second frame: those slots/caps become free.
         let mut dead_ok = true;
         for i in (0..64usize).step_by(2) {
-            if invoke0(inv(fr[i], CAP_DELETE)) == u64::MAX { dead_ok = false; }
+            if is_err(invoke0(inv(fr[i], CAP_DELETE))) { dead_ok = false; }
         }
         check(dead_ok, "hint_frame_destroy_even");
         // Recreate 32 frames: the freed slots/caps must be reused (a new frame's
@@ -2220,7 +2234,7 @@ unsafe fn main() -> ! {
         let mut reused = true;
         for i in 0..32usize {
             re[i] = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-            if re[i] == u64::MAX { reused = false; break; }
+            if is_err(re[i]) { reused = false; break; }
         }
         check(reused, "hint_frame_recreate_32");
         // The 32 surviving caps (odd frames) must be distinct from the 32
@@ -2239,18 +2253,18 @@ unsafe fn main() -> ! {
     {
         let vsr = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
         let fr_ro = obj_create(OT_FRAME, R_READ | R_GRANT);
-        check(vsr != u64::MAX && fr_ro != u64::MAX, "vmap_rights_create");
+        check(!is_err(vsr) && !is_err(fr_ro), "vmap_rights_create");
         let va_probe = arch::TEST_VA + 0x20_000;
         // Frame cap has READ only: mapping with WRITE must be refused.
-        check(invoke3(inv(vsr, VSPACE_MAP), fr_ro, va_probe, R_READ | R_WRITE) == u64::MAX,
+        check(is_err(invoke3(inv(vsr, VSPACE_MAP), fr_ro, va_probe, R_READ | R_WRITE)),
               "vmap_rights_write_amplifies_refused");
         // Read-only mapping is allowed.
         check(invoke3(inv(vsr, VSPACE_MAP), fr_ro, va_probe, R_READ) == 0, "vmap_rights_ro_map_ok");
         let _ = invoke1(inv(vsr, VSPACE_UNMAP), va_probe);
         // A write-only Frame cap can be mapped writable but not readable.
         let fr_wo = obj_create(OT_FRAME, R_WRITE | R_GRANT);
-        check(fr_wo != u64::MAX, "vmap_rights_wo_create");
-        check(invoke3(inv(vsr, VSPACE_MAP), fr_wo, va_probe, R_READ) == u64::MAX,
+        check(!is_err(fr_wo), "vmap_rights_wo_create");
+        check(is_err(invoke3(inv(vsr, VSPACE_MAP), fr_wo, va_probe, R_READ)),
               "vmap_rights_read_amplifies_refused");
         check(invoke3(inv(vsr, VSPACE_MAP), fr_wo, va_probe, R_WRITE) == 0, "vmap_rights_wo_map_ok");
         let _ = invoke0(inv(vsr, CAP_DELETE));
@@ -2261,20 +2275,20 @@ unsafe fn main() -> ! {
     {
         let vs_rw = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
         let fr_c = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-        check(vs_rw != u64::MAX && fr_c != u64::MAX, "vspace_cap_create");
+        check(!is_err(vs_rw) && !is_err(fr_c), "vspace_cap_create");
         let vs_ro = invoke1(inv(vs_rw, CAP_DERIVE), R_READ);
-        check(vs_ro != u64::MAX, "vspace_cap_derive_ro");
+        check(!is_err(vs_ro), "vspace_cap_derive_ro");
         let va_c = arch::TEST_VA + 0x30_000;
         // Read-only VSpace cap: MAP refused.
-        check(invoke3(inv(vs_ro, VSPACE_MAP), fr_c, va_c, R_READ | R_WRITE) == u64::MAX,
+        check(is_err(invoke3(inv(vs_ro, VSPACE_MAP), fr_c, va_c, R_READ | R_WRITE)),
               "vspace_cap_ro_map_refused");
         // Mapping with the WRITE|READ VSpace cap works; then read-only cap cannot
         // unmap/protect/unmap_frame/split.
         check(invoke3(inv(vs_rw, VSPACE_MAP), fr_c, va_c, R_READ | R_WRITE) == 0, "vspace_cap_rw_map_ok");
-        check(invoke2(inv(vs_ro, VSPACE_PROTECT), va_c, R_READ) == u64::MAX, "vspace_cap_ro_protect_refused");
-        check(invoke2(inv(vs_ro, VSPACE_UNMAP_FRAME), fr_c, 0) == u64::MAX, "vspace_cap_ro_unmap_frame_refused");
-        check(invoke1(inv(vs_ro, VSPACE_UNMAP), va_c) == u64::MAX, "vspace_cap_ro_unmap_refused");
-        check(invoke1(inv(vs_ro, VSPACE_SPLIT), va_c) == u64::MAX, "vspace_cap_ro_split_refused");
+        check(is_err(invoke2(inv(vs_ro, VSPACE_PROTECT), va_c, R_READ)), "vspace_cap_ro_protect_refused");
+        check(is_err(invoke2(inv(vs_ro, VSPACE_UNMAP_FRAME), fr_c, 0)), "vspace_cap_ro_unmap_frame_refused");
+        check(is_err(invoke1(inv(vs_ro, VSPACE_UNMAP), va_c)), "vspace_cap_ro_unmap_refused");
+        check(is_err(invoke1(inv(vs_ro, VSPACE_SPLIT), va_c)), "vspace_cap_ro_split_refused");
         // The WRITE|READ cap still unmaps.
         check(invoke1(inv(vs_rw, VSPACE_UNMAP), va_c) == 1, "vspace_cap_rw_unmap_ok");
         // Batch VSpace map/unmap/protect (mechanism batching): MAP_RANGE maps N
@@ -2284,21 +2298,21 @@ unsafe fn main() -> ! {
         // all-or-nothing.
         {
             let vs_r = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
-            check(vs_r != u64::MAX, "vbatch_vs_create");
+            check(!is_err(vs_r), "vbatch_vs_create");
             let va_b = arch::TEST_VA + 0x40_0000;
-            let mut fr = [u64::MAX; 4];
+            let mut fr = [ERR_FAILED_LOOKUP; 4];
             let mut ok = true;
             for i in 0..4usize {
                 fr[i] = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-                if fr[i] == u64::MAX { ok = false; }
+                if is_err(fr[i]) { ok = false; }
                 BATCH_SLOTS[i] = fr[i];
             }
             check(ok, "vbatch_frames_create");
             let ptr = (&raw const BATCH_SLOTS) as u64;
             // Count 0 and >64 are refused.
-            check(invoke4(inv(vs_r, VSPACE_MAP_RANGE), ptr, va_b, R_READ | R_WRITE, 0) == u64::MAX,
+            check(is_err(invoke4(inv(vs_r, VSPACE_MAP_RANGE), ptr, va_b, R_READ | R_WRITE, 0)),
                   "vbatch_count0_refused");
-            check(invoke4(inv(vs_r, VSPACE_MAP_RANGE), ptr, va_b, R_READ | R_WRITE, 65) == u64::MAX,
+            check(is_err(invoke4(inv(vs_r, VSPACE_MAP_RANGE), ptr, va_b, R_READ | R_WRITE, 65)),
                   "vbatch_count65_refused");
             // Map 4 consecutive pages in one invoke.
             check(invoke4(inv(vs_r, VSPACE_MAP_RANGE), ptr, va_b, R_READ | R_WRITE, 4) == 4,
@@ -2318,11 +2332,11 @@ unsafe fn main() -> ! {
             // A read-only Frame cap cannot be batch-mapped writable (no amplification):
             // the whole batch is refused atomically.
             let fr_ro = invoke1(inv(fr[0], CAP_DERIVE), R_READ);
-            check(fr_ro != u64::MAX, "vbatch_ro_derive");
+            check(!is_err(fr_ro), "vbatch_ro_derive");
             let saved0 = BATCH_SLOTS[0];
             BATCH_SLOTS[0] = fr_ro;
             let va_b2 = va_b + 0x10_0000;
-            check(invoke4(inv(vs_r, VSPACE_MAP_RANGE), ptr, va_b2, R_READ | R_WRITE, 4) == u64::MAX,
+            check(is_err(invoke4(inv(vs_r, VSPACE_MAP_RANGE), ptr, va_b2, R_READ | R_WRITE, 4)),
                   "vbatch_ro_write_refused");
             check(invoke2(inv(vs_r, VSPACE_PROTECT), va_b2, R_READ) == 0,
                   "vbatch_refused_maps_nothing");
@@ -2338,12 +2352,12 @@ unsafe fn main() -> ! {
             check(all_gone, "vbatch_all_pages_unmapped");
             // A READ-only VSpace cap cannot use the batch methods.
             let vs_ro2 = invoke1(inv(vs_r, CAP_DERIVE), R_READ);
-            check(vs_ro2 != u64::MAX, "vbatch_vs_derive_ro");
-            check(invoke4(inv(vs_ro2, VSPACE_MAP_RANGE), ptr, va_b, R_READ | R_WRITE, 4) == u64::MAX,
+            check(!is_err(vs_ro2), "vbatch_vs_derive_ro");
+            check(is_err(invoke4(inv(vs_ro2, VSPACE_MAP_RANGE), ptr, va_b, R_READ | R_WRITE, 4)),
                   "vbatch_vs_ro_map_refused");
-            check(invoke2(inv(vs_ro2, VSPACE_UNMAP_RANGE), va_b, 4) == u64::MAX,
+            check(is_err(invoke2(inv(vs_ro2, VSPACE_UNMAP_RANGE), va_b, 4)),
                   "vbatch_vs_ro_unmap_refused");
-            check(invoke3(inv(vs_ro2, VSPACE_PROTECT_RANGE), va_b, 4, R_READ) == u64::MAX,
+            check(is_err(invoke3(inv(vs_ro2, VSPACE_PROTECT_RANGE), va_b, 4, R_READ)),
                   "vbatch_vs_ro_protect_refused");
             for i in 0..4usize { let _ = invoke0(inv(fr[i], CAP_DELETE)); }
             let _ = invoke0(inv(vs_r, CAP_DELETE));
@@ -2353,17 +2367,17 @@ unsafe fn main() -> ! {
         {
             let fv = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
             let fva = invoke0(inv(fv, FRAME_MAP));
-            check(fv != u64::MAX && fva != u64::MAX && fva != 0, "vbatch_data_frame");
+            check(!is_err(fv) && !is_err(fva) && fva != 0, "vbatch_data_frame");
             *((fva + (arch::DATA_VA & 0xfff)) as *mut u64) = 0x42;
             let _ = invoke0(inv(fv, FRAME_UNMAP));
             let (vs_child, _) = make_vspace_task(mc::READEXIT);
-            check(vs_child != u64::MAX, "vbatch_child_vs");
+            check(!is_err(vs_child), "vbatch_child_vs");
             BATCH_SLOTS[0] = fv;
             let ptr2 = (&raw const BATCH_SLOTS) as u64;
             check(invoke4(inv(vs_child, VSPACE_MAP_RANGE), ptr2, arch::DATA_VA, R_READ | R_WRITE, 1) == 1,
                   "vbatch_child_map");
             let t_child = invoke4(inv_root(TCB_CREATE), vs_child, arch::CODE_VA, arch::STACK_TOP, 0);
-            check(t_child != u64::MAX && t_child != 0, "vbatch_child_create");
+            check(!is_err(t_child) && t_child != 0, "vbatch_child_create");
             check(invoke1(inv_root(TCB_TASK_START), t_child) == 1, "vbatch_child_start");
             check(sys1(SYS_WAIT, t_child) == 0x42, "vbatch_child_reads_data");
             let _ = invoke0(inv(fv, CAP_DELETE));
@@ -2375,9 +2389,9 @@ unsafe fn main() -> ! {
         #[cfg(target_arch = "x86_64")]
         {
             let fr_ro2 = obj_create(OT_FRAME, R_READ | R_GRANT);
-            check(fr_ro2 != u64::MAX, "frame_map_rights_create");
+            check(!is_err(fr_ro2), "frame_map_rights_create");
             let va_ro = invoke0(inv(fr_ro2, FRAME_MAP));
-            check(va_ro != u64::MAX && va_ro != 0, "frame_map_rights_ro_map_ok");
+            check(!is_err(va_ro) && va_ro != 0, "frame_map_rights_ro_map_ok");
             // The mapping must be read-only: writing to it from user mode would
             // #PF (we cannot test that without a child task, so verify via the
             // VSPACE_MAP rule: a read-only Frame cap cannot be mapped writable,
@@ -2393,24 +2407,24 @@ unsafe fn main() -> ! {
     //     never dereferences an untrusted user VA, so no kernel fault/hang).
     let ep_bad = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
     let ep_bad_id = invoke0(inv(ep_bad, CAP_OBJID));
-    check(sys3(SYS_SENDV, ep_bad_id, arch::UNMAPPED_VA, 2) == u64::MAX, "bad_user_ptr_sendv_denied");
-    check(sys3(SYS_RECVV_NB, ep_bad_id, arch::UNMAPPED_VA, 2) == u64::MAX, "bad_user_ptr_recvv_denied");
-    check(invoke2(inv_root(TCB_SPAWN), arch::UNMAPPED_VA, 0x100) == u64::MAX, "bad_user_ptr_spawn_denied");
-    check(invoke2(inv_root(TCB_SPAWN), 0x1000, 0x100) == u64::MAX, "low_kernel_ptr_spawn_denied");
+    check(is_err(sys3(SYS_SENDV, ep_bad_id, arch::UNMAPPED_VA, 2)), "bad_user_ptr_sendv_denied");
+    check(is_err(sys3(SYS_RECVV_NB, ep_bad_id, arch::UNMAPPED_VA, 2)), "bad_user_ptr_recvv_denied");
+    check(is_err(invoke2(inv_root(TCB_SPAWN), arch::UNMAPPED_VA, 0x100)), "bad_user_ptr_spawn_denied");
+    check(is_err(invoke2(inv_root(TCB_SPAWN), 0x1000, 0x100)), "low_kernel_ptr_spawn_denied");
 
     // 8) Untyped + sized frames (2 MiB) + VSpace map/protect/unmap.
     let ut = alloc_untyped(512);
-    check(ut != u64::MAX, "untyped_create");
+    check(!is_err(ut), "untyped_create");
     let f2m = invoke4(inv(ut, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_2M, 0);
-    check(f2m != u64::MAX, "untyped_retype_2m_frame");
+    check(!is_err(f2m), "untyped_retype_2m_frame");
     let f4_overlap = invoke3(inv(ut, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K);
-    check(f4_overlap == u64::MAX, "untyped_overlap_refused");
+    check(is_err(f4_overlap), "untyped_overlap_refused");
     // Frame size larger than the untyped must be refused.
     let ut2 = alloc_untyped(4);
     let big = invoke4(inv(ut2, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_2M, 0);
-    check(big == u64::MAX, "untyped_size_exceeds_refused");
+    check(is_err(big), "untyped_size_exceeds_refused");
     let vs = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
-    check(vs != u64::MAX, "vspace_create");
+    check(!is_err(vs), "vspace_create");
     let huge_va = arch::TEST_VA;
     check(invoke3(inv(vs, VSPACE_MAP), f2m, huge_va, R_READ | R_WRITE) == 0, "vspace_map_2m");
     let f4b = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
@@ -2427,8 +2441,8 @@ unsafe fn main() -> ! {
     //      own VSpace (server zero-copy of huge guest memory), and the huge leaf
     //      can be explicitly split (no implicit split anywhere).
     let f2m_va = invoke0(inv(f2m, FRAME_MAP));
-    check(f2m_va != u64::MAX && f2m_va != 0 && (f2m_va & (FRAME_SIZE_2M - 1)) == 0, "frame_map_2m_aligned");
-    if f2m_va != u64::MAX && f2m_va != 0 {
+    check(!is_err(f2m_va) && f2m_va != 0 && (f2m_va & (FRAME_SIZE_2M - 1)) == 0, "frame_map_2m_aligned");
+    if !is_err(f2m_va) && f2m_va != 0 {
         let hp = f2m_va as *mut u64;
         core::ptr::write_volatile(hp, 0x5a5a_1234_abcd_0001);
         let hp2 = (f2m_va + 0x1f_f000) as *mut u64;
@@ -2448,13 +2462,13 @@ unsafe fn main() -> ! {
 
     // 8b) Untyped split (hierarchical) + retype from split child.
     let uts = alloc_untyped(16);
-    check(uts != u64::MAX, "untyped_split_parent_create");
+    check(!is_err(uts), "untyped_split_parent_create");
     let child_ut = invoke2(inv(uts, UNTYPED_SPLIT), 0, 4);
-    check(child_ut != u64::MAX, "untyped_split");
+    check(!is_err(child_ut), "untyped_split");
     let cframe = invoke3(inv(child_ut, UNTYPED_RETYPE), 0, RT_FRAME, 0);
-    check(cframe != u64::MAX, "untyped_child_retype_frame");
+    check(!is_err(cframe), "untyped_child_retype_frame");
     let overlap = invoke3(inv(uts, UNTYPED_RETYPE), 0, RT_FRAME, 0);
-    check(overlap == u64::MAX, "untyped_split_parent_overlap_refused");
+    check(is_err(overlap), "untyped_split_parent_overlap_refused");
     // Destroying an object retyped from a split child must clear the CHILD's
     // bitmap only: the parent untyped keeps the region reserved for the child
     // (which still lives), so the parent can never retype pages owned by a live
@@ -2463,41 +2477,41 @@ unsafe fn main() -> ! {
         // Destroy the FRAME retyped from the child untyped (not the child
         // untyped itself): the frame object id comes from the frame cap.
         let cfire = invoke0(inv(cframe, CAP_OBJID));
-        check(cfire != u64::MAX, "untyped_child_frame_objid");
-        check(invoke0(inv(cframe, CAP_DELETE)) != u64::MAX, "untyped_child_frame_destroy");
+        check(!is_err(cfire), "untyped_child_frame_objid");
+        check(!is_err(invoke0(inv(cframe, CAP_DELETE))), "untyped_child_frame_destroy");
         let parent_again = invoke3(inv(uts, UNTYPED_RETYPE), 0, RT_FRAME, 0);
-        check(parent_again == u64::MAX, "untyped_split_parent_still_reserved");
+        check(is_err(parent_again), "untyped_split_parent_still_reserved");
         let child_again = invoke3(inv(child_ut, UNTYPED_RETYPE), 0, RT_FRAME, 0);
-        check(child_again != u64::MAX, "untyped_child_retype_again");
+        check(!is_err(child_again), "untyped_child_retype_again");
     }
 
     // 8b2) Untyped_Revoke (seL4 Untyped_Revoke): revoke every object retyped
     //      from an untyped, clear its bitmap pages and allow retyping again.
     {
         let utr2 = alloc_untyped(16);
-        check(utr2 != u64::MAX, "urevoke_untyped");
+        check(!is_err(utr2), "urevoke_untyped");
         let fr_a = invoke4(inv(utr2, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 0);
         let tcb_a = invoke3(inv(utr2, UNTYPED_RETYPE), 4 * FRAME_SIZE_4K, RT_TCB, 0);
         let fr_b = invoke4(inv(utr2, UNTYPED_RETYPE), 13 * FRAME_SIZE_4K, RT_FRAME, FRAME_SIZE_4K, 0);
-        check(fr_a != u64::MAX && tcb_a != u64::MAX && fr_b != u64::MAX, "urevoke_retype");
+        check(!is_err(fr_a) && !is_err(tcb_a) && !is_err(fr_b), "urevoke_retype");
         let fr_a_id = invoke0(inv(fr_a, CAP_OBJID));
         let tcb_a_id = invoke0(inv(tcb_a, CAP_OBJID));
-        check(fr_a_id != u64::MAX && tcb_a_id != u64::MAX, "urevoke_objids");
+        check(!is_err(fr_a_id) && !is_err(tcb_a_id), "urevoke_objids");
         let n = invoke0(inv(utr2, UNTYPED_REVOKE));
         check(n >= 3, "urevoke_count");
         // If the frames were mapped anywhere, destroying them revokes caps; the
         // same slots must now read as empty (object gone) and the untyped pages
         // must be retypeable again.
-        check(invoke0(inv(fr_a, CAP_OBJID)) == u64::MAX, "urevoke_cap_revoked");
-        check(invoke0(inv(tcb_a, CAP_OBJID)) == u64::MAX, "urevoke_tcb_cap_revoked");
+        check(is_err(invoke0(inv(fr_a, CAP_OBJID))), "urevoke_cap_revoked");
+        check(is_err(invoke0(inv(tcb_a, CAP_OBJID))), "urevoke_tcb_cap_revoked");
         // Whole untyped range usable again: frame at 0 and TCB at 4 pages (the
         // TCB's old kernel-stack pages were released too).
         let fr_c = invoke4(inv(utr2, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 0);
-        check(fr_c != u64::MAX, "urevoke_retype_after_0");
+        check(!is_err(fr_c), "urevoke_retype_after_0");
         let tcb_c = invoke3(inv(utr2, UNTYPED_RETYPE), 4 * FRAME_SIZE_4K, RT_TCB, 0);
-        check(tcb_c != u64::MAX, "urevoke_retype_after_tcb_kstack");
+        check(!is_err(tcb_c), "urevoke_retype_after_tcb_kstack");
         // Revoke on a non-untyped cap is refused.
-        check(invoke0(inv(fr_c, UNTYPED_REVOKE)) == u64::MAX, "urevoke_non_untyped_refused");
+        check(is_err(invoke0(inv(fr_c, UNTYPED_REVOKE))), "urevoke_non_untyped_refused");
     }
 
     // 8c) Untyped retype of first-class TCB / SchedContext / VSpace objects.
@@ -2505,24 +2519,24 @@ unsafe fn main() -> ! {
     // from the untyped (seL4: the TCB owns its kernel stack), so later objects
     // must be carved at non-overlapping offsets.
     let utm = alloc_untyped(16);
-    check(utm != u64::MAX, "untyped_create_meta");
+    check(!is_err(utm), "untyped_create_meta");
     let tcb = invoke3(inv(utm, UNTYPED_RETYPE), 0, RT_TCB, 0);
     // Retyping a second TCB overlapping the first TCB's stack pages is refused.
     let tcb_overlap = invoke3(inv(utm, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_TCB, 0);
-    check(tcb_overlap == u64::MAX, "tcb_kstack_overlap_refused");
+    check(is_err(tcb_overlap), "tcb_kstack_overlap_refused");
     let sc = invoke3(inv(utm, UNTYPED_RETYPE), 9 * FRAME_SIZE_4K, RT_SC, 0);
     let vs_m = invoke3(inv(utm, UNTYPED_RETYPE), 10 * FRAME_SIZE_4K, RT_VSPACE, 0);
-    check(tcb != u64::MAX && sc != u64::MAX && vs_m != u64::MAX, "untyped_retype_tcb_sc_vspace");
+    check(!is_err(tcb) && !is_err(sc) && !is_err(vs_m), "untyped_retype_tcb_sc_vspace");
     check(invoke2(inv(tcb, TCB_CONFIGURE), arch::CODE_VA, arch::STACK_TOP) == 0, "tcb_configure");
     check(invoke2(inv(sc, SC_CONFIGURE), 5, 10) == 0, "sc_configure");
     // Destroying an untyped-retyped VSpace must release its untyped metadata page
     // so the same offset can be retyped again (issue #22 untyped VSpace swap).
     {
         let vs_id = invoke0(inv(vs_m, CAP_OBJID));
-        check(vs_id != u64::MAX, "untyped_vspace_objid");
-        check(invoke0(inv(vs_m, CAP_DELETE)) != u64::MAX, "untyped_vspace_destroy");
+        check(!is_err(vs_id), "untyped_vspace_objid");
+        check(!is_err(invoke0(inv(vs_m, CAP_DELETE))), "untyped_vspace_destroy");
         let vs_m2 = invoke3(inv(utm, UNTYPED_RETYPE), 10 * FRAME_SIZE_4K, RT_VSPACE, 0);
-        check(vs_m2 != u64::MAX, "untyped_vspace_retype_after_destroy");
+        check(!is_err(vs_m2), "untyped_vspace_retype_after_destroy");
     }
 
     // 8c1) A configured Tcb object creates the thread (seL4 TCB_Configure +
@@ -2531,17 +2545,17 @@ unsafe fn main() -> ! {
     //      exits with its code; the TCB object records the bound tid.
     {
         let utc = alloc_untyped(16);
-        check(utc != u64::MAX, "tcbcr_untyped");
+        check(!is_err(utc), "tcbcr_untyped");
         let tcb2 = invoke3(inv(utc, UNTYPED_RETYPE), 0, RT_TCB, 0);
-        check(tcb2 != u64::MAX, "tcbcr_retype_tcb");
+        check(!is_err(tcb2), "tcbcr_retype_tcb");
         // Configure the TCB object with an entry/stack (both unused by the raw
         // stub's own VSpace? they must be non-zero for the creation to pass).
         check(invoke2(inv(tcb2, TCB_CONFIGURE), arch::CODE_VA, arch::STACK_TOP) == 0, "tcbcr_configure");
         let (vs_c2, _) = make_vspace_task(mc::EXIT9);
-        check(vs_c2 != u64::MAX, "tcbcr_vspace_cap");
+        check(!is_err(vs_c2), "tcbcr_vspace_cap");
         let vscap = vs_c2; // cap slot for the VSpace
         let t2 = invoke2(inv(tcb2, TCB_CREATE_THREAD), vscap, 0);
-        check(t2 != u64::MAX && t2 != 0, "tcbcr_create_thread");
+        check(!is_err(t2) && t2 != 0, "tcbcr_create_thread");
         check(thread_state(t2) == TASK_SUSPENDED, "tcbcr_thread_suspended");
         check(invoke1(inv_root(TCB_TASK_START), t2) == 1, "tcbcr_thread_start");
         check(sys1(SYS_WAIT, t2) == 9, "tcbcr_thread_runs_and_exits");
@@ -2549,7 +2563,7 @@ unsafe fn main() -> ! {
         // TCB_SUSPEND (seL4 TCB_Suspend): a live parked task becomes SUSPENDED
         // (still alive, off queues); TCB_TASK_START resumes it.
         let tsus = new_thread(idle_loop as usize as u64);
-        check(tsus != 0 && tsus != u64::MAX, "tcbsus_create");
+        check(tsus != 0 && !is_err(tsus), "tcbsus_create");
         check(wait_blocked(tsus), "tcbsus_parked");
         check(invoke2(inv(tcb2, TCB_SUSPEND), tsus, 0) == 0, "tcbsus_suspend");
         check(thread_state(tsus) == TASK_SUSPENDED, "tcbsus_state_suspended");
@@ -2564,14 +2578,14 @@ unsafe fn main() -> ! {
     //       than by parentage. SetTLS, SetPriority, Suspend, Start, Kill.
     {
         let utc2 = alloc_untyped(16);
-        check(utc2 != u64::MAX, "tcbcap_untyped");
+        check(!is_err(utc2), "tcbcap_untyped");
         let tcb3 = invoke3(inv(utc2, UNTYPED_RETYPE), 0, RT_TCB, 0);
-        check(tcb3 != u64::MAX, "tcbcap_retype");
+        check(!is_err(tcb3), "tcbcap_retype");
         check(invoke2(inv(tcb3, TCB_CONFIGURE), arch::CODE_VA, arch::STACK_TOP) == 0, "tcbcap_configure");
         let (vs_c3, _) = make_vspace_task(mc::SPIN);
-        check(vs_c3 != u64::MAX, "tcbcap_vspace");
+        check(!is_err(vs_c3), "tcbcap_vspace");
         let t3 = invoke2(inv(tcb3, TCB_CREATE_THREAD), vs_c3, 0);
-        check(t3 != u64::MAX && t3 != 0, "tcbcap_create");
+        check(!is_err(t3) && t3 != 0, "tcbcap_create");
         // Cap-authority SetTLS / GetTLS.
         check(invoke1(inv(tcb3, TCB_CAP_SET_TLS), 0xfeed_face) == 0, "tcbcap_set_tls");
         check(invoke1(inv_root(TCB_GET_TLS), t3) == 0xfeed_face, "tcbcap_get_tls");
@@ -2583,7 +2597,7 @@ unsafe fn main() -> ! {
         check(thread_state(t3) == TASK_SUSPENDED, "tcbcap_state_suspended");
         // Fault endpoint via cap (set then clear).
         let fep = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
-        check(fep != u64::MAX, "tcbcap_fault_ep_create");
+        check(!is_err(fep), "tcbcap_fault_ep_create");
         check(invoke1(inv(tcb3, TCB_CAP_FAULT_EP), fep) == 0, "tcbcap_fault_ep_set");
         check(invoke1(inv(tcb3, TCB_CAP_FAULT_EP), u64::MAX) == 0, "tcbcap_fault_ep_clear");
         // Timeout endpoint via cap.
@@ -2593,9 +2607,9 @@ unsafe fn main() -> ! {
         // the Endpoint cap: a RECV-only derived cap is refused.
         {
             let fep_ro = invoke1(inv(fep, CAP_DERIVE), R_RECV);
-            check(fep_ro != u64::MAX, "tcbcap_ep_rights_derive_recv");
-            check(invoke1(inv(tcb3, TCB_CAP_FAULT_EP), fep_ro) == u64::MAX, "tcbcap_fault_ep_no_send_refused");
-            check(invoke1(inv(tcb3, TCB_CAP_TIMEOUT_EP), fep_ro) == u64::MAX, "tcbcap_timeout_ep_no_send_refused");
+            check(!is_err(fep_ro), "tcbcap_ep_rights_derive_recv");
+            check(invoke1(inv(tcb3, TCB_CAP_FAULT_EP), fep_ro) == ERR_MISSING_CAPABILITY, "tcbcap_fault_ep_no_send_refused");
+            check(invoke1(inv(tcb3, TCB_CAP_TIMEOUT_EP), fep_ro) == ERR_MISSING_CAPABILITY, "tcbcap_timeout_ep_no_send_refused");
         }
         // Cap-authority getters (seL4 TCB_GetTLS/GetPriority/GetAffinity style).
         check(invoke0(inv(tcb3, TCB_CAP_GET_TLS)) == 0xfeed_face, "tcbget_tls");
@@ -2603,7 +2617,7 @@ unsafe fn main() -> ! {
         check(invoke0(inv(tcb3, TCB_CAP_GET_AFFINITY)) == 0, "tcbget_affinity_0");
         check(invoke1(inv(tcb3, TCB_CAP_SET_AFFINITY), 1) == 0, "tcbget_set_affinity_1");
         check(invoke0(inv(tcb3, TCB_CAP_GET_AFFINITY)) == 1, "tcbget_affinity_1");
-        check(invoke1(inv(tcb3, TCB_CAP_SET_AFFINITY), 99) == u64::MAX, "tcbget_set_affinity_bad_refused");
+        check(is_err(invoke1(inv(tcb3, TCB_CAP_SET_AFFINITY), 99)), "tcbget_set_affinity_bad_refused");
         // Kill via cap.
         check(invoke0(inv(tcb3, TCB_CAP_KILL)) == 0, "tcbcap_kill");
         check(invoke1(inv_root(TCB_TASK_ALIVE), t3) == 0, "tcbcap_dead_after_kill");
@@ -2614,27 +2628,27 @@ unsafe fn main() -> ! {
     //      task's scheduling context.
     {
         let utsc = alloc_untyped(16);
-        check(utsc != u64::MAX, "scobj_untyped");
+        check(!is_err(utsc), "scobj_untyped");
         let sc2 = invoke3(inv(utsc, UNTYPED_RETYPE), 0, RT_SC, 0);
         let tsc = new_thread(idle_loop as usize as u64);
-        check(sc2 != u64::MAX && tsc != 0 && tsc != u64::MAX, "scobj_create");
+        check(!is_err(sc2) && tsc != 0 && !is_err(tsc), "scobj_create");
         check(wait_blocked(tsc), "scobj_thread_parked");
         check(invoke2(inv(sc2, SC_CONFIGURE), 5, 10) == 0, "scobj_configure");
         check(invoke2(inv(sc2, SC_BIND), tsc, 0) == 0, "scobj_bind");
         // Configure after bind is refused (seL4 SchedControl before bind only).
-        check(invoke2(inv(sc2, SC_CONFIGURE), 7, 10) == u64::MAX, "scobj_configure_after_bind_refused");
+        check(is_err(invoke2(inv(sc2, SC_CONFIGURE), 7, 10)), "scobj_configure_after_bind_refused");
         // Binding the same SC to a different thread is refused.
         let tsc2 = new_thread(idle_loop as usize as u64);
         check(wait_blocked(tsc2), "scobj_thread2_parked");
-        check(invoke2(inv(sc2, SC_BIND), tsc2, 0) == u64::MAX, "scobj_bind_second_task_refused");
+        check(is_err(invoke2(inv(sc2, SC_BIND), tsc2, 0)), "scobj_bind_second_task_refused");
         // Unbind clears the task's SC.
         check(invoke1(inv(sc2, SC_UNBIND), 0) == 0, "scobj_unbind");
-        check(invoke1(inv_root(TCB_TICKS_RUN), 0) != u64::MAX, "scobj_ticks_still_ok");
+        check(!is_err(invoke1(inv_root(TCB_TICKS_RUN), 0)), "scobj_ticks_still_ok");
         // Re-bind then destroy the SC object: the task loses its SC (unbounded).
         check(invoke2(inv(sc2, SC_BIND), tsc, 0) == 0, "scobj_rebind");
         let sc2_id = invoke0(inv(sc2, CAP_OBJID));
-        check(sc2_id != u64::MAX, "scobj_objid");
-        check(invoke0(inv(sc2, CAP_DELETE)) != u64::MAX, "scobj_destroy");
+        check(!is_err(sc2_id), "scobj_objid");
+        check(!is_err(invoke0(inv(sc2, CAP_DELETE))), "scobj_destroy");
         let _ = invoke1(inv_root(TCB_TASK_KILL), tsc);
         let _ = invoke1(inv_root(TCB_TASK_KILL), tsc2);
     }
@@ -2646,25 +2660,25 @@ unsafe fn main() -> ! {
     {
         let utr3 = alloc_untyped(16);
         let scr = invoke3(inv(utr3, UNTYPED_RETYPE), 0, RT_SC, 0);
-        check(scr != u64::MAX, "screfill_sc_create");
+        check(!is_err(scr), "screfill_sc_create");
         // Appending before the primary refill exists is refused.
-        check(invoke2(inv(scr, SC_ADD_REFILL), 2, 20) == u64::MAX, "screfill_add_before_configure_refused");
+        check(is_err(invoke2(inv(scr, SC_ADD_REFILL), 2, 20)), "screfill_add_before_configure_refused");
         check(invoke2(inv(scr, SC_CONFIGURE), 5, 10) == 0, "screfill_configure");
         // Zero budget/period refused.
-        check(invoke2(inv(scr, SC_ADD_REFILL), 0, 10) == u64::MAX, "screfill_zero_budget_refused");
-        check(invoke2(inv(scr, SC_ADD_REFILL), 2, 0) == u64::MAX, "screfill_zero_period_refused");
+        check(is_err(invoke2(inv(scr, SC_ADD_REFILL), 0, 10)), "screfill_zero_budget_refused");
+        check(is_err(invoke2(inv(scr, SC_ADD_REFILL), 2, 0)), "screfill_zero_period_refused");
         // Append three more refills (list capacity MAX_SC_REFILL=4): ok, 5th refused.
         check(invoke2(inv(scr, SC_ADD_REFILL), 2, 20) == 0, "screfill_add_2");
         check(invoke2(inv(scr, SC_ADD_REFILL), 3, 30) == 0, "screfill_add_3");
         check(invoke2(inv(scr, SC_ADD_REFILL), 4, 40) == 0, "screfill_add_4");
-        check(invoke2(inv(scr, SC_ADD_REFILL), 6, 60) == u64::MAX, "screfill_full_refused");
+        check(is_err(invoke2(inv(scr, SC_ADD_REFILL), 6, 60)), "screfill_full_refused");
         let tsr = new_thread(idle_loop as usize as u64);
-        check(tsr != 0 && tsr != u64::MAX && wait_blocked(tsr), "screfill_thread");
+        check(tsr != 0 && !is_err(tsr) && wait_blocked(tsr), "screfill_thread");
         check(invoke2(inv(scr, SC_BIND), tsr, 0) == 0, "screfill_bind");
         // Bind installs refill 0's budget as the active remaining budget.
         check(invoke1(inv_root(TCB_SC_REMAINING), tsr) == 5, "screfill_remaining_refill0");
         // The refill list is frozen once the SC is bound.
-        check(invoke2(inv(scr, SC_ADD_REFILL), 7, 70) == u64::MAX, "screfill_add_after_bind_refused");
+        check(is_err(invoke2(inv(scr, SC_ADD_REFILL), 7, 70)), "screfill_add_after_bind_refused");
         // Wait several periods: replenishment picks a refill entry from the list
         // (remaining becomes one of the listed budgets, never 0/exhausted stale).
         sys1(SYS_SLEEP, 45);
@@ -2682,20 +2696,20 @@ unsafe fn main() -> ! {
     //      retyped again; Untyped_Revoke reclaims them too.
     {
         let ute = alloc_untyped(16);
-        check(ute != u64::MAX, "retype_ep_untyped");
+        check(!is_err(ute), "retype_ep_untyped");
         let epu = invoke3(inv(ute, UNTYPED_RETYPE), 0, RT_ENDPOINT, 0);
         let nfu = invoke3(inv(ute, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_NOTIFICATION, 0);
-        check(epu != u64::MAX && nfu != u64::MAX, "retype_ep_notif_create");
+        check(!is_err(epu) && !is_err(nfu), "retype_ep_notif_create");
         // A retyped endpoint is usable: send + recv roundtrip through it.
         let epu_id = invoke0(inv(epu, CAP_OBJID));
-        check(epu_id != u64::MAX, "retype_ep_objid");
+        check(!is_err(epu_id), "retype_ep_objid");
         // SYS_SEND / SYS_RECVV take the Endpoint OBJECT ID (seL4-style object
         // lookup through the caller cap table), like the OBJ_CREATE endpoints.
         SHARED_WORD = epu_id;
         SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
         let tre = new_thread(blocked_recv_thread as usize as u64);
         check(wait_blocked(tre), "retype_ep_recv_parked");
-        check(invoke3(inv(epu, CAP_COPY), tre, R_RECV, 0) != u64::MAX, "retype_ep_cap_copy");
+        check(!is_err(invoke3(inv(epu, CAP_COPY), tre, R_RECV, 0)), "retype_ep_cap_copy");
         thread_unpark(tre);
         let mut spins = 0u64;
         while thread_state(tre) != TASK_BLOCKED && spins < 200_000 { sys0(SYS_YIELD); spins += 1; }
@@ -2706,22 +2720,22 @@ unsafe fn main() -> ! {
         let _ = invoke1(inv_root(TCB_TASK_KILL), tre);
         // Retyped notification: notify + wait.
         let nfu_id = invoke0(inv(nfu, CAP_OBJID));
-        check(nfu_id != u64::MAX, "retype_notif_objid");
+        check(!is_err(nfu_id), "retype_notif_objid");
         // SYS_NOTIFY / SYS_WAIT_NOTIFY take the caller cap slot (nfu).
         check(sys2(SYS_NOTIFY, nfu, 0x5) == 0, "retype_notif_notify");
         check(sys1(SYS_WAIT_NOTIFY, nfu) == 0x5, "retype_notif_wait_bits");
         // Destroy both: untyped bitmap pages clear -> retype same offsets again.
-        check(invoke0(inv(epu, CAP_DELETE)) != u64::MAX, "retype_ep_destroy");
-        check(invoke0(inv(nfu, CAP_DELETE)) != u64::MAX, "retype_notif_destroy");
+        check(!is_err(invoke0(inv(epu, CAP_DELETE))), "retype_ep_destroy");
+        check(!is_err(invoke0(inv(nfu, CAP_DELETE))), "retype_notif_destroy");
         let epu2 = invoke3(inv(ute, UNTYPED_RETYPE), 0, RT_ENDPOINT, 0);
         let nfu2 = invoke3(inv(ute, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_NOTIFICATION, 0);
-        check(epu2 != u64::MAX && nfu2 != u64::MAX, "retype_ep_notif_again");
+        check(!is_err(epu2) && !is_err(nfu2), "retype_ep_notif_again");
         // Untyped_Revoke reclaims all derived objects (count >= 2).
         let rn = invoke0(inv(ute, UNTYPED_REVOKE));
         check(rn >= 2, "retype_ep_urevoke_count");
-        check(invoke0(inv(epu2, CAP_OBJID)) == u64::MAX, "retype_ep_urevoke_revoked");
+        check(is_err(invoke0(inv(epu2, CAP_OBJID))), "retype_ep_urevoke_revoked");
         let epu3 = invoke3(inv(ute, UNTYPED_RETYPE), 0, RT_ENDPOINT, 0);
-        check(epu3 != u64::MAX, "retype_ep_after_urevoke");
+        check(!is_err(epu3), "retype_ep_after_urevoke");
     }
 
     // 8c5) Batched Untyped_Retype (seL4 numObjects, a4): carve N consecutive
@@ -2729,16 +2743,16 @@ unsafe fn main() -> ! {
     //      validation; the caller may use the cap slots first..first+N-1.
     {
         let utb = alloc_untyped(16);
-        check(utb != u64::MAX, "bretype_untyped");
+        check(!is_err(utb), "bretype_untyped");
         // 4 consecutive 4 KiB frames at offset 0 in one call.
         let first = invoke4(inv(utb, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 4);
-        check(first != u64::MAX, "bretype_4frames");
+        check(!is_err(first), "bretype_4frames");
         let mut ids = [0u64; 4];
         let mut ok = true;
         for k in 0..4usize {
             let slot = first + k as u64;
             ids[k] = invoke0(inv(slot, CAP_OBJID));
-            if ids[k] == u64::MAX { ok = false; }
+            if is_err(ids[k]) { ok = false; }
             for j in 0..k { if ids[j] == ids[k] { ok = false; } }
         }
         check(ok, "bretype_4frames_distinct_caps");
@@ -2748,18 +2762,18 @@ unsafe fn main() -> ! {
         // returned a non-contiguous range, breaking callers that index first+k).
         {
             let utc2 = alloc_untyped(8);
-            check(utc2 != u64::MAX, "bretype_contig_untyped");
+            check(!is_err(utc2), "bretype_contig_untyped");
             // Fill 4 slots with distinct untypes, then revoke the 2nd..4th so a
             // hole opens at the middle with occupied slots right after it.
             let t0 = alloc_untyped(1);
             let t1 = alloc_untyped(1);
             let t2 = alloc_untyped(1);
             let t3 = alloc_untyped(1);
-            check(t0 != u64::MAX && t1 != u64::MAX && t2 != u64::MAX && t3 != u64::MAX, "bretype_contig_occupy");
+            check(!is_err(t0) && !is_err(t1) && !is_err(t2) && !is_err(t3), "bretype_contig_occupy");
             // Free the middle slot (t1) while t2/t3 stay occupied right after it.
-            check(invoke0(inv(t1, CAP_REVOKE)) != u64::MAX, "bretype_contig_free_mid");
+            check(!is_err(invoke0(inv(t1, CAP_REVOKE))), "bretype_contig_free_mid");
             let cf = invoke4(inv(utc2, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 3);
-            check(cf != u64::MAX, "bretype_contig_first");
+            check(!is_err(cf), "bretype_contig_first");
             let mut cok = true;
             for k in 0..3usize {
                 let kind = invoke1(inv(cf + k as u64, CAP_KIND), cf + k as u64);
@@ -2772,7 +2786,7 @@ unsafe fn main() -> ! {
         let mut mapok = true;
         for k in 0..4usize {
             vas[k] = invoke0(inv(first + k as u64, FRAME_MAP));
-            if vas[k] == u64::MAX || vas[k] == 0 { mapok = false; }
+            if is_err(vas[k]) || vas[k] == 0 { mapok = false; }
         }
         check(mapok, "bretype_4frames_map");
         for k in 0..4usize { *(vas[k] as *mut u64) = 0xB000 + k as u64; }
@@ -2785,16 +2799,16 @@ unsafe fn main() -> ! {
         // Out-of-range batch (8 frames would exceed 16 pages - 8 already used):
         // refused without creating partial objects.
         let bad = invoke4(inv(utb, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 32);
-        check(bad == u64::MAX, "bretype_out_of_range_refused");
+        check(is_err(bad), "bretype_out_of_range_refused");
         // Batch of 2 Endpoints at 8 pages.
         let epfirst = invoke4(inv(utb, UNTYPED_RETYPE), 8 * FRAME_SIZE_4K, RT_ENDPOINT, 0, 2);
-        check(epfirst != u64::MAX, "bretype_2endpoints");
+        check(!is_err(epfirst), "bretype_2endpoints");
         let e0 = invoke0(inv(epfirst, CAP_OBJID));
         let e1 = invoke0(inv(epfirst + 1, CAP_OBJID));
-        check(e0 != u64::MAX && e1 != u64::MAX && e0 != e1, "bretype_2endpoints_distinct");
+        check(!is_err(e0) && !is_err(e1) && e0 != e1, "bretype_2endpoints_distinct");
         // Single-object retype with count=0 behaves like count=1 (backward compat).
         let one = invoke4(inv(utb, UNTYPED_RETYPE), 12 * FRAME_SIZE_4K, RT_FRAME, FRAME_SIZE_4K, 0);
-        check(one != u64::MAX, "bretype_count0_is_one");
+        check(!is_err(one), "bretype_count0_is_one");
         // Untyped_Revoke reclaims every object created by the batch.
         let rn = invoke0(inv(utb, UNTYPED_REVOKE));
         check(rn >= 7, "bretype_revoke_count");
@@ -2807,13 +2821,13 @@ unsafe fn main() -> ! {
     {
         let ep_don = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
         let ep_don_id = invoke0(inv(ep_don, CAP_OBJID));
-        check(ep_don != u64::MAX && ep_don_id != u64::MAX, "scdonate_endpoint");
+        check(!is_err(ep_don) && !is_err(ep_don_id), "scdonate_endpoint");
         SHARED_WORD = ep_don_id;
-        SHARED_BUF[6] = u64::MAX; SHARED_BUF[7] = u64::MAX;
+        SHARED_BUF[6] = ERR_FAILED_LOOKUP; SHARED_BUF[7] = ERR_FAILED_LOOKUP;
         let tsrv = new_thread(sc_donor_server as usize as u64);
-        check(tsrv != 0 && tsrv != u64::MAX && wait_blocked(tsrv), "scdonate_server");
+        check(tsrv != 0 && !is_err(tsrv) && wait_blocked(tsrv), "scdonate_server");
         let cp = invoke3(inv(ep_don, CAP_COPY), tsrv, R_RECV, 0);
-        check(cp != u64::MAX, "scdonate_server_cap");
+        check(!is_err(cp), "scdonate_server_cap");
         thread_unpark(tsrv);
         // The caller (this task) gets an SC: 9 ticks per 100-tick period.
         let me = sys0(SYS_SELF);
@@ -2822,7 +2836,7 @@ unsafe fn main() -> ! {
         // A timer tick may land between SetSchedContext and this query under CI
         // load and charge one tick, so accept 1..=9 (configured budget is 9).
         let rem9 = invoke1(inv_root(TCB_SC_REMAINING), me);
-        check(rem9 != u64::MAX && rem9 > 0 && rem9 <= 9, "scdonate_caller_remaining_9");
+        check(!is_err(rem9) && rem9 > 0 && rem9 <= 9, "scdonate_caller_remaining_9");
         // Server is passive: no SC yet.
         check(invoke1(inv_root(TCB_SC_REMAINING), tsrv) == 0, "scdonate_server_passive");
         // Call the passive server: during the handler's execution it holds the
@@ -2832,14 +2846,14 @@ unsafe fn main() -> ! {
         // a dedicated reply endpoint.
         let rp_don = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
         let rp_don_id = invoke0(inv(rp_don, CAP_OBJID));
-        check(rp_don != u64::MAX && rp_don_id != u64::MAX, "scdonate_reply_ep");
+        check(!is_err(rp_don) && !is_err(rp_don_id), "scdonate_reply_ep");
         let r = sys3(SYS_CALL, ep_don_id, rp_don_id, 41);
         check(r == 42, "scdonate_call_replied");
-        check(SHARED_BUF[6] != u64::MAX && SHARED_BUF[6] <= 9, "scdonate_server_held_sc");
+        check(!is_err(SHARED_BUF[6]) && SHARED_BUF[6] <= 9, "scdonate_server_held_sc");
         check(SHARED_BUF[7] == 0, "scdonate_caller_had_none_during_call");
         // After Reply the SC is back on the caller; the server is passive again.
         let rem_after = invoke1(inv_root(TCB_SC_REMAINING), me);
-        check(rem_after != u64::MAX && rem_after <= 9, "scdonate_caller_got_sc_back");
+        check(!is_err(rem_after) && rem_after <= 9, "scdonate_caller_got_sc_back");
         check(invoke1(inv_root(TCB_SC_REMAINING), tsrv) == 0, "scdonate_server_passive_again");
         // Restore the caller to unbounded and clean up.
         check(invoke3(inv_root(TCB_SET_SCHED_CONTEXT), me, 0, 0) == 0, "scdonate_caller_unbounded");
@@ -2849,10 +2863,10 @@ unsafe fn main() -> ! {
     // 8c7) CNode / Reply retyped from untyped, and TCB cap SetSpace.
     {
         let utc = alloc_untyped(16);
-        check(utc != u64::MAX, "retypecnode_untyped");
+        check(!is_err(utc), "retypecnode_untyped");
         let rp = invoke3(inv(utc, UNTYPED_RETYPE), 0, RT_REPLY, 0);
         let cnr = invoke3(inv(utc, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_CNODE, 0);
-        check(rp != u64::MAX && cnr != u64::MAX, "retypecnode_reply_cnode_create");
+        check(!is_err(rp) && !is_err(cnr), "retypecnode_reply_cnode_create");
         check(invoke1(inv(rp, CAP_KIND), rp) == 9, "retypecnode_kind_reply");
         check(invoke1(inv(cnr, CAP_KIND), cnr) == 8, "retypecnode_kind_cnode");
         // The retyped CNode is a usable capability table: copy an endpoint in.
@@ -2863,7 +2877,7 @@ unsafe fn main() -> ! {
         // Untyped_Revoke reclaims both retyped objects and retype again works.
         let rn = invoke0(inv(utc, UNTYPED_REVOKE));
         check(rn >= 2, "retypecnode_urevoke_count");
-        check(invoke0(inv(cnr, CAP_OBJID)) == u64::MAX, "retypecnode_urevoke_revoked");
+        check(is_err(invoke0(inv(cnr, CAP_OBJID))), "retypecnode_urevoke_revoked");
         // Object method rights: CNode and Vcpu methods require the capability to
         // carry READ (queries) or WRITE (mutations); a derived READ-only CNode cap
         // can GET but not COPY/MOVE/DELETE/MUTATE/REVOKE, and a READ-only Vcpu
@@ -2871,32 +2885,32 @@ unsafe fn main() -> ! {
         {
             let cn_r = obj_create(OT_CNODE, R_READ | R_WRITE | R_GRANT);
             let ep_r = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
-            check(cn_r != u64::MAX && ep_r != u64::MAX, "objrights_cnode_create");
+            check(!is_err(cn_r) && !is_err(ep_r), "objrights_cnode_create");
             let cn_ro = invoke1(inv(cn_r, CAP_DERIVE), R_READ);
-            check(cn_ro != u64::MAX, "objrights_cnode_derive_ro");
+            check(!is_err(cn_ro), "objrights_cnode_derive_ro");
             check(invoke3(inv(cn_r, CNODE_COPY), ep_r, 3, R_SEND | R_RECV) == 0, "objrights_cnode_copy_rw");
-            check(invoke1(inv(cn_ro, CNODE_GET), 3) != u64::MAX, "objrights_cnode_get_ro_ok");
-            check(invoke3(inv(cn_ro, CNODE_COPY), ep_r, 4, R_SEND | R_RECV) == u64::MAX, "objrights_cnode_copy_ro_refused");
-            check(invoke2(inv(cn_ro, CNODE_MOVE), 3, 5) == u64::MAX, "objrights_cnode_move_ro_refused");
-            check(invoke1(inv(cn_ro, CNODE_DELETE), 3) == u64::MAX, "objrights_cnode_delete_ro_refused");
-            check(invoke3(inv(cn_ro, CNODE_MUTATE), 3, R_SEND, 0) == u64::MAX, "objrights_cnode_mutate_ro_refused");
-            check(invoke1(inv(cn_ro, CNODE_REVOKE), 3) == u64::MAX, "objrights_cnode_revoke_ro_refused");
-            check(invoke0(inv(cn_r, CAP_DELETE)) != u64::MAX, "objrights_cnode_destroy");
+            check(!is_err(invoke1(inv(cn_ro, CNODE_GET), 3)), "objrights_cnode_get_ro_ok");
+            check(is_err(invoke3(inv(cn_ro, CNODE_COPY), ep_r, 4, R_SEND | R_RECV)), "objrights_cnode_copy_ro_refused");
+            check(is_err(invoke2(inv(cn_ro, CNODE_MOVE), 3, 5)), "objrights_cnode_move_ro_refused");
+            check(is_err(invoke1(inv(cn_ro, CNODE_DELETE), 3)), "objrights_cnode_delete_ro_refused");
+            check(is_err(invoke3(inv(cn_ro, CNODE_MUTATE), 3, R_SEND, 0)), "objrights_cnode_mutate_ro_refused");
+            check(is_err(invoke1(inv(cn_ro, CNODE_REVOKE), 3)), "objrights_cnode_revoke_ro_refused");
+            check(!is_err(invoke0(inv(cn_r, CAP_DELETE))), "objrights_cnode_destroy");
         }
         let cnr2 = invoke3(inv(utc, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_CNODE, 0);
-        check(cnr2 != u64::MAX, "retypecnode_again");
+        check(!is_err(cnr2), "retypecnode_again");
         let _ = invoke0(inv(utc, UNTYPED_REVOKE));
 
         // TCB cap SetSpace: create a Tcb object bound to a thread with its own
         // VSpace task, then switch that task's address space through the cap.
         let uts2 = alloc_untyped(16);
         let tcb4 = invoke3(inv(uts2, UNTYPED_RETYPE), 0, RT_TCB, 0);
-        check(tcb4 != u64::MAX, "tcbcapspace_tcb");
+        check(!is_err(tcb4), "tcbcapspace_tcb");
         check(invoke2(inv(tcb4, TCB_CONFIGURE), arch::CODE_VA, arch::STACK_TOP) == 0, "tcbcapspace_configure");
         let (vs4, _) = make_vspace_task(mc::EXIT9);
-        check(vs4 != u64::MAX, "tcbcapspace_vspace");
+        check(!is_err(vs4), "tcbcapspace_vspace");
         let t4 = invoke2(inv(tcb4, TCB_CREATE_THREAD), vs4, 0);
-        check(t4 != u64::MAX && t4 != 0, "tcbcapspace_create");
+        check(!is_err(t4) && t4 != 0, "tcbcapspace_create");
         // Tcb-cap authorized register access: WRITE_REGS seeds the TCB register
         // context through the cap (seL4 TCB_WriteRegisters) and READ_REGS reads
         // it back; no shared trap-frame page is involved.
@@ -2909,8 +2923,8 @@ unsafe fn main() -> ! {
         check(rn == 8 && obuf[0] == 0x1111_2222_3333_4444 && obuf[7] == 0x5555_6666_7777_8888, "tcbcap2_read_regs");
         // RESUME via cap: task is not parked in a delegated state -> returns 0
         // (not an error), and SAVE_CALLER with no pending call -> u64::MAX.
-        check(invoke0(inv(tcb4, TCB_CAP_RESUME)) == 0, "tcbcap2_resume_nothing");
-        check(invoke0(inv(tcb4, TCB_CAP_SAVE_CALLER)) == u64::MAX, "tcbcap2_savecaller_none");
+        check(invoke0(inv(tcb4, TCB_CAP_RESUME)) == ERR_INVALID_STATE, "tcbcap2_resume_nothing");
+        check(is_err(invoke0(inv(tcb4, TCB_CAP_SAVE_CALLER))), "tcbcap2_savecaller_none");
         let _ = invoke0(inv(tcb4, TCB_CAP_KILL));
     }
 
@@ -2924,41 +2938,41 @@ unsafe fn main() -> ! {
         // Target 1: thread bound to a Tcb object, given a WRITE cap to the agent.
         let utd = alloc_untyped(16);
         let tcbd = invoke3(inv(utd, UNTYPED_RETYPE), 0, RT_TCB, 0);
-        check(tcbd != u64::MAX, "tcbdeleg_tcb1");
+        check(!is_err(tcbd), "tcbdeleg_tcb1");
         check(invoke2(inv(tcbd, TCB_CONFIGURE), arch::CODE_VA, arch::STACK_TOP) == 0, "tcbdeleg_configure1");
         let (vsd, _) = make_vspace_task(mc::EXIT9);
-        check(vsd != u64::MAX, "tcbdeleg_vspace1");
+        check(!is_err(vsd), "tcbdeleg_vspace1");
         let td1 = invoke2(inv(tcbd, TCB_CREATE_THREAD), vsd, 0);
-        check(td1 != u64::MAX && td1 != 0, "tcbdeleg_target1");
+        check(!is_err(td1) && td1 != 0, "tcbdeleg_target1");
         // Target 2: same, for the READ-only cap check.
         // TCB 1 occupies page 0 + its KSTACK (8 pages of 4 KiB): next free page 9.
         let tcbd2 = invoke3(inv(utd, UNTYPED_RETYPE), 9 * FRAME_SIZE_4K, RT_TCB, 0);
-        check(tcbd2 != u64::MAX, "tcbdeleg_tcb2");
+        check(!is_err(tcbd2), "tcbdeleg_tcb2");
         check(invoke2(inv(tcbd2, TCB_CONFIGURE), arch::CODE_VA, arch::STACK_TOP) == 0, "tcbdeleg_configure2");
         let (vsd2, _) = make_vspace_task(mc::EXIT9);
-        check(vsd2 != u64::MAX, "tcbdeleg_vspace2");
+        check(!is_err(vsd2), "tcbdeleg_vspace2");
         let td2 = invoke2(inv(tcbd2, TCB_CREATE_THREAD), vsd2, 0);
-        check(td2 != u64::MAX && td2 != 0, "tcbdeleg_target2");
+        check(!is_err(td2) && td2 != 0, "tcbdeleg_target2");
 
         let agent = new_thread(tcbdeleg_agent as usize as u64);
-        check(agent != 0 && agent != u64::MAX && wait_blocked(agent), "tcbdeleg_agent_parked");
+        check(agent != 0 && !is_err(agent) && wait_blocked(agent), "tcbdeleg_agent_parked");
         let _ = invoke3(inv(ep_d, CAP_COPY), agent, R_SEND, 0);
 
         // (a) WRITE Tcb cap for td1 -> agent's TCB_SET_TLS(td1) succeeds.
         let wslot = invoke3(inv(tcbd, CAP_COPY), agent, R_WRITE | R_READ | R_GRANT, 0);
-        check(wslot != u64::MAX, "tcbdeleg_copy_write");
+        check(!is_err(wslot), "tcbdeleg_copy_write");
         SHARED_BUF[8] = wslot; SHARED_BUF[9] = ep_d_id; SHARED_BUF[10] = td1;
         thread_unpark(agent);
         let r1 = recv1(ep_d_id);
         check(r1 == 0, "tcbdeleg_write_cap_controls");
         // (b) READ-only Tcb cap for td2 -> agent's TCB_SET_TLS(td2) is denied.
         let rslot = invoke3(inv(tcbd2, CAP_COPY), agent, R_READ, 0);
-        check(rslot != u64::MAX, "tcbdeleg_copy_read");
+        check(!is_err(rslot), "tcbdeleg_copy_read");
         let _ = wait_blocked(agent);
         SHARED_BUF[8] = rslot; SHARED_BUF[9] = ep_d_id; SHARED_BUF[10] = td2;
         thread_unpark(agent);
         let r2 = recv1(ep_d_id);
-        check(r2 == u64::MAX, "tcbdeleg_read_cap_denied");
+        check(is_err(r2), "tcbdeleg_read_cap_denied");
         let _ = invoke1(inv_root(TCB_TASK_KILL), agent);
         let _ = invoke0(inv(tcbd, TCB_CAP_KILL));
         let _ = invoke0(inv(tcbd2, TCB_CAP_KILL));
@@ -2970,7 +2984,7 @@ unsafe fn main() -> ! {
     //      effective ceiling. Lowering its MCP then restricts further changes.
     {
         let tm = new_thread(idle_loop as usize as u64);
-        check(tm != 0 && tm != u64::MAX && wait_blocked(tm), "mcp_thread");
+        check(tm != 0 && !is_err(tm) && wait_blocked(tm), "mcp_thread");
         let me = sys0(SYS_SELF);
         // Root-style default MCP is 0 (unrestricted): setting priority 50 works.
         check(invoke2(inv_root(TCB_SET_PRIORITY), tm, 50) == 0, "mcp_set_priority_50");
@@ -2980,9 +2994,9 @@ unsafe fn main() -> ! {
         // priority 10 (< 64) must be refused.
         check(invoke2(inv_root(TCB_SET_MCP), me, 64) == 0, "mcp_lower_self");
         check(invoke2(inv_root(TCB_SET_PRIORITY), tm, 80) == 0, "mcp_set_priority_above_ceiling_ok");
-        check(invoke2(inv_root(TCB_SET_PRIORITY), tm, 10) == u64::MAX, "mcp_set_priority_below_ceiling_refused");
+        check(is_err(invoke2(inv_root(TCB_SET_PRIORITY), tm, 10)), "mcp_set_priority_below_ceiling_refused");
         // Raising its own MCP above the ceiling is refused too.
-        check(invoke2(inv_root(TCB_SET_MCP), me, 10) == u64::MAX, "mcp_raise_self_refused");
+        check(is_err(invoke2(inv_root(TCB_SET_MCP), me, 10)), "mcp_raise_self_refused");
         // Restore (root task: mcp 0).
         let _ = invoke1(inv_root(TCB_TASK_KILL), tm);
         let _ = invoke2(inv_root(TCB_SET_MCP), me, 0);
@@ -2996,13 +3010,13 @@ unsafe fn main() -> ! {
         let utf = alloc_untyped(16);
         let tcbf = invoke3(inv(utf, UNTYPED_RETYPE), 0, RT_TCB, 0);
         let scf = invoke3(inv(utf, UNTYPED_RETYPE), 9 * FRAME_SIZE_4K, RT_SC, 0);
-        check(tcbf != u64::MAX && scf != u64::MAX, "finalise_objects");
+        check(!is_err(tcbf) && !is_err(scf), "finalise_objects");
         check(invoke2(inv(tcbf, TCB_CONFIGURE), arch::CODE_VA, arch::STACK_TOP) == 0, "finalise_tcb_configure");
         check(invoke2(inv(scf, SC_CONFIGURE), 5, 10) == 0, "finalise_sc_configure");
         let (vsf, _) = make_vspace_task(mc::EXIT9);
-        check(vsf != u64::MAX, "finalise_vspace");
+        check(!is_err(vsf), "finalise_vspace");
         let tf1 = invoke2(inv(tcbf, TCB_CREATE_THREAD), vsf, 0);
-        check(tf1 != u64::MAX && tf1 != 0, "finalise_thread1_create");
+        check(!is_err(tf1) && tf1 != 0, "finalise_thread1_create");
         check(invoke1(inv_root(TCB_TASK_START), tf1) == 1, "finalise_thread1_start");
         check(sys1(SYS_WAIT, tf1) == 9, "finalise_thread1_exit");
         // The thread exited: its Tcb object binding / SC binding are released.
@@ -3010,9 +3024,9 @@ unsafe fn main() -> ! {
         check(invoke2(inv(scf, SC_CONFIGURE), 7, 20) == 0, "finalise_sc_reconfig_after_exit");
         // (b) the Tcb object creates a new thread (the exited tid binding was cleared).
         let (vsf2, _) = make_vspace_task(mc::EXIT9);
-        check(vsf2 != u64::MAX, "finalise_vspace2");
+        check(!is_err(vsf2), "finalise_vspace2");
         let tf2 = invoke2(inv(tcbf, TCB_CREATE_THREAD), vsf2, 0);
-        check(tf2 != u64::MAX && tf2 != 0, "finalise_thread2_create");
+        check(!is_err(tf2) && tf2 != 0, "finalise_thread2_create");
         // (c) binding the SC to the new thread works again.
         check(invoke2(inv(scf, SC_BIND), tf2, 0) == 0, "finalise_sc_bind_new_thread");
         check(invoke1(inv_root(TCB_TASK_START), tf2) == 1, "finalise_thread2_start");
@@ -3025,15 +3039,15 @@ unsafe fn main() -> ! {
     //      we can observe without a device); unbinding/clearing stops delivery.
     {
         let h = invoke1(inv_root(IRQ_GET), 0);
-        check(h != u64::MAX, "irqhandler_get");
+        check(!is_err(h), "irqhandler_get");
         check(invoke1(inv(h, CAP_KIND_IRQ), h) == 14, "irqhandler_cap_kind");
         let nirq = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
-        check(nirq != u64::MAX, "irqhandler_notif_create");
+        check(!is_err(nirq), "irqhandler_notif_create");
         check(invoke3(inv(h, IRQ_BIND_NOTIFICATION), nirq, 0, 0) == 0, "irqhandler_bind_notif");
         let _ = sys1(SYS_NOTIFY_TRY, nirq);
         sys1(SYS_SLEEP, 3);
         let bits = sys1(SYS_NOTIFY_TRY, nirq);
-        check(bits != 0 && bits != u64::MAX, "irqhandler_timer_delivered");
+        check(bits != 0 && !is_err(bits), "irqhandler_timer_delivered");
         // Unbind: the timer no longer signals this notification.
         check(invoke3(inv(h, IRQ_UNBIND), nirq, 0, 0) == 0, "irqhandler_unbind");
         let _ = sys1(SYS_NOTIFY_TRY, nirq);
@@ -3042,30 +3056,30 @@ unsafe fn main() -> ! {
         // Deleting the handler detaches its notification (destroy path).
         check(invoke3(inv(h, IRQ_BIND_NOTIFICATION), nirq, 0, 0) == 0, "irqhandler_rebind");
         let hid = invoke0(inv(h, CAP_OBJID));
-        check(hid != u64::MAX, "irqhandler_objid");
-        check(invoke0(inv(h, CAP_DELETE)) != u64::MAX, "irqhandler_destroy");
+        check(!is_err(hid), "irqhandler_objid");
+        check(!is_err(invoke0(inv(h, CAP_DELETE))), "irqhandler_destroy");
         let _ = sys1(SYS_NOTIFY_TRY, nirq);
         sys1(SYS_SLEEP, 3);
         check(sys1(SYS_NOTIFY_TRY, nirq) == 0, "irqhandler_after_destroy_silent");
         // OBJ_CREATE type 10 also creates an IRQHandler object (irq 0 default).
         let h2 = obj_create(OT_IRQHANDLER, R_READ | R_WRITE | R_GRANT);
-        check(h2 != u64::MAX && invoke1(inv(h2, CAP_KIND_IRQ), h2) == 14, "irqhandler_obj_create");
+        check(!is_err(h2) && invoke1(inv(h2, CAP_KIND_IRQ), h2) == 14, "irqhandler_obj_create");
         // A non-IrqHandler cap cannot invoke IRQHandler methods: on an Endpoint
         // cap method 10 is EP_NB_SEND and fails with u64::MAX (it requires an
         // Endpoint object; method 10 on a Notification cap is now unassigned).
         // Use the created IrqHandler cap with a bad arg instead.
         let nbad = invoke3(inv(h2, IRQ_BIND_NOTIFICATION), 9000, 0, 0);
-        check(nbad == u64::MAX, "irqhandler_bad_notif_refused");
+        check(is_err(nbad), "irqhandler_bad_notif_refused");
         // IRQ_UNBIND_NOTIF requires WRITE/RECV (or GRANT) on the Notification cap:
         // a READ-only notification cap is refused; the full cap succeeds.
         {
             let hr = invoke1(inv_root(IRQ_GET), 0);
             let nfull = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
-            check(hr != u64::MAX && nfull != u64::MAX, "irqunbind_rights_objs");
+            check(!is_err(hr) && !is_err(nfull), "irqunbind_rights_objs");
             let nro = invoke1(inv(nfull, CAP_DERIVE), R_READ);
-            check(nro != u64::MAX, "irqunbind_rights_derive_ro");
+            check(!is_err(nro), "irqunbind_rights_derive_ro");
             check(invoke3(inv(hr, IRQ_BIND_NOTIFICATION), nfull, 0, 0) == 0, "irqunbind_rights_bind");
-            check(invoke3(inv(hr, IRQ_UNBIND), nro, 0, 0) == u64::MAX, "irqunbind_rights_ro_refused");
+            check(is_err(invoke3(inv(hr, IRQ_UNBIND), nro, 0, 0)), "irqunbind_rights_ro_refused");
             check(invoke3(inv(hr, IRQ_UNBIND), nfull, 0, 0) == 0, "irqunbind_rights_full_ok");
             let _ = invoke0(inv(hr, CAP_DELETE));
             let _ = invoke0(inv(nfull, CAP_DELETE));
@@ -3074,45 +3088,45 @@ unsafe fn main() -> ! {
 
     // 8d) SharedRegion: kernel-chosen create/map/phys/frame/pages + untyped carve.
     let rgn = invoke3(inv_root(REGION_CREATE), 4, u64::MAX, 0);
-    check(rgn != u64::MAX, "region_create");
+    check(!is_err(rgn), "region_create");
     check(invoke0(inv(rgn, REGION_PAGES)) == 4, "region_pages");
-    check(invoke0(inv(rgn, REGION_PHYS)) != u64::MAX, "region_phys");
-    check(invoke1(inv(rgn, REGION_FRAME), 0) != u64::MAX, "region_frame");
+    check(!is_err(invoke0(inv(rgn, REGION_PHYS))), "region_phys");
+    check(!is_err(invoke1(inv(rgn, REGION_FRAME), 0)), "region_frame");
     // REGION_PHYS / REGION_FRAME / REGION_PAGES require READ on the region cap.
     {
         let rgn_wo = invoke1(inv(rgn, CAP_DERIVE), R_WRITE);
-        check(rgn_wo != u64::MAX, "region_rights_derive_wo");
-        check(invoke0(inv(rgn_wo, REGION_PHYS)) == u64::MAX, "region_rights_phys_wo_refused");
-        check(invoke1(inv(rgn_wo, REGION_FRAME), 0) == u64::MAX, "region_rights_frame_wo_refused");
-        check(invoke0(inv(rgn_wo, REGION_PAGES)) == u64::MAX, "region_rights_pages_wo_refused");
+        check(!is_err(rgn_wo), "region_rights_derive_wo");
+        check(is_err(invoke0(inv(rgn_wo, REGION_PHYS))), "region_rights_phys_wo_refused");
+        check(is_err(invoke1(inv(rgn_wo, REGION_FRAME), 0)), "region_rights_frame_wo_refused");
+        check(is_err(invoke0(inv(rgn_wo, REGION_PAGES))), "region_rights_pages_wo_refused");
     }
     let rva = invoke0(inv(rgn, REGION_MAP));
-    check(rva != u64::MAX && rva != 0, "region_map");
+    check(!is_err(rva) && rva != 0, "region_map");
     *(rva as *mut u64) = 0x5566_7788_99aa_bbcc;
     check(*(rva as *const u64) == 0x5566_7788_99aa_bbcc, "region_rw");
     let utr = alloc_untyped(16);
     let rgn2 = invoke3(inv_root(REGION_CREATE), 2, utr, 0);
-    check(rgn2 != u64::MAX && invoke0(inv(rgn2, REGION_PAGES)) == 2, "region_from_untyped");
+    check(!is_err(rgn2) && invoke0(inv(rgn2, REGION_PAGES)) == 2, "region_from_untyped");
     // Second region at a different VA slot (no aliasing).
     let rva2 = invoke0(inv(rgn2, REGION_MAP));
-    check(rva2 != u64::MAX && rva2 != rva, "region_distinct_va");
+    check(!is_err(rva2) && rva2 != rva, "region_distinct_va");
 
     // 8e) Device platform cap / map (microvm fixed virtio-mmio window).
     let dev = invoke1(inv_root(DEVICE_PLATFORM), 0);
-    check(dev != u64::MAX, "device_platform");
+    check(!is_err(dev), "device_platform");
     let dva = invoke0(inv(dev, DEVICE_MAP));
-    check(dva != u64::MAX && dva != 0, "device_map");
+    check(!is_err(dva) && dva != 0, "device_map");
     // Device platform IRQ: the Device cap reports the line discovered from the
     // platform description (x86 fixed GSI / aarch64 GIC INTID / riscv PLIC
     // source); an IRQHandler for that line can be requested and bound.
     let dev1 = invoke1(inv_root(DEVICE_PLATFORM), 1);
-    check(dev1 != u64::MAX, "device_platform1");
+    check(!is_err(dev1), "device_platform1");
     let dirq = invoke0(inv(dev1, DEVICE_IRQ));
-    check(dirq != u64::MAX, "device_irq_query");
+    check(!is_err(dirq), "device_irq_query");
     let hdev = invoke1(inv_root(IRQ_GET), dirq);
-    check(hdev != u64::MAX, "device_irq_handler_get");
+    check(!is_err(hdev), "device_irq_handler_get");
     let ndev = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
-    check(ndev != u64::MAX, "device_irq_notif_create");
+    check(!is_err(ndev), "device_irq_notif_create");
     check(invoke3(inv(hdev, IRQ_BIND_NOTIFICATION), ndev, 0, 0) == 0, "device_irq_bind_notif");
     let _ = invoke0(inv(hdev, CAP_DELETE));
     let _ = invoke0(inv(ndev, CAP_DELETE));
@@ -3124,7 +3138,7 @@ unsafe fn main() -> ! {
     check(invoke1(inv_root(TCB_GET_TLS), tid_tls) == 0x1234_5678_9abc_def0, "tls_get");
     // MCS: set scheduling context budget/period + ticks_run.
     check(invoke3(inv_root(TCB_SET_SCHED_CONTEXT), tid_tls, 5, 10) == 0, "set_sched_context");
-    check(invoke1(inv_root(TCB_TICKS_RUN), tid_tls) != u64::MAX, "ticks_run");
+    check(!is_err(invoke1(inv_root(TCB_TICKS_RUN), tid_tls)), "ticks_run");
     // Bind retyped TCB+SC to this task and query ticks.
     check(invoke2(inv(tcb, TCB_BIND_RUN), sc, tid_tls) == 0, "tcb_bind_run");
     // TCB_BIND_RUN requires WRITE on both the Tcb cap and the SC cap: a READ-only
@@ -3133,23 +3147,23 @@ unsafe fn main() -> ! {
         let ut_m = alloc_untyped(16);
         let tcb_m = invoke3(inv(ut_m, UNTYPED_RETYPE), 0, RT_TCB, 0);
         let sc_m = invoke3(inv(ut_m, UNTYPED_RETYPE), 9 * FRAME_SIZE_4K, RT_SC, 0);
-        check(tcb_m != u64::MAX && sc_m != u64::MAX, "bindrun_rights_objects");
+        check(!is_err(tcb_m) && !is_err(sc_m), "bindrun_rights_objects");
         let tcb_m_ro = invoke1(inv(tcb_m, CAP_DERIVE), R_READ);
         let sc_m_ro = invoke1(inv(sc_m, CAP_DERIVE), R_READ);
-        check(tcb_m_ro != u64::MAX && sc_m_ro != u64::MAX, "bindrun_rights_derive_ro");
-        check(invoke2(inv(tcb_m_ro, TCB_BIND_RUN), sc_m, tid_tls) == u64::MAX,
+        check(!is_err(tcb_m_ro) && !is_err(sc_m_ro), "bindrun_rights_derive_ro");
+        check(is_err(invoke2(inv(tcb_m_ro, TCB_BIND_RUN), sc_m, tid_tls)),
               "bindrun_rights_tcb_ro_refused");
-        check(invoke2(inv(tcb_m, TCB_BIND_RUN), sc_m_ro, tid_tls) == u64::MAX,
+        check(is_err(invoke2(inv(tcb_m, TCB_BIND_RUN), sc_m_ro, tid_tls)),
               "bindrun_rights_sc_ro_refused");
     }
     // SET_FAULT_ENDPOINT requires SEND (or GRANT) on the Endpoint cap.
     {
         let ep_fr = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
-        check(ep_fr != u64::MAX, "faultep_rights_ep_create");
+        check(!is_err(ep_fr), "faultep_rights_ep_create");
         // Derive a RECV-only cap (no SEND, no GRANT): not usable as a fault endpoint.
         let ep_fr_ro = invoke1(inv(ep_fr, CAP_DERIVE), R_RECV);
-        check(ep_fr_ro != u64::MAX, "faultep_rights_ep_derive_ro");
-        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_tls, ep_fr_ro) == u64::MAX,
+        check(!is_err(ep_fr_ro), "faultep_rights_ep_derive_ro");
+        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_tls, ep_fr_ro) == ERR_MISSING_CAPABILITY,
               "faultep_rights_ro_refused");
         check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_tls, u64::MAX) == 0,
               "faultep_rights_clear_ok");
@@ -3159,9 +3173,9 @@ unsafe fn main() -> ! {
     // finalise): the bound task is killed and its caps referencing the TCB are
     // revoked.
     let tcb_objid = invoke0(inv(tcb, CAP_OBJID));
-    check(tcb_objid != u64::MAX, "tcb_objid");
+    check(!is_err(tcb_objid), "tcb_objid");
     let tk_n = invoke0(inv(tcb, CAP_DELETE));
-    check(tk_n != u64::MAX, "tcb_destroy_ok");
+    check(!is_err(tk_n), "tcb_destroy_ok");
     check(thread_state(tid_tls) == TASK_DEAD || thread_state(tid_tls) == TASK_UNUSED, "tcb_destroy_kills_bound_task");
     check(invoke1(inv_root(TCB_TASK_ALIVE), tid_tls) == 0, "task_alive_dead");
 
@@ -3171,7 +3185,7 @@ unsafe fn main() -> ! {
     //     context with TCB_READ_REGS / TCB_WRITE_REGS and answers SYS_REPLY.
     let ep_d = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
     let ep_d_id = invoke0(inv(ep_d, CAP_OBJID));
-    check(ep_d != u64::MAX && ep_d_id != u64::MAX, "deleg_ep_create");
+    check(!is_err(ep_d) && !is_err(ep_d_id), "deleg_ep_create");
     let tid_d = new_thread(deleg_syscall_guest as usize as u64);
     check(wait_blocked(tid_d), "deleg_thread_parked");
     check(invoke1(inv_root(TCB_TASK_ALIVE), tid_d) == 1, "task_alive_running");
@@ -3181,12 +3195,12 @@ unsafe fn main() -> ! {
     // derived cap is refused, a non-endpoint cap is refused.
     {
         let ep_ro = invoke1(inv(ep_d, CAP_DERIVE), R_RECV);
-        check(ep_ro != u64::MAX, "deleg_faultep_derive_ro");
+        check(!is_err(ep_ro), "deleg_faultep_derive_ro");
         let nf_sh = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
-        check(nf_sh != u64::MAX, "deleg_faultep_notif");
-        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_d, ep_ro) == u64::MAX,
+        check(!is_err(nf_sh), "deleg_faultep_notif");
+        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_d, ep_ro) == ERR_MISSING_CAPABILITY,
               "deleg_faultep_ro_refused");
-        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_d, nf_sh) == u64::MAX,
+        check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_d, nf_sh) == ERR_INVALID_CAPABILITY,
               "deleg_faultep_non_ep_refused");
         check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), tid_d, ep_d) == 0,
               "deleg_faultep_full_ok");
@@ -3334,15 +3348,15 @@ unsafe fn main() -> ! {
         // CNode-held capability; the child's direct cap is not authority for
         // the parent.
         let cn_auth = obj_create(OT_CNODE, R_READ | R_WRITE | R_GRANT);
-        check(cn_auth != u64::MAX, "dauth_cnode");
+        check(!is_err(cn_auth), "dauth_cnode");
         SHARED_BUF[1] = 0; SHARED_BUF[2] = 0;
         let tda = new_thread(dauth_child as usize as u64);
-        check(tda != 0 && tda != u64::MAX && wait_blocked(tda), "dauth_child_parked");
+        check(tda != 0 && !is_err(tda) && wait_blocked(tda), "dauth_child_parked");
         // The child needs its own cap to the CNode: copy it into the child
         // table (CNODE_COPY/MINT use the CNode cap slot of the caller, and the
         // child thread has a separate capability table).
         let cn_child = invoke3(inv(cn_auth, CAP_COPY), tda, R_READ | R_WRITE | R_GRANT, 0);
-        check(cn_child != u64::MAX, "dauth_cnode_grant_child");
+        check(!is_err(cn_child), "dauth_cnode_grant_child");
         SHARED_BUF[0] = cn_child;
         thread_unpark(tda);
         // Wait until the child has created the endpoint + copied into the CNode.
@@ -3352,20 +3366,20 @@ unsafe fn main() -> ! {
         check(SHARED_BUF[2] == 1 && ep_victim_id != 0, "dauth_child_created");
         // The parent holds no direct cap to the endpoint: find it in its table
         // -> must not be found.
-        check(invoke3(inv_root(CAP_FIND), 0, ep_victim_id, 0) == u64::MAX, "dauth_parent_has_no_direct_cap");
+        check(invoke3(inv_root(CAP_FIND), 0, ep_victim_id, 0) == ERR_FAILED_LOOKUP, "dauth_parent_has_no_direct_cap");
         // The parent has no Endpoint cap to delete: only caps authorize deletion
         // (seL4 CNode_Delete needs the capability itself; a guessed object id
         // cannot reach it). The CNode-held cap can be deleted through the CNode.
         check(invoke1(inv(cn_auth, CNODE_DELETE), 3) == 0, "dauth_cnode_authority_ok");
-        check(invoke1(inv(cn_auth, CNODE_GET), 3) == u64::MAX, "dauth_cnode_cap_revoked");
+        check(is_err(invoke1(inv(cn_auth, CNODE_GET), 3)), "dauth_cnode_cap_revoked");
         // Deleting a slot in the CNode revokes the object's cap in the child too.
         // An out-of-range id is refused (no CNode slot there).
-        check(invoke1(inv(cn_auth, CNODE_DELETE), 3) == u64::MAX, "dauth_unknown_id_refused");
+        check(is_err(invoke1(inv(cn_auth, CNODE_DELETE), 3)), "dauth_unknown_id_refused");
         // The holder can destroy its own object through its cap.
         let ep_own2 = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
         let ep_own2_id = invoke0(inv(ep_own2, CAP_OBJID));
-        check(ep_own2 != u64::MAX && ep_own2_id != u64::MAX, "dauth_endpoint");
-        check(invoke0(inv(ep_own2, CAP_DELETE)) != u64::MAX, "dauth_holder_ok");
+        check(!is_err(ep_own2) && !is_err(ep_own2_id), "dauth_endpoint");
+        check(!is_err(invoke0(inv(ep_own2, CAP_DELETE))), "dauth_holder_ok");
         let _ = invoke1(inv_root(TCB_TASK_KILL), tda);
     }
 
@@ -3379,10 +3393,10 @@ unsafe fn main() -> ! {
         (mc::GP_FAULT, "fault_gp"),
     ] {
         let (vs_fc, t_fc) = make_vspace_task(code);
-        check(vs_fc != u64::MAX && t_fc != u64::MAX && t_fc != 0, "faultclass_create");
+        check(!is_err(vs_fc) && !is_err(t_fc) && t_fc != 0, "faultclass_create");
         let ep_fc = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
         let ep_fc_id = invoke0(inv(ep_fc, CAP_OBJID));
-        check(ep_fc != u64::MAX && ep_fc_id != u64::MAX, "faultclass_bind_objs");
+        check(!is_err(ep_fc) && !is_err(ep_fc_id), "faultclass_bind_objs");
         check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), t_fc, ep_fc) == 0, "faultclass_bind_faultep");
         check(invoke1(inv_root(TCB_TASK_START), t_fc) == 1, "faultclass_start");
         let mut fc_w = [0u64; 8];
@@ -3407,7 +3421,7 @@ unsafe fn main() -> ! {
     let tmp_id = invoke0(inv(tmp, CAP_OBJID));
     let nd = invoke0(inv(tmp, CAP_DELETE));
     check(nd >= 1, "obj_destroy_revokes_caps");
-    check(invoke3(inv_root(CAP_FIND), 0, tmp_id, 0) == u64::MAX, "destroyed_cap_gone");
+    check(invoke3(inv_root(CAP_FIND), 0, tmp_id, 0) == ERR_FAILED_LOOKUP, "destroyed_cap_gone");
 
     // 14) Scheduler: priority + kill.
     let tid_s = new_thread(idle_loop as usize as u64);
@@ -3480,13 +3494,13 @@ unsafe fn main() -> ! {
     for k in 0..8 { elf[ph + 48 + k] = (0x1000u64 >> (k * 8)) as u8; }
     for k in 0..code.len() { elf[0x100 + k] = code[k]; }
     let sp_tid = invoke2(inv_root(TCB_SPAWN_SUSPEND), elf.as_ptr() as u64, elf.len() as u64);
-    check(sp_tid != u64::MAX && sp_tid != 0, "spawn_suspend");
+    check(!is_err(sp_tid) && sp_tid != 0, "spawn_suspend");
     check(thread_state(sp_tid) == TASK_SUSPENDED, "spawn_suspend_state");
     check(invoke1(inv_root(TCB_TASK_START), sp_tid) == 1, "spawn_task_start");
     let wcode = sys1(SYS_WAIT, sp_tid);
     check(wcode == 3, "spawn_wait_exit_code");
     let s_tid = invoke2(inv_root(TCB_SPAWN), elf.as_ptr() as u64, elf.len() as u64);
-    check(s_tid != u64::MAX && s_tid != 0, "spawn_syscall");
+    check(!is_err(s_tid) && s_tid != 0, "spawn_syscall");
     let wcode2 = sys1(SYS_WAIT, s_tid);
     check(wcode2 == 3, "spawn_syscall_wait");
 
@@ -3497,7 +3511,7 @@ unsafe fn main() -> ! {
         let mut segs = [arch::CODE_VA, mc::EXIT7.len() as u64, mc::EXIT7.len() as u64, mc::EXIT7.as_ptr() as u64];
         let t7 = invoke4(inv_root(TCB_TASK_CREATE), arch::CODE_VA, arch::STACK_TOP,
                          segs.as_mut_ptr() as u64, 1);
-        check(t7 != u64::MAX && t7 != 0, "task_create_segments");
+        check(!is_err(t7) && t7 != 0, "task_create_segments");
         let ec = sys1(SYS_WAIT, t7);
         check(ec == 7, "task_create_wait_exit_code");
 
@@ -3508,7 +3522,7 @@ unsafe fn main() -> ! {
         #[cfg(target_arch = "x86_64")]
         {
             let (vs_rdx, t_rdx) = make_vspace_task(mc::RDX_EXIT);
-            check(vs_rdx != u64::MAX && t_rdx != u64::MAX && t_rdx != 0, "arg_x86_task_create");
+            check(!is_err(vs_rdx) && !is_err(t_rdx) && t_rdx != 0, "arg_x86_task_create");
             // Overwrite the TCB's start_arg via TCB_CREATE? make_vspace_task
             // passes arg 0; instead create a second task with an explicit arg.
             let _ = vs_rdx;
@@ -3517,11 +3531,11 @@ unsafe fn main() -> ! {
             let vs_arg = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
             let cf_arg = make_code_frame(mc::RDX_EXIT);
             let sf_arg = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-            check(vs_arg != u64::MAX && cf_arg != u64::MAX && sf_arg != u64::MAX, "arg_x86_setup");
+            check(!is_err(vs_arg) && !is_err(cf_arg) && !is_err(sf_arg), "arg_x86_setup");
             check(invoke3(inv(vs_arg, VSPACE_MAP), cf_arg, arch::CODE_VA, R_READ | R_WRITE | R_EXEC) == 0, "arg_x86_map_code");
             check(invoke3(inv(vs_arg, VSPACE_MAP), sf_arg, arch::STACK_TOP - FRAME_SIZE_4K, R_READ | R_WRITE) == 0, "arg_x86_map_stack");
             let t_arg = invoke4(inv_root(TCB_CREATE), vs_arg, arch::CODE_VA, arch::STACK_TOP, 0x5a);
-            check(t_arg != u64::MAX && t_arg != 0, "arg_x86_tcb_create");
+            check(!is_err(t_arg) && t_arg != 0, "arg_x86_tcb_create");
             check(invoke1(inv_root(TCB_TASK_START), t_arg) == 1, "arg_x86_start");
             check(sys1(SYS_WAIT, t_arg) == 0x5a, "x86_tcb_create_arg_in_rdx");
         }
@@ -3532,19 +3546,19 @@ unsafe fn main() -> ! {
         #[cfg(target_arch = "x86_64")]
         {
             let (vs_sc, t_sc) = make_vspace_task(mc::SYSCALL_SELF_EXIT);
-            check(vs_sc != u64::MAX && t_sc != u64::MAX && t_sc != 0, "syscall_path_create");
+            check(!is_err(vs_sc) && !is_err(t_sc) && t_sc != 0, "syscall_path_create");
             check(invoke1(inv_root(TCB_TASK_START), t_sc) == 1, "syscall_path_start");
             check(sys1(SYS_WAIT, t_sc) == t_sc, "syscall_path_self_exit");
         }
 
         // 17b) TCB_CREATE in a caller-built VSpace + TCB_SET_SPACE switch.
         let (vs_a, t_a) = make_vspace_task(mc::EXIT7);
-        check(vs_a != u64::MAX && t_a != u64::MAX && t_a != 0, "tcb_create_in_vspace");
+        check(!is_err(vs_a) && !is_err(t_a) && t_a != 0, "tcb_create_in_vspace");
         check(thread_state(t_a) == TASK_SUSPENDED, "tcb_create_suspended");
         let vs_b = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
         let cf_b = make_code_frame(mc::EXIT9);
         let sf_b = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-        check(vs_b != u64::MAX && cf_b != u64::MAX && sf_b != u64::MAX, "set_space_vspace_setup");
+        check(!is_err(vs_b) && !is_err(cf_b) && !is_err(sf_b), "set_space_vspace_setup");
         check(invoke3(inv(vs_b, VSPACE_MAP), cf_b, arch::CODE_VA, R_READ | R_WRITE | R_EXEC) == 0, "set_space_map_code");
         check(invoke3(inv(vs_b, VSPACE_MAP), sf_b, arch::STACK_TOP - FRAME_SIZE_4K, R_READ | R_WRITE) == 0, "set_space_map_stack");
         check(invoke2(inv_root(TCB_SET_SPACE), t_a, vs_b) == 0, "tcb_set_space");
@@ -3558,21 +3572,21 @@ unsafe fn main() -> ! {
             let vs = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
             let cf = make_code_frame(mc::EXIT7);
             let sf = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-            if vs == u64::MAX || cf == u64::MAX || sf == u64::MAX { (vs, u64::MAX) } else if
+            if is_err(vs) || is_err(cf) || is_err(sf) { (vs, ERR_FAILED_LOOKUP) } else if
                 invoke3(inv(vs, VSPACE_MAP), cf, arch::CODE_VA, R_READ | R_WRITE) != 0 ||
                 invoke3(inv(vs, VSPACE_MAP), sf, arch::STACK_TOP - FRAME_SIZE_4K, R_READ | R_WRITE) != 0 {
-                (vs, u64::MAX)
+                (vs, ERR_FAILED_LOOKUP)
             } else {
                 (vs, invoke4(inv_root(TCB_CREATE), vs, arch::CODE_VA, arch::STACK_TOP, 0))
             }
         };
-        check(vs_nx != u64::MAX && t_nx != u64::MAX && t_nx != 0, "nx_task_create");
+        check(!is_err(vs_nx) && !is_err(t_nx) && t_nx != 0, "nx_task_create");
         check(invoke1(inv_root(TCB_TASK_START), t_nx) == 1, "nx_task_start");
         let nx_code = sys1(SYS_WAIT, t_nx);
         check(nx_code != 7, "nx_code_page_cannot_execute");
         // Same code, explicit EXEC: runs normally and exits 7.
         let (vs_x, t_x) = make_vspace_task(mc::EXIT7);
-        check(vs_x != u64::MAX && t_x != u64::MAX && t_x != 0, "exec_task_create");
+        check(!is_err(vs_x) && !is_err(t_x) && t_x != 0, "exec_task_create");
         check(invoke1(inv_root(TCB_TASK_START), t_x) == 1, "exec_task_start");
         check(sys1(SYS_WAIT, t_x) == 7, "exec_code_page_runs");
 
@@ -3583,17 +3597,17 @@ unsafe fn main() -> ! {
         // frames or panic the kernel heap.
         {
             let (mut vs_cur, t) = make_vspace_task(mc::EXIT7);
-            let mut ok = vs_cur != u64::MAX && t != u64::MAX && t != 0;
+            let mut ok = !is_err(vs_cur) && !is_err(t) && t != 0;
             for _ in 0..64u64 {
                 let vs_new = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
                 let cf_new = make_code_frame(mc::EXIT9);
                 let sf_new = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-                if vs_new == u64::MAX || cf_new == u64::MAX || sf_new == u64::MAX { ok = false; break; }
+                if is_err(vs_new) || is_err(cf_new) || is_err(sf_new) { ok = false; break; }
                 if invoke3(inv(vs_new, VSPACE_MAP), cf_new, arch::CODE_VA, R_READ | R_WRITE | R_EXEC) != 0 { ok = false; break; }
                 if invoke3(inv(vs_new, VSPACE_MAP), sf_new, arch::STACK_TOP - FRAME_SIZE_4K, R_READ | R_WRITE) != 0 { ok = false; break; }
                 if invoke2(inv_root(TCB_SET_SPACE), t, vs_new) != 0 { ok = false; break; }
                 let old = invoke0(inv(vs_cur, CAP_OBJID));
-                if old == u64::MAX { ok = false; break; }
+                if is_err(old) { ok = false; break; }
                 let _ = invoke0(inv(vs_cur, CAP_DELETE));
                 vs_cur = vs_new;
             }
@@ -3606,10 +3620,10 @@ unsafe fn main() -> ! {
         // 17c) TCB_MAP_INTO: map a SharedPage into a child's VSpace; child reads
         //      it and exits with the value.
         let (vs_r, t_r) = make_vspace_task(mc::READEXIT);
-        check(t_r != u64::MAX && t_r != 0, "map_into_task_create");
+        check(!is_err(t_r) && t_r != 0, "map_into_task_create");
         let sp_m = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
         let spm_va = invoke0(inv(sp_m, PAGE_MAP));
-        check(spm_va != u64::MAX && spm_va != 0, "map_into_sharedpage");
+        check(!is_err(spm_va) && spm_va != 0, "map_into_sharedpage");
         *(spm_va as *mut u64) = 0x5a;
         check(invoke3(inv_root(TCB_MAP_INTO), t_r, sp_m, arch::DATA_VA) == arch::DATA_VA, "map_into");
         check(invoke1(inv_root(TCB_TASK_START), t_r) == 1, "map_into_task_start");
@@ -3624,10 +3638,10 @@ unsafe fn main() -> ! {
             let sp_rw2 = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
             let sp_ro = invoke1(inv(sp_rw2, CAP_DERIVE), R_READ);
             let sp_wo = invoke1(inv(sp_rw2, CAP_DERIVE), R_WRITE);
-            check(sp_rw2 != u64::MAX && sp_ro != u64::MAX && sp_wo != u64::MAX, "map_into_rights_derive");
+            check(!is_err(sp_rw2) && !is_err(sp_ro) && !is_err(sp_wo), "map_into_rights_derive");
             let (vs_r2, t_r2) = make_vspace_task(mc::READEXIT);
-            check(vs_r2 != u64::MAX && t_r2 != u64::MAX && t_r2 != 0, "map_into_rights_task");
-            check(invoke3(inv_root(TCB_MAP_INTO), t_r2, sp_wo, arch::DATA_VA) == u64::MAX,
+            check(!is_err(vs_r2) && !is_err(t_r2) && t_r2 != 0, "map_into_rights_task");
+            check(is_err(invoke3(inv_root(TCB_MAP_INTO), t_r2, sp_wo, arch::DATA_VA)),
                   "map_into_rights_wo_refused");
             let va_ro2 = invoke3(inv_root(TCB_MAP_INTO), t_r2, sp_ro, arch::DATA_VA);
             check(va_ro2 == arch::DATA_VA, "map_into_rights_ro_ok");
@@ -3639,10 +3653,10 @@ unsafe fn main() -> ! {
         // 17d) Huge-page data plane in a child VSpace: map a 2 MiB frame, child
         //      stores/loads, we PROTECT RO -> write #PF -> restore RW -> retry.
         let (vs_h, t_h) = make_vspace_task(mc::HUGEDP);
-        check(t_h != u64::MAX && t_h != 0, "huge_dp_task_create");
+        check(!is_err(t_h) && t_h != 0, "huge_dp_task_create");
         let uth = alloc_untyped(512);
         let hf = invoke4(inv(uth, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_2M, 0);
-        check(hf != u64::MAX, "huge_dp_frame");
+        check(!is_err(hf), "huge_dp_frame");
         check(invoke3(inv(vs_h, VSPACE_MAP), hf, arch::TEST_VA, R_READ | R_WRITE) == 0, "huge_dp_map");
         let ep_h = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
         let ep_h_id = invoke0(inv(ep_h, CAP_OBJID));
@@ -3684,10 +3698,10 @@ unsafe fn main() -> ! {
         #[cfg(target_arch = "x86_64")]
         {
             let (vs_f, t_f) = make_vspace_task(mc::HUGEWRITE);
-            check(t_f != u64::MAX && t_f != 0, "huge_fresh_task_create");
+            check(!is_err(t_f) && t_f != 0, "huge_fresh_task_create");
             let utf = alloc_untyped(512);
             let hff = invoke4(inv(utf, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_2M, 0);
-            check(hff != u64::MAX, "huge_fresh_frame");
+            check(!is_err(hff), "huge_fresh_frame");
             check(invoke3(inv(vs_f, VSPACE_MAP), hff, arch::FRESH_HUGE_VA, R_READ | R_WRITE) == 0,
                   "huge_fresh_map");
             check(invoke1(inv_root(TCB_TASK_START), t_f) == 1, "huge_fresh_start");
@@ -3702,10 +3716,10 @@ unsafe fn main() -> ! {
         // until killed).
         {
             let ep_f = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
-            check(ep_f != u64::MAX, "faultep_endpoint_create");
+            check(!is_err(ep_f), "faultep_endpoint_create");
             let ep_fid = invoke0(inv(ep_f, CAP_OBJID));
             let (vs_fe, t_fe) = make_vspace_task(mc::FAULT);
-            check(vs_fe != u64::MAX && t_fe != u64::MAX && t_fe != 0, "faultep_task_create");
+            check(!is_err(vs_fe) && !is_err(t_fe) && t_fe != 0, "faultep_task_create");
             check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), t_fe, ep_f) == 0, "faultep_set");
             check(invoke1(inv_root(TCB_TASK_START), t_fe) == 1, "faultep_task_start");
             let mut out = [0u64; 8];
@@ -3728,7 +3742,7 @@ unsafe fn main() -> ! {
         //      PROTECT RO -> write #PF -> map a fresh frame RW over the same VA
         //      (same-size replacement) -> store succeeds.
         let (vs_c, t_c) = make_vspace_task(mc::COW4K);
-        check(t_c != u64::MAX && t_c != 0, "cow_dp_task_create");
+        check(!is_err(t_c) && t_c != 0, "cow_dp_task_create");
         let df = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
         check(invoke3(inv(vs_c, VSPACE_MAP), df, arch::DATA_VA, R_READ | R_WRITE) == 0, "cow_dp_map");
         let ep_c = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
@@ -3770,10 +3784,10 @@ unsafe fn main() -> ! {
         //      handler replies (resume -> re-fault) and finally kills it. The
         //      former supervisor-notification binding no longer exists.
         let (vs_s, t_sup) = make_vspace_task(mc::FAULT);
-        check(t_sup != u64::MAX && t_sup != 0, "supervisor_task_create");
+        check(!is_err(t_sup) && t_sup != 0, "supervisor_task_create");
         let ep_sup = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
         let ep_sup_id = invoke0(inv(ep_sup, CAP_OBJID));
-        check(ep_sup != u64::MAX, "supervisor_fault_ep_create");
+        check(!is_err(ep_sup), "supervisor_fault_ep_create");
         check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), t_sup, ep_sup) == 0, "supervisor_fault_ep_set");
         check(invoke1(inv_root(TCB_TASK_START), t_sup) == 1, "supervisor_task_start");
         let mut sfw = [0u64; 8];
@@ -3796,19 +3810,19 @@ unsafe fn main() -> ! {
     #[cfg(target_arch = "x86_64")]
     {
         let tsc = invoke2(inv_root(OBJ_MSR), 0, 0x10);
-        check(tsc != 0 && tsc != u64::MAX, "msr_read_tsc");
+        check(tsc != 0 && !is_err(tsc), "msr_read_tsc");
         // Host MSR writes are a ring-0 privilege: they require a WRITE Vcpu
         // capability and are restricted to the guest-emulation allowlist
         // (syscall/segment-base MSRs). A task without a Vcpu cap cannot write any
         // MSR, and a Vcpu owner cannot write an arbitrary host MSR (e.g. EFER).
-        check(invoke3(inv_root(OBJ_MSR), 1, 0xc0000082, 0xffff_8000_0000_0000) == u64::MAX,
+        check(is_err(invoke3(inv_root(OBJ_MSR), 1, 0xc0000082, 0xffff_8000_0000_0000)),
               "msr_write_no_vcpu_refused");
-        if invoke0(inv_root(VCPU_CREATE)) != u64::MAX {
+        if !is_err(invoke0(inv_root(VCPU_CREATE))) {
             let vc_m = invoke0(inv_root(VCPU_CREATE));
-            if vc_m != u64::MAX {
+            if !is_err(vc_m) {
                 // Non-allowlisted host MSR (IA32_EFER 0xc0000080) refused even
                 // with a Vcpu capability.
-                check(invoke3(inv_root(OBJ_MSR), 1, 0xc0000080, 0) == u64::MAX,
+                check(is_err(invoke3(inv_root(OBJ_MSR), 1, 0xc0000080, 0)),
                       "msr_write_host_msr_refused");
                 // Allowlisted LSTAR write with a Vcpu cap succeeds (read back).
                 check(invoke3(inv_root(OBJ_MSR), 1, 0xc0000082, 0xffff_8000_1234_0000) == 0,
@@ -3833,16 +3847,16 @@ unsafe fn main() -> ! {
         // HCR_EL2.TWI=1: WFI traps to EL2 with ESR_EL2.EC=1. (HVC is
         // UNDEFINED from Secure EL1, so WFI is the synchronous exit.)
         let vc = invoke0(inv_root(VCPU_CREATE));
-        if vc == u64::MAX {
+        if is_err(vc) {
             put_str("KTEST PASS vcpu_unavailable\n");
             CHECKS += 1;
         } else {
-            check(vc != u64::MAX, "vcpu_create");
+            check(!is_err(vc), "vcpu_create");
             let spg = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
-            check(spg != u64::MAX, "vcpu_guest_page");
+            check(!is_err(spg), "vcpu_guest_page");
             let gva = invoke0(inv(spg, PAGE_MAP));
             let gpa = invoke0(inv(spg, PAGE_PHYS));
-            check(gva != u64::MAX && gva != 0 && gpa != u64::MAX && gpa != 0, "vcpu_guest_phys");
+            check(!is_err(gva) && gva != 0 && !is_err(gpa) && gpa != 0, "vcpu_guest_phys");
             // Guest runs at EL1 (Secure EL1: HVC is UNDEFINED there, so use
             // WFI with HCR_EL2.TWI=1, which traps to EL2 with ESR EC=1):
             //   movz x0,#0x42 ; wfi ; movz x0,#0x99 ; wfi ; b .
@@ -3857,7 +3871,7 @@ unsafe fn main() -> ! {
             let er = invoke0(inv(vc, VCPU_RUN));
             check(er == 0x1, "vcpu_exit_wfi");
             check(invoke1(inv(vc, VCPU_GETGPR), 0) == 0x42, "vcpu_guest_x0_42");
-            check(invoke0(inv(vc, VCPU_EXITINFO)) != u64::MAX, "vcpu_exitinfo");
+            check(!is_err(invoke0(inv(vc, VCPU_EXITINFO))), "vcpu_exitinfo");
             // Modify guest x0 and resume: guest runs movz x0,#0x99; hvc #1.
             check(invoke2(inv(vc, VCPU_SETGPR), 0, 0x55) == 0, "vcpu_set_gpr");
             check(invoke1(inv(vc, VCPU_GETGPR), 0) == 0x55, "vcpu_get_gpr");
@@ -3866,63 +3880,63 @@ unsafe fn main() -> ! {
             check(invoke1(inv(vc, VCPU_GETGPR), 0) == 0x99, "vcpu_guest_x0_99");
             // TCB binding + READ-only rights refusal.
             let vc_ro = invoke2(inv(vc, CAP_DERIVE), R_READ, 0);
-            check(vc_ro != u64::MAX, "vcpu_ro_derive");
-            check(invoke1(inv(vc_ro, VCPU_INJECT_IRQ), 0x20) == u64::MAX, "vcpu_ro_inject_refused");
+            check(!is_err(vc_ro), "vcpu_ro_derive");
+            check(is_err(invoke1(inv(vc_ro, VCPU_INJECT_IRQ), 0x20)), "vcpu_ro_inject_refused");
             check(invoke1(inv(vc, VCPU_INJECT_IRQ), 0) == 0, "vcpu_inject_irq_clear");
             // Stage-2 object model (aarch64 VTTBR_EL2 analogue of x86 EPT):
             // an Ept object owns a 4-level stage-2 table; map IPA->HPA, translate,
             // conflict/rights checks, then attach it to the vCPU via VCPU_SET_EPT.
             {
                 let ute = alloc_untyped(16);
-                check(ute != u64::MAX, "s2_untyped");
+                check(!is_err(ute), "s2_untyped");
                 let ept = invoke3(inv(ute, UNTYPED_RETYPE), 0, RT_EPT, 0);
-                check(ept != u64::MAX, "s2_create");
+                check(!is_err(ept), "s2_create");
                 check(invoke1(inv(ept, CAP_KIND), ept) == 17, "s2_cap_kind");
                 check(invoke4(inv(ept, EPT_MAP), 0x4000_0000, 0x2000_0000, FRAME_SIZE_4K, 7) == 0, "s2_map_4k");
                 let tr = invoke1(inv(ept, EPT_TRANSLATE), 0x4000_0123);
-                check(tr != u64::MAX && (tr & 0x000f_ffff_ffff_f000) == 0x2000_0000 && (tr & 0xfff) == 0x123,
+                check(!is_err(tr) && (tr & 0x000f_ffff_ffff_f000) == 0x2000_0000 && (tr & 0xfff) == 0x123,
                       "s2_translate_4k");
-                check(invoke4(inv(ept, EPT_MAP), 0x4000_0000, 0x2000_0000, FRAME_SIZE_4K, 7) == u64::MAX, "s2_map_conflict");
+                check(is_err(invoke4(inv(ept, EPT_MAP), 0x4000_0000, 0x2000_0000, FRAME_SIZE_4K, 7)), "s2_map_conflict");
                 check(invoke4(inv(ept, EPT_MAP), 0x6000_0000, 0x4000_0000, FRAME_SIZE_2M, 3) == 0, "s2_map_2m");
                 let tr2 = invoke1(inv(ept, EPT_TRANSLATE), 0x6000_0000 + 0x12345);
-                check(tr2 != u64::MAX && (tr2 & 0x000f_ffff_ffe0_0000) == 0x4000_0000 && (tr2 & 0x1f_ffff) == 0x12345,
+                check(!is_err(tr2) && (tr2 & 0x000f_ffff_ffe0_0000) == 0x4000_0000 && (tr2 & 0x1f_ffff) == 0x12345,
                       "s2_translate_2m");
                 check(invoke1(inv(ept, EPT_UNMAP), 0x4000_0000) == 0, "s2_unmap_4k");
-                check(invoke1(inv(ept, EPT_TRANSLATE), 0x4000_0000) == u64::MAX, "s2_translate_unmapped");
+                check(is_err(invoke1(inv(ept, EPT_TRANSLATE), 0x4000_0000)), "s2_translate_unmapped");
                 let ept_ro = invoke2(inv(ept, CAP_DERIVE), R_READ, 0);
-                check(ept_ro != u64::MAX, "s2_ro_derive");
-                check(invoke4(inv(ept_ro, EPT_MAP), 0x5000_0000, 0x2000_0000, FRAME_SIZE_4K, 7) == u64::MAX, "s2_ro_map_refused");
+                check(!is_err(ept_ro), "s2_ro_derive");
+                check(is_err(invoke4(inv(ept_ro, EPT_MAP), 0x5000_0000, 0x2000_0000, FRAME_SIZE_4K, 7)), "s2_ro_map_refused");
                 check(invoke1(inv(vc, VCPU_SET_EPT), ept) == 0, "s2_set_vttbr");
-                check(invoke0(inv(vc, VCPU_GET_EPT)) != u64::MAX, "s2_get_vttbr");
+                check(!is_err(invoke0(inv(vc, VCPU_GET_EPT))), "s2_get_vttbr");
                 let _ = invoke0(inv(ept, CAP_DELETE));
                 // IOMMU / DMA domain on aarch64 (SMMUv3-style STE tables +
                 // stage-2 I/O page tables): map/translate + attach StreamID.
                 let uti = alloc_untyped(16);
-                check(uti != u64::MAX, "aio_untyped");
+                check(!is_err(uti), "aio_untyped");
                 let iom = invoke3(inv(uti, UNTYPED_RETYPE), 0, RT_IOMMU, 0);
-                check(iom != u64::MAX, "aio_create");
+                check(!is_err(iom), "aio_create");
                 check(invoke1(inv(iom, CAP_KIND), iom) == 18, "aio_cap_kind");
                 check(invoke4(inv(iom, IOMMU_MAP), 0x1000_0000, 0x2000_0000, FRAME_SIZE_4K, 3) == 0, "aio_map_4k");
                 let itr = invoke1(inv(iom, IOMMU_TRANSLATE), 0x1000_0234);
-                check(itr != u64::MAX && (itr & 0x000f_ffff_ffff_f000) == 0x2000_0000 && (itr & 0xfff) == 0x234,
+                check(!is_err(itr) && (itr & 0x000f_ffff_ffff_f000) == 0x2000_0000 && (itr & 0xfff) == 0x234,
                       "aio_translate_4k");
                 check(invoke1(inv(iom, IOMMU_ATTACH), 5) == 0, "aio_attach_stream");
                 let actx = invoke1(inv(iom, IOMMU_CONTEXT), 5);
-                check(actx != u64::MAX && (actx & 1) == 1, "aio_context_present");
+                check(!is_err(actx) && (actx & 1) == 1, "aio_context_present");
                 check(invoke1(inv(iom, IOMMU_UNMAP), 0x1000_0000) == 0, "aio_unmap_4k");
-                check(invoke1(inv(iom, IOMMU_TRANSLATE), 0x1000_0000) == u64::MAX, "aio_translate_unmapped");
+                check(is_err(invoke1(inv(iom, IOMMU_TRANSLATE), 0x1000_0000)), "aio_translate_unmapped");
                 let iom_ro = invoke2(inv(iom, CAP_DERIVE), R_READ, 0);
-                check(iom_ro != u64::MAX && invoke1(inv(iom_ro, IOMMU_ATTACH), 6) == u64::MAX, "aio_attach_ro_refused");
+                check(!is_err(iom_ro) && is_err(invoke1(inv(iom_ro, IOMMU_ATTACH), 6)), "aio_attach_ro_refused");
                 // SMMUv3 register programming on a scratch page (QEMU virt has
                 // no emulated SMMUv3): IOMMU_PLATFORM with an explicit unit base
                 // writes SMMU_CR0, STRTAB_BASE and STRTAB_BASE_CFG; verify the
                 // values through the page's user mapping.
                 {
                     let scr = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
-                    check(scr != u64::MAX, "aio_plat_scratch_create");
+                    check(!is_err(scr), "aio_plat_scratch_create");
                     let sva = invoke0(inv(scr, PAGE_MAP));
                     let spa = invoke0(inv(scr, PAGE_PHYS));
-                    check(sva != u64::MAX && spa != u64::MAX && spa != 0, "aio_plat_scratch_phys");
+                    check(!is_err(sva) && !is_err(spa) && spa != 0, "aio_plat_scratch_phys");
                     unsafe { core::ptr::write_bytes(sva as *mut u8, 0, 4096); }
                     check(invoke1(inv(iom, IOMMU_PLATFORM), spa) == 1, "aio_plat_override_ok");
                     let cr0 = unsafe { core::ptr::read_volatile(sva as *const u32) };
@@ -3945,16 +3959,16 @@ unsafe fn main() -> ! {
         // VS-mode traps to M-mode with mcause=10. Guest:
         //   li a0,0x42 ; ecall ; li a0,0x99 ; ecall ; j .
         let vc = invoke0(inv_root(VCPU_CREATE));
-        if vc == u64::MAX {
+        if is_err(vc) {
             put_str("KTEST PASS vcpu_unavailable\n");
             CHECKS += 1;
         } else {
-            check(vc != u64::MAX, "vcpu_create");
+            check(!is_err(vc), "vcpu_create");
             let spg = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
-            check(spg != u64::MAX, "vcpu_guest_page");
+            check(!is_err(spg), "vcpu_guest_page");
             let gva = invoke0(inv(spg, PAGE_MAP));
             let gpa = invoke0(inv(spg, PAGE_PHYS));
-            check(gva != u64::MAX && gva != 0 && gpa != u64::MAX && gpa != 0, "vcpu_guest_phys");
+            check(!is_err(gva) && gva != 0 && !is_err(gpa) && gpa != 0, "vcpu_guest_phys");
             let code: [u32; 5] = [0x04200513, 0x00000073, 0x09900513, 0x00000073, 0x0000006f];
             unsafe {
                 let dst = gva as *mut u32;
@@ -3971,69 +3985,69 @@ unsafe fn main() -> ! {
             let pc1 = invoke1(inv(vc, VCPU_VMREAD), 0x4000);
             check(pc1 == gpa + 8, "vcpu_pc_advanced_after_ecall");
             check(invoke1(inv(vc, VCPU_GETGPR), 0) == 0x42, "vcpu_guest_a0_42");
-            check(invoke0(inv(vc, VCPU_EXITINFO)) != u64::MAX, "vcpu_exitinfo");
+            check(!is_err(invoke0(inv(vc, VCPU_EXITINFO))), "vcpu_exitinfo");
             check(invoke2(inv(vc, VCPU_SETGPR), 0, 0x55) == 0, "vcpu_set_gpr");
             check(invoke1(inv(vc, VCPU_GETGPR), 0) == 0x55, "vcpu_get_gpr");
             let er2 = invoke0(inv(vc, VCPU_RUN));
             check(er2 == 10, "vcpu_exit_ecall2");
             check(invoke1(inv(vc, VCPU_GETGPR), 0) == 0x99, "vcpu_guest_a0_99");
             let vc_ro = invoke2(inv(vc, CAP_DERIVE), R_READ, 0);
-            check(vc_ro != u64::MAX, "vcpu_ro_derive");
-            check(invoke1(inv(vc_ro, VCPU_INJECT_IRQ), 0x20) == u64::MAX, "vcpu_ro_inject_refused");
+            check(!is_err(vc_ro), "vcpu_ro_derive");
+            check(is_err(invoke1(inv(vc_ro, VCPU_INJECT_IRQ), 0x20)), "vcpu_ro_inject_refused");
             check(invoke1(inv(vc, VCPU_INJECT_IRQ), 0) == 0, "vcpu_inject_irq_clear");
             // G-stage object model (hgatp Sv39x4 analogue of x86 EPT): an Ept
             // object owns a 3-level G-stage table; map GPA->HPA, translate,
             // conflict/rights checks, then attach it to the vCPU via VCPU_SET_EPT.
             {
                 let ute = alloc_untyped(16);
-                check(ute != u64::MAX, "g2_untyped");
+                check(!is_err(ute), "g2_untyped");
                 let ept = invoke3(inv(ute, UNTYPED_RETYPE), 0, RT_EPT, 0);
-                check(ept != u64::MAX, "g2_create");
+                check(!is_err(ept), "g2_create");
                 check(invoke1(inv(ept, CAP_KIND), ept) == 17, "g2_cap_kind");
                 check(invoke4(inv(ept, EPT_MAP), 0x4000_0000, 0x2000_0000, FRAME_SIZE_4K, 7) == 0, "g2_map_4k");
                 let tr = invoke1(inv(ept, EPT_TRANSLATE), 0x4000_0123);
-                check(tr != u64::MAX && (tr & 0x000f_ffff_ffff_f000) == 0x2000_0000 && (tr & 0xfff) == 0x123,
+                check(!is_err(tr) && (tr & 0x000f_ffff_ffff_f000) == 0x2000_0000 && (tr & 0xfff) == 0x123,
                       "g2_translate_4k");
-                check(invoke4(inv(ept, EPT_MAP), 0x4000_0000, 0x2000_0000, FRAME_SIZE_4K, 7) == u64::MAX, "g2_map_conflict");
+                check(is_err(invoke4(inv(ept, EPT_MAP), 0x4000_0000, 0x2000_0000, FRAME_SIZE_4K, 7)), "g2_map_conflict");
                 check(invoke4(inv(ept, EPT_MAP), 0x6000_0000, 0x4000_0000, FRAME_SIZE_2M, 3) == 0, "g2_map_2m");
                 let tr2 = invoke1(inv(ept, EPT_TRANSLATE), 0x6000_0000 + 0x12345);
-                check(tr2 != u64::MAX && (tr2 & 0x000f_ffff_ffe0_0000) == 0x4000_0000 && (tr2 & 0x1f_ffff) == 0x12345,
+                check(!is_err(tr2) && (tr2 & 0x000f_ffff_ffe0_0000) == 0x4000_0000 && (tr2 & 0x1f_ffff) == 0x12345,
                       "g2_translate_2m");
                 check(invoke1(inv(ept, EPT_UNMAP), 0x4000_0000) == 0, "g2_unmap_4k");
-                check(invoke1(inv(ept, EPT_TRANSLATE), 0x4000_0000) == u64::MAX, "g2_translate_unmapped");
+                check(is_err(invoke1(inv(ept, EPT_TRANSLATE), 0x4000_0000)), "g2_translate_unmapped");
                 let ept_ro = invoke2(inv(ept, CAP_DERIVE), R_READ, 0);
-                check(ept_ro != u64::MAX, "g2_ro_derive");
-                check(invoke4(inv(ept_ro, EPT_MAP), 0x5000_0000, 0x2000_0000, FRAME_SIZE_4K, 7) == u64::MAX, "g2_ro_map_refused");
+                check(!is_err(ept_ro), "g2_ro_derive");
+                check(is_err(invoke4(inv(ept_ro, EPT_MAP), 0x5000_0000, 0x2000_0000, FRAME_SIZE_4K, 7)), "g2_ro_map_refused");
                 check(invoke1(inv(vc, VCPU_SET_EPT), ept) == 0, "g2_set_hgatp");
-                check(invoke0(inv(vc, VCPU_GET_EPT)) != u64::MAX, "g2_get_hgatp");
+                check(!is_err(invoke0(inv(vc, VCPU_GET_EPT))), "g2_get_hgatp");
                 let _ = invoke0(inv(ept, CAP_DELETE));
                 // IOMMU / DMA domain on riscv64 (context table + G-stage I/O
                 // page tables): map/translate + attach device id.
                 let uti = alloc_untyped(16);
-                check(uti != u64::MAX, "rio_untyped");
+                check(!is_err(uti), "rio_untyped");
                 let iom = invoke3(inv(uti, UNTYPED_RETYPE), 0, RT_IOMMU, 0);
-                check(iom != u64::MAX, "rio_create");
+                check(!is_err(iom), "rio_create");
                 check(invoke1(inv(iom, CAP_KIND), iom) == 18, "rio_cap_kind");
                 check(invoke4(inv(iom, IOMMU_MAP), 0x1000_0000, 0x2000_0000, FRAME_SIZE_4K, 3) == 0, "rio_map_4k");
                 let itr = invoke1(inv(iom, IOMMU_TRANSLATE), 0x1000_0234);
-                check(itr != u64::MAX && (itr & 0x000f_ffff_ffff_f000) == 0x2000_0000 && (itr & 0xfff) == 0x234,
+                check(!is_err(itr) && (itr & 0x000f_ffff_ffff_f000) == 0x2000_0000 && (itr & 0xfff) == 0x234,
                       "rio_translate_4k");
                 check(invoke1(inv(iom, IOMMU_ATTACH), 5) == 0, "rio_attach_device");
                 let rctx = invoke1(inv(iom, IOMMU_CONTEXT), 5);
-                check(rctx != u64::MAX && (rctx & 1) == 1, "rio_context_present");
+                check(!is_err(rctx) && (rctx & 1) == 1, "rio_context_present");
                 check(invoke1(inv(iom, IOMMU_UNMAP), 0x1000_0000) == 0, "rio_unmap_4k");
-                check(invoke1(inv(iom, IOMMU_TRANSLATE), 0x1000_0000) == u64::MAX, "rio_translate_unmapped");
+                check(is_err(invoke1(inv(iom, IOMMU_TRANSLATE), 0x1000_0000)), "rio_translate_unmapped");
                 let iom_ro = invoke2(inv(iom, CAP_DERIVE), R_READ, 0);
-                check(iom_ro != u64::MAX && invoke1(inv(iom_ro, IOMMU_ATTACH), 6) == u64::MAX, "rio_attach_ro_refused");
+                check(!is_err(iom_ro) && is_err(invoke1(inv(iom_ro, IOMMU_ATTACH), 6)), "rio_attach_ro_refused");
                 // Platform IOMMU register programming on a scratch page (QEMU
                 // virt has no IOMMU device): IOMMU_PLATFORM with an explicit
                 // unit base writes the context-table base register; verify it.
                 {
                     let scr = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
-                    check(scr != u64::MAX, "rio_plat_scratch_create");
+                    check(!is_err(scr), "rio_plat_scratch_create");
                     let sva = invoke0(inv(scr, PAGE_MAP));
                     let spa = invoke0(inv(scr, PAGE_PHYS));
-                    check(sva != u64::MAX && spa != u64::MAX && spa != 0, "rio_plat_scratch_phys");
+                    check(!is_err(sva) && !is_err(spa) && spa != 0, "rio_plat_scratch_phys");
                     unsafe { core::ptr::write_bytes(sva as *mut u8, 0, 4096); }
                     check(invoke1(inv(iom, IOMMU_PLATFORM), spa) == 1, "rio_plat_override_ok");
                     let ctxreg = unsafe { core::ptr::read_volatile(sva as *const u64) };
@@ -4049,13 +4063,13 @@ unsafe fn main() -> ! {
     #[cfg(target_arch = "x86_64")]
     {
         let vc = invoke0(inv_root(VCPU_CREATE));
-        if vc == u64::MAX {
+        if is_err(vc) {
             put_str("KTEST PASS vcpu_unavailable\n");
             CHECKS += 1;
         } else {
-            check(vc != u64::MAX, "vcpu_create");
-            check(invoke1(inv(vc, VCPU_CAPMSR), 0x480) != u64::MAX, "vcpu_capmsr");
-            check(invoke1(inv(vc, VCPU_EXITINFO), 1) != u64::MAX, "vcpu_exitinfo");
+            check(!is_err(vc), "vcpu_create");
+            check(!is_err(invoke1(inv(vc, VCPU_CAPMSR), 0x480)), "vcpu_capmsr");
+            check(!is_err(invoke1(inv(vc, VCPU_EXITINFO), 1)), "vcpu_exitinfo");
             check(invoke1(inv(vc, VCPU_SETESI), 0x1234) == 0, "vcpu_setesi");
             check(invoke2(inv(vc, VCPU_SETGPR), 0, 0x42) == 0, "vcpu_setgpr");
             check(invoke1(inv(vc, VCPU_GETGPR), 0) == 0x42, "vcpu_getgpr");
@@ -4067,31 +4081,31 @@ unsafe fn main() -> ! {
             // Host-state VMCS fields are kernel-owned: ring-3 cannot redirect
             // VM-exit control flow (HOST_RIP 0x6c16, HOST_RSP 0x6c14, HOST_CR3
             // 0x6c02, HOST_GS_BASE 0x6c08) — seL4 VCPU_WriteVMCS rule.
-            check(invoke2(inv(vc, VCPU_VMWRITE), 0x6c16, 0x4141_0000) == u64::MAX, "vcpu_vmwrite_host_rip_refused");
-            check(invoke2(inv(vc, VCPU_VMWRITE), 0x6c14, 0x4141_0000) == u64::MAX, "vcpu_vmwrite_host_rsp_refused");
-            check(invoke2(inv(vc, VCPU_VMWRITE), 0x6c02, 0x4141_0000) == u64::MAX, "vcpu_vmwrite_host_cr3_refused");
-            check(invoke2(inv(vc, VCPU_VMWRITE), 0x6c08, 0x4141_0000) == u64::MAX, "vcpu_vmwrite_host_gs_refused");
-            check(invoke0(inv(vc, VCPU_FAULT_GPA)) != u64::MAX, "vcpu_fault_gpa");
+            check(is_err(invoke2(inv(vc, VCPU_VMWRITE), 0x6c16, 0x4141_0000)), "vcpu_vmwrite_host_rip_refused");
+            check(is_err(invoke2(inv(vc, VCPU_VMWRITE), 0x6c14, 0x4141_0000)), "vcpu_vmwrite_host_rsp_refused");
+            check(is_err(invoke2(inv(vc, VCPU_VMWRITE), 0x6c02, 0x4141_0000)), "vcpu_vmwrite_host_cr3_refused");
+            check(is_err(invoke2(inv(vc, VCPU_VMWRITE), 0x6c08, 0x4141_0000)), "vcpu_vmwrite_host_gs_refused");
+            check(!is_err(invoke0(inv(vc, VCPU_FAULT_GPA))), "vcpu_fault_gpa");
             // seL4 VCPU_SetTCB/GetTCB + VCPU_InjectIRQ: bind a TCB object to the
             // vCPU; only that TCB's task may run it. Unbinding restores.
-            check(invoke0(inv(vc, VCPU_GET_TCB)) == u64::MAX, "vcpu_tcb_unbound");
+            check(is_err(invoke0(inv(vc, VCPU_GET_TCB))), "vcpu_tcb_unbound");
             {
                 let utv = alloc_untyped(16);
-                check(utv != u64::MAX, "vcpu_tcb_untyped");
+                check(!is_err(utv), "vcpu_tcb_untyped");
                 let tcbv = invoke3(inv(utv, UNTYPED_RETYPE), 0, RT_TCB, 0);
-                check(tcbv != u64::MAX, "vcpu_tcb_retype");
+                check(!is_err(tcbv), "vcpu_tcb_retype");
                 check(invoke1(inv(vc, VCPU_SET_TCB), tcbv) == 0, "vcpu_set_tcb");
                 let tcb_objid = invoke0(inv(tcbv, CAP_OBJID));
-                check(tcb_objid != u64::MAX && invoke0(inv(vc, VCPU_GET_TCB)) == tcb_objid, "vcpu_get_tcb");
+                check(!is_err(tcb_objid) && invoke0(inv(vc, VCPU_GET_TCB)) == tcb_objid, "vcpu_get_tcb");
                 // Unbind with u64::MAX.
                 check(invoke1(inv(vc, VCPU_SET_TCB), u64::MAX) == 0, "vcpu_unbind_tcb");
-                check(invoke0(inv(vc, VCPU_GET_TCB)) == u64::MAX, "vcpu_tcb_unbound_again");
+                check(is_err(invoke0(inv(vc, VCPU_GET_TCB))), "vcpu_tcb_unbound_again");
                 let _ = invoke0(inv(tcbv, CAP_DELETE));
                 // READ-only Vcpu cap cannot inject IRQs or set the TCB.
                 let vc_ro = invoke2(inv(vc, CAP_DERIVE), R_READ, 0);
-                check(vc_ro != u64::MAX, "vcpu_ro_derive");
-                check(invoke1(inv(vc_ro, VCPU_INJECT_IRQ), 0x20) == u64::MAX, "vcpu_ro_inject_refused");
-                check(invoke1(inv(vc_ro, VCPU_SET_TCB), u64::MAX) == u64::MAX, "vcpu_ro_settcb_refused");
+                check(!is_err(vc_ro), "vcpu_ro_derive");
+                check(is_err(invoke1(inv(vc_ro, VCPU_INJECT_IRQ), 0x20)), "vcpu_ro_inject_refused");
+                check(invoke1(inv(vc_ro, VCPU_SET_TCB), u64::MAX) == ERR_INVALID_CAPABILITY, "vcpu_ro_settcb_refused");
                 check(invoke1(inv(vc, VCPU_INJECT_IRQ), 0x20) == 0, "vcpu_inject_irq");
                 check(invoke1(inv(vc, VCPU_INJECT_IRQ), 0) == 0, "vcpu_inject_irq_clear");
             }
@@ -4100,15 +4114,15 @@ unsafe fn main() -> ! {
             // and programs EPTP only via VCPU_SET_EPT (raw EPTP vmwrite is refused).
             {
                 let ute = alloc_untyped(16);
-                check(ute != u64::MAX, "ept_untyped");
+                check(!is_err(ute), "ept_untyped");
                 let ept = invoke3(inv(ute, UNTYPED_RETYPE), 0, RT_EPT, 0);
-                check(ept != u64::MAX, "ept_create");
+                check(!is_err(ept), "ept_create");
                 check(invoke1(inv(ept, CAP_KIND), ept) == 17, "ept_cap_kind");
                 // Map a 4 KiB GPA -> HPA, translate it back with perms in bits 59:56.
                 let uth = alloc_untyped(4);
-                let hpa = if uth != u64::MAX {
+                let hpa = if !is_err(uth) {
                     let fr = invoke4(inv(uth, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 1);
-                    if fr != u64::MAX { invoke0(inv(fr, CAP_OBJID)).wrapping_add(0) } else { 0 }
+                    if !is_err(fr) { invoke0(inv(fr, CAP_OBJID)).wrapping_add(0) } else { 0 }
                 } else { 0 };
                 let _ = hpa;
                 // Use an arbitrary aligned HPA (the page frame of a fresh Frame via
@@ -4116,32 +4130,32 @@ unsafe fn main() -> ! {
                 let g_hpa: u64 = 0x0010_0000;
                 check(invoke4(inv(ept, EPT_MAP), 0x4000_0000, g_hpa, FRAME_SIZE_4K, 7) == 0, "ept_map_4k");
                 let tr = invoke1(inv(ept, EPT_TRANSLATE), 0x4000_0100);
-                check(tr != u64::MAX && (tr & 0x00ff_ffff_ffff_f000) == g_hpa && (tr & 0xfff) == 0x100 && ((tr >> 56) & 7) == 7,
+                check(!is_err(tr) && (tr & 0x00ff_ffff_ffff_f000) == g_hpa && (tr & 0xfff) == 0x100 && ((tr >> 56) & 7) == 7,
                       "ept_translate_4k");
                 // Conflict: mapping the same GPA again is refused.
-                check(invoke4(inv(ept, EPT_MAP), 0x4000_0000, g_hpa, FRAME_SIZE_4K, 7) == u64::MAX, "ept_map_conflict_refused");
+                check(is_err(invoke4(inv(ept, EPT_MAP), 0x4000_0000, g_hpa, FRAME_SIZE_4K, 7)), "ept_map_conflict_refused");
                 // Unmap then translate misses.
                 check(invoke1(inv(ept, EPT_UNMAP), 0x4000_0000) == 0, "ept_unmap_4k");
-                check(invoke1(inv(ept, EPT_TRANSLATE), 0x4000_0000) == u64::MAX, "ept_translate_unmapped");
+                check(is_err(invoke1(inv(ept, EPT_TRANSLATE), 0x4000_0000)), "ept_translate_unmapped");
                 // 2 MiB leaf mapping at a fresh GPA region (no lower PT there).
                 check(invoke4(inv(ept, EPT_MAP), 0x6000_0000, 0x4000_0000, FRAME_SIZE_2M, 3) == 0, "ept_map_2m");
                 let tr2 = invoke1(inv(ept, EPT_TRANSLATE), 0x6000_0000 + 0x12_3456);
-                check(tr2 != u64::MAX && (tr2 & 0x00ff_ffff_ffff_f000) == (0x4000_0000 + 0x12_3000) && ((tr2 >> 56) & 7) == 3,
+                check(!is_err(tr2) && (tr2 & 0x00ff_ffff_ffff_f000) == (0x4000_0000 + 0x12_3000) && ((tr2 >> 56) & 7) == 3,
                       "ept_translate_2m");
                 // Misaligned map refused.
-                check(invoke4(inv(ept, EPT_MAP), 0x4000_1000, 0x4000_0000, FRAME_SIZE_2M, 3) == u64::MAX, "ept_map_misaligned_refused");
+                check(is_err(invoke4(inv(ept, EPT_MAP), 0x4000_1000, 0x4000_0000, FRAME_SIZE_2M, 3)), "ept_map_misaligned_refused");
                 // READ-only Ept cap cannot map/unmap.
                 let ept_ro = invoke2(inv(ept, CAP_DERIVE), R_READ, 0);
-                check(ept_ro != u64::MAX, "ept_ro_derive");
-                check(invoke4(inv(ept_ro, EPT_MAP), 0x5000_0000, g_hpa, FRAME_SIZE_4K, 7) == u64::MAX, "ept_ro_map_refused");
-                check(invoke1(inv(ept_ro, EPT_TRANSLATE), 0x6000_0000) != u64::MAX, "ept_ro_translate_ok");
+                check(!is_err(ept_ro), "ept_ro_derive");
+                check(is_err(invoke4(inv(ept_ro, EPT_MAP), 0x5000_0000, g_hpa, FRAME_SIZE_4K, 7)), "ept_ro_map_refused");
+                check(!is_err(invoke1(inv(ept_ro, EPT_TRANSLATE), 0x6000_0000)), "ept_ro_translate_ok");
                 // VCPU_SET_EPT: program EPTP from the Ept object; GET_EPT returns it
                 // with walk-length 3 and memory type 6 (WB).
                 check(invoke1(inv(vc, VCPU_SET_EPT), ept) == 0, "vcpu_set_ept");
                 let eptp = invoke0(inv(vc, VCPU_GET_EPT));
-                check(eptp != u64::MAX && (eptp & 7) == 6 && ((eptp >> 3) & 7) == 3, "vcpu_get_ept");
+                check(!is_err(eptp) && (eptp & 7) == 6 && ((eptp >> 3) & 7) == 3, "vcpu_get_ept");
                 // Raw VMCS EPTP vmwrite is refused (kernel-owned field).
-                check(invoke2(inv(vc, VCPU_VMWRITE), 0x201a, 0x1234) == u64::MAX, "vcpu_vmwrite_eptp_refused");
+                check(is_err(invoke2(inv(vc, VCPU_VMWRITE), 0x201a, 0x1234)), "vcpu_vmwrite_eptp_refused");
                 // Nested: translating at a higher level still works after 2M mapping.
                 check(invoke1(inv(ept, EPT_UNMAP), 0x6000_0000) == 0, "ept_unmap_2m");
                 let _ = invoke0(inv(ept, CAP_DELETE));
@@ -4151,25 +4165,25 @@ unsafe fn main() -> ! {
             // refuse conflicts, and destroy frees the table tree.
             {
                 let uti = alloc_untyped(16);
-                check(uti != u64::MAX, "iommu_untyped");
+                check(!is_err(uti), "iommu_untyped");
                 let iom = invoke3(inv(uti, UNTYPED_RETYPE), 0, RT_IOMMU, 0);
-                check(iom != u64::MAX, "iommu_create");
+                check(!is_err(iom), "iommu_create");
                 check(invoke1(inv(iom, CAP_KIND), iom) == 18, "iommu_cap_kind");
                 check(invoke4(inv(iom, IOMMU_MAP), 0x1000_0000, 0x2000_0000, FRAME_SIZE_4K, 3) == 0, "iommu_map_4k");
                 let tr = invoke1(inv(iom, IOMMU_TRANSLATE), 0x1000_0234);
-                check(tr != u64::MAX && (tr & 0x00ff_ffff_ffff_f000) == 0x2000_0000 && (tr & 0xfff) == 0x234 && ((tr >> 56) & 7) == 3,
+                check(!is_err(tr) && (tr & 0x00ff_ffff_ffff_f000) == 0x2000_0000 && (tr & 0xfff) == 0x234 && ((tr >> 56) & 7) == 3,
                       "iommu_translate_4k");
-                check(invoke4(inv(iom, IOMMU_MAP), 0x1000_0000, 0x2000_0000, FRAME_SIZE_4K, 3) == u64::MAX, "iommu_map_conflict_refused");
+                check(is_err(invoke4(inv(iom, IOMMU_MAP), 0x1000_0000, 0x2000_0000, FRAME_SIZE_4K, 3)), "iommu_map_conflict_refused");
                 check(invoke4(inv(iom, IOMMU_MAP), 0x2000_0000, 0x4000_0000, FRAME_SIZE_2M, 1) == 0, "iommu_map_2m");
                 let tr2 = invoke1(inv(iom, IOMMU_TRANSLATE), 0x2000_0000 + 0x12345);
-                check(tr2 != u64::MAX && (tr2 & 0x00ff_ffff_ffe0_0000) == 0x4000_0000 && (tr2 & 0x1f_ffff) == 0x12345 && ((tr2 >> 56) & 7) == 1, "iommu_translate_2m");
+                check(!is_err(tr2) && (tr2 & 0x00ff_ffff_ffe0_0000) == 0x4000_0000 && (tr2 & 0x1f_ffff) == 0x12345 && ((tr2 >> 56) & 7) == 1, "iommu_translate_2m");
                 check(invoke1(inv(iom, IOMMU_UNMAP), 0x1000_0000) == 0, "iommu_unmap_4k");
-                check(invoke1(inv(iom, IOMMU_TRANSLATE), 0x1000_0000) == u64::MAX, "iommu_translate_unmapped");
+                check(is_err(invoke1(inv(iom, IOMMU_TRANSLATE), 0x1000_0000)), "iommu_translate_unmapped");
                 // READ-only Iommu cap may translate but not map/unmap.
                 let iom_ro = invoke2(inv(iom, CAP_DERIVE), R_READ, 0);
-                check(iom_ro != u64::MAX, "iommu_ro_derive");
-                check(invoke4(inv(iom_ro, IOMMU_MAP), 0x3000_0000, 0x5000_0000, FRAME_SIZE_4K, 3) == u64::MAX, "iommu_ro_map_refused");
-                check(invoke1(inv(iom_ro, IOMMU_TRANSLATE), 0x2000_0000) != u64::MAX, "iommu_ro_translate_ok");
+                check(!is_err(iom_ro), "iommu_ro_derive");
+                check(is_err(invoke4(inv(iom_ro, IOMMU_MAP), 0x3000_0000, 0x5000_0000, FRAME_SIZE_4K, 3)), "iommu_ro_map_refused");
+                check(!is_err(invoke1(inv(iom_ro, IOMMU_TRANSLATE), 0x2000_0000)), "iommu_ro_translate_ok");
                 check(invoke1(inv(iom, IOMMU_UNMAP), 0x2000_0000) == 0, "iommu_unmap_2m");
                 // Platform wiring: attach a PCI requester id to the domain ->
                 // VT-d root/context entry built pointing at the domain's
@@ -4178,12 +4192,12 @@ unsafe fn main() -> ! {
                 // emulated IOMMU), never a failure.
                 check(invoke1(inv(iom, IOMMU_ATTACH), 0x0210) == 0, "iommu_attach_device");
                 let ctx = invoke1(inv(iom, IOMMU_CONTEXT), 0x0210);
-                check(ctx != u64::MAX && (ctx & 1) == 1, "iommu_context_present");
+                check(!is_err(ctx) && (ctx & 1) == 1, "iommu_context_present");
                 // Different bus: no root entry -> context absent.
-                check(invoke1(inv(iom, IOMMU_CONTEXT), 0x0310) == u64::MAX, "iommu_context_other_bus_absent");
+                check(is_err(invoke1(inv(iom, IOMMU_CONTEXT), 0x0310)), "iommu_context_other_bus_absent");
                 // READ-only cap cannot attach.
                 let iom_ro2 = invoke2(inv(iom, CAP_DERIVE), R_READ, 0);
-                check(invoke1(inv(iom_ro2, IOMMU_ATTACH), 0x0211) == u64::MAX, "iommu_attach_ro_refused");
+                check(is_err(invoke1(inv(iom_ro2, IOMMU_ATTACH), 0x0211)), "iommu_attach_ro_refused");
                 let plat = invoke0(inv(iom, IOMMU_PLATFORM));
                 check(plat == 0 || plat == 1, "iommu_platform_attach");
                 // Exercise the VT-d register programming path on a scratch
@@ -4192,10 +4206,10 @@ unsafe fn main() -> ! {
                 // table register; verify through the page's user mapping.
                 {
                     let scr = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
-                    check(scr != u64::MAX, "iommu_plat_scratch_create");
+                    check(!is_err(scr), "iommu_plat_scratch_create");
                     let sva = invoke0(inv(scr, PAGE_MAP));
                     let spa = invoke0(inv(scr, PAGE_PHYS));
-                    check(sva != u64::MAX && spa != u64::MAX && spa != 0, "iommu_plat_scratch_phys");
+                    check(!is_err(sva) && !is_err(spa) && spa != 0, "iommu_plat_scratch_phys");
                     unsafe { core::ptr::write_bytes(sva as *mut u8, 0, 4096); }
                     check(invoke1(inv(iom, IOMMU_PLATFORM), spa) == 1, "iommu_plat_override_ok");
                     let gcmd = unsafe { core::ptr::read_volatile((sva + 0x18) as *const u32) };
@@ -4210,11 +4224,11 @@ unsafe fn main() -> ! {
             // and the vmm side-table slot: a recreated Vcpu works again and the
             // destroyed cap no longer resolves.
             let vc_id = invoke0(inv(vc, CAP_OBJID));
-            check(vc_id != u64::MAX, "vcpu_objid");
-            check(invoke0(inv(vc, CAP_DELETE)) != u64::MAX, "vcpu_destroy");
-            check(invoke0(inv(vc, CAP_OBJID)) == u64::MAX, "vcpu_cap_revoked");
+            check(!is_err(vc_id), "vcpu_objid");
+            check(!is_err(invoke0(inv(vc, CAP_DELETE))), "vcpu_destroy");
+            check(is_err(invoke0(inv(vc, CAP_OBJID))), "vcpu_cap_revoked");
             let vc2 = invoke0(inv_root(VCPU_CREATE));
-            if vc2 != u64::MAX {
+            if !is_err(vc2) {
                 check(invoke2(inv(vc2, VCPU_VMWRITE), 0x4000, 0x5678) == 0, "vcpu_recreate_write");
                 check(invoke1(inv(vc2, VCPU_VMREAD), 0x4000) == 0x5678, "vcpu_recreate_read");
                 let _ = invoke0(inv(vc2, CAP_DELETE));
@@ -4228,12 +4242,12 @@ unsafe fn main() -> ! {
     //       a Frame as a leaf PTE, and unmap. Works on all three targets.
     {
         let utp = alloc_untyped(16);
-        check(utp != u64::MAX, "pt_untyped");
+        check(!is_err(utp), "pt_untyped");
         let root_pt = invoke3(inv(utp, UNTYPED_RETYPE), 0, RT_PAGETABLE, 0);
         let child_pt = invoke3(inv(utp, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_PAGETABLE, 0);
-        check(root_pt != u64::MAX && child_pt != u64::MAX, "pt_create");
+        check(!is_err(root_pt) && !is_err(child_pt), "pt_create");
         check(invoke1(inv(root_pt, CAP_KIND), root_pt) == 19, "pt_cap_kind");
-        check(invoke1(inv(root_pt, PT_PHYS), root_pt) != u64::MAX, "pt_phys");
+        check(!is_err(invoke1(inv(root_pt, PT_PHYS), root_pt)), "pt_phys");
         check(invoke1(inv(root_pt, PT_SETLEVEL), 0) == 0, "pt_setlevel_root");
         check(invoke1(inv(root_pt, PT_LEVEL), root_pt) == 0, "pt_level_root");
         check(invoke1(inv(child_pt, PT_SETLEVEL), 3) == 0, "pt_setlevel_pt");
@@ -4242,15 +4256,15 @@ unsafe fn main() -> ! {
         let va: u64 = 0x80_0000_0000;
         check(invoke3(inv(root_pt, PT_MAP), va, child_pt, 0) == 0, "pt_map_child");
         let e = invoke1(inv(root_pt, PT_ENTRY), va);
-        check(e != u64::MAX && (e & 1) == 1, "pt_entry_present");
+        check(!is_err(e) && (e & 1) == 1, "pt_entry_present");
         let cpa = invoke1(inv(child_pt, PT_PHYS), child_pt);
-        check(cpa != u64::MAX && (e & 0x000f_ffff_ffff_f000) == (cpa & 0x000f_ffff_ffff_f000), "pt_entry_points_to_child");
+        check(!is_err(cpa) && (e & 0x000f_ffff_ffff_f000) == (cpa & 0x000f_ffff_ffff_f000), "pt_entry_points_to_child");
         // Installing a Frame into the level-3 table as a leaf PTE.
         let fr_pt = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-        check(fr_pt != u64::MAX, "pt_frame");
+        check(!is_err(fr_pt), "pt_frame");
         check(invoke2(inv(child_pt, PT_INSTALL), va + 0x1000, fr_pt) == 0, "pt_install_leaf");
         let le = invoke1(inv(child_pt, PT_ENTRY), va + 0x1000);
-        check(le != u64::MAX && (le & 1) == 1 && (le & 2) == 2, "pt_leaf_present_writable");
+        check(!is_err(le) && (le & 1) == 1 && (le & 2) == 2, "pt_leaf_present_writable");
         check(invoke1(inv(child_pt, PT_UNMAP), va + 0x1000) == 1, "pt_unmap_leaf");
         check(invoke1(inv(child_pt, PT_ENTRY), va + 0x1000) == 0, "pt_leaf_cleared");
         check(invoke1(inv(root_pt, PT_UNMAP), va) == 1, "pt_unmap_child");
@@ -4259,32 +4273,32 @@ unsafe fn main() -> ! {
         {
             let vs_pt = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
             let fr_pt2 = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-            check(vs_pt != u64::MAX && fr_pt2 != u64::MAX, "vspace_pt_at_objs");
+            check(!is_err(vs_pt) && !is_err(fr_pt2), "vspace_pt_at_objs");
             let pva = arch::TEST_VA + 0x40_000;
             check(invoke3(inv(vs_pt, VSPACE_MAP), fr_pt2, pva, R_READ | R_WRITE) == 0, "vspace_pt_at_map");
             let l0 = invoke2(inv(vs_pt, VSPACE_PT_AT), 0, pva);
             let l1 = invoke2(inv(vs_pt, VSPACE_PT_AT), 1, pva);
             let l2 = invoke2(inv(vs_pt, VSPACE_PT_AT), 2, pva);
             let l3 = invoke2(inv(vs_pt, VSPACE_PT_AT), 3, pva);
-            check(l0 != u64::MAX && l1 != u64::MAX && l2 != u64::MAX, "vspace_pt_at_tables");
-            check(l3 != u64::MAX, "vspace_pt_at_leaf_table");
-            check(invoke2(inv(vs_pt, VSPACE_PT_AT), 4, pva) == u64::MAX, "vspace_pt_at_bad_level");
+            check(!is_err(l0) && !is_err(l1) && !is_err(l2), "vspace_pt_at_tables");
+            check(!is_err(l3), "vspace_pt_at_leaf_table");
+            check(is_err(invoke2(inv(vs_pt, VSPACE_PT_AT), 4, pva)), "vspace_pt_at_bad_level");
             // Unmapped vaddr: no lower table exists at leaf level.
             let none = invoke2(inv(vs_pt, VSPACE_PT_AT), 3, arch::TEST_VA + 0x7ff_000);
-            check(none == u64::MAX, "vspace_pt_at_unmapped");
+            check(is_err(none), "vspace_pt_at_unmapped");
             // Mint a PageTable cap for the VSpace's existing leaf table and
             // read its raw entry for the mapped vaddr through the cap.
             let ptcap = invoke2(inv(vs_pt, VSPACE_PT_CAP), 3, pva);
-            check(ptcap != u64::MAX, "vspace_pt_cap_mint");
+            check(!is_err(ptcap), "vspace_pt_cap_mint");
             check(invoke1(inv(ptcap, CAP_KIND), ptcap) == 19, "vspace_pt_cap_kind");
             check(invoke1(inv(ptcap, PT_PHYS), ptcap) == l3, "vspace_pt_cap_same_page");
             check(invoke1(inv(ptcap, PT_LEVEL), ptcap) == 3, "vspace_pt_cap_level");
             let pe = invoke1(inv(ptcap, PT_ENTRY), pva);
-            check(pe != u64::MAX && (pe & 1) == 1, "vspace_pt_cap_entry_present");
+            check(!is_err(pe) && (pe & 1) == 1, "vspace_pt_cap_entry_present");
             // Destroying the borrowed cap must not free the VSpace's table.
-            check(invoke0(inv(ptcap, CAP_DELETE)) != u64::MAX, "vspace_pt_cap_delete");
+            check(!is_err(invoke0(inv(ptcap, CAP_DELETE))), "vspace_pt_cap_delete");
             check(invoke2(inv(vs_pt, VSPACE_PT_AT), 3, pva) == l3, "vspace_pt_cap_table_still_live");
-            check(invoke2(inv(vs_pt, VSPACE_PT_CAP), 4, pva) == u64::MAX, "vspace_pt_cap_bad_level");
+            check(is_err(invoke2(inv(vs_pt, VSPACE_PT_CAP), 4, pva)), "vspace_pt_cap_bad_level");
             // The kernel's implicit intermediate tables built by VSPACE_MAP are
             // first-class PageTable objects: every level is borrowable as a
             // PageTable cap whose level matches, and destroying the VSpace
@@ -4292,7 +4306,7 @@ unsafe fn main() -> ! {
             let cap0 = invoke2(inv(vs_pt, VSPACE_PT_CAP), 0, pva);
             let cap1 = invoke2(inv(vs_pt, VSPACE_PT_CAP), 1, pva);
             let cap2 = invoke2(inv(vs_pt, VSPACE_PT_CAP), 2, pva);
-            check(cap0 != u64::MAX && cap1 != u64::MAX && cap2 != u64::MAX, "vspace_pt_split_all_levels");
+            check(!is_err(cap0) && !is_err(cap1) && !is_err(cap2), "vspace_pt_split_all_levels");
             check(invoke1(inv(cap0, PT_LEVEL), cap0) == 0 && invoke1(inv(cap1, PT_LEVEL), cap1) == 1
                   && invoke1(inv(cap2, PT_LEVEL), cap2) == 2, "vspace_pt_split_levels");
             check(invoke1(inv(cap0, PT_PHYS), cap0) == l0 && invoke1(inv(cap1, PT_PHYS), cap1) == l1
@@ -4302,14 +4316,14 @@ unsafe fn main() -> ! {
             // PageTable objects (VSPACE_M_ATTACH_PT) and VSpace_Map refuses to
             // allocate implicit intermediate tables.
             let vs_ex = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
-            check(vs_ex != u64::MAX, "vspace_explicit_create");
+            check(!is_err(vs_ex), "vspace_explicit_create");
             check(invoke1(inv(vs_ex, VSPACE_EXPLICIT), 1) == 0, "vspace_explicit_on");
             let ute = alloc_untyped(16);
-            check(ute != u64::MAX, "vspace_explicit_untyped");
+            check(!is_err(ute), "vspace_explicit_untyped");
             let pt1 = invoke3(inv(ute, UNTYPED_RETYPE), 0, RT_PAGETABLE, 0);
             let pt2 = invoke3(inv(ute, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_PAGETABLE, 0);
             let pt3 = invoke3(inv(ute, UNTYPED_RETYPE), 2 * FRAME_SIZE_4K, RT_PAGETABLE, 0);
-            check(pt1 != u64::MAX && pt2 != u64::MAX && pt3 != u64::MAX, "vspace_explicit_pts");
+            check(!is_err(pt1) && !is_err(pt2) && !is_err(pt3), "vspace_explicit_pts");
             check(invoke1(inv(pt1, PT_SETLEVEL), 1) == 0, "vspace_explicit_lvl1");
             check(invoke1(inv(pt2, PT_SETLEVEL), 2) == 0, "vspace_explicit_lvl2");
             // Leaf table level: x86/aarch64 use 3-level PT at level 3; riscv64
@@ -4321,9 +4335,9 @@ unsafe fn main() -> ! {
             check(invoke1(inv(pt3, PT_SETLEVEL), leaf_lvl) == 0, "vspace_explicit_lvl3");
             let eva = arch::TEST_VA + 0x50_000;
             let efr = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-            check(efr != u64::MAX, "vspace_explicit_frame");
+            check(!is_err(efr), "vspace_explicit_frame");
             // Leaf table missing: VSpace_Map must refuse (no implicit build).
-            check(invoke3(inv(vs_ex, VSPACE_MAP), efr, eva, R_READ | R_WRITE) == u64::MAX,
+            check(is_err(invoke3(inv(vs_ex, VSPACE_MAP), efr, eva, R_READ | R_WRITE)),
                   "vspace_explicit_map_refused_without_tables");
             // Build the chain explicitly: level 1, then the leaf level.
             check(invoke3(inv(vs_ex, VSPACE_ATTACH_PT), 1, eva, pt1) == 0, "vspace_explicit_attach1");
@@ -4334,16 +4348,16 @@ unsafe fn main() -> ! {
             check(invoke3(inv(vs_ex, VSPACE_MAP), efr, eva, R_READ | R_WRITE) == 0, "vspace_explicit_map_ok");
             let e3 = invoke2(inv(vs_ex, VSPACE_PT_AT), leaf_lvl, eva);
             let p3pa = invoke1(inv(pt3, PT_PHYS), pt3);
-            check(e3 != u64::MAX && p3pa != u64::MAX && e3 == p3pa, "vspace_explicit_table_is_pt3");
+            check(!is_err(e3) && !is_err(p3pa) && e3 == p3pa, "vspace_explicit_table_is_pt3");
             // Re-attaching an occupied slot is refused.
-            check(invoke3(inv(vs_ex, VSPACE_ATTACH_PT), 1, eva, pt1) == u64::MAX, "vspace_explicit_attach_conflict");
+            check(is_err(invoke3(inv(vs_ex, VSPACE_ATTACH_PT), 1, eva, pt1)), "vspace_explicit_attach_conflict");
             let _ = invoke0(inv(vs_ex, CAP_DELETE));
         }
         // READ-only cap cannot map/unmap/setlevel.
         let pt_ro = invoke2(inv(root_pt, CAP_DERIVE), R_READ, 0);
-        check(pt_ro != u64::MAX, "pt_ro_derive");
-        check(invoke3(inv(pt_ro, PT_MAP), va, child_pt, 0) == u64::MAX, "pt_ro_map_refused");
-        check(invoke1(inv(pt_ro, PT_UNMAP), va) == u64::MAX, "pt_ro_unmap_refused");
+        check(!is_err(pt_ro), "pt_ro_derive");
+        check(is_err(invoke3(inv(pt_ro, PT_MAP), va, child_pt, 0)), "pt_ro_map_refused");
+        check(is_err(invoke1(inv(pt_ro, PT_UNMAP), va)), "pt_ro_unmap_refused");
         let _ = invoke0(inv(root_pt, CAP_DELETE));
         let _ = invoke0(inv(child_pt, CAP_DELETE));
     }
@@ -4356,13 +4370,13 @@ unsafe fn main() -> ! {
         d1[0] = 1; d1[1] = 2;
         check(invoke2(inv_root(SCHED_DOMAIN_SCHEDULE), d1.as_mut_ptr() as u64, 2) == 0, "domain_schedule_set");
         let td = new_thread(idle_loop as usize as u64);
-        check(td != 0 && td != u64::MAX && wait_blocked(td), "domain_thread_create");
+        check(td != 0 && !is_err(td) && wait_blocked(td), "domain_thread_create");
         check(invoke2(inv_root(TCB_SET_DOMAIN), td, 1) == 0, "domain_set_1");
         check(invoke1(inv_root(TCB_GET_DOMAIN), td) == 1, "domain_get_1");
         check(invoke2(inv_root(TCB_SET_DOMAIN), td, 2) == 0, "domain_set_2");
         check(invoke1(inv_root(TCB_GET_DOMAIN), td) == 2, "domain_get_2");
         // Out-of-range domain refused.
-        check(invoke2(inv_root(TCB_SET_DOMAIN), td, 99) == u64::MAX, "domain_set_range_refused");
+        check(is_err(invoke2(inv_root(TCB_SET_DOMAIN), td, 99)), "domain_set_range_refused");
         // Domain scheduling really gates execution: make the ONLY runnable
         // thread belong to domain 2 while the schedule is [1,2], so the BSP is
         // in domain 1 and must not run it; then disable domain scheduling and
@@ -4374,7 +4388,7 @@ unsafe fn main() -> ! {
             // NOT be picked while the BSP waits. Clearing domain scheduling
             // lets it run so the sleep completes and the thread exits.
             let (vs_d, t_d) = make_vspace_task(mc::EXIT7);
-            check(vs_d != u64::MAX && t_d != u64::MAX && t_d != 0, "domain_gate_task");
+            check(!is_err(vs_d) && !is_err(t_d) && t_d != 0, "domain_gate_task");
             check(invoke2(inv_root(TCB_SET_DOMAIN), t_d, 2) == 0, "domain_gate_set2");
             // Configure the domain schedule BEFORE making the task runnable, so
             // the other core cannot pick it up before the domain filter is live.
@@ -4409,10 +4423,10 @@ unsafe fn main() -> ! {
         SMP_DONE = 0;
         SMP_RESULT = 0xdead;
         let ts = new_thread(smp_worker as usize as u64);
-        check(ts != 0 && ts != u64::MAX, "smp_worker_create");
+        check(ts != 0 && !is_err(ts), "smp_worker_create");
         check(wait_blocked(ts), "smp_worker_parked");
         check(invoke2(inv_root(TCB_SET_AFFINITY), ts, 1) == 0, "smp_set_affinity_core1");
-        check(invoke2(inv_root(TCB_SET_AFFINITY), ts, 99) == u64::MAX, "smp_set_affinity_bad_cpu_refused");
+        check(is_err(invoke2(inv_root(TCB_SET_AFFINITY), ts, 99)), "smp_set_affinity_bad_cpu_refused");
         thread_unpark(ts);
         let mut spins = 0u64;
         while SMP_DONE == 0 && spins < 2_000_000 { sys0(SYS_YIELD); spins += 1; }
@@ -4424,7 +4438,7 @@ unsafe fn main() -> ! {
         // and runs there to completion; proves affinity works for non-shared
         // VSpace tasks too.
         let (vs_t, t_t) = make_vspace_task(mc::EXIT9);
-        check(vs_t != u64::MAX && t_t != u64::MAX && t_t != 0, "smp_vspace_task_create");
+        check(!is_err(vs_t) && !is_err(t_t) && t_t != 0, "smp_vspace_task_create");
         check(invoke2(inv_root(TCB_SET_AFFINITY), t_t, 1) == 0, "smp_vspace_task_affinity");
         check(invoke1(inv_root(TCB_TASK_START), t_t) == 1, "smp_vspace_task_start");
         check(sys1(SYS_WAIT, t_t) == 9, "smp_vspace_task_runs_core1");
@@ -4438,10 +4452,10 @@ unsafe fn main() -> ! {
     #[cfg(target_arch = "x86_64")]
     {
         let (vs_m, t_m) = make_vspace_task(mc::READ_DATA);
-        check(vs_m != u64::MAX && t_m != u64::MAX && t_m != 0, "fresh_xcore_task_create");
+        check(!is_err(vs_m) && !is_err(t_m) && t_m != 0, "fresh_xcore_task_create");
         let nm = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
         let nm_id = invoke0(inv(nm, CAP_OBJID));
-        check(nm != u64::MAX && nm_id != u64::MAX, "fresh_xcore_faultep");
+        check(!is_err(nm) && !is_err(nm_id), "fresh_xcore_faultep");
         check(invoke2(inv_root(TCB_SET_FAULT_ENDPOINT), t_m, nm) == 0, "fresh_xcore_bind_faultep");
         check(invoke2(inv_root(TCB_SET_AFFINITY), t_m, 1) == 0, "fresh_xcore_affinity");
         check(invoke1(inv_root(TCB_TASK_START), t_m) == 1, "fresh_xcore_start");
@@ -4456,9 +4470,9 @@ unsafe fn main() -> ! {
         // core 0 and the child is not running, but the VSpace is still "in use"
         // by that core), map a FRESH page from core 0 and resume the child.
         let f = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
-        check(f != u64::MAX, "fresh_xcore_frame");
+        check(!is_err(f), "fresh_xcore_frame");
         let fva = invoke0(inv(f, FRAME_MAP));
-        check(fva != u64::MAX && fva != 0, "fresh_xcore_frame_map");
+        check(!is_err(fva) && fva != 0, "fresh_xcore_frame_map");
         *(fva as *mut u64) = 0x5a;
         let _ = invoke0(inv(f, FRAME_UNMAP));
         check(invoke3(inv(vs_m, VSPACE_MAP), f, arch::DATA_VA, R_READ | R_WRITE) == 0,
@@ -4470,6 +4484,70 @@ unsafe fn main() -> ! {
         check(eve == 0x5a, "fresh_xcore_child_read_fresh_map");
         let _ = invoke1(inv_root(TCB_TASK_KILL), t_m);
         let _ = invoke0(inv(nm, CAP_DELETE));
+    }
+
+
+    // 19) Structured error codes (ABI v2): every failure carries ERR_TAG in the
+    // high 32 bits and a distinct error code, and a successful result is never
+    // tagged (so is_err distinguishes errors from ordinary values).
+    {
+        // Invalid capability: invoke on an empty slot.
+        let bad = invoke0(inv(0x3fff, CAP_COUNT));
+        check(bad == ERR_INVALID_CAPABILITY, "errno_invalid_capability");
+        // Missing capability: NOTIFY on a read-only Notification cap.
+        let nf_err = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT);
+        check(!is_err(nf_err), "errno_notif_create");
+        let nf_err_ro = invoke1(inv(nf_err, CAP_DERIVE), R_READ);
+        check(!is_err(nf_err_ro), "errno_notif_derive");
+        check(sys2(SYS_NOTIFY, nf_err_ro, 1) == ERR_MISSING_CAPABILITY, "errno_missing_capability");
+        // Failed lookup: bad user pointer.
+        let ep_err = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        check(!is_err(ep_err), "errno_ep_create");
+        check(sys3(SYS_SENDV, ep_err, arch::UNMAPPED_VA, 2) == ERR_FAILED_LOOKUP,
+              "errno_failed_lookup");
+        // Range error: batch retype count above the table bound.
+        let ut_err = alloc_untyped(2);
+        check(!is_err(ut_err), "errno_untyped");
+        check(invoke4(inv(ut_err, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 1_000_000)
+              == ERR_RANGE_ERROR, "errno_range_error");
+        // Range error: batch retype past the untyped's end.
+        check(invoke4(inv(ut_err, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_FRAME, FRAME_SIZE_4K, 2)
+              == ERR_RANGE_ERROR, "errno_untyped_out_of_range");
+        // Invalid state: reply with no pending Call.
+        check(sys1(SYS_REPLY, 0) == ERR_INVALID_STATE, "errno_invalid_state");
+        // Revoked: wait_notify on a destroyed Notification aborts with ERR_REVOKED.
+        let nf_ab2 = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
+        check(!is_err(nf_ab2), "errno_notif_abort_create");
+        let nf_ab2_id = invoke0(inv(nf_ab2, CAP_OBJID));
+        SHARED_WORD = nf_ab2_id;
+        SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
+        let tw2 = new_thread(wait_notif_thread as usize as u64);
+        check(wait_blocked(tw2), "errno_notif_abort_parked");
+        let c2 = invoke3(inv(nf_ab2, CAP_COPY), tw2, R_RECV, 0);
+        check(!is_err(c2), "errno_notif_abort_copy");
+        SHARED_WORD = c2;
+        thread_unpark(tw2);
+        let mut spins2 = 0u64;
+        while thread_state(tw2) != TASK_BLOCKED && spins2 < 200_000 { sys0(SYS_YIELD); spins2 += 1; }
+        let _ = invoke0(inv(nf_ab2, CAP_DELETE));
+        spins2 = 0;
+        while SHARED_BUF[7] == 0 && spins2 < 200_000 { sys0(SYS_YIELD); spins2 += 1; }
+        check(SHARED_BUF[6] == ERR_REVOKED, "errno_revoked");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), tw2);
+        // DeleteFirst: copying into an occupied destination slot.
+        let ep_e2 = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        check(!is_err(ep_e2), "errno_delete_first_ep");
+        check(invoke4(inv(ep_err, CAP_COPY), me, R_SEND, 0, 250) == ERR_DELETE_FIRST,
+              "errno_delete_first");
+        // Alignment error: mapping a 2 MiB frame at a misaligned VA.
+        let ut_al = alloc_untyped(512);
+        let f2_al = invoke4(inv(ut_al, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_2M, 0);
+        check(!is_err(f2_al), "errno_align_frame");
+        let vs_al = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
+        check(!is_err(vs_al), "errno_align_vspace");
+        check(invoke3(inv(vs_al, VSPACE_MAP), f2_al, arch::DATA_VA + FRAME_SIZE_4K, R_READ | R_WRITE)
+              == ERR_ALIGNMENT_ERROR, "errno_alignment_error");
+        let _ = invoke0(inv(ep_e2, CAP_DELETE));
     }
 
     let failed = FAILED;
@@ -4508,7 +4586,6 @@ pub extern "C" fn call_client_thread(_arg: u64) -> ! {
         let reply_ep = SHARED_BUF[1];
         let r = sys4(SYS_CALL_TIMEOUT, send_ep, reply_ep, 1, 100);
         SHARED_BUF[3] = r;
-        SHARED_BUF[4] = sys0(SYS_CALL_STATUS);
         SHARED_BUF[5] = 1;
         loop { sys0(SYS_YIELD); }
     }
@@ -4556,7 +4633,6 @@ pub extern "C" fn timeout_client_thread(_arg: u64) -> ! {
         let reply_ep = SHARED_BUF[1];
         let r = sys4(SYS_CALL_TIMEOUT, send_ep, reply_ep, 11, 5);
         SHARED_BUF[3] = r;
-        SHARED_BUF[4] = sys0(SYS_CALL_STATUS);
         SHARED_BUF[5] = 1;
         loop { sys0(SYS_YIELD); }
     }
@@ -4583,9 +4659,9 @@ pub extern "C" fn attack_thread(_arg: u64) -> ! {
         let ec = invoke1(inv_root(TCB_TASK_EXIT_CODE), 1);
         // TICKS_RUN of the idle/boot context (0) stays readable to anyone.
         let tk0 = invoke1(inv_root(TCB_TICKS_RUN), 0);
-        let ok = k == u64::MAX && h == u64::MAX && tf == u64::MAX && tl == u64::MAX && rs == u64::MAX
-            && tk == u64::MAX && sr == u64::MAX && gm == u64::MAX && ec == u64::MAX
-            && tk0 != u64::MAX;
+        let ok = is_err(k) && is_err(h) && is_err(tf) && is_err(tl) && is_err(rs)
+            && is_err(tk) && is_err(sr) && is_err(gm) && is_err(ec)
+            && !is_err(tk0);
         if ok {
             sys3(SYS_SEND, ep, 0x600D, u64::MAX);
         } else {

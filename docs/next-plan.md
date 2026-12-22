@@ -54,21 +54,27 @@
 
 ---
 
-## 阶段 2：结构化错误码（ABI 收敛，2-3 天）
+## 阶段 2：结构化错误码（ABI 收敛，已完成）
 
 目标：从“所有失败都是 `u64::MAX`”升级为可区分的错误模型，同时保持 ABI 简单。
 
-- [ ] 设计：错误编码在返回值中，建议 `u64` 高 32 位为 magic `0xE000_0000`
-  （或使用返回值 `< 0` 的符号位约定），低 32 位为 errno；或保持 `u64::MAX`
-  表示“未指定错误”，新增 `SYS_ERRNO`/`CAP_M_ERRNO` 查询最近一次错误。
-  **优先选择不改现有成功返回值语义的方案**（`u64::MAX` 仍兼容，错误详情另取）。
-- [ ] 错误枚举（对齐 seL4）：`InvalidCapability`、`MissingCapability`、
-  `FailedLookup`、`RangeError`、`AlignmentError`、`OutOfMemory`、`Truncated`、
-  `InvalidArgument`、`NotSupported`、`Revoked`、`Timeout`、`PeerDied`。
-- [ ] 内核在 `syscall.rs`/`object.rs`/`cap.rs` 主要失败路径填充 errno；
-  `easyrt` 增加 `last_error()`；`abi_check.py` 校验错误常量。
-- [ ] ktest：对每类错误断言 errno（无权限 / 槽占用 / 对齐 / OOM / 未映射）。
-- 验收：现有测试语义不变（`u64::MAX` 仍表示失败）；新增 `errno_*` ktest 通过。
+- [x] 设计：失败返回值为带标签的错误字：高 32 位 `ERR_TAG = 0xE000_0000`，
+  低 32 位为错误码；成功返回值无标签。旧 `u64::MAX` 失败语义与
+  `SYS_CALL_STATUS` 一并删除（`u64::MAX` 仅保留为输入哨兵：可选 cap、
+  “任意 id”、“清除绑定”）。
+- [x] 错误枚举（`src/error.rs`，对齐 seL4）：`ERR_INVALID_ARGUMENT`、
+  `ERR_INVALID_CAPABILITY`、`ERR_MISSING_CAPABILITY`、`ERR_FAILED_LOOKUP`、
+  `ERR_RANGE_ERROR`、`ERR_ALIGNMENT_ERROR`、`ERR_OUT_OF_MEMORY`、
+  `ERR_TRUNCATED`、`ERR_NOT_SUPPORTED`、`ERR_REVOKED`、`ERR_TIMEOUT`、
+  `ERR_PEER_DIED`、`ERR_INVALID_STATE`、`ERR_DELETE_FIRST`。
+- [x] 内核在 `syscall.rs`/`sched` 的失败路径返回对应错误；Call 超时/对端死亡
+  直接返回 `ERR_TIMEOUT` / `ERR_PEER_DIED`；`SYS_WAIT` 等直接透传错误字。
+- [x] easyrt 增加 `error` 模块（`is_err`、`last_error()`、`err_code()` 及
+  全部 `ERR_*`/`EC_*` 常量），base-linux 后端同步；`abi_check.py` 校验错误常量。
+- [x] ktest：新增 `errno_*` 断言（无效 cap / 缺权限 / 失败查找 / 范围 / 对齐 /
+  OOM 槽占用 / 非法状态 / 撤销）；`tests/errno_abi.rs` 覆盖 easyrt 侧。
+- 验收：三架构 ktest 通过（x86_64 973、aarch64 839、riscv64 882），
+  easyrt base-linux 9/9 + ABI 检查通过。
 
 ---
 
