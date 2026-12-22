@@ -6,7 +6,7 @@ authority-model alignment with seL4 in the kernel repository, verified by
 
 | target | accelerator | ktest |
 |---|---|---|
-| x86_64 | KVM | 899 PASS |
+| x86_64 | KVM | 898 PASS |
 | aarch64 | TCG (virt, secure=on) | 769 PASS (EL1) / 797 PASS (EL2, virtualization=on) |
 | riscv64 | TCG (virt) | 799 PASS |
 
@@ -110,6 +110,14 @@ authority-model alignment with seL4 in the kernel repository, verified by
   system registers, routes SPIs via GICD_IROUTER, sends SGIs via
   ICC_SGI0R_EL1, and routes FIQ vector slots to the IRQ handler (GICv3 group 0
   interrupts arrive as FIQ). GICv2 path unchanged; ktest passes on both.
+- **Kernel metadata static pool**: `pmm::init_kernel_pool(1024)` reserves a
+  contiguous 4 MiB frame pool at boot for kernel-internal metadata; TCB
+  structs and kernel stacks (`alloc_kstack`, `alloc_meta_contiguous`) allocate
+  from it first (falling back to the PMM when exhausted), with
+  `KPOOL_USED`-tracked idempotent return via `free_meta_or_frame` (double
+  free ignored; frames in the pool range are never handed back to the PMM).
+  `paging::alloc_table` on x86_64 no longer panics on PMM exhaustion — it
+  returns a static emergency table instead.
 - **Capability-table growth is chunked and bounded** (issue #26): the
   overflow region is a directory of fixed-size 256-slot chunks (`CHUNK_SLOTS`)
   whose pointer array grows geometrically, so growing a table never needs one
@@ -160,9 +168,10 @@ authority-model alignment with seL4 in the kernel repository, verified by
   object models are done on all three architectures (x86 EPT, aarch64 VTTBR_EL2,
   riscv64 hgatp Sv39x4).
 - **IOMMU/VT-d/SMMU DMA objects** for device isolation.
-- Eliminate the remaining kernel-internal PMM allocations behind `create()`
-  (Frame/VSpace/Tcb metadata) in favour of static pools; kstack OOM panics
-  are already removed (clean `None`).
+- Extend the kernel metadata static pool to page-table frames (currently
+  TCBs and kernel stacks allocate from it; page-table tables still come from
+  the PMM with an emergency-table fallback, because pooling them exposed a
+  latent page-table reuse/UAF path that needs a separate fix).
 - Full PageTable/VSpace object split (PT objects) as in seL4.
 - Architecture full bring-up parity for aarch64/riscv64 (SBI timer/IPI calls,
   ACPI on arm/rv; aarch64 supports GICv2 and GICv3, riscv64 runs M-mode

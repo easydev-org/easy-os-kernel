@@ -357,6 +357,7 @@ pub extern "C" fn kmain_rv(dtb_arg: usize) -> ! {
     // addresses, so pmm init is safe before the MMU is on.
     crate::pmm::init(0);
     crate::serial::write_str("[mk-rv] pmm done\n");
+    crate::pmm::init_kernel_pool(1024);
     crate::arch::riscv64::paging::mmu_on();
     crate::serial::write_str("[mk-rv] Sv39 MMU on\n");
     crate::pmm::report();

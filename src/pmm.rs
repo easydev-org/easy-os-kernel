@@ -46,6 +46,174 @@ fn unlock() {
     LOCK.store(false, Ordering::Release);
 }
 
+// ---- kernel static pool for internal metadata ----
+//
+// A small pool of free frames reserved at boot for the kernel's own metadata
+// (TCB structs, kernel stacks, page-table tables). Allocating these from a
+// contiguous static pool makes kernel metadata allocation independent of PMM
+// fragmentation and keeps a fixed reserve for the kernel (the seL4 static-pool
+// analogue). When the pool is exhausted the caller falls back to the general
+// PMM allocator, so capacity is not reduced.
+
+const KPOOL_FRAMES: usize = 1024; // 4 MiB of internal metadata frames
+static mut KPOOL: [u64; KPOOL_FRAMES] = [0; KPOOL_FRAMES];
+static mut KPOOL_N: usize = 0;
+static mut KPOOL_BASE: u64 = 0;
+static mut KPOOL_END: u64 = 0;
+/// 1 = frame is currently allocated out of the pool (set on alloc, cleared on
+/// free). Makes return-to-pool idempotent: a double free cannot enqueue the
+/// same frame twice and hand it to two owners.
+static mut KPOOL_USED: [bool; KPOOL_FRAMES] = [false; KPOOL_FRAMES];
+
+#[inline]
+fn kpool_index(addr: u64) -> Option<usize> {
+    unsafe {
+        let (b, e) = (KPOOL_BASE, KPOOL_END);
+        if b == 0 || addr < b || addr >= e { return None; }
+        let i = ((addr - b) / FRAME_SIZE as u64) as usize;
+        if i < KPOOL_FRAMES { Some(i) } else { None }
+    }
+}
+
+/// Reserve `frames` contiguous frames at boot as the kernel metadata pool.
+/// Called once after pmm::init (before any user memory is handed out).
+pub fn init_kernel_pool(frames: usize) {
+    let n = frames.min(KPOOL_FRAMES);
+    if n == 0 { return; }
+    if let Some(base) = alloc_contiguous(n) {
+        unsafe {
+            KPOOL_BASE = base;
+            KPOOL_END = base + (n as u64) * FRAME_SIZE as u64;
+            KPOOL_N = n;
+            for i in 0..n {
+                KPOOL[i] = base + (i as u64) * FRAME_SIZE as u64;
+            }
+        }
+    }
+}
+
+/// Number of frames still available in the kernel metadata pool.
+pub fn kernel_pool_free() -> usize { unsafe { KPOOL_N } }
+
+/// True if `addr` is one of the frames currently sitting in the pool.
+pub fn in_kernel_pool(addr: u64) -> bool {
+    unsafe {
+        for i in 0..KPOOL_N {
+            if KPOOL[i] == addr { return true; }
+        }
+    }
+    false
+}
+
+/// Allocate one frame from the kernel metadata pool (LIFO), or None when empty.
+pub fn alloc_meta_frame() -> Option<u64> {
+    lock();
+    let r = unsafe {
+        if KPOOL_N == 0 {
+            None
+        } else {
+            KPOOL_N -= 1;
+            let a = KPOOL[KPOOL_N];
+            if let Some(i) = kpool_index(a) { KPOOL_USED[i] = true; }
+            Some(a)
+        }
+    };
+    unlock();
+    r
+}
+
+/// Return a frame to the kernel metadata pool if it is one of the pool's
+/// frames; returns true when it was reclaimed (otherwise the caller frees it
+/// back to the PMM).
+pub fn free_meta_frame(addr: u64) -> bool {
+    lock();
+    let mut reclaimed = false;
+    unsafe {
+        if KPOOL_N < KPOOL_FRAMES {
+            for i in 0..KPOOL_N {
+                if KPOOL[i] == addr { reclaimed = false; break; }
+            }
+            if !reclaimed && KPOOL_N < KPOOL_FRAMES {
+                KPOOL[KPOOL_N] = addr;
+                KPOOL_N += 1;
+                reclaimed = true;
+            }
+        }
+    }
+    unlock();
+    reclaimed
+}
+
+/// Free a frame that was allocated as kernel metadata: return it to the pool
+/// when it is one of the pool's frames (so pool capacity is recycled), else
+/// return it to the PMM. Frames still sitting in the pool are ignored (they
+/// are never handed out twice).
+pub fn free_meta_or_frame(addr: u64) {
+    // Only frames that were actually allocated out of the pool may be returned
+    // to it (the KPOOL_USED bit is set on allocation and cleared on return, so
+    // a double free is ignored instead of enqueuing the frame twice).
+    if let Some(i) = kpool_index(addr) {
+        lock();
+        let mut returned = false;
+        unsafe {
+            if KPOOL_USED[i] && KPOOL_N < KPOOL_FRAMES {
+                KPOOL_USED[i] = false;
+                KPOOL[KPOOL_N] = addr;
+                KPOOL_N += 1;
+                returned = true;
+            }
+        }
+        unlock();
+        if returned { return; }
+    }
+    free_frame(addr);
+}
+
+/// Allocate `n` contiguous frames, preferring the kernel metadata pool when a
+/// contiguous run is available there, else the general PMM allocator.
+pub fn alloc_meta_contiguous(n: usize) -> Option<u64> {
+    if n == 0 { return None; }
+    if n == 1 { return alloc_meta_frame().or_else(alloc_frame); }
+    // Scan the pool for a contiguous run of `n` frames.
+    lock();
+    let mut found = None;
+    unsafe {
+        let mut run = 0usize;
+        let mut start = 0usize;
+        let mut prev = 0u64;
+        for i in 0..KPOOL_N {
+            let a = KPOOL[i];
+            if run > 0 && a == prev + FRAME_SIZE as u64 {
+                run += 1;
+            } else {
+                run = 1;
+                start = i;
+            }
+            prev = a;
+            if run == n {
+                let base = KPOOL[start];
+                for k in 0..n {
+                    if let Some(ki) = kpool_index(KPOOL[start + k]) { KPOOL_USED[ki] = true; }
+                }
+                // Remove the n entries [start, start+n) by shifting the tail down
+                // (keeps the remaining pool entries intact and unique).
+                let mut dst = start;
+                let mut src = start + n;
+                while src < KPOOL_N {
+                    KPOOL[dst] = KPOOL[src];
+                    dst += 1;
+                    src += 1;
+                }
+                KPOOL_N -= n;
+                found = Some(base);
+                break;
+            }
+        }
+    }
+    unlock();
+    found.or_else(|| alloc_contiguous(n))
+}
+
 /// Number of bitmap bytes needed to describe `frames` frames.
 const fn bitmap_bytes_for(frames: usize) -> usize { (frames + 7) / 8 }
 
@@ -254,6 +422,10 @@ pub fn free_frame(addr: u64) {
     let f = (addr as usize) / FRAME_SIZE;
     if f >= unsafe { BITMAP.cap_frames } || addr < kernel_end() { return; }
     if in_boot_untyped(addr) { return; }
+    // Any frame inside the kernel metadata pool's range is managed by the pool
+    // (it is either sitting in the pool or allocated out of it and returned via
+    // free_meta_or_frame); the PMM must never hand it out again.
+    if kpool_index(addr).is_some() { return; }
     lock();
     if bit_get(f) {
         bit_clear(f);

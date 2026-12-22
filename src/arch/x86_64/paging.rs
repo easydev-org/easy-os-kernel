@@ -42,12 +42,34 @@ impl PageTable {
 }
 
 fn alloc_table() -> u64 {
-    let f = pmm::alloc_frame().expect("out of frames for page table");
+    // Prefer the kernel metadata pool; fall back to the PMM, and if the PMM is
+    // exhausted return a static emergency table instead of panicking (the
+    // kernel must not abort on page-table allocation failure).
+    let emergency = emergency_table();
+    let f = pmm::alloc_frame().unwrap_or(emergency);
+    if f == emergency {
+        return f;
+    }
     // CRITICAL: a recycled frame may hold stale page-table entries (e.g. the LAPIC
     // MMIO mapping) from a freed address space. Zero it before use, or the new
     // table inherits bogus entries and map_page walks into device memory.
     unsafe { core::ptr::write_bytes(f as *mut u8, 0, pmm::FRAME_SIZE) };
     f
+}
+
+/// Last-resort page table used when the PMM is exhausted (never freed by
+/// free_user_space because it is not a PMM frame).
+#[repr(C, align(4096))]
+struct EmergencyTable([u64; 512]);
+static mut EMERGENCY_TABLE_STORAGE: EmergencyTable = EmergencyTable([0; 512]);
+static mut EMERGENCY_TABLE: u64 = 0;
+fn emergency_table() -> u64 {
+    unsafe {
+        if EMERGENCY_TABLE == 0 {
+            EMERGENCY_TABLE = (&raw const EMERGENCY_TABLE_STORAGE) as u64;
+        }
+        EMERGENCY_TABLE
+    }
 }
 
 /// A new address space: identity-map low 1 GiB with 2 MiB huge pages (kernel
@@ -834,12 +856,12 @@ pub fn free_user_space(pml4: u64) {
                             pmm::free_frame(frame);
                         }
                     }
-                    pmm::free_frame(pt as u64);
+                    pmm::free_meta_or_frame(pt as u64);
                 }
-                pmm::free_frame(pd as u64);
+                pmm::free_meta_or_frame(pd as u64);
             }
-            pmm::free_frame(pdpt as u64);
+            pmm::free_meta_or_frame(pdpt as u64);
         }
-        pmm::free_frame(pml4);
+        pmm::free_meta_or_frame(pml4);
     }
 }

@@ -345,13 +345,13 @@ pub fn free_user_space(pml4: u64) {
                             crate::pmm::free_frame(fr);
                         }
                     }
-                    crate::pmm::free_frame(l3);
+                    crate::pmm::free_meta_or_frame(l3);
                 }
-                crate::pmm::free_frame(l2);
+                crate::pmm::free_meta_or_frame(l2);
             }
-            crate::pmm::free_frame(l1);
+            crate::pmm::free_meta_or_frame(l1);
         }
-        crate::pmm::free_frame(pml4);
+        crate::pmm::free_meta_or_frame(pml4);
     }
 }
 

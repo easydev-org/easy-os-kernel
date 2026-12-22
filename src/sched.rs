@@ -373,7 +373,7 @@ fn pcid_alloc() -> u16 {
 fn ensure_task(i: usize) -> *mut Task {
     unsafe {
         if TASKS[i].is_null() {
-            let phys = match crate::pmm::alloc_contiguous(TCB_FRAMES) {
+            let phys = match crate::pmm::alloc_meta_contiguous(TCB_FRAMES) {
                 Some(p) => p,
                 None => return core::ptr::null_mut(),
             };
@@ -938,7 +938,7 @@ const KSTACK_FRAMES: usize = (KSTACK + crate::pmm::FRAME_SIZE - 1) / crate::pmm:
 /// Returns (phys_base, top_va). The kernel identity map makes VA == PA, so we set
 /// up the initial switch_context frame on the stack directly.
 fn alloc_kstack() -> Option<(u64, u64)> {
-    let base = crate::pmm::alloc_contiguous(KSTACK_FRAMES)?;
+    let base = crate::pmm::alloc_meta_contiguous(KSTACK_FRAMES)?;
     // Zero it so stale data can never leak into a new task's kernel frames.
     unsafe { core::ptr::write_bytes(base as *mut u8, 0, KSTACK_FRAMES * crate::pmm::FRAME_SIZE) };
     let top = (base + KSTACK as u64) & !0xF;
@@ -951,7 +951,7 @@ fn free_kstack(phys: u64) {
         return;
     }
     for p in 0..KSTACK_FRAMES {
-        crate::pmm::free_frame(phys + (p * crate::pmm::FRAME_SIZE) as u64);
+        crate::pmm::free_meta_or_frame(phys + (p * crate::pmm::FRAME_SIZE) as u64);
     }
 }
 
