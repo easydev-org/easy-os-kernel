@@ -645,6 +645,16 @@ fn may_control(caller: usize, target: usize) -> bool {
     if caller == target { return true; }
     let t = crate::sched::task_ref(target);
     if t.parent as usize == caller { return true; }
+    // Ancestor chain: a spawner controls its whole descendant tree (e.g. the
+    // root task's memmgr hands untyped chunks to grandchildren spawned by a
+    // zone manager). Bounded walk to avoid any cycle.
+    let mut cur = t.parent;
+    let mut depth = 0;
+    while cur >= 0 && depth < crate::sched::MAX_TASKS {
+        if cur as usize == caller { return true; }
+        cur = crate::sched::task_ref(cur as usize).parent;
+        depth += 1;
+    }
     // Tcb capability authority: a WRITE Tcb cap bound to `target`.
     let caps = & { sched::task_mut_ref(caller) }.caps;
     let cap = caps.capacity();
