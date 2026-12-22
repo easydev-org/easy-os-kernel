@@ -231,6 +231,7 @@ mod arch {
     pub const CODE_VA: u64 = 0x80_1000_0000;
     pub const STACK_TOP: u64 = 0x80_0020_0000;
     pub const DATA_VA: u64 = 0x80_5000_0000;
+    pub const STARTUP_VA: u64 = 0x86_0000_0000;
     /// A VA in a PML4 slot (idx 224) that no other test mapping touches, so a
     /// 2 MiB Frame mapped here creates a FRESH PML4/PDPT/PD chain (issue #20).
     pub const FRESH_HUGE_VA: u64 = 0x7000_0000_0000;
@@ -247,6 +248,7 @@ mod arch {
     pub const CODE_VA: u64 = 0x80_1000_0000;
     pub const STACK_TOP: u64 = 0x80_0020_0000;
     pub const DATA_VA: u64 = 0x80_5000_0000;
+    pub const STARTUP_VA: u64 = 0x86_0000_0000;
 }
 #[cfg(target_arch = "riscv64")]
 mod arch {
@@ -260,6 +262,7 @@ mod arch {
     pub const CODE_VA: u64 = 0x20_1000_0000;
     pub const STACK_TOP: u64 = 0x20_0020_0000;
     pub const DATA_VA: u64 = 0x20_5000_0000;
+    pub const STARTUP_VA: u64 = 0x2C_0000_0000;
 }
 
 // Raw syscall primitives (per arch) ----------------------------------------
@@ -315,9 +318,14 @@ unsafe fn sys4(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 { raw5(n, a, b, c,
 const fn inv(slot: u64, method: u32) -> u64 {
     (slot & 0xffff_ffff) | ((method as u64) << 32)
 }
+/// Boot-granted capability slots (fixed by the kernel boot ABI, see boot_task).
+const ROOT_SLOT: u64 = 1;
+const BOOT_UNTYPED_SLOT: u64 = 2;
+/// Kernel-root methods are invoked on the Root capability granted at boot
+/// (slot 1); there is no magic root slot in the ABI.
 #[inline]
 const fn inv_root(method: u32) -> u64 {
-    INVOKE_ROOT | ((method as u64) << 32)
+    inv(ROOT_SLOT, method)
 }
 #[inline]
 unsafe fn invoke0(a0: u64) -> u64 { raw5(SYS_INVOKE, a0, 0, 0, 0, 0) }
@@ -400,6 +408,44 @@ static mut CAP_SLOTS: [u64; 16] = [0; 16];
 static mut REG_BUF: [u64; 64] = [0; 64];
 static mut BATCH_SLOTS: [u64; 64] = [0; 64];
 
+/// Unique-page allocation over the boot untyped (slot 2 root / slot 5 child).
+/// `alloc_untyped` returns a child Untyped cap for a power-of-two-friendly
+/// size-aligned range; `obj_create` retypes many objects from one cached arena
+/// cap so 200+ objects do not burn a cap slot each.
+static mut UT_NEXT_PAGE: u64 = 0; // pages consumed from the boot untyped base
+const UT_SLOT_ROOT: u64 = 2;
+const UT_SLOT_CHILD: u64 = 5;
+unsafe fn boot_untyped_slot() -> u64 {
+    if sys0(SYS_SELF) == 1 { UT_SLOT_ROOT } else { UT_SLOT_CHILD }
+}
+unsafe fn boot_untyped_range() -> (u64, u64) {
+    let base = *((arch::STARTUP_VA + 16) as *const u64);
+    let total = *((arch::STARTUP_VA + 24) as *const u64);
+    (base, total)
+}
+/// Split an `pages`-page child Untyped out of the boot untyped, aligned to its
+/// size (so 2 MiB Frames can be retyped from it when `pages == 512`).
+unsafe fn alloc_untyped(pages: u64) -> u64 {
+    if pages == 0 { return u64::MAX; }
+    let (base, total) = boot_untyped_range();
+    let bytes = pages * FRAME_SIZE_4K;
+    let mut abs = base + UT_NEXT_PAGE * FRAME_SIZE_4K;
+    if pages.is_power_of_two() && bytes <= 0x40_0000 {
+        abs = (abs + bytes - 1) & !(bytes - 1);
+    }
+    let off = abs - base;
+    if off + bytes > total { return u64::MAX; }
+    let c = invoke2(inv(boot_untyped_slot(), UNTYPED_SPLIT), off, pages);
+    if c == u64::MAX { return u64::MAX; }
+    UT_NEXT_PAGE = (off + bytes) / FRAME_SIZE_4K;
+    c
+}
+
+/// Arena for obj_create: one 1024-page child Untyped, objects retyped inside.
+static mut OBJ_ARENA: u64 = u64::MAX;
+static mut OBJ_ARENA_OFF: u64 = 0; // pages used inside the arena
+static mut OBJ_ARENA_OWNER: u64 = 0; // tid that owns the arena cap slot
+
 /// Create an object from untyped memory (seL4 Untyped_Retype) and then narrow
 /// the retyped capability to the requested rights with CAP_MUTATE.
 unsafe fn obj_create(ty: u64, rights: u64) -> u64 {
@@ -414,43 +460,22 @@ unsafe fn obj_create(ty: u64, rights: u64) -> u64 {
         OT_IRQHANDLER => RT_IRQHANDLER,
         _ => return u64::MAX,
     };
-    // Try bump-allocated untyped pages until a free page is found. Arenas are
-    // small (8/4/2/1 pages) so a fragmented PMM can still provide one. Each
-    // arena slot is checked to still be an Untyped cap (a later test may have
-    // destroyed/recycled the slot); a stale slot is replaced with a fresh arena.
-    const ARENA_PAGES: u64 = 8;
-    const MAX_ARENAS: usize = 256;
-    static mut ARENAS: [u64; MAX_ARENAS] = [u64::MAX; MAX_ARENAS];
-    static mut ACAP: [u64; MAX_ARENAS] = [0; MAX_ARENAS];
-    static mut CURSOR: usize = 0;
-    let total = MAX_ARENAS * (ARENA_PAGES as usize);
-    for _ in 0..total {
-        let idx = CURSOR;
-        CURSOR = (CURSOR + 1) % total;
-        let ai = idx / (ARENA_PAGES as usize);
-        let page = (idx % (ARENA_PAGES as usize)) as u64;
-        let stale = ARENAS[ai] == u64::MAX
-            || invoke1(inv(ARENAS[ai], CAP_KIND), ARENAS[ai]) != 7;
-        let u = if stale {
-            let mut nu = invoke1(inv_root(UNTYPED_CREATE), ARENA_PAGES);
-            let mut cap = ARENA_PAGES;
-            if nu == u64::MAX { nu = invoke1(inv_root(UNTYPED_CREATE), 4); cap = 4; }
-            if nu == u64::MAX { nu = invoke1(inv_root(UNTYPED_CREATE), 2); cap = 2; }
-            if nu == u64::MAX { nu = invoke1(inv_root(UNTYPED_CREATE), 1); cap = 1; }
-            if nu == u64::MAX { return u64::MAX; }
-            ARENAS[ai] = nu;
-            ACAP[ai] = cap;
-            nu
-        } else { ARENAS[ai] };
-        if page >= ACAP[ai] { continue; }
-        let c = invoke3(inv(u, UNTYPED_RETYPE), page * FRAME_SIZE_4K, rt, 0);
-        if c == u64::MAX { continue; }
-        if rights != 0 && invoke2(inv(c, CAP_MUTATE), rights, u64::MAX) != 0 {
-            return u64::MAX;
-        }
-        return c;
+    let me_tid = sys0(SYS_SELF);
+    // Capability tables are per thread: an arena cap minted in one thread is
+    // not in another thread's table, so each thread needs its own arena.
+    if OBJ_ARENA == u64::MAX || OBJ_ARENA_OWNER != me_tid || OBJ_ARENA_OFF >= 512 {
+        OBJ_ARENA = alloc_untyped(512);
+        OBJ_ARENA_OWNER = me_tid;
+        if OBJ_ARENA == u64::MAX { return u64::MAX; }
+        OBJ_ARENA_OFF = 0;
     }
-    u64::MAX
+    let c = invoke4(inv(OBJ_ARENA, UNTYPED_RETYPE), OBJ_ARENA_OFF * FRAME_SIZE_4K, rt, FRAME_SIZE_4K, 1);
+    if c == u64::MAX { return u64::MAX; }
+    OBJ_ARENA_OFF += 1;
+    if rights != 0 && invoke2(inv(c, CAP_MUTATE), rights, u64::MAX) != 0 {
+        return u64::MAX;
+    }
+    c
 }
 unsafe fn cap_count() -> u64 { invoke0(inv_root(CAP_COUNT)) }
 unsafe fn thread_state(tid: u64) -> u64 {
@@ -489,7 +514,14 @@ unsafe fn new_thread(entry: u64) -> u64 {
     STACK_NEXT += 1;
     let base = (&raw mut STACK_POOL) as u64 + (idx as u64) * 16384;
     let top = base + 16384 - 16;
-    invoke3(inv_root(TCB_THREAD_CREATE), entry, top, 0)
+    let tid = invoke3(inv_root(TCB_THREAD_CREATE), entry, top, 0);
+    if tid != u64::MAX && tid != 0 {
+        // Give the child a copy of the boot untyped capability (seL4: memory
+        // authority is delegated explicitly, never ambient). It lands at slot 5.
+        let _ = invoke4(inv(BOOT_UNTYPED_SLOT, CAP_COPY), tid,
+                        R_READ | R_WRITE | R_GRANT, 0, UT_SLOT_CHILD);
+    }
+    tid
 }
 
 const fn fnv1a(name: &[u8]) -> u64 {
@@ -1817,7 +1849,7 @@ unsafe fn main() -> ! {
         let n = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
         let fr = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
         let cn = obj_create(OT_CNODE, R_READ | R_WRITE | R_GRANT);
-        let ut = invoke1(inv_root(UNTYPED_CREATE), 4);
+        let ut = alloc_untyped(4);
         let vs = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
         check(e != u64::MAX && n != u64::MAX && fr != u64::MAX && cn != u64::MAX && ut != u64::MAX && vs != u64::MAX, "capkind_create");
         check(invoke1(inv(e, CAP_KIND), e) == 1, "capkind_endpoint");
@@ -1894,7 +1926,7 @@ unsafe fn main() -> ! {
     //     destroy the Frame, then retype the SAME untyped offset to a new Frame;
     //     the new owner must observe zeroed memory (no stale data leak).
     {
-        let u1 = invoke1(inv_root(UNTYPED_CREATE), 4);
+        let u1 = alloc_untyped(4);
         check(u1 != u64::MAX, "xzero_untyped_create");
         let f1 = invoke4(inv(u1, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 0);
         check(f1 != u64::MAX, "xzero_frame_retype1");
@@ -2211,14 +2243,14 @@ unsafe fn main() -> ! {
     check(invoke2(inv_root(TCB_SPAWN), 0x1000, 0x100) == u64::MAX, "low_kernel_ptr_spawn_denied");
 
     // 8) Untyped + sized frames (2 MiB) + VSpace map/protect/unmap.
-    let ut = invoke1(inv_root(UNTYPED_CREATE), 512);
+    let ut = alloc_untyped(512);
     check(ut != u64::MAX, "untyped_create");
     let f2m = invoke4(inv(ut, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_2M, 0);
     check(f2m != u64::MAX, "untyped_retype_2m_frame");
     let f4_overlap = invoke3(inv(ut, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K);
     check(f4_overlap == u64::MAX, "untyped_overlap_refused");
     // Frame size larger than the untyped must be refused.
-    let ut2 = invoke1(inv_root(UNTYPED_CREATE), 4);
+    let ut2 = alloc_untyped(4);
     let big = invoke4(inv(ut2, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_2M, 0);
     check(big == u64::MAX, "untyped_size_exceeds_refused");
     let vs = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
@@ -2259,7 +2291,7 @@ unsafe fn main() -> ! {
     check(invoke1(inv(vs, VSPACE_UNMAP_FRAME), f2m) >= 511, "split_unmap_frame_pages");
 
     // 8b) Untyped split (hierarchical) + retype from split child.
-    let uts = invoke1(inv_root(UNTYPED_CREATE), 16);
+    let uts = alloc_untyped(16);
     check(uts != u64::MAX, "untyped_split_parent_create");
     let child_ut = invoke2(inv(uts, UNTYPED_SPLIT), 0, 4);
     check(child_ut != u64::MAX, "untyped_split");
@@ -2286,7 +2318,7 @@ unsafe fn main() -> ! {
     // 8b2) Untyped_Revoke (seL4 Untyped_Revoke): revoke every object retyped
     //      from an untyped, clear its bitmap pages and allow retyping again.
     {
-        let utr2 = invoke1(inv_root(UNTYPED_CREATE), 16);
+        let utr2 = alloc_untyped(16);
         check(utr2 != u64::MAX, "urevoke_untyped");
         let fr_a = invoke4(inv(utr2, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 0);
         let tcb_a = invoke3(inv(utr2, UNTYPED_RETYPE), 4 * FRAME_SIZE_4K, RT_TCB, 0);
@@ -2316,7 +2348,7 @@ unsafe fn main() -> ! {
     // A TCB object consumes 1 metadata page + its 32 KiB kernel stack (8 pages)
     // from the untyped (seL4: the TCB owns its kernel stack), so later objects
     // must be carved at non-overlapping offsets.
-    let utm = invoke1(inv_root(UNTYPED_CREATE), 16);
+    let utm = alloc_untyped(16);
     check(utm != u64::MAX, "untyped_create_meta");
     let tcb = invoke3(inv(utm, UNTYPED_RETYPE), 0, RT_TCB, 0);
     // Retyping a second TCB overlapping the first TCB's stack pages is refused.
@@ -2342,7 +2374,7 @@ unsafe fn main() -> ! {
     //      starts SUSPENDED on the TCB object's untyped kernel stack, runs, and
     //      exits with its code; the TCB object records the bound tid.
     {
-        let utc = invoke1(inv_root(UNTYPED_CREATE), 16);
+        let utc = alloc_untyped(16);
         check(utc != u64::MAX, "tcbcr_untyped");
         let tcb2 = invoke3(inv(utc, UNTYPED_RETYPE), 0, RT_TCB, 0);
         check(tcb2 != u64::MAX, "tcbcr_retype_tcb");
@@ -2375,7 +2407,7 @@ unsafe fn main() -> ! {
     //       bound to a thread controls it through the cap (WRITE right) rather
     //       than by parentage. SetTLS, SetPriority, Suspend, Start, Kill.
     {
-        let utc2 = invoke1(inv_root(UNTYPED_CREATE), 16);
+        let utc2 = alloc_untyped(16);
         check(utc2 != u64::MAX, "tcbcap_untyped");
         let tcb3 = invoke3(inv(utc2, UNTYPED_RETYPE), 0, RT_TCB, 0);
         check(tcb3 != u64::MAX, "tcbcap_retype");
@@ -2425,7 +2457,7 @@ unsafe fn main() -> ! {
     //      per thread; configure refused once bound; unbind + destroy clear the
     //      task's scheduling context.
     {
-        let utsc = invoke1(inv_root(UNTYPED_CREATE), 16);
+        let utsc = alloc_untyped(16);
         check(utsc != u64::MAX, "scobj_untyped");
         let sc2 = invoke3(inv(utsc, UNTYPED_RETYPE), 0, RT_SC, 0);
         let tsc = new_thread(idle_loop as usize as u64);
@@ -2456,7 +2488,7 @@ unsafe fn main() -> ! {
     //      installs refill 0; list is frozen once bound; replenishment cycles
     //      through the entries at period boundaries.
     {
-        let utr3 = invoke1(inv_root(UNTYPED_CREATE), 16);
+        let utr3 = alloc_untyped(16);
         let scr = invoke3(inv(utr3, UNTYPED_RETYPE), 0, RT_SC, 0);
         check(scr != u64::MAX, "screfill_sc_create");
         // Appending before the primary refill exists is refused.
@@ -2493,7 +2525,7 @@ unsafe fn main() -> ! {
     //      destroying them clears the untyped bitmap page so the range can be
     //      retyped again; Untyped_Revoke reclaims them too.
     {
-        let ute = invoke1(inv_root(UNTYPED_CREATE), 16);
+        let ute = alloc_untyped(16);
         check(ute != u64::MAX, "retype_ep_untyped");
         let epu = invoke3(inv(ute, UNTYPED_RETYPE), 0, RT_ENDPOINT, 0);
         let nfu = invoke3(inv(ute, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_NOTIFICATION, 0);
@@ -2540,7 +2572,7 @@ unsafe fn main() -> ! {
     //      objects in one invoke, each with its own cap; all-or-nothing range
     //      validation; the caller may use the cap slots first..first+N-1.
     {
-        let utb = invoke1(inv_root(UNTYPED_CREATE), 16);
+        let utb = alloc_untyped(16);
         check(utb != u64::MAX, "bretype_untyped");
         // 4 consecutive 4 KiB frames at offset 0 in one call.
         let first = invoke4(inv(utb, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 4);
@@ -2559,14 +2591,14 @@ unsafe fn main() -> ! {
         // an unrelated cap (issue: per-object mint() skipped occupied slots and
         // returned a non-contiguous range, breaking callers that index first+k).
         {
-            let utc2 = invoke1(inv_root(UNTYPED_CREATE), 8);
+            let utc2 = alloc_untyped(8);
             check(utc2 != u64::MAX, "bretype_contig_untyped");
             // Fill 4 slots with distinct untypes, then revoke the 2nd..4th so a
             // hole opens at the middle with occupied slots right after it.
-            let t0 = invoke1(inv_root(UNTYPED_CREATE), 1);
-            let t1 = invoke1(inv_root(UNTYPED_CREATE), 1);
-            let t2 = invoke1(inv_root(UNTYPED_CREATE), 1);
-            let t3 = invoke1(inv_root(UNTYPED_CREATE), 1);
+            let t0 = alloc_untyped(1);
+            let t1 = alloc_untyped(1);
+            let t2 = alloc_untyped(1);
+            let t3 = alloc_untyped(1);
             check(t0 != u64::MAX && t1 != u64::MAX && t2 != u64::MAX && t3 != u64::MAX, "bretype_contig_occupy");
             // Free the middle slot (t1) while t2/t3 stay occupied right after it.
             check(invoke0(inv(t1, CAP_REVOKE)) != u64::MAX, "bretype_contig_free_mid");
@@ -2660,7 +2692,7 @@ unsafe fn main() -> ! {
 
     // 8c7) CNode / Reply retyped from untyped, and TCB cap SetSpace.
     {
-        let utc = invoke1(inv_root(UNTYPED_CREATE), 16);
+        let utc = alloc_untyped(16);
         check(utc != u64::MAX, "retypecnode_untyped");
         let rp = invoke3(inv(utc, UNTYPED_RETYPE), 0, RT_REPLY, 0);
         let cnr = invoke3(inv(utc, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_CNODE, 0);
@@ -2701,7 +2733,7 @@ unsafe fn main() -> ! {
 
         // TCB cap SetSpace: create a Tcb object bound to a thread with its own
         // VSpace task, then switch that task's address space through the cap.
-        let uts2 = invoke1(inv_root(UNTYPED_CREATE), 16);
+        let uts2 = alloc_untyped(16);
         let tcb4 = invoke3(inv(uts2, UNTYPED_RETYPE), 0, RT_TCB, 0);
         check(tcb4 != u64::MAX, "tcbcapspace_tcb");
         check(invoke2(inv(tcb4, TCB_CONFIGURE), arch::CODE_VA, arch::STACK_TOP) == 0, "tcbcapspace_configure");
@@ -2734,7 +2766,7 @@ unsafe fn main() -> ! {
         let ep_d = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
         let ep_d_id = invoke0(inv(ep_d, CAP_OBJID));
         // Target 1: thread bound to a Tcb object, given a WRITE cap to the agent.
-        let utd = invoke1(inv_root(UNTYPED_CREATE), 16);
+        let utd = alloc_untyped(16);
         let tcbd = invoke3(inv(utd, UNTYPED_RETYPE), 0, RT_TCB, 0);
         check(tcbd != u64::MAX, "tcbdeleg_tcb1");
         check(invoke2(inv(tcbd, TCB_CONFIGURE), arch::CODE_VA, arch::STACK_TOP) == 0, "tcbdeleg_configure1");
@@ -2805,7 +2837,7 @@ unsafe fn main() -> ! {
     //      can be configured/bound again and the Tcb object can create a new
     //      thread (the recycled slot does not inherit the dead binding).
     {
-        let utf = invoke1(inv_root(UNTYPED_CREATE), 16);
+        let utf = alloc_untyped(16);
         let tcbf = invoke3(inv(utf, UNTYPED_RETYPE), 0, RT_TCB, 0);
         let scf = invoke3(inv(utf, UNTYPED_RETYPE), 9 * FRAME_SIZE_4K, RT_SC, 0);
         check(tcbf != u64::MAX && scf != u64::MAX, "finalise_objects");
@@ -2902,7 +2934,7 @@ unsafe fn main() -> ! {
     check(rva != u64::MAX && rva != 0, "region_map");
     *(rva as *mut u64) = 0x5566_7788_99aa_bbcc;
     check(*(rva as *const u64) == 0x5566_7788_99aa_bbcc, "region_rw");
-    let utr = invoke1(inv_root(UNTYPED_CREATE), 16);
+    let utr = alloc_untyped(16);
     let rgn2 = invoke3(inv_root(REGION_CREATE), 2, utr, 0);
     check(rgn2 != u64::MAX && invoke0(inv(rgn2, REGION_PAGES)) == 2, "region_from_untyped");
     // Second region at a different VA slot (no aliasing).
@@ -2928,7 +2960,7 @@ unsafe fn main() -> ! {
     // TCB_BIND_RUN requires WRITE on both the Tcb cap and the SC cap: a READ-only
     // derived copy is refused.
     {
-        let ut_m = invoke1(inv_root(UNTYPED_CREATE), 16);
+        let ut_m = alloc_untyped(16);
         let tcb_m = invoke3(inv(ut_m, UNTYPED_RETYPE), 0, RT_TCB, 0);
         let sc_m = invoke3(inv(ut_m, UNTYPED_RETYPE), 9 * FRAME_SIZE_4K, RT_SC, 0);
         check(tcb_m != u64::MAX && sc_m != u64::MAX, "bindrun_rights_objects");
@@ -3438,7 +3470,7 @@ unsafe fn main() -> ! {
         //      stores/loads, we PROTECT RO -> write #PF -> restore RW -> retry.
         let (vs_h, t_h) = make_vspace_task(mc::HUGEDP);
         check(t_h != u64::MAX && t_h != 0, "huge_dp_task_create");
-        let uth = invoke1(inv_root(UNTYPED_CREATE), 512);
+        let uth = alloc_untyped(512);
         let hf = invoke4(inv(uth, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_2M, 0);
         check(hf != u64::MAX, "huge_dp_frame");
         check(invoke3(inv(vs_h, VSPACE_MAP), hf, arch::TEST_VA, R_READ | R_WRITE) == 0, "huge_dp_map");
@@ -3483,7 +3515,7 @@ unsafe fn main() -> ! {
         {
             let (vs_f, t_f) = make_vspace_task(mc::HUGEWRITE);
             check(t_f != u64::MAX && t_f != 0, "huge_fresh_task_create");
-            let utf = invoke1(inv_root(UNTYPED_CREATE), 512);
+            let utf = alloc_untyped(512);
             let hff = invoke4(inv(utf, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_2M, 0);
             check(hff != u64::MAX, "huge_fresh_frame");
             check(invoke3(inv(vs_f, VSPACE_MAP), hff, arch::FRESH_HUGE_VA, R_READ | R_WRITE) == 0,

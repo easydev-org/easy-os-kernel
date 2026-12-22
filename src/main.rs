@@ -72,9 +72,6 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     // ---- M2b: physical frame allocator + kernel heap ----
     serial::write_str("[mk] M2b: physical page allocator + heap\n");
     pmm::init(start_info);
-    // Carve a boot untyped pool (root-task memory) for kernel-internal image
-    // regions, so boot allocation is untyped-backed rather than ad-hoc.
-    object::init_boot_untyped(65536); // 256 MiB boot pool (boot image regions only)
     pmm::report();
     // The bootloader set up a fixed 1 GiB identity map. Now that PMM knows the real
     // RAM extent, extend the LIVE boot CR3 to cover all managed RAM (> 1 GiB), so
@@ -173,83 +170,31 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     // desktop in a manifest and let ring-3 init activate it (never returns).
 
     {
-        // Product kernel: load the bootstrap image from a PVH boot module (qemu
-        // `-initrd`, or any PVH bootloader-provided module) and run it. The kernel
-        // embeds NO user programs; the bootstrap (init) then loads all services
-        // from the rootfs. This is the Linux/Genode/seL4 model: kernel is just the
-        // kernel; userland arrives as a separate module.
+        // Product kernel: spawn the bootstrap image from a PVH boot module
+        // (qemu `-initrd`, or any PVH bootloader-provided module). The kernel
+        // embeds NO user programs. The bootstrap (init) gets:
+        //   * one Untyped capability covering all RAM the kernel does not keep
+        //     for itself (seL4: all memory comes from untyped caps),
+        //   * a Root capability (kernel-root invocations),
+        //   * the boot archive as a SharedRegion (cpio initramfs only),
+        //   * a read-only bootinfo page at user::STARTUP_VA describing them.
         serial::write_str("[mk] product boot: loading bootstrap from PVH module\n");
         match bootstrap_mod {
             Some((paddr, size)) => {
-                let size = size as usize;
                 serial::write_str("[mk]   bootstrap module paddr=");
                 serial::write_hex(paddr);
                 serial::write_str(" size=");
                 serial::write_u64(size as u64);
                 serial::write_str("\n");
-                // The module is a standard CPIO (newc) initramfs — the same format
-                // the Linux kernel and seL4's elfloader use — or a raw ELF for the
-                // minimal "boot one program" case. CPIO is a flat self-describing
-                // record stream (no filesystem); the kernel only walks records to
-                // locate the root-task ELF. All other files are extracted by
-                // bootinit in userspace from the same archive. The kernel knows no
-                // filesystem format.
-                let is_fs = crate::cpio_ro::is_fs(paddr, size);
-                let init_img: Option<(*const u8, usize)> = if is_fs {
-                    serial::write_str("[mk]   cpio initramfs; locating /init\n");
-                    crate::cpio_ro::find_init(paddr, size)
-                } else {
-                    Some((paddr as *const u8, size))
-                };
-                let archive = is_fs;
-                match init_img {
-                    Some((ptr, len)) => {
-                        let img = unsafe { core::slice::from_raw_parts(ptr, len) };
-                        match sched::spawn(img) {
-                            Some(t) => {
-                                serial::write_str("[mk]   spawned root task init tid=");
-                                serial::write_u32(t as u32);
-                                serial::write_str("\n");
-                                // seL4 model: hand the root task the boot image(s) and
-                                // nothing else. For an archive (easyfs/cpio) copy it
-                                // into a SharedRegion granted to init so init parses it
-                                // and loads blk/fs/etc. itself — in userspace.
-                                if archive {
-                                    // Layout the granted region as: [u64 module_size][archive bytes].
-                                    // bootinit reads the exact byte length from offset 0 (a CPIO
-                                    // archive is self-terminating, but the mapped region is
-                                    // page-rounded, so the length lets bootinit bound its walk
-                                    // without knowing page counts or guessing).
-                                    let pages = (size + 8 + 4095) / 4096;
-                                    if let Some(rgn) = object::create_region(pages) {
-                                        if let Some((phys, _)) = object::region_info(rgn) {
-                                            unsafe {
-                                                core::ptr::write_unaligned(phys as *mut u64, size as u64);
-                                                core::ptr::copy_nonoverlapping(paddr as *const u8, (phys + 8) as *mut u8, size);
-                                            }
-                                            let _ = sched::give_cap(t, ObjKind::SharedRegion(rgn), Rights::READ | Rights::WRITE, 0);
-                                            serial::write_str("[mk]   granted boot archive region to init (size@0)\n");
-                                        }
-                                    }
-                                }
-                                // seL4 model: NO endpoint numbers. Mint real Endpoint
-                                // OBJECTS and grant bootinit caps to them, in a fixed
-                                // order (nth). bootinit discovers them via
-                                // find_endpoint_nth(k) and forwards caps by objid.
-                                //   nth0=blk_req nth1=blk_rep nth2=fs_req nth3=fs_rep nth4=init_ctl
-                                for _ in 0..5 {
-                                    if let Some(id) = object::create(object::ObjType::Endpoint) {
-                                        let _ = sched::give_cap(t, ObjKind::Endpoint(id), Rights::SEND | Rights::RECV | Rights::GRANT, 0);
-                                    }
-                                }
-                                serial::write_str("[mk]   granted root task service endpoint caps\n");
-                                sched::set_persistent();
-                                sched::run();
-                            }
-                            None => serial::write_str("[mk] PANIC: bootstrap is not a loadable ELF\n"),
+                match crate::boot_task::spawn_root_task(paddr, size) {
+                    Some((t, archive)) => {
+                        if crate::boot_task::grant_root_caps(t, archive, paddr, size) {
+                            sched::set_persistent();
+                            sched::run();
                         }
+                        serial::write_str("[mk] PANIC: root capabilities grant failed\n");
                     }
-                    None => serial::write_str("[mk] PANIC: initramfs has no /init\n"),
+                    None => serial::write_str("[mk] PANIC: bootstrap is not a loadable ELF\n"),
                 }
             }
             None => {

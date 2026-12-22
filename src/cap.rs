@@ -66,6 +66,11 @@ pub enum ObjKind {
     /// An IRQ handler capability (seL4 IRQHandler): authority over one IRQ
     /// line; a Notification can be bound to it to receive that IRQ.
     IrqHandler(u64),
+    /// Kernel root capability: authorizes the kernel-root invocation methods
+    /// (IRQControl_Get, platform device enumeration, system queries). Replaces
+    /// the old magic slot 0xffffffff: a task can only issue root invocations
+    /// if it was explicitly granted this capability.
+    Root,
 }
 
 #[derive(Clone, Copy)]
@@ -107,7 +112,7 @@ impl ObjKind {
             ObjKind::CNode(x) => x == id,
             ObjKind::IrqHandler(x) => x == id,
             ObjKind::Frame(x) => x == id,
-            ObjKind::ClockPage | ObjKind::Empty => false,
+            ObjKind::ClockPage | ObjKind::Root | ObjKind::Empty => false,
         }
     }
 }
@@ -589,6 +594,18 @@ impl CapTable {
             self.reindex();
         }
         true
+    }
+
+    /// Find the first capability of kind `Root` (used when a kernel spawn
+    /// helper copies the parent's root authority to a child task).
+    pub fn find_root(&self) -> Option<Cap> {
+        let cap = self.capacity();
+        for i in 0..cap {
+            if let Some(c) = self.get(i) {
+                if matches!(c.kind, ObjKind::Root) { return Some(c); }
+            }
+        }
+        None
     }
 
     #[inline]

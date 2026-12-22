@@ -247,6 +247,50 @@ pub fn free_frame(addr: u64) {
     unlock();
 }
 
+/// Largest contiguous run of free frames: (base physical address, frame count).
+/// Used by the boot path to hand bulk memory to the root task as Untyped.
+pub fn largest_free_run() -> Option<(u64, usize)> {
+    lock();
+    let mut best = (0usize, 0usize, 0usize); // (start, len, running)
+    let (mut run_len, mut run_start) = (0usize, 0usize);
+    unsafe {
+        let cap = BITMAP.cap_frames;
+        for f in 0..cap {
+            if !bit_get(f) {
+                if run_len == 0 { run_start = f; }
+                run_len += 1;
+                if run_len > best.1 { best = (run_start, run_len, 0); }
+            } else {
+                run_len = 0;
+            }
+        }
+    }
+    unlock();
+    if best.1 == 0 { None } else { Some(((best.0 * FRAME_SIZE) as u64, best.1)) }
+}
+
+/// Claim `count` frames starting at frame index `first` (mark used, account).
+/// Refuses if any frame in the range is not free. Returns false otherwise.
+pub fn take_run(first: usize, count: usize) -> bool {
+    lock();
+    let mut ok = true;
+    unsafe {
+        let cap = BITMAP.cap_frames;
+        if first + count > cap { ok = false; }
+        if ok {
+            for f in first..first + count {
+                if bit_get(f) { ok = false; break; }
+            }
+        }
+        if ok {
+            for f in first..first + count { bit_set(f); }
+            BITMAP.free -= count;
+        }
+    }
+    unlock();
+    ok
+}
+
 pub fn stats() -> (usize, usize) {
     unsafe { (BITMAP.free, BITMAP.total) }
 }

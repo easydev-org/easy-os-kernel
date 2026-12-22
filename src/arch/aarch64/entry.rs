@@ -370,7 +370,6 @@ pub extern "C" fn kmain_arm() -> ! {
         crate::pmm::init(0);
         crate::pmm::report();
         crate::clock::init(100);
-        crate::object::init_boot_untyped(65536);
         // Platform (virtio-mmio) description from the boot DTB (qemu pins it at
         // 0x4800_0000): a ring-3 driver requests a Device cap for a slot.
         crate::platform::set_dtb(0x4800_0000);

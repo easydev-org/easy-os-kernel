@@ -792,6 +792,44 @@ pub fn create_untyped(pages: usize) -> Option<u64> {
     None
 }
 
+/// The boot untyped: the single Untyped object covering all RAM the kernel
+/// gives to the root task at boot (seL4: all memory comes from untyped caps).
+static mut BOOT_UNTYPED_ID: u64 = 0;
+
+/// Create the boot untyped over the physical range `[base, base + bytes)` which
+/// the caller has ALREADY claimed from the PMM (pmm::take_run). The kernel's
+/// own PMM pool is the complement of this range. Returns the object id.
+pub fn create_boot_untyped(base: u64, bytes: u64) -> Option<u64> {
+    if base == 0 || bytes == 0 || bytes % pmm::FRAME_SIZE as u64 != 0 { return None; }
+    let pages = (bytes / pmm::FRAME_SIZE as u64) as usize;
+    unsafe {
+        reserve_one_obj();
+        for i in FreeObjSlots::new() {
+            if !(*objs())[i].live {
+                (*ubits())[i] = alloc::vec![0u64; (pages + 63) / 64];
+                (*objs())[i] = Entry {
+                    live: true,
+                    ty: ObjType::Untyped,
+                    frame: base,
+                    mmio_base: 0,
+                    mmio_len: bytes,
+                    pending: 0,
+                    waiter: -1, bound_tcb: -1,
+                    irq: 255,
+                    from_untyped: false,
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                let id = OBJ_ID_BASE + (i as u64) + 1;
+                BOOT_UNTYPED_ID = id;
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+/// Object id of the boot untyped (0 before boot_init_untyped runs).
+pub fn boot_untyped_id() -> u64 { unsafe { BOOT_UNTYPED_ID } }
+
 /// (base, total bytes) of an untyped region, or None.
 pub fn untyped_info(id: u64) -> Option<(u64, u64)> {
     match idx(id) {
@@ -1909,7 +1947,7 @@ pub fn frame_refs(frame_id: u64) -> u32 {
 pub fn untyped_split(parent_id: u64, offset: u64, pages: usize) -> Option<u64> {
     let (base, len) = untyped_info(parent_id)?;
     let bytes = (pages * pmm::FRAME_SIZE) as u64;
-    if pages == 0 || pages > 256
+    if pages == 0 || pages > 4096
         || offset % pmm::FRAME_SIZE as u64 != 0
         || offset + bytes > len
     {

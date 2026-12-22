@@ -856,7 +856,7 @@ pub const BLK_PARK: u8 = 7; // blocked in thread::park()
 
 /// Spawn a child of `parent` from an ELF image. Returns the new tid.
 pub fn spawn_child(parent: usize, image: &[u8]) -> Option<usize> {
-    let tid = spawn(image)?;
+    let tid = spawn_opts_parent(parent, image, true)?;
     {
         let _l = crate::sync::SCHED.lock();
         task_mut(tid).parent = parent as i16;
@@ -869,7 +869,7 @@ pub fn spawn_child(parent: usize, image: &[u8]) -> Option<usize> {
 /// plain `spawn_suspended` path does NOT set `parent`, so a suspended-spawned task
 /// could never be waited on; init and the name registry rely on this.
 pub fn spawn_child_suspended(parent: usize, image: &[u8]) -> Option<usize> {
-    let tid = spawn_suspended(image)?;
+    let tid = spawn_opts_parent(parent, image, false)?;
     {
         let _l = crate::sync::SCHED.lock();
         task_mut(tid).parent = parent as i16;
@@ -1172,6 +1172,7 @@ pub fn thread_create(parent: usize, entry: u64, stack_top: u64, arg: u64) -> Opt
     let (kphys, ktop) = alloc_kstack().expect("kstack alloc");
     init_task_kstack(t, kphys, ktop);
     t.caps.mint(ObjKind::ClockPage, Rights::READ, 0);
+    inherit_root_cap(t, parent);
     rq_enqueue_locked(tid);
     Some(tid)
 }
@@ -1202,6 +1203,7 @@ pub fn create_task_in_space(parent: usize, root: u64, entry: u64, stack_top: u64
     let (kphys, ktop) = alloc_kstack().expect("kstack alloc");
     init_task_kstack(t, kphys, ktop);
     t.caps.mint(ObjKind::ClockPage, Rights::READ, 0);
+    inherit_root_cap(t, parent);
     // Make the read-only clock page available in the task's VSpace (idempotent;
     // a VSpace created by a server via OBJ_CREATE does not get it automatically).
     crate::clock::map_into(root);
@@ -1259,6 +1261,20 @@ pub fn set_task_space(tid: usize, root: u64) {
     crate::clock::map_into(root);
 }
 
+/// Copy the parent's Root capability into a freshly created task's table.
+/// Kernel-root invocation methods are authorized by this capability only; a
+/// child task gets it if and only if its creator holds it (seL4: no ambient
+/// authority). The capability instance keeps the parent's global `id`, so a
+/// revoke on the parent's Root cap removes it in every descendant too.
+pub const ROOT_CAP_SLOT: usize = 1;
+
+pub(crate) fn inherit_root_cap(t: &mut Task, parent: usize) {
+    if parent == 0 || parent >= MAX_TASKS { return; }
+    if let Some(c) = task(parent).caps.find_root() {
+        let _ = t.caps.mint_at(ROOT_CAP_SLOT, ObjKind::Root, c.rights, c.badge, c.id);
+    }
+}
+
 pub fn spawn_from_segments(parent: usize, entry: u64, stack_top: u64, segs: &[Seg]) -> Option<usize> {
     let (pml4) = crate::user::build_from_segments(segs, stack_top)?;
     let _l = crate::sync::SCHED.lock();
@@ -1276,6 +1292,7 @@ pub fn spawn_from_segments(parent: usize, entry: u64, stack_top: u64, segs: &[Se
     let (kphys, ktop) = alloc_kstack().expect("kstack alloc");
     init_task_kstack(t, kphys, ktop);
     t.caps.mint(ObjKind::ClockPage, Rights::READ, 0);
+    inherit_root_cap(t, parent);
     rq_enqueue_locked(tid);
     Some(tid)
 }
@@ -1306,7 +1323,8 @@ pub fn start_task(tid: usize) -> bool {
     true
 }
 
-fn spawn_opts(image: &[u8], run: bool) -> Option<usize> {
+fn spawn_opts(image: &[u8], run: bool) -> Option<usize> { spawn_opts_parent(0, image, run) }
+fn spawn_opts_parent(parent: usize, image: &[u8], run: bool) -> Option<usize> {
     let (pml4, entry) = user::build(image)?;
     let _l = crate::sync::SCHED.lock();
     let tid = alloc_task_slot_locked()?;
@@ -1324,6 +1342,7 @@ fn spawn_opts(image: &[u8], run: bool) -> Option<usize> {
     init_task_kstack(t, kphys, ktop);
     // Every task gets a READ-only capability to the shared clock page.
     t.caps.mint(ObjKind::ClockPage, Rights::READ, 0);
+    inherit_root_cap(t, parent);
     if run {
         rq_enqueue_locked(tid);
     }
@@ -1334,6 +1353,23 @@ pub fn spawn_with_arg(image: &[u8], start_arg: u64) -> Option<usize> { let tid =
 pub fn give_cap(tid: usize, kind: ObjKind, rights: Rights, badge: u64) -> Option<usize> {
     task_mut(tid).caps.mint(kind, rights, badge)
 }
+
+/// Grant a capability at an explicit slot (boot/ABI-fixed slots).
+pub fn give_cap_at(tid: usize, slot: usize, kind: ObjKind, rights: Rights, badge: u64) -> Option<usize> {
+    if task_mut(tid).caps.mint_at(slot, kind, rights, badge, 0) { Some(slot) } else { None }
+}
+
+/// Map a kernel-owned physical frame into task `tid`'s address space at `va`
+/// read-only user-accessible (used for the read-only bootinfo page).
+pub fn map_ro_page(tid: usize, va: u64, frame_pa: u64) {
+    let cr3 = task(tid).cr3;
+    if cr3 != 0 {
+        crate::arch::map_page(cr3, va, frame_pa, crate::arch::map::READ | crate::arch::map::USER | crate::arch::map::EXEC);
+    }
+}
+
+/// The address space root (PML4/satp root) of a task.
+pub fn task_space_root(tid: usize) -> u64 { task(tid).cr3 }
 
 /// Spawn a task that RUNS UNDER a user-minted TCB + SchedContext object: it records
 /// the retyped TCB object id (tcb_obj) and adopts the retyped SC's budget/period as

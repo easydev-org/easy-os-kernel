@@ -652,57 +652,12 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
 fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
     let raw_slot = a0 & 0xffff_ffff;
     let method = (a0 >> 32) as u32;
+    // seL4 model: there is no magic "root slot". Every invocation names a real
+    // capability; kernel-root methods (IRQControl_Get, platform enumeration,
+    // system queries) are invoked on a `Root` capability explicitly granted at
+    // boot and delegatable like any other capability.
     if raw_slot == 0xffff_ffff {
-        return match method {
-
-            CAP_M_FIND => op(tid, OP_CAP_FIND, a1, a2, a3, 0, 0),
-            CAP_M_LAST => op(tid, OP_CAP_LAST, 0, 0, 0, 0, 0),
-            CAP_M_COUNT => op(tid, OP_CAP_COUNT, 0, 0, 0, 0, 0),
-            // Forward both argument words: a1 = selector (0 read / 1 write),
-            // a2 = MSR (or packed msr|value<<32 for write), a3 = value (writes).
-            OBJ_M_MSR => op(tid, OP_MSR, a1, a2, a3, 0, 0),
-            UNTYPED_M_CREATE => op(tid, OP_UNTYPED_CREATE, a1, 0, 0, 0, 0),
-            VCPU_M_CREATE => op(tid, OP_VCPU_CREATE, 0, 0, 0, 0, 0),
-            DEVICE_M_PLATFORM => op(tid, OP_PLATFORM_DEVICE, a1, 0, 0, 0, 0),
-            REGION_M_CREATE => op(tid, OP_REGION_CREATE, a1, a2, a3, 0, 0),
-            TCB_M_THREAD_CREATE => op(tid, OP_THREAD_CREATE, a1, a2, a3, 0, 0),
-            TCB_M_THREAD_PARK => op(tid, OP_THREAD_PARK, 0, 0, 0, 0, 0),
-            TCB_M_THREAD_UNPARK => op(tid, OP_THREAD_UNPARK, a1, 0, 0, 0, 0),
-            TCB_M_TASK_CREATE => op(tid, OP_TASK_CREATE, a1, a2, a3, a4, 0),
-            TCB_M_SPAWN_SUSPEND => op(tid, OP_SPAWN_SUSPEND, a1, a2, 0, 0, 0),
-            TCB_M_TASK_START => op(tid, OP_TASK_START, a1, 0, 0, 0, 0),
-            TCB_M_TASK_ALIVE => op(tid, OP_TASK_ALIVE, a1, 0, 0, 0, 0),
-            TCB_M_TASK_STATE => op(tid, OP_TASK_STATE, a1, 0, 0, 0, 0),
-            TCB_M_TASK_KILL => op(tid, OP_TASK_KILL, a1, 0, 0, 0, 0),
-            TCB_M_TASK_RESUME => op(tid, OP_TASK_RESUME, a1, 0, 0, 0, 0),
-            TCB_M_FAULT_INFO => op(tid, OP_FAULT_INFO, a1, a2, 0, 0, 0),
-            TCB_M_CREATE => op(tid, OP_TCB_CREATE, a1, a2, a3, a4, 0),
-            TCB_M_SET_TLS => op(tid, OP_TCB_SET_TLS, a1, a2, 0, 0, 0),
-            TCB_M_RESUME => op(tid, OP_TCB_RESUME, a1, 0, 0, 0, 0),
-            TCB_M_SET_SPACE => op(tid, OP_TCB_SET_SPACE, a1, a2, 0, 0, 0),
-            TCB_M_READ_REGS => op(tid, OP_TCB_READ_REGS, a1, a2, a3, 0, 0),
-            TCB_M_WRITE_REGS => op(tid, OP_TCB_WRITE_REGS, a1, a2, a3, 0, 0),
-            TCB_M_GET_TLS => op(tid, OP_TCB_GET_TLS, a1, 0, 0, 0, 0),
-            TCB_M_SET_DELEGATE => op(tid, OP_TCB_SET_DELEGATE, a1, a2, 0, 0, 0),
-            TCB_M_TASK_EXIT_CODE => op(tid, OP_TCB_TASK_EXIT_CODE, a1, 0, 0, 0, 0),
-            TCB_M_MAP_INTO => op(tid, OP_MAP_INTO, a1, a2, a3, 0, 0),
-            TCB_M_SPAWN => op(tid, OP_SPAWN, a1, a2, 0, 0, 0),
-            TCB_M_SET_PRIORITY => op(tid, OP_SET_PRIORITY, a1, a2, 0, 0, 0),
-            TCB_M_SET_SCHED_CONTEXT => op(tid, OP_SET_SCHED_CONTEXT, a1, a2, a3, 0, 0),
-            TCB_M_TICKS_RUN => op(tid, OP_TICKS_RUN, a1, 0, 0, 0, 0),
-            TCB_M_DISABLE_FPU => op(tid, OP_DISABLE_FPU, 0, 0, 0, 0, 0),
-            TCB_M_SET_AFFINITY => op(tid, OP_SET_AFFINITY, a1, a2, 0, 0, 0),
-            TCB_M_CPU_COUNT => op(tid, OP_CPU_COUNT, 0, 0, 0, 0, 0),
-            TCB_M_CORE_ID => op(tid, OP_CORE_ID, 0, 0, 0, 0, 0),
-            TCB_M_SAVE_CALLER => op(tid, OP_SAVE_CALLER, a1, 0, 0, 0, 0),
-            TCB_M_SET_FAULT_ENDPOINT => op(tid, OP_SET_FAULT_ENDPOINT, a1, a2, 0, 0, 0),
-            TCB_M_SET_TIMEOUT_ENDPOINT => op(tid, OP_SET_TIMEOUT_ENDPOINT, a1, a2, 0, 0, 0),
-            TCB_M_SC_REMAINING => op(tid, OP_TCB_SC_REMAINING, a1, 0, 0, 0, 0),
-            TCB_M_SET_MCP => op(tid, OP_SET_MCP, a1, a2, 0, 0, 0),
-            TCB_M_GET_MCP => op(tid, OP_GET_MCP, a1, 0, 0, 0, 0),
-            IRQ_M_GET => op(tid, OP_IRQ_HANDLER_GET, a1, 0, 0, 0, 0),
-            _ => unknown_method(method),
-        };
+        return u64::MAX;
     }
     let slot = raw_slot as usize;
     let kind = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
@@ -725,7 +680,54 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         _ => {}
     }
     match (kind, method) {
-
+        // ---- Kernel root capability: all former root-slot methods ----
+        (crate::cap::ObjKind::Root, CAP_M_FIND) => op(tid, OP_CAP_FIND, a1, a2, a3, 0, 0),
+        (crate::cap::ObjKind::Root, CAP_M_LAST) => op(tid, OP_CAP_LAST, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, CAP_M_COUNT) => op(tid, OP_CAP_COUNT, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, OBJ_M_MSR) => op(tid, OP_MSR, a1, a2, a3, 0, 0),
+        (crate::cap::ObjKind::Root, VCPU_M_CREATE) => op(tid, OP_VCPU_CREATE, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, DEVICE_M_PLATFORM) => op(tid, OP_PLATFORM_DEVICE, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, REGION_M_CREATE) => op(tid, OP_REGION_CREATE, a1, a2, a3, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_THREAD_CREATE) => op(tid, OP_THREAD_CREATE, a1, a2, a3, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_THREAD_PARK) => op(tid, OP_THREAD_PARK, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_THREAD_UNPARK) => op(tid, OP_THREAD_UNPARK, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_TASK_CREATE) => op(tid, OP_TASK_CREATE, a1, a2, a3, a4, 0),
+        (crate::cap::ObjKind::Root, TCB_M_SPAWN_SUSPEND) => op(tid, OP_SPAWN_SUSPEND, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_TASK_START) => op(tid, OP_TASK_START, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_TASK_ALIVE) => op(tid, OP_TASK_ALIVE, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_TASK_STATE) => op(tid, OP_TASK_STATE, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_TASK_KILL) => op(tid, OP_TASK_KILL, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_TASK_RESUME) => op(tid, OP_TASK_RESUME, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_FAULT_INFO) => op(tid, OP_FAULT_INFO, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_CREATE) => op(tid, OP_TCB_CREATE, a1, a2, a3, a4, 0),
+        (crate::cap::ObjKind::Root, TCB_M_SET_TLS) => op(tid, OP_TCB_SET_TLS, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_RESUME) => op(tid, OP_TCB_RESUME, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_SET_SPACE) => op(tid, OP_TCB_SET_SPACE, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_READ_REGS) => op(tid, OP_TCB_READ_REGS, a1, a2, a3, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_WRITE_REGS) => op(tid, OP_TCB_WRITE_REGS, a1, a2, a3, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_GET_TLS) => op(tid, OP_TCB_GET_TLS, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_SET_DELEGATE) => op(tid, OP_TCB_SET_DELEGATE, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_TASK_EXIT_CODE) => op(tid, OP_TCB_TASK_EXIT_CODE, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_MAP_INTO) => op(tid, OP_MAP_INTO, a1, a2, a3, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_SPAWN) => op(tid, OP_SPAWN, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_SET_PRIORITY) => op(tid, OP_SET_PRIORITY, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_SET_SCHED_CONTEXT) => op(tid, OP_SET_SCHED_CONTEXT, a1, a2, a3, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_TICKS_RUN) => op(tid, OP_TICKS_RUN, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_DISABLE_FPU) => op(tid, OP_DISABLE_FPU, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_SET_AFFINITY) => op(tid, OP_SET_AFFINITY, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_CPU_COUNT) => op(tid, OP_CPU_COUNT, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_CORE_ID) => op(tid, OP_CORE_ID, 0, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_SAVE_CALLER) => op(tid, OP_SAVE_CALLER, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_SET_FAULT_ENDPOINT) => op(tid, OP_SET_FAULT_ENDPOINT, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_SET_TIMEOUT_ENDPOINT) => op(tid, OP_SET_TIMEOUT_ENDPOINT, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_SC_REMAINING) => op(tid, OP_TCB_SC_REMAINING, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_SET_MCP) => op(tid, OP_SET_MCP, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_GET_MCP) => op(tid, OP_GET_MCP, a1, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Root, IRQ_M_GET) => op(tid, OP_IRQ_HANDLER_GET, a1, 0, 0, 0, 0),
+        // UNTYPED_CREATE is intentionally NOT available: all memory reaches
+        // tasks solely through the boot untyped capability (split only).
+        (crate::cap::ObjKind::Root, _) => unknown_method(method),
+        (crate::cap::ObjKind::Tcb(_), TCB_M_CONFIGURE) => op(tid, OP_TCB_CONFIGURE, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_CONFIGURE) => op(tid, OP_TCB_CONFIGURE, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_BIND_RUN) => op(tid, OP_TCB_BIND_RUN, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_CREATE_THREAD) => op(tid, OP_TCB_CREATE_THREAD, slot as u64, a1, a2, 0, 0),
@@ -2259,6 +2261,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                     ObjKind::Vcpu(_) => 12,
                     ObjKind::ClockPage => 13,
                     ObjKind::IrqHandler(_) => 14,
+                    ObjKind::Root => 16,
                 },
                 None => 0,
             }
@@ -2417,7 +2420,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         | crate::cap::ObjKind::Reply(x)
                         | crate::cap::ObjKind::CNode(x)
                         | crate::cap::ObjKind::IrqHandler(x) => x,
-                        crate::cap::ObjKind::ClockPage => u64::MAX,
+                        crate::cap::ObjKind::ClockPage | crate::cap::ObjKind::Root => u64::MAX,
                     },
                     None => u64::MAX,
                 },
