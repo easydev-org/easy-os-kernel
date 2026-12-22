@@ -395,10 +395,12 @@ static mut IDLE_CR3: [u64; MAX_CORES] = [0; MAX_CORES];
 /// regardless of domain). Domain bits advance only on timer ticks, via a
 /// per-image schedule of 8 domain slots (seL4 `sched_domain_schedule`).
 pub const MAX_DOMAINS: usize = 16;
-static mut SCHED_DOMAIN: i16 = -1; // -1 = domain scheduling disabled
-static mut DOMAIN_SCHEDULE: [u8; 16] = [0; 16];
+/// Current domain per core (-1 = domain scheduling disabled). Each core
+/// advances its own position in the shared schedule on its timer tick.
+static mut SCHED_DOMAIN: [i16; MAX_CORES] = [-1; MAX_CORES];
+static mut DOMAIN_SCHEDULE: [u8; MAX_DOMAINS] = [0; MAX_DOMAINS];
 static mut DOMAIN_SCHEDULE_LEN: usize = 0;
-static mut DOMAIN_SCHEDULE_IDX: usize = 0;
+static mut DOMAIN_SCHEDULE_IDX: [usize; MAX_CORES] = [0; MAX_CORES];
 
 static AP_READY: [Pad64<core::sync::atomic::AtomicBool>; MAX_CORES] = [
     const { Pad64(core::sync::atomic::AtomicBool::new(false)) }, const { Pad64(core::sync::atomic::AtomicBool::new(false)) },
@@ -1086,7 +1088,7 @@ fn rq_pop_locked(core: usize) -> usize {
                 if t < MAX_TASKS {
                     let dom = task(t).domain;
                     if dom != 0xFF {
-                        let cur =  { SCHED_DOMAIN };
+                        let cur =  { SCHED_DOMAIN[c & (MAX_CORES - 1)] };
                         if cur >= 0 && dom as i16 != cur { continue; }
                     }
                 }
@@ -1131,7 +1133,7 @@ fn pick_next(from: usize) -> usize {
     // through to `from` (which would run the interrupted/current task past its
     // slice). The caller (`run()`'s idle path) will wait for the next domain
     // tick to advance the schedule.
-    if unsafe { SCHED_DOMAIN } >= 0 && rq_has_runnable_locked(me as usize) {
+    if unsafe { SCHED_DOMAIN[me as usize & (MAX_CORES - 1)] } >= 0 && rq_has_runnable_locked(me as usize) {
         return 0;
     }
     let idle_kctx = unsafe { IDLE_KCTX[crate::smp::this_cpu() & (MAX_CORES - 1)] };
@@ -1464,12 +1466,13 @@ pub fn schedule() {
 /// the timer tick path when a domain schedule is configured). Returns true if
 /// a reschedule is needed.
 pub fn domain_tick() -> bool {
+    let c = crate::smp::this_cpu() & (MAX_CORES - 1);
     unsafe {
-        if SCHED_DOMAIN < 0 || DOMAIN_SCHEDULE_LEN == 0 { return false; }
-        DOMAIN_SCHEDULE_IDX = (DOMAIN_SCHEDULE_IDX + 1) % DOMAIN_SCHEDULE_LEN;
-        let d = DOMAIN_SCHEDULE[DOMAIN_SCHEDULE_IDX];
-        if d as i16 == SCHED_DOMAIN { return false; }
-        SCHED_DOMAIN = d as i16;
+        if SCHED_DOMAIN[c] < 0 || DOMAIN_SCHEDULE_LEN == 0 { return false; }
+        DOMAIN_SCHEDULE_IDX[c] = (DOMAIN_SCHEDULE_IDX[c] + 1) % DOMAIN_SCHEDULE_LEN;
+        let d = DOMAIN_SCHEDULE[DOMAIN_SCHEDULE_IDX[c]];
+        if d as i16 == SCHED_DOMAIN[c] { return false; }
+        SCHED_DOMAIN[c] = d as i16;
         true
     }
 }
@@ -1482,9 +1485,10 @@ pub fn set_domain_schedule(domains: &[u8]) -> bool {
     unsafe {
         DOMAIN_SCHEDULE_LEN = domains.len();
         for i in 0..domains.len() { DOMAIN_SCHEDULE[i] = domains[i]; }
-        DOMAIN_SCHEDULE_IDX = 0;
-        if domains.is_empty() { SCHED_DOMAIN = -1; }
-        else { SCHED_DOMAIN = domains[0] as i16; }
+        for c in 0..MAX_CORES {
+            DOMAIN_SCHEDULE_IDX[c] = 0;
+            SCHED_DOMAIN[c] = if domains.is_empty() { -1 } else { domains[0] as i16 };
+        }
     }
     true
 }

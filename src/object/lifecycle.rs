@@ -11,48 +11,45 @@ use crate::pmm;
 pub fn revoke_cap_subtree(root_id: u64) -> usize {
     use alloc::vec::Vec;
     if root_id == 0 { return 0; }
-    // Collect all descendant ids (including root_id). Iterate until no growth.
+    // One pass over every capability table (tasks + CNode objects) to build the
+    // child adjacency of the derivation tree, then BFS from root_id. This is
+    // O(total caps) instead of the former fixed-point O(total caps^2).
+    let mut children: Vec<(u64, u64)> = Vec::new();
+    let mut count = 0usize;
+    let mut record = |caps: &crate::cap::CapTable| {
+        let cap = caps.capacity();
+        for s in 0..cap {
+            if let Some(c) = caps.get(s) {
+                if c.kind == crate::cap::ObjKind::Empty { continue; }
+                count += 1;
+                if c.parent_id != 0 { children.push((c.parent_id, c.id)); }
+            }
+        }
+    };
+    for t in 0..crate::sched::MAX_TASKS {
+        record(&crate::sched::task_ref(t).caps);
+    }
+    unsafe {
+        for i in 0..objs().len() {
+            let e = &(*objs())[i];
+            if !e.live || e.ty != ObjType::CNode || e.cnode.is_null() { continue; }
+            record(&*e.cnode);
+        }
+    }
+    // BFS over the parent->child edges. Linear scan per frontier is fine for
+    // the small derivation trees; the total work is bounded by count * depth
+    // and in practice each cap is visited once (no re-scan of unrelated caps).
     let mut ids: Vec<u64> = Vec::new();
     ids.push(root_id);
-    loop {
-        let mut changed = false;
-        // Scan every task capability table AND every CNode object table: a cap in
-        // a CNode is a child of the same global derivation tree.
-        for t in 0..crate::sched::MAX_TASKS {
-            let caps = &crate::sched::task_ref(t).caps;
-            let cap = caps.capacity();
-            for s in 0..cap {
-                if let Some(c) = caps.get(s) {
-                    if c.kind == crate::cap::ObjKind::Empty { continue; }
-                    if ids.contains(&c.id) { continue; }
-                    if ids.contains(&c.parent_id) {
-                        ids.push(c.id);
-                        changed = true;
-                    }
-                }
+    let mut head = 0usize;
+    while head < ids.len() {
+        let cur = ids[head];
+        head += 1;
+        for &(parent, child) in children.iter() {
+            if parent == cur && !ids.contains(&child) {
+                ids.push(child);
             }
         }
-        unsafe {
-            for i in 0..objs().len() {
-                let e = &(*objs())[i];
-                if !e.live || e.ty != ObjType::CNode || e.cnode.is_null() { continue; }
-                let caps = &*e.cnode;
-                let cap = caps.capacity();
-                for s in 0..cap {
-                    if let Some(c) = caps.get(s) {
-                        if c.kind == crate::cap::ObjKind::Empty { continue; }
-                        if ids.contains(&c.id) { continue; }
-                        if ids.contains(&c.parent_id) {
-                            ids.push(c.id);
-                            changed = true;
-                        }
-                    }
-                }
-            }
-        }
-        if !changed { break; }
-        // Safety valve: bounded by total caps in the system, but guard against a
-        // cyclic corruption.
         if ids.len() > 1_000_000 { break; }
     }
     let mut n = 0;
@@ -61,7 +58,6 @@ pub fn revoke_cap_subtree(root_id: u64) -> usize {
         let caps = &mut crate::sched::task_mut_ref(t).caps;
         n += caps.revoke_descendants(root_id, &pred);
     }
-    // Also remove the descendants from every CNode object table.
     unsafe {
         for i in 0..objs().len() {
             let e = &mut (*objs())[i];

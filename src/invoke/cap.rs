@@ -18,8 +18,11 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             n
         }
         OP_CAP_FIND => {
-            // rdi = kind_tag (0=endpoint,1=sharedpage,3=region,4=notif,5=device),
-            // rsi = id (u64::MAX = any object id), rdx = nth match to return (0-based).
+            // rdi = kind_tag: 0 endpoint, 1 sharedpage, 2 frame, 3 region,
+            // 4 notification, 5 device, 6 untyped, 7 tcb, 8 schedcontext,
+            // 9 vspace, 10 vcpu, 11 reply, 12 cnode, 13 irqhandler, 14 ept,
+            // 15 iommu, 16 pagetable, 17 root, 18 clockpage.
+            // rsi = id (u64::MAX = any object id), rdx = nth match (0-based).
             let tag = a0;
             let id = a1;
             let want_nth = a2 as usize;
@@ -29,12 +32,27 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             let cap = sched::task_mut_ref(tid).caps.capacity();
             for slot in 0..cap {
                 if let Some(c) = sched::task_mut_ref(tid).caps.get(slot) {
+                    use crate::cap::ObjKind as K;
                     let m = match (tag, c.kind) {
-                        (0, crate::cap::ObjKind::Endpoint(x)) => any || x == id,
-                        (1, crate::cap::ObjKind::SharedPage(x)) => any || x == id,
-                        (3, crate::cap::ObjKind::SharedRegion(x)) => any || x == id,
-                        (4, crate::cap::ObjKind::Notification(x)) => any || x == id,
-                        (5, crate::cap::ObjKind::Device(x)) => any || x == id,
+                        (0, K::Endpoint(x)) => any || x == id,
+                        (1, K::SharedPage(x)) => any || x == id,
+                        (2, K::Frame(x)) => any || x == id,
+                        (3, K::SharedRegion(x)) => any || x == id,
+                        (4, K::Notification(x)) => any || x == id,
+                        (5, K::Device(x)) => any || x == id,
+                        (6, K::Untyped(x)) => any || x == id,
+                        (7, K::Tcb(x)) => any || x == id,
+                        (8, K::SchedContext(x)) => any || x == id,
+                        (9, K::VSpace(x)) => any || x == id,
+                        (10, K::Vcpu(x)) => any || x == id,
+                        (11, K::Reply(x)) => any || x == id,
+                        (12, K::CNode(x)) => any || x == id,
+                        (13, K::IrqHandler(x)) => any || x == id,
+                        (14, K::Ept(x)) => any || x == id,
+                        (15, K::Iommu(x)) => any || x == id,
+                        (16, K::PageTable(x)) => any || x == id,
+                        (17, K::Root) => any || id == 0,
+                        (18, K::ClockPage) => any || id == 0,
                         _ => false,
                     };
                     if m {

@@ -31,6 +31,25 @@ pub(crate) unsafe fn run() {
     check(is_err(invoke4(inv(ep_n, CAP_COPY), me, R_SEND, 0, 220)), "cap_mint_occupied_slot_refused");
     let found_id = invoke3(inv_root(CAP_FIND), 0, ep_nid, 0);
     check(!is_err(found_id), "cap_find_by_objid");
+    // CAP_FIND covers every capability kind (kind tags 0..=18).
+    {
+        let fr = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+        let fr_id = invoke0(inv(fr, CAP_OBJID));
+        check(!is_err(fr) && invoke3(inv_root(CAP_FIND), 2, fr_id, 0) == fr, "cap_find_kind_frame");
+        let rgn_f = invoke3(inv_root(REGION_CREATE), 1, u64::MAX, 0);
+        let rgn_fid = invoke0(inv(rgn_f, CAP_OBJID));
+        check(!is_err(rgn_f) && invoke3(inv_root(CAP_FIND), 3, rgn_fid, 0) == rgn_f, "cap_find_kind_region");
+        let dev_f = invoke0(inv_root(DEVICE_PLATFORM));
+        check(!is_err(dev_f) && invoke3(inv_root(CAP_FIND), 5, invoke0(inv(dev_f, CAP_OBJID)), 0) == dev_f,
+              "cap_find_kind_device");
+        // Frame/region/device cleanups.
+        let _ = invoke0(inv(fr, CAP_DELETE));
+        let _ = invoke0(inv(rgn_f, CAP_DELETE));
+        let _ = invoke0(inv(dev_f, CAP_DELETE));
+        // ClockPage and Root are singleton caps at boot slots 0 and 1.
+        check(invoke3(inv_root(CAP_FIND), 18, 0, 0) == 0, "cap_find_kind_clock");
+        check(invoke3(inv_root(CAP_FIND), 17, 0, 0) == 1, "cap_find_kind_root");
+    }
 
 
     // 6a3) CNode object (seL4 CNode): a capability table owned by an object.
