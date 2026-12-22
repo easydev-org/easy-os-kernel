@@ -244,6 +244,9 @@ pub const VCPU_M_TRAPIO: u32 = 19;
 pub const VCPU_M_MSR_PASSTHRU: u32 = 20;
 pub const VCPU_M_SETMSRSHADOW: u32 = 21;
 pub const VCPU_M_FAULT_GPA: u32 = 22;
+pub const VCPU_M_SET_TCB: u32 = 23;
+pub const VCPU_M_GET_TCB: u32 = 24;
+pub const VCPU_M_INJECT_IRQ: u32 = 25;
 pub const OBJ_M_MSR: u32 = 43;
 
 // ---- Internal operation codes (dispatch targets of core syscalls + INVOKE) ----
@@ -254,6 +257,9 @@ pub const OP_SENDV: u64 = 55;
 pub const OP_RECVV: u64 = 56;
 pub const OP_RECVV_NB: u64 = 103;
 pub const OP_VCPU_FAULT_GPA: u64 = 216;
+pub const OP_VCPU_SET_TCB: u64 = 220;
+pub const OP_VCPU_GET_TCB: u64 = 221;
+pub const OP_VCPU_INJECT_IRQ: u64 = 222;
 pub const OP_VCPU_CREATE: u64 = 104;
 pub const OP_VCPU_VMWRITE: u64 = 105;
 pub const OP_VCPU_VMREAD: u64 = 106;
@@ -808,6 +814,9 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_MSR_PASSTHRU) => op(tid, OP_VCPU_MSR_PASSTHRU, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_SETMSRSHADOW) => op(tid, OP_VCPU_SETMSRSHADOW, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_FAULT_GPA) => op(tid, OP_VCPU_FAULT_GPA, slot as u64, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_SET_TCB) => op(tid, OP_VCPU_SET_TCB, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_GET_TCB) => op(tid, OP_VCPU_GET_TCB, slot as u64, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_INJECT_IRQ) => op(tid, OP_VCPU_INJECT_IRQ, slot as u64, a1, 0, 0, 0),
         _ => unknown_method(method),
     }
 }
@@ -2918,7 +2927,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 Some(id) => {
                     match unsafe { sched::task_mut_ref(tid).caps.mint(
                         crate::cap::ObjKind::Vcpu(id),
-                        crate::cap::Rights::READ | crate::cap::Rights::WRITE, 0) } {
+                        crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0) } {
                         Some(slot) => slot as u64,
                         None => u64::MAX,
                     }
@@ -2961,6 +2970,16 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::WRITE) => match crate::object::vcpu_handle(id) {
                         Some(h) => {
+                            // seL4 VCPU_SetTCB: the vCPU runs under its bound
+                            // TCB; only that TCB's task (or a caller holding
+                            // it) may run it. Unbound vCPUs run in the caller.
+                            let bound = crate::vmm::get_tcb(h).unwrap_or(0);
+                            if bound != 0 {
+                                let bt = crate::object::tcb_bound_tid(bound);
+                                if bt > 0 && (bt as usize) != tid && !may_control(tid, bt as usize) {
+                                    return u64::MAX;
+                                }
+                            }
                             let opt = crate::vmm::run(h);
                             if opt.is_none() { crate::serial::write_str("[mk]   RUN: run()=None\n"); }
                             opt.unwrap_or(u64::MAX)
@@ -2984,6 +3003,63 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                     _ => u64::MAX,
                 },
                 None => u64::MAX,
+            }
+        }
+        OP_VCPU_SET_TCB => {
+            // a0 = Vcpu cap slot (WRITE), a1 = caller's Tcb cap slot (or
+            // u64::MAX to unbind). seL4 VCPU_SetTCB: the vCPU runs under the
+            // bound TCB; a task that does not own the bound TCB cannot run it.
+            let slot = a0 as usize;
+            let vid = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::Vcpu(x) => x,
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            let tcb_id = if a1 == u64::MAX { 0 } else {
+                match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                    Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                        crate::cap::ObjKind::Tcb(x) => x,
+                        _ => return u64::MAX,
+                    },
+                    _ => return u64::MAX,
+                }
+            };
+            match crate::object::vcpu_handle(vid) {
+                Some(h) if crate::vmm::set_tcb(h, tcb_id) => 0,
+                _ => u64::MAX,
+            }
+        }
+        OP_VCPU_GET_TCB => {
+            let slot = a0 as usize;
+            let vid = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
+                    crate::cap::ObjKind::Vcpu(x) => x,
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            match crate::object::vcpu_handle(vid).and_then(|h| crate::vmm::get_tcb(h)) {
+                Some(0) => u64::MAX, // unbound
+                Some(t) => t,
+                None => u64::MAX,
+            }
+        }
+        OP_VCPU_INJECT_IRQ => {
+            // a0 = Vcpu cap slot (WRITE), a1 = vector (0 clears the pending
+            // injection). seL4 VCPU_InjectIRQ equivalent.
+            let slot = a0 as usize;
+            let vid = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::Vcpu(x) => x,
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            match crate::object::vcpu_handle(vid) {
+                Some(h) if crate::vmm::inject_irq(h, a1 as u8) => 0,
+                _ => u64::MAX,
             }
         }
         OP_VCPU_EXITINFO => {

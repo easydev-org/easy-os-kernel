@@ -190,11 +190,17 @@ pub struct Vcpu {
     pub guest_lstar: u64,
     pub guest_cstar: u64,
     pub guest_fmask: u64,
+    /// Guest FPU/XSAVE context: saved on VM-exit and restored on VM-entry so
+    /// guest x87/SSE/AVX state never leaks into the host task (and vice versa).
+    /// 64-byte aligned for xsave/xrstor (area size 1024).
+    pub fpu: [u8; 1024],
+    /// seL4 VCPU_SetTCB: the TCB object id this vCPU is bound to (0 = none).
+    pub bound_tcb: u64,
 }
 
 const MAX_VCPU: usize = 16;
 static mut VCPUS: [Vcpu; MAX_VCPU] = [const {
-    Vcpu { last_exit_reason: 0, last_exit_qual: 0, launched: 0, marker: 0, guest_rax: 0, vmcs_pa: 0, host_cr3: 0, vmcs_rev: 0, _pad: 0, io_bitmap_pa: 0, msr_bitmap_pa: 0, host_stack_pa: 0, live: 0, guest_esi: 0, guest_rbx: 0, guest_rcx: 0, guest_rdx: 0, guest_rsi: 0, guest_rdi: 0, guest_rbp: 0, guest_r8: 0, guest_r9: 0, guest_r10: 0, guest_r11: 0, guest_r12: 0, guest_r13: 0, guest_r14: 0, guest_r15: 0, guest_gs_base: 0, guest_kernel_gs: 0, guest_kernel_gs_seen: false, guest_fs_base: 0, guest_star: 0, guest_lstar: 0, guest_cstar: 0, guest_fmask: 0 }
+    Vcpu { last_exit_reason: 0, last_exit_qual: 0, launched: 0, marker: 0, guest_rax: 0, vmcs_pa: 0, host_cr3: 0, vmcs_rev: 0, _pad: 0, io_bitmap_pa: 0, msr_bitmap_pa: 0, host_stack_pa: 0, live: 0, guest_esi: 0, guest_rbx: 0, guest_rcx: 0, guest_rdx: 0, guest_rsi: 0, guest_rdi: 0, guest_rbp: 0, guest_r8: 0, guest_r9: 0, guest_r10: 0, guest_r11: 0, guest_r12: 0, guest_r13: 0, guest_r14: 0, guest_r15: 0, guest_gs_base: 0, guest_kernel_gs: 0, guest_kernel_gs_seen: false, guest_fs_base: 0, guest_star: 0, guest_lstar: 0, guest_cstar: 0, guest_fmask: 0, fpu: [0u8; 1024], bound_tcb: 0 }
 }; MAX_VCPU];
 
 fn cpuid_vmx() -> bool {
@@ -456,6 +462,7 @@ pub fn create() -> Option<u64> {
                     vmcs_rev: rev, _pad: 0, io_bitmap_pa: io_pa, msr_bitmap_pa: msr_pa,
                     host_stack_pa, live: 1, guest_esi: 0, guest_rbx: 0, guest_rcx: 0, guest_rdx: 0, guest_rsi: 0, guest_rdi: 0, guest_rbp: 0, guest_r8: 0, guest_r9: 0, guest_r10: 0, guest_r11: 0, guest_r12: 0, guest_r13: 0, guest_r14: 0, guest_r15: 0,
                     guest_gs_base: 0, guest_kernel_gs: 0, guest_kernel_gs_seen: false, guest_fs_base: 0, guest_star: 0, guest_lstar: 0, guest_cstar: 0, guest_fmask: 0,
+                    fpu: [0u8; 1024], bound_tcb: 0,
                 };
                 let id = i as u64;
                 // Trap only the MSRs the ring-3 VMM emulates; all others pass through natively so a
@@ -509,7 +516,7 @@ pub fn destroy(id: u64) -> bool {
             guest_rdi: 0, guest_rbp: 0, guest_r8: 0, guest_r9: 0, guest_r10: 0, guest_r11: 0,
             guest_r12: 0, guest_r13: 0, guest_r14: 0, guest_r15: 0, guest_gs_base: 0,
             guest_kernel_gs: 0, guest_kernel_gs_seen: false, guest_fs_base: 0, guest_star: 0,
-            guest_lstar: 0, guest_cstar: 0, guest_fmask: 0,
+            guest_lstar: 0, guest_cstar: 0, guest_fmask: 0, fpu: [0u8; 1024], bound_tcb: 0,
         };
         // Return the backing frames to the PMM (mirror create() allocations).
         let free_run = |pa: u64, pages: usize| {
@@ -691,6 +698,42 @@ pub fn set_guest_msr_shadow(id: u64, which: u32, val: u64) {
     }
 }
 
+/// Bind a TCB object id to this vCPU (seL4 VCPU_SetTCB). 0 unbinds.
+pub fn set_tcb(id: u64, tcb_id: u64) -> bool {
+    match vcpu(id) { Some(v) => { v.bound_tcb = tcb_id; true } None => false }
+}
+pub fn get_tcb(id: u64) -> Option<u64> { vcpu(id).map(|v| v.bound_tcb) }
+
+/// Inject an interrupt/exception into the guest at the next VM-entry
+/// (seL4 VCPU_InjectIRQ / KVM_SET_VCPU_EVENTS): programs VM-entry
+/// interruption-information field (0x4016) with the vector as an external
+/// interrupt (type 0), or clears it when `vector == 0`.
+pub fn inject_irq(id: u64, vector: u8) -> bool {
+    match vcpu(id) {
+        Some(v) => {
+            if !load_vmcs(v) { return false; }
+            if vector == 0 { vmwrite(0x4016, 0); }
+            else { vmwrite(0x4016, 0x8000_0000u64 | (vector as u64)); }
+            true
+        }
+        None => false,
+    }
+}
+
+/// Save the current (host task) FPU/XSAVE state into `buf` (64-byte aligned).
+unsafe fn fpu_save(buf: *mut u8) {
+    core::arch::asm!("xsave64 [{}]", in(reg) buf, options(nostack));
+}
+unsafe fn fpu_load(buf: *const u8) {
+    core::arch::asm!("xrstor64 [{}]", in(reg) buf, options(nostack));
+}
+/// Reset the active FPU to the architectural default (x87 fninit + SSE MXCSR).
+unsafe fn fpu_init() {
+    core::arch::asm!("fninit", options(nostack));
+    let mxcsr: u32 = 0x1f80;
+    core::arch::asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack));
+}
+
 pub fn run(id: u64) -> Option<u64> {
     let v = vcpu(id)?;
     if !load_vmcs(v) { return None; }
@@ -785,7 +828,30 @@ pub fn run(id: u64) -> Option<u64> {
         if v.guest_cstar != 0 { wrmsr(0xc0000083, v.guest_cstar); }
         if v.guest_fmask != 0 { wrmsr(0xc0000084, v.guest_fmask); }
     }
+    // Save the robust host/caller FPU state and install the guest's XSAVE
+    // context (x87/SSE/AVX). The guest's context starts at the architectural
+    // default on the first entry. Restored right after the exit below.
+    let mut host_fpu = [0u8; 1024];
+    let host_fpu_al = ((host_fpu.as_mut_ptr() as usize + 63) & !63) as *mut u8;
+    unsafe { fpu_save(host_fpu_al); }
+    {
+        let g = v.fpu.as_mut_ptr();
+        let g_al = ((g as usize + 63) & !63) as *mut u8;
+        if v.marker == 0 {
+            // first entry: give the guest a clean hardware-default FPU state
+            unsafe { fpu_init(); fpu_save(g_al); }
+        }
+        unsafe { fpu_load(g_al); }
+    }
     let r = unsafe { vmx_enter(v as *mut Vcpu) };
+    // Guest FPU state is live now: save it back into the vCPU, then restore
+    // the caller's state before returning to the VMM task.
+    unsafe {
+        let g = v.fpu.as_mut_ptr();
+        let g_al = ((g as usize + 63) & !63) as *mut u8;
+        fpu_save(g_al);
+        fpu_load(host_fpu_al);
+    }
     // Capture CR2 immediately after VM-exit: on a guest #PF, CR2 holds the faulting
     // LINEAR address (not available in any VMCS field). This is pure mechanism —
     // policy (what to do about it) stays in the ring-3 VMM. Mirrors LAST_PGS/KGS.

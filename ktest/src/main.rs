@@ -42,6 +42,9 @@ const SYS_REPLY_RECV_REGS: u64 = 26;
 const INVOKE_ROOT: u64 = 0xffff_ffff;
 const VCPU_FAULT_GPA: u32 = 22;
 const TCB_SET_DOMAIN: u32 = 76;
+const VCPU_SET_TCB: u32 = 23;
+const VCPU_GET_TCB: u32 = 24;
+const VCPU_INJECT_IRQ: u32 = 25;
 const TCB_GET_DOMAIN: u32 = 77;
 const SCHED_DOMAIN_SCHEDULE: u32 = 78;
 
@@ -3716,6 +3719,29 @@ unsafe fn main() -> ! {
             check(invoke2(inv(vc, VCPU_VMWRITE), 0x6c02, 0x4141_0000) == u64::MAX, "vcpu_vmwrite_host_cr3_refused");
             check(invoke2(inv(vc, VCPU_VMWRITE), 0x6c08, 0x4141_0000) == u64::MAX, "vcpu_vmwrite_host_gs_refused");
             check(invoke0(inv(vc, VCPU_FAULT_GPA)) != u64::MAX, "vcpu_fault_gpa");
+            // seL4 VCPU_SetTCB/GetTCB + VCPU_InjectIRQ: bind a TCB object to the
+            // vCPU; only that TCB's task may run it. Unbinding restores.
+            check(invoke0(inv(vc, VCPU_GET_TCB)) == u64::MAX, "vcpu_tcb_unbound");
+            {
+                let utv = alloc_untyped(16);
+                check(utv != u64::MAX, "vcpu_tcb_untyped");
+                let tcbv = invoke3(inv(utv, UNTYPED_RETYPE), 0, RT_TCB, 0);
+                check(tcbv != u64::MAX, "vcpu_tcb_retype");
+                check(invoke1(inv(vc, VCPU_SET_TCB), tcbv) == 0, "vcpu_set_tcb");
+                let tcb_objid = invoke0(inv(tcbv, CAP_OBJID));
+                check(tcb_objid != u64::MAX && invoke0(inv(vc, VCPU_GET_TCB)) == tcb_objid, "vcpu_get_tcb");
+                // Unbind with u64::MAX.
+                check(invoke1(inv(vc, VCPU_SET_TCB), u64::MAX) == 0, "vcpu_unbind_tcb");
+                check(invoke0(inv(vc, VCPU_GET_TCB)) == u64::MAX, "vcpu_tcb_unbound_again");
+                let _ = invoke0(inv(tcbv, CAP_DELETE));
+                // READ-only Vcpu cap cannot inject IRQs or set the TCB.
+                let vc_ro = invoke2(inv(vc, CAP_DERIVE), R_READ, 0);
+                check(vc_ro != u64::MAX, "vcpu_ro_derive");
+                check(invoke1(inv(vc_ro, VCPU_INJECT_IRQ), 0x20) == u64::MAX, "vcpu_ro_inject_refused");
+                check(invoke1(inv(vc_ro, VCPU_SET_TCB), u64::MAX) == u64::MAX, "vcpu_ro_settcb_refused");
+                check(invoke1(inv(vc, VCPU_INJECT_IRQ), 0x20) == 0, "vcpu_inject_irq");
+                check(invoke1(inv(vc, VCPU_INJECT_IRQ), 0) == 0, "vcpu_inject_irq_clear");
+            }
             // Destroying the Vcpu object releases its kernel-side VMX resources
             // and the vmm side-table slot: a recreated Vcpu works again and the
             // destroyed cap no longer resolves.
