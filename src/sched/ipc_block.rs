@@ -1827,6 +1827,25 @@ pub fn holds_obj_cap(tid: usize, id: u64) -> bool {
     false
 }
 
+/// A VSpace object was destroyed: clear `cr3` of every task that still
+/// referenced its root. Without this a task's stale cr3 points at freed (and
+/// possibly reused) page-table frames; any later walk of that task's space
+/// (unmap_frame_everywhere, context switch) would dereference garbage (latent
+/// page-table reuse/UAF path). The task keeps running in an empty address
+/// space and faults on its next user access, matching seL4's "deleting a
+/// VSpace invalidates it for every TCB using it".
+pub fn detach_vspace(root: u64) {
+    if root == 0 { return; }
+    let _l = crate::sync::SCHED.lock();
+    for i in 0..MAX_TASKS {
+        let t = task_mut(i);
+        if t.cr3 == root {
+            t.cr3 = 0;
+            t.pcid = 0;
+        }
+    }
+}
+
 /// Unmap `frame` from every task's address space. Returns total mappings cleared.
 /// Called by object::destroy BEFORE the frame is freed, so no task is left
 /// holding a dangling mapping to memory about to be returned to the PMM.

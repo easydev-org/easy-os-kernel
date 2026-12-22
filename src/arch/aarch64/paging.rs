@@ -42,9 +42,9 @@ const D_LEAF_PERM: u64 = (1 << 6) | (1 << 7) | D_UXN | D_PXN; // AP[2:1] + UXN/P
 
 /// Frame allocator: bump a region of RAM (0x4800_0000.. beyond the kernel image).
 fn alloc_frame() -> Option<u64> {
-    // Use the shared physical frame allocator so page tables + user pages come from
-    // managed RAM (a private bump collided with pmm and could land outside RAM).
-    crate::pmm::alloc_frame()
+    // Prefer the kernel metadata pool so page-table tables are independent of
+    // PMM fragmentation (fallback to the PMM when the pool is empty).
+    crate::pmm::alloc_meta_frame().or_else(crate::pmm::alloc_frame)
 }
 
 /// Allocate a zeroed physical frame for user pages.

@@ -46,7 +46,7 @@ fn alloc_table() -> u64 {
     // exhausted return a static emergency table instead of panicking (the
     // kernel must not abort on page-table allocation failure).
     let emergency = emergency_table();
-    let f = pmm::alloc_frame().unwrap_or(emergency);
+    let f = pmm::alloc_meta_frame().or_else(pmm::alloc_frame).unwrap_or(emergency);
     if f == emergency {
         return f;
     }

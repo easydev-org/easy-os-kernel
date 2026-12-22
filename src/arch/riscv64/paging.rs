@@ -31,7 +31,9 @@ const D: u64 = 1 << 7;
 
 fn pte_ppn(pa: u64) -> u64 { (pa >> 12) & 0x0000_0FFF_FFFF_FFFF }
 
-fn alloc_frame() -> Option<u64> { crate::pmm::alloc_frame() }
+fn alloc_frame() -> Option<u64> {
+    crate::pmm::alloc_meta_frame().or_else(crate::pmm::alloc_frame)
+}
 pub fn alloc_frame_zeroed() -> Option<u64> {
     let f = alloc_frame()?;
     unsafe { core::ptr::write_bytes(f as *mut u8, 0, 0x1000) };

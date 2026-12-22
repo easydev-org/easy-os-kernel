@@ -2693,6 +2693,10 @@ pub fn destroy(id: u64) -> usize {
     // Free a VSpace's page-table root and any tables it holds (allocated
     // separately from the untyped backing page).
     if vspace_root != 0 {
+        // Detach every task still pointing at this root BEFORE freeing its
+        // page-table frames, so no task is left with a stale cr3 into reused
+        // frames (page-table reuse/UAF).
+        crate::sched::detach_vspace(vspace_root);
         crate::arch::free_user_space(vspace_root);
         forget_vspace(vspace_root);
     }
