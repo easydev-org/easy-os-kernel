@@ -7,10 +7,6 @@ use crate::arch::interface::{Arch, map};
 pub struct AArch64;
 
 impl Arch for AArch64 {
-    fn enable_interrupts() { crate::arch::aarch64::cpu::enable_interrupts() }
-    fn disable_interrupts() { crate::arch::aarch64::cpu::disable_interrupts() }
-    fn interrupts_enabled() -> bool { crate::arch::aarch64::cpu::interrupts_enabled() }
-    fn this_cpu() -> usize { crate::arch::aarch64::smp::this_cpu() }
 
     const PAGE: u64 = crate::arch::aarch64::paging::PAGE;
 
@@ -58,7 +54,7 @@ impl Arch for AArch64 {
 
     fn frame_va_base_2m() -> u64 { 0x82_0000_0000u64 }
     fn frame_va_base_1g() -> u64 { 0x88_0000_0000u64 }
-        fn slot_window(i: u64) -> Option<(u64, u64)> { crate::arch::aarch64::platform::slot_window(i) }    fn counter() -> u64 {
+    fn counter() -> u64 {
         let v: u64;
         unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack)); }
         v

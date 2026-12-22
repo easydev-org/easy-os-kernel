@@ -12,7 +12,6 @@ pub const PAGE: u64 = 4096;
 pub const PTE_PRESENT: u64 = 1 << 0;
 pub const PTE_WRITE: u64 = 1 << 1;
 pub const PTE_USER: u64 = 1 << 2;
-pub const PTE_PWT: u64 = 1 << 3;
 pub const PTE_PCD: u64 = 1 << 4;
 pub const PTE_HUGE: u64 = 1 << 7;
 /// Global page: TLB entry survives a CR3 reload (when CR4.PGE is set). The
@@ -28,16 +27,9 @@ pub struct PageTable {
 }
 
 impl PageTable {
-    pub const fn zeroed() -> Self {
-        PageTable { entries: [0; ENTRIES] }
-    }
     #[inline]
     fn idx(vaddr: u64, level: u32) -> usize {
         ((vaddr >> (12 + level * 9)) & 0x1ff) as usize
-    }
-    #[inline]
-    fn addr(&self) -> u64 {
-        self as *const _ as u64
     }
 }
 
@@ -391,13 +383,6 @@ pub fn map_mmio(pml4: u64, paddr: u64) {
     map_page(pml4, paddr & !0xfff, paddr & !0xfff, PTE_PRESENT | PTE_WRITE | PTE_PCD);
 }
 
-/// Map an MMIO page (physical `paddr`) at virtual `vaddr` in `pml4`, user-
-/// accessible + cache-disabled. Used to hand a device's register window to a
-/// ring-3 driver at a high (PML4[1]) address so all levels can be U/S=1.
-pub fn map_mmio_user(pml4: u64, vaddr: u64, paddr: u64) {
-    map_mmio_user_rw(pml4, vaddr, paddr, true);
-}
-
 /// Map a device MMIO page into a user space with explicit write permission
 /// (DEVICE_MAP must not make a read-only Device cap writable).
 pub fn map_mmio_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) {
@@ -692,22 +677,6 @@ pub unsafe fn load_cr3(pml4: u64) {
     core::arch::asm!("mov cr3, {}", in(reg) v, options(nostack, preserves_flags));
 }
 
-/// Invalidate all TLB entries for address space `pml4` tagged with `pcid`.
-/// Used when another task mapped/unmapped/protected pages in that space while it
-/// was not the active CR3 (the remote space's TLB may still hold stale entries).
-pub fn flush_space_tlb(pml4: u64, pcid: u16) {
-    if crate::cpu::INVPCID_ENABLED.load(core::sync::atomic::Ordering::Relaxed) && pcid != 0 {
-        unsafe { invpcid_single(pcid) };
-    } else if read_cr3() == pml4 {
-        // Active space without INVPCID: reload CR3 (full flush).
-        unsafe { load_cr3(pml4) };
-    } else {
-        // Inactive space: invalidate all non-global entries on next load by
-        // clearing the PCID tag (CR3 without NOFLUSH).
-        unsafe { load_cr3(pml4) };
-    }
-}
-
 /// Invalidate all TLB entries tagged with `pcid` (INVPCID type 1, "single
 /// address-space"), so a recycled PCID cannot resolve to a freed address
 /// space's stale mappings. Call before reusing a PCID or freeing a space.
@@ -841,16 +810,6 @@ pub fn flush_current_tlb() {
     } else {
         unsafe { load_cr3(read_cr3()) };
     }
-}
-
-/// Load `pml4` tagged with `pcid`, WITHOUT flushing the outgoing address space
-/// (CR3.NOFLUSH). This is the hot context-switch write: each task keeps its user
-/// TLB entries under its own PCID, so a switch no longer pays a page-walk for
-/// every user page it touches.
-#[inline]
-pub unsafe fn load_cr3_pcid(pml4: u64, pcid: u16) {
-    let v = cr3_value(pml4, pcid);
-    core::arch::asm!("mov cr3, {}", in(reg) v, options(nostack, preserves_flags));
 }
 
 /// Compute the CR3 value for `pml4` tagged with `pcid` (+NOFLUSH when valid).

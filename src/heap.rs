@@ -192,6 +192,7 @@ pub static ALLOC: KernelHeap = KernelHeap;
 
 /// Force heap initialisation so the first `alloc` never runs during an early
 /// interrupt-free window; also lets us assert the heap really works.
+#[allow(dead_code)]
 pub fn selftest() -> bool {
     use alloc::boxed::Box;
     use alloc::vec::Vec;
@@ -206,36 +207,3 @@ pub fn selftest() -> bool {
     ok
 }
 
-/// Total free blocks currently pooled (for diagnostics/tests).
-pub fn pooled_blocks() -> usize {
-    let mut n = 0usize;
-    unsafe {
-        for c in 0..NCLASSES {
-            let mut p = STATE.free[c];
-            let mut guard = 0u32;
-            while !p.is_null() && guard < 100_000 {
-                n += 1;
-                p = (*p).next;
-                guard += 1;
-            }
-        }
-    }
-    n
-}
-
-/// Total pooled bytes across all classes (for diagnostics/tests).
-pub fn pooled_bytes() -> usize {
-    let mut n = 0usize;
-    unsafe {
-        for c in 0..NCLASSES {
-            let mut p = STATE.free[c];
-            let mut guard = 0u32;
-            while !p.is_null() && guard < 100_000 {
-                n += (*p).size;
-                p = (*p).next;
-                guard += 1;
-            }
-        }
-    }
-    n
-}

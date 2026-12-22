@@ -92,19 +92,6 @@ pub fn init_kernel_pool(frames: usize) {
     }
 }
 
-/// Number of frames still available in the kernel metadata pool.
-pub fn kernel_pool_free() -> usize { unsafe { KPOOL_N } }
-
-/// True if `addr` is one of the frames currently sitting in the pool.
-pub fn in_kernel_pool(addr: u64) -> bool {
-    unsafe {
-        for i in 0..KPOOL_N {
-            if KPOOL[i] == addr { return true; }
-        }
-    }
-    false
-}
-
 /// Allocate one frame from the kernel metadata pool (LIFO), or None when empty.
 pub fn alloc_meta_frame() -> Option<u64> {
     lock();
@@ -120,28 +107,6 @@ pub fn alloc_meta_frame() -> Option<u64> {
     };
     unlock();
     r
-}
-
-/// Return a frame to the kernel metadata pool if it is one of the pool's
-/// frames; returns true when it was reclaimed (otherwise the caller frees it
-/// back to the PMM).
-pub fn free_meta_frame(addr: u64) -> bool {
-    lock();
-    let mut reclaimed = false;
-    unsafe {
-        if KPOOL_N < KPOOL_FRAMES {
-            for i in 0..KPOOL_N {
-                if KPOOL[i] == addr { reclaimed = false; break; }
-            }
-            if !reclaimed && KPOOL_N < KPOOL_FRAMES {
-                KPOOL[KPOOL_N] = addr;
-                KPOOL_N += 1;
-                reclaimed = true;
-            }
-        }
-    }
-    unlock();
-    reclaimed
 }
 
 /// Free a frame that was allocated as kernel metadata: return it to the pool
@@ -353,6 +318,7 @@ pub fn alloc_contiguous(n: usize) -> Option<u64> {
 /// `align_bytes` (a power of two, >= FRAME_SIZE). Used for large/huge Frame
 /// objects (2 MiB, 1 GiB): the hardware requires the leaf's physical base to be
 /// aligned to the page size. Returns the base physical address.
+#[allow(dead_code)]
 pub fn alloc_contiguous_aligned(n: usize, align_bytes: u64) -> Option<u64> {
     if n == 0 || align_bytes == 0 || !align_bytes.is_power_of_two() {
         return None;
@@ -386,22 +352,6 @@ pub fn alloc_contiguous_aligned(n: usize, align_bytes: u64) -> Option<u64> {
     }
     unlock();
     result
-}
-
-/// Mark an absolute [start, end) physical range as used.
-pub fn reserve_range(start: u64, end: u64) {
-    if end <= start { return; }
-    let first = (start / FRAME_SIZE as u64) as usize;
-    let last = ((end + FRAME_SIZE as u64 - 1) / FRAME_SIZE as u64) as usize;
-    lock();
-    let cap = unsafe { BITMAP.cap_frames };
-    for f in first..last.min(cap) {
-        if !bit_get(f) {
-            bit_set(f);
-            unsafe { if BITMAP.free > 0 { BITMAP.free -= 1; } }
-        }
-    }
-    unlock();
 }
 
 /// The boot untyped handed to the root task (set by object::create_boot_untyped).

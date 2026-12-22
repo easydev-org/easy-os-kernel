@@ -242,20 +242,6 @@ pub fn vspace_map_range(vspace_id: u64, frames: &[u64], vaddr: u64, perms: u64) 
     mapped
 }
 
-/// Map a Frame object's physical page into a VSpace at `vaddr` (read/write/user).
-/// Returns true on success.
-pub fn vspace_map(vspace_id: u64, frame_id: u64, vaddr: u64) -> bool {
-    vspace_map_rights(vspace_id, frame_id, vaddr,
-        crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER)
-}
-
-/// Map a Frame object (any size) into a raw VSpace root at `vaddr` with RW+USER
-/// and bump its mapping refcount. Used by FRAME_MAP (caller's own space).
-pub fn vspace_map_frame_into_root(root: u64, frame_id: u64, vaddr: u64, size: u64) -> bool {
-    vspace_map_frame_into_root_rights(root, frame_id, vaddr, size,
-        crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER)
-}
-
 /// Like vspace_map_frame_into_root but with explicit mapping permissions
 /// (FRAME_MAP must not amplify the Frame cap's rights: a read-only Frame cap
 /// maps read-only, not writable).
@@ -435,21 +421,6 @@ pub(crate) fn drop_deferred_free(phys: u64) -> u64 {
     } else { 0 }
 }
 
-/// Count live Frame objects backed by physical page `phys`.
-pub(crate) fn frame_refs_of(phys: u64) -> u32 {
-    let f = phys & !0xfff;
-    let mut n = 0u32;
-     {
-        for i in 0..objs().len() {
-            let e = &(*objs())[i];
-            if e.live && e.ty == ObjType::Frame && e.frame != 0 && (e.frame & !0xfff) == f {
-                n = n.saturating_add(e.frame_refs);
-            }
-        }
-    }
-    n
-}
-
 /// Frame reference-count bump (saturating at 0). Caller holds the BKL.
 pub(crate) fn bump_frame_refs(frame_id: u64, delta: i32) {
     let mut phys = 0u64;
@@ -480,18 +451,3 @@ pub(crate) fn bump_frame_refs(frame_id: u64, delta: i32) {
     }
 }
 
-/// Account one live mapping of a Frame object (used by TCB.MAP_INTO / FRAME_MAP).
-pub fn frame_map_ref(frame_id: u64) { bump_frame_refs(frame_id, 1); }
-
-/// Drop one live mapping reference of a Frame object.
-pub fn frame_unmap_ref(frame_id: u64) { bump_frame_refs(frame_id, -1); }
-
-/// Reference count of a Frame object.
-pub fn frame_refs(frame_id: u64) -> u32 {
-    match idx(frame_id) {
-        Some(i) =>  {
-            if (*objs())[i].live { (*objs())[i].frame_refs } else { 0 }
-        },
-        None => 0,
-    }
-}

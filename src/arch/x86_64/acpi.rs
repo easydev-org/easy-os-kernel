@@ -80,8 +80,6 @@ pub fn probe_topology(rsdp: u64) -> bool {
 }
 pub fn topo_count() -> usize { unsafe { TOPO_COUNT } }
 pub fn topo_ids() -> [u8; MAX_CPUS] { unsafe { TOPO_IDS } }
-pub fn topo_lapic_base() -> u64 { unsafe { TOPO_LAPIC } }
-
 // ---- ACPI DMAR (DMA Remapping Reporting) table discovery ----
 //
 // DMAR is the VT-d platform description: one or more DMA remapping hardware
@@ -94,17 +92,12 @@ pub fn topo_lapic_base() -> u64 { unsafe { TOPO_LAPIC } }
 pub struct DmarUnit {
     /// Register base of the remapping hardware unit (DRHD base_address).
     pub base: u64,
-    /// Segment number (PCI segment).
-    pub segment: u16,
-    /// Flags: bit0 = INCLUDE_PCI_ALL (translates every device not claimed by
-    /// another unit).
-    pub flags: u8,
     /// Number of device-scope entries (PCI requester IDs) parsed.
     pub scope_count: u8,
 }
 
 const MAX_DMAR_UNITS: usize = 8;
-static mut DMAR_UNITS: [DmarUnit; MAX_DMAR_UNITS] = [DmarUnit { base: 0, segment: 0, flags: 0, scope_count: 0 }; MAX_DMAR_UNITS];
+static mut DMAR_UNITS: [DmarUnit; MAX_DMAR_UNITS] = [DmarUnit { base: 0, scope_count: 0 }; MAX_DMAR_UNITS];
 static mut DMAR_COUNT: usize = 0;
 
 pub fn dmar_count() -> usize { unsafe { DMAR_COUNT } }
@@ -165,8 +158,6 @@ pub fn parse_dmar(rsdp: u64) -> usize {
             // DRHD: flags(1) reserved(1) segment(2) base(8) reserved(1)...
             // Layout: type(2) len(2) flags(1) size(1) segment(2) base(8)
             //         device_scope_offset(1) reserved(1) device_scope[..]
-            let flags = rd8(dmar + off as u64 + 4);
-            let segment = rd16(dmar + off as u64 + 6);
             let base = (rd32(dmar + off as u64 + 8) as u64)
                 | ((rd32(dmar + off as u64 + 12) as u64) << 32);
             // DeviceScopeOffset (byte at +16) is the offset from the start of
@@ -185,7 +176,7 @@ pub fn parse_dmar(rsdp: u64) -> usize {
             }
             unsafe {
                 if DMAR_COUNT < MAX_DMAR_UNITS {
-                    DMAR_UNITS[DMAR_COUNT] = DmarUnit { base, segment, flags, scope_count: scopes };
+                    DMAR_UNITS[DMAR_COUNT] = DmarUnit { base, scope_count: scopes };
                     DMAR_COUNT += 1;
                 }
             }

@@ -9,6 +9,8 @@
 //! ...) plus the IPC liveness errors Timeout / PeerDied and the capability
 //! protocol errors InvalidState / DeleteFirst.
 
+#![allow(dead_code)] // complete ABI error table; some codes are only returned on other paths
+
 pub const ERR_TAG: u64 = 0xE000_0000_0000_0000;
 pub const ERR_TAG_MASK: u64 = 0xFFFF_FFFF_0000_0000;
 pub const ERR_CODE_MASK: u64 = 0x0000_0000_FFFF_FFFF;

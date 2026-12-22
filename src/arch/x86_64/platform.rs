@@ -116,37 +116,3 @@ pub fn slot_irq(i: u64) -> Option<u32> {
     None
 }
 
-/// Enumerate the bus to find which slot hosts device id `dev_id`. This is
-/// platform enumeration: it only reads the read-only MAGIC and DEVICE_ID registers
-/// to identify a device, then the kernel hands that slot to a ring-3 driver as a
-/// Device capability. It walks the slots from the active source (device tree or
-/// fixed window).
-pub fn find_slot(dev_id: u32) -> Option<u64> {
-    find_slot_nth(dev_id, 0)
-}
-
-/// Enumerate the bus for the `nth` (0-based) slot hosting device id `dev_id`.
-/// Lets the kernel drive several instances of the same device class (e.g. both a
-/// virtio-keyboard and a virtio-tablet, each its own ring-3 driver).
-pub fn find_slot_nth(dev_id: u32, nth: usize) -> Option<u64> {
-    let n = slot_count() as u64;
-    let mut seen = 0usize;
-    for i in 0..n {
-        let (base, _size) = match slot_window(i) {
-            Some(w) => w,
-            None => continue,
-        };
-        let magic = unsafe { core::ptr::read_volatile(base as *const u32) };
-        if magic != 0x7472_6976 {
-            continue;
-        }
-        let id = unsafe { core::ptr::read_volatile((base + 0x008) as *const u32) };
-        if id == dev_id {
-            if seen == nth {
-                return Some(i);
-            }
-            seen += 1;
-        }
-    }
-    None
-}

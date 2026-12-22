@@ -43,22 +43,6 @@ struct IdtPtr {
     base: u64,
 }
 
-/// Descriptor for `SYS_CALLV` (vector Call): full multi-word + capability RPC.
-/// Layout must match the user-side struct (repr C, all u64/u32).
-#[repr(C)]
-pub struct CallDesc {
-    pub send_ep: u64,
-    pub reply_ep: u64,
-    pub in_words: u64,   // *const u64, in_nwords entries
-    pub in_nwords: u64,
-    pub in_caps: u64,    // *const u64, in_ncaps cap slots
-    pub in_ncaps: u64,
-    pub out_words: u64,  // *mut u64, out_nwords capacity
-    pub out_nwords: u64,
-    pub out_caps: u64,   // *mut u64, out_ncaps capacity (receives slots)
-    pub out_ncaps: u64,
-}
-
 /// Register state on entry to `isr_dispatch` (see interrupts.S).
 #[repr(C)]
 pub struct TrapFrame {

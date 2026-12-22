@@ -9,19 +9,7 @@ use crate::arch::Arch;
 pub struct X86_64;
 
 impl Arch for X86_64 {
-    fn enable_interrupts() {
-        crate::cpu::enable_interrupts();
-    }
-    fn disable_interrupts() {
-        crate::cpu::disable_interrupts();
-    }
-    fn interrupts_enabled() -> bool {
-        crate::cpu::interrupts_enabled()
-    }
 
-    fn this_cpu() -> usize {
-        crate::smp::this_cpu()
-    }
 
     const PAGE: u64 = crate::paging::PAGE;
 
@@ -103,9 +91,6 @@ impl Arch for X86_64 {
 
     fn frame_va_base_2m() -> u64 { 0x82_0000_0000u64 }
     fn frame_va_base_1g() -> u64 { 0x88_0000_0000u64 }
-        fn slot_window(i: u64) -> Option<(u64, u64)> {
-        crate::platform::slot_window(i)
-    }
     fn counter() -> u64 {
         let lo: u32; let hi: u32;
         unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }

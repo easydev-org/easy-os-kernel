@@ -5,19 +5,10 @@
 
 use core::arch::asm;
 
-pub const IRQ_TIMER: u8 = 0x20;
-
 #[inline]
 unsafe fn outb(port: u16, val: u8) {
     asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack));
 }
-#[inline]
-unsafe fn inb(port: u16) -> u8 {
-    let v: u8;
-    asm!("in al, dx", out("al") v, in("dx") port, options(nomem, nostack));
-    v
-}
-
 /// Remap the master/slave PIC: IRQ0..7 -> 0x20..0x27, IRQ8..15 -> 0x28..0x2f.
 unsafe fn remap_pic() {
     // Start initialization sequence (ICW1)
@@ -54,27 +45,3 @@ pub fn eoi() {
     unsafe { outb(0x20, 0x20) }
 }
 
-pub fn mask_all() {
-    unsafe {
-        outb(0x21, 0xFF);
-        outb(0xA1, 0xFF);
-    }
-}
-
-pub fn unmask_timer() {
-    unsafe {
-        // read-modify-write IMR, clear bit 0 (IRQ0)
-        let cur = inb(0x21);
-        outb(0x21, cur & !1);
-    }
-}
-
-#[inline]
-pub fn enable_interrupts() {
-    unsafe { asm!("sti", options(nomem, nostack)) }
-}
-
-#[inline]
-pub fn disable_interrupts() {
-    unsafe { asm!("cli", options(nomem, nostack)) }
-}

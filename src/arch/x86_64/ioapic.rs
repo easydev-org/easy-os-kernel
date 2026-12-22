@@ -22,13 +22,6 @@ unsafe fn ioapic_wr(reg: u32, val: u32) {
     core::ptr::write_volatile(base, reg); // IOREGSEL
     core::ptr::write_volatile(base.add(4), val); // IOWIN (0x10 / 4)
 }
-#[inline]
-unsafe fn ioapic_rd(reg: u32) -> u32 {
-    let base = IOAPIC_VA.load(Ordering::Relaxed) as *mut u32;
-    core::ptr::write_volatile(base, reg);
-    core::ptr::read_volatile(base.add(4))
-}
-
 /// Initialise the IOAPIC: identity-map its MMIO window into the kernel and store
 /// the VA. Safe to call once at boot.
 pub fn init() {
@@ -63,14 +56,3 @@ pub fn route(gsi: u32, vector: u8) -> bool {
     true
 }
 
-/// Mask (disable) a GSI's redirection entry.
-pub fn mask(gsi: u32) {
-    if IOAPIC_VA.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let reg = 0x10 + 2 * gsi;
-    unsafe {
-        let low = ioapic_rd(reg);
-        ioapic_wr(reg, low | (1 << 16)); // set mask bit
-    }
-}

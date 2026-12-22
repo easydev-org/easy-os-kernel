@@ -401,12 +401,6 @@ pub fn yield_to(tid: usize, idx: u64) -> bool {
     }
 }
 
-/// recv(ep, nwords) -> first word. Blocks until a sender arrives; the full
-/// message (up to `nwords`) and any transferred caps land in this task's TCB.
-pub fn recv(tid: usize, idx: u64) -> u64 {
-    recv_words(tid, idx, 1)
-}
-
 /// Multi-word receive: waits for a sender, copies up to `nwords` words into the
 /// caller's TCB, returns the first word. `MSG_WORDS` is the max.
 pub fn recv_words(tid: usize, idx: u64, nwords: usize) -> u64 {
@@ -686,11 +680,6 @@ pub fn reply_recv(tid: usize, recv_ep: u64, word: u64, nwords: usize) -> u64 {
     task(tid).result
 }
 
-/// Whether the last received message is an unanswered `Call` (has a reply binding).
-pub fn has_pending_reply(tid: usize) -> bool {
-    task(tid).pending_reply_to >= 0
-}
-
 /// Like `call`, but declares how many reply words the caller wants (the reply is
 /// truncated to this; use MSG_WORDS for the full multi-word reply).
 pub fn call_expect(tid: usize, send_ep: u64, reply_ep: u64, msg: Msg, reply_words: usize) -> u64 {
@@ -762,10 +751,6 @@ pub fn call_expect_timeout(
         schedule();
     }
     task(tid).result
-}
-
-pub fn exit_current() -> ! {
-    kill_current()
 }
 
 /// Signal notification `id`: wake the waiter if any. Returns true if consumed a

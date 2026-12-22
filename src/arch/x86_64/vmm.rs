@@ -20,7 +20,6 @@ static EXIT_IDX: AtomicUsize = AtomicUsize::new(0);
 static LAST_CR2: AtomicUsize = AtomicUsize::new(0);
 static LAST_PGS: AtomicUsize = AtomicUsize::new(0);
 static LAST_PKGS: AtomicUsize = AtomicUsize::new(0);
-static ENTRY_N: AtomicUsize = AtomicUsize::new(0);
 
 fn record_exit(reason: u16, qual: u64, rip: u64) {
     let i = EXIT_IDX.fetch_add(1, Ordering::Relaxed) % 16;
@@ -59,13 +58,6 @@ const IA32_FEATURE_CONTROL: u32 = 0x3a;
 const IA32_VMX_BASIC: u32 = 0x480;
 
 // VMCS field encodings (Intel SDM 64-bit subset).
-pub const VMCS_GUEST_ES_SEL: u32 = 0x0800;
-pub const VMCS_GUEST_CS_SEL: u32 = 0x0802;
-pub const VMCS_GUEST_SS_SEL: u32 = 0x0804;
-pub const VMCS_GUEST_DS_SEL: u32 = 0x0806;
-pub const VMCS_GUEST_FS_SEL: u32 = 0x0808;
-pub const VMCS_GUEST_GS_SEL: u32 = 0x080a;
-pub const VMCS_GUEST_TR_SEL: u32 = 0x080e;
 pub const VMCS_HOST_ES_SEL: u32 = 0x0c00;
 pub const VMCS_HOST_CS_SEL: u32 = 0x0c02;
 pub const VMCS_HOST_SS_SEL: u32 = 0x0c04;
@@ -77,54 +69,9 @@ pub const VMCS_CTL_IOA: u32 = 0x2000;
 pub const VMCS_CTL_IOB: u32 = 0x2002;
 pub const VMCS_CTL_MSR: u32 = 0x2004;
 pub const VMCS_CTL_EPT_PTR: u32 = 0x201a;
-pub const VMCS_CTL_PIN: u32 = 0x4000;
-pub const VMCS_CTL_PRIMARY: u32 = 0x4002;
-pub const VMCS_CTL_EXCEPTION_BITMAP: u32 = 0x4004;
-pub const VMCS_CTL_EXIT: u32 = 0x400c;
-pub const VMCS_CTL_ENTRY: u32 = 0x4012;
 pub const VMCS_CTL_ENTRY_INT_INFO: u32 = 0x4016;
-pub const VMCS_CTL_SECONDARY: u32 = 0x401e;
 pub const VMCS_EXIT_REASON: u32 = 0x4402;
-pub const VMCS_EXIT_QUAL: u32 = 0x6400;
-pub const VMCS_EXIT_INTR_INFO: u32 = 0x4404;
-pub const VMCS_EXIT_INSTR_LEN: u32 = 0x440c;
-pub const VMCS_GUEST_CR0: u32 = 0x6800;
-pub const VMCS_GUEST_CR3: u32 = 0x6802;
-pub const VMCS_GUEST_CR4: u32 = 0x6804;
-pub const VMCS_GUEST_ES_BASE: u32 = 0x6806;
-pub const VMCS_GUEST_CS_BASE: u32 = 0x6808;
-pub const VMCS_GUEST_SS_BASE: u32 = 0x680a;
-pub const VMCS_GUEST_DS_BASE: u32 = 0x680c;
-pub const VMCS_GUEST_FS_BASE: u32 = 0x680e;
 pub const VMCS_GUEST_GS_BASE: u32 = 0x6810;
-pub const VMCS_GUEST_TR_BASE: u32 = 0x6814;
-pub const VMCS_GUEST_GDTR_BASE: u32 = 0x6816;
-pub const VMCS_GUEST_IDTR_BASE: u32 = 0x6818;
-pub const VMCS_GUEST_RSP: u32 = 0x681c;
-pub const VMCS_GUEST_RIP: u32 = 0x681e;
-pub const VMCS_GUEST_RFLAGS: u32 = 0x6820;
-pub const VMCS_GUEST_EFER: u32 = 0x2806;
-pub const VMCS_CTL_CR0_MASK: u32 = 0x6000;
-pub const VMCS_CTL_CR4_MASK: u32 = 0x6002;
-pub const VMCS_CTL_CR0_SHADOW: u32 = 0x6004;
-pub const VMCS_GUEST_ES_LIMIT: u32 = 0x4800;
-pub const VMCS_GUEST_CS_LIMIT: u32 = 0x4802;
-pub const VMCS_GUEST_SS_LIMIT: u32 = 0x4804;
-pub const VMCS_GUEST_DS_LIMIT: u32 = 0x4806;
-pub const VMCS_GUEST_FS_LIMIT: u32 = 0x4808;
-pub const VMCS_GUEST_GS_LIMIT: u32 = 0x480a;
-pub const VMCS_GUEST_TR_LIMIT: u32 = 0x480e;
-pub const VMCS_GUEST_GDTR_LIMIT: u32 = 0x4810;
-pub const VMCS_GUEST_IDTR_LIMIT: u32 = 0x4812;
-pub const VMCS_GUEST_ES_AR: u32 = 0x4814;
-pub const VMCS_GUEST_CS_AR: u32 = 0x4816;
-pub const VMCS_GUEST_SS_AR: u32 = 0x4818;
-pub const VMCS_GUEST_DS_AR: u32 = 0x481a;
-pub const VMCS_GUEST_FS_AR: u32 = 0x481c;
-pub const VMCS_GUEST_GS_AR: u32 = 0x481e;
-pub const VMCS_GUEST_TR_AR: u32 = 0x4822;
-pub const VMCS_GUEST_INTERRUPTABILITY: u32 = 0x4824;
-pub const VMCS_GUEST_ACTIVITY: u32 = 0x4826;
 pub const VMCS_HOST_CR0: u32 = 0x6c00;
 pub const VMCS_HOST_CR3: u32 = 0x6c02;
 pub const VMCS_HOST_CR4: u32 = 0x6c04;
@@ -664,9 +611,6 @@ pub fn io_qual(id: u64) -> Option<u64> {
     // there); for IO exits it encodes direction (bit0) and port (bits 31:16).
     vcpu(id).map(|v| v.last_exit_qual)
 }
-pub fn set_launched(id: u64, launched: bool) {
-    if let Some(v) = vcpu(id) { v.launched = launched as u64; }
-}
 /// Set the value loaded into the guest RSI at VMLAUNCH (for Linux boot_params ptr).
 pub fn set_guest_esi(id: u64, esi: u64) {
     if let Some(v) = vcpu(id) { v.guest_esi = esi; }
@@ -711,10 +655,7 @@ pub fn iommu_unmap(root: u64, iova: u64) -> bool { crate::arch::x86_64::iommu::u
 pub fn iommu_translate(root: u64, iova: u64) -> Option<(u64, u64)> { crate::arch::x86_64::iommu::translate(root, iova) }
 pub fn iommu_attach(root: u64, rid: u16) -> bool { crate::arch::x86_64::iommu::attach_device(root, rid) }
 pub fn iommu_context(root: u64, rid: u16) -> Option<(bool, u64, u64)> { crate::arch::x86_64::iommu::context_entry(root, rid) }
-pub fn iommu_platform_attach(root: u64) -> bool { crate::arch::x86_64::iommu::platform_attach(root) }
 pub fn iommu_platform_attach_at(root: u64, base: u64) -> bool { crate::arch::x86_64::iommu::platform_attach_at(root, base) }
-pub fn iommu_unit_bound(root: u64) -> Option<u64> { crate::arch::x86_64::iommu::unit_bound(root) }
-
 /// Create an EPT root (zeroed 4-level table) — kernel-owned EPT object.
 pub fn ept_create() -> Option<u64> { crate::arch::x86_64::ept::create_root() }
 /// Destroy an EPT root and every lower table reachable from it.
@@ -1149,4 +1090,3 @@ vmr_g_r15: .quad 0
     "#
 );
 
-pub fn probe_revision() -> Option<u32> { vmxon_core() }

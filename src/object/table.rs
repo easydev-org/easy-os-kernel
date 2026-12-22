@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::pmm;
-use crate::cap::{CapTable, ObjKind, Rights};
 
 pub const MAX_OBJ: usize = 512;
 
@@ -106,10 +105,6 @@ pub(crate) struct Entry {
     /// Frame object size in bytes: 4096 (4 KiB), 0x20_0000 (2 MiB) or 0x4000_0000
     /// (1 GiB) — seL4-style sized frame objects. 0 for non-Frame kinds.
     pub(crate) frame_size: u64,
-    /// VSpace: generation bumped on every map/unmap/protect performed from a
-    /// different address space (the target VSpace's TLB must be flushed before
-    /// its task runs). 0 for other object kinds.
-    pub(crate) tlb_gen: u32,
     /// SharedRegion: a UNIQUE, monotonic slot used to derive its user VA. This is
     /// deliberately NOT the object-table index (which is reused on destroy): reusing
     /// the index for a new region would give it the SAME VA as a dead region whose
@@ -142,7 +137,7 @@ pub(crate) const DEAD: Entry = Entry {
     tcb_stack: 0,
     tcb_kstack: 0,
     sc_budget: 0,
-    sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: 0,
+    sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, va_slot: 0,
     reply_to: -1,
     reply_seq: 0,
     cnode: core::ptr::null_mut(),
@@ -380,6 +375,7 @@ pub(crate) fn alloc_va_slot() -> u32 {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn free_va_slot(v: u32) {
     if v == 0 { return; }
     unsafe {
@@ -424,7 +420,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                             live: true, ty: ObjType::Frame, frame: f, mmio_base: 0, mmio_len: 0,
                             pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
                             tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
-                            frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                            frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
                 }
@@ -443,7 +439,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                             live: true, ty: ObjType::VSpace, frame: 0, mmio_base: root, mmio_len: 0,
                             pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
                             tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
-                            frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                            frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
                 }
@@ -466,7 +462,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                             live: true, ty: ObjType::PageTable, frame, mmio_base: 0, mmio_len: 0,
                             pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
                             tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
-                            frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                            frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
                 }
@@ -484,7 +480,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                             live: true, ty: ObjType::Iommu, frame: root, mmio_base: 0, mmio_len: 0,
                             pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
                             tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
-                            frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                            frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
                 }
@@ -504,7 +500,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                             live: true, ty: ObjType::Ept, frame: root, mmio_base: 0, mmio_len: 0,
                             pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
                             tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
-                            frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                            frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
                 }
@@ -542,7 +538,7 @@ pub fn create_vcpu() -> Option<u64> {
                 (*objs())[i] = Entry {
                     live: true, ty: ObjType::Vcpu, frame: 0, mmio_base: h, mmio_len: 0,
                     pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -617,7 +613,7 @@ pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
                 let vslot = if ty == ObjType::SharedPage { alloc_va_slot() } else { 0 };
                 (*objs())[i] = Entry {
                     live: true, ty, frame, mmio_base, mmio_len,
-                    pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: vslot, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                    pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: vslot, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                 if ty == ObjType::Endpoint {
                     if !ensure_epq(i) { free_obj_slot(i); return None; }
                     let q = alloc_ep_queue();
@@ -775,26 +771,6 @@ pub(crate) fn idx(id: u64) -> Option<usize> {
     }
 }
 
-pub fn is_live(id: u64) -> bool {
-    match idx(id) {
-        Some(i) =>  { (*objs())[i].live },
-        None => false,
-    }
-}
-
-pub fn obj_type(id: u64) -> Option<ObjType> {
-    match idx(id) {
-        Some(i) =>  {
-            if (*objs())[i].live {
-                Some((*objs())[i].ty)
-            } else {
-                None
-            }
-        },
-        None => None,
-    }
-}
-
 /// The physical frame backing a live SharedPage object, if any.
 pub fn shared_frame(id: u64) -> Option<u64> {
     match idx(id) {
@@ -807,54 +783,6 @@ pub fn shared_frame(id: u64) -> Option<u64> {
         },
         None => None,
     }
-}
-
-/// Is `frame` the backing frame of any live object that owns it (SharedPage or
-/// a Frame carved from PMM)? free_user_space must never free such a page: the
-/// object's capability holder still owns it (seL4: Frame is an independent
-/// object; VSpace does not own mapped Frames).
-pub fn is_live_object_frame(frame: u64) -> bool {
-    let f = frame & !0xfff;
-     {
-        for i in 0..objs().len() {
-            let e = &(*objs())[i];
-            if e.live && (e.ty == ObjType::SharedPage || e.ty == ObjType::Frame) && e.frame != 0 {
-                let sz = if e.ty == ObjType::Frame && e.frame_size != 0 { e.frame_size } else { FRAME_SIZE_SMALL };
-                if f >= (e.frame & !0xfff) && f < e.frame + sz { return true; }
-            }
-        }
-    }
-    false
-}
-
-/// True if `frame` is owned by any live object (Frame, SharedPage, SharedRegion
-/// or Untyped backing range) and therefore must NOT be freed by page-table
-/// teardown. One pass over the object table instead of three separate scans
-/// (free_user_space calls this for every leaf PTE of a dying VSpace).
-pub fn frame_owned_by_object(frame: u64) -> bool {
-    let f = frame & !0xfff;
-     {
-        for i in 0..objs().len() {
-            let e = &(*objs())[i];
-            if !e.live || e.frame == 0 { continue; }
-            match e.ty {
-                ObjType::SharedPage => {
-                    if f == (e.frame & !0xfff) { return true; }
-                }
-                ObjType::Frame => {
-                    let sz = if e.frame_size != 0 { e.frame_size } else { FRAME_SIZE_SMALL };
-                    let b = e.frame & !0xfff;
-                    if f >= b && f < b + sz { return true; }
-                }
-                ObjType::SharedRegion | ObjType::Untyped => {
-                    let b = e.frame & !0xfff;
-                    if f >= b && f < b + e.mmio_len { return true; }
-                }
-                _ => {}
-            }
-        }
-    }
-    false
 }
 
 /// Snapshot of every physical range owned by a live object (Frame, SharedPage,
@@ -909,35 +837,6 @@ pub fn frame_in_ranges(ranges: &[(u64, u64)], frame: u64) -> bool {
         if f < b { hi = mid; } else if f >= e { lo = mid + 1; } else { return true; }
     }
     false
-}
-
-/// True if `frame` lies inside an Untyped region (so it is owned by the untyped
-/// bitmap, NOT by a standalone PMM allocation). Page-table teardown must not call
-/// pmm::free_frame on such a page: doing so would hand an untyped-owned frame to
-/// the PMM allocator while the untyped can still retype it (double ownership ->
-/// later reuse corrupts the new owner; exec VSpace swap segfault, issue #22).
-pub fn is_untyped_frame(frame: u64) -> bool {
-    let f = frame & !0xfff;
-     {
-        for i in 0..objs().len() {
-            let e = &(*objs())[i];
-            if e.live && e.ty == ObjType::Untyped && e.frame != 0 && e.mmio_len != 0 {
-                if f >= (e.frame & !0xfff) && f < e.frame + e.mmio_len { return true; }
-            }
-        }
-    }
-    false
-}
-
-/// Revoke matching capabilities from a specific table (e.g. the kernel's own).
-pub fn revoke_in(table: &mut CapTable, id: u64) -> usize {
-    table.revoke_object(id)
-}
-
-#[allow(dead_code)]
-pub fn kinds() -> [ObjKind; 0] {
-    let _ = Rights::NONE;
-    []
 }
 
 pub(crate) struct VSpaceInfo { pub(crate) root: u64, pub(crate) gen: u32, pub(crate) pcid: u16, pub(crate) tlbbitmap: u64 }

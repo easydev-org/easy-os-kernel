@@ -33,13 +33,6 @@ fn puts(s: &str) { crate::serial::write_str(s); }
 /// ```
 pub const BOOTINFO_MAGIC: u64 = 0x424f_4f54_494e_464f; // "BOOTINFO"
 
-/// Slot layout granted to the root task by the kernel (fixed, no allocation
-/// ordering needed):
-///   slot 0: ClockPage READ
-///   slot 1: Root capability (invoke root methods)
-///   slot 2: boot Untyped READ|WRITE|GRANT
-///   slot 3: archive SharedRegion READ|WRITE (if an initramfs was supplied)
-pub const SLOT_CLOCK: usize = 0;
 pub const SLOT_ROOT: usize = 1;
 pub const SLOT_UNTYPED: usize = 2;
 pub const SLOT_ARCHIVE: usize = 3;
@@ -206,6 +199,7 @@ pub fn spawn_root_task(paddr: u64, size: u64) -> Option<(usize, Option<(u64, usi
 
 /// Load and start the root task from a boot module. On success never returns
 /// (enters sched::run); returns false if the module has no loadable root task.
+#[allow(dead_code)]
 pub fn load_and_run(paddr: u64, size: u64) -> bool {
     let (t, archive) = match spawn_root_task(paddr, size) {
         Some(v) => v,

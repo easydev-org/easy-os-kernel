@@ -29,13 +29,8 @@
 //! generic core; aarch64/riscv64 map via their own map_page paths, so the
 //! PageTable object's raw entries are the canonical x86-form table).
 
-use crate::cap::ObjKind;
 use crate::pmm;
 
-/// Page-table levels (0 = top/root, 3 = leaf PT).
-pub const LEVEL_ROOT: u64 = 0;
-pub const LEVEL_PDPT: u64 = 1;
-pub const LEVEL_PD: u64 = 2;
 pub const LEVEL_PT: u64 = 3;
 
 pub const ENTRY_PRESENT: u64 = 1 << 0;
@@ -81,14 +76,6 @@ pub fn leaf_entry(page_pa: u64, perms: u64) -> u64 {
     if perms & ENTRY_USER != 0 { e |= ENTRY_USER; }
     if perms & ENTRY_NX != 0 { e |= ENTRY_NX; }
     e
-}
-
-/// Check a capability's `ObjKind` is a PageTable; returns its object id.
-pub fn pt_id_of(kind: ObjKind) -> Option<u64> {
-    match kind {
-        ObjKind::PageTable(id) => Some(id),
-        _ => None,
-    }
 }
 
 /// Allocate a zeroed table frame for a PageTable object.

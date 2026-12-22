@@ -4,10 +4,6 @@ use crate::arch::interface::{Arch, map};
 pub struct Riscv64;
 
 impl Arch for Riscv64 {
-    fn enable_interrupts() { crate::arch::riscv64::cpu::enable_interrupts() }
-    fn disable_interrupts() { crate::arch::riscv64::cpu::disable_interrupts() }
-    fn interrupts_enabled() -> bool { crate::arch::riscv64::cpu::interrupts_enabled() }
-    fn this_cpu() -> usize { crate::arch::riscv64::smp::this_cpu() }
 
     const PAGE: u64 = crate::arch::riscv64::paging::PAGE;
 
@@ -53,7 +49,7 @@ impl Arch for Riscv64 {
 
     fn frame_va_base_2m() -> u64 { 0x20_8000_0000u64 }
     fn frame_va_base_1g() -> u64 { 0x30_0000_0000u64 }
-        fn slot_window(i: u64) -> Option<(u64, u64)> { crate::arch::riscv64::platform::slot_window(i) }    fn counter() -> u64 {
+    fn counter() -> u64 {
         let v: u64;
         unsafe { core::arch::asm!("rdtime {}", out(reg) v, options(nomem, nostack)); }
         v

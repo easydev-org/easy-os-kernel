@@ -463,16 +463,6 @@ pub fn spawn(image: &[u8]) -> Option<usize> {
     spawn_opts(image, true)
 }
 
-/// Spawn an ELF. `run == false` creates the task in a SUSPENDED, not-yet-runnable
-/// state: it is fully constructed (address space, entry, caps can be granted) but
-/// is NOT enqueued, so it cannot execute until `start_task` is called. This lets a
-/// resource manager (init) spawn children STOPPED, wire all their capabilities
-/// (including name-based session routing), and only then release them — eliminating
-/// the boot race where a child runs before its capabilities are granted.
-pub fn spawn_suspended(image: &[u8]) -> Option<usize> {
-    spawn_opts(image, false)
-}
-
 /// Make a suspended task runnable. Idempotent if already runnable.
 pub fn start_task(tid: usize) -> bool {
     if tid == 0 || tid >= MAX_TASKS { return false; }
@@ -512,7 +502,6 @@ fn spawn_opts_parent(parent: usize, image: &[u8], run: bool) -> Option<usize> {
     }
     Some(tid)
 }
-pub fn spawn_with_arg(image: &[u8], start_arg: u64) -> Option<usize> { let tid = spawn(image)?; task_mut(tid).start_arg = start_arg; Some(tid) }
 /// Grant a capability to a task's table (used at spawn for initial caps).
 pub fn give_cap(tid: usize, kind: ObjKind, rights: Rights, badge: u64) -> Option<usize> {
     task_mut(tid).caps.mint(kind, rights, badge)
@@ -523,58 +512,8 @@ pub fn give_cap_at(tid: usize, slot: usize, kind: ObjKind, rights: Rights, badge
     if task_mut(tid).caps.mint_at(slot, kind, rights, badge, 0) { Some(slot) } else { None }
 }
 
-/// Map a kernel-owned physical frame into task `tid`'s address space at `va`
-/// read-only user-accessible (used for the read-only bootinfo page).
-pub fn map_ro_page(tid: usize, va: u64, frame_pa: u64) {
-    let cr3 = task(tid).cr3;
-    if cr3 != 0 {
-        crate::arch::map_page(cr3, va, frame_pa, crate::arch::map::READ | crate::arch::map::USER | crate::arch::map::EXEC);
-    }
-}
-
 /// The address space root (PML4/satp root) of a task.
 pub fn task_space_root(tid: usize) -> u64 { task(tid).cr3 }
-
-/// Spawn a task that RUNS UNDER a user-minted TCB + SchedContext object: it records
-/// the retyped TCB object id (tcb_obj) and adopts the retyped SC's budget/period as
-/// its live MCS scheduling context — so the executing task is governed by the
-/// retype-minted objects, not merely bound to them as metadata.
-pub fn spawn_with_tcb(image: &[u8], tcb_id: u64, sc_id: u64) -> Option<usize> {
-    let tid = spawn(image)?;
-    // A retyped TCB object owns its kernel stack (carved from the untyped):
-    // adopt it so the task runs on the object's stack instead of the PMM stack
-    // that spawn() allocated, then release the PMM stack.
-    let kphys = crate::object::tcb_kstack(tcb_id);
-    if kphys != 0 {
-        let old_phys = task(tid).kstack_phys;
-        crate::sched::init_task_kstack_on(tid, kphys);
-        if old_phys != 0 && old_phys != kphys {
-            // old PMM stack is no longer used; free it
-            crate::sched::free_kstack_pub(old_phys);
-        }
-    }
-    crate::object::tcb_set_tid(tcb_id, tid as i16);
-    let (budget, period) = match crate::object::sc_config(sc_id) {
-        Some(v) => v,
-        None => return Some(tid),
-    };
-    {
-        let _l = crate::sync::SCHED.lock();
-        task_mut(tid).tcb_obj = tcb_id;
-    }
-    if crate::object::sc_bind(sc_id, tid) {
-        bind_sc_refills(tid, sc_id, budget, period);
-    } else {
-        set_scheduling_context(tid, budget, period);
-    }
-    Some(tid)
-}
-
-/// The retyped TCB object id a task runs under (0 if not minted via a TCB).
-pub fn tcb_of(tid: usize) -> u64 {
-    if tid >= MAX_TASKS { return 0; }
-    task(tid).tcb_obj
-}
 
 /// Set a task's scheduling priority (0 = highest). The run-queue picks the
 /// highest-priority runnable task; ties are round-robin. Re-enqueueing is not
@@ -715,33 +654,6 @@ pub fn ticks_run_of(tid: usize) -> u64 {
     task(tid).ticks_run
 }
 
-/// Deterministic MCS charge/replenish for a specific task — the same logic the
-/// timer's `sc_tick` applies to the running task, exposed for a unit test.
-/// Returns true if the task's budget was exhausted by this charge.
-pub fn sc_charge_for_test(tid: usize, now: u64) -> bool {
-    if tid == 0 || tid >= MAX_TASKS {
-        return false;
-    }
-    let _l = crate::sync::SCHED.lock();
-    let t = task_mut(tid);
-    if t.sc_period == 0 {
-        return false;
-    }
-    // Replenish if the period elapsed.
-    if now >= t.sc_period_end {
-        let mut pe = t.sc_period_end.max(now + t.sc_period); // refill at next period
-        while pe <= now {
-            pe += t.sc_period;
-        }
-        t.sc_remaining = t.sc_budget;
-        t.sc_period_end = pe;
-    }
-    if t.sc_remaining > 0 {
-        t.sc_remaining -= 1;
-    }
-    t.sc_remaining == 0
-}
-
 /// MCS replenishment + budget enforcement, called every timer tick (before
 /// scheduling). Returns true if the current task exhausted its budget and must
 /// be preempted (the caller re-schedules).
@@ -800,24 +712,6 @@ pub fn sc_tick(now: u64) -> bool {
     false
 }
 
-/// Mint a Device capability for virtio-mmio `slot` into `tid`.
-pub fn give_device_cap(tid: usize, slot: u64) -> Option<usize> {
-    give_device_cap_rights(tid, slot, Rights::READ | Rights::WRITE)
-}
-
-/// Like `give_device_cap` but with explicit rights (e.g. include GRANT so an init
-/// can re-distribute the device to a driver).
-pub fn give_device_cap_rights(tid: usize, slot: u64, rights: Rights) -> Option<usize> {
-    let (base, len) = crate::platform::slot_window(slot)?;
-    let id = crate::object::create_full(crate::object::ObjType::Device, base, len)?;
-    task_mut(tid).caps.mint(ObjKind::Device(id), rights, 0)
-}
-
-/// Map a SharedRegion into `tid`'s space at a deterministic high VA; returns VA.
-pub fn map_region_into(tid: usize, id: u64) -> Option<u64> {
-    map_region_with_rights(tid, id, Rights::READ | Rights::WRITE)
-}
-
 /// Map a shared region; writable only if `rights` grants WRITE.
 pub fn map_region_with_rights(tid: usize, id: u64, rights: Rights) -> Option<u64> {
     let (base, len) = crate::object::region_info(id)?;
@@ -874,19 +768,6 @@ pub fn map_region_with_rights(tid: usize, id: u64, rights: Rights) -> Option<u64
 /// Physical base address of a SharedRegion capability (for DMA).
 pub fn region_phys(id: u64) -> Option<u64> {
     crate::object::region_info(id).map(|(b, _)| b)
-}
-
-/// Map the shared-page object `id` into task `tid`'s address space (read-write,
-/// user-accessible) and return the user virtual address. Requires `tid` to hold a
-/// capability referencing `id` (checked by the caller/syscall).
-pub fn map_shared_into(tid: usize, id: u64) -> Option<u64> {
-    map_shared_with_rights(tid, id, Rights::READ | Rights::WRITE)
-}
-
-/// Map a Frame object (a 4 KiB page carved from untyped) into `tid` at a
-/// deterministic VA; returns the VA. Writable + user.
-pub fn map_frame_into(tid: usize, id: u64) -> Option<u64> {
-    map_frame_into_rights(tid, id, Rights(Rights::READ.0 | Rights::WRITE.0))
 }
 
 /// Map a Frame into the caller's VSpace with permissions bounded by the Frame
@@ -966,19 +847,6 @@ pub fn map_shared_with_rights(tid: usize, id: u64, rights: Rights) -> Option<u64
     Some(va)
 }
 
-/// Does `tid` hold any capability referencing object `id` with at least READ?
-pub fn holds_obj_cap(tid: usize, id: u64) -> bool {
-    let t = task(tid);
-    for slot in 0..t.caps.capacity() {
-        if let Some(c) = t.caps.get(slot) {
-            if c.kind.references(id) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// A VSpace object was destroyed: clear `cr3` of every task that still
 /// referenced its root. Without this a task's stale cr3 points at freed (and
 /// possibly reused) page-table frames; any later walk of that task's space
@@ -1020,74 +888,5 @@ pub fn unmap_frame_everywhere(frame: u64) -> usize {
         n += crate::arch::unmap_frame(boot, frame);
     }
     n
-}
-
-pub fn task_state(tid: usize) -> u8 {
-    task(tid).state
-}
-
-pub fn task_exit_code(tid: usize) -> i64 {
-    task(tid).exit_code
-}
-
-/// Reserve a task slot for topology demos: no address space, never scheduled.
-/// Its capability table is fully usable by the declarative topology reconciler.
-pub fn spawn_user_stub() -> Option<usize> {
-    for i in 1..MAX_TASKS {
-        let t = task_mut(i);
-        if t.state == ST_UNUSED {
-            t.state = ST_DEAD; // occupied, never runnable; cr3=0 so reclaim skips
-            t.cr3 = 0;
-            return Some(i);
-        }
-    }
-    None
-}
-
-/// Release a stub task created by `spawn_user_stub` (back to UNUSED).
-pub fn free_stub(tid: usize) {
-    if tid == 0 || tid >= MAX_TASKS {
-        return;
-    }
-    let _l = crate::sync::SCHED.lock();
-    let t = task_mut(tid);
-    if t.cr3 == 0 && t.state == ST_DEAD {
-        free_kstack(t.kstack_phys);
-        crate::sched::reset_task_slot(t);
-    }
-}
-
-pub fn cap_count(tid: usize) -> usize {
-    let mut n = 0;
-    for slot in 0..task(tid).caps.capacity() {
-        if task(tid).caps.get(slot).is_some() {
-            n += 1;
-        }
-    }
-    n
-}
-
-/// Find a cap slot in `tid` matching an endpoint kind + rights.
-pub fn find_endpoint_cap(tid: usize, idx: u64, need: Rights) -> Option<usize> {
-    for slot in 0..task(tid).caps.capacity() {
-        if let Some(c) = task(tid).caps.get(slot) {
-            if c.kind == ObjKind::Endpoint(idx) && c.rights.contains(need) {
-                return Some(slot);
-            }
-        }
-    }
-    None
-}
-
-/// Find the READ-only clock-page capability in `tid`.
-pub fn find_clock_cap(tid: usize) -> Option<usize> {
-    for slot in 0..task(tid).caps.capacity() {
-        if let Some(c) = task(tid).caps.get(slot) {
-            if c.kind == ObjKind::ClockPage && c.rights.contains(Rights::READ) {
-                return Some(slot);
-            }
-        }
-    }
-    None
 }
 

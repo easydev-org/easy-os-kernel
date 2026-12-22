@@ -386,7 +386,6 @@ pub struct Pad64<T>(pub T);
 static mut CUR_BY_CORE: [Pad64<usize>; MAX_CORES] = [const { Pad64(0) }; MAX_CORES];
 static mut IDLE_KCTX: [u64; MAX_CORES] = [0; MAX_CORES];
 static mut IDLE_FPU: [FpuArea; MAX_CORES] = [const { FpuArea::init_state() }; MAX_CORES];
-static mut BOOT_CR3_BY_CORE: [u64; MAX_CORES] = [0; MAX_CORES];
 static mut IDLE_CR3: [u64; MAX_CORES] = [0; MAX_CORES];
 /// seL4 domain scheduler state: the domain currently scheduled on the BSP
 /// (sched_domain = -1 means no domain scheduling — every thread is runnable
@@ -414,9 +413,6 @@ static SCHED_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PERSISTENT: AtomicBool = AtomicBool::new(false);
 pub fn set_persistent() { PERSISTENT.store(true, Ordering::Relaxed); }
 pub fn is_persistent() -> bool { PERSISTENT.load(Ordering::Relaxed) }
-
-pub fn is_active() -> bool { SCHED_ACTIVE.load(Ordering::Relaxed) }
-pub fn activate() { SCHED_ACTIVE.store(true, Ordering::Relaxed); }
 
 /// True when the arch uses XSAVE/XRSTOR for task switches (x86 with AVX).
 #[inline]
@@ -865,44 +861,6 @@ fn rq_remove_from_locked(core: usize, tid: usize) {
     }
 }
 
-/// Retire a demo task that no AP ever claimed. If an AP has claimed it (its
-/// pref_cpu was changed from the pool marker 0xFF to a real core) we must NOT
-/// kill it: that AP is about to run it and will mark it DEAD on exit via
-/// exit_with/cur_tid. Killing a claimed task races the AP and makes the AP's
-/// pick_next find nothing (a spurious demo failure).
-pub fn retire_task(tid: usize) {
-    let _l = crate::sync::SCHED.lock();
-    rq_remove_locked(tid);
-    let t = task_mut(tid);
-    let unclaimed = t.pref_cpu == 0xFF;
-    if unclaimed && (t.state == ST_RUNNABLE || t.state == ST_BLOCKED) {
-        t.state = ST_DEAD;
-        crate::object::release_task_objects(tid);
-    }
-}
-
-/// Balance a pooled task (pref_cpu == 0xFF) onto a free AP core's ready queue.
-/// Called by the BSP after spawning a pool task: it walks the pool and hands
-/// each to a core that isn't the BSP, so APs pick it up from their own queue
-/// (no 0xFF sentinel is scanned by the APs anymore). Returns how many placed.
-pub fn rebalance(ap_cores: &[usize]) -> usize {
-    if ap_cores.is_empty() { return 0; }
-    let _l = crate::sync::SCHED.lock();
-    let mut placed = 0usize;
-    let mut rr = 0usize;
-    for i in 1..MAX_TASKS {
-        let t = task_mut(i);
-        if t.state == ST_RUNNABLE && t.pref_cpu == 0xFF {
-            let core = ap_cores[rr % ap_cores.len()];
-            rr += 1;
-            t.pref_cpu = core as u8;
-            rq_push_locked(core, i);
-            placed += 1;
-        }
-    }
-    placed
-}
-
 fn task_mut(i: usize) -> &'static mut Task {
     unsafe { &mut *ensure_task(i) }
 }
@@ -989,22 +947,6 @@ pub fn init_task_kstack_on(tid: usize, kphys: u64) {
     t.kstack_phys = kphys;
     t.kstack_top = top;
     init_task_kstack(t, kphys, top);
-}
-
-/// Bind an existing task to a kernel stack owned by a TCB object (physical
-/// base `kphys`, `KSTACK` bytes). Used when a thread is spawned from a retyped
-/// TCB object: the object's untyped page backs the stack, so the task does not
-/// allocate/release its own. Re-initialises the task's saved context and stack
-/// top just like a fresh allocation.
-pub fn set_task_kstack(tid: usize, kphys: u64) -> bool {
-    if tid == 0 || tid >= MAX_TASKS || kphys == 0 { return false; }
-    let _l = crate::sync::SCHED.lock();
-    let t = task_mut(tid);
-    let top = (kphys + KSTACK as u64) & !0xF;
-    t.kstack_phys = kphys;
-    t.kstack_top = top;
-    let _ = top;
-    true
 }
 
 /// Initialise a task's kernel context on its freshly-allocated stack: 6 zeroed
@@ -1544,9 +1486,6 @@ pub fn set_domain_schedule(domains: &[u8]) -> bool {
     true
 }
 
-/// Current domain on the BSP (-1 if domain scheduling is disabled).
-pub fn cur_domain() -> i16 { unsafe { SCHED_DOMAIN } }
-
 /// Set a task's domain (0..=MAX_DOMAINS-1; 0xFF = unrestricted, the default).
 pub fn set_task_domain(tid: usize, domain: u8) -> bool {
     if tid == 0 || tid >= MAX_TASKS || (domain as usize >= MAX_DOMAINS && domain != 0xFF) { return false; }
@@ -1770,9 +1709,6 @@ pub fn fault_current(addr: u64, rip: u64, err: u64) {
     }
 }
 
-/// seL4 fault-endpoint message kinds (word 0 of the fault Call message).
-pub const FAULT_KIND_VM: u64 = 1;
-pub const FAULT_KIND_USER: u64 = 2;
 /// Delegated syscall delivered on the fault endpoint (OS-server protocol).
 pub const FAULT_KIND_SYSCALL: u64 = 3;
 
@@ -2165,10 +2101,6 @@ fn wake(tid: usize) {
 pub const MAX_XFER_CAPS: usize = 8;
 /// Words carried per IPC message (excludes transferred capabilities).
 pub const MSG_WORDS: usize = 8;
-/// Max tasks that can be simultaneously queued on one direction of an endpoint.
-/// A core can never have more waiting tasks than MAX_TASKS, so this is safe.
-const WAIT_MAX: usize = MAX_TASKS;
-
 /// Per-endpoint wait queues: blocked senders and blocked receivers. A real
 /// Endpoint object in the object table owns one of these (seL4: the endpoint
 /// object holds `epQueue_t`), instead of a fixed static EPS array.
@@ -2276,19 +2208,6 @@ impl WaitQ {
             if let Some(nt) = Self::link_get(next) { task_mut(nt).ep_prev = prev; }
         } else {
             self.tail = prev;
-        }
-    }
-    pub fn is_empty(&self) -> bool { self.head == 0 }
-    /// Iterate the queue head-to-tail, calling `f` for each tid; if `f` returns
-    /// false, stop. (Used by cancel_badged_sends / testing.)
-    pub fn for_each<F: FnMut(usize) -> bool>(&self, mut f: F) {
-        let mut cur = self.head;
-        let mut guard = 0usize;
-        while cur != 0 && guard < MAX_TASKS + 1 {
-            let tid = match Self::link_get(cur) { Some(t) => t, None => break };
-            if !f(tid) { break; }
-            cur = task(tid).ep_next;
-            guard += 1;
         }
     }
 }
@@ -2485,65 +2404,10 @@ fn all_user_tasks_done() -> bool {
     true
 }
 
-/// Run the scheduler on an AP. Sets up this core's per-CPU state (current = its
-/// idle context) and schedules any runnable task pinned to `core`. Returns when
-/// nothing is runnable for this core (caller then idles/ticks). Safe to call
-/// repeatedly.
-/// Per-core slot: the exclusive user-task id the BSP has handed to that AP (or
-/// usize::MAX if none). APs take from here instead of scanning the shared TASKS.
-static AP_TASK: [core::sync::atomic::AtomicUsize; MAX_CORES] = [
-    core::sync::atomic::AtomicUsize::new(usize::MAX), core::sync::atomic::AtomicUsize::new(usize::MAX),
-    core::sync::atomic::AtomicUsize::new(usize::MAX), core::sync::atomic::AtomicUsize::new(usize::MAX),
-    core::sync::atomic::AtomicUsize::new(usize::MAX), core::sync::atomic::AtomicUsize::new(usize::MAX),
-    core::sync::atomic::AtomicUsize::new(usize::MAX), core::sync::atomic::AtomicUsize::new(usize::MAX),
-];
-
-/// BSP hands `tid` to `core` to run exclusively.
-pub fn assign_task_to_core(core: usize, tid: usize) {
-    task_mut(tid).pref_cpu = core as u8;
-    AP_TASK[core & (MAX_CORES - 1)].store(tid, Ordering::SeqCst);
-}
-
-/// A single global handoff slot so exactly ONE AP runs the demo task (avoids two
-/// cores racing on the same tid). `usize::MAX` = empty.
-static AP_BOOT_TASK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
-
-/// BSP offers a task to whichever AP reaches the boot handoff first.
-pub fn offer_boot_task(tid: usize) {
-    // pin away from BSP so the BSP scheduler never picks it up
-    task_mut(tid).pref_cpu = 1;
-    AP_BOOT_TASK.store(tid, Ordering::SeqCst);
-}
-
-/// AP tries to take the boot task (exactly one succeeds).
-pub fn ap_take_task(_core: usize) -> Option<usize> {
-    let t = AP_BOOT_TASK.swap(usize::MAX, Ordering::SeqCst);
-    if t == usize::MAX { None } else { Some(t) }
-}
 
 /// Run a single user task on this core (exclusive handoff) using the normal
 /// switch_context path, so SYS_EXIT returns cleanly to this core's idle context.
 pub fn task_run_info(tid: usize) -> (u64,u64,u64,u64) { let n = task(tid); (n.cr3, n.entry, n.user_rsp, n.kstack_top) }
-pub unsafe fn ap_prepare(core: usize, tid: usize, kstack_top: u64) {
-    let c = core & (MAX_CORES - 1);
-    if tid != 0 && tid < MAX_TASKS && task(tid).cr3 != 0 { crate::object::vspace_switch_in(task(tid).cr3, c); }
-    CUR_BY_CORE[c].0 = tid;
-    gdt::set_rsp0_for(core, kstack_top);
-}
-pub unsafe fn ap_enter(cr3: u64, pcid: u16, entry: u64, user_rsp: u64, start_arg: u64) -> ! { paging::load_cr3_pcid(cr3, pcid); user::enter_user_iretq(cr3, entry, user_rsp, start_arg) }
-pub fn run_task_on_core(core: usize, tid: usize) {
-    AP_READY[core & (MAX_CORES - 1)].0.store(true, Ordering::Relaxed);
-    let (cr3, pcid, entry, user_rsp, kstack_top, start_arg) = { let n = task(tid); (n.cr3, n.pcid, n.entry, n.user_rsp, n.kstack_top, n.start_arg) };
-    unsafe {
-        let c = core & (MAX_CORES - 1);
-        if cr3 != 0 { crate::object::vspace_switch_in(cr3, c); }
-        CUR_BY_CORE[c].0 = tid;
-        gdt::set_rsp0_for(core, kstack_top);
-        paging::load_cr3_pcid(cr3, pcid);
-    }
-    unsafe { user::enter_user_iretq(cr3, entry, user_rsp, start_arg) }
-}
-
 pub fn ap_sched_init(core: usize) {
     let idle_cr3 = paging::read_cr3();
     unsafe {
@@ -2602,25 +2466,6 @@ pub fn ap_scheduler_loop(core: usize) -> ! {
     }
 }
 
-pub fn run_ap(core: usize) {
-    ap_sched_init(core);
-    loop {
-        crate::cpu::enable_interrupts(); // switch leaves IF=0; re-enable each iteration
-        // Exit this round when no runnable task is pinned to this core.
-        let mut any = false;
-        for i in 1..MAX_TASKS {
-            if task(i).state == ST_RUNNABLE && task(i).pref_cpu as usize == core {
-                any = true;
-                break;
-            }
-        }
-        if !any {
-            return;
-        }
-        schedule();
-    }
-}
-
 /// Revoke every capability referencing `id` across all task tables. Returns the
 /// total number revoked. Called by `object::destroy`.
 pub fn revoke_object_everywhere(id: u64) -> usize {
@@ -2640,12 +2485,3 @@ pub fn revoke_object_everywhere(id: u64) -> usize {
     n
 }
 
-/// True once no task is left in the transient DEAD state (all reclaimed).
-pub fn all_tasks_reclaimed() -> bool {
-    for i in 1..MAX_TASKS {
-        if task(i).state == ST_DEAD {
-            return false;
-        }
-    }
-    true
-}

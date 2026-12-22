@@ -2,12 +2,6 @@
 
 use super::*;
 
-/// Create a notification object; returns its id.
-pub fn create_notification() -> Option<u64> {
-    let id = create(ObjType::Notification)?;
-    Some(id)
-}
-
 /// Leaf lock serializing notification `pending`/`waiter`/`bound_tcb` access.
 /// Callers may hold SCHED/BKL while taking it (lock order: SCHED/BKL ->
 /// NOTIFY); it never takes any other lock, so it cannot deadlock. Without it,
@@ -72,46 +66,11 @@ pub fn bind_notification_tcb(notif_id: u64, tid: i16) -> bool {
     }
 }
 
-/// The notification currently bound to TCB `tid` (if any) — diagnostic/invariant.
-pub fn notification_bound_to(tid: i16) -> Option<u64> {
-    if tid < 0 { return None; }
-    let _l = NOTIFY_LOCK.lock();
-     {
-        for i in 0..objs().len() {
-            if (*objs())[i].live && (*objs())[i].ty == ObjType::Notification
-                && (*objs())[i].bound_tcb == tid
-            {
-                return Some(OBJ_ID_BASE + (i as u64) + 1);
-            }
-        }
-    }
-    None
-}
-
-/// Signal bit 0 (the default notification bit).
-pub fn notify(id: u64) -> Option<usize> {
-    notify_bits(id, 1)
-}
-
 /// Atomically take (return + clear) the pending signal word (non-blocking).
 pub fn try_consume(id: u64) -> Option<u64> {
     let _l = NOTIFY_LOCK.lock();
     if let Some(e) = entry(id) {
         if e.ty == ObjType::Notification {
-            let p = e.pending;
-            e.pending = 0;
-            return Some(p);
-        }
-    }
-    None
-}
-
-/// Like `try_consume`, but only returns Some when at least one bit was pending
-/// (so a blocking wait blocks when nothing is signalled yet).
-pub fn try_consume_nonzero(id: u64) -> Option<u64> {
-    let _l = NOTIFY_LOCK.lock();
-    if let Some(e) = entry(id) {
-        if e.ty == ObjType::Notification && e.pending != 0 {
             let p = e.pending;
             e.pending = 0;
             return Some(p);
@@ -199,16 +158,6 @@ pub fn wait_or_consume(id: u64, tid: i16) -> Option<u64> {
     }
     e.waiter = tid;
     Some(0)
-}
-
-/// Register `tid` as the waiter (-1 to clear). Used when blocking on notify.
-pub fn set_waiter(id: u64, tid: i16) {
-    let _l = NOTIFY_LOCK.lock();
-    if let Some(e) = entry(id) {
-        if e.ty == ObjType::Notification {
-            e.waiter = tid;
-        }
-    }
 }
 
 /// Clear the registered waiter if it is still `tid` (a task that woke

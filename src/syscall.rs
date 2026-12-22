@@ -30,12 +30,6 @@ pub fn bump_syscall() {
     let me = crate::smp::this_cpu() & (crate::smp::MAX_CPUS - 1);
     unsafe { SYSCALLS_PERCPU[me] = SYSCALLS_PERCPU[me].wrapping_add(1); }
 }
-pub fn syscall_count() -> u64 {
-    let mut n = 0u64;
-    for i in 0..crate::smp::MAX_CPUS { unsafe { n = n.wrapping_add(SYSCALLS_PERCPU[i]); } }
-    n
-}
-
 /// Copy `len` bytes from task `tid`'s user virtual address `uva` into a fresh
 /// kernel buffer. The kernel NEVER dereferences a user VA directly: it walks
 /// the task's page tables and requires every byte to be a USER-accessible
@@ -66,28 +60,6 @@ pub(crate) fn copy_user_into(tid: usize, uva: u64, len: usize) -> Option<alloc::
         off += chunk;
     }
     Some(out)
-}
-
-/// Write `data` into `tid`'s address space at user VA `uva`, walking the page
-/// tables and requiring every byte to be a writable USER mapping. Returns false
-/// on any unmapped/read-only/foreign pointer.
-pub(crate) fn copy_user_out(tid: usize, uva: u64, data: &[u8]) -> bool {
-    let cr3 = crate::sched::task_run_info(tid).0;
-    if cr3 == 0 { return false; }
-    if data.is_empty() { return true; }
-    if uva < crate::user::USER_BASE || uva.checked_add(data.len() as u64).is_none() { return false; }
-    let mut off = 0usize;
-    while off < data.len() {
-        let va = uva + off as u64;
-        let pa = match crate::arch::probe_user_paddr(cr3, va, true) { Some(p) => p, None => return false };
-        let page_off = (va & 0xfff) as usize;
-        let chunk = core::cmp::min(0x1000 - page_off, data.len() - off);
-        for k in 0..chunk {
-            unsafe { core::ptr::write_volatile((pa as usize + k) as *mut u8, data[off + k]); }
-        }
-        off += chunk;
-    }
-    true
 }
 
 /// Read `count` u64 words from `tid`'s user pointer `uva` through its page
@@ -200,26 +172,6 @@ pub(crate) fn may_control(caller: usize, target: usize) -> bool {
     let t = crate::sched::task_ref(target);
     if t.parent as usize == caller { return true; }
     // Tcb capability authority: a WRITE Tcb cap bound to `target`.
-    let caps = & { sched::task_mut_ref(caller) }.caps;
-    let cap = caps.capacity();
-    for slot in 0..cap {
-        if let Some(c) = caps.get(slot) {
-            if !c.rights.contains(crate::cap::Rights::WRITE) { continue; }
-            if let crate::cap::ObjKind::Tcb(obj_id) = c.kind {
-                if crate::object::tcb_bound_tid(obj_id) == target as i16 {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// True if `caller` controls `target` through a WRITE Tcb capability (not
-/// parentage). Used by tests to prove cap-based delegation.
-#[inline]
-pub(crate) fn tcb_cap_controls(caller: usize, target: usize) -> bool {
-    if target == 0 || target >= crate::sched::MAX_TASKS { return false; }
     let caps = & { sched::task_mut_ref(caller) }.caps;
     let cap = caps.capacity();
     for slot in 0..cap {
@@ -454,29 +406,6 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::Iommu(_), IOMMU_M_PLATFORM) => op(tid, OP_IOMMU_PLATFORM, slot as u64, a1, 0, 0, 0),
         _ => unknown_method(method),
     }
-}
-
-/// True if the caller holds a capability referencing object `id`: in its own
-/// table, or inside the capability table of any CNode object it holds.
-pub(crate) fn caller_holds_object(tid: usize, id: u64) -> bool {
-    let caps = & { sched::task_mut_ref(tid) }.caps;
-    let cap = caps.capacity();
-    for slot in 0..cap {
-        if let Some(c) = caps.get(slot) {
-            if c.kind.references(id) { return true; }
-            if let crate::cap::ObjKind::CNode(cn_id) = c.kind {
-                if let Some(t) = crate::object::cnode_table(cn_id) {
-                    let n = t.capacity();
-                    for s2 in 0..n {
-                        if let Some(c2) = t.get(s2) {
-                            if c2.kind.references(id) { return true; }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    false
 }
 
 fn unknown_method(m: u32) -> u64 {

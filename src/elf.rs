@@ -11,7 +11,9 @@
 
 pub const ET_EXEC: u16 = 2;
 pub const EM_X86_64: u16 = 62;
+#[allow(dead_code)]
 pub const EM_AARCH64: u16 = 183;
+#[allow(dead_code)]
 pub const EM_RISCV: u16 = 243;
 pub const PT_LOAD: u32 = 1;
 pub const PT_INTERP: u32 = 3;
@@ -189,46 +191,3 @@ pub fn load_into(bytes: &[u8], phys_dst: u64) -> Result<(u64, u64, u64, usize), 
     Ok((entry, base, end, done.max(segments)))
 }
 
-/// Load an ELF directly at its link-time virtual addresses. Safe only because
-/// the bootstrap identity map makes physical == virtual, and the caller must
-/// have reserved [base, end) in the PMM first. Returns (entry, base, end, segs).
-///
-/// This is the M2 "run a statically linked server" path: non-PIE code executes
-/// at exactly the addresses it was linked for.
-pub fn load_in_place(bytes: &[u8]) -> Result<(u64, u64, u64, usize), ElfError> {
-    let (base, end, entry, segments) = parse_span(bytes)?;
-    // Claim the physical span so the frame allocator never hands it out.
-    crate::pmm::reserve_range(base, end);
-    let hdr: ElfHeader = unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const ElfHeader) };
-    let ph_size = core::mem::size_of::<ProgramHeader>();
-
-    // Zero the whole span first so BSS / gaps are clean.
-    let span = (end - base) as usize;
-    unsafe {
-        core::ptr::write_bytes(base as *mut u8, 0, span);
-    }
-
-    let mut done = 0;
-    for i in 0..hdr.e_phnum as usize {
-        let ph: ProgramHeader = unsafe {
-            core::ptr::read_unaligned((bytes.as_ptr() as usize + hdr.e_phoff as usize + i * ph_size) as *const ProgramHeader)
-        };
-        if ph.p_type != PT_LOAD {
-            continue;
-        }
-        let src_off = ph.p_offset as usize;
-        let n = ph.p_filesz as usize;
-        if src_off + n > bytes.len() {
-            return Err(ElfError::BadSegment);
-        }
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                bytes.as_ptr().add(src_off),
-                ph.p_vaddr as *mut u8,
-                n,
-            );
-        }
-        done += 1;
-    }
-    Ok((entry, base, end, done.max(segments)))
-}

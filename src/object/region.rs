@@ -34,7 +34,7 @@ pub fn create_region(pages: usize) -> Option<u64> {
                     // A pool-carved region doesn't free its pages on destroy (the
                     // root untyped owns them; root untyped is permanent).
                     from_untyped,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -131,7 +131,7 @@ pub fn create_region_scatter(pages: usize) -> Option<u64> {
                     waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                 (*rframes())[i] = frames;
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
@@ -140,23 +140,3 @@ pub fn create_region_scatter(pages: usize) -> Option<u64> {
     None
 }
 
-/// Is `frame` inside any live shared region OR untyped region (for
-/// free_user_space)? A frame carved from untyped is owned by the untyped, so it
-/// must not be freed here (that would double-free when the untyped is destroyed).
-pub fn is_region_frame(frame: u64) -> bool {
-    let f = frame & !0xfff;
-     {
-        for i in 0..objs().len() {
-            if (*objs())[i].live
-                && ((*objs())[i].ty == ObjType::SharedRegion || (*objs())[i].ty == ObjType::Untyped)
-                && (*objs())[i].frame != 0
-            {
-                let b = (*objs())[i].frame & !0xfff;
-                if f >= b && f < b + (*objs())[i].mmio_len {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}

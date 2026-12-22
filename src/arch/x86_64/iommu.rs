@@ -132,14 +132,6 @@ pub fn context_entry(s2_root: u64, rid: u16) -> Option<(bool, u64, u64)> {
     }
 }
 
-/// Program the hardware remapping unit (from ACPI DMAR) to use this domain's
-/// root table: memory-map the unit's registers, write the root table address
-/// (base + 0x20, 64-bit), then enable translation (GCMD bit 31 at base+0x18).
-/// Returns true when a unit was found and programmed. On platforms without a
-/// DMAR unit (QEMU microvm) this returns false and only the software tables
-/// are built.
-pub fn platform_attach(s2_root: u64) -> bool { platform_attach_at(s2_root, 0) }
-
 /// Program the remapping unit at `override_base` when non-zero, else the unit
 /// discovered from ACPI DMAR. `override_base` lets platforms without DMAR (and
 /// ktest on a scratch page) exercise the register programming path.
@@ -170,11 +162,6 @@ pub fn platform_attach_at(s2_root: u64, override_base: u64) -> bool {
         DOMAINS[i].bound = true;
     }
     true
-}
-
-pub fn unit_bound(s2_root: u64) -> Option<u64> {
-    let i = dom_index(s2_root)?;
-    unsafe { if DOMAINS[i].bound { Some(DOMAINS[i].unit_base) } else { None } }
 }
 
 /// Free the root and every lower table reachable from it, plus the VT-d root/

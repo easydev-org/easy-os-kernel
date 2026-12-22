@@ -13,7 +13,6 @@ pub mod idt;
 pub mod timer;
 pub mod serial;
 pub mod user;
-pub mod vmx;
 pub mod vmm;
 pub mod ept;
 pub mod iommu;

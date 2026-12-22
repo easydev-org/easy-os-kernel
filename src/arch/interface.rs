@@ -22,10 +22,6 @@ pub mod map {
 
 /// The operations an arch implementation must provide.
 pub trait Arch {
-    fn enable_interrupts();
-    fn disable_interrupts();
-    fn interrupts_enabled() -> bool;
-    fn this_cpu() -> usize;
 
     const PAGE: u64;
     fn map_page(space: u64, vaddr: u64, paddr: u64, perms: u64);
@@ -58,6 +54,7 @@ pub trait Arch {
     fn attach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool;
 
     fn region_va_base() -> u64;
+    #[allow(dead_code)] // used only on non-x86 bulk-map paths
     fn tlb_flush_all();
     fn shared_va_base() -> u64;
     fn shared_va_stride() -> u64;
@@ -65,7 +62,6 @@ pub trait Arch {
     fn frame_va_base_2m() -> u64;
     fn frame_va_base_1g() -> u64;
 
-    fn slot_window(i: u64) -> Option<(u64, u64)>;
 
     /// Monotonic arch counter value (x86 TSC / aarch64 CNTVCT / riscv time).
     /// Pure mechanism behind the read-only clock page's high-resolution time.
@@ -84,14 +80,6 @@ use crate::arch::riscv64::Riscv64 as Impl;
 // ---- free-function forwarders so the core can call crate::arch::map_page(..) ----
 // (Delegating to Impl avoids naming the concrete arch at every call site.)
 
-#[inline]
-pub fn enable_interrupts() { Impl::enable_interrupts() }
-#[inline]
-pub fn disable_interrupts() { Impl::disable_interrupts() }
-#[inline]
-pub fn interrupts_enabled() -> bool { Impl::interrupts_enabled() }
-#[inline]
-pub fn this_cpu() -> usize { Impl::this_cpu() }
 #[inline]
 pub fn counter() -> u64 { Impl::counter() }
 #[inline]
@@ -134,6 +122,7 @@ pub fn pt_table_at(space: u64, level: u64, vaddr: u64) -> Option<u64> { Impl::pt
 pub fn attach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool { Impl::attach_table(space, level, vaddr, child_pa) }
 #[inline]
 pub fn region_va_base() -> u64 { Impl::region_va_base() }
+#[allow(dead_code)]
 pub fn tlb_flush_all() { Impl::tlb_flush_all() }
 #[inline]
 pub fn shared_va_base() -> u64 { Impl::shared_va_base() }
@@ -143,9 +132,6 @@ pub fn shared_va_stride() -> u64 { Impl::shared_va_stride() }
 pub fn frame_va_base_2m() -> u64 { Impl::frame_va_base_2m() }
 #[inline]
 pub fn frame_va_base_1g() -> u64 { Impl::frame_va_base_1g() }
-#[inline]
-pub fn slot_window(i: u64) -> Option<(u64, u64)> { Impl::slot_window(i) }
-
 /// Full physical address (base + in-page offset) for `vaddr` in `space`, or None.
 /// Arch-neutral: used by cross-address-space supervisor access (READMEM/WRITEMEM).
 pub fn probe_paddr(space: u64, vaddr: u64) -> Option<u64> {
@@ -183,8 +169,7 @@ pub fn idle_halt() {
 // A delegated task's saved register frame is a raw copy of its arch TrapFrame
 // words. These locate the return register and the program counter within it, plus
 // the syscall instruction length (to advance RIP past it on resume).
-#[cfg(target_arch = "x86_64")]
-pub const UNIX_RET_IDX: usize = 14; // TrapFrame.rax word index
+ // TrapFrame.rax word index
 #[cfg(target_arch = "x86_64")]
 pub const UNIX_PC_IDX: usize = 17;  // TrapFrame.rip word index (18 is cs)
 #[cfg(target_arch = "x86_64")]

@@ -14,8 +14,8 @@ use core::arch::asm;
 
 pub const KCODE: u16 = 0x08;
 pub const KDATA: u16 = 0x10;
-pub const UDATA: u16 = 0x18; // OR with RPL 3 => 0x1b
-pub const UCODE: u16 = 0x20; // OR with RPL 3 => 0x23
+ // OR with RPL 3 => 0x1b
+ // OR with RPL 3 => 0x23
 
 pub const MAX_CPUS: usize = 8;
 const TSS_BYTES: usize = 104;
@@ -71,13 +71,6 @@ pub fn tss_base_sel() -> (u64, u16) {
     (tss_base_for(core), tss_sel(core))
 }
 
-/// Set the current CPU's TSS.rsp0 — the kernel stack used on ring3 traps.
-#[inline]
-pub fn set_rsp0(top: u64) {
-    let core = crate::smp::this_cpu();
-    unsafe { wr_u64(tss_base_for(core) + 4, top) }
-}
-
 #[inline]
 unsafe fn wr_u64(addr: u64, v: u64) {
     core::ptr::write_unaligned(addr as *mut u64, v);
@@ -111,27 +104,8 @@ fn build_gdt() {
     }
 }
 
-pub fn gdt_ptr_addr() -> u64 {
-     &raw const GDT_PTR as *const GdtPtr as u64
-}
 static mut GDT_PTR: GdtPtr = GdtPtr { limit: 0, base: 0 };
 
-/// 6-byte (limit + 32-bit base) GDT descriptor for the 32-bit AP trampoline.
-#[repr(C, packed)]
-pub struct GdtPtr32 {
-    limit: u16,
-    base: u32,
-}
-static mut GDT_PTR32: GdtPtr32 = GdtPtr32 { limit: 0, base: 0 };
-
-pub fn gdt_32ptr_addr() -> u64 {
-    unsafe {
-        let b = &mut *core::ptr::addr_of_mut!(GDT_PTR32);
-        b.limit = (core::mem::size_of::<Gdt>() - 1) as u16;
-        b.base = (&raw const GDT as u64) as u32;
-        b as *const GdtPtr32 as u64
-    }
-}
 
 /// Copy the whole kernel GDT to `dst` and return the address of a 6-byte
 /// descriptor (limit+32-bit base) that points at it. Used by the AP trampoline,
@@ -201,14 +175,6 @@ pub fn init() {
             options(nostack, preserves_flags),
         );
     }
-}
-
-/// AP init: set this core's TSS.rsp0 and load this core's TSS selector. The
-/// trampoline already loaded the shared GDT, so no `lgdt`/CS reload is needed
-/// (which would fault on a freshly-brought-up core).
-pub fn reload_for_cpu(core: usize, rsp0: u64) {
-    set_rsp0_for(core, rsp0);
-    load_tr(core);
 }
 
 /// Set `core`'s TSS.rsp0 (kernel stack used on ring3 traps on that core).

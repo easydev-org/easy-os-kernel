@@ -17,15 +17,10 @@ impl Rights {
     pub const SEND: Rights = Rights(1 << 3);
     pub const RECV: Rights = Rights(1 << 4);
     pub const ALL: Rights = Rights(0b1_1111);
-    pub const RO: Rights = Rights(Self::READ.0 | Self::RECV.0);
 
     #[inline]
     pub const fn contains(self, other: Rights) -> bool {
         (self.0 & other.0) == other.0
-    }
-    #[inline]
-    pub const fn and(self, other: Rights) -> Rights {
-        Rights(self.0 & other.0)
     }
 }
 
