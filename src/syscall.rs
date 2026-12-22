@@ -203,6 +203,11 @@ pub const VSPACE_M_PROTECT_RANGE: u32 = 17;
 /// VSpace/PageTable split hook: ring 3 can locate the lower tables the kernel
 /// built (seL4 PageTable_Map/Unmap work through PageTable capabilities).
 pub const VSPACE_M_PT_AT: u32 = 18;
+/// Mint a PageTable capability for an existing lower table of this VSpace at
+/// `level` covering `vaddr` (the table is borrowed: destroying the cap does
+/// not free the VSpace's page). Requires READ on the VSpace and GRANT to hand
+/// the cap on.
+pub const VSPACE_M_PT_CAP: u32 = 19;
 pub const FRAME_M_MAP: u32 = 10;
 pub const FRAME_M_UNMAP: u32 = 11;
 pub const UNTYPED_M_RETYPE: u32 = 10;
@@ -395,6 +400,7 @@ pub const OP_VSPACE_MAP_RANGE: u64 = 212;
 pub const OP_VSPACE_UNMAP_RANGE: u64 = 213;
 pub const OP_VSPACE_PROTECT_RANGE: u64 = 214;
 pub const OP_VSPACE_PT_AT: u64 = 241;
+pub const OP_VSPACE_PT_CAP: u64 = 242;
 pub const OP_TCB_READ_REGS: u64 = 148;
 pub const OP_TCB_WRITE_REGS: u64 = 149;
 pub const OP_TCB_GET_TLS: u64 = 150;
@@ -826,6 +832,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP_RANGE) => op(tid, OP_VSPACE_UNMAP_RANGE, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_PROTECT_RANGE) => op(tid, OP_VSPACE_PROTECT_RANGE, slot as u64, a1, a2, a3, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_PT_AT) => op(tid, OP_VSPACE_PT_AT, slot as u64, a1, a2, 0, 0),
+        (crate::cap::ObjKind::VSpace(_), VSPACE_M_PT_CAP) => op(tid, OP_VSPACE_PT_CAP, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Frame(_), FRAME_M_MAP) => op(tid, OP_MAP_FRAME, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Frame(_), FRAME_M_UNMAP) => op(tid, OP_UNMAP_FRAME, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Untyped(_), UNTYPED_M_RETYPE) => op(tid, OP_UNTYPED_RETYPE, slot as u64, a1, a2, a3, a4),
@@ -1521,7 +1528,8 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         | crate::cap::ObjKind::Vcpu(x)
                         | crate::cap::ObjKind::Reply(x)
                         | crate::cap::ObjKind::CNode(x)
-                        | crate::cap::ObjKind::IrqHandler(x) => x,
+                        | crate::cap::ObjKind::IrqHandler(x)
+                        | crate::cap::ObjKind::PageTable(x) => x,
                         _ => 0,
                     };
                     (id, true)
@@ -2986,6 +2994,28 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let level = a1;
             if level > 3 { return u64::MAX; }
             crate::arch::pt_table_at(root, level, a2).unwrap_or(u64::MAX)
+        }
+        OP_VSPACE_PT_CAP => {
+            // a0 = VSpace cap slot (READ), a1 = level (0..3), a2 = vaddr ->
+            // cap slot of a borrowed PageTable object for the existing table.
+            let vid = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
+                    crate::cap::ObjKind::VSpace(x) => x,
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            let root = match crate::object::vspace_root(vid) { Some(r) => r, None => return u64::MAX };
+            let level = a1;
+            if level > 3 { return u64::MAX; }
+            let pa = match crate::arch::pt_table_at(root, level, a2) { Some(p) => p, None => return u64::MAX };
+            let ptid = match crate::object::create_pagetable_borrowed(pa, level) { Some(id) => id, None => return u64::MAX };
+            match unsafe { sched::task_mut_ref(tid).caps.mint(
+                crate::cap::ObjKind::PageTable(ptid),
+                crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0) } {
+                Some(s) => s as u64,
+                None => { let _ = crate::object::destroy(ptid); u64::MAX }
+            }
         }
         OP_UNTYPED_REVOKE => {
             // a0 = untyped cap slot (needs WRITE). Destroy every object retyped

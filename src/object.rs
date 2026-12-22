@@ -1768,11 +1768,43 @@ pub fn pagetable_level(id: u64) -> Option<u64> {
     match idx(id) {
         Some(i) => unsafe {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable {
-                let l = (*objs())[i].frame_size;
+                let l = (*objs())[i].frame_size & 0x7;
                 Some(if l > 3 { 3 } else { l })
             } else { None }
         },
         None => None,
+    }
+}
+
+/// Borrow an existing page-table page (owned by a VSpace) as a PageTable
+/// object: `pa` is the table page, `level` 0..3. The object does not own the
+/// page (destroying it will not free the frame; the VSpace still owns it).
+pub fn create_pagetable_borrowed(pa: u64, level: u64) -> Option<u64> {
+    if pa == 0 || level > 3 { return None; }
+    unsafe {
+        reserve_one_obj();
+        for i in FreeObjSlots::new() {
+            if !(*objs())[i].live {
+                (*objs())[i] = Entry {
+                    live: true, ty: ObjType::PageTable, frame: pa, mmio_base: 0, mmio_len: 0,
+                    pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
+                    frame_refs: 0, frame_size: 0x100 | (level & 0x7), tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                return Some(OBJ_ID_BASE + (i as u64) + 1);
+            }
+        }
+    }
+    None
+}
+
+/// True if a PageTable object borrows a VSpace-owned table page (destroy must
+/// not free the frame).
+pub fn pagetable_borrowed(id: u64) -> bool {
+    match idx(id) {
+        Some(i) => unsafe {
+            (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable && ((*objs())[i].frame_size & 0x100) != 0
+        },
+        None => false,
     }
 }
 
@@ -2776,7 +2808,7 @@ pub fn destroy(id: u64) -> usize {
         return n;
     }
     if ty == ObjType::PageTable && frame != 0 {
-        pmm::free_meta_or_frame(frame);
+        if !pagetable_borrowed(id) { pmm::free_meta_or_frame(frame); }
         let n = crate::sched::revoke_object_everywhere(id);
         return n;
     }

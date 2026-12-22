@@ -155,6 +155,7 @@ const VSPACE_MAP_RANGE: u32 = 15;
 const VSPACE_UNMAP_RANGE: u32 = 16;
 const VSPACE_PROTECT_RANGE: u32 = 17;
 const VSPACE_PT_AT: u32 = 18;
+const VSPACE_PT_CAP: u32 = 19;
 const FRAME_MAP: u32 = 10;
 const FRAME_UNMAP: u32 = 11;
 const PAGE_MAP: u32 = 10;
@@ -4216,6 +4217,19 @@ unsafe fn main() -> ! {
             // Unmapped vaddr: no lower table exists at leaf level.
             let none = invoke2(inv(vs_pt, VSPACE_PT_AT), 3, arch::TEST_VA + 0x7ff_000);
             check(none == u64::MAX, "vspace_pt_at_unmapped");
+            // Mint a PageTable cap for the VSpace's existing leaf table and
+            // read its raw entry for the mapped vaddr through the cap.
+            let ptcap = invoke2(inv(vs_pt, VSPACE_PT_CAP), 3, pva);
+            check(ptcap != u64::MAX, "vspace_pt_cap_mint");
+            check(invoke1(inv(ptcap, CAP_KIND), ptcap) == 19, "vspace_pt_cap_kind");
+            check(invoke1(inv(ptcap, PT_PHYS), ptcap) == l3, "vspace_pt_cap_same_page");
+            check(invoke1(inv(ptcap, PT_LEVEL), ptcap) == 3, "vspace_pt_cap_level");
+            let pe = invoke1(inv(ptcap, PT_ENTRY), pva);
+            check(pe != u64::MAX && (pe & 1) == 1, "vspace_pt_cap_entry_present");
+            // Destroying the borrowed cap must not free the VSpace's table.
+            check(invoke0(inv(ptcap, CAP_DELETE)) != u64::MAX, "vspace_pt_cap_delete");
+            check(invoke2(inv(vs_pt, VSPACE_PT_AT), 3, pva) == l3, "vspace_pt_cap_table_still_live");
+            check(invoke2(inv(vs_pt, VSPACE_PT_CAP), 4, pva) == u64::MAX, "vspace_pt_cap_bad_level");
             let _ = invoke0(inv(vs_pt, CAP_DELETE));
         }
         // READ-only cap cannot map/unmap/setlevel.

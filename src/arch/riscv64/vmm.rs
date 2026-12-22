@@ -77,8 +77,11 @@ pub fn create() -> Option<u64> {
                 VCPUS[i] = ZERO_VCPU;
                 VCPUS[i].live = 1;
                 // mstatus template for VS-mode: MPP=S(01) bits 12:11, MPV=1
-                // (bit 39), MPIE=1 (bit 7), MIE=0.
-                VCPUS[i].mstatus_tmpl = (1 << 11) | (1 << 39) | (1 << 7);
+                // (bit 39), MPIE=0 (bit 7 clear) so mret leaves MIE=0: the
+                // timer/IPI M-mode interrupts must not preempt the host while
+                // the guest runs (the trap vector would use mscratch, which
+                // holds the vcpu pointer during guest execution).
+                VCPUS[i].mstatus_tmpl = (1 << 11) | (1 << 39);
                 return Some(i as u64);
             }
         }
@@ -348,7 +351,7 @@ vcpu_run_asm:
     // mstatus: keep host base but set MPP=S, MPV=1, MPIE=1, MIE=0.
     li t1, ~(3 << 11)
     and t0, t0, t1
-    li t1, (1 << 11) | (1 << 39) | (1 << 7)
+    li t1, (1 << 11) | (1 << 39)
     or t0, t0, t1
     li t1, (1 << 3)
     not t1, t1
