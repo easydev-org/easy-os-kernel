@@ -1,0 +1,175 @@
+# 后续计划（seL4 对齐之后的工程化与 ABI 收敛）
+
+本文档是 `docs/sel4-align.md` 之后的后续计划：机制/授权模型对齐已基本完成
+（x86_64 ktest 956 PASS / aarch64 822-867 PASS / riscv64 865 PASS），接下来的
+重点是**代码质量、结构、ABI 语义补齐与跨仓库收尾**。
+
+> 约定：每个阶段都有可验证的验收标准（`ktest` / CI / 文档检查），
+> 内核改动只在内核仓库，easyrt 在 easyrt 仓库，server 在 servers 仓库。
+
+---
+
+## 0. 当前基线（2026-12-22）
+
+| 项 | 状态 |
+|---|---|
+| kernel 分支 `sel4-align` | HEAD `118a245`，40 个特性提交，ktest 全绿 |
+| easyrt 分支 `sel4-align` | HEAD `e9e12a7`，CI run 51088063206 绿 |
+| servers | 未适配（见 issue #27 与第 5 节） |
+| 规模 | `src` 约 27,300 行；`syscall.rs` 3,948 行（`op()` 2,978 行/175 臂） |
+| 告警 | 596 条（272 unnecessary unsafe / 49 fn-item cast / 21 static_mut_refs） |
+| 全局状态 | 150 处 `static mut`；`unsafe` 1,019 处 |
+| 文档 | `docs/KERNEL-ABI.md` 仍含 `0xffff_ffff`/`UNTYPED_CREATE` 等 7 处旧内容；`docs/sel4-align.md` Remaining 段有过期项 |
+
+---
+
+## 阶段 1：清理与一致性（低风险，1-2 天）
+
+目标：消除死代码、编号碰撞和文档漂移，为后续重构打底。
+
+- [ ] **死代码清理**
+  - 删除 `src/syscall.rs` 中无引用的 `INVOKE_ROOT`（保留 ktest 里本地常量用于
+    “魔法槽被拒”测试）；
+  - 删除 `UNTYPED_M_CREATE` 常量、`OP_UNTYPED_CREATE` 分支及 `object::create_untyped`
+    的不可达路径（保留 `untyped_split`/`retype`）；
+  - 删除 `TCB_M_CONFIGURE` 的重复匹配臂（`syscall.rs:816-817`）。
+- [ ] **Root / Tcb-cap 方法号去碰撞**
+  - 当前 16..25 共 10 个编号在 Root 方法（`TCB_M_THREAD_CREATE` 等）与
+    Tcb-cap 方法（`TCB_M_CAP_KILL` 等）间复用；
+  - 方案：Root 方法号统一移到 100+ 段（或引入 `ROOT_M_*` 命名空间常量），
+    同步 `easyrt` 常量、`tests/abi_check.py`、`ktest`、`docs/KERNEL-ABI.md`。
+- [ ] **文档同步**
+  - `docs/KERNEL-ABI.md`：Root 槽 1、bootinfo 布局、删除 `0xffff_ffff` /
+    `UNTYPED_CREATE`、更新 Root 方法表编号（61/62/63/…）、补
+    `SCHED_DOMAIN_SCHEDULE`/`SET_DOMAIN`/`GET_DOMAIN`/`SET_MCP`/`GET_MCP`/
+    `IRQ_GET`/`VCPU_SET_EPT`/`VCPU_GET_EPT`/`IOMMU_*`/`PT_*`/`VSPACE_M_PT_*`；
+  - `docs/sel4-align.md`：删除 Remaining 段中已完成项，只保留真实剩余
+    （ACPI IORT 硬件验证、平台 IOMMU 实机、easyrt/server 迁移）。
+- [ ] **告警收敛第一批**
+  - 修 `unnecessary unsafe`、函数项转整数、`unreachable pattern`；
+  - 在 `src/main.rs` 加 `#![deny(static_mut_refs)]` 前先列出 21 处清单，
+    分批改 `&raw const`/`&raw mut` 或 `UnsafeCell` 包装。
+- 验收：`ktest` 三架构仍全绿；`cargo build`（rustc）告警降到 <100；
+  `docs/KERNEL-ABI.md` 中无 `0xffff_ffff`/`UNTYPED_CREATE`。
+
+---
+
+## 阶段 2：结构化错误码（ABI 收敛，2-3 天）
+
+目标：从“所有失败都是 `u64::MAX`”升级为可区分的错误模型，同时保持 ABI 简单。
+
+- [ ] 设计：错误编码在返回值中，建议 `u64` 高 32 位为 magic `0xE000_0000`
+  （或使用返回值 `< 0` 的符号位约定），低 32 位为 errno；或保持 `u64::MAX`
+  表示“未指定错误”，新增 `SYS_ERRNO`/`CAP_M_ERRNO` 查询最近一次错误。
+  **优先选择不改现有成功返回值语义的方案**（`u64::MAX` 仍兼容，错误详情另取）。
+- [ ] 错误枚举（对齐 seL4）：`InvalidCapability`、`MissingCapability`、
+  `FailedLookup`、`RangeError`、`AlignmentError`、`OutOfMemory`、`Truncated`、
+  `InvalidArgument`、`NotSupported`、`Revoked`、`Timeout`、`PeerDied`。
+- [ ] 内核在 `syscall.rs`/`object.rs`/`cap.rs` 主要失败路径填充 errno；
+  `easyrt` 增加 `last_error()`；`abi_check.py` 校验错误常量。
+- [ ] ktest：对每类错误断言 errno（无权限 / 槽占用 / 对齐 / OOM / 未映射）。
+- 验收：现有测试语义不变（`u64::MAX` 仍表示失败）；新增 `errno_*` ktest 通过。
+
+---
+
+## 阶段 3：模块化重构（结构性，1-2 周）
+
+目标：把巨型单文件分发拆成可维护的对象模块，贴近 seL4 的“薄 API 层 + 每对象
+invocation”。
+
+- [ ] **拆分 `src/syscall.rs`**
+  - 保留 `dispatch()`（核心 syscall 分派）与 `invoke()`（`(kind, method)` 路由）；
+  - 将 `op()` 的 175 个臂按对象移到 `src/invoke/{ipc,cap,cnode,tcb,vspace,
+    frame,untyped,sched,irq,vcpu,ept,iommu,pagetable,device,region}.rs`；
+  - 每个模块只暴露 `pub fn dispatch(tid, slot, a1..a4) -> u64`。
+- [ ] **拆分 `src/object.rs`**（3,129 行）
+  - `object/table.rs`（Entry/OBJS/ubits/rframes/epq 等表管理）
+  - `object/untyped.rs`（retype/split/revoke）
+  - `object/frame.rs` / `object/vspace.rs` / `object/tcb.rs` / `object/irq.rs`
+    / `object/notify.rs` / `object/cnode.rs` / `object/virt.rs`（Vcpu/Ept/Iommu/PageTable）
+- [ ] **拆分 `src/sched.rs` + `src/sched/ipc_block.rs`**
+  - 调度器（runqueue/domain/switch/shootdown）与 IPC（endpoint/notification/reply）分离，
+    每块不超过 ~1,000 行。
+- [ ] **架构层收敛**
+  - 抽公共启动骨架（`arch/aarch64/main.rs` 与 `riscv64/main.rs` 约 537 行重复 diff）；
+  - 把共享核心里的 36 处 `cfg(target_arch)` 与 x86 专属调用
+    （`paging::read_cr3/flush_current_tlb/map_mmio_user_rw`、`cpu::PCID_ENABLED/XSAVE_ENABLED`）
+    收进 `Arch` trait 或 `arch/interface.rs`。
+- [ ] **ktest 拆分**：把 4,604 行单文件拆为 `ktest/src/tests/*.rs`（按对象/子系统），
+  保持输出格式与现有 1,031 个 check 不变。
+- 验收：三架构 ktest 通过数不下降；`syscall.rs` < 600 行；`op()` 巨型函数消失；
+  `cargo build` 告警清零（或 <20）。
+
+---
+
+## 阶段 4：并发/一致性增强（3-5 天）
+
+- [ ] **domain 调度 per-core**：`SCHED_DOMAIN`/`DOMAIN_SCHEDULE*` 从全局静态改为
+  每核状态（或明确文档化“仅 BSP 生效”并在 SMP 下返回不支持）。
+- [ ] **revoke 性能**：`revoke_cap_subtree` 的全表不动点扫描改为按 `parent_id`
+  建索引（或 MDB 双向链表），复杂度从 O(全表²) 降到 O(子树)。
+- [ ] **`OP_CAP_FIND` 覆盖全部 kind**（目前只支持 0/1/3/4/5），并考虑按 kind 建索引。
+- [ ] **静态状态治理**：把 `static mut` 收敛到 `SyncCell<T>`/`UnsafeCell` 包装，
+  目标 < 50 处；对共享核心模块标注锁/中断假设。
+- [ ] 验收：新增 SMP domain / revoke 性能 / cap_find kind 覆盖 ktest。
+
+---
+
+## 阶段 5：seL4 语义缺口补齐（按用户态影响排序）
+
+1. [ ] **每线程 CSpace root**：CNode 支持 guard/depth 并可设为任务的 CSpace root；
+   `TCB_SetSpace` 同时设置 VSpace 与 CSpace；`CNode_Mint/Copy` 支持目标 CNode +
+   offset/depth（seL4 Untyped_Retype 目标 CNode 同此）。
+2. [ ] **Notification badge**：`Wait`/`Notify` 交付/携带 badge，`easyrt` 暴露。
+3. [ ] **Root 能力细分**：将 `ObjKind::Root` 拆为 `IRQControl`/`Untyped`/
+   `TCB`/`VSpace` 等细粒度能力，或至少对 Root 方法检查 cap rights；
+   去掉 `may_control` 的 parentage 旁路（改为显式兼容开关）。
+4. [ ] **Untyped_Retype 目标**：支持目标 CNode/offset/depth 与对齐规则
+   （当前只 retype 到调用者自己的表、返回首槽）。
+5. [ ] **aarch64 隔离**：开启 PAN/UAO（或文档化依赖页表+物理别名）；
+   riscv64 S-mode 路径的 PMP/SBI 边界文档化。
+6. 验收：每项有对应 ktest；`abi_check.py` 与新方法同步；文档更新。
+
+---
+
+## 阶段 6：跨仓库收尾（依赖外部仓库，跟踪 issue #27）
+
+- [ ] kernel `sel4-align` 合并到 main；easyrt `sel4-align` 合并到 main，
+  去掉 CI 中 `ref: sel4-align`。
+- [ ] easyrt 后续补齐：EPT/IOMMU/PageTable/vcpu_set_ept 封装、
+  `create_task_in_vspace` 授 untyped、base-linux kind 映射（Clock/Root/Untyped）。
+- [ ] `easy-os-servers` 适配：`init_rs` 槽位与 untyped 内存、`vmm_rs`/
+  `easyemu_vmm_rs` EPT 对象迁移、`zonemgr_rs` untyped 化。
+- [ ] `easy-os-cube` / `unixulator` / `easy-os-userland` 依赖升级与回归。
+- [ ] issue #22 linuxserver 复测并关闭；issue #27 逐项勾选关闭。
+
+---
+
+## 里程碑与顺序
+
+```
+阶段1 清理/文档/警告  ──> 阶段2 错误码 ──> 阶段3 模块化重构 ──> 阶段4 并发增强
+                                                        │
+                                                        └──> 阶段5 seL4 语义补齐
+阶段6 跨仓库收尾（与阶段1-5 并行，独立仓库）
+```
+
+| 里程碑 | 内容 | 验收 |
+|---|---|---|
+| M1 | 阶段1 完成 | ktest 全绿，告警 <100，文档无旧 ABI |
+| M2 | 阶段2 完成 | errno_* ktest 通过，easyrt `last_error()` |
+| M3 | 阶段3 完成 | `syscall.rs` <600 行，ktest 拆模块，三架构全绿 |
+| M4 | 阶段4 完成 | SMP domain/revoke/cap_find 测试通过 |
+| M5 | 阶段5 完成 | 每线程 CSpace、notification badge、Root 细分等 ktest 通过 |
+| M6 | 阶段6 完成 | servers/cube/unixulator 回归通过，issue #22/#27 关闭 |
+
+## 风险与注意事项
+
+- 阶段 1 的方法号重排是 **ABI 破坏性改动**：必须与 easyrt/ktest/servers 同步，
+  建议在 `sel4-align` 合并 main 之前一次完成。
+- 阶段 3 的拆分只移动代码不改语义，必须保持 ktest 的 check 名字与数量不变，
+  便于回归对比。
+- 阶段 5 的 Root 细分会影响 `easyrt::inv_root` 与所有 root 调用点，需要与
+  easyrt 仓库协同（easyrt 目前从 bootinfo `[5]` 读 Root 槽位）。
+- 硬件相关项（SMMUv3 实机、ACPI IORT、aarch64 PAN）在 QEMU 上只能部分验证，
+  需在文档中标注验证边界。
