@@ -61,7 +61,12 @@ pub fn grant_root_caps(
     // Keep a kernel-private PMM reserve: the kernel still allocates page-table
     // pages, kernel stacks between tasks and its object bookkeeping from PMM;
     // seL4's analogue is the kernel's small static pool.
-    const KERNEL_RESERVE_FRAMES: usize = 8192; // 32 MiB
+    // The kernel still loads task ELFs (alloc_contiguous), owns per-task kernel
+    // stacks and grows its metadata (object/cap) tables from PMM. A 5-zone
+    // desktop test spawns 5 Xorg + 5 linuxserver + helper processes and creates
+    // tens of thousands of Frame objects, which needs well over 32 MiB: with a
+    // 32 MiB reserve PMM ran dry and the kernel panicked in the allocator.
+    const KERNEL_RESERVE_FRAMES: usize = 32768; // 128 MiB
     let mut untyped_base = 0u64;
     let mut untyped_bytes = 0u64;
     let mut untyped_slot = u64::MAX;

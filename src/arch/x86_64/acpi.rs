@@ -3,10 +3,26 @@
 
 use crate::serial;
 
+// ACPI tables live in low RAM (the identity map covers exactly the RAM the
+// PMM manages: [new_reserved_end, pmm::ram_top())). A large -initrd loaded at
+// the top of RAM can overwrite the ACPI tables before the kernel runs, leaving
+// the RSDP/XSDT/MADT bytes garbage; a garbage table pointer can then point at
+// or past ram_top() (e.g. exactly 0xc0000000, unmapped), which faulted with an
+// unhandled kernel #PF during early boot. Make every ACPI read bounds-checked:
+// out-of-range reads behave as zero so parsing fails cleanly and falls back.
 #[inline]
-fn rd8(a: u64) -> u8 { unsafe { core::ptr::read_unaligned(a as *const u8) } }
+fn acpi_mapped(a: u64) -> bool {
+    let top = crate::pmm::ram_top();
+    // The very first pages (IVT/boot data) are reserved, and the kernel sits in
+    // the low region; ACPI tables are always below ram_top and above 0x100000.
+    a >= 0x100000 && a < top
+}
 #[inline]
-fn rd32(a: u64) -> u32 { unsafe { core::ptr::read_unaligned(a as *const u32) } }
+fn rd8(a: u64) -> u8 { if !acpi_mapped(a) { return 0; } unsafe { core::ptr::read_unaligned(a as *const u8) } }
+#[inline]
+fn rd16(a: u64) -> u16 { if !acpi_mapped(a) || !acpi_mapped(a + 1) { return 0; } unsafe { core::ptr::read_unaligned(a as *const u16) } }
+#[inline]
+fn rd32(a: u64) -> u32 { if !acpi_mapped(a) || !acpi_mapped(a + 3) { return 0; } unsafe { core::ptr::read_unaligned(a as *const u32) } }
 
 pub const MAX_CPUS: usize = 8;
 
@@ -17,6 +33,9 @@ pub struct Topology {
 }
 
 fn checksum_ok(addr: u64, len: usize) -> bool {
+    if len == 0 || len > (1 << 20) || !acpi_mapped(addr) || !acpi_mapped(addr + len as u64 - 1) {
+        return false;
+    }
     let mut sum: u8 = 0;
     for i in 0..len {
         sum = sum.wrapping_add(rd8(addr + i as u64));
@@ -109,7 +128,7 @@ pub fn parse_dmar(rsdp: u64) -> usize {
     if xsdt == 0 { return 0; }
     let is_xsdt = rev >= 2;
     let sdt_len = rd32(xsdt + 4) as usize;
-    if sdt_len < 36 || !checksum_ok(xsdt, sdt_len) { return 0; }
+    if sdt_len < 36 || sdt_len > (1 << 20) || !checksum_ok(xsdt, sdt_len) { return 0; }
     let entries_start = xsdt + 36;
     let mut dmar = 0u64;
     if is_xsdt {
@@ -133,7 +152,7 @@ pub fn parse_dmar(rsdp: u64) -> usize {
     }
     if dmar == 0 { return 0; }
     let len = rd32(dmar + 4) as usize;
-    if len < 48 || !checksum_ok(dmar, len) { return 0; }
+    if len < 48 || len > (1 << 20) || !checksum_ok(dmar, len) { return 0; }
     // DMAR header: 36-byte ACPI header + host_address_width(1) + flags(1) +
     // reserved(10) = 48 bytes; then remapping structures, each with
     // type(2) length(2) then structure-specific fields.
@@ -185,9 +204,6 @@ pub fn parse_dmar(rsdp: u64) -> usize {
     unsafe { DMAR_COUNT }
 }
 
-#[inline]
-fn rd16(a: u64) -> u16 { unsafe { core::ptr::read_unaligned(a as *const u16) } }
-
 /// Parse ACPI to discover CPUs. `rsdp` is the physical RSDP address from PVH.
 pub fn parse(rsdp: u64) -> Option<Topology> {
     if rsdp == 0 {
@@ -218,7 +234,7 @@ pub fn parse(rsdp: u64) -> Option<Topology> {
         }
     }
     let sdt_len = rd32(xsdt + 4) as usize;
-    if !checksum_ok(xsdt, sdt_len) {
+    if sdt_len < 36 || sdt_len > (1 << 20) || !checksum_ok(xsdt, sdt_len) {
         return None;
     }
     let entries_start = xsdt + 36;
@@ -254,6 +270,7 @@ pub fn parse(rsdp: u64) -> Option<Topology> {
     }
     // MADT: header 36 bytes, then records: type(1) len(1) ...
     let madt_len = rd32(madt + 4) as usize;
+    if madt_len < 44 || madt_len > (1 << 20) { return None; }
     let lapic_base = rd32(madt + 36) as u64; // local APIC address
     let mut cpus = 0usize;
     let mut ids = [0u8; MAX_CPUS];
