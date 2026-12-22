@@ -66,6 +66,15 @@ authority-model alignment with seL4 in the kernel repository, verified by
   system registers, routes SPIs via GICD_IROUTER, sends SGIs via
   ICC_SGI0R_EL1, and routes FIQ vector slots to the IRQ handler (GICv3 group 0
   interrupts arrive as FIQ). GICv2 path unchanged; ktest passes on both.
+- **Capability-table growth is chunked and bounded** (issue #26): the
+  overflow region is a directory of fixed-size 256-slot chunks (`CHUNK_SLOTS`)
+  whose pointer array grows geometrically, so growing a table never needs one
+  multi-MB contiguous kernel-heap allocation; every allocation uses
+  `alloc::alloc::alloc` and checks null, so OOM returns `None`/`false`
+  (syscall `u64::MAX`) instead of panicking. The table is capped at
+  `MAX_CAP_SLOTS` (262,400 slots), and `OP_UNTYPED_RETYPE` rejects oversized
+  batch counts up front. ktest `capgrow_*` covers a high CNode slot, 1200
+  derived caps in overflow + revoke, and a 1,000,000-count retype refusal.
 - **Boot-untyped ownership guard**: frames inside the boot untyped handed to the
   root task are never returned to the PMM free pool by VSpace teardown
   (`pmm::in_boot_untyped` / `set_boot_untyped_range`), so an untyped-backed

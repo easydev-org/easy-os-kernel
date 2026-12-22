@@ -125,15 +125,33 @@ impl ObjKind {
     }
 }
 
+/// Number of capability slots in one overflow chunk. Every chunk is a small
+/// standalone heap allocation (CHUNK_SLOTS * sizeof(Cap) ~= 12 KiB), so growing
+/// the table never requires one large physically-contiguous allocation (issue
+/// #26: a linear overflow Vec::with_capacity reached 4 MiB and aborted the
+/// kernel on OOM).
+pub const CHUNK_SLOTS: usize = 256;
+/// Hard cap on the number of overflow chunks: the maximum capability-table size
+/// is MAX_SLOTS + MAX_CHUNKS * CHUNK_SLOTS slots (262,400). Growth beyond this
+/// fails cleanly (returns false / None) instead of looping or panicking.
+pub const MAX_CHUNKS: usize = 1024;
+/// Maximum addressable slots in one CapTable (documented bound).
+pub const MAX_CAP_SLOTS: usize = MAX_SLOTS + MAX_CHUNKS * CHUNK_SLOTS;
+
 pub struct CapTable {
     /// Base CNode: MAX_SLOTS capability slots, heap-allocated lazily (null until
     /// first use). Keeping the slots OFF the TCB keeps Task small (the table no
     /// longer inlines ~8 KiB into every TCB).  Slots beyond MAX_SLOTS live in the
-    /// growable `ovf` region, so the table is not capped at MAX_SLOTS.
+    /// growable chunked overflow region, so the table is not capped at MAX_SLOTS.
     slots: *mut Cap,
-    /// Overflow slots (heap-owned) for indices >= MAX_SLOTS. Grown by mint().
-    ovf: *mut Cap,
-    ovf_len: usize,
+    /// Chunk directory for indices >= MAX_SLOTS: an array of `chunks_cap`
+    /// pointers to heap-allocated `[Cap; CHUNK_SLOTS]` blocks. The directory
+    /// itself grows geometrically (doubling), so its own allocations stay small
+    /// (8 bytes per chunk pointer). `nchunks` entries are allocated; every slot
+    /// in a chunk is initialised to EMPTY_CAP at allocation.
+    chunks: *mut *mut Cap,
+    chunks_cap: usize,
+    nchunks: usize,
     /// Per-task endpoint index: up to EP_IDX_MAX distinct Endpoint objects the
     /// task holds caps to (endpoint id -> OR of rights, first badge). Inline and
     /// fixed-size: no heap allocation and no Vec drop, so a concurrent
@@ -164,20 +182,32 @@ const EMPTY_EPIDX: EpIdx = EpIdx { id: 0, rights: 0, badge: 0 };
 
 impl Drop for CapTable {
     fn drop(&mut self) {
-        if !self.slots.is_null() {
-            unsafe {
-                let v = alloc::vec::Vec::from_raw_parts(self.slots, MAX_SLOTS, MAX_SLOTS);
-                drop(v);
+        unsafe {
+            if !self.slots.is_null() {
+                alloc::alloc::dealloc(
+                    self.slots as *mut u8,
+                    core::alloc::Layout::array::<Cap>(MAX_SLOTS).unwrap(),
+                );
+                self.slots = core::ptr::null_mut();
             }
-            self.slots = core::ptr::null_mut();
-        }
-        if !self.ovf.is_null() {
-            unsafe {
-                let v = alloc::vec::Vec::from_raw_parts(self.ovf, self.ovf_len, self.ovf_len);
-                drop(v);
+            if !self.chunks.is_null() {
+                for c in 0..self.nchunks {
+                    let p = *self.chunks.add(c);
+                    if !p.is_null() {
+                        alloc::alloc::dealloc(
+                            p as *mut u8,
+                            core::alloc::Layout::array::<Cap>(CHUNK_SLOTS).unwrap(),
+                        );
+                    }
+                }
+                alloc::alloc::dealloc(
+                    self.chunks as *mut u8,
+                    core::alloc::Layout::array::<*mut Cap>(self.chunks_cap).unwrap(),
+                );
+                self.chunks = core::ptr::null_mut();
             }
-            self.ovf = core::ptr::null_mut();
-            self.ovf_len = 0;
+            self.chunks_cap = 0;
+            self.nchunks = 0;
         }
     }
 }
@@ -186,8 +216,9 @@ impl CapTable {
     pub const fn new() -> Self {
         CapTable {
             slots: core::ptr::null_mut(),
-            ovf: core::ptr::null_mut(),
-            ovf_len: 0,
+            chunks: core::ptr::null_mut(),
+            chunks_cap: 0,
+            nchunks: 0,
             ep_idx: [EMPTY_EPIDX; EP_IDX_MAX],
             ep_n: 0,
             next_free: 0,
@@ -201,25 +232,31 @@ impl CapTable {
     }
 
     /// Lazily allocate the base slot array (heap). Returns the slots pointer, or null.
+    /// Uses `alloc::alloc::alloc` directly and checks for null so an exhausted
+    /// heap fails the syscall cleanly instead of aborting via Vec's OOM handler.
     fn base(&mut self) -> *mut Cap {
         if self.slots.is_null() {
-            let mut v: alloc::vec::Vec<Cap> = alloc::vec::Vec::with_capacity(MAX_SLOTS);
-            for _ in 0..MAX_SLOTS {
-                v.push(EMPTY_CAP);
+            let layout = match core::alloc::Layout::array::<Cap>(MAX_SLOTS) {
+                Ok(l) => l,
+                Err(_) => return core::ptr::null_mut(),
+            };
+            let p = unsafe { alloc::alloc::alloc(layout) as *mut Cap };
+            if p.is_null() { return core::ptr::null_mut(); }
+            unsafe {
+                for i in 0..MAX_SLOTS { core::ptr::write(p.add(i), EMPTY_CAP); }
             }
-            self.slots = v.as_mut_ptr();
-            core::mem::forget(v);
+            self.slots = p;
         }
         self.slots
     }
 
-    /// Number of slots currently addressable (base + overflow).
+    /// Number of slots currently addressable (base + chunked overflow).
     #[inline]
     pub fn capacity(&self) -> usize {
-        if self.slots.is_null() && self.ovf_len == 0 {
+        if self.slots.is_null() && self.nchunks == 0 {
             0
         } else {
-            MAX_SLOTS + self.ovf_len
+            MAX_SLOTS + self.nchunks * CHUNK_SLOTS
         }
     }
 
@@ -233,11 +270,15 @@ impl CapTable {
             }
         } else {
             let o = i - MAX_SLOTS;
-            if o < self.ovf_len && !self.ovf.is_null() {
-                Some(unsafe { &*self.ovf.add(o) })
-            } else {
-                None
+            let c = o / CHUNK_SLOTS;
+            let off = o % CHUNK_SLOTS;
+            if c < self.nchunks && !self.chunks.is_null() {
+                let p = unsafe { *self.chunks.add(c) };
+                if !p.is_null() {
+                    return Some(unsafe { &*p.add(off) });
+                }
             }
+            None
         }
     }
 
@@ -252,39 +293,76 @@ impl CapTable {
             }
         } else {
             let o = i - MAX_SLOTS;
-            if o < self.ovf_len && !self.ovf.is_null() {
-                Some(unsafe { &mut *self.ovf.add(o) })
-            } else {
-                None
+            let c = o / CHUNK_SLOTS;
+            let off = o % CHUNK_SLOTS;
+            if c < self.nchunks && !self.chunks.is_null() {
+                let p = unsafe { *self.chunks.add(c) };
+                if !p.is_null() {
+                    return Some(unsafe { &mut *p.add(off) });
+                }
             }
+            None
         }
     }
 
-    /// Grow the overflow region by one block of MAX_SLOTS slots (heap-allocated).
-    /// Returns false on allocation failure.
-    fn grow_ovf(&mut self) -> bool {
-        let new_len = self.ovf_len + MAX_SLOTS;
-        let mut v: alloc::vec::Vec<Cap> = alloc::vec::Vec::with_capacity(new_len);
-        // Copy existing overflow slots.
-        for o in 0..self.ovf_len {
-            v.push(unsafe { *self.ovf.add(o) });
-        }
-        // New slots are empty.
-        for _ in self.ovf_len..new_len {
-            v.push(EMPTY_CAP);
-        }
-        let ptr = v.as_mut_ptr();
-        core::mem::forget(v); // table owns the memory now
-        // Free the old overflow region back to the heap.
-        if !self.ovf.is_null() {
+    /// Ensure at least `need` overflow chunks are allocated. The chunk pointer
+    /// directory grows geometrically (doubling, 8 bytes/entry), and each chunk is
+    /// one small fixed-size heap block; every allocation goes through
+    /// `alloc::alloc::alloc` and checks for null, so OOM returns false instead of
+    /// panicking (issue #26). Returns false when `need > MAX_CHUNKS` or on OOM.
+    fn grow_chunks(&mut self, need: usize) -> bool {
+        if need > MAX_CHUNKS { return false; }
+        if need <= self.nchunks { return true; }
+        // Grow the chunk directory geometrically.
+        if need > self.chunks_cap {
+            let mut new_cap = if self.chunks_cap == 0 { 8 } else { self.chunks_cap * 2 };
+            while new_cap < need { new_cap *= 2; }
+            if new_cap > MAX_CHUNKS { new_cap = MAX_CHUNKS; }
+            let layout = match core::alloc::Layout::array::<*mut Cap>(new_cap) {
+                Ok(l) => l,
+                Err(_) => return false,
+            };
+            let np = unsafe { alloc::alloc::alloc(layout) as *mut *mut Cap };
+            if np.is_null() { return false; }
             unsafe {
-                let old = alloc::vec::Vec::from_raw_parts(self.ovf, self.ovf_len, self.ovf_len);
-                drop(old);
+                for i in 0..self.chunks_cap {
+                    *np.add(i) = *self.chunks.add(i);
+                }
+                for i in self.chunks_cap..new_cap {
+                    *np.add(i) = core::ptr::null_mut();
+                }
             }
+            if !self.chunks.is_null() {
+                unsafe {
+                    let old_layout = core::alloc::Layout::array::<*mut Cap>(self.chunks_cap).unwrap();
+                    alloc::alloc::dealloc(self.chunks as *mut u8, old_layout);
+                }
+            }
+            self.chunks = np;
+            self.chunks_cap = new_cap;
         }
-        self.ovf = ptr;
-        self.ovf_len = new_len;
+        // Allocate the missing chunks one at a time.
+        while self.nchunks < need {
+            let layout = match core::alloc::Layout::array::<Cap>(CHUNK_SLOTS) {
+                Ok(l) => l,
+                Err(_) => return false,
+            };
+            let p = unsafe { alloc::alloc::alloc(layout) as *mut Cap };
+            if p.is_null() { return false; }
+            unsafe {
+                for i in 0..CHUNK_SLOTS { core::ptr::write(p.add(i), EMPTY_CAP); }
+                *self.chunks.add(self.nchunks) = p;
+            }
+            self.nchunks += 1;
+        }
         true
+    }
+
+    /// Grow the overflow region by one chunk of CHUNK_SLOTS slots. Returns false
+    /// on allocation failure or when the documented MAX_CAP_SLOTS bound is hit.
+    fn grow_ovf(&mut self) -> bool {
+        if self.nchunks >= MAX_CHUNKS { return false; }
+        self.grow_chunks(self.nchunks + 1)
     }
 
     /// Rebuild the per-task endpoint index from all slots (inline array; no
@@ -363,35 +441,41 @@ impl CapTable {
     /// an unrelated cap, per-object mint() silently skipped it and returned a
     /// non-contiguous range).
     pub fn find_contiguous(&mut self, count: usize) -> Option<usize> {
-        if count == 0 { return None; }
+        if count == 0 || count > MAX_CAP_SLOTS { return None; }
         if self.base().is_null() { return None; }
-        let mut cap = self.capacity();
-        let mut first_pass = true;
-        let mut hint = self.next_free;
-        loop {
-            let mut run = 0usize;
-            let mut start = 0usize;
-            let mut i = hint;
-            while i < cap {
-                let empty = matches!(self.slot_ref(i).map(|c| c.kind), Some(ObjKind::Empty) | None);
-                if empty {
-                    if run == 0 { start = i; }
-                    run += 1;
-                    if run == count { return Some(start); }
-                } else {
-                    run = 0;
-                }
-                i += 1;
+        // Scan the currently addressable range first.
+        if let Some(s) = self.scan_run(count, self.capacity()) { return Some(s); }
+        // Not enough room: grow the chunked overflow region in one step so the
+        // new tail has at least `count` empty slots, then scan once more.
+        let cap = self.capacity();
+        let target_cap = cap.checked_add(count)?;
+        if target_cap > MAX_CAP_SLOTS { return None; }
+        let need_chunks = if target_cap <= MAX_SLOTS {
+            0
+        } else {
+            (target_cap - MAX_SLOTS + CHUNK_SLOTS - 1) / CHUNK_SLOTS
+        };
+        if !self.grow_chunks(need_chunks) { return None; }
+        self.scan_run(count, self.capacity())
+    }
+
+    /// First run of `count` empty slots within [0, cap), or None.
+    fn scan_run(&self, count: usize, cap: usize) -> Option<usize> {
+        let mut run = 0usize;
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i < cap {
+            let empty = matches!(self.slot_ref(i).map(|c| c.kind), Some(ObjKind::Empty) | None);
+            if empty {
+                if run == 0 { start = i; }
+                run += 1;
+                if run == count { return Some(start); }
+            } else {
+                run = 0;
             }
-            // Not enough room: grow overflow (one MAX_SLOTS block) and rescan
-            // from the beginning so a run straddling or below the old end is
-            // found too.
-            if !self.grow_ovf() { return None; }
-            cap = self.capacity();
-            hint = 0;
-            first_pass = false;
-            let _ = first_pass;
+            i += 1;
         }
+        None
     }
 
     /// Insert a freshly minted capability with no parent (rooted).
@@ -509,9 +593,11 @@ impl CapTable {
     /// the overflow region as needed). Used by CNode objects whose table starts
     /// empty and must accept caps at arbitrary slot indices.
     pub fn ensure_slot(&mut self, slot: usize) -> bool {
+        if slot >= MAX_CAP_SLOTS { return false; }
         if self.base().is_null() { return false; }
-        while self.capacity() <= slot {
-            if !self.grow_ovf() { return false; }
+        if slot >= MAX_SLOTS {
+            let need = (slot - MAX_SLOTS) / CHUNK_SLOTS + 1;
+            if !self.grow_chunks(need) { return false; }
         }
         true
     }
@@ -549,9 +635,7 @@ impl CapTable {
         if !dst_empty { return false; }
         // Ensure dst is addressable (grow overflow if needed).
         if self.slot_ref(dst).is_none() {
-            while self.capacity() <= dst {
-                if !self.grow_ovf() { return false; }
-            }
+            if !self.ensure_slot(dst) { return false; }
         }
         if let Some(d) = self.slot_mut(dst) { *d = c; } else { return false; }
         if let Some(o) = self.slot_mut(src) { *o = EMPTY_CAP; }
@@ -592,9 +676,7 @@ impl CapTable {
         if ca.kind == ObjKind::Empty && cb.kind == ObjKind::Empty { return false; }
         for (i, c) in [(a, cb), (b, ca)] {
             if self.slot_ref(i).is_none() {
-                while self.capacity() <= i {
-                    if !self.grow_ovf() { return false; }
-                }
+                if !self.ensure_slot(i) { return false; }
             }
             if let Some(m) = self.slot_mut(i) { *m = c; }
         }

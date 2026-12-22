@@ -1886,6 +1886,57 @@ unsafe fn main() -> ! {
         check(invoke0(inv(cn, CAP_DELETE)) != u64::MAX, "cnode_destroy");
     }
 
+    // 6a3b) issue #26: capability tables grow beyond MAX_SLOTS in fixed-size
+    //       chunks (never a single multi-MB contiguous heap allocation), and
+    //       an oversized Untyped_Retype batch is refused cleanly (no panic).
+    {
+        // (a) CNode grows to a high slot index across many chunks; copy/get
+        //     works at a slot far beyond the 256-slot base.
+        let cn = obj_create(OT_CNODE, R_READ | R_WRITE | R_GRANT);
+        let ep_g = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let ep_gid = invoke0(inv(ep_g, CAP_OBJID));
+        check(cn != u64::MAX && ep_g != u64::MAX && ep_gid != u64::MAX, "capgrow_cnode_objs");
+        let big_slot: u64 = 20000;
+        check(invoke3(inv(cn, CNODE_COPY), ep_g, big_slot, R_SEND | R_RECV) == 0, "capgrow_cnode_copy_high_slot");
+        check(invoke1(inv(cn, CNODE_GET), big_slot) == ep_gid, "capgrow_cnode_get_high_slot");
+        check(invoke1(inv(cn, CNODE_DELETE), big_slot) == 0, "capgrow_cnode_delete_high_slot");
+        check(invoke1(inv(cn, CNODE_GET), big_slot) == u64::MAX, "capgrow_cnode_high_slot_empty");
+        let _ = invoke0(inv(cn, CAP_DELETE));
+
+        // (b) The caller's own table grows past MAX_SLOTS via derive: 1200
+        //     derived caps live in the chunked overflow; count grows, then a
+        //     revoke reclaims them.
+        let fr_g = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+        check(fr_g != u64::MAX, "capgrow_frame");
+        let base_cnt = cap_count();
+        let mut grew = 0u64;
+        let mut first_derived = u64::MAX;
+        for _ in 0..1200u64 {
+            let d = invoke2(inv(fr_g, CAP_DERIVE), R_READ, 0);
+            if d == u64::MAX { break; }
+            if first_derived == u64::MAX { first_derived = d; }
+            grew += 1;
+        }
+        check(grew == 1200, "capgrow_derive_1200");
+        check(cap_count() >= base_cnt + 1200, "capgrow_count_reflects_overflow");
+        check(first_derived != u64::MAX && invoke0(inv(first_derived, CAP_OBJID)) != u64::MAX,
+              "capgrow_overflow_slot_usable");
+        // Revoke the SOURCE cap: every derived copy is a descendant and is
+        // reclaimed from the caller's table (the source cap itself is also removed).
+        let rv = invoke0(inv(fr_g, CAP_REVOKE));
+        check(rv != u64::MAX && rv >= 1200, "capgrow_revoke_reclaims");
+        check(cap_count() <= base_cnt, "capgrow_count_back_after_revoke");
+        let _ = invoke0(inv(fr_g, CAP_DELETE));
+
+        // (c) Untyped_Retype with an absurd batch count is refused up front
+        //     (u64::MAX), never growing the table unboundedly or panicking.
+        let ut_big = alloc_untyped(4);
+        check(ut_big != u64::MAX, "capgrow_untyped");
+        check(invoke4(inv(ut_big, UNTYPED_RETYPE), 0, RT_FRAME, FRAME_SIZE_4K, 1_000_000) == u64::MAX,
+              "capgrow_retype_huge_count_refused");
+        let _ = invoke0(inv(ut_big, CAP_DELETE));
+    }
+
     // 6a4) Debug capability kind identification (seL4 DebugCapIdentify style):
     //      CAP_M_KIND on any cap returns the kind tag of the cap in a1.
     {

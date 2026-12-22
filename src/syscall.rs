@@ -1949,6 +1949,10 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // are contiguous in the caller table when no free slot is interleaved
             // below them).
             let count = if a4 == 0 { 1 } else { a4 };
+            // Bound the batch size up front: the destination capability table is
+            // capped at MAX_CAP_SLOTS (see cap.rs), so a larger count can never
+            // succeed; refuse it before reserving slots or carving objects.
+            if count == 0 || count as usize > crate::cap::MAX_CAP_SLOTS { return u64::MAX; }
             // Byte stride between consecutive objects of this type.
             let stride: u64 = match ty {
                 1 => crate::object::FRAME_SIZE_SMALL + crate::sched::KSTACK as u64,
