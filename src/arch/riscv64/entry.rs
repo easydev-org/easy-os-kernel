@@ -347,6 +347,7 @@ pub extern "C" fn kmain_rv(dtb_arg: usize) -> ! {
     // The DTB address must be known BEFORE pmm::init (it walks /memory to size RAM).
     crate::arch::riscv64::boot::set_dtb(dtb);
     crate::arch::riscv64::platform::set_dtb(dtb);
+    crate::vmm::init();
     // PMM MUST be initialised BEFORE mmu_on(): new_kernel_space() allocates the
     // kernel page tables via pmm::alloc_frame(), which before pmm::init() has an
     // empty bitmap and falls back to a fixed 0x8020_0000. pmm::init then treats

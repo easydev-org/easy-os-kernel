@@ -3860,7 +3860,49 @@ unsafe fn main() -> ! {
     }
     #[cfg(target_arch = "riscv64")]
     {
-        put_str("KTEST SKIP vcpu (riscv64 pending)\n");
+        // Guest code in a SharedPage, run in VS-mode (H extension): ecall from
+        // VS-mode traps to M-mode with mcause=10. Guest:
+        //   li a0,0x42 ; ecall ; li a0,0x99 ; ecall ; j .
+        let vc = invoke0(inv_root(VCPU_CREATE));
+        if vc == u64::MAX {
+            put_str("KTEST PASS vcpu_unavailable\n");
+            CHECKS += 1;
+        } else {
+            check(vc != u64::MAX, "vcpu_create");
+            let spg = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
+            check(spg != u64::MAX, "vcpu_guest_page");
+            let gva = invoke0(inv(spg, PAGE_MAP));
+            let gpa = invoke0(inv(spg, PAGE_PHYS));
+            check(gva != u64::MAX && gva != 0 && gpa != u64::MAX && gpa != 0, "vcpu_guest_phys");
+            let code: [u32; 5] = [0x04200513, 0x00000073, 0x09900513, 0x00000073, 0x0000006f];
+            unsafe {
+                let dst = gva as *mut u32;
+                for (i, w) in code.iter().enumerate() { core::ptr::write_volatile(dst.add(i), *w); }
+            }
+            check(invoke2(inv(vc, VCPU_VMWRITE), 0x4000, gpa) == 0, "vcpu_set_pc");
+            check(invoke2(inv(vc, VCPU_VMWRITE), 0x4100, 0) == 0, "vcpu_set_a0");
+            check(invoke1(inv(vc, VCPU_VMREAD), 0x4000) == gpa, "vcpu_get_pc");
+            let er = invoke0(inv(vc, VCPU_RUN));
+            check(er == 10, "vcpu_exit_ecall");
+            // After an ecall from VS-mode, mepc points AT the ecall instruction;
+            // the VMM advances the guest PC by 4 (the instruction length) so the
+            // next entry resumes after it.
+            let pc1 = invoke1(inv(vc, VCPU_VMREAD), 0x4000);
+            check(pc1 == gpa + 8, "vcpu_pc_advanced_after_ecall");
+            check(invoke1(inv(vc, VCPU_GETGPR), 0) == 0x42, "vcpu_guest_a0_42");
+            check(invoke0(inv(vc, VCPU_EXITINFO)) != u64::MAX, "vcpu_exitinfo");
+            check(invoke2(inv(vc, VCPU_SETGPR), 0, 0x55) == 0, "vcpu_set_gpr");
+            check(invoke1(inv(vc, VCPU_GETGPR), 0) == 0x55, "vcpu_get_gpr");
+            let er2 = invoke0(inv(vc, VCPU_RUN));
+            check(er2 == 10, "vcpu_exit_ecall2");
+            check(invoke1(inv(vc, VCPU_GETGPR), 0) == 0x99, "vcpu_guest_a0_99");
+            let vc_ro = invoke2(inv(vc, CAP_DERIVE), R_READ, 0);
+            check(vc_ro != u64::MAX, "vcpu_ro_derive");
+            check(invoke1(inv(vc_ro, VCPU_INJECT_IRQ), 0x20) == u64::MAX, "vcpu_ro_inject_refused");
+            check(invoke1(inv(vc, VCPU_INJECT_IRQ), 0) == 0, "vcpu_inject_irq_clear");
+            let _ = invoke0(inv(vc, CAP_DELETE));
+            let _ = invoke0(inv(spg, CAP_DELETE));
+        }
     }
     #[cfg(target_arch = "x86_64")]
     {

@@ -8,7 +8,7 @@ authority-model alignment with seL4 in the kernel repository, verified by
 |---|---|---|
 | x86_64 | KVM | 893 PASS |
 | aarch64 | TCG (virt, secure=on) | 768 PASS (EL1) / 784 PASS (EL2, virtualization=on) |
-| riscv64 | TCG (virt) | 768 PASS |
+| riscv64 | TCG (virt) | 785 PASS |
 
 ## Done
 
@@ -77,6 +77,17 @@ authority-model alignment with seL4 in the kernel repository, verified by
   aarch64 timer now reads the real `CNTFRQ_EL0` (QEMU `-cpu max` reports 1 GHz)
   and enables the EL2 physical timer PPI (CNTHP, PPI 26) needed when running at
   EL2 with VHE.
+- **riscv64 H-extension VCPU objects**: when the CPU implements the H
+  extension (`misa.H`, default on QEMU virt), `src/arch/riscv64/vmm.rs`
+  provides `Vcpu` objects with the same pseudo-VMCS fields as aarch64
+  (`0x4000` guest PC, `0x4001` PSTATE, `0x4100+i` X[i], `0x4200` guest SP,
+  `0x4202` HSTATUS). `run()` saves host M-mode callee-saved registers,
+  `mstatus`/`mtvec`/`mscratch`, enters VS-mode (`mstatus.MPP=S|MPV=1`,
+  `hstatus`, guest `mepc`), and on a trap from VS-mode (`mcause=10`, ECALL from
+  VS-mode) captures guest GPRs/PC/`mcause`/`mtval`, restores the host state and
+  advances the guest PC by 4 past the `ecall`. ktest runs a real VS-mode guest
+  (`li a0,0x42; ecall; li a0,0x99; ecall`) and checks both exits and guest a0.
+  Without the H extension `vcpu_unavailable` passes.
 - **aarch64 GICv3 + GICv2**: runtime GIC version probe; on GICv3 the kernel
   drives the distributor/redistributor (group 0, secure) and the ICC_*_EL1
   system registers, routes SPIs via GICD_IROUTER, sends SGIs via
@@ -119,9 +130,10 @@ authority-model alignment with seL4 in the kernel repository, verified by
   SMMU tables) to the kernel Iommu object for real hardware DMA isolation;
   on QEMU microvm there is no emulated IOMMU, so the object model is verified
   by ktest only.
-- Native **riscv64 H** virtualization (aarch64 EL2/VHE VCPU objects are done;
-  riscv64 VS-mode VCPU objects are next); aarch64/riscv64 stage-2 / IOMMU
-  wiring and ACPI are still stubs.
+- Stage-2 translation / IOMMU platform wiring and ACPI for aarch64/riscv64;
+  VCPU objects (aarch64 EL2/VHE and riscv64 H/VS-mode) are done, but aarch64
+  VTTBR_EL2 stage-2 page tables and riscv64 hgatp G-stage tables are still
+  stubs.
 - **IOMMU/VT-d/SMMU DMA objects** for device isolation.
 - Eliminate the remaining kernel-internal PMM allocations behind `create()`
   (Frame/VSpace/Tcb metadata) in favour of static pools; kstack OOM panics
