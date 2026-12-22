@@ -7,8 +7,8 @@ authority-model alignment with seL4 in the kernel repository, verified by
 | target | accelerator | ktest |
 |---|---|---|
 | x86_64 | KVM | 898 PASS |
-| aarch64 | TCG (virt, secure=on) | 769 PASS (EL1) / 797 PASS (EL2, virtualization=on) |
-| riscv64 | TCG (virt) | 799 PASS |
+| aarch64 | TCG (virt, secure=on) | 769 PASS (EL1) / 808 PASS (EL2, virtualization=on) |
+| riscv64 | TCG (virt) | 809 PASS |
 
 ## Done
 
@@ -152,6 +152,13 @@ authority-model alignment with seL4 in the kernel repository, verified by
   GICv2 SPI enable (`gic_route`) with SPI delivery to the bound Notification in
   `irq_handler_arm`, riscv64 PLIC (`src/arch/riscv64/plic.rs`) enable/claim/
   complete with machine-external-interrupt (MEI) delivery.
+- **aarch64 / riscv64 IOMMU DMA domains**: `src/arch/aarch64/iommu.rs`
+  (SMMUv3-style STE table per StreamID + stage-2 I/O page tables) and
+  `src/arch/riscv64/iommu.rs` (context table per device id + Sv39x4 G-stage
+  I/O page tables) implement the `Iommu` capability object on both
+  architectures with `IOMMU_MAP/UNMAP/TRANSLATE/ATTACH/CONTEXT/PLATFORM`.
+  ktest `aio_*` / `rio_*` cover map/translate, StreamID/device attach +
+  context read-back, unmap, and READ-only attach refusal.
 - **IOMMU platform wiring**: x86_64 ACPI **DMAR** parsing (`acpi::parse_dmar`,
   DRHD remapping units + device-scope count, logged at boot) and VT-d
   **root/context entries** for the `Iommu` object (`IOMMU_M_ATTACH` builds the
@@ -170,9 +177,11 @@ authority-model alignment with seL4 in the kernel repository, verified by
   device can only DMA within its domain's mapped HPAs.
 
 ## Remaining (not yet done)
-- ARM SMMU / riscv64 IOMMU platform wiring (x86 VT-d DMAR parsing + root/
-  context entries are done; QEMU microvm has no emulated IOMMU so the hardware
-  programming path is verified only by the software table checks in ktest).
+- Real hardware programming of the SMMU/riscv64 IOMMU registers from ACPI
+  IORT / device tree (the STE/context tables and DMA-domain capability are
+  done on all three architectures; QEMU virt/microvm has no emulated IOMMU,
+  so the hardware register path is verified only by the software table checks
+  in ktest).
 - IOMMU platform wiring / ACPI for aarch64/riscv64; stage-2 translation
   object models are done on all three architectures (x86 EPT, aarch64 VTTBR_EL2,
   riscv64 hgatp Sv39x4).

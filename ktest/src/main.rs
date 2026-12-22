@@ -3883,6 +3883,25 @@ unsafe fn main() -> ! {
                 check(invoke1(inv(vc, VCPU_SET_EPT), ept) == 0, "s2_set_vttbr");
                 check(invoke0(inv(vc, VCPU_GET_EPT)) != u64::MAX, "s2_get_vttbr");
                 let _ = invoke0(inv(ept, CAP_DELETE));
+                // IOMMU / DMA domain on aarch64 (SMMUv3-style STE tables +
+                // stage-2 I/O page tables): map/translate + attach StreamID.
+                let uti = alloc_untyped(16);
+                check(uti != u64::MAX, "aio_untyped");
+                let iom = invoke3(inv(uti, UNTYPED_RETYPE), 0, RT_IOMMU, 0);
+                check(iom != u64::MAX, "aio_create");
+                check(invoke1(inv(iom, CAP_KIND), iom) == 18, "aio_cap_kind");
+                check(invoke4(inv(iom, IOMMU_MAP), 0x1000_0000, 0x2000_0000, FRAME_SIZE_4K, 3) == 0, "aio_map_4k");
+                let itr = invoke1(inv(iom, IOMMU_TRANSLATE), 0x1000_0234);
+                check(itr != u64::MAX && (itr & 0x000f_ffff_ffff_f000) == 0x2000_0000 && (itr & 0xfff) == 0x234,
+                      "aio_translate_4k");
+                check(invoke1(inv(iom, IOMMU_ATTACH), 5) == 0, "aio_attach_stream");
+                let actx = invoke1(inv(iom, IOMMU_CONTEXT), 5);
+                check(actx != u64::MAX && (actx & 1) == 1, "aio_context_present");
+                check(invoke1(inv(iom, IOMMU_UNMAP), 0x1000_0000) == 0, "aio_unmap_4k");
+                check(invoke1(inv(iom, IOMMU_TRANSLATE), 0x1000_0000) == u64::MAX, "aio_translate_unmapped");
+                let iom_ro = invoke2(inv(iom, CAP_DERIVE), R_READ, 0);
+                check(iom_ro != u64::MAX && invoke1(inv(iom_ro, IOMMU_ATTACH), 6) == u64::MAX, "aio_attach_ro_refused");
+                let _ = invoke0(inv(iom, CAP_DELETE));
             }
             let _ = invoke0(inv(vc, CAP_DELETE));
             let _ = invoke0(inv(spg, CAP_DELETE));
@@ -3956,6 +3975,25 @@ unsafe fn main() -> ! {
                 check(invoke1(inv(vc, VCPU_SET_EPT), ept) == 0, "g2_set_hgatp");
                 check(invoke0(inv(vc, VCPU_GET_EPT)) != u64::MAX, "g2_get_hgatp");
                 let _ = invoke0(inv(ept, CAP_DELETE));
+                // IOMMU / DMA domain on riscv64 (context table + G-stage I/O
+                // page tables): map/translate + attach device id.
+                let uti = alloc_untyped(16);
+                check(uti != u64::MAX, "rio_untyped");
+                let iom = invoke3(inv(uti, UNTYPED_RETYPE), 0, RT_IOMMU, 0);
+                check(iom != u64::MAX, "rio_create");
+                check(invoke1(inv(iom, CAP_KIND), iom) == 18, "rio_cap_kind");
+                check(invoke4(inv(iom, IOMMU_MAP), 0x1000_0000, 0x2000_0000, FRAME_SIZE_4K, 3) == 0, "rio_map_4k");
+                let itr = invoke1(inv(iom, IOMMU_TRANSLATE), 0x1000_0234);
+                check(itr != u64::MAX && (itr & 0x000f_ffff_ffff_f000) == 0x2000_0000 && (itr & 0xfff) == 0x234,
+                      "rio_translate_4k");
+                check(invoke1(inv(iom, IOMMU_ATTACH), 5) == 0, "rio_attach_device");
+                let rctx = invoke1(inv(iom, IOMMU_CONTEXT), 5);
+                check(rctx != u64::MAX && (rctx & 1) == 1, "rio_context_present");
+                check(invoke1(inv(iom, IOMMU_UNMAP), 0x1000_0000) == 0, "rio_unmap_4k");
+                check(invoke1(inv(iom, IOMMU_TRANSLATE), 0x1000_0000) == u64::MAX, "rio_translate_unmapped");
+                let iom_ro = invoke2(inv(iom, CAP_DERIVE), R_READ, 0);
+                check(iom_ro != u64::MAX && invoke1(inv(iom_ro, IOMMU_ATTACH), 6) == u64::MAX, "rio_attach_ro_refused");
+                let _ = invoke0(inv(iom, CAP_DELETE));
             }
             let _ = invoke0(inv(vc, CAP_DELETE));
             let _ = invoke0(inv(spg, CAP_DELETE));
