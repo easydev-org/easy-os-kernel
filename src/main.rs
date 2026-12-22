@@ -53,7 +53,12 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     serial::write_hex(si.magic as u64);
     serial::write_str(" memmap_entries=");
     serial::write_u32(si.memmap_entries);
+    serial::write_str(" cmdline=");
+    serial::write_hex(si.cmdline_paddr);
+    serial::write_str(" nr_modules=");
+    serial::write_u32(si.nr_modules);
     serial::write_str("\n");
+    if let Some(cl) = boot::cmdline(start_info) { serial::write_str("[mk]   cmdline: "); for &b in cl { serial::write_byte(b); } serial::write_str("\n"); }
 
     let mut ram_total = 0u64;
     let mut ram_regions = 0;
@@ -76,6 +81,47 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     serial::write_str("[mk] M2b: physical page allocator + heap\n");
     pmm::init(start_info);
     pmm::report();
+    // Boot payload: a raw blob the loader placed at a known physical address
+    // (cmdline `easyos_payload=<phys_hex>:<size_hex>`). Reserve it in the PMM
+    // before the boot untyped is carved so the root task gets it as a
+    // SharedRegion cap (bootinfo[13]/[14]) instead of embedding it in the ELF.
+    if let Some(line) = boot::cmdline(start_info) {
+        let key = b"easyos_payload=";
+        let mut i = 0usize;
+        while i + key.len() <= line.len() {
+            if &line[i..i + key.len()] == key {
+                let mut j = i + key.len();
+                let mut pa = 0u64; let mut ok1 = false;
+                while j < line.len() {
+                    let c = line[j];
+                    let d = match c { b'0'..=b'9' => (c - b'0') as u64, b'a'..=b'f' => (c - b'a' + 10) as u64, b'A'..=b'F' => (c - b'A' + 10) as u64, _ => break };
+                    pa = pa.wrapping_mul(16).wrapping_add(d); ok1 = true; j += 1;
+                }
+                if ok1 && j < line.len() && line[j] == b':' {
+                    j += 1;
+                    let mut sz = 0u64; let mut ok2 = false;
+                    while j < line.len() {
+                        let c = line[j];
+                        let d = match c { b'0'..=b'9' => (c - b'0') as u64, b'a'..=b'f' => (c - b'a' + 10) as u64, b'A'..=b'F' => (c - b'A' + 10) as u64, _ => break };
+                        sz = sz.wrapping_mul(16).wrapping_add(d); ok2 = true; j += 1;
+                    }
+                    if ok2 && pa != 0 && sz != 0 {
+                        let aligned_pa = pa & !0xfff;
+                        let end = (pa + sz + 4095) & !4095;
+                        pmm::reserve_range(aligned_pa, end);
+                        crate::boot_task::set_boot_payload(aligned_pa, sz);
+                        serial::write_str("[mk]   boot payload phys=");
+                        serial::write_hex(aligned_pa);
+                        serial::write_str(" size=");
+                        serial::write_u64(sz);
+                        serial::write_str("\n");
+                    }
+                }
+                break;
+            }
+            i += 1;
+        }
+    }
     // Reserve a small static pool of frames for the kernel's own metadata
     // (TCBs, kernel stacks, page-table tables) before user memory is handed out.
     pmm::init_kernel_pool(1024);

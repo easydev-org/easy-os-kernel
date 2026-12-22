@@ -2465,6 +2465,36 @@ pub fn region_is_scatter(id: u64) -> bool {
     }
 }
 
+/// Create a SharedRegion over an already-reserved contiguous physical range
+/// (boot payload loaded by the loader). The frames must already be marked used
+/// in the PMM (reserve_range); the region does NOT zero them.
+pub fn create_region_reserved(base: u64, pages: usize) -> Option<u64> {
+    if pages == 0 || base == 0 || pages > max_alloc_pages() { return None; }
+    let mut frames: alloc::vec::Vec<u64> = alloc::vec::Vec::with_capacity(pages);
+    for i in 0..pages {
+        frames.push(base + (i as u64) * pmm::FRAME_SIZE as u64);
+    }
+    reserve_one_obj();
+    for i in FreeObjSlots::new() {
+        if !(*objs())[i].live {
+            (*objs())[i] = Entry {
+                live: true,
+                ty: ObjType::SharedRegion,
+                frame: base,
+                mmio_base: 0,
+                mmio_len: (pages * pmm::FRAME_SIZE) as u64,
+                pending: 0,
+                waiter: -1, bound_tcb: -1,
+                irq: 255,
+                from_untyped: false,
+                tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, tlb_gen: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+            (*rframes())[i] = frames;
+            return Some(OBJ_ID_BASE + (i as u64) + 1);
+        }
+    }
+    None
+}
+
 /// Create a SharedRegion of `pages` pages backed by `pages` INDIVIDUAL frames
 /// (non-contiguous). This is the seL4 root-task pattern: a region is a set of
 /// frames, not one physical run. Returns the region id or None.

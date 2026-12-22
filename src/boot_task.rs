@@ -44,6 +44,14 @@ pub const SLOT_ROOT: usize = 1;
 pub const SLOT_UNTYPED: usize = 2;
 pub const SLOT_ARCHIVE: usize = 3;
 pub const SLOT_FIRST_FREE: usize = 4;
+/// Boot payload (e.g. a large rootfs image loaded by the loader as a QEMU
+/// `-device loader` raw blob and described on the cmdline as
+/// `easyos_payload=<phys>:<size>`). Exposed to the root task as a SharedRegion
+/// cap at this fixed slot; bootinfo[13] = slot, bootinfo[14] = size.
+pub const SLOT_PAYLOAD: usize = 9;
+static mut BOOT_PAYLOAD: Option<(u64, u64)> = None;
+pub fn set_boot_payload(pa: u64, size: u64) { unsafe { BOOT_PAYLOAD = Some((pa, size)); } }
+pub fn boot_payload() -> Option<(u64, u64)> { unsafe { BOOT_PAYLOAD } }
 
 /// Create the boot untyped over the kernel's remaining free RAM and grant it
 /// (+ Root, + archive region) to task `t`, plus the read-only bootinfo page.
@@ -139,6 +147,22 @@ pub fn grant_root_caps(
         }
     }
 
+    // ---- 3b. Boot payload SharedRegion (e.g. rootfs image loaded by QEMU loader) ----
+    let mut payload_slot = u64::MAX;
+    let mut payload_size = 0u64;
+    if let Some((pa, size)) = boot_payload() {
+        let pages = ((size + 4095) / 4096) as usize;
+        if let Some(rgn) = crate::object::create_region_reserved(pa, pages) {
+            if let Some(s) = crate::sched::give_cap_at(
+                t, SLOT_PAYLOAD, ObjKind::SharedRegion(rgn),
+                Rights::READ | Rights::WRITE | Rights::GRANT, 0) {
+                payload_slot = s as u64;
+                payload_size = size;
+                puts("[mk]   granted boot payload region to init\n");
+            }
+        }
+    }
+
     // ---- 4. Root service endpoints expected by easyrt's init (5 endpoints) ----
     // In seL4 these would be retyped out of the root's untyped; for the ABI the
     // kernel still mints them from its own reserved pool and installs them in
@@ -171,6 +195,8 @@ pub fn grant_root_caps(
             let (free, total) = crate::pmm::stats();
             *p.add(11) = (total.saturating_sub(free) as u64) * crate::pmm::FRAME_SIZE as u64;
             *p.add(12) = (free as u64) * crate::pmm::FRAME_SIZE as u64;
+            *p.add(13) = payload_slot;
+            *p.add(14) = payload_size;
         }
         let va = crate::user::STARTUP_VA;
         crate::arch::map_page(root_cr3, va, frame,
