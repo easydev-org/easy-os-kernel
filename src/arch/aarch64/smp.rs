@@ -74,7 +74,14 @@ pub fn send_tlb_shootdown(core: usize) {
     let target = 1u32 << (core & 7);
     unsafe {
         core::arch::asm!("dsb sy", options(nomem, nostack));
-        core::ptr::write_volatile((0x0800_0000usize + 0xF00) as *mut u32, target << 16 | TLB_SHOOTDOWN_SGI);
+        if crate::arch::aarch64::timer::gic_v3() {
+            // GICv3: group0 SGI via ICC_SGI0R_EL1 (TargetList = aff0 bitmap,
+            // INTID in bits 27:24).
+            let val: u64 = (target as u64) | ((TLB_SHOOTDOWN_SGI as u64) << 24);
+            core::arch::asm!("msr icc_sgi0r_el1, {}", in(reg) val, options(nomem, nostack));
+        } else {
+            core::ptr::write_volatile((0x0800_0000usize + 0xF00) as *mut u32, target << 16 | TLB_SHOOTDOWN_SGI);
+        }
         core::arch::asm!("dsb sy", options(nomem, nostack));
     }
 }

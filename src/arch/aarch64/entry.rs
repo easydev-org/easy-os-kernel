@@ -20,6 +20,25 @@ _start:
     and x10, x10, #0xff
     mov x0, #0x430
     msr scr_el3, x0
+    // GICv3: allow EL1 to use the ICC_* system registers (ICC_SRE_EL3.Enable=1).
+    // Probe GICD_PIDR2[7:4] (arch revision): GICv2's frame is 4 KiB (PIDR2 at
+    // 0xFE8, rev 2); only touch the 64 KiB GICv3 offset 0xFFE8 when it is not v2.
+    mov x2, #0x08000000
+    ldr w1, [x2, #0xfe8]
+    lsr w1, w1, #4
+    and w1, w1, #0xf
+    cmp w1, #2
+    b.eq 1f
+    add x2, x2, #0xf000
+    ldr w1, [x2, #0xfe8]
+    lsr w1, w1, #4
+    and w1, w1, #0xf
+    cmp w1, #3
+    b.ne 1f
+    mov x0, #0xf
+    msr icc_sre_el3, x0
+    isb
+1:
     mov x0, #0x3c5
     msr spsr_el3, x0
     ldr x0, =el1_entry
@@ -54,13 +73,13 @@ ap_entry_asm:
 
     .balign 2048
 _vectors:
-    // Current EL SP0 (unused EL1t)
+    // Current EL SP0 (unused EL1t): sync, IRQ, FIQ, SError
     .balign 0x80
     b sync_unexp
     .balign 0x80
     b irq_entry
     .balign 0x80
-    b sync_unexp
+    b irq_entry          // FIQ: GICv3 Group 0 interrupts arrive as FIQ
     .balign 0x80
     b sync_unexp
     // Current EL SPx (EL1h): kernel-mode exceptions
@@ -69,7 +88,7 @@ _vectors:
     .balign 0x80
     b irq_entry
     .balign 0x80
-    b sync_unexp
+    b irq_entry          // FIQ
     .balign 0x80
     b sync_unexp
     // Lower EL AArch64 (EL0): user syscalls (svc) + timer IRQ
@@ -78,7 +97,7 @@ _vectors:
     .balign 0x80
     b irq_entry
     .balign 0x80
-    b sync_unexp
+    b irq_entry          // FIQ
     .balign 0x80
     b sync_unexp
     // Lower EL AArch32 (unused)
@@ -87,7 +106,7 @@ _vectors:
     .balign 0x80
     b irq_entry
     .balign 0x80
-    b sync_unexp
+    b irq_entry          // FIQ
     .balign 0x80
     b sync_unexp
 

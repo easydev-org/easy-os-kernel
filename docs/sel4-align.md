@@ -61,6 +61,11 @@ authority-model alignment with seL4 in the kernel repository, verified by
   raw VMCS EPTP vmwrite is refused, so ring 3 never touches the EPTP or EPT
   tables directly. EPT map/unmap issue INVEPT single-context (guarded on
   CR4.VMXE) to drop stale guest TLB entries.
+- **aarch64 GICv3 + GICv2**: runtime GIC version probe; on GICv3 the kernel
+  drives the distributor/redistributor (group 0, secure) and the ICC_*_EL1
+  system registers, routes SPIs via GICD_IROUTER, sends SGIs via
+  ICC_SGI0R_EL1, and routes FIQ vector slots to the IRQ handler (GICv3 group 0
+  interrupts arrive as FIQ). GICv2 path unchanged; ktest passes on both.
 - **Multi-arch device IRQ delivery**: the DTB `interrupts` property is parsed
   into the platform slot table (`slot_irq`), `Device` caps expose their line
   via `DEVICE_M_IRQ` (12), and `IRQHandler_BindNotification` routes the line
@@ -87,8 +92,8 @@ authority-model alignment with seL4 in the kernel repository, verified by
   (Frame/VSpace/Tcb metadata) in favour of static pools; kstack OOM panics
   are already removed (clean `None`).
 - Full PageTable/VSpace object split (PT objects) as in seL4.
-- Architecture full bring-up parity for aarch64/riscv64 (GICv3, SBI timer/
-  IPI calls, ACPI on arm/rv; current aarch64 uses GICv2 and riscv64 M-mode
+- Architecture full bring-up parity for aarch64/riscv64 (SBI timer/IPI calls,
+  ACPI on arm/rv; aarch64 supports GICv2 and GICv3, riscv64 runs M-mode
   CLINT/PLIC).
 - Update `easy-os-easyrt` / userland to the new bootinfo + Root-cap ABI
   (kernel no longer honours the `0xffffffff` magic root slot).

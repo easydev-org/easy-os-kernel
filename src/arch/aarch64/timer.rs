@@ -22,10 +22,75 @@ pub fn disable_interrupts() { crate::arch::aarch64::cpu::disable_interrupts() }
 //      GICC 0x0801_0000; CNTP PPI=30, CNTV PPI=27.
 const GICD: usize = 0x0800_0000;
 const GICC: usize = 0x0801_0000;
+const GICR: usize = 0x080a_0000;
+const GICR_STRIDE: usize = 0x20000;
 const PPI_CNTP: u32 = 30;
 const PPI_CNTV: u32 = 27;
 
+/// GIC version probe: GICD_PIDR2[7:4] is the architecture revision (2 = GICv2,
+/// 3 = GICv3). Read at runtime so the same kernel image boots either machine.
+pub fn gic_v3() -> bool {
+    // GICv2's distributor is a 4 KiB frame (GICD_PIDR2 at 0xFE8, arch rev 2).
+    // GICv3's is 64 KiB (GICD_PIDR2 at 0xFFE8, arch rev 3). Probe the v2
+    // offset first so a GICv2 machine never touches the unmapped 0xFFE8 hole.
+    let v2 = unsafe { core::ptr::read_volatile((GICD + 0xfe8) as *const u32) };
+    if ((v2 >> 4) & 0xf) == 2 { return false; }
+    let v3 = unsafe { core::ptr::read_volatile((GICD + 0xffe8) as *const u32) };
+    ((v3 >> 4) & 0xf) == 3
+}
+
+#[inline]
+unsafe fn gicd_wait_rwp() {
+    let mut n = 0u32;
+    while core::ptr::read_volatile((GICD + 0x0000) as *const u32) & (1 << 31) != 0 {
+        n += 1;
+        if n > 1_000_000 { break; }
+    }
+}
+
+/// GICv3 secure (Group 0) distributor + redistributor + CPU interface bring-up.
+/// Runs at EL1 Secure (the kernel is entered from EL3 with NS=0), so group 0
+/// and the ICC_*_EL1 system registers are used.
+unsafe fn gicv3_init() {
+    let w = |off: usize, v: u32| core::ptr::write_volatile((GICD + off) as *mut u32, v);
+    let w8 = |off: usize, v: u8| core::ptr::write_volatile((GICD + off) as *mut u8, v);
+    // Distributor: disable, then enable Affinity Routing (secure) + Group 0.
+    w(0x0000, 0);
+    gicd_wait_rwp();
+    w(0x0000, (1 << 4) | 1); // ARE_S | EnableGrp0
+    gicd_wait_rwp();
+    // Redistributor for CPU 0: wake it (clear ProcessorSleep, wait ChildrenAsleep).
+    let r = GICR;
+    core::ptr::write_volatile((r + 0x14) as *mut u32, 0); // GICR_WAKER
+    let mut n = 0u32;
+    while core::ptr::read_volatile((r + 0x14) as *const u32) & (1 << 2) != 0 {
+        n += 1;
+        if n > 1_000_000 { break; }
+    }
+    let sgi = r + 0x10000; // GICR_SGI_BASE
+    core::ptr::write_volatile((sgi + 0x080) as *mut u32, 0); // IGROUPR0 = group0
+    let p = (sgi + 0x400) as *mut u8;
+    core::ptr::write_volatile(p.add(crate::arch::aarch64::smp::TLB_SHOOTDOWN_SGI as usize), 0);
+    core::ptr::write_volatile(p.add(PPI_CNTP as usize), 0);
+    core::ptr::write_volatile(p.add(PPI_CNTV as usize), 0);
+    core::ptr::write_volatile((sgi + 0x100) as *mut u32,
+        (1 << crate::arch::aarch64::smp::TLB_SHOOTDOWN_SGI) | (1 << PPI_CNTP) | (1 << PPI_CNTV));
+    // CPU interface: enable system-register access, priority mask, group 0.
+    core::arch::asm!("msr icc_sre_el1, {}", in(reg) 7u64, options(nomem, nostack));
+    core::arch::asm!("isb", options(nomem, nostack));
+    core::arch::asm!("msr icc_pmr_el1, {}", in(reg) 0xffu64, options(nomem, nostack));
+    core::arch::asm!("msr icc_bpr0_el1, {}", in(reg) 0u64, options(nomem, nostack));
+    core::arch::asm!("msr icc_igrpen0_el1, {}", in(reg) 1u64, options(nomem, nostack));
+    core::arch::asm!("isb", options(nomem, nostack));
+    let _ = (w8, w);
+}
+
 pub fn gic_init() {
+    if gic_v3() {
+        unsafe { gicv3_init(); }
+        crate::arch::aarch64::smp::SGI_READY.store(true, core::sync::atomic::Ordering::SeqCst);
+        return;
+    }
     unsafe {
         let w = |off: usize, v: u32| core::ptr::write_volatile((GICD + off) as *mut u32, v);
         let w8 = |off: usize, v: u8| core::ptr::write_volatile((GICD + off) as *mut u8, v);
@@ -54,6 +119,24 @@ pub fn gic_init() {
 pub fn gic_route(intid: u32) -> bool {
     if intid >= 1020 { return false; }
     if intid < 32 { return true; } // SGI/PPI: already configured
+    if gic_v3() {
+        unsafe {
+            let w8 = |off: usize, v: u8| core::ptr::write_volatile((GICD + off) as *mut u8, v);
+            w8(0x400 + intid as usize, 0x00); // priority
+            // Group 0 (secure) for this SPI.
+            let greg = 0x080 + 4 * (intid / 32) as usize;
+            let gcur = core::ptr::read_volatile((GICD + greg) as *const u32);
+            core::ptr::write_volatile((GICD + greg) as *mut u32, gcur & !(1u32 << (intid % 32)));
+            // Route to CPU 0: GICD_IROUTER = MPIDR affinity (0 = CPU0).
+            core::ptr::write_volatile((GICD + 0x6000 + 8 * intid as usize) as *mut u64, 0u64);
+            let reg = 0x100 + 4 * (intid / 32) as usize;
+            let cur = core::ptr::read_volatile((GICD + reg) as *const u32);
+            core::ptr::write_volatile((GICD + reg) as *mut u32, cur | (1u32 << (intid % 32)));
+            gicd_wait_rwp();
+            core::arch::asm!("dsb sy", "isb");
+        }
+        return true;
+    }
     unsafe {
         let w = |off: usize, v: u32| core::ptr::write_volatile((GICD + off) as *mut u32, v);
         let w8 = |off: usize, v: u8| core::ptr::write_volatile((GICD + off) as *mut u8, v);
@@ -71,9 +154,21 @@ pub fn gic_route(intid: u32) -> bool {
 }
 
 pub fn irq_ack() -> u32 {
+    if gic_v3() {
+        let v: u64;
+        unsafe { core::arch::asm!("mrs {}, icc_iar0_el1", out(reg) v, options(nomem, nostack)); }
+        return (v & 0xffffff) as u32;
+    }
     unsafe { core::ptr::read_volatile((GICC + 0x00C) as *const u32) }
 }
 pub fn irq_eoi(iar: u32) {
+    if gic_v3() {
+        unsafe {
+            core::arch::asm!("msr icc_eoir0_el1, {}", in(reg) iar as u64, options(nomem, nostack));
+            core::arch::asm!("dsb sy", options(nomem, nostack));
+        }
+        return;
+    }
     unsafe { core::ptr::write_volatile((GICC + 0x010) as *mut u32, iar); core::arch::asm!("dsb sy"); }
 }
 pub fn rearm() {
@@ -88,6 +183,33 @@ pub fn rearm() {
 /// its priority mask. The distributor-side enables (SGI 1, CNTP/CNTV PPIs) are
 /// global and already done by the BSP in `gic_init()`.
 pub fn gic_init_cpu() {
+    if gic_v3() {
+        // Wake this core's redistributor and enable its SGI/PPI group0 lines.
+        let core = crate::arch::aarch64::smp::this_cpu();
+        unsafe {
+            let r = GICR + core * GICR_STRIDE;
+            core::ptr::write_volatile((r + 0x14) as *mut u32, 0);
+            let mut n = 0u32;
+            while core::ptr::read_volatile((r + 0x14) as *const u32) & (1 << 2) != 0 {
+                n += 1; if n > 1_000_000 { break; }
+            }
+            let sgi = r + 0x10000;
+            core::ptr::write_volatile((sgi + 0x080) as *mut u32, 0);
+            let p = (sgi + 0x400) as *mut u8;
+            core::ptr::write_volatile(p.add(crate::arch::aarch64::smp::TLB_SHOOTDOWN_SGI as usize), 0);
+            core::ptr::write_volatile(p.add(PPI_CNTP as usize), 0);
+            core::ptr::write_volatile(p.add(PPI_CNTV as usize), 0);
+            core::ptr::write_volatile((sgi + 0x100) as *mut u32,
+                (1 << crate::arch::aarch64::smp::TLB_SHOOTDOWN_SGI) | (1 << PPI_CNTP) | (1 << PPI_CNTV));
+            core::arch::asm!("msr icc_sre_el1, {}", in(reg) 7u64, options(nomem, nostack));
+            core::arch::asm!("isb", options(nomem, nostack));
+            core::arch::asm!("msr icc_pmr_el1, {}", in(reg) 0xffu64, options(nomem, nostack));
+            core::arch::asm!("msr icc_bpr0_el1, {}", in(reg) 0u64, options(nomem, nostack));
+            core::arch::asm!("msr icc_igrpen0_el1, {}", in(reg) 1u64, options(nomem, nostack));
+            core::arch::asm!("isb", options(nomem, nostack));
+        }
+        return;
+    }
     unsafe {
         core::ptr::write_volatile((GICC + 0x004) as *mut u32, 0xff);
         core::ptr::write_volatile((GICC + 0x008) as *mut u32, 0);
