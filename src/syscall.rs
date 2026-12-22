@@ -208,6 +208,15 @@ pub const VSPACE_M_PT_AT: u32 = 18;
 /// not free the VSpace's page). Requires READ on the VSpace and GRANT to hand
 /// the cap on.
 pub const VSPACE_M_PT_CAP: u32 = 19;
+/// Put the VSpace in explicit-pagetable mode (a1=1) or back to implicit (a1=0).
+/// In explicit mode VSpace_Map refuses to allocate intermediate tables: ring 3
+/// must build them with PageTable objects (VSPACE_M_ATTACH_PT / PT_M_*).
+pub const VSPACE_M_EXPLICIT: u32 = 20;
+/// Install a PageTable capability's page into this VSpace's paging structure
+/// at (level 1..3, vaddr). Parent tables must already exist. The VSpace keeps
+/// owning the page (the PageTable object is borrowed), so destroying the
+/// PageTable cap does not free it while the VSpace is alive.
+pub const VSPACE_M_ATTACH_PT: u32 = 21;
 pub const FRAME_M_MAP: u32 = 10;
 pub const FRAME_M_UNMAP: u32 = 11;
 pub const UNTYPED_M_RETYPE: u32 = 10;
@@ -401,6 +410,8 @@ pub const OP_VSPACE_UNMAP_RANGE: u64 = 213;
 pub const OP_VSPACE_PROTECT_RANGE: u64 = 214;
 pub const OP_VSPACE_PT_AT: u64 = 241;
 pub const OP_VSPACE_PT_CAP: u64 = 242;
+pub const OP_VSPACE_EXPLICIT: u64 = 243;
+pub const OP_VSPACE_ATTACH_PT: u64 = 244;
 pub const OP_TCB_READ_REGS: u64 = 148;
 pub const OP_TCB_WRITE_REGS: u64 = 149;
 pub const OP_TCB_GET_TLS: u64 = 150;
@@ -833,6 +844,8 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_PROTECT_RANGE) => op(tid, OP_VSPACE_PROTECT_RANGE, slot as u64, a1, a2, a3, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_PT_AT) => op(tid, OP_VSPACE_PT_AT, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::VSpace(_), VSPACE_M_PT_CAP) => op(tid, OP_VSPACE_PT_CAP, slot as u64, a1, a2, 0, 0),
+        (crate::cap::ObjKind::VSpace(_), VSPACE_M_EXPLICIT) => op(tid, OP_VSPACE_EXPLICIT, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::VSpace(_), VSPACE_M_ATTACH_PT) => op(tid, OP_VSPACE_ATTACH_PT, slot as u64, a1, a2, a3, 0),
         (crate::cap::ObjKind::Frame(_), FRAME_M_MAP) => op(tid, OP_MAP_FRAME, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Frame(_), FRAME_M_UNMAP) => op(tid, OP_UNMAP_FRAME, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Untyped(_), UNTYPED_M_RETYPE) => op(tid, OP_UNTYPED_RETYPE, slot as u64, a1, a2, a3, a4),
@@ -3016,6 +3029,47 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 Some(s) => s as u64,
                 None => { let _ = crate::object::destroy(ptid); u64::MAX }
             }
+        }
+        OP_VSPACE_EXPLICIT => {
+            // a0 = VSpace cap (WRITE), a1 = 1 explicit / 0 implicit.
+            let vid = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::VSpace(x) => x,
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            if crate::object::vspace_set_explicit(vid, a1 != 0) { 0 } else { u64::MAX }
+        }
+        OP_VSPACE_ATTACH_PT => {
+            // a0 = VSpace cap (WRITE), a1 = level (1..3), a2 = vaddr, a3 = PageTable cap slot (READ).
+            let vid = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::VSpace(x) => x,
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            let root = match crate::object::vspace_root(vid) { Some(r) => r, None => return u64::MAX };
+            let child_pa = match unsafe { sched::task_mut_ref(tid).caps.get(a3 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
+                    crate::cap::ObjKind::PageTable(id) => match crate::object::pagetable_pa(id) { Some(pa) => pa, None => return u64::MAX },
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            let level = a1;
+            if level == 0 || level > 3 { return u64::MAX; }
+            if !crate::arch::attach_table(root, level, a2, child_pa) { return u64::MAX; }
+            // A page table installed into a VSpace is owned by it from now on:
+            // mark the PageTable object borrowed so destroying the cap cannot
+            // free a page the VSpace still references.
+            if let Some(c) = unsafe { sched::task_mut_ref(tid).caps.get(a3 as usize) } {
+                if let crate::cap::ObjKind::PageTable(id) = c.kind {
+                    crate::object::mark_pagetable_borrowed(id);
+                }
+            }
+            0
         }
         OP_UNTYPED_REVOKE => {
             // a0 = untyped cap slot (needs WRITE). Destroy every object retyped

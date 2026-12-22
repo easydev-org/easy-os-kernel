@@ -83,6 +83,9 @@ impl Arch for X86_64 {
     fn pt_table_at(space: u64, level: u64, vaddr: u64) -> Option<u64> {
         crate::paging::pt_table_at(space, level, vaddr)
     }
+    fn attach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
+        crate::paging::attach_table(space, level, vaddr, child_pa)
+    }
 
     fn region_va_base() -> u64 {
         crate::user::REGION_VA_BASE

@@ -6,9 +6,9 @@ authority-model alignment with seL4 in the kernel repository, verified by
 
 | target | accelerator | ktest |
 |---|---|---|
-| x86_64 | KVM | 937 PASS |
-| aarch64 | TCG (virt, secure=on) | 806 PASS (EL1) / 846 PASS (EL2, virtualization=on) |
-| riscv64 | TCG (virt) | 847 PASS |
+| x86_64 | KVM | 950 PASS |
+| aarch64 | TCG (virt, secure=on) | 822 PASS (EL1) / 861 PASS (EL2, virtualization=on) |
+| riscv64 | TCG (virt) | 861 PASS |
 
 ## Done
 
@@ -118,6 +118,15 @@ authority-model alignment with seL4 in the kernel repository, verified by
   (`forget_pagetable_pages`). ktest `vspace_pt_split_*` verifies all levels of
   a VSpace mapped via `VSPACE_MAP` are borrowable as PageTable caps with the
   right level and physical address.
+- **Explicit PageTable mode for VSpace**: `VSPACE_M_EXPLICIT(20)` puts a VSpace
+  in explicit-pagetable mode, in which `VSpace_Map` refuses to allocate
+  intermediate tables (returns `u64::MAX` unless the leaf table already
+  exists); ring 3 builds the structure with `PageTable` objects and installs
+  them via `VSPACE_M_ATTACH_PT(21)` (`arch::attach_table` on all three
+  architectures; the attached PageTable becomes borrowed so destroying its cap
+  cannot free the VSpace's page). ktest `vspace_explicit_*` verifies refusal
+  without tables, the explicit level-1/2/leaf chain, `VSpace_Map` success,
+  `PT_AT` matching the attached table, and conflict refusal.
 - **VSpace/PageTable split hook**: `VSPACE_M_PT_CAP(19)` mints a borrowed
   PageTable capability for an existing lower table of a VSpace at a level +
   vaddr (destroying the cap does not free the VSpace's table; the VSpace
@@ -242,11 +251,9 @@ authority-model alignment with seL4 in the kernel repository, verified by
 - Page-table frames now allocate from the kernel metadata static pool too on
   all three architectures (TCBs, kernel stacks and page-table tables share the
   4 MiB pool; frames outside the pool fall back to the PMM / emergency table).
-- PageTable objects are exposed as capabilities (above), every implicit
-  intermediate table built by `VSPACE_MAP` is registered as a PageTable object
-  and is borrowable via `VSPACE_M_PT_CAP`; the remaining convenience is that
-  `VSPACE_MAP` still builds those tables on demand rather than requiring ring 3
-  to pre-create them via `PT_M_MAP` (an explicit-only mode is the follow-up).
+- VSpace_Map has both modes: implicit (builds and registers tables as
+  PageTable objects) and explicit (`VSPACE_M_EXPLICIT`, requires ring 3 to
+  install the leaf table via `VSPACE_M_ATTACH_PT`).
 - Architecture full bring-up parity for aarch64/riscv64: SBI timer/IPI calls
   are implemented with runtime probe + CLINT fallback (QEMU `-bios none` uses
   the M-mode CLINT path), and ACPI tables on ARM/RISC-V servers (QEMU virt

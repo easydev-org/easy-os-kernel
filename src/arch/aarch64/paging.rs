@@ -316,6 +316,39 @@ pub unsafe fn load_cr3_pcid(pml4: u64, _pcid: u16) { load_cr3(pml4) }
 pub fn cr3_value(pml4: u64, _pcid: u16) -> u64 { pml4 }
 pub const CR3_NOFLUSH: u64 = 1 << 63;
 pub unsafe fn invpcid_single(_pcid: u16) {}
+/// Install `child_pa` into the parent table at `level` (1=L1 in L0, 2=L2 in
+/// L1, 3=L3 in L2) for `vaddr`; parent tables must exist and the slot be empty.
+pub fn attach_table(root: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
+    if root == 0 || child_pa == 0 || child_pa & 0xfff != 0 { return false; }
+    let i0 = ((vaddr >> 39) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i2 = ((vaddr >> 21) & 0x1ff) as usize;
+    unsafe {
+        if level == 1 {
+            if read_entry(root, i0) & D_VALID != 0 { return false; }
+            write_entry(root, i0, child_pa | D_VALID | D_TABLE);
+            return true;
+        }
+        let e0 = read_entry(root, i0);
+        if e0 & D_VALID == 0 || e0 & D_TABLE == 0 { return false; }
+        let l1 = e0 & 0x0000_FFFF_FFFF_F000;
+        if level == 2 {
+            if read_entry(l1, i1) & D_VALID != 0 { return false; }
+            write_entry(l1, i1, child_pa | D_VALID | D_TABLE);
+            return true;
+        }
+        let e1 = read_entry(l1, i1);
+        if e1 & D_VALID == 0 || e1 & D_TABLE == 0 { return false; }
+        let l2 = e1 & 0x0000_FFFF_FFFF_F000;
+        if level == 3 {
+            if read_entry(l2, i2) & D_VALID != 0 { return false; }
+            write_entry(l2, i2, child_pa | D_VALID | D_TABLE);
+            return true;
+        }
+        false
+    }
+}
+
 /// Physical address of the page-table page at `level` (0=L0 root, 1=L1,
 /// 2=L2, 3=L3) covering `vaddr`, or None when absent / a block leaf stops it.
 pub fn pt_table_at(root: u64, level: u64, vaddr: u64) -> Option<u64> {

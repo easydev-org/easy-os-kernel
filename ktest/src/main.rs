@@ -156,6 +156,8 @@ const VSPACE_UNMAP_RANGE: u32 = 16;
 const VSPACE_PROTECT_RANGE: u32 = 17;
 const VSPACE_PT_AT: u32 = 18;
 const VSPACE_PT_CAP: u32 = 19;
+const VSPACE_EXPLICIT: u32 = 20;
+const VSPACE_ATTACH_PT: u32 = 21;
 const FRAME_MAP: u32 = 10;
 const FRAME_UNMAP: u32 = 11;
 const PAGE_MAP: u32 = 10;
@@ -4243,6 +4245,46 @@ unsafe fn main() -> ! {
             check(invoke1(inv(cap0, PT_PHYS), cap0) == l0 && invoke1(inv(cap1, PT_PHYS), cap1) == l1
                   && invoke1(inv(cap2, PT_PHYS), cap2) == l2, "vspace_pt_split_phys");
             let _ = invoke0(inv(vs_pt, CAP_DELETE));
+            // Explicit PageTable mode: ring 3 builds the paging structure with
+            // PageTable objects (VSPACE_M_ATTACH_PT) and VSpace_Map refuses to
+            // allocate implicit intermediate tables.
+            let vs_ex = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
+            check(vs_ex != u64::MAX, "vspace_explicit_create");
+            check(invoke1(inv(vs_ex, VSPACE_EXPLICIT), 1) == 0, "vspace_explicit_on");
+            let ute = alloc_untyped(16);
+            check(ute != u64::MAX, "vspace_explicit_untyped");
+            let pt1 = invoke3(inv(ute, UNTYPED_RETYPE), 0, RT_PAGETABLE, 0);
+            let pt2 = invoke3(inv(ute, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_PAGETABLE, 0);
+            let pt3 = invoke3(inv(ute, UNTYPED_RETYPE), 2 * FRAME_SIZE_4K, RT_PAGETABLE, 0);
+            check(pt1 != u64::MAX && pt2 != u64::MAX && pt3 != u64::MAX, "vspace_explicit_pts");
+            check(invoke1(inv(pt1, PT_SETLEVEL), 1) == 0, "vspace_explicit_lvl1");
+            check(invoke1(inv(pt2, PT_SETLEVEL), 2) == 0, "vspace_explicit_lvl2");
+            // Leaf table level: x86/aarch64 use 3-level PT at level 3; riscv64
+            // Sv39's leaf table is level 2 (root L2, L1, L0).
+            #[cfg(target_arch = "riscv64")]
+            let leaf_lvl: u64 = 2;
+            #[cfg(not(target_arch = "riscv64"))]
+            let leaf_lvl: u64 = 3;
+            check(invoke1(inv(pt3, PT_SETLEVEL), leaf_lvl) == 0, "vspace_explicit_lvl3");
+            let eva = arch::TEST_VA + 0x50_000;
+            let efr = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+            check(efr != u64::MAX, "vspace_explicit_frame");
+            // Leaf table missing: VSpace_Map must refuse (no implicit build).
+            check(invoke3(inv(vs_ex, VSPACE_MAP), efr, eva, R_READ | R_WRITE) == u64::MAX,
+                  "vspace_explicit_map_refused_without_tables");
+            // Build the chain explicitly: level 1, then the leaf level.
+            check(invoke3(inv(vs_ex, VSPACE_ATTACH_PT), 1, eva, pt1) == 0, "vspace_explicit_attach1");
+            #[cfg(not(target_arch = "riscv64"))]
+            check(invoke3(inv(vs_ex, VSPACE_ATTACH_PT), 2, eva, pt2) == 0, "vspace_explicit_attach2");
+            check(invoke3(inv(vs_ex, VSPACE_ATTACH_PT), leaf_lvl, eva, pt3) == 0, "vspace_explicit_attach3");
+            // Now the leaf table exists: VSpace_Map succeeds.
+            check(invoke3(inv(vs_ex, VSPACE_MAP), efr, eva, R_READ | R_WRITE) == 0, "vspace_explicit_map_ok");
+            let e3 = invoke2(inv(vs_ex, VSPACE_PT_AT), leaf_lvl, eva);
+            let p3pa = invoke1(inv(pt3, PT_PHYS), pt3);
+            check(e3 != u64::MAX && p3pa != u64::MAX && e3 == p3pa, "vspace_explicit_table_is_pt3");
+            // Re-attaching an occupied slot is refused.
+            check(invoke3(inv(vs_ex, VSPACE_ATTACH_PT), 1, eva, pt1) == u64::MAX, "vspace_explicit_attach_conflict");
+            let _ = invoke0(inv(vs_ex, CAP_DELETE));
         }
         // READ-only cap cannot map/unmap/setlevel.
         let pt_ro = invoke2(inv(root_pt, CAP_DERIVE), R_READ, 0);

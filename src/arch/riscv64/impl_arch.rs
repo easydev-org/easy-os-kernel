@@ -44,6 +44,7 @@ impl Arch for Riscv64 {
     fn read_space() -> u64 { crate::arch::riscv64::paging::read_cr3() }
     fn free_user_space(space: u64) { crate::arch::riscv64::paging::free_user_space(space) }
     fn pt_table_at(space: u64, level: u64, vaddr: u64) -> Option<u64> { crate::arch::riscv64::paging::pt_table_at(space, level, vaddr) }
+    fn attach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool { crate::arch::riscv64::paging::attach_table(space, level, vaddr, child_pa) }
 
     fn region_va_base() -> u64 { crate::arch::riscv64::user::REGION_VA_BASE }
     fn tlb_flush_all() { unsafe { core::arch::asm!("sfence.vma", options(nomem, nostack)); } }

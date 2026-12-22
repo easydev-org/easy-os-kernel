@@ -380,6 +380,30 @@ pub unsafe fn load_cr3_pcid(pml4: u64, _pcid: u16) { load_cr3(pml4) }
 pub fn cr3_value(pml4: u64, _pcid: u16) -> u64 { pml4 }
 pub const CR3_NOFLUSH: u64 = 1 << 63;
 pub unsafe fn invpcid_single(_pcid: u16) {}
+/// Install `child_pa` into the parent table at `level` (1=L1 in L2 root,
+/// 2=L0 in L1) for `vaddr`; parent tables must exist and the slot be empty.
+pub fn attach_table(root: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
+    if root == 0 || child_pa == 0 || child_pa & 0xfff != 0 { return false; }
+    let i2 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 21) & 0x1ff) as usize;
+    unsafe {
+        if level == 1 {
+            if read_entry(root, i2) & V != 0 { return false; }
+            write_entry(root, i2, (pte_ppn(child_pa) << 10) | V);
+            return true;
+        }
+        let e2 = read_entry(root, i2);
+        if e2 & V == 0 || e2 & (R | W | X) != 0 { return false; }
+        let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+        if level == 2 {
+            if read_entry(l1, i1) & V != 0 { return false; }
+            write_entry(l1, i1, (pte_ppn(child_pa) << 10) | V);
+            return true;
+        }
+        false
+    }
+}
+
 /// Physical address of the page-table page at `level` (0=L2 root, 1=L1,
 /// 2=L0) covering `vaddr`, or None when absent / a megapage leaf stops it.
 pub fn pt_table_at(root: u64, level: u64, vaddr: u64) -> Option<u64> {

@@ -1842,6 +1842,18 @@ pub fn create_pagetable_borrowed(pa: u64, level: u64) -> Option<u64> {
     None
 }
 
+/// Mark a PageTable object as borrowed (the VSpace owns its page now, so
+/// destroying the PageTable cap must not free the frame).
+pub fn mark_pagetable_borrowed(id: u64) {
+    if let Some(i) = idx(id) {
+        unsafe {
+            if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable {
+                (*objs())[i].frame_size |= 0x100;
+            }
+        }
+    }
+}
+
 /// True if a PageTable object borrows a VSpace-owned table page (destroy must
 /// not free the frame).
 pub fn pagetable_borrowed(id: u64) -> bool {
@@ -1896,8 +1908,41 @@ pub fn vspace_root(id: u64) -> Option<u64> {
 
 /// Map a Frame object's physical page into a VSpace at `vaddr` with explicit
 /// arch-neutral permissions (map::READ|WRITE|USER). Returns true on success.
+/// Set/clear a VSpace's explicit-pagetable mode: when set, VSpace_Map requires
+/// the leaf page table (and intermediate tables) to have been installed by
+/// ring 3 through PageTable objects (VSPACE_M_ATTACH_PT / PT_M_*); the kernel
+/// no longer allocates intermediate tables implicitly for that VSpace.
+pub fn vspace_set_explicit(vspace_id: u64, on: bool) -> bool {
+    match idx(vspace_id) {
+        Some(i) => unsafe {
+            if (*objs())[i].live && (*objs())[i].ty == ObjType::VSpace {
+                (*objs())[i].mmio_len = if on { 1 } else { 0 };
+                true
+            } else { false }
+        },
+        None => false,
+    }
+}
+
+/// True when a VSpace is in explicit-pagetable mode.
+pub fn vspace_is_explicit(vspace_id: u64) -> bool {
+    match idx(vspace_id) {
+        Some(i) => unsafe {
+            (*objs())[i].live && (*objs())[i].ty == ObjType::VSpace && (*objs())[i].mmio_len == 1
+        },
+        None => false,
+    }
+}
+
 pub fn vspace_map_rights(vspace_id: u64, frame_id: u64, vaddr: u64, perms: u64) -> bool {
     let root = match vspace_root(vspace_id) { Some(r) => r, None => return false };
+    // Explicit mode: the leaf page table must already exist (installed by ring
+    // 3 via VSPACE_M_ATTACH_PT / PageTable objects); refuse implicit allocation.
+    if vspace_is_explicit(vspace_id) {
+        let size = frame_size(frame_id);
+        let leaf_level = if size == crate::object::FRAME_SIZE_SMALL { 3 } else { 2 };
+        if crate::arch::pt_table_at(root, leaf_level, vaddr).is_none() { return false; }
+    }
     let replacing = match vspace_map_one(root, frame_id, vaddr, perms) {
         Some(r) => r,
         None => return false,

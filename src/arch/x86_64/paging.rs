@@ -72,6 +72,45 @@ fn emergency_table() -> u64 {
     }
 }
 
+/// Install `child_pa` (a PageTable's page) into the parent table at `level`
+/// (1=PDPT in PML4, 2=PD in PDPT, 3=PT in PD) for `vaddr`. Parent tables must
+/// already exist and the slot must be empty. Used by the explicit PageTable
+/// mode (VSPACE_M_ATTACH_PT) so ring 3 builds the paging structure itself.
+pub fn attach_table(pml4: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
+    if pml4 == 0 || child_pa == 0 || child_pa & 0xfff != 0 { return false; }
+    if level == 0 { return false; } // root is owned by the VSpace object
+    let i4 = PageTable::idx(vaddr, 3);
+    let i3 = PageTable::idx(vaddr, 2);
+    let i2 = PageTable::idx(vaddr, 1);
+    unsafe {
+        if level == 1 {
+            let e = (pml4 as *mut u64).add(i4);
+            if *e & PTE_PRESENT != 0 { return false; }
+            *e = child_pa | PTE_PRESENT | PTE_WRITE | PTE_USER;
+            return true;
+        }
+        let e4 = *((pml4 as *const u64).add(i4));
+        if e4 & PTE_PRESENT == 0 || e4 & PTE_HUGE != 0 { return false; }
+        let pdpt = (e4 & !0xfff) as *mut u64;
+        if level == 2 {
+            let e = pdpt.add(i3);
+            if *e & PTE_PRESENT != 0 { return false; }
+            *e = child_pa | PTE_PRESENT | PTE_WRITE | PTE_USER;
+            return true;
+        }
+        let e3 = *pdpt.add(i3);
+        if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 { return false; }
+        let pd = (e3 & !0xfff) as *mut u64;
+        if level == 3 {
+            let e = pd.add(i2);
+            if *e & PTE_PRESENT != 0 { return false; }
+            *e = child_pa | PTE_PRESENT | PTE_WRITE | PTE_USER;
+            return true;
+        }
+        false
+    }
+}
+
 /// Physical address of the page-table page at `level` (0=PML4, 1=PDPT, 2=PD,
 /// 3=PT) that covers `vaddr` in `pml4`, or None when that level does not exist
 /// (or a huge leaf stops the walk). Used to expose a VSpace's lower tables as

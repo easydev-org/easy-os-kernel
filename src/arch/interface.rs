@@ -54,6 +54,8 @@ pub trait Arch {
     fn free_user_space(space: u64);
     /// Physical PA of the page-table page at `level` covering `vaddr`.
     fn pt_table_at(space: u64, level: u64, vaddr: u64) -> Option<u64>;
+    /// Install a PageTable's page into the parent table at `level` for `vaddr`.
+    fn attach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool;
 
     fn region_va_base() -> u64;
     fn tlb_flush_all();
@@ -128,6 +130,8 @@ pub fn read_space() -> u64 { Impl::read_space() }
 pub fn free_user_space(space: u64) { Impl::free_user_space(space) }
 #[inline]
 pub fn pt_table_at(space: u64, level: u64, vaddr: u64) -> Option<u64> { Impl::pt_table_at(space, level, vaddr) }
+#[inline]
+pub fn attach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool { Impl::attach_table(space, level, vaddr, child_pa) }
 #[inline]
 pub fn region_va_base() -> u64 { Impl::region_va_base() }
 pub fn tlb_flush_all() { Impl::tlb_flush_all() }
