@@ -97,9 +97,13 @@ pub fn context_entry(g_root: u64, did: u16) -> Option<(bool, u64, u64)> {
 /// this domain's context table: map its registers and write the context-table
 /// base register (first 64-bit MMIO word), then mark the domain bound.
 /// Returns false when no IOMMU node is described (QEMU virt without an IOMMU).
-pub fn platform_attach(g_root: u64) -> bool {
+pub fn platform_attach(g_root: u64) -> bool { platform_attach_at(g_root, 0) }
+
+/// Program the platform IOMMU at `override_base` when non-zero, else the
+/// platform node from the DT/ACPI table.
+pub fn platform_attach_at(g_root: u64, override_base: u64) -> bool {
     let i = match dom_index(g_root) { Some(i) => i, None => return false };
-    let base = crate::acpi::iommu_base();
+    let base = if override_base != 0 { override_base } else { crate::acpi::iommu_base() };
     if base == 0 { return false; }
     let cr3 = crate::paging::read_cr3();
     if cr3 != 0 { crate::paging::map_mmio(cr3, base); }

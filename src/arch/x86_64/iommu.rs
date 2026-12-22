@@ -138,27 +138,35 @@ pub fn context_entry(s2_root: u64, rid: u16) -> Option<(bool, u64, u64)> {
 /// Returns true when a unit was found and programmed. On platforms without a
 /// DMAR unit (QEMU microvm) this returns false and only the software tables
 /// are built.
-pub fn platform_attach(s2_root: u64) -> bool {
+pub fn platform_attach(s2_root: u64) -> bool { platform_attach_at(s2_root, 0) }
+
+/// Program the remapping unit at `override_base` when non-zero, else the unit
+/// discovered from ACPI DMAR. `override_base` lets platforms without DMAR (and
+/// ktest on a scratch page) exercise the register programming path.
+pub fn platform_attach_at(s2_root: u64, override_base: u64) -> bool {
     let i = match dom_index(s2_root) { Some(i) => i, None => return false };
-    if crate::acpi::dmar_count() == 0 { return false; }
-    let unit = match crate::acpi::dmar_unit(0) { Some(u) => u, None => return false };
-    if unit.base == 0 { return false; }
+    let unit_base = if override_base != 0 {
+        override_base
+    } else {
+        if crate::acpi::dmar_count() == 0 { return false; }
+        match crate::acpi::dmar_unit(0) { Some(u) if u.base != 0 => u.base, _ => return false }
+    };
     let cr3 = crate::paging::read_cr3();
-    if cr3 != 0 { crate::paging::map_mmio(cr3, unit.base); }
+    if cr3 != 0 { crate::paging::map_mmio(cr3, unit_base); }
     let root_tbl = unsafe { DOMAINS[i].root_tbl };
     unsafe {
         // GCMD (base+0x18): clear translation enable (bit 31), wait, write
         // root table (base+0x20 = 64-bit root table PA), set TE (bit 31).
-        let gcmd = (unit.base + 0x18) as *mut u32;
-        let gsts = (unit.base + 0x1c) as *const u32;
-        let rt = (unit.base + 0x20) as *mut u64;
+        let gcmd = (unit_base + 0x18) as *mut u32;
+        let gsts = (unit_base + 0x1c) as *const u32;
+        let rt = (unit_base + 0x20) as *mut u64;
         let cur = core::ptr::read_volatile(gcmd);
         core::ptr::write_volatile(gcmd, cur & !(1u32 << 31));
         let mut n = 0u32;
         while core::ptr::read_volatile(gsts) & (1u32 << 31) != 0 && n < 1_000_000 { n += 1; }
         core::ptr::write_volatile(rt, root_tbl & ADDR_MASK);
         core::ptr::write_volatile(gcmd, core::ptr::read_volatile(gcmd) | (1u32 << 31));
-        DOMAINS[i].unit_base = unit.base;
+        DOMAINS[i].unit_base = unit_base;
         DOMAINS[i].bound = true;
     }
     true

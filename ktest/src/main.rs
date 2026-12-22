@@ -3913,6 +3913,26 @@ unsafe fn main() -> ! {
                 check(invoke1(inv(iom, IOMMU_TRANSLATE), 0x1000_0000) == u64::MAX, "aio_translate_unmapped");
                 let iom_ro = invoke2(inv(iom, CAP_DERIVE), R_READ, 0);
                 check(iom_ro != u64::MAX && invoke1(inv(iom_ro, IOMMU_ATTACH), 6) == u64::MAX, "aio_attach_ro_refused");
+                // SMMUv3 register programming on a scratch page (QEMU virt has
+                // no emulated SMMUv3): IOMMU_PLATFORM with an explicit unit base
+                // writes SMMU_CR0, STRTAB_BASE and STRTAB_BASE_CFG; verify the
+                // values through the page's user mapping.
+                {
+                    let scr = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
+                    check(scr != u64::MAX, "aio_plat_scratch_create");
+                    let sva = invoke0(inv(scr, PAGE_MAP));
+                    let spa = invoke0(inv(scr, PAGE_PHYS));
+                    check(sva != u64::MAX && spa != u64::MAX && spa != 0, "aio_plat_scratch_phys");
+                    unsafe { core::ptr::write_bytes(sva as *mut u8, 0, 4096); }
+                    check(invoke1(inv(iom, IOMMU_PLATFORM), spa) == 1, "aio_plat_override_ok");
+                    let cr0 = unsafe { core::ptr::read_volatile(sva as *const u32) };
+                    let strtab = unsafe { core::ptr::read_volatile((sva + 0x80) as *const u64) };
+                    let cfg = unsafe { core::ptr::read_volatile((sva + 0x88) as *const u32) };
+                    check((cr0 & 1) != 0 && (cr0 & (1 << 4)) != 0, "aio_plat_cr0_smmuen");
+                    check(strtab != 0 && (strtab & 0x3f) == 0, "aio_plat_strtab_base_written");
+                    check(cfg == 6, "aio_plat_strtab_cfg_linear_64");
+                    let _ = invoke0(inv(scr, CAP_DELETE));
+                }
                 let _ = invoke0(inv(iom, CAP_DELETE));
             }
             let _ = invoke0(inv(vc, CAP_DELETE));
@@ -4005,6 +4025,21 @@ unsafe fn main() -> ! {
                 check(invoke1(inv(iom, IOMMU_TRANSLATE), 0x1000_0000) == u64::MAX, "rio_translate_unmapped");
                 let iom_ro = invoke2(inv(iom, CAP_DERIVE), R_READ, 0);
                 check(iom_ro != u64::MAX && invoke1(inv(iom_ro, IOMMU_ATTACH), 6) == u64::MAX, "rio_attach_ro_refused");
+                // Platform IOMMU register programming on a scratch page (QEMU
+                // virt has no IOMMU device): IOMMU_PLATFORM with an explicit
+                // unit base writes the context-table base register; verify it.
+                {
+                    let scr = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
+                    check(scr != u64::MAX, "rio_plat_scratch_create");
+                    let sva = invoke0(inv(scr, PAGE_MAP));
+                    let spa = invoke0(inv(scr, PAGE_PHYS));
+                    check(sva != u64::MAX && spa != u64::MAX && spa != 0, "rio_plat_scratch_phys");
+                    unsafe { core::ptr::write_bytes(sva as *mut u8, 0, 4096); }
+                    check(invoke1(inv(iom, IOMMU_PLATFORM), spa) == 1, "rio_plat_override_ok");
+                    let ctxreg = unsafe { core::ptr::read_volatile(sva as *const u64) };
+                    check(ctxreg != 0 && (ctxreg & 0xfff) == 0, "rio_plat_ctx_table_written");
+                    let _ = invoke0(inv(scr, CAP_DELETE));
+                }
                 let _ = invoke0(inv(iom, CAP_DELETE));
             }
             let _ = invoke0(inv(vc, CAP_DELETE));
@@ -4151,6 +4186,24 @@ unsafe fn main() -> ! {
                 check(invoke1(inv(iom_ro2, IOMMU_ATTACH), 0x0211) == u64::MAX, "iommu_attach_ro_refused");
                 let plat = invoke0(inv(iom, IOMMU_PLATFORM));
                 check(plat == 0 || plat == 1, "iommu_platform_attach");
+                // Exercise the VT-d register programming path on a scratch
+                // page (QEMU microvm has no emulated IOMMU): IOMMU_PLATFORM
+                // with an explicit unit base writes GCMD (TE) and the root
+                // table register; verify through the page's user mapping.
+                {
+                    let scr = obj_create(OT_SHAREDPAGE, R_READ | R_WRITE | R_GRANT);
+                    check(scr != u64::MAX, "iommu_plat_scratch_create");
+                    let sva = invoke0(inv(scr, PAGE_MAP));
+                    let spa = invoke0(inv(scr, PAGE_PHYS));
+                    check(sva != u64::MAX && spa != u64::MAX && spa != 0, "iommu_plat_scratch_phys");
+                    unsafe { core::ptr::write_bytes(sva as *mut u8, 0, 4096); }
+                    check(invoke1(inv(iom, IOMMU_PLATFORM), spa) == 1, "iommu_plat_override_ok");
+                    let gcmd = unsafe { core::ptr::read_volatile((sva + 0x18) as *const u32) };
+                    let rt = unsafe { core::ptr::read_volatile((sva + 0x20) as *const u64) };
+                    check((gcmd & (1 << 31)) != 0, "iommu_plat_gcmd_te_set");
+                    check(rt != 0 && (rt & 0xfff) == 0, "iommu_plat_root_table_written");
+                    let _ = invoke0(inv(scr, CAP_DELETE));
+                }
                 let _ = invoke0(inv(iom, CAP_DELETE));
             }
             // Destroying the Vcpu object releases its kernel-side VMX resources

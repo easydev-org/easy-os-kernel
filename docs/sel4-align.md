@@ -6,9 +6,9 @@ authority-model alignment with seL4 in the kernel repository, verified by
 
 | target | accelerator | ktest |
 |---|---|---|
-| x86_64 | KVM | 950 PASS |
-| aarch64 | TCG (virt, secure=on) | 822 PASS (EL1) / 861 PASS (EL2, virtualization=on) |
-| riscv64 | TCG (virt) | 861 PASS |
+| x86_64 | KVM | 956 PASS |
+| aarch64 | TCG (virt, secure=on) | 822 PASS (EL1) / 867 PASS (EL2, virtualization=on) |
+| riscv64 | TCG (virt) | 865 PASS |
 
 ## Done
 
@@ -201,7 +201,9 @@ authority-model alignment with seL4 in the kernel repository, verified by
 - **SMMU / riscv64 IOMMU hardware programming**: the device-tree topology
   parser records the platform IOMMU node (`arm,smmu-v3`/`arm,smmu-v2`,
   `riscv,iommu`/`sifive,iommu` base); `IOMMU_M_PLATFORM` now maps the unit's
-  registers and programs them: aarch64 SMMUv3 writes `SMMU_CR0=0`,
+  registers and programs them (an optional unit-base override argument lets
+  platforms without a node and ktest on a scratch page exercise the same
+  register path): aarch64 SMMUv3 writes `SMMU_CR0=0`,
   `STRTAB_BASE` (stream table PA, 64-byte aligned), `STRTAB_BASE_CFG` (linear,
   64 entries) and `SMMU_CR0=SMMUEN|EVENTQEN|CMDQEN`; riscv64 writes the
   context-table base register. With no IOMMU node (QEMU virt without
@@ -242,8 +244,9 @@ authority-model alignment with seL4 in the kernel repository, verified by
 ## Remaining (not yet done)
 - ACPI IORT-based SMMU discovery on ARM servers (`arch/aarch64/acpi.rs`
   `parse_iort()` walks RSDP -> XSDT/RSDT -> IORT SMMUv3 node as a fallback
-  when the device tree has no SMMU node); hardware SMMU register programming is
-  implemented but not exercised on QEMU virt (no emulated SMMUv3 attached).
+  when the device tree has no SMMU node); the register programming path is
+  verified on a scratch MMIO page in ktest (`iommu_plat_*`, `aio_plat_*`,
+  `rio_plat_*`), since QEMU virt has no emulated SMMUv3 attached.
 - IOMMU platform wiring / ACPI for aarch64/riscv64; stage-2 translation
   object models are done on all three architectures (x86 EPT, aarch64 VTTBR_EL2,
   riscv64 hgatp Sv39x4).

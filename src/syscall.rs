@@ -909,7 +909,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::Iommu(_), IOMMU_M_TRANSLATE) => op(tid, OP_IOMMU_TRANSLATE, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Iommu(_), IOMMU_M_ATTACH) => op(tid, OP_IOMMU_ATTACH, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Iommu(_), IOMMU_M_CONTEXT) => op(tid, OP_IOMMU_CONTEXT, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Iommu(_), IOMMU_M_PLATFORM) => op(tid, OP_IOMMU_PLATFORM, slot as u64, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Iommu(_), IOMMU_M_PLATFORM) => op(tid, OP_IOMMU_PLATFORM, slot as u64, a1, 0, 0, 0),
         _ => unknown_method(method),
     }
 }
@@ -3409,10 +3409,10 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             }
         }
         OP_IOMMU_PLATFORM => {
-            // a0 = Iommu cap slot (WRITE): program the platform remapping unit
-            // (from ACPI DMAR) with this domain's root table. Returns 1 if a
-            // hardware unit was programmed, 0 when no unit exists, u64::MAX on
-            // a bad cap.
+            // a0 = Iommu cap slot (WRITE), a1 = optional unit MMIO base override
+            // (0 = platform DT/ACPI node). Programs the remapping unit with this
+            // domain's root/stream/context table. Returns 1 if a unit was
+            // programmed, 0 when no unit exists, u64::MAX on a bad cap.
             let root = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return u64::MAX },
@@ -3420,7 +3420,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 },
                 _ => return u64::MAX,
             };
-            if crate::vmm::iommu_platform_attach(root) { 1 } else { 0 }
+            if crate::vmm::iommu_platform_attach_at(root, a1) { 1 } else { 0 }
         }
         OP_VCPU_SET_EPT => {
             // a0 = Vcpu cap slot (WRITE), a1 = Ept cap slot (READ). seL4

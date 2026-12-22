@@ -241,6 +241,7 @@ pub fn iommu_translate(root: u64, iova: u64) -> Option<(u64, u64)> { crate::arch
 pub fn iommu_attach(root: u64, rid: u16) -> bool { crate::arch::riscv64::iommu::attach_device(root, rid) }
 pub fn iommu_context(root: u64, rid: u16) -> Option<(bool, u64, u64)> { crate::arch::riscv64::iommu::context_entry(root, rid) }
 pub fn iommu_platform_attach(root: u64) -> bool { crate::arch::riscv64::iommu::platform_attach(root) }
+pub fn iommu_platform_attach_at(root: u64, base: u64) -> bool { crate::arch::riscv64::iommu::platform_attach_at(root, base) }
 pub fn iommu_unit_bound(root: u64) -> Option<u64> { crate::arch::riscv64::iommu::unit_bound(root) }
 
 extern "C" { fn vcpu_run_asm(v: *mut Vcpu) -> u64; }
