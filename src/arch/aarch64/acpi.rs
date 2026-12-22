@@ -30,6 +30,7 @@ static mut TOPO_GICR: u64 = 0;
 static mut TOPO_UART: u64 = 0;
 static mut TOPO_RTC: u64 = 0;
 static mut TOPO_PSM: u64 = 0;
+static mut TOPO_IOMMU: u64 = 0;
 
 static mut DMAR_UNITS: [DmarUnit; 4] = [DmarUnit { base: 0, segment: 0, flags: 0, scope_count: 0 }; 4];
 static mut DMAR_COUNT: usize = 0;
@@ -43,6 +44,9 @@ pub fn gicr_base() -> u64 { unsafe { TOPO_GICR } }
 pub fn uart_base() -> u64 { unsafe { TOPO_UART } }
 pub fn rtc_base() -> u64 { unsafe { TOPO_RTC } }
 pub fn psci_method() -> u64 { unsafe { TOPO_PSM } }
+/// Base address of the platform IOMMU/SMMU node from the device tree (0 when
+/// no IOMMU is described, e.g. QEMU virt without `-device arm-smmuv3`).
+pub fn iommu_base() -> u64 { unsafe { TOPO_IOMMU } }
 pub fn dmar_count() -> usize { unsafe { DMAR_COUNT } }
 pub fn dmar_unit(i: usize) -> Option<DmarUnit> {
     unsafe { if i < DMAR_COUNT { Some(DMAR_UNITS[i]) } else { None } }
@@ -66,7 +70,7 @@ pub fn parse_dtb(dtb: usize) -> usize {
 unsafe fn parse_dtb_inner(dtb: usize) -> usize {
     unsafe {
         TOPO_COUNT = 0;
-        TOPO_GICD = 0; TOPO_GICC = 0; TOPO_GICR = 0; TOPO_UART = 0; TOPO_RTC = 0; TOPO_PSM = 0;
+        TOPO_GICD = 0; TOPO_GICC = 0; TOPO_GICR = 0; TOPO_UART = 0; TOPO_RTC = 0; TOPO_PSM = 0; TOPO_IOMMU = 0;
     }
     if dtb == 0 { return 0; }
     let base = dtb as *const u8;
@@ -121,6 +125,8 @@ unsafe fn parse_dtb_inner(dtb: usize) -> usize {
                             if let Some((r, _)) = nd.reg { TOPO_RTC = r; }
                         } else if cs.windows(11).any(|w| w == b"arm,psci-0") || cs.windows(9).any(|w| w == b"arm,psci") {
                             if let Some((r, _)) = nd.reg { TOPO_PSM = r; }
+                        } else if cs.windows(10).any(|w| w == b"arm,smmu-v") || cs.windows(12).any(|w| w == b"riscv,iommu") || cs.windows(11).any(|w| w == b"sifive,iomm") {
+                            if let Some((r, _)) = nd.reg { TOPO_IOMMU = r; }
                         }
                     }
                 }

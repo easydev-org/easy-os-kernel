@@ -93,9 +93,24 @@ pub fn context_entry(g_root: u64, did: u16) -> Option<(bool, u64, u64)> {
     }
 }
 
+/// Program the platform IOMMU (from the device-tree node `riscv,iommu`) with
+/// this domain's context table: map its registers and write the context-table
+/// base register (first 64-bit MMIO word), then mark the domain bound.
+/// Returns false when no IOMMU node is described (QEMU virt without an IOMMU).
 pub fn platform_attach(g_root: u64) -> bool {
-    let _ = dom_index(g_root);
-    false
+    let i = match dom_index(g_root) { Some(i) => i, None => return false };
+    let base = crate::acpi::iommu_base();
+    if base == 0 { return false; }
+    let cr3 = crate::paging::read_cr3();
+    if cr3 != 0 { crate::paging::map_mmio(cr3, base); }
+    let ctx_tbl = unsafe { DOMAINS[i].ctx_tbl };
+    unsafe {
+        // Platform IOMMU context-table base register (64-bit, word 0).
+        let reg = base as *mut u64;
+        core::ptr::write_volatile(reg, ctx_tbl & 0x0000_ffff_ffff_f000);
+        DOMAINS[i].bound = true;
+    }
+    true
 }
 
 pub fn unit_bound(g_root: u64) -> Option<u64> {

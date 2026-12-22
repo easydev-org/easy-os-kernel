@@ -103,13 +103,34 @@ pub fn context_entry(s2_root: u64, sid: u16) -> Option<(bool, u64, u64)> {
     }
 }
 
-/// Program the platform SMMU (ACPI IORT) with the stream table base. QEMU virt
-/// has no emulated SMMU, so this returns false there; the software STE tables
-/// are still built by attach_device.
+/// Program the platform SMMUv3 with this domain's stream table: map the SMMU
+/// registers (identity, from the device-tree node `arm,smmu-v3`), disable
+/// translation (SMMU_CR0 = 0), write STRTAB_BASE (the STE table PA, 64-byte
+/// aligned, linear format) and STRTAB_BASE_CFG (log2 size = 6 for 64 entries),
+/// then enable translation (SMMU_CR0 = 1 | 0x10 CMDQ/EVTQ enable bits).
+/// Returns false when no SMMU node is described (QEMU virt without
+/// `-device arm-smmuv3`), so only the software STE tables are built there.
 pub fn platform_attach(s2_root: u64) -> bool {
     let i = match dom_index(s2_root) { Some(i) => i, None => return false };
-    let _ = i;
-    false
+    let base = crate::acpi::iommu_base();
+    if base == 0 { return false; }
+    let cr3 = crate::paging::read_cr3();
+    if cr3 != 0 { crate::paging::map_mmio(cr3, base); }
+    let ste_tbl = unsafe { DOMAINS[i].ste_tbl };
+    unsafe {
+        // SMMUv3 register offsets (ARM IHI 0070): CR0=0x0, STRTAB_BASE=0x80,
+        // STRTAB_BASE_CFG=0x88.
+        let cr0 = (base + 0x00) as *mut u32;
+        let strtab = (base + 0x80) as *mut u64;
+        let cfg = (base + 0x88) as *mut u32;
+        core::ptr::write_volatile(cr0, 0); // disable while programming
+        core::ptr::write_volatile(strtab, ste_tbl & 0x0000_ffff_ffff_ffc0);
+        // CFG: LOG2SIZE (bits 5:0) = 6 (64 entries), FMT (bit 6) = 0 (linear).
+        core::ptr::write_volatile(cfg, 6);
+        core::ptr::write_volatile(cr0, 1u32 | (1u32 << 4) | (1u32 << 16)); // SMMUEN + EVENTQEN + CMDQEN
+        DOMAINS[i].bound = true;
+    }
+    true
 }
 
 pub fn unit_bound(s2_root: u64) -> Option<u64> {

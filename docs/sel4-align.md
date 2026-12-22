@@ -8,7 +8,7 @@ authority-model alignment with seL4 in the kernel repository, verified by
 |---|---|---|
 | x86_64 | KVM | 926 PASS |
 | aarch64 | TCG (virt, secure=on) | 796 PASS (EL1) / 835 PASS (EL2, virtualization=on) |
-| riscv64 | TCG (virt) | 820 PASS |
+| riscv64 | TCG (virt) | 836 PASS |
 
 ## Done
 
@@ -170,6 +170,15 @@ authority-model alignment with seL4 in the kernel repository, verified by
   GICv2 SPI enable (`gic_route`) with SPI delivery to the bound Notification in
   `irq_handler_arm`, riscv64 PLIC (`src/arch/riscv64/plic.rs`) enable/claim/
   complete with machine-external-interrupt (MEI) delivery.
+- **SMMU / riscv64 IOMMU hardware programming**: the device-tree topology
+  parser records the platform IOMMU node (`arm,smmu-v3`/`arm,smmu-v2`,
+  `riscv,iommu`/`sifive,iommu` base); `IOMMU_M_PLATFORM` now maps the unit's
+  registers and programs them: aarch64 SMMUv3 writes `SMMU_CR0=0`,
+  `STRTAB_BASE` (stream table PA, 64-byte aligned), `STRTAB_BASE_CFG` (linear,
+  64 entries) and `SMMU_CR0=SMMUEN|EVENTQEN|CMDQEN`; riscv64 writes the
+  context-table base register. With no IOMMU node (QEMU virt without
+  `-device arm-smmuv3`) it returns 0 and only the software STE/context tables
+  are built.
 - **aarch64 / riscv64 platform topology from the device tree** (the ARM/RISC-V
   ACPI-equivalent platform tables): new `src/arch/{aarch64,riscv64}/acpi.rs`
   walks the DTB with a node stack and exposes the same `Topology` /
@@ -203,12 +212,9 @@ authority-model alignment with seL4 in the kernel repository, verified by
   device can only DMA within its domain's mapped HPAs.
 
 ## Remaining (not yet done)
-- Real hardware programming of the SMMU/riscv64 IOMMU registers from ACPI
-  IORT / device tree (the STE/context tables and DMA-domain capability are
-  done on all three architectures; QEMU virt/microvm has no emulated IOMMU,
-  so the hardware register path is verified only by the software table checks
-  in ktest). ACPI on aarch64/riscv64 is represented by the device tree
-  topology parser (ARM virt boots from DT, not ACPI).
+- ACPI IORT-based SMMU discovery on ARM servers (QEMU virt exposes the SMMU
+  via the device tree, which is parsed); hardware SMMU register programming is
+  implemented but not exercised on QEMU virt (no emulated SMMUv3 attached).
 - IOMMU platform wiring / ACPI for aarch64/riscv64; stage-2 translation
   object models are done on all three architectures (x86 EPT, aarch64 VTTBR_EL2,
   riscv64 hgatp Sv39x4).
