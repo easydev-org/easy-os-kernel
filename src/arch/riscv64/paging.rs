@@ -397,7 +397,7 @@ pub fn free_user_space(pml4: u64) {
                     if e0 & V == 0 || e0 & (R | W | X) == 0 { continue; }
                     let fr = ((e0 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
                     // Kernel identity map lives in L2[0..4] (i2 < 4): never free.
-                    if i2 >= 4 && fr != clock_frame && !crate::object::frame_in_ranges(&owned, fr) {
+                    if i2 >= 4 && fr != clock_frame && !crate::object::frame_in_ranges(&owned, fr) && !crate::pmm::in_boot_untyped(fr) {
                         crate::pmm::free_frame(fr);
                     }
                 }

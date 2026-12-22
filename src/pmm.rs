@@ -236,9 +236,24 @@ pub fn reserve_range(start: u64, end: u64) {
     unlock();
 }
 
+/// The boot untyped handed to the root task (set by object::create_boot_untyped).
+/// Frames inside it are owned by that untyped and are retyped through its
+/// bitmap; the kernel must never return them to the PMM free pool.
+static mut BOOT_UNTYPED_RANGE: (u64, u64) = (0, 0);
+
+pub fn set_boot_untyped_range(base: u64, len: u64) {
+    unsafe { BOOT_UNTYPED_RANGE = (base, base.saturating_add(len)); }
+}
+
+pub fn in_boot_untyped(addr: u64) -> bool {
+    let (lo, hi) = unsafe { BOOT_UNTYPED_RANGE };
+    lo != 0 && addr >= lo && addr < hi
+}
+
 pub fn free_frame(addr: u64) {
     let f = (addr as usize) / FRAME_SIZE;
     if f >= unsafe { BITMAP.cap_frames } || addr < kernel_end() { return; }
+    if in_boot_untyped(addr) { return; }
     lock();
     if bit_get(f) {
         bit_clear(f);

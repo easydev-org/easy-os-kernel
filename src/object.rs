@@ -845,6 +845,7 @@ static mut BOOT_UNTYPED_ID: u64 = 0;
 /// the caller has ALREADY claimed from the PMM (pmm::take_run). The kernel's
 /// own PMM pool is the complement of this range. Returns the object id.
 pub fn create_boot_untyped(base: u64, bytes: u64) -> Option<u64> {
+    crate::pmm::set_boot_untyped_range(base, bytes);
     if base == 0 || bytes == 0 || bytes % pmm::FRAME_SIZE as u64 != 0 { return None; }
     let pages = (bytes / pmm::FRAME_SIZE as u64) as usize;
     unsafe {

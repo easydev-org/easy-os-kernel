@@ -341,7 +341,7 @@ pub fn free_user_space(pml4: u64) {
                         let e3 = read_entry(l3, i3);
                         if e3 & D_VALID == 0 { continue; }
                         let fr = e3 & 0x0000_FFFF_FFFF_F000;
-                        if i0 != 0 && fr != clock_frame && !crate::object::frame_in_ranges(&owned, fr) {
+                        if i0 != 0 && fr != clock_frame && !crate::object::frame_in_ranges(&owned, fr) && !crate::pmm::in_boot_untyped(fr) {
                             crate::pmm::free_frame(fr);
                         }
                     }

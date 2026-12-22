@@ -829,6 +829,7 @@ pub fn free_user_space(pml4: u64) {
                             && frame != skip_frame
                             && !is_mmio
                             && !crate::object::frame_in_ranges(&owned, frame)
+                            && !pmm::in_boot_untyped(frame)
                         {
                             pmm::free_frame(frame);
                         }
