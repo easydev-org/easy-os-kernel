@@ -62,6 +62,7 @@ unsafe fn write_entry(table: u64, i: usize, v: u64) { core::ptr::write_volatile(
 pub fn new_kernel_space() -> u64 {
     let l0 = alloc_frame().unwrap_or(0x4A00_0000);
     zero_table(l0);
+    let _ = crate::object::register_pagetable_page(l0, 0);
     // Identity-map the low 1 GiB (device) and the 0x4000_0000..1GiB RAM bank (normal)
     // as 1 GiB L1 blocks (matching the mini-kernel's working bring-up).
     let l1 = alloc_frame().unwrap_or(0x4A01_0000);
@@ -92,6 +93,7 @@ unsafe fn walk_to_l3(root: u64, vaddr: u64) -> Option<(u64, usize)> {
     let mut l1;
     if e & D_VALID == 0 {
         l1 = alloc_frame()?; zero_table(l1);
+        let _ = crate::object::register_pagetable_page(l1, 1);
         write_entry(root, i0, l1 | D_VALID | D_TABLE);
     } else { l1 = e & 0x0000_FFFF_FFFF_F000; }
     // L1 -> L2: REUSE an existing table (valid + D_TABLE). If the slot holds a
@@ -105,6 +107,7 @@ unsafe fn walk_to_l3(root: u64, vaddr: u64) -> Option<(u64, usize)> {
         return None; // block leaf present
     } else {
         l2 = alloc_frame()?; zero_table(l2);
+        let _ = crate::object::register_pagetable_page(l2, 2);
         write_entry(l1, i1, l2 | D_VALID | D_TABLE);
     }
     // L2 -> L3: same rule (never wipe a 2 MiB block leaf).
@@ -116,6 +119,7 @@ unsafe fn walk_to_l3(root: u64, vaddr: u64) -> Option<(u64, usize)> {
         return None; // 2 MiB block leaf present
     } else {
         l3 = alloc_frame()?; zero_table(l3);
+        let _ = crate::object::register_pagetable_page(l3, 3);
         write_entry(l2, i2, l3 | D_VALID | D_TABLE);
     }
     Some((l3, i3))
@@ -340,6 +344,7 @@ pub fn pt_table_at(root: u64, level: u64, vaddr: u64) -> Option<u64> {
 /// (seL4: VSpace does not own mapped frames). Only the table frames (L0 root,
 /// L1/L2/L3 tables, skipping L0[0]'s kernel identity map blocks) are released.
 pub fn free_user_space(pml4: u64) {
+    crate::object::forget_pagetable_pages();
     if pml4 == 0 { return; }
     let owned = crate::object::owned_frame_ranges();
     let clock_frame = crate::clock::phys();

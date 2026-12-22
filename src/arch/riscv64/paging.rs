@@ -53,6 +53,7 @@ unsafe fn write_entry(table: u64, i: usize, v: u64) { core::ptr::write_volatile(
 pub fn new_kernel_space() -> u64 {
     let l2 = alloc_frame().unwrap_or(0x8020_0000);
     zero_table(l2);
+    let _ = crate::object::register_pagetable_page(l2, 0);
     // Cover L2[0..4] => VA 0..4 GiB. Each L2 entry points at an L1 table of 512
     // 2 MiB megapages; leaf = R|W|X|A|D|G (kernel identity: full access).
     let mut l2i = 0usize;
@@ -86,6 +87,7 @@ unsafe fn walk_to_l0(root: u64, vaddr: u64) -> Option<(u64, usize)> {
         ((e >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12
     } else {
         let t = alloc_frame()?; zero_table(t);
+        let _ = crate::object::register_pagetable_page(t, 1);
         write_entry(root, i2, (pte_ppn(t) << 10) | V); t
     };
     // L1 -> L0: same rule for a 2 MiB megapage leaf.
@@ -95,6 +97,7 @@ unsafe fn walk_to_l0(root: u64, vaddr: u64) -> Option<(u64, usize)> {
         ((e >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12
     } else {
         let t = alloc_frame()?; zero_table(t);
+        let _ = crate::object::register_pagetable_page(t, 2);
         write_entry(l1, i1, (pte_ppn(t) << 10) | V); t
     };
     Some((l0, i0))
@@ -400,6 +403,7 @@ pub fn pt_table_at(root: u64, level: u64, vaddr: u64) -> Option<u64> {
 /// are never freed here (seL4: VSpace does not own mapped frames); legacy
 /// task-owned image/stack frames are freed unless an object owns them.
 pub fn free_user_space(pml4: u64) {
+    crate::object::forget_pagetable_pages();
     if pml4 == 0 { return; }
     let owned = crate::object::owned_frame_ranges();
     let clock_frame = crate::clock::phys();

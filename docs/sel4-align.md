@@ -6,9 +6,9 @@ authority-model alignment with seL4 in the kernel repository, verified by
 
 | target | accelerator | ktest |
 |---|---|---|
-| x86_64 | KVM | 934 PASS |
-| aarch64 | TCG (virt, secure=on) | 804 PASS (EL1) / 843 PASS (EL2, virtualization=on) |
-| riscv64 | TCG (virt) | 844 PASS |
+| x86_64 | KVM | 937 PASS |
+| aarch64 | TCG (virt, secure=on) | 806 PASS (EL1) / 846 PASS (EL2, virtualization=on) |
+| riscv64 | TCG (virt) | 847 PASS |
 
 ## Done
 
@@ -110,6 +110,14 @@ authority-model alignment with seL4 in the kernel repository, verified by
   system registers, routes SPIs via GICD_IROUTER, sends SGIs via
   ICC_SGI0R_EL1, and routes FIQ vector slots to the IRQ handler (GICv3 group 0
   interrupts arrive as FIQ). GICv2 path unchanged; ktest passes on both.
+- **Implicit tables are PageTable objects**: the paging walkers on all three
+  architectures now register every page-table page they allocate (root and
+  intermediate tables built by `VSPACE_MAP`/`new_kernel_space`) as a live
+  `PageTable` object (`object::register_pagetable_page`, borrowed/owned by the
+  VSpace); destroying the VSpace revokes them
+  (`forget_pagetable_pages`). ktest `vspace_pt_split_*` verifies all levels of
+  a VSpace mapped via `VSPACE_MAP` are borrowable as PageTable caps with the
+  right level and physical address.
 - **VSpace/PageTable split hook**: `VSPACE_M_PT_CAP(19)` mints a borrowed
   PageTable capability for an existing lower table of a VSpace at a level +
   vaddr (destroying the cap does not free the VSpace's table; the VSpace
@@ -234,11 +242,11 @@ authority-model alignment with seL4 in the kernel repository, verified by
 - Page-table frames now allocate from the kernel metadata static pool too on
   all three architectures (TCBs, kernel stacks and page-table tables share the
   4 MiB pool; frames outside the pool fall back to the PMM / emergency table).
-- PageTable objects are exposed as capabilities (above) and existing VSpace
-  lower tables can be borrowed as PageTable caps (`VSPACE_M_PT_CAP`); the
-  VSpace_Map convenience path still allocates intermediate tables implicitly
-  (a full split where every lower table is only reachable through a
-  PageTable cap is the remaining follow-up).
+- PageTable objects are exposed as capabilities (above), every implicit
+  intermediate table built by `VSPACE_MAP` is registered as a PageTable object
+  and is borrowable via `VSPACE_M_PT_CAP`; the remaining convenience is that
+  `VSPACE_MAP` still builds those tables on demand rather than requiring ring 3
+  to pre-create them via `PT_M_MAP` (an explicit-only mode is the follow-up).
 - Architecture full bring-up parity for aarch64/riscv64: SBI timer/IPI calls
   are implemented with runtime probe + CLINT fallback (QEMU `-bios none` uses
   the M-mode CLINT path), and ACPI tables on ARM/RISC-V servers (QEMU virt

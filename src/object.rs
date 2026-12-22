@@ -1776,6 +1776,51 @@ pub fn pagetable_level(id: u64) -> Option<u64> {
     }
 }
 
+/// Register a page-table page that the paging walker just allocated as a live
+/// PageTable object (level 0=root..3=PT) so the kernel's implicit intermediate
+/// tables are first-class PageTable objects in the object table (the
+/// VSpace/PageTable split): ring 3 can look them up by physical address with
+/// VSPACE_PT_CAP / PT_* methods, and the object is revoked when the VSpace is
+/// destroyed. The VSpace still owns/frees the frame (borrowed flag set), so the
+/// object does not free it on destroy.
+pub fn register_pagetable_page(pa: u64, level: u64) -> Option<u64> {
+    if pa == 0 || level > 3 { return None; }
+    // The kernel's boot page tables are built before pmm::init on aarch64
+    // (mmu_on runs before the PMM/heap exist): skip registration then, the
+    // boot root is not a user VSpace anyway.
+    if crate::pmm::ram_top() == 0 { return None; }
+    // Reuse an existing object for the same page/level if already registered.
+    unsafe {
+        for i in 0..objs().len() {
+            let e = &(*objs())[i];
+            if e.live && e.ty == ObjType::PageTable && e.frame == pa
+                && ((e.frame_size & 0x100) != 0) && ((e.frame_size & 0x7) == (level & 0x7)) {
+                return Some(OBJ_ID_BASE + (i as u64) + 1);
+            }
+        }
+    }
+    create_pagetable_borrowed(pa, level)
+}
+
+/// Remove PageTable objects whose table page belongs to a VSpace being
+/// destroyed (called from free_user_space before the frames are freed).
+pub fn forget_pagetable_pages() {
+    if crate::pmm::ram_top() == 0 { return; }
+    unsafe {
+        for i in 0..objs().len() {
+            let e = &mut (*objs())[i];
+            if e.live && e.ty == ObjType::PageTable && ((e.frame_size & 0x100) != 0) {
+                e.live = false;
+                e.ty = ObjType::Endpoint;
+                e.frame = 0;
+                e.frame_size = 0;
+                if LIVE_OBJS > 0 { LIVE_OBJS -= 1; }
+                if i < OBJ_HINT { OBJ_HINT = i; }
+            }
+        }
+    }
+}
+
 /// Borrow an existing page-table page (owned by a VSpace) as a PageTable
 /// object: `pa` is the table page, `level` 0..3. The object does not own the
 /// page (destroying it will not free the frame; the VSpace still owns it).

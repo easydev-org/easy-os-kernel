@@ -4230,6 +4230,18 @@ unsafe fn main() -> ! {
             check(invoke0(inv(ptcap, CAP_DELETE)) != u64::MAX, "vspace_pt_cap_delete");
             check(invoke2(inv(vs_pt, VSPACE_PT_AT), 3, pva) == l3, "vspace_pt_cap_table_still_live");
             check(invoke2(inv(vs_pt, VSPACE_PT_CAP), 4, pva) == u64::MAX, "vspace_pt_cap_bad_level");
+            // The kernel's implicit intermediate tables built by VSPACE_MAP are
+            // first-class PageTable objects: every level is borrowable as a
+            // PageTable cap whose level matches, and destroying the VSpace
+            // revokes the borrowed caps.
+            let cap0 = invoke2(inv(vs_pt, VSPACE_PT_CAP), 0, pva);
+            let cap1 = invoke2(inv(vs_pt, VSPACE_PT_CAP), 1, pva);
+            let cap2 = invoke2(inv(vs_pt, VSPACE_PT_CAP), 2, pva);
+            check(cap0 != u64::MAX && cap1 != u64::MAX && cap2 != u64::MAX, "vspace_pt_split_all_levels");
+            check(invoke1(inv(cap0, PT_LEVEL), cap0) == 0 && invoke1(inv(cap1, PT_LEVEL), cap1) == 1
+                  && invoke1(inv(cap2, PT_LEVEL), cap2) == 2, "vspace_pt_split_levels");
+            check(invoke1(inv(cap0, PT_PHYS), cap0) == l0 && invoke1(inv(cap1, PT_PHYS), cap1) == l1
+                  && invoke1(inv(cap2, PT_PHYS), cap2) == l2, "vspace_pt_split_phys");
             let _ = invoke0(inv(vs_pt, CAP_DELETE));
         }
         // READ-only cap cannot map/unmap/setlevel.

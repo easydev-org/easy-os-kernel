@@ -101,7 +101,9 @@ pub fn pt_table_at(pml4: u64, level: u64, vaddr: u64) -> Option<u64> {
 /// region, supervisor only), which is enough for the kernel + heap + PMM.
 pub fn new_kernel_space() -> u64 {
     let pml4 = alloc_table();
+    let _ = crate::object::register_pagetable_page(pml4, 0);
     let pdpt = alloc_table();
+    let _ = crate::object::register_pagetable_page(pdpt, 1);
 
     unsafe {
         let pml4p = pml4 as *mut u64;
@@ -158,10 +160,15 @@ pub fn map_range(pml4: u64, vaddr: u64, paddr: u64, len: u64, flags: u64) {
 }
 
 fn get_or_alloc(table: u64, index: usize, flags: u64) -> u64 {
+    get_or_alloc_lvl(table, index, flags, 0)
+}
+
+fn get_or_alloc_lvl(table: u64, index: usize, flags: u64, child_level: u64) -> u64 {
     unsafe {
         let e = &mut *(table as *mut u64).add(index);
         if *e & PTE_PRESENT == 0 {
             let next = alloc_table();
+            let _ = crate::object::register_pagetable_page(next, child_level);
             *e = next | PTE_PRESENT | PTE_WRITE | (flags & PTE_USER);
         } else if flags & PTE_USER != 0 && *e & PTE_USER == 0 {
             // An existing intermediate entry may have been created by a
@@ -618,11 +625,11 @@ pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
     // walk would otherwise install a fresh page table entry in place of the leaf
     // (silently discarding the huge mapping). No implicit page splitting.
     if is_huge_leaf(pml4, i4) { return; }
-    let pdpt = get_or_alloc(pml4, i4, flags);
+    let pdpt = get_or_alloc_lvl(pml4, i4, flags, 1);
     if is_huge_leaf(pdpt, i3) { return; }
-    let pd = get_or_alloc(pdpt, i3, flags);
+    let pd = get_or_alloc_lvl(pdpt, i3, flags, 2);
     if is_huge_leaf(pd, i2) { return; }
-    let pt = get_or_alloc(pd, i2, flags);
+    let pt = get_or_alloc_lvl(pd, i2, flags, 3);
     unsafe {
         let e = (pt as *mut u64).add(i1);
         *e = (paddr & !0xfff) | flags | PTE_PRESENT;
@@ -823,6 +830,7 @@ pub fn cr3_value(pml4: u64, pcid: u16) -> u64 {
 /// page-table frames and any 4 KiB leaf frames they map. Skips PML4[0]'s
 /// identity huge pages (not PMM-owned frames) and the shared clock page.
 pub fn free_user_space(pml4: u64) {
+    crate::object::forget_pagetable_pages();
     let skip_frame = crate::clock::phys();
     let owned = crate::object::owned_frame_ranges();
     unsafe {
