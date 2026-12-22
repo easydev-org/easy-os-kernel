@@ -173,6 +173,14 @@ authority-model alignment with seL4 in the kernel repository, verified by
   GICv2 SPI enable (`gic_route`) with SPI delivery to the bound Notification in
   `irq_handler_arm`, riscv64 PLIC (`src/arch/riscv64/plic.rs`) enable/claim/
   complete with machine-external-interrupt (MEI) delivery.
+- **riscv64 SBI timer/IPI**: new `src/arch/riscv64/sbi.rs` — runtime SBI
+  probe (`sbi_get_spec_version` EID 0x10; under QEMU `-bios none` the M-mode
+  `ecall` traps to the kernel's own vector with mcause=11 and the probe guard
+  records "unavailable" without faulting). When OpenSBI (or another SBI
+  firmware) is present, the timer uses `sbi_set_timer` (EID 0x54494D45) and
+  IPIs use `sbi_send_ipi` (EID 0x735049), and the trap handler services the
+  supervisor timer interrupt (STI, cause 5) in addition to MTI; otherwise the
+  existing M-mode CLINT `mtimecmp`/MSIP path is used unchanged.
 - **SMMU / riscv64 IOMMU hardware programming**: the device-tree topology
   parser records the platform IOMMU node (`arm,smmu-v3`/`arm,smmu-v2`,
   `riscv,iommu`/`sifive,iommu` base); `IOMMU_M_PLATFORM` now maps the unit's
@@ -231,7 +239,8 @@ authority-model alignment with seL4 in the kernel repository, verified by
   (a full split where every lower table is only reachable through a
   PageTable cap is the remaining follow-up).
 - Architecture full bring-up parity for aarch64/riscv64: SBI timer/IPI calls
-  (riscv64 currently drives CLINT/PLIC directly in M-mode), and ACPI tables
-  on ARM/RISC-V servers (QEMU virt uses DT, parsed by `arch/*/acpi.rs`).
+  are implemented with runtime probe + CLINT fallback (QEMU `-bios none` uses
+  the M-mode CLINT path), and ACPI tables on ARM/RISC-V servers (QEMU virt
+  uses DT, parsed by `arch/*/acpi.rs`).
 - Update `easy-os-easyrt` / userland to the new bootinfo + Root-cap ABI
   (kernel no longer honours the `0xffffffff` magic root slot).

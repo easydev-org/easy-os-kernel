@@ -19,7 +19,14 @@ fn set_cmp_for(core: usize, v: u64) {
 fn set_cmp(v: u64) { set_cmp_for(crate::arch::riscv64::smp::this_cpu(), v) }
 
 pub fn init(hz: u32) {
-    set_cmp(mtime() + period(hz));
+    let deadline = mtime() + period(hz);
+    if crate::arch::riscv64::sbi::available() {
+        crate::arch::riscv64::sbi::set_timer(deadline);
+        // Under SBI the supervisor timer interrupt is mie.STIE (bit 5).
+        unsafe { core::arch::asm!("csrs mie, {}", in(reg) (1u64 << 5), options(nomem, nostack)); }
+        return;
+    }
+    set_cmp(deadline);
     // Enable machine timer interrupt (mie.MTIE = bit 7).
     unsafe { core::arch::asm!("csrs mie, {}", in(reg) (1u64 << 7), options(nomem, nostack)); }
 }
@@ -35,17 +42,30 @@ pub fn gic_init() {}
 pub fn irq_ack() -> u32 { 0 }
 pub fn irq_eoi(_iar: u32) {}
 
-/// Re-arm for the next period (called from the trap handler on MTI).
-pub fn rearm() { set_cmp(mtime() + period(100)); }
+/// Re-arm for the next period (called from the trap handler on MTI/STI).
+pub fn rearm() {
+    let deadline = mtime() + period(100);
+    if crate::arch::riscv64::sbi::available() {
+        crate::arch::riscv64::sbi::set_timer(deadline);
+    } else {
+        set_cmp(deadline);
+    }
+}
 
 /// Full bring-up: enable MTIE + arm the comparator. IRQs are unmasked by sched::run.
 /// Per-hart timer setup for an AP: arm this hart's comparator + enable MTIE.
 pub fn init_cpu() {
+    if crate::arch::riscv64::sbi::available() {
+        crate::arch::riscv64::sbi::set_timer(mtime() + period(100));
+        unsafe { core::arch::asm!("csrs mie, {}", in(reg) (1u64 << 5), options(nomem, nostack)); }
+        return;
+    }
     set_cmp(mtime() + period(100));
     unsafe { core::arch::asm!("csrs mie, {}", in(reg) (1u64 << 7), options(nomem, nostack)); }
 }
 
 pub fn bring_up() {
+    crate::arch::riscv64::sbi::probe();
     init(100);
     crate::arch::riscv64::smp::init_ipi();
 }

@@ -60,6 +60,11 @@ pub fn init_ipi() {
 pub fn send_tlb_shootdown(core: usize) {
     if !IPI_READY.load(core::sync::atomic::Ordering::Relaxed) { return; }
     if core >= MAX_CPUS { return; }
+    if crate::arch::riscv64::sbi::available() {
+        // SBI send_ipi(hart_mask, hart_mask_base): bit `core` of the mask.
+        crate::arch::riscv64::sbi::send_ipi(1u64 << (core & 63), 0);
+        return;
+    }
     unsafe {
         core::ptr::write_volatile((CLINT + 4 * core) as *mut u32, 1);
     }

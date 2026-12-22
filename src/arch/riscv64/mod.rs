@@ -14,6 +14,7 @@ pub mod vmm;
 pub mod stage2;
 pub mod iommu;
 pub mod acpi;
+pub mod sbi;
 
 pub use stubs::{gdt, idt, ioapic, vmx, arch_asm};
 pub(crate) mod impl_arch;

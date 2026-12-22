@@ -230,6 +230,8 @@ fn words_apply_rv(f: &mut TrapFrame, w: &[u64]) {
 const MCAUSE_MTI: u64 = 0x8000_0000_0000_0007;
 const MCAUSE_MEI: u64 = 0x8000_0000_0000_000b;
 const MCAUSE_ECALL_U: u64 = 8;
+const MCAUSE_ECALL_M: u64 = 11;
+const MCAUSE_STI: u64 = 0x8000_0000_0000_0005;
 
 #[no_mangle]
 pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
@@ -255,7 +257,7 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
         }
         return f;
     }
-    if cause == MCAUSE_MTI {
+    if cause == MCAUSE_MTI || cause == MCAUSE_STI {
         crate::arch::riscv64::timer::rearm();
         crate::clock::tick();
         crate::sched::wake_sleepers();
@@ -267,6 +269,21 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
         let from_user = (f.mstatus & (3 << 11)) == 0; // MPP == U(00)
         let _ = crate::sched::service_stall_request(from_user);
         crate::sched::preempt(from_user);
+        return f;
+    }
+    if cause == MCAUSE_ECALL_M {
+        // ECALL from M-mode: only the SBI probe uses it (no firmware present
+        // with `-bios none`). Record "not supported", advance mepc past the
+        // ecall and return the sentinel result in a0.
+        if unsafe { crate::arch::riscv64::sbi::PROBE_ACTIVE } {
+            unsafe {
+                crate::arch::riscv64::sbi::PROBE_ACTIVE = false;
+                crate::arch::riscv64::sbi::PROBE_RESULT = u64::MAX;
+            }
+            f.set_x(10, u64::MAX);
+            f.mepc = f.mepc.wrapping_add(4);
+            return f;
+        }
         return f;
     }
     if cause == MCAUSE_ECALL_U {
