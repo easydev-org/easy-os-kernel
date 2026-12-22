@@ -123,11 +123,11 @@ pub(crate) fn ep(idx: u64) -> &'static mut Endpoint {
 /// shared endpoint (seL4-style).
 pub(crate) fn ep_cap_badge(tid: usize, idx: u64) -> u64 {
     // Per-task endpoint index (endpoint id -> badge); small dynamic list.
-    task(tid).caps.ep_badge_of(idx)
+    task_caps(tid).ep_badge_of(idx)
 }
 
 pub(crate) fn check_ep_cap(tid: usize, idx: u64, need: Rights) -> bool {
-    task(tid).caps.ep_rights_has(idx, need)
+    task_caps(tid).ep_rights_has(idx, need)
 }
 
 /// Install a set of transferred caps into a task's table; record the first slot.
@@ -140,6 +140,7 @@ pub(crate) fn install_xfer(tid: usize, xfer: &CapXfer, from: usize) {
     rt.last_recv_slot = -1;
     rt.has_cap = false;
     let mut first = -1i16;
+    let root = task_caps_mut(tid);
     for i in 0..xfer.n {
         let c = xfer.caps[i];
         if c.kind == ObjKind::Empty {
@@ -148,7 +149,7 @@ pub(crate) fn install_xfer(tid: usize, xfer: &CapXfer, from: usize) {
         // Preserve the derivation link: the receiver's copy is a child of the
         // sender's capability instance, and the badge is the sender's badge when
         // it has one (seL4: transfer mints a badged cap, revocable via the parent).
-        if let Some(slot) = rt.caps.mint_from(c.kind, c.rights, from as u64, c.id) {
+        if let Some(slot) = root.mint_from(c.kind, c.rights, from as u64, c.id) {
             if first < 0 {
                 first = slot as i16;
             }
@@ -759,13 +760,15 @@ pub fn call_expect_timeout(
 /// Signal notification `id`: wake the waiter if any. Returns true if consumed a
 /// waiting task.
 pub fn notify(id: u64) -> bool {
-    notify_bits(id, 1)
+    notify_bits_badged(id, 1, 0)
 }
 /// Signal notification `id` with `bits`; wake a waiter if any. Returns true if a
 /// waiter was woken.
-pub fn notify_bits(id: u64, bits: u64) -> bool {
+/// Signal notification `id` with `bits` and an explicit capability badge; the
+/// badge is OR-accumulated on the Notification and returned by the next Wait.
+pub fn notify_bits_badged(id: u64, bits: u64, badge: u64) -> bool {
     let _l = crate::sync::SCHED.lock();
-    match crate::object::notify_bits(id, bits) {
+    match crate::object::notify_bits_badged(id, bits, badge) {
         Some(w) => {
             let t = task_mut(w);
             if t.state == ST_BLOCKED {
@@ -796,14 +799,17 @@ pub fn abort_notification_waiter(tid: usize) {
 /// Block until notification `id` is signaled. Returns after waking. If the
 /// Notification object was destroyed while we waited, returns ERR_REVOKED
 /// (seL4 abort semantics).
-pub fn wait_notification(id: u64) -> u64 {
+/// Block until notification `id` is signaled; returns (pending bits, badge).
+/// seL4 Notification badge: the badge OR-accumulated from the signalling caps
+/// is delivered together with the pending word.
+pub fn wait_notification_badged(id: u64) -> (u64, u64) {
     {
         let _l = crate::sync::SCHED.lock();
         let me = cur();
-        match crate::object::wait_or_consume(id, me as i16) {
-            Some(bits) if bits != 0 => return bits,
+        match crate::object::wait_or_consume_badged(id, me as i16) {
+            Some((bits, badge)) if bits != 0 => return (bits, badge),
             // Not a live Notification: behave as abort (ERR_REVOKED).
-            None => return ERR_REVOKED,
+            None => return (ERR_REVOKED, 0),
             // Registered as the waiter atomically with the pending check.
             Some(_) => {}
         }
@@ -818,10 +824,10 @@ pub fn wait_notification(id: u64) -> u64 {
     // (destroyed while we were blocked) report the abort as ERR_REVOKED.
     let _l = crate::sync::SCHED.lock();
     crate::object::clear_waiter_if(id, me as i16);
-    match crate::object::try_consume(id) {
-        Some(bits) if bits != 0 => bits,
-        Some(_) => 0,
-        None => ERR_REVOKED,
+    match crate::object::try_consume_badged(id) {
+        Some((bits, badge)) if bits != 0 || badge != 0 => (bits, badge),
+        Some(_) => (0, 0),
+        None => (ERR_REVOKED, 0),
     }
 }
 

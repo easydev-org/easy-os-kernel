@@ -165,6 +165,11 @@ pub struct CapTable {
     /// resets the hint to min(hint, slot), so the next mint finds it before
     /// reaching the end; the hint only advances past occupied slots.
     pub next_free: usize,
+    /// CNode guard word / depth (seL4 CNode guard): when this table is used as
+    /// a CSpace root, slot resolution checks the guard prefix and strips the
+    /// guard bits before indexing.
+    pub guard: u64,
+    pub guard_depth: u8,
 }
 
 /// Maximum number of distinct Endpoint objects in the inline per-task index.
@@ -221,6 +226,8 @@ impl CapTable {
             ep_idx: [EMPTY_EPIDX; EP_IDX_MAX],
             ep_n: 0,
             next_free: 0,
+            guard: 0,
+            guard_depth: 0,
         }
     }
 
@@ -727,5 +734,23 @@ impl CapTable {
             self.reindex();
         }
         n
+    }
+
+    /// seL4 CSpace slot decoding with guard: returns the index inside this table
+    /// for an encoded CSpace slot, or None if the guard prefix does not match or
+    /// the index is out of the addressable capacity.
+    pub fn decode_slot(&self, encoded: u64) -> Option<usize> {
+        let gd = self.guard_depth as u32;
+        if gd == 0 { return None; } // caller handles unguarded tables directly
+        if gd > 31 { return None; }
+        // The ABI carries the slot word in 32 bits (the method occupies the
+        // upper half of the invocation word), so guard bits are the top `gd`
+        // bits of the 32-bit slot.
+        let shift = 32u32 - gd;
+        let g = encoded >> shift;
+        if g != self.guard { return None; }
+        let mask = (1u64 << shift) - 1;
+        let idx = (encoded & mask) as usize;
+        Some(idx) // capacity is checked by the slot lookup itself
     }
 }

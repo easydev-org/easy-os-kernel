@@ -65,6 +65,13 @@ pub const CNODE_M_REVOKE: u32 = 14;  // (slot) -> revoked count / ERR_*
 pub const CNODE_M_MOVE: u32 = 15;    // (src_slot, dst_slot) -> 0 / ERR_* (in this CNode)
 pub const CNODE_M_ROTATE: u32 = 16;  // (slot_a, slot_b) -> 0 / ERR_* (in this CNode)
 pub const CNODE_M_MUTATE: u32 = 17;  // (slot, rights, badge) -> 0 / ERR_* (in this CNode)
+/// Configure this CNode's guard word and guard depth (seL4 CNode guard): when
+/// the CNode is a task's CSpace root, slots are decoded as
+/// `guard(depth bits) | index`. depth 0 disables the guard.
+pub const CNODE_M_SET_GUARD: u32 = 18;
+/// Root method: enable/disable the legacy parentage control bypass (compat
+/// switch for task control without a Tcb capability). a1 = 0 disable, 1 enable.
+pub const TCB_M_PARENT_COMPAT: u32 = 79;
 
 pub const TCB_M_CONFIGURE: u32 = 10;
 pub const TCB_M_BIND_RUN: u32 = 11;
@@ -199,6 +206,12 @@ pub const UNTYPED_M_RETYPE: u32 = 10;
 pub const UNTYPED_M_SPLIT: u32 = 11;
 /// Revoke every object retyped from this untyped (seL4 Untyped_Revoke).
 pub const UNTYPED_M_REVOKE: u32 = 13;
+/// Retype into a target CNode with explicit destination slot and guard depth
+/// (seL4 Untyped_Retype destination). a1 = user pointer to a u64[6] descriptor:
+/// [offset, type, fsize, count, dst_cnode_cap_slot, dst_offset].
+/// dst_cnode_cap_slot == u64::MAX -> the caller's own CSpace root;
+/// dst_offset == u64::MAX -> pick the first contiguous free run.
+pub const UNTYPED_M_RETYPE_INTO: u32 = 14;
 pub const SC_M_CONFIGURE: u32 = 10;
 /// Bind this SchedContext to a TCB/task (seL4 SchedContext_Bind): one SC per thread.
 pub const SC_M_BIND: u32 = 11;      // (tid) -> 0 / ERR_*
@@ -417,6 +430,9 @@ pub const OP_CNODE_REVOKE: u64 = 174;
 pub const OP_CNODE_MOVE: u64 = 199;
 pub const OP_CNODE_ROTATE: u64 = 200;
 pub const OP_CNODE_MUTATE: u64 = 201;
+pub const OP_CNODE_SET_GUARD: u64 = 245;
+pub const OP_UNTYPED_RETYPE_INTO: u64 = 246;
+pub const OP_SET_PARENT_COMPAT: u64 = 247;
 pub const OP_TCB_CREATE_THREAD: u64 = 175;
 pub const OP_TASK_SUSPEND: u64 = 176;
 pub const OP_TCB_CAP_SET_TLS: u64 = 177;

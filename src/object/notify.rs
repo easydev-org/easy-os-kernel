@@ -13,7 +13,9 @@ pub(crate) static NOTIFY_LOCK: crate::sync::SpinLock = crate::sync::SpinLock::ne
 
 /// Signal a notification with bit `bits` (seL4-style: bits OR into the pending
 /// word). Defaults to bit 0 for IRQ/tick signalling. Returns the waiter to wake.
-pub fn notify_bits(id: u64, bits: u64) -> Option<usize> {
+/// Signal with an explicit capability badge (seL4 Notification badge): the
+/// badge is OR-accumulated and delivered to the waiter on the next Wait.
+pub fn notify_bits_badged(id: u64, bits: u64, badge: u64) -> Option<usize> {
     let _l = NOTIFY_LOCK.lock();
     let e = entry(id)?;
     if e.ty != ObjType::Notification {
@@ -21,6 +23,7 @@ pub fn notify_bits(id: u64, bits: u64) -> Option<usize> {
     }
     // OR the new bits into the pending word; they accumulate until consumed.
     e.pending |= bits;
+    e.badge |= badge;
     if e.waiter >= 0 {
         // Wake the waiter; the wait will atomically take the whole pending word.
         let w = e.waiter as usize;
@@ -68,12 +71,19 @@ pub fn bind_notification_tcb(notif_id: u64, tid: i16) -> bool {
 
 /// Atomically take (return + clear) the pending signal word (non-blocking).
 pub fn try_consume(id: u64) -> Option<u64> {
+    try_consume_badged(id).map(|(bits, _)| bits)
+}
+
+/// Atomically take (pending bits, accumulated badge) from the notification.
+pub fn try_consume_badged(id: u64) -> Option<(u64, u64)> {
     let _l = NOTIFY_LOCK.lock();
     if let Some(e) = entry(id) {
         if e.ty == ObjType::Notification {
             let p = e.pending;
+            let b = e.badge;
             e.pending = 0;
-            return Some(p);
+            e.badge = 0;
+            return Some((p, b));
         }
     }
     None
@@ -144,20 +154,24 @@ pub fn unbind_notification_irq(notif_id: u64) -> bool {
 /// `set_waiter` set pending without a waiter (the waiter then blocked forever
 /// until another signal arrived). Returns None if the object is not a live
 /// Notification.
-pub fn wait_or_consume(id: u64, tid: i16) -> Option<u64> {
+/// Like `wait_or_consume`, returning (pending bits, badge) and clearing both
+/// atomically when there was something to consume.
+pub fn wait_or_consume_badged(id: u64, tid: i16) -> Option<(u64, u64)> {
     let _l = NOTIFY_LOCK.lock();
     let e = entry(id)?;
     if e.ty != ObjType::Notification { return None; }
-    if e.pending != 0 {
+    if e.pending != 0 || e.badge != 0 {
         let p = e.pending;
+        let b = e.badge;
         e.pending = 0;
+        e.badge = 0;
         // We consumed bits, so we will not block; make sure no stale waiter is
         // left behind for this task.
         if e.waiter == tid { e.waiter = -1; }
-        return Some(p);
+        return Some((if p == 0 { 1 } else { p }, b));
     }
     e.waiter = tid;
-    Some(0)
+    Some((0, 0))
 }
 
 /// Clear the registered waiter if it is still `tid` (a task that woke

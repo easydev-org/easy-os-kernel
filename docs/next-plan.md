@@ -127,18 +127,25 @@ invocation”。
 
 ## 阶段 5：seL4 语义缺口补齐（按用户态影响排序）
 
-1. [ ] **每线程 CSpace root**：CNode 支持 guard/depth 并可设为任务的 CSpace root；
-   `TCB_SetSpace` 同时设置 VSpace 与 CSpace；`CNode_Mint/Copy` 支持目标 CNode +
-   offset/depth（seL4 Untyped_Retype 目标 CNode 同此）。
-2. [ ] **Notification badge**：`Wait`/`Notify` 交付/携带 badge，`easyrt` 暴露。
-3. [ ] **Root 能力细分**：将 `ObjKind::Root` 拆为 `IRQControl`/`Untyped`/
-   `TCB`/`VSpace` 等细粒度能力，或至少对 Root 方法检查 cap rights；
-   去掉 `may_control` 的 parentage 旁路（改为显式兼容开关）。
-4. [ ] **Untyped_Retype 目标**：支持目标 CNode/offset/depth 与对齐规则
-   （当前只 retype 到调用者自己的表、返回首槽）。
-5. [ ] **aarch64 隔离**：开启 PAN/UAO（或文档化依赖页表+物理别名）；
-   riscv64 S-mode 路径的 PMP/SBI 边界文档化。
-6. 验收：每项有对应 ktest；`abi_check.py` 与新方法同步；文档更新。
+1. [x] **每线程 CSpace root**：CNode 支持 guard/depth（`CNODE_M_SET_GUARD`）并可设为任务的
+   CSpace root；`TCB_SetSpace` 同时设置 VSpace 与 CSpace（a3 = CNode cap slot，`u64::MAX`
+   保持、0 清回内联表）；带 guard 的 CNode 作为 CSpace root 时按 32 位槽字解码
+   （`CapTable::decode_slot`/`sched::cs_slot`）。`CNode_Mint/Copy` 已有目标 CNode+slot。
+2. [x] **Notification badge**：Notification 对象累加发送方 cap 的 badge（`NOTIFY` 用
+   `notify_bits_badged`，`WAIT_NOTIFY` 通过 a1 非零 badge out 指针交付并清零）；
+   easyrt 暴露 `wait_notify_badge`，base-linux 同步实现。
+3. [x] **Root 能力细分**：Root 方法按 rights 检查（只读查询需 READ，其余需 WRITE；只读派生
+   Root cap 只能查询），`may_control` 的 parentage 旁路改为显式兼容开关
+   （Root 方法 `TCB_M_PARENT_COMPAT` = 79，默认开启；easyrt `set_parent_compat`）。
+4. [x] **Untyped_Retype 目标**：新增 `UNTYPED_M_RETYPE_INTO`（14），用户指针 u64[6]:
+   `[offset, type, fsize, count, dst_cnode_cap_slot, dst_offset]`，支持目标 CNode、
+   显式目标槽、连续空槽预留、占用槽返回 `ERR_DELETE_FIRST`、未对齐 offset 返回
+   `ERR_ALIGNMENT_ERROR`。
+5. [x] **aarch64/riscv64 隔离**：aarch64 在 FEAT_PAN CPU 上开启 `SCTLR_EL1.PAN` + `SPAN=0`
+   （`entry.rs` `mmu_on_root`）；riscv64 S-mode/PMP/SBI 边界写入
+   `docs/sel4-align.md` Stage 5 段。
+6. [x] 验收：新增 ktest `cspace_*`/`retype_into_*`/`notif_badge_*`/`root_ro_*`/
+   `parent_compat_*`；easyrt `stage5` base-linux 回归 + `abi_check.py` 同步；文档更新。
 
 ---
 

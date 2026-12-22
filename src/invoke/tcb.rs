@@ -347,7 +347,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             // Create a user task running in that VSpace (seL4 TCB+VSpace model: a
             // user-space loader builds the VSpace from Frames, then creates a TCB
             // bound to it). The caller owns the task (parent = caller).
-            let vs = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let vs = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::VSpace(vid) => Some(vid),
                     _ => None,
@@ -364,7 +364,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         }
         OP_TCB_CONFIGURE => {
             // rdi = TCB cap slot, rsi = entry, rdx = stack top.
-            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Tcb(id) => {
                         if crate::object::tcb_configure(id, a1, a2) { 0 } else { ERR_INVALID_STATE }
@@ -380,8 +380,8 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             // scheduling context from the SC object and records the TCB) — proving
             // the retyped objects actually govern a running task.
             if !may_control(tid, a2 as usize) { return Some(ERR_MISSING_CAPABILITY); }
-            let tcb_cap =  { sched::task_mut_ref(tid).caps.get(a0 as usize) };
-            let sc_cap =  { sched::task_mut_ref(tid).caps.get(a1 as usize) };
+            let tcb_cap =  { sched::task_caps_mut(tid).get(a0 as usize) };
+            let sc_cap =  { sched::task_caps_mut(tid).get(a1 as usize) };
             let tcb_ok = tcb_cap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)).unwrap_or(false);
             let sc_ok = sc_cap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)).unwrap_or(false);
             if !tcb_ok || !sc_ok { return Some(ERR_INVALID_CAPABILITY); }
@@ -413,19 +413,47 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             if sched::resume_task(target) { 1 } else { ERR_INVALID_STATE }
         }
         OP_TCB_SET_SPACE => {
-            // a0 = tid, a1 = VSpace cap slot: switch a task's address space.
+            // a0 = tid, a1 = VSpace cap slot, a2 = optional CSpace root CNode
+            // cap slot (u64::MAX keeps the current CSpace). seL4 TCB_SetSpace:
+            // sets the task's VSpace and CSpace together.
             let target = a0 as usize;
             if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) { return Some(ERR_MISSING_CAPABILITY); }
-            match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::VSpace(vid) => match crate::object::vspace_root(vid) {
-                        Some(root) => { sched::set_task_space(target, root); 0 }
-                        None => ERR_INVALID_CAPABILITY,
+            let root = if a1 == u64::MAX {
+                None // keep the current VSpace
+            } else {
+                match sched::task_caps(tid).get(a1 as usize) {
+                    Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                        crate::cap::ObjKind::VSpace(vid) => match crate::object::vspace_root(vid) {
+                            Some(r) => Some(r),
+                            None => return Some(ERR_INVALID_CAPABILITY),
+                        },
+                        _ => return Some(ERR_INVALID_CAPABILITY),
                     },
-                    _ => ERR_INVALID_CAPABILITY,
-                },
-                _ => ERR_INVALID_CAPABILITY,
+                    _ => return Some(ERR_INVALID_CAPABILITY),
+                }
+            };
+            if a2 != u64::MAX {
+                if a2 == 0 {
+                    if !sched::clear_task_cspace(target) { return Some(ERR_INVALID_STATE); }
+                } else {
+                    match sched::task_caps(tid).get(a2 as usize) {
+                        Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                            crate::cap::ObjKind::CNode(cn) => {
+                                if !sched::set_task_cspace(target, cn) { return Some(ERR_INVALID_CAPABILITY); }
+                            }
+                            _ => return Some(ERR_INVALID_CAPABILITY),
+                        },
+                        _ => return Some(ERR_INVALID_CAPABILITY),
+                    }
+                }
             }
+            if let Some(r) = root { sched::set_task_space(target, r); }
+            0
+        }
+        OP_SET_PARENT_COMPAT => {
+            let on = a0 != 0;
+            set_parent_compat(on);
+            1
         }
         OP_TCB_READ_REGS => {
             // a0 = tid, a1 = caller out ptr, a2 = count (<= TRAP_WORDS).
@@ -476,14 +504,14 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         }
         OP_TCB_CREATE_THREAD => {
             // a0 = Tcb cap slot, a1 = VSpace cap slot, a2 = arg -> tid or ERR_*.
-            let tcb_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let tcb_id = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Tcb(x) => x,
                     _ => return Some(ERR_INVALID_CAPABILITY),
                 },
                 _ => return Some(ERR_INVALID_CAPABILITY),
             };
-            let vs = match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+            let vs = match  { sched::task_caps_mut(tid).get(a1 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::VSpace(vid) => crate::object::vspace_root(vid),
                     _ => None,
@@ -529,7 +557,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             if a1 == u64::MAX {
                 if sched::set_fault_endpoint(target, 0) { 0 } else { ERR_INVALID_STATE }
             } else {
-                match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                match  { sched::task_caps_mut(tid).get(a1 as usize) } {
                     Some(c) => match c.kind {
                         crate::cap::ObjKind::Endpoint(eid) => {
                             if !(c.rights.contains(crate::cap::Rights::SEND)
@@ -549,7 +577,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             if a1 == u64::MAX {
                 if sched::set_timeout_endpoint(target, 0) { 0 } else { ERR_INVALID_STATE }
             } else {
-                match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                match  { sched::task_caps_mut(tid).get(a1 as usize) } {
                     Some(c) => match c.kind {
                         crate::cap::ObjKind::Endpoint(eid) => {
                             if !(c.rights.contains(crate::cap::Rights::SEND)
@@ -591,7 +619,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             // a0 = Tcb cap slot, a1 = caller VSpace cap slot. Switch the bound
             // task address space (seL4 TCB_SetSpace) authorized by the TCB cap.
             let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return Some(ERR_INVALID_CAPABILITY) };
-            match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+            match  { sched::task_caps_mut(tid).get(a1 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::VSpace(vid) => match crate::object::vspace_root(vid) {
                         Some(root) => { sched::set_task_space(target, root); 0 }
@@ -636,7 +664,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             match crate::object::create(crate::object::ObjType::Reply) {
                 Some(id) => {
                     if !crate::object::reply_obj_set(id, caller, seq) { let _ = crate::object::destroy(id); return Some(ERR_INVALID_STATE); }
-                    match  { sched::task_mut_ref(tid).caps.mint(
+                    match  { sched::task_caps_mut(tid).mint(
                         crate::cap::ObjKind::Reply(id),
                         crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT,
                         0,
@@ -659,7 +687,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             if a1 == u64::MAX {
                 if sched::set_fault_endpoint(target, 0) { 0 } else { ERR_INVALID_STATE }
             } else {
-                match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                match  { sched::task_caps_mut(tid).get(a1 as usize) } {
                     Some(c) => match c.kind {
                         crate::cap::ObjKind::Endpoint(eid) => {
                             if !(c.rights.contains(crate::cap::Rights::SEND)
@@ -681,7 +709,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             if a1 == u64::MAX {
                 if sched::set_timeout_endpoint(target, 0) { 0 } else { ERR_INVALID_STATE }
             } else {
-                match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                match  { sched::task_caps_mut(tid).get(a1 as usize) } {
                     Some(c) => match c.kind {
                         crate::cap::ObjKind::Endpoint(eid) => {
                             if !(c.rights.contains(crate::cap::Rights::SEND)
@@ -706,7 +734,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) {
                 ERR_MISSING_CAPABILITY
             } else {
-                match  { sched::task_mut_ref(tid).caps.get(slot) } {
+                match  { sched::task_caps_mut(tid).get(slot) } {
                     Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                         crate::cap::ObjKind::SharedPage(id) => match crate::object::shared_frame(id) {
                             Some(frame) => {

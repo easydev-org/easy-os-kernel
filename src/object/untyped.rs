@@ -36,7 +36,7 @@ pub fn create_boot_untyped(base: u64, bytes: u64) -> Option<u64> {
                     waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                 let id = OBJ_ID_BASE + (i as u64) + 1;
                 BOOT_UNTYPED_ID.store(id, Ordering::Relaxed);
                 return Some(id);
@@ -120,7 +120,7 @@ pub fn untyped_retype_frame_sized(untyped_id: u64, offset: u64, size: u64) -> Op
                     waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: size, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: size, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -198,7 +198,7 @@ pub fn untyped_retype_region(untyped_id: u64, offset: u64, pages: usize) -> Opti
                     waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -300,7 +300,7 @@ pub(crate) fn retype_metadata_obj(untyped_id: u64, offset: u64, ty: ObjType) -> 
                     waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -352,7 +352,7 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
                     waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -382,7 +382,7 @@ pub fn untyped_retype_pagetable(untyped_id: u64, offset: u64) -> Option<u64> {
                     live: true, ty: ObjType::PageTable, frame, mmio_base: 0, mmio_len: 0,
                     pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: true,
                     tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
-                    frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                    frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -409,7 +409,7 @@ pub fn untyped_retype_iommu(untyped_id: u64, offset: u64) -> Option<u64> {
                     live: true, ty: ObjType::Iommu, frame: root, mmio_base: 0, mmio_len: 0,
                     pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: true,
                     tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
-                    frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                    frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -438,7 +438,7 @@ pub fn untyped_retype_ept(untyped_id: u64, offset: u64) -> Option<u64> {
                     live: true, ty: ObjType::Ept, frame: root, mmio_base: 0, mmio_len: 0,
                     pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: true,
                     tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
-                    frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                    frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -483,7 +483,7 @@ pub fn untyped_retype_ep_notif(untyped_id: u64, offset: u64, ty: ObjType) -> Opt
                     waiter: -1, bound_tcb: -1,
                     irq: irq0,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, va_slot: vslot, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, va_slot: vslot, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                 if ty == ObjType::Endpoint {
                     if !ensure_epq(i) { free_obj_slot(i); return None; }
                     let q = alloc_ep_queue();
@@ -546,7 +546,7 @@ pub fn untyped_split(parent_id: u64, offset: u64, pages: usize) -> Option<u64> {
                     waiter: -1, bound_tcb: -1,
                     irq: 255,
                     from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }

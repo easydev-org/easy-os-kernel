@@ -10,7 +10,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
     Some(match code {
         OP_SC_CONFIGURE => {
             // rdi = SC cap slot, rsi = budget, rdx = period.
-            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::SchedContext(id) => {
                         if crate::object::sc_configure(id, a1, a2) { 0 } else { ERR_INVALID_STATE }
@@ -23,7 +23,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         OP_SC_BIND => {
             // a0 = SC cap slot, a1 = target tid. Binds this SC to the task (one
             // SC per thread; refuses if the SC is held by another task).
-            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::SchedContext(id) => {
                         let target = a1 as usize;
@@ -47,7 +47,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         }
         OP_SC_UNBIND => {
             // a0 = SC cap slot: unbind the SC from whatever task holds it.
-            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::SchedContext(id) => {
                         let bound = crate::object::sc_bound_task(id);
@@ -64,7 +64,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         }
         OP_SC_ADD_REFILL => {
             // a0 = SC cap slot, a1 = budget, a2 = period. Append a refill entry.
-            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::SchedContext(id) => {
                         if crate::object::sc_add_refill(id, a1, a2) { 0 } else { ERR_INVALID_STATE }

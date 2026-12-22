@@ -27,7 +27,7 @@ pub fn revoke_cap_subtree(root_id: u64) -> usize {
         }
     };
     for t in 0..crate::sched::MAX_TASKS {
-        record(&crate::sched::task_ref(t).caps);
+        record(&crate::sched::task_caps(t));
     }
     unsafe {
         for i in 0..objs().len() {
@@ -55,7 +55,7 @@ pub fn revoke_cap_subtree(root_id: u64) -> usize {
     let mut n = 0;
     let pred = |id: u64| ids.contains(&id);
     for t in 0..crate::sched::MAX_TASKS {
-        let caps = &mut crate::sched::task_mut_ref(t).caps;
+        let caps = &mut crate::sched::task_caps_mut(t);
         n += caps.revoke_descendants(root_id, &pred);
     }
     unsafe {

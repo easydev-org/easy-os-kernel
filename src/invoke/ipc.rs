@@ -36,7 +36,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             let cap = if a2 == u64::MAX {
                 None
             } else {
-                match  { sched::task_mut_ref(tid).caps.get(a2 as usize) } {
+                match  { sched::task_caps_mut(tid).get(a2 as usize) } {
                     Some(c) => {
                         if !c.rights.contains(crate::cap::Rights::GRANT) { return Some(ERR_MISSING_CAPABILITY); }
                         Some(c)
@@ -151,7 +151,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                 if !read_user_words(tid, d.in_caps, cap_n, &mut cs) { return Some(ERR_FAILED_LOOKUP); }
                 for i in 0..cap_n {
                     let slot = cs[i] as usize;
-                    if let Some(c) = sched::task_mut_ref(tid).caps.get(slot) {
+                    if let Some(c) = sched::task_caps_mut(tid).get(slot) {
                         if !c.rights.contains(crate::cap::Rights::GRANT) { return Some(ERR_MISSING_CAPABILITY); }
                         m.xfer.push(c);
                     }
@@ -239,7 +239,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             // still-pending Call (same caller + call sequence), delivers the
             // reply and consumes the Reply object (one-shot).
             let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Reply(rid) => {
                         if sched::reply_via_obj(tid, rid, a1) { 0 } else { ERR_INVALID_STATE }
@@ -263,7 +263,8 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             match crate::object::create(crate::object::ObjType::Reply) {
                 Some(id) => {
                     if !crate::object::reply_obj_set(id, caller, seq) { let _ = crate::object::destroy(id); return Some(ERR_INVALID_STATE); }
-                    match t.caps.mint(
+                    t.pending_reply_to = -1;
+                    match sched::task_caps_mut(tid).mint(
                         crate::cap::ObjKind::Reply(id),
                         crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT,
                         0,
@@ -279,13 +280,13 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             let slot = a0 as usize;
             // rsi = bits to OR into the notification (0 => bit 0).
             let bits = if a1 == 0 { 1 } else { a1 };
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Notification(id) => {
                         if c.rights.contains(crate::cap::Rights::WRITE)
                             || c.rights.contains(crate::cap::Rights::SEND)
                             || c.rights.contains(crate::cap::Rights::GRANT) {
-                            sched::notify_bits(id, bits);
+                            sched::notify_bits_badged(id, bits, c.badge);
                             0
                         } else {
                             ERR_MISSING_CAPABILITY
@@ -298,14 +299,22 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         }
         OP_WAIT_NOTIFY => {
             let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Notification(id) => {
                         if c.rights.contains(crate::cap::Rights::READ)
                             || c.rights.contains(crate::cap::Rights::RECV)
                             || c.rights.contains(crate::cap::Rights::GRANT) {
-                            // Return the accumulated pending bits (seL4-style word).
-                            sched::wait_notification(id)
+                            // Return the accumulated pending bits (seL4-style word)
+                            // and, when the caller passes a badge out pointer in
+                            // a1, deliver the notification badge there.
+                            let (bits, badge) = sched::wait_notification_badged(id);
+                            if is_err(bits) { return Some(bits); }
+                            if a1 != 0 {
+                                let b = [badge];
+                                if !write_user_words(tid, a1, &b, 1) { return Some(ERR_FAILED_LOOKUP); }
+                            }
+                            bits
                         } else {
                             ERR_MISSING_CAPABILITY
                         }
@@ -320,7 +329,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             // Notification cap in slot rdi (0 if none). Lets a supervisor poll in
             // its own loop without blocking on a single notification.
             let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Notification(id)
                         if c.rights.contains(crate::cap::Rights::READ)
@@ -346,7 +355,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             if count > 0 && !read_user_words(tid, a2, count, &mut slots) { return Some(ERR_FAILED_LOOKUP); }
             for i in 0..count {
                 let slot = slots[i] as usize;
-                if let Some(c) = sched::task_mut_ref(tid).caps.get(slot) {
+                if let Some(c) = sched::task_caps_mut(tid).get(slot) {
                     // seL4: transferring a capability over IPC requires the GRANT
                     // right on the source capability (no amplification: the
                     // receiver gets a cap no stronger than the source).
@@ -362,7 +371,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         OP_EP_NB_SEND => {
             // a0 = Endpoint cap slot, a1 = word, a2 = optional cap slot (u64::MAX none).
             let slot = a0 as usize;
-            let eid = match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            let eid = match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Endpoint(x) => x,
                     _ => return Some(ERR_INVALID_CAPABILITY),
@@ -371,7 +380,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             };
             let mut m = sched::Msg::one(a1);
             if a2 != u64::MAX {
-                if let Some(c) =  { sched::task_mut_ref(tid).caps.get(a2 as usize) } {
+                if let Some(c) =  { sched::task_caps_mut(tid).get(a2 as usize) } {
                     // seL4 Grant rule: NBSend capability transfer requires GRANT
                     // on the source capability (consistent with SYS_SEND /
                     // SYS_SEND_CAPS / SYS_CALLV).
@@ -385,7 +394,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         OP_EP_CANCEL_BADGED_SENDS => {
             // a0 = Endpoint cap slot, a1 = badge to cancel.
             let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Endpoint(eid) => sched::cancel_badged_sends(tid, eid, a1),
                     _ => ERR_INVALID_CAPABILITY,
@@ -396,7 +405,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         OP_EP_YIELD_TO => {
             // a0 = Endpoint cap slot: yield to the oldest task blocked on it.
             let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Endpoint(eid)
                         if c.rights.contains(crate::cap::Rights::SEND) =>

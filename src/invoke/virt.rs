@@ -12,7 +12,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             // state). All guest policy is the caller's job via vmwrite below.
             match crate::object::create_vcpu() {
                 Some(id) => {
-                    match  { sched::task_mut_ref(tid).caps.mint(
+                    match  { sched::task_caps_mut(tid).mint(
                         crate::cap::ObjKind::Vcpu(id),
                         crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0) } {
                         Some(slot) => slot as u64,
@@ -26,7 +26,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             let slot = a0 as usize;
             let field = a1 as u32;
             let val = a2;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::WRITE) => match crate::object::vcpu_handle(id) {
                         Some(h) if crate::vmm::vmwrite_field(h, field, val) => 0,
@@ -40,7 +40,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         OP_VCPU_VMREAD => {
             let slot = a0 as usize;
             let field = a1 as u32;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::READ) => match crate::object::vcpu_handle(id) {
                         Some(h) => crate::vmm::vmread_field(h, field).unwrap_or(ERR_FAILED_LOOKUP),
@@ -53,7 +53,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         }
         OP_VCPU_RUN => {
             let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::WRITE) => match crate::object::vcpu_handle(id) {
                         Some(h) => {
@@ -82,7 +82,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             // a0 = Vcpu cap slot -> GPA of the last EPT violation (seL4
             // VCPU_GET_FAULT_GPA). READ right required.
             let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::READ) => {
                         crate::object::vcpu_handle(id).and_then(|h| crate::vmm::fault_gpa(h)).unwrap_or(ERR_FAILED_LOOKUP)
@@ -96,14 +96,14 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             // a0 = Vcpu cap slot (WRITE), a1 = Ept cap slot (READ). seL4
             // VCPU_SetEPTP: the kernel programs EPTP from a validated Ept object
             // (the VMM never writes EPTP itself).
-            let vid = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let vid = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Vcpu(x) => x,
                     _ => return Some(ERR_INVALID_CAPABILITY),
                 },
                 _ => return Some(ERR_INVALID_CAPABILITY),
             };
-            let eid = match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+            let eid = match  { sched::task_caps_mut(tid).get(a1 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::Ept(x) => x,
                     _ => return Some(ERR_INVALID_CAPABILITY),
@@ -115,7 +115,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             if crate::vmm::set_eptp(vh, ept_root) { 0 } else { ERR_INVALID_STATE }
         }
         OP_VCPU_GET_EPT => {
-            let vid = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let vid = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::Vcpu(x) => x,
                     _ => return Some(ERR_INVALID_CAPABILITY),
@@ -131,7 +131,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             // u64::MAX to unbind). seL4 VCPU_SetTCB: the vCPU runs under the
             // bound TCB; a task that does not own the bound TCB cannot run it.
             let slot = a0 as usize;
-            let vid = match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            let vid = match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Vcpu(x) => x,
                     _ => return Some(ERR_INVALID_CAPABILITY),
@@ -139,7 +139,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                 _ => return Some(ERR_INVALID_CAPABILITY),
             };
             let tcb_id = if a1 == u64::MAX { 0 } else {
-                match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                match  { sched::task_caps_mut(tid).get(a1 as usize) } {
                     Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                         crate::cap::ObjKind::Tcb(x) => x,
                         _ => return Some(ERR_INVALID_CAPABILITY),
@@ -154,7 +154,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         }
         OP_VCPU_GET_TCB => {
             let slot = a0 as usize;
-            let vid = match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            let vid = match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::Vcpu(x) => x,
                     _ => return Some(ERR_INVALID_CAPABILITY),
@@ -171,7 +171,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             // a0 = Vcpu cap slot (WRITE), a1 = vector (0 clears the pending
             // injection). seL4 VCPU_InjectIRQ equivalent.
             let slot = a0 as usize;
-            let vid = match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            let vid = match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Vcpu(x) => x,
                     _ => return Some(ERR_INVALID_CAPABILITY),
@@ -186,7 +186,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         OP_VCPU_EXITINFO => {
             let slot = a0 as usize;
             let which = a1;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::READ) => match crate::object::vcpu_handle(id) {
                         Some(h) => if which == 1 {
@@ -243,7 +243,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             let slot = a0 as usize;
             let msr = a1 as u32;
             let is_cap = matches!(msr, 0x480..=0x490);
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) if is_cap => match c.kind {
                     crate::cap::ObjKind::Vcpu(_) if c.rights.contains(crate::cap::Rights::READ) => crate::vmm::cap_msr(msr),
                     _ => ERR_INVALID_CAPABILITY,
@@ -253,7 +253,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         }
         OP_VCPU_SETESI => {
             let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::WRITE) => match crate::object::vcpu_handle(id) {
                         Some(h) => { crate::vmm::set_guest_esi(h, a1); 0 }
@@ -267,7 +267,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         OP_VCPU_GETGPR => {
             let slot = a0 as usize;
             let idx = a1;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::READ) => match crate::object::vcpu_handle(id) {
                         Some(h) => crate::vmm::guest_gpr(h, idx).unwrap_or(ERR_FAILED_LOOKUP),
@@ -281,7 +281,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         OP_VCPU_SETGPR => {
             let slot = a0 as usize;
             let idx = a1;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::WRITE) => match crate::object::vcpu_handle(id) {
                         Some(h) => { crate::vmm::set_guest_gpr(h, idx, a2); 0 }
@@ -315,7 +315,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                 let allowed = matches!(msr,
                     0xc0000081..=0xc0000084 | 0xc0000100..=0xc0000103);
                 let has_vcpu = {
-                    let caps = & { sched::task_mut_ref(tid) }.caps;
+                    let caps = sched::task_caps(tid);
                     let cap = caps.capacity();
                     let mut found = false;
                     for slot in 0..cap {
@@ -338,7 +338,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             let slot = a0 as usize;
             let port = a1 as u16;
             let trap = a2 != 0;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::WRITE) => match crate::object::vcpu_handle(id) {
                         Some(h) => { crate::vmm::trap_io(h, port, trap); 0 }
@@ -352,7 +352,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         OP_VCPU_MSR_PASSTHRU => {
             let slot = a0 as usize;
             let msr = a1 as u32;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::WRITE) => match crate::object::vcpu_handle(id) {
                         Some(h) => { crate::vmm::msr_passthrough(h, msr); 0 }
@@ -365,7 +365,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         }
         OP_VCPU_SETMSRSHADOW => {
             let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::WRITE) => match crate::object::vcpu_handle(id) {
                         Some(h) => { crate::vmm::set_guest_msr_shadow(h, a1 as u32, a2); 0 }
@@ -379,7 +379,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         OP_IOMMU_MAP => {
             // a0 = Iommu cap slot (WRITE), a1 = IOVA, a2 = HPA, a3 = size
             // (4096 or 2 MiB, 0 => 4096), a4 = perms bits (0 => RWX).
-            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let root = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return Some(ERR_FAILED_LOOKUP) },
                     _ => return Some(ERR_INVALID_CAPABILITY),
@@ -391,7 +391,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             if crate::vmm::iommu_map(root, a1, a2, size, perms) { 0 } else { ERR_INVALID_STATE }
         }
         OP_IOMMU_UNMAP => {
-            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let root = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return Some(ERR_FAILED_LOOKUP) },
                     _ => return Some(ERR_INVALID_CAPABILITY),
@@ -402,7 +402,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         }
         OP_IOMMU_TRANSLATE => {
             // a0 = Iommu cap slot (READ), a1 = IOVA -> HPA | perms<<56 or u64::MAX.
-            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let root = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return Some(ERR_FAILED_LOOKUP) },
                     _ => return Some(ERR_INVALID_CAPABILITY),
@@ -418,7 +418,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             // a0 = Iommu cap slot (WRITE), a1 = PCI requester id. Builds the
             // VT-d root/context entries pointing at this domain's second-level
             // page table (seL4 IOMMU/DMA-domain attach).
-            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let root = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return Some(ERR_FAILED_LOOKUP) },
                     _ => return Some(ERR_INVALID_CAPABILITY),
@@ -430,7 +430,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         OP_IOMMU_CONTEXT => {
             // a0 = Iommu cap slot (READ), a1 = requester id -> encoded context
             // entry or ERR_FAILED_LOOKUP when the bus/context entry is absent.
-            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let root = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return Some(ERR_FAILED_LOOKUP) },
                     _ => return Some(ERR_INVALID_CAPABILITY),
@@ -447,7 +447,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             // (0 = platform DT/ACPI node). Programs the remapping unit with this
             // domain's root/stream/context table. Returns 1 if a unit was
             // programmed, 0 when no unit exists, u64::MAX on a bad cap.
-            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let root = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return Some(ERR_FAILED_LOOKUP) },
                     _ => return Some(ERR_INVALID_CAPABILITY),
@@ -461,7 +461,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             // (4096 or 2 MiB), a4 = perms bucket (bit0=R, bit1=W, bit2=X; 0 = RWX).
             // seL4 EPT_Map: kernel allocates the lower tables, validates
             // alignment and replaces nothing.
-            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let root = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Ept(x) => match crate::object::ept_root(x) { Some(r) => r, None => return Some(ERR_FAILED_LOOKUP) },
                     _ => return Some(ERR_INVALID_CAPABILITY),
@@ -473,7 +473,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             if crate::vmm::ept_map(root, a1, a2, size, perms) { 0 } else { ERR_INVALID_STATE }
         }
         OP_EPT_UNMAP => {
-            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let root = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Ept(x) => match crate::object::ept_root(x) { Some(r) => r, None => return Some(ERR_FAILED_LOOKUP) },
                     _ => return Some(ERR_INVALID_CAPABILITY),
@@ -485,7 +485,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         OP_EPT_TRANSLATE => {
             // a0 = Ept cap slot (READ), a1 = gpa -> HPA | (perms << 56), or
             // u64::MAX when unmapped.
-            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let root = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::Ept(x) => match crate::object::ept_root(x) { Some(r) => r, None => return Some(ERR_FAILED_LOOKUP) },
                     _ => return Some(ERR_INVALID_CAPABILITY),
@@ -501,7 +501,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             // a0 = PageTable cap slot: the level comes from the object's
             // frame-size-encoded tag: we store the level in frame_size bits
             // (0..3); default 3 (PT). Requires READ.
-            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::PageTable(id) => crate::object::pagetable_level(id).unwrap_or(ERR_FAILED_LOOKUP),
                     _ => ERR_INVALID_CAPABILITY,
@@ -510,7 +510,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             }
         }
         OP_PT_PHYS => {
-            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::PageTable(id) => crate::object::pagetable_pa(id).unwrap_or(ERR_FAILED_LOOKUP),
                     _ => ERR_INVALID_CAPABILITY,
@@ -521,7 +521,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         OP_PT_MAP => {
             // a0 = parent PageTable cap (WRITE), a1 = vaddr, a2 = child
             // PageTable cap slot (READ), a3 = perms (bit0 write, bit1 user).
-            let (parent_pa, parent_level) = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let (parent_pa, parent_level) = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::PageTable(id) => match (crate::object::pagetable_pa(id), crate::object::pagetable_level(id)) {
                         (Some(pa), Some(l)) => (pa, l),
@@ -531,7 +531,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                 },
                 _ => return Some(ERR_INVALID_CAPABILITY),
             };
-            let child_pa = match  { sched::task_mut_ref(tid).caps.get(a2 as usize) } {
+            let child_pa = match  { sched::task_caps_mut(tid).get(a2 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::PageTable(id) => match crate::object::pagetable_pa(id) { Some(pa) => pa, None => return Some(ERR_FAILED_LOOKUP) },
                     _ => return Some(ERR_INVALID_CAPABILITY),
@@ -549,7 +549,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             0
         }
         OP_PT_UNMAP => {
-            let (pa, level) = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let (pa, level) = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::PageTable(id) => match (crate::object::pagetable_pa(id), crate::object::pagetable_level(id)) {
                         (Some(pa), Some(l)) => (pa, l),
@@ -565,7 +565,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             if old != 0 { 1 } else { 0 }
         }
         OP_PT_ENTRY => {
-            let (pa, level) = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let (pa, level) = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::PageTable(id) => match (crate::object::pagetable_pa(id), crate::object::pagetable_level(id)) {
                         (Some(pa), Some(l)) => (pa, l),
@@ -580,7 +580,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         }
         OP_PT_INSTALL => {
             // a0 = PageTable cap (WRITE, level 3), a1 = vaddr, a2 = Frame cap slot.
-            let (pa, level) = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let (pa, level) = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::PageTable(id) => match (crate::object::pagetable_pa(id), crate::object::pagetable_level(id)) {
                         (Some(pa), Some(l)) => (pa, l),
@@ -591,7 +591,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                 _ => return Some(ERR_INVALID_CAPABILITY),
             };
             if level != crate::pagetable::LEVEL_PT { return Some(ERR_INVALID_ARGUMENT); }
-            let (phys, rights) = match  { sched::task_mut_ref(tid).caps.get(a2 as usize) } {
+            let (phys, rights) = match  { sched::task_caps_mut(tid).get(a2 as usize) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Frame(id) => match crate::object::frame_info(id) {
                         Some(p) => (p, c.rights),
@@ -611,7 +611,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         OP_PT_SETLEVEL => {
             // a0 = PageTable cap (WRITE), a1 = level (0..3). The level defines
             // which bits of vaddr index the table (0=root .. 3=PT).
-            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::PageTable(id) => {
                         if a1 > 3 { return Some(ERR_RANGE_ERROR); }

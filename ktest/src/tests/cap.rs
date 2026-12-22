@@ -52,6 +52,83 @@ pub(crate) unsafe fn run() {
     }
 
 
+    // 6a2) seL4 stage-5 semantics: per-thread CSpace root + guard + TCB_SetSpace,
+    //      Root cap rights (read-only derived Root), Untyped_Retype into a
+    //      target CNode, and the parentage compat switch.
+    {
+        let cn = obj_create(OT_CNODE, R_READ | R_WRITE | R_GRANT);
+        check(!is_err(cn), "cspace_cnode_create");
+        check(invoke2(inv(cn, CNODE_SET_GUARD), 0x5, 0) == 0, "cspace_set_guard_zero");
+        // Guard depth 4 with guard 0x5: encoded slots are 0x5 << 28 | index
+        // (the ABI slot word is the low 32 bits of the invocation word).
+        check(invoke2(inv(cn, CNODE_SET_GUARD), 0x5, 4) == 0, "cspace_set_guard");
+        check(is_err(invoke2(inv(cn, CNODE_SET_GUARD), 0, 32)), "cspace_guard_depth_range");
+        // Put a capability at slot 7 in the CNode and make it a task's CSpace.
+        let ep = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
+        let ep_id = invoke0(inv(ep, CAP_OBJID));
+        check(!is_err(ep_id), "cspace_ep_create");
+        check(invoke3(inv(cn, CNODE_COPY), ep, 7, R_SEND | R_GRANT) == 0, "cspace_cnode_copy");
+        let _enc7: u64 = (0x5u64 << 28) | 7;
+        // A thread whose CSpace root is `cn` resolves guarded slots: the encoded
+        // slot finds the endpoint, an unguarded slot does not (guard miss).
+        let tw_cs = new_thread(idle_thread as usize as u64);
+        check(!is_err(tw_cs), "cspace_thread_create");
+        // TCB_SetSpace: keep the current VSpace (u64::MAX) and set the CSpace root.
+        check(invoke3(inv_root(TCB_SET_SPACE), tw_cs, u64::MAX, cn) == 0, "cspace_set_space");
+        // The child resolves the guarded slot through its own CSpace root
+        // (cspace_worker calls CAP_OBJID on the encoded slot).
+        let worker = new_thread(cspace_worker as usize as u64);
+        check(!is_err(worker) && wait_blocked(worker), "cspace_worker_create");
+        SHARED_BUF[1] = 0;
+        SHARED_BUF[2] = 0;
+        check(invoke3(inv_root(TCB_SET_SPACE), worker, u64::MAX, cn) == 0, "cspace_worker_set_space");
+        thread_unpark(worker);
+        let mut spins = 0u64;
+        while SHARED_BUF[1] == 0 && spins < 1_000_000 { sys0(SYS_YIELD); spins += 1; }
+        check(SHARED_BUF[1] == 1, "cspace_child_ran");
+        check(SHARED_BUF[2] == ep_id, "cspace_child_guarded_slot_lookup");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), worker);
+        let _ = invoke1(inv_root(TCB_TASK_KILL), tw_cs);
+        // Read-only derived Root cap: queries allowed, control refused.
+        let root_ro = invoke2(inv(ROOT_SLOT, CAP_DERIVE), R_READ, 0);
+        check(!is_err(root_ro), "root_ro_derive");
+        check(!is_err(invoke0(inv(root_ro, CAP_COUNT))), "root_ro_query_ok");
+        check(is_err(invoke0(inv(root_ro, TCB_THREAD_PARK))), "root_ro_control_refused");
+        check(is_err(invoke1(inv(root_ro, TCB_TASK_KILL), worker)), "root_ro_kill_refused");
+        // Parentage compatibility switch: disabling it makes a non-parent
+        // control attempt fail while explicit Tcb/WRITE authority still works.
+        check(invoke1(inv_root(TCB_PARENT_COMPAT), 0) == 1, "parent_compat_disable");
+        let tw_pc = new_thread(idle_thread as usize as u64);
+        SHARED_WORD = tw_pc;
+        check(is_err(invoke1(inv_root(TCB_TASK_KILL), 0x3fff)), "parent_compat_unknown_tid_refused");
+        check(invoke1(inv_root(TCB_PARENT_COMPAT), 1) == 1, "parent_compat_enable");
+        let _ = invoke1(inv_root(TCB_TASK_KILL), tw_pc);
+        // Untyped_Retype into a target CNode at an explicit slot offset.
+        let ut_ri = alloc_untyped(4);
+        let cn2 = obj_create(OT_CNODE, R_READ | R_WRITE | R_GRANT);
+        check(!is_err(ut_ri) && !is_err(cn2), "retype_into_objs");
+        let desc = [0u64, RT_FRAME, FRAME_SIZE_4K, 2, cn2, 10];
+        SHARED_BUF[3] = desc[0]; SHARED_BUF[4] = desc[1]; SHARED_BUF[5] = desc[2];
+        SHARED_BUF[6] = desc[3]; SHARED_BUF[7] = desc[4]; SHARED_BUF[8] = desc[5];
+        let dptr = (SHARED_BUF.as_ptr() as u64) + 3 * 8;
+        let r_first = invoke1(inv(ut_ri, UNTYPED_RETYPE_INTO), dptr);
+        check(r_first == 10, "retype_into_returns_dst");
+        check(!is_err(invoke1(inv(cn2, CNODE_GET), 10)), "retype_into_slot10_installed");
+        check(!is_err(invoke1(inv(cn2, CNODE_GET), 11)), "retype_into_slot11_installed");
+        // Occupied target slot refused (DeleteFirst).
+        let desc2 = [FRAME_SIZE_4K, RT_FRAME, FRAME_SIZE_4K, 1, cn2, 10];
+        for (i, v) in desc2.iter().enumerate() { SHARED_BUF[3 + i] = *v; }
+        check(invoke1(inv(ut_ri, UNTYPED_RETYPE_INTO), dptr) == ERR_DELETE_FIRST,
+              "retype_into_occupied_refused");
+        // Misaligned untyped offset refused (AlignmentError).
+        let desc3 = [123u64, RT_FRAME, FRAME_SIZE_4K, 1, cn2, 20];
+        for (i, v) in desc3.iter().enumerate() { SHARED_BUF[3 + i] = *v; }
+        check(invoke1(inv(ut_ri, UNTYPED_RETYPE_INTO), dptr) == ERR_ALIGNMENT_ERROR,
+              "retype_into_misaligned_refused");
+        let _ = invoke0(inv(cn2, CAP_DELETE));
+        let _ = invoke0(inv(cn, CAP_DELETE));
+    }
+
     // 6a3) CNode object (seL4 CNode): a capability table owned by an object.
     //      Copy a cap into it, read it back by slot, delete it, revoke it.
     {

@@ -59,6 +59,22 @@ pub(crate) unsafe fn run() {
     sys2(SYS_NOTIFY, nf, 0x01);
     sys2(SYS_NOTIFY, nf, 0x80);
     check(sys1(SYS_WAIT_NOTIFY, nf) == 0x81, "notify_bits_or_accumulate");
+    // 3a2) Notification badge: a badged Notification cap delivers its badge on
+    //      Wait (seL4 Notification badge, OR-accumulated until consumed).
+    {
+        let me = sys0(SYS_SELF);
+        let nfb = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
+        check(!is_err(nfb), "notif_badge_create");
+        let badged = invoke4(inv(nfb, CAP_COPY), me, R_WRITE | R_RECV, 0xABCD, 230);
+        check(badged == 230, "notif_badge_mint");
+        check(sys2(SYS_NOTIFY, badged, 0x5) == 0, "notif_badge_notify");
+        let mut b = [0u64; 1];
+        let bits = sys3(SYS_WAIT_NOTIFY, nfb, b.as_mut_ptr() as u64, 0);
+        check(bits == 0x5 && b[0] == 0xABCD, "notif_badge_wait_delivers_badge");
+        check(sys2(SYS_NOTIFY, nfb, 0x3) == 0, "notif_badge_clear_notify");
+        let bits2 = sys3(SYS_WAIT_NOTIFY, nfb, b.as_mut_ptr() as u64, 0);
+        check(bits2 == 0x3 && b[0] == 0, "notif_badge_cleared_after_consume");
+    }
     // Bind a notification to an IRQ (GSI 5, a valid device line).
     let nf_irq = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
     check(!is_err(nf_irq), "notif_irq_create");

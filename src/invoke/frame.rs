@@ -11,7 +11,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         OP_SHARED_MAP => {
             // rdi = cap slot. If that cap references a shared-page object, map its
             // physical frame into the caller's address space; return the user VA.
-            let slot = a0 as usize;            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            let slot = a0 as usize;            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::SharedPage(id) => {
                         // Rights enforcement: the cap must grant READ to map, and
@@ -35,7 +35,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             // rdi = SharedPage cap slot. Returns the physical address of the
             // page (identity-mapped, so a ring-3 driver can put it in DMA rings).
             let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::SharedPage(id) => {
                         crate::object::shared_frame(id).unwrap_or(ERR_FAILED_LOOKUP)
@@ -60,7 +60,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                 crate::object::create_region(pages)
                     .or_else(|| crate::object::create_region_scatter(pages))
             } else {
-                match  { sched::task_mut_ref(tid).caps.get(uslot as usize) } {
+                match  { sched::task_caps_mut(tid).get(uslot as usize) } {
                     Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                         crate::cap::ObjKind::Untyped(uid) => {
                             crate::object::untyped_retype_region(uid, off, pages)
@@ -71,7 +71,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                 }
             };
             match carved {
-                Some(id) => match  { sched::task_mut_ref(tid).caps.mint(crate::cap::ObjKind::SharedRegion(id), crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0) } {
+                Some(id) => match  { sched::task_caps_mut(tid).mint(crate::cap::ObjKind::SharedRegion(id), crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0) } {
                     Some(slot) => slot as u64,
                     None => { let _ = crate::object::destroy(id); ERR_OUT_OF_MEMORY }
                 },
@@ -80,7 +80,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         }
         OP_REGION_MAP => {
             let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::SharedRegion(id) => {
                         if c.rights.contains(crate::cap::Rights::READ) {
@@ -96,7 +96,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         }
         OP_REGION_PHYS => {
             let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::SharedRegion(id) => sched::region_phys(id).unwrap_or(ERR_FAILED_LOOKUP),
                     _ => ERR_INVALID_CAPABILITY,
@@ -109,7 +109,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             // that page (uniform for contiguous and scatter regions).
             let slot = a0 as usize;
             let p = a1 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::SharedRegion(id) => {
                         crate::object::region_frame(id, p).unwrap_or(ERR_FAILED_LOOKUP)
@@ -122,7 +122,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         OP_REGION_PAGES => {
             // rdi = region cap slot -> number of 4 KiB pages in the region.
             let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::SharedRegion(id) => {
                         match crate::object::region_pages(id) {
@@ -143,7 +143,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             // Rights enforcement: a device cap must grant READ or WRITE to map,
             // and the mapping is writable only if the cap carries WRITE (seL4
             // Page_Map: no rights amplification from a read-only Device cap).
-            let dev = match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            let dev = match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ)
                     || c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Device(id) => Some((id, c.rights.contains(crate::cap::Rights::WRITE))),
@@ -180,7 +180,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         OP_DEVICE_IRQ => {
             // a0 = Device cap slot (READ) -> platform IRQ line, or ERR_*.
             let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::Device(id) => {
                         crate::object::device_irq(id).map(|i| i as u64).unwrap_or(ERR_FAILED_LOOKUP)
@@ -205,7 +205,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                                 }
                             }
                             let kind = crate::cap::ObjKind::Device(id);
-                            match  { sched::task_mut_ref(tid).caps.mint(kind, crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0) } {
+                            match  { sched::task_caps_mut(tid).mint(kind, crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0) } {
                                 Some(slot) => slot as u64,
                                 None => ERR_OUT_OF_MEMORY,
                             }

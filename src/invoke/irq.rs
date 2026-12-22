@@ -15,7 +15,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             let irq = a1 as u8;
             match crate::object::create_irq_handler(irq) {
                 Some(id) => {
-                    match  { sched::task_mut_ref(tid).caps.mint(
+                    match  { sched::task_caps_mut(tid).mint(
                         crate::cap::ObjKind::IrqHandler(id),
                         crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT,
                         0,
@@ -29,14 +29,14 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         }
         OP_IRQ_BIND_NOTIF => {
             // a0 = IRQHandler cap slot, a1 = caller's Notification cap slot.
-            let hid = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let hid = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::IrqHandler(x) => x,
                     _ => return Some(ERR_INVALID_CAPABILITY),
                 },
                 _ => return Some(ERR_INVALID_CAPABILITY),
             };
-            let nid = match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+            let nid = match  { sched::task_caps_mut(tid).get(a1 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE)
                     || c.rights.contains(crate::cap::Rights::RECV)
                     || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
@@ -59,10 +59,10 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         }
         OP_IRQ_UNBIND_NOTIF => {
             // a0 = IRQHandler cap slot (unused beyond authority), a1 = Notification slot.
-            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::IrqHandler(_) => {
-                        match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                        match  { sched::task_caps_mut(tid).get(a1 as usize) } {
                             // Unbinding mutates the Notification binding: require
                             // WRITE/RECV/GRANT on the Notification cap (same rule as
                             // IRQ_H_BIND_NOTIFICATION).
@@ -85,7 +85,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         OP_NOTIF_BIND_TCB => {
             // a0 = Notification cap slot, a1 = target tid (u64::MAX clears).
             let slot = a0 as usize;
-            let nid = match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            let nid = match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Notification(x) => {
                         if c.rights.contains(crate::cap::Rights::WRITE)

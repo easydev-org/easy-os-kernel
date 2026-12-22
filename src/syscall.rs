@@ -19,7 +19,15 @@ use crate::sched;
 #[path = "invoke/mod.rs"]
 pub(crate) mod invoke;
 use crate::serial;
-use crate::error::{ERR_INVALID_CAPABILITY, ERR_NOT_SUPPORTED};
+use crate::error::{ERR_INVALID_CAPABILITY, ERR_MISSING_CAPABILITY, ERR_NOT_SUPPORTED};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// Compatibility switch for the legacy parentage bypass in `may_control`
+/// (root method TCB_M_PARENT_COMPAT, default enabled so existing process-tree
+/// supervision keeps working; a strict seL4 deployment disables it and must
+/// hold a WRITE Tcb capability for cross-thread control).
+static PARENT_COMPAT: AtomicBool = AtomicBool::new(true);
+pub(crate) fn set_parent_compat(on: bool) { PARENT_COMPAT.store(on, Ordering::Relaxed); }
 
 pub use crate::abi::*;
 
@@ -171,9 +179,9 @@ pub(crate) fn may_control(caller: usize, target: usize) -> bool {
     if target == 0 || target >= crate::sched::MAX_TASKS { return false; }
     if caller == target { return true; }
     let t = crate::sched::task_ref(target);
-    if t.parent as usize == caller { return true; }
+    if PARENT_COMPAT.load(Ordering::Relaxed) && t.parent as usize == caller { return true; }
     // Tcb capability authority: a WRITE Tcb cap bound to `target`.
-    let caps = & { sched::task_mut_ref(caller) }.caps;
+    let caps = sched::task_caps(caller);
     let cap = caps.capacity();
     for slot in 0..cap {
         if let Some(c) = caps.get(slot) {
@@ -238,11 +246,27 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
     if raw_slot == 0xffff_ffff {
         return ERR_INVALID_CAPABILITY;
     }
-    let slot = raw_slot as usize;
-    let kind = match  { sched::task_mut_ref(tid).caps.get(slot) } {
-        Some(c) => c.kind,
+    let slot = match sched::cs_slot(tid, raw_slot) { Some(s) => s, None => return ERR_INVALID_CAPABILITY };
+    let (kind, cap_rights) = match sched::task_caps(tid).get(slot) {
+        Some(c) => (c.kind, c.rights),
         None => return ERR_INVALID_CAPABILITY,
     };
+    if matches!(kind, crate::cap::ObjKind::Root) {
+        // Root capability rights: read-only queries need READ; every other
+        // kernel-root method (object/task creation, control, configuration)
+        // needs WRITE. A read-only derived Root cap can only observe.
+        let read_only = matches!(method,
+            CAP_M_FIND | CAP_M_LAST | CAP_M_COUNT | TCB_M_TASK_ALIVE | TCB_M_TASK_STATE
+            | TCB_M_FAULT_INFO | TCB_M_GET_TLS | TCB_M_TICKS_RUN | TCB_M_CPU_COUNT
+            | TCB_M_CORE_ID | TCB_M_GET_MCP | TCB_M_GET_DOMAIN | TCB_M_SC_REMAINING
+            | TCB_M_TASK_EXIT_CODE | OBJ_M_MSR);
+        let need = if read_only { crate::cap::Rights::READ } else { crate::cap::Rights::WRITE };
+        if !cap_rights.contains(need) { return ERR_MISSING_CAPABILITY; }
+    }
+    // Capability methods always address the caller's own CSpace (the root
+    // CNode when configured); when a CSpace root is installed, a slot passed
+    // directly to a core syscall or flat method is decoded with the same guard
+    // rules by the helper below.
     // Generic capability methods (valid on every capability kind).
     match method {
 
@@ -281,7 +305,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::Root, TCB_M_CREATE) => op(tid, OP_TCB_CREATE, a1, a2, a3, a4, 0),
         (crate::cap::ObjKind::Root, TCB_M_SET_TLS) => op(tid, OP_TCB_SET_TLS, a1, a2, 0, 0, 0),
         (crate::cap::ObjKind::Root, TCB_M_RESUME) => op(tid, OP_TCB_RESUME, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SET_SPACE) => op(tid, OP_TCB_SET_SPACE, a1, a2, 0, 0, 0),
+        (crate::cap::ObjKind::Root, TCB_M_SET_SPACE) => op(tid, OP_TCB_SET_SPACE, a1, a2, a3, 0, 0),
         (crate::cap::ObjKind::Root, TCB_M_READ_REGS) => op(tid, OP_TCB_READ_REGS, a1, a2, a3, 0, 0),
         (crate::cap::ObjKind::Root, TCB_M_WRITE_REGS) => op(tid, OP_TCB_WRITE_REGS, a1, a2, a3, 0, 0),
         (crate::cap::ObjKind::Root, TCB_M_GET_TLS) => op(tid, OP_TCB_GET_TLS, a1, 0, 0, 0, 0),
@@ -305,6 +329,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::Root, TCB_M_SET_DOMAIN) => op(tid, OP_SET_DOMAIN, a1, a2, 0, 0, 0),
         (crate::cap::ObjKind::Root, TCB_M_GET_DOMAIN) => op(tid, OP_GET_DOMAIN, a1, 0, 0, 0, 0),
         (crate::cap::ObjKind::Root, 78) => op(tid, OP_DOMAIN_SCHEDULE, a1, a2, 0, 0, 0), // SCHED_DOMAIN_SCHEDULE
+        (crate::cap::ObjKind::Root, TCB_M_PARENT_COMPAT) => op(tid, OP_SET_PARENT_COMPAT, a1, 0, 0, 0, 0),
         (crate::cap::ObjKind::Root, IRQ_M_GET) => op(tid, OP_IRQ_HANDLER_GET, a1, 0, 0, 0, 0),
         // UNTYPED_CREATE is intentionally NOT available: all memory reaches
         // tasks solely through the boot untyped capability (split only).
@@ -346,6 +371,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::Untyped(_), UNTYPED_M_RETYPE) => op(tid, OP_UNTYPED_RETYPE, slot as u64, a1, a2, a3, a4),
         (crate::cap::ObjKind::Untyped(_), UNTYPED_M_SPLIT) => op(tid, OP_UNTYPED_SPLIT, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Untyped(_), UNTYPED_M_REVOKE) => op(tid, OP_UNTYPED_REVOKE, slot as u64, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Untyped(_), UNTYPED_M_RETYPE_INTO) => op(tid, OP_UNTYPED_RETYPE_INTO, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::SchedContext(_), SC_M_CONFIGURE) => op(tid, OP_SC_CONFIGURE, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::SchedContext(_), SC_M_BIND) => op(tid, OP_SC_BIND, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::SchedContext(_), SC_M_UNBIND) => op(tid, OP_SC_UNBIND, slot as u64, 0, 0, 0, 0),
@@ -372,6 +398,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::CNode(_), CNODE_M_MOVE) => op(tid, OP_CNODE_MOVE, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::CNode(_), CNODE_M_ROTATE) => op(tid, OP_CNODE_ROTATE, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::CNode(_), CNODE_M_MUTATE) => op(tid, OP_CNODE_MUTATE, slot as u64, a1, a2, a3, 0),
+        (crate::cap::ObjKind::CNode(_), CNODE_M_SET_GUARD) => op(tid, OP_CNODE_SET_GUARD, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_VMWRITE) => op(tid, OP_VCPU_VMWRITE, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_VMREAD) => op(tid, OP_VCPU_VMREAD, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_RUN) => op(tid, OP_VCPU_RUN, slot as u64, 0, 0, 0, 0),
@@ -429,7 +456,7 @@ pub(crate) fn fault_handler_for(caller: usize, target: usize) -> bool {
 }
 
 pub(crate) fn tcb_cap_target(tid: usize, slot: u64) -> Option<(u64, usize)> {
-    let c =  { sched::task_mut_ref(tid).caps.get(slot as usize) }?;
+    let c =  { sched::task_caps_mut(tid).get(slot as usize) }?;
     if !c.rights.contains(crate::cap::Rights::WRITE) { return None; }
     let tcb_id = match c.kind {
         crate::cap::ObjKind::Tcb(x) => x,

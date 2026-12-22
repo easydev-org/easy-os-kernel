@@ -97,6 +97,9 @@ pub(crate) const CNODE_REVOKE: u32 = 14;
 pub(crate) const CNODE_MOVE: u32 = 15;
 pub(crate) const CNODE_ROTATE: u32 = 16;
 pub(crate) const CNODE_MUTATE: u32 = 17;
+pub(crate) const CNODE_SET_GUARD: u32 = 18;
+pub(crate) const UNTYPED_RETYPE_INTO: u32 = 14;
+pub(crate) const TCB_PARENT_COMPAT: u32 = 79;
 
 // Root methods
 pub(crate) const OBJ_MSR: u32 = 43;

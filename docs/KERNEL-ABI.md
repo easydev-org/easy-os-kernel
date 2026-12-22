@@ -102,6 +102,20 @@ not match the cap). Kernel-root methods are invoked on the **Root capability**
 | `0x1003` | `CAP_DERIVE` | rights |
 | `0x1004` | `CAP_REVOKE` | — |
 | `0x1007` | `CAP_OBJID` | — |
+| `0x100a` | `CAP_M_REPLY` | reply through a saved one-shot Reply capability |
+| `0x100b` | `CAP_MOVE` | dst slot |
+| `0x100c` | `CAP_MUTATE` | new rights, new badge (`u64::MAX` keeps) |
+| `0x100d` | `CAP_ROTATE` | slot B |
+| `0x100e` | `CAP_DELETE` | — |
+| `0x1010` | `CAP_KIND` | slot to identify |
+
+### Notification badge
+
+- `SYS_NOTIFY` (15): `a0` Notification cap slot, `a1` bits (0 => bit 1). The
+  capability's `badge` is OR-accumulated on the Notification object.
+- `SYS_WAIT_NOTIFY` (16): `a0` Notification cap slot; if `a1` is non-zero it is
+  a user pointer receiving the accumulated badge alongside the returned pending
+  bits; both are cleared on consumption.
 
 ### Root methods (invoked on the Root capability, boot slot 1)
 
@@ -129,6 +143,7 @@ not match the cap). Kernel-root methods are invoked on the **Root capability**
 | 76 | `TCB_SET_DOMAIN` | tid, domain (0..15, 0xff = unrestricted) |
 | 77 | `TCB_GET_DOMAIN` | tid -> domain |
 | 78 | `SCHED_DOMAIN_SCHEDULE` | domain list ptr, count |
+| 79 | `TCB_PARENT_COMPAT` | on (0/1): enable/disable the legacy parentage control bypass (default on) |
 | 100 | `TCB_THREAD_CREATE` | entry, stack_top, arg |
 | 101 | `TCB_THREAD_PARK` | — |
 | 102 | `TCB_THREAD_UNPARK` | tid |
@@ -145,7 +160,7 @@ not match the cap). Kernel-root methods are invoked on the **Root capability**
 | 50 | `TCB_CREATE` | vspace cap slot, entry, stack, arg |
 | 53 | `TCB_SET_TLS` | tid, tls base |
 | 54 | `TCB_RESUME` | tid |
-| 55 | `TCB_SET_SPACE` | tid, vspace cap slot |
+| 55 | `TCB_SET_SPACE` | tid, vspace cap slot (or `u64::MAX` keep), cspace root CNode cap slot (or `u64::MAX` keep / 0 clear) |
 | 56 | `TCB_READ_REGS` | tid, out ptr, count (<= TRAP_WORDS) |
 | 57 | `TCB_WRITE_REGS` | tid, in ptr, count |
 | 58 | `TCB_GET_TLS` | tid -> tls base / `ERR_FAILED_LOOKUP` |
@@ -159,7 +174,16 @@ space, so the root task-lifecycle methods live in the 100..109 block (they used
 to be 16..25, colliding with `TCB_M_CAP_KILL..TCB_M_CAP_SET_SPACE` on a Tcb cap).
 
 `UNTYPED_CREATE` does not exist: all memory comes from the boot untyped
-(boot slot 2) via `UNTYPED_SPLIT` / `UNTYPED_RETYPE`.
+(boot slot 2) via `UNTYPED_SPLIT` / `UNTYPED_RETYPE` / `UNTYPED_RETYPE_INTO`.
+
+Root capability rights: read-only queries need `READ`; every other Root method
+needs `WRITE`. Cross-thread control authority is the parentage bypass (when
+`TCB_PARENT_COMPAT` is enabled) or a `WRITE` Tcb capability.
+
+Per-thread CSpace root: capability lookups resolve through the inline table
+unless `TCB_SET_SPACE` installed a CNode object as the task's CSpace root. If
+that CNode has a non-zero guard depth, slot words are decoded as
+`guard(depth bits) | index` over the low 32 bits of the invocation slot.
 
 ### Object-kind methods (the cap's kind must match)
 
@@ -179,6 +203,10 @@ to be 16..25, colliding with `TCB_M_CAP_KILL..TCB_M_CAP_SET_SPACE` on a Tcb cap)
 | Frame | 11 | `FRAME_UNMAP` | — |
 | Untyped | 10 | `UNTYPED_RETYPE` | byte offset, type (0 frame, 1 tcb, 2 schedcontext, 3 vspace, 4 endpoint, 5 notification, 6 reply, 7 cnode, 8 sharedpage, 9 irqhandler), frame size, numObjects |
 | Untyped | 11 | `UNTYPED_SPLIT` | offset, pages |
+| Untyped | 13 | `UNTYPED_REVOKE` | — |
+| Untyped | 14 | `UNTYPED_RETYPE_INTO` | ptr to u64[6] `[offset, type, fsize, count, dst_cnode_cap_slot, dst_offset]` |
+| CNode | 10..17 | `CNODE_COPY/MINT/GET/DELETE/REVOKE/MOVE/ROTATE/MUTATE` | CNode object methods |
+| CNode | 18 | `CNODE_SET_GUARD` | guard word, guard depth (0..=31 over the low 32-bit slot word) |
 | SchedContext | 10 | `SC_CONFIGURE` | budget, period |
 | SharedRegion | 10 | `REGION_MAP` | — |
 | SharedRegion | 11 | `REGION_PHYS` | — |

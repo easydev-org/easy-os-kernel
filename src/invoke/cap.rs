@@ -1,7 +1,7 @@
 //! `op()` arms for the cap subsystem (moved verbatim from syscall.rs).
 
 use crate::sched;
-use crate::error::{ERR_DELETE_FIRST, ERR_FAILED_LOOKUP, ERR_INVALID_CAPABILITY, ERR_INVALID_STATE, ERR_MISSING_CAPABILITY, ERR_OUT_OF_MEMORY, ERR_REVOKED};
+use crate::error::{ERR_DELETE_FIRST, ERR_FAILED_LOOKUP, ERR_INVALID_CAPABILITY, ERR_INVALID_STATE, ERR_MISSING_CAPABILITY, ERR_OUT_OF_MEMORY, ERR_RANGE_ERROR, ERR_REVOKED};
 use crate::syscall::*;
 
 pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Option<u64> {
@@ -9,9 +9,9 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
     Some(match code {
         OP_CAP_COUNT => {
             let mut n = 0u64;
-            let cap = sched::task_mut_ref(tid).caps.capacity();
+            let cap = sched::task_caps(tid).capacity();
             for slot in 0..cap {
-                if sched::task_mut_ref(tid).caps.get(slot).is_some() {
+                if sched::task_caps_mut(tid).get(slot).is_some() {
                     n += 1;
                 }
             }
@@ -29,9 +29,9 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             let any = id == u64::MAX;
             let mut found = ERR_FAILED_LOOKUP;
             let mut seen = 0usize;
-            let cap = sched::task_mut_ref(tid).caps.capacity();
+            let cap = sched::task_caps(tid).capacity();
             for slot in 0..cap {
-                if let Some(c) = sched::task_mut_ref(tid).caps.get(slot) {
+                if let Some(c) = sched::task_caps_mut(tid).get(slot) {
                     use crate::cap::ObjKind as K;
                     let m = match (tag, c.kind) {
                         (0, K::Endpoint(x)) => any || x == id,
@@ -79,7 +79,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             let slot = a0 as usize;
             // seL4 CNode_Delete: holding the cap is the authority (no extra
             // right beyond the cap itself), unlike operations the cap gates.
-            let (id, ok) = match  { sched::task_mut_ref(tid).caps.get(slot) } {
+            let (id, ok) = match  { sched::task_caps_mut(tid).get(slot) } {
                 Some(c) if c.kind != crate::cap::ObjKind::Empty => {
                     let id = match c.kind {
                         crate::cap::ObjKind::Endpoint(x)
@@ -109,24 +109,24 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         }
         OP_CAP_MOVE => {
             // a0 = src slot, a1 = dst slot in the caller's table.
-            let ok =  { sched::task_mut_ref(tid).caps.move_cap(a0 as usize, a1 as usize) };
+            let ok =  { sched::task_caps_mut(tid).move_cap(a0 as usize, a1 as usize) };
             if ok { a1 } else { ERR_INVALID_CAPABILITY }
         }
         OP_CAP_MUTATE => {
             // a0 = slot, a1 = new rights mask, a2 = new badge (u64::MAX keeps).
-            let cur =  { sched::task_mut_ref(tid).caps.get(a0 as usize) };
+            let cur =  { sched::task_caps_mut(tid).get(a0 as usize) };
             let badge = if a2 == u64::MAX { cur.map(|c| c.badge).unwrap_or(0) } else { a2 };
-            let ok =  { sched::task_mut_ref(tid).caps.mutate_cap(a0 as usize, crate::cap::Rights(a1 as u8), badge) };
+            let ok =  { sched::task_caps_mut(tid).mutate_cap(a0 as usize, crate::cap::Rights(a1 as u8), badge) };
             if ok { 0 } else { ERR_MISSING_CAPABILITY }
         }
         OP_CAP_ROTATE => {
             // a0 = slot A (the invoked cap), a1 = slot B.
-            let ok =  { sched::task_mut_ref(tid).caps.rotate_caps(a0 as usize, a1 as usize) };
+            let ok =  { sched::task_caps_mut(tid).rotate_caps(a0 as usize, a1 as usize) };
             if ok { 0 } else { ERR_INVALID_STATE }
         }
         OP_CAP_DERIVE => {
             // rdi = src slot, rsi = rights bits -> new slot (weaker) or ERR_*.
-            match  { sched::task_mut_ref(tid).caps.derive(a0 as usize, crate::cap::Rights(a1 as u8)) } {
+            match  { sched::task_caps_mut(tid).derive(a0 as usize, crate::cap::Rights(a1 as u8)) } {
                 Some(s) => s as u64,
                 None => ERR_MISSING_CAPABILITY,
             }
@@ -136,7 +136,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             // task tables (seL4 cteRevoke: descendants granted/copied to other
             // tasks are revoked too). Returns total count or ERR_*.
             let slot = a0 as usize;
-            let root_id =  { sched::task_mut_ref(tid).caps.cap_id_of(slot) };
+            let root_id =  { sched::task_caps_mut(tid).cap_id_of(slot) };
             if root_id == 0 { return Some(ERR_INVALID_CAPABILITY); }
             let n = crate::object::revoke_cap_subtree(root_id);
             if n == 0 { ERR_REVOKED } else { n as u64 }
@@ -153,7 +153,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             let rights = crate::cap::Rights(a2 as u8);
             let want_badge = a3;
             let dest = a4;
-            match  { sched::task_mut_ref(tid).caps.get(src) } {
+            match  { sched::task_caps_mut(tid).get(src) } {
                 // No amplification (rights ⊆ source) AND the source must carry
                 // GRANT to be handed to another task (seL4 rule).
                 Some(c) if c.rights.contains(rights)
@@ -162,11 +162,11 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                     && may_control(tid, target) => {
                     let badge = if want_badge != 0 { want_badge } else { c.badge };
                     if dest == u64::MAX || dest == 0 {
-                        match  { sched::task_mut_ref(target).caps.mint_from(c.kind, rights, badge, c.id) } {
+                        match  { sched::task_caps_mut(target).mint_from(c.kind, rights, badge, c.id) } {
                             Some(s) => s as u64,
                             None => ERR_OUT_OF_MEMORY,
                         }
-                    } else if sched::task_mut_ref(target).caps.mint_at(dest as usize, c.kind, rights, badge, c.id) {
+                    } else if sched::task_caps_mut(target).mint_at(dest as usize, c.kind, rights, badge, c.id) {
                         dest
                     } else {
                         ERR_DELETE_FIRST
@@ -177,7 +177,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         }
         OP_CAP_OBJID => {
             // rdi = cap slot -> the object id behind it (Endpoint/SharedPage/etc).
-            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Endpoint(x)
                     | crate::cap::ObjKind::SharedPage(x)
@@ -201,7 +201,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         OP_CAP_KIND => {
             // a0 = invoked cap slot (unused), a1 = slot to identify.
             use crate::cap::ObjKind;
-            match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+            match  { sched::task_caps_mut(tid).get(a1 as usize) } {
                 Some(c) => match c.kind {
                     ObjKind::Empty => 0,
                     ObjKind::Endpoint(_) => 1,
@@ -231,14 +231,14 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
             // a0 = CNode cap slot, a1 = caller's source cap slot, a2 = dst slot
             // in the CNode, a3 = rights mask. Copies a (weakened) cap into the
             // CNode; the new cap is a child in the global derivation tree.
-            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let cnode_id = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::WRITE) => x,
                     _ => return Some(ERR_INVALID_CAPABILITY),
                 },
                 None => return Some(ERR_INVALID_CAPABILITY),
             };
-            let src = match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+            let src = match  { sched::task_caps_mut(tid).get(a1 as usize) } {
                 Some(c) => c,
                 None => return Some(ERR_INVALID_CAPABILITY),
             };
@@ -256,14 +256,14 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         OP_CNODE_MINT => {
             // a0 = CNode cap slot, a1 = caller src cap slot, a2 = dst slot,
             // a3 = rights, a4 = badge override (0 keeps source badge).
-            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let cnode_id = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::WRITE) => x,
                     _ => return Some(ERR_INVALID_CAPABILITY),
                 },
                 None => return Some(ERR_INVALID_CAPABILITY),
             };
-            let src = match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+            let src = match  { sched::task_caps_mut(tid).get(a1 as usize) } {
                 Some(c) => c,
                 None => return Some(ERR_INVALID_CAPABILITY),
             };
@@ -282,7 +282,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         }
         OP_CNODE_GET => {
             // a0 = CNode cap slot, a1 = slot in the CNode -> object id (or ERR_*).
-            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let cnode_id = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::READ) => x,
                     _ => return Some(ERR_FAILED_LOOKUP),
@@ -319,7 +319,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         }
         OP_CNODE_DELETE => {
             // a0 = CNode cap slot, a1 = slot in the CNode -> 0 if deleted.
-            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let cnode_id = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::WRITE) => x,
                     _ => return Some(ERR_INVALID_CAPABILITY),
@@ -337,7 +337,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         }
         OP_CNODE_MOVE => {
             // a0 = CNode cap slot, a1 = src slot in the CNode, a2 = dst slot.
-            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let cnode_id = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::WRITE) => x,
                     _ => return Some(ERR_INVALID_CAPABILITY),
@@ -352,7 +352,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         }
         OP_CNODE_ROTATE => {
             // a0 = CNode cap slot, a1 = slot A in the CNode, a2 = slot B.
-            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let cnode_id = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::WRITE) => x,
                     _ => return Some(ERR_INVALID_CAPABILITY),
@@ -368,7 +368,7 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
         OP_CNODE_MUTATE => {
             // a0 = CNode cap slot, a1 = slot in the CNode, a2 = new rights,
             // a3 = new badge (0 keeps the current badge).
-            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let cnode_id = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::WRITE) => x,
                     _ => return Some(ERR_INVALID_CAPABILITY),
@@ -389,10 +389,28 @@ pub(crate) fn dispatch(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64
                 None => ERR_INVALID_CAPABILITY,
             }
         }
+        OP_CNODE_SET_GUARD => {
+            // a0 = CNode cap slot, a1 = guard word, a2 = guard depth (0..=63,
+            // 0 disables the guard). Requires WRITE on the CNode cap.
+            let cnode_id = match sched::task_caps(tid).get(a0 as usize) {
+                Some(c) => match c.kind {
+                    crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::WRITE) => x,
+                    _ => return Some(ERR_INVALID_CAPABILITY),
+                },
+                None => return Some(ERR_INVALID_CAPABILITY),
+            };
+            let depth = a2;
+            if depth > 31 { return Some(ERR_RANGE_ERROR); }
+            let guard = if depth == 0 { 0 } else { a1 & ((1u64 << (32 - depth)) - 1) };
+            match crate::object::cnode_table(cnode_id) {
+                Some(t) => { t.guard = guard; t.guard_depth = depth as u8; 0 }
+                None => ERR_INVALID_CAPABILITY,
+            }
+        }
         OP_CNODE_REVOKE => {
             // a0 = CNode cap slot, a1 = slot in the CNode: revoke that cap and its
             // derivation subtree across all tables (seL4 CNode_Revoke).
-            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let cnode_id = match  { sched::task_caps_mut(tid).get(a0 as usize) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::WRITE) => x,
                     _ => return Some(ERR_INVALID_CAPABILITY),

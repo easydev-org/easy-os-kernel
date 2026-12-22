@@ -121,6 +121,9 @@ pub(crate) struct Entry {
     pub(crate) reply_seq: u64,
     /// CNode object: heap-allocated capability table (null for other kinds).
     pub(crate) cnode: *mut crate::cap::CapTable,
+    /// Notification: pending signaler badge accumulator (seL4 notification
+    /// badge), ORed on Notify and consumed together with `pending`.
+    pub(crate) badge: u64,
 }
 
 pub(crate) const DEAD: Entry = Entry {
@@ -142,7 +145,7 @@ pub(crate) const DEAD: Entry = Entry {
     sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, va_slot: 0,
     reply_to: -1,
     reply_seq: 0,
-    cnode: core::ptr::null_mut(),
+    cnode: core::ptr::null_mut(), badge: 0,
 };
 
 /// The object table: a lazily-grown heap vector of Entry (id-indexed). This removes
@@ -431,7 +434,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                             live: true, ty: ObjType::Frame, frame: f, mmio_base: 0, mmio_len: 0,
                             pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
                             tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
-                            frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                            frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
                 }
@@ -450,7 +453,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                             live: true, ty: ObjType::VSpace, frame: 0, mmio_base: root, mmio_len: 0,
                             pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
                             tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
-                            frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                            frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
                 }
@@ -473,7 +476,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                             live: true, ty: ObjType::PageTable, frame, mmio_base: 0, mmio_len: 0,
                             pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
                             tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
-                            frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                            frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
                 }
@@ -491,7 +494,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                             live: true, ty: ObjType::Iommu, frame: root, mmio_base: 0, mmio_len: 0,
                             pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
                             tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
-                            frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                            frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
                 }
@@ -511,7 +514,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                             live: true, ty: ObjType::Ept, frame: root, mmio_base: 0, mmio_len: 0,
                             pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
                             tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
-                            frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                            frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                         return Some(OBJ_ID_BASE + (i as u64) + 1);
                     }
                 }
@@ -549,7 +552,7 @@ pub fn create_vcpu() -> Option<u64> {
                 (*objs())[i] = Entry {
                     live: true, ty: ObjType::Vcpu, frame: 0, mmio_base: h, mmio_len: 0,
                     pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -629,7 +632,7 @@ pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
                 let vslot = if ty == ObjType::SharedPage { alloc_va_slot() } else { 0 };
                 (*objs())[i] = Entry {
                     live: true, ty, frame, mmio_base, mmio_len,
-                    pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: vslot, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                    pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false, tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: vslot, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
                 if ty == ObjType::Endpoint {
                     if !ensure_epq(i) { free_obj_slot(i); return None; }
                     let q = alloc_ep_queue();

@@ -248,6 +248,16 @@ unsafe fn mmu_on_root(root: u64) {
         "msr mair_el1, {m}", "msr tcr_el1, {t}", "msr ttbr0_el1, {l}",
         "dsb sy", "isb", "ic iallu", "tlbi vmalle1", "dsb sy", "isb",
         "mrs x0, sctlr_el1", "bic x0, x0, #4", "bic x0, x0, #0x1000", "bic x0, x0, #2",
+        // PAN (SCTLR_EL1.SPAN=0 + SCTLR_EL1.PAN=1 where FEAT_PAN is present):
+        // the kernel never dereferences user VAs directly (all user copies go
+        // through probe_user_paddr), so privileged loads/stores to EL0 pages
+        // must fault. Probe ID_AA64MMFR1_EL1.PAN[23:20] first so the write to
+        // the PAN bit is a no-op on CPUs without the feature.
+        "mrs x1, id_aa64mmfr1_el1", "lsr x1, x1, #20", "and x1, x1, #0xf",
+        "cbz x1, 1f",
+        "bic x0, x0, #(1 << 23)", // SPAN=0: PAN applies at EL0 too
+        "orr x0, x0, #(1 << 22)", // PAN=1
+        "1:",
         "orr x0, x0, #1", "msr sctlr_el1, x0", "isb",
         m = in(reg) MAIR, t = in(reg) TCR, l = in(reg) root,
     );

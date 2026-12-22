@@ -112,6 +112,10 @@ pub struct Task {
     /// sel4bench, whose default Call/ReplyRecv threads have FPU disabled).
     pub fpu_disabled: bool,
     pub caps: CapTable,
+    /// seL4-style per-thread CSpace root: when non-zero, capability lookups
+    /// resolve through this CNode object instead of the inline `caps` table.
+    /// 0 means the legacy inline table is the CSpace root.
+    pub cspace: u64,
     // blocking state
     pub blk_ep: u64,
     pub blk_kind: u8, // 0 none, 1 send, 2 recv
@@ -263,6 +267,7 @@ impl Task {
             shared_vspace: false,
             fpu_disabled: false,
             caps: CapTable::new(),
+            cspace: 0,
             blk_ep: 0,
             blk_kind: 0,
             result: 0,
@@ -896,6 +901,36 @@ pub fn task_ref(i: usize) -> &'static Task {
 }
 pub fn task_mut_ref(i: usize) -> &'static mut Task {
     task_mut(i)
+}
+
+/// Capability table of task `i`: the per-thread CSpace root when one is set
+/// (seL4 TCB_SetSpace), otherwise the legacy inline table.
+pub fn task_caps(i: usize) -> &'static CapTable {
+    let t = task(i);
+    if t.cspace != 0 {
+        if let Some(c) = crate::object::cnode_table(t.cspace) {
+            return c;
+        }
+    }
+    &t.caps
+}
+
+/// Resolve a caller-supplied capability slot against task `i`'s CSpace root
+/// (applies the CSpace guard when the root is a configured CNode).
+pub fn cs_slot(i: usize, raw: u64) -> Option<usize> {
+    let root = task_caps(i);
+    if root.guard_depth == 0 { Some(raw as usize) } else { root.decode_slot(raw & 0xffff_ffff) }
+}
+
+/// Mutable variant of `task_caps`.
+pub fn task_caps_mut(i: usize) -> &'static mut CapTable {
+    let t = task_mut(i);
+    if t.cspace != 0 {
+        if let Some(c) = crate::object::cnode_table(t.cspace) {
+            return c;
+        }
+    }
+    &mut t.caps
 }
 
 /// Kernel stack size per task (bytes), and the number of frames it spans.
@@ -2502,7 +2537,7 @@ pub fn ap_scheduler_loop(core: usize) -> ! {
 pub fn revoke_object_everywhere(id: u64) -> usize {
     let mut n = 0;
     for i in 0..MAX_TASKS {
-        n += task_mut(i).caps.revoke_object(id);
+        n += task_caps_mut(i).revoke_object(id);
     }
     // Caps to the destroyed object may also live in CNode object tables.
      {

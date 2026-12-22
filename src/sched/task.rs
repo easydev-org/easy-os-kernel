@@ -403,6 +403,28 @@ pub fn set_tls_base(tid: usize, base: u64) {
     task_mut(tid).tls_base = base;
 }
 
+/// Install a CNode object id as task `tid`'s per-thread CSpace root (seL4
+/// TCB_SetSpace CSpace half). Validates that `cnode_id` is a live CNode.
+pub fn set_task_cspace(tid: usize, cnode_id: u64) -> bool {
+    if tid == 0 || tid >= MAX_TASKS || cnode_id == 0 { return false; }
+    if crate::object::cnode_table(cnode_id).is_none() { return false; }
+    let p = task(tid).pref_cpu as usize;
+    if p < crate::sched::MAX_CORES && p != crate::smp::this_cpu() && task(tid).state == ST_RUNNABLE {
+        let _ = crate::sched::remote_stall(Some(p));
+    }
+    let _l = crate::sync::SCHED.lock();
+    task_mut(tid).cspace = cnode_id;
+    true
+}
+
+/// Restore a task's legacy inline capability table as its CSpace root.
+pub fn clear_task_cspace(tid: usize) -> bool {
+    if tid == 0 || tid >= MAX_TASKS { return false; }
+    let _l = crate::sync::SCHED.lock();
+    task_mut(tid).cspace = 0;
+    true
+}
+
 /// Switch a task's address space to another VSpace root (page-table root).
 pub fn set_task_space(tid: usize, root: u64) {
     if tid == 0 || tid >= MAX_TASKS || root == 0 { return; }
@@ -428,7 +450,7 @@ pub const ROOT_CAP_SLOT: usize = 1;
 
 pub(crate) fn inherit_root_cap(t: &mut Task, parent: usize) {
     if parent == 0 || parent >= MAX_TASKS { return; }
-    if let Some(c) = task(parent).caps.find_root() {
+    if let Some(c) = task_caps(parent).find_root() {
         let _ = t.caps.mint_at(ROOT_CAP_SLOT, ObjKind::Root, c.rights, c.badge, c.id);
     }
 }
@@ -504,12 +526,12 @@ fn spawn_opts_parent(parent: usize, image: &[u8], run: bool) -> Option<usize> {
 }
 /// Grant a capability to a task's table (used at spawn for initial caps).
 pub fn give_cap(tid: usize, kind: ObjKind, rights: Rights, badge: u64) -> Option<usize> {
-    task_mut(tid).caps.mint(kind, rights, badge)
+    task_caps_mut(tid).mint(kind, rights, badge)
 }
 
 /// Grant a capability at an explicit slot (boot/ABI-fixed slots).
 pub fn give_cap_at(tid: usize, slot: usize, kind: ObjKind, rights: Rights, badge: u64) -> Option<usize> {
-    if task_mut(tid).caps.mint_at(slot, kind, rights, badge, 0) { Some(slot) } else { None }
+    if task_caps_mut(tid).mint_at(slot, kind, rights, badge, 0) { Some(slot) } else { None }
 }
 
 /// The address space root (PML4/satp root) of a task.

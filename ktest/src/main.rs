@@ -19,6 +19,26 @@ pub use harness::*;
 use core::panic::PanicInfo;
 
 #[no_mangle]
+pub extern "C" fn idle_thread(_arg: u64) -> ! {
+    unsafe { thread_park(); loop { sys0(SYS_YIELD); } }
+}
+
+/// Worker whose CSpace root is a guarded CNode: resolves the guarded slot
+/// encoding 0x5 << 60 | 7 through its own CSpace (CAP_OBJID on that slot) and
+/// publishes the object id in SHARED_BUF[2].
+#[no_mangle]
+pub extern "C" fn cspace_worker(_arg: u64) -> ! {
+    unsafe {
+        thread_park();
+        let enc: u64 = (0x5u64 << 28) | 7;
+        let id = invoke0(inv(enc, CAP_OBJID));
+        SHARED_BUF[2] = if is_err(id) { 0 } else { id };
+        SHARED_BUF[1] = 1;
+        loop { sys0(SYS_YIELD); }
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn echo_server_mem(_arg: u64) -> ! {
     unsafe {
         thread_park();

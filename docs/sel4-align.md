@@ -252,3 +252,26 @@ authority-model alignment with seL4 in the kernel repository, verified by
 - easyrt/server migration to the new bootinfo + Root-cap ABI: easyrt is done
   (`easy-os-easyrt` branch `sel4-align`); `easy-os-servers` still needs the
   adaptations tracked in kernel issue #27.
+
+## Stage 5: aarch64/riscv64 isolation notes
+
+- **aarch64 PAN/SMAP-class isolation**: the full kernel enables `SCTLR_EL1.PAN`
+  together with `SCTLR_EL1.SPAN=0` when `ID_AA64MMFR1_EL1.PAN` is non-zero
+  (`src/arch/aarch64/entry.rs`, `mmu_on_root`). The kernel never dereferences a
+  user virtual address directly: every user copy goes through
+  `probe_user_paddr` + an explicit physical (identity-mapped) load/store, so
+  privileged accesses to EL0 pages now fault on PAN-capable CPUs. On CPUs
+  without FEAT_PAN the same property rests on the page-table U/S bit and the
+  physical-alias copy path; `UAO` is not enabled (the kernel has no
+  unprivileged-access window).
+- **riscv64 S-mode / PMP / SBI boundary**: the full kernel runs in S-mode only
+  under firmware (OpenSBI) and in M-mode with `-bios none`. The SBI client
+  (`src/arch/riscv64/sbi.rs`) probes for `sbi_get_spec_version` at boot; when
+  present, timer/IPI programming goes through `sbi_set_timer`/`sbi_send_ipi`,
+  otherwise the kernel programs the CLINT directly. The M-mode path assumes the
+  kernel has full physical access (no PMP lockdown); a supervisor-only
+  deployment must have firmware configure PMP so kernel data/MMIO are in an
+  allowed region and user memory is only reachable through the MMU. Timer/IPI
+  and virtualization (H-extension) tests run in the `-bios none` M-mode path on
+  QEMU virt; S-mode + OpenSBI is limited to the SBI-available boot path and has
+  no PMP sandboxing of its own.
