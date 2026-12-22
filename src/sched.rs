@@ -37,7 +37,10 @@ unsafe fn arch_idle_irq() {
 }
 
 
-pub const MAX_TASKS: usize = 64;
+// Task slots (processes + threads across all zones). Real GTK/GIO/Xfce apps
+// spawn many helper threads (gdbus, GTask pool, glycin, async-io), so 64 was
+// exhausted as soon as several desktop components ran in one zone.
+pub const MAX_TASKS: usize = 256;
 pub const KSTACK: usize = 32768;
 
 pub const ST_UNUSED: u8 = 0;
