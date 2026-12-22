@@ -36,6 +36,31 @@ fn alloc_table() -> Option<u64> {
     Some(f)
 }
 
+/// Invalidate cached EPT translations for `root` on the current core
+/// (INVEPT single-context; seL4 uses INVEPT after EPT changes). Safe when VMX
+/// is not active: CR4.VMXE is checked first (INVEPT would #UD otherwise).
+pub fn invept(root: u64) {
+    if root == 0 { return; }
+    // check CR4.VMXE (bit 13)
+    let cr4: u64;
+    unsafe { core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nostack)) };
+    if cr4 & (1 << 13) == 0 { return; }
+    #[repr(C, align(16))]
+    struct InveptDesc { eptp: u64, reserved: u64 }
+    let d = InveptDesc { eptp: (root & 0x000f_ffff_ffff_f000) | (3 << 3) | 6, reserved: 0 };
+    let _: u64;
+    unsafe {
+        core::arch::asm!(
+            "invept {kind}, [{desc}]",
+            "setna {ok}",
+            kind = in(reg) 1u64, // 1 = single-context
+            desc = in(reg) &d,
+            ok = out(reg_byte) _,
+            options(nostack),
+        );
+    }
+}
+
 /// Allocate a zeroed EPT root (PML4) frame. Returns its physical address.
 pub fn create_root() -> Option<u64> { alloc_table() }
 
@@ -95,15 +120,14 @@ pub fn map(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
         let e = unsafe { core::ptr::read_volatile((pd as *mut u64).add(i2)) };
         if e & EPT_R != 0 { return false; }
         unsafe { core::ptr::write_volatile((pd as *mut u64).add(i2), (hpa & EPT_ADDR_MASK) | p | EPT_PS) };
+        invept(root);
         return true;
     }
     let pt = match ensure_child(pd, i2) { Some(t) => t, None => return false };
     let e = unsafe { core::ptr::read_volatile((pt as *mut u64).add(i1)) };
     if e & EPT_R != 0 { return false; }
     unsafe { core::ptr::write_volatile((pt as *mut u64).add(i1), (hpa & EPT_ADDR_MASK) | p) };
-    // If this GPA was previously mapped by a 2 MiB leaf in the same PD slot,
-    // the PT created above shadows it — report failure rather than silently
-    // losing the huge mapping.
+    invept(root);
     true
 }
 
@@ -125,12 +149,14 @@ pub fn unmap(root: u64, gpa: u64) -> bool {
     if e2 & EPT_R == 0 { return false; }
     if e2 & EPT_PS != 0 {
         unsafe { core::ptr::write_volatile((pd as *mut u64).add(i2), 0) };
+        invept(root);
         return true;
     }
     let pt = e2 & EPT_ADDR_MASK;
     let e1 = unsafe { core::ptr::read_volatile((pt as *mut u64).add(i1)) };
     if e1 & EPT_R == 0 { return false; }
     unsafe { core::ptr::write_volatile((pt as *mut u64).add(i1), 0) };
+    invept(root);
     true
 }
 
