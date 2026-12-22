@@ -6,7 +6,7 @@ authority-model alignment with seL4 in the kernel repository, verified by
 
 | target | accelerator | ktest |
 |---|---|---|
-| x86_64 | KVM | 873 PASS |
+| x86_64 | KVM | 874 PASS |
 | aarch64 | TCG (virt, secure=on) | 748 PASS |
 | riscv64 | TCG (virt) | 748 PASS |
 
