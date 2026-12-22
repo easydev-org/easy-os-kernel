@@ -150,57 +150,57 @@ pub fn init() {
         // second faulting task's frame overwrote the parked first task's frame and
         // it resumed with the wrong registers (issue #18, COW fork trap-frame
         // corruption). Each task's kernel stack is private (task.kstack_top).
-        IDT.0[14].set(isr_page_fault as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[13].set(isr_gp as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[8].set(isr_df as u64, crate::gdt::KCODE, 0x8E, 1);
+        IDT.0[14].set(isr_page_fault as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[13].set(isr_gp as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[8].set(isr_df as *const () as u64, crate::gdt::KCODE, 0x8E, 1);
         // User-fault delegation exceptions: #DE, #UD, #NM, #MF, #XM. Without
         // these, an unhandled vector falls into isr_spurious which iretq's back
         // to the same instruction (infinite spin, e.g. xgetbv #UD in glibc).
-        IDT.0[0].set(isr_de as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[6].set(isr_ud as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[7].set(isr_nm as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[16].set(isr_mf as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[19].set(isr_xm as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0].set(isr_de as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[6].set(isr_ud as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[7].set(isr_nm as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[16].set(isr_mf as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[19].set(isr_xm as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
         // Trap gate (0xEF) so IF stays set on entry: the timer must keep firing
         // even while a syscall runs (e.g. a task blocks in SYS_SLEEP and the CPU
         // idles). Preemption only happens on ring3 (checked in the tick handler),
         // so kernel syscall code is still never preempted.
-        IDT.0[0x80].set(isr_syscall as u64, crate::gdt::KCODE, 0xEF, 0);
-        IDT.0[0x20].set(isr_timer as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x80].set(isr_syscall as *const () as u64, crate::gdt::KCODE, 0xEF, 0);
+        IDT.0[0x20].set(isr_timer as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
         // TLB shootdown IPI (vector 0x30): flush the current space's TLB.
-        IDT.0[0x30].set(isr_tlb as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x40].set(isr_dev40 as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x41].set(isr_dev41 as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x42].set(isr_dev42 as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x43].set(isr_dev43 as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x44].set(isr_dev44 as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x45].set(isr_dev45 as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x46].set(isr_dev46 as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x47].set(isr_dev47 as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x48].set(isr_dev48 as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x49].set(isr_dev49 as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x4a].set(isr_dev4a as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x4b].set(isr_dev4b as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x4c].set(isr_dev4c as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x4d].set(isr_dev4d as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x4e].set(isr_dev4e as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x4f].set(isr_dev4f as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x50].set(isr_dev50 as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x51].set(isr_dev51 as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x52].set(isr_dev52 as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x53].set(isr_dev53 as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x54].set(isr_dev54 as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x55].set(isr_dev55 as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x56].set(isr_dev56 as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x57].set(isr_dev57 as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x58].set(isr_dev58 as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x59].set(isr_dev59 as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x5a].set(isr_dev5a as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x5b].set(isr_dev5b as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x5c].set(isr_dev5c as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x5d].set(isr_dev5d as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x5e].set(isr_dev5e as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x5f].set(isr_dev5f as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x30].set(isr_tlb as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x40].set(isr_dev40 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x41].set(isr_dev41 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x42].set(isr_dev42 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x43].set(isr_dev43 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x44].set(isr_dev44 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x45].set(isr_dev45 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x46].set(isr_dev46 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x47].set(isr_dev47 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x48].set(isr_dev48 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x49].set(isr_dev49 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x4a].set(isr_dev4a as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x4b].set(isr_dev4b as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x4c].set(isr_dev4c as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x4d].set(isr_dev4d as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x4e].set(isr_dev4e as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x4f].set(isr_dev4f as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x50].set(isr_dev50 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x51].set(isr_dev51 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x52].set(isr_dev52 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x53].set(isr_dev53 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x54].set(isr_dev54 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x55].set(isr_dev55 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x56].set(isr_dev56 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x57].set(isr_dev57 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x58].set(isr_dev58 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x59].set(isr_dev59 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x5a].set(isr_dev5a as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x5b].set(isr_dev5b as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x5c].set(isr_dev5c as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x5d].set(isr_dev5d as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x5e].set(isr_dev5e as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        IDT.0[0x5f].set(isr_dev5f as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
 
         // Catch-all: any vector not explicitly populated above gets a present
         // interrupt gate to isr_spurious, so a stray hardware interrupt (e.g. an
@@ -208,7 +208,7 @@ pub fn init() {
         // of raising a kernel #GP (selector/IDT error) that halts the machine.
         for v in 0..256usize {
             if IDT.0[v].flags & 0x80 == 0 {
-                IDT.0[v].set(isr_spurious as u64, crate::gdt::KCODE, 0x8E, 0);
+                IDT.0[v].set(isr_spurious as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
             }
         }
 
@@ -253,7 +253,7 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
                 // source; letting it call clock::tick() inflated guest time by
                 // ~30x under -smp 2 (and raced the non-atomic tick counter),
                 // breaking every guest sleep/timeout.
-                unsafe { crate::smp::lapic_eoi() };
+                 { crate::smp::lapic_eoi() };
                 let _ = sched::sc_tick(crate::clock::now());
                 sched::preempt(f.cs & 3 == 3);
                 return;
@@ -285,11 +285,11 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
             // A stall request may ride this IPI: if so, park the current user
             // task and reschedule away (we are in kernel context here).
             if crate::sched::service_stall_request(f.cs & 3 == 3) {
-                unsafe { crate::smp::lapic_eoi() };
+                 { crate::smp::lapic_eoi() };
                 crate::sched::preempt(true);
                 return;
             }
-            unsafe { crate::smp::lapic_eoi() };
+             { crate::smp::lapic_eoi() };
         }
         0x40..=0x5f => {
             // Device IRQ: GSI = vector - 0x40. Deliver to the Notification a
@@ -298,7 +298,7 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
             if let Some(nid) = crate::object::notification_for_irq(gsi) {
                 sched::notify(nid);
             }
-            unsafe { crate::smp::lapic_eoi() };
+             { crate::smp::lapic_eoi() };
         }
         14 => page_fault(f),
         0 | 6 | 7 | 16 | 19 => user_exception(f),
@@ -375,9 +375,9 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
             // Spurious/unexpected hardware vector (catch-all gate): acknowledge any
             // in-service LAPIC interrupt and return. Must not halt the machine.
             if f.cs & 3 == 3 {
-                unsafe { crate::smp::lapic_eoi() };
+                 { crate::smp::lapic_eoi() };
             } else {
-                unsafe { crate::smp::lapic_eoi() };
+                 { crate::smp::lapic_eoi() };
             }
         }
         v => {

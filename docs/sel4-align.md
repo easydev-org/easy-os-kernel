@@ -242,24 +242,13 @@ authority-model alignment with seL4 in the kernel repository, verified by
   device can only DMA within its domain's mapped HPAs.
 
 ## Remaining (not yet done)
-- ACPI IORT-based SMMU discovery on ARM servers (`arch/aarch64/acpi.rs`
-  `parse_iort()` walks RSDP -> XSDT/RSDT -> IORT SMMUv3 node as a fallback
-  when the device tree has no SMMU node); the register programming path is
-  verified on a scratch MMIO page in ktest (`iommu_plat_*`, `aio_plat_*`,
-  `rio_plat_*`), since QEMU virt has no emulated SMMUv3 attached.
-- IOMMU platform wiring / ACPI for aarch64/riscv64; stage-2 translation
-  object models are done on all three architectures (x86 EPT, aarch64 VTTBR_EL2,
-  riscv64 hgatp Sv39x4).
-- **IOMMU/VT-d/SMMU DMA objects** for device isolation.
-- Page-table frames now allocate from the kernel metadata static pool too on
-  all three architectures (TCBs, kernel stacks and page-table tables share the
-  4 MiB pool; frames outside the pool fall back to the PMM / emergency table).
-- VSpace_Map has both modes: implicit (builds and registers tables as
-  PageTable objects) and explicit (`VSPACE_M_EXPLICIT`, requires ring 3 to
-  install the leaf table via `VSPACE_M_ATTACH_PT`).
-- Architecture full bring-up parity for aarch64/riscv64: SBI timer/IPI calls
-  are implemented with runtime probe + CLINT fallback (QEMU `-bios none` uses
-  the M-mode CLINT path), and ACPI tables on ARM/RISC-V servers (QEMU virt
-  uses DT, parsed by `arch/*/acpi.rs`).
-- Update `easy-os-easyrt` / userland to the new bootinfo + Root-cap ABI
-  (kernel no longer honours the `0xffffffff` magic root slot).
+- Real hardware validation of the platform IOMMU register path (SMMUv3/riscv
+  IOMMU) and ACPI IORT on ARM servers: QEMU virt/microvm has no emulated
+  IOMMU, so the register programming is verified on a scratch MMIO page in
+  ktest (`iommu_plat_*`, `aio_plat_*`, `rio_plat_*`).
+- Follow-up engineering/ABI plan: see `docs/next-plan.md` (structured error
+  codes, module split, per-thread CSpace, notification badge, Root cap split,
+  Untyped_Retype destination).
+- easyrt/server migration to the new bootinfo + Root-cap ABI: easyrt is done
+  (`easy-os-easyrt` branch `sel4-align`); `easy-os-servers` still needs the
+  adaptations tracked in kernel issue #27.

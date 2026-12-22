@@ -198,16 +198,15 @@ pub fn parse(rsdp: u64) -> Option<Topology> {
         return None;
     }
     let rev = rd8(rsdp + 15);
-    let mut xsdt = 0u64;
-    if rev >= 2 {
+    let xsdt = if rev >= 2 {
         // ACPI 2.0+ RSDP: XSDT address is a 63-bit field at offset 24.
         let lo = rd32(rsdp + 24) as u64;
         let hi = rd32(rsdp + 28) as u64;
-        xsdt = lo | (hi << 32);
+        lo | (hi << 32)
     } else {
         // ACPI 1.0 RSDT address: a single 32-bit cell at offset 16.
-        xsdt = rd32(rsdp + 16) as u64;
-    }
+        rd32(rsdp + 16) as u64
+    };
     if xsdt == 0 {
         return None;
     }

@@ -124,7 +124,6 @@ pub fn enable_fpu() {
         if xsave_ok {
             cr4 |= 1 << 18; // OSXSAVE
         }
-        asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
         // EFER.NXE (bit 11): required before any PTE has bit 63 set. Every data
         // page mapped by the kernel carries PTE_NX unless EXEC was requested.
         {
@@ -146,6 +145,10 @@ pub fn enable_fpu() {
             cr0 |= 1 << 16; // CR0.WP
             asm!("mov cr0, {}", in(reg) cr0, options(nomem, nostack));
         }
+        // Write CR4 only after all feature bits (OSFXSR/OSXMMEXCPT/PGE/PCIDE/
+        // OSXSAVE/SMEP/SMAP/UMIP) are accumulated: the earlier write dropped the
+        // security bits (found by the unused-assignment warning).
+        asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
         if xsave_ok {
             // xsetbv: XCR0 = x87 (bit0) | SSE (bit1) | AVX (bit2).
             let lo: u32 = 0x7;
@@ -361,11 +364,11 @@ static TSC_HZ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::ne
 pub fn tsc_hz() -> u64 {
     let cached = TSC_HZ.load(Ordering::Relaxed);
     if cached != 0 { return cached; }
-    let (mut a, mut b, mut c, mut d): (u32, u32, u32, u32);
+    let (mut a, mut b, mut c, _d): (u32, u32, u32, u32);
     unsafe {
         asm!("push rbx", "cpuid", "mov {ebx:e}, ebx", "pop rbx",
             inout("eax") 0x15u32 => a, inout("ecx") 0u32 => c,
-            ebx = out(reg) b, out("edx") d);
+            ebx = out(reg) b, out("edx") _);
     }
     let mut hz = 0u64;
     if a != 0 && b != 0 && c != 0 {
@@ -374,8 +377,8 @@ pub fn tsc_hz() -> u64 {
     if hz == 0 {
         unsafe {
             asm!("push rbx", "cpuid", "mov {ebx:e}, ebx", "pop rbx",
-                inout("eax") 0x16u32 => a, inout("ecx") 0u32 => c,
-                ebx = out(reg) b, out("edx") d);
+                inout("eax") 0x16u32 => a, inout("ecx") 0u32 => _,
+                ebx = out(reg) _, out("edx") _);
         }
         let mhz = a & 0xffff;
         if mhz != 0 { hz = (mhz as u64) * 1_000_000; }

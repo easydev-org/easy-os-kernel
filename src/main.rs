@@ -1,4 +1,8 @@
 #![no_std]
+#![allow(bad_asm_style)]
+// Legacy helpers kept for the phase-3 module split (docs/next-plan.md);
+// the dead-code sweep happens when syscall.rs/object.rs are split.
+#![allow(dead_code)]
 #![no_main]
 
 extern crate alloc;
@@ -10,7 +14,7 @@ mod arch;
 // Arch modules re-exported at the crate root so crate::<name> still resolves
 // (they live under arch::<target> now).
 #[cfg(target_arch = "x86_64")]
-pub(crate) use arch::x86_64::{arch_asm, boot, acpi, ioapic, cpu, paging, percpu, smp, gdt, idt, timer, serial, user, vmx, vmm, platform};
+pub(crate) use arch::x86_64::{boot, acpi, ioapic, cpu, paging, percpu, smp, gdt, idt, timer, serial, user, vmm, platform};
 
 #[cfg(target_arch = "aarch64")]
 pub(crate) use arch::aarch64::{arch_asm, boot, acpi, ioapic, cpu, paging, percpu, smp, gdt, idt, timer, serial, user, vmx, vmm, platform};
@@ -30,8 +34,6 @@ mod object;
 mod pmm;
 mod pagetable;
 mod sched;
-use cap::{CapTable, ObjKind, Rights};
-use ipc::{Endpoint, Message};
 
 #[no_mangle]
 pub extern "C" fn kmain(start_info: u64) -> ! {
@@ -125,7 +127,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         cpu::SYSCALL_ENABLED.store(sc_ok, core::sync::atomic::Ordering::Relaxed);
         if sc_ok {
             extern "C" { fn syscall_entry(); }
-            cpu::init_syscall_msrs(syscall_entry as u64);
+            cpu::init_syscall_msrs(syscall_entry as *const () as u64);
         }
         serial::write_str("[mk] SYSCALL=");
         serial::write_u32(sc_ok as u32);

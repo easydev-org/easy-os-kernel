@@ -445,7 +445,7 @@ pub fn create() -> Option<u64> {
     vmwrite(VMCS_HOST_IDTR_BASE, idt_base);
     extern "C" { fn vmx_exit_trampoline(); }
     vmwrite(VMCS_HOST_RSP, host_stack_pa + HOST_STACK_SIZE as u64);
-    vmwrite(VMCS_HOST_RIP, vmx_exit_trampoline as u64);
+    vmwrite(VMCS_HOST_RIP, vmx_exit_trampoline as *const () as u64);
     vmwrite(VMCS_CTL_IOA, io_pa);
     vmwrite(VMCS_CTL_IOB, io_pa + 4096);
     vmwrite(VMCS_CTL_MSR, msr_pa);

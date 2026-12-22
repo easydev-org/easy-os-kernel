@@ -19,7 +19,7 @@ pub(crate) fn reset_eps() {}
 pub(crate) fn clear_queue_slot_pub(tid: usize, sender: bool) { clear_queue_slot(tid, sender) }
 fn clear_queue_slot(tid: usize, sender: bool) {
     if tid == 0 || tid >= MAX_TASKS { return; }
-    unsafe {
+     {
         if sender { task_mut(tid).queued_send_ep = NO_EP; }
         else { task_mut(tid).queued_recv_ep = NO_EP; }
     }
@@ -44,7 +44,7 @@ fn epq_at(i: usize) -> Option<&'static mut Endpoint> {
 /// endpoint aborts its waiters.
 pub fn abort_endpoint_waiters(q: &mut Endpoint) {
     let _l = crate::sync::sched_lock();
-    unsafe {
+     {
         while let Some(tid) = q.senders.pop() {
             clear_queue_slot(tid, true);
             if tid < MAX_TASKS {
@@ -78,7 +78,7 @@ pub fn abort_endpoint_waiters(q: &mut Endpoint) {
 /// never scan all endpoints (issue #21).
 pub(crate) fn dequeue_from_eps(tid: usize) {
     if tid == 0 || tid >= MAX_TASKS { return; }
-    unsafe {
+     {
         let t = task_mut(tid);
         let se = t.queued_send_ep;
         if se != NO_EP {
@@ -508,7 +508,7 @@ pub fn call(tid: usize, send_ep: u64, reply_ep: u64, msg: Msg) -> u64 {
 /// and delivered; false if there was no pending call to reply to.
 pub fn reply(tid: usize, word: u64) -> bool {
     let mut msg = Msg::one(word);
-    let mut target: i16 = -1;
+    let target: i16;
     {
         let _l = crate::sync::sched_lock();
         let t = task_mut(tid);
@@ -1052,7 +1052,7 @@ pub fn wake_sleepers() {
             }
             let se = t.queued_send_ep;
             if se != NO_EP {
-                unsafe { if let Some(q) = epq_at(se as usize) { q.senders.remove(i); } }
+                 if let Some(q) = epq_at(se as usize) { q.senders.remove(i); }
                 t.queued_send_ep = NO_EP;
             }
             t.state = ST_RUNNABLE;
@@ -1155,7 +1155,7 @@ fn alloc_task_slot_locked() -> Option<usize> {
 pub fn thread_create(parent: usize, entry: u64, stack_top: u64, arg: u64) -> Option<usize> {
     let _l = crate::sync::SCHED.lock();
     let parent_cr3 = task(parent).cr3;
-    let parent_pcid = task(parent).pcid;
+    let _parent_pcid = task(parent).pcid;
     if parent_cr3 == 0 { return None; }
     let tid = alloc_task_slot_locked()?;
     let t = task_mut(tid);
@@ -1282,7 +1282,7 @@ pub(crate) fn inherit_root_cap(t: &mut Task, parent: usize) {
 }
 
 pub fn spawn_from_segments(parent: usize, entry: u64, stack_top: u64, segs: &[Seg]) -> Option<usize> {
-    let (pml4) = crate::user::build_from_segments(segs, stack_top)?;
+    let pml4 = crate::user::build_from_segments(segs, stack_top)?;
     let _l = crate::sync::SCHED.lock();
     let tid = alloc_task_slot_locked()?;
     let t = task_mut(tid);

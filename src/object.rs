@@ -166,14 +166,14 @@ static mut OBJS: Option<alloc::vec::Vec<Entry>> = None;
 #[inline]
 fn objs() -> &'static mut alloc::vec::Vec<Entry> {
     unsafe {
-        if OBJS.is_none() {
+        if (*core::ptr::addr_of!(OBJS)).is_none() {
             let mut v = alloc::vec::Vec::with_capacity(MAX_OBJ);
             for _ in 0..MAX_OBJ {
                 v.push(DEAD);
             }
             OBJS = Some(v);
         }
-        OBJS.as_mut().unwrap()
+        (*core::ptr::addr_of_mut!(OBJS)).as_mut().unwrap()
     }
 }
 
@@ -285,12 +285,12 @@ static mut EPQ: Option<alloc::vec::Vec<*mut crate::sched::Endpoint>> = None;
 
 fn epq() -> &'static mut alloc::vec::Vec<*mut crate::sched::Endpoint> {
     unsafe {
-        if EPQ.is_none() {
+        if (*core::ptr::addr_of!(EPQ)).is_none() {
             let mut v = alloc::vec::Vec::with_capacity(MAX_OBJ);
             for _ in 0..MAX_OBJ { v.push(core::ptr::null_mut()); }
             EPQ = Some(v);
         }
-        EPQ.as_mut().unwrap()
+        (*core::ptr::addr_of_mut!(EPQ)).as_mut().unwrap()
     }
 }
 
@@ -322,7 +322,6 @@ fn alloc_ep_queue() -> *mut crate::sched::Endpoint {
 fn free_ep_queue(p: *mut crate::sched::Endpoint) {
     if p.is_null() { return; }
     unsafe {
-        core::ptr::drop_in_place(p);
         alloc::alloc::dealloc(p as *mut u8, core::alloc::Layout::new::<crate::sched::Endpoint>());
     }
 }
@@ -336,12 +335,12 @@ static mut REGION_FRAMES: Option<alloc::vec::Vec<alloc::vec::Vec<u64>>> = None;
 #[inline]
 fn rframes() -> &'static mut alloc::vec::Vec<alloc::vec::Vec<u64>> {
     unsafe {
-        if REGION_FRAMES.is_none() {
+        if (*core::ptr::addr_of!(REGION_FRAMES)).is_none() {
             let mut v = alloc::vec::Vec::with_capacity(MAX_OBJ);
             for _ in 0..MAX_OBJ { v.push(alloc::vec::Vec::new()); }
             REGION_FRAMES = Some(v);
         }
-        REGION_FRAMES.as_mut().unwrap()
+        (*core::ptr::addr_of_mut!(REGION_FRAMES)).as_mut().unwrap()
     }
 }
 
@@ -349,12 +348,12 @@ fn rframes() -> &'static mut alloc::vec::Vec<alloc::vec::Vec<u64>> {
 #[inline]
 fn ubits() -> &'static mut alloc::vec::Vec<alloc::vec::Vec<u64>> {
     unsafe {
-        if UNTYPED_BITS.is_none() {
+        if (*core::ptr::addr_of!(UNTYPED_BITS)).is_none() {
             let mut v = alloc::vec::Vec::with_capacity(MAX_OBJ);
             for _ in 0..MAX_OBJ { v.push(alloc::vec::Vec::new()); }
             UNTYPED_BITS = Some(v);
         }
-        UNTYPED_BITS.as_mut().unwrap()
+        (*core::ptr::addr_of_mut!(UNTYPED_BITS)).as_mut().unwrap()
     }
 }
 
@@ -374,8 +373,8 @@ static mut NEXT_VA_SLOT: u32 = 1; // 0 reserved as "none"
 static mut FREE_VA_SLOTS: Option<alloc::vec::Vec<u32>> = None;
 fn alloc_va_slot() -> u32 {
     unsafe {
-        if FREE_VA_SLOTS.is_none() { FREE_VA_SLOTS = Some(alloc::vec::Vec::new()); }
-        if let Some(f) = FREE_VA_SLOTS.as_mut() {
+        if (*core::ptr::addr_of!(FREE_VA_SLOTS)).is_none() { FREE_VA_SLOTS = Some(alloc::vec::Vec::new()); }
+        if let Some(f) = (*core::ptr::addr_of_mut!(FREE_VA_SLOTS)).as_mut() {
             if let Some(v) = f.pop() { return v; }
         }
         let v = NEXT_VA_SLOT; NEXT_VA_SLOT = NEXT_VA_SLOT.wrapping_add(1);
@@ -385,14 +384,14 @@ fn alloc_va_slot() -> u32 {
 fn free_va_slot(v: u32) {
     if v == 0 { return; }
     unsafe {
-        if FREE_VA_SLOTS.is_none() { FREE_VA_SLOTS = Some(alloc::vec::Vec::new()); }
-        if let Some(f) = FREE_VA_SLOTS.as_mut() { f.push(v); }
+        if (*core::ptr::addr_of!(FREE_VA_SLOTS)).is_none() { FREE_VA_SLOTS = Some(alloc::vec::Vec::new()); }
+        if let Some(f) = (*core::ptr::addr_of_mut!(FREE_VA_SLOTS)).as_mut() { f.push(v); }
     }
 }
 /// The unique VA slot of a live SharedPage (used by PAGE_MAP).
 pub fn shared_va_slot(id: u64) -> Option<u32> {
     let i = idx(id)?;
-    unsafe {
+     {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::SharedPage {
             Some((*objs())[i].va_slot)
         } else { None }
@@ -402,7 +401,7 @@ pub fn shared_va_slot(id: u64) -> Option<u32> {
 /// The unique VA slot of a live SharedRegion (used by the mapping code).
 pub fn region_va_slot(id: u64) -> Option<u32> {
     let i = idx(id)?;
-    unsafe {
+     {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::SharedRegion {
             Some((*objs())[i].va_slot)
         } else { None }
@@ -417,7 +416,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
             // A fresh zeroed 4 KiB Frame owned by this object (freed on destroy).
             let f = pmm::alloc_frame()?;
             unsafe { core::ptr::write_bytes(f as *mut u8, 0, pmm::FRAME_SIZE) };
-            unsafe {
+             {
                 reserve_one_obj();
                 for i in FreeObjSlots::new() {
                     if !(*objs())[i].live {
@@ -436,7 +435,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
         ObjType::VSpace => {
             // A fresh page-table root (destroy frees the tables via free_user_space).
             let root = crate::arch::new_kernel_space();
-            unsafe {
+             {
                 reserve_one_obj();
                 for i in FreeObjSlots::new() {
                     if !(*objs())[i].live {
@@ -459,7 +458,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
         ObjType::IrqHandler => create_full(ObjType::IrqHandler, 0, 0),
         ObjType::PageTable => {
             let frame = crate::pagetable::alloc_table_frame()?;
-            unsafe {
+             {
                 reserve_one_obj();
                 for i in FreeObjSlots::new() {
                     if !(*objs())[i].live {
@@ -477,7 +476,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
         }
         ObjType::Iommu => {
             let root = crate::vmm::iommu_create()?;
-            unsafe {
+             {
                 reserve_one_obj();
                 for i in FreeObjSlots::new() {
                     if !(*objs())[i].live {
@@ -497,7 +496,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
             // EPT root table: a zeroed PMM frame; lower tables are allocated
             // on demand by ept::map. Freed by destroy() (ept::destroy_root).
             let root = crate::vmm::ept_create()?;
-            unsafe {
+             {
                 reserve_one_obj();
                 for i in FreeObjSlots::new() {
                     if !(*objs())[i].live {
@@ -519,7 +518,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                 if let Some(i) = idx(id) {
                     let t = alloc::boxed::Box::new(crate::cap::CapTable::new());
                     let ptr = alloc::boxed::Box::into_raw(t);
-                    unsafe { (*objs())[i].cnode = ptr; }
+                     { (*objs())[i].cnode = ptr; }
                     return Some(id);
                 }
                 let _ = destroy(id);
@@ -536,7 +535,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
 pub fn create_vcpu() -> Option<u64> {
     let h = crate::vmm::create()?;
     let _bkl = crate::sync::BKL.lock();
-    unsafe {
+     {
         reserve_one_obj();
         for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
@@ -554,7 +553,7 @@ pub fn create_vcpu() -> Option<u64> {
 /// The kernel Vcpu handle behind a Vcpu object id.
 pub fn vcpu_handle(id: u64) -> Option<u64> {
     match idx(id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::Vcpu {
                 Some((*objs())[i].mmio_base)
             } else { None }
@@ -580,7 +579,7 @@ static NOTIFY_LOCK: crate::sync::SpinLock = crate::sync::SpinLock::new();
 
 fn entry(id: u64) -> Option<&'static mut Entry> {
     let i = idx(id)?;
-    unsafe {
+     {
         if (*objs())[i].live {
             Some(&mut (*objs())[i])
         } else {
@@ -626,7 +625,7 @@ pub fn bind_notification_tcb(notif_id: u64, tid: i16) -> bool {
             // bound to at most one TCB, which the single bound_tcb field already
             // enforces per notification).
             if tid >= 0 {
-                unsafe {
+                 {
                     for i in 0..objs().len() {
                         if (*objs())[i].live && (*objs())[i].ty == ObjType::Notification
                             && (*objs())[i].bound_tcb == tid
@@ -648,7 +647,7 @@ pub fn bind_notification_tcb(notif_id: u64, tid: i16) -> bool {
 pub fn notification_bound_to(tid: i16) -> Option<u64> {
     if tid < 0 { return None; }
     let _l = NOTIFY_LOCK.lock();
-    unsafe {
+     {
         for i in 0..objs().len() {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::Notification
                 && (*objs())[i].bound_tcb == tid
@@ -696,7 +695,7 @@ pub fn try_consume_nonzero(id: u64) -> Option<u64> {
 pub fn create_irq_handler(irq: u8) -> Option<u64> {
     let id = create(ObjType::IrqHandler)?;
     let i = idx(id)?;
-    unsafe {
+     {
         (*objs())[i].irq = irq;
         (*objs())[i].waiter = -1;
         (*objs())[i].bound_tcb = -1;
@@ -707,7 +706,7 @@ pub fn create_irq_handler(irq: u8) -> Option<u64> {
 /// The IRQ line an IRQHandler object controls (255 if not a live handler).
 pub fn irq_of_handler(id: u64) -> u8 {
     match idx(id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler { (*objs())[i].irq } else { 255 }
         },
         None => 255,
@@ -721,7 +720,7 @@ pub fn bind_irq_via_handler(handler_id: u64, notif_id: u64) -> bool {
     let irq = irq_of_handler(handler_id);
     if irq == 255 { return false; }
     match idx(notif_id) {
-        Some(ni) => unsafe {
+        Some(ni) =>  {
             if !(*objs())[ni].live || (*objs())[ni].ty != ObjType::Notification { return false; }
             // Detach any other notification already bound to this IRQ.
             for i in 0..objs().len() {
@@ -741,7 +740,7 @@ pub fn bind_irq_via_handler(handler_id: u64, notif_id: u64) -> bool {
 /// Unbind a Notification from its IRQ (seL4 IRQHandler_UnbindNotification).
 pub fn unbind_notification_irq(notif_id: u64) -> bool {
     match idx(notif_id) {
-        Some(ni) => unsafe {
+        Some(ni) =>  {
             if (*objs())[ni].live && (*objs())[ni].ty == ObjType::Notification {
                 (*objs())[ni].irq = 255;
                 true
@@ -797,7 +796,7 @@ pub fn clear_waiter_if(id: u64, tid: i16) {
 /// Bind IRQ `irq` to notification `id`. Returns true on success.
 /// Find the notification object bound to `irq` (for IRQ delivery in the kernel).
 pub fn notification_for_irq(irq: u8) -> Option<u64> {
-    unsafe {
+     {
         for i in 0..objs().len() {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::Notification && (*objs())[i].irq == irq {
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
@@ -815,47 +814,6 @@ pub fn notification_for_irq(irq: u8) -> Option<u64> {
 #[inline]
 fn max_alloc_pages() -> usize {
     (pmm::ram_top() / pmm::FRAME_SIZE as u64) as usize
-}
-
-pub fn create_untyped(pages: usize) -> Option<u64> {
-    if pages == 0 || pages > max_alloc_pages() {
-        return None;
-    }
-    // seL4-style untyped alignment: a power-of-two-sized untyped is itself
-    // aligned to its size (up to 16 MiB, so a 512-page = 2 MiB untyped starts on
-    // a 2 MiB boundary and can back 2 MiB large Frame objects). Non-power-of-two
-    // sizes stay 4 KiB aligned.
-    let align = if pages.is_power_of_two() && pages <= 4096 {
-        (pages as u64) * pmm::FRAME_SIZE as u64
-    } else {
-        pmm::FRAME_SIZE as u64
-    };
-    let base = pmm::alloc_contiguous_aligned(pages, align)?;
-    if base == 0 {
-        return None;
-    }
-    unsafe { core::ptr::write_bytes(base as *mut u8, 0, pages * pmm::FRAME_SIZE) };
-    unsafe {
-        reserve_one_obj();
-        for i in FreeObjSlots::new() {
-            if !(*objs())[i].live {
-                (*ubits())[i] = alloc::vec![0u64; (pages + 63) / 64];
-                (*objs())[i] = Entry {
-                    live: true,
-                    ty: ObjType::Untyped,
-                    frame: base,
-                    mmio_base: 0,
-                    mmio_len: (pages * pmm::FRAME_SIZE) as u64,
-                    pending: 0,
-                    waiter: -1, bound_tcb: -1,
-                    irq: 255,
-                    from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
-                return Some(OBJ_ID_BASE + (i as u64) + 1);
-            }
-        }
-    }
-    None
 }
 
 /// The boot untyped: the single Untyped object covering all RAM the kernel
@@ -900,7 +858,7 @@ pub fn boot_untyped_id() -> u64 { unsafe { BOOT_UNTYPED_ID } }
 /// (base, total bytes) of an untyped region, or None.
 pub fn untyped_info(id: u64) -> Option<(u64, u64)> {
     match idx(id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::Untyped {
                 Some(((*objs())[i].frame, (*objs())[i].mmio_len))
             } else {
@@ -958,7 +916,7 @@ pub fn untyped_retype_frame_sized(untyped_id: u64, offset: u64, size: u64) -> Op
         // previous owner is readable by the new capability holder.
         core::ptr::write_bytes(phys as *mut u8, 0, size as usize);
     }
-    unsafe {
+     {
         reserve_one_obj();
         for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
@@ -983,7 +941,7 @@ pub fn untyped_retype_frame_sized(untyped_id: u64, offset: u64, size: u64) -> Op
 /// Size in bytes of a Frame object (4096 for non-Frame / unknown).
 pub fn frame_size(id: u64) -> u64 {
     match idx(id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::Frame {
                 let sz = (*objs())[i].frame_size;
                 if sz == 0 { FRAME_SIZE_SMALL } else { sz }
@@ -996,7 +954,7 @@ pub fn frame_size(id: u64) -> u64 {
 /// (physical base) of a Frame object, or None.
 pub fn frame_info(id: u64) -> Option<u64> {
     match idx(id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::Frame {
                 Some((*objs())[i].frame)
             } else {
@@ -1022,7 +980,7 @@ pub fn untyped_retype_region(untyped_id: u64, offset: u64, pages: usize) -> Opti
     let uidx = idx(untyped_id)?;
     let first = (offset / pmm::FRAME_SIZE as u64) as usize;
     // Reserve all `pages` pages; refuse if any is already subdivided.
-    unsafe {
+     {
         for p in 0..pages {
             let pg = first + p;
             if pg / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][pg / 64] >> (pg % 64)) & 1 != 0 {
@@ -1036,7 +994,7 @@ pub fn untyped_retype_region(untyped_id: u64, offset: u64, pages: usize) -> Opti
     }
     let phys = base + offset;
     unsafe { core::ptr::write_bytes(phys as *mut u8, 0, bytes as usize) };
-    unsafe {
+     {
         reserve_one_obj();
         for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
@@ -1107,7 +1065,7 @@ fn retype_metadata_obj(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64>
     }
     let uidx = idx(untyped_id)?;
     let page = (offset / pmm::FRAME_SIZE as u64) as usize;
-    unsafe {
+     {
         if page / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][page / 64] >> (page % 64)) & 1 != 0 {
             return None;
         }
@@ -1128,7 +1086,7 @@ fn retype_metadata_obj(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64>
         if first + kpages > (*ubits())[uidx].len() * 64 {
             return None;
         }
-        unsafe {
+         {
             for p in 0..kpages {
                 let pg = first + p;
                 if pg / 64 >= (*ubits())[uidx].len()
@@ -1144,7 +1102,7 @@ fn retype_metadata_obj(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64>
             core::ptr::write_bytes(kstack as *mut u8, 0, kpages * pmm::FRAME_SIZE);
         }
     }
-    unsafe {
+     {
         reserve_one_obj();
         for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
@@ -1180,7 +1138,7 @@ pub fn untyped_retype_sched_context(untyped_id: u64, offset: u64) -> Option<u64>
 /// Set a TCB object's entry/stack (seL4 TCB_Configure).
 pub fn tcb_configure(tcb_id: u64, entry: u64, stack: u64) -> bool {
     match idx(tcb_id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb {
                 (*objs())[i].tcb_entry = entry;
                 (*objs())[i].tcb_stack = stack;
@@ -1194,7 +1152,7 @@ pub fn tcb_configure(tcb_id: u64, entry: u64, stack: u64) -> bool {
 /// Physical base of the kernel stack owned by a TCB object (0 if none).
 pub fn tcb_kstack(tcb_id: u64) -> u64 {
     match idx(tcb_id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb { (*objs())[i].tcb_kstack } else { 0 }
         },
         None => 0,
@@ -1204,7 +1162,7 @@ pub fn tcb_kstack(tcb_id: u64) -> u64 {
 /// (entry, stack) of a configured TCB object.
 pub fn tcb_config(tcb_id: u64) -> Option<(u64, u64)> {
     match idx(tcb_id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb {
                 Some(((*objs())[i].tcb_entry, (*objs())[i].tcb_stack))
             } else { None }
@@ -1216,7 +1174,7 @@ pub fn tcb_config(tcb_id: u64) -> Option<(u64, u64)> {
 /// Task tid bound to a Tcb object (-1 if unbound / not a Tcb).
 pub fn tcb_bound_tid(tcb_id: u64) -> i16 {
     match idx(tcb_id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb { (*objs())[i].tcb_tid } else { -1 }
         },
         None => -1,
@@ -1226,7 +1184,7 @@ pub fn tcb_bound_tid(tcb_id: u64) -> i16 {
 /// Record the scheduler task id associated with a TCB object.
 pub fn tcb_set_tid(tcb_id: u64, tid: i16) {
     if let Some(i) = idx(tcb_id) {
-        unsafe {
+         {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb {
                 (*objs())[i].tcb_tid = tid;
             }
@@ -1237,7 +1195,7 @@ pub fn tcb_set_tid(tcb_id: u64, tid: i16) {
 /// Set a SchedContext object's budget/period (seL4 SC_Configure).
 pub fn sc_configure(sc_id: u64, budget: u64, period: u64) -> bool {
     match idx(sc_id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext
                 && (*objs())[i].sc_tcb < 0
             {
@@ -1259,7 +1217,7 @@ pub fn sc_configure(sc_id: u64, budget: u64, period: u64) -> bool {
 pub fn sc_add_refill(sc_id: u64, budget: u64, period: u64) -> bool {
     if budget == 0 || period == 0 { return false; }
     match idx(sc_id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext
                 && (*objs())[i].sc_tcb < 0
             {
@@ -1278,7 +1236,7 @@ pub fn sc_add_refill(sc_id: u64, budget: u64, period: u64) -> bool {
 /// `count` are zero.
 pub fn sc_refills(sc_id: u64) -> Option<([(u64, u64); MAX_SC_REFILL], usize)> {
     match idx(sc_id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext {
                 Some(((*objs())[i].sc_refill, (*objs())[i].sc_refill_n as usize))
             } else { None }
@@ -1291,7 +1249,7 @@ pub fn sc_refills(sc_id: u64) -> Option<([(u64, u64); MAX_SC_REFILL], usize)> {
 /// SC and fall back to the task's cached single budget/period.)
 pub fn sc_live(sc_id: u64) -> bool {
     match idx(sc_id) {
-        Some(i) => unsafe { (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext },
+        Some(i) =>  { (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext },
         None => false,
     }
 }
@@ -1300,7 +1258,7 @@ pub fn sc_live(sc_id: u64) -> bool {
 /// the SC is already bound to a different task.
 pub fn sc_bind(sc_id: u64, tid: usize) -> bool {
     match idx(sc_id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext {
                 let cur = (*objs())[i].sc_tcb;
                 if cur >= 0 && cur as usize != tid { return false; }
@@ -1320,7 +1278,7 @@ pub fn sc_bind(sc_id: u64, tid: usize) -> bool {
 pub fn release_task_objects(tid: usize) {
     if tid == 0 || tid >= crate::sched::MAX_TASKS { return; }
     let t = tid as i16;
-    unsafe {
+     {
         for i in 0..objs().len() {
             if !(*objs())[i].live { continue; }
             match (*objs())[i].ty {
@@ -1348,7 +1306,7 @@ pub fn release_task_objects(tid: usize) {
 /// names `tid`). Returns the SC object id that was unbound, or 0.
 pub fn sc_unbind_task(tid: usize) -> u64 {
     if tid == 0 || tid >= crate::sched::MAX_TASKS { return 0; }
-    unsafe {
+     {
         for i in 0..objs().len() {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext
                 && (*objs())[i].sc_tcb == tid as i16
@@ -1363,7 +1321,7 @@ pub fn sc_unbind_task(tid: usize) -> u64 {
 /// Task tid an SC object is bound to (-1 = unbound / not an SC).
 pub fn sc_bound_task(sc_id: u64) -> i16 {
     match idx(sc_id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext {
                 (*objs())[i].sc_tcb
             } else { -1 }
@@ -1375,7 +1333,7 @@ pub fn sc_bound_task(sc_id: u64) -> i16 {
 /// (budget, period) of a SchedContext object.
 pub fn sc_config(sc_id: u64) -> Option<(u64, u64)> {
     match idx(sc_id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext {
                 Some(((*objs())[i].sc_budget, (*objs())[i].sc_period))
             } else { None }
@@ -1395,7 +1353,7 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
     }
     let uidx = idx(untyped_id)?;
     let page = (offset / pmm::FRAME_SIZE as u64) as usize;
-    unsafe {
+     {
         if page / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][page / 64] >> (page % 64)) & 1 != 0 {
             return None;
         }
@@ -1404,7 +1362,7 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
     // A new, zeroed page-table root for this VSpace (identity low map so kernel is
     // reachable if it's ever loaded; user mappings go above 1 GiB).
     let root = crate::arch::new_kernel_space();
-    unsafe {
+     {
         reserve_one_obj();
         for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
@@ -1431,16 +1389,16 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
 /// and zeroed; destroying the object later clears the bitmap page again
 /// (Untyped_Revoke / destroy reclaim path).
 pub fn untyped_retype_pagetable(untyped_id: u64, offset: u64) -> Option<u64> {
-    let (base, len) = untyped_info(untyped_id)?;
+    let (_base, len) = untyped_info(untyped_id)?;
     if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len { return None; }
     let uidx = idx(untyped_id)?;
     let page = (offset / pmm::FRAME_SIZE as u64) as usize;
-    unsafe {
+     {
         if page / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][page / 64] >> (page % 64)) & 1 != 0 { return None; }
         (*ubits())[uidx][page / 64] |= 1 << (page % 64);
     }
     let frame = crate::pagetable::alloc_table_frame()?;
-    unsafe {
+     {
         reserve_one_obj();
         for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
@@ -1458,16 +1416,16 @@ pub fn untyped_retype_pagetable(untyped_id: u64, offset: u64) -> Option<u64> {
 }
 
 pub fn untyped_retype_iommu(untyped_id: u64, offset: u64) -> Option<u64> {
-    let (base, len) = untyped_info(untyped_id)?;
+    let (_base, len) = untyped_info(untyped_id)?;
     if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len { return None; }
     let uidx = idx(untyped_id)?;
     let page = (offset / pmm::FRAME_SIZE as u64) as usize;
-    unsafe {
+     {
         if page / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][page / 64] >> (page % 64)) & 1 != 0 { return None; }
         (*ubits())[uidx][page / 64] |= 1 << (page % 64);
     }
     let root = crate::vmm::iommu_create()?;
-    unsafe {
+     {
         reserve_one_obj();
         for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
@@ -1487,16 +1445,16 @@ pub fn untyped_retype_iommu(untyped_id: u64, offset: u64) -> Option<u64> {
 pub fn untyped_retype_ept(untyped_id: u64, offset: u64) -> Option<u64> {
     // Reserve one untyped page as the Ept object's backing slot, then allocate
     // the EPT root table (like VSpace/NOTIF) from PMM.
-    let (base, len) = untyped_info(untyped_id)?;
+    let (_base, len) = untyped_info(untyped_id)?;
     if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len { return None; }
     let uidx = idx(untyped_id)?;
     let page = (offset / pmm::FRAME_SIZE as u64) as usize;
-    unsafe {
+     {
         if page / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][page / 64] >> (page % 64)) & 1 != 0 { return None; }
         (*ubits())[uidx][page / 64] |= 1 << (page % 64);
     }
     let root = crate::vmm::ept_create()?;
-    unsafe {
+     {
         reserve_one_obj();
         for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
@@ -1523,7 +1481,7 @@ pub fn untyped_retype_ep_notif(untyped_id: u64, offset: u64, ty: ObjType) -> Opt
     }
     let uidx = idx(untyped_id)?;
     let page = (offset / pmm::FRAME_SIZE as u64) as usize;
-    unsafe {
+     {
         if page / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][page / 64] >> (page % 64)) & 1 != 0 {
             return None;
         }
@@ -1531,7 +1489,7 @@ pub fn untyped_retype_ep_notif(untyped_id: u64, offset: u64, ty: ObjType) -> Opt
     }
     let phys = base + offset;
     unsafe { core::ptr::write_bytes(phys as *mut u8, 0, pmm::FRAME_SIZE) };
-    unsafe {
+     {
         reserve_one_obj();
         for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
@@ -1659,8 +1617,8 @@ static mut VSPACE_GENS: Option<alloc::vec::Vec<VSpaceInfo>> = None;
 static VSPACE_LOCK: crate::sync::SpinLock = crate::sync::SpinLock::new();
 fn vspace_gens() -> &'static mut alloc::vec::Vec<VSpaceInfo> {
     unsafe {
-        if VSPACE_GENS.is_none() { VSPACE_GENS = Some(alloc::vec::Vec::new()); }
-        VSPACE_GENS.as_mut().unwrap()
+        if (*core::ptr::addr_of!(VSPACE_GENS)).is_none() { VSPACE_GENS = Some(alloc::vec::Vec::new()); }
+        (*core::ptr::addr_of_mut!(VSPACE_GENS)).as_mut().unwrap()
     }
 }
 pub fn vspace_tlb_gen(root: u64) -> u32 {
@@ -1752,7 +1710,7 @@ fn note_vspace_fresh_map(root: u64) {
 /// Set the level (0..3) of a PageTable object.
 pub fn pagetable_set_level(id: u64, level: u64) -> bool {
     match idx(id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable {
                 (*objs())[i].frame_size = level;
                 true
@@ -1766,7 +1724,7 @@ pub fn pagetable_set_level(id: u64, level: u64) -> bool {
 /// when the object was not explicitly configured via PT_M_LEVEL.
 pub fn pagetable_level(id: u64) -> Option<u64> {
     match idx(id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable {
                 let l = (*objs())[i].frame_size & 0x7;
                 Some(if l > 3 { 3 } else { l })
@@ -1790,7 +1748,7 @@ pub fn register_pagetable_page(pa: u64, level: u64) -> Option<u64> {
     // boot root is not a user VSpace anyway.
     if crate::pmm::ram_top() == 0 { return None; }
     // Reuse an existing object for the same page/level if already registered.
-    unsafe {
+     {
         for i in 0..objs().len() {
             let e = &(*objs())[i];
             if e.live && e.ty == ObjType::PageTable && e.frame == pa
@@ -1826,7 +1784,7 @@ pub fn forget_pagetable_pages() {
 /// page (destroying it will not free the frame; the VSpace still owns it).
 pub fn create_pagetable_borrowed(pa: u64, level: u64) -> Option<u64> {
     if pa == 0 || level > 3 { return None; }
-    unsafe {
+     {
         reserve_one_obj();
         for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
@@ -1846,7 +1804,7 @@ pub fn create_pagetable_borrowed(pa: u64, level: u64) -> Option<u64> {
 /// destroying the PageTable cap must not free the frame).
 pub fn mark_pagetable_borrowed(id: u64) {
     if let Some(i) = idx(id) {
-        unsafe {
+         {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable {
                 (*objs())[i].frame_size |= 0x100;
             }
@@ -1858,7 +1816,7 @@ pub fn mark_pagetable_borrowed(id: u64) {
 /// not free the frame).
 pub fn pagetable_borrowed(id: u64) -> bool {
     match idx(id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable && ((*objs())[i].frame_size & 0x100) != 0
         },
         None => false,
@@ -1868,7 +1826,7 @@ pub fn pagetable_borrowed(id: u64) -> bool {
 /// Physical address of a PageTable object's table page.
 pub fn pagetable_pa(id: u64) -> Option<u64> {
     match idx(id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable { Some((*objs())[i].frame) } else { None }
         },
         None => None,
@@ -1878,7 +1836,7 @@ pub fn pagetable_pa(id: u64) -> Option<u64> {
 /// Physical address of an Iommu (DMA domain) object's root table.
 pub fn iommu_root(id: u64) -> Option<u64> {
     match idx(id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::Iommu { Some((*objs())[i].frame) } else { None }
         },
         None => None,
@@ -1888,7 +1846,7 @@ pub fn iommu_root(id: u64) -> Option<u64> {
 /// Physical address of an Ept object's root table.
 pub fn ept_root(id: u64) -> Option<u64> {
     match idx(id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::Ept { Some((*objs())[i].frame) } else { None }
         },
         None => None,
@@ -1897,7 +1855,7 @@ pub fn ept_root(id: u64) -> Option<u64> {
 
 pub fn vspace_root(id: u64) -> Option<u64> {
     match idx(id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::VSpace {
                 Some((*objs())[i].mmio_base)
             } else { None }
@@ -1914,7 +1872,7 @@ pub fn vspace_root(id: u64) -> Option<u64> {
 /// no longer allocates intermediate tables implicitly for that VSpace.
 pub fn vspace_set_explicit(vspace_id: u64, on: bool) -> bool {
     match idx(vspace_id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::VSpace {
                 (*objs())[i].mmio_len = if on { 1 } else { 0 };
                 true
@@ -1927,7 +1885,7 @@ pub fn vspace_set_explicit(vspace_id: u64, on: bool) -> bool {
 /// True when a VSpace is in explicit-pagetable mode.
 pub fn vspace_is_explicit(vspace_id: u64) -> bool {
     match idx(vspace_id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             (*objs())[i].live && (*objs())[i].ty == ObjType::VSpace && (*objs())[i].mmio_len == 1
         },
         None => false,
@@ -2125,7 +2083,7 @@ pub fn vspace_unmap_range(vspace_id: u64, vaddr: u64, count: u64) -> u64 {
 /// Find the Frame object id backed by physical page `phys` (if any).
 fn frame_id_by_phys(phys: u64) -> Option<u64> {
     let f = phys & !0xfff;
-    unsafe {
+     {
         for i in 0..objs().len() {
             let e = &(*objs())[i];
             if e.live && e.ty == ObjType::Frame && e.frame != 0 {
@@ -2187,8 +2145,8 @@ pub fn vspace_split(vspace_id: u64, vaddr: u64) -> bool {
 static mut DEFERRED_FREE: Option<alloc::vec::Vec<(u64, u64)>> = None; // (phys_base, size)
 fn deferred_free() -> &'static mut alloc::vec::Vec<(u64, u64)> {
     unsafe {
-        if DEFERRED_FREE.is_none() { DEFERRED_FREE = Some(alloc::vec::Vec::new()); }
-        DEFERRED_FREE.as_mut().unwrap()
+        if (*core::ptr::addr_of!(DEFERRED_FREE)).is_none() { DEFERRED_FREE = Some(alloc::vec::Vec::new()); }
+        (*core::ptr::addr_of_mut!(DEFERRED_FREE)).as_mut().unwrap()
     }
 }
 fn defer_free_frame(phys: u64, size: u64) {
@@ -2212,7 +2170,7 @@ fn drop_deferred_free(phys: u64) -> u64 {
 fn frame_refs_of(phys: u64) -> u32 {
     let f = phys & !0xfff;
     let mut n = 0u32;
-    unsafe {
+     {
         for i in 0..objs().len() {
             let e = &(*objs())[i];
             if e.live && e.ty == ObjType::Frame && e.frame != 0 && (e.frame & !0xfff) == f {
@@ -2228,7 +2186,7 @@ fn bump_frame_refs(frame_id: u64, delta: i32) {
     let mut phys = 0u64;
     let mut became_zero = false;
     if let Some(i) = idx(frame_id) {
-        unsafe {
+         {
             if (*objs())[i].live {
                 let cur = (*objs())[i].frame_refs as i32;
                 let next = (cur + delta).max(0) as u32;
@@ -2261,7 +2219,7 @@ pub fn frame_unmap_ref(frame_id: u64) { bump_frame_refs(frame_id, -1); }
 /// Reference count of a Frame object.
 pub fn frame_refs(frame_id: u64) -> u32 {
     match idx(frame_id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live { (*objs())[i].frame_refs } else { 0 }
         },
         None => 0,
@@ -2284,7 +2242,7 @@ pub fn untyped_split(parent_id: u64, offset: u64, pages: usize) -> Option<u64> {
     }
     let pidx = idx(parent_id)?;
     let first = (offset / pmm::FRAME_SIZE as u64) as usize;
-    unsafe {
+     {
         for p in 0..pages {
             let pg = first + p;
             if pg / 64 >= (*ubits())[pidx].len() || ((*ubits())[pidx][pg / 64] >> (pg % 64)) & 1 != 0 {
@@ -2323,7 +2281,7 @@ pub fn untyped_split(parent_id: u64, offset: u64, pages: usize) -> Option<u64> {
 /// untyped. Lets callers walk the untyped capability graph.
 pub fn untyped_parent(id: u64) -> Option<u64> {
     match idx(id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::Untyped && (*objs())[i].mmio_base != 0 {
                 Some((*objs())[i].mmio_base)
             } else { None }
@@ -2349,7 +2307,7 @@ pub fn untyped_revoke(untyped_id: u64) -> usize {
     // in this untyped's physical range.
     loop {
         let mut victims = alloc::vec::Vec::new();
-        unsafe {
+         {
             for i in 0..objs().len() {
                 let e = &(*objs())[i];
                 if !e.live || !e.from_untyped || e.frame == 0 { continue; }
@@ -2386,7 +2344,7 @@ pub fn untyped_revoke(untyped_id: u64) -> usize {
 /// parent too would free pages that the child still owns and allow the parent
 /// to retype them (double allocation of the same physical page).
 fn clear_untyped_bits_for(frame: u64, pages: usize) {
-    unsafe {
+     {
         let mut best: Option<usize> = None;
         let mut best_len = u64::MAX;
         for i in 0..objs().len() {
@@ -2430,7 +2388,7 @@ pub fn create_region(pages: usize) -> Option<u64> {
         return None;
     }
     unsafe { core::ptr::write_bytes(base as *mut u8, 0, pages * pmm::FRAME_SIZE) };
-    unsafe {
+     {
         reserve_one_obj();
         for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
@@ -2457,7 +2415,7 @@ pub fn create_region(pages: usize) -> Option<u64> {
 /// (physical base, total bytes) of a live SharedRegion.
 pub fn region_info(id: u64) -> Option<(u64, u64)> {
     match idx(id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::SharedRegion {
                 Some(((*objs())[i].frame, (*objs())[i].mmio_len))
             } else {
@@ -2471,7 +2429,7 @@ pub fn region_info(id: u64) -> Option<(u64, u64)> {
 /// Number of frames backing region `id`.
 pub fn region_pages(id: u64) -> Option<usize> {
     let i = idx(id)?;
-    unsafe {
+     {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::SharedRegion {
             Some(((*objs())[i].mmio_len as usize + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE)
         } else {
@@ -2484,14 +2442,14 @@ pub fn region_pages(id: u64) -> Option<usize> {
 /// base + p*FRAME_SIZE; for a scatter region it is the p-th recorded frame.
 pub fn region_frame(id: u64, p: usize) -> Option<u64> {
     let i = idx(id)?;
-    let contiguous_base = unsafe {
+    let contiguous_base =  {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::SharedRegion {
             (*objs())[i].frame
         } else {
             return None;
         }
     };
-    let list = unsafe { &(*rframes())[i] };
+    let list =  { &(*rframes())[i] };
     if list.is_empty() {
         Some(contiguous_base + (p as u64) * pmm::FRAME_SIZE as u64)
     } else {
@@ -2502,7 +2460,7 @@ pub fn region_frame(id: u64, p: usize) -> Option<u64> {
 /// True if region `id` is backed by a (non-contiguous) frame list.
 pub fn region_is_scatter(id: u64) -> bool {
     match idx(id) {
-        Some(i) => unsafe { !(*rframes())[i].is_empty() },
+        Some(i) =>  { !(*rframes())[i].is_empty() },
         None => false,
     }
 }
@@ -2529,7 +2487,7 @@ pub fn create_region_scatter(pages: usize) -> Option<u64> {
     for &f in frames.iter() {
         unsafe { core::ptr::write_bytes(f as *mut u8, 0, pmm::FRAME_SIZE) };
     }
-    unsafe {
+     {
         reserve_one_obj();
         for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
@@ -2557,7 +2515,7 @@ pub fn create_region_scatter(pages: usize) -> Option<u64> {
 /// must not be freed here (that would double-free when the untyped is destroyed).
 pub fn is_region_frame(frame: u64) -> bool {
     let f = frame & !0xfff;
-    unsafe {
+     {
         for i in 0..objs().len() {
             if (*objs())[i].live
                 && ((*objs())[i].ty == ObjType::SharedRegion || (*objs())[i].ty == ObjType::Untyped)
@@ -2583,7 +2541,7 @@ pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
     } else {
         0
     };
-    unsafe {
+     {
         reserve_one_obj();
         for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
@@ -2613,7 +2571,7 @@ pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
 /// The endpoint's wait queue is the heap object pointed to by `epq()[idx]`.
 pub fn endpoint_index(id: u64) -> Option<usize> {
     match idx(id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::Endpoint {
                 Some(i)
             } else {
@@ -2638,7 +2596,7 @@ pub fn endpoint_queue(id: u64) -> Option<&'static mut crate::sched::Endpoint> {
 /// dequeue/timeout paths that store object indices in the TCB).
 pub fn endpoint_queue_by_index(i: usize) -> Option<&'static mut crate::sched::Endpoint> {
     if i >= objs().len() { return None; }
-    unsafe {
+     {
         // Deliberately no `live` check: object::destroy calls this after marking
         // the endpoint dead in order to abort its waiters.
         if (*objs())[i].ty != ObjType::Endpoint { return None; }
@@ -2653,7 +2611,7 @@ pub fn endpoint_queue_by_index(i: usize) -> Option<&'static mut crate::sched::En
 /// Fill a freshly-created Reply object with its target caller and call sequence.
 pub fn reply_obj_set(id: u64, caller: i16, seq: u64) -> bool {
     match idx(id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply {
                 (*objs())[i].reply_to = caller;
                 (*objs())[i].reply_seq = seq;
@@ -2667,7 +2625,7 @@ pub fn reply_obj_set(id: u64, caller: i16, seq: u64) -> bool {
 /// (caller tid, call sequence) of a live Reply object.
 pub fn reply_obj_info(id: u64) -> Option<(i16, u64)> {
     match idx(id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply && (*objs())[i].reply_to >= 0 {
                 Some(((*objs())[i].reply_to, (*objs())[i].reply_seq))
             } else { None }
@@ -2678,7 +2636,7 @@ pub fn reply_obj_info(id: u64) -> Option<(i16, u64)> {
 
 /// Number of object table entries (for scanners that must walk them).
 pub fn object_count() -> usize {
-    unsafe { objs().len() }
+     objs().len()
 }
 
 /// Capability table of a live CNode object by raw table index.
@@ -2707,7 +2665,7 @@ pub fn cnode_table(id: u64) -> Option<&'static mut crate::cap::CapTable> {
 /// Set the platform IRQ line of a Device object (from the DTB/fixed table).
 pub fn set_device_irq(id: u64, irq: u8) {
     if let Some(i) = idx(id) {
-        unsafe {
+         {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::Device {
                 (*objs())[i].irq = irq;
             }
@@ -2718,7 +2676,7 @@ pub fn set_device_irq(id: u64, irq: u8) {
 /// The platform IRQ line (GSI / GIC INTID / PLIC source) of a Device object.
 pub fn device_irq(id: u64) -> Option<u8> {
     match idx(id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::Device {
                 let irq = (*objs())[i].irq;
                 if irq != 255 { Some(irq) } else { None }
@@ -2730,7 +2688,7 @@ pub fn device_irq(id: u64) -> Option<u8> {
 
 pub fn device_mmio(id: u64) -> Option<(u64, u64)> {
     match idx(id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::Device {
                 Some(((*objs())[i].mmio_base, (*objs())[i].mmio_len))
             } else {
@@ -2755,14 +2713,14 @@ fn idx(id: u64) -> Option<usize> {
 
 pub fn is_live(id: u64) -> bool {
     match idx(id) {
-        Some(i) => unsafe { (*objs())[i].live },
+        Some(i) =>  { (*objs())[i].live },
         None => false,
     }
 }
 
 pub fn obj_type(id: u64) -> Option<ObjType> {
     match idx(id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live {
                 Some((*objs())[i].ty)
             } else {
@@ -2776,7 +2734,7 @@ pub fn obj_type(id: u64) -> Option<ObjType> {
 /// The physical frame backing a live SharedPage object, if any.
 pub fn shared_frame(id: u64) -> Option<u64> {
     match idx(id) {
-        Some(i) => unsafe {
+        Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::SharedPage {
                 Some((*objs())[i].frame)
             } else {
@@ -2796,7 +2754,7 @@ pub fn destroy(id: u64) -> usize {
         Some(i) => i,
         None => return 0,
     };
-    let (frame, ty, region_len, from_untyped, vspace_root, scatter_frames, dead_va_slot, dead_refs, dead_fsize) = unsafe {
+    let (frame, ty, region_len, from_untyped, vspace_root, scatter_frames, dead_va_slot, dead_refs, dead_fsize) =  {
         if !(*objs())[i].live {
             return 0;
         }
@@ -2846,7 +2804,7 @@ pub fn destroy(id: u64) -> usize {
         // (seL4: finalising the handler removes the IRQ binding).
         if t == ObjType::IrqHandler {
             let irq = (*objs())[i].irq;
-            unsafe {
+             {
                 for k in 0..objs().len() {
                     if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Notification
                         && (*objs())[k].irq == irq
@@ -3003,7 +2961,7 @@ pub fn destroy(id: u64) -> usize {
 /// object; VSpace does not own mapped Frames).
 pub fn is_live_object_frame(frame: u64) -> bool {
     let f = frame & !0xfff;
-    unsafe {
+     {
         for i in 0..objs().len() {
             let e = &(*objs())[i];
             if e.live && (e.ty == ObjType::SharedPage || e.ty == ObjType::Frame) && e.frame != 0 {
@@ -3021,7 +2979,7 @@ pub fn is_live_object_frame(frame: u64) -> bool {
 /// (free_user_space calls this for every leaf PTE of a dying VSpace).
 pub fn frame_owned_by_object(frame: u64) -> bool {
     let f = frame & !0xfff;
-    unsafe {
+     {
         for i in 0..objs().len() {
             let e = &(*objs())[i];
             if !e.live || e.frame == 0 { continue; }
@@ -3051,7 +3009,7 @@ pub fn frame_owned_by_object(frame: u64) -> bool {
 /// scan per leaf (O(leaves * objects) -> O(objects log objects + leaves log)).
 pub fn owned_frame_ranges() -> alloc::vec::Vec<(u64, u64)> {
     let mut v: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
-    unsafe {
+     {
         for i in 0..objs().len() {
             let e = &(*objs())[i];
             if !e.live || e.frame == 0 { continue; }
@@ -3106,7 +3064,7 @@ pub fn frame_in_ranges(ranges: &[(u64, u64)], frame: u64) -> bool {
 /// later reuse corrupts the new owner; exec VSpace swap segfault, issue #22).
 pub fn is_untyped_frame(frame: u64) -> bool {
     let f = frame & !0xfff;
-    unsafe {
+     {
         for i in 0..objs().len() {
             let e = &(*objs())[i];
             if e.live && e.ty == ObjType::Untyped && e.frame != 0 && e.mmio_len != 0 {

@@ -5,7 +5,6 @@
 //! a stack; then INIT-SIPI-SIPI each AP's LAPIC id. Each AP enters long mode on
 //! the BSP page tables and runs ap_main, which counts itself in.
 
-use crate::cpu;
 use crate::paging;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -72,7 +71,6 @@ pub fn lapic_eoi() { unsafe { lapic_wr(0xB0, 0) }; }
 /// correct, race-free single-scheduler BSP while APs run their own per-core work
 /// loops keyed by that register. (A full per-CPU scheduler would derive this from
 /// GS/TR; deferred.)
-#[inline(never)]
 pub fn this_cpu() -> usize {
     let core: u64;
     unsafe { core::arch::asm!("mov {0}, gs:[0]", out(reg) core, options(nostack, readonly, preserves_flags)) };
@@ -253,7 +251,7 @@ fn place_trampoline_at(base: u64, cr3: u64, stack_top: u64) {
         crate::gdt::copy_gdt_to(base + 0x400);
         // fixed slots the trampoline reads (see trampoline.S), base-relative.
         core::ptr::write_unaligned((base + 0x1F0) as *mut u64, cr3);
-        core::ptr::write_unaligned((base + 0x1F8) as *mut u64, ap_main as usize as u64);
+        core::ptr::write_unaligned((base + 0x1F8) as *mut u64, ap_main as *const () as usize as u64);
         core::ptr::write_unaligned((base + 0x1E0) as *mut u64, stack_top);
     }
 }
@@ -281,7 +279,7 @@ pub extern "C" fn ap_main() -> ! {
     unsafe {
         if crate::cpu::SYSCALL_ENABLED.load(Ordering::Relaxed) {
             extern "C" { fn syscall_entry(); }
-            crate::cpu::init_syscall_msrs(syscall_entry as u64);
+            crate::cpu::init_syscall_msrs(syscall_entry as *const () as u64);
         }
     }
     let stack_top = ap_stack_top(core);

@@ -112,7 +112,7 @@ fn build_gdt() {
 }
 
 pub fn gdt_ptr_addr() -> u64 {
-    unsafe { &raw const GDT_PTR as *const GdtPtr as u64 }
+     &raw const GDT_PTR as *const GdtPtr as u64
 }
 static mut GDT_PTR: GdtPtr = GdtPtr { limit: 0, base: 0 };
 
@@ -188,7 +188,7 @@ fn load_gdt() {
 /// stack and load the task register with core 0's TSS selector.
 pub fn init() {
     let core = 0usize;
-    let kstack_top = unsafe { (&raw const KERNEL_STACK as u64) + 32768 };
+    let kstack_top =  { (&raw const KERNEL_STACK as u64) + 32768 };
     build_gdt();
     unsafe { wr_u64(tss_base_for(core) + 4, kstack_top) };
     load_gdt();

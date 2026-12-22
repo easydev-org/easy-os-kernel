@@ -13,7 +13,9 @@ ABI v2 (seL4/Genode-shaped) replaced the old per-operation syscall table:
   `a1..a4` = arguments. Authorization is holding the cap (and its rights), not a
   numeric object id. Adding a method never consumes a syscall number.
 - Task-control / kernel-root methods (spawn, kill, priority, object creation,
-  cap-table queries) use `INVOKE` with the root selector `0xffff_ffff`.
+  cap-table queries) are invoked on the **Root capability** granted to the root
+  task at boot (fixed slot 1, described by the bootinfo page). The legacy magic
+  selector `0xffff_ffff` is rejected.
 - The old ABI v1 numbers were removed (not aliased); every in-tree user was
   rebuilt against v2.
 
@@ -61,8 +63,9 @@ semantics are unchanged.
 
 `a0 = (cap_slot & 0xffff_ffff) | ((method as u64) << 32)`. The capability at
 `cap_slot` selects the object kind (the kernel rejects a method whose kind does
-not match the cap). `a0 = 0xffff_ffff | method<<32` is the kernel root / caller
-TCB selector for task-control, object-creation and cap-table methods.
+not match the cap). Kernel-root methods are invoked on the **Root capability**
+(`ObjKind::Root`, boot slot 1); there is no magic slot sentinel (an `a0` slot of
+`0xffff_ffff` is rejected).
 
 ### Generic capability methods (any cap slot)
 
@@ -73,7 +76,7 @@ TCB selector for task-control, object-creation and cap-table methods.
 | `0x1004` | `CAP_REVOKE` | — |
 | `0x1007` | `CAP_OBJID` | — |
 
-### Root methods (`0xffff_ffff`)
+### Root methods (invoked on the Root capability, boot slot 1)
 
 | Method | Name | Args (a1..a4) |
 |---|---|---|
@@ -81,20 +84,34 @@ TCB selector for task-control, object-creation and cap-table methods.
 | `0x1008` | `CAP_LAST` | — |
 | `0x1009` | `CAP_COUNT` | — |
 | 43 | `OBJ_MSR` | write?, msr \| value<<32 (write) |
-| 12 | `TCB_SET_PRIORITY` | tid, priority |
-| 13 | `TCB_SET_SCHED_CONTEXT` | tid, budget, period |
-| 14 | `TCB_TICKS_RUN` | tid |
-| 15 | `TCB_DISABLE_FPU` | — |
-| 16 | `TCB_THREAD_CREATE` | entry, stack_top, arg |
-| 17 | `TCB_THREAD_PARK` | — |
-| 18 | `TCB_THREAD_UNPARK` | tid |
-| 19 | `TCB_TASK_CREATE` | entry, stack_top, segptr, nseg |
-| 20 | `TCB_SPAWN_SUSPEND` | ELF ptr, len |
-| 21 | `TCB_TASK_START` | tid |
-| 22 | `TCB_TASK_ALIVE` | tid |
-| 23 | `TCB_TASK_STATE` | tid |
-| 24 | `TCB_TASK_KILL` | tid |
-| 25 | `TCB_TASK_RESUME` | tid |
+| 61 | `TCB_SET_PRIORITY` | tid, priority |
+| 62 | `TCB_SET_SCHED_CONTEXT` | tid, budget, period |
+| 63 | `TCB_TICKS_RUN` | tid |
+| 64 | `TCB_DISABLE_FPU` | — |
+| 65 | `TCB_SET_AFFINITY` | tid, cpu (0xff = pooled) |
+| 66 | `TCB_CPU_COUNT` | — |
+| 67 | `TCB_CORE_ID` | — |
+| 68 | `TCB_SAVE_CALLER` | — |
+| 69 | `TCB_SET_FAULT_ENDPOINT` | tid, endpoint cap slot (or `u64::MAX`) |
+| 70 | `TCB_SET_TIMEOUT_ENDPOINT` | tid, endpoint cap slot (or `u64::MAX`) |
+| 71 | `TCB_SC_REMAINING` | tid |
+| 72 | `TCB_SET_MCP` | tid, mcp |
+| 73 | `TCB_GET_MCP` | tid |
+| 74 | `IRQ_GET` | irq line -> IRQHandler cap slot |
+| 75 | `TCB_SET_DELEGATE` | tid, on (0/1): route syscalls to the fault endpoint |
+| 76 | `TCB_SET_DOMAIN` | tid, domain (0..15, 0xff = unrestricted) |
+| 77 | `TCB_GET_DOMAIN` | tid -> domain |
+| 78 | `SCHED_DOMAIN_SCHEDULE` | domain list ptr, count |
+| 100 | `TCB_THREAD_CREATE` | entry, stack_top, arg |
+| 101 | `TCB_THREAD_PARK` | — |
+| 102 | `TCB_THREAD_UNPARK` | tid |
+| 103 | `TCB_TASK_CREATE` | entry, stack_top, segptr, nseg |
+| 104 | `TCB_SPAWN_SUSPEND` | ELF ptr, len |
+| 105 | `TCB_TASK_START` | tid |
+| 106 | `TCB_TASK_ALIVE` | tid |
+| 107 | `TCB_TASK_STATE` | tid |
+| 108 | `TCB_TASK_KILL` | tid |
+| 109 | `TCB_TASK_RESUME` | tid |
 | 27 | `TCB_FAULT_INFO` | tid, out `[u64;3]` ptr |
 | 34 | `TCB_MAP_INTO` | tid, page cap slot, va |
 | 35 | `TCB_SPAWN` | ELF ptr, len |
@@ -106,11 +123,16 @@ TCB selector for task-control, object-creation and cap-table methods.
 | 57 | `TCB_WRITE_REGS` | tid, in ptr, count |
 | 58 | `TCB_GET_TLS` | tid -> tls base / `u64::MAX` |
 | 59 | `TCB_TASK_EXIT_CODE` | tid -> exit code / `u64::MAX` if alive |
-| 75 | `TCB_SET_DELEGATE` | tid, on (0/1): route syscalls to the fault endpoint as kind-3 messages |
-| 10 | `UNTYPED_CREATE` | pages |
 | 14 | `REGION_CREATE` | pages, untyped slot (or `u64::MAX`), offset |
 | 11 | `DEVICE_PLATFORM` | virtio-mmio slot index |
 | 10 | `VCPU_CREATE` | — |
+
+Note: root methods and object-capability methods share one 32-bit method number
+space, so the root task-lifecycle methods live in the 100..109 block (they used
+to be 16..25, colliding with `TCB_M_CAP_KILL..TCB_M_CAP_SET_SPACE` on a Tcb cap).
+
+`UNTYPED_CREATE` does not exist: all memory comes from the boot untyped
+(boot slot 2) via `UNTYPED_SPLIT` / `UNTYPED_RETYPE`.
 
 ### Object-kind methods (the cap's kind must match)
 
@@ -218,9 +240,10 @@ installs one leaf PTE for it.
   the size, the untyped must cover `[offset, offset+size)` and the resulting
   physical base must be aligned to the size. All pages of the frame are
   marked subdivided in the untyped bitmap (retype-on-demand, no overlap).
-  `UNTYPED_CREATE` allocates power-of-two-sized untypeds aligned to their size
-  (up to 16 MiB), so a 512-page untyped yields 2 MiB-aligned memory for large
-  frames.
+  `UNTYPED_SPLIT` (method 11 on an Untyped cap) carves a child untyped of up to
+  4096 pages (16 MiB) at a page-aligned offset; the root task splits children
+  from the boot untyped (bootinfo `[4]`, 2 MiB-aligned) and child tasks split
+  from the 16 MiB chunks their parent granted them at slots 2..5.
 - `VSPACE_MAP` (method 10 on a VSpace cap, `a1 = Frame cap`, `a2 = vaddr`,
   `a3 = rights`) uses the frame's size: `vaddr` must be aligned to the size,
   and the destination leaf must be empty (**no implicit splitting** of an
@@ -1129,9 +1152,9 @@ services, grants them capabilities, and supervises them through seL4 fault endpo
 Genode/seL4 root-task structure. Additional aligned mechanisms: ✓ **one-shot
 reply capability** (`SYS_REPLY` — the server replies only through the
 kernel-installed binding, no endpoint argument, single-use: seL4's confused-deputy
-defence), ✓ **untyped memory + retype** (`SYS_UNTYPED_CREATE` / `SYS_UNTYPED_RETYPE`
-/ `SYS_MAP_FRAME` — a task carves frames from a memory capability at chosen
-offsets), ✓ **GRANT-gated cap copy**, ✓ **frame reclaim** (recycled page-table
+defence), ✓ **untyped memory + retype** (`UNTYPED_SPLIT` / `UNTYPED_RETYPE` /
+`SYS_MAP_FRAME` — a task carves frames from a memory capability at chosen
+offsets; `UNTYPED_CREATE` was removed and memory comes from the boot untyped), ✓ **GRANT-gated cap copy**, ✓ **frame reclaim** (recycled page-table
 frames are zeroed in `alloc_table`; `free_frame` correctly returns used frames to
 the PMM, guarded below `__kernel_end`; a steady-state SOAK proves 40 spawn/wait
 cycles leak no per-cycle frames), ✓ **larger task table** (`TASKS[64]`, up from 32

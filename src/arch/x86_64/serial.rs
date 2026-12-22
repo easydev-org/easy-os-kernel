@@ -103,7 +103,6 @@ pub fn write_hex(v: u64) {
 /// QEMU debugcon (port 0xE9): fire-and-forget single-byte output used to trace
 /// AP execution without COM1's TX-ready spin (which would deadlock an AP sharing
 /// the UART with the BSP). Map to a file with `-debugcon file:<path>`.
-#[inline]
 /// A short, serializing I/O-port access used to order per-CPU setup before a
 /// ring-3 handoff (port 0xE9 = QEMU debug port; harmless elsewhere).
 #[inline]

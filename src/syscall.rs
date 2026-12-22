@@ -15,7 +15,6 @@
 //!   riscv64: a7=num,  a0..a4              = a0..a4, result in a0
 //!
 
-use core::sync::atomic::Ordering;
 use crate::sched;
 use crate::serial;
 
@@ -38,9 +37,6 @@ pub const SYS_WAIT_NOTIFY: u64 = 16;
 pub const SYS_NOTIFY_TRY: u64 = 17;
 pub const SYS_SELF: u64 = 18;
 pub const SYS_INVOKE: u64 = 19;
-/// `a0` slot sentinel for INVOKE methods that address the caller's own TCB or
-/// the kernel root (task control, object creation, cap-table queries).
-pub const INVOKE_ROOT: u64 = 0xffff_ffff;
 pub const SYS_CONSOLE_PUT: u64 = 21;
 pub const SYS_WAIT: u64 = 23;
 pub const SYS_SEND_CAPS: u64 = 24;
@@ -116,11 +112,10 @@ pub const TCB_M_CAP_READ_REGS: u32 = 28;      // (out ptr, count) -> nwords
 pub const TCB_M_CAP_WRITE_REGS: u32 = 29;     // (in ptr, count) -> nwords
 pub const TCB_M_CAP_SAVE_CALLER: u32 = 30;    // () -> reply cap slot in caller
 pub const TCB_M_CAP_RESUME: u32 = 31;         // () resume a parked delegated task
-// NOTE: root methods share ONE 32-bit method number space (the dispatch match
-// on `method` below picks ONE arm). These used to be 12..15, colliding with
-// UNTYPED_M_CREATE=12, REGION_M_CREATE=14 and VCPU_M_CREATE=10: TCB_
-// SET_PRIORITY was dispatched as UNTYPED_CREATE, DEVICE_PLATFORM as TCB_
-// SET_SCHED_CONTEXT, etc. Moved to the free 61..63 block.
+// NOTE: root methods live in the same 32-bit method number space as
+// object-capability methods, so they must not collide with any Tcb-cap method
+// (TCB_M_CAP_*). The task-lifecycle root methods are therefore in the 100..109
+// block; the earlier 16..25 values collided with TCB_M_CAP_KILL..TCB_M_CAP_SET_SPACE.
 pub const TCB_M_SET_PRIORITY: u32 = 61;
 /// seL4 TCB_SetMCPriority / TCB_GetMCPriority (root methods on a tid).
 pub const TCB_M_SET_DOMAIN: u32 = 76;  // (tid, domain)
@@ -149,16 +144,16 @@ pub const TCB_M_SET_TIMEOUT_ENDPOINT: u32 = 70;
 /// Remaining MCS budget ticks of a task's scheduling context (diagnostic).
 pub const TCB_M_SC_REMAINING: u32 = 71; // (tid, endpoint cap slot; u64::MAX clears)
 /// Register an Endpoint as a TCB's fault endpoint (seL4 TCB_SetFaultEndpoint).
-pub const TCB_M_THREAD_CREATE: u32 = 16;
-pub const TCB_M_THREAD_PARK: u32 = 17;
-pub const TCB_M_THREAD_UNPARK: u32 = 18;
-pub const TCB_M_TASK_CREATE: u32 = 19;
-pub const TCB_M_SPAWN_SUSPEND: u32 = 20;
-pub const TCB_M_TASK_START: u32 = 21;
-pub const TCB_M_TASK_ALIVE: u32 = 22;
-pub const TCB_M_TASK_STATE: u32 = 23;
-pub const TCB_M_TASK_KILL: u32 = 24;
-pub const TCB_M_TASK_RESUME: u32 = 25;
+pub const TCB_M_THREAD_CREATE: u32 = 100;
+pub const TCB_M_THREAD_PARK: u32 = 101;
+pub const TCB_M_THREAD_UNPARK: u32 = 102;
+pub const TCB_M_TASK_CREATE: u32 = 103;
+pub const TCB_M_SPAWN_SUSPEND: u32 = 104;
+pub const TCB_M_TASK_START: u32 = 105;
+pub const TCB_M_TASK_ALIVE: u32 = 106;
+pub const TCB_M_TASK_STATE: u32 = 107;
+pub const TCB_M_TASK_KILL: u32 = 108;
+pub const TCB_M_TASK_RESUME: u32 = 109;
 pub const TCB_M_FAULT_INFO: u32 = 27;
 pub const TCB_M_MAP_INTO: u32 = 34;
 pub const TCB_M_SPAWN: u32 = 35;
@@ -221,7 +216,6 @@ pub const FRAME_M_MAP: u32 = 10;
 pub const FRAME_M_UNMAP: u32 = 11;
 pub const UNTYPED_M_RETYPE: u32 = 10;
 pub const UNTYPED_M_SPLIT: u32 = 11;
-pub const UNTYPED_M_CREATE: u32 = 12;
 /// Revoke every object retyped from this untyped (seL4 Untyped_Revoke).
 pub const UNTYPED_M_REVOKE: u32 = 13;
 pub const SC_M_CONFIGURE: u32 = 10;
@@ -391,7 +385,6 @@ pub const OP_REPLY: u64 = 89;
 pub const OP_REPLY_RECV: u64 = 66;
 pub const OP_REPLY_RECV_REGS: u64 = 215;
 pub const OP_DISABLE_FPU: u64 = 67;
-pub const OP_UNTYPED_CREATE: u64 = 90;
 pub const OP_UNTYPED_RETYPE: u64 = 91;
 pub const OP_MAP_FRAME: u64 = 92;
 pub const OP_SET_SCHED_CONTEXT: u64 = 93;
@@ -653,7 +646,7 @@ fn may_control(caller: usize, target: usize) -> bool {
     let t = crate::sched::task_ref(target);
     if t.parent as usize == caller { return true; }
     // Tcb capability authority: a WRITE Tcb cap bound to `target`.
-    let caps = &unsafe { sched::task_mut_ref(caller) }.caps;
+    let caps = & { sched::task_mut_ref(caller) }.caps;
     let cap = caps.capacity();
     for slot in 0..cap {
         if let Some(c) = caps.get(slot) {
@@ -673,7 +666,7 @@ fn may_control(caller: usize, target: usize) -> bool {
 #[inline]
 fn tcb_cap_controls(caller: usize, target: usize) -> bool {
     if target == 0 || target >= crate::sched::MAX_TASKS { return false; }
-    let caps = &unsafe { sched::task_mut_ref(caller) }.caps;
+    let caps = & { sched::task_mut_ref(caller) }.caps;
     let cap = caps.capacity();
     for slot in 0..cap {
         if let Some(c) = caps.get(slot) {
@@ -743,7 +736,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         return u64::MAX;
     }
     let slot = raw_slot as usize;
-    let kind = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+    let kind = match  { sched::task_mut_ref(tid).caps.get(slot) } {
         Some(c) => c.kind,
         None => return u64::MAX,
     };
@@ -813,7 +806,6 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         // UNTYPED_CREATE is intentionally NOT available: all memory reaches
         // tasks solely through the boot untyped capability (split only).
         (crate::cap::ObjKind::Root, _) => unknown_method(method),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CONFIGURE) => op(tid, OP_TCB_CONFIGURE, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_CONFIGURE) => op(tid, OP_TCB_CONFIGURE, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_BIND_RUN) => op(tid, OP_TCB_BIND_RUN, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Tcb(_), TCB_M_CREATE_THREAD) => op(tid, OP_TCB_CREATE_THREAD, slot as u64, a1, a2, 0, 0),
@@ -917,7 +909,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
 /// True if the caller holds a capability referencing object `id`: in its own
 /// table, or inside the capability table of any CNode object it holds.
 fn caller_holds_object(tid: usize, id: u64) -> bool {
-    let caps = &unsafe { sched::task_mut_ref(tid) }.caps;
+    let caps = & { sched::task_mut_ref(tid) }.caps;
     let cap = caps.capacity();
     for slot in 0..cap {
         if let Some(c) = caps.get(slot) {
@@ -957,7 +949,7 @@ fn fault_handler_for(caller: usize, target: usize) -> bool {
 }
 
 fn tcb_cap_target(tid: usize, slot: u64) -> Option<(u64, usize)> {
-    let c = unsafe { sched::task_mut_ref(tid).caps.get(slot as usize) }?;
+    let c =  { sched::task_mut_ref(tid).caps.get(slot as usize) }?;
     if !c.rights.contains(crate::cap::Rights::WRITE) { return None; }
     let tcb_id = match c.kind {
         crate::cap::ObjKind::Tcb(x) => x,
@@ -999,7 +991,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let cap = if a2 == u64::MAX {
                 None
             } else {
-                match unsafe { sched::task_mut_ref(tid).caps.get(a2 as usize) } {
+                match  { sched::task_mut_ref(tid).caps.get(a2 as usize) } {
                     Some(c) => {
                         if !c.rights.contains(crate::cap::Rights::GRANT) { return u64::MAX; }
                         Some(c)
@@ -1012,8 +1004,9 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_CAP_COUNT => {
             let mut n = 0u64;
-            for slot in 0..unsafe { sched::task_mut_ref(tid).caps.capacity() } {
-                if unsafe { sched::task_mut_ref(tid).caps.get(slot) }.is_some() {
+            let cap = sched::task_mut_ref(tid).caps.capacity();
+            for slot in 0..cap {
+                if sched::task_mut_ref(tid).caps.get(slot).is_some() {
                     n += 1;
                 }
             }
@@ -1022,7 +1015,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_SHARED_MAP => {
             // rdi = cap slot. If that cap references a shared-page object, map its
             // physical frame into the caller's address space; return the user VA.
-            let slot = a0 as usize;            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            let slot = a0 as usize;            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::SharedPage(id) => {
                         // Rights enforcement: the cap must grant READ to map, and
@@ -1057,8 +1050,9 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let any = id == u64::MAX;
             let mut found = u64::MAX;
             let mut seen = 0usize;
-            for slot in 0..unsafe { sched::task_mut_ref(tid).caps.capacity() } {
-                if let Some(c) = unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            let cap = sched::task_mut_ref(tid).caps.capacity();
+            for slot in 0..cap {
+                if let Some(c) = sched::task_mut_ref(tid).caps.get(slot) {
                     let m = match (tag, c.kind) {
                         (0, crate::cap::ObjKind::Endpoint(x)) => any || x == id,
                         (1, crate::cap::ObjKind::SharedPage(x)) => any || x == id,
@@ -1079,7 +1073,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             found
         }
         OP_CAP_LAST => {
-            let s = unsafe { sched::task_mut_ref(tid).last_recv_slot };
+            let s =  { sched::task_mut_ref(tid).last_recv_slot };
             if s < 0 { u64::MAX } else { s as u64 }
         }
         OP_SEND_CAPS => {
@@ -1093,7 +1087,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             if count > 0 && !read_user_words(tid, a2, count, &mut slots) { return u64::MAX; }
             for i in 0..count {
                 let slot = slots[i] as usize;
-                if let Some(c) = unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                if let Some(c) = sched::task_mut_ref(tid).caps.get(slot) {
                     // seL4: transferring a capability over IPC requires the GRANT
                     // right on the source capability (no amplification: the
                     // receiver gets a cap no stronger than the source).
@@ -1114,7 +1108,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // Rights enforcement: a device cap must grant READ or WRITE to map,
             // and the mapping is writable only if the cap carries WRITE (seL4
             // Page_Map: no rights amplification from a read-only Device cap).
-            let (dev_id, dev_write) = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            let (dev_id, dev_write) = match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ)
                     || c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Device(id) => (id, c.rights.contains(crate::cap::Rights::WRITE)),
@@ -1127,7 +1121,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             } else {
                 match crate::object::device_mmio(dev_id) {
                     Some((base, len)) => {
-                        let cr3 = unsafe { sched::task_mut_ref(tid).cr3 };
+                        let cr3 =  { sched::task_mut_ref(tid).cr3 };
                         if cr3 == 0 {
                             u64::MAX
                         } else {
@@ -1152,7 +1146,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_DEVICE_IRQ => {
             // a0 = Device cap slot (READ) -> platform IRQ line, or u64::MAX.
             let slot = a0 as usize;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::Device(id) => {
                         crate::object::device_irq(id).map(|i| i as u64).unwrap_or(u64::MAX)
@@ -1166,7 +1160,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // rdi = SharedPage cap slot. Returns the physical address of the
             // page (identity-mapped, so a ring-3 driver can put it in DMA rings).
             let slot = a0 as usize;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::SharedPage(id) => {
                         crate::object::shared_frame(id).unwrap_or(u64::MAX)
@@ -1191,7 +1185,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                                 }
                             }
                             let kind = crate::cap::ObjKind::Device(id);
-                            match unsafe { sched::task_mut_ref(tid).caps.mint(kind, crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0) } {
+                            match  { sched::task_mut_ref(tid).caps.mint(kind, crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0) } {
                                 Some(slot) => slot as u64,
                                 None => u64::MAX,
                             }
@@ -1247,7 +1241,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // Read the caller's word array through its page tables; a bad
             // pointer is an error, never a kernel fault.
             if count > 0 {
-                let cr3 = unsafe { sched::task_mut_ref(tid).cr3 };
+                let cr3 =  { sched::task_mut_ref(tid).cr3 };
                 if cr3 == 0 || a1 < crate::user::USER_BASE
                     || crate::arch::probe_user_paddr(cr3, a1, false).is_none() { return u64::MAX; }
             }
@@ -1265,7 +1259,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let want = (a2 as usize).min(sched::MSG_WORDS);
             // Reject an invalid output pointer before blocking (consistent error
             // whether or not a message is pending).
-            let cr3 = unsafe { sched::task_mut_ref(tid).cr3 };
+            let cr3 =  { sched::task_mut_ref(tid).cr3 };
             if want > 0 {
                 if cr3 == 0 || a1 < crate::user::USER_BASE
                     || crate::arch::probe_user_paddr(cr3, a1, true).is_none() { return u64::MAX; }
@@ -1319,7 +1313,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 if !read_user_words(tid, d.in_caps, cap_n, &mut cs) { return u64::MAX; }
                 for i in 0..cap_n {
                     let slot = cs[i] as usize;
-                    if let Some(c) = unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                    if let Some(c) = sched::task_mut_ref(tid).caps.get(slot) {
                         if !c.rights.contains(crate::cap::Rights::GRANT) { return u64::MAX; }
                         m.xfer.push(c);
                     }
@@ -1333,7 +1327,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let mut wok = write_user_words(tid, d.out_words, &rm.words, out_n);
             // A capability delivered with the reply was minted into this task's
             // table by install_xfer; expose its slot (the most recent one).
-            let last_slot = unsafe { sched::task_mut_ref(tid).last_recv_slot };
+            let last_slot =  { sched::task_mut_ref(tid).last_recv_slot };
             if last_slot >= 0 && (d.out_ncaps as usize) >= 1 {
                 wok &= write_user_words(tid, d.out_caps, &[last_slot as u64], 1);
             }
@@ -1355,7 +1349,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 crate::object::create_region(pages)
                     .or_else(|| crate::object::create_region_scatter(pages))
             } else {
-                match unsafe { sched::task_mut_ref(tid).caps.get(uslot as usize) } {
+                match  { sched::task_mut_ref(tid).caps.get(uslot as usize) } {
                     Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                         crate::cap::ObjKind::Untyped(uid) => {
                             crate::object::untyped_retype_region(uid, off, pages)
@@ -1366,7 +1360,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 }
             };
             match carved {
-                Some(id) => match unsafe { sched::task_mut_ref(tid).caps.mint(crate::cap::ObjKind::SharedRegion(id), crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0) } {
+                Some(id) => match  { sched::task_mut_ref(tid).caps.mint(crate::cap::ObjKind::SharedRegion(id), crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0) } {
                     Some(slot) => slot as u64,
                     None => u64::MAX,
                 },
@@ -1375,7 +1369,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_REGION_MAP => {
             let slot = a0 as usize;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::SharedRegion(id) => {
                         if c.rights.contains(crate::cap::Rights::READ) {
@@ -1391,7 +1385,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_REGION_PHYS => {
             let slot = a0 as usize;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::SharedRegion(id) => sched::region_phys(id).unwrap_or(u64::MAX),
                     _ => u64::MAX,
@@ -1404,7 +1398,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // that page (uniform for contiguous and scatter regions).
             let slot = a0 as usize;
             let p = a1 as usize;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::SharedRegion(id) => {
                         crate::object::region_frame(id, p).unwrap_or(u64::MAX)
@@ -1417,7 +1411,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_REGION_PAGES => {
             // rdi = region cap slot -> number of 4 KiB pages in the region.
             let slot = a0 as usize;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::SharedRegion(id) => {
                         crate::object::region_pages(id).unwrap_or(0) as u64
@@ -1452,7 +1446,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             if have_regs {
                 // The task awaiting our reply is the caller of the last Call /
                 // fault-endpoint message (its one-shot reply binding).
-                let target = unsafe { sched::task_mut_ref(tid).pending_reply_to };
+                let target =  { sched::task_mut_ref(tid).pending_reply_to };
                 if target >= 0 {
                     let t = target as usize;
                     if !sched::write_delegated_frame(t, &regs[..regs_n], regs_n) {
@@ -1477,14 +1471,14 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_DISABLE_FPU => {
             // seL4_TCBFlag_fpuDisabled for the caller: subsequent switches skip its
             // FXSAVE/FXRSTOR (like sel4bench's default IPC threads). Returns 0.
-            unsafe { sched::task_mut_ref(tid).fpu_disabled = true; }
+             { sched::task_mut_ref(tid).fpu_disabled = true; }
             0
         }
         OP_NOTIFY => {
             let slot = a0 as usize;
             // rsi = bits to OR into the notification (0 => bit 0).
             let bits = if a1 == 0 { 1 } else { a1 };
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Notification(id)
                         if c.rights.contains(crate::cap::Rights::WRITE)
@@ -1501,7 +1495,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_WAIT_NOTIFY => {
             let slot = a0 as usize;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Notification(id)
                         if c.rights.contains(crate::cap::Rights::READ)
@@ -1525,7 +1519,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let slot = a0 as usize;
             // seL4 CNode_Delete: holding the cap is the authority (no extra
             // right beyond the cap itself), unlike operations the cap gates.
-            let (id, ok) = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            let (id, ok) = match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) if c.kind != crate::cap::ObjKind::Empty => {
                     let id = match c.kind {
                         crate::cap::ObjKind::Endpoint(x)
@@ -1555,24 +1549,24 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_CAP_MOVE => {
             // a0 = src slot, a1 = dst slot in the caller's table.
-            let ok = unsafe { sched::task_mut_ref(tid).caps.move_cap(a0 as usize, a1 as usize) };
+            let ok =  { sched::task_mut_ref(tid).caps.move_cap(a0 as usize, a1 as usize) };
             if ok { a1 } else { u64::MAX }
         }
         OP_CAP_MUTATE => {
             // a0 = slot, a1 = new rights mask, a2 = new badge (u64::MAX keeps).
-            let cur = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) };
+            let cur =  { sched::task_mut_ref(tid).caps.get(a0 as usize) };
             let badge = if a2 == u64::MAX { cur.map(|c| c.badge).unwrap_or(0) } else { a2 };
-            let ok = unsafe { sched::task_mut_ref(tid).caps.mutate_cap(a0 as usize, crate::cap::Rights(a1 as u8), badge) };
+            let ok =  { sched::task_mut_ref(tid).caps.mutate_cap(a0 as usize, crate::cap::Rights(a1 as u8), badge) };
             if ok { 0 } else { u64::MAX }
         }
         OP_CAP_ROTATE => {
             // a0 = slot A (the invoked cap), a1 = slot B.
-            let ok = unsafe { sched::task_mut_ref(tid).caps.rotate_caps(a0 as usize, a1 as usize) };
+            let ok =  { sched::task_mut_ref(tid).caps.rotate_caps(a0 as usize, a1 as usize) };
             if ok { 0 } else { u64::MAX }
         }
         OP_CAP_DERIVE => {
             // rdi = src slot, rsi = rights bits -> new slot (weaker) or u64::MAX.
-            match unsafe { sched::task_mut_ref(tid).caps.derive(a0 as usize, crate::cap::Rights(a1 as u8)) } {
+            match  { sched::task_mut_ref(tid).caps.derive(a0 as usize, crate::cap::Rights(a1 as u8)) } {
                 Some(s) => s as u64,
                 None => u64::MAX,
             }
@@ -1582,7 +1576,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // task tables (seL4 cteRevoke: descendants granted/copied to other
             // tasks are revoked too). Returns total count or u64::MAX.
             let slot = a0 as usize;
-            let root_id = unsafe { sched::task_mut_ref(tid).caps.cap_id_of(slot) };
+            let root_id =  { sched::task_mut_ref(tid).caps.cap_id_of(slot) };
             if root_id == 0 { return u64::MAX; }
             let n = crate::object::revoke_cap_subtree(root_id);
             if n == 0 { u64::MAX } else { n as u64 }
@@ -1599,7 +1593,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let rights = crate::cap::Rights(a2 as u8);
             let want_badge = a3;
             let dest = a4;
-            match unsafe { sched::task_mut_ref(tid).caps.get(src) } {
+            match  { sched::task_mut_ref(tid).caps.get(src) } {
                 // No amplification (rights ⊆ source) AND the source must carry
                 // GRANT to be handed to another task (seL4 rule).
                 Some(c) if c.rights.contains(rights)
@@ -1608,11 +1602,11 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                     && may_control(tid, target) => {
                     let badge = if want_badge != 0 { want_badge } else { c.badge };
                     if dest == u64::MAX || dest == 0 {
-                        match unsafe { sched::task_mut_ref(target).caps.mint_from(c.kind, rights, badge, c.id) } {
+                        match  { sched::task_mut_ref(target).caps.mint_from(c.kind, rights, badge, c.id) } {
                             Some(s) => s as u64,
                             None => u64::MAX,
                         }
-                    } else if unsafe { sched::task_mut_ref(target).caps.mint_at(dest as usize, c.kind, rights, badge, c.id) } {
+                    } else if sched::task_mut_ref(target).caps.mint_at(dest as usize, c.kind, rights, badge, c.id) {
                         dest
                     } else {
                         u64::MAX
@@ -1627,7 +1621,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // file bytes to vaddr and zero-fills to memsz. No ELF knowledge here.
             let entry = a0;
             let stack = a1;
-            let ptr = a2 as *const u64;
+            let _ptr = a2 as *const u64;
             // 4th arg arrives in r10 (see sc4 in user programs).
             let n = a3 as usize;
             if n == 0 || n > 16 {
@@ -1691,7 +1685,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_EP_NB_SEND => {
             // a0 = Endpoint cap slot, a1 = word, a2 = optional cap slot (u64::MAX none).
             let slot = a0 as usize;
-            let eid = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            let eid = match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Endpoint(x) => x,
                     _ => return u64::MAX,
@@ -1700,7 +1694,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             };
             let mut m = sched::Msg::one(a1);
             if a2 != u64::MAX {
-                if let Some(c) = unsafe { sched::task_mut_ref(tid).caps.get(a2 as usize) } {
+                if let Some(c) =  { sched::task_mut_ref(tid).caps.get(a2 as usize) } {
                     // seL4 Grant rule: NBSend capability transfer requires GRANT
                     // on the source capability (consistent with SYS_SEND /
                     // SYS_SEND_CAPS / SYS_CALLV).
@@ -1714,7 +1708,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_EP_CANCEL_BADGED_SENDS => {
             // a0 = Endpoint cap slot, a1 = badge to cancel.
             let slot = a0 as usize;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Endpoint(eid) => sched::cancel_badged_sends(tid, eid, a1),
                     _ => u64::MAX,
@@ -1725,7 +1719,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_EP_YIELD_TO => {
             // a0 = Endpoint cap slot: yield to the oldest task blocked on it.
             let slot = a0 as usize;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Endpoint(eid)
                         if c.rights.contains(crate::cap::Rights::SEND) =>
@@ -1740,7 +1734,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_NOTIF_BIND_TCB => {
             // a0 = Notification cap slot, a1 = target tid (u64::MAX clears).
             let slot = a0 as usize;
-            let nid = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            let nid = match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE)
                     || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
                     crate::cap::ObjKind::Notification(x) => x,
@@ -1763,7 +1757,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             if a1 == u64::MAX {
                 if sched::set_timeout_endpoint(target, 0) { 0 } else { u64::MAX }
             } else {
-                match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
                     Some(c) if c.rights.contains(crate::cap::Rights::SEND)
                         || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
                         crate::cap::ObjKind::Endpoint(eid) => {
@@ -1782,7 +1776,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             if a1 == u64::MAX {
                 if sched::set_fault_endpoint(target, 0) { 0 } else { u64::MAX }
             } else {
-                match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
                     Some(c) if c.rights.contains(crate::cap::Rights::SEND)
                         || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
                         crate::cap::ObjKind::Endpoint(eid) => {
@@ -1839,11 +1833,11 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) {
                 u64::MAX
             } else {
-                match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                match  { sched::task_mut_ref(tid).caps.get(slot) } {
                     Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                         crate::cap::ObjKind::SharedPage(id) => match crate::object::shared_frame(id) {
                             Some(frame) => {
-                                let cr3 = unsafe { sched::task_mut_ref(target).cr3 };
+                                let cr3 =  { sched::task_mut_ref(target).cr3 };
                                 if cr3 == 0 {
                                     u64::MAX
                                 } else {
@@ -1868,7 +1862,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_CAP_OBJID => {
             // rdi = cap slot -> the object id behind it (Endpoint/SharedPage/etc).
-            match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Endpoint(x)
                     | crate::cap::ObjKind::SharedPage(x)
@@ -1959,7 +1953,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // still-pending Call (same caller + call sequence), delivers the
             // reply and consumes the Reply object (one-shot).
             let slot = a0 as usize;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Reply(rid) => {
                         if sched::reply_via_obj(tid, rid, a1) { 0 } else { u64::MAX }
@@ -1974,22 +1968,6 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // kernel-installed one-shot binding — no endpoint argument, so the
             // server cannot target an arbitrary endpoint (no confused deputy).
             if sched::reply(tid, a0) { 0 } else { u64::MAX }
-        }
-        OP_UNTYPED_CREATE => {
-            // rdi = pages. Create untyped memory; install a cap in the caller.
-            match crate::object::create_untyped(a0 as usize) {
-                Some(id) => match unsafe {
-                    sched::task_mut_ref(tid).caps.mint(
-                        crate::cap::ObjKind::Untyped(id),
-                        crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT,
-                        0,
-                    )
-                } {
-                    Some(slot) => slot as u64,
-                    None => u64::MAX,
-                },
-                None => u64::MAX,
-            }
         }
         OP_UNTYPED_RETYPE => {
             // rdi = untyped cap slot, rsi = byte offset, rdx = type
@@ -2023,7 +2001,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 1 => crate::object::FRAME_SIZE_SMALL + crate::sched::KSTACK as u64,
                 _ => fsize.max(crate::object::FRAME_SIZE_SMALL),
             };
-            let uid = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            let uid = match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Untyped(uid) => uid,
                     _ => return u64::MAX,
@@ -2051,7 +2029,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // (that returned a non-contiguous first..first+N-1 and broke callers
             // that index first+k; issue seen on aarch64/riscv).
             let reserved = if count > 1 {
-                match unsafe { sched::task_mut_ref(tid).caps.find_contiguous(count as usize) } {
+                match  { sched::task_mut_ref(tid).caps.find_contiguous(count as usize) } {
                     Some(s0) => Some(s0),
                     None => return u64::MAX,
                 }
@@ -2098,18 +2076,18 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         let r = Rights::ALL;
                         if let Some(s0) = reserved {
                             // Place into the reserved contiguous range.
-                            let ok = unsafe { sched::task_mut_ref(tid).caps.mint_at(s0 + k as usize, kind, r, 0, 0) };
+                            let ok =  { sched::task_mut_ref(tid).caps.mint_at(s0 + k as usize, kind, r, 0, 0) };
                             if !ok {
                                 // Roll back the caps already placed in the range.
                                 for j in 0..k {
-                                    unsafe { sched::task_mut_ref(tid).caps.revoke_local(
+                                     { sched::task_mut_ref(tid).caps.revoke_local(
                                         sched::task_mut_ref(tid).caps.cap_id_of(s0 + j as usize)); }
                                 }
                                 return u64::MAX;
                             }
                             if first == u64::MAX { first = s0 as u64; }
                         } else {
-                            match unsafe { sched::task_mut_ref(tid).caps.mint(kind, r, 0) } {
+                            match  { sched::task_mut_ref(tid).caps.mint(kind, r, 0) } {
                                 Some(s) => { if first == u64::MAX { first = s as u64; } }
                                 None => return if first == u64::MAX { u64::MAX } else { first },
                             }
@@ -2118,7 +2096,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                     None => {
                         if let Some(s0) = reserved {
                             for j in 0..k {
-                                unsafe { sched::task_mut_ref(tid).caps.revoke_local(
+                                 { sched::task_mut_ref(tid).caps.revoke_local(
                                     sched::task_mut_ref(tid).caps.cap_id_of(s0 + j as usize)); }
                             }
                             return u64::MAX;
@@ -2133,7 +2111,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // rdi = Frame cap slot. Map the frame (4 KiB / 2 MiB / 1 GiB) into the
             // caller's VSpace at a size-aligned VA and return that VA.
             let slot = a0 as usize;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::Frame(fid) => {
                         // seL4 Page_Map: mapping rights bounded by the Frame cap
@@ -2227,7 +2205,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // a0 = Tcb cap slot, a1 = caller VSpace cap slot. Switch the bound
             // task address space (seL4 TCB_SetSpace) authorized by the TCB cap.
             let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
-            match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+            match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::VSpace(vid) => match crate::object::vspace_root(vid) {
                         Some(root) => { sched::set_task_space(target, root); 0 }
@@ -2272,7 +2250,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             match crate::object::create(crate::object::ObjType::Reply) {
                 Some(id) => {
                     if !crate::object::reply_obj_set(id, caller, seq) { return u64::MAX; }
-                    match unsafe { sched::task_mut_ref(tid).caps.mint(
+                    match  { sched::task_mut_ref(tid).caps.mint(
                         crate::cap::ObjKind::Reply(id),
                         crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT,
                         0,
@@ -2351,7 +2329,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let irq = a1 as u8;
             match crate::object::create_irq_handler(irq) {
                 Some(id) => {
-                    match unsafe { sched::task_mut_ref(tid).caps.mint(
+                    match  { sched::task_mut_ref(tid).caps.mint(
                         crate::cap::ObjKind::IrqHandler(id),
                         crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT,
                         0,
@@ -2365,14 +2343,14 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_IRQ_BIND_NOTIF => {
             // a0 = IRQHandler cap slot, a1 = caller's Notification cap slot.
-            let hid = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let hid = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::IrqHandler(x) => x,
                     _ => return u64::MAX,
                 },
                 _ => return u64::MAX,
             };
-            let nid = match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+            let nid = match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE)
                     || c.rights.contains(crate::cap::Rights::RECV)
                     || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
@@ -2395,10 +2373,10 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_IRQ_UNBIND_NOTIF => {
             // a0 = IRQHandler cap slot (unused beyond authority), a1 = Notification slot.
-            match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::IrqHandler(_) => {
-                        match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                        match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
                             // Unbinding mutates the Notification binding: require
                             // WRITE/RECV/GRANT on the Notification cap (same rule as
                             // IRQ_H_BIND_NOTIFICATION).
@@ -2421,7 +2399,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_CAP_KIND => {
             // a0 = invoked cap slot (unused), a1 = slot to identify.
             use crate::cap::ObjKind;
-            match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+            match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
                 Some(c) => match c.kind {
                     ObjKind::Empty => 0,
                     ObjKind::Endpoint(_) => 1,
@@ -2456,7 +2434,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             if a1 == u64::MAX {
                 if sched::set_fault_endpoint(target, 0) { 0 } else { u64::MAX }
             } else {
-                match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
                     Some(c) if c.rights.contains(crate::cap::Rights::SEND)
                         || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
                         crate::cap::ObjKind::Endpoint(eid) => {
@@ -2473,7 +2451,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             if a1 == u64::MAX {
                 if sched::set_timeout_endpoint(target, 0) { 0 } else { u64::MAX }
             } else {
-                match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
                     Some(c) if c.rights.contains(crate::cap::Rights::SEND)
                         || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
                         crate::cap::ObjKind::Endpoint(eid) => {
@@ -2487,14 +2465,14 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_TCB_CREATE_THREAD => {
             // a0 = Tcb cap slot, a1 = VSpace cap slot, a2 = arg -> tid or u64::MAX.
-            let tcb_id = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let tcb_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Tcb(x) => x,
                     _ => return u64::MAX,
                 },
                 _ => return u64::MAX,
             };
-            let vs = match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+            let vs = match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::VSpace(vid) => crate::object::vspace_root(vid),
                     _ => None,
@@ -2511,7 +2489,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_TCB_CONFIGURE => {
             // rdi = TCB cap slot, rsi = entry, rdx = stack top.
-            match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Tcb(id) => {
                         if crate::object::tcb_configure(id, a1, a2) { 0 } else { u64::MAX }
@@ -2525,14 +2503,14 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // a0 = CNode cap slot, a1 = caller's source cap slot, a2 = dst slot
             // in the CNode, a3 = rights mask. Copies a (weakened) cap into the
             // CNode; the new cap is a child in the global derivation tree.
-            let cnode_id = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::WRITE) => x,
                     _ => return u64::MAX,
                 },
                 None => return u64::MAX,
             };
-            let src = match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+            let src = match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
                 Some(c) => c,
                 None => return u64::MAX,
             };
@@ -2550,14 +2528,14 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_CNODE_MINT => {
             // a0 = CNode cap slot, a1 = caller src cap slot, a2 = dst slot,
             // a3 = rights, a4 = badge override (0 keeps source badge).
-            let cnode_id = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::WRITE) => x,
                     _ => return u64::MAX,
                 },
                 None => return u64::MAX,
             };
-            let src = match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+            let src = match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
                 Some(c) => c,
                 None => return u64::MAX,
             };
@@ -2576,7 +2554,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_CNODE_GET => {
             // a0 = CNode cap slot, a1 = slot in the CNode -> object id (or u64::MAX).
-            let cnode_id = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::READ) => x,
                     _ => return u64::MAX,
@@ -2613,7 +2591,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_CNODE_DELETE => {
             // a0 = CNode cap slot, a1 = slot in the CNode -> 0 if deleted.
-            let cnode_id = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::WRITE) => x,
                     _ => return u64::MAX,
@@ -2631,7 +2609,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_CNODE_MOVE => {
             // a0 = CNode cap slot, a1 = src slot in the CNode, a2 = dst slot.
-            let cnode_id = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::WRITE) => x,
                     _ => return u64::MAX,
@@ -2646,7 +2624,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_CNODE_ROTATE => {
             // a0 = CNode cap slot, a1 = slot A in the CNode, a2 = slot B.
-            let cnode_id = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::WRITE) => x,
                     _ => return u64::MAX,
@@ -2662,7 +2640,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_CNODE_MUTATE => {
             // a0 = CNode cap slot, a1 = slot in the CNode, a2 = new rights,
             // a3 = new badge (0 keeps the current badge).
-            let cnode_id = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::WRITE) => x,
                     _ => return u64::MAX,
@@ -2686,7 +2664,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_CNODE_REVOKE => {
             // a0 = CNode cap slot, a1 = slot in the CNode: revoke that cap and its
             // derivation subtree across all tables (seL4 CNode_Revoke).
-            let cnode_id = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::WRITE) => x,
                     _ => return u64::MAX,
@@ -2704,7 +2682,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_SC_BIND => {
             // a0 = SC cap slot, a1 = target tid. Binds this SC to the task (one
             // SC per thread; refuses if the SC is held by another task).
-            match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::SchedContext(id) => {
                         let target = a1 as usize;
@@ -2728,7 +2706,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_SC_UNBIND => {
             // a0 = SC cap slot: unbind the SC from whatever task holds it.
-            match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::SchedContext(id) => {
                         let bound = crate::object::sc_bound_task(id);
@@ -2745,7 +2723,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_SC_ADD_REFILL => {
             // a0 = SC cap slot, a1 = budget, a2 = period. Append a refill entry.
-            match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::SchedContext(id) => {
                         if crate::object::sc_add_refill(id, a1, a2) { 0 } else { u64::MAX }
@@ -2757,7 +2735,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_SC_CONFIGURE => {
             // rdi = SC cap slot, rsi = budget, rdx = period.
-            match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::SchedContext(id) => {
                         if crate::object::sc_configure(id, a1, a2) { 0 } else { u64::MAX }
@@ -2773,8 +2751,8 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // scheduling context from the SC object and records the TCB) — proving
             // the retyped objects actually govern a running task.
             if !may_control(tid, a2 as usize) { return u64::MAX; }
-            let tcb_cap = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) };
-            let sc_cap = unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) };
+            let tcb_cap =  { sched::task_mut_ref(tid).caps.get(a0 as usize) };
+            let sc_cap =  { sched::task_mut_ref(tid).caps.get(a1 as usize) };
             let tcb_ok = tcb_cap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)).unwrap_or(false);
             let sc_ok = sc_cap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)).unwrap_or(false);
             if !tcb_ok || !sc_ok { return u64::MAX; }
@@ -2792,10 +2770,10 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // rdi = Frame cap slot. Unmap that physical frame from the caller's
             // address space (VSpace map/unmap semantics) and return the number of
             // mappings cleared.
-            match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::Frame(fid) => {
-                        let cr3 = unsafe { sched::task_mut_ref(tid).cr3 };
+                        let cr3 =  { sched::task_mut_ref(tid).cr3 };
                         if cr3 == 0 { return u64::MAX; }
                         // Goes through vspace_unmap_in_root: drops frame refs and
                         // performs the synchronous TLB shootdown (revocation must
@@ -2814,8 +2792,8 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // seL4 Page_Map: the requested mapping rights must be covered by the
             // Frame capability's own rights (READ/WRITE); a read-only Frame cap
             // cannot be mapped writable.
-            let fcap = unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) };
-            let vcap = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) };
+            let fcap =  { sched::task_mut_ref(tid).caps.get(a1 as usize) };
+            let vcap =  { sched::task_mut_ref(tid).caps.get(a0 as usize) };
             // seL4 Page_Map: the VSpace capability must carry WRITE (mapping
             // modifies the address space) and READ (the mapping is usable).
             if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
@@ -2845,13 +2823,13 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_VSPACE_UNMAP => {
             // seL4: mutating a VSpace requires WRITE on the VSpace capability.
-            let vcap = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) };
+            let vcap =  { sched::task_mut_ref(tid).caps.get(a0 as usize) };
             if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
                 && c.rights.contains(crate::cap::Rights::READ)).unwrap_or(false) {
                 return u64::MAX;
             }
             // a0 = VSpace cap slot, a1 = vaddr -> unmap that page (1/0).
-            let vk = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) }.map(|c| c.kind);
+            let vk =  { sched::task_mut_ref(tid).caps.get(a0 as usize) }.map(|c| c.kind);
             match vk {
                 Some(crate::cap::ObjKind::VSpace(vid)) => {
                     if crate::object::vspace_unmap_va(vid, a1) { 1 } else { 0 }
@@ -2861,13 +2839,13 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_VSPACE_PROTECT => {
             // seL4: mutating a VSpace requires WRITE on the VSpace capability.
-            let vcap = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) };
+            let vcap =  { sched::task_mut_ref(tid).caps.get(a0 as usize) };
             if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
                 && c.rights.contains(crate::cap::Rights::READ)).unwrap_or(false) {
                 return u64::MAX;
             }
             // a0 = VSpace cap slot, a1 = vaddr, a2 = rights -> 1/0.
-            let vk = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) }.map(|c| c.kind);
+            let vk =  { sched::task_mut_ref(tid).caps.get(a0 as usize) }.map(|c| c.kind);
             match vk {
                 Some(crate::cap::ObjKind::VSpace(vid)) => {
                     let mut perms = a2;
@@ -2882,13 +2860,13 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_VSPACE_SPLIT => {
             // seL4: mutating a VSpace requires WRITE on the VSpace capability.
-            let vcap = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) };
+            let vcap =  { sched::task_mut_ref(tid).caps.get(a0 as usize) };
             if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
                 && c.rights.contains(crate::cap::Rights::READ)).unwrap_or(false) {
                 return u64::MAX;
             }
             // a0 = VSpace cap slot, a1 = vaddr inside a huge leaf -> 1/0.
-            let vk = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) }.map(|c| c.kind);
+            let vk =  { sched::task_mut_ref(tid).caps.get(a0 as usize) }.map(|c| c.kind);
             match vk {
                 Some(crate::cap::ObjKind::VSpace(vid)) => {
                     if crate::object::vspace_split(vid, a1) { 1 } else { 0 }
@@ -2902,13 +2880,13 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // object::vspace_unmap so frame refs are dropped AND a synchronous
             // TLB shootdown is performed (the old direct arch::unmap_frame_sized
             // skipped both).
-            let vcap = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) };
+            let vcap =  { sched::task_mut_ref(tid).caps.get(a0 as usize) };
             if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
                 && c.rights.contains(crate::cap::Rights::READ)).unwrap_or(false) {
                 return u64::MAX;
             }
             let vk = vcap.map(|c| c.kind);
-            let fk = unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) }.map(|c| c.kind);
+            let fk =  { sched::task_mut_ref(tid).caps.get(a1 as usize) }.map(|c| c.kind);
             match (vk, fk) {
                 (Some(crate::cap::ObjKind::VSpace(vid)), Some(crate::cap::ObjKind::Frame(fid))) => {
                     crate::object::vspace_unmap(vid, fid)
@@ -2921,7 +2899,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // a2 = start VA, a3 = rights, a4 = count (1..=64). Each Frame cap
             // must cover the requested READ/WRITE (seL4 Page_Map: no
             // amplification); the batch is validated up front and all-or-nothing.
-            let vcap = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) };
+            let vcap =  { sched::task_mut_ref(tid).caps.get(a0 as usize) };
             if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
                 && c.rights.contains(crate::cap::Rights::READ)).unwrap_or(false) {
                 return u64::MAX;
@@ -2941,7 +2919,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             perms |= crate::arch::map::USER;
             let mut frames = [0u64; 64];
             for i in 0..count {
-                let c = match unsafe { sched::task_mut_ref(tid).caps.get(slots[i] as usize) } {
+                let c = match  { sched::task_mut_ref(tid).caps.get(slots[i] as usize) } {
                     Some(c) => c,
                     None => return u64::MAX,
                 };
@@ -2963,7 +2941,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_VSPACE_UNMAP_RANGE => {
             // a0 = VSpace cap slot (WRITE|READ), a1 = start VA, a2 = count of
             // consecutive 4 KiB pages. One synchronous shootdown for the range.
-            let vcap = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) };
+            let vcap =  { sched::task_mut_ref(tid).caps.get(a0 as usize) };
             if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
                 && c.rights.contains(crate::cap::Rights::READ)).unwrap_or(false) {
                 return u64::MAX;
@@ -2977,7 +2955,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_VSPACE_PROTECT_RANGE => {
             // a0 = VSpace cap slot (WRITE|READ), a1 = start VA, a2 = count,
             // a3 = rights. One synchronous shootdown for the range.
-            let vcap = unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) };
+            let vcap =  { sched::task_mut_ref(tid).caps.get(a0 as usize) };
             if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
                 && c.rights.contains(crate::cap::Rights::READ)).unwrap_or(false) {
                 return u64::MAX;
@@ -2996,7 +2974,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // -> physical PA of the page-table page at that level covering
             // vaddr, or u64::MAX. Exposes the VSpace's lower page tables to
             // ring 3 (VSpace/PageTable split).
-            let vid = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let vid = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::VSpace(x) => x,
                     _ => return u64::MAX,
@@ -3011,7 +2989,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_VSPACE_PT_CAP => {
             // a0 = VSpace cap slot (READ), a1 = level (0..3), a2 = vaddr ->
             // cap slot of a borrowed PageTable object for the existing table.
-            let vid = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let vid = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::VSpace(x) => x,
                     _ => return u64::MAX,
@@ -3023,7 +3001,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             if level > 3 { return u64::MAX; }
             let pa = match crate::arch::pt_table_at(root, level, a2) { Some(p) => p, None => return u64::MAX };
             let ptid = match crate::object::create_pagetable_borrowed(pa, level) { Some(id) => id, None => return u64::MAX };
-            match unsafe { sched::task_mut_ref(tid).caps.mint(
+            match  { sched::task_mut_ref(tid).caps.mint(
                 crate::cap::ObjKind::PageTable(ptid),
                 crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0) } {
                 Some(s) => s as u64,
@@ -3032,7 +3010,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_VSPACE_EXPLICIT => {
             // a0 = VSpace cap (WRITE), a1 = 1 explicit / 0 implicit.
-            let vid = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let vid = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::VSpace(x) => x,
                     _ => return u64::MAX,
@@ -3043,7 +3021,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_VSPACE_ATTACH_PT => {
             // a0 = VSpace cap (WRITE), a1 = level (1..3), a2 = vaddr, a3 = PageTable cap slot (READ).
-            let vid = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let vid = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::VSpace(x) => x,
                     _ => return u64::MAX,
@@ -3051,7 +3029,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 _ => return u64::MAX,
             };
             let root = match crate::object::vspace_root(vid) { Some(r) => r, None => return u64::MAX };
-            let child_pa = match unsafe { sched::task_mut_ref(tid).caps.get(a3 as usize) } {
+            let child_pa = match  { sched::task_mut_ref(tid).caps.get(a3 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::PageTable(id) => match crate::object::pagetable_pa(id) { Some(pa) => pa, None => return u64::MAX },
                     _ => return u64::MAX,
@@ -3064,7 +3042,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // A page table installed into a VSpace is owned by it from now on:
             // mark the PageTable object borrowed so destroying the cap cannot
             // free a page the VSpace still references.
-            if let Some(c) = unsafe { sched::task_mut_ref(tid).caps.get(a3 as usize) } {
+            if let Some(c) =  { sched::task_mut_ref(tid).caps.get(a3 as usize) } {
                 if let crate::cap::ObjKind::PageTable(id) = c.kind {
                     crate::object::mark_pagetable_borrowed(id);
                 }
@@ -3075,7 +3053,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // a0 = untyped cap slot (needs WRITE). Destroy every object retyped
             // from this untyped and clear its bitmap pages; returns the count.
             let slot = a0 as usize;
-            let uid = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            let uid = match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Untyped(uid) => uid,
                     _ => return u64::MAX,
@@ -3087,11 +3065,11 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_UNTYPED_SPLIT => {
             // rdi = parent untyped cap, rsi = offset, rdx = pages. Carve a child
             // Untyped node (hierarchical retype); install its cap in the caller.
-            match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Untyped(uid) => {
                         match crate::object::untyped_split(uid, a1, a2 as usize) {
-                            Some(child) => match unsafe {
+                            Some(child) => match  {
                                 sched::task_mut_ref(tid).caps.mint(
                                     crate::cap::ObjKind::Untyped(child),
                                     crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT,
@@ -3114,7 +3092,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // badge out ptr (0 = skip). Non-blocking.
             let ep = a0;
             let want = (a2 as usize).min(sched::MSG_WORDS);
-            let cr3 = unsafe { sched::task_mut_ref(tid).cr3 };
+            let cr3 =  { sched::task_mut_ref(tid).cr3 };
             if want > 0 {
                 if cr3 == 0 || a1 < crate::user::USER_BASE
                     || crate::arch::probe_user_paddr(cr3, a1, true).is_none() { return u64::MAX; }
@@ -3137,7 +3115,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // state). All guest policy is the caller's job via vmwrite below.
             match crate::object::create_vcpu() {
                 Some(id) => {
-                    match unsafe { sched::task_mut_ref(tid).caps.mint(
+                    match  { sched::task_mut_ref(tid).caps.mint(
                         crate::cap::ObjKind::Vcpu(id),
                         crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0) } {
                         Some(slot) => slot as u64,
@@ -3151,7 +3129,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let slot = a0 as usize;
             let field = a1 as u32;
             let val = a2;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::WRITE) => match crate::object::vcpu_handle(id) {
                         Some(h) if crate::vmm::vmwrite_field(h, field, val) => 0,
@@ -3165,7 +3143,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_VCPU_VMREAD => {
             let slot = a0 as usize;
             let field = a1 as u32;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::READ) => match crate::object::vcpu_handle(id) {
                         Some(h) => crate::vmm::vmread_field(h, field).unwrap_or(u64::MAX),
@@ -3178,7 +3156,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_VCPU_RUN => {
             let slot = a0 as usize;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::WRITE) => match crate::object::vcpu_handle(id) {
                         Some(h) => {
@@ -3207,7 +3185,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // a0 = Vcpu cap slot -> GPA of the last EPT violation (seL4
             // VCPU_GET_FAULT_GPA). READ right required.
             let slot = a0 as usize;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::READ) => {
                         crate::object::vcpu_handle(id).and_then(|h| crate::vmm::fault_gpa(h)).unwrap_or(u64::MAX)
@@ -3220,7 +3198,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_IOMMU_MAP => {
             // a0 = Iommu cap slot (WRITE), a1 = IOVA, a2 = HPA, a3 = size
             // (4096 or 2 MiB, 0 => 4096), a4 = perms bits (0 => RWX).
-            let root = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return u64::MAX },
                     _ => return u64::MAX,
@@ -3232,7 +3210,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             if crate::vmm::iommu_map(root, a1, a2, size, perms) { 0 } else { u64::MAX }
         }
         OP_IOMMU_UNMAP => {
-            let root = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return u64::MAX },
                     _ => return u64::MAX,
@@ -3243,7 +3221,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_IOMMU_TRANSLATE => {
             // a0 = Iommu cap slot (READ), a1 = IOVA -> HPA | perms<<56 or u64::MAX.
-            let root = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return u64::MAX },
                     _ => return u64::MAX,
@@ -3258,7 +3236,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_PT_SETLEVEL => {
             // a0 = PageTable cap (WRITE), a1 = level (0..3). The level defines
             // which bits of vaddr index the table (0=root .. 3=PT).
-            match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::PageTable(id) => {
                         if a1 > 3 { return u64::MAX; }
@@ -3273,7 +3251,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // a0 = PageTable cap slot: the level comes from the object's
             // frame-size-encoded tag: we store the level in frame_size bits
             // (0..3); default 3 (PT). Requires READ.
-            match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::PageTable(id) => crate::object::pagetable_level(id).unwrap_or(u64::MAX),
                     _ => u64::MAX,
@@ -3282,7 +3260,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             }
         }
         OP_PT_PHYS => {
-            match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::PageTable(id) => crate::object::pagetable_pa(id).unwrap_or(u64::MAX),
                     _ => u64::MAX,
@@ -3293,7 +3271,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_PT_MAP => {
             // a0 = parent PageTable cap (WRITE), a1 = vaddr, a2 = child
             // PageTable cap slot (READ), a3 = perms (bit0 write, bit1 user).
-            let (parent_pa, parent_level) = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let (parent_pa, parent_level) = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::PageTable(id) => match (crate::object::pagetable_pa(id), crate::object::pagetable_level(id)) {
                         (Some(pa), Some(l)) => (pa, l),
@@ -3303,7 +3281,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 },
                 _ => return u64::MAX,
             };
-            let child_pa = match unsafe { sched::task_mut_ref(tid).caps.get(a2 as usize) } {
+            let child_pa = match  { sched::task_mut_ref(tid).caps.get(a2 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::PageTable(id) => match crate::object::pagetable_pa(id) { Some(pa) => pa, None => return u64::MAX },
                     _ => return u64::MAX,
@@ -3321,7 +3299,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             0
         }
         OP_PT_UNMAP => {
-            let (pa, level) = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let (pa, level) = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::PageTable(id) => match (crate::object::pagetable_pa(id), crate::object::pagetable_level(id)) {
                         (Some(pa), Some(l)) => (pa, l),
@@ -3337,7 +3315,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             if old != 0 { 1 } else { 0 }
         }
         OP_PT_ENTRY => {
-            let (pa, level) = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let (pa, level) = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::PageTable(id) => match (crate::object::pagetable_pa(id), crate::object::pagetable_level(id)) {
                         (Some(pa), Some(l)) => (pa, l),
@@ -3352,7 +3330,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_PT_INSTALL => {
             // a0 = PageTable cap (WRITE, level 3), a1 = vaddr, a2 = Frame cap slot.
-            let (pa, level) = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let (pa, level) = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::PageTable(id) => match (crate::object::pagetable_pa(id), crate::object::pagetable_level(id)) {
                         (Some(pa), Some(l)) => (pa, l),
@@ -3363,7 +3341,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 _ => return u64::MAX,
             };
             if level != crate::pagetable::LEVEL_PT { return u64::MAX; }
-            let (phys, rights) = match unsafe { sched::task_mut_ref(tid).caps.get(a2 as usize) } {
+            let (phys, rights) = match  { sched::task_mut_ref(tid).caps.get(a2 as usize) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Frame(id) => match crate::object::frame_info(id) {
                         Some(p) => (p, c.rights),
@@ -3384,7 +3362,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // a0 = Iommu cap slot (WRITE), a1 = PCI requester id. Builds the
             // VT-d root/context entries pointing at this domain's second-level
             // page table (seL4 IOMMU/DMA-domain attach).
-            let root = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return u64::MAX },
                     _ => return u64::MAX,
@@ -3396,7 +3374,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_IOMMU_CONTEXT => {
             // a0 = Iommu cap slot (READ), a1 = requester id -> encoded context
             // entry or u64::MAX when the bus/context entry is absent.
-            let root = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return u64::MAX },
                     _ => return u64::MAX,
@@ -3413,7 +3391,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // (0 = platform DT/ACPI node). Programs the remapping unit with this
             // domain's root/stream/context table. Returns 1 if a unit was
             // programmed, 0 when no unit exists, u64::MAX on a bad cap.
-            let root = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return u64::MAX },
                     _ => return u64::MAX,
@@ -3426,14 +3404,14 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // a0 = Vcpu cap slot (WRITE), a1 = Ept cap slot (READ). seL4
             // VCPU_SetEPTP: the kernel programs EPTP from a validated Ept object
             // (the VMM never writes EPTP itself).
-            let vid = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let vid = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Vcpu(x) => x,
                     _ => return u64::MAX,
                 },
                 _ => return u64::MAX,
             };
-            let eid = match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+            let eid = match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::Ept(x) => x,
                     _ => return u64::MAX,
@@ -3445,7 +3423,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             if crate::vmm::set_eptp(vh, ept_root) { 0 } else { u64::MAX }
         }
         OP_VCPU_GET_EPT => {
-            let vid = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let vid = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::Vcpu(x) => x,
                     _ => return u64::MAX,
@@ -3461,7 +3439,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // (4096 or 2 MiB), a4 = perms bucket (bit0=R, bit1=W, bit2=X; 0 = RWX).
             // seL4 EPT_Map: kernel allocates the lower tables, validates
             // alignment and replaces nothing.
-            let root = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Ept(x) => match crate::object::ept_root(x) { Some(r) => r, None => return u64::MAX },
                     _ => return u64::MAX,
@@ -3473,7 +3451,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             if crate::vmm::ept_map(root, a1, a2, size, perms) { 0 } else { u64::MAX }
         }
         OP_EPT_UNMAP => {
-            let root = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Ept(x) => match crate::object::ept_root(x) { Some(r) => r, None => return u64::MAX },
                     _ => return u64::MAX,
@@ -3485,7 +3463,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_EPT_TRANSLATE => {
             // a0 = Ept cap slot (READ), a1 = gpa -> HPA | (perms << 56), or
             // u64::MAX when unmapped.
-            let root = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::Ept(x) => match crate::object::ept_root(x) { Some(r) => r, None => return u64::MAX },
                     _ => return u64::MAX,
@@ -3502,7 +3480,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // u64::MAX to unbind). seL4 VCPU_SetTCB: the vCPU runs under the
             // bound TCB; a task that does not own the bound TCB cannot run it.
             let slot = a0 as usize;
-            let vid = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            let vid = match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Vcpu(x) => x,
                     _ => return u64::MAX,
@@ -3510,7 +3488,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 _ => return u64::MAX,
             };
             let tcb_id = if a1 == u64::MAX { 0 } else {
-                match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+                match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
                     Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                         crate::cap::ObjKind::Tcb(x) => x,
                         _ => return u64::MAX,
@@ -3525,7 +3503,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_VCPU_GET_TCB => {
             let slot = a0 as usize;
-            let vid = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            let vid = match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
                     crate::cap::ObjKind::Vcpu(x) => x,
                     _ => return u64::MAX,
@@ -3542,7 +3520,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // a0 = Vcpu cap slot (WRITE), a1 = vector (0 clears the pending
             // injection). seL4 VCPU_InjectIRQ equivalent.
             let slot = a0 as usize;
-            let vid = match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            let vid = match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::Vcpu(x) => x,
                     _ => return u64::MAX,
@@ -3557,7 +3535,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_VCPU_EXITINFO => {
             let slot = a0 as usize;
             let which = a1;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::READ) => match crate::object::vcpu_handle(id) {
                         Some(h) => if which == 1 {
@@ -3613,8 +3591,8 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // valid execution controls. Pure read mechanism — no policy.
             let slot = a0 as usize;
             let msr = a1 as u32;
-            let is_cap = matches!(msr, 0x480..=0x48d | 0x48e | 0x48f | 0x490 | 0x485 | 0x486 | 0x487 | 0x488 | 0x489 | 0x48b);
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            let is_cap = matches!(msr, 0x480..=0x490);
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) if is_cap => match c.kind {
                     crate::cap::ObjKind::Vcpu(_) if c.rights.contains(crate::cap::Rights::READ) => crate::vmm::cap_msr(msr),
                     _ => u64::MAX,
@@ -3624,7 +3602,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_VCPU_SETESI => {
             let slot = a0 as usize;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::WRITE) => match crate::object::vcpu_handle(id) {
                         Some(h) => { crate::vmm::set_guest_esi(h, a1); 0 }
@@ -3638,7 +3616,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_VCPU_GETGPR => {
             let slot = a0 as usize;
             let idx = a1;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::READ) => match crate::object::vcpu_handle(id) {
                         Some(h) => crate::vmm::guest_gpr(h, idx).unwrap_or(u64::MAX),
@@ -3652,7 +3630,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_VCPU_SETGPR => {
             let slot = a0 as usize;
             let idx = a1;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::WRITE) => match crate::object::vcpu_handle(id) {
                         Some(h) => { crate::vmm::set_guest_gpr(h, idx, a2); 0 }
@@ -3686,7 +3664,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 let allowed = matches!(msr,
                     0xc0000081..=0xc0000084 | 0xc0000100..=0xc0000103);
                 let has_vcpu = {
-                    let caps = &unsafe { sched::task_mut_ref(tid) }.caps;
+                    let caps = & { sched::task_mut_ref(tid) }.caps;
                     let cap = caps.capacity();
                     let mut found = false;
                     for slot in 0..cap {
@@ -3709,7 +3687,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let slot = a0 as usize;
             let port = a1 as u16;
             let trap = a2 != 0;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::WRITE) => match crate::object::vcpu_handle(id) {
                         Some(h) => { crate::vmm::trap_io(h, port, trap); 0 }
@@ -3741,7 +3719,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         OP_VCPU_MSR_PASSTHRU => {
             let slot = a0 as usize;
             let msr = a1 as u32;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::WRITE) => match crate::object::vcpu_handle(id) {
                         Some(h) => { crate::vmm::msr_passthrough(h, msr); 0 }
@@ -3754,7 +3732,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
         }
         OP_VCPU_SETMSRSHADOW => {
             let slot = a0 as usize;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::WRITE) => match crate::object::vcpu_handle(id) {
                         Some(h) => { crate::vmm::set_guest_msr_shadow(h, a1 as u32, a2); 0 }
@@ -3793,7 +3771,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // Notification cap in slot rdi (0 if none). Lets a supervisor poll in
             // its own loop without blocking on a single notification.
             let slot = a0 as usize;
-            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+            match  { sched::task_mut_ref(tid).caps.get(slot) } {
                 Some(c) => match c.kind {
                     crate::cap::ObjKind::Notification(id)
                         if c.rights.contains(crate::cap::Rights::READ)
@@ -3843,7 +3821,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // Create a user task running in that VSpace (seL4 TCB+VSpace model: a
             // user-space loader builds the VSpace from Frames, then creates a TCB
             // bound to it). The caller owns the task (parent = caller).
-            let vs = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+            let vs = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::VSpace(vid) => Some(vid),
                     _ => None,
@@ -3888,7 +3866,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             // a0 = tid, a1 = VSpace cap slot: switch a task's address space.
             let target = a0 as usize;
             if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) { return u64::MAX; }
-            match unsafe { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
+            match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
                 Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
                     crate::cap::ObjKind::VSpace(vid) => match crate::object::vspace_root(vid) {
                         Some(root) => { sched::set_task_space(target, root); 0 }

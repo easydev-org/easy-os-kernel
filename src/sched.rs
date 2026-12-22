@@ -1029,7 +1029,7 @@ fn init_task_kstack(t: &mut Task, phys: u64, top: u64) {
     {
         let ret_slot = (top - 8) as *mut u64;
         unsafe {
-            *ret_slot = task_bootstrap as usize as u64;
+            *ret_slot = task_bootstrap as *const () as usize as u64;
             for k in 0..6 { *((top - 16 - k * 8) as *mut u64) = 0; }
         }
         t.kctx = top - 56;
@@ -1153,7 +1153,7 @@ fn rq_pop_locked(core: usize) -> usize {
                 if t < MAX_TASKS {
                     let dom = task(t).domain;
                     if dom != 0xFF {
-                        let cur = unsafe { SCHED_DOMAIN };
+                        let cur =  { SCHED_DOMAIN };
                         if cur >= 0 && dom as i16 != cur { continue; }
                     }
                 }
@@ -2062,7 +2062,7 @@ pub fn resume_task(tid: usize) -> bool {
 pub fn clear_exit_for_child(child: usize) {
     let _l = EXIT_LOCK.lock();
     unsafe {
-        for r in EXIT_RECS.iter_mut() {
+        for r in (*core::ptr::addr_of_mut!(EXIT_RECS)).iter_mut() {
             if r.child == child as i16 { *r = EMPTY_EXIT; }
         }
     }
@@ -2094,10 +2094,10 @@ pub fn record_exit_locked(parent: i16, child: usize, code: i64) {
     if parent < 0 { return; }
     let _l = EXIT_LOCK.lock();
     unsafe {
-        for r in EXIT_RECS.iter_mut() {
+        for r in (*core::ptr::addr_of_mut!(EXIT_RECS)).iter_mut() {
             if r.parent == parent && r.child == child as i16 { r.code = code; return; }
         }
-        for r in EXIT_RECS.iter_mut() {
+        for r in (*core::ptr::addr_of_mut!(EXIT_RECS)).iter_mut() {
             if r.parent < 0 { *r = ExitRec { parent, child: child as i16, code }; return; }
         }
         // Table full: overwrite the first record.
@@ -2109,7 +2109,7 @@ pub fn record_exit_locked(parent: i16, child: usize, code: i64) {
 pub fn take_exit(parent: usize, child: usize) -> Option<i64> {
     let _l = EXIT_LOCK.lock();
     unsafe {
-        for r in EXIT_RECS.iter_mut() {
+        for r in (*core::ptr::addr_of_mut!(EXIT_RECS)).iter_mut() {
             if r.parent == parent as i16 && r.child == child as i16 {
                 let c = r.code; *r = EMPTY_EXIT; return Some(c);
             }
@@ -2122,7 +2122,7 @@ pub fn take_exit(parent: usize, child: usize) -> Option<i64> {
 pub fn has_exit_record(parent: usize, child: usize) -> bool {
     let _l = EXIT_LOCK.lock();
     unsafe {
-        for r in EXIT_RECS.iter() {
+        for r in (*core::ptr::addr_of!(EXIT_RECS)).iter() {
             if r.parent == parent as i16 && r.child == child as i16 { return true; }
         }
     }
@@ -2382,14 +2382,12 @@ pub fn run() {
         // with no matching receiver, or a notify/wait whose source is gone.
         if !any_runnable() {
             let mut has_sender = false;   // kind 1: blocked trying to send
-            let mut has_recv = false;     // kind 2: blocked receiving
             let mut has_other = false;    // sleep/notify/wait (timer/child driven)
             for i in 1..MAX_TASKS {
                 let t = task(i);
                 if t.state != ST_BLOCKED { continue; }
                 match t.blk_kind {
                     1 => has_sender = true,
-                    2 => has_recv = true,
                     _ => has_other = true,
                 }
             }
@@ -2601,7 +2599,7 @@ pub fn ap_scheduler_loop(core: usize) -> ! {
         }
         let has_work = {
             let _l = crate::sync::SCHED.lock();
-            unsafe { rq_has_runnable_locked(core) }
+             rq_has_runnable_locked(core)
         };
         if has_work {
             crate::smp::AP_STAGE[core].0.store(12, Ordering::SeqCst);
@@ -2644,7 +2642,7 @@ pub fn revoke_object_everywhere(id: u64) -> usize {
         n += task_mut(i).caps.revoke_object(id);
     }
     // Caps to the destroyed object may also live in CNode object tables.
-    unsafe {
+     {
         let len = crate::object::object_count();
         for i in 0..len {
             if let Some(t) = crate::object::cnode_table_at(i) {

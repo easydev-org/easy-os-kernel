@@ -146,7 +146,7 @@ pub fn new_kernel_space() -> u64 {
 
     unsafe {
         let pml4p = pml4 as *mut u64;
-        let pdptp = pdpt as *mut u64;
+        let _pdptp = pdpt as *mut u64;
         // PGE: only LEAF entries may carry the G bit. Intermediate directory entries
         // (PML4/PDPT/PDE pointing at a lower table) must NOT set G (AMD is strict).
         *pml4p.add(0) = pdpt | PTE_PRESENT | PTE_WRITE;
