@@ -40,6 +40,7 @@ const SYS_CALLV: u64 = 25;
 const SYS_REPLY_RECV_REGS: u64 = 26;
 
 const INVOKE_ROOT: u64 = 0xffff_ffff;
+const VCPU_FAULT_GPA: u32 = 22;
 
 // Capability methods
 const CAP_COPY: u32 = 0x1001;
@@ -1071,6 +1072,32 @@ pub extern "C" fn _start() -> ! {
 
 unsafe fn main() -> ! {
     put_str("KTEST_BEGIN\n");
+
+    // 0) Boot ABI (seL4 boot model): a read-only bootinfo page at STARTUP_VA
+    //    describes the boot untyped the kernel handed to the root task; the
+    //    old magic root slot 0xffffffff is gone (all invocations name a real
+    //    capability: Root is at slot 1, the boot untyped at slot 2).
+    {
+        let bi = arch::STARTUP_VA as *const u64;
+        check(*(bi) == 0x424f_4f54_494e_464f, "bootinfo_magic");
+        check(*(bi.add(4)) == BOOT_UNTYPED_SLOT, "bootinfo_untyped_slot");
+        check(*(bi.add(5)) == ROOT_SLOT, "bootinfo_root_slot");
+        check(*(bi.add(3)) > 0 && (*(bi.add(3)) & 0xfff) == 0, "bootinfo_untyped_bytes");
+        // The boot untyped cap is a real Untyped cap (kind tag 7).
+        check(invoke1(inv(BOOT_UNTYPED_SLOT, CAP_KIND), BOOT_UNTYPED_SLOT) == 7, "boot_untyped_cap_kind");
+        // Root cap is a Root cap (kind tag 16).
+        check(invoke1(inv(ROOT_SLOT, CAP_KIND), ROOT_SLOT) == 16, "root_cap_kind");
+        // The legacy magic root slot is refused for a root method.
+        check(invoke1(inv_root(CAP_COUNT), 0) != u64::MAX, "root_cap_cap_count_ok");
+        check(invoke1(INVOKE_ROOT | ((CAP_COUNT as u64) << 32), 0) == u64::MAX, "magic_root_slot_refused");
+        // A root method on a non-Root cap is refused (e.g. TCB_CPU_COUNT on a Frame cap).
+        let f = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+        check(f != u64::MAX && invoke0(inv(f, TCB_CPU_COUNT)) == u64::MAX, "root_method_needs_root_cap");
+        let _ = invoke0(inv(f, CAP_DELETE));
+        // A child thread inherits the Root cap explicitly at slot 1 (checked
+        // indirectly: the child thread in attack_thread has no ambient authority
+        // over its parent; see test 13).
+    }
 
     // 1) Basic syscalls.
     let me = sys0(SYS_SELF);
@@ -3678,6 +3705,14 @@ unsafe fn main() -> ! {
             check(invoke2(inv(vc, VCPU_SETMSRSHADOW), 0, 0x1000) == 0, "vcpu_setmsrshadow");
             check(invoke2(inv(vc, VCPU_VMWRITE), 0x4000, 0x1234) == 0, "vcpu_vmwrite");
             check(invoke1(inv(vc, VCPU_VMREAD), 0x4000) == 0x1234, "vcpu_vmread");
+            // Host-state VMCS fields are kernel-owned: ring-3 cannot redirect
+            // VM-exit control flow (HOST_RIP 0x6c16, HOST_RSP 0x6c14, HOST_CR3
+            // 0x6c02, HOST_GS_BASE 0x6c08) — seL4 VCPU_WriteVMCS rule.
+            check(invoke2(inv(vc, VCPU_VMWRITE), 0x6c16, 0x4141_0000) == u64::MAX, "vcpu_vmwrite_host_rip_refused");
+            check(invoke2(inv(vc, VCPU_VMWRITE), 0x6c14, 0x4141_0000) == u64::MAX, "vcpu_vmwrite_host_rsp_refused");
+            check(invoke2(inv(vc, VCPU_VMWRITE), 0x6c02, 0x4141_0000) == u64::MAX, "vcpu_vmwrite_host_cr3_refused");
+            check(invoke2(inv(vc, VCPU_VMWRITE), 0x6c08, 0x4141_0000) == u64::MAX, "vcpu_vmwrite_host_gs_refused");
+            check(invoke0(inv(vc, VCPU_FAULT_GPA)) != u64::MAX, "vcpu_fault_gpa");
             // Destroying the Vcpu object releases its kernel-side VMX resources
             // and the vmm side-table slot: a recreated Vcpu works again and the
             // destroyed cap no longer resolves.
