@@ -3747,8 +3747,39 @@ unsafe fn main() -> ! {
         check(invoke1(inv_root(TCB_GET_DOMAIN), td) == 2, "domain_get_2");
         // Out-of-range domain refused.
         check(invoke2(inv_root(TCB_SET_DOMAIN), td, 99) == u64::MAX, "domain_set_range_refused");
-        // Disable domain scheduling again (empty schedule) and clean up.
-        check(invoke2(inv_root(SCHED_DOMAIN_SCHEDULE), 0, 0) == 0, "domain_schedule_clear");
+        // Domain scheduling really gates execution: make the ONLY runnable
+        // thread belong to domain 2 while the schedule is [1,2], so the BSP is
+        // in domain 1 and must not run it; then disable domain scheduling and
+        // the thread runs to completion.
+        {
+            // Domain gating: the root task is in domain 1; a second thread is in
+            // domain 2. With schedule [1] (only domain 1 ever runs), a blocking
+            // sleep of the domain-1 thread parks it; the domain-2 thread must
+            // NOT be picked while the BSP waits. Clearing domain scheduling
+            // lets it run so the sleep completes and the thread exits.
+            let (vs_d, t_d) = make_vspace_task(mc::EXIT7);
+            check(vs_d != u64::MAX && t_d != u64::MAX && t_d != 0, "domain_gate_task");
+            check(invoke2(inv_root(TCB_SET_DOMAIN), t_d, 2) == 0, "domain_gate_set2");
+            // Configure the domain schedule BEFORE making the task runnable, so
+            // the other core cannot pick it up before the domain filter is live.
+            let mut solo = [0u64; 1];
+            solo[0] = 1;
+            check(invoke2(inv_root(SCHED_DOMAIN_SCHEDULE), solo.as_mut_ptr() as u64, 1) == 0, "domain_gate_sched1");
+            check(invoke1(inv_root(TCB_TASK_START), t_d) == 1, "domain_gate_start");
+            let t0 = *((arch::CLOCK_VA + 8) as *const u64);
+            sys1(SYS_SLEEP, 3); // BSP idles in domain 1 while we sleep
+            let t1 = *((arch::CLOCK_VA + 8) as *const u64);
+            let _ = (t0, t1);
+            // While we slept the BSP could not run the domain-2 thread, so it
+            // is still alive (it would have exited with EXIT7 otherwise).
+            check(invoke1(inv_root(TCB_TASK_ALIVE), t_d) == 1, "domain_gate_not_run_in_other_domain");
+            check(invoke2(inv_root(SCHED_DOMAIN_SCHEDULE), 0, 0) == 0, "domain_gate_clear");
+            let mut spins = 0u64;
+            while invoke1(inv_root(TCB_TASK_ALIVE), t_d) != 0 && spins < 4000 { sys0(SYS_YIELD); spins += 1; }
+            check(invoke1(inv_root(TCB_TASK_ALIVE), t_d) == 0, "domain_gate_runs_after_clear");
+            let _ = invoke0(inv(vs_d, CAP_DELETE));
+            let _ = invoke2(inv_root(TCB_SET_DOMAIN), me, 0xFF);
+        }
         let _ = invoke1(inv_root(TCB_TASK_KILL), td);
     }
 

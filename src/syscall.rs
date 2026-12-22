@@ -2188,7 +2188,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             let target = a0 as usize;
             let domain = a1 as u8;
             if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target)
-                || domain as usize > sched::MAX_DOMAINS {
+                || (domain as usize >= sched::MAX_DOMAINS && domain != 0xFF) {
                 u64::MAX
             } else if sched::set_task_domain(target, domain) { 0 } else { u64::MAX }
         }

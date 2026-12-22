@@ -186,8 +186,8 @@ pub struct Task {
     pub pref_cpu: u8,  // core this task is pinned to (SMP)
     pub prio: u8,      // scheduling priority (0 = highest); same-prio is round-robin
     /// seL4 domain scheduler: a domain is a set of threads that share a time
-    /// slice; only one domain runs at a time on a core (sched_domain = -1
-    /// means "no domain restriction"). Domain numbers 0..=DOMAIN_MAX.
+    /// slice; only one domain runs at a time (seL4 sched_domain). 0xFF means
+    /// unrestricted (always runnable regardless of the current domain).
     pub domain: u8,
     /// seL4 MCP (maximum controlled priority): the highest priority (smallest
     /// number) this task may assign to other tasks via the TCB priority setters.
@@ -302,7 +302,7 @@ impl Task {
             unpark_pending: false,
             pref_cpu: 0,
             prio: 128,
-            domain: 0,
+            domain: 0xFF,
             mcp: 0,
             sc_budget: 0,
             sc_period: 0,
@@ -1147,12 +1147,14 @@ fn rq_pop_locked(core: usize) -> usize {
                 if sc_blocked {
                     continue;
                 }
-                // Domain scheduling: only threads of the current domain may run.
-                if t < MAX_TASKS && task(t).domain != 0 {
-                    if unsafe { SCHED_DOMAIN } < 0 { /* disabled */ }
-                    else {
-                        let d = task(t).domain - 1; // domain 1..=MAX_DOMAINS map to 0..
-                        if d as usize >= MAX_DOMAINS || d != unsafe { SCHED_DOMAIN as u8 } { continue; }
+                // Domain scheduling: only threads of the current domain (or
+                // unrestricted 0xFF threads) may run while a domain schedule is
+                // active.
+                if t < MAX_TASKS {
+                    let dom = task(t).domain;
+                    if dom != 0xFF {
+                        let cur = unsafe { SCHED_DOMAIN };
+                        if cur >= 0 && dom as i16 != cur { continue; }
                     }
                 }
                 let p = if t < MAX_TASKS { task(t).prio as u16 } else { u16::MAX };
@@ -1191,6 +1193,13 @@ fn pick_next(from: usize) -> usize {
     let next = rq_pop_locked(me as usize);
     if next != 0 {
         return next;
+    }
+    // Domain scheduling: a runnable thread in another domain must NOT fall
+    // through to `from` (which would run the interrupted/current task past its
+    // slice). The caller (`run()`'s idle path) will wait for the next domain
+    // tick to advance the schedule.
+    if unsafe { SCHED_DOMAIN } >= 0 && rq_has_runnable_locked(me as usize) {
+        return 0;
     }
     let idle_kctx = unsafe { IDLE_KCTX[crate::smp::this_cpu() & (MAX_CORES - 1)] };
     if idle_kctx != 0 {
@@ -1550,15 +1559,15 @@ pub fn set_domain_schedule(domains: &[u8]) -> bool {
 /// Current domain on the BSP (-1 if domain scheduling is disabled).
 pub fn cur_domain() -> i16 { unsafe { SCHED_DOMAIN } }
 
-/// Set a task's domain (0 = no domain restriction; 1..=MAX_DOMAINS-1).
+/// Set a task's domain (0..=MAX_DOMAINS-1; 0xFF = unrestricted, the default).
 pub fn set_task_domain(tid: usize, domain: u8) -> bool {
-    if tid == 0 || tid >= MAX_TASKS || domain as usize > MAX_DOMAINS { return false; }
+    if tid == 0 || tid >= MAX_TASKS || (domain as usize >= MAX_DOMAINS && domain != 0xFF) { return false; }
     let _l = crate::sync::SCHED.lock();
     task_mut(tid).domain = domain;
     true
 }
 pub fn task_domain_of(tid: usize) -> u8 {
-    if tid >= MAX_TASKS { return 0; }
+    if tid >= MAX_TASKS { return 0xFF; }
     task(tid).domain
 }
 
