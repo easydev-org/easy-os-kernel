@@ -71,6 +71,26 @@ pub fn cpuid_topology() -> (usize, u8) {
 /// CR0.EM=0, CR0.TS=0, CR4.OSFXSR=1, CR4.OSXMMEXCPT=1. Required before any
 /// `fxsave`/`fxrstor` (per-task FPU context) or SSE instruction. Safe to call on
 /// every CPU (BSP at boot, each AP in setup).
+/// CPUID leaf 7 subleaf 0: (EBX, ECX) feature bits (SMEP SMAP UMIP ...).
+#[inline]
+fn cpuid7_ebx_ecx() -> (u32, u32) {
+    let (ebx, ecx): (u32, u32);
+    unsafe {
+        asm!(
+            "push rbx",
+            "cpuid",
+            "mov {ebx_out:e}, ebx",
+            "pop rbx",
+            inout("eax") 7u32 => _,
+            inout("ecx") 0u32 => ecx,
+            ebx_out = out(reg) ebx,
+            out("edx") _,
+            options(nomem, nostack),
+        );
+    }
+    (ebx, ecx)
+}
+
 #[inline]
 pub fn enable_fpu() {
     unsafe {
@@ -113,6 +133,18 @@ pub fn enable_fpu() {
             let mut efer = ((hi as u64) << 32) | lo as u64;
             efer |= 1 << 11;
             asm!("wrmsr", in("ecx") 0xC0000080u32, in("eax") efer as u32, in("edx") (efer >> 32) as u32, options(nostack));
+        }
+        // CPU security hardening (seL4-style): SMEP (CPUID.7.0:EBX[7]) stops
+        // ring-0 from executing user pages; SMAP (EBX[20]) stops ring-0 from
+        // touching user pages without STAC; UMIP (ECX[11]) blocks SGDT/SIDT and
+        // friends in ring 3; CR0.WP enforces read-only pages in ring 0.
+        {
+            let (ebx7, ecx7) = cpuid7_ebx_ecx();
+            if ebx7 & (1 << 7) != 0 { cr4 |= 1 << 20; }  // SMEP
+            if ebx7 & (1 << 20) != 0 { cr4 |= 1 << 21; } // SMAP
+            if ecx7 & (1 << 11) != 0 { cr4 |= 1 << 11; } // UMIP
+            cr0 |= 1 << 16; // CR0.WP
+            asm!("mov cr0, {}", in(reg) cr0, options(nomem, nostack));
         }
         if xsave_ok {
             // xsetbv: XCR0 = x87 (bit0) | SSE (bit1) | AVX (bit2).
