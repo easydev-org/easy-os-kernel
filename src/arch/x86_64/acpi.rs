@@ -2,6 +2,7 @@
 //! base. This is platform enumeration only (no device driving).
 
 use crate::serial;
+use crate::sync::SyncCell;
 
 // ACPI tables live in low RAM (the identity map covers exactly the RAM the
 // PMM manages: [new_reserved_end, pmm::ram_top())). A large -initrd loaded at
@@ -45,16 +46,17 @@ fn checksum_ok(addr: u64, len: usize) -> bool {
 
 /// Cached CPU topology from ACPI MADT (parsed once before pmm::init hands out
 /// the top-of-RAM ACPI tables as free frames, which would overwrite them).
-static mut TOPO_COUNT: usize = 0;
-static mut TOPO_IDS: [u8; MAX_CPUS] = [0; MAX_CPUS];
-static mut TOPO_LAPIC: u64 = 0;
+/// Boot-time topology cache (written once before SMP starts, read-only after).
+static TOPO_COUNT: SyncCell<usize> = SyncCell::new(0);
+static TOPO_IDS: SyncCell<[u8; MAX_CPUS]> = SyncCell::new([0; MAX_CPUS]);
+static TOPO_LAPIC: SyncCell<u64> = SyncCell::new(0);
 
 pub fn probe_topology(rsdp: u64) -> bool {
     if let Some(t) = parse(rsdp) {
         unsafe {
-            TOPO_COUNT = t.cpu_count.min(MAX_CPUS);
-            TOPO_IDS = t.local_apic_ids;
-            TOPO_LAPIC = t.lapic_base;
+            *TOPO_COUNT.get() = t.cpu_count.min(MAX_CPUS);
+            *TOPO_IDS.get() = t.local_apic_ids;
+            *TOPO_LAPIC.get() = t.lapic_base;
         }
         return true;
     }
@@ -66,9 +68,9 @@ pub fn probe_topology(rsdp: u64) -> bool {
     let (n, bsp) = crate::cpu::cpuid_topology();
     if n > 1 && bsp == 0 {
         unsafe {
-            TOPO_COUNT = n.min(MAX_CPUS);
-            for i in 0..TOPO_COUNT { TOPO_IDS[i] = i as u8; }
-            TOPO_LAPIC = 0xfee0_0000;
+            *TOPO_COUNT.get() = n.min(MAX_CPUS);
+            for i in 0..*TOPO_COUNT.get() { (*TOPO_IDS.get())[i] = i as u8; }
+            *TOPO_LAPIC.get() = 0xfee0_0000;
         }
         serial::write_str("[mk]   ACPI MADT unavailable; CPUID topology cpus=");
         serial::write_u32(n as u32);
@@ -78,8 +80,8 @@ pub fn probe_topology(rsdp: u64) -> bool {
         false
     }
 }
-pub fn topo_count() -> usize { unsafe { TOPO_COUNT } }
-pub fn topo_ids() -> [u8; MAX_CPUS] { unsafe { TOPO_IDS } }
+pub fn topo_count() -> usize { unsafe { *TOPO_COUNT.get() } }
+pub fn topo_ids() -> [u8; MAX_CPUS] { unsafe { *TOPO_IDS.get() } }
 // ---- ACPI DMAR (DMA Remapping Reporting) table discovery ----
 //
 // DMAR is the VT-d platform description: one or more DMA remapping hardware
@@ -97,19 +99,20 @@ pub struct DmarUnit {
 }
 
 const MAX_DMAR_UNITS: usize = 8;
-static mut DMAR_UNITS: [DmarUnit; MAX_DMAR_UNITS] = [DmarUnit { base: 0, scope_count: 0 }; MAX_DMAR_UNITS];
-static mut DMAR_COUNT: usize = 0;
+/// Boot-time DMAR cache (written once during ACPI parse, read-only after).
+static DMAR_UNITS: SyncCell<[DmarUnit; MAX_DMAR_UNITS]> = SyncCell::new([DmarUnit { base: 0, scope_count: 0 }; MAX_DMAR_UNITS]);
+static DMAR_COUNT: SyncCell<usize> = SyncCell::new(0);
 
-pub fn dmar_count() -> usize { unsafe { DMAR_COUNT } }
+pub fn dmar_count() -> usize { unsafe { *DMAR_COUNT.get() } }
 pub fn dmar_unit(i: usize) -> Option<DmarUnit> {
-    unsafe { if i < DMAR_COUNT { Some(DMAR_UNITS[i]) } else { None } }
+    unsafe { if i < *DMAR_COUNT.get() { Some((*DMAR_UNITS.get())[i]) } else { None } }
 }
 
 /// Locate the DMAR table through RSDP->XSDT/RSDT and parse its DRHD entries.
 /// Returns the number of DMA remapping units discovered (0 when no IOMMU is
 /// described, e.g. QEMU microvm without `-device intel-iommu`).
 pub fn parse_dmar(rsdp: u64) -> usize {
-    unsafe { DMAR_COUNT = 0; }
+    unsafe { *DMAR_COUNT.get() = 0; }
     if rsdp == 0 { return 0; }
     if rd8(rsdp) != b'R' || rd8(rsdp + 1) != b'S' || rd8(rsdp + 2) != b'D' { return 0; }
     let rev = rd8(rsdp + 15);
@@ -175,24 +178,24 @@ pub fn parse_dmar(rsdp: u64) -> usize {
                 }
             }
             unsafe {
-                if DMAR_COUNT < MAX_DMAR_UNITS {
-                    DMAR_UNITS[DMAR_COUNT] = DmarUnit { base, scope_count: scopes };
-                    DMAR_COUNT += 1;
+                if *DMAR_COUNT.get() < MAX_DMAR_UNITS {
+                    (*DMAR_UNITS.get())[*DMAR_COUNT.get()] = DmarUnit { base, scope_count: scopes };
+                    *DMAR_COUNT.get() += 1;
                 }
             }
         }
         off += slen;
     }
-    if unsafe { DMAR_COUNT } > 0 {
+    if unsafe { *DMAR_COUNT.get() } > 0 {
         serial::write_str("[mk]   ACPI DMAR: units=");
-        serial::write_u32(unsafe { DMAR_COUNT } as u32);
+        serial::write_u32(unsafe { *DMAR_COUNT.get() } as u32);
         serial::write_str(" base0=");
-        serial::write_hex(unsafe { DMAR_UNITS[0].base });
+        serial::write_hex(unsafe { (*DMAR_UNITS.get())[0].base });
         serial::write_str(" scopes0=");
-        serial::write_u32(unsafe { DMAR_UNITS[0].scope_count } as u32);
+        serial::write_u32(unsafe { (*DMAR_UNITS.get())[0].scope_count } as u32);
         serial::write_str("\n");
     }
-    unsafe { DMAR_COUNT }
+    unsafe { *DMAR_COUNT.get() }
 }
 
 /// Parse ACPI to discover CPUs. `rsdp` is the physical RSDP address from PVH.

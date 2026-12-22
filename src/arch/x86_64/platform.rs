@@ -9,6 +9,7 @@
 //! programs the registers itself.
 
 use crate::fdt;
+use crate::sync::SyncCell;
 
 pub const MMIO_BASE: u64 = 0xfeb0_0000;
 pub const MMIO_STRIDE: u64 = 0x200;
@@ -32,9 +33,12 @@ struct Slot {
 }
 
 const MAX_DISCOVERED: usize = 32;
-static mut SLOTS: [Slot; MAX_DISCOVERED] = [Slot { base: 0, size: 0, irq: 0xFFFF_FFFF }; MAX_DISCOVERED];
-static mut SLOT_COUNT: usize = 0;
-static mut SOURCE: Source = Source::Fixed;
+/// Discovered platform slots; written once in `init`, read-only afterwards.
+static SLOTS: SyncCell<[Slot; MAX_DISCOVERED]> = SyncCell::new([Slot { base: 0, size: 0, irq: 0xFFFF_FFFF }; MAX_DISCOVERED]);
+/// Written once in `init`, read-only afterwards.
+static SLOT_COUNT: SyncCell<usize> = SyncCell::new(0);
+/// Written once in `init`, read-only afterwards.
+static SOURCE: SyncCell<Source> = SyncCell::new(Source::Fixed);
 
 /// Initialise platform discovery. If `dtb` is Some and contains `virtio,mmio`
 /// nodes, the slot table is enumerated from the device tree (device-tree-driven
@@ -49,10 +53,10 @@ pub fn init(dtb: Option<&[u8]>) -> bool {
             unsafe {
                 let cnt = n.min(MAX_DISCOVERED);
                 for i in 0..cnt {
-                    SLOTS[i] = Slot { base: nodes[i].base, size: nodes[i].size, irq: nodes[i].irq };
+                    (*SLOTS.get())[i] = Slot { base: nodes[i].base, size: nodes[i].size, irq: nodes[i].irq };
                 }
-                SLOT_COUNT = cnt;
-                SOURCE = Source::DeviceTree;
+                *SLOT_COUNT.get() = cnt;
+                *SOURCE.get() = Source::DeviceTree;
             }
             return true;
         }
@@ -62,23 +66,23 @@ pub fn init(dtb: Option<&[u8]>) -> bool {
     unsafe {
         let cnt = (MMIO_SLOTS as usize).min(MAX_DISCOVERED);
         for i in 0..cnt {
-            SLOTS[i] = Slot { base: MMIO_BASE + (i as u64) * MMIO_STRIDE, size: MMIO_STRIDE, irq: 0xFFFF_FFFF };
+            (*SLOTS.get())[i] = Slot { base: MMIO_BASE + (i as u64) * MMIO_STRIDE, size: MMIO_STRIDE, irq: 0xFFFF_FFFF };
         }
         // Keep the remainder implicit via the fixed path (slot_window handles it).
-        SLOT_COUNT = cnt;
-        SOURCE = Source::Fixed;
+        *SLOT_COUNT.get() = cnt;
+        *SOURCE.get() = Source::Fixed;
     }
     false
 }
 
 /// The active discovery source (for tests/diagnostics).
 pub fn source() -> Source {
-    unsafe { SOURCE }
+    unsafe { *SOURCE.get() }
 }
 
 /// Number of slots the current source describes.
 pub fn slot_count() -> usize {
-    unsafe { SLOT_COUNT }
+    unsafe { *SLOT_COUNT.get() }
 }
 
 /// The MMIO window (base,len) for slot `i`, from the active source.
@@ -92,7 +96,7 @@ pub fn slot_window(i: u64) -> Option<(u64, u64)> {
         }
         return None;
     }
-    let s = unsafe { SLOTS[i as usize] };
+    let s = unsafe { (*SLOTS.get())[i as usize] };
     Some((s.base, s.size))
 }
 
@@ -103,7 +107,7 @@ pub fn slot_irq(i: u64) -> Option<u32> {
     if i >= n {
         return None;
     }
-    let s = unsafe { SLOTS[i as usize] };
+    let s = unsafe { (*SLOTS.get())[i as usize] };
     if s.irq != 0xFFFF_FFFF {
         return Some(s.irq);
     }

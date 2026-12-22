@@ -179,3 +179,22 @@ pub static SCHED_CORE: [McsLock; MAX_CORES] = [
 ];
 pub fn sched_lock() -> McsGuard { SCHED_CORE[crate::smp::this_cpu() & (MAX_CORES - 1)].lock() }
 pub fn sched_lock_core(core: usize) -> McsGuard { SCHED_CORE[core & (MAX_CORES - 1)].lock() }
+
+/// Interior-mutable cell for kernel global state.
+///
+/// Replaces `static mut` so taking a pointer/reference is not undefined
+/// behaviour under Rust's aliasing rules. The caller MUST uphold the lock or
+/// per-core-ownership assumption documented next to each cell: this type only
+/// encodes "mutation goes through a raw pointer", not mutual exclusion.
+pub struct SyncCell<T>(core::cell::UnsafeCell<T>);
+
+// SAFETY: the kernel serializes access to each SyncCell with BKL/SCHED/PMM LOCK
+// or per-core ownership as documented at the declaration.
+unsafe impl<T> Sync for SyncCell<T> {}
+
+impl<T> SyncCell<T> {
+    #[inline]
+    pub const fn new(v: T) -> Self { SyncCell(core::cell::UnsafeCell::new(v)) }
+    #[inline]
+    pub fn get(&self) -> *mut T { self.0.get() }
+}

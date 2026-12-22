@@ -35,7 +35,8 @@ impl IdtEntry {
 
 #[repr(C, align(16))]
 struct Idt([IdtEntry; 256]);
-static mut IDT: Idt = Idt([IdtEntry::zero(); 256]);
+/// IDT: built once at boot, then read-only (APs load the same IDT base).
+static IDT: crate::sync::SyncCell<Idt> = crate::sync::SyncCell::new(Idt([IdtEntry::zero(); 256]));
 
 #[repr(C, packed)]
 struct IdtPtr {
@@ -76,7 +77,8 @@ pub static GPAULTS: AtomicU64 = AtomicU64::new(0);
 // Syscall numbers.
 #[repr(C, align(16))]
 struct IstStack([u8; 16384]);
-static mut IST1: IstStack = IstStack([0; 16384]);
+/// Dedicated IST stack for double-fault handling (only entered from #DF).
+static IST1: crate::sync::SyncCell<IstStack> = crate::sync::SyncCell::new(IstStack([0; 16384]));
 
 extern "C" {
     fn isr_page_fault();
@@ -134,74 +136,74 @@ pub fn init() {
         // second faulting task's frame overwrote the parked first task's frame and
         // it resumed with the wrong registers (issue #18, COW fork trap-frame
         // corruption). Each task's kernel stack is private (task.kstack_top).
-        IDT.0[14].set(isr_page_fault as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[13].set(isr_gp as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[8].set(isr_df as *const () as u64, crate::gdt::KCODE, 0x8E, 1);
+        (*IDT.get()).0[14].set(isr_page_fault as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[13].set(isr_gp as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[8].set(isr_df as *const () as u64, crate::gdt::KCODE, 0x8E, 1);
         // User-fault delegation exceptions: #DE, #UD, #NM, #MF, #XM. Without
         // these, an unhandled vector falls into isr_spurious which iretq's back
         // to the same instruction (infinite spin, e.g. xgetbv #UD in glibc).
-        IDT.0[0].set(isr_de as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[6].set(isr_ud as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[7].set(isr_nm as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[16].set(isr_mf as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[19].set(isr_xm as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0].set(isr_de as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[6].set(isr_ud as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[7].set(isr_nm as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[16].set(isr_mf as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[19].set(isr_xm as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
         // Trap gate (0xEF) so IF stays set on entry: the timer must keep firing
         // even while a syscall runs (e.g. a task blocks in SYS_SLEEP and the CPU
         // idles). Preemption only happens on ring3 (checked in the tick handler),
         // so kernel syscall code is still never preempted.
-        IDT.0[0x80].set(isr_syscall as *const () as u64, crate::gdt::KCODE, 0xEF, 0);
-        IDT.0[0x20].set(isr_timer as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x80].set(isr_syscall as *const () as u64, crate::gdt::KCODE, 0xEF, 0);
+        (*IDT.get()).0[0x20].set(isr_timer as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
         // TLB shootdown IPI (vector 0x30): flush the current space's TLB.
-        IDT.0[0x30].set(isr_tlb as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x40].set(isr_dev40 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x41].set(isr_dev41 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x42].set(isr_dev42 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x43].set(isr_dev43 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x44].set(isr_dev44 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x45].set(isr_dev45 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x46].set(isr_dev46 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x47].set(isr_dev47 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x48].set(isr_dev48 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x49].set(isr_dev49 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x4a].set(isr_dev4a as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x4b].set(isr_dev4b as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x4c].set(isr_dev4c as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x4d].set(isr_dev4d as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x4e].set(isr_dev4e as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x4f].set(isr_dev4f as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x50].set(isr_dev50 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x51].set(isr_dev51 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x52].set(isr_dev52 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x53].set(isr_dev53 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x54].set(isr_dev54 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x55].set(isr_dev55 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x56].set(isr_dev56 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x57].set(isr_dev57 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x58].set(isr_dev58 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x59].set(isr_dev59 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x5a].set(isr_dev5a as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x5b].set(isr_dev5b as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x5c].set(isr_dev5c as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x5d].set(isr_dev5d as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x5e].set(isr_dev5e as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        IDT.0[0x5f].set(isr_dev5f as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x30].set(isr_tlb as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x40].set(isr_dev40 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x41].set(isr_dev41 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x42].set(isr_dev42 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x43].set(isr_dev43 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x44].set(isr_dev44 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x45].set(isr_dev45 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x46].set(isr_dev46 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x47].set(isr_dev47 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x48].set(isr_dev48 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x49].set(isr_dev49 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x4a].set(isr_dev4a as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x4b].set(isr_dev4b as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x4c].set(isr_dev4c as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x4d].set(isr_dev4d as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x4e].set(isr_dev4e as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x4f].set(isr_dev4f as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x50].set(isr_dev50 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x51].set(isr_dev51 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x52].set(isr_dev52 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x53].set(isr_dev53 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x54].set(isr_dev54 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x55].set(isr_dev55 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x56].set(isr_dev56 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x57].set(isr_dev57 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x58].set(isr_dev58 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x59].set(isr_dev59 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x5a].set(isr_dev5a as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x5b].set(isr_dev5b as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x5c].set(isr_dev5c as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x5d].set(isr_dev5d as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x5e].set(isr_dev5e as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        (*IDT.get()).0[0x5f].set(isr_dev5f as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
 
         // Catch-all: any vector not explicitly populated above gets a present
         // interrupt gate to isr_spurious, so a stray hardware interrupt (e.g. an
         // APIC vector we did not expect) is delivered and safely discarded instead
         // of raising a kernel #GP (selector/IDT error) that halts the machine.
         for v in 0..256usize {
-            if IDT.0[v].flags & 0x80 == 0 {
-                IDT.0[v].set(isr_spurious as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+            if ((*IDT.get()).0[v].flags & 0x80) == 0 {
+                (*IDT.get()).0[v].set(isr_spurious as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
             }
         }
 
-        let ist_top = (&raw const IST1 as u64) + 16384;
+        let ist_top = (IST1.get() as u64) + 16384;
         core::ptr::write_unaligned((crate::gdt::tss_base() + 36) as *mut u64, ist_top);
 
         let ptr = IdtPtr {
             limit: (mem::size_of::<Idt>() - 1) as u16,
-            base: &raw const IDT as u64,
+            base: IDT.get() as u64,
         };
         asm!("lidt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags));
     }
@@ -212,7 +214,7 @@ pub fn reload() {
     unsafe {
         let ptr = IdtPtr {
             limit: (mem::size_of::<Idt>() - 1) as u16,
-            base: &raw const IDT as u64,
+            base: IDT.get() as u64,
         };
         asm!("lidt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags));
     }
@@ -326,7 +328,7 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
             serial::write_str(" rax=");
             serial::write_hex(f.rax);
             unsafe {
-                let idt_base = &raw const IDT as *const u8 as u64;
+                let idt_base = IDT.get() as *const u8 as u64;
                 let mut bad = 0u32;
                 for vec in 0..256u64 {
                     let g = idt_base + vec * 16;

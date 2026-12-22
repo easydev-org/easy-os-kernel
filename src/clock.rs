@@ -8,6 +8,7 @@
 
 use crate::arch;
 use crate::pmm;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Fixed user virtual address where the clock page is mapped read-only.
 /// Arch-specific: riscv64 Sv39 has a 39-bit VA (user window below 0x40_0000_0000),
@@ -62,18 +63,19 @@ pub fn counter_hz() -> u64 {
 
 pub const CLOCK_MAGIC: u64 = 0x434c_4f43_4b00_0001; // "CLOCK"
 
-static mut CLOCK_PHYS: u64 = 0;
-static mut CLOCK_PTR: *mut ClockPage = core::ptr::null_mut();
-static mut HZ: u64 = 0;
+/// Set once in `init` before any task runs; read-only afterwards.
+static CLOCK_PHYS: AtomicU64 = AtomicU64::new(0);
+/// Set once in `init`; `tick`/`now` access the page through this pointer.
+/// Writes are atomic 64-bit stores (the page is shared read-only with ring 3).
+static CLOCK_PTR: AtomicU64 = AtomicU64::new(0);
 
 /// Allocate the clock page. Called once at boot after the PMM is up.
 pub fn init(hz: u32) {
     let phys = pmm::alloc_frame().expect("clock page frame");
     unsafe {
-        CLOCK_PHYS = phys;
-        HZ = hz as u64;
+        CLOCK_PHYS.store(phys, Ordering::Relaxed);
         let p = phys as *mut ClockPage;
-        CLOCK_PTR = p;
+        CLOCK_PTR.store(p as u64, Ordering::Release);
         (*p).magic = CLOCK_MAGIC;
         (*p).ticks = 0;
         (*p).hz = hz as u64;
@@ -87,34 +89,33 @@ pub fn init(hz: u32) {
 
 /// Bump the tick counter — called from the timer ISR.
 pub fn tick() {
+    let ptr = CLOCK_PTR.load(Ordering::Acquire) as *mut ClockPage;
+    if ptr.is_null() { return; }
     unsafe {
-        let p = CLOCK_PTR;
-        if p.is_null() {
-            return;
-        }
-        let t = (*p).ticks + 1;
-        (*p).ticks = t;
-        let hz = (*p).hz;
+        let p = ptr;
+        let t = core::ptr::read_volatile(&raw const (*p).ticks).wrapping_add(1);
+        core::ptr::write_volatile(&raw mut (*p).ticks, t);
+        let hz = core::ptr::read_volatile(&raw const (*p).hz);
         if hz != 0 {
-            (*p).seconds = t / hz;
-            (*p).millis = (t % hz) * 1000 / hz;
-            (*p).ns = t * 1_000_000_000 / hz;
+            core::ptr::write_volatile(&raw mut (*p).seconds, t / hz);
+            core::ptr::write_volatile(&raw mut (*p).millis, (t % hz) * 1000 / hz);
+            core::ptr::write_volatile(&raw mut (*p).ns, t * 1_000_000_000 / hz);
         }
-        (*p).counter = counter();
-        if (*p).counter_hz == 0 { (*p).counter_hz = counter_hz(); }
+        core::ptr::write_volatile(&raw mut (*p).counter, counter());
+        if core::ptr::read_volatile(&raw const (*p).counter_hz) == 0 {
+            core::ptr::write_volatile(&raw mut (*p).counter_hz, counter_hz());
+        }
     }
 }
 
 pub fn phys() -> u64 {
-    unsafe { CLOCK_PHYS }
+    CLOCK_PHYS.load(Ordering::Relaxed)
 }
 
 /// Current timer tick count (for sleep/timeouts).
 pub fn now() -> u64 {
-    unsafe {
-        let p = CLOCK_PTR;
-        if p.is_null() { 0 } else { (*p).ticks }
-    }
+    let ptr = CLOCK_PTR.load(Ordering::Acquire) as *const ClockPage;
+    if ptr.is_null() { 0 } else { unsafe { core::ptr::read_volatile(&raw const (*ptr).ticks) } }
 }
 /// Map the clock page read-only (user-accessible) into an address space.
 pub fn map_into(pml4: u64) {

@@ -23,12 +23,13 @@ use crate::error::{ERR_INVALID_CAPABILITY, ERR_NOT_SUPPORTED};
 
 pub use crate::abi::*;
 
-/// Per-CPU syscall counts (plain, lock-free).
-pub static mut SYSCALLS_PERCPU: [u64; crate::smp::MAX_CPUS] = [0; crate::smp::MAX_CPUS];
+/// Per-CPU syscall counts (each core increments only its own atomic slot).
+pub static SYSCALLS_PERCPU: [core::sync::atomic::AtomicU64; crate::smp::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::smp::MAX_CPUS];
 #[inline]
 pub fn bump_syscall() {
     let me = crate::smp::this_cpu() & (crate::smp::MAX_CPUS - 1);
-    unsafe { SYSCALLS_PERCPU[me] = SYSCALLS_PERCPU[me].wrapping_add(1); }
+    SYSCALLS_PERCPU[me].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 }
 /// Copy `len` bytes from task `tid`'s user virtual address `uva` into a fresh
 /// kernel buffer. The kernel NEVER dereferences a user VA directly: it walks

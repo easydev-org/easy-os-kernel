@@ -6,6 +6,7 @@
 //! the BSP page tables and runs ap_main, which counts itself in.
 
 use crate::paging;
+use crate::sync::SyncCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 pub const APIC_BASE: u64 = 0xfee0_0000;
@@ -16,10 +17,12 @@ pub const APIC_BASE: u64 = 0xfee0_0000;
 const AP_STACK_SIZE: u64 = 0x4000;
 #[repr(C, align(16))]
 struct ApStack([u8; AP_STACK_SIZE as usize]);
-static mut AP_STACKS: [ApStack; 8] = [const { ApStack([0; AP_STACK_SIZE as usize]) }; 8];
+/// AP boot stacks; address referenced by the trampoline asm, each core owns
+/// its own slot.
+static AP_STACKS: SyncCell<[ApStack; 8]> = SyncCell::new([const { ApStack([0; AP_STACK_SIZE as usize]) }; 8]);
 
 fn ap_stack_top(core: usize) -> u64 {
-    unsafe { (&raw const AP_STACKS[core & 7] as u64) + AP_STACK_SIZE }
+    unsafe { (&raw const (*AP_STACKS.get())[core & 7] as u64) + AP_STACK_SIZE }
 }
 
 pub const MAX_CPUS: usize = 8;
@@ -165,12 +168,13 @@ pub fn send_tlb_shootdown(core: usize) {
 ///   gs:[0]  core index            (this_cpu() reads this)
 ///   gs:[8]  syscall kernel RSP    (kernel stack top of the running task)
 ///   gs:[16] scratch: user RSP saved by the entry stub
-static mut PERCPU: [[u64; 4]; MAX_CPUS] = [[0, 0, 0, 0]; MAX_CPUS];
+/// Per-CPU syscall state: each core writes its own slot (GS base points at it).
+static PERCPU: SyncCell<[[u64; 4]; MAX_CPUS]> = SyncCell::new([[0, 0, 0, 0]; MAX_CPUS]);
 pub fn set_gs_core(core: usize) {
     let c = core & (MAX_CPUS - 1);
     unsafe {
-        PERCPU[c][0] = c as u64;
-        let slot = (&raw const PERCPU[c][0] as *const u64) as u64;
+        (*PERCPU.get())[c][0] = c as u64;
+        let slot = (&raw const (*PERCPU.get())[c][0] as *const u64) as u64;
         let (lo, hi) = (slot as u32, (slot >> 32) as u32);
         core::arch::asm!("mov ax, 0x10", "mov gs, ax", out("ax") _, options(nostack));
         core::arch::asm!("wrmsr", in("ecx") 0xC0000101u32, in("eax") lo, in("edx") hi, options(nostack));
@@ -181,7 +185,7 @@ pub fn set_gs_core(core: usize) {
 /// the incoming task's kernel stack top here inline (no C call per switch).
 #[inline]
 pub fn gs_rsp_addr(core: usize) -> u64 {
-    unsafe { &raw const PERCPU[core & (MAX_CPUS - 1)][1] as u64 }
+    unsafe { &raw const (*PERCPU.get())[core & (MAX_CPUS - 1)][1] as u64 }
 }
 /// Copy the trampoline to 0x8000 and write its fixed data slots.
 /// Base of the first per-AP trampoline page. Each AP (core 1,2,...) gets its own

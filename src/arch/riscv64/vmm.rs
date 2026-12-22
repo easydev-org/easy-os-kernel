@@ -47,15 +47,16 @@ const ZERO_VCPU: Vcpu = Vcpu {
     saved_mstatus: 0, saved_mtvec: 0, hgatp: 0,
 };
 
-static mut VCPUS: [Vcpu; MAX_VCPU] = [ZERO_VCPU; MAX_VCPU];
+/// VCPU table; protected by the BKL (object create/destroy/invoke).
+static VCPUS: crate::sync::SyncCell<[Vcpu; MAX_VCPU]> = crate::sync::SyncCell::new([ZERO_VCPU; MAX_VCPU]);
 
 /// Per-core host state saved across a guest entry.
 #[no_mangle]
-pub static mut VCPU_CUR: [u64; 8] = [0; 8];      // vcpu pointer
+pub static VCPU_CUR: crate::sync::SyncCell<[u64; 8]> = crate::sync::SyncCell::new([0; 8]);      // vcpu pointer
 #[no_mangle]
-pub static mut VCPU_HOST_SP: [u64; 8] = [0; 8];  // host sp
+pub static VCPU_HOST_SP: crate::sync::SyncCell<[u64; 8]> = crate::sync::SyncCell::new([0; 8]);  // host sp
 #[no_mangle]
-pub static mut VCPU_HOST_SCRATCH: [u64; 8] = [0; 8];
+pub static VCPU_HOST_SCRATCH: crate::sync::SyncCell<[u64; 8]> = crate::sync::SyncCell::new([0; 8]);
 
 static H_READY: AtomicBool = AtomicBool::new(false);
 
@@ -70,16 +71,17 @@ pub fn init() { H_READY.store(has_h(), Ordering::SeqCst); }
 pub fn create() -> Option<u64> {
     if !H_READY.load(Ordering::SeqCst) { return None; }
     unsafe {
+        let vcpus = &mut *VCPUS.get();
         for i in 0..MAX_VCPU {
-            if VCPUS[i].live == 0 {
-                VCPUS[i] = ZERO_VCPU;
-                VCPUS[i].live = 1;
+            if vcpus[i].live == 0 {
+                vcpus[i] = ZERO_VCPU;
+                vcpus[i].live = 1;
                 // mstatus template for VS-mode: MPP=S(01) bits 12:11, MPV=1
                 // (bit 39), MPIE=0 (bit 7 clear) so mret leaves MIE=0: the
                 // timer/IPI M-mode interrupts must not preempt the host while
                 // the guest runs (the trap vector would use mscratch, which
                 // holds the vcpu pointer during guest execution).
-                VCPUS[i].mstatus_tmpl = (1 << 11) | (1 << 39);
+                vcpus[i].mstatus_tmpl = (1 << 11) | (1 << 39);
                 return Some(i as u64);
             }
         }
@@ -91,8 +93,9 @@ pub fn destroy(id: u64) -> bool {
     let i = id as usize;
     if i >= MAX_VCPU { return false; }
     unsafe {
-        if VCPUS[i].live == 0 { return false; }
-        VCPUS[i] = ZERO_VCPU;
+        let vcpus = &mut *VCPUS.get();
+        if vcpus[i].live == 0 { return false; }
+        vcpus[i] = ZERO_VCPU;
     }
     true
 }
@@ -100,7 +103,7 @@ pub fn destroy(id: u64) -> bool {
 fn vcpu(id: u64) -> Option<&'static mut Vcpu> {
     let i = id as usize;
     if i >= MAX_VCPU { return None; }
-    unsafe { if VCPUS[i].live != 0 { Some(&mut VCPUS[i]) } else { None } }
+    unsafe { let vcpus = &mut *VCPUS.get(); if vcpus[i].live != 0 { Some(&mut vcpus[i]) } else { None } }
 }
 
 pub fn vmwrite_field(id: u64, field: u32, val: u64) -> bool {

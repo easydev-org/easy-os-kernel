@@ -146,9 +146,10 @@ pub struct Vcpu {
 }
 
 const MAX_VCPU: usize = 16;
-static mut VCPUS: [Vcpu; MAX_VCPU] = [const {
+/// VCPU table; protected by the BKL (object create/destroy/invoke).
+static VCPUS: crate::sync::SyncCell<[Vcpu; MAX_VCPU]> = crate::sync::SyncCell::new([const {
     Vcpu { last_exit_reason: 0, last_exit_qual: 0, launched: 0, marker: 0, guest_rax: 0, vmcs_pa: 0, host_cr3: 0, vmcs_rev: 0, _pad: 0, io_bitmap_pa: 0, msr_bitmap_pa: 0, host_stack_pa: 0, live: 0, guest_esi: 0, guest_rbx: 0, guest_rcx: 0, guest_rdx: 0, guest_rsi: 0, guest_rdi: 0, guest_rbp: 0, guest_r8: 0, guest_r9: 0, guest_r10: 0, guest_r11: 0, guest_r12: 0, guest_r13: 0, guest_r14: 0, guest_r15: 0, guest_gs_base: 0, guest_kernel_gs: 0, guest_kernel_gs_seen: false, guest_fs_base: 0, guest_star: 0, guest_lstar: 0, guest_cstar: 0, guest_fmask: 0, fpu: [0u8; 1024], bound_tcb: 0 }
-}; MAX_VCPU];
+}; MAX_VCPU]);
 
 fn cpuid_vmx() -> bool {
     let ecx: u32;
@@ -267,10 +268,10 @@ pub fn vmxoff_core() {
         asm!("vmxoff", options(nostack, preserves_flags));
         // Return the VMXON region to the PMM and forget the state so a later
         // vmxon_core() re-enters VMX root cleanly.
-        let r = core::ptr::read_volatile(&raw const VMXON_REGION);
+        let r = VMXON_REGION.load(core::sync::atomic::Ordering::Relaxed);
         if r != 0 {
             let _ = crate::pmm::free_frame(r);
-            core::ptr::write_volatile(&raw mut VMXON_REGION, 0);
+            VMXON_REGION.store(0, core::sync::atomic::Ordering::Relaxed);
         }
     }
     // Also clear CR4.VMXE so this core is fully out of VMX mode.
@@ -283,18 +284,18 @@ pub fn vmxoff_core() {
 /// in VMX operation). Kept so a later create()/probe on the same core is
 /// idempotent (VMXON while already in VMX root fails with VMfailValid and used
 /// to leak a page + break Vcpu destroy/recreate) and can be freed on VMXOFF.
-static mut VMXON_REGION: u64 = 0;
-static mut VMXON_REV: u32 = 0;
+/// Per-core VMXON region PA / VMCS revision; owned by the current core
+/// (VMX operation is per-core, calls are serialized by the BKL).
+static VMXON_REGION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static VMXON_REV: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 fn vmxon_core() -> Option<u32> {
     if !cpuid_vmx() { return None; }
     let revision = (rdmsr(IA32_VMX_BASIC) & 0x7fff_ffff) as u32;
-    unsafe {
-        if VMXON_REGION != 0 {
-            // Already in VMX root on this core: make sure CR4.VMXE is set (a
-            // VMXOFF elsewhere clears it) and return the live region/revision.
-            write_cr4(read_cr4() | (1 << 13));
-            return Some(VMXON_REV);
-        }
+    if VMXON_REGION.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        // Already in VMX root on this core: make sure CR4.VMXE is set (a
+        // VMXOFF elsewhere clears it) and return the live region/revision.
+        write_cr4(read_cr4() | (1 << 13));
+        return Some(VMXON_REV.load(core::sync::atomic::Ordering::Relaxed));
     }
     let mut fc = rdmsr(IA32_FEATURE_CONTROL);
     if fc & 1 == 0 {
@@ -314,7 +315,8 @@ fn vmxon_core() -> Option<u32> {
         let _ = crate::pmm::free_frame(region_pa);
         return None;
     }
-    unsafe { VMXON_REGION = region_pa; VMXON_REV = revision; }
+    VMXON_REGION.store(region_pa, core::sync::atomic::Ordering::Relaxed);
+    VMXON_REV.store(revision, core::sync::atomic::Ordering::Relaxed);
     crate::serial::write_str("[vmm] vmxon_pa=");
     crate::serial::write_hex(region_pa);
     crate::serial::write_str("\n");
@@ -402,8 +404,9 @@ pub fn create() -> Option<u64> {
 
     for i in 0..MAX_VCPU {
         unsafe {
-            if VCPUS[i].live == 0 {
-                VCPUS[i] = Vcpu {
+            let vcpus = &mut *VCPUS.get();
+            if vcpus[i].live == 0 {
+                vcpus[i] = Vcpu {
                     last_exit_reason: 0, last_exit_qual: 0, launched: 0, marker: 0, guest_rax: 0, vmcs_pa,
                     host_cr3: crate::paging::read_cr3(),
                     vmcs_rev: rev, _pad: 0, io_bitmap_pa: io_pa, msr_bitmap_pa: msr_pa,
@@ -445,18 +448,19 @@ pub fn destroy(id: u64) -> bool {
     let i = id as usize;
     if i >= MAX_VCPU { return false; }
     unsafe {
-        if VCPUS[i].live == 0 { return false; }
-        let vmcs_pa = VCPUS[i].vmcs_pa;
-        let io_pa = VCPUS[i].io_bitmap_pa;
-        let msr_pa = VCPUS[i].msr_bitmap_pa;
-        let host_stack_pa = VCPUS[i].host_stack_pa;
+        let vcpus = &mut *VCPUS.get();
+        if vcpus[i].live == 0 { return false; }
+        let vmcs_pa = vcpus[i].vmcs_pa;
+        let io_pa = vcpus[i].io_bitmap_pa;
+        let msr_pa = vcpus[i].msr_bitmap_pa;
+        let host_stack_pa = vcpus[i].host_stack_pa;
         // vmclear requires the VMCS pointer; ignore failure (may not be current).
         if vmcs_pa != 0 {
             let vpa = vmcs_pa;
             let _ = core::arch::asm!("vmclear [{r}]", r = in(reg) &vpa, options(nostack));
         }
         // Zero the slot (live = 0) so create() can reuse it.
-        VCPUS[i] = Vcpu {
+        vcpus[i] = Vcpu {
             last_exit_reason: 0, last_exit_qual: 0, launched: 0, marker: 0, guest_rax: 0, vmcs_pa: 0,
             host_cr3: 0, vmcs_rev: 0, _pad: 0, io_bitmap_pa: 0, msr_bitmap_pa: 0, host_stack_pa: 0,
             live: 0, guest_esi: 0, guest_rbx: 0, guest_rcx: 0, guest_rdx: 0, guest_rsi: 0,
@@ -483,7 +487,7 @@ pub fn destroy(id: u64) -> bool {
 fn vcpu(id: u64) -> Option<&'static mut Vcpu> {
     let i = id as usize;
     if i >= MAX_VCPU { return None; }
-    unsafe { if VCPUS[i].live != 0 { Some(&mut VCPUS[i]) } else { None } }
+    unsafe { let vcpus = &mut *VCPUS.get(); if vcpus[i].live != 0 { Some(&mut vcpus[i]) } else { None } }
 }
 
 fn read_dtr(gdt: bool) -> (u64, u64) {

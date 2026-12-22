@@ -23,9 +23,11 @@ pub fn online_cores() -> usize { 1 + AP_ONLINE.load(core::sync::atomic::Ordering
 /// linker script; APs pick their slot from MPIDR in `_start` before any Rust runs.
 #[repr(C, align(16))]
 pub struct ApStack(pub [u8; 32768]);
+/// AP boot stacks; written by the assembler entry before Rust runs, then
+/// owned per-core. SyncCell gives a stable symbol address for the asm.
 #[no_mangle]
 #[used]
-pub static mut AP_STACKS: [ApStack; MAX_CPUS] = [const { ApStack([0u8; 32768]) }; MAX_CPUS];
+pub static AP_STACKS: crate::sync::SyncCell<[ApStack; MAX_CPUS]> = crate::sync::SyncCell::new([const { ApStack([0u8; 32768]) }; MAX_CPUS]);
 /// TLB shootdown SGI (GICv2 software-generated interrupt). The IRQ handler in
 /// entry.rs recognizes this INTID and invalidates the local TLB for the current
 /// address space (`tlbi vmalle1`).

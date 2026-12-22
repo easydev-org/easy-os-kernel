@@ -21,8 +21,10 @@ pub const EID_GET_SPEC_VERSION: u64 = 0x10;
 static SBI_OK: AtomicBool = AtomicBool::new(false);
 /// Set while a probe ecall is in flight so the M-mode trap handler can turn
 /// the ECALL-from-M trap into a clean "unsupported" result.
-pub static mut PROBE_ACTIVE: bool = false;
-pub static mut PROBE_RESULT: u64 = u64::MAX;
+/// Probe guard read by the M-mode trap handler (single boot-time writer).
+pub static PROBE_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Probe result slot (single boot-time writer).
+pub static PROBE_RESULT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
 
 #[inline]
 fn ecall(eid: u64, a0: u64, a1: u64, a2: u64) -> (u64, u64) {
@@ -39,9 +41,10 @@ fn ecall(eid: u64, a0: u64, a1: u64, a2: u64) -> (u64, u64) {
 
 /// Probe for SBI firmware. Returns true when SBI ecalls are serviced.
 pub fn probe() -> bool {
-    unsafe { PROBE_ACTIVE = true; PROBE_RESULT = u64::MAX; }
+    PROBE_ACTIVE.store(true, Ordering::SeqCst);
+    PROBE_RESULT.store(u64::MAX, Ordering::SeqCst);
     let (err, val) = ecall(EID_GET_SPEC_VERSION, 0, 0, 0);
-    unsafe { PROBE_ACTIVE = false; }
+    PROBE_ACTIVE.store(false, Ordering::SeqCst);
     // Under OpenSBI: err == 0 and val = spec version (e.g. 0x02000000).
     let ok = err == 0 && val != u64::MAX && val != 0;
     SBI_OK.store(ok, Ordering::SeqCst);

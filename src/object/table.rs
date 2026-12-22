@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::pmm;
+use crate::sync::SyncCell;
+use core::sync::atomic::AtomicU64;
 
 pub const MAX_OBJ: usize = 512;
 
@@ -147,20 +149,22 @@ pub(crate) const DEAD: Entry = Entry {
 /// the former fixed MAX_OBJ static-array cap — the object table grows on demand as
 /// the root task creates objects (like cap slots), instead of a hard build-time
 /// limit. Initial capacity == MAX_OBJ (kept as a starting size), grows by doubling.
-pub(crate) static mut OBJS: Option<alloc::vec::Vec<Entry>> = None;
+/// Object table. All access is serialized by the BKL (create/destroy and
+/// endpoint queue lookup all run under it).
+pub(crate) static OBJS: SyncCell<Option<alloc::vec::Vec<Entry>>> = SyncCell::new(None);
 
 /// Access the object table, initialising it to the starting capacity on first use.
 #[inline]
 pub(crate) fn objs() -> &'static mut alloc::vec::Vec<Entry> {
     unsafe {
-        if (*core::ptr::addr_of!(OBJS)).is_none() {
+        if (*OBJS.get()).is_none() {
             let mut v = alloc::vec::Vec::with_capacity(MAX_OBJ);
             for _ in 0..MAX_OBJ {
                 v.push(DEAD);
             }
-            OBJS = Some(v);
+            *OBJS.get() = Some(v);
         }
-        (*core::ptr::addr_of_mut!(OBJS)).as_mut().unwrap()
+        (*OBJS.get()).as_mut().unwrap()
     }
 }
 
@@ -169,15 +173,17 @@ pub(crate) fn objs() -> &'static mut alloc::vec::Vec<Entry> {
 /// for the first dead slot -> O(N^2) across N creations (30k cycles per Frame
 /// at 5000 live frames). Now: live count decides growth in O(1), and
 /// `FreeObjSlots` scans from the hint; destroy/reset moves the hint back.
-pub(crate) static mut LIVE_OBJS: usize = 0;
+/// Protected by the BKL (object create/free paths).
+pub(crate) static LIVE_OBJS: SyncCell<usize> = SyncCell::new(0);
 
-pub(crate) static mut OBJ_HINT: usize = 0;
+/// Protected by the BKL (object create/free paths).
+pub(crate) static OBJ_HINT: SyncCell<usize> = SyncCell::new(0);
 
 /// Ensure the object table has at least one dead slot, growing it (doubling)
 /// when every slot is live (O(1) via LIVE_OBJS; no full-table scan).
 pub(crate) fn reserve_one_obj() {
     let len = objs().len();
-    if unsafe { LIVE_OBJS } >= len {
+    if unsafe { *LIVE_OBJS.get() } >= len {
         let n = len * 2;
         reserve_objs(n.max(MAX_OBJ));
     }
@@ -188,9 +194,9 @@ pub(crate) fn free_obj_slot(i: usize) {
     unsafe {
         if (*objs())[i].live {
             (*objs())[i].live = false;
-            if LIVE_OBJS > 0 { LIVE_OBJS -= 1; }
+            if *LIVE_OBJS.get() > 0 { *LIVE_OBJS.get() -= 1; }
         }
-        if i < OBJ_HINT { OBJ_HINT = i; }
+        if i < *OBJ_HINT.get() { *OBJ_HINT.get() = i; }
     }
 }
 
@@ -203,7 +209,7 @@ pub(crate) struct FreeObjSlots { idx: usize, end: usize }
 impl FreeObjSlots {
     pub(crate) fn new() -> Self {
         let len = objs().len();
-        FreeObjSlots { idx: unsafe { OBJ_HINT }, end: len }
+        FreeObjSlots { idx: unsafe { *OBJ_HINT.get() }, end: len }
     }
 }
 
@@ -219,8 +225,8 @@ impl Iterator for FreeObjSlots {
                     // Leave live=false: the caller body guards on that and then
                     // overwrites the whole Entry with live=true. Count it now and
                     // advance the hint so the next allocation starts past it.
-                    LIVE_OBJS += 1;
-                    OBJ_HINT = self.idx;
+                    *LIVE_OBJS.get() += 1;
+                    *OBJ_HINT.get() = self.idx;
                     return Some(i);
                 }
             }
@@ -259,7 +265,8 @@ pub(crate) fn reserve_objs(n: usize) {
 /// a retype-on-demand model: the untyped tracks its own subdivision.
 /// Per-untyped page bitmap, DYNAMICALLY sized to the region's page count (one bit
 /// per 4 KiB page). No fixed upper bound: a 512 MiB untyped gets a 131072-bit map.
-pub(crate) static mut UNTYPED_BITS: Option<alloc::vec::Vec<alloc::vec::Vec<u64>>> = None;
+/// Protected by the BKL (retype path).
+pub(crate) static UNTYPED_BITS: SyncCell<Option<alloc::vec::Vec<alloc::vec::Vec<u64>>>> = SyncCell::new(None);
 
 /// Per-object endpoint wait-queue POINTERS (parallel to `objs()`): only
 /// Endpoint objects own a queue. Each Endpoint's wait queue (two 64-entry
@@ -272,16 +279,17 @@ pub(crate) static mut UNTYPED_BITS: Option<alloc::vec::Vec<alloc::vec::Vec<u64>>
 /// fragmentation that allocation failed and `Vec::resize` panicked with
 /// "allocation failed" (issue #22). Endpoints are still bounded only by
 /// memory (seL4: endpoint objects retyped from untyped), not by MAX_EP.
-pub(crate) static mut EPQ: Option<alloc::vec::Vec<*mut crate::sched::Endpoint>> = None;
+/// Protected by the BKL (endpoint create/destroy + wait-queue access).
+pub(crate) static EPQ: SyncCell<Option<alloc::vec::Vec<*mut crate::sched::Endpoint>>> = SyncCell::new(None);
 
 pub(crate) fn epq() -> &'static mut alloc::vec::Vec<*mut crate::sched::Endpoint> {
     unsafe {
-        if (*core::ptr::addr_of!(EPQ)).is_none() {
+        if (*EPQ.get()).is_none() {
             let mut v = alloc::vec::Vec::with_capacity(MAX_OBJ);
             for _ in 0..MAX_OBJ { v.push(core::ptr::null_mut()); }
-            EPQ = Some(v);
+            *EPQ.get() = Some(v);
         }
-        (*core::ptr::addr_of_mut!(EPQ)).as_mut().unwrap()
+        (*EPQ.get()).as_mut().unwrap()
     }
 }
 
@@ -321,29 +329,30 @@ pub(crate) fn free_ep_queue(p: *mut crate::sched::Endpoint) {
 /// physical frames (issue #1: guest RAM is physically fragmented / has MMIO holes).
 /// For such regions this holds the host-physical frame of each page in order; an
 /// empty list means the region is one contiguous physical run (classic path).
-pub(crate) static mut REGION_FRAMES: Option<alloc::vec::Vec<alloc::vec::Vec<u64>>> = None;
+/// Protected by the BKL (region create/destroy).
+pub(crate) static REGION_FRAMES: SyncCell<Option<alloc::vec::Vec<alloc::vec::Vec<u64>>>> = SyncCell::new(None);
 
 #[inline]
 pub(crate) fn rframes() -> &'static mut alloc::vec::Vec<alloc::vec::Vec<u64>> {
     unsafe {
-        if (*core::ptr::addr_of!(REGION_FRAMES)).is_none() {
+        if (*REGION_FRAMES.get()).is_none() {
             let mut v = alloc::vec::Vec::with_capacity(MAX_OBJ);
             for _ in 0..MAX_OBJ { v.push(alloc::vec::Vec::new()); }
-            REGION_FRAMES = Some(v);
+            *REGION_FRAMES.get() = Some(v);
         }
-        (*core::ptr::addr_of_mut!(REGION_FRAMES)).as_mut().unwrap()
+        (*REGION_FRAMES.get()).as_mut().unwrap()
     }
 }
 
 #[inline]
 pub(crate) fn ubits() -> &'static mut alloc::vec::Vec<alloc::vec::Vec<u64>> {
     unsafe {
-        if (*core::ptr::addr_of!(UNTYPED_BITS)).is_none() {
+        if (*UNTYPED_BITS.get()).is_none() {
             let mut v = alloc::vec::Vec::with_capacity(MAX_OBJ);
             for _ in 0..MAX_OBJ { v.push(alloc::vec::Vec::new()); }
-            UNTYPED_BITS = Some(v);
+            *UNTYPED_BITS.get() = Some(v);
         }
-        (*core::ptr::addr_of_mut!(UNTYPED_BITS)).as_mut().unwrap()
+        (*UNTYPED_BITS.get()).as_mut().unwrap()
     }
 }
 
@@ -355,22 +364,24 @@ pub(crate) const OBJ_ID_BASE: u64 = 0x1000_0000;
 /// REGION_VA_BASE + va_slot*stride; using a fresh slot per region prevents two
 /// regions from ever sharing a VA (the old `id & 0xffff` scheme collided when an
 /// object-table index was reused, giving a live region the dead region's VA).
-pub(crate) static mut NEXT_VA_SLOT: u32 = 1; // 0 reserved as "none"
+/// Protected by the BKL (SharedPage create / region VA slot alloc).
+pub(crate) static NEXT_VA_SLOT: SyncCell<u32> = SyncCell::new(1); // 0 reserved as "none"
 
 /// Recycled region VA slots. Sv39 (riscv64) has a 256 GiB user VA window and a
 /// 256 MiB region stride, so only ~384 distinct slots exist; a monotonic,
 /// never-reused allocator ran past the Sv39 canonical limit (VA 0x40_0000_0000)
 /// in concurrent fs clients that create/destroy a SharedBuffer per read. Slots
 /// are returned on destroy AFTER unmap_frame_everywhere cleared the PTEs.
-pub(crate) static mut FREE_VA_SLOTS: Option<alloc::vec::Vec<u32>> = None;
+/// Protected by the BKL (region/SharedPage destroy and create).
+pub(crate) static FREE_VA_SLOTS: SyncCell<Option<alloc::vec::Vec<u32>>> = SyncCell::new(None);
 
 pub(crate) fn alloc_va_slot() -> u32 {
     unsafe {
-        if (*core::ptr::addr_of!(FREE_VA_SLOTS)).is_none() { FREE_VA_SLOTS = Some(alloc::vec::Vec::new()); }
-        if let Some(f) = (*core::ptr::addr_of_mut!(FREE_VA_SLOTS)).as_mut() {
+        if (*FREE_VA_SLOTS.get()).is_none() { *FREE_VA_SLOTS.get() = Some(alloc::vec::Vec::new()); }
+        if let Some(f) = (*FREE_VA_SLOTS.get()).as_mut() {
             if let Some(v) = f.pop() { return v; }
         }
-        let v = NEXT_VA_SLOT; NEXT_VA_SLOT = NEXT_VA_SLOT.wrapping_add(1);
+        let v = *NEXT_VA_SLOT.get(); *NEXT_VA_SLOT.get() = v.wrapping_add(1);
         v
     }
 }
@@ -379,8 +390,8 @@ pub(crate) fn alloc_va_slot() -> u32 {
 pub(crate) fn free_va_slot(v: u32) {
     if v == 0 { return; }
     unsafe {
-        if (*core::ptr::addr_of!(FREE_VA_SLOTS)).is_none() { FREE_VA_SLOTS = Some(alloc::vec::Vec::new()); }
-        if let Some(f) = (*core::ptr::addr_of_mut!(FREE_VA_SLOTS)).as_mut() { f.push(v); }
+        if (*FREE_VA_SLOTS.get()).is_none() { *FREE_VA_SLOTS.get() = Some(alloc::vec::Vec::new()); }
+        if let Some(f) = (*FREE_VA_SLOTS.get()).as_mut() { f.push(v); }
     }
 }
 
@@ -571,25 +582,30 @@ pub(crate) fn entry(id: u64) -> Option<&'static mut Entry> {
 
 /// The boot untyped: the single Untyped object covering all RAM the kernel
 /// gives to the root task at boot (seL4: all memory comes from untyped caps).
-pub(crate) static mut BOOT_UNTYPED_ID: u64 = 0;
+/// Written once at boot; read-only afterwards.
+pub(crate) static BOOT_UNTYPED_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Kernel boot untyped pool (the root task's memory). The kernel, acting as the
 /// seL4/Genode root task, carves its boot-internal image regions from this pool
 /// instead of calling the allocator directly — so boot allocation is
 /// untyped-backed (like a root task's untyped). A bump pointer hands out
 /// sub-ranges; the pool is permanent (root-task untyped is never freed).
-pub(crate) static mut BOOT_UNTYPED_BASE: u64 = 0;
+/// Pool base/len are written once at boot, read-only afterwards.
+pub(crate) static BOOT_UNTYPED_BASE: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) static mut BOOT_UNTYPED_OFF: u64 = 0;
+/// Bump offset into the boot untyped pool; protected by the BKL.
+pub(crate) static BOOT_UNTYPED_OFF: SyncCell<u64> = SyncCell::new(0);
 
-pub(crate) static mut BOOT_UNTYPED_LEN: u64 = 0;
+pub(crate) static BOOT_UNTYPED_LEN: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) static mut VSPACE_GENS: Option<alloc::vec::Vec<VSpaceInfo>> = None;
+/// Protected by `VSPACE_LOCK` (see object/vspace.rs).
+pub(crate) static VSPACE_GENS: SyncCell<Option<alloc::vec::Vec<VSpaceInfo>>> = SyncCell::new(None);
 
 /// Frames whose owning Frame object was destroyed while still mapped: freed
 /// when the last VSpace mapping drops (it is the unmap path that parks the PTE
 /// cleanup, so destroy stays O(1) and never scans other tasks' page tables).
-pub(crate) static mut DEFERRED_FREE: Option<alloc::vec::Vec<(u64, u64)>> = None; // (phys_base, size)
+/// Protected by the BKL (frame destroy / vspace unmap paths).
+pub(crate) static DEFERRED_FREE: SyncCell<Option<alloc::vec::Vec<(u64, u64)>>> = SyncCell::new(None); // (phys_base, size)
 
 /// Create an object; for Device, pass the MMIO phys base+len.
 pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {

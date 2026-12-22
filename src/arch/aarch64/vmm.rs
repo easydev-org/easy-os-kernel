@@ -48,11 +48,12 @@ const ZERO_VCPU: Vcpu = Vcpu {
     last_exit_reason: 0, last_exit_qual: 0, bound_tcb: 0, hcr: 0, marker: 0, saved_hcr: 0, vttbr: 0,
 };
 
-static mut VCPUS: [Vcpu; MAX_VCPU] = [ZERO_VCPU; MAX_VCPU];
+/// VCPU table; protected by the BKL (object create/destroy/invoke).
+static VCPUS: crate::sync::SyncCell<[Vcpu; MAX_VCPU]> = crate::sync::SyncCell::new([ZERO_VCPU; MAX_VCPU]);
 
-/// Current vcpu pointer per core (read by the exit trampoline).
+/// Per-core current-vcpu pointer (asm symbol, written by the exit trampoline).
 #[no_mangle]
-pub static mut VCPU_CUR: [u64; 8] = [0; 8];
+pub static VCPU_CUR: crate::sync::SyncCell<[u64; 8]> = crate::sync::SyncCell::new([0; 8]);
 
 /// True when EL2 is available and the kernel is running at EL2 with VHE.
 static EL2_READY: AtomicBool = AtomicBool::new(false);
@@ -73,20 +74,21 @@ pub fn init() {
 pub fn create() -> Option<u64> {
     if !EL2_READY.load(Ordering::SeqCst) { return None; }
     unsafe {
+        let vcpus = &mut *VCPUS.get();
         for i in 0..MAX_VCPU {
-            if VCPUS[i].live == 0 {
-                VCPUS[i] = ZERO_VCPU;
-                VCPUS[i].live = 1;
-                VCPUS[i].pc = 0;
+            if vcpus[i].live == 0 {
+                vcpus[i] = ZERO_VCPU;
+                vcpus[i].live = 1;
+                vcpus[i].pc = 0;
                 // Guest PSTATE: EL1h, DAIF masked (interrupts stay with the host).
-                VCPUS[i].spsr = 0x3c5;
+                vcpus[i].spsr = 0x3c5;
                 // Guest HCR: E2H(34) | RW(31) (VHE host, EL2&0 regime stays
                 // intact), TGE=0 so EL1 runs as a guest with its own EL1
                 // register file, plus TWI(13) | TWE(14) (trap WFI/WFE to EL2)
                 // and TID3(29) (trap ID-register reads). HVC is UNDEFINED from
                 // Secure EL1, so WFI/WFE is the synchronous exit used by ktest
                 // (seL4 uses the same trap controls for its VCPU exits).
-                VCPUS[i].hcr = (1 << 34) | (1 << 31) | (1 << 13) | (1 << 14) | (1 << 29);
+                vcpus[i].hcr = (1 << 34) | (1 << 31) | (1 << 13) | (1 << 14) | (1 << 29);
                 return Some(i as u64);
             }
         }
@@ -98,8 +100,9 @@ pub fn destroy(id: u64) -> bool {
     let i = id as usize;
     if i >= MAX_VCPU { return false; }
     unsafe {
-        if VCPUS[i].live == 0 { return false; }
-        VCPUS[i] = ZERO_VCPU;
+        let vcpus = &mut *VCPUS.get();
+        if vcpus[i].live == 0 { return false; }
+        vcpus[i] = ZERO_VCPU;
     }
     true
 }
@@ -107,7 +110,7 @@ pub fn destroy(id: u64) -> bool {
 fn vcpu(id: u64) -> Option<&'static mut Vcpu> {
     let i = id as usize;
     if i >= MAX_VCPU { return None; }
-    unsafe { if VCPUS[i].live != 0 { Some(&mut VCPUS[i]) } else { None } }
+    unsafe { let vcpus = &mut *VCPUS.get(); if vcpus[i].live != 0 { Some(&mut vcpus[i]) } else { None } }
 }
 
 pub fn vmwrite_field(id: u64, field: u32, val: u64) -> bool {

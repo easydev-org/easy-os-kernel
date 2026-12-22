@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::pmm;
+use core::sync::atomic::Ordering;
 
 /// Create an untyped memory region of `pages` frames (seL4-style); returns its id.
 /// The holder can carve frames out of it with `untyped_retype_frame`.
@@ -20,7 +21,7 @@ pub fn create_boot_untyped(base: u64, bytes: u64) -> Option<u64> {
     crate::pmm::set_boot_untyped_range(base, bytes);
     if base == 0 || bytes == 0 || bytes % pmm::FRAME_SIZE as u64 != 0 { return None; }
     let pages = (bytes / pmm::FRAME_SIZE as u64) as usize;
-    unsafe {
+    {
         reserve_one_obj();
         for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
@@ -37,7 +38,7 @@ pub fn create_boot_untyped(base: u64, bytes: u64) -> Option<u64> {
                     from_untyped: false,
                     tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
                 let id = OBJ_ID_BASE + (i as u64) + 1;
-                BOOT_UNTYPED_ID = id;
+                BOOT_UNTYPED_ID.store(id, Ordering::Relaxed);
                 return Some(id);
             }
         }
@@ -46,7 +47,7 @@ pub fn create_boot_untyped(base: u64, bytes: u64) -> Option<u64> {
 }
 
 /// Object id of the boot untyped (0 before boot_init_untyped runs).
-pub fn boot_untyped_id() -> u64 { unsafe { BOOT_UNTYPED_ID } }
+pub fn boot_untyped_id() -> u64 { BOOT_UNTYPED_ID.load(Ordering::Relaxed) }
 
 /// (base, total bytes) of an untyped region, or None.
 pub fn untyped_info(id: u64) -> Option<(u64, u64)> {
@@ -212,11 +213,9 @@ pub fn init_boot_untyped(pages: usize) {
         return;
     }
     if let Some(base) = pmm::alloc_contiguous(pages) {
-        unsafe {
-            BOOT_UNTYPED_BASE = base;
-            BOOT_UNTYPED_OFF = 0;
-            BOOT_UNTYPED_LEN = (pages * pmm::FRAME_SIZE) as u64;
-        }
+        BOOT_UNTYPED_BASE.store(base, Ordering::Relaxed);
+        BOOT_UNTYPED_LEN.store((pages * pmm::FRAME_SIZE) as u64, Ordering::Relaxed);
+        unsafe { *BOOT_UNTYPED_OFF.get() = 0; }
     }
 }
 
@@ -225,12 +224,15 @@ pub fn init_boot_untyped(pages: usize) {
 /// pool is exhausted/uninitialised (caller falls back to direct allocation).
 pub(crate) fn carve_boot_untyped(pages: usize) -> Option<u64> {
     let need = (pages * pmm::FRAME_SIZE) as u64;
+    let base = BOOT_UNTYPED_BASE.load(Ordering::Relaxed);
+    let len = BOOT_UNTYPED_LEN.load(Ordering::Relaxed);
     unsafe {
-        if BOOT_UNTYPED_BASE == 0 || BOOT_UNTYPED_OFF + need > BOOT_UNTYPED_LEN {
+        let off = *BOOT_UNTYPED_OFF.get();
+        if base == 0 || off + need > len {
             return None;
         }
-        let phys = BOOT_UNTYPED_BASE + BOOT_UNTYPED_OFF;
-        BOOT_UNTYPED_OFF += need;
+        let phys = base + off;
+        *BOOT_UNTYPED_OFF.get() = off + need;
         Some(phys)
     }
 }

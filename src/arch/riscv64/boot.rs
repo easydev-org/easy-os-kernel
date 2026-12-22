@@ -9,9 +9,10 @@
 }
 
 pub const DTB_ADDR: usize = 0x8700_0000;
-static mut DTB: usize = DTB_ADDR;
-pub fn set_dtb(a: usize) { unsafe { DTB = a } }
-fn dtb_ptr() -> usize { unsafe { DTB } }
+/// Boot DTB address; written once at boot and read-only afterwards.
+static DTB: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(DTB_ADDR);
+pub fn set_dtb(a: usize) { DTB.store(a, core::sync::atomic::Ordering::Relaxed) }
+fn dtb_ptr() -> usize { DTB.load(core::sync::atomic::Ordering::Relaxed) }
 
 fn be32(p: *const u8) -> u32 { unsafe { u32::from_be_bytes([*p,*p.add(1),*p.add(2),*p.add(3)]) } }
 

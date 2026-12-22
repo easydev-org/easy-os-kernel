@@ -10,7 +10,8 @@
 //! the interrupt stub `iretq`s to user space as if nothing happened.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use crate::sync::SyncCell;
 
 use crate::cap::{Cap, CapTable, ObjKind, Rights};
 use crate::gdt;
@@ -322,13 +323,17 @@ impl Task {
 /// The table length is still bounded (MAX_TASKS) — like seL4's TCB pool bound —
 /// but each TCB's memory is untyped-backed, matching the seL4 model where the
 /// root task retypes untyped into TCB objects.
-pub static mut TASKS: [*mut Task; MAX_TASKS] = [core::ptr::null_mut(); MAX_TASKS];
+/// Task pointer table. Lazily allocated TCBs; protected by `sync::SCHED`
+/// (and the BKL for lifecycle teardown).
+pub static TASKS: SyncCell<[*mut Task; MAX_TASKS]> = SyncCell::new([core::ptr::null_mut(); MAX_TASKS]);
 
 /// Physical base of each slot's TCB backing memory (carved from PMM/untyped).
-static mut TCB_PHYS: [u64; MAX_TASKS] = [0; MAX_TASKS];
+/// Protected by `sync::SCHED` (TCB allocation/teardown).
+static TCB_PHYS: SyncCell<[u64; MAX_TASKS]> = SyncCell::new([0; MAX_TASKS]);
 const TCB_FRAMES: usize =
     (core::mem::size_of::<Task>() + crate::pmm::FRAME_SIZE - 1) / crate::pmm::FRAME_SIZE;
-pub static mut CURRENT: usize = 0;
+/// Legacy BSP current-task shadow; per-core truth is `CUR_BY_CORE`.
+static CURRENT: SyncCell<usize> = SyncCell::new(0);
 
 // ---- PCID allocator (address-space tags for TLB retention across switches) ----
 // PCID 0 is reserved for the kernel boot space. Each user address space receives
@@ -340,21 +345,22 @@ pub static mut CURRENT: usize = 0;
 // of a finite tag space — ample here (MAX_TASKS=64 concurrent, 4094 tags). When
 // exhausted we fall back to PCID 0 (full flush), which is still correct.
 pub const MAX_PCID: u16 = 4094;
-static mut PCID_NEXT: u16 = 1;
+/// Monotonic PCID counter; callers hold `VSPACE_LOCK`/`SCHED`.
+static PCID_NEXT: AtomicU16 = AtomicU16::new(1);
 
 /// Allocate a fresh PCID for a new address space. Monotonic (never reused). An
 /// exhausted pool returns 0 = "no PCID", meaning that space takes the full-flush
 /// path (correct, just slower). Caller holds SCHED or is single-core at spawn.
 pub fn alloc_pcid() -> u16 { pcid_alloc() }
 fn pcid_alloc() -> u16 {
-    unsafe {
-        if !crate::cpu::PCID_ENABLED.load(core::sync::atomic::Ordering::Relaxed) { return 0; }
-        let p = PCID_NEXT;
-        if p >= MAX_PCID {
-            return 0; // exhausted: full-flush fallback (never happens at our scale)
+    if !crate::cpu::PCID_ENABLED.load(Ordering::Relaxed) { return 0; }
+    let mut p = PCID_NEXT.load(Ordering::Relaxed);
+    loop {
+        if p >= MAX_PCID { return 0; } // exhausted: full-flush fallback
+        match PCID_NEXT.compare_exchange_weak(p, p + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return p,
+            Err(cur) => p = cur,
         }
-        PCID_NEXT = p + 1;
-        p
     }
 }
 
@@ -363,17 +369,18 @@ fn pcid_alloc() -> u16 {
 /// use. Returns null on allocation failure.
 fn ensure_task(i: usize) -> *mut Task {
     unsafe {
-        if TASKS[i].is_null() {
+        let tasks = &mut *TASKS.get();
+        if tasks[i].is_null() {
             let phys = match crate::pmm::alloc_meta_contiguous(TCB_FRAMES) {
                 Some(p) => p,
                 None => return core::ptr::null_mut(),
             };
             let t = phys as *mut Task;
             core::ptr::write(t, Task::new());
-            TCB_PHYS[i] = phys;
-            TASKS[i] = t;
+            (*TCB_PHYS.get())[i] = phys;
+            tasks[i] = t;
         }
-        TASKS[i]
+        tasks[i]
     }
 }
 
@@ -386,10 +393,15 @@ pub const MAX_CORES: usize = 8;
 /// core B's copy — the core source of multi-core slowdown we measured.
 #[repr(C, align(64))]
 pub struct Pad64<T>(pub T);
-static mut CUR_BY_CORE: [Pad64<usize>; MAX_CORES] = [const { Pad64(0) }; MAX_CORES];
-static mut IDLE_KCTX: [u64; MAX_CORES] = [0; MAX_CORES];
-static mut IDLE_FPU: [FpuArea; MAX_CORES] = [const { FpuArea::init_state() }; MAX_CORES];
-static mut IDLE_CR3: [u64; MAX_CORES] = [0; MAX_CORES];
+/// Per-core current task id (each core writes only its own slot). Atomics
+/// avoid a data race when another core inspects it.
+static CUR_BY_CORE: [Pad64<AtomicUsize>; MAX_CORES] = [const { Pad64(AtomicUsize::new(0)) }; MAX_CORES];
+/// Per-core idle context slots; each core's slot is owned by that core.
+static IDLE_KCTX: [SyncCell<u64>; MAX_CORES] = [const { SyncCell::new(0) }; MAX_CORES];
+/// Per-core idle FPU save area; owned by that core.
+static IDLE_FPU: [SyncCell<FpuArea>; MAX_CORES] = [const { SyncCell::new(FpuArea::init_state()) }; MAX_CORES];
+/// Per-core idle address-space root; written by that core at bring-up.
+static IDLE_CR3: [SyncCell<u64>; MAX_CORES] = [const { SyncCell::new(0) }; MAX_CORES];
 /// seL4 domain scheduler state: the domain currently scheduled on the BSP
 /// (sched_domain = -1 means no domain scheduling — every thread is runnable
 /// regardless of domain). Domain bits advance only on timer ticks, via a
@@ -397,10 +409,14 @@ static mut IDLE_CR3: [u64; MAX_CORES] = [0; MAX_CORES];
 pub const MAX_DOMAINS: usize = 16;
 /// Current domain per core (-1 = domain scheduling disabled). Each core
 /// advances its own position in the shared schedule on its timer tick.
-static mut SCHED_DOMAIN: [i16; MAX_CORES] = [-1; MAX_CORES];
-static mut DOMAIN_SCHEDULE: [u8; MAX_DOMAINS] = [0; MAX_DOMAINS];
-static mut DOMAIN_SCHEDULE_LEN: usize = 0;
-static mut DOMAIN_SCHEDULE_IDX: [usize; MAX_CORES] = [0; MAX_CORES];
+/// Per-core current domain, written only by the owning core (and by
+/// `set_domain_schedule` while the system is quiescent).
+static SCHED_DOMAIN: [SyncCell<i16>; MAX_CORES] = [const { SyncCell::new(-1) }; MAX_CORES];
+/// Shared domain schedule, protected by `sync::SCHED`.
+static DOMAIN_SCHEDULE: SyncCell<[u8; MAX_DOMAINS]> = SyncCell::new([0; MAX_DOMAINS]);
+static DOMAIN_SCHEDULE_LEN: SyncCell<usize> = SyncCell::new(0);
+/// Per-core position in the shared schedule; owned by that core.
+static DOMAIN_SCHEDULE_IDX: [SyncCell<usize>; MAX_CORES] = [const { SyncCell::new(0) }; MAX_CORES];
 
 static AP_READY: [Pad64<core::sync::atomic::AtomicBool>; MAX_CORES] = [
     const { Pad64(core::sync::atomic::AtomicBool::new(false)) }, const { Pad64(core::sync::atomic::AtomicBool::new(false)) },
@@ -813,7 +829,7 @@ pub extern "C" fn task_bootstrap() -> ! {
 
 fn cur() -> usize {
     let me = crate::smp::this_cpu();
-    unsafe { CUR_BY_CORE[me & (MAX_CORES - 1)].0 }
+    CUR_BY_CORE[me & (MAX_CORES - 1)].0.load(Ordering::Relaxed)
 }
 
 /// This core's current task id (public accessor for syscall dispatch).
@@ -857,11 +873,11 @@ fn rq_remove_from_locked(core: usize, tid: usize) {
     let c = core & (MAX_CORES - 1);
     unsafe {
         let mut w = 0usize;
-        let len = RQ_LEN[c].0;
+        let len = *RQ_LEN[c].get();
         for r in 0..len {
-            if RQ[c][r] != tid { RQ[c][w] = RQ[c][r]; w += 1; }
+            if (*RQ.get())[c][r] != tid { (*RQ.get())[c][w] = (*RQ.get())[c][r]; w += 1; }
         }
-        RQ_LEN[c].0 = w;
+        *RQ_LEN[c].get() = w;
         RQ_ATOMIC[c].0.store(w, Ordering::Release);
     }
 }
@@ -1002,8 +1018,10 @@ fn init_task_kstack(t: &mut Task, phys: u64, top: u64) {
 // core's queue; pooled tasks (any AP) are round-robined by the BSP when it
 // balances, so there is no 0xFF sentinel anymore.
 const RQ_MAX: usize = MAX_TASKS;
-static mut RQ: [[usize; RQ_MAX]; MAX_CORES] = [[usize::MAX; RQ_MAX]; MAX_CORES];
-static mut RQ_LEN: [Pad64<usize>; MAX_CORES] = [const { Pad64(0) }; MAX_CORES];
+/// Per-core ready queues; each core's queue is protected by its per-core
+/// scheduler lock (`sync::sched_lock_core`, part of the SCHED hierarchy).
+static RQ: SyncCell<[[usize; RQ_MAX]; MAX_CORES]> = SyncCell::new([[usize::MAX; RQ_MAX]; MAX_CORES]);
+static RQ_LEN: [SyncCell<usize>; MAX_CORES] = [const { SyncCell::new(0) }; MAX_CORES];
 /// Per-core run-queue length as an atomic, so an idle AP can poll "is there work
 /// for me?" WITHOUT taking the global SCHED lock every iteration (that poll was a
 /// major source of cross-core lock traffic / cache-line bouncing under load).
@@ -1021,11 +1039,11 @@ static RQ_ATOMIC: [Pad64<core::sync::atomic::AtomicUsize>; MAX_CORES] = [
 fn rq_push_locked(core: usize, tid: usize) {
     let c = core & (MAX_CORES - 1);
     unsafe {
-        let len = RQ_LEN[c].0;
+        let len = *RQ_LEN[c].get();
         if len >= RQ_MAX { return; }
-        for k in 0..len { if RQ[c][k] == tid { return; } }
-        RQ[c][len] = tid;
-        RQ_LEN[c].0 = len + 1;
+        for k in 0..len { if (*RQ.get())[c][k] == tid { return; } }
+        (*RQ.get())[c][len] = tid;
+        *RQ_LEN[c].get() = len + 1;
         RQ_ATOMIC[c].0.store(len + 1, Ordering::Release);
     }
 }
@@ -1035,11 +1053,11 @@ fn rq_remove_locked(tid: usize) {
     unsafe {
         for c in 0..MAX_CORES {
             let mut w = 0usize;
-            let len = RQ_LEN[c].0;
+            let len = *RQ_LEN[c].get();
             for r in 0..len {
-                if RQ[c][r] != tid { RQ[c][w] = RQ[c][r]; w += 1; }
+                if (*RQ.get())[c][r] != tid { (*RQ.get())[c][w] = (*RQ.get())[c][r]; w += 1; }
             }
-            RQ_LEN[c].0 = w;
+            *RQ_LEN[c].get() = w;
             RQ_ATOMIC[c].0.store(w, Ordering::Release);
         }
     }
@@ -1049,9 +1067,9 @@ fn rq_remove_locked(tid: usize) {
 fn rq_has_runnable_locked(core: usize) -> bool {
     let c = core & (MAX_CORES - 1);
     unsafe {
-        let len = RQ_LEN[c].0;
+        let len = *RQ_LEN[c].get();
         for k in 0..len {
-            let tid = RQ[c][k];
+            let tid = (*RQ.get())[c][k];
             if tid < MAX_TASKS && task(tid).state == ST_RUNNABLE { return true; }
         }
     }
@@ -1064,7 +1082,7 @@ fn rq_pop_locked(core: usize) -> usize {
     let c = core & (MAX_CORES - 1);
     unsafe {
         loop {
-            let len = RQ_LEN[c].0;
+            let len = *RQ_LEN[c].get();
             if len == 0 { return 0; }
             // Highest priority first (lower prio number = higher priority). Among
             // equal priority, take the oldest (lowest index = FIFO order).
@@ -1072,7 +1090,7 @@ fn rq_pop_locked(core: usize) -> usize {
             let mut best_prio: u16 = u16::MAX;
             let mut found = false;
             for k in 0..len {
-                let t = RQ[c][k];
+                let t = (*RQ.get())[c][k];
                 // Skip a task whose MCS budget is exhausted and not yet replenished
                 // (it stays queued; it becomes eligible again at its period boundary,
                 // which sc_tick refreshes each tick).
@@ -1088,7 +1106,7 @@ fn rq_pop_locked(core: usize) -> usize {
                 if t < MAX_TASKS {
                     let dom = task(t).domain;
                     if dom != 0xFF {
-                        let cur =  { SCHED_DOMAIN[c & (MAX_CORES - 1)] };
+                        let cur =  { *SCHED_DOMAIN[c].get() };
                         if cur >= 0 && dom as i16 != cur { continue; }
                     }
                 }
@@ -1105,10 +1123,10 @@ fn rq_pop_locked(core: usize) -> usize {
                 // to replenish a budget (sc_tick), rather than spinning.
                 return 0;
             }
-            let tid = RQ[c][best];
+            let tid = (*RQ.get())[c][best];
             // remove index `best` (shift left the tail)
-            for k in (best + 1)..len { RQ[c][k - 1] = RQ[c][k]; }
-            RQ_LEN[c].0 = len - 1;
+            for k in (best + 1)..len { (*RQ.get())[c][k - 1] = (*RQ.get())[c][k]; }
+            *RQ_LEN[c].get() = len - 1;
             RQ_ATOMIC[c].0.store(len - 1, Ordering::Release);
             if tid < MAX_TASKS && task(tid).state == ST_RUNNABLE { return tid; }
         }
@@ -1133,10 +1151,10 @@ fn pick_next(from: usize) -> usize {
     // through to `from` (which would run the interrupted/current task past its
     // slice). The caller (`run()`'s idle path) will wait for the next domain
     // tick to advance the schedule.
-    if unsafe { SCHED_DOMAIN[me as usize & (MAX_CORES - 1)] } >= 0 && rq_has_runnable_locked(me as usize) {
+    if unsafe { *SCHED_DOMAIN[me as usize & (MAX_CORES - 1)].get() } >= 0 && rq_has_runnable_locked(me as usize) {
         return 0;
     }
-    let idle_kctx = unsafe { IDLE_KCTX[crate::smp::this_cpu() & (MAX_CORES - 1)] };
+    let idle_kctx = unsafe { *IDLE_KCTX[crate::smp::this_cpu() & (MAX_CORES - 1)].get() };
     if idle_kctx != 0 {
         return 0;
     }
@@ -1203,7 +1221,7 @@ pub fn remote_stall(target_core: Option<usize>) -> bool {
         None => {
             for c in 0..MAX_CORES {
                 if c == me { continue; }
-                let tid = unsafe { CUR_BY_CORE[c].0 };
+                let tid = CUR_BY_CORE[c].0.load(Ordering::Relaxed);
                 if tid == 0 { continue; }
                 targets[n] = c; n += 1;
             }
@@ -1342,9 +1360,9 @@ fn switch_prep_locked(next: usize, keep_prev: bool) -> Option<SwitchSet> {
         // Update the per-VSpace TLB bitmap: this core no longer has prev's
         // address space loaded, and now has next's.
         if prev != 0 && task(prev).cr3 != 0 { crate::object::vspace_switch_out(task(prev).cr3, c); }
-        CUR_BY_CORE[c].0 = next;
+        CUR_BY_CORE[c].0.store(next, Ordering::Relaxed);
         let (new_cr3, new_pcid, ntop) = if next == 0 {
-            (IDLE_CR3[c], 0u16, task(0).kstack_top)
+            (*IDLE_CR3[c].get(), 0u16, task(0).kstack_top)
         } else {
             let n = task(next);
             // PCID is a property of the VSpace (ASID), shared by every task in it.
@@ -1368,12 +1386,12 @@ fn switch_prep_locked(next: usize, keep_prev: bool) -> Option<SwitchSet> {
                      | (if xsave_on() { 4 } else { 0 }),
             tls_base: if next != 0 { task(next).tls_base } else { 0 },
         };
-        let new_rsp = if next == 0 { IDLE_KCTX[c] } else { task(next).kctx };
-        let old_slot = if prev == 0 { &mut IDLE_KCTX[c] as *mut u64 }
+        let new_rsp = if next == 0 { *IDLE_KCTX[c].get() } else { task(next).kctx };
+        let old_slot = if prev == 0 { &mut *IDLE_KCTX[c].get() as *mut u64 }
                        else { &mut task_mut(prev).kctx as *mut u64 };
-        let old_fpu = if prev == 0 { &mut IDLE_FPU[c] as *mut FpuArea as *mut u8 }
+        let old_fpu = if prev == 0 { IDLE_FPU[c].get() as *mut FpuArea as *mut u8 }
                       else { &mut task_mut(prev).fpu as *mut FpuArea as *mut u8 };
-        let new_fpu = if next == 0 { &IDLE_FPU[c] as *const FpuArea as *const u8 }
+        let new_fpu = if next == 0 { IDLE_FPU[c].get() as *const FpuArea as *const u8 }
                       else { &task(next).fpu as *const FpuArea as *const u8 };
         Some((old_slot, new_rsp, old_fpu, new_fpu, meta))
     }
@@ -1416,13 +1434,13 @@ pub fn schedule() {
         if next != prev {
             unsafe {
                 if prev != 0 && task(prev).cr3 != 0 { crate::object::vspace_switch_out(task(prev).cr3, c); }
-                CUR_BY_CORE[c].0 = next;
+                CUR_BY_CORE[c].0.store(next, Ordering::Relaxed);
                 // Idle (task 0) uses this core's saved idle CR3, NOT TASKS[0].cr3:
                 // TASKS[0].cr3 is only meaningful on the BSP (set by run()); on an
                 // AP it is 0, and loading CR3=0 would fault. Each core has its own
                 // idle address space recorded in IDLE_CR3.
                 let (new_cr3, new_pcid, ntop) = if next == 0 {
-                    (IDLE_CR3[c], 0u16, task(0).kstack_top)
+                    (*IDLE_CR3[c].get(), 0u16, task(0).kstack_top)
                 } else {
                     let n = task(next);
                     (n.cr3, crate::object::vspace_pcid(n.cr3), n.kstack_top)
@@ -1443,12 +1461,12 @@ pub fn schedule() {
                              | (if xsave_on() { 4 } else { 0 }),
                     tls_base: if next != 0 { task(next).tls_base } else { 0 },
                 };
-                let new_rsp = if next == 0 { IDLE_KCTX[c] } else { task(next).kctx };
-                let old_slot = if prev == 0 { &mut IDLE_KCTX[c] as *mut u64 }
+                let new_rsp = if next == 0 { *IDLE_KCTX[c].get() } else { task(next).kctx };
+                let old_slot = if prev == 0 { &mut *IDLE_KCTX[c].get() as *mut u64 }
                                else { &mut task_mut(prev).kctx as *mut u64 };
-                let old_fpu = if prev == 0 { &mut IDLE_FPU[c] as *mut FpuArea as *mut u8 }
+                let old_fpu = if prev == 0 { IDLE_FPU[c].get() as *mut FpuArea as *mut u8 }
                               else { &mut task_mut(prev).fpu as *mut FpuArea as *mut u8 };
-                let new_fpu = if next == 0 { &IDLE_FPU[c] as *const FpuArea as *const u8 }
+                let new_fpu = if next == 0 { IDLE_FPU[c].get() as *const FpuArea as *const u8 }
                               else { &task(next).fpu as *const FpuArea as *const u8 };
                 switch = Some((old_slot, new_rsp, old_fpu, new_fpu, meta));
             }
@@ -1468,11 +1486,13 @@ pub fn schedule() {
 pub fn domain_tick() -> bool {
     let c = crate::smp::this_cpu() & (MAX_CORES - 1);
     unsafe {
-        if SCHED_DOMAIN[c] < 0 || DOMAIN_SCHEDULE_LEN == 0 { return false; }
-        DOMAIN_SCHEDULE_IDX[c] = (DOMAIN_SCHEDULE_IDX[c] + 1) % DOMAIN_SCHEDULE_LEN;
-        let d = DOMAIN_SCHEDULE[DOMAIN_SCHEDULE_IDX[c]];
-        if d as i16 == SCHED_DOMAIN[c] { return false; }
-        SCHED_DOMAIN[c] = d as i16;
+        let len = *DOMAIN_SCHEDULE_LEN.get();
+        if *SCHED_DOMAIN[c].get() < 0 || len == 0 { return false; }
+        let idx = (*DOMAIN_SCHEDULE_IDX[c].get() + 1) % len;
+        *DOMAIN_SCHEDULE_IDX[c].get() = idx;
+        let d = (*DOMAIN_SCHEDULE.get())[idx];
+        if d as i16 == *SCHED_DOMAIN[c].get() { return false; }
+        *SCHED_DOMAIN[c].get() = d as i16;
         true
     }
 }
@@ -1482,12 +1502,13 @@ pub fn domain_tick() -> bool {
 pub fn set_domain_schedule(domains: &[u8]) -> bool {
     if domains.len() > MAX_DOMAINS { return false; }
     for &d in domains { if d as usize >= MAX_DOMAINS { return false; } }
+    let _l = crate::sync::SCHED.lock();
     unsafe {
-        DOMAIN_SCHEDULE_LEN = domains.len();
-        for i in 0..domains.len() { DOMAIN_SCHEDULE[i] = domains[i]; }
+        *DOMAIN_SCHEDULE_LEN.get() = domains.len();
+        for i in 0..domains.len() { (*DOMAIN_SCHEDULE.get())[i] = domains[i]; }
         for c in 0..MAX_CORES {
-            DOMAIN_SCHEDULE_IDX[c] = 0;
-            SCHED_DOMAIN[c] = if domains.is_empty() { -1 } else { domains[0] as i16 };
+            *DOMAIN_SCHEDULE_IDX[c].get() = 0;
+            *SCHED_DOMAIN[c].get() = if domains.is_empty() { -1 } else { domains[0] as i16 };
         }
     }
     true
@@ -1990,7 +2011,7 @@ pub fn resume_task(tid: usize) -> bool {
 pub fn clear_exit_for_child(child: usize) {
     let _l = EXIT_LOCK.lock();
     unsafe {
-        for r in (*core::ptr::addr_of_mut!(EXIT_RECS)).iter_mut() {
+        for r in (*EXIT_RECS.get()).iter_mut() {
             if r.child == child as i16 { *r = EMPTY_EXIT; }
         }
     }
@@ -2010,7 +2031,8 @@ pub fn reset_task_slot(t: &mut Task) {
 #[derive(Clone, Copy)]
 struct ExitRec { parent: i16, child: i16, code: i64 }
 const EMPTY_EXIT: ExitRec = ExitRec { parent: -1, child: -1, code: 0 };
-static mut EXIT_RECS: [ExitRec; MAX_TASKS] = [EMPTY_EXIT; MAX_TASKS];
+/// Protected by `EXIT_LOCK`.
+static EXIT_RECS: SyncCell<[ExitRec; MAX_TASKS]> = SyncCell::new([EMPTY_EXIT; MAX_TASKS]);
 /// Dedicated lock for EXIT_RECS. Callers of `record_exit_locked` hold their
 /// per-core scheduler lock while waiters (take_exit/has_exit_record) ran under
 /// the global SCHED lock — different locks synchronised nothing, so the table
@@ -2022,14 +2044,14 @@ pub fn record_exit_locked(parent: i16, child: usize, code: i64) {
     if parent < 0 { return; }
     let _l = EXIT_LOCK.lock();
     unsafe {
-        for r in (*core::ptr::addr_of_mut!(EXIT_RECS)).iter_mut() {
+        for r in (*EXIT_RECS.get()).iter_mut() {
             if r.parent == parent && r.child == child as i16 { r.code = code; return; }
         }
-        for r in (*core::ptr::addr_of_mut!(EXIT_RECS)).iter_mut() {
+        for r in (*EXIT_RECS.get()).iter_mut() {
             if r.parent < 0 { *r = ExitRec { parent, child: child as i16, code }; return; }
         }
         // Table full: overwrite the first record.
-        EXIT_RECS[0] = ExitRec { parent, child: child as i16, code };
+        (*EXIT_RECS.get())[0] = ExitRec { parent, child: child as i16, code };
     }
 }
 
@@ -2037,7 +2059,7 @@ pub fn record_exit_locked(parent: i16, child: usize, code: i64) {
 pub fn take_exit(parent: usize, child: usize) -> Option<i64> {
     let _l = EXIT_LOCK.lock();
     unsafe {
-        for r in (*core::ptr::addr_of_mut!(EXIT_RECS)).iter_mut() {
+        for r in (*EXIT_RECS.get()).iter_mut() {
             if r.parent == parent as i16 && r.child == child as i16 {
                 let c = r.code; *r = EMPTY_EXIT; return Some(c);
             }
@@ -2050,7 +2072,7 @@ pub fn take_exit(parent: usize, child: usize) -> Option<i64> {
 pub fn has_exit_record(parent: usize, child: usize) -> bool {
     let _l = EXIT_LOCK.lock();
     unsafe {
-        for r in (*core::ptr::addr_of!(EXIT_RECS)).iter() {
+        for r in (*EXIT_RECS.get()).iter() {
             if r.parent == parent as i16 && r.child == child as i16 { return true; }
         }
     }
@@ -2225,18 +2247,19 @@ pub use ipc::*;
 pub use task::*;
 
 // ---- Scheduler entry: boot context acts as the idle task (task 0). ----
-static mut BOOT_CR3: u64 = 0;
+/// Boot address-space root, written once in `run` and read-only afterwards.
+static BOOT_CR3: AtomicU64 = AtomicU64::new(0);
 
 pub fn run() {
     // Capture the boot context as idle task 0.
     let boot_cr3 = paging::read_cr3();
-    unsafe { BOOT_CR3 = boot_cr3 };
+    BOOT_CR3.store(boot_cr3, Ordering::Relaxed);
     // Reset all endpoint rendezvous state: a previous round may have left a
     // stale queued message/sender/receiver, which would corrupt this round.
     ipc::reset_eps();
     unsafe {
         for i in 0..MAX_TASKS {
-            if !TASKS[i].is_null() {
+            if !(*TASKS.get())[i].is_null() {
                 task_mut(i).queued_send_ep = NO_EP;
                 task_mut(i).queued_recv_ep = NO_EP;
                 task_mut(i).call_server = -1;
@@ -2249,7 +2272,7 @@ pub fn run() {
         // this is normally empty, but it keeps run() self-consistent).
         {
             let _l = crate::sync::SCHED.lock();
-            for c in 0..MAX_CORES { RQ_LEN[c].0 = 0; RQ_ATOMIC[c].0.store(0, Ordering::Release); }
+            for c in 0..MAX_CORES { *RQ_LEN[c].get() = 0; RQ_ATOMIC[c].0.store(0, Ordering::Release); }
             for i in 1..MAX_TASKS {
                 if task(i).state == ST_RUNNABLE { rq_enqueue_locked(i); }
             }
@@ -2268,9 +2291,9 @@ pub fn run() {
         task_mut(0).cr3 = boot_cr3;
         task_mut(0).kstack_top = boot_rsp;
         task_mut(0).fpu_disabled = true; // idle never uses FPU -> skip FXSAVE/FXRSTOR
-        CUR_BY_CORE[me & (MAX_CORES - 1)].0 = 0;
-        IDLE_CR3[me & (MAX_CORES - 1)] = boot_cr3;
-        CURRENT = 0;
+        CUR_BY_CORE[me & (MAX_CORES - 1)].0.store(0, Ordering::Relaxed);
+        *IDLE_CR3[me & (MAX_CORES - 1)].get() = boot_cr3;
+        *CURRENT.get() = 0;
     }
     SCHED_ACTIVE.store(true, Ordering::Relaxed);
     let mut no_progress_spins: u64 = 0;
@@ -2283,8 +2306,9 @@ pub fn run() {
             // Restore the boot address space: while running user tasks the CPU's
             // CR3 was one of theirs; put the kernel back on its own tables.
             unsafe {
-                if BOOT_CR3 != 0 {
-                    paging::load_cr3(BOOT_CR3);
+                let bcr3 = BOOT_CR3.load(Ordering::Relaxed);
+                if bcr3 != 0 {
+                    paging::load_cr3(bcr3);
                 }
             }
             return;
@@ -2330,7 +2354,7 @@ pub fn run() {
                     if t.state == ST_BLOCKED { t.state = ST_DEAD; }
                 }
                 reclaim_dead();
-                unsafe { if BOOT_CR3 != 0 { paging::load_cr3(BOOT_CR3); } }
+                let bcr3 = BOOT_CR3.load(Ordering::Relaxed); unsafe { if bcr3 != 0 { paging::load_cr3(bcr3); } }
                 return;
             }
             // A blocked sender with no receiver, or a sleeper/notifier that never
@@ -2418,9 +2442,9 @@ pub fn task_run_info(tid: usize) -> (u64,u64,u64,u64) { let n = task(tid); (n.cr
 pub fn ap_sched_init(core: usize) {
     let idle_cr3 = paging::read_cr3();
     unsafe {
-        CUR_BY_CORE[core & (MAX_CORES - 1)].0 = 0;
-        IDLE_CR3[core & (MAX_CORES - 1)] = idle_cr3;
-        IDLE_KCTX[core & (MAX_CORES - 1)] = 0;
+        CUR_BY_CORE[core & (MAX_CORES - 1)].0.store(0, Ordering::Relaxed);
+        *IDLE_CR3[core & (MAX_CORES - 1)].get() = idle_cr3;
+        *IDLE_KCTX[core & (MAX_CORES - 1)].get() = 0;
     }
     AP_READY[core & (MAX_CORES - 1)].0.store(true, Ordering::Relaxed);
 }

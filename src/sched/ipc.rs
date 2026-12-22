@@ -24,7 +24,10 @@ pub(crate) fn clear_queue_slot(tid: usize, sender: bool) {
 
 /// A fallback endpoint queue for an invalid/dead endpoint id (capability checks
 /// reject such ids at the syscall boundary; this keeps a race from panicking).
-static mut DUMMY_EP: Endpoint = Endpoint { senders: WaitQ::new(), receivers: WaitQ::new() };
+/// Fallback queue for an invalid endpoint id. Protected by `sync::SCHED`
+/// (all callers of `ep()` hold the scheduler/BKL path).
+static DUMMY_EP: crate::sync::SyncCell<Endpoint> =
+    crate::sync::SyncCell::new(Endpoint { senders: WaitQ::new(), receivers: WaitQ::new() });
 
 /// Endpoint object-table index for endpoint argument `idx`, or None.
 pub(crate) fn ep_obj_index(idx: u64) -> Option<usize> {
@@ -110,7 +113,7 @@ pub(crate) fn ep_obj_mut(idx: u64) -> &'static mut Endpoint { ep(idx) }
 pub(crate) fn ep(idx: u64) -> &'static mut Endpoint {
     match crate::object::endpoint_queue(idx) {
         Some(q) => q,
-        None => unsafe { &mut *core::ptr::addr_of_mut!(DUMMY_EP) },
+        None => unsafe { &mut *DUMMY_EP.get() },
     }
 }
 

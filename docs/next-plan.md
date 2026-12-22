@@ -116,9 +116,11 @@ invocation”。
   不再做全表不动点重复扫描。
 - [x] **`OP_CAP_FIND` 覆盖全部 kind**（0..=18：endpoint/sharedpage/frame/region/notif/device/
   untyped/tcb/sc/vspace/vcpu/reply/cnode/irq/ept/iommu/pagetable/root/clockpage），ktest 覆盖新增 kind。
-- [ ] **静态状态治理**：把 `static mut` 收敛到 `SyncCell<T>`/`UnsafeCell` 包装，
-  目标 < 50 处；对共享核心模块标注锁/中断假设。（当前 136 处，主要分布在
-  `object/table.rs`、`sched/mod.rs`、`pmm.rs` 与各架构目录，尚未开始）
+- [x] **静态状态治理**：把 `static mut` 收敛到 `SyncCell<T>`/`UnsafeCell`/原子类型，
+  136 处声明全部清除（0 处）。各 cell 标注锁/中断假设：BKL（对象表/能力/IOMMU）、
+  SCHED（任务表/运行队列/域调度）、PMM LOCK（位图/内核池）、HEAP_LOCK（堆）、
+  VSPACE_LOCK（TLB 代/PCID）、EXIT_LOCK（退出记录）、per-core 归属（CUR_BY_CORE/
+  IDLE_*/RQ/DOMAIN_*）或“初始化后只读”（RAM_TOP/CLOCK_*/BOOT_UNTYPED_*/拓扑缓存）。
 - [ ] 验收：新增 SMP domain / revoke 性能 / cap_find kind 覆盖 ktest。
 
 ---

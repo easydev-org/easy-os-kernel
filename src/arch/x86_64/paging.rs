@@ -53,15 +53,14 @@ fn alloc_table() -> u64 {
 /// free_user_space because it is not a PMM frame).
 #[repr(C, align(4096))]
 struct EmergencyTable([u64; 512]);
-static mut EMERGENCY_TABLE_STORAGE: EmergencyTable = EmergencyTable([0; 512]);
-static mut EMERGENCY_TABLE: u64 = 0;
+static EMERGENCY_TABLE_STORAGE: EmergencyTable = EmergencyTable([0; 512]);
+static EMERGENCY_TABLE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 fn emergency_table() -> u64 {
-    unsafe {
-        if EMERGENCY_TABLE == 0 {
-            EMERGENCY_TABLE = (&raw const EMERGENCY_TABLE_STORAGE) as u64;
-        }
-        EMERGENCY_TABLE
-    }
+    let cur = EMERGENCY_TABLE.load(core::sync::atomic::Ordering::Relaxed);
+    if cur != 0 { return cur; }
+    let base = &raw const EMERGENCY_TABLE_STORAGE as u64;
+    let _ = EMERGENCY_TABLE.compare_exchange(0, base, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed);
+    EMERGENCY_TABLE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Install `child_pa` (a PageTable's page) into the parent table at `level`

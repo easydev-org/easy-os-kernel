@@ -1,25 +1,30 @@
 //! aarch64 platform device discovery from the DTB (virtio,mmio windows).
 
-static mut DTB: usize = 0;
-static mut SLOTS: [(u64, u64, u32); 32] = [(0, 0, 0xFFFF_FFFF); 32];
-static mut NSLOTS: usize = 0;
+use crate::sync::SyncCell;
+
+/// Boot DTB address, written once at boot and read-only afterwards.
+static DTB: SyncCell<usize> = SyncCell::new(0);
+/// Discovered MMIO windows; written once during boot discovery.
+static SLOTS: SyncCell<[(u64, u64, u32); 32]> = SyncCell::new([(0, 0, 0xFFFF_FFFF); 32]);
+/// Written once during boot discovery; read-only afterwards.
+static NSLOTS: SyncCell<usize> = SyncCell::new(0);
 
 pub fn init(dtb: Option<&[u8]>) -> bool {
     // A DTB was passed: keep its address and enumerate the virtio,mmio slots.
     if let Some(blob) = dtb {
-        unsafe { DTB = blob.as_ptr() as usize; }
+        unsafe { *DTB.get() = blob.as_ptr() as usize; }
         scan_virtio();
         return true;
     }
     false
 }
-pub fn set_dtb(addr: usize) { unsafe { DTB = addr; } scan_virtio(); }
-pub fn slot_count() -> usize { unsafe { NSLOTS } }
+pub fn set_dtb(addr: usize) { unsafe { *DTB.get() = addr; } scan_virtio(); }
+pub fn slot_count() -> usize { unsafe { *NSLOTS.get() } }
 
 /// The harness pins the virt DTB at 0x4800_0000; walk it for virtio,mmio nodes.
 pub fn scan_virtio() {
     unsafe {
-        let dtb = DTB;
+        let dtb = *DTB.get();
         if dtb == 0 { return; }
         let base = dtb as *const u8;
         let be32 = |p: *const u8| u32::from_be_bytes([*p, *p.add(1), *p.add(2), *p.add(3)]);
@@ -32,12 +37,12 @@ pub fn scan_virtio() {
         let mut p = off_struct as *const u8;
         let mut nb: Option<(u64,u64)> = None; let mut m = false;
         let mut ni: u32 = 0xFFFF_FFFF;
-        NSLOTS = 0;
+        *NSLOTS.get() = 0;
         while (p as usize) < end {
             let tok = be32(p); p = p.add(4);
             match tok {
                 1 => { let mut l=0; while *p.add(l)!=0 {l+=1;} p=p.add((l+1+3)&!3); nb=None; m=false; ni=0xFFFF_FFFF; }
-                2 => { if m { if let Some(r)=nb { if NSLOTS<32 { SLOTS[NSLOTS]=(r.0, r.1, ni); NSLOTS+=1; } } } m=false; }
+                2 => { if m { if let Some(r)=nb { if *NSLOTS.get()<32 { (*SLOTS.get())[*NSLOTS.get()]=(r.0, r.1, ni); *NSLOTS.get()+=1; } } } m=false; }
                 3 => { let len=be32(p) as usize; let no=be32(p.add(4)) as usize; p=p.add(8);
                     let nm=(off_strings+no) as *const u8; let val=p; p=p.add((len+3)&!3);
                     let mut nl=0; while *nm.add(nl)!=0 {nl+=1;}
@@ -62,13 +67,13 @@ pub fn scan_virtio() {
 fn has(cs:&[u8],w:&[u8])->bool{let mut i=0;while i<cs.len(){let s=i;while i<cs.len()&&cs[i]!=0{i+=1;}if &cs[s..i]==w{return true;}i+=1;}false}
 
 pub fn slot_window(i: u64) -> Option<(u64, u64)> {
-    unsafe { if (i as usize) < NSLOTS { let s = SLOTS[i as usize]; Some((s.0, s.1)) } else { None } }
+    unsafe { if (i as usize) < *NSLOTS.get() { let s = (*SLOTS.get())[i as usize]; Some((s.0, s.1)) } else { None } }
 }
 /// GIC INTID of the device on slot `i` (from the DTB `interrupts` property).
 pub fn slot_irq(i: u64) -> Option<u32> {
     unsafe {
-        if (i as usize) < NSLOTS {
-            let irq = SLOTS[i as usize].2;
+        if (i as usize) < *NSLOTS.get() {
+            let irq = (*SLOTS.get())[i as usize].2;
             if irq != 0xFFFF_FFFF { return Some(irq); }
         }
         None

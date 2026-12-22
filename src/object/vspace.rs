@@ -24,8 +24,8 @@ pub(crate) static VSPACE_LOCK: crate::sync::SpinLock = crate::sync::SpinLock::ne
 
 pub(crate) fn vspace_gens() -> &'static mut alloc::vec::Vec<VSpaceInfo> {
     unsafe {
-        if (*core::ptr::addr_of!(VSPACE_GENS)).is_none() { VSPACE_GENS = Some(alloc::vec::Vec::new()); }
-        (*core::ptr::addr_of_mut!(VSPACE_GENS)).as_mut().unwrap()
+        if (*VSPACE_GENS.get()).is_none() { *VSPACE_GENS.get() = Some(alloc::vec::Vec::new()); }
+        (*VSPACE_GENS.get()).as_mut().unwrap()
     }
 }
 
@@ -396,8 +396,8 @@ pub fn vspace_split(vspace_id: u64, vaddr: u64) -> bool {
 
 pub(crate) fn deferred_free() -> &'static mut alloc::vec::Vec<(u64, u64)> {
     unsafe {
-        if (*core::ptr::addr_of!(DEFERRED_FREE)).is_none() { DEFERRED_FREE = Some(alloc::vec::Vec::new()); }
-        (*core::ptr::addr_of_mut!(DEFERRED_FREE)).as_mut().unwrap()
+        if (*DEFERRED_FREE.get()).is_none() { *DEFERRED_FREE.get() = Some(alloc::vec::Vec::new()); }
+        (*DEFERRED_FREE.get()).as_mut().unwrap()
     }
 }
 

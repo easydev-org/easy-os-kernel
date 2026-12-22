@@ -10,6 +10,7 @@
 //! aligned (we force align >= 16), so `p-16` is 16-aligned and safe to write.
 
 use crate::pmm;
+use crate::sync::SyncCell;
 use core::alloc::{GlobalAlloc, Layout};
 
 const HEADER: usize = 16; // metadata stored at payload-16..payload
@@ -29,11 +30,12 @@ struct State {
     end: usize,
 }
 
-static mut STATE: State = State {
+/// Heap free lists / bump pointers. Every access is serialized by `HEAP_LOCK`.
+static STATE: SyncCell<State> = SyncCell::new(State {
     free: [core::ptr::null_mut(); NCLASSES],
     cur: 0,
     end: 0,
-};
+});
 
 struct HeapLock(core::sync::atomic::AtomicBool);
 impl HeapLock {
@@ -91,19 +93,20 @@ unsafe impl GlobalAlloc for KernelHeap {
         if let Some(c) = class_for(need) {
             let bsz = class_size(c);
             let blk = {
-                let head = STATE.free[c];
+                let st = &mut *STATE.get();
+                let head = st.free[c];
                 if !head.is_null() {
-                    STATE.free[c] = (*head).next;
+                    st.free[c] = (*head).next;
                     head as usize
                 } else {
-                    if STATE.cur + bsz > STATE.end {
+                    if st.cur + bsz > st.end {
                         if !grow(bsz) {
                             HEAP_LOCK.unlock(_if_was);
                             return core::ptr::null_mut();
                         }
                     }
-                    let b = STATE.cur;
-                    STATE.cur += bsz;
+                    let b = (*STATE.get()).cur;
+                    (*STATE.get()).cur += bsz;
                     b
                 }
             };
@@ -160,10 +163,11 @@ unsafe impl GlobalAlloc for KernelHeap {
             return;
         }
         let _if_was = HEAP_LOCK.lock();
+        let st = &mut *STATE.get();
         let b = blk as *mut FreeBlk;
         (*b).size = sz;
-        (*b).next = STATE.free[c];
-        STATE.free[c] = b;
+        (*b).next = st.free[c];
+        st.free[c] = b;
         HEAP_LOCK.unlock(_if_was);
     }
 }
@@ -178,8 +182,11 @@ unsafe fn grow(want: usize) -> bool {
     let mut frames = ((core::cmp::max(want, CHUNK) + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE).max(min_frames);
     loop {
         if let Some(b) = pmm::alloc_contiguous(frames) {
-            STATE.cur = b as usize;
-            STATE.end = b as usize + frames * pmm::FRAME_SIZE;
+            unsafe {
+                let st = &mut *STATE.get();
+                st.cur = b as usize;
+                st.end = b as usize + frames * pmm::FRAME_SIZE;
+            }
             return true;
         }
         if frames <= min_frames { return false; }

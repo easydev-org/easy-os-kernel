@@ -21,12 +21,14 @@ struct Domain {
     ste_tbl: u64,
     bound: bool,
 }
-static mut DOMAINS: [Domain; MAX_DOMAINS] = [Domain { s2_root: 0, ste_tbl: 0, bound: false }; MAX_DOMAINS];
+/// DMA domain side table; protected by the BKL (Iommu object invoke path).
+static DOMAINS: crate::sync::SyncCell<[Domain; MAX_DOMAINS]> = crate::sync::SyncCell::new([Domain { s2_root: 0, ste_tbl: 0, bound: false }; MAX_DOMAINS]);
 
 fn dom_index(s2_root: u64) -> Option<usize> {
     unsafe {
+        let d = &*DOMAINS.get();
         for i in 0..MAX_DOMAINS {
-            if DOMAINS[i].s2_root == s2_root { return Some(i); }
+            if d[i].s2_root == s2_root { return Some(i); }
         }
         None
     }
@@ -36,15 +38,16 @@ fn ensure_tables(s2_root: u64) -> Option<usize> {
     if let Some(i) = dom_index(s2_root) { return Some(i); }
     let mut slot = None;
     unsafe {
+        let d = &*DOMAINS.get();
         for i in 0..MAX_DOMAINS {
-            if DOMAINS[i].s2_root == 0 { slot = Some(i); break; }
+            if d[i].s2_root == 0 { slot = Some(i); break; }
         }
     }
     let i = slot?;
     let f = crate::pmm::alloc_meta_frame().or_else(crate::pmm::alloc_frame)?;
     unsafe {
         core::ptr::write_bytes(f as *mut u8, 0, crate::pmm::FRAME_SIZE);
-        DOMAINS[i] = Domain { s2_root, ste_tbl: f, bound: false };
+        (*DOMAINS.get())[i] = Domain { s2_root, ste_tbl: f, bound: false };
     }
     Some(i)
 }
@@ -56,8 +59,9 @@ pub fn destroy(root: u64) {
     if root == 0 { return; }
     if let Some(i) = dom_index(root) {
         unsafe {
-            if DOMAINS[i].ste_tbl != 0 { crate::pmm::free_meta_or_frame(DOMAINS[i].ste_tbl); }
-            DOMAINS[i] = Domain { s2_root: 0, ste_tbl: 0, bound: false };
+            let d = &mut *DOMAINS.get();
+            if d[i].ste_tbl != 0 { crate::pmm::free_meta_or_frame(d[i].ste_tbl); }
+            d[i] = Domain { s2_root: 0, ste_tbl: 0, bound: false };
         }
     }
     stage2::destroy_root(root);
@@ -75,7 +79,7 @@ pub fn translate(root: u64, iova: u64) -> Option<(u64, u64)> { stage2::translate
 pub fn attach_device(s2_root: u64, sid: u16) -> bool {
     if s2_root == 0 || sid >= 64 { return false; }
     let i = match ensure_tables(s2_root) { Some(i) => i, None => return false };
-    let ste_tbl = unsafe { DOMAINS[i].ste_tbl };
+    let ste_tbl = unsafe { (*DOMAINS.get())[i].ste_tbl };
     unsafe {
         let ste = (ste_tbl as *mut u64).add((sid as usize) * 4);
         // Word 0: S2 (bit 0) | S2TTB at bits 51:12.
@@ -94,7 +98,7 @@ pub fn attach_device(s2_root: u64, sid: u16) -> bool {
 pub fn context_entry(s2_root: u64, sid: u16) -> Option<(bool, u64, u64)> {
     if sid >= 64 { return None; }
     let i = dom_index(s2_root)?;
-    let ste_tbl = unsafe { DOMAINS[i].ste_tbl };
+    let ste_tbl = unsafe { (*DOMAINS.get())[i].ste_tbl };
     unsafe {
         let ste = (ste_tbl as *const u64).add((sid as usize) * 4);
         let w0 = core::ptr::read_volatile(ste);
@@ -112,7 +116,7 @@ pub fn platform_attach_at(s2_root: u64, override_base: u64) -> bool {
     if base == 0 { return false; }
     let cr3 = crate::paging::read_cr3();
     if cr3 != 0 { crate::paging::map_mmio(cr3, base); }
-    let ste_tbl = unsafe { DOMAINS[i].ste_tbl };
+    let ste_tbl = unsafe { (*DOMAINS.get())[i].ste_tbl };
     unsafe {
         // SMMUv3 register offsets (ARM IHI 0070): CR0=0x0, STRTAB_BASE=0x80,
         // STRTAB_BASE_CFG=0x88.
@@ -124,7 +128,7 @@ pub fn platform_attach_at(s2_root: u64, override_base: u64) -> bool {
         // CFG: LOG2SIZE (bits 5:0) = 6 (64 entries), FMT (bit 6) = 0 (linear).
         core::ptr::write_volatile(cfg, 6);
         core::ptr::write_volatile(cr0, 1u32 | (1u32 << 4) | (1u32 << 16)); // SMMUEN + EVENTQEN + CMDQEN
-        DOMAINS[i].bound = true;
+        (*DOMAINS.get())[i].bound = true;
     }
     true
 }

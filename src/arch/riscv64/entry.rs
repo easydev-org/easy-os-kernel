@@ -273,11 +273,9 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
         // ECALL from M-mode: only the SBI probe uses it (no firmware present
         // with `-bios none`). Record "not supported", advance mepc past the
         // ecall and return the sentinel result in a0.
-        if unsafe { crate::arch::riscv64::sbi::PROBE_ACTIVE } {
-            unsafe {
-                crate::arch::riscv64::sbi::PROBE_ACTIVE = false;
-                crate::arch::riscv64::sbi::PROBE_RESULT = u64::MAX;
-            }
+        if crate::arch::riscv64::sbi::PROBE_ACTIVE.load(core::sync::atomic::Ordering::SeqCst) {
+            crate::arch::riscv64::sbi::PROBE_ACTIVE.store(false, core::sync::atomic::Ordering::SeqCst);
+            crate::arch::riscv64::sbi::PROBE_RESULT.store(u64::MAX, core::sync::atomic::Ordering::SeqCst);
             f.set_x(10, u64::MAX);
             f.mepc = f.mepc.wrapping_add(4);
             return f;

@@ -68,8 +68,8 @@ pub fn forget_pagetable_pages() {
                 e.ty = ObjType::Endpoint;
                 e.frame = 0;
                 e.frame_size = 0;
-                if LIVE_OBJS > 0 { LIVE_OBJS -= 1; }
-                if i < OBJ_HINT { OBJ_HINT = i; }
+                if *LIVE_OBJS.get() > 0 { *LIVE_OBJS.get() -= 1; }
+                if i < *OBJ_HINT.get() { *OBJ_HINT.get() = i; }
             }
         }
     }
