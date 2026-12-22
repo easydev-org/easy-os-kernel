@@ -1,6 +1,7 @@
 //! ktest sections: errno.
 
 use crate::*;
+use crate::harness::arch;
 
 pub(crate) unsafe fn run() {
     let me = sys0(SYS_SELF);

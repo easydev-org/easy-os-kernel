@@ -1,6 +1,7 @@
 //! ktest sections: boot.
 
 use crate::*;
+use crate::harness::arch;
 
 pub(crate) unsafe fn run() {
     // 0) Boot ABI (seL4 boot model): a read-only bootinfo page at STARTUP_VA

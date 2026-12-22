@@ -1,6 +1,7 @@
 //! ktest sections: ipc.
 
 use crate::*;
+use crate::harness::arch;
 
 pub(crate) unsafe fn run() {
     // 4) Endpoint + IPC across threads (send/recv roundtrip) + badges.

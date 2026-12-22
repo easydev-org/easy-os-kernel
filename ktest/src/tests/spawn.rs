@@ -1,6 +1,7 @@
 //! ktest sections: spawn.
 
 use crate::*;
+use crate::harness::arch;
 
 pub(crate) unsafe fn run() {
     // 16) Task spawn from a raw ELF (SPAWN_SUSPEND + TASK_START + WAIT; SPAWN).

@@ -1,6 +1,7 @@
 //! ktest sections: vspace.
 
 use crate::*;
+use crate::harness::arch;
 
 pub(crate) unsafe fn run() {
     // 7) SharedPage map + phys + Frame map/unmap into self.

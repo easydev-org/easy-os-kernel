@@ -1,6 +1,7 @@
 //! ktest sections: tcb.
 
 use crate::*;
+use crate::harness::arch;
 
 pub(crate) unsafe fn run() {
     let ut_tcb = alloc_untyped(16);

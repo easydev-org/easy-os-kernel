@@ -1,6 +1,7 @@
 //! ktest sections: smp.
 
 use crate::*;
+use crate::harness::arch;
 
 pub(crate) unsafe fn run() {
     // 20) SMP: CPU topology visible to ring 3 + a task pinned to core 1 runs
