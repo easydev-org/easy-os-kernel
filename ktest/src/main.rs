@@ -52,6 +52,14 @@ const EPT_UNMAP: u32 = 11;
 const EPT_TRANSLATE: u32 = 12;
 const RT_EPT: u64 = 10;
 const RT_IOMMU: u64 = 11;
+const RT_PAGETABLE: u64 = 12;
+const PT_LEVEL: u32 = 10;
+const PT_PHYS: u32 = 11;
+const PT_MAP: u32 = 12;
+const PT_UNMAP: u32 = 13;
+const PT_ENTRY: u32 = 14;
+const PT_INSTALL: u32 = 15;
+const PT_SETLEVEL: u32 = 16;
 const IOMMU_MAP: u32 = 10;
 const IOMMU_UNMAP: u32 = 11;
 const IOMMU_TRANSLATE: u32 = 12;
@@ -4155,6 +4163,48 @@ unsafe fn main() -> ! {
                 let _ = invoke0(inv(vc2, CAP_DELETE));
             }
         }
+    }
+
+    // 19a2) seL4-style PageTable objects (architecture-neutral): retype a
+    //       PageTable from Untyped, set its level, map a child table into a
+    //       parent at a vaddr-derived slot, read the raw entry back, install
+    //       a Frame as a leaf PTE, and unmap. Works on all three targets.
+    {
+        let utp = alloc_untyped(16);
+        check(utp != u64::MAX, "pt_untyped");
+        let root_pt = invoke3(inv(utp, UNTYPED_RETYPE), 0, RT_PAGETABLE, 0);
+        let child_pt = invoke3(inv(utp, UNTYPED_RETYPE), FRAME_SIZE_4K, RT_PAGETABLE, 0);
+        check(root_pt != u64::MAX && child_pt != u64::MAX, "pt_create");
+        check(invoke1(inv(root_pt, CAP_KIND), root_pt) == 19, "pt_cap_kind");
+        check(invoke1(inv(root_pt, PT_PHYS), root_pt) != u64::MAX, "pt_phys");
+        check(invoke1(inv(root_pt, PT_SETLEVEL), 0) == 0, "pt_setlevel_root");
+        check(invoke1(inv(root_pt, PT_LEVEL), root_pt) == 0, "pt_level_root");
+        check(invoke1(inv(child_pt, PT_SETLEVEL), 3) == 0, "pt_setlevel_pt");
+        check(invoke1(inv(child_pt, PT_LEVEL), child_pt) == 3, "pt_level_pt");
+        // Map child table into root at vaddr 0x80_0000_0000 (slot 1 in PML4).
+        let va: u64 = 0x80_0000_0000;
+        check(invoke3(inv(root_pt, PT_MAP), va, child_pt, 0) == 0, "pt_map_child");
+        let e = invoke1(inv(root_pt, PT_ENTRY), va);
+        check(e != u64::MAX && (e & 1) == 1, "pt_entry_present");
+        let cpa = invoke1(inv(child_pt, PT_PHYS), child_pt);
+        check(cpa != u64::MAX && (e & 0x000f_ffff_ffff_f000) == (cpa & 0x000f_ffff_ffff_f000), "pt_entry_points_to_child");
+        // Installing a Frame into the level-3 table as a leaf PTE.
+        let fr_pt = obj_create(OT_FRAME, R_READ | R_WRITE | R_GRANT);
+        check(fr_pt != u64::MAX, "pt_frame");
+        check(invoke2(inv(child_pt, PT_INSTALL), va + 0x1000, fr_pt) == 0, "pt_install_leaf");
+        let le = invoke1(inv(child_pt, PT_ENTRY), va + 0x1000);
+        check(le != u64::MAX && (le & 1) == 1 && (le & 2) == 2, "pt_leaf_present_writable");
+        check(invoke1(inv(child_pt, PT_UNMAP), va + 0x1000) == 1, "pt_unmap_leaf");
+        check(invoke1(inv(child_pt, PT_ENTRY), va + 0x1000) == 0, "pt_leaf_cleared");
+        check(invoke1(inv(root_pt, PT_UNMAP), va) == 1, "pt_unmap_child");
+        check(invoke1(inv(root_pt, PT_ENTRY), va) == 0, "pt_child_cleared");
+        // READ-only cap cannot map/unmap/setlevel.
+        let pt_ro = invoke2(inv(root_pt, CAP_DERIVE), R_READ, 0);
+        check(pt_ro != u64::MAX, "pt_ro_derive");
+        check(invoke3(inv(pt_ro, PT_MAP), va, child_pt, 0) == u64::MAX, "pt_ro_map_refused");
+        check(invoke1(inv(pt_ro, PT_UNMAP), va) == u64::MAX, "pt_ro_unmap_refused");
+        let _ = invoke0(inv(root_pt, CAP_DELETE));
+        let _ = invoke0(inv(child_pt, CAP_DELETE));
     }
 
     // 19b) seL4 domain scheduler: configure a [0,1] domain schedule, put a

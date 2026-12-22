@@ -6,9 +6,9 @@ authority-model alignment with seL4 in the kernel repository, verified by
 
 | target | accelerator | ktest |
 |---|---|---|
-| x86_64 | KVM | 898 PASS |
-| aarch64 | TCG (virt, secure=on) | 769 PASS (EL1) / 808 PASS (EL2, virtualization=on) |
-| riscv64 | TCG (virt) | 809 PASS |
+| x86_64 | KVM | 919 PASS |
+| aarch64 | TCG (virt, secure=on) | 790 PASS (EL1) / 829 PASS (EL2, virtualization=on) |
+| riscv64 | TCG (virt) | 830 PASS |
 
 ## Done
 
@@ -110,6 +110,18 @@ authority-model alignment with seL4 in the kernel repository, verified by
   system registers, routes SPIs via GICD_IROUTER, sends SGIs via
   ICC_SGI0R_EL1, and routes FIQ vector slots to the IRQ handler (GICv3 group 0
   interrupts arrive as FIQ). GICv2 path unchanged; ktest passes on both.
+- **PageTable objects** (seL4-style explicit paging-structure capabilities):
+  `src/pagetable.rs` + `ObjType::PageTable`/`ObjKind::PageTable` (kind tag
+  19, retypable from Untyped RT=12). A PageTable object owns one zeroed
+  table page and exposes `PT_M_SETLEVEL`/`PT_M_LEVEL` (0=root..3=PT),
+  `PT_M_PHYS`, `PT_M_MAP` (install a child PageTable at the vaddr-derived
+  slot), `PT_M_UNMAP`, `PT_M_ENTRY` (raw 64-bit entry), and `PT_M_INSTALL`
+  (install a Frame as a leaf PTE, rights-bounded). The generic VSpace_Map
+  path still builds intermediate tables on demand; PageTable objects are the
+  explicit mechanism for a VMM/userland that wants to own the paging
+  structure (e.g. sharing a lower table between VSpaces). ktest `pt_*` covers
+  create/level/phys, parent-child map + entry check, leaf install/unmap,
+  child unmap, and READ-only cap refusal on all three architectures.
 - **Kernel metadata static pool**: `pmm::init_kernel_pool(1024)` reserves a
   contiguous 4 MiB frame pool at boot for kernel-internal metadata; TCB
   structs, kernel stacks (`alloc_kstack`, `alloc_meta_contiguous`) and
@@ -189,7 +201,10 @@ authority-model alignment with seL4 in the kernel repository, verified by
 - Page-table frames now allocate from the kernel metadata static pool too on
   all three architectures (TCBs, kernel stacks and page-table tables share the
   4 MiB pool; frames outside the pool fall back to the PMM / emergency table).
-- Full PageTable/VSpace object split (PT objects) as in seL4.
+- PageTable objects are exposed as capabilities (above); the VSpace_Map
+  convenience path still allocates intermediate tables implicitly. A full
+  split where every lower table is only reachable through a PageTable cap is
+  the remaining follow-up.
 - Architecture full bring-up parity for aarch64/riscv64 (SBI timer/IPI calls,
   ACPI on arm/rv; aarch64 supports GICv2 and GICv3, riscv64 runs M-mode
   CLINT/PLIC).

@@ -59,6 +59,9 @@ pub enum ObjType {
     /// A DMA domain / I/O page-table root (seL4/NOVA DMA object): maps
     /// IOVA->HPA for devices. Kernel-owned tables; IOMMU_MAP/UNMAP/TRANSLATE.
     Iommu,
+    /// A seL4-style PageTable object: one page-table page at a level of the
+    /// paging structure (owned by its capability; see pagetable.rs).
+    PageTable,
 }
 
 /// Maximum refill entries in a SchedContext object's refill list.
@@ -454,6 +457,24 @@ pub fn create(ty: ObjType) -> Option<u64> {
             create_full(ObjType::Reply, 0, 0)
         }
         ObjType::IrqHandler => create_full(ObjType::IrqHandler, 0, 0),
+        ObjType::PageTable => {
+            let frame = crate::pagetable::alloc_table_frame()?;
+            unsafe {
+                reserve_one_obj();
+                for i in FreeObjSlots::new() {
+                    if !(*objs())[i].live {
+                        (*objs())[i] = Entry {
+                            live: true, ty: ObjType::PageTable, frame, mmio_base: 0, mmio_len: 0,
+                            pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
+                            tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
+                            frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                        return Some(OBJ_ID_BASE + (i as u64) + 1);
+                    }
+                }
+            }
+            pmm::free_frame(frame);
+            None
+        }
         ObjType::Iommu => {
             let root = crate::vmm::iommu_create()?;
             unsafe {
@@ -1409,6 +1430,33 @@ pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
 /// Endpoint) or Notification object. The page is reserved in the untyped bitmap
 /// and zeroed; destroying the object later clears the bitmap page again
 /// (Untyped_Revoke / destroy reclaim path).
+pub fn untyped_retype_pagetable(untyped_id: u64, offset: u64) -> Option<u64> {
+    let (base, len) = untyped_info(untyped_id)?;
+    if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len { return None; }
+    let uidx = idx(untyped_id)?;
+    let page = (offset / pmm::FRAME_SIZE as u64) as usize;
+    unsafe {
+        if page / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][page / 64] >> (page % 64)) & 1 != 0 { return None; }
+        (*ubits())[uidx][page / 64] |= 1 << (page % 64);
+    }
+    let frame = crate::pagetable::alloc_table_frame()?;
+    unsafe {
+        reserve_one_obj();
+        for i in FreeObjSlots::new() {
+            if !(*objs())[i].live {
+                (*objs())[i] = Entry {
+                    live: true, ty: ObjType::PageTable, frame, mmio_base: 0, mmio_len: 0,
+                    pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: true,
+                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
+                    frame_refs: 0, frame_size: 4096, tlb_gen: 0, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut() };
+                return Some(OBJ_ID_BASE + (i as u64) + 1);
+            }
+        }
+    }
+    pmm::free_frame(frame);
+    None
+}
+
 pub fn untyped_retype_iommu(untyped_id: u64, offset: u64) -> Option<u64> {
     let (base, len) = untyped_info(untyped_id)?;
     if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len { return None; }
@@ -1701,6 +1749,43 @@ fn note_vspace_fresh_map(root: u64) {
 }
 
 /// The PML4 root address of a VSpace object.
+/// Set the level (0..3) of a PageTable object.
+pub fn pagetable_set_level(id: u64, level: u64) -> bool {
+    match idx(id) {
+        Some(i) => unsafe {
+            if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable {
+                (*objs())[i].frame_size = level;
+                true
+            } else { false }
+        },
+        None => false,
+    }
+}
+
+/// Level (0=root .. 3=PT) of a PageTable object; defaults to 3 (leaf PT)
+/// when the object was not explicitly configured via PT_M_LEVEL.
+pub fn pagetable_level(id: u64) -> Option<u64> {
+    match idx(id) {
+        Some(i) => unsafe {
+            if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable {
+                let l = (*objs())[i].frame_size;
+                Some(if l > 3 { 3 } else { l })
+            } else { None }
+        },
+        None => None,
+    }
+}
+
+/// Physical address of a PageTable object's table page.
+pub fn pagetable_pa(id: u64) -> Option<u64> {
+    match idx(id) {
+        Some(i) => unsafe {
+            if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable { Some((*objs())[i].frame) } else { None }
+        },
+        None => None,
+    }
+}
+
 /// Physical address of an Iommu (DMA domain) object's root table.
 pub fn iommu_root(id: u64) -> Option<u64> {
     match idx(id) {
@@ -2687,6 +2772,11 @@ pub fn destroy(id: u64) -> usize {
     }
     if ty == ObjType::Iommu && frame != 0 {
         crate::vmm::iommu_destroy(frame);
+        let n = crate::sched::revoke_object_everywhere(id);
+        return n;
+    }
+    if ty == ObjType::PageTable && frame != 0 {
+        pmm::free_meta_or_frame(frame);
         let n = crate::sched::revoke_object_everywhere(id);
         return n;
     }

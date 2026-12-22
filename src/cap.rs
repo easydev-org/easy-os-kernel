@@ -69,6 +69,9 @@ pub enum ObjKind {
     /// A kernel-managed I/O page-table root (DMA domain, seL4/NOVA DMA object):
     /// maps IOVA->HPA for devices (VT-d second-level layout).
     Iommu(u64),
+    /// A seL4-style PageTable object: one page-table page at a level of the
+    /// paging structure, owned by a capability (see src/pagetable.rs).
+    PageTable(u64),
     /// An Intel EPT page-table root object (seL4 EPT page table): maps guest
     /// physical addresses to host physical addresses for a vCPU.
     Ept(u64),
@@ -117,6 +120,7 @@ impl ObjKind {
             ObjKind::Reply(x) => x == id,
             ObjKind::CNode(x) => x == id,
             ObjKind::IrqHandler(x) => x == id,
+            ObjKind::PageTable(x) => x == id,
             ObjKind::Ept(x) => x == id,
             ObjKind::Iommu(x) => x == id,
             ObjKind::Frame(x) => x == id,

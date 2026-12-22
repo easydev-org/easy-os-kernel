@@ -28,6 +28,7 @@ mod heap;
 mod ipc;
 mod object;
 mod pmm;
+mod pagetable;
 mod sched;
 use cap::{CapTable, ObjKind, Rights};
 use ipc::{Endpoint, Message};

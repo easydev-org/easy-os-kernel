@@ -261,6 +261,13 @@ pub const IOMMU_M_CONTEXT: u32 = 14;
 /// Program the platform IOMMU unit (from ACPI DMAR) with this domain's root
 /// table (returns 1 if a unit was programmed, 0 if no unit / not supported).
 pub const IOMMU_M_PLATFORM: u32 = 15;
+pub const PT_M_LEVEL: u32 = 10;
+pub const PT_M_PHYS: u32 = 11;
+pub const PT_M_MAP: u32 = 12;
+pub const PT_M_UNMAP: u32 = 13;
+pub const PT_M_ENTRY: u32 = 14;
+pub const PT_M_INSTALL: u32 = 15;
+pub const PT_M_SETLEVEL: u32 = 16;
 pub const EPT_M_MAP: u32 = 10;
 pub const EPT_M_UNMAP: u32 = 11;
 pub const EPT_M_TRANSLATE: u32 = 12;
@@ -280,6 +287,13 @@ pub const OP_VCPU_FAULT_GPA: u64 = 216;
 pub const OP_IOMMU_MAP: u64 = 228;
 pub const OP_IOMMU_UNMAP: u64 = 229;
 pub const OP_IOMMU_TRANSLATE: u64 = 230;
+pub const OP_PT_LEVEL: u64 = 234;
+pub const OP_PT_PHYS: u64 = 235;
+pub const OP_PT_MAP: u64 = 236;
+pub const OP_PT_UNMAP: u64 = 237;
+pub const OP_PT_ENTRY: u64 = 238;
+pub const OP_PT_INSTALL: u64 = 239;
+pub const OP_PT_SETLEVEL: u64 = 240;
 pub const OP_IOMMU_ATTACH: u64 = 231;
 pub const OP_IOMMU_CONTEXT: u64 = 232;
 pub const OP_IOMMU_PLATFORM: u64 = 233;
@@ -852,6 +866,13 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_INJECT_IRQ) => op(tid, OP_VCPU_INJECT_IRQ, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_SET_EPT) => op(tid, OP_VCPU_SET_EPT, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_GET_EPT) => op(tid, OP_VCPU_GET_EPT, slot as u64, 0, 0, 0, 0),
+        (crate::cap::ObjKind::PageTable(_), PT_M_LEVEL) => op(tid, OP_PT_LEVEL, slot as u64, 0, 0, 0, 0),
+        (crate::cap::ObjKind::PageTable(_), PT_M_PHYS) => op(tid, OP_PT_PHYS, slot as u64, 0, 0, 0, 0),
+        (crate::cap::ObjKind::PageTable(_), PT_M_MAP) => op(tid, OP_PT_MAP, slot as u64, a1, a2, a3, 0),
+        (crate::cap::ObjKind::PageTable(_), PT_M_UNMAP) => op(tid, OP_PT_UNMAP, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::PageTable(_), PT_M_ENTRY) => op(tid, OP_PT_ENTRY, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::PageTable(_), PT_M_INSTALL) => op(tid, OP_PT_INSTALL, slot as u64, a1, a2, 0, 0),
+        (crate::cap::ObjKind::PageTable(_), PT_M_SETLEVEL) => op(tid, OP_PT_SETLEVEL, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Ept(_), EPT_M_MAP) => op(tid, OP_EPT_MAP, slot as u64, a1, a2, a3, a4),
         (crate::cap::ObjKind::Ept(_), EPT_M_UNMAP) => op(tid, OP_EPT_UNMAP, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Ept(_), EPT_M_TRANSLATE) => op(tid, OP_EPT_TRANSLATE, slot as u64, a1, 0, 0, 0),
@@ -2035,6 +2056,8 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         .map(|id| (id, crate::cap::ObjKind::Ept(id))),
                     11 => crate::object::untyped_retype_iommu(uid, cur_off)
                         .map(|id| (id, crate::cap::ObjKind::Iommu(id))),
+                    12 => crate::object::untyped_retype_pagetable(uid, cur_off)
+                        .map(|id| (id, crate::cap::ObjKind::PageTable(id))),
                     _ => crate::object::untyped_retype_frame_sized(uid, cur_off, fsize)
                         .map(|id| (id, crate::cap::ObjKind::Frame(id))),
                 };
@@ -2390,6 +2413,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                     ObjKind::Root => 16,
                     ObjKind::Ept(_) => 17,
                     ObjKind::Iommu(_) => 18,
+                    ObjKind::PageTable(_) => 19,
                 },
                 None => 0,
             }
@@ -2550,6 +2574,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         | crate::cap::ObjKind::IrqHandler(x) => x,
                         crate::cap::ObjKind::Ept(x) => x,
                         crate::cap::ObjKind::Iommu(x) => x,
+                        crate::cap::ObjKind::PageTable(x) => x,
                         crate::cap::ObjKind::ClockPage | crate::cap::ObjKind::Root => u64::MAX,
                     },
                     None => u64::MAX,
@@ -3120,6 +3145,131 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 Some((hpa, perms)) => (hpa & 0x000f_ffff_ffff_ffff) | ((perms & 7) << 56),
                 None => u64::MAX,
             }
+        }
+        OP_PT_SETLEVEL => {
+            // a0 = PageTable cap (WRITE), a1 = level (0..3). The level defines
+            // which bits of vaddr index the table (0=root .. 3=PT).
+            match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::PageTable(id) => {
+                        if a1 > 3 { return u64::MAX; }
+                        if crate::object::pagetable_set_level(id, a1) { 0 } else { u64::MAX }
+                    }
+                    _ => u64::MAX,
+                },
+                _ => u64::MAX,
+            }
+        }
+        OP_PT_LEVEL => {
+            // a0 = PageTable cap slot: the level comes from the object's
+            // frame-size-encoded tag: we store the level in frame_size bits
+            // (0..3); default 3 (PT). Requires READ.
+            match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
+                    crate::cap::ObjKind::PageTable(id) => crate::object::pagetable_level(id).unwrap_or(u64::MAX),
+                    _ => u64::MAX,
+                },
+                _ => u64::MAX,
+            }
+        }
+        OP_PT_PHYS => {
+            match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
+                    crate::cap::ObjKind::PageTable(id) => crate::object::pagetable_pa(id).unwrap_or(u64::MAX),
+                    _ => u64::MAX,
+                },
+                _ => u64::MAX,
+            }
+        }
+        OP_PT_MAP => {
+            // a0 = parent PageTable cap (WRITE), a1 = vaddr, a2 = child
+            // PageTable cap slot (READ), a3 = perms (bit0 write, bit1 user).
+            let (parent_pa, parent_level) = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::PageTable(id) => match (crate::object::pagetable_pa(id), crate::object::pagetable_level(id)) {
+                        (Some(pa), Some(l)) => (pa, l),
+                        _ => return u64::MAX,
+                    },
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            let child_pa = match unsafe { sched::task_mut_ref(tid).caps.get(a2 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
+                    crate::cap::ObjKind::PageTable(id) => match crate::object::pagetable_pa(id) { Some(pa) => pa, None => return u64::MAX },
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            if parent_level >= crate::pagetable::LEVEL_PT { return u64::MAX; }
+            let slot = match crate::pagetable::slot_index(parent_level, a1) { Some(s) => s, None => return u64::MAX };
+            if crate::pagetable::read_entry(parent_pa, slot) != 0 { return u64::MAX; }
+            let mut perms = 0u64;
+            if a3 & 1 != 0 { perms |= crate::pagetable::ENTRY_USER; } // write bit encoded by caller as 1=user,2=write? keep simple: bit0=user, bit1=write
+            let _ = perms;
+            let entry = crate::pagetable::table_entry(child_pa, (a3 & 1) << 2);
+            crate::pagetable::write_entry(parent_pa, slot, entry);
+            0
+        }
+        OP_PT_UNMAP => {
+            let (pa, level) = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::PageTable(id) => match (crate::object::pagetable_pa(id), crate::object::pagetable_level(id)) {
+                        (Some(pa), Some(l)) => (pa, l),
+                        _ => return u64::MAX,
+                    },
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            let slot = match crate::pagetable::slot_index(level, a1) { Some(s) => s, None => return u64::MAX };
+            let old = crate::pagetable::read_entry(pa, slot);
+            crate::pagetable::write_entry(pa, slot, 0);
+            if old != 0 { 1 } else { 0 }
+        }
+        OP_PT_ENTRY => {
+            let (pa, level) = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
+                    crate::cap::ObjKind::PageTable(id) => match (crate::object::pagetable_pa(id), crate::object::pagetable_level(id)) {
+                        (Some(pa), Some(l)) => (pa, l),
+                        _ => return u64::MAX,
+                    },
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            let slot = match crate::pagetable::slot_index(level, a1) { Some(s) => s, None => return u64::MAX };
+            crate::pagetable::read_entry(pa, slot)
+        }
+        OP_PT_INSTALL => {
+            // a0 = PageTable cap (WRITE, level 3), a1 = vaddr, a2 = Frame cap slot.
+            let (pa, level) = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::PageTable(id) => match (crate::object::pagetable_pa(id), crate::object::pagetable_level(id)) {
+                        (Some(pa), Some(l)) => (pa, l),
+                        _ => return u64::MAX,
+                    },
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            if level != crate::pagetable::LEVEL_PT { return u64::MAX; }
+            let (phys, rights) = match unsafe { sched::task_mut_ref(tid).caps.get(a2 as usize) } {
+                Some(c) => match c.kind {
+                    crate::cap::ObjKind::Frame(id) => match crate::object::frame_info(id) {
+                        Some(p) => (p, c.rights),
+                        None => return u64::MAX,
+                    },
+                    _ => return u64::MAX,
+                },
+                None => return u64::MAX,
+            };
+            let slot = match crate::pagetable::slot_index(level, a1) { Some(s) => s, None => return u64::MAX };
+            if crate::pagetable::read_entry(pa, slot) != 0 { return u64::MAX; }
+            let mut perms = crate::pagetable::ENTRY_USER | crate::pagetable::ENTRY_NX;
+            if rights.contains(crate::cap::Rights::WRITE) { perms |= crate::pagetable::ENTRY_WRITE; }
+            crate::pagetable::write_entry(pa, slot, crate::pagetable::leaf_entry(phys, perms));
+            0
         }
         OP_IOMMU_ATTACH => {
             // a0 = Iommu cap slot (WRITE), a1 = PCI requester id. Builds the
