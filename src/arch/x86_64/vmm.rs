@@ -701,6 +701,15 @@ pub fn set_guest_msr_shadow(id: u64, which: u32, val: u64) {
     }
 }
 
+/// Windows/VMX side: I/O page-table (DMA domain) mechanism.
+pub fn iommu_create() -> Option<u64> { crate::arch::x86_64::iommu::create() }
+pub fn iommu_destroy(root: u64) { crate::arch::x86_64::iommu::destroy(root) }
+pub fn iommu_map(root: u64, iova: u64, hpa: u64, size: u64, perms: u64) -> bool {
+    crate::arch::x86_64::iommu::map(root, iova, hpa, size, perms)
+}
+pub fn iommu_unmap(root: u64, iova: u64) -> bool { crate::arch::x86_64::iommu::unmap(root, iova) }
+pub fn iommu_translate(root: u64, iova: u64) -> Option<(u64, u64)> { crate::arch::x86_64::iommu::translate(root, iova) }
+
 /// Create an EPT root (zeroed 4-level table) — kernel-owned EPT object.
 pub fn ept_create() -> Option<u64> { crate::arch::x86_64::ept::create_root() }
 /// Destroy an EPT root and every lower table reachable from it.

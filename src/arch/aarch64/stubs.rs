@@ -92,6 +92,11 @@ pub mod vmm {
     pub fn ept_translate(_root: u64, _gpa: u64) -> Option<(u64, u64)> { None }
     pub fn set_eptp(_id: u64, _root: u64) -> bool { false }
     pub fn get_eptp(_id: u64) -> Option<u64> { None }
+    pub fn iommu_create() -> Option<u64> { None }
+    pub fn iommu_destroy(_root: u64) {}
+    pub fn iommu_map(_root: u64, _iova: u64, _hpa: u64, _size: u64, _perms: u64) -> bool { false }
+    pub fn iommu_unmap(_root: u64, _iova: u64) -> bool { false }
+    pub fn iommu_translate(_root: u64, _iova: u64) -> Option<(u64, u64)> { None }
 }
 
 pub mod arch_asm {}

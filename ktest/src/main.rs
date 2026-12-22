@@ -51,6 +51,10 @@ const EPT_MAP: u32 = 10;
 const EPT_UNMAP: u32 = 11;
 const EPT_TRANSLATE: u32 = 12;
 const RT_EPT: u64 = 10;
+const RT_IOMMU: u64 = 11;
+const IOMMU_MAP: u32 = 10;
+const IOMMU_UNMAP: u32 = 11;
+const IOMMU_TRANSLATE: u32 = 12;
 const TCB_GET_DOMAIN: u32 = 77;
 const SCHED_DOMAIN_SCHEDULE: u32 = 78;
 
@@ -3798,6 +3802,33 @@ unsafe fn main() -> ! {
                 // Nested: translating at a higher level still works after 2M mapping.
                 check(invoke1(inv(ept, EPT_UNMAP), 0x6000_0000) == 0, "ept_unmap_2m");
                 let _ = invoke0(inv(ept, CAP_DELETE));
+            }
+            // IOMMU / DMA domain object: kernel-owned I/O page tables (DMA
+            // isolation capability). Map IOVA->HPA, translate, enforce perms,
+            // refuse conflicts, and destroy frees the table tree.
+            {
+                let uti = alloc_untyped(16);
+                check(uti != u64::MAX, "iommu_untyped");
+                let iom = invoke3(inv(uti, UNTYPED_RETYPE), 0, RT_IOMMU, 0);
+                check(iom != u64::MAX, "iommu_create");
+                check(invoke1(inv(iom, CAP_KIND), iom) == 18, "iommu_cap_kind");
+                check(invoke4(inv(iom, IOMMU_MAP), 0x1000_0000, 0x2000_0000, FRAME_SIZE_4K, 3) == 0, "iommu_map_4k");
+                let tr = invoke1(inv(iom, IOMMU_TRANSLATE), 0x1000_0234);
+                check(tr != u64::MAX && (tr & 0x00ff_ffff_ffff_f000) == 0x2000_0000 && (tr & 0xfff) == 0x234 && ((tr >> 56) & 7) == 3,
+                      "iommu_translate_4k");
+                check(invoke4(inv(iom, IOMMU_MAP), 0x1000_0000, 0x2000_0000, FRAME_SIZE_4K, 3) == u64::MAX, "iommu_map_conflict_refused");
+                check(invoke4(inv(iom, IOMMU_MAP), 0x2000_0000, 0x4000_0000, FRAME_SIZE_2M, 1) == 0, "iommu_map_2m");
+                let tr2 = invoke1(inv(iom, IOMMU_TRANSLATE), 0x2000_0000 + 0x12345);
+                check(tr2 != u64::MAX && (tr2 & 0x00ff_ffff_ffe0_0000) == 0x4000_0000 && (tr2 & 0x1f_ffff) == 0x12345 && ((tr2 >> 56) & 7) == 1, "iommu_translate_2m");
+                check(invoke1(inv(iom, IOMMU_UNMAP), 0x1000_0000) == 0, "iommu_unmap_4k");
+                check(invoke1(inv(iom, IOMMU_TRANSLATE), 0x1000_0000) == u64::MAX, "iommu_translate_unmapped");
+                // READ-only Iommu cap may translate but not map/unmap.
+                let iom_ro = invoke2(inv(iom, CAP_DERIVE), R_READ, 0);
+                check(iom_ro != u64::MAX, "iommu_ro_derive");
+                check(invoke4(inv(iom_ro, IOMMU_MAP), 0x3000_0000, 0x5000_0000, FRAME_SIZE_4K, 3) == u64::MAX, "iommu_ro_map_refused");
+                check(invoke1(inv(iom_ro, IOMMU_TRANSLATE), 0x2000_0000) != u64::MAX, "iommu_ro_translate_ok");
+                check(invoke1(inv(iom, IOMMU_UNMAP), 0x2000_0000) == 0, "iommu_unmap_2m");
+                let _ = invoke0(inv(iom, CAP_DELETE));
             }
             // Destroying the Vcpu object releases its kernel-side VMX resources
             // and the vmm side-table slot: a recreated Vcpu works again and the

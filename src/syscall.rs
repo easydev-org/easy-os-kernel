@@ -246,6 +246,9 @@ pub const VCPU_M_SETMSRSHADOW: u32 = 21;
 pub const VCPU_M_FAULT_GPA: u32 = 22;
 pub const VCPU_M_SET_EPT: u32 = 26;
 pub const VCPU_M_GET_EPT: u32 = 27;
+pub const IOMMU_M_MAP: u32 = 10;
+pub const IOMMU_M_UNMAP: u32 = 11;
+pub const IOMMU_M_TRANSLATE: u32 = 12;
 pub const EPT_M_MAP: u32 = 10;
 pub const EPT_M_UNMAP: u32 = 11;
 pub const EPT_M_TRANSLATE: u32 = 12;
@@ -262,6 +265,9 @@ pub const OP_SENDV: u64 = 55;
 pub const OP_RECVV: u64 = 56;
 pub const OP_RECVV_NB: u64 = 103;
 pub const OP_VCPU_FAULT_GPA: u64 = 216;
+pub const OP_IOMMU_MAP: u64 = 228;
+pub const OP_IOMMU_UNMAP: u64 = 229;
+pub const OP_IOMMU_TRANSLATE: u64 = 230;
 pub const OP_VCPU_SET_EPT: u64 = 223;
 pub const OP_VCPU_GET_EPT: u64 = 224;
 pub const OP_EPT_MAP: u64 = 225;
@@ -832,6 +838,9 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::Ept(_), EPT_M_MAP) => op(tid, OP_EPT_MAP, slot as u64, a1, a2, a3, a4),
         (crate::cap::ObjKind::Ept(_), EPT_M_UNMAP) => op(tid, OP_EPT_UNMAP, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Ept(_), EPT_M_TRANSLATE) => op(tid, OP_EPT_TRANSLATE, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::Iommu(_), IOMMU_M_MAP) => op(tid, OP_IOMMU_MAP, slot as u64, a1, a2, a3, a4),
+        (crate::cap::ObjKind::Iommu(_), IOMMU_M_UNMAP) => op(tid, OP_IOMMU_UNMAP, slot as u64, a1, 0, 0, 0),
+        (crate::cap::ObjKind::Iommu(_), IOMMU_M_TRANSLATE) => op(tid, OP_IOMMU_TRANSLATE, slot as u64, a1, 0, 0, 0),
         _ => unknown_method(method),
     }
 }
@@ -1982,6 +1991,8 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         .map(|id| (id, crate::cap::ObjKind::IrqHandler(id))),
                     10 => crate::object::untyped_retype_ept(uid, cur_off)
                         .map(|id| (id, crate::cap::ObjKind::Ept(id))),
+                    11 => crate::object::untyped_retype_iommu(uid, cur_off)
+                        .map(|id| (id, crate::cap::ObjKind::Iommu(id))),
                     _ => crate::object::untyped_retype_frame_sized(uid, cur_off, fsize)
                         .map(|id| (id, crate::cap::ObjKind::Frame(id))),
                 };
@@ -2332,6 +2343,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                     ObjKind::IrqHandler(_) => 14,
                     ObjKind::Root => 16,
                     ObjKind::Ept(_) => 17,
+                    ObjKind::Iommu(_) => 18,
                 },
                 None => 0,
             }
@@ -2491,6 +2503,7 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         | crate::cap::ObjKind::CNode(x)
                         | crate::cap::ObjKind::IrqHandler(x) => x,
                         crate::cap::ObjKind::Ept(x) => x,
+                        crate::cap::ObjKind::Iommu(x) => x,
                         crate::cap::ObjKind::ClockPage | crate::cap::ObjKind::Root => u64::MAX,
                     },
                     None => u64::MAX,
@@ -3021,6 +3034,44 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                     }
                     _ => u64::MAX,
                 },
+                None => u64::MAX,
+            }
+        }
+        OP_IOMMU_MAP => {
+            // a0 = Iommu cap slot (WRITE), a1 = IOVA, a2 = HPA, a3 = size
+            // (4096 or 2 MiB, 0 => 4096), a4 = perms bits (0 => RWX).
+            let root = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return u64::MAX },
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            let size = if a3 == 0 { 4096u64 } else { a3 };
+            let perms = if a4 == 0 { 7u64 } else { a4 };
+            if crate::vmm::iommu_map(root, a1, a2, size, perms) { 0 } else { u64::MAX }
+        }
+        OP_IOMMU_UNMAP => {
+            let root = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
+                    crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return u64::MAX },
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            if crate::vmm::iommu_unmap(root, a1) { 0 } else { u64::MAX }
+        }
+        OP_IOMMU_TRANSLATE => {
+            // a0 = Iommu cap slot (READ), a1 = IOVA -> HPA | perms<<56 or u64::MAX.
+            let root = match unsafe { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
+                    crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return u64::MAX },
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            };
+            match crate::vmm::iommu_translate(root, a1) {
+                Some((hpa, perms)) => (hpa & 0x000f_ffff_ffff_ffff) | ((perms & 7) << 56),
                 None => u64::MAX,
             }
         }

@@ -66,6 +66,9 @@ pub enum ObjKind {
     /// An IRQ handler capability (seL4 IRQHandler): authority over one IRQ
     /// line; a Notification can be bound to it to receive that IRQ.
     IrqHandler(u64),
+    /// A kernel-managed I/O page-table root (DMA domain, seL4/NOVA DMA object):
+    /// maps IOVA->HPA for devices (VT-d second-level layout).
+    Iommu(u64),
     /// An Intel EPT page-table root object (seL4 EPT page table): maps guest
     /// physical addresses to host physical addresses for a vCPU.
     Ept(u64),
@@ -115,6 +118,7 @@ impl ObjKind {
             ObjKind::CNode(x) => x == id,
             ObjKind::IrqHandler(x) => x == id,
             ObjKind::Ept(x) => x == id,
+            ObjKind::Iommu(x) => x == id,
             ObjKind::Frame(x) => x == id,
             ObjKind::ClockPage | ObjKind::Root | ObjKind::Empty => false,
         }
