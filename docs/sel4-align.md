@@ -6,7 +6,7 @@ authority-model alignment with seL4 in the kernel repository, verified by
 
 | target | accelerator | ktest |
 |---|---|---|
-| x86_64 | KVM | 854 PASS |
+| x86_64 | KVM | 869 PASS |
 | aarch64 | TCG (virt, secure=on) | 743 PASS |
 | riscv64 | TCG (virt) | 740 PASS |
 
@@ -59,16 +59,26 @@ authority-model alignment with seL4 in the kernel repository, verified by
   2 MiB leaves, R/W/X perms, conflict/alignment checks, WRITE/READ cap
   checks); `VCPU_SET_EPT`/`VCPU_GET_EPT` program/read EPTP (WB + 4-level);
   raw VMCS EPTP vmwrite is refused, so ring 3 never touches the EPTP or EPT
-  tables directly.
+  tables directly. EPT map/unmap issue INVEPT single-context (guarded on
+  CR4.VMXE) to drop stale guest TLB entries.
+- **IOMMU / DMA domain objects** (seL4/NOVA DMA object): `src/arch/x86_64/iommu.rs`
+  kernel-owned 4-level I/O page tables (VT-d second-level layout, 4 KiB /
+  2 MiB leaves, R/W/X, conflict+alignment checks, translate, tree free);
+  `ObjType::Iommu` / `ObjKind::Iommu` (kind tag 18, retypable RT=11) with
+  `IOMMU_MAP`/`IOMMU_UNMAP`/`IOMMU_TRANSLATE` (WRITE/READ cap checks) so a
+  device can only DMA within its domain's mapped HPAs.
 
 ## Remaining (not yet done)
-- **INVEPT** on EPT map/unmap for running vCPUs (single-vCPU path works; an
-  active vCPU keeps stale EPT TLB entries until VM-entry/INVEPT).
+- Platform layer wiring of the IOMMU root/context entries (VT-d DMAR / ARM
+  SMMU tables) to the kernel Iommu object for real hardware DMA isolation;
+  on QEMU microvm there is no emulated IOMMU, so the object model is verified
+  by ktest only.
 - Native **aarch64 EL2 / riscv64 H** virtualization (x86_64 only today);
   aarch64/riscv64 interrupt controllers/ACPI/VMX are still stubs.
 - **IOMMU/VT-d/SMMU DMA objects** for device isolation.
 - Eliminate the remaining kernel-internal PMM allocations behind `create()`
-  (Frame/VSpace/Tcb metadata and kstacks) in favour of static pools.
+  (Frame/VSpace/Tcb metadata) in favour of static pools; kstack OOM panics
+  are already removed (clean `None`).
 - Full PageTable/VSpace object split (PT objects) as in seL4.
 - Architecture full bring-up parity for aarch64/riscv64 (GICv3, PLIC/SBI,
   device-tree ACPI).
