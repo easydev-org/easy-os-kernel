@@ -223,8 +223,9 @@ authority-model alignment with seL4 in the kernel repository, verified by
   device can only DMA within its domain's mapped HPAs.
 
 ## Remaining (not yet done)
-- ACPI IORT-based SMMU discovery on ARM servers (QEMU virt exposes the SMMU
-  via the device tree, which is parsed); hardware SMMU register programming is
+- ACPI IORT-based SMMU discovery on ARM servers (`arch/aarch64/acpi.rs`
+  `parse_iort()` walks RSDP -> XSDT/RSDT -> IORT SMMUv3 node as a fallback
+  when the device tree has no SMMU node); hardware SMMU register programming is
   implemented but not exercised on QEMU virt (no emulated SMMUv3 attached).
 - IOMMU platform wiring / ACPI for aarch64/riscv64; stage-2 translation
   object models are done on all three architectures (x86 EPT, aarch64 VTTBR_EL2,

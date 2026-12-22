@@ -46,7 +46,11 @@ pub fn rtc_base() -> u64 { unsafe { TOPO_RTC } }
 pub fn psci_method() -> u64 { unsafe { TOPO_PSM } }
 /// Base address of the platform IOMMU/SMMU node from the device tree (0 when
 /// no IOMMU is described, e.g. QEMU virt without `-device arm-smmuv3`).
-pub fn iommu_base() -> u64 { unsafe { TOPO_IOMMU } }
+pub fn iommu_base() -> u64 {
+    let dt = unsafe { TOPO_IOMMU };
+    if dt != 0 { return dt; }
+    parse_iort()
+}
 pub fn dmar_count() -> usize { unsafe { DMAR_COUNT } }
 pub fn dmar_unit(i: usize) -> Option<DmarUnit> {
     unsafe { if i < DMAR_COUNT { Some(DMAR_UNITS[i]) } else { None } }
@@ -174,3 +178,74 @@ pub fn init(_rsdp: u64) -> bool { false }
 
 /// Parse a synthetic ACPI table blob (used by tests / future ACPI boot).
 pub fn parse(_rsdp: u64) -> Option<Topology> { None }
+
+// ---- ACPI IORT SMMU discovery (ARM servers; QEMU virt uses the DT) ----
+//
+// On ACPI-booting ARM servers the SMMU is described by the IORT table: its
+// header is followed by named component nodes; a SMMUv3 node has type 4 and
+// carries the SMMU base address at offset 24 (8 bytes). We locate the RSDP in
+// the first 4 KiB of RAM (or the address passed in) and walk
+// RSDP -> XSDT/RSDT -> IORT.
+
+#[inline]
+fn rd32(p: u64) -> u32 { unsafe { core::ptr::read_unaligned(p as *const u32) } }
+#[inline]
+fn rd64(p: u64) -> u64 { unsafe { core::ptr::read_unaligned(p as *const u64) } }
+
+fn find_rsdp() -> u64 {
+    // RSDP is 16-byte aligned in the first 1 KiB of the EBDA or low memory.
+    let mut a = 0x0u64;
+    while a < 0x10000 {
+        let p = a as *const u8;
+        let sig = unsafe { [*p, *p.add(1), *p.add(2), *p.add(3), *p.add(4), *p.add(5), *p.add(6), *p.add(7)] };
+        if &sig == b"RSD PTR " { return a; }
+        a += 16;
+    }
+    0
+}
+
+/// Parse ACPI IORT and return the first SMMUv3 base address (0 when none).
+pub fn parse_iort() -> u64 {
+    let rsdp = find_rsdp();
+    if rsdp == 0 { return 0; }
+    let rev = unsafe { *(rsdp as *const u8).add(15) };
+    let xsdt = if rev >= 2 {
+        rd64(rsdp + 24)
+    } else {
+        rd32(rsdp + 16) as u64
+    };
+    if xsdt == 0 { return 0; }
+    let is_xsdt = rev >= 2;
+    let len = rd32(xsdt + 4) as usize;
+    if len < 36 { return 0; }
+    let count = (len - 36) / if is_xsdt { 8 } else { 4 };
+    let mut iort = 0u64;
+    for i in 0..count {
+        let p = xsdt + 36 + (i as u64) * if is_xsdt { 8 } else { 4 };
+        let t = if is_xsdt { rd64(p) } else { rd32(p) as u64 };
+        if t == 0 { continue; }
+        let sig = unsafe { [*(t as *const u8), *((t + 1) as *const u8), *((t + 2) as *const u8), *((t + 3) as *const u8)] };
+        if &sig == b"IORT" { iort = t; break; }
+    }
+    if iort == 0 { return 0; }
+    let ilen = rd32(iort + 4) as usize;
+    if ilen < 48 { return 0; }
+    // IORT header: 36-byte ACPI header + 4 reserved + 4 node offset/ count
+    // (offset at +40, count at +44), nodes follow.
+    let node_off = rd32(iort + 40) as usize;
+    let node_count = rd32(iort + 44) as usize;
+    let mut off = node_off;
+    for _ in 0..node_count {
+        if off + 16 > ilen { break; }
+        let ty = unsafe { *((iort + off as u64) as *const u8) };
+        let nlen = unsafe { *((iort + off as u64 + 1) as *const u8) } as usize;
+        if nlen < 16 || off + nlen > ilen { break; }
+        if ty == 4 {
+            // SMMUv3 node: type(1) length(1) revision(1) reserved(1) id(4)
+            // base(8) flags(4) ...
+            return rd64(iort + off as u64 + 8);
+        }
+        off += nlen;
+    }
+    0
+}
