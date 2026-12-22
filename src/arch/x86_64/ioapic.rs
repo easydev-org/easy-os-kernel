@@ -48,6 +48,9 @@ pub fn route(gsi: u32, vector: u8) -> bool {
     if IOAPIC_VA.load(Ordering::Relaxed) == 0 {
         return false;
     }
+    if gsi >= 24 {
+        return false; // IOAPIC has 24 redirection entries (GSI 0..23)
+    }
     let reg = 0x10 + 2 * gsi;
     // low dword: vector | delivery=0 (fixed) | destmode=0 (physical) |
     //            polarity=1 (active low) | trigger=1 (level) | mask=0

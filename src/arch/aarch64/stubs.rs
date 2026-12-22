@@ -30,7 +30,8 @@ pub mod idt {
 
 pub mod ioapic {
     pub fn init() {}
-    pub fn route(_gsi: u32, _vector: u8) -> bool { false }
+    /// On aarch64 the "IRQ line" is a GIC INTID; route = enable the SPI.
+    pub fn route(gsi: u32, _vector: u8) -> bool { crate::arch::aarch64::timer::gic_route(gsi) }
 }
 
 pub mod acpi {

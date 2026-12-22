@@ -30,7 +30,8 @@ pub mod idt {
 
 pub mod ioapic {
     pub fn init() {}
-    pub fn route(_gsi: u32, _vector: u8) -> bool { false }
+    /// On riscv64 the "IRQ line" is a PLIC source number.
+    pub fn route(gsi: u32, _vector: u8) -> bool { crate::arch::riscv64::plic::route(gsi) }
 }
 
 pub mod acpi {

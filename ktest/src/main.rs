@@ -178,6 +178,7 @@ const SC_BIND: u32 = 11;
 const SC_UNBIND: u32 = 12;
 const SC_ADD_REFILL: u32 = 13;
 const DEVICE_MAP: u32 = 10;
+const DEVICE_IRQ: u32 = 12;
 const VCPU_VMWRITE: u32 = 11;
 const VCPU_VMREAD: u32 = 12;
 const VCPU_RUN: u32 = 13;
@@ -2989,6 +2990,20 @@ unsafe fn main() -> ! {
     check(dev != u64::MAX, "device_platform");
     let dva = invoke0(inv(dev, DEVICE_MAP));
     check(dva != u64::MAX && dva != 0, "device_map");
+    // Device platform IRQ: the Device cap reports the line discovered from the
+    // platform description (x86 fixed GSI / aarch64 GIC INTID / riscv PLIC
+    // source); an IRQHandler for that line can be requested and bound.
+    let dev1 = invoke1(inv_root(DEVICE_PLATFORM), 1);
+    check(dev1 != u64::MAX, "device_platform1");
+    let dirq = invoke0(inv(dev1, DEVICE_IRQ));
+    check(dirq != u64::MAX, "device_irq_query");
+    let hdev = invoke1(inv_root(IRQ_GET), dirq);
+    check(hdev != u64::MAX, "device_irq_handler_get");
+    let ndev = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
+    check(ndev != u64::MAX, "device_irq_notif_create");
+    check(invoke3(inv(hdev, IRQ_BIND_NOTIFICATION), ndev, 0, 0) == 0, "device_irq_bind_notif");
+    let _ = invoke0(inv(hdev, CAP_DELETE));
+    let _ = invoke0(inv(ndev, CAP_DELETE));
 
     // 9) TLS get/set on a parked thread + TCB read/write regs + exit code.
     let tid_tls = new_thread(idle_loop as usize as u64);

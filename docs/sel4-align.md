@@ -6,9 +6,9 @@ authority-model alignment with seL4 in the kernel repository, verified by
 
 | target | accelerator | ktest |
 |---|---|---|
-| x86_64 | KVM | 869 PASS |
-| aarch64 | TCG (virt, secure=on) | 743 PASS |
-| riscv64 | TCG (virt) | 740 PASS |
+| x86_64 | KVM | 874 PASS |
+| aarch64 | TCG (virt, secure=on) | 748 PASS |
+| riscv64 | TCG (virt) | 748 PASS |
 
 ## Done
 
@@ -61,6 +61,13 @@ authority-model alignment with seL4 in the kernel repository, verified by
   raw VMCS EPTP vmwrite is refused, so ring 3 never touches the EPTP or EPT
   tables directly. EPT map/unmap issue INVEPT single-context (guarded on
   CR4.VMXE) to drop stale guest TLB entries.
+- **Multi-arch device IRQ delivery**: the DTB `interrupts` property is parsed
+  into the platform slot table (`slot_irq`), `Device` caps expose their line
+  via `DEVICE_M_IRQ` (12), and `IRQHandler_BindNotification` routes the line
+  through the platform controller: x86 IOAPIC GSI -> vector 0x40+gsi, aarch64
+  GICv2 SPI enable (`gic_route`) with SPI delivery to the bound Notification in
+  `irq_handler_arm`, riscv64 PLIC (`src/arch/riscv64/plic.rs`) enable/claim/
+  complete with machine-external-interrupt (MEI) delivery.
 - **IOMMU / DMA domain objects** (seL4/NOVA DMA object): `src/arch/x86_64/iommu.rs`
   kernel-owned 4-level I/O page tables (VT-d second-level layout, 4 KiB /
   2 MiB leaves, R/W/X, conflict+alignment checks, translate, tree free);
@@ -80,7 +87,8 @@ authority-model alignment with seL4 in the kernel repository, verified by
   (Frame/VSpace/Tcb metadata) in favour of static pools; kstack OOM panics
   are already removed (clean `None`).
 - Full PageTable/VSpace object split (PT objects) as in seL4.
-- Architecture full bring-up parity for aarch64/riscv64 (GICv3, PLIC/SBI,
-  device-tree ACPI).
+- Architecture full bring-up parity for aarch64/riscv64 (GICv3, SBI timer/
+  IPI calls, ACPI on arm/rv; current aarch64 uses GICv2 and riscv64 M-mode
+  CLINT/PLIC).
 - Update `easy-os-easyrt` / userland to the new bootinfo + Root-cap ABI
   (kernel no longer honours the `0xffffffff` magic root slot).

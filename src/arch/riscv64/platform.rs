@@ -9,7 +9,7 @@ pub const MMIO_SLOTS: u64 = 32;
 pub enum Source { Fixed, DeviceTree, None }
 
 static mut DTB: usize = 0;
-static mut SLOTS: [(u64, u64); 32] = [(0, 0); 32];
+static mut SLOTS: [(u64, u64, u32); 32] = [(0, 0, 0xFFFF_FFFF); 32];
 static mut NSLOTS: usize = 0;
 
 pub fn init(dtb: Option<&[u8]>) -> bool { dtb.is_some() }
@@ -30,12 +30,13 @@ pub fn scan_virtio() {
         let end = dtb + total;
         let mut p = off_struct as *const u8;
         let mut nb: Option<(u64,u64)> = None; let mut m = false;
+        let mut ni: u32 = 0xFFFF_FFFF;
         NSLOTS = 0;
         while (p as usize) < end {
             let tok = be32(p); p = p.add(4);
             match tok {
-                1 => { let mut l=0; while *p.add(l)!=0 {l+=1;} p=p.add((l+1+3)&!3); nb=None; m=false; }
-                2 => { if m { if let Some(r)=nb { if NSLOTS<32 { SLOTS[NSLOTS]=r; NSLOTS+=1; } } } m=false; }
+                1 => { let mut l=0; while *p.add(l)!=0 {l+=1;} p=p.add((l+1+3)&!3); nb=None; m=false; ni=0xFFFF_FFFF; }
+                2 => { if m { if let Some(r)=nb { if NSLOTS<32 { SLOTS[NSLOTS]=(r.0, r.1, ni); NSLOTS+=1; } } } m=false; }
                 3 => { let len=be32(p) as usize; let no=be32(p.add(4)) as usize; p=p.add(8);
                     let nm=(off_strings+no) as *const u8; let val=p; p=p.add((len+3)&!3);
                     let mut nl=0; while *nm.add(nl)!=0 {nl+=1;}
@@ -45,7 +46,11 @@ pub fn scan_virtio() {
                     else if n==b"reg" && len>=16 {
                         let hi=be32(val) as u64; let lo=be32(val.add(4)) as u64;
                         let shi=be32(val.add(8)) as u64; let slo=be32(val.add(12)) as u64;
-                        nb=Some(((hi<<32)|lo, (shi<<32)|slo)); } }
+                        nb=Some(((hi<<32)|lo, (shi<<32)|slo)); }
+                    else if n==b"interrupts" && len>=4 {
+                        // PLIC source number (single cell).
+                        ni = be32(val);
+                    } }
                 4 => {} 9 => break, _ => {}
             }
         }
@@ -54,8 +59,17 @@ pub fn scan_virtio() {
 fn has(cs:&[u8],w:&[u8])->bool{let mut i=0;while i<cs.len(){let s=i;while i<cs.len()&&cs[i]!=0{i+=1;}if &cs[s..i]==w{return true;}i+=1;}false}
 
 pub fn slot_window(i: u64) -> Option<(u64, u64)> {
-    unsafe { if (i as usize) < NSLOTS { Some(SLOTS[i as usize]) } else { None } }
+    unsafe { if (i as usize) < NSLOTS { let s = SLOTS[i as usize]; Some((s.0, s.1)) } else { None } }
 }
-pub fn slot_irq(_i: u64) -> Option<u32> { None }
+/// PLIC source number of the device on slot `i` (from the DTB `interrupts`).
+pub fn slot_irq(i: u64) -> Option<u32> {
+    unsafe {
+        if (i as usize) < NSLOTS {
+            let irq = SLOTS[i as usize].2;
+            if irq != 0xFFFF_FFFF { return Some(irq); }
+        }
+        None
+    }
+}
 pub fn find_slot(_dev_id: u32) -> Option<u64> { None }
 pub fn find_slot_nth(_dev_id: u32, _nth: usize) -> Option<u64> { None }

@@ -228,6 +228,7 @@ fn words_apply_rv(f: &mut TrapFrame, w: &[u64]) {
 }
 
 const MCAUSE_MTI: u64 = 0x8000_0000_0000_0007;
+const MCAUSE_MEI: u64 = 0x8000_0000_0000_000b;
 const MCAUSE_ECALL_U: u64 = 8;
 
 #[no_mangle]
@@ -240,6 +241,18 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
         crate::arch::riscv64::smp::clear_ipi();
         crate::arch::riscv64::smp::tlb_shootdown_flush();
         crate::sched::tlb_shootdown_ack(ep);
+        return f;
+    }
+    if cause == MCAUSE_MEI {
+        // PLIC external device interrupt: claim the source, signal the bound
+        // Notification, complete the source.
+        let src = crate::arch::riscv64::plic::claim();
+        if src != 0 {
+            if let Some(nid) = crate::object::notification_for_irq((src & 0xff) as u8) {
+                crate::sched::notify(nid);
+            }
+            crate::arch::riscv64::plic::complete(src);
+        }
         return f;
     }
     if cause == MCAUSE_MTI {

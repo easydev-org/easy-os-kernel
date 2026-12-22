@@ -2496,6 +2496,30 @@ pub fn cnode_table(id: u64) -> Option<&'static mut crate::cap::CapTable> {
 }
 
 /// Device MMIO base+len for a Device object.
+/// Set the platform IRQ line of a Device object (from the DTB/fixed table).
+pub fn set_device_irq(id: u64, irq: u8) {
+    if let Some(i) = idx(id) {
+        unsafe {
+            if (*objs())[i].live && (*objs())[i].ty == ObjType::Device {
+                (*objs())[i].irq = irq;
+            }
+        }
+    }
+}
+
+/// The platform IRQ line (GSI / GIC INTID / PLIC source) of a Device object.
+pub fn device_irq(id: u64) -> Option<u8> {
+    match idx(id) {
+        Some(i) => unsafe {
+            if (*objs())[i].live && (*objs())[i].ty == ObjType::Device {
+                let irq = (*objs())[i].irq;
+                if irq != 255 { Some(irq) } else { None }
+            } else { None }
+        },
+        None => None,
+    }
+}
+
 pub fn device_mmio(id: u64) -> Option<(u64, u64)> {
     match idx(id) {
         Some(i) => unsafe {

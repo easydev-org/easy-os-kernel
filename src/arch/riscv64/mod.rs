@@ -5,6 +5,7 @@ pub(crate) mod smp;
 pub(crate) mod platform;
 pub(crate) mod boot;
 pub(crate) mod timer;
+pub(crate) mod plic;
 pub(crate) mod paging;
 pub(crate) mod user;
 pub(crate) mod percpu;

@@ -48,6 +48,28 @@ pub fn gic_init() {
     }
 }
 
+/// Route an SPI (GIC INTID >= 32) to the boot CPU: enable it in the
+/// distributor, give it high priority and target CPU 0. SGIs/PPIs (< 32) are
+/// already enabled by gic_init(). Returns true if the line is usable.
+pub fn gic_route(intid: u32) -> bool {
+    if intid >= 1020 { return false; }
+    if intid < 32 { return true; } // SGI/PPI: already configured
+    unsafe {
+        let w = |off: usize, v: u32| core::ptr::write_volatile((GICD + off) as *mut u32, v);
+        let w8 = |off: usize, v: u8| core::ptr::write_volatile((GICD + off) as *mut u8, v);
+        // Priority: 0x00 (highest) for this INTID.
+        w8(0x400 + intid as usize, 0x00);
+        // Target CPU 0 (GICD_ITARGETSR is byte-addressable per INTID).
+        w8(0x800 + intid as usize, 0x01);
+        // Enable in GICD_ISENABLER<n>: 32 INTIDs per register, starting at 0x100.
+        let reg = 0x100 + 4 * (intid / 32) as usize;
+        let cur = core::ptr::read_volatile((GICD + reg) as *const u32);
+        w(reg, cur | (1u32 << (intid % 32)));
+        core::arch::asm!("dsb sy", "isb");
+    }
+    true
+}
+
 pub fn irq_ack() -> u32 {
     unsafe { core::ptr::read_volatile((GICC + 0x00C) as *const u32) }
 }

@@ -221,6 +221,9 @@ pub const PAGE_M_MAP: u32 = 10;
 pub const PAGE_M_PHYS: u32 = 11;
 pub const DEVICE_M_MAP: u32 = 10;
 pub const DEVICE_M_PLATFORM: u32 = 11;
+/// Device capability: query the device's platform IRQ line (GSI / GIC INTID /
+/// PLIC source) so a ring-3 driver can request the matching IRQHandler cap.
+pub const DEVICE_M_IRQ: u32 = 12;
 /// Bind a Notification to a TCB (seL4 Notification_Bind): signalling wakes it.
 pub const NOTIF_M_BIND_TCB: u32 = 11;
 /// IRQHandler capability methods (seL4 IRQHandler_*):
@@ -303,6 +306,7 @@ pub const OP_SEND_CAPS: u64 = 34;
 pub const OP_DEVICE_MAP: u64 = 40;
 pub const OP_SHARED_PHYS: u64 = 41;
 pub const OP_PLATFORM_DEVICE: u64 = 42;
+pub const OP_DEVICE_IRQ: u64 = 43;
 pub const OP_SPAWN: u64 = 50;
 pub const OP_WAIT: u64 = 51;
 pub const OP_YIELD: u64 = 52;
@@ -804,6 +808,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::SharedPage(_), PAGE_M_MAP) => op(tid, OP_SHARED_MAP, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::SharedPage(_), PAGE_M_PHYS) => op(tid, OP_SHARED_PHYS, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Device(_), DEVICE_M_MAP) => op(tid, OP_DEVICE_MAP, slot as u64, 0, 0, 0, 0),
+        (crate::cap::ObjKind::Device(_), DEVICE_M_IRQ) => op(tid, OP_DEVICE_IRQ, slot as u64, 0, 0, 0, 0),
         (crate::cap::ObjKind::Notification(_), NOTIF_M_BIND_TCB) => op(tid, OP_NOTIF_BIND_TCB, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::IrqHandler(_), IRQ_H_BIND_NOTIFICATION) => op(tid, OP_IRQ_BIND_NOTIF, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::IrqHandler(_), IRQ_H_UNBIND) => op(tid, OP_IRQ_UNBIND_NOTIF, slot as u64, a1, 0, 0, 0),
@@ -1080,6 +1085,19 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
             };
             r
         }
+        OP_DEVICE_IRQ => {
+            // a0 = Device cap slot (READ) -> platform IRQ line, or u64::MAX.
+            let slot = a0 as usize;
+            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
+                    crate::cap::ObjKind::Device(id) => {
+                        crate::object::device_irq(id).map(|i| i as u64).unwrap_or(u64::MAX)
+                    }
+                    _ => u64::MAX,
+                },
+                _ => u64::MAX,
+            }
+        }
         OP_SHARED_PHYS => {
             // rdi = SharedPage cap slot. Returns the physical address of the
             // page (identity-mapped, so a ring-3 driver can put it in DMA rings).
@@ -1103,6 +1121,11 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 Some((base, len)) => {
                     match crate::object::create_full(crate::object::ObjType::Device, base, len) {
                         Some(id) => {
+                            if let Some(irq) = crate::platform::slot_irq(slot_idx) {
+                                if irq < 255 {
+                                    crate::object::set_device_irq(id, irq as u8);
+                                }
+                            }
                             let kind = crate::cap::ObjKind::Device(id);
                             match unsafe { sched::task_mut_ref(tid).caps.mint(kind, crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0) } {
                                 Some(slot) => slot as u64,
@@ -2288,11 +2311,15 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                 _ => return u64::MAX,
             };
             if !crate::object::bind_irq_via_handler(hid, nid) { return u64::MAX; }
-            // x86: route the device GSI to vector 0x40+gsi through the IOAPIC.
+            // Route the device IRQ line at the platform interrupt controller:
+            // x86 IOAPIC GSI -> vector 0x40+gsi; aarch64 GICv2 SPI enable;
+            // riscv PLIC source enable. IRQ 0 is the arch timer (already wired).
             let irq = crate::object::irq_of_handler(hid);
-            if (irq as u32) < 0x20 {
+            if irq != 0 {
                 crate::ioapic::route(irq as u32, 0x40u8.wrapping_add(irq));
             }
+            // x86: the device IRQ vector is 0x40+gsi; IDT dispatches by vector.
+            // On arm/rv the interrupt controller delivers the INTID/source itself.
             0
         }
         OP_IRQ_UNBIND_NOTIF => {
