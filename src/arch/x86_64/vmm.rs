@@ -555,7 +555,38 @@ fn load_vmcs(v: &Vcpu) -> bool {
     err == 0
 }
 
+/// seL4-style VMCS field policy: the kernel owns host state and the
+/// execution/exit/entry controls that govern whether VM-exit returns into the
+/// kernel safely. Ring-3 may only write guest-state fields (0x0000..0x1FFF,
+/// 0x4000..0x4FFF, 0x4800..0x6FFF guest ranges) — never HOST_* fields (0x0C00..
+/// 0x0CFF, 0x2C00..0x2CFF, 0x4C00..0x4CFF, 0x6C00..0x6CFF) and never the MSR
+/// bitmaps / EPT pointer / controls that could turn a guest access into a host
+/// fault. Allowed guest fields:
+///   - guest-state area: 0x0000..=0x0BFF (selectors), 0x2800..=0x2BFF (CR/DR/EFER),
+///     0x4000..=0x4BFF (limits/AR), 0x4800..=0x4BFF, 0x6800..=0x6BFF (bases/RIP/RSP)
+///   - guest control fields: 0x4000..=0x41FF (pin/primary/secondary/exception
+///     bitmap/entry/exit controls) are kernel-owned, EXCEPT the VM-entry
+///     interrupt-info (0x4016) and exception-error (0x4018) which let the VMM
+///     inject an interrupt/exception into the guest (seL4 vcpu_inject_irq).
+pub fn vmwrite_allowed(field: u32) -> bool {
+    // VM-entry interrupt injection fields (seL4 SET_IRQ equivalent).
+    if field == VMCS_CTL_ENTRY_INT_INFO || field == 0x4018 { return true; }
+    // Guest-state fields (accessed type 0, 1 (normal), 2 (64-bit) etc.):
+    // everything in the guest-state area below 0x2000, plus 0x2800..0x2FFF,
+    // and guest VMCS fields in the 0x4000..0x4BFF / 0x4800..0x6BFF ranges.
+    let is_host_state = (field >= 0x0c00 && field < 0x0d00)
+        || (field >= 0x2c00 && field < 0x2d00)
+        || (field >= 0x4c00 && field < 0x4d00)
+        || (field >= 0x6c00 && field < 0x6d00);
+    if is_host_state { return false; }
+    // Reject control fields (pin/primary/exit/entry/secondary/EPT-pointer/MSR
+    // bitmaps/CR masks) — the kernel sets the safe defaults; the VMM chooses
+    // among kernel-supported modes via dedicated VCPU methods if needed.
+    field < 0x7000
+}
+
 pub fn vmwrite_field(id: u64, field: u32, val: u64) -> bool {
+    if !vmwrite_allowed(field) { return false; }
     match vcpu(id) {
         Some(v) => { if !load_vmcs(v) { return false; } vmwrite(field, val); true }
         None => false,
@@ -569,6 +600,9 @@ pub fn vmread_field(id: u64, field: u32) -> Option<u64> {
 }
 pub fn exit_reason(id: u64) -> Option<u64> { vcpu(id).map(|v| v.last_exit_reason) }
 pub fn exit_qual(id: u64) -> Option<u64> { vcpu(id).map(|v| v.last_exit_qual) }
+/// GPA of the last EPT violation (stashed from GUEST_PHYSICAL_ADDRESS by the
+/// exit trampoline), 0 for other exits.
+pub fn fault_gpa(id: u64) -> Option<u64> { vcpu(id).map(|v| v.marker) }
 pub fn host_cr3(id: u64) -> Option<u64> { vcpu(id).map(|v| v.host_cr3) }
 pub fn last_cr2(_id: u64) -> Option<u64> { Some(LAST_CR2.load(Ordering::Relaxed) as u64) }
 pub fn last_pgs(_id: u64) -> Option<u64> { Some(LAST_PGS.load(Ordering::Relaxed) as u64) }
@@ -954,17 +988,18 @@ vmx_exit_trampoline:
     mov rdi, [rip + vmr_vcpu]
     movzx rdx, ax
     mov [rdi + 0], rdx        /* last_exit_reason (low 16) */
-    /* For EPT violations (reason 48) stash GUEST_PHYSICAL_ADDRESS (0x2400); else EXIT_QUALIFICATION. */
-    cmp rdx, 48
-    jne 4f
-    mov rax, 0x2400
-    vmread rcx, rax
-    jmp 5f
-4:
+    /* EXIT_QUALIFICATION first (for EPT violations this holds the access
+       qualification: read/write/exec + GPA bits), then for EPT violations also
+       stash GUEST_PHYSICAL_ADDRESS (0x2400) in the marker field (+24). */
     mov rax, 0x6400
     vmread rcx, rax
-5:
     mov [rdi + 8], rcx
+    cmp rdx, 48
+    jne 5f
+    mov rax, 0x2400
+    vmread rcx, rax
+    mov [rdi + 24], rcx
+5:
     /* Return value = last_exit_reason, NOT the leftover field-id in rax. */
     movzx rax, dx
     mov rsp, [rip + vmr_save_rsp]

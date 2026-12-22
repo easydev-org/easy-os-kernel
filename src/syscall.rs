@@ -241,6 +241,7 @@ pub const VCPU_M_SETGPR: u32 = 18;
 pub const VCPU_M_TRAPIO: u32 = 19;
 pub const VCPU_M_MSR_PASSTHRU: u32 = 20;
 pub const VCPU_M_SETMSRSHADOW: u32 = 21;
+pub const VCPU_M_FAULT_GPA: u32 = 22;
 pub const OBJ_M_MSR: u32 = 43;
 
 // ---- Internal operation codes (dispatch targets of core syscalls + INVOKE) ----
@@ -250,6 +251,7 @@ pub const OP_SEND: u64 = 10;
 pub const OP_SENDV: u64 = 55;
 pub const OP_RECVV: u64 = 56;
 pub const OP_RECVV_NB: u64 = 103;
+pub const OP_VCPU_FAULT_GPA: u64 = 216;
 pub const OP_VCPU_CREATE: u64 = 104;
 pub const OP_VCPU_VMWRITE: u64 = 105;
 pub const OP_VCPU_VMREAD: u64 = 106;
@@ -797,6 +799,7 @@ fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_TRAPIO) => op(tid, OP_VCPU_TRAPIO, slot as u64, a1, a2, 0, 0),
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_MSR_PASSTHRU) => op(tid, OP_VCPU_MSR_PASSTHRU, slot as u64, a1, 0, 0, 0),
         (crate::cap::ObjKind::Vcpu(_), VCPU_M_SETMSRSHADOW) => op(tid, OP_VCPU_SETMSRSHADOW, slot as u64, a1, a2, 0, 0),
+        (crate::cap::ObjKind::Vcpu(_), VCPU_M_FAULT_GPA) => op(tid, OP_VCPU_FAULT_GPA, slot as u64, 0, 0, 0, 0),
         _ => unknown_method(method),
     }
 }
@@ -2924,6 +2927,20 @@ fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
                         }
                         None => u64::MAX,
                     },
+                    _ => u64::MAX,
+                },
+                None => u64::MAX,
+            }
+        }
+        OP_VCPU_FAULT_GPA => {
+            // a0 = Vcpu cap slot -> GPA of the last EPT violation (seL4
+            // VCPU_GET_FAULT_GPA). READ right required.
+            let slot = a0 as usize;
+            match unsafe { sched::task_mut_ref(tid).caps.get(slot) } {
+                Some(c) => match c.kind {
+                    crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::READ) => {
+                        crate::object::vcpu_handle(id).and_then(|h| crate::vmm::fault_gpa(h)).unwrap_or(u64::MAX)
+                    }
                     _ => u64::MAX,
                 },
                 None => u64::MAX,
