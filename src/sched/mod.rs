@@ -962,7 +962,7 @@ pub fn suspend_task(tid: usize) -> bool {
     }
     // Remove from endpoint queues so a peer cannot rendezvous with it while
     // suspended.
-    ipc_block::dequeue_from_eps(tid);
+    ipc::dequeue_from_eps(tid);
     rq_remove_locked(tid);
     t.state = ST_SUSPENDED;
     t.blk_kind = 0;
@@ -1579,7 +1579,7 @@ pub fn preempt(from_user: bool) {
 /// a task dies so a later peer can't wake a dead task). Caller holds SCHED.
 fn dequeue_from_eps_locked(tid: usize) {
     // Endpoint wait queues are owned by Endpoint objects in the object table.
-    ipc_block::dequeue_from_eps(tid);
+    ipc::dequeue_from_eps(tid);
 }
 
 pub fn kill_current() -> ! {
@@ -1636,12 +1636,12 @@ pub fn route_timeout_fault_locked(c: usize) -> bool {
     let ep_id = task(c).timeout_ep;
     if ep_id == 0 { return false; }
     if crate::object::endpoint_index(ep_id).is_none() { return false; }
-    let e = crate::sched::ipc_block::ep_obj_mut(ep_id);
+    let e = crate::sched::ep_obj_mut(ep_id);
     let rid = match e.receivers.pop() {
         Some(r) => r,
         None => return false, // nobody listening: fall back to timeout return
     };
-    crate::sched::ipc_block::clear_queue_slot_pub(rid, false);
+    crate::sched::clear_queue_slot_pub(rid, false);
     let mut msg = Msg::empty();
     msg.words[0] = 3; // Timeout
     msg.words[1] = 0;
@@ -1657,9 +1657,9 @@ pub fn route_timeout_fault_locked(c: usize) -> bool {
     t.fault_rip = 0;
     t.fault_err = 3;
     t.state = ST_BLOCKED;
-    t.blk_kind = crate::sched::ipc_block::BLK_REPLY;
+    t.blk_kind = crate::sched::BLK_REPLY;
     t.msg_nwords = 4;
-    crate::sched::ipc_block::deliver_pub(c, rid, &msg);
+    crate::sched::deliver_pub(c, rid, &msg);
     let rt = task_mut(rid);
     rt.state = ST_RUNNABLE;
     rq_enqueue_locked(rid);
@@ -1706,13 +1706,13 @@ fn route_to_fault_endpoint(c: usize, kind: u64, addr: u64, rip: u64, err: u64) -
     // Park the faulting task waiting for the handler's reply (same one-shot
     // reply-capability machinery as Call).
     t.state = ST_BLOCKED;
-    t.blk_kind = crate::sched::ipc_block::BLK_REPLY;
+    t.blk_kind = crate::sched::BLK_REPLY;
     t.blk_ep = 0;
     t.msg_nwords = 4;
-    let e = crate::sched::ipc_block::ep_obj_mut(ep_id);
+    let e = crate::sched::ep_obj_mut(ep_id);
     if let Some(rid) = e.receivers.pop() {
-        crate::sched::ipc_block::clear_queue_slot_pub(rid, false);
-        crate::sched::ipc_block::deliver_pub(c, rid, &msg);
+        crate::sched::clear_queue_slot_pub(rid, false);
+        crate::sched::deliver_pub(c, rid, &msg);
         let rt = task_mut(rid);
         rt.state = ST_RUNNABLE;
         rq_enqueue_locked(rid);
@@ -1925,7 +1925,7 @@ pub fn kill_task(tid: usize) -> bool {
     crate::object::release_task_objects(tid);
     // A dying server that holds a caller's donated scheduling context returns
     // it to the donor (seL4: the SC is not lost when the server dies mid-Call).
-    let _ = crate::sched::ipc_block::return_donated_sc_locked(tid);
+    let _ = crate::sched::return_donated_sc_locked(tid);
     if orphan >= 0 {
         let caller = orphan as usize;
         let ct = task_mut(caller);
@@ -2293,8 +2293,10 @@ impl WaitQ {
     }
 }
 // ---- Endpoint IPC + process lifecycle (moved to sched/ipc_block.rs) ----
-mod ipc_block;
-pub use ipc_block::*;
+mod ipc;
+mod task;
+pub use ipc::*;
+pub use task::*;
 
 // ---- Scheduler entry: boot context acts as the idle task (task 0). ----
 static mut BOOT_CR3: u64 = 0;
@@ -2305,7 +2307,7 @@ pub fn run() {
     unsafe { BOOT_CR3 = boot_cr3 };
     // Reset all endpoint rendezvous state: a previous round may have left a
     // stale queued message/sender/receiver, which would corrupt this round.
-    ipc_block::reset_eps();
+    ipc::reset_eps();
     unsafe {
         for i in 0..MAX_TASKS {
             if !TASKS[i].is_null() {
