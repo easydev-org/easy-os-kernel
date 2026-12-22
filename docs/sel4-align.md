@@ -8,7 +8,7 @@ authority-model alignment with seL4 in the kernel repository, verified by
 |---|---|---|
 | x86_64 | KVM | 893 PASS |
 | aarch64 | TCG (virt, secure=on) | 769 PASS (EL1) / 797 PASS (EL2, virtualization=on) |
-| riscv64 | TCG (virt) | 785 PASS |
+| riscv64 | TCG (virt) | 799 PASS |
 
 ## Done
 
@@ -86,6 +86,14 @@ authority-model alignment with seL4 in the kernel repository, verified by
   `run()` programs `VTTBR_EL2` + sets `HCR_EL2.VM` when a stage-2 table is
   attached. ktest `s2_*` covers 4K/2M map/translate, conflict/unmapped/rights
   refusal and attaching the table to the vCPU.
+- **riscv64 G-stage (hgatp Sv39x4) Ept object model**: `src/arch/riscv64/stage2.rs`
+  implements the riscv64 analogue of the x86 EPT — a 3-level Sv39x4 G-stage
+  table (2048-entry 16 KiB root, 4 KiB pages and 2 MiB megapages, R/W/X/A/D)
+  with map/unmap/translate and tree destroy. Reuses the `Ept` object +
+  `EPT_MAP`/`EPT_UNMAP`/`EPT_TRANSLATE` capabilities; `VCPU_SET_EPT` stores the
+  validated root and `run()` programs `hgatp` (Sv39x4, VMID 0) + `hfence.gvma`
+  when attached. ktest `g2_*` covers 4K/2M map/translate, conflict/unmapped/
+  rights refusal and attaching the table to the vCPU.
 - **riscv64 H-extension VCPU objects**: when the CPU implements the H
   extension (`misa.H`, default on QEMU virt), `src/arch/riscv64/vmm.rs`
   provides `Vcpu` objects with the same pseudo-VMCS fields as aarch64
@@ -139,9 +147,9 @@ authority-model alignment with seL4 in the kernel repository, verified by
   SMMU tables) to the kernel Iommu object for real hardware DMA isolation;
   on QEMU microvm there is no emulated IOMMU, so the object model is verified
   by ktest only.
-- Stage-2 translation for riscv64 (hgatp G-stage tables; aarch64 VTTBR_EL2
-  stage-2 Ept model is done) and IOMMU platform wiring / ACPI for
-  aarch64/riscv64.
+- IOMMU platform wiring / ACPI for aarch64/riscv64; stage-2 translation
+  object models are done on all three architectures (x86 EPT, aarch64 VTTBR_EL2,
+  riscv64 hgatp Sv39x4).
 - **IOMMU/VT-d/SMMU DMA objects** for device isolation.
 - Eliminate the remaining kernel-internal PMM allocations behind `create()`
   (Frame/VSpace/Tcb metadata) in favour of static pools; kstack OOM panics

@@ -38,12 +38,13 @@ pub struct Vcpu {
     pub marker: u64,           // 320
     pub saved_mstatus: u64,    // 328
     pub saved_mtvec: u64,      // 336
+    pub hgatp: u64,            // 344 (G-stage root encoding, 0 = none)
 }
 
 const ZERO_VCPU: Vcpu = Vcpu {
     x: [0; 32], pc: 0, pstate: 0, hstatus: 0, mstatus_tmpl: 0, live: 0,
     last_exit_reason: 0, last_exit_qual: 0, bound_tcb: 0, marker: 0,
-    saved_mstatus: 0, saved_mtvec: 0,
+    saved_mstatus: 0, saved_mtvec: 0, hgatp: 0,
 };
 
 static mut VCPUS: [Vcpu; MAX_VCPU] = [ZERO_VCPU; MAX_VCPU];
@@ -209,14 +210,24 @@ pub fn inject_irq(id: u64, vector: u8) -> bool {
     }
 }
 
-// ---- stage-2 / EPT / IOMMU: not yet implemented on riscv64 ----
-pub fn ept_create() -> Option<u64> { None }
-pub fn ept_destroy(_root: u64) {}
-pub fn ept_map(_root: u64, _gpa: u64, _hpa: u64, _size: u64, _perms: u64) -> bool { false }
-pub fn ept_unmap(_root: u64, _gpa: u64) -> bool { false }
-pub fn ept_translate(_root: u64, _gpa: u64) -> Option<(u64, u64)> { None }
-pub fn set_eptp(_id: u64, _root: u64) -> bool { false }
-pub fn get_eptp(_id: u64) -> Option<u64> { None }
+// ---- G-stage (hgatp Sv39x4) object model: the riscv64 analogue of x86 EPT ----
+pub fn ept_create() -> Option<u64> { crate::arch::riscv64::stage2::create_root() }
+pub fn ept_destroy(root: u64) { crate::arch::riscv64::stage2::destroy_root(root) }
+pub fn ept_map(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
+    crate::arch::riscv64::stage2::map(root, gpa, hpa, size, perms)
+}
+pub fn ept_unmap(root: u64, gpa: u64) -> bool { crate::arch::riscv64::stage2::unmap(root, gpa) }
+pub fn ept_translate(root: u64, gpa: u64) -> Option<(u64, u64)> { crate::arch::riscv64::stage2::translate(root, gpa) }
+
+/// Store the validated G-stage root for this vCPU (seL4 VCPU_SetEPTP).
+pub fn set_eptp(id: u64, root: u64) -> bool {
+    if root == 0 { return false; }
+    match vcpu(id) {
+        Some(v) => { v.hgatp = crate::arch::riscv64::stage2::hgatp(root); true }
+        None => false,
+    }
+}
+pub fn get_eptp(id: u64) -> Option<u64> { vcpu(id).map(|v| v.hgatp) }
 pub fn iommu_create() -> Option<u64> { None }
 pub fn iommu_destroy(_root: u64) {}
 pub fn iommu_map(_root: u64, _iova: u64, _hpa: u64, _size: u64, _perms: u64) -> bool { false }
@@ -228,6 +239,20 @@ extern "C" { fn vcpu_run_asm(v: *mut Vcpu) -> u64; }
 pub fn run(id: u64) -> Option<u64> {
     let v = vcpu(id)?;
     unsafe {
+        // Program hgatp when a G-stage table is attached (0 = bare, guest
+        // physical addresses are used directly as HPAs).
+        if v.hgatp != 0 {
+            // hgatp/hfence.gvma need the H extension; encode via .insn so the
+            // kernel still assembles for a non-H target (the H extension is
+            // checked at runtime by create()).
+            let hv = v.hgatp;
+            core::arch::asm!(
+                ".word 0x68029073", // csrw hgatp, t0 (hgatp = 0x680)
+                inout("t0") hv => _,
+                options(nomem, nostack),
+            );
+            core::arch::asm!(".word 0x22000073", options(nomem, nostack)); // hfence.gvma
+        }
         let cause = vcpu_run_asm(v as *mut Vcpu);
         // ECALL from VS-mode (mcause=10): mepc points AT the ecall instruction.
         // Advance the guest PC by 4 so the next entry resumes after it.
