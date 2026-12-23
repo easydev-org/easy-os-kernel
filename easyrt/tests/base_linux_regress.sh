@@ -14,6 +14,7 @@ LIB="$OUT/libeasyrt.rlib"
 rustc --edition 2021 --target x86_64-unknown-linux-gnu --crate-type rlib --crate-name easy_abi \
   -C panic=abort -O "$KERNEL/abi/src/lib.rs" -o "$ABILIB"
 rustc --edition 2021 --target x86_64-unknown-linux-gnu --crate-type rlib --crate-name easyrt \
+  --cfg 'feature="panic-handler"' --cfg 'feature="no-std-linux"' \
   -C panic=abort -O --extern easy_abi="$ABILIB" "$KERNEL/easyrt/src/lib.rs" -o "$LIB"
 
 build() { local src="$1" out="$2"; shift 2

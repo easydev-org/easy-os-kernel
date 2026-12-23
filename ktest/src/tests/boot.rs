@@ -25,6 +25,28 @@ pub(crate) unsafe fn run() {
     check(paddr != 0 && size_bits >= 4 && size_bits <= 47, "bootinfo_untyped_desc");
     check(bi(BI_EXTRA_LEN) == 0, "bootinfo_extra_len_zero");
 
+    // Boot payload: the kernel hands the root task the manifest/archive Frame
+    // caps (one per page) when a payload module is present.
+    let pslot = bi(BI_BOOT_PAYLOAD_SLOT);
+    let ppages = bi(BI_BOOT_PAYLOAD_PAGES);
+    let psize = bi(BI_BOOT_PAYLOAD_SIZE);
+    if pslot != 0 && ppages != 0 {
+        let cap_type = |slot: u64| -> u64 {
+            syscall_raw(SYS_DEBUG_CAP_IDENTIFY, slot, 0, [0; 4], 0, 0).cap
+        };
+        check(cap_type(pslot) == 6, "boot_payload_frame_cap");
+        check(psize > 0 && ppages == (psize + 0xfff) / 0x1000, "boot_payload_sizes");
+        // Map the first payload page read-only and read its first bytes.
+        let va = arch::FRESH_HUGE_VA + 0x20_0000;
+        let r = invoke_caps(pslot, page_map_label(), &[va, R_READ, 0], &[SELF_VSPACE]);
+        check(r == 0, "boot_payload_map");
+        if r == 0 {
+            let b0 = *(va as *const u8);
+            let _ = b0;
+            let _ = invoke0(pslot, page_unmap_label());
+        }
+    }
+
     // Initial CSpace slot cap types via DebugCapIdentify (CAP_REG returns the
     // seL4 cap type tag).
     let cap_type = |slot: u64| -> u64 {

@@ -387,6 +387,16 @@ pub unsafe fn bootinfo_num_nodes() -> u64 { bi(BI_NUM_NODES) }
 /// `(start, end)` slot region helper.
 #[inline]
 pub unsafe fn bootinfo_region(idx: usize) -> (u64, u64) { (bi(idx), bi(idx + 1)) }
+/// Boot payload (manifest/archive/rootfs) granted as one Frame cap per page:
+/// returns `(first_cap_slot, page_count, byte_size)` or `None` when absent.
+#[inline]
+pub unsafe fn boot_payload() -> Option<(u64, u64, u64)> {
+    let slot = bi(BI_BOOT_PAYLOAD_SLOT);
+    let pages = bi(BI_BOOT_PAYLOAD_PAGES);
+    let size = bi(BI_BOOT_PAYLOAD_SIZE);
+    if slot == 0 || pages == 0 { None } else { Some((slot, pages, size)) }
+}
+
 /// `(paddr, size_bits, is_device)` of the n-th untyped descriptor.
 #[inline]
 pub unsafe fn bootinfo_untyped_desc(n: usize) -> (u64, u64, bool) {

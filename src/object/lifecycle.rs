@@ -193,6 +193,9 @@ pub fn destroy(id: u64) -> usize {
                 }
             }
             ObjType::Frame => {
+                // Frames created by the kernel outside any untyped (boot payload
+                // module frames) are not PMM-owned; never free them here.
+                if !from_untyped { return n; }
                 if dead_refs > 0 {
                     defer_free_frame(frame, dead_fsize);
                 } else {

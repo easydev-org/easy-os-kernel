@@ -269,7 +269,13 @@ pub const BI_INIT_THREAD_DOMAIN: usize = 18;
 pub const BI_SCHEDCONTROL: usize = 19;
 pub const BI_UNTYPED: usize = 21;
 pub const BI_UNTYPED_LIST: usize = 23; // 50 entries * 2 words
-pub const BI_WORDS: usize = BI_UNTYPED_LIST + MAX_NUM_BOOTINFO_UNTYPED_CAPS * 2;
+/// Boot payload (manifest/archive/rootfs) granted to the root task as one
+/// Frame capability per page: first CNode slot, page count, byte size.
+/// Appended after the untyped list so the seL4 BootInfo prefix is unchanged.
+pub const BI_BOOT_PAYLOAD_SLOT: usize = BI_UNTYPED_LIST + MAX_NUM_BOOTINFO_UNTYPED_CAPS * 2;
+pub const BI_BOOT_PAYLOAD_PAGES: usize = BI_BOOT_PAYLOAD_SLOT + 1;
+pub const BI_BOOT_PAYLOAD_SIZE: usize = BI_BOOT_PAYLOAD_SLOT + 2;
+pub const BI_WORDS: usize = BI_BOOT_PAYLOAD_SLOT + 3;
 
 // ---- Invocation labels (generated from seL4 XML; MCS, SMP, VTX, IOMMU) -----
 include!("abi_invocation.rs");

@@ -422,6 +422,26 @@ pub fn largest_free_run() -> Option<(u64, usize)> {
 
 /// Claim `count` frames starting at frame index `first` (mark used, account).
 /// Refuses if any frame in the range is not free. Returns false otherwise.
+/// Reserve an arbitrary physical range `[addr, addr+len)` from the PMM (used
+/// for boot payload modules that must not appear in the RAM untypeds).
+pub fn reserve_range(addr: u64, len: u64) -> bool {
+    if len == 0 { return false; }
+    let lo = (addr / FRAME_SIZE as u64) as usize;
+    let hi = ((addr + len + FRAME_SIZE as u64 - 1) / FRAME_SIZE as u64) as usize;
+    lock();
+    let ok = unsafe {
+        let cap = (*BITMAP.get()).cap_frames;
+        if hi > cap { false } else {
+            for f in lo..hi {
+                if !bit_get(f) { bit_set(f); (*BITMAP.get()).free -= 1; }
+            }
+            true
+        }
+    };
+    unlock();
+    ok
+}
+
 pub fn take_run(first: usize, count: usize) -> bool {
     lock();
     let mut ok = true;

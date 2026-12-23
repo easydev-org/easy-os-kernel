@@ -85,6 +85,19 @@ pub fn dtb(_start_info: u64) -> Option<&'static [u8]> {
 /// A PVH boot module (e.g. an initrd / bootstrap image loaded by `qemu -initrd`).
 /// Per the PVH spec each entry in the module list is `{ paddr: u64, size: u64,
 /// reserved: u64 }`. Returns module index `i` as a (paddr, size) pair, or None.
+/// Boot cmdline from the PVH `hvm_start_info.cmdline_paddr` (empty if absent).
+pub fn cmdline(start_info: u64) -> &'static [u8] {
+    if start_info == 0 { return &[]; }
+    let si = unsafe { &*(start_info as *const HvmStartInfo) };
+    if si.magic != PVH_MAGIC || si.cmdline_paddr == 0 { return &[]; }
+    unsafe {
+        let p = si.cmdline_paddr as *const u8;
+        let mut n = 0usize;
+        while n < 4096 && *p.add(n) != 0 { n += 1; }
+        core::slice::from_raw_parts(p, n)
+    }
+}
+
 pub fn module(start_info: u64, i: usize) -> Option<(u64, u64)> {
     if start_info == 0 {
         return None;

@@ -197,7 +197,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                 serial::write_str("\n");
                 match crate::boot_task::spawn_root_task(paddr, size) {
                     Some((t, archive)) => {
-                        if crate::boot_task::grant_root_caps(t, archive, paddr, size) {
+                        let cmdline = boot::cmdline(start_info);
+                        if crate::boot_task::grant_root_caps(t, archive, cmdline, paddr, size) {
                             sched::set_persistent();
                             sched::run();
                             serial::write_str("[mk] scheduler: all user tasks exited; halting\n");

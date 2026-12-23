@@ -28,9 +28,51 @@ struct BootInfoWords {
     words: [u64; BI_WORDS],
 }
 
+/// Parse `easyos_payload=<phys_hex>:<size_hex>` from the kernel cmdline.
+fn parse_payload_arg(cmdline: &[u8]) -> Option<(u64, u64)> {
+    let key = b"easyos_payload=";
+    let mut i = 0usize;
+    while i + key.len() <= cmdline.len() {
+        if &cmdline[i..i + key.len()] == key {
+            let mut j = i + key.len();
+            if j + 2 <= cmdline.len() && cmdline[j] == b'0' && (cmdline[j+1] == b'x' || cmdline[j+1] == b'X') { j += 2; }
+            let mut pa = 0u64; let mut any = false;
+            while j < cmdline.len() {
+                let c = cmdline[j];
+                let d = match c {
+                    b'0'..=b'9' => (c - b'0') as u64,
+                    b'a'..=b'f' => (c - b'a' + 10) as u64,
+                    b'A'..=b'F' => (c - b'A' + 10) as u64,
+                    _ => break,
+                };
+                pa = pa * 16 + d; any = true; j += 1;
+            }
+            if !any || j >= cmdline.len() || cmdline[j] != b':' { return None; }
+            j += 1;
+            if j + 2 <= cmdline.len() && cmdline[j] == b'0' && (cmdline[j+1] == b'x' || cmdline[j+1] == b'X') { j += 2; }
+            let mut sz = 0u64; let mut any2 = false;
+            while j < cmdline.len() {
+                let c = cmdline[j];
+                let d = match c {
+                    b'0'..=b'9' => (c - b'0') as u64,
+                    b'a'..=b'f' => (c - b'a' + 10) as u64,
+                    b'A'..=b'F' => (c - b'A' + 10) as u64,
+                    _ => break,
+                };
+                sz = sz * 16 + d; any2 = true; j += 1;
+            }
+            if any2 && sz > 0 { return Some((pa & !0xfff, sz)); }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
 pub fn grant_root_caps(
     t: usize,
     _archive: Option<(u64, usize)>,
+    cmdline: &[u8],
     _module_paddr: u64,
     _module_size: u64,
 ) -> bool {
@@ -229,6 +271,43 @@ pub fn grant_root_caps(
     }
     let untyped_end = slot;
 
+    // ---- Boot payload: one Frame capability per page (seL4 Frame caps; no
+    // SharedRegion object). The payload is the cpio boot archive when present,
+    // otherwise PVH/boot module 1 (manifest/image blob). Frames are reserved
+    // from the PMM so they never overlap the RAM untypeds, and are readable in
+    // the root task's VSpace via Page_Map.
+    let mut payload_slot = 0u64;
+    let mut payload_pages = 0u64;
+    let mut payload_size = 0u64;
+    let payload = parse_payload_arg(cmdline)
+        .or_else(|| _archive.map(|(a, b)| (a as u64, b as u64)));
+    if let Some((pa, sz)) = payload {
+        let pages = (sz + 0xfff) / 0x1000;
+        if pages > 0 && pages <= 512 && crate::pmm::reserve_range(pa, sz) {
+            let mut ok = true;
+            let first_slot = slot;
+            for p in 0..pages {
+                let f = (pa + p * 0x1000) & !0xfff;
+                match object::create(object::ObjType::Frame) {
+                    Some(fid) => {
+                        if let Some(e) = object::entry(fid) {
+                            e.frame = f; e.from_untyped = false; e.frame_size = 4096;
+                        }
+                        let cap = Cap::new(ObjKind::Frame(fid), Rights::ALL, 0);
+                        if !crate::sched::give_cap_raw(t, slot as usize, cap) { ok = false; break; }
+                        slot += 1;
+                    }
+                    None => { ok = false; break; }
+                }
+            }
+            if ok {
+                payload_slot = first_slot;
+                payload_pages = pages;
+                payload_size = sz;
+            }
+        }
+    }
+
     // ---- SchedControl caps: one per core ----
     let schedcontrol_start = slot;
     let ncpus = crate::smp::online_cores().max(1);
@@ -271,6 +350,9 @@ pub fn grant_root_caps(
         *bi.add(BI_SCHEDCONTROL + 1) = schedcontrol_end;
         *bi.add(BI_UNTYPED) = untyped_start;
         *bi.add(BI_UNTYPED + 1) = untyped_end;
+        *bi.add(BI_BOOT_PAYLOAD_SLOT) = payload_slot;
+        *bi.add(BI_BOOT_PAYLOAD_PAGES) = payload_pages;
+        *bi.add(BI_BOOT_PAYLOAD_SIZE) = payload_size;
         for i in 0..untyped_count {
             let (paddr, bits, dev) = untyped_list[i];
             *bi.add(BI_UNTYPED_LIST + i * 2) = paddr;
@@ -349,7 +431,7 @@ pub fn spawn_root_task(paddr: u64, size: u64) -> Option<(usize, Option<(u64, usi
 #[allow(dead_code)]
 pub fn load_and_run(paddr: u64, size: u64) -> bool {
     let (t, archive) = match spawn_root_task(paddr, size) { Some(v) => v, None => return false };
-    if !grant_root_caps(t, archive, paddr, size) { return false; }
+    if !grant_root_caps(t, archive, &[], paddr, size) { return false; }
     crate::sched::set_persistent();
     crate::sched::run();
     true
