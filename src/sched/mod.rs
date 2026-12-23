@@ -767,19 +767,60 @@ pub fn schedule() {
     }
 }
 
+/// seL4 domain schedule: array of (domain, duration) entries; each tick
+/// decrements the current entry's remaining duration and advances only when it
+/// reaches zero (audit 4.2).
+static DOMAIN_DURATION: SyncCell<[u16; MAX_DOMAINS]> = SyncCell::new([1; MAX_DOMAINS]);
+static DOMAIN_REMAIN: [SyncCell<u16>; MAX_CORES] = [const { SyncCell::new(0) }; MAX_CORES];
+
 pub fn domain_tick() -> bool {
     let c = crate::smp::this_cpu() & (MAX_CORES - 1);
     unsafe {
         let len = *DOMAIN_SCHEDULE_LEN.get();
         if len == 0 { return false; }
+        let rem = *DOMAIN_REMAIN[c].get();
+        if rem > 1 {
+            *DOMAIN_REMAIN[c].get() = rem - 1;
+            return false;
+        }
         let start = *DOMAIN_SCHEDULE_START.get();
         let idx = (start + *DOMAIN_SCHEDULE_IDX[c].get() + 1) % len;
         *DOMAIN_SCHEDULE_IDX[c].get() = (idx + len - start) % len;
         let d = (*DOMAIN_SCHEDULE.get())[idx];
+        let dur = (*DOMAIN_DURATION.get())[idx].max(1);
+        *DOMAIN_REMAIN[c].get() = dur;
         if d as i16 == *SCHED_DOMAIN[c].get() { return false; }
         *SCHED_DOMAIN[c].get() = d as i16;
         true
     }
+}
+
+/// seL4 DomainScheduleConfigure: write entry `index` = (domain, duration).
+pub fn domain_schedule_configure(index: usize, domain: u8, duration: u64) -> bool {
+    let _l = crate::sync::SCHED.lock();
+    unsafe {
+        let len = *DOMAIN_SCHEDULE_LEN.get();
+        if len == 0 || index >= len || domain as usize >= MAX_DOMAINS { return false; }
+        if duration == 0 || duration > 0xffff { return false; }
+        (*DOMAIN_SCHEDULE.get())[index] = domain;
+        (*DOMAIN_DURATION.get())[index] = duration as u16;
+    }
+    true
+}
+
+/// seL4 DomainScheduleSetStart: next tick starts at `index`.
+pub fn domain_schedule_set_start(index: usize) -> bool {
+    let _l = crate::sync::SCHED.lock();
+    unsafe {
+        let len = *DOMAIN_SCHEDULE_LEN.get();
+        if len == 0 || index >= len { return false; }
+        *DOMAIN_SCHEDULE_START.get() = index;
+        for c in 0..MAX_CORES {
+            *DOMAIN_SCHEDULE_IDX[c].get() = index;
+            *DOMAIN_REMAIN[c].get() = 0;
+        }
+    }
+    true
 }
 
 pub fn set_domain_schedule(domains: &[u8]) -> bool {
@@ -789,8 +830,10 @@ pub fn set_domain_schedule(domains: &[u8]) -> bool {
     unsafe {
         *DOMAIN_SCHEDULE_LEN.get() = domains.len();
         for i in 0..domains.len() { (*DOMAIN_SCHEDULE.get())[i] = domains[i]; }
+        for i in 0..domains.len() { (*DOMAIN_DURATION.get())[i] = 1; }
         for c in 0..MAX_CORES {
             *DOMAIN_SCHEDULE_IDX[c].get() = 0;
+            *DOMAIN_REMAIN[c].get() = 0;
             *SCHED_DOMAIN[c].get() = if domains.is_empty() { 0 } else { domains[0] as i16 };
         }
     }
@@ -806,6 +849,18 @@ pub fn set_task_domain(tid: usize, domain: u8) -> bool {
 pub fn task_domain_of(tid: usize) -> u8 {
     if tid >= task_count() { return 0; }
     task(tid).domain
+}
+
+/// seL4 MCS `handleYield`: charge the consumed budget and postpone the current
+/// thread until its next refill (round-robin SC threads with period==0 stay
+/// runnable).
+pub fn yield_budget(tid: usize) {
+    if !valid_tid(tid) { return; }
+    let t = task_mut(tid);
+    if t.sc_period != 0 {
+        t.sc_remaining = 0;
+        if t.sc_period_end == 0 { t.sc_period_end = crate::clock::now() + t.sc_period; }
+    }
 }
 
 pub fn preempt(from_user: bool) {
@@ -1191,20 +1246,20 @@ pub fn deliver_user_fault(words: &[u64], vector: u64, addr: u64, rip: u64, err: 
         let t = task_mut(tid);
         for i in 0..n { t.regs[i] = words[i]; }
         t.regs_valid = true;
-        let is_vm = vector == 14 || vector == 12 || vector == 13 || vector == 15 || vector == 2;
+        let (is_vm, instr, fsr_or_code, number) = crate::arch::classify_fault(vector, err);
         t.fault = if is_vm {
             crate::object::FaultInfo {
                 ty: crate::abi::FAULT_VM,
                 addr,
-                instruction_fault: vector == 12 || vector == 20 || (vector == 14 && (err & 16) != 0),
-                fsr: err,
+                instruction_fault: instr,
+                fsr: fsr_or_code,
                 ..crate::object::FaultInfo::null()
             }
         } else {
             crate::object::FaultInfo {
                 ty: crate::abi::FAULT_USER_EXCEPTION,
-                number: vector,
-                code: err,
+                number,
+                code: fsr_or_code,
                 ..crate::object::FaultInfo::null()
             }
         };

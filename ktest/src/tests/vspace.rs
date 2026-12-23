@@ -20,9 +20,15 @@ pub(crate) unsafe fn run() {
     core::ptr::write_volatile(p, 0xDEAD_BEEF_1234_5678);
     check(core::ptr::read_volatile(p) == 0xDEAD_BEEF_1234_5678, "vspace_map_rw");
 
-    // Mapping the same frame again at the same VA fails with DeleteFirst.
+    // seL4: re-mapping the same frame at the same VA replaces the mapping
+    // (allows permission change); mapping the same frame at a different VA
+    // fails because the frame cap is already mapped.
+    let r = invoke_caps(f, page_map_label(), &[va, R_READ, 0], &[SELF_VSPACE]);
+    check(r == 0, "vspace_map_same_va_remap");
     let r = invoke_caps(f, page_map_label(), &[va, R_READWRITE, 0], &[SELF_VSPACE]);
-    check(r == SE_DELETE_FIRST, "vspace_map_double_delete_first");
+    check(r == 0, "vspace_map_same_va_restore");
+    let r = invoke_caps(f, page_map_label(), &[arch::DATA_VA, R_READWRITE, 0], &[SELF_VSPACE]);
+    check(r == SE_INVALID_CAPABILITY, "vspace_map_other_va_rejected");
 
     // 3) Unmap; the VA now faults (we just verify the unmap succeeds).
     let r = invoke0(f, page_unmap_label());

@@ -22,6 +22,7 @@ pub struct SyscallError {
     pub range_error_max: u64,
     pub memory_left: u64,
     pub failed_lookup_was_source: bool,
+    pub revoke_first_cap: u64,
 }
 
 impl SyscallError {
@@ -34,6 +35,7 @@ impl SyscallError {
             range_error_max: 0,
             memory_left: 0,
             failed_lookup_was_source: false,
+            revoke_first_cap: 0,
         }
     }
 }
@@ -84,6 +86,13 @@ pub fn set(err: SyscallError) {
 }
 
 #[inline]
+pub fn set_revoke_first(cap_number: u64) {
+    unsafe {
+        (*CURRENT_ERROR.get()).ty = SE_REVOKE_FIRST;
+        (*CURRENT_ERROR.get()).revoke_first_cap = cap_number;
+    }
+}
+
 pub fn set_type(ty: Error) {
     unsafe {
         (*CURRENT_ERROR.get()).ty = ty;

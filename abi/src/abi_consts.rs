@@ -269,13 +269,25 @@ pub const BI_INIT_THREAD_DOMAIN: usize = 18;
 pub const BI_SCHEDCONTROL: usize = 19;
 pub const BI_UNTYPED: usize = 21;
 pub const BI_UNTYPED_LIST: usize = 23; // 50 entries * 2 words
-/// Boot payload (manifest/archive/rootfs) granted to the root task as one
-/// Frame capability per page: first CNode slot, page count, byte size.
-/// Appended after the untyped list so the seL4 BootInfo prefix is unchanged.
-pub const BI_BOOT_PAYLOAD_SLOT: usize = BI_UNTYPED_LIST + MAX_NUM_BOOTINFO_UNTYPED_CAPS * 2;
-pub const BI_BOOT_PAYLOAD_PAGES: usize = BI_BOOT_PAYLOAD_SLOT + 1;
-pub const BI_BOOT_PAYLOAD_SIZE: usize = BI_BOOT_PAYLOAD_SLOT + 2;
-pub const BI_WORDS: usize = BI_BOOT_PAYLOAD_SLOT + 3;
+/// seL4: `untypedList` is the LAST field of seL4_BootInfo. Extra root-task
+/// information travels in extra BootInfo pages referenced by `extraLen` and
+/// `extraBIPages`: chunks start at `bootinfo + 4096`, each with a header
+/// `{ id, len }` (seL4_BootInfoHeader). Our platform chunk:
+///   id  = EASY_BOOTINFO_PAYLOAD (custom namespace >= 0x1000)
+///   payload = { u64 first_slot, u64 page_count, u64 byte_size }
+pub const BI_WORDS: usize = BI_UNTYPED_LIST + MAX_NUM_BOOTINFO_UNTYPED_CAPS * 2;
+/// seL4 `vm_attributes` word bits (x86 PCD/PWT/PAT, aarch64 cacheable/exec-never,
+/// riscv exec-never). Bit positions follow generated `vm_attributes` bits:
+///   x86:  vmAttr x86PATBit=0? -> we expose the seL4 aarch64/riscv names plus
+///         x86 cache bits in the low bits of the attribute word.
+pub const VM_ATTR_EXECUTE_NEVER: u64 = 1 << 0; // shared: aarch64/riscv no-exec
+pub const VM_ATTR_CACHEABLE: u64 = 1 << 1;
+pub const VM_ATTR_X86_PAT: u64 = 1 << 2;
+pub const VM_ATTR_X86_PCD: u64 = 1 << 3;
+pub const VM_ATTR_X86_PWT: u64 = 1 << 4;
+pub const BI_EXTRA_OFFSET: usize = 4096;
+pub const BOOTINFO_HEADER_BYTES: usize = 16;
+pub const EASY_BOOTINFO_PAYLOAD: u64 = 0x1000;
 
 // ---- Invocation labels (generated from seL4 XML; MCS, SMP, VTX, IOMMU) -----
 include!("abi_invocation.rs");

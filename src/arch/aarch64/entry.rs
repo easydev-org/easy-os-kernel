@@ -322,8 +322,7 @@ pub extern "C" fn svc_handler(f: &mut TrapFrame) -> *mut TrapFrame {
         let far: u64;
         unsafe { core::arch::asm!("mrs {}, far_el1", out(reg) far, options(nomem, nostack)); }
         let w = trapwords_arm(f);
-        let vector = if ec == 0x24 || ec == 0x25 { 13 } else { 12 };
-        crate::sched::deliver_user_fault(&w, vector, far, f.elr, esr);
+        crate::sched::deliver_user_fault(&w, ec, far, f.elr, esr);
         words_apply_arm(f, &crate::sched::task_ref(tid).regs);
         return f as *mut TrapFrame;
     }

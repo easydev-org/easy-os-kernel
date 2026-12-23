@@ -163,6 +163,23 @@ pub fn derive_cap(cap: Cap, rights: Rights, new_badge: Option<u64>, parent_id: u
     c
 }
 
+/// seL4 `deriveCap`: returns None when the derived cap must be null
+/// (`RevokeFirst`/`IllegalOperation` for the caller to report).
+///   * untyped_cap: cannot be derived while it has child objects (RevokeFirst)
+///   * irq_control_cap: copy/mint yields a null cap (IllegalOperation)
+///   * arch caps (Frame/PageTable/VSpace) are copied as-is (rights masked by
+///     `maskCapRights` separately)
+pub fn derive_cap_checked(cap: Cap, rights: Rights, new_badge: Option<u64>, parent_id: u64) -> Option<Cap> {
+    match cap.kind {
+        ObjKind::Untyped(id) => {
+            if crate::object::untyped_has_children(id) { return None; }
+        }
+        ObjKind::IrqControl => return None,
+        _ => {}
+    }
+    Some(derive_cap(cap, rights, new_badge, parent_id))
+}
+
 /// seL4 `maskCapRights`: restrict a capability's rights.
 pub fn mask_cap_rights(rights: Rights, cap: Cap) -> Cap {
     let mut c = cap;

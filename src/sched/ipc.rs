@@ -105,7 +105,10 @@ pub(crate) fn notification_wake_bound(tid: usize, ntfn_id: u64, badge: u64) -> b
     let _l = crate::sync::SCHED.lock();
     if !valid_tid(tid) { return false; }
     let t = task_mut(tid);
-    if t.state != ST_BLOCKED || t.blk_kind != BLK_RECV || t.blk_obj != ntfn_id { return false; }
+    // seL4 sendSignal: a bound TCB blocked on ANY endpoint receive is cancelled
+    // and woken with the badge (not only when blocked on this notification).
+    if t.state != ST_BLOCKED || t.blk_kind != BLK_RECV { return false; }
+    let _ = ntfn_id;
     dequeue_from_eps(tid);
     t.blk_kind = BLK_NONE;
     t.last_badge = badge;

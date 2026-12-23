@@ -490,6 +490,18 @@ pub fn owned_frame_ranges() -> alloc::vec::Vec<(u64, u64)> {
 }
 
 #[inline]
+/// True when `addr` lies inside any live untyped object (RAM or device).
+pub fn in_any_untyped(addr: u64) -> bool {
+    for i in 0..objs().len() {
+        let e = &(*objs())[i];
+        if e.live && e.ty == ObjType::Untyped && e.frame != 0
+            && addr >= e.frame && addr < e.frame.saturating_add(e.mmio_len) {
+            return true;
+        }
+    }
+    false
+}
+
 /// True if `frame` is device memory (a live device Frame or inside a device
 /// untyped). Device frames are never returned to the PMM.
 pub fn is_device_frame(frame: u64) -> bool {

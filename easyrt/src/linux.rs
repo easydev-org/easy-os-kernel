@@ -683,12 +683,13 @@ unsafe fn do_recv(cap: u64, reply_cap: u64, reply_obj: Option<Obj>, blocking: bo
     }
 }
 
+/// seL4 cap_tag_t numbering (see kernel `cap_type_word`).
 unsafe fn cap_type_word(k: u64) -> u64 {
     match k {
-        K_UNTYPED => 1, K_ENDPOINT => 2, K_NOTIF => 3, K_TCB => 4, K_CNODE => 5,
-        K_FRAME => 6, K_VSPACE => 8, K_REPLY => 9, K_SC => 10, K_SCHEDCTL => 11,
-        K_IRQCTL => 12, K_IRQHANDLER => 13, K_ASIDCTL => 14, K_ASIDPOOL => 15,
-        K_DOMAIN => 16, _ => 0,
+        K_UNTYPED => 2, K_ENDPOINT => 4, K_NOTIF => 6, K_REPLY => 8, K_CNODE => 10,
+        K_TCB => 12, K_IRQCTL => 14, K_IRQHANDLER => 16, K_DOMAIN => 20,
+        K_SC => 22, K_SCHEDCTL => 24, K_ASIDCTL => 11, K_ASIDPOOL => 13,
+        K_FRAME => 1, K_VSPACE => 9, _ => 0,
     }
 }
 

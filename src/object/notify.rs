@@ -107,6 +107,15 @@ pub fn notification_unbind_tcb(notif_id: u64) {
     }
 }
 
+/// True when the notification has waiting receiver threads (seL4 bind check).
+pub fn notification_has_waiters(notif_id: u64) -> bool {
+    let _l = NOTIFY_LOCK.lock();
+    match entry(notif_id) {
+        Some(e) if e.ty == ObjType::Notification => e.ntfn_q.head() != 0,
+        _ => false,
+    }
+}
+
 pub fn notification_bound_tcb(notif_id: u64) -> i32 {
     let _l = NOTIFY_LOCK.lock();
     match entry(notif_id) {

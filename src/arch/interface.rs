@@ -149,6 +149,50 @@ pub fn probe_user_paddr(space: u64, vaddr: u64, write: bool) -> Option<u64> {
     { crate::arch::riscv64::paging::probe_user_paddr(space, vaddr, write) }
 }
 
+/// Classify a user trap into a seL4 fault. `vector`/`err` follow the arch's
+/// trap-frame convention (x86: vector + error code; aarch64: ESR EC + ESR;
+/// riscv: scause + scause). Returns `(is_vm_fault, instruction_fault,
+/// fsr_or_code, number)` so shared code never hard-codes x86 vector numbers.
+/// Highest valid user virtual address (exclusive). seL4 USER_TOP.
+pub const fn user_top() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    { 0x0000_8000_0000_0000 } // 48-bit canonical lower half
+    #[cfg(target_arch = "aarch64")]
+    { 0x0001_0000_0000_0000 } // T0SZ=16 => 48-bit user VA (below 0x1_0000_0000_0000)
+    #[cfg(target_arch = "riscv64")]
+    { 0x0000_0080_0000_0000 } // Sv39 39-bit user VA
+}
+
+pub fn classify_fault(vector: u64, err: u64) -> (bool, bool, u64, u64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // #PF (vector 14) is a VM fault; error bit 4 = instruction fetch.
+        if vector == 14 { (true, err & 16 != 0, err, vector) }
+        else { (false, false, err, vector) }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // ESR_EL1.EC: 0x20/0x21 instruction abort, 0x24/0x25 data abort.
+        let ec = vector & 0x3f;
+        if ec == 0x20 || ec == 0x21 || ec == 0x24 || ec == 0x25 {
+            let instr = ec == 0x20 || ec == 0x21;
+            (true, instr, err & 0xff_ffff, ec)
+        } else {
+            (false, false, err, ec)
+        }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        // scause 12 (inst page fault), 13 (load), 15 (store/AMO) are VM faults.
+        let c = vector & 0x7fff_ffff;
+        if c == 12 || c == 13 || c == 15 {
+            (true, c == 12, c, c)
+        } else {
+            (false, false, err, c)
+        }
+    }
+}
+
 /// Halt this CPU until the next interrupt (arch-neutral; used by idle loops).
 #[inline]
 pub fn idle_halt() {
