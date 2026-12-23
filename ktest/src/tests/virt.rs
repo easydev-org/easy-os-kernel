@@ -222,6 +222,51 @@ pub(crate) unsafe fn run_vtx() {
         check(cur_mr(5) == 0, "vtx_vmenter_mr5_instruction_len");
     }
 
+    // 5e) seL4 x86 IRQControl: X86IRQIssueIRQHandlerIOAPIC / MSI.
+    //     libsel4 layout: [index, depth, ioapic/pci_bus, pin/dev, level/func,
+    //     polarity/handle, irq] with the destination CNode as extra cap.
+    let d_io = free_slot_from(64);
+    let r = invoke_caps(IRQCONTROL_SLOT, 61,
+        &[d_io, ROOT_DEPTH, 0, 9, 1, 0, 8], &[SELF_CNODE]);
+    check(r == 0, "vtx_irq_issue_ioapic");
+    if r == 0 { mark_slot(d_io); }
+    // Out-of-range IOAPIC / pin / level -> RangeError.
+    let d_bad = free_slot_from(64);
+    let r = invoke_caps(IRQCONTROL_SLOT, 61,
+        &[d_bad, ROOT_DEPTH, 1, 9, 1, 0, 9], &[SELF_CNODE]);
+    check(r == SE_RANGE_ERROR, "vtx_irq_issue_ioapic_bad_ioapic");
+    let r = invoke_caps(IRQCONTROL_SLOT, 61,
+        &[d_bad, ROOT_DEPTH, 0, 24, 1, 0, 10], &[SELF_CNODE]);
+    check(r == SE_RANGE_ERROR, "vtx_irq_issue_ioapic_bad_pin");
+    let r = invoke_caps(IRQCONTROL_SLOT, 61,
+        &[d_bad, ROOT_DEPTH, 0, 11, 2, 0, 11], &[SELF_CNODE]);
+    check(r == SE_RANGE_ERROR, "vtx_irq_issue_ioapic_bad_level");
+    // irq arg is relative to irq_user_min=8: valid range is 0..=115.
+    let r = invoke_caps(IRQCONTROL_SLOT, 61,
+        &[d_bad, ROOT_DEPTH, 0, 12, 1, 0, 116], &[SELF_CNODE]);
+    check(r == SE_RANGE_ERROR, "vtx_irq_issue_ioapic_bad_irq_range");
+    // MSI: PCI bus/dev/func range validation, then issuance.
+    let r = invoke_caps(IRQCONTROL_SLOT, 62,
+        &[d_bad, ROOT_DEPTH, 256, 0, 0, 1, 20], &[SELF_CNODE]);
+    check(r == SE_RANGE_ERROR, "vtx_irq_issue_msi_bad_bus");
+    let r = invoke_caps(IRQCONTROL_SLOT, 62,
+        &[d_bad, ROOT_DEPTH, 0, 32, 0, 1, 20], &[SELF_CNODE]);
+    check(r == SE_RANGE_ERROR, "vtx_irq_issue_msi_bad_dev");
+    let r = invoke_caps(IRQCONTROL_SLOT, 62,
+        &[d_bad, ROOT_DEPTH, 0, 0, 8, 1, 20], &[SELF_CNODE]);
+    check(r == SE_RANGE_ERROR, "vtx_irq_issue_msi_bad_func");
+    let r = invoke_caps(IRQCONTROL_SLOT, 62,
+        &[d_bad, ROOT_DEPTH, 0, 1, 0, 1, 20], &[SELF_CNODE]);
+    check(r == 0, "vtx_irq_issue_msi");
+    if r == 0 { mark_slot(d_bad); }
+    // Kernel timer line (IRQ 0) is reserved: cannot be issued.
+    let d_t = free_slot_from(64);
+    let r = invoke_caps(IRQCONTROL_SLOT, INV_IRQISSUEIRQHANDLER, &[0, d_t, ROOT_DEPTH], &[SELF_CNODE]);
+    check(r == SE_REVOKE_FIRST, "vtx_irq_issue_timer_reserved");
+    // ISA IRQ above 15 is rejected by the PIC IRQIssueIRQHandler.
+    let r = invoke_caps(IRQCONTROL_SLOT, INV_IRQISSUEIRQHANDLER, &[16, d_t, ROOT_DEPTH], &[SELF_CNODE]);
+    check(r == SE_RANGE_ERROR, "vtx_irq_issue_isa_out_of_range");
+
     // 6) Domain/IRQ global state: issuing an already-active IRQ -> RevokeFirst.
     let d1 = free_slot_from(64);
     let r = invoke_caps(IRQCONTROL_SLOT, INV_IRQISSUEIRQHANDLER, &[6, d1, ROOT_DEPTH], &[SELF_CNODE]);

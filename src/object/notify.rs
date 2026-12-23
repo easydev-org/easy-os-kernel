@@ -163,6 +163,11 @@ pub fn irq_is_active(irq: u8) -> bool {
 pub fn irq_set_active(irq: u8, active: bool) {
     IRQ_STATE[irq as usize].store(if active { 1 } else { 0 }, core::sync::atomic::Ordering::Release);
 }
+/// seL4 `setIRQState(IRQTimer, KERNEL_TIMER_IRQ)`: kernel timer lines stay
+/// non-issuable (isIRQActive true -> IRQIssueIRQHandler returns RevokeFirst).
+pub fn irq_reserve_timer(irq: u8) {
+    IRQ_STATE[irq as usize].store(2, core::sync::atomic::Ordering::Release);
+}
 
 pub fn create_irq_handler(irq: u8) -> Option<u64> {
     let id = create(ObjType::IrqHandler)?;
@@ -180,6 +185,23 @@ pub fn irq_of_handler(id: u64) -> u8 {
     }
 }
 
+pub fn set_irq_handler_pin(id: u64, ioapic: u8, pin: u8) {
+    if let Some(i) = idx(id) {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler {
+            (*objs())[i].irq_ioapic = ioapic;
+            (*objs())[i].irq_pin = pin;
+        }
+    }
+}
+pub fn irq_handler_pin(id: u64) -> Option<(u8, u8)> {
+    match idx(id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler => {
+            let e = &(*objs())[i];
+            if e.irq_ioapic != 255 && e.irq_pin != 255 { Some((e.irq_ioapic, e.irq_pin)) } else { None }
+        }
+        _ => None,
+    }
+}
 pub fn irq_handler_active(id: u64) -> bool {
     match idx(id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler => (*objs())[i].irq_active,

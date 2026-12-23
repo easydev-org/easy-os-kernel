@@ -171,6 +171,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
 
     // Program the PIT at 100 Hz and enable interrupts for preemption.
     timer::init(100);
+    object::irq_reserve_timer(0);
     clock::init(100);
     serial::write_str("[mk]   PIT @100Hz, IRQ0 -> vector 0x20, interrupts enabled\n");
 

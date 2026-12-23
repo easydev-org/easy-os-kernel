@@ -246,10 +246,8 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
             }
             crate::clock::tick();
             sched::wake_sleepers();
-            // Deliver the timer IRQ (line 0) to any notification bound to it.
-            if let Some(nid) = crate::object::notification_for_irq(0) {
-                crate::object::notify(nid);
-            }
+            // The PIT timer line is kernel-owned (seL4 IRQTimer, irq 0 is
+            // reserved and cannot be issued as a user IRQHandler).
             crate::timer::eoi();
             // MCS: charge the running task's scheduling-context budget each tick.
             // The budget is enforced in the scheduler's pick step (an exhausted
@@ -279,11 +277,14 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
         }
         0x40..=0x5f => {
             // Device IRQ: GSI = vector - 0x40. Deliver to the Notification a
-            // ring-3 driver bound to this GSI (irq_bind), then EOI the LAPIC.
+            // ring-3 driver bound to this GSI, then mask the source (seL4
+            // handleInterrupt IRQSignal: sendSignal then maskInterrupt(true))
+            // and EOI the LAPIC. AckIRQ unmasks again.
             let gsi = (f.vector - 0x40) as u8;
             if let Some(nid) = crate::object::notification_for_irq(gsi) {
                 crate::object::notify(nid);
             }
+            crate::arch::x86_64::ioapic::mask(gsi as u32, true);
              { crate::smp::lapic_eoi() };
         }
         14 => page_fault(f),

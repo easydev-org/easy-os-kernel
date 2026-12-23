@@ -103,6 +103,9 @@ pub(crate) struct Entry {
     pub(crate) asid_used: u64,
     /// IRQ handler: whether the handler is active/acknowledged.
     pub(crate) irq_active: bool,
+    /// IRQ handler: IOAPIC index and pin (255 = no IOAPIC mapping, e.g. MSI).
+    pub(crate) irq_ioapic: u8,
+    pub(crate) irq_pin: u8,
     /// TCB: bound VCPU object id and EPT root object id (TCB_SetEPTRoot).
     pub(crate) tcb_vcpu: u64,
     pub(crate) tcb_ept: u64,
@@ -146,7 +149,8 @@ pub(crate) const DEAD: Entry = Entry {
     frame_refs: 0, frame_size: 0, is_device: false, reply_to: -1, reply_seq: 0,
     reply_can_grant: false, reply_prev: 0, reply_next: 0, cnode: core::ptr::null_mut(), badge: 0, ntfn_sc: 0,
     ntfn_state: 0, ntfn_q: crate::sched::WaitQ::new(),
-    asid_base: 0, asid_used: 0, irq_active: false, tcb_vcpu: 0, tcb_ept: 0, tcb_name: [0; 16],
+    asid_base: 0, asid_used: 0, irq_active: false, irq_ioapic: 255, irq_pin: 255,
+    tcb_vcpu: 0, tcb_ept: 0, tcb_name: [0; 16],
 };
 
 pub(crate) static OBJS: SyncCell<Option<alloc::vec::Vec<Entry>>> = SyncCell::new(None);

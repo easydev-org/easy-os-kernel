@@ -1538,15 +1538,33 @@ fn decode_domain_invocation(a: &Args, length: u64) -> Result<(), u64> {
 fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) -> Result<(), u64> {
     let extra = a.extra;
     let tid = a.tid;
-    if a.label as u32 != INV_IRQISSUEIRQHANDLER { return Err(SE_ILLEGAL_OPERATION); }
+    let label = a.label as u32;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::abi::arch_labels::*;
+        if label == INV_X86IRQISSUEIRQHANDLERIOAPIC || label == INV_X86IRQISSUEIRQHANDLERMSI {
+            return decode_x86_irq_control_invocation(a, length, label);
+        }
+    }
+    if label != INV_IRQISSUEIRQHANDLER { return Err(SE_ILLEGAL_OPERATION); }
     if length < 3 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // seL4 Arch_checkIRQ on pc99 with PIC: only the ISA range 0..15 is
+        // an IRQIssueIRQHandler; everything else uses the IOAPIC/MSI variants.
+        let irq_w = get_arg(tid, 0);
+        if irq_w > 15 {
+            error::set_range_error(0, 15);
+            return Err(SE_RANGE_ERROR);
+        }
+    }
     let irq_w = get_arg(tid, 0);
     let index = get_arg(tid, 1);
     let depth = get_arg(tid, 2);
     if irq_w > 255 { error::set_range_error(0, 255); return Err(SE_RANGE_ERROR); }
     let irq = irq_w as u8;
     // seL4 isIRQActive: the global IRQ table tracks issued handlers (bound or
-    // not); already active -> RevokeFirst.
+    // not) plus kernel-reserved lines; already active -> RevokeFirst.
     if object::irq_is_active(irq) || object::notification_for_irq(irq).is_some() {
         return Err(SE_REVOKE_FIRST);
     }
@@ -1561,17 +1579,90 @@ fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) 
     Ok(())
 }
 
+/// seL4 x86 `Arch_decodeIRQControlInvocation` for X86IRQIssueIRQHandlerIOAPIC
+/// and X86IRQIssueIRQHandlerMSI (irq = syscall arg 6, range irq_user_min..max).
+#[cfg(target_arch = "x86_64")]
+fn decode_x86_irq_control_invocation(
+    a: &Args, length: u64, label: u32,
+) -> Result<(), u64> {
+    use crate::abi::arch_labels::*;
+    let extra = a.extra;
+    let tid = a.tid;
+    // seL4 pc99: IRQ_INT_OFFSET = 0x20, irq_user_min = 8, irq_user_max = 123
+    // (vectors 0x28..0x9b); vector = irq + 0x20.
+    const IRQ_INT_OFFSET: u64 = 0x20;
+    const IRQ_USER_MIN: u64 = 8;
+    const IRQ_USER_MAX: u64 = 123;
+    if length < 7 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+    // seL4 reads index/depth from args 0/1 and the extra cap from slot 0;
+    // easyrt's irq_control_get passes [irq, index, depth] for the PIC variant,
+    // while libsel4's x86 GetIOAPIC/GetMSI pass [index, depth, ..., irq] (arg 6).
+    // Accept libsel4's exact layout for these two invocations.
+    let index = get_arg(tid, 0);
+    let depth = get_arg(tid, 1);
+    let irq_w = get_arg(tid, 6);
+    if irq_w > IRQ_USER_MAX - IRQ_USER_MIN {
+        error::set_range_error(0, IRQ_USER_MAX - IRQ_USER_MIN);
+        return Err(SE_RANGE_ERROR);
+    }
+    let irq = (irq_w + IRQ_USER_MIN) as u8;
+    if object::irq_is_active(irq) || object::notification_for_irq(irq).is_some() {
+        return Err(SE_REVOKE_FIRST);
+    }
+    let vector = (irq_w + IRQ_USER_MIN + IRQ_INT_OFFSET) as u8;
+    let cnode_cap = extra.caps[0];
+    let dest = cspace::lookup_target_slot(tid, cnode_cap, index, depth)?;
+    if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
+    if label == INV_X86IRQISSUEIRQHANDLERIOAPIC {
+        let ioapic = get_arg(tid, 2);
+        let pin = get_arg(tid, 3);
+        let level = get_arg(tid, 4);
+        let polarity = get_arg(tid, 5);
+        crate::arch::x86_64::ioapic::decode_map_pin(ioapic, pin, level, polarity)?;
+        if !crate::arch::x86_64::ioapic::map_pin(ioapic as u32, pin as u32, level as u32, polarity as u32, vector) {
+            error::set_range_error(0, 1);
+            return Err(SE_RANGE_ERROR);
+        }
+        let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
+        object::set_irq_handler_pin(hid, ioapic as u8, pin as u8);
+        let cap = Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0);
+        dest.set(tid, cap);
+        sched::task_mut(tid).state = sched::ST_RUNNABLE;
+        complete_invocation_success(tid, a.is_call);
+        return Ok(());
+    } else {
+        // X86IRQIssueIRQHandlerMSI: pci_bus, pci_dev, pci_func, handle. seL4
+        // validates the bus/dev/func ranges; the vector is trusted from user.
+        const PCI_BUS_MAX: u64 = 255;
+        const PCI_DEV_MAX: u64 = 31;
+        const PCI_FUNC_MAX: u64 = 7;
+        let pci_bus = get_arg(tid, 2);
+        let pci_dev = get_arg(tid, 3);
+        let pci_func = get_arg(tid, 4);
+        if pci_bus > PCI_BUS_MAX { error::set_range_error(0, PCI_BUS_MAX); return Err(SE_RANGE_ERROR); }
+        if pci_dev > PCI_DEV_MAX { error::set_range_error(0, PCI_DEV_MAX); return Err(SE_RANGE_ERROR); }
+        if pci_func > PCI_FUNC_MAX { error::set_range_error(0, PCI_FUNC_MAX); return Err(SE_RANGE_ERROR); }
+    }
+    let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
+    let cap = Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0);
+    dest.set(tid, cap);
+    sched::task_mut(tid).state = sched::ST_RUNNABLE;
+    complete_invocation_success(tid, a.is_call);
+    Ok(())
+}
+
 fn decode_irq_handler_invocation(a: &Args, irq_id: u64) -> Result<(), u64> {
     let extra = a.extra;
     let tid = a.tid;
     match a.label as u32 {
         INV_IRQACKIRQ => {
+            // seL4 invokeIRQHandler_AckIRQ: maskInterrupt(false, irq) unmasks
+            // the IOAPIC redirection entry (it was masked on delivery in the
+            // ISR, seL4 handleInterrupt IRQSignal). Never writes vector 0.
             object::set_irq_handler_active(irq_id, false);
-            let irq = object::irq_of_handler(irq_id);
-            if irq != 255 {
-                // seL4 invokeIRQHandler_AckIRQ: deactivate/mask the hardware IRQ.
-                #[cfg(target_arch = "x86_64")]
-                { let _ = crate::arch::x86_64::ioapic::route(irq as u32, 0); }
+            #[cfg(target_arch = "x86_64")]
+            if let Some((io, pin)) = object::irq_handler_pin(irq_id) {
+                let _ = crate::arch::x86_64::ioapic::mask_pin(io as u32, pin as u32, false);
             }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
@@ -1587,12 +1678,20 @@ fn decode_irq_handler_invocation(a: &Args, irq_id: u64) -> Result<(), u64> {
             if !object::bind_irq_via_handler(irq_id, nid) { return Err(SE_ILLEGAL_OPERATION); }
             // x86: route the GSI to a distinct vector so the IDT dispatches it
             // to the bound notification (vector 0x40 + gsi).
+            // IOAPIC pins for user GSIs are programmed by the
+            // X86IRQIssueIRQHandlerIOAPIC invocation itself (seL4
+            // invokeIssueIRQHandlerIOAPIC). For the legacy IRQIssueIRQHandler
+            // ISA numbers (1..15) QEMU routes GSI == irq; program the pin once
+            // and remember it so AckIRQ can unmask it. IRQ0 is the kernel PIT
+            // timer (reserved, never issueable).
             #[cfg(target_arch = "x86_64")]
             {
                 let irq = object::irq_of_handler(irq_id);
-                if irq != 255 {
-                    let vec = if irq == 0 { 0x20 } else { 0x40 + irq };
-                    let _ = crate::arch::x86_64::ioapic::route(irq as u32, vec);
+                if irq != 255 && object::irq_handler_pin(irq_id).is_none() && irq >= 1 && irq < 16 {
+                    let vec = 0x40 + irq;
+                    if crate::arch::x86_64::ioapic::map_pin(0, irq as u32, 1, 1, vec) {
+                        object::set_irq_handler_pin(irq_id, 0, irq);
+                    }
                 }
             }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
