@@ -37,7 +37,7 @@
 | 14 | `yield_budget` 仍直接清零 `sc_remaining` | 中 | 按 `chargeBudget`/`handleYield` 语义 |
 | 15 | `TCB_SetFlags` FPU 仅复位当前核，目标线程状态未处理 | 中 | 按 `fpuRelease`/lazy restore |
 | 16 | `VCPU_Read/WriteVMCS` 缺 seL4 白名单与 `applyFixedBits` | 中 | 按 `vcpu.c:864-1000` 移植白名单 |
-| 17 | `X86PDPTMap/Unmap`、`X86PageDirectoryMap/Unmap` 未实现 | 中（ABI） | 实现或从 ABI 移除并文档化 |
+| 17 | `X86PDPTMap/Unmap`、`X86PageDirectoryMap/Unmap` 未实现 | 中（ABI） | 按 `decodeX86MMUInvocation` 实现 39–42 |
 | 18 | `PRINTING` 在 aarch64/riscv 的 `write_str` 绕过开关 | 低 | 开关放到 `putc_raw`/`write_str` |
 | 19 | `domain_schedule_configure` 不加锁 | 低 | 加 `SCHED` 锁 |
 | 20 | `deliver_user_fault` 返回后入口仍 `words_apply` | 低 | 直接恢复线程上下文 |
@@ -45,7 +45,7 @@
 | 22 | `finalise_cap` 不回收 untyped 子区域 | 低 | 按 `cteDelete` 回收 |
 | 23 | CNode Move/Mutate/Rotate 未走 `derive_cap_checked`；`IrqControl` copy 错误码差 | 低 | 统一走检查版 |
 | 24 | 测试缺口：真实 VM-entry/exit、VSpace copy、ASIDPoolAssign | 高（质量） | 补 ktest |
-| 25 | 设计差异未收敛：对象侧表/堆、Task/TCB 合并、32MiB 保留、任务表上限 | 设计 | 文档化并分步收敛 |
+| 25 | 设计差异未收敛：对象侧表/堆、Task/TCB 合并、32MiB 保留、任务表上限 | 设计 | 按 seL4 untyped 内存布局分步收敛 |
 | 26 | easyrt/abi_check/easy-svc 与新增 ABI 标签未同步 | 低-中 | 同步常量与 mock |
 
 ---
@@ -115,7 +115,8 @@
   VCPU 状态；riscv 无 `seL4_RISCV_VCPU` 对象类型（`libsel4/arch_include/riscv/.../objecttype.h`
   只有 4K/Mega/PageTable）。
 - **建议**：aarch64 加 `let h = crate::vmm::create().unwrap_or(0); e.mmio_base = h;`；riscv
-  `vmm.rs`/VCPU invocation 明确标注为 easyos 扩展（或补齐 `OT_RISCV_VCPU`）。
+  riscv 按 seL4 无 VCPU 对象类型，应移除 riscv `vmm.rs` 的 VCPU 对象/invocation 扩展（ABI 无需
+  `OT_RISCV_VCPU`）。
 
 ### 1.5 `VCPU_Read/WriteVMCS` 缺白名单与固定位处理（中型）
 
@@ -153,11 +154,13 @@
   把 ASID 写回被调用的 VSpace cap 槽位；`deleteASID`/`finaliseCap` 归还 ASID。
 - **影响**：未分配 ASID 的 VSpace 可派生、可装进 TCB，与 seL4 语义不一致；`ASIDPoolAssign`
   对用户的 cap 无可观察效果；反复创建/销毁 VSpace 会耗尽 pool 的 512 个 ASID；无 ktest。
-- **建议**：给 `CapXfer` 增加 `slots: [Option<SlotRef>; MAX_XFER_CAPS]`（或让
-  `lookup_extra_caps` 返回 `(Cap, SlotRef)`），`ASIDPoolAssign` 用 `slot.set(tid, nc)` 写回；
-  恢复 `derive_cap_checked` 对 VSpace 的 `!cap.mapped` 拒绝并让 `is_valid_vspace` 检查 mapped；
-  `init`/`easy-svc` 为每个子 VSpace 调 `ASIDPoolAssign`；VSpace destroy 归还 ASID 位。
-  若决定保留豁免，则删掉死代码 `nc`、在 ABI 文档声明差异，并补 ASID 回收。
+- **建议**（按 seL4 对齐）：`CapXfer` 保存每个 extra cap 的 `SlotRef`（如
+  `slots: [Option<SlotRef>; MAX_XFER_CAPS]`，`lookup_extra_caps` 一并返回），`ASIDPoolAssign`
+  用 `slot.set(tid, nc)` 把 `mapped=true, mapped_asid=asid` 写回该槽；恢复
+  `derive_cap_checked` 对 VSpace 的 `!cap.mapped` 拒绝并让 `is_valid_vspace` 检查 mapped
+  （与 `Arch_deriveCap`/`isValidVTableRoot` 一致）；`init`/`easy-svc` 为每个子 VSpace 调
+  `ASIDPoolAssign` 后再 `cnode_copy`/`TCB_Configure`；`asid_pool_registered` 查真实 ASID 表，
+  VSpace destroy 走 seL4 `deleteASID` 归还 pool 位。
 
 ---
 
@@ -235,8 +238,10 @@
   与 MSI；timer 用独立 GSI，不与 IRQ0 handler 共用向量。
 - **影响**：Ack 后 vector=0 的未屏蔽 entry 可能触发 #DE gate；IRQ0 的 notification 与 PIT
   timer 冲突；`IRQIssueIRQHandlerIOAPIC/MSI` 用户态无法使用。
-- **建议**：Ack 置 IOAPIC redirection mask 位（`ioapic::mask(gsi)`）；IRQ0 专用处理与 timer
-  分离；补 IOAPIC/MSI 或从 `abi_invocation.rs` 移除并文档化。
+- **建议**：Ack 按 seL4 `invokeIRQHandler_AckIRQ` 屏蔽/去激活（IOAPIC redirection entry 置
+  mask 位 `0x10000`，不是写 vector 0）；timer 与 IRQ0 handler 分离（timer 不用可被 issue 的
+  IRQ0/vector 0x20）；按 `decodeX86IRQControlInvocation` 实现 `X86IRQIssueIRQHandlerIOAPIC`
+  （GSI/polarity/trigger/vector 校验）与 `MSI`。
 
 ### 5.2 `yield_budget` 直接清零剩余预算（中，MCS）
 
@@ -319,8 +324,9 @@
 - **seL4**：`src/arch/x86/kernel/vspace.c` `decodeX86MMUInvocation` 对 `cap_pdpt_cap`/
   `cap_page_directory_cap` 分别处理 `X86PDPTMap/Unmap`、`X86PageDirectoryMap/Unmap`（及
   IA32-only `GetStatusBits`）。
-- **建议**：在 `decode_pagetable_invocation` 按 `pagetable_level` 分派 39/40 与 41/42
-  （对齐地址为层级大小），或按 §0-17 从 ABI 移除并文档化。
+- **建议**：`decode_pagetable_invocation` 按 `pagetable_level` 分派 39/40（PDPT，对齐 1 GiB）与
+  41/42（PD，对齐 2 MiB），语义照 `decodeX86MMUInvocation`（`X86PageDirectoryGetStatusBits`
+  仅 IA32，x86_64 返回 IllegalOperation）。
 
 ### 6.4 `map_device_page` 忽略 `attrs`（低）
 
@@ -376,7 +382,8 @@
   当前线程自身 TCB/root CNode 的 zombie 逻辑（`would_delete_self` + `delete_slot` 特殊分支）
   与 seL4 `slotCapLongRunningDelete`/`reduceZombie` 不同（我们直接清槽、对象留到 task teardown，
   不建立 zombie cap），`CNode_Delete` 之后再 `Revoke` 同一对象语义会有差异。
-- **建议**：确认 zombie 行为可接受并在文档声明；或实现 seL4 zombie cap 占位。
+- **建议**：按 seL4 `finaliseSlot`/`reduceZombie` 实现 zombie cap（删除当前线程自身 TCB/root
+  CNode 时先换成 zombie cap 占位，待线程切换后再完成 finalise），不再直接清槽。
 
 ---
 
@@ -427,5 +434,6 @@
 4. **P3（清理）**：§6.4 attrs、§6.5 finalise untyped、§9.1 PRINTING、§9.2 ABI 同步、§9.3
    设计收敛。
 
-每个改动需三架构 ktest 通过（`bash ktest/build.sh x86_64|aarch64|riscv64`），ABI 常量改动同步
+所有条目一律以 seL4 为唯一基准修正（不保留 easyos 私有语义）；每个改动需三架构 ktest 通过
+（`bash ktest/build.sh x86_64|aarch64|riscv64`），ABI 常量改动同步
 `easyrt/tests/abi_check.py` 与 `easy-os-servers/easy-svc`。
