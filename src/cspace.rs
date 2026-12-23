@@ -160,6 +160,17 @@ pub fn derive_cap(cap: Cap, rights: Rights, new_badge: Option<u64>, parent_id: u
     if let Some(b) = new_badge { c.badge = b; }
     c.id = crate::cap::next_cap_id_pub();
     c.parent_id = parent_id;
+    // seL4: CNode_Copy/Mint of an arch cap (Frame/PageTable/VSpace) yields an
+    // UNMAPPED capability; the mapping state belongs to the capability instance,
+    // not to the object (so the copy can be mapped at another VA).
+    match cap.kind {
+        ObjKind::Frame(_) | ObjKind::PageTable(_) | ObjKind::VSpace(_) => {
+            c.mapped = false;
+            c.mapped_asid = 0;
+            c.mapped_vaddr = 0;
+        }
+        _ => {}
+    }
     c
 }
 
