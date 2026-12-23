@@ -7,6 +7,9 @@ extern crate alloc;
 use core::panic::PanicInfo;
 
 mod abi;
+mod regs;
+mod cspace;
+mod ipc_buf;
 mod arch;
 
 // Arch modules re-exported at the crate root so crate::<name> still resolves

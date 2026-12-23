@@ -1,221 +1,285 @@
-//! boot_task — architecture-neutral root-task bootstrap.
+//! boot_task — seL4 root-task bootstrap.
 //!
-//! seL4 boot model: the kernel owns no user memory. After pmm::init it hands the
-//! remaining RAM to the *root task* as ONE untyped capability (the "boot
-//! untyped"), plus a Root capability (kernel-root invocations) and a read-only
-//! bootinfo page at `user::STARTUP_VA` describing what was granted. Every later
-//! kernel object is retyped (or split) out of that untyped by ring-3.
-//!
-//! The boot module (`qemu -initrd`) is either a newc cpio initramfs (kernel
-//! locates `/init`) or a bare ELF. All other files are extracted by the root
-//! task itself from the same archive (copied into a SharedRegion granted to it).
+//! Mirrors `src/kernel/boot.c`: load the root task ELF, build the initial
+//! CSpace (root CNode with the fixed seL4 initial capability slots), VSpace,
+//! IPC buffer, BootInfo frame, ASID pool, SchedControl caps and untyped caps,
+//! then start the initial thread.
 
-use crate::cap::{ObjKind, Rights};
+use crate::abi::*;
+use crate::cap::{Cap, ObjKind, Rights};
+use crate::object;
 
 fn puts(s: &str) { crate::serial::write_str(s); }
 
-/// Bootinfo layout (must match easyrt / bootinit):
-/// ```text
-///   [0]  magic  = BOOTINFO_MAGIC
-///   [1]  version = 1
-///   [2]  untyped_phys      (physical base of the boot untyped)
-///   [3]  untyped_bytes     (length in bytes, multiple of 4096)
-///   [4]  untyped_cap_slot  (slot in the root task's CSpace holding the untyped cap)
-///   [5]  root_cap_slot     (slot holding the Root capability)
-///   [6]  archive_phys      (physical address of the boot module, 0 if none)
-///   [7]  archive_bytes     (size of the boot module)
-///   [8]  archive_region_slot (SharedRegion cap slot for the archive, u64::MAX if none)
-///   [9]  first_cap_slot    (first free slot above the boot-granted caps)
-///   [10] cpu_count
-///   [11] kernel_reserved_phys  (kernel's private PMM pool base)
-///   [12] kernel_reserved_bytes (kernel's private PMM pool size)
-///   [13..15] reserved (0)
-/// ```
-pub const BOOTINFO_MAGIC: u64 = 0x424f_4f54_494e_464f; // "BOOTINFO"
+/// Legacy constants kept for easyrt/ktest source compatibility; values are the
+/// seL4 initial-slot numbers.
+pub const SLOT_IRQCONTROL: usize = CAP_IRQ_CONTROL;
+pub const SLOT_ROOT: usize = CAP_IRQ_CONTROL;
+pub const SLOT_UNTYPED: usize = NUM_INITIAL_CAPS;
+pub const SLOT_ARCHIVE: usize = CAP_NULL;
+pub const SLOT_TCB: usize = CAP_INIT_THREAD_TCB;
+pub const SLOT_VSPACE: usize = CAP_INIT_THREAD_VSPACE;
+pub const SLOT_CNODE: usize = CAP_INIT_THREAD_CNODE;
+pub const SLOT_FIRST_FREE: usize = NUM_INITIAL_CAPS;
 
-/// seL4 boot convention: the initial CSpace carries the IRQControl capability
-/// (no "Root" cap exists; task/object authority comes from real object caps).
-pub const SLOT_IRQCONTROL: usize = 1;
-pub const SLOT_ROOT: usize = SLOT_IRQCONTROL;
-pub const SLOT_UNTYPED: usize = 2;
-pub const SLOT_ARCHIVE: usize = 3;
-/// The root task's own TCB / VSpace / CNode-root capabilities.
-pub const SLOT_TCB: usize = 4;
-pub const SLOT_VSPACE: usize = 5;
-pub const SLOT_CNODE: usize = 6;
-pub const SLOT_FIRST_FREE: usize = 7;
+/// BootInfo structure written into the BootInfo frame.
+#[repr(C)]
+struct BootInfoWords {
+    words: [u64; BI_WORDS],
+}
 
-/// Create the boot untyped over the kernel's remaining free RAM and grant it
-/// (+ Root, + archive region) to task `t`, plus the read-only bootinfo page.
-/// Shared by every arch's kmain (x86 PVH, aarch64, riscv64).
 pub fn grant_root_caps(
     t: usize,
-    archive: Option<(u64, usize)>,
-    module_paddr: u64,
-    module_size: u64,
+    _archive: Option<(u64, usize)>,
+    _module_paddr: u64,
+    _module_size: u64,
 ) -> bool {
     let root_cr3 = crate::sched::task_space_root(t);
     if root_cr3 == 0 { return false; }
-
-    // ---- 0. Per-task CSpace root CNode (seL4: every TCB's CSpace is a CNode) ----
-    // The root task gets its own 512-slot CNode object; its CSpace root is that
-    // CNode and a capability to it is installed at SLOT_CNODE.
     let root_cnode = match crate::sched::task_cspace_of(t) {
         Some(id) => id,
-        None => match crate::object::create_full(crate::object::ObjType::CNode, 0, 0) {
-            Some(id) => {
-                if let Some(ct) = crate::object::cnode_table(id) { ct.set_bits(12); }
-                crate::sched::set_task_cspace_existing(t, id);
-                let _ = crate::sched::give_cap_at(t, 0, ObjKind::ClockPage, Rights::READ, 0);
-                id
-            }
-            None => { puts("[mk]   root CNode alloc failed\n"); return false; }
-        },
+        None => { puts("[mk]   root CNode missing\n"); return false; }
     };
-    if crate::sched::give_cap_at(t, SLOT_CNODE, ObjKind::CNode(root_cnode),
-        Rights::READ | Rights::WRITE | Rights::GRANT, 0).is_none() {
-        puts("[mk]   root CNode cap grant failed\n");
-        return false;
+    let _ = crate::sched::give_cap_at(t, 0, ObjKind::Empty, Rights::NONE, 0);
+
+    // ---- InitThreadTCB (slot 1) ----
+    let tcb_id = match object::create(object::ObjType::Tcb) {
+        Some(id) => id,
+        None => { puts("[mk]   TCB alloc failed\n"); return false; }
+    };
+    object::tcb_set_tid(tcb_id, t as i16);
+    object::tcb_set_prio(tcb_id, MAX_PRIO);
+    object::tcb_set_mcp(tcb_id, MAX_PRIO);
+    let cnode_cap = Cap::cnode(root_cnode, ROOT_CNODE_SIZE_BITS as u8, 0, (64 - ROOT_CNODE_SIZE_BITS) as u8);
+    object::tcb_set_slot(tcb_id, object::TCB_CTABLE, cnode_cap);
+    let vs_id = match object::create_vspace_for_root(root_cr3) {
+        Some(id) => id,
+        None => { puts("[mk]   VSpace alloc failed\n"); return false; }
+    };
+    let vspace_cap = Cap::new(ObjKind::VSpace(vs_id), Rights::ALL, 0);
+    object::tcb_set_slot(tcb_id, object::TCB_VTABLE, vspace_cap);
+    {
+        let tt = crate::sched::task_mut(t);
+        tt.tcb_obj = tcb_id;
+        tt.root_cap = cnode_cap;
+        tt.cspace = root_cnode;
+        tt.prio = MAX_PRIO;
+        tt.mcp = MAX_PRIO;
+        tt.domain = 0;
+    }
+    crate::sched::give_cap_at(t, CAP_INIT_THREAD_TCB, ObjKind::Tcb(tcb_id), Rights::ALL, 0);
+
+    // ---- InitThreadCNode (slot 2), InitThreadVSpace (slot 3) ----
+    let _ = crate::sched::give_cap_raw(t, CAP_INIT_THREAD_CNODE, cnode_cap);
+    let _ = crate::sched::give_cap_raw(t, CAP_INIT_THREAD_VSPACE, vspace_cap);
+
+    // ---- IRQControl (4), ASIDControl (5), IOPortControl (7) ----
+    let _ = crate::sched::give_cap_at(t, CAP_IRQ_CONTROL, ObjKind::IrqControl, Rights::ALL, 0);
+    let _ = crate::sched::give_cap_at(t, CAP_ASID_CONTROL, ObjKind::AsidControl, Rights::ALL, 0);
+    #[cfg(target_arch = "x86_64")]
+    let _ = crate::sched::give_cap_at(t, CAP_IO_PORT_CONTROL, ObjKind::IoPortControl, Rights::ALL, 0);
+
+    // ---- InitThreadASIDPool (6) ----
+    if let Some(pool) = object::create_asid_pool(0, root_cr3) {
+        let _ = crate::sched::give_cap_at(t, CAP_INIT_THREAD_ASID_POOL, ObjKind::AsidPool(pool), Rights::ALL, 0);
+        object::vspace_set_asid(vs_id, 1);
     }
 
-    // ---- 1. Boot untyped over the largest free RAM run ----
-    // Keep a kernel-private PMM reserve: the kernel still allocates page-table
-    // pages, kernel stacks between tasks and its object bookkeeping from PMM;
-    // seL4's analogue is the kernel's small static pool.
-    // The kernel still loads task ELFs (alloc_contiguous), owns per-task kernel
-    // stacks and grows its metadata (object/cap) tables from PMM. A 5-zone
-    // desktop test spawns 5 Xorg + 5 linuxserver + helper processes and creates
-    // tens of thousands of Frame objects, which needs well over 32 MiB: with a
-    // 32 MiB reserve PMM ran dry and the kernel panicked in the allocator.
-    const KERNEL_RESERVE_FRAMES: usize = 32768; // 128 MiB
-    let mut untyped_base = 0u64;
-    let mut untyped_bytes = 0u64;
-    let mut untyped_slot = u64::MAX;
+    // ---- InitThreadSC (slot 14): initial scheduling context ----
+    if let Some(sc) = object::create(object::ObjType::SchedContext) {
+        object::sc_configure(sc, 100, 100);
+        object::sc_set_max_refills(sc, 2);
+        object::sc_bind(sc, t);
+        object::tcb_set_sc(tcb_id, sc);
+        let _ = crate::sched::give_cap_at(t, CAP_INIT_THREAD_SC,
+            ObjKind::SchedContext(sc, MIN_SCHED_CONTEXT_BITS), Rights::ALL, 0);
+        crate::sched::bind_sc_refills_pub(t, sc, 100, 100);
+    }
+
+    // ---- Domain cap (slot 11) ----
+    let _ = crate::sched::give_cap_at(t, CAP_DOMAIN, ObjKind::Domain, Rights::ALL, 0);
+
+    // ---- BootInfo frame (slot 9) + IPC buffer frame cap (slot 10) ----
+    let bi_va = crate::user::STARTUP_VA;
+    let bi_phys = match crate::pmm::alloc_frame() {
+        Some(p) => p,
+        None => { puts("[mk]   bootinfo frame alloc failed\n"); return false; }
+    };
+    unsafe { core::ptr::write_bytes(bi_phys as *mut u8, 0, crate::pmm::FRAME_SIZE) };
+    let bi_id = match object::create(object::ObjType::Frame) {
+        Some(id) => {
+            if let Some(e) = object::entry(id) { e.frame = bi_phys; e.from_untyped = true; e.frame_size = 4096; }
+            id
+        }
+        None => { puts("[mk]   bootinfo frame object failed\n"); return false; }
+    };
+    crate::arch::map_page(root_cr3, bi_va, bi_phys,
+        crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER);
+    let _ = crate::sched::give_cap_at(t, CAP_BOOTINFO_FRAME, ObjKind::Frame(bi_id), Rights::ALL, 0);
+
+    // IPC buffer frame cap.
+    let ipb_phys = crate::sched::task_ref(t).ipcbuf_phys;
+    let ipb_va = crate::sched::task_ref(t).ipcbuf_va;
+    if ipb_phys != 0 {
+        let ipb_page = ipb_phys & !0xfff;
+        let ipb_id = match object::create(object::ObjType::Frame) {
+            Some(id) => {
+                if let Some(e) = object::entry(id) { e.frame = ipb_page; e.from_untyped = true; e.frame_size = 4096; }
+                id
+            }
+            None => 0,
+        };
+        if ipb_id != 0 {
+            let cap = Cap::new(ObjKind::Frame(ipb_id), Rights::ALL, 0);
+            let _ = crate::sched::give_cap_raw(t, CAP_INIT_THREAD_IPCBUFFER, cap);
+            object::tcb_set_slot(tcb_id, object::TCB_BUFFER, cap);
+            object::tcb_set_ipcbuf_va(tcb_id, ipb_va);
+            crate::sched::task_mut(t).ipcbuf_cap = cap;
+        }
+    }
+
+    // ---- Untyped caps: free RAM as power-of-two aligned untypeds ----
+    let mut untyped_start = 0u64;
+    let mut untyped_count = 0usize;
+    let mut untyped_list: [(u64, u8, u8); MAX_NUM_BOOTINFO_UNTYPED_CAPS] =
+        [(0, 0, 0); MAX_NUM_BOOTINFO_UNTYPED_CAPS];
+    let mut slot = NUM_INITIAL_CAPS as u64;
+    // Reserve a kernel-private PMM pool for kernel metadata.
+    const KERNEL_RESERVE_FRAMES: usize = 32768;
     if let Some((base, mut frames)) = crate::pmm::largest_free_run() {
         if frames > KERNEL_RESERVE_FRAMES { frames -= KERNEL_RESERVE_FRAMES; }
-        // Align the untyped base up to a 2 MiB boundary and trim the length to
-        // a multiple of 2 MiB: a power-of-two-sized untyped must be aligned to
-        // its size (seL4) so 2 MiB Frames can be retyped from it.
-        let align = 0x20_0000u64;
-        let aligned = (base + align - 1) & !(align - 1);
-        let skip = ((aligned - base) / crate::pmm::FRAME_SIZE as u64) as usize;
-        if frames > skip + 512 {
-            let base = aligned;
-            let frames = ((frames - skip) / 512) * 512;
-            let first = (base / crate::pmm::FRAME_SIZE as u64) as usize;
-            if crate::pmm::take_run(first, frames) {
-                let bytes = (frames * crate::pmm::FRAME_SIZE) as u64;
-                if let Some(uid) = crate::object::create_boot_untyped(base, bytes) {
-                    if let Some(s) = crate::sched::give_cap_at(
-                        t, SLOT_UNTYPED, ObjKind::Untyped(uid),
-                        Rights::READ | Rights::WRITE | Rights::GRANT, 0) {
-                        untyped_base = base;
-                        untyped_bytes = bytes;
-                        untyped_slot = s as u64;
+        let mut cur = (base + 0xFFF) & !0xFFF;
+        let mut end = base + (frames as u64) * crate::pmm::FRAME_SIZE as u64;
+        while cur < end && untyped_count < MAX_NUM_BOOTINFO_UNTYPED_CAPS {
+            // Largest power-of-two block aligned at `cur` and fitting in [cur,end).
+            let align = if cur == 0 { 1u64 << MAX_UNTYPED_BITS } else { cur & (!cur + 1) };
+            let mut size = align.min(1u64 << MAX_UNTYPED_BITS);
+            while size > (end - cur) { size >>= 1; }
+            if size < (1u64 << MIN_UNTYPED_BITS) { break; }
+            let first = (cur / crate::pmm::FRAME_SIZE as u64) as usize;
+            let count = (size / crate::pmm::FRAME_SIZE as u64) as usize;
+            if crate::pmm::take_run(first, count) {
+                let size_bits = size.trailing_zeros() as u8;
+                if let Some(uid) = object::create_boot_untyped(cur, size) {
+                    if let Some(e) = object::entry(uid) { e.mmio_len = size; }
+                    let mut cap = Cap::new(ObjKind::Untyped(uid), Rights::ALL, 0);
+                    cap.block_size = size_bits;
+                    cap.free_index = 0;
+                    cap.is_device = false;
+                    if crate::sched::give_cap_raw(t, slot as usize, cap) {
+                        if untyped_count == 0 { untyped_start = slot; }
+                        untyped_list[untyped_count] = (cur, size_bits, 0);
+                        untyped_count += 1;
+                        slot += 1;
+                    } else {
+                        let _ = object::destroy(uid);
+                        break;
                     }
                 }
             }
+            cur += size;
+            if end < cur { break; }
+            let _ = &mut end;
         }
     }
-    if untyped_slot == u64::MAX {
-        puts("[mk]   boot untyped: no RAM available\n");
-        return false;
+    let untyped_end = slot;
+
+    // ---- SchedControl caps: one per core ----
+    let schedcontrol_start = slot;
+    let ncpus = crate::smp::online_cores().max(1);
+    for core in 0..ncpus.min(crate::sched::MAX_CORES) {
+        if crate::sched::give_cap_at(t, slot as usize, ObjKind::SchedControl(core as u64), Rights::ALL, 0).is_some() {
+            slot += 1;
+        }
     }
-    puts("[mk]   root untyped base=");
-    crate::serial::write_hex(untyped_base);
-    puts(" bytes=");
-    crate::serial::write_u64(untyped_bytes);
-    puts(" slot=");
-    crate::serial::write_u32(SLOT_UNTYPED as u32);
+    let schedcontrol_end = slot;
+
+    // ---- User image frames (the root task's ELF pages) ----
+    // The kernel loaded the root ELF into physical memory; provide frame caps
+    // for the image's physical pages. For simplicity we record an empty region.
+    let user_image_frames_start = slot;
+    let user_image_frames_end = slot;
+
+    // ---- Write BootInfo ----
+    let bi = bi_phys as *mut u64;
+    unsafe {
+        *bi.add(BI_EXTRA_LEN) = 0;
+        *bi.add(BI_NODE_ID) = 0;
+        *bi.add(BI_NUM_NODES) = ncpus as u64;
+        *bi.add(BI_NUM_IOPT_LEVELS) = 0;
+        *bi.add(BI_IPC_BUFFER) = ipb_va;
+        *bi.add(BI_EMPTY) = slot;
+        *bi.add(BI_EMPTY + 1) = 1u64 << ROOT_CNODE_SIZE_BITS;
+        *bi.add(BI_SHARED_FRAMES) = 0;
+        *bi.add(BI_SHARED_FRAMES + 1) = 0;
+        *bi.add(BI_USER_IMAGE_FRAMES) = user_image_frames_start;
+        *bi.add(BI_USER_IMAGE_FRAMES + 1) = user_image_frames_end;
+        *bi.add(BI_USER_IMAGE_PAGING) = user_image_frames_end;
+        *bi.add(BI_USER_IMAGE_PAGING + 1) = user_image_frames_end;
+        *bi.add(BI_IO_SPACE_CAPS) = 0;
+        *bi.add(BI_IO_SPACE_CAPS + 1) = 0;
+        *bi.add(BI_EXTRA_BI_PAGES) = 0;
+        *bi.add(BI_EXTRA_BI_PAGES + 1) = 0;
+        *bi.add(BI_INIT_THREAD_CNODE_SIZE_BITS) = ROOT_CNODE_SIZE_BITS as u64;
+        *bi.add(BI_INIT_THREAD_DOMAIN) = 0;
+        *bi.add(BI_SCHEDCONTROL) = schedcontrol_start;
+        *bi.add(BI_SCHEDCONTROL + 1) = schedcontrol_end;
+        *bi.add(BI_UNTYPED) = untyped_start;
+        *bi.add(BI_UNTYPED + 1) = untyped_end;
+        for i in 0..untyped_count {
+            let (paddr, bits, dev) = untyped_list[i];
+            *bi.add(BI_UNTYPED_LIST + i * 2) = paddr;
+            *bi.add(BI_UNTYPED_LIST + i * 2 + 1) = (bits as u64) | ((dev as u64) << 8);
+        }
+    }
+    // Initial thread registers: PC = entry, SP = stack top, capRegister = bootinfo VA.
+    {
+        let entry = crate::sched::task_ref(t).entry;
+        let sp = crate::sched::task_ref(t).user_rsp;
+        let mut regs = [0u64; crate::arch::TRAP_WORDS];
+        #[cfg(target_arch = "x86_64")]
+        {
+            regs[crate::regs::FAULT_IP] = entry; // rip
+            regs[crate::regs::SP] = sp;          // rsp
+            regs[crate::regs::FLAGS] = 0x202;    // rflags
+            regs[crate::regs::CAP_REG] = bi_va;  // rdi
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            regs[crate::regs::FAULT_IP] = entry; // elr
+            regs[crate::regs::SP] = sp;          // sp_el0
+            regs[crate::regs::FLAGS] = 0;        // spsr: EL0t
+            regs[crate::regs::CAP_REG] = bi_va;  // x0
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            regs[crate::regs::FAULT_IP] = entry; // mepc
+            regs[crate::regs::SP] = sp;          // sp
+            regs[crate::regs::CAP_REG] = bi_va;  // a0
+        }
+        let tt = crate::sched::task_mut(t);
+        tt.regs = regs;
+        tt.regs_valid = true;
+        tt.entry = entry;
+        tt.user_rsp = sp;
+        tt.state = crate::sched::ST_RUNNABLE;
+    }
+    for i in 0..untyped_count {
+        let (paddr, bits, _) = untyped_list[i];
+        puts("[mk]   untyped[");
+        crate::serial::write_u32(i as u32);
+        puts("] paddr="); crate::serial::write_hex(paddr);
+        puts(" bits="); crate::serial::write_u32(bits as u32);
+        puts("\n");
+    }
+    puts("[mk]   seL4 root task boot: untyped caps=");
+    crate::serial::write_u32(untyped_count as u32);
+    puts(" bootinfo=");
+    crate::serial::write_hex(bi_va);
     puts("\n");
-
-    // ---- 2. IRQControl capability (seL4 boot CSpace convention) ----
-    if crate::sched::give_cap_at(
-        t, SLOT_IRQCONTROL, ObjKind::IrqControl,
-        Rights::READ | Rights::WRITE | Rights::GRANT, 0).is_none() {
-        puts("[mk]   irqcontrol cap grant failed\n");
-        return false;
-    }
-
-    // ---- 2b. Self TCB + VSpace capabilities (seL4: a thread's TCB/VSpace are
-    // capabilities, not ambient identity) ----
-    if let Some(tcb) = crate::object::create_full(crate::object::ObjType::Tcb, 0, 0) {
-        crate::object::tcb_set_tid(tcb, t as i16);
-        let _ = crate::object::tcb_set_space(tcb, root_cr3, root_cnode);
-        let _ = crate::sched::give_cap_at(t, SLOT_TCB, ObjKind::Tcb(tcb),
-            Rights::READ | Rights::WRITE | Rights::GRANT, 0);
-        let _ = crate::sched::give_cap_at(t, 60, ObjKind::Tcb(tcb),
-            Rights::READ | Rights::WRITE | Rights::GRANT, 0);
-        let _ = crate::sched::give_cap_at(t, 3800 + t, ObjKind::Tcb(tcb),
-            Rights::READ | Rights::WRITE | Rights::GRANT, 0);
-        let _ = crate::sched::give_cap_at(t, 61, ObjKind::CNode(root_cnode),
-            Rights::READ | Rights::WRITE | Rights::GRANT, 0);
-    }
-    if let Some(vs) = crate::object::create_vspace_for_root(root_cr3) {
-        let _ = crate::sched::give_cap_at(t, SLOT_VSPACE, ObjKind::VSpace(vs),
-            Rights::READ | Rights::WRITE | Rights::GRANT, 0);
-    }
-
-    // ---- 3. Boot archive SharedRegion (if cpio initramfs) ----
-    let mut archive_slot = u64::MAX;
-    if let Some((paddr, size)) = archive {
-        // Carve the archive region from the boot untyped the root task just got,
-        // so the kernel allocates nothing user-visible outside untyped.
-        let pages = (size + 8 + 4095) / 4096;
-        if let Some(rgn) = crate::object::untyped_retype_region(
-            crate::object::boot_untyped_id(), 0, pages) {
-            if let Some((phys, _)) = crate::object::region_info(rgn) {
-                unsafe {
-                    core::ptr::write_unaligned(phys as *mut u64, size as u64);
-                    core::ptr::copy_nonoverlapping(paddr as *const u8, (phys + 8) as *mut u8, size);
-                }
-                if let Some(s) = crate::sched::give_cap_at(
-                    t, SLOT_ARCHIVE, ObjKind::SharedRegion(rgn),
-                    Rights::READ | Rights::WRITE | Rights::GRANT, 0) {
-                    archive_slot = s as u64;
-                    puts("[mk]   granted boot archive region to init (size@0)\n");
-                }
-            }
-        }
-    }
-
-    // seL4 model: the kernel does not pre-create any service endpoints; the
-    // root task retypes its own objects from the boot untyped.
-
-    // ---- 5. Bootinfo page at user::STARTUP_VA (read-only) ----
-    if let Some(frame) = crate::pmm::alloc_frame() {
-        unsafe {
-            core::ptr::write_bytes(frame as *mut u8, 0, crate::pmm::FRAME_SIZE);
-            let p = frame as *mut u64;
-            *p.add(0) = BOOTINFO_MAGIC;
-            *p.add(1) = 1;
-            *p.add(2) = untyped_base;
-            *p.add(3) = untyped_bytes;
-            *p.add(4) = untyped_slot;
-            *p.add(5) = SLOT_ROOT as u64;
-            *p.add(6) = module_paddr;
-            *p.add(7) = module_size;
-            *p.add(8) = archive_slot;
-            *p.add(9) = SLOT_FIRST_FREE as u64;
-            *p.add(10) = crate::smp::online_cores() as u64;
-            let (free, total) = crate::pmm::stats();
-            *p.add(11) = (total.saturating_sub(free) as u64) * crate::pmm::FRAME_SIZE as u64;
-            *p.add(12) = (free as u64) * crate::pmm::FRAME_SIZE as u64;
-            *p.add(13) = SLOT_TCB as u64;
-            *p.add(14) = SLOT_VSPACE as u64;
-            *p.add(15) = SLOT_CNODE as u64;
-        }
-        let va = crate::user::STARTUP_VA;
-        crate::arch::map_page(root_cr3, va, frame,
-            crate::arch::map::READ | crate::arch::map::USER);
-        puts("[mk]   bootinfo page mapped at STARTUP_VA\n");
-    }
-
     true
 }
 
-/// Locate the root ELF inside a boot module (cpio initramfs or bare ELF) and
-/// spawn it. Returns (tid, archive_info) or None.
 pub fn spawn_root_task(paddr: u64, size: u64) -> Option<(usize, Option<(u64, usize)>)> {
     let size_us = size as usize;
     unsafe {
@@ -237,17 +301,10 @@ pub fn spawn_root_task(paddr: u64, size: u64) -> Option<(usize, Option<(u64, usi
     }
 }
 
-/// Load and start the root task from a boot module. On success never returns
-/// (enters sched::run); returns false if the module has no loadable root task.
 #[allow(dead_code)]
 pub fn load_and_run(paddr: u64, size: u64) -> bool {
-    let (t, archive) = match spawn_root_task(paddr, size) {
-        Some(v) => v,
-        None => return false,
-    };
-    if !grant_root_caps(t, archive, paddr, size) {
-        return false;
-    }
+    let (t, archive) = match spawn_root_task(paddr, size) { Some(v) => v, None => return false };
+    if !grant_root_caps(t, archive, paddr, size) { return false; }
     crate::sched::set_persistent();
     crate::sched::run();
     true

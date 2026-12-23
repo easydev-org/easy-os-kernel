@@ -317,32 +317,27 @@ pub extern "C" fn svc_handler(f: &mut TrapFrame) -> *mut TrapFrame {
     let esr: u64;
     unsafe { core::arch::asm!("mrs {}, esr_el1", out(reg) esr, options(nomem, nostack)); }
     let ec = (esr >> 26) & 0x3f;
+    let tid = crate::sched::cur_tid();
     if ec != 0x15 {
         let far: u64;
         unsafe { core::arch::asm!("mrs {}, far_el1", out(reg) far, options(nomem, nostack)); }
-        let tid = crate::sched::cur_tid();
         let w = trapwords_arm(f);
-        crate::sched::delegate_fault_park(&w, far, f.elr, esr);
-        if let Some(sw) = crate::sched::delegated_frame(tid) {
-            words_apply_arm(f, &sw);
-        }
+        let vector = if ec == 0x24 || ec == 0x25 { 13 } else { 12 };
+        crate::sched::deliver_user_fault(&w, vector, far, f.elr, esr);
+        words_apply_arm(f, &crate::sched::task_ref(tid).regs);
         return f as *mut TrapFrame;
     }
-    let tid = crate::sched::cur_tid();
-    // Syscall delegation: TCB register context + fault endpoint (same as x86).
-    if crate::sched::is_delegated(tid) {
-        let w = trapwords_arm(f);
-        if crate::sched::delegate_syscall_park(&w) {
-            crate::sched::schedule();
-            if let Some(sw) = crate::sched::delegated_frame(tid) {
-                words_apply_arm(f, &sw);
-            }
-            return f as *mut TrapFrame;
-        }
+    if tid == 0 { return f as *mut TrapFrame; }
+    let w = trapwords_arm(f);
+    {
+        let t = crate::sched::task_mut(tid);
+        t.regs = w;
+        t.regs_valid = true;
     }
-    let num = f.x[8];
-    let ret = crate::syscall::dispatch(num, f.x[0], f.x[1], f.x[2], f.x[3], f.x[4], f.x[5]);
-    f.x[0] = ret;
+    let scno = crate::regs::get(&w, crate::regs::SCNO_REG);
+    crate::syscall::dispatch(tid, scno);
+    let out = crate::sched::task_ref(tid).regs;
+    words_apply_arm(f, &out);
     // NOTE: on this CPU/qemu config, SVC delivers ELR_EL1 = svc_address + 4 (already the
     // next instruction), so we must NOT add 4 again — doing so skipped the instruction
     // after every syscall (the root cause of syscall-state corruption).
@@ -373,7 +368,7 @@ pub extern "C" fn irq_handler_arm(f: &mut TrapFrame) -> *mut TrapFrame {
     // that INTID via IRQHandler and EOI, without touching the timer.
     if intid >= 32 && intid != 1023 {
         if let Some(nid) = crate::object::notification_for_irq(intid as u8) {
-            crate::sched::notify(nid);
+            crate::object::notify(nid);
         }
         crate::arch::aarch64::timer::irq_eoi(iar);
         return f as *mut TrapFrame;
@@ -387,7 +382,7 @@ pub extern "C" fn irq_handler_arm(f: &mut TrapFrame) -> *mut TrapFrame {
     // Deliver the timer tick to any notification bound to IRQ 0 (same
     // convention as x86_64's timer path: a ring-3 timer server binds IRQ 0).
     if let Some(nid) = crate::object::notification_for_irq(0) {
-        crate::sched::notify(nid);
+        crate::object::notify(nid);
     }
     // MCS: charge the running task's scheduling-context budget each tick and
     // replenish expired periods (same as x86_64's timer path).

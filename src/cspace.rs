@@ -1,0 +1,208 @@
+//! seL4 CSpace lookup: guarded page-table (CNode) resolution.
+//!
+//! Mirrors `src/kernel/cspace.c` (`resolveAddressBits`, `lookupSlot`,
+//! `lookupSlotForCNodeOp`, `lookupCap`).
+
+use crate::cap::{Cap, CapTable, ObjKind, Rights};
+use crate::error::{self, LookupFault};
+use crate::abi::*;
+use crate::sched;
+
+/// Return the capability table of CNode `cnode_id`. CNode id 0 denotes the
+/// calling task's root (inline) CNode table.
+pub fn cnode_table(tid: usize, cnode_id: u64) -> Option<&'static mut CapTable> {
+    if cnode_id == 0 {
+        Some(sched::task_caps_mut(tid))
+    } else {
+        crate::object::cnode_table(cnode_id)
+    }
+}
+
+pub fn cnode_table_ref(tid: usize, cnode_id: u64) -> Option<&'static CapTable> {
+    if cnode_id == 0 {
+        Some(sched::task_caps(tid))
+    } else {
+        crate::object::cnode_table(cnode_id).map(|t| &*t)
+    }
+}
+
+/// A located capability slot.
+#[derive(Clone, Copy)]
+pub struct SlotRef {
+    pub cnode_id: u64,
+    pub index: usize,
+}
+
+impl SlotRef {
+    pub fn cap(&self, tid: usize) -> Cap {
+        cnode_table_ref(tid, self.cnode_id)
+            .and_then(|t| t.slot_ref(self.index).copied())
+            .unwrap_or(crate::cap::EMPTY_CAP)
+    }
+    pub fn set(&self, tid: usize, cap: Cap) -> bool {
+        match cnode_table(tid, self.cnode_id) {
+            Some(t) => match t.slot_mut(self.index) { Some(m) => { *m = cap; true } None => false },
+            None => false,
+        }
+    }
+    pub fn take(&self, tid: usize) -> Cap {
+        match cnode_table(tid, self.cnode_id) {
+            Some(t) => t.take(self.index),
+            None => crate::cap::EMPTY_CAP,
+        }
+    }
+    pub fn is_empty(&self, tid: usize) -> bool {
+        cnode_table_ref(tid, self.cnode_id).map(|t| t.is_empty(self.index)).unwrap_or(true)
+    }
+}
+
+/// Result of `resolveAddressBits`: slot plus bits remaining (bits that could
+/// not be resolved because the next capability is not a CNode).
+pub struct Resolved {
+    pub slot: SlotRef,
+    pub bits_remaining: u32,
+}
+
+/// seL4 `resolveAddressBits`.
+pub fn resolve(tid: usize, mut node_cap: Cap, capptr: u64, mut n_bits: u32) -> Result<Resolved, LookupFault> {
+    loop {
+        let (cnode_id, radix, guard_bits, cap_guard) = match node_cap.kind {
+            ObjKind::CNode(id) => (id, node_cap.radix as u32, node_cap.guard_size as u32, node_cap.guard),
+            _ => return Err(LookupFault::invalid_root()),
+        };
+        let level_bits = radix + guard_bits;
+        if level_bits == 0 { return Err(LookupFault::invalid_root()); }
+        let guard = if guard_bits == 0 { 0 } else if guard_bits > n_bits { 0 }
+                    else { (capptr >> (n_bits - guard_bits)) & ((1u64 << guard_bits) - 1) };
+        if guard_bits > n_bits || guard != cap_guard {
+            return Err(LookupFault::guard_mismatch(cap_guard, n_bits as u64, guard_bits as u64));
+        }
+        if level_bits > n_bits {
+            return Err(LookupFault::depth_mismatch(level_bits as u64, n_bits as u64));
+        }
+        let offset = if radix == 0 { 0 } else { (capptr >> (n_bits - level_bits)) & ((1u64 << radix) - 1) };
+        let slot = SlotRef { cnode_id, index: offset as usize };
+        if n_bits == level_bits {
+            return Ok(Resolved { slot, bits_remaining: 0 });
+        }
+        n_bits -= level_bits;
+        let next = slot.cap(tid);
+        if !matches!(next.kind, ObjKind::CNode(_)) {
+            return Ok(Resolved { slot, bits_remaining: n_bits });
+        }
+        node_cap = next;
+    }
+}
+
+/// seL4 `lookupSlot(thread, cptr)`: resolve against the thread's CSpace root.
+pub fn lookup_slot(tid: usize, cptr: u64) -> Result<SlotRef, LookupFault> {
+    let root = sched::task_ref(tid).root_cap;
+    let r = resolve(tid, root, cptr, 64)?;
+    // seL4's lookupSlot ignores bitsRemaining and returns the slot it reached.
+    Ok(r.slot)
+}
+
+/// seL4 `lookupCap(thread, cptr)`.
+pub fn lookup_cap(tid: usize, cptr: u64) -> Result<(Cap, SlotRef), LookupFault> {
+    let slot = lookup_slot(tid, cptr)?;
+    Ok((slot.cap(tid), slot))
+}
+
+/// seL4 `lookupSlotForCNodeOp(isSource, root, capptr, depth)`.
+pub fn lookup_slot_for_cnode_op(
+    tid: usize, is_source: bool, root: Cap, capptr: u64, depth: u64,
+) -> Result<SlotRef, u64> {
+    if !matches!(root.kind, ObjKind::CNode(_)) {
+        error::set_failed_lookup(is_source, LookupFault::invalid_root());
+        return Err(SE_FAILED_LOOKUP);
+    }
+    if depth < 1 || depth > 64 {
+        error::set_range_error(1, 64);
+        return Err(SE_RANGE_ERROR);
+    }
+    match resolve(tid, root, capptr, depth as u32) {
+        Ok(r) => {
+            if r.bits_remaining != 0 {
+                error::set_failed_lookup(is_source, LookupFault::depth_mismatch(0, r.bits_remaining as u64));
+                Err(SE_FAILED_LOOKUP)
+            } else {
+                Ok(r.slot)
+            }
+        }
+        Err(lf) => {
+            error::set_failed_lookup(is_source, lf);
+            Err(SE_FAILED_LOOKUP)
+        }
+    }
+}
+
+pub fn lookup_target_slot(tid: usize, root: Cap, capptr: u64, depth: u64) -> Result<SlotRef, u64> {
+    lookup_slot_for_cnode_op(tid, false, root, capptr, depth)
+}
+
+pub fn lookup_source_slot(tid: usize, root: Cap, capptr: u64, depth: u64) -> Result<SlotRef, u64> {
+    lookup_slot_for_cnode_op(tid, true, root, capptr, depth)
+}
+
+/// Return the capability at a slot (EMPTY if not live).
+pub fn slot_cap(tid: usize, slot: SlotRef) -> Cap { slot.cap(tid) }
+
+/// Insert `cap` into `slot` (must be empty).
+pub fn insert_cap(tid: usize, slot: SlotRef, cap: Cap) -> bool {
+    if !slot.is_empty(tid) { return false; }
+    slot.set(tid, cap)
+}
+
+/// Allocate a fresh derived capability identity for an existing cap.
+pub fn derive_cap(cap: Cap, rights: Rights, new_badge: Option<u64>, parent_id: u64) -> Cap {
+    let mut c = cap;
+    c.rights = rights;
+    if let Some(b) = new_badge { c.badge = b; }
+    c.id = crate::cap::next_cap_id_pub();
+    c.parent_id = parent_id;
+    c
+}
+
+/// seL4 `maskCapRights`: restrict a capability's rights.
+pub fn mask_cap_rights(rights: Rights, cap: Cap) -> Cap {
+    let mut c = cap;
+    match cap.kind {
+        ObjKind::Endpoint(_) | ObjKind::Notification(_) => {
+            c.rights = Rights(cap.rights.0 & rights.0);
+        }
+        _ => {}
+    }
+    c
+}
+
+/// seL4 `updateCapData(preserve, newData, cap)`.
+pub fn update_cap_data(preserve: bool, new_data: u64, cap: Cap) -> Cap {
+    let mut c = cap;
+    match cap.kind {
+        ObjKind::Endpoint(_) | ObjKind::Notification(_) => {
+            if !preserve && cap.badge == 0 {
+                c.badge = new_data;
+                c
+            } else {
+                crate::cap::EMPTY_CAP
+            }
+        }
+        ObjKind::CNode(_) => {
+            let guard_size = (new_data & 0x3f) as u8;
+            if guard_size as u32 + cap.radix as u32 > 64 {
+                return crate::cap::EMPTY_CAP;
+            }
+            let guard = (new_data >> 6) & if guard_size >= 64 { u64::MAX } else { (1u64 << guard_size) - 1 };
+            c.guard = guard;
+            c.guard_size = guard_size;
+            c
+        }
+        _ => c,
+    }
+}
+
+/// True if `cap` is a valid CNode root (CNode cap).
+pub fn is_valid_cnode(cap: &Cap) -> bool { matches!(cap.kind, ObjKind::CNode(_)) }
+
+/// True if `cap` is a VSpace root cap.
+pub fn is_valid_vspace(cap: &Cap) -> bool { matches!(cap.kind, ObjKind::VSpace(_)) }

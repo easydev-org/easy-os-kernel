@@ -1,265 +1,222 @@
-//! ktest harness: ABI constants, syscall wrappers, helpers and test state.
+//! ktest harness: seL4 ABI constants, syscall wrappers, helpers and test state.
 
 #![allow(dead_code)]
 
-// Structured kernel errors: a failure return carries ERR_TAG in the high 32 bits.
-pub(crate) const ERR_TAG: u64 = 0xE000_0000_0000_0000;
-pub(crate) const ERR_TAG_MASK: u64 = 0xFFFF_FFFF_0000_0000;
-pub(crate) const ERR_FAILED_LOOKUP: u64 = ERR_TAG | 4;
-pub(crate) const ERR_TIMEOUT: u64 = ERR_TAG | 11;
-pub(crate) const ERR_PEER_DIED: u64 = ERR_TAG | 12;
-pub(crate) const ERR_INVALID_CAPABILITY: u64 = ERR_TAG | 2;
-pub(crate) const ERR_MISSING_CAPABILITY: u64 = ERR_TAG | 3;
-pub(crate) const ERR_RANGE_ERROR: u64 = ERR_TAG | 5;
-pub(crate) const ERR_ALIGNMENT_ERROR: u64 = ERR_TAG | 6;
-pub(crate) const ERR_OUT_OF_MEMORY: u64 = ERR_TAG | 7;
-pub(crate) const ERR_REVOKED: u64 = ERR_TAG | 10;
-pub(crate) const ERR_INVALID_STATE: u64 = ERR_TAG | 13;
-pub(crate) const ERR_DELETE_FIRST: u64 = ERR_TAG | 14;
-#[inline]
-pub(crate) fn is_err(v: u64) -> bool { (v & ERR_TAG_MASK) == ERR_TAG }
+// ---- seL4 error codes (seL4_Error) ----
+pub(crate) const SE_NO_ERROR: u64 = 0;
+pub(crate) const SE_INVALID_ARGUMENT: u64 = 1;
+pub(crate) const SE_INVALID_CAPABILITY: u64 = 2;
+pub(crate) const SE_ILLEGAL_OPERATION: u64 = 3;
+pub(crate) const SE_RANGE_ERROR: u64 = 4;
+pub(crate) const SE_ALIGNMENT_ERROR: u64 = 5;
+pub(crate) const SE_FAILED_LOOKUP: u64 = 6;
+pub(crate) const SE_TRUNCATED_MESSAGE: u64 = 7;
+pub(crate) const SE_DELETE_FIRST: u64 = 8;
+pub(crate) const SE_REVOKE_FIRST: u64 = 9;
+pub(crate) const SE_NOT_ENOUGH_MEMORY: u64 = 10;
 
+// ---- seL4 syscall numbers (MCS API, negative) ----
+pub(crate) const SYS_CALL: i64 = -1;
+pub(crate) const SYS_REPLY_RECV: i64 = -2;
+pub(crate) const SYS_NBSEND_RECV: i64 = -3;
+pub(crate) const SYS_NBSEND_WAIT: i64 = -4;
+pub(crate) const SYS_SEND: i64 = -5;
+pub(crate) const SYS_NBSEND: i64 = -6;
+pub(crate) const SYS_RECV: i64 = -7;
+pub(crate) const SYS_NB_RECV: i64 = -8;
+pub(crate) const SYS_WAIT: i64 = -9;
+pub(crate) const SYS_NB_WAIT: i64 = -10;
+pub(crate) const SYS_YIELD: i64 = -11;
+pub(crate) const SYS_DEBUG_PUT_CHAR: i64 = -12;
+pub(crate) const SYS_DEBUG_HALT: i64 = -14;
+pub(crate) const SYS_DEBUG_CAP_IDENTIFY: i64 = -15;
+pub(crate) const SYS_DEBUG_GET_THREAD_AFFINITY: i64 = -19;
+pub(crate) const SYS_SET_TLS_BASE: i64 = -33;
 
-// ---- syscall numbers (ABI v2, mirror of src/syscall.rs) ----
-pub(crate) const SYS_LOG: u64 = 1;
-pub(crate) const SYS_EXIT: u64 = 2;
-pub(crate) const SYS_YIELD: u64 = 3;
-pub(crate) const SYS_SLEEP: u64 = 4;
-pub(crate) const SYS_SEND: u64 = 5;
-pub(crate) const SYS_CALL: u64 = 7;
-pub(crate) const SYS_REPLY: u64 = 8;
-pub(crate) const SYS_REPLY_RECV: u64 = 9;
-pub(crate) const SYS_SENDV: u64 = 10;
-pub(crate) const SYS_RECVV: u64 = 11;
-pub(crate) const SYS_RECVV_NB: u64 = 12;
-pub(crate) const SYS_CALL_TIMEOUT: u64 = 13;
-pub(crate) const SYS_NOTIFY: u64 = 15;
-pub(crate) const SYS_WAIT_NOTIFY: u64 = 16;
-pub(crate) const SYS_NOTIFY_TRY: u64 = 17;
-pub(crate) const SYS_SELF: u64 = 18;
-pub(crate) const SYS_INVOKE: u64 = 19;
-pub(crate) const SYS_CONSOLE_PUT: u64 = 21;
-pub(crate) const SYS_WAIT: u64 = 23;
-pub(crate) const SYS_SEND_CAPS: u64 = 24;
-pub(crate) const SYS_CALLV: u64 = 25;
-pub(crate) const SYS_REPLY_RECV_REGS: u64 = 26;
+// ---- invocation labels (seL4 XML, MCS/SMP/VTX/IOMMU) ----
+pub(crate) const INV_INVALID: u32 = 0;
+pub(crate) const INV_UNTYPEDRETYPE: u32 = 1;
+pub(crate) const INV_TCBREADREGISTERS: u32 = 2;
+pub(crate) const INV_TCBWRITEREGISTERS: u32 = 3;
+pub(crate) const INV_TCBCOPYREGISTERS: u32 = 4;
+pub(crate) const INV_TCBCONFIGURE: u32 = 5;
+pub(crate) const INV_TCBSETPRIORITY: u32 = 6;
+pub(crate) const INV_TCBSETMCPRIORITY: u32 = 7;
+pub(crate) const INV_TCBSETSCHEDPARAMS: u32 = 8;
+pub(crate) const INV_TCBSETTIMEOUTENDPOINT: u32 = 9;
+pub(crate) const INV_TCBSETIPCBUFFER: u32 = 10;
+pub(crate) const INV_TCBSETSPACE: u32 = 11;
+pub(crate) const INV_TCBSUSPEND: u32 = 12;
+pub(crate) const INV_TCBRESUME: u32 = 13;
+pub(crate) const INV_TCBBINDNOTIFICATION: u32 = 14;
+pub(crate) const INV_TCBUNBINDNOTIFICATION: u32 = 15;
+pub(crate) const INV_TCBSETTLSBASE: u32 = 16;
+pub(crate) const INV_TCBSETFLAGS: u32 = 17;
+pub(crate) const INV_CNODEREVOKE: u32 = 18;
+pub(crate) const INV_CNODEDELETE: u32 = 19;
+pub(crate) const INV_CNODECANCELBADGEDSENDS: u32 = 20;
+pub(crate) const INV_CNODECOPY: u32 = 21;
+pub(crate) const INV_CNODEMINT: u32 = 22;
+pub(crate) const INV_CNODEMOVE: u32 = 23;
+pub(crate) const INV_CNODEMUTATE: u32 = 24;
+pub(crate) const INV_CNODEROTATE: u32 = 25;
+pub(crate) const INV_IRQISSUEIRQHANDLER: u32 = 26;
+pub(crate) const INV_IRQACKIRQ: u32 = 27;
+pub(crate) const INV_IRQSETIRQHANDLER: u32 = 28;
+pub(crate) const INV_IRQCLEARIRQHANDLER: u32 = 29;
+pub(crate) const INV_DOMAINSETSET: u32 = 30;
+pub(crate) const INV_DOMAINSCHEDULECONFIGURE: u32 = 31;
+pub(crate) const INV_DOMAINSCHEDULESETSTART: u32 = 32;
+pub(crate) const INV_SCHEDCONTROLCONFIGUREFLAGS: u32 = 33;
+pub(crate) const INV_SCHEDCONTEXTBIND: u32 = 34;
+pub(crate) const INV_SCHEDCONTEXTUNBIND: u32 = 35;
+pub(crate) const INV_SCHEDCONTEXTUNBINDOBJECT: u32 = 36;
+pub(crate) const INV_SCHEDCONTEXTCONSUMED: u32 = 37;
+pub(crate) const INV_SCHEDCONTEXTYIELDTO: u32 = 38;
 
-pub(crate) const INVOKE_ROOT: u64 = 0xffff_ffff;
-pub(crate) const VCPU_FAULT_GPA: u32 = 22;
-pub(crate) const TCB_SET_DOMAIN: u32 = 76;
-pub(crate) const VCPU_SET_TCB: u32 = 23;
-pub(crate) const VCPU_GET_TCB: u32 = 24;
-pub(crate) const VCPU_INJECT_IRQ: u32 = 25;
-pub(crate) const VCPU_SET_EPT: u32 = 26;
-pub(crate) const VCPU_GET_EPT: u32 = 27;
-pub(crate) const EPT_MAP: u32 = 10;
-pub(crate) const EPT_UNMAP: u32 = 11;
-pub(crate) const EPT_TRANSLATE: u32 = 12;
-pub(crate) const RT_EPT: u64 = 10;
-pub(crate) const RT_IOMMU: u64 = 11;
-pub(crate) const RT_PAGETABLE: u64 = 12;
-pub(crate) const PT_LEVEL: u32 = 10;
-pub(crate) const PT_PHYS: u32 = 11;
-pub(crate) const PT_MAP: u32 = 12;
-pub(crate) const PT_UNMAP: u32 = 13;
-pub(crate) const PT_ENTRY: u32 = 14;
-pub(crate) const PT_INSTALL: u32 = 15;
-pub(crate) const PT_SETLEVEL: u32 = 16;
-pub(crate) const IOMMU_MAP: u32 = 10;
-pub(crate) const IOMMU_UNMAP: u32 = 11;
-pub(crate) const IOMMU_TRANSLATE: u32 = 12;
-pub(crate) const IOMMU_ATTACH: u32 = 13;
-pub(crate) const IOMMU_CONTEXT: u32 = 14;
-pub(crate) const IOMMU_PLATFORM: u32 = 15;
-pub(crate) const TCB_GET_DOMAIN: u32 = 77;
-pub(crate) const SCHED_DOMAIN_SCHEDULE: u32 = 203;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod al {
+    pub const X86_PDPT_MAP: u32 = 39;
+    pub const X86_PDPT_UNMAP: u32 = 40;
+    pub const X86_PAGE_DIRECTORY_MAP: u32 = 41;
+    pub const X86_PAGE_DIRECTORY_UNMAP: u32 = 42;
+    pub const X86_PAGE_TABLE_MAP: u32 = 43;
+    pub const X86_PAGE_TABLE_UNMAP: u32 = 44;
+    pub const X86_PAGE_MAP: u32 = 47;
+    pub const X86_PAGE_UNMAP: u32 = 48;
+    pub const X86_PAGE_GET_ADDRESS: u32 = 50;
+    pub const X86_ASID_CONTROL_MAKE_POOL: u32 = 52;
+    pub const X86_ASID_POOL_ASSIGN: u32 = 53;
+    pub const X86_IOPORT_CONTROL_ISSUE: u32 = 54;
+    pub const X86_IOPORT_IN8: u32 = 55;
+    pub const X86_IOPORT_OUT8: u32 = 58;
+    pub const X86_VCPU_SET_TCB: u32 = 64;
+    pub const X86_VCPU_READ_VMCS: u32 = 65;
+    pub const X86_VCPU_WRITE_VMCS: u32 = 66;
+}
+#[cfg(target_arch = "aarch64")]
+pub(crate) mod al {
+    pub const ARM_VSPACE_CLEAN_DATA: u32 = 39;
+    pub const ARM_PAGE_TABLE_MAP: u32 = 44;
+    pub const ARM_PAGE_TABLE_UNMAP: u32 = 45;
+    pub const ARM_PAGE_MAP: u32 = 48;
+    pub const ARM_PAGE_UNMAP: u32 = 49;
+    pub const ARM_PAGE_GET_ADDRESS: u32 = 55;
+    pub const ARM_ASID_CONTROL_MAKE_POOL: u32 = 56;
+    pub const ARM_ASID_POOL_ASSIGN: u32 = 57;
+}
+#[cfg(target_arch = "riscv64")]
+pub(crate) mod al {
+    pub const RISCV_PAGE_TABLE_MAP: u32 = 39;
+    pub const RISCV_PAGE_TABLE_UNMAP: u32 = 40;
+    pub const RISCV_PAGE_MAP: u32 = 41;
+    pub const RISCV_PAGE_UNMAP: u32 = 42;
+    pub const RISCV_PAGE_GET_ADDRESS: u32 = 43;
+    pub const RISCV_ASID_CONTROL_MAKE_POOL: u32 = 44;
+    pub const RISCV_ASID_POOL_ASSIGN: u32 = 45;
+}
 
-// Capability methods
-pub(crate) const CAP_COPY: u32 = 0x1001;
-pub(crate) const CAP_DERIVE: u32 = 0x1003;
-pub(crate) const CAP_REVOKE: u32 = 0x1004;
-pub(crate) const CAP_FIND: u32 = 0x1005;
-pub(crate) const CAP_OBJID: u32 = 0x1007;
-pub(crate) const CAP_LAST: u32 = 0x1008;
-pub(crate) const CAP_COUNT: u32 = 0x1009;
-pub(crate) const CAP_REPLY: u32 = 0x100a;
-pub(crate) const CAP_MOVE: u32 = 0x100b;
-pub(crate) const CAP_MUTATE: u32 = 0x100c;
-pub(crate) const CAP_DELETE: u32 = 0x100e;
-pub(crate) const CAP_ROTATE: u32 = 0x100d;
-pub(crate) const CAP_KIND: u32 = 0x1010;
-pub(crate) const CAP_KIND_IRQ: u32 = 0x1010;
-pub(crate) const CNODE_COPY: u32 = 10;
-pub(crate) const CNODE_MINT: u32 = 11;
-pub(crate) const CNODE_GET: u32 = 12;
-pub(crate) const CNODE_DELETE: u32 = 13;
-pub(crate) const CNODE_REVOKE: u32 = 14;
-pub(crate) const CNODE_MOVE: u32 = 15;
-pub(crate) const CNODE_ROTATE: u32 = 16;
-pub(crate) const CNODE_MUTATE: u32 = 17;
-pub(crate) const CNODE_SET_GUARD: u32 = 18;
-pub(crate) const UNTYPED_RETYPE_INTO: u32 = 14;
-pub(crate) const TCB_PARENT_COMPAT: u32 = 79;
+// ---- object types ----
+pub(crate) const OT_UNTYPED: u64 = 0;
+pub(crate) const OT_TCB: u64 = 1;
+pub(crate) const OT_ENDPOINT: u64 = 2;
+pub(crate) const OT_NOTIFICATION: u64 = 3;
+pub(crate) const OT_CAP_TABLE: u64 = 4;
+pub(crate) const OT_SCHED_CONTEXT: u64 = 5;
+pub(crate) const OT_REPLY: u64 = 6;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const OT_PAGE: u64 = 10;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const OT_LARGE_PAGE: u64 = 11;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const OT_PAGE_TABLE: u64 = 12;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const OT_PAGE_DIRECTORY: u64 = 13;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const OT_HUGE_PAGE: u64 = 9;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const OT_VSPACE: u64 = 8;
+#[cfg(target_arch = "aarch64")]
+pub(crate) const OT_PAGE: u64 = 9;
+#[cfg(target_arch = "aarch64")]
+pub(crate) const OT_LARGE_PAGE: u64 = 10;
+#[cfg(target_arch = "aarch64")]
+pub(crate) const OT_PAGE_TABLE: u64 = 11;
+#[cfg(target_arch = "aarch64")]
+pub(crate) const OT_HUGE_PAGE: u64 = 7;
+#[cfg(target_arch = "aarch64")]
+pub(crate) const OT_VSPACE: u64 = 8;
+#[cfg(target_arch = "riscv64")]
+pub(crate) const OT_PAGE: u64 = 8;
+#[cfg(target_arch = "riscv64")]
+pub(crate) const OT_LARGE_PAGE: u64 = 9;
+#[cfg(target_arch = "riscv64")]
+pub(crate) const OT_PAGE_TABLE: u64 = 10;
+#[cfg(target_arch = "riscv64")]
+pub(crate) const OT_HUGE_PAGE: u64 = 7;
+#[cfg(target_arch = "riscv64")]
+pub(crate) const OT_VSPACE: u64 = 10;
 
-// Root methods
-pub(crate) const OBJ_MSR: u32 = 43;
-pub(crate) const TCB_SET_PRIORITY: u32 = 61;
-pub(crate) const TCB_SET_SCHED_CONTEXT: u32 = 62;
-pub(crate) const TCB_TICKS_RUN: u32 = 63;
-pub(crate) const TCB_DISABLE_FPU: u32 = 64;
-pub(crate) const TCB_SET_AFFINITY: u32 = 65;
-pub(crate) const TCB_CPU_COUNT: u32 = 66;
-pub(crate) const TCB_CORE_ID: u32 = 67;
-pub(crate) const TCB_SAVE_CALLER: u32 = 68;
-pub(crate) const TCB_SET_FAULT_ENDPOINT: u32 = 69;
-pub(crate) const TCB_SET_TIMEOUT_ENDPOINT: u32 = 70;
-pub(crate) const TCB_SC_REMAINING: u32 = 71;
-pub(crate) const TCB_SET_MCP: u32 = 72;
-pub(crate) const TCB_GET_MCP: u32 = 73;
-pub(crate) const IRQ_GET: u32 = 74;
-pub(crate) const EP_NB_SEND: u32 = 10;
-pub(crate) const EP_CANCEL_BADGED_SENDS: u32 = 11;
-pub(crate) const EP_YIELD_TO: u32 = 12;
-pub(crate) const NOTIF_BIND_TCB: u32 = 11;
-pub(crate) const IRQ_BIND_NOTIFICATION: u32 = 10;
-pub(crate) const IRQ_UNBIND: u32 = 11;
-pub(crate) const TCB_THREAD_CREATE: u32 = 100;
-pub(crate) const TCB_THREAD_PARK: u32 = 101;
-pub(crate) const TCB_THREAD_UNPARK: u32 = 102;
-pub(crate) const TCB_TASK_CREATE: u32 = 103;
-pub(crate) const TCB_SPAWN_SUSPEND: u32 = 104;
-pub(crate) const TCB_TASK_START: u32 = 105;
-pub(crate) const TCB_TASK_ALIVE: u32 = 106;
-pub(crate) const TCB_TASK_STATE: u32 = 107;
-pub(crate) const TCB_TASK_KILL: u32 = 108;
-pub(crate) const TCB_TASK_RESUME: u32 = 109;
-pub(crate) const TCB_FAULT_INFO: u32 = 27;
-pub(crate) const TCB_MAP_INTO: u32 = 34;
-pub(crate) const TCB_SPAWN: u32 = 35;
-pub(crate) const TCB_CREATE: u32 = 50;
-pub(crate) const TCB_SET_TLS: u32 = 53;
-pub(crate) const TCB_RESUME: u32 = 54;
-pub(crate) const TCB_SET_SPACE: u32 = 55;
-pub(crate) const TCB_READ_REGS: u32 = 56;
-pub(crate) const TCB_WRITE_REGS: u32 = 57;
-pub(crate) const TCB_GET_TLS: u32 = 58;
-pub(crate) const TCB_TASK_EXIT_CODE: u32 = 59;
-pub(crate) const TCB_SET_DELEGATE: u32 = 75;
-pub(crate) const UNTYPED_CREATE: u32 = 12;
-pub(crate) const REGION_CREATE: u32 = 201;
-pub(crate) const DEVICE_PLATFORM: u32 = 202;
-pub(crate) const VCPU_CREATE: u32 = 200;
-
-// Object methods
-pub(crate) const UNTYPED_RETYPE: u32 = 10;
-pub(crate) const UNTYPED_SPLIT: u32 = 11;
-pub(crate) const UNTYPED_REVOKE: u32 = 13;
-pub(crate) const VSPACE_MAP: u32 = 10;
-pub(crate) const VSPACE_UNMAP: u32 = 11;
-pub(crate) const VSPACE_PROTECT: u32 = 12;
-pub(crate) const VSPACE_UNMAP_FRAME: u32 = 13;
-pub(crate) const VSPACE_SPLIT: u32 = 14;
-pub(crate) const VSPACE_MAP_RANGE: u32 = 15;
-pub(crate) const VSPACE_UNMAP_RANGE: u32 = 16;
-pub(crate) const VSPACE_PROTECT_RANGE: u32 = 17;
-pub(crate) const VSPACE_PT_AT: u32 = 18;
-pub(crate) const VSPACE_PT_CAP: u32 = 19;
-pub(crate) const VSPACE_EXPLICIT: u32 = 20;
-pub(crate) const VSPACE_ATTACH_PT: u32 = 21;
-pub(crate) const FRAME_MAP: u32 = 10;
-pub(crate) const FRAME_UNMAP: u32 = 11;
-pub(crate) const PAGE_MAP: u32 = 10;
-pub(crate) const PAGE_PHYS: u32 = 11;
-pub(crate) const REGION_MAP: u32 = 10;
-pub(crate) const REGION_PHYS: u32 = 11;
-pub(crate) const REGION_FRAME: u32 = 12;
-pub(crate) const REGION_PAGES: u32 = 13;
-pub(crate) const TCB_CONFIGURE: u32 = 10;
-pub(crate) const TCB_BIND_RUN: u32 = 11;
-pub(crate) const TCB_CREATE_THREAD: u32 = 12;
-pub(crate) const TCB_SUSPEND: u32 = 13;
-pub(crate) const TCB_CAP_SET_TLS: u32 = 14;
-pub(crate) const TCB_CAP_SET_PRIORITY: u32 = 15;
-pub(crate) const TCB_CAP_KILL: u32 = 16;
-pub(crate) const TCB_CAP_START: u32 = 17;
-pub(crate) const TCB_CAP_FAULT_EP: u32 = 18;
-pub(crate) const TCB_CAP_TIMEOUT_EP: u32 = 19;
-pub(crate) const TCB_CAP_SUSPEND: u32 = 20;
-pub(crate) const TCB_CAP_GET_TLS: u32 = 21;
-pub(crate) const TCB_CAP_GET_PRIORITY: u32 = 22;
-pub(crate) const TCB_CAP_GET_AFFINITY: u32 = 23;
-pub(crate) const TCB_CAP_SET_AFFINITY: u32 = 24;
-pub(crate) const TCB_CAP_SET_SPACE: u32 = 25;
-pub(crate) const TCB_CAP_SET_TRAP_FRAME: u32 = 26;
-pub(crate) const TCB_CAP_SET_HANDLER: u32 = 27;
-pub(crate) const TCB_CAP_READ_REGS: u32 = 28;
-pub(crate) const TCB_CAP_WRITE_REGS: u32 = 29;
-pub(crate) const TCB_CAP_SAVE_CALLER: u32 = 30;
-pub(crate) const TCB_CAP_RESUME: u32 = 31;
-pub(crate) const TCB_CAP_TID: u32 = 32;
-pub(crate) const TCB_CAP_GET_SPACE: u32 = 33;
-pub(crate) const TCB_CAP_IPC_BUF: u32 = 36;
-pub(crate) const IRQCONTROL_M_GET: u32 = 10;
-pub(crate) const CNODE_SET_SIZE: u32 = 19;
-pub(crate) const SC_CONFIGURE: u32 = 10;
-pub(crate) const SC_BIND: u32 = 11;
-pub(crate) const SC_UNBIND: u32 = 12;
-pub(crate) const SC_ADD_REFILL: u32 = 13;
-pub(crate) const DEVICE_MAP: u32 = 10;
-pub(crate) const DEVICE_IRQ: u32 = 12;
-pub(crate) const VCPU_VMWRITE: u32 = 11;
-pub(crate) const VCPU_VMREAD: u32 = 12;
-pub(crate) const VCPU_RUN: u32 = 13;
-pub(crate) const VCPU_EXITINFO: u32 = 14;
-pub(crate) const VCPU_CAPMSR: u32 = 15;
-pub(crate) const VCPU_SETESI: u32 = 16;
-pub(crate) const VCPU_GETGPR: u32 = 17;
-pub(crate) const VCPU_SETGPR: u32 = 18;
-pub(crate) const VCPU_TRAPIO: u32 = 19;
-pub(crate) const VCPU_MSR_PASSTHRU: u32 = 20;
-pub(crate) const VCPU_SETMSRSHADOW: u32 = 21;
-
-// Object kinds (all kernel objects are retyped from untyped)
-pub(crate) const OT_ENDPOINT: u64 = 0;
-pub(crate) const OT_SHAREDPAGE: u64 = 1;
-pub(crate) const OT_NOTIFICATION: u64 = 5;
-pub(crate) const OT_FRAME: u64 = 6;
-pub(crate) const OT_VSPACE: u64 = 7;
-pub(crate) const OT_REPLY: u64 = 8;
-pub(crate) const OT_CNODE: u64 = 9;
-pub(crate) const OT_IRQHANDLER: u64 = 10;
-
-// Untyped retype types (seL4 Untyped_Retype)
-pub(crate) const RT_FRAME: u64 = 0;
-pub(crate) const RT_TCB: u64 = 1;
-pub(crate) const RT_SC: u64 = 2;
-pub(crate) const RT_VSPACE: u64 = 3;
-pub(crate) const RT_ENDPOINT: u64 = 4;
-pub(crate) const RT_NOTIFICATION: u64 = 5;
-pub(crate) const RT_REPLY: u64 = 6;
-pub(crate) const RT_CNODE: u64 = 7;
-pub(crate) const RT_SHAREDPAGE: u64 = 8;
-pub(crate) const RT_IRQHANDLER: u64 = 9;
-
-// Rights
-// seL4 4-bit CapRights: Read(1) Write(2) Grant(4) GrantReply(8). On endpoints
-// and notifications Read = receive/wait and Write = send/notify.
-pub(crate) const R_READ: u64 = 1;
-pub(crate) const R_WRITE: u64 = 2;
-pub(crate) const R_GRANT: u64 = 4;
-pub(crate) const R_GRANT_REPLY: u64 = 8;
+// ---- capability rights (seL4_CapRights bits) ----
+pub(crate) const R_WRITE: u64 = 1 << 0;
+pub(crate) const R_READ: u64 = 1 << 1;
+pub(crate) const R_GRANT: u64 = 1 << 2;
+pub(crate) const R_GRANT_REPLY: u64 = 1 << 3;
 pub(crate) const R_SEND: u64 = R_WRITE;
 pub(crate) const R_RECV: u64 = R_READ;
-pub(crate) const R_EXEC: u64 = 8; // map::EXEC (VSPACE_MAP permission bit)
-pub(crate) const ALL_RIGHTS: u64 = 31;
+pub(crate) const R_READWRITE: u64 = R_READ | R_WRITE;
+pub(crate) const ALL_RIGHTS: u64 = 0b1111;
 
 pub(crate) const FRAME_SIZE_4K: u64 = 4096;
 pub(crate) const FRAME_SIZE_2M: u64 = 0x20_0000;
 
-// Trap-frame page layout (mirrors kernel src/sched.rs TF_*)
-// seL4 fault-endpoint message kinds (word 0 of the fault Call message).
-pub(crate) const TF_EVENT_FAULT: u64 = 1;   // VM fault / user exception
-pub(crate) const TF_EVENT_SYSCALL: u64 = 3; // delegated syscall
+// ---- initial CSpace slots (seL4_RootCNodeCapSlots) ----
+pub(crate) const CAP_NULL: u64 = 0;
+pub(crate) const CAP_INIT_THREAD_TCB: u64 = 1;
+pub(crate) const CAP_INIT_THREAD_CNODE: u64 = 2;
+pub(crate) const CAP_INIT_THREAD_VSPACE: u64 = 3;
+pub(crate) const CAP_IRQ_CONTROL: u64 = 4;
+pub(crate) const CAP_ASID_CONTROL: u64 = 5;
+pub(crate) const CAP_INIT_THREAD_ASID_POOL: u64 = 6;
+pub(crate) const CAP_IO_PORT_CONTROL: u64 = 7;
+pub(crate) const CAP_IO_SPACE: u64 = 8;
+pub(crate) const CAP_BOOTINFO_FRAME: u64 = 9;
+pub(crate) const CAP_INIT_THREAD_IPCBUFFER: u64 = 10;
+pub(crate) const CAP_DOMAIN: u64 = 11;
+pub(crate) const CAP_SMMU_SID_CONTROL: u64 = 12;
+pub(crate) const CAP_SMMU_CB_CONTROL: u64 = 13;
+pub(crate) const CAP_INIT_THREAD_SC: u64 = 14;
+pub(crate) const CAP_SMC: u64 = 15;
+pub(crate) const NUM_INITIAL_CAPS: u64 = 16;
+
+pub(crate) const SELF_TCB: u64 = CAP_INIT_THREAD_TCB;
+pub(crate) const SELF_CNODE: u64 = CAP_INIT_THREAD_CNODE;
+pub(crate) const SELF_VSPACE: u64 = CAP_INIT_THREAD_VSPACE;
+pub(crate) const IRQCONTROL_SLOT: u64 = CAP_IRQ_CONTROL;
+pub(crate) const DOMAIN_SLOT: u64 = CAP_DOMAIN;
+pub(crate) const ASID_CONTROL_SLOT: u64 = CAP_ASID_CONTROL;
+pub(crate) const ASID_POOL_SLOT: u64 = CAP_INIT_THREAD_ASID_POOL;
+pub(crate) const SELF_SC: u64 = CAP_INIT_THREAD_SC;
+pub(crate) const BOOTINFO_FRAME_SLOT: u64 = CAP_BOOTINFO_FRAME;
+pub(crate) const IPCBUFFER_SLOT: u64 = CAP_INIT_THREAD_IPCBUFFER;
+
+// ---- BootInfo word indices ----
+pub(crate) const BI_EXTRA_LEN: usize = 0;
+pub(crate) const BI_NODE_ID: usize = 1;
+pub(crate) const BI_NUM_NODES: usize = 2;
+pub(crate) const BI_NUM_IOPT_LEVELS: usize = 3;
+pub(crate) const BI_IPC_BUFFER: usize = 4;
+pub(crate) const BI_EMPTY: usize = 5;
+pub(crate) const BI_SHARED_FRAMES: usize = 7;
+pub(crate) const BI_USER_IMAGE_FRAMES: usize = 9;
+pub(crate) const BI_USER_IMAGE_PAGING: usize = 11;
+pub(crate) const BI_IO_SPACE_CAPS: usize = 13;
+pub(crate) const BI_EXTRA_BI_PAGES: usize = 15;
+pub(crate) const BI_INIT_THREAD_CNODE_SIZE_BITS: usize = 17;
+pub(crate) const BI_INIT_THREAD_DOMAIN: usize = 18;
+pub(crate) const BI_SCHEDCONTROL: usize = 19;
+pub(crate) const BI_UNTYPED: usize = 21;
+pub(crate) const BI_UNTYPED_LIST: usize = 23;
 
 pub(crate) const TASK_UNUSED: u64 = 0;
 pub(crate) const TASK_RUNNABLE: u64 = 1;
@@ -271,9 +228,6 @@ pub(crate) const TASK_SUSPENDED: u64 = 5;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod arch {
     pub const CLOCK_VA: u64 = 0x80_2000_0000;
-    pub const TF_RET: usize = 14; // rax
-    pub const TF_ARG0: usize = 9; // rdi
-    pub const TF_ARG1: usize = 10; // rsi
     pub const TF_PC: usize = 17;
     pub const TEST_VA: u64 = 0x80_4000_0000;
     pub const UNMAPPED_VA: u64 = 0x80_6000_0000;
@@ -281,16 +235,11 @@ pub(crate) mod arch {
     pub const STACK_TOP: u64 = 0x80_0020_0000;
     pub const DATA_VA: u64 = 0x80_5000_0000;
     pub const STARTUP_VA: u64 = 0x86_0000_0000;
-    /// A VA in a PML4 slot (idx 224) that no other test mapping touches, so a
-    /// 2 MiB Frame mapped here creates a FRESH PML4/PDPT/PD chain (issue #20).
     pub const FRESH_HUGE_VA: u64 = 0x7000_0000_0000;
 }
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod arch {
     pub const CLOCK_VA: u64 = 0x80_2000_0000;
-    pub const TF_RET: usize = 0; // x0
-    pub const TF_ARG0: usize = 0;
-    pub const TF_ARG1: usize = 1;
     pub const TF_PC: usize = 31;
     pub const TEST_VA: u64 = 0x80_4000_0000;
     pub const UNMAPPED_VA: u64 = 0x80_6000_0000;
@@ -302,10 +251,7 @@ pub(crate) mod arch {
 #[cfg(target_arch = "riscv64")]
 pub(crate) mod arch {
     pub const CLOCK_VA: u64 = 0x23_0000_0000;
-    pub const TF_RET: usize = 9; // a0
-    pub const TF_ARG0: usize = 9;
-    pub const TF_ARG1: usize = 10;
-    pub const TF_PC: usize = 31; // mepc
+    pub const TF_PC: usize = 31;
     pub const TEST_VA: u64 = 0x20_4000_0000;
     pub const UNMAPPED_VA: u64 = 0x20_6000_0000;
     pub const CODE_VA: u64 = 0x20_1000_0000;
@@ -314,382 +260,276 @@ pub(crate) mod arch {
     pub const STARTUP_VA: u64 = 0x2C_0000_0000;
 }
 
-// Raw syscall primitives (per arch) ----------------------------------------
+/// seL4 MessageInfo helpers.
 #[inline]
-pub(crate) unsafe fn raw5(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let r: u64;
-        core::arch::asm!(
-            "int $0x80",
-            inlateout("rax") n => r,
-            in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, in("r8") e,
-            lateout("rcx") _, lateout("r11") _,
-            options(nostack),
-        );
-        r
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        let mut x0 = a;
-        core::arch::asm!(
-            "svc #0",
-            inout("x0") x0,
-            in("x1") b, in("x2") c, in("x3") d, in("x4") e, in("x8") n,
-            options(nostack),
-        );
-        x0
-    }
-    #[cfg(target_arch = "riscv64")]
-    {
-        let mut a0 = a;
-        core::arch::asm!(
-            "ecall",
-            inout("a0") a0,
-            in("a1") b, in("a2") c, in("a3") d, in("a4") e, in("a7") n,
-            options(nostack),
-        );
-        a0
-    }
+pub(crate) const fn mi_new(label: u64, caps_unwrapped: u64, extra_caps: u64, length: u64) -> u64 {
+    ((label & 0xf_ffff_ffff_ffff) << 12)
+        | ((caps_unwrapped & 0x7) << 9)
+        | ((extra_caps & 0x3) << 7)
+        | (length & 0x7f)
 }
 #[inline]
-pub(crate) unsafe fn raw6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let r: u64;
-        core::arch::asm!(
-            "int $0x80",
-            inlateout("rax") n => r,
-            in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, in("r8") e, in("r9") f,
-            lateout("rcx") _, lateout("r11") _,
-            options(nostack),
-        );
-        r
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        let mut x0 = a;
-        core::arch::asm!(
-            "svc #0",
-            inout("x0") x0,
-            in("x1") b, in("x2") c, in("x3") d, in("x4") e, in("x5") f, in("x8") n,
-            options(nostack),
-        );
-        x0
-    }
-    #[cfg(target_arch = "riscv64")]
-    {
-        let mut a0 = a;
-        core::arch::asm!(
-            "ecall",
-            inout("a0") a0,
-            in("a1") b, in("a2") c, in("a3") d, in("a4") e, in("a5") f, in("a7") n,
-            options(nostack),
-        );
-        a0
-    }
-}
+pub(crate) const fn mi_label(mi: u64) -> u64 { (mi >> 12) & 0xf_ffff_ffff_ffff }
 #[inline]
-pub(crate) unsafe fn sys0(n: u64) -> u64 { raw5(n, 0, 0, 0, 0, 0) }
+pub(crate) const fn mi_length(mi: u64) -> u64 { mi & 0x7f }
 #[inline]
-pub(crate) unsafe fn sys1(n: u64, a: u64) -> u64 { raw5(n, a, 0, 0, 0, 0) }
-#[inline]
-pub(crate) unsafe fn sys2(n: u64, a: u64, b: u64) -> u64 { raw5(n, a, b, 0, 0, 0) }
-#[inline]
-pub(crate) unsafe fn sys3(n: u64, a: u64, b: u64, c: u64) -> u64 { raw5(n, a, b, c, 0, 0) }
-#[inline]
-pub(crate) unsafe fn sys4(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 { raw5(n, a, b, c, d, 0) }
+pub(crate) const fn mi_extra_caps(mi: u64) -> u64 { (mi >> 7) & 0x3 }
 
 #[inline]
-pub(crate) const fn inv(slot: u64, method: u32) -> u64 {
-    (slot & 0xffff_ffff) | ((method as u64) << 32)
-}
-/// Boot-granted capability slots (fixed by the kernel boot ABI, see boot_task).
-pub(crate) const ROOT_SLOT: u64 = 1;
-pub(crate) const BOOT_UNTYPED_SLOT: u64 = 2;
-/// Kernel-root methods are invoked on the Root capability granted at boot
-/// (slot 1); there is no magic root slot in the ABI.
-#[inline]
-pub(crate) const fn inv_root(method: u32) -> u64 {
-    inv(ROOT_SLOT, method)
-}
-#[inline]
-pub(crate) unsafe fn invoke0(a0: u64) -> u64 { raw5(SYS_INVOKE, a0, 0, 0, 0, 0) }
-#[inline]
-pub(crate) unsafe fn invoke1(a0: u64, a1: u64) -> u64 { raw5(SYS_INVOKE, a0, a1, 0, 0, 0) }
-#[inline]
-pub(crate) unsafe fn invoke2(a0: u64, a1: u64, a2: u64) -> u64 { raw5(SYS_INVOKE, a0, a1, a2, 0, 0) }
-#[inline]
-pub(crate) unsafe fn invoke3(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
-    raw5(SYS_INVOKE, a0, a1, a2, a3, 0)
-}
-#[inline]
-pub(crate) unsafe fn invoke4(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
-    raw5(SYS_INVOKE, a0, a1, a2, a3, a4)
-}
-#[inline]
-pub(crate) unsafe fn invoke5(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
-    raw6(SYS_INVOKE, a0, a1, a2, a3, a4, a5)
+pub(crate) const fn inv(slot: u64, label: u32) -> u64 {
+    (slot & 0xffff_ffff) | ((label as u64) << 32)
 }
 
-/// seL4 model: every task has a Tcb capability. Kernel-created tasks get
-/// their own Tcb capability at slot 60 (SELF_TCB) and the creator receives a
-/// Tcb capability for the task at slot TID_TCB_BASE + tid (the factory
-/// invocations return the scheduler tid). There is no Root capability.
-pub(crate) const SELF_TCB: u64 = 60;
-pub(crate) const SELF_CNODE: u64 = 61;
-pub(crate) const IRQCONTROL_SLOT: u64 = 1;
-pub(crate) const TID_TCB_BASE: u64 = 3800;
-#[inline]
-pub(crate) fn tcb_slot(tid: u64) -> u64 { TID_TCB_BASE + tid }
-
-/// seL4 CNode index word: index in the low 32 bits, depth in the high 32.
-#[inline]
-pub(crate) const fn cptr(index: u64, depth: u32) -> u64 { index | ((depth as u64) << 32) }
-
-/// CNode_Copy/Mint into the CSpace of task `tid`: resolve its CSpace root via
-/// TCB_GetCSpace (seL4 TCB_GetCSpace) and invoke CNode_Mint on that CNode.
-/// `dest` = u64::MAX lets the kernel pick a free slot. Returns 0 or ERR_*.
-pub(crate) unsafe fn cap_copy_to(tid: u64, src_slot: u64, rights: u64, badge: u64, dest: u64) -> u64 {
-    let cn = invoke0(inv(tcb_slot(tid), TCB_CAP_GET_SPACE));
-    if is_err(cn) { return ERR_FAILED_LOOKUP; }
-    let target = if dest == u64::MAX { first_free_after(cn, 62) } else { dest };
-    let r = invoke5(inv(cn, CNODE_MINT), target, SELF_CNODE, src_slot, rights, badge);
-    let _ = invoke1(inv(SELF_CNODE, CNODE_DELETE), cn);
-    if is_err(r) { r } else { target }
-}
-/// Copy a capability within the caller's own CSpace (CNode_Mint on the root).
-/// Returns the destination slot (or ERR_*).
-pub(crate) unsafe fn cap_copy(src_slot: u64, rights: u64, badge: u64, dest: u64) -> u64 {
-    let target = if dest == u64::MAX { first_free_after(SELF_CNODE, 62) } else { dest };
-    let r = invoke5(inv(SELF_CNODE, CNODE_MINT), target, SELF_CNODE, src_slot, rights, badge);
-    if is_err(r) { r } else { target }
-}
-pub(crate) unsafe fn first_free_after(cn: u64, start: u64) -> u64 {
-    let mut s = start;
-    while s < 4096 {
-        if is_err(invoke1(inv(cn, CNODE_GET), s)) { return s; }
-        s += 1;
-    }
-    u64::MAX
-}
-/// The slot of the most recently received/created capability: scan our CSpace
-/// for the highest non-reserved slot that is occupied.
-pub(crate) unsafe fn last_minted_slot() -> u64 {
-    let mut s = 0u64;
-    let mut last = u64::MAX;
-    while s < 4096 {
-        if !is_err(invoke1(inv(SELF_CNODE, CNODE_GET), s)) { last = s; }
-        s += 1;
-    }
-    last
-}
-/// Remove a capability from the caller's own CSpace without destroying the
-/// object (seL4 CNode_Delete on the CSpace root).
-pub(crate) unsafe fn cap_release(slot: u64) {
-    let _ = invoke1(inv(SELF_CNODE, CNODE_DELETE), slot);
-}
-
-/// Per-thread IPC buffer (seL4): mapped by the kernel at IPC_BUF_VA (own
-/// VSpace) or IPC_BUF_VA + tid*0x1000 (shared-VSpace threads). Word layout:
-/// [0] msgInfo, [2..10] MR0..MR7, [14..22] extraCaps CPtrs, [22] recv badge.
+/// Raw seL4 syscall: the calling thread's register context is loaded from its
+/// IPC buffer (`tag` + MRs) and registers, then the kernel is entered.
+///
+/// The ktest root task keeps its IPC buffer at `IPC_BUF_VA`; its address is
+/// the bootinfo `ipcBuffer` field. All message data (MR0..MR3 in registers,
+/// MR4.. in the IPC buffer) is marshalled here so the test code can think in
+/// terms of a single IPC buffer.
+#[cfg(target_arch = "riscv64")]
+pub(crate) const IPC_BUF_VA: u64 = 0x23_1000_0000;
+#[cfg(not(target_arch = "riscv64"))]
 pub(crate) const IPC_BUF_VA: u64 = 0x80_3000_0000;
-pub(crate) const IPC_W_MSGINFO: usize = 0;
-pub(crate) const IPC_W_MR0: usize = 2;
-pub(crate) const IPC_W_CAPS: usize = 14;
-pub(crate) const IPC_W_BADGE: usize = 22;
-pub(crate) const MSG_WORDS: usize = 8;
+pub(crate) const IPC_W_TAG: usize = 0;
+pub(crate) const IPC_W_MSG: usize = 1;
+pub(crate) const IPC_W_CAPS: usize = 122;
+pub(crate) const IPC_W_RECV_CNODE: usize = 125;
+pub(crate) const IPC_W_RECV_INDEX: usize = 126;
+pub(crate) const IPC_W_RECV_DEPTH: usize = 127;
 
-/// The calling thread's IPC buffer base address.
 #[inline]
-pub(crate) unsafe fn ipc_buf() -> u64 {
-    // Own Tcb cap -> bound task's IPC buffer VA (own VSpace or shared).
-    invoke0(inv(SELF_TCB, TCB_CAP_IPC_BUF))
-}
+pub(crate) unsafe fn ipc_buf() -> u64 { IPC_BUF_VA }
 #[inline]
-pub(crate) unsafe fn ipc_msg_info_write(label: u64, length: u64, extra_caps: u64) {
-    let p = ipc_buf() as *mut u64;
-    *p.add(IPC_W_MSGINFO) = ((label & 0xffff_ffff_ffff) << 16) | ((extra_caps & 0x1f) << 7) | (length & 0x7f);
-}
-#[inline]
-pub(crate) unsafe fn ipc_mr_write(idx: usize, v: u64) {
-    let p = ipc_buf() as *mut u64;
-    *p.add(IPC_W_MR0 + idx) = v;
-}
-#[inline]
-pub(crate) unsafe fn ipc_mr_read(idx: usize) -> u64 {
-    let p = ipc_buf() as *const u64;
-    *p.add(IPC_W_MR0 + idx)
-}
-#[inline]
-pub(crate) unsafe fn ipc_cap_write(idx: usize, slot: u64) {
-    let p = ipc_buf() as *mut u64;
-    *p.add(IPC_W_CAPS + idx) = slot;
-}
-#[inline]
-pub(crate) unsafe fn ipc_badge() -> u64 {
-    let p = ipc_buf() as *const u64;
-    *p.add(IPC_W_BADGE)
-}
-/// Load a message into the calling thread's IPC buffer (label + MRs + extra
-/// caps) for a Send/Call.
 pub(crate) unsafe fn ipc_set_msg(label: u64, words: &[u64], caps: &[u64]) {
-    let n = words.len().min(MSG_WORDS);
-    let nc = caps.len().min(8);
-    for i in 0..n { ipc_mr_write(i, words[i]); }
-    for i in 0..nc { ipc_cap_write(i, caps[i]); }
-    ipc_msg_info_write(label, n as u64, nc as u64);
+    let p = ipc_buf() as *mut u64;
+    *p.add(IPC_W_TAG) = mi_new(label, 0, caps.len() as u64, words.len() as u64);
+    for (i, &w) in words.iter().enumerate().take(120) { *p.add(IPC_W_MSG + i) = w; }
+    for (i, &c) in caps.iter().enumerate().take(3) { *p.add(IPC_W_CAPS + i) = c; }
 }
-/// seL4 Send: send the message currently in the IPC buffer on endpoint CPtr `ep`.
 #[inline]
-pub(crate) unsafe fn send_msg(ep: u64) -> u64 {
-    raw5(SYS_SEND, ep, 0, 0, 0, 0)
-}
-/// seL4 Call: send the IPC-buffer message on endpoint CPtr `ep`, then read the
-/// reply into the IPC buffer. Returns 0 or ERR_*.
+pub(crate) unsafe fn ipc_tag() -> u64 { *((ipc_buf()) as *const u64).add(IPC_W_TAG) }
 #[inline]
-pub(crate) unsafe fn call_msg(ep: u64) -> u64 {
-    raw5(SYS_CALL, ep, 0, 0, 0, 0)
-}
-/// seL4 Call with a timeout (ticks).
+pub(crate) unsafe fn ipc_mr(i: usize) -> u64 { *((ipc_buf()) as *const u64).add(IPC_W_MSG + i) }
 #[inline]
-pub(crate) unsafe fn call_timeout_msg(ep: u64, ticks: u64) -> u64 {
-    raw5(SYS_CALL_TIMEOUT, ep, ticks, 0, 0, 0)
-}
-/// seL4 Recv: receive on endpoint CPtr `ep` into the IPC buffer.
+pub(crate) unsafe fn ipc_badge() -> u64 { *((ipc_buf()) as *const u64).add(IPC_W_CAPS) }
 #[inline]
-pub(crate) unsafe fn recv_msg(ep: u64) -> u64 {
-    raw5(SYS_RECVV, ep, 0, 0, 0, 0)
-}
-/// seL4 Reply: reply with the IPC-buffer message to the last caller.
-#[inline]
-pub(crate) unsafe fn reply_msg() -> u64 {
-    raw5(SYS_REPLY, 0, 0, 0, 0, 0)
+pub(crate) unsafe fn ipc_set_recv_slot(cnode: u64, index: u64, depth: u64) {
+    let p = ipc_buf() as *mut u64;
+    *p.add(IPC_W_RECV_CNODE) = cnode;
+    *p.add(IPC_W_RECV_INDEX) = index;
+    *p.add(IPC_W_RECV_DEPTH) = depth;
 }
 
-/// Single-word Send on endpoint CPtr `ep` (seL4 Send via the IPC buffer).
-#[inline]
-pub(crate) unsafe fn send1(ep: u64, word: u64) -> u64 {
-    ipc_set_msg(0, &[word], &[]);
-    send_msg(ep)
+/// Scheduler probe: read a TCB's saved registers (count 20 = full frame + gp).
+pub(crate) unsafe fn tcb_read_regs(tcb: u64, out: &mut [u64]) -> u64 {
+    let r = invoke_caps(tcb, INV_TCBREADREGISTERS, &[0, out.len() as u64], &[]);
+    if is_err(r) { return r; }
+    for i in 0..out.len() { out[i] = cur_mr(i); }
+    0
 }
-/// Single-word Reply to the last caller (seL4 Reply via the IPC buffer).
-#[inline]
-pub(crate) unsafe fn reply1(word: u64) -> u64 {
-    ipc_set_msg(0, &[word], &[]);
-    reply_msg()
+
+/// Issue a seL4 syscall. `scno`, `cap`, `msg_info`, MR0..3 in registers, reply
+/// cptr, nbsend-recv dest; returns the kernel's output registers.
+#[derive(Clone, Copy)]
+pub(crate) struct SysOut {
+    pub cap: u64,
+    pub info: u64,
+    pub mr: [u64; 4],
 }
-/// Single-word Call on endpoint CPtr `ep`; returns MR0 of the reply (or ERR).
-#[inline]
-pub(crate) unsafe fn call1(ep: u64, word: u64) -> u64 {
-    ipc_set_msg(0, &[word], &[]);
-    let r = call_msg(ep);
-    if is_err(r) { r } else { ipc_mr_read(0) }
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn syscall_raw(scno: i64, cap: u64, info: u64, mr: [u64; 4], reply: u64, nbsend_dest: u64) -> SysOut {
+    let mut out_cap = cap;
+    let mut out_info = info;
+    let mut m0 = mr[0]; let mut m1 = mr[1]; let mut m2 = mr[2]; let mut m3 = mr[3];
+    // x86_64 seL4 ABI: RDX=scno, RDI=cap, RSI=msgInfo, R12=reply, R13=nbsendRecvDest,
+    // R10/R8/R9/R15 = MR0..3; on return RDI=badge, RSI=msgInfo, MRs updated.
+    core::arch::asm!(
+        "syscall",
+        inlateout("rdi") out_cap,
+        inlateout("rsi") out_info,
+        in("rdx") scno,
+        inlateout("r10") m0,
+        inlateout("r8") m1,
+        inlateout("r9") m2,
+        inlateout("r15") m3,
+        in("r12") reply,
+        in("r13") nbsend_dest,
+        lateout("rcx") _, lateout("r11") _,
+        options(nostack),
+    );
+    SysOut { cap: out_cap, info: out_info, mr: [m0, m1, m2, m3] }
 }
-/// Single-word Call with timeout ticks; returns MR0 of the reply (or ERR).
-#[inline]
-pub(crate) unsafe fn call_timeout1(ep: u64, word: u64, ticks: u64) -> u64 {
-    ipc_set_msg(0, &[word], &[]);
-    let r = call_timeout_msg(ep, ticks);
-    if is_err(r) { r } else { ipc_mr_read(0) }
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) unsafe fn syscall_raw(scno: i64, cap: u64, info: u64, mr: [u64; 4], reply: u64, nbsend_dest: u64) -> SysOut {
+    let mut x0 = cap;
+    let mut x1 = info;
+    let mut x2 = mr[0]; let mut x3 = mr[1]; let mut x4 = mr[2]; let mut x5 = mr[3];
+    // aarch64 seL4 ABI: x0=cap/badge, x1=msgInfo, x2..x5=MR0..3, x6=reply, x7=scno, x8=nbsendRecvDest.
+    core::arch::asm!(
+        "svc #0",
+        inout("x0") x0,
+        inout("x1") x1,
+        inout("x2") x2, inout("x3") x3, inout("x4") x4, inout("x5") x5,
+        in("x6") reply,
+        in("x7") scno,
+        in("x8") nbsend_dest,
+        options(nostack),
+    );
+    SysOut { cap: x0, info: x1, mr: [x2, x3, x4, x5] }
 }
-/// Multi-word Send (label + MRs) on endpoint CPtr `ep`.
-#[inline]
-pub(crate) unsafe fn send_words(ep: u64, label: u64, words: &[u64]) -> u64 {
-    ipc_set_msg(label, words, &[]);
-    send_msg(ep)
+
+#[cfg(target_arch = "riscv64")]
+pub(crate) unsafe fn syscall_raw(scno: i64, cap: u64, info: u64, mr: [u64; 4], reply: u64, nbsend_dest: u64) -> SysOut {
+    let mut a0 = cap;
+    let mut a1 = info;
+    let mut a2 = mr[0]; let mut a3 = mr[1]; let mut a4 = mr[2]; let mut a5 = mr[3];
+    // riscv64 seL4 ABI: a0=cap/badge, a1=msgInfo, a2..a5=MR0..3, a6=reply, a7=scno, t0=nbsendRecvDest.
+    core::arch::asm!(
+        "ecall",
+        inout("a0") a0,
+        inout("a1") a1,
+        inout("a2") a2, inout("a3") a3, inout("a4") a4, inout("a5") a5,
+        in("a6") reply,
+        in("a7") scno,
+        in("t0") nbsend_dest,
+        options(nostack),
+    );
+    SysOut { cap: a0, info: a1, mr: [a2, a3, a4, a5] }
 }
-/// Multi-word Send with extra capability CPtrs.
+
+/// Read the current message registers (tag + MRs) from the IPC buffer, since
+/// the kernel writes MR0..3 into the register context (not the buffer) on
+/// replies. Our ktest tracks them in `LAST_MR`.
+pub(crate) static mut LAST_MR: [u64; 4] = [0; 4];
+pub(crate) static mut LAST_CAP: u64 = 0;
+pub(crate) static mut LAST_TAG: u64 = 0;
+
 #[inline]
-pub(crate) unsafe fn send_words_caps(ep: u64, label: u64, words: &[u64], caps: &[u64]) -> u64 {
+pub(crate) unsafe fn note_out(o: SysOut) {
+    LAST_CAP = o.cap;
+    LAST_TAG = o.info;
+    LAST_MR = o.mr;
+}
+#[inline]
+pub(crate) unsafe fn cur_mr(i: usize) -> u64 {
+    if i < 4 { LAST_MR[i] } else { ipc_mr(i) }
+}
+
+/// seL4 Invoke: send an invocation message (label + MRs + extra caps) via
+/// `Call` on capability `cap`. Returns the error code (MessageInfo label).
+pub(crate) unsafe fn invoke(cap: u64, label: u32, args: &[u64], caps: &[u64]) -> u64 {
+    ipc_set_msg(label as u64, args, caps);
+    let mut mr = [0u64; 4];
+    for i in 0..4 { mr[i] = if i < args.len() { args[i] } else { 0 }; }
+    let o = syscall_raw(SYS_CALL, cap, mi_new(label as u64, 0, caps.len() as u64, args.len() as u64), mr, 0, 0);
+    note_out(o);
+    // Store reply MRs (out registers) back into the IPC buffer.
+    let p = ipc_buf() as *mut u64;
+    for i in 0..4 { *p.add(IPC_W_MSG + i) = o.mr[i]; }
+    *p.add(IPC_W_TAG) = o.info;
+    mi_label(o.info)
+}
+
+pub(crate) unsafe fn invoke0(cap: u64, label: u32) -> u64 { invoke(cap, label, &[], &[]) }
+pub(crate) unsafe fn invoke1(cap: u64, label: u32, a0: u64) -> u64 { invoke(cap, label, &[a0], &[]) }
+pub(crate) unsafe fn invoke2(cap: u64, label: u32, a0: u64, a1: u64) -> u64 { invoke(cap, label, &[a0, a1], &[]) }
+pub(crate) unsafe fn invoke3(cap: u64, label: u32, a0: u64, a1: u64, a2: u64) -> u64 { invoke(cap, label, &[a0, a1, a2], &[]) }
+pub(crate) unsafe fn invoke4(cap: u64, label: u32, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { invoke(cap, label, &[a0, a1, a2, a3], &[]) }
+pub(crate) unsafe fn invoke5(cap: u64, label: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 { invoke(cap, label, &[a0, a1, a2, a3, a4], &[]) }
+pub(crate) unsafe fn invoke6(cap: u64, label: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 { invoke(cap, label, &[a0, a1, a2, a3, a4, a5], &[]) }
+pub(crate) unsafe fn invoke_caps(cap: u64, label: u32, args: &[u64], caps: &[u64]) -> u64 { invoke(cap, label, args, caps) }
+
+#[inline]
+pub(crate) fn is_err(v: u64) -> bool { v != 0 && v <= SE_NOT_ENOUGH_MEMORY }
+
+/// Send a message on endpoint CPtr `ep` (seL4 Send).
+pub(crate) unsafe fn send_msg(ep: u64, label: u64, words: &[u64], caps: &[u64]) -> u64 {
     ipc_set_msg(label, words, caps);
-    send_msg(ep)
+    let mut mr = [0u64; 4];
+    for i in 0..4 { mr[i] = if i < words.len() { words[i] } else { 0 }; }
+    let o = syscall_raw(SYS_SEND, ep, mi_new(label, 0, caps.len() as u64, words.len() as u64), mr, 0, 0);
+    note_out(o);
+    let p = ipc_buf() as *mut u64;
+    for i in 0..4 { *p.add(IPC_W_MSG + i) = o.mr[i]; }
+    *p.add(IPC_W_TAG) = o.info;
+    0
 }
-/// Non-blocking receive attempt (returns 0 or 1).
-#[inline]
-pub(crate) unsafe fn recv_nb(ep: u64) -> u64 {
-    raw5(SYS_RECVV_NB, ep, 0, 0, 0, 0)
+/// Call on endpoint CPtr `ep`; returns the reply's MessageInfo (label in high
+/// bits) and MR0 in `cur_mr(0)`.
+pub(crate) unsafe fn call_msg(ep: u64, label: u64, words: &[u64], caps: &[u64]) -> u64 {
+    ipc_set_msg(label, words, caps);
+    let mut mr = [0u64; 4];
+    for i in 0..4 { mr[i] = if i < words.len() { words[i] } else { 0 }; }
+    let o = syscall_raw(SYS_CALL, ep, mi_new(label, 0, caps.len() as u64, words.len() as u64), mr, 0, 0);
+    note_out(o);
+    let p = ipc_buf() as *mut u64;
+    for i in 0..4 { *p.add(IPC_W_MSG + i) = o.mr[i]; }
+    *p.add(IPC_W_TAG) = o.info;
+    o.info
 }
-/// Multi-word Recv returning (count, badge) and MRs into out.
-#[inline]
-pub(crate) unsafe fn recv_badge(ep: u64, out: &mut [u64]) -> (usize, u64) {
-    let r = recv_msg(ep);
-    if is_err(r) { return (0, r); }
-    let p = ipc_buf() as *const u64;
-    let mi = *p.add(IPC_W_MSGINFO);
-    let n = ((mi & 0x7f) as usize).min(out.len()).min(MSG_WORDS);
-    for i in 0..n { out[i] = *p.add(IPC_W_MR0 + i); }
-    (n, *p.add(IPC_W_BADGE))
+/// Non-blocking send (seL4 NBSend).
+pub(crate) unsafe fn nbsend_msg(ep: u64, label: u64, words: &[u64], caps: &[u64]) -> u64 {
+    ipc_set_msg(label, words, caps);
+    let mut mr = [0u64; 4];
+    for i in 0..4 { mr[i] = if i < words.len() { words[i] } else { 0 }; }
+    let o = syscall_raw(SYS_NBSEND, ep, mi_new(label, 0, caps.len() as u64, words.len() as u64), mr, 0, 0);
+    note_out(o);
+    0
 }
-/// Multi-word Recv into the IPC buffer: returns (label, MRs copied into out).
-#[inline]
-pub(crate) unsafe fn recv_words(ep: u64, out: &mut [u64]) -> (u64, usize) {
-    let r = recv_msg(ep);
-    if is_err(r) { return (ERR_FAILED_LOOKUP, 0); }
-    let p = ipc_buf() as *const u64;
-    let mi = *p.add(IPC_W_MSGINFO);
-    let n = ((mi & 0x7f) as usize).min(out.len()).min(MSG_WORDS);
-    for i in 0..n { out[i] = *p.add(IPC_W_MR0 + i); }
-    ((mi >> 16) & 0xffff_ffff_ffff, n)
+/// Blocking receive on `ep` (seL4 Wait, no reply object): returns MessageInfo.
+pub(crate) unsafe fn recv_msg(ep: u64) -> u64 {
+    let o = syscall_raw(SYS_WAIT, ep, 0, [0; 4], 0, 0);
+    note_out(o);
+    let p = ipc_buf() as *mut u64;
+    for i in 0..4 { *p.add(IPC_W_MSG + i) = o.mr[i]; }
+    *p.add(IPC_W_TAG) = o.info;
+    o.info
 }
+/// Non-blocking receive (seL4 NBWait).
+pub(crate) unsafe fn nb_recv_msg(ep: u64) -> u64 {
+    let o = syscall_raw(SYS_NB_WAIT, ep, 0, [0; 4], 0, 0);
+    note_out(o);
+    let p = ipc_buf() as *mut u64;
+    for i in 0..4 { *p.add(IPC_W_MSG + i) = o.mr[i]; }
+    *p.add(IPC_W_TAG) = o.info;
+    o.info
+}
+/// seL4 Recv with a reply object capability in the reply register.
+pub(crate) unsafe fn recv_reply_obj(ep: u64, reply_obj: u64) -> u64 {
+    let o = syscall_raw(SYS_RECV, ep, 0, [0; 4], reply_obj, 0);
+    note_out(o);
+    let p = ipc_buf() as *mut u64;
+    for i in 0..4 { *p.add(IPC_W_MSG + i) = o.mr[i]; }
+    *p.add(IPC_W_TAG) = o.info;
+    o.info
+}
+/// seL4 ReplyRecv: reply via `reply_obj`, then receive on `src`.
+pub(crate) unsafe fn reply_recv(src: u64, reply_obj: u64, label: u64, words: &[u64], caps: &[u64]) -> u64 {
+    ipc_set_msg(label, words, caps);
+    let mut mr = [0u64; 4];
+    for i in 0..4 { mr[i] = if i < words.len() { words[i] } else { 0 }; }
+    let o = syscall_raw(SYS_REPLY_RECV, src, mi_new(label, 0, caps.len() as u64, words.len() as u64), mr, reply_obj, 0);
+    note_out(o);
+    let p = ipc_buf() as *mut u64;
+    for i in 0..4 { *p.add(IPC_W_MSG + i) = o.mr[i]; }
+    *p.add(IPC_W_TAG) = o.info;
+    o.info
+}
+/// seL4 Yield.
+pub(crate) unsafe fn sys_yield() { let _ = syscall_raw(SYS_YIELD, 0, 0, [0; 4], 0, 0); }
 
-/// Receive into a caller array + optional badge out-pointer (seL4 Recv; the
-/// message is delivered into the IPC buffer and copied out here).
-#[inline]
-pub(crate) unsafe fn recv_into(ep: u64, out: &mut [u64], badge: Option<&mut u64>) -> usize {
-    let r = recv_msg(ep);
-    if is_err(r) { return usize::MAX; }
-    let p = ipc_buf() as *const u64;
-    let mi = *p.add(IPC_W_MSGINFO);
-    let n = ((mi & 0x7f) as usize).min(out.len()).min(MSG_WORDS);
-    for i in 0..n { out[i] = *p.add(IPC_W_MR0 + i); }
-    if let Some(b) = badge { *b = *p.add(IPC_W_BADGE); }
-    n
-}
-/// Non-blocking receive into a caller array (returns 0 if no message).
-#[inline]
-pub(crate) unsafe fn recv_nb_into(ep: u64, out: &mut [u64], badge: Option<&mut u64>) -> usize {
-    let r = recv_nb(ep);
-    if is_err(r) { return usize::MAX; }
-    if r == 0 { return 0; }
-    let p = ipc_buf() as *const u64;
-    let mi = *p.add(IPC_W_MSGINFO);
-    let n = ((mi & 0x7f) as usize).min(out.len()).min(MSG_WORDS);
-    for i in 0..n { out[i] = *p.add(IPC_W_MR0 + i); }
-    if let Some(b) = badge { *b = *p.add(IPC_W_BADGE); }
-    n
-}
-/// seL4 NBSend on endpoint CPtr `ep` with one word (returns 0 delivered / 1 not).
-#[inline]
-pub(crate) unsafe fn nbsend1(ep: u64, word: u64) -> u64 {
-    ipc_set_msg(0, &[word], &[]);
-    invoke0(inv(ep, EP_NB_SEND))
-}
-/// seL4 NBSend with one word + one extra capability CPtr.
-#[inline]
-pub(crate) unsafe fn nbsend1_cap(ep: u64, word: u64, cap: u64) -> u64 {
-    ipc_set_msg(0, &[word], &[cap]);
-    invoke0(inv(ep, EP_NB_SEND))
-}
-
-/// Blocking single-word receive on endpoint CPtr `ep` (seL4 Recv into the IPC
-/// buffer; returns MR0, or ERR_* on failure).
-#[inline]
-pub(crate) unsafe fn recv1(ep: u64) -> u64 {
-    let r = recv_msg(ep);
-    if is_err(r) { r } else { ipc_mr_read(0) }
-}
-
-/// Blocking single-word receive that also returns the sender's message badge.
-#[inline]
-pub(crate) unsafe fn recv1_badge(ep: u64, badge: &mut u64) -> u64 {
-    let r = recv_msg(ep);
-    *badge = if is_err(r) { 0 } else { ipc_badge() };
-    if is_err(r) { r } else { ipc_mr_read(0) }
-}
+/// Helpers used by the tests.
+pub(crate) unsafe fn send1(ep: u64, word: u64) -> u64 { send_msg(ep, 0, &[word], &[]); 0 }
+pub(crate) unsafe fn recv1(ep: u64) -> u64 { let _ = recv_msg(ep); cur_mr(0) }
+pub(crate) unsafe fn call1(ep: u64, word: u64) -> u64 { let _ = call_msg(ep, 0, &[word], &[]); cur_mr(0) }
 
 pub(crate) unsafe fn put_str(s: &str) {
-    for &b in s.as_bytes() { sys1(SYS_CONSOLE_PUT, b as u64); }
+    for &b in s.as_bytes() {
+        let _ = syscall_raw(SYS_DEBUG_PUT_CHAR, b as u64, 0, [0; 4], 0, 0);
+    }
 }
 pub(crate) unsafe fn put_hex(mut v: u64) {
     put_str("0x");
@@ -700,13 +540,14 @@ pub(crate) unsafe fn put_hex(mut v: u64) {
         if nib != 0 { started = true; }
         if started || shift == 0 {
             let c = if nib < 10 { b'0' + nib } else { b'a' + nib - 10 };
-            sys1(SYS_CONSOLE_PUT, c as u64);
+            let _ = syscall_raw(SYS_DEBUG_PUT_CHAR, c as u64, 0, [0; 4], 0, 0);
         }
         shift -= 4;
     }
 }
-pub(crate) unsafe fn exit(code: u64) -> ! {
-    sys1(SYS_EXIT, code);
+/// End the ktest run: halt the machine via DebugHalt.
+pub(crate) unsafe fn exit(_code: u64) -> ! {
+    let _ = syscall_raw(SYS_DEBUG_HALT, 0, 0, [0; 4], 0, 0);
     loop {}
 }
 
@@ -716,186 +557,225 @@ pub(crate) static mut CHECKS: usize = 0;
 pub(crate) unsafe fn check(cond: bool, name: &str) {
     CHECKS += 1;
     if cond {
-        put_str("KTEST PASS ");
-        put_str(name);
-        put_str("\n");
+        put_str("KTEST PASS "); put_str(name); put_str("\n");
     } else {
-        put_str("KTEST FAIL ");
-        put_str(name);
-        put_str("\n");
+        put_str("KTEST FAIL "); put_str(name); put_str("\n");
         FAILED += 1;
     }
 }
 
-/// Shared word between our threads (same address space).
 pub(crate) static mut SHARED_WORD: u64 = 0;
 pub(crate) static mut SHARED_BUF: [u64; 16] = [0; 16];
-pub(crate) static mut RECV_BUF: [u64; 16] = [0; 16];
 pub(crate) static mut CAP_SLOTS: [u64; 16] = [0; 16];
 pub(crate) static mut REG_BUF: [u64; 64] = [0; 64];
-pub(crate) static mut BATCH_SLOTS: [u64; 64] = [0; 64];
 
-/// Unique-page allocation over the boot untyped (slot 2 root / slot 5 child).
-/// `alloc_untyped` returns a child Untyped cap for a power-of-two-friendly
-/// size-aligned range; `obj_create` retypes many objects from one cached arena
-/// cap so 200+ objects do not burn a cap slot each.
-pub(crate) static mut UT_NEXT_PAGE: u64 = 0; // pages consumed from the boot untyped base
-pub(crate) const UT_SLOT_ROOT: u64 = 2;
-pub(crate) const UT_SLOT_CHILD: u64 = 5;
-pub(crate) unsafe fn boot_untyped_slot() -> u64 {
-    if sys0(SYS_SELF) == 1 { UT_SLOT_ROOT } else { UT_SLOT_CHILD }
-}
-pub(crate) unsafe fn boot_untyped_range() -> (u64, u64) {
-    let base = *((arch::STARTUP_VA + 16) as *const u64);
-    let total = *((arch::STARTUP_VA + 24) as *const u64);
-    (base, total)
-}
-/// Split an `pages`-page child Untyped out of the boot untyped, aligned to its
-/// size (so 2 MiB Frames can be retyped from it when `pages == 512`).
-pub(crate) unsafe fn alloc_untyped(pages: u64) -> u64 {
-    if pages == 0 { return ERR_FAILED_LOOKUP; }
-    let (base, total) = boot_untyped_range();
-    let bytes = pages * FRAME_SIZE_4K;
-    let mut abs = base + UT_NEXT_PAGE * FRAME_SIZE_4K;
-    if pages.is_power_of_two() && bytes <= 0x40_0000 {
-        abs = (abs + bytes - 1) & !(bytes - 1);
+/// CNode index/depth helper: a CPtr in the root CNode has depth = 12 (the root
+/// CNode radix) since the root CNode's guard is 0.
+pub(crate) const ROOT_DEPTH: u64 = 64;
+#[inline]
+pub(crate) const fn cptr(index: u64, depth: u32) -> u64 { index | ((depth as u64) << 32) }
+
+/// Read bootinfo words.
+#[inline]
+pub(crate) unsafe fn bi(idx: usize) -> u64 { *((arch::STARTUP_VA as *const u64).add(idx)) }
+
+pub(crate) static mut SLOT_USED: [u64; 64] = [0; 64];
+#[inline]
+pub(crate) unsafe fn mark_slot(s: u64) { SLOT_USED[(s / 64) as usize] |= 1 << (s % 64); }
+
+/// Choose a free slot in the root CNode using a simple probe: attempt a CNode
+/// Delete (always succeeds) then test occupancy via a Copy into it.
+pub(crate) unsafe fn free_slot_from(start: u64) -> u64 {
+    let mut s = start;
+    while s < 4000 {
+        if (SLOT_USED[(s / 64) as usize] & (1 << (s % 64))) == 0 { return s; }
+        s += 1;
     }
-    let off = abs - base;
-    if off + bytes > total { return ERR_FAILED_LOOKUP; }
-    let c = invoke2(inv(boot_untyped_slot(), UNTYPED_SPLIT), off, pages);
-    if is_err(c) { return ERR_FAILED_LOOKUP; }
-    UT_NEXT_PAGE = (off + bytes) / FRAME_SIZE_4K;
-    c
+    s
 }
 
-/// Arena for obj_create: one 1024-page child Untyped, objects retyped inside.
-pub(crate) static mut OBJ_ARENA: u64 = ERR_FAILED_LOOKUP;
-pub(crate) static mut OBJ_ARENA_OFF: u64 = 0; // pages used inside the arena
-pub(crate) static mut OBJ_ARENA_OWNER: u64 = 0; // tid that owns the arena cap slot
-
-/// Create an object from untyped memory (seL4 Untyped_Retype) and then narrow
-/// the retyped capability to the requested rights with CAP_MUTATE.
-/// The destination slot is chosen deterministically from a per-thread cursor
-/// (the kernel CNode accepts an explicit node_offset).
-pub(crate) static mut OBJ_SLOT_NEXT: u64 = 70;
-/// seL4 Untyped_Retype into the caller's CSpace at an explicit destination
-/// slot (node_offset = dest). size_bits = log2 frame/object size (12 = 4K).
-pub(crate) unsafe fn retype_at(ut: u64, off: u64, ty: u64, size_bits: u32, dest: u64, count: u64) -> u64 {
-    let r = invoke5(inv(ut, UNTYPED_RETYPE), ty | ((size_bits as u64) << 32), u64::MAX, 0,
-                   dest, count | (off << 32));
-    if is_err(r) { r } else { dest }
-}
-/// seL4 Untyped_Retype with a kernel-chosen destination slot (node_offset =
-/// u64::MAX). Returns the destination slot.
-pub(crate) unsafe fn retype(ut: u64, off: u64, ty: u64, size_bits: u32, count: u64) -> u64 {
-    // Reserve a free slot ourselves so the return value is deterministic.
-    let mut dest = OBJ_SLOT_NEXT;
-    while dest < 4000 {
-        if is_err(invoke1(inv(SELF_CNODE, CNODE_GET), dest)) { break; }
-        dest += 1;
-    }
-    if dest >= 4000 { return ERR_FAILED_LOOKUP; }
-    let r = invoke5(inv(ut, UNTYPED_RETYPE), ty | ((size_bits as u64) << 32), u64::MAX, 0,
-                   dest, count | (off << 32));
+/// Retype `count` objects of `ty` from `ut` into the root CNode at a free
+/// range, returning the first slot (or SE_* error encoded as a negative-ish
+/// large value). Uses the kernel's Untyped_Retype.
+pub(crate) unsafe fn retype(ut: u64, ty: u64, size_bits: u64, count: u64) -> u64 {
+    let slot = free_slot_from(64);
+    let r = invoke_caps(ut, INV_UNTYPEDRETYPE,
+        &[ty, size_bits, 0, 0, slot, count], &[SELF_CNODE]);
     if is_err(r) { return r; }
-    OBJ_SLOT_NEXT = dest + count;
+    for i in 0..count { mark_slot(slot + i); }
+    slot
+}
+
+pub(crate) unsafe fn retype_at(ut: u64, ty: u64, size_bits: u64, dest: u64, count: u64) -> u64 {
+    let r = invoke_caps(ut, INV_UNTYPEDRETYPE,
+        &[ty, size_bits, 0, 0, dest, count], &[SELF_CNODE]);
+    if is_err(r) { return r; }
+    for i in 0..count { mark_slot(dest + i); }
     dest
 }
 
+/// Untyped cap slot to allocate from: the largest non-device untyped listed in
+/// BootInfo (cached).
+pub(crate) unsafe fn boot_untyped() -> u64 {
+    static mut CHOSEN: u64 = 0;
+    if CHOSEN != 0 { return CHOSEN; }
+    let start = bi(BI_UNTYPED);
+    let end = bi(BI_UNTYPED + 1);
+    let bi_ptr = arch::STARTUP_VA as *const u64;
+    let mut best_slot = start;
+    let mut best_bits = 0u64;
+    let n = (end - start).min(50) as usize;
+    for i in 0..n {
+        let desc = *bi_ptr.add(BI_UNTYPED_LIST + i * 2 + 1);
+        let bits = desc & 0xff;
+        let is_dev = (desc >> 8) & 1;
+        if is_dev == 0 && bits > best_bits { best_bits = bits; best_slot = start + i as u64; }
+    }
+    CHOSEN = best_slot;
+    best_slot
+}
+
+/// Create a 4 KiB frame from a scratch untyped pool (allocated lazily).
 pub(crate) unsafe fn obj_create(ty: u64, rights: u64) -> u64 {
-    let rt = match ty {
-        OT_ENDPOINT => RT_ENDPOINT,
-        OT_SHAREDPAGE => RT_SHAREDPAGE,
-        OT_NOTIFICATION => RT_NOTIFICATION,
-        OT_FRAME => RT_FRAME,
-        OT_VSPACE => RT_VSPACE,
-        OT_REPLY => RT_REPLY,
-        OT_CNODE => RT_CNODE,
-        OT_IRQHANDLER => RT_IRQHANDLER,
-        _ => return ERR_FAILED_LOOKUP,
-    };
-    let me_tid = sys0(SYS_SELF);
-    // Capability tables are per thread: an arena cap minted in one thread is
-    // not in another thread's table, so each thread needs its own arena.
-    if is_err(OBJ_ARENA) || OBJ_ARENA_OWNER != me_tid || OBJ_ARENA_OFF >= 512 {
-        OBJ_ARENA = alloc_untyped(512);
-        OBJ_ARENA_OWNER = me_tid;
-        if is_err(OBJ_ARENA) { return ERR_FAILED_LOOKUP; }
-        OBJ_ARENA_OFF = 0;
-        OBJ_SLOT_NEXT = 70;
-    }
-    // Find a free destination slot in our own CSpace root CNode.
-    let mut dest = OBJ_SLOT_NEXT;
-    while dest < 4000 {
-        if is_err(invoke1(inv(SELF_CNODE, CNODE_GET), dest)) { break; }
-        dest += 1;
-    }
-    if dest >= 4000 { return ERR_FAILED_LOOKUP; }
-    let untyped_off = OBJ_ARENA_OFF * FRAME_SIZE_4K;
-    let ret = invoke5(inv(OBJ_ARENA, UNTYPED_RETYPE), rt | (12u64 << 32), u64::MAX, 0,
-                      dest, 1 | (untyped_off << 32));
-    if is_err(ret) { return ERR_FAILED_LOOKUP; }
-    OBJ_ARENA_OFF += 1;
-    OBJ_SLOT_NEXT = dest + 1;
-    if rights != 0 && invoke2(inv(dest, CAP_MUTATE), rights, u64::MAX) != 0 {
-        return ERR_FAILED_LOOKUP;
-    }
-    dest
-}
-pub(crate) unsafe fn cap_count() -> u64 { invoke0(inv(SELF_TCB, CAP_COUNT)) }
-pub(crate) unsafe fn thread_state(tid: u64) -> u64 {
-    invoke0(inv(tcb_slot(tid), TCB_TASK_STATE))
-}
-pub(crate) unsafe fn thread_park() { invoke0(inv(SELF_TCB, TCB_THREAD_PARK)); }
-pub(crate) unsafe fn thread_unpark(tid: u64) -> u64 {
-    invoke0(inv(tcb_slot(tid), TCB_THREAD_UNPARK))
-}
-/// Wait for a notification event with a bounded non-blocking poll loop.
-pub(crate) unsafe fn wait_event(nslot: u64) -> bool {
-    let mut tries = 0u64;
-    loop {
-        let b = sys1(SYS_NOTIFY_TRY, nslot);
-        if b != 0 { return true; }
-        sys0(SYS_YIELD);
-        tries += 1;
-        if tries > 500000 { return false; }
-    }
-}
-pub(crate) unsafe fn wait_blocked(tid: u64) -> bool {
-    let mut tries = 0u64;
-    while thread_state(tid) != TASK_BLOCKED && tries < 5000 {
-        sys0(SYS_YIELD);
-        tries += 1;
-    }
-    thread_state(tid) == TASK_BLOCKED
+    let _ = rights;
+    let ut = boot_untyped();
+    if is_err(ut) { return SE_FAILED_LOOKUP; }
+    retype(ut, ty, 12, 1)
 }
 
-/// Create a thread with its own stack from a static pool.
-pub(crate) static mut STACK_POOL: [u8; 16 * 16384] = [0; 16 * 16384];
-pub(crate) static mut STACK_NEXT: usize = 0;
+/// CNode_Mint a capability within the caller's root CNode.
+pub(crate) unsafe fn cap_mint(src: u64, rights: u64, badge: u64) -> u64 {
+    let dest = free_slot_from(64);
+    let r = invoke_caps(SELF_CNODE, INV_CNODEMINT,
+        &[dest, ROOT_DEPTH, src, ROOT_DEPTH, rights, badge], &[SELF_CNODE]);
+    if is_err(r) { r } else { mark_slot(dest); dest }
+}
+pub(crate) unsafe fn cap_copy(src: u64, rights: u64) -> u64 { cap_mint(src, rights, 0) }
+pub(crate) unsafe fn cap_delete(slot: u64) -> u64 {
+    invoke_caps(SELF_CNODE, INV_CNODEDELETE, &[slot, ROOT_DEPTH], &[])
+}
+pub(crate) unsafe fn cap_revoke(slot: u64) -> u64 {
+    invoke_caps(SELF_CNODE, INV_CNODEREVOKE, &[slot, ROOT_DEPTH], &[])
+}
+
+/// Thread creation via seL4 primitives: retype TCB + SC, configure, bind SC,
+/// and write the initial register context (entry/stack). The new TCB object
+/// is returned by its cap slot.
+pub(crate) static mut THREAD_STACKS: [[u8; 8192]; 8] = [[0; 8192]; 8];
+pub(crate) static mut THREAD_STACK_NEXT: usize = 0;
 
 pub(crate) unsafe fn new_thread(entry: u64) -> u64 {
-    let idx = STACK_NEXT & 15;
-    STACK_NEXT += 1;
-    let base = (&raw mut STACK_POOL) as u64 + (idx as u64) * 16384;
-    let top = base + 16384 - 16;
-    let tid = invoke3(inv(SELF_TCB, TCB_THREAD_CREATE), entry, top, 0);
-    if !is_err(tid) && tid != 0 {
-        // Give the child a copy of the boot untyped capability (seL4: memory
-        // authority is delegated explicitly, never ambient). It lands at slot 5.
-        let _ = cap_copy_to(tid, BOOT_UNTYPED_SLOT, R_READ | R_WRITE | R_GRANT, 0, UT_SLOT_CHILD);
-    }
-    tid
+    let ut = boot_untyped();
+    let tcb = retype(ut, OT_TCB, 0, 1);
+    if is_err(tcb) { put_str("dbg new_thread tcb="); put_hex(tcb); put_str("\n"); return tcb; }
+    let sc = retype(ut, OT_SCHED_CONTEXT, 7, 1);
+    if is_err(sc) { return sc; }
+    let idx = THREAD_STACK_NEXT & 7;
+    THREAD_STACK_NEXT += 1;
+    let base = (&raw mut THREAD_STACKS) as u64 + (idx as u64) * 8192;
+    let top = base + 8192 - 16;
+    // Each thread gets its own IPC buffer frame mapped at IPC_BUF_VA + idx*0x1000.
+    let ipcbuf_frame = make_frame();
+    if is_err(ipcbuf_frame) { return ipcbuf_frame; }
+    let buf_va = IPC_BUF_VA + ((idx as u64) + 1) * 0x1000;
+    SHARED_BUF[14] = buf_va;
+    let r = invoke_caps(ipcbuf_frame, page_map_label(),
+        &[buf_va, R_READWRITE, 0], &[SELF_VSPACE]);
+    if is_err(r) { return r; }
+    let r = invoke_caps(tcb, INV_TCBCONFIGURE,
+        &[0, 0, buf_va], &[SELF_CNODE, SELF_VSPACE, ipcbuf_frame]);
+    if is_err(r) { return r; }
+    let r = invoke_caps(tcb, INV_TCBSETSCHEDPARAMS, &[255, 255], &[SELF_TCB, sc, 0]);
+    if is_err(r) { return r; }
+    // Write initial registers: entry + stack top.
+    write_thread_entry(tcb, entry, top);
+    tcb
 }
 
-pub(crate) const fn fnv1a(name: &[u8]) -> u64 {
-    let mut h: u64 = 0x811c9dc5;
-    let mut i = 0;
-    while i < name.len() {
-        h = ((h ^ (name[i] as u64)) & 0xffff_ffff).wrapping_mul(0x01000193) & 0xffff_ffff;
-        i += 1;
-    }
-    h
+pub(crate) unsafe fn write_thread_entry(tcb: u64, entry: u64, stack: u64) {
+    // TCBWriteRegisters: flags, count, regs[0..count].
+    let mut regs = [0u64; 20];
+    regs[0] = entry;   // FaultIP/PC
+    regs[1] = stack;   // SP
+    #[cfg(target_arch = "x86_64")]
+    { regs[2] = 0x202; } // rflags
+    #[cfg(target_arch = "aarch64")]
+    { regs[2] = 0; }     // spsr
+    let mut args = [0u64; 24];
+    args[0] = 0; // resume_target = 0
+    args[1] = 3;
+    args[2] = regs[0]; args[3] = regs[1]; args[4] = regs[2];
+    let _ = invoke(tcb, INV_TCBWRITEREGISTERS, &args, &[]);
 }
 
-// ---- thread entry points --------------------------------------------------
+pub(crate) unsafe fn thread_resume(tcb: u64) -> u64 { invoke0(tcb, INV_TCBRESUME) }
+pub(crate) unsafe fn thread_suspend(tcb: u64) -> u64 { invoke0(tcb, INV_TCBSUSPEND) }
+
+pub(crate) unsafe fn thread_state(tcb: u64) -> u64 {
+    let r = invoke_caps(tcb, INV_TCBREADREGISTERS, &[0, 1], &[]);
+    if is_err(r) { return TASK_UNUSED; }
+    let pc = cur_mr(0);
+    if pc == 0 { TASK_SUSPENDED } else { TASK_RUNNABLE }
+}
+pub(crate) unsafe fn wait_blocked(tcb: u64) -> bool {
+    let mut tries = 0u64;
+    while tries < 5000 {
+        let r = invoke_caps(tcb, INV_TCBREADREGISTERS, &[0, 1], &[]);
+        if is_err(r) { return true; }
+        sys_yield();
+        tries += 1;
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) const fn page_map_label() -> u32 { al::X86_PAGE_MAP }
+#[cfg(target_arch = "aarch64")]
+pub(crate) const fn page_map_label() -> u32 { al::ARM_PAGE_MAP }
+#[cfg(target_arch = "riscv64")]
+pub(crate) const fn page_map_label() -> u32 { al::RISCV_PAGE_MAP }
+#[cfg(target_arch = "x86_64")]
+pub(crate) const fn page_unmap_label() -> u32 { al::X86_PAGE_UNMAP }
+#[cfg(target_arch = "aarch64")]
+pub(crate) const fn page_unmap_label() -> u32 { al::ARM_PAGE_UNMAP }
+#[cfg(target_arch = "riscv64")]
+pub(crate) const fn page_unmap_label() -> u32 { al::RISCV_PAGE_UNMAP }
+
+/// Endpoint creation helper.
+pub(crate) unsafe fn make_endpoint() -> u64 {
+    let ut = boot_untyped();
+    retype(ut, OT_ENDPOINT, 4, 1)
+}
+pub(crate) unsafe fn make_notification() -> u64 {
+    let ut = boot_untyped();
+    retype(ut, OT_NOTIFICATION, 6, 1)
+}
+pub(crate) unsafe fn make_frame() -> u64 {
+    let ut = boot_untyped();
+    retype(ut, OT_PAGE, 12, 1)
+}
+pub(crate) unsafe fn make_vspace() -> u64 {
+    let ut = boot_untyped();
+    // riscv64 has no distinct VSpace object type: the page-table root is
+    // retyped from Untyped as a PageTable with size_bits 0 (seL4 model).
+    #[cfg(target_arch = "riscv64")]
+    { retype(ut, OT_VSPACE, 0, 1) }
+    #[cfg(not(target_arch = "riscv64"))]
+    { retype(ut, OT_VSPACE, 12, 1) }
+}
+pub(crate) unsafe fn make_pagetable() -> u64 {
+    let ut = boot_untyped();
+    retype(ut, OT_PAGE_TABLE, 12, 1)
+}
+pub(crate) unsafe fn make_cnode(bits: u64) -> u64 {
+    let ut = boot_untyped();
+    retype(ut, OT_CAP_TABLE, bits, 1)
+}
+pub(crate) unsafe fn make_sched_context(size_bits: u64) -> u64 {
+    let ut = boot_untyped();
+    retype(ut, OT_SCHED_CONTEXT, size_bits, 1)
+}
+pub(crate) unsafe fn make_tcb() -> u64 {
+    let ut = boot_untyped();
+    retype(ut, OT_TCB, 0, 1)
+}

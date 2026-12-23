@@ -248,7 +248,7 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
             sched::wake_sleepers();
             // Deliver the timer IRQ (line 0) to any notification bound to it.
             if let Some(nid) = crate::object::notification_for_irq(0) {
-                sched::notify(nid);
+                crate::object::notify(nid);
             }
             crate::timer::eoi();
             // MCS: charge the running task's scheduling-context budget each tick.
@@ -282,7 +282,7 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
             // ring-3 driver bound to this GSI (irq_bind), then EOI the LAPIC.
             let gsi = (f.vector - 0x40) as u8;
             if let Some(nid) = crate::object::notification_for_irq(gsi) {
-                sched::notify(nid);
+                crate::object::notify(nid);
             }
              { crate::smp::lapic_eoi() };
         }
@@ -306,10 +306,8 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
                 serial::write_str(" (user) -> delegate/kill task\n");
                 crate::vmm::dump_exit_log();
                 let w = trapwords(f);
-                sched::delegate_fault_park(&w, 0, f.rip, f.error);
-                if let Some(sw) = sched::delegated_frame(crate::sched::cur_tid()) {
-                    words_apply(f, &sw);
-                }
+                sched::deliver_user_fault(&w, f.vector, 0, f.rip, f.error);
+                words_apply(f, &crate::sched::task_ref(crate::sched::cur_tid()).regs);
                 return;
             }
             crate::vmm::dump_exit_log();
@@ -391,26 +389,21 @@ fn words_apply(f: &mut TrapFrame, w: &[u64]) {
 }
 
 fn syscall(f: &mut TrapFrame) {
-    // Syscall delegation: if this task delegates its syscalls, do NOT run it as
-    // an easyos syscall. Save the register frame into the TCB, deliver it to the
-    // task's fault endpoint as a kind-3 Call, and park the task. When the handler
-    // replies/resumes, reload the (handler-edited) TCB register context and iretq
-    // continues at the saved RIP.
+    // seL4 syscall entry: the caller's register context is kept in the TCB so
+    // the arch-neutral dispatcher can read/write it, then copied back into the
+    // trap frame before returning to user mode.
     let tid = crate::sched::cur_tid();
-    if crate::sched::is_delegated(tid) {
-        let w = trapwords(f);
-        if crate::sched::delegate_syscall_park(&w) {
-            crate::sched::schedule();
-            if let Some(sw) = crate::sched::delegated_frame(tid) {
-                words_apply(f, &sw);
-            }
-            return;
-        }
+    if tid == 0 { return; }
+    let w = trapwords(f);
+    {
+        let t = crate::sched::task_mut(tid);
+        t.regs = w;
+        t.regs_valid = true;
     }
-    // Arch-neutral dispatch lives in crate::syscall; this shim only
-    // extracts the x86_64 ABI registers and writes the result back.
-    let r = crate::syscall::dispatch(f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
-    f.rax = r;
+    let scno = crate::regs::get(&w, crate::regs::SCNO_REG);
+    crate::syscall::dispatch(tid, scno);
+    let out = crate::sched::task_ref(tid).regs;
+    words_apply(f, &out);
 }
 
 /// CPU exceptions that carry no error code and can be raised by user code
@@ -423,10 +416,8 @@ fn user_exception(f: &mut TrapFrame) {
         // User-mode exception: deliver it to the task's fault endpoint
         // (kind 2 = user exception); the handler inspects the TCB registers.
         let w = trapwords(f);
-        sched::delegate_fault_park(&w, 0, f.rip, f.error);
-        if let Some(sw) = sched::delegated_frame(crate::sched::cur_tid()) {
-            words_apply(f, &sw);
-        }
+        sched::deliver_user_fault(&w, v, 0, f.rip, f.error);
+        words_apply(f, &crate::sched::task_ref(crate::sched::cur_tid()).regs);
     } else {
         serial::write_str("[mk]   user exception vector ");
         serial::write_u32(v as u32);
@@ -450,10 +441,8 @@ fn page_fault(f: &mut TrapFrame) {
         // only this task. This is the normal demand-paging path for a Linux
         // server, so it must not log to the (slow) serial console.
         let w = trapwords(f);
-        sched::delegate_fault_park(&w, cr2, f.rip, f.error);
-        if let Some(sw) = sched::delegated_frame(crate::sched::cur_tid()) {
-            words_apply(f, &sw);
-        }
+        sched::deliver_user_fault(&w, 14, cr2, f.rip, f.error);
+        words_apply(f, &crate::sched::task_ref(crate::sched::cur_tid()).regs);
     } else {
         serial::write_str("[mk]   #PF addr=");
         serial::write_hex(cr2);

@@ -1,64 +1,95 @@
-//! Object subsystem: notify.
+//! Object subsystem: notification (seL4 Notification object).
 
 use super::*;
 
-/// Leaf lock serializing notification `pending`/`waiter`/`bound_tcb` access.
-/// Callers may hold SCHED/BKL while taking it (lock order: SCHED/BKL ->
-/// NOTIFY); it never takes any other lock, so it cannot deadlock. Without it,
-/// `pending |= bits` in notify_bits and `let p = pending; pending = 0` in
-/// try_consume are unlocked read-modify-writes: on SMP a parent polling
-/// NOTIFY_TRY can clear a bit the event source just set, or race a signal from
-/// another core (lost wakeup / lost notification).
 pub(crate) static NOTIFY_LOCK: crate::sync::SpinLock = crate::sync::SpinLock::new();
 
-/// Signal a notification with bit `bits` (seL4-style: bits OR into the pending
-/// word). Defaults to bit 0 for IRQ/tick signalling. Returns the waiter to wake.
-/// Signal with an explicit capability badge (seL4 Notification badge): the
-/// badge is OR-accumulated and delivered to the waiter on the next Wait.
-pub fn notify_bits_badged(id: u64, bits: u64, badge: u64) -> Option<usize> {
+pub const NTFN_IDLE: u8 = 0;
+pub const NTFN_WAITING: u8 = 1;
+pub const NTFN_ACTIVE: u8 = 2;
+
+/// Signal a notification with an explicit badge (seL4 `sendSignal`).
+/// Returns true if a waiter / bound TCB was made runnable or state updated.
+pub fn notify_signal(id: u64, badge: u64) -> bool {
     let _l = NOTIFY_LOCK.lock();
-    let e = entry(id)?;
-    if e.ty != ObjType::Notification {
-        return None;
+    let e = match entry(id) { Some(e) if e.ty == ObjType::Notification => e, _ => return false };
+    match e.ntfn_state {
+        NTFN_IDLE => {
+            let tcb = e.bound_tcb;
+            if tcb >= 0 {
+                if crate::sched::notification_wake_bound(tcb as usize, id, badge) {
+                    return true;
+                }
+            }
+            e.ntfn_state = NTFN_ACTIVE;
+            e.badge = badge;
+            true
+        }
+        NTFN_WAITING => {
+            if let Some(tid) = e.ntfn_q.pop() {
+                crate::sched::clear_queue_slot_pub(tid, false);
+                crate::sched::notification_deliver_wake(tid, id, badge);
+                if e.ntfn_q.head() == 0 { e.ntfn_state = NTFN_IDLE; }
+                return true;
+            }
+            e.ntfn_state = NTFN_IDLE;
+            true
+        }
+        NTFN_ACTIVE => {
+            e.badge |= badge;
+            true
+        }
+        _ => false,
     }
-    // OR the new bits into the pending word; they accumulate until consumed.
-    e.pending |= bits;
-    e.badge |= badge;
-    if e.waiter >= 0 {
-        // Wake the waiter; the wait will atomically take the whole pending word.
-        let w = e.waiter as usize;
-        e.waiter = -1;
-        return Some(w);
-    }
-    // Bound-TCB notification (seL4 Notification_Bind): a signal wakes the bound
-    // TCB directly even if it registered no waiter (the pending bits stay set
-    // for the task to consume on its next wait/notify_try).
-    if e.bound_tcb >= 0 {
-        let w = e.bound_tcb as usize;
-        return Some(w);
-    }
-    None
 }
 
-/// Bind (or unbind, tid < 0) a TCB to a Notification object.
-pub fn bind_notification_tcb(notif_id: u64, tid: i16) -> bool {
+/// Wake the bound TCB if it is blocked on receive (seL4 sendSignal idle case).
+pub fn notification_bound_take(id: u64) -> Option<(i16, u64)> {
+    let _l = NOTIFY_LOCK.lock();
+    let e = entry(id)?;
+    if e.ty != ObjType::Notification || e.ntfn_state != NTFN_ACTIVE { return None; }
+    let b = e.badge;
+    e.badge = 0;
+    e.ntfn_state = NTFN_IDLE;
+    Some((e.bound_tcb, b))
+}
+
+pub fn notification_state(id: u64) -> u8 {
+    let _l = NOTIFY_LOCK.lock();
+    entry(id).map(|e| e.ntfn_state).unwrap_or(0)
+}
+
+pub fn notification_set_waiting(id: u64, tid: usize) {
+    let _l = NOTIFY_LOCK.lock();
+    if let Some(e) = entry(id) {
+        if e.ty == ObjType::Notification {
+            e.ntfn_state = NTFN_WAITING;
+            e.ntfn_q.push(tid);
+        }
+    }
+}
+
+pub fn notification_remove_waiter(id: u64, tid: usize) {
+    let _l = NOTIFY_LOCK.lock();
+    if let Some(e) = entry(id) {
+        if e.ty == ObjType::Notification {
+            e.ntfn_q.remove(tid);
+            if e.ntfn_q.head() == 0 && e.ntfn_state == NTFN_WAITING { e.ntfn_state = NTFN_IDLE; }
+        }
+    }
+}
+
+pub fn notification_bind_tcb(notif_id: u64, tid: i16) -> bool {
     let _l = NOTIFY_LOCK.lock();
     match entry(notif_id) {
         Some(e) if e.ty == ObjType::Notification => {
-            // seL4 TCB_BindNotification: a TCB has at most ONE bound
-            // notification. Binding this notification to `tid` first unbinds any
-            // other notification currently bound to `tid` (and a notification is
-            // bound to at most one TCB, which the single bound_tcb field already
-            // enforces per notification).
             if tid >= 0 {
-                 {
-                    for i in 0..objs().len() {
-                        if (*objs())[i].live && (*objs())[i].ty == ObjType::Notification
-                            && (*objs())[i].bound_tcb == tid
-                            && OBJ_ID_BASE + (i as u64) + 1 != notif_id
-                        {
-                            (*objs())[i].bound_tcb = -1;
-                        }
+                for i in 0..objs().len() {
+                    if (*objs())[i].live && (*objs())[i].ty == ObjType::Notification
+                        && (*objs())[i].bound_tcb == tid
+                        && OBJ_ID_BASE + (i as u64) + 1 != notif_id
+                    {
+                        (*objs())[i].bound_tcb = -1;
                     }
                 }
             }
@@ -69,58 +100,80 @@ pub fn bind_notification_tcb(notif_id: u64, tid: i16) -> bool {
     }
 }
 
-/// Atomically take (return + clear) the pending signal word (non-blocking).
-pub fn try_consume(id: u64) -> Option<u64> {
-    try_consume_badged(id).map(|(bits, _)| bits)
-}
-
-/// Atomically take (pending bits, accumulated badge) from the notification.
-pub fn try_consume_badged(id: u64) -> Option<(u64, u64)> {
+pub fn notification_unbind_tcb(notif_id: u64) {
     let _l = NOTIFY_LOCK.lock();
-    if let Some(e) = entry(id) {
-        if e.ty == ObjType::Notification {
-            let p = e.pending;
-            let b = e.badge;
-            e.pending = 0;
-            e.badge = 0;
-            return Some((p, b));
-        }
+    if let Some(e) = entry(notif_id) {
+        if e.ty == ObjType::Notification { e.bound_tcb = -1; }
     }
-    None
 }
 
-/// Create an IRQHandler object for IRQ line `irq` (seL4 IRQControl_Get).
+pub fn notification_bound_tcb(notif_id: u64) -> i16 {
+    let _l = NOTIFY_LOCK.lock();
+    match entry(notif_id) {
+        Some(e) if e.ty == ObjType::Notification => e.bound_tcb,
+        _ => -1,
+    }
+}
+
+pub fn notification_set_sc(notif_id: u64, sc: u64) {
+    let _l = NOTIFY_LOCK.lock();
+    if let Some(e) = entry(notif_id) {
+        if e.ty == ObjType::Notification { e.ntfn_sc = sc; }
+    }
+}
+
+pub fn notification_sc(notif_id: u64) -> u64 {
+    let _l = NOTIFY_LOCK.lock();
+    match entry(notif_id) {
+        Some(e) if e.ty == ObjType::Notification => e.ntfn_sc,
+        _ => 0,
+    }
+}
+
+/// Take the active badge word (non-blocking wait) and return to Idle.
+pub fn notification_take_active(id: u64) -> Option<u64> {
+    let _l = NOTIFY_LOCK.lock();
+    let e = entry(id)?;
+    if e.ty != ObjType::Notification { return None; }
+    if e.ntfn_state != NTFN_ACTIVE { return None; }
+    let b = e.badge;
+    e.badge = 0;
+    e.ntfn_state = NTFN_IDLE;
+    Some(b)
+}
+
 pub fn create_irq_handler(irq: u8) -> Option<u64> {
     let id = create(ObjType::IrqHandler)?;
     let i = idx(id)?;
-     {
-        (*objs())[i].irq = irq;
-        (*objs())[i].waiter = -1;
-        (*objs())[i].bound_tcb = -1;
-    }
+    (*objs())[i].irq = irq;
     Some(id)
 }
 
-/// The IRQ line an IRQHandler object controls (255 if not a live handler).
 pub fn irq_of_handler(id: u64) -> u8 {
     match idx(id) {
-        Some(i) =>  {
-            if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler { (*objs())[i].irq } else { 255 }
-        },
-        None => 255,
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler => (*objs())[i].irq,
+        _ => 255,
     }
 }
 
-/// Bind a Notification object to the IRQ line of an IRQHandler object (seL4
-/// IRQHandler_SetNotification — the handler capability authorizes the binding).
-/// Any previous notification on that IRQ is detached; returns true on success.
+pub fn irq_handler_active(id: u64) -> bool {
+    match idx(id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler => (*objs())[i].irq_active,
+        _ => false,
+    }
+}
+
+pub fn set_irq_handler_active(id: u64, active: bool) {
+    if let Some(i) = idx(id) {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler { (*objs())[i].irq_active = active; }
+    }
+}
+
 pub fn bind_irq_via_handler(handler_id: u64, notif_id: u64) -> bool {
     let irq = irq_of_handler(handler_id);
     if irq == 255 { return false; }
     match idx(notif_id) {
-        Some(ni) =>  {
-            if !(*objs())[ni].live || (*objs())[ni].ty != ObjType::Notification { return false; }
-            // Detach any other notification already bound to this IRQ.
+        Some(ni) if (*objs())[ni].live && (*objs())[ni].ty == ObjType::Notification => {
             for i in 0..objs().len() {
                 if i != ni && (*objs())[i].live && (*objs())[i].ty == ObjType::Notification
                     && (*objs())[i].irq == irq
@@ -130,70 +183,31 @@ pub fn bind_irq_via_handler(handler_id: u64, notif_id: u64) -> bool {
             }
             (*objs())[ni].irq = irq;
             true
-        },
-        None => false,
+        }
+        _ => false,
     }
 }
 
-/// Unbind a Notification from its IRQ (seL4 IRQHandler_UnbindNotification).
 pub fn unbind_notification_irq(notif_id: u64) -> bool {
     match idx(notif_id) {
-        Some(ni) =>  {
-            if (*objs())[ni].live && (*objs())[ni].ty == ObjType::Notification {
-                (*objs())[ni].irq = 255;
-                true
-            } else { false }
-        },
-        None => false,
-    }
-}
-
-/// Atomically either consume pending bits (return Some(bits)) or register `tid`
-/// as the waiter (-1 on no pending). Both happen under NOTIFY_LOCK, closing the
-/// lost-wakeup race where a signal arriving between `try_consume_nonzero` and
-/// `set_waiter` set pending without a waiter (the waiter then blocked forever
-/// until another signal arrived). Returns None if the object is not a live
-/// Notification.
-/// Like `wait_or_consume`, returning (pending bits, badge) and clearing both
-/// atomically when there was something to consume.
-pub fn wait_or_consume_badged(id: u64, tid: i16) -> Option<(u64, u64)> {
-    let _l = NOTIFY_LOCK.lock();
-    let e = entry(id)?;
-    if e.ty != ObjType::Notification { return None; }
-    if e.pending != 0 || e.badge != 0 {
-        let p = e.pending;
-        let b = e.badge;
-        e.pending = 0;
-        e.badge = 0;
-        // We consumed bits, so we will not block; make sure no stale waiter is
-        // left behind for this task.
-        if e.waiter == tid { e.waiter = -1; }
-        return Some((if p == 0 { 1 } else { p }, b));
-    }
-    e.waiter = tid;
-    Some((0, 0))
-}
-
-/// Clear the registered waiter if it is still `tid` (a task that woke
-/// spuriously / was killed must not leave a stale waiter registered).
-pub fn clear_waiter_if(id: u64, tid: i16) {
-    let _l = NOTIFY_LOCK.lock();
-    if let Some(e) = entry(id) {
-        if e.ty == ObjType::Notification && e.waiter == tid {
-            e.waiter = -1;
+        Some(ni) if (*objs())[ni].live && (*objs())[ni].ty == ObjType::Notification => {
+            (*objs())[ni].irq = 255;
+            true
         }
+        _ => false,
     }
 }
 
-/// Bind IRQ `irq` to notification `id`. Returns true on success.
-/// Find the notification object bound to `irq` (for IRQ delivery in the kernel).
 pub fn notification_for_irq(irq: u8) -> Option<u64> {
-     {
-        for i in 0..objs().len() {
-            if (*objs())[i].live && (*objs())[i].ty == ObjType::Notification && (*objs())[i].irq == irq {
-                return Some(OBJ_ID_BASE + (i as u64) + 1);
-            }
+    for i in 0..objs().len() {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::Notification && (*objs())[i].irq == irq {
+            return Some(OBJ_ID_BASE + (i as u64) + 1);
         }
     }
     None
+}
+
+/// Signal notification `id` with bit 1 (arch IRQ entry helper).
+pub fn notify(id: u64) -> bool {
+    notify_signal(id, 1)
 }

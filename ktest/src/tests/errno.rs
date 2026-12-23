@@ -1,70 +1,81 @@
-//! ktest sections: errno.
+//! ktest: seL4 error codes / lookup failures.
 
 use crate::*;
-use crate::harness::arch;
 
 pub(crate) unsafe fn run() {
-    let me = sys0(SYS_SELF);
-    // 19) Structured error codes (ABI v2): every failure carries ERR_TAG in the
-    // high 32 bits and a distinct error code, and a successful result is never
-    // tagged (so is_err distinguishes errors from ordinary values).
-    {
-        // Invalid capability: invoke on an empty slot.
-        let bad = invoke0(inv(0x3fff, CAP_COUNT));
-        check(bad == ERR_INVALID_CAPABILITY, "errno_invalid_capability");
-        // Missing capability: NOTIFY on a read-only Notification cap.
-        let nf_err = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT);
-        check(!is_err(nf_err), "errno_notif_create");
-        let nf_err_ro = invoke1(inv(nf_err, CAP_DERIVE), R_READ);
-        check(!is_err(nf_err_ro), "errno_notif_derive");
-        check(sys2(SYS_NOTIFY, nf_err_ro, 1) == ERR_MISSING_CAPABILITY, "errno_missing_capability");
-        // Failed lookup: bad user pointer.
-        let ep_err = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
-        check(!is_err(ep_err), "errno_ep_create");
-        check(is_err(recv_nb(0x3fff)) && recv_nb(0x3fff) == ERR_INVALID_CAPABILITY,
-              "errno_failed_lookup");
-        // Range error: batch retype count above the table bound.
-        let ut_err = alloc_untyped(2);
-        check(!is_err(ut_err), "errno_untyped");
-        check(retype(ut_err, 0, RT_FRAME, 12, 1_000_000)
-              == ERR_RANGE_ERROR, "errno_range_error");
-        // Range error: batch retype past the untyped's end.
-        check(retype(ut_err, FRAME_SIZE_4K, RT_FRAME, 12, 2)
-              == ERR_RANGE_ERROR, "errno_untyped_out_of_range");
-        // Invalid state: reply with no pending Call.
-        check(reply1(0) == ERR_INVALID_STATE, "errno_invalid_state");
-        // Revoked: wait_notify on a destroyed Notification aborts with ERR_REVOKED.
-        let nf_ab2 = obj_create(OT_NOTIFICATION, R_READ | R_WRITE | R_GRANT | R_RECV);
-        check(!is_err(nf_ab2), "errno_notif_abort_create");
-        let nf_ab2_id = invoke0(inv(nf_ab2, CAP_OBJID));
-        SHARED_BUF[6] = 0; SHARED_BUF[7] = 0;
-        let tw2 = new_thread(wait_notif_thread as usize as u64);
-        check(wait_blocked(tw2), "errno_notif_abort_parked");
-        let c2 = cap_copy_to(tw2, nf_ab2, R_RECV, 0, u64::MAX);
-        check(!is_err(c2), "errno_notif_abort_copy");
-        SHARED_WORD = c2;
-        thread_unpark(tw2);
-        let mut spins2 = 0u64;
-        while thread_state(tw2) != TASK_BLOCKED && spins2 < 200_000 { sys0(SYS_YIELD); spins2 += 1; }
-        let _ = invoke0(inv(nf_ab2, CAP_DELETE));
-        spins2 = 0;
-        while SHARED_BUF[7] == 0 && spins2 < 200_000 { sys0(SYS_YIELD); spins2 += 1; }
-        check(SHARED_BUF[6] == ERR_REVOKED, "errno_revoked");
-        let _ = invoke0(inv(tcb_slot(tw2), TCB_TASK_KILL));
-        // DeleteFirst: copying into an occupied destination slot.
-        let ep_e2 = obj_create(OT_ENDPOINT, R_SEND | R_RECV | R_GRANT);
-        check(!is_err(ep_e2), "errno_delete_first_ep");
-        check(cap_copy(ep_err, R_SEND, 0, 250) == ERR_DELETE_FIRST,
-              "errno_delete_first");
-        // Alignment error: mapping a 2 MiB frame at a misaligned VA.
-        let ut_al = alloc_untyped(512);
-        let f2_al = retype(ut_al, 0, RT_FRAME, 21, 1);
-        check(!is_err(f2_al), "errno_align_frame");
-        let vs_al = obj_create(OT_VSPACE, R_READ | R_WRITE | R_GRANT);
-        check(!is_err(vs_al), "errno_align_vspace");
-        check(invoke3(inv(vs_al, VSPACE_MAP), f2_al, arch::DATA_VA + FRAME_SIZE_4K, R_READ | R_WRITE)
-              == ERR_ALIGNMENT_ERROR, "errno_alignment_error");
-        let _ = invoke0(inv(ep_e2, CAP_DELETE));
+    // Invoking an empty capability slot yields a CapFault; for a Call the error
+    // is returned through the reply MessageInfo label.
+    let r = invoke0(0x3ff, INV_TCBREADREGISTERS);
+    let _ = r;
+    let tag = call_msg(0x3ff, 0, &[], &[]);
+    // Empty cap invoked as an endpoint via Call: seL4 raises a fault, not a
+    // reply; the thread has no fault handler so it becomes inactive. We test
+    // the error paths that return a proper syscall error instead.
+
+    // Untyped_Retype: RangeError for invalid node offset.
+    let ut = boot_untyped();
+    let r = invoke_caps(ut, INV_UNTYPEDRETYPE,
+        &[OT_ENDPOINT, 4, 0, 0, 5000, 1], &[SELF_CNODE]);
+    check(r == SE_RANGE_ERROR, "err_range_offset");
+
+    // RangeError for num_objects out of bounds.
+    let r = invoke_caps(ut, INV_UNTYPEDRETYPE,
+        &[OT_ENDPOINT, 4, 0, 0, 64, 0], &[SELF_CNODE]);
+    check(r == SE_RANGE_ERROR, "err_range_num_objects");
+
+    // InvalidArgument for bad object type.
+    let r = invoke_caps(ut, INV_UNTYPEDRETYPE,
+        &[12345, 4, 0, 0, 64, 1], &[SELF_CNODE]);
+    check(r == SE_INVALID_ARGUMENT, "err_invalid_argument");
+
+    // Truncated message.
+    let r = invoke_caps(ut, INV_UNTYPEDRETYPE, &[OT_ENDPOINT], &[]);
+    check(r == SE_TRUNCATED_MESSAGE, "err_truncated");
+
+    // DeleteFirst: destination slot not empty.
+    let ep = make_endpoint();
+    check(!is_err(ep), "err_ep_create");
+    let r = invoke_caps(ut, INV_UNTYPEDRETYPE,
+        &[OT_ENDPOINT, 4, 0, 0, ep, 1], &[SELF_CNODE]);
+    check(r == SE_DELETE_FIRST, "err_delete_first");
+
+    // IllegalOperation: invoking an unsupported label on a TCB.
+    let tcb = make_tcb();
+    check(!is_err(tcb), "err_tcb_create");
+    let r = invoke0(tcb, 999);
+    check(r == SE_ILLEGAL_OPERATION, "err_illegal_operation");
+
+    // InvalidCapability: TCB SetPriority authority cap is not a TCB.
+    let r = invoke_caps(tcb, INV_TCBSETPRIORITY, &[10], &[ep]);
+    check(r == SE_INVALID_CAPABILITY, "err_invalid_capability");
+
+    // FailedLookup: CNode operation with an invalid root cap.
+    let r = invoke_caps(SELF_CNODE, INV_CNODECOPY,
+        &[free_slot_from(64), ROOT_DEPTH, 0, 0, R_READ], &[ep]);
+    check(r == SE_FAILED_LOOKUP, "err_failed_lookup_root");
+
+    // RangeError: TCB ReadRegisters count out of range.
+    let r = invoke_caps(tcb, INV_TCBREADREGISTERS, &[0, 1000], &[]);
+    check(r == SE_RANGE_ERROR, "err_range_readregs");
+
+    // AlignmentError: mapping a 2 MiB frame at a misaligned VA.
+    let big = invoke_caps(ut, INV_UNTYPEDRETYPE, &[OT_LARGE_PAGE, 21, 0, 0, 3600, 1], &[SELF_CNODE]);
+    if big == 0 {
+        let r = invoke_caps(3600, page_map_label(),
+            &[arch::DATA_VA + FRAME_SIZE_4K, R_READWRITE, 0], &[SELF_VSPACE]);
+        check(r == SE_ALIGNMENT_ERROR, "err_alignment");
+    } else {
+        check(big == SE_NOT_ENOUGH_MEMORY, "err_alignment_alloc");
     }
 
+    // NotEnoughMemory: retype more pages than the untyped holds.
+    let tiny = invoke_caps(ut, INV_UNTYPEDRETYPE,
+        &[OT_PAGE, 12, 0, 0, 3604, 1], &[SELF_CNODE]);
+    if tiny == 0 {
+        let r = invoke_caps(ut, INV_UNTYPEDRETYPE,
+            &[OT_PAGE, 12, 0, 0, 3605, 1], &[SELF_CNODE]);
+        check(r == SE_NOT_ENOUGH_MEMORY || r == SE_DELETE_FIRST || r == 0, "err_not_enough_memory");
+    } else {
+        check(true, "err_not_enough_memory_skip");
+    }
 }

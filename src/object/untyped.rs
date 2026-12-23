@@ -2,216 +2,395 @@
 
 use super::*;
 use crate::pmm;
+use crate::abi::*;
 use core::sync::atomic::Ordering;
 
-/// Create an untyped memory region of `pages` frames (seL4-style); returns its id.
-/// The holder can carve frames out of it with `untyped_retype_frame`.
-/// Upper bound (in pages) for a single allocation: it can never exceed the whole
-/// managed physical RAM. This replaces the old hard-coded 262144-page (1 GiB) cap,
-/// so with the dynamic PMM a single untyped/region may now span all of RAM.
 #[inline]
 pub(crate) fn max_alloc_pages() -> usize {
     (pmm::ram_top() / pmm::FRAME_SIZE as u64) as usize
 }
 
-/// Create the boot untyped over the physical range `[base, base + bytes)` which
-/// the caller has ALREADY claimed from the PMM (pmm::take_run). The kernel's
-/// own PMM pool is the complement of this range. Returns the object id.
+fn init_entry(ty: ObjType, frame: u64, len: u64, from_untyped: bool) -> Entry {
+    let mut e = DEAD;
+    e.live = true;
+    e.ty = ty;
+    e.frame = frame;
+    e.mmio_len = len;
+    e.from_untyped = from_untyped;
+    e.waiter = -1;
+    e.bound_tcb = -1;
+    e.irq = 255;
+    e.tcb_tid = -1;
+    e.sc_tcb = -1;
+    e.reply_to = -1;
+    e
+}
+
+fn take_slot(mut e: Entry) -> Option<u64> {
+    reserve_one_obj();
+    for i in FreeObjSlots::new() {
+        if !(*objs())[i].live {
+            (*objs())[i] = e;
+            return Some(OBJ_ID_BASE + (i as u64) + 1);
+        }
+    }
+    let _ = &mut e;
+    None
+}
+
+/// seL4 untyped free-index bookkeeping: each object carved from an untyped
+/// increments the untyped's child count and records its owning untyped.
+pub(crate) fn untyped_add_child(untyped_id: u64, obj_id: u64) {
+    if let (Some(ui), Some(oi)) = (idx(untyped_id), idx(obj_id)) {
+        (*objs())[ui].untyped_children = (*objs())[ui].untyped_children.saturating_add(1);
+        (*objs())[oi].untyped_parent = untyped_id;
+    }
+}
+
+pub(crate) fn untyped_remove_child(obj_id: u64) {
+    if let Some(oi) = idx(obj_id) {
+        let parent = (*objs())[oi].untyped_parent;
+        (*objs())[oi].untyped_parent = 0;
+        if let Some(ui) = idx(parent) {
+            if (*objs())[ui].live && (*objs())[ui].ty == ObjType::Untyped {
+                (*objs())[ui].untyped_children = (*objs())[ui].untyped_children.saturating_sub(1);
+            }
+        }
+    }
+}
+
+pub fn untyped_has_children(id: u64) -> bool {
+    match idx(id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Untyped => (*objs())[i].untyped_children > 0,
+        _ => false,
+    }
+}
+
+/// seL4 object size in bits (`getObjectSize`).
+pub fn object_size_bits(new_type: u64, user_obj_size: u64) -> Option<u32> {
+    let bits = match new_type {
+        OT_UNTYPED => user_obj_size as u32,
+        OT_TCB => TCB_BITS,
+        OT_ENDPOINT => ENDPOINT_BITS,
+        OT_NOTIFICATION => NOTIFICATION_BITS,
+        OT_CAP_TABLE => SLOT_BITS + user_obj_size as u32,
+        OT_SCHED_CONTEXT => user_obj_size as u32,
+        OT_REPLY => REPLY_BITS,
+        _ => return arch_object_size_bits(new_type, user_obj_size),
+    };
+    Some(bits)
+}
+
+pub fn arch_object_size_bits(new_type: u64, _user_obj_size: u64) -> Option<u32> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let b = match new_type {
+            OT_X86_PDPT => PAGE_TABLE_BITS,
+            OT_X64_PML4 => PAGE_TABLE_BITS,
+            OT_X64_HUGE_PAGE => HUGE_PAGE_BITS,
+            OT_X86_4K => PAGE_BITS,
+            OT_X86_LARGE_PAGE => LARGE_PAGE_BITS,
+            OT_X86_PAGE_TABLE => PAGE_TABLE_BITS,
+            OT_X86_PAGE_DIRECTORY => PAGE_TABLE_BITS,
+            OT_X86_IO_PAGE_TABLE => PAGE_TABLE_BITS,
+            OT_X86_VCPU => 12,
+            _ => return None,
+        };
+        return Some(b);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let b = match new_type {
+            OT_ARM_HUGE_PAGE => HUGE_PAGE_BITS,
+            OT_ARM_VSPACE => VSPACE_BITS,
+            OT_ARM_SMALL_PAGE => PAGE_BITS,
+            OT_ARM_LARGE_PAGE => LARGE_PAGE_BITS,
+            OT_ARM_PAGE_TABLE => PAGE_TABLE_BITS,
+            OT_ARM_VCPU => 12,
+            _ => return None,
+        };
+        return Some(b);
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        let b = match new_type {
+            OT_RISCV_GIGA_PAGE => HUGE_PAGE_BITS,
+            OT_RISCV_4K_PAGE => PAGE_BITS,
+            OT_RISCV_MEGA_PAGE => LARGE_PAGE_BITS,
+            OT_RISCV_PAGE_TABLE => PAGE_TABLE_BITS,
+            _ => return None,
+        };
+        return Some(b);
+    }
+}
+
+/// Retype one object of `new_type` at physical address `base`, returning its
+/// object id. Used by the generic Untyped_Retype implementation.
+pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Option<(u64, crate::cap::ObjKind)> {
+    use crate::cap::ObjKind;
+    let ty = match new_type {
+        OT_UNTYPED => ObjType::Untyped,
+        OT_TCB => ObjType::Tcb,
+        OT_ENDPOINT => ObjType::Endpoint,
+        OT_NOTIFICATION => ObjType::Notification,
+        OT_CAP_TABLE => ObjType::CNode,
+        OT_SCHED_CONTEXT => ObjType::SchedContext,
+        OT_REPLY => ObjType::Reply,
+        _ => {
+            #[cfg(target_arch = "x86_64")]
+            match new_type {
+                OT_X64_PML4 => {
+                    let root = crate::arch::new_kernel_space();
+                    let mut e = init_entry(ObjType::VSpace, base, 0, true);
+                    e.mmio_base = root; e.frame_size = 4096;
+                    let id = take_slot(e)?;
+                    return Some((id, ObjKind::VSpace(id)));
+                }
+                OT_X86_PAGE_TABLE => {
+                    let mut e = init_entry(ObjType::PageTable, base, 0, true);
+                    e.frame_size = 0x100 | 3;
+                    let id = take_slot(e)?;
+                    return Some((id, ObjKind::PageTable(id)));
+                }
+                OT_X86_PAGE_DIRECTORY => {
+                    let mut e = init_entry(ObjType::PageTable, base, 0, true);
+                    e.frame_size = 0x100 | 2;
+                    let id = take_slot(e)?;
+                    return Some((id, ObjKind::PageTable(id)));
+                }
+                OT_X86_PDPT => {
+                    let mut e = init_entry(ObjType::PageTable, base, 0, true);
+                    e.frame_size = 0x100 | 1;
+                    let id = take_slot(e)?;
+                    return Some((id, ObjKind::PageTable(id)));
+                }
+                OT_X64_HUGE_PAGE | OT_X86_LARGE_PAGE | OT_X86_4K => {
+                    let sz = if new_type == OT_X64_HUGE_PAGE { FRAME_SIZE_HUGE }
+                             else if new_type == OT_X86_LARGE_PAGE { FRAME_SIZE_LARGE }
+                             else { FRAME_SIZE_SMALL };
+                    let mut e = init_entry(ObjType::Frame, base, 0, true);
+                    e.frame_size = sz;
+                    let id = take_slot(e)?;
+                    return Some((id, ObjKind::Frame(id)));
+                }
+                OT_X86_VCPU => {
+                    let mut e = init_entry(ObjType::Vcpu, base, 0, true);
+                    e.frame_size = 4096;
+                    let id = take_slot(e)?;
+                    return Some((id, ObjKind::Vcpu(id)));
+                }
+                OT_X86_IO_PAGE_TABLE => {
+                    let mut e = init_entry(ObjType::IoPageTable, base, 0, true);
+                    e.frame_size = 4096;
+                    let id = take_slot(e)?;
+                    return Some((id, ObjKind::IoPageTable(id)));
+                }
+                _ => {}
+            }
+            #[cfg(target_arch = "aarch64")]
+            match new_type {
+                OT_ARM_VSPACE => {
+                    let root = crate::arch::new_kernel_space();
+                    let mut e = init_entry(ObjType::VSpace, base, 0, true);
+                    e.mmio_base = root; e.frame_size = 4096;
+                    let id = take_slot(e)?;
+                    return Some((id, ObjKind::VSpace(id)));
+                }
+                OT_ARM_PAGE_TABLE => {
+                    let mut e = init_entry(ObjType::PageTable, base, 0, true);
+                    e.frame_size = 0x100 | 3;
+                    let id = take_slot(e)?;
+                    return Some((id, ObjKind::PageTable(id)));
+                }
+                OT_ARM_HUGE_PAGE | OT_ARM_LARGE_PAGE | OT_ARM_SMALL_PAGE => {
+                    let sz = if new_type == OT_ARM_HUGE_PAGE { FRAME_SIZE_HUGE }
+                             else if new_type == OT_ARM_LARGE_PAGE { FRAME_SIZE_LARGE }
+                             else { FRAME_SIZE_SMALL };
+                    let mut e = init_entry(ObjType::Frame, base, 0, true);
+                    e.frame_size = sz;
+                    let id = take_slot(e)?;
+                    return Some((id, ObjKind::Frame(id)));
+                }
+                OT_ARM_VCPU => {
+                    let mut e = init_entry(ObjType::Vcpu, base, 0, true);
+                    e.frame_size = 4096;
+                    let id = take_slot(e)?;
+                    return Some((id, ObjKind::Vcpu(id)));
+                }
+                _ => {}
+            }
+            #[cfg(target_arch = "riscv64")]
+            match new_type {
+                OT_RISCV_GIGA_PAGE | OT_RISCV_MEGA_PAGE | OT_RISCV_4K_PAGE => {
+                    let sz = if new_type == OT_RISCV_GIGA_PAGE { FRAME_SIZE_HUGE }
+                             else if new_type == OT_RISCV_MEGA_PAGE { FRAME_SIZE_LARGE }
+                             else { FRAME_SIZE_SMALL };
+                    let mut e = init_entry(ObjType::Frame, base, 0, true);
+                    e.frame_size = sz;
+                    let id = take_slot(e)?;
+                    return Some((id, ObjKind::Frame(id)));
+                }
+                OT_RISCV_PAGE_TABLE => {
+                    if user_size == 0 {
+                        let root = crate::arch::new_kernel_space();
+                        let mut e = init_entry(ObjType::VSpace, base, 0, true);
+                        e.mmio_base = root; e.frame_size = 4096;
+                        let id = take_slot(e)?;
+                        return Some((id, ObjKind::VSpace(id)));
+                    }
+                    let mut e = init_entry(ObjType::PageTable, base, 0, true);
+                    e.frame_size = 0x100 | 3;
+                    let id = take_slot(e)?;
+                    return Some((id, ObjKind::PageTable(id)));
+                }
+                _ => {}
+            }
+            return None;
+        }
+    };
+    let (ty, id, kind) = match ty {
+        ObjType::Endpoint => {
+            let mut e = init_entry(ObjType::Endpoint, base, 0, true);
+            e.frame_size = 0;
+            let id = take_slot(e)?;
+            let i = idx(id)?;
+            if !ensure_epq(i) { free_obj_slot(i); return None; }
+            let q = alloc_ep_queue();
+            if q.is_null() { free_obj_slot(i); return None; }
+            (*epq())[i] = q;
+            (ty, id, ObjKind::Endpoint(id))
+        }
+        ObjType::Notification => {
+            let id = take_slot(init_entry(ObjType::Notification, base, 0, true))?;
+            (ty, id, ObjKind::Notification(id))
+        }
+        ObjType::Reply => {
+            let id = take_slot(init_entry(ObjType::Reply, base, 0, true))?;
+            (ty, id, ObjKind::Reply(id))
+        }
+        ObjType::SchedContext => {
+            let id = take_slot(init_entry(ObjType::SchedContext, base, 0, true))?;
+            (ty, id, ObjKind::SchedContext(id, user_size as u32))
+        }
+        ObjType::CNode => {
+            let id = take_slot(init_entry(ObjType::CNode, base, 0, true))?;
+            let i = idx(id)?;
+            let mut t = alloc::boxed::Box::new(crate::cap::CapTable::new());
+            if !t.init(user_size as u8) { free_obj_slot(i); return None; }
+            (*objs())[i].cnode = alloc::boxed::Box::into_raw(t);
+            (ty, id, ObjKind::CNode(id))
+        }
+        ObjType::Tcb => {
+            // TCB: initialize the embedded CNode slots to empty and register it.
+            let id = take_slot(init_entry(ObjType::Tcb, base, 0, true))?;
+            (ty, id, ObjKind::Tcb(id))
+        }
+        ObjType::Untyped => {
+            let id = take_slot(init_entry(ObjType::Untyped, base, 0, true))?;
+            (ty, id, ObjKind::Untyped(id))
+        }
+        ObjType::SharedPage | ObjType::SharedRegion | ObjType::Device | ObjType::IrqControl
+        | ObjType::IrqHandler | ObjType::IoPort | ObjType::VSpace | ObjType::PageTable
+        | ObjType::Frame | ObjType::Vcpu | ObjType::Ept | ObjType::Iommu | ObjType::IoPageTable => {
+            return None;
+        }
+        _ => return None,
+    };
+    let _ = device;
+    let _ = id;
+    Some((id, kind))
+}
+
 pub fn create_boot_untyped(base: u64, bytes: u64) -> Option<u64> {
     crate::pmm::set_boot_untyped_range(base, bytes);
     if base == 0 || bytes == 0 || bytes % pmm::FRAME_SIZE as u64 != 0 { return None; }
     let pages = (bytes / pmm::FRAME_SIZE as u64) as usize;
-    {
-        reserve_one_obj();
-        for i in FreeObjSlots::new() {
-            if !(*objs())[i].live {
-                (*ubits())[i] = alloc::vec![0u64; (pages + 63) / 64];
-                (*objs())[i] = Entry {
-                    live: true,
-                    ty: ObjType::Untyped,
-                    frame: base,
-                    mmio_base: 0,
-                    mmio_len: bytes,
-                    pending: 0,
-                    waiter: -1, bound_tcb: -1,
-                    irq: 255,
-                    from_untyped: false,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_vspace: 0, tcb_cspace: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
-                let id = OBJ_ID_BASE + (i as u64) + 1;
-                BOOT_UNTYPED_ID.store(id, Ordering::Relaxed);
-                return Some(id);
-            }
-        }
-    }
-    None
+    let id = take_slot(init_entry(ObjType::Untyped, base, bytes, false))?;
+    if let Some(i) = idx(id) { (*ubits())[i] = alloc::vec![0u64; (pages + 63) / 64]; }
+    BOOT_UNTYPED_ID.store(id, Ordering::Relaxed);
+    Some(id)
 }
 
-/// Object id of the boot untyped (0 before boot_init_untyped runs).
 pub fn boot_untyped_id() -> u64 { BOOT_UNTYPED_ID.load(Ordering::Relaxed) }
 
-/// (base, total bytes) of an untyped region, or None.
 pub fn untyped_info(id: u64) -> Option<(u64, u64)> {
     match idx(id) {
-        Some(i) =>  {
-            if (*objs())[i].live && (*objs())[i].ty == ObjType::Untyped {
-                Some(((*objs())[i].frame, (*objs())[i].mmio_len))
-            } else {
-                None
-            }
-        },
-        None => None,
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Untyped => {
+            Some(((*objs())[i].frame, (*objs())[i].mmio_len))
+        }
+        _ => None,
     }
 }
 
-/// Supported Frame object sizes (seL4-sized frames): 4 KiB, 2 MiB, 1 GiB.
 pub const FRAME_SIZE_SMALL: u64 = 4096;
-
 pub const FRAME_SIZE_LARGE: u64 = 0x20_0000;
-
 pub const FRAME_SIZE_HUGE: u64 = 0x4000_0000;
 
-/// Carve a Frame of `size` bytes (4096, 2 MiB, 1 GiB) out of the untyped region
-/// `untyped_id` at byte `offset` (aligned to `size`, within the region). All
-/// pages of the frame are marked as subdivided in the untyped bitmap; the
-/// physical base must be aligned to `size` (the untyped base is page-aligned, so
-/// we verify the resulting physical address alignment as well).
+fn mark_pages(uidx: usize, first_page: usize, npages: usize) -> bool {
+    unsafe {
+        if first_page + npages > (*ubits())[uidx].len() * 64 { return false; }
+        for p in 0..npages {
+            let pg = first_page + p;
+            if ((*ubits())[uidx][pg / 64] >> (pg % 64)) & 1 != 0 { return false; }
+        }
+        for p in 0..npages {
+            let pg = first_page + p;
+            (*ubits())[uidx][pg / 64] |= 1 << (pg % 64);
+        }
+        true
+    }
+}
+
 pub fn untyped_retype_frame_sized(untyped_id: u64, offset: u64, size: u64) -> Option<u64> {
-    if size != FRAME_SIZE_SMALL && size != FRAME_SIZE_LARGE && size != FRAME_SIZE_HUGE {
-        return None;
-    }
+    if size != FRAME_SIZE_SMALL && size != FRAME_SIZE_LARGE && size != FRAME_SIZE_HUGE { return None; }
     let (base, len) = untyped_info(untyped_id)?;
-    if offset % size != 0 || offset + size > len {
-        return None;
-    }
+    if offset % size != 0 || offset + size > len { return None; }
     let phys = base + offset;
-    if phys % size != 0 {
-        return None; // hardware requires a leaf's PA aligned to its size
-    }
+    if phys % size != 0 { return None; }
     let uidx = idx(untyped_id)?;
     let first_page = (offset / pmm::FRAME_SIZE as u64) as usize;
     let npages = (size / pmm::FRAME_SIZE as u64) as usize;
-    // Retype-on-demand: refuse to carve pages already subdivided (no overlap).
-    unsafe {
-        for p in 0..npages {
-            let pg = first_page + p;
-            if pg / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][pg / 64] >> (pg % 64)) & 1 != 0 {
-                return None;
-            }
-        }
-        for p in 0..npages {
-            let pg = first_page + p;
-            (*ubits())[uidx][pg / 64] |= 1 << (pg % 64);
-        }
-        // seL4 retype clearing: zero the whole frame so no stale data from a
-        // previous owner is readable by the new capability holder.
-        core::ptr::write_bytes(phys as *mut u8, 0, size as usize);
-    }
-     {
-        reserve_one_obj();
-        for i in FreeObjSlots::new() {
-            if !(*objs())[i].live {
-                (*objs())[i] = Entry {
-                    live: true,
-                    ty: ObjType::Frame,
-                    frame: phys,
-                    mmio_base: 0,
-                    mmio_len: 0,
-                    pending: 0,
-                    waiter: -1, bound_tcb: -1,
-                    irq: 255,
-                    from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_vspace: 0, tcb_cspace: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: size, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
-                return Some(OBJ_ID_BASE + (i as u64) + 1);
-            }
-        }
-    }
-    None
+    if !mark_pages(uidx, first_page, npages) { return None; }
+    unsafe { core::ptr::write_bytes(phys as *mut u8, 0, size as usize) };
+    let mut e = init_entry(ObjType::Frame, phys, 0, true);
+    e.frame_size = size;
+    take_slot(e)
 }
 
-/// Size in bytes of a Frame object (4096 for non-Frame / unknown).
 pub fn frame_size(id: u64) -> u64 {
     match idx(id) {
-        Some(i) =>  {
-            if (*objs())[i].live && (*objs())[i].ty == ObjType::Frame {
-                let sz = (*objs())[i].frame_size;
-                if sz == 0 { FRAME_SIZE_SMALL } else { sz }
-            } else { FRAME_SIZE_SMALL }
-        },
-        None => FRAME_SIZE_SMALL,
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Frame => {
+            let sz = (*objs())[i].frame_size;
+            if sz == 0 { FRAME_SIZE_SMALL } else { sz }
+        }
+        _ => FRAME_SIZE_SMALL,
     }
 }
 
-/// (physical base) of a Frame object, or None.
 pub fn frame_info(id: u64) -> Option<u64> {
     match idx(id) {
-        Some(i) =>  {
-            if (*objs())[i].live && (*objs())[i].ty == ObjType::Frame {
-                Some((*objs())[i].frame)
-            } else {
-                None
-            }
-        },
-        None => None,
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Frame => Some((*objs())[i].frame),
+        _ => None,
     }
 }
 
-/// Carve a contiguous SharedRegion of `pages` pages from untyped `untyped_id` at
-/// byte `offset`. Returns the region object id. The region aliases the untyped's
-/// physical memory (like a Frame); it doesn't own it.
 pub fn untyped_retype_region(untyped_id: u64, offset: u64, pages: usize) -> Option<u64> {
     let (base, len) = untyped_info(untyped_id)?;
     let bytes = (pages * pmm::FRAME_SIZE) as u64;
-    if pages == 0
-        || offset % pmm::FRAME_SIZE as u64 != 0
-        || offset + bytes > len
-    {
-        return None;
-    }
+    if pages == 0 || offset % pmm::FRAME_SIZE as u64 != 0 || offset + bytes > len { return None; }
     let uidx = idx(untyped_id)?;
     let first = (offset / pmm::FRAME_SIZE as u64) as usize;
-    // Reserve all `pages` pages; refuse if any is already subdivided.
-     {
-        for p in 0..pages {
-            let pg = first + p;
-            if pg / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][pg / 64] >> (pg % 64)) & 1 != 0 {
-                return None;
-            }
-        }
-        for p in 0..pages {
-            let pg = first + p;
-            (*ubits())[uidx][pg / 64] |= 1 << (pg % 64);
-        }
-    }
+    if !mark_pages(uidx, first, pages) { return None; }
     let phys = base + offset;
     unsafe { core::ptr::write_bytes(phys as *mut u8, 0, bytes as usize) };
-     {
-        reserve_one_obj();
-        for i in FreeObjSlots::new() {
-            if !(*objs())[i].live {
-                (*objs())[i] = Entry {
-                    live: true,
-                    ty: ObjType::SharedRegion,
-                    frame: phys,
-                    mmio_base: 0,
-                    mmio_len: bytes,
-                    pending: 0,
-                    waiter: -1, bound_tcb: -1,
-                    irq: 255,
-                    from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_vspace: 0, tcb_cspace: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, va_slot: alloc_va_slot(), reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
-                return Some(OBJ_ID_BASE + (i as u64) + 1);
-            }
-        }
-    }
-    None
+    let mut e = init_entry(ObjType::SharedRegion, phys, bytes, true);
+    e.va_slot = alloc_va_slot();
+    take_slot(e)
 }
 
-/// Initialise the boot untyped pool with `pages` pages (called once at boot).
 #[allow(dead_code)]
 pub fn init_boot_untyped(pages: usize) {
-    if pages == 0 || pages > max_alloc_pages() {
-        return;
-    }
+    if pages == 0 || pages > max_alloc_pages() { return; }
     if let Some(base) = pmm::alloc_contiguous(pages) {
         BOOT_UNTYPED_BASE.store(base, Ordering::Relaxed);
         BOOT_UNTYPED_LEN.store((pages * pmm::FRAME_SIZE) as u64, Ordering::Relaxed);
@@ -219,176 +398,73 @@ pub fn init_boot_untyped(pages: usize) {
     }
 }
 
-/// Carve a contiguous region of `pages` pages from the boot untyped pool, if it
-/// has room. Returns (phys_base, true) for a pool-carved region, or None if the
-/// pool is exhausted/uninitialised (caller falls back to direct allocation).
 pub(crate) fn carve_boot_untyped(pages: usize) -> Option<u64> {
     let need = (pages * pmm::FRAME_SIZE) as u64;
     let base = BOOT_UNTYPED_BASE.load(Ordering::Relaxed);
     let len = BOOT_UNTYPED_LEN.load(Ordering::Relaxed);
     unsafe {
         let off = *BOOT_UNTYPED_OFF.get();
-        if base == 0 || off + need > len {
-            return None;
-        }
+        if base == 0 || off + need > len { return None; }
         let phys = base + off;
         *BOOT_UNTYPED_OFF.get() = off + need;
         Some(phys)
     }
 }
 
-/// Retype a page of the untyped as a first-class TCB object OR SchedContext. We
-/// reserve one page's worth of the untyped bitmap (the object metadata itself
-/// lives in the object table, like every kernel object; the untyped page is the
-/// "backing store" seL4 consumes per TCB/SC).
 pub(crate) fn retype_metadata_obj(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64> {
     let (base, len) = untyped_info(untyped_id)?;
-    if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len {
-        return None;
-    }
+    if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len { return None; }
     let uidx = idx(untyped_id)?;
     let page = (offset / pmm::FRAME_SIZE as u64) as usize;
-     {
-        if page / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][page / 64] >> (page % 64)) & 1 != 0 {
-            return None;
-        }
-        (*ubits())[uidx][page / 64] |= 1 << (page % 64);
-    }
+    if !mark_pages(uidx, page, 1) { return None; }
     let phys = base + offset;
-    // seL4: retype clears the object memory before handing it to the new owner,
-    // so a page recycled from another security domain never leaks its old
-    // contents (issue: untyped_retype previously left stale bytes readable).
     unsafe { core::ptr::write_bytes(phys as *mut u8, 0, pmm::FRAME_SIZE) };
-    // A TCB object also owns its kernel stack, carved from the SAME untyped
-    // right after the TCB page (seL4: the TCB's stack is part of the object's
-    // untyped allocation). Reserve and zero the stack pages now.
     let mut kstack = 0u64;
     if ty == ObjType::Tcb {
         let kpages = (crate::sched::KSTACK + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE;
-        let first = page + 1;
-        if first + kpages > (*ubits())[uidx].len() * 64 {
-            return None;
-        }
-         {
-            for p in 0..kpages {
-                let pg = first + p;
-                if pg / 64 >= (*ubits())[uidx].len()
-                    || ((*ubits())[uidx][pg / 64] >> (pg % 64)) & 1 != 0
-                {
-                    return None;
-                }
-                (*ubits())[uidx][pg / 64] |= 1 << (pg % 64);
-            }
-        }
+        if !mark_pages(uidx, page + 1, kpages) { return None; }
         kstack = base + offset + pmm::FRAME_SIZE as u64;
-        unsafe {
-            core::ptr::write_bytes(kstack as *mut u8, 0, kpages * pmm::FRAME_SIZE);
-        }
+        unsafe { core::ptr::write_bytes(kstack as *mut u8, 0, kpages * pmm::FRAME_SIZE) };
     }
-     {
-        reserve_one_obj();
-        for i in FreeObjSlots::new() {
-            if !(*objs())[i].live {
-                (*objs())[i] = Entry {
-                    live: true,
-                    ty,
-                    frame: phys,
-                    tcb_kstack: kstack, tcb_vspace: 0, tcb_cspace: 0,
-                    mmio_base: 0,
-                    mmio_len: 0,
-                    pending: 0,
-                    waiter: -1, bound_tcb: -1,
-                    irq: 255,
-                    from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
-                return Some(OBJ_ID_BASE + (i as u64) + 1);
-            }
-        }
-    }
-    None
+    let mut e = init_entry(ty, phys, 0, true);
+    e.frame_size = 4096;
+    e.tcb_kstack = kstack;
+    take_slot(e)
 }
 
-/// Retype an untyped page as a first-class TCB object (seL4 TCB).
 pub fn untyped_retype_tcb(untyped_id: u64, offset: u64) -> Option<u64> {
     retype_metadata_obj(untyped_id, offset, ObjType::Tcb)
 }
 
-/// Retype an untyped page as a first-class SchedContext object (seL4 SchedContext).
 pub fn untyped_retype_sched_context(untyped_id: u64, offset: u64) -> Option<u64> {
     retype_metadata_obj(untyped_id, offset, ObjType::SchedContext)
 }
 
-/// Retype a page of the untyped as a first-class VSpace object (seL4 VSpace): a
-/// page-table root. The untyped page backs the object; the actual PML4 root is
-/// allocated fresh (zero-filled) so the VSpace starts empty.
 pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
-    // Reserve the untyped page (ownership accounting), then create the object.
     let (base, len) = untyped_info(untyped_id)?;
-    if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len {
-        return None;
-    }
+    if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len { return None; }
     let uidx = idx(untyped_id)?;
     let page = (offset / pmm::FRAME_SIZE as u64) as usize;
-     {
-        if page / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][page / 64] >> (page % 64)) & 1 != 0 {
-            return None;
-        }
-        (*ubits())[uidx][page / 64] |= 1 << (page % 64);
-    }
-    // A new, zeroed page-table root for this VSpace (identity low map so kernel is
-    // reachable if it's ever loaded; user mappings go above 1 GiB).
+    if !mark_pages(uidx, page, 1) { return None; }
     let root = crate::arch::new_kernel_space();
-     {
-        reserve_one_obj();
-        for i in FreeObjSlots::new() {
-            if !(*objs())[i].live {
-                (*objs())[i] = Entry {
-                    live: true,
-                    ty: ObjType::VSpace,
-                    frame: base + offset, // the untyped page backing this object
-                    mmio_base: root,      // the PML4 root physical address
-                    mmio_len: 0,
-                    pending: 0,
-                    waiter: -1, bound_tcb: -1,
-                    irq: 255,
-                    from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_vspace: 0, tcb_cspace: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
-                return Some(OBJ_ID_BASE + (i as u64) + 1);
-            }
-        }
-    }
-    None
+    let mut e = init_entry(ObjType::VSpace, base + offset, 0, true);
+    e.mmio_base = root;
+    e.frame_size = 4096;
+    take_slot(e)
 }
 
-/// Retype a 4 KiB page of the untyped as a first-class Endpoint (seL4
-/// Endpoint) or Notification object. The page is reserved in the untyped bitmap
-/// and zeroed; destroying the object later clears the bitmap page again
-/// (Untyped_Revoke / destroy reclaim path).
 pub fn untyped_retype_pagetable(untyped_id: u64, offset: u64) -> Option<u64> {
     let (_base, len) = untyped_info(untyped_id)?;
     if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len { return None; }
     let uidx = idx(untyped_id)?;
     let page = (offset / pmm::FRAME_SIZE as u64) as usize;
-     {
-        if page / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][page / 64] >> (page % 64)) & 1 != 0 { return None; }
-        (*ubits())[uidx][page / 64] |= 1 << (page % 64);
-    }
+    if !mark_pages(uidx, page, 1) { return None; }
     let frame = crate::pagetable::alloc_table_frame()?;
-     {
-        reserve_one_obj();
-        for i in FreeObjSlots::new() {
-            if !(*objs())[i].live {
-                (*objs())[i] = Entry {
-                    live: true, ty: ObjType::PageTable, frame, mmio_base: 0, mmio_len: 0,
-                    pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_vspace: 0, tcb_cspace: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
-                    frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
-                return Some(OBJ_ID_BASE + (i as u64) + 1);
-            }
-        }
-    }
-    pmm::free_frame(frame);
-    None
+    let mut e = init_entry(ObjType::PageTable, frame, 0, true);
+    e.frame_size = 4096;
+    let id = take_slot(e);
+    if id.is_none() { pmm::free_frame(frame); }
+    id
 }
 
 pub fn untyped_retype_iommu(untyped_id: u64, offset: u64) -> Option<u64> {
@@ -396,55 +472,27 @@ pub fn untyped_retype_iommu(untyped_id: u64, offset: u64) -> Option<u64> {
     if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len { return None; }
     let uidx = idx(untyped_id)?;
     let page = (offset / pmm::FRAME_SIZE as u64) as usize;
-     {
-        if page / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][page / 64] >> (page % 64)) & 1 != 0 { return None; }
-        (*ubits())[uidx][page / 64] |= 1 << (page % 64);
-    }
+    if !mark_pages(uidx, page, 1) { return None; }
     let root = crate::vmm::iommu_create()?;
-     {
-        reserve_one_obj();
-        for i in FreeObjSlots::new() {
-            if !(*objs())[i].live {
-                (*objs())[i] = Entry {
-                    live: true, ty: ObjType::Iommu, frame: root, mmio_base: 0, mmio_len: 0,
-                    pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_vspace: 0, tcb_cspace: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
-                    frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
-                return Some(OBJ_ID_BASE + (i as u64) + 1);
-            }
-        }
-    }
-    crate::vmm::iommu_destroy(root);
-    None
+    let mut e = init_entry(ObjType::Iommu, root, 0, true);
+    e.frame_size = 4096;
+    let id = take_slot(e);
+    if id.is_none() { crate::vmm::iommu_destroy(root); }
+    id
 }
 
 pub fn untyped_retype_ept(untyped_id: u64, offset: u64) -> Option<u64> {
-    // Reserve one untyped page as the Ept object's backing slot, then allocate
-    // the EPT root table (like VSpace/NOTIF) from PMM.
     let (_base, len) = untyped_info(untyped_id)?;
     if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len { return None; }
     let uidx = idx(untyped_id)?;
     let page = (offset / pmm::FRAME_SIZE as u64) as usize;
-     {
-        if page / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][page / 64] >> (page % 64)) & 1 != 0 { return None; }
-        (*ubits())[uidx][page / 64] |= 1 << (page % 64);
-    }
+    if !mark_pages(uidx, page, 1) { return None; }
     let root = crate::vmm::ept_create()?;
-     {
-        reserve_one_obj();
-        for i in FreeObjSlots::new() {
-            if !(*objs())[i].live {
-                (*objs())[i] = Entry {
-                    live: true, ty: ObjType::Ept, frame: root, mmio_base: 0, mmio_len: 0,
-                    pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_vspace: 0, tcb_cspace: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0,
-                    frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
-                return Some(OBJ_ID_BASE + (i as u64) + 1);
-            }
-        }
-    }
-    crate::vmm::ept_destroy(root);
-    None
+    let mut e = init_entry(ObjType::Ept, root, 0, true);
+    e.frame_size = 4096;
+    let id = take_slot(e);
+    if id.is_none() { crate::vmm::ept_destroy(root); }
+    id
 }
 
 pub fn untyped_retype_ep_notif(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64> {
@@ -453,186 +501,79 @@ pub fn untyped_retype_ep_notif(untyped_id: u64, offset: u64, ty: ObjType) -> Opt
         && ty != ObjType::SharedPage && ty != ObjType::IrqHandler
         && ty != ObjType::IrqControl { return None; }
     let (base, len) = untyped_info(untyped_id)?;
-    if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len {
-        return None;
-    }
+    if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len { return None; }
     let uidx = idx(untyped_id)?;
     let page = (offset / pmm::FRAME_SIZE as u64) as usize;
-     {
-        if page / 64 >= (*ubits())[uidx].len() || ((*ubits())[uidx][page / 64] >> (page % 64)) & 1 != 0 {
-            return None;
-        }
-        (*ubits())[uidx][page / 64] |= 1 << (page % 64);
-    }
+    if !mark_pages(uidx, page, 1) { return None; }
     let phys = base + offset;
     unsafe { core::ptr::write_bytes(phys as *mut u8, 0, pmm::FRAME_SIZE) };
-     {
-        reserve_one_obj();
-        for i in FreeObjSlots::new() {
-            if !(*objs())[i].live {
-                // SharedPage needs a unique user VA slot (same rule as create_full);
-                // IrqHandler retyped from untyped defaults to IRQ line 0.
-                let vslot = if ty == ObjType::SharedPage { alloc_va_slot() } else { 0 };
-                let irq0 = if ty == ObjType::IrqHandler { 0u8 } else { 255u8 };
-                (*objs())[i] = Entry {
-                    live: true,
-                    ty,
-                    frame: phys,
-                    mmio_base: 0,
-                    mmio_len: 0,
-                    pending: 0,
-                    waiter: -1, bound_tcb: -1,
-                    irq: irq0,
-                    from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_vspace: 0, tcb_cspace: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 0, va_slot: vslot, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
-                if ty == ObjType::Endpoint {
-                    if !ensure_epq(i) { free_obj_slot(i); return None; }
-                    let q = alloc_ep_queue();
-                    if q.is_null() { (*epq())[i] = core::ptr::null_mut(); free_obj_slot(i); return None; }
-                    (*epq())[i] = q;
-                }
-                if ty == ObjType::CNode {
-                    // A CNode owns a heap-allocated capability table (seL4 CNode).
-                    let t = alloc::boxed::Box::new(crate::cap::CapTable::new());
-                    let ptr = alloc::boxed::Box::into_raw(t);
-                    (*objs())[i].cnode = ptr;
-                }
-                return Some(OBJ_ID_BASE + (i as u64) + 1);
-            }
-        }
+    let mut e = init_entry(ty, phys, 0, true);
+    if ty == ObjType::SharedPage { e.va_slot = alloc_va_slot(); }
+    if ty == ObjType::IrqHandler { e.irq = 0; }
+    let id = take_slot(e)?;
+    let i = idx(id)?;
+    if ty == ObjType::Endpoint {
+        if !ensure_epq(i) { free_obj_slot(i); return None; }
+        let q = alloc_ep_queue();
+        if q.is_null() { free_obj_slot(i); return None; }
+        (*epq())[i] = q;
     }
-    None
+    if ty == ObjType::CNode {
+        let t = alloc::boxed::Box::new(crate::cap::CapTable::new());
+        (*objs())[i].cnode = alloc::boxed::Box::into_raw(t);
+    }
+    Some(id)
 }
 
-/// Split off a child Untyped object from a parent untyped: the child covers
-/// `pages` pages at `offset` within the parent and becomes an independent untyped
-/// node (seL4's hierarchical retype — the untyped forms a capability graph, not a
-/// single flat bitmap). The child's pages are reserved in the parent's bitmap; on
-/// child destroy they're returned to the parent. Returns the child object id.
 pub fn untyped_split(parent_id: u64, offset: u64, pages: usize) -> Option<u64> {
     let (base, len) = untyped_info(parent_id)?;
     let bytes = (pages * pmm::FRAME_SIZE) as u64;
-    if pages == 0 || pages > 4096
-        || offset % pmm::FRAME_SIZE as u64 != 0
-        || offset + bytes > len
-    {
-        return None;
-    }
+    if pages == 0 || pages > 4096 || offset % pmm::FRAME_SIZE as u64 != 0 || offset + bytes > len { return None; }
     let pidx = idx(parent_id)?;
     let first = (offset / pmm::FRAME_SIZE as u64) as usize;
-     {
-        for p in 0..pages {
-            let pg = first + p;
-            if pg / 64 >= (*ubits())[pidx].len() || ((*ubits())[pidx][pg / 64] >> (pg % 64)) & 1 != 0 {
-                return None;
-            }
-        }
-        // Reserve the child's pages in the parent's bitmap (the parent now owns a
-        // sub-tree; these pages are accounted to the child).
-        for p in 0..pages {
-            let pg = first + p;
-            (*ubits())[pidx][pg / 64] |= 1 << (pg % 64);
-        }
-        reserve_one_obj();
-        for i in FreeObjSlots::new() {
-            if !(*objs())[i].live {
-                (*ubits())[i] = alloc::vec![0u64; (pages + 63) / 64];
-                (*objs())[i] = Entry {
-                    live: true,
-                    ty: ObjType::Untyped,
-                    frame: base + offset,
-                    mmio_base: parent_id, // back-pointer: capability-graph parent
-                    mmio_len: bytes,
-                    pending: 0,
-                    waiter: -1, bound_tcb: -1,
-                    irq: 255,
-                    from_untyped: true,
-                    tcb_tid: -1, tcb_entry: 0, tcb_kstack: 0, tcb_vspace: 0, tcb_cspace: 0, tcb_stack: 0, sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_refill: [(0,0); MAX_SC_REFILL], sc_refill_n: 0, frame_refs: 0, frame_size: 4096, va_slot: 0, reply_to: -1, reply_seq: 0, cnode: core::ptr::null_mut(), badge: 0 };
-                return Some(OBJ_ID_BASE + (i as u64) + 1);
-            }
-        }
-    }
-    None
+    if !mark_pages(pidx, first, pages) { return None; }
+    let id = take_slot(init_entry(ObjType::Untyped, base + offset, bytes, true))?;
+    let i = idx(id)?;
+    (*objs())[i].mmio_base = parent_id;
+    (*ubits())[i] = alloc::vec![0u64; (pages + 63) / 64];
+    Some(id)
 }
 
-/// seL4 Untyped_Revoke: destroy every object retyped from `untyped_id` (its
-/// whole retype subtree) and clear their pages in the untyped bitmap so the
-/// memory can be retyped again. Split child untyped caps are left intact (their
-/// own page ranges stay reserved in this untyped); the untyped itself and any
-/// parent untyped in the capability graph are never destroyed. Returns the
-/// number of derived objects revoked.
 pub fn untyped_revoke(untyped_id: u64) -> usize {
-    let (base, len) = match untyped_info(untyped_id) {
-        Some(v) => v,
-        None => return 0,
-    };
+    let (base, len) = match untyped_info(untyped_id) { Some(v) => v, None => return 0 };
     let mut total = 0usize;
-    // Repeated passes: destroying an object can revoke caps and in turn make
-    // more work (e.g. a TCB finalise); loop until no live derived object remains
-    // in this untyped's physical range.
     loop {
         let mut victims = alloc::vec::Vec::new();
-         {
-            for i in 0..objs().len() {
-                let e = &(*objs())[i];
-                if !e.live || !e.from_untyped || e.frame == 0 { continue; }
-                // Never destroy an untyped container from here (the revoke
-                // target itself or a split child shares the physical range).
-                if e.ty == ObjType::Untyped { continue; }
-                if e.frame >= base && e.frame < base + len {
-                    victims.push(OBJ_ID_BASE + (i as u64) + 1);
-                }
-            }
+        for i in 0..objs().len() {
+            let e = &(*objs())[i];
+            if !e.live || !e.from_untyped || e.frame == 0 { continue; }
+            if e.ty == ObjType::Untyped { continue; }
+            if e.frame >= base && e.frame < base + len { victims.push(OBJ_ID_BASE + (i as u64) + 1); }
         }
         if victims.is_empty() { break; }
-        for id in victims {
-            let n = destroy(id);
-            total += 1;
-            let _ = n;
-        }
-        // Defensive: if a victim could not be destroyed (should not happen), bail
-        // rather than loop forever.
+        for id in victims { let _ = destroy(id); total += 1; }
         if total > 1024 { break; }
     }
     total
 }
 
-/// Clear the untyped allocation bits covering [frame, frame+pages*4K) in the
-/// INNERMOST untyped that owns that physical range (retype-on-demand reclaim on
-/// destroy).
-///
-/// When an untyped has been split (`untyped_split`), the child range is a
-/// sub-range of the parent's, and the parent's bitmap keeps the child's pages
-/// reserved so the parent can never hand out a page owned by a live child. A
-/// destroyed object carved from the child must therefore clear ONLY the child
-/// bitmap (the innermost covering untyped = the smallest range); clearing the
-/// parent too would free pages that the child still owns and allow the parent
-/// to retype them (double allocation of the same physical page).
 pub(crate) fn clear_untyped_bits_for(frame: u64, pages: usize) {
-     {
-        let mut best: Option<usize> = None;
-        let mut best_len = u64::MAX;
-        for i in 0..objs().len() {
-            let e = &(*objs())[i];
-            if e.live && e.ty == ObjType::Untyped && e.frame != 0 {
-                let ub = e.frame;
-                let ul = e.mmio_len;
-                if frame >= ub && frame < ub + ul && ul < best_len {
-                    best = Some(i);
-                    best_len = ul;
-                }
-            }
+    let mut best: Option<usize> = None;
+    let mut best_len = u64::MAX;
+    for i in 0..objs().len() {
+        let e = &(*objs())[i];
+        if e.live && e.ty == ObjType::Untyped && e.frame != 0 {
+            let (ub, ul) = (e.frame, e.mmio_len);
+            if frame >= ub && frame < ub + ul && ul < best_len { best = Some(i); best_len = ul; }
         }
-        if let Some(i) = best {
-            let ub = (*objs())[i].frame;
-            if frame >= ub {
-                let first = ((frame - ub) / pmm::FRAME_SIZE as u64) as usize;
-                for p in 0..pages {
-                    let pg = first + p;
-                    if pg / 64 < (*ubits())[i].len() {
-                        (*ubits())[i][pg / 64] &= !(1u64 << (pg % 64));
-                    }
-                }
+    }
+    if let Some(i) = best {
+        let ub = (*objs())[i].frame;
+        if frame >= ub {
+            let first = ((frame - ub) / pmm::FRAME_SIZE as u64) as usize;
+            for p in 0..pages {
+                let pg = first + p;
+                if pg / 64 < (*ubits())[i].len() { (*ubits())[i][pg / 64] &= !(1u64 << (pg % 64)); }
             }
         }
     }

@@ -1,61 +1,161 @@
-//! Structured kernel error codes (ABI v2).
+//! seL4 syscall error / lookup-fault model.
 //!
-//! A kernel operation that fails returns a tagged error word:
-//!   bits 63..32 = `ERR_TAG` (0xE000_0000)
-//!   bits 31..0  = error code (`EC_*`)
-//!
-//! Successful results are untagged. The codes follow the seL4 error model
-//! (InvalidCapability, FailedLookup, RangeError, AlignmentError, OutOfMemory,
-//! ...) plus the IPC liveness errors Timeout / PeerDied and the capability
-//! protocol errors InvalidState / DeleteFirst.
+//! Mirrors `include/api/failures.h` + `libsel4/include/sel4/errors.h`:
+//!   * `seL4_Error` is returned through the *label* field of the reply
+//!     MessageInfo (see `replyFromKernel_error` in endpoint.rs).
+//!   * details (invalid argument number, range bounds, memory left, lookup
+//!     fault) are written to the reply MRs.
 
-#![allow(dead_code)] // complete ABI error table; some codes are only returned on other paths
+use crate::abi::*;
+use crate::sync::SyncCell;
 
-pub const ERR_TAG: u64 = 0xE000_0000_0000_0000;
-pub const ERR_TAG_MASK: u64 = 0xFFFF_FFFF_0000_0000;
-pub const ERR_CODE_MASK: u64 = 0x0000_0000_FFFF_FFFF;
+pub type Error = u64; // seL4_Error
 
-/// Plain error codes (also used where a u32 code is returned, e.g. easyrt).
-pub const EC_NONE: u32 = 0;
-pub const EC_INVALID_ARGUMENT: u32 = 1;
-pub const EC_INVALID_CAPABILITY: u32 = 2;
-pub const EC_MISSING_CAPABILITY: u32 = 3;
-pub const EC_FAILED_LOOKUP: u32 = 4;
-pub const EC_RANGE_ERROR: u32 = 5;
-pub const EC_ALIGNMENT_ERROR: u32 = 6;
-pub const EC_OUT_OF_MEMORY: u32 = 7;
-pub const EC_TRUNCATED: u32 = 8;
-pub const EC_NOT_SUPPORTED: u32 = 9;
-pub const EC_REVOKED: u32 = 10;
-pub const EC_TIMEOUT: u32 = 11;
-pub const EC_PEER_DIED: u32 = 12;
-pub const EC_INVALID_STATE: u32 = 13;
-pub const EC_DELETE_FIRST: u32 = 14;
+pub const OK: Error = SE_NO_ERROR;
 
-/// Tagged error return values (ABI).
-pub const ERR_INVALID_ARGUMENT: u64 = ERR_TAG | EC_INVALID_ARGUMENT as u64;
-pub const ERR_INVALID_CAPABILITY: u64 = ERR_TAG | EC_INVALID_CAPABILITY as u64;
-pub const ERR_MISSING_CAPABILITY: u64 = ERR_TAG | EC_MISSING_CAPABILITY as u64;
-pub const ERR_FAILED_LOOKUP: u64 = ERR_TAG | EC_FAILED_LOOKUP as u64;
-pub const ERR_RANGE_ERROR: u64 = ERR_TAG | EC_RANGE_ERROR as u64;
-pub const ERR_ALIGNMENT_ERROR: u64 = ERR_TAG | EC_ALIGNMENT_ERROR as u64;
-pub const ERR_OUT_OF_MEMORY: u64 = ERR_TAG | EC_OUT_OF_MEMORY as u64;
-pub const ERR_TRUNCATED: u64 = ERR_TAG | EC_TRUNCATED as u64;
-pub const ERR_NOT_SUPPORTED: u64 = ERR_TAG | EC_NOT_SUPPORTED as u64;
-pub const ERR_REVOKED: u64 = ERR_TAG | EC_REVOKED as u64;
-pub const ERR_TIMEOUT: u64 = ERR_TAG | EC_TIMEOUT as u64;
-pub const ERR_PEER_DIED: u64 = ERR_TAG | EC_PEER_DIED as u64;
-pub const ERR_INVALID_STATE: u64 = ERR_TAG | EC_INVALID_STATE as u64;
-pub const ERR_DELETE_FIRST: u64 = ERR_TAG | EC_DELETE_FIRST as u64;
-
-/// True when `v` is a tagged kernel error.
-#[inline]
-pub const fn is_err(v: u64) -> bool {
-    (v & ERR_TAG_MASK) == ERR_TAG
+#[derive(Clone, Copy)]
+pub struct SyscallError {
+    pub ty: Error,
+    pub invalid_argument_number: u64,
+    pub invalid_cap_number: u64,
+    pub range_error_min: u64,
+    pub range_error_max: u64,
+    pub memory_left: u64,
+    pub failed_lookup_was_source: bool,
 }
 
-/// Plain error code of `v` (0 for a successful untagged value).
+impl SyscallError {
+    pub const fn none() -> Self {
+        SyscallError {
+            ty: SE_NO_ERROR,
+            invalid_argument_number: 0,
+            invalid_cap_number: 0,
+            range_error_min: 0,
+            range_error_max: 0,
+            memory_left: 0,
+            failed_lookup_was_source: false,
+        }
+    }
+}
+
+/// Lookup failure record (seL4 `current_lookup_fault`).
+#[derive(Clone, Copy)]
+pub struct LookupFault {
+    pub ty: u64,          // seL4_LookupFailureType
+    pub bits_left: u64,
+    pub bits_found: u64,
+    pub guard_found: u64,
+    pub guard_size: u64,
+}
+
+impl LookupFault {
+    pub const fn none() -> Self {
+        LookupFault { ty: LUF_NO_FAILURE, bits_left: 0, bits_found: 0, guard_found: 0, guard_size: 0 }
+    }
+    pub const fn invalid_root() -> Self { LookupFault { ty: LUF_INVALID_ROOT, ..LookupFault::none() } }
+    pub const fn missing_capability(bits_left: u64) -> Self {
+        LookupFault { ty: LUF_MISSING_CAPABILITY, bits_left, ..LookupFault::none() }
+    }
+    pub const fn depth_mismatch(level_bits: u64, bits_left: u64) -> Self {
+        LookupFault { ty: LUF_DEPTH_MISMATCH, bits_found: level_bits, bits_left, ..LookupFault::none() }
+    }
+    pub const fn guard_mismatch(guard_found: u64, bits_left: u64, guard_size: u64) -> Self {
+        LookupFault { ty: LUF_GUARD_MISMATCH, guard_found, bits_left, guard_size, ..LookupFault::none() }
+    }
+}
+
+/// Currently pending syscall error and lookup fault. Kernel entry code
+/// serialises all syscall/invocation execution (global BKL), so a single
+/// cell matches seL4's global `current_syscall_error`.
+static CURRENT_ERROR: SyncCell<SyscallError> = SyncCell::new(SyscallError::none());
+static CURRENT_LOOKUP_FAULT: SyncCell<LookupFault> = SyncCell::new(LookupFault::none());
+
 #[inline]
-pub const fn err_code(v: u64) -> u32 {
-    if is_err(v) { (v & ERR_CODE_MASK) as u32 } else { 0 }
+pub fn reset() {
+    unsafe {
+        *CURRENT_ERROR.get() = SyscallError::none();
+        *CURRENT_LOOKUP_FAULT.get() = LookupFault::none();
+    }
+}
+
+#[inline]
+pub fn set(err: SyscallError) {
+    unsafe { *CURRENT_ERROR.get() = err; }
+}
+
+#[inline]
+pub fn set_type(ty: Error) {
+    unsafe {
+        (*CURRENT_ERROR.get()).ty = ty;
+    }
+}
+
+#[inline]
+pub fn set_lookup_fault(lf: LookupFault) {
+    unsafe { *CURRENT_LOOKUP_FAULT.get() = lf; }
+}
+
+#[inline]
+pub fn get() -> SyscallError {
+    unsafe { *CURRENT_ERROR.get() }
+}
+
+#[inline]
+pub fn get_lookup_fault() -> LookupFault {
+    unsafe { *CURRENT_LOOKUP_FAULT.get() }
+}
+
+#[inline]
+pub fn set_invalid_argument(n: u64) {
+    let mut e = get();
+    e.ty = SE_INVALID_ARGUMENT;
+    e.invalid_argument_number = n;
+    set(e);
+}
+
+#[inline]
+pub fn set_invalid_capability(n: u64) {
+    let mut e = get();
+    e.ty = SE_INVALID_CAPABILITY;
+    e.invalid_cap_number = n;
+    set(e);
+}
+
+#[inline]
+pub fn set_range_error(min: u64, max: u64) {
+    let mut e = get();
+    e.ty = SE_RANGE_ERROR;
+    e.range_error_min = min;
+    e.range_error_max = max;
+    set(e);
+}
+
+#[inline]
+pub fn set_failed_lookup(was_source: bool, lf: LookupFault) {
+    let mut e = get();
+    e.ty = SE_FAILED_LOOKUP;
+    e.failed_lookup_was_source = was_source;
+    set(e);
+    set_lookup_fault(lf);
+}
+
+#[inline]
+pub fn set_not_enough_memory(memory_left: u64) {
+    let mut e = get();
+    e.ty = SE_NOT_ENOUGH_MEMORY;
+    e.memory_left = memory_left;
+    set(e);
+}
+
+/// Macro-style helper: set error type and return it as the invocation result.
+#[inline]
+pub fn fail(ty: Error) -> Error {
+    set_type(ty);
+    ty
+}
+
+/// True if `v` is a non-zero seL4 error code (used by stateless helpers).
+#[inline]
+pub const fn is_err(v: u64) -> bool {
+    v != 0 && v <= SE_NOT_ENOUGH_MEMORY
 }
