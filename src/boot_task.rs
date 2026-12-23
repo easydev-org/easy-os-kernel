@@ -358,26 +358,57 @@ pub fn grant_root_caps(
     }
     let untyped_end = slot;
 
+    // ---- Boot payload argument (parsed before sizing the extra BI pages) ----
+    let payload = parse_payload_arg(cmdline)
+        .or_else(|| _archive.map(|(a, b)| (a as u64, b as u64)));
+
     // ---- Extra BootInfo page(s): seL4 extraLen/extraBIPages mechanism --------
-    // The extra page is mapped at bootinfo_va + 4096 in the root task's VSpace
-    // and its Frame cap is granted; chunks carry a { id, len } header.
-    let extra_phys = match crate::pmm::alloc_frame() {
-        Some(p) => { unsafe { core::ptr::write_bytes(p as *mut u8, 0, 0x1000) }; p }
-        None => { puts("[mk]   extra bootinfo frame alloc failed\n"); return false; }
-    };
-    let extra_id = match object::create(object::ObjType::Frame) {
-        Some(id) => {
-            if let Some(e) = object::entry(id) { e.frame = extra_phys; e.from_untyped = true; e.frame_size = 4096; }
-            id
+    // seL4 `calculate_extra_bi_size_bits`: size the platform chunks first, allocate
+    // the smallest power-of-two-aligned page run covering them, map each page at
+    // bootinfo_va + BI_EXTRA_OFFSET + p*4096 and expose a Frame cap per page.
+    let extra_va = bi_va + BI_EXTRA_OFFSET as u64;
+    let mut extra_need: usize = 0;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::acpi::rsdp_pa().is_some() { extra_need += BOOTINFO_HEADER_BYTES + 36; } // sizeof(acpi_rsdp_t) = ACPI_V2_SIZE
+        extra_need += BOOTINFO_HEADER_BYTES + 4; // seL4: header + uint32_t tsc freq
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        if let Some((dtb_pa, dtb_sz)) = crate::platform::dtb_info() {
+            if dtb_pa != 0 { extra_need += BOOTINFO_HEADER_BYTES + ((dtb_sz as usize + 7) & !7); }
         }
-        None => { puts("[mk]   extra bootinfo frame object failed\n"); return false; }
+    }
+    if payload.is_some() { extra_need += BOOTINFO_HEADER_BYTES + 24; }
+    if extra_need == 0 { extra_need = BOOTINFO_HEADER_BYTES; } // padding chunk
+    const MAX_EXTRA_BI_PAGES: usize = 64;
+    let extra_pages = ((extra_need + 0xFFF) / 0x1000).clamp(1, MAX_EXTRA_BI_PAGES);
+    let extra_cap = extra_pages * 0x1000;
+    let extra_phys = match crate::pmm::alloc_contiguous(extra_pages) {
+        Some(p) => { unsafe { core::ptr::write_bytes(p as *mut u8, 0, extra_cap) }; p }
+        None => { puts("[mk]   extra bootinfo frames alloc failed\n"); return false; }
     };
     let extra_slot = slot;
-    let _ = crate::sched::give_cap_at(t, extra_slot as usize, ObjKind::Frame(extra_id), Rights::ALL, 0);
-    slot += 1;
-    let extra_va = bi_va + BI_EXTRA_OFFSET as u64;
-    crate::arch::map_page(root_cr3, extra_va, extra_phys,
-        crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER);
+    for pg in 0..extra_pages {
+        let pa = extra_phys + (pg as u64) * 0x1000;
+        let fid = match object::create(object::ObjType::Frame) {
+            Some(id) => {
+                if let Some(e) = object::entry(id) { e.frame = pa; e.from_untyped = true; e.frame_size = 4096; }
+                id
+            }
+            None => { puts("[mk]   extra bootinfo frame object failed\n"); return false; }
+        };
+        let cap = Cap::new(ObjKind::Frame(fid), Rights::ALL, 0);
+        if !crate::sched::give_cap_raw(t, slot as usize, cap) {
+            let _ = object::destroy(fid);
+            puts("[mk]   extra bootinfo frame cap failed\n");
+            return false;
+        }
+        slot += 1;
+        crate::arch::map_page(root_cr3, extra_va + (pg as u64) * 0x1000, pa,
+            crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER);
+    }
+    let extra_slot_end = slot;
     let mut extra_len: u64 = 0;
 
     // ---- Boot payload: one Frame capability per page (seL4 Frame caps; no
@@ -385,8 +416,6 @@ pub fn grant_root_caps(
     let mut payload_slot = 0u64;
     let mut payload_pages = 0u64;
     let mut payload_size = 0u64;
-    let payload = parse_payload_arg(cmdline)
-        .or_else(|| _archive.map(|(a, b)| (a as u64, b as u64)));
     if let Some((pa, sz)) = payload {
         let pages = (sz + 0xfff) / 0x1000;
         if pages > 0 && pages <= 512 && crate::pmm::reserve_range(pa, sz) {
@@ -418,64 +447,62 @@ pub fn grant_root_caps(
         let ep = extra_phys as *mut u64;
         let mut off: usize = 0;
         // seL4 platform chunks (seL4_BootInfoHeader ids from bootinfo_types.h):
-        //   x86: ACPI RSDP (3) and TSC frequency (5);
-        //   DT platforms: FDT (6). Then our EASY_BOOTINFO_PAYLOAD (0x1000).
+        //   x86: ACPI RSDP (3, 36 bytes) and TSC frequency (5, u32);
+        //   DT platforms: FDT (6, whole DTB). Then EASY_BOOTINFO_PAYLOAD (0x1000).
         #[cfg(target_arch = "x86_64")]
-        if off + BOOTINFO_HEADER_BYTES + 40 <= BI_EXTRA_OFFSET {
-            if let Some(rsdp_pa) = crate::acpi::rsdp_pa() {
+        if let Some(rsdp_pa) = crate::acpi::rsdp_pa() {
+            if off + BOOTINFO_HEADER_BYTES + 36 <= extra_cap {
                 unsafe {
                     *ep.add(off / 8) = 3; // SEL4_BOOTINFO_HEADER_X86_ACPI_RSDP
-                    *ep.add(off / 8 + 1) = (BOOTINFO_HEADER_BYTES + 40) as u64;
+                    *ep.add(off / 8 + 1) = (BOOTINFO_HEADER_BYTES + 36) as u64;
                     let dst = (ep as *mut u8).add(off + BOOTINFO_HEADER_BYTES);
                     let src = rsdp_pa as *const u8;
-                    for i in 0..40 { *dst.add(i) = core::ptr::read_volatile(src.add(i)); }
+                    for i in 0..36 { *dst.add(i) = core::ptr::read_volatile(src.add(i)); }
                 }
-                off += BOOTINFO_HEADER_BYTES + 40;
+                off += BOOTINFO_HEADER_BYTES + 36;
             }
         }
         #[cfg(target_arch = "x86_64")]
-        if off + BOOTINFO_HEADER_BYTES + 8 <= BI_EXTRA_OFFSET {
+        if off + BOOTINFO_HEADER_BYTES + 4 <= extra_cap {
             let mhz = (crate::cpu::tsc_hz() / 1_000_000) as u32;
             unsafe {
                 *ep.add(off / 8) = 5; // SEL4_BOOTINFO_HEADER_X86_TSC_FREQ
-                *ep.add(off / 8 + 1) = (BOOTINFO_HEADER_BYTES + 8) as u64;
+                *ep.add(off / 8 + 1) = (BOOTINFO_HEADER_BYTES + 4) as u64;
                 core::ptr::write_volatile((ep as *mut u8).add(off + BOOTINFO_HEADER_BYTES) as *mut u32, mhz);
-                core::ptr::write_volatile((ep as *mut u8).add(off + BOOTINFO_HEADER_BYTES + 4) as *mut u32, 0);
             }
-            off += BOOTINFO_HEADER_BYTES + 8;
+            off += BOOTINFO_HEADER_BYTES + 4;
         }
         #[cfg(not(target_arch = "x86_64"))]
         if let Some((dtb_pa, dtb_sz)) = crate::platform::dtb_info() {
-            let sz = (dtb_sz as usize).min(BI_EXTRA_OFFSET / 2);
-            let sz8 = (sz + 7) & !7usize;
-            if dtb_pa != 0 && off + BOOTINFO_HEADER_BYTES + sz8 <= BI_EXTRA_OFFSET {
+            let sz8 = ((dtb_sz as usize) + 7) & !7usize;
+            // seL4 copies the complete DTB; only clamp if it exceeds the
+            // kernel's extra-BI page budget (MAX_EXTRA_BI_PAGES).
+            if dtb_pa != 0 && off + BOOTINFO_HEADER_BYTES + sz8 <= extra_cap {
                 unsafe {
                     *ep.add(off / 8) = 6; // SEL4_BOOTINFO_HEADER_FDT
                     *ep.add(off / 8 + 1) = (BOOTINFO_HEADER_BYTES + sz8) as u64;
                     let dst = (ep as *mut u8).add(off + BOOTINFO_HEADER_BYTES);
                     let src = dtb_pa as *const u8;
-                    for i in 0..sz { *dst.add(i) = core::ptr::read_volatile(src.add(i)); }
-                    for i in sz..sz8 { *dst.add(i) = 0; }
+                    for i in 0..dtb_sz as usize { *dst.add(i) = core::ptr::read_volatile(src.add(i)); }
+                    for i in dtb_sz as usize..sz8 { *dst.add(i) = 0; }
                 }
                 off += BOOTINFO_HEADER_BYTES + sz8;
             }
         }
         if payload_pages != 0 {
-            // header { id, len } + payload { slot, pages, size }
-            unsafe {
-                *ep.add(off / 8) = EASY_BOOTINFO_PAYLOAD;
-                *ep.add(off / 8 + 1) = (BOOTINFO_HEADER_BYTES + 24) as u64;
-                *ep.add(off / 8 + 2) = payload_slot;
-                *ep.add(off / 8 + 3) = payload_pages;
-                *ep.add(off / 8 + 4) = payload_size;
+            if off + BOOTINFO_HEADER_BYTES + 24 <= extra_cap {
+                unsafe {
+                    *ep.add(off / 8) = EASY_BOOTINFO_PAYLOAD;
+                    *ep.add(off / 8 + 1) = (BOOTINFO_HEADER_BYTES + 24) as u64;
+                    *ep.add(off / 8 + 2) = payload_slot;
+                    *ep.add(off / 8 + 3) = payload_pages;
+                    *ep.add(off / 8 + 4) = payload_size;
+                }
+                off += BOOTINFO_HEADER_BYTES + 24;
             }
-            off += BOOTINFO_HEADER_BYTES + 24;
         }
         // seL4 `extraLen` is the total length of the valid chunks; there is no
         // zero-length terminator entry (parsers iterate while off < extraLen).
-        // When there is no payload chunk, emit one seL4 padding chunk
-        // (SEL4_BOOTINFO_HEADER_PADDING = 0, len = 16) so the extra page is
-        // non-empty and the extraBIPages frame is meaningful.
         if off == 0 {
             unsafe {
                 *ep.add(0) = 0;
@@ -486,13 +513,22 @@ pub fn grant_root_caps(
         extra_len = off as u64;
     }
 
+    // ---- SchedControl caps: one per core (seL4 init_sched_control) ----
+    let schedcontrol_start = slot;
+    let ncpus = crate::smp::MAX_CPUS; // seL4 numNodes = CONFIG_MAX_NUM_NODES
+    for core in 0..ncpus.min(crate::sched::MAX_CORES) {
+        if crate::sched::give_cap_at(t, slot as usize, ObjKind::SchedControl(core as u64), Rights::ALL, 0).is_some() {
+            slot += 1;
+        }
+    }
+    let schedcontrol_end = slot;
+
     // ---- User image frames: the root task's ELF physical pages (seL4
     // userImageFrames). Frame caps are granted for every page of the image's
-    // backing range so the root task can remap/protect its own image.
-    // Placed in a high, dedicated slot range of the root CNode (seL4 exposes
-    // these regions wherever the boot allocator puts them; a fixed high base
-    // keeps the low slots available for the root task's own allocations).
-    let mut img_slot = 0x800usize;
+    // backing range. seL4's `slot_pos_cur` allocator places image caps
+    // sequentially after the untyped/schedcontrol caps, and the `empty` range
+    // starts right after them (no overlap).
+    let mut img_slot = slot as usize;
     let user_image_frames_start = img_slot as u64;
     if let Some((phys_base, pages)) = crate::boot_task::root_image_phys() {
         for p in 0..pages {
@@ -536,16 +572,7 @@ pub fn grant_root_caps(
         }
     }
     let user_image_paging_end = img_slot as u64;
-
-    // ---- SchedControl caps: one per core ----
-    let schedcontrol_start = slot;
-    let ncpus = crate::smp::MAX_CPUS; // seL4 numNodes = CONFIG_MAX_NUM_NODES
-    for core in 0..ncpus.min(crate::sched::MAX_CORES) {
-        if crate::sched::give_cap_at(t, slot as usize, ObjKind::SchedControl(core as u64), Rights::ALL, 0).is_some() {
-            slot += 1;
-        }
-    }
-    let schedcontrol_end = slot;
+    slot = img_slot as u64;
 
     // ---- Write BootInfo ----
     let bi = bi_phys as *mut u64;
@@ -566,7 +593,7 @@ pub fn grant_root_caps(
         *bi.add(BI_IO_SPACE_CAPS) = 0;
         *bi.add(BI_IO_SPACE_CAPS + 1) = 0;
         *bi.add(BI_EXTRA_BI_PAGES) = extra_slot;
-        *bi.add(BI_EXTRA_BI_PAGES + 1) = extra_slot + 1;
+        *bi.add(BI_EXTRA_BI_PAGES + 1) = extra_slot_end;
         *bi.add(BI_INIT_THREAD_CNODE_SIZE_BITS) = ROOT_CNODE_SIZE_BITS as u64;
         *bi.add(BI_INIT_THREAD_DOMAIN) = 0;
         *bi.add(BI_SCHEDCONTROL) = schedcontrol_start;

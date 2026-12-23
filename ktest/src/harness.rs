@@ -622,7 +622,10 @@ pub(crate) unsafe fn mark_slot(s: u64) { SLOT_USED[(s / 64) as usize] |= 1 << (s
 /// Choose a free slot in the root CNode using a simple probe: attempt a CNode
 /// Delete (always succeeds) then test occupancy via a Copy into it.
 pub(crate) unsafe fn free_slot_from(start: u64) -> u64 {
-    let mut s = start;
+    // seL4: slots below bi->empty.start are occupied by boot-granted caps
+    // (extraBI pages, payload, untyped, schedcontrol, user image frames/paging).
+    let empty_start = bi(BI_EMPTY);
+    let mut s = if start < empty_start { empty_start } else { start };
     while s < 4000 {
         if (SLOT_USED[(s / 64) as usize] & (1 << (s % 64))) == 0 { return s; }
         s += 1;

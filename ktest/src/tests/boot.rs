@@ -28,7 +28,12 @@ pub(crate) unsafe fn run() {
     let extra_len = bi(BI_EXTRA_LEN);
     let xstart = bi(BI_EXTRA_BI_PAGES);
     let xend = bi(BI_EXTRA_BI_PAGES + 1);
-    check(extra_len >= 16 && xend == xstart + 1, "bootinfo_extra_chunk");
+    check(extra_len >= 16 && xend > xstart, "bootinfo_extra_chunk");
+    // seL4: one Frame cap per extra BootInfo page, at bootinfo + 4096 + p*4096.
+    for pg in xstart..xend {
+        let ct = syscall_raw(SYS_DEBUG_CAP_IDENTIFY, pg, 0, [0; 4], 0, 0).cap;
+        check(ct == 1, "bootinfo_extra_bi_page_cap");
+    }
 
     // Boot payload: the kernel hands the root task the manifest/archive Frame
     // caps (one per page) described in the EASY_BOOTINFO_PAYLOAD chunk.
@@ -63,8 +68,16 @@ pub(crate) unsafe fn run() {
             let id = *xp.add(o2 / 8);
             let len = *xp.add(o2 / 8 + 1) as usize;
             if len < 16 || o2 + len > extra_len as usize { break; }
-            if id == 3 { seen_rsdp = true; }
-            if id == 5 { seen_tsc = true; }
+            if id == 3 {
+                seen_rsdp = true;
+                // sizeof(seL4_BootInfoHeader) + sizeof(acpi_rsdp_t = ACPI_V2_SIZE 36)
+                check(len == 16 + 36, "bootinfo_extra_acpi_rsdp_len");
+            }
+            if id == 5 {
+                seen_tsc = true;
+                // seL4: header + one uint32_t TSC frequency
+                check(len == 16 + 4, "bootinfo_extra_tsc_freq_len");
+            }
             o2 += len;
         }
         check(seen_rsdp, "bootinfo_extra_acpi_rsdp");
@@ -74,6 +87,14 @@ pub(crate) unsafe fn run() {
     let uif_s = bi(BI_USER_IMAGE_FRAMES);
     let uif_e = bi(BI_USER_IMAGE_FRAMES + 1);
     check(uif_e > uif_s, "bootinfo_user_image_frames");
+    let uip_s = bi(BI_USER_IMAGE_PAGING);
+    let uip_e = bi(BI_USER_IMAGE_PAGING + 1);
+    // seL4 slot_pos_cur ordering: extraBI/payload/untyped/schedcontrol next to
+    // each other, then image frames, then image paging, then empty (no overlap).
+    check(sc_start >= untyped_end, "bootinfo_schedcontrol_after_untyped");
+    check(uif_s >= sc_end, "bootinfo_user_image_after_schedcontrol");
+    check(uip_s == uif_e && uip_e >= uip_s, "bootinfo_user_image_paging_contiguous");
+    check(uip_e <= empty_start && empty_start < empty_end, "bootinfo_empty_after_image_paging");
     if uif_e > uif_s {
         let ct = syscall_raw(SYS_DEBUG_CAP_IDENTIFY, uif_s, 0, [0; 4], 0, 0).cap;
         check(ct == 1, "bootinfo_user_image_frame_cap");
