@@ -307,7 +307,9 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
                 crate::vmm::dump_exit_log();
                 let w = trapwords(f);
                 sched::deliver_user_fault(&w, f.vector, 0, f.rip, f.error);
-                words_apply(f, &crate::sched::task_ref(crate::sched::cur_tid()).regs);
+                // seL4: fault delivery may switch away; the saved trap frame
+                // stays authoritative for this thread (handler register
+                // changes flow through the reply path, not trap entry).
                 return;
             }
             crate::vmm::dump_exit_log();
@@ -417,7 +419,6 @@ fn user_exception(f: &mut TrapFrame) {
         // (kind 2 = user exception); the handler inspects the TCB registers.
         let w = trapwords(f);
         sched::deliver_user_fault(&w, v, 0, f.rip, f.error);
-        words_apply(f, &crate::sched::task_ref(crate::sched::cur_tid()).regs);
     } else {
         serial::write_str("[mk]   user exception vector ");
         serial::write_u32(v as u32);
@@ -442,7 +443,6 @@ fn page_fault(f: &mut TrapFrame) {
         // server, so it must not log to the (slow) serial console.
         let w = trapwords(f);
         sched::deliver_user_fault(&w, 14, cr2, f.rip, f.error);
-        words_apply(f, &crate::sched::task_ref(crate::sched::cur_tid()).regs);
     } else {
         serial::write_str("[mk]   #PF addr=");
         serial::write_hex(cr2);

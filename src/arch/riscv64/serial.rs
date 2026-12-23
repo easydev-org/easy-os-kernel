@@ -11,6 +11,7 @@ pub fn write_byte(b: u8) {
     if !crate::PRINTING { let _ = b; return; }
     #[cfg(easyos_no_printing)] { let _ = b; } unsafe { putc_raw(b) } }
 pub fn write_str(s: &str) {
+    if !crate::PRINTING { return; }
     for &b in s.as_bytes() { if b == b'\n' { unsafe { putc_raw(b'\r') }; } unsafe { putc_raw(b) }; }
 }
 pub fn write_u32(v: u32) { write_u64(v as u64) }

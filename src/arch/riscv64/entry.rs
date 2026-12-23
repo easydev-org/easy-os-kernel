@@ -299,14 +299,15 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
         f.mepc = f.mepc.wrapping_add(4);
         return f;
     }
-    // User fault (page fault cause 12/13/15) or unexpected: delegate/kill.
+    // seL4 c_traps.c: instruction/load/store access faults (1/5/7) and page
+    // faults (12/13/15) plus the illegal-instruction case all go through
+    // handleVMFaultEvent, same classification as crate::arch::classify_fault.
     let far = f.mtval;
-    let is_user_fault = matches!(cause, 12 | 13 | 15) || cause == 2;
+    let is_user_fault = matches!(cause, 1 | 5 | 7 | 12 | 13 | 15 | 2);
     if is_user_fault && (f.mstatus & (3 << 11)) == 0 {
         let tid = crate::sched::cur_tid();
         let w = trapwords_rv(f);
         crate::sched::deliver_user_fault(&w, cause, far, f.mepc, cause);
-        words_apply_rv(f, &crate::sched::task_ref(tid).regs);
         return f;
     }
     crate::serial::write_str("\n[mk-rv] unexpected trap mcause=");

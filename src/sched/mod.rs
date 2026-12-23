@@ -304,12 +304,14 @@ pub fn dsched_is_end_marker(entry: u64) -> bool { entry == 0 }
 /// Read a schedule entry (for validation in `decode_domain_invocation`).
 pub fn domain_schedule_entry(index: usize) -> Option<u64> {
     if index >= DOMAIN_SCHEDULE_LEN { return None; }
+    let _l = crate::sync::SCHED.lock();
     unsafe { Some((*DOMAIN_SCHEDULE.get())[index]) }
 }
 pub fn domain_schedule_start() -> usize {
     unsafe { *DOMAIN_SCHEDULE_START.get() }
 }
 pub fn domain_schedule_configure(index: usize, domain: u8, duration: u64) {
+    let _l = crate::sync::SCHED.lock();
     unsafe {
         (*DOMAIN_SCHEDULE.get())[index] = dsched_make(domain as u64, duration);
     }
@@ -415,7 +417,7 @@ pub fn set_pref_cpu(tid: usize, cpu: u8) {
         rq_remove_from_locked(oc, tid);
     }
     task_mut(tid).pref_cpu = cpu;
-    if cpu != 0xFF && task(tid).state == ST_RUNNABLE {
+    if cpu != 0xFF && is_runnable_state(task(tid).state) {
         let nc = cpu as usize;
         let _l = crate::sync::sched_lock_core(nc);
         rq_push_locked(nc, tid);
@@ -479,7 +481,7 @@ fn free_kstack(phys: u64) {
 pub fn suspend_task(tid: usize) -> bool {
     if !valid_tid(tid) { return false; }
     let p = task(tid).pref_cpu as usize;
-    if p < MAX_CORES && p != crate::smp::this_cpu() && task(tid).state == ST_RUNNABLE {
+    if p < MAX_CORES && p != crate::smp::this_cpu() && is_runnable_state(task(tid).state) {
         let _ = remote_stall(Some(p));
     }
     let _l = crate::sync::SCHED.lock();
@@ -578,7 +580,7 @@ fn rq_has_runnable_locked(core: usize) -> bool {
     let c = core & (MAX_CORES - 1);
     unsafe {
         for &tid in (*RQ.get())[c].iter() {
-            if tid < task_count() && task(tid).state == ST_RUNNABLE { return true; }
+            if tid < task_count() && is_runnable_state(task(tid).state) { return true; }
         }
     }
     false
@@ -949,7 +951,7 @@ pub fn kill_task(tid: usize) -> bool {
     if !valid_tid(tid) { return false; }
     {
         let p = task(tid).pref_cpu as usize;
-        if p < MAX_CORES && p != crate::smp::this_cpu() && task(tid).state == ST_RUNNABLE {
+        if p < MAX_CORES && p != crate::smp::this_cpu() && is_runnable_state(task(tid).state) {
             let _ = remote_stall(Some(p));
         }
     }
@@ -1013,7 +1015,7 @@ pub(crate) fn possible_switch_to(target: usize) {
     let me = crate::smp::this_cpu() as u8;
     if task(target).pref_cpu != me { rq_enqueue_locked_pub(target); return; }
     if !is_runnable_state(task(cur).state) || task(target).prio > task(cur).prio {
-        switch_to(target, task(cur).state == ST_RUNNABLE);
+        switch_to(target, is_runnable_state(task(cur).state));
     }
 }
 
@@ -1170,7 +1172,7 @@ pub fn run() {
         let _l = crate::sync::SCHED.lock();
         for c in 0..MAX_CORES { *RQ_LEN[c].get() = 0; RQ_ATOMIC[c].0.store(0, Ordering::Release); }
         for i in 1..task_count() {
-            if task(i).state == ST_RUNNABLE { rq_enqueue_locked(i); }
+            if is_runnable_state(task(i).state) { rq_enqueue_locked(i); }
         }
     }
     let boot_rsp: u64;
@@ -1259,7 +1261,7 @@ fn any_pickable() -> bool {
 fn all_user_tasks_done() -> bool {
     for i in 1..task_count() {
         let s = task(i).state;
-        if s == ST_RUNNABLE || s == ST_BLOCKED { return false; }
+        if is_runnable_state(s) || s == ST_BLOCKED { return false; }
     }
     true
 }
@@ -1378,7 +1380,7 @@ pub fn preempt_point() {
 pub fn yield_to(caller: usize, target: usize, lower_prio: bool) {
     let _ = lower_prio;
     let t = task_ref(target);
-    if t.state != ST_RUNNABLE && t.state != ST_RESTART { wake_task(target); }
+    if !is_runnable_state(t.state) { wake_task(target); }
     // The caller yields its timeslice; the target is enqueued and the caller is
     // moved to the back of the run queue.
     yield_budget(caller);
