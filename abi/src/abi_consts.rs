@@ -1,13 +1,13 @@
-//! seL4-compatible userspace/kernel ABI constants.
-//!
-//! Every constant here mirrors the upstream seL4 definitions:
-//!   * system call numbers      — libsel4/include/api/syscall.xml
-//!   * invocation labels        — libsel4/include/interfaces/*.xml (generated)
-//!   * error codes              — libsel4/include/sel4/errors.h
-//!   * MessageInfo / IPCBuffer  — libsel4/mode_include/64/sel4/shared_types.bf
-//!   * object types             — libsel4/include/sel4/objecttype.h + arch
-//!   * BootInfo / initial slots — libsel4/include/sel4/bootinfo_types.h
-//!   * kernel constants         — libsel4/*/sel4/*/constants.h
+// seL4-compatible userspace/kernel ABI constants.
+//
+// Every constant here mirrors the upstream seL4 definitions:
+//   * system call numbers      — libsel4/include/api/syscall.xml
+//   * invocation labels        — libsel4/include/interfaces/*.xml (generated)
+//   * error codes              — libsel4/include/sel4/errors.h
+//   * MessageInfo / IPCBuffer  — libsel4/mode_include/64/sel4/shared_types.bf
+//   * object types             — libsel4/include/sel4/objecttype.h + arch
+//   * BootInfo / initial slots — libsel4/include/sel4/bootinfo_types.h
+//   * kernel constants         — libsel4/*/sel4/*/constants.h
 
 // ---- System call numbers (MCS API; negative as in seL4) --------------------
 pub const SYS_CALL: i64 = -1;

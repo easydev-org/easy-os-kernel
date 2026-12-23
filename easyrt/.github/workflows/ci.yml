@@ -1,0 +1,80 @@
+name: ci
+
+# easyrt CI: kernel-ABI consistency + all target builds + base-linux run.
+#
+# Manual trigger only (project convention: kernel/servers/easyrt CI is
+# workflow_dispatch; the heavy full-system QEMU regression lives in
+# easy-os-servers).
+#
+# What this gates:
+#   * ABI consistency: every SYS_* number and *_M_* method in easyrt's
+#     src/lib.rs must match the microkernel's src/syscall.rs.
+#   * All three bare-metal targets compile (x86_64/aarch64/riscv64-unknown-none
+#     -> the per-arch baremetal/*.rs syscall backends).
+#   * All three Linux targets compile (base-linux backend: x86_64/aarch64/riscv64
+#     -unknown-linux-gnu).
+#   * Base-linux native regression on the amd64 runner.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  abi-and-compile:
+    name: abi + all-target compile
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout easyrt
+        uses: actions/checkout@v4
+
+      - name: Checkout kernel (for the ABI consistency check)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/easy-os-kernel
+          # The seL4-aligned kernel ABI (Root cap + bootinfo + no UNTYPED_CREATE)
+          # lives on the matching kernel branch until both are merged to main.
+          ref: sel4-align
+          path: easy-os-kernel
+
+      - name: Install Rust + targets
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add \
+            x86_64-unknown-none aarch64-unknown-none riscv64gc-unknown-none-elf \
+            x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu riscv64gc-unknown-linux-gnu
+          rustc --version
+
+      - name: ABI consistency (easyrt vs kernel src/syscall.rs)
+        run: python3 tests/abi_check.py "$PWD/easy-os-kernel"
+
+      - name: Compile bare-metal targets (syscall backends)
+        run: |
+          set -euo pipefail
+          for t in x86_64-unknown-none aarch64-unknown-none riscv64gc-unknown-none-elf; do
+            echo "=== easyrt baremetal: $t ==="
+            rustc --edition 2021 --target "$t" --crate-type lib --crate-name easyrt \
+              src/lib.rs --emit=metadata -o "/tmp/easyrt-$t.rmeta"
+          done
+
+      - name: Compile base-linux targets
+        run: |
+          set -euo pipefail
+          for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu riscv64gc-unknown-linux-gnu; do
+            echo "=== easyrt base-linux: $t ==="
+            rustc --edition 2021 --target "$t" --crate-type lib --crate-name easyrt \
+              src/lib.rs --emit=metadata -o "/tmp/easyrt-$t-linux.rmeta"
+          done
+
+      - name: base-linux native regression (x86_64 host)
+        run: |
+          set -o pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          bash tests/base_linux_regress.sh 2>&1 | tee base_linux.log
+
+      - name: Upload log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: easyrt-ci-log
+          path: base_linux.log
+          if-no-files-found: ignore

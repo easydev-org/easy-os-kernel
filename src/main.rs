@@ -6,6 +6,7 @@ extern crate alloc;
 
 use core::panic::PanicInfo;
 
+#[path = "../abi/src/abi_consts.rs"]
 mod abi;
 mod regs;
 mod cspace;
