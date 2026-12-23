@@ -39,6 +39,21 @@ pub(crate) unsafe fn run() {
     let r = invoke_caps(sc_ctrl, INV_SCHEDCONTROLCONFIGUREFLAGS,
         &[500_000, 100_000, 0, 0, 0], &[sc2]);
     check(r == SE_RANGE_ERROR, "virt_sched_control_budget_gt_period");
+    // seL4 refill_absolute_max(size_bits): MIN_REFILLS=2 plus extra refills for
+    // the SC object size (128 bytes = 2^7 -> CoreSchedContextBytes=128 -> 0
+    // extra); a 256-byte SC (bits 8) has 8 extra refills.
+    let sc256 = make_sched_context(8);
+    check(!is_err(sc256), "virt_sc256_create");
+    let r = invoke_caps(sc_ctrl, INV_SCHEDCONTROLCONFIGUREFLAGS,
+        &[10, 100, 8, 0, 0], &[sc256]);
+    check(r == 0, "virt_sched_control_extra_refills_max");
+    let r = invoke_caps(sc_ctrl, INV_SCHEDCONTROLCONFIGUREFLAGS,
+        &[10, 100, 9, 0, 0], &[sc256]);
+    check(r == SE_RANGE_ERROR, "virt_sched_control_extra_refills_over");
+    let r = invoke_caps(sc_ctrl, INV_SCHEDCONTROLCONFIGUREFLAGS,
+        &[10, 100, 1, 0, 0], &[sc2]);
+    check(r == SE_RANGE_ERROR, "virt_sched_control_min_sc_no_extra_refills");
+
     // Round-robin: budget == period is accepted and kept runnable.
     let r = invoke_caps(sc_ctrl, INV_SCHEDCONTROLCONFIGUREFLAGS,
         &[1_000_000, 1_000_000, 0, 0, 0], &[sc2]);

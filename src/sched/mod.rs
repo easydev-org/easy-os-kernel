@@ -764,6 +764,13 @@ fn switch_prep_locked(next: usize, keep_prev: bool) -> Option<SwitchSet> {
         let need_flush = next != 0 && new_cr3 != 0
             && crate::object::vspace_tlb_gen(new_cr3) != task(next).tlb_seen;
         if need_flush { task_mut(next).tlb_seen = crate::object::vspace_tlb_gen(new_cr3); }
+        // seL4 lazyFPURestore: a thread with the FPU disabled starts from the
+        // architectural default FPU state (fpuInitState) rather than stale
+        // hardware/previous state.
+        let next_fpu_disabled = next != 0 && task(next).fpu_disabled;
+        if next_fpu_disabled {
+            task_mut(next).fpu = FpuArea::init_state();
+        }
         let meta = SwitchMeta {
             cr3: if new_cr3 != 0 {
                 if need_flush { paging::cr3_value(new_cr3, 0) } else { paging::cr3_value(new_cr3, new_pcid) }
@@ -820,6 +827,10 @@ pub fn schedule() {
                 let need_flush = next != 0 && new_cr3 != 0
                     && crate::object::vspace_tlb_gen(new_cr3) != task(next).tlb_seen;
                 if need_flush { task_mut(next).tlb_seen = crate::object::vspace_tlb_gen(new_cr3); }
+                let next_fpu_disabled = next != 0 && task(next).fpu_disabled;
+                if next_fpu_disabled {
+                    task_mut(next).fpu = FpuArea::init_state();
+                }
                 let meta = SwitchMeta {
                     cr3: if new_cr3 != 0 {
                         if need_flush { paging::cr3_value(new_cr3, 0) } else { paging::cr3_value(new_cr3, new_pcid) }
@@ -921,9 +932,19 @@ pub fn yield_budget(tid: usize) {
     if !valid_tid(tid) { return; }
     let t = task_mut(tid);
     if t.sc_period != 0 {
+        // seL4 handleYield: consumed = scConsumed + ksConsumed;
+        // chargeBudget(head.rAmount, false); scConsumed = consumed. Charging the
+        // remaining head refill consumes the rest of this period's budget and
+        // postpones a sporadic SC until its next refill.
+        let rem = t.sc_remaining;
+        if rem > 0 && t.sc_obj != 0 {
+            crate::object::sc_charge_consumed(t.sc_obj, rem);
+        }
         t.sc_remaining = 0;
         if t.sc_period_end == 0 { t.sc_period_end = crate::clock::now() + t.sc_period; }
     }
+    // Round-robin (period == 0): budget stays available; the thread simply
+    // moves to the back of the ready queue (seL4 refill_head = head + tail).
 }
 
 pub fn preempt(from_user: bool) {

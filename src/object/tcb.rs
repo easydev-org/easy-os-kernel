@@ -265,18 +265,58 @@ pub fn tcb_set_tls_base(tcb_id: u64, v: u64) {
 
 // ---- SchedContext ----
 
-pub fn sc_configure(sc_id: u64, budget: u64, period: u64) -> bool {
+/// seL4 `seL4_CoreSchedContextBytes` (10 words + 6*8) and `seL4_RefillSizeBytes`.
+pub const SC_CORE_BYTES: u64 = 10 * 8 + 6 * 8;
+pub const SC_REFILL_BYTES: u64 = 2 * 8;
+
+/// seL4 `seL4_MaxExtraRefills(size)`: maximum extra refills for an SC of
+/// `size_bits` bytes (`(2^size_bits - CoreSchedContextBytes) / RefillSizeBytes`).
+pub fn sc_absolute_max_refills(size_bits: u32) -> u64 {
+    if size_bits < 7 { return 0; }
+    let bytes = 1u64 << size_bits;
+    let extra = (bytes.saturating_sub(SC_CORE_BYTES)) / SC_REFILL_BYTES;
+    // seL4 counts the two minimum refills separately; the cap-size formula
+    // yields the extra slots, so total capacity is MIN_REFILLS + extra.
+    2 + extra
+}
+
+/// seL4 `refill_new`/`refill_update`: install head refill (budget available
+/// now, +period for the tail) with capacity `max_refills`; round-robin
+/// (period == 0) uses exactly the minimum two refills (head + empty tail).
+pub fn sc_configure_refills(sc_id: u64, budget: u64, period: u64, max_refills: u8) -> bool {
+    if budget == 0 { return false; }
     match idx(sc_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext
-            && (*objs())[i].sc_tcb < 0 =>
-        {
-            (*objs())[i].sc_budget = budget;
-            (*objs())[i].sc_period = period;
-            (*objs())[i].sc_refill[0] = (budget, period);
-            (*objs())[i].sc_refill_n = 1;
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
+            let e = &mut (*objs())[i];
+            e.sc_budget = budget;
+            e.sc_period = period;
+            let cap = max_refills.max(2) as usize;
+            e.sc_max_refills = cap as u8;
+            let n = if period == 0 { 2 } else { cap.min(MAX_SC_REFILL) };
+            // seL4 refill_new: every slot in the refill queue carries the same
+            // (budget, period); round-robin adds an empty accounting tail.
+            e.sc_refill[0] = (budget, period);
+            for k in 1..n {
+                e.sc_refill[k] = if period == 0 && k == 1 { (0, 0) } else { (budget, period) };
+            }
+            for k in n..MAX_SC_REFILL { e.sc_refill[k] = (0, 0); }
+            e.sc_refill_n = n as u8;
             true
         }
         _ => false,
+    }
+}
+
+pub fn sc_configure(sc_id: u64, budget: u64, period: u64) -> bool {
+    sc_configure_refills(sc_id, budget, period, 2)
+}
+
+/// seL4 `refill_tail_time`/`refill_head`: next refill time for the head.
+pub fn sc_refill_times(sc_id: u64) -> Option<([(u64, u64); MAX_SC_REFILL], usize)> {
+    match idx(sc_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext =>
+            Some(((*objs())[i].sc_refill, (*objs())[i].sc_refill_n as usize)),
+        _ => None,
     }
 }
 

@@ -32,7 +32,7 @@ pub enum ObjType {
     IosSpace,
 }
 
-pub const MAX_SC_REFILL: usize = 4;
+pub const MAX_SC_REFILL: usize = 16;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Entry {
@@ -125,12 +125,14 @@ pub struct FaultInfo {
     pub code: u64,
     pub syscall_number: u64,
     pub badge: u64,
+    /// seL4 Fault_Timeout consumed microseconds (set on delivery).
+    pub consumed: u64,
 }
 
 impl FaultInfo {
     pub const fn null() -> Self {
         FaultInfo { ty: 0, addr: 0, in_receive_phase: false, fsr: 0,
-            instruction_fault: false, number: 0, code: 0, syscall_number: 0, badge: 0 }
+            instruction_fault: false, number: 0, code: 0, syscall_number: 0, badge: 0, consumed: 0 }
     }
 }
 

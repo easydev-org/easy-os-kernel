@@ -81,11 +81,25 @@ pub(crate) unsafe fn run() {
     let r = invoke1(tcb, INV_TCBSETTLSBASE, 0x1234_5678);
     check(r == 0, "tcb_set_tls_again");
 
-    // SetPriority / SetMCPriority reject the current thread's own TCB.
-    let r = invoke_caps(SELF_TCB, INV_TCBSETPRIORITY, &[10], &[SELF_TCB]);
-    check(r == SE_ILLEGAL_OPERATION, "tcb_set_priority_self_illegal");
-    let r = invoke_caps(SELF_TCB, INV_TCBSETMCPRIORITY, &[10], &[SELF_TCB]);
-    check(r == SE_ILLEGAL_OPERATION, "tcb_set_mcp_self_illegal");
+    // seL4 decodeSetPriority/decodeSetMCPriority have no current-thread
+    // rejection: setting our own priority/MCP (bounded by the authority TCB's
+    // MCP) succeeds. Use an authority TCB with MCP=MAX_PRIO so the root task's
+    // original priority/mcp can be restored afterwards.
+    let auth = make_tcb();
+    check(!is_err(auth), "tcb_self_auth_tcb");
+    let r = invoke_caps(auth, INV_TCBSETMCPRIORITY, &[255], &[SELF_TCB]);
+    check(r == 0, "tcb_self_auth_mcp");
+    let r = invoke_caps(SELF_TCB, INV_TCBSETPRIORITY, &[10], &[auth]);
+    check(r == 0, "tcb_set_priority_self_ok");
+    let r = invoke_caps(SELF_TCB, INV_TCBSETMCPRIORITY, &[10], &[auth]);
+    check(r == 0, "tcb_set_mcp_self_ok");
+    // Above the authority MCP -> RangeError.
+    let r = invoke_caps(SELF_TCB, INV_TCBSETPRIORITY, &[255], &[SELF_TCB]);
+    check(r == SE_RANGE_ERROR, "tcb_set_priority_self_range");
+    let r = invoke_caps(SELF_TCB, INV_TCBSETMCPRIORITY, &[255], &[auth]);
+    check(r == 0, "tcb_restore_mcp");
+    let r = invoke_caps(SELF_TCB, INV_TCBSETPRIORITY, &[255], &[auth]);
+    check(r == 0, "tcb_restore_prio");
 
     // Frame cap mask rights: copy a frame with READ only, then map with RW
     // (the cap's mask limits the mapping; the copy must succeed).

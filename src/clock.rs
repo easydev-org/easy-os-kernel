@@ -128,6 +128,13 @@ pub fn us_to_ticks(us: u64) -> u64 {
     if t == 0 { if us == 0 { 0 } else { 1 } } else { t as u64 }
 }
 
+/// seL4 `ticksToUs`: convert timer ticks back to microseconds.
+pub fn ticks_to_us(ticks: u64) -> u64 {
+    let h = hz();
+    if h == 0 { return ticks; }
+    ((ticks as u128 * 1_000_000u128) / h as u128) as u64
+}
+
 /// Current timer tick count (for sleep/timeouts).
 pub fn now() -> u64 {
     let ptr = CLOCK_PTR.load(Ordering::Acquire) as *const ClockPage;

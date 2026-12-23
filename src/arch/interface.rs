@@ -140,6 +140,11 @@ pub fn fpu_reset_current() {
     unsafe {
         core::arch::asm!("msr fpcr, {0}", "msr fpsr, {0}", in(reg) 0u64, options(nostack));
     }
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        // Default fcsr (rounding mode RNE) and frm.
+        core::arch::asm!("csrw fcsr, {0}", in(reg) 0u64, options(nostack));
+    }
 }
 
 /// Arch default VM attributes (seL4 `seL4_*_Default_VMAttributes`).

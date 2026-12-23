@@ -1215,7 +1215,6 @@ fn decode_tcb_invocation(
         }
         INV_TCBSETPRIORITY => {
             if length < 1 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
-            if target_tid == tid { return Err(SE_ILLEGAL_OPERATION); }
             let new_prio = get_arg(tid, 0);
             let auth = extra.caps[0];
             let auth_tcb = match auth.kind { ObjKind::Tcb(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
@@ -1229,7 +1228,6 @@ fn decode_tcb_invocation(
         }
         INV_TCBSETMCPRIORITY => {
             if length < 1 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
-            if target_tid == tid { return Err(SE_ILLEGAL_OPERATION); }
             let new_mcp = get_arg(tid, 0);
             let auth = extra.caps[0];
             let auth_tcb = match auth.kind { ObjKind::Tcb(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
@@ -1243,24 +1241,30 @@ fn decode_tcb_invocation(
         }
         INV_TCBSETSCHEDPARAMS => {
             if length < 2 || extra.n < 3 { return Err(SE_TRUNCATED_MESSAGE); }
-            // seL4 XML: IllegalOperation if _service is the current thread's TCB.
-            if target_tid == tid { return Err(SE_ILLEGAL_OPERATION); }
             let new_mcp = get_arg(tid, 0);
             let new_prio = get_arg(tid, 1);
             let auth = extra.caps[0];
             let sc_cap = extra.caps[1];
             let fh_cap = extra.caps[2];
             let auth_tcb = match auth.kind { ObjKind::Tcb(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
+            // seL4 decodeSetSchedParams order: checkPrio(mcp), checkPrio(prio),
+            // then scCap type/bind checks (incl. null-SC self check), then
+            // validFaultHandler.
             let mcp = object::tcb_mcp(auth_tcb) as u64;
             if new_mcp > mcp { error::set_range_error(0, mcp); return Err(SE_RANGE_ERROR); }
             if new_prio > mcp { error::set_range_error(0, mcp); return Err(SE_RANGE_ERROR); }
-            if !valid_fault_handler(&fh_cap) { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
             if let ObjKind::SchedContext(sc_id, _) = sc_cap.kind {
                 if object::tcb_sc(tcb_id) != 0 && object::tcb_sc(tcb_id) != sc_id {
                     return Err(SE_ILLEGAL_OPERATION);
                 }
                 if object::sc_bound_task(sc_id) >= 0 && object::sc_bound_task(sc_id) as usize != target_tid {
                     return Err(SE_ILLEGAL_OPERATION);
+                }
+                if target_tid != 0 && sched::task_ref(target_tid).state == sched::ST_BLOCKED {
+                    // seL4: tcb blocked and SC not schedulable -> IllegalOperation.
+                    let (b, _) = object::sc_config(sc_id).unwrap_or((0, 0));
+                    let active = sched::task_ref(target_tid).sc_obj == sc_id && sched::sc_remaining_of(target_tid) > 0;
+                    if !active && b == 0 { return Err(SE_ILLEGAL_OPERATION); }
                 }
                 object::tcb_set_sc(tcb_id, sc_id);
                 if target_tid != 0 {
@@ -1270,10 +1274,15 @@ fn decode_tcb_invocation(
                     sched::task_mut(target_tid).sc_obj = sc_id;
                 }
                 let _ = object::sc_bind(sc_id, target_tid);
-            } else if !sc_cap.is_null() {
-                error::set_invalid_capability(1);
+            } else if sc_cap.is_null() {
+                // seL4: changing the sched_context of the current thread to
+                // null is IllegalOperation.
+                if target_tid == tid { return Err(SE_ILLEGAL_OPERATION); }
+            } else {
+                error::set_invalid_capability(2);
                 return Err(SE_INVALID_CAPABILITY);
             }
+            if !valid_fault_handler(&fh_cap) { error::set_invalid_capability(3); return Err(SE_INVALID_CAPABILITY); }
             object::tcb_set_slot(tcb_id, object::TCB_FAULT_HANDLER, fh_cap);
             object::tcb_set_prio(tcb_id, new_prio as u8);
             object::tcb_set_mcp(tcb_id, new_mcp as u8);
@@ -1378,9 +1387,16 @@ fn decode_tcb_invocation(
             let flags = (object::tcb_flags(tcb_id) & !clear) | (set & TCB_FLAG_MASK);
             object::tcb_set_flags(tcb_id, flags);
             if target_tid != 0 { sched::task_mut(target_tid).fpu_disabled = (flags & TCB_FLAG_FPU_DISABLED) != 0; }
-            // seL4 invokeSetFlags: disabling the FPU releases the thread's FPU
-            // state now (fpuRelease); for the current thread reset the hardware.
-            if target_tid == tid && (flags & TCB_FLAG_FPU_DISABLED) != 0 {
+            // seL4 invokeSetFlags: fpuDisabled set -> fpuRelease(thread):
+            // discard the target thread's saved FPU state and, if it is the
+            // current thread, reset the hardware to the default state.
+            if (flags & TCB_FLAG_FPU_DISABLED) != 0 {
+                if target_tid != 0 {
+                    sched::task_mut(target_tid).fpu = sched::FpuArea::init_state();
+                }
+                if target_tid == tid { crate::arch::fpu_reset_current(); }
+            } else if target_tid == tid {
+                // clearing fpuDisabled on the running thread: lazyFPURestore
                 crate::arch::fpu_reset_current();
             }
             if is_call {
@@ -1757,12 +1773,14 @@ fn decode_sched_control_invocation(a: &Args, _core: u64, length: u64) -> Result<
         ObjKind::SchedContext(id, sb) => (id, sb),
         _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
     };
-    let max_refills = object::sc_max_refills(sc_id) as u64;
-    if extra_refills > max_refills.saturating_sub(2) {
+    // seL4 refill_absolute_max(targetCap): depends on the SC object size.
+    // extra_refills + MIN_REFILLS(2) is the refill capacity.
+    let max_refills = object::sc_absolute_max_refills(size_bits);
+    if max_refills < 2 || extra_refills > max_refills - 2 {
         error::set_range_error(0, max_refills.saturating_sub(2));
         return Err(SE_RANGE_ERROR);
     }
-    let _ = size_bits;
+    let refill_cap = (extra_refills + 2) as u8;
     // seL4 round-robin hack: budget == period is stored with period 0 (the
     // budget is always ready to be refilled and the thread stays runnable).
     let (budget, period) = if budget_ticks == period_ticks {
@@ -1770,17 +1788,7 @@ fn decode_sched_control_invocation(a: &Args, _core: u64, length: u64) -> Result<
     } else {
         (budget_ticks, period_ticks)
     };
-    if !object::sc_configure(sc_id, budget, period) {
-        // Already bound: update the config directly.
-        if let Some(i) = object::idx(sc_id) {
-            if (*object::objs())[i].live {
-                (*object::objs())[i].sc_budget = budget;
-                (*object::objs())[i].sc_period = period;
-                (*object::objs())[i].sc_refill[0] = (budget, period);
-                (*object::objs())[i].sc_refill_n = 1;
-            }
-        }
-    }
+    let _ = object::sc_configure_refills(sc_id, budget, period, refill_cap);
     object::sc_set_badge(sc_id, badge);
     object::sc_set_sporadic(sc_id, (flags & SCHEDCONTEXT_SPORADIC) != 0);
     // If bound to a task, propagate the new budget/period.
@@ -1800,7 +1808,15 @@ fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: bool) -> Resul
         INV_SCHEDCONTEXTCONSUMED => {
             // seL4 schedContext_updateConsumed: fold in the current thread's
             // uncharged tick counter, return the total, and clear scConsumed.
-            let consumed = object::sc_take_consumed(sc_id);
+            // seL4 schedContext_updateConsumed: current thread folds in its
+            // uncharged ticks, returns time_t microseconds and clears scConsumed.
+            let cur_is_bound = {
+                let t = sched::task_ref(tid);
+                t.sc_obj == sc_id
+            };
+            if cur_is_bound { object::sc_charge_consumed(sc_id, 1); }
+            let consumed_ticks = object::sc_take_consumed(sc_id);
+            let consumed = crate::clock::ticks_to_us(consumed_ticks);
             if is_call {
                 let t = sched::task_mut(tid);
                 regs::set_mr(&mut t.regs, 0, consumed);
@@ -2809,8 +2825,13 @@ pub fn handle_fault_pub(tid: usize) { handle_fault(tid); }
 /// seL4 `handleTimeout`: deliver a `seL4_Fault_Timeout` fault (badge = SC badge)
 /// to the thread's timeout endpoint (MCS).
 pub fn timeout_fault_pub(tid: usize, badge: u64) {
+    // seL4: the Timeout fault carries the SC consumed time (microseconds,
+    // schedContext_updateConsumed) in MR1.
+    let sc_obj = sched::task_ref(tid).sc_obj;
+    let consumed_ticks = if sc_obj != 0 { object::sc_take_consumed(sc_obj) } else { 0 };
+    let consumed = crate::clock::ticks_to_us(consumed_ticks);
     let t = sched::task_mut(tid);
-    t.fault = object::FaultInfo { ty: FAULT_TIMEOUT, badge, ..object::FaultInfo::null() };
+    t.fault = object::FaultInfo { ty: FAULT_TIMEOUT, badge, consumed, ..object::FaultInfo::null() };
     t.lookup_fault = error::LookupFault::none();
     let cap = t.timeout_cap;
     if let ObjKind::Endpoint(ep_id) = cap.kind {

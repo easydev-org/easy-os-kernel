@@ -369,7 +369,7 @@ pub(crate) fn do_fault_transfer(badge: u64, sender: usize, receiver: usize) {
         }
         FAULT_TIMEOUT => {
             words[TIMEOUT_DATA] = fault.badge;
-            words[TIMEOUT_CONSUMED] = 0;
+            words[TIMEOUT_CONSUMED] = fault.consumed;
             n = 2;
         }
         _ => {}
