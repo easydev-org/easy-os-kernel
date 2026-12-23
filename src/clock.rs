@@ -112,6 +112,22 @@ pub fn phys() -> u64 {
     CLOCK_PHYS.load(Ordering::Relaxed)
 }
 
+/// Timer interrupt frequency (Hz) programmed at boot (used by MCS
+/// `SchedControl_ConfigureFlags` to convert seL4 microsecond arguments to ticks).
+pub fn hz() -> u64 {
+    let ptr = CLOCK_PTR.load(Ordering::Acquire) as *const ClockPage;
+    if ptr.is_null() { 0 } else { unsafe { core::ptr::read_volatile(&raw const (*ptr).hz) } }
+}
+
+/// seL4 `usToTicks`: convert microseconds to timer ticks (rounding down, but
+/// never below one tick when the caller asked for non-zero time).
+pub fn us_to_ticks(us: u64) -> u64 {
+    let h = hz();
+    if h == 0 { return us; }
+    let t = (us as u128 * h as u128) / 1_000_000u128;
+    if t == 0 { if us == 0 { 0 } else { 1 } } else { t as u64 }
+}
+
 /// Current timer tick count (for sleep/timeouts).
 pub fn now() -> u64 {
     let ptr = CLOCK_PTR.load(Ordering::Acquire) as *const ClockPage;

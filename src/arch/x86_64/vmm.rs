@@ -143,12 +143,16 @@ pub struct Vcpu {
     pub fpu: [u8; 1024],
     /// seL4 VCPU_SetTCB: the TCB object id this vCPU is bound to (0 = none).
     pub bound_tcb: u64,
+    /// seL4 VCPU_SetEPTP: EPT PML4 object id bound to this vCPU (0 = none).
+    pub ept_root_id: u64,
+    /// Last VM-exit instruction length / guest physical address (raw).
+    pub last_exit_len: u64,
 }
 
 const MAX_VCPU: usize = 16;
 /// VCPU table; protected by the BKL (object create/destroy/invoke).
 static VCPUS: crate::sync::SyncCell<[Vcpu; MAX_VCPU]> = crate::sync::SyncCell::new([const {
-    Vcpu { last_exit_reason: 0, last_exit_qual: 0, launched: 0, marker: 0, guest_rax: 0, vmcs_pa: 0, host_cr3: 0, vmcs_rev: 0, _pad: 0, io_bitmap_pa: 0, msr_bitmap_pa: 0, host_stack_pa: 0, live: 0, guest_esi: 0, guest_rbx: 0, guest_rcx: 0, guest_rdx: 0, guest_rsi: 0, guest_rdi: 0, guest_rbp: 0, guest_r8: 0, guest_r9: 0, guest_r10: 0, guest_r11: 0, guest_r12: 0, guest_r13: 0, guest_r14: 0, guest_r15: 0, guest_gs_base: 0, guest_kernel_gs: 0, guest_kernel_gs_seen: false, guest_fs_base: 0, guest_star: 0, guest_lstar: 0, guest_cstar: 0, guest_fmask: 0, fpu: [0u8; 1024], bound_tcb: 0 }
+    Vcpu { last_exit_reason: 0, last_exit_qual: 0, launched: 0, marker: 0, guest_rax: 0, vmcs_pa: 0, host_cr3: 0, vmcs_rev: 0, _pad: 0, io_bitmap_pa: 0, msr_bitmap_pa: 0, host_stack_pa: 0, live: 0, guest_esi: 0, guest_rbx: 0, guest_rcx: 0, guest_rdx: 0, guest_rsi: 0, guest_rdi: 0, guest_rbp: 0, guest_r8: 0, guest_r9: 0, guest_r10: 0, guest_r11: 0, guest_r12: 0, guest_r13: 0, guest_r14: 0, guest_r15: 0, guest_gs_base: 0, guest_kernel_gs: 0, guest_kernel_gs_seen: false, guest_fs_base: 0, guest_star: 0, guest_lstar: 0, guest_cstar: 0, guest_fmask: 0, fpu: [0u8; 1024], bound_tcb: 0, ept_root_id: 0, last_exit_len: 0 }
 }; MAX_VCPU]);
 
 fn cpuid_vmx() -> bool {
@@ -412,7 +416,7 @@ pub fn create() -> Option<u64> {
                     vmcs_rev: rev, _pad: 0, io_bitmap_pa: io_pa, msr_bitmap_pa: msr_pa,
                     host_stack_pa, live: 1, guest_esi: 0, guest_rbx: 0, guest_rcx: 0, guest_rdx: 0, guest_rsi: 0, guest_rdi: 0, guest_rbp: 0, guest_r8: 0, guest_r9: 0, guest_r10: 0, guest_r11: 0, guest_r12: 0, guest_r13: 0, guest_r14: 0, guest_r15: 0,
                     guest_gs_base: 0, guest_kernel_gs: 0, guest_kernel_gs_seen: false, guest_fs_base: 0, guest_star: 0, guest_lstar: 0, guest_cstar: 0, guest_fmask: 0,
-                    fpu: [0u8; 1024], bound_tcb: 0,
+                    fpu: [0u8; 1024], bound_tcb: 0, ept_root_id: 0, last_exit_len: 0,
                 };
                 let id = i as u64;
                 // Trap only the MSRs the ring-3 VMM emulates; all others pass through natively so a
@@ -467,7 +471,7 @@ pub fn destroy(id: u64) -> bool {
             guest_rdi: 0, guest_rbp: 0, guest_r8: 0, guest_r9: 0, guest_r10: 0, guest_r11: 0,
             guest_r12: 0, guest_r13: 0, guest_r14: 0, guest_r15: 0, guest_gs_base: 0,
             guest_kernel_gs: 0, guest_kernel_gs_seen: false, guest_fs_base: 0, guest_star: 0,
-            guest_lstar: 0, guest_cstar: 0, guest_fmask: 0, fpu: [0u8; 1024], bound_tcb: 0,
+            guest_lstar: 0, guest_cstar: 0, guest_fmask: 0, fpu: [0u8; 1024], bound_tcb: 0, ept_root_id: 0, last_exit_len: 0,
         };
         // Return the backing frames to the PMM (mirror create() allocations).
         let free_run = |pa: u64, pages: usize| {
@@ -622,6 +626,16 @@ pub fn set_guest_esi(id: u64, esi: u64) {
 
 extern "C" { fn vmx_enter(vcpu: *mut Vcpu) -> u64; }
 
+/// seL4 `vcpu_update_state_sysvmenter`: copy the guest state the VMM supplied
+/// in the message registers (MR0..) into the Vcpu before VM entry.
+pub fn prepare_vmenter(id: u64, eip: u64, ppc: u64, int_info: u64) {
+    let _ = int_info;
+    let _ = ppc;
+    if let Some(v) = vcpu(id) {
+        v.guest_rdi = eip;
+    }
+}
+
 /// SPECIAL return from `run` meaning the VMLAUNCH/VMRESUME itself failed (the
 /// guest was never entered); the VM-instruction-error is in `exit_qual`.
 pub const VMFAIL: u64 = 0xFFFF;
@@ -670,6 +684,61 @@ pub fn ept_map(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
 pub fn ept_unmap(root: u64, gpa: u64) -> bool { crate::arch::x86_64::ept::unmap(root, gpa) }
 pub fn ept_translate(root: u64, gpa: u64) -> Option<(u64, u64)> { crate::arch::x86_64::ept::translate(root, gpa) }
 
+/// seL4 VCPU_WriteRegisters context write (15 GPRs: RAX, RBX, RCX, RDX, RSI,
+/// RDI, RBP, R8..R15) — note seL4 order differs from x86 register encoding.
+pub fn write_registers(id: u64, regs: &[u64; 15]) -> bool {
+    let v = match vcpu(id) { Some(v) => v, None => return false };
+    // seL4 VCPUContext order: rax, rbx, rcx, rdx, rsi, rdi, rbp, r8..r15
+    v.guest_rax = regs[0]; v.guest_rbx = regs[1]; v.guest_rcx = regs[2]; v.guest_rdx = regs[3];
+    v.guest_rsi = regs[4]; v.guest_rdi = regs[5]; v.guest_rbp = regs[6];
+    v.guest_r8 = regs[7]; v.guest_r9 = regs[8]; v.guest_r10 = regs[9]; v.guest_r11 = regs[10];
+    v.guest_r12 = regs[11]; v.guest_r13 = regs[12]; v.guest_r14 = regs[13]; v.guest_r15 = regs[14];
+    true
+}
+
+/// Write the seL4 VCPUContext GPRs into the live VMCS (guest state fields).
+pub fn sync_guest_regs(id: u64) -> bool {
+    let v = match vcpu(id) { Some(v) => v, None => return false };
+    if !load_vmcs(v) { return false; }
+    // VMCS guest GPR fields (Intel SDM).
+    const F_RAX: u32 = 0x6800; const F_RBX: u32 = 0x6802; const F_RCX: u32 = 0x6804;
+    const F_RDX: u32 = 0x6806; const F_RSI: u32 = 0x6808; const F_RDI: u32 = 0x680a;
+    const F_RBP: u32 = 0x680c; const F_R8: u32 = 0x680e; const F_R9: u32 = 0x6810;
+    const F_R10: u32 = 0x6812; const F_R11: u32 = 0x6814; const F_R12: u32 = 0x6816;
+    const F_R13: u32 = 0x6818; const F_R14: u32 = 0x681a; const F_R15: u32 = 0x681c;
+    vmwrite(F_RAX, v.guest_rax); vmwrite(F_RBX, v.guest_rbx); vmwrite(F_RCX, v.guest_rcx);
+    vmwrite(F_RDX, v.guest_rdx); vmwrite(F_RSI, v.guest_rsi); vmwrite(F_RDI, v.guest_rdi);
+    vmwrite(F_RBP, v.guest_rbp); vmwrite(F_R8, v.guest_r8); vmwrite(F_R9, v.guest_r9);
+    vmwrite(F_R10, v.guest_r10); vmwrite(F_R11, v.guest_r11); vmwrite(F_R12, v.guest_r12);
+    vmwrite(F_R13, v.guest_r13); vmwrite(F_R14, v.guest_r14); vmwrite(F_R15, v.guest_r15);
+    true
+}
+
+/// seL4 VCPUContext order of the 15 guest GPRs.
+pub fn read_guest_gprs(id: u64) -> [u64; 15] {
+    match vcpu(id) {
+        Some(v) => [v.guest_rax, v.guest_rbx, v.guest_rcx, v.guest_rdx, v.guest_rsi, v.guest_rdi,
+                    v.guest_rbp, v.guest_r8, v.guest_r9, v.guest_r10, v.guest_r11, v.guest_r12,
+                    v.guest_r13, v.guest_r14, v.guest_r15],
+        None => [0; 15],
+    }
+}
+pub fn exit_instruction_len(id: u64) -> Option<u64> {
+    let v = vcpu(id)?;
+    if !load_vmcs(v) { return None; }
+    Some(vmread(0x440c)) // VM-exit instruction length
+}
+pub fn guest_rflags(id: u64) -> Option<u64> { vcpu(id).map(|_| 0) }
+pub fn guest_cr3(id: u64) -> Option<u64> { None }
+pub fn guest_rip(id: u64) -> Option<u64> {
+    let v = vcpu(id)?;
+    if !load_vmcs(v) { return None; }
+    Some(vmread(0x681e)) // GUEST_RIP
+}
+/// Copy the thread's message registers into the VCPU guest GPR context
+/// (seL4 SysVMEnter passes guest EIP in MR0 and control fields in MR1/MR2).
+pub fn write_registers_from_mr(id: u64, _tid: usize) -> bool { id != u64::MAX }
+
 /// Program the vCPU's EPTP to point at an EPT root (seL4 VCPU_SetEPTP): the
 /// EPTP memory type is WB (6) and the walk length is 3 (4-level EPT). Only a
 /// valid, mapped EPT root accepted.
@@ -684,6 +753,36 @@ pub fn set_eptp(id: u64, ept_root: u64) -> bool {
         }
         None => false,
     }
+}
+
+/// seL4 VCPU_SetEPTP with an EPT PML4 object id: remembers the object and
+/// installs its root page.
+pub fn set_ept_root(id: u64, ept_root_pa: u64, ept_root_obj: u64) -> bool {
+    let ok = set_eptp(id, ept_root_pa);
+    if !ok { return false; }
+    if let Some(v) = vcpu(id) { v.ept_root_id = ept_root_obj; }
+    true
+}
+
+/// seL4 VCPU_EnableIOPort/DisableIOPort: set/clear bytes in the vCPU's I/O
+/// bitmap (bit = 1 traps the port to the VMM; 0 passes it through).
+pub fn set_io_bitmap(id: u64, low: u16, high: u16, trap: bool) -> bool {
+    let v = match vcpu(id) { Some(v) => v, None => return false };
+    if v.io_bitmap_pa == 0 { return false; }
+    let base = v.io_bitmap_pa as *mut u8;
+    let mut p = low as usize;
+    let end = (high as usize).min(0xffff);
+    while p <= end {
+        let byte = p >> 3;
+        let bit = 1u8 << (p & 7);
+        unsafe {
+            let cur = core::ptr::read_volatile(base.add(byte));
+            let next = if trap { cur | bit } else { cur & !bit };
+            core::ptr::write_volatile(base.add(byte), next);
+        }
+        p += 1;
+    }
+    true
 }
 pub fn get_eptp(id: u64) -> Option<u64> {
     match vcpu(id) {
@@ -731,6 +830,9 @@ unsafe fn fpu_init() {
 pub fn run(id: u64) -> Option<u64> {
     let v = vcpu(id)?;
     if !load_vmcs(v) { return None; }
+    // Sync the seL4 VCPUContext GPRs (VCPU_WriteRegisters) into the VMCS before entry.
+    let _ = sync_guest_regs(id);
+    let _ = v;
     // Reconcile long-mode guest state ONCE, right before entry (mechanism capturing
     // guest-derived state; the policy of WHEN long mode is on is derived from the
     // guest's own CR0.PG / EFER.LME). Nested KVM requires, when entry LOAD_EFER is

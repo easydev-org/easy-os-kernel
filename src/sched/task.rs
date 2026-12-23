@@ -237,37 +237,62 @@ pub fn ticks_run_of(tid: usize) -> u64 {
 
 pub fn sc_tick(now: u64) -> bool {
     if !SCHED_ACTIVE.load(Ordering::Relaxed) { return false; }
-    let _l = crate::sync::SCHED.lock();
-    for i in 0..task_count() {
-        let t = task_mut(i);
-        if t.sc_period != 0 && t.state != ST_UNUSED && now >= t.sc_period_end {
-            if t.sc_obj != 0 && crate::object::sc_live(t.sc_obj) {
-                if let Some((refills, n)) = crate::object::sc_refills(t.sc_obj) {
-                    if n > 1 {
-                        let cur = (t.sc_refill_idx as usize) % n;
-                        let nxt = (cur + 1) % n;
-                        t.sc_refill_idx = nxt as u8;
-                        t.sc_budget = refills[nxt].0;
-                        t.sc_period = refills[nxt].1;
+    // seL4 MCS chargeBudget/endTimeslice: charge the elapsed tick to the
+    // running scheduling context, replenish expired periods, and when a
+    // sporadic SC's refill is exhausted either deliver a Timeout fault to a
+    // valid timeout handler or postpone the thread until its next refill.
+    let mut timeout: Option<(usize, u64)> = None;
+    let mut need_resched = false;
+    {
+        let _l = crate::sync::SCHED.lock();
+        for i in 0..task_count() {
+            let t = task_mut(i);
+            if t.sc_period != 0 && t.state != ST_UNUSED && now >= t.sc_period_end {
+                if t.sc_obj != 0 && crate::object::sc_live(t.sc_obj) {
+                    if let Some((refills, n)) = crate::object::sc_refills(t.sc_obj) {
+                        if n > 1 {
+                            let cur = (t.sc_refill_idx as usize) % n;
+                            let nxt = (cur + 1) % n;
+                            t.sc_refill_idx = nxt as u8;
+                            t.sc_budget = refills[nxt].0;
+                            t.sc_period = refills[nxt].1;
+                        }
+                    }
+                }
+                t.sc_remaining = t.sc_budget;
+                let mut pe = t.sc_period_end;
+                while pe <= now { pe += t.sc_period; }
+                t.sc_period_end = pe;
+            }
+        }
+        let c = cur();
+        if c != 0 {
+            let t = task_mut(c);
+            t.ticks_run += 1;
+            if t.sc_obj != 0 {
+                crate::object::sc_charge_consumed(t.sc_obj, 1);
+            }
+            if t.sc_period != 0 {
+                if t.sc_remaining > 0 { t.sc_remaining -= 1; }
+                if t.sc_remaining == 0 {
+                    need_resched = true;
+                    // seL4 endTimeslice: Timeout fault only for non-round-robin
+                    // SCs with a valid timeout handler, else postpone to refill.
+                    let cap = t.timeout_cap;
+                    if let crate::cap::ObjKind::Endpoint(_) = cap.kind {
+                        if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
+                            let badge = if t.sc_obj != 0 { crate::object::sc_badge(t.sc_obj) } else { 0 };
+                            timeout = Some((c, badge));
+                        }
                     }
                 }
             }
-            t.sc_remaining = t.sc_budget;
-            let mut pe = t.sc_period_end;
-            while pe <= now { pe += t.sc_period; }
-            t.sc_period_end = pe;
         }
     }
-    let c = cur();
-    if c != 0 {
-        let t = task_mut(c);
-        t.ticks_run += 1;
-        if t.sc_period != 0 {
-            if t.sc_remaining > 0 { t.sc_remaining -= 1; }
-            if t.sc_remaining == 0 { return true; }
-        }
+    if let Some((tid, badge)) = timeout {
+        crate::syscall::timeout_fault_pub(tid, badge);
     }
-    false
+    need_resched
 }
 
 /// Exit the current task and reschedule away.
@@ -389,7 +414,7 @@ pub fn start_task(tid: usize) -> bool {
     if !valid_tid(tid) { return false; }
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(tid);
-    if t.state != ST_SUSPENDED { return false; }
+    if t.state != ST_SUSPENDED && t.state != ST_INACTIVE { return false; }
     t.state = ST_RUNNABLE;
     rq_enqueue_locked(tid);
     true

@@ -408,3 +408,25 @@ vcpu_exit:
     ldp x29, x30, [sp], #16
     ret
 "#);
+
+/// seL4 VCPU_WriteRegisters (aarch64/riscv pseudo-VMCS GP registers).
+pub fn write_registers(id: u64, regs: &[u64; 15]) -> bool {
+    for i in 0..15 { if !vmwrite_field(id, 0x4100 + i as u32, regs[i]) { return false; } }
+    true
+}
+pub fn set_io_bitmap(_id: u64, _low: u16, _high: u16, _trap: bool) -> bool { false }
+pub fn set_ept_root(id: u64, vttbr: u64, _obj: u64) -> bool {
+    let i = id as usize;
+    if i >= MAX_VCPU { return false; }
+    unsafe { let vcpus = &mut *VCPUS.get(); if vcpus[i].live == 0 { return false; } vcpus[i].vttbr = vttbr; }
+    true
+}
+
+pub const VMFAIL: u64 = 0xFFFF;
+pub fn read_guest_gprs(_id: u64) -> [u64; 15] { [0; 15] }
+pub fn exit_instruction_len(_id: u64) -> Option<u64> { None }
+pub fn guest_rflags(_id: u64) -> Option<u64> { None }
+pub fn guest_cr3(_id: u64) -> Option<u64> { None }
+pub fn guest_rip(_id: u64) -> Option<u64> { None }
+pub fn write_registers_from_mr(_id: u64, _tid: usize) -> bool { false }
+pub fn prepare_vmenter(_id: u64, _a: u64, _b: u64, _c: u64) {}

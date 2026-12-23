@@ -574,10 +574,45 @@ pub fn create_ioport(first: u64, last: u64) -> Option<u64> {
     Some(id)
 }
 
-pub fn vcpu_set_tcb(vcpu_id: u64, tcb_id: u64) {
+pub fn vcpu_set_tcb(vcpu_id: u64, tcb_id: u64) -> bool {
     if let Some(i) = idx(vcpu_id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Vcpu { (*objs())[i].tcb_tid = tcb_id as i32; }
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::Vcpu {
+            (*objs())[i].tcb_tid = tcb_id as i32;
+            if let Some(h) = vcpu_handle(vcpu_id) {
+                return crate::vmm::set_tcb(h, tcb_id);
+            }
+            return true;
+        }
     }
+    false
+}
+
+pub fn vcpu_tcb(vcpu_id: u64) -> u64 {
+    match idx(vcpu_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Vcpu => {
+            let t = (*objs())[i].tcb_tid;
+            if t > 0 { t as u64 } else { 0 }
+        }
+        _ => 0,
+    }
+}
+
+/// Phys address of an EPT PML4 object page (seL4 cap_ept_pml4_cap base ptr).
+pub fn ept_pml4_pa(id: u64) -> Option<u64> {
+    match idx(id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::EptPml4 && (*objs())[i].frame != 0 => {
+            Some((*objs())[i].frame)
+        }
+        _ => None,
+    }
+}
+
+/// Phys address of a VCPU object's bound TCB? helper for task lookup.
+pub fn task_of_vcpu(vcpu_id: u64) -> Option<usize> {
+    let t = vcpu_tcb(vcpu_id);
+    if t == 0 { return None; }
+    let tid = tcb_bound_tid(t);
+    if tid > 0 && (tid as usize) < crate::sched::task_count() { Some(tid as usize) } else { None }
 }
 
 pub fn vcpu_vmread(vcpu_id: u64, field: u64) -> Option<u64> {
@@ -589,5 +624,42 @@ pub fn vcpu_vmwrite(vcpu_id: u64, field: u64, val: u64) -> bool {
     match vcpu_handle(vcpu_id) {
         Some(h) => crate::vmm::vmwrite_field(h, field as u32, val),
         None => false,
+    }
+}
+
+/// TCB-bound VCPU object id (seL4 tcbArch.tcbVCPU).
+pub fn tcb_vcpu(tcb_id: u64) -> Option<u64> {
+    match idx(tcb_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => {
+            let v = (*objs())[i].tcb_vcpu;
+            if v != 0 { Some(v) } else { None }
+        }
+        _ => None,
+    }
+}
+pub fn tcb_set_vcpu(tcb_id: u64, vcpu_id: u64) {
+    if let Some(i) = idx(tcb_id) {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb { (*objs())[i].tcb_vcpu = vcpu_id; }
+    }
+}
+/// EPT PML4 object id recorded on a TCB via TCB_SetEPTRoot.
+pub fn tcb_set_vcpu_ept(tcb_id: u64, ept_id: u64) {
+    if let Some(i) = idx(tcb_id) {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb { (*objs())[i].tcb_ept = ept_id; }
+    }
+}
+pub fn tcb_vcpu_ept(tcb_id: u64) -> u64 {
+    match idx(tcb_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => (*objs())[i].tcb_ept,
+        _ => 0,
+    }
+}
+/// I/O port capability range (first, last).
+pub fn ioport_range(id: u64) -> Option<(u64, u64)> {
+    match idx(id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IoPort => {
+            Some(((*objs())[i].asid_base, (*objs())[i].asid_used))
+        }
+        _ => None,
     }
 }

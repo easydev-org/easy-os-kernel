@@ -38,6 +38,8 @@ pub const ST_BLOCKED: u8 = 2;
 pub const ST_DEAD: u8 = 3;
 pub const ST_FAULTED: u8 = 4;
 pub const ST_SUSPENDED: u8 = 5;
+/// seL4 ThreadState_Inactive: stopped (fault with no handler, Call without grant rights).
+pub const ST_INACTIVE: u8 = 6;
 
 /// Blocking kind stored in Task::blk_kind.
 pub const BLK_NONE: u8 = 0;
@@ -92,6 +94,8 @@ pub struct Task {
     pub bound_ntfn: u64,
     /// TCB object id bound to this task (0 = none).
     pub tcb_obj: u64,
+    /// VCPU object id bound to this task (seL4 VCPU_SetTCB).
+    pub vcpu_obj: u64,
     /// Saved user register context (arch TrapFrame layout).
     pub regs: [u64; crate::arch::TRAP_WORDS],
     pub regs_valid: bool,
@@ -112,6 +116,9 @@ pub struct Task {
     pub recv_caps_unwrapped: u64,
     /// Caller blocked on reply: the Reply object id linking back to it.
     pub pending_reply_obj: u64,
+    /// Reply object this thread was holding before it made its current Call
+    /// (nested Call chain, restored when the callee replies).
+    pub saved_reply_obj: u64,
     /// Receiver: the caller tid currently awaiting its reply.
     pub pending_reply_to: i32,
     pub pending_reply_seq: u64,
@@ -157,14 +164,14 @@ impl Task {
             ipcbuf_cap: crate::cap::EMPTY_CAP,
             fault_cap: crate::cap::EMPTY_CAP,
             timeout_cap: crate::cap::EMPTY_CAP,
-            bound_ntfn: 0, tcb_obj: 0,
+            bound_ntfn: 0, tcb_obj: 0, vcpu_obj: 0,
             regs: [0u64; crate::arch::TRAP_WORDS], regs_valid: false, tls_base: 0,
             shared_vspace: false, tlb_seen: 0,
             blk_kind: BLK_NONE, blk_obj: 0, blk_badge: 0, blk_can_grant: false,
             blk_can_grant_reply: false, blk_is_call: false,
             msg: Msg::empty(), msg_len: 0, last_badge: 0,
             recv_extra_caps: 0, recv_caps_unwrapped: 0,
-            pending_reply_obj: 0, pending_reply_to: -1, pending_reply_seq: 0,
+            pending_reply_obj: 0, saved_reply_obj: 0, pending_reply_to: -1, pending_reply_seq: 0,
             call_seq: 0, call_server: -1, parent: -1,
             fault: crate::object::FaultInfo::null(),
             lookup_fault: crate::error::LookupFault::none(),
@@ -943,7 +950,8 @@ pub fn resume_task(tid: usize) -> bool {
     if !valid_tid(tid) { return false; }
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(tid);
-    if t.state != ST_SUSPENDED && t.state != ST_FAULTED { return false; }
+    if t.state != ST_SUSPENDED && t.state != ST_FAULTED && t.state != ST_INACTIVE { return false; }
+    t.fault = crate::object::FaultInfo::null();
     t.state = ST_RUNNABLE;
     rq_enqueue_locked(tid);
     true
@@ -1309,4 +1317,11 @@ pub fn deliver_user_fault(words: &[u64], vector: u64, addr: u64, rip: u64, err: 
     }
     crate::syscall::handle_fault_pub(tid);
     schedule();
+}
+
+/// Preemption point for long-running kernel operations (seL4 `preemptionPoint`).
+/// Lets pending timer interrupts run between chunks of a large untyped reset.
+pub fn preempt_point() {
+    crate::cpu::enable_interrupts();
+    for _ in 0..16 { core::hint::spin_loop(); }
 }

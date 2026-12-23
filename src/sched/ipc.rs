@@ -101,6 +101,26 @@ pub(crate) fn cancel_ipc_locked(tid: usize) {
 }
 
 /// Notification signalling of a bound TCB (seL4 `sendSignal` idle case).
+/// seL4 `maybeDonateSchedContext`: if the thread has no SC and the
+/// notification has a bound, unbound SC, donate it (bind it to the thread).
+fn maybe_donate_ntfn_sc(tid: usize, ntfn_id: u64) {
+    if task_ref(tid).sc_obj != 0 { return; }
+    let sc_id = crate::object::notification_sc(ntfn_id);
+    if sc_id == 0 { return; }
+    if crate::object::sc_bound_task(sc_id) >= 0 { return; }
+    if let Some((b, p)) = crate::object::sc_config(sc_id) {
+        if crate::object::sc_bind(sc_id, tid) {
+            let t = task_mut(tid);
+            t.sc_budget = b;
+            t.sc_period = p;
+            t.sc_remaining = b;
+            t.sc_period_end = if p == 0 { 0 } else { crate::clock::now() + p };
+            t.sc_obj = sc_id;
+            t.sc_refill_idx = 0;
+        }
+    }
+}
+
 pub(crate) fn notification_wake_bound(tid: usize, ntfn_id: u64, badge: u64) -> bool {
     let _l = crate::sync::SCHED.lock();
     if !valid_tid(tid) { return false; }
@@ -108,8 +128,9 @@ pub(crate) fn notification_wake_bound(tid: usize, ntfn_id: u64, badge: u64) -> b
     // seL4 sendSignal: a bound TCB blocked on ANY endpoint receive is cancelled
     // and woken with the badge (not only when blocked on this notification).
     if t.state != ST_BLOCKED || t.blk_kind != BLK_RECV { return false; }
-    let _ = ntfn_id;
     dequeue_from_eps(tid);
+    maybe_donate_ntfn_sc(tid, ntfn_id);
+    let t = task_mut(tid);
     t.blk_kind = BLK_NONE;
     t.last_badge = badge;
     regs::set(&mut t.regs, regs::BADGE_REG, badge);
@@ -121,6 +142,7 @@ pub(crate) fn notification_wake_bound(tid: usize, ntfn_id: u64, badge: u64) -> b
 pub(crate) fn notification_deliver_wake(tid: usize, ntfn_id: u64, badge: u64) {
     let _l = crate::sync::SCHED.lock();
     if !valid_tid(tid) { return; }
+    maybe_donate_ntfn_sc(tid, ntfn_id);
     let t = task_mut(tid);
     t.last_badge = badge;
     t.recv_extra_caps = 0;
@@ -363,31 +385,6 @@ pub(crate) fn do_fault_transfer(badge: u64, sender: usize, receiver: usize) {
     rt.last_badge = badge;
 }
 
-/// Allocate/attach the Reply object for a Call and link the caller to it.
-/// Returns true if the caller is now blocked on reply.
-pub(crate) fn link_caller_for_reply(caller: usize, callee: usize, can_grant: bool, can_donate: bool) -> bool {
-    // Find a Reply object capability in the callee's IPC receive area?  seL4 MCS:
-    // the receiver supplies a reply-object capability in the receive phase; we
-    // model this with a per-call Reply object created by the kernel and exposed
-    // to the callee through the reply cap slot it registered.
-    let _ = (callee, can_grant, can_donate);
-    let reply_obj = task_ref(caller).pending_reply_obj;
-    if reply_obj == 0 {
-        // Caller did not pre-register a reply object; create one lazily.
-        let id = match crate::object::create(crate::object::ObjType::Reply) { Some(id) => id, None => return false };
-        task_mut(caller).pending_reply_obj = id;
-        crate::object::reply_obj_set(id, caller as i32, task_ref(caller).call_seq);
-        task_mut(caller).state = ST_BLOCKED;
-        task_mut(caller).blk_kind = BLK_REPLY;
-        return true;
-    }
-    crate::object::reply_obj_set(reply_obj, caller as i32, task_ref(caller).call_seq);
-    let t = task_mut(caller);
-    t.state = ST_BLOCKED;
-    t.blk_kind = BLK_REPLY;
-    true
-}
-
 /// seL4 `doReplyTransfer` for a Reply object.
 pub(crate) fn do_reply_transfer(sender: usize, reply_obj: u64, can_grant: bool) -> Option<usize> {
     let (caller, seq) = match crate::object::reply_obj_info(reply_obj) {
@@ -408,7 +405,8 @@ pub(crate) fn do_reply_transfer(sender: usize, reply_obj: u64, can_grant: bool) 
     if fault_type == FAULT_NULL {
         do_ipc_transfer(sender, None, 0, can_grant, caller);
         let ct = task_mut(caller);
-        ct.pending_reply_obj = 0;
+        ct.pending_reply_obj = ct.saved_reply_obj;
+        ct.saved_reply_obj = 0;
         ct.blk_kind = BLK_NONE;
         ct.state = ST_RUNNABLE;
         rq_enqueue_locked(caller);
@@ -419,9 +417,10 @@ pub(crate) fn do_reply_transfer(sender: usize, reply_obj: u64, can_grant: bool) 
         let restart = handle_fault_reply(caller, sender);
         let ct = task_mut(caller);
         ct.fault = crate::object::FaultInfo::null();
-        ct.pending_reply_obj = 0;
+        ct.pending_reply_obj = ct.saved_reply_obj;
+        ct.saved_reply_obj = 0;
         ct.blk_kind = BLK_NONE;
-        ct.state = if restart { ST_RUNNABLE } else { ST_SUSPENDED };
+        ct.state = if restart { ST_RUNNABLE } else { ST_INACTIVE };
         if restart { rq_enqueue_locked(caller); }
     }
     let _ = return_donated_sc_locked(sender);
@@ -491,6 +490,9 @@ pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
                 if (can_grant || can_grant_reply) && reply_obj != 0 {
                     crate::object::reply_obj_set(reply_obj, thread as i32, task_ref(thread).call_seq);
                     let ct = task_mut(thread);
+                    // Nested Call: remember the reply object this thread was
+                    // holding for its own caller, restore it when we resume.
+                    ct.saved_reply_obj = ct.pending_reply_obj;
                     ct.pending_reply_obj = reply_obj;
                     ct.state = ST_BLOCKED;
                     ct.blk_kind = BLK_REPLY;
@@ -498,7 +500,8 @@ pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
                         let _ = donate_sc_locked(thread, dest);
                     }
                 } else {
-                    task_mut(thread).state = ST_SUSPENDED;
+                    // seL4 endpoint.c: Call without Grant/GrantReply -> Inactive.
+                    task_mut(thread).state = ST_INACTIVE;
                 }
                 let dt = task_mut(dest);
                 dt.state = ST_RUNNABLE;
@@ -558,6 +561,7 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
                         rt.pending_reply_obj = 0;
                         rt.blk_kind = BLK_NONE;
                         let st = task_mut(sender);
+                        st.saved_reply_obj = st.pending_reply_obj;
                         st.pending_reply_obj = reply_obj;
                         crate::object::reply_obj_set(reply_obj, sender as i32, st.call_seq);
                         st.state = ST_BLOCKED;
@@ -566,10 +570,10 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
                             let _ = donate_sc_locked(sender, thread);
                         }
                     } else {
-                        task_mut(sender).state = ST_SUSPENDED;
+                        task_mut(sender).state = ST_INACTIVE;
                     }
                 } else {
-                    task_mut(sender).state = ST_SUSPENDED;
+                    task_mut(sender).state = ST_INACTIVE;
                 }
             } else {
                 let st = task_mut(sender);

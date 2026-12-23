@@ -37,16 +37,21 @@ pub fn revoke_cap_subtree(root_id: u64) -> usize {
         }
         if ids.len() > 1_000_000 { break; }
     }
+    // seL4 cteRevoke: remove every derived capability but KEEP the capability
+    // at the revoked slot itself (root_id), so only descendants are cleared.
+    let desc: Vec<u64> = ids.iter().copied().filter(|&id| id != root_id).collect();
     let mut n = 0;
-    for t in 0..crate::sched::task_count() {
-        let caps = &mut crate::sched::task_caps_mut(t);
-        n += caps.revoke_ids(&ids, 0);
-    }
-    unsafe {
-        for i in 0..objs().len() {
-            let e = &mut (*objs())[i];
-            if !e.live || e.ty != ObjType::CNode || e.cnode.is_null() { continue; }
-            n += (*e.cnode).revoke_ids(&ids, 0);
+    if !desc.is_empty() {
+        for t in 0..crate::sched::task_count() {
+            let caps = &mut crate::sched::task_caps_mut(t);
+            n += caps.revoke_ids(&desc, 0);
+        }
+        unsafe {
+            for i in 0..objs().len() {
+                let e = &mut (*objs())[i];
+                if !e.live || e.ty != ObjType::CNode || e.cnode.is_null() { continue; }
+                n += (*e.cnode).revoke_ids(&desc, 0);
+            }
         }
     }
     n
@@ -111,6 +116,13 @@ pub fn destroy(id: u64) -> usize {
         if t == ObjType::Vcpu {
             let h = (*objs())[i].mmio_base;
             if h != 0 { let _ = crate::vmm::destroy(h); }
+            // Unlink from any TCB still referencing this VCPU.
+            for k in 0..objs().len() {
+                if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb
+                    && (*objs())[k].tcb_vcpu == id {
+                    (*objs())[k].tcb_vcpu = 0;
+                }
+            }
         }
         if t == ObjType::IrqHandler {
             let irq = (*objs())[i].irq;
@@ -121,6 +133,8 @@ pub fn destroy(id: u64) -> usize {
                     (*objs())[k].irq = 255;
                 }
             }
+            // seL4 deletedIRQHandler: IRQ state returns to Inactive.
+            if irq != 255 { crate::object::irq_set_active(irq, false); }
         }
         if t == ObjType::Notification {
             crate::sched::abort_notification_waiters(id);

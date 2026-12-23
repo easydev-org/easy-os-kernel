@@ -221,7 +221,9 @@ pub fn grant_root_caps(
         [(0, 0, 0); MAX_NUM_BOOTINFO_UNTYPED_CAPS];
     let mut slot = NUM_INITIAL_CAPS as u64;
     let ram_cap = MAX_NUM_BOOTINFO_UNTYPED_CAPS - dev_page_n;
-    // Reserve a kernel-private PMM pool for kernel metadata.
+    // seL4 hands all free memory to the root task as untypeds; easyos allocates
+    // kernel page tables / metadata from the same PMM bitmap, so keep a reserve
+    // out of the untyped region for those kernel-internal allocations.
     const KERNEL_RESERVE_FRAMES: usize = 32768;
     if let Some((base, mut frames)) = crate::pmm::largest_free_run() {
         if frames > KERNEL_RESERVE_FRAMES { frames -= KERNEL_RESERVE_FRAMES; }

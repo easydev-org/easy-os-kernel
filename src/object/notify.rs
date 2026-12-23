@@ -83,13 +83,15 @@ pub fn notification_bind_tcb(notif_id: u64, tid: i32) -> bool {
     let _l = NOTIFY_LOCK.lock();
     match entry(notif_id) {
         Some(e) if e.ty == ObjType::Notification => {
+            // seL4: a notification can only be bound to one TCB; never silently
+            // steal the binding from another TCB/notification.
             if tid >= 0 {
                 for i in 0..objs().len() {
                     if (*objs())[i].live && (*objs())[i].ty == ObjType::Notification
                         && (*objs())[i].bound_tcb == tid
                         && OBJ_ID_BASE + (i as u64) + 1 != notif_id
                     {
-                        (*objs())[i].bound_tcb = -1;
+                        return false;
                     }
                 }
             }
@@ -151,10 +153,23 @@ pub fn notification_take_active(id: u64) -> Option<u64> {
     Some(b)
 }
 
+/// seL4 `intStateIRQTable`: 0 = inactive, 1 = signal (handler issued).
+static IRQ_STATE: [core::sync::atomic::AtomicU8; 256] =
+    [const { core::sync::atomic::AtomicU8::new(0) }; 256];
+
+pub fn irq_is_active(irq: u8) -> bool {
+    IRQ_STATE[irq as usize].load(core::sync::atomic::Ordering::Acquire) != 0
+}
+pub fn irq_set_active(irq: u8, active: bool) {
+    IRQ_STATE[irq as usize].store(if active { 1 } else { 0 }, core::sync::atomic::Ordering::Release);
+}
+
 pub fn create_irq_handler(irq: u8) -> Option<u64> {
     let id = create(ObjType::IrqHandler)?;
     let i = idx(id)?;
     (*objs())[i].irq = irq;
+    (*objs())[i].irq_active = true;
+    irq_set_active(irq, true);
     Some(id)
 }
 

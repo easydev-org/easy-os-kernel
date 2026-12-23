@@ -25,6 +25,10 @@ pub enum ObjType {
     AsidPool,
     IoPort,
     IoPageTable,
+    EptPml4,
+    EptPdpt,
+    EptPd,
+    EptPt,
 }
 
 pub const MAX_SC_REFILL: usize = 4;
@@ -95,6 +99,9 @@ pub(crate) struct Entry {
     pub(crate) asid_used: u64,
     /// IRQ handler: whether the handler is active/acknowledged.
     pub(crate) irq_active: bool,
+    /// TCB: bound VCPU object id and EPT root object id (TCB_SetEPTRoot).
+    pub(crate) tcb_vcpu: u64,
+    pub(crate) tcb_ept: u64,
 }
 
 /// Fault record stored in a TCB (seL4 `seL4_Fault_t` + lookup failure).
@@ -133,7 +140,7 @@ pub(crate) const DEAD: Entry = Entry {
     frame_refs: 0, frame_size: 0, is_device: false, reply_to: -1, reply_seq: 0,
     reply_can_grant: false, cnode: core::ptr::null_mut(), badge: 0, ntfn_sc: 0,
     ntfn_state: 0, ntfn_q: crate::sched::WaitQ::new(),
-    asid_base: 0, asid_used: 0, irq_active: false,
+    asid_base: 0, asid_used: 0, irq_active: false, tcb_vcpu: 0, tcb_ept: 0,
 };
 
 pub(crate) static OBJS: SyncCell<Option<alloc::vec::Vec<Entry>>> = SyncCell::new(None);

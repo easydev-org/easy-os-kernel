@@ -220,13 +220,13 @@ pub const MAX_UNTYPED_BITS: u32 = 38;
 pub const IPCBUF_SIZE_BITS: u32 = IPC_BUF_SIZE_BITS;
 pub const NUM_PRIORITIES: u32 = 256;
 pub const MAX_PRIO: u8 = 255;
-pub const NUM_DOMAINS: u32 = 16;
-pub const NUM_DOMAIN_SCHEDULES: usize = 16;
+pub const NUM_DOMAINS: u32 = 16; // seL4 CONFIG_NUM_DOMAINS (configurable; 16 keeps multi-domain tests)
+pub const NUM_DOMAIN_SCHEDULES: usize = 16; // seL4 CONFIG_NUM_DOMAIN_SCHEDULES
 /// DomainScheduleConfigure entry packing (seL4 object/domain.h): domain in the
 /// top 8 bits, duration in the low 56 bits.
 pub const DSCHED_DOMAIN_SHIFT: u32 = 56;
 pub const DSCHED_MAX_DURATION: u64 = u64::MAX >> 8;
-pub const MAX_NUM_BOOTINFO_UNTYPED_CAPS: usize = 50;
+pub const MAX_NUM_BOOTINFO_UNTYPED_CAPS: usize = 230;
 pub const ROOT_CNODE_SIZE_BITS: u32 = 12; // 4096 slots
 pub const RETYPE_FAN_OUT_LIMIT: u64 = 256;
 
@@ -325,6 +325,12 @@ pub const FAULT_VM: u64 = 6;
 // seL4_TCBFlag bits (libsel4/include/sel4/constants.h)
 pub const TCB_FLAG_FPU_DISABLED: u64 = 0x1;
 pub const TCB_FLAG_MASK: u64 = TCB_FLAG_FPU_DISABLED;
+
+// MCS scheduling-context limits (seL4 include/kernel/sporadic.h).
+/// Minimum budget in timer ticks (2 * WCET); one tick is the granularity here.
+pub const MIN_BUDGET_TICKS: u64 = 1;
+/// Maximum period in microseconds (seL4 MAX_PERIOD_US default).
+pub const MAX_PERIOD_US: u64 = 1u64 << 40;
 
 // seL4_SchedContextFlag bits
 pub const SCHEDCONTEXT_NO_FLAG: u64 = 0x0;
