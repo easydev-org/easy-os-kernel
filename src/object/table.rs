@@ -37,11 +37,11 @@ pub(crate) struct Entry {
     pub(crate) mmio_base: u64,
     pub(crate) mmio_len: u64,
     pub(crate) pending: u64,
-    pub(crate) waiter: i16,
-    pub(crate) bound_tcb: i16,
+    pub(crate) waiter: i32,
+    pub(crate) bound_tcb: i32,
     pub(crate) irq: u8,
     pub(crate) from_untyped: bool,
-    pub(crate) tcb_tid: i16,
+    pub(crate) tcb_tid: i32,
     pub(crate) tcb_entry: u64,
     pub(crate) tcb_stack: u64,
     pub(crate) tcb_kstack: u64,
@@ -67,7 +67,7 @@ pub(crate) struct Entry {
     pub(crate) tcb_lookup_fault: crate::error::LookupFault,
     pub(crate) sc_budget: u64,
     pub(crate) sc_period: u64,
-    pub(crate) sc_tcb: i16,
+    pub(crate) sc_tcb: i32,
     pub(crate) sc_badge: u64,
     pub(crate) sc_sporadic: bool,
     pub(crate) sc_max_refills: u8,
@@ -80,7 +80,7 @@ pub(crate) struct Entry {
     /// true when this object backs device memory (MMIO) rather than RAM
     /// (seL4: Frame retyped from a device untyped; never zeroed, never freed).
     pub(crate) is_device: bool,
-    pub(crate) reply_to: i16,
+    pub(crate) reply_to: i32,
     pub(crate) reply_seq: u64,
     pub(crate) reply_can_grant: bool,
     pub(crate) cnode: *mut crate::cap::CapTable,
@@ -414,7 +414,7 @@ pub fn endpoint_queue_by_index(i: usize) -> Option<&'static mut crate::sched::En
     }
 }
 
-pub fn reply_obj_set(id: u64, caller: i16, seq: u64) -> bool {
+pub fn reply_obj_set(id: u64, caller: i32, seq: u64) -> bool {
     match idx(id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply => {
             (*objs())[i].reply_to = caller;
@@ -425,7 +425,7 @@ pub fn reply_obj_set(id: u64, caller: i16, seq: u64) -> bool {
     }
 }
 
-pub fn reply_obj_info(id: u64) -> Option<(i16, u64)> {
+pub fn reply_obj_info(id: u64) -> Option<(i32, u64)> {
     match idx(id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply && (*objs())[i].reply_to >= 0 => {
             Some(((*objs())[i].reply_to, (*objs())[i].reply_seq))
@@ -464,7 +464,7 @@ pub fn owned_frame_ranges() -> alloc::vec::Vec<(u64, u64)> {
     let mut v: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
     for i in 0..objs().len() {
         let e = &(*objs())[i];
-        if !e.live || e.frame == 0 { continue; }
+        if !e.live || e.frame == 0 || e.is_device { continue; }
         match e.ty {
             ObjType::Frame => {
                 let sz = if e.frame_size != 0 { e.frame_size } else { FRAME_SIZE_SMALL };

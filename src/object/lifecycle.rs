@@ -18,7 +18,7 @@ pub fn revoke_cap_subtree(root_id: u64) -> usize {
             }
         }
     };
-    for t in 0..crate::sched::MAX_TASKS { record(&crate::sched::task_caps(t)); }
+    for t in 0..crate::sched::task_count() { record(&crate::sched::task_caps(t)); }
     unsafe {
         for i in 0..objs().len() {
             let e = &(*objs())[i];
@@ -38,7 +38,7 @@ pub fn revoke_cap_subtree(root_id: u64) -> usize {
         if ids.len() > 1_000_000 { break; }
     }
     let mut n = 0;
-    for t in 0..crate::sched::MAX_TASKS {
+    for t in 0..crate::sched::task_count() {
         let caps = &mut crate::sched::task_caps_mut(t);
         n += caps.revoke_ids(&ids, 0);
     }
@@ -57,7 +57,7 @@ pub fn any_cap_to(kind: crate::cap::ObjKind) -> bool {
     let oid = crate::cap::obj_id_of(kind);
     if oid == 0 { return false; }
     let matches = |c: &crate::cap::Cap| c.kind != crate::cap::ObjKind::Empty && crate::cap::obj_id_of(c.kind) == oid;
-    for t in 0..crate::sched::MAX_TASKS {
+    for t in 0..crate::sched::task_count() {
         let caps = crate::sched::task_caps(t);
         let cap = caps.capacity();
         for s in 0..cap { if let Some(c) = caps.get(s) { if matches(&c) { return true; } } }
@@ -97,14 +97,14 @@ pub fn destroy(id: u64) -> usize {
         }
         if t == ObjType::SchedContext {
             let bound = (*objs())[i].sc_tcb;
-            if bound > 0 && (bound as usize) < crate::sched::MAX_TASKS {
+            if bound > 0 && (bound as usize) < crate::sched::task_count() {
                 crate::sched::unbind_sc_from_task(bound as usize);
             }
             crate::object::sc_unbind_ntfn(id);
         }
         if t == ObjType::Tcb {
             let bound = (*objs())[i].tcb_tid;
-            if bound > 0 && (bound as usize) < crate::sched::MAX_TASKS {
+            if bound > 0 && (bound as usize) < crate::sched::task_count() {
                 let _ = crate::sched::kill_task(bound as usize);
             }
         }
@@ -137,7 +137,7 @@ pub fn destroy(id: u64) -> usize {
         }
         if t == ObjType::Reply {
             let target = (*objs())[i].reply_to;
-            if target >= 0 && (target as usize) < crate::sched::MAX_TASKS {
+            if target >= 0 && (target as usize) < crate::sched::task_count() {
                 crate::sched::cancel_reply_target(target as usize, id);
             }
         }

@@ -47,7 +47,7 @@ pub fn grant_root_caps(
         Some(id) => id,
         None => { puts("[mk]   TCB alloc failed\n"); return false; }
     };
-    object::tcb_set_tid(tcb_id, t as i16);
+    object::tcb_set_tid(tcb_id, t as i32);
     object::tcb_set_prio(tcb_id, MAX_PRIO);
     object::tcb_set_mcp(tcb_id, MAX_PRIO);
     let cnode_cap = Cap::cnode(root_cnode, ROOT_CNODE_SIZE_BITS as u8, 0, (64 - ROOT_CNODE_SIZE_BITS) as u8);

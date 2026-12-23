@@ -53,6 +53,22 @@ pub(crate) unsafe fn run() {
     let r = invoke_caps(tcb, INV_TCBSETFLAGS, &[0, 1], &[]);
     check(r == 0, "tcb_set_flags");
 
+    // Task table growth (seL4: no fixed MAX_TASKS cap): create more TCBs than
+    // the old 64-slot limit and verify all are configured/resumable.
+    const EXTRA: usize = 80;
+    let mut tcbs = [0u64; EXTRA];
+    let _ = &mut tcbs;
+    let mut created = 0usize;
+    for i in 0..EXTRA {
+        let t = make_tcb();
+        if is_err(t) { break; }
+        let r = invoke_caps(t, INV_TCBCONFIGURE, &[0, 0, IPC_BUF_VA], &[SELF_CNODE, SELF_VSPACE, ipb]);
+        if r != 0 { break; }
+        tcbs[i] = t;
+        created += 1;
+    }
+    check(created == EXTRA, "tcb_table_grows_past_64");
+
     // Bind / unbind notification.
     let nf = make_notification();
     check(!is_err(nf), "tcb_ntfn_create");

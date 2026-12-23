@@ -19,11 +19,11 @@ pub struct Seg {
 
 /// Allocate a free task slot. Caller MUST hold SCHED.
 fn alloc_task_slot_locked() -> Option<usize> {
-    for i in 1..MAX_TASKS {
+    for i in 1..task_count() {
         if task(i).state == ST_UNUSED { return Some(i); }
     }
     let active = paging::read_cr3() & !0xfff;
-    for i in 1..MAX_TASKS {
+    for i in 1..task_count() {
         let t = task_mut(i);
         let reclaimable = t.state == ST_DEAD && t.cr3 != 0
             && (t.shared_vspace || (t.cr3 & !0xfff) != active);
@@ -34,7 +34,12 @@ fn alloc_task_slot_locked() -> Option<usize> {
             return Some(i);
         }
     }
-    None
+    // No free slot: grow the task table (seL4: TCB count is bounded by memory
+    // and CSpace, not a fixed array). ensure_task allocates the Task + TCB.
+    let next = task_count();
+    if next >= TASK_TABLE_HARD_LIMIT { return None; }
+    if ensure_task_pub(next).is_null() { return None; }
+    Some(next)
 }
 
 /// Allocate and map a per-thread IPC buffer page at `va` in `root`.
@@ -57,7 +62,7 @@ pub fn free_ipc_buffer(t: &mut Task) {
 
 /// Per-task CSpace root CNode: fixed size, 4096 slots (root CNode size bits 12).
 pub fn create_task_cspace(tid: usize) -> Option<u64> {
-    if tid == 0 || tid >= MAX_TASKS { return None; }
+    if !valid_tid(tid) { return None; }
     let cn = crate::object::create(crate::object::ObjType::CNode)?;
     if let Some(t) = crate::object::cnode_table(cn) {
         if !t.init(ROOT_CNODE_SIZE_BITS as u8) { let _ = crate::object::destroy(cn); return None; }
@@ -68,19 +73,19 @@ pub fn create_task_cspace(tid: usize) -> Option<u64> {
 }
 
 pub fn task_cspace_of(tid: usize) -> Option<u64> {
-    if tid == 0 || tid >= MAX_TASKS { return None; }
+    if !valid_tid(tid) { return None; }
     let cs = task(tid).cspace;
     if cs != 0 { Some(cs) } else { None }
 }
 
 pub fn set_task_cspace_existing(tid: usize, cnode_id: u64) {
-    if tid == 0 || tid >= MAX_TASKS { return; }
+    if !valid_tid(tid) { return; }
     task_mut(tid).cspace = cnode_id;
     task_mut(tid).root_cap = Cap::cnode(cnode_id, ROOT_CNODE_SIZE_BITS as u8, 0, (64 - ROOT_CNODE_SIZE_BITS) as u8);
 }
 
 pub fn set_task_cspace(tid: usize, cnode_id: u64, cap: Cap) -> bool {
-    if tid == 0 || tid >= MAX_TASKS || cnode_id == 0 { return false; }
+    if !valid_tid(tid) || cnode_id == 0 { return false; }
     if crate::object::cnode_table(cnode_id).is_none() { return false; }
     let _l = crate::sync::SCHED.lock();
     task_mut(tid).cspace = cnode_id;
@@ -123,7 +128,7 @@ pub fn create_task_in_space(parent: usize, root: u64, entry: u64, stack_top: u64
     t.user_rsp = stack_top;
     t.start_arg = arg;
     t.state = ST_SUSPENDED;
-    t.parent = parent as i16;
+    t.parent = parent as i32;
     t.pref_cpu = crate::smp::this_cpu() as u8;
     let (kphys, ktop) = match alloc_kstack() {
         Some(v) => v,
@@ -138,33 +143,33 @@ pub fn create_task_in_space(parent: usize, root: u64, entry: u64, stack_top: u64
 }
 
 pub fn set_tls_base(tid: usize, base: u64) {
-    if tid == 0 || tid >= MAX_TASKS { return; }
+    if !valid_tid(tid) { return; }
     let _l = crate::sync::SCHED.lock();
     task_mut(tid).tls_base = base;
 }
 
 pub fn get_tls_base(tid: usize) -> Option<u64> {
-    if tid == 0 || tid >= MAX_TASKS { return None; }
+    if !valid_tid(tid) { return None; }
     Some(task(tid).tls_base)
 }
 
 pub fn task_space_root(tid: usize) -> u64 { task(tid).cr3 }
 
 pub fn set_priority(tid: usize, prio: u8) {
-    if tid == 0 || tid >= MAX_TASKS { return; }
+    if !valid_tid(tid) { return; }
     let _l = crate::sync::SCHED.lock();
     task_mut(tid).prio = prio;
 }
 pub fn priority_of(tid: usize) -> u8 {
-    if tid == 0 || tid >= MAX_TASKS { return 255; }
+    if !valid_tid(tid) { return 255; }
     task(tid).prio
 }
 pub fn mcp_of(tid: usize) -> u8 {
-    if tid == 0 || tid >= MAX_TASKS { return 0; }
+    if !valid_tid(tid) { return 0; }
     task(tid).mcp
 }
 pub fn set_mcp(tid: usize, mcp: u8) -> bool {
-    if tid == 0 || tid >= MAX_TASKS { return false; }
+    if !valid_tid(tid) { return false; }
     let _l = crate::sync::SCHED.lock();
     if task(tid).state == ST_UNUSED { return false; }
     task_mut(tid).mcp = mcp;
@@ -172,7 +177,7 @@ pub fn set_mcp(tid: usize, mcp: u8) -> bool {
 }
 
 pub fn set_scheduling_context(tid: usize, budget: u64, period: u64) {
-    if tid == 0 || tid >= MAX_TASKS { return; }
+    if !valid_tid(tid) { return; }
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(tid);
     t.sc_budget = budget;
@@ -199,22 +204,22 @@ fn bind_sc_refills(tid: usize, sc_id: u64, fallback_budget: u64, fallback_period
 }
 
 pub fn bind_tcb_sc(tcb_id: u64, sc_id: u64, tid: usize) -> bool {
-    if tid == 0 || tid >= MAX_TASKS { return false; }
+    if !valid_tid(tid) { return false; }
     let (b, p) = match crate::object::sc_config(sc_id) { Some(v) => v, None => return false };
     if crate::object::tcb_config(tcb_id).is_none() { return false; }
     if !crate::object::sc_bind(sc_id, tid) { return false; }
-    crate::object::tcb_set_tid(tcb_id, tid as i16);
+    crate::object::tcb_set_tid(tcb_id, tid as i32);
     bind_sc_refills(tid, sc_id, b, p);
     true
 }
 
 pub fn bind_sc_refills_pub(tid: usize, sc_id: u64, budget: u64, period: u64) {
-    if tid == 0 || tid >= MAX_TASKS { return; }
+    if !valid_tid(tid) { return; }
     bind_sc_refills(tid, sc_id, budget, period);
 }
 
 pub fn unbind_sc_from_task(tid: usize) {
-    if tid == 0 || tid >= MAX_TASKS { return; }
+    if !valid_tid(tid) { return; }
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(tid);
     t.sc_budget = 0; t.sc_period = 0; t.sc_remaining = 0; t.sc_period_end = 0;
@@ -222,18 +227,18 @@ pub fn unbind_sc_from_task(tid: usize) {
 }
 
 pub fn sc_remaining_of(tid: usize) -> u64 {
-    if tid == 0 || tid >= MAX_TASKS { return 0; }
+    if !valid_tid(tid) { return 0; }
     task(tid).sc_remaining
 }
 pub fn ticks_run_of(tid: usize) -> u64 {
-    if tid >= MAX_TASKS { return 0; }
+    if tid >= task_count() { return 0; }
     task(tid).ticks_run
 }
 
 pub fn sc_tick(now: u64) -> bool {
     if !SCHED_ACTIVE.load(Ordering::Relaxed) { return false; }
     let _l = crate::sync::SCHED.lock();
-    for i in 0..MAX_TASKS {
+    for i in 0..task_count() {
         let t = task_mut(i);
         if t.sc_period != 0 && t.state != ST_UNUSED && now >= t.sc_period_end {
             if t.sc_obj != 0 && crate::object::sc_live(t.sc_obj) {
@@ -298,7 +303,7 @@ pub fn sleep(ticks: u64) {
 pub fn wake_sleepers() {
     let _l = crate::sync::SCHED.lock();
     let now = crate::clock::now();
-    for i in 1..MAX_TASKS {
+    for i in 1..task_count() {
         let t = task_mut(i);
         if t.state == ST_BLOCKED && t.blk_kind == BLK_SLEEP && t.waking_at != 0 && now >= t.waking_at {
             t.waking_at = 0;
@@ -323,7 +328,7 @@ pub fn park_self() {
 }
 
 pub fn unpark_task(tid: usize) -> bool {
-    if tid == 0 || tid >= MAX_TASKS { return false; }
+    if !valid_tid(tid) { return false; }
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(tid);
     if t.state == ST_BLOCKED && t.blk_kind == BLK_NONE {
@@ -338,7 +343,7 @@ pub fn unpark_task(tid: usize) -> bool {
 pub fn detach_vspace(root: u64) {
     if root == 0 { return; }
     let _l = crate::sync::SCHED.lock();
-    for i in 0..MAX_TASKS {
+    for i in 0..task_count() {
         let t = task_mut(i);
         if t.cr3 == root { t.cr3 = 0; t.pcid = 0; }
     }
@@ -346,7 +351,7 @@ pub fn detach_vspace(root: u64) {
 
 pub fn unmap_frame_everywhere(frame: u64) -> usize {
     let mut n = 0;
-    for i in 0..MAX_TASKS {
+    for i in 0..task_count() {
         let t = task(i);
         if t.state == ST_DEAD || t.state == ST_UNUSED { continue; }
         if t.cr3 != 0 { n += crate::arch::unmap_frame(t.cr3, frame); }
@@ -381,7 +386,7 @@ pub fn spawn(image: &[u8]) -> Option<usize> {
 
 /// Make a suspended task runnable.
 pub fn start_task(tid: usize) -> bool {
-    if tid == 0 || tid >= MAX_TASKS { return false; }
+    if !valid_tid(tid) { return false; }
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(tid);
     if t.state != ST_SUSPENDED { return false; }
@@ -394,7 +399,7 @@ pub fn start_task(tid: usize) -> bool {
 /// TCB's embedded CNode slots provide the CSpace/VSpace/IPC buffer roots.
 pub fn ensure_task_for_tcb(tcb_id: u64) -> Option<usize> {
     let bound = crate::object::tcb_bound_tid(tcb_id);
-    if bound > 0 && (bound as usize) < MAX_TASKS { return Some(bound as usize); }
+    if bound > 0 && (bound as usize) < task_count() { return Some(bound as usize); }
     let _l = crate::sync::SCHED.lock();
     let tid = alloc_task_slot_locked()?;
     let c_cap = crate::object::tcb_slot(tcb_id, crate::object::TCB_CTABLE);
@@ -432,6 +437,6 @@ pub fn ensure_task_for_tcb(tcb_id: u64) -> Option<usize> {
     init_task_kstack(t, kphys, ktop);
     let fh = crate::object::tcb_slot(tcb_id, crate::object::TCB_FAULT_HANDLER);
     t.fault_cap = fh;
-    crate::object::tcb_set_tid(tcb_id, tid as i16);
+    crate::object::tcb_set_tid(tcb_id, tid as i32);
     Some(tid)
 }

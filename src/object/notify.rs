@@ -44,7 +44,7 @@ pub fn notify_signal(id: u64, badge: u64) -> bool {
 }
 
 /// Wake the bound TCB if it is blocked on receive (seL4 sendSignal idle case).
-pub fn notification_bound_take(id: u64) -> Option<(i16, u64)> {
+pub fn notification_bound_take(id: u64) -> Option<(i32, u64)> {
     let _l = NOTIFY_LOCK.lock();
     let e = entry(id)?;
     if e.ty != ObjType::Notification || e.ntfn_state != NTFN_ACTIVE { return None; }
@@ -79,7 +79,7 @@ pub fn notification_remove_waiter(id: u64, tid: usize) {
     }
 }
 
-pub fn notification_bind_tcb(notif_id: u64, tid: i16) -> bool {
+pub fn notification_bind_tcb(notif_id: u64, tid: i32) -> bool {
     let _l = NOTIFY_LOCK.lock();
     match entry(notif_id) {
         Some(e) if e.ty == ObjType::Notification => {
@@ -107,7 +107,7 @@ pub fn notification_unbind_tcb(notif_id: u64) {
     }
 }
 
-pub fn notification_bound_tcb(notif_id: u64) -> i16 {
+pub fn notification_bound_tcb(notif_id: u64) -> i32 {
     let _l = NOTIFY_LOCK.lock();
     match entry(notif_id) {
         Some(e) if e.ty == ObjType::Notification => e.bound_tcb,

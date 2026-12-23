@@ -16,7 +16,7 @@ pub(crate) fn reset_eps() {}
 #[inline]
 pub(crate) fn clear_queue_slot_pub(tid: usize, sender: bool) { clear_queue_slot(tid, sender) }
 pub(crate) fn clear_queue_slot(tid: usize, sender: bool) {
-    if tid == 0 || tid >= MAX_TASKS { return; }
+    if !valid_tid(tid) { return; }
     if sender { task_mut(tid).queued_send_ep = NO_EP; }
     else { task_mut(tid).queued_recv_ep = NO_EP; }
 }
@@ -34,7 +34,7 @@ pub fn abort_endpoint_waiters(q: &mut Endpoint) {
     let _l = crate::sync::sched_lock();
     while let Some(tid) = q.senders.pop() {
         clear_queue_slot(tid, true);
-        if tid < MAX_TASKS {
+        if tid < task_count() {
             let t = task_mut(tid);
             if t.state == ST_BLOCKED {
                 t.blk_kind = BLK_NONE;
@@ -45,7 +45,7 @@ pub fn abort_endpoint_waiters(q: &mut Endpoint) {
     }
     while let Some(tid) = q.receivers.pop() {
         clear_queue_slot(tid, false);
-        if tid < MAX_TASKS {
+        if tid < task_count() {
             let t = task_mut(tid);
             if t.state == ST_BLOCKED {
                 t.blk_kind = BLK_NONE;
@@ -57,7 +57,7 @@ pub fn abort_endpoint_waiters(q: &mut Endpoint) {
 }
 
 pub(crate) fn dequeue_from_eps(tid: usize) {
-    if tid == 0 || tid >= MAX_TASKS { return; }
+    if !valid_tid(tid) { return; }
     let t = task_mut(tid);
     let se = t.queued_send_ep;
     if se != NO_EP {
@@ -72,7 +72,7 @@ pub(crate) fn dequeue_from_eps(tid: usize) {
 }
 
 pub(crate) fn cancel_ipc_locked(tid: usize) {
-    if tid == 0 || tid >= MAX_TASKS { return; }
+    if !valid_tid(tid) { return; }
     let t = task_mut(tid);
     t.fault = crate::object::FaultInfo::null();
     match t.blk_kind {
@@ -103,7 +103,7 @@ pub(crate) fn cancel_ipc_locked(tid: usize) {
 /// Notification signalling of a bound TCB (seL4 `sendSignal` idle case).
 pub(crate) fn notification_wake_bound(tid: usize, ntfn_id: u64, badge: u64) -> bool {
     let _l = crate::sync::SCHED.lock();
-    if tid == 0 || tid >= MAX_TASKS { return false; }
+    if !valid_tid(tid) { return false; }
     let t = task_mut(tid);
     if t.state != ST_BLOCKED || t.blk_kind != BLK_RECV || t.blk_obj != ntfn_id { return false; }
     dequeue_from_eps(tid);
@@ -117,7 +117,7 @@ pub(crate) fn notification_wake_bound(tid: usize, ntfn_id: u64, badge: u64) -> b
 
 pub(crate) fn notification_deliver_wake(tid: usize, ntfn_id: u64, badge: u64) {
     let _l = crate::sync::SCHED.lock();
-    if tid == 0 || tid >= MAX_TASKS { return; }
+    if !valid_tid(tid) { return; }
     let t = task_mut(tid);
     t.last_badge = badge;
     t.recv_extra_caps = 0;
@@ -130,7 +130,7 @@ pub(crate) fn notification_deliver_wake(tid: usize, ntfn_id: u64, badge: u64) {
 /// Notification object destroyed: wake all waiters.
 pub(crate) fn abort_notification_waiters(ntfn_id: u64) {
     let _l = crate::sync::SCHED.lock();
-    for i in 1..MAX_TASKS {
+    for i in 1..task_count() {
         let t = task_mut(i);
         if t.state == ST_BLOCKED && t.blk_kind == BLK_NOTIFY && t.blk_obj == ntfn_id {
             t.blk_kind = BLK_NONE;
@@ -153,7 +153,7 @@ pub(crate) fn abort_notification_waiter(tid: usize) {
 /// A Reply object was destroyed: cancel its target caller's blocked call.
 pub(crate) fn cancel_reply_target(tid: usize, reply_obj: u64) {
     let _l = crate::sync::SCHED.lock();
-    if tid == 0 || tid >= MAX_TASKS { return; }
+    if !valid_tid(tid) { return; }
     let t = task_mut(tid);
     if t.pending_reply_obj == reply_obj {
         t.pending_reply_obj = 0;
@@ -371,12 +371,12 @@ pub(crate) fn link_caller_for_reply(caller: usize, callee: usize, can_grant: boo
         // Caller did not pre-register a reply object; create one lazily.
         let id = match crate::object::create(crate::object::ObjType::Reply) { Some(id) => id, None => return false };
         task_mut(caller).pending_reply_obj = id;
-        crate::object::reply_obj_set(id, caller as i16, task_ref(caller).call_seq);
+        crate::object::reply_obj_set(id, caller as i32, task_ref(caller).call_seq);
         task_mut(caller).state = ST_BLOCKED;
         task_mut(caller).blk_kind = BLK_REPLY;
         return true;
     }
-    crate::object::reply_obj_set(reply_obj, caller as i16, task_ref(caller).call_seq);
+    crate::object::reply_obj_set(reply_obj, caller as i32, task_ref(caller).call_seq);
     let t = task_mut(caller);
     t.state = ST_BLOCKED;
     t.blk_kind = BLK_REPLY;
@@ -391,7 +391,7 @@ pub(crate) fn do_reply_transfer(sender: usize, reply_obj: u64, can_grant: bool) 
     };
     if caller < 0 { return None; }
     let caller = caller as usize;
-    if caller == 0 || caller >= MAX_TASKS { return None; }
+    if !valid_tid(caller) { return None; }
     let _l = crate::sync::SCHED.lock();
     let ct = task_ref(caller);
     if ct.call_seq != seq || ct.state != ST_BLOCKED || ct.blk_kind != BLK_REPLY {
@@ -484,7 +484,7 @@ pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
             let sender_fault = task_ref(thread).fault.ty;
             if do_call || sender_fault != FAULT_NULL {
                 if (can_grant || can_grant_reply) && reply_obj != 0 {
-                    crate::object::reply_obj_set(reply_obj, thread as i16, task_ref(thread).call_seq);
+                    crate::object::reply_obj_set(reply_obj, thread as i32, task_ref(thread).call_seq);
                     let ct = task_mut(thread);
                     ct.pending_reply_obj = reply_obj;
                     ct.state = ST_BLOCKED;
@@ -554,7 +554,7 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
                         rt.blk_kind = BLK_NONE;
                         let st = task_mut(sender);
                         st.pending_reply_obj = reply_obj;
-                        crate::object::reply_obj_set(reply_obj, sender as i16, st.call_seq);
+                        crate::object::reply_obj_set(reply_obj, sender as i32, st.call_seq);
                         st.state = ST_BLOCKED;
                         st.blk_kind = BLK_REPLY;
                         if task_ref(sender).sc_obj != 0 && task_ref(thread).sc_obj == 0 {
@@ -688,7 +688,7 @@ pub(crate) fn donate_sc_locked(caller: usize, rid: usize) -> bool {
     let r = task_mut(rid);
     r.sc_budget = b; r.sc_period = per; r.sc_remaining = rem; r.sc_period_end = pend;
     r.sc_obj = obj; r.sc_refill_idx = idx;
-    r.sc_donated_from = caller as i16;
+    r.sc_donated_from = caller as i32;
     true
 }
 
@@ -705,7 +705,7 @@ pub(crate) fn return_donated_sc_locked(tid: usize) -> bool {
         s.sc_budget = 0; s.sc_period = 0; s.sc_remaining = 0; s.sc_period_end = 0;
         s.sc_obj = 0; s.sc_refill_idx = 0; s.sc_donated_from = -1;
     }
-    if d < MAX_TASKS && d != 0 {
+    if d < task_count() && d != 0 {
         let c = task_mut(d);
         c.sc_budget = b; c.sc_period = per; c.sc_remaining = rem; c.sc_period_end = pend;
         c.sc_obj = obj; c.sc_refill_idx = idx;
@@ -717,11 +717,11 @@ pub(crate) fn return_donated_sc_locked(tid: usize) -> bool {
 pub fn cancel_badged_sends(ep_id: u64, badge: u64) -> u64 {
     let _l = crate::sync::sched_lock();
     let e = ep(ep_id);
-    let mut keep: [usize; MAX_TASKS] = [0; MAX_TASKS];
-    let mut kn = 0usize;
+    let mut keep: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
     let mut n = 0u64;
+    let tc = task_count();
     while let Some(sid) = e.senders.pop() {
-        if sid < MAX_TASKS && task_ref(sid).blk_badge == badge && task_ref(sid).blk_kind == BLK_SEND {
+        if sid < tc && task_ref(sid).blk_badge == badge && task_ref(sid).blk_kind == BLK_SEND {
             clear_queue_slot(sid, true);
             if task_ref(sid).state == ST_BLOCKED {
                 let t = task_mut(sid);
@@ -730,10 +730,10 @@ pub fn cancel_badged_sends(ep_id: u64, badge: u64) -> u64 {
                 rq_enqueue_locked(sid);
             }
             n += 1;
-        } else if kn < MAX_TASKS {
-            keep[kn] = sid; kn += 1;
+        } else {
+            keep.push(sid);
         }
     }
-    for k in 0..kn { e.senders.push(keep[k]); }
+    for k in keep { e.senders.push(k); }
     n
 }

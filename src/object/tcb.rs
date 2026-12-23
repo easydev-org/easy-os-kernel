@@ -56,7 +56,7 @@ pub fn tcb_config(tcb_id: u64) -> Option<(u64, u64)> {
     }
 }
 
-pub fn tcb_bound_tid(tcb_id: u64) -> i16 {
+pub fn tcb_bound_tid(tcb_id: u64) -> i32 {
     match idx(tcb_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => (*objs())[i].tcb_tid,
         _ => -1,
@@ -65,22 +65,22 @@ pub fn tcb_bound_tid(tcb_id: u64) -> i16 {
 
 pub fn tcb_create_for_task(tid: usize) -> u64 {
     let id = match crate::object::create(ObjType::Tcb) { Some(id) => id, None => return 0 };
-    tcb_set_tid(id, tid as i16);
+    tcb_set_tid(id, tid as i32);
     id
 }
 
 #[allow(dead_code)]
 pub fn tcb_of_task(tid: usize) -> u64 {
-    if tid == 0 || tid >= crate::sched::MAX_TASKS { return 0; }
+    if tid == 0 || tid >= crate::sched::task_count() { return 0; }
     for i in 0..objs().len() {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb && (*objs())[i].tcb_tid == tid as i16 {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb && (*objs())[i].tcb_tid == tid as i32 {
             return OBJ_ID_BASE + (i as u64) + 1;
         }
     }
     0
 }
 
-pub fn tcb_set_tid(tcb_id: u64, tid: i16) {
+pub fn tcb_set_tid(tcb_id: u64, tid: i32) {
     if let Some(i) = idx(tcb_id) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb { (*objs())[i].tcb_tid = tid; }
     }
@@ -317,7 +317,7 @@ pub fn sc_bind(sc_id: u64, tid: usize) -> bool {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
             let cur = (*objs())[i].sc_tcb;
             if cur >= 0 && cur as usize != tid { return false; }
-            (*objs())[i].sc_tcb = tid as i16;
+            (*objs())[i].sc_tcb = tid as i32;
             true
         }
         _ => false,
@@ -325,26 +325,26 @@ pub fn sc_bind(sc_id: u64, tid: usize) -> bool {
 }
 
 pub fn unbind_tcb_task(tid: usize) {
-    if tid == 0 || tid >= crate::sched::MAX_TASKS { return; }
-    let t = tid as i16;
+    if tid == 0 || tid >= crate::sched::task_count() { return; }
+    let t = tid;
     for i in 0..objs().len() {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb && (*objs())[i].tcb_tid == t {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb && (*objs())[i].tcb_tid == t as i32 {
             (*objs())[i].tcb_tid = -1;
         }
     }
 }
 
 pub fn release_task_objects(tid: usize) {
-    if tid == 0 || tid >= crate::sched::MAX_TASKS { return; }
-    let t = tid as i16;
+    if tid == 0 || tid >= crate::sched::task_count() { return; }
+    let t = tid;
     for i in 0..objs().len() {
         if !(*objs())[i].live { continue; }
         match (*objs())[i].ty {
             ObjType::SchedContext => {
-                if (*objs())[i].sc_tcb == t { (*objs())[i].sc_tcb = -1; }
+                if (*objs())[i].sc_tcb == t as i32 { (*objs())[i].sc_tcb = -1; }
             }
             ObjType::Notification => {
-                if (*objs())[i].bound_tcb == t { (*objs())[i].bound_tcb = -1; }
+                if (*objs())[i].bound_tcb == t as i32 { (*objs())[i].bound_tcb = -1; }
                 let _nl = NOTIFY_LOCK.lock();
                 (*objs())[i].ntfn_q.remove(tid);
                 if (*objs())[i].ntfn_q.head() == 0 && (*objs())[i].ntfn_state == NTFN_WAITING {
@@ -357,10 +357,10 @@ pub fn release_task_objects(tid: usize) {
 }
 
 pub fn sc_unbind_task(tid: usize) -> u64 {
-    if tid == 0 || tid >= crate::sched::MAX_TASKS { return 0; }
+    if tid == 0 || tid >= crate::sched::task_count() { return 0; }
     for i in 0..objs().len() {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext
-            && (*objs())[i].sc_tcb == tid as i16
+            && (*objs())[i].sc_tcb == tid as i32
         {
             (*objs())[i].sc_tcb = -1;
             return OBJ_ID_BASE + (i as u64) + 1;
@@ -369,7 +369,7 @@ pub fn sc_unbind_task(tid: usize) -> u64 {
     0
 }
 
-pub fn sc_bound_task(sc_id: u64) -> i16 {
+pub fn sc_bound_task(sc_id: u64) -> i32 {
     match idx(sc_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].sc_tcb,
         _ => -1,
@@ -551,7 +551,7 @@ pub fn create_ioport(first: u64, last: u64) -> Option<u64> {
 
 pub fn vcpu_set_tcb(vcpu_id: u64, tcb_id: u64) {
     if let Some(i) = idx(vcpu_id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Vcpu { (*objs())[i].tcb_tid = tcb_id as i16; }
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::Vcpu { (*objs())[i].tcb_tid = tcb_id as i32; }
     }
 }
 

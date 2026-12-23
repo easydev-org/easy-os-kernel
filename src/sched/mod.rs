@@ -27,7 +27,9 @@ unsafe fn arch_idle_irq() {
     #[cfg(target_arch = "aarch64")] { core::arch::asm!("msr daifclr, #0xf", "wfe", options(nomem, nostack)); }
 }
 
-pub const MAX_TASKS: usize = 64;
+/// Soft sanity bound only (tids are `usize`; the task table grows on demand
+/// like seL4's TCB object table, bounded by memory/CSpace, not a fixed array).
+pub const TASK_TABLE_HARD_LIMIT: usize = 65536;
 pub const KSTACK: usize = 32768;
 
 pub const ST_UNUSED: u8 = 0;
@@ -111,11 +113,11 @@ pub struct Task {
     /// Caller blocked on reply: the Reply object id linking back to it.
     pub pending_reply_obj: u64,
     /// Receiver: the caller tid currently awaiting its reply.
-    pub pending_reply_to: i16,
+    pub pending_reply_to: i32,
     pub pending_reply_seq: u64,
     pub call_seq: u64,
-    pub call_server: i16,
-    pub parent: i16,
+    pub call_server: i32,
+    pub parent: i32,
     pub fault: crate::object::FaultInfo,
     pub lookup_fault: crate::error::LookupFault,
     pub faulting: bool,
@@ -132,12 +134,12 @@ pub struct Task {
     pub sc_period_end: u64,
     pub sc_obj: u64,
     pub sc_refill_idx: u8,
-    pub sc_donated_from: i16,
+    pub sc_donated_from: i32,
     pub ticks_run: u64,
     pub queued_send_ep: i32,
     pub queued_recv_ep: i32,
-    pub ep_prev: u16,
-    pub ep_next: u16,
+    pub ep_prev: u32,
+    pub ep_next: u32,
     pub ep_side: u8,
     pub fpu: FpuArea,
 }
@@ -177,10 +179,26 @@ impl Task {
     }
 }
 
-pub static TASKS: SyncCell<[*mut Task; MAX_TASKS]> = SyncCell::new([core::ptr::null_mut(); MAX_TASKS]);
-static TCB_PHYS: SyncCell<[u64; MAX_TASKS]> = SyncCell::new([0; MAX_TASKS]);
+static TASKS_VEC: SyncCell<Option<alloc::vec::Vec<*mut Task>>> = SyncCell::new(None);
 const TCB_FRAMES: usize =
     (core::mem::size_of::<Task>() + crate::pmm::FRAME_SIZE - 1) / crate::pmm::FRAME_SIZE;
+
+/// The growable task table (index = tid). Grows on demand.
+fn tasks_vec() -> &'static mut alloc::vec::Vec<*mut Task> {
+    unsafe {
+        if (*TASKS_VEC.get()).is_none() {
+            let mut v = alloc::vec::Vec::new();
+            v.push(core::ptr::null_mut()); // tid 0 = idle/root context
+            *TASKS_VEC.get() = Some(v);
+        }
+        (*TASKS_VEC.get()).as_mut().unwrap()
+    }
+}
+
+/// Number of task slots currently allocated (tid < task_count()).
+pub fn task_count() -> usize { tasks_vec().len() }
+#[inline]
+pub fn valid_tid(tid: usize) -> bool { tid != 0 && tid < task_count() }
 static CURRENT: SyncCell<usize> = SyncCell::new(0);
 
 pub const MAX_PCID: u16 = 4094;
@@ -200,8 +218,12 @@ fn pcid_alloc() -> u16 {
 }
 
 fn ensure_task(i: usize) -> *mut Task {
+    if i >= TASK_TABLE_HARD_LIMIT { return core::ptr::null_mut(); }
     unsafe {
-        let tasks = &mut *TASKS.get();
+        let tasks = tasks_vec();
+        if i >= tasks.len() {
+            tasks.resize(i + 1, core::ptr::null_mut());
+        }
         if tasks[i].is_null() {
             let phys = match crate::pmm::alloc_meta_contiguous(TCB_FRAMES) {
                 Some(p) => p,
@@ -209,7 +231,6 @@ fn ensure_task(i: usize) -> *mut Task {
             };
             let t = phys as *mut Task;
             core::ptr::write(t, Task::new());
-            (*TCB_PHYS.get())[i] = phys;
             tasks[i] = t;
         }
         tasks[i]
@@ -305,12 +326,12 @@ fn cur() -> usize {
 pub fn cur_tid() -> usize { cur() }
 
 pub fn pref_cpu_of(tid: usize) -> u8 {
-    if tid == 0 || tid >= MAX_TASKS { return 0xff; }
+    if !valid_tid(tid) { return 0xff; }
     task(tid).pref_cpu
 }
 
 pub fn set_pref_cpu(tid: usize, cpu: u8) {
-    if tid == 0 || tid >= MAX_TASKS { return; }
+    if !valid_tid(tid) { return; }
     let old = task(tid).pref_cpu;
     if old != 0xFF {
         let oc = old as usize;
@@ -328,16 +349,15 @@ pub fn set_pref_cpu(tid: usize, cpu: u8) {
 fn rq_remove_from_locked(core: usize, tid: usize) {
     let c = core & (MAX_CORES - 1);
     unsafe {
-        let mut w = 0usize;
-        let len = *RQ_LEN[c].get();
-        for r in 0..len {
-            if (*RQ.get())[c][r] != tid { (*RQ.get())[c][w] = (*RQ.get())[c][r]; w += 1; }
-        }
-        *RQ_LEN[c].get() = w;
-        RQ_ATOMIC[c].0.store(w, Ordering::Release);
+        let rq = &mut (*RQ.get())[c];
+        rq.retain(|&t| t != tid);
+        let n = rq.len();
+        *RQ_LEN[c].get() = n;
+        RQ_ATOMIC[c].0.store(n, Ordering::Release);
     }
 }
 
+pub fn ensure_task_pub(i: usize) -> *mut Task { ensure_task(i) }
 pub fn task_mut(i: usize) -> &'static mut Task { unsafe { &mut *ensure_task(i) } }
 pub fn task(i: usize) -> &'static Task { unsafe { &*ensure_task(i) } }
 
@@ -381,7 +401,7 @@ fn free_kstack(phys: u64) {
 }
 
 pub fn suspend_task(tid: usize) -> bool {
-    if tid == 0 || tid >= MAX_TASKS { return false; }
+    if !valid_tid(tid) { return false; }
     let p = task(tid).pref_cpu as usize;
     if p < MAX_CORES && p != crate::smp::this_cpu() && task(tid).state == ST_RUNNABLE {
         let _ = remote_stall(Some(p));
@@ -399,7 +419,7 @@ pub fn suspend_task(tid: usize) -> bool {
 }
 
 pub fn wake_task(tid: usize) {
-    if tid == 0 || tid >= MAX_TASKS { return; }
+    if !valid_tid(tid) { return; }
     let _l = crate::sync::sched_lock();
     wake(tid);
 }
@@ -407,7 +427,7 @@ pub fn wake_task(tid: usize) {
 pub fn free_kstack_pub(phys: u64) { free_kstack(phys); }
 
 pub fn init_task_kstack_on(tid: usize, kphys: u64) {
-    if tid == 0 || tid >= MAX_TASKS || kphys == 0 { return; }
+    if !valid_tid(tid) || kphys == 0 { return; }
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(tid);
     let top = (kphys + KSTACK as u64) & !0xF;
@@ -447,8 +467,7 @@ fn init_task_kstack(t: &mut Task, phys: u64, top: u64) {
 }
 
 // ---- Per-CPU ready queue ----
-const RQ_MAX: usize = MAX_TASKS;
-static RQ: SyncCell<[[usize; RQ_MAX]; MAX_CORES]> = SyncCell::new([[usize::MAX; RQ_MAX]; MAX_CORES]);
+static RQ: SyncCell<[alloc::vec::Vec<usize>; MAX_CORES]> = SyncCell::new([const { alloc::vec::Vec::new() }; MAX_CORES]);
 static RQ_LEN: [SyncCell<usize>; MAX_CORES] = [const { SyncCell::new(0) }; MAX_CORES];
 static RQ_ATOMIC: [Pad64<core::sync::atomic::AtomicUsize>; MAX_CORES] = [
     const { Pad64(core::sync::atomic::AtomicUsize::new(0)) }, const { Pad64(core::sync::atomic::AtomicUsize::new(0)) },
@@ -460,25 +479,21 @@ static RQ_ATOMIC: [Pad64<core::sync::atomic::AtomicUsize>; MAX_CORES] = [
 fn rq_push_locked(core: usize, tid: usize) {
     let c = core & (MAX_CORES - 1);
     unsafe {
-        let len = *RQ_LEN[c].get();
-        if len >= RQ_MAX { return; }
-        for k in 0..len { if (*RQ.get())[c][k] == tid { return; } }
-        (*RQ.get())[c][len] = tid;
-        *RQ_LEN[c].get() = len + 1;
-        RQ_ATOMIC[c].0.store(len + 1, Ordering::Release);
+        let rq = &mut (*RQ.get())[c];
+        if rq.iter().any(|&t| t == tid) { return; }
+        rq.push(tid);
+        *RQ_LEN[c].get() = rq.len();
+        RQ_ATOMIC[c].0.store(rq.len(), Ordering::Release);
     }
 }
 
 fn rq_remove_locked(tid: usize) {
     unsafe {
         for c in 0..MAX_CORES {
-            let mut w = 0usize;
-            let len = *RQ_LEN[c].get();
-            for r in 0..len {
-                if (*RQ.get())[c][r] != tid { (*RQ.get())[c][w] = (*RQ.get())[c][r]; w += 1; }
-            }
-            *RQ_LEN[c].get() = w;
-            RQ_ATOMIC[c].0.store(w, Ordering::Release);
+            let rq = &mut (*RQ.get())[c];
+            rq.retain(|&t| t != tid);
+            *RQ_LEN[c].get() = rq.len();
+            RQ_ATOMIC[c].0.store(rq.len(), Ordering::Release);
         }
     }
 }
@@ -486,10 +501,8 @@ fn rq_remove_locked(tid: usize) {
 fn rq_has_runnable_locked(core: usize) -> bool {
     let c = core & (MAX_CORES - 1);
     unsafe {
-        let len = *RQ_LEN[c].get();
-        for k in 0..len {
-            let tid = (*RQ.get())[c][k];
-            if tid < MAX_TASKS && task(tid).state == ST_RUNNABLE { return true; }
+        for &tid in (*RQ.get())[c].iter() {
+            if tid < task_count() && task(tid).state == ST_RUNNABLE { return true; }
         }
     }
     false
@@ -499,32 +512,31 @@ fn rq_pop_locked(core: usize) -> usize {
     let c = core & (MAX_CORES - 1);
     unsafe {
         loop {
-            let len = *RQ_LEN[c].get();
-            if len == 0 { return 0; }
+            let rq = &mut (*RQ.get())[c];
+            if rq.is_empty() { return 0; }
+            let n = rq.len();
+            let tc = task_count();
             let mut best: usize = 0;
             let mut best_prio: u16 = 0;
             let mut found = false;
-            for k in 0..len {
-                let t = (*RQ.get())[c][k];
-                let sc_blocked = t < MAX_TASKS
-                    && task(t).sc_period != 0
-                    && task(t).sc_remaining == 0;
+            for k in 0..n {
+                let t = rq[k];
+                let sc_blocked = t < tc && task(t).sc_period != 0 && task(t).sc_remaining == 0;
                 if sc_blocked { continue; }
-                if t < MAX_TASKS {
+                if t < tc {
                     let dom = task(t).domain;
                     let cur_dom = { *SCHED_DOMAIN[c].get() };
                     if cur_dom >= 0 && dom as i16 != cur_dom { continue; }
                 }
                 // seL4 priority: numerically larger priority is scheduled first.
-                let p = if t < MAX_TASKS { task(t).prio as u16 } else { 0 };
+                let p = if t < tc { task(t).prio as u16 } else { 0 };
                 if !found || p > best_prio { best_prio = p; best = k; found = true; }
             }
             if !found { return 0; }
-            let tid = (*RQ.get())[c][best];
-            for k in (best + 1)..len { (*RQ.get())[c][k - 1] = (*RQ.get())[c][k]; }
-            *RQ_LEN[c].get() = len - 1;
-            RQ_ATOMIC[c].0.store(len - 1, Ordering::Release);
-            if tid < MAX_TASKS && task(tid).state == ST_RUNNABLE { return tid; }
+            let tid = rq.remove(best);
+            *RQ_LEN[c].get() = rq.len();
+            RQ_ATOMIC[c].0.store(rq.len(), Ordering::Release);
+            if tid < task_count() && task(tid).state == ST_RUNNABLE { return tid; }
         }
     }
 }
@@ -786,13 +798,13 @@ pub fn set_domain_schedule(domains: &[u8]) -> bool {
 }
 
 pub fn set_task_domain(tid: usize, domain: u8) -> bool {
-    if tid == 0 || tid >= MAX_TASKS || domain as usize >= MAX_DOMAINS { return false; }
+    if !valid_tid(tid) || domain as usize >= MAX_DOMAINS { return false; }
     let _l = crate::sync::SCHED.lock();
     task_mut(tid).domain = domain;
     true
 }
 pub fn task_domain_of(tid: usize) -> u8 {
-    if tid >= MAX_TASKS { return 0; }
+    if tid >= task_count() { return 0; }
     task(tid).domain
 }
 
@@ -818,7 +830,7 @@ pub fn kill_current() -> ! {
 }
 
 pub fn kill_task(tid: usize) -> bool {
-    if tid == 0 || tid >= MAX_TASKS { return false; }
+    if !valid_tid(tid) { return false; }
     {
         let p = task(tid).pref_cpu as usize;
         if p < MAX_CORES && p != crate::smp::this_cpu() && task(tid).state == ST_RUNNABLE {
@@ -836,7 +848,7 @@ pub fn kill_task(tid: usize) -> bool {
 }
 
 pub fn resume_task(tid: usize) -> bool {
-    if tid == 0 || tid >= MAX_TASKS { return false; }
+    if !valid_tid(tid) { return false; }
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(tid);
     if t.state != ST_SUSPENDED && t.state != ST_FAULTED { return false; }
@@ -853,7 +865,7 @@ pub fn reset_task_slot(tid: usize, t: &mut Task) {
 pub fn reclaim_dead() {
     let active = paging::read_cr3() & !0xfff;
     let _l = crate::sync::SCHED.lock();
-    for i in 1..MAX_TASKS {
+    for i in 1..task_count() {
         let t = task_mut(i);
         let reclaimable = t.state == ST_DEAD && t.cr3 != 0
             && (t.shared_vspace || (t.cr3 & !0xfff) != active);
@@ -870,7 +882,7 @@ pub fn reclaim_dead() {
 /// the current thread (or the current thread is blocking), switch to it.
 pub(crate) fn possible_switch_to(target: usize) {
     let cur = cur();
-    if target == 0 || target >= MAX_TASKS || target == cur { return; }
+    if !valid_tid(target) || target == cur { return; }
     if task(target).state != ST_RUNNABLE { return; }
     let me = crate::smp::this_cpu() as u8;
     if task(target).pref_cpu != me { rq_enqueue_locked_pub(target); return; }
@@ -940,7 +952,7 @@ pub struct Msg {
     pub xfer: CapXfer,
     pub badge: u64,
     pub caps_unwrapped: u64,
-    pub reply_to: i16,
+    pub reply_to: i32,
 }
 impl Msg {
     pub const fn empty() -> Self {
@@ -955,16 +967,16 @@ impl Msg {
 
 #[derive(Clone, Copy)]
 pub struct WaitQ {
-    head: u16,
-    tail: u16,
+    head: u32,
+    tail: u32,
 }
 impl WaitQ {
     pub const fn new() -> WaitQ { WaitQ { head: 0, tail: 0 } }
-    #[inline] pub fn head(&self) -> u16 { self.head }
-    fn link_get(v: u16) -> Option<usize> { if v == 0 { None } else { Some((v - 1) as usize) } }
-    fn enc(tid: usize) -> u16 { (tid + 1) as u16 }
+    #[inline] pub fn head(&self) -> u32 { self.head }
+    fn link_get(v: u32) -> Option<usize> { if v == 0 { None } else { Some((v - 1) as usize) } }
+    fn enc(tid: usize) -> u32 { (tid + 1) as u32 }
     pub fn push(&mut self, tid: usize) {
-        if tid == 0 || tid >= MAX_TASKS { return; }
+        if !valid_tid(tid) { return; }
         let t = task_mut(tid);
         t.ep_prev = self.tail;
         t.ep_next = 0;
@@ -981,7 +993,7 @@ impl WaitQ {
         Some(h)
     }
     pub fn remove(&mut self, tid: usize) {
-        if tid == 0 || tid >= MAX_TASKS { return; }
+        if !valid_tid(tid) { return; }
         let t = task_mut(tid);
         let prev = t.ep_prev;
         let next = t.ep_next;
@@ -1009,8 +1021,8 @@ pub fn run() {
     BOOT_CR3.store(boot_cr3, Ordering::Relaxed);
     ipc::reset_eps();
     unsafe {
-        for i in 0..MAX_TASKS {
-            if !(*TASKS.get())[i].is_null() {
+        for i in 0..task_count() {
+            if !(*TASKS_VEC.get()).as_ref().unwrap()[i].is_null() {
                 task_mut(i).queued_send_ep = NO_EP;
                 task_mut(i).queued_recv_ep = NO_EP;
                 task_mut(i).call_server = -1;
@@ -1020,7 +1032,7 @@ pub fn run() {
     unsafe {
         let _l = crate::sync::SCHED.lock();
         for c in 0..MAX_CORES { *RQ_LEN[c].get() = 0; RQ_ATOMIC[c].0.store(0, Ordering::Release); }
-        for i in 1..MAX_TASKS {
+        for i in 1..task_count() {
             if task(i).state == ST_RUNNABLE { rq_enqueue_locked(i); }
         }
     }
@@ -1067,7 +1079,7 @@ pub fn run() {
             }
             // Round complete: all remaining tasks are blocked (idle servers).
             SCHED_ACTIVE.store(false, Ordering::Relaxed);
-            for i in 1..MAX_TASKS {
+            for i in 1..task_count() {
                 let t = task_mut(i);
                 if t.state == ST_BLOCKED { t.state = ST_DEAD; }
             }
@@ -1091,14 +1103,14 @@ pub fn run() {
 }
 
 fn any_runnable() -> bool {
-    for i in 1..MAX_TASKS {
+    for i in 1..task_count() {
         if task(i).state == ST_RUNNABLE { return true; }
     }
     false
 }
 
 fn any_pickable() -> bool {
-    for i in 1..MAX_TASKS {
+    for i in 1..task_count() {
         let t = task(i);
         if t.state != ST_RUNNABLE { continue; }
         let blocked = t.sc_period != 0 && t.sc_remaining == 0;
@@ -1108,7 +1120,7 @@ fn any_pickable() -> bool {
 }
 
 fn all_user_tasks_done() -> bool {
-    for i in 1..MAX_TASKS {
+    for i in 1..task_count() {
         let s = task(i).state;
         if s == ST_RUNNABLE || s == ST_BLOCKED { return false; }
     }
@@ -1159,7 +1171,7 @@ pub fn ap_scheduler_loop(core: usize) -> ! {
 
 pub fn revoke_object_everywhere(id: u64) -> usize {
     let mut n = 0;
-    for i in 0..MAX_TASKS {
+    for i in 0..task_count() {
         n += task_caps_mut(i).revoke_object(id);
     }
     let len = crate::object::object_count();

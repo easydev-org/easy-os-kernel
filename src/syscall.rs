@@ -96,7 +96,7 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
                 Ok((cap, _)) => match cap.kind {
                     ObjKind::Tcb(id) => {
                         let bound = object::tcb_bound_tid(id);
-                        if bound > 0 && (bound as usize) < sched::MAX_TASKS {
+                        if bound > 0 && (bound as usize) < sched::task_count() {
                             sched::task_ref(bound as usize).pref_cpu as u64
                         } else { 0 }
                     }
@@ -782,14 +782,14 @@ fn decode_tcb_invocation(
     let tid = a.tid;
     let label = a.label as u32;
     let mut bound = object::tcb_bound_tid(tcb_id);
-    let mut target_tid = if bound > 0 && (bound as usize) < sched::MAX_TASKS { bound as usize } else { 0 };
+    let mut target_tid = if bound > 0 && (bound as usize) < sched::task_count() { bound as usize } else { 0 };
     match label {
         INV_TCBCONFIGURE | INV_TCBSETSPACE | INV_TCBSETIPCBUFFER | INV_TCBWRITEREGISTERS
         | INV_TCBSETSCHEDPARAMS | INV_TCBSETPRIORITY | INV_TCBSETMCPRIORITY
         | INV_TCBSETTLSBASE | INV_TCBSETFLAGS | INV_TCBBINDNOTIFICATION
         | INV_TCBRESUME | INV_TCBSUSPEND | INV_TCBCOPYREGISTERS | INV_TCBSETTIMEOUTENDPOINT => {
             if target_tid == 0 {
-                if let Some(t) = sched::ensure_task_for_tcb(tcb_id) { target_tid = t; bound = t as i16; }
+                if let Some(t) = sched::ensure_task_for_tcb(tcb_id) { target_tid = t; bound = t as i32; }
             }
         }
         _ => {}
@@ -860,7 +860,7 @@ fn decode_tcb_invocation(
                 _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
             };
             let src_tid = object::tcb_bound_tid(src_tcb);
-            let src_tid = if src_tid > 0 && (src_tid as usize) < sched::MAX_TASKS { src_tid as usize } else { 0 };
+            let src_tid = if src_tid > 0 && (src_tid as usize) < sched::task_count() { src_tid as usize } else { 0 };
             let suspend_src = flags & 1 != 0;
             let resume_target = flags & 2 != 0;
             let transfer_frame = flags & 4 != 0;
@@ -1086,7 +1086,7 @@ fn decode_tcb_invocation(
             let old = object::tcb_bound_ntfn(tcb_id);
             if old != 0 { object::notification_unbind_tcb(old); }
             object::tcb_set_bound_ntfn(tcb_id, ntfn_id);
-            object::notification_bind_tcb(ntfn_id, if target_tid != 0 { target_tid as i16 } else { -1 });
+            object::notification_bind_tcb(ntfn_id, if target_tid != 0 { target_tid as i32 } else { -1 });
             if target_tid != 0 { sched::task_mut(target_tid).bound_ntfn = ntfn_id; }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, is_call);
@@ -1182,7 +1182,7 @@ fn decode_domain_invocation(a: &Args, length: u64) -> Result<(), u64> {
             let tcb_id = match tcap.kind { ObjKind::Tcb(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
             object::tcb_set_domain(tcb_id, domain as u8);
             let bound = object::tcb_bound_tid(tcb_id);
-            if bound > 0 && (bound as usize) < sched::MAX_TASKS { sched::set_task_domain(bound as usize, domain as u8); }
+            if bound > 0 && (bound as usize) < sched::task_count() { sched::set_task_domain(bound as usize, domain as u8); }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
             Ok(())
@@ -1314,7 +1314,7 @@ fn decode_sched_control_invocation(a: &Args, _core: u64, length: u64) -> Result<
     object::sc_set_sporadic(sc_id, (flags & SCHEDCONTEXT_SPORADIC) != 0);
     // If bound to a task, propagate the new budget/period.
     let bound = object::sc_bound_task(sc_id);
-    if bound > 0 && (bound as usize) < sched::MAX_TASKS {
+    if bound > 0 && (bound as usize) < sched::task_count() {
         sched::bind_sc_refills_pub(bound as usize, sc_id, budget, period);
     }
     sched::task_mut(tid).state = sched::ST_RUNNABLE;
@@ -1346,7 +1346,7 @@ fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: bool) -> Resul
                     object::sc_bind(sc_id, object::tcb_bound_tid(tcb_id) as usize);
                     object::tcb_set_sc(tcb_id, sc_id);
                     let bound = object::tcb_bound_tid(tcb_id);
-                    if bound > 0 && (bound as usize) < sched::MAX_TASKS {
+                    if bound > 0 && (bound as usize) < sched::task_count() {
                         if let Some((b, p)) = object::sc_config(sc_id) {
                             sched::bind_sc_refills_pub(bound as usize, sc_id, b, p);
                         }
@@ -1370,7 +1370,7 @@ fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: bool) -> Resul
                     if object::sc_bound_task(sc_id) != bound { return Err(SE_ILLEGAL_OPERATION); }
                     if bound > 0 && bound as usize == tid { return Err(SE_ILLEGAL_OPERATION); }
                     object::tcb_set_sc(tcb_id, 0);
-                    if bound > 0 && (bound as usize) < sched::MAX_TASKS { sched::unbind_sc_from_task(bound as usize); }
+                    if bound > 0 && (bound as usize) < sched::task_count() { sched::unbind_sc_from_task(bound as usize); }
                     object::sc_unbind_task(if bound > 0 { bound as usize } else { 0 });
                 }
                 ObjKind::Notification(nid) => {
@@ -1386,7 +1386,7 @@ fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: bool) -> Resul
         INV_SCHEDCONTEXTUNBIND => {
             let bound = object::sc_bound_task(sc_id);
             if bound > 0 && bound as usize == tid { return Err(SE_ILLEGAL_OPERATION); }
-            if bound > 0 && (bound as usize) < sched::MAX_TASKS {
+            if bound > 0 && (bound as usize) < sched::task_count() {
                 sched::unbind_sc_from_task(bound as usize);
                 object::tcb_set_sc(object::tcb_of_task(bound as usize), 0);
             }
@@ -1398,7 +1398,7 @@ fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: bool) -> Resul
         }
         INV_SCHEDCONTEXTYIELDTO => {
             let bound = object::sc_bound_task(sc_id);
-            if bound > 0 && (bound as usize) < sched::MAX_TASKS {
+            if bound > 0 && (bound as usize) < sched::task_count() {
                 let woken = bound as usize;
                 sched::wake_task(woken);
                 sched::yield_now();
