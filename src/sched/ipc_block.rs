@@ -139,7 +139,7 @@ fn install_xfer(tid: usize, xfer: &CapXfer, from: usize) {
     // clients) a stale slot made the server read the wrong shared buffer -> fault.
     rt.last_recv_slot = -1;
     rt.has_cap = false;
-    let mut first = -1i16;
+    let mut first = -1i32;
     for i in 0..xfer.n {
         let c = xfer.caps[i];
         if c.kind == ObjKind::Empty {
@@ -150,7 +150,7 @@ fn install_xfer(tid: usize, xfer: &CapXfer, from: usize) {
         // it has one (seL4: transfer mints a badged cap, revocable via the parent).
         if let Some(slot) = rt.caps.mint_from(c.kind, c.rights, from as u64, c.id) {
             if first < 0 {
-                first = slot as i16;
+                first = slot as i32;
             }
         }
     }
@@ -1139,10 +1139,14 @@ fn alloc_task_slot_locked() -> Option<usize> {
         // Shared-VSpace DEAD tasks (thread_create) can be reclaimed immediately:
         // their cr3 belongs to the parent VSpace and is not freed, and it often
         // equals the active root so a cr3 != active test would never match.
-        let reclaimable = t.state == ST_DEAD && t.cr3 != 0
-            && (t.shared_vspace || t.cr3 != active);
+        // A DEAD task whose VSpace was already destroyed by its owner
+        // (destroy_proc_space -> cap_delete -> detach_vspace) has cr3 == 0;
+        // it still holds its kernel stack and must be recycled, otherwise the
+        // fixed task table leaks a slot on every exited process.
+        let reclaimable = t.state == ST_DEAD
+            && (t.cr3 == 0 || t.shared_vspace || t.cr3 != active);
         if reclaimable {
-            if !t.shared_vspace { paging::free_user_space(t.cr3); }
+            if !t.shared_vspace && t.cr3 != 0 { paging::free_user_space(t.cr3); }
             if t.tcb_obj == 0 { free_kstack(t.kstack_phys); }
             crate::sched::clear_exit_for_child(i);
             crate::sched::reset_task_slot(t);

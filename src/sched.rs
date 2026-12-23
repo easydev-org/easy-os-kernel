@@ -124,7 +124,7 @@ pub struct Task {
     pub has_cap: bool,
     pub pend_cap: Cap,
     pub pend_caps: CapXfer,
-    pub last_recv_slot: i16, // slot of the most recently received transferred cap
+    pub last_recv_slot: i32, // slot of the most recently received transferred cap
     pub last_badge: u64, // badge of the most recently received message's sender
     /// One-shot REPLY CAPABILITY (seL4 `tcbReply`): set when the last received
     /// message came from a Call. It is the server's authority to reply to exactly
@@ -2143,10 +2143,10 @@ pub fn reclaim_dead() {
         // belongs to the parent VSpace and is NOT freed here, and cr3 often
         // equals the active root, which would otherwise keep the slot DEAD
         // forever until the parent's space is switched out.
-        let reclaimable = t.state == ST_DEAD && t.cr3 != 0
-            && (t.shared_vspace || t.cr3 != active);
+        let reclaimable = t.state == ST_DEAD
+            && (t.cr3 == 0 || t.shared_vspace || t.cr3 != active);
         if reclaimable {
-            if !t.shared_vspace { paging::free_user_space(t.cr3); }
+            if !t.shared_vspace && t.cr3 != 0 { paging::free_user_space(t.cr3); }
             // A task bound to a retyped TCB object uses the object's untyped-backed
             // kernel stack; the untyped owns those pages, so do not free them here.
             if t.tcb_obj == 0 { free_kstack(t.kstack_phys); }
