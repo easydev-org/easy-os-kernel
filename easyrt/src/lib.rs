@@ -99,6 +99,13 @@ pub unsafe fn ipc_get_msg(out: &mut [u64]) -> (u64, usize) {
     (info, n)
 }
 
+/// Read word `idx` of this thread's IPC buffer.
+#[inline]
+pub unsafe fn ipc_buf_get(idx: usize) -> u64 { ipc_r(idx) }
+/// Write word `idx` of this thread's IPC buffer.
+#[inline]
+pub unsafe fn ipc_buf_set(idx: usize, v: u64) { ipc_w(idx, v); }
+
 #[inline]
 pub fn last_badge() -> u64 { unsafe { LAST_BADGE } }
 
