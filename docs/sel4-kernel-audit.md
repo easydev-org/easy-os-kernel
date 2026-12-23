@@ -1508,3 +1508,92 @@ IPC buffer，seL4 要求非 TCB cap 即 halt，我们静默忽略；ok）。
 
 每个改动仍需三架构 ktest 通过（`bash ktest/build.sh x86_64|aarch64|riscv64`），ABI 常量改动同步
 `easyrt/tests/abi_check.py` 与 `easy-os-servers`。
+
+---
+
+# 第四部分：对 `d8a757bb` 的复核（`sel4-align` 新增提交）
+
+复核对象：`sel4-align` 分支 `d8a757bb`（相对上一轮复核 `05391d75` 只有 1 个提交、1 个文件：
+`src/cspace.rs` 的 `derive_cap_checked` 不再拒绝未映射的 VSpace cap）。参考实现仍为
+`/tmp/sel4-ref`（`6afa59f`）。
+
+## 16.1 这次改了什么
+
+```rust
+// 旧：PageTable 与 VSpace 都要求 cap.mapped 才能派生
+ObjKind::PageTable(_) | ObjKind::VSpace(_) => { if !cap.mapped { return None; } }
+// 新：只要求 PageTable
+ObjKind::PageTable(_) => { if !cap.mapped { return None; } }
+```
+提交说明的理由：easyos 的 VSpace 对象在 retype 时就带着根页表页（`mmio_base`），所以 VSpace
+cap “等效于已映射”，而 init 要用 `cnode_copy` 把子进程的 VSpace cap 复制进子 CNode（slot 3 /
+`SELF_VSPACE`），此前返回 `IllegalOperation`。
+
+## 16.2 ⚠️ 这个豁免与 seL4 `Arch_deriveCap` 不一致，而且是绕开了真正的 bug（P1）
+
+- **seL4**（三个架构的 `Arch_deriveCap`）：
+  - x86 `src/arch/x86/object/objecttype.c` / `64/object/objecttype.c`：`cap_pml4_cap` 必须
+    `capPML4IsMapped`，否则 `null + IllegalOperation`；`cap_pdpt_cap` 同理。
+  - aarch64 `src/arch/arm/64/object/objecttype.c:35-45`：`cap_vspace_cap` 必须 `capVSIsMapped`，
+    否则 `IllegalOperation`。
+  - riscv `src/arch/riscv/object/objecttype.c:22-32`：`cap_page_table_cap`（兼作 VSpace 根）必须
+    `capPTIsMapped`。
+  - 即：**“VSpace 是否已映射”就是“是否已经通过 `ASIDPoolAssign` 分配了 ASID”**；未分配 ASID 的
+    VSpace 不可派生、不可 `TCB_Configure`/`TCB_SetSpace`（`isValidVTableRoot` 检查 mapped）。
+- **现状的根因**（`src/syscall.rs:1830-1868` `decode_asid_pool_invocation`）：
+  ```rust
+  let mut nc = vcap; nc.mapped = true; nc.mapped_asid = asid;
+  // nc 之后从未写回任何槽位！
+  ```
+  `lookup_extra_caps` 把 extra cap 按值拷进 `CapXfer`（`caps: [Cap; N]`，**没有 SlotRef**），
+  所以 `ASIDPoolAssign` 改的是一份临时副本，调用者 CNode 里的 VSpace cap 永远是 `mapped=false`。
+  同理 `boot_task.rs` 给 root task 的 `CAP_INIT_THREAD_VSPACE` 手动设了 `vc.mapped = true`，
+  但任何新 retype 的 VSpace 都不会被置位。于是 `derive_cap_checked` 的检查对所有用户态 VSpace
+  都失败 —— `d8a757bb` 用“豁免 VSpace”来绕过，而不是修 ASID 写回。
+- **影响**：
+  1. 与 seL4 ABI 语义不一致：seL4 上“未 `ASIDPoolAssign` 的 VSpace cap 不能 copy、不能
+     `TCB_Configure`”；我们现在可以 copy 也能装进 TCB（`is_valid_vspace` 只查 kind，
+     `syscall.rs:1121/1154`、`cspace.rs:254`），等于 **ASID 分配变成了可选**。
+  2. 真正的 `ASIDPoolAssign` 调用仍然是“无效”的：它分配的 ASID 只记在 VSpace 对象的
+     `asid_used` 字段和 pool 位图里（`tcb.rs:552-565`），cap 上的 `mapped/mapped_asid` 从不更新，
+     root task 之外的 VSpace 的 ASID 语义无法通过 cap 观察到；`vspace_assign_pool` 还是空函数
+     （`:565`），`asid_pool_registered` 恒 `true`（`:534`）。
+  3. **ASID 泄漏**：`asid_pool_alloc` 只在 pool 位图里置位（`tcb.rs:536-550`），VSpace 销毁
+     （`object/lifecycle.rs`）不释放 ASID（没有 seL4 `deleteASID`/清 pool 槽位），也没有给
+     `vspace` 分配 ASID 失败后的回收；每个 pool 512 个 ASID，反复 spawn/exit 后会耗尽
+     `SE_DELETE_FIRST`。
+  4. 该提交没有附带 ktest 覆盖 `cnode_copy` 一个 VSpace cap（`ktest/src/tests/vspace.rs` 第 6 节
+     “ASID control / pool” 只 retype 了一个 `OT_PAGE` 就丢弃；`ktest/src/tests/cap.rs` 只测
+     Endpoint/CNode/Untyped 的 copy）。
+- **建议（两种收敛方式，选一）**：
+  - **按 seL4 修（推荐）**：给 `CapXfer` 增加 `slots: [Option<SlotRef>; MAX_XFER_CAPS]`（或让
+    `lookup_extra_caps` 返回 `(Cap, SlotRef)`），在 `ASIDPoolAssign` 里把 `nc` 写回该槽位
+    （`slot.set(tid, nc)`，和 `Page_Map`/`PageTable_Map` 一样），恢复 `derive_cap_checked` 对
+    VSpace 的 `!cap.mapped` 拒绝，并在 `is_valid_vspace` 里检查 `cap.mapped`；同时让
+    `init` 对每个子 VSpace 调 `ASIDPoolAssign`（`easy-svc` 也补 helper），VSpace destroy 时
+    调用 seL4 `deleteASID` 归还 pool 位。
+  - **若保留豁免**：把它写成明确的 easyos 设计差异（文档 + ABI 注释）：`VSpace cap.mapped`
+    不表达 ASID 分配（ASID 是对象级、由 `vspace_get_asid` 表达），`TCB_SetSpace`/`Page_Map` 不
+    校验 ASID；同时 `ASIDPoolAssign` 删除那段死代码 `let mut nc = vcap; ...`（避免读者误解），
+    并为 VSpace 销毁补 ASID 回收。
+
+## 16.3 顺带核对：这一提交没有影响其它能力派生
+
+- `derive_cap` 对 `Frame/PageTable/VSpace` 只保留 mapped 状态、对 Frame 清 mapped；
+  `PageTable` 仍要求 `cap.mapped` 才能 copy（与 seL4 `cap_page_table_cap_get_capPTIsMapped` 一致）；
+  `Untyped` 带子对象 → `RevokeFirst`；`IrqControl` → `None`（`IrqControl` copy 在 seL4 是
+  `null_cap` + `NoError`，我们返回 `None` 后上层报 `IllegalOperation`——这是 2.5 遗留的小差异，
+  非本次引入）。`CNode_Copy/Mint` 错误路径、`CNode_Move/Mutate/Rotate` 不使用
+  `derive_cap_checked` 的问题仍在（见 §11 / §14）。
+- `abi/src/abi_consts.rs`、`abi_invocation.rs` 本次无改动，`easyrt/tests/abi_check.py` 不受影响。
+
+## 16.4 建议的下一步
+
+1. 决定 16.2 的取舍：要么按 seL4 把 `ASIDPoolAssign` 写回 cap + 恢复 `derive_cap_checked`
+   对 VSpace 的拒绝 + `init`/`easy-svc` 加 `asid_pool_assign` 调用 + VSpace destroy 归还 ASID；
+   要么明确记录 easyos 差异并删除死代码、补 ASID 回收。
+2. 为本次改动补 ktest：`make_vspace()` → `cnode_copy` 到新槽应成功；`TCB_Configure` 用一个
+   未映射/未分配 ASID 的 VSpace 的行为（按所选语义断言）；`ASIDPoolAssign` 后 cap 的
+   `mapped/mapped_asid`（若采用 seL4 语义）及 pool 耗尽/回收。
+3. 上一轮 §14 的 P0（`SYS_VM_ENTER` MR 布局、`sync_guest_regs` 假 VMCS 字段、
+   `prepare_vmenter` 写 RDI、aarch64 VCPU retype）仍未修，仍是当前最高优先级。
