@@ -75,22 +75,10 @@ impl Arch for X86_64 {
         crate::paging::attach_table(space, level, vaddr, child_pa)
     }
 
-    fn region_va_base() -> u64 {
-        crate::user::REGION_VA_BASE
-    }
     fn tlb_flush_all() {
         // Reload CR3 (no PCID tag) to flush the non-global TLB for the current space.
         unsafe { crate::arch::x86_64::paging::load_cr3(crate::arch::x86_64::paging::read_cr3() & !0xfff); }
     }
-    fn shared_va_base() -> u64 {
-        crate::user::SHARED_VA_BASE
-    }
-    fn shared_va_stride() -> u64 {
-        crate::user::SHARED_VA_STRIDE
-    }
-
-    fn frame_va_base_2m() -> u64 { 0x82_0000_0000u64 }
-    fn frame_va_base_1g() -> u64 { 0x88_0000_0000u64 }
     fn counter() -> u64 {
         let lo: u32; let hi: u32;
         unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }

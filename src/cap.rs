@@ -63,14 +63,6 @@ pub enum ObjKind {
     IoPort(u64),
     IoPageTable(u64),
     IOSpace(u64),
-    // Internal object kinds kept for the kernel's memory/page-table plumbing;
-    // not reachable through the seL4 userspace ABI.
-    SharedPage(u64),
-    SharedRegion(u64),
-    Device(u64),
-    ClockPage,
-    Ept(u64),
-    Iommu(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -172,7 +164,7 @@ impl ObjKind {
             | ObjKind::AsidControl | ObjKind::AsidPool(_) | ObjKind::Vcpu(_)
             | ObjKind::EptPml4(_) | ObjKind::EptPdpt(_) | ObjKind::EptPd(_) | ObjKind::EptPt(_)
             | ObjKind::IoPortControl | ObjKind::IoPort(_) | ObjKind::IoPageTable(_)
-            | ObjKind::IOSpace(_) | ObjKind::Ept(_) | ObjKind::Iommu(_))
+            | ObjKind::IOSpace(_))
     }
 }
 
@@ -185,9 +177,7 @@ pub fn obj_id_of(k: ObjKind) -> u64 {
         | ObjKind::AsidPool(x) | ObjKind::IrqHandler(x) | ObjKind::SchedContext(x, _)
         | ObjKind::Vcpu(x) | ObjKind::EptPml4(x) | ObjKind::EptPdpt(x)
         | ObjKind::EptPd(x) | ObjKind::EptPt(x) | ObjKind::IoPort(x)
-        | ObjKind::IoPageTable(x) | ObjKind::IOSpace(x)
-        | ObjKind::SharedPage(x) | ObjKind::SharedRegion(x) | ObjKind::Device(x)
-        | ObjKind::Ept(x) | ObjKind::Iommu(x) => x,
+        | ObjKind::IoPageTable(x) | ObjKind::IOSpace(x) => x,
         _ => 0,
     }
 }

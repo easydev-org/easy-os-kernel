@@ -127,23 +127,3 @@ pub fn pagetable_pa(id: u64) -> Option<u64> {
         None => None,
     }
 }
-
-/// Physical address of an Iommu (DMA domain) object's root table.
-pub fn iommu_root(id: u64) -> Option<u64> {
-    match idx(id) {
-        Some(i) =>  {
-            if (*objs())[i].live && (*objs())[i].ty == ObjType::Iommu { Some((*objs())[i].frame) } else { None }
-        },
-        None => None,
-    }
-}
-
-/// Physical address of an Ept object's root table.
-pub fn ept_root(id: u64) -> Option<u64> {
-    match idx(id) {
-        Some(i) =>  {
-            if (*objs())[i].live && (*objs())[i].ty == ObjType::Ept { Some((*objs())[i].frame) } else { None }
-        },
-        None => None,
-    }
-}

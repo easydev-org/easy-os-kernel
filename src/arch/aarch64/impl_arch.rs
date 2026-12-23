@@ -47,13 +47,7 @@ impl Arch for AArch64 {
     fn pt_table_at(space: u64, level: u64, vaddr: u64) -> Option<u64> { crate::arch::aarch64::paging::pt_table_at(space, level, vaddr) }
     fn attach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool { crate::arch::aarch64::paging::attach_table(space, level, vaddr, child_pa) }
 
-    fn region_va_base() -> u64 { crate::arch::aarch64::user::REGION_VA_BASE }
     fn tlb_flush_all() { unsafe { core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack)); } }
-    fn shared_va_base() -> u64 { crate::arch::aarch64::user::SHARED_VA_BASE }
-    fn shared_va_stride() -> u64 { crate::arch::aarch64::user::SHARED_VA_STRIDE }
-
-    fn frame_va_base_2m() -> u64 { 0x82_0000_0000u64 }
-    fn frame_va_base_1g() -> u64 { 0x88_0000_0000u64 }
     fn counter() -> u64 {
         let v: u64;
         unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack)); }

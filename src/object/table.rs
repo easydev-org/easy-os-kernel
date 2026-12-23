@@ -10,9 +10,6 @@ pub const MAX_OBJ: usize = 512;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ObjType {
     Endpoint,
-    SharedPage,
-    Device,
-    SharedRegion,
     Notification,
     Untyped,
     Frame,
@@ -23,8 +20,6 @@ pub enum ObjType {
     Reply,
     CNode,
     IrqHandler,
-    Ept,
-    Iommu,
     PageTable,
     IrqControl,
     AsidPool,
@@ -82,7 +77,6 @@ pub(crate) struct Entry {
     pub(crate) sc_refill_n: u8,
     pub(crate) frame_refs: u32,
     pub(crate) frame_size: u64,
-    pub(crate) va_slot: u32,
     pub(crate) reply_to: i16,
     pub(crate) reply_seq: u64,
     pub(crate) reply_can_grant: bool,
@@ -133,7 +127,7 @@ pub(crate) const DEAD: Entry = Entry {
     tcb_fault: FaultInfo::null(), tcb_lookup_fault: crate::error::LookupFault::none(),
     sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_badge: 0, sc_sporadic: false,
     sc_max_refills: 0, sc_consumed: 0, sc_ntfn: 0, sc_refill: [(0, 0); MAX_SC_REFILL], sc_refill_n: 0,
-    frame_refs: 0, frame_size: 0, va_slot: 0, reply_to: -1, reply_seq: 0,
+    frame_refs: 0, frame_size: 0, reply_to: -1, reply_seq: 0,
     reply_can_grant: false, cnode: core::ptr::null_mut(), badge: 0, ntfn_sc: 0,
     ntfn_state: 0, ntfn_q: crate::sched::WaitQ::new(),
     asid_base: 0, asid_used: 0, irq_active: false,
@@ -209,8 +203,6 @@ pub(crate) fn reserve_objs(n: usize) {
     }
     let ub = ubits();
     if ub.len() < v.len() { ub.resize_with(v.len(), alloc::vec::Vec::new); }
-    let rf = rframes();
-    if rf.len() < v.len() { rf.resize_with(v.len(), alloc::vec::Vec::new); }
     let eq = epq();
     if eq.len() < v.len() { eq.resize(v.len(), core::ptr::null_mut()); }
 }
@@ -255,20 +247,6 @@ pub(crate) fn free_ep_queue(p: *mut crate::sched::Endpoint) {
     unsafe { alloc::alloc::dealloc(p as *mut u8, core::alloc::Layout::new::<crate::sched::Endpoint>()); }
 }
 
-pub(crate) static REGION_FRAMES: SyncCell<Option<alloc::vec::Vec<alloc::vec::Vec<u64>>>> = SyncCell::new(None);
-
-#[inline]
-pub(crate) fn rframes() -> &'static mut alloc::vec::Vec<alloc::vec::Vec<u64>> {
-    unsafe {
-        if (*REGION_FRAMES.get()).is_none() {
-            let mut v = alloc::vec::Vec::with_capacity(MAX_OBJ);
-            for _ in 0..MAX_OBJ { v.push(alloc::vec::Vec::new()); }
-            *REGION_FRAMES.get() = Some(v);
-        }
-        (*REGION_FRAMES.get()).as_mut().unwrap()
-    }
-}
-
 #[inline]
 pub(crate) fn ubits() -> &'static mut alloc::vec::Vec<alloc::vec::Vec<u64>> {
     unsafe {
@@ -282,39 +260,6 @@ pub(crate) fn ubits() -> &'static mut alloc::vec::Vec<alloc::vec::Vec<u64>> {
 }
 
 pub(crate) const OBJ_ID_BASE: u64 = 0x1000_0000;
-
-pub(crate) static NEXT_VA_SLOT: SyncCell<u32> = SyncCell::new(1);
-pub(crate) static FREE_VA_SLOTS: SyncCell<Option<alloc::vec::Vec<u32>>> = SyncCell::new(None);
-
-pub(crate) fn alloc_va_slot() -> u32 {
-    unsafe {
-        if (*FREE_VA_SLOTS.get()).is_none() { *FREE_VA_SLOTS.get() = Some(alloc::vec::Vec::new()); }
-        if let Some(f) = (*FREE_VA_SLOTS.get()).as_mut() {
-            if let Some(v) = f.pop() { return v; }
-        }
-        let v = *NEXT_VA_SLOT.get(); *NEXT_VA_SLOT.get() = v.wrapping_add(1);
-        v
-    }
-}
-
-#[allow(dead_code)]
-pub(crate) fn free_va_slot(v: u32) {
-    if v == 0 { return; }
-    unsafe {
-        if (*FREE_VA_SLOTS.get()).is_none() { *FREE_VA_SLOTS.get() = Some(alloc::vec::Vec::new()); }
-        if let Some(f) = (*FREE_VA_SLOTS.get()).as_mut() { f.push(v); }
-    }
-}
-
-pub fn shared_va_slot(id: u64) -> Option<u32> {
-    let i = idx(id)?;
-    if (*objs())[i].live && (*objs())[i].ty == ObjType::SharedPage { Some((*objs())[i].va_slot) } else { None }
-}
-
-pub fn region_va_slot(id: u64) -> Option<u32> {
-    let i = idx(id)?;
-    if (*objs())[i].live && (*objs())[i].ty == ObjType::SharedRegion { Some((*objs())[i].va_slot) } else { None }
-}
 
 fn new_entry(ty: ObjType) -> Entry {
     let mut e = DEAD;
@@ -363,18 +308,6 @@ pub fn create(ty: ObjType) -> Option<u64> {
             let frame = crate::pagetable::alloc_table_frame()?;
             let id = alloc_slot(ObjType::PageTable, |e| { e.frame = frame; e.frame_size = 4096; });
             if id.is_none() { pmm::free_frame(frame); }
-            id
-        }
-        ObjType::Iommu => {
-            let root = crate::vmm::iommu_create()?;
-            let id = alloc_slot(ObjType::Iommu, |e| { e.frame = root; e.frame_size = 4096; });
-            if id.is_none() { crate::vmm::iommu_destroy(root); }
-            id
-        }
-        ObjType::Ept => {
-            let root = crate::vmm::ept_create()?;
-            let id = alloc_slot(ObjType::Ept, |e| { e.frame = root; e.frame_size = 4096; });
-            if id.is_none() { crate::vmm::ept_destroy(root); }
             id
         }
         ObjType::CNode => {
@@ -429,21 +362,13 @@ pub(crate) static BOOT_UNTYPED_LEN: AtomicU64 = AtomicU64::new(0);
 pub(crate) static VSPACE_GENS: SyncCell<Option<alloc::vec::Vec<VSpaceInfo>>> = SyncCell::new(None);
 pub(crate) static DEFERRED_FREE: SyncCell<Option<alloc::vec::Vec<(u64, u64)>>> = SyncCell::new(None);
 
-/// Create an object; for Device, pass the MMIO phys base+len.
+/// Create an object of `ty` with a preallocated MMIO base/len (used by the
+/// root task's device/IO-space plumbing).
 pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
     let _bkl = crate::sync::BKL.lock();
-    let frame = if ty == ObjType::SharedPage {
-        let f = pmm::alloc_frame()?;
-        unsafe { core::ptr::write_bytes(f as *mut u8, 0, pmm::FRAME_SIZE) };
-        f
-    } else { 0 };
-    let vslot = if ty == ObjType::SharedPage { alloc_va_slot() } else { 0 };
     let id = alloc_slot(ty, |e| {
-        e.frame = frame; e.mmio_base = mmio_base; e.mmio_len = mmio_len;
-        e.frame_size = if frame != 0 { 4096 } else { 0 };
-        e.va_slot = vslot;
+        e.mmio_base = mmio_base; e.mmio_len = mmio_len;
     });
-    if id.is_none() && frame != 0 { pmm::free_frame(frame); }
     if let Some(id) = id {
         let i = idx(id).unwrap();
         if ty == ObjType::Endpoint {
@@ -526,42 +451,10 @@ pub fn cnode_table(id: u64) -> Option<&'static mut crate::cap::CapTable> {
     }
 }
 
-pub fn set_device_irq(id: u64, irq: u8) {
-    if let Some(i) = idx(id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Device { (*objs())[i].irq = irq; }
-    }
-}
-
-pub fn device_irq(id: u64) -> Option<u8> {
-    match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Device => {
-            let irq = (*objs())[i].irq;
-            if irq != 255 { Some(irq) } else { None }
-        }
-        _ => None,
-    }
-}
-
-pub fn device_mmio(id: u64) -> Option<(u64, u64)> {
-    match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Device => {
-            Some(((*objs())[i].mmio_base, (*objs())[i].mmio_len))
-        }
-        _ => None,
-    }
-}
-
 pub(crate) fn idx(id: u64) -> Option<usize> {
     if id < OBJ_ID_BASE { return None; }
     let i = (id - OBJ_ID_BASE - 1) as usize;
     if i < objs().len() { Some(i) } else { None }
-}
-
-pub fn shared_frame(id: u64) -> Option<u64> {
-    match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SharedPage => Some((*objs())[i].frame),
-        _ => None,
-    }
 }
 
 pub fn owned_frame_ranges() -> alloc::vec::Vec<(u64, u64)> {
@@ -570,16 +463,12 @@ pub fn owned_frame_ranges() -> alloc::vec::Vec<(u64, u64)> {
         let e = &(*objs())[i];
         if !e.live || e.frame == 0 { continue; }
         match e.ty {
-            ObjType::SharedPage => {
-                let b = e.frame & !0xfff;
-                v.push((b, b + FRAME_SIZE_SMALL));
-            }
             ObjType::Frame => {
                 let sz = if e.frame_size != 0 { e.frame_size } else { FRAME_SIZE_SMALL };
                 let b = e.frame & !0xfff;
                 v.push((b, b + sz));
             }
-            ObjType::SharedRegion | ObjType::Untyped => {
+            ObjType::Untyped => {
                 let b = e.frame & !0xfff;
                 if e.mmio_len != 0 { v.push((b, b + e.mmio_len)); }
             }

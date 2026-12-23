@@ -79,13 +79,11 @@ pub fn any_cap_to(kind: crate::cap::ObjKind) -> bool {
 pub fn destroy(id: u64) -> usize {
     let _bkl = crate::sync::BKL.lock();
     let i = match idx(id) { Some(i) => i, None => return 0 };
-    let (frame, ty, region_len, from_untyped, vspace_root, scatter_frames, dead_va_slot, dead_refs, dead_fsize) = {
+    let (frame, ty, region_len, from_untyped, vspace_root, dead_refs, dead_fsize) = {
         if !(*objs())[i].live { return 0; }
         let dr = (*objs())[i].frame_refs;
         let dfs = (*objs())[i].frame_size;
         free_obj_slot(i);
-        let vs = if (*objs())[i].ty == ObjType::SharedRegion { (*objs())[i].va_slot } else { 0 };
-        let sf = core::mem::take(&mut (*rframes())[i]);
         let f = (*objs())[i].frame;
         let t = (*objs())[i].ty;
         let rl = (*objs())[i].mmio_len;
@@ -143,19 +141,10 @@ pub fn destroy(id: u64) -> usize {
             }
         }
         (*objs())[i].frame = 0;
-        (*objs())[i].va_slot = 0;
         (*objs())[i].frame_size = 0;
-        (f, t, rl, fu, vr, sf, vs, dr, dfs)
+        (f, t, rl, fu, vr, dr, dfs)
     };
     untyped_remove_child(id);
-    if ty == ObjType::Ept && frame != 0 {
-        crate::vmm::ept_destroy(frame);
-        return crate::sched::revoke_object_everywhere(id);
-    }
-    if ty == ObjType::Iommu && frame != 0 {
-        crate::vmm::iommu_destroy(frame);
-        return crate::sched::revoke_object_everywhere(id);
-    }
     if ty == ObjType::PageTable && frame != 0 {
         if !pagetable_borrowed(id) { pmm::free_meta_or_frame(frame); }
         return crate::sched::revoke_object_everywhere(id);
@@ -166,22 +155,13 @@ pub fn destroy(id: u64) -> usize {
         forget_vspace(vspace_root);
     }
     let n = crate::sched::revoke_object_everywhere(id);
-    if !scatter_frames.is_empty() {
-        for &f in scatter_frames.iter() {
-            crate::sched::unmap_frame_everywhere(f);
-            pmm::free_frame(f);
-        }
-        #[cfg(target_arch = "riscv64")]
-        if dead_va_slot != 0 { free_va_slot(dead_va_slot); }
-        return n;
-    }
     if frame != 0 && from_untyped {
         let pages = match ty {
             ObjType::Frame => core::cmp::max(1, (dead_fsize as usize) / pmm::FRAME_SIZE),
             ObjType::Tcb => 1 + (crate::sched::KSTACK + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE,
             ObjType::SchedContext => 1,
             ObjType::Endpoint | ObjType::Notification | ObjType::Reply | ObjType::CNode
-            | ObjType::SharedPage | ObjType::IrqHandler | ObjType::VSpace => 1,
+            | ObjType::IrqHandler | ObjType::VSpace => 1,
             _ => (region_len as usize + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE,
         };
         for p in 0..pages {
@@ -190,7 +170,7 @@ pub fn destroy(id: u64) -> usize {
         clear_untyped_bits_for(frame, pages);
     } else if frame != 0 {
         match ty {
-            ObjType::SharedRegion | ObjType::Untyped => {
+            ObjType::Untyped => {
                 let pages = (region_len as usize + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE;
                 for p in 0..pages {
                     let f = frame + (p * pmm::FRAME_SIZE) as u64;
@@ -218,7 +198,5 @@ pub fn destroy(id: u64) -> usize {
             }
         }
     }
-    #[cfg(target_arch = "riscv64")]
-    if dead_va_slot != 0 { free_va_slot(dead_va_slot); }
     n
 }

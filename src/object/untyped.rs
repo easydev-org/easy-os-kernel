@@ -179,12 +179,6 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                     let id = take_slot(e)?;
                     return Some((id, ObjKind::Vcpu(id)));
                 }
-                OT_X86_IO_PAGE_TABLE => {
-                    let mut e = init_entry(ObjType::IoPageTable, base, 0, true);
-                    e.frame_size = 4096;
-                    let id = take_slot(e)?;
-                    return Some((id, ObjKind::IoPageTable(id)));
-                }
                 _ => {}
             }
             #[cfg(target_arch = "aarch64")]
@@ -289,9 +283,8 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             let id = take_slot(init_entry(ObjType::Untyped, base, 0, true))?;
             (ty, id, ObjKind::Untyped(id))
         }
-        ObjType::SharedPage | ObjType::SharedRegion | ObjType::Device | ObjType::IrqControl
-        | ObjType::IrqHandler | ObjType::IoPort | ObjType::VSpace | ObjType::PageTable
-        | ObjType::Frame | ObjType::Vcpu | ObjType::Ept | ObjType::Iommu | ObjType::IoPageTable => {
+        ObjType::IrqControl | ObjType::IrqHandler | ObjType::IoPort | ObjType::VSpace
+        | ObjType::PageTable | ObjType::Frame | ObjType::Vcpu => {
             return None;
         }
         _ => return None,
@@ -326,37 +319,6 @@ pub const FRAME_SIZE_SMALL: u64 = 4096;
 pub const FRAME_SIZE_LARGE: u64 = 0x20_0000;
 pub const FRAME_SIZE_HUGE: u64 = 0x4000_0000;
 
-fn mark_pages(uidx: usize, first_page: usize, npages: usize) -> bool {
-    unsafe {
-        if first_page + npages > (*ubits())[uidx].len() * 64 { return false; }
-        for p in 0..npages {
-            let pg = first_page + p;
-            if ((*ubits())[uidx][pg / 64] >> (pg % 64)) & 1 != 0 { return false; }
-        }
-        for p in 0..npages {
-            let pg = first_page + p;
-            (*ubits())[uidx][pg / 64] |= 1 << (pg % 64);
-        }
-        true
-    }
-}
-
-pub fn untyped_retype_frame_sized(untyped_id: u64, offset: u64, size: u64) -> Option<u64> {
-    if size != FRAME_SIZE_SMALL && size != FRAME_SIZE_LARGE && size != FRAME_SIZE_HUGE { return None; }
-    let (base, len) = untyped_info(untyped_id)?;
-    if offset % size != 0 || offset + size > len { return None; }
-    let phys = base + offset;
-    if phys % size != 0 { return None; }
-    let uidx = idx(untyped_id)?;
-    let first_page = (offset / pmm::FRAME_SIZE as u64) as usize;
-    let npages = (size / pmm::FRAME_SIZE as u64) as usize;
-    if !mark_pages(uidx, first_page, npages) { return None; }
-    unsafe { core::ptr::write_bytes(phys as *mut u8, 0, size as usize) };
-    let mut e = init_entry(ObjType::Frame, phys, 0, true);
-    e.frame_size = size;
-    take_slot(e)
-}
-
 pub fn frame_size(id: u64) -> u64 {
     match idx(id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Frame => {
@@ -374,20 +336,6 @@ pub fn frame_info(id: u64) -> Option<u64> {
     }
 }
 
-pub fn untyped_retype_region(untyped_id: u64, offset: u64, pages: usize) -> Option<u64> {
-    let (base, len) = untyped_info(untyped_id)?;
-    let bytes = (pages * pmm::FRAME_SIZE) as u64;
-    if pages == 0 || offset % pmm::FRAME_SIZE as u64 != 0 || offset + bytes > len { return None; }
-    let uidx = idx(untyped_id)?;
-    let first = (offset / pmm::FRAME_SIZE as u64) as usize;
-    if !mark_pages(uidx, first, pages) { return None; }
-    let phys = base + offset;
-    unsafe { core::ptr::write_bytes(phys as *mut u8, 0, bytes as usize) };
-    let mut e = init_entry(ObjType::SharedRegion, phys, bytes, true);
-    e.va_slot = alloc_va_slot();
-    take_slot(e)
-}
-
 #[allow(dead_code)]
 pub fn init_boot_untyped(pages: usize) {
     if pages == 0 || pages > max_alloc_pages() { return; }
@@ -396,147 +344,6 @@ pub fn init_boot_untyped(pages: usize) {
         BOOT_UNTYPED_LEN.store((pages * pmm::FRAME_SIZE) as u64, Ordering::Relaxed);
         unsafe { *BOOT_UNTYPED_OFF.get() = 0; }
     }
-}
-
-pub(crate) fn carve_boot_untyped(pages: usize) -> Option<u64> {
-    let need = (pages * pmm::FRAME_SIZE) as u64;
-    let base = BOOT_UNTYPED_BASE.load(Ordering::Relaxed);
-    let len = BOOT_UNTYPED_LEN.load(Ordering::Relaxed);
-    unsafe {
-        let off = *BOOT_UNTYPED_OFF.get();
-        if base == 0 || off + need > len { return None; }
-        let phys = base + off;
-        *BOOT_UNTYPED_OFF.get() = off + need;
-        Some(phys)
-    }
-}
-
-pub(crate) fn retype_metadata_obj(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64> {
-    let (base, len) = untyped_info(untyped_id)?;
-    if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len { return None; }
-    let uidx = idx(untyped_id)?;
-    let page = (offset / pmm::FRAME_SIZE as u64) as usize;
-    if !mark_pages(uidx, page, 1) { return None; }
-    let phys = base + offset;
-    unsafe { core::ptr::write_bytes(phys as *mut u8, 0, pmm::FRAME_SIZE) };
-    let mut kstack = 0u64;
-    if ty == ObjType::Tcb {
-        let kpages = (crate::sched::KSTACK + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE;
-        if !mark_pages(uidx, page + 1, kpages) { return None; }
-        kstack = base + offset + pmm::FRAME_SIZE as u64;
-        unsafe { core::ptr::write_bytes(kstack as *mut u8, 0, kpages * pmm::FRAME_SIZE) };
-    }
-    let mut e = init_entry(ty, phys, 0, true);
-    e.frame_size = 4096;
-    e.tcb_kstack = kstack;
-    take_slot(e)
-}
-
-pub fn untyped_retype_tcb(untyped_id: u64, offset: u64) -> Option<u64> {
-    retype_metadata_obj(untyped_id, offset, ObjType::Tcb)
-}
-
-pub fn untyped_retype_sched_context(untyped_id: u64, offset: u64) -> Option<u64> {
-    retype_metadata_obj(untyped_id, offset, ObjType::SchedContext)
-}
-
-pub fn untyped_retype_vspace(untyped_id: u64, offset: u64) -> Option<u64> {
-    let (base, len) = untyped_info(untyped_id)?;
-    if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len { return None; }
-    let uidx = idx(untyped_id)?;
-    let page = (offset / pmm::FRAME_SIZE as u64) as usize;
-    if !mark_pages(uidx, page, 1) { return None; }
-    let root = crate::arch::new_kernel_space();
-    let mut e = init_entry(ObjType::VSpace, base + offset, 0, true);
-    e.mmio_base = root;
-    e.frame_size = 4096;
-    take_slot(e)
-}
-
-pub fn untyped_retype_pagetable(untyped_id: u64, offset: u64) -> Option<u64> {
-    let (_base, len) = untyped_info(untyped_id)?;
-    if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len { return None; }
-    let uidx = idx(untyped_id)?;
-    let page = (offset / pmm::FRAME_SIZE as u64) as usize;
-    if !mark_pages(uidx, page, 1) { return None; }
-    let frame = crate::pagetable::alloc_table_frame()?;
-    let mut e = init_entry(ObjType::PageTable, frame, 0, true);
-    e.frame_size = 4096;
-    let id = take_slot(e);
-    if id.is_none() { pmm::free_frame(frame); }
-    id
-}
-
-pub fn untyped_retype_iommu(untyped_id: u64, offset: u64) -> Option<u64> {
-    let (_base, len) = untyped_info(untyped_id)?;
-    if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len { return None; }
-    let uidx = idx(untyped_id)?;
-    let page = (offset / pmm::FRAME_SIZE as u64) as usize;
-    if !mark_pages(uidx, page, 1) { return None; }
-    let root = crate::vmm::iommu_create()?;
-    let mut e = init_entry(ObjType::Iommu, root, 0, true);
-    e.frame_size = 4096;
-    let id = take_slot(e);
-    if id.is_none() { crate::vmm::iommu_destroy(root); }
-    id
-}
-
-pub fn untyped_retype_ept(untyped_id: u64, offset: u64) -> Option<u64> {
-    let (_base, len) = untyped_info(untyped_id)?;
-    if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len { return None; }
-    let uidx = idx(untyped_id)?;
-    let page = (offset / pmm::FRAME_SIZE as u64) as usize;
-    if !mark_pages(uidx, page, 1) { return None; }
-    let root = crate::vmm::ept_create()?;
-    let mut e = init_entry(ObjType::Ept, root, 0, true);
-    e.frame_size = 4096;
-    let id = take_slot(e);
-    if id.is_none() { crate::vmm::ept_destroy(root); }
-    id
-}
-
-pub fn untyped_retype_ep_notif(untyped_id: u64, offset: u64, ty: ObjType) -> Option<u64> {
-    if ty != ObjType::Endpoint && ty != ObjType::Notification
-        && ty != ObjType::Reply && ty != ObjType::CNode
-        && ty != ObjType::SharedPage && ty != ObjType::IrqHandler
-        && ty != ObjType::IrqControl { return None; }
-    let (base, len) = untyped_info(untyped_id)?;
-    if offset % pmm::FRAME_SIZE as u64 != 0 || offset + pmm::FRAME_SIZE as u64 > len { return None; }
-    let uidx = idx(untyped_id)?;
-    let page = (offset / pmm::FRAME_SIZE as u64) as usize;
-    if !mark_pages(uidx, page, 1) { return None; }
-    let phys = base + offset;
-    unsafe { core::ptr::write_bytes(phys as *mut u8, 0, pmm::FRAME_SIZE) };
-    let mut e = init_entry(ty, phys, 0, true);
-    if ty == ObjType::SharedPage { e.va_slot = alloc_va_slot(); }
-    if ty == ObjType::IrqHandler { e.irq = 0; }
-    let id = take_slot(e)?;
-    let i = idx(id)?;
-    if ty == ObjType::Endpoint {
-        if !ensure_epq(i) { free_obj_slot(i); return None; }
-        let q = alloc_ep_queue();
-        if q.is_null() { free_obj_slot(i); return None; }
-        (*epq())[i] = q;
-    }
-    if ty == ObjType::CNode {
-        let t = alloc::boxed::Box::new(crate::cap::CapTable::new());
-        (*objs())[i].cnode = alloc::boxed::Box::into_raw(t);
-    }
-    Some(id)
-}
-
-pub fn untyped_split(parent_id: u64, offset: u64, pages: usize) -> Option<u64> {
-    let (base, len) = untyped_info(parent_id)?;
-    let bytes = (pages * pmm::FRAME_SIZE) as u64;
-    if pages == 0 || pages > 4096 || offset % pmm::FRAME_SIZE as u64 != 0 || offset + bytes > len { return None; }
-    let pidx = idx(parent_id)?;
-    let first = (offset / pmm::FRAME_SIZE as u64) as usize;
-    if !mark_pages(pidx, first, pages) { return None; }
-    let id = take_slot(init_entry(ObjType::Untyped, base + offset, bytes, true))?;
-    let i = idx(id)?;
-    (*objs())[i].mmio_base = parent_id;
-    (*ubits())[i] = alloc::vec![0u64; (pages + 63) / 64];
-    Some(id)
 }
 
 pub fn untyped_revoke(untyped_id: u64) -> usize {

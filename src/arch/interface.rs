@@ -53,14 +53,8 @@ pub trait Arch {
     /// Install a PageTable's page into the parent table at `level` for `vaddr`.
     fn attach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool;
 
-    fn region_va_base() -> u64;
     #[allow(dead_code)] // used only on non-x86 bulk-map paths
     fn tlb_flush_all();
-    fn shared_va_base() -> u64;
-    fn shared_va_stride() -> u64;
-    /// Size-aligned VA windows for FRAME_MAP of 2 MiB / 1 GiB frames.
-    fn frame_va_base_2m() -> u64;
-    fn frame_va_base_1g() -> u64;
 
 
     /// Monotonic arch counter value (x86 TSC / aarch64 CNTVCT / riscv time).
@@ -120,18 +114,8 @@ pub fn free_user_space(space: u64) { Impl::free_user_space(space) }
 pub fn pt_table_at(space: u64, level: u64, vaddr: u64) -> Option<u64> { Impl::pt_table_at(space, level, vaddr) }
 #[inline]
 pub fn attach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool { Impl::attach_table(space, level, vaddr, child_pa) }
-#[inline]
-pub fn region_va_base() -> u64 { Impl::region_va_base() }
 #[allow(dead_code)]
 pub fn tlb_flush_all() { Impl::tlb_flush_all() }
-#[inline]
-pub fn shared_va_base() -> u64 { Impl::shared_va_base() }
-#[inline]
-pub fn shared_va_stride() -> u64 { Impl::shared_va_stride() }
-#[inline]
-pub fn frame_va_base_2m() -> u64 { Impl::frame_va_base_2m() }
-#[inline]
-pub fn frame_va_base_1g() -> u64 { Impl::frame_va_base_1g() }
 /// Full physical address (base + in-page offset) for `vaddr` in `space`, or None.
 /// Arch-neutral: used by cross-address-space supervisor access (READMEM/WRITEMEM).
 pub fn probe_paddr(space: u64, vaddr: u64) -> Option<u64> {
