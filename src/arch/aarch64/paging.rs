@@ -8,6 +8,8 @@ pub const PAGE: u64 = 4096;
 pub const PTE_PRESENT: u64 = 1 << 0;
 pub const PTE_WRITE: u64 = 1 << 1;
 pub const PTE_USER: u64 = 1 << 2;
+/// Internal flag: map the leaf as Device-nGnRnE (seL4 armPageCacheable == 0).
+pub const PTE_DEVICE: u64 = 1 << 4;
 pub const PTE_NX: u64 = 1 << 63;
 
 
@@ -26,8 +28,14 @@ const D_AP_USER: u64 = 1 << 6;
 // requested (PTE_NX is set by impl_arch for that case).
 const D_UXN: u64 = 1 << 54;
 const D_PXN: u64 = 1 << 53;
-/// Leaf permission bits preserved across protect/split operations.
-const D_LEAF_PERM: u64 = (1 << 6) | (1 << 7) | D_UXN | D_PXN; // AP[2:1] + UXN/PXN (keep AttrIndx/SH/AF)
+/// Leaf permission bits replaced by protect/split operations (AP[2:1],
+/// AttrIndx, SH, UXN/PXN); AF is kept.
+const D_LEAF_PERM: u64 = (1 << 6) | (1 << 7) | (7 << 2) | (3 << 8) | D_UXN | D_PXN;
+
+#[inline]
+fn leaf_attr(flags: u64) -> u64 {
+    if flags & PTE_DEVICE != 0 { D_ATTR_DEVICE } else { D_ATTR_NORMAL | D_SH_INNER }
+}
 
 /// Frame allocator: bump a region of RAM (0x4800_0000.. beyond the kernel image).
 fn alloc_frame() -> Option<u64> {
@@ -135,13 +143,11 @@ pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -
         if size == 0x4000_0000 {
             e = read_entry(l1, i1);
             if e & D_VALID != 0 { return false; } // slot occupied
-            let mut d = (paddr & !0x3fff_ffff) | D_VALID | D_AF;
+            let mut d = (paddr & !0x3fff_ffff) | D_VALID | D_AF | leaf_attr(flags);
             d |= if size == 0x4000_0000 { D_BLOCK } else { 0 };
             if flags & PTE_USER != 0 { d |= D_AP_USER; }
             if flags & PTE_WRITE == 0 { d |= 1 << 7; }
             if flags & PTE_NX != 0 { d |= D_UXN | D_PXN; }
-            let _ = D_ATTR_NORMAL; let _ = D_SH_INNER;
-            d |= D_ATTR_NORMAL | D_SH_INNER;
             write_entry(l1, i1, d);
             core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
             return true;
@@ -158,7 +164,7 @@ pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -
         } else { e & 0x0000_FFFF_FFFF_F000 };
         let e2 = read_entry(l2, i2);
         if e2 & D_VALID != 0 { return false; }
-        let mut d = (paddr & !0x1f_ffff) | D_VALID | D_AF | D_ATTR_NORMAL | D_SH_INNER;
+        let mut d = (paddr & !0x1f_ffff) | D_VALID | D_AF | leaf_attr(flags);
         if flags & PTE_USER != 0 { d |= D_AP_USER; }
         if flags & PTE_WRITE == 0 { d |= 1 << 7; }
         if flags & PTE_NX != 0 { d |= D_UXN | D_PXN; }
@@ -195,7 +201,7 @@ pub fn probe_mapped_size(pml4: u64, vaddr: u64) -> u64 {
 pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
     unsafe {
         if let Some((l3, i3)) = walk_to_l3(pml4, vaddr) {
-            let mut d = (paddr & !0xfff) | D_VALID | D_AF | D_ATTR_NORMAL | D_SH_INNER | D_TABLE;
+            let mut d = (paddr & !0xfff) | D_VALID | D_AF | leaf_attr(flags) | D_TABLE;
             if flags & PTE_USER != 0 { d |= D_AP_USER; }
             // AP[2] (bit 7) = 1 => read-only at EL0/EL1.
             if flags & PTE_WRITE == 0 { d |= 1 << 7; }
@@ -288,6 +294,41 @@ pub unsafe fn load_cr3(pml4: u64) {
         v = in(reg) pml4, options(nomem, nostack));
 }
 pub fn cr3_value(pml4: u64, _pcid: u16) -> u64 { pml4 }
+/// Remove PageTable page `child_pa` from its parent at `level`/`vaddr`.
+pub fn detach_table(root: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
+    if root == 0 || child_pa == 0 { return false; }
+    let i0 = ((vaddr >> 39) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i2 = ((vaddr >> 21) & 0x1ff) as usize;
+    unsafe {
+        if level == 1 {
+            let e = read_entry(root, i0);
+            if e & D_VALID == 0 || (e & D_TABLE) == 0 || (e & 0x0000_FFFF_FFFF_F000) != child_pa { return false; }
+            write_entry(root, i0, 0);
+        } else {
+            let e0 = read_entry(root, i0);
+            if e0 & D_VALID == 0 || (e0 & D_TABLE) == 0 { return false; }
+            let l1 = e0 & 0x0000_FFFF_FFFF_F000;
+            if level == 2 {
+                let e = read_entry(l1, i1);
+                if e & D_VALID == 0 || (e & D_TABLE) == 0 || (e & 0x0000_FFFF_FFFF_F000) != child_pa { return false; }
+                write_entry(l1, i1, 0);
+            } else {
+                let e1 = read_entry(l1, i1);
+                if e1 & D_VALID == 0 || (e1 & D_TABLE) == 0 { return false; }
+                let l2 = e1 & 0x0000_FFFF_FFFF_F000;
+                if level == 3 {
+                    let e = read_entry(l2, i2);
+                    if e & D_VALID == 0 || (e & D_TABLE) == 0 || (e & 0x0000_FFFF_FFFF_F000) != child_pa { return false; }
+                    write_entry(l2, i2, 0);
+                } else { return false; }
+            }
+        }
+        core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
+        true
+    }
+}
+
 /// Install `child_pa` into the parent table at `level` (1=L1 in L0, 2=L2 in
 /// L1, 3=L3 in L2) for `vaddr`; parent tables must exist and the slot be empty.
 pub fn attach_table(root: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
@@ -469,6 +510,7 @@ pub fn protect_va(root: u64, vaddr: u64, flags: u64) -> bool {
         // 1 GiB block.
         if (e1 & D_TABLE) != D_TABLE {
             let mut d = e1 & !D_LEAF_PERM;
+            d |= leaf_attr(flags);
             if flags & PTE_USER != 0 { d |= D_AP_USER; }
             if flags & PTE_WRITE == 0 { d |= 1 << 7; }
             if flags & PTE_NX != 0 { d |= D_UXN | D_PXN; }
@@ -482,6 +524,7 @@ pub fn protect_va(root: u64, vaddr: u64, flags: u64) -> bool {
         // 2 MiB block.
         if (e2 & D_TABLE) != D_TABLE {
             let mut d = e2 & !D_LEAF_PERM;
+            d |= leaf_attr(flags);
             if flags & PTE_USER != 0 { d |= D_AP_USER; }
             if flags & PTE_WRITE == 0 { d |= 1 << 7; }
             if flags & PTE_NX != 0 { d |= D_UXN | D_PXN; }
@@ -494,6 +537,7 @@ pub fn protect_va(root: u64, vaddr: u64, flags: u64) -> bool {
         let e = read_entry(l3, i3);
         if e & D_VALID == 0 { return false; }
         let mut d = e & !D_LEAF_PERM;
+        d |= leaf_attr(flags);
         if flags & PTE_USER != 0 { d |= D_AP_USER; }
         if flags & PTE_WRITE == 0 { d |= 1 << 7; }
         if flags & PTE_NX != 0 { d |= D_UXN | D_PXN; }

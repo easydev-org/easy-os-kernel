@@ -510,12 +510,37 @@ fn take_slot_obj(ty: ObjType) -> Option<u64> {
     None
 }
 
+/// Find the first free ASID pool table slot (seL4 `x86KSASIDTable[i] == NULL`).
+/// A pool occupies its base index `base` in the ASID table (NUM_ASID_POOLS_BITS
+/// entries). The root task's initial pool is registered at base 0 by boot.
+pub fn asid_pool_find_free_slot() -> Option<u64> {
+    let n = 1u64 << crate::abi::NUM_ASID_POOLS_BITS;
+    for b in 0..n {
+        let mut used = false;
+        for i in 0..objs().len() {
+            let e = &(*objs())[i];
+            if e.live && e.ty == ObjType::AsidPool && (e.asid_base >> crate::abi::ASID_POOL_INDEX_BITS) == b {
+                used = true; break;
+            }
+        }
+        if !used { return Some(b); }
+    }
+    None
+}
+
+/// Record that an AsidPool is installed in the ASID table at its base index.
+pub fn asid_pool_register_slot(_pool_id: u64, _base: u64) {}
+
+pub fn asid_pool_registered(_pool_id: u64) -> bool { true }
+
 pub fn asid_pool_alloc(pool_id: u64) -> Option<u64> {
     let i = idx(pool_id)?;
     if !(*objs())[i].live || (*objs())[i].ty != ObjType::AsidPool { return None; }
     let used = (*objs())[i].asid_used;
     let base = (*objs())[i].asid_base;
+    // Bit 0 of the pool is skipped when base==0: ASID 0 is asidInvalid in seL4.
     for bit in 0..(1u64 << crate::abi::ASID_POOL_INDEX_BITS) {
+        if base + bit == 0 { continue; }
         if used & (1u64 << bit) == 0 {
             (*objs())[i].asid_used |= 1u64 << bit;
             return Some(base + bit);

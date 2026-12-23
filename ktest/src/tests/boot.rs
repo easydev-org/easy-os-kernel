@@ -37,6 +37,9 @@ pub(crate) unsafe fn run() {
     let mut ppages = 0u64;
     let mut psize = 0u64;
     let mut off = 0usize;
+    // seL4 extraLen is the exact length of valid chunks: no zero-length
+    // terminator entry; traversal must consume exactly extraLen bytes.
+    let mut chunks = 0usize;
     while off + 16 <= extra_len as usize {
         let id = *xp.add(off / 8);
         let len = *xp.add(off / 8 + 1) as usize;
@@ -47,7 +50,11 @@ pub(crate) unsafe fn run() {
             psize = *xp.add(off / 8 + 4);
         }
         off += len;
+        chunks += 1;
     }
+    check(chunks >= 1 && off == extra_len as usize, "bootinfo_extra_chunks_exact");
+    // The word after the last chunk must not be part of extraLen (no len=0 terminator).
+    check(extra_len as usize % 16 == 0, "bootinfo_extra_len_aligned");
     if pslot != 0 && ppages != 0 {
         let cap_type = |slot: u64| -> u64 {
             syscall_raw(SYS_DEBUG_CAP_IDENTIFY, slot, 0, [0; 4], 0, 0).cap

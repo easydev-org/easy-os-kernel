@@ -604,6 +604,10 @@ pub unsafe fn tcb_set_timeout_endpoint(tcb: CPtr, timeout_ep: CPtr) -> Result<()
 }
 /// `Page_Map` (`Frame` capability): map a frame into `vspace` at `vaddr`.
 pub unsafe fn frame_map(frame: CPtr, vspace: CPtr, vaddr: u64, rights: u64, attrs: u64) -> Result<()> {
+    // seL4 libsel4 defaults VMAttributes to the arch default when callers pass
+    // 0 (`seL4_ARM_Default_VMAttributes = 3` on aarch64: Cacheable|Parity).
+    #[cfg(target_arch = "aarch64")]
+    let attrs = if attrs == 0 { 3 } else { attrs };
     invoke(frame, page_map_label(), &[vaddr, rights, attrs], &[vspace])
 }
 /// `Page_Unmap` on a frame capability.

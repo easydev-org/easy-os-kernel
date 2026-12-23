@@ -160,16 +160,14 @@ pub fn derive_cap(cap: Cap, rights: Rights, new_badge: Option<u64>, parent_id: u
     if let Some(b) = new_badge { c.badge = b; }
     c.id = crate::cap::next_cap_id_pub();
     c.parent_id = parent_id;
-    // seL4: CNode_Copy/Mint of an arch cap (Frame/PageTable/VSpace) yields an
-    // UNMAPPED capability; the mapping state belongs to the capability instance,
-    // not to the object (so the copy can be mapped at another VA).
-    match cap.kind {
-        ObjKind::Frame(_) | ObjKind::PageTable(_) | ObjKind::VSpace(_) => {
-            c.mapped = false;
-            c.mapped_asid = 0;
-            c.mapped_vaddr = 0;
-        }
-        _ => {}
+    // seL4: CNode_Copy/Mint of a Frame cap yields an UNMAPPED capability (the
+    // mapping state belongs to the capability instance, so the copy can be
+    // mapped at another VA). PageTable/VSpace caps keep their mapped state
+    // (they are only derivable once mapped; see derive_cap_checked).
+    if let ObjKind::Frame(_) = cap.kind {
+        c.mapped = false;
+        c.mapped_asid = 0;
+        c.mapped_vaddr = 0;
     }
     c
 }
@@ -186,6 +184,12 @@ pub fn derive_cap_checked(cap: Cap, rights: Rights, new_badge: Option<u64>, pare
             if crate::object::untyped_has_children(id) { return None; }
         }
         ObjKind::IrqControl => return None,
+        // seL4 Arch_deriveCap: an unmapped PageTable or VSpace cap cannot be
+        // derived (IllegalOperation); a mapped one is copied as-is. Frame caps
+        // derive as unmapped mappings (done in derive_cap()).
+        ObjKind::PageTable(_) | ObjKind::VSpace(_) => {
+            if !cap.mapped { return None; }
+        }
         _ => {}
     }
     Some(derive_cap(cap, rights, new_badge, parent_id))

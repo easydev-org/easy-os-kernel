@@ -222,6 +222,10 @@ pub const NUM_PRIORITIES: u32 = 256;
 pub const MAX_PRIO: u8 = 255;
 pub const NUM_DOMAINS: u32 = 16;
 pub const NUM_DOMAIN_SCHEDULES: usize = 16;
+/// DomainScheduleConfigure entry packing (seL4 object/domain.h): domain in the
+/// top 8 bits, duration in the low 56 bits.
+pub const DSCHED_DOMAIN_SHIFT: u32 = 56;
+pub const DSCHED_MAX_DURATION: u64 = u64::MAX >> 8;
 pub const MAX_NUM_BOOTINFO_UNTYPED_CAPS: usize = 50;
 pub const ROOT_CNODE_SIZE_BITS: u32 = 12; // 4096 slots
 pub const RETYPE_FAN_OUT_LIMIT: u64 = 256;
@@ -276,15 +280,31 @@ pub const BI_UNTYPED_LIST: usize = 23; // 50 entries * 2 words
 ///   id  = EASY_BOOTINFO_PAYLOAD (custom namespace >= 0x1000)
 ///   payload = { u64 first_slot, u64 page_count, u64 byte_size }
 pub const BI_WORDS: usize = BI_UNTYPED_LIST + MAX_NUM_BOOTINFO_UNTYPED_CAPS * 2;
-/// seL4 `vm_attributes` word bits (x86 PCD/PWT/PAT, aarch64 cacheable/exec-never,
-/// riscv exec-never). Bit positions follow generated `vm_attributes` bits:
-///   x86:  vmAttr x86PATBit=0? -> we expose the seL4 aarch64/riscv names plus
-///         x86 cache bits in the low bits of the attribute word.
-pub const VM_ATTR_EXECUTE_NEVER: u64 = 1 << 0; // shared: aarch64/riscv no-exec
-pub const VM_ATTR_CACHEABLE: u64 = 1 << 1;
-pub const VM_ATTR_X86_PAT: u64 = 1 << 2;
-pub const VM_ATTR_X86_PCD: u64 = 1 << 3;
-pub const VM_ATTR_X86_PWT: u64 = 1 << 4;
+/// seL4 `vm_attributes` word bits (low 3 bits, architecture specific):
+///   x86_64:  x86PWTBit=bit0, x86PCDBit=bit1, x86PATBit=bit2; user PTEs have
+///            no execute-never attribute (xd=0).
+///   aarch64: armPageCacheable=bit0, armParityEnabled=bit1, armExecuteNever=bit2
+///            (Default = 0x3).
+///   riscv64: riscvExecuteNever=bit0.
+#[cfg(target_arch = "x86_64")]
+pub mod vm_attr {
+    pub const X86_PWT: u64 = 1 << 0;
+    pub const X86_PCD: u64 = 1 << 1;
+    pub const X86_PAT: u64 = 1 << 2;
+    pub const EXECUTE_NEVER: u64 = 0;
+}
+#[cfg(target_arch = "aarch64")]
+pub mod vm_attr {
+    pub const CACHEABLE: u64 = 1 << 0;
+    pub const PARITY: u64 = 1 << 1;
+    pub const EXECUTE_NEVER: u64 = 1 << 2;
+    pub const DEFAULT: u64 = CACHEABLE | PARITY;
+}
+#[cfg(target_arch = "riscv64")]
+pub mod vm_attr {
+    pub const EXECUTE_NEVER: u64 = 1 << 0;
+}
+pub use vm_attr::EXECUTE_NEVER as VM_ATTR_EXECUTE_NEVER;
 pub const BI_EXTRA_OFFSET: usize = 4096;
 pub const BOOTINFO_HEADER_BYTES: usize = 16;
 pub const EASY_BOOTINFO_PAYLOAD: u64 = 0x1000;

@@ -27,15 +27,19 @@ impl Arch for X86_64 {
         }
         crate::paging::map_page(space, vaddr, paddr, flags);
     }
-    fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, size: u64) -> bool {
+    fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, attrs: u64, size: u64) -> bool {
         use crate::arch::interface::map;
         let mut flags = crate::paging::PTE_PRESENT;
         if perms & map::WRITE != 0 { flags |= crate::paging::PTE_WRITE; }
         if perms & map::USER != 0 { flags |= crate::paging::PTE_USER; }
         if perms & map::EXEC == 0 { flags |= crate::paging::PTE_NX; }
+        // seL4 x86 vm_attributes: x86PWTBit=bit0, x86PCDBit=bit1, x86PATBit=bit2.
+        if attrs & crate::abi::vm_attr::X86_PWT != 0 { flags |= crate::paging::PTE_PWT; }
+        if attrs & crate::abi::vm_attr::X86_PCD != 0 { flags |= crate::paging::PTE_PCD; }
+        if attrs & crate::abi::vm_attr::X86_PAT != 0 { flags |= crate::paging::PTE_PAT; }
         crate::paging::map_page_size(space, vaddr, paddr, flags, size)
     }
-    fn map_device_page(space: u64, vaddr: u64, paddr: u64, perms: u64) -> bool {
+    fn map_device_page(space: u64, vaddr: u64, paddr: u64, perms: u64, _attrs: u64) -> bool {
         use crate::arch::interface::map;
         if vaddr & 0xfff != 0 || paddr & 0xfff != 0 { return false; }
         crate::paging::map_mmio_user_rw(space, vaddr, paddr, perms & map::WRITE != 0);
@@ -57,12 +61,15 @@ impl Arch for X86_64 {
     fn unmap_va(space: u64, vaddr: u64) -> bool {
         crate::paging::unmap_va(space, vaddr)
     }
-    fn protect_va(space: u64, vaddr: u64, perms: u64) -> bool {
+    fn protect_va(space: u64, vaddr: u64, perms: u64, attrs: u64) -> bool {
         use crate::arch::interface::map;
         let mut flags = crate::paging::PTE_PRESENT;
         if perms & map::WRITE != 0 { flags |= crate::paging::PTE_WRITE; }
         if perms & map::USER != 0 { flags |= crate::paging::PTE_USER; }
         if perms & map::EXEC == 0 { flags |= crate::paging::PTE_NX; }
+        if attrs & crate::abi::vm_attr::X86_PWT != 0 { flags |= crate::paging::PTE_PWT; }
+        if attrs & crate::abi::vm_attr::X86_PCD != 0 { flags |= crate::paging::PTE_PCD; }
+        if attrs & crate::abi::vm_attr::X86_PAT != 0 { flags |= crate::paging::PTE_PAT; }
         crate::paging::protect_va(space, vaddr, flags)
     }
     fn new_kernel_space() -> u64 {
@@ -79,6 +86,9 @@ impl Arch for X86_64 {
     }
     fn attach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
         crate::paging::attach_table(space, level, vaddr, child_pa)
+    }
+    fn detach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
+        crate::paging::detach_table(space, level, vaddr, child_pa)
     }
 
     fn tlb_flush_all() {

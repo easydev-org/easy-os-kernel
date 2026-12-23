@@ -111,9 +111,9 @@ pub fn grant_root_caps(
     }
     crate::sched::give_cap_at(t, CAP_INIT_THREAD_TCB, ObjKind::Tcb(tcb_id), Rights::ALL, 0);
 
-    // ---- InitThreadCNode (slot 2), InitThreadVSpace (slot 3) ----
+    // ---- InitThreadCNode (slot 2), InitThreadVSpace (slot 3: granted after
+    // the ASID pool assigns it an ASID, so the cap is marked mapped) ----
     let _ = crate::sched::give_cap_raw(t, CAP_INIT_THREAD_CNODE, cnode_cap);
-    let _ = crate::sched::give_cap_raw(t, CAP_INIT_THREAD_VSPACE, vspace_cap);
 
     // ---- IRQControl (4), ASIDControl (5), IOPortControl (7) ----
     let _ = crate::sched::give_cap_at(t, CAP_IRQ_CONTROL, ObjKind::IrqControl, Rights::ALL, 0);
@@ -124,7 +124,15 @@ pub fn grant_root_caps(
     // ---- InitThreadASIDPool (6) ----
     if let Some(pool) = object::create_asid_pool(0, root_cr3) {
         let _ = crate::sched::give_cap_at(t, CAP_INIT_THREAD_ASID_POOL, ObjKind::AsidPool(pool), Rights::ALL, 0);
-        object::vspace_set_asid(vs_id, 1);
+        // Root task gets the first ASID from its pool (skip ASID 0, as in seL4).
+        let asid = object::asid_pool_alloc(pool).unwrap_or(1);
+        object::vspace_set_asid(vs_id, asid);
+        object::vspace_assign_pool(root_cr3, pool, asid);
+        let mut vc = vspace_cap;
+        vc.mapped = true;
+        vc.mapped_asid = asid;
+        object::tcb_set_slot(tcb_id, object::TCB_VTABLE, vc);
+        let _ = crate::sched::give_cap_raw(t, CAP_INIT_THREAD_VSPACE, vc);
     }
 
     // ---- InitThreadSC (slot 14): initial scheduling context ----
@@ -341,12 +349,19 @@ pub fn grant_root_caps(
             }
             off += BOOTINFO_HEADER_BYTES + 24;
         }
-        // Terminating padding chunk of len 0 marks the end.
-        unsafe {
-            *ep.add(off / 8) = 0;
-            *ep.add(off / 8 + 1) = 0;
+        // seL4 `extraLen` is the total length of the valid chunks; there is no
+        // zero-length terminator entry (parsers iterate while off < extraLen).
+        // When there is no payload chunk, emit one seL4 padding chunk
+        // (SEL4_BOOTINFO_HEADER_PADDING = 0, len = 16) so the extra page is
+        // non-empty and the extraBIPages frame is meaningful.
+        if off == 0 {
+            unsafe {
+                *ep.add(0) = 0;
+                *ep.add(1) = BOOTINFO_HEADER_BYTES as u64;
+            }
+            off = BOOTINFO_HEADER_BYTES;
         }
-        extra_len = (off + BOOTINFO_HEADER_BYTES) as u64;
+        extra_len = off as u64;
     }
 
     // ---- SchedControl caps: one per core ----

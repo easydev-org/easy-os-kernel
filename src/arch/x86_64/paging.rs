@@ -12,8 +12,11 @@ pub const PAGE: u64 = 4096;
 pub const PTE_PRESENT: u64 = 1 << 0;
 pub const PTE_WRITE: u64 = 1 << 1;
 pub const PTE_USER: u64 = 1 << 2;
+pub const PTE_PWT: u64 = 1 << 3;
 pub const PTE_PCD: u64 = 1 << 4;
+pub const PTE_PAT: u64 = 1 << 7;   // PAT bit for 4 KiB PTEs
 pub const PTE_HUGE: u64 = 1 << 7;
+pub const PTE_PAT_HUGE: u64 = 1 << 12; // PAT bit for 2 MiB / 1 GiB leaves
 /// Global page: TLB entry survives a CR3 reload (when CR4.PGE is set). The
 /// kernel identity map is identical in every address space, so it is global.
 pub const PTE_GLOBAL: u64 = 1 << 8;
@@ -99,6 +102,43 @@ pub fn attach_table(pml4: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
             return true;
         }
         false
+    }
+}
+
+/// Remove the PageTable page `child_pa` from the parent table at `level` for
+/// `vaddr` (seL4 `unmapPageTable`). Only clears the entry if it points at
+/// `child_pa`.
+pub fn detach_table(pml4: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
+    if pml4 == 0 || child_pa == 0 { return false; }
+    let i4 = PageTable::idx(vaddr, 3);
+    let i3 = PageTable::idx(vaddr, 2);
+    let i2 = PageTable::idx(vaddr, 1);
+    unsafe {
+        if level == 1 {
+            let e = (pml4 as *mut u64).add(i4);
+            if *e & PTE_PRESENT == 0 || *e & PTE_HUGE != 0 || (*e & !0xfff) != child_pa { return false; }
+            *e = 0;
+        } else {
+            let e4 = *((pml4 as *const u64).add(i4));
+            if e4 & PTE_PRESENT == 0 || e4 & PTE_HUGE != 0 { return false; }
+            let pdpt = (e4 & !0xfff) as *mut u64;
+            if level == 2 {
+                let e = pdpt.add(i3);
+                if *e & PTE_PRESENT == 0 || *e & PTE_HUGE != 0 || (*e & !0xfff) != child_pa { return false; }
+                *e = 0;
+            } else {
+                let e3 = *pdpt.add(i3);
+                if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 { return false; }
+                let pd = (e3 & !0xfff) as *mut u64;
+                if level == 3 {
+                    let e = pd.add(i2);
+                    if *e & PTE_PRESENT == 0 || *e & PTE_HUGE != 0 || (*e & !0xfff) != child_pa { return false; }
+                    *e = 0;
+                } else { return false; }
+            }
+        }
+        if read_cr3() == pml4 { flush_current_tlb(); }
+        true
     }
 }
 
@@ -215,6 +255,7 @@ fn get_or_alloc_lvl(table: u64, index: usize, flags: u64, child_level: u64) -> u
 /// Leaf permission bits are everything in a PTE except the frame address;
 /// protect_va/split carry the full permission set (incl. NX) across.
 const PTE_PERM_MASK: u64 = 0xfff | PTE_NX;
+const PTE_PERM_MASK_HUGE: u64 = 0xfff | PTE_PAT_HUGE | PTE_NX;
 
 /// True if `table[index]` is a present huge leaf (callers must not silently
 /// replace it with a page table; splitting huge pages is not implicit).
@@ -320,7 +361,8 @@ pub fn protect_va(pml4: u64, vaddr: u64, flags: u64) -> bool {
         if e3 & PTE_HUGE != 0 {
             let frame = e3 & 0x0000_FFFF_C000_0000;
             let g = e3 & PTE_GLOBAL;
-            *pdpt.add(i3) = frame | g | PTE_HUGE | (flags & PTE_PERM_MASK) | PTE_PRESENT;
+            let hf = if flags & PTE_PAT != 0 { (flags & !PTE_PAT) | PTE_PAT_HUGE } else { flags };
+            *pdpt.add(i3) = frame | g | PTE_HUGE | (hf & PTE_PERM_MASK_HUGE) | PTE_PRESENT;
             if read_cr3() == pml4 {
                 core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack));
             }
@@ -332,7 +374,8 @@ pub fn protect_va(pml4: u64, vaddr: u64, flags: u64) -> bool {
         if e2 & PTE_HUGE != 0 {
             let frame = e2 & 0x0000_FFFF_FFE0_0000;
             let g = e2 & PTE_GLOBAL;
-            *pd.add(i2) = frame | g | PTE_HUGE | (flags & PTE_PERM_MASK) | PTE_PRESENT;
+            let hf = if flags & PTE_PAT != 0 { (flags & !PTE_PAT) | PTE_PAT_HUGE } else { flags };
+            *pd.add(i2) = frame | g | PTE_HUGE | (hf & PTE_PERM_MASK_HUGE) | PTE_PRESENT;
             if read_cr3() == pml4 {
                 core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack));
             }
@@ -453,7 +496,8 @@ pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -
             let pdpt = get_or_alloc(pml4, i4, flags);
             let e3 = (pdpt as *mut u64).add(i3);
             if *e3 & PTE_PRESENT != 0 { return false; }
-            *e3 = (paddr & !0x3fff_ffff) | (flags & PTE_PERM_MASK) | PTE_PRESENT | PTE_HUGE;
+            let hf = if flags & PTE_PAT != 0 { (flags & !PTE_PAT) | PTE_PAT_HUGE } else { flags };
+            *e3 = (paddr & !0x3fff_ffff) | (hf & PTE_PERM_MASK_HUGE) | PTE_PRESENT | PTE_HUGE;
             if read_cr3() == pml4 {
                 core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack));
             }
@@ -486,7 +530,8 @@ pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -
         let pd = (*e3 & !0xfff) as *mut u64;
         let e2 = pd.add(i2);
         if *e2 & PTE_PRESENT != 0 { return false; }
-        *e2 = (paddr & !0x1f_ffff) | (flags & PTE_PERM_MASK) | PTE_PRESENT | PTE_HUGE;
+        let hf = if flags & PTE_PAT != 0 { (flags & !PTE_PAT) | PTE_PAT_HUGE } else { flags };
+        *e2 = (paddr & !0x1f_ffff) | (hf & PTE_PERM_MASK_HUGE) | PTE_PRESENT | PTE_HUGE;
         if read_cr3() == pml4 {
             core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack));
         }

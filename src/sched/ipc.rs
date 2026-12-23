@@ -190,7 +190,9 @@ pub(crate) fn load_msg(tid: usize, mi: u64) -> Msg {
 
 /// seL4 `lookupExtraCaps`: resolve the extra capability CPtrs from the sender's
 /// IPC buffer into a `CapXfer`.
-pub(crate) fn lookup_extra_caps(tid: usize, mi: u64) -> Result<CapXfer, u64> {
+/// On failure returns `(failing_cptr, error)` so the caller can raise a CapFault
+/// whose address is the failing extra CPtr (seL4 `lookupExtraCaps`).
+pub(crate) fn lookup_extra_caps(tid: usize, mi: u64) -> Result<CapXfer, (u64, u64)> {
     let mut x = CapXfer::empty();
     let n = mi_extra_caps(mi) as usize;
     if n == 0 { return Ok(x); }
@@ -206,7 +208,7 @@ pub(crate) fn lookup_extra_caps(tid: usize, mi: u64) -> Result<CapXfer, u64> {
             }
             Err(lf) => {
                 error::set_failed_lookup(false, lf);
-                return Err(SE_FAILED_LOOKUP);
+                return Err((cptr, SE_FAILED_LOOKUP));
             }
         }
     }

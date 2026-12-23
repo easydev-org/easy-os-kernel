@@ -199,7 +199,7 @@ pub(crate) fn vspace_map_one(root: u64, frame_id: u64, vaddr: u64, perms: u64) -
         }
         if !crate::arch::unmap_va(root, vaddr) { return None; }
     }
-    if !crate::arch::map_page_size(root, vaddr, phys, perms, size) { return None; }
+    if !crate::arch::map_page_size(root, vaddr, phys, perms, crate::arch::default_attrs(), size) { return None; }
     bump_frame_refs(frame_id, 1);
     Some(replacing)
 }
@@ -330,7 +330,7 @@ pub(crate) fn frame_id_by_phys(phys: u64) -> Option<u64> {
 /// Change permissions of the page at `vaddr` in the VSpace.
 pub fn vspace_protect(vspace_id: u64, vaddr: u64, perms: u64) -> bool {
     let root = match vspace_root(vspace_id) { Some(r) => r, None => return false };
-    let ok = crate::arch::protect_va(root, vaddr, perms);
+    let ok = crate::arch::protect_va(root, vaddr, perms, crate::arch::default_attrs());
     if ok { note_vspace_mutation(root); }
     ok
 }
@@ -348,10 +348,19 @@ pub fn vspace_protect_range(vspace_id: u64, vaddr: u64, count: u64, perms: u64) 
     for i in 0..count {
         let va = vaddr + i * FRAME_SIZE_SMALL;
         if crate::arch::probe_mapped_size(root, va) > FRAME_SIZE_SMALL { continue; }
-        if crate::arch::protect_va(root, va, perms) { n += 1; }
+        if crate::arch::protect_va(root, va, perms, crate::arch::default_attrs()) { n += 1; }
     }
     if n > 0 { note_vspace_mutation(root); }
     n
+}
+
+/// Detach a PageTable page from its parent VSpace table (seL4 `unmapPageTable`).
+/// Clears the parent entry only if it actually points to `table_pa`.
+pub fn vspace_detach_table(vspace_id: u64, level: u64, vaddr: u64, table_pa: u64) -> bool {
+    let root = match vspace_root(vspace_id) { Some(r) => r, None => return false };
+    let ok = crate::arch::detach_table(root, level, vaddr, table_pa);
+    if ok { note_vspace_mutation(root); }
+    ok
 }
 
 /// Explicitly split the huge leaf covering `vaddr` one level (2 MiB -> 512 x

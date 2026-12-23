@@ -27,8 +27,34 @@ pub(crate) unsafe fn run() {
     check(r == 0, "vspace_map_same_va_remap");
     let r = invoke_caps(f, page_map_label(), &[va, R_READWRITE, 0], &[SELF_VSPACE]);
     check(r == 0, "vspace_map_same_va_restore");
+    // seL4 X86Frame: same VSpace, different VA -> InvalidArgument(0).
     let r = invoke_caps(f, page_map_label(), &[arch::DATA_VA, R_READWRITE, 0], &[SELF_VSPACE]);
-    check(r == SE_INVALID_CAPABILITY, "vspace_map_other_va_rejected");
+    check(r == SE_INVALID_ARGUMENT, "vspace_map_other_va_rejected");
+    // Different VSpace -> InvalidCapability(1).
+    let vs_other = make_vspace();
+    check(!is_err(vs_other), "vspace_other_create_for_remap");
+    let r = invoke_caps(f, page_map_label(), &[va, R_READWRITE, 0], &[vs_other]);
+    check(r == SE_INVALID_CAPABILITY, "vspace_map_other_vspace_rejected");
+
+    // seL4 USER_TOP boundary: vaddr > USER_TOP or vaddr+size > USER_TOP is
+    // rejected with InvalidArgument(0) (user_top: x86 0x7ffffffff000,
+    // aarch64 0x7fffffffffff, riscv64 0x3ffffff000).
+    #[cfg(target_arch = "x86_64")]
+    const USER_TOP: u64 = 0x0000_7fff_ffff_f000;
+    #[cfg(target_arch = "aarch64")]
+    const USER_TOP: u64 = 0x0000_7fff_ffff_ffff;
+    #[cfg(target_arch = "riscv64")]
+    const USER_TOP: u64 = 0x0000_003f_ffff_f000;
+    let r = invoke_caps(f, page_map_label(), &[USER_TOP, R_READWRITE, 0], &[SELF_VSPACE]);
+    check(r == SE_INVALID_ARGUMENT, "vspace_map_above_user_top_rejected");
+    // The page ending exactly at USER_TOP is the last valid page (allowed by
+    // the range check; may fail on alignment/occupancy, but not InvalidArgument).
+    let last_va = if cfg!(target_arch = "aarch64") { (USER_TOP & !0xfff) - 0x1000 } else { USER_TOP - 0x1000 };
+    let f_last = make_frame();
+    check(!is_err(f_last), "vspace_last_frame_create");
+    let r = invoke_caps(f_last, page_map_label(), &[last_va, R_READWRITE, 0], &[SELF_VSPACE]);
+    check(r == 0 || r == SE_DELETE_FIRST || r == SE_FAILED_LOOKUP || r == SE_ALIGNMENT_ERROR, "vspace_map_last_page_allowed");
+    if r == 0 { let _ = invoke0(f_last, page_unmap_label()); }
 
     // 3) Unmap; the VA now faults (we just verify the unmap succeeds).
     let r = invoke0(f, page_unmap_label());

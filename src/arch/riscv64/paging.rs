@@ -385,6 +385,31 @@ pub fn attach_table(root: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
     }
 }
 
+/// Remove PageTable page `child_pa` from its parent at `level`/`vaddr`.
+pub fn detach_table(root: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
+    if root == 0 || child_pa == 0 { return false; }
+    let i2 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 21) & 0x1ff) as usize;
+    unsafe {
+        if level == 1 {
+            let e = read_entry(root, i2);
+            if e & V == 0 || e & (R | W | X) != 0 || (((e >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12) != child_pa { return false; }
+            write_entry(root, i2, 0);
+        } else {
+            let e2 = read_entry(root, i2);
+            if e2 & V == 0 || e2 & (R | W | X) != 0 { return false; }
+            let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+            if level == 2 {
+                let e = read_entry(l1, i1);
+                if e & V == 0 || e & (R | W | X) != 0 || (((e >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12) != child_pa { return false; }
+                write_entry(l1, i1, 0);
+            } else { return false; }
+        }
+        core::arch::asm!("sfence.vma", options(nomem, nostack));
+        true
+    }
+}
+
 /// Physical address of the page-table page at `level` (0=L2 root, 1=L1,
 /// 2=L0) covering `vaddr`, or None when absent / a megapage leaf stops it.
 pub fn pt_table_at(root: u64, level: u64, vaddr: u64) -> Option<u64> {

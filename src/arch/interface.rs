@@ -27,15 +27,15 @@ pub trait Arch {
     fn map_page(space: u64, vaddr: u64, paddr: u64, perms: u64);
     fn unmap_frame(space: u64, frame: u64) -> usize;
     fn unmap_va(space: u64, vaddr: u64) -> bool;
-    fn protect_va(space: u64, vaddr: u64, perms: u64) -> bool;
+    fn protect_va(space: u64, vaddr: u64, perms: u64, attrs: u64) -> bool;
     /// Map a `size`-byte Frame (PAGE, 2 MiB or 1 GiB) at `vaddr` with `perms`,
     /// installing one huge leaf when size > PAGE. Fails if the target leaf is
     /// already occupied (no implicit splitting). seL4 Page_Map for sized frames.
-    fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, size: u64) -> bool;
+    fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, attrs: u64, size: u64) -> bool;
     /// Map a device (MMIO) 4 KiB page with device memory attributes (x86 PCD /
     /// aarch64 Device-nGnRnE / riscv non-cached). Used for Frames retyped from
     /// a device untyped (seL4 device Frame Page_Map).
-    fn map_device_page(space: u64, vaddr: u64, paddr: u64, perms: u64) -> bool;
+    fn map_device_page(space: u64, vaddr: u64, paddr: u64, perms: u64, attrs: u64) -> bool;
     /// Unmap every leaf mapping that maps `frame .. frame+size` from `space`;
     /// returns the number of leaf mappings cleared (matching frame refs).
     fn unmap_frame_sized(space: u64, frame: u64, size: u64) -> usize;
@@ -56,6 +56,9 @@ pub trait Arch {
     fn pt_table_at(space: u64, level: u64, vaddr: u64) -> Option<u64>;
     /// Install a PageTable's page into the parent table at `level` for `vaddr`.
     fn attach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool;
+    /// Remove a PageTable's page from its parent table at `level` for `vaddr`
+    /// (only if the parent entry currently points to `child_pa`).
+    fn detach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool;
 
     #[allow(dead_code)] // used only on non-x86 bulk-map paths
     fn tlb_flush_all();
@@ -93,14 +96,24 @@ pub fn unmap_frame(space: u64, frame: u64) -> usize { Impl::unmap_frame(space, f
 #[inline]
 pub fn unmap_va(space: u64, vaddr: u64) -> bool { Impl::unmap_va(space, vaddr) }
 #[inline]
-pub fn protect_va(space: u64, vaddr: u64, perms: u64) -> bool { Impl::protect_va(space, vaddr, perms) }
+pub fn protect_va(space: u64, vaddr: u64, perms: u64, attrs: u64) -> bool { Impl::protect_va(space, vaddr, perms, attrs) }
 #[inline]
-pub fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, size: u64) -> bool {
-    Impl::map_page_size(space, vaddr, paddr, perms, size)
+pub fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, attrs: u64, size: u64) -> bool {
+    Impl::map_page_size(space, vaddr, paddr, perms, attrs, size)
 }
 #[inline]
-pub fn map_device_page(space: u64, vaddr: u64, paddr: u64, perms: u64) -> bool {
-    Impl::map_device_page(space, vaddr, paddr, perms)
+pub fn map_device_page(space: u64, vaddr: u64, paddr: u64, perms: u64, attrs: u64) -> bool {
+    Impl::map_device_page(space, vaddr, paddr, perms, attrs)
+}
+#[inline]
+pub fn detach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
+    Impl::detach_table(space, level, vaddr, child_pa)
+}
+/// Arch default VM attributes (seL4 `seL4_*_Default_VMAttributes`).
+#[inline]
+pub const fn default_attrs() -> u64 {
+    #[cfg(target_arch = "aarch64")] { crate::abi::vm_attr::DEFAULT }
+    #[cfg(not(target_arch = "aarch64"))] { 0 }
 }
 #[inline]
 pub fn unmap_frame_sized(space: u64, frame: u64, size: u64) -> usize {
@@ -155,40 +168,50 @@ pub fn probe_user_paddr(space: u64, vaddr: u64, write: bool) -> Option<u64> {
 /// fsr_or_code, number)` so shared code never hard-codes x86 vector numbers.
 /// Highest valid user virtual address (exclusive). seL4 USER_TOP.
 pub const fn user_top() -> u64 {
+    // seL4 `seL4_UserTop` (libsel4/sel4_arch_include/*/sel4_arch/constants.h).
     #[cfg(target_arch = "x86_64")]
-    { 0x0000_8000_0000_0000 } // 48-bit canonical lower half
+    { 0x0000_7fff_ffff_f000 } // x86_64: 0x00007ffffffff000
     #[cfg(target_arch = "aarch64")]
-    { 0x0001_0000_0000_0000 } // T0SZ=16 => 48-bit user VA (below 0x1_0000_0000_0000)
+    { 0x0000_7fff_ffff_ffff } // aarch64 (non-hypervisor): 0x00007fffffffffff
     #[cfg(target_arch = "riscv64")]
-    { 0x0000_0080_0000_0000 } // Sv39 39-bit user VA
+    { 0x0000_003f_ffff_f000 } // riscv64: 0x0000003ffffff000
 }
 
+/// Returns `(is_vm_fault, instruction_fault, fsr_or_code, exception_number)`.
+/// Field normalization follows seL4 `handleVMFault` / `handleUserLevelFault`:
+///   * x86: #PF (vector 14) -> fsr = error code; other traps -> UserException
+///     number = vector, code = error code.
+///   * aarch64: EC 0x20/0x24 (lower-EL instruction/data abort) -> VMFault with
+///     fsr = full ESR_EL1; other exceptions -> UserException number = ESR,
+///     code = 0 (c_traps.c passes `(esr, 0)`).
+///   * riscv: page/access faults are normalized to seL4's
+///     RISCVInstructionAccessFault=1 / RISCVLoadAccessFault=5 /
+///     RISCVStoreAccessFault=7; other traps -> UserException number = scause,
+///     code = 0.
 pub fn classify_fault(vector: u64, err: u64) -> (bool, bool, u64, u64) {
     #[cfg(target_arch = "x86_64")]
     {
-        // #PF (vector 14) is a VM fault; error bit 4 = instruction fetch.
         if vector == 14 { (true, err & 16 != 0, err, vector) }
         else { (false, false, err, vector) }
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // ESR_EL1.EC: 0x20/0x21 instruction abort, 0x24/0x25 data abort.
         let ec = vector & 0x3f;
-        if ec == 0x20 || ec == 0x21 || ec == 0x24 || ec == 0x25 {
-            let instr = ec == 0x20 || ec == 0x21;
-            (true, instr, err & 0xff_ffff, ec)
+        if ec == 0x20 || ec == 0x24 {
+            let instr = ec == 0x20;
+            (true, instr, err, ec)
         } else {
-            (false, false, err, ec)
+            (false, false, 0, err)
         }
     }
     #[cfg(target_arch = "riscv64")]
     {
-        // scause 12 (inst page fault), 13 (load), 15 (store/AMO) are VM faults.
         let c = vector & 0x7fff_ffff;
-        if c == 12 || c == 13 || c == 15 {
-            (true, c == 12, c, c)
-        } else {
-            (false, false, err, c)
+        match c {
+            12 | 5 => (true, false, 5, c),   // Load page/access fault
+            13 | 15 | 7 => (true, false, 7, c), // Store/AMO page/access fault
+            1 => (true, true, 1, c),         // Instruction access fault
+            _ => (false, false, 0, c),
         }
     }
 }

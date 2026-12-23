@@ -246,11 +246,66 @@ static IDLE_FPU: [SyncCell<FpuArea>; MAX_CORES] = [const { SyncCell::new(FpuArea
 static IDLE_CR3: [SyncCell<u64>; MAX_CORES] = [const { SyncCell::new(0) }; MAX_CORES];
 
 pub const MAX_DOMAINS: usize = 16;
+/// Number of domain schedule entries (seL4 `CONFIG_NUM_DOMAIN_SCHEDULES`); the
+/// last entry must remain the end marker (0).
+pub const DOMAIN_SCHEDULE_LEN: usize = crate::abi::NUM_DOMAIN_SCHEDULES;
 static SCHED_DOMAIN: [SyncCell<i16>; MAX_CORES] = [const { SyncCell::new(0) }; MAX_CORES];
-static DOMAIN_SCHEDULE: SyncCell<[u8; MAX_DOMAINS]> = SyncCell::new([0; MAX_DOMAINS]);
-static DOMAIN_SCHEDULE_LEN: SyncCell<usize> = SyncCell::new(0);
+/// Packed `(domain << 56) | duration` entries, seL4 `ksDomSchedule`.
+static DOMAIN_SCHEDULE: SyncCell<[u64; DOMAIN_SCHEDULE_LEN]> = SyncCell::new([0; DOMAIN_SCHEDULE_LEN]);
 static DOMAIN_SCHEDULE_IDX: [SyncCell<usize>; MAX_CORES] = [const { SyncCell::new(0) }; MAX_CORES];
 static DOMAIN_SCHEDULE_START: SyncCell<usize> = SyncCell::new(0);
+static DOMAIN_TIME: [SyncCell<u64>; MAX_CORES] = [const { SyncCell::new(crate::abi::DSCHED_MAX_DURATION) }; MAX_CORES];
+
+/// seL4 boot.c: `ksDomSchedule[0] = dschedule_make(0, DSCHED_MAX_DURATION)`.
+pub fn init_domain_schedule() {
+    unsafe {
+        (*DOMAIN_SCHEDULE.get())[0] = crate::abi::DSCHED_MAX_DURATION;
+        *DOMAIN_SCHEDULE_START.get() = 0;
+        for c in 0..MAX_CORES {
+            *DOMAIN_SCHEDULE_IDX[c].get() = 0;
+            *DOMAIN_TIME[c].get() = crate::abi::DSCHED_MAX_DURATION;
+            *SCHED_DOMAIN[c].get() = 0;
+        }
+    }
+}
+
+#[inline]
+pub fn dsched_make(domain: u64, duration: u64) -> u64 {
+    ((domain & 0xff) << crate::abi::DSCHED_DOMAIN_SHIFT) | (duration & crate::abi::DSCHED_MAX_DURATION)
+}
+#[inline]
+pub fn dsched_domain(entry: u64) -> u8 { (entry >> crate::abi::DSCHED_DOMAIN_SHIFT) as u8 }
+#[inline]
+pub fn dsched_duration(entry: u64) -> u64 { entry & crate::abi::DSCHED_MAX_DURATION }
+#[inline]
+pub fn dsched_is_end_marker(entry: u64) -> bool { entry == 0 }
+
+/// Read a schedule entry (for validation in `decode_domain_invocation`).
+pub fn domain_schedule_entry(index: usize) -> Option<u64> {
+    if index >= DOMAIN_SCHEDULE_LEN { return None; }
+    unsafe { Some((*DOMAIN_SCHEDULE.get())[index]) }
+}
+pub fn domain_schedule_start() -> usize {
+    unsafe { *DOMAIN_SCHEDULE_START.get() }
+}
+pub fn domain_schedule_configure(index: usize, domain: u8, duration: u64) {
+    unsafe {
+        (*DOMAIN_SCHEDULE.get())[index] = dsched_make(domain as u64, duration);
+    }
+}
+/// seL4 `invokeDomainScheduleSetStart`: end the current schedule and force an
+/// immediate switch to the new starting index on the next domain tick.
+pub fn domain_schedule_set_start(index: usize) {
+    unsafe {
+        *DOMAIN_SCHEDULE_START.get() = index;
+        for c in 0..MAX_CORES {
+            *DOMAIN_TIME[c].get() = 0;
+            // seL4: ksDomScheduleIdx = domScheduleLength - 2, so the next
+            // `nextDomain` increment lands on the end marker and wraps to start.
+            *DOMAIN_SCHEDULE_IDX[c].get() = DOMAIN_SCHEDULE_LEN - 2;
+        }
+    }
+}
 
 static AP_READY: [Pad64<core::sync::atomic::AtomicBool>; MAX_CORES] = [
     const { Pad64(core::sync::atomic::AtomicBool::new(false)) }, const { Pad64(core::sync::atomic::AtomicBool::new(false)) },
@@ -767,74 +822,55 @@ pub fn schedule() {
     }
 }
 
-/// seL4 domain schedule: array of (domain, duration) entries; each tick
-/// decrements the current entry's remaining duration and advances only when it
-/// reaches zero (audit 4.2).
-static DOMAIN_DURATION: SyncCell<[u16; MAX_DOMAINS]> = SyncCell::new([1; MAX_DOMAINS]);
-static DOMAIN_REMAIN: [SyncCell<u16>; MAX_CORES] = [const { SyncCell::new(0) }; MAX_CORES];
+/// seL4 `nextDomain`: advance to the next schedule entry (wrapping at the end
+/// marker to `ksDomScheduleStart`) and load its domain/duration.
+fn next_domain_locked(c: usize) -> bool {
+    unsafe {
+        let sched = &*DOMAIN_SCHEDULE.get();
+        let mut idx = *DOMAIN_SCHEDULE_IDX[c].get() + 1;
+        if idx >= DOMAIN_SCHEDULE_LEN || dsched_is_end_marker(sched[idx]) {
+            idx = *DOMAIN_SCHEDULE_START.get();
+        }
+        *DOMAIN_SCHEDULE_IDX[c].get() = idx;
+        let e = sched[idx];
+        let d = dsched_domain(e) as i16;
+        *DOMAIN_TIME[c].get() = dsched_duration(e);
+        let changed = d != *SCHED_DOMAIN[c].get();
+        *SCHED_DOMAIN[c].get() = d;
+        changed
+    }
+}
 
+/// Timer-tick domain accounting (seL4 MCS `timerTick`/`checkDomainTime`):
+/// ksDomainTime counts down; when it reaches 0 the next schedule entry is
+/// loaded and a reschedule is requested. Returns true when the current domain
+/// changed (the caller should preempt/reschedule).
 pub fn domain_tick() -> bool {
     let c = crate::smp::this_cpu() & (MAX_CORES - 1);
+    let _l = crate::sync::SCHED.lock();
     unsafe {
-        let len = *DOMAIN_SCHEDULE_LEN.get();
-        if len == 0 { return false; }
-        let rem = *DOMAIN_REMAIN[c].get();
-        if rem > 1 {
-            *DOMAIN_REMAIN[c].get() = rem - 1;
+        let t = &mut *DOMAIN_TIME[c].get();
+        if *t > 1 {
+            *t -= 1;
             return false;
         }
-        let start = *DOMAIN_SCHEDULE_START.get();
-        let idx = (start + *DOMAIN_SCHEDULE_IDX[c].get() + 1) % len;
-        *DOMAIN_SCHEDULE_IDX[c].get() = (idx + len - start) % len;
-        let d = (*DOMAIN_SCHEDULE.get())[idx];
-        let dur = (*DOMAIN_DURATION.get())[idx].max(1);
-        *DOMAIN_REMAIN[c].get() = dur;
-        if d as i16 == *SCHED_DOMAIN[c].get() { return false; }
-        *SCHED_DOMAIN[c].get() = d as i16;
-        true
+        *t = 0;
+        next_domain_locked(c)
     }
 }
 
-/// seL4 DomainScheduleConfigure: write entry `index` = (domain, duration).
-pub fn domain_schedule_configure(index: usize, domain: u8, duration: u64) -> bool {
+pub fn set_domain_schedule(entries: &[u64]) -> bool {
+    if entries.len() > DOMAIN_SCHEDULE_LEN { return false; }
     let _l = crate::sync::SCHED.lock();
     unsafe {
-        let len = *DOMAIN_SCHEDULE_LEN.get();
-        if len == 0 || index >= len || domain as usize >= MAX_DOMAINS { return false; }
-        if duration == 0 || duration > 0xffff { return false; }
-        (*DOMAIN_SCHEDULE.get())[index] = domain;
-        (*DOMAIN_DURATION.get())[index] = duration as u16;
-    }
-    true
-}
-
-/// seL4 DomainScheduleSetStart: next tick starts at `index`.
-pub fn domain_schedule_set_start(index: usize) -> bool {
-    let _l = crate::sync::SCHED.lock();
-    unsafe {
-        let len = *DOMAIN_SCHEDULE_LEN.get();
-        if len == 0 || index >= len { return false; }
-        *DOMAIN_SCHEDULE_START.get() = index;
-        for c in 0..MAX_CORES {
-            *DOMAIN_SCHEDULE_IDX[c].get() = index;
-            *DOMAIN_REMAIN[c].get() = 0;
-        }
-    }
-    true
-}
-
-pub fn set_domain_schedule(domains: &[u8]) -> bool {
-    if domains.len() > MAX_DOMAINS { return false; }
-    for &d in domains { if d as usize >= MAX_DOMAINS { return false; } }
-    let _l = crate::sync::SCHED.lock();
-    unsafe {
-        *DOMAIN_SCHEDULE_LEN.get() = domains.len();
-        for i in 0..domains.len() { (*DOMAIN_SCHEDULE.get())[i] = domains[i]; }
-        for i in 0..domains.len() { (*DOMAIN_DURATION.get())[i] = 1; }
+        let sched = &mut *DOMAIN_SCHEDULE.get();
+        for e in sched.iter_mut() { *e = 0; }
+        for (i, &e) in entries.iter().enumerate() { sched[i] = e; }
+        *DOMAIN_SCHEDULE_START.get() = 0;
         for c in 0..MAX_CORES {
             *DOMAIN_SCHEDULE_IDX[c].get() = 0;
-            *DOMAIN_REMAIN[c].get() = 0;
-            *SCHED_DOMAIN[c].get() = if domains.is_empty() { 0 } else { domains[0] as i16 };
+            *DOMAIN_TIME[c].get() = dsched_duration(sched[0]);
+            *SCHED_DOMAIN[c].get() = dsched_domain(sched[0]) as i16;
         }
     }
     true
@@ -851,9 +887,10 @@ pub fn task_domain_of(tid: usize) -> u8 {
     task(tid).domain
 }
 
-/// seL4 MCS `handleYield`: charge the consumed budget and postpone the current
-/// thread until its next refill (round-robin SC threads with period==0 stay
-/// runnable).
+/// seL4 MCS `handleYield`: `chargeBudget(head.rAmount)` consumes the current
+/// refill of a sporadic SC (period != 0), postponing the thread until its next
+/// refill. Round-robin SCs (budget == period, represented as period == 0) keep
+/// their budget and simply move to the back of the scheduler queue.
 pub fn yield_budget(tid: usize) {
     if !valid_tid(tid) { return; }
     let t = task_mut(tid);
@@ -1074,6 +1111,7 @@ static BOOT_CR3: AtomicU64 = AtomicU64::new(0);
 pub fn run() {
     let boot_cr3 = paging::read_cr3();
     BOOT_CR3.store(boot_cr3, Ordering::Relaxed);
+    init_domain_schedule();
     ipc::reset_eps();
     unsafe {
         for i in 0..task_count() {
@@ -1193,6 +1231,10 @@ pub fn ap_sched_init(core: usize) {
         CUR_BY_CORE[core & (MAX_CORES - 1)].0.store(0, Ordering::Relaxed);
         *IDLE_CR3[core & (MAX_CORES - 1)].get() = idle_cr3;
         *IDLE_KCTX[core & (MAX_CORES - 1)].get() = 0;
+        let c = core & (MAX_CORES - 1);
+        *DOMAIN_SCHEDULE_IDX[c].get() = *DOMAIN_SCHEDULE_IDX[0].get();
+        *DOMAIN_TIME[c].get() = *DOMAIN_TIME[0].get();
+        *SCHED_DOMAIN[c].get() = *SCHED_DOMAIN[0].get();
     }
     AP_READY[core & (MAX_CORES - 1)].0.store(true, Ordering::Relaxed);
 }
