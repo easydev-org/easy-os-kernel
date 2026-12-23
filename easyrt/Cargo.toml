@@ -10,5 +10,5 @@ path = "src/lib.rs"
 easy-abi = { path = "../abi" }
 
 [features]
-default = []
+default = ["panic-handler"]
 panic-handler = []
