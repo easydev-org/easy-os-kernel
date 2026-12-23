@@ -196,18 +196,27 @@ pub fn destroy(id: u64) -> usize {
         return n;
     }
     if frame != 0 && from_untyped {
+        // Object carved from an untyped: `frame` is its base address inside the
+        // untyped (or its own backing frame for Frame/PageTable/VSpace). Only
+        // those arch objects own a PMM-independent frame that must be unmapped;
+        // side-table objects (Endpoint/Notification/...) merely release their
+        // untyped bits.
+        let owns_frame = matches!(ty, ObjType::Frame | ObjType::PageTable | ObjType::VSpace
+            | ObjType::Frame | ObjType::Tcb | ObjType::SchedContext);
         let pages = match ty {
             ObjType::Frame => core::cmp::max(1, (dead_fsize as usize) / pmm::FRAME_SIZE),
             ObjType::Tcb => 1 + (crate::sched::KSTACK + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE,
             ObjType::SchedContext => 1,
             ObjType::Endpoint | ObjType::Notification | ObjType::Reply | ObjType::CNode
-            | ObjType::IrqHandler | ObjType::VSpace => 1,
+            | ObjType::IrqHandler => ((region_len as usize).max(1) + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE,
             _ => (region_len as usize + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE,
         };
-        for p in 0..pages {
-            crate::sched::unmap_frame_everywhere(frame + (p * pmm::FRAME_SIZE) as u64);
+        if owns_frame {
+            for p in 0..pages {
+                crate::sched::unmap_frame_everywhere(frame + (p * pmm::FRAME_SIZE) as u64);
+            }
         }
-        clear_untyped_bits_for(frame, pages);
+        if pages > 0 { clear_untyped_bits_for(frame, pages); }
     } else if frame != 0 {
         match ty {
             ObjType::Untyped => {

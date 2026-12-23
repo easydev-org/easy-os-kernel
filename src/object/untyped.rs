@@ -296,7 +296,7 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
     };
     let (ty, id, kind) = match ty {
         ObjType::Endpoint => {
-            let mut e = init_entry(ObjType::Endpoint, base, 0, true);
+            let mut e = init_entry(ObjType::Endpoint, base, 0, true); e.from_untyped = true;
             e.frame_size = 0;
             let id = take_slot(e)?;
             let i = idx(id)?;
@@ -307,15 +307,21 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             (ty, id, ObjKind::Endpoint(id))
         }
         ObjType::Notification => {
-            let id = take_slot(init_entry(ObjType::Notification, base, 0, true))?;
+            let mut e = init_entry(ObjType::Notification, base, 0, true);
+            e.mmio_len = 1u64 << NOTIFICATION_BITS;
+            let id = take_slot(e)?;
             (ty, id, ObjKind::Notification(id))
         }
         ObjType::Reply => {
-            let id = take_slot(init_entry(ObjType::Reply, base, 0, true))?;
+            let mut e = init_entry(ObjType::Reply, base, 0, true);
+            e.mmio_len = 1u64 << REPLY_BITS;
+            let id = take_slot(e)?;
             (ty, id, ObjKind::Reply(id))
         }
         ObjType::SchedContext => {
-            let id = take_slot(init_entry(ObjType::SchedContext, base, 0, true))?;
+            let mut e = init_entry(ObjType::SchedContext, base, 0, true);
+            e.mmio_len = 1u64 << (user_size as u32);
+            let id = take_slot(e)?;
             (ty, id, ObjKind::SchedContext(id, user_size as u32))
         }
         ObjType::CNode => {
@@ -328,7 +334,11 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
         }
         ObjType::Tcb => {
             // TCB: initialize the embedded CNode slots to empty and register it.
-            let id = take_slot(init_entry(ObjType::Tcb, base, 0, true))?;
+            // Entry.frame records the untyped base; the TCB kernel context and
+            // kernel stack live in the PMM-backed task slot for now (audit 4.5).
+            let mut e = init_entry(ObjType::Tcb, base, 0, true);
+            e.mmio_len = 1u64 << TCB_BITS;
+            let id = take_slot(e)?;
             (ty, id, ObjKind::Tcb(id))
         }
         ObjType::Untyped => {
