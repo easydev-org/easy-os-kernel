@@ -29,6 +29,7 @@ pub enum ObjType {
     EptPdpt,
     EptPd,
     EptPt,
+    IosSpace,
 }
 
 pub const MAX_SC_REFILL: usize = 4;
@@ -87,6 +88,9 @@ pub(crate) struct Entry {
     pub(crate) reply_to: i32,
     pub(crate) reply_seq: u64,
     pub(crate) reply_can_grant: bool,
+    /// seL4 reply chain links (`replyPrev` / `replyNext` Reply object ids).
+    pub(crate) reply_prev: u64,
+    pub(crate) reply_next: u64,
     pub(crate) cnode: *mut crate::cap::CapTable,
     pub(crate) badge: u64,
     /// Notification: bound SchedContext object id.
@@ -102,6 +106,8 @@ pub(crate) struct Entry {
     /// TCB: bound VCPU object id and EPT root object id (TCB_SetEPTRoot).
     pub(crate) tcb_vcpu: u64,
     pub(crate) tcb_ept: u64,
+    /// TCB debug name (`seL4_DebugNameThread`).
+    pub(crate) tcb_name: [u8; 16],
 }
 
 /// Fault record stored in a TCB (seL4 `seL4_Fault_t` + lookup failure).
@@ -138,9 +144,9 @@ pub(crate) const DEAD: Entry = Entry {
     sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_badge: 0, sc_sporadic: false,
     sc_max_refills: 0, sc_consumed: 0, sc_ntfn: 0, sc_refill: [(0, 0); MAX_SC_REFILL], sc_refill_n: 0,
     frame_refs: 0, frame_size: 0, is_device: false, reply_to: -1, reply_seq: 0,
-    reply_can_grant: false, cnode: core::ptr::null_mut(), badge: 0, ntfn_sc: 0,
+    reply_can_grant: false, reply_prev: 0, reply_next: 0, cnode: core::ptr::null_mut(), badge: 0, ntfn_sc: 0,
     ntfn_state: 0, ntfn_q: crate::sched::WaitQ::new(),
-    asid_base: 0, asid_used: 0, irq_active: false, tcb_vcpu: 0, tcb_ept: 0,
+    asid_base: 0, asid_used: 0, irq_active: false, tcb_vcpu: 0, tcb_ept: 0, tcb_name: [0; 16],
 };
 
 pub(crate) static OBJS: SyncCell<Option<alloc::vec::Vec<Entry>>> = SyncCell::new(None);
@@ -535,3 +541,39 @@ pub fn frame_in_ranges(ranges: &[(u64, u64)], frame: u64) -> bool {
 }
 
 pub(crate) struct VSpaceInfo { pub(crate) root: u64, pub(crate) gen: u32, pub(crate) pcid: u16, pub(crate) tlbbitmap: u64 }
+
+/// seL4 `reply_push`: link a newly created reply `new` behind `prev` in the
+/// call chain (prev.replyNext = new; new.replyPrev = prev).
+pub fn reply_chain_push(prev: u64, new: u64) -> bool {
+    let (mi, ni) = match (idx(prev), idx(new)) { (Some(a), Some(b)) => (a, b), _ => return false };
+    if !(*objs())[mi].live || (*objs())[mi].ty != ObjType::Reply { return false; }
+    if !(*objs())[ni].live || (*objs())[ni].ty != ObjType::Reply { return false; }
+    (*objs())[mi].reply_next = new;
+    (*objs())[ni].reply_prev = prev;
+    true
+}
+
+/// seL4 `break_reply_chain_at`: unlink a reply from its neighbours.
+pub fn reply_chain_break(id: u64) {
+    let i = match idx(id) { Some(i) => i, None => return };
+    if !(*objs())[i].live || (*objs())[i].ty != ObjType::Reply { return; }
+    let prev = (*objs())[i].reply_prev;
+    let next = (*objs())[i].reply_next;
+    if prev != 0 {
+        if let Some(pi) = idx(prev) { if (*objs())[pi].live && (*objs())[pi].ty == ObjType::Reply { (*objs())[pi].reply_next = 0; } }
+    }
+    if next != 0 {
+        if let Some(ni) = idx(next) { if (*objs())[ni].live && (*objs())[ni].ty == ObjType::Reply { (*objs())[ni].reply_prev = 0; } }
+    }
+    (*objs())[i].reply_prev = 0;
+    (*objs())[i].reply_next = 0;
+}
+
+/// seL4 `reply_pop`: remove the head reply of a chain and return the next link.
+pub fn reply_chain_pop(id: u64) -> u64 {
+    let i = match idx(id) { Some(i) => i, None => return 0 };
+    if !(*objs())[i].live || (*objs())[i].ty != ObjType::Reply { return 0; }
+    let next = (*objs())[i].reply_next;
+    reply_chain_break(id);
+    next
+}

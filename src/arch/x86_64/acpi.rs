@@ -51,7 +51,16 @@ static TOPO_COUNT: SyncCell<usize> = SyncCell::new(0);
 static TOPO_IDS: SyncCell<[u8; MAX_CPUS]> = SyncCell::new([0; MAX_CPUS]);
 static TOPO_LAPIC: SyncCell<u64> = SyncCell::new(0);
 
+static RSDP_PA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub fn set_rsdp_pa(rsdp: u64) { RSDP_PA.store(rsdp, core::sync::atomic::Ordering::Relaxed); }
+/// Physical address of the ACPI RSDP discovered at boot (seL4 BootInfo chunk 3).
+pub fn rsdp_pa() -> Option<u64> {
+    let v = RSDP_PA.load(core::sync::atomic::Ordering::Relaxed);
+    if v != 0 { Some(v) } else { None }
+}
+
 pub fn probe_topology(rsdp: u64) -> bool {
+    if rsdp != 0 { set_rsdp_pa(rsdp); }
     if let Some(t) = parse(rsdp) {
         unsafe {
             *TOPO_COUNT.get() = t.cpu_count.min(MAX_CPUS);

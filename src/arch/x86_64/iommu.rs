@@ -280,3 +280,15 @@ pub fn translate(root: u64, iova: u64) -> Option<(u64, u64)> {
     if e1 & R == 0 { return None; }
     Some(((e1 & ADDR_MASK) | (iova & 0xfff), e1 & PERM_MASK))
 }
+
+/// Map one 4 KiB page into the second-level table of an I/O domain (seL4
+/// `X86PageMapIO` -> IOPTE). `root` is the domain's root table PA.
+pub fn map_page_4k(root: u64, iova: u64, hpa: u64, perms: u64) -> bool {
+    if root == 0 || iova & 0xfff != 0 || hpa & 0xfff != 0 { return false; }
+    map(root, iova, hpa, 4096, perms)
+}
+
+/// True when a 4 KiB leaf exists at `iova` in the domain's second-level table.
+pub fn page_mapped(root: u64, iova: u64) -> bool {
+    translate(root, iova).is_some()
+}

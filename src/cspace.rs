@@ -202,6 +202,19 @@ pub fn mask_cap_rights(rights: Rights, cap: Cap) -> Cap {
         ObjKind::Endpoint(_) | ObjKind::Notification(_) => {
             c.rights = Rights(cap.rights.0 & rights.0);
         }
+        // seL4 Arch_maskCapRights (x86): a Frame cap's VM rights are masked by
+        // the requested rights: read is required for any access, write only
+        // with read+write; write-only or no-read yields VMKernelOnly (no access).
+        ObjKind::Frame(_) => {
+            let mut r = cap.rights;
+            if rights.contains(Rights::READ) {
+                if !cap.rights.contains(Rights::READ) { r = Rights::NONE; }
+                else if !rights.contains(Rights::WRITE) { r = Rights(r.0 & !Rights::WRITE.0); }
+            } else {
+                r = Rights::NONE;
+            }
+            c.rights = r;
+        }
         _ => {}
     }
     c

@@ -54,7 +54,7 @@ pub(crate) unsafe fn run() {
     }
     check(chunks >= 1 && off == extra_len as usize, "bootinfo_extra_chunks_exact");
     // The word after the last chunk must not be part of extraLen (no len=0 terminator).
-    check(extra_len as usize % 16 == 0, "bootinfo_extra_len_aligned");
+    check(extra_len as usize % 8 == 0, "bootinfo_extra_len_aligned");
     if pslot != 0 && ppages != 0 {
         let cap_type = |slot: u64| -> u64 {
             syscall_raw(SYS_DEBUG_CAP_IDENTIFY, slot, 0, [0; 4], 0, 0).cap

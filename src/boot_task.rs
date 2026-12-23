@@ -11,6 +11,32 @@ use crate::object;
 
 fn puts(s: &str) { crate::serial::write_str(s); }
 
+/// Root image tracking: the physical backing range and virtual range of the
+/// root task ELF image (recorded by `user::build`, consumed by grant_root_caps
+/// to expose seL4 `userImageFrames` / `userImagePaging` caps).
+static ROOT_IMG_PHYS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static ROOT_IMG_PAGES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static ROOT_IMG_VBASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static ROOT_IMG_VPAGES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Record the root task image's physical backing and virtual range.
+pub fn record_root_image(phys: u64, pages: u64, vbase: u64, vpages: u64) {
+    ROOT_IMG_PHYS.store(phys, core::sync::atomic::Ordering::Relaxed);
+    ROOT_IMG_PAGES.store(pages, core::sync::atomic::Ordering::Relaxed);
+    ROOT_IMG_VBASE.store(vbase, core::sync::atomic::Ordering::Relaxed);
+    ROOT_IMG_VPAGES.store(vpages, core::sync::atomic::Ordering::Relaxed);
+}
+pub fn root_image_phys() -> Option<(u64, u64)> {
+    let p = ROOT_IMG_PHYS.load(core::sync::atomic::Ordering::Relaxed);
+    let n = ROOT_IMG_PAGES.load(core::sync::atomic::Ordering::Relaxed);
+    if p != 0 && n != 0 { Some((p, n)) } else { None }
+}
+pub fn root_image_va() -> Option<(u64, u64)> {
+    let b = ROOT_IMG_VBASE.load(core::sync::atomic::Ordering::Relaxed);
+    let n = ROOT_IMG_VPAGES.load(core::sync::atomic::Ordering::Relaxed);
+    if b != 0 && n != 0 { Some((b, n)) } else { None }
+}
+
 /// Legacy constants kept for easyrt/ktest source compatibility; values are the
 /// seL4 initial-slot numbers.
 pub const SLOT_IRQCONTROL: usize = CAP_IRQ_CONTROL;
@@ -120,6 +146,15 @@ pub fn grant_root_caps(
     let _ = crate::sched::give_cap_at(t, CAP_ASID_CONTROL, ObjKind::AsidControl, Rights::ALL, 0);
     #[cfg(target_arch = "x86_64")]
     let _ = crate::sched::give_cap_at(t, CAP_IO_PORT_CONTROL, ObjKind::IoPortControl, Rights::ALL, 0);
+    // seL4 master_iospace_cap at CapIOSpace (slot 8) when an IOMMU exists.
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::acpi::dmar_count() > 0 {
+            if let Some(io) = object::create_iospace() {
+                let _ = crate::sched::give_cap_at(t, CAP_IO_SPACE, ObjKind::IOSpace(io), Rights::ALL, 0);
+            }
+        }
+    }
 
     // ---- InitThreadASIDPool (6) ----
     if let Some(pool) = object::create_asid_pool(0, root_cr3) {
@@ -221,10 +256,13 @@ pub fn grant_root_caps(
         [(0, 0, 0); MAX_NUM_BOOTINFO_UNTYPED_CAPS];
     let mut slot = NUM_INITIAL_CAPS as u64;
     let ram_cap = MAX_NUM_BOOTINFO_UNTYPED_CAPS - dev_page_n;
-    // seL4 hands all free memory to the root task as untypeds; easyos allocates
-    // kernel page tables / metadata from the same PMM bitmap, so keep a reserve
-    // out of the untyped region for those kernel-internal allocations.
-    const KERNEL_RESERVE_FRAMES: usize = 32768;
+    // seL4 hands all free memory to the root task as untypeds. easyos still
+    // allocates VSpace page tables, VCPU VMCS pages and kernel metadata from the
+    // PMM bitmap at runtime (until kernel objects are fully carved from untyped,
+    // audit 2.3), so keep a small explicit reserve out of the untyped region for
+    // those kernel-internal allocations: 8192 frames = 32 MiB (the static
+    // metadata pool `pmm::init_kernel_pool` is part of it).
+    const KERNEL_RESERVE_FRAMES: usize = 8192;
     if let Some((base, mut frames)) = crate::pmm::largest_free_run() {
         if frames > KERNEL_RESERVE_FRAMES { frames -= KERNEL_RESERVE_FRAMES; }
         let mut cur = (base + 0xFFF) & !0xFFF;
@@ -340,14 +378,57 @@ pub fn grant_root_caps(
     {
         let ep = extra_phys as *mut u64;
         let mut off: usize = 0;
+        // seL4 platform chunks (seL4_BootInfoHeader ids from bootinfo_types.h):
+        //   x86: ACPI RSDP (3) and TSC frequency (5);
+        //   DT platforms: FDT (6). Then our EASY_BOOTINFO_PAYLOAD (0x1000).
+        #[cfg(target_arch = "x86_64")]
+        if off + BOOTINFO_HEADER_BYTES + 40 <= BI_EXTRA_OFFSET {
+            if let Some(rsdp_pa) = crate::acpi::rsdp_pa() {
+                unsafe {
+                    *ep.add(off / 8) = 3; // SEL4_BOOTINFO_HEADER_X86_ACPI_RSDP
+                    *ep.add(off / 8 + 1) = (BOOTINFO_HEADER_BYTES + 40) as u64;
+                    let dst = (ep as *mut u8).add(off + BOOTINFO_HEADER_BYTES);
+                    let src = rsdp_pa as *const u8;
+                    for i in 0..40 { *dst.add(i) = core::ptr::read_volatile(src.add(i)); }
+                }
+                off += BOOTINFO_HEADER_BYTES + 40;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if off + BOOTINFO_HEADER_BYTES + 8 <= BI_EXTRA_OFFSET {
+            let mhz = (crate::cpu::tsc_hz() / 1_000_000) as u32;
+            unsafe {
+                *ep.add(off / 8) = 5; // SEL4_BOOTINFO_HEADER_X86_TSC_FREQ
+                *ep.add(off / 8 + 1) = (BOOTINFO_HEADER_BYTES + 8) as u64;
+                core::ptr::write_volatile((ep as *mut u8).add(off + BOOTINFO_HEADER_BYTES) as *mut u32, mhz);
+                core::ptr::write_volatile((ep as *mut u8).add(off + BOOTINFO_HEADER_BYTES + 4) as *mut u32, 0);
+            }
+            off += BOOTINFO_HEADER_BYTES + 8;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        if let Some((dtb_pa, dtb_sz)) = crate::platform::dtb_info() {
+            let sz = (dtb_sz as usize).min(BI_EXTRA_OFFSET / 2);
+            let sz8 = (sz + 7) & !7usize;
+            if dtb_pa != 0 && off + BOOTINFO_HEADER_BYTES + sz8 <= BI_EXTRA_OFFSET {
+                unsafe {
+                    *ep.add(off / 8) = 6; // SEL4_BOOTINFO_HEADER_FDT
+                    *ep.add(off / 8 + 1) = (BOOTINFO_HEADER_BYTES + sz8) as u64;
+                    let dst = (ep as *mut u8).add(off + BOOTINFO_HEADER_BYTES);
+                    let src = dtb_pa as *const u8;
+                    for i in 0..sz { *dst.add(i) = core::ptr::read_volatile(src.add(i)); }
+                    for i in sz..sz8 { *dst.add(i) = 0; }
+                }
+                off += BOOTINFO_HEADER_BYTES + sz8;
+            }
+        }
         if payload_pages != 0 {
             // header { id, len } + payload { slot, pages, size }
             unsafe {
-                *ep.add(0) = EASY_BOOTINFO_PAYLOAD;
-                *ep.add(1) = (BOOTINFO_HEADER_BYTES + 24) as u64;
-                *ep.add(2) = payload_slot;
-                *ep.add(3) = payload_pages;
-                *ep.add(4) = payload_size;
+                *ep.add(off / 8) = EASY_BOOTINFO_PAYLOAD;
+                *ep.add(off / 8 + 1) = (BOOTINFO_HEADER_BYTES + 24) as u64;
+                *ep.add(off / 8 + 2) = payload_slot;
+                *ep.add(off / 8 + 3) = payload_pages;
+                *ep.add(off / 8 + 4) = payload_size;
             }
             off += BOOTINFO_HEADER_BYTES + 24;
         }
@@ -366,21 +447,66 @@ pub fn grant_root_caps(
         extra_len = off as u64;
     }
 
+    // ---- User image frames: the root task's ELF physical pages (seL4
+    // userImageFrames). Frame caps are granted for every page of the image's
+    // backing range so the root task can remap/protect its own image.
+    // Placed in a high, dedicated slot range of the root CNode (seL4 exposes
+    // these regions wherever the boot allocator puts them; a fixed high base
+    // keeps the low slots available for the root task's own allocations).
+    let mut img_slot = 0x800usize;
+    let user_image_frames_start = img_slot as u64;
+    if let Some((phys_base, pages)) = crate::boot_task::root_image_phys() {
+        for p in 0..pages {
+            let pa = phys_base + p * 0x1000;
+            match object::create(object::ObjType::Frame) {
+                Some(fid) => {
+                    if let Some(e) = object::entry(fid) { e.frame = pa; e.from_untyped = false; e.frame_size = 4096; }
+                    let cap = Cap::new(ObjKind::Frame(fid), Rights::ALL, 0);
+                    if !crate::sched::give_cap_raw(t, img_slot, cap) { let _ = object::destroy(fid); break; }
+                    img_slot += 1;
+                }
+                None => break,
+            }
+        }
+    }
+    let user_image_frames_end = img_slot as u64;
+    // ---- User image paging structures (seL4 userImagePaging): PageTable caps
+    // for the page tables that map the image range, at each level.
+    let user_image_paging_start = img_slot as u64;
+    {
+        let root = root_cr3;
+        let mut vas: [(u64, u64); 16] = [(0, 0); 16]; // (pa, level)
+        let mut nv = 0usize;
+        let mut add_va = |pa: u64, level: u64| {
+            for k in 0..nv { if vas[k].0 == pa { return; } }
+            if nv < vas.len() { vas[nv] = (pa, level); nv += 1; }
+        };
+        if let Some((vbase, vpages)) = crate::boot_task::root_image_va() {
+            for p in 0..vpages.min(64) {
+                let va = vbase + p * 0x1000;
+                for level in 0..4u64 {
+                    if let Some(pa) = crate::arch::pt_table_at(root, level, va) { add_va(pa, level); }
+                }
+            }
+        }
+        for k in 0..nv {
+            if let Some(pid) = object::pagetable_object_by_pa(vas[k].0, vas[k].1) {
+                let cap = Cap::new(ObjKind::PageTable(pid), Rights::ALL, 0);
+                if crate::sched::give_cap_raw(t, img_slot, cap) { img_slot += 1; }
+            }
+        }
+    }
+    let user_image_paging_end = img_slot as u64;
+
     // ---- SchedControl caps: one per core ----
     let schedcontrol_start = slot;
-    let ncpus = crate::smp::online_cores().max(1);
+    let ncpus = crate::smp::MAX_CPUS; // seL4 numNodes = CONFIG_MAX_NUM_NODES
     for core in 0..ncpus.min(crate::sched::MAX_CORES) {
         if crate::sched::give_cap_at(t, slot as usize, ObjKind::SchedControl(core as u64), Rights::ALL, 0).is_some() {
             slot += 1;
         }
     }
     let schedcontrol_end = slot;
-
-    // ---- User image frames (the root task's ELF pages) ----
-    // The kernel loaded the root ELF into physical memory; provide frame caps
-    // for the image's physical pages. For simplicity we record an empty region.
-    let user_image_frames_start = slot;
-    let user_image_frames_end = slot;
 
     // ---- Write BootInfo ----
     let bi = bi_phys as *mut u64;
@@ -396,8 +522,8 @@ pub fn grant_root_caps(
         *bi.add(BI_SHARED_FRAMES + 1) = 0;
         *bi.add(BI_USER_IMAGE_FRAMES) = user_image_frames_start;
         *bi.add(BI_USER_IMAGE_FRAMES + 1) = user_image_frames_end;
-        *bi.add(BI_USER_IMAGE_PAGING) = user_image_frames_end;
-        *bi.add(BI_USER_IMAGE_PAGING + 1) = user_image_frames_end;
+        *bi.add(BI_USER_IMAGE_PAGING) = user_image_paging_start;
+        *bi.add(BI_USER_IMAGE_PAGING + 1) = user_image_paging_end;
         *bi.add(BI_IO_SPACE_CAPS) = 0;
         *bi.add(BI_IO_SPACE_CAPS + 1) = 0;
         *bi.add(BI_EXTRA_BI_PAGES) = extra_slot;

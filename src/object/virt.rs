@@ -127,3 +127,17 @@ pub fn pagetable_pa(id: u64) -> Option<u64> {
         None => None,
     }
 }
+
+/// Find the PageTable object registered for physical page `pa` at `level`, or
+/// create a borrowed one (used to expose userImagePaging caps for the root
+/// task image's page tables).
+pub fn pagetable_object_by_pa(pa: u64, level: u64) -> Option<u64> {
+    if pa == 0 { return None; }
+    for i in 0..objs().len() {
+        let e = &(*objs())[i];
+        if e.live && e.ty == ObjType::PageTable && e.frame == pa && (e.frame_size & 0x100) != 0 {
+            return Some(OBJ_ID_BASE + (i as u64) + 1);
+        }
+    }
+    create_pagetable_borrowed(pa, level)
+}

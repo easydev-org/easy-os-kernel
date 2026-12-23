@@ -189,32 +189,43 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                     return Some((id, ObjKind::Vcpu(id)));
                 }
                 OT_X86_EPT_PML4 => {
+                    // seL4 Arch_createObject(seL4_X86_EPTPML4Object): the EPT
+                    // PML4 object owns a fresh zeroed EPT root page.
+                    let root = crate::vmm::ept_create()?;
                     let mut e = init_entry(ObjType::EptPml4, base, 0, true);
-                    e.frame_size = 4096;
+                    e.frame = root; e.frame_size = 4096;
                     let id = take_slot(e)?;
                     return Some((id, ObjKind::EptPml4(id)));
                 }
                 OT_X86_EPT_PDPT => {
+                    let page = pmm::alloc_frame()?;
+                    unsafe { core::ptr::write_bytes(page as *mut u8, 0, 4096) };
                     let mut e = init_entry(ObjType::EptPdpt, base, 0, true);
-                    e.frame_size = 4096;
+                    e.frame = page; e.frame_size = 4096;
                     let id = take_slot(e)?;
                     return Some((id, ObjKind::EptPdpt(id)));
                 }
                 OT_X86_EPT_PD => {
+                    let page = pmm::alloc_frame()?;
+                    unsafe { core::ptr::write_bytes(page as *mut u8, 0, 4096) };
                     let mut e = init_entry(ObjType::EptPd, base, 0, true);
-                    e.frame_size = 4096;
+                    e.frame = page; e.frame_size = 4096;
                     let id = take_slot(e)?;
                     return Some((id, ObjKind::EptPd(id)));
                 }
                 OT_X86_EPT_PT => {
+                    let page = pmm::alloc_frame()?;
+                    unsafe { core::ptr::write_bytes(page as *mut u8, 0, 4096) };
                     let mut e = init_entry(ObjType::EptPt, base, 0, true);
-                    e.frame_size = 4096;
+                    e.frame = page; e.frame_size = 4096;
                     let id = take_slot(e)?;
                     return Some((id, ObjKind::EptPt(id)));
                 }
                 OT_X86_IO_PAGE_TABLE => {
+                    let page = pmm::alloc_frame()?;
+                    unsafe { core::ptr::write_bytes(page as *mut u8, 0, 4096) };
                     let mut e = init_entry(ObjType::IoPageTable, base, 0, true);
-                    e.frame_size = 4096;
+                    e.frame = page; e.frame_size = 4096;
                     let id = take_slot(e)?;
                     return Some((id, ObjKind::IoPageTable(id)));
                 }

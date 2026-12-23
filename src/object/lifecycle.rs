@@ -113,6 +113,18 @@ pub fn destroy(id: u64) -> usize {
                 let _ = crate::sched::kill_task(bound as usize);
             }
         }
+        if t == ObjType::IosSpace {
+            let root = (*objs())[i].frame;
+            if root != 0 { crate::vmm::iommu_destroy(root); }
+        }
+        if t == ObjType::EptPml4 {
+            let root = (*objs())[i].frame;
+            if root != 0 { crate::vmm::ept_destroy(root); (*objs())[i].frame = 0; }
+        }
+        if t == ObjType::EptPdpt || t == ObjType::EptPd || t == ObjType::EptPt {
+            let root = (*objs())[i].frame;
+            if root != 0 { crate::pmm::free_frame(root); (*objs())[i].frame = 0; }
+        }
         if t == ObjType::Vcpu {
             let h = (*objs())[i].mmio_base;
             let _ = crate::vmm::destroy(h);

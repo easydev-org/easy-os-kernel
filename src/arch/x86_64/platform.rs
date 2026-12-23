@@ -120,3 +120,6 @@ pub fn slot_irq(i: u64) -> Option<u32> {
     None
 }
 
+
+/// Boot DTB physical address/size (none on x86).
+pub fn dtb_info() -> Option<(u64, u64)> { None }

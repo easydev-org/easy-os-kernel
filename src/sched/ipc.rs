@@ -399,12 +399,15 @@ pub(crate) fn do_reply_transfer(sender: usize, reply_obj: u64, can_grant: bool) 
     if ct.call_seq != seq || ct.state != ST_BLOCKED || ct.blk_kind != BLK_REPLY {
         return None;
     }
-    // Unlink the reply.
+    // Unlink the reply and break its chain (seL4 reply_remove -> reply_pop /
+    // break_reply_chain_at).
     crate::object::reply_obj_set(reply_obj, -1, 0);
+    let _ = crate::object::reply_chain_pop(reply_obj);
     let fault_type = task_ref(caller).fault.ty;
     if fault_type == FAULT_NULL {
         do_ipc_transfer(sender, None, 0, can_grant, caller);
         let ct = task_mut(caller);
+        ct.faulting = false;
         ct.pending_reply_obj = ct.saved_reply_obj;
         ct.saved_reply_obj = 0;
         ct.blk_kind = BLK_NONE;
@@ -416,6 +419,7 @@ pub(crate) fn do_reply_transfer(sender: usize, reply_obj: u64, can_grant: bool) 
     } else {
         let restart = handle_fault_reply(caller, sender);
         let ct = task_mut(caller);
+        ct.faulting = false;
         ct.fault = crate::object::FaultInfo::null();
         ct.pending_reply_obj = ct.saved_reply_obj;
         ct.saved_reply_obj = 0;
@@ -492,7 +496,11 @@ pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
                     let ct = task_mut(thread);
                     // Nested Call: remember the reply object this thread was
                     // holding for its own caller, restore it when we resume.
-                    ct.saved_reply_obj = ct.pending_reply_obj;
+                    // seL4 reply chain: link the new reply object behind the
+                    // caller's previous reply (replyNext/replyPrev).
+                    let prev_r = ct.pending_reply_obj;
+                    if prev_r != 0 { crate::object::reply_chain_push(prev_r, reply_obj); }
+                    ct.saved_reply_obj = prev_r;
                     ct.pending_reply_obj = reply_obj;
                     ct.state = ST_BLOCKED;
                     ct.blk_kind = BLK_REPLY;
@@ -561,7 +569,9 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
                         rt.pending_reply_obj = 0;
                         rt.blk_kind = BLK_NONE;
                         let st = task_mut(sender);
-                        st.saved_reply_obj = st.pending_reply_obj;
+                        let prev_r = st.pending_reply_obj;
+                        if prev_r != 0 { crate::object::reply_chain_push(prev_r, reply_obj); }
+                        st.saved_reply_obj = prev_r;
                         st.pending_reply_obj = reply_obj;
                         crate::object::reply_obj_set(reply_obj, sender as i32, st.call_seq);
                         st.state = ST_BLOCKED;

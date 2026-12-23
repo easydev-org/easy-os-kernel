@@ -29,6 +29,10 @@ unsafe fn arch_idle_irq() {
 
 /// Soft sanity bound only (tids are `usize`; the task table grows on demand
 /// like seL4's TCB object table, bounded by memory/CSpace, not a fixed array).
+/// Hard memory-safety bound on the task table while `Task` still lives in a
+/// separate table from the TCB object (seL4 has no fixed table: a thread *is*
+/// its TCB carved from untyped). Kept as an explicit upper bound for the
+/// PMM-backed `Task` allocations; audit 4.5 model convergence target.
 pub const TASK_TABLE_HARD_LIMIT: usize = 65536;
 pub const KSTACK: usize = 32768;
 
@@ -40,6 +44,14 @@ pub const ST_FAULTED: u8 = 4;
 pub const ST_SUSPENDED: u8 = 5;
 /// seL4 ThreadState_Inactive: stopped (fault with no handler, Call without grant rights).
 pub const ST_INACTIVE: u8 = 6;
+/// seL4 ThreadState_Restart: thread must restart at its fault/restart PC on the
+/// next schedule. In this kernel synchrounous returns shortcut it, but fault
+/// replies use it explicitly so the scheduler re-enqueues the thread.
+pub const ST_RESTART: u8 = 7;
+
+/// True when a thread state is schedulable (seL4 isRunnable/isSchedulable).
+#[inline]
+pub fn is_runnable_state(s: u8) -> bool { s == ST_RUNNABLE || s == ST_RESTART }
 
 /// Blocking kind stored in Task::blk_kind.
 pub const BLK_NONE: u8 = 0;
@@ -47,6 +59,8 @@ pub const BLK_SEND: u8 = 1;
 pub const BLK_RECV: u8 = 2;
 pub const BLK_REPLY: u8 = 3;
 pub const BLK_NOTIFY: u8 = 4;
+/// A thread waiting in an endpoint send queue because it faulted (fault IPC Call).
+pub const BLK_FAULT: u8 = 5;
 
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
@@ -598,7 +612,10 @@ fn rq_pop_locked(core: usize) -> usize {
             let tid = rq.remove(best);
             *RQ_LEN[c].get() = rq.len();
             RQ_ATOMIC[c].0.store(rq.len(), Ordering::Release);
-            if tid < task_count() && task(tid).state == ST_RUNNABLE { return tid; }
+            if tid < task_count() && is_runnable_state(task(tid).state) {
+                if task(tid).state == ST_RESTART { task_mut(tid).state = ST_RUNNABLE; }
+                return tid;
+            }
         }
     }
 }
@@ -731,7 +748,7 @@ fn switch_prep_locked(next: usize, keep_prev: bool) -> Option<SwitchSet> {
     let c = me & (MAX_CORES - 1);
     let prev = cur();
     if prev == next { return None; }
-    if keep_prev && prev != 0 && task(prev).state == ST_RUNNABLE { rq_enqueue_locked(prev); }
+    if keep_prev && prev != 0 && is_runnable_state(task(prev).state) { rq_enqueue_locked(prev); }
     unsafe {
         if prev != 0 && task(prev).cr3 != 0 { crate::object::vspace_switch_out(task(prev).cr3, c); }
         CUR_BY_CORE[c].0.store(next, Ordering::Relaxed);
@@ -785,7 +802,7 @@ pub fn schedule() {
     {
         let _l = crate::sync::sched_lock();
         let prev = cur();
-        if prev != 0 && task(prev).state == ST_RUNNABLE { rq_enqueue_locked(prev); }
+        if prev != 0 && is_runnable_state(task(prev).state) { rq_enqueue_locked(prev); }
         let next = pick_next(prev);
         if next != prev {
             unsafe {
@@ -950,6 +967,15 @@ pub fn resume_task(tid: usize) -> bool {
     if !valid_tid(tid) { return false; }
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(tid);
+    if t.state == ST_BLOCKED {
+        // seL4 restart(): cancel the blocked IPC and make the thread runnable.
+        ipc::cancel_ipc_locked(tid);
+        let t = task_mut(tid);
+        t.fault = crate::object::FaultInfo::null();
+        t.state = ST_RUNNABLE;
+        rq_enqueue_locked(tid);
+        return true;
+    }
     if t.state != ST_SUSPENDED && t.state != ST_FAULTED && t.state != ST_INACTIVE { return false; }
     t.fault = crate::object::FaultInfo::null();
     t.state = ST_RUNNABLE;
@@ -983,10 +1009,10 @@ pub fn reclaim_dead() {
 pub(crate) fn possible_switch_to(target: usize) {
     let cur = cur();
     if !valid_tid(target) || target == cur { return; }
-    if task(target).state != ST_RUNNABLE { return; }
+    if !is_runnable_state(task(target).state) { return; }
     let me = crate::smp::this_cpu() as u8;
     if task(target).pref_cpu != me { rq_enqueue_locked_pub(target); return; }
-    if task(cur).state != ST_RUNNABLE || task(target).prio > task(cur).prio {
+    if !is_runnable_state(task(cur).state) || task(target).prio > task(cur).prio {
         switch_to(target, task(cur).state == ST_RUNNABLE);
     }
 }
@@ -1205,7 +1231,7 @@ pub fn run() {
 
 fn any_runnable() -> bool {
     for i in 1..task_count() {
-        if task(i).state == ST_RUNNABLE { return true; }
+        if is_runnable_state(task(i).state) { return true; }
     }
     false
 }
@@ -1213,7 +1239,7 @@ fn any_runnable() -> bool {
 fn any_pickable() -> bool {
     for i in 1..task_count() {
         let t = task(i);
-        if t.state != ST_RUNNABLE { continue; }
+        if !is_runnable_state(t.state) { continue; }
         let blocked = t.sc_period != 0 && t.sc_remaining == 0;
         if !blocked { return true; }
     }
@@ -1292,11 +1318,11 @@ pub fn deliver_user_fault(words: &[u64], vector: u64, addr: u64, rip: u64, err: 
     let tid = cur();
     if tid == 0 { return; }
     let n = words.len().min(crate::arch::TRAP_WORDS);
+    let (is_vm, instr, fsr_or_code, number) = crate::arch::classify_fault(vector, err);
     {
         let t = task_mut(tid);
         for i in 0..n { t.regs[i] = words[i]; }
         t.regs_valid = true;
-        let (is_vm, instr, fsr_or_code, number) = crate::arch::classify_fault(vector, err);
         t.fault = if is_vm {
             crate::object::FaultInfo {
                 ty: crate::abi::FAULT_VM,
@@ -1315,8 +1341,17 @@ pub fn deliver_user_fault(words: &[u64], vector: u64, addr: u64, rip: u64, err: 
         };
         t.lookup_fault = crate::error::LookupFault::none();
     }
+    // seL4 MCS: the fault path runs inside MCS_DO_IF_BUDGET (the fault handling
+    // is charged to the faulting thread's scheduling context).
+    {
+        let t = task_ref(tid);
+        if t.sc_obj != 0 { crate::object::sc_charge_consumed(t.sc_obj, 1); }
+    }
     crate::syscall::handle_fault_pub(tid);
-    schedule();
+    // seL4: after the fault is delivered the thread is blocked on reply (or
+    // Inactive when it has no fault handler), never left Runnable.
+    let (faulting, st) = { let t = task_ref(tid); (t.faulting, t.state) };
+    if faulting || st == ST_BLOCKED || st == ST_INACTIVE { schedule(); }
 }
 
 /// Preemption point for long-running kernel operations (seL4 `preemptionPoint`).
@@ -1324,4 +1359,18 @@ pub fn deliver_user_fault(words: &[u64], vector: u64, addr: u64, rip: u64, err: 
 pub fn preempt_point() {
     crate::cpu::enable_interrupts();
     for _ in 0..16 { core::hint::spin_loop(); }
+}
+
+/// seL4 `invokeSchedContext_YieldTo`: wake the target thread (if blocked) and
+/// schedule it before the caller. `lower_prio` requests dequeue/enqueue of the
+/// target at the end of its ready queue (same as seL4 when the target has
+/// lower priority than the caller).
+pub fn yield_to(caller: usize, target: usize, lower_prio: bool) {
+    let _ = lower_prio;
+    let t = task_ref(target);
+    if t.state != ST_RUNNABLE && t.state != ST_RESTART { wake_task(target); }
+    // The caller yields its timeslice; the target is enqueued and the caller is
+    // moved to the back of the run queue.
+    yield_budget(caller);
+    schedule();
 }

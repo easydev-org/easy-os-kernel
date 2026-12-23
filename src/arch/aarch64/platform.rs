@@ -79,3 +79,15 @@ pub fn slot_irq(i: u64) -> Option<u32> {
         None
     }
 }
+
+/// Boot DTB physical address and total size (seL4 BootInfo FDT chunk).
+pub fn dtb_info() -> Option<(u64, u64)> {
+    unsafe {
+        let dtb = *DTB.get();
+        if dtb == 0 { return None; }
+        let be32 = |p: *const u8| u32::from_be_bytes([*p, *p.add(1), *p.add(2), *p.add(3)]);
+        if be32(dtb as *const u8) != 0xd00d_feed { return None; }
+        let total = be32((dtb as *const u8).add(4)) as u64;
+        Some((dtb as u64, total))
+    }
+}

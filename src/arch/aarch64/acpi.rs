@@ -211,3 +211,6 @@ pub fn parse_iort() -> u64 {
     }
     0
 }
+
+/// ACPI RSDP physical address (absent on DT platforms; seL4 BootInfo chunk 3).
+pub fn rsdp_pa() -> Option<u64> { None }

@@ -33,6 +33,7 @@ fn tx_ready() -> bool {
 }
 
 pub fn write_byte(b: u8) {
+    if !crate::PRINTING { let _ = b; return; }
     while !tx_ready() {
         core::hint::spin_loop();
     }

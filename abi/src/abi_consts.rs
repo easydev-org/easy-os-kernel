@@ -309,6 +309,14 @@ pub const BI_EXTRA_OFFSET: usize = 4096;
 pub const BOOTINFO_HEADER_BYTES: usize = 16;
 pub const EASY_BOOTINFO_PAYLOAD: u64 = 0x1000;
 
+// ---- Build configuration mirrored from seL4 config.cmake ------------------
+// This kernel enables CONFIG_VTX and CONFIG_IOMMU (the VTX/IOMMU invocation
+// labels and object types below are numbered as with both options on, and
+// CONFIG_X86_64_VTX_64BIT_GUESTS for the MSR virtualization invocations).
+pub const CONFIG_VTX: bool = true;
+pub const CONFIG_IOMMU: bool = true;
+pub const CONFIG_X86_64_VTX_64BIT_GUESTS: bool = true;
+
 // ---- Invocation labels (generated from seL4 XML; MCS, SMP, VTX, IOMMU) -----
 include!("abi_invocation.rs");
 

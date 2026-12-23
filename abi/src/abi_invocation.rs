@@ -80,7 +80,9 @@ pub mod arch_labels {
     pub const INV_X86EPTPDUNMAP: u32 = 73;
     pub const INV_X86EPTPTMAP: u32 = 74;
     pub const INV_X86EPTPTUNMAP: u32 = 75;
-    pub const ARCH_LABELS_END: u32 = 75;
+    pub const INV_X86VCPUREADMSR: u32 = 76;
+    pub const INV_X86VCPUWRITEMSRS: u32 = 77;
+    pub const ARCH_LABELS_END: u32 = 77;
 }
 
 #[cfg(target_arch = "aarch64")]

@@ -9,7 +9,9 @@ unsafe fn putc_raw(c: u8) {
 }
 
 pub fn init() {}
-pub fn write_byte(b: u8) { unsafe { putc_raw(b) } }
+pub fn write_byte(b: u8) {
+    if !crate::PRINTING { let _ = b; return; }
+    #[cfg(easyos_no_printing)] { let _ = b; } unsafe { putc_raw(b) } }
 pub fn write_str(s: &str) {
     for &b in s.as_bytes() {
         if b == b'\n' { unsafe { putc_raw(b'\r') }; }

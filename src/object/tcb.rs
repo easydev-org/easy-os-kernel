@@ -663,3 +663,73 @@ pub fn ioport_range(id: u64) -> Option<(u64, u64)> {
         _ => None,
     }
 }
+
+/// Record a debug name on a TCB (`seL4_DebugNameThread`, CONFIG_PRINTING).
+pub fn tcb_set_name(tcb_id: u64, name: &[u8], len: usize) {
+    if let Some(i) = idx(tcb_id) {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb {
+            let n = len.min(15);
+            let mut buf = [0u8; 16];
+            for k in 0..n { buf[k] = name[k]; }
+            (*objs())[i].tcb_name = buf;
+        }
+    }
+}
+pub fn tcb_name(tcb_id: u64) -> [u8; 16] {
+    match idx(tcb_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => (*objs())[i].tcb_name,
+        _ => [0; 16],
+    }
+}
+
+/// Create an IOSpace object (seL4 master_iospace_cap / IOMMU DMA domain): the
+/// backing I/O page-table root is allocated by the arch IOMMU module.
+pub fn create_iospace() -> Option<u64> {
+    let root = crate::vmm::iommu_create()?;
+    let id = take_slot_obj(ObjType::IosSpace)?;
+    if let Some(i) = idx(id) {
+        (*objs())[i].frame = root;
+        (*objs())[i].mmio_len = 4096;
+    }
+    Some(id)
+}
+
+pub fn iospace_root(id: u64) -> Option<u64> {
+    match idx(id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IosSpace => {
+            let r = (*objs())[i].frame;
+            if r != 0 { Some(r) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// seL4 `lookup_vtd_context_slot`: IOSpace caps carry the PCI request id in
+/// their cap data (we store it in Cap.guard). Returns the IOMMU root PA and
+/// attaches the rid to the domain context table.
+pub fn iospace_bind_device(ios_id: u64, rid: u16) -> bool {
+    let root = match iospace_root(ios_id) { Some(r) => r, None => return false };
+    crate::vmm::iommu_attach(root, rid)
+}
+
+pub fn iospace_map(root: u64, iova: u64, hpa: u64, perms: u64) -> bool {
+    crate::vmm::iommu_map(root, iova, hpa, 4096, perms)
+}
+pub fn iospace_unmap(root: u64, iova: u64) -> bool {
+    crate::vmm::iommu_unmap(root, iova)
+}
+
+/// Physical address of an EPT table object page (PDPT/PD/PT are allocated by
+/// the kernel when the PML4 object is created; each level's table page is
+/// recorded in the object's `frame`).
+pub fn ept_table_pa(id: u64) -> Option<u64> {
+    match idx(id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::EptPml4
+            || ((*objs())[i].live && ((*objs())[i].ty == ObjType::EptPdpt
+                || (*objs())[i].ty == ObjType::EptPd || (*objs())[i].ty == ObjType::EptPt)) => {
+            let f = (*objs())[i].frame;
+            if f != 0 { Some(f) } else { None }
+        }
+        _ => None,
+    }
+}

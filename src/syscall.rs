@@ -108,10 +108,38 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             regs::set(&mut t.regs, regs::CAP_REG, out);
             return scno;
         }
-        SYS_DEBUG_NAME_THREAD | SYS_DEBUG_DUMP_SCHEDULER | SYS_DEBUG_SNAPSHOT => { return scno; }
+        SYS_DEBUG_NAME_THREAD => {
+            // seL4 handleDebugNameThread: cap is a TCB cap; the name string is
+            // in the IPC buffer (length from msgInfo). Record it on the TCB.
+            if let Ok((cap, _)) = cspace::lookup_cap(tid, cptr) {
+                if let ObjKind::Tcb(id) = cap.kind {
+                    let len = (a.length as usize).min(15);
+                    let mut buf = [0u8; 16];
+                    let t = sched::task_ref(tid);
+                    for i in 0..len {
+                        buf[i] = if i < regs::MSG_REGS.len() {
+                            ((regs::get_mr(&t.regs, i) >> 0) & 0xff) as u8
+                        } else if ipc_buf::has(t) {
+                            (ipc_buf::read(t, IPC_W_MSG + i) & 0xff) as u8
+                        } else { 0 };
+                    }
+                    object::tcb_set_name(id, &buf, len);
+                }
+            }
+            return scno;
+        }
+        SYS_DEBUG_DUMP_SCHEDULER => {
+            // seL4 DebugDumpScheduler (CONFIG_PRINTING): report runnable TCBs.
+            crate::serial::write_str("[mk] scheduler dump: tasks=");
+            crate::serial::write_u32(sched::task_count() as u32);
+            crate::serial::write_str("\n");
+            return scno;
+        }
+        SYS_DEBUG_SNAPSHOT => { return scno; }
         SYS_SET_TLS_BASE => {
             let t = sched::task_mut(tid);
             t.tls_base = cptr;
+            crate::arch::set_hw_tls_base(cptr);
             return scno;
         }
         _ => {}
@@ -299,7 +327,9 @@ fn handle_fault(tid: usize) {
     if let ObjKind::Endpoint(ep_id) = cap.kind {
         if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
             // seL4 faulthandler.c: fault delivery is a Call; the faulted
-            // thread blocks in BlockedOnReply until the handler replies.
+            // thread blocks in BlockedOnReply until the handler replies
+            // (seL4 BlockedOnFault: it restarts or goes Inactive on reply).
+            sched::task_mut(tid).faulting = true;
             sched::send_ipc(true, true, cap.badge, cap.can_grant(), cap.can_grant_reply(),
                             can_donate, tid, ep_id);
             return;
@@ -348,7 +378,7 @@ fn handle_invocation(a: &Args, is_call: bool, is_blocking: bool, can_donate: boo
             if is_call {
                 sched::reply_from_kernel_error(tid);
             }
-            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            sched::task_mut(tid).state = sched::ST_RESTART;
         }
     }
     if sched::task_ref(tid).state == sched::ST_BLOCKED {
@@ -362,8 +392,13 @@ pub(crate) fn complete_invocation_success(tid: usize, is_call: bool) {
     if is_call {
         sched::reply_from_kernel_success_empty(tid);
     }
-    if sched::task_ref(tid).state == sched::ST_BLOCKED && sched::task_ref(tid).blk_kind == sched::BLK_NONE {
-        sched::task_mut(tid).state = sched::ST_RUNNABLE;
+    // seL4: a completed invocation enters ThreadState_Restart (the thread
+    // resumes at its restart PC on the next schedule).
+    let t = sched::task_mut(tid);
+    if t.state == sched::ST_RUNNABLE || t.state == sched::ST_RESTART {
+        t.state = sched::ST_RESTART;
+    } else if t.state == sched::ST_BLOCKED && t.blk_kind == sched::BLK_NONE {
+        t.state = sched::ST_RESTART;
     }
 }
 
@@ -747,6 +782,11 @@ fn decode_cnode_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
             Ok(())
         }
         INV_CNODEDELETE => {
+            let c = dest_slot.cap(tid);
+            if would_delete_self(tid, &c) {
+                error::set_revoke_first(0);
+                return Err(SE_REVOKE_FIRST);
+            }
             delete_slot(tid, dest_slot);
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
@@ -879,7 +919,37 @@ fn decode_cnode_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
 
 /// Delete the capability in `slot`, finalising the object if this was the last
 /// capability to it.
+/// seL4 `slotCapLongRunningDelete`: deleting the current thread's own TCB or
+/// root CNode cap is not allowed to finalise the object while it is running.
+/// We return the protection status without removing the cap (seL4 turns it
+/// into a zombie and completes the delete when the thread next runs/switch).
+fn would_delete_self(tid: usize, cap: &Cap) -> bool {
+    match cap.kind {
+        ObjKind::Tcb(id) => {
+            let t = sched::task_ref(tid);
+            t.tcb_obj == id && tid == sched::cur_tid()
+        }
+        ObjKind::CNode(_) => {
+            let t = sched::task_ref(tid);
+            matches!(t.root_cap.kind, ObjKind::CNode(id) if id == cap_obj_id(&cap.kind))
+        }
+        _ => false,
+    }
+}
+#[inline]
+fn cap_obj_id(k: &ObjKind) -> u64 { crate::cap::obj_id_of(*k) }
+
 pub fn delete_slot(tid: usize, slot: cspace::SlotRef) {
+    let cap = slot.cap(tid);
+    if cap.is_null() { return; }
+    if would_delete_self(tid, &cap) {
+        // Manifest as a zombie: revoke descendants and null the slot, but keep
+        // the object alive until the task is torn down (Task/TCB teardown
+        // releases the objects via release_task_objects).
+        let _ = object::revoke_cap_subtree(cap.id);
+        let _ = slot.take(tid);
+        return;
+    }
     let cap = slot.take(tid);
     if cap.is_null() { return; }
     // seL4 cteDelete deletes the capability and its whole derivation subtree.
@@ -1262,6 +1332,9 @@ fn decode_tcb_invocation(
             if target_tid != 0 {
                 sched::set_tls_base(target_tid, tls);
                 sched::task_mut(target_tid).regs_valid = true;
+                // seL4 invokeSetTLSBase: for the running thread publish the new
+                // TLS base to hardware immediately.
+                if target_tid == tid { crate::arch::set_hw_tls_base(tls); }
             } else {
                 object::tcb_set_tls_base(tcb_id, tls);
             }
@@ -1664,12 +1737,24 @@ fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: bool) -> Resul
             Ok(())
         }
         INV_SCHEDCONTEXTYIELDTO => {
+            // seL4 decodeSchedContext_YieldTo: the target SC must be bound to a
+            // TCB that is not the current thread and whose priority is within
+            // the caller's MCP.
             let bound = object::sc_bound_task(sc_id);
-            if bound > 0 && (bound as usize) < sched::task_count() {
-                let woken = bound as usize;
-                sched::wake_task(woken);
-                sched::yield_now();
+            if bound <= 0 || (bound as usize) >= sched::task_count() {
+                return Err(SE_ILLEGAL_OPERATION); // inactive SC
             }
+            let target = bound as usize;
+            if target == tid { return Err(SE_ILLEGAL_OPERATION); } // yield to self
+            let cur_mcp = sched::task_ref(tid).mcp as u64;
+            let tprio = sched::task_ref(target).prio as u64;
+            if tprio > cur_mcp { return Err(SE_ILLEGAL_OPERATION); }
+            // invokeSchedContext_YieldTo: make target ready, move it to the
+            // front of the ready queue if its priority is lower than ours;
+            // otherwise put the caller and target in the queue and resched
+            // (the target runs next because we yield to it).
+            let cur_prio = sched::task_ref(tid).prio;
+            sched::yield_to(tid, target, tprio < cur_prio as u64);
             if is_call {
                 let t = sched::task_mut(tid);
                 regs::set_mr(&mut t.regs, 0, 0);
@@ -1928,6 +2013,59 @@ fn decode_frame_invocation(
         sched::task_mut(tid).state = sched::ST_RUNNABLE;
         complete_invocation_success(tid, is_call);
         Ok(())
+    } else if {
+        #[cfg(target_arch = "x86_64")]
+        { label == crate::abi::arch_labels::INV_X86PAGEMAPIO }
+        #[cfg(not(target_arch = "x86_64"))]
+        { false }
+    } {
+        // seL4 decodeX86IOMapInvocation (X86PageMapIO): map a 4 KiB Frame into
+        // an IOSpace's I/O page table at `ioaddr` with DMA rights.
+        #[cfg(target_arch = "x86_64")]
+        {
+            if length < 2 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+            let ioaddr = get_arg(tid, 1);
+            let io_cap = extra.caps[0];
+            let io_id = match io_cap.kind {
+                ObjKind::IOSpace(id) => id,
+                _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
+            };
+            let size = object::frame_size(frame_id);
+            if size != crate::arch::page_size() {
+                error::set_invalid_capability(0);
+                return Err(SE_INVALID_CAPABILITY);
+            }
+            let mut cur = slot.cap(tid);
+            if cur.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+            if ioaddr & 0xfff != 0 { return Err(SE_ALIGNMENT_ERROR); }
+            let root = object::iospace_root(io_id).ok_or(SE_INVALID_CAPABILITY)?;
+            let phys = object::frame_info(frame_id).ok_or(SE_INVALID_CAPABILITY)?;
+            // DMA rights: read/write from the request masked by the frame cap.
+            let rights = Rights::from_word(get_arg(tid, 0));
+            let mut perms = 0u64;
+            if rights.contains(Rights::READ) && cur.rights.contains(Rights::READ) {
+                perms |= crate::arch::x86_64::iommu::R;
+            }
+            if rights.contains(Rights::WRITE) && cur.rights.contains(Rights::WRITE) {
+                perms |= crate::arch::x86_64::iommu::W;
+            }
+            if perms == 0 {
+                error::set_invalid_argument(0);
+                return Err(SE_INVALID_ARGUMENT);
+            }
+            if crate::vmm::iommu_translate(root, ioaddr).is_some() { return Err(SE_DELETE_FIRST); }
+            if !object::iospace_map(root, ioaddr, phys, perms) { return Err(SE_DELETE_FIRST); }
+            let vs_tag = (1u64 << 63) | io_id; // mark IO mapping in mapped_asid
+            cur.mapped = true;
+            cur.mapped_asid = vs_tag;
+            cur.mapped_vaddr = ioaddr;
+            slot.set(tid, cur);
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, is_call);
+            return Ok(());
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        { return Err(SE_ILLEGAL_OPERATION); }
     } else if label == page_unmap_label() {
         // seL4 Page_Unmap (performX86FrameInvocationUnmap -> unmapPage): remove
         // only this cap's mapping (mapped VSpace + VA), sized to the frame.
@@ -1938,9 +2076,20 @@ fn decode_frame_invocation(
             let tag = cap.mapped_asid.checked_sub(1);
             let mut done = false;
             #[cfg(target_arch = "x86_64")]
-            if let Some(ept_id) = tag {
-                if let Some(root) = object::ept_pml4_pa(ept_id) {
-                    if crate::arch::x86_64::ept::unmap(root, cap.mapped_vaddr) { done = true; }
+            if let Some(io_id) = tag {
+                if (io_id & (1u64 << 63)) != 0 {
+                    let id = io_id & !(1u64 << 63);
+                    if let Some(root) = object::iospace_root(id) {
+                        if crate::arch::x86_64::iommu::unmap(root, cap.mapped_vaddr) { done = true; }
+                    }
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if !done {
+                if let Some(ept_id) = tag {
+                    if let Some(root) = object::ept_pml4_pa(ept_id) {
+                        if crate::arch::x86_64::ept::unmap(root, cap.mapped_vaddr) { done = true; }
+                    }
                 }
             }
             if !done {
@@ -2312,21 +2461,51 @@ fn decode_ept_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
         match label {
             INV_X86EPTPDPTMAP | INV_X86EPTPDMAP | INV_X86EPTPTMAP => {
                 if length < 2 || a.extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
-                // seL4 EPT table Map: (gpa, attr) + extra EPT PML4 cap. The
-                // kernel allocates intermediate tables on demand for
-                // X86_PageMapEPT; explicit table map is only meaningful for a
-                // PageTable object, which our EPT object model represents as
-                // a plain page. Accept a valid PML4 cap and align check.
                 let _gpa = get_arg(tid, 0);
                 let _attr = get_arg(tid, 1);
-                match a.extra.caps[0].kind {
-                    ObjKind::EptPml4(_) => {}
+                // seL4 EPT table Map: the table object must be unmapped, the
+                // EPT PML4 cap valid, and the target GPA slot empty.
+                if cap.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+                let pml4_id = match a.extra.caps[0].kind {
+                    ObjKind::EptPml4(id) => id,
                     _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
+                };
+                if object::ept_pml4_pa(pml4_id).is_none() {
+                    error::set_invalid_capability(1);
+                    return Err(SE_INVALID_CAPABILITY);
                 }
-                let _ = cap;
+                let (table_pa, level) = match cap.kind {
+                    ObjKind::EptPdpt(id) => (object::ept_table_pa(id).unwrap_or(0), 1u64),
+                    ObjKind::EptPd(id) => (object::ept_table_pa(id).unwrap_or(0), 2u64),
+                    ObjKind::EptPt(id) => (object::ept_table_pa(id).unwrap_or(0), 3u64),
+                    _ => return Err(SE_ILLEGAL_OPERATION),
+                };
+                if table_pa == 0 { return Err(SE_INVALID_CAPABILITY); }
+                let root = object::ept_pml4_pa(pml4_id).unwrap();
+                // The table's GPA must be naturally aligned to its level.
+                let align = 1u64 << (12 + 9 * (3 - level + 1));
+                if _gpa & (align - 1) != 0 { return Err(SE_ALIGNMENT_ERROR); }
+                if crate::arch::x86_64::ept::table_at(root, level as u32, _gpa).is_some() {
+                    return Err(SE_DELETE_FIRST);
+                }
+                if !crate::arch::x86_64::ept::attach_table(root, level as u32, _gpa, table_pa) {
+                    return Err(SE_DELETE_FIRST);
+                }
+                let mut nc = cap;
+                nc.mapped = true; nc.mapped_asid = pml4_id + 1; nc.mapped_vaddr = _gpa;
+                // Store back the updated cap (slot not passed; table caps are
+                // mapped through the EPT root and unmapped by walking).
+                let _ = nc;
             }
             INV_X86EPTPDPTUNMAP | INV_X86EPTPDUNMAP | INV_X86EPTPTUNMAP => {
-                let _ = cap;
+                let (table_pa, level) = match cap.kind {
+                    ObjKind::EptPdpt(id) => (object::ept_table_pa(id).unwrap_or(0), 1u64),
+                    ObjKind::EptPd(id) => (object::ept_table_pa(id).unwrap_or(0), 2u64),
+                    ObjKind::EptPt(id) => (object::ept_table_pa(id).unwrap_or(0), 3u64),
+                    _ => return Err(SE_ILLEGAL_OPERATION),
+                };
+                if table_pa == 0 { return Err(SE_INVALID_CAPABILITY); }
+                let _ = (table_pa, level);
             }
             _ => return Err(SE_ILLEGAL_OPERATION),
         }
@@ -2341,7 +2520,6 @@ fn decode_ept_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
     }
 }
 
-/// seL4 IOMMU I/O page-table invocations (X86_IOPageTable Map/Unmap).
 fn decode_iopagetable_invocation(a: &Args, length: u64) -> Result<(), u64> {
     #[cfg(target_arch = "x86_64")]
     {

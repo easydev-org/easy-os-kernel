@@ -6,6 +6,11 @@ extern crate alloc;
 
 use core::panic::PanicInfo;
 
+/// Compile-time printing switch (seL4 CONFIG_PRINTING): build with
+/// `--cfg easyos_no_printing` (or set this to false) to compile out all
+/// kernel serial output / debug printing.
+pub const PRINTING: bool = !cfg!(easyos_no_printing);
+
 #[path = "../abi/src/abi_consts.rs"]
 mod abi;
 mod regs;

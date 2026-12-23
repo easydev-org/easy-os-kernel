@@ -109,6 +109,23 @@ pub fn map_device_page(space: u64, vaddr: u64, paddr: u64, perms: u64, attrs: u6
 pub fn detach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
     Impl::detach_table(space, level, vaddr, child_pa)
 }
+/// Write the current thread's TLS base into the hardware register (seL4
+/// `setRegister(thread, TLS_BASE, ...)` writes the saved TCB context; for the
+/// currently running thread the arch switch/return path must publish it to
+/// hardware now: x86 FS_BASE MSR, aarch64 TPIDR_EL0, riscv tp).
+#[inline]
+pub fn set_hw_tls_base(v: u64) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let lo = v as u32; let hi = (v >> 32) as u32;
+        core::arch::asm!("wrmsr", in("ecx") 0xc000_0100u32, in("eax") lo, in("edx") hi, options(nomem, nostack));
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe { core::arch::asm!("msr tpidr_el0, {}", in(reg) v, options(nomem, nostack)); }
+    #[cfg(target_arch = "riscv64")]
+    unsafe { core::arch::asm!("mv tp, {}", in(reg) v, options(nomem, nostack)); }
+}
+
 /// Arch default VM attributes (seL4 `seL4_*_Default_VMAttributes`).
 #[inline]
 pub const fn default_attrs() -> u64 {
