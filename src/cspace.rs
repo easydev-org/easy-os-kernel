@@ -184,11 +184,10 @@ pub fn derive_cap_checked(cap: Cap, rights: Rights, new_badge: Option<u64>, pare
             if crate::object::untyped_has_children(id) { return None; }
         }
         ObjKind::IrqControl => return None,
-        // seL4 Arch_deriveCap: an unmapped PageTable cap cannot be derived
-        // (IllegalOperation); a mapped one is copied as-is. Frame caps derive as
-        // unmapped mappings (done in derive_cap()). A VSpace cap corresponds to
-        // a PML4 cap that always has an ASID assigned here, so it is derivable.
-        ObjKind::PageTable(_) => {
+        // seL4 Arch_deriveCap: an unmapped PageTable or VSpace/root cap cannot
+        // be derived (IllegalOperation); a mapped one (= ASID assigned via
+        // ASIDPoolAssign) is copied as-is. Frame caps derive as unmapped.
+        ObjKind::PageTable(_) | ObjKind::VSpace(_) => {
             if !cap.mapped { return None; }
         }
         _ => {}
@@ -250,5 +249,8 @@ pub fn update_cap_data(preserve: bool, new_data: u64, cap: Cap) -> Cap {
 /// True if `cap` is a valid CNode root (CNode cap).
 pub fn is_valid_cnode(cap: &Cap) -> bool { matches!(cap.kind, ObjKind::CNode(_)) }
 
-/// True if `cap` is a VSpace root cap.
-pub fn is_valid_vspace(cap: &Cap) -> bool { matches!(cap.kind, ObjKind::VSpace(_)) }
+/// True if `cap` is a VSpace root cap that has an ASID assigned (seL4
+/// `isValidVTableRoot`: cap must be mapped via ASIDPoolAssign).
+pub fn is_valid_vspace(cap: &Cap) -> bool {
+    matches!(cap.kind, ObjKind::VSpace(_)) && cap.mapped
+}

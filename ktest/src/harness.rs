@@ -90,6 +90,7 @@ pub(crate) mod al {
     pub const X86_PAGE_GET_ADDRESS: u32 = 50;
     pub const X86_ASID_CONTROL_MAKE_POOL: u32 = 52;
     pub const X86_ASID_POOL_ASSIGN: u32 = 53;
+    pub const ASID_POOL_ASSIGN: u32 = X86_ASID_POOL_ASSIGN;
     pub const X86_IOPORT_CONTROL_ISSUE: u32 = 54;
     pub const X86_IOPORT_IN8: u32 = 55;
     pub const X86_IOPORT_OUT8: u32 = 58;
@@ -121,6 +122,7 @@ pub(crate) mod al {
     pub const ARM_PAGE_GET_ADDRESS: u32 = 55;
     pub const ARM_ASID_CONTROL_MAKE_POOL: u32 = 56;
     pub const ARM_ASID_POOL_ASSIGN: u32 = 57;
+    pub const ASID_POOL_ASSIGN: u32 = ARM_ASID_POOL_ASSIGN;
 }
 #[cfg(target_arch = "riscv64")]
 pub(crate) mod al {
@@ -131,6 +133,7 @@ pub(crate) mod al {
     pub const RISCV_PAGE_GET_ADDRESS: u32 = 43;
     pub const RISCV_ASID_CONTROL_MAKE_POOL: u32 = 44;
     pub const RISCV_ASID_POOL_ASSIGN: u32 = 45;
+    pub const ASID_POOL_ASSIGN: u32 = RISCV_ASID_POOL_ASSIGN;
 }
 
 // ---- object types ----
@@ -787,14 +790,22 @@ pub(crate) unsafe fn make_frame() -> u64 {
     let ut = boot_untyped();
     retype(ut, OT_PAGE, 12, 1)
 }
+/// Assign an ASID from the initial ASID pool to the VSpace root cap `vs`.
+pub(crate) unsafe fn asid_pool_assign(vs: u64) -> u64 {
+    invoke_caps(ASID_POOL_SLOT, al::ASID_POOL_ASSIGN, &[], &[vs])
+}
+/// Create a VSpace root and assign it an ASID (seL4 requires ASIDPoolAssign
+/// before the root cap is usable/derivable).
 pub(crate) unsafe fn make_vspace() -> u64 {
     let ut = boot_untyped();
     // riscv64 has no distinct VSpace object type: the page-table root is
     // retyped from Untyped as a PageTable with size_bits 0 (seL4 model).
     #[cfg(target_arch = "riscv64")]
-    { retype(ut, OT_VSPACE, 0, 1) }
+    let vs = retype(ut, OT_VSPACE, 0, 1);
     #[cfg(not(target_arch = "riscv64"))]
-    { retype(ut, OT_VSPACE, 12, 1) }
+    let vs = retype(ut, OT_VSPACE, 12, 1);
+    let _ = asid_pool_assign(vs);
+    vs
 }
 pub(crate) unsafe fn make_pagetable() -> u64 {
     let ut = boot_untyped();

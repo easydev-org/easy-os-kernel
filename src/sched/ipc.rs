@@ -223,10 +223,10 @@ pub(crate) fn lookup_extra_caps(tid: usize, mi: u64) -> Result<CapXfer, (u64, u6
     for i in 0..n.min(MSG_MAX_EXTRA_CAPS) {
         let cptr = ipc_buf::read(t, IPC_W_CAPS + i);
         match cspace::lookup_cap(tid, cptr) {
-            Ok((cap, _)) => {
+            Ok((cap, slot)) => {
                 // A null capability in a slot is a valid extra-cap entry (seL4
                 // passes seL4_CapNull to mean "no capability").
-                x.push(cap);
+                x.push(cap, slot);
             }
             Err(lf) => {
                 error::set_failed_lookup(false, lf);

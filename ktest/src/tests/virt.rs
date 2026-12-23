@@ -148,6 +148,25 @@ pub(crate) unsafe fn run_vtx() {
         let r = invoke_caps(vcpu, X86_VCPU_DISABLE_IOPORT, &[0x3f8, 0x3ff], &[]);
         check(r == 0, "vtx_vcpu_disable_ioport");
 
+        // 3b) seL4 VCPU_Read/WriteVMCS whitelist + fixed bits.
+        // Unlisted control/guest fields are IllegalOperation.
+        let r = invoke_caps(vcpu, X86_VCPU_WRITE_VMCS, &[0x4006, 1], &[]);
+        check(r == SE_ILLEGAL_OPERATION, "vtx_vcpu_write_vmcs_unlisted_control");
+        let r = invoke_caps(vcpu, X86_VCPU_READ_VMCS, &[0x4006], &[]);
+        check(r == SE_ILLEGAL_OPERATION, "vtx_vcpu_read_vmcs_unlisted_control");
+        // CR0_MASK write forces the kernel-owned bits (CD|NW|reserved).
+        let r = invoke_caps(vcpu, X86_VCPU_WRITE_VMCS, &[0x6000, 0], &[]);
+        check(r == 0, "vtx_vcpu_write_cr0_mask");
+        let r = invoke_caps(vcpu, X86_VCPU_READ_VMCS, &[0x6000], &[]);
+        check(r == 0 && (cur_mr(0) & ((1 << 30) | (1 << 29))) == ((1 << 30) | (1 << 29)),
+              "vtx_vcpu_cr0_mask_kernel_owned_bits");
+        // Guest CR0 write goes through applyFixedBits (PE/PG allowed with
+        // unrestricted guest; CR0 fixed bits enforced).
+        let r = invoke_caps(vcpu, X86_VCPU_WRITE_VMCS, &[0x6800, 0x8000_0030], &[]);
+        check(r == 0, "vtx_vcpu_write_guest_cr0");
+        let r = invoke_caps(vcpu, X86_VCPU_READ_VMCS, &[0x681e], &[]);
+        check(r == 0 && cur_mr(0) == 0x1234, "vtx_vcpu_read_vmcs_after_writes");
+
         // 4) TCB_SetEPTRoot requires an EPT PML4 extra cap.
         let r = invoke_caps(tcb, X86_TCB_SET_EPT_ROOT, &[], &[ept]);
         check(r == 0, "vtx_tcb_set_ept_root");
@@ -183,6 +202,24 @@ pub(crate) unsafe fn run_vtx() {
         // Unsupported MSR -> IllegalOperation.
         let r = invoke_caps(vcpu, X86_VCPU_WRITE_MSR, &[0x1234, 0], &[]);
         check(r == SE_ILLEGAL_OPERATION, "vtx_vcpu_write_msr_bad");
+    }
+
+    // 5d) SYS_VM_ENTER ABI (vmenter.h): bind the VCPU to our own TCB and enter
+    //     with an unconfigured guest -> VM-entry failure reports msgInfo label
+    //     1 (FAULT) with MR3/MR4 = -1 (MAX) and MR0..2 echoing RIP/ppc/intinfo.
+    if !is_err(vcpu) {
+        let r = invoke_caps(vcpu, X86_VCPU_SET_TCB, &[], &[SELF_TCB]);
+        check(r == 0, "vtx_vcpu_set_tcb_self");
+        for i in 0..25 { *((ipc_buf() as *mut u64).add(IPC_W_MSG + i)) = 0; }
+        let o = syscall_raw(-32, 0, mi_new(0, 0, 0, 3),
+            [0x1000, 0, 0, 0], 0, 0);
+        note_out(o);
+        check(mi_label(o.info) == 1, "vtx_vmenter_msg_info_fault");
+        check(cur_mr(0) == 0x1000, "vtx_vmenter_mr0_guest_rip");
+        check((cur_mr(3) == u64::MAX && cur_mr(4) == u64::MAX)
+              || cur_mr(3) != 0, "vtx_vmenter_fault_reason_present");
+        // Exit length/GPA fields are at MR5/MR6 (vmenter.h ordering).
+        check(cur_mr(5) == 0, "vtx_vmenter_mr5_instruction_len");
     }
 
     // 6) Domain/IRQ global state: issuing an already-active IRQ -> RevokeFirst.

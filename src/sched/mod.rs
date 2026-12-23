@@ -1055,15 +1055,25 @@ impl Endpoint {
 #[derive(Clone, Copy)]
 pub struct CapXfer {
     pub caps: [Cap; MAX_XFER_CAPS],
+    /// seL4 excaprefs: the source slot each extra cap came from, so invocations
+    /// like ASIDPoolAssign can write the updated cap back (slot.set).
+    pub slots: [Option<crate::cspace::SlotRef>; MAX_XFER_CAPS],
     pub n: usize,
 }
 impl CapXfer {
-    pub const fn empty() -> Self { CapXfer { caps: [crate::cap::EMPTY_CAP; MAX_XFER_CAPS], n: 0 } }
-    pub fn push(&mut self, c: Cap) {
-        if self.n < MAX_XFER_CAPS { self.caps[self.n] = c; self.n += 1; }
+    pub const fn empty() -> Self {
+        CapXfer { caps: [crate::cap::EMPTY_CAP; MAX_XFER_CAPS],
+                  slots: [None; MAX_XFER_CAPS], n: 0 }
+    }
+    pub fn push(&mut self, c: Cap, slot: crate::cspace::SlotRef) {
+        if self.n < MAX_XFER_CAPS {
+            self.caps[self.n] = c;
+            self.slots[self.n] = Some(slot);
+            self.n += 1;
+        }
     }
 }
-pub const EMPTY_XFER: CapXfer = CapXfer { caps: [crate::cap::EMPTY_CAP; MAX_XFER_CAPS], n: 0 };
+pub const EMPTY_XFER: CapXfer = CapXfer { caps: [crate::cap::EMPTY_CAP; MAX_XFER_CAPS], slots: [None; MAX_XFER_CAPS], n: 0 };
 
 #[cfg(target_arch = "riscv64")]
 pub const IPC_BUF_VA: u64 = 0x23_1000_0000;

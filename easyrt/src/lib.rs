@@ -638,6 +638,19 @@ pub(crate) fn page_getaddr_label() -> u32 { arch_labels::INV_ARMPAGEGETADDRESS }
 #[cfg(target_arch = "riscv64")]
 pub(crate) fn page_getaddr_label() -> u32 { arch_labels::INV_RISCVPAGEGETADDRESS }
 
+/// `ASIDPool_Assign(vspace)`: assign an ASID from the pool (`pool` cap) to the
+/// VSpace root cap in the supplied slot; the kernel writes the updated
+/// (mapped) cap back into that slot (seL4 `performASIDPoolInvocation`).
+pub unsafe fn asid_pool_assign(pool: CPtr, vspace: CPtr) -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    let label = arch_labels::INV_X86ASIDPOOLASSIGN;
+    #[cfg(target_arch = "aarch64")]
+    let label = arch_labels::INV_ARMASIDPOOLASSIGN;
+    #[cfg(target_arch = "riscv64")]
+    let label = arch_labels::INV_RISCVASIDPOOLASSIGN;
+    invoke(pool, label, &[], &[vspace])
+}
+
 /// `IRQControl_Get(irq, root, index, depth)`
 pub unsafe fn irq_control_get(irq: u64, root: CPtr, index: u64, depth: u64) -> Result<()> {
     invoke(IRQCONTROL_SLOT, INV_IRQISSUEIRQHANDLER, &[irq, index, depth], &[root])

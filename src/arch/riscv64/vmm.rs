@@ -449,5 +449,8 @@ pub fn exit_instruction_len(_id: u64) -> Option<u64> { None }
 pub fn guest_rflags(_id: u64) -> Option<u64> { None }
 pub fn guest_cr3(_id: u64) -> Option<u64> { None }
 pub fn guest_rip(_id: u64) -> Option<u64> { None }
+pub fn guest_int_state(_id: u64) -> Option<u64> { None }
+pub fn guest_primary_controls(_id: u64) -> Option<u64> { None }
+pub fn guest_entry_int_info(_id: u64) -> Option<u64> { None }
 pub fn write_registers_from_mr(_id: u64, _tid: usize) -> bool { false }
 pub fn prepare_vmenter(_id: u64, _a: u64, _b: u64, _c: u64) {}

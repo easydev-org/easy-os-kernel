@@ -199,6 +199,10 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
     scno
 }
 
+/// libsel4/arch_include/x86/sel4/arch/vmenter.h
+const SEL4_VMENTER_RESULT_FAULT: u64 = 1;
+const SEL4_VMENTER_RESULT_NOTIF: u64 = 0;
+
 fn cap_type_word(k: ObjKind) -> u64 {
     match k {
         ObjKind::Empty => 0,                    // null_cap
@@ -237,8 +241,10 @@ fn cap_type_word(k: ObjKind) -> u64 {
         ObjKind::VSpace(_) => 3,                // riscv has no separate vspace cap
         #[cfg(target_arch = "x86_64")]
         ObjKind::Vcpu(_) => 21,                 // vcpu_cap
-        #[cfg(not(target_arch = "x86_64"))]
-        ObjKind::Vcpu(_) => 15,                 // vcpu_cap (aarch64; riscv has none)
+        #[cfg(target_arch = "aarch64")]
+        ObjKind::Vcpu(_) => 15,                 // vcpu_cap (riscv has none)
+        #[cfg(target_arch = "riscv64")]
+        ObjKind::Vcpu(_) => 0,                  // seL4 riscv has no vcpu cap type
         ObjKind::EptPml4(_) => 29,              // ept_pml4_cap
         ObjKind::EptPdpt(_) => 27,              // ept_pdpt_cap
         ObjKind::EptPd(_) => 25,                // ept_pd_cap
@@ -267,45 +273,59 @@ fn handle_vm_enter(tid: usize, vcpu_obj: u64) {
         handle_unknown_syscall(tid, SYS_VM_ENTER as u64);
         return;
     }};
+    // seL4 c_traps.c slowpath: vcpu_update_state_sysvmenter reads MR0..MR2.
     let eip = get_arg(tid, 0);
     let ppc = get_arg(tid, 1);
     let int_info = get_arg(tid, 2);
     crate::vmm::prepare_vmenter(h, eip, ppc, int_info);
-    crate::vmm::write_registers_from_mr(h, tid);
-    let reason = crate::vmm::run(h);
-    let reason = match reason { Some(r) if r != crate::vmm::VMFAIL && r != u64::MAX as u64 => r, _ => 0 };
-    let t = sched::task_mut(tid);
-    let mut n = 0u64;
-    if reason == 0 {
-        // VMENTER_RESULT_FAULT_LEN = 23 with 64-bit guests (vmenter.h).
-        let exit_reason = crate::vmm::exit_reason(h).unwrap_or(0);
-        let qual = crate::vmm::exit_qual(h).unwrap_or(0);
-        let ilen = crate::vmm::exit_instruction_len(h).unwrap_or(0);
-        let gpa = crate::vmm::fault_gpa(h).unwrap_or(0);
-        let rflags = crate::vmm::guest_rflags(h).unwrap_or(0);
-        let cr3 = crate::vmm::guest_cr3(h).unwrap_or(0);
-        let gprs: [u64; 15] = crate::vmm::read_guest_gprs(h);
-        let vals: [u64; 23] = [
-            exit_reason, qual, ilen, gpa, rflags, 0, cr3,
-            gprs[0], gprs[1], gprs[2], gprs[3], gprs[4], gprs[5], gprs[6],
-            gprs[7], gprs[8], gprs[9], gprs[10], gprs[11], gprs[12], gprs[13], gprs[14],
-            crate::vmm::guest_rip(h).unwrap_or(0),
-        ];
-        for (i, &v) in vals.iter().enumerate() {
-            if i == 0 { /* FaultReason occupies MR3 (after the 3 call MRs) per vmenter.h */ }
-            if i < 4 { regs::set_mr(&mut t.regs, i, v); }
-            else if ipc_buf::has(t) { ipc_buf::write(t, IPC_W_MSG + i, v); }
-        }
-        n = vals.len() as u64;
-        regs::set(&mut t.regs, regs::BADGE_REG, 0);
-    } else {
-        // A bound notification was signalled while the guest ran (result NOTIF):
-        // copy the 3 call MRs back and set msgInfo=0.
-        let vals = [eip, ppc, int_info];
-        for (i, &v) in vals.iter().enumerate() { regs::set_mr(&mut t.regs, i, v); }
-        n = 3;
+
+    // seL4: a pending bound-notification signal is returned BEFORE entering the
+    // guest (result NOTIF, msgInfo = 0, badge = notification badge, MR0..2 kept).
+    let tcb_id = sched::task_ref(tid).tcb_obj;
+    let bound = if tcb_id != 0 { object::tcb_bound_ntfn(tcb_id) } else { 0 };
+    if bound != 0 && object::notification_state(bound) == object::NTFN_ACTIVE {
+        let t = sched::task_mut(tid);
+        let badge = object::notification_take_active(bound).unwrap_or(0);
+        regs::set(&mut t.regs, regs::BADGE_REG, badge);
+        regs::set_mr(&mut t.regs, 0, eip);
+        regs::set_mr(&mut t.regs, 1, ppc);
+        regs::set_mr(&mut t.regs, 2, int_info);
+        regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(SEL4_VMENTER_RESULT_NOTIF, 0, 0, 3));
+        t.state = sched::ST_RUNNABLE;
+        return;
     }
-    regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, n));
+
+    let r = crate::vmm::run(h);
+    let t = sched::task_mut(tid);
+    let vmfail = matches!(r, None) || r == Some(crate::vmm::VMFAIL) || r == Some(u64::MAX);
+    // seL4 setMRs_vmexit: MR0..2 always carry guest RIP / primary controls /
+    // entry interruption-info; the fault fields follow in MR3..MR24.
+    let mut vals = [0u64; 25];
+    vals[0] = crate::vmm::guest_rip(h).unwrap_or(eip);
+    vals[1] = crate::vmm::guest_primary_controls(h).unwrap_or(ppc);
+    vals[2] = crate::vmm::guest_entry_int_info(h).unwrap_or(int_info);
+    if vmfail {
+        // seL4 handleVmEntryFail: handleVmxFault(-1, -1).
+        vals[3] = u64::MAX;
+        vals[4] = u64::MAX;
+    } else {
+        vals[3] = crate::vmm::exit_reason(h).unwrap_or(0);
+        vals[4] = crate::vmm::exit_qual(h).unwrap_or(0);
+    }
+    vals[5] = crate::vmm::exit_instruction_len(h).unwrap_or(0);
+    vals[6] = crate::vmm::fault_gpa(h).unwrap_or(0);
+    vals[7] = crate::vmm::guest_rflags(h).unwrap_or(0);
+    vals[8] = crate::vmm::guest_int_state(h).unwrap_or(0);
+    vals[9] = crate::vmm::guest_cr3(h).unwrap_or(0);
+    let gprs = crate::vmm::read_guest_gprs(h);
+    for i in 0..15 { vals[10 + i] = gprs[i]; }
+    for (i, &v) in vals.iter().enumerate() {
+        if i < 4 { regs::set_mr(&mut t.regs, i, v); }
+        else if ipc_buf::has(t) { ipc_buf::write(t, IPC_W_MSG + i, v); }
+    }
+    regs::set(&mut t.regs, regs::BADGE_REG, 0);
+    // msgInfo = SEL4_VMENTER_RESULT_FAULT (seL4 handleVmxFault).
+    regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(SEL4_VMENTER_RESULT_FAULT, 0, 0, 25));
     t.state = sched::ST_RUNNABLE;
 }
 
@@ -555,7 +575,10 @@ fn decode_invocation(
             decode_vspace_invocation(a, vs_id, length)
         }
         ObjKind::Vcpu(vcpu_id) => {
-            decode_vcpu_invocation(a, vcpu_id, length, is_call)
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            { decode_vcpu_invocation(a, vcpu_id, length, is_call) }
+            #[cfg(target_arch = "riscv64")]
+            { let _ = (vcpu_id, length, is_call); Err(SE_ILLEGAL_OPERATION) }
         }
         ObjKind::IoPortControl => {
             decode_ioport_control_invocation(a, length)
@@ -1858,10 +1881,15 @@ fn decode_asid_pool_invocation(a: &Args, pool_id: u64) -> Result<(), u64> {
     let asid = match object::asid_pool_alloc(pool_id) { Some(a) => a, None => return Err(SE_DELETE_FIRST) };
     object::vspace_set_asid(vs_id, asid);
     object::vspace_assign_pool(_root, pool_id, asid);
-    // Update the VSpace capability's mapped ASID.
+    // seL4 performASIDPoolInvocation: write the updated (mapped, ASID-bearing)
+    // VSpace cap back into the slot the extra cap was looked up from.
     let mut nc = vcap;
     nc.mapped = true;
     nc.mapped_asid = asid;
+    match extra.slots[0] {
+        Some(slot) => { slot.set(tid, nc); }
+        None => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
+    }
     sched::task_mut(tid).state = sched::ST_RUNNABLE;
     complete_invocation_success(tid, a.is_call);
     Ok(())
@@ -1938,6 +1966,13 @@ fn decode_frame_invocation(
         let rights = Rights::from_word(get_arg(tid, 1));
         let attr = get_arg(tid, 2);
         let vspace_cap = extra.caps[0];
+        // seL4 decodeX86FrameInvocation / decodeARMFrameInvocation:
+        // isValidNativeRoot(vspaceCap) — the VSpace root must have an ASID
+        // (mapped) before a frame can be mapped into it.
+        if !cspace::is_valid_vspace(&vspace_cap) {
+            error::set_invalid_capability(1);
+            return Err(SE_INVALID_CAPABILITY);
+        }
         let vs_id = match vspace_cap.kind { ObjKind::VSpace(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
         let size = object::frame_size(frame_id);
         let phys = object::frame_info(frame_id).ok_or(SE_INVALID_CAPABILITY)?;
@@ -2215,6 +2250,10 @@ fn decode_pagetable_invocation(
         // seL4 checks alignment of the table address (PageTableBits = 12).
         if vaddr & 0xfff != 0 { error::set_invalid_argument(0); return Err(SE_ALIGNMENT_ERROR); }
         let vs_cap = extra.caps[0];
+        if !cspace::is_valid_vspace(&vs_cap) {
+            error::set_invalid_capability(1);
+            return Err(SE_INVALID_CAPABILITY);
+        }
         let vs_id = match vs_cap.kind { ObjKind::VSpace(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
         let root = object::vspace_root(vs_id).ok_or(SE_INVALID_CAPABILITY)?;
         let table_pa = object::pagetable_pa(pt_id).ok_or(SE_INVALID_CAPABILITY)?;
@@ -2338,7 +2377,7 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                 };
                 // seL4 invokeSetTCB: overwrite any previous binding in both.
                 let bound = object::tcb_bound_tid(tcb_id);
-                if bound > 0 && (bound as usize) < sched::task_count() {
+                if bound >= 0 && (bound as usize) < sched::task_count() {
                     let prev = sched::task_mut(bound as usize).vcpu_obj;
                     if prev != 0 && prev != vcpu_id {
                         let _ = object::vcpu_set_tcb(prev, 0);
@@ -2452,7 +2491,11 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                     _ => return Err(SE_ILLEGAL_OPERATION),
                 };
                 let bound = object::tcb_bound_tid(tcb_id);
-                if bound > 0 && (bound as usize) < sched::task_count() {
+                if bound >= 0 && (bound as usize) < sched::task_count() {
+                    let prev = sched::task_mut(bound as usize).vcpu_obj;
+                    if prev != 0 && prev != vcpu_id {
+                        let _ = object::vcpu_set_tcb(prev, 0);
+                    }
                     sched::task_mut(bound as usize).vcpu_obj = vcpu_id;
                 }
                 object::tcb_set_vcpu(tcb_id, vcpu_id);

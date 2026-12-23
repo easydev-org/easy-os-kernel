@@ -529,9 +529,16 @@ pub fn asid_pool_find_free_slot() -> Option<u64> {
 }
 
 /// Record that an AsidPool is installed in the ASID table at its base index.
+/// The pool object itself carries its base in `asid_base`; nothing else to do.
 pub fn asid_pool_register_slot(_pool_id: u64, _base: u64) {}
 
-pub fn asid_pool_registered(_pool_id: u64) -> bool { true }
+/// seL4 `asidPool_get_cap` validity: the pool must be a live AsidPool object.
+pub fn asid_pool_registered(pool_id: u64) -> bool {
+    match idx(pool_id) {
+        Some(i) => (*objs())[i].live && (*objs())[i].ty == ObjType::AsidPool,
+        None => false,
+    }
+}
 
 pub fn asid_pool_alloc(pool_id: u64) -> Option<u64> {
     let i = idx(pool_id)?;
@@ -562,7 +569,36 @@ pub fn vspace_get_asid(vs_id: u64) -> Option<u64> {
     }
 }
 
+/// seL4 `performASIDPoolInvocation`: the pool owns `asid` (its bit is set in
+/// the pool bitmap). The VSpace root page-table has no per-ASID state beyond
+/// the VSpace object's `asid_used` field, which is set by the caller.
 pub fn vspace_assign_pool(_root: u64, _pool_id: u64, _asid: u64) {}
+
+/// seL4 `deleteASID` / `finaliseCap(VSpace)`: free the ASID in its pool
+/// (the pool is the one whose base index matches the ASID's pool slot).
+pub fn asid_pool_free(asid: u64) {
+    if asid == 0 { return; }
+    let pool_slot = (asid >> crate::abi::ASID_POOL_INDEX_BITS) as u64;
+    for i in 0..objs().len() {
+        let e = &mut (*objs())[i];
+        if !e.live || e.ty != ObjType::AsidPool { continue; }
+        if (e.asid_base >> crate::abi::ASID_POOL_INDEX_BITS) != pool_slot { continue; }
+        let bit = asid - e.asid_base;
+        if bit < (1u64 << crate::abi::ASID_POOL_INDEX_BITS) {
+            e.asid_used &= !(1u64 << bit);
+        }
+    }
+}
+
+/// seL4 `deleteASID`: free the VSpace's ASID (if any) and clear the binding.
+pub fn vspace_free_asid(vs_id: u64) {
+    if let Some(asid) = vspace_get_asid(vs_id) {
+        if asid != 0 {
+            asid_pool_free(asid);
+            vspace_set_asid(vs_id, 0);
+        }
+    }
+}
 
 pub fn create_ioport(first: u64, last: u64) -> Option<u64> {
     let id = take_slot_obj(ObjType::IrqHandler)?;

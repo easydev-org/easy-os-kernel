@@ -89,6 +89,11 @@ pub fn destroy(id: u64) -> usize {
         let dr = (*objs())[i].frame_refs;
         let dfs = (*objs())[i].frame_size;
         let is_dev = (*objs())[i].is_device;
+        // seL4 deleteASID: return the VSpace's ASID to its pool while the
+        // object entry is still live (before free_obj_slot).
+        if (*objs())[i].ty == ObjType::VSpace {
+            crate::object::vspace_free_asid(id);
+        }
         free_obj_slot(i);
         let f = (*objs())[i].frame;
         let t = (*objs())[i].ty;

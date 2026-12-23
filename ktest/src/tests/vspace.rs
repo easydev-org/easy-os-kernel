@@ -107,9 +107,53 @@ pub(crate) unsafe fn run() {
         check(r == 0 || r == SE_DELETE_FIRST, "vspace_device_frame_ro_map");
     }
 
-    // 6) ASID control / pool: assign an ASID to a VSpace.
-    let asid_pool = retype(boot_untyped(), OT_PAGE, 12, 1);
-    let _ = asid_pool;
+    // 6) seL4 ASIDPoolAssign / VSpace root semantics.
+    // An unassigned VSpace cap cannot be derived (CNode_Copy -> IllegalOperation)
+    // and cannot be installed in a TCB (TCB_Configure -> IllegalOperation).
+    let ut = boot_untyped();
+    #[cfg(target_arch = "riscv64")]
+    let vs_un = retype(ut, OT_VSPACE, 0, 1);
+    #[cfg(not(target_arch = "riscv64"))]
+    let vs_un = retype(ut, OT_VSPACE, 12, 1);
+    check(!is_err(vs_un), "asid_vspace_unassigned_retype");
+    let cp = cap_copy(vs_un, ALL_RIGHTS);
+    check(cp == SE_ILLEGAL_OPERATION, "asid_vspace_copy_unmapped_rejected");
+    let tcb_un = make_tcb();
+    check(!is_err(tcb_un), "asid_tcb_create");
+    let f_un = make_frame();
+    check(!is_err(f_un), "asid_frame_create");
+    let r = invoke_caps(tcb_un, INV_TCBCONFIGURE, &[0, 0, 0], &[SELF_CNODE, vs_un, f_un]);
+    check(r == SE_ILLEGAL_OPERATION, "asid_tcb_configure_unassigned_vspace_rejected");
+    let r = invoke_caps(f_un, page_map_label(), &[arch::TEST_VA + 0x20_0000, R_READWRITE, 0], &[vs_un]);
+    check(r == SE_INVALID_CAPABILITY, "asid_page_map_unassigned_vspace_rejected");
+
+    // ASIDPoolAssign writes the mapped cap back into the slot: afterwards the
+    // cap is derivable, mapping works, and a second assign (already mapped)
+    // returns InvalidCapability(1).
+    let r = asid_pool_assign(vs_un);
+    check(r == 0, "asid_pool_assign");
+    let r = asid_pool_assign(vs_un);
+    check(r == SE_INVALID_CAPABILITY, "asid_pool_assign_twice_rejected");
+    let cp = cap_copy(vs_un, ALL_RIGHTS);
+    check(!is_err(cp) && cp != 0, "asid_vspace_copy_mapped_ok");
+    let r = invoke_caps(f_un, page_map_label(), &[arch::TEST_VA + 0x20_0000, R_READWRITE, 0], &[vs_un]);
+    check(r == 0, "asid_page_map_assigned_vspace_ok");
+    let r = invoke_caps(tcb_un, INV_TCBCONFIGURE, &[0, 0, 0], &[SELF_CNODE, vs_un, f_un]);
+    check(r == 0, "asid_tcb_configure_assigned_vspace_ok");
+    // Delete the derived copy and the original: the last cap finalises the
+    // VSpace, returning its ASID to the pool (seL4 deleteASID).
+    let _ = cap_delete(cp);
+    let _ = cap_delete(vs_un);
+    let _ = cap_delete(tcb_un);
+    let _ = cap_delete(f_un);
+    // ASIDs are reusable: create + assign again succeeds.
+    #[cfg(target_arch = "riscv64")]
+    let vs3 = retype(ut, OT_VSPACE, 0, 1);
+    #[cfg(not(target_arch = "riscv64"))]
+    let vs3 = retype(ut, OT_VSPACE, 12, 1);
+    check(!is_err(vs3), "asid_vspace_retype_again");
+    let r = asid_pool_assign(vs3);
+    check(r == 0, "asid_pool_assign_after_reclaim");
 }
 
 #[cfg(target_arch = "x86_64")]
