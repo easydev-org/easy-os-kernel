@@ -18,7 +18,7 @@ pub use interface::map;
 pub use interface::{
     free_user_space, map_page,
     idle_halt, new_kernel_space, page_size, read_space,
-    tlb_flush_all, unmap_frame, probe_paddr, pt_table_at, attach_table, detach_table, default_attrs, set_hw_tls_base,
+    tlb_flush_all, unmap_frame, probe_paddr, pt_table_at, attach_table, detach_table, default_attrs, set_hw_tls_base, fpu_reset_current,
     counter, counter_hz,
     unmap_va, protect_va, map_page_size, map_device_page, probe_mapped_size, send_tlb_shootdown, probe_user_paddr, unmap_frame_sized, split_huge, classify_fault, user_top,
 };

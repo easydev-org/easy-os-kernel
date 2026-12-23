@@ -733,3 +733,12 @@ pub fn ept_table_pa(id: u64) -> Option<u64> {
         _ => None,
     }
 }
+
+/// Clear pending IPC state on an unbound TCB (seL4 suspend/cancelIPC).
+pub fn tcb_clear_ipc_state(tcb_id: u64) {
+    if let Some(i) = idx(tcb_id) {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb {
+            (*objs())[i].tcb_fault = FaultInfo::null();
+        }
+    }
+}

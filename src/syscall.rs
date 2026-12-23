@@ -1274,8 +1274,14 @@ fn decode_tcb_invocation(
             Ok(())
         }
         INV_TCBSUSPEND => {
-            if target_tid != 0 { sched::suspend_task(target_tid); }
-            else { object::tcb_set_entry_stack(tcb_id, 0, 0); }
+            if target_tid != 0 {
+                sched::suspend_task(target_tid);
+            } else {
+                // Unbound TCB: seL4 suspend() marks the thread Inactive and
+                // cancels any pending IPC state on the object.
+                object::tcb_set_entry_stack(tcb_id, 0, 0);
+                object::tcb_clear_ipc_state(tcb_id);
+            }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, is_call);
             Ok(())
@@ -1349,6 +1355,11 @@ fn decode_tcb_invocation(
             let flags = (object::tcb_flags(tcb_id) & !clear) | (set & TCB_FLAG_MASK);
             object::tcb_set_flags(tcb_id, flags);
             if target_tid != 0 { sched::task_mut(target_tid).fpu_disabled = (flags & TCB_FLAG_FPU_DISABLED) != 0; }
+            // seL4 invokeSetFlags: disabling the FPU releases the thread's FPU
+            // state now (fpuRelease); for the current thread reset the hardware.
+            if target_tid == tid && (flags & TCB_FLAG_FPU_DISABLED) != 0 {
+                crate::arch::fpu_reset_current();
+            }
             if is_call {
                 let ct = sched::task_mut(tid);
                 regs::set_mr(&mut ct.regs, 0, flags);

@@ -126,6 +126,22 @@ pub fn set_hw_tls_base(v: u64) {
     unsafe { core::arch::asm!("mv tp, {}", in(reg) v, options(nomem, nostack)); }
 }
 
+/// Reset the current core's FPU to the architectural default (seL4
+/// `fpuRelease`/`fpuInitState` when TCB_SetFlags sets fpuDisabled).
+#[inline]
+pub fn fpu_reset_current() {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("fninit", options(nostack));
+        let mxcsr: u32 = 0x1f80;
+        core::arch::asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack));
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("msr fpcr, {0}", "msr fpsr, {0}", in(reg) 0u64, options(nostack));
+    }
+}
+
 /// Arch default VM attributes (seL4 `seL4_*_Default_VMAttributes`).
 #[inline]
 pub const fn default_attrs() -> u64 {
