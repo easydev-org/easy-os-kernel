@@ -234,7 +234,7 @@ fn handle_yield(tid: usize) {
 /// VCPU, then copy the exit information into the message registers per
 /// libsel4/arch/x86/sel4/arch/vmenter.h.
 fn handle_vm_enter(tid: usize, vcpu_obj: u64) {
-    let h = match object::vcpu_handle(vcpu_obj) { Some(h) if h != 0 => h, _ => {
+    let h = match object::vcpu_handle(vcpu_obj) { Some(h) => h, _ => {
         // No VCPU (VTX unavailable): treat as an unknown syscall.
         handle_unknown_syscall(tid, SYS_VM_ENTER as u64);
         return;
@@ -2213,7 +2213,8 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                 }
             }
             INV_X86VCPUENABLEIOPORT | INV_X86VCPUDISABLEIOPORT => {
-                if length < 2 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+                if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
+                if label == INV_X86VCPUENABLEIOPORT && extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
                 let low = get_arg(tid, 0);
                 let high = get_arg(tid, 1);
                 if high > 0xffff || low > high { return Err(SE_INVALID_ARGUMENT); }
@@ -2229,7 +2230,6 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                     }
                 }
                 let h = object::vcpu_handle(vcpu_id).ok_or(SE_ILLEGAL_OPERATION)?;
-                if h == 0 { return Err(SE_ILLEGAL_OPERATION); }
                 let trap = label == INV_X86VCPUENABLEIOPORT;
                 if !crate::vmm::set_io_bitmap(h, low as u16, high as u16, trap) {
                     return Err(SE_ILLEGAL_OPERATION);

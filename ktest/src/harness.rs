@@ -93,6 +93,11 @@ pub(crate) mod al {
     pub const X86_VCPU_SET_TCB: u32 = 64;
     pub const X86_VCPU_READ_VMCS: u32 = 65;
     pub const X86_VCPU_WRITE_VMCS: u32 = 66;
+    pub const X86_VCPU_ENABLE_IOPORT: u32 = 67;
+    pub const X86_VCPU_DISABLE_IOPORT: u32 = 68;
+    pub const X86_VCPU_WRITE_REGISTERS: u32 = 69;
+    pub const X86_PAGE_MAP_EPT: u32 = 51;
+    pub const X86_TCB_SET_EPT_ROOT: u32 = 63;
 }
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod al {
@@ -136,6 +141,12 @@ pub(crate) const OT_PAGE_DIRECTORY: u64 = 13;
 pub(crate) const OT_HUGE_PAGE: u64 = 9;
 #[cfg(target_arch = "x86_64")]
 pub(crate) const OT_VSPACE: u64 = 8;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const OT_X86_VCPU: u64 = 15;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const OT_X86_EPT_PML4: u64 = 16;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const OT_X86_IO_PAGE_TABLE: u64 = 14;
 #[cfg(target_arch = "aarch64")]
 pub(crate) const OT_PAGE: u64 = 9;
 #[cfg(target_arch = "aarch64")]

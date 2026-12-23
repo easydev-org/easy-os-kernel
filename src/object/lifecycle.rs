@@ -115,7 +115,7 @@ pub fn destroy(id: u64) -> usize {
         }
         if t == ObjType::Vcpu {
             let h = (*objs())[i].mmio_base;
-            if h != 0 { let _ = crate::vmm::destroy(h); }
+            let _ = crate::vmm::destroy(h);
             // Unlink from any TCB still referencing this VCPU.
             for k in 0..objs().len() {
                 if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb

@@ -66,6 +66,22 @@ pub(crate) unsafe fn run() {
     let tag = call_msg(ep_ro, 0, &[1], &[]);
     check(mi_label(tag) == SE_INVALID_CAPABILITY, "cap_rights_send_ro_invalid_capability");
 
+    // Untyped revoke + reset: carve a child untyped, retype from it, revoke
+    // the child untyped cap (reclaims children, resets free index), then
+    // retype the same region again successfully.
+    let parent = boot_untyped();
+    let child = retype(parent, OT_UNTYPED, 16, 1); // 64 KiB region
+    check(!is_err(child), "cap_untyped_child_retype");
+    if !is_err(child) {
+        let e1 = retype(child, OT_ENDPOINT, 4, 1);
+        check(!is_err(e1), "cap_untyped_child_endpoint");
+        let s2 = free_slot_from(64);
+        let r = invoke_caps(SELF_CNODE, INV_CNODEREVOKE, &[child, ROOT_DEPTH], &[]);
+        check(r == 0, "cap_untyped_child_revoke");
+        let e2 = retype(child, OT_ENDPOINT, 4, 1);
+        check(!is_err(e2), "cap_untyped_child_retype_again");
+    }
+
     // Untyped: insufficient memory.
     let ut = boot_untyped();
     let r = invoke_caps(ut, INV_UNTYPEDRETYPE,

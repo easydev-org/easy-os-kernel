@@ -33,6 +33,17 @@ pub(crate) unsafe fn run() {
         &[10, 100, 0, 0, 0], &[sc]);
     check(r == 0, "virt_sched_control_configure");
 
+    // MCS budget/period are microseconds: budget > period -> RangeError.
+    let sc2 = make_sched_context(7);
+    check(!is_err(sc2), "virt_sc2_create");
+    let r = invoke_caps(sc_ctrl, INV_SCHEDCONTROLCONFIGUREFLAGS,
+        &[500_000, 100_000, 0, 0, 0], &[sc2]);
+    check(r == SE_RANGE_ERROR, "virt_sched_control_budget_gt_period");
+    // Round-robin: budget == period is accepted and kept runnable.
+    let r = invoke_caps(sc_ctrl, INV_SCHEDCONTROLCONFIGUREFLAGS,
+        &[1_000_000, 1_000_000, 0, 0, 0], &[sc2]);
+    check(r == 0, "virt_sched_control_round_robin");
+
     // DomainScheduleConfigure: seL4 domain.c validation.
     // Default boot schedule is { dschedule_make(0, DSCHED_MAX_DURATION) }; the
     // last entry is reserved as the end marker.
@@ -77,6 +88,86 @@ pub(crate) unsafe fn run() {
     check(!is_err(tcb2), "virt_bind_ntfn_tcb");
     let r = invoke_caps(tcb2, INV_TCBBINDNOTIFICATION, &[], &[ep_dummy()]);
     check(r == SE_ILLEGAL_OPERATION, "virt_bind_ntfn_wrong_type_illegal");
+
+    #[cfg(target_arch = "x86_64")]
+    run_vtx();
 }
 
 unsafe fn ep_dummy() -> u64 { make_endpoint() }
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn run_vtx() {
+    use crate::harness::al::*;
+    // 1) EPT PML4 + Frame retyped from untyped; X86_PageMapEPT maps the frame
+    //    into the EPT at a GPA with R/W/X permissions, Page_Unmap removes it.
+    let ut = boot_untyped();
+    let ept = retype(ut, OT_X86_EPT_PML4, 12, 1);
+    check(!is_err(ept), "vtx_ept_pml4_retype");
+    if is_err(ept) { return; }
+    let ept_pa = retype(ut, OT_PAGE, 12, 1);
+    check(!is_err(ept_pa), "vtx_ept_frame_retype");
+    let gpa = 0x1000u64;
+    let r = invoke_caps(ept_pa, X86_PAGE_MAP_EPT,
+        &[gpa, R_READWRITE, 0], &[ept]);
+    check(r == 0, "vtx_ept_frame_map");
+    let r = invoke0(ept_pa, page_unmap_label());
+    check(r == 0, "vtx_ept_frame_unmap");
+    let r = invoke_caps(ept_pa, X86_PAGE_MAP_EPT,
+        &[gpa, R_READWRITE, 0], &[ept]);
+    check(r == 0, "vtx_ept_frame_remap");
+
+    // 2) VCPU retype (vmm::create -> VMXON/VMCLEAR/VMPTRLD when available).
+    let vcpu = retype(ut, OT_X86_VCPU, 12, 1);
+    check(!is_err(vcpu), "vtx_vcpu_retype");
+    if !is_err(vcpu) {
+        // Write/read a guest VMCS field (guest RIP 0x681e) through the VCPU.
+        let r = invoke_caps(vcpu, X86_VCPU_WRITE_VMCS, &[0x681e, 0x1234], &[]);
+        check(r == 0, "vtx_vcpu_write_vmcs");
+        let r = invoke_caps(vcpu, X86_VCPU_READ_VMCS, &[0x681e], &[]);
+        check(r == 0 && cur_mr(0) == 0x1234, "vtx_vcpu_read_vmcs");
+        // WriteRegisters (15 GPRs: seL4 VCPUContext order).
+        let r = invoke_caps(vcpu, X86_VCPU_WRITE_REGISTERS,
+            &[0xaaaa, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], &[]);
+        check(r == 0, "vtx_vcpu_write_registers");
+        // VCPU_SetTCB requires a TCB cap (wrong cap type -> IllegalOperation).
+        let r = invoke_caps(vcpu, X86_VCPU_SET_TCB, &[], &[ep_dummy()]);
+        check(r == SE_ILLEGAL_OPERATION, "vtx_vcpu_set_tcb_wrong_type");
+        let tcb = make_tcb();
+        check(!is_err(tcb), "vtx_vcpu_tcb_create");
+
+        // 3) I/O port range: issue an IOPort cap, Enable/DisableIOPort within range.
+        let iop = free_slot_from(64);
+        let r = invoke_caps(CAP_IO_PORT_CONTROL, X86_IOPORT_CONTROL_ISSUE,
+            &[0x3f8, 0x3ff, iop, ROOT_DEPTH], &[SELF_CNODE]);
+        check(r == 0, "vtx_ioport_issue");
+        mark_slot(iop);
+        let r = invoke_caps(vcpu, X86_VCPU_ENABLE_IOPORT, &[0x3f8, 0x3ff], &[iop]);
+        check(r == 0, "vtx_vcpu_enable_ioport");
+        let r = invoke_caps(vcpu, X86_VCPU_ENABLE_IOPORT, &[0x300, 0x3ff], &[iop]);
+        check(r == SE_INVALID_ARGUMENT, "vtx_vcpu_enable_ioport_out_of_range");
+        let r = invoke_caps(vcpu, X86_VCPU_DISABLE_IOPORT, &[0x3f8, 0x3ff], &[]);
+        check(r == 0, "vtx_vcpu_disable_ioport");
+
+        // 4) TCB_SetEPTRoot requires an EPT PML4 extra cap.
+        let r = invoke_caps(tcb, X86_TCB_SET_EPT_ROOT, &[], &[ept]);
+        check(r == 0, "vtx_tcb_set_ept_root");
+        let r = invoke_caps(tcb, X86_TCB_SET_EPT_ROOT, &[], &[ep_dummy()]);
+        check(r == SE_INVALID_CAPABILITY, "vtx_tcb_set_ept_root_bad_cap");
+
+        let _ = invoke_caps(vcpu, X86_VCPU_SET_TCB, &[], &[tcb]);
+    }
+
+    // 5) IOMMU I/O page table object type can be retyped.
+    let iopt = retype(ut, OT_X86_IO_PAGE_TABLE, 12, 1);
+    check(!is_err(iopt), "vtx_io_page_table_retype");
+
+    // 6) Domain/IRQ global state: issuing an already-active IRQ -> RevokeFirst.
+    let d1 = free_slot_from(64);
+    let r = invoke_caps(IRQCONTROL_SLOT, INV_IRQISSUEIRQHANDLER, &[6, d1, ROOT_DEPTH], &[SELF_CNODE]);
+    check(r == 0, "vtx_irq_issue_6");
+    if r == 0 { mark_slot(d1); }
+    let d2 = free_slot_from(64);
+    let r = invoke_caps(IRQCONTROL_SLOT, INV_IRQISSUEIRQHANDLER, &[6, d2, ROOT_DEPTH], &[SELF_CNODE]);
+    check(r == SE_REVOKE_FIRST, "vtx_irq_issue_active_revoke_first");
+    if r == 0 { mark_slot(d2); }
+}
