@@ -712,12 +712,18 @@ pub fn exit(code: i64) -> ! {
     }
 }
 
-/// Panic handler: report then stop.
-#[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
+/// Panic hook implementation. Not installed as `#[panic_handler]` here so
+/// libraries that bring their own `#[panic_handler]` (e.g. virtio-core with
+/// `freestanding`) can be linked; use `#[panic_handler]` in the binary or
+/// enable the `panic-handler` feature for the default one.
+pub fn panic_default(_info: &core::panic::PanicInfo) -> ! {
     console_write(b"easyrt: panic\n");
     exit(127)
 }
+
+#[cfg(feature = "panic-handler")]
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! { panic_default(info) }
 
 /// Root-task / program entry macro.
 ///

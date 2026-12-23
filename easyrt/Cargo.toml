@@ -8,3 +8,7 @@ path = "src/lib.rs"
 
 [dependencies]
 easy-abi = { path = "../abi" }
+
+[features]
+default = []
+panic-handler = []
