@@ -223,29 +223,66 @@ pub fn grant_root_caps(
         }
     }
 
-    // ---- Device untypeds: platform MMIO windows as seL4 device untypeds ----
-    // seL4 boot model: a device register window is represented by an Untyped
-    // whose BootInfo descriptor carries isDevice=1; only Frames may be retyped
-    // from it. We emit one 4 KiB device untyped per distinct page covered by
-    // the platform's discovered virtio-mmio windows (platform enumeration only,
-    // no device knowledge or driver code in the kernel).
+    // ---- Device untypeds: seL4 device memory (isDevice=1), page-granular ----
+    // seL4 boot.c carves all non-RAM physical space (between reserved regions)
+    // into device untypeds. We take every non-RAM platform MMIO range (virtio
+    // windows, GIC/UART, x86 MMIO hole: LAPIC/IOAPIC/PCI ECAM/HPET/ROM) and
+    // split it into 4 KiB device untyped entries, capped at the BootInfo
+    // descriptor capacity.
     let mut dev_pages: [(u64, bool); MAX_NUM_BOOTINFO_UNTYPED_CAPS] =
         [(0, false); MAX_NUM_BOOTINFO_UNTYPED_CAPS];
+    let mut dev_bits: [u8; MAX_NUM_BOOTINFO_UNTYPED_CAPS] = [12; MAX_NUM_BOOTINFO_UNTYPED_CAPS];
     let mut dev_page_n = 0usize;
     {
-        let nslots = crate::platform::slot_count();
-        for i in 0..nslots as u64 {
-            let (b, l) = match crate::platform::slot_window(i) { Some(v) => v, None => continue };
-            if l == 0 || b == 0 { continue; }
+        // seL4 create_untypeds_for_region: device/MMIO regions become
+        // power-of-two, naturally aligned device untypeds (isDevice=1). The
+        // platform's discovered slot windows come first (page granular, so a
+        // virtio-mmio driver can retype its exact 4 KiB Frame from
+        // CAP_DEV_UNTYPED(n)), then the remaining non-RAM MMIO ranges are
+        // carved as largest-aligned chunks. Capped so the BootInfo descriptor
+        // table (230 entries) still leaves room for the RAM untypeds.
+        const MAX_DEV_UNTYPEDS: usize = 96;
+        let mut dev: [(u64, u8); MAX_NUM_BOOTINFO_UNTYPED_CAPS] = [(0, 0); MAX_NUM_BOOTINFO_UNTYPED_CAPS];
+        let mut dn = 0usize;
+        let mut add_pages = |b: u64, l: u64| {
+            if l == 0 || b == 0 { return; }
             let start = b & !0xfff;
             let end = (b + l + 0xfff) & !0xfff;
             let mut pg = start;
-            while pg < end && dev_page_n < dev_pages.len() {
+            while pg < end && dn < MAX_DEV_UNTYPEDS {
                 let mut seen = false;
-                for k in 0..dev_page_n { if dev_pages[k].0 == pg { seen = true; break; } }
-                if !seen { dev_pages[dev_page_n] = (pg, true); dev_page_n += 1; }
+                for k in 0..dn { if dev[k].0 == pg { seen = true; break; } }
+                if !seen { dev[dn] = (pg, 12); dn += 1; }
                 pg += 0x1000;
             }
+        };
+        let nslots = crate::platform::slot_count();
+        for i in 0..nslots as u64 {
+            if let Some((b, l)) = crate::platform::slot_window(i) { add_pages(b, l); }
+        }
+        let mut ranges: [(u64, u64); 8] = [(0, 0); 8];
+        let nr = crate::platform::device_ranges(&mut ranges);
+        for r in 0..nr {
+            let (b, l) = ranges[r];
+            if l == 0 || b == 0 { continue; }
+            let mut cur = b & !0xfff;
+            let end = (b + l + 0xfff) & !0xfff;
+            while cur < end && dn < MAX_DEV_UNTYPEDS {
+                let align = if cur == 0 { 1u64 << MAX_UNTYPED_BITS } else { cur & (!cur + 1) };
+                let mut size = align.min(1u64 << MAX_UNTYPED_BITS);
+                while size > (end - cur) { size >>= 1; }
+                if size < (1u64 << MIN_UNTYPED_BITS) { break; }
+                let size_bits = size.trailing_zeros() as u8;
+                let mut seen = false;
+                for k in 0..dn { if dev[k].0 == cur { seen = true; break; } }
+                if !seen { dev[dn] = (cur, size_bits); dn += 1; }
+                cur += size;
+            }
+        }
+        for k in 0..dn {
+            dev_pages[k] = (dev[k].0, true);
+            dev_bits[k] = dev[k].1;
+            dev_page_n = dn;
         }
     }
 
@@ -302,14 +339,16 @@ pub fn grant_root_caps(
     // Append the device untypeds (isDevice=1) to the same untyped range.
     for k in 0..dev_page_n {
         let pg = dev_pages[k].0;
-        if let Some(uid) = object::create_device_untyped(pg, 0x1000) {
-            if let Some(e) = object::entry(uid) { e.mmio_len = 0x1000; }
+        let bits = dev_bits[k];
+        let size = 1u64 << bits;
+        if let Some(uid) = object::create_device_untyped(pg, size) {
+            if let Some(e) = object::entry(uid) { e.mmio_len = size; }
             let mut cap = Cap::new(ObjKind::Untyped(uid), Rights::ALL, 0);
-            cap.block_size = 12;
+            cap.block_size = bits;
             cap.free_index = 0;
             cap.is_device = true;
             if crate::sched::give_cap_raw(t, slot as usize, cap) {
-                untyped_list[untyped_count] = (pg, 12, 1);
+                untyped_list[untyped_count] = (pg, bits, 1);
                 untyped_count += 1;
                 slot += 1;
             } else {

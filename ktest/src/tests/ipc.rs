@@ -108,6 +108,15 @@ pub(crate) unsafe fn run() {
     while SHARED_BUF[7] == 0 && spins < 1_000_000 { sys_yield(); spins += 1; }
     check(SHARED_BUF[7] == 1 && SHARED_BUF[6] == 0xCAFE, "ipc_ntfn_badge_delivered");
 
+    // 4b) TCB_Resume on a thread blocked on receive cancels the IPC and makes
+    // it runnable again (seL4 restart()).
+    let tcb_resume = make_tcb();
+    check(!is_err(tcb_resume), "ipc_resume_tcb_create");
+    let r = invoke_caps(tcb_resume, INV_TCBCONFIGURE, &[0, 0, IPC_BUF_VA + 9 * 0x1000], &[SELF_CNODE, SELF_VSPACE, IPCBUFFER_SLOT]);
+    check(r == 0, "ipc_resume_tcb_configure");
+    let r = invoke_caps(tcb_resume, INV_TCBRESUME, &[], &[]);
+    check(r == 0, "ipc_resume_suspended");
+
     // 5) NBWait on an unsignalled notification returns immediately with no badge.
     let nf2 = make_notification();
     check(!is_err(nf2), "ipc_ntfn2_create");

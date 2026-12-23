@@ -31,6 +31,9 @@ pub(crate) const SYS_DEBUG_PUT_CHAR: i64 = -12;
 pub(crate) const SYS_DEBUG_HALT: i64 = -14;
 pub(crate) const SYS_DEBUG_CAP_IDENTIFY: i64 = -15;
 pub(crate) const SYS_DEBUG_GET_THREAD_AFFINITY: i64 = -19;
+pub(crate) const SYS_DEBUG_DUMP_SCHEDULER: i64 = -13;
+pub(crate) const SYS_DEBUG_SNAPSHOT: i64 = -16;
+pub(crate) const SYS_DEBUG_NAME_THREAD: i64 = -17;
 pub(crate) const SYS_SET_TLS_BASE: i64 = -33;
 
 // ---- invocation labels (seL4 XML, MCS/SMP/VTX/IOMMU) ----
@@ -98,6 +101,15 @@ pub(crate) mod al {
     pub const X86_VCPU_WRITE_REGISTERS: u32 = 69;
     pub const X86_PAGE_MAP_EPT: u32 = 51;
     pub const X86_TCB_SET_EPT_ROOT: u32 = 63;
+    pub const X86_EPTPDPT_MAP: u32 = 70;
+    pub const X86_EPTPDPT_UNMAP: u32 = 71;
+    pub const X86_EPTPD_MAP: u32 = 72;
+    pub const X86_EPTPD_UNMAP: u32 = 73;
+    pub const X86_EPTPT_MAP: u32 = 74;
+    pub const X86_EPTPT_UNMAP: u32 = 75;
+    pub const X86_VCPU_READ_MSR: u32 = 76;
+    pub const X86_VCPU_WRITE_MSR: u32 = 77;
+    pub const X86_PAGE_MAP_IO: u32 = 49;
 }
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod al {
@@ -147,6 +159,12 @@ pub(crate) const OT_X86_VCPU: u64 = 15;
 pub(crate) const OT_X86_EPT_PML4: u64 = 16;
 #[cfg(target_arch = "x86_64")]
 pub(crate) const OT_X86_IO_PAGE_TABLE: u64 = 14;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const OT_X86_EPT_PDPT: u64 = 17;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const OT_X86_EPT_PD: u64 = 18;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const OT_X86_EPT_PT: u64 = 19;
 #[cfg(target_arch = "aarch64")]
 pub(crate) const OT_PAGE: u64 = 9;
 #[cfg(target_arch = "aarch64")]

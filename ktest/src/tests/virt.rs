@@ -161,6 +161,30 @@ pub(crate) unsafe fn run_vtx() {
     let iopt = retype(ut, OT_X86_IO_PAGE_TABLE, 12, 1);
     check(!is_err(iopt), "vtx_io_page_table_retype");
 
+    // 5b) EPT PDPT/PD/PT table objects: retype and map a PDPT into the EPT PML4
+    //     at GPA 0 (the PML4 index 0 covers 512 GiB, naturally aligned).
+    let pdpt = retype(ut, OT_X86_EPT_PDPT, 12, 1);
+    check(!is_err(pdpt), "vtx_ept_pdpt_retype");
+    if !is_err(pdpt) && !is_err(ept) {
+        // PML4 index 1 => GPA 512 GiB (naturally aligned to a PDPT slot).
+        let r = invoke_caps(pdpt, X86_EPTPDPT_MAP, &[1u64 << 39, 0], &[ept]);
+        check(r == 0, "vtx_ept_pdpt_map");
+        let r = invoke_caps(pdpt, X86_EPTPDPT_UNMAP, &[], &[]);
+        check(r == 0, "vtx_ept_pdpt_unmap");
+    }
+
+    // 5c) VCPU ReadMSR / WriteMSR are only defined for 64-bit guests; a valid
+    //     VCPU accepts LSTAR and returns the value.
+    if !is_err(vcpu) {
+        let r = invoke_caps(vcpu, X86_VCPU_WRITE_MSR, &[0xc000_0082, 0xdead_beef], &[]);
+        check(r == 0, "vtx_vcpu_write_msr");
+        let r = invoke_caps(vcpu, X86_VCPU_READ_MSR, &[0xc000_0082], &[]);
+        check(r == 0, "vtx_vcpu_read_msr");
+        // Unsupported MSR -> IllegalOperation.
+        let r = invoke_caps(vcpu, X86_VCPU_WRITE_MSR, &[0x1234, 0], &[]);
+        check(r == SE_ILLEGAL_OPERATION, "vtx_vcpu_write_msr_bad");
+    }
+
     // 6) Domain/IRQ global state: issuing an already-active IRQ -> RevokeFirst.
     let d1 = free_slot_from(64);
     let r = invoke_caps(IRQCONTROL_SLOT, INV_IRQISSUEIRQHANDLER, &[6, d1, ROOT_DEPTH], &[SELF_CNODE]);

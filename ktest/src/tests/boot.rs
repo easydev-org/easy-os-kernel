@@ -55,6 +55,31 @@ pub(crate) unsafe fn run() {
     check(chunks >= 1 && off == extra_len as usize, "bootinfo_extra_chunks_exact");
     // The word after the last chunk must not be part of extraLen (no len=0 terminator).
     check(extra_len as usize % 8 == 0, "bootinfo_extra_len_aligned");
+    // seL4 platform chunks are present on x86 (ACPI RSDP id 3 + TSC freq id 5).
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut seen_rsdp = false; let mut seen_tsc = false; let mut o2 = 0usize;
+        while o2 + 16 <= extra_len as usize {
+            let id = *xp.add(o2 / 8);
+            let len = *xp.add(o2 / 8 + 1) as usize;
+            if len < 16 || o2 + len > extra_len as usize { break; }
+            if id == 3 { seen_rsdp = true; }
+            if id == 5 { seen_tsc = true; }
+            o2 += len;
+        }
+        check(seen_rsdp, "bootinfo_extra_acpi_rsdp");
+        check(seen_tsc, "bootinfo_extra_tsc_freq");
+    }
+    // userImageFrames: the root task's image pages are exposed as Frame caps.
+    let uif_s = bi(BI_USER_IMAGE_FRAMES);
+    let uif_e = bi(BI_USER_IMAGE_FRAMES + 1);
+    check(uif_e > uif_s, "bootinfo_user_image_frames");
+    if uif_e > uif_s {
+        let ct = syscall_raw(SYS_DEBUG_CAP_IDENTIFY, uif_s, 0, [0; 4], 0, 0).cap;
+        check(ct == 1, "bootinfo_user_image_frame_cap");
+    }
+    // numNodes reflects the configured node count (>= online cores).
+    check(bi(BI_NUM_NODES) >= 1, "bootinfo_num_nodes_cfg");
     if pslot != 0 && ppages != 0 {
         let cap_type = |slot: u64| -> u64 {
             syscall_raw(SYS_DEBUG_CAP_IDENTIFY, slot, 0, [0; 4], 0, 0).cap

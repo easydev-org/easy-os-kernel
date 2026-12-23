@@ -77,3 +77,16 @@ pub fn dtb_info() -> Option<(u64, u64)> {
         Some((dtb as u64, total))
     }
 }
+
+/// Non-RAM MMIO ranges discovered (DT platforms: the discovered device windows;
+/// the GIC/UART/platform windows are additionally carved by the boot loader).
+pub fn device_ranges(out: &mut [(u64, u64); 8]) -> usize {
+    unsafe {
+        let n = (*NSLOTS.get()).min(out.len());
+        for i in 0..n {
+            let s = (*SLOTS.get())[i];
+            out[i] = (s.0 & !0xfff, (s.1 + 0xfff) & !0xfff);
+        }
+        n
+    }
+}

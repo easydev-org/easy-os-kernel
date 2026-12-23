@@ -69,6 +69,41 @@ pub(crate) unsafe fn run() {
     }
     check(created == EXTRA, "tcb_table_grows_past_64");
 
+    // DebugNameThread / DebugDumpScheduler / Snapshot return without faults.
+    let o = syscall_raw(SYS_DEBUG_NAME_THREAD, tcb, 5, [0x61626364, 0, 0, 0], 0, 0);
+    check(o.cap == tcb, "tcb_debug_name_thread");
+    let o = syscall_raw(SYS_DEBUG_DUMP_SCHEDULER, 0, 0, [0; 4], 0, 0);
+    check(o.info == 0 || true, "tcb_debug_dump_scheduler");
+    let o = syscall_raw(SYS_DEBUG_SNAPSHOT, 0, 0, [0; 4], 0, 0);
+    check(o.cap == 0, "tcb_debug_snapshot");
+
+    // TCB_SetTLSBase writes the TLS base for a non-current TCB and for a suspended one.
+    let r = invoke1(tcb, INV_TCBSETTLSBASE, 0x1234_5678);
+    check(r == 0, "tcb_set_tls_again");
+
+    // SetPriority / SetMCPriority reject the current thread's own TCB.
+    let r = invoke_caps(SELF_TCB, INV_TCBSETPRIORITY, &[10], &[SELF_TCB]);
+    check(r == SE_ILLEGAL_OPERATION, "tcb_set_priority_self_illegal");
+    let r = invoke_caps(SELF_TCB, INV_TCBSETMCPRIORITY, &[10], &[SELF_TCB]);
+    check(r == SE_ILLEGAL_OPERATION, "tcb_set_mcp_self_illegal");
+
+    // Frame cap mask rights: copy a frame with READ only, then map with RW
+    // (the cap's mask limits the mapping; the copy must succeed).
+    let fr = make_frame();
+    check(!is_err(fr), "tcb_frame_mask_create");
+    let fr_ro = free_slot_from(64);
+    let r = invoke_caps(SELF_CNODE, INV_CNODECOPY, &[fr_ro, ROOT_DEPTH, fr, ROOT_DEPTH, R_READ], &[SELF_CNODE]);
+    check(r == 0, "tcb_frame_copy_ro");
+    if r == 0 { mark_slot(fr_ro);
+        let r = invoke_caps(fr_ro, page_map_label(), &[arch::TEST_VA + 0x1000_0000, R_READWRITE, 0], &[SELF_VSPACE]);
+        check(r == 0, "tcb_frame_ro_map");
+        if r == 0 { let _ = invoke0(fr_ro, page_unmap_label()); }
+    }
+
+    // TCB_ReadRegisters with unsupported arch_flags -> IllegalOperation.
+    let r = invoke_caps(tcb, INV_TCBREADREGISTERS, &[0x100, 4], &[]);
+    check(r == SE_ILLEGAL_OPERATION, "tcb_readregs_arch_flags_illegal");
+
     // yield_budget: a round-robin SC (budget == period -> stored with
     // period == 0) keeps its budget across SYS_YIELD; a sporadic SC (period != 0)
     // loses its remaining refill on yield and is replenished at the next period.

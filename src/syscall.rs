@@ -2391,8 +2391,42 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                 let h = object::vcpu_handle(vcpu_id).ok_or(SE_ILLEGAL_OPERATION)?;
                 if !crate::vmm::write_registers(h, &regs15) { return Err(SE_ILLEGAL_OPERATION); }
             }
-            // CONFIG_X86_64_VTX_64BIT_GUESTS MSR virtualization invocations
-            // (labels 76/77 are not generated in abi_invocation.rs; reject as illegal).
+            // CONFIG_X86_64_VTX_64BIT_GUESTS MSR virtualization invocations.
+            // seL4 only virtualizes LSTAR, STAR, CSTAR and FMASK.
+            INV_X86VCPUWRITEMSRS | INV_X86VCPUREADMSR => {
+                if length < 1 { return Err(SE_TRUNCATED_MESSAGE); }
+                let field = get_arg(tid, 0);
+                let is_write = label == INV_X86VCPUWRITEMSRS;
+                if is_write && length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
+                let val = if is_write { get_arg(tid, 1) } else { 0 };
+                // MSR numbers (Intel SDM): STAR 0xc0000081, LSTAR 0xc0000082,
+                // CSTAR 0xc0000083, FMASK 0xc0000084.
+                let which = match field {
+                    0xc000_0082 => 4u32, // LSTAR
+                    0xc000_0081 => 3u32, // STAR
+                    0xc000_0083 => 5u32, // CSTAR
+                    0xc000_0084 => 6u32, // FMASK
+                    _ => return Err(SE_ILLEGAL_OPERATION),
+                };
+                let h = object::vcpu_handle(vcpu_id).ok_or(SE_ILLEGAL_OPERATION)?;
+                if is_write {
+                    crate::vmm::set_guest_msr_shadow(h, which, val);
+                    if is_call {
+                        let t = sched::task_mut(tid);
+                        regs::set_mr(&mut t.regs, 0, val);
+                        regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
+                        regs::set(&mut t.regs, regs::BADGE_REG, 0);
+                    }
+                } else {
+                    let v = crate::vmm::get_guest_msr_shadow(h, which).unwrap_or(0);
+                    if is_call {
+                        let t = sched::task_mut(tid);
+                        regs::set_mr(&mut t.regs, 0, v);
+                        regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
+                        regs::set(&mut t.regs, regs::BADGE_REG, 0);
+                    }
+                }
+            }
             _ => return Err(SE_ILLEGAL_OPERATION),
         }
     }

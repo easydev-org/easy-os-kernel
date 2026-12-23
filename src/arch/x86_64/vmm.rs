@@ -648,6 +648,14 @@ pub const VMFAIL: u64 = 0xFFFF;
 /// userland VMM, which reads/writes guest GPRs and the VMCS through syscalls.
 /// Set a guest MSR shadow field (0=GS_BASE,1=KERNEL_GS_BASE,2=FS_BASE) so the
 /// next run() loads KERNEL_GS_BASE into the physical MSR for guest swapgs.
+pub fn get_guest_msr_shadow(id: u64, which: u32) -> Option<u64> {
+    let v = vcpu(id)?;
+    Some(match which {
+        0 => v.guest_gs_base, 1 => v.guest_kernel_gs, 2 => v.guest_fs_base,
+        3 => v.guest_star, 4 => v.guest_lstar, 5 => v.guest_cstar, 6 => v.guest_fmask,
+        _ => 0,
+    })
+}
 pub fn set_guest_msr_shadow(id: u64, which: u32, val: u64) {
     if let Some(v) = vcpu(id) {
         match which {

@@ -219,10 +219,12 @@ pub fn attach_table(root: u64, level: u32, gpa: u64, child_pa: u64) -> bool {
     let i1 = ept_idx(gpa, 0);
     unsafe {
         if level == 1 {
-            // Attach the PDPT under the PML4 at i4.
+            // Attach the PDPT under the PML4 at i4. EPT PML4E format: bits 2:0
+            // R/W/X, bits 51:12 address (no present bit; hardware treats 0 as
+            // not-present). Non-leaf entries use R|W|X.
             let e = (root as *mut u64).add(i4);
-            if *e & EPT_R != 0 { return false; }
-            *e = child_pa | EPT_R | EPT_W | EPT_X;
+            if *e & EPT_ADDR_MASK != 0 { return false; }
+            *e = (child_pa & EPT_ADDR_MASK) | EPT_R | EPT_W | EPT_X;
             invept(root);
             return true;
         }
@@ -231,8 +233,8 @@ pub fn attach_table(root: u64, level: u32, gpa: u64, child_pa: u64) -> bool {
         let pdpt = e4 & EPT_ADDR_MASK;
         if level == 2 {
             let e = (pdpt as *mut u64).add(i3);
-            if *e & EPT_R != 0 { return false; }
-            *e = child_pa | EPT_R | EPT_W | EPT_X;
+            if *e & EPT_ADDR_MASK != 0 { return false; }
+            *e = (child_pa & EPT_ADDR_MASK) | EPT_R | EPT_W | EPT_X;
             invept(root);
             return true;
         }
@@ -241,8 +243,8 @@ pub fn attach_table(root: u64, level: u32, gpa: u64, child_pa: u64) -> bool {
         let pd = e3 & EPT_ADDR_MASK;
         if level == 3 {
             let e = (pd as *mut u64).add(i2);
-            if *e & EPT_R != 0 { return false; }
-            *e = child_pa | EPT_R | EPT_W | EPT_X;
+            if *e & EPT_ADDR_MASK != 0 { return false; }
+            *e = (child_pa & EPT_ADDR_MASK) | EPT_R | EPT_W | EPT_X;
             invept(root);
             return true;
         }

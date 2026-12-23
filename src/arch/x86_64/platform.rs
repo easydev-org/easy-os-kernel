@@ -123,3 +123,22 @@ pub fn slot_irq(i: u64) -> Option<u32> {
 
 /// Boot DTB physical address/size (none on x86).
 pub fn dtb_info() -> Option<(u64, u64)> { None }
+
+/// Physical MMIO/device ranges that are not RAM (seL4 boot.c: device untypeds
+/// cover the platform's non-RAM physical space). On x86 microvm the device
+/// space is the [0xF000_0000, 0x1_0000_0000) MMIO hole (LAPIC, IOAPIC, PCI
+/// ECAM/MCFG, virtio-mmio, ...). Entries are (base, len).
+pub fn device_ranges(out: &mut [(u64, u64); 8]) -> usize {
+    let ranges: [(u64, u64); 7] = [
+        (0x0000_0000_000f_0000, 0x1000),   // legacy BIOS/ROM area (low)
+        (0xe000_0000, 0x4000_0000),        // PCI ECAM/MCFG + device MMIO window
+        (0xfec0_0000, 0x0001_0000),        // IOAPIC + LAPIC window
+        (0xfed0_0000, 0x0010_0000),        // HPET / TPM / I/O APIC window
+        (0xfee0_0000, 0x0010_0000),        // LAPIC + reserved MMIO
+        (0xfeb0_0000, 0x0000_4000),        // virtio-mmio window (microvm)
+        (0xfff0_0000, 0x0010_0000),        // firmware ROM
+    ];
+    let n = ranges.len().min(out.len());
+    for i in 0..n { out[i] = ranges[i]; }
+    n
+}
