@@ -23,18 +23,36 @@ pub(crate) unsafe fn run() {
     let paddr = *bi_ptr.add(BI_UNTYPED_LIST);
     let size_bits = *bi_ptr.add(BI_UNTYPED_LIST + 1) & 0xff;
     check(paddr != 0 && size_bits >= 4 && size_bits <= 47, "bootinfo_untyped_desc");
-    check(bi(BI_EXTRA_LEN) == 0, "bootinfo_extra_len_zero");
+    // seL4 extra BootInfo chunks: extraLen > 0 and extraBIPages gives the
+    // Frame cap of the extra page at bootinfo + 4096.
+    let extra_len = bi(BI_EXTRA_LEN);
+    let xstart = bi(BI_EXTRA_BI_PAGES);
+    let xend = bi(BI_EXTRA_BI_PAGES + 1);
+    check(extra_len >= 16 && xend == xstart + 1, "bootinfo_extra_chunk");
 
     // Boot payload: the kernel hands the root task the manifest/archive Frame
-    // caps (one per page) when a payload module is present.
-    let pslot = bi(BI_BOOT_PAYLOAD_SLOT);
-    let ppages = bi(BI_BOOT_PAYLOAD_PAGES);
-    let psize = bi(BI_BOOT_PAYLOAD_SIZE);
+    // caps (one per page) described in the EASY_BOOTINFO_PAYLOAD chunk.
+    let xp = (arch::STARTUP_VA + BI_EXTRA_OFFSET as u64) as *const u64;
+    let mut pslot = 0u64;
+    let mut ppages = 0u64;
+    let mut psize = 0u64;
+    let mut off = 0usize;
+    while off + 16 <= extra_len as usize {
+        let id = *xp.add(off / 8);
+        let len = *xp.add(off / 8 + 1) as usize;
+        if len < 16 || off + len > extra_len as usize { break; }
+        if id == EASY_BOOTINFO_PAYLOAD && len >= 16 + 24 {
+            pslot = *xp.add(off / 8 + 2);
+            ppages = *xp.add(off / 8 + 3);
+            psize = *xp.add(off / 8 + 4);
+        }
+        off += len;
+    }
     if pslot != 0 && ppages != 0 {
         let cap_type = |slot: u64| -> u64 {
             syscall_raw(SYS_DEBUG_CAP_IDENTIFY, slot, 0, [0; 4], 0, 0).cap
         };
-        check(cap_type(pslot) == 6, "boot_payload_frame_cap");
+        check(cap_type(pslot) == 1, "boot_payload_frame_cap");
         check(psize > 0 && ppages == (psize + 0xfff) / 0x1000, "boot_payload_sizes");
         // Map the first payload page read-only and read its first bytes.
         let va = arch::FRESH_HUGE_VA + 0x20_0000;
@@ -53,22 +71,26 @@ pub(crate) unsafe fn run() {
         let o = syscall_raw(SYS_DEBUG_CAP_IDENTIFY, slot, 0, [0; 4], 0, 0);
         o.cap
     };
-    check(cap_type(CAP_INIT_THREAD_TCB) == 4, "initial_tcb_cap");
-    check(cap_type(CAP_INIT_THREAD_CNODE) == 5, "initial_cnode_cap");
-    check(cap_type(CAP_INIT_THREAD_VSPACE) == 8, "initial_vspace_cap");
-    check(cap_type(CAP_IRQ_CONTROL) == 12, "initial_irqcontrol_cap");
-    check(cap_type(CAP_ASID_CONTROL) == 14, "initial_asidcontrol_cap");
-    check(cap_type(CAP_INIT_THREAD_ASID_POOL) == 15, "initial_asidpool_cap");
-    check(cap_type(CAP_BOOTINFO_FRAME) == 6, "initial_bootinfo_frame_cap");
-    check(cap_type(CAP_INIT_THREAD_IPCBUFFER) == 6, "initial_ipcbuffer_cap");
-    check(cap_type(CAP_DOMAIN) == 16, "initial_domain_cap");
-    check(cap_type(CAP_INIT_THREAD_SC) == 10, "initial_sc_cap");
+    check(cap_type(CAP_INIT_THREAD_TCB) == 12, "initial_tcb_cap");
+    check(cap_type(CAP_INIT_THREAD_CNODE) == 10, "initial_cnode_cap");
+    // riscv64 has no distinct vspace cap tag (vspace is a page_table cap, tag 3).
+    #[cfg(target_arch = "riscv64")]
+    check(cap_type(CAP_INIT_THREAD_VSPACE) == 3, "initial_vspace_cap");
+    #[cfg(not(target_arch = "riscv64"))]
+    check(cap_type(CAP_INIT_THREAD_VSPACE) == 9, "initial_vspace_cap");
+    check(cap_type(CAP_IRQ_CONTROL) == 14, "initial_irqcontrol_cap");
+    check(cap_type(CAP_ASID_CONTROL) == 11, "initial_asidcontrol_cap");
+    check(cap_type(CAP_INIT_THREAD_ASID_POOL) == 13, "initial_asidpool_cap");
+    check(cap_type(CAP_BOOTINFO_FRAME) == 1, "initial_bootinfo_frame_cap");
+    check(cap_type(CAP_INIT_THREAD_IPCBUFFER) == 1, "initial_ipcbuffer_cap");
+    check(cap_type(CAP_DOMAIN) == 20, "initial_domain_cap");
+    check(cap_type(CAP_INIT_THREAD_SC) == 22, "initial_sc_cap");
     check(cap_type(CAP_NULL) == 0, "initial_null_cap");
 
     // Untyped_Retype: create an Endpoint from the boot untyped.
     let ep = make_endpoint();
     check(!is_err(ep), "retype_endpoint");
-    check(cap_type(ep) == 2, "retyped_endpoint_cap");
+    check(cap_type(ep) == 4, "retyped_endpoint_cap");
 
     // Yield syscall returns.
     sys_yield();

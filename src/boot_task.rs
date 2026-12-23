@@ -271,11 +271,30 @@ pub fn grant_root_caps(
     }
     let untyped_end = slot;
 
+    // ---- Extra BootInfo page(s): seL4 extraLen/extraBIPages mechanism --------
+    // The extra page is mapped at bootinfo_va + 4096 in the root task's VSpace
+    // and its Frame cap is granted; chunks carry a { id, len } header.
+    let extra_phys = match crate::pmm::alloc_frame() {
+        Some(p) => { unsafe { core::ptr::write_bytes(p as *mut u8, 0, 0x1000) }; p }
+        None => { puts("[mk]   extra bootinfo frame alloc failed\n"); return false; }
+    };
+    let extra_id = match object::create(object::ObjType::Frame) {
+        Some(id) => {
+            if let Some(e) = object::entry(id) { e.frame = extra_phys; e.from_untyped = true; e.frame_size = 4096; }
+            id
+        }
+        None => { puts("[mk]   extra bootinfo frame object failed\n"); return false; }
+    };
+    let extra_slot = slot;
+    let _ = crate::sched::give_cap_at(t, extra_slot as usize, ObjKind::Frame(extra_id), Rights::ALL, 0);
+    slot += 1;
+    let extra_va = bi_va + BI_EXTRA_OFFSET as u64;
+    crate::arch::map_page(root_cr3, extra_va, extra_phys,
+        crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER);
+    let mut extra_len: u64 = 0;
+
     // ---- Boot payload: one Frame capability per page (seL4 Frame caps; no
-    // SharedRegion object). The payload is the cpio boot archive when present,
-    // otherwise PVH/boot module 1 (manifest/image blob). Frames are reserved
-    // from the PMM so they never overlap the RAM untypeds, and are readable in
-    // the root task's VSpace via Page_Map.
+    // SharedRegion object), described by an extra BootInfo chunk.
     let mut payload_slot = 0u64;
     let mut payload_pages = 0u64;
     let mut payload_size = 0u64;
@@ -307,6 +326,28 @@ pub fn grant_root_caps(
             }
         }
     }
+    // Write extra BootInfo chunks.
+    {
+        let ep = extra_phys as *mut u64;
+        let mut off: usize = 0;
+        if payload_pages != 0 {
+            // header { id, len } + payload { slot, pages, size }
+            unsafe {
+                *ep.add(0) = EASY_BOOTINFO_PAYLOAD;
+                *ep.add(1) = (BOOTINFO_HEADER_BYTES + 24) as u64;
+                *ep.add(2) = payload_slot;
+                *ep.add(3) = payload_pages;
+                *ep.add(4) = payload_size;
+            }
+            off += BOOTINFO_HEADER_BYTES + 24;
+        }
+        // Terminating padding chunk of len 0 marks the end.
+        unsafe {
+            *ep.add(off / 8) = 0;
+            *ep.add(off / 8 + 1) = 0;
+        }
+        extra_len = (off + BOOTINFO_HEADER_BYTES) as u64;
+    }
 
     // ---- SchedControl caps: one per core ----
     let schedcontrol_start = slot;
@@ -327,7 +368,7 @@ pub fn grant_root_caps(
     // ---- Write BootInfo ----
     let bi = bi_phys as *mut u64;
     unsafe {
-        *bi.add(BI_EXTRA_LEN) = 0;
+        *bi.add(BI_EXTRA_LEN) = extra_len;
         *bi.add(BI_NODE_ID) = 0;
         *bi.add(BI_NUM_NODES) = ncpus as u64;
         *bi.add(BI_NUM_IOPT_LEVELS) = 0;
@@ -342,17 +383,14 @@ pub fn grant_root_caps(
         *bi.add(BI_USER_IMAGE_PAGING + 1) = user_image_frames_end;
         *bi.add(BI_IO_SPACE_CAPS) = 0;
         *bi.add(BI_IO_SPACE_CAPS + 1) = 0;
-        *bi.add(BI_EXTRA_BI_PAGES) = 0;
-        *bi.add(BI_EXTRA_BI_PAGES + 1) = 0;
+        *bi.add(BI_EXTRA_BI_PAGES) = extra_slot;
+        *bi.add(BI_EXTRA_BI_PAGES + 1) = extra_slot + 1;
         *bi.add(BI_INIT_THREAD_CNODE_SIZE_BITS) = ROOT_CNODE_SIZE_BITS as u64;
         *bi.add(BI_INIT_THREAD_DOMAIN) = 0;
         *bi.add(BI_SCHEDCONTROL) = schedcontrol_start;
         *bi.add(BI_SCHEDCONTROL + 1) = schedcontrol_end;
         *bi.add(BI_UNTYPED) = untyped_start;
         *bi.add(BI_UNTYPED + 1) = untyped_end;
-        *bi.add(BI_BOOT_PAYLOAD_SLOT) = payload_slot;
-        *bi.add(BI_BOOT_PAYLOAD_PAGES) = payload_pages;
-        *bi.add(BI_BOOT_PAYLOAD_SIZE) = payload_size;
         for i in 0..untyped_count {
             let (paddr, bits, dev) = untyped_list[i];
             *bi.add(BI_UNTYPED_LIST + i * 2) = paddr;

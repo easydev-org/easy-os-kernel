@@ -368,18 +368,38 @@ pub fn alloc_contiguous_aligned(n: usize, align_bytes: u64) -> Option<u64> {
     result
 }
 
-/// The boot untyped handed to the root task (set by object::create_boot_untyped).
-/// Frames inside it are owned by that untyped and are retyped through its
-/// bitmap; the kernel must never return them to the PMM free pool.
-static BOOT_UNTYPED_RANGE: SyncCell<(u64, u64)> = SyncCell::new((0, 0));
+/// All boot untyped ranges handed to the root task (set by
+/// `object::create_boot_untyped`). Frames inside any of them are owned by an
+/// untyped and retyped through its bitmap; the kernel must never return them to
+/// the PMM free pool (audit 2.4: was a single overwritten range).
+const MAX_BOOT_UNTYPED_RANGES: usize = 256;
+static BOOT_UNTYPED_RANGES: SyncCell<[(u64, u64); MAX_BOOT_UNTYPED_RANGES]> =
+    SyncCell::new([(0, 0); MAX_BOOT_UNTYPED_RANGES]);
+static BOOT_UNTYPED_N: SyncCell<usize> = SyncCell::new(0);
 
 pub fn set_boot_untyped_range(base: u64, len: u64) {
-    unsafe { *BOOT_UNTYPED_RANGE.get() = (base, base.saturating_add(len)); }
+    if base == 0 || len == 0 { return; }
+    let n = unsafe { *BOOT_UNTYPED_N.get() };
+    // Overwrite an identical range (re-created) or append a new one.
+    for i in 0..n {
+        let (lo, hi) = unsafe { (*BOOT_UNTYPED_RANGES.get())[i] };
+        if lo == base && hi == base.saturating_add(len) { return; }
+    }
+    if n < MAX_BOOT_UNTYPED_RANGES {
+        unsafe {
+            (*BOOT_UNTYPED_RANGES.get())[n] = (base, base.saturating_add(len));
+            *BOOT_UNTYPED_N.get() = n + 1;
+        }
+    }
 }
 
 pub fn in_boot_untyped(addr: u64) -> bool {
-    let (lo, hi) = unsafe { *BOOT_UNTYPED_RANGE.get() };
-    lo != 0 && addr >= lo && addr < hi
+    let n = unsafe { *BOOT_UNTYPED_N.get() };
+    for i in 0..n {
+        let (lo, hi) = unsafe { (*BOOT_UNTYPED_RANGES.get())[i] };
+        if addr >= lo && addr < hi { return true; }
+    }
+    false
 }
 
 pub fn free_frame(addr: u64) {
@@ -424,6 +444,11 @@ pub fn largest_free_run() -> Option<(u64, usize)> {
 /// Refuses if any frame in the range is not free. Returns false otherwise.
 /// Reserve an arbitrary physical range `[addr, addr+len)` from the PMM (used
 /// for boot payload modules that must not appear in the RAM untypeds).
+/// True when `addr` lies inside any live untyped object (RAM or device).
+pub fn in_any_untyped(addr: u64) -> bool {
+    crate::object::in_any_untyped(addr)
+}
+
 pub fn reserve_range(addr: u64, len: u64) -> bool {
     if len == 0 { return false; }
     let lo = (addr / FRAME_SIZE as u64) as usize;

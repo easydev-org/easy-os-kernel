@@ -16,7 +16,7 @@ fn main() -> ! {
         #[cfg(target_arch = "riscv64")]
         let ty = e::OT_RISCV_4K_PAGE;
         if e::untyped_retype(ut, ty, 12, e::SELF_CNODE, 0, 0, 100, 1).is_err() { fail(1) }
-        if e::debug_cap_identify(100) != 6 { fail(2) }
+        if e::debug_cap_identify(100) != 1 { fail(2) }
         let va: u64 = 0x7000_0000_0000;
         if e::frame_map(100, e::SELF_VSPACE, va, e::CAP_READ_WRITE, 0).is_err() { fail(3) }
         let p = va as *mut u64;

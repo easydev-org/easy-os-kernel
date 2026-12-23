@@ -283,7 +283,15 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             (ty, id, ObjKind::Tcb(id))
         }
         ObjType::Untyped => {
-            let id = take_slot(init_entry(ObjType::Untyped, base, 0, true))?;
+            // seL4 createObject(seL4_UntypedObject): the child untyped covers the
+            // full 2^user_size block, has a fresh free-index bitmap, and carries
+            // the device flag so it can be retyped again (audit 2.2).
+            let bytes = 1u64 << (user_size as u32);
+            let mut e = init_entry(ObjType::Untyped, base, bytes, true);
+            e.is_device = device;
+            let id = take_slot(e)?;
+            let pages = (bytes / pmm::FRAME_SIZE as u64) as usize;
+            if let Some(i) = idx(id) { (*ubits())[i] = alloc::vec![0u64; (pages + 63) / 64]; }
             (ty, id, ObjKind::Untyped(id))
         }
         ObjType::IrqControl | ObjType::IrqHandler | ObjType::IoPort | ObjType::VSpace

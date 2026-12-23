@@ -14,19 +14,19 @@ fn main() -> ! {
         let (sc, se) = e::bootinfo_region(e::BI_SCHEDCONTROL);
         if se <= sc { fail(4) }
         // Initial slot cap identify (seL4 cap types from the kernel).
-        if e::debug_cap_identify(e::CAP_INIT_THREAD_TCB as u64) != 4 { fail(5) }
-        if e::debug_cap_identify(e::CAP_INIT_THREAD_CNODE as u64) != 5 { fail(6) }
-        if e::debug_cap_identify(e::CAP_INIT_THREAD_VSPACE as u64) != 8 { fail(7) }
-        if e::debug_cap_identify(e::CAP_IRQ_CONTROL as u64) != 12 { fail(8) }
+        if e::debug_cap_identify(e::CAP_INIT_THREAD_TCB as u64) != 12 { fail(5) }
+        if e::debug_cap_identify(e::CAP_INIT_THREAD_CNODE as u64) != 10 { fail(6) }
+        if e::debug_cap_identify(e::CAP_INIT_THREAD_VSPACE as u64) != 9 { fail(7) }
+        if e::debug_cap_identify(e::CAP_IRQ_CONTROL as u64) != 14 { fail(8) }
         if e::debug_cap_identify(e::CAP_NULL as u64) != 0 { fail(9) }
         // Untyped_Retype: endpoint + notification + TCB + Frame into fresh slots.
         let ut = us;
         if e::untyped_retype(ut, e::OT_ENDPOINT, 4, e::SELF_CNODE, 0, 0, 100, 1).is_err() { fail(10) }
-        if e::debug_cap_identify(100) != 2 { fail(11) }
+        if e::debug_cap_identify(100) != 4 { fail(11) }
         if e::untyped_retype(ut, e::OT_NOTIFICATION, 6, e::SELF_CNODE, 0, 0, 101, 1).is_err() { fail(12) }
-        if e::debug_cap_identify(101) != 3 { fail(13) }
+        if e::debug_cap_identify(101) != 6 { fail(13) }
         if e::untyped_retype(ut, e::OT_TCB, 0, e::SELF_CNODE, 0, 0, 102, 1).is_err() { fail(14) }
-        if e::debug_cap_identify(102) != 4 { fail(15) }
+        if e::debug_cap_identify(102) != 12 { fail(15) }
         // CNode_Mint a badged copy then delete it.
         if e::cnode_mint(103, 64, e::SELF_CNODE, 100, 64, e::CAP_SEND | e::CAP_GRANT, 0xBEEF, e::SELF_CNODE).is_err() { fail(16) }
         if e::cnode_delete(103, 64).is_err() { fail(17) }

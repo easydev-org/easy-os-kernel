@@ -305,8 +305,7 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
     if is_user_fault && (f.mstatus & (3 << 11)) == 0 {
         let tid = crate::sched::cur_tid();
         let w = trapwords_rv(f);
-        let vector = if cause == 12 { 12 } else { 13 };
-        crate::sched::deliver_user_fault(&w, vector, far, f.mepc, cause);
+        crate::sched::deliver_user_fault(&w, cause, far, f.mepc, cause);
         words_apply_rv(f, &crate::sched::task_ref(tid).regs);
         return f;
     }
