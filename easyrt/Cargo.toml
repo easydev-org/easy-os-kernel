@@ -12,3 +12,4 @@ easy-abi = { path = "../abi" }
 [features]
 default = ["panic-handler"]
 panic-handler = []
+no-std-linux = []

@@ -1152,15 +1152,22 @@ pub fn bootinfo_addr_pub() -> u64 { bootinfo_addr() }
 
 // ---- Freestanding memory / unwind symbols (no libc, no compiler_builtins mem) --
 
+// Freestanding Linux user binaries link with `-nostdlib`, so they need these
+// C symbols. When linked into a normal `std` test binary the real libstd
+// provides them; gate them behind the `no-std-linux` feature to avoid
+// duplicate-symbol errors during host tests.
+#[cfg(feature = "no-std-linux")]
 #[no_mangle]
 pub extern "C" fn rust_eh_personality() {}
 
+#[cfg(feature = "no-std-linux")]
 #[no_mangle]
 pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     let mut i = 0usize;
     while i < n { *dst.add(i) = *src.add(i); i += 1; }
     dst
 }
+#[cfg(feature = "no-std-linux")]
 #[no_mangle]
 pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     if (dst as usize) < (src as usize) {
@@ -1172,12 +1179,14 @@ pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut
     }
     dst
 }
+#[cfg(feature = "no-std-linux")]
 #[no_mangle]
 pub unsafe extern "C" fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
     let mut i = 0usize;
     while i < n { *dst.add(i) = c as u8; i += 1; }
     dst
 }
+#[cfg(feature = "no-std-linux")]
 #[no_mangle]
 pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
     let mut i = 0usize;
@@ -1188,5 +1197,6 @@ pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
     }
     0
 }
+#[cfg(feature = "no-std-linux")]
 #[no_mangle]
 pub unsafe extern "C" fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32 { memcmp(a, b, n) }
