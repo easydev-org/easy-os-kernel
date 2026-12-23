@@ -853,3 +853,287 @@
 
 每个改动都必须三架构 ktest 通过（`bash ktest/build.sh x86_64|aarch64|riscv64`），ABI 常量改动
 还需同步 `easyrt/tests/abi_check.py` 与 `easy-os-servers` 的 `easy-svc` 常量。
+
+---
+
+# 第二部分：对 `bf8a5495` / `2ff9f94a`（= `58f69987` + cap 派生修复）的复核
+
+复核对象为 `sel4-align` 分支 `2ff9f94a`（内容 = `bf8a5495` 的 P0/P1 批次 + `cspace.rs` 的
+“Frame/PageTable/VSpace 派生后清 mapped 状态”11 行）。`sel4-ref-audit` 的 `58f69987` 与该批
+修复内容一致（`docs/` 除外）。参考实现仍为 `/tmp/sel4-ref`（`6afa59f`）。
+
+状态图例：✅ 已修复且与 seL4 一致；⚠️ 部分修复 / 修法有偏差；❌ 未修；🆕 本次复核新发现的问题。
+
+## 11. 总览状态表
+
+| 审计项 | 状态 | 说明 |
+|---|---|---|
+| 1.1 Fault IPC 用 Call | ✅ | `syscall.rs:226` `send_ipc(true,true,..)`；fault handler Reply 路径可达（`ipc.rs:417`）。遗留：无 reply 对象时仍 `ST_SUSPENDED`（见 11.2）。 |
+| 1.2 extra caps 无条件解析 | ⚠️ | 无条件解析已做（`syscall.rs:250`），但失败时 `FaultInfo.addr` 写的是 `a.cptr` 而不是失败的 extra CPtr。 |
+| 1.3 `SYS_YIELD` 扣 MCS budget | ⚠️ | 调用点有了（`syscall.rs:203`），但 `yield_budget` 实现把剩余预算清零，语义与 seL4 `handleYield` 不同（见 11.3）。 |
+| 1.4 `setTLSBase` 立即写硬件 | ❌ | 仍只写 `Task.tls_base`。 |
+| 1.5 Debug syscall 语义 | ❌ | `DebugNameThread` / `DebugDumpScheduler` / `DebugSnapshot` 仍为空。 |
+| 1.6 Unknown syscall 路径 | ⚠️ | 随 1.1 走 Call；失败处理同 1.1 遗留。 |
+| 2.1 `DebugCapIdentify` 编号 | ⚠️ | 主表已对齐；缺 IOPort/IOSpace/EPT/PD/PDPT 标签，aarch64 Vcpu 号错（见 11.4）。 |
+| 2.2 子 untyped 可继续 retype | ✅ | `object/untyped.rs:285` 设完整大小 + 新 bitmap + `is_device`。 |
+| 2.3 内核对象不从 untyped 构造 | ❌ | 设计差异，仍在对象表/堆中分配。 |
+| 2.4 boot untyped 区间表 | ✅ | `pmm.rs` 256 项区间表；`in_any_untyped` 辅助。 |
+| 2.5 `deriveCap` 语义 | ⚠️ | 只对 Copy/Mint 生效；未检查未映射 PT/VSpace；Move/Mutate/Rotate 未走 `derive_cap_checked`。 |
+| 2.6 retype reset 不可抢占 | ❌ | 仍一次 `write_bytes`。 |
+| 2.7 设备 untyped 覆盖 | ❌ | 仍仅 virtio-mmio 窗口，上限 50 页。 |
+| 2.8 retype 参数校验细节 | ❌ | CNode `>20`、TCB `>12` 限制仍在（`syscall.rs:497/501`）。 |
+| 2.9 CNode/MDB 语义 | ❌ | `CancelBadgedSends` 仍只看 Endpoint；CNode Delete 无 zombie/RevokeFirst。 |
+| 2.10 `finaliseCap` 回收 untyped | ❌ | 未回收；实现上只增删 `untyped_children`。 |
+| 3.1 BootInfo 尾部扩展 | ⚠️ | 布局已改为 `extraLen`/`extraBIPages` + 额外页；但写了 0 长度终止 chunk 并计入 `extraLen`（见 11.5）；`EASY_BOOTINFO_PAYLOAD=0x1000` 为自定义 ID。 |
+| 3.2 常量不一致 | ❌ | `MAX_NUM_BOOTINFO_UNTYPED_CAPS=50`、`NUM_DOMAINS=16`、`NUM_DOMAIN_SCHEDULES=16` 未改。 |
+| 3.3 invocation 编号按 VTX 条件 | ❌ | 仍按 VTX=y 无条件编号。 |
+| 3.4 `userImageFrames/Paging` 空 | ❌ | 仍为空区间（`boot_task.rs:365`）。 |
+| 3.5 `KERNEL_RESERVE_FRAMES=32768` | ❌ | 未改（`boot_task.rs:217`）。 |
+| 3.6 编译期打印开关 | ❌ | 未做。 |
+| 4.1 MCS budget/refill/timeout | ❌ | `decode_sched_control_invocation`（`syscall.rs:1326`）仍直接收 tick、无 us→ticks、无 MIN_BUDGET/round-robin；`sc_tick`（`sched/task.rs:238`）无 sporadic/Timeout fault。 |
+| 4.2 Domain 调度 | ⚠️ | 已实现 configure/set_start/duration 轮转，但有多处语义偏差（见 11.6）。 |
+| 4.3 `TCB_SetSchedParams` | ❌ | 未改。 |
+| 4.4 线程状态机 | ❌ | 无 `Restart`/`Inactive`/`BlockedOnFault`。 |
+| 4.5 任务表模型 | ❌ | 设计差异；#28 后可增长，未合并入 TCB。 |
+| 5.1 bound notification 唤醒条件 | ✅ | `sched/ipc.rs:105` 去掉 `blk_obj == ntfn_id` 并可 cancel 任意 BlockedOnReceive。 |
+| 5.2 Notification SC donation | ❌ | 未做。 |
+| 5.3 Bind/UnbindNotification 校验 | ⚠️ | 校验项已补（`syscall.rs:1117-1124`），但错误码用 `SE_INVALID_CAPABILITY`，seL4 对所有情况（含非通知 cap）均返回 `IllegalOperation`；`notification_bind_tcb` 仍会抢占别的 TCB。 |
+| 5.4 Reply 对象与嵌套 Call | ❌ | 仍单 `pending_reply_obj`；`link_caller_for_reply` 死代码未删。 |
+| 5.5 `doReplyTransfer` 细节 | ⚠️ | 非重启仍置 `ST_SUSPENDED` 而非 `Inactive`。 |
+| 5.6 Call 无 grant 权限 | ❌ | 仍 `ST_SUSPENDED`。 |
+| 5.7 Notification 状态转换 | ✅ | 与 seL4 一致。 |
+| 6.1 `Page_Map` 地址范围 | ⚠️ | 检查加了（`syscall.rs:1578`），但 `user_top()` 三个架构的值都不对（见 11.7）。 |
+| 6.2 同 VA remap / 改权限 | ⚠️ | 同 VA remap 路径有了，但错误码、属性、device 处理不对（见 11.8）。 |
+| 6.3 `_attr` / VMAttribute | ⚠️ | 只用了 `VM_ATTR_EXECUTE_NEVER`，常量编号错且 PCD/PWT/PAT 未进 PTE（见 11.1）。 |
+| 6.4 `Page_Unmap` 按 cap VA | ✅ | `syscall.rs:1643` 改 `unmap_va(root, cap.mapped_vaddr)`；注意 huge page 基准仍按 4K VA 对齐是正确方向，但 `unmap_va` 对 huge leaf 会拆整个大页（应按 frame size 处理，见 11.8）。 |
+| 6.5 `PageTable_Map/Unmap` | ⚠️ | 对齐与 DeleteFirst 加了；Unmap 仍单页 `unmap_va`，不 detach 子树、不清零、无 RevokeFirst（`syscall.rs:1712-1730`）。 |
+| 6.6 aarch64 cache 操作 | ❌ | 仍假成功（`syscall.rs:1740`）。 |
+| 6.7 ASID pool | ❌ | 仍 `NEXT_POOL` 原子、无 `free_index==0`、无 vspace 未映射检查（`syscall.rs:1496`）。 |
+| 6.8 IOMMU/VTX 对象 | ❌ | 未做（见 6.9 与 11.10）。 |
+| 7.1 aarch64/riscv fault 分类 | ⚠️ | 分类函数已抽到 `arch::interface::classify_fault`，但 aarch64/riscv 字段编码与 seL4 不一致（见 11.9）。 |
+| 7.2 `deliver_user_fault` 后寄存器写回 | ❌ | 入口处仍 `words_apply` 覆盖；无 MCS budget 包装。 |
+| 7.3 内核态异常 | ✅ | 保持打印/halt。 |
+| 8.1–8.7 TCB/IRQ 细节 | ❌ | 均未改（`arch_flags`、IRQ 全局状态/IOAPIC/MSI 等）。 |
+| 9.1–9.8 次要项 | ❌ | 均未改；9.7 的 extra chunk 已随 3.1 部分实现。 |
+| 10 建议顺序中的 P3 | ❌ | 未做。 |
+
+## 11. 新发现/复核出的具体问题（按优先级）
+
+### 11.1 🆕 `VM_ATTR_*` 常量与 seL4 位定义不符（P0，ABI）
+
+- **现状**（`abi/src/abi_consts.rs:282-287`）：
+  ```rust
+  pub const VM_ATTR_EXECUTE_NEVER: u64 = 1 << 0;
+  pub const VM_ATTR_CACHEABLE: u64 = 1 << 1;
+  pub const VM_ATTR_X86_PAT: u64 = 1 << 2;
+  pub const VM_ATTR_X86_PCD: u64 = 1 << 3;
+  pub const VM_ATTR_X86_PWT: u64 = 1 << 4;
+  ```
+- **seL4**（`libsel4/mode_include/64/sel4/shared_types.bf` 的 `vm_attributes` 是 64 位 word 的最低 3 位）：
+  - x86：`x86PWTBit=bit0, x86PCDBit=bit1, x86PATBit=bit2`，即
+    `WriteThrough=1, CacheDisabled=2, Uncacheable=3, WriteCombining=4`（`libsel4/arch_include/x86/sel4/arch/types.h:31-37`）；
+    x86 用户页映射**没有** ExecuteNever 属性，NX 由 `SuperUser`/权限策略决定（`makeUserPTE`，`src/arch/x86/64/kernel/vspace.c:952`）。
+  - aarch64：`armPageCacheable=bit0, armParityEnabled=bit1, armExecuteNever=bit2`
+    （`PageCacheable=0x1, ParityEnabled=0x2, Default=0x3, ExecuteNever=0x4`）。
+  - riscv：`riscvExecuteNever=bit0`（`ExecuteNever=0x1`）。
+- **影响**：`attr` 由用户态按 seL4 枚举传入时被错误解释：x86 传 `WriteThrough(1)` 会被当成
+  `EXECUTE_NEVER`；x86/aarch64 的 PWT/PCD/PAT/Cacheable 永远不生效。且 `Page_Map` 和
+  `protect_va`（`syscall.rs:1590/1604`）没有任何参数把 x86 PCD/PWT/PAT 或 aarch64 cacheable
+  写进 PTE，6.3 实际未实现。
+- **建议**：按架构分别定义 `VM_ATTR_*`（不要共享 X86/ARM/RISCV 位），`abi` 中增加
+  `#[cfg]` 分支；`decode_frame_invocation` 把 `attr` 传给 `arch::map_page_size/map_device_page/
+  protect_va`，x86 在 `impl_arch.rs` 里设置 PTE PWT/PCD/PAT 位，aarch64 设置页表属性位。
+
+### 11.2 🆕 extra-cap CapFault 地址错误（P1）
+
+- **现状**：`syscall.rs:250-257` 解析 extra caps 失败时 `FaultInfo.addr = a.cptr`
+  （即被调用对象的 CPtr），`lookup_fault` 来自 `lookup_extra_caps`。
+- **seL4**（`src/object/tcb.c:386-410`）：`lookupExtraCaps` 失败时
+  `current_fault = CapFault_new(cptr /* 出错的 extra CPtr */, false)`；`send_fault` 的
+  `CapFault.address` 是失败的 extra cap 地址。
+- **建议**：让 `lookup_extra_caps` 在失败时返回失败的 cptr（或写入 `error`），
+  `handle_invocation` 用它填 `FaultInfo.addr`。
+
+### 11.3 ⚠️ `yield_budget` 丢弃剩余预算（P1，MCS 语义）
+
+- **现状**（`sched/mod.rs:857`）：
+  ```rust
+  if t.sc_period != 0 {
+      t.sc_remaining = 0;
+      if t.sc_period_end == 0 { t.sc_period_end = now + t.sc_period; }
+  }
+  ```
+- **seL4**（`src/api/syscall.c:535-549`）：`consumed = scConsumed + ksConsumed; chargeBudget(head.rAmount, false); scConsumed = consumed;`
+  ——只把“已消耗”计入，预算按 refill 规则扣减，**不是**把剩余 budget 清零；round-robin
+  （`budget == period`，`isRoundRobin`）时 `chargeBudget` 会把 head/tail refill 合并保持可运行。
+- **影响**：yield 后线程在整段 period 内不可运行（甚至可能被永久跳过，因为 `sc_tick` 的
+  refill 逻辑只在下一次 tick 轮换），与 seL4 “yield 只让出当前 timeslice”不同。
+- **建议**：记录 `sc_consumed`（按实际 tick 数），只在 budget 耗尽时置空；round-robin
+  （`period == 0`）应保持 `sc_remaining` 并在 `schedule()` 中排到队尾。
+
+### 11.4 ⚠️ `cap_type_word` 仍不完整/有错（P1，ABI）
+
+- **seL4 5-bit tag 表**（`include/arch/*/arch/64/mode/object/structures.bf` `tagged_union cap capType`）：
+  - 通用偶数：`null=0, untyped=2, endpoint=4, notification=6, reply=8, cnode=10, thread=12,
+    irq_control=14, irq_handler=16, zombie=18, domain=20, sched_context=22, sched_control=24`（MCS）✓ 已对。
+  - x86：`frame=1, page_table=3, page_directory=5, pdpt=7, pml4=9, asid_control=11,
+    asid_pool=13, io_space=15, io_page_table=17, io_port=19, vcpu=21,
+    ept_pt=23, ept_pd=25, ept_pdpt=27, ept_pml4=29, io_port_control=31`。
+  - aarch64：`frame=1, page_table=3, vspace=9, asid_control=11, asid_pool=13,
+    vcpu=15`（`CONFIG_ARM_HYPERVISOR_SUPPORT` 时）。
+  - riscv：`frame=1, page_table=3, asid_control=11, asid_pool=13`（无独立 vspace cap）。
+- **现状**（`syscall.rs:170-196`）：`IoPortControl` / `IoPort` / `IOSpace` / `IoPageTable` /
+  所有 EPT 类型落入 `_ => 0`；`ObjType::PageTable` 的 PD/PDPT 都报 3（应为 5/7）；
+  aarch64 `Vcpu` 报 21（seL4 是 15）；文档注释里还留着 `irq_control_cap=14?` 的疑问文字。
+- **建议**：`ObjKind` 补 arch cap 变体或让 `ObjType::PageTable` 携带 level 以区分 3/5/7，
+  按 `#[cfg]` 给 aarch64 Vcpu=15、x86=21；补齐 IO/EPT 标签；删除注释中的 `?`。
+
+### 11.5 ⚠️ BootInfo extra chunk 的 0 长度终止项（P1，ABI）
+
+- **现状**（`boot_task.rs:344-349`）：chunk 之后写 `{id=0, len=0}`，并把
+  `extra_len = off + 16` 计入 `BI_EXTRA_LEN`。
+- **seL4**（`libsel4/include/sel4/bootinfo_types.h:91-118`、`src/kernel/boot.c:330-366`）：
+  `extraLen` 是有效 chunk 总长；x86 写 `ACPI_RSDP/FRAMEBUFFER/MBMMAP/TSC_FREQ` 等，没有
+  0 长度终止项。按 `off < extraLen` 遍历的通用解析器遇到 `len=0` 无法前进（`easyrt`/ktest
+  靠 `len < 16` 的 break 才没死循环）。
+- **建议**：不写终止项/不计入 `extraLen`；若要 padding，用 `SEL4_BOOTINFO_HEADER_PADDING(0)`
+  且 `len=16`。`EASY_BOOTINFO_PAYLOAD=0x1000` 需在 ABI 文档标注为 easyos 私有 chunk ID，
+  并考虑补 x86 的 ACPI RSDP/FB/TSC chunks。
+
+### 11.6 ⚠️ Domain schedule 的 off-by-one、end-marker 与边界（P1）
+
+- **现状**（`sched/mod.rs:776-840`、`syscall.rs:1227-1250`）：
+  1. `domain_schedule_set_start(index)` 把 `DOMAIN_SCHEDULE_IDX = index`，下一次
+     `domain_tick` 又 `+1`，**跳过 index**；seL4 设 `ksDomScheduleIdx = len-2` 使下一 tick 落到
+     新起点（`src/object/domain.c:120-127`）。
+  2. 没有 end-marker 概念：seL4 数组最后一项保持 0，`DomainScheduleConfigure` 校验
+     `index >= len-1` → RangeError(0, len-2)、`domain >= numDomains` → RangeError(0, numDomains-1)、
+     `duration > DSCHED_MAX_DURATION(56 bit)` → InvalidArgument(2)、`index == start && duration == 0`
+     → InvalidArgument(2)；`SetStart` 拒绝指向 end marker（InvalidArgument(0)）。我们现在
+     `index >= len`、`duration > 0xffff` 才拒绝、`domain` 错用 `InvalidArgument`、起始项可设 0。
+  3. `duration: u16` 会截断 56-bit ticks；`DOMAIN_DURATION` 数组尺寸用 `MAX_DOMAINS` 而非
+     `NUM_DOMAIN_SCHEDULES`。
+  4. boot/init 从未调用 `set_domain_schedule`，`DOMAIN_SCHEDULE_LEN = 0` → `domain_tick`
+     直接 `return false`，多 domain 调度实际不生效；`NUM_DOMAINS=16/NUM_DOMAIN_SCHEDULES=16`
+     也与 seL4 默认 1/100 不一致（3.2）。
+  5. `strip`：`DomainScheduleConfigure` 成功后的 `task_mut(tid).state = ST_RUNNABLE` 对
+     非 current 调用者不必要；错误码优先级未对齐（seL4 先查 index 再查 domain/duration）。
+- **建议**：按 `domain.c:62-160` + `thread.c:328-337/694-697` 重写：`dschedule_t` 打包
+  domain(高 8)/duration(低 56)，数组长度 `NUM_DOMAIN_SCHEDULES`，boot 初始化 `{0, 1}` 或
+  `{0, DSCHED_MAX_DURATION}`，补 ktest。
+
+### 11.7 ⚠️ `user_top()` 与 seL4 `seL4_UserTop` 不一致（P1）
+
+- **现状**（`arch/interface.rs:157-164`）：x86 `0x0000_8000_0000_0000`、aarch64 `2^48`、
+  riscv64 `2^39`，并且 `Page_Map` 用 `vaddr + size > user_top`（`syscall.rs:1578`）。
+- **seL4**（`libsel4/sel4_arch_include/*/sel4/sel4_arch/constants.h`）：
+  - x86_64：`seL4_UserTop = 0x00007ffffffff000`，检查 `vaddr > USER_TOP || vtop > USER_TOP`；
+  - riscv64：`0x0000003ffffff000`（Sv39 但 user 只到 38-bit 减一页）；
+  - aarch64：`0x00007fffffffffff`（默认 40-bit PA 时 `0x000000ffffffffff`，44-bit 时
+    `0x00000fffffffffff`；取决于 `CONFIG_ARM_PA_SIZE_BITS_40/44`）。
+- **影响**：目前允许映射到 `seL4_UserTop` 以上的一页/一段，并且 `vaddr == user_top - size`
+  边界语义不同（seL4 是 `vtop = vaddr + size` 与 `USER_TOP` 比较，允许最后一个字节 = USER_TOP）。
+- **建议**：三个值改成上表对应值，校验写成 `vaddr > USER_TOP || vaddr.checked_add(size).map_or(true, |t| t > USER_TOP + 1)`（与 seL4 `vtop > USER_TOP` 等价，注意 seL4 的 `vtop` 是 first byte after，所以最后一字节地址为 `USER_TOP` 时 `vtop = USER_TOP+1 > USER_TOP` 也会拒绝；直接照抄 `vaddr > USER_TOP || vaddr+size > USER_TOP` 即可）。aarch64 值需按构建配置选。
+
+### 11.8 ⚠️ `Page_Map`/`Page_Unmap`/`PageTable_Unmap` 仍与 seL4 不同（P1）
+
+- **错误码**（`syscall.rs:1598-1601`）：已映射 frame 重映射到不同 VSpace → seL4 返回
+  `InvalidCapability(1)`（`vaddr/seL4 arch/x86/kernel/vspace.c:971-977`），不同 VA → `InvalidArgument(0)`；
+  我们现在统一 `InvalidCapability(0)`。
+- **重映射属性**：`protect_va` 只改 permission 位（`impl_arch.rs:66-74`），会清掉原 PTE 的
+  PCD/PWT/PAT/cacheable 位；device frame 的 remap 走 `protect_va` 也会变成普通内存属性。
+  seL4 重新走 `createSafeMappingEntries_PTE/PDE` 生成完整 PTE（保留/更新 attr）。另外
+  remap 也应在同 VA 上支持 size 一致检查（huge/small 混用）。
+- **`Page_Unmap`**（`syscall.rs:1637-1656`）：对 huge frame cap 用 `unmap_va(root, mapped_vaddr)`
+  会拆掉**整个** 2 MiB/1 GiB 叶子（`paging.rs:276/287`），若另一个 small frame cap 也映射在该
+  大页内会误拆；seL4 按 `capFSize` 拆对应大小的叶。另外 `bump_frame_refs(-1)` 只在 root 存在时
+  减，root 消失时 cap 状态清了但引用未减。
+- **`PageTable_Unmap`**（`syscall.rs:1712-1730`）：只 `unmap_va` 单条，不 `detach_table`/不
+  `clearMemory` 整个表、不检查 final cap 的 `RevokeFirst`；seL4 `unmapPageTable` 把该层表项清掉，
+  `clearMemory` 并拒绝仍有派生 cap（`src/arch/x86/kernel/vspace.c:1140-1240` 的 Unmap 分支）。
+- **建议**：`Page_Map` 按 `capFSize` 选 `map_page_size`/`map_device_page` 并传 `attr`；
+  重映射统一走重新生成 PTE 的路径（或 `protect_va` 增加保存/恢复属性）；`Page_Unmap` 按
+  frame size 调 `unmap_va` 或新增 `unmap_page_size`；`PageTable_Unmap` 实现整表拆卸。
+
+### 11.9 ⚠️ fault 分类与 seL4 fault 字段仍有差异（P1）
+
+- **aarch64 `FSR`**：`classify_fault`（`arch/interface.rs:174-181`）返回 `err & 0xff_ffff`，
+  只保留 ISS 低 24 位；seL4 `getDFSR()/getIFSR()` 就是完整 `ESR_EL1`（`include/arch/arm/arch/64/
+  mode/machine.h:332-334`），`VMFault.FSR` 是 32 位 ESR；我们的 `FaultInfo.fsr` 也应保留完整
+  32 位（含 EC/IL）。且 `EC == 0x21/0x25` 是 same-EL abort（内核态），不应归为用户
+  `FAULT_VM`；目前 `sched/mod.rs` 入口只对 EL0 调用，但分类函数本身应只接受 `0x20/0x24`
+  或明确区分 EL。
+- **aarch64 非 abort 异常**：EC 其它值（如 0x26 未定义指令等）按 seL4 走 `handleUserLevelFault`
+  → `UserException(number=ESR, code=?)`；我们现在 `number = ec`（低 6 位），`code = err`（完整 ESR），
+  seL4 `seL4_Fault_UserException_new(w_a, w_b)` 是 `(number = ESR, code = 0)`（`c_traps.c` 传
+  `(esr, 0)` 或 `(irq, error)`）。建议按 `src/arch/arm/64/c_traps.c` 对齐 `number = esr`。
+- **riscv `FSR` 编码**：seL4 `handleVMFault` 把 `scause` 归一到 `RISCVLoadAccessFault=5 /
+  RISCVStoreAccessFault=7 / RISCVInstructionAccessFault=1`（`src/arch/riscv/kernel/vspace.c:417-440`），
+  且把 access fault（1/5/7）也当 VM fault；我们现在 `fsr = 12/13/15`（page fault 原值）且
+  `classify_fault` 只认 12/13/15，`trap_handler_rv` 的 `is_user_fault` 也只 `matches!(cause,12|13|15)||2`
+  → cause 1/5/7 会走 unexpected trap halt。`instruction_fault` 用 `c == 12` 正确，但 `fsr` 应
+  映射到 seL4 的 `RISCV*AccessFault` 编号。
+- **x86**：`#PF` 的 `fsr` 用 `error` 正确；`vmm::run()` 的 VM-exit 不走该路径（见 6.9）。
+- **建议**：`classify_fault` 返回 `(is_vm, instr, fsr, number)` 时按 seL4 归一化
+  （riscv 5/7/1，aarch64 完整 ESR，x86 error code），入口判断也按该表；aarch64 UserException
+  `number` 传完整 ESR。
+
+### 11.10 ❌ 6.9 虚拟化 (VTX/EPT) — 机制已在、ABI 入口仍未接通（P2/P3）
+
+本次复核确认：与虚拟化相关的内核机制代码都还在（`src/arch/x86_64/vmm.rs` 约 1100 行、`ept.rs`、
+`iommu.rs`；`src/arch/aarch64/vmm.rs` + `stage2.rs`；`src/arch/riscv64/vmm.rs` + `stage2.rs`），
+但 ring-3 仍然没有可用的调用路径：
+
+1. **`SYS_VM_ENTER (-32)` 无 handler**：`abi/src/abi_consts.rs:44` 定义常量，但
+   `src/syscall.rs` dispatch 落 `handle_unknown_syscall`；无 `ThreadState_RunningVM`/
+   `vcpu_update_state_sysvmenter`/`vcpu_sysvmenter_reply_to_user`；`vmm::run()` 全仓无调用者。
+   seL4 参照：`src/arch/x86/c_traps.c:99`（slowpath 截获 `SysVMEnter`）、
+   `src/arch/x86/object/vcpu.c:1109/1124`。
+2. **Vcpu retype 不调 `vmm::create()`**：`object/untyped.rs:177/210` 对 `OT_X86_VCPU`/`OT_ARM_VCPU`
+   只建空 `Entry(Vcpu)`（`mmio_base=0`）；`object/table.rs` 的 `create_vcpu()` 全仓无调用者
+   → `vcpu_handle()` 返回 0，`VCPU_ReadVMCS/WriteVMCS` 都是空操作。seL4 参照：
+   `src/arch/x86/object/objecttype.c:467` `Arch_createObject(seL4_X86_VCPUObject)`，对象大小
+   `seL4_X86_VCPUBits` 而非 12。aarch64 的 `OT_ARM_VCPU` 还缺 `CONFIG_ARM_HYPERVISOR_SUPPORT` 条件；
+   riscv 没有 VCPU 对象类型（`libsel4/arch_include/riscv/.../objecttype.h` 只有 4K/Mega/PT），
+   我们的 riscv `vmm.rs` 属于 easyos 扩展，需在 ABI 声明。
+3. **EPT/IOMMU 对象不能 retype**：`object/untyped.rs` 没有 `OT_X86_EPT_PML4/PDPT/PD/PT`、
+   `OT_X86_IO_PAGE_TABLE` 的创建分支；`decode_frame_invocation` 无 `X86_PageMapEPT`；
+   `decode_tcb_invocation` 的 `INV_TCBSETEPTROOT` 直接 `Err(SE_ILLEGAL_OPERATION)`
+   （`syscall.rs:1170`）；`ObjKind::Ept*` 在 `decode_invocation` 直接拒绝（`syscall.rs:440`）。
+   seL4 参照：`src/arch/x86/object/objecttype.c:473+`、`src/arch/x86/kernel/ept.c`、
+   `src/arch/x86/object/vcpu.c` `decodeSetEPTRoot`。
+4. **x86 VCPU invocation 只有 3 个**（`syscall.rs:1763-1795`）：缺 `Enable/DisableIOPort`、
+   `WriteRegisters`、`Write/ReadMSR`（需 `CONFIG_X86_64_VTX_64BIT_GUESTS`）；且
+   `#[cfg(not(x86_64))]` 直接拒绝，aarch64/riscv 的 VCPU 调用全不可用；`VCPU_SetTCB` 也未在
+   `decode_vcpu_invocation` 里校验 `vcpu_set_tcb` 返回值/TCB 绑定冲突。
+5. **没有 ktest 覆盖**：`ktest/src/tests/virt.rs` 仍只测 IRQ/Domain/SchedControl；无 VM-entry/exit、
+   EPT、VCPU 用例（`ktest/src/harness.rs:93-95` 只有 3 个常量）。
+6. **边界**：`VCPUS` 是全局 `[Vcpu; MAX_VCPU=16]`，VMXON 是 per-core；`vmxoff_core()` 会清当前核
+   VMX 状态，多 vCPU 并发/迁移需 per-core VMXON + IPI 处理。
+
+> 结论：ring3 的 VMM server 可以并行开发，但不能“只改 ring3”。最小 ring0 闭环为：
+> ① VCPU retype→`vmm::create()`（destroy 已接 `lifecycle.rs:111`）；
+> ② EPT/IOMMU 对象 retype + `X86_EPTPDPT/PD/PT Map/Unmap` + `X86_PageMapEPT` + `TCBSetEPTRoot`；
+> ③ 补 x86/aarch64 VCPU invocations（去掉非 x86 的 `cfg` 拒绝）；
+> ④ 实现 `SYS_VM_ENTER`（校验绑定 VCPU → `RunningVM` → `vmm::run()` → 把 exit reason/qual/
+>    guest GPR 写回 VMM 的寄存器/IPC buffer，aarch64/riscv 同路径）；
+> ⑤ 加 VM-entry/exit ktest。
+
+## 12. 接下来建议的修改顺序（复核后）
+
+1. **P0**：11.1 `VM_ATTR` 常量 + Page_Map 传递 attr/PTE 缓存位；11.2 extra-cap CapFault 地址；
+   11.5 BootInfo chunk 终止项；11.7 `user_top()` 值。
+2. **P1**：11.3 `yield_budget` 语义；11.4 `cap_type_word` 补全；11.6 Domain schedule 按
+   `domain.c` 重写 + boot 初始化；11.8 Page_Map/Unmap/PageTable_Unmap 错误码与整表拆卸；
+   11.9 fault 字段归一化；5.3 错误码/抢占；2.5 未映射 PT/VSpace 派生检查；6.6/6.7。
+3. **P2**：4.1 MCS（us→ticks、MIN_BUDGET、round-robin、sporadic、Timeout fault、scConsumed）；
+   2.8/2.9/2.10 CNode/MDB/untyped 回收；5.2/5.4/5.5/5.6 reply/SC donation/Inactive；
+   3.2/3.3 常量与 VTX 条件；8.7 IRQ 全局状态/IOAPIC/MSI；2.6 可抢占 reset。
+4. **P3**：2.3/4.5 对象与 Task/TCB 模型收敛；2.7 设备 untyped 全空间；3.4/3.5/3.6；
+   6.9 VTX/IOMMU ring0 入口与 ktest；7.2 寄存器写回；1.4/1.5/8.x/9.x。
+
+**测试缺口**：本次新的修复均没有 ktest 覆盖（domain schedule configure/set_start/duration、
+bind notification 的负例、同 VA remap 改权限、extra-cap CapFault、Remap 的 RevokeFirst、
+bound ntfn 在 EP recv 上被唤醒、yield budget、BootInfo extra chunk 的遍历）。建议每个 P0/P1
+修复至少加 1 个 `ktest` 用例，并同步更新 `easyrt/tests/abi_check.py` 与
+`easy-os-servers/easy-svc` 的常量（若影响 ABI）。
