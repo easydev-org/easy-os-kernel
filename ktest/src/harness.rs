@@ -247,6 +247,7 @@ pub(crate) mod arch {
     pub const STACK_TOP: u64 = 0x80_0020_0000;
     pub const DATA_VA: u64 = 0x80_5000_0000;
     pub const STARTUP_VA: u64 = 0x86_0000_0000;
+    pub const FRESH_HUGE_VA: u64 = 0x7000_0000_0000;
 }
 #[cfg(target_arch = "riscv64")]
 pub(crate) mod arch {
@@ -258,6 +259,7 @@ pub(crate) mod arch {
     pub const STACK_TOP: u64 = 0x20_0020_0000;
     pub const DATA_VA: u64 = 0x20_5000_0000;
     pub const STARTUP_VA: u64 = 0x2C_0000_0000;
+    pub const FRESH_HUGE_VA: u64 = 0x20_1000_0000;
 }
 
 /// seL4 MessageInfo helpers.

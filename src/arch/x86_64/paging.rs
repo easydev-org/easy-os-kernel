@@ -385,7 +385,8 @@ pub fn map_mmio(pml4: u64, paddr: u64) {
 /// Map a device MMIO page into a user space with explicit write permission
 /// (DEVICE_MAP must not make a read-only Device cap writable).
 pub fn map_mmio_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) {
-    let mut flags = PTE_PRESENT | PTE_USER | PTE_PCD;
+    // MMIO is never executable (W^X); PCD disables caching for device registers.
+    let mut flags = PTE_PRESENT | PTE_USER | PTE_PCD | PTE_NX;
     if write { flags |= PTE_WRITE; }
     map_page(pml4, vaddr & !0xfff, paddr & !0xfff, flags);
 }

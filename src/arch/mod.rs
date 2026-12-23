@@ -20,7 +20,7 @@ pub use interface::{
     idle_halt, new_kernel_space, page_size, read_space,
     tlb_flush_all, unmap_frame, probe_paddr, pt_table_at, attach_table,
     counter, counter_hz,
-    unmap_va, protect_va, map_page_size, probe_mapped_size, send_tlb_shootdown, probe_user_paddr, unmap_frame_sized, split_huge,
+    unmap_va, protect_va, map_page_size, map_device_page, probe_mapped_size, send_tlb_shootdown, probe_user_paddr, unmap_frame_sized, split_huge,
 };
 #[allow(unused_imports)]
 pub use interface::{UNIX_PC_IDX, UNIX_SYSCALL_LEN, TRAP_WORDS};

@@ -79,10 +79,11 @@ pub fn any_cap_to(kind: crate::cap::ObjKind) -> bool {
 pub fn destroy(id: u64) -> usize {
     let _bkl = crate::sync::BKL.lock();
     let i = match idx(id) { Some(i) => i, None => return 0 };
-    let (frame, ty, region_len, from_untyped, vspace_root, dead_refs, dead_fsize) = {
+    let (frame, ty, region_len, from_untyped, vspace_root, dead_refs, dead_fsize, is_dev) = {
         if !(*objs())[i].live { return 0; }
         let dr = (*objs())[i].frame_refs;
         let dfs = (*objs())[i].frame_size;
+        let is_dev = (*objs())[i].is_device;
         free_obj_slot(i);
         let f = (*objs())[i].frame;
         let t = (*objs())[i].ty;
@@ -142,7 +143,7 @@ pub fn destroy(id: u64) -> usize {
         }
         (*objs())[i].frame = 0;
         (*objs())[i].frame_size = 0;
-        (f, t, rl, fu, vr, dr, dfs)
+        (f, t, rl, fu, vr, dr, dfs, is_dev)
     };
     untyped_remove_child(id);
     if ty == ObjType::PageTable && frame != 0 {
@@ -155,6 +156,19 @@ pub fn destroy(id: u64) -> usize {
         forget_vspace(vspace_root);
     }
     let n = crate::sched::revoke_object_everywhere(id);
+    // Device (MMIO) frames/untypeds are platform memory: unmap, never free to PMM.
+    if is_dev {
+        if frame != 0 {
+            let pages = core::cmp::max(1, (dead_fsize as usize) / pmm::FRAME_SIZE);
+            if ty == ObjType::Untyped {
+                let pages = (region_len as usize + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE;
+                for p in 0..pages { crate::sched::unmap_frame_everywhere(frame + (p * pmm::FRAME_SIZE) as u64); }
+            } else {
+                for p in 0..pages { crate::sched::unmap_frame_everywhere(frame + (p * pmm::FRAME_SIZE) as u64); }
+            }
+        }
+        return n;
+    }
     if frame != 0 && from_untyped {
         let pages = match ty {
             ObjType::Frame => core::cmp::max(1, (dead_fsize as usize) / pmm::FRAME_SIZE),

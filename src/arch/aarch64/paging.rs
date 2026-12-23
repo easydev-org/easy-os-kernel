@@ -676,7 +676,7 @@ pub fn map_user_ex(root: u64, vaddr: u64, paddr: u64, write: bool, exec: bool) -
 pub fn map_device_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) {
     unsafe {
         if let Some((l3, i3)) = walk_to_l3(pml4, vaddr) {
-            let mut d = (paddr & !0xfff) | D_VALID | D_AF | D_ATTR_DEVICE | D_TABLE | D_AP_USER;
+            let mut d = (paddr & !0xfff) | D_VALID | D_AF | D_ATTR_DEVICE | D_TABLE | D_AP_USER | D_UXN | D_PXN;
             if !write { d |= 1 << 7; }
             write_entry(l3, i3, d);
         }

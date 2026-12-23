@@ -138,19 +138,46 @@ pub fn grant_root_caps(
         }
     }
 
+    // ---- Device untypeds: platform MMIO windows as seL4 device untypeds ----
+    // seL4 boot model: a device register window is represented by an Untyped
+    // whose BootInfo descriptor carries isDevice=1; only Frames may be retyped
+    // from it. We emit one 4 KiB device untyped per distinct page covered by
+    // the platform's discovered virtio-mmio windows (platform enumeration only,
+    // no device knowledge or driver code in the kernel).
+    let mut dev_pages: [(u64, bool); MAX_NUM_BOOTINFO_UNTYPED_CAPS] =
+        [(0, false); MAX_NUM_BOOTINFO_UNTYPED_CAPS];
+    let mut dev_page_n = 0usize;
+    {
+        let nslots = crate::platform::slot_count();
+        for i in 0..nslots as u64 {
+            let (b, l) = match crate::platform::slot_window(i) { Some(v) => v, None => continue };
+            if l == 0 || b == 0 { continue; }
+            let start = b & !0xfff;
+            let end = (b + l + 0xfff) & !0xfff;
+            let mut pg = start;
+            while pg < end && dev_page_n < dev_pages.len() {
+                let mut seen = false;
+                for k in 0..dev_page_n { if dev_pages[k].0 == pg { seen = true; break; } }
+                if !seen { dev_pages[dev_page_n] = (pg, true); dev_page_n += 1; }
+                pg += 0x1000;
+            }
+        }
+    }
+
     // ---- Untyped caps: free RAM as power-of-two aligned untypeds ----
     let mut untyped_start = 0u64;
     let mut untyped_count = 0usize;
     let mut untyped_list: [(u64, u8, u8); MAX_NUM_BOOTINFO_UNTYPED_CAPS] =
         [(0, 0, 0); MAX_NUM_BOOTINFO_UNTYPED_CAPS];
     let mut slot = NUM_INITIAL_CAPS as u64;
+    let ram_cap = MAX_NUM_BOOTINFO_UNTYPED_CAPS - dev_page_n;
     // Reserve a kernel-private PMM pool for kernel metadata.
     const KERNEL_RESERVE_FRAMES: usize = 32768;
     if let Some((base, mut frames)) = crate::pmm::largest_free_run() {
         if frames > KERNEL_RESERVE_FRAMES { frames -= KERNEL_RESERVE_FRAMES; }
         let mut cur = (base + 0xFFF) & !0xFFF;
         let mut end = base + (frames as u64) * crate::pmm::FRAME_SIZE as u64;
-        while cur < end && untyped_count < MAX_NUM_BOOTINFO_UNTYPED_CAPS {
+        while cur < end && untyped_count < ram_cap {
             // Largest power-of-two block aligned at `cur` and fitting in [cur,end).
             let align = if cur == 0 { 1u64 << MAX_UNTYPED_BITS } else { cur & (!cur + 1) };
             let mut size = align.min(1u64 << MAX_UNTYPED_BITS);
@@ -180,6 +207,24 @@ pub fn grant_root_caps(
             cur += size;
             if end < cur { break; }
             let _ = &mut end;
+        }
+    }
+    // Append the device untypeds (isDevice=1) to the same untyped range.
+    for k in 0..dev_page_n {
+        let pg = dev_pages[k].0;
+        if let Some(uid) = object::create_device_untyped(pg, 0x1000) {
+            if let Some(e) = object::entry(uid) { e.mmio_len = 0x1000; }
+            let mut cap = Cap::new(ObjKind::Untyped(uid), Rights::ALL, 0);
+            cap.block_size = 12;
+            cap.free_index = 0;
+            cap.is_device = true;
+            if crate::sched::give_cap_raw(t, slot as usize, cap) {
+                untyped_list[untyped_count] = (pg, 12, 1);
+                untyped_count += 1;
+                slot += 1;
+            } else {
+                let _ = object::destroy(uid);
+            }
         }
     }
     let untyped_end = slot;

@@ -170,6 +170,7 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                              else { FRAME_SIZE_SMALL };
                     let mut e = init_entry(ObjType::Frame, base, 0, true);
                     e.frame_size = sz;
+                    e.is_device = device;
                     let id = take_slot(e)?;
                     return Some((id, ObjKind::Frame(id)));
                 }
@@ -202,6 +203,7 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                              else { FRAME_SIZE_SMALL };
                     let mut e = init_entry(ObjType::Frame, base, 0, true);
                     e.frame_size = sz;
+                    e.is_device = device;
                     let id = take_slot(e)?;
                     return Some((id, ObjKind::Frame(id)));
                 }
@@ -221,6 +223,7 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                              else { FRAME_SIZE_SMALL };
                     let mut e = init_entry(ObjType::Frame, base, 0, true);
                     e.frame_size = sz;
+                    e.is_device = device;
                     let id = take_slot(e)?;
                     return Some((id, ObjKind::Frame(id)));
                 }
@@ -304,6 +307,20 @@ pub fn create_boot_untyped(base: u64, bytes: u64) -> Option<u64> {
     Some(id)
 }
 
+/// Create a device untyped covering a platform MMIO window (seL4 device untyped:
+/// the range is NOT RAM, never zeroed, never returned to the PMM; only Frames may
+/// be retyped from it).
+pub fn create_device_untyped(base: u64, bytes: u64) -> Option<u64> {
+    if base == 0 || bytes == 0 || !bytes.is_power_of_two() || base & (bytes - 1) != 0 { return None; }
+    if bytes < pmm::FRAME_SIZE as u64 { return None; }
+    let pages = (bytes / pmm::FRAME_SIZE as u64) as usize;
+    let mut e = init_entry(ObjType::Untyped, base, bytes, false);
+    e.is_device = true;
+    let id = take_slot(e)?;
+    if let Some(i) = idx(id) { (*ubits())[i] = alloc::vec![0u64; (pages + 63) / 64]; }
+    Some(id)
+}
+
 pub fn boot_untyped_id() -> u64 { BOOT_UNTYPED_ID.load(Ordering::Relaxed) }
 
 pub fn untyped_info(id: u64) -> Option<(u64, u64)> {
@@ -333,6 +350,14 @@ pub fn frame_info(id: u64) -> Option<u64> {
     match idx(id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Frame => Some((*objs())[i].frame),
         _ => None,
+    }
+}
+
+/// True when the Frame was retyped from a device untyped (MMIO).
+pub fn frame_is_device(id: u64) -> bool {
+    match idx(id) {
+        Some(i) => (*objs())[i].live && (*objs())[i].ty == ObjType::Frame && (*objs())[i].is_device,
+        None => false,
     }
 }
 

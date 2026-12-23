@@ -553,12 +553,14 @@ fn decode_untyped_invocation(
         #[cfg(target_arch = "riscv64")]
         { matches!(new_type, OT_RISCV_GIGA_PAGE | OT_RISCV_4K_PAGE | OT_RISCV_MEGA_PAGE) }
     };
-    if device && !is_frame_type && new_type != OT_UNTYPED {
+    // seL4: a device untyped may only be retyped into frames.
+    if device && !is_frame_type {
         error::set_invalid_argument(1);
         return Err(SE_INVALID_ARGUMENT);
     }
-    if reset {
+    if reset && !device {
         // Reset untyped cap: zero the already-used prefix and restart at 0.
+        // Device memory (MMIO) must never be touched by the kernel.
         let used = (1u64 << block_size).saturating_sub(untyped_free);
         if used > 0 {
             let bytes = (used as usize).min(len as usize);
@@ -571,8 +573,11 @@ fn decode_untyped_invocation(
     for i in 0..num_objects {
         let addr = base + cur;
         if cur + obj_size_bytes > len { break; }
-        // Zero the object memory (seL4 clears on retype).
-        unsafe { core::ptr::write_bytes(addr as *mut u8, 0, obj_size_bytes as usize) };
+        // Zero the object memory (seL4 clears on retype) — never for device
+        // untypeds: MMIO must not be written by the kernel.
+        if !device {
+            unsafe { core::ptr::write_bytes(addr as *mut u8, 0, obj_size_bytes as usize) };
+        }
         let (oid, kind) = match object::retype_one(new_type, addr, user_obj_size, device) {
             Some(v) => v,
             None => return Err(SE_NOT_ENOUGH_MEMORY),
@@ -1532,7 +1537,16 @@ fn decode_frame_invocation(
         if vaddr & (size - 1) != 0 { return Err(SE_ALIGNMENT_ERROR); }
         let root = object::vspace_root(vs_id).ok_or(SE_INVALID_CAPABILITY)?;
         if crate::arch::probe_mapped_size(root, vaddr) != 0 { return Err(SE_DELETE_FIRST); }
-        if !crate::arch::map_page_size(root, vaddr, phys, perms, size) { return Err(SE_ALIGNMENT_ERROR); }
+        // seL4 Page_Map: a Frame retyped from a device untyped is mapped with
+        // device memory attributes (uncached, device-ordered) and is never
+        // treated as normal RAM.
+        let device_frame = object::frame_is_device(frame_id);
+        if device_frame {
+            if size != crate::arch::page_size() { return Err(SE_INVALID_ARGUMENT); }
+            if !crate::arch::map_device_page(root, vaddr, phys, perms) { return Err(SE_ALIGNMENT_ERROR); }
+        } else if !crate::arch::map_page_size(root, vaddr, phys, perms, size) {
+            return Err(SE_ALIGNMENT_ERROR);
+        }
         object::bump_frame_refs(frame_id, 1);
         object::note_vspace_fresh_map(root);
         // Record mapping on the frame cap.

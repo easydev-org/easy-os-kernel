@@ -32,6 +32,10 @@ pub trait Arch {
     /// installing one huge leaf when size > PAGE. Fails if the target leaf is
     /// already occupied (no implicit splitting). seL4 Page_Map for sized frames.
     fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, size: u64) -> bool;
+    /// Map a device (MMIO) 4 KiB page with device memory attributes (x86 PCD /
+    /// aarch64 Device-nGnRnE / riscv non-cached). Used for Frames retyped from
+    /// a device untyped (seL4 device Frame Page_Map).
+    fn map_device_page(space: u64, vaddr: u64, paddr: u64, perms: u64) -> bool;
     /// Unmap every leaf mapping that maps `frame .. frame+size` from `space`;
     /// returns the number of leaf mappings cleared (matching frame refs).
     fn unmap_frame_sized(space: u64, frame: u64, size: u64) -> usize;
@@ -93,6 +97,10 @@ pub fn protect_va(space: u64, vaddr: u64, perms: u64) -> bool { Impl::protect_va
 #[inline]
 pub fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, size: u64) -> bool {
     Impl::map_page_size(space, vaddr, paddr, perms, size)
+}
+#[inline]
+pub fn map_device_page(space: u64, vaddr: u64, paddr: u64, perms: u64) -> bool {
+    Impl::map_device_page(space, vaddr, paddr, perms)
 }
 #[inline]
 pub fn unmap_frame_sized(space: u64, frame: u64, size: u64) -> usize {

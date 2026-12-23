@@ -200,8 +200,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                         if crate::boot_task::grant_root_caps(t, archive, paddr, size) {
                             sched::set_persistent();
                             sched::run();
+                            serial::write_str("[mk] scheduler: all user tasks exited; halting\n");
+                        } else {
+                            serial::write_str("[mk] PANIC: root capabilities grant failed\n");
                         }
-                        serial::write_str("[mk] PANIC: root capabilities grant failed\n");
                     }
                     None => serial::write_str("[mk] PANIC: bootstrap is not a loadable ELF\n"),
                 }

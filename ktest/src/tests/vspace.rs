@@ -47,6 +47,34 @@ pub(crate) unsafe fn run() {
     let _ = r;
     check(r == 0 || r == SE_DELETE_FIRST || r == SE_ILLEGAL_OPERATION, "vspace_pagetable_map_status");
 
+    // 5b) Device untyped (seL4 device memory): BootInfo lists isDevice=1
+    // untypeds covering the platform MMIO windows; only Frames may be retyped
+    // from one, and Page_Map maps the device Frame with device attributes.
+    let ustart = bi(BI_UNTYPED);
+    let uend = bi(BI_UNTYPED + 1);
+    let mut dev_slot = 0u64;
+    let mut dev_bits = 0u64;
+    for i in 0..(uend - ustart).min(50) as usize {
+        let d = *((arch::STARTUP_VA as *const u64).add(BI_UNTYPED_LIST + i * 2 + 1));
+        if (d >> 8) & 1 == 1 { dev_slot = ustart + i as u64; dev_bits = d & 0xff; break; }
+    }
+    check(dev_slot != 0 && dev_bits == 12, "vspace_device_untyped_present");
+    if dev_slot != 0 {
+        // Non-frame retype from a device untyped must fail.
+        let ep_bad = retype(dev_slot, OT_ENDPOINT, 4, 1);
+        check(is_err(ep_bad), "vspace_device_retype_nonframe_rejected");
+        // Frame retype + Page_Map at a fresh user VA.
+        let df = retype(dev_slot, OT_PAGE, 12, 1);
+        check(!is_err(df), "vspace_device_frame_create");
+        let dva = arch::FRESH_HUGE_VA + 0x10_0000;
+        let r = invoke_caps(df, page_map_label(), &[dva, R_READWRITE, 0], &[SELF_VSPACE]);
+        check(r == 0, "vspace_device_frame_map");
+        let r = invoke0(df, page_unmap_label());
+        check(r == 0, "vspace_device_frame_unmap");
+        let r = invoke_caps(df, page_map_label(), &[dva, R_READ, 0], &[SELF_VSPACE]);
+        check(r == 0 || r == SE_DELETE_FIRST, "vspace_device_frame_ro_map");
+    }
+
     // 6) ASID control / pool: assign an ASID to a VSpace.
     let asid_pool = retype(boot_untyped(), OT_PAGE, 12, 1);
     let _ = asid_pool;

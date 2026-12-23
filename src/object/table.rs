@@ -77,6 +77,9 @@ pub(crate) struct Entry {
     pub(crate) sc_refill_n: u8,
     pub(crate) frame_refs: u32,
     pub(crate) frame_size: u64,
+    /// true when this object backs device memory (MMIO) rather than RAM
+    /// (seL4: Frame retyped from a device untyped; never zeroed, never freed).
+    pub(crate) is_device: bool,
     pub(crate) reply_to: i16,
     pub(crate) reply_seq: u64,
     pub(crate) reply_can_grant: bool,
@@ -127,7 +130,7 @@ pub(crate) const DEAD: Entry = Entry {
     tcb_fault: FaultInfo::null(), tcb_lookup_fault: crate::error::LookupFault::none(),
     sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_badge: 0, sc_sporadic: false,
     sc_max_refills: 0, sc_consumed: 0, sc_ntfn: 0, sc_refill: [(0, 0); MAX_SC_REFILL], sc_refill_n: 0,
-    frame_refs: 0, frame_size: 0, reply_to: -1, reply_seq: 0,
+    frame_refs: 0, frame_size: 0, is_device: false, reply_to: -1, reply_seq: 0,
     reply_can_grant: false, cnode: core::ptr::null_mut(), badge: 0, ntfn_sc: 0,
     ntfn_state: 0, ntfn_q: crate::sched::WaitQ::new(),
     asid_base: 0, asid_used: 0, irq_active: false,
@@ -487,6 +490,19 @@ pub fn owned_frame_ranges() -> alloc::vec::Vec<(u64, u64)> {
 }
 
 #[inline]
+/// True if `frame` is device memory (a live device Frame or inside a device
+/// untyped). Device frames are never returned to the PMM.
+pub fn is_device_frame(frame: u64) -> bool {
+    let f = frame & !0xfff;
+    for i in 0..objs().len() {
+        let e = &(*objs())[i];
+        if !e.live { continue; }
+        if e.ty == ObjType::Frame && e.is_device && (e.frame & !0xfff) == f { return true; }
+        if e.ty == ObjType::Untyped && e.is_device && f >= e.frame && f < e.frame + e.mmio_len { return true; }
+    }
+    false
+}
+
 pub fn frame_in_ranges(ranges: &[(u64, u64)], frame: u64) -> bool {
     let f = frame & !0xfff;
     let mut lo = 0usize;
