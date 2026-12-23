@@ -1,0 +1,855 @@
+# easy-os-kernel vs seL4 内核逐项差异审计
+
+- 被审计对象：本仓库 `src/`（微内核部分，不含 `easyrt/`、`abi/` 用户侧包装）。
+- 参考实现：seL4 `17.0.0-dev`（`/tmp/sel4-ref`，commit `6afa59f`）。
+- 参考配置（对照时使用）：
+  `CONFIG_KERNEL_MCS=y`、`CONFIG_ENABLE_SMP_SUPPORT=y`、`CONFIG_IOMMU=y`（x86 默认 ON）、
+  `CONFIG_DEBUG_BUILD=y`（默认）、`CONFIG_PRINTING=y`、`CONFIG_SET_TLS_BASE_SELF=y`、
+  `CONFIG_VTX=n`、`CONFIG_HARDWARE_DEBUG_API=n`、`CONFIG_DANGEROUS_CODE_INJECTION=n`、
+  `CONFIG_ENABLE_BENCHMARKS=n`、`CONFIG_NUM_DOMAINS=1`、`CONFIG_NUM_PRIORITIES=256`、
+  `CONFIG_MAX_NUM_BOOTINFO_UNTYPED_CAPS=230`、`CONFIG_ROOT_CNODE_SIZE_BITS=12`。
+- 每个条目标注：**现状**（本仓库代码位置）→ **seL4 行为**（参考位置）→ **影响** → **推荐修法**。
+
+---
+
+## 0. 总览（按优先级）
+
+| # | 问题 | 严重度 | 建议动作 |
+|---|---|---|---|
+| 1 | Fault IPC 用 `do_call=false`，故障线程不等待 handler 回复 | 高 | 改为 Call（`do_call=true`、`canGrantReply=true`） |
+| 2 | Bound notification 唤醒条件过严（要求阻塞在同一 ntfn 上） | 高 | 满足 `BlockedOnReceive` 即唤醒并 `cancelIPC` |
+| 3 | 子 untyped 的 `mmio_len=0` / bitmap 空，不能继续 retype | 高 | 记住子 untyped 的 `block_size` 与范围 |
+| 4 | `create_boot_untyped` 每次覆盖全局 range，`free_frame` 可能误回收 | 高 | 改为区间表 / 不再用全局单区间 |
+| 5 | `DebugCapIdentify` 返回的 cap tag 编号与 seL4 不同 | 高（ABI） | 对齐 seL4 `cap_tag_t` 并改 ktest/easyrt |
+| 6 | BootInfo 在 `untypedList` 后追加 3 个 word | 高（ABI） | 改走 `extraLen`+`extraBIPages` 的 chunk 或在私有扩展里承载 |
+| 7 | MCS 预算/refill/Timeout fault 为近似实现 | 高 | 按 seL4 `schedcontrol.c`/`thread.c` 实现 us→ticks、refill、Timeout |
+| 8 | `DomainScheduleConfigure/SetStart` 空实现、`domain_tick` 不看 duration | 中高 | 按 `domain.c` 实现校验与 duration 轮转 |
+| 9 | `Page_Map` 缺地址范围校验、重映射/属性/按 VA 卸载语义 | 中高 | 按 `arch/x86/kernel/vspace.c` 对齐 |
+| 10 | `deriveCap` 缺 untyped 带子对象 `RevokeFirst` 等 | 中 | 按 `objecttype.c:deriveCap` 补 |
+| 11 | `IRQIssueIRQHandler` 重复检测只看已绑定 notification | 中 | 加全局 IRQ active 状态 |
+| 12 | `TCB_Bind/UnbindNotification` 缺校验 | 中 | 按 `decodeBindNotification` 补 |
+| 13 | aarch64 异常分类用 x86 向量号判断 | 中（aarch64） | 按 aarch64 EC 判定 VM fault |
+| 14 | 常量不一致（untyped caps、domains、domain schedules、TCB_BITS、RISCV 类型、VTX 标签） | 中 | 与 seL4 配置对齐或显式声明差异 |
+| 15 | BootInfo `userImageFrames/Paging` 空、IOMMU caps 空 | 中 | 发放 root image frame caps；IOMMU 字段按配置 |
+| 16 | 设备 untyped 仅覆盖 virtio-mmio 窗口 | 中 | 按 seL4“保留区之外全设备空间”切 untyped |
+| 17 | `KERNEL_RESERVE_FRAMES=32768` 128 MiB 不给 root task | 中 | 让内核元数据池从 untyped 之外的少量保留区取，或显式文档化 |
+| 18 | `handleInvocation` 仅在 `can_grant()` 时解析 extra caps | 中 | 无条件 `lookupExtraCaps`（同 seL4） |
+| 19 | `SYS_YIELD` 不扣 MCS budget | 中 | 按 MCS `handleYield` 扣费 |
+| 20 | 架构性差异（全局 task 表、内核堆对象、BKL、TLB shootdown 模型） | 设计 | 记录并逐步收敛 |
+
+---
+
+## 1. Syscall / 故障处理
+
+### 1.1 Fault IPC 不是 Call（高）
+
+- **现状**：`src/syscall.rs:203-215` `handle_fault()` 调用
+  `sched::send_ipc(true /*blocking*/, false /*do_call*/, ...)`。
+- **seL4**：`src/kernel/faulthandler.c:40-45`（MCS）：
+  `sendIPC(true, /*do_call=*/true, badge, canGrant, /*canGrantReply=*/true, canDonate, tptr, ep)`。
+  即 fault 是 **Call**，故障线程进入 `BlockedOnReply`，只有 fault handler 用 Reply 回复后
+  才恢复（或按 reply 修改寄存器）。
+- **影响**：我们的故障线程发出 fault 后立即变回 `ST_RUNNABLE`（`sched/ipc.rs:528-536`），
+  fault handler 的 Reply（`handleFaultReply`）几乎走不到；`handle_fault_reply` 成为死路径，
+  `TCB` 故障恢复语义不成立。
+- **推荐**：
+  1. `handle_fault` 调 `send_ipc(true, true, cap.badge, cap.can_grant(), true, can_donate, tid, ep_id)`；
+  2. 保证 `do_call` 路径建立 reply 对象关联（`pending_reply_obj`）并阻塞 `BLK_REPLY`；
+  3. 在 `do_reply_transfer` 中走 `handle_fault_reply` 分支（现在已有，需可达）。
+
+### 1.2 `handleInvocation` 条件解析 extra caps（中）
+
+- **现状**：`src/syscall.rs:230-240`：只有 `cap.can_grant()` 才调 `sched::lookup_extra_caps`。
+- **seL4**：`src/api/syscall.c:318-327` 无条件 `lookupExtraCaps`（失败 → CapFault），
+  `doNormalTransfer`（`src/kernel/thread.c:211-218`）里才按 `canGrant` 决定是否解析。
+- **影响**：无 Grant 的 cap 上带非法 extra CPtr 时，我们不报 CapFault；且 `GetExtraCPtr` 越界
+  行为不同。
+- **推荐**：`handle_invocation` 无条件解析一次，存入 `Args.extra`；发送路径按 `can_grant` 再决定是否使用。
+
+### 1.3 `SYS_YIELD` 不扣 MCS budget（中）
+
+- **现状**：`src/syscall.rs:167-170` `handle_yield` 只 `sched::schedule()`。
+- **seL4**：`src/api/syscall.c:535-548`（MCS `handleYield`）：把当前 `ksConsumed` 计入
+  `scConsumed`，`chargeBudget(head.rAmount, false)`，并保留“只计已消费部分”。
+- **影响**：yield 不计费导致 SC 预算语义偏差；持有 SC 的服务可免费让出。
+- **推荐**：在 `handle_yield` 里按 MCS 逻辑扣当前线程的 `sc_remaining/sc_consumed`，再调度。
+
+### 1.4 `setTLSBase` 只写 Task 字段（低）
+
+- **现状**：`src/syscall.rs:109-113` 只更新 `Task.tls_base`。
+- **seL4**：`src/api/syscall.c:242-252` → `Arch_setTLSRegister(tls_base)` 立即写硬件寄存器
+  （x86 FS_BASE MSR / aarch64 TPIDR_EL0 / riscv tp）。
+- **影响**：当前线程在同一次调度内马上读 TLS（如 FS:0）会读到旧值。
+- **推荐**：在当前线程时立即 `arch` 写 TLS 寄存器，同时保存 `Task.tls_base`。
+
+### 1.5 Debug 系 syscall 语义不全（低）
+
+- **现状**：`src/syscall.rs:81-108`：`DebugHalt` 打印后死循环；
+  `DebugNameThread` / `DebugDumpScheduler` / `DebugSnapshot` 直接 `return scno`。
+- **seL4**：`src/api/syscall.c:96-165`：`DebugHalt` 打印线程名后 `halt()`；
+  `DebugNameThread` 校验 cap 必须是 TCB、从 IPC buffer 取名字；
+  `DebugSnapshot` 调 `debug_capDL()`。
+- **推荐**：至少实现 `DebugNameThread` 的 cap 类型/长度检查；其余可保留空实现并在文档声明未支持。
+
+### 1.6 未知 syscall 的故障投递路径（中，随 1.1 修复）
+
+- **现状**：`src/syscall.rs:179-183` 设置 `FAULT_UNKNOWN_SYSCALL` 后 `handle_fault`。
+- **seL4**：`src/api/syscall.c:258-263` 同样设置 `current_fault = UnknownSyscall_new(w)`，
+  然后 `handleFault` + `schedule/activateThread`。
+- **推荐**：随 1.1 变 Call 后，`handle_unknown_syscall` 需正确以 call 形式发 fault，并保证
+  失败回复后线程被挂起。
+
+---
+
+## 2. Capability / CSpace / Untyped
+
+### 2.1 `DebugCapIdentify` 的 cap tag 编号（高，ABI）
+
+- **现状**：`src/syscall.rs:164-186`：
+  `0 null, 1 untyped, 2 endpoint, 3 notification, 4 TCB, 5 CNode, 6 Frame, 7 PageTable, 8 VSpace, 9 Reply, 10 SchedContext, 11 SchedControl, 12 IrqControl, 13 IrqHandler, 14 AsidControl, 15 AsidPool, 16 Domain, 17 Vcpu`。
+- **seL4**：`include/object/structures_64.bf` + `include/arch/x86/arch/64/mode/object/structures.bf`
+  `cap_tag_t`（bitfield 生成顺序）：
+  `0 null_cap, 1 untyped_cap, 2 endpoint_cap, 3 notification_cap, 4 reply_cap, 5 cnode_cap, 6 thread_cap, 7 irq_control_cap, 8 irq_handler_cap, 9 zombie_cap, 10 domain_cap, 11 frame_cap, ...`
+  （x86 之后是 `page_table_cap`, `page_directory_cap`, `pdpt_cap`, `pml4_cap`, `asid_control_cap`, `asid_pool_cap`, `io_port_control_cap`, `io_port_cap`, `io_space_cap`, `io_page_table_cap`, `vcpu_cap`, `ept_*_cap`）。
+- **影响**：用户态（libsel4 `seL4_DebugCapIdentify`）按 seL4 编号判断会全错；ktest 的
+  `initial_tcb_cap == 4` 等也按我们的编号写。
+- **推荐**：改 `cap_type_word` 为 seL4 编号（`Tcb=6, Frame=11, ...`），同步更新
+  `ktest/src/tests/boot.rs`、`easyrt` 中相关断言；若不改，必须在文档显式声明“非 seL4 扩展”。
+
+### 2.2 子 untyped 不能继续 retype（高，功能 bug）
+
+- **现状**：`src/object/untyped.rs:132`（`OT_UNTYPED => ObjType::Untyped`）→ 对象创建分支
+  `untyped.rs:279-283`：
+  ```rust
+  ObjType::Untyped => {
+      let id = take_slot(init_entry(ObjType::Untyped, base, 0, true))?;
+      (ty, id, ObjKind::Untyped(id))
+  }
+  ```
+  `init_entry(..., len=0)` → `mmio_len=0`；`ubits()[i]` 为空 `Vec`。
+  `untyped_info()`（`untyped.rs:313-320`）返回 `(frame, mmio_len)` → 长度 0。
+- **seL4**：`src/object/objecttype.c:592-595` `createObject(seL4_UntypedObject)`：
+  `cap_untyped_cap_new(0, !!deviceMemory, userSize, WORD_REF(regionBase))`，
+  子 untyped 有完整 block size 且 `freeIndex=0`。
+- **影响**：任何对子 untyped 的 `Untyped_Retype` 都会因 `untyped_free=0` 返回
+  `SE_NOT_ENOUGH_MEMORY`（`syscall.rs:576`）。
+- **推荐**：给 `Entry` 复用 `frame_size` 或新字段保存 untyped 的 `size_bits`（或在
+  `ObjType::Untyped` 分支设置 `e.mmio_len = 1 << user_size`），并分配空 bitmap；同时
+  `untyped_info` 对 child 返回真实长度。`retype_one` 增加 `user_size` 在建 `ObjType::Untyped` 时传入。
+
+### 2.3 内核对象并不从 untyped 内存构造（高，模型差异）
+
+- **现状**：`src/object/untyped.rs:129-286`：`retype_one` 对 Endpoint / Notification /
+  Reply / CNode / TCB / SchedContext 忽略 `base`，只在内核对象表/堆中分配；仅 Frame 用 `base`。
+  `decode_untyped_invocation`（`syscall.rs:574-585`）仍然对 `addr` 做 `write_bytes(0)` 清零。
+- **seL4**：`src/object/objecttype.c:532-645` + `untyped.c`：对象直接落在 untyped 区域，
+  用 `ptr_retyp`/`createNewObjects` 写入内存；kernel 不 `Box`/`Vec` 动态分配内核对象。
+- **影响**：untyped free index 被消耗但内存未用于该对象；revoke/delete 后 untyped 区域不可复用
+  （只是 free index 回退/重置）；`KERNEL_RESERVE` 之外的对象内存实际来自 PMM 元数据池。
+- **推荐**：分步收敛：
+  1. 短期：`retype_one` 对 CNode/TCB/Endpoint 等仍可用池，但 `Entry.frame` 记录 `base` 并
+     让 `untouched` 的 untyped 字节负责清零（现在已清零）；
+  2. 中期：CNode 表/Endpoint 队列/Task 上下文放进对应 untyped 区域（对象内嵌布局），
+     去掉 `alloc_zeroed`/`Box`。
+  3. 与 2.2 一起做，确保 `createNewObjects` 的 fan-out 循环对每个 slot 使用 `addr = nextFreeArea + i<<objSize`。
+
+### 2.4 `create_boot_untyped` 覆盖全局 boot untyped range（高，功能 bug）
+
+- **现状**：`src/object/untyped.rs:300-309`：每次调用 `crate::pmm::set_boot_untyped_range(base, bytes)`；
+  `src/pmm.rs:371-383` 只保存单个 `(lo, hi)` 对。
+  `boot_task.rs:166` 对每个 RAM untyped 都调用 `create_boot_untyped`。
+- **seL4**：`src/kernel/boot.c:787-850`：`ndks_boot.freemem[]` 记录所有空闲区，
+  `create_untypeds_for_region` 逐区切 untyped；无“全局单区间”概念。
+- **影响**：`in_boot_untyped(addr)` 只覆盖**最后一个** untyped 区间；其它 RAM untyped 分配出的
+  Frame 在 `destroy`→`pmm::free_frame` 时不会被拦截，会被错误地还回 PMM（与 untyped 内存叠加）。
+- **推荐**：把 `BOOT_UNTYPED_RANGE` 改成 `Vec<(u64,u64)>` 区间表（或直接按 untyped 对象表查：
+  `object::is_in_any_untyped(addr)`），`free_frame` 先查该表。
+
+### 2.5 `deriveCap` 语义缺失（中）
+
+- **现状**：`src/cspace.rs:157-164` `derive_cap` 直接拷贝 cap。
+- **seL4**：`src/object/objecttype.c:63-100`：
+  - `cap_zombie_cap` → null cap；
+  - `cap_irq_control_cap` → null cap（之后 Copy/Mint 会因 null 报 IllegalOperation）；
+  - `cap_untyped_cap` → `ensureNoChildren` 失败（有子对象）则返回 null cap + `RevokeFirst`；
+  - `Arch_deriveCap`：对未映射 PT/PD/PDPT/PML4 等返回 `IllegalOperation`。
+- **影响**：带子对象的 untyped 可以被 `CNode_Copy/Mint` 复制；`irq_control_cap` 的复制/薄荷
+  不报错；arch caps 复制未校验 mapped 状态。
+- **推荐**：在 `cspace::derive_cap` 返回 `Result<(Cap, Option<u64>)>` 或增加 `derive_cap_checked(slot, cap)`，
+  按 seL4 分支实现；`decode_cnode_invocation` 用它替换 `derive_cap` 调用。
+
+### 2.6 `retype` 里 reset untyped 不支持 preemption（低-中）
+
+- **现状**：`src/syscall.rs:561-568`：`reset && !device` 时一次 `write_bytes(used)`。
+- **seL4**：`src/object/untyped.c:235-270` `resetUntypedCap` 按 `RESET_CHUNK_BITS` 分块清零并
+  `preemptionPoint()`。
+- **影响**：大 untyped 首次 retype 可能长时间关中断/不可抢占。
+- **推荐**：按 chunk（如 256 字节或 1 页）清零，在循环里检查中断/preemption。
+
+### 2.7 设备 untyped 覆盖范围窄（中）
+
+- **现状**：`src/boot_task.rs:143-232`：只把 `platform::slot_window()` 枚举的 virtio-mmio 窗口
+  切成每页 4 KiB 的 device untyped（`dev_page_n` 上限 50）。
+- **seL4**：`src/kernel/boot.c:787-850`：把 `reserved[]` 之间以及 `[start, CONFIG_PADDR_USER_DEVICE_TOP)`
+  的所有未保留物理空间切成 `deviceMemory=true` 的 untyped；x86 上覆盖整个设备 MMIO 空间。
+- **影响**：LAPIC/IOAPIC/UART 之外的设备 MMIO（如 PCI ECAM）ring-3 拿不到；设备数量超过 50 页时截断。
+- **推荐**：在 arch `platform`/`boot` 暴露“physical memory map + 保留区”；`boot_task` 按 seL4
+  `create_untypeds_for_region` 规则遍历所有非 RAM、非保留物理区间生成 device untyped
+  （`MAX_NUM_BOOTINFO_UNTYPED_CAPS` 对齐到 230）。同时 `bootinfo_untyped_desc` 描述符保持
+  `isDevice` 位（已符合）。
+
+### 2.8 Untyped retype 参数校验细节（低）
+
+- **现状**：`src/syscall.rs:468-545`：
+  - 排除了 `user_obj_size >= 64`；`OT_CAP_TABLE` 额外限制 `user_obj_size > 20`（`syscall.rs:495-498`）；
+  - 没有 `newType == OT_UNTYPED` 时 `userObjSize < seL4_MinUntypedBits` 的单独检查（`syscall.rs:500-503` 有 ✓）；
+  - 没有 `object_size > MAX_UNTYPED_BITS` 之外的 `userObjSize` 高 32 位检查（有 `>=64`）。
+- **seL4**：`src/object/untyped.c:56-112`：`newType >= seL4_ObjectTypeCount` → InvalidArgument；
+  `userObjSize >= wordBits || objectSize > seL4_MaxUntypedBits` → RangeError(0, MaxUntypedBits)；
+  CNode 只检查 `userObjSize == 0`；无 20 上限（由 `MaxUntypedBits` 与 untyped 大小限制）。
+- **推荐**：去掉 20 的硬编码（或改为 `object_size > MAX_UNTYPED_BITS` 检查，x86 47）；
+  `OT_TCB` 的 `object_size > 12` 检查同理移除（TCB 大小固定由 `seL4_TCBBits` 决定）。
+
+### 2.9 `CNode_Copy/Mint/Move/Mutate/Rotate` 的 MDB/权限语义（中）
+
+- **现状**：`src/syscall.rs:655-756`：
+  - `INV_CNODECANCELBADGEDSENDS` 只检查 `Endpoint`，未检查 Send+Receive+Grant+GrantReply；
+  - `CNode_Mint` 的 `update_cap_data` 失败判断有；`CNode_Move` 不处理“目标非空”之外的 MDB；
+  - `CNode_Revoke/Delete`（`syscall.rs:617-643`）直接调 `delete_slot`/`revoke_cap_subtree`，没有
+    `slotCapLongRunningDelete` 保护（当前线程 TCB/CNode 被删时 seL4 用 zombie/long-running delete）。
+- **seL4**：`src/object/cnode.c:42-313` + `include/object/objecttype.h:20` `hasCancelSendRights`：
+  - `CancelBadgedSends` 要求 endpoint cap 同时有 Send/Receive/Grant/GrantReply（`objecttype.c:282-292`）；
+  - `CNode_Delete` 对带子对象的 cap 返回 `RevokeFirst`（僵尸/长删路径）；
+  - `CNode_Copy/Mint` 的 `deriveCap` 失败要返回对应错误（见 2.5）。
+- **推荐**：补 `has_cancel_send_rights`；`delete_slot`/`finalise_cap` 在删除 TCB/CNode/VSpace
+  前检查是否当前线程的根/正在使用，或实现 zombie 占位。
+
+### 2.10 `finalise_cap` 不回收 untyped（低-中）
+
+- **现状**：`src/syscall.rs:757-770`：`finalise_cap` 对所有非 untyped cap 只在 `!any_cap_to`
+  时 `object::destroy`；`Untyped` 不释放，子对象销毁只 `untyped_remove_child` 计数。
+- **seL4**：删除带子对象的 cap 会最终 revoke 所有子 cap 并回收 untyped 区域（`cteDelete` + zombies）。
+- **推荐**：`destroy` 对象时把其占用的 untyped 区间（`frame..frame+size`）清零 bitmap 位并
+  从 untyped 子对象移除；`CNode_Revoke` 递归删除子 cap（当前 `revoke_cap_subtree` 已做 cap 层）。
+
+---
+
+## 3. Boot / BootInfo
+
+### 3.1 BootInfo 尾部扩展（高，ABI）
+
+- **现状**：
+  - `abi/src/abi_consts.rs:271-278`：
+    ```rust
+    pub const BI_UNTYPED_LIST: usize = 23; // 50 entries * 2 words
+    pub const BI_BOOT_PAYLOAD_SLOT: usize = BI_UNTYPED_LIST + MAX_NUM_BOOTINFO_UNTYPED_CAPS * 2;
+    pub const BI_BOOT_PAYLOAD_PAGES: usize = BI_BOOT_PAYLOAD_SLOT + 1;
+    pub const BI_BOOT_PAYLOAD_SIZE: usize = BI_BOOT_PAYLOAD_SLOT + 2;
+    pub const BI_WORDS: usize = BI_BOOT_PAYLOAD_SLOT + 3;
+    ```
+  - `src/boot_task.rs:351-353` 写入这 3 个 word。
+- **seL4**：`libsel4/include/sel4/bootinfo_types.h:57-78`：`untypedList` **必须是最后一个成员**；
+  额外信息走 `extraLen` + `extraBIPages`（`seL4_BootInfoHeader { id, len }` 链，`bootinfo_types.h:100-130`）。
+- **影响**：按 `seL4_BootInfo` C 结构体读取的 libsel4 会读到不存在的字段/越界；`MAX_NUM_BOOTINFO_UNTYPED_CAPS`
+  变化时偏移也会变。
+- **推荐**：
+  1. 把 payload 信息放到 `extraBIPages` 指向的额外 BootInfo 页里的自定义 `seL4_BootInfoHeader` chunk
+     （例如 `SEL4_BOOTINFO_HEADER_PADDING` 之后的平台自定义 ID，或复用 FDT/vendor chunk ID 约定），
+     root task 用 `extraLen` 遍历；
+  2. 或保留 payload 信息但只放在 root task 的专用 slot（如 `CAP_*` 保留槽）并用 `easyrt` 约定读取，
+     不改 `seL4_BootInfo` 布局；
+  3. `BI_WORDS` 回到 `BI_UNTYPED_LIST + MAX_NUM_BOOTINFO_UNTYPED_CAPS * 2` 并与 seL4 一致。
+
+### 3.2 常量不一致（中）
+
+| 常量 | 我们（`abi/src/abi_consts.rs`） | seL4 默认 |
+|---|---|---|
+| `MAX_NUM_BOOTINFO_UNTYPED_CAPS` | 50 | 230（`config.cmake:178`） |
+| `NUM_DOMAINS` | 16 | 1（`config.cmake:185`） |
+| `NUM_DOMAIN_SCHEDULES` | 16 | 100（`config.cmake:190`） |
+| `ROOT_CNODE_SIZE_BITS` | 12 | 12 ✓ |
+| `RETYPE_FAN_OUT_LIMIT` | 256 | 256 ✓ |
+| `MIN_UNTYPED_BITS` | 4 | 4 ✓ |
+| `MAX_UNTYPED_BITS` x86/arm/riscv | 47/47/38 | 47/47/38 ✓ |
+| `TCB_BITS` x86_64 | 12 | `XSAVE_SIZE>=832 ? 12 : 11` |
+| `ASID_POOL_BITS` | 12 | 12 ✓ |
+| `PAGE_TABLE_BITS`/`VSPACE_BITS` | 12/12 | 12/12 ✓（aarch64 hypervisor 40PA 时 VSpaceBits=13） |
+| `MIN_SCHED_CONTEXT_BITS` | 7 | 7 ✓ |
+| `MAX_PRIO`/`NUM_PRIORITIES` | 255/256 | 255/256 ✓ |
+
+- **推荐**：把 `MAX_NUM_BOOTINFO_UNTYPED_CAPS` 改为 230（或与 kernel 配置统一 source of truth）；
+  `NUM_DOMAINS`/`NUM_DOMAIN_SCHEDULES` 与 `config.cmake` 默认对齐（或显式在 `abi` 配置生成器里定义）；
+  `TCB_BITS` 由 `xsave_size` 条件决定。
+
+### 3.3 Invocation 编号未按 VTX 条件（中，ABI）
+
+- **现状**：`abi/src/abi_invocation.rs:56-80` x86 编号假定 `CONFIG_VTX=y`：
+  `INV_X86PAGEMAPEPT=51`、`INV_X86ASIDCONTROLMAKEPOOL=52`、`INV_X86ASIDPOOLASSIGN=53`、
+  `INV_X86IOPORTCONTROLISSUE=54`、`INV_X86IRQISSUEIRQHANDLERIOAPIC=61`、`MSI=62` 等；
+  并把 `INV_TCBSETEPTROOT`/`X86VCPU*`/`X86EPT*` 计入。
+- **seL4**：`libsel4/arch_include/x86/interfaces/sel4arch.xml` 中 `X86PageMapEPT`、`TCBSetEPTRoot`、
+  `X86VCPUSetTCB`、`X86VCPUReadVMCS`、…、`X86EPTPTUnmap` 都有 `<condition><config var="CONFIG_VTX"/></condition>`；
+  `invocation_header_gen.py` 对未启用的 `#if` 直接不编号。`CONFIG_VTX=OFF` 时：
+  `X86PageMapIO=51`（IOMMU on），`X86ASIDControlMakePool=52`、`ASIDPoolAssign=53`、`IOPortControlIssue=54`、
+  `IRQIssueIRQHandlerIOAPIC=60`、`MSI=61`。开启 VTX 时才出现 `PageMapEPT=51` 并把后续后移。
+- **推荐**：明确本内核的 VTX 支持状态：
+  - 若 `CONFIG_VTX` 恒关（当前 `src/syscall.rs` 对 VCPU 只实现少量，且无 `X86_EPTPML4` retype 路径），
+    按 `VTX=off` 重新生成 `abi_invocation.rs`（去掉 VCPU/EPT/EPT 相关 label，或置为 `u32::MAX` 未支持值）；
+  - 若支持 VTX，按 `CONFIG_VTX` 条件分别生成两套/用 `#[cfg(feature)]`。
+  - `abi_consts.rs` 同样对 VTX 对象类型做条件。
+
+### 3.4 Root task 的 `userImageFrames`/`userImagePaging` 为空（中）
+
+- **现状**：`src/boot_task.rs:318-327`：`user_image_frames_start = slot; user_image_frames_end = slot;`
+  （空区间），`userImagePaging` 同样为空；root ELF 的物理页由 kernel 内部映射，无 Frame/PageTable cap。
+  ktest 的 `boot_` 检查未覆盖该区域。
+- **seL4**：`src/kernel/boot.c:385-420,493-560`：`create_frames_of_region` 给 root task 每个 image
+  页一个 Frame cap（`userImageFrames`），每个页表一个 PageTable cap（`userImagePaging`），
+  root task 可自行 map/unmap/protect 自身镜像页。
+- **影响**：`init`/用户态无法重映射或释放自身 image；与 seL4 行为不一致（`userImageFrames` 区间为空）。
+- **推荐**：在 `spawn_root_task` 时记录 ELF 加载的物理页/页表，`grant_root_caps` 中为它们
+  建 Frame/PageTable caps 并填入对应 SlotRegion（槽号从 `slot` 递增，注意 `empty` 起点后移）。
+
+### 3.5 `KERNEL_RESERVE_FRAMES = 32768`（128 MiB）不给 root task（中）
+
+- **现状**：`src/boot_task.rs:217-219`：
+  ```rust
+  const KERNEL_RESERVE_FRAMES: usize = 32768;
+  if frames > KERNEL_RESERVE_FRAMES { frames -= KERNEL_RESERVE_FRAMES; }
+  ```
+  即 `largest_free_run` 尾部 128 MiB 不出现在 RAM untyped。
+- **seL4**：`src/kernel/boot.c`：内核只保留镜像/内核对象/保留区，其余全部切成 untyped 给 root task；
+  root task 拿到的是几乎全部空闲物理内存（除 boot 自身的 `rootserver_mem` 分配）。
+- **影响**：zone/VM 可用的 untyped 内存少 128 MiB；与 seL4 “untyped = 可用内存”模型不符。
+- **推荐**：内核元数据池改为从 `pmm::alloc_meta_frame` 的固定小池（例如 4-8 MiB）
+  或从 boot 预留区取，不在 `untyped` 切分前永久扣掉 128 MiB；若确实需要大池，明确写入文档并说明原因。
+
+### 3.6 `KERNEL_PRINTING` / `CONFIG_DEBUG_BUILD` 等编译期裁减开关（低）
+
+- **现状**：所有打印/断言总是编译进去，`serial::write_*` 无条件调用。
+- **seL4**：`CONFIG_PRINTING`、`CONFIG_DEBUG_BUILD` 控制 `userError`/`printf`/debug syscall 是否存在；
+  `CONFIG_PRINTING=n` 时 debug syscall 与错误打印裁掉。
+- **推荐**：可选；若要做 release 构建，加 `#[cfg(feature = "printing")]` 或在 `serial` 层提供
+  no-op 版本；非 ABI 一致性问题，优先度低。
+
+---
+
+## 4. 调度 / MCS（SchedContext / SchedControl / Domain）
+
+### 4.1 MCS 预算与 refill 近似（高）
+
+- **现状**：
+  - `src/syscall.rs:1280-1318` `decode_sched_control_invocation`：
+    `budget`/`period` 直接取 `get_arg` 当 tick 数，**没有 `usToTicks` 转换**，没有
+    `MIN_BUDGET`/`MAX_PERIOD_US` 校验，没有 round-robin 特判（`budget == period` → period=0），
+    `extra_refills` 只与 `max_refills - 2` 比较；
+  - `src/sched/task.rs:234-272` `sc_tick(now)`：每 tick 减 `sc_remaining` 1，到 0 阻塞；
+    refill 轮换用 `sc_refill_idx` 在 `sc_refills[sc_id]` 中轮转；**没有** `refill_unblock_check`、
+    `sporadic` 行为、`MAX_PERIOD_TICKS`；
+  - `object/tcb.rs:415-455` `sc_consumed` 读后清零；
+  - `TCB_SetTimeoutEndpoint`（`syscall.rs:1060-1067`）只存 cap，**从不产生 `FAULT_TIMEOUT`**。
+- **seL4**：
+  - `src/object/schedcontrol.c:54-118` `invokeSchedControl_ConfigureFlags`：
+    `budget_us`/`period_us` 范围 `[MIN_BUDGET_US, MAX_PERIOD_US]`、`budget_ticks <= period_ticks`、
+    `usToTicks`；`extra_refills` 检查 `max_refills - MIN_REFILLS`；
+    `budget == period` → `refill_new(target, MIN_REFILLS, budget, 0)`（round robin）；
+    `budget != period` → `refill_new/update(target, max_refills, budget, period)`；
+    设置 `scBadge`、`scSporadic`；`SMP` 下 `migrateTCB`；绑定线程时 `possibleSwitchTo`/`rescheduleRequired`。
+  - `src/kernel/thread.c:632-672` `chargeBudget`/`endTimeslice`：按时间扣费，到 0 时若有
+    `validTimeoutHandler` 生成 `seL4_Fault_Timeout_new(scBadge)` 发给 timeout endpoint（`faulthandler.c:24-29`），
+    否则 `postpone(sc)`。
+  - `object/schedcontext.c`：`decodeSchedContext_Consumed` 返回 `scConsumed + ksConsumed`。
+- **影响**：用户态 MCS 行为（预算单位、超时 fault、sporadic）与 seL4 不兼容；`SchedControl_ConfigureFlags`
+  的参数语义变成“tick 数”而非 seL4 的“微秒”。
+- **推荐**：
+  1. 在 `syscall.rs:decode_sched_control_invocation` 按 `schedcontrol.c` 实现 us→ticks（用
+     `arch::timer`/`clock` 的频率换算），加 `MIN_BUDGET`/`MAX_PERIOD_US`/`budget<=period` 校验；
+  2. `budget==period` 设 `period=0`（round robin，始终 ready）；
+  3. `sc_tick`/`chargeBudget` 维护 `scConsumed` 与实际 tick 消耗，到 0 时对
+     `timeout_cap != Empty` 的线程投递 `FAULT_TIMEOUT`（消息 `TIMEOUT_DATA=sc_badge`，
+     `TIMEOUT_CONSUMED=scConsumed`），否则阻塞到本 period 的 refill；
+  4. `sc_consumed` 返回 `sc_consumed + 当前未记账的 consumed`，并明确是否清零（与 seL4
+     `schedContext_updateConsumed` 一致：读取时更新并清零 `scConsumed`，但返回累计值）。
+
+### 4.2 Domain 调度（中高）
+
+- **现状**：
+  - `src/syscall.rs:1195-1205`：`DomainScheduleConfigure` / `DomainScheduleSetStart` 只检查长度就返回成功，
+    不写 `DOMAIN_SCHEDULE`/`DOMAIN_SCHEDULE_START`，不校验 index/domain/duration；
+  - `src/sched/mod.rs:770-783` `domain_tick()`：每个 tick 无条件前进到下一个 schedule entry
+    （`DOMAIN_SCHEDULE_IDX[c]` +1），**忽略 duration**；
+  - `domain_tick` 在 arch timer ISR 中每个 tick 调用（`x86_64/idt.rs:259`、`aarch64/entry.rs:390`、`riscv64/entry.rs:266`）。
+- **seL4**：`src/object/domain.c:71-160`：`DomainScheduleConfigure` 写 `dschedule_make(domain,duration)`
+  进 `ksDomSchedule[index]`，校验 `index < domScheduleLength-1`、`domain < numDomains`、
+  `duration <= DSCHED_MAX_DURATION`、`duration==0 && domain!=0` 等；`DomainScheduleSetStart(index)`
+  设 `ksDomScheduleStart` 并强制下一 tick 切到新起点；`ksDomainTime` 按 duration 递减，
+  0 时才切下一个 entry（`kernel/thread.c` `timerTick`）。
+- **推荐**：
+  1. `decode_domain_invocation` 补写 `DOMAIN_SCHEDULE`/`START` 与全部校验（`abi_consts.rs` 里
+     `NUM_DOMAIN_SCHEDULES=16` 可先保留，但校验用实际长度）；
+  2. `domain_tick` 改为按 `DOMAIN_TIME` 倒计时，到 0 切 entry 并重置 duration；
+  3. `DomainSetSet` 对非 TCB 的错误码改为 `SE_INVALID_ARGUMENT(1)`（`object/domain.c:58-62`）。
+
+### 4.3 `TCB_SetSchedParams` / 优先级细节（低-中）
+
+- **现状**：`src/syscall.rs:1004-1040`：检查 `new_mcp/new_prio > auth_tcb.mcp` 与 fault handler；
+  **没有**拒绝 `target == current thread`；`set_priority` 不重新入队/调度；
+  `SchedContext` 绑定检查 `sc_bound_task >= 0 && != target_tid`（对未绑定返回 -1 ✓）。
+- **seL4**：`src/object/tcb.c:1343-1520`：`decodeSetSchedParams` 检查 `checkPrio`（含 MCP 范围）、
+  若 `scCap` 非 null 则要求它未绑定、目标未绑定别的 sc；`invokeTCB_ThreadControlSched` 更新优先级时
+  若线程在运行/排队要 `tcbSchedDequeue/tcbSchedEnqueue`（`kernel/thread.c`），并注意当前线程的
+  reschedule。`TCB_SetSchedParams` 文档要求 `IllegalOperation if _service is current thread's TCB`。
+- **推荐**：加当前线程拒绝检查；修改优先级/SC 参数后按 seL4 做 dequeue/enqueue/rescheduleRequired。
+
+### 4.4 线程状态机（中）
+
+- **现状**：`Task.state` 只有 `UNUSED/RUNNABLE/BLOCKED/DEAD/FAULTED/SUSPENDED` +
+  `blk_kind`（`BLK_NONE/SEND/RECV/REPLY/NOTIFY`）。seL4 的 `ThreadState` 更细：
+  `Running, Restart, Inactive, BlockedOnReceive, BlockedOnSend, BlockedOnReply, BlockedOnFault,
+  BlockedOnNotification`。我们缺 `Restart` 和 `BlockedOnFault` 两个显式状态。
+- **seL4**：`include/object/structures_64.bf:330-350` `thread_state` 的 `tsType`；
+  `invoke` 结束时若 `ThreadState_Restart` 则 `replyFromKernel_success_empty` + `Running`；
+  fault 发送失败/无 handler 是 `Inactive`；`BlockedOnFault` 用于 fault 到达 handler 前。
+- **影响**：`complete_invocation_success` 的语义靠 `is_call` 参数分支模拟（`syscall.rs:273-280`），
+  某些路径（如 `INV_TCBSETFLAGS` 带 `call`）与 seL4 状态机不同；故障同步也受影响（见 1.1）。
+- **推荐**：在 `Task` 增加 `ST_RESTART`（或在 `schedule` 返回前处理 `restart` 标志），把
+  `faulting` 标志显式化为 `BlockedOnFault`，逐步对齐 seL4 状态机。
+
+### 4.5 任务表模型（设计差异，中）
+
+- **现状**：`src/sched/mod.rs:180-245`：`TASKS_VEC: Vec<*mut Task>` + `task(tid)` 懒分配
+  （`ensure_task` 从 `pmm::alloc_meta_contiguous` 分配 `Task`+内核栈），`TASK_TABLE_HARD_LIMIT = 65536`；
+  `Entry(Tcb)` 与 `Task` 用 `tcb_tid` 双向绑定（`object/tcb.rs`, `sched/task.rs:400-425`）。
+  `#28` 已把固定 `MAX_TASKS=64` 改成可增长，是正确方向。
+- **seL4**：没有按 tid 的全局 table，线程身份就是 `tcb_t *`（untyped 内存），调度器 per-core
+  队列里存 `tcb_t*`；TCB 生命周期由 untyped/CSpace 管理。
+- **推荐**：继续收敛：`Task` 结构内嵌到 `Tcb` 对象（`Entry` 保存 `Task` 或 `Task*`），调度器直接
+  用 TCB 对象 id；`alloc_task_slot_locked` 不再分配 PMM 元数据，而从 TCB 的 untyped 区域来。
+  在完全收敛前，把 `TASK_TABLE_HARD_LIMIT` 明确为内存安全上限并加注释。
+
+---
+
+## 5. IPC / Endpoint / Notification / Reply
+
+### 5.1 Bound notification 唤醒条件（高）
+
+- **现状**：`src/object/notify.rs:13-30` `notify_signal`：
+  `NTFN_IDLE` → 若 `bound_tcb >= 0` 调 `sched::notification_wake_bound(tcb, id, badge)`；
+  `src/sched/ipc.rs:104-116`：
+  ```rust
+  if t.state != ST_BLOCKED || t.blk_kind != BLK_RECV || t.blk_obj != ntfn_id { return false; }
+  ```
+  即要求线程正阻塞在**这个 notification**（`blk_obj == ntfn_id`）。
+- **seL4**：`src/object/notification.c:67-99` `sendSignal` Idle 分支：若 `tcb`（bound TCB）处于
+  `ThreadState_BlockedOnReceive`（阻塞在**任意 endpoint** 上，不要求等于 ntfn），则
+  `cancelIPC(tcb)`、置 `Running`、设 badge 寄存器并唤醒；否则（BlockedOnReply 等）才 `ntfn_set_active`。
+- **影响**：seL4 里“线程 Recv(endpoint) 时被绑定 notification 的 signal 唤醒”是常见模式（驱动中断
+  唤醒阻塞在 EP 上的服务线程）；我们此时不会唤醒线程，通知留在 Active，线程可能永久阻塞。
+- **推荐**：`notification_wake_bound` 条件改为 `t.state == ST_BLOCKED && t.blk_kind == BLK_RECV`
+  （去掉 `blk_obj == ntfn_id`），唤醒前 `cancel_ipc`（把接收队列里的线程移除、清状态）并设 badge；
+  若不满足（BlockedOnReply/BlockedOnSend）返回 false，让 `notify_signal` 走 `NTFN_ACTIVE`。
+
+### 5.2 Notification 的 MCS SC donation 缺失（低-中）
+
+- **现状**：`src/object/notify.rs` 的 `notify_signal` WAITING 分支直接
+  `notification_deliver_wake`（`sched/ipc.rs:118-130`），没有把 `ntfn_sc` 指向的 SC 捐给被唤醒线程；
+  从未调用 `object::notification_sc`。
+- **seL4**：`src/object/notification.c:38-46` `maybeDonateSchedContext(tcb, ntfnPtr)` +
+  `MCS_DO_IF_SC`：若被唤醒线程无 SC 且 ntfn 有绑定 SC（且其 `scTcb == NULL`），`schedContext_donate` +
+  `schedContext_resume`。
+- **推荐**：在 `notification_deliver_wake` / bound-tcb 唤醒路径里，若 `ntfn_sc != 0` 且目标线程
+  `sc_obj == 0`，调用 `sched::donate_sc_locked(ntfn_sc 对应任务? / 直接搬 SC 参数)`；
+  注意 SC 可能绑定在 notification 而非线程（目前 `sc_bind_ntfn` 已存在，`object/tcb.rs`）。
+
+### 5.3 TCB_BindNotification / UnbindNotification 缺校验（中）
+
+- **现状**：`src/syscall.rs:1078-1100`：
+  - Bind：不检查 `tcb_bound_ntfn(tcb_id) != 0`（直接解绑旧的再绑）；
+  - 不检查 `ncap.can_receive()`；
+  - 不检查 ntfn 的 wait queue 为空 / 未绑定别的 TCB（只会在 `notification_bind_tcb` 里把其他
+    TCB 的 bound_tcb 清掉，`object/notify.rs:82-99`）；
+  - Unbind：无绑定也直接返回成功。
+- **seL4**：`src/object/tcb.c:1632-1692`：
+  - Bind：要求 `tcb->tcbBoundNotification == NULL`，否则 `IllegalOperation`；
+    cap 必须是 notification 且 `capNtfnCanReceive`，否则 `IllegalOperation`；
+    ntfn 队列非空或已有 bound TCB 则 `IllegalOperation`；
+  - Unbind：要求已有 bound notification，否则 `IllegalOperation`。
+- **推荐**：按上述逐项检查并返回 `SE_ILLEGAL_OPERATION`；`notification_bind_tcb` 不要再静默
+  抢占其他 TCB 的绑定。
+
+### 5.4 Reply 对象与嵌套 Call（中）
+
+- **现状**：
+  - `src/sched/ipc.rs:363-385` `link_caller_for_reply` 是死代码（全仓无调用）；
+  - 实际 `send_ipc`/`receive_ipc` 用目标的 `pending_reply_obj` 单槽（`ipc.rs:490-580`）；
+    嵌套 Call/Reply（server 在处理 Call 时再 Call 另一个 server）会覆盖 `pending_reply_obj`；
+  - `reply_obj_info` 只有 `reply_to/reply_seq`，无 reply chain（`replyPrev/replyNext`）。
+- **seL4**：`src/object/reply.c:13-62` `reply_link_caller` 设置 `reply->replyTCB`，并支持
+  `replyPrev/replyNext` 链（MCS call chain）；`reply_remove` 在 doReplyTransfer 时恢复 donated SC。
+- **推荐**：至少为每个 Call 分配独立 Reply 对象并与调用方/被调方关联（`Reply` 对象存 caller
+  tid + seq + can_grant），支持嵌套（栈式链）或显式 fail 嵌套；删除死函数 `link_caller_for_reply`。
+
+### 5.5 `doReplyTransfer` 细节（低-中）
+
+- **现状**：`src/sched/ipc.rs:407-445`：检查 `call_seq`/`BLK_REPLY`，unlink reply，fault 走
+  `handle_fault_reply`，非 fault 走 `do_ipc_transfer`；`return_donated_sc_locked`。
+- **seL4**：`src/object/endpoint.c` + `object/reply.c`：`doReplyTransfer` 检查 caller 状态
+  （`BlockedOnReply`/`BlockedOnReceive`），`reply_remove` 归还 donated SC/清 reply chain，
+  fault case 调 `handleFaultReply` 后根据 restart 状态恢复；`doIPCTransfer` 中 fault transfer 与
+  normal transfer 分离。
+- **推荐**：核对 `handle_fault_reply` 返回 `restart=false` 时是否把 caller 置 `Inactive`
+  （我们 `ipc.rs:425-441` 是 `ST_SUSPENDED`，seL4 是 `ThreadState_Inactive`）；补
+  `ThreadState_BlockedOnReceive` 的 caller case（fault handler 自己阻塞在 Receive）。
+
+### 5.6 `sendIPC` 中 Call 但 `canGrant||canGrantReply` 为 false（中）
+
+- **现状**：`src/sched/ipc.rs:490-520`：若 `do_call`，只有当 `(can_grant || can_grant_reply) && reply_obj != 0`
+  才 `BLK_REPLY`；否则 `task_mut(thread).state = ST_SUSPENDED`。
+- **seL4**：`src/object/endpoint.c:116-124`（非 MCS）：`do_call` 且无 grant/grantReply →
+  `setThreadState(thread, ThreadState_Inactive)`；MCS 版 `endpoint.c:88-97` 类似（`reply_link_caller`
+  只在 `reply != NULL && (canGrant || canGrantReply)` 时才设，否则 `Inactive`）。
+- **推荐**：把 `ST_SUSPENDED` 改为 `ST_INACTIVE`（需在 Task 状态里加），避免被 `TCB_Resume` 意外重启。
+
+### 5.7 Notification 状态转换细节（低）
+
+- **现状**：`src/object/notify.rs:36-45`：WAITING pop 后 `if e.ntfn_q.head() == 0 { e.ntfn_state = NTFN_IDLE; }`；
+  `NTFN_ACTIVE` 用 `e.badge |= badge`（badge 累积位或）✓ 与 seL4 `ntfnMsgIdentifier` OR 一致。
+- **seL4**：MCS 下每个 notification 通过 `ntfn_state` 显式维护，`receiveSignal`（`notification.c:181+`）
+  在 Active 时取走 badge 并清为 Idle；我们 `notification_take_active`（`notify.rs:118-128`）类似 ✓。
+- **推荐**：保持；补充 `receive_signal` 收到 `NTFN_ACTIVE` 时若线程是 bound TCB 的 `receiveIPC`
+  `completeSignal` 路径（`sched/ipc.rs:521-525`）已处理 ✓。
+
+---
+
+## 6. VSpace / Frame / PageTable
+
+### 6.1 `Page_Map` 缺地址范围校验（中高）
+
+- **现状**：`src/syscall.rs:1510-1558`：
+  `vaddr` 只检查 `vaddr & (size-1) == 0`；**没有** `vaddr <= USER_TOP && vaddr + size <= USER_TOP`；
+  也**没有**禁止映射到内核地址空间（identity map 所在低地址/内核 VA）。ring-3 可以把 frame 映射到
+  任意高端地址甚至覆盖内核映射？`map_page` 会用 `get_or_alloc_lvl` 走页表，若目标是内核 PML4[0]
+  的 2 MiB/1 GiB 大页会因 `is_huge_leaf` 拒绝，但用户可选择 PML4[1..] 的任意空 VA。
+- **seL4**：`src/arch/x86/kernel/vspace.c:979-989`：检查 `vaddr > USER_TOP || vtop > USER_TOP`
+  → `InvalidArgument(0)`；`arch/x86/kernel/vspace.c:927-930` 取 `asid` 校验。
+- **推荐**：在 `decode_frame_invocation(page_map)` 开头加：
+  `let top = vaddr.checked_add(size).filter(|t| *t <= crate::arch::USER_TOP)...`，失败返回
+  `SE_INVALID_ARGUMENT(0)`；`USER_TOP` 按 arch 定义（x86 48-bit canonical 用户上界、aarch64/riscv
+  按配置）。
+
+### 6.2 同 frame 重映射/改权限不支持（中）
+
+- **现状**：`src/syscall.rs:1537-1539`：`if probe_mapped_size(root, vaddr) != 0 { return Err(SE_DELETE_FIRST); }`
+  —— 对同一 frame 已映射到同 VA 再 `Page_Map`（哪怕只是改权限）会因目标 VA 已占用返回
+  `DeleteFirst`；只有先 `Page_Unmap` 才能重映射。
+- **seL4**：`src/arch/x86/kernel/vspace.c:951-977`：
+  - 若 frame cap 已映射到同一 ASID：必须 `capFMapType==VSpace` 且 `capFMappedAddress == vaddr`，
+    否则 `InvalidCapability/IllegalOperation/InvalidArgument`；允许在**同一 VA** 上重新 map 改权限
+    （`createSafeMappingEntries_PTE` 覆盖已有 PTE 前会检查占用——同一 frame 同 VA 允许替换）。
+  - 若 frame 已映射到不同 ASID/不同地址 → 错误。
+- **影响**：`ktest` 的 `vspace_device_frame_ro_map` 容忍了 `DeleteFirst`；用户态无法对已映射 frame
+  就地改权限（必须先 unmap 再 map，存在打断/需求分页竞态窗口）。
+- **推荐**：在 `decode_frame_invocation(page_map)` 里：若 `slot.cap.mapped`：
+  校验 map 目标 VSpace 与 `mapped_asid-1` 一致且 `mapped_vaddr == vaddr`，允许覆盖 PTE 改权限
+  （arch `protect_va` 或再次 `map_page`），不再先 `probe_mapped_size` 报 `DeleteFirst`。
+
+### 6.3 `_attr` 被忽略、无 VMAttribute/PAT/PWT（中）
+
+- **现状**：`src/syscall.rs:1521-1522` `let _attr = get_arg(tid, 2);` 丢弃；
+  普通 frame 始终用普通缓存属性 + NX（`map_page_size`），device frame 始终 uncached（`map_device_page`）。
+- **seL4**：`src/arch/x86/kernel/vspace.c:950-960,1055`：`vmAttr = vmAttributesFromWord(getSyscallArg(2))`；
+  `makeUserPTE`/`makeUserPDE` 读取 `x86PATBit`/`x86PCDBit`/`x86PWTBit`（x86 用 `vmAttr` 的 PCD/PWT/PAT
+  位控制缓存）；aarch64 `ARMPageMap` 的 `attr` 携带 cacheability；riscv 有 `riscvExecuteNever`。
+- **推荐**：把 `attrs` 传入 `arch::map_page_size`/`map_device_page`；x86 至少支持 PCD/PWT（device
+  frame 默认 PCD=1，普通 frame 允许用户设 PCD/PWT/PAT 位）；aarch64/riscv 支持 ExecuteNever；在
+  `abi_consts.rs` 添加 `VM_ATTR_*` 常量说明。
+
+### 6.4 `Page_Unmap` 按物理帧全局拆卸（中）
+
+- **现状**：`src/syscall.rs:1560-1578`：`unmap_frame_sized(root, phys, sz)` 拆除该 VSpace 内
+  **所有**映射到 `phys` 的叶子（`arch/*/paging.rs: unmap_frame_sized` 遍历页表比对 PA）。
+  若同一个 frame 被映射到两个 VA（seL4 允许 `CNode_Copy` 出第二个 frame cap 后分别映射，或同一 cap
+  在不同 VA 不允许但多 cap 可以），unmap 一个 cap 会把另一个 VA 的映射也拆掉。
+- **seL4**：`src/arch/x86/64/kernel/vspace.c` / `arch/x86/kernel/vspace.c` `decodeX86FrameInvocation`
+  `X86PageUnmap` → `performX86FrameInvocationUnmap` → `unmapPage(capFSize, mappedASID, mappedAddress, *pptr)`，
+  **只按 cap 记录的 `capFMappedAddress` 单页/单块拆**。
+- **推荐**：`Page_Unmap` 使用 `cap.mapped_vaddr`（以及 `size`）调用 arch `unmap_va`/`unmap_page(vaddr,size)`，
+  不要按物理帧扫描；`Page_Unmap` 后把 `cap.mapped=false`，并按需 `bump_frame_refs(-1)`。
+
+### 6.5 `PageTable_Map/Unmap` 对齐与错误码（中）
+
+- **现状**：`src/syscall.rs:1614-1636`：
+  - 不对 `vaddr` 做对齐检查（直接 `& !0xfff`）；
+  - 已映射时返回 `SE_INVALID_CAPABILITY`；
+  - `pt_unmap` 用 `unmap_va(root, vaddr)` 清单条，而 seL4 拆整个页表并 `clearMemory`。
+- **seL4**：`src/arch/x86/kernel/vspace.c:1140-1240` `decodeX86PageTableInvocation`：
+  `X86PageTableMap` 检查 `checkPTAlignment`/`IS_ALIGNED(vaddr, seL4_PageTableBits)`（AlignmentError）、
+  `ensureEmptySlot`（DeleteFirst）、`isValidNativeRoot(vspaceCap)`（InvalidCapability）；`Unmap`
+  要求是 final cap 否则 `RevokeFirst`，然后 `unmapPageTable` + `clearMemory`。
+- **推荐**：加 `vaddr & 0xfff != 0 → SE_ALIGNMENT_ERROR`；已映射返回 `SE_DELETE_FIRST`（或按 seL4
+  `pt` cap 未映射检查 `SE_INVALID_CAPABILITY` 视具体分支）；`unmap` 拆除整个页表并清零。
+
+### 6.6 `VSpace Clean_Data / Invalidate / Unify` 空实现（低-中，aarch64）
+
+- **现状**：`src/syscall.rs:1668-1688`：aarch64 的 `ARMVSpaceClean_Data` /
+  `Invalidate_Data` / `CleanInvalidate_Data` / `Unify_Instruction` 仅检查 `length >= 2` 就返回成功。
+- **seL4**：`src/arch/arm/64/kernel/vspace.c` 对应 `decodeARMVSpaceInvocation`：
+  检查 `length < 2`、`start/end` 范围与对齐，调用真实 cache 维护操作（`cleanCacheRange` 等），
+  并对 `capPML4MappedASID` 校验。
+- **推荐**：aarch64 实现至少调用 `dc cvau` / `ic ivau` 范围操作（或 `tlbi`），并加 `start<end`/范围校验；
+  若不支持，返回 `SE_ILLEGAL_OPERATION` 而不是假成功。
+
+### 6.7 `ASIDControlMakePool` / `ASIDPoolAssign`（低-中）
+
+- **现状**：`src/syscall.rs:1425-1508`：
+  - `MakePool` 用静态原子 `NEXT_POOL` 递增分配 pool base，`base >= 1<<NUM_ASID_POOLS_BITS` 返回
+    `SE_DELETE_FIRST`；不检查 `untyped_cap.free_index == 0`；不检查 `block_size == ASID_POOL_BITS`
+    之外 `untyped` 是否已经分配过子对象（只用 `block_size` + `is_device`）。
+  - `ASIDPoolAssign` 不检查 VSpace 是否已分配 ASID（重复 assign 静默覆盖 `vspace_set_asid`）。
+- **seL4**：`src/arch/x86/kernel/vspace.c` `decodeX86ASIDControlInvocation`：
+  `isValidNativeRoot`/`cap_untyped_cap` 类型与 `block_size == seL4_ASIDPoolBits`、
+  `ensureNoChildren`、slot 空检查；`ASIDPoolAssign` 要求 vcap 是 `cap_pml4_cap` 且
+  `capPML4IsMapped == 0`（已分配时报 `DeleteFirst`）；pool 分配用位图找空 ASID，耗尽报 `NotEnoughMemory`。
+- **推荐**：补 `free_index==0`、`ensure_empty`、`vspace not mapped` 检查；分配失败错误码按 seL4
+  （`NotEnoughMemory`/`DeleteFirst`）对齐；把 `NEXT_POOL` 换成真实的 pool 表记录已分配 base。
+
+### 6.8 `Page_MapIO` / `PDPT` / `PageDirectory` / VCPU / EPT 未实现（低-中）
+
+- **现状**：`src/syscall.rs` 对 `X86_PAGEMAPIO`、`X86_PDPTMap/Unmap`、`X86_PAGEDIRECTORY*`、
+  `X86_IOPAGETABLE*`、`X86VCPU*`（仅实现 `VCPUSetTCB/ReadVMCS/WriteVMCS` 三个）、`EPT*` 多数
+  返回 `SE_ILLEGAL_OPERATION`；而 `abi_invocation.rs` 已声明这些标签（假定 VTX/IOMMU 开）。
+- **seL4**：`arch/x86/object/objecttype.c` + `arch/x86/object/iospace.c` + `arch/x86/64/kernel/vspace.c`
+  有完整实现。
+- **推荐**：短期：明确不支持并把这些 label 在 `abi_invocation.rs` 中移除/置 `u32::MAX`（与 3.3 一致）；
+  长期：如要跑 VM，按 seL4 实现 `X86PageMapIO`/IOMMU 与 VTX 路径。
+
+---
+
+## 7. 架构/异常/fault 分类
+
+### 7.1 aarch64 异常被当成 UserException（中，aarch64）
+
+- **现状**：`src/sched/mod.rs:1183-1214` `deliver_user_fault(words, vector, addr, rip, err)`：
+  ```rust
+  let is_vm = vector == 14 || vector == 12 || vector == 13 || vector == 15 || vector == 2;
+  ...
+  instruction_fault: vector == 12 || vector == 20 || (vector == 14 && (err & 16) != 0),
+  ```
+  这是 x86 向量号（14=#PF, 12=#SS, 13=#GP, 15=#GP 变体? 2=NMI）的判断；aarch64/riscv 入口
+  传进来的是 ESLR/EC 或 riscv scause，值不同。aarch64 Data Abort 的 `ESR_EL1.EC` 是 `0x24`（EC=36），
+  Instruction Abort 是 `0x20`（EC=32），根本不在 `{14,12,13,15,2}` 里 → 被归类为
+  `FAULT_USER_EXCEPTION`，而不是 `FAULT_VM`。
+- **seL4**：aarch64 `src/arch/arm/64/c_traps.c` / `src/arch/arm/64/kernel/vspace.c`
+  `handleVMFault`：根据 `ESR_EL1.EC`（0x20 instruction abort, 0x24 data abort, …）区分
+  `seL4_VMFault` 与 `seL4_UserException`；`aarch64` fault message 字段 `IP/Addr/PrefetchFault/FSR`
+  与 `regs.rs` 的 `VMFAULT_*` 一致，但 `is_vm` 判定和 `fsr` 编码必须按 EC 做。
+- **推荐**：`deliver_user_fault` 的 `vector`/`err` 参数按 arch 语义传入：
+  - x86：向量 12/13/14/20 + `err` 位（bit4 instruction fetch）；
+  - aarch64：`EC = (esr >> 26) & 0x3f`，`EC 0x20/0x24`（及 SError?）为 VM fault，`FSR = esr & 0xffffff`；
+  - riscv：`scause` 12/13/15（page fault）为 VM fault，`stval` 为 addr，instruction = `scause==12`。
+  建议在 `arch/<arch>/` 提供 `fn classify_fault(vector, err) -> (FaultKind, Fsr, is_instr)`，`deliver_user_fault`
+  只接收分类结果，避免把 x86 向量号写死在共享代码里。
+
+### 7.2 `deliver_user_fault` 之后的寄存器写回（中）
+
+- **现状**：`src/arch/x86_64/idt.rs:424-445`（`user_exception`/`page_fault`）：
+  ```rust
+  sched::deliver_user_fault(&w, 14, cr2, f.rip, f.error);
+  words_apply(f, &crate::sched::task_ref(crate::sched::cur_tid()).regs);
+  ```
+  `deliver_user_fault` 末尾已经 `schedule()`；若切换过线程再切回，`task_ref(cur_tid)` 此时是当前线程本身
+  （因为回到这里说明又调度回来了）一般正确，但 `deliver_user_fault` 内部 `handle_fault` 发送 fault IPC
+  若变成阻塞态（随 1.1 变为 Call 后）时不会返回？返回后线程可能已被 fault handler Reply 修改了 regs
+  （`handle_fault_reply` 写的是被回复线程的 regs），写回 `f` 的旧 `w` 之外的新值从 `task_ref(tid).regs` 取，
+  逻辑上能取到更新后的 regs（如果 `cur_tid` 仍是 tid）。但若 `deliver_user_fault` 内 `schedule()` 切换到
+  另一线程，且该线程在恢复前被 `TCB_Suspend`，`page_fault` 不会返回；若返回，`cur_tid` 就是当前线程
+  （即 `tid` 自己）。风险在 `handle_fault` 发送 fault 失败（无 handler）时 `handle_fault` 把线程置
+  `ST_SUSPENDED`，`deliver_user_fault` 再 `schedule()` 切走，`words_apply` 就不会执行 ✓。
+- **seL4**：`src/arch/x86/64/c_traps.c` / `src/api/syscall.c` `handleVMFaultEvent`：`handleVMFault` 可能
+  直接处理（如 kernel fault），返回 `EXCEPTION_NONE` 则不投递 fault；只有需要投递时 `handleFault`。
+  并且 MCS 下 `MCS_DO_IF_BUDGET` 包住 `handleVMFault` 与 `handleFault`。
+- **推荐**：在 `deliver_user_fault` 里做 `MCS budget` 检查/扣费（随 4.1）；在 `x86_idt` 的 `page_fault`
+  处先调用 `arch`/`fault` 分类（7.1）再交给 `deliver_user_fault`；`deliver_user_fault` 返回后不要
+  再次 `words_apply` 覆盖 handler 可能已改写的寄存器，直接恢复该线程上下文（或由 `handle_fault_reply`
+  在 reply 路径写回）。
+
+### 7.3 用户异常/用户页错误从内核线程触发（低）
+
+- **现状**：`page_fault` 中 `from_user = f.cs & 3 == 3`；非用户态直接 halt + 打印。
+- **seL4**：kernel fault（如 `handleVMFault` 识别 kernel fault）会打印并 `halt` 或按配置处理。
+- **推荐**：一致；保留。
+
+---
+
+## 8. TCB / 对象细节
+
+### 8.1 `TCB_ReadRegisters/WriteRegisters` 不接受 `arch_flags` 校验（低-中）
+
+- **现状**：`src/syscall.rs:798-853` 忽略 `flags >> 8`（`arch_flags`）。
+- **seL4**：`src/object/tcb.c:1006-1095`：`transferArch = Arch_decodeTransfer(flags >> 8)`，
+  arch 不支持的 `arch_flags` 返回 `IllegalOperation`（`Arch_decodeTransfer`）；`TCB_ReadRegisters` 若要读
+  的目标是当前线程返回 `IllegalOperation`（我们有 ✓ `syscall.rs:806`）；`WriteRegisters` 同（有 ✓）。
+- **推荐**：增加 `arch::decode_transfer(arch_flags)`；当前 arch 只接受 0（或 x86 `transferArch` 的
+  EPT/FS/GS 位若实现）；非法值返回 `SE_ILLEGAL_OPERATION`。
+
+### 8.2 `TCB_Configure` 的参数顺序/extra cap 检查（低）
+
+- **现状**：`src/syscall.rs:900-940`：MCS 参数 `c_root_data = arg0`, `v_root_data = arg1`,
+  `buffer_addr = arg2`；extra caps `[c_root_cap, v_root_cap, buffer_cap]` ✓ 与 seL4 MCS
+  `decodeTCBConfigure`（`length < 3`，`getSyscallArg(0/1/2)`，extra[0..2]）一致 ✓。
+  `buffer_addr == 0` 时 `bcap = EMPTY`；seL4 是 `bufferSlot=NULL` 且 `bufferCap` 仍传入但
+  `invokeTCB_ThreadControlCaps` 仅在 `update_ipc_buffer` 时使用（bufferAddr==0 时保持/清空？）。
+- **seL4**：`src/object/tcb.c:1106-1220`，`if (bufferAddr == 0) bufferSlot = NULL; else checkValidIPCBuffer`；
+  `TCB_SetSpace` MCS 的 extra caps 是 `[fh_cap, c_root, v_root]` ✓ 我们 `syscall.rs:944-960` 一致。
+- **推荐**：核对 `buffer_addr==0` 时是否应清除 TCB buffer slot（seL4 `update_ipc_buffer` 且
+  `bufferAddr==0` 会把 buffer cap 设为 null? `invokeTCB_ThreadControlCaps` 在 `bufferSlot==NULL` 时
+  可能不更新 IPC buffer；实际 seL4 在 `setIPCBuffer` 里用 `deriveCap` 于 `bufferSlot`——若 bufferAddr==0
+  时 `bufferSlot=NULL`，invoke 里 `update_ipc_buffer` 传的 `bufferCap` 是 `cap_null_cap_new()` 而不清）。
+  我们当前直接 `bcap=EMPTY` 覆盖 `TCB_BUFFER` 槽，可能比 seL4 更激进；建议与 seL4 一致：`bufferAddr==0`
+  时清空/不设置 IPC buffer（seL4 `TCBConfigure` 全量设置，清空是合理语义；需与 ktest/easyrt 对齐即可）。
+
+### 8.3 `TCB_SetSpace` 对 `fh_cap` 的校验位置（低）
+
+- **现状**：`syscall.rs:944-960` 用 `valid_fault_handler(&fh_cap)`（`Name` 在 `syscall.rs:1137-1143`），
+  检查 `Empty` 或 `Endpoint && can_send && (can_grant || can_grant_reply)` ✓ 与 seL4 MCS
+  `validFaultHandler`（`object/tcb.c:1091-1104`）一致。
+- **推荐**：无需改 ✓。
+
+### 8.4 `TCB_SetFlags` 对 FPU 的处理（低）
+
+- **现状**：`syscall.rs:1117-1135` 只更新 `tcb_flags` 和 `task.fpu_disabled`；不调用 `fpuRelease/lazyFPURestore`。
+- **seL4**：`src/object/tcb.c:800-826` `invokeSetFlags`：`fpuDisabled` 置位时 `fpuRelease(thread)`；
+  否则若 `thread == cur` 则 `lazyFPURestore(thread)`。
+- **推荐**：如实现 FPU 懒切换，补上对应调用。
+
+### 8.5 `TCB_Suspend/Resume` 边界（低）
+
+- **现状**：`syscall.rs:1068-1074`（Suspend）对 `target_tid == 0`（未绑定 TCB）调用
+  `object::tcb_set_entry_stack(tcb_id, 0, 0)`；`syscall.rs:1075-1087`（Resume）只处理
+  `ST_SUSPENDED`→`start_task` 或 `resume_task`。
+- **seL4**：`invokeTCB_Suspend` → `suspend(thread)`：`ThreadState_Running`/`BlockedOnReply`/`BlockedOnReceive`
+  处理不同（`object/tcb.c` + `kernel/thread.c:suspend`）；`invokeTCB_Resume` → `restart(thread)`：
+  `Inactive`→`Running`；`BlockedOnReply`→`Restart`(撤销阻塞)、`BlockedOnReceive`→取消 IPC 后 Running。
+- **推荐**：补 `ST_FAULTED`/`BLK_REPLY` 等状态下 suspend 的清理（`cancel_ipc_locked` 已覆盖部分），
+  Resume 时若线程在 `BLK_REPLY` 未完成应 `cancel_reply`；`target_tid==0` 的 Suspend 分支奇怪，
+  建议直接返回 `IllegalOperation` 或按 seL4 处理未绑定 TCB（无操作）。
+
+### 8.6 `CNode` radix 上限与 CNode 大小（低）
+
+- **现状**：`cap.rs:184` `CapTable::init` 允许 `bits 1..=20`；`syscall.rs:495-498` retype CNode 限制
+  `user_obj_size <= 20`。
+- **seL4**：CNode radix 无硬编码 20 上限，由 `userObjSize` 与 `seL4_WordBits` 决定（`cap_cnode_cap_get_capCNodeRadix` 是 6 位字段 → 最大 63；实际 `2^radix` 槽受内存限制）。`root CNode` 的 `CONFIG_ROOT_CNODE_SIZE_BITS=12`。
+- **推荐**：可保留 20 作为资源保护上限，但文案/错误码要与 seL4 的 `MaxUntypedBits` 校验区分开；若不保留，删除并改由 `object_size > MAX_UNTYPED_BITS` 统一拒绝。
+
+### 8.7 `IrqHandler` / IRQ 活跃状态（中）
+
+- **现状**：`syscall.rs:1207-1228` `decode_irq_control_invocation`：用
+  `object::notification_for_irq(irq)` 判断“已激活”，只看是否绑定了 notification；
+  `IRQSetIRQHandler` 绑定 notification（`object/notify.rs:176-195`），但未实现
+  `X86_IRQIssueIRQHandlerIOAPIC/MSI`（x86 的 IOAPIC/MSI 路由）。
+  `IRQAckIRQ`（`syscall.rs:1250-1254`）只设 `irq_active=false`。
+- **seL4**：`src/object/interrupt.c:23-76`：`isIRQActive(irq)` 用全局 `intStateIRQTable[irq]`
+  （`IRQSignal`/`IRQTimer`/`IRQInactive`），已发放未绑定也算 active；`invokeIRQControl` 设
+  `IRQSignal`；`invokeIRQHandler_AckIRQ` 调 `maskInterrupt(false, irq)` / `deactivateInterrupt`；
+  x86 有 `decodeX86IRQControlInvocation` 处理 IOAPIC/MSI。
+- **推荐**：加全局 `IRQ_STATE[irq]` 表（`Inactive/Signal/...`），`IRQIssueIRQHandler` 查表，
+  `SetIRQHandler` 才绑定到 notification / 写路由；`AckIRQ` 真正 mask/deactivate；
+  x86 补 `IRQIssueIRQHandlerIOAPIC`/`MSI`（或明确只支持 level 0-15 并文档化）。
+
+---
+
+## 9. 其它/次要
+
+### 9.1 `tcb_sched_params` / `sc_bind` 关系（低）
+
+- **现状**：`object/tcb.rs:315-340` `sc_bind` 检查 `sc_tcb < 0` 才绑定，`sc_bound_task` 返回 i32；
+  `syscall.rs:1016-1024` 调 `object::sc_bind(sc_id, target_tid)`；未绑定返回 -1 ✓。
+- **seL4**：`schedcontext.c` 的 `schedContext_bindTCB`：若 sc 已绑定返回失败；若 TCB 已有 SC 则
+  `schedContext_unbindTCB` 旧的前先处理（`TCB_SetSchedParams` 用 `thread_control_sched_update_sc`）。
+- **推荐**：核对 `TCB_SetSchedParams` 时目标 TCB 已有其他 SC 的替换语义（seL4 允许替换？XML 文档：
+  "if this TCB is already bound to a scheduling context that is not this scheduling context, this will also fail"），
+  我们现在 `if tcb_sc(tcb_id) != 0 && != sc_id { return SE_ILLEGAL_OPERATION }` ✓ 符合。
+
+### 9.2 `CNode_Copy/Mint` 的 `Rights` 掩码（低）
+
+- **现状**：`cspace.rs:167-176` `mask_cap_rights` 只对 Endpoint/Notification 做 rights 掩码；
+  其余 cap 直接返回原 rights。`update_cap_data` 对 Endpoint/Notification 处理 badge，
+  对 CNode 处理 guard。
+- **seL4**：`src/object/objecttype.c:166-182` `Arch_maskCapRights` 对 frame cap 用
+  `maskVMRights` 掩码 `capFVMRights`（`vm_rights` 2 位），`deriveCap` 对非 arch cap 默认保留；
+  CNode `Arch_maskCapRights` 走 `cap_cnode_cap` 默认返回 cap（rights 对 CNode 不裁剪？seL4 对 CNode cap
+  的 `maskCapRights` 行为需对照 `include/object/objecttype.h`: `maskCapRights` 对 arch cap 调
+  `Arch_maskCapRights`，非 arch 中只有 endpoint/notification/cnode?）。
+- **推荐**：为 `Frame` cap 的 `capFVMRights` 实现 `mask_cap_rights`（读写权限映射到映射权限，见 6.3/6.2），
+  其余 cap 保持。
+
+### 9.3 `Invocation` 解码顺序与错误优先级（低）
+
+- **现状**：各 decoder 的检查顺序与 seL4 略有差异（例如 `decode_untyped_invocation` 先检查
+  `new_type` 再检查 length；`decode_tcb_invocation` 先查 `target_tid` 等）。
+- **seL4**：`decodeInvocation` 在参数解码前统一 `length`/`extra caps` 检查；各 decoder 内按 XML 定义顺序
+  检查（`length < N` → `TruncatedMessage` 优先）。
+- **推荐**：对照各 `decode*Invocation` 把 `length`/`extra cap` 数量检查放到类型检查之前，保证错误码顺序
+  与 seL4 一致（对用户态错误处理/测试有影响）。
+
+### 9.4 `SchedContextYieldTo`（低）
+
+- **现状**：`syscall.rs:1400-1415`：`wake_task(bound)` + `yield_now()`。
+- **seL4**：`src/object/schedcontext.c` `decodeSchedContext_YieldTo`：要求 `scTcb != NULL` 且在运行/
+  可调度，把当前线程的 SC 切换/让出给目标 SC 拥有者（`schedContext_donate` 等），语义比“唤醒+yield”复杂。
+- **推荐**：按 seL4 `YieldTo` 实现 SC 让出；短期可在文档标注为简化实现。
+
+### 9.5 `SchedContext_UnbindObject` 通知分支（低）
+
+- **现状**：`syscall.rs:1375-1395` 通知分支只检查 `notification_sc(nid) != sc_id` 后 `sc_unbind_ntfn`；
+- **seL4**：`schedcontext.c:34-52` `invokeSchedContext_UnbindObject` 对 notification 调
+  `schedContext_unbindNtfn`，校验 `sc->scNotification == ntfPtr` ✓ 等价；我们还需确认 `sc_unbind_ntfn`
+  清 `ntfn.ntfn_sc`（`object/notify.rs:104-110` 有 `notification_set_sc(nid, 0)`? 查 `sc_bind_ntfn`/`sc_unbind_ntfn`）。
+- **推荐**：核对 `tcb.rs` 的 `sc_bind_ntfn`/`sc_unbind_ntfn` 是否双向同步。
+
+### 9.6 `BootInfo` 的 `BI_NODE_ID` / `numNodes` / `initThreadDomain`（低）
+
+- **现状**：`boot_task.rs:329-338`：`nodeID=0`、`numNodes=ncpus`、`initThreadDomain=0` ✓ 与 seL4
+  单节点/多核 boot 基本一致（seL4 `numNodes` 是配置的 `CONFIG_MAX_NUM_NODES`，不是实际 online 核数）。
+- **推荐**：用 `smp::MAX_CPUS`/配置值代替 `online_cores()`，除非明确要反映实际核数（ktest 只查 `>=1`）。
+
+### 9.7 `BootInfo` 中 `extraLen` / `extraBIPages` 恒 0（中，与 3.1 相关）
+
+- **现状**：`boot_task.rs:328,343-344` 恒写 0；无额外 BootInfo chunk（无 FDT/ACPI RSDP/FRAMEBUFFER 等）。
+- **seL4**：x86 会写 `X86_ACPI_RSDP`/`X86_FRAMEBUFFER`/`X86_TSC_FREQ`/FDT chunk 到 extra bootinfo 页；
+  `extraLen` 指向 chunk 总长、`extraBIPages` 给 Frame cap。
+- **推荐**：把 3.1 的 payload 信息与后续 root task 需要的信息（FDT/ACPI/framebuffer）走 extra BootInfo
+  chunk 机制；至少把 payload 移出 `untypedList` 尾部。
+
+### 9.8 `host `easyrt` 层未在本审计范围（记录）
+
+- `easyrt` 的 `ipc_buf_get/set`、`panic-handler`、`no-std-linux` 是 easyrt 内部，与 seL4 内核无关；
+  但 `easyrt::bootinfo_untyped_desc` / `boot_payload` 需随 3.1/2.2 更新（`easyrt/src/lib.rs:390-405`）。
+
+---
+
+## 10. 建议的实施顺序（按风险/收益）
+
+1. **P0（真 bug/阻塞服务）**
+   - 1.1 fault IPC 改 Call（含 1.6、5.6）
+   - 5.1 bound notification 唤醒条件
+   - 2.2 子 untyped retype
+   - 2.4 boot untyped 区间表
+   - 7.1 aarch64/riscv fault 分类 per-arch
+2. **P1（ABI 一致性）**
+   - 2.1 DebugCapIdentify 编号
+   - 3.1 / 9.7 BootInfo extra 机制（去掉 `untypedList` 尾部 word）
+   - 3.3 invocation 标签按 VTX/IOMMU 配置
+   - 3.2 常量对齐（untyped caps 230、domains、domain schedules、TCB_BITS、RISCV Tera）
+3. **P2（语义完整性）**
+   - 4.1 MCS budget/refill/timeout、4.2 domain 调度、4.3 优先级重排、4.4 线程状态机
+   - 6.1–6.5 Page_Map/Unmap/attr/PageTable
+   - 2.5/2.9 deriveCap 与 CNode 语义、5.3 Bind/Unbind 通知、5.4 reply chain、6.7 ASID
+   - 8.7 IRQ 状态/IOAPIC
+4. **P3（模型收敛/清理）**
+   - 2.3 内核对象从 untyped 分配、4.5 Task/TCB 合并
+   - 3.4 userImageFrames、3.5 KERNEL_RESERVE、3.6 编译期打印开关
+   - 6.6 aarch64 cache 操作、6.8 IOMMU/VTX 完整路径、9.x 次要项
+
+每个改动都必须三架构 ktest 通过（`bash ktest/build.sh x86_64|aarch64|riscv64`），ABI 常量改动
+还需同步 `easyrt/tests/abi_check.py` 与 `easy-os-servers` 的 `easy-svc` 常量。
