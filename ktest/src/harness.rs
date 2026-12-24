@@ -122,8 +122,8 @@ pub(crate) mod al {
     pub const ARM_PAGE_MAP: u32 = 46;
     pub const ARM_PAGE_UNMAP: u32 = 47;
     pub const ARM_PAGE_GET_ADDRESS: u32 = 52;
-    pub const ARM_ASID_CONTROL_MAKE_POOL: u32 = 56;
-    pub const ARM_ASID_POOL_ASSIGN: u32 = 57;
+    pub const ARM_ASID_CONTROL_MAKE_POOL: u32 = 53;
+    pub const ARM_ASID_POOL_ASSIGN: u32 = 54;
     pub const ARM_IRQ_ISSUE_TRIGGER: u32 = 60;
     pub const ARM_IRQ_ISSUE_TRIGGER_CORE: u32 = 61;
     pub const ASID_POOL_ASSIGN: u32 = ARM_ASID_POOL_ASSIGN;
