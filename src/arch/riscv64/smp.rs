@@ -52,6 +52,17 @@ pub fn send_tlb_shootdown(core: usize) {
     }
 }
 
+/// Send a reschedule IPI (machine software interrupt) to `core`.
+pub fn send_resched_ipi(core: usize) {
+    if !IPI_READY.load(core::sync::atomic::Ordering::Relaxed) { return; }
+    if core >= MAX_CPUS { return; }
+    if crate::arch::riscv64::sbi::available() {
+        crate::arch::riscv64::sbi::send_ipi(1u64 << (core & 63), 0);
+        return;
+    }
+    unsafe { core::ptr::write_volatile((CLINT + 4 * core) as *mut u32, 1); }
+}
+
 pub fn clear_ipi() {
     let c = crate::arch::riscv64::smp::this_cpu();
     unsafe { core::ptr::write_volatile((CLINT + 4 * c) as *mut u32, 0); }

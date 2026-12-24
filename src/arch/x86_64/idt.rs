@@ -260,6 +260,12 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
             let _ = sched::domain_tick();
             sched::preempt(f.cs & 3 == 3);
         }
+        0x31 => {
+            // Reschedule IPI (cross-core wakeup): service the scheduler when
+            // returning to user mode, then EOI.
+             { crate::smp::lapic_eoi() };
+            sched::preempt(f.cs & 3 == 3);
+        }
         0x30 => {
             // TLB shootdown IPI: flush this core's TLB for the current address
             // space (the source core mutated a PTE while we were running it).

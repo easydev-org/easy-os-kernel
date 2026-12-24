@@ -161,6 +161,21 @@ pub fn send_tlb_shootdown(core: usize) {
     }
 }
 
+/// Vector of the reschedule IPI (cross-core wakeup): the target core runs the
+/// scheduler when it returns to a safe point (seL4 `rescheduleRequired` IPI).
+pub const RESCHED_VEC: u32 = 0x31;
+
+/// Send a reschedule IPI to core `core` so it picks up newly enqueued work.
+pub fn send_resched_ipi(core: usize) {
+    if core >= MAX_CPUS { return; }
+    let apic = crate::percpu::APIC_OF_CORE[core & (MAX_CPUS - 1)].load(Ordering::Relaxed);
+    if apic == 0xff { return; }
+    if core != 0 && !AP_READY_ANY.load(Ordering::Relaxed) { return; }
+    if LAPIC_READY.load(Ordering::Relaxed) {
+        unsafe { send_ipi(apic, 0x000C_4000 | RESCHED_VEC) };
+    }
+}
+
 /// Per-CPU syscall fastpath state. GS base points at `PERCPU[core]`; the kernel
 /// keeps GS base permanently on the kernel per-CPU area (user code never uses
 /// GS), so the `syscall` entry needs no `swapgs` — it just reads the fields via

@@ -568,12 +568,24 @@ static RQ_ATOMIC: [Pad64<core::sync::atomic::AtomicUsize>; MAX_CORES] = [
 
 fn rq_push_locked(core: usize, tid: usize) {
     let c = core & (MAX_CORES - 1);
+    let added;
     unsafe {
         let rq = &mut (*RQ.get())[c];
         if rq.iter().any(|&t| t == tid) { return; }
         rq.push(tid);
         *RQ_LEN[c].get() = rq.len();
         RQ_ATOMIC[c].0.store(rq.len(), Ordering::Release);
+        added = true;
+    }
+    // Cross-core wakeup: if work was enqueued on another core, send it a
+    // reschedule IPI so it does not wait for its next timer tick (A36/A46).
+    if added && c != (crate::smp::this_cpu() & (MAX_CORES - 1)) {
+        #[cfg(target_arch = "x86_64")]
+        crate::arch::x86_64::smp::send_resched_ipi(c);
+        #[cfg(target_arch = "aarch64")]
+        crate::arch::aarch64::smp::send_resched_ipi(c);
+        #[cfg(target_arch = "riscv64")]
+        crate::arch::riscv64::smp::send_resched_ipi(c);
     }
 }
 
@@ -778,6 +790,18 @@ fn switch_prep_locked(next: usize, keep_prev: bool) -> Option<SwitchSet> {
     let c = me & (MAX_CORES - 1);
     let prev = cur();
     if prev == next { return None; }
+    // seL4 activateThread: a task with tcbYieldTo completes the yield-to when
+    // it is switched in (scYieldFrom is cleared, the yielder becomes runnable).
+    if next != 0 && task(next).sc_yield_from >= 0 {
+        let yf = task(next).sc_yield_from as usize;
+        task_mut(next).sc_yield_from = -1;
+        if yf != 0 && yf != next && valid_tid(yf) && task(yf).state == ST_BLOCKED {
+            let t = task_mut(yf);
+            t.state = ST_RUNNABLE;
+            t.blk_kind = BLK_NONE;
+            rq_enqueue_locked(yf);
+        }
+    }
     if keep_prev && prev != 0 && is_runnable_state(task(prev).state) { rq_enqueue_locked(prev); }
     unsafe {
         if prev != 0 && task(prev).cr3 != 0 { crate::object::vspace_switch_out(task(prev).cr3, c); }
@@ -1278,7 +1302,14 @@ pub fn run() {
         }
         no_progress_spins = 0;
         if RQ_ATOMIC[0].0.load(Ordering::Acquire) == 0 {
-            for _ in 0..512 { unsafe { arch_spin_hint() } }
+            // No work on this core: if another core has runnable work, idle
+            // (interrupts enabled) instead of burning CPU in a spin loop.
+            let other_work = (1..MAX_CORES).any(|c| RQ_ATOMIC[c].0.load(Ordering::Acquire) != 0);
+            if other_work {
+                unsafe { arch_idle_irq() };
+            } else {
+                for _ in 0..512 { unsafe { arch_spin_hint() } }
+            }
             continue;
         }
         if !any_pickable() {
@@ -1430,8 +1461,55 @@ pub fn yield_to(caller: usize, target: usize, lower_prio: bool) {
     let _ = lower_prio;
     let t = task_ref(target);
     if !is_runnable_state(t.state) { wake_task(target); }
+    // seL4 decodeSchedContext_YieldTo: set tcbYieldTo on the target so that
+    // when it next runs, activateThread sees tcbYieldTo and completes the
+    // yield-to (scYieldFrom). Record the caller as the yield-from task.
+    {
+        let _l = crate::sync::SCHED.lock();
+        task_mut(target).sc_yield_from = caller as i32;
+    }
     // The caller yields its timeslice; the target is enqueued and the caller is
     // moved to the back of the run queue.
     yield_budget(caller);
     schedule();
+}
+
+pub fn set_pref_cpu_pub(tid: usize, core: u8) {
+    if tid == 0 || tid >= task_count() { return; }
+    if core as usize >= MAX_CORES { return; }
+    let _l = crate::sync::SCHED.lock();
+    let old = task(tid).pref_cpu;
+    if old == core { return; }
+    // seL4 migrateTCB: dequeue from the old core's run queue and enqueue on the
+    // new core if runnable.
+    rq_remove_locked(tid);
+    task_mut(tid).pref_cpu = core;
+    if is_runnable_state(task(tid).state) { rq_enqueue_locked(tid); }
+    if old as usize != (crate::smp::this_cpu() & (MAX_CORES - 1)) {
+        #[cfg(target_arch = "x86_64")]
+        crate::arch::x86_64::smp::send_resched_ipi(old as usize);
+        #[cfg(target_arch = "aarch64")]
+        crate::arch::aarch64::smp::send_resched_ipi(old as usize);
+        #[cfg(target_arch = "riscv64")]
+        crate::arch::riscv64::smp::send_resched_ipi(old as usize);
+    }
+}
+
+/// Request a reschedule at the next syscall return point (seL4
+/// rescheduleRequired / possibleSwitchTo for a higher-priority runnable task).
+static RESCHED_REQ: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn possible_switch_to_pub(target: usize) {
+    if !valid_tid(target) || !is_runnable_state(task(target).state) { return; }
+    let me = crate::smp::this_cpu() as u8;
+    if task(target).pref_cpu != me { return; }
+    let cur = cur();
+    if cur == target { return; }
+    if !is_runnable_state(task(cur).state) || task(target).prio > task(cur).prio {
+        RESCHED_REQ.store(true, Ordering::Release);
+    }
+}
+
+pub fn take_resched_req() -> bool {
+    RESCHED_REQ.swap(false, Ordering::AcqRel)
 }

@@ -362,6 +362,12 @@ pub extern "C" fn irq_handler_arm(f: &mut TrapFrame) -> *mut TrapFrame {
         crate::arch::aarch64::timer::irq_eoi(iar);
         return f as *mut TrapFrame;
     }
+    if intid == crate::arch::aarch64::smp::RESCHED_SGI {
+        crate::arch::aarch64::timer::irq_eoi(iar);
+        let from_user = (f.spsr & 0xf) == 0;
+        crate::sched::preempt(from_user);
+        return f as *mut TrapFrame;
+    }
     // Device IRQ (GIC SPI, INTID >= 32): deliver to the Notification bound to
     // that INTID via IRQHandler and EOI, without touching the timer.
     if intid >= 32 && intid != 1023 {

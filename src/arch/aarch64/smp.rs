@@ -32,6 +32,25 @@ pub static AP_STACKS: crate::sync::SyncCell<[ApStack; MAX_CPUS]> = crate::sync::
 /// entry.rs recognizes this INTID and invalidates the local TLB for the current
 /// address space (`tlbi vmalle1`).
 pub const TLB_SHOOTDOWN_SGI: u32 = 1;
+/// Reschedule SGI (cross-core wakeup).
+pub const RESCHED_SGI: u32 = 2;
+
+/// Send a reschedule SGI to `core`.
+pub fn send_resched_ipi(core: usize) {
+    if !SGI_READY.load(core::sync::atomic::Ordering::Relaxed) { return; }
+    if core >= MAX_CPUS { return; }
+    let target = 1u32 << (core & 7);
+    unsafe {
+        core::arch::asm!("dsb sy", options(nomem, nostack));
+        if crate::arch::aarch64::timer::gic_v3() {
+            let val: u64 = (target as u64) | ((RESCHED_SGI as u64) << 24);
+            core::arch::asm!("msr icc_sgi0r_el1, {}", in(reg) val, options(nomem, nostack));
+        } else {
+            core::ptr::write_volatile((0x0800_0000usize + 0xF00) as *mut u32, target << 16 | RESCHED_SGI);
+        }
+        core::arch::asm!("dsb sy", options(nomem, nostack));
+    }
+}
 
 /// True once the GIC CPU interface is up (SGI sends are meaningful).
 pub static SGI_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

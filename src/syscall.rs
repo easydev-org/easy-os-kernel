@@ -191,7 +191,8 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
         _ => { handle_unknown_syscall(tid, scno); }
     }
     let st = sched::task_ref(tid).state;
-    if st == sched::ST_BLOCKED || st == sched::ST_DEAD || st == sched::ST_INACTIVE || st == sched::ST_SUSPENDED {
+    if st == sched::ST_BLOCKED || st == sched::ST_DEAD || st == sched::ST_INACTIVE || st == sched::ST_SUSPENDED
+        || sched::take_resched_req() {
         sched::schedule();
     }
     scno
@@ -1883,7 +1884,7 @@ fn decode_irq_handler_invocation(a: &Args, irq_id: u64) -> Result<(), u64> {
 // SchedControl / SchedContext
 // ---------------------------------------------------------------------------
 
-fn decode_sched_control_invocation(a: &Args, _core: u64, length: u64) -> Result<(), u64> {
+fn decode_sched_control_invocation(a: &Args, core: u64, length: u64) -> Result<(), u64> {
     let extra = a.extra;
     let tid = a.tid;
     if a.label as u32 != INV_SCHEDCONTROLCONFIGUREFLAGS { return Err(SE_ILLEGAL_OPERATION); }
@@ -1940,13 +1941,36 @@ fn decode_sched_control_invocation(a: &Args, _core: u64, length: u64) -> Result<
     } else {
         (budget_ticks, period_ticks)
     };
-    let _ = object::sc_configure_refills(sc_id, budget, period, refill_cap);
+    let bound = object::sc_bound_task(sc_id);
+    let bound_tid = if bound > 0 && (bound as usize) < sched::task_count() { bound as usize } else { 0 };
+    // seL4 invokeSchedControl_ConfigureFlags:
+    //   * budget == period           -> refill_new(..., period 0)
+    //   * active SC + runnable bound -> refill_update(period, budget, max_refills)
+    //                                   (preserve the current refill/bandwidth)
+    //   * otherwise                  -> refill_new(max_refills, budget, period)
+    // and set scCore = core, migrating the bound TCB.
+    let active_and_runnable = bound_tid != 0 && {
+        let t = sched::task_ref(bound_tid);
+        t.sc_obj == sc_id && sched::is_runnable_state(t.state)
+    };
+    if budget_ticks != period_ticks && active_and_runnable {
+        // refill_update: keep the remaining budget/refill phase of the active SC
+        // and only replace the period and maximum refill count.
+        let _ = object::sc_update_refill_params(sc_id, budget_ticks, period_ticks, refill_cap);
+    } else {
+        let _ = object::sc_configure_refills(sc_id, budget, period, refill_cap);
+    }
     object::sc_set_badge(sc_id, badge);
     object::sc_set_sporadic(sc_id, (flags & SCHEDCONTEXT_SPORADIC) != 0);
-    // If bound to a task, propagate the new budget/period.
-    let bound = object::sc_bound_task(sc_id);
-    if bound > 0 && (bound as usize) < sched::task_count() {
-        sched::bind_sc_refills_pub(bound as usize, sc_id, budget, period);
+    object::sc_set_core(sc_id, core);
+    // If bound to a task, propagate the new budget/period and migrate it to
+    // the SC's core (seL4 migrateTCB).
+    if bound_tid != 0 {
+        sched::set_pref_cpu_pub(bound_tid, core as u8);
+        if !active_and_runnable {
+            sched::bind_sc_refills_pub(bound_tid, sc_id, budget, period);
+        }
+        if bound_tid != tid { sched::possible_switch_to_pub(bound_tid); }
     }
     sched::task_mut(tid).state = sched::ST_RUNNABLE;
     complete_invocation_success(tid, a.is_call);

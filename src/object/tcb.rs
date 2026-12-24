@@ -958,3 +958,43 @@ pub fn sc_released(sc_id: u64) -> bool {
         _ => false,
     }
 }
+
+/// seL4 `refill_update(period, budget, max_refills)`: update an active SC's
+/// period/budget/max_refills while preserving its current refill list/phase.
+pub fn sc_update_refill_params(sc_id: u64, budget: u64, period: u64, max_refills: u8) -> bool {
+    match idx(sc_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
+            let e = &mut (*objs())[i];
+            e.sc_budget = budget;
+            e.sc_period = period;
+            let cap = max_refills.max(2) as usize;
+            if e.sc_refill_n as usize > cap { e.sc_refill_n = cap as u8; }
+            e.sc_max_refills = cap as u8;
+            // Keep at least the head refill's budget/period coherent.
+            if e.sc_refill_n > 0 {
+                e.sc_refill[0].0 = budget;
+                e.sc_refill[0].1 = period;
+            } else {
+                e.sc_refill[0] = (budget, period);
+                e.sc_refill_n = 1;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// seL4 `target->scCore = core`: record which core the SC is bound to.
+pub fn sc_set_core(sc_id: u64, core: u64) {
+    if let Some(i) = idx(sc_id) {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext {
+            (*objs())[i].tcb_tid = core as i32;
+        }
+    }
+}
+pub fn sc_core(sc_id: u64) -> u64 {
+    match idx(sc_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].tcb_tid.max(0) as u64,
+        _ => 0,
+    }
+}
