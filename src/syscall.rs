@@ -2409,6 +2409,13 @@ fn decode_frame_invocation(
                 ObjKind::IOSpace(id) => id,
                 _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
             };
+            // seL4 decodeX86IOMapInvocation: the IOSpace must be assigned to a
+            // PCI device (CapData rid != asidInvalid == 0); the master IOSpace
+            // cap (rid 0) is not usable for mapping (A21).
+            if io_cap.mapped_asid == 0 {
+                error::set_invalid_capability(0);
+                return Err(SE_INVALID_CAPABILITY);
+            }
             let size = object::frame_size(frame_id);
             if size != crate::arch::page_size() {
                 error::set_invalid_capability(0);
@@ -2416,7 +2423,8 @@ fn decode_frame_invocation(
             }
             let mut cur = slot.cap(tid);
             if cur.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
-            if ioaddr & 0xfff != 0 { return Err(SE_ALIGNMENT_ERROR); }
+            // seL4: ioaddr is masked to the page size (no AlignmentError).
+            let ioaddr = ioaddr & !0xfff;
             let root = object::iospace_root(io_id).ok_or(SE_INVALID_CAPABILITY)?;
             let phys = object::frame_info(frame_id).ok_or(SE_INVALID_CAPABILITY)?;
             // DMA rights: read/write from the request masked by the frame cap.
