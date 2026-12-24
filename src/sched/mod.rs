@@ -647,7 +647,10 @@ fn rq_pop_locked(core: usize) -> usize {
 }
 
 fn rq_enqueue_locked(tid: usize) {
-    let cpu = task(tid).pref_cpu as usize;
+    // pref_cpu == 0xff means "invalid/any CPU" (seL4 affinity): reset to the
+    // current core instead of indexing rq[255] (B31).
+    let p = task(tid).pref_cpu;
+    let cpu = if p as usize >= MAX_CORES { crate::smp::this_cpu() & (MAX_CORES - 1) } else { p as usize };
     rq_push_locked(cpu, tid);
 }
 
