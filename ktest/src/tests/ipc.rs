@@ -107,6 +107,7 @@ pub(crate) unsafe fn run() {
     let mut spins = 0u64;
     while SHARED_BUF[7] == 0 && spins < 1_000_000 { sys_yield(); spins += 1; }
     check(SHARED_BUF[7] == 1 && SHARED_BUF[6] == 0xCAFE, "ipc_ntfn_badge_delivered");
+    let _ = thread_suspend(tw);
 
     // 4b) TCB_Resume on a thread blocked on receive cancels the IPC and makes
     // it runnable again (seL4 restart()).
