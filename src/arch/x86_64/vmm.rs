@@ -343,11 +343,9 @@ struct VmxonRegion([u8; 4096]);
 static VMXON_REGIONS: [crate::sync::SyncCell<VmxonRegion>; crate::sched::MAX_CORES] =
     [const { crate::sync::SyncCell::new(VmxonRegion([0u8; 4096])) }; crate::sched::MAX_CORES];
 
-const MAX_VCPU: usize = 16;
-/// VCPU table; protected by the BKL (object create/destroy/invoke).
-static VCPUS: crate::sync::SyncCell<[Vcpu; MAX_VCPU]> = crate::sync::SyncCell::new([const {
-    Vcpu { last_exit_reason: 0, last_exit_qual: 0, launched: 0, marker: 0, guest_rax: 0, vmcs_pa: 0, host_cr3: 0, vmcs_rev: 0, _pad: 0, io_bitmap_pa: 0, msr_bitmap_pa: 0, host_stack_pa: 0, live: 0, guest_esi: 0, guest_rbx: 0, guest_rcx: 0, guest_rdx: 0, guest_rsi: 0, guest_rdi: 0, guest_rbp: 0, guest_r8: 0, guest_r9: 0, guest_r10: 0, guest_r11: 0, guest_r12: 0, guest_r13: 0, guest_r14: 0, guest_r15: 0, guest_gs_base: 0, guest_kernel_gs: 0, guest_kernel_gs_seen: false, guest_fs_base: 0, guest_star: 0, guest_lstar: 0, guest_cstar: 0, guest_fmask: 0, fpu_pa: 0, bound_tcb: 0, ept_root_id: 0, last_exit_len: 0, cr0: 0, cr0_mask: 0, cr0_shadow: 0, exception_bitmap: 0, owning_core: 0 }
-}; MAX_VCPU]);
+/// Live marker stored in Vcpu::live; a VCPU object page's state struct is
+/// valid only while this matches (seL4 vcpu_t lives in the untyped object).
+const VCPU_LIVE_MAGIC: u64 = 0x5643_5055;
 
 fn cpuid_vmx() -> bool {
     let ecx: u32;
@@ -538,8 +536,13 @@ fn vmxon_core() -> Option<u32> { vmxon_on(my_core()) }
 pub const VCPU_OBJECT_BYTES: u64 = 1 << 14;
 const VCPU_OFF_IO: u64 = 4096;
 const VCPU_OFF_FPU: u64 = 12288;
-const VCPU_OFF_HOST_STACK: u64 = 13312;
+/// The Vcpu state struct (guest GPRs, MSR shadows, CR caches, handle fields)
+/// lives inside the object page after the FPU area.
+const VCPU_OFF_STATE: u64 = 13312;
+const VCPU_STATE_MAX: u64 = 1024;
+const VCPU_OFF_HOST_STACK: u64 = VCPU_OFF_STATE + VCPU_STATE_MAX;
 const VCPU_HOST_STACK_SIZE: u64 = VCPU_OBJECT_BYTES - VCPU_OFF_HOST_STACK;
+const _: () = assert!(core::mem::size_of::<Vcpu>() <= VCPU_STATE_MAX as usize);
 
 /// Create a Vcpu in the 16 KiB object memory at `base` (seL4
 /// Arch_createObject(seL4_X86_VCPUObject)): VMCS/IO bitmap/FPU state/host exit
@@ -614,35 +617,29 @@ pub fn create(base: u64) -> Option<u64> {
     vmwrite(VMCS_CTL_EXCEPTION_BITMAP, 0);
     crate::serial::write_str("[vmm] create: done\n");
 
-    for i in 0..MAX_VCPU {
-        unsafe {
-            let vcpus = &mut *VCPUS.get();
-            if vcpus[i].live == 0 {
-                vcpus[i] = Vcpu {
-                    last_exit_reason: 0, last_exit_qual: 0, launched: 0, marker: 0, guest_rax: 0, vmcs_pa,
-                    host_cr3: crate::paging::read_cr3(),
-                    vmcs_rev: rev, _pad: 0, io_bitmap_pa: io_pa, msr_bitmap_pa: msr_bitmap_pa(),
-                    host_stack_pa, live: 1, guest_esi: 0, guest_rbx: 0, guest_rcx: 0, guest_rdx: 0, guest_rsi: 0, guest_rdi: 0, guest_rbp: 0, guest_r8: 0, guest_r9: 0, guest_r10: 0, guest_r11: 0, guest_r12: 0, guest_r13: 0, guest_r14: 0, guest_r15: 0,
-                    guest_gs_base: 0, guest_kernel_gs: 0, guest_kernel_gs_seen: false, guest_fs_base: 0, guest_star: 0, guest_lstar: 0, guest_cstar: 0, guest_fmask: 0,
-                    fpu_pa, bound_tcb: 0, ept_root_id: 0, last_exit_len: 0,
-                    cr0: init_cr0, cr0_mask: VMX_CR0_KERNEL_OWNED_BITS as u64,
-                    cr0_shadow: 0, exception_bitmap: 0,
-                    owning_core: my_core() as u64,
-                };
-                let id = i as u64;
-                for m in [
-                    0xc000_0080u32, 0xc000_0081, 0xc000_0082, 0xc000_0083, 0xc000_0084,
-                    0xc000_0102, 0xc000_0103,
-                    0x0000_0010, 0x0000_001b, 0x0000_06e0,
-                ] {
-                    trap_msr(id, m, true);
-                }
-                VMXON_REFS[my_core()].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                return Some(id);
-            }
-        }
+    // The whole Vcpu state struct lives in the object page at VCPU_OFF_STATE.
+    let id = base;
+    let v = unsafe { &mut *((base + VCPU_OFF_STATE) as *mut Vcpu) };
+    *v = Vcpu {
+        last_exit_reason: 0, last_exit_qual: 0, launched: 0, marker: 0, guest_rax: 0, vmcs_pa,
+        host_cr3: crate::paging::read_cr3(),
+        vmcs_rev: rev, _pad: 0, io_bitmap_pa: io_pa, msr_bitmap_pa: msr_bitmap_pa(),
+        host_stack_pa, live: VCPU_LIVE_MAGIC, guest_esi: 0, guest_rbx: 0, guest_rcx: 0, guest_rdx: 0, guest_rsi: 0, guest_rdi: 0, guest_rbp: 0, guest_r8: 0, guest_r9: 0, guest_r10: 0, guest_r11: 0, guest_r12: 0, guest_r13: 0, guest_r14: 0, guest_r15: 0,
+        guest_gs_base: 0, guest_kernel_gs: 0, guest_kernel_gs_seen: false, guest_fs_base: 0, guest_star: 0, guest_lstar: 0, guest_cstar: 0, guest_fmask: 0,
+        fpu_pa, bound_tcb: 0, ept_root_id: 0, last_exit_len: 0,
+        cr0: init_cr0, cr0_mask: VMX_CR0_KERNEL_OWNED_BITS as u64,
+        cr0_shadow: 0, exception_bitmap: 0,
+        owning_core: my_core() as u64,
+    };
+    for m in [
+        0xc000_0080u32, 0xc000_0081, 0xc000_0082, 0xc000_0083, 0xc000_0084,
+        0xc000_0102, 0xc000_0103,
+        0x0000_0010, 0x0000_001b, 0x0000_06e0,
+    ] {
+        trap_msr(id, m, true);
     }
-    None
+    VMXON_REFS[my_core()].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    Some(id)
 }
 
 /// Destroy a Vcpu handle: free its VMCS/bitmap/host-stack frames and release
@@ -650,36 +647,17 @@ pub fn create(base: u64) -> Option<u64> {
 /// on this core first if the VMCS is current (vmclear) so the pages are not
 /// referenced. Safe to call with a stale/unknown handle (returns false).
 pub fn destroy(id: u64) -> bool {
-    let i = id as usize;
-    if i >= MAX_VCPU { return false; }
-    let owning_core = unsafe { (*VCPUS.get())[i].owning_core as usize };
-    unsafe {
-        let vcpus = &mut *VCPUS.get();
-        if vcpus[i].live == 0 { return false; }
-        let vmcs_pa = vcpus[i].vmcs_pa;
-        let fpu_pa = vcpus[i].fpu_pa;
-        // vmclear requires the VMCS pointer; ignore failure (may not be current).
-        if vmcs_pa != 0 {
-            let vpa = vmcs_pa;
-            let _ = core::arch::asm!("vmclear [{r}]", r = in(reg) &vpa, options(nostack));
-        }
-        // Zero the slot (live = 0) so create() can reuse it.
-        vcpus[i] = Vcpu {
-            last_exit_reason: 0, last_exit_qual: 0, launched: 0, marker: 0, guest_rax: 0, vmcs_pa: 0,
-            host_cr3: 0, vmcs_rev: 0, _pad: 0, io_bitmap_pa: 0, msr_bitmap_pa: 0, host_stack_pa: 0,
-            live: 0, guest_esi: 0, guest_rbx: 0, guest_rcx: 0, guest_rdx: 0, guest_rsi: 0,
-            guest_rdi: 0, guest_rbp: 0, guest_r8: 0, guest_r9: 0, guest_r10: 0, guest_r11: 0,
-            guest_r12: 0, guest_r13: 0, guest_r14: 0, guest_r15: 0, guest_gs_base: 0,
-            guest_kernel_gs: 0, guest_kernel_gs_seen: false, guest_fs_base: 0, guest_star: 0,
-            guest_lstar: 0, guest_cstar: 0, guest_fmask: 0, fpu_pa: 0, bound_tcb: 0, ept_root_id: 0, last_exit_len: 0,
-            cr0: 0, cr0_mask: 0, cr0_shadow: 0, exception_bitmap: 0, owning_core: 0,
-        };
-        // The VCPU object page (VMCS/IO bitmap/FPU/host stack) belongs to the
-        // untyped object and is reclaimed by the untyped lifecycle; only the
-        // architectural state (vmclear) is torn down here.
-        let _ = fpu_pa;
-        let _ = vmcs_pa;
+    let v = match vcpu(id) { Some(v) => v, None => return false };
+    let owning_core = v.owning_core as usize;
+    let vmcs_pa = v.vmcs_pa;
+    // vmclear requires the VMCS pointer; ignore failure (may not be current).
+    if vmcs_pa != 0 {
+        let vpa = vmcs_pa;
+        unsafe { let _ = core::arch::asm!("vmclear [{r}]", r = in(reg) &vpa, options(nostack)); }
     }
+    // Clear the in-object state (live magic = 0); the object page itself is
+    // reclaimed by the untyped lifecycle.
+    unsafe { core::ptr::write_bytes(v as *mut Vcpu, 0, 1); }
     // Per-core VMXON reference accounting: only leave VMX root operation when
     // the last VCPU owned by that core is gone, and only when we are running
     // on that core (a remote core stays in VMX root, which is harmless and
@@ -693,10 +671,15 @@ pub fn destroy(id: u64) -> bool {
     true
 }
 
+/// Resolve a VCPU handle (the untyped object base physical address) to its
+/// in-object `Vcpu` state struct. Returns None if not a live VCPU object.
 fn vcpu(id: u64) -> Option<&'static mut Vcpu> {
-    let i = id as usize;
-    if i >= MAX_VCPU { return None; }
-    unsafe { let vcpus = &mut *VCPUS.get(); if vcpus[i].live != 0 { Some(&mut vcpus[i]) } else { None } }
+    if id < VCPU_OBJECT_BYTES || id & (VCPU_OBJECT_BYTES - 1) != 0 { return None; }
+    let p = (id + VCPU_OFF_STATE) as *mut Vcpu;
+    unsafe {
+        if core::ptr::read_volatile(core::ptr::addr_of!((*p).live)) != VCPU_LIVE_MAGIC { return None; }
+        Some(&mut *p)
+    }
 }
 
 fn read_dtr(gdt: bool) -> (u64, u64) {

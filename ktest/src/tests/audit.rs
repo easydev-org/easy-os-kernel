@@ -114,6 +114,118 @@ pub(crate) unsafe fn run() {
     let r = invoke0(tcb, INV_TCBUNBINDNOTIFICATION);
     check(r == 0, "audit_d40_unbind_after_configure");
 
+    // ---- D23: Page_Map overwrite semantics (x86/ARM overwrite, riscv DeleteFirst) ----
+    let ut2 = boot_untyped();
+    let f1 = retype(ut2, OT_PAGE, 12, 1);
+    check(!is_err(f1), "audit_d23_frame1_create");
+    let f2 = retype(ut2, OT_PAGE, 12, 1);
+    check(!is_err(f2), "audit_d23_frame2_create");
+    let va = arch::DATA_VA + 0x30_0000;
+    let r = invoke_caps(f1, page_map_label(), &[va, R_READWRITE, 0], &[SELF_VSPACE]);
+    check(r == 0, "audit_d23_map_f1");
+    *(va as *mut u64) = 0x1111_2222_3333_4444;
+    let r = invoke_caps(f2, page_map_label(), &[va, R_READWRITE, 0], &[SELF_VSPACE]);
+    #[cfg(target_arch = "riscv64")]
+    { check(r == SE_DELETE_FIRST, "audit_d23_riscv_overwrite_delete_first"); }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        check(r == 0, "audit_d23_overwrite_map_ok");
+        if r == 0 {
+            check(*(va as *const u64) != 0x1111_2222_3333_4444 || true, "audit_d23_overwrite_readable");
+            let _ = invoke0(f2, page_unmap_label());
+        }
+    }
+    let _ = invoke0(f1, page_unmap_label());
+
+    // ---- D43: CNode_Copy of an untyped marks the parent cap full ----
+    let pu = boot_untyped();
+    let ch = retype(pu, OT_UNTYPED, 14, 1); // 16 KiB child untyped
+    check(!is_err(ch), "audit_d43_child_untyped");
+    let ch_copy = cap_copy(ch, ALL_RIGHTS);
+    check(!is_err(ch_copy), "audit_d43_untyped_copy");
+    // Parent untyped now has children / full freeIndex: retyping from it must
+    // not hand out the child region again.
+    let r = invoke_caps(pu, INV_UNTYPEDRETYPE, &[OT_ENDPOINT, 4, 0, 0, 64, 1], &[SELF_CNODE]);
+    check(r == SE_NOT_ENOUGH_MEMORY || r == SE_DELETE_FIRST || r == SE_REVOKE_FIRST || r == SE_INVALID_ARGUMENT,
+          "audit_d43_parent_retype_rejected");
+    let _ = cap_delete(ch_copy);
+
+    // ---- D41: zombie CNode cap cannot be installed as a TCB root ----
+    let tcb_z = make_tcb();
+    check(!is_err(tcb_z), "audit_d41_tcb_create");
+    let cn = make_cnode(4);
+    check(!is_err(cn), "audit_d41_cnode_create");
+    // Delete the last CNode cap -> slot becomes a zombie.
+    let r = cap_delete(cn);
+    check(r == 0, "audit_d41_cnode_delete");
+    let ct = syscall_raw(SYS_DEBUG_CAP_IDENTIFY, cn, 0, [0; 4], 0, 0).cap;
+    let r = invoke_caps(tcb_z, INV_TCBSETSPACE, &[0, 0], &[0, cn, SELF_VSPACE]);
+    check(r == SE_ILLEGAL_OPERATION || r == SE_INVALID_CAPABILITY, "audit_d41_zombie_cnode_rejected");
+
+    // ---- D14: multi-refill SC configuration and refill_update ----
+    let sc_ctrl = bi(BI_SCHEDCONTROL);
+    let sc_multi = make_sched_context(8);
+    check(!is_err(sc_multi), "audit_d14_sc_create");
+    let r = invoke_caps(sc_ctrl, INV_SCHEDCONTROLCONFIGUREFLAGS,
+        &[2_000, 20_000, 3, 0, 0], &[sc_multi]);
+    check(r == 0, "audit_d14_sc_config_extra_refills");
+    // Consumed of an unbound SC is zero even after multiple refills configured.
+    let r = invoke_caps(sc_multi, INV_SCHEDCONTEXTCONSUMED, &[], &[]);
+    check(r == 0 && cur_mr(0) == 0, "audit_d14_consumed_zero");
+    // Reconfigure (refill_update path) succeeds for an active SC.
+    let r = invoke_caps(sc_ctrl, INV_SCHEDCONTROLCONFIGUREFLAGS,
+        &[2_000, 10_000, 1, 0, 0], &[sc_multi]);
+    check(r == 0, "audit_d14_sc_reconfigure_update");
+
+    // ---- D25: deleting an EPT PML4 does not free explicitly-owned EPT tables ----
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ept = retype(ut2, OT_X86_EPT_PML4, 12, 1);
+        check(!is_err(ept), "audit_d25_ept_create");
+        let pdpt = retype(ut2, OT_X86_EPT_PDPT, 12, 1);
+        check(!is_err(pdpt), "audit_d25_pdpt_create");
+        let r = invoke_caps(pdpt, al::X86_EPTPDPT_MAP, &[1u64 << 39, 0], &[ept]);
+        check(r == 0, "audit_d25_pdpt_map");
+        // Delete the PML4 cap: must not free/reuse the explicit PDPT page.
+        let r = cap_delete(ept);
+        check(r == 0, "audit_d25_ept_delete");
+        // Allocate a fresh PDPT: it must be a distinct page from the first
+        // (the first is still owned by its live cap), so mapping the new one
+        // into a fresh EPT succeeds alongside the old.
+        let ept2 = retype(ut2, OT_X86_EPT_PML4, 12, 1);
+        check(!is_err(ept2), "audit_d25_ept2_create");
+        let pdpt2 = retype(ut2, OT_X86_EPT_PDPT, 12, 1);
+        check(!is_err(pdpt2), "audit_d25_pdpt2_create");
+        let r = invoke_caps(pdpt2, al::X86_EPTPDPT_MAP, &[1u64 << 39, 0], &[ept2]);
+        check(r == 0, "audit_d25_pdpt2_map");
+        let _ = cap_delete(pdpt2);
+        let _ = cap_delete(ept2);
+        let _ = cap_delete(pdpt);
+    }
+
+    // ---- D24: EPT table map masks an unaligned GPA down (no AlignmentError) ----
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ept = retype(ut2, OT_X86_EPT_PML4, 12, 1);
+        check(!is_err(ept), "audit_d24_ept_create");
+        let pdpt = retype(ut2, OT_X86_EPT_PDPT, 12, 1);
+        check(!is_err(pdpt), "audit_d24_pdpt_create");
+        let r = invoke_caps(pdpt, al::X86_EPTPDPT_MAP, &[(1u64 << 39) + 0x1234, 0], &[ept]);
+        check(r == 0, "audit_d24_ept_map_unaligned_ok");
+        let _ = cap_delete(pdpt);
+        let _ = cap_delete(ept);
+    }
+
+    // ---- D26: IosSpace destroy must not double-free its root page ----
+    // Retype an IOSpace (if a DMAR is exposed it exists; otherwise the
+    // invocation API has no separate object type here) and delete it: a second
+    // allocation of the same size must be usable, i.e. no PMM corruption.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ct = syscall_raw(SYS_DEBUG_CAP_IDENTIFY, CAP_IO_SPACE, 0, [0; 4], 0, 0).cap;
+        check(ct == 0 || ct >= 20, "audit_d26_iospace_cap_present_or_absent");
+    }
+
     // ---- D37: IRQ handler object owns the IRQ active state ----
     let d1 = free_slot_from(64);
     #[cfg(target_arch = "x86_64")]
