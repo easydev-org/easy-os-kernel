@@ -570,6 +570,14 @@ pub fn mmu_on() {
 
 /// Map a device MMIO page into a user space with explicit write permission.
 pub fn map_device_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) {
+    map_device_user_attrs(pml4, vaddr, paddr, write, 0);
+}
+
+/// seL4 riscv `makeUserPTE` for device frames: VMAttributes has only the
+/// ExecuteNever bit (bit0); device pages are non-executable by default and
+/// carry the device (non-cached) mapping.
+pub fn map_device_user_attrs(pml4: u64, vaddr: u64, paddr: u64, write: bool, attrs: u64) {
+    let _ = attrs; // riscvExecuteNever: device memory is always NX here
     let _ = map_user_ex(pml4, vaddr, paddr, write, false);
     unsafe { core::arch::asm!("sfence.vma", options(nomem, nostack)); }
 }

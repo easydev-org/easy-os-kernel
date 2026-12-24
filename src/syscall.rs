@@ -796,6 +796,7 @@ fn decode_cnode_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
             if let ObjKind::Untyped(uid) = c.kind {
                 let _ = object::untyped_revoke(uid);
                 object::untyped_reset_children(uid);
+                object::untyped_reset_bits(uid);
                 let mut nc = c;
                 nc.free_index = 0;
                 dest_slot.set(tid, nc);
@@ -978,12 +979,20 @@ pub fn delete_slot(tid: usize, slot: cspace::SlotRef) {
     // seL4 cteDelete deletes the capability and its whole derivation subtree.
     let _ = object::revoke_cap_subtree(cap.id);
     if let ObjKind::Untyped(uid) = cap.kind {
-        // Reclaim children carved from an untyped before dropping its last cap.
-        if !object::any_cap_to(cap.kind) {
-            let _ = object::untyped_revoke(uid);
-        }
+        // seL4 finaliseCap(Untyped): the last cap to an untyped revokes every
+        // child object carved from the region and resets its allocation state.
+        if !object::any_cap_to(cap.kind) { reclaim_untyped(uid); }
     }
     finalise_cap(cap);
+}
+
+/// seL4 `finaliseCap(Untyped)`: revoke all children carved from `uid`, clear
+/// its allocation bitmap / free index and drop its child count, so the region
+/// is fully available again if a new untyped cap is ever created over it.
+fn reclaim_untyped(uid: u64) {
+    let _ = object::untyped_revoke(uid);
+    object::untyped_reset_children(uid);
+    object::untyped_reset_bits(uid);
 }
 
 /// Finalise an object when its last capability is removed.

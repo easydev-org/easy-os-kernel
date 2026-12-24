@@ -82,6 +82,31 @@ pub(crate) unsafe fn run() {
         check(!is_err(e2), "cap_untyped_child_retype_again");
     }
 
+    // seL4 finaliseCap(Untyped): deleting the last cap to an untyped revokes
+    // every derived capability and child object carved from it. Create a fresh
+    // child untyped, copy its cap (so deleting one is not final), retype an
+    // endpoint, delete both untyped caps: the endpoint cap must be gone.
+    if !is_err(child) {
+        let child2 = retype(parent, OT_UNTYPED, 16, 1);
+        check(!is_err(child2), "cap_untyped_final_child");
+        if !is_err(child2) {
+            let c2copy = cap_copy(child2, ALL_RIGHTS);
+            check(!is_err(c2copy), "cap_untyped_final_copy");
+            let e3 = retype(child2, OT_ENDPOINT, 4, 1);
+            check(!is_err(e3), "cap_untyped_final_endpoint");
+            // Delete the copy first: not the last cap, so the endpoint survives.
+            let r = cap_delete(c2copy);
+            check(r == 0, "cap_untyped_final_delete_copy");
+            let ct = syscall_raw(SYS_DEBUG_CAP_IDENTIFY, e3, 0, [0; 4], 0, 0).cap;
+            check(ct == 4, "cap_untyped_final_endpoint_alive");
+            // Delete the last untyped cap: children revoked, endpoint slot empty.
+            let r = cap_delete(child2);
+            check(r == 0, "cap_untyped_final_delete");
+            let ct = syscall_raw(SYS_DEBUG_CAP_IDENTIFY, e3, 0, [0; 4], 0, 0).cap;
+            check(ct == 0, "cap_untyped_final_endpoint_revoked");
+        }
+    }
+
     // Untyped: insufficient memory.
     let ut = boot_untyped();
     let r = invoke_caps(ut, INV_UNTYPEDRETYPE,

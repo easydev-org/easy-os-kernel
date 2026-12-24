@@ -492,3 +492,16 @@ pub fn untyped_reset_children(id: u64) {
         }
     }
 }
+
+/// seL4 `resetUntypedCap` allocation-state part: clear the untyped's page
+/// bitmap so every frame is free again (called after all children are revoked).
+pub fn untyped_reset_bits(id: u64) {
+    if let Some(i) = idx(id) {
+        unsafe {
+            if (*objs())[i].live && (*objs())[i].ty == ObjType::Untyped {
+                let pages = ((*objs())[i].mmio_len / pmm::FRAME_SIZE as u64) as usize;
+                for w in (*ubits())[i].iter_mut().take((pages + 63) / 64) { *w = 0; }
+            }
+        }
+    }
+}

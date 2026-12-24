@@ -428,9 +428,24 @@ pub fn map_mmio(pml4: u64, paddr: u64) {
 /// Map a device MMIO page into a user space with explicit write permission
 /// (DEVICE_MAP must not make a read-only Device cap writable).
 pub fn map_mmio_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) {
-    // MMIO is never executable (W^X); PCD disables caching for device registers.
-    let mut flags = PTE_PRESENT | PTE_USER | PTE_PCD | PTE_NX;
+    // Default MMIO attributes: uncached (PCD), non-executable (W^X).
+    map_mmio_user_rw_attrs(pml4, vaddr, paddr, write, 0);
+}
+
+/// seL4 `makeUserPTE`: device frames honour the VMAttributes PAT/PCD/PWT bits
+/// (x86PWTBit=bit0, x86PCDBit=bit1, x86PATBit=bit2). PCD stays set unless the
+/// caller explicitly selects a cacheable attribute combination, so legacy
+/// callers passing attrs=0 keep uncached device mappings.
+pub fn map_mmio_user_rw_attrs(pml4: u64, vaddr: u64, paddr: u64, write: bool, attrs: u64) {
+    let mut flags = PTE_PRESENT | PTE_USER | PTE_NX;
     if write { flags |= PTE_WRITE; }
+    let pwt = attrs & crate::abi::vm_attr::X86_PWT != 0;
+    let pcd = attrs & crate::abi::vm_attr::X86_PCD != 0;
+    let pat = attrs & crate::abi::vm_attr::X86_PAT != 0;
+    if pwt { flags |= PTE_PWT; }
+    if pcd { flags |= PTE_PCD; }
+    if pat { flags |= PTE_PAT; }
+    if !(pwt || pcd || pat) { flags |= PTE_PCD; }
     map_page(pml4, vaddr & !0xfff, paddr & !0xfff, flags);
 }
 

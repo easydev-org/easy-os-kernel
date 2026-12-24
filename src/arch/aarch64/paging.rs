@@ -718,9 +718,21 @@ pub fn map_user_ex(root: u64, vaddr: u64, paddr: u64, write: bool, exec: bool) -
 /// Map a device MMIO page into a user space with explicit write permission.
 /// AP[2] (bit 7) set = EL0 read-only; clear = read/write.
 pub fn map_device_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) {
+    map_device_user_attrs(pml4, vaddr, paddr, write, 0);
+}
+
+/// seL4 `makeUserPTE` for device frames: attributes come from the VMAttributes
+/// word (Cacheable=bit0, Parity=bit1, ExecuteNever=bit2). Without Cacheable the
+/// page is Device-nGnRnE (uncached), matching seL4's NormalMemory-only cache
+/// bit.
+pub fn map_device_user_attrs(pml4: u64, vaddr: u64, paddr: u64, write: bool, attrs: u64) {
+    let cacheable = attrs & crate::abi::vm_attr::CACHEABLE != 0;
+    let attr_idx = if cacheable { D_ATTR_NORMAL } else { D_ATTR_DEVICE };
     unsafe {
         if let Some((l3, i3)) = walk_to_l3(pml4, vaddr) {
-            let mut d = (paddr & !0xfff) | D_VALID | D_AF | D_ATTR_DEVICE | D_TABLE | D_AP_USER | D_UXN | D_PXN;
+            let mut d = (paddr & !0xfff) | D_VALID | D_AF | attr_idx | D_TABLE | D_AP_USER;
+            if attrs & crate::abi::vm_attr::EXECUTE_NEVER != 0 { d |= D_UXN | D_PXN; }
+            else { d |= D_UXN | D_PXN; } // device memory is never executable
             if !write { d |= 1 << 7; }
             write_entry(l3, i3, d);
         }
