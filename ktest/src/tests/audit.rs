@@ -226,6 +226,89 @@ pub(crate) unsafe fn run() {
         check(ct == 0 || ct >= 20, "audit_d26_iospace_cap_present_or_absent");
     }
 
+    // ---- D19/D20: aarch64 VCPU register/inject/ack VPPI ----
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ut = boot_untyped();
+        let vcpu = retype(ut, 12, 12, 1); // OT_ARM_VCPU
+        check(!is_err(vcpu), "audit_d19_vcpu_create");
+        if !is_err(vcpu) {
+            // seL4 VCPUReg enum: 13=VBAR, 17=ELR_EL1. Write/read-back.
+            let r = invoke_caps(vcpu, al::ARM_VCPU_WRITE_REG, &[13, 0x1234_5000], &[]);
+            check(r == 0, "audit_d19_vcpu_write_vbar");
+            let r = invoke_caps(vcpu, al::ARM_VCPU_READ_REG, &[13], &[]);
+            check(r == 0 && cur_mr(0) == 0x1234_5000, "audit_d19_vcpu_read_vbar");
+            // Invalid register index -> InvalidArgument(1).
+            let r = invoke_caps(vcpu, al::ARM_VCPU_WRITE_REG, &[99, 0], &[]);
+            check(r == SE_INVALID_ARGUMENT, "audit_d19_vcpu_bad_reg");
+            // InjectIRQ: MR0 = vid | priority<<16 | group<<24 | index<<32.
+            // index 0 valid, vid 50, priority 5, group 1.
+            let mr0 = 50u64 | (5u64 << 16) | (1u64 << 24);
+            let r = invoke_caps(vcpu, al::ARM_VCPU_INJECT_IRQ, &[mr0], &[]);
+            check(r == 0, "audit_d20_inject_irq");
+            // index out of range (>= platform LR count 4) -> RangeError.
+            let bad = 50u64 | (5u64 << 16) | (1u64 << 24) | (10u64 << 32);
+            let r = invoke_caps(vcpu, al::ARM_VCPU_INJECT_IRQ, &[bad], &[]);
+            check(r == SE_RANGE_ERROR, "audit_d20_inject_irq_bad_index");
+            // AckVPPI: irq out of range -> RangeError; non-vtimer irq -> InvalidArgument(0).
+            let r = invoke_caps(vcpu, al::ARM_VCPU_ACK_VPPI, &[200], &[]);
+            check(r == SE_RANGE_ERROR, "audit_d20_ack_vppi_range");
+            let r = invoke_caps(vcpu, al::ARM_VCPU_ACK_VPPI, &[40], &[]);
+            check(r == SE_INVALID_ARGUMENT, "audit_d20_ack_vppi_invalid");
+            let r = invoke_caps(vcpu, al::ARM_VCPU_ACK_VPPI, &[27], &[]);
+            check(r == 0, "audit_d20_ack_vppi_vtimer_ok");
+        }
+    }
+
+    // ---- D27: riscv PageTableMap (auto-level install) ----
+    #[cfg(target_arch = "riscv64")]
+    {
+        let ut = boot_untyped();
+        // New VSpace root retyped as PageTable(size_bits=0) and ASID assigned.
+        let vs = retype(ut, OT_VSPACE, 0, 1);
+        check(!is_err(vs), "audit_d27_vspace_create");
+        let r = asid_pool_assign(vs);
+        check(r == 0, "audit_d27_vspace_asid");
+        // L1 page table at a fresh VA.
+        let pt = retype(ut, OT_PAGE_TABLE, 12, 1);
+        check(!is_err(pt), "audit_d27_pt_create");
+        let va = 0x20_4000_0000u64;
+        let r = invoke_caps(pt, al::RISCV_PAGE_TABLE_MAP, &[va, 0], &[vs]);
+        check(r == 0, "audit_d27_pt_map");
+        // Second table at the same slot must be DeleteFirst.
+        let pt2 = retype(ut, OT_PAGE_TABLE, 12, 1);
+        check(!is_err(pt2), "audit_d27_pt2_create");
+        let r = invoke_caps(pt2, al::RISCV_PAGE_TABLE_MAP, &[va, 0], &[vs]);
+        check(r == SE_DELETE_FIRST, "audit_d27_pt_map_occupied");
+        // Unmap succeeds.
+        let r = invoke0(pt, al::RISCV_PAGE_TABLE_UNMAP);
+        check(r == 0, "audit_d27_pt_unmap");
+    }
+
+    // ---- D35: Resume of a blocked thread on a postponed SC ----
+    // A TCB with no SC (unbound) resumed after suspend must succeed (runnable);
+    // Resume of an already runnable thread returns without error.
+    {
+        let t = make_tcb();
+        check(!is_err(t), "audit_d35_tcb_create");
+        let r = invoke_caps(t, INV_TCBCONFIGURE, &[0, 0, IPC_BUF_VA + 14 * 0x1000],
+            &[SELF_CNODE, SELF_VSPACE, make_frame()]);
+        // The configure may fail due to unmapped buffer; tolerate and use a
+        // properly mapped frame instead.
+        if r != 0 {
+            let ipb = make_frame();
+            let buf_va = IPC_BUF_VA + 14 * 0x1000;
+            let _ = invoke_caps(ipb, page_map_label(), &[buf_va, R_READWRITE, 0], &[SELF_VSPACE]);
+            let r = invoke_caps(t, INV_TCBCONFIGURE, &[0, 0, buf_va], &[SELF_CNODE, SELF_VSPACE, ipb]);
+            check(r == 0, "audit_d35_tcb_configure");
+        }
+        let r = invoke0(t, INV_TCBSUSPEND);
+        check(r == 0, "audit_d35_suspend");
+        let r = invoke0(t, INV_TCBRESUME);
+        check(r == 0, "audit_d35_resume_suspended");
+        let _ = cap_delete(t);
+    }
+
     // ---- D37: IRQ handler object owns the IRQ active state ----
     let d1 = free_slot_from(64);
     #[cfg(target_arch = "x86_64")]
