@@ -6,6 +6,7 @@
 //! onto those trap words. This module centralises that mapping so the
 //! architecture-independent syscall / IPC / fault code can read and write the
 //! caller's registers generically.
+#![allow(dead_code)]
 
 #[cfg(target_arch = "x86_64")]
 mod imp {

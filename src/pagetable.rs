@@ -28,6 +28,7 @@
 //! bit2 user, bit63 NX (x86-style, matching the x86 PTE bits used by the
 //! generic core; aarch64/riscv64 map via their own map_page paths, so the
 //! PageTable object's raw entries are the canonical x86-form table).
+#![allow(dead_code)]
 
 use crate::pmm;
 

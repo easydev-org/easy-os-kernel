@@ -1,5 +1,6 @@
 //! aarch64 boot info from the DTB: RAM ranges (memory nodes) and modules.
 //! Same API as x86 boot.rs (PVH) so shared core code is unchanged.
+#![allow(dead_code)]
 
 #[repr(C)] pub struct HvmStartInfo {
     pub magic: u32, pub version: u32, pub flags: u32, pub nr_modules: u32,

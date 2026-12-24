@@ -4,6 +4,7 @@
 //! trampoline (trampoline.S) to 0x8000 with the BSP CR3, 64-bit ap_main entry and
 //! a stack; then INIT-SIPI-SIPI each AP's LAPIC id. Each AP enters long mode on
 //! the BSP page tables and runs ap_main, which counts itself in.
+#![allow(dead_code)]
 
 use crate::paging;
 use crate::sync::SyncCell;

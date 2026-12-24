@@ -1,4 +1,5 @@
 //! Object subsystem: notification (seL4 Notification object).
+#![allow(dead_code)]
 
 use super::*;
 

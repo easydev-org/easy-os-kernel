@@ -302,6 +302,7 @@ pub mod vm_attr {
 pub mod vm_attr {
     pub const EXECUTE_NEVER: u64 = 1 << 0;
 }
+#[allow(unused_imports)]
 pub use vm_attr::EXECUTE_NEVER as VM_ATTR_EXECUTE_NEVER;
 pub const BI_EXTRA_OFFSET: usize = 4096;
 pub const BOOTINFO_HEADER_BYTES: usize = 16;

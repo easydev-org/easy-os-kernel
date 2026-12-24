@@ -1,4 +1,5 @@
 //! Object subsystem: vspace.
+#![allow(dead_code)]
 
 use super::*;
 use crate::pmm;

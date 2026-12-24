@@ -11,6 +11,7 @@
 //!
 //! hgatp: MODE=8 (Sv39x4) at bits [63:60], VMID at [57:44], PPN of the root
 //! table at [43:0] (must be 16 KiB aligned: PPN[1:0] = 0).
+#![allow(dead_code)]
 
 use crate::pmm;
 

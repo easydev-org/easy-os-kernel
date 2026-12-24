@@ -1,6 +1,7 @@
 //! aarch64 4-level page tables (4 KiB granule, 48-bit VA). Same API as x86 paging.rs
 //! so the shared core (object/sched/syscall) is unchanged. The "space" handle is the
 //! physical address of the L0 table (analogous to x86 CR3).
+#![allow(dead_code)]
 
 pub const PAGE: u64 = 4096;
 // Arch-neutral PTE flag bits (kept identical numerically to x86 so core code works;

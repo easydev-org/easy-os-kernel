@@ -4,6 +4,7 @@
 //! A ring-3 driver binds an IRQHandler (source number from the DTB) to a
 //! Notification; `route(source)` enables that source for the boot hart's
 //! M-mode context and raises its priority above the threshold.
+#![allow(dead_code)]
 
 pub const PLIC_BASE: usize = 0x0c00_0000;
 /// Hart 0 M-mode context (QEMU virt: context 0 = hart0 M, 1 = hart0 S, ...).

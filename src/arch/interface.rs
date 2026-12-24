@@ -8,6 +8,7 @@
 //! module forwards to the selected arch's `Impl` type, so call sites never name a
 //! concrete arch. x86-only machinery (PVH, LAPIC, GS, IDT/GDT) stays in
 //! `arch/x86_64` and is NOT exposed here.
+#![allow(dead_code)]
 
 /// Arch-neutral page-permission bits (translated to hardware bits inside map_page).
 pub mod map {
@@ -113,7 +114,6 @@ pub fn detach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
 /// `setRegister(thread, TLS_BASE, ...)` writes the saved TCB context; for the
 /// currently running thread the arch switch/return path must publish it to
 /// hardware now: x86 FS_BASE MSR, aarch64 TPIDR_EL0, riscv tp).
-#[inline]
 /// Halt the machine (seL4 `halt()` for debug syscall validation failures).
 #[inline]
 pub fn arch_halt() -> ! {
@@ -301,6 +301,7 @@ pub fn classify_fault(vector: u64, err: u64) -> (bool, bool, u64, u64) {
     }
     #[cfg(target_arch = "riscv64")]
     {
+        let _ = err;
         let c = vector & 0x7fff_ffff;
         match c {
             12 | 5 => (true, false, 5, c),   // Load page/access fault

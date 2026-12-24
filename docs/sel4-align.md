@@ -125,12 +125,17 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   the mapped frame's physical address (silent no-op when unmapped, RangeError
   when crossing a 4 KiB page). Stage-2 TLB is flushed on map/unmap/destroy.
 
-### Known deliberate differences / extensions
+### Remaining known defects (to align with seL4)
 - Kernel-internal allocations (page tables, VCPU VMCS pages, TCB kernel
   stacks, metadata) still come from the PMM rather than being carved from
-  untyped objects; a 32 MiB reserve is kept out of the root untyped.
+  untyped objects; a 32 MiB reserve is kept out of the root untyped. In seL4
+  the TCB object itself holds the embedded kernel stack (object size
+  `seL4_TCBBits`), the VCPU object page holds VMCS/IO bitmap/FPU/host stack,
+  and PageTable objects are separate untyped objects (the kernel never
+  allocates intermediate tables implicitly on `Page_Map`). Aligning these
+  fully is the remaining object-model work.
 - Task/Entry side tables are global growable arrays rather than in-object
-  storage; `Page_Map` auto-allocates intermediate page tables.
+  storage.
 - (removed) `easyos_payload` / `EASY_BOOTINFO_PAYLOAD` boot chunk (seL4-legal extra
   BootInfo chunk, platform extension).
 - x86 VMM nested-KVM compatibility heuristics (guest MSR shadows, EFER/IA32e

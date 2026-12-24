@@ -1,4 +1,5 @@
 //! aarch64 SMP / per-CPU — single-core focused; same API as x86 smp.rs.
+#![allow(dead_code)]
 
 pub const MAX_CPUS: usize = 8;
 pub struct Pad64<T>(pub T);

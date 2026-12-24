@@ -208,6 +208,7 @@ pub struct TrapFrame {
     pub mtval: u64,
 }
 impl TrapFrame {
+    #[allow(dead_code)]
     #[inline] pub fn x(&self, n: usize) -> u64 { if n >= 1 && n <= 31 { self.regs[n - 1] } else { 0 } }
     #[inline] pub fn set_x(&mut self, n: usize, v: u64) { if n >= 1 && n <= 31 { self.regs[n - 1] = v; } }
 }
@@ -304,7 +305,6 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
     let far = f.mtval;
     let is_user_fault = matches!(cause, 1 | 5 | 7 | 12 | 13 | 15 | 2);
     if is_user_fault && (f.mstatus & (3 << 11)) == 0 {
-        let tid = crate::sched::cur_tid();
         let w = trapwords_rv(f);
         crate::sched::deliver_user_fault(&w, cause, far, f.mepc, cause);
         return f;

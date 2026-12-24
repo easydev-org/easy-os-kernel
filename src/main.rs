@@ -1,5 +1,6 @@
 #![no_std]
 #![allow(bad_asm_style)]
+#![allow(unused_unsafe)]
 #![no_main]
 
 extern crate alloc;
@@ -12,6 +13,7 @@ use core::panic::PanicInfo;
 pub const PRINTING: bool = !cfg!(easyos_no_printing);
 
 #[path = "../abi/src/abi_consts.rs"]
+#[allow(dead_code)]
 mod abi;
 mod regs;
 mod cspace;

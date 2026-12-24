@@ -2,6 +2,7 @@
 //! loader passes in %ebx (forwarded to us as the first kmain argument).
 //!
 //! Spec: https://xenbits.xen.org/docs/unstable/hypercall/x86_64/include,public,arch-x86,hvm,start_info.h.html
+#![allow(dead_code)]
 
 pub const PVH_MAGIC: u32 = 0x336e_c578;
 

@@ -1,4 +1,5 @@
 //! Object table: first-class kernel objects (seL4 object model).
+#![allow(dead_code)]
 
 use super::*;
 use crate::pmm;

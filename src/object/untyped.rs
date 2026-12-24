@@ -1,4 +1,5 @@
 //! Object subsystem: untyped.
+#![allow(dead_code)]
 
 use super::*;
 use crate::pmm;
@@ -290,7 +291,7 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             return None;
         }
     };
-    let (ty, id, kind) = match ty {
+    let (_ty, id, kind) = match ty {
         ObjType::Endpoint => {
             let mut e = init_entry(ObjType::Endpoint, base, 0, true); e.from_untyped = true;
             e.frame_size = 0;
@@ -513,11 +514,9 @@ pub fn untyped_reset_children(id: u64) {
 /// bitmap so every frame is free again (called after all children are revoked).
 pub fn untyped_reset_bits(id: u64) {
     if let Some(i) = idx(id) {
-        unsafe {
-            if (*objs())[i].live && (*objs())[i].ty == ObjType::Untyped {
-                let pages = ((*objs())[i].mmio_len / pmm::FRAME_SIZE as u64) as usize;
-                for w in (*ubits())[i].iter_mut().take((pages + 63) / 64) { *w = 0; }
-            }
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::Untyped {
+            let pages = ((*objs())[i].mmio_len / pmm::FRAME_SIZE as u64) as usize;
+            for w in (*ubits())[i].iter_mut().take((pages + 63) / 64) { *w = 0; }
         }
     }
 }

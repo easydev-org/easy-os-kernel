@@ -5,6 +5,7 @@
 //! its own high virtual address range with U/S=1. When we enter ring 3 we also
 //! set CR3 to this table, giving the user task a view that contains only the
 //! kernel (supervisor) + its own image (user).
+#![allow(dead_code)]
 
 use crate::pmm;
 

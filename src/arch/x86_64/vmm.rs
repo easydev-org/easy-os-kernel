@@ -10,6 +10,7 @@
 //!
 //! The kernel never decides guest state or exit policy — it performs the
 //! privileged VT-x instructions and reports the raw exit reason back.
+#![allow(dead_code)]
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicUsize, Ordering};

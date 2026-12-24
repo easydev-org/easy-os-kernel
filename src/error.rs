@@ -5,6 +5,7 @@
 //!     MessageInfo (see `replyFromKernel_error` in endpoint.rs).
 //!   * details (invalid argument number, range bounds, memory left, lookup
 //!     fault) are written to the reply MRs.
+#![allow(dead_code)]
 
 use crate::abi::*;
 use crate::sync::SyncCell;

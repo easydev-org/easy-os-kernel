@@ -11,6 +11,7 @@
 //! Entry format (Intel VT-d 4-level / EPT-compatible): bit0 R, bit1 W,
 //! bit2 X (no-execute is inverted on VT-d but the kernel tracks X as "allowed"
 //! and translates on programming), bit7 PS 2 MiB leaf, bits 51:12 HPA.
+#![allow(dead_code)]
 
 use crate::pmm;
 

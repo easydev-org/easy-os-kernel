@@ -15,6 +15,7 @@
 //! Both locks disable local interrupts on acquire (so an IRQ on the same CPU
 //! can't try to re-take a lock the interrupted code holds) and restore the prior
 //! IF on release. They are NEVER held across a context switch or blocking IPC.
+#![allow(dead_code)]
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 

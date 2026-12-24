@@ -1,4 +1,5 @@
 //! Task lifecycle helpers (seL4 model).
+#![allow(dead_code)]
 
 #![allow(unused_imports)]
 use super::*;

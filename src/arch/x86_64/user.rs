@@ -1,5 +1,6 @@
 //! Ring-3 user task support: build an address space, map the ELF image, and the
 //! low-level primitive to drop to CPL=3 on the *current* kernel stack.
+#![allow(dead_code)]
 
 use crate::paging::{self, PAGE, PTE_PRESENT, PTE_USER, PTE_WRITE};
 use crate::pmm;

@@ -3,5 +3,6 @@
 //! pure functions; no architecture-specific code.
 
 #![no_std]
+#![allow(dead_code)]
 
 include!("abi_consts.rs");

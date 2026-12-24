@@ -5,6 +5,7 @@
 //! (`decodeInvocation`). The arch entry code extracts the registers from the
 //! caller's trap frame, calls [`dispatch`], and writes the resulting registers
 //! back into the trap frame.
+#![allow(dead_code)]
 
 use crate::abi::*;
 use crate::cap::{Cap, ObjKind, Rights};
@@ -564,7 +565,6 @@ fn decode_invocation(
 ) -> Result<(), u64> {
     let tid = a.tid;
     let is_call = a.is_call;
-    let extra = a.extra;
     match cap.kind {
         ObjKind::Empty => {
             error::set_invalid_capability(0);
@@ -920,7 +920,7 @@ fn decode_cnode_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
                 error::set_failed_lookup(true, error::LookupFault::missing_capability(src_depth));
                 return Err(SE_FAILED_LOOKUP);
             }
-            let mut new_cap;
+            let new_cap;
             let mut is_move = false;
             match label {
                 INV_CNODECOPY => {
@@ -1075,7 +1075,7 @@ fn prepare_tcb_finalise(tcb_id: u64) {
 /// embedded entries are deleted one by one (seL4 `finaliseSlot`/`reduceZombie`);
 /// `place` is the slot the zombie is written to (None for TCB embedded entries,
 /// which are processed to completion in place).
-fn finalise_cap_value(mut cap: Cap, place: Option<cspace::SlotRef>, tid: usize) {
+fn finalise_cap_value(cap: Cap, place: Option<cspace::SlotRef>, tid: usize) {
     if cap.is_null() { return; }
     if let ObjKind::Zombie(obj) = cap.kind {
         // A zombie cap left in a slot: reduce the remaining embedded entries.
@@ -1165,7 +1165,7 @@ fn decode_tcb_invocation(
     let extra = a.extra;
     let tid = a.tid;
     let label = a.label as u32;
-    let mut bound = object::tcb_bound_tid(tcb_id);
+    let bound = object::tcb_bound_tid(tcb_id);
     let mut target_tid = if bound > 0 && (bound as usize) < sched::task_count() { bound as usize } else { 0 };
     match label {
         INV_TCBCONFIGURE | INV_TCBSETSPACE | INV_TCBSETIPCBUFFER | INV_TCBWRITEREGISTERS
@@ -1173,7 +1173,7 @@ fn decode_tcb_invocation(
         | INV_TCBSETTLSBASE | INV_TCBSETFLAGS | INV_TCBBINDNOTIFICATION
         | INV_TCBRESUME | INV_TCBSUSPEND | INV_TCBCOPYREGISTERS | INV_TCBSETTIMEOUTENDPOINT => {
             if target_tid == 0 {
-                if let Some(t) = sched::ensure_task_for_tcb(tcb_id) { target_tid = t; bound = t as i32; }
+                if let Some(t) = sched::ensure_task_for_tcb(tcb_id) { target_tid = t; }
             }
         }
         _ => {}
@@ -1802,9 +1802,10 @@ fn is_reserved_irq(irq: u64) -> bool {
 fn is_reserved_irq(_irq: u64) -> bool { false }
 
 fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) -> Result<(), u64> {
+    let label = a.label as u32;
     let extra = a.extra;
     let tid = a.tid;
-    let label = a.label as u32;
+    let _ = (&extra, tid);
     #[cfg(target_arch = "x86_64")]
     {
         use crate::abi::arch_labels::*;
@@ -2463,12 +2464,10 @@ fn cap_has_children(cap_id: u64) -> bool {
         }
     };
     for t in 0..sched::task_count() { collect(&sched::task_caps(t)); }
-    unsafe {
-        for i in 0..object::object_count() {
-            if let Some(ct) = object::cnode_table_at(i) { collect(ct); }
-        }
+    for i in 0..object::object_count() {
+        if let Some(ct) = object::cnode_table_at(i) { collect(ct); }
     }
-    let mut ids: Vec<u64> = alloc::vec![cap_id];
+    let ids: Vec<u64> = alloc::vec![cap_id];
     let mut head = 0usize;
     while head < ids.len() {
         let cur = ids[head];
@@ -2775,6 +2774,7 @@ fn decode_frame_invocation(
     } {
         #[cfg(target_arch = "aarch64")]
         {
+            #[allow(unused_imports)]
             use crate::abi::arch_labels::*;
             if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
             let cap = slot.cap(tid);
@@ -3123,6 +3123,8 @@ fn arm_cache_flush(label: u32, root: u64, start: u64, end: u64, pstart: u64) -> 
 fn arm_cache_flush(_label: u32, _root: u64, _start: u64, _end: u64, _pstart: u64) -> bool { false }
 
 fn decode_vspace_invocation(a: &Args, vs_id: u64, length: u64) -> Result<(), u64> {
+    let _ = a;
+    #[cfg(target_arch = "aarch64")]
     let tid = a.tid;
     #[cfg(target_arch = "aarch64")]
     {
@@ -3434,12 +3436,15 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
     }
     #[cfg(target_arch = "riscv64")]
     {
-        let _ = (vcpu_id, extra, length, is_call, label);
-        return Err(SE_ILLEGAL_OPERATION);
+        let _ = (vcpu_id, extra, length, is_call, label, tid);
+        Err(SE_ILLEGAL_OPERATION)
     }
-    sched::task_mut(tid).state = sched::ST_RUNNABLE;
-    complete_invocation_success(tid, is_call);
-    Ok(())
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        sched::task_mut(tid).state = sched::ST_RUNNABLE;
+        complete_invocation_success(tid, is_call);
+        Ok(())
+    }
 }
 
 /// seL4 EPT page-table invocations (X86EPTPDPT/PD/PT Map/Unmap): attach a

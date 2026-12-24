@@ -3,6 +3,7 @@
 //! interrupt-controller addresses, PSCI method and the RTC/PL011 nodes.
 //! Exposes the same `Topology`/`probe_topology`/`parse_dmar` API as the x86
 //! ACPI module so shared core code compiles unchanged.
+#![allow(dead_code)]
 
 use crate::serial;
 use crate::sync::SyncCell;

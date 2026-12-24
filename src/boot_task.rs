@@ -4,6 +4,7 @@
 //! CSpace (root CNode with the fixed seL4 initial capability slots), VSpace,
 //! IPC buffer, BootInfo frame, ASID pool, SchedControl caps and untyped caps,
 //! then start the initial thread.
+#![allow(dead_code)]
 
 use crate::abi::*;
 use crate::cap::{Cap, ObjKind, Rights};
@@ -438,7 +439,7 @@ pub fn grant_root_caps(t: usize) -> bool {
             crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER);
     }
     let extra_slot_end = slot;
-    let mut extra_len: u64 = 0;
+    let extra_len: u64;
 
     // Write extra BootInfo chunks.
     {

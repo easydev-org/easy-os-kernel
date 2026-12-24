@@ -12,6 +12,7 @@
 //!   0x4100 + i guest X[i] (i=0..30)  0x4200 SP_EL0   0x4201 SP_EL1
 //!   0x4202 HCR_EL2 (read-only)       0x4203 guest SCTLR (read-only 0)
 //! Exit: last_exit_reason = ESR_EL2.EC, last_exit_qual = ESR_EL2, marker = guest PC.
+#![allow(dead_code)]
 
 use core::sync::atomic::{AtomicBool, Ordering};
 

@@ -1,6 +1,7 @@
 //! riscv64 boot info from the DTB: RAM ranges + /chosen initrd, same API as the
 //! aarch64 boot.rs so shared core code is unchanged. QEMU passes the FDT address
 //! in a1 at entry; we stash it and walk it.
+#![allow(dead_code)]
 
 #[repr(C)] pub struct HvmStartInfo {
     pub magic: u32, pub version: u32, pub flags: u32, pub nr_modules: u32,

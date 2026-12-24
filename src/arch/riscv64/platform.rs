@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use crate::sync::SyncCell;
 
 /// Boot DTB address, written once at boot and read-only afterwards.

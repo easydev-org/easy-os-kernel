@@ -1,4 +1,5 @@
 //! aarch64 platform device discovery from the DTB (virtio,mmio windows).
+#![allow(dead_code)]
 
 use crate::sync::SyncCell;
 

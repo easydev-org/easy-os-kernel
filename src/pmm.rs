@@ -5,6 +5,7 @@
 //! RAM region just above the kernel image. There is no compile-time 4 GiB ceiling
 //! — the allocator manages however much RAM the host provides (bounded only by
 //! the host's real memory and the kernel's identity-mapped VA space).
+#![allow(dead_code)]
 
 use crate::serial;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};

@@ -1,4 +1,5 @@
 //! Object subsystem: TCB / SchedContext / Reply objects.
+#![allow(dead_code)]
 
 use super::*;
 

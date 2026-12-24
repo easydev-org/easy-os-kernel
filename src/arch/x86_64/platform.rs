@@ -7,6 +7,7 @@
 //! known fixed MMIO window. Either way the kernel only *describes* the slots; a
 //! ring-3 driver asks for a `Device` capability, maps it (SYS_DEVICE_MAP) and
 //! programs the registers itself.
+#![allow(dead_code)]
 
 use crate::fdt;
 use crate::sync::SyncCell;

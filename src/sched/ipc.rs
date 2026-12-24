@@ -2,6 +2,7 @@
 //!
 //! Mirrors `src/object/endpoint.c`, `src/object/notification.c` and
 //! `src/kernel/thread.c` (`doIPCTransfer`, `transferCaps`, `doReplyTransfer`).
+#![allow(dead_code)]
 
 #![allow(unused_imports)]
 use super::*;
@@ -292,7 +293,7 @@ pub(crate) fn do_ipc_transfer(sender: usize, ep_id: Option<u64>, badge: u64, can
             }
         }
         // MessageInfo: label/capsUnwrapped/extraCaps/length.
-        let mut out_mi = mi_new(msg.label, 0, 0, n as u64);
+        let out_mi;
         let mut extra_caps_count = 0u64;
         let mut unwrapped = 0u64;
         let mut installed_slot: Option<usize> = None;

@@ -1,4 +1,5 @@
 //! aarch64 user entry (EL0) + VA layout. Mirrors the x86 user.rs API the core uses.
+#![allow(dead_code)]
 
 pub const USER_BASE: u64 = 0x80_0000_0000;
 pub const USER_STACK_TOP: u64 = 0x80_0000_0000 + 0x2000_0000;

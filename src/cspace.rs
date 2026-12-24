@@ -2,6 +2,7 @@
 //!
 //! Mirrors `src/kernel/cspace.c` (`resolveAddressBits`, `lookupSlot`,
 //! `lookupSlotForCNodeOp`, `lookupCap`).
+#![allow(dead_code)]
 
 use crate::cap::{Cap, CapTable, ObjKind, Rights};
 use crate::error::{self, LookupFault};

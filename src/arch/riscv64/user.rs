@@ -1,5 +1,6 @@
 //! riscv64 user entry (U-mode) + VA layout. Mirrors the x86/aarch64 user.rs API.
 //! Sv39 has a 39-bit VA (max 256 GiB), so the user base must sit below 2^38.
+#![allow(dead_code)]
 pub const USER_BASE: u64 = 0x20_0000_0000;               // 8 GiB
 pub const USER_STACK_TOP: u64 = 0x20_0000_0000 + 0x2000_0000;
 pub const SHARED_VA_BASE: u64 = 0x24_0000_0000;

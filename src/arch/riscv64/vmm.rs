@@ -6,6 +6,7 @@
 //! `inject_irq`, guest GPR access) has been removed so the riscv ABI matches
 //! seL4. What remains here are the G-stage page-table helpers used by the
 //! IOSpace object and the IOMMU hooks shared by generic kernel code.
+#![allow(dead_code)]
 
 /// G-stage root creation/destruction (hgatp Sv39x4 root).
 pub fn ept_create() -> Option<u64> { crate::arch::riscv64::stage2::create_root() }

@@ -1,5 +1,6 @@
 //! aarch64 stubs for x86-only subsystems — signatures MATCH arch/x86_64 exactly so
 //! shared core code compiles unchanged. No-op / None (x86 hardware absent on arm).
+#![allow(dead_code)]
 
 pub mod gdt {
     pub fn init() {}

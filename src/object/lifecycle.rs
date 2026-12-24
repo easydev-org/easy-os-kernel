@@ -1,4 +1,5 @@
 //! Object subsystem: lifecycle / revocation / finalisation.
+#![allow(dead_code)]
 
 use super::*;
 use crate::pmm;
@@ -106,7 +107,7 @@ pub fn revoke_and_finalise(root_id: u64) -> usize {
         }
     }
     let mut kinds: Vec<crate::cap::ObjKind> = Vec::new();
-    let mut seen_kinds = |k: crate::cap::ObjKind, kinds: &mut Vec<crate::cap::ObjKind>| {
+    let seen_kinds = |k: crate::cap::ObjKind, kinds: &mut Vec<crate::cap::ObjKind>| {
         if k != crate::cap::ObjKind::Empty && !kinds.contains(&k) { kinds.push(k); }
     };
     for t in 0..crate::sched::task_count() {
@@ -291,7 +292,7 @@ pub fn slot_cap_long_running_delete(cap: &crate::cap::Cap) -> bool {
 fn ept_pml4_pa_for_destroy(parent_id: u64) -> Option<u64> {
     match idx(parent_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::EptPml4 => {
-            let mut f = (*objs())[i].frame;
+            let f = (*objs())[i].frame;
             if f != 0 { Some(f) } else { None }
         }
         _ => None,
@@ -303,7 +304,7 @@ fn ept_pml4_pa_for_destroy(parent_id: u64) -> Option<u64> {
 pub fn destroy(id: u64) -> usize {
     let _bkl = crate::sync::BKL.lock();
     let i = match idx(id) { Some(i) => i, None => return 0 };
-    let (mut frame, ty, region_len, from_untyped, vspace_root, dead_refs, dead_fsize, is_dev) = {
+    let (frame, ty, region_len, from_untyped, vspace_root, _dead_refs, dead_fsize, is_dev) = {
         if !(*objs())[i].live { return 0; }
         let dr = (*objs())[i].frame_refs;
         let dfs = (*objs())[i].frame_size;

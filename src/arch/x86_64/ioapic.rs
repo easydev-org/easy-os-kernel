@@ -3,6 +3,7 @@
 //!
 //! Registers: IOREGSEL(0x00) selects a 32-bit register; IOWIN(0x10) is the data.
 //! Redirection entry for GSI g = 0x10 + 2*g (low dword) and +1 (high dword).
+#![allow(dead_code)]
 
 use core::sync::atomic::{AtomicU64, Ordering};
 

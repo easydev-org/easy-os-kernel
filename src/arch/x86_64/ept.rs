@@ -15,6 +15,7 @@
 //! EPT entry layout (Intel SDM 28.2): bits 2:0 = R/W/X, bit 7 = PS (2 MiB leaf
 //! in a PDPT/PD entry), bits 51:12 = HPA. Non-leaf entries are present-ignored
 //! by hardware but must be readable (R|W|X set, as KVM does).
+#![allow(dead_code)]
 
 use crate::pmm;
 

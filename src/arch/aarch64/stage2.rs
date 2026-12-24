@@ -11,6 +11,7 @@
 //!                     S2AP[7:6] (R/W), AF(10)=1, SH[9:8]=0b11 (inner), XN[54]
 //!   L3 page (4 KiB):  valid=1, type=1, MemAttr, S2AP, AF, SH, XN
 //! S2AP encoding: 0b01 = read-only, 0b11 = read/write, 0b00 = no access.
+#![allow(dead_code)]
 
 use crate::pmm;
 

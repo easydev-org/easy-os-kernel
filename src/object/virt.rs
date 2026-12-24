@@ -1,4 +1,5 @@
 //! Object subsystem: virt.
+#![allow(dead_code)]
 
 use super::*;
 

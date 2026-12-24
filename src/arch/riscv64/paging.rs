@@ -5,6 +5,7 @@
 //! Sv39 PTE: bit0 V, bit1 R, bit2 W, bit3 X, bit4 U, bit5 G, bit7 D, bit6 A,
 //! bits[53:10] PPN. A leaf has R|W|X != 0; a non-leaf (pointer) has them 0.
 //! VA layout at 39 bits: [38:30]=L2 idx, [29:21]=L1 idx, [20:12]=L0 idx, [11:0]=offset.
+#![allow(dead_code)]
 
 pub const PAGE: u64 = 4096;
 pub const PTE_PRESENT: u64 = 1 << 0;

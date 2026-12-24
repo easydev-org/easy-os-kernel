@@ -1,13 +1,13 @@
 //! Scheduler and thread management (seL4 task model).
+#![allow(dead_code)]
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::SyncCell;
 
-use crate::cap::{Cap, CapTable, ObjKind, Rights};
+use crate::cap::{Cap, CapTable, ObjKind};
 use crate::gdt;
 use crate::paging;
-use crate::serial;
 use crate::user;
 
 #[inline]
@@ -1424,7 +1424,7 @@ pub fn revoke_object_everywhere(id: u64) -> usize {
 
 /// Deliver a user-mode fault (seL4 `handleFault`): record the fault in the TCB
 /// and send it to the thread's fault endpoint.
-pub fn deliver_user_fault(words: &[u64], vector: u64, addr: u64, rip: u64, err: u64) {
+pub fn deliver_user_fault(words: &[u64], vector: u64, addr: u64, _rip: u64, err: u64) {
     let tid = cur();
     if tid == 0 { return; }
     let n = words.len().min(crate::arch::TRAP_WORDS);

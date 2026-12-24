@@ -1,5 +1,6 @@
 //! Minimal ACPI parsing for SMP: RSDP -> XSDT/RSDT -> MADT -> CPU count + LAPIC
 //! base. This is platform enumeration only (no device driving).
+#![allow(dead_code)]
 
 use crate::serial;
 use crate::sync::SyncCell;

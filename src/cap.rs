@@ -1,8 +1,8 @@
 //! seL4 capability model: capability kinds, rights and CNode tables.
 //!
 //! Mirrors `include/object/structures_64.bf` and `include/object/objecttype.h`.
+#![allow(dead_code)]
 
-use crate::abi::*;
 
 /// seL4_CapRights: 4 bits.
 ///   capAllowWrite (bit 0), capAllowRead (bit 1), capAllowGrant (bit 2),
