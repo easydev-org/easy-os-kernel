@@ -112,6 +112,9 @@ pub(crate) unsafe fn run() {
     check(core::ptr::read_volatile(&raw const NOTIF_DONE) == 1
           && core::ptr::read_volatile(&raw const NOTIF_BADGE) == 0xCAFE,
           "ipc_ntfn_badge_delivered");
+    // Stop the priority-255 waiter loop so later tests that temporarily lower
+    // the root task's priority cannot be starved on slow TCG architectures.
+    let _ = thread_suspend(tw);
 
     // 4b) TCB_Resume on a thread blocked on receive cancels the IPC and makes
     // it runnable again (seL4 restart()).
