@@ -323,6 +323,19 @@ pub fn sc_tick(now: u64) -> bool {
     if let Some((tid, badge)) = timeout {
         crate::syscall::timeout_fault_pub(tid, badge);
     }
+    // seL4 awaken: any postponed runnable thread whose refill has become ready
+    // is re-enqueued on its core's ready queue (it stays in RQ but was
+    // skipped by pick_next while postponed; ensure it is present and unparked).
+    {
+        let _l = crate::sync::SCHED.lock();
+        for i in 1..task_count() {
+            let t = task_mut(i);
+            if !is_runnable_state(t.state) || t.sc_obj == 0 || t.sc_period == 0 { continue; }
+            if crate::object::sc_thread_pickable(t.sc_obj, now) {
+                crate::sched::rq_enqueue_locked(i);
+            }
+        }
+    }
     need_resched
 }
 

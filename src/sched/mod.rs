@@ -632,8 +632,10 @@ fn rq_pop_locked(core: usize) -> usize {
             let mut found = false;
             for k in 0..n {
                 let t = rq[k];
-                let sc_blocked = t < tc && task(t).sc_period != 0 && task(t).sc_remaining == 0;
-                if sc_blocked { continue; }
+                // seL4 postpone: a thread whose SC head refill is not ready
+                // or has no budget stays postponed (release queue) until the
+                // next tick advances its refill.
+                if t < tc && sc_task_postponed(t, crate::clock::now()) { continue; }
                 if t < tc {
                     let dom = task(t).domain;
                     let cur_dom = { *SCHED_DOMAIN[c].get() };
@@ -655,7 +657,7 @@ fn rq_pop_locked(core: usize) -> usize {
     }
 }
 
-fn rq_enqueue_locked(tid: usize) {
+pub(crate) fn rq_enqueue_locked(tid: usize) {
     // pref_cpu == 0xff means "invalid/any CPU" (seL4 affinity): reset to the
     // current core instead of indexing rq[255] (B31).
     let p = task(tid).pref_cpu;
@@ -1333,12 +1335,22 @@ fn any_runnable() -> bool {
     false
 }
 
+/// True when a runnable thread must stay postponed because its tied SC's
+/// head refill is not ready (rTime > now) or lacks budget (seL4 refill_ready /
+/// refill_sufficient: release-queue/postpone state).
+fn sc_task_postponed(tid: usize, now: u64) -> bool {
+    let t = task(tid);
+    if t.sc_obj == 0 || t.sc_period == 0 { return false; }
+    if t.sc_remaining == 0 { return true; }
+    !crate::object::sc_thread_pickable(t.sc_obj, now)
+}
+
 fn any_pickable() -> bool {
+    let now = crate::clock::now();
     for i in 1..task_count() {
         let t = task(i);
         if !is_runnable_state(t.state) { continue; }
-        let blocked = t.sc_period != 0 && t.sc_remaining == 0;
-        if !blocked { return true; }
+        if !sc_task_postponed(i, now) { return true; }
     }
     false
 }

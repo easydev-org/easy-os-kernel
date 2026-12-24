@@ -296,6 +296,8 @@ pub fn sc_configure_refills(sc_id: u64, budget: u64, period: u64, max_refills: u
     match idx(sc_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
             let e = &mut (*objs())[i];
+            // seL4 round-robin: budget == period is stored as period 0.
+            let period = if period != 0 && budget == period { 0 } else { period };
             e.sc_budget = budget;
             e.sc_period = period;
             let cap = (max_refills.max(2) as usize).min(MAX_SC_REFILL);
@@ -422,6 +424,11 @@ pub fn sc_refill_advance(sc_id: u64, now: u64) -> Option<(u64, u64)> {
             unsafe {
                 let e = &mut (*objs())[i];
                 if e.sc_refill_max == 0 { return None; }
+                // Round-robin (period 0): the head refill is always available;
+                // the empty tail only accounts for used time.
+                if e.sc_period == 0 {
+                    return Some(refill_head_val(e));
+                }
                 let mut guard = 0;
                 while refill_size(e) > 1 && guard < MAX_SC_REFILL {
                     let h = refill_head_val(e);
@@ -442,6 +449,30 @@ pub fn sc_refill_advance(sc_id: u64, now: u64) -> Option<(u64, u64)> {
             }
         }
         _ => None,
+    }
+}
+
+/// Period of the SC (0 = round-robin).
+pub fn sc_sporadic_period(sc_id: u64) -> u64 {
+    match idx(sc_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].sc_period,
+        _ => 0,
+    }
+}
+
+/// seL4 `refill_ready` + `refill_sufficient`: whether a thread bound to this
+/// SC is currently schedulable/pickable (head refill ready and has budget).
+pub fn sc_thread_pickable(sc_id: u64, now: u64) -> bool {
+    match idx(sc_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
+            let e = &(*objs())[i];
+            if e.sc_refill_max == 0 { return false; }
+            let h = refill_head_val(e);
+            // Round-robin (period == 0) is always ready with its head budget.
+            if e.sc_period == 0 { return h.1 > 0 || e.sc_budget > 0; }
+            h.0 <= now && h.1 > 0
+        }
+        _ => true,
     }
 }
 
@@ -547,7 +578,19 @@ pub fn sc_refill_charge(sc_id: u64, usage: u64, now: u64, min_budget: u64) -> bo
     if !(*objs())[i].live || (*objs())[i].ty != ObjType::SchedContext { return false; }
     unsafe {
         let e = &mut (*objs())[i];
-        if e.sc_refill_max == 0 || e.sc_period == 0 { return false; }
+        if e.sc_refill_max == 0 { return false; }
+        if e.sc_period == 0 {
+            // Round-robin: consume from the head; the empty tail accounts for
+            // used time in seL4; when the head reaches MIN_BUDGET the head and
+            // tail swap (always-ready refill replenished).
+            let h = refill_head_val(e);
+            let amt = h.1.saturating_sub(usage);
+            refill_set(e, e.sc_refill_head as usize, (h.0, amt));
+            if amt < min_budget {
+                refill_set(e, e.sc_refill_head as usize, (h.0, h.1.max(1)));
+            }
+            return true;
+        }
         let m = e.sc_refill_max as usize;
         let mut left = usage;
         // handle_overrun: fully consume heads while usage covers the head.
@@ -1267,12 +1310,7 @@ pub fn sc_complete_yield_to(sc_id: u64) {
 /// seL4 `sc_released`: the SC is active (has a refill ready) so it can be bound
 /// to a blocked TCB. A configured SC with a budget is considered released.
 pub fn sc_released(sc_id: u64) -> bool {
-    match idx(sc_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
-            (*objs())[i].sc_budget != 0
-        }
-        _ => false,
-    }
+    sc_released_for_tcb(sc_id, 0)
 }
 
 /// seL4 `refill_update(period, budget, max_refills)`: update an active SC's
@@ -1306,11 +1344,16 @@ pub fn sc_core(sc_id: u64) -> u64 {
 /// seL4 `sc_released(sc)` evaluated for the TCB currently attached to `sc_id`:
 /// the SC is schedulable (has budget) and its head refill has remaining budget.
 pub fn sc_released_for_tcb(sc_id: u64, tid: usize) -> bool {
-    let (b, _) = match sc_config(sc_id) { Some(v) => v, None => return false };
-    if b == 0 { return false; }
-    if tid != 0 && tid < crate::sched::task_count() {
-        let t = crate::sched::task_ref(tid);
-        if t.sc_obj == sc_id { return t.sc_remaining > 0; }
+    let _ = tid;
+    match idx(sc_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
+            let e = &(*objs())[i];
+            if e.sc_refill_max == 0 { return false; }
+            let h = refill_head_val(e);
+            // seL4 sc_released: refill_ready (head rTime <= now) and sufficient
+            // (head has at least MIN_BUDGET); round-robin is always ready.
+            if e.sc_period == 0 { h.1 > 0 || e.sc_budget > 0 } else { h.0 <= crate::clock::now() && h.1 > 0 }
+        }
+        _ => false,
     }
-    true
 }
