@@ -1037,6 +1037,17 @@ pub fn kill_task(tid: usize) -> bool {
     true
 }
 
+/// seL4 `refill_unblock_check`: called when a thread bound to a sporadic SC
+/// becomes runnable (e.g. Resume or IPC wake), advancing the SC head refill to
+/// now and merging overlapping replenishments.
+pub fn sc_unblock_check(tid: usize) {
+    if tid == 0 || tid >= task_count() { return; }
+    let sc = task_ref(tid).sc_obj;
+    if sc != 0 && crate::object::sc_live(sc) {
+        crate::object::sc_refill_unblock(sc, crate::clock::now());
+    }
+}
+
 pub fn resume_task(tid: usize) -> bool {
     if !valid_tid(tid) { return false; }
     let _l = crate::sync::SCHED.lock();
@@ -1055,7 +1066,10 @@ pub fn resume_task(tid: usize) -> bool {
     t.state = ST_RESTART;
     let sc_ok = t.sc_obj == 0 || !crate::object::sc_live(t.sc_obj)
         || crate::object::sc_released_for_tcb(t.sc_obj, tid);
-    if sc_ok { rq_enqueue_locked(tid); }
+    if sc_ok {
+        sc_unblock_check(tid);
+        rq_enqueue_locked(tid);
+    }
     true
 }
 

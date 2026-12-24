@@ -150,6 +150,7 @@ pub(crate) fn notification_wake_bound(tid: usize, ntfn_id: u64, badge: u64) -> b
     t.last_badge = badge;
     regs::set(&mut t.regs, regs::BADGE_REG, badge);
     t.state = ST_RUNNABLE;
+    crate::sched::sc_unblock_check(tid);
     rq_enqueue_locked(tid);
     true
 }
@@ -164,7 +165,11 @@ pub(crate) fn notification_deliver_wake(tid: usize, ntfn_id: u64, badge: u64) {
     t.recv_caps_unwrapped = 0;
     t.blk_kind = BLK_NONE;
     regs::set(&mut t.regs, regs::BADGE_REG, badge);
-    if t.state == ST_BLOCKED { t.state = ST_RUNNABLE; rq_enqueue_locked(tid); }
+    if t.state == ST_BLOCKED {
+        t.state = ST_RUNNABLE;
+        crate::sched::sc_unblock_check(tid);
+        rq_enqueue_locked(tid);
+    }
 }
 
 /// Notification object destroyed: wake all waiters.
