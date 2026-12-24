@@ -749,18 +749,33 @@ pub(crate) unsafe fn new_thread(entry: u64) -> u64 {
 
 pub(crate) unsafe fn write_thread_entry(tcb: u64, entry: u64, stack: u64) {
     // TCBWriteRegisters: flags, count, regs[0..count].
+    // seL4 UserContext order differs per arch:
+    //   x86_64:  [FaultIP(pc), RSP, RFLAGS]  (frameRegs 0,1,2)
+    //   aarch64: [pc, SP_EL0, SPSR]          (frameRegs 0,1,2)
+    //   riscv64: [pc, ra, sp, gp, s0..s11]   (frameRegs 0,1,2,3,...)
     let mut regs = [0u64; 20];
-    regs[0] = entry;   // FaultIP/PC
-    regs[1] = stack;   // SP
-    #[cfg(target_arch = "x86_64")]
-    { regs[2] = 0x202; } // rflags
-    #[cfg(target_arch = "aarch64")]
-    { regs[2] = 0; }     // spsr
+    #[cfg(target_arch = "riscv64")]
+    {
+        regs[0] = entry;   // FaultIP (mepc)
+        regs[1] = 0;       // ra
+        regs[2] = stack;   // sp
+        regs[3] = 0;       // gp
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        regs[0] = entry;   // FaultIP/PC
+        regs[1] = stack;   // SP
+        #[cfg(target_arch = "x86_64")]
+        { regs[2] = 0x202; } // rflags
+        #[cfg(target_arch = "aarch64")]
+        { regs[2] = 0; }     // spsr
+    }
+    let n = 4u64;
     let mut args = [0u64; 24];
     args[0] = 0; // resume_target = 0
-    args[1] = 3;
-    args[2] = regs[0]; args[3] = regs[1]; args[4] = regs[2];
-    let _ = invoke(tcb, INV_TCBWRITEREGISTERS, &args, &[]);
+    args[1] = n;
+    for i in 0..n as usize { args[2 + i] = regs[i]; }
+    let _ = invoke(tcb, INV_TCBWRITEREGISTERS, &args[..2 + n as usize], &[]);
 }
 
 pub(crate) unsafe fn thread_resume(tcb: u64) -> u64 { invoke0(tcb, INV_TCBRESUME) }

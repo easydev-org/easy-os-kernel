@@ -348,12 +348,21 @@ pub(crate) unsafe fn run() {
         let va = 0x20_4000_0000u64;
         let r = invoke_caps(pt, al::RISCV_PAGE_TABLE_MAP, &[va, 0], &[vs]);
         check(r == 0, "audit_d27_pt_map");
-        // Second table at the same slot must be DeleteFirst.
+        // seL4 lookupPTSlot auto-level: a second table at the same VA descends
+        // into the just-installed L1 and installs an L0 table there (valid).
         let pt2 = retype(ut, OT_PAGE_TABLE, 12, 1);
         check(!is_err(pt2), "audit_d27_pt2_create");
         let r = invoke_caps(pt2, al::RISCV_PAGE_TABLE_MAP, &[va, 0], &[vs]);
+        check(r == 0, "audit_d27_pt2_map_l0");
+        // A third table at the same VA finds the L0 leaf slot occupied ->
+        // DeleteFirst (seL4 ptBitsLeft == PageBits or valid PTE).
+        let pt3 = retype(ut, OT_PAGE_TABLE, 12, 1);
+        check(!is_err(pt3), "audit_d27_pt3_create");
+        let r = invoke_caps(pt3, al::RISCV_PAGE_TABLE_MAP, &[va, 0], &[vs]);
         check(r == SE_DELETE_FIRST, "audit_d27_pt_map_occupied");
-        // Unmap succeeds.
+        // Unmap the L0 table first, then the L1.
+        let r = invoke0(pt2, al::RISCV_PAGE_TABLE_UNMAP);
+        check(r == 0, "audit_d27_pt2_unmap");
         let r = invoke0(pt, al::RISCV_PAGE_TABLE_UNMAP);
         check(r == 0, "audit_d27_pt_unmap");
     }
