@@ -140,11 +140,17 @@ pub fn sanitise_register(reg: i32, v: u64) -> u64 {
             return if canon as u64 == v { v } else { 0 };
         }
         if reg == regs::FLAGS as i32 {
-            // FLAGS: set arch high/low fixed bits, IF=1, TF=0, mask rest.
-            const FLAGS_MASK: u64 = 0x3f7f_d7ff | 0x200;
-            const FLAGS_HIGH: u64 = 0x2;
-            let mut f = v | FLAGS_HIGH | 0x200;
-            f &= !0x100;
+            // seL4 sanitiseRegister (x86): v |= FLAGS_HIGH; v &= ~FLAGS_LOW
+            // (bits 3,5); v |= FLAGS_IF; v &= ~FLAGS_TF; v &= FLAGS_MASK (12 bits).
+            const FLAGS_MASK: u64 = 0xfff;
+            const FLAGS_HIGH: u64 = 1 << 1;
+            const FLAGS_LOW: u64 = (1 << 3) | (1 << 5);
+            const FLAGS_IF: u64 = 1 << 9;
+            const FLAGS_TF: u64 = 1 << 8;
+            let mut f = v | FLAGS_HIGH;
+            f &= !FLAGS_LOW;
+            f |= FLAGS_IF;
+            f &= !FLAGS_TF;
             return f & FLAGS_MASK;
         }
         v
