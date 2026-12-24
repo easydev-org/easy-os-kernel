@@ -584,6 +584,19 @@ pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
 
 /// seL4 `receiveIPC` for an Endpoint capability.
 pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_obj: u64) {
+    // seL4 receiveIPC (MCS): an unexecuted reply object owned by another TCB
+    // is cancelled before the receive proceeds (reply_tcb != NULL && != thread
+    // -> cancelIPC(reply_tcb)).
+    if reply_obj != 0 {
+        if let Some((caller, _)) = crate::object::reply_obj_info(reply_obj) {
+            if caller >= 0 && caller as usize != thread {
+                let c = caller as usize;
+                if valid_tid(c) && task_ref(c).state == ST_BLOCKED && task_ref(c).blk_kind == BLK_REPLY {
+                    let _ = crate::sched::kill_task(c);
+                }
+            }
+        }
+    }
     // Check for a pending signal on the thread's bound notification.
     let ntfn = task_ref(thread).bound_ntfn;
     if ntfn != 0 && crate::object::notification_state(ntfn) == crate::object::NTFN_ACTIVE {
