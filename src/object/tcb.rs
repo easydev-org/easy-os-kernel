@@ -87,6 +87,14 @@ pub fn tcb_set_tid(tcb_id: u64, tid: i32) {
 }
 
 /// Get the capability in one of the TCB's embedded CNode slots.
+/// Read the cap stored in TCB embedded slot `slot` of live TCB `tcb_id`.
+pub fn tcb_slot_cap(tcb_id: u64, slot: usize) -> crate::cap::Cap {
+    match idx(tcb_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb && slot < 5 => (*objs())[i].tcb_slots[slot],
+        _ => crate::cap::EMPTY_CAP,
+    }
+}
+
 pub fn tcb_slot(tcb_id: u64, slot: usize) -> crate::cap::Cap {
     match idx(tcb_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb && slot < 5 => (*objs())[i].tcb_slots[slot],
@@ -931,6 +939,19 @@ pub fn ept_parent(id: u64) -> Option<(u64, u64)> {
         }
         _ => None,
     }
+}
+
+/// True when `pa` is the backing page of a live explicit EPT table object.
+pub fn ept_table_is_object(pa: u64) -> bool {
+    if pa == 0 { return false; }
+    for i in 0..objs().len() {
+        let e = &(*objs())[i];
+        if e.live && (e.ty == ObjType::EptPdpt || e.ty == ObjType::EptPd || e.ty == ObjType::EptPt)
+            && e.frame == pa {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn ept_table_pa(id: u64) -> Option<u64> {

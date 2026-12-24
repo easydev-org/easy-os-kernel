@@ -114,6 +114,57 @@ pub fn detach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
 /// currently running thread the arch switch/return path must publish it to
 /// hardware now: x86 FS_BASE MSR, aarch64 TPIDR_EL0, riscv tp).
 #[inline]
+/// Halt the machine (seL4 `halt()` for debug syscall validation failures).
+#[inline]
+pub fn arch_halt() -> ! {
+    #[cfg(target_arch = "x86_64")]
+    unsafe { loop { core::arch::asm!("cli; hlt", options(nomem, nostack)); } }
+    #[cfg(not(target_arch = "x86_64"))]
+    loop { idle_halt(); }
+}
+
+/// Arch-specific register sanitisation (seL4 `sanitiseRegister`).
+/// x86: canonical RIP/FS_BASE, FLAGS mask; other arches identity.
+#[inline]
+pub fn sanitise_register(reg: i32, v: u64) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::regs;
+        if reg == regs::FAULT_IP as i32 {
+            // canonical 48-bit address check (sign-extended)
+            let canon = ((v << 16) as i64) >> 16;
+            return if canon as u64 == v { v } else { 0 };
+        }
+        if reg == regs::FLAGS as i32 {
+            // FLAGS: set arch high/low fixed bits, IF=1, TF=0, mask rest.
+            const FLAGS_MASK: u64 = 0x3f7f_d7ff | 0x200;
+            const FLAGS_HIGH: u64 = 0x2;
+            let mut f = v | FLAGS_HIGH | 0x200;
+            f &= !0x100;
+            return f & FLAGS_MASK;
+        }
+        if reg == regs::TLS_BASE {
+            let canon = ((v << 16) as i64) >> 16;
+            return if canon as u64 == v { v } else { 0 };
+        }
+        v
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = reg;
+        v
+    }
+}
+
+/// True if a TLS-base value is acceptable for the arch (x86 canonical).
+#[inline]
+pub fn tls_base_valid(v: u64) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    { ((v << 16) as i64) >> 16 == v as i64 }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let _ = v; true }
+}
+
 pub fn set_hw_tls_base(v: u64) {
     #[cfg(target_arch = "x86_64")]
     unsafe {

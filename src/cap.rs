@@ -139,6 +139,11 @@ fn next_cap_id() -> u64 {
     NEXT_CAP_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 #[inline]
+/// Predicate factory matching capabilities whose object id equals `id`.
+pub fn obj_id_of_match(id: u64) -> impl Fn(ObjKind) -> bool {
+    move |k| obj_id_of(k) == id
+}
+
 pub fn next_cap_id_pub() -> u64 { next_cap_id() }
 
 impl Cap {

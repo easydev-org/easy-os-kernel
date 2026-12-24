@@ -9,7 +9,7 @@ pub fn revoke_cap_subtree(root_id: u64) -> usize {
     use alloc::vec::Vec;
     if root_id == 0 { return 0; }
     let mut children: Vec<(u64, u64)> = Vec::new();
-    let mut record = |caps: &crate::cap::CapTable| {
+    fn record_caps(children: &mut Vec<(u64, u64)>, caps: &crate::cap::CapTable) {
         let cap = caps.capacity();
         for s in 0..cap {
             if let Some(c) = caps.get(s) {
@@ -17,13 +17,23 @@ pub fn revoke_cap_subtree(root_id: u64) -> usize {
                 if c.parent_id != 0 { children.push((c.parent_id, c.id)); }
             }
         }
-    };
-    for t in 0..crate::sched::task_count() { record(&crate::sched::task_caps(t)); }
+    }
+    for t in 0..crate::sched::task_count() { record_caps(&mut children, &crate::sched::task_caps(t)); }
     unsafe {
         for i in 0..objs().len() {
             let e = &(*objs())[i];
-            if !e.live || e.ty != ObjType::CNode || e.cnode.is_null() { continue; }
-            record(&*e.cnode);
+            if !e.live { continue; }
+            if e.ty == ObjType::Tcb {
+                for s in 0..5 {
+                    let c = e.tcb_slots[s];
+                    if c.kind != crate::cap::ObjKind::Empty && c.parent_id != 0 {
+                        children.push((c.parent_id, c.id));
+                    }
+                }
+                continue;
+            }
+            if e.ty != ObjType::CNode || e.cnode.is_null() { continue; }
+            record_caps(&mut children, &*e.cnode);
         }
     }
     let mut ids: Vec<u64> = Vec::new();
@@ -49,8 +59,39 @@ pub fn revoke_cap_subtree(root_id: u64) -> usize {
         unsafe {
             for i in 0..objs().len() {
                 let e = &mut (*objs())[i];
-                if !e.live || e.ty != ObjType::CNode || e.cnode.is_null() { continue; }
+                if !e.live { continue; }
+                if e.ty == ObjType::Tcb {
+                    for s in 0..5 {
+                        let c = e.tcb_slots[s];
+                        if c.kind != crate::cap::ObjKind::Empty && desc.contains(&c.id) {
+                            e.tcb_slots[s] = crate::cap::EMPTY_CAP;
+                            n += 1;
+                        }
+                    }
+                    continue;
+                }
+                if e.ty != ObjType::CNode || e.cnode.is_null() { continue; }
                 n += (*e.cnode).revoke_ids(&desc, 0);
+            }
+        }
+    }
+    n
+}
+
+/// Remove every TCB embedded slot cap that references object `id` (seL4 MDB
+/// revoke also removes TCB-held caps; returns number cleared).
+pub fn revoke_object_in_tcb_slots(id: u64) -> usize {
+    let mut n = 0usize;
+    unsafe {
+        for i in 0..objs().len() {
+            let e = &mut (*objs())[i];
+            if !e.live || e.ty != ObjType::Tcb { continue; }
+            for s in 0..5 {
+                let c = e.tcb_slots[s];
+                if c.kind != crate::cap::ObjKind::Empty && crate::cap::obj_id_of(c.kind) == id {
+                    e.tcb_slots[s] = crate::cap::EMPTY_CAP;
+                    n += 1;
+                }
             }
         }
     }
@@ -70,7 +111,18 @@ pub fn any_cap_to(kind: crate::cap::ObjKind) -> bool {
     unsafe {
         for i in 0..objs().len() {
             let e = &(*objs())[i];
-            if !e.live || e.ty != ObjType::CNode || e.cnode.is_null() { continue; }
+            if !e.live { continue; }
+            // TCB embedded caps (IPC buffer, cRoot, vRoot, fault/timeout
+            // handler) also hold a capability to their object (D3).
+            if e.ty == ObjType::Tcb {
+                // A TCB's embedded cRoot/vRoot/buffer/fault/timeout caps are
+                // part of its CSpace only while the TCB is live; a destroyed
+                // target cannot be held by a stale slot because destroy() clears
+                // matching embedded slots (see below).
+                for s in 0..5 { if matches(&e.tcb_slots[s]) { return true; } }
+                continue;
+            }
+            if e.ty != ObjType::CNode || e.cnode.is_null() { continue; }
             let caps = &*e.cnode;
             let cap = caps.capacity();
             for s in 0..cap { if let Some(c) = caps.get(s) { if matches(&c) { return true; } } }
@@ -79,11 +131,49 @@ pub fn any_cap_to(kind: crate::cap::ObjKind) -> bool {
     false
 }
 
+/// Number of live capability instances referencing the object kind `kind`
+/// (task CapTables, standalone CNode tables and TCB embedded slots).
+pub fn count_caps_to(kind: crate::cap::ObjKind) -> usize {
+    let oid = crate::cap::obj_id_of(kind);
+    if oid == 0 { return 0; }
+    let matches = |c: &crate::cap::Cap| c.kind != crate::cap::ObjKind::Empty && crate::cap::obj_id_of(c.kind) == oid;
+    let mut n = 0usize;
+    for t in 0..crate::sched::task_count() {
+        let caps = crate::sched::task_caps(t);
+        for s in 0..caps.capacity() { if let Some(c) = caps.get(s) { if matches(&c) { n += 1; } } }
+    }
+    unsafe {
+        for i in 0..objs().len() {
+            let e = &(*objs())[i];
+            if !e.live { continue; }
+            if e.ty == ObjType::Tcb {
+                for s in 0..5 { if matches(&e.tcb_slots[s]) { n += 1; } }
+                continue;
+            }
+            if e.ty != ObjType::CNode || e.cnode.is_null() { continue; }
+            let caps = &*e.cnode;
+            for s in 0..caps.capacity() { if let Some(c) = caps.get(s) { if matches(&c) { n += 1; } } }
+        }
+    }
+    n
+}
+
+/// seL4 `slotCapLongRunningDelete`: a capability whose final reference is a
+/// TCB or CNode (or a zombie) is still being deleted and cannot be installed
+/// as a thread's CSpace/VSpace root.
+pub fn slot_cap_long_running_delete(cap: &crate::cap::Cap) -> bool {
+    match cap.kind {
+        crate::cap::ObjKind::Zombie(_) => true,
+        crate::cap::ObjKind::Tcb(_) | crate::cap::ObjKind::CNode(_) => count_caps_to(cap.kind) <= 1,
+        _ => false,
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 fn ept_pml4_pa_for_destroy(parent_id: u64) -> Option<u64> {
     match idx(parent_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::EptPml4 => {
-            let f = (*objs())[i].frame;
+            let mut f = (*objs())[i].frame;
             if f != 0 { Some(f) } else { None }
         }
         _ => None,
@@ -95,7 +185,7 @@ fn ept_pml4_pa_for_destroy(parent_id: u64) -> Option<u64> {
 pub fn destroy(id: u64) -> usize {
     let _bkl = crate::sync::BKL.lock();
     let i = match idx(id) { Some(i) => i, None => return 0 };
-    let (frame, ty, region_len, from_untyped, vspace_root, dead_refs, dead_fsize, is_dev) = {
+    let (mut frame, ty, region_len, from_untyped, vspace_root, dead_refs, dead_fsize, is_dev) = {
         if !(*objs())[i].live { return 0; }
         let dr = (*objs())[i].frame_refs;
         let dfs = (*objs())[i].frame_size;
@@ -105,7 +195,7 @@ pub fn destroy(id: u64) -> usize {
         if (*objs())[i].ty == ObjType::VSpace {
             crate::object::vspace_free_asid(id);
         }
-        let f = (*objs())[i].frame;
+        let mut f = (*objs())[i].frame;
         let t = (*objs())[i].ty;
         let rl = (*objs())[i].mmio_len;
         let fu = (*objs())[i].from_untyped;
@@ -146,6 +236,9 @@ pub fn destroy(id: u64) -> usize {
         if t == ObjType::IosSpace {
             let root = (*objs())[i].frame;
             if root != 0 { crate::vmm::iommu_destroy(root); }
+            // seL4 finaliseCap(IOSpace): iommu_destroy already released the root
+            // (and lower tables) exactly once; do not free it again below.
+            f = 0;
         }
         if t == ObjType::IoPageTable {
             // seL4 deleteIOPageTable: detach the table from its IOSpace mapping
@@ -316,6 +409,21 @@ pub fn destroy(id: u64) -> usize {
         }
         (f, t, rl, fu, vr, dr, dfs, is_dev)
     };
+    // seL4 finaliseCap: a TCB embedded slot holding a cap to the object being
+    // destroyed must not keep a dangling reference. Clear matching embedded
+    // caps before revoking user-space capabilities.
+    let dead_kind = crate::cap::obj_id_of_match(id);
+    unsafe {
+        for k in 0..objs().len() {
+            if k == i || !(*objs())[k].live || (*objs())[k].ty != ObjType::Tcb { continue; }
+            for s in 0..5 {
+                let c = (*objs())[k].tcb_slots[s];
+                if c.kind != crate::cap::ObjKind::Empty && dead_kind(c.kind) {
+                    (*objs())[k].tcb_slots[s] = crate::cap::EMPTY_CAP;
+                }
+            }
+        }
+    }
     untyped_remove_child(id);
     if ty == ObjType::PageTable {
         // seL4 Arch_finaliseCap(page_table): if mapped, unmap it from its parent
@@ -402,17 +510,21 @@ pub fn destroy(id: u64) -> usize {
                 // Frames created by the kernel outside any untyped (boot payload
                 // module frames) are not PMM-owned; never free them here.
                 if !from_untyped { return n; }
-                if dead_refs > 0 {
-                    defer_free_frame(frame, dead_fsize);
-                } else {
-                    let fsz = if dead_fsize == 0 { FRAME_SIZE_SMALL } else { dead_fsize };
-                    let pages = (fsz / pmm::FRAME_SIZE as u64) as usize;
-                    for p in 0..pages {
-                        crate::sched::unmap_frame_everywhere(frame + (p * pmm::FRAME_SIZE) as u64);
-                    }
-                    for p in 0..pages {
-                        pmm::free_frame(frame + (p * pmm::FRAME_SIZE) as u64);
-                    }
+                // seL4 Arch_finaliseCap(frame): on final cap deletion the frame
+                // is unmapped from every VSpace/EPT/IOMMU immediately, so no
+                // dangling mapping can outlive its last capability. After the
+                // scan the mapping reference count is zero and the page is
+                // returned to the PMM (no deferred free).
+                let fsz = if dead_fsize == 0 { FRAME_SIZE_SMALL } else { dead_fsize };
+                let pages = (fsz / pmm::FRAME_SIZE as u64) as usize;
+                for p in 0..pages {
+                    crate::sched::unmap_frame_everywhere(frame + (p * pmm::FRAME_SIZE) as u64);
+                }
+                if let Some(i) = idx(id) {
+                    (*objs())[i].frame_refs = 0;
+                }
+                for p in 0..pages {
+                    pmm::free_frame(frame + (p * pmm::FRAME_SIZE) as u64);
                 }
             }
             _ => {

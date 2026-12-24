@@ -294,7 +294,13 @@ pub(crate) fn do_ipc_transfer(sender: usize, ep_id: Option<u64>, badge: u64, can
                         }
                     }
                     if let Some(s) = dest {
-                        let nc = cspace::derive_cap(cap, cap.rights, None, cap.id);
+                        // seL4 transferCaps -> deriveCap: reject caps whose
+                        // derivation is illegal (untyped with children,
+                        // unmapped PageTable/VSpace, zombie, IRQControl).
+                        let nc = match cspace::derive_cap_checked(cap, cap.rights, None, cap.id) {
+                            Some(c) => c,
+                            None => break,
+                        };
                         if !nc.is_null() && s.set(receiver, nc) {
                             installed_slot = Some(s.index);
                             extra_caps_count = (i + 1) as u64;
@@ -726,13 +732,15 @@ pub(crate) fn reply_from_kernel_error(tid: usize) {
         SE_RANGE_ERROR => { set_mr(t, 0, e.range_error_min); set_mr(t, 1, e.range_error_max); }
         SE_ALIGNMENT_ERROR => {}
         SE_FAILED_LOOKUP => {
-            // seL4 replyFromKernel_error: setMRs_lookup_failure(offset=0):
-            // MR0 = lufType + 1, then bitsLeft / bitsFound / guardFound.
-            set_mr(t, 0, lf.ty + 1);
+            // seL4 replyFromKernel_error: MR0 = failedLookupWasSource ? 1 : 0,
+            // then setMRs_lookup_failure(offset=1): MR1 = lufType + 1,
+            // MR2 = bitsLeft, MR3 = bitsFound/guardFound, MR4 = guard bitsFound.
+            set_mr(t, 0, if e.failed_lookup_was_source { 1 } else { 0 });
+            set_mr(t, 1, lf.ty + 1);
             match lf.ty {
-                LUF_MISSING_CAPABILITY => set_mr(t, 1, lf.bits_left),
-                LUF_DEPTH_MISMATCH => { set_mr(t, 1, lf.bits_left); set_mr(t, 2, lf.bits_found); }
-                LUF_GUARD_MISMATCH => { set_mr(t, 1, lf.bits_left); set_mr(t, 2, lf.guard_found); set_mr(t, 3, lf.bits_found); }
+                LUF_MISSING_CAPABILITY => set_mr(t, 2, lf.bits_left),
+                LUF_DEPTH_MISMATCH => { set_mr(t, 2, lf.bits_left); set_mr(t, 3, lf.bits_found); }
+                LUF_GUARD_MISMATCH => { set_mr(t, 2, lf.bits_left); set_mr(t, 3, lf.guard_found); set_mr(t, 4, lf.bits_found); }
                 _ => {}
             }
         }

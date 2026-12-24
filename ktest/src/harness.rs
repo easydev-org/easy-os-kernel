@@ -119,13 +119,13 @@ pub(crate) mod al {
     pub const ARM_VSPACE_CLEAN_DATA: u32 = 39;
     pub const ARM_PAGE_TABLE_MAP: u32 = 44;
     pub const ARM_PAGE_TABLE_UNMAP: u32 = 45;
-    pub const ARM_PAGE_MAP: u32 = 48;
-    pub const ARM_PAGE_UNMAP: u32 = 49;
-    pub const ARM_PAGE_GET_ADDRESS: u32 = 55;
+    pub const ARM_PAGE_MAP: u32 = 46;
+    pub const ARM_PAGE_UNMAP: u32 = 47;
+    pub const ARM_PAGE_GET_ADDRESS: u32 = 52;
     pub const ARM_ASID_CONTROL_MAKE_POOL: u32 = 56;
     pub const ARM_ASID_POOL_ASSIGN: u32 = 57;
-    pub const ARM_IRQ_ISSUE_TRIGGER: u32 = 63;
-    pub const ARM_IRQ_ISSUE_TRIGGER_CORE: u32 = 64;
+    pub const ARM_IRQ_ISSUE_TRIGGER: u32 = 60;
+    pub const ARM_IRQ_ISSUE_TRIGGER_CORE: u32 = 61;
     pub const ASID_POOL_ASSIGN: u32 = ARM_ASID_POOL_ASSIGN;
 }
 #[cfg(target_arch = "riscv64")]

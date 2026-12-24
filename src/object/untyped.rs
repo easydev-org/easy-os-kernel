@@ -448,7 +448,21 @@ pub fn untyped_revoke(untyped_id: u64) -> usize {
             let e = &(*objs())[i];
             if !e.live || !e.from_untyped || e.frame == 0 { continue; }
             if e.frame >= base && e.frame < base + len {
-                victims.push(OBJ_ID_BASE + (i as u64) + 1);
+                // seL4 MDB revoke only walks this untyped's derivation subtree;
+                // do not destroy a sibling untyped's object that merely lies in
+                // the same physical range.
+                let oid = OBJ_ID_BASE + (i as u64) + 1;
+                let mut p = e.untyped_parent;
+                let mut desc = false;
+                let mut guard = 0;
+                while p != 0 && guard < 64 {
+                    if p == untyped_id { desc = true; break; }
+                    p = idx(p).map(|pi| (*objs())[pi].untyped_parent).unwrap_or(0);
+                    guard += 1;
+                }
+                if oid == untyped_id || desc {
+                    victims.push(oid);
+                }
             }
         }
         if victims.is_empty() { break; }
