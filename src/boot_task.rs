@@ -94,6 +94,13 @@ fn parse_payload_arg(cmdline: &[u8]) -> Option<(u64, u64)> {
     None
 }
 
+/// PVH start_info pointer (x86_64), recorded at boot so grant_root_caps can
+/// emit the seL4 MBMMAP extra BootInfo chunk.
+#[cfg(target_arch = "x86_64")]
+static PVH_START_INFO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_arch = "x86_64")]
+pub fn set_pvh_start_info(si: u64) { PVH_START_INFO.store(si, core::sync::atomic::Ordering::Relaxed); }
+
 pub fn grant_root_caps(
     t: usize,
     _archive: Option<(u64, usize)>,
@@ -358,8 +365,19 @@ pub fn grant_root_caps(
     // those kernel-internal allocations: 8192 frames = 32 MiB (the static
     // metadata pool `pmm::init_kernel_pool` is part of it).
     const KERNEL_RESERVE_FRAMES: usize = 8192;
-    if let Some((base, mut frames)) = crate::pmm::largest_free_run() {
-        if frames > KERNEL_RESERVE_FRAMES { frames -= KERNEL_RESERVE_FRAMES; }
+    // seL4 create_untypeds iterates ALL free regions of the boot memory map,
+    // not only the largest one; keep the small kernel reserve out of the first
+    // (usually largest) run only so multiple RAM segments are all exposed.
+    let mut runs: [(u64, usize); 64] = [(0, 0); 64];
+    let nruns = crate::pmm::free_runs(&mut runs, 1 << MIN_UNTYPED_BITS as usize);
+    let mut reserve_left = KERNEL_RESERVE_FRAMES;
+    for run_i in 0..nruns.min(runs.len()) {
+        let (base, mut frames) = runs[run_i];
+        if reserve_left > 0 && frames > 1 {
+            let take = frames.saturating_sub(1).min(reserve_left);
+            frames -= take;
+            reserve_left -= take;
+        }
         let mut cur = (base + 0xFFF) & !0xFFF;
         let mut end = base + (frames as u64) * crate::pmm::FRAME_SIZE as u64;
         while cur < end && untyped_count < ram_cap {
@@ -430,6 +448,9 @@ pub fn grant_root_caps(
     {
         if crate::acpi::rsdp_pa().is_some() { extra_need += BOOTINFO_HEADER_BYTES + 36; } // sizeof(acpi_rsdp_t) = ACPI_V2_SIZE
         extra_need += BOOTINFO_HEADER_BYTES + 4; // seL4: header + uint32_t tsc freq
+        // seL4 always emits the multiboot mmap chunk (id 2): header +
+        // uint32 length + 50 * seL4_X86_mb_mmap_t (each 4+8+8+4 = 24 bytes packed).
+        extra_need += BOOTINFO_HEADER_BYTES + 4 + 50 * 24;
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -505,6 +526,42 @@ pub fn grant_root_caps(
         // seL4 platform chunks (seL4_BootInfoHeader ids from bootinfo_types.h):
         //   x86: ACPI RSDP (3, 36 bytes) and TSC frequency (5, u32);
         //   DT platforms: FDT (6, whole DTB). Then EASY_BOOTINFO_PAYLOAD (0x1000).
+        #[cfg(target_arch = "x86_64")]
+        {
+            // seL4_BootInfoHeader id 2 = X86 MBMMAP: uint32 mmap_length then
+            // packed { uint32 size; uint64 base; uint64 len; uint32 type; }.
+            const MAX_ENTRIES: usize = 50;
+            let avail = extra_cap.saturating_sub(off + BOOTINFO_HEADER_BYTES + 4) / 24;
+            let cap_n = avail.min(MAX_ENTRIES);
+            let mut n = 0usize;
+            let si = PVH_START_INFO.load(core::sync::atomic::Ordering::Relaxed);
+            let base_ptr = unsafe { (extra_phys as *mut u8).add(off + BOOTINFO_HEADER_BYTES + 4) };
+            if si != 0 {
+                crate::boot::for_each_mmap(si, |addr, size, ty| {
+                    if n >= cap_n { return; }
+                    let p = unsafe { base_ptr.add(n * 24) };
+                    unsafe {
+                        core::ptr::write_unaligned(p as *mut u32, 20);
+                        core::ptr::write_unaligned(p.add(4) as *mut u64, addr);
+                        core::ptr::write_unaligned(p.add(12) as *mut u64, size);
+                        core::ptr::write_unaligned(p.add(20) as *mut u32, ty);
+                    }
+                    n += 1;
+                });
+            }
+            // header(16) + uint32(4) + n*24 is not 8-byte aligned; pad the
+            // chunk to a word boundary (BootInfo chunks are word-granular in
+            // easyos; seL4 consumers use header.len and skip padding).
+            let raw_len = BOOTINFO_HEADER_BYTES + 4 + n * 24;
+            let chunk_len = (raw_len + 7) & !7;
+            unsafe {
+                *ep.add(off / 8) = 2; // SEL4_BOOTINFO_HEADER_X86_MBMMAP
+                *ep.add(off / 8 + 1) = chunk_len as u64;
+                core::ptr::write_unaligned((ep as *mut u8).add(off + BOOTINFO_HEADER_BYTES) as *mut u32,
+                    (n * 24) as u32);
+            }
+            off += chunk_len;
+        }
         #[cfg(target_arch = "x86_64")]
         if let Some(rsdp_pa) = crate::acpi::rsdp_pa() {
             if off + BOOTINFO_HEADER_BYTES + 36 <= extra_cap {

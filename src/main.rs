@@ -53,6 +53,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     // ---- M2a: parse PVH boot info / memory map ----
     serial::write_str("[mk] M2a: PVH boot info / memory map\n");
     let si = unsafe { &*(start_info as *const boot::HvmStartInfo) };
+    crate::boot_task::set_pvh_start_info(start_info);
     let bootstrap_mod: Option<(u64, u64)> = boot::module(start_info, 0); // captured early (start_info low page is only identity-mapped before paging setup)
     serial::write_str("[mk]   hvm_start_info @ ");
     serial::write_hex(start_info);

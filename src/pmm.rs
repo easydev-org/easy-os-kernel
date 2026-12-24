@@ -453,6 +453,33 @@ pub fn free_frame(addr: u64) {
     unlock();
 }
 
+/// Collect up to `out.len()` maximal contiguous runs of free frames (each at
+/// least `min_frames` long) across the whole PMM bitmap. seL4 create_untypeds
+/// iterates every free region of the boot memory map, not just the largest one.
+pub fn free_runs(out: &mut [(u64, usize)], min_frames: usize) -> usize {
+    lock();
+    let mut n = 0usize;
+    let (mut run_len, mut run_start) = (0usize, 0usize);
+    unsafe {
+        let cap = (*BITMAP.get()).cap_frames;
+        for f in 0..=cap {
+            let free = f < cap && !bit_get(f);
+            if free {
+                if run_len == 0 { run_start = f; }
+                run_len += 1;
+            } else if run_len > 0 {
+                if run_len >= min_frames && n < out.len() {
+                    out[n] = ((run_start * FRAME_SIZE) as u64, run_len);
+                    n += 1;
+                }
+                run_len = 0;
+            }
+        }
+    }
+    unlock();
+    n
+}
+
 /// Largest contiguous run of free frames: (base physical address, frame count).
 /// Used by the boot path to hand bulk memory to the root task as Untyped.
 pub fn largest_free_run() -> Option<(u64, usize)> {

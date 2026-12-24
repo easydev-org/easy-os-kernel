@@ -63,7 +63,7 @@ pub(crate) unsafe fn run() {
     // seL4 platform chunks are present on x86 (ACPI RSDP id 3 + TSC freq id 5).
     #[cfg(target_arch = "x86_64")]
     {
-        let mut seen_rsdp = false; let mut seen_tsc = false; let mut o2 = 0usize;
+        let mut seen_rsdp = false; let mut seen_tsc = false; let mut seen_mbmmap = false; let mut o2 = 0usize;
         while o2 + 16 <= extra_len as usize {
             let id = *xp.add(o2 / 8);
             let len = *xp.add(o2 / 8 + 1) as usize;
@@ -78,10 +78,16 @@ pub(crate) unsafe fn run() {
                 // seL4: header + one uint32_t TSC frequency
                 check(len == 16 + 4, "bootinfo_extra_tsc_freq_len");
             }
+            if id == 2 {
+                seen_mbmmap = true;
+                // seL4_X86_BootInfo_mmap_t: header + uint32 mmap_length + 50 packed entries (24 bytes each)
+                check(len >= 16 + 4 && (len - 16 - 4) / 24 <= 50 && len % 8 == 0, "bootinfo_extra_mbmmap_len");
+            }
             o2 += len;
         }
         check(seen_rsdp, "bootinfo_extra_acpi_rsdp");
         check(seen_tsc, "bootinfo_extra_tsc_freq");
+        check(seen_mbmmap, "bootinfo_extra_mbmmap");
     }
     // userImageFrames: the root task's image pages are exposed as Frame caps.
     let uif_s = bi(BI_USER_IMAGE_FRAMES);
