@@ -14,20 +14,27 @@ pub(crate) unsafe fn run() {
     let r = invoke_caps(tcb, INV_TCBCONFIGURE, &[0, 0, buf_va], &[SELF_CNODE, SELF_VSPACE, ipb]);
     check(r == 0, "tcb_configure");
 
-    // Write four general-purpose registers then read them back. Frame slots
-    // 0..2 are FaultIP/SP/FLAGS (x86, aarch64) or FaultIP/RA/SP (riscv) on
-    // every arch, so use GP slot index 3..6 to avoid corrupting the thread's
-    // restart PC/PSTATE. The TCB is never resumed by this test (only its
-    // saved context is inspected).
+    // Write four frame registers then read them back, then restore the
+    // original values so the subsequent suspend/resume does not restart the
+    // TCB at a test pattern. On x86 slot 2 is FLAGS (sanitised: 0x202 is a
+    // legal user value); on aarch64/riscv it is SPSR/SP (identity).
+    let r = invoke_caps(tcb, INV_TCBREADREGISTERS, &[0, 4], &[]);
+    check(r == 0, "tcb_read_regs_orig");
+    let orig = [cur_mr(0), cur_mr(1), cur_mr(2), cur_mr(3)];
     let mut args = [0u64; 24];
-    args[0] = 3; args[1] = 4;
-    args[2] = 0x1000; args[3] = 0x2000; args[4] = 0x3000; args[5] = 0x4000;
+    args[0] = 0; args[1] = 4;
+    args[2] = 0x1000; args[3] = 0x2000; args[4] = 0x202; args[5] = 0x4000;
     let r = invoke(tcb, INV_TCBWRITEREGISTERS, &args, &[]);
     check(r == 0, "tcb_write_regs");
-    let r = invoke_caps(tcb, INV_TCBREADREGISTERS, &[3, 4], &[]);
+    let r = invoke_caps(tcb, INV_TCBREADREGISTERS, &[0, 4], &[]);
     check(r == 0, "tcb_read_regs");
-    check(cur_mr(0) == 0x1000 && cur_mr(1) == 0x2000 && cur_mr(2) == 0x3000 && cur_mr(3) == 0x4000,
+    check(cur_mr(0) == 0x1000 && cur_mr(1) == 0x2000 && cur_mr(2) == 0x202 && cur_mr(3) == 0x4000,
           "tcb_regs_roundtrip");
+    let mut restore = [0u64; 24];
+    restore[0] = 0; restore[1] = 4;
+    restore[2] = orig[0]; restore[3] = orig[1]; restore[4] = orig[2]; restore[5] = orig[3];
+    let r = invoke(tcb, INV_TCBWRITEREGISTERS, &restore, &[]);
+    check(r == 0, "tcb_write_regs_restore");
 
     // Set priority / MCPriority.
     let r = invoke_caps(tcb, INV_TCBSETPRIORITY, &[100], &[SELF_TCB]);
