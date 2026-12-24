@@ -71,6 +71,52 @@ for n, v in (("SE_NO_ERROR", 0), ("SE_INVALID_ARGUMENT", 1), ("SE_INVALID_CAPABI
     if errs.get(n) != v:
         print("ERROR CODE MISMATCH: %s=%s expected=%d" % (n, errs.get(n), v)); bad += 1
 
+# 7) architecture invocation labels (x86 VTX/IOMMU/MMU, aarch64, riscv) are
+#    present with the seL4 XML numbering, and the kernel enables VTX + IOMMU.
+inv = open(os.path.join(abi, "abi_invocation.rs")).read()
+arch_want = {
+    "INV_X86ASIDPOOLASSIGN": 53, "INV_X86PDPTMAP": 39, "INV_X86PDPTUNMAP": 40,
+    "INV_X86PAGEDIRECTORYMAP": 41, "INV_X86PAGEDIRECTORYUNMAP": 42,
+    "INV_X86PAGETABLEMAP": 43, "INV_X86PAGETABLEUNMAP": 44, "INV_X86PAGEMAP": 47,
+    "INV_X86PAGEUNMAP": 48, "INV_X86PAGEMAPEPT": 51,
+    "INV_X86IRQISSUEIRQHANDLERIOAPIC": 61, "INV_X86IRQISSUEIRQHANDLERMSI": 62,
+    "INV_TCBSETEPTROOT": 63, "INV_X86VCPUSETTCB": 64, "INV_X86VCPUREADVMCS": 65,
+    "INV_X86VCPUWRITEVMCS": 66, "INV_X86VCPUWRITEREGISTERS": 69,
+    "INV_X86EPTPDPTMAP": 70, "INV_X86EPTPDPTUNMAP": 71,
+    "INV_X86EPTPDMAP": 72, "INV_X86EPTPDUNMAP": 73,
+    "INV_X86EPTPTMAP": 74, "INV_X86EPTPTUNMAP": 75,
+    "INV_X86VCPUREADMSR": 76, "INV_X86VCPUWRITEMSRS": 77,
+    "INV_ARMASIDPOOLASSIGN": 57, "INV_RISCVASIDPOOLASSIGN": 45,
+}
+inv_map = dict((n, int(v)) for n, v in re.findall(r"pub const (INV_[A-Z0-9_]+): u32 = (\d+);", inv))
+for n, v in arch_want.items():
+    if inv_map.get(n) != v:
+        print("ARCH LABEL MISMATCH: %s kernel=%s expected=%d" % (n, inv_map.get(n), v)); bad += 1
+# The kernel configuration mirror must keep VTX and IOMMU on (labels above
+# assume both, per the audit reference config).
+for flag in ("CONFIG_VTX: bool = true", "CONFIG_IOMMU: bool = true",
+             "CONFIG_X86_64_VTX_64BIT_GUESTS: bool = true"):
+    if flag not in consts:
+        print("CONFIG MISMATCH: missing", flag); bad += 1
+# easyrt linux mock cap_type_word must know the arch/vcpu/io cap tags.
+lx = open(os.path.join(rt, "src", "linux.rs")).read()
+m = re.search(r"unsafe fn cap_type_word\(k: u64\) -> u64 \{(.*?)\n\}", lx, re.S)
+if not m:
+    print("linux.rs mock cap_type_word not found"); bad += 1
+else:
+    body = m.group(1)
+    for tag in ("K_ZOMBIE => 18", "K_EPT_PML4 => 29", "K_VCPU => 21",
+                "K_IO_PORT => 19", "K_IO_PAGE_TABLE => 17", "K_IO_SPACE => 15"):
+        if tag not in body:
+            print("MOCK cap_type_word missing", tag); bad += 1
+# easyrt must expose the ASIDPoolAssign wrapper used by init/easy-svc and the
+# VCPU/EPT/VSpace arch labels must not have easyos-specific additions.
+if "pub unsafe fn asid_pool_assign(" not in lib:
+    print("easyrt missing asid_pool_assign wrapper"); bad += 1
+# riscv must not define a VCPU object type (seL4 riscv has none).
+if re.search(r"pub const OT_RISCV_VCPU\b", consts):
+    print("STALE OT_RISCV_VCPU extension in ABI"); bad += 1
+
 if bad:
     print("ABI_CHECK_FAIL (%d problems)" % bad); sys.exit(1)
-print("ABI_CHECK_PASS (%d syscalls checked, shared source abi/src/)" % len(want))
+print("ABI_CHECK_PASS (%d syscalls, %d arch labels checked, shared source abi/src/)" % (len(want), len(arch_want)))

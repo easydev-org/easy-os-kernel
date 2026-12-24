@@ -651,9 +651,139 @@ pub unsafe fn asid_pool_assign(pool: CPtr, vspace: CPtr) -> Result<()> {
     invoke(pool, label, &[], &[vspace])
 }
 
+/// `seL4_VMEnter(eip, ppc, int_info)`: enter the guest bound to the current
+/// thread's VCPU; returns the raw reply MessageInfo (label 0 = notification,
+/// 1 = VM exit/fault) and message registers per libsel4 vmenter.h.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn vm_enter(eip: u64, ppc: u64, int_info: u64) -> SysOut {
+    sys_with_words(SYS_VM_ENTER, 0, mi_new(0, 0, 0, 3), &[eip, ppc, int_info], &[], 0, 0)
+}
+
+/// The seL4 `seL4_VMEnter` result word (msgInfo label): 0 = notification,
+/// 1 = VM exit/fault.
+pub const SEL4_VMENTER_RESULT_NOTIF: u64 = 0;
+pub const SEL4_VMENTER_RESULT_FAULT: u64 = 1;
+
 /// `IRQControl_Get(irq, root, index, depth)`
 pub unsafe fn irq_control_get(irq: u64, root: CPtr, index: u64, depth: u64) -> Result<()> {
     invoke(IRQCONTROL_SLOT, INV_IRQISSUEIRQHANDLER, &[irq, index, depth], &[root])
+}
+
+/// x86 `X86IRQIssueIRQHandlerIOAPIC`: `[index, depth, ioapic, pin, level,
+/// polarity, irq]` with the destination CNode as the extra cap.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn irq_control_get_ioapic(
+    index: u64, depth: u64, ioapic: u64, pin: u64, level: u64, polarity: u64,
+    irq: u64, root: CPtr,
+) -> Result<()> {
+    invoke(IRQCONTROL_SLOT, arch_labels::INV_X86IRQISSUEIRQHANDLERIOAPIC,
+        &[index, depth, ioapic, pin, level, polarity, irq], &[root])
+}
+
+/// x86 `X86IRQIssueIRQHandlerMSI`: `[index, depth, pci_bus, pci_dev,
+/// pci_func, handle, irq]` with the destination CNode as the extra cap.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn irq_control_get_msi(
+    index: u64, depth: u64, pci_bus: u64, pci_dev: u64, pci_func: u64,
+    handle: u64, irq: u64, root: CPtr,
+) -> Result<()> {
+    invoke(IRQCONTROL_SLOT, arch_labels::INV_X86IRQISSUEIRQHANDLERMSI,
+        &[index, depth, pci_bus, pci_dev, pci_func, handle, irq], &[root])
+}
+
+// ---- x86 VTX / EPT / IOMMU wrappers (CONFIG_VTX / CONFIG_IOMMU) ----------
+
+/// `X86_VCPU_SetTCB(tcb)` (extra cap: TCB).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub unsafe fn vcpu_set_tcb(vcpu: CPtr, tcb: CPtr) -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    let label = arch_labels::INV_X86VCPUSETTCB;
+    #[cfg(target_arch = "aarch64")]
+    let label = arch_labels::INV_ARMVCPUSETTCB;
+    invoke(vcpu, label, &[], &[tcb])
+}
+
+/// `X86_VCPU_ReadVMCS(field)` -> value.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn vcpu_read_vmcs(vcpu: CPtr, field: u64) -> Result<u64> {
+    invoke_ret1(vcpu, arch_labels::INV_X86VCPUREADVMCS, &[field], &[])
+}
+
+/// `X86_VCPU_WriteVMCS(field, value)`.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn vcpu_write_vmcs(vcpu: CPtr, field: u64, value: u64) -> Result<()> {
+    invoke(vcpu, arch_labels::INV_X86VCPUWRITEVMCS, &[field, value], &[])
+}
+
+/// `X86_VCPU_WriteRegisters(rax..r15)` (15 GPRs in seL4 VCPUContext order).
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn vcpu_write_registers(vcpu: CPtr, regs: &[u64; 15]) -> Result<()> {
+    invoke(vcpu, arch_labels::INV_X86VCPUWRITEREGISTERS, regs, &[])
+}
+
+/// `X86_VCPU_EnableIOPort(low, high)` (extra cap: IOPort).
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn vcpu_enable_ioport(vcpu: CPtr, low: u64, high: u64, port: CPtr) -> Result<()> {
+    invoke(vcpu, arch_labels::INV_X86VCPUENABLEIOPORT, &[low, high], &[port])
+}
+
+/// `X86_VCPU_DisableIOPort(low, high)`.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn vcpu_disable_ioport(vcpu: CPtr, low: u64, high: u64) -> Result<()> {
+    invoke(vcpu, arch_labels::INV_X86VCPUDISABLEIOPORT, &[low, high], &[])
+}
+
+/// `X86_VCPU_WriteMSRs(msr, value)`.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn vcpu_write_msrs(vcpu: CPtr, msr: u64, value: u64) -> Result<()> {
+    invoke(vcpu, arch_labels::INV_X86VCPUWRITEMSRS, &[msr, value], &[])
+}
+
+/// `X86_VCPU_ReadMSR(msr)` -> value.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn vcpu_read_msr(vcpu: CPtr, msr: u64) -> Result<u64> {
+    invoke_ret1(vcpu, arch_labels::INV_X86VCPUREADMSR, &[msr], &[])
+}
+
+/// `X86_Page_MapEPT(gpa, rights, attrs)` (extra cap: EPT PML4).
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn frame_map_ept(frame: CPtr, ept_pml4: CPtr, gpa: u64, rights: u64, attrs: u64) -> Result<()> {
+    invoke(frame, arch_labels::INV_X86PAGEMAPEPT, &[gpa, rights, attrs], &[ept_pml4])
+}
+
+/// `X86_Page_MapIO(rights, ioaddr)` (extra cap: IOSpace) for a 4 KiB Frame.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn frame_map_io(frame: CPtr, iospace: CPtr, rights: u64, ioaddr: u64) -> Result<()> {
+    invoke(frame, arch_labels::INV_X86PAGEMAPIO, &[rights, ioaddr], &[iospace])
+}
+
+/// `X86_EPTPDPT_Map(gpa, attr)` / `X86_EPTPD_Map` / `X86_EPTPT_Map` (extra cap:
+/// EPT PML4).
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn ept_table_map(table: CPtr, ept_pml4: CPtr, level: u8, gpa: u64, attr: u64) -> Result<()> {
+    let label = match level {
+        1 => arch_labels::INV_X86EPTPDPTMAP,
+        2 => arch_labels::INV_X86EPTPDMAP,
+        _ => arch_labels::INV_X86EPTPTMAP,
+    };
+    invoke(table, label, &[gpa, attr], &[ept_pml4])
+}
+
+/// `X86_EPTPDPT_Unmap` / `X86_EPTPD_Unmap` / `X86_EPTPT_Unmap`.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn ept_table_unmap(table: CPtr, level: u8) -> Result<()> {
+    let label = match level {
+        1 => arch_labels::INV_X86EPTPDPTUNMAP,
+        2 => arch_labels::INV_X86EPTPDUNMAP,
+        _ => arch_labels::INV_X86EPTPTUNMAP,
+    };
+    invoke(table, label, &[], &[])
+}
+
+/// `TCB_SetEPTRoot(ept_pml4)`.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn tcb_set_ept_root(tcb: CPtr, ept_pml4: CPtr) -> Result<()> {
+    invoke(tcb, arch_labels::INV_TCBSETEPTROOT, &[], &[ept_pml4])
 }
 /// `IRQHandler_SetNotification`
 pub unsafe fn irq_handler_set_notification(irq_handler: CPtr, notification: CPtr) -> Result<()> {

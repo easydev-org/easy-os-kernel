@@ -204,6 +204,12 @@ const K_ASIDCTL: u64 = 12;
 const K_ASIDPOOL: u64 = 13;
 const K_DOMAIN: u64 = 14;
 const K_SCHEDCTL: u64 = 15;
+const K_ZOMBIE: u64 = 16;
+const K_EPT_PML4: u64 = 17;
+const K_VCPU: u64 = 18;
+const K_IO_PORT: u64 = 19;
+const K_IO_PAGE_TABLE: u64 = 20;
+const K_IO_SPACE: u64 = 21;
 
 #[derive(Clone, Copy)]
 struct Obj {
@@ -500,6 +506,16 @@ pub unsafe fn dispatch(
             SysOut { cap: 0, info: 0, mr: [0; 4] }
         }
         SYS_SET_TLS_BASE => { SysOut { cap: 0, info: 0, mr: [0; 4] } }
+        #[cfg(target_arch = "x86_64")]
+        SYS_VM_ENTER => {
+            // base-linux has no VT-x: model a VM-entry failure per vmenter.h
+            // (result FAULT=1, MR3/MR4 = -1, MR0..MR2 echo the call MRs).
+            let (_, len, words, _) = take_msg(info, mr);
+            let eip = if len > 0 { words[0] } else { mr[0] };
+            let ppc = if len > 1 { words[1] } else { mr[1] };
+            let inti = if len > 2 { words[2] } else { mr[2] };
+            put_msg(1, &[eip, ppc, inti, u64::MAX, u64::MAX], 0, 0)
+        }
         SYS_YIELD => {
             sc1(SYS_SCHED_YIELD, 0);
             SysOut { cap: 0, info: 0, mr: [0; 4] }
@@ -689,7 +705,9 @@ unsafe fn cap_type_word(k: u64) -> u64 {
         K_UNTYPED => 2, K_ENDPOINT => 4, K_NOTIF => 6, K_REPLY => 8, K_CNODE => 10,
         K_TCB => 12, K_IRQCTL => 14, K_IRQHANDLER => 16, K_DOMAIN => 20,
         K_SC => 22, K_SCHEDCTL => 24, K_ASIDCTL => 11, K_ASIDPOOL => 13,
-        K_FRAME => 1, K_VSPACE => 9, _ => 0,
+        K_FRAME => 1, K_VSPACE => 9, K_ZOMBIE => 18, K_EPT_PML4 => 29,
+        K_VCPU => 21, K_IO_PORT => 19, K_IO_PAGE_TABLE => 17, K_IO_SPACE => 15,
+        _ => 0,
     }
 }
 
@@ -840,6 +858,18 @@ unsafe fn invoke_cap(cap: u64, info: u64, mr: [u64; 4]) -> SysOut {
                 _ => err_out(SE_ILLEGAL_OPERATION),
             }
         }
+        K_EPT_PML4 => match label as u32 {
+            70 | 71 | 72 | 73 | 74 | 75 => ok_out(),
+            _ => err_out(SE_ILLEGAL_OPERATION),
+        },
+        K_VCPU => match label as u32 {
+            // X86VCPUSetTCB/ReadVMCS/WriteVMCS/Enable-DisableIOPort/
+            // WriteRegisters/ReadMSR/WriteMSRs; ARM equivalents.
+            58 | 59 | 60 | 61 | 62 | 64 | 65 | 66 | 67 | 68 | 69 | 76 | 77 => ok_out(),
+            _ => err_out(SE_ILLEGAL_OPERATION),
+        },
+        K_IO_PAGE_TABLE | K_IO_PORT | K_IO_SPACE => ok_out(),
+        K_ZOMBIE => err_out(SE_ILLEGAL_OPERATION),
         // Endpoints/notifications invoked with Call: do a send.
         K_ENDPOINT | K_NOTIF => {
             if o.kind == K_NOTIF { signal_notif(&o); return ok_out(); }
@@ -911,6 +941,29 @@ unsafe fn retype_into(
         } else if is_vspace {
             let id = 1 + (FRAME_NEXT & 0xffff);
             Obj { kind: K_VSPACE, a: id, b: size_bits, rights: 0x0f, badge: 0, aux: 0 }
+        } else if {
+            #[cfg(target_arch = "x86_64")]
+            { ty == OT_X86_EPT_PML4 }
+            #[cfg(not(target_arch = "x86_64"))]
+            { false }
+        } {
+            Obj { kind: K_EPT_PML4, a: node_offset + i, b: size_bits, rights: 0x0f, badge: 0, aux: 0 }
+        } else if {
+            #[cfg(target_arch = "x86_64")]
+            { ty == OT_X86_VCPU }
+            #[cfg(target_arch = "aarch64")]
+            { ty == OT_ARM_VCPU }
+            #[cfg(target_arch = "riscv64")]
+            { false }
+        } {
+            Obj { kind: K_VCPU, a: node_offset + i, b: size_bits, rights: 0x0f, badge: 0, aux: 0 }
+        } else if {
+            #[cfg(target_arch = "x86_64")]
+            { ty == OT_X86_IO_PAGE_TABLE }
+            #[cfg(not(target_arch = "x86_64"))]
+            { false }
+        } {
+            Obj { kind: K_IO_PAGE_TABLE, a: node_offset + i, b: size_bits, rights: 0x0f, badge: 0, aux: 0 }
         } else if is_frame {
             let fsize = 1u64 << size_bits.min(30);
             let pages = (fsize / 4096).max(1);
