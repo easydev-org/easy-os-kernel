@@ -316,6 +316,11 @@ pub const EASY_BOOTINFO_PAYLOAD: u64 = 0x1000;
 pub const CONFIG_VTX: bool = true;
 pub const CONFIG_IOMMU: bool = true;
 pub const CONFIG_X86_64_VTX_64BIT_GUESTS: bool = true;
+// CONFIG_ALLOW_SMC_CALLS is false in the reference configuration: the aarch64
+// ARMSMCCall invocation label (43) exists in the numbering, but there is no
+// SMC capability object; invoking it returns IllegalOperation (as seL4 does
+// when the option is disabled and the label is unknown).
+pub const CONFIG_ALLOW_SMC_CALLS: bool = false;
 
 // ---- Invocation labels (generated from seL4 XML; MCS, SMP, VTX, IOMMU) -----
 include!("abi_invocation.rs");

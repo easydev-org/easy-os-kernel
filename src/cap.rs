@@ -88,7 +88,7 @@ pub struct Cap {
     /// Mapping state for Frame / PageTable / VSpace / EPT / IO caps.
     pub mapped: bool,
     /// seL4 `cap_zombie_cap` data: `zombie_type` (0 = not a zombie,
-    /// `ZOMBIE_TCB` = 0xFF, else the CNode radix) and remaining embedded
+    /// `ZOMBIE_TCB` = 0x7f (easyos internal; seL4 encodes ZombieTCB as BIT(wordRadix)), else the CNode radix) and remaining embedded
     /// capability entries (`zombie_n`). Only meaningful for ObjKind::Zombie.
     pub zombie_type: u8,
     pub zombie_n: u64,
