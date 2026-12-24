@@ -743,6 +743,39 @@ pub fn map_device_user_attrs(pml4: u64, vaddr: u64, paddr: u64, write: bool, att
 /// Walk the page tables and return the physical address backing `vaddr`, or
 /// None when unmapped. Used by ARMVSpace cache maintenance (seL4 resolves the
 /// VA and acts on the mapped frame's PA).
+/// Resolve the leaf mapped at `vaddr`: returns (physical address, leaf size in
+/// bytes, writable). seL4 lookupPTSlot + vmRightsFromPTE for cache ops.
+pub fn resolve_leaf(root: u64, vaddr: u64) -> Option<(u64, u64, bool)> {
+    if root == 0 { return None; }
+    let i0 = ((vaddr >> 39) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i2 = ((vaddr >> 21) & 0x1ff) as usize;
+    let i3 = ((vaddr >> 12) & 0x1ff) as usize;
+    unsafe {
+        let e0 = read_entry(root, i0);
+        if e0 & D_VALID == 0 || (e0 & D_TABLE) == 0 { return None; }
+        let l1 = e0 & 0x0000_FFFF_FFFF_F000;
+        let e1 = read_entry(l1, i1);
+        if e1 & D_VALID == 0 { return None; }
+        if (e1 & D_TABLE) != D_TABLE {
+            let pa = (e1 & 0x0000_FFFF_C000_0000) | (vaddr & 0x3fff_ffff);
+            return Some((pa, 0x4000_0000, e1 & (1 << 7) == 0));
+        }
+        let l2 = e1 & 0x0000_FFFF_FFFF_F000;
+        let e2 = read_entry(l2, i2);
+        if e2 & D_VALID == 0 { return None; }
+        if (e2 & D_TABLE) != D_TABLE {
+            let pa = (e2 & 0x0000_FFFF_FFE0_0000) | (vaddr & 0x1f_ffff);
+            return Some((pa, 0x20_0000, e2 & (1 << 7) == 0));
+        }
+        let l3 = e2 & 0x0000_FFFF_FFFF_F000;
+        let e3 = read_entry(l3, i3);
+        if e3 & D_VALID == 0 { return None; }
+        let pa = (e3 & 0x0000_FFFF_FFFF_F000) | (vaddr & 0xfff);
+        Some((pa, 0x1000, e3 & (1 << 7) == 0))
+    }
+}
+
 pub fn resolve_pa(root: u64, vaddr: u64) -> Option<u64> {
     if root == 0 { return None; }
     let i0 = ((vaddr >> 39) & 0x1ff) as usize;

@@ -200,15 +200,25 @@ pub fn set_scheduling_context(tid: usize, budget: u64, period: u64) {
 
 fn bind_sc_refills(tid: usize, sc_id: u64, fallback_budget: u64, fallback_period: u64) {
     let (mut b, mut p) = (fallback_budget, fallback_period);
+    let mut period_end = 0u64;
     if let Some((refills, n)) = crate::object::sc_refills(sc_id) {
-        if n > 0 { b = refills[0].0; p = refills[0].1; }
+        if n > 0 {
+            // Head refill: rAmount is the available budget; rTime is when it
+            // becomes ready (seL4 refill_t). The next refill is one period later.
+            b = refills[0].1;
+            p = fallback_period;
+            let now = crate::clock::now();
+            if refills[0].0 > now { period_end = refills[0].0; }
+        }
     }
+    // Round-robin (period == 0): budget is always ready.
+    if p == 0 { b = fallback_budget; period_end = 0; }
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(tid);
     t.sc_budget = b;
     t.sc_period = p;
     t.sc_remaining = b;
-    t.sc_period_end = if p == 0 { 0 } else { crate::clock::now() + p };
+    t.sc_period_end = if p == 0 { 0 } else if period_end != 0 { period_end } else { crate::clock::now() + p };
     t.sc_obj = sc_id;
     t.sc_refill_idx = 0;
 }
@@ -259,20 +269,25 @@ pub fn sc_tick(now: u64) -> bool {
             let t = task_mut(i);
             if t.sc_period != 0 && t.state != ST_UNUSED && now >= t.sc_period_end {
                 if t.sc_obj != 0 && crate::object::sc_live(t.sc_obj) {
-                    if let Some((refills, n)) = crate::object::sc_refills(t.sc_obj) {
-                        if n > 1 {
-                            let cur = (t.sc_refill_idx as usize) % n;
-                            let nxt = (cur + 1) % n;
-                            t.sc_refill_idx = nxt as u8;
-                            t.sc_budget = refills[nxt].0;
-                            t.sc_period = refills[nxt].1;
-                        }
+                    // Advance the SC's refill circular queue to the due refill
+                    // and mirror its (rTime, rAmount) into the scheduler task.
+                    if let Some((rtime, ramt)) = crate::object::sc_refill_advance(t.sc_obj, now) {
+                        if ramt > 0 { t.sc_budget = ramt; t.sc_remaining = ramt; }
+                        let mut pe = if rtime > now { rtime } else { t.sc_period_end };
+                        while pe <= now { pe = pe.saturating_add(t.sc_period.max(1)); }
+                        t.sc_period_end = pe;
+                    } else {
+                        t.sc_remaining = t.sc_budget;
+                        let mut pe = t.sc_period_end;
+                        while pe <= now { pe += t.sc_period.max(1); }
+                        t.sc_period_end = pe;
                     }
+                } else {
+                    t.sc_remaining = t.sc_budget;
+                    let mut pe = t.sc_period_end;
+                    while pe <= now { pe += t.sc_period.max(1); }
+                    t.sc_period_end = pe;
                 }
-                t.sc_remaining = t.sc_budget;
-                let mut pe = t.sc_period_end;
-                while pe <= now { pe += t.sc_period; }
-                t.sc_period_end = pe;
             }
         }
         let c = cur();
@@ -283,6 +298,12 @@ pub fn sc_tick(now: u64) -> bool {
                 crate::object::sc_charge_consumed(t.sc_obj, 1);
             }
             if t.sc_period != 0 {
+                if t.sc_obj != 0 && crate::object::sc_live(t.sc_obj) {
+                    // Charge one tick into the SC refill queue (splits the head
+                    // and schedules the used part one period ahead, seL4
+                    // refill_budget_check).
+                    let _ = crate::object::sc_refill_charge(t.sc_obj, 1, now, 1);
+                }
                 if t.sc_remaining > 0 { t.sc_remaining -= 1; }
                 if t.sc_remaining == 0 {
                     need_resched = true;
@@ -301,6 +322,19 @@ pub fn sc_tick(now: u64) -> bool {
     }
     if let Some((tid, badge)) = timeout {
         crate::syscall::timeout_fault_pub(tid, badge);
+    }
+    // seL4 awaken: any postponed runnable thread whose refill has become ready
+    // is re-enqueued on its core's ready queue (it stays in RQ but was
+    // skipped by pick_next while postponed; ensure it is present and unparked).
+    {
+        let _l = crate::sync::SCHED.lock();
+        for i in 1..task_count() {
+            let t = task_mut(i);
+            if !is_runnable_state(t.state) || t.sc_obj == 0 || t.sc_period == 0 { continue; }
+            if crate::object::sc_thread_pickable(t.sc_obj, now) {
+                crate::sched::rq_enqueue_locked(i);
+            }
+        }
     }
     need_resched
 }

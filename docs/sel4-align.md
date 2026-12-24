@@ -54,7 +54,9 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
 - Root task memory: free RAM as power-of-two boot untypeds; platform MMIO as
   power-of-two device untypeds (4 KiB-granular slot windows are handed out as
   4 KiB device untypeds). The boot payload (`easyos_payload=pa:size` cmdline
-  or initrd archive) is described by the `EASY_BOOTINFO_PAYLOAD (0x1000)`
+  or initrd archive) is NOT a BootInfo extension; seL4 BootInfo has no payload
+  chunk. The root task ELF is the standard boot module / initrd; service
+  images and rootfs live on a virtio-blk disk. (Removed: `EASY_BOOTINFO_PAYLOAD (0x1000)`
   extra chunk with one Frame cap per page.
 - Device untypeds may only be retyped into Frames (or a child Untyped).
 
@@ -129,7 +131,7 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   untyped objects; a 32 MiB reserve is kept out of the root untyped.
 - Task/Entry side tables are global growable arrays rather than in-object
   storage; `Page_Map` auto-allocates intermediate page tables.
-- `easyos_payload` / `EASY_BOOTINFO_PAYLOAD` boot chunk (seL4-legal extra
+- (removed) `easyos_payload` / `EASY_BOOTINFO_PAYLOAD` boot chunk (seL4-legal extra
   BootInfo chunk, platform extension).
 - x86 VMM nested-KVM compatibility heuristics (guest MSR shadows, EFER/IA32e
   reconciliation, manual host STAR/GS restore) instead of MSR load lists.

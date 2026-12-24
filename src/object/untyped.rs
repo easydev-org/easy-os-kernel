@@ -179,8 +179,9 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                     // seL4 Arch_createObject(seL4_X86_VCPUObject): the VCPU
                     // object lives in 2^14 bytes carved from the untyped. The
                     // architectural state handle is created lazily by vmm.
-                    let h = crate::vmm::create().unwrap_or(0);
+                    let h = crate::vmm::create(base).unwrap_or(0);
                     let mut e = init_entry(ObjType::Vcpu, base, 0, true);
+                    e.frame = base;
                     e.frame_size = 1 << 14;
                     e.mmio_base = h;
                     let id = take_slot(e)?;

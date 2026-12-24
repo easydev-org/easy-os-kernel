@@ -77,3 +77,5 @@ pub fn inject_irq_mr0(_id: u64, _mr0: u64) -> Result<(), u64> { Err(crate::abi::
 pub fn ack_vppi(_id: u64, _irq: u64) -> Result<(), u64> { Err(crate::abi::SE_ILLEGAL_OPERATION) }
 
 pub fn clear_eptp(_id: u64) {}
+
+pub fn vcpu_valid(_id: u64) -> bool { false }

@@ -387,29 +387,6 @@ pub unsafe fn bootinfo_num_nodes() -> u64 { bi(BI_NUM_NODES) }
 /// `(start, end)` slot region helper.
 #[inline]
 pub unsafe fn bootinfo_region(idx: usize) -> (u64, u64) { (bi(idx), bi(idx + 1)) }
-/// Boot payload (manifest/archive/rootfs) granted as one Frame cap per page:
-/// returns `(first_cap_slot, page_count, byte_size)` or `None` when absent.
-#[inline]
-pub unsafe fn boot_payload() -> Option<(u64, u64, u64)> {
-    let extra_len = bi(BI_EXTRA_LEN) as usize;
-    if extra_len < BOOTINFO_HEADER_BYTES { return None; }
-    let base = (bootinfo_ptr() + BI_EXTRA_OFFSET as u64) as *const u64;
-    let mut off = 0usize;
-    while off + BOOTINFO_HEADER_BYTES <= extra_len {
-        let id = core::ptr::read_volatile(base.add(off / 8));
-        let len = core::ptr::read_volatile(base.add(off / 8 + 1)) as usize;
-        if len < BOOTINFO_HEADER_BYTES || off + len > extra_len { break; }
-        if id == EASY_BOOTINFO_PAYLOAD && len >= BOOTINFO_HEADER_BYTES + 24 {
-            let slot = core::ptr::read_volatile(base.add(off / 8 + 2));
-            let pages = core::ptr::read_volatile(base.add(off / 8 + 3));
-            let size = core::ptr::read_volatile(base.add(off / 8 + 4));
-            if slot != 0 && pages != 0 { return Some((slot, pages, size)); }
-        }
-        off += len;
-    }
-    None
-}
-
 /// `(paddr, size_bits, is_device)` of the n-th untyped descriptor.
 #[inline]
 pub unsafe fn bootinfo_untyped_desc(n: usize) -> (u64, u64, bool) {

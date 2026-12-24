@@ -48,6 +48,10 @@ pub const ST_INACTIVE: u8 = 6;
 /// next schedule. In this kernel synchrounous returns shortcut it, but fault
 /// replies use it explicitly so the scheduler re-enqueues the thread.
 pub const ST_RESTART: u8 = 7;
+/// seL4 ThreadState_RunningVM: the thread is executing a guest. Not runnable
+/// in the normal sense (it is already running); an async notification resumes
+/// it via `VMCheckBoundNotification` and returns the NOTIF VMEnter result.
+pub const ST_RUNNING_VM: u8 = 8;
 
 /// True when a thread state is schedulable (seL4 isRunnable/isSchedulable).
 #[inline]
@@ -628,8 +632,10 @@ fn rq_pop_locked(core: usize) -> usize {
             let mut found = false;
             for k in 0..n {
                 let t = rq[k];
-                let sc_blocked = t < tc && task(t).sc_period != 0 && task(t).sc_remaining == 0;
-                if sc_blocked { continue; }
+                // seL4 postpone: a thread whose SC head refill is not ready
+                // or has no budget stays postponed (release queue) until the
+                // next tick advances its refill.
+                if t < tc && sc_task_postponed(t, crate::clock::now()) { continue; }
                 if t < tc {
                     let dom = task(t).domain;
                     let cur_dom = { *SCHED_DOMAIN[c].get() };
@@ -651,7 +657,7 @@ fn rq_pop_locked(core: usize) -> usize {
     }
 }
 
-fn rq_enqueue_locked(tid: usize) {
+pub(crate) fn rq_enqueue_locked(tid: usize) {
     // pref_cpu == 0xff means "invalid/any CPU" (seL4 affinity): reset to the
     // current core instead of indexing rq[255] (B31).
     let p = task(tid).pref_cpu;
@@ -1033,6 +1039,17 @@ pub fn kill_task(tid: usize) -> bool {
     true
 }
 
+/// seL4 `refill_unblock_check`: called when a thread bound to a sporadic SC
+/// becomes runnable (e.g. Resume or IPC wake), advancing the SC head refill to
+/// now and merging overlapping replenishments.
+pub fn sc_unblock_check(tid: usize) {
+    if tid == 0 || tid >= task_count() { return; }
+    let sc = task_ref(tid).sc_obj;
+    if sc != 0 && crate::object::sc_live(sc) {
+        crate::object::sc_refill_unblock(sc, crate::clock::now());
+    }
+}
+
 pub fn resume_task(tid: usize) -> bool {
     if !valid_tid(tid) { return false; }
     let _l = crate::sync::SCHED.lock();
@@ -1051,7 +1068,10 @@ pub fn resume_task(tid: usize) -> bool {
     t.state = ST_RESTART;
     let sc_ok = t.sc_obj == 0 || !crate::object::sc_live(t.sc_obj)
         || crate::object::sc_released_for_tcb(t.sc_obj, tid);
-    if sc_ok { rq_enqueue_locked(tid); }
+    if sc_ok {
+        sc_unblock_check(tid);
+        rq_enqueue_locked(tid);
+    }
     true
 }
 
@@ -1315,12 +1335,22 @@ fn any_runnable() -> bool {
     false
 }
 
+/// True when a runnable thread must stay postponed because its tied SC's
+/// head refill is not ready (rTime > now) or lacks budget (seL4 refill_ready /
+/// refill_sufficient: release-queue/postpone state).
+fn sc_task_postponed(tid: usize, now: u64) -> bool {
+    let t = task(tid);
+    if t.sc_obj == 0 || t.sc_period == 0 { return false; }
+    if t.sc_remaining == 0 { return true; }
+    !crate::object::sc_thread_pickable(t.sc_obj, now)
+}
+
 fn any_pickable() -> bool {
+    let now = crate::clock::now();
     for i in 1..task_count() {
         let t = task(i);
         if !is_runnable_state(t.state) { continue; }
-        let blocked = t.sc_period != 0 && t.sc_remaining == 0;
-        if !blocked { return true; }
+        if !sc_task_postponed(i, now) { return true; }
     }
     false
 }

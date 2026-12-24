@@ -35,35 +35,30 @@ pub(crate) unsafe fn run() {
         check(ct == 1, "bootinfo_extra_bi_page_cap");
     }
 
-    // Boot payload: the kernel hands the root task the manifest/archive Frame
-    // caps (one per page) described in the EASY_BOOTINFO_PAYLOAD chunk.
+    // seL4 BootInfo has no boot-payload chunk: extra BootInfo chunks are only
+    // the standard platform chunks (ids 2/3/5 on x86, 6 on DT platforms).
     let xp = (arch::STARTUP_VA + BI_EXTRA_OFFSET as u64) as *const u64;
-    let mut pslot = 0u64;
-    let mut ppages = 0u64;
-    let mut psize = 0u64;
     let mut off = 0usize;
     // seL4 extraLen is the exact length of valid chunks: no zero-length
     // terminator entry; traversal must consume exactly extraLen bytes.
     let mut chunks = 0usize;
+    let mut no_payload_chunk = true;
     while off + 16 <= extra_len as usize {
         let id = *xp.add(off / 8);
         let len = *xp.add(off / 8 + 1) as usize;
         if len < 16 || off + len > extra_len as usize { break; }
-        if id == EASY_BOOTINFO_PAYLOAD && len >= 16 + 24 {
-            pslot = *xp.add(off / 8 + 2);
-            ppages = *xp.add(off / 8 + 3);
-            psize = *xp.add(off / 8 + 4);
-        }
+        if id != 2 && id != 3 && id != 5 && id != 6 { no_payload_chunk = false; }
         off += len;
         chunks += 1;
     }
+    check(no_payload_chunk, "bootinfo_no_payload_chunk");
     check(chunks >= 1 && off == extra_len as usize, "bootinfo_extra_chunks_exact");
     // The word after the last chunk must not be part of extraLen (no len=0 terminator).
     check(extra_len as usize % 8 == 0, "bootinfo_extra_len_aligned");
     // seL4 platform chunks are present on x86 (ACPI RSDP id 3 + TSC freq id 5).
     #[cfg(target_arch = "x86_64")]
     {
-        let mut seen_rsdp = false; let mut seen_tsc = false; let mut o2 = 0usize;
+        let mut seen_rsdp = false; let mut seen_tsc = false; let mut seen_mbmmap = false; let mut o2 = 0usize;
         while o2 + 16 <= extra_len as usize {
             let id = *xp.add(o2 / 8);
             let len = *xp.add(o2 / 8 + 1) as usize;
@@ -78,10 +73,16 @@ pub(crate) unsafe fn run() {
                 // seL4: header + one uint32_t TSC frequency
                 check(len == 16 + 4, "bootinfo_extra_tsc_freq_len");
             }
+            if id == 2 {
+                seen_mbmmap = true;
+                // seL4_X86_BootInfo_mmap_t: header + uint32 mmap_length + 50 packed entries (24 bytes each)
+                check(len >= 16 + 4 && (len - 16 - 4) / 24 <= 50 && len % 8 == 0, "bootinfo_extra_mbmmap_len");
+            }
             o2 += len;
         }
         check(seen_rsdp, "bootinfo_extra_acpi_rsdp");
         check(seen_tsc, "bootinfo_extra_tsc_freq");
+        check(seen_mbmmap, "bootinfo_extra_mbmmap");
     }
     // userImageFrames: the root task's image pages are exposed as Frame caps.
     let uif_s = bi(BI_USER_IMAGE_FRAMES);
@@ -129,22 +130,6 @@ pub(crate) unsafe fn run() {
     }
     // numNodes reflects the configured node count (>= online cores).
     check(bi(BI_NUM_NODES) >= 1, "bootinfo_num_nodes_cfg");
-    if pslot != 0 && ppages != 0 {
-        let cap_type = |slot: u64| -> u64 {
-            syscall_raw(SYS_DEBUG_CAP_IDENTIFY, slot, 0, [0; 4], 0, 0).cap
-        };
-        check(cap_type(pslot) == 1, "boot_payload_frame_cap");
-        check(psize > 0 && ppages == (psize + 0xfff) / 0x1000, "boot_payload_sizes");
-        // Map the first payload page read-only and read its first bytes.
-        let va = arch::FRESH_HUGE_VA + 0x20_0000;
-        let r = invoke_caps(pslot, page_map_label(), &[va, R_READ, 0], &[SELF_VSPACE]);
-        check(r == 0, "boot_payload_map");
-        if r == 0 {
-            let b0 = *(va as *const u8);
-            let _ = b0;
-            let _ = invoke0(pslot, page_unmap_label());
-        }
-    }
 
     // Initial CSpace slot cap types via DebugCapIdentify (CAP_REG returns the
     // seL4 cap type tag).

@@ -59,6 +59,15 @@ pub fn complete(src: u32) {
 }
 
 
+/// Configure the PLIC trigger type for `src`: QEMU's PLIC has fixed
+/// level-triggered behaviour; the register at 0x1000 + 4*src (trigger type) is
+/// only present in the PLIC spec v1.0.0 draft and is ignored by QEMU. Keep the
+/// call as the seL4 `setIRQTrigger` hook so the invocation behaves consistently.
+pub fn set_trigger(src: u32, _edge: bool) -> bool {
+    if src == 0 || src >= 1024 { return false; }
+    true
+}
+
 /// Disable source `src` for the current hart (seL4 IRQ clear/unroute).
 pub fn disable(src: u32) {
     if src == 0 || src >= 1024 { return; }

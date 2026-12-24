@@ -53,6 +53,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     // ---- M2a: parse PVH boot info / memory map ----
     serial::write_str("[mk] M2a: PVH boot info / memory map\n");
     let si = unsafe { &*(start_info as *const boot::HvmStartInfo) };
+    #[cfg(target_arch = "x86_64")]
+    crate::boot_task::set_pvh_start_info(start_info);
     let bootstrap_mod: Option<(u64, u64)> = boot::module(start_info, 0); // captured early (start_info low page is only identity-mapped before paging setup)
     serial::write_str("[mk]   hvm_start_info @ ");
     serial::write_hex(start_info);
@@ -202,9 +204,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                 serial::write_u64(size as u64);
                 serial::write_str("\n");
                 match crate::boot_task::spawn_root_task(paddr, size) {
-                    Some((t, archive)) => {
-                        let cmdline = boot::cmdline(start_info);
-                        if crate::boot_task::grant_root_caps(t, archive, cmdline, paddr, size) {
+                    Some(t) => {
+                        if crate::boot_task::grant_root_caps(t) {
                             sched::set_persistent();
                             sched::run();
                             serial::write_str("[mk] scheduler: all user tasks exited; halting\n");

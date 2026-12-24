@@ -311,7 +311,7 @@ pub fn vspace_unmap_range(vspace_id: u64, vaddr: u64, count: u64) -> u64 {
 }
 
 /// Find the Frame object id backed by physical page `phys` (if any).
-pub(crate) fn frame_id_by_phys(phys: u64) -> Option<u64> {
+pub fn frame_id_by_phys(phys: u64) -> Option<u64> {
     let f = phys & !0xfff;
      {
         for i in 0..objs().len() {

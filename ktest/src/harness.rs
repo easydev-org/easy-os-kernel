@@ -121,12 +121,22 @@ pub(crate) mod al {
     pub const ARM_PAGE_TABLE_UNMAP: u32 = 45;
     pub const ARM_PAGE_MAP: u32 = 46;
     pub const ARM_PAGE_UNMAP: u32 = 47;
+    pub const ARM_VSPACE_INVALIDATE_DATA: u32 = 40;
+    pub const ARM_PAGE_CLEAN_DATA: u32 = 48;
     pub const ARM_PAGE_GET_ADDRESS: u32 = 52;
-    pub const ARM_ASID_CONTROL_MAKE_POOL: u32 = 56;
-    pub const ARM_ASID_POOL_ASSIGN: u32 = 57;
+    pub const ARM_ASID_CONTROL_MAKE_POOL: u32 = 53;
+    pub const ARM_ASID_POOL_ASSIGN: u32 = 54;
+    pub const ARM_VCPU_SET_TCB: u32 = 55;
+    pub const ARM_VCPU_INJECT_IRQ: u32 = 56;
+    pub const ARM_VCPU_READ_REG: u32 = 57;
+    pub const ARM_VCPU_WRITE_REG: u32 = 58;
+    pub const ARM_VCPU_ACK_VPPI: u32 = 59;
     pub const ARM_IRQ_ISSUE_TRIGGER: u32 = 60;
     pub const ARM_IRQ_ISSUE_TRIGGER_CORE: u32 = 61;
     pub const ASID_POOL_ASSIGN: u32 = ARM_ASID_POOL_ASSIGN;
+    pub const ARM_VCPU: u64 = 12;
+    pub const ARM_PAGE_TABLE: u64 = 11;
+    pub const ARM_SMALL_PAGE: u64 = 9;
 }
 #[cfg(target_arch = "riscv64")]
 pub(crate) mod al {
@@ -257,7 +267,6 @@ pub(crate) const BI_SCHEDCONTROL: usize = 19;
 pub(crate) const BI_UNTYPED: usize = 21;
 pub(crate) const BI_UNTYPED_LIST: usize = 23;
 pub(crate) const BI_EXTRA_OFFSET: usize = 4096;
-pub(crate) const EASY_BOOTINFO_PAYLOAD: u64 = 0x1000;
 
 pub(crate) const TASK_UNUSED: u64 = 0;
 pub(crate) const TASK_RUNNABLE: u64 = 1;
@@ -719,7 +728,7 @@ pub(crate) unsafe fn new_thread(entry: u64) -> u64 {
     let idx = THREAD_STACK_NEXT & 7;
     THREAD_STACK_NEXT += 1;
     let base = (&raw mut THREAD_STACKS) as u64 + (idx as u64) * 8192;
-    let top = base + 8192 - 16;
+    let top = (base + 8192 - 16) & !15u64;
     // Each thread gets its own IPC buffer frame mapped at IPC_BUF_VA + idx*0x1000.
     let ipcbuf_frame = make_frame();
     if is_err(ipcbuf_frame) { return ipcbuf_frame; }

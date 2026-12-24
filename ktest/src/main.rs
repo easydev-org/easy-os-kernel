@@ -31,6 +31,7 @@ unsafe fn main() -> ! {
     tests::virt::run();
     tests::smp::run();
     tests::errno::run();
+    tests::audit::run();
     let failed = FAILED;
     if failed == 0 {
         put_str("KTEST_ALL_PASS\n");

@@ -238,7 +238,7 @@ accounting, per-core VMXON with reference counting on x86.
   of the root untyped; user-visible objects are still retyped from untyped.
 - `Page_Map` auto-allocates intermediate page tables (user may also map
   PageTable/PD/PDPT objects explicitly).
-- `easyos_payload`/`EASY_BOOTINFO_PAYLOAD` boot chunk (an extra BootInfo
+- (removed) `easyos_payload`/`EASY_BOOTINFO_PAYLOAD` boot chunk (an extra BootInfo
   chunk, allowed by seL4).
 - x86 VMM nested-KVM compatibility heuristics (guest MSR shadows, EFER/IA32e
   reconciliation, manual host MSR restore) instead of VM-entry/exit MSR

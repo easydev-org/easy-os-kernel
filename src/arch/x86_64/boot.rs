@@ -72,6 +72,26 @@ pub fn for_each_ram<F: FnMut(u64, u64)>(start_info: u64, mut f: F) -> usize {
     n
 }
 
+/// Iterate every PVH memory-map entry (RAM and non-RAM), calling
+/// `f(addr, size, ty)` with the multiboot memory type (1 = RAM).
+pub fn for_each_mmap<F: FnMut(u64, u64, u32)>(start_info: u64, mut f: F) -> usize {
+    if start_info == 0 { return 0; }
+    let si = unsafe { &*(start_info as *const HvmStartInfo) };
+    if si.magic != PVH_MAGIC || si.memmap_paddr == 0 { return 0; }
+    let entries = unsafe {
+        core::slice::from_raw_parts(
+            si.memmap_paddr as *const MemMapEntry,
+            si.memmap_entries as usize,
+        )
+    };
+    let mut n = 0;
+    for e in entries {
+        f(e.addr, e.size, e.ty);
+        n += 1;
+    }
+    n
+}
+
 /// The bootloader-supplied flattened device tree, if any. The x86 microvm/PVH
 /// boot protocol has no DTB (it uses ACPI + fixed MMIO windows), so this returns
 /// None here; on a device-tree platform (ARM/RISC-V) this would return the blob

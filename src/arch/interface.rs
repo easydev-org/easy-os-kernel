@@ -130,22 +130,28 @@ pub fn sanitise_register(reg: i32, v: u64) -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
         use crate::regs;
-        if reg == regs::FAULT_IP as i32 {
-            // canonical 48-bit address check (sign-extended)
+        // seL4 Mode_sanitiseRegister: FaultIP, NextIP, FS_BASE and GS_BASE
+        // must be canonical 48-bit addresses; non-canonical becomes 0.
+        if reg == regs::FAULT_IP as i32
+            || reg == regs::TLS_BASE
+            || reg == regs::GS_BASE
+        {
             let canon = ((v << 16) as i64) >> 16;
             return if canon as u64 == v { v } else { 0 };
         }
         if reg == regs::FLAGS as i32 {
-            // FLAGS: set arch high/low fixed bits, IF=1, TF=0, mask rest.
-            const FLAGS_MASK: u64 = 0x3f7f_d7ff | 0x200;
-            const FLAGS_HIGH: u64 = 0x2;
-            let mut f = v | FLAGS_HIGH | 0x200;
-            f &= !0x100;
+            // seL4 sanitiseRegister (x86): v |= FLAGS_HIGH; v &= ~FLAGS_LOW
+            // (bits 3,5); v |= FLAGS_IF; v &= ~FLAGS_TF; v &= FLAGS_MASK (12 bits).
+            const FLAGS_MASK: u64 = 0xfff;
+            const FLAGS_HIGH: u64 = 1 << 1;
+            const FLAGS_LOW: u64 = (1 << 3) | (1 << 5);
+            const FLAGS_IF: u64 = 1 << 9;
+            const FLAGS_TF: u64 = 1 << 8;
+            let mut f = v | FLAGS_HIGH;
+            f &= !FLAGS_LOW;
+            f |= FLAGS_IF;
+            f &= !FLAGS_TF;
             return f & FLAGS_MASK;
-        }
-        if reg == regs::TLS_BASE {
-            let canon = ((v << 16) as i64) >> 16;
-            return if canon as u64 == v { v } else { 0 };
         }
         v
     }

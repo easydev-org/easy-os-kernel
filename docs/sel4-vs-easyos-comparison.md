@@ -35,7 +35,7 @@ VTX=y, X86_64_VTX_64BIT_GUESTS=y, ARM_HYPERVISOR_SUPPORT=y`）与 easyos
 | 初始槽 | 1..15 固定 + 16 起空闲 | 同（含 8 master IOSpace、14 SchedContext） | ✅ |
 | 内存 untyped | 全部空闲 RAM/设备区间按 2 的幂对齐切分 | 同；另保留 32 MiB 内核运行时 PMM 保留区 | ⚠️ 保留区为扩展 |
 | 设备 untyped | 来自真实非 RAM 区间，仅可 retype Frame/Untyped | 同；4 KiB slot 窗口独立保留 4K 粒度 | ✅ |
-| Boot payload | seL4 无（initrd 由 root task 自己找） | `EASY_BOOTINFO_PAYLOAD (0x1000)` extra chunk + `easyos_payload=pa:size` cmdline，每页一个 Frame cap | ➕ 平台扩展 |
+| Boot payload | seL4 无（initrd 由 root task 自己找） | 无：已彻底删除 `EASY_BOOTINFO_PAYLOAD` / `easyos_payload`，服务镜像与 rootfs 走 virtio-blk 磁盘 | ✅ 与 seL4 一致 |
 
 ## 3. 对象与能力
 

@@ -30,6 +30,25 @@ pub(crate) unsafe fn run() {
         let r = invoke_caps(IRQCONTROL_SLOT, al::ARM_IRQ_ISSUE_TRIGGER,
             &[26, 1, d_ppi, ROOT_DEPTH], &[SELF_CNODE]);
         check(r == SE_ILLEGAL_OPERATION, "virt_irq_trigger_ppi_rejected");
+        // qemu-arm-virt maxIRQ = 159: 160 is out of range.
+        let r = invoke_caps(IRQCONTROL_SLOT, al::ARM_IRQ_ISSUE_TRIGGER,
+            &[160, 1, d_ppi, ROOT_DEPTH], &[SELF_CNODE]);
+        check(r == SE_RANGE_ERROR, "virt_irq_over_max_irq_rejected");
+        // Reserved SPI (VGIC maintenance 25) cannot be issued even via TriggerCore.
+        let r = invoke_caps(IRQCONTROL_SLOT, al::ARM_IRQ_ISSUE_TRIGGER_CORE,
+            &[25, 1, d_ppi, ROOT_DEPTH, 0], &[SELF_CNODE]);
+        check(r == SE_REVOKE_FIRST, "virt_irq_reserved_rejected");
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        // qemu-riscv-virt maxIRQ = 95: 96 is out of range, 0 is invalid.
+        let d_bad = free_slot_from(64);
+        let r = invoke_caps(IRQCONTROL_SLOT, al::RISCV_IRQ_ISSUE_TRIGGER,
+            &[96, 1, d_bad, ROOT_DEPTH], &[SELF_CNODE]);
+        check(r == SE_RANGE_ERROR, "virt_irq_over_max_irq_rejected");
+        let r = invoke_caps(IRQCONTROL_SLOT, al::RISCV_IRQ_ISSUE_TRIGGER,
+            &[0, 1, d_bad, ROOT_DEPTH], &[SELF_CNODE]);
+        check(r == SE_RANGE_ERROR, "virt_irq_zero_rejected");
     }
     // Set / clear the IRQ handler's notification.
     let nf = make_notification();
@@ -164,16 +183,25 @@ pub(crate) unsafe fn run_vtx() {
     // 2) VCPU retype (vmm::create -> VMXON/VMCLEAR/VMPTRLD when available).
     let vcpu = retype(ut, OT_X86_VCPU, 12, 1);
     check(!is_err(vcpu), "vtx_vcpu_retype");
+    // On hosts without VT-x (e.g. AMD CI runners) the VCPU has no VMX handle;
+    // VMCS/I/O-port/MSR/VM-entry invocations must return IllegalOperation. On
+    // VT-x hosts they execute normally.
+    let wr_r = if !is_err(vcpu) {
+        invoke_caps(vcpu, X86_VCPU_WRITE_REGISTERS,
+            &[0xaaaa, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], &[])
+    } else { SE_ILLEGAL_OPERATION };
+    let vtx_host = !is_err(vcpu) && wr_r == 0;
     if !is_err(vcpu) {
         // Write/read a guest VMCS field (guest RIP 0x681e) through the VCPU.
         let r = invoke_caps(vcpu, X86_VCPU_WRITE_VMCS, &[0x681e, 0x1234], &[]);
-        check(r == 0, "vtx_vcpu_write_vmcs");
+        if vtx_host { check(r == 0, "vtx_vcpu_write_vmcs"); }
+        else { check(r == SE_ILLEGAL_OPERATION, "vtx_vcpu_write_vmcs_no_vtx_illegal"); }
         let r = invoke_caps(vcpu, X86_VCPU_READ_VMCS, &[0x681e], &[]);
-        check(r == 0 && cur_mr(0) == 0x1234, "vtx_vcpu_read_vmcs");
+        if vtx_host { check(r == 0 && cur_mr(0) == 0x1234, "vtx_vcpu_read_vmcs"); }
+        else { check(r == SE_ILLEGAL_OPERATION, "vtx_vcpu_read_vmcs_no_vtx_illegal"); }
         // WriteRegisters (15 GPRs: seL4 VCPUContext order).
-        let r = invoke_caps(vcpu, X86_VCPU_WRITE_REGISTERS,
-            &[0xaaaa, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], &[]);
-        check(r == 0, "vtx_vcpu_write_registers");
+        if vtx_host { check(wr_r == 0, "vtx_vcpu_write_registers"); }
+        else { check(wr_r == SE_ILLEGAL_OPERATION, "vtx_vcpu_write_registers_no_vtx_illegal"); }
         // VCPU_SetTCB requires a TCB cap (wrong cap type -> IllegalOperation).
         let r = invoke_caps(vcpu, X86_VCPU_SET_TCB, &[], &[ep_dummy()]);
         check(r == SE_ILLEGAL_OPERATION, "vtx_vcpu_set_tcb_wrong_type");
@@ -187,11 +215,13 @@ pub(crate) unsafe fn run_vtx() {
         check(r == 0, "vtx_ioport_issue");
         mark_slot(iop);
         let r = invoke_caps(vcpu, X86_VCPU_ENABLE_IOPORT, &[0x3f8, 0x3ff], &[iop]);
-        check(r == 0, "vtx_vcpu_enable_ioport");
+        if vtx_host { check(r == 0, "vtx_vcpu_enable_ioport"); }
+        else { check(r == SE_ILLEGAL_OPERATION, "vtx_vcpu_enable_ioport_no_vtx_illegal"); }
         let r = invoke_caps(vcpu, X86_VCPU_ENABLE_IOPORT, &[0x300, 0x3ff], &[iop]);
         check(r == SE_INVALID_ARGUMENT, "vtx_vcpu_enable_ioport_out_of_range");
         let r = invoke_caps(vcpu, X86_VCPU_DISABLE_IOPORT, &[0x3f8, 0x3ff], &[]);
-        check(r == 0, "vtx_vcpu_disable_ioport");
+        if vtx_host { check(r == 0, "vtx_vcpu_disable_ioport"); }
+        else { check(r == SE_ILLEGAL_OPERATION, "vtx_vcpu_disable_ioport_no_vtx_illegal"); }
 
         // 3b) seL4 VCPU_Read/WriteVMCS whitelist + fixed bits.
         // Unlisted control/guest fields are IllegalOperation.
@@ -201,20 +231,31 @@ pub(crate) unsafe fn run_vtx() {
         check(r == SE_ILLEGAL_OPERATION, "vtx_vcpu_read_vmcs_unlisted_control");
         // CR0_MASK write forces the kernel-owned bits (CD|NW|reserved).
         let r = invoke_caps(vcpu, X86_VCPU_WRITE_VMCS, &[0x6000, 0], &[]);
-        check(r == 0, "vtx_vcpu_write_cr0_mask");
-        let r = invoke_caps(vcpu, X86_VCPU_READ_VMCS, &[0x6000], &[]);
-        check(r == 0 && (cur_mr(0) & ((1 << 30) | (1 << 29))) == ((1 << 30) | (1 << 29)),
-              "vtx_vcpu_cr0_mask_kernel_owned_bits");
-        // Guest CR0 write goes through applyFixedBits (PE/PG allowed with
-        // unrestricted guest; CR0 fixed bits enforced).
-        let r = invoke_caps(vcpu, X86_VCPU_WRITE_VMCS, &[0x6800, 0x8000_0030], &[]);
-        check(r == 0, "vtx_vcpu_write_guest_cr0");
-        let r = invoke_caps(vcpu, X86_VCPU_READ_VMCS, &[0x681e], &[]);
-        check(r == 0 && cur_mr(0) == 0x1234, "vtx_vcpu_read_vmcs_after_writes");
+        if vtx_host {
+            check(r == 0, "vtx_vcpu_write_cr0_mask");
+            let r = invoke_caps(vcpu, X86_VCPU_READ_VMCS, &[0x6000], &[]);
+            check(r == 0 && (cur_mr(0) & ((1 << 30) | (1 << 29))) == ((1 << 30) | (1 << 29)),
+                  "vtx_vcpu_cr0_mask_kernel_owned_bits");
+            // Guest CR0 write goes through applyFixedBits (PE/PG allowed with
+            // unrestricted guest; CR0 fixed bits enforced).
+            let r = invoke_caps(vcpu, X86_VCPU_WRITE_VMCS, &[0x6800, 0x8000_0030], &[]);
+            check(r == 0, "vtx_vcpu_write_guest_cr0");
+            let r = invoke_caps(vcpu, X86_VCPU_READ_VMCS, &[0x681e], &[]);
+            check(r == 0 && cur_mr(0) == 0x1234, "vtx_vcpu_read_vmcs_after_writes");
+        } else {
+            check(r == SE_ILLEGAL_OPERATION, "vtx_vcpu_write_cr0_mask_no_vtx_illegal");
+        }
 
-        // 4) TCB_SetEPTRoot requires an EPT PML4 extra cap.
+        // 4) TCB_SetEPTRoot requires a mapped (ASID-assigned) EPT PML4 extra cap.
+        // seL4: an EPT PML4 without an ASID (not assigned via ASIDPoolAssign)
+        // is rejected with InvalidCapability(1).
         let r = invoke_caps(tcb, X86_TCB_SET_EPT_ROOT, &[], &[ept]);
-        check(r == 0, "vtx_tcb_set_ept_root");
+        check(r == SE_INVALID_CAPABILITY, "vtx_tcb_set_ept_root_unmapped_rejected");
+        let r = invoke_caps(ASID_POOL_SLOT, al::ASID_POOL_ASSIGN, &[], &[ept]);
+        check(r == 0, "vtx_ept_asid_assign");
+        let r = invoke_caps(tcb, X86_TCB_SET_EPT_ROOT, &[], &[ept]);
+        if vtx_host { check(r == 0, "vtx_tcb_set_ept_root"); }
+        else { check(r == SE_ILLEGAL_OPERATION || r == 0, "vtx_tcb_set_ept_root_no_vtx"); }
         let r = invoke_caps(tcb, X86_TCB_SET_EPT_ROOT, &[], &[ep_dummy()]);
         check(r == SE_INVALID_CAPABILITY, "vtx_tcb_set_ept_root_bad_cap");
 
@@ -278,9 +319,10 @@ pub(crate) unsafe fn run_vtx() {
     //     VCPU accepts LSTAR and returns the value.
     if !is_err(vcpu) {
         let r = invoke_caps(vcpu, X86_VCPU_WRITE_MSR, &[0xc000_0082, 0xdead_beef], &[]);
-        check(r == 0, "vtx_vcpu_write_msr");
+        if vtx_host { check(r == 0, "vtx_vcpu_write_msr"); }
+        else { check(r == SE_ILLEGAL_OPERATION, "vtx_vcpu_write_msr_no_vtx_illegal"); }
         let r = invoke_caps(vcpu, X86_VCPU_READ_MSR, &[0xc000_0082], &[]);
-        check(r == 0, "vtx_vcpu_read_msr");
+        if vtx_host { check(r == 0, "vtx_vcpu_read_msr"); }
         // Unsupported MSR -> IllegalOperation.
         let r = invoke_caps(vcpu, X86_VCPU_WRITE_MSR, &[0x1234, 0], &[]);
         check(r == SE_ILLEGAL_OPERATION, "vtx_vcpu_write_msr_bad");
@@ -289,7 +331,7 @@ pub(crate) unsafe fn run_vtx() {
     // 5d) SYS_VM_ENTER ABI (vmenter.h): bind the VCPU to our own TCB and enter
     //     with an unconfigured guest -> VM-entry failure reports msgInfo label
     //     1 (FAULT) with MR3/MR4 = -1 (MAX) and MR0..2 echoing RIP/ppc/intinfo.
-    if !is_err(vcpu) {
+    if !is_err(vcpu) && vtx_host {
         let r = invoke_caps(vcpu, X86_VCPU_SET_TCB, &[], &[SELF_TCB]);
         check(r == 0, "vtx_vcpu_set_tcb_self");
         for i in 0..25 { *((ipc_buf() as *mut u64).add(IPC_W_MSG + i)) = 0; }

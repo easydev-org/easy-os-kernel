@@ -95,11 +95,27 @@ pub fn dtb_info() -> Option<(u64, u64)> {
 /// Non-RAM MMIO ranges discovered (DT platforms: the discovered device windows;
 /// the GIC/UART/platform windows are additionally carved by the boot loader).
 pub fn device_ranges(out: &mut [(u64, u64); 8]) -> usize {
+    // seL4 create_untypeds covers ALL non-RAM platform MMIO, not only the
+    // virtio windows: add the qemu-arm-virt GIC distributor/CPU interface/
+    // redistributor and PL011 UART windows so ring 3 can obtain Device caps
+    // for the interrupt controller and console.
+    const PLATFORM_MMIO: [(u64, u64); 4] = [
+        (0x0800_0000, 0x0001_0000), // GICD (GICv2 4K / GICv3 64K)
+        (0x0801_0000, 0x0001_0000), // GICC (GICv2 CPU interface)
+        (0x080a_0000, 0x0020_0000), // GICR (GICv3 redistributors, 2 cores)
+        (0x0900_0000, 0x0000_1000), // PL011 UART
+    ];
     unsafe {
-        let n = (*NSLOTS.get()).min(out.len());
+        let mut n = (*NSLOTS.get()).min(out.len());
         for i in 0..n {
             let s = (*SLOTS.get())[i];
             out[i] = (s.0 & !0xfff, (s.1 + 0xfff) & !0xfff);
+        }
+        for &(b, l) in PLATFORM_MMIO.iter() {
+            if n >= out.len() { break; }
+            let mut dup = false;
+            for k in 0..n { if out[k].0 == b { dup = true; break; } }
+            if !dup { out[n] = (b, l); n += 1; }
         }
         n
     }

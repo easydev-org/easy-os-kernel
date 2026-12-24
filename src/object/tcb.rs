@@ -296,19 +296,28 @@ pub fn sc_configure_refills(sc_id: u64, budget: u64, period: u64, max_refills: u
     match idx(sc_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
             let e = &mut (*objs())[i];
+            // seL4 round-robin: budget == period is stored as period 0.
+            let period = if period != 0 && budget == period { 0 } else { period };
             e.sc_budget = budget;
             e.sc_period = period;
-            let cap = max_refills.max(2) as usize;
+            let cap = (max_refills.max(2) as usize).min(MAX_SC_REFILL);
             e.sc_max_refills = cap as u8;
-            let n = if period == 0 { 2 } else { cap.min(MAX_SC_REFILL) };
-            // seL4 refill_new: every slot in the refill queue carries the same
-            // (budget, period); round-robin adds an empty accounting tail.
-            e.sc_refill[0] = (budget, period);
-            for k in 1..n {
-                e.sc_refill[k] = if period == 0 && k == 1 { (0, 0) } else { (budget, period) };
+            e.sc_refill_max = cap as u8;
+            // seL4 refill_new: head = tail = 0; head = { now, budget };
+            // round-robin (period == 0) appends an empty accounting tail.
+            let now = crate::clock::now();
+            for k in 0..MAX_SC_REFILL { e.sc_refill[k] = (0, 0); }
+            e.sc_refill[0] = (now, budget);
+            if period == 0 && cap >= 2 {
+                e.sc_refill[1] = (now, 0);
+                e.sc_refill_head = 0;
+                e.sc_refill_tail = 1;
+                e.sc_refill_n = 2;
+            } else {
+                e.sc_refill_head = 0;
+                e.sc_refill_tail = 0;
+                e.sc_refill_n = 1;
             }
-            for k in n..MAX_SC_REFILL { e.sc_refill[k] = (0, 0); }
-            e.sc_refill_n = n as u8;
             true
         }
         _ => false,
@@ -352,6 +361,293 @@ pub fn sc_refills(sc_id: u64) -> Option<([(u64, u64); MAX_SC_REFILL], usize)> {
         _ => None,
     }
 }
+
+// ---- seL4 sporadic refill queue (src/kernel/sporadic.c) ----
+// Each slot is (rTime, rAmount); the queue is a circular buffer indexed by
+// scRefillHead/Tail with capacity scRefillMax.
+
+#[inline]
+fn refill_next(max: usize, idx: usize) -> usize { if idx + 1 >= max { 0 } else { idx + 1 } }
+
+fn refill_index(e: &Entry, idx: usize) -> (u64, u64) {
+    if idx < MAX_SC_REFILL { e.sc_refill[idx] } else { (0, 0) }
+}
+
+fn refill_size(e: &Entry) -> usize {
+    let (h, t, m) = (e.sc_refill_head as usize, e.sc_refill_tail as usize, e.sc_refill_max as usize);
+    if m == 0 { return 0; }
+    if h <= t { t - h + 1 } else { t + 1 + (m - h) }
+}
+
+fn refill_head_val(e: &Entry) -> (u64, u64) { refill_index(e, e.sc_refill_head as usize) }
+fn refill_tail_val(e: &Entry) -> (u64, u64) { refill_index(e, e.sc_refill_tail as usize) }
+
+fn refill_set(e: &mut Entry, idx: usize, v: (u64, u64)) {
+    if idx < MAX_SC_REFILL { e.sc_refill[idx] = v; }
+}
+
+fn refill_add_tail(e: &mut Entry, v: (u64, u64)) {
+    let m = e.sc_refill_max as usize;
+    if m == 0 { return; }
+    let nt = refill_next(m, e.sc_refill_tail as usize);
+    e.sc_refill_tail = nt as u8;
+    refill_set(e, nt, v);
+    let sz = refill_size(e);
+    e.sc_refill_n = sz as u8;
+}
+
+fn refill_pop_head(e: &mut Entry) -> (u64, u64) {
+    let m = e.sc_refill_max as usize;
+    let v = refill_head_val(e);
+    e.sc_refill_head = refill_next(m, e.sc_refill_head as usize) as u8;
+    let sz = refill_size(e);
+    e.sc_refill_n = sz as u8;
+    v
+}
+
+/// Scheduler integration: read the head refill (rTime, rAmount) for an SC.
+pub fn sc_refill_head(sc_id: u64) -> Option<(u64, u64)> {
+    match idx(sc_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
+            let e = &(*objs())[i];
+            if e.sc_refill_max == 0 { None } else { Some(refill_head_val(e)) }
+        }
+        _ => None,
+    }
+}
+
+/// Scheduler integration: when the current refill period has elapsed, advance
+/// the circular queue to the next refill and return its (rTime, rAmount).
+pub fn sc_refill_advance(sc_id: u64, now: u64) -> Option<(u64, u64)> {
+    match idx(sc_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
+            unsafe {
+                let e = &mut (*objs())[i];
+                if e.sc_refill_max == 0 { return None; }
+                // Round-robin (period 0): the head refill is always available;
+                // the empty tail only accounts for used time.
+                if e.sc_period == 0 {
+                    return Some(refill_head_val(e));
+                }
+                let mut guard = 0;
+                while refill_size(e) > 1 && guard < MAX_SC_REFILL {
+                    let h = refill_head_val(e);
+                    if h.0 > now { break; }
+                    // Advance to the next refill when the next one is due.
+                    let next_idx = refill_next(e.sc_refill_max as usize, e.sc_refill_head as usize);
+                    let next = refill_index(e, next_idx);
+                    if next.0 <= now {
+                        let _ = refill_pop_head(e);
+                    } else { break; }
+                    guard += 1;
+                }
+                let h = refill_head_val(e);
+                if h.0 < now && e.sc_period != 0 {
+                    // keep head activation in the past/now window
+                }
+                Some(h)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Period of the SC (0 = round-robin).
+pub fn sc_sporadic_period(sc_id: u64) -> u64 {
+    match idx(sc_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].sc_period,
+        _ => 0,
+    }
+}
+
+/// seL4 `refill_ready` + `refill_sufficient`: whether a thread bound to this
+/// SC is currently schedulable/pickable (head refill ready and has budget).
+pub fn sc_thread_pickable(sc_id: u64, now: u64) -> bool {
+    match idx(sc_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
+            let e = &(*objs())[i];
+            if e.sc_refill_max == 0 { return false; }
+            let h = refill_head_val(e);
+            // Round-robin (period == 0) is always ready with its head budget.
+            if e.sc_period == 0 { return h.1 > 0 || e.sc_budget > 0; }
+            h.0 <= now && h.1 > 0
+        }
+        _ => true,
+    }
+}
+
+/// seL4 `sc_refill_ready`: head refill is eligible (rTime <= now).
+pub fn sc_refill_ready(sc_id: u64, now: u64) -> bool {
+    match idx(sc_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
+            let e = &(*objs())[i];
+            if e.sc_refill_max == 0 { return false; }
+            let h = refill_head_val(e);
+            h.0 <= now
+        }
+        _ => false,
+    }
+}
+
+/// seL4 `refill_ready`/`refill_sufficient(usage=0)`: head has budget left.
+pub fn sc_refill_sufficient(sc_id: u64) -> bool {
+    match idx(sc_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
+            let e = &(*objs())[i];
+            if e.sc_refill_max == 0 { return false; }
+            let h = refill_head_val(e);
+            h.1 >= 1
+        }
+        _ => false,
+    }
+}
+
+/// seL4 `refill_unblock_check`: if the SC is released, advance the head's
+/// activation time to now and merge overlapping replenishments.
+pub fn sc_refill_unblock(sc_id: u64, now: u64) {
+    if let Some(i) = idx(sc_id) {
+        if !(*objs())[i].live || (*objs())[i].ty != ObjType::SchedContext { return; }
+        unsafe {
+            let e = &mut (*objs())[i];
+            if e.sc_period == 0 || e.sc_refill_max == 0 { return; }
+            let h = refill_head_val(e);
+            if h.0 <= now {
+                refill_set(e, e.sc_refill_head as usize, (now, h.1));
+                while refill_size(e) > 1 {
+                    let head = refill_head_val(e);
+                    let next_idx = refill_next(e.sc_refill_max as usize, e.sc_refill_head as usize);
+                    let next = refill_index(e, next_idx);
+                    if next.0 <= head.0 + head.1 {
+                        let old = refill_pop_head(e);
+                        let nh = refill_head_val(e);
+                        refill_set(e, e.sc_refill_head as usize, (old.0, old.1 + nh.1));
+                    } else { break; }
+                }
+            }
+        }
+    }
+}
+
+/// seL4 `refill_update(new_period, new_budget, new_max_refills)` on an active
+/// SC preserving the sliding-window constraint (head preserved, truncated to
+/// one refill, then remainder scheduled one period in the future).
+pub fn sc_refill_update(sc_id: u64, budget: u64, period: u64, max_refills: u8, now: u64) -> bool {
+    match idx(sc_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext && (*objs())[i].sc_refill_max > 0 => {
+            unsafe {
+                let e = &mut (*objs())[i];
+                let cap = (max_refills.max(2) as usize).min(MAX_SC_REFILL);
+                let mut head = refill_head_val(e);
+                e.sc_budget = budget;
+                e.sc_period = period;
+                e.sc_max_refills = cap as u8;
+                e.sc_refill_max = cap as u8;
+                e.sc_refill_head = 0;
+                e.sc_refill_tail = 0;
+                e.sc_refill_n = 1;
+                for k in 0..MAX_SC_REFILL { if k != 0 { e.sc_refill[k] = (0, 0); } }
+                if head.0 <= now { head.0 = now; }
+                if head.1 >= budget {
+                    head.1 = budget;
+                    e.sc_refill[0] = head;
+                    if period == 0 && cap >= 2 {
+                        e.sc_refill[1] = (head.0, 0);
+                        e.sc_refill_tail = 1;
+                        e.sc_refill_n = 2;
+                    }
+                } else {
+                    e.sc_refill[0] = head;
+                    let rest = (head.0.saturating_add(period), budget - head.1);
+                    e.sc_refill_tail = 1;
+                    e.sc_refill[1] = rest;
+                    e.sc_refill_n = 2;
+                }
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
+/// seL4 `refill_budget_check(usage)`: charge `usage` ticks to the SC's head
+/// refill: split the head (advance rTime by usage, schedule the used part one
+/// period later merging into the tail), handle overrun by rotating fully
+/// consumed heads, and merge until the head holds the minimum budget.
+pub fn sc_refill_charge(sc_id: u64, usage: u64, now: u64, min_budget: u64) -> bool {
+    let Some(i) = idx(sc_id) else { return false };
+    if !(*objs())[i].live || (*objs())[i].ty != ObjType::SchedContext { return false; }
+    unsafe {
+        let e = &mut (*objs())[i];
+        if e.sc_refill_max == 0 { return false; }
+        if e.sc_period == 0 {
+            // Round-robin: consume from the head; the empty tail accounts for
+            // used time in seL4; when the head reaches MIN_BUDGET the head and
+            // tail swap (always-ready refill replenished).
+            let h = refill_head_val(e);
+            let amt = h.1.saturating_sub(usage);
+            refill_set(e, e.sc_refill_head as usize, (h.0, amt));
+            if amt < min_budget {
+                refill_set(e, e.sc_refill_head as usize, (h.0, h.1.max(1)));
+            }
+            return true;
+        }
+        let m = e.sc_refill_max as usize;
+        let mut left = usage;
+        // handle_overrun: fully consume heads while usage covers the head.
+        let mut guard = 0;
+        while refill_size(e) > 0 && guard < MAX_SC_REFILL * 2 {
+            guard += 1;
+            let h = refill_head_val(e);
+            if h.1 > left { break; }
+            if h.1 == 0 {
+                if refill_size(e) > 1 { let _ = refill_pop_head(e); continue; }
+                break;
+            }
+            if refill_size(e) == 1 {
+                refill_set(e, 0, (h.0.saturating_add(e.sc_period), h.1));
+                left = left.saturating_sub(h.1);
+                break;
+            }
+            let old = refill_pop_head(e);
+            left = left.saturating_sub(old.1);
+            // schedule_used(old with rTime + period)
+            schedule_used(e, (old.0.saturating_add(e.sc_period), old.1));
+        }
+        let h = refill_head_val(e);
+        if left > 0 && h.1 > left {
+            let used = (h.0.saturating_add(e.sc_period), left);
+            refill_set(e, e.sc_refill_head as usize, (h.0.saturating_add(left), h.1 - left));
+            schedule_used(e, used);
+        }
+        // Ensure head has at least min_budget by merging non-overlapping next.
+        while refill_size(e) > 1 {
+            let h = refill_head_val(e);
+            if h.1 >= min_budget { break; }
+            let old = refill_pop_head(e);
+            let nh = refill_head_val(e);
+            refill_set(e, e.sc_refill_head as usize, (nh.0.saturating_sub(old.1), nh.1 + old.1));
+        }
+        let _ = (m, now);
+        true
+    }
+}
+
+fn schedule_used(e: &mut Entry, new: (u64, u64)) {
+    let m = e.sc_refill_max as usize;
+    if m == 0 { return; }
+    let tail = refill_tail_val(e);
+    if tail.0.saturating_add(tail.1) >= new.0 {
+        // Merge overlapping/adjacent refill into tail.
+        refill_set(e, e.sc_refill_tail as usize, (tail.0, tail.1 + new.1));
+    } else if refill_size(e) < m {
+        refill_add_tail(e, new);
+    } else {
+        // Delay existing tail to merge (keeps total budget).
+        refill_set(e, e.sc_refill_tail as usize, (new.0.saturating_sub(tail.1), tail.1 + new.1));
+    }
+}
+
+/// snip: keep sc_refills / refill times compatible with scheduler mirror.
 
 pub fn sc_live(sc_id: u64) -> bool {
     match idx(sc_id) {
@@ -1014,34 +1310,17 @@ pub fn sc_complete_yield_to(sc_id: u64) {
 /// seL4 `sc_released`: the SC is active (has a refill ready) so it can be bound
 /// to a blocked TCB. A configured SC with a budget is considered released.
 pub fn sc_released(sc_id: u64) -> bool {
-    match idx(sc_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
-            (*objs())[i].sc_budget != 0
-        }
-        _ => false,
-    }
+    sc_released_for_tcb(sc_id, 0)
 }
 
 /// seL4 `refill_update(period, budget, max_refills)`: update an active SC's
 /// period/budget/max_refills while preserving its current refill list/phase.
 pub fn sc_update_refill_params(sc_id: u64, budget: u64, period: u64, max_refills: u8) -> bool {
+    let now = crate::clock::now();
+    if sc_refill_update(sc_id, budget, period, max_refills, now) { return true; }
     match idx(sc_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
-            let e = &mut (*objs())[i];
-            e.sc_budget = budget;
-            e.sc_period = period;
-            let cap = max_refills.max(2) as usize;
-            if e.sc_refill_n as usize > cap { e.sc_refill_n = cap as u8; }
-            e.sc_max_refills = cap as u8;
-            // Keep at least the head refill's budget/period coherent.
-            if e.sc_refill_n > 0 {
-                e.sc_refill[0].0 = budget;
-                e.sc_refill[0].1 = period;
-            } else {
-                e.sc_refill[0] = (budget, period);
-                e.sc_refill_n = 1;
-            }
-            true
+            sc_configure_refills(sc_id, budget, period, max_refills)
         }
         _ => false,
     }
@@ -1065,11 +1344,16 @@ pub fn sc_core(sc_id: u64) -> u64 {
 /// seL4 `sc_released(sc)` evaluated for the TCB currently attached to `sc_id`:
 /// the SC is schedulable (has budget) and its head refill has remaining budget.
 pub fn sc_released_for_tcb(sc_id: u64, tid: usize) -> bool {
-    let (b, _) = match sc_config(sc_id) { Some(v) => v, None => return false };
-    if b == 0 { return false; }
-    if tid != 0 && tid < crate::sched::task_count() {
-        let t = crate::sched::task_ref(tid);
-        if t.sc_obj == sc_id { return t.sc_remaining > 0; }
+    let _ = tid;
+    match idx(sc_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
+            let e = &(*objs())[i];
+            if e.sc_refill_max == 0 { return false; }
+            let h = refill_head_val(e);
+            // seL4 sc_released: refill_ready (head rTime <= now) and sufficient
+            // (head has at least MIN_BUDGET); round-robin is always ready.
+            if e.sc_period == 0 { h.1 > 0 || e.sc_budget > 0 } else { h.0 <= crate::clock::now() && h.1 > 0 }
+        }
+        _ => false,
     }
-    true
 }

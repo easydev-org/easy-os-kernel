@@ -385,6 +385,48 @@ pub fn attach_table(root: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
     }
 }
 
+/// seL4 `RISCVPageTableMap`: install `child_pa` at whatever level
+/// `lookupPTSlot` chooses for `vaddr` (L1 table in the root, or L0 table in an
+/// existing L1). Returns the installed level (1 or 2), or None if the target
+/// slot is already occupied or a leaf blocks the walk.
+pub fn attach_table_auto(root: u64, vaddr: u64, child_pa: u64) -> Option<u64> {
+    if root == 0 || child_pa == 0 || child_pa & 0xfff != 0 { return None; }
+    let i2 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 21) & 0x1ff) as usize;
+    unsafe {
+        let e2 = read_entry(root, i2);
+        if e2 & V == 0 {
+            write_entry(root, i2, (pte_ppn(child_pa) << 10) | V);
+            core::arch::asm!("sfence.vma", options(nomem, nostack));
+            return Some(1);
+        }
+        if e2 & (R | W | X) != 0 { return None; } // 1 GiB leaf blocks the walk
+        let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+        if read_entry(l1, i1) & V != 0 { return None; }
+        write_entry(l1, i1, (pte_ppn(child_pa) << 10) | V);
+        core::arch::asm!("sfence.vma", options(nomem, nostack));
+        Some(2)
+    }
+}
+
+/// Remove PageTable page `child_pa` from wherever it is installed under the
+/// riscv Sv39 root for `vaddr` (L1 in root or L0 in an L1 table).
+pub fn detach_table_auto(root: u64, vaddr: u64, child_pa: u64) -> bool {
+    if root == 0 || child_pa == 0 { return false; }
+    let i2 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 21) & 0x1ff) as usize;
+    unsafe {
+        let e2 = read_entry(root, i2);
+        if e2 & V == 0 || e2 & (R | W | X) != 0 { return false; }
+        let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+        let e = read_entry(l1, i1);
+        if e & V == 0 || e & (R | W | X) != 0 || (((e >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12) != child_pa { return false; }
+        write_entry(l1, i1, 0);
+        core::arch::asm!("sfence.vma", options(nomem, nostack));
+        true
+    }
+}
+
 /// Remove PageTable page `child_pa` from its parent at `level`/`vaddr`.
 pub fn detach_table(root: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
     if root == 0 || child_pa == 0 { return false; }

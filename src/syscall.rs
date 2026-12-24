@@ -78,8 +78,12 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
     // the syscall body is skipped (thread restarts when replenished).
     {
         let t = sched::task_ref(tid);
-        if t.sc_obj != 0 && t.sc_period != 0 && t.sc_remaining == 0 {
-            if object::sc_live(t.sc_obj) {
+        let sc = t.sc_obj;
+        let exhausted = sc != 0 && t.sc_period != 0 && (t.sc_remaining == 0
+            || (object::sc_live(sc) && (!object::sc_refill_ready(sc, crate::clock::now())
+                || !object::sc_refill_sufficient(sc))));
+        if exhausted {
+            if object::sc_live(sc) {
                 let cap = t.timeout_cap;
                 if let ObjKind::Endpoint(_) = cap.kind {
                     if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
@@ -172,8 +176,11 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             return scno;
         }
         SYS_SET_TLS_BASE => {
-            // seL4 Arch_setTLSRegister: non-canonical (x86) is a syscall error.
+            // seL4 Arch_setTLSRegister: non-canonical (x86) returns a syscall
+            // error (InvalidArgument(0)); replyFromKernel_error must see a set
+            // error (dispatch reset it at entry).
             if !crate::arch::tls_base_valid(cptr) {
+                error::set_invalid_argument(0);
                 sched::reply_from_kernel_error(tid);
                 sched::task_mut(tid).state = sched::ST_RESTART;
                 return scno;
@@ -336,7 +343,21 @@ fn handle_vm_enter(tid: usize, vcpu_obj: u64) {
         return;
     }
 
+    // seL4 ThreadState_RunningVM while the guest executes; an async
+    // notification on the bound notification preempts at the next VM exit.
+    sched::task_mut(tid).state = sched::ST_RUNNING_VM;
     let r = crate::vmm::run(h);
+    // VMCheckBoundNotification: if a notification became Active while the VM
+    // was running, return to user with the NOTIF result (badge set, MR0..2
+    // untouched, raw msgInfo = 0) instead of a VM-exit fault.
+    if bound != 0 && object::notification_state(bound) == object::NTFN_ACTIVE {
+        let t = sched::task_mut(tid);
+        let badge = object::notification_take_active(bound).unwrap_or(0);
+        regs::set(&mut t.regs, regs::BADGE_REG, badge);
+        regs::set(&mut t.regs, regs::MSGINFO_REG, SEL4_VMENTER_RESULT_NOTIF);
+        t.state = sched::ST_RUNNABLE;
+        return;
+    }
     let t = sched::task_mut(tid);
     let vmfail = matches!(r, None) || r == Some(crate::vmm::VMFAIL) || r == Some(u64::MAX);
     // seL4 setMRs_vmexit: MR0..2 always carry guest RIP / primary controls /
@@ -730,8 +751,9 @@ fn decode_untyped_invocation(
     let device = cap.is_device;
     let block_size = cap.block_size as u32;
     let has_children = object::untyped_has_children(untyped_id);
-    let free_index = if has_children { cap.free_index } else { 0 };
+    let prev_free = cap.free_index;
     let reset = !has_children;
+    let free_index = if reset { 0 } else { prev_free };
     let untyped_free = (1u64 << block_size).saturating_sub(free_index);
     if (untyped_free >> object_size) < num_objects {
         error::set_not_enough_memory(untyped_free);
@@ -751,22 +773,26 @@ fn decode_untyped_invocation(
         error::set_invalid_argument(1);
         return Err(SE_INVALID_ARGUMENT);
     }
-    if reset && !device {
-        // Reset untyped cap (seL4 resetUntypedCap): zero the already-used prefix
-        // in chunks, with a preemption point between chunks so a large reset
-        // does not block interrupts/scheduling for the whole region.
-        let used = (1u64 << block_size).saturating_sub(untyped_free);
-        if used > 0 {
-            let bytes = (used as usize).min(len as usize);
-            const CHUNK: usize = 64 * 1024;
-            let mut off = 0usize;
-            while off < bytes {
-                let n = core::cmp::min(CHUNK, bytes - off);
-                unsafe { core::ptr::write_bytes((base as *mut u8).add(off), 0, n) };
-                off += n;
-                if off < bytes { crate::sched::preempt_point(); }
+    if reset {
+        // seL4 resetUntypedCap: the cap has no children, so its recorded
+        // freeIndex (byte offset into the region) is the already-used prefix
+        // that must be cleared before creating new objects. Device memory is
+        // never written.
+        if !device {
+            let used = prev_free.min(len);
+            if used > 0 {
+                let bytes = used as usize;
+                const CHUNK: usize = 64 * 1024;
+                let mut off = 0usize;
+                while off < bytes {
+                    let n = core::cmp::min(CHUNK, bytes - off);
+                    unsafe { core::ptr::write_bytes((base as *mut u8).add(off), 0, n) };
+                    off += n;
+                    if off < bytes { crate::sched::preempt_point(); }
+                }
             }
         }
+        object::untyped_reset_bits(untyped_id);
     }
     let obj_size_bytes = 1u64 << object_size;
     let aligned = (free_index + obj_size_bytes - 1) & !(obj_size_bytes - 1);
@@ -834,18 +860,24 @@ fn decode_cnode_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
     match label {
         INV_CNODEREVOKE => {
             let c = dest_slot.cap(tid);
-            let n = object::revoke_cap_subtree(c.id);
-            let _ = n;
             // seL4 cteRevoke on an untyped cap: reclaim every child object
             // carved from this untyped and reset its free index so the whole
-            // region can be retyped again.
+            // region can be retyped again (cteRevoke on an untyped finalises
+            // the descendants via resetUntypedCap).
             if let ObjKind::Untyped(uid) = c.kind {
+                // seL4 cteRevoke on untyped: delete descendant objects/caps
+                // only. Do NOT reset freeIndex/page bits here — seL4 resets
+                // the untyped lazily in resetUntypedCap on the next Retype
+                // (when the cap has no children).
+                let _ = object::revoke_cap_subtree(c.id);
                 let _ = object::untyped_revoke(uid);
                 object::untyped_reset_children(uid);
-                object::untyped_reset_bits(uid);
-                let mut nc = c;
-                nc.free_index = 0;
-                dest_slot.set(tid, nc);
+            } else {
+                // seL4 cteRevoke -> cteDelete -> finaliseSlot: after clearing
+                // the derivation subtree, any object whose last capability was
+                // removed is finalised immediately (frames freed, waiters
+                // cancelled, TCBs prepared).
+                let _ = object::revoke_and_finalise(c.id);
             }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
@@ -1241,11 +1273,13 @@ fn decode_tcb_invocation(
             let ntotal = nf + regs::GP_REGS.len();
             let start = if transfer_frame { 0 } else if transfer_integer { nf } else { ntotal };
             let end = if transfer_integer { ntotal } else if transfer_frame { nf } else { 0 };
+            let nf = regs::FRAME_REGS.len();
             if target_tid != 0 {
                 let tt = sched::task_mut(target_tid);
                 for i in start..end {
                     let v = regs::ctx_get(&src_regs, src_tls, i);
-                    regs::ctx_set(&mut tt.regs, &mut tt.tls_base, i, v);
+                    let sv = crate::arch::sanitise_register(if i < nf { regs::FRAME_REGS[i] as i32 } else { 0 }, v);
+                    regs::ctx_set(&mut tt.regs, &mut tt.tls_base, i, sv);
                 }
                 tt.regs_valid = true;
             } else {
@@ -1253,7 +1287,8 @@ fn decode_tcb_invocation(
                 let mut tls = object::tcb_tls_base(tcb_id);
                 for i in start..end {
                     let v = regs::ctx_get(&src_regs, src_tls, i);
-                    regs::ctx_set(&mut r, &mut tls, i, v);
+                    let sv = crate::arch::sanitise_register(if i < nf { regs::FRAME_REGS[i] as i32 } else { 0 }, v);
+                    regs::ctx_set(&mut r, &mut tls, i, sv);
                 }
                 object::tcb_set_regs(tcb_id, &r);
                 object::tcb_set_tls_base(tcb_id, tls);
@@ -1614,6 +1649,12 @@ fn decode_tcb_invocation(
                     ObjKind::EptPml4(id) => id,
                     _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
                 };
+                // seL4 decodeSetEPTRoot: the EPT PML4 must be mapped (assigned
+                // an ASID via ASIDPoolAssign -> findEPTForASID finds it).
+                if !ecap.mapped || object::asid_map_type(ecap.mapped_asid) != object::ASID_MAP_EPT {
+                    error::set_invalid_capability(1);
+                    return Err(SE_INVALID_CAPABILITY);
+                }
                 let pa = object::ept_pml4_pa(ept_id).ok_or(SE_INVALID_CAPABILITY)?;
                 // seL4 performSetEPTRoot: store the EPT root on the TCB and apply
                 // it to the bound VCPU if there is one (ordering-independent:
@@ -1749,6 +1790,17 @@ fn decode_domain_invocation(a: &Args, length: u64) -> Result<(), u64> {
 // IRQ
 // ---------------------------------------------------------------------------
 
+/// seL4 IRQReserved lines (per platform): the kernel timer PPI, vGIC
+/// maintenance/vtimer PPIs and the IPI SGIs cannot be issued to user space.
+#[cfg(target_arch = "aarch64")]
+fn is_reserved_irq(irq: u64) -> bool {
+    // qemu-arm-virt: KERNEL_TIMER_IRQ = 30 (CNTP), VGIC_MAINTENANCE = 25,
+    // VTIMER_EVENT = 27 (CNTV), CNTHP = 26, SGI 0..15 (IPIs 0/1 used by SMP).
+    matches!(irq, 0 | 1 | 2 | 25 | 26 | 27 | 30) || irq < 16
+}
+#[cfg(not(target_arch = "aarch64"))]
+fn is_reserved_irq(_irq: u64) -> bool { false }
+
 fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) -> Result<(), u64> {
     let extra = a.extra;
     let tid = a.tid;
@@ -1777,14 +1829,15 @@ fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) 
                 let trigger = get_arg(tid, 1) != 0;
                 let index = get_arg(tid, 2);
                 let depth = get_arg(tid, 3);
-                // Arch_checkIRQ (ARM): irq > maxIRQ -> RangeError(0, maxIRQ).
-                if irq_w > 1023 { error::set_range_error(0, 1023); return Err(SE_RANGE_ERROR); }
+                // Arch_checkIRQ (ARM qemu-arm-virt): maxIRQ = 159 -> RangeError(0, 159).
+                if irq_w > 159 { error::set_range_error(0, 159); return Err(SE_RANGE_ERROR); }
                 let irq = irq_w as u8;
                 // SMP: PPIs (hw irq < 32) must use IRQIssueIRQHandlerTriggerCore.
                 if irq_w < 32 { return Err(SE_ILLEGAL_OPERATION); }
-                // Kernel timer PPIs (CNTP 30 / CNTV 27 / CNTHP 26) and SGI 1/2
-                // are reserved (seL4 setIRQState IRQReserved).
-                if matches!(irq_w, 26 | 27 | 30 | 1 | 2) { return Err(SE_REVOKE_FIRST); }
+                // Reserved IRQs (seL4 arm boot.c setIRQState IRQReserved):
+                // KERNEL_TIMER_IRQ, VGIC_MAINTENANCE, VTIMER_EVENT and the
+                // IPIs/SGIs. A reserved line is not issueable to user space.
+                if is_reserved_irq(irq_w) { return Err(SE_REVOKE_FIRST); }
                 if object::irq_is_active(irq) || object::notification_for_irq(irq).is_some() {
                     return Err(SE_REVOKE_FIRST);
                 }
@@ -1806,15 +1859,14 @@ fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) 
                 let index = get_arg(tid, 2);
                 let depth = get_arg(tid, 3) & 0xff;
                 let target = get_arg(tid, 4);
-                if irq_w > 1023 { error::set_range_error(0, 1023); return Err(SE_RANGE_ERROR); }
+                if irq_w > 159 { error::set_range_error(0, 159); return Err(SE_RANGE_ERROR); }
                 if target >= crate::sched::MAX_CORES as u64 {
                     error::set_invalid_argument(0);
                     return Err(SE_INVALID_ARGUMENT);
                 }
                 let irq = irq_w as u8;
-                // Kernel timer PPIs are reserved (seL4 IRQReserved): a PPI that
-                // the kernel owns cannot be issued to user space (A40).
-                if matches!(irq_w, 26 | 27 | 30) { return Err(SE_REVOKE_FIRST); }
+                // Reserved PPIs/SGIs (k timer / VGIC maintenance / vtimer / IPI).
+                if is_reserved_irq(irq_w) { return Err(SE_REVOKE_FIRST); }
                 if object::irq_is_active(irq) || object::notification_for_irq(irq).is_some() {
                     return Err(SE_REVOKE_FIRST);
                 }
@@ -1822,7 +1874,8 @@ fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) 
                 if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
                 let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
                 object::set_irq_handler_trigger(hid, trigger);
-                let _ = crate::arch::aarch64::timer::gic_route(irq as u32);
+                // seL4 TriggerCore: route the PPI/SGI to the target core.
+                let _ = crate::arch::aarch64::timer::gic_route_core(irq as u32, target as u32);
                 dest.set(tid, Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0));
                 sched::task_mut(tid).state = sched::ST_RUNNABLE;
                 complete_invocation_success(tid, a.is_call);
@@ -1842,9 +1895,10 @@ fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) 
         let trigger = get_arg(tid, 1) != 0;
         let index = get_arg(tid, 2);
         let depth = get_arg(tid, 3);
-        // Arch_checkIRQ (riscv): irq > maxIRQ (1023) or irq == 0 -> RangeError(1,1023).
-        if irq_w == 0 || irq_w > 1023 {
-            error::set_range_error(1, 1023);
+        // Arch_checkIRQ (riscv qemu-riscv-virt): PLIC_MAX_IRQ = 95; irq 0 is
+        // irqInvalid -> RangeError(1, maxIRQ).
+        if irq_w == 0 || irq_w > 95 {
+            error::set_range_error(1, 95);
             return Err(SE_RANGE_ERROR);
         }
         let irq = irq_w as u8;
@@ -1939,14 +1993,8 @@ fn decode_x86_irq_control_invocation(
         dest.set(tid, cap);
         sched::task_mut(tid).state = sched::ST_RUNNABLE;
         complete_invocation_success(tid, a.is_call);
-        return Ok(());
+        Ok(())
     }
-    let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
-    let cap = Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0);
-    dest.set(tid, cap);
-    sched::task_mut(tid).state = sched::ST_RUNNABLE;
-    complete_invocation_success(tid, a.is_call);
-    Ok(())
 }
 
 fn decode_irq_handler_invocation(a: &Args, irq_id: u64) -> Result<(), u64> {
@@ -2008,8 +2056,10 @@ fn decode_irq_handler_invocation(a: &Args, irq_id: u64) -> Result<(), u64> {
             if let Some(nid) = object::notification_for_irq(irq) {
                 object::unbind_notification_irq(nid);
             }
-            #[cfg(target_arch = "riscv64")]
-            if irq != 255 { crate::arch::riscv64::plic::disable(irq as u32); }
+            // seL4 invokeIRQHandler_ClearIRQHandler = cteDeleteOne(irqSlot):
+            // it removes the notification cap reference but does NOT change
+            // the IRQ's state (AckIRQ/destroy handle masking and inactive
+            // transitions). Keep the line active/unchanged here.
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
             Ok(())
@@ -2316,9 +2366,15 @@ fn decode_asid_pool_invocation(a: &Args, pool_id: u64) -> Result<(), u64> {
     if a.label as u32 != label { return Err(SE_ILLEGAL_OPERATION); }
     if extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
     let vcap = extra.caps[0];
-    // seL4: the VSpace root cap must be invalid/unmapped (not yet assigned an ASID).
+    // seL4: the VSpace root cap must be invalid/unmapped (not yet assigned an
+    // ASID). x86 also accepts an EPT PML4 cap (asid_map_ept).
+    #[cfg(target_arch = "x86_64")]
+    let is_ept = matches!(vcap.kind, ObjKind::EptPml4(_));
+    #[cfg(not(target_arch = "x86_64"))]
+    let is_ept = false;
     let vs_id = match vcap.kind {
         ObjKind::VSpace(id) => id,
+        ObjKind::EptPml4(id) if is_ept => id,
         _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
     };
     if vcap.mapped {
@@ -2338,17 +2394,25 @@ fn decode_asid_pool_invocation(a: &Args, pool_id: u64) -> Result<(), u64> {
         error::set_failed_lookup(false, error::LookupFault::invalid_root());
         return Err(SE_FAILED_LOOKUP);
     }
-    let _root = object::vspace_root(vs_id).ok_or(SE_INVALID_CAPABILITY)?;
+    let _root = if is_ept {
+        object::ept_pml4_pa(vs_id).ok_or(SE_INVALID_CAPABILITY)?
+    } else {
+        object::vspace_root(vs_id).ok_or(SE_INVALID_CAPABILITY)?
+    };
     // First free ASID in the pool (bit 0 is never handed out: ASID 0 means invalid).
     let asid = match object::asid_pool_alloc(pool_id) { Some(a) => a, None => return Err(SE_DELETE_FIRST) };
-    object::vspace_set_asid(vs_id, asid);
-    object::vspace_assign_pool(_root, pool_id, asid);
-    object::asid_map_set(asid, object::ASID_MAP_VSPACE);
+    if is_ept {
+        object::asid_map_set(asid, object::ASID_MAP_EPT);
+    } else {
+        object::vspace_set_asid(vs_id, asid);
+        object::vspace_assign_pool(_root, pool_id, asid);
+        object::asid_map_set(asid, object::ASID_MAP_VSPACE);
+    }
     // seL4 performASIDPoolInvocation: write the updated (mapped, ASID-bearing)
-    // VSpace cap back into the slot the extra cap was looked up from.
+    // VSpace/EPT cap back into the slot the extra cap was looked up from.
     let mut nc = vcap;
     nc.mapped = true;
-    nc.map_type = crate::cap::MAP_VSPACE;
+    nc.map_type = if is_ept { crate::cap::MAP_EPT } else { crate::cap::MAP_VSPACE };
     nc.mapped_asid = asid;
     match extra.slots[0] {
         Some(slot) => { slot.set(tid, nc); }
@@ -2500,7 +2564,25 @@ fn decode_frame_invocation(
             complete_invocation_success(tid, is_call);
             return Ok(());
         }
-        if crate::arch::probe_mapped_size(root, vaddr) != 0 { return Err(SE_DELETE_FIRST); }
+        // seL4 Page_Map overwrite semantics: x86/ARM overwrite an existing
+        // leaf at the same VA (flush old mapping, then install); riscv returns
+        // DeleteFirst when the VA is already mapped (RISCVPageMap).
+        let prev_sz = crate::arch::probe_mapped_size(root, vaddr);
+        #[cfg(target_arch = "riscv64")]
+        { if prev_sz != 0 { return Err(SE_DELETE_FIRST); } }
+        #[cfg(not(target_arch = "riscv64"))]
+        {
+            if prev_sz != 0 {
+                if prev_sz != size { return Err(SE_DELETE_FIRST); }
+                // Drop the old frame's mapping ref before replacing the leaf.
+                if let Some(old_pa) = crate::arch::probe_paddr(root, vaddr) {
+                    if let Some(old_id) = object::frame_for_phys(old_pa) {
+                        if old_id != frame_id { object::bump_frame_refs(old_id, -1); }
+                    }
+                }
+                if !crate::arch::unmap_va(root, vaddr) { return Err(SE_DELETE_FIRST); }
+            }
+        }
         // seL4 Page_Map: a Frame retyped from a device untyped is mapped with
         // device memory attributes (uncached, device-ordered) and is never
         // treated as normal RAM.
@@ -2511,7 +2593,7 @@ fn decode_frame_invocation(
             return Err(SE_ALIGNMENT_ERROR);
         }
         object::bump_frame_refs(frame_id, 1);
-        object::note_vspace_fresh_map(root);
+        if prev_sz != 0 { object::note_vspace_mutation(root); } else { object::note_vspace_fresh_map(root); }
         // Record mapping on the frame cap.
         let mut nc = slot.cap(tid);
         nc.mapped = true;
@@ -2682,6 +2764,48 @@ fn decode_frame_invocation(
         }
         #[cfg(not(target_arch = "x86_64"))]
         { return Err(SE_ILLEGAL_OPERATION); }
+    } else if {
+        #[cfg(target_arch = "aarch64")]
+        { matches!(label, crate::abi::arch_labels::INV_ARMPAGECLEAN_DATA
+            | crate::abi::arch_labels::INV_ARMPAGEINVALIDATE_DATA
+            | crate::abi::arch_labels::INV_ARMPAGECLEANINVALIDATE_DATA
+            | crate::abi::arch_labels::INV_ARMPAGEUNIFY_INSTRUCTION) }
+        #[cfg(not(target_arch = "aarch64"))]
+        { false }
+    } {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use crate::abi::arch_labels::*;
+            if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
+            let cap = slot.cap(tid);
+            if !cap.mapped || cap.map_type != crate::cap::MAP_VSPACE {
+                return Err(SE_ILLEGAL_OPERATION);
+            }
+            let root = object::vspace_root(cap.mapped_asid).ok_or_else(|| {
+                error::set_failed_lookup(false, error::LookupFault::invalid_root());
+                SE_FAILED_LOOKUP
+            })?;
+            let start = get_arg(tid, 0);
+            let end = get_arg(tid, 1);
+            if end <= start {
+                error::set_invalid_argument(1);
+                return Err(SE_INVALID_ARGUMENT);
+            }
+            let page_size = object::frame_size(frame_id);
+            if start >= page_size || end > page_size {
+                error::set_range_error(0, page_size - 1);
+                return Err(SE_RANGE_ERROR);
+            }
+            let phys = object::frame_info(frame_id).ok_or(SE_INVALID_CAPABILITY)?;
+            let pstart = phys + start;
+            let base = cap.mapped_vaddr;
+            let _ = arm_cache_flush(label, root, base + start, base + end, pstart);
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, is_call);
+            return Ok(());
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        { return Err(SE_ILLEGAL_OPERATION); }
     } else if label == page_getaddr_label() {
         let phys = object::frame_info(frame_id).ok_or(SE_INVALID_CAPABILITY)?;
         if is_call {
@@ -2814,6 +2938,72 @@ fn decode_pagetable_invocation(
             if object::pagetable_level(pt_id) != Some(3) { return Err(SE_ILLEGAL_OPERATION); }
         }
     }
+    #[cfg(target_arch = "riscv64")]
+    if label == pt_map_label() || label == pt_unmap_label() {
+        // seL4 decodeRISCVPageTableInvocation: lookupPTSlot decides the level
+        // (L1 table in the root or L0 table in an existing L1); no fixed
+        // level is carried by the capability.
+        if label == pt_map_label() {
+            if length < 2 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+            let mut cap = slot.cap(tid);
+            if cap.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+            let vaddr = get_arg(tid, 0);
+            if vaddr >= crate::arch::user_top() {
+                error::set_invalid_argument(0);
+                return Err(SE_INVALID_ARGUMENT);
+            }
+            let vs_cap = extra.caps[0];
+            if !cspace::is_valid_vspace(&vs_cap) {
+                error::set_invalid_capability(1);
+                return Err(SE_INVALID_CAPABILITY);
+            }
+            let vs_id = match vs_cap.kind { ObjKind::VSpace(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
+            let root = object::vspace_root(vs_id).ok_or(SE_INVALID_CAPABILITY)?;
+            let table_pa = object::pagetable_pa(pt_id).ok_or(SE_INVALID_CAPABILITY)?;
+            let level = match crate::arch::riscv64::paging::attach_table_auto(root, vaddr, table_pa) {
+                Some(l) => l,
+                None => return Err(SE_DELETE_FIRST),
+            };
+            object::pagetable_set_level(pt_id, level);
+            let mapped_vaddr = vaddr & !((1u64 << (12 + 9 * (2 - level + 1) as u32)) - 1);
+            cap.mapped = true;
+            cap.map_type = crate::cap::MAP_VSPACE;
+            cap.mapped_asid = vs_id;
+            cap.mapped_vaddr = mapped_vaddr;
+            slot.set(tid, cap);
+            object::pagetable_set_mapped(pt_id, vs_id, mapped_vaddr);
+            object::note_vspace_mutation(root);
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, a.is_call);
+            return Ok(());
+        } else {
+            let cap = slot.cap(tid);
+            if cap_has_children(cap.id) {
+                error::set_revoke_first(0);
+                return Err(SE_REVOKE_FIRST);
+            }
+            let mut cap = cap;
+            if cap.mapped && cap.map_type == crate::cap::MAP_VSPACE {
+                if let Some(table_pa) = object::pagetable_pa(pt_id) {
+                    let vaddr = cap.mapped_vaddr;
+                    if let Some(root) = object::vspace_root(cap.mapped_asid) {
+                        let _ = crate::arch::riscv64::paging::detach_table_auto(root, vaddr, table_pa);
+                        unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
+                        object::note_vspace_mutation(root);
+                    }
+                    object::pagetable_clear_mapped(pt_id);
+                }
+                cap.mapped = false;
+                cap.map_type = crate::cap::MAP_NONE;
+                cap.mapped_asid = 0;
+                cap.mapped_vaddr = 0;
+                slot.set(tid, cap);
+            }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, a.is_call);
+            return Ok(());
+        }
+    }
     if label == pt_map_label() {
         if length < 2 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
         let mut cap = slot.cap(tid);
@@ -2891,6 +3081,47 @@ fn decode_pagetable_invocation(
 #[cfg(target_arch = "aarch64")]
 fn vspace_clean_label() -> u32 { crate::abi::arch_labels::INV_ARMVSPACECLEAN_DATA }
 
+#[cfg(target_arch = "aarch64")]
+fn arm_cache_flush(label: u32, root: u64, start: u64, end: u64, pstart: u64) -> bool {
+    // seL4 doFlush: clean/invalidate by PA over the exact [pstart, pstart+(end-start))
+    // range; Unify = clean PoU + invalidate I by VA over [start, end).
+    use crate::abi::arch_labels::*;
+    let pa_start = pstart & !63;
+    let pa_end = pstart + (end - start);
+    unsafe {
+        match label {
+            INV_ARMVSPACECLEAN_DATA => {
+                let mut p = pa_start;
+                while p < pa_end { core::arch::asm!("dc cvau, {}", in(reg) p, options(nostack)); p += 64; }
+                core::arch::asm!("dsb sy", options(nostack));
+            }
+            INV_ARMVSPACEINVALIDATE_DATA => {
+                let mut p = pa_start;
+                while p < pa_end { core::arch::asm!("dc ivac, {}", in(reg) p, options(nostack)); p += 64; }
+                core::arch::asm!("dsb sy", options(nostack));
+            }
+            INV_ARMVSPACECLEANINVALIDATE_DATA => {
+                let mut p = pa_start;
+                while p < pa_end { core::arch::asm!("dc civac, {}", in(reg) p, options(nostack)); p += 64; }
+                core::arch::asm!("dsb sy", options(nostack));
+            }
+            INV_ARMVSPACEUNIFY_INSTRUCTION => {
+                let mut p = pa_start;
+                while p < pa_end { core::arch::asm!("dc cvau, {}", in(reg) p, options(nostack)); p += 64; }
+                core::arch::asm!("dsb ish", options(nostack));
+                let mut va = start & !63;
+                while va < end { core::arch::asm!("ic ivau, {}", in(reg) va, options(nostack)); va += 64; }
+                core::arch::asm!("dsb ish", "isb", options(nostack));
+            }
+            _ => { let _ = (root, pa_start); return false; }
+        }
+    }
+    true
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn arm_cache_flush(_label: u32, _root: u64, _start: u64, _end: u64, _pstart: u64) -> bool { false }
+
 fn decode_vspace_invocation(a: &Args, vs_id: u64, length: u64) -> Result<(), u64> {
     let tid = a.tid;
     #[cfg(target_arch = "aarch64")]
@@ -2913,51 +3144,43 @@ fn decode_vspace_invocation(a: &Args, vs_id: u64, length: u64) -> Result<(), u64
             if end > crate::arch::user_top() {
                 return Err(SE_ILLEGAL_OPERATION);
             }
+            // isValidNativeRoot(cap) + findVSpaceForASID: the VSpace must be
+            // mapped and registered in the ASID table (root match).
             let root = match object::vspace_root(vs_id) {
                 Some(r) => r,
                 None => { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
             };
-            // seL4 decodeARMVSpaceRootInvocation:
-            //  * resolve the page containing `start`; if it is not mapped, succeed
-            //    silently (no stale data can exist for an unmapped page);
-            //  * refuse to cross a 4 KiB page boundary (RangeError [start, page_end]);
-            //  * operate on the mapped frame's physical address (dc * by PA).
-            if start & !0xfff != (end - 1) & !0xfff {
-                error::set_range_error(start, (start & !0xfff) | 0xfff);
-                return Err(SE_RANGE_ERROR);
-            }
-            let pa = match crate::arch::aarch64::paging::resolve_pa(root, start) {
-                Some(p) => p,
+            let asid = match object::vspace_get_asid(vs_id) {
+                Some(a) if a != 0 && object::asid_map_type(a) == object::ASID_MAP_VSPACE => a,
+                _ => {
+                    error::set_failed_lookup(false, error::LookupFault::invalid_root());
+                    return Err(SE_FAILED_LOOKUP);
+                }
+            };
+            let _ = asid;
+            // lookupPTSlot(vspaceRoot, start): resolve the leaf page containing
+            // start. If it is not mapped, succeed silently (no stale data).
+            let (pa, leaf_size, writable) = match crate::arch::aarch64::paging::resolve_leaf(root, start) {
+                Some(v) => v,
                 None => {
                     sched::task_mut(tid).state = sched::ST_RUNNABLE;
                     complete_invocation_success(tid, a.is_call);
                     return Ok(());
                 }
             };
-            // Line-by-line over the page, using the physical address (seL4
-            // cache maintenance is performed on the resolved frame).
-            unsafe {
-                let mut p = pa & !0x3f;
-                let pend = (pa | 0xfff) + 1;
-                match label {
-                    INV_ARMVSPACECLEAN_DATA => {
-                        while p < pend { core::arch::asm!("dc cvau, {}", in(reg) p, options(nostack)); p += 64; }
-                        core::arch::asm!("dsb sy", options(nostack));
-                    }
-                    INV_ARMVSPACEINVALIDATE_DATA => {
-                        while p < pend { core::arch::asm!("dc ivac, {}", in(reg) p, options(nostack)); p += 64; }
-                        core::arch::asm!("dsb sy", options(nostack));
-                    }
-                    INV_ARMVSPACECLEANINVALIDATE_DATA => {
-                        while p < pend { core::arch::asm!("dc civac, {}", in(reg) p, options(nostack)); p += 64; }
-                        core::arch::asm!("dsb sy", options(nostack));
-                    }
-                    _ => {
-                        while p < pend { core::arch::asm!("dc cvau, {}", in(reg) p, options(nostack)); p += 64; }
-                        core::arch::asm!("dsb sy", "ic iallu", "dsb sy", "isb", options(nostack));
-                    }
-                }
+            // Refuse to cross a page boundary (the resolved leaf's size, so a
+            // 2 MiB/1 GiB huge page allows the whole frame range).
+            let leaf_base = start & !(leaf_size - 1);
+            if leaf_base != ((end - 1) & !(leaf_size - 1)) {
+                error::set_range_error(start, leaf_base + leaf_size - 1);
+                return Err(SE_RANGE_ERROR);
             }
+            // Invalidate_Data on a read-only mapping requires write rights.
+            if label == INV_ARMVSPACEINVALIDATE_DATA && !writable {
+                return Err(SE_ILLEGAL_OPERATION);
+            }
+            let pstart = (pa & !(leaf_size - 1)) + (start & (leaf_size - 1));
+            let _ = arm_cache_flush(label, root, start, end, pstart);
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
             return Ok(());
@@ -3057,6 +3280,11 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                         error::set_invalid_argument(0);
                         return Err(SE_INVALID_ARGUMENT);
                     }
+                    // seL4 invokeEnableIOPort: record the VCPU id on the IOPort
+                    // cap (capIOPortVPID) so the mapping follows the VCPU.
+                    let mut iocap = extra.caps[0];
+                    iocap.mapped_asid = vcpu_id;
+                    if let Some(slot) = extra.slots[0] { slot.set(tid, iocap); }
                 }
                 let h = object::vcpu_handle(vcpu_id).ok_or(SE_ILLEGAL_OPERATION)?;
                 let trap = label == INV_X86VCPUENABLEIOPORT;
@@ -3074,10 +3302,10 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
             // CONFIG_X86_64_VTX_64BIT_GUESTS MSR virtualization invocations.
             // seL4 only virtualizes LSTAR, STAR, CSTAR and FMASK.
             INV_X86VCPUWRITEMSRS | INV_X86VCPUREADMSR => {
-                if length < 1 { return Err(SE_TRUNCATED_MESSAGE); }
+                if length < 1 { return Err(SE_ILLEGAL_OPERATION); }
                 let field = get_arg(tid, 0);
                 let is_write = label == INV_X86VCPUWRITEMSRS;
-                if is_write && length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
+                if is_write && length < 2 { return Err(SE_ILLEGAL_OPERATION); }
                 let val = if is_write { get_arg(tid, 1) } else { 0 };
                 // MSR numbers (Intel SDM): STAR 0xc0000081, LSTAR 0xc0000082,
                 // CSTAR 0xc0000083, FMASK 0xc0000084.
@@ -3089,12 +3317,11 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                     // seL4 decodeVCPUReadMSR allows IA32_VMX_MISC (0x485).
                     0x485 if !is_write => {
                         let v = crate::vmm::msr_read(0x485);
-                        if is_call {
-                            let t = sched::task_mut(tid);
-                            regs::set_mr(&mut t.regs, 0, v);
-                            regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
-                            regs::set(&mut t.regs, regs::BADGE_REG, 0);
-                        }
+                        // seL4 invokeReadMSR always sets MR0 and msgInfo.
+                        let t = sched::task_mut(tid);
+                        regs::set_mr(&mut t.regs, 0, v);
+                        regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
+                        regs::set(&mut t.regs, regs::BADGE_REG, 0);
                         sched::task_mut(tid).state = sched::ST_RUNNABLE;
                         complete_invocation_success(tid, is_call);
                         return Ok(());
@@ -3102,23 +3329,18 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                     _ => return Err(SE_ILLEGAL_OPERATION),
                 };
                 let h = object::vcpu_handle(vcpu_id).ok_or(SE_ILLEGAL_OPERATION)?;
+                if !crate::vmm::vcpu_valid(h) { return Err(SE_ILLEGAL_OPERATION); }
                 if is_write {
                     crate::vmm::set_guest_msr_shadow(h, which, val);
                     // seL4 invokeWriteMSR always sets MR0 = value.
                     let t = sched::task_mut(tid);
                     regs::set_mr(&mut t.regs, 0, val);
-                    if is_call {
-                        regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
-                        regs::set(&mut t.regs, regs::BADGE_REG, 0);
-                    }
                 } else {
                     let v = crate::vmm::get_guest_msr_shadow(h, which).unwrap_or(0);
-                    if is_call {
-                        let t = sched::task_mut(tid);
-                        regs::set_mr(&mut t.regs, 0, v);
-                        regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
-                        regs::set(&mut t.regs, regs::BADGE_REG, 0);
-                    }
+                    let t = sched::task_mut(tid);
+                    regs::set_mr(&mut t.regs, 0, v);
+                    regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
+                    regs::set(&mut t.regs, regs::BADGE_REG, 0);
                 }
             }
             _ => return Err(SE_ILLEGAL_OPERATION),
@@ -3255,9 +3477,9 @@ fn decode_ept_invocation(a: &Args, cap: Cap, slot: cspace::SlotRef, length: u64)
                     _ => return Err(SE_ILLEGAL_OPERATION),
                 };
                 let table_pa = object::ept_table_pa(table_id).ok_or(SE_INVALID_CAPABILITY)?;
-                // The table's GPA must be naturally aligned to its level.
+                // seL4 masks the GPA down to the table's own span (no AlignmentError).
                 let align = 1u64 << (12 + 9 * (3 - level + 1));
-                if gpa & (align - 1) != 0 { return Err(SE_ALIGNMENT_ERROR); }
+                let gpa = gpa & !(align - 1);
                 if crate::arch::x86_64::ept::table_at(root, level as u32, gpa).is_some() {
                     return Err(SE_DELETE_FIRST);
                 }

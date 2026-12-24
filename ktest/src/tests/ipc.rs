@@ -75,8 +75,9 @@ pub(crate) unsafe fn run() {
     check(cur_mr(0) == 101, "ipc_roundtrip2");
 
     // 2) Multi-word message (MRs beyond the 4 inline registers live in the
-    // IPC buffer). Retire the echo server first so the new server receives on
-    // the same endpoint slot.
+    // IPC buffer). Suspend the echo server first so it stops competing for
+    // receives on endpoint 300 before the new server starts.
+    let _ = thread_suspend(srv);
     let _ = cap_delete(srv);
     let srv2 = new_thread(sum_server as *const () as usize as u64);
     check(!is_err(srv2), "ipc_sumserver_create");
