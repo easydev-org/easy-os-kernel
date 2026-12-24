@@ -469,7 +469,7 @@ pub(crate) fn handle_fault_reply(receiver: usize, sender: usize) -> bool {
 fn copy_fault_reply_mrs(sender: usize, receiver: usize, map: &[i32], n: usize) {
     let st = task_ref(sender);
     let mut vals = [0u64; 32];
-    let mut cnt = n.min(32);
+    let cnt = n.min(32);
     for i in 0..cnt {
         if i < MR_COUNT {
             vals[i] = regs::get_mr(&st.regs, i);
@@ -481,10 +481,12 @@ fn copy_fault_reply_mrs(sender: usize, receiver: usize, map: &[i32], n: usize) {
     for i in 0..cnt {
         let r = map.get(i).copied().unwrap_or(-1);
         if r >= 0 && (r as usize) < rt.regs.len() {
+            // Frame/general register: write the trap frame word directly.
             rt.regs[r as usize] = vals[i];
+        } else if r == regs::TLS_BASE {
+            rt.tls_base = vals[i];
         }
     }
-    let _ = &mut cnt;
 }
 
 /// seL4 `copyMRsFaultReply(msgID=TimeoutReply)`: copy the first `n` context
