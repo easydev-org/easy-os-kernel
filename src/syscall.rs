@@ -2736,6 +2736,48 @@ fn decode_frame_invocation(
         }
         #[cfg(not(target_arch = "x86_64"))]
         { return Err(SE_ILLEGAL_OPERATION); }
+    } else if {
+        #[cfg(target_arch = "aarch64")]
+        { matches!(label, crate::abi::arch_labels::INV_ARMPAGECLEAN_DATA
+            | crate::abi::arch_labels::INV_ARMPAGEINVALIDATE_DATA
+            | crate::abi::arch_labels::INV_ARMPAGECLEANINVALIDATE_DATA
+            | crate::abi::arch_labels::INV_ARMPAGEUNIFY_INSTRUCTION) }
+        #[cfg(not(target_arch = "aarch64"))]
+        { false }
+    } {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use crate::abi::arch_labels::*;
+            if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
+            let cap = slot.cap(tid);
+            if !cap.mapped || cap.map_type != crate::cap::MAP_VSPACE {
+                return Err(SE_ILLEGAL_OPERATION);
+            }
+            let root = object::vspace_root(cap.mapped_asid).ok_or_else(|| {
+                error::set_failed_lookup(false, error::LookupFault::invalid_root());
+                SE_FAILED_LOOKUP
+            })?;
+            let start = get_arg(tid, 0);
+            let end = get_arg(tid, 1);
+            if end <= start {
+                error::set_invalid_argument(1);
+                return Err(SE_INVALID_ARGUMENT);
+            }
+            let page_size = object::frame_size(frame_id);
+            if start >= page_size || end > page_size {
+                error::set_range_error(0, page_size - 1);
+                return Err(SE_RANGE_ERROR);
+            }
+            let phys = object::frame_info(frame_id).ok_or(SE_INVALID_CAPABILITY)?;
+            let pstart = phys + start;
+            let base = cap.mapped_vaddr;
+            let _ = arm_cache_flush(label, root, base + start, base + end, pstart);
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, is_call);
+            return Ok(());
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        { return Err(SE_ILLEGAL_OPERATION); }
     } else if label == page_getaddr_label() {
         let phys = object::frame_info(frame_id).ok_or(SE_INVALID_CAPABILITY)?;
         if is_call {
@@ -3011,6 +3053,47 @@ fn decode_pagetable_invocation(
 #[cfg(target_arch = "aarch64")]
 fn vspace_clean_label() -> u32 { crate::abi::arch_labels::INV_ARMVSPACECLEAN_DATA }
 
+#[cfg(target_arch = "aarch64")]
+fn arm_cache_flush(label: u32, root: u64, start: u64, end: u64, pstart: u64) -> bool {
+    // seL4 doFlush: clean/invalidate by PA over the exact [pstart, pstart+(end-start))
+    // range; Unify = clean PoU + invalidate I by VA over [start, end).
+    use crate::abi::arch_labels::*;
+    let pa_start = pstart & !63;
+    let pa_end = pstart + (end - start);
+    unsafe {
+        match label {
+            INV_ARMVSPACECLEAN_DATA => {
+                let mut p = pa_start;
+                while p < pa_end { core::arch::asm!("dc cvau, {}", in(reg) p, options(nostack)); p += 64; }
+                core::arch::asm!("dsb sy", options(nostack));
+            }
+            INV_ARMVSPACEINVALIDATE_DATA => {
+                let mut p = pa_start;
+                while p < pa_end { core::arch::asm!("dc ivac, {}", in(reg) p, options(nostack)); p += 64; }
+                core::arch::asm!("dsb sy", options(nostack));
+            }
+            INV_ARMVSPACECLEANINVALIDATE_DATA => {
+                let mut p = pa_start;
+                while p < pa_end { core::arch::asm!("dc civac, {}", in(reg) p, options(nostack)); p += 64; }
+                core::arch::asm!("dsb sy", options(nostack));
+            }
+            INV_ARMVSPACEUNIFY_INSTRUCTION => {
+                let mut p = pa_start;
+                while p < pa_end { core::arch::asm!("dc cvau, {}", in(reg) p, options(nostack)); p += 64; }
+                core::arch::asm!("dsb ish", options(nostack));
+                let mut va = start & !63;
+                while va < end { core::arch::asm!("ic ivau, {}", in(reg) va, options(nostack)); va += 64; }
+                core::arch::asm!("dsb ish", "isb", options(nostack));
+            }
+            _ => { let _ = (root, pa_start); return false; }
+        }
+    }
+    true
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn arm_cache_flush(_label: u32, _root: u64, _start: u64, _end: u64, _pstart: u64) -> bool { false }
+
 fn decode_vspace_invocation(a: &Args, vs_id: u64, length: u64) -> Result<(), u64> {
     let tid = a.tid;
     #[cfg(target_arch = "aarch64")]
@@ -3033,51 +3116,43 @@ fn decode_vspace_invocation(a: &Args, vs_id: u64, length: u64) -> Result<(), u64
             if end > crate::arch::user_top() {
                 return Err(SE_ILLEGAL_OPERATION);
             }
+            // isValidNativeRoot(cap) + findVSpaceForASID: the VSpace must be
+            // mapped and registered in the ASID table (root match).
             let root = match object::vspace_root(vs_id) {
                 Some(r) => r,
                 None => { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
             };
-            // seL4 decodeARMVSpaceRootInvocation:
-            //  * resolve the page containing `start`; if it is not mapped, succeed
-            //    silently (no stale data can exist for an unmapped page);
-            //  * refuse to cross a 4 KiB page boundary (RangeError [start, page_end]);
-            //  * operate on the mapped frame's physical address (dc * by PA).
-            if start & !0xfff != (end - 1) & !0xfff {
-                error::set_range_error(start, (start & !0xfff) | 0xfff);
-                return Err(SE_RANGE_ERROR);
-            }
-            let pa = match crate::arch::aarch64::paging::resolve_pa(root, start) {
-                Some(p) => p,
+            let asid = match object::vspace_get_asid(vs_id) {
+                Some(a) if a != 0 && object::asid_map_type(a) == object::ASID_MAP_VSPACE => a,
+                _ => {
+                    error::set_failed_lookup(false, error::LookupFault::invalid_root());
+                    return Err(SE_FAILED_LOOKUP);
+                }
+            };
+            let _ = asid;
+            // lookupPTSlot(vspaceRoot, start): resolve the leaf page containing
+            // start. If it is not mapped, succeed silently (no stale data).
+            let (pa, leaf_size, writable) = match crate::arch::aarch64::paging::resolve_leaf(root, start) {
+                Some(v) => v,
                 None => {
                     sched::task_mut(tid).state = sched::ST_RUNNABLE;
                     complete_invocation_success(tid, a.is_call);
                     return Ok(());
                 }
             };
-            // Line-by-line over the page, using the physical address (seL4
-            // cache maintenance is performed on the resolved frame).
-            unsafe {
-                let mut p = pa & !0x3f;
-                let pend = (pa | 0xfff) + 1;
-                match label {
-                    INV_ARMVSPACECLEAN_DATA => {
-                        while p < pend { core::arch::asm!("dc cvau, {}", in(reg) p, options(nostack)); p += 64; }
-                        core::arch::asm!("dsb sy", options(nostack));
-                    }
-                    INV_ARMVSPACEINVALIDATE_DATA => {
-                        while p < pend { core::arch::asm!("dc ivac, {}", in(reg) p, options(nostack)); p += 64; }
-                        core::arch::asm!("dsb sy", options(nostack));
-                    }
-                    INV_ARMVSPACECLEANINVALIDATE_DATA => {
-                        while p < pend { core::arch::asm!("dc civac, {}", in(reg) p, options(nostack)); p += 64; }
-                        core::arch::asm!("dsb sy", options(nostack));
-                    }
-                    _ => {
-                        while p < pend { core::arch::asm!("dc cvau, {}", in(reg) p, options(nostack)); p += 64; }
-                        core::arch::asm!("dsb sy", "ic iallu", "dsb sy", "isb", options(nostack));
-                    }
-                }
+            // Refuse to cross a page boundary (the resolved leaf's size, so a
+            // 2 MiB/1 GiB huge page allows the whole frame range).
+            let leaf_base = start & !(leaf_size - 1);
+            if leaf_base != ((end - 1) & !(leaf_size - 1)) {
+                error::set_range_error(start, leaf_base + leaf_size - 1);
+                return Err(SE_RANGE_ERROR);
             }
+            // Invalidate_Data on a read-only mapping requires write rights.
+            if label == INV_ARMVSPACEINVALIDATE_DATA && !writable {
+                return Err(SE_ILLEGAL_OPERATION);
+            }
+            let pstart = (pa & !(leaf_size - 1)) + (start & (leaf_size - 1));
+            let _ = arm_cache_flush(label, root, start, end, pstart);
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
             return Ok(());
