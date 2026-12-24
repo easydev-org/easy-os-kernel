@@ -169,6 +169,7 @@ pub fn grant_root_caps(
         // Root task gets the first ASID from its pool (skip ASID 0, as in seL4).
         let asid = object::asid_pool_alloc(pool).unwrap_or(1);
         object::vspace_set_asid(vs_id, asid);
+        object::asid_map_set(asid, object::ASID_MAP_VSPACE);
         object::vspace_assign_pool(root_cr3, pool, asid);
         let mut vc = vspace_cap;
         vc.mapped = true;

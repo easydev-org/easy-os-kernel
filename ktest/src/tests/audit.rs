@@ -500,7 +500,7 @@ pub(crate) unsafe fn run() {
         let r = invoke_caps(SELF_VSPACE, al::ARM_VSPACE_CLEAN_DATA, &[0x1000, 0x800], &[]);
         check(r == SE_INVALID_ARGUMENT, "audit_d22_cache_bad_range");
         // Clean an unmapped range succeeds silently.
-        let unmap_va = arch::FRESH_HUGE_VA + 0x20_0000;
+        let unmap_va = 0x6000_0000_0000u64;
         let r = invoke_caps(SELF_VSPACE, al::ARM_VSPACE_CLEAN_DATA, &[unmap_va, unmap_va + 0x1000], &[]);
         check(r == 0, "audit_d22_cache_unmapped_ok");
         // Invalidate_Data on a read-only mapping -> IllegalOperation.
