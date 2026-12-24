@@ -161,7 +161,7 @@ pub fn build(image: &[u8]) -> Option<(u64, u64)> {
         let mut f = PTE_PRESENT | PTE_USER;
         if fl & 2 != 0 { f |= PTE_WRITE; }        // PF_W
         if fl & 1 == 0 { f |= paging::PTE_NX; }   // !PF_X
-        paging::map_page(pml4, va, phys + (va - base), f);
+        paging::map_page_alloc(pml4, va, phys + (va - base), f);
         va += PAGE;
     }
 

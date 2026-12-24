@@ -126,14 +126,20 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   when crossing a 4 KiB page). Stage-2 TLB is flushed on map/unmap/destroy.
 
 ### Remaining known defects (to align with seL4)
-- Kernel-internal allocations (page tables, VCPU VMCS pages, TCB kernel
-  stacks, metadata) still come from the PMM rather than being carved from
-  untyped objects; a 32 MiB reserve is kept out of the root untyped. In seL4
-  the TCB object itself holds the embedded kernel stack (object size
-  `seL4_TCBBits`), the VCPU object page holds VMCS/IO bitmap/FPU/host stack,
-  and PageTable objects are separate untyped objects (the kernel never
-  allocates intermediate tables implicitly on `Page_Map`). Aligning these
-  fully is the remaining object-model work.
+- Explicit PageTable model implemented on all three architectures: ring-3
+  `Page_Map` never allocates intermediate tables and returns `FailedLookup`
+  (`MR0=0 wasSource`, `MR1=LUF_MISSING_CAPABILITY+1`, `MR2=bitsLeft`) when the
+  leaf table path is missing; `PageTable Map` installs retyped PageTable
+  objects (x86 PDPT/PD/PT, aarch64 auto-level L1/L2/L3, riscv auto-level
+  L1/L0) and VSpace roots retyped from untyped are initialised in-place with
+  the shared kernel mappings (`init_vspace_root`, seL4 `copyGlobalMappings`).
+- Kernel-internal/boot mappings (kernel image, BootInfo, IPC buffers, device
+  MMIO) still use a kernel-side `map_page_alloc` that may allocate
+  intermediate tables from the PMM; user-visible objects are retyped from
+  untyped. In seL4 the TCB object itself holds the embedded kernel stack
+  (object size `seL4_TCBBits`), the VCPU object page holds VMCS/IO bitmap/FPU/
+  host stack, and all kernel metadata is carved from untyped. Aligning those
+  remaining allocations is the remaining object-model work.
 - Task/Entry side tables are global growable arrays rather than in-object
   storage.
 - (removed) `easyos_payload` / `EASY_BOOTINFO_PAYLOAD` boot chunk (seL4-legal extra
@@ -153,4 +159,8 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
 - `python3 easyrt/tests/abi_check.py`: syscall numbers, error codes,
   invocation label table and kernel/easyrt shared ABI source.
 - `easy-os-coreland/tests/run_qemu.sh`: coreland services on the real kernel
-  (init manifest spawn, timer, displayd frame mapping, capcheck).
+  (init manifest spawn, timer, multi-frame displayd arena, disk rootfs via
+  fs-image -> store, capcheck); wrapped by `easy-os-coreland/tests/ctest`
+  (`coreland_host` + `coreland_qemu`).
+- ktest `vspace_map_missing_table_*` / `vspace_map_after_explicit_pagetable`:
+  `Page_Map` FailedLookup MR layout and explicit PageTableMap on all arches.

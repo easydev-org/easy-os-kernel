@@ -235,7 +235,7 @@ unsafe fn mmu_on() {
     // user VA base 0x80_0000_0000 (512 GiB) is reachable AND the low identity map
     // (kernel at 0x4000_0000, UART/GIC MMIO) still works. new_kernel_space builds
     // L0[0]->L1 with 1 GiB blocks: L1[0]=0..1GiB device, L1[1]=1..2GiB normal (kernel).
-    let root = crate::arch::aarch64::paging::new_kernel_space();
+    let root = crate::arch::aarch64::paging::boot_root();
     KERNEL_ROOT.store(root, core::sync::atomic::Ordering::SeqCst);
     mmu_on_root(root);
 }

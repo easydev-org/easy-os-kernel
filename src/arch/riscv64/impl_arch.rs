@@ -12,7 +12,22 @@ impl Arch for Riscv64 {
         if perms & map::WRITE != 0 { flags |= crate::arch::riscv64::paging::PTE_WRITE; }
         if perms & map::USER != 0 { flags |= crate::arch::riscv64::paging::PTE_USER; }
         if perms & map::EXEC == 0 { flags |= crate::arch::riscv64::paging::PTE_NX; }
-        crate::arch::riscv64::paging::map_page(space, vaddr, paddr, flags);
+        crate::arch::riscv64::paging::map_page_alloc(space, vaddr, paddr, flags);
+    }
+    fn map_page_existing(space: u64, vaddr: u64, paddr: u64, perms: u64) -> bool {
+        use crate::arch::riscv64::paging as pg;
+        let mut flags = pg::PTE_PRESENT;
+        if perms & map::WRITE != 0 { flags |= pg::PTE_WRITE; }
+        if perms & map::USER != 0 { flags |= pg::PTE_USER; }
+        if perms & map::EXEC == 0 { flags |= pg::PTE_NX; }
+        pg::map_page(space, vaddr, paddr, flags)
+    }
+    fn init_vspace_root(base: u64) -> bool { crate::arch::riscv64::paging::init_vspace_root(base) }
+    fn missing_leaf_bits(space: u64, vaddr: u64, size: u64) -> Option<u64> {
+        crate::arch::riscv64::paging::missing_leaf_bits(space, vaddr, size)
+    }
+    fn table_parent_missing_bits(space: u64, level: u64, vaddr: u64) -> Option<u64> {
+        crate::arch::riscv64::paging::table_parent_missing_bits(space, level, vaddr)
     }
     fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, attrs: u64, size: u64) -> bool {
         let mut flags = crate::arch::riscv64::paging::PTE_PRESENT;
@@ -26,8 +41,7 @@ impl Arch for Riscv64 {
     fn map_device_page(space: u64, vaddr: u64, paddr: u64, perms: u64, attrs: u64) -> bool {
         use crate::arch::interface::map;
         if vaddr & 0xfff != 0 || paddr & 0xfff != 0 { return false; }
-        crate::arch::riscv64::paging::map_device_user_attrs(space, vaddr, paddr, perms & map::WRITE != 0, attrs);
-        true
+        crate::arch::riscv64::paging::map_device_user_attrs(space, vaddr, paddr, perms & map::WRITE != 0, attrs)
     }
     fn unmap_frame_sized(space: u64, frame: u64, size: u64) -> usize {
         crate::arch::riscv64::paging::unmap_frame_sized(space, frame, size)

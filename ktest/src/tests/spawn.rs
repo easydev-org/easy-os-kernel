@@ -11,7 +11,7 @@ pub(crate) unsafe fn run() {
     let ipb = make_frame();
     check(!is_err(ipb), "spawn_ipb_create");
     let buf_va = IPC_BUF_VA + 9 * 0x1000;
-    let _ = invoke_caps(ipb, page_map_label(), &[buf_va, R_READWRITE, 0], &[SELF_VSPACE]);
+    let _ = map_frame(SELF_VSPACE, ipb, buf_va, R_READWRITE, 0);
     let r = invoke_caps(tcb, INV_TCBCONFIGURE, &[0, 0, buf_va], &[SELF_CNODE, SELF_VSPACE, ipb]);
     check(r == 0, "spawn_tcb_configure");
     let r = invoke_caps(tcb, INV_TCBSETSCHEDPARAMS, &[0, 100], &[SELF_TCB, sc, 0]);

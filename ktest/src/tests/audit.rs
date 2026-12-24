@@ -169,7 +169,7 @@ pub(crate) unsafe fn run() {
     let ipb = make_frame();
     check(!is_err(ipb), "audit_d40_ipb_create");
     let buf_va = IPC_BUF_VA + 13 * 0x1000;
-    let _ = invoke_caps(ipb, page_map_label(), &[buf_va, R_READWRITE, 0], &[SELF_VSPACE]);
+    let _ = map_frame(SELF_VSPACE, ipb, buf_va, R_READWRITE, 0);
     let r = invoke_caps(tcb, INV_TCBCONFIGURE, &[0, 0, buf_va], &[SELF_CNODE, SELF_VSPACE, ipb]);
     check(r == 0, "audit_d40_configure");
     let r = invoke0(tcb, INV_TCBUNBINDNOTIFICATION);
@@ -182,10 +182,10 @@ pub(crate) unsafe fn run() {
     let f2 = retype(ut2, OT_PAGE, 12, 1);
     check(!is_err(f2), "audit_d23_frame2_create");
     let va = arch::DATA_VA + 0x30_0000;
-    let r = invoke_caps(f1, page_map_label(), &[va, R_READWRITE, 0], &[SELF_VSPACE]);
+    let r = map_frame(SELF_VSPACE, f1, va, R_READWRITE, 0);
     check(r == 0, "audit_d23_map_f1");
     *(va as *mut u64) = 0x1111_2222_3333_4444;
-    let r = invoke_caps(f2, page_map_label(), &[va, R_READWRITE, 0], &[SELF_VSPACE]);
+    let r = map_frame(SELF_VSPACE, f2, va, R_READWRITE, 0);
     #[cfg(target_arch = "riscv64")]
     { check(r == SE_DELETE_FIRST, "audit_d23_riscv_overwrite_delete_first"); }
     #[cfg(not(target_arch = "riscv64"))]
@@ -380,7 +380,7 @@ pub(crate) unsafe fn run() {
         if r != 0 {
             let ipb = make_frame();
             let buf_va = IPC_BUF_VA + 14 * 0x1000;
-            let _ = invoke_caps(ipb, page_map_label(), &[buf_va, R_READWRITE, 0], &[SELF_VSPACE]);
+            let _ = map_frame(SELF_VSPACE, ipb, buf_va, R_READWRITE, 0);
             let r = invoke_caps(t, INV_TCBCONFIGURE, &[0, 0, buf_va], &[SELF_CNODE, SELF_VSPACE, ipb]);
             check(r == 0, "audit_d35_tcb_configure");
         }
@@ -414,7 +414,7 @@ pub(crate) unsafe fn run() {
         let ipb7 = make_frame();
         check(!is_err(ipb7), "audit_d7_ipb_create");
         let buf7 = IPC_BUF_VA + 16 * 0x1000;
-        let r = invoke_caps(ipb7, page_map_label(), &[buf7, R_READWRITE, 0], &[SELF_VSPACE]);
+        let r = map_frame(SELF_VSPACE, ipb7, buf7, R_READWRITE, 0);
         check(r == 0, "audit_d7_ipb_map");
         let r = invoke_caps(t7, INV_TCBCONFIGURE, &[0, 0, buf7], &[SELF_CNODE, SELF_VSPACE, ipb7]);
         check(r == 0, "audit_d7_configure");
@@ -457,7 +457,7 @@ pub(crate) unsafe fn run() {
         let ipb9 = make_frame();
         check(!is_err(ipb9), "audit_d9_ipb_create");
         let buf9 = IPC_BUF_VA + 17 * 0x1000;
-        let r = invoke_caps(ipb9, page_map_label(), &[buf9, R_READWRITE, 0], &[SELF_VSPACE]);
+        let r = map_frame(SELF_VSPACE, ipb9, buf9, R_READWRITE, 0);
         check(r == 0, "audit_d9_ipb_map");
         let r = invoke_caps(t9, INV_TCBCONFIGURE, &[0, 0, buf9], &[SELF_CNODE, SELF_VSPACE, ipb9]);
         check(r == 0, "audit_d9_configure");
@@ -516,7 +516,7 @@ pub(crate) unsafe fn run() {
         let fr = make_frame();
         check(!is_err(fr), "audit_d22_frame_create");
         let va = arch::DATA_VA + 0x40_0000;
-        let r = invoke_caps(fr, page_map_label(), &[va, R_READ, 0], &[SELF_VSPACE]);
+        let r = map_frame(SELF_VSPACE, fr, va, R_READ, 0);
         check(r == 0, "audit_d22_ro_map");
         let r = invoke_caps(SELF_VSPACE, al::ARM_VSPACE_INVALIDATE_DATA, &[va, va + 0x1000], &[]);
         check(r == SE_ILLEGAL_OPERATION, "audit_d22_invalidate_ro_illegal");
@@ -565,7 +565,7 @@ pub(crate) unsafe fn run() {
         let ipb = make_frame();
         check(!is_err(ipb), "audit_d33_ipb_create");
         let buf = IPC_BUF_VA + 18 * 0x1000;
-        let _ = invoke_caps(ipb, page_map_label(), &[buf, R_READWRITE, 0], &[SELF_VSPACE]);
+        let _ = map_frame(SELF_VSPACE, ipb, buf, R_READWRITE, 0);
         let r = invoke_caps(t, INV_TCBCONFIGURE, &[0, 0, buf], &[SELF_CNODE, SELF_VSPACE, ipb]);
         check(r == 0, "audit_d33_configure");
         let sc = make_sched_context(8);
@@ -607,7 +607,7 @@ pub(crate) unsafe fn run() {
         let ipb = make_frame();
         check(!is_err(ipb), "audit_d34_ipb_create");
         let buf = IPC_BUF_VA + 19 * 0x1000;
-        let _ = invoke_caps(ipb, page_map_label(), &[buf, R_READWRITE, 0], &[SELF_VSPACE]);
+        let _ = map_frame(SELF_VSPACE, ipb, buf, R_READWRITE, 0);
         let r = invoke_caps(t, INV_TCBCONFIGURE, &[0, 0, buf], &[SELF_CNODE, SELF_VSPACE, ipb]);
         check(r == 0, "audit_d34_configure");
         let sc = make_sched_context(8);

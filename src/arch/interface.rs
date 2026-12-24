@@ -26,6 +26,15 @@ pub trait Arch {
 
     const PAGE: u64;
     fn map_page(space: u64, vaddr: u64, paddr: u64, perms: u64);
+    fn map_page_existing(space: u64, vaddr: u64, paddr: u64, perms: u64) -> bool;
+    /// Initialise a VSpace root page (copy global kernel mappings).
+    fn init_vspace_root(base: u64) -> bool;
+    /// seL4 lookupPTSlot: Some(ptBitsLeft) when the leaf table path for a Frame
+    /// at `vaddr`/`size` is missing (no implicit allocation on Page_Map).
+    fn missing_leaf_bits(space: u64, vaddr: u64, size: u64) -> Option<u64>;
+    /// seL4 lookupPDSlot/lookupPDPTSlot: Some(bitsLeft) when the parent table
+    /// for a PageTableMap at `level` is missing.
+    fn table_parent_missing_bits(space: u64, level: u64, vaddr: u64) -> Option<u64>;
     fn unmap_frame(space: u64, frame: u64) -> usize;
     fn unmap_va(space: u64, vaddr: u64) -> bool;
     fn protect_va(space: u64, vaddr: u64, perms: u64, attrs: u64) -> bool;
@@ -91,6 +100,20 @@ pub const fn page_size() -> u64 { Impl::PAGE }
 #[inline]
 pub fn map_page(space: u64, vaddr: u64, paddr: u64, perms: u64) {
     Impl::map_page(space, vaddr, paddr, perms)
+}
+#[inline]
+pub fn map_page_existing(space: u64, vaddr: u64, paddr: u64, perms: u64) -> bool {
+    Impl::map_page_existing(space, vaddr, paddr, perms)
+}
+#[inline]
+pub fn init_vspace_root(base: u64) -> bool { Impl::init_vspace_root(base) }
+#[inline]
+pub fn missing_leaf_bits(space: u64, vaddr: u64, size: u64) -> Option<u64> {
+    Impl::missing_leaf_bits(space, vaddr, size)
+}
+#[inline]
+pub fn table_parent_missing_bits(space: u64, level: u64, vaddr: u64) -> Option<u64> {
+    Impl::table_parent_missing_bits(space, level, vaddr)
 }
 #[inline]
 pub fn unmap_frame(space: u64, frame: u64) -> usize { Impl::unmap_frame(space, frame) }

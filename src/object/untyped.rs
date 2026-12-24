@@ -142,9 +142,11 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             #[cfg(target_arch = "x86_64")]
             match new_type {
                 OT_X64_PML4 => {
-                    let root = crate::arch::new_kernel_space();
+                    // seL4 VSpace root: the page-table page is the object's own
+                    // untyped memory; copyGlobalMappings initialises PML4[0].
+                    let _ = crate::arch::x86_64::paging::init_vspace_root(base);
                     let mut e = init_entry(ObjType::VSpace, base, 0, true);
-                    e.mmio_base = root; e.frame_size = 4096;
+                    e.mmio_base = base; e.frame_size = 4096;
                     let id = take_slot(e)?;
                     return Some((id, ObjKind::VSpace(id)));
                 }
@@ -226,9 +228,9 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             #[cfg(target_arch = "aarch64")]
             match new_type {
                 OT_ARM_VSPACE => {
-                    let root = crate::arch::new_kernel_space();
+                    let _ = crate::arch::aarch64::paging::init_vspace_root(base);
                     let mut e = init_entry(ObjType::VSpace, base, 0, true);
-                    e.mmio_base = root; e.frame_size = 4096;
+                    e.mmio_base = base; e.frame_size = 4096;
                     let id = take_slot(e)?;
                     return Some((id, ObjKind::VSpace(id)));
                 }

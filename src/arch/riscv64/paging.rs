@@ -36,18 +36,12 @@ fn zero_table(pa: u64) { unsafe { core::ptr::write_bytes(pa as *mut u8, 0, 0x100
 unsafe fn read_entry(table: u64, i: usize) -> u64 { core::ptr::read_volatile((table + (i as u64) * 8) as *const u64) }
 unsafe fn write_entry(table: u64, i: usize, v: u64) { core::ptr::write_volatile((table + (i as u64) * 8) as *mut u64, v) }
 
-/// Build a fresh top (L2) table mapping the qemu-virt identity window so the
-/// kernel (loaded at 0x8000_0000), RAM (0x8000_0000..), and MMIO keep working after
-/// Sv39 is enabled. QEMU virt places everything in [0, 0x1_0000_0000) (4 GiB): the
-/// CLINT/PLIC/PCIe at low addresses, RAM at 0x8000_0000. We identity-map the first
-/// 4 GiB with 2 MiB megapage leaves (L2 indices 0..3, each backed by an L1 table).
-/// This covers device MMIO + the kernel image + the loader-pinned DTB at 0x8700_0000.
-pub fn new_kernel_space() -> u64 {
-    let l2 = alloc_frame().unwrap_or(0x8020_0000);
+/// Build the kernel identity map (first 4 GiB with 2 MiB megapage leaves) in
+/// the L2 root page at `l2`, allocating one L1 table per L2 entry. Used both
+/// for the boot root (`new_kernel_space`) and for VSpace roots retyped from
+/// untyped (`init_vspace_root`, seL4 copyGlobalMappings equivalent).
+fn build_identity_l2(l2: u64) {
     zero_table(l2);
-    let _ = crate::object::register_pagetable_page(l2, 0);
-    // Cover L2[0..4] => VA 0..4 GiB. Each L2 entry points at an L1 table of 512
-    // 2 MiB megapages; leaf = R|W|X|A|D|G (kernel identity: full access).
     let mut l2i = 0usize;
     while l2i < 4 {
         let l1 = match alloc_frame() { Some(f) => f, None => break };
@@ -63,36 +57,80 @@ pub fn new_kernel_space() -> u64 {
         }
         l2i += 1;
     }
+}
+
+/// Build a fresh top (L2) table mapping the qemu-virt identity window so the
+/// kernel (loaded at 0x8000_0000), RAM (0x8000_0000..), and MMIO keep working after
+/// Sv39 is enabled. QEMU virt places everything in [0, 0x1_0000_0000) (4 GiB): the
+/// CLINT/PLIC/PCIe at low addresses, RAM at 0x8000_0000. We identity-map the first
+/// 4 GiB with 2 MiB megapage leaves (L2 indices 0..3, each backed by an L1 table).
+/// This covers device MMIO + the kernel image + the loader-pinned DTB at 0x8700_0000.
+pub fn new_kernel_space() -> u64 {
+    let l2 = alloc_frame().unwrap_or(0x8020_0000);
+    let _ = crate::object::register_pagetable_page(l2, 0);
+    build_identity_l2(l2);
     l2
 }
 
-/// Walk/create L2->L1->L0 for `vaddr`; returns (L0 table phys, L0 index).
+/// Initialise a VSpace root page (from an untyped): build the kernel identity
+/// map directly in that page (seL4 copyGlobalMappings).
+pub fn init_vspace_root(base: u64) -> bool {
+    if base == 0 || base & 0xfff != 0 { return false; }
+    build_identity_l2(base);
+    true
+}
+
+/// Walk existing tables L2->L1->L0 for `vaddr`; returns (L0 table phys, L0
+/// index) or None when a table is missing or a megapage leaf blocks the walk.
 unsafe fn walk_to_l0(root: u64, vaddr: u64) -> Option<(u64, usize)> {
     let i2 = ((vaddr >> 30) & 0x1ff) as usize;
     let i1 = ((vaddr >> 21) & 0x1ff) as usize;
     let i0 = ((vaddr >> 12) & 0x1ff) as usize;
-    // L2 -> L1. A valid leaf (1 GiB gigapage) cannot be split here: return
-    // None instead of silently replacing it with an empty table.
-    let mut e = read_entry(root, i2);
-    if e & V != 0 && (e & (R|W|X)) != 0 { return None; }
-    let l1 = if e & V != 0 {
-        ((e >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12
-    } else {
-        let t = alloc_frame()?; zero_table(t);
-        let _ = crate::object::register_pagetable_page(t, 1);
-        write_entry(root, i2, (pte_ppn(t) << 10) | V); t
-    };
-    // L1 -> L0: same rule for a 2 MiB megapage leaf.
-    e = read_entry(l1, i1);
-    if e & V != 0 && (e & (R|W|X)) != 0 { return None; }
-    let l0 = if e & V != 0 {
-        ((e >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12
-    } else {
-        let t = alloc_frame()?; zero_table(t);
-        let _ = crate::object::register_pagetable_page(t, 2);
-        write_entry(l1, i1, (pte_ppn(t) << 10) | V); t
-    };
+    let e2 = read_entry(root, i2);
+    if e2 & V == 0 || e2 & (R | W | X) != 0 { return None; }
+    let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+    let e1 = read_entry(l1, i1);
+    if e1 & V == 0 || e1 & (R | W | X) != 0 { return None; }
+    let l0 = ((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
     Some((l0, i0))
+}
+
+/// Missing-page-table bits for a Frame_Map at `vaddr`/`size` (seL4 lookupPTSlot
+/// semantics): Some(ptBitsLeft) when the leaf table path is missing, None when
+/// the leaf slot is reachable.
+pub fn missing_leaf_bits(root: u64, vaddr: u64, size: u64) -> Option<u64> {
+    if root == 0 { return Some(30); }
+    let i2 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 21) & 0x1ff) as usize;
+    unsafe {
+        let e2 = read_entry(root, i2);
+        if e2 & V == 0 { return Some(30); }
+        if size == 0x4000_0000 { return None; }
+        if e2 & (R | W | X) != 0 { return Some(30); }
+        let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+        if size == 0x20_0000 { return None; }
+        let e1 = read_entry(l1, i1);
+        if e1 & V == 0 { return Some(21); }
+        if e1 & (R | W | X) != 0 { return Some(21); }
+        None
+    }
+}
+
+/// Missing parent bits for PageTableMap at `level` (1=L1 in root, 2=L0 in L1).
+pub fn table_parent_missing_bits(root: u64, level: u64, vaddr: u64) -> Option<u64> {
+    if root == 0 { return Some(30); }
+    if level <= 1 { return None; }
+    let i2 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 21) & 0x1ff) as usize;
+    unsafe {
+        let e2 = read_entry(root, i2);
+        if e2 & V == 0 { return Some(30); }
+        if e2 & (R | W | X) != 0 { return Some(30); }
+        let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+        let e1 = read_entry(l1, i1);
+        if e1 & V == 0 { return Some(21); }
+        None
+    }
 }
 
 /// Map a huge Frame of `size` bytes (4096, 2 MiB, 1 GiB) at `vaddr` -> `paddr`
@@ -100,8 +138,7 @@ unsafe fn walk_to_l0(root: u64, vaddr: u64) -> Option<(u64, usize)> {
 /// Returns true on success. (seL4 Page_Map for a large frame object.)
 pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -> bool {
     if size == PAGE {
-        map_page(pml4, vaddr, paddr, flags);
-        return true;
+        return map_page(pml4, vaddr, paddr, flags);
     }
     if size != 0x20_0000 && size != 0x4000_0000 { return false; }
     if vaddr & (size - 1) != 0 || paddr & (size - 1) != 0 { return false; }
@@ -116,20 +153,11 @@ pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -
             core::arch::asm!("sfence.vma", options(nomem, nostack));
             return true;
         }
-        // 2 MiB: need an L1 table; if the L2 entry is a 1 GiB leaf, refuse.
-        let mut e = read_entry(pml4, i2);
-        let l1 = if e & V == 0 {
-            let t = match alloc_frame() { Some(t) => t, None => return false };
-            zero_table(t);
-            write_entry(pml4, i2, (pte_ppn(t) << 10) | V);
-            t
-        } else if e & (R | W | X) != 0 {
-            return false;
-        } else {
-            ((e >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12
-        };
-        e = read_entry(l1, i1);
-        if e & V != 0 { return false; }
+        let e2 = read_entry(pml4, i2);
+        if e2 & V == 0 || e2 & (R | W | X) != 0 { return false; }
+        let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+        let e1 = read_entry(l1, i1);
+        if e1 & V != 0 { return false; }
         write_entry(l1, i1, d);
         core::arch::asm!("sfence.vma", options(nomem, nostack));
         true
@@ -167,12 +195,44 @@ fn leaf_flags(flags: u64) -> u64 {
     d
 }
 
-pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
+/// Map a 4 KiB page using existing page tables only (seL4 explicit PageTable
+/// model: never allocates intermediate tables). Returns false if a table is
+/// missing or a megapage leaf blocks the walk.
+pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) -> bool {
     unsafe {
-        if let Some((l0, i0)) = walk_to_l0(pml4, vaddr) {
-            let d = (pte_ppn(paddr) << 10) | leaf_flags(flags);
-            write_entry(l0, i0, d);
-        }
+        let Some((l0, i0)) = walk_to_l0(pml4, vaddr) else { return false };
+        let d = (pte_ppn(paddr) << 10) | leaf_flags(flags);
+        write_entry(l0, i0, d);
+        core::arch::asm!("sfence.vma", options(nomem, nostack));
+        true
+    }
+}
+
+/// Kernel-internal / boot mapping: allocate any missing intermediate tables
+/// from the kernel page-table allocator (never used by Page_Map).
+pub fn map_page_alloc(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
+    unsafe {
+        let i2 = ((vaddr >> 30) & 0x1ff) as usize;
+        let i1 = ((vaddr >> 21) & 0x1ff) as usize;
+        let i0 = ((vaddr >> 12) & 0x1ff) as usize;
+        let e2 = read_entry(pml4, i2);
+        if e2 & V != 0 && e2 & (R | W | X) != 0 { return; }
+        let l1 = if e2 & V != 0 { ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12 } else {
+            let Some(t) = alloc_frame() else { return };
+            zero_table(t);
+            write_entry(pml4, i2, (pte_ppn(t) << 10) | V);
+            t
+        };
+        let e1 = read_entry(l1, i1);
+        if e1 & V != 0 && e1 & (R | W | X) != 0 { return; }
+        let l0 = if e1 & V != 0 { ((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12 } else {
+            let Some(t) = alloc_frame() else { return };
+            zero_table(t);
+            write_entry(l1, i1, (pte_ppn(t) << 10) | V);
+            t
+        };
+        let d = (pte_ppn(paddr) << 10) | leaf_flags(flags);
+        write_entry(l0, i0, d);
         core::arch::asm!("sfence.vma", options(nomem, nostack));
     }
 }
@@ -287,12 +347,12 @@ pub fn probe_user_paddr(root: u64, vaddr: u64, write: bool) -> Option<u64> {
 
 pub fn map_identity_range(pml4: u64, from: u64, to: u64) {
     let mut a = from & !0xfff;
-    while a < to { map_page(pml4, a, a, PTE_PRESENT | PTE_WRITE); a += PAGE; }
+    while a < to { map_page_alloc(pml4, a, a, PTE_PRESENT | PTE_WRITE); a += PAGE; }
 }
-pub fn map_mmio(pml4: u64, paddr: u64) { map_page(pml4, paddr, paddr, PTE_PRESENT | PTE_WRITE); }
+pub fn map_mmio(pml4: u64, paddr: u64) { map_page_alloc(pml4, paddr, paddr, PTE_PRESENT | PTE_WRITE); }
 /// Map a device MMIO page with explicit write permission (DEVICE_MAP must not
 /// make a read-only Device cap writable).
-pub fn map_mmio_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) { map_device_user_rw(pml4, vaddr, paddr, write); }
+pub fn map_mmio_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) -> bool { map_device_user_rw(pml4, vaddr, paddr, write) }
 
 /// Clear every Sv39 leaf PTE in `pml4` that maps `frame` (L2->L1->L0 walk).
 /// Returns the number of mappings cleared. Needed so destroying a SharedRegion
@@ -472,16 +532,14 @@ pub fn pt_table_at(root: u64, level: u64, vaddr: u64) -> Option<u64> {
 }
 
 /// Free the Sv39 page-table tree of a dying VSpace (L2 root, L1/L0 tables).
+/// L2[0..4] is the shared global kernel identity map and is never freed here.
 /// Leaf frames are owned by Frame/SharedPage/SharedRegion/Untyped objects and
-/// are never freed here (seL4: VSpace does not own mapped frames); legacy
-/// task-owned image/stack frames are freed unless an object owns them.
+/// are never freed here (seL4: VSpace does not own mapped frames).
 pub fn free_user_space(pml4: u64) {
     crate::object::forget_pagetable_pages();
     if pml4 == 0 { return; }
-    let owned = crate::object::owned_frame_ranges();
-    let clock_frame = crate::clock::phys();
     unsafe {
-        for i2 in 0..ENTRIES {
+        for i2 in 4..ENTRIES {
             let e2 = read_entry(pml4, i2);
             if e2 & V == 0 || e2 & (R | W | X) != 0 { continue; }
             let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
@@ -489,15 +547,6 @@ pub fn free_user_space(pml4: u64) {
                 let e1 = read_entry(l1, i1);
                 if e1 & V == 0 || e1 & (R | W | X) != 0 { continue; }
                 let l0 = ((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
-                for i0 in 0..ENTRIES {
-                    let e0 = read_entry(l0, i0);
-                    if e0 & V == 0 || e0 & (R | W | X) == 0 { continue; }
-                    let fr = ((e0 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
-                    // Kernel identity map lives in L2[0..4] (i2 < 4): never free.
-                    if i2 >= 4 && fr != clock_frame && !crate::object::frame_in_ranges(&owned, fr) && !crate::pmm::in_boot_untyped(fr) {
-                        crate::pmm::free_frame(fr);
-                    }
-                }
                 if !crate::object::pagetable_is_untyped_page(l0) { crate::pmm::free_meta_or_frame(l0); }
             }
             if !crate::object::pagetable_is_untyped_page(l1) { crate::pmm::free_meta_or_frame(l1); }
@@ -576,28 +625,17 @@ pub fn protect_va(root: u64, vaddr: u64, flags: u64) -> bool {
 
 /// Map a user page (U-mode) at `vaddr`->`paddr`, normal RWX.
 pub fn map_user_low(root: u64, vaddr: u64, paddr: u64) -> Option<()> {
-    unsafe {
-        if let Some((l0, i0)) = walk_to_l0(root, vaddr) {
-            let d = (pte_ppn(paddr) << 10) | V | R | W | X | A | D | U;
-            write_entry(l0, i0, d);
-            core::arch::asm!("sfence.vma", options(nomem, nostack));
-        }
-    }
+    map_page_alloc(root, vaddr, paddr, PTE_PRESENT | PTE_USER);
     Some(())
 }
 
 /// Map a user (U-mode) page with explicit write/execute permissions (W^X).
 /// `exec=false` leaves X clear so EL0 can read/write but not execute it.
 pub fn map_user_ex(root: u64, vaddr: u64, paddr: u64, write: bool, exec: bool) -> Option<()> {
-    unsafe {
-        if let Some((l0, i0)) = walk_to_l0(root, vaddr) {
-            let mut d = (pte_ppn(paddr) << 10) | V | R | U | A | D;
-            if write { d |= W; }
-            if exec { d |= X; }
-            write_entry(l0, i0, d);
-            core::arch::asm!("sfence.vma", options(nomem, nostack));
-        }
-    }
+    let mut flags = PTE_PRESENT | PTE_USER;
+    if write { flags |= PTE_WRITE; }
+    if !exec { flags |= PTE_NX; }
+    map_page_alloc(root, vaddr, paddr, flags);
     Some(())
 }
 
@@ -612,17 +650,16 @@ pub fn mmu_on() {
 }
 
 /// Map a device MMIO page into a user space with explicit write permission.
-pub fn map_device_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) {
-    map_device_user_attrs(pml4, vaddr, paddr, write, 0);
+pub fn map_device_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) -> bool {
+    map_device_user_attrs(pml4, vaddr, paddr, write, 0)
 }
 
 /// seL4 riscv `makeUserPTE` for device frames: VMAttributes has only the
 /// ExecuteNever bit (bit0); device pages are non-executable by default and
 /// carry the device (non-cached) mapping.
-pub fn map_device_user_attrs(pml4: u64, vaddr: u64, paddr: u64, write: bool, attrs: u64) {
+pub fn map_device_user_attrs(pml4: u64, vaddr: u64, paddr: u64, write: bool, attrs: u64) -> bool {
     let _ = attrs; // riscvExecuteNever: device memory is always NX here
-    let _ = map_user_ex(pml4, vaddr, paddr, write, false);
-    unsafe { core::arch::asm!("sfence.vma", options(nomem, nostack)); }
+    map_user_ex(pml4, vaddr, paddr, write, false).is_some()
 }
 
 /// Translate a user virtual address to a physical address by walking Sv39 `root`.

@@ -50,70 +50,129 @@ fn zero_table(pa: u64) { unsafe { core::ptr::write_bytes(pa as *mut u8, 0, 0x100
 unsafe fn read_entry(table: u64, i: usize) -> u64 { core::ptr::read_volatile((table + (i as u64)*8) as *const u64) }
 unsafe fn write_entry(table: u64, i: usize, v: u64) { core::ptr::write_volatile((table + (i as u64)*8) as *mut u64, v) }
 
-pub fn new_kernel_space() -> u64 {
-    let l0 = alloc_frame().unwrap_or(0x4A00_0000);
+/// Global kernel L0 root: identity map of low 1 GiB device + RAM bank with 1
+/// GiB L1 blocks, shared by every VSpace (seL4 `copyGlobalMappings`). Backed by
+/// static BSS pages (inside the kernel image, reserved by the PMM) because it
+/// is built in `mmu_on` before the PMM exists.
+#[repr(C, align(4096))]
+struct AlignTable([u64; 512]);
+static mut GLOBAL_L0_STORAGE: AlignTable = AlignTable([0; 512]);
+static mut GLOBAL_L1_STORAGE: AlignTable = AlignTable([0; 512]);
+static GLOBAL_ROOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn global_root() -> u64 {
+    let g = GLOBAL_ROOT.load(core::sync::atomic::Ordering::Acquire);
+    if g != 0 { return g; }
+    let l0 = (&raw const GLOBAL_L0_STORAGE) as u64;
+    let l1 = (&raw const GLOBAL_L1_STORAGE) as u64;
     zero_table(l0);
-    let _ = crate::object::register_pagetable_page(l0, 0);
-    // Identity-map the low 1 GiB (device) and the 0x4000_0000..1GiB RAM bank (normal)
-    // as 1 GiB L1 blocks (matching the mini-kernel's working bring-up).
-    let l1 = alloc_frame().unwrap_or(0x4A01_0000);
     zero_table(l1);
     unsafe {
         write_entry(l0, 0, l1 | D_VALID | D_TABLE);
         let mut i = 0usize; let mut pa = 0u64;
         while i < 512 {
-            // UXN: EL0 may never execute the supervisor identity map (kernel text
-            // is EL1-only). PXN stays clear: the kernel executes from this block.
             let d = if i == 1 { D_ATTR_NORMAL | D_SH_INNER } else { D_ATTR_DEVICE };
             write_entry(l1, i, pa | D_VALID | D_AF | D_UXN | d);
             pa += 0x4000_0000; i += 1;
         }
     }
+    let _ = GLOBAL_ROOT.compare_exchange(0, l0, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire);
+    GLOBAL_ROOT.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// The boot/kernel L0 root (shared global mapping). Built before the PMM is
+/// initialised, so it uses fixed bootstrap pages.
+pub fn boot_root() -> u64 { global_root() }
+
+/// A new kernel-managed VSpace root (boot/root-task VSpace): allocate an L0
+/// page and copy the shared global kernel L0[0] entry into it.
+pub fn new_kernel_space() -> u64 {
+    let l0 = alloc_frame().unwrap_or(0x4A00_0000);
+    let g = global_root();
+    zero_table(l0);
+    unsafe { write_entry(l0, 0, read_entry(g, 0)); }
     l0
 }
 
-/// Ensure L0/L1/L2/L3 tables exist for `vaddr`; returns the L3 table phys addr and
-/// the L3 index, so a caller can install a leaf descriptor.
+/// Initialise a VSpace root page (from an untyped): zero it and copy the shared
+/// global kernel L0[0] entry (seL4 `copyGlobalMappings`).
+pub fn init_vspace_root(base: u64) -> bool {
+    if base == 0 || base & 0xfff != 0 { return false; }
+    let g = global_root();
+    if g == 0 { return false; }
+    unsafe {
+        core::ptr::write_bytes(base as *mut u8, 0, 0x1000);
+        write_entry(base, 0, read_entry(g, 0));
+    }
+    true
+}
+
+/// Walk existing tables L0->L1->L2->L3 for `vaddr`; returns (L3 phys, L3 index)
+/// or None if any table is missing or a block leaf blocks the walk.
 unsafe fn walk_to_l3(root: u64, vaddr: u64) -> Option<(u64, usize)> {
     let i0 = ((vaddr >> 39) & 0x1ff) as usize;
     let i1 = ((vaddr >> 30) & 0x1ff) as usize;
     let i2 = ((vaddr >> 21) & 0x1ff) as usize;
     let i3 = ((vaddr >> 12) & 0x1ff) as usize;
-    // L0 -> L1
-    let mut e = read_entry(root, i0);
-    let l1;
-    if e & D_VALID == 0 {
-        l1 = alloc_frame()?; zero_table(l1);
-        let _ = crate::object::register_pagetable_page(l1, 1);
-        write_entry(root, i0, l1 | D_VALID | D_TABLE);
-    } else { l1 = e & 0x0000_FFFF_FFFF_F000; }
-    // L1 -> L2: REUSE an existing table (valid + D_TABLE). If the slot holds a
-    // 1 GiB BLOCK leaf we cannot split it here: return None instead of silently
-    // replacing the block with an empty table (which dropped the block mapping).
-    e = read_entry(l1, i1);
-    let l2;
-    if e & D_VALID != 0 && (e & D_TABLE) != 0 {
-        l2 = e & 0x0000_FFFF_FFFF_F000;
-    } else if e & D_VALID != 0 {
-        return None; // block leaf present
-    } else {
-        l2 = alloc_frame()?; zero_table(l2);
-        let _ = crate::object::register_pagetable_page(l2, 2);
-        write_entry(l1, i1, l2 | D_VALID | D_TABLE);
-    }
-    // L2 -> L3: same rule (never wipe a 2 MiB block leaf).
-    e = read_entry(l2, i2);
-    let l3;
-    if e & D_VALID != 0 && (e & D_TABLE) != 0 {
-        l3 = e & 0x0000_FFFF_FFFF_F000;
-    } else if e & D_VALID != 0 {
-        return None; // 2 MiB block leaf present
-    } else {
-        l3 = alloc_frame()?; zero_table(l3);
-        let _ = crate::object::register_pagetable_page(l3, 3);
-        write_entry(l2, i2, l3 | D_VALID | D_TABLE);
-    }
+    let e0 = read_entry(root, i0);
+    if e0 & D_VALID == 0 || (e0 & D_TABLE) == 0 { return None; }
+    let l1 = e0 & 0x0000_FFFF_FFFF_F000;
+    let e1 = read_entry(l1, i1);
+    if e1 & D_VALID == 0 || (e1 & D_TABLE) == 0 { return None; }
+    let l2 = e1 & 0x0000_FFFF_FFFF_F000;
+    let e2 = read_entry(l2, i2);
+    if e2 & D_VALID == 0 || (e2 & D_TABLE) == 0 { return None; }
+    let l3 = e2 & 0x0000_FFFF_FFFF_F000;
     Some((l3, i3))
+}
+
+/// Missing-page-table bits for a Frame_Map at `vaddr`/`size` (seL4 lookupPTSlot
+/// semantics): Some(ptBitsLeft) when the leaf table path is missing, None when
+/// the leaf table exists.
+pub fn missing_leaf_bits(root: u64, vaddr: u64, size: u64) -> Option<u64> {
+    if root == 0 { return Some(39); }
+    let i0 = ((vaddr >> 39) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i2 = ((vaddr >> 21) & 0x1ff) as usize;
+    unsafe {
+        let e0 = read_entry(root, i0);
+        if e0 & D_VALID == 0 || (e0 & D_TABLE) == 0 { return Some(39); }
+        let l1 = e0 & 0x0000_FFFF_FFFF_F000;
+        if size == 0x4000_0000 { return None; }
+        let e1 = read_entry(l1, i1);
+        if size == 0x20_0000 {
+            if e1 & D_VALID == 0 || (e1 & D_TABLE) == 0 { return Some(30); }
+            return None;
+        }
+        if e1 & D_VALID == 0 || (e1 & D_TABLE) == 0 { return Some(30); }
+        let l2 = e1 & 0x0000_FFFF_FFFF_F000;
+        let e2 = read_entry(l2, i2);
+        if e2 & D_VALID == 0 || (e2 & D_TABLE) == 0 { return Some(21); }
+        None
+    }
+}
+
+/// Missing parent bits for PageTableMap at `level` (1=L1, 2=L2, 3=L3).
+pub fn table_parent_missing_bits(root: u64, level: u64, vaddr: u64) -> Option<u64> {
+    if root == 0 { return Some(39); }
+    let i0 = ((vaddr >> 39) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i2 = ((vaddr >> 21) & 0x1ff) as usize;
+    unsafe {
+        if level <= 1 { return None; }
+        let e0 = read_entry(root, i0);
+        if e0 & D_VALID == 0 || (e0 & D_TABLE) == 0 { return Some(39); }
+        if level == 2 { return None; }
+        let l1 = e0 & 0x0000_FFFF_FFFF_F000;
+        let e1 = read_entry(l1, i1);
+        if e1 & D_VALID == 0 || (e1 & D_TABLE) == 0 { return Some(30); }
+        let l2 = e1 & 0x0000_FFFF_FFFF_F000;
+        if level == 3 {
+            let e2 = read_entry(l2, i2);
+            if e2 & D_VALID == 0 || (e2 & D_TABLE) == 0 { return Some(21); }
+        }
+        None
+    }
 }
 
 /// Map a huge Frame of `size` bytes (4096, 2 MiB, 1 GiB) at `vaddr` -> `paddr`
@@ -122,8 +181,7 @@ unsafe fn walk_to_l3(root: u64, vaddr: u64) -> Option<(u64, usize)> {
 /// large frame object.)
 pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -> bool {
     if size == PAGE {
-        map_page(pml4, vaddr, paddr, flags);
-        return true;
+        return map_page(pml4, vaddr, paddr, flags);
     }
     if size != 0x20_0000 && size != 0x4000_0000 { return false; }
     if vaddr & (size - 1) != 0 || paddr & (size - 1) != 0 { return false; }
@@ -131,21 +189,13 @@ pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -
     let i1 = ((vaddr >> 30) & 0x1ff) as usize;
     let i2 = ((vaddr >> 21) & 0x1ff) as usize;
     unsafe {
-        // L0 -> L1
-        let mut e = read_entry(pml4, i0);
-        let l1 = if e & D_VALID == 0 {
-            let t = match alloc_frame() { Some(t) => t, None => return false };
-            zero_table(t);
-            write_entry(pml4, i0, t | D_VALID | D_TABLE);
-            t
-        } else if (e & D_TABLE) == 0 {
-            return false; // L1 block present; refusing implicit split
-        } else { e & 0x0000_FFFF_FFFF_F000 };
+        let e0 = read_entry(pml4, i0);
+        if e0 & D_VALID == 0 || (e0 & D_TABLE) == 0 { return false; }
+        let l1 = e0 & 0x0000_FFFF_FFFF_F000;
         if size == 0x4000_0000 {
-            e = read_entry(l1, i1);
-            if e & D_VALID != 0 { return false; } // slot occupied
+            let e1 = read_entry(l1, i1);
+            if e1 & D_VALID != 0 { return false; }
             let mut d = (paddr & !0x3fff_ffff) | D_VALID | D_AF | leaf_attr(flags);
-            d |= if size == 0x4000_0000 { D_BLOCK } else { 0 };
             if flags & PTE_USER != 0 { d |= D_AP_USER; }
             if flags & PTE_WRITE == 0 { d |= 1 << 7; }
             if flags & PTE_NX != 0 { d |= D_UXN | D_PXN; }
@@ -153,16 +203,9 @@ pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -
             core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
             return true;
         }
-        // 2 MiB: L1 must point at an L2 table (create if absent).
-        e = read_entry(l1, i1);
-        let l2 = if e & D_VALID == 0 {
-            let t = match alloc_frame() { Some(t) => t, None => return false };
-            zero_table(t);
-            write_entry(l1, i1, t | D_VALID | D_TABLE);
-            t
-        } else if (e & D_TABLE) == 0 {
-            return false; // 1 GiB block present; refusing implicit split
-        } else { e & 0x0000_FFFF_FFFF_F000 };
+        let e1 = read_entry(l1, i1);
+        if e1 & D_VALID == 0 || (e1 & D_TABLE) == 0 { return false; }
+        let l2 = e1 & 0x0000_FFFF_FFFF_F000;
         let e2 = read_entry(l2, i2);
         if e2 & D_VALID != 0 { return false; }
         let mut d = (paddr & !0x1f_ffff) | D_VALID | D_AF | leaf_attr(flags);
@@ -199,32 +242,71 @@ pub fn probe_mapped_size(pml4: u64, vaddr: u64) -> u64 {
     }
 }
 
-pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
+/// Map a 4 KiB page using existing page tables only (seL4 explicit PageTable
+/// model: never allocates intermediate tables). Returns false if a table is
+/// missing or a block leaf blocks the walk.
+pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) -> bool {
     unsafe {
-        if let Some((l3, i3)) = walk_to_l3(pml4, vaddr) {
-            let mut d = (paddr & !0xfff) | D_VALID | D_AF | leaf_attr(flags) | D_TABLE;
-            if flags & PTE_USER != 0 { d |= D_AP_USER; }
-            // AP[2] (bit 7) = 1 => read-only at EL0/EL1.
-            if flags & PTE_WRITE == 0 { d |= 1 << 7; }
-            if flags & PTE_NX != 0 { d |= D_UXN | D_PXN; }
-            write_entry(l3, i3, d);
-        }
-        // NOTE: no per-page full TLB flush here. map_page is called once per page by
-        // bulk region maps (a 1 GiB region = 262144 pages); a `tlbi vmalle1` on every
-        // page was O(n) full flushes and hung the boot. The bulk mapper
-        // (sched::map_region_with_rights) issues ONE flush after its loop.
+        let Some((l3, i3)) = walk_to_l3(pml4, vaddr) else { return false };
+        let mut d = (paddr & !0xfff) | D_VALID | D_AF | leaf_attr(flags) | D_TABLE;
+        if flags & PTE_USER != 0 { d |= D_AP_USER; }
+        if flags & PTE_WRITE == 0 { d |= 1 << 7; }
+        if flags & PTE_NX != 0 { d |= D_UXN | D_PXN; }
+        write_entry(l3, i3, d);
+        core::arch::asm!("dsb sy", "isb", options(nomem, nostack));
+        true
+    }
+}
+
+/// Kernel-internal / boot mapping: allocate any missing intermediate tables
+/// from the kernel page-table allocator (never used by Page_Map).
+pub fn map_page_alloc(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
+    unsafe {
+        let i0 = ((vaddr >> 39) & 0x1ff) as usize;
+        let i1 = ((vaddr >> 30) & 0x1ff) as usize;
+        let i2 = ((vaddr >> 21) & 0x1ff) as usize;
+        let i3 = ((vaddr >> 12) & 0x1ff) as usize;
+        let e0 = read_entry(pml4, i0);
+        if e0 & D_VALID != 0 && (e0 & D_TABLE) == 0 { return; }
+        let l1 = if e0 & D_VALID == 0 {
+            let Some(t) = alloc_frame() else { return };
+            zero_table(t);
+            write_entry(pml4, i0, t | D_VALID | D_TABLE);
+            t
+        } else { e0 & 0x0000_FFFF_FFFF_F000 };
+        let mut e1 = read_entry(l1, i1);
+        if e1 & D_VALID != 0 && (e1 & D_TABLE) == 0 { return; }
+        let l2 = if e1 & D_VALID == 0 {
+            let Some(t) = alloc_frame() else { return };
+            zero_table(t);
+            write_entry(l1, i1, t | D_VALID | D_TABLE);
+            t
+        } else { e1 & 0x0000_FFFF_FFFF_F000 };
+        e1 = read_entry(l2, i2);
+        if e1 & D_VALID != 0 && (e1 & D_TABLE) == 0 { return; }
+        let l3 = if e1 & D_VALID == 0 {
+            let Some(t) = alloc_frame() else { return };
+            zero_table(t);
+            write_entry(l2, i2, t | D_VALID | D_TABLE);
+            t
+        } else { e1 & 0x0000_FFFF_FFFF_F000 };
+        let mut d = (paddr & !0xfff) | D_VALID | D_AF | leaf_attr(flags) | D_TABLE;
+        if flags & PTE_USER != 0 { d |= D_AP_USER; }
+        if flags & PTE_WRITE == 0 { d |= 1 << 7; }
+        if flags & PTE_NX != 0 { d |= D_UXN | D_PXN; }
+        write_entry(l3, i3, d);
         core::arch::asm!("dsb sy", "isb", options(nomem, nostack));
     }
 }
 
 pub fn map_identity_range(pml4: u64, from: u64, to: u64) {
     let mut a = from & !0xfff;
-    while a < to { map_page(pml4, a, a, PTE_PRESENT | PTE_WRITE); a += PAGE; }
+    while a < to { map_page_alloc(pml4, a, a, PTE_PRESENT | PTE_WRITE); a += PAGE; }
 }
-pub fn map_mmio(pml4: u64, paddr: u64) { map_page(pml4, paddr, paddr, PTE_PRESENT | PTE_WRITE); }
+pub fn map_mmio(pml4: u64, paddr: u64) { map_page_alloc(pml4, paddr, paddr, PTE_PRESENT | PTE_WRITE); }
 /// Map a device MMIO page with explicit write permission (DEVICE_MAP must not
 /// make a read-only Device cap writable).
-pub fn map_mmio_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) { map_device_user_rw(pml4, vaddr, paddr, write); }
+pub fn map_mmio_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) -> bool { map_device_user_rw(pml4, vaddr, paddr, write) }
 
 pub fn unmap_frame(pml4: u64, frame: u64) -> usize {
     // Walk every leaf under this root (4 KiB pages, 2 MiB L2 blocks and 1 GiB
@@ -341,6 +423,7 @@ pub fn attach_table(root: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
         if level == 1 {
             if read_entry(root, i0) & D_VALID != 0 { return false; }
             write_entry(root, i0, child_pa | D_VALID | D_TABLE);
+            core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
             return true;
         }
         let e0 = read_entry(root, i0);
@@ -349,6 +432,7 @@ pub fn attach_table(root: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
         if level == 2 {
             if read_entry(l1, i1) & D_VALID != 0 { return false; }
             write_entry(l1, i1, child_pa | D_VALID | D_TABLE);
+            core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
             return true;
         }
         let e1 = read_entry(l1, i1);
@@ -357,9 +441,75 @@ pub fn attach_table(root: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
         if level == 3 {
             if read_entry(l2, i2) & D_VALID != 0 { return false; }
             write_entry(l2, i2, child_pa | D_VALID | D_TABLE);
+            core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
             return true;
         }
         false
+    }
+}
+
+/// seL4 `ARMPageTableMap`: install `child_pa` at the first free level along
+/// `lookupPTSlot` (L1 in L0, L2 in L1, L3 in L2). Returns the installed level
+/// (1/2/3), or None if the walk reaches an occupied slot or a block leaf.
+pub fn attach_table_auto(root: u64, vaddr: u64, child_pa: u64) -> Option<u64> {
+    if root == 0 || child_pa == 0 || child_pa & 0xfff != 0 { return None; }
+    let i0 = ((vaddr >> 39) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i2 = ((vaddr >> 21) & 0x1ff) as usize;
+    unsafe {
+        let e0 = read_entry(root, i0);
+        if e0 & D_VALID == 0 {
+            write_entry(root, i0, child_pa | D_VALID | D_TABLE);
+            core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
+            return Some(1);
+        }
+        if (e0 & D_TABLE) == 0 { return None; }
+        let l1 = e0 & 0x0000_FFFF_FFFF_F000;
+        let e1 = read_entry(l1, i1);
+        if e1 & D_VALID == 0 {
+            write_entry(l1, i1, child_pa | D_VALID | D_TABLE);
+            core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
+            return Some(2);
+        }
+        if (e1 & D_TABLE) == 0 { return None; }
+        let l2 = e1 & 0x0000_FFFF_FFFF_F000;
+        let e2 = read_entry(l2, i2);
+        if e2 & D_VALID != 0 { return None; }
+        write_entry(l2, i2, child_pa | D_VALID | D_TABLE);
+        core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
+        Some(3)
+    }
+}
+
+/// Remove PageTable page `child_pa` from wherever it is installed under the L0
+/// root for `vaddr` (L1 in root, L2 in L1, L3 in L2).
+pub fn detach_table_auto(root: u64, vaddr: u64, child_pa: u64) -> bool {
+    if root == 0 || child_pa == 0 { return false; }
+    let i0 = ((vaddr >> 39) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i2 = ((vaddr >> 21) & 0x1ff) as usize;
+    unsafe {
+        let e0 = read_entry(root, i0);
+        if e0 & D_VALID == 0 { return false; }
+        if (e0 & D_TABLE) == 0 { return false; }
+        let l1 = e0 & 0x0000_FFFF_FFFF_F000;
+        let e1 = read_entry(l1, i1);
+        if e1 & D_VALID == 0 { return false; }
+        if (e1 & D_TABLE) == 0 { return false; }
+        let l2 = e1 & 0x0000_FFFF_FFFF_F000;
+        let e2 = read_entry(l2, i2);
+        if e2 & D_VALID == 0 || (e2 & D_TABLE) == 0 { return false; }
+        let l3 = e2 & 0x0000_FFFF_FFFF_F000;
+        if l3 == child_pa {
+            write_entry(l2, i2, 0);
+        } else {
+            let e0p = read_entry(root, i0) & 0x0000_FFFF_FFFF_F000;
+            if e0p == child_pa { write_entry(root, i0, 0); }
+            else if l1 == child_pa { write_entry(l1, i1, 0); }
+            else { return false; }
+        }
+        core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
+        true
     }
 }
 
@@ -386,12 +536,12 @@ pub fn pt_table_at(root: u64, level: u64, vaddr: u64) -> Option<u64> {
     }
 }
 
-/// Free the L0..L3 page-table tree of a dying VSpace. Leaf frames are NOT
-/// freed here: they are owned by Frame/SharedPage/SharedRegion/Untyped objects
-/// (seL4: VSpace does not own mapped frames). Only the table frames (L0 root,
-/// L1/L2/L3 tables, skipping L0[0]'s kernel identity map blocks) are released.
+/// Free the L0..L3 page-table tree of a dying VSpace. PML4/L0[0] is the shared
+/// global kernel mapping and is never freed here. Leaf frames are NOT freed:
+/// they are owned by Frame/SharedPage/SharedRegion/Untyped objects (seL4:
+/// VSpace does not own mapped frames). Only table frames allocated by the
+/// kernel (not untyped-backed PageTable objects) are released.
 pub fn free_user_space(pml4: u64) {
-    crate::object::forget_pagetable_pages();
     if pml4 == 0 { return; }
     let owned = crate::object::owned_frame_ranges();
     let clock_frame = crate::clock::phys();
@@ -403,15 +553,13 @@ pub fn free_user_space(pml4: u64) {
             for i1 in 0..512usize {
                 let e1 = read_entry(l1, i1);
                 if e1 & D_VALID == 0 { continue; }
-                if (e1 & D_TABLE) != D_TABLE { continue; } // 1 GiB block leaf
+                if (e1 & D_TABLE) != D_TABLE { continue; }
                 let l2 = e1 & 0x0000_FFFF_FFFF_F000;
                 for i2 in 0..512usize {
                     let e2 = read_entry(l2, i2);
                     if e2 & D_VALID == 0 { continue; }
-                    if (e2 & D_TABLE) != D_TABLE { continue; } // 2 MiB block leaf
+                    if (e2 & D_TABLE) != D_TABLE { continue; }
                     let l3 = e2 & 0x0000_FFFF_FFFF_F000;
-                    // Leaves of L3: free only task-owned (non-object) 4 KiB pages
-                    // that the kernel allocated for the image/stack (legacy path).
                     for i3 in 0..512usize {
                         let e3 = read_entry(l3, i3);
                         if e3 & D_VALID == 0 { continue; }
@@ -420,13 +568,25 @@ pub fn free_user_space(pml4: u64) {
                             crate::pmm::free_frame(fr);
                         }
                     }
-                    if !crate::object::pagetable_is_untyped_page(l3) { crate::pmm::free_meta_or_frame(l3); }
+                    if i0 != 0 && !crate::object::pagetable_is_untyped_page(l3) && !crate::pmm::in_boot_untyped(l3) {
+                        crate::object::forget_pagetable_page(l3);
+                        crate::pmm::free_meta_or_frame(l3);
+                    }
                 }
-                if !crate::object::pagetable_is_untyped_page(l2) { crate::pmm::free_meta_or_frame(l2); }
+                if i0 != 0 && !crate::object::pagetable_is_untyped_page(l2) && !crate::pmm::in_boot_untyped(l2) {
+                    crate::object::forget_pagetable_page(l2);
+                    crate::pmm::free_meta_or_frame(l2);
+                }
             }
-            if !crate::object::pagetable_is_untyped_page(l1) { crate::pmm::free_meta_or_frame(l1); }
+            if i0 != 0 && !crate::object::pagetable_is_untyped_page(l1) && !crate::pmm::in_boot_untyped(l1) {
+                crate::object::forget_pagetable_page(l1);
+                crate::pmm::free_meta_or_frame(l1);
+            }
         }
-        crate::pmm::free_meta_or_frame(pml4);
+        if !crate::object::pagetable_is_untyped_page(pml4) && !crate::pmm::in_boot_untyped(pml4) {
+            crate::object::forget_pagetable_page(pml4);
+            crate::pmm::free_meta_or_frame(pml4);
+        }
     }
 }
 
@@ -677,68 +837,41 @@ pub fn probe_user_paddr(root: u64, vaddr: u64, write: bool) -> Option<u64> {
 /// device block (e.g. 0x8000_0000 = L1 index 2), so replacing that block loses no
 /// live mapping. Installs an L1->L2->L3 path and a normal, EL0-RWX leaf.
 pub fn map_user_low(root: u64, vaddr: u64, paddr: u64) -> Option<()> {
-    unsafe {
-        let i0 = ((vaddr >> 39) & 0x1ff) as usize;
-        let i1 = ((vaddr >> 30) & 0x1ff) as usize;
-        let i2 = ((vaddr >> 21) & 0x1ff) as usize;
-        let i3 = ((vaddr >> 12) & 0x1ff) as usize;
-        // L0 -> L1 (should already point to a table from new_kernel_space)
-        let mut e = read_entry(root, i0);
-        let l1 = if e & D_VALID == 0 {
-            let t = alloc_frame()?; zero_table(t);
-            write_entry(root, i0, t | D_VALID | D_TABLE); t
-        } else { e & 0x0000_FFFF_FFFF_F000 };
-        // L1: replace block at i1 with a fresh table (the block was an unused device 1GiB).
-        e = read_entry(l1, i1);
-        let l2 = if e & D_VALID != 0 && (e & D_TABLE) != 0 { e & 0x0000_FFFF_FFFF_F000 }
-                 else { let t = alloc_frame()?; zero_table(t); write_entry(l1, i1, t | D_VALID | D_TABLE); t };
-        // L2 -> L3
-        e = read_entry(l2, i2);
-        let l3 = if e & D_VALID != 0 && (e & D_TABLE) != 0 { e & 0x0000_FFFF_FFFF_F000 }
-                 else { let t = alloc_frame()?; zero_table(t); write_entry(l2, i2, t | D_VALID | D_TABLE); t };
-        // Leaf: normal, AF, inner-shareable, EL0 RW (AP=01), executable (no UXN/PXN).
-        let d = (paddr & !0xfff) | D_VALID | D_AF | D_ATTR_NORMAL | D_SH_INNER | D_TABLE | D_AP_USER;
-        write_entry(l3, i3, d);
-        core::arch::asm!("dsb sy", "isb", options(nomem, nostack));
-        Some(())
-    }
+    map_page_alloc(root, vaddr, paddr, PTE_PRESENT | PTE_USER);
+    Some(())
 }
 
 /// Map a user (EL0) page with explicit execute permission (W^X): `exec=false`
 /// installs UXN|PXN (non-executable data/stack), `exec=true` allows EL0
 /// execution. Used by the EL0 image/stack builder.
 pub fn map_user_ex(root: u64, vaddr: u64, paddr: u64, write: bool, exec: bool) -> Option<()> {
-    // Reuse map_user_low's walk by mapping RWX, then protect the leaf.
-    map_user_low(root, vaddr, paddr)?;
     let mut flags = PTE_PRESENT | PTE_USER;
     if write { flags |= PTE_WRITE; }
     if !exec { flags |= PTE_NX; }
-    if protect_va(root, vaddr, flags) { Some(()) } else { None }
+    map_page_alloc(root, vaddr, paddr, flags);
+    Some(())
 }
 
 /// Map a device MMIO page into a user space with explicit write permission.
 /// AP[2] (bit 7) set = EL0 read-only; clear = read/write.
-pub fn map_device_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) {
-    map_device_user_attrs(pml4, vaddr, paddr, write, 0);
+pub fn map_device_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) -> bool {
+    map_device_user_attrs(pml4, vaddr, paddr, write, 0)
 }
 
 /// seL4 `makeUserPTE` for device frames: attributes come from the VMAttributes
 /// word (Cacheable=bit0, Parity=bit1, ExecuteNever=bit2). Without Cacheable the
 /// page is Device-nGnRnE (uncached), matching seL4's NormalMemory-only cache
 /// bit.
-pub fn map_device_user_attrs(pml4: u64, vaddr: u64, paddr: u64, write: bool, attrs: u64) {
+pub fn map_device_user_attrs(pml4: u64, vaddr: u64, paddr: u64, write: bool, attrs: u64) -> bool {
     let cacheable = attrs & crate::abi::vm_attr::CACHEABLE != 0;
-    let attr_idx = if cacheable { D_ATTR_NORMAL } else { D_ATTR_DEVICE };
-    unsafe {
-        if let Some((l3, i3)) = walk_to_l3(pml4, vaddr) {
-            let mut d = (paddr & !0xfff) | D_VALID | D_AF | attr_idx | D_TABLE | D_AP_USER;
-            if attrs & crate::abi::vm_attr::EXECUTE_NEVER != 0 { d |= D_UXN | D_PXN; }
-            else { d |= D_UXN | D_PXN; } // device memory is never executable
-            if !write { d |= 1 << 7; }
-            write_entry(l3, i3, d);
-        }
-        core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
+    let mut flags = PTE_PRESENT | PTE_USER | PTE_NX;
+    if write { flags |= PTE_WRITE; }
+    if !cacheable { flags |= PTE_DEVICE; }
+    let ok = map_page(pml4, vaddr, paddr, flags);
+    if ok {
+        unsafe { core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack)); }
     }
+    ok
 }
 
 /// Walk the page tables and return the physical address backing `vaddr`, or

@@ -67,6 +67,55 @@ fn emergency_table() -> u64 {
     EMERGENCY_TABLE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// Global kernel VSpace root: identity map of RAM + LAPIC/IOAPIC, shared by
+/// every VSpace (seL4 `copyGlobalMappings`: kernel PML4[0] entries are copied
+/// into each new VSpace root rather than rebuilding the identity map).
+static GLOBAL_ROOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn global_root() -> u64 {
+    let g = GLOBAL_ROOT.load(core::sync::atomic::Ordering::Acquire);
+    if g != 0 { return g; }
+    let pml4 = alloc_table();
+    let pdpt = alloc_table();
+    unsafe {
+        *(pml4 as *mut u64) = pdpt | PTE_PRESENT | PTE_WRITE;
+    }
+    let ram_top = crate::pmm::ram_top();
+    let cover = core::cmp::max(ram_top + 0xFFF, 0x4000_0000);
+    let gigs = ((cover + 0x3FFF_FFFF) / 0x4000_0000) as usize;
+    unsafe {
+        let pdptp = pdpt as *mut u64;
+        for gi in 0..gigs {
+            let pd = alloc_table();
+            *pdptp.add(gi) = pd | PTE_PRESENT | PTE_WRITE;
+            let pdp = pd as *mut u64;
+            let base_gib = (gi as u64) * 0x4000_0000;
+            for i in 0..512u64 {
+                let pa = base_gib + i * 0x20_0000;
+                if pa >= cover { break; }
+                *pdp.add(i as usize) = pa | PTE_PRESENT | PTE_WRITE | PTE_HUGE | PTE_GLOBAL;
+            }
+        }
+    }
+    map_page_alloc(pml4, 0xfee0_0000, 0xfee0_0000, PTE_PRESENT | PTE_WRITE | PTE_PCD | PTE_GLOBAL);
+    map_page_alloc(pml4, 0xfec0_0000, 0xfec0_0000, PTE_PRESENT | PTE_WRITE | PTE_PCD | PTE_GLOBAL);
+    let _ = GLOBAL_ROOT.compare_exchange(0, pml4, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire);
+    GLOBAL_ROOT.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Initialise a VSpace root page (from an untyped or fresh frame): zero it and
+/// copy the shared kernel PML4[0] entry (seL4 `copyGlobalMappings`).
+pub fn init_vspace_root(base: u64) -> bool {
+    if base == 0 || base & 0xfff != 0 { return false; }
+    let g = global_root();
+    if g == 0 { return false; }
+    unsafe {
+        core::ptr::write_bytes(base as *mut u8, 0, 4096);
+        *(base as *mut u64) = *(g as *const u64);
+    }
+    true
+}
+
 /// Install `child_pa` (a PageTable's page) into the parent table at `level`
 /// (1=PDPT in PML4, 2=PD in PDPT, 3=PT in PD) for `vaddr`. Parent tables must
 /// already exist and the slot must be empty. Used by the explicit PageTable
@@ -82,6 +131,7 @@ pub fn attach_table(pml4: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
             let e = (pml4 as *mut u64).add(i4);
             if *e & PTE_PRESENT != 0 { return false; }
             *e = child_pa | PTE_PRESENT | PTE_WRITE | PTE_USER;
+            if read_cr3() == pml4 { flush_current_tlb(); }
             return true;
         }
         let e4 = *((pml4 as *const u64).add(i4));
@@ -91,6 +141,7 @@ pub fn attach_table(pml4: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
             let e = pdpt.add(i3);
             if *e & PTE_PRESENT != 0 { return false; }
             *e = child_pa | PTE_PRESENT | PTE_WRITE | PTE_USER;
+            if read_cr3() == pml4 { flush_current_tlb(); }
             return true;
         }
         let e3 = *pdpt.add(i3);
@@ -100,6 +151,7 @@ pub fn attach_table(pml4: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
             let e = pd.add(i2);
             if *e & PTE_PRESENT != 0 { return false; }
             *e = child_pa | PTE_PRESENT | PTE_WRITE | PTE_USER;
+            if read_cr3() == pml4 { flush_current_tlb(); }
             return true;
         }
         false
@@ -168,54 +220,57 @@ pub fn pt_table_at(pml4: u64, level: u64, vaddr: u64) -> Option<u64> {
     }
 }
 
-/// A new address space: identity-map low 1 GiB with 2 MiB huge pages (kernel
-/// region, supervisor only), which is enough for the kernel + heap + PMM.
+/// A new kernel-managed VSpace root (boot/root-task VSpace): allocate a PML4
+/// page and copy the shared global kernel mapping (PML4[0]) into it.
 pub fn new_kernel_space() -> u64 {
     let pml4 = alloc_table();
-    let _ = crate::object::register_pagetable_page(pml4, 0);
-    let pdpt = alloc_table();
-    let _ = crate::object::register_pagetable_page(pdpt, 1);
-
-    unsafe {
-        let pml4p = pml4 as *mut u64;
-        let _pdptp = pdpt as *mut u64;
-        // PGE: only LEAF entries may carry the G bit. Intermediate directory entries
-        // (PML4/PDPT/PDE pointing at a lower table) must NOT set G (AMD is strict).
-        *pml4p.add(0) = pdpt | PTE_PRESENT | PTE_WRITE;
-    }
-
-    // Identity-map ALL managed RAM with 2 MiB huge pages, not a fixed 1 GiB: a
-    // guest can be handed > 1 GiB of RAM (seL4-style: many frames), and the kernel
-    // must be able to dereference every frame it manages (zeroing, ELF copies).
-    // Cover [0, ram_top()) rounded up to 1 GiB boundaries, using as many
-    // PDPT/PD pairs as needed (each PD covers 1 GiB via 512 x 2 MiB leaves).
-    let ram_top = crate::pmm::ram_top();
-    let cover = core::cmp::max(ram_top + 0xFFF, 0x4000_0000); // at least the historic 1 GiB
-    // number of 1 GiB PDPT slots to fill
-    let gigs = ((cover + 0x3FFF_FFFF) / 0x4000_0000) as usize; // ceil to GiB
-    unsafe {
-        let pdptp = pdpt as *mut u64;
-        for gi in 0..gigs {
-            let pd = alloc_table();
-            *pdptp.add(gi) = pd | PTE_PRESENT | PTE_WRITE;
-            let pdp = pd as *mut u64;
-            let base_gib = (gi as u64) * 0x4000_0000;
-            for i in 0..512u64 {
-                let pa = base_gib + i * 0x20_0000;
-                // Only map up to `cover` (round up); the rest stays unmapped so a
-                // stray access to non-existent RAM still faults rather than aliasing.
-                if pa >= cover { break; }
-                *pdp.add(i as usize) = pa | PTE_PRESENT | PTE_WRITE | PTE_HUGE | PTE_GLOBAL;
-            }
-        }
-    }
-    // The local APIC page lives above 1 GiB; map it supervisor-only so that
-    // `this_cpu()` (LAPIC ID read) works under ANY task's CR3 on every core.
-    map_page(pml4, 0xfee0_0000, 0xfee0_0000, PTE_PRESENT | PTE_WRITE | PTE_PCD | PTE_GLOBAL);
-    // The IOAPIC page (0xfec00000) is likewise accessed from kernel context under
-    // any task's CR3 (e.g. SYS_IRQ_BIND -> ioapic::route). Map it supervisor-only.
-    map_page(pml4, 0xfec0_0000, 0xfec0_0000, PTE_PRESENT | PTE_WRITE | PTE_PCD | PTE_GLOBAL);
+    let g = global_root();
+    unsafe { *(pml4 as *mut u64) = *(g as *const u64); }
     pml4
+}
+
+/// Missing-page-table bits for a Frame_Map at `vaddr`/`size` (seL4
+/// lookupPTSlot semantics): Some(bitsLeft) when the required leaf table path
+/// does not exist, None when the table path is complete.
+pub fn missing_leaf_bits(pml4: u64, vaddr: u64, size: u64) -> Option<u64> {
+    if pml4 == 0 { return Some(39); }
+    let i4 = PageTable::idx(vaddr, 3);
+    let i3 = PageTable::idx(vaddr, 2);
+    let i2 = PageTable::idx(vaddr, 1);
+    unsafe {
+        let e4 = *((pml4 as *const u64).add(i4));
+        if e4 & PTE_PRESENT == 0 { return Some(39); }
+        if size == 0x4000_0000 { return None; }
+        let pdpt = (e4 & !0xfff) as *const u64;
+        let e3 = *pdpt.add(i3);
+        if size == 0x20_0000 {
+            if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 { return Some(30); }
+            return None;
+        }
+        if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 { return Some(30); }
+        let pd = (e3 & !0xfff) as *const u64;
+        let e2 = *pd.add(i2);
+        if e2 & PTE_PRESENT == 0 || e2 & PTE_HUGE != 0 { return Some(21); }
+        None
+    }
+}
+
+/// Missing parent bits for PageTableMap at `level` (1=PDPT, 2=PD, 3=PT).
+pub fn table_parent_missing_bits(pml4: u64, level: u64, vaddr: u64) -> Option<u64> {
+    if pml4 == 0 { return Some(39); }
+    let i4 = PageTable::idx(vaddr, 3);
+    let i3 = PageTable::idx(vaddr, 2);
+    let _ = PageTable::idx(vaddr, 1);
+    unsafe {
+        if level <= 1 { return None; }
+        let e4 = *((pml4 as *const u64).add(i4));
+        if e4 & PTE_PRESENT == 0 { return Some(39); }
+        if level == 2 { return None; }
+        let pdpt = (e4 & !0xfff) as *const u64;
+        let e3 = *pdpt.add(i3);
+        if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 { return Some(30); }
+        None
+    }
 }
 
 /// Map `[vaddr, vaddr+len)` to physical `paddr` with 4 KiB pages and `flags`
@@ -226,7 +281,7 @@ pub fn map_range(pml4: u64, vaddr: u64, paddr: u64, len: u64, flags: u64) {
     for i in 0..pages {
         let va = vaddr + i * PAGE;
         let pa = paddr + i * PAGE;
-        map_page(pml4, va, pa, flags);
+        map_page_alloc(pml4, va, pa, flags);
     }
 }
 
@@ -239,7 +294,7 @@ fn get_or_alloc_lvl(table: u64, index: usize, flags: u64, child_level: u64) -> u
         let e = &mut *(table as *mut u64).add(index);
         if *e & PTE_PRESENT == 0 {
             let next = alloc_table();
-            let _ = crate::object::register_pagetable_page(next, child_level);
+            let _ = child_level;
             *e = next | PTE_PRESENT | PTE_WRITE | (flags & PTE_USER);
         } else if flags & PTE_USER != 0 && *e & PTE_USER == 0 {
             // An existing intermediate entry may have been created by a
@@ -423,7 +478,7 @@ pub fn probe_pte(pml4: u64, vaddr: u64) -> Option<u64> {
 /// Identity-map a physical MMIO page into `pml4` at the same address, caching
 /// disabled (PCD) — required for device registers. Uses 4 KiB pages.
 pub fn map_mmio(pml4: u64, paddr: u64) {
-    map_page(pml4, paddr & !0xfff, paddr & !0xfff, PTE_PRESENT | PTE_WRITE | PTE_PCD);
+    map_page_alloc(pml4, paddr & !0xfff, paddr & !0xfff, PTE_PRESENT | PTE_WRITE | PTE_PCD);
 }
 
 /// Map a device MMIO page into a user space with explicit write permission
@@ -437,7 +492,7 @@ pub fn map_mmio_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) {
 /// (x86PWTBit=bit0, x86PCDBit=bit1, x86PATBit=bit2). PCD stays set unless the
 /// caller explicitly selects a cacheable attribute combination, so legacy
 /// callers passing attrs=0 keep uncached device mappings.
-pub fn map_mmio_user_rw_attrs(pml4: u64, vaddr: u64, paddr: u64, write: bool, attrs: u64) {
+pub fn map_mmio_user_rw_attrs(pml4: u64, vaddr: u64, paddr: u64, write: bool, attrs: u64) -> bool {
     let mut flags = PTE_PRESENT | PTE_USER | PTE_NX;
     if write { flags |= PTE_WRITE; }
     let pwt = attrs & crate::abi::vm_attr::X86_PWT != 0;
@@ -447,7 +502,7 @@ pub fn map_mmio_user_rw_attrs(pml4: u64, vaddr: u64, paddr: u64, write: bool, at
     if pcd { flags |= PTE_PCD; }
     if pat { flags |= PTE_PAT; }
     if !(pwt || pcd || pat) { flags |= PTE_PCD; }
-    map_page(pml4, vaddr & !0xfff, paddr & !0xfff, flags);
+    map_page(pml4, vaddr & !0xfff, paddr & !0xfff, flags)
 }
 
 /// Extend an existing identity map so `[from, to)` (2 MiB aligned) is mapped with
@@ -489,16 +544,15 @@ pub fn map_identity_range(pml4: u64, from: u64, to: u64) {
     }
 }
 
-/// Map a huge Frame of `size` bytes (4096, 2 MiB, 1 GiB) at `vaddr` -> `paddr`.
-/// The VA and PA must be aligned to `size`, and the destination leaf must be
-/// empty (no implicit splitting/overwrite of an existing mapping). Installs a
-/// leaf PTE with PTE_HUGE at the appropriate level (seL4 Page_Map with a large
-/// frame object). Returns true on success.
+/// Map a Frame of `size` bytes (4096, 2 MiB, 1 GiB) at `vaddr` -> `paddr`
+/// using only page tables that already exist (seL4 explicit PageTable model).
+/// Returns false when a required intermediate table is missing or the target
+/// slot is occupied. The caller performs the seL4 FailedLookup/DeleteFirst
+/// checks before calling.
 pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -> bool {
     if size == PAGE {
         if vaddr & 0xfff != 0 || paddr & 0xfff != 0 { return false; }
-        map_page(pml4, vaddr, paddr, flags);
-        return true;
+        return map_page(pml4, vaddr, paddr, flags);
     }
     if (size != 0x20_0000 && size != 0x4000_0000) || vaddr & (size - 1) != 0 || paddr & (size - 1) != 0 {
         return false;
@@ -507,11 +561,14 @@ pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -
     let i3 = PageTable::idx(vaddr, 2);
     let i2 = PageTable::idx(vaddr, 1);
     unsafe {
+        let e4 = (pml4 as *mut u64).add(i4);
+        if *e4 & PTE_PRESENT == 0 || *e4 & PTE_HUGE != 0 { return false; }
+        if flags & PTE_USER != 0 { *e4 |= PTE_USER; }
+        let pdpt = (*e4 & !0xfff) as *mut u64;
         if size == 0x4000_0000 {
-            // 1 GiB leaf in the PDPT.
-            let pdpt = get_or_alloc(pml4, i4, flags);
-            let e3 = (pdpt as *mut u64).add(i3);
+            let e3 = pdpt.add(i3);
             if *e3 & PTE_PRESENT != 0 { return false; }
+            if flags & PTE_USER != 0 { *e4 |= PTE_USER; }
             let hf = if flags & PTE_PAT != 0 { (flags & !PTE_PAT) | PTE_PAT_HUGE } else { flags };
             *e3 = (paddr & !0x3fff_ffff) | (hf & PTE_PERM_MASK_HUGE) | PTE_PRESENT | PTE_HUGE;
             if read_cr3() == pml4 {
@@ -519,30 +576,9 @@ pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -
             }
             return true;
         }
-        // 2 MiB leaf in the PD. If the PDPT entry is a 1 GiB huge leaf, we'd
-        // have to split it; refuse instead (explicit, no implicit split).
-        let pml4e = (pml4 as *mut u64).add(i4);
-        if *pml4e & PTE_PRESENT == 0 {
-            let t = alloc_table();
-            // The intermediate PML4 entry must carry PTE_USER when the leaf is
-            // user-accessible, or the hardware walk fails the U/S check at
-            // level 4 (#PF error code 0x7) even though the PDE has U=1.
-            *pml4e = t | PTE_PRESENT | PTE_WRITE | (flags & PTE_USER);
-        } else if *pml4e & PTE_HUGE != 0 {
-            return false;
-        } else if flags & PTE_USER != 0 {
-            *pml4e |= PTE_USER;
-        }
-        let pdpt = (*pml4e & !0xfff) as *mut u64;
         let e3 = pdpt.add(i3);
-        if *e3 & PTE_PRESENT == 0 {
-            let t = alloc_table();
-            *e3 = t | PTE_PRESENT | PTE_WRITE | (flags & PTE_USER);
-        } else if *e3 & PTE_HUGE != 0 {
-            return false;
-        } else if flags & PTE_USER != 0 {
-            *e3 |= PTE_USER;
-        }
+        if *e3 & PTE_PRESENT == 0 || *e3 & PTE_HUGE != 0 { return false; }
+        if flags & PTE_USER != 0 { *e3 |= PTE_USER; }
         let pd = (*e3 & !0xfff) as *mut u64;
         let e2 = pd.add(i2);
         if *e2 & PTE_PRESENT != 0 { return false; }
@@ -701,14 +737,43 @@ pub fn probe_mapped_size(pml4: u64, vaddr: u64) -> u64 {
     }
 }
 
-pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
+/// Map a 4 KiB page using existing page tables only (seL4 Page_Map: no
+/// implicit intermediate-table allocation). Returns false when a table is
+/// missing or a huge leaf blocks the walk.
+pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) -> bool {
     let i4 = PageTable::idx(vaddr, 3);
     let i3 = PageTable::idx(vaddr, 2);
     let i2 = PageTable::idx(vaddr, 1);
     let i1 = PageTable::idx(vaddr, 0);
-    // Refuse to map a 4 KiB page over an existing 1 GiB / 2 MiB huge leaf: the
-    // walk would otherwise install a fresh page table entry in place of the leaf
-    // (silently discarding the huge mapping). No implicit page splitting.
+    unsafe {
+        let e4 = (pml4 as *mut u64).add(i4);
+        if *e4 & PTE_PRESENT == 0 || *e4 & PTE_HUGE != 0 { return false; }
+        if flags & PTE_USER != 0 { *e4 |= PTE_USER; }
+        let pdpt = (*e4 & !0xfff) as *mut u64;
+        let e3 = pdpt.add(i3);
+        if *e3 & PTE_PRESENT == 0 || *e3 & PTE_HUGE != 0 { return false; }
+        if flags & PTE_USER != 0 { *e3 |= PTE_USER; }
+        let pd = (*e3 & !0xfff) as *mut u64;
+        let e2 = pd.add(i2);
+        if *e2 & PTE_PRESENT == 0 || *e2 & PTE_HUGE != 0 { return false; }
+        if flags & PTE_USER != 0 { *e2 |= PTE_USER; }
+        let pt = (*e2 & !0xfff) as *mut u64;
+        let e1 = pt.add(i1);
+        *e1 = (paddr & !0xfff) | flags | PTE_PRESENT;
+        if read_cr3() == pml4 {
+            core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack));
+        }
+    }
+    true
+}
+
+/// Kernel-internal / boot mapping: allocate any missing intermediate tables
+/// from the kernel page-table allocator (never used by the Page_Map syscall).
+pub fn map_page_alloc(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
+    let i4 = PageTable::idx(vaddr, 3);
+    let i3 = PageTable::idx(vaddr, 2);
+    let i2 = PageTable::idx(vaddr, 1);
+    let i1 = PageTable::idx(vaddr, 0);
     if is_huge_leaf(pml4, i4) { return; }
     let pdpt = get_or_alloc_lvl(pml4, i4, flags, 1);
     if is_huge_leaf(pdpt, i3) { return; }
@@ -886,61 +951,37 @@ pub fn cr3_value(pml4: u64, pcid: u16) -> u64 {
 }
 
 /// Free an entire user address space: walk non-zero PML4 entries, free the
-/// page-table frames and any 4 KiB leaf frames they map. Skips PML4[0]'s
-/// identity huge pages (not PMM-owned frames) and the shared clock page.
+/// page-table frames and any 4 KiB leaf frames they map. PML4[0] is the shared
+/// global kernel mapping and is never freed here; explicit untyped-backed
+/// PageTable pages are skipped (owned by their PageTable objects).
 pub fn free_user_space(pml4: u64) {
-    crate::object::forget_pagetable_pages();
+    if pml4 == 0 { return; }
     let skip_frame = crate::clock::phys();
     let owned = crate::object::owned_frame_ranges();
     unsafe {
         let pml4p = pml4 as *mut u64;
-        for i4 in 0..512usize {
+        for i4 in 1..512usize {
             let e4 = *pml4p.add(i4);
-            if e4 & PTE_PRESENT == 0 {
-                continue;
-            }
-            // PML4[0] holds the kernel identity map (huge leaves) plus any
-            // supervisor-only MMIO mappings (LAPIC/IOAPIC). Its leaf frames are
-            // not PMM-owned, but the PDPT/PD page-table frames WERE allocated by
-            // new_kernel_space() and must be freed with the VSpace (issue #22:
-            // skipping i4==0 leaked them on every VSpace destroy).
-            let kernel_slot = i4 == 0;
+            if e4 & PTE_PRESENT == 0 { continue; }
             let pdpt = (e4 & !0xfff) as *mut u64;
             for i3 in 0..512usize {
                 let e3 = *pdpt.add(i3);
-                if e3 & PTE_PRESENT == 0 {
-                    continue;
-                }
-                if e3 & PTE_HUGE != 0 {
-                    continue; // huge page: not a table frame, leave alone
-                }
+                if e3 & PTE_PRESENT == 0 { continue; }
+                if e3 & PTE_HUGE != 0 { continue; }
                 let pd = (e3 & !0xfff) as *mut u64;
                 for i2 in 0..512usize {
                     let e2 = *pd.add(i2);
-                    if e2 & PTE_PRESENT == 0 {
-                        continue;
-                    }
-                    if e2 & PTE_HUGE != 0 {
-                        continue;
-                    }
+                    if e2 & PTE_PRESENT == 0 { continue; }
+                    if e2 & PTE_HUGE != 0 { continue; }
                     let pt = (e2 & !0xfff) as *mut u64;
                     for i1 in 0..512usize {
                         let e1 = *pt.add(i1);
-                        if e1 & PTE_PRESENT == 0 {
-                            continue;
-                        }
+                        if e1 & PTE_PRESENT == 0 { continue; }
                         let frame = e1 & 0x0000_FFFF_FFFF_F000;
-                        // Only free frames this task *owns* (its image + stack).
-                        // The shared clock frame and any shared-page object frames
-                        // are owned elsewhere; freeing them here would be a
-                        // double-free / use-after-free for other tasks.
-                        // MMIO-mapped leaves (virtio window) are device memory, not
-                        // PMM frames -> never free.
                         let is_mmio = frame >= crate::platform::MMIO_BASE
                             && frame < crate::platform::MMIO_BASE
                                 + crate::platform::MMIO_SLOTS * crate::platform::MMIO_STRIDE;
-                        if !kernel_slot
-                            && frame != skip_frame
+                        if frame != skip_frame
                             && !is_mmio
                             && !crate::object::frame_in_ranges(&owned, frame)
                             && !pmm::in_boot_untyped(frame)
@@ -948,18 +989,27 @@ pub fn free_user_space(pml4: u64) {
                             pmm::free_frame(frame);
                         }
                     }
-                    if !crate::object::pagetable_is_untyped_page(pt as u64) {
-                        pmm::free_meta_or_frame(pt as u64);
+                    let pa = pt as u64;
+                    if !crate::object::pagetable_is_untyped_page(pa) && !pmm::in_boot_untyped(pa) {
+                        crate::object::forget_pagetable_page(pa);
+                        pmm::free_meta_or_frame(pa);
                     }
                 }
-                if !crate::object::pagetable_is_untyped_page(pd as u64) {
-                    pmm::free_meta_or_frame(pd as u64);
+                let pa = pd as u64;
+                if !crate::object::pagetable_is_untyped_page(pa) && !pmm::in_boot_untyped(pa) {
+                    crate::object::forget_pagetable_page(pa);
+                    pmm::free_meta_or_frame(pa);
                 }
             }
-            if !crate::object::pagetable_is_untyped_page(pdpt as u64) {
-                pmm::free_meta_or_frame(pdpt as u64);
+            let pa = pdpt as u64;
+            if !crate::object::pagetable_is_untyped_page(pa) && !pmm::in_boot_untyped(pa) {
+                crate::object::forget_pagetable_page(pa);
+                pmm::free_meta_or_frame(pa);
             }
         }
-        pmm::free_meta_or_frame(pml4);
+        if !crate::object::pagetable_is_untyped_page(pml4) && !pmm::in_boot_untyped(pml4) {
+            crate::object::forget_pagetable_page(pml4);
+            pmm::free_meta_or_frame(pml4);
+        }
     }
 }

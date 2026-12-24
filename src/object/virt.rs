@@ -81,6 +81,25 @@ pub fn forget_pagetable_pages() {
     }
 }
 
+/// Drop the borrowed PageTable object (if any) for table page `pa` when its
+/// VSpace is being torn down and the page is about to be freed.
+pub fn forget_pagetable_page(pa: u64) {
+    if pa == 0 || crate::pmm::ram_top() == 0 { return; }
+    unsafe {
+    for i in 0..objs().len() {
+        let e = &mut (*objs())[i];
+        if e.live && e.ty == ObjType::PageTable && e.frame == pa && ((e.frame_size & 0x100) != 0) {
+            e.live = false;
+            e.ty = ObjType::Endpoint;
+            e.frame = 0;
+            e.frame_size = 0;
+            if *LIVE_OBJS.get() > 0 { *LIVE_OBJS.get() -= 1; }
+            if i < *OBJ_HINT.get() { *OBJ_HINT.get() = i; }
+        }
+    }
+    }
+}
+
 /// Borrow an existing page-table page (owned by a VSpace) as a PageTable
 /// object: `pa` is the table page, `level` 0..3. The object does not own the
 /// page (destroying it will not free the frame; the VSpace still owns it).

@@ -9,7 +9,7 @@ pub(crate) unsafe fn run() {
     let ipb = make_frame();
     check(!is_err(ipb), "tcb_ipb_frame");
     let buf_va = IPC_BUF_VA + 8 * 0x1000;
-    let r = invoke_caps(ipb, page_map_label(), &[buf_va, R_READWRITE, 0], &[SELF_VSPACE]);
+    let r = map_frame(SELF_VSPACE, ipb, buf_va, R_READWRITE, 0);
     check(r == 0, "tcb_ipb_map");
     let r = invoke_caps(tcb, INV_TCBCONFIGURE, &[0, 0, buf_va], &[SELF_CNODE, SELF_VSPACE, ipb]);
     check(r == 0, "tcb_configure");
@@ -122,7 +122,7 @@ pub(crate) unsafe fn run() {
     let r = invoke_caps(SELF_CNODE, INV_CNODECOPY, &[fr_ro, ROOT_DEPTH, fr, ROOT_DEPTH, R_READ], &[SELF_CNODE]);
     check(r == 0, "tcb_frame_copy_ro");
     if r == 0 { mark_slot(fr_ro);
-        let r = invoke_caps(fr_ro, page_map_label(), &[arch::TEST_VA + 0x1000_0000, R_READWRITE, 0], &[SELF_VSPACE]);
+        let r = map_frame(SELF_VSPACE, fr_ro, arch::TEST_VA + 0x1000_0000, R_READWRITE, 0);
         check(r == 0, "tcb_frame_ro_map");
         if r == 0 { let _ = invoke0(fr_ro, page_unmap_label()); }
     }

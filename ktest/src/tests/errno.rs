@@ -64,8 +64,7 @@ pub(crate) unsafe fn run() {
     // AlignmentError: mapping a 2 MiB frame at a misaligned VA.
     let big = invoke_caps(ut, INV_UNTYPEDRETYPE, &[OT_LARGE_PAGE, 21, 0, 0, 3600, 1], &[SELF_CNODE]);
     if big == 0 {
-        let r = invoke_caps(3600, page_map_label(),
-            &[arch::DATA_VA + FRAME_SIZE_4K, R_READWRITE, 0], &[SELF_VSPACE]);
+        let r = map_frame(SELF_VSPACE, 3600, arch::DATA_VA + FRAME_SIZE_4K, R_READWRITE, 0);
         check(r == SE_ALIGNMENT_ERROR, "err_alignment");
     } else {
         check(big == SE_NOT_ENOUGH_MEMORY, "err_alignment_alloc");

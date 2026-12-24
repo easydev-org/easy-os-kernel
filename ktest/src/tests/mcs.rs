@@ -43,7 +43,7 @@ pub(crate) unsafe fn run() {
     let ipb = make_frame();
     check(!is_err(ipb), "mcs_ipb_create");
     let buf_va = IPC_BUF_VA + 11 * 0x1000;
-    let r = invoke_caps(ipb, page_map_label(), &[buf_va, R_READWRITE, 0], &[SELF_VSPACE]);
+    let r = map_frame(SELF_VSPACE, ipb, buf_va, R_READWRITE, 0);
     check(r == 0, "mcs_ipb_map");
     let r = invoke_caps(tcb, INV_TCBCONFIGURE, &[0, 0, buf_va], &[SELF_CNODE, SELF_VSPACE, ipb]);
     check(r == 0, "mcs_tcb_configure");
@@ -55,7 +55,7 @@ pub(crate) unsafe fn run() {
     let ipb2 = make_frame();
     check(!is_err(ipb2), "mcs_ipb2_create");
     let buf_va2 = IPC_BUF_VA + 12 * 0x1000;
-    let _ = invoke_caps(ipb2, page_map_label(), &[buf_va2, R_READWRITE, 0], &[SELF_VSPACE]);
+    let _ = map_frame(SELF_VSPACE, ipb2, buf_va2, R_READWRITE, 0);
     let r = invoke_caps(tcb2, INV_TCBCONFIGURE, &[0, 0, buf_va2], &[SELF_CNODE, SELF_VSPACE, ipb2]);
     check(r == 0, "mcs_tcb2_configure");
     let r = invoke_caps(tcb2, INV_TCBSETSCHEDPARAMS, &[120, 100], &[SELF_TCB, sc_cfg, 0]);

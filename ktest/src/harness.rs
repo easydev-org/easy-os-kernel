@@ -734,8 +734,7 @@ pub(crate) unsafe fn new_thread(entry: u64) -> u64 {
     if is_err(ipcbuf_frame) { return ipcbuf_frame; }
     let buf_va = IPC_BUF_VA + ((idx as u64) + 1) * 0x1000;
     SHARED_BUF[14] = buf_va;
-    let r = invoke_caps(ipcbuf_frame, page_map_label(),
-        &[buf_va, R_READWRITE, 0], &[SELF_VSPACE]);
+    let r = map_frame(SELF_VSPACE, ipcbuf_frame, buf_va, R_READWRITE, 0);
     if is_err(r) { return r; }
     let r = invoke_caps(tcb, INV_TCBCONFIGURE,
         &[0, 0, buf_va], &[SELF_CNODE, SELF_VSPACE, ipcbuf_frame]);
@@ -745,6 +744,61 @@ pub(crate) unsafe fn new_thread(entry: u64) -> u64 {
     // Write initial registers: entry + stack top.
     write_thread_entry(tcb, entry, top);
     tcb
+}
+
+/// Create the explicit seL4 PageTable objects (retyped from the boot untyped)
+/// and map them into `vspace` so the leaf page table for `va` exists. seL4
+/// Page_Map never allocates intermediate tables; ring 3 must build the paging
+/// structure itself with PageTableMap. Existing tables at a level yield
+/// DeleteFirst, which means that level is already present.
+pub(crate) unsafe fn ensure_leaf_tables(vspace: u64, va: u64) {
+    let ut = boot_untyped();
+    #[cfg(target_arch = "x86_64")]
+    {
+        let pdpt = retype(ut, OT_X86_PDPT, 12, 1);
+        if !is_err(pdpt) {
+            let r = invoke_caps(pdpt, al::X86_PDPT_MAP, &[va, 0], &[vspace]);
+            if is_err(r) { let _ = cap_delete(pdpt); }
+        }
+        let pd = retype(ut, OT_PAGE_DIRECTORY, 12, 1);
+        if !is_err(pd) {
+            let r = invoke_caps(pd, al::X86_PAGE_DIRECTORY_MAP, &[va, 0], &[vspace]);
+            if is_err(r) { let _ = cap_delete(pd); }
+        }
+        let pt = retype(ut, OT_PAGE_TABLE, 12, 1);
+        if !is_err(pt) {
+            let r = invoke_caps(pt, al::X86_PAGE_TABLE_MAP, &[va, 0], &[vspace]);
+            if is_err(r) { let _ = cap_delete(pt); }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        for _ in 0..3 {
+            let pt = retype(ut, OT_PAGE_TABLE, 12, 1);
+            if !is_err(pt) {
+                let r = invoke_caps(pt, al::ARM_PAGE_TABLE_MAP, &[va, 0], &[vspace]);
+                if is_err(r) { let _ = cap_delete(pt); }
+            }
+        }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        for _ in 0..2 {
+            let pt = retype(ut, OT_PAGE_TABLE, 12, 1);
+            if !is_err(pt) {
+                let r = invoke_caps(pt, al::RISCV_PAGE_TABLE_MAP, &[va, 0], &[vspace]);
+                if is_err(r) { let _ = cap_delete(pt); }
+            }
+        }
+    }
+    let _ = ut;
+}
+
+/// Map a Frame into `vspace` at `va` after creating any missing explicit
+/// PageTable objects (seL4 Page_Map requires the leaf table to exist).
+pub(crate) unsafe fn map_frame(vspace: u64, frame: u64, va: u64, rights: u64, attrs: u64) -> u64 {
+    ensure_leaf_tables(vspace, va);
+    invoke_caps(frame, page_map_label(), &[va, rights, attrs], &[vspace])
 }
 
 pub(crate) unsafe fn write_thread_entry(tcb: u64, entry: u64, stack: u64) {

@@ -2541,6 +2541,15 @@ fn decode_frame_invocation(
         if vm.contains(Rights::READ) && !exec_never { perms |= crate::arch::map::EXEC; }
         if vaddr & (size - 1) != 0 { return Err(SE_ALIGNMENT_ERROR); }
         let root = object::vspace_root(vs_id).ok_or(SE_INVALID_CAPABILITY)?;
+        // seL4 decodeX86FrameInvocation / decodeARMFrameInvocation /
+        // decodeRISCVFrameInvocation: lookupPTSlot must reach a leaf slot at
+        // the frame's own page size. Missing intermediate page tables are a
+        // FailedLookup (ring 3 creates PageTable objects and maps them); the
+        // kernel never allocates page tables implicitly on Page_Map.
+        if let Some(bits) = crate::arch::missing_leaf_bits(root, vaddr, size) {
+            error::set_failed_lookup(false, error::LookupFault::missing_capability(bits));
+            return Err(SE_FAILED_LOOKUP);
+        }
         let device_frame = object::frame_is_device(frame_id);
         if cur.mapped {
             // Remap: regenerate the leaf with the new rights/attributes; the
@@ -2866,8 +2875,8 @@ fn x86_table_invoke(
         }
         let root = object::vspace_root(vs_id).ok_or(SE_INVALID_CAPABILITY)?;
         let table_pa = object::pagetable_pa(pt_id).ok_or(SE_INVALID_CAPABILITY)?;
-        if crate::arch::pt_table_at(root, level - 1, vaddr).is_none() {
-            error::set_failed_lookup(false, error::LookupFault::missing_capability(0));
+        if let Some(bits) = crate::arch::table_parent_missing_bits(root, level, vaddr) {
+            error::set_failed_lookup(false, error::LookupFault::missing_capability(bits));
             return Err(SE_FAILED_LOOKUP);
         }
         if crate::arch::probe_mapped_size(root, vaddr) != 0 { return Err(SE_DELETE_FIRST); }
@@ -2936,6 +2945,74 @@ fn decode_pagetable_invocation(
             // X86PageTableMap/Unmap are only valid on a level-3 PageTable cap;
             // a PDPT/PD cap invoked with these labels is IllegalOperation.
             if object::pagetable_level(pt_id) != Some(3) { return Err(SE_ILLEGAL_OPERATION); }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if label == pt_map_label() || label == pt_unmap_label() {
+        // seL4 decodeARMPageTableInvocation: lookupPTSlot auto-level — the
+        // table is installed at the first free level along the walk (L1 in the
+        // root, L2 in an L1, L3 in an L2); no intermediate allocation.
+        if label == pt_map_label() {
+            if length < 2 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+            let cap = slot.cap(tid);
+            if cap.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+            let vaddr = get_arg(tid, 0);
+            if vaddr > crate::arch::user_top() {
+                error::set_invalid_argument(0);
+                return Err(SE_INVALID_ARGUMENT);
+            }
+            let vs_cap = extra.caps[0];
+            if !cspace::is_valid_vspace(&vs_cap) {
+                error::set_invalid_capability(1);
+                return Err(SE_INVALID_CAPABILITY);
+            }
+            let vs_id = match vs_cap.kind { ObjKind::VSpace(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
+            let root = object::vspace_root(vs_id).ok_or(SE_INVALID_CAPABILITY)?;
+            let table_pa = object::pagetable_pa(pt_id).ok_or(SE_INVALID_CAPABILITY)?;
+            let level = match crate::arch::aarch64::paging::attach_table_auto(root, vaddr, table_pa) {
+                Some(l) => l,
+                None => return Err(SE_DELETE_FIRST),
+            };
+            object::pagetable_set_level(pt_id, level);
+            let bits = match level { 1 => 39u32, 2 => 30, _ => 21 };
+            let mapped_vaddr = vaddr & !((1u64 << bits) - 1);
+            let mut nc = cap;
+            nc.mapped = true;
+            nc.map_type = crate::cap::MAP_VSPACE;
+            nc.mapped_asid = vs_id;
+            nc.mapped_vaddr = mapped_vaddr;
+            slot.set(tid, nc);
+            object::pagetable_set_mapped(pt_id, vs_id, mapped_vaddr);
+            object::note_vspace_mutation(root);
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, a.is_call);
+            return Ok(());
+        } else {
+            let cap = slot.cap(tid);
+            if cap_has_children(cap.id) {
+                error::set_revoke_first(0);
+                return Err(SE_REVOKE_FIRST);
+            }
+            let mut cap = cap;
+            if cap.mapped && cap.map_type == crate::cap::MAP_VSPACE {
+                if let Some(table_pa) = object::pagetable_pa(pt_id) {
+                    let vaddr = cap.mapped_vaddr;
+                    if let Some(root) = object::vspace_root(cap.mapped_asid) {
+                        let _ = crate::arch::aarch64::paging::detach_table_auto(root, vaddr, table_pa);
+                        unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
+                        object::note_vspace_mutation(root);
+                    }
+                    object::pagetable_clear_mapped(pt_id);
+                }
+                cap.mapped = false;
+                cap.map_type = crate::cap::MAP_NONE;
+                cap.mapped_asid = 0;
+                cap.mapped_vaddr = 0;
+                slot.set(tid, cap);
+            }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, a.is_call);
+            return Ok(());
         }
     }
     #[cfg(target_arch = "riscv64")]
@@ -3025,9 +3102,10 @@ fn decode_pagetable_invocation(
         let root = object::vspace_root(vs_id).ok_or(SE_INVALID_CAPABILITY)?;
         let table_pa = object::pagetable_pa(pt_id).ok_or(SE_INVALID_CAPABILITY)?;
         let level = object::pagetable_level(pt_id).unwrap_or(3);
-        // seL4 lookupPDSlot/lookupPDPTSlot: the parent table must exist.
-        if level > 1 && crate::arch::pt_table_at(root, level - 1, vaddr).is_none() {
-            error::set_failed_lookup(false, error::LookupFault::missing_capability(0));
+        // seL4 lookupPDSlot/lookupPDPTSlot: the parent table must exist; a
+        // missing parent is FailedLookup with the missing bits left.
+        if let Some(bits) = crate::arch::table_parent_missing_bits(root, level, vaddr) {
+            error::set_failed_lookup(false, error::LookupFault::missing_capability(bits));
             return Err(SE_FAILED_LOOKUP);
         }
         // seL4 DeleteFirst when the target slot is occupied (leaf or table).

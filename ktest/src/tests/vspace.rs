@@ -14,7 +14,7 @@ pub(crate) unsafe fn run() {
 
     // 2) Map the frame into our own VSpace at a fresh VA, write and read back.
     let va = arch::TEST_VA;
-    let r = invoke_caps(f, page_map_label(), &[va, R_READWRITE, 0], &[SELF_VSPACE]);
+    let r = map_frame(SELF_VSPACE, f, va, R_READWRITE, 0);
     check(r == 0, "vspace_frame_map");
     let p = va as *mut u64;
     core::ptr::write_volatile(p, 0xDEAD_BEEF_1234_5678);
@@ -23,17 +23,17 @@ pub(crate) unsafe fn run() {
     // seL4: re-mapping the same frame at the same VA replaces the mapping
     // (allows permission change); mapping the same frame at a different VA
     // fails because the frame cap is already mapped.
-    let r = invoke_caps(f, page_map_label(), &[va, R_READ, 0], &[SELF_VSPACE]);
+    let r = map_frame(SELF_VSPACE, f, va, R_READ, 0);
     check(r == 0, "vspace_map_same_va_remap");
-    let r = invoke_caps(f, page_map_label(), &[va, R_READWRITE, 0], &[SELF_VSPACE]);
+    let r = map_frame(SELF_VSPACE, f, va, R_READWRITE, 0);
     check(r == 0, "vspace_map_same_va_restore");
     // seL4 X86Frame: same VSpace, different VA -> InvalidArgument(0).
-    let r = invoke_caps(f, page_map_label(), &[arch::DATA_VA, R_READWRITE, 0], &[SELF_VSPACE]);
+    let r = map_frame(SELF_VSPACE, f, arch::DATA_VA, R_READWRITE, 0);
     check(r == SE_INVALID_ARGUMENT, "vspace_map_other_va_rejected");
     // Different VSpace -> InvalidCapability(1).
     let vs_other = make_vspace();
     check(!is_err(vs_other), "vspace_other_create_for_remap");
-    let r = invoke_caps(f, page_map_label(), &[va, R_READWRITE, 0], &[vs_other]);
+    let r = map_frame(vs_other, f, va, R_READWRITE, 0);
     check(r == SE_INVALID_CAPABILITY, "vspace_map_other_vspace_rejected");
 
     // seL4 USER_TOP boundary: vaddr > USER_TOP or vaddr+size > USER_TOP is
@@ -45,21 +45,21 @@ pub(crate) unsafe fn run() {
     const USER_TOP: u64 = 0x0000_7fff_ffff_ffff;
     #[cfg(target_arch = "riscv64")]
     const USER_TOP: u64 = 0x0000_003f_ffff_f000;
-    let r = invoke_caps(f, page_map_label(), &[USER_TOP, R_READWRITE, 0], &[SELF_VSPACE]);
+    let r = map_frame(SELF_VSPACE, f, USER_TOP, R_READWRITE, 0);
     check(r == SE_INVALID_ARGUMENT, "vspace_map_above_user_top_rejected");
     // The page ending exactly at USER_TOP is the last valid page (allowed by
     // the range check; may fail on alignment/occupancy, but not InvalidArgument).
     let last_va = if cfg!(target_arch = "aarch64") { (USER_TOP & !0xfff) - 0x1000 } else { USER_TOP - 0x1000 };
     let f_last = make_frame();
     check(!is_err(f_last), "vspace_last_frame_create");
-    let r = invoke_caps(f_last, page_map_label(), &[last_va, R_READWRITE, 0], &[SELF_VSPACE]);
+    let r = map_frame(SELF_VSPACE, f_last, last_va, R_READWRITE, 0);
     check(r == 0 || r == SE_DELETE_FIRST || r == SE_FAILED_LOOKUP || r == SE_ALIGNMENT_ERROR, "vspace_map_last_page_allowed");
     if r == 0 { let _ = invoke0(f_last, page_unmap_label()); }
 
     // 3) Unmap; the VA now faults (we just verify the unmap succeeds).
     let r = invoke0(f, page_unmap_label());
     check(r == 0, "vspace_frame_unmap");
-    let r = invoke_caps(f, page_map_label(), &[va, R_READWRITE, 0], &[SELF_VSPACE]);
+    let r = map_frame(SELF_VSPACE, f, va, R_READWRITE, 0);
     check(r == 0, "vspace_frame_remap");
     let r = invoke0(f, page_unmap_label());
     check(r == 0, "vspace_frame_unmap2");
@@ -69,8 +69,28 @@ pub(crate) unsafe fn run() {
     check(!is_err(vs), "vspace_create");
     let f2 = make_frame();
     check(!is_err(f2), "vspace_frame2_create");
-    let r = invoke_caps(f2, page_map_label(), &[arch::DATA_VA, R_READWRITE, 0], &[vs]);
+    let r = map_frame(vs, f2, arch::DATA_VA, R_READWRITE, 0);
     check(r == 0, "vspace_other_map");
+
+    // 4b) seL4 Page_Map requires the leaf PageTable path to exist: with no
+    // intermediate tables a Page_Map returns FailedLookup (MR0=0 wasSource,
+    // MR1=LUF_MISSING_CAPABILITY+1, MR2=bitsLeft); after explicit
+    // PageTableMap of the path the same Page_Map succeeds.
+    {
+        let vs_nt = make_vspace();
+        check(!is_err(vs_nt), "vspace_notable_create");
+        let f_nt = make_frame();
+        check(!is_err(f_nt), "vspace_notable_frame");
+        let va_nt = arch::DATA_VA + 0x8000_0000;
+        let r = invoke_caps(f_nt, page_map_label(), &[va_nt, R_READWRITE, 0], &[vs_nt]);
+        check(r == SE_FAILED_LOOKUP, "vspace_map_missing_table_failed_lookup");
+        check(cur_mr(0) == 0 && cur_mr(1) == 3, "vspace_map_missing_table_mr");
+        check(cur_mr(2) >= 12, "vspace_map_missing_table_bitsleft");
+        ensure_leaf_tables(vs_nt, va_nt);
+        let r = invoke_caps(f_nt, page_map_label(), &[va_nt, R_READWRITE, 0], &[vs_nt]);
+        check(r == 0, "vspace_map_after_explicit_pagetable");
+        let _ = invoke0(f_nt, page_unmap_label());
+    }
 
     // 5) Map a page table into a VSpace.
     let pt = make_pagetable();
@@ -103,11 +123,11 @@ pub(crate) unsafe fn run() {
         let df = retype(dev_slot, OT_PAGE, 12, 1);
         check(!is_err(df), "vspace_device_frame_create");
         let dva = arch::FRESH_HUGE_VA + 0x10_0000;
-        let r = invoke_caps(df, page_map_label(), &[dva, R_READWRITE, 0], &[SELF_VSPACE]);
+        let r = map_frame(SELF_VSPACE, df, dva, R_READWRITE, 0);
         check(r == 0, "vspace_device_frame_map");
         let r = invoke0(df, page_unmap_label());
         check(r == 0, "vspace_device_frame_unmap");
-        let r = invoke_caps(df, page_map_label(), &[dva, R_READ, 0], &[SELF_VSPACE]);
+        let r = map_frame(SELF_VSPACE, df, dva, R_READ, 0);
         check(r == 0 || r == SE_DELETE_FIRST, "vspace_device_frame_ro_map");
     }
 
@@ -200,7 +220,7 @@ pub(crate) unsafe fn run() {
     check(!is_err(f_un), "asid_frame_create");
     let r = invoke_caps(tcb_un, INV_TCBCONFIGURE, &[0, 0, 0], &[SELF_CNODE, vs_un, f_un]);
     check(r == SE_ILLEGAL_OPERATION, "asid_tcb_configure_unassigned_vspace_rejected");
-    let r = invoke_caps(f_un, page_map_label(), &[arch::TEST_VA + 0x20_0000, R_READWRITE, 0], &[vs_un]);
+    let r = map_frame(vs_un, f_un, arch::TEST_VA + 0x20_0000, R_READWRITE, 0);
     check(r == SE_INVALID_CAPABILITY, "asid_page_map_unassigned_vspace_rejected");
 
     // ASIDPoolAssign writes the mapped cap back into the slot: afterwards the
@@ -212,7 +232,7 @@ pub(crate) unsafe fn run() {
     check(r == SE_INVALID_CAPABILITY, "asid_pool_assign_twice_rejected");
     let cp = cap_copy(vs_un, ALL_RIGHTS);
     check(!is_err(cp) && cp != 0, "asid_vspace_copy_mapped_ok");
-    let r = invoke_caps(f_un, page_map_label(), &[arch::TEST_VA + 0x20_0000, R_READWRITE, 0], &[vs_un]);
+    let r = map_frame(vs_un, f_un, arch::TEST_VA + 0x20_0000, R_READWRITE, 0);
     check(r == 0, "asid_page_map_assigned_vspace_ok");
     let r = invoke_caps(tcb_un, INV_TCBCONFIGURE, &[0, 0, 0], &[SELF_CNODE, vs_un, f_un]);
     check(r == 0, "asid_tcb_configure_assigned_vspace_ok");

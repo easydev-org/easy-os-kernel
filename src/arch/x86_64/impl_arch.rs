@@ -25,7 +25,22 @@ impl Arch for X86_64 {
         if perms & map::EXEC == 0 {
             flags |= crate::paging::PTE_NX;
         }
-        crate::paging::map_page(space, vaddr, paddr, flags);
+        crate::paging::map_page_alloc(space, vaddr, paddr, flags);
+    }
+    fn map_page_existing(space: u64, vaddr: u64, paddr: u64, perms: u64) -> bool {
+        use crate::arch::interface::map;
+        let mut flags = crate::paging::PTE_PRESENT;
+        if perms & map::WRITE != 0 { flags |= crate::paging::PTE_WRITE; }
+        if perms & map::USER != 0 { flags |= crate::paging::PTE_USER; }
+        if perms & map::EXEC == 0 { flags |= crate::paging::PTE_NX; }
+        crate::paging::map_page(space, vaddr, paddr, flags)
+    }
+    fn init_vspace_root(base: u64) -> bool { crate::paging::init_vspace_root(base) }
+    fn missing_leaf_bits(space: u64, vaddr: u64, size: u64) -> Option<u64> {
+        crate::paging::missing_leaf_bits(space, vaddr, size)
+    }
+    fn table_parent_missing_bits(space: u64, level: u64, vaddr: u64) -> Option<u64> {
+        crate::paging::table_parent_missing_bits(space, level, vaddr)
     }
     fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, attrs: u64, size: u64) -> bool {
         use crate::arch::interface::map;
@@ -42,8 +57,7 @@ impl Arch for X86_64 {
     fn map_device_page(space: u64, vaddr: u64, paddr: u64, perms: u64, attrs: u64) -> bool {
         use crate::arch::interface::map;
         if vaddr & 0xfff != 0 || paddr & 0xfff != 0 { return false; }
-        crate::paging::map_mmio_user_rw_attrs(space, vaddr, paddr, perms & map::WRITE != 0, attrs);
-        true
+        crate::paging::map_mmio_user_rw_attrs(space, vaddr, paddr, perms & map::WRITE != 0, attrs)
     }
     fn unmap_frame_sized(space: u64, frame: u64, size: u64) -> usize {
         crate::paging::unmap_frame_sized(space, frame, size)

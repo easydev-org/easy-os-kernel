@@ -134,6 +134,18 @@ Notification.
   `Page_MapIO(rights, ioaddr)` + IOSpace extra cap (x86, requires a
   PCI-assigned IOSpace with rid != 0); `Page_MapEPT(gpa, rights, attr)` +
   EPT PML4 extra cap (x86); `Page_GetAddress`.
+- Explicit PageTable model (seL4 `lookupPTSlot`): `Page_Map` never allocates
+  intermediate page tables. If the leaf table path for `vaddr`/frame size is
+  missing, the invocation returns `FailedLookup` with the seL4 MR layout
+  (`MR0 = 0` wasSource, `MR1 = LUF_MISSING_CAPABILITY + 1`, `MR2 = bitsLeft`);
+  ring 3 retypes PageTable objects from untyped and installs them with
+  `PDPT Map` / `PageDirectory Map` / `PageTable Map` (x86_64) or the
+  auto-level `PageTable Map` (aarch64 L1/L2/L3, riscv64 L1/L0). A missing
+  parent table on a table map is likewise `FailedLookup` with `bitsLeft`.
+- VSpace roots retyped from untyped (`PML4` / `ARM VSpace` / riscv
+  `PageTable` size 0) are initialised by the kernel (`init_vspace_root`):
+  the object's own page is zeroed and the shared global kernel mappings are
+  copied into it (seL4 `copyGlobalMappings`).
 - x86 `PDPT Map/Unmap`, `PageDirectory Map/Unmap`, `PageTable Map/Unmap`:
   vaddr is masked down to the table's span (no AlignmentError), USER_TOP is
   checked, Unmap requires the final capability. Unmapped/detached tables are
@@ -236,8 +248,10 @@ accounting, per-core VMXON with reference counting on x86.
 - Kernel-internal allocations (page tables, VCPU VMCS pages, TCB kernel
   stacks, kernel metadata) come from the PMM, with a 32 MiB reserve kept out
   of the root untyped; user-visible objects are still retyped from untyped.
-- `Page_Map` auto-allocates intermediate page tables (user may also map
-  PageTable/PD/PDPT objects explicitly).
+- Kernel-internal / boot mappings (kernel image, IPC buffers, BootInfo,
+  device MMIO) still use a kernel-side `map_page_alloc` helper that may
+  allocate intermediate tables from the PMM; ring-3 `Page_Map` does not.
+  (removed) `Page_Map` implicit intermediate-table allocation.
 - (removed) `easyos_payload`/`EASY_BOOTINFO_PAYLOAD` boot chunk (an extra BootInfo
   chunk, allowed by seL4).
 - x86 VMM nested-KVM compatibility heuristics (guest MSR shadows, EFER/IA32e

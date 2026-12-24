@@ -16,7 +16,7 @@ pub use interface::Arch;
 pub use interface::map;
 #[allow(unused_imports)]
 pub use interface::{
-    free_user_space, map_page,
+    free_user_space, map_page, map_page_existing, init_vspace_root, missing_leaf_bits, table_parent_missing_bits,
     idle_halt, new_kernel_space, page_size, read_space,
     tlb_flush_all, unmap_frame, probe_paddr, pt_table_at, attach_table, detach_table, default_attrs, set_hw_tls_base, fpu_reset_current,
     counter, counter_hz,
