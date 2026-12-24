@@ -149,7 +149,13 @@ Residual follow-up batch (commit `cc9a0a12`..`94ea4c82`):
   D22 (aarch64 VSpace cache bad-range/unmapped/RO-invalidate), D31 (msgInfo length clamp),
   D32 (DebugNameThread IPC buffer), D33 (notification destroy wakes waiter), D34
   (suspend/resume cancels blocked receive and restarts), D48 (syscall after child suspend);
-  aarch64 root VSpace ASID map type registered; riscv TCG race in ipc_sumserver fixed.
+  aarch64 root VSpace ASID map type registered. riscv TCG `ipc_sumserver` hang root
+  cause: the ktest helper `write_thread_entry` wrote `[pc, sp, flags]` at UserContext
+  indices 0/1/2 on all arches, but seL4 riscv64 UserContext is `[pc, ra, sp, gp, s0..]`,
+  so riscv64 threads got sp=0 and faulted on their first stack push. Fixed per-arch
+  in `ktest/src/harness.rs` (`e944ffc2`). Also fixed the D27 ktest for seL4
+  `lookupPTSlot` auto-level (a 2nd PageTableMap at the same VA installs an L0 table;
+  a 3rd is DeleteFirst; unmap L0 then L1).
 - **Additional finding (not in D1–D50)**: `boot_task.rs` capped the boot payload at
   `pages <= 512` (2 MiB), unlike seL4. This was first relaxed to the remaining root CNode
   slots, then **the easyos boot payload extension was removed entirely** (kernel commit
@@ -167,8 +173,9 @@ Residual follow-up batch (commit `cc9a0a12`..`94ea4c82`):
   D23 (x86/ARM overwrite vs riscv DeleteFirst), D43 untyped copy, D41 zombie CNode SetSpace,
   D14 multi-refill/reconfigure, D25 EPT PML4 destroy keeps explicit PDPT, D24 unaligned EPT
   map, D26 IosSpace probe, and arch-specific D19/D20 (aarch64 VCPU ReadReg/WriteReg/InjectIRQ/
-  AckVPPI), D27 (riscv PageTableMap/occupied/unmap), D35 (Resume). x86_64 KVM 466 passed;
-  CI `ktest.yml` run 51579914526 green on all three arches (previous revision).
+  AckVPPI), D27 (riscv PageTableMap/occupied/unmap), D35 (Resume). Current results:
+  x86_64 KVM 528 passed, aarch64 TCG 424 passed, riscv64 TCG 422 passed (pod runs on
+  `e944ffc2`; CI `ktest.yml` on `main` triggered for the same tree).
 
 D46/D49/D50 remain documentation/test-plan items (not kernel defects).
 
