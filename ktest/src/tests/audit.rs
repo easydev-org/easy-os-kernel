@@ -265,9 +265,20 @@ pub(crate) unsafe fn run() {
         let vcpu = retype(ut, 12, 12, 1); // OT_ARM_VCPU
         check(!is_err(vcpu), "audit_d19_vcpu_create");
         if !is_err(vcpu) {
+            // When the kernel runs at EL1 (no EL2 backend in this QEMU
+            // configuration) VCPU invocations must report IllegalOperation;
+            // when EL2 is available, exercise the real shadow register state.
+            let probe = invoke_caps(vcpu, al::ARM_VCPU_WRITE_REG, &[13, 0x1234_5000], &[]);
+            let has_backend = probe == 0;
+            if !has_backend {
+                check(probe == SE_ILLEGAL_OPERATION, "audit_d19_vcpu_no_el2_illegal");
+                let r = invoke_caps(vcpu, al::ARM_VCPU_INJECT_IRQ, &[50], &[]);
+                check(r == SE_ILLEGAL_OPERATION, "audit_d20_inject_irq_no_el2_illegal");
+                let r = invoke_caps(vcpu, al::ARM_VCPU_ACK_VPPI, &[27], &[]);
+                check(r == SE_ILLEGAL_OPERATION, "audit_d20_ack_vppi_no_el2_illegal");
+            } else {
             // seL4 VCPUReg enum: 13=VBAR, 17=ELR_EL1. Write/read-back.
-            let r = invoke_caps(vcpu, al::ARM_VCPU_WRITE_REG, &[13, 0x1234_5000], &[]);
-            check(r == 0, "audit_d19_vcpu_write_vbar");
+            check(probe == 0, "audit_d19_vcpu_write_vbar");
             let r = invoke_caps(vcpu, al::ARM_VCPU_READ_REG, &[13], &[]);
             check(r == 0 && cur_mr(0) == 0x1234_5000, "audit_d19_vcpu_read_vbar");
             // Invalid register index -> InvalidArgument(1).
@@ -289,6 +300,7 @@ pub(crate) unsafe fn run() {
             check(r == SE_INVALID_ARGUMENT, "audit_d20_ack_vppi_invalid");
             let r = invoke_caps(vcpu, al::ARM_VCPU_ACK_VPPI, &[27], &[]);
             check(r == 0, "audit_d20_ack_vppi_vtimer_ok");
+            }
         }
     }
 
