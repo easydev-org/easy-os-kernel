@@ -462,7 +462,7 @@ pub(crate) unsafe fn run() {
         check(core::ptr::read_volatile(&raw const D9_DONE) == 0, "audit_d9_blocked_before_signal");
         let _ = send_msg(nf9, 0, &[1], &[]);
         let mut spins = 0u64;
-        while core::ptr::read_volatile(&raw const D9_DONE) == 0 && spins < 5_000_000 {
+        while core::ptr::read_volatile(&raw const D9_DONE) == 0 && spins < 500_000 {
             sys_yield(); spins += 1;
         }
         check(core::ptr::read_volatile(&raw const D9_DONE) == 1, "audit_d9_donated_sc_wakes_waiter");
@@ -576,7 +576,7 @@ pub(crate) unsafe fn run() {
         let r = cap_delete(nf);
         check(r == 0, "audit_d33_ntfn_delete");
         let mut spins = 0u64;
-        while core::ptr::read_volatile(&raw const D33_DONE) == 0 && spins < 2_000_000 {
+        while core::ptr::read_volatile(&raw const D33_DONE) == 0 && spins < 500_000 {
             sys_yield(); spins += 1;
         }
         check(core::ptr::read_volatile(&raw const D33_DONE) == 1, "audit_d33_waiter_woken");
@@ -616,7 +616,7 @@ pub(crate) unsafe fn run() {
         let r = invoke0(t, INV_TCBRESUME);
         check(r == 0, "audit_d34_resume_cancelled");
         let mut spins = 0u64;
-        while core::ptr::read_volatile(&raw const D34_DONE) == 0 && spins < 2_000_000 {
+        while core::ptr::read_volatile(&raw const D34_DONE) == 0 && spins < 500_000 {
             sys_yield(); spins += 1;
         }
         check(core::ptr::read_volatile(&raw const D34_DONE) == 1, "audit_d34_restarted_and_ran");
