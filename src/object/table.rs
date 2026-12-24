@@ -108,6 +108,11 @@ pub(crate) struct Entry {
     pub(crate) irq_pin: u8,
     /// IRQ handler: level/edge trigger configuration (ARM/riscv issue).
     pub(crate) irq_trigger: bool,
+    /// IRQ handler: MSI PCI bus/dev/func + handle (seL4 x86_irq_state_irq_msi).
+    pub(crate) irq_bus: u8,
+    pub(crate) irq_dev: u8,
+    pub(crate) irq_func: u8,
+    pub(crate) irq_handle: u8,
     /// EPT table objects: parent EPT PML4 object id and mapped GPA (0 = unmapped).
     pub(crate) ept_parent: u64,
     pub(crate) ept_gpa: u64,
@@ -156,7 +161,7 @@ pub(crate) const DEAD: Entry = Entry {
     frame_refs: 0, frame_size: 0, is_device: false, reply_to: -1, reply_seq: 0,
     reply_can_grant: false, reply_prev: 0, reply_next: 0, cnode: core::ptr::null_mut(), badge: 0, ntfn_sc: 0,
     ntfn_state: 0, ntfn_q: crate::sched::WaitQ::new(),
-    asid_base: 0, asid_used: 0, irq_active: false, irq_ioapic: 255, irq_pin: 255, irq_trigger: false,
+    asid_base: 0, asid_used: 0, irq_active: false, irq_ioapic: 255, irq_pin: 255, irq_trigger: false, irq_bus: 0, irq_dev: 0, irq_func: 0, irq_handle: 0,
     ept_parent: 0, ept_gpa: 0,
     tcb_vcpu: 0, tcb_ept: 0, tcb_name: [0; 16],
 };

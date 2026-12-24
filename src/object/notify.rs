@@ -267,3 +267,21 @@ pub fn notification_for_irq(irq: u8) -> Option<u64> {
 pub fn notify(id: u64) -> bool {
     notify_signal(id, 1)
 }
+
+pub fn set_irq_handler_msi(id: u64, bus: u8, dev: u8, func: u8, handle: u8) {
+    if let Some(i) = idx(id) {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler {
+            let e = &mut (*objs())[i];
+            e.irq_bus = bus; e.irq_dev = dev; e.irq_func = func; e.irq_handle = handle;
+        }
+    }
+}
+pub fn irq_handler_msi(id: u64) -> Option<(u8, u8, u8, u8)> {
+    match idx(id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler => {
+            let e = &(*objs())[i];
+            Some((e.irq_bus, e.irq_dev, e.irq_func, e.irq_handle))
+        }
+        _ => None,
+    }
+}

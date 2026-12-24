@@ -582,6 +582,28 @@ pub fn asid_pool_find_free_slot() -> Option<u64> {
 /// the object id of the registered ASID pool (0 = none).
 static ASID_TABLE: crate::sync::SyncCell<[u64; 8]> = crate::sync::SyncCell::new([0; 8]);
 
+/// seL4 `asid_map_t` type tag per ASID slot: 0 = none, 1 = VSpace, 2 = EPT.
+/// There are 8 pools x 512 slots; stored per pool bit (flat 4096 bytes).
+static ASID_MAP_TYPE: crate::sync::SyncCell<[u8; 8 * 512]> = crate::sync::SyncCell::new([0; 8 * 512]);
+
+pub const ASID_MAP_VSPACE: u8 = 1;
+pub const ASID_MAP_EPT: u8 = 2;
+pub const ASID_MAP_INVALID: u8 = 0;
+
+/// Record the type of mapping assigned to `asid` (seL4 setASIDMap).
+pub fn asid_map_set(asid: u64, ty: u8) {
+    let slot = (asid >> crate::abi::ASID_POOL_INDEX_BITS) as usize;
+    let bit = (asid & ((1u64 << crate::abi::ASID_POOL_INDEX_BITS) - 1)) as usize;
+    if slot < 8 && bit < 512 { unsafe { (*ASID_MAP_TYPE.get())[slot * 512 + bit] = ty; } }
+}
+
+/// seL4 findMapForASID / asid_map_get_type.
+pub fn asid_map_type(asid: u64) -> u8 {
+    let slot = (asid >> crate::abi::ASID_POOL_INDEX_BITS) as usize;
+    let bit = (asid & ((1u64 << crate::abi::ASID_POOL_INDEX_BITS) - 1)) as usize;
+    if slot < 8 && bit < 512 { unsafe { (*ASID_MAP_TYPE.get())[slot * 512 + bit] } } else { ASID_MAP_INVALID }
+}
+
 /// seL4 performASIDControlInvocation: register the pool object at its base
 /// index in the ASID table.
 pub fn asid_pool_register_slot(pool_id: u64, base: u64) {
@@ -645,6 +667,10 @@ pub fn vspace_assign_pool(_root: u64, _pool_id: u64, _asid: u64) {}
 /// (the pool is the one whose base index matches the ASID's pool slot).
 pub fn asid_pool_free(asid: u64) {
     if asid == 0 { return; }
+    // seL4 deleteASID: only clear a slot whose asid_map type matches the
+    // object being destroyed (a VSpace must not free an EPT's ASID slot).
+    let ty = asid_map_type(asid);
+    if ty == ASID_MAP_INVALID { return; }
     let pool_slot = (asid >> crate::abi::ASID_POOL_INDEX_BITS) as u64;
     for i in 0..objs().len() {
         let e = &mut (*objs())[i];
@@ -654,6 +680,7 @@ pub fn asid_pool_free(asid: u64) {
         if bit < (1u64 << crate::abi::ASID_POOL_INDEX_BITS) {
             e.asid_used &= !(1u64 << bit);
         }
+        asid_map_set(asid, ASID_MAP_INVALID);
     }
 }
 
@@ -997,4 +1024,16 @@ pub fn sc_core(sc_id: u64) -> u64 {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].tcb_tid.max(0) as u64,
         _ => 0,
     }
+}
+
+/// seL4 `sc_released(sc)` evaluated for the TCB currently attached to `sc_id`:
+/// the SC is schedulable (has budget) and its head refill has remaining budget.
+pub fn sc_released_for_tcb(sc_id: u64, tid: usize) -> bool {
+    let (b, _) = match sc_config(sc_id) { Some(v) => v, None => return false };
+    if b == 0 { return false; }
+    if tid != 0 && tid < crate::sched::task_count() {
+        let t = crate::sched::task_ref(tid);
+        if t.sc_obj == sc_id { return t.sc_remaining > 0; }
+    }
+    true
 }

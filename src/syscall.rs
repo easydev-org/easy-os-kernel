@@ -1362,10 +1362,11 @@ fn decode_tcb_invocation(
                     return Err(SE_ILLEGAL_OPERATION);
                 }
                 if target_tid != 0 && sched::task_ref(target_tid).state == sched::ST_BLOCKED {
-                    // seL4: tcb blocked and SC not schedulable -> IllegalOperation.
-                    let (b, _) = object::sc_config(sc_id).unwrap_or((0, 0));
-                    let active = sched::task_ref(target_tid).sc_obj == sc_id && sched::sc_remaining_of(target_tid) > 0;
-                    if !active && b == 0 { return Err(SE_ILLEGAL_OPERATION); }
+                    // seL4: isBlocked(tcb) && !sc_released(sc) -> IllegalOperation.
+                    // sc_released = the SC has a ready refill (budget > 0 and the
+                    // current refill is not exhausted).
+                    let released = object::sc_released_for_tcb(sc_id, target_tid);
+                    if !released { return Err(SE_ILLEGAL_OPERATION); }
                 }
                 object::tcb_set_sc(tcb_id, sc_id);
                 if target_tid != 0 {
@@ -1829,6 +1830,14 @@ fn decode_x86_irq_control_invocation(
         if pci_bus > PCI_BUS_MAX { error::set_range_error(0, PCI_BUS_MAX); return Err(SE_RANGE_ERROR); }
         if pci_dev > PCI_DEV_MAX { error::set_range_error(0, PCI_DEV_MAX); return Err(SE_RANGE_ERROR); }
         if pci_func > PCI_FUNC_MAX { error::set_range_error(0, PCI_FUNC_MAX); return Err(SE_RANGE_ERROR); }
+        let handle = get_arg(tid, 5);
+        let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
+        object::set_irq_handler_msi(hid, pci_bus as u8, pci_dev as u8, pci_func as u8, handle as u8);
+        let cap = Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0);
+        dest.set(tid, cap);
+        sched::task_mut(tid).state = sched::ST_RUNNABLE;
+        complete_invocation_success(tid, a.is_call);
+        return Ok(());
     }
     let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
     let cap = Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0);
@@ -2214,6 +2223,7 @@ fn decode_asid_pool_invocation(a: &Args, pool_id: u64) -> Result<(), u64> {
     let asid = match object::asid_pool_alloc(pool_id) { Some(a) => a, None => return Err(SE_DELETE_FIRST) };
     object::vspace_set_asid(vs_id, asid);
     object::vspace_assign_pool(_root, pool_id, asid);
+    object::asid_map_set(asid, object::ASID_MAP_VSPACE);
     // seL4 performASIDPoolInvocation: write the updated (mapped, ASID-bearing)
     // VSpace cap back into the slot the extra cap was looked up from.
     let mut nc = vcap;
