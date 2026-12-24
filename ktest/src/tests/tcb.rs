@@ -14,12 +14,13 @@ pub(crate) unsafe fn run() {
     let r = invoke_caps(tcb, INV_TCBCONFIGURE, &[0, 0, buf_va], &[SELF_CNODE, SELF_VSPACE, ipb]);
     check(r == 0, "tcb_configure");
 
-    // Write four frame registers then read them back. On x86 slots 0..2 are
-    // FaultIP/RSP/FLAGS: seL4 sanitiseRegister filters FLAGS, so use a legal
-    // flags value (IF set, no TF); other register values are canonical.
+    // Write four general-purpose registers then read them back. Frame slots
+    // 0..2 are FaultIP/SP/FLAGS (x86, aarch64) or FaultIP/RA/SP (riscv) on
+    // every arch, so use GP slot index 3..6 to avoid corrupting the thread's
+    // restart PC/PSTATE.
     let mut args = [0u64; 24];
-    args[0] = 0; args[1] = 4;
-    args[2] = 0x1000; args[3] = 0x2000; args[4] = 0x202; args[5] = 0x4000;
+    args[0] = 3; args[1] = 4;
+    args[2] = 0x1000; args[3] = 0x2000; args[4] = 0x3000; args[5] = 0x4000;
     let r = invoke(tcb, INV_TCBWRITEREGISTERS, &args, &[]);
     check(r == 0, "tcb_write_regs");
     let r = invoke_caps(tcb, INV_TCBREADREGISTERS, &[0, 4], &[]);
