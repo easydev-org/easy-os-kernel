@@ -87,6 +87,14 @@ pub fn tcb_set_tid(tcb_id: u64, tid: i32) {
 }
 
 /// Get the capability in one of the TCB's embedded CNode slots.
+/// Read the cap stored in TCB embedded slot `slot` of live TCB `tcb_id`.
+pub fn tcb_slot_cap(tcb_id: u64, slot: usize) -> crate::cap::Cap {
+    match idx(tcb_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb && slot < 5 => (*objs())[i].tcb_slots[slot],
+        _ => crate::cap::EMPTY_CAP,
+    }
+}
+
 pub fn tcb_slot(tcb_id: u64, slot: usize) -> crate::cap::Cap {
     match idx(tcb_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb && slot < 5 => (*objs())[i].tcb_slots[slot],
@@ -614,6 +622,14 @@ pub fn asid_pool_register_slot(pool_id: u64, base: u64) {
 
 /// seL4 `asidPool_get_cap` validity: the pool must be the live AsidPool object
 /// registered at its base index in the ASID table.
+/// Base ASID (`base << ASID_POOL_INDEX_BITS`) of a live AsidPool object.
+pub fn asid_pool_base_of(pool_id: u64) -> Option<u64> {
+    idx(pool_id).and_then(|i| {
+        let e = &(*objs())[i];
+        if e.live && e.ty == ObjType::AsidPool { Some(e.asid_base) } else { None }
+    })
+}
+
 pub fn asid_pool_registered(pool_id: u64) -> bool {
     let live = match idx(pool_id) {
         Some(i) => (*objs())[i].live && (*objs())[i].ty == ObjType::AsidPool,
@@ -627,6 +643,13 @@ pub fn asid_pool_registered(pool_id: u64) -> bool {
     let n = 1u64 << crate::abi::NUM_ASID_POOLS_BITS;
     if base >= n { return false; }
     unsafe { (*ASID_TABLE.get())[base as usize] == pool_id }
+}
+
+/// ASID pool object registered at table index `base` (0 = empty).
+pub fn asid_pool_at_base(base: u64) -> u64 {
+    let n = 1u64 << crate::abi::NUM_ASID_POOLS_BITS;
+    if base >= n { return 0; }
+    unsafe { (*ASID_TABLE.get())[base as usize] }
 }
 
 pub fn asid_pool_alloc(pool_id: u64) -> Option<u64> {
@@ -931,6 +954,19 @@ pub fn ept_parent(id: u64) -> Option<(u64, u64)> {
         }
         _ => None,
     }
+}
+
+/// True when `pa` is the backing page of a live explicit EPT table object.
+pub fn ept_table_is_object(pa: u64) -> bool {
+    if pa == 0 { return false; }
+    for i in 0..objs().len() {
+        let e = &(*objs())[i];
+        if e.live && (e.ty == ObjType::EptPdpt || e.ty == ObjType::EptPd || e.ty == ObjType::EptPt)
+            && e.frame == pa {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn ept_table_pa(id: u64) -> Option<u64> {

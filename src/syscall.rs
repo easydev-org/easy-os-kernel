@@ -68,20 +68,32 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
     let reply_cptr = regs::get(&t.regs, regs::REPLY_REG);
     let nbsend_recv_dest = regs::get(&t.regs, regs::NBSEND_RECV_DEST);
     let a = Args {
-        tid, info, length: mi_length(info), label: mi_label(info), cptr, reply_cptr, nbsend_recv_dest,
+        tid, info, length: mi_length(mi_from_word(info)), label: mi_label(info), cptr, reply_cptr, nbsend_recv_dest,
         extra: sched::CapXfer::empty(), is_call: false,
     };
     let sys = scno as i64;
-    // Debug / extension syscalls (seL4 handleUnknownSyscall path).
-    if sys == SYS_SET_TLS_BASE {
-        // seL4 MCS: SysSetTLSBase runs inside MCS_DO_IF_BUDGET, i.e. the thread
-        // must have a scheduling context (with budget) to make the call (A30).
-        let has_sc = { let t = sched::task_ref(tid); t.sc_obj == 0 || t.sc_budget > 0 };
-        if !has_sc {
-            serial::write_str("[mk] SetTLSBase without budget\n");
+    // seL4 MCS MCS_DO_IF_BUDGET: a syscall only runs if the current scheduling
+    // context has remaining budget and sufficient refill; otherwise the budget
+    // is charged (delivering a Timeout fault to a valid timeout handler) and
+    // the syscall body is skipped (thread restarts when replenished).
+    {
+        let t = sched::task_ref(tid);
+        if t.sc_obj != 0 && t.sc_period != 0 && t.sc_remaining == 0 {
+            if object::sc_live(t.sc_obj) {
+                let cap = t.timeout_cap;
+                if let ObjKind::Endpoint(_) = cap.kind {
+                    if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
+                        let badge = object::sc_badge(t.sc_obj);
+                        timeout_fault_pub(tid, badge);
+                    }
+                }
+            }
+            sched::task_mut(tid).state = sched::ST_RESTART;
+            sched::schedule();
             return scno;
         }
     }
+    // Debug / extension syscalls (seL4 handleUnknownSyscall path).
     match sys {
         SYS_DEBUG_PUT_CHAR => {
             // seL4 CONFIG_PRINTING: the debug putchar syscall exists only when
@@ -126,23 +138,30 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             return scno;
         }
         SYS_DEBUG_NAME_THREAD => {
-            // seL4 handleDebugNameThread: cap is a TCB cap; the name string is
-            // in the IPC buffer (length from msgInfo). Record it on the TCB.
-            if let Ok((cap, _)) = cspace::lookup_cap(tid, cptr) {
-                if let ObjKind::Tcb(id) = cap.kind {
-                    let len = (a.length as usize).min(15);
-                    let mut buf = [0u8; 16];
-                    let t = sched::task_ref(tid);
-                    for i in 0..len {
-                        buf[i] = if i < regs::MSG_REGS.len() {
-                            ((regs::get_mr(&t.regs, i) >> 0) & 0xff) as u8
-                        } else if ipc_buf::has(t) {
-                            (ipc_buf::read(t, IPC_W_MSG + i) & 0xff) as u8
-                        } else { 0 };
-                    }
-                    object::tcb_set_name(id, &buf, len);
-                }
+            // seL4 SysDebugNameThread: TCB cap; name is at IPC buffer word 1
+            // (skip msgInfo), NUL-terminated, max seL4_MsgMaxLength*8 bytes.
+            let cap = match cspace::lookup_cap(tid, cptr) {
+                Ok((cap, _)) => cap,
+                Err(_) => { crate::arch::arch_halt(); }
+            };
+            let id = match cap.kind {
+                ObjKind::Tcb(id) => id,
+                _ => { crate::arch::arch_halt(); }
+            };
+            let t = sched::task_ref(tid);
+            if !ipc_buf::has(t) { crate::arch::arch_halt(); }
+            let max = MSG_MAX_LENGTH * 8;
+            let mut name = [0u8; MSG_MAX_LENGTH * 8];
+            let mut len = 0usize;
+            while len < max {
+                let w = ipc_buf::read(t, IPC_W_MSG + 1 + len / 8);
+                let b = ((w >> ((len % 8) * 8)) & 0xff) as u8;
+                if b == 0 { break; }
+                name[len] = b;
+                len += 1;
             }
+            if len == max { crate::arch::arch_halt(); }
+            object::tcb_set_name(id, &name, len);
             return scno;
         }
         SYS_DEBUG_DUMP_SCHEDULER => {
@@ -153,9 +172,15 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             return scno;
         }
         SYS_SET_TLS_BASE => {
+            // seL4 Arch_setTLSRegister: non-canonical (x86) is a syscall error.
+            if !crate::arch::tls_base_valid(cptr) {
+                sched::reply_from_kernel_error(tid);
+                sched::task_mut(tid).state = sched::ST_RESTART;
+                return scno;
+            }
             let t = sched::task_mut(tid);
-            t.tls_base = cptr;
-            crate::arch::set_hw_tls_base(cptr);
+            t.tls_base = crate::arch::sanitise_register(0, cptr);
+            crate::arch::set_hw_tls_base(t.tls_base);
             return scno;
         }
         _ => {}
@@ -163,6 +188,7 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
     // seL4 x86 fastpath (c_traps.c): SysVMEnter (-32) is intercepted only when
     // the current thread has a TCB with a bound VCPU object; otherwise it falls
     // through to the unknown-syscall fault path.
+    #[cfg(target_arch = "x86_64")]
     if sys == SYS_VM_ENTER {
         let vc = sched::task_ref(tid).vcpu_obj;
         if vc != 0 {
@@ -303,10 +329,9 @@ fn handle_vm_enter(tid: usize, vcpu_obj: u64) {
         let t = sched::task_mut(tid);
         let badge = object::notification_take_active(bound).unwrap_or(0);
         regs::set(&mut t.regs, regs::BADGE_REG, badge);
-        regs::set_mr(&mut t.regs, 0, eip);
-        regs::set_mr(&mut t.regs, 1, ppc);
-        regs::set_mr(&mut t.regs, 2, int_info);
-        regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(SEL4_VMENTER_RESULT_NOTIF, 0, 0, 3));
+        // seL4 slowpath on notification return: leave the caller's MR0..2
+        // untouched and set raw msgInfoRegister = SEL4_VMENTER_RESULT_NOTIF (0).
+        regs::set(&mut t.regs, regs::MSGINFO_REG, SEL4_VMENTER_RESULT_NOTIF);
         t.state = sched::ST_RUNNABLE;
         return;
     }
@@ -613,7 +638,7 @@ fn decode_invocation(
         ObjKind::IoPageTable(io_id) => {
             decode_iopagetable_invocation(a, io_id, slot, length)
         }
-        ObjKind::Zombie(_) => Err(SE_ILLEGAL_OPERATION),
+        ObjKind::Zombie(_) => { error::set_invalid_capability(0); Err(SE_INVALID_CAPABILITY) },
         _ => Err(SE_ILLEGAL_OPERATION),
     }
 }
@@ -758,9 +783,7 @@ fn decode_untyped_invocation(
             Some(v) => v,
             None => return Err(SE_NOT_ENOUGH_MEMORY),
         };
-        if new_type != OT_UNTYPED {
-            object::untyped_add_child(untyped_id, oid);
-        }
+        object::untyped_add_child(untyped_id, oid);
         let mut new_cap = Cap::new(kind, Rights::ALL, 0);
         if let ObjKind::SchedContext(_, ref mut sz) = new_cap.kind { *sz = user_obj_size as u32; }
         if let ObjKind::Untyped(_) = new_cap.kind {
@@ -919,6 +942,18 @@ fn decode_cnode_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
                 dest_slot.set(tid, new_cap);
             } else {
                 dest_slot.set(tid, new_cap);
+                // seL4 cteInsert -> setUntypedCapAsFull: copying/minting an
+                // untyped cap of the same region and block size marks the
+                // source cap full so the parent cannot be retyped over it.
+                if let (ObjKind::Untyped(sid), ObjKind::Untyped(did)) = (src_cap.kind, new_cap.kind) {
+                    if sid == did && src_cap.block_size == new_cap.block_size {
+                        let mut sc = src_slot.cap(tid);
+                        if let ObjKind::Untyped(_) = sc.kind {
+                            sc.free_index = 1u64 << (sc.block_size as u32);
+                            src_slot.set(tid, sc);
+                        }
+                    }
+                }
             }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
@@ -1116,9 +1151,7 @@ fn decode_tcb_invocation(
             if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
             let flags = get_arg(tid, 0);
             let n = get_arg(tid, 1) as usize;
-            // seL4 arch_flags = flags >> 8: only transfer type 0 (general
-            // purpose registers) is supported by Arch_decodeTransfer.
-            if (flags >> 8) != 0 { return Err(SE_ILLEGAL_OPERATION); }
+            // seL4 Arch_decodeTransfer ignores unknown arch flags.
             let max = regs::FRAME_REGS.len() + regs::GP_REGS.len();
             if n < 1 || n > max { error::set_range_error(1, max as u64); return Err(SE_RANGE_ERROR); }
             if target_tid == tid { return Err(SE_ILLEGAL_OPERATION); }
@@ -1149,7 +1182,6 @@ fn decode_tcb_invocation(
         INV_TCBWRITEREGISTERS => {
             if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
             let flags = get_arg(tid, 0);
-            if (flags >> 8) != 0 { return Err(SE_ILLEGAL_OPERATION); }
             let n = get_arg(tid, 1) as usize;
             if length - 2 < n as u64 { return Err(SE_TRUNCATED_MESSAGE); }
             if target_tid == tid { return Err(SE_ILLEGAL_OPERATION); }
@@ -1160,11 +1192,24 @@ fn decode_tcb_invocation(
             if target_tid != 0 {
                 let tt = sched::task_mut(target_tid);
                 for i in 0..n { regs::ctx_set(&mut tt.regs, &mut tt.tls_base, i, vals[i]); }
+                // seL4 invokeTCB_WriteRegisters sanitises every written register.
+                let nf = regs::FRAME_REGS.len();
+                for i in 0..n {
+                    let v = regs::ctx_get(&tt.regs, tt.tls_base, i);
+                    let sv = crate::arch::sanitise_register(if i < nf { regs::FRAME_REGS[i] as i32 } else { 0 }, v);
+                    regs::ctx_set(&mut tt.regs, &mut tt.tls_base, i, sv);
+                }
                 tt.regs_valid = true;
             } else {
                 let mut r = object::tcb_regs(tcb_id);
                 let mut tls = object::tcb_tls_base(tcb_id);
                 for i in 0..n { regs::ctx_set(&mut r, &mut tls, i, vals[i]); }
+                let nf = regs::FRAME_REGS.len();
+                for i in 0..n {
+                    let v = regs::ctx_get(&r, tls, i);
+                    let sv = crate::arch::sanitise_register(if i < nf { regs::FRAME_REGS[i] as i32 } else { 0 }, v);
+                    regs::ctx_set(&mut r, &mut tls, i, sv);
+                }
                 object::tcb_set_regs(tcb_id, &r);
                 object::tcb_set_tls_base(tcb_id, tls);
             }
@@ -1226,17 +1271,32 @@ fn decode_tcb_invocation(
             let c_root_cap = extra.caps[0];
             let v_root_cap = extra.caps[1];
             let buffer_cap = extra.caps[2];
-            let mut c_root = if c_root_data != 0 { cspace::update_cap_data(false, c_root_data, c_root_cap) } else { c_root_cap };
+            // seL4 decodeTCBConfigure: reject while an old cRoot/vRoot is
+            // mid-deletion (zombie / final TCB or CNode reference).
+            for s in [object::TCB_CTABLE, object::TCB_VTABLE] {
+                if object::slot_cap_long_running_delete(&object::tcb_slot(tcb_id, s)) {
+                    return Err(SE_ILLEGAL_OPERATION);
+                }
+            }
+            let c_root_in = if c_root_data != 0 { cspace::update_cap_data(false, c_root_data, c_root_cap) } else { c_root_cap };
+            let c_root = match cspace::derive_cap_checked(c_root_in, c_root_in.rights, None, c_root_in.id) {
+                Some(c) => c,
+                None => return Err(SE_ILLEGAL_OPERATION),
+            };
             if !cspace::is_valid_cnode(&c_root) { return Err(SE_ILLEGAL_OPERATION); }
-            let mut v_root = if v_root_data != 0 { cspace::update_cap_data(false, v_root_data, v_root_cap) } else { v_root_cap };
+            let v_root_in = if v_root_data != 0 { cspace::update_cap_data(false, v_root_data, v_root_cap) } else { v_root_cap };
+            let v_root = match cspace::derive_cap_checked(v_root_in, v_root_in.rights, None, v_root_in.id) {
+                Some(c) => c,
+                None => return Err(SE_ILLEGAL_OPERATION),
+            };
             if !cspace::is_valid_vspace(&v_root) { return Err(SE_ILLEGAL_OPERATION); }
-            let mut bcap = buffer_cap;
+            let mut bcap = crate::cap::EMPTY_CAP;
             if buffer_addr != 0 {
-                if !matches!(bcap.kind, ObjKind::Frame(_)) {
+                if !matches!(buffer_cap.kind, ObjKind::Frame(_)) {
                     error::set_type(SE_ILLEGAL_OPERATION);
                     return Err(SE_ILLEGAL_OPERATION);
                 }
-                if let ObjKind::Frame(fid) = bcap.kind {
+                if let ObjKind::Frame(fid) = buffer_cap.kind {
                     if object::frame_is_device(fid) {
                         error::set_type(SE_ILLEGAL_OPERATION);
                         return Err(SE_ILLEGAL_OPERATION);
@@ -1246,8 +1306,10 @@ fn decode_tcb_invocation(
                     error::set_type(SE_ALIGNMENT_ERROR);
                     return Err(SE_ALIGNMENT_ERROR);
                 }
-            } else {
-                bcap = crate::cap::EMPTY_CAP;
+                bcap = match cspace::derive_cap_checked(buffer_cap, buffer_cap.rights, None, buffer_cap.id) {
+                    Some(c) => c,
+                    None => return Err(SE_ILLEGAL_OPERATION),
+                };
             }
             // Update the TCB's embedded CNode slots and, if bound, the task.
             object::tcb_set_slot(tcb_id, object::TCB_CTABLE, c_root);
@@ -1268,10 +1330,23 @@ fn decode_tcb_invocation(
             let fh_cap = extra.caps[0];
             let c_root_cap = extra.caps[1];
             let v_root_cap = extra.caps[2];
+            for s in [object::TCB_CTABLE, object::TCB_VTABLE] {
+                if object::slot_cap_long_running_delete(&object::tcb_slot(tcb_id, s)) {
+                    return Err(SE_ILLEGAL_OPERATION);
+                }
+            }
             if !valid_fault_handler(&fh_cap) { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
-            let c_root = if c_root_data != 0 { cspace::update_cap_data(false, c_root_data, c_root_cap) } else { c_root_cap };
+            let c_root_in = if c_root_data != 0 { cspace::update_cap_data(false, c_root_data, c_root_cap) } else { c_root_cap };
+            let c_root = match cspace::derive_cap_checked(c_root_in, c_root_in.rights, None, c_root_in.id) {
+                Some(c) => c,
+                None => return Err(SE_ILLEGAL_OPERATION),
+            };
             if !cspace::is_valid_cnode(&c_root) { return Err(SE_ILLEGAL_OPERATION); }
-            let v_root = if v_root_data != 0 { cspace::update_cap_data(false, v_root_data, v_root_cap) } else { v_root_cap };
+            let v_root_in = if v_root_data != 0 { cspace::update_cap_data(false, v_root_data, v_root_cap) } else { v_root_cap };
+            let v_root = match cspace::derive_cap_checked(v_root_in, v_root_in.rights, None, v_root_in.id) {
+                Some(c) => c,
+                None => return Err(SE_ILLEGAL_OPERATION),
+            };
             if !cspace::is_valid_vspace(&v_root) { return Err(SE_ILLEGAL_OPERATION); }
             object::tcb_set_slot(tcb_id, object::TCB_FAULT_HANDLER, fh_cap);
             object::tcb_set_slot(tcb_id, object::TCB_CTABLE, c_root);
@@ -1300,6 +1375,10 @@ fn decode_tcb_invocation(
                 if object::frame_is_device(fid) { return Err(SE_ILLEGAL_OPERATION); }
             }
             if (buffer_addr & ((1u64 << IPC_BUF_SIZE_BITS) - 1)) != 0 { return Err(SE_ALIGNMENT_ERROR); }
+            let bcap = match cspace::derive_cap_checked(bcap, bcap.rights, None, bcap.id) {
+                Some(c) => c,
+                None => return Err(SE_ILLEGAL_OPERATION),
+            };
             object::tcb_set_slot(tcb_id, object::TCB_BUFFER, bcap);
             object::tcb_set_ipcbuf_va(tcb_id, buffer_addr);
             if target_tid != 0 {
@@ -1380,8 +1459,19 @@ fn decode_tcb_invocation(
                 let _ = object::sc_bind(sc_id, target_tid);
             } else if sc_cap.is_null() {
                 // seL4: changing the sched_context of the current thread to
-                // null is IllegalOperation.
+                // null is IllegalOperation; for another thread, unbind the old
+                // SC (thread becomes passive / unschedulable).
                 if target_tid == tid { return Err(SE_ILLEGAL_OPERATION); }
+                if object::tcb_sc(tcb_id) != 0 {
+                    object::sc_unbind_tcb_by_sc(object::tcb_sc(tcb_id));
+                    object::tcb_set_sc(tcb_id, 0);
+                }
+                let old_tid = object::tcb_bound_tid(tcb_id);
+                let old_tid = if old_tid > 0 { old_tid as usize } else { target_tid };
+                if old_tid != 0 && old_tid < sched::task_count() {
+                    sched::unbind_sc_from_task(old_tid);
+                    object::sc_unbind_task(old_tid);
+                }
             } else {
                 error::set_invalid_capability(2);
                 return Err(SE_INVALID_CAPABILITY);
@@ -2041,7 +2131,9 @@ fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: bool) -> Resul
                 let t = sched::task_ref(tid);
                 t.sc_obj == sc_id
             };
-            if cur_is_bound { object::sc_charge_consumed(sc_id, 1); }
+            // seL4 schedContext_updateConsumed only converts the already
+            // accumulated scConsumed; do not add an extra tick (D13).
+            let _ = cur_is_bound;
             let consumed_ticks = object::sc_take_consumed(sc_id);
             let consumed = crate::clock::ticks_to_us(consumed_ticks);
             if is_call {
@@ -2116,6 +2208,8 @@ fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: bool) -> Resul
             }
             object::sc_unbind_task(if bound > 0 { bound as usize } else { 0 });
             object::sc_unbind_ntfn(sc_id);
+            // seL4 invokeSchedContext_Unbind also detaches pending reply objects.
+            object::sc_unbind_replies(sc_id);
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
             Ok(())
@@ -2183,8 +2277,9 @@ fn decode_asid_control_invocation(a: &Args, length: u64) -> Result<(), u64> {
         error::set_invalid_capability(1);
         return Err(SE_INVALID_CAPABILITY);
     }
+    // seL4 ensureNoChildren only; a non-zero free_index with no children is
+    // legal (it is reset when the untyped is retyped as a pool).
     if object::untyped_has_children(untyped_id) { return Err(SE_REVOKE_FIRST); }
-    if untyped_cap.free_index != 0 { return Err(SE_REVOKE_FIRST); }
     let dest = cspace::lookup_target_slot(tid, root_cap, index, depth)?;
     if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
     let (phys, len) = object::untyped_info(untyped_id).ok_or(SE_INVALID_CAPABILITY)?;
@@ -2230,8 +2325,16 @@ fn decode_asid_pool_invocation(a: &Args, pool_id: u64) -> Result<(), u64> {
         error::set_invalid_capability(1);
         return Err(SE_INVALID_CAPABILITY);
     }
-    // The pool must exist and be the pool registered at its base index.
+    // seL4: an empty ASID-table slot is FailedLookup(invalid_root); a pool cap
+    // that does not match the registered pool is InvalidCapability(0).
     if !object::asid_pool_registered(pool_id) {
+        let entry = object::asid_pool_base_of(pool_id)
+            .map(|b| object::asid_pool_at_base(b >> crate::abi::ASID_POOL_INDEX_BITS))
+            .unwrap_or(0);
+        if entry != 0 {
+            error::set_invalid_capability(0);
+            return Err(SE_INVALID_CAPABILITY);
+        }
         error::set_failed_lookup(false, error::LookupFault::invalid_root());
         return Err(SE_FAILED_LOOKUP);
     }
@@ -2556,13 +2659,17 @@ fn decode_frame_invocation(
             let gpa = gpa & !(size - 1);
             let mem_type = crate::arch::x86_64::ept::ept_cache_from_attr(attr);
             let cap_rights = cur.rights;
-            let mut perms = 0u64;
-            if rights.contains(Rights::READ) && cap_rights.contains(Rights::READ) { perms |= crate::arch::x86_64::ept::EPT_R; }
-            if rights.contains(Rights::WRITE) && cap_rights.contains(Rights::WRITE) { perms |= crate::arch::x86_64::ept::EPT_W; }
-            // seL4 EPT map: execute permission is granted with read permission
-            // (Rights has no separate EXEC bit: seL4_CapRights has Grant/GrantReply
-            // in bits 2/3, and ept `vm_rights` derives X from the cap's Read).
-            if rights.contains(Rights::READ) && cap_rights.contains(Rights::READ) { perms |= crate::arch::x86_64::ept::EPT_X; }
+            // seL4 makeEPTPTE/makeEPTPDELargePage: VMKernelOnly (no read with
+            // rights mask/intersection) yields an invalid PTE, i.e. no guest
+            // access; otherwise read=1, write per WritableFromVMRights,
+            // execute=1 independent of the read right.
+            let can_read = (rights.contains(Rights::READ) || rights.contains(Rights::WRITE))
+                && (cap_rights.contains(Rights::READ) || cap_rights.contains(Rights::WRITE));
+            if !can_read { return Err(SE_INVALID_CAPABILITY); }
+            let mut perms = crate::arch::x86_64::ept::EPT_R | crate::arch::x86_64::ept::EPT_X;
+            if rights.contains(Rights::WRITE) && cap_rights.contains(Rights::WRITE) {
+                perms |= crate::arch::x86_64::ept::EPT_W;
+            }
             if !crate::arch::x86_64::ept::map_attr(root, gpa, phys, size, perms, mem_type) { return Err(SE_DELETE_FIRST); }
             cur.mapped = true;
             cur.map_type = crate::cap::MAP_EPT;

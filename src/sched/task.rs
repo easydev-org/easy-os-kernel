@@ -427,6 +427,19 @@ pub fn ensure_task_for_tcb(tcb_id: u64) -> Option<usize> {
     init_task_kstack(t, kphys, ktop);
     let fh = crate::object::tcb_slot(tcb_id, crate::object::TCB_FAULT_HANDLER);
     t.fault_cap = fh;
+    // seL4 TCB fields that may have been set before Configure/SetSpace created
+    // the task mirror: bound notification, timeout endpoint and scheduling
+    // context (with its binding).
+    t.timeout_cap = crate::object::tcb_slot(tcb_id, crate::object::TCB_TIMEOUT_HANDLER);
+    t.bound_ntfn = crate::object::tcb_bound_ntfn(tcb_id);
+    let sc_id = crate::object::tcb_sc(tcb_id);
+    if sc_id != 0 {
+        t.sc_obj = sc_id;
+        if let Some((b, p)) = crate::object::sc_config(sc_id) {
+            bind_sc_refills(tid, sc_id, b, p);
+        }
+        let _ = crate::object::sc_bind(sc_id, tid);
+    }
     crate::object::tcb_set_tid(tcb_id, tid as i32);
     Some(tid)
 }

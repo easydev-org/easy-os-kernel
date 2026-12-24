@@ -492,6 +492,12 @@ pub fn suspend_task(tid: usize) -> bool {
         _ => {}
     }
     ipc::cancel_ipc_locked(tid);
+    // seL4 suspend(): cancel any pending yield-to on the target.
+    if t.sc_yield_from >= 0 {
+        let y = t.sc_yield_from as usize;
+        t.sc_yield_from = -1;
+        if y < task_count() { task_mut(y).sc_yield_from = -1; }
+    }
     rq_remove_locked(tid);
     t.state = ST_SUSPENDED;
     true
@@ -1030,20 +1036,22 @@ pub fn kill_task(tid: usize) -> bool {
 pub fn resume_task(tid: usize) -> bool {
     if !valid_tid(tid) { return false; }
     let _l = crate::sync::SCHED.lock();
-    let t = task_mut(tid);
-    if t.state == ST_BLOCKED {
-        // seL4 restart(): cancel the blocked IPC and make the thread runnable.
-        ipc::cancel_ipc_locked(tid);
-        let t = task_mut(tid);
-        t.fault = crate::object::FaultInfo::null();
-        t.state = ST_RUNNABLE;
-        rq_enqueue_locked(tid);
-        return true;
+    // seL4 restart(): only stopped threads (Inactive/BlockedOn*/Restart).
+    let st = task_ref(tid).state;
+    if !(st == ST_BLOCKED || st == ST_SUSPENDED || st == ST_FAULTED || st == ST_INACTIVE) {
+        return false;
     }
-    if t.state != ST_SUSPENDED && t.state != ST_FAULTED && t.state != ST_INACTIVE { return false; }
+    if task_ref(tid).state == ST_BLOCKED {
+        ipc::cancel_ipc_locked(tid);
+    }
+    let t = task_mut(tid);
     t.fault = crate::object::FaultInfo::null();
-    t.state = ST_RUNNABLE;
-    rq_enqueue_locked(tid);
+    // seL4: Restart state; the thread is only enqueued if it has a usable
+    // scheduling context (no SC or a released/non-sporadic SC).
+    t.state = ST_RESTART;
+    let sc_ok = t.sc_obj == 0 || !crate::object::sc_live(t.sc_obj)
+        || crate::object::sc_released_for_tcb(t.sc_obj, tid);
+    if sc_ok { rq_enqueue_locked(tid); }
     true
 }
 
@@ -1251,13 +1259,10 @@ pub fn run() {
     let mut no_progress_spins: u64 = 0;
     loop {
         crate::cpu::enable_interrupts();
-        if all_user_tasks_done() {
-            SCHED_ACTIVE.store(false, Ordering::Relaxed);
-            reclaim_dead();
-            unsafe {
-                let bcr3 = BOOT_CR3.load(Ordering::Relaxed);
-                if bcr3 != 0 { paging::load_cr3(bcr3); }
-            }
+        // seL4 kernel never exits the scheduler loop when all user threads are
+        // suspended/inactive: it stays idle and keeps servicing interrupts and
+        // IPC. Keep the loop alive (D48).
+        if false && all_user_tasks_done() {
             return;
         }
         if !any_runnable() {
@@ -1383,6 +1388,7 @@ pub fn revoke_object_everywhere(id: u64) -> usize {
     for i in 0..len {
         if let Some(t) = crate::object::cnode_table_at(i) { n += t.revoke_object(id); }
     }
+    n += crate::object::revoke_object_in_tcb_slots(id);
     n
 }
 

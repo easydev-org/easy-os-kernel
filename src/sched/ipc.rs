@@ -38,7 +38,7 @@ pub fn abort_endpoint_waiters(q: &mut Endpoint) {
             let t = task_mut(tid);
             if t.state == ST_BLOCKED {
                 t.blk_kind = BLK_NONE;
-                t.state = ST_RUNNABLE;
+                t.state = ST_RESTART;
                 rq_enqueue_locked(tid);
             }
         }
@@ -48,8 +48,13 @@ pub fn abort_endpoint_waiters(q: &mut Endpoint) {
         if tid < task_count() {
             let t = task_mut(tid);
             if t.state == ST_BLOCKED {
+                if t.pending_reply_obj != 0 {
+                    let ro = t.pending_reply_obj;
+                    crate::object::reply_obj_set(ro, -1, 0);
+                    t.pending_reply_obj = 0;
+                }
                 t.blk_kind = BLK_NONE;
-                t.state = ST_RUNNABLE;
+                t.state = ST_RESTART;
                 rq_enqueue_locked(tid);
             }
         }
@@ -78,14 +83,21 @@ pub(crate) fn cancel_ipc_locked(tid: usize) {
     match t.blk_kind {
         BLK_SEND | BLK_RECV => {
             dequeue_from_eps(tid);
+            // seL4 cancelIPC (BlockedOnReceive): reply_unlink the receive reply
+            // object and set the thread Inactive.
+            if t.blk_kind == BLK_RECV && t.pending_reply_obj != 0 {
+                let robj = t.pending_reply_obj;
+                crate::object::reply_obj_set(robj, -1, 0);
+                t.pending_reply_obj = 0;
+            }
             t.blk_kind = BLK_NONE;
-            t.state = ST_SUSPENDED;
+            t.state = ST_INACTIVE;
         }
         BLK_NOTIFY => {
             let obj = t.blk_obj;
             if obj != 0 { crate::object::notification_remove_waiter(obj, tid); }
             t.blk_kind = BLK_NONE;
-            t.state = ST_SUSPENDED;
+            t.state = ST_INACTIVE;
         }
         BLK_REPLY => {
             let robj = t.pending_reply_obj;
@@ -94,7 +106,10 @@ pub(crate) fn cancel_ipc_locked(tid: usize) {
                 t.pending_reply_obj = 0;
             }
             t.blk_kind = BLK_NONE;
-            t.state = ST_SUSPENDED;
+            t.state = ST_INACTIVE;
+            // seL4 reply_remove: a BlockedOnReply caller with no SC gets its
+            // donated SC returned when its call is cancelled.
+            let _ = return_donated_sc_locked(tid);
         }
         _ => {}
     }
@@ -159,7 +174,7 @@ pub(crate) fn abort_notification_waiters(ntfn_id: u64) {
         let t = task_mut(i);
         if t.state == ST_BLOCKED && t.blk_kind == BLK_NOTIFY && t.blk_obj == ntfn_id {
             t.blk_kind = BLK_NONE;
-            t.state = ST_RUNNABLE;
+            t.state = ST_RESTART;
             rq_enqueue_locked(i);
         }
     }
@@ -170,7 +185,7 @@ pub(crate) fn abort_notification_waiter(tid: usize) {
     let t = task_mut(tid);
     if t.state == ST_BLOCKED && t.blk_kind == BLK_NOTIFY {
         t.blk_kind = BLK_NONE;
-        t.state = ST_RUNNABLE;
+        t.state = ST_RESTART;
         rq_enqueue_locked(tid);
     }
 }
@@ -182,10 +197,12 @@ pub(crate) fn cancel_reply_target(tid: usize, reply_obj: u64) {
     let t = task_mut(tid);
     if t.pending_reply_obj == reply_obj {
         t.pending_reply_obj = 0;
-        if t.state == ST_BLOCKED && t.blk_kind == BLK_REPLY {
+        // seL4 finaliseCap(reply) -> cancelIPC(tcb) for both BlockedOnReply
+        // and BlockedOnReceive (reply_unlink + Inactive).
+        if t.state == ST_BLOCKED && (t.blk_kind == BLK_REPLY || t.blk_kind == BLK_RECV) {
+            if t.blk_kind == BLK_RECV { dequeue_from_eps(tid); }
             t.blk_kind = BLK_NONE;
-            t.state = ST_RUNNABLE;
-            rq_enqueue_locked(tid);
+            t.state = ST_INACTIVE;
         }
     }
 }
@@ -294,7 +311,13 @@ pub(crate) fn do_ipc_transfer(sender: usize, ep_id: Option<u64>, badge: u64, can
                         }
                     }
                     if let Some(s) = dest {
-                        let nc = cspace::derive_cap(cap, cap.rights, None, cap.id);
+                        // seL4 transferCaps -> deriveCap: reject caps whose
+                        // derivation is illegal (untyped with children,
+                        // unmapped PageTable/VSpace, zombie, IRQControl).
+                        let nc = match cspace::derive_cap_checked(cap, cap.rights, None, cap.id) {
+                            Some(c) => c,
+                            None => break,
+                        };
                         if !nc.is_null() && s.set(receiver, nc) {
                             installed_slot = Some(s.index);
                             extra_caps_count = (i + 1) as u64;
@@ -592,7 +615,17 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
             if caller >= 0 && caller as usize != thread {
                 let c = caller as usize;
                 if valid_tid(c) && task_ref(c).state == ST_BLOCKED && task_ref(c).blk_kind == BLK_REPLY {
-                    let _ = crate::sched::kill_task(c);
+                    // seL4 cancelIPC(reply_tcb): unlink the reply and leave the
+                    // thread Inactive (it can be restarted), never destroy it.
+                    let _l = crate::sync::sched_lock();
+                    let t = task_mut(c);
+                    if t.pending_reply_obj == reply_obj {
+                        crate::object::reply_obj_set(reply_obj, -1, 0);
+                        t.pending_reply_obj = 0;
+                    }
+                    t.blk_kind = BLK_NONE;
+                    t.state = ST_INACTIVE;
+                    let _ = return_donated_sc_locked(c);
                 }
             }
         }
@@ -678,6 +711,7 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
 
 pub(crate) fn complete_signal(ntfn: u64, thread: usize) {
     if let Some(badge) = crate::object::notification_take_active(ntfn) {
+        maybe_donate_ntfn_sc(thread, ntfn);
         let t = task_mut(thread);
         t.last_badge = badge;
         regs::set(&mut t.regs, regs::BADGE_REG, badge);
@@ -691,6 +725,11 @@ pub(crate) fn receive_signal(thread: usize, ntfn_id: u64, is_blocking: bool) {
         return;
     }
     if is_blocking {
+        // seL4 receiveSignal: maybeReturnSchedContext before blocking so the
+        // thread can passively wait for SC donations.
+        if task_ref(thread).bound_ntfn != 0 && task_ref(thread).sc_donated_from >= 0 {
+            let _ = return_donated_sc_locked(thread);
+        }
         {
             let t = task_mut(thread);
             t.state = ST_BLOCKED;
@@ -726,13 +765,15 @@ pub(crate) fn reply_from_kernel_error(tid: usize) {
         SE_RANGE_ERROR => { set_mr(t, 0, e.range_error_min); set_mr(t, 1, e.range_error_max); }
         SE_ALIGNMENT_ERROR => {}
         SE_FAILED_LOOKUP => {
-            // seL4 replyFromKernel_error: setMRs_lookup_failure(offset=0):
-            // MR0 = lufType + 1, then bitsLeft / bitsFound / guardFound.
-            set_mr(t, 0, lf.ty + 1);
+            // seL4 replyFromKernel_error: MR0 = failedLookupWasSource ? 1 : 0,
+            // then setMRs_lookup_failure(offset=1): MR1 = lufType + 1,
+            // MR2 = bitsLeft, MR3 = bitsFound/guardFound, MR4 = guard bitsFound.
+            set_mr(t, 0, if e.failed_lookup_was_source { 1 } else { 0 });
+            set_mr(t, 1, lf.ty + 1);
             match lf.ty {
-                LUF_MISSING_CAPABILITY => set_mr(t, 1, lf.bits_left),
-                LUF_DEPTH_MISMATCH => { set_mr(t, 1, lf.bits_left); set_mr(t, 2, lf.bits_found); }
-                LUF_GUARD_MISMATCH => { set_mr(t, 1, lf.bits_left); set_mr(t, 2, lf.guard_found); set_mr(t, 3, lf.bits_found); }
+                LUF_MISSING_CAPABILITY => set_mr(t, 2, lf.bits_left),
+                LUF_DEPTH_MISMATCH => { set_mr(t, 2, lf.bits_left); set_mr(t, 3, lf.bits_found); }
+                LUF_GUARD_MISMATCH => { set_mr(t, 2, lf.bits_left); set_mr(t, 3, lf.guard_found); set_mr(t, 4, lf.bits_found); }
                 _ => {}
             }
         }
@@ -753,9 +794,11 @@ pub(crate) fn reply_from_kernel_success_empty(tid: usize) {
 // ---- SC donation (MCS) ----
 pub(crate) fn donate_sc_locked(caller: usize, rid: usize) -> bool {
     let ct = task_ref(caller);
-    if ct.sc_period == 0 { return false; }
+    // seL4: donation is keyed on tcbSchedContext != NULL, not period != 0; a
+    // round-robin SC has period == 0 but is still a scheduling context.
+    if ct.sc_obj == 0 || !crate::object::sc_live(ct.sc_obj) { return false; }
     let rt = task_ref(rid);
-    if rt.sc_period != 0 || rt.sc_donated_from >= 0 { return false; }
+    if rt.sc_obj != 0 || rt.sc_donated_from >= 0 { return false; }
     if rid == caller { return false; }
     let (b, per, rem, pend, obj, idx) = (
         ct.sc_budget, ct.sc_period, ct.sc_remaining, ct.sc_period_end, ct.sc_obj, ct.sc_refill_idx,

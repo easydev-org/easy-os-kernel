@@ -64,8 +64,18 @@ pub fn invept(root: u64) {
 /// Allocate a zeroed EPT root (PML4) frame. Returns its physical address.
 pub fn create_root() -> Option<u64> { alloc_table() }
 
-/// Free every lower EPT table reachable from `root`, leaving `root` itself
-/// intact (its page belongs to the EPT PML4 kernel object).
+/// True if `pa` is the backing page of a live explicit EPT table object
+/// (EptPdpt/EptPd/EptPt). Such pages are owned and finalised by their own
+/// capability/object, not by the EPT PML4's finalise.
+fn table_owned_by_object(pa: u64) -> bool {
+    crate::object::ept_table_is_object(pa)
+}
+
+/// Free every lower EPT table reachable from `root` that was implicitly
+/// allocated by the kernel, leaving `root` itself intact (its page belongs to
+/// the EPT PML4 kernel object). Tables owned by explicit capability objects
+/// are left for their own finalise, but their implicitly allocated children
+/// are still released.
 pub fn destroy_root_children(root: u64) {
     if root == 0 { return; }
     for i in 0..512usize {
@@ -73,7 +83,22 @@ pub fn destroy_root_children(root: u64) {
         if e & EPT_R == 0 { continue; }
         let pa = e & EPT_ADDR_MASK;
         if pa == 0 { continue; }
-        free_level(pa, 2);
+        release_level(pa, 2);
+    }
+}
+
+fn release_level(table: u64, level: u32) {
+    if table == 0 { return; }
+    if level > 0 {
+        for i in 0..512usize {
+            let e = unsafe { core::ptr::read_volatile((table as *mut u64).add(i)) };
+            if e & EPT_R == 0 || e & EPT_PS != 0 { continue; }
+            let pa = e & EPT_ADDR_MASK;
+            if pa != 0 { release_level(pa, level - 1); }
+        }
+    }
+    if !table_owned_by_object(table) {
+        pmm::free_frame(table);
     }
 }
 
@@ -130,7 +155,10 @@ pub fn ept_cache_from_attr(attr: u64) -> u64 {
 pub fn map_attr(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64, mem_type: u64) -> bool {
     if root == 0 || (size != 0x1000 && size != 0x20_0000 && size != 0x4000_0000) { return false; }
     if gpa & (size - 1) != 0 || hpa & (size - 1) != 0 { return false; }
-    let p = (perms & EPT_PERM_MASK) | EPT_R | ((mem_type & 0x7) << 9); // a leaf must be readable in EPT
+    // seL4 makeEPTPTE / makeEPTPDELargePage: a leaf is always readable and
+    // executable when vm_rights != VMKernelOnly; VMKernelOnly has no guest
+    // access (callers pass perms == 0, and the invalid leaf is not installed).
+    let p = (perms & EPT_PERM_MASK) | ((mem_type & 0x7) << 9);
     let i4 = ept_idx(gpa, 3);
     let i3 = ept_idx(gpa, 2);
     let i2 = ept_idx(gpa, 1);

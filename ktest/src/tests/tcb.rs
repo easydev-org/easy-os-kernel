@@ -14,15 +14,17 @@ pub(crate) unsafe fn run() {
     let r = invoke_caps(tcb, INV_TCBCONFIGURE, &[0, 0, buf_va], &[SELF_CNODE, SELF_VSPACE, ipb]);
     check(r == 0, "tcb_configure");
 
-    // Write registers then read them back.
+    // Write four frame registers then read them back. On x86 slots 0..2 are
+    // FaultIP/RSP/FLAGS: seL4 sanitiseRegister filters FLAGS, so use a legal
+    // flags value (IF set, no TF); other register values are canonical.
     let mut args = [0u64; 24];
     args[0] = 0; args[1] = 4;
-    args[2] = 0x1000; args[3] = 0x2000; args[4] = 0x3000; args[5] = 0x4000;
+    args[2] = 0x1000; args[3] = 0x2000; args[4] = 0x202; args[5] = 0x4000;
     let r = invoke(tcb, INV_TCBWRITEREGISTERS, &args, &[]);
     check(r == 0, "tcb_write_regs");
     let r = invoke_caps(tcb, INV_TCBREADREGISTERS, &[0, 4], &[]);
     check(r == 0, "tcb_read_regs");
-    check(cur_mr(0) == 0x1000 && cur_mr(1) == 0x2000 && cur_mr(2) == 0x3000 && cur_mr(3) == 0x4000,
+    check(cur_mr(0) == 0x1000 && cur_mr(1) == 0x2000 && cur_mr(2) == 0x202 && cur_mr(3) == 0x4000,
           "tcb_regs_roundtrip");
 
     // Set priority / MCPriority.
@@ -116,9 +118,10 @@ pub(crate) unsafe fn run() {
         if r == 0 { let _ = invoke0(fr_ro, page_unmap_label()); }
     }
 
-    // TCB_ReadRegisters with unsupported arch_flags -> IllegalOperation.
+    // seL4 Arch_decodeTransfer ignores unknown arch_flags bits (non-zero
+    // high flags must not be rejected as IllegalOperation).
     let r = invoke_caps(tcb, INV_TCBREADREGISTERS, &[0x100, 4], &[]);
-    check(r == SE_ILLEGAL_OPERATION, "tcb_readregs_arch_flags_illegal");
+    check(r == 0, "tcb_readregs_arch_flags_ignored");
 
     // yield_budget: a round-robin SC (budget == period -> stored with
     // period == 0) keeps its budget across SYS_YIELD; a sporadic SC (period != 0)
