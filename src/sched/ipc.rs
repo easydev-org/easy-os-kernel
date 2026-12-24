@@ -78,14 +78,21 @@ pub(crate) fn cancel_ipc_locked(tid: usize) {
     match t.blk_kind {
         BLK_SEND | BLK_RECV => {
             dequeue_from_eps(tid);
+            // seL4 cancelIPC (BlockedOnReceive): reply_unlink the receive reply
+            // object and set the thread Inactive.
+            if t.blk_kind == BLK_RECV && t.pending_reply_obj != 0 {
+                let robj = t.pending_reply_obj;
+                crate::object::reply_obj_set(robj, -1, 0);
+                t.pending_reply_obj = 0;
+            }
             t.blk_kind = BLK_NONE;
-            t.state = ST_SUSPENDED;
+            t.state = ST_INACTIVE;
         }
         BLK_NOTIFY => {
             let obj = t.blk_obj;
             if obj != 0 { crate::object::notification_remove_waiter(obj, tid); }
             t.blk_kind = BLK_NONE;
-            t.state = ST_SUSPENDED;
+            t.state = ST_INACTIVE;
         }
         BLK_REPLY => {
             let robj = t.pending_reply_obj;
@@ -94,7 +101,10 @@ pub(crate) fn cancel_ipc_locked(tid: usize) {
                 t.pending_reply_obj = 0;
             }
             t.blk_kind = BLK_NONE;
-            t.state = ST_SUSPENDED;
+            t.state = ST_INACTIVE;
+            // seL4 reply_remove: a BlockedOnReply caller with no SC gets its
+            // donated SC returned when its call is cancelled.
+            let _ = return_donated_sc_locked(tid);
         }
         _ => {}
     }
@@ -684,6 +694,7 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
 
 pub(crate) fn complete_signal(ntfn: u64, thread: usize) {
     if let Some(badge) = crate::object::notification_take_active(ntfn) {
+        maybe_donate_ntfn_sc(thread, ntfn);
         let t = task_mut(thread);
         t.last_badge = badge;
         regs::set(&mut t.regs, regs::BADGE_REG, badge);
@@ -697,6 +708,11 @@ pub(crate) fn receive_signal(thread: usize, ntfn_id: u64, is_blocking: bool) {
         return;
     }
     if is_blocking {
+        // seL4 receiveSignal: maybeReturnSchedContext before blocking so the
+        // thread can passively wait for SC donations.
+        if task_ref(thread).bound_ntfn != 0 && task_ref(thread).sc_donated_from >= 0 {
+            let _ = return_donated_sc_locked(thread);
+        }
         {
             let t = task_mut(thread);
             t.state = ST_BLOCKED;
@@ -761,9 +777,11 @@ pub(crate) fn reply_from_kernel_success_empty(tid: usize) {
 // ---- SC donation (MCS) ----
 pub(crate) fn donate_sc_locked(caller: usize, rid: usize) -> bool {
     let ct = task_ref(caller);
-    if ct.sc_period == 0 { return false; }
+    // seL4: donation is keyed on tcbSchedContext != NULL, not period != 0; a
+    // round-robin SC has period == 0 but is still a scheduling context.
+    if ct.sc_obj == 0 || !crate::object::sc_live(ct.sc_obj) { return false; }
     let rt = task_ref(rid);
-    if rt.sc_period != 0 || rt.sc_donated_from >= 0 { return false; }
+    if rt.sc_obj != 0 || rt.sc_donated_from >= 0 { return false; }
     if rid == caller { return false; }
     let (b, per, rem, pend, obj, idx) = (
         ct.sc_budget, ct.sc_period, ct.sc_remaining, ct.sc_period_end, ct.sc_obj, ct.sc_refill_idx,

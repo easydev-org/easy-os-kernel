@@ -72,6 +72,27 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
         extra: sched::CapXfer::empty(), is_call: false,
     };
     let sys = scno as i64;
+    // seL4 MCS MCS_DO_IF_BUDGET: a syscall only runs if the current scheduling
+    // context has remaining budget and sufficient refill; otherwise the budget
+    // is charged (delivering a Timeout fault to a valid timeout handler) and
+    // the syscall body is skipped (thread restarts when replenished).
+    {
+        let t = sched::task_ref(tid);
+        if t.sc_obj != 0 && t.sc_period != 0 && t.sc_remaining == 0 {
+            if object::sc_live(t.sc_obj) {
+                let cap = t.timeout_cap;
+                if let ObjKind::Endpoint(_) = cap.kind {
+                    if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
+                        let badge = object::sc_badge(t.sc_obj);
+                        timeout_fault_pub(tid, badge);
+                    }
+                }
+            }
+            sched::task_mut(tid).state = sched::ST_RESTART;
+            sched::schedule();
+            return scno;
+        }
+    }
     // Debug / extension syscalls (seL4 handleUnknownSyscall path).
     match sys {
         SYS_DEBUG_PUT_CHAR => {
@@ -2110,7 +2131,9 @@ fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: bool) -> Resul
                 let t = sched::task_ref(tid);
                 t.sc_obj == sc_id
             };
-            if cur_is_bound { object::sc_charge_consumed(sc_id, 1); }
+            // seL4 schedContext_updateConsumed only converts the already
+            // accumulated scConsumed; do not add an extra tick (D13).
+            let _ = cur_is_bound;
             let consumed_ticks = object::sc_take_consumed(sc_id);
             let consumed = crate::clock::ticks_to_us(consumed_ticks);
             if is_call {
@@ -2185,6 +2208,8 @@ fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: bool) -> Resul
             }
             object::sc_unbind_task(if bound > 0 { bound as usize } else { 0 });
             object::sc_unbind_ntfn(sc_id);
+            // seL4 invokeSchedContext_Unbind also detaches pending reply objects.
+            object::sc_unbind_replies(sc_id);
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
             Ok(())
