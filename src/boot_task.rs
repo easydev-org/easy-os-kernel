@@ -528,39 +528,40 @@ pub fn grant_root_caps(
         //   DT platforms: FDT (6, whole DTB). Then EASY_BOOTINFO_PAYLOAD (0x1000).
         #[cfg(target_arch = "x86_64")]
         {
-            // seL4_BootInfoHeader id 2 = X86 MBMMAP: uint32 mmap_length then
-            // packed { uint32 size; uint64 base; uint64 len; uint32 type; }.
+            // seL4_BootInfoHeader id 2 = X86 MBMMAP: fixed
+            // seL4_X86_BootInfo_mmap_t layout { header, uint32 mmap_length,
+            // seL4_X86_mb_mmap_t mmap[50] } (each packed entry 24 bytes).
+            // Emit the full 50-entry table (unused entries zero) exactly like
+            // seL4, padding the chunk to an 8-byte boundary.
             const MAX_ENTRIES: usize = 50;
-            let avail = extra_cap.saturating_sub(off + BOOTINFO_HEADER_BYTES + 4) / 24;
-            let cap_n = avail.min(MAX_ENTRIES);
             let mut n = 0usize;
             let si = PVH_START_INFO.load(core::sync::atomic::Ordering::Relaxed);
             let base_ptr = unsafe { (extra_phys as *mut u8).add(off + BOOTINFO_HEADER_BYTES + 4) };
-            if si != 0 {
-                crate::boot::for_each_mmap(si, |addr, size, ty| {
-                    if n >= cap_n { return; }
-                    let p = unsafe { base_ptr.add(n * 24) };
-                    unsafe {
-                        core::ptr::write_unaligned(p as *mut u32, 20);
-                        core::ptr::write_unaligned(p.add(4) as *mut u64, addr);
-                        core::ptr::write_unaligned(p.add(12) as *mut u64, size);
-                        core::ptr::write_unaligned(p.add(20) as *mut u32, ty);
-                    }
-                    n += 1;
-                });
+            if off + BOOTINFO_HEADER_BYTES + 4 + MAX_ENTRIES * 24 <= extra_cap {
+                if si != 0 {
+                    crate::boot::for_each_mmap(si, |addr, size, ty| {
+                        if n >= MAX_ENTRIES { return; }
+                        let p = unsafe { base_ptr.add(n * 24) };
+                        unsafe {
+                            core::ptr::write_unaligned(p as *mut u32, 20);
+                            core::ptr::write_unaligned(p.add(4) as *mut u64, addr);
+                            core::ptr::write_unaligned(p.add(12) as *mut u64, size);
+                            core::ptr::write_unaligned(p.add(20) as *mut u32, ty);
+                        }
+                        n += 1;
+                    });
+                }
+                // header(16) + uint32(4) + 50*24 = 1220; pad to word boundary
+                // (1224) so the next BootInfo chunk stays 8-byte aligned.
+                let chunk_len = (BOOTINFO_HEADER_BYTES + 4 + MAX_ENTRIES * 24 + 7) & !7;
+                unsafe {
+                    *ep.add(off / 8) = 2; // SEL4_BOOTINFO_HEADER_X86_MBMMAP
+                    *ep.add(off / 8 + 1) = chunk_len as u64;
+                    core::ptr::write_unaligned((ep as *mut u8).add(off + BOOTINFO_HEADER_BYTES) as *mut u32,
+                        (MAX_ENTRIES * 24) as u32);
+                }
+                off += chunk_len;
             }
-            // header(16) + uint32(4) + n*24 is not 8-byte aligned; pad the
-            // chunk to a word boundary (BootInfo chunks are word-granular in
-            // easyos; seL4 consumers use header.len and skip padding).
-            let raw_len = BOOTINFO_HEADER_BYTES + 4 + n * 24;
-            let chunk_len = (raw_len + 7) & !7;
-            unsafe {
-                *ep.add(off / 8) = 2; // SEL4_BOOTINFO_HEADER_X86_MBMMAP
-                *ep.add(off / 8 + 1) = chunk_len as u64;
-                core::ptr::write_unaligned((ep as *mut u8).add(off + BOOTINFO_HEADER_BYTES) as *mut u32,
-                    (n * 24) as u32);
-            }
-            off += chunk_len;
         }
         #[cfg(target_arch = "x86_64")]
         if let Some(rsdp_pa) = crate::acpi::rsdp_pa() {

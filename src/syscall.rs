@@ -176,8 +176,11 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             return scno;
         }
         SYS_SET_TLS_BASE => {
-            // seL4 Arch_setTLSRegister: non-canonical (x86) is a syscall error.
+            // seL4 Arch_setTLSRegister: non-canonical (x86) returns a syscall
+            // error (InvalidArgument(0)); replyFromKernel_error must see a set
+            // error (dispatch reset it at entry).
             if !crate::arch::tls_base_valid(cptr) {
+                error::set_invalid_argument(0);
                 sched::reply_from_kernel_error(tid);
                 sched::task_mut(tid).state = sched::ST_RESTART;
                 return scno;
@@ -748,8 +751,9 @@ fn decode_untyped_invocation(
     let device = cap.is_device;
     let block_size = cap.block_size as u32;
     let has_children = object::untyped_has_children(untyped_id);
-    let free_index = if has_children { cap.free_index } else { 0 };
+    let prev_free = cap.free_index;
     let reset = !has_children;
+    let free_index = if reset { 0 } else { prev_free };
     let untyped_free = (1u64 << block_size).saturating_sub(free_index);
     if (untyped_free >> object_size) < num_objects {
         error::set_not_enough_memory(untyped_free);
@@ -769,22 +773,26 @@ fn decode_untyped_invocation(
         error::set_invalid_argument(1);
         return Err(SE_INVALID_ARGUMENT);
     }
-    if reset && !device {
-        // Reset untyped cap (seL4 resetUntypedCap): zero the already-used prefix
-        // in chunks, with a preemption point between chunks so a large reset
-        // does not block interrupts/scheduling for the whole region.
-        let used = (1u64 << block_size).saturating_sub(untyped_free);
-        if used > 0 {
-            let bytes = (used as usize).min(len as usize);
-            const CHUNK: usize = 64 * 1024;
-            let mut off = 0usize;
-            while off < bytes {
-                let n = core::cmp::min(CHUNK, bytes - off);
-                unsafe { core::ptr::write_bytes((base as *mut u8).add(off), 0, n) };
-                off += n;
-                if off < bytes { crate::sched::preempt_point(); }
+    if reset {
+        // seL4 resetUntypedCap: the cap has no children, so its recorded
+        // freeIndex (byte offset into the region) is the already-used prefix
+        // that must be cleared before creating new objects. Device memory is
+        // never written.
+        if !device {
+            let used = prev_free.min(len);
+            if used > 0 {
+                let bytes = used as usize;
+                const CHUNK: usize = 64 * 1024;
+                let mut off = 0usize;
+                while off < bytes {
+                    let n = core::cmp::min(CHUNK, bytes - off);
+                    unsafe { core::ptr::write_bytes((base as *mut u8).add(off), 0, n) };
+                    off += n;
+                    if off < bytes { crate::sched::preempt_point(); }
+                }
             }
         }
+        object::untyped_reset_bits(untyped_id);
     }
     let obj_size_bytes = 1u64 << object_size;
     let aligned = (free_index + obj_size_bytes - 1) & !(obj_size_bytes - 1);
@@ -857,13 +865,13 @@ fn decode_cnode_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
             // region can be retyped again (cteRevoke on an untyped finalises
             // the descendants via resetUntypedCap).
             if let ObjKind::Untyped(uid) = c.kind {
+                // seL4 cteRevoke on untyped: delete descendant objects/caps
+                // only. Do NOT reset freeIndex/page bits here — seL4 resets
+                // the untyped lazily in resetUntypedCap on the next Retype
+                // (when the cap has no children).
                 let _ = object::revoke_cap_subtree(c.id);
                 let _ = object::untyped_revoke(uid);
                 object::untyped_reset_children(uid);
-                object::untyped_reset_bits(uid);
-                let mut nc = c;
-                nc.free_index = 0;
-                dest_slot.set(tid, nc);
             } else {
                 // seL4 cteRevoke -> cteDelete -> finaliseSlot: after clearing
                 // the derivation subtree, any object whose last capability was

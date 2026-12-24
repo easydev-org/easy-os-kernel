@@ -130,8 +130,12 @@ pub fn sanitise_register(reg: i32, v: u64) -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
         use crate::regs;
-        if reg == regs::FAULT_IP as i32 {
-            // canonical 48-bit address check (sign-extended)
+        // seL4 Mode_sanitiseRegister: FaultIP, NextIP, FS_BASE and GS_BASE
+        // must be canonical 48-bit addresses; non-canonical becomes 0.
+        if reg == regs::FAULT_IP as i32
+            || reg == regs::TLS_BASE
+            || reg == regs::GS_BASE
+        {
             let canon = ((v << 16) as i64) >> 16;
             return if canon as u64 == v { v } else { 0 };
         }
@@ -142,10 +146,6 @@ pub fn sanitise_register(reg: i32, v: u64) -> u64 {
             let mut f = v | FLAGS_HIGH | 0x200;
             f &= !0x100;
             return f & FLAGS_MASK;
-        }
-        if reg == regs::TLS_BASE {
-            let canon = ((v << 16) as i64) >> 16;
-            return if canon as u64 == v { v } else { 0 };
         }
         v
     }
