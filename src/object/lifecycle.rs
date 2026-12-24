@@ -481,8 +481,10 @@ pub fn destroy(id: u64) -> usize {
                     (*objs())[k].irq = 255;
                 }
             }
-            // seL4 deletedIRQHandler: IRQ state returns to Inactive.
-            if irq != 255 { crate::object::irq_set_active(irq, false); }
+            // seL4 deletedIRQHandler: the IRQ returns to Inactive once the
+            // handler object is finalised; irq_is_active is derived from live
+            // IrqHandler objects, so nothing else to clear here.
+            let _ = irq;
         }
         if t == ObjType::Notification {
             // seL4 finaliseCap(notification) -> schedContextMaybeUnbindNtfn.

@@ -153,28 +153,52 @@ pub fn notification_take_active(id: u64) -> Option<u64> {
     Some(b)
 }
 
-/// seL4 `intStateIRQTable`: 0 = inactive, 1 = signal (handler issued).
-static IRQ_STATE: [core::sync::atomic::AtomicU8; 256] =
-    [const { core::sync::atomic::AtomicU8::new(0) }; 256];
+/// seL4 `intStateIRQTable`: the IRQ handler capability/object itself is the
+/// source of truth (an IRQ is active iff a live IrqHandler object exists for
+/// it). Only the kernel-reserved lines need extra state (IRQReserved=2).
+static IRQ_RESERVED: [core::sync::atomic::AtomicBool; 256] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; 256];
 
-pub fn irq_is_active(irq: u8) -> bool {
-    IRQ_STATE[irq as usize].load(core::sync::atomic::Ordering::Acquire) != 0
-}
-pub fn irq_set_active(irq: u8, active: bool) {
-    IRQ_STATE[irq as usize].store(if active { 1 } else { 0 }, core::sync::atomic::Ordering::Release);
-}
-/// seL4 `setIRQState(IRQTimer, KERNEL_TIMER_IRQ)`: kernel timer lines stay
-/// non-issuable (isIRQActive true -> IRQIssueIRQHandler returns RevokeFirst).
 pub fn irq_reserve_timer(irq: u8) {
-    IRQ_STATE[irq as usize].store(2, core::sync::atomic::Ordering::Release);
+    IRQ_RESERVED[irq as usize].store(true, core::sync::atomic::Ordering::Release);
+}
+pub fn irq_is_reserved(irq: u8) -> bool {
+    IRQ_RESERVED[irq as usize].load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// seL4 `isIRQActive(irq)`: true when an IRQ handler object owns the line.
+pub fn irq_is_active(irq: u8) -> bool {
+    irq_is_reserved(irq) || irq_handler_for(irq).is_some()
+}
+
+/// seL4 `deletedIRQHandler`: an IRQ returns to Inactive when its handler
+/// object is finalised; the handler object's own state is finalised there, so
+/// this hook only exists for call sites that destroy an IRQ outside the object.
+pub fn irq_set_active(irq: u8, active: bool) {
+    if !active && !irq_is_reserved(irq) {
+        // No separate table to maintain: irq_is_active derives from live
+        // IrqHandler objects, which destroy() clears.
+        let _ = irq;
+    }
+}
+
+/// Live IrqHandler object id owning line `irq`.
+pub fn irq_handler_for(irq: u8) -> Option<u64> {
+    for i in 0..objs().len() {
+        let e = &(*objs())[i];
+        if e.live && e.ty == ObjType::IrqHandler && e.irq == irq {
+            return Some(OBJ_ID_BASE + (i as u64) + 1);
+        }
+    }
+    None
 }
 
 pub fn create_irq_handler(irq: u8) -> Option<u64> {
+    if irq_is_active(irq) { return None; }
     let id = create(ObjType::IrqHandler)?;
     let i = idx(id)?;
     (*objs())[i].irq = irq;
     (*objs())[i].irq_active = true;
-    irq_set_active(irq, true);
     Some(id)
 }
 
