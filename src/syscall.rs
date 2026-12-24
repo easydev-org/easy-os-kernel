@@ -361,15 +361,17 @@ fn handle_fault(tid: usize) {
         // seL4 faulthandler.c: sendFaultIPC(canDonate = tcbSchedContext != NULL),
         // i.e. the faulting thread donates its SC if it has one (including a
         // round-robin SC whose period is represented as 0).
-        (t.fault_cap, t.sc_obj != 0)
+        let sc = t.sc_obj;
+        (t.fault_cap, sc != 0 && object::sc_live(sc))
     };
     if let ObjKind::Endpoint(ep_id) = cap.kind {
         if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
-            // seL4 faulthandler.c: fault delivery is a Call; the faulted
-            // thread blocks in BlockedOnReply until the handler replies
-            // (seL4 BlockedOnFault: it restarts or goes Inactive on reply).
+            // seL4 sendFaultIPC: sendIPC(true, /*do_call=*/false, badge,
+            // canGrant, canGrantReply, canDonate, ...). The faulted thread
+            // still blocks in BlockedOnReply because its fault is non-null;
+            // do_call=false avoids the Call-specific path (A31).
             sched::task_mut(tid).faulting = true;
-            sched::send_ipc(true, true, cap.badge, cap.can_grant(), cap.can_grant_reply(),
+            sched::send_ipc(true, false, cap.badge, cap.can_grant(), cap.can_grant_reply(),
                             can_donate, tid, ep_id);
             return;
         }
@@ -3444,8 +3446,10 @@ pub fn timeout_fault_pub(tid: usize, badge: u64) {
     let cap = t.timeout_cap;
     if let ObjKind::Endpoint(ep_id) = cap.kind {
         if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
+            // seL4 handleTimeout -> sendFaultIPC(..., can_donate=false) with
+            // the same do_call=false fault path (A31).
             let can_donate = false;
-            sched::send_ipc(true, true, cap.badge, cap.can_grant(), cap.can_grant_reply(),
+            sched::send_ipc(true, false, cap.badge, cap.can_grant(), cap.can_grant_reply(),
                             can_donate, tid, ep_id);
             return;
         }
