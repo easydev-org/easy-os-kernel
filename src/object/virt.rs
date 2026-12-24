@@ -118,6 +118,61 @@ pub fn pagetable_borrowed(id: u64) -> bool {
     }
 }
 
+/// Record that explicit PageTable object `id` is mapped into VSpace `vs` at `vaddr`.
+pub fn pagetable_set_mapped(id: u64, vs_id: u64, vaddr: u64) {
+    if let Some(i) = idx(id) {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable {
+            (*objs())[i].pt_parent_vspace = vs_id;
+            (*objs())[i].pt_mapped_addr = vaddr;
+        }
+    }
+}
+/// Clear the recorded PageTable -> VSpace mapping.
+pub fn pagetable_clear_mapped(id: u64) {
+    if let Some(i) = idx(id) {
+        if (*objs())[i].live {
+            (*objs())[i].pt_parent_vspace = 0;
+            (*objs())[i].pt_mapped_addr = 0;
+        }
+    }
+}
+pub fn pagetable_mapped(id: u64) -> Option<(u64, u64)> {
+    match idx(id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable => {
+            let p = (*objs())[i].pt_parent_vspace;
+            if p != 0 { Some((p, (*objs())[i].pt_mapped_addr)) } else { None }
+        }
+        _ => None,
+    }
+}
+/// Record the IOSpace object id under which an IOPageTable is mapped.
+pub fn iopt_set_ios(id: u64, ios_id: u64) {
+    if let Some(i) = idx(id) {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::IoPageTable {
+            (*objs())[i].iopt_ios = ios_id;
+        }
+    }
+}
+pub fn iopt_ios(id: u64) -> u64 {
+    match idx(id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IoPageTable => (*objs())[i].iopt_ios,
+        _ => 0,
+    }
+}
+
+/// True when `pa` is the table page of a live PageTable object carved from an
+/// untyped (so the VSpace must not free it to the PMM on destroy).
+pub fn pagetable_is_untyped_page(pa: u64) -> bool {
+    if pa == 0 { return false; }
+    for i in 0..objs().len() {
+        let e = &(*objs())[i];
+        if e.live && e.ty == ObjType::PageTable && e.from_untyped && e.frame == pa {
+            return true;
+        }
+    }
+    false
+}
+
 /// Physical address of a PageTable object's table page.
 pub fn pagetable_pa(id: u64) -> Option<u64> {
     match idx(id) {

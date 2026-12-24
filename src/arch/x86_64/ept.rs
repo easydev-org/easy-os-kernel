@@ -64,8 +64,9 @@ pub fn invept(root: u64) {
 /// Allocate a zeroed EPT root (PML4) frame. Returns its physical address.
 pub fn create_root() -> Option<u64> { alloc_table() }
 
-/// Free every EPT table reachable from `root`, including `root` itself.
-pub fn destroy_root(root: u64) {
+/// Free every lower EPT table reachable from `root`, leaving `root` itself
+/// intact (its page belongs to the EPT PML4 kernel object).
+pub fn destroy_root_children(root: u64) {
     if root == 0 { return; }
     for i in 0..512usize {
         let e = unsafe { core::ptr::read_volatile((root as *mut u64).add(i)) };
@@ -74,6 +75,12 @@ pub fn destroy_root(root: u64) {
         if pa == 0 { continue; }
         free_level(pa, 2);
     }
+}
+
+/// Free every EPT table reachable from `root`, including `root` itself.
+pub fn destroy_root(root: u64) {
+    if root == 0 { return; }
+    destroy_root_children(root);
     pmm::free_frame(root);
 }
 

@@ -2648,6 +2648,7 @@ fn x86_table_invoke(
         nc.mapped_asid = vs_id;
         nc.mapped_vaddr = vaddr;
         slot.set(tid, nc);
+        object::pagetable_set_mapped(pt_id, vs_id, vaddr);
         object::note_vspace_mutation(root);
         sched::task_mut(tid).state = sched::ST_RUNNABLE;
         complete_invocation_success(tid, a.is_call);
@@ -2664,6 +2665,7 @@ fn x86_table_invoke(
                 let _ = object::vspace_detach_table(cap.mapped_asid, level, vaddr, table_pa);
                 // seL4 clearMemory: zero the detached table page.
                 unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
+                object::pagetable_clear_mapped(pt_id);
                 if let Some(root) = object::vspace_root(cap.mapped_asid) { object::note_vspace_mutation(root); }
             }
             let mut nc = cap;
@@ -2740,6 +2742,7 @@ fn decode_pagetable_invocation(
         cap.mapped_asid = vs_id;
         cap.mapped_vaddr = vaddr;
         slot.set(tid, cap);
+        object::pagetable_set_mapped(pt_id, vs_id, vaddr);
         object::note_vspace_mutation(root);
         sched::task_mut(tid).state = sched::ST_RUNNABLE;
         complete_invocation_success(tid, a.is_call);
@@ -2761,6 +2764,8 @@ fn decode_pagetable_invocation(
                 // seL4 clearMemory: zero the detached table page so stale
                 // entries cannot resurface.
                 unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
+                object::pagetable_clear_mapped(pt_id);
+                if let Some(root) = object::vspace_root(cap.mapped_asid) { object::note_vspace_mutation(root); }
             }
             cap.mapped = false;
             cap.map_type = crate::cap::MAP_NONE;
@@ -3257,6 +3262,7 @@ fn decode_iopagetable_invocation(
                     cap.radix = 0;
                     cap.guard = io_id2;
                     slot.set(tid, cap);
+                    object::iopt_set_ios(io_id, io_id2);
                 } else {
                     // First-level root already installed: walk the second-level
                     // tree. An empty slot takes the table; an occupied leaf
@@ -3276,6 +3282,7 @@ fn decode_iopagetable_invocation(
                     cap.radix = level;
                     cap.guard = io_id2;
                     slot.set(tid, cap);
+                    object::iopt_set_ios(io_id, io_id2);
                 }
                 sched::task_mut(tid).state = sched::ST_RUNNABLE;
                 complete_invocation_success(tid, a.is_call);
@@ -3312,6 +3319,7 @@ fn decode_iopagetable_invocation(
                     cap.radix = 0;
                     cap.guard = 0;
                     slot.set(tid, cap);
+                    object::iopt_set_ios(io_id, 0);
                 }
                 sched::task_mut(tid).state = sched::ST_RUNNABLE;
                 complete_invocation_success(tid, a.is_call);

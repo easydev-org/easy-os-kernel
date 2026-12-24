@@ -283,6 +283,7 @@ pub fn inject_irq(id: u64, vector: u8) -> bool {
 // ---- stage-2 (VTTBR_EL2) object model: the aarch64 analogue of x86 EPT ----
 pub fn ept_create() -> Option<u64> { crate::arch::aarch64::stage2::create_root() }
 pub fn ept_destroy(root: u64) { crate::arch::aarch64::stage2::destroy_root(root) }
+pub fn ept_destroy_children(root: u64) { crate::arch::aarch64::stage2::destroy_root_children(root) }
 pub fn ept_map(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
     crate::arch::aarch64::stage2::map(root, gpa, hpa, size, perms)
 }
@@ -545,4 +546,6 @@ pub fn iommu_clear_context_root(_root: u64, _rid: u16, _expected_root: u64) -> b
 
 pub fn iommu_clear_iopt_leaf(_asr: u64, _ioaddr: u64, _expected_pa: u64) -> bool { false }
 
-pub fn clear_eptp(_id: u64) {}
+pub fn clear_eptp(id: u64) {
+    if let Some(v) = vcpu(id) { v.vttbr = 0; }
+}

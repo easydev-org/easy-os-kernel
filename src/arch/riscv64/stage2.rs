@@ -47,7 +47,7 @@ pub fn tlbi_stage2() {
     unsafe { core::arch::asm!(".word 0x62000073", options(nomem, nostack)); }
 }
 
-pub fn destroy_root(root: u64) {
+pub fn destroy_root_children(root: u64) {
     tlbi_stage2();
     if root == 0 { return; }
     // Root: 2048 entries over 4 frames.
@@ -57,6 +57,11 @@ pub fn destroy_root(root: u64) {
         let l1 = ppn_pa(e);
         if l1 != 0 { free_level(l1, 1); }
     }
+}
+
+pub fn destroy_root(root: u64) {
+    destroy_root_children(root);
+    if root == 0 { return; }
     for p in 0..4u64 {
         pmm::free_frame(root + p * pmm::FRAME_SIZE as u64);
     }

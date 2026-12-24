@@ -49,10 +49,21 @@ pub fn tlbi_stage2() {
     }
 }
 
-pub fn destroy_root(root: u64) {
+pub fn destroy_root_children(root: u64) {
     if root == 0 { return; }
     tlbi_stage2();
-    free_level(root, 3);
+    for i in 0..512usize {
+        let e = unsafe { core::ptr::read_volatile((root as *const u64).add(i)) };
+        if e & VALID == 0 || e & TABLE == 0 { continue; }
+        let pa = e & ADDR_MASK;
+        if pa != 0 { free_level(pa, 2); }
+    }
+}
+
+pub fn destroy_root(root: u64) {
+    if root == 0 { return; }
+    destroy_root_children(root);
+    pmm::free_frame(root);
 }
 
 fn free_level(table: u64, level: u32) {

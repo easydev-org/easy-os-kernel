@@ -10,6 +10,7 @@
 /// G-stage root creation/destruction (hgatp Sv39x4 root).
 pub fn ept_create() -> Option<u64> { crate::arch::riscv64::stage2::create_root() }
 pub fn ept_destroy(root: u64) { crate::arch::riscv64::stage2::destroy_root(root) }
+pub fn ept_destroy_children(root: u64) { crate::arch::riscv64::stage2::destroy_root_children(root) }
 pub fn ept_map(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
     crate::arch::riscv64::stage2::map(root, gpa, hpa, size, perms)
 }

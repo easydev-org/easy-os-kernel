@@ -105,7 +105,6 @@ pub fn destroy(id: u64) -> usize {
         if (*objs())[i].ty == ObjType::VSpace {
             crate::object::vspace_free_asid(id);
         }
-        free_obj_slot(i);
         let f = (*objs())[i].frame;
         let t = (*objs())[i].ty;
         let rl = (*objs())[i].mmio_len;
@@ -148,9 +147,31 @@ pub fn destroy(id: u64) -> usize {
             let root = (*objs())[i].frame;
             if root != 0 { crate::vmm::iommu_destroy(root); }
         }
+        if t == ObjType::IoPageTable {
+            // seL4 deleteIOPageTable: detach the table from its IOSpace mapping
+            // and clear the page. The page is the object's untyped memory.
+            let ios_id = iopt_ios(id);
+            if ios_id != 0 {
+                if let Some((mapped, rid, ioaddr, level)) = iopt_state(id) {
+                    if mapped {
+                        if let Some(root) = iospace_root(ios_id) {
+                            if level == 0 {
+                                let _ = crate::vmm::iommu_clear_context_root(root, rid, (*objs())[i].frame);
+                            } else if let Some((_, asr, _)) = crate::vmm::iommu_context(root, rid) {
+                                let _ = crate::vmm::iommu_clear_iopt_leaf(asr, ioaddr, (*objs())[i].frame);
+                            }
+                        }
+                    }
+                }
+            }
+            let page = (*objs())[i].frame;
+            if page != 0 { unsafe { core::ptr::write_bytes(page as *mut u8, 0, 4096) }; }
+        }
         if t == ObjType::EptPml4 {
             let root = (*objs())[i].frame;
-            if root != 0 { crate::vmm::ept_destroy(root); (*objs())[i].frame = 0; }
+            // Free lower EPT tables allocated by the kernel, but not the PML4
+            // page itself: it is the EPT PML4 object's own untyped memory.
+            if root != 0 { crate::vmm::ept_destroy_children(root); (*objs())[i].frame = 0; }
             // seL4 finaliseCap(EPT PML4): clear the EPTP reference from every
             // VCPU/TCB that pointed at this EPT root before freeing it (A67/B11).
             for k in 0..objs().len() {
@@ -187,7 +208,6 @@ pub fn destroy(id: u64) -> usize {
             }
             if root != 0 {
                 unsafe { core::ptr::write_bytes(root as *mut u8, 0, 4096) };
-                crate::pmm::free_frame(root);
                 (*objs())[i].frame = 0;
             }
         }
@@ -289,13 +309,36 @@ pub fn destroy(id: u64) -> usize {
                 crate::sched::cancel_reply_target(target as usize, id);
             }
         }
-        (*objs())[i].frame = 0;
-        (*objs())[i].frame_size = 0;
+        if t != ObjType::PageTable { free_obj_slot(i); }
+        if t != ObjType::PageTable {
+            (*objs())[i].frame = 0;
+            (*objs())[i].frame_size = 0;
+        }
         (f, t, rl, fu, vr, dr, dfs, is_dev)
     };
     untyped_remove_child(id);
-    if ty == ObjType::PageTable && frame != 0 {
-        if !pagetable_borrowed(id) { pmm::free_meta_or_frame(frame); }
+    if ty == ObjType::PageTable {
+        // seL4 Arch_finaliseCap(page_table): if mapped, unmap it from its parent
+        // VSpace (final cap only, guarded by the cap derivation check in the
+        // invocation paths), then clear the table page. The page is either the
+        // object's untyped memory (explicit PageTable) or borrowed from a VSpace
+        // (so free_user_space frees it), never an independent PMM allocation.
+        if let Some((vs_id, va)) = pagetable_mapped(id) {
+            let level = pagetable_level(id).unwrap_or(3);
+            let _ = vspace_detach_table(vs_id, level, va, frame);
+            if frame != 0 { unsafe { core::ptr::write_bytes(frame as *mut u8, 0, 4096) }; }
+        }
+        if frame != 0 && from_untyped {
+            clear_untyped_bits_for(frame, 1);
+        }
+        if frame != 0 && !from_untyped && !pagetable_borrowed(id) {
+            // Kernel-created PageTable outside an untyped (boot setup): release
+            // the PMM metadata frame.
+            pmm::free_meta_or_frame(frame);
+        }
+        (*objs())[i].frame = 0;
+        (*objs())[i].frame_size = 0;
+        free_obj_slot(i);
         return crate::sched::revoke_object_everywhere(id);
     }
     if vspace_root != 0 {
@@ -326,12 +369,15 @@ pub fn destroy(id: u64) -> usize {
         // those arch objects own a PMM-independent frame that must be unmapped;
         // side-table objects (Endpoint/Notification/...) merely release their
         // untyped bits.
-        let owns_frame = matches!(ty, ObjType::Frame | ObjType::PageTable | ObjType::VSpace
-            | ObjType::Frame | ObjType::Tcb | ObjType::SchedContext);
+        let owns_frame = matches!(ty, ObjType::Frame | ObjType::VSpace
+            | ObjType::Tcb | ObjType::SchedContext);
         let pages = match ty {
             ObjType::Frame => core::cmp::max(1, (dead_fsize as usize) / pmm::FRAME_SIZE),
             ObjType::Tcb => 1 + (crate::sched::KSTACK + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE,
             ObjType::SchedContext => 1,
+            ObjType::Vcpu => core::cmp::max(1, (dead_fsize as usize) / pmm::FRAME_SIZE),
+            ObjType::EptPml4 | ObjType::EptPdpt | ObjType::EptPd | ObjType::EptPt
+            | ObjType::IoPageTable => 1,
             ObjType::Endpoint | ObjType::Notification | ObjType::Reply | ObjType::CNode
             | ObjType::IrqHandler => ((region_len as usize).max(1) + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE,
             _ => (region_len as usize + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE,

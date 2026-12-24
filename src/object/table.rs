@@ -119,6 +119,11 @@ pub(crate) struct Entry {
     /// TCB: bound VCPU object id and EPT root object id (TCB_SetEPTRoot).
     pub(crate) tcb_vcpu: u64,
     pub(crate) tcb_ept: u64,
+    /// Explicit PageTable object mapping: parent VSpace object id + VA.
+    pub(crate) pt_parent_vspace: u64,
+    pub(crate) pt_mapped_addr: u64,
+    /// IOPageTable object: IOSpace object id it is mapped under.
+    pub(crate) iopt_ios: u64,
     /// TCB debug name (`seL4_DebugNameThread`).
     pub(crate) tcb_name: [u8; 16],
 }
@@ -163,7 +168,7 @@ pub(crate) const DEAD: Entry = Entry {
     ntfn_state: 0, ntfn_q: crate::sched::WaitQ::new(),
     asid_base: 0, asid_used: 0, irq_active: false, irq_ioapic: 255, irq_pin: 255, irq_trigger: false, irq_bus: 0, irq_dev: 0, irq_func: 0, irq_handle: 0,
     ept_parent: 0, ept_gpa: 0,
-    tcb_vcpu: 0, tcb_ept: 0, tcb_name: [0; 16],
+    tcb_vcpu: 0, tcb_ept: 0, pt_parent_vspace: 0, pt_mapped_addr: 0, iopt_ios: 0, tcb_name: [0; 16],
 };
 
 pub(crate) static OBJS: SyncCell<Option<alloc::vec::Vec<Entry>>> = SyncCell::new(None);

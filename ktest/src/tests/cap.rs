@@ -209,4 +209,34 @@ pub(crate) unsafe fn run() {
     // Truncated message.
     let r = invoke_caps(ut, INV_UNTYPEDRETYPE, &[OT_PAGE], &[SELF_CNODE]);
     check(r == SE_TRUNCATED_MESSAGE, "cap_untyped_truncated");
+
+    // seL4 Untyped_Retype batching: a single invocation carves `count` objects
+    // at consecutive power-of-two-aligned addresses; revoking the parent untyped
+    // reclaims them all and resets the free index so the region is reusable.
+    let batch_ut = retype(ut, OT_UNTYPED, 16, 1); // 64 KiB
+    check(!is_err(batch_ut), "cap_untyped_batch_parent");
+    if !is_err(batch_ut) {
+        let dest = free_slot_from(64);
+        let r = invoke_caps(batch_ut, INV_UNTYPEDRETYPE,
+            &[OT_ENDPOINT, 4, 0, 0, dest, 8], &[SELF_CNODE]);
+        check(r == 0, "cap_untyped_batch_retype_8");
+        if r == 0 {
+            for i in 0..8 { mark_slot(dest + i); }
+            let ct = syscall_raw(SYS_DEBUG_CAP_IDENTIFY, dest, 0, [0; 4], 0, 0).cap;
+            check(ct == 4, "cap_untyped_batch_first_is_endpoint");
+            // Attempting to retype 9 more endpoints from the remaining 56 KiB
+            // (each endpoint is 16 bytes; a full 64 KiB region holds 4096, so
+            // this succeeds) — then a 64 KiB CNode cannot fit.
+            let r = invoke_caps(batch_ut, INV_UNTYPEDRETYPE,
+                &[OT_ENDPOINT, 4, 0, 0, dest + 8, 9], &[SELF_CNODE]);
+            check(r == 0, "cap_untyped_batch_retype_9");
+            if r == 0 { for i in 0..9 { mark_slot(dest + 8 + i); } }
+        }
+        let r = invoke_caps(SELF_CNODE, INV_CNODEREVOKE, &[batch_ut, ROOT_DEPTH], &[]);
+        check(r == 0, "cap_untyped_batch_revoke");
+        let ct = syscall_raw(SYS_DEBUG_CAP_IDENTIFY, dest, 0, [0; 4], 0, 0).cap;
+        check(ct == 0, "cap_untyped_batch_revoked_slot_empty");
+        let e = retype(batch_ut, OT_ENDPOINT, 4, 1);
+        check(!is_err(e), "cap_untyped_batch_reuse_after_revoke");
+    }
 }

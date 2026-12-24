@@ -455,9 +455,9 @@ pub fn free_user_space(pml4: u64) {
                         crate::pmm::free_frame(fr);
                     }
                 }
-                crate::pmm::free_meta_or_frame(l0);
+                if !crate::object::pagetable_is_untyped_page(l0) { crate::pmm::free_meta_or_frame(l0); }
             }
-            crate::pmm::free_meta_or_frame(l1);
+            if !crate::object::pagetable_is_untyped_page(l1) { crate::pmm::free_meta_or_frame(l1); }
         }
         crate::pmm::free_meta_or_frame(pml4);
     }

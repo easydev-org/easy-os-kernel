@@ -973,6 +973,7 @@ pub fn iommu_platform_attach_at(root: u64, base: u64) -> bool { crate::arch::x86
 pub fn ept_create() -> Option<u64> { crate::arch::x86_64::ept::create_root() }
 /// Destroy an EPT root and every lower table reachable from it.
 pub fn ept_destroy(root: u64) { crate::arch::x86_64::ept::destroy_root(root) }
+pub fn ept_destroy_children(root: u64) { crate::arch::x86_64::ept::destroy_root_children(root) }
 pub fn ept_map(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
     crate::arch::x86_64::ept::map(root, gpa, hpa, size, perms)
 }
