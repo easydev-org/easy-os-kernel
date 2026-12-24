@@ -2348,12 +2348,108 @@ fn pt_map_label() -> u32 { crate::abi::arch_labels::INV_RISCVPAGETABLEMAP }
 #[cfg(target_arch = "riscv64")]
 fn pt_unmap_label() -> u32 { crate::abi::arch_labels::INV_RISCVPAGETABLEUNMAP }
 
+/// seL4 x86_64 X86PDPTMap/Unmap (level 1) and X86PageDirectoryMap/Unmap
+/// (level 2); `decode_pagetable_invocation` handles PageTable (level 3).
+/// Map checks: cap unmapped, vspace valid, vaddr aligned to the level's table
+/// size and <= USER_TOP, parent table present, target entry empty; the cap is
+/// written back mapped with the VSpace id + vaddr. Unmap requires a final cap
+/// (RevokeFirst otherwise), detaches from the parent and zeroes the table page.
+#[cfg(target_arch = "x86_64")]
+fn x86_table_invoke(
+    a: &Args, pt_id: u64, slot: cspace::SlotRef, length: u64, level: u64, map: bool,
+) -> Result<(), u64> {
+    let extra = a.extra;
+    let tid = a.tid;
+    if map {
+        if length < 2 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+        let cap = slot.cap(tid);
+        if cap.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+        let vaddr = get_arg(tid, 0);
+        // seL4: vaddr is masked to the table's own span; USER_TOP checked.
+        let align = 1u64 << (12 + 9 * (4 - level));
+        if vaddr & (align - 1) != 0 { error::set_invalid_argument(0); return Err(SE_ALIGNMENT_ERROR); }
+        let vs_cap = extra.caps[0];
+        if !cspace::is_valid_vspace(&vs_cap) {
+            error::set_invalid_capability(1);
+            return Err(SE_INVALID_CAPABILITY);
+        }
+        let vs_id = match vs_cap.kind { ObjKind::VSpace(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
+        if vaddr > crate::arch::user_top() {
+            error::set_invalid_argument(0);
+            return Err(SE_INVALID_ARGUMENT);
+        }
+        let root = object::vspace_root(vs_id).ok_or(SE_INVALID_CAPABILITY)?;
+        let table_pa = object::pagetable_pa(pt_id).ok_or(SE_INVALID_CAPABILITY)?;
+        if crate::arch::pt_table_at(root, level - 1, vaddr).is_none() {
+            error::set_failed_lookup(false, error::LookupFault::missing_capability(0));
+            return Err(SE_FAILED_LOOKUP);
+        }
+        if crate::arch::probe_mapped_size(root, vaddr) != 0 { return Err(SE_DELETE_FIRST); }
+        if crate::arch::pt_table_at(root, level, vaddr).is_some() { return Err(SE_DELETE_FIRST); }
+        if !crate::arch::attach_table(root, level, vaddr, table_pa) { return Err(SE_DELETE_FIRST); }
+        let mut nc = cap;
+        nc.mapped = true;
+        nc.map_type = crate::cap::MAP_VSPACE;
+        nc.mapped_asid = vs_id;
+        nc.mapped_vaddr = vaddr;
+        slot.set(tid, nc);
+        object::note_vspace_mutation(root);
+        sched::task_mut(tid).state = sched::ST_RUNNABLE;
+        complete_invocation_success(tid, a.is_call);
+        Ok(())
+    } else {
+        let cap = slot.cap(tid);
+        if cap_has_children(cap.id) {
+            error::set_revoke_first(0);
+            return Err(SE_REVOKE_FIRST);
+        }
+        if cap.mapped && cap.map_type == crate::cap::MAP_VSPACE {
+            if let Some(table_pa) = object::pagetable_pa(pt_id) {
+                let vaddr = cap.mapped_vaddr;
+                let _ = object::vspace_detach_table(cap.mapped_asid, level, vaddr, table_pa);
+                // seL4 clearMemory: zero the detached table page.
+                unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
+                if let Some(root) = object::vspace_root(cap.mapped_asid) { object::note_vspace_mutation(root); }
+            }
+            let mut nc = cap;
+            nc.mapped = false;
+            nc.map_type = crate::cap::MAP_NONE;
+            nc.mapped_asid = 0;
+            nc.mapped_vaddr = 0;
+            slot.set(tid, nc);
+        }
+        sched::task_mut(tid).state = sched::ST_RUNNABLE;
+        complete_invocation_success(tid, a.is_call);
+        Ok(())
+    }
+}
+
 fn decode_pagetable_invocation(
     a: &Args, pt_id: u64, slot: cspace::SlotRef, length: u64,
 ) -> Result<(), u64> {
     let extra = a.extra;
     let tid = a.tid;
     let label = a.label as u32;
+    // x86_64 seL4 decodeX86MMUInvocation: PDPT (39/40), PageDirectory (41/42)
+    // and PageTable (43/44) each have their own Map/Unmap labels; a cap of
+    // the wrong level rejects the invocation as IllegalOperation.
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::abi::arch_labels::*;
+        if label == INV_X86PDPTMAP || label == INV_X86PDPTUNMAP {
+            if object::pagetable_level(pt_id) != Some(1) { return Err(SE_ILLEGAL_OPERATION); }
+            return x86_table_invoke(a, pt_id, slot, length, 1, label == INV_X86PDPTMAP);
+        }
+        if label == INV_X86PAGEDIRECTORYMAP || label == INV_X86PAGEDIRECTORYUNMAP {
+            if object::pagetable_level(pt_id) != Some(2) { return Err(SE_ILLEGAL_OPERATION); }
+            return x86_table_invoke(a, pt_id, slot, length, 2, label == INV_X86PAGEDIRECTORYMAP);
+        }
+        if label == INV_X86PAGETABLEMAP || label == INV_X86PAGETABLEUNMAP {
+            // X86PageTableMap/Unmap are only valid on a level-3 PageTable cap;
+            // a PDPT/PD cap invoked with these labels is IllegalOperation.
+            if object::pagetable_level(pt_id) != Some(3) { return Err(SE_ILLEGAL_OPERATION); }
+        }
+    }
     if label == pt_map_label() {
         if length < 2 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
         let mut cap = slot.cap(tid);
@@ -2370,6 +2466,11 @@ fn decode_pagetable_invocation(
         let root = object::vspace_root(vs_id).ok_or(SE_INVALID_CAPABILITY)?;
         let table_pa = object::pagetable_pa(pt_id).ok_or(SE_INVALID_CAPABILITY)?;
         let level = object::pagetable_level(pt_id).unwrap_or(3);
+        // seL4 lookupPDSlot/lookupPDPTSlot: the parent table must exist.
+        if level > 1 && crate::arch::pt_table_at(root, level - 1, vaddr).is_none() {
+            error::set_failed_lookup(false, error::LookupFault::missing_capability(0));
+            return Err(SE_FAILED_LOOKUP);
+        }
         // seL4 DeleteFirst when the target slot is occupied (leaf or table).
         if crate::arch::probe_mapped_size(root, vaddr) != 0 { return Err(SE_DELETE_FIRST); }
         if crate::arch::pt_table_at(root, level, vaddr).is_some() { return Err(SE_DELETE_FIRST); }

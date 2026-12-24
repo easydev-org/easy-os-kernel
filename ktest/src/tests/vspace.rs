@@ -77,7 +77,11 @@ pub(crate) unsafe fn run() {
     check(!is_err(pt), "vspace_pagetable_create");
     let r = invoke_caps(pt, pt_map_label(), &[arch::CODE_VA, 0], &[SELF_VSPACE]);
     let _ = r;
-    check(r == 0 || r == SE_DELETE_FIRST || r == SE_ILLEGAL_OPERATION, "vspace_pagetable_map_status");
+    // seL4 lookupPDSlot/lookupPDPTSlot: mapping a level-3 table requires the
+    // parent PD/PDPT to exist, else FailedLookup; an occupied entry is
+    // DeleteFirst.
+    check(r == 0 || r == SE_DELETE_FIRST || r == SE_ILLEGAL_OPERATION || r == SE_FAILED_LOOKUP,
+          "vspace_pagetable_map_status");
 
     // 5b) Device untyped (seL4 device memory): BootInfo lists isDevice=1
     // untypeds covering the platform MMIO windows; only Frames may be retyped
@@ -105,6 +109,57 @@ pub(crate) unsafe fn run() {
         check(r == 0, "vspace_device_frame_unmap");
         let r = invoke_caps(df, page_map_label(), &[dva, R_READ, 0], &[SELF_VSPACE]);
         check(r == 0 || r == SE_DELETE_FIRST, "vspace_device_frame_ro_map");
+    }
+
+    // 5c) x86_64 seL4 X86PDPTMap/Unmap (39/40) and X86PageDirectoryMap/Unmap
+    //     (41/42): map a fresh PDPT/PD page-table object into the root VSpace
+    //     at a naturally aligned fresh region, verify the cap is written back
+    //     (map-twice -> InvalidCapability(0)), unmap detaches, and wrong-level
+    //     labels are IllegalOperation.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ut = boot_untyped();
+        // Fresh PDPT region: 512 GiB-aligned, unused by the root task.
+        let pdpt_va = 0x4000_0000_0000u64; // 4 TiB: 512 GiB-aligned, unused by earlier tests
+        let pdpt = retype(ut, OT_X86_PDPT, 12, 1);
+        check(!is_err(pdpt), "vspace_pdpt_retype");
+        if !is_err(pdpt) {
+            // Wrong-level invocation: PDPT cap with PageTable label -> IllegalOperation.
+            let r = invoke_caps(pdpt, pt_map_label(), &[pdpt_va, 0], &[SELF_VSPACE]);
+            check(r == SE_ILLEGAL_OPERATION, "vspace_pdpt_wrong_label_illegal");
+            // Misaligned address -> AlignmentError.
+            let r = invoke_caps(pdpt, al::X86_PDPT_MAP, &[pdpt_va + 0x1000, 0], &[SELF_VSPACE]);
+            check(r == SE_ALIGNMENT_ERROR, "vspace_pdpt_map_unaligned");
+            let r = invoke_caps(pdpt, al::X86_PDPT_MAP, &[pdpt_va, 0], &[SELF_VSPACE]);
+            check(r == 0, "vspace_pdpt_map");
+            let r = invoke_caps(pdpt, al::X86_PDPT_MAP, &[pdpt_va + (1u64 << 39), 0], &[SELF_VSPACE]);
+            check(r == SE_INVALID_CAPABILITY, "vspace_pdpt_map_twice_rejected");
+            // Map a PD under the PDPT at index 0 (1 GiB-aligned).
+            let pd_va = pdpt_va;
+            let pd = retype(ut, OT_PAGE_DIRECTORY, 12, 1);
+            check(!is_err(pd), "vspace_pd_retype");
+            if !is_err(pd) {
+                let r = invoke_caps(pd, pt_map_label(), &[pd_va, 0], &[SELF_VSPACE]);
+                check(r == SE_ILLEGAL_OPERATION, "vspace_pd_wrong_label_illegal");
+                let r = invoke_caps(pd, al::X86_PAGE_DIRECTORY_MAP, &[pd_va, 0], &[SELF_VSPACE]);
+                check(r == 0, "vspace_pd_map");
+                let r = invoke_caps(pd, al::X86_PAGE_DIRECTORY_MAP, &[pd_va + (1u64 << 30), 0], &[SELF_VSPACE]);
+                check(r == SE_INVALID_CAPABILITY || r == SE_DELETE_FIRST, "vspace_pd_map_twice_rejected");
+                let r = invoke_caps(pd, al::X86_PAGE_DIRECTORY_UNMAP, &[], &[]);
+                check(r == 0, "vspace_pd_unmap");
+                let r = invoke_caps(pd, al::X86_PAGE_DIRECTORY_UNMAP, &[], &[]);
+                check(r == 0, "vspace_pd_unmap_unmapped_noop");
+            }
+            let r = invoke_caps(pdpt, al::X86_PDPT_UNMAP, &[], &[]);
+            check(r == 0, "vspace_pdpt_unmap");
+            // After unmap the hook is gone: a fresh PDPT can be mapped there.
+            let pdpt2 = retype(ut, OT_X86_PDPT, 12, 1);
+            check(!is_err(pdpt2), "vspace_pdpt2_retype");
+            let r = invoke_caps(pdpt2, al::X86_PDPT_MAP, &[pdpt_va, 0], &[SELF_VSPACE]);
+            check(r == 0, "vspace_pdpt_remap");
+            let r = invoke_caps(pdpt2, al::X86_PDPT_UNMAP, &[], &[]);
+            check(r == 0, "vspace_pdpt2_unmap");
+        }
     }
 
     // 6) seL4 ASIDPoolAssign / VSpace root semantics.
