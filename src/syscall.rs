@@ -587,7 +587,7 @@ fn decode_invocation(
             decode_ioport_invocation(a, length)
         }
         ObjKind::EptPml4(_) | ObjKind::EptPdpt(_) | ObjKind::EptPd(_) | ObjKind::EptPt(_) => {
-            decode_ept_invocation(a, cap, length)
+            decode_ept_invocation(a, cap, slot, length)
         }
         ObjKind::IoPageTable(_) => {
             decode_iopagetable_invocation(a, length)
@@ -2000,6 +2000,7 @@ fn decode_asid_pool_invocation(a: &Args, pool_id: u64) -> Result<(), u64> {
     // VSpace cap back into the slot the extra cap was looked up from.
     let mut nc = vcap;
     nc.mapped = true;
+    nc.map_type = crate::cap::MAP_VSPACE;
     nc.mapped_asid = asid;
     match extra.slots[0] {
         Some(slot) => { slot.set(tid, nc); }
@@ -2092,14 +2093,12 @@ fn decode_frame_invocation(
         let size = object::frame_size(frame_id);
         let phys = object::frame_info(frame_id).ok_or(SE_INVALID_CAPABILITY)?;
         let cap_rights = slot.cap(tid).rights;
-        // Keep the old `mapped_asid` convention: the VSpace object id + 1.
-        let vs_tag = vs_id + 1;
         let cur = slot.cap(tid);
         // seL4 X86Frame/X86Page_Map: a mapped frame cap can only be remapped
         // into the same VSpace (else InvalidCapability(1)) at the same VA
         // (else InvalidArgument(0)).
         if cur.mapped {
-            if cur.mapped_asid != vs_tag {
+            if cur.map_type != crate::cap::MAP_VSPACE || cur.mapped_asid != vs_id {
                 error::set_invalid_capability(1);
                 return Err(SE_INVALID_CAPABILITY);
             }
@@ -2147,7 +2146,7 @@ fn decode_frame_invocation(
             if !ok { return Err(SE_ALIGNMENT_ERROR); }
             object::note_vspace_mutation(root);
             let mut nc = cur;
-            nc.mapped = true; nc.mapped_asid = vs_tag; nc.mapped_vaddr = vaddr;
+            nc.mapped = true; nc.map_type = crate::cap::MAP_VSPACE; nc.mapped_asid = vs_id; nc.mapped_vaddr = vaddr;
             slot.set(tid, nc);
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, is_call);
@@ -2168,7 +2167,8 @@ fn decode_frame_invocation(
         // Record mapping on the frame cap.
         let mut nc = slot.cap(tid);
         nc.mapped = true;
-        nc.mapped_asid = vs_tag;
+        nc.map_type = crate::cap::MAP_VSPACE;
+        nc.mapped_asid = vs_id;
         nc.mapped_vaddr = vaddr;
         slot.set(tid, nc);
         sched::task_mut(tid).state = sched::ST_RUNNABLE;
@@ -2216,9 +2216,9 @@ fn decode_frame_invocation(
             }
             if crate::vmm::iommu_translate(root, ioaddr).is_some() { return Err(SE_DELETE_FIRST); }
             if !object::iospace_map(root, ioaddr, phys, perms) { return Err(SE_DELETE_FIRST); }
-            let vs_tag = (1u64 << 63) | io_id; // mark IO mapping in mapped_asid
             cur.mapped = true;
-            cur.mapped_asid = vs_tag;
+            cur.map_type = crate::cap::MAP_IOSPACE;
+            cur.mapped_asid = io_id;
             cur.mapped_vaddr = ioaddr;
             slot.set(tid, cur);
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
@@ -2234,28 +2234,25 @@ fn decode_frame_invocation(
         let size = object::frame_size(frame_id);
         let phys = object::frame_info(frame_id);
         if cap.mapped {
-            let tag = cap.mapped_asid.checked_sub(1);
             let mut done = false;
             #[cfg(target_arch = "x86_64")]
-            if let Some(io_id) = tag {
-                if (io_id & (1u64 << 63)) != 0 {
-                    let id = io_id & !(1u64 << 63);
-                    if let Some(root) = object::iospace_root(id) {
+            match cap.map_type {
+                crate::cap::MAP_IOSPACE => {
+                    if let Some(root) = object::iospace_root(cap.mapped_asid) {
                         if crate::arch::x86_64::iommu::unmap(root, cap.mapped_vaddr) { done = true; }
                     }
                 }
-            }
-            #[cfg(target_arch = "x86_64")]
-            if !done {
-                if let Some(ept_id) = tag {
-                    if let Some(root) = object::ept_pml4_pa(ept_id) {
+                crate::cap::MAP_EPT => {
+                    if let Some(root) = object::ept_pml4_pa(cap.mapped_asid) {
                         if crate::arch::x86_64::ept::unmap(root, cap.mapped_vaddr) { done = true; }
                     }
                 }
+                _ => {}
             }
-            if !done {
-            if let Some(vs_id) = tag {
-                if let Some(root) = object::vspace_root(vs_id) {
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = &mut done;
+            if !done && cap.map_type == crate::cap::MAP_VSPACE {
+                if let Some(root) = object::vspace_root(cap.mapped_asid) {
                     let va = cap.mapped_vaddr;
                     // Only clear the leaf when it really maps this frame at the
                     // frame's own size (a huge/small mix must not drop a leaf
@@ -2268,9 +2265,9 @@ fn decode_frame_invocation(
                     object::note_vspace_mutation(root);
                 }
             }
-            }
             object::bump_frame_refs(frame_id, -1);
             cap.mapped = false;
+            cap.map_type = crate::cap::MAP_NONE;
             cap.mapped_asid = 0;
             cap.mapped_vaddr = 0;
             slot.set(tid, cap);
@@ -2312,9 +2309,9 @@ fn decode_frame_invocation(
             // in bits 2/3, and ept `vm_rights` derives X from the cap's Read).
             if rights.contains(Rights::READ) && cap_rights.contains(Rights::READ) { perms |= crate::arch::x86_64::ept::EPT_X; }
             if !crate::vmm::ept_map(root, gpa, phys, size, perms) { return Err(SE_DELETE_FIRST); }
-            let vs_tag = ept_id + 1;
             cur.mapped = true;
-            cur.mapped_asid = vs_tag;
+            cur.map_type = crate::cap::MAP_EPT;
+            cur.mapped_asid = ept_id;
             cur.mapped_vaddr = gpa;
             slot.set(tid, cur);
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
@@ -2378,7 +2375,8 @@ fn decode_pagetable_invocation(
         if crate::arch::pt_table_at(root, level, vaddr).is_some() { return Err(SE_DELETE_FIRST); }
         if !crate::arch::attach_table(root, level, vaddr, table_pa) { return Err(SE_DELETE_FIRST); }
         cap.mapped = true;
-        cap.mapped_asid = vs_id + 1;
+        cap.map_type = crate::cap::MAP_VSPACE;
+        cap.mapped_asid = vs_id;
         cap.mapped_vaddr = vaddr;
         slot.set(tid, cap);
         object::note_vspace_mutation(root);
@@ -2394,18 +2392,17 @@ fn decode_pagetable_invocation(
             return Err(SE_REVOKE_FIRST);
         }
         let mut cap = cap;
-        if cap.mapped {
-            if let Some(vs_id) = cap.mapped_asid.checked_sub(1) {
-                if let Some(table_pa) = object::pagetable_pa(pt_id) {
-                    let vaddr = cap.mapped_vaddr;
-                    let level = object::pagetable_level(pt_id).unwrap_or(3);
-                    let _ = object::vspace_detach_table(vs_id, level, vaddr, table_pa);
-                    // seL4 clearMemory: zero the detached table page so stale
-                    // entries cannot resurface.
-                    unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
-                }
+        if cap.mapped && cap.map_type == crate::cap::MAP_VSPACE {
+            if let Some(table_pa) = object::pagetable_pa(pt_id) {
+                let vaddr = cap.mapped_vaddr;
+                let level = object::pagetable_level(pt_id).unwrap_or(3);
+                let _ = object::vspace_detach_table(cap.mapped_asid, level, vaddr, table_pa);
+                // seL4 clearMemory: zero the detached table page so stale
+                // entries cannot resurface.
+                unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
             }
             cap.mapped = false;
+            cap.map_type = crate::cap::MAP_NONE;
             cap.mapped_asid = 0;
             cap.mapped_vaddr = 0;
             slot.set(tid, cap);
@@ -2652,10 +2649,11 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
     Ok(())
 }
 
-/// seL4 EPT page-table invocations (X86EPTPDPT/PD/PT Map/Unmap). The EPT
-/// objects are kernel-managed tables; the ring-3 VMM maps frames via
-/// X86_PageMapEPT, and these calls detach/attach lower table objects.
-fn decode_ept_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
+/// seL4 EPT page-table invocations (X86EPTPDPT/PD/PT Map/Unmap): attach a
+/// lower EPT table object under an EPT PML4 at `gpa`, writing the mapped cap
+/// back into its slot; Unmap detaches it from the parent EPT and clears the
+/// table page (seL4 unmapEPTPageTable).
+fn decode_ept_invocation(a: &Args, cap: Cap, slot: cspace::SlotRef, length: u64) -> Result<(), u64> {
     #[cfg(target_arch = "x86_64")]
     {
         use crate::abi::arch_labels::*;
@@ -2664,51 +2662,65 @@ fn decode_ept_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
         match label {
             INV_X86EPTPDPTMAP | INV_X86EPTPDMAP | INV_X86EPTPTMAP => {
                 if length < 2 || a.extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
-                let _gpa = get_arg(tid, 0);
+                let gpa = get_arg(tid, 0);
                 let _attr = get_arg(tid, 1);
-                // seL4 EPT table Map: the table object must be unmapped, the
-                // EPT PML4 cap valid, and the target GPA slot empty.
-                if cap.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+                let mut cur = slot.cap(tid);
+                // seL4: the table cap must not already be mapped.
+                if cur.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
                 let pml4_id = match a.extra.caps[0].kind {
                     ObjKind::EptPml4(id) => id,
                     _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
                 };
-                if object::ept_pml4_pa(pml4_id).is_none() {
+                let root = object::ept_pml4_pa(pml4_id).ok_or_else(|| {
                     error::set_invalid_capability(1);
-                    return Err(SE_INVALID_CAPABILITY);
-                }
-                let (table_pa, level) = match cap.kind {
-                    ObjKind::EptPdpt(id) => (object::ept_table_pa(id).unwrap_or(0), 1u64),
-                    ObjKind::EptPd(id) => (object::ept_table_pa(id).unwrap_or(0), 2u64),
-                    ObjKind::EptPt(id) => (object::ept_table_pa(id).unwrap_or(0), 3u64),
+                    SE_INVALID_CAPABILITY
+                })?;
+                let (table_id, level) = match cap.kind {
+                    ObjKind::EptPdpt(id) => (id, 1u64),
+                    ObjKind::EptPd(id) => (id, 2u64),
+                    ObjKind::EptPt(id) => (id, 3u64),
                     _ => return Err(SE_ILLEGAL_OPERATION),
                 };
-                if table_pa == 0 { return Err(SE_INVALID_CAPABILITY); }
-                let root = object::ept_pml4_pa(pml4_id).unwrap();
+                let table_pa = object::ept_table_pa(table_id).ok_or(SE_INVALID_CAPABILITY)?;
                 // The table's GPA must be naturally aligned to its level.
                 let align = 1u64 << (12 + 9 * (3 - level + 1));
-                if _gpa & (align - 1) != 0 { return Err(SE_ALIGNMENT_ERROR); }
-                if crate::arch::x86_64::ept::table_at(root, level as u32, _gpa).is_some() {
+                if gpa & (align - 1) != 0 { return Err(SE_ALIGNMENT_ERROR); }
+                if crate::arch::x86_64::ept::table_at(root, level as u32, gpa).is_some() {
                     return Err(SE_DELETE_FIRST);
                 }
-                if !crate::arch::x86_64::ept::attach_table(root, level as u32, _gpa, table_pa) {
+                if !crate::arch::x86_64::ept::attach_table(root, level as u32, gpa, table_pa) {
                     return Err(SE_DELETE_FIRST);
                 }
-                let mut nc = cap;
-                nc.mapped = true; nc.mapped_asid = pml4_id + 1; nc.mapped_vaddr = _gpa;
-                // Store back the updated cap (slot not passed; table caps are
-                // mapped through the EPT root and unmapped by walking).
-                let _ = nc;
+                cur.mapped = true;
+                cur.map_type = crate::cap::MAP_EPT;
+                cur.mapped_asid = pml4_id;
+                cur.mapped_vaddr = gpa;
+                slot.set(tid, cur);
+                object::ept_set_parent(table_id, pml4_id, gpa);
             }
             INV_X86EPTPDPTUNMAP | INV_X86EPTPDUNMAP | INV_X86EPTPTUNMAP => {
-                let (table_pa, level) = match cap.kind {
-                    ObjKind::EptPdpt(id) => (object::ept_table_pa(id).unwrap_or(0), 1u64),
-                    ObjKind::EptPd(id) => (object::ept_table_pa(id).unwrap_or(0), 2u64),
-                    ObjKind::EptPt(id) => (object::ept_table_pa(id).unwrap_or(0), 3u64),
+                let cur = slot.cap(tid);
+                let (table_id, level) = match cur.kind {
+                    ObjKind::EptPdpt(id) => (id, 1u64),
+                    ObjKind::EptPd(id) => (id, 2u64),
+                    ObjKind::EptPt(id) => (id, 3u64),
                     _ => return Err(SE_ILLEGAL_OPERATION),
                 };
-                if table_pa == 0 { return Err(SE_INVALID_CAPABILITY); }
-                let _ = (table_pa, level);
+                if !cur.mapped || cur.map_type != crate::cap::MAP_EPT {
+                    return Err(SE_INVALID_CAPABILITY);
+                }
+                let table_pa = object::ept_table_pa(table_id).ok_or(SE_INVALID_CAPABILITY)?;
+                let root = object::ept_pml4_pa(cur.mapped_asid).ok_or(SE_INVALID_CAPABILITY)?;
+                let _ = crate::arch::x86_64::ept::detach_table(root, level as u32, cur.mapped_vaddr, table_pa);
+                // seL4 clearMemory: zero the detached table page.
+                unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, 4096) };
+                object::ept_set_parent(table_id, 0, 0);
+                let mut nc = cur;
+                nc.mapped = false;
+                nc.map_type = crate::cap::MAP_NONE;
+                nc.mapped_asid = 0;
+                nc.mapped_vaddr = 0;
+                slot.set(tid, nc);
             }
             _ => return Err(SE_ILLEGAL_OPERATION),
         }
@@ -2718,7 +2730,7 @@ fn decode_ept_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (a, cap, length);
+        let _ = (a, cap, slot, length);
         Err(SE_ILLEGAL_OPERATION)
     }
 }

@@ -203,8 +203,27 @@ pub(crate) unsafe fn run_vtx() {
         // PML4 index 1 => GPA 512 GiB (naturally aligned to a PDPT slot).
         let r = invoke_caps(pdpt, X86_EPTPDPT_MAP, &[1u64 << 39, 0], &[ept]);
         check(r == 0, "vtx_ept_pdpt_map");
+        // seL4: the mapped cap is written back; mapping it again (already
+        // mapped) returns InvalidCapability(0).
+        let r = invoke_caps(pdpt, X86_EPTPDPT_MAP, &[2u64 << 39, 0], &[ept]);
+        check(r == SE_INVALID_CAPABILITY, "vtx_ept_pdpt_map_twice_rejected");
         let r = invoke_caps(pdpt, X86_EPTPDPT_UNMAP, &[], &[]);
         check(r == 0, "vtx_ept_pdpt_unmap");
+        // After unmap it is unmapped again: a second unmap returns
+        // InvalidCapability (not mapped), and remap succeeds.
+        let r = invoke_caps(pdpt, X86_EPTPDPT_UNMAP, &[], &[]);
+        check(r == SE_INVALID_CAPABILITY, "vtx_ept_pdpt_unmap_twice_rejected");
+        let r = invoke_caps(pdpt, X86_EPTPDPT_MAP, &[1u64 << 39, 0], &[ept]);
+        check(r == 0, "vtx_ept_pdpt_remap");
+        // Deleting the table cap while mapped detaches it (no dangling parent
+        // entry): a fresh PDPT can then be mapped at the same GPA.
+        let pdpt2 = retype(ut, OT_X86_EPT_PDPT, 12, 1);
+        check(!is_err(pdpt2), "vtx_ept_pdpt2_retype");
+        let r = invoke_caps(pdpt2, X86_EPTPDPT_MAP, &[1u64 << 39, 0], &[ept]);
+        check(r == SE_DELETE_FIRST, "vtx_ept_pdpt_map_over_existing_rejected");
+        let _ = cap_delete(pdpt);
+        let r = invoke_caps(pdpt2, X86_EPTPDPT_MAP, &[1u64 << 39, 0], &[ept]);
+        check(r == 0, "vtx_ept_pdpt_map_after_destroy");
     }
 
     // 5c) VCPU ReadMSR / WriteMSR are only defined for 64-bit guests; a valid

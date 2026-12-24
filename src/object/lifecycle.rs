@@ -79,6 +79,17 @@ pub fn any_cap_to(kind: crate::cap::ObjKind) -> bool {
     false
 }
 
+#[cfg(target_arch = "x86_64")]
+fn ept_pml4_pa_for_destroy(parent_id: u64) -> Option<u64> {
+    match idx(parent_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::EptPml4 => {
+            let f = (*objs())[i].frame;
+            if f != 0 { Some(f) } else { None }
+        }
+        _ => None,
+    }
+}
+
 /// Destroy an object: mark it dead, free its backing frames and revoke every
 /// capability referencing it. Returns the number of capabilities revoked.
 pub fn destroy(id: u64) -> usize {
@@ -127,8 +138,23 @@ pub fn destroy(id: u64) -> usize {
             if root != 0 { crate::vmm::ept_destroy(root); (*objs())[i].frame = 0; }
         }
         if t == ObjType::EptPdpt || t == ObjType::EptPd || t == ObjType::EptPt {
+            // seL4 finaliseCap: unmapEPTPageTable detaches the table from its
+            // parent EPT and clears its memory before the page is freed.
+            #[cfg(target_arch = "x86_64")]
+            let (parent, gpa) = ((*objs())[i].ept_parent, (*objs())[i].ept_gpa);
             let root = (*objs())[i].frame;
-            if root != 0 { crate::pmm::free_frame(root); (*objs())[i].frame = 0; }
+            #[cfg(target_arch = "x86_64")]
+            if parent != 0 && root != 0 {
+                let level = match t { ObjType::EptPdpt => 1u32, ObjType::EptPd => 2, _ => 3 };
+                if let Some(pml4_pa) = ept_pml4_pa_for_destroy(parent) {
+                    let _ = crate::arch::x86_64::ept::detach_table(pml4_pa, level, gpa, root);
+                }
+            }
+            if root != 0 {
+                unsafe { core::ptr::write_bytes(root as *mut u8, 0, 4096) };
+                crate::pmm::free_frame(root);
+                (*objs())[i].frame = 0;
+            }
         }
         if t == ObjType::Vcpu {
             let h = (*objs())[i].mmio_base;

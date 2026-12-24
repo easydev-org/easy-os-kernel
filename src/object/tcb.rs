@@ -798,6 +798,26 @@ pub fn iospace_unmap(root: u64, iova: u64) -> bool {
 /// Physical address of an EPT table object page (PDPT/PD/PT are allocated by
 /// the kernel when the PML4 object is created; each level's table page is
 /// recorded in the object's `frame`).
+/// Record that EPT table object `id` is attached under EPT PML4 `parent` at `gpa`.
+pub fn ept_set_parent(id: u64, parent: u64, gpa: u64) {
+    if let Some(i) = idx(id) {
+        if (*objs())[i].live {
+            (*objs())[i].ept_parent = parent;
+            (*objs())[i].ept_gpa = gpa;
+        }
+    }
+}
+/// `(parent EPT PML4 id, gpa)` for a mapped EPT table object, None if unmapped.
+pub fn ept_parent(id: u64) -> Option<(u64, u64)> {
+    match idx(id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ept_parent != 0 => {
+            let e = &(*objs())[i];
+            Some((e.ept_parent, e.ept_gpa))
+        }
+        _ => None,
+    }
+}
+
 pub fn ept_table_pa(id: u64) -> Option<u64> {
     match idx(id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::EptPml4

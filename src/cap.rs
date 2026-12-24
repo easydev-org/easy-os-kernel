@@ -82,11 +82,22 @@ pub struct Cap {
     pub free_index: u64,
     pub block_size: u8,
     pub is_device: bool,
-    /// Mapping state for Frame / PageTable / VSpace caps.
+    /// Mapping state for Frame / PageTable / VSpace / EPT / IO caps.
     pub mapped: bool,
+    /// seL4 `capFMapType`: which mapping kind `mapped_asid` refers to
+    /// (`MAP_NONE` / `MAP_VSPACE` / `MAP_EPT` / `MAP_IOSPACE`).
+    pub map_type: u8,
+    /// VSpace ASID, or for other map types the target object id (VSpace for a
+    /// PageTable, EPT PML4 for an EPT mapping, IOSpace for a DMA mapping).
     pub mapped_asid: u64,
     pub mapped_vaddr: u64,
 }
+
+/// seL4 MappingType values for `Cap.map_type`.
+pub const MAP_NONE: u8 = 0;
+pub const MAP_VSPACE: u8 = 1;
+pub const MAP_EPT: u8 = 2;
+pub const MAP_IOSPACE: u8 = 3;
 
 pub const EMPTY_CAP: Cap = Cap {
     kind: ObjKind::Empty,
@@ -101,6 +112,7 @@ pub const EMPTY_CAP: Cap = Cap {
     block_size: 0,
     is_device: false,
     mapped: false,
+    map_type: MAP_NONE,
     mapped_asid: 0,
     mapped_vaddr: 0,
 };
@@ -122,7 +134,7 @@ impl Cap {
             kind, rights, badge, guard: 0, guard_size: 0, radix: 0,
             id: next_cap_id(), parent_id: 0,
             free_index: 0, block_size: 0, is_device: false,
-            mapped: false, mapped_asid: 0, mapped_vaddr: 0,
+            mapped: false, map_type: MAP_NONE, mapped_asid: 0, mapped_vaddr: 0,
         }
     }
 
@@ -139,7 +151,7 @@ impl Cap {
             id: next_cap_id(),
             parent_id: 0,
             free_index: 0, block_size: 0, is_device: false,
-            mapped: false, mapped_asid: 0, mapped_vaddr: 0,
+            mapped: false, map_type: MAP_NONE, mapped_asid: 0, mapped_vaddr: 0,
         }
     }
 
@@ -245,7 +257,7 @@ impl CapTable {
             if let Some(m) = self.slot_mut(slot) {
                 *m = Cap { kind, rights, badge, guard: 0, guard_size: 0, radix: 0,
                     id: next_cap_id(), parent_id, free_index: 0, block_size: 0, is_device: false,
-                    mapped: false, mapped_asid: 0, mapped_vaddr: 0 };
+                    mapped: false, map_type: MAP_NONE, mapped_asid: 0, mapped_vaddr: 0 };
                 return true;
             }
         }
