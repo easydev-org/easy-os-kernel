@@ -139,8 +139,16 @@ Residual follow-up batch (commit `cc9a0a12`..`94ea4c82`):
 - **D21**: VCPU state lives in the 16 KiB untyped object page (VMCS +0, IO bitmap +4096,
   FPU/XSAVE +12288, host exit stack +13312); MSR bitmap is a single kernel-wide page and VMXON
   regions are static per-core buffers — no per-VCPU PMM side-table pages.
-- **§5.2 tests**: `ktest/src/tests/audit.rs` added (D13/D15/D16/D37/D40/D42/D44/D45);
-  x86_64 KVM 436 passed, CI `ktest.yml` run 51579914526 green on x86_64/aarch64/riscv64.
+- **D21 (full)**: the `Vcpu` state struct itself (guest GPRs, MSR shadows, CR caches, handle
+  fields) lives at `VCPU_OFF_STATE` inside the 16 KiB VCPU untyped object page
+  (`f5b3def8`); the static `VCPUS` side table was removed and `vcpu(id)` resolves the object
+  base with a live magic.
+- **§5.2 tests**: `ktest/src/tests/audit.rs` covers D13/D15/D16/D37/D40/D42/D44/D45 plus
+  D23 (x86/ARM overwrite vs riscv DeleteFirst), D43 untyped copy, D41 zombie CNode SetSpace,
+  D14 multi-refill/reconfigure, D25 EPT PML4 destroy keeps explicit PDPT, D24 unaligned EPT
+  map, D26 IosSpace probe, and arch-specific D19/D20 (aarch64 VCPU ReadReg/WriteReg/InjectIRQ/
+  AckVPPI), D27 (riscv PageTableMap/occupied/unmap), D35 (Resume). x86_64 KVM 466 passed;
+  CI `ktest.yml` run 51579914526 green on all three arches (previous revision).
 
 D46/D49/D50 remain documentation/test-plan items (not kernel defects).
 
