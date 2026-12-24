@@ -392,9 +392,8 @@ pub fn create_vspace_for_root(root: u64) -> Option<u64> {
 }
 
 pub fn create_vcpu() -> Option<u64> {
-    let h = crate::vmm::create()?;
-    let _bkl = crate::sync::BKL.lock();
-    alloc_slot(ObjType::Vcpu, |e| { e.mmio_base = h; e.frame_size = 4096; })
+    let _ = crate::vmm::create;
+    None
 }
 
 pub fn vcpu_handle(id: u64) -> Option<u64> {
