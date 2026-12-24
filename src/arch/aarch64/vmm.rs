@@ -71,12 +71,21 @@ pub struct Vcpu {
     pub regs: [u64; VCPUREG_NUM as usize], // guest EL1 system registers
     pub lr: [u64; VCPU_NUM_LR],            // vGIC list registers
     pub vppi_masked: u64,                  // vppi events masked until AckVPPI
+    /// Host EL1 state saved across guest execution (seL4 vcpu_save/restore):
+    /// sctlr, ttbr0, ttbr1, tcr, mair, amair, esr, far, vbar, tpidr_el1,
+    /// cntv_ctl, cntv_cval, cntkctl_el1.
+    pub host_el1: [u64; 13],
+    /// vGIC virtual CPU interface state: hcr, vmcr, apr, lr[4].
+    pub vgic_hcr: u64,
+    pub vgic_vmcr: u64,
+    pub vgic_apr: u64,
 }
 
 const ZERO_VCPU: Vcpu = Vcpu {
     x: [0; 31], sp_el0: 0, sp_el1: 0, pc: 0, spsr: 0, esr: 0, exit_pc: 0, live: 0,
     last_exit_reason: 0, last_exit_qual: 0, bound_tcb: 0, hcr: 0, marker: 0, saved_hcr: 0, vttbr: 0,
     regs: [0; VCPUREG_NUM as usize], lr: [0; VCPU_NUM_LR], vppi_masked: 0,
+    host_el1: [0; 13], vgic_hcr: 0, vgic_vmcr: 0, vgic_apr: 0,
 };
 
 /// VCPU table; protected by the BKL (object create/destroy/invoke).
@@ -313,6 +322,139 @@ pub fn iommu_translate(root: u64, iova: u64) -> Option<(u64, u64)> { crate::arch
 pub fn iommu_attach(root: u64, rid: u16) -> bool { crate::arch::aarch64::iommu::attach_device(root, rid) }
 pub fn iommu_context(root: u64, rid: u16) -> Option<(bool, u64, u64)> { crate::arch::aarch64::iommu::context_entry(root, rid) }
 pub fn iommu_platform_attach_at(root: u64, base: u64) -> bool { crate::arch::aarch64::iommu::platform_attach_at(root, base) }
+// ---- EL1 system register save/restore (seL4 vcpu_save/restore) ----
+// The kernel runs at EL2 with HCR_EL2.E2H=1 (VHE); the *_el12 aliases access
+// the guest EL1 register bank, and SP_EL1/ELR_EL1/SPSR_EL1 are already handled
+// by the entry asm (v.pc/v.spsr/v.sp_el1 + x[]).
+fn save_host_el1(v: &mut Vcpu) {
+    // Read the current (host) EL1 registers into host_el1.
+    let mut h = [0u64; 13];
+    unsafe {
+        core::arch::asm!("mrs {}, sctlr_el1", out(reg) h[0], options(nomem, nostack));
+        core::arch::asm!("mrs {}, ttbr0_el1", out(reg) h[1], options(nomem, nostack));
+        core::arch::asm!("mrs {}, ttbr1_el1", out(reg) h[2], options(nomem, nostack));
+        core::arch::asm!("mrs {}, tcr_el1", out(reg) h[3], options(nomem, nostack));
+        core::arch::asm!("mrs {}, mair_el1", out(reg) h[4], options(nomem, nostack));
+        core::arch::asm!("mrs {}, amair_el1", out(reg) h[5], options(nomem, nostack));
+        core::arch::asm!("mrs {}, esr_el1", out(reg) h[6], options(nomem, nostack));
+        core::arch::asm!("mrs {}, far_el1", out(reg) h[7], options(nomem, nostack));
+        core::arch::asm!("mrs {}, vbar_el1", out(reg) h[8], options(nomem, nostack));
+        core::arch::asm!("mrs {}, tpidr_el1", out(reg) h[9], options(nomem, nostack));
+        core::arch::asm!("mrs {}, cntv_ctl_el0", out(reg) h[10], options(nomem, nostack));
+        core::arch::asm!("mrs {}, cntv_cval_el0", out(reg) h[11], options(nomem, nostack));
+        core::arch::asm!("mrs {}, cntkctl_el1", out(reg) h[12], options(nomem, nostack));
+    }
+    v.host_el1 = h;
+}
+
+fn restore_host_el1(v: &Vcpu) {
+    let h = v.host_el1;
+    unsafe {
+        core::arch::asm!("msr sctlr_el1, {}", in(reg) h[0], options(nomem, nostack));
+        core::arch::asm!("msr ttbr0_el1, {}", in(reg) h[1], options(nomem, nostack));
+        core::arch::asm!("msr ttbr1_el1, {}", in(reg) h[2], options(nomem, nostack));
+        core::arch::asm!("msr tcr_el1, {}", in(reg) h[3], options(nomem, nostack));
+        core::arch::asm!("msr mair_el1, {}", in(reg) h[4], options(nomem, nostack));
+        core::arch::asm!("msr amair_el1, {}", in(reg) h[5], options(nomem, nostack));
+        core::arch::asm!("msr esr_el1, {}", in(reg) h[6], options(nomem, nostack));
+        core::arch::asm!("msr far_el1, {}", in(reg) h[7], options(nomem, nostack));
+        core::arch::asm!("msr vbar_el1, {}", in(reg) h[8], options(nomem, nostack));
+        core::arch::asm!("msr tpidr_el1, {}", in(reg) h[9], options(nomem, nostack));
+        core::arch::asm!("msr cntv_ctl_el0, {}", in(reg) h[10], options(nomem, nostack));
+        core::arch::asm!("msr cntv_cval_el0, {}", in(reg) h[11], options(nomem, nostack));
+        core::arch::asm!("msr cntkctl_el1, {}", in(reg) h[12], options(nomem, nostack));
+        core::arch::asm!("isb", options(nomem, nostack));
+    }
+}
+
+fn restore_guest_el1(v: &Vcpu) {
+    let g = &v.regs;
+    unsafe {
+        core::arch::asm!("msr sctlr_el12, {}", in(reg) g[VCPUREG_SCTLR as usize], options(nomem, nostack));
+        core::arch::asm!("msr ttbr0_el12, {}", in(reg) g[VCPUREG_TTBR0 as usize], options(nomem, nostack));
+        core::arch::asm!("msr ttbr1_el12, {}", in(reg) g[VCPUREG_TTBR1 as usize], options(nomem, nostack));
+        core::arch::asm!("msr tcr_el12, {}", in(reg) g[VCPUREG_TCR as usize], options(nomem, nostack));
+        core::arch::asm!("msr mair_el12, {}", in(reg) g[VCPUREG_MAIR as usize], options(nomem, nostack));
+        core::arch::asm!("msr amair_el122, {}", in(reg) g[VCPUREG_AMAIR as usize], options(nomem, nostack));
+        core::arch::asm!("msr esr_el12, {}", in(reg) g[VCPUREG_ESR as usize], options(nomem, nostack));
+        core::arch::asm!("msr far_el12, {}", in(reg) g[VCPUREG_FAR as usize], options(nomem, nostack));
+        core::arch::asm!("msr vbar_el12, {}", in(reg) g[VCPUREG_VBAR as usize], options(nomem, nostack));
+        core::arch::asm!("msr tpidr_el12, {}", in(reg) g[VCPUREG_TPIDR_EL1 as usize], options(nomem, nostack));
+        core::arch::asm!("msr cntv_ctl_el0, {}", in(reg) g[VCPUREG_CNTV_CTL as usize], options(nomem, nostack));
+        core::arch::asm!("msr cntv_cval_el0, {}", in(reg) g[VCPUREG_CNTV_CVAL as usize], options(nomem, nostack));
+        core::arch::asm!("msr cntkctl_el12, {}", in(reg) g[VCPUREG_CNTKCTL_EL1 as usize], options(nomem, nostack));
+        core::arch::asm!("isb", options(nomem, nostack));
+    }
+}
+
+fn save_guest_el1(v: &mut Vcpu) {
+    unsafe {
+        core::arch::asm!("mrs {}, sctlr_el12", out(reg) v.regs[VCPUREG_SCTLR as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, ttbr0_el12", out(reg) v.regs[VCPUREG_TTBR0 as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, ttbr1_el12", out(reg) v.regs[VCPUREG_TTBR1 as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, tcr_el12", out(reg) v.regs[VCPUREG_TCR as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, mair_el12", out(reg) v.regs[VCPUREG_MAIR as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, amair_el122", out(reg) v.regs[VCPUREG_AMAIR as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, esr_el12", out(reg) v.regs[VCPUREG_ESR as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, far_el12", out(reg) v.regs[VCPUREG_FAR as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, vbar_el12", out(reg) v.regs[VCPUREG_VBAR as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, tpidr_el12", out(reg) v.regs[VCPUREG_TPIDR_EL1 as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, cntv_ctl_el0", out(reg) v.regs[VCPUREG_CNTV_CTL as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, cntv_cval_el0", out(reg) v.regs[VCPUREG_CNTV_CVAL as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, cntkctl_el12", out(reg) v.regs[VCPUREG_CNTKCTL_EL1 as usize], options(nomem, nostack));
+    }
+}
+
+// ---- vGIC virtual CPU interface save/restore (GICv2 GICH/GICV) ----
+// qemu-arm-virt (GICv2) maps GICV at 0x0804_0000 and GICH at 0x0803_0000.
+const GICH: usize = 0x0803_0000;
+const GICV: usize = 0x0804_0000;
+fn gic_virt_present() -> bool {
+    // GICH_HCR at offset 0; a zero VTR means no virtual interface.
+    unsafe { core::ptr::read_volatile((GICH + 0x000) as *const u32) != 0
+        || core::ptr::read_volatile((GICH + 0x004) as *const u32) != 0 }
+}
+fn vgic_save_host(v: &mut Vcpu) {
+    if !gic_virt_present() { return; }
+    unsafe {
+        v.vgic_hcr = core::ptr::read_volatile((GICH + 0x000) as *const u32) as u64;
+        v.vgic_vmcr = core::ptr::read_volatile((GICV + 0x008) as *const u32) as u64;
+        v.vgic_apr = core::ptr::read_volatile((GICV + 0x070) as *const u32) as u64;
+    }
+}
+fn vgic_restore_host(v: &Vcpu) {
+    if !gic_virt_present() { return; }
+    unsafe {
+        core::ptr::write_volatile((GICH + 0x000) as *mut u32, v.vgic_hcr as u32);
+        core::ptr::write_volatile((GICH + 0x004) as *mut u32, 0); // VTR stays ROS
+        core::ptr::write_volatile((GICV + 0x008) as *mut u32, v.vgic_vmcr as u32);
+        core::ptr::write_volatile((GICV + 0x070) as *mut u32, v.vgic_apr as u32);
+    }
+}
+fn vgic_restore_guest(v: &Vcpu) {
+    if !gic_virt_present() { return; }
+    unsafe {
+        // List registers: low 32 bits at GICH_LR0..n (stride 4), high bits at
+        // GICH_APR? GICv2 GICH LR stride is 4 bytes for 32-bit, 8 for 64-bit
+        // LR without GICH_VTR.LRStride. Use 4-byte stride (GICv2).
+        for i in 0..VCPU_NUM_LR {
+            core::ptr::write_volatile((GICH + 0x100 + i * 4) as *mut u32, v.lr[i] as u32);
+        }
+        core::ptr::write_volatile((GICV + 0x008) as *mut u32, v.vgic_vmcr as u32);
+        core::ptr::write_volatile((GICV + 0x070) as *mut u32, v.vgic_apr as u32);
+        core::ptr::write_volatile((GICH + 0x000) as *mut u32, v.vgic_hcr as u32);
+    }
+}
+fn vgic_save_guest(v: &mut Vcpu) {
+    if !gic_virt_present() { return; }
+    unsafe {
+        for i in 0..VCPU_NUM_LR {
+            let lo = core::ptr::read_volatile((GICH + 0x100 + i * 4) as *const u32) as u64;
+            v.lr[i] = lo;
+        }
+    }
+}
+
 extern "C" { fn vcpu_run_asm(v: *mut Vcpu, guest_hcr: u64) -> u64; }
 
 /// Enter the guest at EL1 and return the exit reason (ESR_EL2.EC).
@@ -323,6 +465,13 @@ pub fn run(id: u64) -> Option<u64> {
     // guest physical addresses are used directly as HPAs) and set HCR_EL2.VM
     // so the guest's EL1&0 accesses are translated through the stage-2 table.
     let guest_hcr = if v.vttbr != 0 { v.hcr | 1 } else { v.hcr & !1 };
+    // seL4 vcpu_restore: load the guest EL1 system registers (via the EL12
+    // aliases active under VHE) and the vGIC virtual CPU interface state;
+    // save the host's EL1 state for vcpu_save on exit.
+    save_host_el1(v);
+    restore_guest_el1(v);
+    vgic_save_host(v);
+    vgic_restore_guest(v);
     unsafe {
         if v.vttbr != 0 {
             // seL4 VTTBR/VTCR: 4 KiB granule, 40-bit IPA (T0SZ=24), SL0=1
@@ -337,6 +486,11 @@ pub fn run(id: u64) -> Option<u64> {
             core::arch::asm!("isb", options(nomem, nostack));
         }
         let r = vcpu_run_asm(v as *mut Vcpu, guest_hcr);
+        // seL4 vcpu_save: capture the guest EL1/vGIC state and restore host.
+        vgic_save_guest(v);
+        vgic_restore_host(v);
+        save_guest_el1(v);
+        restore_host_el1(v);
         // A trapped WFI/WFE (EC=1) leaves ELR_EL2 pointing AT the instruction
         // (unlike HVC/aborts which point after it): advance the guest PC by 4
         // so the next entry resumes after the wait. The VMM sees the exit
