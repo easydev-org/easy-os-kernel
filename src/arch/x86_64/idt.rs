@@ -248,7 +248,6 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
                 return;
             }
             crate::clock::tick();
-            sched::wake_sleepers();
             // The PIT timer line is kernel-owned (seL4 IRQTimer, irq 0 is
             // reserved and cannot be issued as a user IRQHandler).
             crate::timer::eoi();

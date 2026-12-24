@@ -5,9 +5,6 @@ use super::*;
 use crate::abi::*;
 use crate::cap::{ObjKind, Rights};
 
-pub const BLK_WAIT: u8 = 3;
-pub const BLK_SLEEP: u8 = 4;
-
 /// One loadable segment for user-space loaders (kept for arch `user` modules).
 #[derive(Clone, Copy)]
 pub struct Seg {
@@ -308,62 +305,7 @@ pub fn sc_tick(now: u64) -> bool {
     need_resched
 }
 
-/// Exit the current task and reschedule away.
-pub fn exit_with(code: i64) -> ! {
-    let c = cur_tid();
-    {
-        let _l = crate::sync::sched_lock();
-        if c != 0 {
-            task_mut(c).exit_code = code;
-            ipc::cancel_ipc_locked(c);
-            task_mut(c).state = ST_DEAD;
-            crate::object::release_task_objects(c);
-        }
-    }
-    schedule();
-    loop { crate::arch::idle_halt(); }
-}
-
 pub fn yield_now() { schedule(); }
-
-pub fn sleep(ticks: u64) {
-    {
-        let _l = crate::sync::SCHED.lock();
-        let me = cur();
-        let t = task_mut(me);
-        t.waking_at = crate::clock::now() + ticks;
-        t.blk_kind = BLK_SLEEP;
-        t.state = ST_BLOCKED;
-    }
-    schedule();
-}
-
-pub fn wake_sleepers() {
-    let _l = crate::sync::SCHED.lock();
-    let now = crate::clock::now();
-    for i in 1..task_count() {
-        let t = task_mut(i);
-        if t.state == ST_BLOCKED && t.blk_kind == BLK_SLEEP && t.waking_at != 0 && now >= t.waking_at {
-            t.waking_at = 0;
-            t.state = ST_RUNNABLE;
-            rq_enqueue_locked(i);
-        }
-    }
-}
-
-pub fn park_self() {
-    {
-        let _l = crate::sync::SCHED.lock();
-        let me = cur();
-        let t = task_mut(me);
-        if t.unpark_pending { t.unpark_pending = false; return; }
-        t.blk_kind = BLK_NONE;
-        t.state = ST_BLOCKED;
-    }
-    schedule();
-    let _l = crate::sync::SCHED.lock();
-    task_mut(cur()).unpark_pending = false;
-}
 
 pub fn unpark_task(tid: usize) -> bool {
     if !valid_tid(tid) { return false; }

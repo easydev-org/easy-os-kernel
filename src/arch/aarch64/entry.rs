@@ -382,7 +382,6 @@ pub extern "C" fn irq_handler_arm(f: &mut TrapFrame) -> *mut TrapFrame {
         crate::arch::aarch64::timer::irq_eoi(iar);
     }
     crate::clock::tick();
-    crate::sched::wake_sleepers();
     // Deliver the timer tick to any notification bound to IRQ 0 (same
     // convention as x86_64's timer path: a ring-3 timer server binds IRQ 0).
     if let Some(nid) = crate::object::notification_for_irq(0) {

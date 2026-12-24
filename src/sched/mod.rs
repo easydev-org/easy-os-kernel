@@ -60,7 +60,6 @@ pub const BLK_RECV: u8 = 2;
 pub const BLK_REPLY: u8 = 3;
 pub const BLK_NOTIFY: u8 = 4;
 /// A thread waiting in an endpoint send queue because it faulted (fault IPC Call).
-pub const BLK_FAULT: u8 = 5;
 
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
@@ -1010,19 +1009,6 @@ pub fn preempt(from_user: bool) {
     schedule();
 }
 
-pub fn kill_current() -> ! {
-    {
-        let _l = crate::sync::sched_lock();
-        let c = cur();
-        if c != 0 {
-            task_mut(c).state = ST_DEAD;
-            crate::object::release_task_objects(c);
-        }
-    }
-    schedule();
-    loop { unsafe { arch_idle() } }
-}
-
 pub fn kill_task(tid: usize) -> bool {
     if !valid_tid(tid) { return false; }
     {
@@ -1098,13 +1084,6 @@ pub(crate) fn possible_switch_to(target: usize) {
 pub(crate) fn rq_enqueue_locked_pub(tid: usize) {
     let _l = crate::sync::SCHED.lock();
     rq_enqueue_locked(tid);
-}
-
-pub(crate) fn block_current(ep: u64, kind: u8) {
-    let c = cur();
-    task_mut(c).state = ST_BLOCKED;
-    task_mut(c).blk_obj = ep;
-    task_mut(c).blk_kind = kind;
 }
 
 pub(crate) fn wake(tid: usize) {
