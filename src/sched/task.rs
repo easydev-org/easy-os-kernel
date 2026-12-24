@@ -5,9 +5,6 @@ use super::*;
 use crate::abi::*;
 use crate::cap::{ObjKind, Rights};
 
-pub const BLK_WAIT: u8 = 3;
-pub const BLK_SLEEP: u8 = 4;
-
 /// One loadable segment for user-space loaders (kept for arch `user` modules).
 #[derive(Clone, Copy)]
 pub struct Seg {
@@ -29,7 +26,7 @@ fn alloc_task_slot_locked() -> Option<usize> {
             && (t.shared_vspace || (t.cr3 & !0xfff) != active);
         if reclaimable {
             if !t.shared_vspace { paging::free_user_space(t.cr3); }
-            if t.tcb_obj == 0 { free_kstack(t.kstack_phys); }
+            if t.kstack_phys != 0 { let p = t.kstack_phys; t.kstack_phys = 0; free_kstack(p); }
             reset_task_slot(i, t);
             return Some(i);
         }
@@ -51,13 +48,25 @@ pub fn alloc_ipc_buffer_at(root: u64, va: u64) -> u64 {
         crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER);
     phys
 }
+/// Per-task IPC buffer VA: each task owns a distinct page so several tasks
+/// sharing a VSpace (shared_vspace=true, e.g. TCBs bound to user-created
+/// CNodes/VSpaces) never overwrite each other's IPC buffer mapping (B22).
+pub fn ipc_buffer_va_for(tid: usize) -> u64 {
+    IPC_BUF_VA + ((tid as u64) << 12)
+}
+pub fn alloc_ipc_buffer_for(root: u64, tid: usize) -> u64 {
+    alloc_ipc_buffer_at(root, ipc_buffer_va_for(tid))
+}
 pub fn alloc_ipc_buffer(root: u64) -> u64 { alloc_ipc_buffer_at(root, IPC_BUF_VA) }
 
 pub fn free_ipc_buffer(t: &mut Task) {
     let p = t.ipcbuf_phys;
     if p == 0 { return; }
     t.ipcbuf_phys = 0;
-    if !t.shared_vspace { crate::pmm::free_frame(p); }
+    // Kernel-allocated IPC buffers (root/child tasks created by the kernel) are
+    // freed here; a user-supplied Frame cap (TCB_SetIPCBuffer) is owned by the
+    // user's Frame object and must not be freed (A66).
+    if t.ipcbuf_cap.is_null() { crate::pmm::free_frame(p); }
 }
 
 /// Per-task CSpace root CNode: fixed size, 4096 slots (root CNode size bits 12).
@@ -137,8 +146,9 @@ pub fn create_task_in_space(parent: usize, root: u64, entry: u64, stack_top: u64
     init_task_kstack(t, kphys, ktop);
     let _ = create_task_cspace(tid);
     crate::clock::map_into(root);
-    t.ipcbuf_phys = alloc_ipc_buffer(root);
-    t.ipcbuf_va = if t.ipcbuf_phys != 0 { IPC_BUF_VA } else { 0 };
+    let ipc_va = ipc_buffer_va_for(tid);
+    t.ipcbuf_phys = alloc_ipc_buffer_at(root, ipc_va);
+    t.ipcbuf_va = if t.ipcbuf_phys != 0 { ipc_va } else { 0 };
     Some(tid)
 }
 
@@ -295,62 +305,7 @@ pub fn sc_tick(now: u64) -> bool {
     need_resched
 }
 
-/// Exit the current task and reschedule away.
-pub fn exit_with(code: i64) -> ! {
-    let c = cur_tid();
-    {
-        let _l = crate::sync::sched_lock();
-        if c != 0 {
-            task_mut(c).exit_code = code;
-            ipc::cancel_ipc_locked(c);
-            task_mut(c).state = ST_DEAD;
-            crate::object::release_task_objects(c);
-        }
-    }
-    schedule();
-    loop { crate::arch::idle_halt(); }
-}
-
 pub fn yield_now() { schedule(); }
-
-pub fn sleep(ticks: u64) {
-    {
-        let _l = crate::sync::SCHED.lock();
-        let me = cur();
-        let t = task_mut(me);
-        t.waking_at = crate::clock::now() + ticks;
-        t.blk_kind = BLK_SLEEP;
-        t.state = ST_BLOCKED;
-    }
-    schedule();
-}
-
-pub fn wake_sleepers() {
-    let _l = crate::sync::SCHED.lock();
-    let now = crate::clock::now();
-    for i in 1..task_count() {
-        let t = task_mut(i);
-        if t.state == ST_BLOCKED && t.blk_kind == BLK_SLEEP && t.waking_at != 0 && now >= t.waking_at {
-            t.waking_at = 0;
-            t.state = ST_RUNNABLE;
-            rq_enqueue_locked(i);
-        }
-    }
-}
-
-pub fn park_self() {
-    {
-        let _l = crate::sync::SCHED.lock();
-        let me = cur();
-        let t = task_mut(me);
-        if t.unpark_pending { t.unpark_pending = false; return; }
-        t.blk_kind = BLK_NONE;
-        t.state = ST_BLOCKED;
-    }
-    schedule();
-    let _l = crate::sync::SCHED.lock();
-    task_mut(cur()).unpark_pending = false;
-}
 
 pub fn unpark_task(tid: usize) -> bool {
     if !valid_tid(tid) { return false; }
@@ -404,6 +359,7 @@ pub fn spawn(image: &[u8]) -> Option<usize> {
     };
     init_task_kstack(t, kphys, ktop);
     let _ = create_task_cspace(tid);
+    // Root task keeps the seL4 ipcBuffer vptr at IPC_BUF_VA (BootInfo.ipcBuffer).
     t.ipcbuf_phys = alloc_ipc_buffer(pml4);
     t.ipcbuf_va = if t.ipcbuf_phys != 0 { IPC_BUF_VA } else { 0 };
     Some(tid)
@@ -458,7 +414,16 @@ pub fn ensure_task_for_tcb(tcb_id: u64) -> Option<usize> {
     t.fpu_disabled = (crate::object::tcb_flags(tcb_id) & TCB_FLAG_FPU_DISABLED) != 0;
     t.state = ST_SUSPENDED;
     t.pref_cpu = crate::smp::this_cpu() as u8;
-    let (kphys, ktop) = alloc_kstack()?;
+    let (kphys, ktop) = match alloc_kstack() {
+        Some(v) => v,
+        None => {
+            // Roll back the partially initialised task slot so it is not leaked
+            // in a broken (kstack=0) state (B23).
+            let t = task_mut(tid);
+            reset_task_slot(tid, t);
+            return None;
+        }
+    };
     init_task_kstack(t, kphys, ktop);
     let fh = crate::object::tcb_slot(tcb_id, crate::object::TCB_FAULT_HANDLER);
     t.fault_cap = fh;

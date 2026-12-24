@@ -25,6 +25,7 @@ unsafe fn main() -> ! {
     tests::cap::run();
     tests::ipc::run();
     tests::tcb::run();
+    tests::mcs::run();
     tests::spawn::run();
     tests::vspace::run();
     tests::virt::run();

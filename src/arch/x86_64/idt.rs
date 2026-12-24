@@ -241,11 +241,13 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
                 // breaking every guest sleep/timeout.
                  { crate::smp::lapic_eoi() };
                 let _ = sched::sc_tick(crate::clock::now());
+                // seL4 timerTick calls checkDomainTime on every core, so AP
+                // domain accounting advances too (A64).
+                let _ = sched::domain_tick();
                 sched::preempt(f.cs & 3 == 3);
                 return;
             }
             crate::clock::tick();
-            sched::wake_sleepers();
             // The PIT timer line is kernel-owned (seL4 IRQTimer, irq 0 is
             // reserved and cannot be issued as a user IRQHandler).
             crate::timer::eoi();
@@ -255,6 +257,12 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
             // kernel-context preemption here.
             let _ = sched::sc_tick(crate::clock::now());
             let _ = sched::domain_tick();
+            sched::preempt(f.cs & 3 == 3);
+        }
+        0x31 => {
+            // Reschedule IPI (cross-core wakeup): service the scheduler when
+            // returning to user mode, then EOI.
+             { crate::smp::lapic_eoi() };
             sched::preempt(f.cs & 3 == 3);
         }
         0x30 => {

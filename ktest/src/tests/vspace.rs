@@ -127,11 +127,12 @@ pub(crate) unsafe fn run() {
             // Wrong-level invocation: PDPT cap with PageTable label -> IllegalOperation.
             let r = invoke_caps(pdpt, pt_map_label(), &[pdpt_va, 0], &[SELF_VSPACE]);
             check(r == SE_ILLEGAL_OPERATION, "vspace_pdpt_wrong_label_illegal");
-            // Misaligned address -> AlignmentError.
+            // seL4 mask vaddr down to the PDPT span: a misaligned address maps
+            // at the rounded-down 512 GiB boundary (no AlignmentError).
             let r = invoke_caps(pdpt, al::X86_PDPT_MAP, &[pdpt_va + 0x1000, 0], &[SELF_VSPACE]);
-            check(r == SE_ALIGNMENT_ERROR, "vspace_pdpt_map_unaligned");
+            check(r == 0, "vspace_pdpt_map_unaligned");
             let r = invoke_caps(pdpt, al::X86_PDPT_MAP, &[pdpt_va, 0], &[SELF_VSPACE]);
-            check(r == 0, "vspace_pdpt_map");
+            check(r == SE_INVALID_CAPABILITY || r == SE_DELETE_FIRST, "vspace_pdpt_map_twice_after_unaligned");
             let r = invoke_caps(pdpt, al::X86_PDPT_MAP, &[pdpt_va + (1u64 << 39), 0], &[SELF_VSPACE]);
             check(r == SE_INVALID_CAPABILITY, "vspace_pdpt_map_twice_rejected");
             // Map a PD under the PDPT at index 0 (1 GiB-aligned).
@@ -159,6 +160,26 @@ pub(crate) unsafe fn run() {
             check(r == 0, "vspace_pdpt_remap");
             let r = invoke_caps(pdpt2, al::X86_PDPT_UNMAP, &[], &[]);
             check(r == 0, "vspace_pdpt2_unmap");
+
+            // seL4 Arch_finaliseCap(page_table): deleting the final PageTable
+            // cap while mapped automatically unmaps it from the parent VSpace,
+            // so a fresh PDPT can be mapped at the same address afterwards.
+            let pdpt3 = retype(ut, OT_X86_PDPT, 12, 1);
+            check(!is_err(pdpt3), "vspace_pdpt3_retype");
+            if !is_err(pdpt3) {
+                let r = invoke_caps(pdpt3, al::X86_PDPT_MAP, &[pdpt_va, 0], &[SELF_VSPACE]);
+                check(r == 0, "vspace_pdpt3_map");
+                let r = cap_delete(pdpt3);
+                check(r == 0, "vspace_pdpt3_delete_while_mapped");
+                let pdpt4 = retype(ut, OT_X86_PDPT, 12, 1);
+                check(!is_err(pdpt4), "vspace_pdpt4_retype");
+                if !is_err(pdpt4) {
+                    let r = invoke_caps(pdpt4, al::X86_PDPT_MAP, &[pdpt_va, 0], &[SELF_VSPACE]);
+                    check(r == 0, "vspace_pdpt4_map_after_finalise_detach");
+                    let r = invoke_caps(pdpt4, al::X86_PDPT_UNMAP, &[], &[]);
+                    check(r == 0, "vspace_pdpt4_unmap");
+                }
+            }
         }
     }
 

@@ -73,14 +73,31 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
     };
     let sys = scno as i64;
     // Debug / extension syscalls (seL4 handleUnknownSyscall path).
+    if sys == SYS_SET_TLS_BASE {
+        // seL4 MCS: SysSetTLSBase runs inside MCS_DO_IF_BUDGET, i.e. the thread
+        // must have a scheduling context (with budget) to make the call (A30).
+        let has_sc = { let t = sched::task_ref(tid); t.sc_obj == 0 || t.sc_budget > 0 };
+        if !has_sc {
+            serial::write_str("[mk] SetTLSBase without budget\n");
+            return scno;
+        }
+    }
     match sys {
         SYS_DEBUG_PUT_CHAR => {
+            // seL4 CONFIG_PRINTING: the debug putchar syscall exists only when
+            // printing is enabled (the reference config has it on).
             serial::write_byte(cptr as u8);
             return scno;
         }
         SYS_DEBUG_HALT => {
             serial::write_str("[mk] DebugHalt\n");
             loop { crate::arch::idle_halt(); }
+        }
+        SYS_DEBUG_SNAPSHOT => {
+            // seL4 CONFIG_DEBUG_BUILD: DebugSnapshot records capDL state. easyos
+            // has no capDL writer; ktest expects the call to succeed with the
+            // capRegister left as-is (keep returning scno, A1 documented).
+            return scno;
         }
         SYS_DEBUG_CAP_IDENTIFY => {
             let out = match cspace::lookup_cap(tid, cptr) {
@@ -135,7 +152,6 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             crate::serial::write_str("\n");
             return scno;
         }
-        SYS_DEBUG_SNAPSHOT => { return scno; }
         SYS_SET_TLS_BASE => {
             let t = sched::task_mut(tid);
             t.tls_base = cptr;
@@ -170,31 +186,29 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
         SYS_NB_RECV => { handle_recv(tid, false, true); }
         SYS_NB_WAIT => { handle_recv(tid, false, false); }
         SYS_REPLY_RECV => {
+            // seL4 SysReplyRecv: the reply phase is a first-phase invocation
+            // (isBlocking=false, so a lookup failure does NOT raise a fault);
+            // the receive phase always runs next (A32).
             let ra = Args { cptr: reply_cptr, ..a };
             handle_invocation(&ra, false, false, true, true);
-            if sched::task_ref(tid).fault.ty == FAULT_NULL {
-                handle_recv(tid, true, true);
-            }
+            handle_recv(tid, true, true);
         }
         SYS_NBSEND_RECV => {
             let da = Args { cptr: nbsend_recv_dest, ..a };
             handle_invocation(&da, false, false, true, true);
-            if sched::task_ref(tid).fault.ty == FAULT_NULL {
-                handle_recv(tid, true, true);
-            }
+            handle_recv(tid, true, true);
         }
         SYS_NBSEND_WAIT => {
             let ra = Args { cptr: reply_cptr, ..a };
             handle_invocation(&ra, false, false, true, true);
-            if sched::task_ref(tid).fault.ty == FAULT_NULL {
-                handle_recv(tid, true, false);
-            }
+            handle_recv(tid, true, false);
         }
         SYS_YIELD => { handle_yield(tid); }
         _ => { handle_unknown_syscall(tid, scno); }
     }
     let st = sched::task_ref(tid).state;
-    if st == sched::ST_BLOCKED || st == sched::ST_DEAD || st == sched::ST_INACTIVE || st == sched::ST_SUSPENDED {
+    if st == sched::ST_BLOCKED || st == sched::ST_DEAD || st == sched::ST_INACTIVE || st == sched::ST_SUSPENDED
+        || sched::take_resched_req() {
         sched::schedule();
     }
     scno
@@ -344,15 +358,20 @@ fn handle_unknown_syscall(tid: usize, scno: u64) {
 fn handle_fault(tid: usize) {
     let (cap, can_donate) = {
         let t = sched::task_ref(tid);
-        (t.fault_cap, t.sc_period != 0)
+        // seL4 faulthandler.c: sendFaultIPC(canDonate = tcbSchedContext != NULL),
+        // i.e. the faulting thread donates its SC if it has one (including a
+        // round-robin SC whose period is represented as 0).
+        let sc = t.sc_obj;
+        (t.fault_cap, sc != 0 && object::sc_live(sc))
     };
     if let ObjKind::Endpoint(ep_id) = cap.kind {
         if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
-            // seL4 faulthandler.c: fault delivery is a Call; the faulted
-            // thread blocks in BlockedOnReply until the handler replies
-            // (seL4 BlockedOnFault: it restarts or goes Inactive on reply).
+            // seL4 sendFaultIPC: sendIPC(true, /*do_call=*/false, badge,
+            // canGrant, canGrantReply, canDonate, ...). The faulted thread
+            // still blocks in BlockedOnReply because its fault is non-null;
+            // do_call=false avoids the Call-specific path (A31).
             sched::task_mut(tid).faulting = true;
-            sched::send_ipc(true, true, cap.badge, cap.can_grant(), cap.can_grant_reply(),
+            sched::send_ipc(true, false, cap.badge, cap.can_grant(), cap.can_grant_reply(),
                             can_donate, tid, ep_id);
             return;
         }
@@ -585,14 +604,14 @@ fn decode_invocation(
         ObjKind::IoPortControl => {
             decode_ioport_control_invocation(a, length)
         }
-        ObjKind::IoPort(_) => {
-            decode_ioport_invocation(a, length)
+        ObjKind::IoPort(io_id) => {
+            decode_ioport_invocation(a, io_id, length)
         }
         ObjKind::EptPml4(_) | ObjKind::EptPdpt(_) | ObjKind::EptPd(_) | ObjKind::EptPt(_) => {
             decode_ept_invocation(a, cap, slot, length)
         }
-        ObjKind::IoPageTable(_) => {
-            decode_iopagetable_invocation(a, length)
+        ObjKind::IoPageTable(io_id) => {
+            decode_iopagetable_invocation(a, io_id, slot, length)
         }
         ObjKind::Zombie(_) => Err(SE_ILLEGAL_OPERATION),
         _ => Err(SE_ILLEGAL_OPERATION),
@@ -701,8 +720,9 @@ fn decode_untyped_invocation(
         #[cfg(target_arch = "riscv64")]
         { matches!(new_type, OT_RISCV_GIGA_PAGE | OT_RISCV_4K_PAGE | OT_RISCV_MEGA_PAGE) }
     };
-    // seL4: a device untyped may only be retyped into frames.
-    if device && !is_frame_type {
+    // seL4: a device untyped may only be retyped into frames or a child
+    // untyped (seL4_UntypedObject); other kernel objects are rejected.
+    if device && !is_frame_type && new_type != OT_UNTYPED {
         error::set_invalid_argument(1);
         return Err(SE_INVALID_ARGUMENT);
     }
@@ -1000,11 +1020,10 @@ fn finalise_cap_value(mut cap: Cap, place: Option<cspace::SlotRef>, tid: usize) 
     // seL4 cteDelete (CNode_Delete) removes only this capability cell; its
     // derivation descendants are removed by CNode_Revoke (cteRevoke), not by
     // Delete. The object is finalised only when no cap to it remains.
-    if let ObjKind::Untyped(uid) = cap.kind {
-        // seL4 finaliseCap(Untyped): the last cap to an untyped revokes every
-        // child object carved from the region and resets its allocation state.
-        if !object::any_cap_to(cap.kind) { reclaim_untyped(uid); }
-    }
+    // seL4 finaliseCap(Untyped) returns null for an untyped cap: deleting the
+    // last cap to an untyped does NOT revoke the child objects carved from it
+    // (only an explicit CNode_Revoke does). The region is reset lazily by
+    // resetUntypedCap on the next Retype.
     if has_embedded_caps(&cap) && !object::any_cap_to(cap.kind) {
         let (zt, n) = zombie_shape(&cap);
         let obj = crate::cap::obj_id_of(cap.kind);
@@ -1053,15 +1072,6 @@ pub fn delete_slot(tid: usize, slot: cspace::SlotRef) {
     let cap = slot.take(tid);
     if cap.is_null() { return; }
     finalise_cap_value(cap, Some(slot), tid);
-}
-
-/// seL4 `finaliseCap(Untyped)`: revoke all children carved from `uid`, clear
-/// its allocation bitmap / free index and drop its child count, so the region
-/// is fully available again if a new untyped cap is ever created over it.
-fn reclaim_untyped(uid: u64) {
-    let _ = object::untyped_revoke(uid);
-    object::untyped_reset_children(uid);
-    object::untyped_reset_bits(uid);
 }
 
 /// Finalise an object when its last capability is removed.
@@ -1222,9 +1232,19 @@ fn decode_tcb_invocation(
             if !cspace::is_valid_vspace(&v_root) { return Err(SE_ILLEGAL_OPERATION); }
             let mut bcap = buffer_cap;
             if buffer_addr != 0 {
-                if !matches!(bcap.kind, ObjKind::Frame(_)) || (buffer_addr & ((1u64 << IPC_BUF_SIZE_BITS) - 1)) != 0 {
-                    error::set_type(if matches!(bcap.kind, ObjKind::Frame(_)) { SE_ALIGNMENT_ERROR } else { SE_ILLEGAL_OPERATION });
-                    return Err(error::get().ty);
+                if !matches!(bcap.kind, ObjKind::Frame(_)) {
+                    error::set_type(SE_ILLEGAL_OPERATION);
+                    return Err(SE_ILLEGAL_OPERATION);
+                }
+                if let ObjKind::Frame(fid) = bcap.kind {
+                    if object::frame_is_device(fid) {
+                        error::set_type(SE_ILLEGAL_OPERATION);
+                        return Err(SE_ILLEGAL_OPERATION);
+                    }
+                }
+                if (buffer_addr & ((1u64 << IPC_BUF_SIZE_BITS) - 1)) != 0 {
+                    error::set_type(SE_ALIGNMENT_ERROR);
+                    return Err(SE_ALIGNMENT_ERROR);
                 }
             } else {
                 bcap = crate::cap::EMPTY_CAP;
@@ -1273,7 +1293,12 @@ fn decode_tcb_invocation(
             if length < 1 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
             let buffer_addr = get_arg(tid, 0);
             let bcap = extra.caps[0];
+            // seL4 checkValidIPCBuffer: Frame cap, not a device frame,
+            // aligned to seL4_IPCBufferSizeBits.
             if !matches!(bcap.kind, ObjKind::Frame(_)) { return Err(SE_ILLEGAL_OPERATION); }
+            if let ObjKind::Frame(fid) = bcap.kind {
+                if object::frame_is_device(fid) { return Err(SE_ILLEGAL_OPERATION); }
+            }
             if (buffer_addr & ((1u64 << IPC_BUF_SIZE_BITS) - 1)) != 0 { return Err(SE_ALIGNMENT_ERROR); }
             object::tcb_set_slot(tcb_id, object::TCB_BUFFER, bcap);
             object::tcb_set_ipcbuf_va(tcb_id, buffer_addr);
@@ -1339,10 +1364,11 @@ fn decode_tcb_invocation(
                     return Err(SE_ILLEGAL_OPERATION);
                 }
                 if target_tid != 0 && sched::task_ref(target_tid).state == sched::ST_BLOCKED {
-                    // seL4: tcb blocked and SC not schedulable -> IllegalOperation.
-                    let (b, _) = object::sc_config(sc_id).unwrap_or((0, 0));
-                    let active = sched::task_ref(target_tid).sc_obj == sc_id && sched::sc_remaining_of(target_tid) > 0;
-                    if !active && b == 0 { return Err(SE_ILLEGAL_OPERATION); }
+                    // seL4: isBlocked(tcb) && !sc_released(sc) -> IllegalOperation.
+                    // sc_released = the SC has a ready refill (budget > 0 and the
+                    // current refill is not exhausted).
+                    let released = object::sc_released_for_tcb(sc_id, target_tid);
+                    if !released { return Err(SE_ILLEGAL_OPERATION); }
                 }
                 object::tcb_set_sc(tcb_id, sc_id);
                 if target_tid != 0 {
@@ -1462,6 +1488,7 @@ fn decode_tcb_invocation(
             if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
             let clear = get_arg(tid, 0);
             let set = get_arg(tid, 1);
+            // seL4: flags = (flags & ~clear) | (set & TCB_FLAG_MASK).
             let flags = (object::tcb_flags(tcb_id) & !clear) | (set & TCB_FLAG_MASK);
             object::tcb_set_flags(tcb_id, flags);
             if target_tid != 0 { sched::task_mut(target_tid).fpu_disabled = (flags & TCB_FLAG_FPU_DISABLED) != 0; }
@@ -1498,12 +1525,13 @@ fn decode_tcb_invocation(
                     _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
                 };
                 let pa = object::ept_pml4_pa(ept_id).ok_or(SE_INVALID_CAPABILITY)?;
+                // seL4 performSetEPTRoot: store the EPT root on the TCB and apply
+                // it to the bound VCPU if there is one (ordering-independent:
+                // binding the VCPU later applies the stored root, A25).
                 object::tcb_set_vcpu_ept(tcb_id, ept_id);
-                if target_tid != 0 {
-                    if let Some(vc) = object::tcb_vcpu(tcb_id) {
-                        if let Some(h) = object::vcpu_handle(vc) {
-                            let _ = crate::vmm::set_ept_root(h, pa, ept_id);
-                        }
+                if let Some(vc) = object::tcb_vcpu(tcb_id) {
+                    if let Some(h) = object::vcpu_handle(vc) {
+                        let _ = crate::vmm::set_ept_root(h, pa, ept_id);
                     }
                 }
                 sched::task_mut(tid).state = sched::ST_RUNNABLE;
@@ -1556,10 +1584,12 @@ fn decode_domain_invocation(a: &Args, length: u64) -> Result<(), u64> {
     let tid = a.tid;
     match a.label as u32 {
         INV_DOMAINSETSET => {
+            // seL4 decodeDomainInvocation: truncated message, then domain range,
+            // then the TCB extra cap (TruncatedMessage / InvalidArgument(1)).
             if length < 1 { return Err(SE_TRUNCATED_MESSAGE); }
-            if a.extra_caps_n() == 0 { return Err(SE_TRUNCATED_MESSAGE); }
             let domain = get_arg(tid, 0);
             if domain >= NUM_DOMAINS as u64 { error::set_invalid_argument(0); return Err(SE_INVALID_ARGUMENT); }
+            if a.extra_caps_n() == 0 { return Err(SE_TRUNCATED_MESSAGE); }
             let tcap = a.extra_cap(tid, 0);
             let tcb_id = match tcap.kind {
                 ObjKind::Tcb(id) => id,
@@ -1636,41 +1666,117 @@ fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) 
     #[cfg(target_arch = "x86_64")]
     {
         use crate::abi::arch_labels::*;
+        // seL4 x86 reference config uses the IOAPIC controller: the legacy
+        // IRQIssueIRQHandler invocation is not available (Arch_checkIRQ
+        // returns IllegalOperation), only the IOAPIC/MSI variants.
         if label == INV_X86IRQISSUEIRQHANDLERIOAPIC || label == INV_X86IRQISSUEIRQHANDLERMSI {
             return decode_x86_irq_control_invocation(a, length, label);
         }
+        let _ = INV_IRQISSUEIRQHANDLER;
+        return Err(SE_ILLEGAL_OPERATION);
     }
-    if label != INV_IRQISSUEIRQHANDLER { return Err(SE_ILLEGAL_OPERATION); }
-    if length < 3 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
-        // seL4 Arch_checkIRQ on pc99 with PIC: only the ISA range 0..15 is
-        // an IRQIssueIRQHandler; everything else uses the IOAPIC/MSI variants.
-        let irq_w = get_arg(tid, 0);
-        if irq_w > 15 {
-            error::set_range_error(0, 15);
-            return Err(SE_RANGE_ERROR);
+        use crate::abi::arch_labels::*;
+        match label {
+            INV_ARMIRQISSUEIRQHANDLERTRIGGER => {
+                // seL4 Arch_decodeIRQControlInvocation (ARM Trigger):
+                // (irq, trigger, index, depth) + destination CNode extra cap.
+                if length < 4 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+                let irq_w = get_arg(tid, 0);
+                let trigger = get_arg(tid, 1) != 0;
+                let index = get_arg(tid, 2);
+                let depth = get_arg(tid, 3);
+                // Arch_checkIRQ (ARM): irq > maxIRQ -> RangeError(0, maxIRQ).
+                if irq_w > 1023 { error::set_range_error(0, 1023); return Err(SE_RANGE_ERROR); }
+                let irq = irq_w as u8;
+                // SMP: PPIs (hw irq < 32) must use IRQIssueIRQHandlerTriggerCore.
+                if irq_w < 32 { return Err(SE_ILLEGAL_OPERATION); }
+                // Kernel timer PPIs (CNTP 30 / CNTV 27 / CNTHP 26) and SGI 1/2
+                // are reserved (seL4 setIRQState IRQReserved).
+                if matches!(irq_w, 26 | 27 | 30 | 1 | 2) { return Err(SE_REVOKE_FIRST); }
+                if object::irq_is_active(irq) || object::notification_for_irq(irq).is_some() {
+                    return Err(SE_REVOKE_FIRST);
+                }
+                let dest = cspace::lookup_target_slot(tid, extra.caps[0], index, depth)?;
+                if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
+                let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
+                object::set_irq_handler_trigger(hid, trigger);
+                let _ = crate::arch::aarch64::timer::gic_route(irq as u32);
+                dest.set(tid, Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0));
+                sched::task_mut(tid).state = sched::ST_RUNNABLE;
+                complete_invocation_success(tid, a.is_call);
+                Ok(())
+            }
+            INV_ARMIRQISSUEIRQHANDLERTRIGGERCORE => {
+                // (irq, trigger, index, depth, target) + CNode extra cap.
+                if length < 4 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+                let irq_w = get_arg(tid, 0);
+                let trigger = get_arg(tid, 1) != 0;
+                let index = get_arg(tid, 2);
+                let depth = get_arg(tid, 3) & 0xff;
+                let target = get_arg(tid, 4);
+                if irq_w > 1023 { error::set_range_error(0, 1023); return Err(SE_RANGE_ERROR); }
+                if target >= crate::sched::MAX_CORES as u64 {
+                    error::set_invalid_argument(0);
+                    return Err(SE_INVALID_ARGUMENT);
+                }
+                let irq = irq_w as u8;
+                // Kernel timer PPIs are reserved (seL4 IRQReserved): a PPI that
+                // the kernel owns cannot be issued to user space (A40).
+                if matches!(irq_w, 26 | 27 | 30) { return Err(SE_REVOKE_FIRST); }
+                if object::irq_is_active(irq) || object::notification_for_irq(irq).is_some() {
+                    return Err(SE_REVOKE_FIRST);
+                }
+                let dest = cspace::lookup_target_slot(tid, extra.caps[0], index, depth)?;
+                if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
+                let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
+                object::set_irq_handler_trigger(hid, trigger);
+                let _ = crate::arch::aarch64::timer::gic_route(irq as u32);
+                dest.set(tid, Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0));
+                sched::task_mut(tid).state = sched::ST_RUNNABLE;
+                complete_invocation_success(tid, a.is_call);
+                Ok(())
+            }
+            _ => Err(SE_ILLEGAL_OPERATION),
         }
     }
-    let irq_w = get_arg(tid, 0);
-    let index = get_arg(tid, 1);
-    let depth = get_arg(tid, 2);
-    if irq_w > 255 { error::set_range_error(0, 255); return Err(SE_RANGE_ERROR); }
-    let irq = irq_w as u8;
-    // seL4 isIRQActive: the global IRQ table tracks issued handlers (bound or
-    // not) plus kernel-reserved lines; already active -> RevokeFirst.
-    if object::irq_is_active(irq) || object::notification_for_irq(irq).is_some() {
-        return Err(SE_REVOKE_FIRST);
+    #[cfg(target_arch = "riscv64")]
+    {
+        use crate::abi::arch_labels::*;
+        if label != INV_RISCVIRQISSUEIRQHANDLERTRIGGER { return Err(SE_ILLEGAL_OPERATION); }
+        // seL4 riscv Arch_decodeIRQControlInvocation:
+        // (irq, trigger, index, depth) + destination CNode extra cap.
+        if length < 4 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+        let irq_w = get_arg(tid, 0);
+        let trigger = get_arg(tid, 1) != 0;
+        let index = get_arg(tid, 2);
+        let depth = get_arg(tid, 3);
+        // Arch_checkIRQ (riscv): irq > maxIRQ (1023) or irq == 0 -> RangeError(1,1023).
+        if irq_w == 0 || irq_w > 1023 {
+            error::set_range_error(1, 1023);
+            return Err(SE_RANGE_ERROR);
+        }
+        let irq = irq_w as u8;
+        if object::irq_is_active(irq) || object::notification_for_irq(irq).is_some() {
+            return Err(SE_REVOKE_FIRST);
+        }
+        let dest = cspace::lookup_target_slot(tid, extra.caps[0], index, depth)?;
+        if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
+        let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
+        object::set_irq_handler_trigger(hid, trigger);
+        // seL4 riscv: route the PLIC source to this hart when the handler is issued.
+        let _ = crate::arch::riscv64::plic::route(irq as u32);
+        dest.set(tid, Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0));
+        sched::task_mut(tid).state = sched::ST_RUNNABLE;
+        complete_invocation_success(tid, a.is_call);
+        Ok(())
     }
-    let cnode_cap = extra.caps[0];
-    let dest = cspace::lookup_target_slot(tid, cnode_cap, index, depth)?;
-    if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
-    let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
-    let cap = Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0);
-    dest.set(tid, cap);
-    sched::task_mut(tid).state = sched::ST_RUNNABLE;
-    complete_invocation_success(tid, a.is_call);
-    Ok(())
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+    {
+        let _ = (a, extra, length, tid, label);
+        Err(SE_ILLEGAL_OPERATION)
+    }
 }
 
 /// seL4 x86 `Arch_decodeIRQControlInvocation` for X86IRQIssueIRQHandlerIOAPIC
@@ -1736,6 +1842,14 @@ fn decode_x86_irq_control_invocation(
         if pci_bus > PCI_BUS_MAX { error::set_range_error(0, PCI_BUS_MAX); return Err(SE_RANGE_ERROR); }
         if pci_dev > PCI_DEV_MAX { error::set_range_error(0, PCI_DEV_MAX); return Err(SE_RANGE_ERROR); }
         if pci_func > PCI_FUNC_MAX { error::set_range_error(0, PCI_FUNC_MAX); return Err(SE_RANGE_ERROR); }
+        let handle = get_arg(tid, 5);
+        let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
+        object::set_irq_handler_msi(hid, pci_bus as u8, pci_dev as u8, pci_func as u8, handle as u8);
+        let cap = Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0);
+        dest.set(tid, cap);
+        sched::task_mut(tid).state = sched::ST_RUNNABLE;
+        complete_invocation_success(tid, a.is_call);
+        return Ok(());
     }
     let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
     let cap = Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0);
@@ -1757,6 +1871,13 @@ fn decode_irq_handler_invocation(a: &Args, irq_id: u64) -> Result<(), u64> {
             #[cfg(target_arch = "x86_64")]
             if let Some((io, pin)) = object::irq_handler_pin(irq_id) {
                 let _ = crate::arch::x86_64::ioapic::mask_pin(io as u32, pin as u32, false);
+            }
+            #[cfg(target_arch = "riscv64")]
+            {
+                // seL4 riscv PLIC: AckIRQ completes the claimed source
+                // (QEMU PLIC needs complete after the handler acked).
+                let irq = object::irq_of_handler(irq_id);
+                if irq != 255 { crate::arch::riscv64::plic::complete(irq as u32); }
             }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
@@ -1797,6 +1918,8 @@ fn decode_irq_handler_invocation(a: &Args, irq_id: u64) -> Result<(), u64> {
             if let Some(nid) = object::notification_for_irq(irq) {
                 object::unbind_notification_irq(nid);
             }
+            #[cfg(target_arch = "riscv64")]
+            if irq != 255 { crate::arch::riscv64::plic::disable(irq as u32); }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
             Ok(())
@@ -1809,7 +1932,7 @@ fn decode_irq_handler_invocation(a: &Args, irq_id: u64) -> Result<(), u64> {
 // SchedControl / SchedContext
 // ---------------------------------------------------------------------------
 
-fn decode_sched_control_invocation(a: &Args, _core: u64, length: u64) -> Result<(), u64> {
+fn decode_sched_control_invocation(a: &Args, core: u64, length: u64) -> Result<(), u64> {
     let extra = a.extra;
     let tid = a.tid;
     if a.label as u32 != INV_SCHEDCONTROLCONFIGUREFLAGS { return Err(SE_ILLEGAL_OPERATION); }
@@ -1824,26 +1947,29 @@ fn decode_sched_control_invocation(a: &Args, _core: u64, length: u64) -> Result<
     let extra_refills = get_arg(tid, 2);
     let badge = get_arg(tid, 3);
     let flags = get_arg(tid, 4);
+    // seL4 RangeError fields: rangeErrorMin = MIN_BUDGET_US (easyos WCET is
+    // 1 tick), rangeErrorMax = MAX_PERIOD_US / period_us.
+    let min_budget_us = MIN_BUDGET_TICKS;
     if budget_us > MAX_PERIOD_US {
-        error::set_range_error(0, MAX_PERIOD_US);
+        error::set_range_error(min_budget_us, MAX_PERIOD_US);
         return Err(SE_RANGE_ERROR);
     }
     let budget_ticks = crate::clock::us_to_ticks(budget_us);
     if period_us > MAX_PERIOD_US {
-        error::set_range_error(0, MAX_PERIOD_US);
+        error::set_range_error(min_budget_us, MAX_PERIOD_US);
         return Err(SE_RANGE_ERROR);
     }
     let period_ticks = crate::clock::us_to_ticks(period_us);
     if budget_ticks < MIN_BUDGET_TICKS {
-        error::set_range_error(0, MAX_PERIOD_US);
+        error::set_range_error(min_budget_us, MAX_PERIOD_US);
         return Err(SE_RANGE_ERROR);
     }
     if period_ticks < MIN_BUDGET_TICKS {
-        error::set_range_error(0, MAX_PERIOD_US);
+        error::set_range_error(min_budget_us, MAX_PERIOD_US);
         return Err(SE_RANGE_ERROR);
     }
     if budget_ticks > period_ticks {
-        error::set_range_error(0, period_us);
+        error::set_range_error(min_budget_us, period_us);
         return Err(SE_RANGE_ERROR);
     }
     let target = extra.caps[0];
@@ -1866,13 +1992,36 @@ fn decode_sched_control_invocation(a: &Args, _core: u64, length: u64) -> Result<
     } else {
         (budget_ticks, period_ticks)
     };
-    let _ = object::sc_configure_refills(sc_id, budget, period, refill_cap);
+    let bound = object::sc_bound_task(sc_id);
+    let bound_tid = if bound > 0 && (bound as usize) < sched::task_count() { bound as usize } else { 0 };
+    // seL4 invokeSchedControl_ConfigureFlags:
+    //   * budget == period           -> refill_new(..., period 0)
+    //   * active SC + runnable bound -> refill_update(period, budget, max_refills)
+    //                                   (preserve the current refill/bandwidth)
+    //   * otherwise                  -> refill_new(max_refills, budget, period)
+    // and set scCore = core, migrating the bound TCB.
+    let active_and_runnable = bound_tid != 0 && {
+        let t = sched::task_ref(bound_tid);
+        t.sc_obj == sc_id && sched::is_runnable_state(t.state)
+    };
+    if budget_ticks != period_ticks && active_and_runnable {
+        // refill_update: keep the remaining budget/refill phase of the active SC
+        // and only replace the period and maximum refill count.
+        let _ = object::sc_update_refill_params(sc_id, budget_ticks, period_ticks, refill_cap);
+    } else {
+        let _ = object::sc_configure_refills(sc_id, budget, period, refill_cap);
+    }
     object::sc_set_badge(sc_id, badge);
     object::sc_set_sporadic(sc_id, (flags & SCHEDCONTEXT_SPORADIC) != 0);
-    // If bound to a task, propagate the new budget/period.
-    let bound = object::sc_bound_task(sc_id);
-    if bound > 0 && (bound as usize) < sched::task_count() {
-        sched::bind_sc_refills_pub(bound as usize, sc_id, budget, period);
+    object::sc_set_core(sc_id, core);
+    // If bound to a task, propagate the new budget/period and migrate it to
+    // the SC's core (seL4 migrateTCB).
+    if bound_tid != 0 {
+        sched::set_pref_cpu_pub(bound_tid, core as u8);
+        if !active_and_runnable {
+            sched::bind_sc_refills_pub(bound_tid, sc_id, budget, period);
+        }
+        if bound_tid != tid { sched::possible_switch_to_pub(bound_tid); }
     }
     sched::task_mut(tid).state = sched::ST_RUNNABLE;
     complete_invocation_success(tid, a.is_call);
@@ -1910,6 +2059,14 @@ fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: bool) -> Resul
             match c.kind {
                 ObjKind::Tcb(tcb_id) => {
                     if object::sc_bound_task(sc_id) >= 0 || object::tcb_sc(tcb_id) != 0 { return Err(SE_ILLEGAL_OPERATION); }
+                    // seL4 decodeSchedContext_Bind: a blocked target TCB requires
+                    // a schedulable (released) SC.
+                    let btid = object::tcb_bound_tid(tcb_id);
+                    if btid > 0 && (btid as usize) < sched::task_count() {
+                        let bt = sched::task_ref(btid as usize);
+                        let blocked = bt.state == sched::ST_BLOCKED;
+                        if blocked && !object::sc_released(sc_id) { return Err(SE_ILLEGAL_OPERATION); }
+                    }
                     object::sc_bind(sc_id, object::tcb_bound_tid(tcb_id) as usize);
                     object::tcb_set_sc(tcb_id, sc_id);
                     let bound = object::tcb_bound_tid(tcb_id);
@@ -2035,6 +2192,15 @@ fn decode_asid_control_invocation(a: &Args, length: u64) -> Result<(), u64> {
     let pid = object::create_asid_pool(base << ASID_POOL_INDEX_BITS, phys).ok_or(SE_NOT_ENOUGH_MEMORY)?;
     object::asid_pool_register_slot(pid, base);
     object::untyped_add_child(untyped_id, pid);
+    // seL4 createObject(ASIDPool): the whole 4 KiB untyped becomes the pool's
+    // backing store, so the untyped cap is marked full (freeIndex = max) and
+    // cannot be retyped again. Write the updated cap back into its slot.
+    let full_len = 1u64 << block_size;
+    if let Some(uslot) = extra.slots[0] {
+        let mut uc_full = untyped_cap;
+        uc_full.free_index = full_len;
+        uslot.set(tid, uc_full);
+    }
     let mut ncap = Cap::new(ObjKind::AsidPool(pid), Rights::ALL, 0);
     ncap.parent_id = untyped_cap.id;
     dest.set(tid, ncap);
@@ -2074,6 +2240,7 @@ fn decode_asid_pool_invocation(a: &Args, pool_id: u64) -> Result<(), u64> {
     let asid = match object::asid_pool_alloc(pool_id) { Some(a) => a, None => return Err(SE_DELETE_FIRST) };
     object::vspace_set_asid(vs_id, asid);
     object::vspace_assign_pool(_root, pool_id, asid);
+    object::asid_map_set(asid, object::ASID_MAP_VSPACE);
     // seL4 performASIDPoolInvocation: write the updated (mapped, ASID-bearing)
     // VSpace cap back into the slot the extra cap was looked up from.
     let mut nc = vcap;
@@ -2269,6 +2436,13 @@ fn decode_frame_invocation(
                 ObjKind::IOSpace(id) => id,
                 _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
             };
+            // seL4 decodeX86IOMapInvocation: the IOSpace must be assigned to a
+            // PCI device (CapData rid != asidInvalid == 0); the master IOSpace
+            // cap (rid 0) is not usable for mapping (A21).
+            if io_cap.mapped_asid == 0 {
+                error::set_invalid_capability(0);
+                return Err(SE_INVALID_CAPABILITY);
+            }
             let size = object::frame_size(frame_id);
             if size != crate::arch::page_size() {
                 error::set_invalid_capability(0);
@@ -2276,7 +2450,8 @@ fn decode_frame_invocation(
             }
             let mut cur = slot.cap(tid);
             if cur.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
-            if ioaddr & 0xfff != 0 { return Err(SE_ALIGNMENT_ERROR); }
+            // seL4: ioaddr is masked to the page size (no AlignmentError).
+            let ioaddr = ioaddr & !0xfff;
             let root = object::iospace_root(io_id).ok_or(SE_INVALID_CAPABILITY)?;
             let phys = object::frame_info(frame_id).ok_or(SE_INVALID_CAPABILITY)?;
             // DMA rights: read/write from the request masked by the frame cap.
@@ -2367,7 +2542,7 @@ fn decode_frame_invocation(
             if length < 3 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
             let gpa = get_arg(tid, 0);
             let rights = Rights::from_word(get_arg(tid, 1));
-            let _attr = get_arg(tid, 2);
+            let attr = get_arg(tid, 2);
             let ept_id = match extra.caps[0].kind {
                 ObjKind::EptPml4(id) => id,
                 _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
@@ -2377,7 +2552,9 @@ fn decode_frame_invocation(
             let phys = object::frame_info(frame_id).ok_or(SE_INVALID_CAPABILITY)?;
             let mut cur = slot.cap(tid);
             if cur.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
-            if gpa & (size - 1) != 0 { return Err(SE_ALIGNMENT_ERROR); }
+            // seL4 ept.c: gpa is masked down to the EPT page size (no AlignmentError).
+            let gpa = gpa & !(size - 1);
+            let mem_type = crate::arch::x86_64::ept::ept_cache_from_attr(attr);
             let cap_rights = cur.rights;
             let mut perms = 0u64;
             if rights.contains(Rights::READ) && cap_rights.contains(Rights::READ) { perms |= crate::arch::x86_64::ept::EPT_R; }
@@ -2386,7 +2563,7 @@ fn decode_frame_invocation(
             // (Rights has no separate EXEC bit: seL4_CapRights has Grant/GrantReply
             // in bits 2/3, and ept `vm_rights` derives X from the cap's Read).
             if rights.contains(Rights::READ) && cap_rights.contains(Rights::READ) { perms |= crate::arch::x86_64::ept::EPT_X; }
-            if !crate::vmm::ept_map(root, gpa, phys, size, perms) { return Err(SE_DELETE_FIRST); }
+            if !crate::arch::x86_64::ept::map_attr(root, gpa, phys, size, perms, mem_type) { return Err(SE_DELETE_FIRST); }
             cur.mapped = true;
             cur.map_type = crate::cap::MAP_EPT;
             cur.mapped_asid = ept_id;
@@ -2442,10 +2619,10 @@ fn x86_table_invoke(
         if length < 2 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
         let cap = slot.cap(tid);
         if cap.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
-        let vaddr = get_arg(tid, 0);
-        // seL4: vaddr is masked to the table's own span; USER_TOP checked.
+        // seL4 decodeX86PageDirectoryInvocation / decodeX64PDPTInvocation:
+        // vaddr is masked down to the table's own span (no AlignmentError).
         let align = 1u64 << (12 + 9 * (4 - level));
-        if vaddr & (align - 1) != 0 { error::set_invalid_argument(0); return Err(SE_ALIGNMENT_ERROR); }
+        let vaddr = get_arg(tid, 0) & !(align - 1);
         let vs_cap = extra.caps[0];
         if !cspace::is_valid_vspace(&vs_cap) {
             error::set_invalid_capability(1);
@@ -2471,6 +2648,7 @@ fn x86_table_invoke(
         nc.mapped_asid = vs_id;
         nc.mapped_vaddr = vaddr;
         slot.set(tid, nc);
+        object::pagetable_set_mapped(pt_id, vs_id, vaddr);
         object::note_vspace_mutation(root);
         sched::task_mut(tid).state = sched::ST_RUNNABLE;
         complete_invocation_success(tid, a.is_call);
@@ -2487,6 +2665,7 @@ fn x86_table_invoke(
                 let _ = object::vspace_detach_table(cap.mapped_asid, level, vaddr, table_pa);
                 // seL4 clearMemory: zero the detached table page.
                 unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
+                object::pagetable_clear_mapped(pt_id);
                 if let Some(root) = object::vspace_root(cap.mapped_asid) { object::note_vspace_mutation(root); }
             }
             let mut nc = cap;
@@ -2532,9 +2711,14 @@ fn decode_pagetable_invocation(
         if length < 2 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
         let mut cap = slot.cap(tid);
         if cap.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
-        let vaddr = get_arg(tid, 0);
-        // seL4 checks alignment of the table address (PageTableBits = 12).
-        if vaddr & 0xfff != 0 { error::set_invalid_argument(0); return Err(SE_ALIGNMENT_ERROR); }
+        // seL4 decodeX86PageTableInvocation / decodeARMPageTableInvocation:
+        // vaddr is masked down to the PT span (no AlignmentError); USER_TOP
+        // is checked below.
+        let vaddr = get_arg(tid, 0) & !0xfff;
+        if vaddr > crate::arch::user_top() {
+            error::set_invalid_argument(0);
+            return Err(SE_INVALID_ARGUMENT);
+        }
         let vs_cap = extra.caps[0];
         if !cspace::is_valid_vspace(&vs_cap) {
             error::set_invalid_capability(1);
@@ -2558,6 +2742,7 @@ fn decode_pagetable_invocation(
         cap.mapped_asid = vs_id;
         cap.mapped_vaddr = vaddr;
         slot.set(tid, cap);
+        object::pagetable_set_mapped(pt_id, vs_id, vaddr);
         object::note_vspace_mutation(root);
         sched::task_mut(tid).state = sched::ST_RUNNABLE;
         complete_invocation_success(tid, a.is_call);
@@ -2579,6 +2764,8 @@ fn decode_pagetable_invocation(
                 // seL4 clearMemory: zero the detached table page so stale
                 // entries cannot resurface.
                 unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
+                object::pagetable_clear_mapped(pt_id);
+                if let Some(root) = object::vspace_root(cap.mapped_asid) { object::note_vspace_mutation(root); }
             }
             cap.mapped = false;
             cap.map_type = crate::cap::MAP_NONE;
@@ -2619,26 +2806,47 @@ fn decode_vspace_invocation(a: &Args, vs_id: u64, length: u64) -> Result<(), u64
             if end > crate::arch::user_top() {
                 return Err(SE_ILLEGAL_OPERATION);
             }
-            if object::vspace_root(vs_id).is_none() { return Err(SE_INVALID_CAPABILITY); }
-            // Real cache maintenance over the VA range ([start, end), page-clipped).
-            let mut va = start & !0xfff;
-            let stop = end;
+            let root = match object::vspace_root(vs_id) {
+                Some(r) => r,
+                None => { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+            };
+            // seL4 decodeARMVSpaceRootInvocation:
+            //  * resolve the page containing `start`; if it is not mapped, succeed
+            //    silently (no stale data can exist for an unmapped page);
+            //  * refuse to cross a 4 KiB page boundary (RangeError [start, page_end]);
+            //  * operate on the mapped frame's physical address (dc * by PA).
+            if start & !0xfff != (end - 1) & !0xfff {
+                error::set_range_error(start, (start & !0xfff) | 0xfff);
+                return Err(SE_RANGE_ERROR);
+            }
+            let pa = match crate::arch::aarch64::paging::resolve_pa(root, start) {
+                Some(p) => p,
+                None => {
+                    sched::task_mut(tid).state = sched::ST_RUNNABLE;
+                    complete_invocation_success(tid, a.is_call);
+                    return Ok(());
+                }
+            };
+            // Line-by-line over the page, using the physical address (seL4
+            // cache maintenance is performed on the resolved frame).
             unsafe {
+                let mut p = pa & !0x3f;
+                let pend = (pa | 0xfff) + 1;
                 match label {
                     INV_ARMVSPACECLEAN_DATA => {
-                        while va < stop { core::arch::asm!("dc cvau, {}", in(reg) va, options(nostack)); va += 64; }
+                        while p < pend { core::arch::asm!("dc cvau, {}", in(reg) p, options(nostack)); p += 64; }
                         core::arch::asm!("dsb sy", options(nostack));
                     }
                     INV_ARMVSPACEINVALIDATE_DATA => {
-                        while va < stop { core::arch::asm!("dc ivac, {}", in(reg) va, options(nostack)); va += 64; }
+                        while p < pend { core::arch::asm!("dc ivac, {}", in(reg) p, options(nostack)); p += 64; }
                         core::arch::asm!("dsb sy", options(nostack));
                     }
                     INV_ARMVSPACECLEANINVALIDATE_DATA => {
-                        while va < stop { core::arch::asm!("dc civac, {}", in(reg) va, options(nostack)); va += 64; }
+                        while p < pend { core::arch::asm!("dc civac, {}", in(reg) p, options(nostack)); p += 64; }
                         core::arch::asm!("dsb sy", options(nostack));
                     }
                     _ => {
-                        while va < stop { core::arch::asm!("dc cvau, {}", in(reg) va, options(nostack)); va += 64; }
+                        while p < pend { core::arch::asm!("dc cvau, {}", in(reg) p, options(nostack)); p += 64; }
                         core::arch::asm!("dsb sy", "ic iallu", "dsb sy", "isb", options(nostack));
                     }
                 }
@@ -2666,20 +2874,43 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                     ObjKind::Tcb(id) => id,
                     _ => return Err(SE_ILLEGAL_OPERATION), // seL4: wrong type -> IllegalOperation
                 };
-                // seL4 invokeSetTCB: overwrite any previous binding in both.
+                // seL4 invokeSetTCB: overwrite any previous binding in both the
+                // TCB (tcbVCPU) and the VCPU (vcpuTCB); unbind the old pair.
+                let prev_tcb = object::vcpu_tcb(vcpu_id);
+                if prev_tcb != 0 && prev_tcb != tcb_id {
+                    object::tcb_set_vcpu(prev_tcb, 0);
+                    let ptid = object::tcb_bound_tid(prev_tcb);
+                    if ptid > 0 && (ptid as usize) < sched::task_count() {
+                        let t = sched::task_mut(ptid as usize);
+                        if t.vcpu_obj == vcpu_id { t.vcpu_obj = 0; }
+                    }
+                }
+                let prev_vcpu = object::tcb_vcpu(tcb_id).unwrap_or(0);
+                if prev_vcpu != 0 && prev_vcpu != vcpu_id {
+                    let _ = object::vcpu_set_tcb(prev_vcpu, 0);
+                    if let Some(pt) = object::task_of_vcpu(prev_vcpu) {
+                        let t = sched::task_mut(pt);
+                        if t.vcpu_obj == prev_vcpu { t.vcpu_obj = 0; }
+                    }
+                }
                 let bound = object::tcb_bound_tid(tcb_id);
                 if bound >= 0 && (bound as usize) < sched::task_count() {
-                    let prev = sched::task_mut(bound as usize).vcpu_obj;
-                    if prev != 0 && prev != vcpu_id {
-                        let _ = object::vcpu_set_tcb(prev, 0);
-                    }
                     sched::task_mut(bound as usize).vcpu_obj = vcpu_id;
                 }
                 object::tcb_set_vcpu(tcb_id, vcpu_id);
                 let _ = object::vcpu_set_tcb(vcpu_id, tcb_id);
+                // Apply any EPT root already set on this TCB (TCB_SetEPTRoot
+                // may have run before the VCPU was bound).
+                let ept_id = object::tcb_vcpu_ept(tcb_id);
+                if ept_id != 0 {
+                    if let (Some(pa), Some(h)) = (object::ept_pml4_pa(ept_id), object::vcpu_handle(vcpu_id)) {
+                        let _ = crate::vmm::set_ept_root(h, pa, ept_id);
+                    }
+                }
             }
             INV_X86VCPUREADVMCS => {
-                if length < 1 { return Err(SE_TRUNCATED_MESSAGE); }
+                // seL4 decodeReadVMCS: missing length is IllegalOperation.
+                if length < 1 { return Err(SE_ILLEGAL_OPERATION); }
                 let field = get_arg(tid, 0) as u32;
                 let val = object::vcpu_vmread(vcpu_id, field as u64).ok_or(SE_ILLEGAL_OPERATION)?;
                 if is_call {
@@ -2690,7 +2921,8 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                 }
             }
             INV_X86VCPUWRITEVMCS => {
-                if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
+                // seL4 decodeWriteVMCS: missing length is IllegalOperation.
+                if length < 2 { return Err(SE_ILLEGAL_OPERATION); }
                 let field = get_arg(tid, 0) as u32;
                 let val = get_arg(tid, 1);
                 if !object::vcpu_vmwrite(vcpu_id, field as u64, val) { return Err(SE_ILLEGAL_OPERATION); }
@@ -2747,14 +2979,28 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                     0xc000_0081 => 3u32, // STAR
                     0xc000_0083 => 5u32, // CSTAR
                     0xc000_0084 => 6u32, // FMASK
+                    // seL4 decodeVCPUReadMSR allows IA32_VMX_MISC (0x485).
+                    0x485 if !is_write => {
+                        let v = crate::vmm::msr_read(0x485);
+                        if is_call {
+                            let t = sched::task_mut(tid);
+                            regs::set_mr(&mut t.regs, 0, v);
+                            regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
+                            regs::set(&mut t.regs, regs::BADGE_REG, 0);
+                        }
+                        sched::task_mut(tid).state = sched::ST_RUNNABLE;
+                        complete_invocation_success(tid, is_call);
+                        return Ok(());
+                    }
                     _ => return Err(SE_ILLEGAL_OPERATION),
                 };
                 let h = object::vcpu_handle(vcpu_id).ok_or(SE_ILLEGAL_OPERATION)?;
                 if is_write {
                     crate::vmm::set_guest_msr_shadow(h, which, val);
+                    // seL4 invokeWriteMSR always sets MR0 = value.
+                    let t = sched::task_mut(tid);
+                    regs::set_mr(&mut t.regs, 0, val);
                     if is_call {
-                        let t = sched::task_mut(tid);
-                        regs::set_mr(&mut t.regs, 0, val);
                         regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
                         regs::set(&mut t.regs, regs::BADGE_REG, 0);
                     }
@@ -2781,21 +3027,49 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                     ObjKind::Tcb(id) => id,
                     _ => return Err(SE_ILLEGAL_OPERATION),
                 };
+                // seL4 decodeVCPUSetTCB: overwrite any previous binding in both
+                // the TCB and the VCPU (dissociateVcpuTcb).
+                let prev_tcb = object::vcpu_tcb(vcpu_id);
+                if prev_tcb != 0 && prev_tcb != tcb_id {
+                    object::tcb_set_vcpu(prev_tcb, 0);
+                    let ptid = object::tcb_bound_tid(prev_tcb);
+                    if ptid > 0 && (ptid as usize) < sched::task_count() {
+                        let t = sched::task_mut(ptid as usize);
+                        if t.vcpu_obj == vcpu_id { t.vcpu_obj = 0; }
+                    }
+                }
+                let prev_vcpu = object::tcb_vcpu(tcb_id).unwrap_or(0);
+                if prev_vcpu != 0 && prev_vcpu != vcpu_id {
+                    let _ = object::vcpu_set_tcb(prev_vcpu, 0);
+                    let pvtid = object::task_of_vcpu(prev_vcpu);
+                    if let Some(pt) = pvtid {
+                        let t = sched::task_mut(pt);
+                        if t.vcpu_obj == prev_vcpu { t.vcpu_obj = 0; }
+                    }
+                }
                 let bound = object::tcb_bound_tid(tcb_id);
                 if bound >= 0 && (bound as usize) < sched::task_count() {
-                    let prev = sched::task_mut(bound as usize).vcpu_obj;
-                    if prev != 0 && prev != vcpu_id {
-                        let _ = object::vcpu_set_tcb(prev, 0);
-                    }
                     sched::task_mut(bound as usize).vcpu_obj = vcpu_id;
                 }
                 object::tcb_set_vcpu(tcb_id, vcpu_id);
                 let _ = object::vcpu_set_tcb(vcpu_id, tcb_id);
+                let ept_id = object::tcb_vcpu_ept(tcb_id);
+                if ept_id != 0 {
+                    if let (Some(pa), Some(h)) = (object::ept_pml4_pa(ept_id), object::vcpu_handle(vcpu_id)) {
+                        let _ = crate::vmm::set_ept_root(h, pa, ept_id);
+                    }
+                }
             }
             INV_ARMVCPUREADREG => {
+                // seL4 decodeVCPUReadReg: field >= seL4_VCPUReg_Num ->
+                // InvalidArgument(1); length < 1 -> TruncatedMessage.
                 if length < 1 { return Err(SE_TRUNCATED_MESSAGE); }
-                let field = get_arg(tid, 0) as u32;
-                let val = object::vcpu_vmread(vcpu_id, field as u64).ok_or(SE_ILLEGAL_OPERATION)?;
+                let field = get_arg(tid, 0);
+                if field >= 25 {
+                    error::set_invalid_argument(1);
+                    return Err(SE_INVALID_ARGUMENT);
+                }
+                let val = object::vcpu_read_reg(vcpu_id, field).ok_or(SE_ILLEGAL_OPERATION)?;
                 if is_call {
                     let t = sched::task_mut(tid);
                     regs::set_mr(&mut t.regs, 0, val);
@@ -2805,15 +3079,26 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
             }
             INV_ARMVCPUWRITEREG => {
                 if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
-                let field = get_arg(tid, 0) as u32;
+                let field = get_arg(tid, 0);
                 let val = get_arg(tid, 1);
-                if !object::vcpu_vmwrite(vcpu_id, field as u64, val) { return Err(SE_ILLEGAL_OPERATION); }
+                if field >= 25 {
+                    error::set_invalid_argument(1);
+                    return Err(SE_INVALID_ARGUMENT);
+                }
+                if !object::vcpu_write_reg(vcpu_id, field, val) { return Err(SE_ILLEGAL_OPERATION); }
             }
             INV_ARMVCPUINJECTIRQ => {
+                // seL4 aarch64: MR0 = vid | priority<<16 | group<<24 | index<<32
                 if length < 1 { return Err(SE_TRUNCATED_MESSAGE); }
-                let vec = get_arg(tid, 0) as u8;
+                let mr0 = get_arg(tid, 0);
                 let h = object::vcpu_handle(vcpu_id).ok_or(SE_ILLEGAL_OPERATION)?;
-                if !crate::vmm::inject_irq(h, vec) { return Err(SE_ILLEGAL_OPERATION); }
+                crate::vmm::inject_irq_mr0(h, mr0)?;
+            }
+            INV_ARMVCPUACKVPPI => {
+                if length < 1 { return Err(SE_TRUNCATED_MESSAGE); }
+                let irq = get_arg(tid, 0);
+                let h = object::vcpu_handle(vcpu_id).ok_or(SE_ILLEGAL_OPERATION)?;
+                crate::vmm::ack_vppi(h, irq)?;
             }
             _ => return Err(SE_ILLEGAL_OPERATION),
         }
@@ -2854,10 +3139,12 @@ fn decode_ept_invocation(a: &Args, cap: Cap, slot: cspace::SlotRef, length: u64)
                     error::set_invalid_capability(1);
                     SE_INVALID_CAPABILITY
                 })?;
-                let (table_id, level) = match cap.kind {
-                    ObjKind::EptPdpt(id) => (id, 1u64),
-                    ObjKind::EptPd(id) => (id, 2u64),
-                    ObjKind::EptPt(id) => (id, 3u64),
+                // seL4 decodeX86EPTInvocation dispatches on the invocation
+                // label; a label/table kind mismatch is IllegalOperation.
+                let (table_id, level) = match (label, cap.kind) {
+                    (INV_X86EPTPDPTMAP, ObjKind::EptPdpt(id)) => (id, 1u64),
+                    (INV_X86EPTPDMAP, ObjKind::EptPd(id)) => (id, 2u64),
+                    (INV_X86EPTPTMAP, ObjKind::EptPt(id)) => (id, 3u64),
                     _ => return Err(SE_ILLEGAL_OPERATION),
                 };
                 let table_pa = object::ept_table_pa(table_id).ok_or(SE_INVALID_CAPABILITY)?;
@@ -2879,10 +3166,16 @@ fn decode_ept_invocation(a: &Args, cap: Cap, slot: cspace::SlotRef, length: u64)
             }
             INV_X86EPTPDPTUNMAP | INV_X86EPTPDUNMAP | INV_X86EPTPTUNMAP => {
                 let cur = slot.cap(tid);
-                let (table_id, level) = match cur.kind {
-                    ObjKind::EptPdpt(id) => (id, 1u64),
-                    ObjKind::EptPd(id) => (id, 2u64),
-                    ObjKind::EptPt(id) => (id, 3u64),
+                // seL4 unmapEPT*: the cap must be the final capability
+                // (RevokeFirst otherwise), and the label must match the table.
+                if cap_has_children(cur.id) {
+                    error::set_revoke_first(0);
+                    return Err(SE_REVOKE_FIRST);
+                }
+                let (table_id, level) = match (label, cur.kind) {
+                    (INV_X86EPTPDPTUNMAP, ObjKind::EptPdpt(id)) => (id, 1u64),
+                    (INV_X86EPTPDUNMAP, ObjKind::EptPd(id)) => (id, 2u64),
+                    (INV_X86EPTPTUNMAP, ObjKind::EptPt(id)) => (id, 3u64),
                     _ => return Err(SE_ILLEGAL_OPERATION),
                 };
                 if !cur.mapped || cur.map_type != crate::cap::MAP_EPT {
@@ -2914,22 +3207,130 @@ fn decode_ept_invocation(a: &Args, cap: Cap, slot: cspace::SlotRef, length: u64)
     }
 }
 
-fn decode_iopagetable_invocation(a: &Args, length: u64) -> Result<(), u64> {
+fn decode_iopagetable_invocation(
+    a: &Args, io_id: u64, slot: cspace::SlotRef, length: u64,
+) -> Result<(), u64> {
     #[cfg(target_arch = "x86_64")]
     {
         use crate::abi::arch_labels::*;
+        let tid = a.tid;
         let label = a.label as u32;
-        if label == INV_X86IOPAGETABLEMAP || label == INV_X86IOPAGETABLEUNMAP {
-            if length < 2 && label == INV_X86IOPAGETABLEMAP { return Err(SE_TRUNCATED_MESSAGE); }
-            sched::task_mut(a.tid).state = sched::ST_RUNNABLE;
-            complete_invocation_success(a.tid, a.is_call);
-            return Ok(());
+        let mut cap = slot.cap(tid);
+        match label {
+            INV_X86IOPAGETABLEMAP => {
+                // seL4 decodeX86IOPTInvocation (Map): needs an IOSpace extra
+                // cap and an I/O address; that IOSpace must be assigned to a PCI
+                // device (rid != asidInvalid == 0) via its CapData.
+                if length < 1 || a.extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+                let ioaddr = get_arg(tid, 0) & !0xfff;
+                if cap.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+                let io_cap = a.extra.caps[0];
+                let io_id2 = match io_cap.kind {
+                    ObjKind::IOSpace(id) => id,
+                    _ => { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+                };
+                let rid = io_cap.mapped_asid as u16;
+                // seL4 master_iospace_cap has capPCIDevice == 0 (invalid) until
+                // CapData is applied (CNode_Mint/Mutate with IOSpace CapData:
+                // domainID in bits 32..47, bus/dev/fun in bits 48..63).
+                let domain_id = (io_cap.guard & 0xffff) as u16;
+                if rid == 0 {
+                    error::set_invalid_capability(0);
+                    return Err(SE_INVALID_CAPABILITY);
+                }
+                let root = object::iospace_root(io_id2).ok_or_else(|| {
+                    error::set_invalid_capability(0);
+                    SE_INVALID_CAPABILITY
+                })?;
+                let table_pa = object::iopt_pa(io_id).ok_or(SE_INVALID_CAPABILITY)?;
+                // First-level (context root) vs second-level entry.
+                let ctx = crate::vmm::iommu_context(root, rid);
+                let mapped_ctx = matches!(ctx, Some((true, _, _)));
+                if !mapped_ctx {
+                    if domain_id == 0 {
+                        error::set_invalid_capability(0);
+                        return Err(SE_INVALID_CAPABILITY);
+                    }
+                    // Install the first-level root in the device's context entry.
+                    if !crate::vmm::iommu_set_context(root, rid, true, table_pa, 2) {
+                        return Err(SE_NOT_ENOUGH_MEMORY);
+                    }
+                    cap.mapped = true;
+                    cap.map_type = crate::cap::MAP_IOSPACE;
+                    cap.mapped_asid = rid as u64;
+                    cap.mapped_vaddr = ioaddr;
+                    cap.radix = 0;
+                    cap.guard = io_id2;
+                    slot.set(tid, cap);
+                    object::iopt_set_ios(io_id, io_id2);
+                } else {
+                    // First-level root already installed: walk the second-level
+                    // tree. An empty slot takes the table; an occupied leaf
+                    // (or an occupied table slot at the leaf level) is DeleteFirst.
+                    let (_, asr, _aw) = ctx.unwrap();
+                    let level = match crate::vmm::iommu_insert_table(asr, ioaddr, table_pa) {
+                        Some(l) => l,
+                        None => {
+                            error::set_revoke_first(0);
+                            return Err(SE_DELETE_FIRST);
+                        }
+                    };
+                    cap.mapped = true;
+                    cap.map_type = crate::cap::MAP_IOSPACE;
+                    cap.mapped_asid = rid as u64;
+                    cap.mapped_vaddr = ioaddr;
+                    cap.radix = level;
+                    cap.guard = io_id2;
+                    slot.set(tid, cap);
+                    object::iopt_set_ios(io_id, io_id2);
+                }
+                sched::task_mut(tid).state = sched::ST_RUNNABLE;
+                complete_invocation_success(tid, a.is_call);
+                Ok(())
+            }
+            INV_X86IOPAGETABLEUNMAP => {
+                // seL4: only the final capability may unmap (RevokeFirst);
+                // then deleteIOPageTable and clearMemory the table page.
+                if cap_has_children(cap.id) {
+                    error::set_revoke_first(0);
+                    return Err(SE_REVOKE_FIRST);
+                }
+                let table_pa = object::iopt_pa(io_id);
+                if cap.mapped {
+                    let rid = cap.mapped_asid as u16;
+                    let ioaddr = cap.mapped_vaddr;
+                    let level = cap.radix;
+                    if let Some(ios_id) = object::idx(cap.guard).map(|_| cap.guard) {
+                        if let Some(root) = object::iospace_root(ios_id) {
+                            if level == 0 {
+                                let _ = crate::vmm::iommu_clear_context_root(root, rid, table_pa.unwrap_or(0));
+                            } else if let Some((_, asr, _)) = crate::vmm::iommu_context(root, rid) {
+                                let _ = crate::vmm::iommu_clear_iopt_leaf(asr, ioaddr, table_pa.unwrap_or(0));
+                            }
+                        }
+                    }
+                    if let Some(pa) = table_pa {
+                        unsafe { core::ptr::write_bytes(pa as *mut u8, 0, 4096) };
+                    }
+                    cap.mapped = false;
+                    cap.map_type = crate::cap::MAP_NONE;
+                    cap.mapped_asid = 0;
+                    cap.mapped_vaddr = 0;
+                    cap.radix = 0;
+                    cap.guard = 0;
+                    slot.set(tid, cap);
+                    object::iopt_set_ios(io_id, 0);
+                }
+                sched::task_mut(tid).state = sched::ST_RUNNABLE;
+                complete_invocation_success(tid, a.is_call);
+                Ok(())
+            }
+            _ => Err(SE_ILLEGAL_OPERATION),
         }
-        Err(SE_ILLEGAL_OPERATION)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (a, length);
+        let _ = (a, io_id, slot, length);
         Err(SE_ILLEGAL_OPERATION)
     }
 }
@@ -2941,15 +3342,24 @@ fn decode_ioport_control_invocation(a: &Args, length: u64) -> Result<(), u64> {
         if a.label as u32 != crate::abi::arch_labels::INV_X86IOPORTCONTROLISSUE { return Err(SE_ILLEGAL_OPERATION); }
         if length < 4 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
         let tid = a.tid;
-        let first_port = get_arg(tid, 0);
-        let last_port = get_arg(tid, 1);
+        // seL4 decodeX86PortControlInvocation: ports are masked to 16 bits.
+        let first_port = get_arg(tid, 0) & 0xffff;
+        let last_port = get_arg(tid, 1) & 0xffff;
         let index = get_arg(tid, 2);
         let depth = get_arg(tid, 3);
-        if first_port > last_port { error::set_range_error(first_port, last_port); return Err(SE_RANGE_ERROR); }
+        if last_port < first_port {
+            error::set_invalid_argument(1);
+            return Err(SE_INVALID_ARGUMENT);
+        }
+        if !object::ioport_range_free(first_port, last_port) {
+            error::set_revoke_first(0);
+            return Err(SE_REVOKE_FIRST);
+        }
         let root = extra.caps[0];
         let dest = cspace::lookup_target_slot(tid, root, index, depth)?;
         if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
         let pid = object::create_ioport(first_port, last_port).ok_or(SE_NOT_ENOUGH_MEMORY)?;
+        object::ioport_set_range(first_port, last_port, true);
         dest.set(tid, Cap::new(ObjKind::IoPort(pid), Rights::ALL, 0));
         sched::task_mut(tid).state = sched::ST_RUNNABLE;
         complete_invocation_success(tid, a.is_call);
@@ -2962,16 +3372,31 @@ fn decode_ioport_control_invocation(a: &Args, length: u64) -> Result<(), u64> {
     }
 }
 
-fn decode_ioport_invocation(a: &Args, length: u64) -> Result<(), u64> {
+fn decode_ioport_invocation(a: &Args, io_id: u64, length: u64) -> Result<(), u64> {
     #[cfg(target_arch = "x86_64")]
     {
         use crate::abi::arch_labels::*;
         let tid = a.tid;
         let label = a.label as u32;
+        // seL4 ensurePortOperationAllowed: every operation width must lie in
+        // the IOPort capability's [first, last] range (IllegalOperation).
+        let allowed = |port: u64, size: u64| -> Result<(), u64> {
+            if object::ioport_operation_allowed(io_id, port, size) {
+                Ok(())
+            } else {
+                Err(SE_ILLEGAL_OPERATION)
+            }
+        };
         match label {
             INV_X86IOPORTIN8 | INV_X86IOPORTIN16 | INV_X86IOPORTIN32 => {
                 if length < 1 { return Err(SE_TRUNCATED_MESSAGE); }
                 let port = (get_arg(tid, 0) & 0xffff) as u16;
+                let size = match label {
+                    INV_X86IOPORTIN8 => 1u64,
+                    INV_X86IOPORTIN16 => 2,
+                    _ => 4,
+                };
+                allowed(port as u64, size)?;
                 let val = unsafe {
                     match label {
                         INV_X86IOPORTIN8 => { let v: u8; core::arch::asm!("in al, dx", out("al") v, in("dx") port, options(nomem, nostack)); v as u64 }
@@ -2979,17 +3404,25 @@ fn decode_ioport_invocation(a: &Args, length: u64) -> Result<(), u64> {
                         _ => { let v: u32; core::arch::asm!("in eax, dx", out("eax") v, in("dx") port, options(nomem, nostack)); v as u64 }
                     }
                 };
-                let t = sched::task_mut(tid);
-                regs::set_mr(&mut t.regs, 0, val);
-                regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
-                regs::set(&mut t.regs, regs::BADGE_REG, 0);
-                t.state = sched::ST_RUNNABLE;
+                if a.is_call {
+                    let t = sched::task_mut(tid);
+                    regs::set_mr(&mut t.regs, 0, val);
+                    regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
+                    regs::set(&mut t.regs, regs::BADGE_REG, 0);
+                    t.state = sched::ST_RESTART;
+                }
                 Ok(())
             }
             INV_X86IOPORTOUT8 | INV_X86IOPORTOUT16 | INV_X86IOPORTOUT32 => {
                 if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
                 let port = (get_arg(tid, 0) & 0xffff) as u16;
                 let data = get_arg(tid, 1);
+                let size = match label {
+                    INV_X86IOPORTOUT8 => 1u64,
+                    INV_X86IOPORTOUT16 => 2,
+                    _ => 4,
+                };
+                allowed(port as u64, size)?;
                 unsafe {
                     match label {
                         INV_X86IOPORTOUT8 => core::arch::asm!("out dx, al", in("dx") port, in("al") data as u8, options(nomem, nostack)),
@@ -3006,7 +3439,7 @@ fn decode_ioport_invocation(a: &Args, length: u64) -> Result<(), u64> {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (a, length);
+        let _ = (a, io_id, length);
         Err(SE_ILLEGAL_OPERATION)
     }
 }
@@ -3027,8 +3460,10 @@ pub fn timeout_fault_pub(tid: usize, badge: u64) {
     let cap = t.timeout_cap;
     if let ObjKind::Endpoint(ep_id) = cap.kind {
         if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
+            // seL4 handleTimeout -> sendFaultIPC(..., can_donate=false) with
+            // the same do_call=false fault path (A31).
             let can_donate = false;
-            sched::send_ipc(true, true, cap.badge, cap.can_grant(), cap.can_grant_reply(),
+            sched::send_ipc(true, false, cap.badge, cap.can_grant(), cap.can_grant_reply(),
                             can_donate, tid, ep_id);
             return;
         }

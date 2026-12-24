@@ -296,8 +296,13 @@ pub unsafe fn init_syscall_msrs(entry: u64) {
     cur |= 1; // SCE
     asm!("wrmsr", in("ecx") 0xC0000080u32, in("eax") cur as u32, in("edx") (cur >> 32) as u32, options(nostack));
 
-    // STAR = (SYSRET basis 0x10 << 48) | (SYSCALL basis 0x08 << 32)
-    let star: u64 = (0x10u64 << 48) | (0x08u64 << 32);
+    // STAR = (SYSRET basis 0x13 << 48) | (SYSCALL basis 0x08 << 32)
+    // SYSRET (REX.W) loads CS = basis+16, SS = basis+8. AMD does NOT force RPL3
+    // on SS (Intel does), so the basis must itself carry the RPL3 bits:
+    // 0x13 + 16 = 0x23 (UCODE|3) and 0x13 + 8 = 0x1b (UDATA|3). Using 0x10
+    // loads SS=0x18 (RPL0) on AMD, and the next interrupt's iretq to CPL3
+    // then faults with #GP(err=0x18).
+    let star: u64 = (0x13u64 << 48) | (0x08u64 << 32);
     asm!("wrmsr", in("ecx") 0xC0000081u32, in("eax") star as u32, in("edx") (star >> 32) as u32, options(nostack));
     // LSTAR = entry RIP
     asm!("wrmsr", in("ecx") 0xC0000082u32, in("eax") entry as u32, in("edx") (entry >> 32) as u32, options(nostack));

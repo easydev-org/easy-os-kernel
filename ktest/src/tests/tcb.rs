@@ -89,9 +89,11 @@ pub(crate) unsafe fn run() {
     check(!is_err(auth), "tcb_self_auth_tcb");
     let r = invoke_caps(auth, INV_TCBSETMCPRIORITY, &[255], &[SELF_TCB]);
     check(r == 0, "tcb_self_auth_mcp");
-    let r = invoke_caps(SELF_TCB, INV_TCBSETPRIORITY, &[10], &[auth]);
+    // Keep the lowered value above every other runnable thread (<= 100) so a
+    // timer preemption between these syscalls cannot starve the root task.
+    let r = invoke_caps(SELF_TCB, INV_TCBSETPRIORITY, &[200], &[auth]);
     check(r == 0, "tcb_set_priority_self_ok");
-    let r = invoke_caps(SELF_TCB, INV_TCBSETMCPRIORITY, &[10], &[auth]);
+    let r = invoke_caps(SELF_TCB, INV_TCBSETMCPRIORITY, &[200], &[auth]);
     check(r == 0, "tcb_set_mcp_self_ok");
     // Above the authority MCP -> RangeError.
     let r = invoke_caps(SELF_TCB, INV_TCBSETPRIORITY, &[255], &[SELF_TCB]);

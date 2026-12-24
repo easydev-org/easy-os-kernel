@@ -277,8 +277,12 @@ pub(crate) fn do_ipc_transfer(sender: usize, ep_id: Option<u64>, badge: u64, can
                         if s.is_empty(receiver) { dest = Some(s); }
                     }
                 }
+                // seL4 transferCaps: count only caps actually transferred
+                // (unwrapped badge or installed derived cap); stop on a null /
+                // underivable cap (A35).
                 for i in 0..x.n {
                     let cap = x.caps[i];
+                    if cap.is_null() { break; }
                     if let Some(ep) = ep_id {
                         if let ObjKind::Endpoint(eid) = cap.kind {
                             if eid == ep {
@@ -291,7 +295,7 @@ pub(crate) fn do_ipc_transfer(sender: usize, ep_id: Option<u64>, badge: u64, can
                     }
                     if let Some(s) = dest {
                         let nc = cspace::derive_cap(cap, cap.rights, None, cap.id);
-                        if s.set(receiver, nc) {
+                        if !nc.is_null() && s.set(receiver, nc) {
                             installed_slot = Some(s.index);
                             extra_caps_count = (i + 1) as u64;
                             dest = None;
@@ -450,7 +454,14 @@ pub(crate) fn handle_fault_reply(receiver: usize, sender: usize) -> bool {
             copy_fault_reply_mrs(sender, receiver, &regs::EXCEPTION_MSG_CTX, n);
             label == 0
         }
-        FAULT_TIMEOUT => label == 0,
+        FAULT_TIMEOUT => {
+            // seL4 api/faults.c: copyMRsFaultReply(MessageID_TimeoutReply,
+            // min(length, n_timeoutMessage)) restores the timed-out thread's
+            // register context from the timeout handler's reply.
+            let n = length.min(regs::N_TIMEOUT_MSG);
+            copy_fault_reply_ctx(sender, receiver, n);
+            label == 0
+        }
         _ => true,
     }
 }
@@ -458,7 +469,7 @@ pub(crate) fn handle_fault_reply(receiver: usize, sender: usize) -> bool {
 fn copy_fault_reply_mrs(sender: usize, receiver: usize, map: &[i32], n: usize) {
     let st = task_ref(sender);
     let mut vals = [0u64; 32];
-    let mut cnt = n.min(32);
+    let cnt = n.min(32);
     for i in 0..cnt {
         if i < MR_COUNT {
             vals[i] = regs::get_mr(&st.regs, i);
@@ -470,9 +481,34 @@ fn copy_fault_reply_mrs(sender: usize, receiver: usize, map: &[i32], n: usize) {
     for i in 0..cnt {
         let r = map.get(i).copied().unwrap_or(-1);
         if r >= 0 && (r as usize) < rt.regs.len() {
+            // Frame/general register: write the trap frame word directly.
             rt.regs[r as usize] = vals[i];
+        } else if r == regs::TLS_BASE {
+            rt.tls_base = vals[i];
         }
     }
+}
+
+/// seL4 `copyMRsFaultReply(msgID=TimeoutReply)`: copy the first `n` context
+/// registers (frameRegisters ++ gpRegisters) from the reply into the timed-out
+/// thread's saved context.
+fn copy_fault_reply_ctx(sender: usize, receiver: usize, n: usize) {
+    let st = task_ref(sender);
+    let mut vals = [0u64; 64];
+    let mut cnt = n.min(regs::N_CTX).min(64);
+    for i in 0..cnt {
+        if i < MR_COUNT {
+            vals[i] = regs::get_mr(&st.regs, i);
+        } else if ipc_buf::has(st) {
+            vals[i] = ipc_buf::read(st, IPC_W_MSG + i);
+        }
+    }
+    let rt = task_mut(receiver);
+    for i in 0..cnt {
+        let v = vals[i];
+        regs::ctx_set(&mut rt.regs, &mut rt.tls_base, i, v);
+    }
+    rt.regs_valid = true;
     let _ = &mut cnt;
 }
 
@@ -492,7 +528,10 @@ pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
             let sender_fault = task_ref(thread).fault.ty;
             if do_call || sender_fault != FAULT_NULL {
                 if (can_grant || can_grant_reply) && reply_obj != 0 {
-                    crate::object::reply_obj_set(reply_obj, thread as i32, task_ref(thread).call_seq);
+                    // seL4: each blocking Call gets a fresh call sequence so a
+                    // stale/reused reply object can never match (A33).
+                    let seq = { let t = task_mut(thread); t.call_seq = t.call_seq.wrapping_add(1); t.call_seq };
+                    crate::object::reply_obj_set(reply_obj, thread as i32, seq);
                     let ct = task_mut(thread);
                     // Nested Call: remember the reply object this thread was
                     // holding for its own caller, restore it when we resume.
@@ -545,6 +584,19 @@ pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
 
 /// seL4 `receiveIPC` for an Endpoint capability.
 pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_obj: u64) {
+    // seL4 receiveIPC (MCS): an unexecuted reply object owned by another TCB
+    // is cancelled before the receive proceeds (reply_tcb != NULL && != thread
+    // -> cancelIPC(reply_tcb)).
+    if reply_obj != 0 {
+        if let Some((caller, _)) = crate::object::reply_obj_info(reply_obj) {
+            if caller >= 0 && caller as usize != thread {
+                let c = caller as usize;
+                if valid_tid(c) && task_ref(c).state == ST_BLOCKED && task_ref(c).blk_kind == BLK_REPLY {
+                    let _ = crate::sched::kill_task(c);
+                }
+            }
+        }
+    }
     // Check for a pending signal on the thread's bound notification.
     let ntfn = task_ref(thread).bound_ntfn;
     if ntfn != 0 && crate::object::notification_state(ntfn) == crate::object::NTFN_ACTIVE {
@@ -573,7 +625,8 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
                         if prev_r != 0 { crate::object::reply_chain_push(prev_r, reply_obj); }
                         st.saved_reply_obj = prev_r;
                         st.pending_reply_obj = reply_obj;
-                        crate::object::reply_obj_set(reply_obj, sender as i32, st.call_seq);
+                        let seq = { let t = task_mut(sender); t.call_seq = t.call_seq.wrapping_add(1); t.call_seq };
+                        crate::object::reply_obj_set(reply_obj, sender as i32, seq);
                         st.state = ST_BLOCKED;
                         st.blk_kind = BLK_REPLY;
                         if task_ref(sender).sc_obj != 0 && task_ref(thread).sc_obj == 0 {
@@ -598,6 +651,13 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
             return;
         }
         if is_blocking {
+            // seL4 receiveIPC (MCS): if this is a blocking receive and we had no
+            // pending notification, return any SC donated through the thread's
+            // bound notification so the thread can passively wait for donations
+            // from endpoint callers (maybeReturnSchedContext) (A33).
+            if ntfn != 0 && task_ref(thread).sc_donated_from >= 0 {
+                let _ = return_donated_sc_locked(thread);
+            }
             let t = task_mut(thread);
             t.state = ST_BLOCKED;
             t.blk_kind = BLK_RECV;
@@ -666,12 +726,13 @@ pub(crate) fn reply_from_kernel_error(tid: usize) {
         SE_RANGE_ERROR => { set_mr(t, 0, e.range_error_min); set_mr(t, 1, e.range_error_max); }
         SE_ALIGNMENT_ERROR => {}
         SE_FAILED_LOOKUP => {
-            set_mr(t, 0, if e.failed_lookup_was_source { 1 } else { 0 });
-            set_mr(t, 1, lf.ty + 1);
+            // seL4 replyFromKernel_error: setMRs_lookup_failure(offset=0):
+            // MR0 = lufType + 1, then bitsLeft / bitsFound / guardFound.
+            set_mr(t, 0, lf.ty + 1);
             match lf.ty {
-                LUF_MISSING_CAPABILITY => set_mr(t, 2, lf.bits_left),
-                LUF_DEPTH_MISMATCH => { set_mr(t, 2, lf.bits_left); set_mr(t, 3, lf.bits_found); }
-                LUF_GUARD_MISMATCH => { set_mr(t, 2, lf.bits_left); set_mr(t, 3, lf.guard_found); set_mr(t, 4, lf.bits_found); }
+                LUF_MISSING_CAPABILITY => set_mr(t, 1, lf.bits_left),
+                LUF_DEPTH_MISMATCH => { set_mr(t, 1, lf.bits_left); set_mr(t, 2, lf.bits_found); }
+                LUF_GUARD_MISMATCH => { set_mr(t, 1, lf.bits_left); set_mr(t, 2, lf.guard_found); set_mr(t, 3, lf.bits_found); }
                 _ => {}
             }
         }

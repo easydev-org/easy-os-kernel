@@ -93,7 +93,7 @@ pub fn arch_object_size_bits(new_type: u64, _user_obj_size: u64) -> Option<u32> 
             OT_X86_PAGE_TABLE => PAGE_TABLE_BITS,
             OT_X86_PAGE_DIRECTORY => PAGE_TABLE_BITS,
             OT_X86_IO_PAGE_TABLE => PAGE_TABLE_BITS,
-            OT_X86_VCPU => 12,
+            OT_X86_VCPU => 14,
             OT_X86_EPT_PML4 | OT_X86_EPT_PDPT | OT_X86_EPT_PD | OT_X86_EPT_PT => PAGE_TABLE_BITS,
             _ => return None,
         };
@@ -149,19 +149,19 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                 }
                 OT_X86_PAGE_TABLE => {
                     let mut e = init_entry(ObjType::PageTable, base, 0, true);
-                    e.frame_size = 0x100 | 3;
+                    e.frame_size = 3;
                     let id = take_slot(e)?;
                     return Some((id, ObjKind::PageTable(id)));
                 }
                 OT_X86_PAGE_DIRECTORY => {
                     let mut e = init_entry(ObjType::PageTable, base, 0, true);
-                    e.frame_size = 0x100 | 2;
+                    e.frame_size = 2;
                     let id = take_slot(e)?;
                     return Some((id, ObjKind::PageTable(id)));
                 }
                 OT_X86_PDPT => {
                     let mut e = init_entry(ObjType::PageTable, base, 0, true);
-                    e.frame_size = 0x100 | 1;
+                    e.frame_size = 1;
                     let id = take_slot(e)?;
                     return Some((id, ObjKind::PageTable(id)));
                 }
@@ -177,55 +177,45 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                 }
                 OT_X86_VCPU => {
                     // seL4 Arch_createObject(seL4_X86_VCPUObject): the VCPU
-                    // object creation initialises the VMCS/VMXON state via
-                    // vmm::create(). If hardware virtualization is unavailable
-                    // the object still exists but its handle is 0 (invocations
-                    // return IllegalOperation).
+                    // object lives in 2^14 bytes carved from the untyped. The
+                    // architectural state handle is created lazily by vmm.
                     let h = crate::vmm::create().unwrap_or(0);
                     let mut e = init_entry(ObjType::Vcpu, base, 0, true);
-                    e.frame_size = 4096;
+                    e.frame_size = 1 << 14;
                     e.mmio_base = h;
                     let id = take_slot(e)?;
                     return Some((id, ObjKind::Vcpu(id)));
                 }
                 OT_X86_EPT_PML4 => {
                     // seL4 Arch_createObject(seL4_X86_EPTPML4Object): the EPT
-                    // PML4 object owns a fresh zeroed EPT root page.
-                    let root = crate::vmm::ept_create()?;
+                    // PML4 table page is the object's own untyped memory (already
+                    // zeroed by Untyped_Retype), not a PMM allocation.
                     let mut e = init_entry(ObjType::EptPml4, base, 0, true);
-                    e.frame = root; e.frame_size = 4096;
+                    e.frame = base; e.frame_size = 4096;
                     let id = take_slot(e)?;
                     return Some((id, ObjKind::EptPml4(id)));
                 }
                 OT_X86_EPT_PDPT => {
-                    let page = pmm::alloc_frame()?;
-                    unsafe { core::ptr::write_bytes(page as *mut u8, 0, 4096) };
                     let mut e = init_entry(ObjType::EptPdpt, base, 0, true);
-                    e.frame = page; e.frame_size = 4096;
+                    e.frame = base; e.frame_size = 4096;
                     let id = take_slot(e)?;
                     return Some((id, ObjKind::EptPdpt(id)));
                 }
                 OT_X86_EPT_PD => {
-                    let page = pmm::alloc_frame()?;
-                    unsafe { core::ptr::write_bytes(page as *mut u8, 0, 4096) };
                     let mut e = init_entry(ObjType::EptPd, base, 0, true);
-                    e.frame = page; e.frame_size = 4096;
+                    e.frame = base; e.frame_size = 4096;
                     let id = take_slot(e)?;
                     return Some((id, ObjKind::EptPd(id)));
                 }
                 OT_X86_EPT_PT => {
-                    let page = pmm::alloc_frame()?;
-                    unsafe { core::ptr::write_bytes(page as *mut u8, 0, 4096) };
                     let mut e = init_entry(ObjType::EptPt, base, 0, true);
-                    e.frame = page; e.frame_size = 4096;
+                    e.frame = base; e.frame_size = 4096;
                     let id = take_slot(e)?;
                     return Some((id, ObjKind::EptPt(id)));
                 }
                 OT_X86_IO_PAGE_TABLE => {
-                    let page = pmm::alloc_frame()?;
-                    unsafe { core::ptr::write_bytes(page as *mut u8, 0, 4096) };
                     let mut e = init_entry(ObjType::IoPageTable, base, 0, true);
-                    e.frame = page; e.frame_size = 4096;
+                    e.frame = base; e.frame_size = 4096;
                     let id = take_slot(e)?;
                     return Some((id, ObjKind::IoPageTable(id)));
                 }
@@ -242,7 +232,7 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                 }
                 OT_ARM_PAGE_TABLE => {
                     let mut e = init_entry(ObjType::PageTable, base, 0, true);
-                    e.frame_size = 0x100 | 3;
+                    e.frame_size = 3;
                     let id = take_slot(e)?;
                     return Some((id, ObjKind::PageTable(id)));
                 }
@@ -290,7 +280,7 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                         return Some((id, ObjKind::VSpace(id)));
                     }
                     let mut e = init_entry(ObjType::PageTable, base, 0, true);
-                    e.frame_size = 0x100 | 3;
+                    e.frame_size = 3;
                     let id = take_slot(e)?;
                     return Some((id, ObjKind::PageTable(id)));
                 }
@@ -444,20 +434,31 @@ pub fn init_boot_untyped(pages: usize) {
     }
 }
 
+/// seL4 `cteRevoke` on an untyped: delete every descendant object carved from
+/// this untyped region (including child untyped caps nested inside it, and
+/// their descendants). No artificial cap: the revoke runs to completion.
 pub fn untyped_revoke(untyped_id: u64) -> usize {
     let (base, len) = match untyped_info(untyped_id) { Some(v) => v, None => return 0 };
+    let self_idx = idx(untyped_id);
     let mut total = 0usize;
     loop {
         let mut victims = alloc::vec::Vec::new();
         for i in 0..objs().len() {
+            if Some(i) == self_idx { continue; }
             let e = &(*objs())[i];
             if !e.live || !e.from_untyped || e.frame == 0 { continue; }
-            if e.ty == ObjType::Untyped { continue; }
-            if e.frame >= base && e.frame < base + len { victims.push(OBJ_ID_BASE + (i as u64) + 1); }
+            if e.frame >= base && e.frame < base + len {
+                victims.push(OBJ_ID_BASE + (i as u64) + 1);
+            }
         }
         if victims.is_empty() { break; }
-        for id in victims { let _ = destroy(id); total += 1; }
-        if total > 1024 { break; }
+        let mut destroyed = 0usize;
+        for id in victims {
+            let n = destroy(id);
+            if n > 0 { destroyed += 1; }
+            total += 1;
+        }
+        if destroyed == 0 { break; }
     }
     total
 }

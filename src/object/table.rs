@@ -106,12 +106,24 @@ pub(crate) struct Entry {
     /// IRQ handler: IOAPIC index and pin (255 = no IOAPIC mapping, e.g. MSI).
     pub(crate) irq_ioapic: u8,
     pub(crate) irq_pin: u8,
+    /// IRQ handler: level/edge trigger configuration (ARM/riscv issue).
+    pub(crate) irq_trigger: bool,
+    /// IRQ handler: MSI PCI bus/dev/func + handle (seL4 x86_irq_state_irq_msi).
+    pub(crate) irq_bus: u8,
+    pub(crate) irq_dev: u8,
+    pub(crate) irq_func: u8,
+    pub(crate) irq_handle: u8,
     /// EPT table objects: parent EPT PML4 object id and mapped GPA (0 = unmapped).
     pub(crate) ept_parent: u64,
     pub(crate) ept_gpa: u64,
     /// TCB: bound VCPU object id and EPT root object id (TCB_SetEPTRoot).
     pub(crate) tcb_vcpu: u64,
     pub(crate) tcb_ept: u64,
+    /// Explicit PageTable object mapping: parent VSpace object id + VA.
+    pub(crate) pt_parent_vspace: u64,
+    pub(crate) pt_mapped_addr: u64,
+    /// IOPageTable object: IOSpace object id it is mapped under.
+    pub(crate) iopt_ios: u64,
     /// TCB debug name (`seL4_DebugNameThread`).
     pub(crate) tcb_name: [u8; 16],
 }
@@ -154,9 +166,9 @@ pub(crate) const DEAD: Entry = Entry {
     frame_refs: 0, frame_size: 0, is_device: false, reply_to: -1, reply_seq: 0,
     reply_can_grant: false, reply_prev: 0, reply_next: 0, cnode: core::ptr::null_mut(), badge: 0, ntfn_sc: 0,
     ntfn_state: 0, ntfn_q: crate::sched::WaitQ::new(),
-    asid_base: 0, asid_used: 0, irq_active: false, irq_ioapic: 255, irq_pin: 255,
+    asid_base: 0, asid_used: 0, irq_active: false, irq_ioapic: 255, irq_pin: 255, irq_trigger: false, irq_bus: 0, irq_dev: 0, irq_func: 0, irq_handle: 0,
     ept_parent: 0, ept_gpa: 0,
-    tcb_vcpu: 0, tcb_ept: 0, tcb_name: [0; 16],
+    tcb_vcpu: 0, tcb_ept: 0, pt_parent_vspace: 0, pt_mapped_addr: 0, iopt_ios: 0, tcb_name: [0; 16],
 };
 
 pub(crate) static OBJS: SyncCell<Option<alloc::vec::Vec<Entry>>> = SyncCell::new(None);
@@ -311,6 +323,20 @@ fn alloc_slot(ty: ObjType, mut init: impl FnMut(&mut Entry)) -> Option<u64> {
         }
     }
     None
+}
+
+/// Create a Frame object backed by an already-owned physical page `pa`
+/// (seL4 boot: the frame is carved from existing memory without allocating a
+/// new PMM page). `from_untyped` marks kernel-owned boot memory that must not
+/// be returned to the PMM on destroy. Avoids the PMM page leak of calling
+/// `create(Frame)` and overwriting `e.frame` (A43/A44/B6).
+pub fn create_frame_at(pa: u64, size: u64, from_untyped: bool) -> Option<u64> {
+    let _bkl = crate::sync::BKL.lock();
+    alloc_slot(ObjType::Frame, |e| {
+        e.frame = pa;
+        e.frame_size = size;
+        e.from_untyped = from_untyped;
+    })
 }
 
 /// Create a new object of `ty`; returns its object id.

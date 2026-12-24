@@ -58,3 +58,17 @@ pub fn complete(src: u32) {
     unsafe { core::ptr::write_volatile(claim_addr(c) as *mut u32, src) }
 }
 
+
+/// Disable source `src` for the current hart (seL4 IRQ clear/unroute).
+pub fn disable(src: u32) {
+    if src == 0 || src >= 1024 { return; }
+    let c = crate::arch::riscv64::smp::this_cpu();
+    unsafe {
+        let eb = enable_base(c) as *mut u32;
+        let word = (src / 32) as usize;
+        let bit = 1u32 << (src % 32);
+        let cur = core::ptr::read_volatile(eb.add(word));
+        core::ptr::write_volatile(eb.add(word), cur & !bit);
+        core::arch::asm!("fence iorw, iorw", options(nomem, nostack));
+    }
+}

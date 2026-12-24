@@ -34,13 +34,16 @@ pub extern "C" fn sum_server(_arg: u64) -> ! {
     }
 }
 
+static mut NOTIF_BADGE: u64 = 0;
+static mut NOTIF_DONE: u64 = 0;
+
 // Thread that waits on a notification.
 #[no_mangle]
 pub extern "C" fn notif_waiter(_arg: u64) -> ! {
     unsafe {
         let _tag = recv_msg(302);
-        SHARED_BUF[6] = LAST_CAP; // badge register
-        SHARED_BUF[7] = 1;
+        core::ptr::write_volatile(&raw mut NOTIF_BADGE, LAST_CAP); // badge register
+        core::ptr::write_volatile(&raw mut NOTIF_DONE, 1);
         loop { sys_yield(); }
     }
 }
@@ -105,8 +108,13 @@ pub(crate) unsafe fn run() {
     check(!is_err(nfb), "ipc_ntfn_badge_mint");
     let _ = send_msg(nfb, 0, &[0x55], &[]);
     let mut spins = 0u64;
-    while SHARED_BUF[7] == 0 && spins < 1_000_000 { sys_yield(); spins += 1; }
-    check(SHARED_BUF[7] == 1 && SHARED_BUF[6] == 0xCAFE, "ipc_ntfn_badge_delivered");
+    while core::ptr::read_volatile(&raw const NOTIF_DONE) == 0 && spins < 1_000_000 { sys_yield(); spins += 1; }
+    check(core::ptr::read_volatile(&raw const NOTIF_DONE) == 1
+          && core::ptr::read_volatile(&raw const NOTIF_BADGE) == 0xCAFE,
+          "ipc_ntfn_badge_delivered");
+    // Stop the priority-255 waiter loop so later tests that temporarily lower
+    // the root task's priority cannot be starved on slow TCG architectures.
+    let _ = thread_suspend(tw);
 
     // 4b) TCB_Resume on a thread blocked on receive cancels the IPC and makes
     // it runnable again (seL4 restart()).

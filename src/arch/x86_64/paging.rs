@@ -947,11 +947,17 @@ pub fn free_user_space(pml4: u64) {
                             pmm::free_frame(frame);
                         }
                     }
-                    pmm::free_meta_or_frame(pt as u64);
+                    if !crate::object::pagetable_is_untyped_page(pt as u64) {
+                        pmm::free_meta_or_frame(pt as u64);
+                    }
                 }
-                pmm::free_meta_or_frame(pd as u64);
+                if !crate::object::pagetable_is_untyped_page(pd as u64) {
+                    pmm::free_meta_or_frame(pd as u64);
+                }
             }
-            pmm::free_meta_or_frame(pdpt as u64);
+            if !crate::object::pagetable_is_untyped_page(pdpt as u64) {
+                pmm::free_meta_or_frame(pdpt as u64);
+            }
         }
         pmm::free_meta_or_frame(pml4);
     }

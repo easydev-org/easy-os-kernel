@@ -3,12 +3,34 @@
 use crate::*;
 
 pub(crate) unsafe fn run() {
-    // IRQControl_Get: create an IRQHandler for an unused IRQ line.
+    // IRQControl issue: create an IRQHandler for an unused IRQ line.
     let dest = free_slot_from(64);
-    let r = invoke_caps(IRQCONTROL_SLOT, INV_IRQISSUEIRQHANDLER,
-        &[5, dest, ROOT_DEPTH], &[SELF_CNODE]);
+    #[cfg(target_arch = "x86_64")]
+    let r = invoke_caps(IRQCONTROL_SLOT, 63,
+        &[dest, ROOT_DEPTH, 0, 5, 1, 0, 4], &[SELF_CNODE]);
+    #[cfg(target_arch = "aarch64")]
+    let r = invoke_caps(IRQCONTROL_SLOT, al::ARM_IRQ_ISSUE_TRIGGER,
+        &[50, 1, dest, ROOT_DEPTH], &[SELF_CNODE]);
+    #[cfg(target_arch = "riscv64")]
+    let r = invoke_caps(IRQCONTROL_SLOT, al::RISCV_IRQ_ISSUE_TRIGGER,
+        &[50, 1, dest, ROOT_DEPTH], &[SELF_CNODE]);
     check(r == 0, "virt_irq_get");
-    mark_slot(dest);
+    if r == 0 { mark_slot(dest); }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Legacy IRQIssueIRQHandler is unavailable under the IOAPIC controller.
+        let r = invoke_caps(IRQCONTROL_SLOT, INV_IRQISSUEIRQHANDLER,
+            &[5, dest, ROOT_DEPTH], &[SELF_CNODE]);
+        check(r == SE_ILLEGAL_OPERATION, "virt_irq_get_legacy_ioapic_illegal");
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // PPI (< 32) requires TriggerCore; Trigger rejects it.
+        let d_ppi = free_slot_from(64);
+        let r = invoke_caps(IRQCONTROL_SLOT, al::ARM_IRQ_ISSUE_TRIGGER,
+            &[26, 1, d_ppi, ROOT_DEPTH], &[SELF_CNODE]);
+        check(r == SE_ILLEGAL_OPERATION, "virt_irq_trigger_ppi_rejected");
+    }
     // Set / clear the IRQ handler's notification.
     let nf = make_notification();
     check(!is_err(nf), "virt_irq_ntfn_create");
@@ -199,9 +221,27 @@ pub(crate) unsafe fn run_vtx() {
         let _ = invoke_caps(vcpu, X86_VCPU_SET_TCB, &[], &[tcb]);
     }
 
-    // 5) IOMMU I/O page table object type can be retyped.
+    // 5) IOMMU I/O page table object type can be retyped; Map/Unmap have the
+    //    real seL4 decode checks (not an empty success).
     let iopt = retype(ut, OT_X86_IO_PAGE_TABLE, 12, 1);
     check(!is_err(iopt), "vtx_io_page_table_retype");
+    if !is_err(iopt) {
+        // Map without an extra cap / args -> TruncatedMessage.
+        let r = invoke_caps(iopt, X86_IOPAGETABLE_MAP, &[0x1000], &[]);
+        check(r == SE_TRUNCATED_MESSAGE, "vtx_iopt_map_truncated");
+        // Map with a wrong-type extra cap -> InvalidCapability(0).
+        let r = invoke_caps(iopt, X86_IOPAGETABLE_MAP, &[0x1000], &[ep_dummy()]);
+        check(r == SE_INVALID_CAPABILITY, "vtx_iopt_map_bad_iospace");
+        // Unmap on an unmapped table: succeeds, leaves the cap unmapped.
+        let r = invoke0(iopt, X86_IOPAGETABLE_UNMAP);
+        check(r == 0, "vtx_iopt_unmap_unmapped");
+        // Unmap with a derived copy alive -> RevokeFirst (final cap required).
+        let iopt_copy = cap_copy(iopt, ALL_RIGHTS);
+        check(!is_err(iopt_copy), "vtx_iopt_copy");
+        let r = invoke0(iopt, X86_IOPAGETABLE_UNMAP);
+        check(r == SE_REVOKE_FIRST, "vtx_iopt_unmap_nonfinal_revoke_first");
+        let _ = cap_delete(iopt_copy);
+    }
 
     // 5b) EPT PDPT/PD/PT table objects: retype and map a PDPT into the EPT PML4
     //     at GPA 0 (the PML4 index 0 covers 512 GiB, naturally aligned).
@@ -268,54 +308,79 @@ pub(crate) unsafe fn run_vtx() {
     //     libsel4 layout: [index, depth, ioapic/pci_bus, pin/dev, level/func,
     //     polarity/handle, irq] with the destination CNode as extra cap.
     let d_io = free_slot_from(64);
-    let r = invoke_caps(IRQCONTROL_SLOT, 61,
+    let r = invoke_caps(IRQCONTROL_SLOT, 63,
         &[d_io, ROOT_DEPTH, 0, 9, 1, 0, 8], &[SELF_CNODE]);
     check(r == 0, "vtx_irq_issue_ioapic");
     if r == 0 { mark_slot(d_io); }
     // Out-of-range IOAPIC / pin / level -> RangeError.
     let d_bad = free_slot_from(64);
-    let r = invoke_caps(IRQCONTROL_SLOT, 61,
+    let r = invoke_caps(IRQCONTROL_SLOT, 63,
         &[d_bad, ROOT_DEPTH, 1, 9, 1, 0, 9], &[SELF_CNODE]);
     check(r == SE_RANGE_ERROR, "vtx_irq_issue_ioapic_bad_ioapic");
-    let r = invoke_caps(IRQCONTROL_SLOT, 61,
+    let r = invoke_caps(IRQCONTROL_SLOT, 63,
         &[d_bad, ROOT_DEPTH, 0, 24, 1, 0, 10], &[SELF_CNODE]);
     check(r == SE_RANGE_ERROR, "vtx_irq_issue_ioapic_bad_pin");
-    let r = invoke_caps(IRQCONTROL_SLOT, 61,
+    let r = invoke_caps(IRQCONTROL_SLOT, 63,
         &[d_bad, ROOT_DEPTH, 0, 11, 2, 0, 11], &[SELF_CNODE]);
     check(r == SE_RANGE_ERROR, "vtx_irq_issue_ioapic_bad_level");
     // irq arg is relative to irq_user_min=8: valid range is 0..=115.
-    let r = invoke_caps(IRQCONTROL_SLOT, 61,
+    let r = invoke_caps(IRQCONTROL_SLOT, 63,
         &[d_bad, ROOT_DEPTH, 0, 12, 1, 0, 116], &[SELF_CNODE]);
     check(r == SE_RANGE_ERROR, "vtx_irq_issue_ioapic_bad_irq_range");
     // MSI: PCI bus/dev/func range validation, then issuance.
-    let r = invoke_caps(IRQCONTROL_SLOT, 62,
+    let r = invoke_caps(IRQCONTROL_SLOT, 64,
         &[d_bad, ROOT_DEPTH, 256, 0, 0, 1, 20], &[SELF_CNODE]);
     check(r == SE_RANGE_ERROR, "vtx_irq_issue_msi_bad_bus");
-    let r = invoke_caps(IRQCONTROL_SLOT, 62,
+    let r = invoke_caps(IRQCONTROL_SLOT, 64,
         &[d_bad, ROOT_DEPTH, 0, 32, 0, 1, 20], &[SELF_CNODE]);
     check(r == SE_RANGE_ERROR, "vtx_irq_issue_msi_bad_dev");
-    let r = invoke_caps(IRQCONTROL_SLOT, 62,
+    let r = invoke_caps(IRQCONTROL_SLOT, 64,
         &[d_bad, ROOT_DEPTH, 0, 0, 8, 1, 20], &[SELF_CNODE]);
     check(r == SE_RANGE_ERROR, "vtx_irq_issue_msi_bad_func");
-    let r = invoke_caps(IRQCONTROL_SLOT, 62,
+    let r = invoke_caps(IRQCONTROL_SLOT, 64,
         &[d_bad, ROOT_DEPTH, 0, 1, 0, 1, 20], &[SELF_CNODE]);
     check(r == 0, "vtx_irq_issue_msi");
     if r == 0 { mark_slot(d_bad); }
-    // Kernel timer line (IRQ 0) is reserved: cannot be issued.
+    // irq argument outside 0..=irq_user_max-irq_user_min -> RangeError.
     let d_t = free_slot_from(64);
-    let r = invoke_caps(IRQCONTROL_SLOT, INV_IRQISSUEIRQHANDLER, &[0, d_t, ROOT_DEPTH], &[SELF_CNODE]);
-    check(r == SE_REVOKE_FIRST, "vtx_irq_issue_timer_reserved");
-    // ISA IRQ above 15 is rejected by the PIC IRQIssueIRQHandler.
-    let r = invoke_caps(IRQCONTROL_SLOT, INV_IRQISSUEIRQHANDLER, &[16, d_t, ROOT_DEPTH], &[SELF_CNODE]);
-    check(r == SE_RANGE_ERROR, "vtx_irq_issue_isa_out_of_range");
+    let r = invoke_caps(IRQCONTROL_SLOT, 63, &[d_t, ROOT_DEPTH, 0, 7, 1, 0, 116], &[SELF_CNODE]);
+    check(r == SE_RANGE_ERROR, "vtx_irq_issue_irq_out_of_range");
+
+    // 5f) IOPort range enforcement (A29): an IOPort cap only permits its own
+    //     [first, last] range; issuing an overlapping range -> RevokeFirst;
+    //     last < first -> InvalidArgument.
+    let iop2 = free_slot_from(64);
+    let r = invoke_caps(CAP_IO_PORT_CONTROL, X86_IOPORT_CONTROL_ISSUE,
+        &[0x2f8, 0x2ff, iop2, ROOT_DEPTH], &[SELF_CNODE]);
+    check(r == 0, "vtx_ioport_issue_2");
+    if r == 0 {
+        mark_slot(iop2);
+        // in-range 8-bit read succeeds and returns a value.
+        let r = invoke_caps(iop2, X86_IOPORT_IN8, &[0x2f8], &[]);
+        check(r == 0, "vtx_ioport_in8_in_range");
+        // out of range (inside the other cap's range) must be IllegalOperation.
+        let r = invoke_caps(iop2, X86_IOPORT_IN8, &[0x3f8], &[]);
+        check(r == SE_ILLEGAL_OPERATION, "vtx_ioport_in8_out_of_range");
+        let r = invoke_caps(iop2, X86_IOPORT_OUT8, &[0x3f8, 0x41], &[]);
+        check(r == SE_ILLEGAL_OPERATION, "vtx_ioport_out8_out_of_range");
+        // An overlapping issue must be rejected with RevokeFirst.
+        let d_over = free_slot_from(64);
+        let r = invoke_caps(CAP_IO_PORT_CONTROL, X86_IOPORT_CONTROL_ISSUE,
+            &[0x2fc, 0x300, d_over, ROOT_DEPTH], &[SELF_CNODE]);
+        check(r == SE_REVOKE_FIRST, "vtx_ioport_issue_overlap_revoke_first");
+        // last < first -> InvalidArgument(1).
+        let r = invoke_caps(CAP_IO_PORT_CONTROL, X86_IOPORT_CONTROL_ISSUE,
+            &[0x300, 0x2f8, d_over, ROOT_DEPTH], &[SELF_CNODE]);
+        check(r == SE_INVALID_ARGUMENT, "vtx_ioport_issue_reversed_invalid");
+    }
 
     // 6) Domain/IRQ global state: issuing an already-active IRQ -> RevokeFirst.
     let d1 = free_slot_from(64);
-    let r = invoke_caps(IRQCONTROL_SLOT, INV_IRQISSUEIRQHANDLER, &[6, d1, ROOT_DEPTH], &[SELF_CNODE]);
+    let r = invoke_caps(IRQCONTROL_SLOT, 63, &[d1, ROOT_DEPTH, 0, 6, 1, 0, 6], &[SELF_CNODE]);
     check(r == 0, "vtx_irq_issue_6");
     if r == 0 { mark_slot(d1); }
     let d2 = free_slot_from(64);
-    let r = invoke_caps(IRQCONTROL_SLOT, INV_IRQISSUEIRQHANDLER, &[6, d2, ROOT_DEPTH], &[SELF_CNODE]);
+    let r = invoke_caps(IRQCONTROL_SLOT, 63, &[d2, ROOT_DEPTH, 0, 6, 1, 0, 6], &[SELF_CNODE]);
     check(r == SE_REVOKE_FIRST, "vtx_irq_issue_active_revoke_first");
     if r == 0 { mark_slot(d2); }
 }

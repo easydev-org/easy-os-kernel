@@ -37,12 +37,11 @@ pub fn root_image_va() -> Option<(u64, u64)> {
     if b != 0 && n != 0 { Some((b, n)) } else { None }
 }
 
-/// Legacy constants kept for easyrt/ktest source compatibility; values are the
-/// seL4 initial-slot numbers.
+/// Initial CSpace slot numbers (seL4 `RootCNodeCapSlots`). These alias the
+/// ABI constants directly; there is no legacy `SLOT_ROOT` (the old alias that
+/// pointed at IRQControl was misleading and has been removed, A77).
 pub const SLOT_IRQCONTROL: usize = CAP_IRQ_CONTROL;
-pub const SLOT_ROOT: usize = CAP_IRQ_CONTROL;
 pub const SLOT_UNTYPED: usize = NUM_INITIAL_CAPS;
-pub const SLOT_ARCHIVE: usize = CAP_NULL;
 pub const SLOT_TCB: usize = CAP_INIT_THREAD_TCB;
 pub const SLOT_VSPACE: usize = CAP_INIT_THREAD_VSPACE;
 pub const SLOT_CNODE: usize = CAP_INIT_THREAD_CNODE;
@@ -158,6 +157,7 @@ pub fn grant_root_caps(
 
     // ---- InitThreadASIDPool (6) ----
     if let Some(pool) = object::create_asid_pool(0, root_cr3) {
+        object::asid_pool_register_slot(pool, 0);
         let _ = crate::sched::give_cap_at(t, CAP_INIT_THREAD_ASID_POOL, ObjKind::AsidPool(pool), Rights::ALL, 0);
         // Root task gets the first ASID from its pool (skip ASID 0, as in seL4).
         let asid = object::asid_pool_alloc(pool).unwrap_or(1);
@@ -191,11 +191,8 @@ pub fn grant_root_caps(
         None => { puts("[mk]   bootinfo frame alloc failed\n"); return false; }
     };
     unsafe { core::ptr::write_bytes(bi_phys as *mut u8, 0, crate::pmm::FRAME_SIZE) };
-    let bi_id = match object::create(object::ObjType::Frame) {
-        Some(id) => {
-            if let Some(e) = object::entry(id) { e.frame = bi_phys; e.from_untyped = true; e.frame_size = 4096; }
-            id
-        }
+    let bi_id = match object::create_frame_at(bi_phys, 4096, true) {
+        Some(id) => id,
         None => { puts("[mk]   bootinfo frame object failed\n"); return false; }
     };
     crate::arch::map_page(root_cr3, bi_va, bi_phys,
@@ -207,13 +204,7 @@ pub fn grant_root_caps(
     let ipb_va = crate::sched::task_ref(t).ipcbuf_va;
     if ipb_phys != 0 {
         let ipb_page = ipb_phys & !0xfff;
-        let ipb_id = match object::create(object::ObjType::Frame) {
-            Some(id) => {
-                if let Some(e) = object::entry(id) { e.frame = ipb_page; e.from_untyped = true; e.frame_size = 4096; }
-                id
-            }
-            None => 0,
-        };
+        let ipb_id = object::create_frame_at(ipb_page, 4096, true).unwrap_or(0);
         if ipb_id != 0 {
             let cap = Cap::new(ObjKind::Frame(ipb_id), Rights::ALL, 0);
             let _ = crate::sched::give_cap_raw(t, CAP_INIT_THREAD_IPCBUFFER, cap);
@@ -304,11 +295,17 @@ pub fn grant_root_caps(
                 if nc == 0 { break; }
             }
             for c in 0..nc {
-                let (cb, ce) = clips[c];
+                let (mut cb, ce) = clips[c];
                 if ce <= cb { continue; }
-                if nm > 0 && cb <= merged[nm - 1].1 {
+                // Never let an interval with a different granularity overlap an
+                // earlier merged run: trim the overlapping prefix so the earlier
+                // run (lower base) keeps ownership of those addresses.
+                if nm > 0 && cb < merged[nm - 1].1 {
+                    cb = merged[nm - 1].1;
+                    if cb >= ce { continue; }
+                }
+                if nm > 0 && cb == merged[nm - 1].1 && pages == merged[nm - 1].2 {
                     if ce > merged[nm - 1].1 { merged[nm - 1].1 = ce; }
-                    if pages && merged[nm - 1].0 == cb { merged[nm - 1].2 = true; }
                 } else if nm < MAX_INTERVALS {
                     merged[nm] = (cb, ce, pages);
                     nm += 1;
@@ -443,7 +440,11 @@ pub fn grant_root_caps(
     if payload.is_some() { extra_need += BOOTINFO_HEADER_BYTES + 24; }
     if extra_need == 0 { extra_need = BOOTINFO_HEADER_BYTES; } // padding chunk
     const MAX_EXTRA_BI_PAGES: usize = 64;
-    let extra_pages = ((extra_need + 0xFFF) / 0x1000).clamp(1, MAX_EXTRA_BI_PAGES);
+    // seL4 `calculate_extra_bi_size_bits`: the extra BootInfo region is a
+    // power-of-two number of pages (extraBIPages / extraLen chunk layout
+    // assumes it, and BootInfo consumers map BIT(size_bits) pages).
+    let raw_pages = ((extra_need + 0xFFF) / 0x1000).max(1);
+    let extra_pages = raw_pages.next_power_of_two().min(MAX_EXTRA_BI_PAGES);
     let extra_cap = extra_pages * 0x1000;
     let extra_phys = match crate::pmm::alloc_contiguous(extra_pages) {
         Some(p) => { unsafe { core::ptr::write_bytes(p as *mut u8, 0, extra_cap) }; p }
@@ -452,11 +453,8 @@ pub fn grant_root_caps(
     let extra_slot = slot;
     for pg in 0..extra_pages {
         let pa = extra_phys + (pg as u64) * 0x1000;
-        let fid = match object::create(object::ObjType::Frame) {
-            Some(id) => {
-                if let Some(e) = object::entry(id) { e.frame = pa; e.from_untyped = true; e.frame_size = 4096; }
-                id
-            }
+        let fid = match object::create_frame_at(pa, 4096, true) {
+            Some(id) => id,
             None => { puts("[mk]   extra bootinfo frame object failed\n"); return false; }
         };
         let cap = Cap::new(ObjKind::Frame(fid), Rights::ALL, 0);
@@ -484,11 +482,8 @@ pub fn grant_root_caps(
             let first_slot = slot;
             for p in 0..pages {
                 let f = (pa + p * 0x1000) & !0xfff;
-                match object::create(object::ObjType::Frame) {
+                match object::create_frame_at(f, 4096, false) {
                     Some(fid) => {
-                        if let Some(e) = object::entry(fid) {
-                            e.frame = f; e.from_untyped = false; e.frame_size = 4096;
-                        }
                         let cap = Cap::new(ObjKind::Frame(fid), Rights::ALL, 0);
                         if !crate::sched::give_cap_raw(t, slot as usize, cap) { ok = false; break; }
                         slot += 1;
@@ -594,9 +589,8 @@ pub fn grant_root_caps(
     if let Some((phys_base, pages)) = crate::boot_task::root_image_phys() {
         for p in 0..pages {
             let pa = phys_base + p * 0x1000;
-            match object::create(object::ObjType::Frame) {
+            match object::create_frame_at(pa, 4096, false) {
                 Some(fid) => {
-                    if let Some(e) = object::entry(fid) { e.frame = pa; e.from_untyped = false; e.frame_size = 4096; }
                     let cap = Cap::new(ObjKind::Frame(fid), Rights::ALL, 0);
                     if !crate::sched::give_cap_raw(t, img_slot, cap) { let _ = object::destroy(fid); break; }
                     img_slot += 1;
@@ -611,14 +605,15 @@ pub fn grant_root_caps(
     let user_image_paging_start = img_slot as u64;
     {
         let root = root_cr3;
-        let mut vas: [(u64, u64); 16] = [(0, 0); 16]; // (pa, level)
+        let mut vas: [(u64, u64); 128] = [(0, 0); 128]; // (pa, level)
         let mut nv = 0usize;
         let mut add_va = |pa: u64, level: u64| {
             for k in 0..nv { if vas[k].0 == pa { return; } }
             if nv < vas.len() { vas[nv] = (pa, level); nv += 1; }
         };
         if let Some((vbase, vpages)) = crate::boot_task::root_image_va() {
-            for p in 0..vpages.min(64) {
+            // seL4 walks every image page's page tables (no arbitrary 64-page cap).
+            for p in 0..vpages {
                 let va = vbase + p * 0x1000;
                 for level in 0..4u64 {
                     if let Some(pa) = crate::arch::pt_table_at(root, level, va) { add_va(pa, level); }
@@ -641,7 +636,13 @@ pub fn grant_root_caps(
         *bi.add(BI_EXTRA_LEN) = extra_len;
         *bi.add(BI_NODE_ID) = 0;
         *bi.add(BI_NUM_NODES) = ncpus as u64;
-        *bi.add(BI_NUM_IOPT_LEVELS) = 0;
+        // seL4: x86KSnumIOPTLevels = 0 when no IOMMU (DMAR) is present;
+        // otherwise the number of second-level translation levels easyos's
+        // 4-level I/O page tables use (root + PDPT + PD + PT).
+        #[cfg(target_arch = "x86_64")]
+        { *bi.add(BI_NUM_IOPT_LEVELS) = if crate::acpi::dmar_count() > 0 { 4 } else { 0 }; }
+        #[cfg(not(target_arch = "x86_64"))]
+        { *bi.add(BI_NUM_IOPT_LEVELS) = 0; }
         *bi.add(BI_IPC_BUFFER) = ipb_va;
         *bi.add(BI_EMPTY) = slot;
         *bi.add(BI_EMPTY + 1) = 1u64 << ROOT_CNODE_SIZE_BITS;

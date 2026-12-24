@@ -64,8 +64,9 @@ pub fn invept(root: u64) {
 /// Allocate a zeroed EPT root (PML4) frame. Returns its physical address.
 pub fn create_root() -> Option<u64> { alloc_table() }
 
-/// Free every EPT table reachable from `root`, including `root` itself.
-pub fn destroy_root(root: u64) {
+/// Free every lower EPT table reachable from `root`, leaving `root` itself
+/// intact (its page belongs to the EPT PML4 kernel object).
+pub fn destroy_root_children(root: u64) {
     if root == 0 { return; }
     for i in 0..512usize {
         let e = unsafe { core::ptr::read_volatile((root as *mut u64).add(i)) };
@@ -74,6 +75,12 @@ pub fn destroy_root(root: u64) {
         if pa == 0 { continue; }
         free_level(pa, 2);
     }
+}
+
+/// Free every EPT table reachable from `root`, including `root` itself.
+pub fn destroy_root(root: u64) {
+    if root == 0 { return; }
+    destroy_root_children(root);
     pmm::free_frame(root);
 }
 
@@ -107,14 +114,36 @@ fn ensure_child(table: u64, idx: usize) -> Option<u64> {
 /// be aligned to `size`. Existing mappings in the range are replaced only if
 /// they are not present (returns false on conflict, like seL4 EPT_Map).
 pub fn map(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
-    if root == 0 || (size != 0x1000 && size != 0x20_0000) { return false; }
+    map_attr(root, gpa, hpa, size, perms, 6)
+}
+
+/// seL4 `eptCacheFromVmAttr`: EPT memory type (0=UC, 1=WC, 4=WT, 6=WB; other
+/// values default to WB).
+pub fn ept_cache_from_attr(attr: u64) -> u64 {
+    match attr & 0x7 {
+        0 | 1 | 4 | 6 => attr & 0x7,
+        _ => 6,
+    }
+}
+
+/// Map with an explicit EPT memory type in bits 9:11 (seL4 makeEPTPTE type).
+pub fn map_attr(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64, mem_type: u64) -> bool {
+    if root == 0 || (size != 0x1000 && size != 0x20_0000 && size != 0x4000_0000) { return false; }
     if gpa & (size - 1) != 0 || hpa & (size - 1) != 0 { return false; }
-    let p = (perms & EPT_PERM_MASK) | EPT_R; // a leaf must be readable in EPT
+    let p = (perms & EPT_PERM_MASK) | EPT_R | ((mem_type & 0x7) << 9); // a leaf must be readable in EPT
     let i4 = ept_idx(gpa, 3);
     let i3 = ept_idx(gpa, 2);
     let i2 = ept_idx(gpa, 1);
     let i1 = ept_idx(gpa, 0);
     let pdpt = match ensure_child(root, i4) { Some(t) => t, None => return false };
+    if size == 0x4000_0000 {
+        // 1 GiB leaf lives in the PDPT (seL4 EPT large page / PDPTE 1G).
+        let e = unsafe { core::ptr::read_volatile((pdpt as *mut u64).add(i3)) };
+        if e & EPT_R != 0 { return false; }
+        unsafe { core::ptr::write_volatile((pdpt as *mut u64).add(i3), (hpa & 0x000f_ffff_c000_0000) | p | EPT_PS) };
+        invept(root);
+        return true;
+    }
     let pd = match ensure_child(pdpt, i3) { Some(t) => t, None => return false };
     if size == 0x20_0000 {
         let e = unsafe { core::ptr::read_volatile((pd as *mut u64).add(i2)) };
@@ -144,6 +173,12 @@ pub fn unmap(root: u64, gpa: u64) -> bool {
     let pdpt = e4 & EPT_ADDR_MASK;
     let e3 = unsafe { core::ptr::read_volatile((pdpt as *mut u64).add(i3)) };
     if e3 & EPT_R == 0 { return false; }
+    if e3 & EPT_PS != 0 {
+        // 1 GiB leaf in the PDPT.
+        unsafe { core::ptr::write_volatile((pdpt as *mut u64).add(i3), 0) };
+        invept(root);
+        return true;
+    }
     let pd = e3 & EPT_ADDR_MASK;
     let e2 = unsafe { core::ptr::read_volatile((pd as *mut u64).add(i2)) };
     if e2 & EPT_R == 0 { return false; }

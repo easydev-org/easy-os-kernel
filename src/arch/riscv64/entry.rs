@@ -258,8 +258,7 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
     if cause == MCAUSE_MTI || cause == MCAUSE_STI {
         crate::arch::riscv64::timer::rearm();
         crate::clock::tick();
-        crate::sched::wake_sleepers();
-        if let Some(nid) = crate::object::notification_for_irq(0) {
+            if let Some(nid) = crate::object::notification_for_irq(0) {
             crate::object::notify(nid);
         }
         let _ = crate::sched::sc_tick(crate::clock::now());

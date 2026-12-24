@@ -43,45 +43,49 @@ pub const N_INVOCATION_LABELS: u32 = 39;
 
 #[cfg(target_arch = "x86_64")]
 pub mod arch_labels {
+    // seL4 XML ordering: sel4_arch labels (object-api-sel4-arch.xml) come
+    // first, then arch labels (object-api-arch.xml):
+    //   39 X86PDPTMap, 40 X86PDPTUnmap, 41 X86VCPUReadMSR, 42 X86VCPUWriteMSR
+    //   43..77 arch segment as listed below.
     pub const INV_X86PDPTMAP: u32 = 39;
     pub const INV_X86PDPTUNMAP: u32 = 40;
-    pub const INV_X86PAGEDIRECTORYMAP: u32 = 41;
-    pub const INV_X86PAGEDIRECTORYUNMAP: u32 = 42;
-    pub const INV_X86PAGETABLEMAP: u32 = 43;
-    pub const INV_X86PAGETABLEUNMAP: u32 = 44;
-    pub const INV_X86IOPAGETABLEMAP: u32 = 45;
-    pub const INV_X86IOPAGETABLEUNMAP: u32 = 46;
-    pub const INV_X86PAGEMAP: u32 = 47;
-    pub const INV_X86PAGEUNMAP: u32 = 48;
-    pub const INV_X86PAGEMAPIO: u32 = 49;
-    pub const INV_X86PAGEGETADDRESS: u32 = 50;
-    pub const INV_X86PAGEMAPEPT: u32 = 51;
-    pub const INV_X86ASIDCONTROLMAKEPOOL: u32 = 52;
-    pub const INV_X86ASIDPOOLASSIGN: u32 = 53;
-    pub const INV_X86IOPORTCONTROLISSUE: u32 = 54;
-    pub const INV_X86IOPORTIN8: u32 = 55;
-    pub const INV_X86IOPORTIN16: u32 = 56;
-    pub const INV_X86IOPORTIN32: u32 = 57;
-    pub const INV_X86IOPORTOUT8: u32 = 58;
-    pub const INV_X86IOPORTOUT16: u32 = 59;
-    pub const INV_X86IOPORTOUT32: u32 = 60;
-    pub const INV_X86IRQISSUEIRQHANDLERIOAPIC: u32 = 61;
-    pub const INV_X86IRQISSUEIRQHANDLERMSI: u32 = 62;
-    pub const INV_TCBSETEPTROOT: u32 = 63;
-    pub const INV_X86VCPUSETTCB: u32 = 64;
-    pub const INV_X86VCPUREADVMCS: u32 = 65;
-    pub const INV_X86VCPUWRITEVMCS: u32 = 66;
-    pub const INV_X86VCPUENABLEIOPORT: u32 = 67;
-    pub const INV_X86VCPUDISABLEIOPORT: u32 = 68;
-    pub const INV_X86VCPUWRITEREGISTERS: u32 = 69;
-    pub const INV_X86EPTPDPTMAP: u32 = 70;
-    pub const INV_X86EPTPDPTUNMAP: u32 = 71;
-    pub const INV_X86EPTPDMAP: u32 = 72;
-    pub const INV_X86EPTPDUNMAP: u32 = 73;
-    pub const INV_X86EPTPTMAP: u32 = 74;
-    pub const INV_X86EPTPTUNMAP: u32 = 75;
-    pub const INV_X86VCPUREADMSR: u32 = 76;
-    pub const INV_X86VCPUWRITEMSRS: u32 = 77;
+    pub const INV_X86VCPUREADMSR: u32 = 41;
+    pub const INV_X86VCPUWRITEMSRS: u32 = 42;
+    pub const INV_X86PAGEDIRECTORYMAP: u32 = 43;
+    pub const INV_X86PAGEDIRECTORYUNMAP: u32 = 44;
+    pub const INV_X86PAGETABLEMAP: u32 = 45;
+    pub const INV_X86PAGETABLEUNMAP: u32 = 46;
+    pub const INV_X86IOPAGETABLEMAP: u32 = 47;
+    pub const INV_X86IOPAGETABLEUNMAP: u32 = 48;
+    pub const INV_X86PAGEMAP: u32 = 49;
+    pub const INV_X86PAGEUNMAP: u32 = 50;
+    pub const INV_X86PAGEMAPIO: u32 = 51;
+    pub const INV_X86PAGEGETADDRESS: u32 = 52;
+    pub const INV_X86PAGEMAPEPT: u32 = 53;
+    pub const INV_X86ASIDCONTROLMAKEPOOL: u32 = 54;
+    pub const INV_X86ASIDPOOLASSIGN: u32 = 55;
+    pub const INV_X86IOPORTCONTROLISSUE: u32 = 56;
+    pub const INV_X86IOPORTIN8: u32 = 57;
+    pub const INV_X86IOPORTIN16: u32 = 58;
+    pub const INV_X86IOPORTIN32: u32 = 59;
+    pub const INV_X86IOPORTOUT8: u32 = 60;
+    pub const INV_X86IOPORTOUT16: u32 = 61;
+    pub const INV_X86IOPORTOUT32: u32 = 62;
+    pub const INV_X86IRQISSUEIRQHANDLERIOAPIC: u32 = 63;
+    pub const INV_X86IRQISSUEIRQHANDLERMSI: u32 = 64;
+    pub const INV_TCBSETEPTROOT: u32 = 65;
+    pub const INV_X86VCPUSETTCB: u32 = 66;
+    pub const INV_X86VCPUREADVMCS: u32 = 67;
+    pub const INV_X86VCPUWRITEVMCS: u32 = 68;
+    pub const INV_X86VCPUENABLEIOPORT: u32 = 69;
+    pub const INV_X86VCPUDISABLEIOPORT: u32 = 70;
+    pub const INV_X86VCPUWRITEREGISTERS: u32 = 71;
+    pub const INV_X86EPTPDPTMAP: u32 = 72;
+    pub const INV_X86EPTPDPTUNMAP: u32 = 73;
+    pub const INV_X86EPTPDMAP: u32 = 74;
+    pub const INV_X86EPTPDUNMAP: u32 = 75;
+    pub const INV_X86EPTPTMAP: u32 = 76;
+    pub const INV_X86EPTPTUNMAP: u32 = 77;
     pub const ARCH_LABELS_END: u32 = 77;
 }
 

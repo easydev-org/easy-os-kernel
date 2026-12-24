@@ -117,6 +117,121 @@ pub fn attach_device(s2_root: u64, rid: u16) -> bool {
 /// Read back the context entry for `rid` in domain `s2_root`: returns
 /// (present, second-level root PA, address width) or None when no context
 /// table exists / the entry is not present.
+/// seL4 `lookup_vtd_context_slot`: raw context entry for a PCI request id in
+/// the domain's context table, as (present, second-level root PA, address width).
+pub fn lookup_context(s2_root: u64, rid: u16) -> Option<(bool, u64, u64)> {
+    context_entry(s2_root, rid)
+}
+
+/// seL4 `vtd_cte_new`: install a context entry (first-level root) for `rid`.
+/// `asr` is the second-level root PA, `aw` the address width (levels-2).
+pub fn set_context_entry(s2_root: u64, rid: u16, present: bool, asr: u64, aw: u64) -> bool {
+    let i = match ensure_tables(s2_root) { Some(i) => i, None => return false };
+    let (root_tbl, ctx_tbl) = unsafe { let d = &*DOMAINS.get(); (d[i].root_tbl, d[i].ctx_tbl) };
+    let bus = ((rid >> 8) & 0xff) as usize;
+    let devfn = (rid & 0xff) as usize;
+    unsafe {
+        let re = (ctx_tbl & ADDR_MASK) | 1;
+        core::ptr::write_volatile((root_tbl as *mut u64).add(bus as usize), re);
+        let ce = (ctx_tbl as *mut u64).add(devfn * 2);
+        if present {
+            let lo = (asr & ADDR_MASK) | ((aw & 0xf) << 2) | 1;
+            core::ptr::write_volatile(ce, lo);
+        } else {
+            core::ptr::write_volatile(ce, 0);
+            core::ptr::write_volatile(ce.add(1), 0);
+        }
+    }
+    true
+}
+
+/// seL4 `vtd_pte_new(asr, write, read)`: second-level PTE / table entry.
+pub fn make_pte(hpa: u64, write: bool, read: bool) -> u64 {
+    let mut e = (hpa & ADDR_MASK) | 1;
+    if write { e |= 1 << 1; }
+    if read { e |= 1 << 2; }
+    e
+}
+
+/// Walk the second-level tables below a context root `asr` for `ioaddr` and
+/// install `table_pa` in the first empty slot (seL4 `lookupIOPTSlot` +
+/// performX86IOPTInvocationMapPT). The context root is level 0; second-level
+/// table levels are 1..=3 (shifts 30, 21, 12). Returns the level installed
+/// (1..=3), or None if the target slot is already occupied (DeleteFirst).
+pub fn iopt_insert_table(asr: u64, ioaddr: u64, table_pa: u64) -> Option<u8> {
+    if asr == 0 || table_pa == 0 { return None; }
+    let mut tbl = asr;
+    for (lvl, shift) in [(1u8, 30u32), (2, 21), (3, 12)] {
+        let idx = ((ioaddr >> shift) & 0x1ff) as usize;
+        let e = unsafe { core::ptr::read_volatile((tbl as *const u64).add(idx)) };
+        let present = (e & 1) != 0 && (e & ADDR_MASK) != 0;
+        if !present {
+            unsafe { core::ptr::write_volatile((tbl as *mut u64).add(idx), make_pte(table_pa, true, true)) };
+            return Some(lvl);
+        }
+        if lvl == 3 {
+            // The PT slot at the leaf level is occupied: cannot map a table here.
+            return None;
+        }
+        tbl = e & ADDR_MASK;
+    }
+    None
+}
+
+/// Find the leaf slot PA for `ioaddr` under context root `asr`, requiring
+/// every level to be present and the final slot to be an empty leaf slot.
+pub fn iopt_leaf_slot(asr: u64, ioaddr: u64) -> Option<u64> {
+    if asr == 0 { return None; }
+    let mut tbl = asr;
+    for shift in [30u32, 21, 12] {
+        let idx = ((ioaddr >> shift) & 0x1ff) as usize;
+        let e = unsafe { core::ptr::read_volatile((tbl as *const u64).add(idx)) };
+        if (e & 1) == 0 { return None; }
+        if shift == 12 {
+            if (e & ADDR_MASK) != 0 { return None; } // leaf already present
+            return Some(unsafe { (tbl as *mut u64).add(idx) as u64 });
+        }
+        tbl = e & ADDR_MASK;
+        if tbl == 0 { return None; }
+    }
+    None
+}
+
+/// Write a leaf PTE at `slot_pa` (previously validated by iopt_leaf_slot).
+pub fn iopt_write_leaf(slot_pa: u64, table_pa: u64, write: bool, read: bool) {
+    unsafe { core::ptr::write_volatile(slot_pa as *mut u64, make_pte(table_pa, write, read)) };
+}
+
+/// Clear the table entry that points at `expected_pa` for `ioaddr` under
+/// context root `asr` (seL4 deleteIOPageTable second-level case).
+pub fn clear_iopt_leaf(asr: u64, ioaddr: u64, expected_pa: u64) -> bool {
+    if asr == 0 { return false; }
+    let mut tbl = asr;
+    for shift in [30u32, 21, 12] {
+        let idx = ((ioaddr >> shift) & 0x1ff) as usize;
+        let e = unsafe { core::ptr::read_volatile((tbl as *const u64).add(idx)) };
+        if (e & ADDR_MASK) != 0 && (e & ADDR_MASK) == (expected_pa & ADDR_MASK) {
+            unsafe { core::ptr::write_volatile((tbl as *mut u64).add(idx), 0) };
+            return true;
+        }
+        if (e & 1) == 0 { return false; }
+        tbl = e & ADDR_MASK;
+        if tbl == 0 { return false; }
+    }
+    false
+}
+
+/// seL4 `deleteIOPageTable` for a first-level (context-root) table: clear the
+/// context entry for `rid`.
+pub fn clear_context_root(s2_root: u64, rid: u16, expected_root: u64) -> bool {
+    match context_entry(s2_root, rid) {
+        Some((present, asr, _)) if present && asr == expected_root => {
+            set_context_entry(s2_root, rid, false, 0, 0)
+        }
+        _ => false,
+    }
+}
+
 pub fn context_entry(s2_root: u64, rid: u16) -> Option<(bool, u64, u64)> {
     let i = dom_index(s2_root)?;
     let (root_tbl, ctx_tbl) = unsafe { let d = &*DOMAINS.get(); (d[i].root_tbl, d[i].ctx_tbl) };

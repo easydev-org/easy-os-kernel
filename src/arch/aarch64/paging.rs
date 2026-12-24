@@ -419,11 +419,11 @@ pub fn free_user_space(pml4: u64) {
                             crate::pmm::free_frame(fr);
                         }
                     }
-                    crate::pmm::free_meta_or_frame(l3);
+                    if !crate::object::pagetable_is_untyped_page(l3) { crate::pmm::free_meta_or_frame(l3); }
                 }
-                crate::pmm::free_meta_or_frame(l2);
+                if !crate::object::pagetable_is_untyped_page(l2) { crate::pmm::free_meta_or_frame(l2); }
             }
-            crate::pmm::free_meta_or_frame(l1);
+            if !crate::object::pagetable_is_untyped_page(l1) { crate::pmm::free_meta_or_frame(l1); }
         }
         crate::pmm::free_meta_or_frame(pml4);
     }
@@ -737,5 +737,32 @@ pub fn map_device_user_attrs(pml4: u64, vaddr: u64, paddr: u64, write: bool, att
             write_entry(l3, i3, d);
         }
         core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
+    }
+}
+
+/// Walk the page tables and return the physical address backing `vaddr`, or
+/// None when unmapped. Used by ARMVSpace cache maintenance (seL4 resolves the
+/// VA and acts on the mapped frame's PA).
+pub fn resolve_pa(root: u64, vaddr: u64) -> Option<u64> {
+    if root == 0 { return None; }
+    let i0 = ((vaddr >> 39) & 0x1ff) as usize;
+    let i1 = ((vaddr >> 30) & 0x1ff) as usize;
+    let i2 = ((vaddr >> 21) & 0x1ff) as usize;
+    let i3 = ((vaddr >> 12) & 0x1ff) as usize;
+    unsafe {
+        let e0 = read_entry(root, i0);
+        if e0 & D_VALID == 0 || (e0 & D_TABLE) == 0 { return None; }
+        let l1 = e0 & 0x0000_FFFF_FFFF_F000;
+        let e1 = read_entry(l1, i1);
+        if e1 & D_VALID == 0 { return None; }
+        if (e1 & D_TABLE) != D_TABLE { return Some((e1 & 0x0000_FFFF_C000_0000) | (vaddr & 0x3fff_ffff)); }
+        let l2 = e1 & 0x0000_FFFF_FFFF_F000;
+        let e2 = read_entry(l2, i2);
+        if e2 & D_VALID == 0 { return None; }
+        if (e2 & D_TABLE) != D_TABLE { return Some((e2 & 0x0000_FFFF_FFE0_0000) | (vaddr & 0x1f_ffff)); }
+        let l3 = e2 & 0x0000_FFFF_FFFF_F000;
+        let e3 = read_entry(l3, i3);
+        if e3 & D_VALID == 0 { return None; }
+        Some((e3 & 0x0000_FFFF_FFFF_F000) | (vaddr & 0xfff))
     }
 }
