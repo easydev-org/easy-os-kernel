@@ -1690,6 +1690,9 @@ fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) 
                 let irq = irq_w as u8;
                 // SMP: PPIs (hw irq < 32) must use IRQIssueIRQHandlerTriggerCore.
                 if irq_w < 32 { return Err(SE_ILLEGAL_OPERATION); }
+                // Kernel timer PPIs (CNTP 30 / CNTV 27 / CNTHP 26) and SGI 1/2
+                // are reserved (seL4 setIRQState IRQReserved).
+                if matches!(irq_w, 26 | 27 | 30 | 1 | 2) { return Err(SE_REVOKE_FIRST); }
                 if object::irq_is_active(irq) || object::notification_for_irq(irq).is_some() {
                     return Err(SE_REVOKE_FIRST);
                 }
@@ -1716,6 +1719,9 @@ fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) 
                     return Err(SE_INVALID_ARGUMENT);
                 }
                 let irq = irq_w as u8;
+                // Kernel timer PPIs are reserved (seL4 IRQReserved): a PPI that
+                // the kernel owns cannot be issued to user space (A40).
+                if matches!(irq_w, 26 | 27 | 30) { return Err(SE_REVOKE_FIRST); }
                 if object::irq_is_active(irq) || object::notification_for_irq(irq).is_some() {
                     return Err(SE_REVOKE_FIRST);
                 }
@@ -1933,26 +1939,29 @@ fn decode_sched_control_invocation(a: &Args, core: u64, length: u64) -> Result<(
     let extra_refills = get_arg(tid, 2);
     let badge = get_arg(tid, 3);
     let flags = get_arg(tid, 4);
+    // seL4 RangeError fields: rangeErrorMin = MIN_BUDGET_US (easyos WCET is
+    // 1 tick), rangeErrorMax = MAX_PERIOD_US / period_us.
+    let min_budget_us = MIN_BUDGET_TICKS;
     if budget_us > MAX_PERIOD_US {
-        error::set_range_error(0, MAX_PERIOD_US);
+        error::set_range_error(min_budget_us, MAX_PERIOD_US);
         return Err(SE_RANGE_ERROR);
     }
     let budget_ticks = crate::clock::us_to_ticks(budget_us);
     if period_us > MAX_PERIOD_US {
-        error::set_range_error(0, MAX_PERIOD_US);
+        error::set_range_error(min_budget_us, MAX_PERIOD_US);
         return Err(SE_RANGE_ERROR);
     }
     let period_ticks = crate::clock::us_to_ticks(period_us);
     if budget_ticks < MIN_BUDGET_TICKS {
-        error::set_range_error(0, MAX_PERIOD_US);
+        error::set_range_error(min_budget_us, MAX_PERIOD_US);
         return Err(SE_RANGE_ERROR);
     }
     if period_ticks < MIN_BUDGET_TICKS {
-        error::set_range_error(0, MAX_PERIOD_US);
+        error::set_range_error(min_budget_us, MAX_PERIOD_US);
         return Err(SE_RANGE_ERROR);
     }
     if budget_ticks > period_ticks {
-        error::set_range_error(0, period_us);
+        error::set_range_error(min_budget_us, period_us);
         return Err(SE_RANGE_ERROR);
     }
     let target = extra.caps[0];
