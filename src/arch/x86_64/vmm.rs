@@ -945,6 +945,9 @@ pub fn get_guest_msr_shadow(id: u64, which: u32) -> Option<u64> {
         _ => 0,
     })
 }
+/// True when `id` refers to a live VCPU (VT-x available and object created).
+pub fn vcpu_valid(id: u64) -> bool { vcpu(id).is_some() }
+
 pub fn set_guest_msr_shadow(id: u64, which: u32, val: u64) {
     if let Some(v) = vcpu(id) {
         match which {

@@ -552,3 +552,5 @@ pub fn iommu_clear_iopt_leaf(_asr: u64, _ioaddr: u64, _expected_pa: u64) -> bool
 pub fn clear_eptp(id: u64) {
     if let Some(v) = vcpu(id) { v.vttbr = 0; }
 }
+
+pub fn vcpu_valid(id: u64) -> bool { vcpu(id).is_some() }

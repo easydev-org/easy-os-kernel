@@ -3301,6 +3301,7 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                     _ => return Err(SE_ILLEGAL_OPERATION),
                 };
                 let h = object::vcpu_handle(vcpu_id).ok_or(SE_ILLEGAL_OPERATION)?;
+                if !crate::vmm::vcpu_valid(h) { return Err(SE_ILLEGAL_OPERATION); }
                 if is_write {
                     crate::vmm::set_guest_msr_shadow(h, which, val);
                     // seL4 invokeWriteMSR always sets MR0 = value.

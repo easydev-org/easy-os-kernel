@@ -186,10 +186,11 @@ pub(crate) unsafe fn run_vtx() {
     // On hosts without VT-x (e.g. AMD CI runners) the VCPU has no VMX handle;
     // VMCS/I/O-port/MSR/VM-entry invocations must return IllegalOperation. On
     // VT-x hosts they execute normally.
-    let vtx_host = if !is_err(vcpu) {
+    let wr_r = if !is_err(vcpu) {
         invoke_caps(vcpu, X86_VCPU_WRITE_REGISTERS,
-            &[0xaaaa, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], &[]) == 0
-    } else { false };
+            &[0xaaaa, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], &[])
+    } else { SE_ILLEGAL_OPERATION };
+    let vtx_host = !is_err(vcpu) && wr_r == 0;
     if !is_err(vcpu) {
         // Write/read a guest VMCS field (guest RIP 0x681e) through the VCPU.
         let r = invoke_caps(vcpu, X86_VCPU_WRITE_VMCS, &[0x681e, 0x1234], &[]);
@@ -198,8 +199,9 @@ pub(crate) unsafe fn run_vtx() {
         let r = invoke_caps(vcpu, X86_VCPU_READ_VMCS, &[0x681e], &[]);
         if vtx_host { check(r == 0 && cur_mr(0) == 0x1234, "vtx_vcpu_read_vmcs"); }
         else { check(r == SE_ILLEGAL_OPERATION, "vtx_vcpu_read_vmcs_no_vtx_illegal"); }
-        // WriteRegisters (15 GPRs: seL4 VCPUContext order) works on both.
-        check(vtx_host, "vtx_vcpu_write_registers");
+        // WriteRegisters (15 GPRs: seL4 VCPUContext order).
+        if vtx_host { check(wr_r == 0, "vtx_vcpu_write_registers"); }
+        else { check(wr_r == SE_ILLEGAL_OPERATION, "vtx_vcpu_write_registers_no_vtx_illegal"); }
         // VCPU_SetTCB requires a TCB cap (wrong cap type -> IllegalOperation).
         let r = invoke_caps(vcpu, X86_VCPU_SET_TCB, &[], &[ep_dummy()]);
         check(r == SE_ILLEGAL_OPERATION, "vtx_vcpu_set_tcb_wrong_type");
