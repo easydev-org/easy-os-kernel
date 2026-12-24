@@ -191,6 +191,8 @@ pub fn set_irq_handler_trigger(id: u64, trigger: bool) {
             (*objs())[i].irq_trigger = trigger;
             #[cfg(target_arch = "aarch64")]
             { let irq = (*objs())[i].irq as u32; let _ = crate::arch::aarch64::timer::gic_set_trigger(irq, trigger); }
+            #[cfg(target_arch = "riscv64")]
+            { let irq = (*objs())[i].irq as u32; let _ = crate::arch::riscv64::plic::set_trigger(irq, trigger); }
         }
     }
 }

@@ -30,6 +30,25 @@ pub(crate) unsafe fn run() {
         let r = invoke_caps(IRQCONTROL_SLOT, al::ARM_IRQ_ISSUE_TRIGGER,
             &[26, 1, d_ppi, ROOT_DEPTH], &[SELF_CNODE]);
         check(r == SE_ILLEGAL_OPERATION, "virt_irq_trigger_ppi_rejected");
+        // qemu-arm-virt maxIRQ = 159: 160 is out of range.
+        let r = invoke_caps(IRQCONTROL_SLOT, al::ARM_IRQ_ISSUE_TRIGGER,
+            &[160, 1, d_ppi, ROOT_DEPTH], &[SELF_CNODE]);
+        check(r == SE_RANGE_ERROR, "virt_irq_over_max_irq_rejected");
+        // Reserved SPI (VGIC maintenance 25) cannot be issued even via TriggerCore.
+        let r = invoke_caps(IRQCONTROL_SLOT, al::ARM_IRQ_ISSUE_TRIGGER_CORE,
+            &[25, 1, d_ppi, ROOT_DEPTH, 0], &[SELF_CNODE]);
+        check(r == SE_REVOKE_FIRST, "virt_irq_reserved_rejected");
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        // qemu-riscv-virt maxIRQ = 95: 96 is out of range, 0 is invalid.
+        let d_bad = free_slot_from(64);
+        let r = invoke_caps(IRQCONTROL_SLOT, al::RISCV_IRQ_ISSUE_TRIGGER,
+            &[96, 1, d_bad, ROOT_DEPTH], &[SELF_CNODE]);
+        check(r == SE_RANGE_ERROR, "virt_irq_over_max_irq_rejected");
+        let r = invoke_caps(IRQCONTROL_SLOT, al::RISCV_IRQ_ISSUE_TRIGGER,
+            &[0, 1, d_bad, ROOT_DEPTH], &[SELF_CNODE]);
+        check(r == SE_RANGE_ERROR, "virt_irq_zero_rejected");
     }
     // Set / clear the IRQ handler's notification.
     let nf = make_notification();

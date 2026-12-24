@@ -172,6 +172,37 @@ pub fn gic_route(intid: u32) -> bool {
     true
 }
 
+/// Route an SPR/PPI/SGI to `core`: for GICv3 MPIDR affinity routing sets
+/// GICD_IROUTER (SPIs) or GICR target for PPIs/SGIs; for GICv2 sets the
+/// GICD_ITARGETSR byte to the target CPU mask. seL4 IRQIssueIRQHandlerTriggerCore.
+pub fn gic_route_core(intid: u32, core: u32) -> bool {
+    if intid >= 1020 { return false; }
+    if gic_v3() {
+        unsafe {
+            let mpidr: u64;
+            core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack));
+            // Affinity of core: assume cores map linearly to Aff0 (qemu virt).
+            let aff = (mpidr & !0xffu64) | (core as u64 & 0xff);
+            let reg = 0x100 + 4 * (intid / 32) as usize;
+            let cur = core::ptr::read_volatile((GICD + reg) as *const u32);
+            core::ptr::write_volatile((GICD + reg) as *mut u32, cur | (1u32 << (intid % 32)));
+            if intid >= 32 {
+                core::ptr::write_volatile((GICD + 0x6000 + 8 * intid as usize) as *mut u64, aff);
+            }
+            gicd_wait_rwp();
+            core::arch::asm!("dsb sy", "isb");
+            return true;
+        }
+    }
+    if intid < 32 { return true; }
+    unsafe {
+        let w8 = |off: usize, v: u8| core::ptr::write_volatile((GICD + off) as *mut u8, v);
+        w8(0x800 + intid as usize, 1u8 << (core & 7));
+        core::arch::asm!("dsb sy", "isb");
+    }
+    true
+}
+
 pub fn irq_ack() -> u32 {
     if gic_v3() {
         let v: u64;

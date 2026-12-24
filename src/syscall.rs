@@ -1764,6 +1764,17 @@ fn decode_domain_invocation(a: &Args, length: u64) -> Result<(), u64> {
 // IRQ
 // ---------------------------------------------------------------------------
 
+/// seL4 IRQReserved lines (per platform): the kernel timer PPI, vGIC
+/// maintenance/vtimer PPIs and the IPI SGIs cannot be issued to user space.
+#[cfg(target_arch = "aarch64")]
+fn is_reserved_irq(irq: u64) -> bool {
+    // qemu-arm-virt: KERNEL_TIMER_IRQ = 30 (CNTP), VGIC_MAINTENANCE = 25,
+    // VTIMER_EVENT = 27 (CNTV), CNTHP = 26, SGI 0..15 (IPIs 0/1 used by SMP).
+    matches!(irq, 0 | 1 | 2 | 25 | 26 | 27 | 30) || irq < 16
+}
+#[cfg(not(target_arch = "aarch64"))]
+fn is_reserved_irq(_irq: u64) -> bool { false }
+
 fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) -> Result<(), u64> {
     let extra = a.extra;
     let tid = a.tid;
@@ -1792,14 +1803,15 @@ fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) 
                 let trigger = get_arg(tid, 1) != 0;
                 let index = get_arg(tid, 2);
                 let depth = get_arg(tid, 3);
-                // Arch_checkIRQ (ARM): irq > maxIRQ -> RangeError(0, maxIRQ).
-                if irq_w > 1023 { error::set_range_error(0, 1023); return Err(SE_RANGE_ERROR); }
+                // Arch_checkIRQ (ARM qemu-arm-virt): maxIRQ = 159 -> RangeError(0, 159).
+                if irq_w > 159 { error::set_range_error(0, 159); return Err(SE_RANGE_ERROR); }
                 let irq = irq_w as u8;
                 // SMP: PPIs (hw irq < 32) must use IRQIssueIRQHandlerTriggerCore.
                 if irq_w < 32 { return Err(SE_ILLEGAL_OPERATION); }
-                // Kernel timer PPIs (CNTP 30 / CNTV 27 / CNTHP 26) and SGI 1/2
-                // are reserved (seL4 setIRQState IRQReserved).
-                if matches!(irq_w, 26 | 27 | 30 | 1 | 2) { return Err(SE_REVOKE_FIRST); }
+                // Reserved IRQs (seL4 arm boot.c setIRQState IRQReserved):
+                // KERNEL_TIMER_IRQ, VGIC_MAINTENANCE, VTIMER_EVENT and the
+                // IPIs/SGIs. A reserved line is not issueable to user space.
+                if is_reserved_irq(irq_w) { return Err(SE_REVOKE_FIRST); }
                 if object::irq_is_active(irq) || object::notification_for_irq(irq).is_some() {
                     return Err(SE_REVOKE_FIRST);
                 }
@@ -1821,15 +1833,14 @@ fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) 
                 let index = get_arg(tid, 2);
                 let depth = get_arg(tid, 3) & 0xff;
                 let target = get_arg(tid, 4);
-                if irq_w > 1023 { error::set_range_error(0, 1023); return Err(SE_RANGE_ERROR); }
+                if irq_w > 159 { error::set_range_error(0, 159); return Err(SE_RANGE_ERROR); }
                 if target >= crate::sched::MAX_CORES as u64 {
                     error::set_invalid_argument(0);
                     return Err(SE_INVALID_ARGUMENT);
                 }
                 let irq = irq_w as u8;
-                // Kernel timer PPIs are reserved (seL4 IRQReserved): a PPI that
-                // the kernel owns cannot be issued to user space (A40).
-                if matches!(irq_w, 26 | 27 | 30) { return Err(SE_REVOKE_FIRST); }
+                // Reserved PPIs/SGIs (k timer / VGIC maintenance / vtimer / IPI).
+                if is_reserved_irq(irq_w) { return Err(SE_REVOKE_FIRST); }
                 if object::irq_is_active(irq) || object::notification_for_irq(irq).is_some() {
                     return Err(SE_REVOKE_FIRST);
                 }
@@ -1837,7 +1848,8 @@ fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) 
                 if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
                 let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
                 object::set_irq_handler_trigger(hid, trigger);
-                let _ = crate::arch::aarch64::timer::gic_route(irq as u32);
+                // seL4 TriggerCore: route the PPI/SGI to the target core.
+                let _ = crate::arch::aarch64::timer::gic_route_core(irq as u32, target as u32);
                 dest.set(tid, Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0));
                 sched::task_mut(tid).state = sched::ST_RUNNABLE;
                 complete_invocation_success(tid, a.is_call);
@@ -1857,9 +1869,10 @@ fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) 
         let trigger = get_arg(tid, 1) != 0;
         let index = get_arg(tid, 2);
         let depth = get_arg(tid, 3);
-        // Arch_checkIRQ (riscv): irq > maxIRQ (1023) or irq == 0 -> RangeError(1,1023).
-        if irq_w == 0 || irq_w > 1023 {
-            error::set_range_error(1, 1023);
+        // Arch_checkIRQ (riscv qemu-riscv-virt): PLIC_MAX_IRQ = 95; irq 0 is
+        // irqInvalid -> RangeError(1, maxIRQ).
+        if irq_w == 0 || irq_w > 95 {
+            error::set_range_error(1, 95);
             return Err(SE_RANGE_ERROR);
         }
         let irq = irq_w as u8;
