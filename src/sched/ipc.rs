@@ -636,6 +636,13 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
             return;
         }
         if is_blocking {
+            // seL4 receiveIPC (MCS): if this is a blocking receive and we had no
+            // pending notification, return any SC donated through the thread's
+            // bound notification so the thread can passively wait for donations
+            // from endpoint callers (maybeReturnSchedContext) (A33).
+            if ntfn != 0 && task_ref(thread).sc_donated_from >= 0 {
+                let _ = return_donated_sc_locked(thread);
+            }
             let t = task_mut(thread);
             t.state = ST_BLOCKED;
             t.blk_kind = BLK_RECV;

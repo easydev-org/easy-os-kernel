@@ -227,9 +227,18 @@ pub fn destroy(id: u64) -> usize {
             }
         }
         if t == ObjType::IoPort {
-            // seL4 Arch_postCapDeletion: return the I/O port range to the
-            // global allocation bitmap when the final cap is deleted.
+            // seL4 Arch_finaliseCap(io_port) + Arch_postCapDeletion: remove any
+            // guest passthrough for this port range (set the trap bits again on
+            // every VCPU that may have enabled it) and return the range to the
+            // global allocation bitmap.
             let (first, last) = ((*objs())[i].asid_base, (*objs())[i].asid_used);
+            #[cfg(target_arch = "x86_64")]
+            for k in 0..objs().len() {
+                if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Vcpu {
+                    let h = (*objs())[k].mmio_base;
+                    if h != 0 { let _ = crate::vmm::set_io_bitmap(h, first as u16, last as u16, true); }
+                }
+            }
             crate::object::ioport_set_range(first, last, false);
         }
         if t == ObjType::IrqHandler {
