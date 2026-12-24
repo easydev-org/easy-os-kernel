@@ -330,7 +330,7 @@
 
 ---
 
-## 7. 修复进展（`sel4-align` 已推送提交，截至 `67997005`）
+## 7. 修复进展（`sel4-align` 已推送提交，截至 `e6195dd8`）
 
 - `ced5cc4b`：P0 主体 + 一批 P1/P2：A4（x86 调用号重排，同步 ktest/abi_check/easyrt）、
   A29（IOPort 范围/位图/释放）、A55/B29（IO bitmap 默认全 trap + 删除 IOPort 清 trap）、
@@ -365,6 +365,25 @@
 - `ee987565`：X2-7（删除遗留 easyos `sleep`/`park_self`/`exit_with`/`wake_sleepers`/
   `kill_current`/`block_current` 与 `BLK_WAIT`/`BLK_SLEEP`/`BLK_FAULT` 死代码）。
 - `67997005`：A33（`receive_ipc` 遇到属于其它 TCB 的未执行 reply 对象先取消）。
+- `963669f7`：对象模型收敛（X1-3/X1-5/X1-6 第一阶段）与测试补强：
+  - 显式 `PageTable`/PD/PDPT 对象表页改为 untyped carve（不再 `pmm::alloc_frame`），
+    记录 `pt_parent_vspace`/`pt_mapped_addr`；finalise 时按 seL4 `Arch_finaliseCap(page_table)`
+    从父 VSpace detach + 清零表页 + 释放 untyped 位；`free_user_space` 不再把 untyped 页表
+    当 PMM 帧二次释放（新增 `pagetable_is_untyped_page` 守卫，三架构）。
+  - EPT PML4/PDPT/PD/PT 与 IOPageTable 表页改用 untyped `base`；新增
+    `ept_destroy_children`/`destroy_root_children`（三架构）只释放内核动态分配的中间表；
+    销毁 EPT/IOPT 对象只清零其 untyped 页。
+  - x86 `OT_X86_VCPU` 对象大小对齐 seL4 `seL4_VCPUBits=14`（2^14 字节）；aarch64 `clear_eptp`
+    实际清 `vttbr`。
+  - ktest 新增 `tests/mcs.rs`（SchedControl 边界/错误优先级、SchedContext_Consumed、
+    YieldTo inactive/MCP 拒绝、SC 重复绑定、Bind/UnbindObject 通知、TCB_SetTimeoutEndpoint
+    校验）；`tests/vspace.rs` 新增显式 PageTable 映射后删除自动 detach 用例；`tests/cap.rs`
+    新增 untyped 批量 retype 8+9 对象、revoke 后槽位清空且可复用。
+  - 验证：本地 x86_64 KVM ktest 388 passed / 0 failed；aarch64/riscv64 移交 GitHub Actions
+    `ktest.yml` 跑（不再本地 TCG 跑，CI run 51538900688：x86/riscv 已 success，aarch64 进行中）。
+- `e6195dd8`：修复 host-side `testprog/idl_test/cap_props.rs` 的编译（补齐 `abi` 模块路径，
+  改用当前 `CapTable` API `init`/`mint_at`/`revoke_ids`）；`bash testprog/idl_test/run.sh`
+  恢复 `[idl_proptest] ALL PASS`，`abi_check.py` 仍 `ABI_CHECK_PASS`。
 
 按评审撤回、不改的项：B7、A47、A71、A63、B27（见 `ad8e9410`）。A31 已按评审版实现
 （`can_donate` 按 SC live 判断；fault/timeout IPC 用 `do_call=false`）。
@@ -372,4 +391,12 @@
 仍未处理或仅部分处理：A5（ARMSMCCall 条件化/SMC）、A6、A11 其余、A12 细节、A28 真实
 VT-d 机器验证、A33 剩余 reply 链细节、A39（已核对基本一致）、A51（设备 unmap 范围）、
 A54/A56 细节、A61（IOMMU 平台路径）、A65、A69/A70（设计差异/已核对）、A72/A73（已核对）、
-A39/A56 文档项、B17/B18 剩余、B20–B26 剩余、X2 清理项、X1-3/X1-5/X1-6 对象模型收敛。
+A39/A56 文档项、B17/B18 剩余、B20–B26 剩余、X2 清理项、X1-3/X1-5/X1-6 对象模型收敛剩余：
+- VCPU 对象虽按 2^14 对齐分配，但 VMCS/IO bitmap/MSR bitmap/host stack 仍由 `vmm::create`
+  从 PMM 分配（尚未内嵌进 VCPU 对象内存）。
+- TCB 内核栈 / `Task`/`Entry` 全局 side-table 仍在内核 PMM / heap，未改为 untyped carve。
+- 隐式页表路径（`Page_Map` 自动分配中间表）仍在；`free_user_space` 仍负责回收 VSpace 的
+  隐式页表树。
+- MCS 仍是 `sc_period_end` 单时间点 + `sc_refill_idx` 的近似，不是 seL4 的完整环形 refill
+  队列（`refill_budget_check`/`schedule_used`/`refill_unblock_check`）；MCS 测试仅覆盖
+  配置/绑定/接口边界，尚无 budget 耗尽精确时刻或 release queue 语义测试。
