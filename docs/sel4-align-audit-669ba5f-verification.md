@@ -144,6 +144,12 @@ Residual follow-up batch (commit `cc9a0a12`..`94ea4c82`):
   (`f5b3def8`); the static `VCPUS` side table was removed and `vcpu(id)` resolves the object
   base with a live magic.
 - **D7/D9** (`b879656d`): notification wake now handles a bound TCB blocked on its bound notification (seL4 sendSignal BlockedOnReceive) and `maybe_donate_ntfn_sc` uses an unlocked `ntfn_sc` accessor (called under NOTIFY_LOCK); ktest covers a round-robin-SC server call/reply (D7) and an SC-less TCB woken by a notification-bound SC donation (D9).
+- **§5.2 additional tests** (`2fadfcdf`, `4ce9e472`, `423553b2`): `audit.rs` also covers
+  D18/D38 (x86 SYS_VM_ENTER bound-notification NOTIF msgInfo 0/badge/MR0 preserved),
+  D22 (aarch64 VSpace cache bad-range/unmapped/RO-invalidate), D31 (msgInfo length clamp),
+  D32 (DebugNameThread IPC buffer), D33 (notification destroy wakes waiter), D34
+  (suspend/resume cancels blocked receive and restarts), D48 (syscall after child suspend);
+  aarch64 root VSpace ASID map type registered; riscv TCG race in ipc_sumserver fixed.
 - **§5.2 tests**: `ktest/src/tests/audit.rs` covers D13/D15/D16/D37/D40/D42/D44/D45 plus
   D23 (x86/ARM overwrite vs riscv DeleteFirst), D43 untyped copy, D41 zombie CNode SetSpace,
   D14 multi-refill/reconfigure, D25 EPT PML4 destroy keeps explicit PDPT, D24 unaligned EPT
