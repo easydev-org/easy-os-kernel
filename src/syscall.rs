@@ -1833,6 +1833,13 @@ fn decode_irq_handler_invocation(a: &Args, irq_id: u64) -> Result<(), u64> {
             if let Some((io, pin)) = object::irq_handler_pin(irq_id) {
                 let _ = crate::arch::x86_64::ioapic::mask_pin(io as u32, pin as u32, false);
             }
+            #[cfg(target_arch = "riscv64")]
+            {
+                // seL4 riscv PLIC: AckIRQ completes the claimed source
+                // (QEMU PLIC needs complete after the handler acked).
+                let irq = object::irq_of_handler(irq_id);
+                if irq != 255 { crate::arch::riscv64::plic::complete(irq as u32); }
+            }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
             Ok(())
@@ -2741,26 +2748,47 @@ fn decode_vspace_invocation(a: &Args, vs_id: u64, length: u64) -> Result<(), u64
             if end > crate::arch::user_top() {
                 return Err(SE_ILLEGAL_OPERATION);
             }
-            if object::vspace_root(vs_id).is_none() { return Err(SE_INVALID_CAPABILITY); }
-            // Real cache maintenance over the VA range ([start, end), page-clipped).
-            let mut va = start & !0xfff;
-            let stop = end;
+            let root = match object::vspace_root(vs_id) {
+                Some(r) => r,
+                None => { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+            };
+            // seL4 decodeARMVSpaceRootInvocation:
+            //  * resolve the page containing `start`; if it is not mapped, succeed
+            //    silently (no stale data can exist for an unmapped page);
+            //  * refuse to cross a 4 KiB page boundary (RangeError [start, page_end]);
+            //  * operate on the mapped frame's physical address (dc * by PA).
+            if start & !0xfff != (end - 1) & !0xfff {
+                error::set_range_error(start, (start & !0xfff) | 0xfff);
+                return Err(SE_RANGE_ERROR);
+            }
+            let pa = match crate::arch::aarch64::paging::resolve_pa(root, start) {
+                Some(p) => p,
+                None => {
+                    sched::task_mut(tid).state = sched::ST_RUNNABLE;
+                    complete_invocation_success(tid, a.is_call);
+                    return Ok(());
+                }
+            };
+            // Line-by-line over the page, using the physical address (seL4
+            // cache maintenance is performed on the resolved frame).
             unsafe {
+                let mut p = pa & !0x3f;
+                let pend = (pa | 0xfff) + 1;
                 match label {
                     INV_ARMVSPACECLEAN_DATA => {
-                        while va < stop { core::arch::asm!("dc cvau, {}", in(reg) va, options(nostack)); va += 64; }
+                        while p < pend { core::arch::asm!("dc cvau, {}", in(reg) p, options(nostack)); p += 64; }
                         core::arch::asm!("dsb sy", options(nostack));
                     }
                     INV_ARMVSPACEINVALIDATE_DATA => {
-                        while va < stop { core::arch::asm!("dc ivac, {}", in(reg) va, options(nostack)); va += 64; }
+                        while p < pend { core::arch::asm!("dc ivac, {}", in(reg) p, options(nostack)); p += 64; }
                         core::arch::asm!("dsb sy", options(nostack));
                     }
                     INV_ARMVSPACECLEANINVALIDATE_DATA => {
-                        while va < stop { core::arch::asm!("dc civac, {}", in(reg) va, options(nostack)); va += 64; }
+                        while p < pend { core::arch::asm!("dc civac, {}", in(reg) p, options(nostack)); p += 64; }
                         core::arch::asm!("dsb sy", options(nostack));
                     }
                     _ => {
-                        while va < stop { core::arch::asm!("dc cvau, {}", in(reg) va, options(nostack)); va += 64; }
+                        while p < pend { core::arch::asm!("dc cvau, {}", in(reg) p, options(nostack)); p += 64; }
                         core::arch::asm!("dsb sy", "ic iallu", "dsb sy", "isb", options(nostack));
                     }
                 }

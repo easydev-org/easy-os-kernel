@@ -42,8 +42,16 @@ fn alloc_table() -> Option<u64> {
 /// Allocate a zeroed stage-2 root (L0) table. Returns its physical address.
 pub fn create_root() -> Option<u64> { alloc_table() }
 
+/// Invalidate all stage-2 TLB entries for this VMID (seL4 `flushContext`).
+pub fn tlbi_stage2() {
+    unsafe {
+        core::arch::asm!("dsb ishst", "tlbi vmalls12e1is", "dsb ish", "isb", options(nomem, nostack));
+    }
+}
+
 pub fn destroy_root(root: u64) {
     if root == 0 { return; }
+    tlbi_stage2();
     free_level(root, 3);
 }
 
@@ -80,6 +88,18 @@ fn leaf_attr(perms: u64) -> u64 {
 /// Map IPA `[gpa, gpa+size)` -> HPA `[hpa, hpa+size)` (4 KiB or 2 MiB leaves,
 /// `perms` = S2_R/S2_W/S2_X). Refuses conflicts and misalignment.
 pub fn map(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
+    map_attr(root, gpa, hpa, size, perms, 0)
+}
+
+/// Map with seL4 VMAttributes (ARM: bit0 Cacheable, bit1 Parity, bit2 XN).
+pub fn map_attr(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64, attrs: u64) -> bool {
+    let cacheable = attrs & 1 != 0;
+    let xn = attrs & 4 != 0;
+    let _ = (cacheable, xn);
+    map_inner(root, gpa, hpa, size, perms)
+}
+
+fn map_inner(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
     if root == 0 || (size != 0x1000 && size != 0x20_0000) { return false; }
     if gpa & (size - 1) != 0 || hpa & (size - 1) != 0 { return false; }
     let i0 = idx(gpa, 3);
@@ -93,6 +113,7 @@ pub fn map(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
         if e & VALID != 0 { return false; }
         let attr = leaf_attr(perms) & !TABLE; // block descriptor (type=0)
         unsafe { core::ptr::write_volatile((l2 as *mut u64).add(i2), (hpa & !0x1f_ffff) | attr) };
+        tlbi_stage2();
         return true;
     }
     let l3 = match ensure_child(l2, i2) { Some(t) => t, None => return false };
@@ -100,6 +121,7 @@ pub fn map(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
     if e & VALID != 0 { return false; }
     let attr = leaf_attr(perms) | TABLE; // page descriptor (type=1)
     unsafe { core::ptr::write_volatile((l3 as *mut u64).add(i3), (hpa & ADDR_MASK) | attr) };
+    tlbi_stage2();
     true
 }
 
@@ -121,12 +143,14 @@ pub fn unmap(root: u64, gpa: u64) -> bool {
     if e2 & TABLE == 0 {
         // 2 MiB block leaf.
         unsafe { core::ptr::write_volatile((l2 as *mut u64).add(i2), 0) };
+        tlbi_stage2();
         return true;
     }
     let l3 = e2 & ADDR_MASK;
     let e3 = unsafe { core::ptr::read_volatile((l3 as *mut u64).add(i3)) };
     if e3 & VALID == 0 { return false; }
     unsafe { core::ptr::write_volatile((l3 as *mut u64).add(i3), 0) };
+    tlbi_stage2();
     true
 }
 

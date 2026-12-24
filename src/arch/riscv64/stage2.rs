@@ -39,7 +39,16 @@ pub fn create_root() -> Option<u64> {
     Some(base)
 }
 
+/// Invalidate all G-stage TLB entries (`hfence.gvma`). The RV64 toolchain
+/// target used here does not enable the H extension for the mnemonic, so emit
+/// the instruction encoding (hfence.gvma x0, x0 = 0x62000073) directly. This
+/// module is only used by the (currently unreachable) riscv VCPU path.
+pub fn tlbi_stage2() {
+    unsafe { core::arch::asm!(".word 0x62000073", options(nomem, nostack)); }
+}
+
 pub fn destroy_root(root: u64) {
+    tlbi_stage2();
     if root == 0 { return; }
     // Root: 2048 entries over 4 frames.
     for i in 0..2048usize {
@@ -106,6 +115,7 @@ pub fn map(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
         if e & V != 0 { return false; }
         let f = leaf_flags(perms);
         unsafe { core::ptr::write_volatile((l1 as *mut u64).add(i1), (pte_ppn(hpa) << 10) | f) };
+        tlbi_stage2();
         return true;
     }
     let l0 = match ensure_child(l1, i1) { Some(t) => t, None => return false };
@@ -113,6 +123,7 @@ pub fn map(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
     if e & V != 0 { return false; }
     let f = leaf_flags(perms);
     unsafe { core::ptr::write_volatile((l0 as *mut u64).add(i0), (pte_ppn(hpa) << 10) | f) };
+    tlbi_stage2();
     true
 }
 
@@ -129,12 +140,14 @@ pub fn unmap(root: u64, gpa: u64) -> bool {
     if e1 & V == 0 { return false; }
     if e1 & (R | W | X) != 0 {
         unsafe { core::ptr::write_volatile((l1 as *mut u64).add(i1), 0) };
+        tlbi_stage2();
         return true;
     }
     let l0 = ppn_pa(e1);
     let e0 = unsafe { core::ptr::read_volatile((l0 as *mut u64).add(i0)) };
     if e0 & V == 0 { return false; }
     unsafe { core::ptr::write_volatile((l0 as *mut u64).add(i0), 0) };
+    tlbi_stage2();
     true
 }
 
