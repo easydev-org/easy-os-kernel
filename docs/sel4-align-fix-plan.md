@@ -330,7 +330,7 @@
 
 ---
 
-## 7. 修复进展（`sel4-align` 已推送提交，截至 `f9c47e90`）
+## 7. 修复进展（`sel4-align` 已推送提交，截至 `08f864e4`）
 
 - `ced5cc4b`：P0 主体 + 一批 P1/P2：A4（x86 调用号重排，同步 ktest/abi_check/easyrt）、
   A29（IOPort 范围/位图/释放）、A55/B29（IO bitmap 默认全 trap + 删除 IOPort 清 trap）、
@@ -356,10 +356,11 @@
   `docs/KERNEL-ABI.md`）。
 - `f9c47e90`：A40（arm/riscv 保留 timer PPI/SGI）、A57（EPT 1 GiB leaf）、A75（SchedControl
   RangeError min）。
+- `08f864e4`：A31 按评审版实现（`can_donate = sc_obj != 0 && sc_live`；
+  `handle_fault`/`timeout_fault_pub` 传 `do_call=false`，与 seL4 `sendFaultIPC` 一致）。
 
-按评审撤回、不改的项：B7、A47、A71、A63、B27（见 `ad8e9410`）。A31 按评审版实现
-（`can_donate = sc_obj != 0`；do_call 仍为 true，因为 easyos fault IPC 依赖现有 reply 路径，
-后续可按 seL4 `sendFaultIPC` 的 `do_call=false` 再收敛）。
+按评审撤回、不改的项：B7、A47、A71、A63、B27（见 `ad8e9410`）。A31 已按评审版实现
+（`can_donate` 按 SC live 判断；fault/timeout IPC 用 `do_call=false`）。
 
 仍未处理或仅部分处理：A5（ARMSMCCall 条件化/SMC）、A6、A11 其余、A12 细节、A28 真实
 VT-d 机器验证、A33 剩余 reply 链细节、A39（已核对基本一致）、A51（设备 unmap 范围）、
