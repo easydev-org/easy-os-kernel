@@ -99,6 +99,34 @@ pub(crate) unsafe fn run() {
         let ct = syscall_raw(SYS_DEBUG_CAP_IDENTIFY, uif_s, 0, [0; 4], 0, 0).cap;
         check(ct == 1, "bootinfo_user_image_frame_cap");
     }
+    // seL4: device untypeds (isDevice=1) cover non-RAM physical space only.
+    // No device untyped range may overlap any RAM (non-device) untyped range.
+    {
+        let us = bi(BI_UNTYPED);
+        let ue = bi(BI_UNTYPED + 1);
+        let n = (ue - us).min(230u64) as usize;
+        let desc = |i: usize| -> (u64, u64, bool) {
+            let p = *bi_ptr.add(BI_UNTYPED_LIST + i * 2);
+            let d = *bi_ptr.add(BI_UNTYPED_LIST + i * 2 + 1);
+            (p, d & 0xff, (d >> 8) & 1 != 0)
+        };
+        let mut overlap = false;
+        let mut dev_count = 0usize;
+        for i in 0..n {
+            let (dp, db, dev) = desc(i);
+            if !dev { continue; }
+            dev_count += 1;
+            let de = dp.saturating_add(1u64 << db);
+            for j in 0..n {
+                let (rp, rb, rdev) = desc(j);
+                if rdev { continue; }
+                let re = rp.saturating_add(1u64 << rb);
+                if dp < re && rp < de { overlap = true; }
+            }
+        }
+        check(dev_count > 0, "bootinfo_device_untyped_present");
+        check(!overlap, "bootinfo_device_untyped_no_ram_overlap");
+    }
     // numNodes reflects the configured node count (>= online cores).
     check(bi(BI_NUM_NODES) >= 1, "bootinfo_num_nodes_cfg");
     if pslot != 0 && ppages != 0 {

@@ -26,7 +26,35 @@ struct Bitmap {
 /// Written once in `init`; read-only afterwards.
 static RAM_TOP: AtomicU64 = AtomicU64::new(0);
 
+/// Boot memory map: the RAM ranges reported by the bootloader (e820 / PVH
+/// memmap / DTB memory nodes). Used by the boot allocator to exclude RAM from
+/// device untyped carving (seL4 `create_untypeds` iterates the real memory map).
+pub const MAX_RAM_RANGES: usize = 16;
+static RAM_RANGES: SyncCell<[(u64, u64); MAX_RAM_RANGES]> = SyncCell::new([(0, 0); MAX_RAM_RANGES]);
+static RAM_RANGE_N: SyncCell<usize> = SyncCell::new(0);
+
 pub fn ram_top() -> u64 { RAM_TOP.load(Ordering::Relaxed) }
+
+/// Fill `out` with the recorded RAM `(base, size)` ranges; returns the count.
+pub fn ram_ranges(out: &mut [(u64, u64); MAX_RAM_RANGES]) -> usize {
+    let n = unsafe { *RAM_RANGE_N.get() };
+    let r = unsafe { &*RAM_RANGES.get() };
+    for i in 0..n.min(out.len()) { out[i] = r[i]; }
+    n
+}
+
+/// True when `[base, base+size)` overlaps any RAM range.
+pub fn overlaps_ram(base: u64, size: u64) -> bool {
+    let n = unsafe { *RAM_RANGE_N.get() };
+    let r = unsafe { &*RAM_RANGES.get() };
+    let end = base.saturating_add(size);
+    for i in 0..n {
+        let (rb, rs) = r[i];
+        let re = rb.saturating_add(rs);
+        if base < re && rb < end { return true; }
+    }
+    false
+}
 
 /// PMM bitmap: all access is serialized by `LOCK` (or before SMP starts).
 static BITMAP: SyncCell<Bitmap> = SyncCell::new(Bitmap { bits: core::ptr::null_mut(), cap_frames: 0, total: 0, free: 0 });
@@ -243,6 +271,13 @@ pub fn init(start_info: u64) {
 
     lock();
     crate::boot::for_each_ram(start_info, |addr, size| {
+        unsafe {
+            let ri = *RAM_RANGE_N.get();
+            if ri < MAX_RAM_RANGES {
+                (*RAM_RANGES.get())[ri] = (addr, size);
+                *RAM_RANGE_N.get() = ri + 1;
+            }
+        }
         let begin = core::cmp::max(addr, new_reserved_end);
         let end = addr.saturating_add(size);
         if end <= begin {

@@ -236,42 +236,103 @@ pub fn grant_root_caps(
     {
         // seL4 create_untypeds_for_region: device/MMIO regions become
         // power-of-two, naturally aligned device untypeds (isDevice=1). The
-        // platform's discovered slot windows come first (page granular, so a
-        // virtio-mmio driver can retype its exact 4 KiB Frame from
-        // CAP_DEV_UNTYPED(n)), then the remaining non-RAM MMIO ranges are
-        // carved as largest-aligned chunks. Capped so the BootInfo descriptor
-        // table (230 entries) still leaves room for the RAM untypeds.
+        // platform's discovered slot windows (4 KiB granular, so a virtio-mmio
+        // driver can retype its exact 4 KiB Frame from CAP_DEV_UNTYPED(n)) and
+        // the platform device MMIO ranges are collected as physical intervals,
+        // sorted and merged (removing overlap), then clipped against the real
+        // boot RAM map so no RAM address is ever also handed out as a device
+        // untyped (seL4 iterates the real memory map's non-RAM space). Capped so
+        // the BootInfo descriptor table (230 entries) still leaves room for the
+        // RAM untypeds.
         const MAX_DEV_UNTYPEDS: usize = 96;
-        let mut dev: [(u64, u8); MAX_NUM_BOOTINFO_UNTYPED_CAPS] = [(0, 0); MAX_NUM_BOOTINFO_UNTYPED_CAPS];
-        let mut dn = 0usize;
-        let mut add_pages = |b: u64, l: u64| {
-            if l == 0 || b == 0 { return; }
+        const MAX_INTERVALS: usize = 64;
+        let mut iv: [(u64, u64, bool); MAX_INTERVALS] = [(0, 0, false); MAX_INTERVALS];
+        let mut n_iv = 0usize;
+        let mut push_iv = |b: u64, l: u64, pages: bool| {
+            if l == 0 || b == 0 || n_iv >= MAX_INTERVALS { return; }
             let start = b & !0xfff;
             let end = (b + l + 0xfff) & !0xfff;
-            let mut pg = start;
-            while pg < end && dn < MAX_DEV_UNTYPEDS {
-                let mut seen = false;
-                for k in 0..dn { if dev[k].0 == pg { seen = true; break; } }
-                if !seen { dev[dn] = (pg, 12); dn += 1; }
-                pg += 0x1000;
-            }
+            iv[n_iv] = (start, end, pages);
+            n_iv += 1;
         };
         let nslots = crate::platform::slot_count();
         for i in 0..nslots as u64 {
-            if let Some((b, l)) = crate::platform::slot_window(i) { add_pages(b, l); }
+            if let Some((b, l)) = crate::platform::slot_window(i) { push_iv(b, l, true); }
         }
         let mut ranges: [(u64, u64); 8] = [(0, 0); 8];
         let nr = crate::platform::device_ranges(&mut ranges);
         for r in 0..nr {
             let (b, l) = ranges[r];
-            if l == 0 || b == 0 { continue; }
-            let mut cur = b & !0xfff;
-            let end = (b + l + 0xfff) & !0xfff;
-            while cur < end && dn < MAX_DEV_UNTYPEDS {
-                let align = if cur == 0 { 1u64 << MAX_UNTYPED_BITS } else { cur & (!cur + 1) };
-                let mut size = align.min(1u64 << MAX_UNTYPED_BITS);
-                while size > (end - cur) { size >>= 1; }
-                if size < (1u64 << MIN_UNTYPED_BITS) { break; }
+            push_iv(b, l, false);
+        }
+        // Sort by base (insertion sort; tiny array).
+        for i in 1..n_iv {
+            let cur = iv[i];
+            let mut j = i;
+            while j > 0 && iv[j - 1].0 > cur.0 {
+                iv[j] = iv[j - 1];
+                j -= 1;
+            }
+            iv[j] = cur;
+        }
+        // Merge overlapping/adjacent intervals; a page-granular slot window
+        // keeps its granularity if it starts the merged run.
+        let mut merged: [(u64, u64, bool); MAX_INTERVALS] = [(0, 0, false); MAX_INTERVALS];
+        let mut nm = 0usize;
+        for i in 0..n_iv {
+            let (mut b, mut e, pages) = iv[i];
+            // Clip against real RAM ranges: split at RAM boundaries by walking.
+            // (RAM ranges are few; subtract each and re-check.)
+            let mut clips: [(u64, u64); MAX_INTERVALS] = [(0, 0); MAX_INTERVALS];
+            let mut nc = 1usize;
+            clips[0] = (b, e);
+            let mut rr = [(0u64, 0u64); crate::pmm::MAX_RAM_RANGES];
+            let nrr = crate::pmm::ram_ranges(&mut rr);
+            for r in 0..nrr {
+                let (rb, rs) = rr[r];
+                let re = rb.saturating_add(rs);
+                let mut next: [(u64, u64); MAX_INTERVALS] = [(0, 0); MAX_INTERVALS];
+                let mut nn = 0usize;
+                for c in 0..nc {
+                    let (cb, ce) = clips[c];
+                    if ce <= rb || cb >= re { if nn < MAX_INTERVALS { next[nn] = (cb, ce); nn += 1; } continue; }
+                    if cb < rb && nn < MAX_INTERVALS { next[nn] = (cb, rb); nn += 1; }
+                    if ce > re && nn < MAX_INTERVALS { next[nn] = (re, ce); nn += 1; }
+                }
+                nc = nn;
+                for c in 0..nc { clips[c] = next[c]; }
+                if nc == 0 { break; }
+            }
+            for c in 0..nc {
+                let (cb, ce) = clips[c];
+                if ce <= cb { continue; }
+                if nm > 0 && cb <= merged[nm - 1].1 {
+                    if ce > merged[nm - 1].1 { merged[nm - 1].1 = ce; }
+                    if pages && merged[nm - 1].0 == cb { merged[nm - 1].2 = true; }
+                } else if nm < MAX_INTERVALS {
+                    merged[nm] = (cb, ce, pages);
+                    nm += 1;
+                }
+            }
+            let _ = (&mut b, &mut e);
+        }
+        // Carve chunks from each merged non-RAM interval.
+        let mut dev: [(u64, u8); MAX_NUM_BOOTINFO_UNTYPED_CAPS] = [(0, 0); MAX_NUM_BOOTINFO_UNTYPED_CAPS];
+        let mut dn = 0usize;
+        for m in 0..nm {
+            let (mb, me, pages) = merged[m];
+            let mut cur = mb;
+            while cur < me && dn < MAX_DEV_UNTYPEDS {
+                let size = if pages {
+                    0x1000u64
+                } else {
+                    let align = if cur == 0 { 1u64 << MAX_UNTYPED_BITS } else { cur & (!cur + 1) };
+                    let mut sz = align.min(1u64 << MAX_UNTYPED_BITS);
+                    while sz > (me - cur) { sz >>= 1; }
+                    sz
+                };
+                if size < (1u64 << MIN_UNTYPED_BITS) || cur + size > me { break; }
+                if crate::pmm::overlaps_ram(cur, size) { cur += size; continue; }
                 let size_bits = size.trailing_zeros() as u8;
                 let mut seen = false;
                 for k in 0..dn { if dev[k].0 == cur { seen = true; break; } }
