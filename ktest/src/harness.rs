@@ -729,7 +729,7 @@ pub(crate) unsafe fn new_thread(entry: u64) -> u64 {
     let idx = THREAD_STACK_NEXT & 7;
     THREAD_STACK_NEXT += 1;
     let base = (&raw mut THREAD_STACKS) as u64 + (idx as u64) * 8192;
-    let top = base + 8192 - 16;
+    let top = (base + 8192 - 16) & !15u64;
     // Each thread gets its own IPC buffer frame mapped at IPC_BUF_VA + idx*0x1000.
     let ipcbuf_frame = make_frame();
     if is_err(ipcbuf_frame) { return ipcbuf_frame; }

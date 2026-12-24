@@ -416,7 +416,7 @@ pub(crate) unsafe fn run() {
         check(r == 0, "audit_d7_configure_round_robin");
         let r = invoke_caps(t7, INV_TCBSETSCHEDPARAMS, &[255, 200], &[SELF_TCB, sc7, 0]);
         check(r == 0, "audit_d7_bind_rr_sc");
-        let stack_top = (&raw mut D7_STACK as usize) + 8192 - 16;
+        let stack_top = ((&raw mut D7_STACK as usize) + 8192 - 16) & !15usize;
         write_thread_entry(t7, d7_rr_server as *const () as usize as u64, stack_top as u64);
         let r = thread_resume(t7);
         check(r == 0, "audit_d7_resume");
@@ -454,7 +454,7 @@ pub(crate) unsafe fn run() {
         check(r == 0, "audit_d9_configure");
         let r = invoke_caps(t9, INV_TCBBINDNOTIFICATION, &[], &[nf9]);
         check(r == 0, "audit_d9_bind_ntfn_to_tcb");
-        let stack_top = (&raw mut D9_STACK as usize) + 8192 - 16;
+        let stack_top = ((&raw mut D9_STACK as usize) + 8192 - 16) & !15usize;
         write_thread_entry(t9, d9_waiter as *const () as usize as u64, stack_top as u64);
         let r = thread_resume(t9);
         check(r == 0, "audit_d9_resume");
@@ -563,7 +563,7 @@ pub(crate) unsafe fn run() {
         check(!is_err(sc), "audit_d33_sc_create");
         let r = invoke_caps(t, INV_TCBSETSCHEDPARAMS, &[255, 200], &[SELF_TCB, sc, 0]);
         check(r == 0, "audit_d33_bind_sc");
-        let top = (&raw mut D33_STACK as usize) + 8192 - 16;
+        let top = ((&raw mut D33_STACK as usize) + 8192 - 16) & !15usize;
         write_thread_entry(t, d33_ntfn_waiter as *const () as usize as u64, top as u64);
         let r = thread_resume(t);
         check(r == 0, "audit_d33_resume");
@@ -605,7 +605,7 @@ pub(crate) unsafe fn run() {
         check(!is_err(sc), "audit_d34_sc_create");
         let r = invoke_caps(t, INV_TCBSETSCHEDPARAMS, &[255, 200], &[SELF_TCB, sc, 0]);
         check(r == 0, "audit_d34_bind_sc");
-        let top = (&raw mut D34_STACK as usize) + 8192 - 16;
+        let top = ((&raw mut D34_STACK as usize) + 8192 - 16) & !15usize;
         write_thread_entry(t, d34_ep_waiter as *const () as usize as u64, top as u64);
         let r = thread_resume(t);
         check(r == 0, "audit_d34_resume");
