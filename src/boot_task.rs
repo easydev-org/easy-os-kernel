@@ -499,7 +499,12 @@ pub fn grant_root_caps(
     let mut payload_size = 0u64;
     if let Some((pa, sz)) = payload {
         let pages = (sz + 0xfff) / 0x1000;
-        if pages > 0 && pages <= 512 && crate::pmm::reserve_range(pa, sz) {
+        // One Frame cap per payload page in the root CNode. The only real
+        // bound is the CNode capacity (seL4 gives the root task its modules
+        // as Frame caps in the initial CSpace, with no 2 MiB limit).
+        let cnode_cap = 1u64 << ROOT_CNODE_SIZE_BITS;
+        let free_slots = cnode_cap.saturating_sub(slot);
+        if pages > 0 && pages <= free_slots && crate::pmm::reserve_range(pa, sz) {
             let mut ok = true;
             let first_slot = slot;
             for p in 0..pages {
