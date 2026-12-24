@@ -73,14 +73,31 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
     };
     let sys = scno as i64;
     // Debug / extension syscalls (seL4 handleUnknownSyscall path).
+    if sys == SYS_SET_TLS_BASE {
+        // seL4 MCS: SysSetTLSBase runs inside MCS_DO_IF_BUDGET, i.e. the thread
+        // must have a scheduling context (with budget) to make the call (A30).
+        let has_sc = { let t = sched::task_ref(tid); t.sc_obj == 0 || t.sc_budget > 0 };
+        if !has_sc {
+            serial::write_str("[mk] SetTLSBase without budget\n");
+            return scno;
+        }
+    }
     match sys {
         SYS_DEBUG_PUT_CHAR => {
+            // seL4 CONFIG_PRINTING: the debug putchar syscall exists only when
+            // printing is enabled (the reference config has it on).
             serial::write_byte(cptr as u8);
             return scno;
         }
         SYS_DEBUG_HALT => {
             serial::write_str("[mk] DebugHalt\n");
             loop { crate::arch::idle_halt(); }
+        }
+        SYS_DEBUG_SNAPSHOT => {
+            // seL4 CONFIG_DEBUG_BUILD: DebugSnapshot records capDL state. easyos
+            // has no capDL writer; ktest expects the call to succeed with the
+            // capRegister left as-is (keep returning scno, A1 documented).
+            return scno;
         }
         SYS_DEBUG_CAP_IDENTIFY => {
             let out = match cspace::lookup_cap(tid, cptr) {
@@ -135,7 +152,6 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             crate::serial::write_str("\n");
             return scno;
         }
-        SYS_DEBUG_SNAPSHOT => { return scno; }
         SYS_SET_TLS_BASE => {
             let t = sched::task_mut(tid);
             t.tls_base = cptr;
@@ -1565,10 +1581,12 @@ fn decode_domain_invocation(a: &Args, length: u64) -> Result<(), u64> {
     let tid = a.tid;
     match a.label as u32 {
         INV_DOMAINSETSET => {
+            // seL4 decodeDomainInvocation: truncated message, then domain range,
+            // then the TCB extra cap (TruncatedMessage / InvalidArgument(1)).
             if length < 1 { return Err(SE_TRUNCATED_MESSAGE); }
-            if a.extra_caps_n() == 0 { return Err(SE_TRUNCATED_MESSAGE); }
             let domain = get_arg(tid, 0);
             if domain >= NUM_DOMAINS as u64 { error::set_invalid_argument(0); return Err(SE_INVALID_ARGUMENT); }
+            if a.extra_caps_n() == 0 { return Err(SE_TRUNCATED_MESSAGE); }
             let tcap = a.extra_cap(tid, 0);
             let tcb_id = match tcap.kind {
                 ObjKind::Tcb(id) => id,
@@ -3081,10 +3099,12 @@ fn decode_ept_invocation(a: &Args, cap: Cap, slot: cspace::SlotRef, length: u64)
                     error::set_invalid_capability(1);
                     SE_INVALID_CAPABILITY
                 })?;
-                let (table_id, level) = match cap.kind {
-                    ObjKind::EptPdpt(id) => (id, 1u64),
-                    ObjKind::EptPd(id) => (id, 2u64),
-                    ObjKind::EptPt(id) => (id, 3u64),
+                // seL4 decodeX86EPTInvocation dispatches on the invocation
+                // label; a label/table kind mismatch is IllegalOperation.
+                let (table_id, level) = match (label, cap.kind) {
+                    (INV_X86EPTPDPTMAP, ObjKind::EptPdpt(id)) => (id, 1u64),
+                    (INV_X86EPTPDMAP, ObjKind::EptPd(id)) => (id, 2u64),
+                    (INV_X86EPTPTMAP, ObjKind::EptPt(id)) => (id, 3u64),
                     _ => return Err(SE_ILLEGAL_OPERATION),
                 };
                 let table_pa = object::ept_table_pa(table_id).ok_or(SE_INVALID_CAPABILITY)?;
@@ -3106,10 +3126,16 @@ fn decode_ept_invocation(a: &Args, cap: Cap, slot: cspace::SlotRef, length: u64)
             }
             INV_X86EPTPDPTUNMAP | INV_X86EPTPDUNMAP | INV_X86EPTPTUNMAP => {
                 let cur = slot.cap(tid);
-                let (table_id, level) = match cur.kind {
-                    ObjKind::EptPdpt(id) => (id, 1u64),
-                    ObjKind::EptPd(id) => (id, 2u64),
-                    ObjKind::EptPt(id) => (id, 3u64),
+                // seL4 unmapEPT*: the cap must be the final capability
+                // (RevokeFirst otherwise), and the label must match the table.
+                if cap_has_children(cur.id) {
+                    error::set_revoke_first(0);
+                    return Err(SE_REVOKE_FIRST);
+                }
+                let (table_id, level) = match (label, cur.kind) {
+                    (INV_X86EPTPDPTUNMAP, ObjKind::EptPdpt(id)) => (id, 1u64),
+                    (INV_X86EPTPDUNMAP, ObjKind::EptPd(id)) => (id, 2u64),
+                    (INV_X86EPTPTUNMAP, ObjKind::EptPt(id)) => (id, 3u64),
                     _ => return Err(SE_ILLEGAL_OPERATION),
                 };
                 if !cur.mapped || cur.map_type != crate::cap::MAP_EPT {

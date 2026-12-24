@@ -441,7 +441,11 @@ pub fn grant_root_caps(
     if payload.is_some() { extra_need += BOOTINFO_HEADER_BYTES + 24; }
     if extra_need == 0 { extra_need = BOOTINFO_HEADER_BYTES; } // padding chunk
     const MAX_EXTRA_BI_PAGES: usize = 64;
-    let extra_pages = ((extra_need + 0xFFF) / 0x1000).clamp(1, MAX_EXTRA_BI_PAGES);
+    // seL4 `calculate_extra_bi_size_bits`: the extra BootInfo region is a
+    // power-of-two number of pages (extraBIPages / extraLen chunk layout
+    // assumes it, and BootInfo consumers map BIT(size_bits) pages).
+    let raw_pages = ((extra_need + 0xFFF) / 0x1000).max(1);
+    let extra_pages = raw_pages.next_power_of_two().min(MAX_EXTRA_BI_PAGES);
     let extra_cap = extra_pages * 0x1000;
     let extra_phys = match crate::pmm::alloc_contiguous(extra_pages) {
         Some(p) => { unsafe { core::ptr::write_bytes(p as *mut u8, 0, extra_cap) }; p }
