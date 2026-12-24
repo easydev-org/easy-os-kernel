@@ -190,6 +190,8 @@ pub fn derive_cap_checked(cap: Cap, rights: Rights, new_badge: Option<u64>, pare
         ObjKind::PageTable(_) | ObjKind::VSpace(_) => {
             if !cap.mapped { return None; }
         }
+        // seL4 deriveCap(zombie_cap) returns null_cap -> IllegalOperation.
+        ObjKind::Zombie(_) => return None,
         _ => {}
     }
     Some(derive_cap(cap, rights, new_badge, parent_id))

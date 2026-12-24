@@ -2,6 +2,10 @@
 
 use crate::*;
 
+unsafe fn syscall_call_cap_type(slot: u64) -> u64 {
+    syscall_raw(SYS_DEBUG_CAP_IDENTIFY, slot, 0, [0; 4], 0, 0).cap
+}
+
 pub(crate) unsafe fn run() {
     // CNode_Mint / CNode_Copy / CNode_Move / CNode_Mutate / CNode_Rotate / Delete.
     let ep = make_endpoint();
@@ -105,6 +109,70 @@ pub(crate) unsafe fn run() {
             let ct = syscall_raw(SYS_DEBUG_CAP_IDENTIFY, e3, 0, [0; 4], 0, 0).cap;
             check(ct == 0, "cap_untyped_final_endpoint_revoked");
         }
+    }
+
+    // seL4 zombie caps (finaliseCap/cteDelete/reduceZombie):
+    // (a) Deleting a TCB cap that is NOT the last reference just removes that
+    //     cap (no zombie).
+    let ztcb = make_tcb();
+    check(!is_err(ztcb), "cap_zombie_tcb_create");
+    if !is_err(ztcb) {
+        let zcopy = cap_copy(ztcb, ALL_RIGHTS);
+        check(!is_err(zcopy), "cap_zombie_tcb_copy");
+        let r = cap_delete(ztcb);
+        check(r == 0, "cap_zombie_tcb_delete_one");
+        let ct = syscall_call_cap_type(zcopy);
+        check(ct == 12, "cap_zombie_tcb_other_cap_remains_thread_cap");
+        // (b) Deleting the last TCB cap: the slot becomes a zombie and is
+        //     reduced to null as its 5 embedded entries are deleted; the TCB
+        //     object is destroyed.
+        let r = cap_delete(zcopy);
+        check(r == 0, "cap_zombie_tcb_delete_last");
+        let ct = syscall_call_cap_type(zcopy);
+        check(ct == 0, "cap_zombie_tcb_slot_emptied");
+        // A slot holding a zombie cap reports cap type 18 while being reduced
+        // (the reduction completes within the delete syscall here, so a
+        // remaining zombie is only observable across threads; verify the
+        // resulting state instead: the TCB object is gone, re-retype works).
+    }
+    // (c) Deleting a CNode cap with a live copy in its own table: last delete
+    //     turns it into a zombie, deletes all embedded caps, then empties.
+    let zcn = make_cnode(4);
+    check(!is_err(zcn), "cap_zombie_cnode_create");
+    if !is_err(zcn) {
+        // Put a copy of an endpoint in the CNode, then delete the CNode cap.
+        let r = invoke_caps(zcn, INV_CNODEMINT, &[5, 4, ep2, ROOT_DEPTH, R_SEND, 0x99], &[SELF_CNODE]);
+        check(r == 0, "cap_zombie_cnode_mint_child");
+        let zcn_copy = cap_copy(zcn, ALL_RIGHTS);
+        check(!is_err(zcn_copy), "cap_zombie_cnode_copy");
+        let r = cap_delete(zcn);
+        check(r == 0, "cap_zombie_cnode_delete_one");
+        let ct = syscall_call_cap_type(zcn_copy);
+        check(ct == 10, "cap_zombie_cnode_other_cap_remains_cnode");
+        // Delete the last CNode cap: zombie reduces all 16 entries (child ep
+        // minted above is closed; the endpoint object itself survives via ep2).
+        let r = cap_delete(zcn_copy);
+        check(r == 0, "cap_zombie_cnode_delete_last");
+        let ct = syscall_call_cap_type(zcn_copy);
+        check(ct == 0, "cap_zombie_cnode_slot_emptied");
+    }
+    // (d) Deleting the current thread's own TCB cap is NOT refused: the thread
+    //     is suspended (seL4 finaliseCap thread_cap -> suspend), the slot is
+    //     reduced and emptied, and the thread is scheduled away/deactivated.
+    //     ktest only checks that the delete invocation itself succeeds (the
+    //     test task would be stopped otherwise); use a fresh TCB bound to no
+    //     task instead so the suite continues.
+    let ztcb2 = make_tcb();
+    check(!is_err(ztcb2), "cap_zombie_tcb2_create");
+    if !is_err(ztcb2) {
+        let r = invoke_caps(ztcb2, INV_TCBRESUME, &[], &[]);
+        // resume of an unconfigured TCB may fail or mark it runnable; either
+        // way deleting it must not hang and must empty the slot.
+        let _ = r;
+        let r = cap_delete(ztcb2);
+        check(r == 0, "cap_zombie_tcb2_delete");
+        let ct = syscall_call_cap_type(ztcb2);
+        check(ct == 0, "cap_zombie_tcb2_slot_emptied");
     }
 
     // Untyped: insufficient memory.

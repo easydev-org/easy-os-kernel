@@ -193,7 +193,8 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
         SYS_YIELD => { handle_yield(tid); }
         _ => { handle_unknown_syscall(tid, scno); }
     }
-    if sched::task_ref(tid).state == sched::ST_BLOCKED {
+    let st = sched::task_ref(tid).state;
+    if st == sched::ST_BLOCKED || st == sched::ST_DEAD || st == sched::ST_INACTIVE || st == sched::ST_SUSPENDED {
         sched::schedule();
     }
     scno
@@ -253,6 +254,7 @@ fn cap_type_word(k: ObjKind) -> u64 {
         ObjKind::IoPort(_) => 19,               // io_port_cap
         ObjKind::IoPageTable(_) => 17,          // io_page_table_cap
         ObjKind::IOSpace(_) => 15,              // io_space_cap
+        ObjKind::Zombie(_) => 18,               // zombie_cap
     }
 }
 
@@ -592,6 +594,7 @@ fn decode_invocation(
         ObjKind::IoPageTable(_) => {
             decode_iopagetable_invocation(a, length)
         }
+        ObjKind::Zombie(_) => Err(SE_ILLEGAL_OPERATION),
         _ => Err(SE_ILLEGAL_OPERATION),
     }
 }
@@ -806,14 +809,12 @@ fn decode_cnode_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
             Ok(())
         }
         INV_CNODEDELETE => {
-            let c = dest_slot.cap(tid);
-            if would_delete_self(tid, &c) {
-                error::set_revoke_first(0);
-                return Err(SE_REVOKE_FIRST);
-            }
             delete_slot(tid, dest_slot);
-            sched::task_mut(tid).state = sched::ST_RUNNABLE;
-            complete_invocation_success(tid, a.is_call);
+            let st = sched::task_ref(tid).state;
+            if st != sched::ST_DEAD && st != sched::ST_INACTIVE {
+                sched::task_mut(tid).state = sched::ST_RUNNABLE;
+                complete_invocation_success(tid, a.is_call);
+            }
             Ok(())
         }
         INV_CNODECANCELBADGEDSENDS => {
@@ -851,6 +852,9 @@ fn decode_cnode_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
                     if length < 5 { return Err(SE_TRUNCATED_MESSAGE); }
                     let rights = Rights::from_word(get_arg(tid, 4));
                     let masked = cspace::mask_cap_rights(rights, src_cap);
+                    // seL4 deriveCap: a zombie source yields a null cap ->
+                    // IllegalOperation.
+                    if matches!(masked.kind, ObjKind::Zombie(_)) { return Err(SE_ILLEGAL_OPERATION); }
                     new_cap = match cspace::derive_cap_checked(masked, masked.rights, None, src_cap.id) {
                         Some(c) => c,
                         None => {
@@ -943,47 +947,112 @@ fn decode_cnode_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
 
 /// Delete the capability in `slot`, finalising the object if this was the last
 /// capability to it.
-/// seL4 `slotCapLongRunningDelete`: deleting the current thread's own TCB or
-/// root CNode cap is not allowed to finalise the object while it is running.
-/// We return the protection status without removing the cap (seL4 turns it
-/// into a zombie and completes the delete when the thread next runs/switch).
-fn would_delete_self(tid: usize, cap: &Cap) -> bool {
+/// seL4 `slotCapLongRunningDelete`: these cap kinds have embedded capability
+/// entries, so their final capability becomes a zombie first.
+fn has_embedded_caps(cap: &Cap) -> bool {
+    matches!(cap.kind, ObjKind::Tcb(_) | ObjKind::CNode(_))
+}
+
+/// seL4 `finaliseCap`: returns the zombie type/count for a TCB or CNode cap.
+fn zombie_shape(cap: &Cap) -> (u8, u64) {
     match cap.kind {
-        ObjKind::Tcb(id) => {
-            let t = sched::task_ref(tid);
-            t.tcb_obj == id && tid == sched::cur_tid()
-        }
-        ObjKind::CNode(_) => {
-            let t = sched::task_ref(tid);
-            matches!(t.root_cap.kind, ObjKind::CNode(id) if id == cap_obj_id(&cap.kind))
-        }
-        _ => false,
+        ObjKind::Tcb(_) => (crate::cap::ZOMBIE_TCB, crate::cap::TCB_EMBEDDED_ENTRIES),
+        ObjKind::CNode(_) => (cap.radix.max(0), 1u64 << cap.radix),
+        _ => (0, 0),
     }
 }
-#[inline]
-fn cap_obj_id(k: &ObjKind) -> u64 { crate::cap::obj_id_of(*k) }
 
-pub fn delete_slot(tid: usize, slot: cspace::SlotRef) {
-    let cap = slot.cap(tid);
+/// seL4 `finaliseCap` for a TCB being deleted: unbind its notification and
+/// scheduling context, then suspend the thread (seL4 finaliseCap(thread_cap)).
+fn prepare_tcb_finalise(tcb_id: u64) {
+    if let Some(i) = object::idx(tcb_id) {
+        if (*object::objs())[i].live && (*object::objs())[i].ty == object::ObjType::Tcb {
+            let ntfn = (*object::objs())[i].tcb_bound_ntfn;
+            (*object::objs())[i].tcb_bound_ntfn = 0;
+            if ntfn != 0 { let _ = object::notification_unbind_tcb(ntfn); }
+            let sc = (*object::objs())[i].tcb_sc;
+            if sc != 0 {
+                (*object::objs())[i].tcb_sc = 0;
+                object::sc_unbind_tcb_by_sc(sc);
+            }
+        }
+    }
+    let bound = object::tcb_bound_tid(tcb_id);
+    if bound >= 0 && (bound as usize) < sched::task_count() {
+        let _ = sched::suspend_task(bound as usize);
+    }
+}
+
+/// Delete one capability cell, finalising the object if this is the cap's
+/// final reference. A final TCB/CNode cap becomes a zombie in its slot and its
+/// embedded entries are deleted one by one (seL4 `finaliseSlot`/`reduceZombie`);
+/// `place` is the slot the zombie is written to (None for TCB embedded entries,
+/// which are processed to completion in place).
+fn finalise_cap_value(mut cap: Cap, place: Option<cspace::SlotRef>, tid: usize) {
     if cap.is_null() { return; }
-    if would_delete_self(tid, &cap) {
-        // Manifest as a zombie: revoke descendants and null the slot, but keep
-        // the object alive until the task is torn down (Task/TCB teardown
-        // releases the objects via release_task_objects).
-        let _ = object::revoke_cap_subtree(cap.id);
-        let _ = slot.take(tid);
+    if let ObjKind::Zombie(obj) = cap.kind {
+        // A zombie cap left in a slot: reduce the remaining embedded entries.
+        let zt = cap.zombie_type;
+        let n = cap.zombie_n;
+        reduce_zombie(obj, zt, n, place, tid);
         return;
     }
-    let cap = slot.take(tid);
-    if cap.is_null() { return; }
-    // seL4 cteDelete deletes the capability and its whole derivation subtree.
-    let _ = object::revoke_cap_subtree(cap.id);
+    // seL4 cteDelete (CNode_Delete) removes only this capability cell; its
+    // derivation descendants are removed by CNode_Revoke (cteRevoke), not by
+    // Delete. The object is finalised only when no cap to it remains.
     if let ObjKind::Untyped(uid) = cap.kind {
         // seL4 finaliseCap(Untyped): the last cap to an untyped revokes every
         // child object carved from the region and resets its allocation state.
         if !object::any_cap_to(cap.kind) { reclaim_untyped(uid); }
     }
+    if has_embedded_caps(&cap) && !object::any_cap_to(cap.kind) {
+        let (zt, n) = zombie_shape(&cap);
+        let obj = crate::cap::obj_id_of(cap.kind);
+        if let ObjKind::Tcb(_) = cap.kind { prepare_tcb_finalise(obj); }
+        if let Some(slot) = place {
+            slot.set(tid, Cap::zombie(obj, zt, n));
+        }
+        reduce_zombie(obj, zt, n, place, tid);
+        return;
+    }
     finalise_cap(cap);
+}
+
+/// seL4 `reduceZombie`: delete the `n` embedded capability entries of the
+/// zombie's object (TCB embedded CNode or CNode table), then destroy the
+/// object and empty the zombie's slot when the count reaches zero.
+fn reduce_zombie(obj: u64, zombie_type: u8, mut n: u64, place: Option<cspace::SlotRef>, tid: usize) {
+    while n > 0 {
+        n -= 1;
+        if let Some(slot) = place {
+            slot.set(tid, Cap::zombie(obj, zombie_type, n));
+        }
+        if zombie_type == crate::cap::ZOMBIE_TCB {
+            let idx = n as usize;
+            let cap = object::tcb_slot(obj, idx);
+            let _ = object::tcb_set_slot(obj, idx, crate::cap::EMPTY_CAP);
+            finalise_cap_value(cap, None, tid);
+        } else {
+            let sr = cspace::SlotRef { cnode_id: obj, index: n as usize };
+            let cap = sr.take(tid);
+            finalise_cap_value(cap, Some(sr), tid);
+        }
+    }
+    if let Some(slot) = place {
+        slot.set(tid, crate::cap::EMPTY_CAP);
+    }
+    // Destroy the object itself (the last reference was the zombie).
+    if zombie_type == crate::cap::ZOMBIE_TCB {
+        let _ = object::destroy(obj);
+    } else {
+        let _ = object::destroy(obj);
+    }
+}
+
+pub fn delete_slot(tid: usize, slot: cspace::SlotRef) {
+    let cap = slot.take(tid);
+    if cap.is_null() { return; }
+    finalise_cap_value(cap, Some(slot), tid);
 }
 
 /// seL4 `finaliseCap(Untyped)`: revoke all children carved from `uid`, clear

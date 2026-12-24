@@ -396,6 +396,20 @@ pub fn release_task_objects(tid: usize) {
     }
 }
 
+/// Unbind any TCB that has been bound to scheduling context `sc_id` (used by
+/// seL4 finaliseCap(SchedContext) via schedContext_unbindAllTCBs).
+pub fn sc_unbind_tcb_by_sc(sc_id: u64) {
+    if let Some(i) = idx(sc_id) {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext {
+            let t = (*objs())[i].sc_tcb;
+            (*objs())[i].sc_tcb = -1;
+            if t >= 0 && (t as usize) < crate::sched::task_count() {
+                crate::sched::unbind_sc_from_task(t as usize);
+            }
+        }
+    }
+}
+
 pub fn sc_unbind_task(tid: usize) -> u64 {
     if tid == 0 || tid >= crate::sched::task_count() { return 0; }
     for i in 0..objs().len() {

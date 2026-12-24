@@ -63,6 +63,9 @@ pub enum ObjKind {
     IoPort(u64),
     IoPageTable(u64),
     IOSpace(u64),
+    /// seL4 zombie capability: the target object (TCB or CNode id) whose
+    /// embedded capability entries are being finalised one by one.
+    Zombie(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -84,6 +87,11 @@ pub struct Cap {
     pub is_device: bool,
     /// Mapping state for Frame / PageTable / VSpace / EPT / IO caps.
     pub mapped: bool,
+    /// seL4 `cap_zombie_cap` data: `zombie_type` (0 = not a zombie,
+    /// `ZOMBIE_TCB` = 0xFF, else the CNode radix) and remaining embedded
+    /// capability entries (`zombie_n`). Only meaningful for ObjKind::Zombie.
+    pub zombie_type: u8,
+    pub zombie_n: u64,
     /// seL4 `capFMapType`: which mapping kind `mapped_asid` refers to
     /// (`MAP_NONE` / `MAP_VSPACE` / `MAP_EPT` / `MAP_IOSPACE`).
     pub map_type: u8,
@@ -111,11 +119,19 @@ pub const EMPTY_CAP: Cap = Cap {
     free_index: 0,
     block_size: 0,
     is_device: false,
+    zombie_type: 0,
+    zombie_n: 0,
     mapped: false,
     map_type: MAP_NONE,
     mapped_asid: 0,
     mapped_vaddr: 0,
 };
+
+/// seL4 `ZombieType_ZombieTCB` (BIT(wordRadix) folded into the 7-bit type).
+pub const ZOMBIE_TCB: u8 = 0x7f;
+/// seL4 TCB embedded CNode radix (`TCB_CNODE_RADIX`): 5 entries in MCS.
+pub const ZOMBIE_TCB_RADIX: u8 = 4;
+pub const TCB_EMBEDDED_ENTRIES: u64 = 5;
 
 static NEXT_CAP_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 #[inline]
@@ -134,6 +150,7 @@ impl Cap {
             kind, rights, badge, guard: 0, guard_size: 0, radix: 0,
             id: next_cap_id(), parent_id: 0,
             free_index: 0, block_size: 0, is_device: false,
+            zombie_type: 0, zombie_n: 0,
             mapped: false, map_type: MAP_NONE, mapped_asid: 0, mapped_vaddr: 0,
         }
     }
@@ -151,8 +168,21 @@ impl Cap {
             id: next_cap_id(),
             parent_id: 0,
             free_index: 0, block_size: 0, is_device: false,
+            zombie_type: 0, zombie_n: 0,
             mapped: false, map_type: MAP_NONE, mapped_asid: 0, mapped_vaddr: 0,
         }
+    }
+
+    /// seL4 `Zombie_new(number, type, ptr)`: a capability standing in for the
+    /// final capability of a TCB/CNode while its embedded entries are deleted.
+    pub fn zombie(ptr: u64, zombie_type: u8, number: u64) -> Cap {
+        let mut c = EMPTY_CAP;
+        c.kind = ObjKind::Zombie(ptr);
+        c.rights = Rights::ALL;
+        c.id = next_cap_id();
+        c.zombie_type = zombie_type;
+        c.zombie_n = number;
+        c
     }
 
     #[inline]
@@ -257,6 +287,7 @@ impl CapTable {
             if let Some(m) = self.slot_mut(slot) {
                 *m = Cap { kind, rights, badge, guard: 0, guard_size: 0, radix: 0,
                     id: next_cap_id(), parent_id, free_index: 0, block_size: 0, is_device: false,
+                    zombie_type: 0, zombie_n: 0,
                     mapped: false, map_type: MAP_NONE, mapped_asid: 0, mapped_vaddr: 0 };
                 return true;
             }
