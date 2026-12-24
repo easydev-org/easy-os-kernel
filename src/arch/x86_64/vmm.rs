@@ -283,6 +283,14 @@ fn fixed_bits() -> FixedBits {
     unsafe {
         let f = &mut *ZERO_FIXED.get();
         if !f.ready {
+            // On CPUs without VMX (e.g. AMD) the VMX capability MSRs do not
+            // exist and rdmsr raises #GP; leave the fixed bits zero so all VMX
+            // field writes/reads fail cleanly with IllegalOperation instead of
+            // faulting in the kernel.
+            if !cpuid_vmx() {
+                f.ready = true;
+                return *f;
+            }
             let use_true = (rdmsr(IA32_VMX_BASIC) >> 55) & 1 != 0;
             let (pin, primary, exit, entry) = if use_true {
                 (0x48du32, 0x48eu32, 0x48fu32, 0x490u32)
