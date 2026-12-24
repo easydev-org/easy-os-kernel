@@ -267,7 +267,6 @@ pub(crate) const BI_SCHEDCONTROL: usize = 19;
 pub(crate) const BI_UNTYPED: usize = 21;
 pub(crate) const BI_UNTYPED_LIST: usize = 23;
 pub(crate) const BI_EXTRA_OFFSET: usize = 4096;
-pub(crate) const EASY_BOOTINFO_PAYLOAD: u64 = 0x1000;
 
 pub(crate) const TASK_UNUSED: u64 = 0;
 pub(crate) const TASK_RUNNABLE: u64 = 1;

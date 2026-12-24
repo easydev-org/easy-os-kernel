@@ -276,9 +276,7 @@ pub const BI_UNTYPED_LIST: usize = 23; // 50 entries * 2 words
 /// seL4: `untypedList` is the LAST field of seL4_BootInfo. Extra root-task
 /// information travels in extra BootInfo pages referenced by `extraLen` and
 /// `extraBIPages`: chunks start at `bootinfo + 4096`, each with a header
-/// `{ id, len }` (seL4_BootInfoHeader). Our platform chunk:
-///   id  = EASY_BOOTINFO_PAYLOAD (custom namespace >= 0x1000)
-///   payload = { u64 first_slot, u64 page_count, u64 byte_size }
+/// `{ id, len }` (seL4_BootInfoHeader), exactly as in seL4.
 pub const BI_WORDS: usize = BI_UNTYPED_LIST + MAX_NUM_BOOTINFO_UNTYPED_CAPS * 2;
 /// seL4 `vm_attributes` word bits (low 3 bits, architecture specific):
 ///   x86_64:  x86PWTBit=bit0, x86PCDBit=bit1, x86PATBit=bit2; user PTEs have
@@ -307,7 +305,6 @@ pub mod vm_attr {
 pub use vm_attr::EXECUTE_NEVER as VM_ATTR_EXECUTE_NEVER;
 pub const BI_EXTRA_OFFSET: usize = 4096;
 pub const BOOTINFO_HEADER_BYTES: usize = 16;
-pub const EASY_BOOTINFO_PAYLOAD: u64 = 0x1000;
 
 // ---- Build configuration mirrored from seL4 config.cmake ------------------
 // This kernel enables CONFIG_VTX and CONFIG_IOMMU (the VTX/IOMMU invocation

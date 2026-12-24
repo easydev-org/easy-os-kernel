@@ -53,47 +53,6 @@ struct BootInfoWords {
     words: [u64; BI_WORDS],
 }
 
-/// Parse `easyos_payload=<phys_hex>:<size_hex>` from the kernel cmdline.
-fn parse_payload_arg(cmdline: &[u8]) -> Option<(u64, u64)> {
-    let key = b"easyos_payload=";
-    let mut i = 0usize;
-    while i + key.len() <= cmdline.len() {
-        if &cmdline[i..i + key.len()] == key {
-            let mut j = i + key.len();
-            if j + 2 <= cmdline.len() && cmdline[j] == b'0' && (cmdline[j+1] == b'x' || cmdline[j+1] == b'X') { j += 2; }
-            let mut pa = 0u64; let mut any = false;
-            while j < cmdline.len() {
-                let c = cmdline[j];
-                let d = match c {
-                    b'0'..=b'9' => (c - b'0') as u64,
-                    b'a'..=b'f' => (c - b'a' + 10) as u64,
-                    b'A'..=b'F' => (c - b'A' + 10) as u64,
-                    _ => break,
-                };
-                pa = pa * 16 + d; any = true; j += 1;
-            }
-            if !any || j >= cmdline.len() || cmdline[j] != b':' { return None; }
-            j += 1;
-            if j + 2 <= cmdline.len() && cmdline[j] == b'0' && (cmdline[j+1] == b'x' || cmdline[j+1] == b'X') { j += 2; }
-            let mut sz = 0u64; let mut any2 = false;
-            while j < cmdline.len() {
-                let c = cmdline[j];
-                let d = match c {
-                    b'0'..=b'9' => (c - b'0') as u64,
-                    b'a'..=b'f' => (c - b'a' + 10) as u64,
-                    b'A'..=b'F' => (c - b'A' + 10) as u64,
-                    _ => break,
-                };
-                sz = sz * 16 + d; any2 = true; j += 1;
-            }
-            if any2 && sz > 0 { return Some((pa & !0xfff, sz)); }
-            return None;
-        }
-        i += 1;
-    }
-    None
-}
-
 /// PVH start_info pointer (x86_64), recorded at boot so grant_root_caps can
 /// emit the seL4 MBMMAP extra BootInfo chunk.
 #[cfg(target_arch = "x86_64")]
@@ -101,13 +60,7 @@ static PVH_START_INFO: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomi
 #[cfg(target_arch = "x86_64")]
 pub fn set_pvh_start_info(si: u64) { PVH_START_INFO.store(si, core::sync::atomic::Ordering::Relaxed); }
 
-pub fn grant_root_caps(
-    t: usize,
-    _archive: Option<(u64, usize)>,
-    cmdline: &[u8],
-    _module_paddr: u64,
-    _module_size: u64,
-) -> bool {
+pub fn grant_root_caps(t: usize) -> bool {
     let root_cr3 = crate::sched::task_space_root(t);
     if root_cr3 == 0 { return false; }
     let root_cnode = match crate::sched::task_cspace_of(t) {
@@ -435,10 +388,6 @@ pub fn grant_root_caps(
     }
     let untyped_end = slot;
 
-    // ---- Boot payload argument (parsed before sizing the extra BI pages) ----
-    let payload = parse_payload_arg(cmdline)
-        .or_else(|| _archive.map(|(a, b)| (a as u64, b as u64)));
-
     // ---- Extra BootInfo page(s): seL4 extraLen/extraBIPages mechanism --------
     // seL4 `calculate_extra_bi_size_bits`: size the platform chunks first, allocate
     // the smallest power-of-two-aligned page run covering them, map each page at
@@ -459,7 +408,6 @@ pub fn grant_root_caps(
             if dtb_pa != 0 { extra_need += BOOTINFO_HEADER_BYTES + ((dtb_sz as usize + 7) & !7); }
         }
     }
-    if payload.is_some() { extra_need += BOOTINFO_HEADER_BYTES + 24; }
     if extra_need == 0 { extra_need = BOOTINFO_HEADER_BYTES; } // padding chunk
     const MAX_EXTRA_BI_PAGES: usize = 64;
     // seL4 `calculate_extra_bi_size_bits`: the extra BootInfo region is a
@@ -492,46 +440,13 @@ pub fn grant_root_caps(
     let extra_slot_end = slot;
     let mut extra_len: u64 = 0;
 
-    // ---- Boot payload: one Frame capability per page (seL4 Frame caps; no
-    // SharedRegion object), described by an extra BootInfo chunk.
-    let mut payload_slot = 0u64;
-    let mut payload_pages = 0u64;
-    let mut payload_size = 0u64;
-    if let Some((pa, sz)) = payload {
-        let pages = (sz + 0xfff) / 0x1000;
-        // One Frame cap per payload page in the root CNode. The only real
-        // bound is the CNode capacity (seL4 gives the root task its modules
-        // as Frame caps in the initial CSpace, with no 2 MiB limit).
-        let cnode_cap = 1u64 << ROOT_CNODE_SIZE_BITS;
-        let free_slots = cnode_cap.saturating_sub(slot);
-        if pages > 0 && pages <= free_slots && crate::pmm::reserve_range(pa, sz) {
-            let mut ok = true;
-            let first_slot = slot;
-            for p in 0..pages {
-                let f = (pa + p * 0x1000) & !0xfff;
-                match object::create_frame_at(f, 4096, false) {
-                    Some(fid) => {
-                        let cap = Cap::new(ObjKind::Frame(fid), Rights::ALL, 0);
-                        if !crate::sched::give_cap_raw(t, slot as usize, cap) { ok = false; break; }
-                        slot += 1;
-                    }
-                    None => { ok = false; break; }
-                }
-            }
-            if ok {
-                payload_slot = first_slot;
-                payload_pages = pages;
-                payload_size = sz;
-            }
-        }
-    }
     // Write extra BootInfo chunks.
     {
         let ep = extra_phys as *mut u64;
         let mut off: usize = 0;
         // seL4 platform chunks (seL4_BootInfoHeader ids from bootinfo_types.h):
         //   x86: ACPI RSDP (3, 36 bytes) and TSC frequency (5, u32);
-        //   DT platforms: FDT (6, whole DTB). Then EASY_BOOTINFO_PAYLOAD (0x1000).
+        //   DT platforms: FDT (6, whole DTB).
         #[cfg(target_arch = "x86_64")]
         {
             // seL4_BootInfoHeader id 2 = X86 MBMMAP: fixed
@@ -607,18 +522,6 @@ pub fn grant_root_caps(
                     for i in dtb_sz as usize..sz8 { *dst.add(i) = 0; }
                 }
                 off += BOOTINFO_HEADER_BYTES + sz8;
-            }
-        }
-        if payload_pages != 0 {
-            if off + BOOTINFO_HEADER_BYTES + 24 <= extra_cap {
-                unsafe {
-                    *ep.add(off / 8) = EASY_BOOTINFO_PAYLOAD;
-                    *ep.add(off / 8 + 1) = (BOOTINFO_HEADER_BYTES + 24) as u64;
-                    *ep.add(off / 8 + 2) = payload_slot;
-                    *ep.add(off / 8 + 3) = payload_pages;
-                    *ep.add(off / 8 + 4) = payload_size;
-                }
-                off += BOOTINFO_HEADER_BYTES + 24;
             }
         }
         // seL4 `extraLen` is the total length of the valid chunks; there is no
@@ -780,7 +683,7 @@ pub fn grant_root_caps(
     true
 }
 
-pub fn spawn_root_task(paddr: u64, size: u64) -> Option<(usize, Option<(u64, usize)>)> {
+pub fn spawn_root_task(paddr: u64, size: u64) -> Option<usize> {
     let size_us = size as usize;
     unsafe {
         let is_fs = crate::cpio_ro::is_fs(paddr, size_us);
@@ -790,21 +693,20 @@ pub fn spawn_root_task(paddr: u64, size: u64) -> Option<(usize, Option<(u64, usi
         } else {
             Some((paddr as *const u8, size_us))
         };
-        let archive = if is_fs { Some((paddr, size_us)) } else { None };
         let (ptr, len) = init_img?;
         let img = core::slice::from_raw_parts(ptr, len);
         let t = crate::sched::spawn(img)?;
         puts("[mk]   spawned root task init tid=");
         crate::serial::write_u32(t as u32);
         puts("\n");
-        Some((t, archive))
+        Some(t)
     }
 }
 
 #[allow(dead_code)]
 pub fn load_and_run(paddr: u64, size: u64) -> bool {
-    let (t, archive) = match spawn_root_task(paddr, size) { Some(v) => v, None => return false };
-    if !grant_root_caps(t, archive, &[], paddr, size) { return false; }
+    let t = match spawn_root_task(paddr, size) { Some(v) => v, None => return false };
+    if !grant_root_caps(t) { return false; }
     crate::sched::set_persistent();
     crate::sched::run();
     true

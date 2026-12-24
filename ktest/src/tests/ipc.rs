@@ -20,7 +20,6 @@ pub extern "C" fn echo_server(_arg: u64) -> ! {
 #[no_mangle]
 pub extern "C" fn sum_server(_arg: u64) -> ! {
     unsafe {
-        put_str("DBG sum_server enter\n");
         let mut tag = recv_reply_obj(300, 301);
         loop {
             let n = mi_length(tag) as usize;
@@ -86,7 +85,6 @@ pub(crate) unsafe fn run() {
     sys_yield();
     let mut words = [0u64; 8];
     for i in 0..8 { words[i] = (i as u64) + 1; }
-    put_str("DBG call_sum\n");
     let _tag = call_msg(300, 0, &words, &[]);
     check(cur_mr(0) == 36, "ipc_multiword_sum");
 
