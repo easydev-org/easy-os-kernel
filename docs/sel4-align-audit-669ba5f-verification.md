@@ -151,10 +151,18 @@ Residual follow-up batch (commit `cc9a0a12`..`94ea4c82`):
   (suspend/resume cancels blocked receive and restarts), D48 (syscall after child suspend);
   aarch64 root VSpace ASID map type registered; riscv TCG race in ipc_sumserver fixed.
 - **Additional finding (not in D1–D50)**: `boot_task.rs` capped the boot payload at
-  `pages <= 512` (2 MiB), unlike seL4 (root task modules are handed out as Frame caps with no
-  such limit, bounded only by the initial CSpace). Fixed to bound by the remaining root CNode
-  slots (`ROOT_CNODE_SIZE_BITS` capacity minus used slots) so a multi-MiB rootfs/glibc payload
-  fits.
+  `pages <= 512` (2 MiB), unlike seL4. This was first relaxed to the remaining root CNode
+  slots, then **the easyos boot payload extension was removed entirely** (kernel commit
+  `255baf68`): `EASY_BOOTINFO_PAYLOAD`, `easyos_payload=`, the payload Frame caps and
+  `easyrt::boot_payload()` are gone, and BootInfo now carries only the standard seL4 platform
+  chunks. ktest asserts no payload chunk is present. Service images and the rootfs now live
+  on a **virtio-blk disk**: coreland (`easy-os-coreland` `c08d546`, `091e9ea`) boots `init`
+  as the root task ELF only, drives virtio-blk with seL4 device/DMA Frame caps, reads the
+  manifest and loads each service ELF's PT_LOAD segments straight from the disk content
+  store into the child's own 2 MiB image frames (no whole-image staging window, no 2 MiB
+  image cap; stack at a fixed VA independent of image size), then hands the disk to `store`.
+  Regression: `easy-os-coreland/tests/bigsvc` is a 20 MiB ELF (10 image frames) booted from
+  a 65536-block disk; QEMU integration requires `BIGSVC_OK` + `CAPCHECK_OK`.
 - **§5.2 tests**: `ktest/src/tests/audit.rs` covers D13/D15/D16/D37/D40/D42/D44/D45 plus
   D23 (x86/ARM overwrite vs riscv DeleteFirst), D43 untyped copy, D41 zombie CNode SetSpace,
   D14 multi-refill/reconfigure, D25 EPT PML4 destroy keeps explicit PDPT, D24 unaligned EPT
