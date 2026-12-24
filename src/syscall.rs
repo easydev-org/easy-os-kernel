@@ -2048,8 +2048,10 @@ fn decode_irq_handler_invocation(a: &Args, irq_id: u64) -> Result<(), u64> {
             if let Some(nid) = object::notification_for_irq(irq) {
                 object::unbind_notification_irq(nid);
             }
-            #[cfg(target_arch = "riscv64")]
-            if irq != 255 { crate::arch::riscv64::plic::disable(irq as u32); }
+            // seL4 invokeIRQHandler_ClearIRQHandler = cteDeleteOne(irqSlot):
+            // it removes the notification cap reference but does NOT change
+            // the IRQ's state (AckIRQ/destroy handle masking and inactive
+            // transitions). Keep the line active/unchanged here.
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
             Ok(())
