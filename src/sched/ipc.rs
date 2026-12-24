@@ -120,7 +120,7 @@ pub(crate) fn cancel_ipc_locked(tid: usize) {
 /// notification has a bound, unbound SC, donate it (bind it to the thread).
 fn maybe_donate_ntfn_sc(tid: usize, ntfn_id: u64) {
     if task_ref(tid).sc_obj != 0 { return; }
-    let sc_id = crate::object::notification_sc(ntfn_id);
+    let sc_id = crate::object::notification_sc_unlocked(ntfn_id);
     if sc_id == 0 { return; }
     if crate::object::sc_bound_task(sc_id) >= 0 { return; }
     if let Some((b, p)) = crate::object::sc_config(sc_id) {
@@ -139,11 +139,20 @@ fn maybe_donate_ntfn_sc(tid: usize, ntfn_id: u64) {
 pub(crate) fn notification_wake_bound(tid: usize, ntfn_id: u64, badge: u64) -> bool {
     let _l = crate::sync::SCHED.lock();
     if !valid_tid(tid) { return false; }
-    let t = task_mut(tid);
-    // seL4 sendSignal: a bound TCB blocked on ANY endpoint receive is cancelled
-    // and woken with the badge (not only when blocked on this notification).
-    if t.state != ST_BLOCKED || t.blk_kind != BLK_RECV { return false; }
-    dequeue_from_eps(tid);
+    let (state, kind, obj) = {
+        let t = task_ref(tid);
+        (t.state, t.blk_kind, t.blk_obj)
+    };
+    // seL4 sendSignal: a bound TCB blocked on ANY endpoint receive (including a
+    // receive on its bound notification, which is also BlockedOnReceive in
+    // seL4) is cancelled and woken with the badge.
+    let blocked_recv = state == ST_BLOCKED && kind == BLK_RECV;
+    let blocked_notify = state == ST_BLOCKED && kind == BLK_NOTIFY && obj == ntfn_id;
+    if !blocked_recv && !blocked_notify { return false; }
+    if blocked_recv { dequeue_from_eps(tid); }
+    // NB: for a blocked notification waiter the caller (notify_signal) holds
+    // NOTIFY_LOCK; do not re-lock it here. The waiter's own schedule() return
+    // path clears blk_kind after wake, so leaving the queue entry is safe.
     maybe_donate_ntfn_sc(tid, ntfn_id);
     let t = task_mut(tid);
     t.blk_kind = BLK_NONE;

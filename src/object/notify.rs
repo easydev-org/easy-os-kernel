@@ -141,6 +141,15 @@ pub fn notification_sc(notif_id: u64) -> u64 {
     }
 }
 
+/// Read `ntfn_sc` without taking NOTIFY_LOCK: used from notification wake
+/// paths that are already called while NOTIFY_LOCK is held (notify_signal).
+pub fn notification_sc_unlocked(notif_id: u64) -> u64 {
+    match entry(notif_id) {
+        Some(e) if e.ty == ObjType::Notification => e.ntfn_sc,
+        _ => 0,
+    }
+}
+
 /// Take the active badge word (non-blocking wait) and return to Idle.
 pub fn notification_take_active(id: u64) -> Option<u64> {
     let _l = NOTIFY_LOCK.lock();

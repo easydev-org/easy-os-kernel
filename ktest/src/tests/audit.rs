@@ -2,6 +2,38 @@
 //! (D13, D15, D16, D37, D40, D42, D44, D45) that were previously untested.
 
 use crate::*;
+static mut D9_DONE: u64 = 0;
+static mut D9_NTFN_SLOT: u64 = 0;
+static mut D7_EP_SLOT: u64 = 0;
+static mut D7_REPLY_SLOT: u64 = 0;
+static mut D9_STACK: [u8; 8192] = [0; 8192];
+static mut D7_STACK: [u8; 8192] = [0; 8192];
+
+/// D9 server: waits on notification slot 303, marks D9_DONE, then yields.
+#[no_mangle]
+pub extern "C" fn d9_waiter(_arg: u64) -> ! {
+    unsafe {
+        let _ = recv_msg(core::ptr::read_volatile(&raw const D9_NTFN_SLOT));
+        core::ptr::write_volatile(&raw mut D9_DONE, 1);
+        loop { sys_yield(); }
+    }
+}
+
+/// D7 server: ReplyRecv loop on endpoint slot 304 using reply object slot 305,
+/// replying with MR0 + 7.
+#[no_mangle]
+pub extern "C" fn d7_rr_server(_arg: u64) -> ! {
+    unsafe {
+        let ep = core::ptr::read_volatile(&raw const D7_EP_SLOT);
+        let rep = core::ptr::read_volatile(&raw const D7_REPLY_SLOT);
+        let mut tag = recv_reply_obj(ep, rep);
+        loop {
+            let w = cur_mr(0);
+            tag = reply_recv(ep, rep, 0, &[w.wrapping_add(7)], &[]);
+        }
+    }
+}
+
 
 pub(crate) unsafe fn run() {
     // ---- D13: SchedContext_Consumed must not add an extra tick ----
@@ -307,6 +339,93 @@ pub(crate) unsafe fn run() {
         let r = invoke0(t, INV_TCBRESUME);
         check(r == 0, "audit_d35_resume_suspended");
         let _ = cap_delete(t);
+    }
+
+    // ---- D7: round-robin SC (budget == period) donation / Call scheduling ----
+    {
+        let ep7 = make_endpoint();
+        check(!is_err(ep7), "audit_d7_ep_create");
+        let rep7 = retype(boot_untyped(), OT_REPLY, 5, 1);
+        check(!is_err(rep7), "audit_d7_reply_create");
+        let ep_slot = free_slot_from(360);
+        let r = invoke_caps(SELF_CNODE, INV_CNODEMINT,
+            &[ep_slot, ROOT_DEPTH, ep7, ROOT_DEPTH, ALL_RIGHTS, 0], &[SELF_CNODE]);
+        check(r == 0, "audit_d7_mint_ep");
+        mark_slot(ep_slot);
+        let rep_slot = free_slot_from(361);
+        let r = invoke_caps(SELF_CNODE, INV_CNODEMINT,
+            &[rep_slot, ROOT_DEPTH, rep7, ROOT_DEPTH, ALL_RIGHTS, 0], &[SELF_CNODE]);
+        check(r == 0, "audit_d7_mint_reply");
+        mark_slot(rep_slot);
+        core::ptr::write_volatile(&raw mut D7_EP_SLOT, ep_slot);
+        core::ptr::write_volatile(&raw mut D7_REPLY_SLOT, rep_slot);
+        let t7 = make_tcb();
+        check(!is_err(t7), "audit_d7_tcb_create");
+        let ipb7 = make_frame();
+        check(!is_err(ipb7), "audit_d7_ipb_create");
+        let buf7 = IPC_BUF_VA + 16 * 0x1000;
+        let r = invoke_caps(ipb7, page_map_label(), &[buf7, R_READWRITE, 0], &[SELF_VSPACE]);
+        check(r == 0, "audit_d7_ipb_map");
+        let r = invoke_caps(t7, INV_TCBCONFIGURE, &[0, 0, buf7], &[SELF_CNODE, SELF_VSPACE, ipb7]);
+        check(r == 0, "audit_d7_configure");
+        let sc7 = make_sched_context(8);
+        check(!is_err(sc7), "audit_d7_sc_create");
+        let sc_ctrl = bi(BI_SCHEDCONTROL);
+        let r = invoke_caps(sc_ctrl, INV_SCHEDCONTROLCONFIGUREFLAGS, &[5_000, 5_000, 0, 0, 0], &[sc7]);
+        check(r == 0, "audit_d7_configure_round_robin");
+        let r = invoke_caps(t7, INV_TCBSETSCHEDPARAMS, &[255, 200], &[SELF_TCB, sc7, 0]);
+        check(r == 0, "audit_d7_bind_rr_sc");
+        let stack_top = (&raw mut D7_STACK as usize) + 8192 - 16;
+        write_thread_entry(t7, d7_rr_server as *const () as usize as u64, stack_top as u64);
+        let r = thread_resume(t7);
+        check(r == 0, "audit_d7_resume");
+        sys_yield();
+        let tag = call_msg(ep_slot, 0, &[35], &[]);
+        check(mi_label(tag) == 0 && cur_mr(0) == 42, "audit_d7_round_robin_call_reply");
+        let _ = thread_suspend(t7);
+    }
+
+    // ---- D9: notification-bound SC donation on signal ----
+    {
+        let sc9 = make_sched_context(8);
+        check(!is_err(sc9), "audit_d9_sc_create");
+        let sc_ctrl = bi(BI_SCHEDCONTROL);
+        let r = invoke_caps(sc_ctrl, INV_SCHEDCONTROLCONFIGUREFLAGS, &[5_000, 5_000, 0, 0, 0], &[sc9]);
+        check(r == 0, "audit_d9_sc_configure");
+        let nf9 = make_notification();
+        check(!is_err(nf9), "audit_d9_ntfn_create");
+        let r = invoke_caps(sc9, INV_SCHEDCONTEXTBIND, &[], &[nf9]);
+        check(r == 0, "audit_d9_bind_sc_to_ntfn");
+        let ntfn_slot = free_slot_from(362);
+        let r = invoke_caps(SELF_CNODE, INV_CNODEMINT,
+            &[ntfn_slot, ROOT_DEPTH, nf9, ROOT_DEPTH, ALL_RIGHTS, 0], &[SELF_CNODE]);
+        check(r == 0, "audit_d9_mint_ntfn");
+        mark_slot(ntfn_slot);
+        core::ptr::write_volatile(&raw mut D9_NTFN_SLOT, ntfn_slot);
+        let t9 = make_tcb();
+        check(!is_err(t9), "audit_d9_tcb_create");
+        let ipb9 = make_frame();
+        check(!is_err(ipb9), "audit_d9_ipb_create");
+        let buf9 = IPC_BUF_VA + 17 * 0x1000;
+        let r = invoke_caps(ipb9, page_map_label(), &[buf9, R_READWRITE, 0], &[SELF_VSPACE]);
+        check(r == 0, "audit_d9_ipb_map");
+        let r = invoke_caps(t9, INV_TCBCONFIGURE, &[0, 0, buf9], &[SELF_CNODE, SELF_VSPACE, ipb9]);
+        check(r == 0, "audit_d9_configure");
+        let r = invoke_caps(t9, INV_TCBBINDNOTIFICATION, &[], &[nf9]);
+        check(r == 0, "audit_d9_bind_ntfn_to_tcb");
+        let stack_top = (&raw mut D9_STACK as usize) + 8192 - 16;
+        write_thread_entry(t9, d9_waiter as *const () as usize as u64, stack_top as u64);
+        let r = thread_resume(t9);
+        check(r == 0, "audit_d9_resume");
+        for _ in 0..20 { sys_yield(); }
+        check(core::ptr::read_volatile(&raw const D9_DONE) == 0, "audit_d9_blocked_before_signal");
+        let _ = send_msg(nf9, 0, &[1], &[]);
+        let mut spins = 0u64;
+        while core::ptr::read_volatile(&raw const D9_DONE) == 0 && spins < 5_000_000 {
+            sys_yield(); spins += 1;
+        }
+        check(core::ptr::read_volatile(&raw const D9_DONE) == 1, "audit_d9_donated_sc_wakes_waiter");
+        let _ = thread_suspend(t9);
     }
 
     // ---- D37: IRQ handler object owns the IRQ active state ----
