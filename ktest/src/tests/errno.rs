@@ -49,10 +49,13 @@ pub(crate) unsafe fn run() {
     let r = invoke_caps(tcb, INV_TCBSETPRIORITY, &[10], &[ep]);
     check(r == SE_INVALID_CAPABILITY, "err_invalid_capability");
 
-    // FailedLookup: CNode operation with an invalid root cap.
+    // FailedLookup: CNode operation with an invalid root cap. seL4
+    // replyFromKernel_error MRs: MR0 = failedLookupWasSource (1 for the extra
+    // source cap), MR1 = lufType + 1 (InvalidRoot=1), MR2 = bitsLeft.
     let r = invoke_caps(SELF_CNODE, INV_CNODECOPY,
         &[free_slot_from(64), ROOT_DEPTH, 0, 0, R_READ], &[ep]);
     check(r == SE_FAILED_LOOKUP, "err_failed_lookup_root");
+    check(cur_mr(0) == 1 && cur_mr(1) == 2, "err_failed_lookup_mr_layout");
 
     // RangeError: TCB ReadRegisters count out of range.
     let r = invoke_caps(tcb, INV_TCBREADREGISTERS, &[0, 1000], &[]);
