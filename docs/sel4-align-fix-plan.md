@@ -330,7 +330,7 @@
 
 ---
 
-## 7. 修复进展（`sel4-align` 已推送提交，截至 `08f864e4`）
+## 7. 修复进展（`sel4-align` 已推送提交，截至 `3457b7f4`）
 
 - `ced5cc4b`：P0 主体 + 一批 P1/P2：A4（x86 调用号重排，同步 ktest/abi_check/easyrt）、
   A29（IOPort 范围/位图/释放）、A55/B29（IO bitmap 默认全 trap + 删除 IOPort 清 trap）、
@@ -358,12 +358,15 @@
   RangeError min）。
 - `08f864e4`：A31 按评审版实现（`can_donate = sc_obj != 0 && sc_live`；
   `handle_fault`/`timeout_fault_pub` 传 `do_call=false`，与 seL4 `sendFaultIPC` 一致）。
+- `e9a49e91`：A77（删除误导性的 `SLOT_ROOT`/`SLOT_ARCHIVE` 别名）、A5（`CONFIG_ALLOW_SMC_CALLS=false`
+  文档/配置说明）。
+- `bf601332`：A62/A18（riscv 发包时 PLIC route、Clear 时 disable；aarch64 发包时 GIC route）。
+- `3457b7f4`：A34（fault reply 对负上下文 id 如 TLS base 走 ctx_set）。
 
 按评审撤回、不改的项：B7、A47、A71、A63、B27（见 `ad8e9410`）。A31 已按评审版实现
 （`can_donate` 按 SC live 判断；fault/timeout IPC 用 `do_call=false`）。
 
 仍未处理或仅部分处理：A5（ARMSMCCall 条件化/SMC）、A6、A11 其余、A12 细节、A28 真实
 VT-d 机器验证、A33 剩余 reply 链细节、A39（已核对基本一致）、A51（设备 unmap 范围）、
-A54/A56 细节、A61（IOMMU 平台路径）、A62（PLIC/SBI 平台细节）、A65、A69/A70（设计差异/
-已核对）、A72/A73（已核对）、A39/A56 文档项、B17/B18 剩余、B20–B26 剩余、X2 清理项、
-X1-3/X1-5/X1-6 对象模型收敛。
+A54/A56 细节、A61（IOMMU 平台路径）、A65、A69/A70（设计差异/已核对）、A72/A73（已核对）、
+A39/A56 文档项、B17/B18 剩余、B20–B26 剩余、X2 清理项、X1-3/X1-5/X1-6 对象模型收敛。
