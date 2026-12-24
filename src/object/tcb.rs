@@ -622,6 +622,14 @@ pub fn asid_pool_register_slot(pool_id: u64, base: u64) {
 
 /// seL4 `asidPool_get_cap` validity: the pool must be the live AsidPool object
 /// registered at its base index in the ASID table.
+/// Base ASID (`base << ASID_POOL_INDEX_BITS`) of a live AsidPool object.
+pub fn asid_pool_base_of(pool_id: u64) -> Option<u64> {
+    idx(pool_id).and_then(|i| {
+        let e = &(*objs())[i];
+        if e.live && e.ty == ObjType::AsidPool { Some(e.asid_base) } else { None }
+    })
+}
+
 pub fn asid_pool_registered(pool_id: u64) -> bool {
     let live = match idx(pool_id) {
         Some(i) => (*objs())[i].live && (*objs())[i].ty == ObjType::AsidPool,
@@ -635,6 +643,13 @@ pub fn asid_pool_registered(pool_id: u64) -> bool {
     let n = 1u64 << crate::abi::NUM_ASID_POOLS_BITS;
     if base >= n { return false; }
     unsafe { (*ASID_TABLE.get())[base as usize] == pool_id }
+}
+
+/// ASID pool object registered at table index `base` (0 = empty).
+pub fn asid_pool_at_base(base: u64) -> u64 {
+    let n = 1u64 << crate::abi::NUM_ASID_POOLS_BITS;
+    if base >= n { return 0; }
+    unsafe { (*ASID_TABLE.get())[base as usize] }
 }
 
 pub fn asid_pool_alloc(pool_id: u64) -> Option<u64> {

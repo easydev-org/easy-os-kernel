@@ -2277,8 +2277,9 @@ fn decode_asid_control_invocation(a: &Args, length: u64) -> Result<(), u64> {
         error::set_invalid_capability(1);
         return Err(SE_INVALID_CAPABILITY);
     }
+    // seL4 ensureNoChildren only; a non-zero free_index with no children is
+    // legal (it is reset when the untyped is retyped as a pool).
     if object::untyped_has_children(untyped_id) { return Err(SE_REVOKE_FIRST); }
-    if untyped_cap.free_index != 0 { return Err(SE_REVOKE_FIRST); }
     let dest = cspace::lookup_target_slot(tid, root_cap, index, depth)?;
     if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
     let (phys, len) = object::untyped_info(untyped_id).ok_or(SE_INVALID_CAPABILITY)?;
@@ -2324,8 +2325,16 @@ fn decode_asid_pool_invocation(a: &Args, pool_id: u64) -> Result<(), u64> {
         error::set_invalid_capability(1);
         return Err(SE_INVALID_CAPABILITY);
     }
-    // The pool must exist and be the pool registered at its base index.
+    // seL4: an empty ASID-table slot is FailedLookup(invalid_root); a pool cap
+    // that does not match the registered pool is InvalidCapability(0).
     if !object::asid_pool_registered(pool_id) {
+        let entry = object::asid_pool_base_of(pool_id)
+            .map(|b| object::asid_pool_at_base(b >> crate::abi::ASID_POOL_INDEX_BITS))
+            .unwrap_or(0);
+        if entry != 0 {
+            error::set_invalid_capability(0);
+            return Err(SE_INVALID_CAPABILITY);
+        }
         error::set_failed_lookup(false, error::LookupFault::invalid_root());
         return Err(SE_FAILED_LOOKUP);
     }

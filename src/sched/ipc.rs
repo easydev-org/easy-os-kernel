@@ -38,7 +38,7 @@ pub fn abort_endpoint_waiters(q: &mut Endpoint) {
             let t = task_mut(tid);
             if t.state == ST_BLOCKED {
                 t.blk_kind = BLK_NONE;
-                t.state = ST_RUNNABLE;
+                t.state = ST_RESTART;
                 rq_enqueue_locked(tid);
             }
         }
@@ -48,8 +48,13 @@ pub fn abort_endpoint_waiters(q: &mut Endpoint) {
         if tid < task_count() {
             let t = task_mut(tid);
             if t.state == ST_BLOCKED {
+                if t.pending_reply_obj != 0 {
+                    let ro = t.pending_reply_obj;
+                    crate::object::reply_obj_set(ro, -1, 0);
+                    t.pending_reply_obj = 0;
+                }
                 t.blk_kind = BLK_NONE;
-                t.state = ST_RUNNABLE;
+                t.state = ST_RESTART;
                 rq_enqueue_locked(tid);
             }
         }
@@ -169,7 +174,7 @@ pub(crate) fn abort_notification_waiters(ntfn_id: u64) {
         let t = task_mut(i);
         if t.state == ST_BLOCKED && t.blk_kind == BLK_NOTIFY && t.blk_obj == ntfn_id {
             t.blk_kind = BLK_NONE;
-            t.state = ST_RUNNABLE;
+            t.state = ST_RESTART;
             rq_enqueue_locked(i);
         }
     }
@@ -180,7 +185,7 @@ pub(crate) fn abort_notification_waiter(tid: usize) {
     let t = task_mut(tid);
     if t.state == ST_BLOCKED && t.blk_kind == BLK_NOTIFY {
         t.blk_kind = BLK_NONE;
-        t.state = ST_RUNNABLE;
+        t.state = ST_RESTART;
         rq_enqueue_locked(tid);
     }
 }
@@ -192,10 +197,12 @@ pub(crate) fn cancel_reply_target(tid: usize, reply_obj: u64) {
     let t = task_mut(tid);
     if t.pending_reply_obj == reply_obj {
         t.pending_reply_obj = 0;
-        if t.state == ST_BLOCKED && t.blk_kind == BLK_REPLY {
+        // seL4 finaliseCap(reply) -> cancelIPC(tcb) for both BlockedOnReply
+        // and BlockedOnReceive (reply_unlink + Inactive).
+        if t.state == ST_BLOCKED && (t.blk_kind == BLK_REPLY || t.blk_kind == BLK_RECV) {
+            if t.blk_kind == BLK_RECV { dequeue_from_eps(tid); }
             t.blk_kind = BLK_NONE;
-            t.state = ST_RUNNABLE;
-            rq_enqueue_locked(tid);
+            t.state = ST_INACTIVE;
         }
     }
 }
@@ -608,7 +615,17 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
             if caller >= 0 && caller as usize != thread {
                 let c = caller as usize;
                 if valid_tid(c) && task_ref(c).state == ST_BLOCKED && task_ref(c).blk_kind == BLK_REPLY {
-                    let _ = crate::sched::kill_task(c);
+                    // seL4 cancelIPC(reply_tcb): unlink the reply and leave the
+                    // thread Inactive (it can be restarted), never destroy it.
+                    let _l = crate::sync::sched_lock();
+                    let t = task_mut(c);
+                    if t.pending_reply_obj == reply_obj {
+                        crate::object::reply_obj_set(reply_obj, -1, 0);
+                        t.pending_reply_obj = 0;
+                    }
+                    t.blk_kind = BLK_NONE;
+                    t.state = ST_INACTIVE;
+                    let _ = return_donated_sc_locked(c);
                 }
             }
         }

@@ -367,6 +367,9 @@ pub fn destroy(id: u64) -> usize {
             if irq != 255 { crate::object::irq_set_active(irq, false); }
         }
         if t == ObjType::Notification {
+            // seL4 finaliseCap(notification) -> schedContextMaybeUnbindNtfn.
+            let sc = (*objs())[i].ntfn_sc;
+            if sc != 0 { crate::object::sc_unbind_ntfn(sc); }
             crate::sched::abort_notification_waiters(id);
             // seL4 unbindMaybeNotification: clear every TCB's bound notification
             // reference and the task mirror before the object id is reused.

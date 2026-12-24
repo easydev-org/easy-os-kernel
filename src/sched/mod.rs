@@ -1259,13 +1259,10 @@ pub fn run() {
     let mut no_progress_spins: u64 = 0;
     loop {
         crate::cpu::enable_interrupts();
-        if all_user_tasks_done() {
-            SCHED_ACTIVE.store(false, Ordering::Relaxed);
-            reclaim_dead();
-            unsafe {
-                let bcr3 = BOOT_CR3.load(Ordering::Relaxed);
-                if bcr3 != 0 { paging::load_cr3(bcr3); }
-            }
+        // seL4 kernel never exits the scheduler loop when all user threads are
+        // suspended/inactive: it stays idle and keeps servicing interrupts and
+        // IPC. Keep the loop alive (D48).
+        if false && all_user_tasks_done() {
             return;
         }
         if !any_runnable() {
