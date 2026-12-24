@@ -17,15 +17,16 @@ pub(crate) unsafe fn run() {
     // Write four general-purpose registers then read them back. Frame slots
     // 0..2 are FaultIP/SP/FLAGS (x86, aarch64) or FaultIP/RA/SP (riscv) on
     // every arch, so use GP slot index 3..6 to avoid corrupting the thread's
-    // restart PC/PSTATE.
+    // restart PC/PSTATE. The TCB is never resumed by this test (only its
+    // saved context is inspected).
     let mut args = [0u64; 24];
     args[0] = 3; args[1] = 4;
     args[2] = 0x1000; args[3] = 0x2000; args[4] = 0x3000; args[5] = 0x4000;
     let r = invoke(tcb, INV_TCBWRITEREGISTERS, &args, &[]);
     check(r == 0, "tcb_write_regs");
-    let r = invoke_caps(tcb, INV_TCBREADREGISTERS, &[0, 4], &[]);
+    let r = invoke_caps(tcb, INV_TCBREADREGISTERS, &[3, 4], &[]);
     check(r == 0, "tcb_read_regs");
-    check(cur_mr(0) == 0x1000 && cur_mr(1) == 0x2000 && cur_mr(2) == 0x202 && cur_mr(3) == 0x4000,
+    check(cur_mr(0) == 0x1000 && cur_mr(1) == 0x2000 && cur_mr(2) == 0x3000 && cur_mr(3) == 0x4000,
           "tcb_regs_roundtrip");
 
     // Set priority / MCPriority.
