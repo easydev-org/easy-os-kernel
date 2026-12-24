@@ -55,12 +55,14 @@ pub fn create() -> Option<u64> { alloc_table() }
 const MAX_IOMMU_DOMAINS: usize = 8;
 #[derive(Clone, Copy)]
 struct DomainCtx { s2_root: u64, root_tbl: u64, ctx_tbl: u64, unit_base: u64, bound: bool }
-static mut DOMAINS: [DomainCtx; MAX_IOMMU_DOMAINS] = [DomainCtx { s2_root: 0, root_tbl: 0, ctx_tbl: 0, unit_base: 0, bound: false }; MAX_IOMMU_DOMAINS];
+/// DMA domain side table; protected by the BKL (Iommu object invoke path).
+static DOMAINS: crate::sync::SyncCell<[DomainCtx; MAX_IOMMU_DOMAINS]> = crate::sync::SyncCell::new([DomainCtx { s2_root: 0, root_tbl: 0, ctx_tbl: 0, unit_base: 0, bound: false }; MAX_IOMMU_DOMAINS]);
 
 fn dom_index(s2_root: u64) -> Option<usize> {
     unsafe {
+        let d = &*DOMAINS.get();
         for i in 0..MAX_IOMMU_DOMAINS {
-            if DOMAINS[i].s2_root == s2_root { return Some(i); }
+            if d[i].s2_root == s2_root { return Some(i); }
         }
         None
     }
@@ -72,15 +74,16 @@ fn ensure_tables(s2_root: u64) -> Option<usize> {
     if let Some(i) = dom_index(s2_root) { return Some(i); }
     let mut slot = None;
     unsafe {
+        let d = &*DOMAINS.get();
         for i in 0..MAX_IOMMU_DOMAINS {
-            if DOMAINS[i].s2_root == 0 { slot = Some(i); break; }
+            if d[i].s2_root == 0 { slot = Some(i); break; }
         }
     }
     let i = slot?;
     let root_tbl = alloc_table()?;
     let ctx_tbl = alloc_table()?;
     unsafe {
-        DOMAINS[i] = DomainCtx { s2_root, root_tbl, ctx_tbl, unit_base: 0, bound: false };
+        (*DOMAINS.get())[i] = DomainCtx { s2_root, root_tbl, ctx_tbl, unit_base: 0, bound: false };
     }
     Some(i)
 }
@@ -91,7 +94,7 @@ fn ensure_tables(s2_root: u64) -> Option<usize> {
 pub fn attach_device(s2_root: u64, rid: u16) -> bool {
     if s2_root == 0 { return false; }
     let i = match ensure_tables(s2_root) { Some(i) => i, None => return false };
-    let (root_tbl, ctx_tbl) = unsafe { (DOMAINS[i].root_tbl, DOMAINS[i].ctx_tbl) };
+    let (root_tbl, ctx_tbl) = unsafe { let d = &*DOMAINS.get(); (d[i].root_tbl, d[i].ctx_tbl) };
     let bus = (rid >> 8) & 0xff;
     let devfn = rid & 0xff;
     unsafe {
@@ -116,7 +119,7 @@ pub fn attach_device(s2_root: u64, rid: u16) -> bool {
 /// table exists / the entry is not present.
 pub fn context_entry(s2_root: u64, rid: u16) -> Option<(bool, u64, u64)> {
     let i = dom_index(s2_root)?;
-    let (root_tbl, ctx_tbl) = unsafe { (DOMAINS[i].root_tbl, DOMAINS[i].ctx_tbl) };
+    let (root_tbl, ctx_tbl) = unsafe { let d = &*DOMAINS.get(); (d[i].root_tbl, d[i].ctx_tbl) };
     let bus = ((rid >> 8) & 0xff) as usize;
     let devfn = (rid & 0xff) as usize;
     unsafe {
@@ -132,14 +135,6 @@ pub fn context_entry(s2_root: u64, rid: u16) -> Option<(bool, u64, u64)> {
     }
 }
 
-/// Program the hardware remapping unit (from ACPI DMAR) to use this domain's
-/// root table: memory-map the unit's registers, write the root table address
-/// (base + 0x20, 64-bit), then enable translation (GCMD bit 31 at base+0x18).
-/// Returns true when a unit was found and programmed. On platforms without a
-/// DMAR unit (QEMU microvm) this returns false and only the software tables
-/// are built.
-pub fn platform_attach(s2_root: u64) -> bool { platform_attach_at(s2_root, 0) }
-
 /// Program the remapping unit at `override_base` when non-zero, else the unit
 /// discovered from ACPI DMAR. `override_base` lets platforms without DMAR (and
 /// ktest on a scratch page) exercise the register programming path.
@@ -153,7 +148,7 @@ pub fn platform_attach_at(s2_root: u64, override_base: u64) -> bool {
     };
     let cr3 = crate::paging::read_cr3();
     if cr3 != 0 { crate::paging::map_mmio(cr3, unit_base); }
-    let root_tbl = unsafe { DOMAINS[i].root_tbl };
+    let root_tbl = unsafe { (*DOMAINS.get())[i].root_tbl };
     unsafe {
         // GCMD (base+0x18): clear translation enable (bit 31), wait, write
         // root table (base+0x20 = 64-bit root table PA), set TE (bit 31).
@@ -166,15 +161,11 @@ pub fn platform_attach_at(s2_root: u64, override_base: u64) -> bool {
         while core::ptr::read_volatile(gsts) & (1u32 << 31) != 0 && n < 1_000_000 { n += 1; }
         core::ptr::write_volatile(rt, root_tbl & ADDR_MASK);
         core::ptr::write_volatile(gcmd, core::ptr::read_volatile(gcmd) | (1u32 << 31));
-        DOMAINS[i].unit_base = unit_base;
-        DOMAINS[i].bound = true;
+        let d = &mut *DOMAINS.get();
+        d[i].unit_base = unit_base;
+        d[i].bound = true;
     }
     true
-}
-
-pub fn unit_bound(s2_root: u64) -> Option<u64> {
-    let i = dom_index(s2_root)?;
-    unsafe { if DOMAINS[i].bound { Some(DOMAINS[i].unit_base) } else { None } }
 }
 
 /// Free the root and every lower table reachable from it, plus the VT-d root/
@@ -183,9 +174,10 @@ pub fn destroy(root: u64) {
     if root == 0 { return; }
     if let Some(i) = dom_index(root) {
         unsafe {
-            if DOMAINS[i].root_tbl != 0 { pmm::free_frame(DOMAINS[i].root_tbl); }
-            if DOMAINS[i].ctx_tbl != 0 { pmm::free_frame(DOMAINS[i].ctx_tbl); }
-            DOMAINS[i] = DomainCtx { s2_root: 0, root_tbl: 0, ctx_tbl: 0, unit_base: 0, bound: false };
+            let d = &mut *DOMAINS.get();
+            if d[i].root_tbl != 0 { pmm::free_frame(d[i].root_tbl); }
+            if d[i].ctx_tbl != 0 { pmm::free_frame(d[i].ctx_tbl); }
+            d[i] = DomainCtx { s2_root: 0, root_tbl: 0, ctx_tbl: 0, unit_base: 0, bound: false };
         }
     }
     free_level(root, 3);
@@ -287,4 +279,16 @@ pub fn translate(root: u64, iova: u64) -> Option<(u64, u64)> {
     let e1 = unsafe { core::ptr::read_volatile((pt as *mut u64).add(idx(iova, 0))) };
     if e1 & R == 0 { return None; }
     Some(((e1 & ADDR_MASK) | (iova & 0xfff), e1 & PERM_MASK))
+}
+
+/// Map one 4 KiB page into the second-level table of an I/O domain (seL4
+/// `X86PageMapIO` -> IOPTE). `root` is the domain's root table PA.
+pub fn map_page_4k(root: u64, iova: u64, hpa: u64, perms: u64) -> bool {
+    if root == 0 || iova & 0xfff != 0 || hpa & 0xfff != 0 { return false; }
+    map(root, iova, hpa, 4096, perms)
+}
+
+/// True when a 4 KiB leaf exists at `iova` in the domain's second-level table.
+pub fn page_mapped(root: u64, iova: u64) -> bool {
+    translate(root, iova).is_some()
 }

@@ -2,20 +2,17 @@
 //! aarch64 boot.rs so shared core code is unchanged. QEMU passes the FDT address
 //! in a1 at entry; we stash it and walk it.
 
-pub const PVH_MAGIC: u32 = 0;
-pub const MEM_RAM: u32 = 1;
-
 #[repr(C)] pub struct HvmStartInfo {
     pub magic: u32, pub version: u32, pub flags: u32, pub nr_modules: u32,
     pub modlist_paddr: u64, pub cmdline_paddr: u64, pub rsdp_paddr: u64,
     pub memmap_paddr: u64, pub memmap_entries: u32, pub reserved: u32,
 }
-#[repr(C)] pub struct MemMapEntry { pub addr: u64, pub size: u64, pub ty: u32, pub reserved: u32 }
 
 pub const DTB_ADDR: usize = 0x8700_0000;
-static mut DTB: usize = DTB_ADDR;
-pub fn set_dtb(a: usize) { unsafe { DTB = a } }
-fn dtb_ptr() -> usize { unsafe { DTB } }
+/// Boot DTB address; written once at boot and read-only afterwards.
+static DTB: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(DTB_ADDR);
+pub fn set_dtb(a: usize) { DTB.store(a, core::sync::atomic::Ordering::Relaxed) }
+fn dtb_ptr() -> usize { DTB.load(core::sync::atomic::Ordering::Relaxed) }
 
 fn be32(p: *const u8) -> u32 { unsafe { u32::from_be_bytes([*p,*p.add(1),*p.add(2),*p.add(3)]) } }
 
@@ -26,7 +23,6 @@ pub fn for_each_ram<F: FnMut(u64, u64)>(_si: u64, mut f: F) -> usize {
         let total = be32(base.add(4)) as usize;
         let off_rsv = be32(base.add(16)) as usize;
         let off_struct = dtb_ptr() + off_rsv;
-        let off_strings = dtb_ptr() + be32(base.add(12)) as usize;
         let end = dtb_ptr() + total;
         let mut p = off_struct as *const u8;
         let mut node_is_mem = false; let mut count = 0usize;
@@ -54,21 +50,49 @@ pub fn for_each_ram<F: FnMut(u64, u64)>(_si: u64, mut f: F) -> usize {
     }
 }
 
-pub fn rsdp_addr(_si: u64) -> u64 { 0 }
-pub fn find_main_ram(_si: u64) -> Option<(u64, u64, u32)> {
-    let mut best: Option<(u64,u64,u32)> = None;
-    for_each_ram(0, |a,s| { if best.map_or(true, |(_,bs,_)| s>bs) { best = Some((a,s,MEM_RAM)); } });
-    best
+
+/// Boot cmdline from the DTB `/chosen/bootargs` property (empty if absent).
+pub fn cmdline(_si: u64) -> &'static [u8] {
+    let dtb = DTB_ADDR;
+    unsafe {
+        let base = dtb as *const u8;
+        if be32(base) != 0xd00d_feed { return &[]; }
+        let total = be32(base.add(4)) as usize;
+        let off_rsv = be32(base.add(16)) as usize;
+        let off_struct = dtb + off_rsv;
+        let off_strings = dtb + be32(base.add(12)) as usize;
+        let end = dtb + total;
+        let mut p = off_struct as *const u8;
+        let mut in_chosen = false;
+        while (p as usize) < end {
+            let tok = be32(p); p = p.add(4);
+            match tok {
+                1 => { let name = p; let mut l = 0; while *p.add(l) != 0 { l += 1; }
+                    let nm = core::slice::from_raw_parts(name, l);
+                    in_chosen = nm == b"chosen"; p = p.add((l + 1 + 3) & !3); }
+                2 => { in_chosen = false; }
+                3 => { let len = be32(p) as usize; let no = be32(p.add(4)) as usize;
+                    p = p.add(8); let val = p; p = p.add((len + 3) & !3);
+                    if !in_chosen { continue; }
+                    let np = (off_strings + no) as *const u8;
+                    let mut nl = 0; while *np.add(nl) != 0 { nl += 1; }
+                    let nm = core::slice::from_raw_parts(np, nl);
+                    if nm == b"bootargs" {
+                        let mut n = len; while n > 0 && *val.add(n - 1) == 0 { n -= 1; }
+                        return core::slice::from_raw_parts(val, n);
+                    } }
+                4 => {} 9 => break, _ => {}
+            }
+        }
+        &[]
+    }
 }
+
 pub fn dtb(_si: u64) -> Option<&'static [u8]> { None }
-pub fn cmdline(_si: u64) -> Option<&'static [u8]> { None }
-pub fn cmdline_has(_si: u64, _w: &str) -> bool { false }
 pub fn module(_si: u64, i: usize) -> Option<(u64, u64)> {
     if i != 0 { return None; }
     chosen_initrd().map(|(a,b)| (a, b-a))
 }
-pub fn module_count(_si: u64) -> usize { if chosen_initrd().is_some() {1} else {0} }
-
 pub fn chosen_initrd() -> Option<(u64, u64)> {
     let base = dtb_ptr() as *const u8;
     unsafe {

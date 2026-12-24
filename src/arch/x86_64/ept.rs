@@ -189,3 +189,98 @@ pub fn translate(root: u64, gpa: u64) -> Option<(u64, u64)> {
     if e1 & EPT_R == 0 { return None; }
     Some(((e1 & EPT_ADDR_MASK) | (gpa & 0xfff), e1 & EPT_PERM_MASK))
 }
+
+/// Physical address of the table entry at `level` (1=PDPT,2=PD,3=PT) covering
+/// `gpa`, or None when the parent tables are not present.
+pub fn table_at(root: u64, level: u32, gpa: u64) -> Option<u64> {
+    if root == 0 { return None; }
+    let i4 = ept_idx(gpa, 3);
+    let e4 = unsafe { core::ptr::read_volatile((root as *const u64).add(i4)) };
+    if e4 & EPT_R == 0 { return None; }
+    let pdpt = e4 & EPT_ADDR_MASK;
+    if level == 1 { return Some(pdpt); }
+    let i3 = ept_idx(gpa, 2);
+    let e3 = unsafe { core::ptr::read_volatile((pdpt as *const u64).add(i3)) };
+    if e3 & EPT_R == 0 || e3 & EPT_PS != 0 { return None; }
+    let pd = e3 & EPT_ADDR_MASK;
+    if level == 2 { return Some(pd); }
+    let i2 = ept_idx(gpa, 1);
+    let e2 = unsafe { core::ptr::read_volatile((pd as *const u64).add(i2)) };
+    if e2 & EPT_R == 0 || e2 & EPT_PS != 0 { return None; }
+    Some(e2 & EPT_ADDR_MASK)
+}
+
+/// Attach a pre-existing lower EPT table at `gpa` (seL4 X86EPTPDPT/PD/PT Map).
+pub fn attach_table(root: u64, level: u32, gpa: u64, child_pa: u64) -> bool {
+    if root == 0 || child_pa == 0 { return false; }
+    let i4 = ept_idx(gpa, 3);
+    let i3 = ept_idx(gpa, 2);
+    let i2 = ept_idx(gpa, 1);
+    let i1 = ept_idx(gpa, 0);
+    unsafe {
+        if level == 1 {
+            // Attach the PDPT under the PML4 at i4. EPT PML4E format: bits 2:0
+            // R/W/X, bits 51:12 address (no present bit; hardware treats 0 as
+            // not-present). Non-leaf entries use R|W|X.
+            let e = (root as *mut u64).add(i4);
+            if *e & EPT_ADDR_MASK != 0 { return false; }
+            *e = (child_pa & EPT_ADDR_MASK) | EPT_R | EPT_W | EPT_X;
+            invept(root);
+            return true;
+        }
+        let e4 = core::ptr::read_volatile((root as *const u64).add(i4));
+        if e4 & EPT_R == 0 { return false; }
+        let pdpt = e4 & EPT_ADDR_MASK;
+        if level == 2 {
+            let e = (pdpt as *mut u64).add(i3);
+            if *e & EPT_ADDR_MASK != 0 { return false; }
+            *e = (child_pa & EPT_ADDR_MASK) | EPT_R | EPT_W | EPT_X;
+            invept(root);
+            return true;
+        }
+        let e3 = core::ptr::read_volatile((pdpt as *const u64).add(i3));
+        if e3 & EPT_R == 0 || e3 & EPT_PS != 0 { return false; }
+        let pd = e3 & EPT_ADDR_MASK;
+        if level == 3 {
+            let e = (pd as *mut u64).add(i2);
+            if *e & EPT_ADDR_MASK != 0 { return false; }
+            *e = (child_pa & EPT_ADDR_MASK) | EPT_R | EPT_W | EPT_X;
+            invept(root);
+            return true;
+        }
+        let _ = i1;
+        false
+    }
+}
+
+/// Detach a lower EPT table at `gpa` if the parent points to `child_pa`.
+pub fn detach_table(root: u64, level: u32, gpa: u64, child_pa: u64) -> bool {
+    if root == 0 || child_pa == 0 { return false; }
+    let i4 = ept_idx(gpa, 3);
+    let i3 = ept_idx(gpa, 2);
+    let i2 = ept_idx(gpa, 1);
+    unsafe {
+        if level == 1 {
+            let e = (root as *mut u64).add(i4);
+            if *e & EPT_R == 0 || (*e & EPT_ADDR_MASK) != child_pa { return false; }
+            *e = 0; invept(root); return true;
+        }
+        let e4 = core::ptr::read_volatile((root as *const u64).add(i4));
+        if e4 & EPT_R == 0 { return false; }
+        let pdpt = e4 & EPT_ADDR_MASK;
+        if level == 2 {
+            let e = (pdpt as *mut u64).add(i3);
+            if *e & EPT_R == 0 || (*e & EPT_ADDR_MASK) != child_pa { return false; }
+            *e = 0; invept(root); return true;
+        }
+        let e3 = core::ptr::read_volatile((pdpt as *const u64).add(i3));
+        if e3 & EPT_R == 0 || e3 & EPT_PS != 0 { return false; }
+        let pd = e3 & EPT_ADDR_MASK;
+        if level == 3 {
+            let e = (pd as *mut u64).add(i2);
+            if *e & EPT_R == 0 || (*e & EPT_ADDR_MASK) != child_pa { return false; }
+            *e = 0; invept(root); return true;
+        }
+        false
+    }
+}

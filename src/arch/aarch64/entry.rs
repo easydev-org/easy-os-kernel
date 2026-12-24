@@ -7,8 +7,6 @@
 //! calls the shared `crate::syscall::dispatch`, and writes the result back to x0.
 //! IRQs (from the timer) go to `irq_entry`, which calls sched::preempt.
 
-use core::ptr;
-
 core::arch::global_asm!(r#"
 .section .text.boot, "ax"
 .global _start
@@ -222,18 +220,10 @@ sync_unexp:
 
 extern "C" { static _stack_top: u8; }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
 #[repr(C, align(16))]
+#[derive(Clone, Copy)]
 pub struct TrapFrame { pub x: [u64; 31], pub elr: u64, pub spsr: u64, pub sp_el0: u64, pub sp: u64, pub _pad536: u64 }
 
-#[repr(C, align(4096))]
-struct Table([u64; 512]);
-static mut L1: Table = Table([0; 512]);
-
-const D_AF: u64 = 1 << 10;
-const D_SH: u64 = 3 << 8;
-const D_NORMAL: u64 = 1 << 2;
 
 /// Shared kernel page-table root (set by the BSP in `mmu_on`). APs load the
 /// same root into their TTBR0 so kernel identity mappings and every task's
@@ -258,6 +248,16 @@ unsafe fn mmu_on_root(root: u64) {
         "msr mair_el1, {m}", "msr tcr_el1, {t}", "msr ttbr0_el1, {l}",
         "dsb sy", "isb", "ic iallu", "tlbi vmalle1", "dsb sy", "isb",
         "mrs x0, sctlr_el1", "bic x0, x0, #4", "bic x0, x0, #0x1000", "bic x0, x0, #2",
+        // PAN (SCTLR_EL1.SPAN=0 + SCTLR_EL1.PAN=1 where FEAT_PAN is present):
+        // the kernel never dereferences user VAs directly (all user copies go
+        // through probe_user_paddr), so privileged loads/stores to EL0 pages
+        // must fault. Probe ID_AA64MMFR1_EL1.PAN[23:20] first so the write to
+        // the PAN bit is a no-op on CPUs without the feature.
+        "mrs x1, id_aa64mmfr1_el1", "lsr x1, x1, #20", "and x1, x1, #0xf",
+        "cbz x1, 1f",
+        "bic x0, x0, #(1 << 23)", // SPAN=0: PAN applies at EL0 too
+        "orr x0, x0, #(1 << 22)", // PAN=1
+        "1:",
         "orr x0, x0, #1", "msr sctlr_el1, x0", "isb",
         m = in(reg) MAIR, t = in(reg) TCR, l = in(reg) root,
     );
@@ -317,32 +317,25 @@ pub extern "C" fn svc_handler(f: &mut TrapFrame) -> *mut TrapFrame {
     let esr: u64;
     unsafe { core::arch::asm!("mrs {}, esr_el1", out(reg) esr, options(nomem, nostack)); }
     let ec = (esr >> 26) & 0x3f;
+    let tid = crate::sched::cur_tid();
     if ec != 0x15 {
         let far: u64;
         unsafe { core::arch::asm!("mrs {}, far_el1", out(reg) far, options(nomem, nostack)); }
-        let tid = crate::sched::cur_tid();
         let w = trapwords_arm(f);
-        crate::sched::delegate_fault_park(&w, far, f.elr, esr);
-        if let Some(sw) = crate::sched::delegated_frame(tid) {
-            words_apply_arm(f, &sw);
-        }
+        crate::sched::deliver_user_fault(&w, ec, far, f.elr, esr);
         return f as *mut TrapFrame;
     }
-    let tid = crate::sched::cur_tid();
-    // Syscall delegation: TCB register context + fault endpoint (same as x86).
-    if crate::sched::is_delegated(tid) {
-        let w = trapwords_arm(f);
-        if crate::sched::delegate_syscall_park(&w) {
-            crate::sched::schedule();
-            if let Some(sw) = crate::sched::delegated_frame(tid) {
-                words_apply_arm(f, &sw);
-            }
-            return f as *mut TrapFrame;
-        }
+    if tid == 0 { return f as *mut TrapFrame; }
+    let w = trapwords_arm(f);
+    {
+        let t = crate::sched::task_mut(tid);
+        t.regs = w;
+        t.regs_valid = true;
     }
-    let num = f.x[8];
-    let ret = crate::syscall::dispatch(num, f.x[0], f.x[1], f.x[2], f.x[3], f.x[4]);
-    f.x[0] = ret;
+    let scno = crate::regs::get(&w, crate::regs::SCNO_REG);
+    crate::syscall::dispatch(tid, scno);
+    let out = crate::sched::task_ref(tid).regs;
+    words_apply_arm(f, &out);
     // NOTE: on this CPU/qemu config, SVC delivers ELR_EL1 = svc_address + 4 (already the
     // next instruction), so we must NOT add 4 again — doing so skipped the instruction
     // after every syscall (the root cause of syscall-state corruption).
@@ -373,7 +366,7 @@ pub extern "C" fn irq_handler_arm(f: &mut TrapFrame) -> *mut TrapFrame {
     // that INTID via IRQHandler and EOI, without touching the timer.
     if intid >= 32 && intid != 1023 {
         if let Some(nid) = crate::object::notification_for_irq(intid as u8) {
-            crate::sched::notify(nid);
+            crate::object::notify(nid);
         }
         crate::arch::aarch64::timer::irq_eoi(iar);
         return f as *mut TrapFrame;
@@ -387,7 +380,7 @@ pub extern "C" fn irq_handler_arm(f: &mut TrapFrame) -> *mut TrapFrame {
     // Deliver the timer tick to any notification bound to IRQ 0 (same
     // convention as x86_64's timer path: a ring-3 timer server binds IRQ 0).
     if let Some(nid) = crate::object::notification_for_irq(0) {
-        crate::sched::notify(nid);
+        crate::object::notify(nid);
     }
     // MCS: charge the running task's scheduling-context budget each tick and
     // replenish expired periods (same as x86_64's timer path).
@@ -408,13 +401,11 @@ pub extern "C" fn irq_handler_arm(f: &mut TrapFrame) -> *mut TrapFrame {
 
 #[no_mangle]
 pub extern "C" fn sync_unexp_handler(esr: u64, elr: u64) -> ! {
-    unsafe {
-        crate::serial::write_str("\n[mk-arm] unexpected exception esr=");
-        crate::serial::write_hex(esr);
-        crate::serial::write_str(" elr=");
-        crate::serial::write_hex(elr);
-        crate::serial::write_str("\n");
-    }
+    crate::serial::write_str("\n[mk-arm] unexpected exception esr=");
+    crate::serial::write_hex(esr);
+    crate::serial::write_str(" elr=");
+    crate::serial::write_hex(elr);
+    crate::serial::write_str("\n");
     loop { unsafe { core::arch::asm!("wfe", options(nomem, nostack)); } }
 }
 
@@ -438,9 +429,8 @@ pub extern "C" fn kmain_arm() -> ! {
 
         crate::serial::write_str("\nRUST-MK-ARM-OK\n");
         crate::arch::aarch64::smp::AP_GO.store(true, core::sync::atomic::Ordering::SeqCst);
-        el0_ping_selftest();
     }
-    loop { unsafe { core::arch::asm!("wfe", options(nomem, nostack)); } }
+    el0_ping_selftest();
 }
 
 #[no_mangle]

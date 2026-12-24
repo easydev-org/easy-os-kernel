@@ -9,6 +9,7 @@
 //! programs the registers itself.
 
 use crate::fdt;
+use crate::sync::SyncCell;
 
 pub const MMIO_BASE: u64 = 0xfeb0_0000;
 pub const MMIO_STRIDE: u64 = 0x200;
@@ -32,9 +33,12 @@ struct Slot {
 }
 
 const MAX_DISCOVERED: usize = 32;
-static mut SLOTS: [Slot; MAX_DISCOVERED] = [Slot { base: 0, size: 0, irq: 0xFFFF_FFFF }; MAX_DISCOVERED];
-static mut SLOT_COUNT: usize = 0;
-static mut SOURCE: Source = Source::Fixed;
+/// Discovered platform slots; written once in `init`, read-only afterwards.
+static SLOTS: SyncCell<[Slot; MAX_DISCOVERED]> = SyncCell::new([Slot { base: 0, size: 0, irq: 0xFFFF_FFFF }; MAX_DISCOVERED]);
+/// Written once in `init`, read-only afterwards.
+static SLOT_COUNT: SyncCell<usize> = SyncCell::new(0);
+/// Written once in `init`, read-only afterwards.
+static SOURCE: SyncCell<Source> = SyncCell::new(Source::Fixed);
 
 /// Initialise platform discovery. If `dtb` is Some and contains `virtio,mmio`
 /// nodes, the slot table is enumerated from the device tree (device-tree-driven
@@ -49,10 +53,10 @@ pub fn init(dtb: Option<&[u8]>) -> bool {
             unsafe {
                 let cnt = n.min(MAX_DISCOVERED);
                 for i in 0..cnt {
-                    SLOTS[i] = Slot { base: nodes[i].base, size: nodes[i].size, irq: nodes[i].irq };
+                    (*SLOTS.get())[i] = Slot { base: nodes[i].base, size: nodes[i].size, irq: nodes[i].irq };
                 }
-                SLOT_COUNT = cnt;
-                SOURCE = Source::DeviceTree;
+                *SLOT_COUNT.get() = cnt;
+                *SOURCE.get() = Source::DeviceTree;
             }
             return true;
         }
@@ -62,23 +66,23 @@ pub fn init(dtb: Option<&[u8]>) -> bool {
     unsafe {
         let cnt = (MMIO_SLOTS as usize).min(MAX_DISCOVERED);
         for i in 0..cnt {
-            SLOTS[i] = Slot { base: MMIO_BASE + (i as u64) * MMIO_STRIDE, size: MMIO_STRIDE, irq: 0xFFFF_FFFF };
+            (*SLOTS.get())[i] = Slot { base: MMIO_BASE + (i as u64) * MMIO_STRIDE, size: MMIO_STRIDE, irq: 0xFFFF_FFFF };
         }
         // Keep the remainder implicit via the fixed path (slot_window handles it).
-        SLOT_COUNT = cnt;
-        SOURCE = Source::Fixed;
+        *SLOT_COUNT.get() = cnt;
+        *SOURCE.get() = Source::Fixed;
     }
     false
 }
 
 /// The active discovery source (for tests/diagnostics).
 pub fn source() -> Source {
-    unsafe { SOURCE }
+    unsafe { *SOURCE.get() }
 }
 
 /// Number of slots the current source describes.
 pub fn slot_count() -> usize {
-    unsafe { SLOT_COUNT }
+    unsafe { *SLOT_COUNT.get() }
 }
 
 /// The MMIO window (base,len) for slot `i`, from the active source.
@@ -92,7 +96,7 @@ pub fn slot_window(i: u64) -> Option<(u64, u64)> {
         }
         return None;
     }
-    let s = unsafe { SLOTS[i as usize] };
+    let s = unsafe { (*SLOTS.get())[i as usize] };
     Some((s.base, s.size))
 }
 
@@ -103,7 +107,7 @@ pub fn slot_irq(i: u64) -> Option<u32> {
     if i >= n {
         return None;
     }
-    let s = unsafe { SLOTS[i as usize] };
+    let s = unsafe { (*SLOTS.get())[i as usize] };
     if s.irq != 0xFFFF_FFFF {
         return Some(s.irq);
     }
@@ -116,37 +120,25 @@ pub fn slot_irq(i: u64) -> Option<u32> {
     None
 }
 
-/// Enumerate the bus to find which slot hosts device id `dev_id`. This is
-/// platform enumeration: it only reads the read-only MAGIC and DEVICE_ID registers
-/// to identify a device, then the kernel hands that slot to a ring-3 driver as a
-/// Device capability. It walks the slots from the active source (device tree or
-/// fixed window).
-pub fn find_slot(dev_id: u32) -> Option<u64> {
-    find_slot_nth(dev_id, 0)
-}
 
-/// Enumerate the bus for the `nth` (0-based) slot hosting device id `dev_id`.
-/// Lets the kernel drive several instances of the same device class (e.g. both a
-/// virtio-keyboard and a virtio-tablet, each its own ring-3 driver).
-pub fn find_slot_nth(dev_id: u32, nth: usize) -> Option<u64> {
-    let n = slot_count() as u64;
-    let mut seen = 0usize;
-    for i in 0..n {
-        let (base, _size) = match slot_window(i) {
-            Some(w) => w,
-            None => continue,
-        };
-        let magic = unsafe { core::ptr::read_volatile(base as *const u32) };
-        if magic != 0x7472_6976 {
-            continue;
-        }
-        let id = unsafe { core::ptr::read_volatile((base + 0x008) as *const u32) };
-        if id == dev_id {
-            if seen == nth {
-                return Some(i);
-            }
-            seen += 1;
-        }
-    }
-    None
+/// Boot DTB physical address/size (none on x86).
+pub fn dtb_info() -> Option<(u64, u64)> { None }
+
+/// Physical MMIO/device ranges that are not RAM (seL4 boot.c: device untypeds
+/// cover the platform's non-RAM physical space). On x86 microvm the device
+/// space is the [0xF000_0000, 0x1_0000_0000) MMIO hole (LAPIC, IOAPIC, PCI
+/// ECAM/MCFG, virtio-mmio, ...). Entries are (base, len).
+pub fn device_ranges(out: &mut [(u64, u64); 8]) -> usize {
+    let ranges: [(u64, u64); 7] = [
+        (0x0000_0000_000f_0000, 0x1000),   // legacy BIOS/ROM area (low)
+        (0xe000_0000, 0x4000_0000),        // PCI ECAM/MCFG + device MMIO window
+        (0xfec0_0000, 0x0001_0000),        // IOAPIC + LAPIC window
+        (0xfed0_0000, 0x0010_0000),        // HPET / TPM / I/O APIC window
+        (0xfee0_0000, 0x0010_0000),        // LAPIC + reserved MMIO
+        (0xfeb0_0000, 0x0000_4000),        // virtio-mmio window (microvm)
+        (0xfff0_0000, 0x0010_0000),        // firmware ROM
+    ];
+    let n = ranges.len().min(out.len());
+    for i in 0..n { out[i] = ranges[i]; }
+    n
 }

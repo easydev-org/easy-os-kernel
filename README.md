@@ -61,7 +61,7 @@ src/gdt.rs    GDT (kernel/user code+data, TSS) for ring-3 transitions.
 src/idt.rs    IDT + trap dispatch (#PF, #GP, #DF) + syscall gate (DPL=3).
 src/paging.rs Per-process page tables; identity-map low 1 GiB, map user image.
 src/user.rs   Build user address space + `enter_user_iretq` primitive.
-src/sched.rs  Preemptive/cooperative scheduler, per-task kernel stacks +
+src/sched/     Preemptive/cooperative scheduler, per-task kernel stacks +
               context switch, blocking rendezvous IPC with capability transfer.
 src/timer.rs  8259 PIC remap + 8254 PIT programming for IRQ0 preemption.
 src/clock.rs  Shared read-only clock page (vDSO-style) + mapping into tasks.
@@ -70,7 +70,6 @@ src/platform.rs Platform description only: the virtio-mmio window fact + slot
               enumeration (reads MAGIC/DEVICE_ID to build a device tree).
 (no src/virtio.rs — the kernel contains no device drivers)
 src/cap.rs    Capability table: Rights bitmask, Cap, mint/derive/revoke.
-src/ipc.rs    (archived) endpoint mailbox demo; the live IPC is in src/sched.rs.
 testprog/     Host-side helpers for the kernel's own boot path only (mkmanifest.py
               + benchmark scripts). The product kernel embeds NO user programs or
               guest images — userland arrives via `-initrd`. (The old in-kernel

@@ -33,6 +33,7 @@ fn tx_ready() -> bool {
 }
 
 pub fn write_byte(b: u8) {
+    if !crate::PRINTING { let _ = b; return; }
     while !tx_ready() {
         core::hint::spin_loop();
     }
@@ -100,28 +101,3 @@ pub fn write_hex(v: u64) {
     }
 }
 
-/// QEMU debugcon (port 0xE9): fire-and-forget single-byte output used to trace
-/// AP execution without COM1's TX-ready spin (which would deadlock an AP sharing
-/// the UART with the BSP). Map to a file with `-debugcon file:<path>`.
-/// A short, serializing I/O-port access used to order per-CPU setup before a
-/// ring-3 handoff (port 0xE9 = QEMU debug port; harmless elsewhere).
-#[inline]
-pub fn io_seq() { unsafe { outb(0xE9, 0x00) } }
-
-pub fn debug_con(b: u8) {
-    unsafe { outb(0xE9, b) }
-}
-pub fn debug_str(s: &str) {
-    for &b in s.as_bytes() { debug_con(b); }
-}
-pub fn debug_hex(v: u64) {
-    debug_str("0x");
-    let mut started = false;
-    for i in (0..16).rev() {
-        let nib = ((v >> (i * 4)) & 0xF) as u8;
-        if nib != 0 || started || i == 0 {
-            started = true;
-            debug_con(if nib < 10 { b'0' + nib } else { b'a' + nib - 10 });
-        }
-    }
-}

@@ -46,33 +46,6 @@ pub fn rsdp_addr(start_info: u64) -> u64 {
     si.rsdp_paddr
 }
 
-pub fn find_main_ram(start_info: u64) -> Option<(u64, u64, u32)> {
-    if start_info == 0 {
-        return None;
-    }
-    let si = unsafe { &*(start_info as *const HvmStartInfo) };
-    if si.magic != PVH_MAGIC {
-        return None;
-    }
-    let mut best: Option<(u64, u64)> = None;
-    if si.memmap_paddr != 0 {
-        let entries = unsafe {
-            core::slice::from_raw_parts(
-                si.memmap_paddr as *const MemMapEntry,
-                si.memmap_entries as usize,
-            )
-        };
-        for e in entries {
-            if e.ty == MEM_RAM {
-                if best.map_or(true, |(_, bsize)| e.size > bsize) {
-                    best = Some((e.addr, e.size));
-                }
-            }
-        }
-    }
-    best.map(|(a, s)| (a, s, si.memmap_entries))
-}
-
 /// Iterate RAM regions, calling `f(addr, size)` for each. Returns the number of
 /// RAM entries seen.
 pub fn for_each_ram<F: FnMut(u64, u64)>(start_info: u64, mut f: F) -> usize {
@@ -109,51 +82,22 @@ pub fn dtb(_start_info: u64) -> Option<&'static [u8]> {
     None
 }
 
-/// Read the boot command line (qemu `-append`) as a byte slice, if present.
-pub fn cmdline(start_info: u64) -> Option<&'static [u8]> {
-    if start_info == 0 {
-        return None;
-    }
-    let si = unsafe { &*(start_info as *const HvmStartInfo) };
-    if si.magic != PVH_MAGIC || si.cmdline_paddr == 0 {
-        return None;
-    }
-    let p = si.cmdline_paddr as *const u8;
-    // bounded scan for NUL (identity-mapped low memory)
-    let mut n = 0usize;
-    while n < 4096 {
-        if unsafe { core::ptr::read_volatile(p.add(n)) } == 0 {
-            break;
-        }
-        n += 1;
-    }
-    Some(unsafe { core::slice::from_raw_parts(p, n) })
-}
-
-/// True if the boot command line contains `word` as a space-separated token.
-pub fn cmdline_has(start_info: u64, word: &str) -> bool {
-    let line = match cmdline(start_info) {
-        Some(l) => l,
-        None => return false,
-    };
-    let w = word.as_bytes();
-    let mut i = 0usize;
-    while i + w.len() <= line.len() {
-        if &line[i..i + w.len()] == w {
-            let before_ok = i == 0 || line[i - 1] == b' ';
-            let after_ok = i + w.len() == line.len() || line[i + w.len()] == b' ';
-            if before_ok && after_ok {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
 /// A PVH boot module (e.g. an initrd / bootstrap image loaded by `qemu -initrd`).
 /// Per the PVH spec each entry in the module list is `{ paddr: u64, size: u64,
 /// reserved: u64 }`. Returns module index `i` as a (paddr, size) pair, or None.
+/// Boot cmdline from the PVH `hvm_start_info.cmdline_paddr` (empty if absent).
+pub fn cmdline(start_info: u64) -> &'static [u8] {
+    if start_info == 0 { return &[]; }
+    let si = unsafe { &*(start_info as *const HvmStartInfo) };
+    if si.magic != PVH_MAGIC || si.cmdline_paddr == 0 { return &[]; }
+    unsafe {
+        let p = si.cmdline_paddr as *const u8;
+        let mut n = 0usize;
+        while n < 4096 && *p.add(n) != 0 { n += 1; }
+        core::slice::from_raw_parts(p, n)
+    }
+}
+
 pub fn module(start_info: u64, i: usize) -> Option<(u64, u64)> {
     if start_info == 0 {
         return None;
@@ -171,14 +115,3 @@ pub fn module(start_info: u64, i: usize) -> Option<(u64, u64)> {
     Some((paddr, size))
 }
 
-/// Number of PVH boot modules.
-pub fn module_count(start_info: u64) -> usize {
-    if start_info == 0 {
-        return 0;
-    }
-    let si = unsafe { &*(start_info as *const HvmStartInfo) };
-    if si.magic != PVH_MAGIC {
-        return 0;
-    }
-    si.nr_modules as usize
-}

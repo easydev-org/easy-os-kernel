@@ -5,57 +5,28 @@
 //! ACPI module so shared core code compiles unchanged.
 
 use crate::serial;
+use crate::sync::SyncCell;
 
 pub const MAX_CPUS: usize = 8;
 
-pub struct Topology {
-    pub cpu_count: usize,
-    pub lapic_base: u64,            // GIC distributor base (ARM analogue)
-    pub local_apic_ids: [u8; MAX_CPUS],
-}
+/// Boot-time DT topology cache (written once in `parse_dtb`, read-only after).
+static TOPO_COUNT: SyncCell<usize> = SyncCell::new(0);
+static TOPO_IDS: SyncCell<[u8; MAX_CPUS]> = SyncCell::new([0; MAX_CPUS]);
+static TOPO_GICD: SyncCell<u64> = SyncCell::new(0);
+static TOPO_GICC: SyncCell<u64> = SyncCell::new(0);
+static TOPO_GICR: SyncCell<u64> = SyncCell::new(0);
+static TOPO_UART: SyncCell<u64> = SyncCell::new(0);
+static TOPO_RTC: SyncCell<u64> = SyncCell::new(0);
+static TOPO_PSM: SyncCell<u64> = SyncCell::new(0);
+static TOPO_IOMMU: SyncCell<u64> = SyncCell::new(0);
 
-#[derive(Clone, Copy)]
-pub struct DmarUnit {
-    pub base: u64,
-    pub segment: u16,
-    pub flags: u8,
-    pub scope_count: u8,
-}
-
-static mut TOPO_COUNT: usize = 0;
-static mut TOPO_IDS: [u8; MAX_CPUS] = [0; MAX_CPUS];
-static mut TOPO_GICD: u64 = 0;
-static mut TOPO_GICC: u64 = 0;
-static mut TOPO_GICR: u64 = 0;
-static mut TOPO_UART: u64 = 0;
-static mut TOPO_RTC: u64 = 0;
-static mut TOPO_PSM: u64 = 0;
-static mut TOPO_IOMMU: u64 = 0;
-
-static mut DMAR_UNITS: [DmarUnit; 4] = [DmarUnit { base: 0, segment: 0, flags: 0, scope_count: 0 }; 4];
-static mut DMAR_COUNT: usize = 0;
-
-pub fn topo_count() -> usize { unsafe { TOPO_COUNT } }
-pub fn topo_ids() -> [u8; MAX_CPUS] { unsafe { TOPO_IDS } }
-pub fn topo_lapic_base() -> u64 { unsafe { TOPO_GICD } }
-pub fn gicd_base() -> u64 { unsafe { TOPO_GICD } }
-pub fn gicc_base() -> u64 { unsafe { TOPO_GICC } }
-pub fn gicr_base() -> u64 { unsafe { TOPO_GICR } }
-pub fn uart_base() -> u64 { unsafe { TOPO_UART } }
-pub fn rtc_base() -> u64 { unsafe { TOPO_RTC } }
-pub fn psci_method() -> u64 { unsafe { TOPO_PSM } }
 /// Base address of the platform IOMMU/SMMU node from the device tree (0 when
 /// no IOMMU is described, e.g. QEMU virt without `-device arm-smmuv3`).
 pub fn iommu_base() -> u64 {
-    let dt = unsafe { TOPO_IOMMU };
+    let dt = unsafe { *TOPO_IOMMU.get() };
     if dt != 0 { return dt; }
     parse_iort()
 }
-pub fn dmar_count() -> usize { unsafe { DMAR_COUNT } }
-pub fn dmar_unit(i: usize) -> Option<DmarUnit> {
-    unsafe { if i < DMAR_COUNT { Some(DMAR_UNITS[i]) } else { None } }
-}
-
 fn be32(p: *const u8) -> u32 {
     unsafe { u32::from_be_bytes([*p, *p.add(1), *p.add(2), *p.add(3)]) }
 }
@@ -73,8 +44,8 @@ pub fn parse_dtb(dtb: usize) -> usize {
 
 unsafe fn parse_dtb_inner(dtb: usize) -> usize {
     unsafe {
-        TOPO_COUNT = 0;
-        TOPO_GICD = 0; TOPO_GICC = 0; TOPO_GICR = 0; TOPO_UART = 0; TOPO_RTC = 0; TOPO_PSM = 0; TOPO_IOMMU = 0;
+        *TOPO_COUNT.get() = 0;
+        *TOPO_GICD.get() = 0; *TOPO_GICC.get() = 0; *TOPO_GICR.get() = 0; *TOPO_UART.get() = 0; *TOPO_RTC.get() = 0; *TOPO_PSM.get() = 0; *TOPO_IOMMU.get() = 0;
     }
     if dtb == 0 { return 0; }
     let base = dtb as *const u8;
@@ -112,25 +83,25 @@ unsafe fn parse_dtb_inner(dtb: usize) -> usize {
                         let nm = &nd.name[..nd.nlen];
                         let cs = &nd.compat[..nd.clen];
                         if nm.starts_with(b"cpu@") {
-                            if TOPO_COUNT < MAX_CPUS {
-                                let id = match nd.reg { Some((r, _)) => r as u8, None => TOPO_COUNT as u8 };
-                                TOPO_IDS[TOPO_COUNT] = id;
-                                TOPO_COUNT += 1;
+                            if *TOPO_COUNT.get() < MAX_CPUS {
+                                let id = match nd.reg { Some((r, _)) => r as u8, None => *TOPO_COUNT.get() as u8 };
+                                (*TOPO_IDS.get())[*TOPO_COUNT.get()] = id;
+                                *TOPO_COUNT.get() += 1;
                             }
                         } else if cs.windows(10).any(|w| w == b"arm,gic-v3") || cs.windows(13).any(|w| w == b"arm,cortex-a15") || cs.windows(11).any(|w| w == b"sifive,plic") || cs.windows(11).any(|w| w == b"sifive,clin") {
                             if let Some((r, _)) = nd.reg {
-                                if TOPO_GICD == 0 { TOPO_GICD = r; }
-                                else if TOPO_GICC == 0 { TOPO_GICC = r; }
-                                else if TOPO_GICR == 0 { TOPO_GICR = r; }
+                                if *TOPO_GICD.get() == 0 { *TOPO_GICD.get() = r; }
+                                else if *TOPO_GICC.get() == 0 { *TOPO_GICC.get() = r; }
+                                else if *TOPO_GICR.get() == 0 { *TOPO_GICR.get() = r; }
                             }
                         } else if cs.windows(9).any(|w| w == b"arm,pl011") || cs.windows(8).any(|w| w == b"ns16550a") {
-                            if let Some((r, _)) = nd.reg { TOPO_UART = r; }
+                            if let Some((r, _)) = nd.reg { *TOPO_UART.get() = r; }
                         } else if cs.windows(8).any(|w| w == b"pl031") || cs.windows(14).any(|w| w == b"goldfish-rtc") {
-                            if let Some((r, _)) = nd.reg { TOPO_RTC = r; }
+                            if let Some((r, _)) = nd.reg { *TOPO_RTC.get() = r; }
                         } else if cs.windows(11).any(|w| w == b"arm,psci-0") || cs.windows(9).any(|w| w == b"arm,psci") {
-                            if let Some((r, _)) = nd.reg { TOPO_PSM = r; }
+                            if let Some((r, _)) = nd.reg { *TOPO_PSM.get() = r; }
                         } else if cs.windows(10).any(|w| w == b"arm,smmu-v") || cs.windows(12).any(|w| w == b"riscv,iommu") || cs.windows(11).any(|w| w == b"sifive,iomm") {
-                            if let Some((r, _)) = nd.reg { TOPO_IOMMU = r; }
+                            if let Some((r, _)) = nd.reg { *TOPO_IOMMU.get() = r; }
                         }
                     }
                 }
@@ -157,11 +128,11 @@ unsafe fn parse_dtb_inner(dtb: usize) -> usize {
             4 => {} 9 => break, _ => {}
         }
     }
-    let n = unsafe { TOPO_COUNT };
+    let n = unsafe { *TOPO_COUNT.get() };
     serial::write_str("[mk] DT: cpus=");
     serial::write_u32(n as u32);
     serial::write_str(" gicd=");
-    serial::write_hex(unsafe { TOPO_GICD });
+    serial::write_hex(unsafe { *TOPO_GICD.get() });
     serial::write_str("\n");
     n
 }
@@ -169,15 +140,6 @@ unsafe fn parse_dtb_inner(dtb: usize) -> usize {
 pub fn probe_topology(dtb: u64) -> bool {
     parse_dtb(dtb as usize) > 0
 }
-
-/// ACPI is not used on aarch64 virt; the device tree is the platform table.
-/// Kept for API parity with x86: returns 0 units.
-pub fn parse_dmar(_rsdp: u64) -> usize { 0 }
-
-pub fn init(_rsdp: u64) -> bool { false }
-
-/// Parse a synthetic ACPI table blob (used by tests / future ACPI boot).
-pub fn parse(_rsdp: u64) -> Option<Topology> { None }
 
 // ---- ACPI IORT SMMU discovery (ARM servers; QEMU virt uses the DT) ----
 //
@@ -249,3 +211,6 @@ pub fn parse_iort() -> u64 {
     }
     0
 }
+
+/// ACPI RSDP physical address (absent on DT platforms; seL4 BootInfo chunk 3).
+pub fn rsdp_pa() -> Option<u64> { None }

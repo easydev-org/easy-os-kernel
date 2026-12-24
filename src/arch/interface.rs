@@ -22,20 +22,20 @@ pub mod map {
 
 /// The operations an arch implementation must provide.
 pub trait Arch {
-    fn enable_interrupts();
-    fn disable_interrupts();
-    fn interrupts_enabled() -> bool;
-    fn this_cpu() -> usize;
 
     const PAGE: u64;
     fn map_page(space: u64, vaddr: u64, paddr: u64, perms: u64);
     fn unmap_frame(space: u64, frame: u64) -> usize;
     fn unmap_va(space: u64, vaddr: u64) -> bool;
-    fn protect_va(space: u64, vaddr: u64, perms: u64) -> bool;
+    fn protect_va(space: u64, vaddr: u64, perms: u64, attrs: u64) -> bool;
     /// Map a `size`-byte Frame (PAGE, 2 MiB or 1 GiB) at `vaddr` with `perms`,
     /// installing one huge leaf when size > PAGE. Fails if the target leaf is
     /// already occupied (no implicit splitting). seL4 Page_Map for sized frames.
-    fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, size: u64) -> bool;
+    fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, attrs: u64, size: u64) -> bool;
+    /// Map a device (MMIO) 4 KiB page with device memory attributes (x86 PCD /
+    /// aarch64 Device-nGnRnE / riscv non-cached). Used for Frames retyped from
+    /// a device untyped (seL4 device Frame Page_Map).
+    fn map_device_page(space: u64, vaddr: u64, paddr: u64, perms: u64, attrs: u64) -> bool;
     /// Unmap every leaf mapping that maps `frame .. frame+size` from `space`;
     /// returns the number of leaf mappings cleared (matching frame refs).
     fn unmap_frame_sized(space: u64, frame: u64, size: u64) -> usize;
@@ -56,16 +56,13 @@ pub trait Arch {
     fn pt_table_at(space: u64, level: u64, vaddr: u64) -> Option<u64>;
     /// Install a PageTable's page into the parent table at `level` for `vaddr`.
     fn attach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool;
+    /// Remove a PageTable's page from its parent table at `level` for `vaddr`
+    /// (only if the parent entry currently points to `child_pa`).
+    fn detach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool;
 
-    fn region_va_base() -> u64;
+    #[allow(dead_code)] // used only on non-x86 bulk-map paths
     fn tlb_flush_all();
-    fn shared_va_base() -> u64;
-    fn shared_va_stride() -> u64;
-    /// Size-aligned VA windows for FRAME_MAP of 2 MiB / 1 GiB frames.
-    fn frame_va_base_2m() -> u64;
-    fn frame_va_base_1g() -> u64;
 
-    fn slot_window(i: u64) -> Option<(u64, u64)>;
 
     /// Monotonic arch counter value (x86 TSC / aarch64 CNTVCT / riscv time).
     /// Pure mechanism behind the read-only clock page's high-resolution time.
@@ -85,14 +82,6 @@ use crate::arch::riscv64::Riscv64 as Impl;
 // (Delegating to Impl avoids naming the concrete arch at every call site.)
 
 #[inline]
-pub fn enable_interrupts() { Impl::enable_interrupts() }
-#[inline]
-pub fn disable_interrupts() { Impl::disable_interrupts() }
-#[inline]
-pub fn interrupts_enabled() -> bool { Impl::interrupts_enabled() }
-#[inline]
-pub fn this_cpu() -> usize { Impl::this_cpu() }
-#[inline]
 pub fn counter() -> u64 { Impl::counter() }
 #[inline]
 pub fn counter_hz() -> u64 { Impl::counter_hz() }
@@ -107,10 +96,62 @@ pub fn unmap_frame(space: u64, frame: u64) -> usize { Impl::unmap_frame(space, f
 #[inline]
 pub fn unmap_va(space: u64, vaddr: u64) -> bool { Impl::unmap_va(space, vaddr) }
 #[inline]
-pub fn protect_va(space: u64, vaddr: u64, perms: u64) -> bool { Impl::protect_va(space, vaddr, perms) }
+pub fn protect_va(space: u64, vaddr: u64, perms: u64, attrs: u64) -> bool { Impl::protect_va(space, vaddr, perms, attrs) }
 #[inline]
-pub fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, size: u64) -> bool {
-    Impl::map_page_size(space, vaddr, paddr, perms, size)
+pub fn map_page_size(space: u64, vaddr: u64, paddr: u64, perms: u64, attrs: u64, size: u64) -> bool {
+    Impl::map_page_size(space, vaddr, paddr, perms, attrs, size)
+}
+#[inline]
+pub fn map_device_page(space: u64, vaddr: u64, paddr: u64, perms: u64, attrs: u64) -> bool {
+    Impl::map_device_page(space, vaddr, paddr, perms, attrs)
+}
+#[inline]
+pub fn detach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
+    Impl::detach_table(space, level, vaddr, child_pa)
+}
+/// Write the current thread's TLS base into the hardware register (seL4
+/// `setRegister(thread, TLS_BASE, ...)` writes the saved TCB context; for the
+/// currently running thread the arch switch/return path must publish it to
+/// hardware now: x86 FS_BASE MSR, aarch64 TPIDR_EL0, riscv tp).
+#[inline]
+pub fn set_hw_tls_base(v: u64) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let lo = v as u32; let hi = (v >> 32) as u32;
+        core::arch::asm!("wrmsr", in("ecx") 0xc000_0100u32, in("eax") lo, in("edx") hi, options(nomem, nostack));
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe { core::arch::asm!("msr tpidr_el0, {}", in(reg) v, options(nomem, nostack)); }
+    #[cfg(target_arch = "riscv64")]
+    unsafe { core::arch::asm!("mv tp, {}", in(reg) v, options(nomem, nostack)); }
+}
+
+/// Reset the current core's FPU to the architectural default (seL4
+/// `fpuRelease`/`fpuInitState` when TCB_SetFlags sets fpuDisabled).
+#[inline]
+pub fn fpu_reset_current() {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("fninit", options(nostack));
+        let mxcsr: u32 = 0x1f80;
+        core::arch::asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack));
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("msr fpcr, {0}", "msr fpsr, {0}", in(reg) 0u64, options(nostack));
+    }
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        // Default fcsr (rounding mode RNE) and frm.
+        core::arch::asm!("csrw fcsr, {0}", in(reg) 0u64, options(nostack));
+    }
+}
+
+/// Arch default VM attributes (seL4 `seL4_*_Default_VMAttributes`).
+#[inline]
+pub const fn default_attrs() -> u64 {
+    #[cfg(target_arch = "aarch64")] { crate::abi::vm_attr::DEFAULT }
+    #[cfg(not(target_arch = "aarch64"))] { 0 }
 }
 #[inline]
 pub fn unmap_frame_sized(space: u64, frame: u64, size: u64) -> usize {
@@ -132,20 +173,8 @@ pub fn free_user_space(space: u64) { Impl::free_user_space(space) }
 pub fn pt_table_at(space: u64, level: u64, vaddr: u64) -> Option<u64> { Impl::pt_table_at(space, level, vaddr) }
 #[inline]
 pub fn attach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool { Impl::attach_table(space, level, vaddr, child_pa) }
-#[inline]
-pub fn region_va_base() -> u64 { Impl::region_va_base() }
+#[allow(dead_code)]
 pub fn tlb_flush_all() { Impl::tlb_flush_all() }
-#[inline]
-pub fn shared_va_base() -> u64 { Impl::shared_va_base() }
-#[inline]
-pub fn shared_va_stride() -> u64 { Impl::shared_va_stride() }
-#[inline]
-pub fn frame_va_base_2m() -> u64 { Impl::frame_va_base_2m() }
-#[inline]
-pub fn frame_va_base_1g() -> u64 { Impl::frame_va_base_1g() }
-#[inline]
-pub fn slot_window(i: u64) -> Option<(u64, u64)> { Impl::slot_window(i) }
-
 /// Full physical address (base + in-page offset) for `vaddr` in `space`, or None.
 /// Arch-neutral: used by cross-address-space supervisor access (READMEM/WRITEMEM).
 pub fn probe_paddr(space: u64, vaddr: u64) -> Option<u64> {
@@ -171,6 +200,60 @@ pub fn probe_user_paddr(space: u64, vaddr: u64, write: bool) -> Option<u64> {
     { crate::arch::riscv64::paging::probe_user_paddr(space, vaddr, write) }
 }
 
+/// Classify a user trap into a seL4 fault. `vector`/`err` follow the arch's
+/// trap-frame convention (x86: vector + error code; aarch64: ESR EC + ESR;
+/// riscv: scause + scause). Returns `(is_vm_fault, instruction_fault,
+/// fsr_or_code, number)` so shared code never hard-codes x86 vector numbers.
+/// Highest valid user virtual address (exclusive). seL4 USER_TOP.
+pub const fn user_top() -> u64 {
+    // seL4 `seL4_UserTop` (libsel4/sel4_arch_include/*/sel4_arch/constants.h).
+    #[cfg(target_arch = "x86_64")]
+    { 0x0000_7fff_ffff_f000 } // x86_64: 0x00007ffffffff000
+    #[cfg(target_arch = "aarch64")]
+    { 0x0000_7fff_ffff_ffff } // aarch64 (non-hypervisor): 0x00007fffffffffff
+    #[cfg(target_arch = "riscv64")]
+    { 0x0000_003f_ffff_f000 } // riscv64: 0x0000003ffffff000
+}
+
+/// Returns `(is_vm_fault, instruction_fault, fsr_or_code, exception_number)`.
+/// Field normalization follows seL4 `handleVMFault` / `handleUserLevelFault`:
+///   * x86: #PF (vector 14) -> fsr = error code; other traps -> UserException
+///     number = vector, code = error code.
+///   * aarch64: EC 0x20/0x24 (lower-EL instruction/data abort) -> VMFault with
+///     fsr = full ESR_EL1; other exceptions -> UserException number = ESR,
+///     code = 0 (c_traps.c passes `(esr, 0)`).
+///   * riscv: page/access faults are normalized to seL4's
+///     RISCVInstructionAccessFault=1 / RISCVLoadAccessFault=5 /
+///     RISCVStoreAccessFault=7; other traps -> UserException number = scause,
+///     code = 0.
+pub fn classify_fault(vector: u64, err: u64) -> (bool, bool, u64, u64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if vector == 14 { (true, err & 16 != 0, err, vector) }
+        else { (false, false, err, vector) }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ec = vector & 0x3f;
+        if ec == 0x20 || ec == 0x24 {
+            let instr = ec == 0x20;
+            (true, instr, err, ec)
+        } else {
+            (false, false, 0, err)
+        }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        let c = vector & 0x7fff_ffff;
+        match c {
+            12 | 5 => (true, false, 5, c),   // Load page/access fault
+            13 | 15 | 7 => (true, false, 7, c), // Store/AMO page/access fault
+            1 => (true, true, 1, c),         // Instruction access fault
+            _ => (false, false, 0, c),
+        }
+    }
+}
+
 /// Halt this CPU until the next interrupt (arch-neutral; used by idle loops).
 #[inline]
 pub fn idle_halt() {
@@ -183,22 +266,17 @@ pub fn idle_halt() {
 // A delegated task's saved register frame is a raw copy of its arch TrapFrame
 // words. These locate the return register and the program counter within it, plus
 // the syscall instruction length (to advance RIP past it on resume).
-#[cfg(target_arch = "x86_64")]
-pub const UNIX_RET_IDX: usize = 14; // TrapFrame.rax word index
+ // TrapFrame.rax word index
 #[cfg(target_arch = "x86_64")]
 pub const UNIX_PC_IDX: usize = 17;  // TrapFrame.rip word index (18 is cs)
 #[cfg(target_arch = "x86_64")]
 pub const UNIX_SYSCALL_LEN: u64 = 0; // int 0x80/syscall: HW-saved RIP is already the next insn
 
 #[cfg(target_arch = "aarch64")]
-pub const UNIX_RET_IDX: usize = 0;  // x[0] (a0) is the first field of TrapFrame.x
-#[cfg(target_arch = "aarch64")]
 pub const UNIX_PC_IDX: usize = 31;  // elr (after x[0..31])
 #[cfg(target_arch = "aarch64")]
 pub const UNIX_SYSCALL_LEN: u64 = 0; // svc: saved ELR is already the next insn
 
-#[cfg(target_arch = "riscv64")]
-pub const UNIX_RET_IDX: usize = 9;  // regs[9] = x10 (a0)
 #[cfg(target_arch = "riscv64")]
 pub const UNIX_PC_IDX: usize = 31;  // mepc (after regs[0..31])
 #[cfg(target_arch = "riscv64")]

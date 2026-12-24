@@ -6,6 +6,7 @@
 //! the BSP page tables and runs ap_main, which counts itself in.
 
 use crate::paging;
+use crate::sync::SyncCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 pub const APIC_BASE: u64 = 0xfee0_0000;
@@ -16,10 +17,12 @@ pub const APIC_BASE: u64 = 0xfee0_0000;
 const AP_STACK_SIZE: u64 = 0x4000;
 #[repr(C, align(16))]
 struct ApStack([u8; AP_STACK_SIZE as usize]);
-static mut AP_STACKS: [ApStack; 8] = [const { ApStack([0; AP_STACK_SIZE as usize]) }; 8];
+/// AP boot stacks; address referenced by the trampoline asm, each core owns
+/// its own slot.
+static AP_STACKS: SyncCell<[ApStack; 8]> = SyncCell::new([const { ApStack([0; AP_STACK_SIZE as usize]) }; 8]);
 
 fn ap_stack_top(core: usize) -> u64 {
-    unsafe { (&raw const AP_STACKS[core & 7] as u64) + AP_STACK_SIZE }
+    unsafe { (&raw const (*AP_STACKS.get())[core & 7] as u64) + AP_STACK_SIZE }
 }
 
 pub const MAX_CPUS: usize = 8;
@@ -50,7 +53,6 @@ pub static AP_STAGE: [Pad64<core::sync::atomic::AtomicU64>; MAX_CPUS] = [
     const { Pad64(core::sync::atomic::AtomicU64::new(0)) }, const { Pad64(core::sync::atomic::AtomicU64::new(0)) },
     const { Pad64(core::sync::atomic::AtomicU64::new(0)) }, const { Pad64(core::sync::atomic::AtomicU64::new(0)) },
 ];
-pub static DIAG_HALT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Set by the BSP after bring_up; APs wait for it before touching shared TASKS.
 pub static AP_GO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Gate: the BSP sets this after all APs are up and the trampoline page is no
@@ -58,7 +60,6 @@ pub static AP_GO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 /// before entering ring-3, so the ring-3 handoff runs in a quiescent state
 /// (no concurrent trampoline placement / IPIs) — portable across CPU timings.
 
-pub fn bsp_id() -> u8 { BSP_ID.load(Ordering::Relaxed) }
 pub fn lapic_eoi() { unsafe { lapic_wr(0xB0, 0) }; }
 
 /// This CPU's core index (0 = BSP). Derived from the Task Register, which each
@@ -77,24 +78,12 @@ pub fn this_cpu() -> usize {
     (core as usize) & (MAX_CPUS - 1)
 }
 
-pub fn core_work(core: usize) -> u64 {
-    CORE_WORK[core & (MAX_CPUS - 1)].0.load(Ordering::Relaxed)
-}
-
 pub fn bump_core_work(core: usize) {
     CORE_WORK[core & (MAX_CPUS - 1)].0.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Number of online cores (BSP + APs that reached their scheduler loop).
 pub fn online_cores() -> usize { 1 + AP_COUNT.load(Ordering::SeqCst) }
-
-pub fn cores_active() -> usize {
-    let mut n = 0;
-    for i in 0..MAX_CPUS {
-        if CORE_WORK[i].0.load(Ordering::Relaxed) > 0 { n += 1; }
-    }
-    n
-}
 
 /// Program the current CPU's LAPIC timer to fire `vec` periodically. A large
 /// divide makes the AP tick (and thus preempt) slowly, so a tight AP scheduling
@@ -152,15 +141,6 @@ pub fn apic_id_from_lapic() -> Option<u8> {
     unsafe { Some(((lapic_rd(0x20) >> 24) & 0xff) as u8) }
 }
 
-/// Send a fixed-IPI wake-up (vector 0x20) to core `core` so a parked AP leaves
-/// `hlt` and checks for a handed-off task.
-pub fn wake_core(core: usize) {
-    let apic = crate::percpu::APIC_OF_CORE[core & (MAX_CPUS - 1)].load(Ordering::Relaxed);
-    if apic != 0xff {
-        unsafe { send_ipi(apic, 0x000C_4000 | 0x20) };
-    }
-}
-
 /// Vector of the TLB shootdown IPI: fixed-IPI handler flushes the current
 /// address space's non-global TLB entries (seL4 x86 TLB shootdown analogue).
 pub const TLB_SHOOTDOWN_VEC: u32 = 0x30;
@@ -188,39 +168,25 @@ pub fn send_tlb_shootdown(core: usize) {
 ///   gs:[0]  core index            (this_cpu() reads this)
 ///   gs:[8]  syscall kernel RSP    (kernel stack top of the running task)
 ///   gs:[16] scratch: user RSP saved by the entry stub
-static mut PERCPU: [[u64; 4]; MAX_CPUS] = [[0, 0, 0, 0]; MAX_CPUS];
+/// Per-CPU syscall state: each core writes its own slot (GS base points at it).
+static PERCPU: SyncCell<[[u64; 4]; MAX_CPUS]> = SyncCell::new([[0, 0, 0, 0]; MAX_CPUS]);
 pub fn set_gs_core(core: usize) {
     let c = core & (MAX_CPUS - 1);
     unsafe {
-        PERCPU[c][0] = c as u64;
-        let slot = (&raw const PERCPU[c][0] as *const u64) as u64;
+        (*PERCPU.get())[c][0] = c as u64;
+        let slot = (&raw const (*PERCPU.get())[c][0] as *const u64) as u64;
         let (lo, hi) = (slot as u32, (slot >> 32) as u32);
         core::arch::asm!("mov ax, 0x10", "mov gs, ax", out("ax") _, options(nostack));
         core::arch::asm!("wrmsr", in("ecx") 0xC0000101u32, in("eax") lo, in("edx") hi, options(nostack));
     }
 }
 
-/// Set the kernel stack top the `syscall` fastpath switches to on this core.
-/// Must be called wherever TSS.rsp0 is set (i.e. on every context switch to a
-/// user task), so a syscall always lands on the running task's kernel stack.
-#[inline]
-pub fn set_syscall_rsp(core: usize, top: u64) {
-    unsafe { PERCPU[core & (MAX_CPUS - 1)][1] = top; }
-}
-
 /// Address of `core`'s gs:[8] syscall-RSP slot — the asm switch fastpath stores
 /// the incoming task's kernel stack top here inline (no C call per switch).
 #[inline]
 pub fn gs_rsp_addr(core: usize) -> u64 {
-    unsafe { &raw const PERCPU[core & (MAX_CPUS - 1)][1] as u64 }
+    unsafe { &raw const (*PERCPU.get())[core & (MAX_CPUS - 1)][1] as u64 }
 }
-#[inline(never)]
-pub fn this_cpu_ap() -> usize {
-    let core: u64;
-    unsafe { core::arch::asm!("mov {0}, gs:[0]", out(reg) core, options(nostack, readonly, preserves_flags)) };
-    (core as usize) & (MAX_CPUS - 1)
-}
-
 /// Copy the trampoline to 0x8000 and write its fixed data slots.
 /// Base of the first per-AP trampoline page. Each AP (core 1,2,...) gets its own
 /// page at TRAMPOLINE_BASE + (core-1)*0x1000, so the BSP never rewrites a page

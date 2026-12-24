@@ -15,40 +15,8 @@ pub static APIC_OF_CORE: [AtomicU8; MAX_CPUS] = [
     AtomicU8::new(0xff), AtomicU8::new(0xff), AtomicU8::new(0xff), AtomicU8::new(0xff),
 ];
 
-/// Publish that `apic_id` is core `core`.
-pub fn assign_core(core: usize, apic_id: u8) {
-    APIC_OF_CORE[core & (MAX_CPUS - 1)].store(apic_id, Ordering::SeqCst);
-}
-
-/// Read this CPU's LAPIC ID via CPUID (same source the BSP used in assign_core,
-/// so the mapping is consistent).
-#[inline]
-pub fn lapic_id() -> u8 {
-    crate::cpu::lapic_id()
-}
-
-/// This CPU's core index. Reads its own LAPIC ID and maps it through the table.
-#[inline]
-pub fn core_index() -> usize {
-    let id = lapic_id();
-    for i in 0..MAX_CPUS {
-        if APIC_OF_CORE[i].load(Ordering::Relaxed) == id {
-            return i;
-        }
-    }
-    0
-}
-
 /// Simple per-core cell accessor used by `smp::this_cpu` (which just needs the
 /// core index). Kept as a no-op holder for the Cell API used there.
-pub struct CoreCell;
-impl CoreCell {
-    pub fn get(&self) -> u8 {
-        core_index() as u8
-    }
-}
-pub static CORE_INDEX: CoreCell = CoreCell;
-
 /// Bump this core's work counter (proof of execution).
 #[inline]
 pub fn bump_work(core: usize) {

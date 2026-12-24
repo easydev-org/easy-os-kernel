@@ -11,12 +11,13 @@ pub(crate) mod user;
 pub(crate) mod percpu;
 pub(crate) mod stubs;
 pub mod vmm;
+
 pub mod stage2;
 pub mod iommu;
 pub mod acpi;
 pub mod sbi;
 
-pub use stubs::{gdt, idt, ioapic, vmx, arch_asm};
+pub use stubs::{gdt, idt, ioapic};
 pub(crate) mod impl_arch;
 pub use impl_arch::Riscv64;
 

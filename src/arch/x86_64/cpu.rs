@@ -332,17 +332,19 @@ pub fn cpu_identity() -> ([u8; 12], u32) {
     let mut sig: u32 = 0;
     unsafe {
         // Leaf 0: max leaf in EAX, vendor string in EBX, EDX, ECX.
+        // Never use ebx/ecx/edx as address registers here: cpuid clobbers them.
+        let mut b = 0u32; let mut d = 0u32; let mut c = 0u32;
         asm!(
+            "push rbx",
             "cpuid",
-            "mov [{p0}], ebx",
-            "mov [{p1}], edx",
-            "mov [{p2}], ecx",
-            p0 = in(reg) &mut vb[0] as *mut u8,
-            p1 = in(reg) &mut vb[4] as *mut u8,
-            p2 = in(reg) &mut vb[8] as *mut u8,
+            "mov {bb:e}, ebx",
+            "pop rbx",
             inout("eax") 0u32 => _,
-            out("edx") _, out("ecx") _,
+            bb = out(reg) b, out("edx") d, out("ecx") c,
         );
+        vb[0..4].copy_from_slice(&b.to_le_bytes());
+        vb[4..8].copy_from_slice(&d.to_le_bytes());
+        vb[8..12].copy_from_slice(&c.to_le_bytes());
         // Leaf 1: EAX has family/model/stepping.
         asm!(
             "push rbx",

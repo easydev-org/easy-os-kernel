@@ -1,14 +1,21 @@
 #![no_std]
 #![allow(bad_asm_style)]
-// Legacy helpers kept for the phase-3 module split (docs/next-plan.md);
-// the dead-code sweep happens when syscall.rs/object.rs are split.
-#![allow(dead_code)]
 #![no_main]
 
 extern crate alloc;
 
 use core::panic::PanicInfo;
 
+/// Compile-time printing switch (seL4 CONFIG_PRINTING): build with
+/// `--cfg easyos_no_printing` (or set this to false) to compile out all
+/// kernel serial output / debug printing.
+pub const PRINTING: bool = !cfg!(easyos_no_printing);
+
+#[path = "../abi/src/abi_consts.rs"]
+mod abi;
+mod regs;
+mod cspace;
+mod ipc_buf;
 mod arch;
 
 // Arch modules re-exported at the crate root so crate::<name> still resolves
@@ -17,9 +24,9 @@ mod arch;
 pub(crate) use arch::x86_64::{boot, acpi, ioapic, cpu, paging, percpu, smp, gdt, idt, timer, serial, user, vmm, platform};
 
 #[cfg(target_arch = "aarch64")]
-pub(crate) use arch::aarch64::{arch_asm, boot, acpi, ioapic, cpu, paging, percpu, smp, gdt, idt, timer, serial, user, vmx, vmm, platform};
+pub(crate) use arch::aarch64::{boot, acpi, ioapic, cpu, paging, smp, gdt, idt, timer, serial, user, vmm, platform};
 #[cfg(target_arch = "riscv64")]
-pub(crate) use arch::riscv64::{arch_asm, boot, acpi, ioapic, cpu, paging, percpu, smp, gdt, idt, timer, serial, user, vmx, vmm, platform};
+pub(crate) use arch::riscv64::{boot, acpi, ioapic, cpu, paging, smp, gdt, idt, timer, serial, user, vmm, platform};
 mod boot_task;
 mod cpio_ro;
 mod cap;
@@ -27,9 +34,9 @@ mod clock;
 mod syscall;
 mod sync;
 mod elf;
+mod error;
 mod fdt;
 mod heap;
-mod ipc;
 mod object;
 mod pmm;
 mod pagetable;
@@ -53,12 +60,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     serial::write_hex(si.magic as u64);
     serial::write_str(" memmap_entries=");
     serial::write_u32(si.memmap_entries);
-    serial::write_str(" cmdline=");
-    serial::write_hex(si.cmdline_paddr);
-    serial::write_str(" nr_modules=");
-    serial::write_u32(si.nr_modules);
     serial::write_str("\n");
-    if let Some(cl) = boot::cmdline(start_info) { serial::write_str("[mk]   cmdline: "); for &b in cl { serial::write_byte(b); } serial::write_str("\n"); }
 
     let mut ram_total = 0u64;
     let mut ram_regions = 0;
@@ -81,47 +83,6 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     serial::write_str("[mk] M2b: physical page allocator + heap\n");
     pmm::init(start_info);
     pmm::report();
-    // Boot payload: a raw blob the loader placed at a known physical address
-    // (cmdline `easyos_payload=<phys_hex>:<size_hex>`). Reserve it in the PMM
-    // before the boot untyped is carved so the root task gets it as a
-    // SharedRegion cap (bootinfo[13]/[14]) instead of embedding it in the ELF.
-    if let Some(line) = boot::cmdline(start_info) {
-        let key = b"easyos_payload=";
-        let mut i = 0usize;
-        while i + key.len() <= line.len() {
-            if &line[i..i + key.len()] == key {
-                let mut j = i + key.len();
-                let mut pa = 0u64; let mut ok1 = false;
-                while j < line.len() {
-                    let c = line[j];
-                    let d = match c { b'0'..=b'9' => (c - b'0') as u64, b'a'..=b'f' => (c - b'a' + 10) as u64, b'A'..=b'F' => (c - b'A' + 10) as u64, _ => break };
-                    pa = pa.wrapping_mul(16).wrapping_add(d); ok1 = true; j += 1;
-                }
-                if ok1 && j < line.len() && line[j] == b':' {
-                    j += 1;
-                    let mut sz = 0u64; let mut ok2 = false;
-                    while j < line.len() {
-                        let c = line[j];
-                        let d = match c { b'0'..=b'9' => (c - b'0') as u64, b'a'..=b'f' => (c - b'a' + 10) as u64, b'A'..=b'F' => (c - b'A' + 10) as u64, _ => break };
-                        sz = sz.wrapping_mul(16).wrapping_add(d); ok2 = true; j += 1;
-                    }
-                    if ok2 && pa != 0 && sz != 0 {
-                        let aligned_pa = pa & !0xfff;
-                        let end = (pa + sz + 4095) & !4095;
-                        pmm::reserve_range(aligned_pa, end);
-                        crate::boot_task::set_boot_payload(aligned_pa, sz);
-                        serial::write_str("[mk]   boot payload phys=");
-                        serial::write_hex(aligned_pa);
-                        serial::write_str(" size=");
-                        serial::write_u64(sz);
-                        serial::write_str("\n");
-                    }
-                }
-                break;
-            }
-            i += 1;
-        }
-    }
     // Reserve a small static pool of frames for the kernel's own metadata
     // (TCBs, kernel stacks, page-table tables) before user memory is handed out.
     pmm::init_kernel_pool(1024);
@@ -210,6 +171,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
 
     // Program the PIT at 100 Hz and enable interrupts for preemption.
     timer::init(100);
+    object::irq_reserve_timer(0);
     clock::init(100);
     serial::write_str("[mk]   PIT @100Hz, IRQ0 -> vector 0x20, interrupts enabled\n");
 
@@ -241,11 +203,14 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                 serial::write_str("\n");
                 match crate::boot_task::spawn_root_task(paddr, size) {
                     Some((t, archive)) => {
-                        if crate::boot_task::grant_root_caps(t, archive, paddr, size) {
+                        let cmdline = boot::cmdline(start_info);
+                        if crate::boot_task::grant_root_caps(t, archive, cmdline, paddr, size) {
                             sched::set_persistent();
                             sched::run();
+                            serial::write_str("[mk] scheduler: all user tasks exited; halting\n");
+                        } else {
+                            serial::write_str("[mk] PANIC: root capabilities grant failed\n");
                         }
-                        serial::write_str("[mk] PANIC: root capabilities grant failed\n");
                     }
                     None => serial::write_str("[mk] PANIC: bootstrap is not a loadable ELF\n"),
                 }

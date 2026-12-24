@@ -48,11 +48,12 @@ const ZERO_VCPU: Vcpu = Vcpu {
     last_exit_reason: 0, last_exit_qual: 0, bound_tcb: 0, hcr: 0, marker: 0, saved_hcr: 0, vttbr: 0,
 };
 
-static mut VCPUS: [Vcpu; MAX_VCPU] = [ZERO_VCPU; MAX_VCPU];
+/// VCPU table; protected by the BKL (object create/destroy/invoke).
+static VCPUS: crate::sync::SyncCell<[Vcpu; MAX_VCPU]> = crate::sync::SyncCell::new([ZERO_VCPU; MAX_VCPU]);
 
-/// Current vcpu pointer per core (read by the exit trampoline).
+/// Per-core current-vcpu pointer (asm symbol, written by the exit trampoline).
 #[no_mangle]
-pub static mut VCPU_CUR: [u64; 8] = [0; 8];
+pub static VCPU_CUR: crate::sync::SyncCell<[u64; 8]> = crate::sync::SyncCell::new([0; 8]);
 
 /// True when EL2 is available and the kernel is running at EL2 with VHE.
 static EL2_READY: AtomicBool = AtomicBool::new(false);
@@ -70,25 +71,24 @@ pub fn init() {
     EL2_READY.store(has_el2 && el_is_el2(), Ordering::SeqCst);
 }
 
-pub fn el2_available() -> bool { EL2_READY.load(Ordering::SeqCst) }
-
 pub fn create() -> Option<u64> {
     if !EL2_READY.load(Ordering::SeqCst) { return None; }
     unsafe {
+        let vcpus = &mut *VCPUS.get();
         for i in 0..MAX_VCPU {
-            if VCPUS[i].live == 0 {
-                VCPUS[i] = ZERO_VCPU;
-                VCPUS[i].live = 1;
-                VCPUS[i].pc = 0;
+            if vcpus[i].live == 0 {
+                vcpus[i] = ZERO_VCPU;
+                vcpus[i].live = 1;
+                vcpus[i].pc = 0;
                 // Guest PSTATE: EL1h, DAIF masked (interrupts stay with the host).
-                VCPUS[i].spsr = 0x3c5;
+                vcpus[i].spsr = 0x3c5;
                 // Guest HCR: E2H(34) | RW(31) (VHE host, EL2&0 regime stays
                 // intact), TGE=0 so EL1 runs as a guest with its own EL1
                 // register file, plus TWI(13) | TWE(14) (trap WFI/WFE to EL2)
                 // and TID3(29) (trap ID-register reads). HVC is UNDEFINED from
                 // Secure EL1, so WFI/WFE is the synchronous exit used by ktest
                 // (seL4 uses the same trap controls for its VCPU exits).
-                VCPUS[i].hcr = (1 << 34) | (1 << 31) | (1 << 13) | (1 << 14) | (1 << 29);
+                vcpus[i].hcr = (1 << 34) | (1 << 31) | (1 << 13) | (1 << 14) | (1 << 29);
                 return Some(i as u64);
             }
         }
@@ -100,8 +100,9 @@ pub fn destroy(id: u64) -> bool {
     let i = id as usize;
     if i >= MAX_VCPU { return false; }
     unsafe {
-        if VCPUS[i].live == 0 { return false; }
-        VCPUS[i] = ZERO_VCPU;
+        let vcpus = &mut *VCPUS.get();
+        if vcpus[i].live == 0 { return false; }
+        vcpus[i] = ZERO_VCPU;
     }
     true
 }
@@ -109,7 +110,7 @@ pub fn destroy(id: u64) -> bool {
 fn vcpu(id: u64) -> Option<&'static mut Vcpu> {
     let i = id as usize;
     if i >= MAX_VCPU { return None; }
-    unsafe { if VCPUS[i].live != 0 { Some(&mut VCPUS[i]) } else { None } }
+    unsafe { let vcpus = &mut *VCPUS.get(); if vcpus[i].live != 0 { Some(&mut vcpus[i]) } else { None } }
 }
 
 pub fn vmwrite_field(id: u64, field: u32, val: u64) -> bool {
@@ -144,20 +145,13 @@ pub fn last_cr2(_id: u64) -> Option<u64> { None }
 pub fn last_pgs(_id: u64) -> Option<u64> { None }
 pub fn last_pkgs(_id: u64) -> Option<u64> { None }
 pub fn io_qual(id: u64) -> Option<u64> { vcpu(id).map(|v| v.last_exit_qual) }
-pub fn set_launched(_id: u64, _launched: bool) {}
 pub fn set_guest_esi(id: u64, esi: u64) { if let Some(v) = vcpu(id) { v.x[4] = esi; } }
 pub fn set_guest_msr_shadow(_id: u64, _which: u32, _val: u64) {}
 pub fn cap_msr(_msr: u32) -> u64 { 0 }
 pub fn trap_io(_id: u64, _port: u16, _trap: bool) {}
-pub fn trap_msr(_id: u64, _msr: u32, _trap: bool) {}
 pub fn msr_passthrough(_id: u64, _msr: u32) {}
 pub fn msr_read(_msr: u32) -> u64 { 0 }
 pub fn msr_write(_msr: u32, _val: u64) {}
-pub fn vmxoff_core() {}
-pub fn probe_revision() -> Option<u32> {
-    if el2_available() { Some(1) } else { None }
-}
-
 pub fn guest_rax(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[0]) }
 pub fn guest_rbx(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[1]) }
 pub fn guest_rcx(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[2]) }
@@ -171,9 +165,6 @@ pub fn guest_r10(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[10]) }
 pub fn guest_r11(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[11]) }
 pub fn guest_r12(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[12]) }
 pub fn guest_r13(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[13]) }
-pub fn guest_r14(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[14]) }
-pub fn guest_r15(id: u64) -> Option<u64> { vcpu(id).map(|v| v.x[15]) }
-
 /// Guest GPR index 0..30 = X0..X30 (aarch64 encoding).
 pub fn guest_gpr(id: u64, idx: u64) -> Option<u64> {
     let v = vcpu(id)?;
@@ -224,10 +215,7 @@ pub fn iommu_unmap(root: u64, iova: u64) -> bool { crate::arch::aarch64::iommu::
 pub fn iommu_translate(root: u64, iova: u64) -> Option<(u64, u64)> { crate::arch::aarch64::iommu::translate(root, iova) }
 pub fn iommu_attach(root: u64, rid: u16) -> bool { crate::arch::aarch64::iommu::attach_device(root, rid) }
 pub fn iommu_context(root: u64, rid: u16) -> Option<(bool, u64, u64)> { crate::arch::aarch64::iommu::context_entry(root, rid) }
-pub fn iommu_platform_attach(root: u64) -> bool { crate::arch::aarch64::iommu::platform_attach(root) }
 pub fn iommu_platform_attach_at(root: u64, base: u64) -> bool { crate::arch::aarch64::iommu::platform_attach_at(root, base) }
-pub fn iommu_unit_bound(root: u64) -> Option<u64> { crate::arch::aarch64::iommu::unit_bound(root) }
-
 extern "C" { fn vcpu_run_asm(v: *mut Vcpu, guest_hcr: u64) -> u64; }
 
 /// Enter the guest at EL1 and return the exit reason (ESR_EL2.EC).
@@ -420,3 +408,28 @@ vcpu_exit:
     ldp x29, x30, [sp], #16
     ret
 "#);
+
+/// seL4 VCPU_WriteRegisters (aarch64/riscv pseudo-VMCS GP registers).
+pub fn write_registers(id: u64, regs: &[u64; 15]) -> bool {
+    for i in 0..15 { if !vmwrite_field(id, 0x4100 + i as u32, regs[i]) { return false; } }
+    true
+}
+pub fn set_io_bitmap(_id: u64, _low: u16, _high: u16, _trap: bool) -> bool { false }
+pub fn set_ept_root(id: u64, vttbr: u64, _obj: u64) -> bool {
+    let i = id as usize;
+    if i >= MAX_VCPU { return false; }
+    unsafe { let vcpus = &mut *VCPUS.get(); if vcpus[i].live == 0 { return false; } vcpus[i].vttbr = vttbr; }
+    true
+}
+
+pub const VMFAIL: u64 = 0xFFFF;
+pub fn read_guest_gprs(_id: u64) -> [u64; 15] { [0; 15] }
+pub fn exit_instruction_len(_id: u64) -> Option<u64> { None }
+pub fn guest_rflags(_id: u64) -> Option<u64> { None }
+pub fn guest_cr3(_id: u64) -> Option<u64> { None }
+pub fn guest_rip(_id: u64) -> Option<u64> { None }
+pub fn guest_int_state(_id: u64) -> Option<u64> { None }
+pub fn guest_primary_controls(_id: u64) -> Option<u64> { None }
+pub fn guest_entry_int_info(_id: u64) -> Option<u64> { None }
+pub fn write_registers_from_mr(_id: u64, _tid: usize) -> bool { false }
+pub fn prepare_vmenter(_id: u64, _a: u64, _b: u64, _c: u64) {}

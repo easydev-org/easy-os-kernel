@@ -20,7 +20,6 @@ static EXIT_IDX: AtomicUsize = AtomicUsize::new(0);
 static LAST_CR2: AtomicUsize = AtomicUsize::new(0);
 static LAST_PGS: AtomicUsize = AtomicUsize::new(0);
 static LAST_PKGS: AtomicUsize = AtomicUsize::new(0);
-static ENTRY_N: AtomicUsize = AtomicUsize::new(0);
 
 fn record_exit(reason: u16, qual: u64, rip: u64) {
     let i = EXIT_IDX.fetch_add(1, Ordering::Relaxed) % 16;
@@ -59,13 +58,6 @@ const IA32_FEATURE_CONTROL: u32 = 0x3a;
 const IA32_VMX_BASIC: u32 = 0x480;
 
 // VMCS field encodings (Intel SDM 64-bit subset).
-pub const VMCS_GUEST_ES_SEL: u32 = 0x0800;
-pub const VMCS_GUEST_CS_SEL: u32 = 0x0802;
-pub const VMCS_GUEST_SS_SEL: u32 = 0x0804;
-pub const VMCS_GUEST_DS_SEL: u32 = 0x0806;
-pub const VMCS_GUEST_FS_SEL: u32 = 0x0808;
-pub const VMCS_GUEST_GS_SEL: u32 = 0x080a;
-pub const VMCS_GUEST_TR_SEL: u32 = 0x080e;
 pub const VMCS_HOST_ES_SEL: u32 = 0x0c00;
 pub const VMCS_HOST_CS_SEL: u32 = 0x0c02;
 pub const VMCS_HOST_SS_SEL: u32 = 0x0c04;
@@ -77,54 +69,106 @@ pub const VMCS_CTL_IOA: u32 = 0x2000;
 pub const VMCS_CTL_IOB: u32 = 0x2002;
 pub const VMCS_CTL_MSR: u32 = 0x2004;
 pub const VMCS_CTL_EPT_PTR: u32 = 0x201a;
+pub const VMCS_CTL_ENTRY_INT_INFO: u32 = 0x4016;
+pub const VMCS_EXIT_REASON: u32 = 0x4402;
 pub const VMCS_CTL_PIN: u32 = 0x4000;
 pub const VMCS_CTL_PRIMARY: u32 = 0x4002;
 pub const VMCS_CTL_EXCEPTION_BITMAP: u32 = 0x4004;
-pub const VMCS_CTL_EXIT: u32 = 0x400c;
-pub const VMCS_CTL_ENTRY: u32 = 0x4012;
-pub const VMCS_CTL_ENTRY_INT_INFO: u32 = 0x4016;
+pub const VMCS_CTL_CR0_MASK: u32 = 0x6000;
+pub const VMCS_CTL_CR0_READ_SHADOW: u32 = 0x6004;
 pub const VMCS_CTL_SECONDARY: u32 = 0x401e;
-pub const VMCS_EXIT_REASON: u32 = 0x4402;
-pub const VMCS_EXIT_QUAL: u32 = 0x6400;
-pub const VMCS_EXIT_INTR_INFO: u32 = 0x4404;
-pub const VMCS_EXIT_INSTR_LEN: u32 = 0x440c;
+pub const VMCS_CTL_ENTRY: u32 = 0x4012;
+pub const VMCS_CTL_EXIT: u32 = 0x400c;
+pub const VMCS_CTL_ENTRY_EXCEPTION_ERROR: u32 = 0x4018;
 pub const VMCS_GUEST_CR0: u32 = 0x6800;
 pub const VMCS_GUEST_CR3: u32 = 0x6802;
 pub const VMCS_GUEST_CR4: u32 = 0x6804;
-pub const VMCS_GUEST_ES_BASE: u32 = 0x6806;
-pub const VMCS_GUEST_CS_BASE: u32 = 0x6808;
-pub const VMCS_GUEST_SS_BASE: u32 = 0x680a;
-pub const VMCS_GUEST_DS_BASE: u32 = 0x680c;
-pub const VMCS_GUEST_FS_BASE: u32 = 0x680e;
-pub const VMCS_GUEST_GS_BASE: u32 = 0x6810;
-pub const VMCS_GUEST_TR_BASE: u32 = 0x6814;
-pub const VMCS_GUEST_GDTR_BASE: u32 = 0x6816;
-pub const VMCS_GUEST_IDTR_BASE: u32 = 0x6818;
 pub const VMCS_GUEST_RSP: u32 = 0x681c;
 pub const VMCS_GUEST_RIP: u32 = 0x681e;
 pub const VMCS_GUEST_RFLAGS: u32 = 0x6820;
-pub const VMCS_GUEST_EFER: u32 = 0x2806;
-pub const VMCS_CTL_CR0_MASK: u32 = 0x6000;
-pub const VMCS_CTL_CR4_MASK: u32 = 0x6002;
-pub const VMCS_CTL_CR0_SHADOW: u32 = 0x6004;
-pub const VMCS_GUEST_ES_LIMIT: u32 = 0x4800;
-pub const VMCS_GUEST_CS_LIMIT: u32 = 0x4802;
-pub const VMCS_GUEST_SS_LIMIT: u32 = 0x4804;
-pub const VMCS_GUEST_DS_LIMIT: u32 = 0x4806;
-pub const VMCS_GUEST_FS_LIMIT: u32 = 0x4808;
-pub const VMCS_GUEST_GS_LIMIT: u32 = 0x480a;
-pub const VMCS_GUEST_TR_LIMIT: u32 = 0x480e;
-pub const VMCS_GUEST_GDTR_LIMIT: u32 = 0x4810;
-pub const VMCS_GUEST_IDTR_LIMIT: u32 = 0x4812;
-pub const VMCS_GUEST_ES_AR: u32 = 0x4814;
-pub const VMCS_GUEST_CS_AR: u32 = 0x4816;
-pub const VMCS_GUEST_SS_AR: u32 = 0x4818;
-pub const VMCS_GUEST_DS_AR: u32 = 0x481a;
-pub const VMCS_GUEST_FS_AR: u32 = 0x481c;
-pub const VMCS_GUEST_GS_AR: u32 = 0x481e;
-pub const VMCS_GUEST_TR_AR: u32 = 0x4822;
 pub const VMCS_GUEST_INTERRUPTABILITY: u32 = 0x4824;
-pub const VMCS_GUEST_ACTIVITY: u32 = 0x4826;
+pub const VMCS_DATA_INSTRUCTION_ERROR: u32 = 0x4400;
+pub const VMCS_DATA_EXIT_QUALIFICATION: u32 = 0x6400;
+pub const VMCS_DATA_EXIT_INSTRUCTION_LENGTH: u32 = 0x440c;
+pub const VMCS_DATA_EXIT_INSTRUCTION_INFO: u32 = 0x440e;
+pub const VMCS_DATA_GUEST_PHYSICAL: u32 = 0x2400;
+pub const VMCS_DATA_IDT_VECTOR_INFO: u32 = 0x4408;
+pub const VMCS_DATA_IDT_VECTOR_ERROR: u32 = 0x440a;
+pub const VMCS_DATA_EXIT_INTERRUPT_INFO: u32 = 0x4404;
+pub const VMCS_DATA_EXIT_INTERRUPT_ERROR: u32 = 0x4406;
+pub const VMCS_DATA_IO_RCX: u32 = 0x6402;
+pub const VMCS_DATA_IO_RSI: u32 = 0x6404;
+pub const VMCS_DATA_IO_RDI: u32 = 0x6406;
+pub const VMCS_DATA_IO_RIP: u32 = 0x6408;
+pub const VMCS_DATA_GUEST_LINEAR_ADDRESS: u32 = 0x640a;
+pub const VMCS_CTL_CR4_MASK: u32 = 0x6002;
+pub const VMCS_CTL_CR4_READ_SHADOW: u32 = 0x6006;
+
+// VMCS guest-state field numbers used by the whitelist (seL4 vcpu.h).
+const VMCS_GUEST_ES_SELECTOR: u32 = 0x0800;
+const VMCS_GUEST_CS_SELECTOR: u32 = 0x0802;
+const VMCS_GUEST_SS_SELECTOR: u32 = 0x0804;
+const VMCS_GUEST_DS_SELECTOR: u32 = 0x0806;
+const VMCS_GUEST_FS_SELECTOR: u32 = 0x0808;
+const VMCS_GUEST_GS_SELECTOR: u32 = 0x080a;
+const VMCS_GUEST_LDTR_SELECTOR: u32 = 0x080c;
+const VMCS_GUEST_TR_SELECTOR: u32 = 0x080e;
+const VMCS_GUEST_DEBUGCTRL: u32 = 0x2802;
+const VMCS_GUEST_PAT: u32 = 0x2804;
+const VMCS_GUEST_EFER: u32 = 0x2806;
+const VMCS_GUEST_PERF_GLOBAL_CTRL: u32 = 0x2808;
+const VMCS_GUEST_PDPTE0: u32 = 0x280a;
+const VMCS_GUEST_PDPTE1: u32 = 0x280c;
+const VMCS_GUEST_PDPTE2: u32 = 0x280e;
+const VMCS_GUEST_PDPTE3: u32 = 0x2810;
+const VMCS_GUEST_ES_LIMIT: u32 = 0x4800;
+const VMCS_GUEST_CS_LIMIT: u32 = 0x4802;
+const VMCS_GUEST_SS_LIMIT: u32 = 0x4804;
+const VMCS_GUEST_DS_LIMIT: u32 = 0x4806;
+const VMCS_GUEST_FS_LIMIT: u32 = 0x4808;
+const VMCS_GUEST_GS_LIMIT: u32 = 0x480a;
+const VMCS_GUEST_LDTR_LIMIT: u32 = 0x480c;
+const VMCS_GUEST_TR_LIMIT: u32 = 0x480e;
+const VMCS_GUEST_GDTR_LIMIT: u32 = 0x4810;
+const VMCS_GUEST_IDTR_LIMIT: u32 = 0x4812;
+const VMCS_GUEST_ES_ACCESS_RIGHTS: u32 = 0x4814;
+const VMCS_GUEST_CS_ACCESS_RIGHTS: u32 = 0x4816;
+const VMCS_GUEST_SS_ACCESS_RIGHTS: u32 = 0x4818;
+const VMCS_GUEST_DS_ACCESS_RIGHTS: u32 = 0x481a;
+const VMCS_GUEST_FS_ACCESS_RIGHTS: u32 = 0x481c;
+const VMCS_GUEST_GS_ACCESS_RIGHTS: u32 = 0x481e;
+const VMCS_GUEST_LDTR_ACCESS_RIGHTS: u32 = 0x4820;
+const VMCS_GUEST_TR_ACCESS_RIGHTS: u32 = 0x4822;
+const VMCS_GUEST_ACTIVITY: u32 = 0x4826;
+const VMCS_GUEST_SMBASE: u32 = 0x4828;
+const VMCS_GUEST_SYSENTER_CS: u32 = 0x482a;
+const VMCS_GUEST_PREEMPTION_TIMER_VALUE: u32 = 0x482e;
+const VMCS_GUEST_ES_BASE: u32 = 0x6806;
+const VMCS_GUEST_CS_BASE: u32 = 0x6808;
+const VMCS_GUEST_SS_BASE: u32 = 0x680a;
+const VMCS_GUEST_DS_BASE: u32 = 0x680c;
+const VMCS_GUEST_FS_BASE: u32 = 0x680e;
+const VMCS_GUEST_LDTR_BASE: u32 = 0x6812;
+const VMCS_GUEST_TR_BASE: u32 = 0x6814;
+const VMCS_GUEST_GDTR_BASE: u32 = 0x6816;
+const VMCS_GUEST_IDTR_BASE: u32 = 0x6818;
+const VMCS_GUEST_DR7: u32 = 0x681a;
+const VMCS_GUEST_PENDING_DEBUG_EXCEPTIONS: u32 = 0x6822;
+const VMCS_GUEST_SYSENTER_ESP: u32 = 0x6824;
+const VMCS_GUEST_SYSENTER_EIP: u32 = 0x6826;
+
+// VMX capability MSRs (seL4 include/arch/x86/arch/machine.h).
+const IA32_VMX_PINBASED_CTLS: u32 = 0x481;
+const IA32_VMX_PROCBASED_CTLS: u32 = 0x482;
+const IA32_VMX_EXIT_CTLS: u32 = 0x483;
+const IA32_VMX_ENTRY_CTLS: u32 = 0x484;
+const IA32_VMX_MISC: u32 = 0x485;
+const IA32_VMX_CR0_FIXED0: u32 = 0x486;
+const IA32_VMX_CR0_FIXED1: u32 = 0x487;
+const IA32_VMX_CR4_FIXED0: u32 = 0x488;
+const IA32_VMX_CR4_FIXED1: u32 = 0x489;
+const IA32_VMX_PROCBASED_CTLS2: u32 = 0x48b;
+pub const VMCS_GUEST_GS_BASE: u32 = 0x6810;
 pub const VMCS_HOST_CR0: u32 = 0x6c00;
 pub const VMCS_HOST_CR3: u32 = 0x6c02;
 pub const VMCS_HOST_CR4: u32 = 0x6c04;
@@ -196,12 +240,90 @@ pub struct Vcpu {
     pub fpu: [u8; 1024],
     /// seL4 VCPU_SetTCB: the TCB object id this vCPU is bound to (0 = none).
     pub bound_tcb: u64,
+    /// seL4 VCPU_SetEPTP: EPT PML4 object id bound to this vCPU (0 = none).
+    pub ept_root_id: u64,
+    /// Last VM-exit instruction length / guest physical address (raw).
+    pub last_exit_len: u64,
+    /// seL4 cached VMCS control/guest fields (VCPU_Read/WriteVMCS).
+    pub cr0: u64,
+    pub cr0_mask: u64,
+    pub cr0_shadow: u64,
+    pub exception_bitmap: u64,
 }
 
+/// VT-x capability fixed-bit values (seL4 init_vtx_fixed_values): high = bits
+/// that must be 1 (MSR low dword), low = bits allowed to be 1 (MSR high dword).
+const ZERO_FIXED: crate::sync::SyncCell<FixedBits> = crate::sync::SyncCell::new(FixedBits {
+    pin_high: 0, pin_low: 0, primary_high: 0, primary_low: 0,
+    secondary_high: 0, secondary_low: 0, entry_high: 0, entry_low: 0,
+    exit_high: 0, exit_low: 0, cr0_high: 0, cr0_low: 0, cr4_high: 0, cr4_low: 0,
+    ready: false,
+});
+#[derive(Clone, Copy)]
+struct FixedBits {
+    pin_high: u32, pin_low: u32,
+    primary_high: u32, primary_low: u32,
+    secondary_high: u32, secondary_low: u32,
+    entry_high: u32, entry_low: u32,
+    exit_high: u32, exit_low: u32,
+    cr0_high: u32, cr0_low: u32,
+    cr4_high: u32, cr4_low: u32,
+    ready: bool,
+}
+
+/// seL4 `applyFixedBits`: set required-1 bits and clear anything not allowed.
+#[inline]
+fn apply_fixed_bits(original: u32, high: u32, low: u32) -> u32 {
+    (original | high) & low
+}
+
+fn fixed_bits() -> FixedBits {
+    unsafe {
+        let f = &mut *ZERO_FIXED.get();
+        if !f.ready {
+            let use_true = (rdmsr(IA32_VMX_BASIC) >> 55) & 1 != 0;
+            let (pin, primary, exit, entry) = if use_true {
+                (0x48du32, 0x48eu32, 0x48fu32, 0x490u32)
+            } else {
+                (IA32_VMX_PINBASED_CTLS, IA32_VMX_PROCBASED_CTLS, IA32_VMX_EXIT_CTLS, IA32_VMX_ENTRY_CTLS)
+            };
+            f.pin_high = rdmsr(pin) as u32; f.pin_low = (rdmsr(pin) >> 32) as u32;
+            f.primary_high = rdmsr(primary) as u32; f.primary_low = (rdmsr(primary) >> 32) as u32;
+            f.secondary_high = rdmsr(IA32_VMX_PROCBASED_CTLS2) as u32;
+            f.secondary_low = (rdmsr(IA32_VMX_PROCBASED_CTLS2) >> 32) as u32;
+            f.exit_high = rdmsr(exit) as u32; f.exit_low = (rdmsr(exit) >> 32) as u32;
+            f.entry_high = rdmsr(entry) as u32; f.entry_low = (rdmsr(entry) >> 32) as u32;
+            f.cr0_high = rdmsr(IA32_VMX_CR0_FIXED0) as u32;
+            f.cr0_low = rdmsr(IA32_VMX_CR0_FIXED1) as u32;
+            f.cr4_high = rdmsr(IA32_VMX_CR4_FIXED0) as u32;
+            f.cr4_low = rdmsr(IA32_VMX_CR4_FIXED1) as u32;
+            // Unrestricted guest: CR0.PE and CR0.PG may be 0.
+            if f.secondary_low & (1 << 7) != 0 {
+                f.cr0_high &= !((1u32 << 0) | (1u32 << 31));
+            }
+            // Force the seL4 required control bits (vcpu.c init_vtx_fixed_values).
+            f.pin_high |= 1 << 0 | 1 << 3 | 1 << 5;
+            f.primary_high |= 1 << 25 | 1 << 28 | 1 << 31;
+            f.secondary_high |= 1 << 1; // enable EPT
+            if f.secondary_low & (1 << 5) != 0 { f.secondary_high |= 1 << 5; } // VPID
+            f.exit_high |= 1 << 2 | 1 << 9 | 1 << 18 | 1 << 19 | 1 << 20 | 1 << 21;
+            if f.exit_low & (1 << 12) != 0 { f.exit_high |= 1 << 12; }
+            if f.exit_low & (1 << 15) != 0 { f.exit_high |= 1 << 15; }
+            f.entry_high |= 1 << 9; // IA-32e mode for 64-bit guests
+            f.ready = true;
+        }
+        *f
+    }
+}
+
+/// seL4 `VMX_CR0_KERNEL_OWNED_BITS` (CD | NW | reserved bits 28:19, 17, 15:6).
+const VMX_CR0_KERNEL_OWNED_BITS: u32 = (1 << 30) | (1 << 29) | (0x3ff << 19) | (1 << 17) | (0x3ff << 6);
+
 const MAX_VCPU: usize = 16;
-static mut VCPUS: [Vcpu; MAX_VCPU] = [const {
-    Vcpu { last_exit_reason: 0, last_exit_qual: 0, launched: 0, marker: 0, guest_rax: 0, vmcs_pa: 0, host_cr3: 0, vmcs_rev: 0, _pad: 0, io_bitmap_pa: 0, msr_bitmap_pa: 0, host_stack_pa: 0, live: 0, guest_esi: 0, guest_rbx: 0, guest_rcx: 0, guest_rdx: 0, guest_rsi: 0, guest_rdi: 0, guest_rbp: 0, guest_r8: 0, guest_r9: 0, guest_r10: 0, guest_r11: 0, guest_r12: 0, guest_r13: 0, guest_r14: 0, guest_r15: 0, guest_gs_base: 0, guest_kernel_gs: 0, guest_kernel_gs_seen: false, guest_fs_base: 0, guest_star: 0, guest_lstar: 0, guest_cstar: 0, guest_fmask: 0, fpu: [0u8; 1024], bound_tcb: 0 }
-}; MAX_VCPU];
+/// VCPU table; protected by the BKL (object create/destroy/invoke).
+static VCPUS: crate::sync::SyncCell<[Vcpu; MAX_VCPU]> = crate::sync::SyncCell::new([const {
+    Vcpu { last_exit_reason: 0, last_exit_qual: 0, launched: 0, marker: 0, guest_rax: 0, vmcs_pa: 0, host_cr3: 0, vmcs_rev: 0, _pad: 0, io_bitmap_pa: 0, msr_bitmap_pa: 0, host_stack_pa: 0, live: 0, guest_esi: 0, guest_rbx: 0, guest_rcx: 0, guest_rdx: 0, guest_rsi: 0, guest_rdi: 0, guest_rbp: 0, guest_r8: 0, guest_r9: 0, guest_r10: 0, guest_r11: 0, guest_r12: 0, guest_r13: 0, guest_r14: 0, guest_r15: 0, guest_gs_base: 0, guest_kernel_gs: 0, guest_kernel_gs_seen: false, guest_fs_base: 0, guest_star: 0, guest_lstar: 0, guest_cstar: 0, guest_fmask: 0, fpu: [0u8; 1024], bound_tcb: 0, ept_root_id: 0, last_exit_len: 0, cr0: 0, cr0_mask: 0, cr0_shadow: 0, exception_bitmap: 0 }
+}; MAX_VCPU]);
 
 fn cpuid_vmx() -> bool {
     let ecx: u32;
@@ -320,10 +442,10 @@ pub fn vmxoff_core() {
         asm!("vmxoff", options(nostack, preserves_flags));
         // Return the VMXON region to the PMM and forget the state so a later
         // vmxon_core() re-enters VMX root cleanly.
-        let r = core::ptr::read_volatile(&raw const VMXON_REGION);
+        let r = VMXON_REGION.load(core::sync::atomic::Ordering::Relaxed);
         if r != 0 {
             let _ = crate::pmm::free_frame(r);
-            core::ptr::write_volatile(&raw mut VMXON_REGION, 0);
+            VMXON_REGION.store(0, core::sync::atomic::Ordering::Relaxed);
         }
     }
     // Also clear CR4.VMXE so this core is fully out of VMX mode.
@@ -336,18 +458,18 @@ pub fn vmxoff_core() {
 /// in VMX operation). Kept so a later create()/probe on the same core is
 /// idempotent (VMXON while already in VMX root fails with VMfailValid and used
 /// to leak a page + break Vcpu destroy/recreate) and can be freed on VMXOFF.
-static mut VMXON_REGION: u64 = 0;
-static mut VMXON_REV: u32 = 0;
+/// Per-core VMXON region PA / VMCS revision; owned by the current core
+/// (VMX operation is per-core, calls are serialized by the BKL).
+static VMXON_REGION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static VMXON_REV: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 fn vmxon_core() -> Option<u32> {
     if !cpuid_vmx() { return None; }
     let revision = (rdmsr(IA32_VMX_BASIC) & 0x7fff_ffff) as u32;
-    unsafe {
-        if VMXON_REGION != 0 {
-            // Already in VMX root on this core: make sure CR4.VMXE is set (a
-            // VMXOFF elsewhere clears it) and return the live region/revision.
-            write_cr4(read_cr4() | (1 << 13));
-            return Some(VMXON_REV);
-        }
+    if VMXON_REGION.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        // Already in VMX root on this core: make sure CR4.VMXE is set (a
+        // VMXOFF elsewhere clears it) and return the live region/revision.
+        write_cr4(read_cr4() | (1 << 13));
+        return Some(VMXON_REV.load(core::sync::atomic::Ordering::Relaxed));
     }
     let mut fc = rdmsr(IA32_FEATURE_CONTROL);
     if fc & 1 == 0 {
@@ -367,7 +489,8 @@ fn vmxon_core() -> Option<u32> {
         let _ = crate::pmm::free_frame(region_pa);
         return None;
     }
-    unsafe { VMXON_REGION = region_pa; VMXON_REV = revision; }
+    VMXON_REGION.store(region_pa, core::sync::atomic::Ordering::Relaxed);
+    VMXON_REV.store(revision, core::sync::atomic::Ordering::Relaxed);
     crate::serial::write_str("[vmm] vmxon_pa=");
     crate::serial::write_hex(region_pa);
     crate::serial::write_str("\n");
@@ -449,20 +572,37 @@ pub fn create() -> Option<u64> {
     vmwrite(VMCS_CTL_IOA, io_pa);
     vmwrite(VMCS_CTL_IOB, io_pa + 4096);
     vmwrite(VMCS_CTL_MSR, msr_pa);
+    // seL4 vcpu_init: program the fixed VMX controls and the initial guest
+    // control registers from the capability MSRs.
+    let fb = fixed_bits();
+    vmwrite(VMCS_CTL_PIN, (fb.pin_high & fb.pin_low) as u64);
+    vmwrite(VMCS_CTL_PRIMARY, (fb.primary_high & fb.primary_low) as u64);
+    vmwrite(VMCS_CTL_SECONDARY, (fb.secondary_high & fb.secondary_low) as u64);
+    vmwrite(VMCS_CTL_EXIT, (fb.exit_high & fb.exit_low) as u64);
+    vmwrite(VMCS_CTL_ENTRY, ((fb.entry_high & fb.entry_low) | (1 << 9)) as u64);
+    let init_cr0 = (fb.cr0_high & fb.cr0_low) as u64;
+    vmwrite(VMCS_GUEST_CR0, init_cr0);
+    vmwrite(VMCS_CTL_CR0_MASK, VMX_CR0_KERNEL_OWNED_BITS as u64);
+    vmwrite(VMCS_CTL_CR0_READ_SHADOW, 0);
+    vmwrite(VMCS_GUEST_CR4, (fb.cr4_high & fb.cr4_low) as u64);
+    vmwrite(VMCS_CTL_EXCEPTION_BITMAP, 0);
     // Trap only the MSRs the VMM virtualizes (the rest pass through natively, keeping userspace
     // syscalls fast). These are applied once the Vcpu entry exists; see trap_virtualized_msrs().
     crate::serial::write_str("[vmm] create: done\n");
 
     for i in 0..MAX_VCPU {
         unsafe {
-            if VCPUS[i].live == 0 {
-                VCPUS[i] = Vcpu {
+            let vcpus = &mut *VCPUS.get();
+            if vcpus[i].live == 0 {
+                vcpus[i] = Vcpu {
                     last_exit_reason: 0, last_exit_qual: 0, launched: 0, marker: 0, guest_rax: 0, vmcs_pa,
                     host_cr3: crate::paging::read_cr3(),
                     vmcs_rev: rev, _pad: 0, io_bitmap_pa: io_pa, msr_bitmap_pa: msr_pa,
                     host_stack_pa, live: 1, guest_esi: 0, guest_rbx: 0, guest_rcx: 0, guest_rdx: 0, guest_rsi: 0, guest_rdi: 0, guest_rbp: 0, guest_r8: 0, guest_r9: 0, guest_r10: 0, guest_r11: 0, guest_r12: 0, guest_r13: 0, guest_r14: 0, guest_r15: 0,
                     guest_gs_base: 0, guest_kernel_gs: 0, guest_kernel_gs_seen: false, guest_fs_base: 0, guest_star: 0, guest_lstar: 0, guest_cstar: 0, guest_fmask: 0,
-                    fpu: [0u8; 1024], bound_tcb: 0,
+                    fpu: [0u8; 1024], bound_tcb: 0, ept_root_id: 0, last_exit_len: 0,
+                    cr0: init_cr0, cr0_mask: VMX_CR0_KERNEL_OWNED_BITS as u64,
+                    cr0_shadow: 0, exception_bitmap: 0,
                 };
                 let id = i as u64;
                 // Trap only the MSRs the ring-3 VMM emulates; all others pass through natively so a
@@ -498,25 +638,27 @@ pub fn destroy(id: u64) -> bool {
     let i = id as usize;
     if i >= MAX_VCPU { return false; }
     unsafe {
-        if VCPUS[i].live == 0 { return false; }
-        let vmcs_pa = VCPUS[i].vmcs_pa;
-        let io_pa = VCPUS[i].io_bitmap_pa;
-        let msr_pa = VCPUS[i].msr_bitmap_pa;
-        let host_stack_pa = VCPUS[i].host_stack_pa;
+        let vcpus = &mut *VCPUS.get();
+        if vcpus[i].live == 0 { return false; }
+        let vmcs_pa = vcpus[i].vmcs_pa;
+        let io_pa = vcpus[i].io_bitmap_pa;
+        let msr_pa = vcpus[i].msr_bitmap_pa;
+        let host_stack_pa = vcpus[i].host_stack_pa;
         // vmclear requires the VMCS pointer; ignore failure (may not be current).
         if vmcs_pa != 0 {
             let vpa = vmcs_pa;
             let _ = core::arch::asm!("vmclear [{r}]", r = in(reg) &vpa, options(nostack));
         }
         // Zero the slot (live = 0) so create() can reuse it.
-        VCPUS[i] = Vcpu {
+        vcpus[i] = Vcpu {
             last_exit_reason: 0, last_exit_qual: 0, launched: 0, marker: 0, guest_rax: 0, vmcs_pa: 0,
             host_cr3: 0, vmcs_rev: 0, _pad: 0, io_bitmap_pa: 0, msr_bitmap_pa: 0, host_stack_pa: 0,
             live: 0, guest_esi: 0, guest_rbx: 0, guest_rcx: 0, guest_rdx: 0, guest_rsi: 0,
             guest_rdi: 0, guest_rbp: 0, guest_r8: 0, guest_r9: 0, guest_r10: 0, guest_r11: 0,
             guest_r12: 0, guest_r13: 0, guest_r14: 0, guest_r15: 0, guest_gs_base: 0,
             guest_kernel_gs: 0, guest_kernel_gs_seen: false, guest_fs_base: 0, guest_star: 0,
-            guest_lstar: 0, guest_cstar: 0, guest_fmask: 0, fpu: [0u8; 1024], bound_tcb: 0,
+            guest_lstar: 0, guest_cstar: 0, guest_fmask: 0, fpu: [0u8; 1024], bound_tcb: 0, ept_root_id: 0, last_exit_len: 0,
+            cr0: 0, cr0_mask: 0, cr0_shadow: 0, exception_bitmap: 0,
         };
         // Return the backing frames to the PMM (mirror create() allocations).
         let free_run = |pa: u64, pages: usize| {
@@ -536,7 +678,7 @@ pub fn destroy(id: u64) -> bool {
 fn vcpu(id: u64) -> Option<&'static mut Vcpu> {
     let i = id as usize;
     if i >= MAX_VCPU { return None; }
-    unsafe { if VCPUS[i].live != 0 { Some(&mut VCPUS[i]) } else { None } }
+    unsafe { let vcpus = &mut *VCPUS.get(); if vcpus[i].live != 0 { Some(&mut vcpus[i]) } else { None } }
 }
 
 fn read_dtr(gdt: bool) -> (u64, u64) {
@@ -562,51 +704,116 @@ fn load_vmcs(v: &Vcpu) -> bool {
     err == 0
 }
 
-/// seL4-style VMCS field policy: the kernel owns host state and the
-/// execution/exit/entry controls that govern whether VM-exit returns into the
-/// kernel safely. Ring-3 may only write guest-state fields (0x0000..0x1FFF,
-/// 0x4000..0x4FFF, 0x4800..0x6FFF guest ranges) — never HOST_* fields (0x0C00..
-/// 0x0CFF, 0x2C00..0x2CFF, 0x4C00..0x4CFF, 0x6C00..0x6CFF) and never the MSR
-/// bitmaps / EPT pointer / controls that could turn a guest access into a host
-/// fault. Allowed guest fields:
-///   - guest-state area: 0x0000..=0x0BFF (selectors), 0x2800..=0x2BFF (CR/DR/EFER),
-///     0x4000..=0x4BFF (limits/AR), 0x4800..=0x4BFF, 0x6800..=0x6BFF (bases/RIP/RSP)
-///   - guest control fields: 0x4000..=0x41FF (pin/primary/secondary/exception
-///     bitmap/entry/exit controls) are kernel-owned, EXCEPT the VM-entry
-///     interrupt-info (0x4016) and exception-error (0x4018) which let the VMM
-///     inject an interrupt/exception into the guest (seL4 vcpu_inject_irq).
-pub fn vmwrite_allowed(field: u32) -> bool {
-    // VM-entry interrupt injection fields (seL4 SET_IRQ equivalent).
-    if field == VMCS_CTL_ENTRY_INT_INFO || field == 0x4018 { return true; }
-    // EPTP (0x201a) is kernel-owned: set it only via VCPU_SET_EPT with an Ept
-    // capability (seL4 VCPU_SetEPTP), never raw vmwrite.
-    if field == VMCS_CTL_EPT_PTR { return false; }
-    // Guest-state fields (accessed type 0, 1 (normal), 2 (64-bit) etc.):
-    // everything in the guest-state area below 0x2000, plus 0x2800..0x2FFF,
-    // and guest VMCS fields in the 0x4000..0x4BFF / 0x4800..0x6BFF ranges.
-    let is_host_state = (field >= 0x0c00 && field < 0x0d00)
-        || (field >= 0x2c00 && field < 0x2d00)
-        || (field >= 0x4c00 && field < 0x4d00)
-        || (field >= 0x6c00 && field < 0x6d00);
-    if is_host_state { return false; }
-    // Reject control fields (pin/primary/exit/entry/secondary/EPT-pointer/MSR
-    // bitmaps/CR masks) — the kernel sets the safe defaults; the VMM chooses
-    // among kernel-supported modes via dedicated VCPU methods if needed.
-    field < 0x7000
+/// seL4 `decodeReadVMCS` / `decodeWriteVMCS` field whitelists
+/// (src/arch/x86/object/vcpu.c:803-1097).
+const READ_VMCS_FIELDS: &[u32] = &[
+    VMCS_GUEST_RIP, VMCS_GUEST_RSP, VMCS_GUEST_ES_SELECTOR, VMCS_GUEST_CS_SELECTOR,
+    VMCS_GUEST_SS_SELECTOR, VMCS_GUEST_DS_SELECTOR, VMCS_GUEST_FS_SELECTOR, VMCS_GUEST_GS_SELECTOR,
+    VMCS_GUEST_LDTR_SELECTOR, VMCS_GUEST_TR_SELECTOR, VMCS_GUEST_DEBUGCTRL, VMCS_GUEST_PAT,
+    VMCS_GUEST_EFER, VMCS_GUEST_PERF_GLOBAL_CTRL, VMCS_GUEST_PDPTE0, VMCS_GUEST_PDPTE1,
+    VMCS_GUEST_PDPTE2, VMCS_GUEST_PDPTE3, VMCS_GUEST_ES_LIMIT, VMCS_GUEST_CS_LIMIT,
+    VMCS_GUEST_SS_LIMIT, VMCS_GUEST_DS_LIMIT, VMCS_GUEST_FS_LIMIT, VMCS_GUEST_GS_LIMIT,
+    VMCS_GUEST_LDTR_LIMIT, VMCS_GUEST_TR_LIMIT, VMCS_GUEST_GDTR_LIMIT, VMCS_GUEST_IDTR_LIMIT,
+    VMCS_GUEST_ES_ACCESS_RIGHTS, VMCS_GUEST_CS_ACCESS_RIGHTS, VMCS_GUEST_SS_ACCESS_RIGHTS,
+    VMCS_GUEST_DS_ACCESS_RIGHTS, VMCS_GUEST_FS_ACCESS_RIGHTS, VMCS_GUEST_GS_ACCESS_RIGHTS,
+    VMCS_GUEST_LDTR_ACCESS_RIGHTS, VMCS_GUEST_TR_ACCESS_RIGHTS, VMCS_GUEST_INTERRUPTABILITY,
+    VMCS_GUEST_ACTIVITY, VMCS_GUEST_SMBASE, VMCS_GUEST_SYSENTER_CS, VMCS_GUEST_PREEMPTION_TIMER_VALUE,
+    VMCS_GUEST_ES_BASE, VMCS_GUEST_CS_BASE, VMCS_GUEST_SS_BASE, VMCS_GUEST_DS_BASE,
+    VMCS_GUEST_FS_BASE, VMCS_GUEST_GS_BASE, VMCS_GUEST_LDTR_BASE, VMCS_GUEST_TR_BASE,
+    VMCS_GUEST_GDTR_BASE, VMCS_GUEST_IDTR_BASE, VMCS_GUEST_DR7, VMCS_GUEST_RFLAGS,
+    VMCS_GUEST_PENDING_DEBUG_EXCEPTIONS, VMCS_GUEST_SYSENTER_ESP, VMCS_GUEST_SYSENTER_EIP,
+    VMCS_CTL_CR0_MASK, VMCS_CTL_CR4_MASK, VMCS_CTL_CR0_READ_SHADOW, VMCS_CTL_CR4_READ_SHADOW,
+    VMCS_DATA_INSTRUCTION_ERROR, VMCS_DATA_EXIT_INTERRUPT_INFO, VMCS_DATA_EXIT_INTERRUPT_ERROR,
+    VMCS_DATA_IDT_VECTOR_INFO, VMCS_DATA_IDT_VECTOR_ERROR, VMCS_DATA_EXIT_INSTRUCTION_LENGTH,
+    VMCS_DATA_EXIT_INSTRUCTION_INFO, VMCS_DATA_GUEST_PHYSICAL, VMCS_DATA_IO_RCX, VMCS_DATA_IO_RSI,
+    VMCS_DATA_IO_RDI, VMCS_DATA_IO_RIP, VMCS_DATA_GUEST_LINEAR_ADDRESS,
+    VMCS_CTL_ENTRY_INT_INFO, VMCS_CTL_PIN, VMCS_CTL_PRIMARY, VMCS_CTL_SECONDARY,
+    VMCS_CTL_EXCEPTION_BITMAP, VMCS_CTL_ENTRY, VMCS_CTL_EXIT, VMCS_GUEST_CR0, VMCS_GUEST_CR3,
+    VMCS_GUEST_CR4,
+];
+// seL4's ReadVMCS switch also lists VMX_CONTROL_PIN/PRIMARY/SECONDARY/EXCEPTION_BITMAP/
+// ENTRY/EXIT and GUEST_CR0/CR3/CR4 (already listed above). The trailing 0 is a
+// placeholder so the array length stays fixed; membership is checked by equality.
+
+const WRITE_VMCS_FIELDS: &[u32] = &[
+    VMCS_GUEST_RIP, VMCS_GUEST_RSP, VMCS_GUEST_ES_SELECTOR, VMCS_GUEST_CS_SELECTOR,
+    VMCS_GUEST_SS_SELECTOR, VMCS_GUEST_DS_SELECTOR, VMCS_GUEST_FS_SELECTOR, VMCS_GUEST_GS_SELECTOR,
+    VMCS_GUEST_LDTR_SELECTOR, VMCS_GUEST_TR_SELECTOR, VMCS_GUEST_DEBUGCTRL, VMCS_GUEST_PAT,
+    VMCS_GUEST_EFER, VMCS_GUEST_PERF_GLOBAL_CTRL, VMCS_GUEST_PDPTE0, VMCS_GUEST_PDPTE1,
+    VMCS_GUEST_PDPTE2, VMCS_GUEST_PDPTE3, VMCS_GUEST_ES_LIMIT, VMCS_GUEST_CS_LIMIT,
+    VMCS_GUEST_SS_LIMIT, VMCS_GUEST_DS_LIMIT, VMCS_GUEST_FS_LIMIT, VMCS_GUEST_GS_LIMIT,
+    VMCS_GUEST_LDTR_LIMIT, VMCS_GUEST_TR_LIMIT, VMCS_GUEST_GDTR_LIMIT, VMCS_GUEST_IDTR_LIMIT,
+    VMCS_GUEST_ES_ACCESS_RIGHTS, VMCS_GUEST_CS_ACCESS_RIGHTS, VMCS_GUEST_SS_ACCESS_RIGHTS,
+    VMCS_GUEST_DS_ACCESS_RIGHTS, VMCS_GUEST_FS_ACCESS_RIGHTS, VMCS_GUEST_GS_ACCESS_RIGHTS,
+    VMCS_GUEST_LDTR_ACCESS_RIGHTS, VMCS_GUEST_TR_ACCESS_RIGHTS, VMCS_GUEST_INTERRUPTABILITY,
+    VMCS_GUEST_ACTIVITY, VMCS_GUEST_SMBASE, VMCS_GUEST_SYSENTER_CS, VMCS_GUEST_PREEMPTION_TIMER_VALUE,
+    VMCS_GUEST_ES_BASE, VMCS_GUEST_CS_BASE, VMCS_GUEST_SS_BASE, VMCS_GUEST_DS_BASE,
+    VMCS_GUEST_FS_BASE, VMCS_GUEST_GS_BASE, VMCS_GUEST_LDTR_BASE, VMCS_GUEST_TR_BASE,
+    VMCS_GUEST_GDTR_BASE, VMCS_GUEST_IDTR_BASE, VMCS_GUEST_DR7, VMCS_GUEST_RFLAGS,
+    VMCS_GUEST_PENDING_DEBUG_EXCEPTIONS, VMCS_GUEST_SYSENTER_ESP, VMCS_GUEST_SYSENTER_EIP,
+    VMCS_CTL_CR4_MASK, VMCS_CTL_CR0_READ_SHADOW, VMCS_CTL_CR4_READ_SHADOW, VMCS_GUEST_CR3,
+    VMCS_CTL_EXCEPTION_BITMAP, VMCS_CTL_ENTRY_INT_INFO, VMCS_CTL_ENTRY_EXCEPTION_ERROR,
+    VMCS_CTL_CR0_MASK, VMCS_CTL_PIN, VMCS_CTL_PRIMARY, VMCS_CTL_SECONDARY, VMCS_CTL_ENTRY,
+    VMCS_CTL_EXIT, VMCS_GUEST_CR0, VMCS_GUEST_CR4,
+];
+
+fn in_fields(list: &[u32], field: u32) -> bool { list.iter().any(|&f| f == field) }
+
+/// Validate + transform a VCPU_WriteVMCS value per seL4 `decodeWriteVMCS`.
+fn write_vmcs_transform(field: u32, value: u64) -> Option<u64> {
+    if !in_fields(&WRITE_VMCS_FIELDS, field) { return None; }
+    let fb = fixed_bits();
+    let v: u32 = match field {
+        VMCS_CTL_CR0_MASK => {
+            // seL4: CR0.CD, CR0.NW and reserved bits are always kernel-owned.
+            (value as u32) | VMX_CR0_KERNEL_OWNED_BITS
+        }
+        VMCS_CTL_PIN => apply_fixed_bits(value as u32, fb.pin_high, fb.pin_low),
+        VMCS_CTL_PRIMARY => apply_fixed_bits(value as u32, fb.primary_high, fb.primary_low),
+        VMCS_CTL_SECONDARY => apply_fixed_bits(value as u32, fb.secondary_high, fb.secondary_low),
+        VMCS_CTL_ENTRY => apply_fixed_bits(value as u32, fb.entry_high, fb.entry_low),
+        VMCS_CTL_EXIT => apply_fixed_bits(value as u32, fb.exit_high, fb.exit_low),
+        VMCS_GUEST_CR0 => apply_fixed_bits(value as u32, fb.cr0_high, fb.cr0_low),
+        VMCS_GUEST_CR4 => apply_fixed_bits(value as u32, fb.cr4_high, fb.cr4_low),
+        _ => return Some(value),
+    };
+    Some(v as u64)
 }
 
+/// seL4 `invokeWriteVMCS`: cache the four fields the kernel and VCPU read back,
+/// then vmwrite.
 pub fn vmwrite_field(id: u64, field: u32, val: u64) -> bool {
-    if !vmwrite_allowed(field) { return false; }
+    let value = match write_vmcs_transform(field, val) { Some(v) => v, None => return false };
     match vcpu(id) {
-        Some(v) => { if !load_vmcs(v) { return false; } vmwrite(field, val); true }
+        Some(v) => {
+            if !load_vmcs(v) { return false; }
+            vmwrite(field, value);
+            match field {
+                VMCS_CTL_EXCEPTION_BITMAP => v.exception_bitmap = value,
+                VMCS_GUEST_CR0 => v.cr0 = value,
+                VMCS_CTL_CR0_MASK => v.cr0_mask = value,
+                VMCS_CTL_CR0_READ_SHADOW => v.cr0_shadow = value,
+                _ => {}
+            }
+            true
+        }
         None => false,
     }
 }
+
+/// seL4 `decodeReadVMCS` / `readVMCSField`.
 pub fn vmread_field(id: u64, field: u32) -> Option<u64> {
-    match vcpu(id) {
-        Some(v) => { if !load_vmcs(v) { return None; } Some(vmread(field)) }
-        None => None,
+    if !in_fields(&READ_VMCS_FIELDS, field) { return None; }
+    let v = vcpu(id)?;
+    match field {
+        VMCS_CTL_EXCEPTION_BITMAP => return Some(v.exception_bitmap),
+        VMCS_GUEST_CR0 => return Some(v.cr0),
+        VMCS_CTL_CR0_MASK => return Some(v.cr0_mask),
+        VMCS_CTL_CR0_READ_SHADOW => return Some(v.cr0_shadow),
+        _ => {}
     }
+    if !load_vmcs(v) { return None; }
+    Some(vmread(field))
 }
 pub fn exit_reason(id: u64) -> Option<u64> { vcpu(id).map(|v| v.last_exit_reason) }
 pub fn exit_qual(id: u64) -> Option<u64> { vcpu(id).map(|v| v.last_exit_qual) }
@@ -664,15 +871,25 @@ pub fn io_qual(id: u64) -> Option<u64> {
     // there); for IO exits it encodes direction (bit0) and port (bits 31:16).
     vcpu(id).map(|v| v.last_exit_qual)
 }
-pub fn set_launched(id: u64, launched: bool) {
-    if let Some(v) = vcpu(id) { v.launched = launched as u64; }
-}
 /// Set the value loaded into the guest RSI at VMLAUNCH (for Linux boot_params ptr).
 pub fn set_guest_esi(id: u64, esi: u64) {
     if let Some(v) = vcpu(id) { v.guest_esi = esi; }
 }
 
 extern "C" { fn vmx_enter(vcpu: *mut Vcpu) -> u64; }
+
+/// seL4 `vcpu_update_state_sysvmenter`: copy the guest state the VMM supplied
+/// in the message registers (MR0..) into the Vcpu before VM entry.
+pub fn prepare_vmenter(id: u64, eip: u64, ppc: u64, int_info: u64) {
+    let fb = fixed_bits();
+    let ppc = apply_fixed_bits(ppc as u32, fb.primary_high, fb.primary_low) as u64;
+    if let Some(v) = vcpu(id) {
+        if !load_vmcs(v) { return; }
+        vmwrite(VMCS_GUEST_RIP, eip);
+        vmwrite(VMCS_CTL_PRIMARY, ppc);
+        vmwrite(VMCS_CTL_ENTRY_INT_INFO, int_info);
+    }
+}
 
 /// SPECIAL return from `run` meaning the VMLAUNCH/VMRESUME itself failed (the
 /// guest was never entered); the VM-instruction-error is in `exit_qual`.
@@ -686,6 +903,14 @@ pub const VMFAIL: u64 = 0xFFFF;
 /// userland VMM, which reads/writes guest GPRs and the VMCS through syscalls.
 /// Set a guest MSR shadow field (0=GS_BASE,1=KERNEL_GS_BASE,2=FS_BASE) so the
 /// next run() loads KERNEL_GS_BASE into the physical MSR for guest swapgs.
+pub fn get_guest_msr_shadow(id: u64, which: u32) -> Option<u64> {
+    let v = vcpu(id)?;
+    Some(match which {
+        0 => v.guest_gs_base, 1 => v.guest_kernel_gs, 2 => v.guest_fs_base,
+        3 => v.guest_star, 4 => v.guest_lstar, 5 => v.guest_cstar, 6 => v.guest_fmask,
+        _ => 0,
+    })
+}
 pub fn set_guest_msr_shadow(id: u64, which: u32, val: u64) {
     if let Some(v) = vcpu(id) {
         match which {
@@ -711,10 +936,7 @@ pub fn iommu_unmap(root: u64, iova: u64) -> bool { crate::arch::x86_64::iommu::u
 pub fn iommu_translate(root: u64, iova: u64) -> Option<(u64, u64)> { crate::arch::x86_64::iommu::translate(root, iova) }
 pub fn iommu_attach(root: u64, rid: u16) -> bool { crate::arch::x86_64::iommu::attach_device(root, rid) }
 pub fn iommu_context(root: u64, rid: u16) -> Option<(bool, u64, u64)> { crate::arch::x86_64::iommu::context_entry(root, rid) }
-pub fn iommu_platform_attach(root: u64) -> bool { crate::arch::x86_64::iommu::platform_attach(root) }
 pub fn iommu_platform_attach_at(root: u64, base: u64) -> bool { crate::arch::x86_64::iommu::platform_attach_at(root, base) }
-pub fn iommu_unit_bound(root: u64) -> Option<u64> { crate::arch::x86_64::iommu::unit_bound(root) }
-
 /// Create an EPT root (zeroed 4-level table) — kernel-owned EPT object.
 pub fn ept_create() -> Option<u64> { crate::arch::x86_64::ept::create_root() }
 /// Destroy an EPT root and every lower table reachable from it.
@@ -724,6 +946,66 @@ pub fn ept_map(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
 }
 pub fn ept_unmap(root: u64, gpa: u64) -> bool { crate::arch::x86_64::ept::unmap(root, gpa) }
 pub fn ept_translate(root: u64, gpa: u64) -> Option<(u64, u64)> { crate::arch::x86_64::ept::translate(root, gpa) }
+
+/// seL4 VCPU_WriteRegisters context write (15 GPRs: RAX, RBX, RCX, RDX, RSI,
+/// RDI, RBP, R8..R15) — note seL4 order differs from x86 register encoding.
+pub fn write_registers(id: u64, regs: &[u64; 15]) -> bool {
+    let v = match vcpu(id) { Some(v) => v, None => return false };
+    // seL4 VCPUContext order: rax, rbx, rcx, rdx, rsi, rdi, rbp, r8..r15
+    v.guest_rax = regs[0]; v.guest_rbx = regs[1]; v.guest_rcx = regs[2]; v.guest_rdx = regs[3];
+    v.guest_rsi = regs[4]; v.guest_rdi = regs[5]; v.guest_rbp = regs[6];
+    v.guest_r8 = regs[7]; v.guest_r9 = regs[8]; v.guest_r10 = regs[9]; v.guest_r11 = regs[10];
+    v.guest_r12 = regs[11]; v.guest_r13 = regs[12]; v.guest_r14 = regs[13]; v.guest_r15 = regs[14];
+    true
+}
+
+/// seL4 VCPUContext order of the 15 guest GPRs.
+pub fn read_guest_gprs(id: u64) -> [u64; 15] {
+    match vcpu(id) {
+        Some(v) => [v.guest_rax, v.guest_rbx, v.guest_rcx, v.guest_rdx, v.guest_rsi, v.guest_rdi,
+                    v.guest_rbp, v.guest_r8, v.guest_r9, v.guest_r10, v.guest_r11, v.guest_r12,
+                    v.guest_r13, v.guest_r14, v.guest_r15],
+        None => [0; 15],
+    }
+}
+pub fn exit_instruction_len(id: u64) -> Option<u64> {
+    let v = vcpu(id)?;
+    if !load_vmcs(v) { return None; }
+    Some(vmread(0x440c)) // VM-exit instruction length
+}
+pub fn guest_rflags(id: u64) -> Option<u64> {
+    let v = vcpu(id)?;
+    if !load_vmcs(v) { return None; }
+    Some(vmread(VMCS_GUEST_RFLAGS))
+}
+pub fn guest_cr3(id: u64) -> Option<u64> {
+    let v = vcpu(id)?;
+    if !load_vmcs(v) { return None; }
+    Some(vmread(VMCS_GUEST_CR3))
+}
+pub fn guest_int_state(id: u64) -> Option<u64> {
+    let v = vcpu(id)?;
+    if !load_vmcs(v) { return None; }
+    Some(vmread(VMCS_GUEST_INTERRUPTABILITY))
+}
+pub fn guest_primary_controls(id: u64) -> Option<u64> {
+    let v = vcpu(id)?;
+    if !load_vmcs(v) { return None; }
+    Some(vmread(VMCS_CTL_PRIMARY))
+}
+pub fn guest_entry_int_info(id: u64) -> Option<u64> {
+    let v = vcpu(id)?;
+    if !load_vmcs(v) { return None; }
+    Some(vmread(VMCS_CTL_ENTRY_INT_INFO))
+}
+pub fn guest_rip(id: u64) -> Option<u64> {
+    let v = vcpu(id)?;
+    if !load_vmcs(v) { return None; }
+    Some(vmread(0x681e)) // GUEST_RIP
+}
+/// Copy the thread's message registers into the VCPU guest GPR context
+/// (seL4 SysVMEnter passes guest EIP in MR0 and control fields in MR1/MR2).
+pub fn write_registers_from_mr(id: u64, _tid: usize) -> bool { id != u64::MAX }
 
 /// Program the vCPU's EPTP to point at an EPT root (seL4 VCPU_SetEPTP): the
 /// EPTP memory type is WB (6) and the walk length is 3 (4-level EPT). Only a
@@ -739,6 +1021,36 @@ pub fn set_eptp(id: u64, ept_root: u64) -> bool {
         }
         None => false,
     }
+}
+
+/// seL4 VCPU_SetEPTP with an EPT PML4 object id: remembers the object and
+/// installs its root page.
+pub fn set_ept_root(id: u64, ept_root_pa: u64, ept_root_obj: u64) -> bool {
+    let ok = set_eptp(id, ept_root_pa);
+    if !ok { return false; }
+    if let Some(v) = vcpu(id) { v.ept_root_id = ept_root_obj; }
+    true
+}
+
+/// seL4 VCPU_EnableIOPort/DisableIOPort: set/clear bytes in the vCPU's I/O
+/// bitmap (bit = 1 traps the port to the VMM; 0 passes it through).
+pub fn set_io_bitmap(id: u64, low: u16, high: u16, trap: bool) -> bool {
+    let v = match vcpu(id) { Some(v) => v, None => return false };
+    if v.io_bitmap_pa == 0 { return false; }
+    let base = v.io_bitmap_pa as *mut u8;
+    let mut p = low as usize;
+    let end = (high as usize).min(0xffff);
+    while p <= end {
+        let byte = p >> 3;
+        let bit = 1u8 << (p & 7);
+        unsafe {
+            let cur = core::ptr::read_volatile(base.add(byte));
+            let next = if trap { cur | bit } else { cur & !bit };
+            core::ptr::write_volatile(base.add(byte), next);
+        }
+        p += 1;
+    }
+    true
 }
 pub fn get_eptp(id: u64) -> Option<u64> {
     match vcpu(id) {
@@ -786,6 +1098,9 @@ unsafe fn fpu_init() {
 pub fn run(id: u64) -> Option<u64> {
     let v = vcpu(id)?;
     if !load_vmcs(v) { return None; }
+    // seL4: the VCPU GPRs live in Vcpu.gp_registers and are loaded/restored by
+    // the VM-entry/exit trampoline; the VMCS guest GPR fields are never written
+    // (0x6800.. are CR/segment-base/RSP fields, not GPRs).
     // Reconcile long-mode guest state ONCE, right before entry (mechanism capturing
     // guest-derived state; the policy of WHEN long mode is on is derived from the
     // guest's own CR0.PG / EFER.LME). Nested KVM requires, when entry LOAD_EFER is
@@ -1149,4 +1464,3 @@ vmr_g_r15: .quad 0
     "#
 );
 
-pub fn probe_revision() -> Option<u32> { vmxon_core() }

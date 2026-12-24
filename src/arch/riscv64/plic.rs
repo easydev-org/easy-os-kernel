@@ -58,11 +58,3 @@ pub fn complete(src: u32) {
     unsafe { core::ptr::write_volatile(claim_addr(c) as *mut u32, src) }
 }
 
-/// Initialise the PLIC for the current hart: threshold 0 + MEIE.
-pub fn init() {
-    let c = crate::arch::riscv64::smp::this_cpu();
-    unsafe {
-        core::ptr::write_volatile(threshold_addr(c) as *mut u32, 0);
-        core::arch::asm!("csrs mie, {}", in(reg) (1u64 << 11), options(nomem, nostack));
-    }
-}

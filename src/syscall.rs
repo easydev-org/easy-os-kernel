@@ -1,3936 +1,3037 @@
-//! Architecture-independent syscall dispatch — ABI v2 (seL4/Genode-shaped).
+//! seL4 syscall dispatch (architecture independent).
 //!
-//! The top level has a small, fixed set of *core* syscalls (IPC, scheduling,
-//! task lifecycle, and a single generic `INVOKE`). Every object operation
-//! (TCB, VSpace, Frame, Untyped, SharedRegion, SharedPage, Device, Vcpu,
-//! Cap, Notification, SchedContext) is a **capability invocation** through
-//! `INVOKE`: `a0 = cap_slot | (method << 32)`, `a1..a4` = method arguments.
-//! The kernel checks the capability (object kind + rights) and dispatches to
-//! the method for that object — authorization is holding the cap, not a raw
-//! numeric id. Adding a new object method never consumes a syscall number.
-//!
-//! Calling convention (5 argument registers):
-//!   x86_64 : rax=num, rdi/rsi/rdx/r10/r8 = a0..a4, result in rax
-//!   aarch64: x8=num,  x0..x4              = a0..a4, result in x0
-//!   riscv64: a7=num,  a0..a4              = a0..a4, result in a0
-//!
+//! Mirrors `src/api/syscall.c` (`handleSyscall`, `handleInvocation`, `handleRecv`,
+//! `handleReply`, `handleYield`) and `src/object/objecttype.c`
+//! (`decodeInvocation`). The arch entry code extracts the registers from the
+//! caller's trap frame, calls [`dispatch`], and writes the resulting registers
+//! back into the trap frame.
 
+use crate::abi::*;
+use crate::cap::{Cap, ObjKind, Rights};
+use crate::cspace;
+use crate::error;
+use crate::ipc_buf;
+use crate::object;
+use crate::regs;
 use crate::sched;
 use crate::serial;
 
-// ---- ABI v2: core syscalls (1..25) -----------------------------------------
-pub const SYS_LOG: u64 = 1;
-pub const SYS_EXIT: u64 = 2;
-pub const SYS_YIELD: u64 = 3;
-pub const SYS_SLEEP: u64 = 4;
-pub const SYS_SEND: u64 = 5;
-pub const SYS_CALL: u64 = 7;
-pub const SYS_REPLY: u64 = 8;
-pub const SYS_REPLY_RECV: u64 = 9;
-pub const SYS_SENDV: u64 = 10;
-pub const SYS_RECVV: u64 = 11;
-pub const SYS_RECVV_NB: u64 = 12;
-pub const SYS_CALL_TIMEOUT: u64 = 13;
-pub const SYS_CALL_STATUS: u64 = 14;
-pub const SYS_NOTIFY: u64 = 15;
-pub const SYS_WAIT_NOTIFY: u64 = 16;
-pub const SYS_NOTIFY_TRY: u64 = 17;
-pub const SYS_SELF: u64 = 18;
-pub const SYS_INVOKE: u64 = 19;
-pub const SYS_CONSOLE_PUT: u64 = 21;
-pub const SYS_WAIT: u64 = 23;
-pub const SYS_SEND_CAPS: u64 = 24;
-pub const SYS_CALLV: u64 = 25;
-/// ReplyRecv with TCB register write-back (L4 `reply_and_wait` + seL4
-/// ReplyRecv): a0=recv_ep, a1=reply word, a2=out ptr (u64 words), a3 packs
-/// want_nwords (low 16 bits) and regs_nwords (high 16 bits), a4=regs ptr
-/// (0 = no register write-back). Writes the register context of the task
-/// being replied to, replies to it, then blocks receiving the next message on
-/// recv_ep; writes up to want_nwords into out[0..n] and the message badge
-/// into out[want_nwords]. Returns the number of words received, or u64::MAX.
-pub const SYS_REPLY_RECV_REGS: u64 = 26;
-
-// ---- INVOKE method numbers (per object kind; 32-bit) -----------------------
-pub const CAP_M_COPY: u32 = 0x1001;
-pub const CAP_M_DERIVE: u32 = 0x1003;
-pub const CAP_M_REVOKE: u32 = 0x1004;
-pub const CAP_M_FIND: u32 = 0x1005;
-pub const CAP_M_OBJID: u32 = 0x1007;
-pub const CAP_M_LAST: u32 = 0x1008;
-pub const CAP_M_COUNT: u32 = 0x1009;
-/// Reply through a saved one-shot Reply capability (invoked on a Reply cap).
-pub const CAP_M_REPLY: u32 = 0x100a;
-/// Move a capability to another slot of the caller's table (seL4 CNode_Move).
-pub const CAP_M_MOVE: u32 = 0x100b;
-/// Mutate a capability in place: new rights/badge (seL4 CNode_Mutate).
-pub const CAP_M_MUTATE: u32 = 0x100c;
-/// Atomically swap two capability slots (seL4 CNode_Rotate).
-pub const CAP_M_ROTATE: u32 = 0x100d;
-/// seL4 CNode_Delete: finalise the object the invoked capability refers to and
-/// revoke every capability to it. Replaces the old id-addressed OBJ_DESTROY.
-pub const CAP_M_DELETE: u32 = 0x100e;
-/// Debug capability kind identification (seL4 DebugCapIdentify style): returns
-/// a small kind tag for the capability in slot a1 (0 = empty, 1 = endpoint,
-/// 2 = notification, 3 = frame, 4 = tcb, 5 = schedcontext, 6 = vspace,
-/// 7 = untyped, 8 = cnode, 9 = reply, 10 = device, 11 = sharedpage/region,
-/// 12 = vcpu, 13 = clock page).
-pub const CAP_M_KIND: u32 = 0x1010;
-/// CNode object methods (invoked on a CNode capability).
-pub const CNODE_M_COPY: u32 = 10;    // (caller_src_slot, dst_slot, rights) -> 0/u64::MAX
-pub const CNODE_M_MINT: u32 = 11;    // (caller_src_slot, dst_slot, rights, badge) -> 0/u64::MAX
-pub const CNODE_M_GET: u32 = 12;     // (slot) -> object id or u64::MAX
-pub const CNODE_M_DELETE: u32 = 13;  // (slot) -> 0/u64::MAX
-pub const CNODE_M_REVOKE: u32 = 14;  // (slot) -> revoked count/u64::MAX
-pub const CNODE_M_MOVE: u32 = 15;    // (src_slot, dst_slot) -> 0/u64::MAX (in this CNode)
-pub const CNODE_M_ROTATE: u32 = 16;  // (slot_a, slot_b) -> 0/u64::MAX (in this CNode)
-pub const CNODE_M_MUTATE: u32 = 17;  // (slot, rights, badge) -> 0/u64::MAX (in this CNode)
-
-pub const TCB_M_CONFIGURE: u32 = 10;
-pub const TCB_M_BIND_RUN: u32 = 11;
-/// Create a thread from a configured Tcb object: (vspace cap slot, arg) -> tid.
-pub const TCB_M_CREATE_THREAD: u32 = 12;
-/// Suspend a task (seL4 TCB_Suspend): it stays alive, removed from queues; a
-/// later TCB_TASK_START (resume) restarts it where it was.
-pub const TCB_M_SUSPEND: u32 = 13;
-// Capability-authority variants (invoked on a Tcb object cap): the target is
-// the task bound to that Tcb object (tcb_tid), authorized by the cap itself
-// (WRITE right) rather than by parentage (seL4 model).
-pub const TCB_M_CAP_SET_TLS: u32 = 14;        // (tls base)
-pub const TCB_M_CAP_SET_PRIORITY: u32 = 15;   // (prio)
-pub const TCB_M_CAP_KILL: u32 = 16;           // ()
-pub const TCB_M_CAP_START: u32 = 17;          // () resume/start a suspended task
-pub const TCB_M_CAP_FAULT_EP: u32 = 18;       // (caller endpoint cap slot; u64::MAX clears)
-pub const TCB_M_CAP_TIMEOUT_EP: u32 = 19;     // (caller endpoint cap slot; u64::MAX clears)
-pub const TCB_M_CAP_SUSPEND: u32 = 20;        // () suspend the bound task
-pub const TCB_M_CAP_GET_TLS: u32 = 21;        // () -> TLS base
-pub const TCB_M_CAP_GET_PRIORITY: u32 = 22;   // () -> priority
-pub const TCB_M_CAP_GET_AFFINITY: u32 = 23;   // () -> core (0xff = pooled)
-pub const TCB_M_CAP_SET_AFFINITY: u32 = 24;   // (core)
-pub const TCB_M_CAP_SET_SPACE: u32 = 25;      // (vspace cap slot)
-/// Tcb-cap authorized seL4 TCB operations on the bound task:
-pub const TCB_M_CAP_READ_REGS: u32 = 28;      // (out ptr, count) -> nwords
-pub const TCB_M_CAP_WRITE_REGS: u32 = 29;     // (in ptr, count) -> nwords
-pub const TCB_M_CAP_SAVE_CALLER: u32 = 30;    // () -> reply cap slot in caller
-pub const TCB_M_CAP_RESUME: u32 = 31;         // () resume a parked delegated task
-// NOTE: root methods live in the same 32-bit method number space as
-// object-capability methods, so they must not collide with any Tcb-cap method
-// (TCB_M_CAP_*). The task-lifecycle root methods are therefore in the 100..109
-// block; the earlier 16..25 values collided with TCB_M_CAP_KILL..TCB_M_CAP_SET_SPACE.
-pub const TCB_M_SET_PRIORITY: u32 = 61;
-/// seL4 TCB_SetMCPriority / TCB_GetMCPriority (root methods on a tid).
-pub const TCB_M_SET_DOMAIN: u32 = 76;  // (tid, domain)
-pub const TCB_M_GET_DOMAIN: u32 = 77;  // (tid) -> domain
-pub const TCB_M_SET_MCP: u32 = 72;
-pub const TCB_M_GET_MCP: u32 = 73;
-/// seL4 IRQControl_Get: create an IRQHandler capability for IRQ line a2.
-pub const IRQ_M_GET: u32 = 74;
-pub const TCB_M_SET_SCHED_CONTEXT: u32 = 62;
-pub const TCB_M_TICKS_RUN: u32 = 63;
-pub const TCB_M_DISABLE_FPU: u32 = 64;
-/// Topology / placement mechanisms (seL4_TCB_SetAffinity + read-only queries so
-/// a ring-3 scheduler policy can see the CPU topology and where it runs).
-pub const TCB_M_SET_AFFINITY: u32 = 65; // (tid, cpu) pin task to core (0xff = pooled)
-pub const TCB_M_CPU_COUNT: u32 = 66;    // () -> number of online cores
-pub const TCB_M_CORE_ID: u32 = 67;      // () -> core the caller is running on
-/// Save the one-shot reply capability of the last received Call into a new
-/// first-class Reply object in the caller's cap table (seL4 TCB_SaveCaller).
-pub const TCB_M_SAVE_CALLER: u32 = 68; // () -> reply cap slot or u64::MAX
-/// Register an Endpoint as a TCB's fault endpoint (seL4 TCB_SetFaultEndpoint).
-/// seL4 TCB_SetFaultEndpoint: (tid, endpoint cap slot; u64::MAX clears). This is
-/// the only fault-supervision interface (fault message badge = faulting tid).
-pub const TCB_M_SET_FAULT_ENDPOINT: u32 = 69;
-/// Register an Endpoint as a TCB's timeout endpoint (seL4 MCS Timeout endpoint).
-pub const TCB_M_SET_TIMEOUT_ENDPOINT: u32 = 70;
-/// Remaining MCS budget ticks of a task's scheduling context (diagnostic).
-pub const TCB_M_SC_REMAINING: u32 = 71; // (tid, endpoint cap slot; u64::MAX clears)
-/// Register an Endpoint as a TCB's fault endpoint (seL4 TCB_SetFaultEndpoint).
-pub const TCB_M_THREAD_CREATE: u32 = 100;
-pub const TCB_M_THREAD_PARK: u32 = 101;
-pub const TCB_M_THREAD_UNPARK: u32 = 102;
-pub const TCB_M_TASK_CREATE: u32 = 103;
-pub const TCB_M_SPAWN_SUSPEND: u32 = 104;
-pub const TCB_M_TASK_START: u32 = 105;
-pub const TCB_M_TASK_ALIVE: u32 = 106;
-pub const TCB_M_TASK_STATE: u32 = 107;
-pub const TCB_M_TASK_KILL: u32 = 108;
-pub const TCB_M_TASK_RESUME: u32 = 109;
-pub const TCB_M_FAULT_INFO: u32 = 27;
-pub const TCB_M_MAP_INTO: u32 = 34;
-pub const TCB_M_SPAWN: u32 = 35;
-// seL4-style minimal task/delegation mechanism (shared trap frame + handler).
-pub const TCB_M_CREATE: u32 = 50;        // (vspace cap, entry, stack, arg) -> tid
-pub const TCB_M_SET_TLS: u32 = 53;        // (tid, tls base)
-pub const TCB_M_RESUME: u32 = 54;         // (tid) resume delegated syscall/fault
-pub const TCB_M_SET_SPACE: u32 = 55;      // (tid, vspace cap) switch a task's address space
-// seL4-style register access (full TrapFrame/UserContext) + TLS/exit queries.
-pub const TCB_M_READ_REGS: u32 = 56;      // (tid, out ptr, count) -> nwords copied
-pub const TCB_M_WRITE_REGS: u32 = 57;     // (tid, in ptr, count) -> nwords written
-pub const TCB_M_GET_TLS: u32 = 58;        // (tid) -> tls base / u64::MAX
-pub const TCB_M_SET_DELEGATE: u32 = 75;  // (tid, on) route syscalls to fault endpoint
-pub const TCB_M_TASK_EXIT_CODE: u32 = 59; // (tid) -> exit code / u64::MAX if alive
-
-pub const VSPACE_M_MAP: u32 = 10;      // (frame cap, va, rights)
-pub const VSPACE_M_UNMAP: u32 = 11;    // (va)
-pub const VSPACE_M_PROTECT: u32 = 12;  // (va, rights)
-pub const VSPACE_M_UNMAP_FRAME: u32 = 13; // (frame cap)
-/// Explicit huge-page split: split the 2 MiB/1 GiB leaf covering `va` into
-/// 512 smaller mappings (4 KiB pages / 2 MiB blocks), preserving backing and
-/// permissions. No implicit splitting happens anywhere else (seL4-style).
-pub const VSPACE_M_SPLIT: u32 = 14;       // (va) -> 1 ok / 0 fail
-/// Batch map (mechanism batching, like batched Untyped_Retype): a1 = user ptr
-/// to an array of u64 Frame cap slots (4 KiB frames), a2 = start VA, a3 = map
-/// rights, a4 = count (1..=64). All Frame caps must cover the requested rights
-/// (no amplification) and the batch is all-or-nothing. Consecutive frames map
-/// at va + i*4 KiB with ONE TLB notification for the batch. Returns the number
-/// of pages mapped, or u64::MAX on bad args / rights refusal.
-pub const VSPACE_M_MAP_RANGE: u32 = 15;
-/// Batch unmap: a1 = start VA, a2 = count (1..=4096) of consecutive 4 KiB
-/// pages. Drops Frame refs and performs ONE synchronous TLB shootdown for the
-/// whole range. Returns the number of pages unmapped.
-pub const VSPACE_M_UNMAP_RANGE: u32 = 16;
-/// Batch protect: a1 = start VA, a2 = count (1..=4096) of consecutive 4 KiB
-/// pages, a3 = new rights. ONE synchronous TLB shootdown for the range; pages
-/// that are not mapped are skipped. Returns the number of pages changed.
-pub const VSPACE_M_PROTECT_RANGE: u32 = 17;
-/// Query a VSpace's paging structure: (level 0..3, vaddr) -> physical address
-/// of the page-table page at that level covering vaddr, or u64::MAX when the
-/// table does not exist (or a huge leaf stops the walk). This is the
-/// VSpace/PageTable split hook: ring 3 can locate the lower tables the kernel
-/// built (seL4 PageTable_Map/Unmap work through PageTable capabilities).
-pub const VSPACE_M_PT_AT: u32 = 18;
-/// Mint a PageTable capability for an existing lower table of this VSpace at
-/// `level` covering `vaddr` (the table is borrowed: destroying the cap does
-/// not free the VSpace's page). Requires READ on the VSpace and GRANT to hand
-/// the cap on.
-pub const VSPACE_M_PT_CAP: u32 = 19;
-/// Put the VSpace in explicit-pagetable mode (a1=1) or back to implicit (a1=0).
-/// In explicit mode VSpace_Map refuses to allocate intermediate tables: ring 3
-/// must build them with PageTable objects (VSPACE_M_ATTACH_PT / PT_M_*).
-pub const VSPACE_M_EXPLICIT: u32 = 20;
-/// Install a PageTable capability's page into this VSpace's paging structure
-/// at (level 1..3, vaddr). Parent tables must already exist. The VSpace keeps
-/// owning the page (the PageTable object is borrowed), so destroying the
-/// PageTable cap does not free it while the VSpace is alive.
-pub const VSPACE_M_ATTACH_PT: u32 = 21;
-pub const FRAME_M_MAP: u32 = 10;
-pub const FRAME_M_UNMAP: u32 = 11;
-pub const UNTYPED_M_RETYPE: u32 = 10;
-pub const UNTYPED_M_SPLIT: u32 = 11;
-/// Revoke every object retyped from this untyped (seL4 Untyped_Revoke).
-pub const UNTYPED_M_REVOKE: u32 = 13;
-pub const SC_M_CONFIGURE: u32 = 10;
-/// Bind this SchedContext to a TCB/task (seL4 SchedContext_Bind): one SC per thread.
-pub const SC_M_BIND: u32 = 11;      // (tid) -> 0/u64::MAX
-/// Unbind this SchedContext from its thread (seL4 SchedContext_Unbind).
-pub const SC_M_UNBIND: u32 = 12;
-/// Append a (budget, period) refill to this SC's refill list (seL4 MCS refill
-/// list); refused once bound or when the list is full.
-pub const SC_M_ADD_REFILL: u32 = 13;
-pub const REGION_M_MAP: u32 = 10;
-pub const REGION_M_PHYS: u32 = 11;
-pub const REGION_M_FRAME: u32 = 12;
-pub const REGION_M_PAGES: u32 = 13;
-pub const REGION_M_CREATE: u32 = 14;
-pub const PAGE_M_MAP: u32 = 10;
-pub const PAGE_M_PHYS: u32 = 11;
-pub const DEVICE_M_MAP: u32 = 10;
-pub const DEVICE_M_PLATFORM: u32 = 11;
-/// Device capability: query the device's platform IRQ line (GSI / GIC INTID /
-/// PLIC source) so a ring-3 driver can request the matching IRQHandler cap.
-pub const DEVICE_M_IRQ: u32 = 12;
-/// Bind a Notification to a TCB (seL4 Notification_Bind): signalling wakes it.
-pub const NOTIF_M_BIND_TCB: u32 = 11;
-/// IRQHandler capability methods (seL4 IRQHandler_*):
-pub const IRQ_H_BIND_NOTIFICATION: u32 = 10; // (caller's Notification cap slot)
-pub const IRQ_H_UNBIND: u32 = 11;            // (caller's Notification cap slot)
-/// Endpoint capability methods (seL4 Endpoint_*): non-blocking send, cancel
-/// badged sends, yield-to.
-pub const EP_M_NB_SEND: u32 = 10;
-pub const EP_M_CANCEL_BADGED_SENDS: u32 = 11;
-pub const EP_M_YIELD_TO: u32 = 12;
-pub const VCPU_M_CREATE: u32 = 10;
-pub const VCPU_M_VMWRITE: u32 = 11;
-pub const VCPU_M_VMREAD: u32 = 12;
-pub const VCPU_M_RUN: u32 = 13;
-pub const VCPU_M_EXITINFO: u32 = 14;
-pub const VCPU_M_CAPMSR: u32 = 15;
-pub const VCPU_M_SETESI: u32 = 16;
-pub const VCPU_M_GETGPR: u32 = 17;
-pub const VCPU_M_SETGPR: u32 = 18;
-pub const VCPU_M_TRAPIO: u32 = 19;
-pub const VCPU_M_MSR_PASSTHRU: u32 = 20;
-pub const VCPU_M_SETMSRSHADOW: u32 = 21;
-pub const VCPU_M_FAULT_GPA: u32 = 22;
-pub const VCPU_M_SET_EPT: u32 = 26;
-pub const VCPU_M_GET_EPT: u32 = 27;
-pub const IOMMU_M_MAP: u32 = 10;
-pub const IOMMU_M_UNMAP: u32 = 11;
-pub const IOMMU_M_TRANSLATE: u32 = 12;
-/// Attach a PCI requester id (bus<<8|dev<<3|fn) to this DMA domain: builds the
-/// VT-d root/context entries pointing at the domain's second-level page table.
-pub const IOMMU_M_ATTACH: u32 = 13;
-/// Query the context entry for a requester id: returns
-/// `(present ? 1 : 0) | (s2_root << 1) | (aw << 57)` or u64::MAX.
-pub const IOMMU_M_CONTEXT: u32 = 14;
-/// Program the platform IOMMU unit (from ACPI DMAR) with this domain's root
-/// table (returns 1 if a unit was programmed, 0 if no unit / not supported).
-pub const IOMMU_M_PLATFORM: u32 = 15;
-pub const PT_M_LEVEL: u32 = 10;
-pub const PT_M_PHYS: u32 = 11;
-pub const PT_M_MAP: u32 = 12;
-pub const PT_M_UNMAP: u32 = 13;
-pub const PT_M_ENTRY: u32 = 14;
-pub const PT_M_INSTALL: u32 = 15;
-pub const PT_M_SETLEVEL: u32 = 16;
-pub const EPT_M_MAP: u32 = 10;
-pub const EPT_M_UNMAP: u32 = 11;
-pub const EPT_M_TRANSLATE: u32 = 12;
-pub const VCPU_M_SET_TCB: u32 = 23;
-pub const VCPU_M_GET_TCB: u32 = 24;
-pub const VCPU_M_INJECT_IRQ: u32 = 25;
-pub const OBJ_M_MSR: u32 = 43;
-
-// ---- Internal operation codes (dispatch targets of core syscalls + INVOKE) ----
-pub const OP_LOG: u64 = 1;
-pub const OP_EXIT: u64 = 2;
-pub const OP_SEND: u64 = 10;
-pub const OP_SENDV: u64 = 55;
-pub const OP_RECVV: u64 = 56;
-pub const OP_RECVV_NB: u64 = 103;
-pub const OP_VCPU_FAULT_GPA: u64 = 216;
-pub const OP_IOMMU_MAP: u64 = 228;
-pub const OP_IOMMU_UNMAP: u64 = 229;
-pub const OP_IOMMU_TRANSLATE: u64 = 230;
-pub const OP_PT_LEVEL: u64 = 234;
-pub const OP_PT_PHYS: u64 = 235;
-pub const OP_PT_MAP: u64 = 236;
-pub const OP_PT_UNMAP: u64 = 237;
-pub const OP_PT_ENTRY: u64 = 238;
-pub const OP_PT_INSTALL: u64 = 239;
-pub const OP_PT_SETLEVEL: u64 = 240;
-pub const OP_IOMMU_ATTACH: u64 = 231;
-pub const OP_IOMMU_CONTEXT: u64 = 232;
-pub const OP_IOMMU_PLATFORM: u64 = 233;
-pub const OP_VCPU_SET_EPT: u64 = 223;
-pub const OP_VCPU_GET_EPT: u64 = 224;
-pub const OP_EPT_MAP: u64 = 225;
-pub const OP_EPT_UNMAP: u64 = 226;
-pub const OP_EPT_TRANSLATE: u64 = 227;
-pub const OP_VCPU_SET_TCB: u64 = 220;
-pub const OP_VCPU_GET_TCB: u64 = 221;
-pub const OP_VCPU_INJECT_IRQ: u64 = 222;
-pub const OP_VCPU_CREATE: u64 = 104;
-pub const OP_VCPU_VMWRITE: u64 = 105;
-pub const OP_VCPU_VMREAD: u64 = 106;
-pub const OP_VCPU_RUN: u64 = 107;
-pub const OP_VCPU_EXITINFO: u64 = 108;
-pub const OP_VCPU_CAPMSR: u64 = 109;
-pub const OP_VCPU_SETESI: u64 = 110;
-pub const OP_VCPU_GETGPR: u64 = 111;
-pub const OP_VCPU_SETGPR: u64 = 112;
-pub const OP_MSR: u64 = 113;
-pub const OP_VCPU_TRAPIO: u64 = 114;
-pub const OP_CALL: u64 = 58;
-pub const OP_CALLV: u64 = 59;
-pub const OP_SELF: u64 = 98;
-pub const OP_UNMAP_FRAME: u64 = 99;
-pub const OP_VSPACE_MAP: u64 = 100;
-pub const OP_VSPACE_UNMAP: u64 = 101;
-pub const OP_UNTYPED_SPLIT: u64 = 102;
-pub const OP_CAP_COUNT: u64 = 22;
-pub const OP_SHARED_MAP: u64 = 24;
-pub const OP_CONSOLE_PUT: u64 = 28;
-pub const OP_CAP_FIND: u64 = 32;
-pub const OP_CAP_LAST: u64 = 33;
-pub const OP_SEND_CAPS: u64 = 34;
-pub const OP_DEVICE_MAP: u64 = 40;
-pub const OP_SHARED_PHYS: u64 = 41;
-pub const OP_PLATFORM_DEVICE: u64 = 42;
-pub const OP_DEVICE_IRQ: u64 = 43;
-pub const OP_SPAWN: u64 = 50;
-pub const OP_WAIT: u64 = 51;
-pub const OP_YIELD: u64 = 52;
-pub const OP_SLEEP: u64 = 53;
-pub const OP_REGION_CREATE: u64 = 60;
-pub const OP_REGION_MAP: u64 = 61;
-pub const OP_REGION_PHYS: u64 = 62;
-pub const OP_REGION_FRAME: u64 = 63;
-pub const OP_REGION_PAGES: u64 = 64;
-pub const OP_NOTIFY: u64 = 70;
-pub const OP_WAIT_NOTIFY: u64 = 71;
-pub const OP_CAP_DERIVE: u64 = 73;
-pub const OP_CAP_REVOKE: u64 = 74;
-pub const OP_CAP_COPY: u64 = 75;
-pub const OP_TASK_CREATE: u64 = 80;
-pub const OP_THREAD_CREATE: u64 = 115;
-pub const OP_THREAD_PARK: u64 = 116;
-pub const OP_THREAD_UNPARK: u64 = 117;
-pub const OP_VCPU_MSR_PASSTHRU: u64 = 118;
-pub const OP_VCPU_SETMSRSHADOW: u64 = 119;
-pub const OP_CALL_TIMEOUT: u64 = 120;
-pub const OP_CALL_STATUS: u64 = 121;
-pub const OP_TASK_ALIVE: u64 = 122;
-pub const OP_NOTIFY_TRY: u64 = 123;
-pub const OP_TASK_STATE: u64 = 124;
-pub const OP_TCB_SET_DELEGATE: u64 = 211;
-pub const OP_SPAWN_SUSPEND: u64 = 125;
-pub const OP_TASK_START: u64 = 126;
-pub const OP_FAULT_INFO: u64 = 82;
-pub const OP_TASK_KILL: u64 = 83;
-pub const OP_TASK_RESUME: u64 = 84;
-pub const OP_MAP_INTO: u64 = 85;
-pub const OP_CAP_OBJID: u64 = 86;
-pub const OP_SET_PRIORITY: u64 = 88;
-pub const OP_REPLY: u64 = 89;
-pub const OP_REPLY_RECV: u64 = 66;
-pub const OP_REPLY_RECV_REGS: u64 = 215;
-pub const OP_DISABLE_FPU: u64 = 67;
-pub const OP_UNTYPED_RETYPE: u64 = 91;
-pub const OP_MAP_FRAME: u64 = 92;
-pub const OP_SET_SCHED_CONTEXT: u64 = 93;
-pub const OP_TICKS_RUN: u64 = 94;
-pub const OP_TCB_CONFIGURE: u64 = 95;
-pub const OP_SC_CONFIGURE: u64 = 96;
-pub const OP_TCB_BIND_RUN: u64 = 97;
-pub const OP_TCB_CREATE: u64 = 140;
-pub const OP_TCB_SET_TLS: u64 = 143;
-pub const OP_TCB_RESUME: u64 = 144;
-pub const OP_TCB_SET_SPACE: u64 = 145;
-pub const OP_VSPACE_PROTECT: u64 = 146;
-pub const OP_VSPACE_UNMAP_FRAME: u64 = 147;
-pub const OP_VSPACE_MAP_RANGE: u64 = 212;
-pub const OP_VSPACE_UNMAP_RANGE: u64 = 213;
-pub const OP_VSPACE_PROTECT_RANGE: u64 = 214;
-pub const OP_VSPACE_PT_AT: u64 = 241;
-pub const OP_VSPACE_PT_CAP: u64 = 242;
-pub const OP_VSPACE_EXPLICIT: u64 = 243;
-pub const OP_VSPACE_ATTACH_PT: u64 = 244;
-pub const OP_TCB_READ_REGS: u64 = 148;
-pub const OP_TCB_WRITE_REGS: u64 = 149;
-pub const OP_TCB_GET_TLS: u64 = 150;
-pub const OP_TCB_TASK_EXIT_CODE: u64 = 151;
-/// seL4 ReplyRecv analogue for the trap-frame delegation protocol: resume a
-/// parked client and block the server on its handler notification in ONE invoke
-/// (removes a scheduler round-trip per delegated syscall).
-pub const OP_VSPACE_SPLIT: u64 = 153;
-pub const OP_SET_AFFINITY: u64 = 154;
-pub const OP_CPU_COUNT: u64 = 155;
-pub const OP_CORE_ID: u64 = 156;
-pub const OP_SAVE_CALLER: u64 = 157;
-pub const OP_REPLY_CAP: u64 = 158;
-pub const OP_SET_FAULT_ENDPOINT: u64 = 159;
-pub const OP_EP_NB_SEND: u64 = 160;
-pub const OP_EP_CANCEL_BADGED_SENDS: u64 = 161;
-pub const OP_EP_YIELD_TO: u64 = 162;
-pub const OP_NOTIF_BIND_TCB: u64 = 163;
-pub const OP_CAP_DELETE: u64 = 210;
-pub const OP_CAP_MOVE: u64 = 164;
-pub const OP_CAP_MUTATE: u64 = 165;
-pub const OP_CAP_ROTATE: u64 = 166;
-pub const OP_SC_BIND: u64 = 168;
-pub const OP_SC_UNBIND: u64 = 169;
-pub const OP_CNODE_COPY: u64 = 170;
-pub const OP_CNODE_MINT: u64 = 171;
-pub const OP_CNODE_GET: u64 = 172;
-pub const OP_CNODE_DELETE: u64 = 173;
-pub const OP_CNODE_REVOKE: u64 = 174;
-pub const OP_CNODE_MOVE: u64 = 199;
-pub const OP_CNODE_ROTATE: u64 = 200;
-pub const OP_CNODE_MUTATE: u64 = 201;
-pub const OP_TCB_CREATE_THREAD: u64 = 175;
-pub const OP_TASK_SUSPEND: u64 = 176;
-pub const OP_TCB_CAP_SET_TLS: u64 = 177;
-pub const OP_TCB_CAP_SET_PRIORITY: u64 = 178;
-pub const OP_TCB_CAP_KILL: u64 = 179;
-pub const OP_TCB_CAP_START: u64 = 180;
-pub const OP_TCB_CAP_FAULT_EP: u64 = 181;
-pub const OP_TCB_CAP_TIMEOUT_EP: u64 = 182;
-pub const OP_TCB_CAP_SUSPEND: u64 = 183;
-pub const OP_TCB_CAP_GET_TLS: u64 = 187;
-pub const OP_TCB_CAP_GET_PRIORITY: u64 = 188;
-pub const OP_TCB_CAP_GET_AFFINITY: u64 = 189;
-pub const OP_TCB_CAP_SET_AFFINITY: u64 = 190;
-pub const OP_CAP_KIND: u64 = 191;
-pub const OP_TCB_CAP_SET_SPACE: u64 = 192;
-pub const OP_TCB_CAP_READ_REGS: u64 = 195;
-pub const OP_TCB_CAP_WRITE_REGS: u64 = 196;
-pub const OP_TCB_CAP_SAVE_CALLER: u64 = 197;
-pub const OP_TCB_CAP_RESUME: u64 = 198;
-pub const OP_SET_MCP: u64 = 202;
-pub const OP_GET_MCP: u64 = 203;
-pub const OP_SET_DOMAIN: u64 = 217;
-pub const OP_GET_DOMAIN: u64 = 218;
-pub const OP_DOMAIN_SCHEDULE: u64 = 219;
-pub const OP_IRQ_HANDLER_GET: u64 = 204;
-pub const OP_IRQ_BIND_NOTIF: u64 = 205;
-pub const OP_IRQ_UNBIND_NOTIF: u64 = 206;
-pub const OP_UNTYPED_REVOKE: u64 = 184;
-pub const OP_SC_ADD_REFILL: u64 = 185;
-pub const OP_TCB_SC_REMAINING: u64 = 186;
-pub const OP_SET_TIMEOUT_ENDPOINT: u64 = 167;
-
-/// Per-CPU syscall counts (plain, lock-free).
-pub static mut SYSCALLS_PERCPU: [u64; crate::smp::MAX_CPUS] = [0; crate::smp::MAX_CPUS];
+/// Per-CPU syscall counts.
+pub static SYSCALLS_PERCPU: [core::sync::atomic::AtomicU64; crate::smp::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::smp::MAX_CPUS];
 #[inline]
 pub fn bump_syscall() {
     let me = crate::smp::this_cpu() & (crate::smp::MAX_CPUS - 1);
-    unsafe { SYSCALLS_PERCPU[me] = SYSCALLS_PERCPU[me].wrapping_add(1); }
-}
-pub fn syscall_count() -> u64 {
-    let mut n = 0u64;
-    for i in 0..crate::smp::MAX_CPUS { unsafe { n = n.wrapping_add(SYSCALLS_PERCPU[i]); } }
-    n
+    SYSCALLS_PERCPU[me].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// Copy `len` bytes from task `tid`'s user virtual address `uva` into a fresh
-/// kernel buffer. The kernel NEVER dereferences a user VA directly: it walks
-/// the task's page tables and requires every byte to be a USER-accessible
-/// mapping (supervisor-only pages are refused), so a bad pointer produces a
-/// clean error instead of a kernel-mode page fault. Works identically on all
-/// three architectures.
-fn copy_user_into(tid: usize, uva: u64, len: usize) -> Option<alloc::vec::Vec<u8>> {
-    // User address-space root of the target task (shared_vspace threads share
-    // the owner's CR3, so every task has a valid cr3).
-    let cr3 = crate::sched::task_run_info(tid).0;
-    if cr3 == 0 { return None; }
-    // Reject wraps and the non-canonical user range.
-    let end = uva.checked_add(len as u64)?;
-    if uva < crate::user::USER_BASE || end > u64::MAX {
-        // allow low user mappings? all user images live >= USER_BASE.
-        return None;
+/// Decoded syscall arguments.
+struct Args {
+    tid: usize,
+    info: u64,
+    length: u64,
+    label: u64,
+    cptr: u64,
+    reply_cptr: u64,
+    nbsend_recv_dest: u64,
+    extra: sched::CapXfer,
+    is_call: bool,
+}
+impl Args {
+    fn extra_caps_n(&self) -> usize { self.extra.n }
+    fn extra_cap(&self, tid: usize, i: usize) -> Cap {
+        let _ = tid;
+        if i < self.extra.n { self.extra.caps[i] } else { crate::cap::EMPTY_CAP }
     }
-    let mut out = alloc::vec::Vec::with_capacity(len);
-    let mut off = 0usize;
-    while off < len {
-        let va = uva + off as u64;
-        let pa = crate::arch::probe_user_paddr(cr3, va, false)?;
-        let page_off = (va & 0xfff) as usize;
-        let chunk = core::cmp::min(0x1000 - page_off, len - off);
-        for k in 0..chunk {
-            out.push(unsafe { core::ptr::read_volatile((pa as usize + k) as *const u8) });
-        }
-        off += chunk;
-    }
-    Some(out)
 }
 
-/// Write `data` into `tid`'s address space at user VA `uva`, walking the page
-/// tables and requiring every byte to be a writable USER mapping. Returns false
-/// on any unmapped/read-only/foreign pointer.
-fn copy_user_out(tid: usize, uva: u64, data: &[u8]) -> bool {
-    let cr3 = crate::sched::task_run_info(tid).0;
-    if cr3 == 0 { return false; }
-    if data.is_empty() { return true; }
-    if uva < crate::user::USER_BASE || uva.checked_add(data.len() as u64).is_none() { return false; }
-    let mut off = 0usize;
-    while off < data.len() {
-        let va = uva + off as u64;
-        let pa = match crate::arch::probe_user_paddr(cr3, va, true) { Some(p) => p, None => return false };
-        let page_off = (va & 0xfff) as usize;
-        let chunk = core::cmp::min(0x1000 - page_off, data.len() - off);
-        for k in 0..chunk {
-            unsafe { core::ptr::write_volatile((pa as usize + k) as *mut u8, data[off + k]); }
-        }
-        off += chunk;
+/// Read a syscall argument: MR0..MR3 in registers, the rest from the IPC buffer.
+fn get_arg(tid: usize, i: usize) -> u64 {
+    let t = sched::task_ref(tid);
+    if i < 4 {
+        regs::get_mr(&t.regs, i)
+    } else if ipc_buf::has(t) {
+        ipc_buf::read(t, IPC_W_MSG + i)
+    } else {
+        0
     }
-    true
 }
 
-/// Read `count` u64 words from `tid`'s user pointer `uva` through its page
-/// tables. Returns false if any byte is not a readable USER mapping (out is
-/// left unchanged in that case). Cross-arch: never dereferences the user VA.
-///
-/// A word that does not cross a page boundary is fetched with ONE page-table
-/// probe (the probe returns the byte-exact physical address), instead of one
-/// probe per byte (the register read/write paths copy 22 words at a time).
-fn read_user_words(tid: usize, uva: u64, count: usize, out: &mut [u64]) -> bool {
-    if count == 0 { return true; }
-    let cr3 = crate::sched::task_run_info(tid).0;
-    if cr3 == 0 { return false; }
-    if uva < crate::user::USER_BASE || count > out.len() { return false; }
-    if uva.checked_add((count as u64) * 8).is_none() { return false; }
-    let mut cached_page = u64::MAX; // virtual page base
-    let mut cached_phys = 0u64;     // matching physical page base
-    for i in 0..count {
-        let va = uva + (i as u64) * 8;
-        let page = va & !0xfff;
-        let mut v = 0u64;
-        if (va & 0xfff) <= 0xff8 {
-            if page != cached_page {
-                let pa = match crate::arch::probe_user_paddr(cr3, va, false) { Some(p) => p, None => return false };
-                cached_page = page;
-                cached_phys = pa & !0xfff;
-            }
-            let pa = cached_phys + (va & 0xfff);
-            unsafe {
-                let src = pa as *const u8;
-                for b in 0..8usize {
-                    v |= (core::ptr::read_volatile(src.add(b)) as u64) << (b * 8);
-                }
-            }
-        } else {
-            for b in 0..8u64 {
-                let pb = match crate::arch::probe_user_paddr(cr3, va + b, false) { Some(p) => p, None => return false };
-                let byte = unsafe { core::ptr::read_volatile(pb as *const u8) };
-                v |= (byte as u64) << (b * 8);
-            }
-        }
-        out[i] = v;
-    }
-    true
-}
-
-/// Write `count` u64 words to `tid`'s user pointer `uva` through its page
-/// tables. Returns false if any byte is not a writable USER mapping.
-fn write_user_words(tid: usize, uva: u64, words: &[u64], count: usize) -> bool {
-    if count == 0 { return true; }
-    let cr3 = crate::sched::task_run_info(tid).0;
-    if cr3 == 0 { return false; }
-    let n = count.min(words.len());
-    if uva < crate::user::USER_BASE || uva.checked_add((n as u64) * 8).is_none() { return false; }
-    let mut cached_page = u64::MAX;
-    let mut cached_phys = 0u64;
-    for i in 0..n {
-        let va = uva + (i as u64) * 8;
-        let page = va & !0xfff;
-        let w = words[i];
-        if (va & 0xfff) <= 0xff8 {
-            if page != cached_page {
-                let pa = match crate::arch::probe_user_paddr(cr3, va, true) { Some(p) => p, None => return false };
-                cached_page = page;
-                cached_phys = pa & !0xfff;
-            }
-            let pa = cached_phys + (va & 0xfff);
-            unsafe {
-                let dst = pa as *mut u8;
-                for b in 0..8usize {
-                    core::ptr::write_volatile(dst.add(b), (w >> (b * 8)) as u8);
-                }
-            }
-        } else {
-            for b in 0..8u64 {
-                let pb = match crate::arch::probe_user_paddr(cr3, va + b, true) { Some(p) => p, None => return false };
-                unsafe { core::ptr::write_volatile(pb as *mut u8, (w >> (b * 8)) as u8); }
-            }
-        }
-    }
-    true
-}
-
-
-// ---- Unix-syscall delegation (issue #4, option A) -------------------------
-
-/// Per-CPU syscall counts (plain, lock-free): each core increments ONLY its own
-/// slot, so no atomic RMW / lock prefix is needed on the syscall hot path (the
-/// global `SYSCALLS` atomic's `lock xadd` cost ~10-25 cycles/syscall). Read via
-/// `syscall_count()`, which sums the slots.
-
-/// May `caller` perform a task-CONTROL action (kill/resume/map/regs/...) on
-/// `target`?
-///
-/// Two authorities (mirroring seL4's capability model while keeping the
-/// root-task spawn convention):
-///  1. **Tcb capability** — the caller holds a capability to the Tcb object
-///     bound to `target` with WRITE (seL4 TCB authority). This makes task
-///     control capability-based: handing a Tcb cap delegates control, and a
-///     cap without WRITE only observes.
-///  2. **Parentage** — `target`'s direct parent (the spawner) may always
-///     control its own child, so a process tree can supervise its children
-///     without needing a Tcb object for each (the root/init convention).
-///
-/// A foreign zone that has neither is denied (cross-zone isolation).
-#[inline]
-fn may_control(caller: usize, target: usize) -> bool {
-    if target == 0 || target >= crate::sched::MAX_TASKS { return false; }
-    if caller == target { return true; }
-    let t = crate::sched::task_ref(target);
-    if t.parent as usize == caller { return true; }
-    // Ancestor chain: a spawner controls its whole descendant tree (e.g. the
-    // root task's memmgr hands untyped chunks to grandchildren spawned by a
-    // zone manager). Bounded walk to avoid any cycle.
-    let mut cur = t.parent;
-    let mut depth = 0;
-    while cur >= 0 && depth < crate::sched::MAX_TASKS {
-        if cur as usize == caller { return true; }
-        cur = crate::sched::task_ref(cur as usize).parent;
-        depth += 1;
-    }
-    // Tcb capability authority: a WRITE Tcb cap bound to `target`.
-    let caps = & { sched::task_mut_ref(caller) }.caps;
-    let cap = caps.capacity();
-    for slot in 0..cap {
-        if let Some(c) = caps.get(slot) {
-            if !c.rights.contains(crate::cap::Rights::WRITE) { continue; }
-            if let crate::cap::ObjKind::Tcb(obj_id) = c.kind {
-                if crate::object::tcb_bound_tid(obj_id) == target as i16 {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// True if `caller` controls `target` through a WRITE Tcb capability (not
-/// parentage). Used by tests to prove cap-based delegation.
-#[inline]
-fn tcb_cap_controls(caller: usize, target: usize) -> bool {
-    if target == 0 || target >= crate::sched::MAX_TASKS { return false; }
-    let caps = & { sched::task_mut_ref(caller) }.caps;
-    let cap = caps.capacity();
-    for slot in 0..cap {
-        if let Some(c) = caps.get(slot) {
-            if !c.rights.contains(crate::cap::Rights::WRITE) { continue; }
-            if let crate::cap::ObjKind::Tcb(obj_id) = c.kind {
-                if crate::object::tcb_bound_tid(obj_id) == target as i16 {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// ABI v2 top-level dispatch: 25 core syscalls + `INVOKE`.
-pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
+/// Entry point called by the arch trap handler. Returns the syscall number so
+/// the arch can advance the program counter where needed.
+pub fn dispatch(tid: usize, scno: u64) -> u64 {
     bump_syscall();
-    let tid = sched::cur_tid();
-    match num {
-        SYS_LOG => op(tid, OP_LOG, a0, a1, a2, a3, a4),
-        SYS_EXIT => op(tid, OP_EXIT, a0, a1, a2, a3, a4),
-        SYS_YIELD => op(tid, OP_YIELD, a0, a1, a2, a3, a4),
-        SYS_SLEEP => op(tid, OP_SLEEP, a0, a1, a2, a3, a4),
-        SYS_SEND => op(tid, OP_SEND, a0, a1, a2, a3, a4),
-        SYS_CALL => op(tid, OP_CALL, a0, a1, a2, a3, a4),
-        SYS_REPLY => op(tid, OP_REPLY, a0, a1, a2, a3, a4),
-        SYS_REPLY_RECV => op(tid, OP_REPLY_RECV, a0, a1, a2, a3, a4),
-        SYS_REPLY_RECV_REGS => op(tid, OP_REPLY_RECV_REGS, a0, a1, a2, a3, a4),
-        SYS_SENDV => op(tid, OP_SENDV, a0, a1, a2, a3, a4),
-        SYS_RECVV => op(tid, OP_RECVV, a0, a1, a2, a3, a4),
-        SYS_RECVV_NB => op(tid, OP_RECVV_NB, a0, a1, a2, a3, a4),
-        SYS_CALL_TIMEOUT => op(tid, OP_CALL_TIMEOUT, a0, a1, a2, a3, a4),
-        // OP_CALL_STATUS (121) is an internal opcode. The old dispatch passed
-        // SYS_CALL_STATUS (=14) as the opcode, which is another internal op and
-        // never reached the call_status read (SYS_CALL_STATUS always returned 0).
-        SYS_CALL_STATUS => op(tid, OP_CALL_STATUS, 0, 0, 0, 0, 0),
-        SYS_NOTIFY => op(tid, OP_NOTIFY, a0, a1, a2, a3, a4),
-        SYS_WAIT_NOTIFY => op(tid, OP_WAIT_NOTIFY, a0, a1, a2, a3, a4),
-        SYS_NOTIFY_TRY => op(tid, OP_NOTIFY_TRY, a0, a1, a2, a3, a4),
-        SYS_SELF => op(tid, OP_SELF, a0, a1, a2, a3, a4),
-        SYS_CONSOLE_PUT => op(tid, OP_CONSOLE_PUT, a0, a1, a2, a3, a4),
-        SYS_WAIT => op(tid, OP_WAIT, a0, a1, a2, a3, a4),
-        SYS_SEND_CAPS => op(tid, OP_SEND_CAPS, a0, a1, a2, a3, a4),
-        SYS_CALLV => op(tid, OP_CALLV, a0, a1, a2, a3, a4),
-        SYS_INVOKE => invoke(tid, a0, a1, a2, a3, a4),
-        n => {
-            serial::write_str("[mk]   unknown syscall ");
-            serial::write_u32(n as u32);
-            serial::write_str("\n");
-            u64::MAX
-        }
-    }
-}
-
-/// Capability invocation: `a0 = cap_slot | (method << 32)`, `a1..a4` args.
-/// The capability at `cap_slot` selects the object kind, which selects the
-/// method table (seL4 model). `cap_slot == 0xffff_ffff` addresses the caller's
-/// own TCB / kernel root (task control, object creation, cap-table queries).
-fn invoke(tid: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
-    let raw_slot = a0 & 0xffff_ffff;
-    let method = (a0 >> 32) as u32;
-    // seL4 model: there is no magic "root slot". Every invocation names a real
-    // capability; kernel-root methods (IRQControl_Get, platform enumeration,
-    // system queries) are invoked on a `Root` capability explicitly granted at
-    // boot and delegatable like any other capability.
-    if raw_slot == 0xffff_ffff {
-        return u64::MAX;
-    }
-    let slot = raw_slot as usize;
-    let kind = match  { sched::task_mut_ref(tid).caps.get(slot) } {
-        Some(c) => c.kind,
-        None => return u64::MAX,
+    error::reset();
+    let t = sched::task_ref(tid);
+    let info = regs::get(&t.regs, regs::MSGINFO_REG);
+    let cptr = regs::get(&t.regs, regs::CAP_REG);
+    let reply_cptr = regs::get(&t.regs, regs::REPLY_REG);
+    let nbsend_recv_dest = regs::get(&t.regs, regs::NBSEND_RECV_DEST);
+    let a = Args {
+        tid, info, length: mi_length(info), label: mi_label(info), cptr, reply_cptr, nbsend_recv_dest,
+        extra: sched::CapXfer::empty(), is_call: false,
     };
-    // Generic capability methods (valid on every capability kind).
-    match method {
-
-        CAP_M_COPY => return op(tid, OP_CAP_COPY, slot as u64, a1, a2, a3, a4),
-        CAP_M_DERIVE => return op(tid, OP_CAP_DERIVE, slot as u64, a1, a2, a3, 0),
-        CAP_M_REVOKE => return op(tid, OP_CAP_REVOKE, slot as u64, a1, a2, a3, 0),
-        CAP_M_OBJID => return op(tid, OP_CAP_OBJID, slot as u64, a1, a2, a3, 0),
-        CAP_M_REPLY => return op(tid, OP_REPLY_CAP, slot as u64, a1, a2, a3, 0),
-        CAP_M_MOVE => return op(tid, OP_CAP_MOVE, slot as u64, a1, 0, 0, 0),
-        CAP_M_MUTATE => return op(tid, OP_CAP_MUTATE, slot as u64, a1, a2, 0, 0),
-        CAP_M_ROTATE => return op(tid, OP_CAP_ROTATE, slot as u64, a1, 0, 0, 0),
-        CAP_M_DELETE => return op(tid, OP_CAP_DELETE, slot as u64, 0, 0, 0, 0),
-        CAP_M_KIND => return op(tid, OP_CAP_KIND, slot as u64, a1, 0, 0, 0),
-        _ => {}
-    }
-    match (kind, method) {
-        // ---- Kernel root capability: all former root-slot methods ----
-        (crate::cap::ObjKind::Root, CAP_M_FIND) => op(tid, OP_CAP_FIND, a1, a2, a3, 0, 0),
-        (crate::cap::ObjKind::Root, CAP_M_LAST) => op(tid, OP_CAP_LAST, 0, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, CAP_M_COUNT) => op(tid, OP_CAP_COUNT, 0, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, OBJ_M_MSR) => op(tid, OP_MSR, a1, a2, a3, 0, 0),
-        (crate::cap::ObjKind::Root, VCPU_M_CREATE) => op(tid, OP_VCPU_CREATE, 0, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, DEVICE_M_PLATFORM) => op(tid, OP_PLATFORM_DEVICE, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, REGION_M_CREATE) => op(tid, OP_REGION_CREATE, a1, a2, a3, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_THREAD_CREATE) => op(tid, OP_THREAD_CREATE, a1, a2, a3, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_THREAD_PARK) => op(tid, OP_THREAD_PARK, 0, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_THREAD_UNPARK) => op(tid, OP_THREAD_UNPARK, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_TASK_CREATE) => op(tid, OP_TASK_CREATE, a1, a2, a3, a4, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SPAWN_SUSPEND) => op(tid, OP_SPAWN_SUSPEND, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_TASK_START) => op(tid, OP_TASK_START, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_TASK_ALIVE) => op(tid, OP_TASK_ALIVE, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_TASK_STATE) => op(tid, OP_TASK_STATE, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_TASK_KILL) => op(tid, OP_TASK_KILL, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_TASK_RESUME) => op(tid, OP_TASK_RESUME, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_FAULT_INFO) => op(tid, OP_FAULT_INFO, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_CREATE) => op(tid, OP_TCB_CREATE, a1, a2, a3, a4, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SET_TLS) => op(tid, OP_TCB_SET_TLS, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_RESUME) => op(tid, OP_TCB_RESUME, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SET_SPACE) => op(tid, OP_TCB_SET_SPACE, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_READ_REGS) => op(tid, OP_TCB_READ_REGS, a1, a2, a3, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_WRITE_REGS) => op(tid, OP_TCB_WRITE_REGS, a1, a2, a3, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_GET_TLS) => op(tid, OP_TCB_GET_TLS, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SET_DELEGATE) => op(tid, OP_TCB_SET_DELEGATE, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_TASK_EXIT_CODE) => op(tid, OP_TCB_TASK_EXIT_CODE, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_MAP_INTO) => op(tid, OP_MAP_INTO, a1, a2, a3, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SPAWN) => op(tid, OP_SPAWN, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SET_PRIORITY) => op(tid, OP_SET_PRIORITY, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SET_SCHED_CONTEXT) => op(tid, OP_SET_SCHED_CONTEXT, a1, a2, a3, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_TICKS_RUN) => op(tid, OP_TICKS_RUN, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_DISABLE_FPU) => op(tid, OP_DISABLE_FPU, 0, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SET_AFFINITY) => op(tid, OP_SET_AFFINITY, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_CPU_COUNT) => op(tid, OP_CPU_COUNT, 0, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_CORE_ID) => op(tid, OP_CORE_ID, 0, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SAVE_CALLER) => op(tid, OP_SAVE_CALLER, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SET_FAULT_ENDPOINT) => op(tid, OP_SET_FAULT_ENDPOINT, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SET_TIMEOUT_ENDPOINT) => op(tid, OP_SET_TIMEOUT_ENDPOINT, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SC_REMAINING) => op(tid, OP_TCB_SC_REMAINING, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SET_MCP) => op(tid, OP_SET_MCP, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_GET_MCP) => op(tid, OP_GET_MCP, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_SET_DOMAIN) => op(tid, OP_SET_DOMAIN, a1, a2, 0, 0, 0),
-        (crate::cap::ObjKind::Root, TCB_M_GET_DOMAIN) => op(tid, OP_GET_DOMAIN, a1, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Root, 78) => op(tid, OP_DOMAIN_SCHEDULE, a1, a2, 0, 0, 0), // SCHED_DOMAIN_SCHEDULE
-        (crate::cap::ObjKind::Root, IRQ_M_GET) => op(tid, OP_IRQ_HANDLER_GET, a1, 0, 0, 0, 0),
-        // UNTYPED_CREATE is intentionally NOT available: all memory reaches
-        // tasks solely through the boot untyped capability (split only).
-        (crate::cap::ObjKind::Root, _) => unknown_method(method),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CONFIGURE) => op(tid, OP_TCB_CONFIGURE, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_BIND_RUN) => op(tid, OP_TCB_BIND_RUN, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CREATE_THREAD) => op(tid, OP_TCB_CREATE_THREAD, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_SUSPEND) => op(tid, OP_TASK_SUSPEND, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_TLS) => op(tid, OP_TCB_CAP_SET_TLS, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_PRIORITY) => op(tid, OP_TCB_CAP_SET_PRIORITY, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_KILL) => op(tid, OP_TCB_CAP_KILL, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_START) => op(tid, OP_TCB_CAP_START, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_FAULT_EP) => op(tid, OP_TCB_CAP_FAULT_EP, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_TIMEOUT_EP) => op(tid, OP_TCB_CAP_TIMEOUT_EP, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SUSPEND) => op(tid, OP_TCB_CAP_SUSPEND, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_GET_TLS) => op(tid, OP_TCB_CAP_GET_TLS, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_GET_PRIORITY) => op(tid, OP_TCB_CAP_GET_PRIORITY, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_GET_AFFINITY) => op(tid, OP_TCB_CAP_GET_AFFINITY, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_AFFINITY) => op(tid, OP_TCB_CAP_SET_AFFINITY, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SET_SPACE) => op(tid, OP_TCB_CAP_SET_SPACE, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_READ_REGS) => op(tid, OP_TCB_CAP_READ_REGS, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_WRITE_REGS) => op(tid, OP_TCB_CAP_WRITE_REGS, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_SAVE_CALLER) => op(tid, OP_TCB_CAP_SAVE_CALLER, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Tcb(_), TCB_M_CAP_RESUME) => op(tid, OP_TCB_CAP_RESUME, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_MAP) => op(tid, OP_VSPACE_MAP, slot as u64, a1, a2, a3, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP) => op(tid, OP_VSPACE_UNMAP, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_PROTECT) => op(tid, OP_VSPACE_PROTECT, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP_FRAME) => op(tid, OP_VSPACE_UNMAP_FRAME, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_SPLIT) => op(tid, OP_VSPACE_SPLIT, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_MAP_RANGE) => op(tid, OP_VSPACE_MAP_RANGE, slot as u64, a1, a2, a3, a4),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_UNMAP_RANGE) => op(tid, OP_VSPACE_UNMAP_RANGE, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_PROTECT_RANGE) => op(tid, OP_VSPACE_PROTECT_RANGE, slot as u64, a1, a2, a3, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_PT_AT) => op(tid, OP_VSPACE_PT_AT, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_PT_CAP) => op(tid, OP_VSPACE_PT_CAP, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_EXPLICIT) => op(tid, OP_VSPACE_EXPLICIT, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::VSpace(_), VSPACE_M_ATTACH_PT) => op(tid, OP_VSPACE_ATTACH_PT, slot as u64, a1, a2, a3, 0),
-        (crate::cap::ObjKind::Frame(_), FRAME_M_MAP) => op(tid, OP_MAP_FRAME, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Frame(_), FRAME_M_UNMAP) => op(tid, OP_UNMAP_FRAME, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Untyped(_), UNTYPED_M_RETYPE) => op(tid, OP_UNTYPED_RETYPE, slot as u64, a1, a2, a3, a4),
-        (crate::cap::ObjKind::Untyped(_), UNTYPED_M_SPLIT) => op(tid, OP_UNTYPED_SPLIT, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Untyped(_), UNTYPED_M_REVOKE) => op(tid, OP_UNTYPED_REVOKE, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::SchedContext(_), SC_M_CONFIGURE) => op(tid, OP_SC_CONFIGURE, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::SchedContext(_), SC_M_BIND) => op(tid, OP_SC_BIND, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::SchedContext(_), SC_M_UNBIND) => op(tid, OP_SC_UNBIND, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::SchedContext(_), SC_M_ADD_REFILL) => op(tid, OP_SC_ADD_REFILL, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::SharedRegion(_), REGION_M_MAP) => op(tid, OP_REGION_MAP, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::SharedRegion(_), REGION_M_PHYS) => op(tid, OP_REGION_PHYS, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::SharedRegion(_), REGION_M_FRAME) => op(tid, OP_REGION_FRAME, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::SharedRegion(_), REGION_M_PAGES) => op(tid, OP_REGION_PAGES, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::SharedPage(_), PAGE_M_MAP) => op(tid, OP_SHARED_MAP, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::SharedPage(_), PAGE_M_PHYS) => op(tid, OP_SHARED_PHYS, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Device(_), DEVICE_M_MAP) => op(tid, OP_DEVICE_MAP, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Device(_), DEVICE_M_IRQ) => op(tid, OP_DEVICE_IRQ, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Notification(_), NOTIF_M_BIND_TCB) => op(tid, OP_NOTIF_BIND_TCB, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::IrqHandler(_), IRQ_H_BIND_NOTIFICATION) => op(tid, OP_IRQ_BIND_NOTIF, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::IrqHandler(_), IRQ_H_UNBIND) => op(tid, OP_IRQ_UNBIND_NOTIF, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Endpoint(_), EP_M_NB_SEND) => op(tid, OP_EP_NB_SEND, slot as u64, a1, a2, a3, 0),
-        (crate::cap::ObjKind::Endpoint(_), EP_M_CANCEL_BADGED_SENDS) => op(tid, OP_EP_CANCEL_BADGED_SENDS, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Endpoint(_), EP_M_YIELD_TO) => op(tid, OP_EP_YIELD_TO, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::CNode(_), CNODE_M_COPY) => op(tid, OP_CNODE_COPY, slot as u64, a1, a2, a3, 0),
-        (crate::cap::ObjKind::CNode(_), CNODE_M_MINT) => op(tid, OP_CNODE_MINT, slot as u64, a1, a2, a3, a4),
-        (crate::cap::ObjKind::CNode(_), CNODE_M_GET) => op(tid, OP_CNODE_GET, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::CNode(_), CNODE_M_DELETE) => op(tid, OP_CNODE_DELETE, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::CNode(_), CNODE_M_REVOKE) => op(tid, OP_CNODE_REVOKE, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::CNode(_), CNODE_M_MOVE) => op(tid, OP_CNODE_MOVE, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::CNode(_), CNODE_M_ROTATE) => op(tid, OP_CNODE_ROTATE, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::CNode(_), CNODE_M_MUTATE) => op(tid, OP_CNODE_MUTATE, slot as u64, a1, a2, a3, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_VMWRITE) => op(tid, OP_VCPU_VMWRITE, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_VMREAD) => op(tid, OP_VCPU_VMREAD, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_RUN) => op(tid, OP_VCPU_RUN, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_EXITINFO) => op(tid, OP_VCPU_EXITINFO, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_CAPMSR) => op(tid, OP_VCPU_CAPMSR, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_SETESI) => op(tid, OP_VCPU_SETESI, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_GETGPR) => op(tid, OP_VCPU_GETGPR, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_SETGPR) => op(tid, OP_VCPU_SETGPR, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_TRAPIO) => op(tid, OP_VCPU_TRAPIO, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_MSR_PASSTHRU) => op(tid, OP_VCPU_MSR_PASSTHRU, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_SETMSRSHADOW) => op(tid, OP_VCPU_SETMSRSHADOW, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_FAULT_GPA) => op(tid, OP_VCPU_FAULT_GPA, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_SET_TCB) => op(tid, OP_VCPU_SET_TCB, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_GET_TCB) => op(tid, OP_VCPU_GET_TCB, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_INJECT_IRQ) => op(tid, OP_VCPU_INJECT_IRQ, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_SET_EPT) => op(tid, OP_VCPU_SET_EPT, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Vcpu(_), VCPU_M_GET_EPT) => op(tid, OP_VCPU_GET_EPT, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::PageTable(_), PT_M_LEVEL) => op(tid, OP_PT_LEVEL, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::PageTable(_), PT_M_PHYS) => op(tid, OP_PT_PHYS, slot as u64, 0, 0, 0, 0),
-        (crate::cap::ObjKind::PageTable(_), PT_M_MAP) => op(tid, OP_PT_MAP, slot as u64, a1, a2, a3, 0),
-        (crate::cap::ObjKind::PageTable(_), PT_M_UNMAP) => op(tid, OP_PT_UNMAP, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::PageTable(_), PT_M_ENTRY) => op(tid, OP_PT_ENTRY, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::PageTable(_), PT_M_INSTALL) => op(tid, OP_PT_INSTALL, slot as u64, a1, a2, 0, 0),
-        (crate::cap::ObjKind::PageTable(_), PT_M_SETLEVEL) => op(tid, OP_PT_SETLEVEL, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Ept(_), EPT_M_MAP) => op(tid, OP_EPT_MAP, slot as u64, a1, a2, a3, a4),
-        (crate::cap::ObjKind::Ept(_), EPT_M_UNMAP) => op(tid, OP_EPT_UNMAP, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Ept(_), EPT_M_TRANSLATE) => op(tid, OP_EPT_TRANSLATE, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Iommu(_), IOMMU_M_MAP) => op(tid, OP_IOMMU_MAP, slot as u64, a1, a2, a3, a4),
-        (crate::cap::ObjKind::Iommu(_), IOMMU_M_UNMAP) => op(tid, OP_IOMMU_UNMAP, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Iommu(_), IOMMU_M_TRANSLATE) => op(tid, OP_IOMMU_TRANSLATE, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Iommu(_), IOMMU_M_ATTACH) => op(tid, OP_IOMMU_ATTACH, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Iommu(_), IOMMU_M_CONTEXT) => op(tid, OP_IOMMU_CONTEXT, slot as u64, a1, 0, 0, 0),
-        (crate::cap::ObjKind::Iommu(_), IOMMU_M_PLATFORM) => op(tid, OP_IOMMU_PLATFORM, slot as u64, a1, 0, 0, 0),
-        _ => unknown_method(method),
-    }
-}
-
-/// True if the caller holds a capability referencing object `id`: in its own
-/// table, or inside the capability table of any CNode object it holds.
-fn caller_holds_object(tid: usize, id: u64) -> bool {
-    let caps = & { sched::task_mut_ref(tid) }.caps;
-    let cap = caps.capacity();
-    for slot in 0..cap {
-        if let Some(c) = caps.get(slot) {
-            if c.kind.references(id) { return true; }
-            if let crate::cap::ObjKind::CNode(cn_id) = c.kind {
-                if let Some(t) = crate::object::cnode_table(cn_id) {
-                    let n = t.capacity();
-                    for s2 in 0..n {
-                        if let Some(c2) = t.get(s2) {
-                            if c2.kind.references(id) { return true; }
-                        }
-                    }
-                }
-            }
+    let sys = scno as i64;
+    // Debug / extension syscalls (seL4 handleUnknownSyscall path).
+    match sys {
+        SYS_DEBUG_PUT_CHAR => {
+            serial::write_byte(cptr as u8);
+            return scno;
         }
-    }
-    false
-}
-
-fn unknown_method(m: u32) -> u64 {
-    serial::write_str("[mk]   unknown invoke method ");
-    serial::write_u32(m);
-    serial::write_str("\n");
-    u64::MAX
-}
-
-/// Operation implementations (one arm per kernel operation).
-/// Resolve a Tcb cap slot to (tcb object id, bound task tid) when the cap has
-/// WRITE and the Tcb object is bound to a live task.
-/// True if `caller` is the fault-endpoint handler currently servicing `target`
-/// (target parked on a one-shot reply to caller). seL4 grants the fault
-/// handler TCB register access through the reply capability, not parentage.
-fn fault_handler_for(caller: usize, target: usize) -> bool {
-    if target == 0 || target >= sched::MAX_TASKS { return false; }
-    let t = sched::task_ref(target);
-    t.faulting && t.call_server == caller as i16
-}
-
-fn tcb_cap_target(tid: usize, slot: u64) -> Option<(u64, usize)> {
-    let c =  { sched::task_mut_ref(tid).caps.get(slot as usize) }?;
-    if !c.rights.contains(crate::cap::Rights::WRITE) { return None; }
-    let tcb_id = match c.kind {
-        crate::cap::ObjKind::Tcb(x) => x,
-        _ => return None,
-    };
-    let bound = crate::object::tcb_bound_tid(tcb_id);
-    if bound <= 0 || (bound as usize) >= sched::MAX_TASKS { return None; }
-    Some((tcb_id, bound as usize))
-}
-
-fn op(tid: usize, code: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
-    let _ = a4;
-    match code {
-        OP_LOG => {
-            // Ring-3 diagnostic tag line ("[mk] syscall#1 log from task T
-            // (rdi=tag)"). Mechanism only — the kernel keeps no marker state
-            // and does not interpret tags. High-frequency trace tags are
-            // filtered so the shared UART stays readable for the guest.
-            let show = matches!((a0 >> 8) & 0xff, 0xDE | 0xC7 | 0xC8 | 0xDC | 0xDB | 0xDA | 0xE0 | 0xD0 | 0xE1 | 0xFA | 0xBE | 0xCC | 0xEF | 0xA0 | 0xB0 | 0xC0 | 0xC5 | 0xF0 | 0x70 | 0x61 | 0x62 | 0x63 | 0x64 | 0x71);
-            if show {
-                serial::write_str("[mk]   syscall#1 log from task ");
-                serial::write_u32(tid as u32);
-                serial::write_str(" (rdi=");
-                serial::write_u64(a0);
-                serial::write_str(")\n");
-            }
-            0
+        SYS_DEBUG_HALT => {
+            serial::write_str("[mk] DebugHalt\n");
+            loop { crate::arch::idle_halt(); }
         }
-        OP_EXIT => {
-            serial::write_str("[mk]   task ");
-            serial::write_u32(tid as u32);
-            serial::write_str(" exit\n");
-            sched::exit_with(a0 as i64);
-        }
-        OP_SEND => {
-            // rdi = ep, rsi = word, rdx = cap slot to transfer (or u64::MAX)
-            let ep = a0;
-            let word = a1;
-            let cap = if a2 == u64::MAX {
-                None
-            } else {
-                match  { sched::task_mut_ref(tid).caps.get(a2 as usize) } {
-                    Some(c) => {
-                        if !c.rights.contains(crate::cap::Rights::GRANT) { return u64::MAX; }
-                        Some(c)
-                    }
-                    None => None,
-                }
+        SYS_DEBUG_CAP_IDENTIFY => {
+            let out = match cspace::lookup_cap(tid, cptr) {
+                Ok((cap, _)) => cap_type_word(cap.kind),
+                Err(_) => 0,
             };
-            sched::send(tid, ep, word, cap);
-            0
-        }
-        OP_CAP_COUNT => {
-            let mut n = 0u64;
-            let cap = sched::task_mut_ref(tid).caps.capacity();
-            for slot in 0..cap {
-                if sched::task_mut_ref(tid).caps.get(slot).is_some() {
-                    n += 1;
-                }
-            }
-            n
-        }
-        OP_SHARED_MAP => {
-            // rdi = cap slot. If that cap references a shared-page object, map its
-            // physical frame into the caller's address space; return the user VA.
-            let slot = a0 as usize;            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::SharedPage(id) => {
-                        // Rights enforcement: the cap must grant READ to map, and
-                        // WRITE to be mapped writable (a READ-only cap is mapped
-                        // read-only — no privilege escalation via mapping).
-                        if !c.rights.contains(crate::cap::Rights::READ) {
-                            u64::MAX
-                        } else {
-                            match sched::map_shared_with_rights(tid, id, c.rights) {
-                                Some(va) => va,
-                                None => u64::MAX,
-                            }
-                        }
-                    }
-                    _ => u64::MAX,
-                },
-                None => u64::MAX,
-            }
-        }
-        OP_CONSOLE_PUT => {
-            // rdi = char. The minimal console primitive: emit one byte. Policy
-            // (buffering, multi-client) lives in the ring-3 console server.
-            crate::serial::write_byte(a0 as u8);
-            0
-        }
-        OP_CAP_FIND => {
-            // rdi = kind_tag (0=endpoint,1=sharedpage,3=region,4=notif,5=device),
-            // rsi = id (u64::MAX = any object id), rdx = nth match to return (0-based).
-            let tag = a0;
-            let id = a1;
-            let want_nth = a2 as usize;
-            let any = id == u64::MAX;
-            let mut found = u64::MAX;
-            let mut seen = 0usize;
-            let cap = sched::task_mut_ref(tid).caps.capacity();
-            for slot in 0..cap {
-                if let Some(c) = sched::task_mut_ref(tid).caps.get(slot) {
-                    let m = match (tag, c.kind) {
-                        (0, crate::cap::ObjKind::Endpoint(x)) => any || x == id,
-                        (1, crate::cap::ObjKind::SharedPage(x)) => any || x == id,
-                        (3, crate::cap::ObjKind::SharedRegion(x)) => any || x == id,
-                        (4, crate::cap::ObjKind::Notification(x)) => any || x == id,
-                        (5, crate::cap::ObjKind::Device(x)) => any || x == id,
-                        _ => false,
-                    };
-                    if m {
-                        if seen == want_nth {
-                            found = slot as u64;
-                            break;
-                        }
-                        seen += 1;
-                    }
-                }
-            }
-            found
-        }
-        OP_CAP_LAST => {
-            let s =  { sched::task_mut_ref(tid).last_recv_slot };
-            if s < 0 { u64::MAX } else { s as u64 }
-        }
-        OP_SEND_CAPS => {
-            // rdi=ep, rsi=word, rdx=user ptr to array of u64 cap slots, r10=count.
-            let ep = a0;
-            let word = a1;
-            let count = (a3 as usize).min(sched::MAX_XFER_CAPS);
-            let mut x = sched::CapXfer::empty();
-            // Read the caller's cap-slot array through its page tables.
-            let mut slots = [0u64; 16];
-            if count > 0 && !read_user_words(tid, a2, count, &mut slots) { return u64::MAX; }
-            for i in 0..count {
-                let slot = slots[i] as usize;
-                if let Some(c) = sched::task_mut_ref(tid).caps.get(slot) {
-                    // seL4: transferring a capability over IPC requires the GRANT
-                    // right on the source capability (no amplification: the
-                    // receiver gets a cap no stronger than the source).
-                    if !c.rights.contains(crate::cap::Rights::GRANT) { return u64::MAX; }
-                    // Capability transfer is a derivation too: record this cap's
-                    // parent so revoking the sender's cap revokes the received one.
-                    x.push(c);
-                }
-            }
-            sched::send_multi(tid, ep, word, x);
-            0
-        }
-        OP_DEVICE_MAP => {
-            // rdi = Device cap slot. Maps the device's MMIO window into the
-            // caller's address space (user-accessible, cache disabled). Returns
-            // the virtual address of the window (= physical, identity-mapped).
-            let slot = a0 as usize;
-            // Rights enforcement: a device cap must grant READ or WRITE to map,
-            // and the mapping is writable only if the cap carries WRITE (seL4
-            // Page_Map: no rights amplification from a read-only Device cap).
-            let (dev_id, dev_write) = match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ)
-                    || c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::Device(id) => (id, c.rights.contains(crate::cap::Rights::WRITE)),
-                    _ => (u64::MAX, false),
-                },
-                _ => (u64::MAX, false),
-            };
-            let r = if dev_id == u64::MAX {
-                u64::MAX
-            } else {
-                match crate::object::device_mmio(dev_id) {
-                    Some((base, len)) => {
-                        let cr3 =  { sched::task_mut_ref(tid).cr3 };
-                        if cr3 == 0 {
-                            u64::MAX
-                        } else {
-                            // Map the device MMIO window at a high user VA
-                            // (PML4[1]) so every page-table level can be U/S=1
-                            // without exposing the kernel's low identity map.
-                            let va_base = crate::user::DEVICE_VA_BASE + (base & 0xffff);
-                            let mut off = 0u64;
-                            let end = (len + 0xfff) & !0xfff;
-                            while off < end {
-                                crate::paging::map_mmio_user_rw(cr3, va_base + off, base + off, dev_write);
-                                off += 0x1000;
-                            }
-                            va_base
-                        }
-                    }
-                    None => u64::MAX,
-                }
-            };
-            r
-        }
-        OP_DEVICE_IRQ => {
-            // a0 = Device cap slot (READ) -> platform IRQ line, or u64::MAX.
-            let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::Device(id) => {
-                        crate::object::device_irq(id).map(|i| i as u64).unwrap_or(u64::MAX)
-                    }
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_SHARED_PHYS => {
-            // rdi = SharedPage cap slot. Returns the physical address of the
-            // page (identity-mapped, so a ring-3 driver can put it in DMA rings).
-            let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::SharedPage(id) => {
-                        crate::object::shared_frame(id).unwrap_or(u64::MAX)
-                    }
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_PLATFORM_DEVICE => {
-            // rdi = virtio-mmio slot index. Mints a Device capability covering
-            // that slot's MMIO window into the caller's table. Returns the cap
-            // slot, or u64::MAX.
-            let slot_idx = a0;
-            match crate::platform::slot_window(slot_idx) {
-                Some((base, len)) => {
-                    match crate::object::create_full(crate::object::ObjType::Device, base, len) {
-                        Some(id) => {
-                            if let Some(irq) = crate::platform::slot_irq(slot_idx) {
-                                if irq < 255 {
-                                    crate::object::set_device_irq(id, irq as u8);
-                                }
-                            }
-                            let kind = crate::cap::ObjKind::Device(id);
-                            match  { sched::task_mut_ref(tid).caps.mint(kind, crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0) } {
-                                Some(slot) => slot as u64,
-                                None => u64::MAX,
-                            }
-                        }
-                        None => u64::MAX,
-                    }
-                }
-                None => u64::MAX,
-            }
-        }
-        OP_SPAWN => {
-            // TCB_M_SPAWN (root method 35): a1 = user ptr to an ELF image, a2 = length.
-            // Returns child tid or u64::MAX.
-            let ptr = a0 as *const u8;
-            let len = a1 as usize;
-            if len == 0 || len > 8 * 1024 * 1024 {
-                u64::MAX
-            } else {
-                let _ = ptr;
-                match copy_user_into(tid, a0, len) {
-                    Some(buf) => match sched::spawn_child(tid, &buf) {
-                        Some(c) => c as u64,
-                        None => u64::MAX,
-                    },
-                    None => u64::MAX,
-                }
-            }
-        }
-        OP_WAIT => {
-            // Issue #5: only wait a task you are the parent of (no cross-zone wait).
-            // A child that already exited and whose slot was reclaimed is still
-            // waitable while its pending exit record exists.
-            let target = a0 as usize;
-            if !may_control(tid, target) && !sched::has_exit_record(tid, target) {
-                u64::MAX
-            } else {
-                sched::wait(target) as u64
-            }
-        }
-        OP_YIELD => {
-            sched::yield_now();
-            0
-        }
-        OP_SLEEP => {
-            sched::sleep(a0);
-            0
-        }
-        OP_SENDV => {
-            // rdi = ep, rsi = user ptr to u64 words, rdx = count (<= MSG_WORDS).
-            let ep = a0;
-            let count = (a2 as usize).min(sched::MSG_WORDS);
-            let mut m = sched::Msg::empty();
-            // Read the caller's word array through its page tables; a bad
-            // pointer is an error, never a kernel fault.
-            if count > 0 {
-                let cr3 =  { sched::task_mut_ref(tid).cr3 };
-                if cr3 == 0 || a1 < crate::user::USER_BASE
-                    || crate::arch::probe_user_paddr(cr3, a1, false).is_none() { return u64::MAX; }
-            }
-            if !read_user_words(tid, a1, count, &mut m.words) { return u64::MAX; }
-            m.len = count;
-            sched::send_words(tid, ep, m);
-            0
-        }
-        OP_RECVV => {
-            // rdi = ep, rsi = user ptr to out u64 array, rdx = want count,
-            // rcx = optional user ptr to receive the sender's BADGE (0 = skip).
-            // seL4 seL4_Recv returns the capability badge with the message; this
-            // replaces the former root OBJ_MSG_BADGE query.
-            let ep = a0;
-            let want = (a2 as usize).min(sched::MSG_WORDS);
-            // Reject an invalid output pointer before blocking (consistent error
-            // whether or not a message is pending).
-            let cr3 =  { sched::task_mut_ref(tid).cr3 };
-            if want > 0 {
-                if cr3 == 0 || a1 < crate::user::USER_BASE
-                    || crate::arch::probe_user_paddr(cr3, a1, true).is_none() { return u64::MAX; }
-            }
-            if a3 != 0 && (cr3 == 0 || a3 < crate::user::USER_BASE
-                || crate::arch::probe_user_paddr(cr3, a3, true).is_none()) { return u64::MAX; }
-            // seL4 abort semantics: an endpoint/notification destroyed while
-            // waiting unblocks the waiter with u64::MAX (same as the removed
-            // single-word receive syscall).
-            if sched::recv_words(tid, ep, want) == u64::MAX { return u64::MAX; }
-            let mut m = sched::Msg::empty();
-            let n = sched::recv_message(tid, &mut m);
-            let ncopy = n.min(want);
-            if !write_user_words(tid, a1, &m.words, ncopy) { return u64::MAX; }
-            if a3 != 0 {
-                let b = [m.badge];
-                if !write_user_words(tid, a3, &b, 1) { return u64::MAX; }
-            }
-            ncopy as u64
-        }
-        OP_CALL => {
-            // rdi = send_ep, rsi = reply_ep, rdx = word. Atomic send+recv.
-            let send_ep = a0;
-            let reply_ep = a1;
-            let mut m = sched::Msg::empty();
-            m.words[0] = a2;
-            m.len = 1;
-            sched::call(tid, send_ep, reply_ep, m)
-        }
-        OP_CALLV => {
-            // rdi = user ptr to a crate::idt::CallDesc. Full multi-word + capability Call.
-            // Read the descriptor and its pointed-to arrays through the caller's page
-            // tables (riscv M-mode does not translate user VAs).
-            #[repr(C)]
-            #[derive(Clone, Copy)]
-            struct CD { send_ep: u64, reply_ep: u64, in_words: u64, in_nwords: u64,
-                        in_caps: u64, in_ncaps: u64, out_words: u64, out_nwords: u64,
-                        out_caps: u64, out_ncaps: u64 }
-            let mut cw = [0u64; 10];
-            if !read_user_words(tid, a0, 10, &mut cw) { return u64::MAX; }
-            let d = CD { send_ep: cw[0], reply_ep: cw[1], in_words: cw[2], in_nwords: cw[3],
-                         in_caps: cw[4], in_ncaps: cw[5], out_words: cw[6], out_nwords: cw[7],
-                         out_caps: cw[8], out_ncaps: cw[9] };
-            let mut m = sched::Msg::empty();
-            let in_n = (d.in_nwords as usize).min(sched::MSG_WORDS);
-            if !read_user_words(tid, d.in_words, in_n, &mut m.words) { return u64::MAX; }
-            m.len = in_n;
-            let cap_n = (d.in_ncaps as usize).min(sched::MAX_XFER_CAPS);
-            if cap_n > 0 {
-                let mut cs = [0u64; 16];
-                if !read_user_words(tid, d.in_caps, cap_n, &mut cs) { return u64::MAX; }
-                for i in 0..cap_n {
-                    let slot = cs[i] as usize;
-                    if let Some(c) = sched::task_mut_ref(tid).caps.get(slot) {
-                        if !c.rights.contains(crate::cap::Rights::GRANT) { return u64::MAX; }
-                        m.xfer.push(c);
-                    }
-                }
-            }
-            sched::call_expect(tid, d.send_ep, d.reply_ep, m, (d.out_nwords as usize).min(sched::MSG_WORDS));
-            // Copy the full reply message back to the caller's out arrays.
-            let mut rm = sched::Msg::empty();
-            let rn = sched::recv_message(tid, &mut rm);
-            let out_n = (d.out_nwords as usize).min(rn).min(sched::MSG_WORDS);
-            let mut wok = write_user_words(tid, d.out_words, &rm.words, out_n);
-            // A capability delivered with the reply was minted into this task's
-            // table by install_xfer; expose its slot (the most recent one).
-            let last_slot =  { sched::task_mut_ref(tid).last_recv_slot };
-            if last_slot >= 0 && (d.out_ncaps as usize) >= 1 {
-                wok &= write_user_words(tid, d.out_caps, &[last_slot as u64], 1);
-            }
-            if !wok { return u64::MAX; }
-            out_n as u64
-        }
-        OP_REGION_CREATE => {
-            // rdi = pages, rsi = untyped cap slot (u64::MAX = kernel-chosen allocation).
-            // rdx = byte offset into the untyped (0 for kernel-chosen).
-            // Preferred form carves the region from caller-owned untyped memory
-            // (seL4-style); the kernel-chosen form is used by scatter regions (guest RAM).
-            let pages = a0 as usize;
-            let uslot = a1;
-            let off = a2;
-            let carved = if uslot == u64::MAX {
-                // kernel-chosen allocation; if a contiguous run isn't
-                // available, fall back to a non-contiguous (scatter) region so a
-                // large guest RAM does not require one physically contiguous run.
-                crate::object::create_region(pages)
-                    .or_else(|| crate::object::create_region_scatter(pages))
-            } else {
-                match  { sched::task_mut_ref(tid).caps.get(uslot as usize) } {
-                    Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                        crate::cap::ObjKind::Untyped(uid) => {
-                            crate::object::untyped_retype_region(uid, off, pages)
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                }
-            };
-            match carved {
-                Some(id) => match  { sched::task_mut_ref(tid).caps.mint(crate::cap::ObjKind::SharedRegion(id), crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0) } {
-                    Some(slot) => slot as u64,
-                    None => u64::MAX,
-                },
-                None => u64::MAX,
-            }
-        }
-        OP_REGION_MAP => {
-            let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::SharedRegion(id) => {
-                        if c.rights.contains(crate::cap::Rights::READ) {
-                            sched::map_region_with_rights(tid, id, c.rights).unwrap_or(u64::MAX)
-                        } else {
-                            u64::MAX
-                        }
-                    }
-                    _ => u64::MAX,
-                },
-                None => u64::MAX,
-            }
-        }
-        OP_REGION_PHYS => {
-            let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::SharedRegion(id) => sched::region_phys(id).unwrap_or(u64::MAX),
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_REGION_FRAME => {
-            // rdi = region cap slot, rsi = page index -> host-physical address of
-            // that page (uniform for contiguous and scatter regions).
-            let slot = a0 as usize;
-            let p = a1 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::SharedRegion(id) => {
-                        crate::object::region_frame(id, p).unwrap_or(u64::MAX)
-                    }
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_REGION_PAGES => {
-            // rdi = region cap slot -> number of 4 KiB pages in the region.
-            let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::SharedRegion(id) => {
-                        crate::object::region_pages(id).unwrap_or(0) as u64
-                    }
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_REPLY_RECV => {
-            // seL4 ReplyRecv: reply to caller (rdx=word) + receive next on ep (rdi).
-            sched::reply_recv(tid, a0, a2, 1)
-        }
-        OP_REPLY_RECV_REGS => {
-            // a0 = recv_ep, a1 = reply word, a2 = out ptr, a3 = want | regs_n<<16,
-            // a4 = regs ptr (0 = none). Write the replied task's TCB registers,
-            // reply, then receive the next message on recv_ep.
-            let recv_ep = a0;
-            let word = a1;
-            let out_ptr = a2;
-            let want = (a3 & 0xffff) as usize;
-            let regs_n = ((a3 >> 16) & 0xffff) as usize;
-            let regs_ptr = a4;
-            if want > sched::MSG_WORDS { return u64::MAX; }
-            let mut regs = [0u64; crate::arch::TRAP_WORDS];
-            let mut have_regs = false;
-            if regs_ptr != 0 {
-                if regs_n == 0 || regs_n > crate::arch::TRAP_WORDS { return u64::MAX; }
-                if !read_user_words(tid, regs_ptr, regs_n, &mut regs[..regs_n]) { return u64::MAX; }
-                have_regs = true;
-            }
-            if have_regs {
-                // The task awaiting our reply is the caller of the last Call /
-                // fault-endpoint message (its one-shot reply binding).
-                let target =  { sched::task_mut_ref(tid).pending_reply_to };
-                if target >= 0 {
-                    let t = target as usize;
-                    if !sched::write_delegated_frame(t, &regs[..regs_n], regs_n) {
-                        return u64::MAX;
-                    }
-                }
-            }
-            let r = sched::reply_recv(tid, recv_ep, word, want.max(1));
-            if r == u64::MAX { return u64::MAX; }
-            let mut m = sched::Msg::empty();
-            let n = sched::recv_message(tid, &mut m);
-            let ncopy = n.min(want);
-            if ncopy > 0 && out_ptr != 0 {
-                if !write_user_words(tid, out_ptr, &m.words, ncopy) { return u64::MAX; }
-            }
-            if out_ptr != 0 {
-                let b = [m.badge];
-                if !write_user_words(tid, out_ptr + (want as u64) * 8, &b, 1) { return u64::MAX; }
-            }
-            ncopy as u64
-        }
-        OP_DISABLE_FPU => {
-            // seL4_TCBFlag_fpuDisabled for the caller: subsequent switches skip its
-            // FXSAVE/FXRSTOR (like sel4bench's default IPC threads). Returns 0.
-             { sched::task_mut_ref(tid).fpu_disabled = true; }
-            0
-        }
-        OP_NOTIFY => {
-            let slot = a0 as usize;
-            // rsi = bits to OR into the notification (0 => bit 0).
-            let bits = if a1 == 0 { 1 } else { a1 };
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::Notification(id)
-                        if c.rights.contains(crate::cap::Rights::WRITE)
-                            || c.rights.contains(crate::cap::Rights::SEND)
-                            || c.rights.contains(crate::cap::Rights::GRANT) =>
-                    {
-                        sched::notify_bits(id, bits);
-                        0
-                    }
-                    _ => u64::MAX,
-                },
-                None => u64::MAX,
-            }
-        }
-        OP_WAIT_NOTIFY => {
-            let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::Notification(id)
-                        if c.rights.contains(crate::cap::Rights::READ)
-                            || c.rights.contains(crate::cap::Rights::RECV)
-                            || c.rights.contains(crate::cap::Rights::GRANT) =>
-                    {
-                        // Return the accumulated pending bits (seL4-style word).
-                        sched::wait_notification(id)
-                    }
-                    _ => u64::MAX,
-                },
-                None => u64::MAX,
-            }
-        }
-        OP_CAP_DELETE => {
-            // a0 = invoked cap slot. seL4 CNode_Delete: finalise the object this
-            // capability refers to (destroy it and revoke every capability to it
-            // in every task/CNode). Requires the cap to carry WRITE (the right to
-            // destroy), and the object is addressed ONLY through the cap — a
-            // guessed numeric id can no longer reach it.
-            let slot = a0 as usize;
-            // seL4 CNode_Delete: holding the cap is the authority (no extra
-            // right beyond the cap itself), unlike operations the cap gates.
-            let (id, ok) = match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) if c.kind != crate::cap::ObjKind::Empty => {
-                    let id = match c.kind {
-                        crate::cap::ObjKind::Endpoint(x)
-                        | crate::cap::ObjKind::SharedPage(x)
-                        | crate::cap::ObjKind::Device(x)
-                        | crate::cap::ObjKind::SharedRegion(x)
-                        | crate::cap::ObjKind::Notification(x)
-                        | crate::cap::ObjKind::Untyped(x)
-                        | crate::cap::ObjKind::Frame(x)
-                        | crate::cap::ObjKind::Tcb(x)
-                        | crate::cap::ObjKind::SchedContext(x)
-                        | crate::cap::ObjKind::VSpace(x)
-                        | crate::cap::ObjKind::Vcpu(x)
-                        | crate::cap::ObjKind::Reply(x)
-                        | crate::cap::ObjKind::CNode(x)
-                        | crate::cap::ObjKind::IrqHandler(x)
-                        | crate::cap::ObjKind::PageTable(x) => x,
-                        _ => 0,
-                    };
-                    (id, true)
-                }
-                _ => (0, false),
-            };
-            if id == 0 || !ok { return u64::MAX; }
-            let n = crate::object::destroy(id);
-            n as u64
-        }
-        OP_CAP_MOVE => {
-            // a0 = src slot, a1 = dst slot in the caller's table.
-            let ok =  { sched::task_mut_ref(tid).caps.move_cap(a0 as usize, a1 as usize) };
-            if ok { a1 } else { u64::MAX }
-        }
-        OP_CAP_MUTATE => {
-            // a0 = slot, a1 = new rights mask, a2 = new badge (u64::MAX keeps).
-            let cur =  { sched::task_mut_ref(tid).caps.get(a0 as usize) };
-            let badge = if a2 == u64::MAX { cur.map(|c| c.badge).unwrap_or(0) } else { a2 };
-            let ok =  { sched::task_mut_ref(tid).caps.mutate_cap(a0 as usize, crate::cap::Rights(a1 as u8), badge) };
-            if ok { 0 } else { u64::MAX }
-        }
-        OP_CAP_ROTATE => {
-            // a0 = slot A (the invoked cap), a1 = slot B.
-            let ok =  { sched::task_mut_ref(tid).caps.rotate_caps(a0 as usize, a1 as usize) };
-            if ok { 0 } else { u64::MAX }
-        }
-        OP_CAP_DERIVE => {
-            // rdi = src slot, rsi = rights bits -> new slot (weaker) or u64::MAX.
-            match  { sched::task_mut_ref(tid).caps.derive(a0 as usize, crate::cap::Rights(a1 as u8)) } {
-                Some(s) => s as u64,
-                None => u64::MAX,
-            }
-        }
-        OP_CAP_REVOKE => {
-            // rdi = slot; recursively revoke the derivation subtree across ALL
-            // task tables (seL4 cteRevoke: descendants granted/copied to other
-            // tasks are revoked too). Returns total count or u64::MAX.
-            let slot = a0 as usize;
-            let root_id =  { sched::task_mut_ref(tid).caps.cap_id_of(slot) };
-            if root_id == 0 { return u64::MAX; }
-            let n = crate::object::revoke_cap_subtree(root_id);
-            if n == 0 { u64::MAX } else { n as u64 }
-        }
-        OP_CAP_COPY => {
-            // seL4 CNode_Copy / CNode_Mint: rdi = own src slot, rsi = target tid,
-            // rdx = rights bits, rcx = badge override (0 keeps the source badge,
-            // i.e. mint), r8 = destination slot in the target's CNode (u64::MAX
-            // lets the kernel pick a free slot). The new cap records the source
-            // cap's global id as parent (seL4 MDB), so a later CAP_REVOKE on the
-            // source removes the granted copy.
-            let src = a0 as usize;
-            let target = a1 as usize;
-            let rights = crate::cap::Rights(a2 as u8);
-            let want_badge = a3;
-            let dest = a4;
-            match  { sched::task_mut_ref(tid).caps.get(src) } {
-                // No amplification (rights ⊆ source) AND the source must carry
-                // GRANT to be handed to another task (seL4 rule).
-                Some(c) if c.rights.contains(rights)
-                    && c.rights.contains(crate::cap::Rights::GRANT)
-                    && target != 0 && target < sched::MAX_TASKS
-                    && may_control(tid, target) => {
-                    let badge = if want_badge != 0 { want_badge } else { c.badge };
-                    if dest == u64::MAX || dest == 0 {
-                        match  { sched::task_mut_ref(target).caps.mint_from(c.kind, rights, badge, c.id) } {
-                            Some(s) => s as u64,
-                            None => u64::MAX,
-                        }
-                    } else if sched::task_mut_ref(target).caps.mint_at(dest as usize, c.kind, rights, badge, c.id) {
-                        dest
-                    } else {
-                        u64::MAX
-                    }
-                }
-                _ => u64::MAX,
-            }
-        }
-        OP_TASK_CREATE => {
-            // rdi=entry, rsi=user stack top, rdx=ptr to seg array, rcx=count.
-            // Each seg = 4*u64: [vaddr, filesz, memsz, src]. The kernel copies
-            // file bytes to vaddr and zero-fills to memsz. No ELF knowledge here.
-            let entry = a0;
-            let stack = a1;
-            let _ptr = a2 as *const u64;
-            // 4th arg arrives in r10 (see sc4 in user programs).
-            let n = a3 as usize;
-            if n == 0 || n > 16 {
-                u64::MAX
-            } else {
-                let mut segs: [crate::sched::Seg; 16] = [crate::sched::Seg { vaddr: 0, filesz: 0, memsz: 0, src: 0 }; 16];
-                let mut ok = true;
-                // Read the caller's seg array through its page tables (riscv M-mode
-                // does not translate user VAs).
-                let mut words = [0u64; 64];
-                if !read_user_words(tid, a2, n * 4, &mut words) { words[0] = 0; ok = false; }
-                for i in 0..n {
-                    let vaddr = words[i * 4];
-                    let filesz = words[i * 4 + 1];
-                    let memsz = words[i * 4 + 2];
-                    let src = words[i * 4 + 3];
-                    if memsz < filesz {
-                        ok = false;
-                        break;
-                    }
-                    segs[i] = crate::sched::Seg { vaddr, filesz, memsz, src };
-                }
-                if !ok {
-                    u64::MAX
-                } else {
-                    // Copy each segment's file bytes into kernel memory first:
-                    // `spawn_from_segments` dereferences `src` directly, which is
-                    // wrong on riscv M-mode (no user-VA translation) and would
-                    // also race a concurrent unmap on x86/aarch64.
-                    let mut bufs: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
-                    let mut ok2 = true;
-                    for i in 0..n {
-                        let fsz = segs[i].filesz as usize;
-                        if fsz == 0 {
-                            bufs.push(alloc::vec::Vec::new());
-                            continue;
-                        }
-                        if fsz > 8 * 1024 * 1024 {
-                            ok2 = false;
-                            break;
-                        }
-                        match copy_user_into(tid, segs[i].src, fsz) {
-                            Some(v) => bufs.push(v),
-                            None => { ok2 = false; break; }
-                        }
-                    }
-                    if !ok2 {
-                        u64::MAX
-                    } else {
-                        for i in 0..n {
-                            segs[i].src = bufs[i].as_ptr() as u64;
-                        }
-                        match sched::spawn_from_segments(tid, entry, stack, &segs[..n]) {
-                            Some(c) => c as u64,
-                            None => u64::MAX,
-                        }
-                    }
-                }
-            }
-        }
-        OP_EP_NB_SEND => {
-            // a0 = Endpoint cap slot, a1 = word, a2 = optional cap slot (u64::MAX none).
-            let slot = a0 as usize;
-            let eid = match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::Endpoint(x) => x,
-                    _ => return u64::MAX,
-                },
-                None => return u64::MAX,
-            };
-            let mut m = sched::Msg::one(a1);
-            if a2 != u64::MAX {
-                if let Some(c) =  { sched::task_mut_ref(tid).caps.get(a2 as usize) } {
-                    // seL4 Grant rule: NBSend capability transfer requires GRANT
-                    // on the source capability (consistent with SYS_SEND /
-                    // SYS_SEND_CAPS / SYS_CALLV).
-                    if !c.rights.contains(crate::cap::Rights::GRANT) { return u64::MAX; }
-                    m.xfer.push(c);
-                }
-            }
-            // Returns 0 on delivered, 1 if no receiver was waiting (not queued).
-            if sched::nb_send(tid, eid, m) { 0 } else { 1 }
-        }
-        OP_EP_CANCEL_BADGED_SENDS => {
-            // a0 = Endpoint cap slot, a1 = badge to cancel.
-            let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::Endpoint(eid) => sched::cancel_badged_sends(tid, eid, a1),
-                    _ => u64::MAX,
-                },
-                None => u64::MAX,
-            }
-        }
-        OP_EP_YIELD_TO => {
-            // a0 = Endpoint cap slot: yield to the oldest task blocked on it.
-            let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::Endpoint(eid)
-                        if c.rights.contains(crate::cap::Rights::SEND) =>
-                    {
-                        if sched::yield_to(tid, eid) { 1 } else { 0 }
-                    }
-                    _ => u64::MAX,
-                },
-                None => u64::MAX,
-            }
-        }
-        OP_NOTIF_BIND_TCB => {
-            // a0 = Notification cap slot, a1 = target tid (u64::MAX clears).
-            let slot = a0 as usize;
-            let nid = match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE)
-                    || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
-                    crate::cap::ObjKind::Notification(x) => x,
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            if a1 == u64::MAX {
-                if crate::object::bind_notification_tcb(nid, -1) { 0 } else { u64::MAX }
-            } else {
-                let target = a1 as usize;
-                if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) { return u64::MAX; }
-                if crate::object::bind_notification_tcb(nid, target as i16) { 0 } else { u64::MAX }
-            }
-        }
-        OP_SET_TIMEOUT_ENDPOINT => {
-            // a0 = target tid, a1 = caller's Endpoint cap slot (u64::MAX clears).
-            let target = a0 as usize;
-            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) { return u64::MAX; }
-            if a1 == u64::MAX {
-                if sched::set_timeout_endpoint(target, 0) { 0 } else { u64::MAX }
-            } else {
-                match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
-                    Some(c) if c.rights.contains(crate::cap::Rights::SEND)
-                        || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
-                        crate::cap::ObjKind::Endpoint(eid) => {
-                            if sched::set_timeout_endpoint(target, eid) { 0 } else { u64::MAX }
-                        }
-                        _ => u64::MAX,
-                    },
-                    _ => u64::MAX,
-                }
-            }
-        }
-        OP_SET_FAULT_ENDPOINT => {
-            // a0 = target tid, a1 = caller's Endpoint cap slot (u64::MAX clears).
-            let target = a0 as usize;
-            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) { return u64::MAX; }
-            if a1 == u64::MAX {
-                if sched::set_fault_endpoint(target, 0) { 0 } else { u64::MAX }
-            } else {
-                match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
-                    Some(c) if c.rights.contains(crate::cap::Rights::SEND)
-                        || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
-                        crate::cap::ObjKind::Endpoint(eid) => {
-                            if sched::set_fault_endpoint(target, eid) { 0 } else { u64::MAX }
-                        }
-                        _ => u64::MAX,
-                    },
-                    _ => u64::MAX,
-                }
-            }
-        }
-        OP_FAULT_INFO => {
-            // rdi = faulted tid, rsi = user ptr to [u64;3] (addr,rip,err).
-            // The faulted task's parent OR the handler currently holding its
-            // fault reply capability (fault endpoint receiver) may inspect it.
-            let ftarget = a0 as usize;
-            let is_handler = ftarget != 0 && ftarget < sched::MAX_TASKS
-                && sched::task_ref(ftarget).call_server == tid as i16
-                && sched::task_ref(ftarget).faulting;
-            if !is_handler && !may_control(tid, ftarget) { return 0; }
-            match sched::fault_info(a0 as usize) {
-                Some((addr, rip, err)) => {
-                    let words = [addr, rip, err];
-                    // Write through the caller's page tables; bad pointer => failure.
-                    if !write_user_words(tid, a1, &words, 3) { return 0; }
-                    1
-                }
-                None => 0,
-            }
-        }
-        OP_TASK_KILL => {
-            // Issue #5: only kill a task in your own subtree (parent check).
-            if !may_control(tid, a0 as usize) { u64::MAX }
-            else if sched::kill_task(a0 as usize) { 0 } else { u64::MAX }
-        }
-        OP_TASK_SUSPEND => {
-            // a0 = Tcb cap slot (Tcb object cap) or tid?  Use a1 = target tid.
-            let target = a1 as usize;
-            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) { return u64::MAX; }
-            if sched::suspend_task(target) { 0 } else { u64::MAX }
-        }
-        OP_TASK_RESUME => {
-            // Issue #5: only resume a task you own.
-            if !may_control(tid, a0 as usize) { u64::MAX }
-            else if sched::resume_task(a0 as usize) { 0 } else { u64::MAX }
-        }
-        OP_MAP_INTO => {
-            // rdi = target tid, rsi = caller's SharedPage cap slot, rdx = VA.
-            // The capability (caller still holds it) authorizes mapping the same
-            // frame into another task the caller supervises. Zero-copy fix-up.
-            let target = a0 as usize;
-            let slot = a1 as usize;
-            let va = a2;
-            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) {
-                u64::MAX
-            } else {
-                match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                    Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                        crate::cap::ObjKind::SharedPage(id) => match crate::object::shared_frame(id) {
-                            Some(frame) => {
-                                let cr3 =  { sched::task_mut_ref(target).cr3 };
-                                if cr3 == 0 {
-                                    u64::MAX
-                                } else {
-                                    // seL4 Page_Map: permissions bounded by the
-                                    // SharedPage cap rights (a READ-only cap is
-                                    // mapped read-only, not writable).
-                                    let mut flags = crate::arch::map::READ | crate::arch::map::USER;
-                                    if c.rights.contains(crate::cap::Rights::WRITE) {
-                                        flags |= crate::arch::map::WRITE;
-                                    }
-                                    crate::arch::map_page(cr3, va & !0xfff, frame, flags);
-                                    va
-                                }
-                            }
-                            None => u64::MAX,
-                        },
-                        _ => u64::MAX,
-                    },
-                    _ => u64::MAX,
-                }
-            }
-        }
-        OP_CAP_OBJID => {
-            // rdi = cap slot -> the object id behind it (Endpoint/SharedPage/etc).
-            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::Endpoint(x)
-                    | crate::cap::ObjKind::SharedPage(x)
-                    | crate::cap::ObjKind::Device(x)
-                    | crate::cap::ObjKind::SharedRegion(x)
-                    | crate::cap::ObjKind::Notification(x)
-                    | crate::cap::ObjKind::Untyped(x)
-                    | crate::cap::ObjKind::Frame(x)
-                    | crate::cap::ObjKind::Tcb(x)
-                    | crate::cap::ObjKind::SchedContext(x)
-                    | crate::cap::ObjKind::VSpace(x)
-                    | crate::cap::ObjKind::Vcpu(x)
-                    | crate::cap::ObjKind::Reply(x)
-                    | crate::cap::ObjKind::CNode(x)
-                    | crate::cap::ObjKind::IrqHandler(x) => x,
-                    _ => u64::MAX,
-                },
-                None => u64::MAX,
-            }
-        }
-        OP_SET_AFFINITY => {
-            // a0 = target tid, a1 = core (0..online_cores or 0xff = pooled).
-            let target = a0 as usize;
-            let cpu = a1;
-            let n = crate::smp::online_cores() as u64;
-            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target)
-                || !(cpu < n || cpu == 0xff) {
-                u64::MAX
-            } else {
-                sched::set_pref_cpu(target, cpu as u8);
-                0
-            }
-        }
-        OP_CPU_COUNT => crate::smp::online_cores() as u64,
-        OP_CORE_ID => crate::smp::this_cpu() as u64,
-        OP_SET_PRIORITY => {
-            // rdi = target tid, rsi = priority (0 = highest). Affects scheduling
-            // order on the target's run-queue; same-prio tasks stay round-robin.
-            // seL4 MCP: the caller may not assign a priority higher (smaller)
-            // than its own maximum controlled priority (caller's mcp, or its
-            // own priority if mcp is looser — mcp >= own prio is clamped).
-            let target = a0 as usize;
-            let p = a1 as u8;
-            let limit = {
-                let c = sched::task_ref(tid);
-                let own = c.prio;
-                let mcp = c.mcp;
-                // effective ceiling = the higher-priority of own prio and mcp
-                // (numerically smaller).
-                if mcp < own { mcp } else { own }
-            };
-            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target)
-                || p < limit {
-                u64::MAX
-            } else {
-                sched::set_priority(target, p);
-                0
-            }
-        }
-        OP_SAVE_CALLER => {
-            // Turn the caller's pending one-shot reply binding (from the last
-            // received Call) into a first-class Reply object cap in its own
-            // table. seL4 TCB_SaveCaller. Consumes the implicit binding.
-            let t = sched::task_mut_ref(tid);
-            if t.pending_reply_to < 0 { return u64::MAX; }
-            let caller = t.pending_reply_to;
-            let seq = t.pending_reply_seq;
-            t.pending_reply_to = -1;
-            t.pending_reply_ep = 0;
-            t.pending_reply_seq = 0;
-            match crate::object::create(crate::object::ObjType::Reply) {
-                Some(id) => {
-                    if !crate::object::reply_obj_set(id, caller, seq) { return u64::MAX; }
-                    match t.caps.mint(
-                        crate::cap::ObjKind::Reply(id),
-                        crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT,
-                        0,
-                    ) {
-                        Some(slot) => slot as u64,
-                        None => u64::MAX,
-                    }
-                }
-                None => u64::MAX,
-            }
-        }
-        OP_REPLY_CAP => {
-            // a0 = Reply cap slot, a1 = reply word. Validates the cap and the
-            // still-pending Call (same caller + call sequence), delivers the
-            // reply and consumes the Reply object (one-shot).
-            let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::Reply(rid) => {
-                        if sched::reply_via_obj(tid, rid, a1) { 0 } else { u64::MAX }
-                    }
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_REPLY => {
-            // rdi = reply word. Replies ONLY to the caller of the last Call via the
-            // kernel-installed one-shot binding — no endpoint argument, so the
-            // server cannot target an arbitrary endpoint (no confused deputy).
-            if sched::reply(tid, a0) { 0 } else { u64::MAX }
-        }
-        OP_UNTYPED_RETYPE => {
-            // rdi = untyped cap slot, rsi = byte offset, rdx = type
-            // (0 = Frame, 1 = TCB, 2 = SchedContext, 3 = VSpace, 4 = Endpoint,
-            // 5 = Notification, 6 = Reply, 7 = CNode, 8 = SharedPage,
-            // 9 = IrqHandler). Carves one page-sized object and installs a
-            // capability to it in the caller (needs the untyped with WRITE).
-            // Every kernel object is retyped from untyped, exactly like seL4.
-            let slot = a0 as usize;
-            let off = a1;
-            let ty = a2;
-            // a3 = frame size in bytes (0 => 4 KiB; 2 MiB / 1 GiB for large/huge
-            // Frame objects, seL4-sized frames). Ignored for non-Frame types.
-            let fsize = match a3 {
-                0 => crate::object::FRAME_SIZE_SMALL,
-                v => v,
-            };
-            // a4 = number of objects to retype (seL4 Untyped_Retype numObjects;
-            // 0 or 1 means a single object). Consecutive objects are carved at
-            // off, off+stride, ... and each gets its own capability; returns the
-            // cap slot of the FIRST object (all slots are freshly minted, so they
-            // are contiguous in the caller table when no free slot is interleaved
-            // below them).
-            let count = if a4 == 0 { 1 } else { a4 };
-            // Bound the batch size up front: the destination capability table is
-            // capped at MAX_CAP_SLOTS (see cap.rs), so a larger count can never
-            // succeed; refuse it before reserving slots or carving objects.
-            if count == 0 || count as usize > crate::cap::MAX_CAP_SLOTS { return u64::MAX; }
-            // Byte stride between consecutive objects of this type.
-            let stride: u64 = match ty {
-                1 => crate::object::FRAME_SIZE_SMALL + crate::sched::KSTACK as u64,
-                _ => fsize.max(crate::object::FRAME_SIZE_SMALL),
-            };
-            let uid = match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::Untyped(uid) => uid,
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            // Validate the whole range up front so a batch never leaves a
-            // half-retyped range behind (all-or-nothing, like seL4).
-            if count > 1 {
-                let (base, len) = match crate::object::untyped_info(uid) {
-                    Some(v) => v,
-                    None => return u64::MAX,
-                };
-                let _ = base;
-                let end = match off.checked_add(stride.checked_mul(count).unwrap_or(u64::MAX)) {
-                    Some(e) => e,
-                    None => return u64::MAX,
-                };
-                if end > len { return u64::MAX; }
-            }
-            use crate::cap::Rights;
-            // seL4 Untyped_Retype installs the new caps into a CONTIGUOUS
-            // destination range. Reserve N contiguous free slots up front so an
-            // unrelated cap sitting inside the range cannot make us skip it
-            // (that returned a non-contiguous first..first+N-1 and broke callers
-            // that index first+k; issue seen on aarch64/riscv).
-            let reserved = if count > 1 {
-                match  { sched::task_mut_ref(tid).caps.find_contiguous(count as usize) } {
-                    Some(s0) => Some(s0),
-                    None => return u64::MAX,
-                }
-            } else { None };
-            let mut first = reserved.map(|s0| s0 as u64).unwrap_or(u64::MAX);
-            for k in 0..count {
-                let cur_off = match off.checked_add(stride.checked_mul(k).unwrap_or(u64::MAX)) {
-                    Some(v) => v,
-                    None => return if first == u64::MAX { u64::MAX } else { first },
-                };
-                let carved = match ty {
-                    1 => crate::object::untyped_retype_tcb(uid, cur_off)
-                        .map(|id| (id, crate::cap::ObjKind::Tcb(id))),
-                    2 => crate::object::untyped_retype_sched_context(uid, cur_off)
-                        .map(|id| (id, crate::cap::ObjKind::SchedContext(id))),
-                    3 => crate::object::untyped_retype_vspace(uid, cur_off)
-                        .map(|id| (id, crate::cap::ObjKind::VSpace(id))),
-                    4 => crate::object::untyped_retype_ep_notif(uid, cur_off, crate::object::ObjType::Endpoint)
-                        .map(|id| (id, crate::cap::ObjKind::Endpoint(id))),
-                    5 => crate::object::untyped_retype_ep_notif(uid, cur_off, crate::object::ObjType::Notification)
-                        .map(|id| (id, crate::cap::ObjKind::Notification(id))),
-                    6 => crate::object::untyped_retype_ep_notif(uid, cur_off, crate::object::ObjType::Reply)
-                        .map(|id| (id, crate::cap::ObjKind::Reply(id))),
-                    7 => crate::object::untyped_retype_ep_notif(uid, cur_off, crate::object::ObjType::CNode)
-                        .map(|id| (id, crate::cap::ObjKind::CNode(id))),
-                    8 => crate::object::untyped_retype_ep_notif(uid, cur_off, crate::object::ObjType::SharedPage)
-                        .map(|id| (id, crate::cap::ObjKind::SharedPage(id))),
-                    9 => crate::object::untyped_retype_ep_notif(uid, cur_off, crate::object::ObjType::IrqHandler)
-                        .map(|id| (id, crate::cap::ObjKind::IrqHandler(id))),
-                    10 => crate::object::untyped_retype_ept(uid, cur_off)
-                        .map(|id| (id, crate::cap::ObjKind::Ept(id))),
-                    11 => crate::object::untyped_retype_iommu(uid, cur_off)
-                        .map(|id| (id, crate::cap::ObjKind::Iommu(id))),
-                    12 => crate::object::untyped_retype_pagetable(uid, cur_off)
-                        .map(|id| (id, crate::cap::ObjKind::PageTable(id))),
-                    _ => crate::object::untyped_retype_frame_sized(uid, cur_off, fsize)
-                        .map(|id| (id, crate::cap::ObjKind::Frame(id))),
-                };
-                match carved {
-                    Some((_id, kind)) => {
-                        // seL4 Untyped_Retype yields a capability with full
-                        // rights (including GRANT); callers weaken it with
-                        // CAP_DERIVE / CAP_MUTATE as needed.
-                        let r = Rights::ALL;
-                        if let Some(s0) = reserved {
-                            // Place into the reserved contiguous range.
-                            let ok =  { sched::task_mut_ref(tid).caps.mint_at(s0 + k as usize, kind, r, 0, 0) };
-                            if !ok {
-                                // Roll back the caps already placed in the range.
-                                for j in 0..k {
-                                     { sched::task_mut_ref(tid).caps.revoke_local(
-                                        sched::task_mut_ref(tid).caps.cap_id_of(s0 + j as usize)); }
-                                }
-                                return u64::MAX;
-                            }
-                            if first == u64::MAX { first = s0 as u64; }
-                        } else {
-                            match  { sched::task_mut_ref(tid).caps.mint(kind, r, 0) } {
-                                Some(s) => { if first == u64::MAX { first = s as u64; } }
-                                None => return if first == u64::MAX { u64::MAX } else { first },
-                            }
-                        }
-                    }
-                    None => {
-                        if let Some(s0) = reserved {
-                            for j in 0..k {
-                                 { sched::task_mut_ref(tid).caps.revoke_local(
-                                    sched::task_mut_ref(tid).caps.cap_id_of(s0 + j as usize)); }
-                            }
-                            return u64::MAX;
-                        }
-                        return if first == u64::MAX { u64::MAX } else { first };
-                    }
-                }
-            }
-            first
-        }
-        OP_MAP_FRAME => {
-            // rdi = Frame cap slot. Map the frame (4 KiB / 2 MiB / 1 GiB) into the
-            // caller's VSpace at a size-aligned VA and return that VA.
-            let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::Frame(fid) => {
-                        // seL4 Page_Map: mapping rights bounded by the Frame cap
-                        // rights (a read-only Frame cap maps read-only).
-                        sched::map_frame_into_rights(tid, fid, c.rights).unwrap_or(u64::MAX)
-                    }
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_SET_SCHED_CONTEXT => {
-            // rdi = target tid, rsi = budget (ticks/period), rdx = period (ticks).
-            let target = a0 as usize;
-            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) {
-                u64::MAX
-            } else {
-                sched::set_scheduling_context(target, a1, a2);
-                0
-            }
-        }
-        OP_TICKS_RUN => {
-            // Read-only CPU-share accounting. Target 0 (the idle/boot context)
-            // is readable by anyone; another task only by its controller.
-            let target = a0 as usize;
-            if target >= sched::MAX_TASKS || (target != 0 && !may_control(tid, target)) {
-                u64::MAX
-            } else {
-                sched::ticks_run_of(target)
-            }
-        }
-        OP_TCB_SC_REMAINING => {
-            let target = a0 as usize;
-            // Readable by the task controller, or by a server currently holding
-            // the SC donated from `target` (seL4 MCS: the donated SC belongs to
-            // the server for the duration of the Call).
-            let donated_here = target != 0 && sched::task_ref(tid).sc_donated_from == target as i16;
-            if target == 0 || target >= sched::MAX_TASKS
-                || !(may_control(tid, target) || donated_here) {
-                u64::MAX
-            } else {
-                sched::sc_remaining_of(target)
-            }
-        }
-        OP_TCB_CAP_SET_TLS => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
-            sched::set_tls_base(target, a1);
-            0
-        }
-        OP_TCB_CAP_SET_PRIORITY => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
-            let p = a1 as u8;
-            let limit = {
-                let c = sched::task_ref(tid);
-                let own = c.prio;
-                let mcp = c.mcp;
-                if mcp < own { mcp } else { own }
-            };
-            if p < limit { return u64::MAX; }
-            sched::set_priority(target, p);
-            0
-        }
-        OP_TCB_CAP_KILL => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
-            if sched::kill_task(target) { 0 } else { u64::MAX }
-        }
-        OP_TCB_CAP_START => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
-            if sched::start_task(target) { 0 } else { u64::MAX }
-        }
-        OP_TCB_CAP_GET_TLS => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
-            sched::get_tls_base(target).unwrap_or(u64::MAX)
-        }
-        OP_TCB_CAP_GET_PRIORITY => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
-            sched::priority_of(target) as u64
-        }
-        OP_TCB_CAP_GET_AFFINITY => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
-            sched::pref_cpu_of(target) as u64
-        }
-        OP_TCB_CAP_SET_AFFINITY => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
-            let n = crate::smp::online_cores() as u64;
-            if !(a1 < n || a1 == 0xff) { return u64::MAX; }
-            sched::set_pref_cpu(target, a1 as u8);
-            0
-        }
-        OP_TCB_CAP_SET_SPACE => {
-            // a0 = Tcb cap slot, a1 = caller VSpace cap slot. Switch the bound
-            // task address space (seL4 TCB_SetSpace) authorized by the TCB cap.
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
-            match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::VSpace(vid) => match crate::object::vspace_root(vid) {
-                        Some(root) => { sched::set_task_space(target, root); 0 }
-                        None => u64::MAX,
-                    },
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_TCB_CAP_READ_REGS => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
-            let n = core::cmp::min(a2 as usize, crate::arch::TRAP_WORDS);
-            if n == 0 { return 0; }
-            match sched::delegated_frame(target) {
-                Some(w) => {
-                    if !write_user_words(tid, a1, &w, n) { return u64::MAX; }
-                    n as u64
-                }
-                None => u64::MAX,
-            }
-        }
-        OP_TCB_CAP_WRITE_REGS => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
-            let n = core::cmp::min(a2 as usize, crate::arch::TRAP_WORDS);
-            if n == 0 { return 0; }
-            let mut w = [0u64; crate::arch::TRAP_WORDS];
-            if !read_user_words(tid, a1, n, &mut w) { return u64::MAX; }
-            if sched::write_delegated_frame(target, &w, n) { n as u64 } else { u64::MAX }
-        }
-        OP_TCB_CAP_SAVE_CALLER => {
-            // Save the caller's reply binding for the task bound to this Tcb cap
-            // into the invoking task's table (seL4 TCB_SaveCaller on a TCB cap).
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
-            let t = sched::task_mut_ref(target);
-            if t.pending_reply_to < 0 { return u64::MAX; }
-            let caller = t.pending_reply_to;
-            let seq = t.pending_reply_seq;
-            t.pending_reply_to = -1;
-            t.pending_reply_ep = 0;
-            t.pending_reply_seq = 0;
-            match crate::object::create(crate::object::ObjType::Reply) {
-                Some(id) => {
-                    if !crate::object::reply_obj_set(id, caller, seq) { return u64::MAX; }
-                    match  { sched::task_mut_ref(tid).caps.mint(
-                        crate::cap::ObjKind::Reply(id),
-                        crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT,
-                        0,
-                    ) } {
-                        Some(slot) => slot as u64,
-                        None => u64::MAX,
-                    }
-                }
-                None => u64::MAX,
-            }
-        }
-        OP_TCB_CAP_RESUME => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
-            if sched::resume_task(target) { 1 } else { 0 }
-        }
-        OP_SET_MCP => {
-            // a0 = target tid, a1 = new MCP. seL4 TCB_SetMCPriority: the new MCP
-            // may not be higher (smaller) than the caller effective ceiling.
-            let target = a0 as usize;
-            let mcp = a1 as u8;
-            let limit = {
-                let c = sched::task_ref(tid);
-                let own = c.prio;
-                let cur = c.mcp;
-                if cur < own { cur } else { own }
-            };
-            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target)
-                || mcp < limit {
-                u64::MAX
-            } else {
-                if sched::set_mcp(target, mcp) { 0 } else { u64::MAX }
-            }
-        }
-        OP_GET_MCP => {
-            let target = a0 as usize;
-            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) {
-                return u64::MAX;
-            }
-            sched::mcp_of(target) as u64
-        }
-        OP_SET_DOMAIN => {
-            // a0 = target tid, a1 = domain (0 = unrestricted, 1..=MAX_DOMAINS-1).
-            // seL4 TCB_SetDomain: caller controls domain of a task it controls.
-            let target = a0 as usize;
-            let domain = a1 as u8;
-            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target)
-                || (domain as usize >= sched::MAX_DOMAINS && domain != 0xFF) {
-                u64::MAX
-            } else if sched::set_task_domain(target, domain) { 0 } else { u64::MAX }
-        }
-        OP_GET_DOMAIN => {
-            let target = a0 as usize;
-            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) {
-                return u64::MAX;
-            }
-            sched::task_domain_of(target) as u64
-        }
-        OP_DOMAIN_SCHEDULE => {
-            // a0 = user ptr to domain list (u64 words, 0..=MAX_DOMAINS entries),
-            // a1 = count. Configures the BSP domain schedule (seL4 sched_domain)
-            // or disables it when count == 0. Requires Root cap (dispatch).
-            let count = a1 as usize;
-            if count > sched::MAX_DOMAINS { return u64::MAX; }
-            let mut words = [0u64; sched::MAX_DOMAINS];
-            if count > 0 && !read_user_words(tid, a0, count, &mut words) { return u64::MAX; }
-            let mut doms = [0u8; sched::MAX_DOMAINS];
-            for i in 0..count {
-                if words[i] as usize >= sched::MAX_DOMAINS { return u64::MAX; }
-                doms[i] = words[i] as u8;
-            }
-            if sched::set_domain_schedule(&doms[..count]) { 0 } else { u64::MAX }
-        }
-        OP_IRQ_HANDLER_GET => {
-            // a1 = IRQ line number (0..255). Creates an IRQHandler object and
-            // installs a capability to it in the caller (seL4 IRQControl_Get).
-            let irq = a1 as u8;
-            match crate::object::create_irq_handler(irq) {
-                Some(id) => {
-                    match  { sched::task_mut_ref(tid).caps.mint(
-                        crate::cap::ObjKind::IrqHandler(id),
-                        crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT,
-                        0,
-                    ) } {
-                        Some(slot) => slot as u64,
-                        None => { let _ = crate::object::destroy(id); u64::MAX }
-                    }
-                }
-                None => u64::MAX,
-            }
-        }
-        OP_IRQ_BIND_NOTIF => {
-            // a0 = IRQHandler cap slot, a1 = caller's Notification cap slot.
-            let hid = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::IrqHandler(x) => x,
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            let nid = match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE)
-                    || c.rights.contains(crate::cap::Rights::RECV)
-                    || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
-                    crate::cap::ObjKind::Notification(x) => x,
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            if !crate::object::bind_irq_via_handler(hid, nid) { return u64::MAX; }
-            // Route the device IRQ line at the platform interrupt controller:
-            // x86 IOAPIC GSI -> vector 0x40+gsi; aarch64 GICv2 SPI enable;
-            // riscv PLIC source enable. IRQ 0 is the arch timer (already wired).
-            let irq = crate::object::irq_of_handler(hid);
-            if irq != 0 {
-                crate::ioapic::route(irq as u32, 0x40u8.wrapping_add(irq));
-            }
-            // x86: the device IRQ vector is 0x40+gsi; IDT dispatches by vector.
-            // On arm/rv the interrupt controller delivers the INTID/source itself.
-            0
-        }
-        OP_IRQ_UNBIND_NOTIF => {
-            // a0 = IRQHandler cap slot (unused beyond authority), a1 = Notification slot.
-            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::IrqHandler(_) => {
-                        match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
-                            // Unbinding mutates the Notification binding: require
-                            // WRITE/RECV/GRANT on the Notification cap (same rule as
-                            // IRQ_H_BIND_NOTIFICATION).
-                            Some(nc) if nc.rights.contains(crate::cap::Rights::WRITE)
-                                || nc.rights.contains(crate::cap::Rights::RECV)
-                                || nc.rights.contains(crate::cap::Rights::GRANT) => match nc.kind {
-                                crate::cap::ObjKind::Notification(nid) => {
-                                    if crate::object::unbind_notification_irq(nid) { 0 } else { u64::MAX }
-                                }
-                                _ => u64::MAX,
-                            },
-                            _ => u64::MAX,
-                        }
-                    }
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_CAP_KIND => {
-            // a0 = invoked cap slot (unused), a1 = slot to identify.
-            use crate::cap::ObjKind;
-            match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
-                Some(c) => match c.kind {
-                    ObjKind::Empty => 0,
-                    ObjKind::Endpoint(_) => 1,
-                    ObjKind::Notification(_) => 2,
-                    ObjKind::Frame(_) => 3,
-                    ObjKind::Tcb(_) => 4,
-                    ObjKind::SchedContext(_) => 5,
-                    ObjKind::VSpace(_) => 6,
-                    ObjKind::Untyped(_) => 7,
-                    ObjKind::CNode(_) => 8,
-                    ObjKind::Reply(_) => 9,
-                    ObjKind::Device(_) => 10,
-                    ObjKind::SharedPage(_) => 11,
-                    ObjKind::SharedRegion(_) => 15,
-                    ObjKind::Vcpu(_) => 12,
-                    ObjKind::ClockPage => 13,
-                    ObjKind::IrqHandler(_) => 14,
-                    ObjKind::Root => 16,
-                    ObjKind::Ept(_) => 17,
-                    ObjKind::Iommu(_) => 18,
-                    ObjKind::PageTable(_) => 19,
-                },
-                None => 0,
-            }
-        }
-        OP_TCB_CAP_SUSPEND => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
-            if sched::suspend_task(target) { 0 } else { u64::MAX }
-        }
-        OP_TCB_CAP_FAULT_EP => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
-            if a1 == u64::MAX {
-                if sched::set_fault_endpoint(target, 0) { 0 } else { u64::MAX }
-            } else {
-                match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
-                    Some(c) if c.rights.contains(crate::cap::Rights::SEND)
-                        || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
-                        crate::cap::ObjKind::Endpoint(eid) => {
-                            if sched::set_fault_endpoint(target, eid) { 0 } else { u64::MAX }
-                        }
-                        _ => u64::MAX,
-                    },
-                    _ => u64::MAX,
-                }
-            }
-        }
-        OP_TCB_CAP_TIMEOUT_EP => {
-            let (_, target) = match tcb_cap_target(tid, a0) { Some(v) => v, None => return u64::MAX };
-            if a1 == u64::MAX {
-                if sched::set_timeout_endpoint(target, 0) { 0 } else { u64::MAX }
-            } else {
-                match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
-                    Some(c) if c.rights.contains(crate::cap::Rights::SEND)
-                        || c.rights.contains(crate::cap::Rights::GRANT) => match c.kind {
-                        crate::cap::ObjKind::Endpoint(eid) => {
-                            if sched::set_timeout_endpoint(target, eid) { 0 } else { u64::MAX }
-                        }
-                        _ => u64::MAX,
-                    },
-                    _ => u64::MAX,
-                }
-            }
-        }
-        OP_TCB_CREATE_THREAD => {
-            // a0 = Tcb cap slot, a1 = VSpace cap slot, a2 = arg -> tid or u64::MAX.
-            let tcb_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::Tcb(x) => x,
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            let vs = match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::VSpace(vid) => crate::object::vspace_root(vid),
-                    _ => None,
-                },
-                _ => None,
-            };
-            match vs {
-                Some(root) => match sched::create_task_with_tcb(tid, tcb_id, root, a2) {
-                    Some(t) => t as u64,
-                    None => u64::MAX,
-                },
-                None => u64::MAX,
-            }
-        }
-        OP_TCB_CONFIGURE => {
-            // rdi = TCB cap slot, rsi = entry, rdx = stack top.
-            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::Tcb(id) => {
-                        if crate::object::tcb_configure(id, a1, a2) { 0 } else { u64::MAX }
-                    }
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_CNODE_COPY => {
-            // a0 = CNode cap slot, a1 = caller's source cap slot, a2 = dst slot
-            // in the CNode, a3 = rights mask. Copies a (weakened) cap into the
-            // CNode; the new cap is a child in the global derivation tree.
-            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::WRITE) => x,
-                    _ => return u64::MAX,
-                },
-                None => return u64::MAX,
-            };
-            let src = match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
-                Some(c) => c,
-                None => return u64::MAX,
-            };
-            let rights = crate::cap::Rights(a3 as u8);
-            if !src.rights.contains(rights) || !src.rights.contains(crate::cap::Rights::GRANT) {
-                return u64::MAX;
-            }
-            match crate::object::cnode_table(cnode_id) {
-                Some(t) => {
-                    if t.mint_at(a2 as usize, src.kind, rights, src.badge, src.id) { 0 } else { u64::MAX }
-                }
-                None => u64::MAX,
-            }
-        }
-        OP_CNODE_MINT => {
-            // a0 = CNode cap slot, a1 = caller src cap slot, a2 = dst slot,
-            // a3 = rights, a4 = badge override (0 keeps source badge).
-            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::WRITE) => x,
-                    _ => return u64::MAX,
-                },
-                None => return u64::MAX,
-            };
-            let src = match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
-                Some(c) => c,
-                None => return u64::MAX,
-            };
-            let rights = crate::cap::Rights(a3 as u8);
-            let want_badge = a4;
-            if !src.rights.contains(rights) || !src.rights.contains(crate::cap::Rights::GRANT) {
-                return u64::MAX;
-            }
-            let badge = if want_badge != 0 { want_badge } else { src.badge };
-            match crate::object::cnode_table(cnode_id) {
-                Some(t) => {
-                    if t.mint_at(a2 as usize, src.kind, rights, badge, src.id) { 0 } else { u64::MAX }
-                }
-                None => u64::MAX,
-            }
-        }
-        OP_CNODE_GET => {
-            // a0 = CNode cap slot, a1 = slot in the CNode -> object id (or u64::MAX).
-            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::READ) => x,
-                    _ => return u64::MAX,
-                },
-                None => return u64::MAX,
-            };
-            match crate::object::cnode_table(cnode_id) {
-                Some(t) => match t.get(a1 as usize) {
-                    Some(c) => match c.kind {
-                        crate::cap::ObjKind::Empty => u64::MAX,
-                        crate::cap::ObjKind::Endpoint(x)
-                        | crate::cap::ObjKind::Frame(x)
-                        | crate::cap::ObjKind::SharedPage(x)
-                        | crate::cap::ObjKind::Device(x)
-                        | crate::cap::ObjKind::SharedRegion(x)
-                        | crate::cap::ObjKind::Notification(x)
-                        | crate::cap::ObjKind::Untyped(x)
-                        | crate::cap::ObjKind::Tcb(x)
-                        | crate::cap::ObjKind::SchedContext(x)
-                        | crate::cap::ObjKind::VSpace(x)
-                        | crate::cap::ObjKind::Vcpu(x)
-                        | crate::cap::ObjKind::Reply(x)
-                        | crate::cap::ObjKind::CNode(x)
-                        | crate::cap::ObjKind::IrqHandler(x) => x,
-                        crate::cap::ObjKind::Ept(x) => x,
-                        crate::cap::ObjKind::Iommu(x) => x,
-                        crate::cap::ObjKind::PageTable(x) => x,
-                        crate::cap::ObjKind::ClockPage | crate::cap::ObjKind::Root => u64::MAX,
-                    },
-                    None => u64::MAX,
-                },
-                None => u64::MAX,
-            }
-        }
-        OP_CNODE_DELETE => {
-            // a0 = CNode cap slot, a1 = slot in the CNode -> 0 if deleted.
-            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::WRITE) => x,
-                    _ => return u64::MAX,
-                },
-                None => return u64::MAX,
-            };
-            match crate::object::cnode_table(cnode_id) {
-                Some(t) => {
-                    let id = t.cap_id_of(a1 as usize);
-                    if id == 0 { return u64::MAX; }
-                    if t.revoke_local(id) > 0 { 0 } else { u64::MAX }
-                }
-                None => u64::MAX,
-            }
-        }
-        OP_CNODE_MOVE => {
-            // a0 = CNode cap slot, a1 = src slot in the CNode, a2 = dst slot.
-            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::WRITE) => x,
-                    _ => return u64::MAX,
-                },
-                None => return u64::MAX,
-            };
-            let ok = match crate::object::cnode_table(cnode_id) {
-                Some(t) => t.move_cap(a1 as usize, a2 as usize),
-                None => return u64::MAX,
-            };
-            if ok { 0 } else { u64::MAX }
-        }
-        OP_CNODE_ROTATE => {
-            // a0 = CNode cap slot, a1 = slot A in the CNode, a2 = slot B.
-            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::WRITE) => x,
-                    _ => return u64::MAX,
-                },
-                None => return u64::MAX,
-            };
-            let ok = match crate::object::cnode_table(cnode_id) {
-                Some(t) => t.rotate_caps(a1 as usize, a2 as usize),
-                None => return u64::MAX,
-            };
-            if ok { 0 } else { u64::MAX }
-        }
-        OP_CNODE_MUTATE => {
-            // a0 = CNode cap slot, a1 = slot in the CNode, a2 = new rights,
-            // a3 = new badge (0 keeps the current badge).
-            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::WRITE) => x,
-                    _ => return u64::MAX,
-                },
-                None => return u64::MAX,
-            };
-            let rights = crate::cap::Rights(a2 as u8);
-            let badge = a3;
-            match crate::object::cnode_table(cnode_id) {
-                Some(t) => {
-                    let cur = match t.get(a1 as usize) {
-                        Some(c) => c,
-                        None => return u64::MAX,
-                    };
-                    let nb = if badge == 0 { cur.badge } else { badge };
-                    if t.mutate_cap(a1 as usize, rights, nb) { 0 } else { u64::MAX }
-                }
-                None => u64::MAX,
-            }
-        }
-        OP_CNODE_REVOKE => {
-            // a0 = CNode cap slot, a1 = slot in the CNode: revoke that cap and its
-            // derivation subtree across all tables (seL4 CNode_Revoke).
-            let cnode_id = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::CNode(x) if c.rights.contains(crate::cap::Rights::WRITE) => x,
-                    _ => return u64::MAX,
-                },
-                None => return u64::MAX,
-            };
-            let id = match crate::object::cnode_table(cnode_id) {
-                Some(t) => t.cap_id_of(a1 as usize),
-                None => return u64::MAX,
-            };
-            if id == 0 { return u64::MAX; }
-            let n = crate::object::revoke_cap_subtree(id);
-            if n == 0 { u64::MAX } else { n as u64 }
-        }
-        OP_SC_BIND => {
-            // a0 = SC cap slot, a1 = target tid. Binds this SC to the task (one
-            // SC per thread; refuses if the SC is held by another task).
-            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::SchedContext(id) => {
-                        let target = a1 as usize;
-                        if !may_control(tid, target) { return u64::MAX; }
-                        // Unbind the target's previous SC first if different.
-                        let prev = crate::object::sc_unbind_task(target);
-                        if prev != 0 && prev != id { sched::unbind_sc_from_task(target); }
-                        let (b, p) = match crate::object::sc_config(id) {
-                            Some(v) => v,
-                            None => return u64::MAX,
-                        };
-                        if crate::object::sc_bind(id, target) {
-                            sched::bind_sc_refills_pub(target, id, b, p);
-                            0
-                        } else { u64::MAX }
-                    }
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_SC_UNBIND => {
-            // a0 = SC cap slot: unbind the SC from whatever task holds it.
-            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::SchedContext(id) => {
-                        let bound = crate::object::sc_bound_task(id);
-                        if bound <= 0 { return u64::MAX; }
-                        if !may_control(tid, bound as usize) { return u64::MAX; }
-                        crate::object::sc_unbind_task(bound as usize);
-                        sched::unbind_sc_from_task(bound as usize);
-                        0
-                    }
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_SC_ADD_REFILL => {
-            // a0 = SC cap slot, a1 = budget, a2 = period. Append a refill entry.
-            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::SchedContext(id) => {
-                        if crate::object::sc_add_refill(id, a1, a2) { 0 } else { u64::MAX }
-                    }
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_SC_CONFIGURE => {
-            // rdi = SC cap slot, rsi = budget, rdx = period.
-            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::SchedContext(id) => {
-                        if crate::object::sc_configure(id, a1, a2) { 0 } else { u64::MAX }
-                    }
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_TCB_BIND_RUN => {
-            // rdi = TCB cap slot, rsi = SC cap slot, rdx = target tid. Binds the
-            // retyped TCB+SC objects to an existing task (sets the task's MCS
-            // scheduling context from the SC object and records the TCB) — proving
-            // the retyped objects actually govern a running task.
-            if !may_control(tid, a2 as usize) { return u64::MAX; }
-            let tcb_cap =  { sched::task_mut_ref(tid).caps.get(a0 as usize) };
-            let sc_cap =  { sched::task_mut_ref(tid).caps.get(a1 as usize) };
-            let tcb_ok = tcb_cap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)).unwrap_or(false);
-            let sc_ok = sc_cap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)).unwrap_or(false);
-            if !tcb_ok || !sc_ok { return u64::MAX; }
-            let tcb_kind = tcb_cap.map(|c| c.kind);
-            let sc_kind = sc_cap.map(|c| c.kind);
-            match (tcb_kind, sc_kind) {
-                (Some(crate::cap::ObjKind::Tcb(tcb_id)), Some(crate::cap::ObjKind::SchedContext(sc_id))) => {
-                    if sched::bind_tcb_sc(tcb_id, sc_id, a2 as usize) { 0 } else { u64::MAX }
-                }
-                _ => u64::MAX,
-            }
-        }
-        OP_SELF => tid as u64,
-        OP_UNMAP_FRAME => {
-            // rdi = Frame cap slot. Unmap that physical frame from the caller's
-            // address space (VSpace map/unmap semantics) and return the number of
-            // mappings cleared.
-            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::Frame(fid) => {
-                        let cr3 =  { sched::task_mut_ref(tid).cr3 };
-                        if cr3 == 0 { return u64::MAX; }
-                        // Goes through vspace_unmap_in_root: drops frame refs and
-                        // performs the synchronous TLB shootdown (revocation must
-                        // be globally effective before returning).
-                        crate::object::vspace_unmap_in_root(cr3, fid)
-                    }
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_VSPACE_MAP => {
-            // a0 = VSpace cap slot, a1 = Frame cap slot, a2 = vaddr, a3 = rights
-            // (map::READ|WRITE|USER; 0 => READ|WRITE|USER). Maps the frame into the
-            // VSpace object's page tables through the VSpace cap (seL4 Page_Map).
-            // seL4 Page_Map: the requested mapping rights must be covered by the
-            // Frame capability's own rights (READ/WRITE); a read-only Frame cap
-            // cannot be mapped writable.
-            let fcap =  { sched::task_mut_ref(tid).caps.get(a1 as usize) };
-            let vcap =  { sched::task_mut_ref(tid).caps.get(a0 as usize) };
-            // seL4 Page_Map: the VSpace capability must carry WRITE (mapping
-            // modifies the address space) and READ (the mapping is usable).
-            if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
-                && c.rights.contains(crate::cap::Rights::READ)).unwrap_or(false) {
-                return u64::MAX;
-            }
-            let vk = vcap.map(|c| c.kind);
-            let fk = fcap.map(|c| c.kind);
-            match (vk, fk) {
-                (Some(crate::cap::ObjKind::VSpace(vid)), Some(crate::cap::ObjKind::Frame(fid))) => {
-                    let mut perms = a3;
-                    if perms == 0 { perms = crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER; }
-                    let cr = fcap.unwrap().rights;
-                    if (perms & crate::arch::map::READ) != 0 && !cr.contains(crate::cap::Rights::READ) {
-                        return u64::MAX;
-                    }
-                    if (perms & crate::arch::map::WRITE) != 0 && !cr.contains(crate::cap::Rights::WRITE) {
-                        return u64::MAX;
-                    }
-                    // A VSpace permission request always produces a user-accessible
-                    // mapping (cap rights are READ/WRITE/GRANT; USER is implied).
-                    perms |= crate::arch::map::USER;
-                    if crate::object::vspace_map_rights(vid, fid, a2, perms) { 0 } else { u64::MAX }
-                }
-                _ => u64::MAX,
-            }
-        }
-        OP_VSPACE_UNMAP => {
-            // seL4: mutating a VSpace requires WRITE on the VSpace capability.
-            let vcap =  { sched::task_mut_ref(tid).caps.get(a0 as usize) };
-            if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
-                && c.rights.contains(crate::cap::Rights::READ)).unwrap_or(false) {
-                return u64::MAX;
-            }
-            // a0 = VSpace cap slot, a1 = vaddr -> unmap that page (1/0).
-            let vk =  { sched::task_mut_ref(tid).caps.get(a0 as usize) }.map(|c| c.kind);
-            match vk {
-                Some(crate::cap::ObjKind::VSpace(vid)) => {
-                    if crate::object::vspace_unmap_va(vid, a1) { 1 } else { 0 }
-                }
-                _ => 0,
-            }
-        }
-        OP_VSPACE_PROTECT => {
-            // seL4: mutating a VSpace requires WRITE on the VSpace capability.
-            let vcap =  { sched::task_mut_ref(tid).caps.get(a0 as usize) };
-            if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
-                && c.rights.contains(crate::cap::Rights::READ)).unwrap_or(false) {
-                return u64::MAX;
-            }
-            // a0 = VSpace cap slot, a1 = vaddr, a2 = rights -> 1/0.
-            let vk =  { sched::task_mut_ref(tid).caps.get(a0 as usize) }.map(|c| c.kind);
-            match vk {
-                Some(crate::cap::ObjKind::VSpace(vid)) => {
-                    let mut perms = a2;
-                    if perms == 0 { perms = crate::arch::map::READ | crate::arch::map::USER; }
-                    // USER is implied: the mapping stays user-accessible; only
-                    // WRITE is toggled by the request.
-                    perms |= crate::arch::map::USER;
-                    if crate::object::vspace_protect(vid, a1, perms) { 1 } else { 0 }
-                }
-                _ => 0,
-            }
-        }
-        OP_VSPACE_SPLIT => {
-            // seL4: mutating a VSpace requires WRITE on the VSpace capability.
-            let vcap =  { sched::task_mut_ref(tid).caps.get(a0 as usize) };
-            if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
-                && c.rights.contains(crate::cap::Rights::READ)).unwrap_or(false) {
-                return u64::MAX;
-            }
-            // a0 = VSpace cap slot, a1 = vaddr inside a huge leaf -> 1/0.
-            let vk =  { sched::task_mut_ref(tid).caps.get(a0 as usize) }.map(|c| c.kind);
-            match vk {
-                Some(crate::cap::ObjKind::VSpace(vid)) => {
-                    if crate::object::vspace_split(vid, a1) { 1 } else { 0 }
-                }
-                _ => 0,
-            }
-        }
-        OP_VSPACE_UNMAP_FRAME => {
-            // a0 = VSpace cap slot, a1 = Frame cap slot -> unmap every mapping of
-            // that frame from the VSpace; returns count cleared. Goes through
-            // object::vspace_unmap so frame refs are dropped AND a synchronous
-            // TLB shootdown is performed (the old direct arch::unmap_frame_sized
-            // skipped both).
-            let vcap =  { sched::task_mut_ref(tid).caps.get(a0 as usize) };
-            if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
-                && c.rights.contains(crate::cap::Rights::READ)).unwrap_or(false) {
-                return u64::MAX;
-            }
-            let vk = vcap.map(|c| c.kind);
-            let fk =  { sched::task_mut_ref(tid).caps.get(a1 as usize) }.map(|c| c.kind);
-            match (vk, fk) {
-                (Some(crate::cap::ObjKind::VSpace(vid)), Some(crate::cap::ObjKind::Frame(fid))) => {
-                    crate::object::vspace_unmap(vid, fid)
-                }
-                _ => u64::MAX,
-            }
-        }
-        OP_VSPACE_MAP_RANGE => {
-            // a0 = VSpace cap slot (WRITE|READ), a1 = user ptr to u64 frame slots,
-            // a2 = start VA, a3 = rights, a4 = count (1..=64). Each Frame cap
-            // must cover the requested READ/WRITE (seL4 Page_Map: no
-            // amplification); the batch is validated up front and all-or-nothing.
-            let vcap =  { sched::task_mut_ref(tid).caps.get(a0 as usize) };
-            if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
-                && c.rights.contains(crate::cap::Rights::READ)).unwrap_or(false) {
-                return u64::MAX;
-            }
-            let vid = match vcap.map(|c| c.kind) {
-                Some(crate::cap::ObjKind::VSpace(vid)) => vid,
-                _ => return u64::MAX,
-            };
-            let count = a4 as usize;
-            if count == 0 || count > 64 { return u64::MAX; }
-            let mut slots = [0u64; 64];
-            if !read_user_words(tid, a1, count, &mut slots) { return u64::MAX; }
-            let mut perms = a3;
-            if perms == 0 {
-                perms = crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER;
-            }
-            perms |= crate::arch::map::USER;
-            let mut frames = [0u64; 64];
-            for i in 0..count {
-                let c = match  { sched::task_mut_ref(tid).caps.get(slots[i] as usize) } {
-                    Some(c) => c,
-                    None => return u64::MAX,
-                };
-                let fid = match c.kind {
-                    crate::cap::ObjKind::Frame(fid) => fid,
-                    _ => return u64::MAX,
-                };
-                if (perms & crate::arch::map::READ) != 0 && !c.rights.contains(crate::cap::Rights::READ) {
-                    return u64::MAX;
-                }
-                if (perms & crate::arch::map::WRITE) != 0 && !c.rights.contains(crate::cap::Rights::WRITE) {
-                    return u64::MAX;
-                }
-                frames[i] = fid;
-            }
-            let n = crate::object::vspace_map_range(vid, &frames[..count], a2, perms);
-            if n == count as u64 { n } else { u64::MAX }
-        }
-        OP_VSPACE_UNMAP_RANGE => {
-            // a0 = VSpace cap slot (WRITE|READ), a1 = start VA, a2 = count of
-            // consecutive 4 KiB pages. One synchronous shootdown for the range.
-            let vcap =  { sched::task_mut_ref(tid).caps.get(a0 as usize) };
-            if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
-                && c.rights.contains(crate::cap::Rights::READ)).unwrap_or(false) {
-                return u64::MAX;
-            }
-            let vid = match vcap.map(|c| c.kind) {
-                Some(crate::cap::ObjKind::VSpace(vid)) => vid,
-                _ => return u64::MAX,
-            };
-            crate::object::vspace_unmap_range(vid, a1, a2)
-        }
-        OP_VSPACE_PROTECT_RANGE => {
-            // a0 = VSpace cap slot (WRITE|READ), a1 = start VA, a2 = count,
-            // a3 = rights. One synchronous shootdown for the range.
-            let vcap =  { sched::task_mut_ref(tid).caps.get(a0 as usize) };
-            if !vcap.map(|c| c.rights.contains(crate::cap::Rights::WRITE)
-                && c.rights.contains(crate::cap::Rights::READ)).unwrap_or(false) {
-                return u64::MAX;
-            }
-            let vid = match vcap.map(|c| c.kind) {
-                Some(crate::cap::ObjKind::VSpace(vid)) => vid,
-                _ => return u64::MAX,
-            };
-            let mut perms = a3;
-            if perms == 0 { perms = crate::arch::map::READ | crate::arch::map::USER; }
-            perms |= crate::arch::map::USER;
-            crate::object::vspace_protect_range(vid, a1, a2, perms)
-        }
-        OP_VSPACE_PT_AT => {
-            // a0 = VSpace cap slot (READ), a1 = level (0=root..3=PT), a2 = vaddr
-            // -> physical PA of the page-table page at that level covering
-            // vaddr, or u64::MAX. Exposes the VSpace's lower page tables to
-            // ring 3 (VSpace/PageTable split).
-            let vid = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::VSpace(x) => x,
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            let root = match crate::object::vspace_root(vid) { Some(r) => r, None => return u64::MAX };
-            let level = a1;
-            if level > 3 { return u64::MAX; }
-            crate::arch::pt_table_at(root, level, a2).unwrap_or(u64::MAX)
-        }
-        OP_VSPACE_PT_CAP => {
-            // a0 = VSpace cap slot (READ), a1 = level (0..3), a2 = vaddr ->
-            // cap slot of a borrowed PageTable object for the existing table.
-            let vid = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::VSpace(x) => x,
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            let root = match crate::object::vspace_root(vid) { Some(r) => r, None => return u64::MAX };
-            let level = a1;
-            if level > 3 { return u64::MAX; }
-            let pa = match crate::arch::pt_table_at(root, level, a2) { Some(p) => p, None => return u64::MAX };
-            let ptid = match crate::object::create_pagetable_borrowed(pa, level) { Some(id) => id, None => return u64::MAX };
-            match  { sched::task_mut_ref(tid).caps.mint(
-                crate::cap::ObjKind::PageTable(ptid),
-                crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0) } {
-                Some(s) => s as u64,
-                None => { let _ = crate::object::destroy(ptid); u64::MAX }
-            }
-        }
-        OP_VSPACE_EXPLICIT => {
-            // a0 = VSpace cap (WRITE), a1 = 1 explicit / 0 implicit.
-            let vid = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::VSpace(x) => x,
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            if crate::object::vspace_set_explicit(vid, a1 != 0) { 0 } else { u64::MAX }
-        }
-        OP_VSPACE_ATTACH_PT => {
-            // a0 = VSpace cap (WRITE), a1 = level (1..3), a2 = vaddr, a3 = PageTable cap slot (READ).
-            let vid = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::VSpace(x) => x,
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            let root = match crate::object::vspace_root(vid) { Some(r) => r, None => return u64::MAX };
-            let child_pa = match  { sched::task_mut_ref(tid).caps.get(a3 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::PageTable(id) => match crate::object::pagetable_pa(id) { Some(pa) => pa, None => return u64::MAX },
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            let level = a1;
-            if level == 0 || level > 3 { return u64::MAX; }
-            if !crate::arch::attach_table(root, level, a2, child_pa) { return u64::MAX; }
-            // A page table installed into a VSpace is owned by it from now on:
-            // mark the PageTable object borrowed so destroying the cap cannot
-            // free a page the VSpace still references.
-            if let Some(c) =  { sched::task_mut_ref(tid).caps.get(a3 as usize) } {
-                if let crate::cap::ObjKind::PageTable(id) = c.kind {
-                    crate::object::mark_pagetable_borrowed(id);
-                }
-            }
-            0
-        }
-        OP_UNTYPED_REVOKE => {
-            // a0 = untyped cap slot (needs WRITE). Destroy every object retyped
-            // from this untyped and clear its bitmap pages; returns the count.
-            let slot = a0 as usize;
-            let uid = match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::Untyped(uid) => uid,
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            crate::object::untyped_revoke(uid) as u64
-        }
-        OP_UNTYPED_SPLIT => {
-            // rdi = parent untyped cap, rsi = offset, rdx = pages. Carve a child
-            // Untyped node (hierarchical retype); install its cap in the caller.
-            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::Untyped(uid) => {
-                        match crate::object::untyped_split(uid, a1, a2 as usize) {
-                            Some(child) => match  {
-                                sched::task_mut_ref(tid).caps.mint(
-                                    crate::cap::ObjKind::Untyped(child),
-                                    crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT,
-                                    0,
-                                )
-                            } {
-                                Some(s) => s as u64,
-                                None => u64::MAX,
-                            },
-                            None => u64::MAX,
-                        }
-                    }
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_RECVV_NB => {
-            // rdi = ep, rsi = out u64 array, rdx = want count, rcx = optional
-            // badge out ptr (0 = skip). Non-blocking.
-            let ep = a0;
-            let want = (a2 as usize).min(sched::MSG_WORDS);
-            let cr3 =  { sched::task_mut_ref(tid).cr3 };
-            if want > 0 {
-                if cr3 == 0 || a1 < crate::user::USER_BASE
-                    || crate::arch::probe_user_paddr(cr3, a1, true).is_none() { return u64::MAX; }
-            }
-            if a3 != 0 && (cr3 == 0 || a3 < crate::user::USER_BASE
-                || crate::arch::probe_user_paddr(cr3, a3, true).is_none()) { return u64::MAX; }
-            let mut m = sched::Msg::empty();
-            let n = sched::try_recv_words(tid, ep, &mut m, want);
-            if !write_user_words(tid, a1, &m.words, n) { return u64::MAX; }
-            // Only write the badge when a message was actually consumed (n > 0);
-            // otherwise leave the caller's out word untouched.
-            if n > 0 && a3 != 0 {
-                let b = [m.badge];
-                if !write_user_words(tid, a3, &b, 1) { return u64::MAX; }
-            }
-            n as u64
-        }
-        OP_VCPU_CREATE => {
-            // Pure mechanism: build a Vcpu object (VMXON/VMPTRLD + host return
-            // state). All guest policy is the caller's job via vmwrite below.
-            match crate::object::create_vcpu() {
-                Some(id) => {
-                    match  { sched::task_mut_ref(tid).caps.mint(
-                        crate::cap::ObjKind::Vcpu(id),
-                        crate::cap::Rights::READ | crate::cap::Rights::WRITE | crate::cap::Rights::GRANT, 0) } {
-                        Some(slot) => slot as u64,
-                        None => u64::MAX,
-                    }
-                }
-                None => u64::MAX,
-            }
-        }
-        OP_VCPU_VMWRITE => {
-            let slot = a0 as usize;
-            let field = a1 as u32;
-            let val = a2;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::WRITE) => match crate::object::vcpu_handle(id) {
-                        Some(h) if crate::vmm::vmwrite_field(h, field, val) => 0,
-                        _ => u64::MAX,
-                    },
-                    _ => u64::MAX,
-                },
-                None => u64::MAX,
-            }
-        }
-        OP_VCPU_VMREAD => {
-            let slot = a0 as usize;
-            let field = a1 as u32;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::READ) => match crate::object::vcpu_handle(id) {
-                        Some(h) => crate::vmm::vmread_field(h, field).unwrap_or(u64::MAX),
-                        None => u64::MAX,
-                    },
-                    _ => u64::MAX,
-                },
-                None => u64::MAX,
-            }
-        }
-        OP_VCPU_RUN => {
-            let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::WRITE) => match crate::object::vcpu_handle(id) {
-                        Some(h) => {
-                            // seL4 VCPU_SetTCB: the vCPU runs under its bound
-                            // TCB; only that TCB's task (or a caller holding
-                            // it) may run it. Unbound vCPUs run in the caller.
-                            let bound = crate::vmm::get_tcb(h).unwrap_or(0);
-                            if bound != 0 {
-                                let bt = crate::object::tcb_bound_tid(bound);
-                                if bt > 0 && (bt as usize) != tid && !may_control(tid, bt as usize) {
-                                    return u64::MAX;
-                                }
-                            }
-                            let opt = crate::vmm::run(h);
-                            if opt.is_none() { crate::serial::write_str("[mk]   RUN: run()=None\n"); }
-                            opt.unwrap_or(u64::MAX)
-                        }
-                        None => u64::MAX,
-                    },
-                    _ => u64::MAX,
-                },
-                None => u64::MAX,
-            }
-        }
-        OP_VCPU_FAULT_GPA => {
-            // a0 = Vcpu cap slot -> GPA of the last EPT violation (seL4
-            // VCPU_GET_FAULT_GPA). READ right required.
-            let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::READ) => {
-                        crate::object::vcpu_handle(id).and_then(|h| crate::vmm::fault_gpa(h)).unwrap_or(u64::MAX)
-                    }
-                    _ => u64::MAX,
-                },
-                None => u64::MAX,
-            }
-        }
-        OP_IOMMU_MAP => {
-            // a0 = Iommu cap slot (WRITE), a1 = IOVA, a2 = HPA, a3 = size
-            // (4096 or 2 MiB, 0 => 4096), a4 = perms bits (0 => RWX).
-            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return u64::MAX },
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            let size = if a3 == 0 { 4096u64 } else { a3 };
-            let perms = if a4 == 0 { 7u64 } else { a4 };
-            if crate::vmm::iommu_map(root, a1, a2, size, perms) { 0 } else { u64::MAX }
-        }
-        OP_IOMMU_UNMAP => {
-            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return u64::MAX },
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            if crate::vmm::iommu_unmap(root, a1) { 0 } else { u64::MAX }
-        }
-        OP_IOMMU_TRANSLATE => {
-            // a0 = Iommu cap slot (READ), a1 = IOVA -> HPA | perms<<56 or u64::MAX.
-            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return u64::MAX },
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            match crate::vmm::iommu_translate(root, a1) {
-                Some((hpa, perms)) => (hpa & 0x000f_ffff_ffff_ffff) | ((perms & 7) << 56),
-                None => u64::MAX,
-            }
-        }
-        OP_PT_SETLEVEL => {
-            // a0 = PageTable cap (WRITE), a1 = level (0..3). The level defines
-            // which bits of vaddr index the table (0=root .. 3=PT).
-            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::PageTable(id) => {
-                        if a1 > 3 { return u64::MAX; }
-                        if crate::object::pagetable_set_level(id, a1) { 0 } else { u64::MAX }
-                    }
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_PT_LEVEL => {
-            // a0 = PageTable cap slot: the level comes from the object's
-            // frame-size-encoded tag: we store the level in frame_size bits
-            // (0..3); default 3 (PT). Requires READ.
-            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::PageTable(id) => crate::object::pagetable_level(id).unwrap_or(u64::MAX),
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_PT_PHYS => {
-            match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::PageTable(id) => crate::object::pagetable_pa(id).unwrap_or(u64::MAX),
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_PT_MAP => {
-            // a0 = parent PageTable cap (WRITE), a1 = vaddr, a2 = child
-            // PageTable cap slot (READ), a3 = perms (bit0 write, bit1 user).
-            let (parent_pa, parent_level) = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::PageTable(id) => match (crate::object::pagetable_pa(id), crate::object::pagetable_level(id)) {
-                        (Some(pa), Some(l)) => (pa, l),
-                        _ => return u64::MAX,
-                    },
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            let child_pa = match  { sched::task_mut_ref(tid).caps.get(a2 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::PageTable(id) => match crate::object::pagetable_pa(id) { Some(pa) => pa, None => return u64::MAX },
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            if parent_level >= crate::pagetable::LEVEL_PT { return u64::MAX; }
-            let slot = match crate::pagetable::slot_index(parent_level, a1) { Some(s) => s, None => return u64::MAX };
-            if crate::pagetable::read_entry(parent_pa, slot) != 0 { return u64::MAX; }
-            let mut perms = 0u64;
-            if a3 & 1 != 0 { perms |= crate::pagetable::ENTRY_USER; } // write bit encoded by caller as 1=user,2=write? keep simple: bit0=user, bit1=write
-            let _ = perms;
-            let entry = crate::pagetable::table_entry(child_pa, (a3 & 1) << 2);
-            crate::pagetable::write_entry(parent_pa, slot, entry);
-            0
-        }
-        OP_PT_UNMAP => {
-            let (pa, level) = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::PageTable(id) => match (crate::object::pagetable_pa(id), crate::object::pagetable_level(id)) {
-                        (Some(pa), Some(l)) => (pa, l),
-                        _ => return u64::MAX,
-                    },
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            let slot = match crate::pagetable::slot_index(level, a1) { Some(s) => s, None => return u64::MAX };
-            let old = crate::pagetable::read_entry(pa, slot);
-            crate::pagetable::write_entry(pa, slot, 0);
-            if old != 0 { 1 } else { 0 }
-        }
-        OP_PT_ENTRY => {
-            let (pa, level) = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::PageTable(id) => match (crate::object::pagetable_pa(id), crate::object::pagetable_level(id)) {
-                        (Some(pa), Some(l)) => (pa, l),
-                        _ => return u64::MAX,
-                    },
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            let slot = match crate::pagetable::slot_index(level, a1) { Some(s) => s, None => return u64::MAX };
-            crate::pagetable::read_entry(pa, slot)
-        }
-        OP_PT_INSTALL => {
-            // a0 = PageTable cap (WRITE, level 3), a1 = vaddr, a2 = Frame cap slot.
-            let (pa, level) = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::PageTable(id) => match (crate::object::pagetable_pa(id), crate::object::pagetable_level(id)) {
-                        (Some(pa), Some(l)) => (pa, l),
-                        _ => return u64::MAX,
-                    },
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            if level != crate::pagetable::LEVEL_PT { return u64::MAX; }
-            let (phys, rights) = match  { sched::task_mut_ref(tid).caps.get(a2 as usize) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::Frame(id) => match crate::object::frame_info(id) {
-                        Some(p) => (p, c.rights),
-                        None => return u64::MAX,
-                    },
-                    _ => return u64::MAX,
-                },
-                None => return u64::MAX,
-            };
-            let slot = match crate::pagetable::slot_index(level, a1) { Some(s) => s, None => return u64::MAX };
-            if crate::pagetable::read_entry(pa, slot) != 0 { return u64::MAX; }
-            let mut perms = crate::pagetable::ENTRY_USER | crate::pagetable::ENTRY_NX;
-            if rights.contains(crate::cap::Rights::WRITE) { perms |= crate::pagetable::ENTRY_WRITE; }
-            crate::pagetable::write_entry(pa, slot, crate::pagetable::leaf_entry(phys, perms));
-            0
-        }
-        OP_IOMMU_ATTACH => {
-            // a0 = Iommu cap slot (WRITE), a1 = PCI requester id. Builds the
-            // VT-d root/context entries pointing at this domain's second-level
-            // page table (seL4 IOMMU/DMA-domain attach).
-            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return u64::MAX },
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            if crate::vmm::iommu_attach(root, a1 as u16) { 0 } else { u64::MAX }
-        }
-        OP_IOMMU_CONTEXT => {
-            // a0 = Iommu cap slot (READ), a1 = requester id -> encoded context
-            // entry or u64::MAX when the bus/context entry is absent.
-            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return u64::MAX },
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            match crate::vmm::iommu_context(root, a1 as u16) {
-                Some((present, s2, aw)) => (if present { 1u64 } else { 0 }) | (s2 << 1) | (aw << 57),
-                None => u64::MAX,
-            }
-        }
-        OP_IOMMU_PLATFORM => {
-            // a0 = Iommu cap slot (WRITE), a1 = optional unit MMIO base override
-            // (0 = platform DT/ACPI node). Programs the remapping unit with this
-            // domain's root/stream/context table. Returns 1 if a unit was
-            // programmed, 0 when no unit exists, u64::MAX on a bad cap.
-            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::Iommu(x) => match crate::object::iommu_root(x) { Some(r) => r, None => return u64::MAX },
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            if crate::vmm::iommu_platform_attach_at(root, a1) { 1 } else { 0 }
-        }
-        OP_VCPU_SET_EPT => {
-            // a0 = Vcpu cap slot (WRITE), a1 = Ept cap slot (READ). seL4
-            // VCPU_SetEPTP: the kernel programs EPTP from a validated Ept object
-            // (the VMM never writes EPTP itself).
-            let vid = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::Vcpu(x) => x,
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            let eid = match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::Ept(x) => x,
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            let ept_root = match crate::object::ept_root(eid) { Some(r) => r, None => return u64::MAX };
-            let vh = match crate::object::vcpu_handle(vid) { Some(h) => h, None => return u64::MAX };
-            if crate::vmm::set_eptp(vh, ept_root) { 0 } else { u64::MAX }
-        }
-        OP_VCPU_GET_EPT => {
-            let vid = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::Vcpu(x) => x,
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            crate::object::vcpu_handle(vid)
-                .and_then(|h| crate::vmm::get_eptp(h))
-                .unwrap_or(u64::MAX)
-        }
-        OP_EPT_MAP => {
-            // a0 = Ept cap slot (WRITE), a1 = gpa, a2 = hpa, a3 = size
-            // (4096 or 2 MiB), a4 = perms bucket (bit0=R, bit1=W, bit2=X; 0 = RWX).
-            // seL4 EPT_Map: kernel allocates the lower tables, validates
-            // alignment and replaces nothing.
-            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::Ept(x) => match crate::object::ept_root(x) { Some(r) => r, None => return u64::MAX },
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            let size = if a3 == 0 { 4096u64 } else { a3 };
-            let perms = if a4 == 0 { 7u64 } else { a4 };
-            if crate::vmm::ept_map(root, a1, a2, size, perms) { 0 } else { u64::MAX }
-        }
-        OP_EPT_UNMAP => {
-            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::Ept(x) => match crate::object::ept_root(x) { Some(r) => r, None => return u64::MAX },
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            if crate::vmm::ept_unmap(root, a1) { 0 } else { u64::MAX }
-        }
-        OP_EPT_TRANSLATE => {
-            // a0 = Ept cap slot (READ), a1 = gpa -> HPA | (perms << 56), or
-            // u64::MAX when unmapped.
-            let root = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::Ept(x) => match crate::object::ept_root(x) { Some(r) => r, None => return u64::MAX },
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            match crate::vmm::ept_translate(root, a1) {
-                Some((hpa, perms)) => (hpa & 0x000f_ffff_ffff_ffff) | ((perms & 7) << 56),
-                None => u64::MAX,
-            }
-        }
-        OP_VCPU_SET_TCB => {
-            // a0 = Vcpu cap slot (WRITE), a1 = caller's Tcb cap slot (or
-            // u64::MAX to unbind). seL4 VCPU_SetTCB: the vCPU runs under the
-            // bound TCB; a task that does not own the bound TCB cannot run it.
-            let slot = a0 as usize;
-            let vid = match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::Vcpu(x) => x,
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            let tcb_id = if a1 == u64::MAX { 0 } else {
-                match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
-                    Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                        crate::cap::ObjKind::Tcb(x) => x,
-                        _ => return u64::MAX,
-                    },
-                    _ => return u64::MAX,
-                }
-            };
-            match crate::object::vcpu_handle(vid) {
-                Some(h) if crate::vmm::set_tcb(h, tcb_id) => 0,
-                _ => u64::MAX,
-            }
-        }
-        OP_VCPU_GET_TCB => {
-            let slot = a0 as usize;
-            let vid = match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::READ) => match c.kind {
-                    crate::cap::ObjKind::Vcpu(x) => x,
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            match crate::object::vcpu_handle(vid).and_then(|h| crate::vmm::get_tcb(h)) {
-                Some(0) => u64::MAX, // unbound
-                Some(t) => t,
-                None => u64::MAX,
-            }
-        }
-        OP_VCPU_INJECT_IRQ => {
-            // a0 = Vcpu cap slot (WRITE), a1 = vector (0 clears the pending
-            // injection). seL4 VCPU_InjectIRQ equivalent.
-            let slot = a0 as usize;
-            let vid = match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::Vcpu(x) => x,
-                    _ => return u64::MAX,
-                },
-                _ => return u64::MAX,
-            };
-            match crate::object::vcpu_handle(vid) {
-                Some(h) if crate::vmm::inject_irq(h, a1 as u8) => 0,
-                _ => u64::MAX,
-            }
-        }
-        OP_VCPU_EXITINFO => {
-            let slot = a0 as usize;
-            let which = a1;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::READ) => match crate::object::vcpu_handle(id) {
-                        Some(h) => if which == 1 {
-                            crate::vmm::exit_reason(h).unwrap_or(u64::MAX)
-                        } else if which == 5 {
-                            crate::vmm::host_cr3(h).unwrap_or(u64::MAX)
-                        } else if which == 6 {
-                            crate::vmm::guest_rax(h).unwrap_or(u64::MAX)
-                        } else if which == 7 {
-                            crate::vmm::io_qual(h).unwrap_or(u64::MAX)
-                        } else if which == 8 {
-                            crate::vmm::guest_rbx(h).unwrap_or(u64::MAX)
-                        } else if which == 9 {
-                            crate::vmm::guest_rcx(h).unwrap_or(u64::MAX)
-                        } else if which == 10 {
-                            crate::vmm::guest_rdx(h).unwrap_or(u64::MAX)
-                        } else if which == 11 {
-                            crate::vmm::guest_rsi(h).unwrap_or(u64::MAX)
-                        } else if which == 12 {
-                            crate::vmm::guest_rdi(h).unwrap_or(u64::MAX)
-                        } else if which == 13 {
-                            crate::vmm::guest_rbp(h).unwrap_or(u64::MAX)
-                        } else if which == 20 {
-                            crate::vmm::guest_r8(h).unwrap_or(u64::MAX)
-                        } else if which == 21 {
-                            crate::vmm::guest_r9(h).unwrap_or(u64::MAX)
-                        } else if which == 22 {
-                            crate::vmm::guest_r10(h).unwrap_or(u64::MAX)
-                        } else if which == 23 {
-                            crate::vmm::guest_r11(h).unwrap_or(u64::MAX)
-                        } else if which == 24 {
-                            crate::vmm::guest_r12(h).unwrap_or(u64::MAX)
-                        } else if which == 25 {
-                            crate::vmm::guest_r13(h).unwrap_or(u64::MAX)
-                        } else if which == 30 {
-                            crate::vmm::last_cr2(h).unwrap_or(u64::MAX)
-                        } else if which == 31 {
-                            crate::vmm::last_pgs(h).unwrap_or(u64::MAX)
-                        } else if which == 32 {
-                            crate::vmm::last_pkgs(h).unwrap_or(u64::MAX)
-                        } else {
-                            crate::vmm::exit_qual(h).unwrap_or(u64::MAX)
-                        },
-                        None => u64::MAX,
-                    },
-                    _ => u64::MAX,
-                },
-                None => u64::MAX,
-            }
-        }
-        OP_VCPU_CAPMSR => {            // Read-only VMX capability MSRs (IA32_VMX_*). These encode which
-            // control bits the CPU supports; the userland VMM needs them to pick
-            // valid execution controls. Pure read mechanism — no policy.
-            let slot = a0 as usize;
-            let msr = a1 as u32;
-            let is_cap = matches!(msr, 0x480..=0x490);
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) if is_cap => match c.kind {
-                    crate::cap::ObjKind::Vcpu(_) if c.rights.contains(crate::cap::Rights::READ) => crate::vmm::cap_msr(msr),
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_VCPU_SETESI => {
-            let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::WRITE) => match crate::object::vcpu_handle(id) {
-                        Some(h) => { crate::vmm::set_guest_esi(h, a1); 0 }
-                        None => u64::MAX,
-                    },
-                    _ => u64::MAX,
-                },
-                None => u64::MAX,
-            }
-        }
-        OP_VCPU_GETGPR => {
-            let slot = a0 as usize;
-            let idx = a1;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::READ) => match crate::object::vcpu_handle(id) {
-                        Some(h) => crate::vmm::guest_gpr(h, idx).unwrap_or(u64::MAX),
-                        None => u64::MAX,
-                    },
-                    _ => u64::MAX,
-                },
-                None => u64::MAX,
-            }
-        }
-        OP_VCPU_SETGPR => {
-            let slot = a0 as usize;
-            let idx = a1;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::WRITE) => match crate::object::vcpu_handle(id) {
-                        Some(h) => { crate::vmm::set_guest_gpr(h, idx, a2); 0 }
-                        None => u64::MAX,
-                    },
-                    _ => u64::MAX,
-                },
-                None => u64::MAX,
-            }
-        }
-        OP_MSR => {
-            // Host MSR mechanism. rdi=0 => read (rsi=msr); rdi=1 => write (rsi=msr,
-            // rdx=value).
-            //
-            // Reads go through vmm::msr_read, which only services an allowlist of
-            // architectural MSRs (others read as 0), so a read cannot #GP the host.
-            //
-            // Writes are a ring-0 privilege: an arbitrary wrmsr (LSTAR/EFER/
-            // APIC_BASE/...) would let any task hijack the kernel or wedge a CPU.
-            // The only legitimate writer is a ring-3 VMM emulating guest MSR
-            // writes (the syscall/segment-base MSRs of a Vcpu it owns), so a write
-            // requires:
-            //   (1) the caller holds a WRITE capability to a Vcpu object, and
-            //   (2) the MSR is in the guest-emulation allowlist (STAR/LSTAR/CSTAR/
-            //       FMASK and FS_BASE/GS_BASE/KERNEL_GS_BASE).
-            let msr = a1 as u32;
-            // Write value: explicit third argument (a2) when supplied, else the
-            // packed msr|value<<32 form used by easyrt msr_write.
-            let val = if a2 != 0 { a2 } else { a1 >> 32 };
-            if a0 == 1 {
-                let allowed = matches!(msr,
-                    0xc0000081..=0xc0000084 | 0xc0000100..=0xc0000103);
-                let has_vcpu = {
-                    let caps = & { sched::task_mut_ref(tid) }.caps;
-                    let cap = caps.capacity();
-                    let mut found = false;
-                    for slot in 0..cap {
-                        if let Some(c) = caps.get(slot) {
-                            if c.rights.contains(crate::cap::Rights::WRITE) {
-                                if let crate::cap::ObjKind::Vcpu(_) = c.kind { found = true; break; }
-                            }
-                        }
-                    }
-                    found
-                };
-                if !allowed || !has_vcpu { return u64::MAX; }
-                crate::vmm::msr_write(msr, val);
-                0
-            } else {
-                crate::vmm::msr_read(msr)
-            }
-        }
-        OP_VCPU_TRAPIO => {
-            let slot = a0 as usize;
-            let port = a1 as u16;
-            let trap = a2 != 0;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::WRITE) => match crate::object::vcpu_handle(id) {
-                        Some(h) => { crate::vmm::trap_io(h, port, trap); 0 }
-                        None => u64::MAX,
-                    },
-                    _ => u64::MAX,
-                },
-                None => u64::MAX,
-            }
-        }
-        OP_THREAD_CREATE => {
-            // rdi = entry, rsi = user stack top, rdx = arg (passed in a register to
-            // the new thread's start). Creates a TCB that SHARES the caller's CR3
-            // (seL4 VSpace sharing): memory is common to both threads. Returns tid.
-            match sched::thread_create(tid, a0, a1, a2) {
-                Some(c) => c as u64,
-                None => u64::MAX,
-            }
-        }
-        OP_THREAD_PARK => {
-            sched::park_self();
-            0
-        }
-        OP_THREAD_UNPARK => {
-            // Issue #5: only unpark a thread you own.
-            if !may_control(tid, a0 as usize) { u64::MAX }
-            else if sched::unpark_task(a0 as usize) { 0 } else { u64::MAX }
-        }
-        OP_VCPU_MSR_PASSTHRU => {
-            let slot = a0 as usize;
-            let msr = a1 as u32;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::WRITE) => match crate::object::vcpu_handle(id) {
-                        Some(h) => { crate::vmm::msr_passthrough(h, msr); 0 }
-                        None => u64::MAX,
-                    },
-                    _ => u64::MAX,
-                },
-                None => u64::MAX,
-            }
-        }
-        OP_VCPU_SETMSRSHADOW => {
-            let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::Vcpu(id) if c.rights.contains(crate::cap::Rights::WRITE) => match crate::object::vcpu_handle(id) {
-                        Some(h) => { crate::vmm::set_guest_msr_shadow(h, a1 as u32, a2); 0 }
-                        None => u64::MAX,
-                    },
-                    _ => u64::MAX,
-                },
-                None => u64::MAX,
-            }
-        }
-        OP_CALL_TIMEOUT => {
-            // rdi = send_ep, rsi = reply_ep, rdx = word, r10 = timeout ticks.
-            // Returns the reply word, or u64::MAX if the peer died / the deadline
-            // elapsed; SYS_CALL_STATUS then says which (liveness).
-            let mut m = sched::Msg::empty();
-            m.words[0] = a2;
-            m.len = 1;
-            sched::call_expect_timeout(tid, a0, a1, m, 1, a3)
-        }
-        OP_CALL_STATUS => sched::call_status_of(tid) as u64,
-        OP_TASK_ALIVE => {
-            // Liveness probe for a session peer: alive iff the task exists and is
-            // not dead/unused/faulted-parked. Lets a server reap a session whose
-            // client died without sending CLOSE (no leaked session slots).
-            let t = a0 as usize;
-            let alive = t != 0
-                && t < sched::MAX_TASKS
-                && {
-                    let st = sched::task_ref(t).state;
-                    st != sched::ST_DEAD && st != sched::ST_UNUSED
-                };
-            if alive { 1 } else { 0 }
-        }
-        OP_NOTIFY_TRY => {
-            // Non-blocking notification consume: take the pending bits of the
-            // Notification cap in slot rdi (0 if none). Lets a supervisor poll in
-            // its own loop without blocking on a single notification.
-            let slot = a0 as usize;
-            match  { sched::task_mut_ref(tid).caps.get(slot) } {
-                Some(c) => match c.kind {
-                    crate::cap::ObjKind::Notification(id)
-                        if c.rights.contains(crate::cap::Rights::READ)
-                            || c.rights.contains(crate::cap::Rights::WRITE)
-                            || c.rights.contains(crate::cap::Rights::SEND)
-                            || c.rights.contains(crate::cap::Rights::GRANT) =>
-                    {
-                        crate::object::try_consume(id).unwrap_or(0)
+            let t = sched::task_mut(tid);
+            regs::set(&mut t.regs, regs::CAP_REG, out);
+            return scno;
+        }
+        SYS_DEBUG_GET_THREAD_AFFINITY => {
+            let out = match cspace::lookup_cap(tid, cptr) {
+                Ok((cap, _)) => match cap.kind {
+                    ObjKind::Tcb(id) => {
+                        let bound = object::tcb_bound_tid(id);
+                        if bound > 0 && (bound as usize) < sched::task_count() {
+                            sched::task_ref(bound as usize).pref_cpu as u64
+                        } else { 0 }
                     }
                     _ => 0,
                 },
-                None => 0,
-            }
-        }
-        OP_TASK_STATE => {
-            // Raw task state (for supervisors to tell FAULTED from DEAD).
-            let t = a0 as usize;
-            if t < sched::MAX_TASKS { sched::task_ref(t).state as u64 } else { 0 }
-        }
-        OP_SPAWN_SUSPEND => {
-            // Like TCB_M_SPAWN but the child is left STOPPED (not runnable): the
-            // spawner wires its caps, then releases it with TCB_M_TASK_START.
-            let ptr = a0 as *const u8;
-            let len = a1 as usize;
-            if len == 0 || len > 8 * 1024 * 1024 {
-                u64::MAX
-            } else {
-                let _ = ptr;
-                match copy_user_into(tid, a0, len) {
-                    Some(buf) => match sched::spawn_child_suspended(tid, &buf) {
-                        Some(c) => c as u64,
-                        None => u64::MAX,
-                    },
-                    None => u64::MAX,
-                }
-            }
-        }
-        OP_TASK_START => {
-            // Ownership gate (issue #5 pattern): only the spawner/parent (or the
-            // task itself) may release a suspended task. Without this any task
-            // could start any other zone's suspended task.
-            if !may_control(tid, a0 as usize) { 0 }
-            else if sched::start_task(a0 as usize) { 1 } else { 0 }
-        }
-        OP_TCB_CREATE => {
-            // a0 = VSpace cap slot, a1 = entry, a2 = stack top, a3 = arg.
-            // Create a user task running in that VSpace (seL4 TCB+VSpace model: a
-            // user-space loader builds the VSpace from Frames, then creates a TCB
-            // bound to it). The caller owns the task (parent = caller).
-            let vs = match  { sched::task_mut_ref(tid).caps.get(a0 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::VSpace(vid) => Some(vid),
-                    _ => None,
-                },
-                _ => None,
+                Err(_) => 0,
             };
-            match vs.and_then(|vid| crate::object::vspace_root(vid)) {
-                Some(root) => match sched::create_task_in_space(tid, root, a1, a2, a3) {
-                    Some(c) => c as u64,
-                    None => u64::MAX,
-                },
-                None => u64::MAX,
-            }
+            let t = sched::task_mut(tid);
+            regs::set(&mut t.regs, regs::CAP_REG, out);
+            return scno;
         }
-        OP_TCB_SET_DELEGATE => {
-            // a0 = tid, a1 = 0/1: enable (or clear) syscall delegation. When on,
-            // the task's syscalls are saved into its TCB register context and
-            // delivered to its fault endpoint as kind-3 fault messages.
-            let target = a0 as usize;
-            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) { return u64::MAX; }
-            if sched::set_delegating(target, a1 != 0) { 0 } else { u64::MAX }
-        }
-        OP_TCB_SET_TLS => {
-            // a0 = tid, a1 = TLS base (x86 FS_BASE / aarch64 TPIDR_EL0 / riscv tp).
-            let target = a0 as usize;
-            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) { return u64::MAX; }
-            sched::set_tls_base(target, a1);
-            0
-        }
-        OP_TCB_RESUME => {
-            // a0 = tid: resume a task parked in a delegated syscall or fault.
-            // Allowed for the owner (may_control) or the fault-endpoint handler
-            // holding the task's reply capability.
-            let target = a0 as usize;
-            let is_handler = target != 0 && target < sched::MAX_TASKS
-                && sched::task_ref(target).call_server == tid as i16
-                && sched::task_ref(target).faulting;
-            if !is_handler && !may_control(tid, target) { return 0; }
-            if sched::resume_task(target) { 1 } else { 0 }
-        }
-        OP_TCB_SET_SPACE => {
-            // a0 = tid, a1 = VSpace cap slot: switch a task's address space.
-            let target = a0 as usize;
-            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) { return u64::MAX; }
-            match  { sched::task_mut_ref(tid).caps.get(a1 as usize) } {
-                Some(c) if c.rights.contains(crate::cap::Rights::WRITE) => match c.kind {
-                    crate::cap::ObjKind::VSpace(vid) => match crate::object::vspace_root(vid) {
-                        Some(root) => { sched::set_task_space(target, root); 0 }
-                        None => u64::MAX,
-                    },
-                    _ => u64::MAX,
-                },
-                _ => u64::MAX,
-            }
-        }
-        OP_TCB_READ_REGS => {
-            // a0 = tid, a1 = caller out ptr, a2 = count (<= TRAP_WORDS).
-            // Reads the task's TCB register context (seL4 TCB.ReadRegisters).
-            let target = a0 as usize;
-            if !may_control(tid, target) && !fault_handler_for(tid, target) { return u64::MAX; }
-            let n = core::cmp::min(a2 as usize, crate::arch::TRAP_WORDS);
-            if n == 0 { return 0; }
-            match sched::delegated_frame(target) {
-                Some(w) => {
-                    if !write_user_words(tid, a1, &w, n) { return u64::MAX; }
-                    n as u64
+        SYS_DEBUG_NAME_THREAD => {
+            // seL4 handleDebugNameThread: cap is a TCB cap; the name string is
+            // in the IPC buffer (length from msgInfo). Record it on the TCB.
+            if let Ok((cap, _)) = cspace::lookup_cap(tid, cptr) {
+                if let ObjKind::Tcb(id) = cap.kind {
+                    let len = (a.length as usize).min(15);
+                    let mut buf = [0u8; 16];
+                    let t = sched::task_ref(tid);
+                    for i in 0..len {
+                        buf[i] = if i < regs::MSG_REGS.len() {
+                            ((regs::get_mr(&t.regs, i) >> 0) & 0xff) as u8
+                        } else if ipc_buf::has(t) {
+                            (ipc_buf::read(t, IPC_W_MSG + i) & 0xff) as u8
+                        } else { 0 };
+                    }
+                    object::tcb_set_name(id, &buf, len);
                 }
-                None => u64::MAX,
             }
+            return scno;
         }
-        OP_TCB_WRITE_REGS => {
-            // a0 = tid, a1 = caller in ptr, a2 = count (<= TRAP_WORDS).
-            let target = a0 as usize;
-            if !may_control(tid, target) && !fault_handler_for(tid, target) { return u64::MAX; }
-            let n = core::cmp::min(a2 as usize, crate::arch::TRAP_WORDS);
-            if n == 0 { return 0; }
-            let mut w = [0u64; crate::arch::TRAP_WORDS];
-            if !read_user_words(tid, a1, n, &mut w) { return u64::MAX; }
-            if sched::write_delegated_frame(target, &w, n) { n as u64 } else { u64::MAX }
+        SYS_DEBUG_DUMP_SCHEDULER => {
+            // seL4 DebugDumpScheduler (CONFIG_PRINTING): report runnable TCBs.
+            crate::serial::write_str("[mk] scheduler dump: tasks=");
+            crate::serial::write_u32(sched::task_count() as u32);
+            crate::serial::write_str("\n");
+            return scno;
         }
-        OP_TCB_GET_TLS => {
-            let target = a0 as usize;
-            if !may_control(tid, target) { return u64::MAX; }
-            sched::get_tls_base(target).unwrap_or(u64::MAX)
+        SYS_DEBUG_SNAPSHOT => { return scno; }
+        SYS_SET_TLS_BASE => {
+            let t = sched::task_mut(tid);
+            t.tls_base = cptr;
+            crate::arch::set_hw_tls_base(cptr);
+            return scno;
         }
-        OP_TCB_TASK_EXIT_CODE => {
-            let target = a0 as usize;
-            if target == 0 || target >= sched::MAX_TASKS || !may_control(tid, target) {
-                return u64::MAX;
-            }
-            // A full u64::MAX is also the "not available" sentinel: report a
-            // recorded -1 exit code as u64::MAX (indistinguishable, same value).
-            sched::task_exit_code_opt(target).unwrap_or(u64::MAX)
-        }
-        n => {
-            serial::write_str("[mk]   unknown op ");
-            serial::write_u32(n as u32);
-            serial::write_str("\n");
-            u64::MAX
+        _ => {}
+    }
+    // seL4 x86 fastpath (c_traps.c): SysVMEnter (-32) is intercepted only when
+    // the current thread has a TCB with a bound VCPU object; otherwise it falls
+    // through to the unknown-syscall fault path.
+    if sys == SYS_VM_ENTER {
+        let vc = sched::task_ref(tid).vcpu_obj;
+        if vc != 0 {
+            handle_vm_enter(tid, vc);
+            return scno;
         }
     }
+    if sys < SYSCALL_MIN || sys > SYSCALL_MAX {
+        handle_unknown_syscall(tid, scno);
+        sched::schedule();
+        return scno;
+    }
+    match sys {
+        SYS_CALL => {
+            handle_invocation(&a, true, true, true, false);
+        }
+        SYS_SEND => { handle_invocation(&a, false, true, false, false); }
+        SYS_NBSEND => { handle_invocation(&a, false, false, false, false); }
+        SYS_RECV => { handle_recv(tid, true, true); }
+        SYS_WAIT => { handle_recv(tid, true, false); }
+        SYS_NB_RECV => { handle_recv(tid, false, true); }
+        SYS_NB_WAIT => { handle_recv(tid, false, false); }
+        SYS_REPLY_RECV => {
+            let ra = Args { cptr: reply_cptr, ..a };
+            handle_invocation(&ra, false, false, true, true);
+            if sched::task_ref(tid).fault.ty == FAULT_NULL {
+                handle_recv(tid, true, true);
+            }
+        }
+        SYS_NBSEND_RECV => {
+            let da = Args { cptr: nbsend_recv_dest, ..a };
+            handle_invocation(&da, false, false, true, true);
+            if sched::task_ref(tid).fault.ty == FAULT_NULL {
+                handle_recv(tid, true, true);
+            }
+        }
+        SYS_NBSEND_WAIT => {
+            let ra = Args { cptr: reply_cptr, ..a };
+            handle_invocation(&ra, false, false, true, true);
+            if sched::task_ref(tid).fault.ty == FAULT_NULL {
+                handle_recv(tid, true, false);
+            }
+        }
+        SYS_YIELD => { handle_yield(tid); }
+        _ => { handle_unknown_syscall(tid, scno); }
+    }
+    let st = sched::task_ref(tid).state;
+    if st == sched::ST_BLOCKED || st == sched::ST_DEAD || st == sched::ST_INACTIVE || st == sched::ST_SUSPENDED {
+        sched::schedule();
+    }
+    scno
+}
+
+/// libsel4/arch_include/x86/sel4/arch/vmenter.h
+const SEL4_VMENTER_RESULT_FAULT: u64 = 1;
+const SEL4_VMENTER_RESULT_NOTIF: u64 = 0;
+
+fn cap_type_word(k: ObjKind) -> u64 {
+    match k {
+        ObjKind::Empty => 0,                    // null_cap
+        ObjKind::Untyped(_) => 2,               // untyped_cap
+        ObjKind::Endpoint(_) => 4,              // endpoint_cap
+        ObjKind::Notification(_) => 6,          // notification_cap
+        ObjKind::Reply(_) => 8,                 // reply_cap
+        ObjKind::CNode(_) => 10,                // cnode_cap
+        ObjKind::Tcb(_) => 12,                  // thread_cap
+        ObjKind::IrqControl => 14,              // irq_control_cap
+        ObjKind::IrqHandler(_) => 16,           // irq_handler_cap
+        ObjKind::Domain => 20,                  // domain_cap
+        ObjKind::SchedContext(_, _) => 22,      // sched_context_cap (MCS)
+        ObjKind::SchedControl(_) => 24,         // sched_control_cap (MCS)
+        ObjKind::AsidControl => 11,             // asid_control_cap
+        ObjKind::AsidPool(_) => 13,             // asid_pool_cap
+        ObjKind::Frame(_) => 1,                 // frame_cap
+        ObjKind::PageTable(pt_id) => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                // seL4 x86: PT=3, PD=5, PDPT=7 (level 3/2/1).
+                match object::pagetable_level(pt_id).unwrap_or(3) {
+                    1 => 7,
+                    2 => 5,
+                    _ => 3,
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            { let _ = pt_id; 3 } // page_table_cap
+        }
+        #[cfg(target_arch = "x86_64")]
+        ObjKind::VSpace(_) => 9,                // pml4_cap
+        #[cfg(target_arch = "aarch64")]
+        ObjKind::VSpace(_) => 9,                // vspace_cap
+        #[cfg(target_arch = "riscv64")]
+        ObjKind::VSpace(_) => 3,                // riscv has no separate vspace cap
+        #[cfg(target_arch = "x86_64")]
+        ObjKind::Vcpu(_) => 21,                 // vcpu_cap
+        #[cfg(target_arch = "aarch64")]
+        ObjKind::Vcpu(_) => 15,                 // vcpu_cap (riscv has none)
+        #[cfg(target_arch = "riscv64")]
+        ObjKind::Vcpu(_) => 0,                  // seL4 riscv has no vcpu cap type
+        ObjKind::EptPml4(_) => 29,              // ept_pml4_cap
+        ObjKind::EptPdpt(_) => 27,              // ept_pdpt_cap
+        ObjKind::EptPd(_) => 25,                // ept_pd_cap
+        ObjKind::EptPt(_) => 23,                // ept_pt_cap
+        ObjKind::IoPortControl => 31,           // io_port_control_cap
+        ObjKind::IoPort(_) => 19,               // io_port_cap
+        ObjKind::IoPageTable(_) => 17,          // io_page_table_cap
+        ObjKind::IOSpace(_) => 15,              // io_space_cap
+        ObjKind::Zombie(_) => 18,               // zombie_cap
+    }
+}
+
+fn handle_yield(tid: usize) {
+    // seL4 MCS handleYield: chargeBudget(head.rAmount) consumes the current
+    // refill (sporadic) or keeps a round-robin thread runnable; the scheduler
+    // then picks the next thread (the yielder goes to the back of the queue).
+    sched::yield_budget(tid);
+    sched::schedule();
+}
+
+/// seL4 `SysVMEnter` (x86 VTX): enter the guest bound to the current thread's
+/// VCPU, then copy the exit information into the message registers per
+/// libsel4/arch/x86/sel4/arch/vmenter.h.
+fn handle_vm_enter(tid: usize, vcpu_obj: u64) {
+    let h = match object::vcpu_handle(vcpu_obj) { Some(h) => h, _ => {
+        // No VCPU (VTX unavailable): treat as an unknown syscall.
+        handle_unknown_syscall(tid, SYS_VM_ENTER as u64);
+        return;
+    }};
+    // seL4 c_traps.c slowpath: vcpu_update_state_sysvmenter reads MR0..MR2.
+    let eip = get_arg(tid, 0);
+    let ppc = get_arg(tid, 1);
+    let int_info = get_arg(tid, 2);
+    crate::vmm::prepare_vmenter(h, eip, ppc, int_info);
+
+    // seL4: a pending bound-notification signal is returned BEFORE entering the
+    // guest (result NOTIF, msgInfo = 0, badge = notification badge, MR0..2 kept).
+    let tcb_id = sched::task_ref(tid).tcb_obj;
+    let bound = if tcb_id != 0 { object::tcb_bound_ntfn(tcb_id) } else { 0 };
+    if bound != 0 && object::notification_state(bound) == object::NTFN_ACTIVE {
+        let t = sched::task_mut(tid);
+        let badge = object::notification_take_active(bound).unwrap_or(0);
+        regs::set(&mut t.regs, regs::BADGE_REG, badge);
+        regs::set_mr(&mut t.regs, 0, eip);
+        regs::set_mr(&mut t.regs, 1, ppc);
+        regs::set_mr(&mut t.regs, 2, int_info);
+        regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(SEL4_VMENTER_RESULT_NOTIF, 0, 0, 3));
+        t.state = sched::ST_RUNNABLE;
+        return;
+    }
+
+    let r = crate::vmm::run(h);
+    let t = sched::task_mut(tid);
+    let vmfail = matches!(r, None) || r == Some(crate::vmm::VMFAIL) || r == Some(u64::MAX);
+    // seL4 setMRs_vmexit: MR0..2 always carry guest RIP / primary controls /
+    // entry interruption-info; the fault fields follow in MR3..MR24.
+    let mut vals = [0u64; 25];
+    vals[0] = crate::vmm::guest_rip(h).unwrap_or(eip);
+    vals[1] = crate::vmm::guest_primary_controls(h).unwrap_or(ppc);
+    vals[2] = crate::vmm::guest_entry_int_info(h).unwrap_or(int_info);
+    if vmfail {
+        // seL4 handleVmEntryFail: handleVmxFault(-1, -1).
+        vals[3] = u64::MAX;
+        vals[4] = u64::MAX;
+    } else {
+        vals[3] = crate::vmm::exit_reason(h).unwrap_or(0);
+        vals[4] = crate::vmm::exit_qual(h).unwrap_or(0);
+    }
+    vals[5] = crate::vmm::exit_instruction_len(h).unwrap_or(0);
+    vals[6] = crate::vmm::fault_gpa(h).unwrap_or(0);
+    vals[7] = crate::vmm::guest_rflags(h).unwrap_or(0);
+    vals[8] = crate::vmm::guest_int_state(h).unwrap_or(0);
+    vals[9] = crate::vmm::guest_cr3(h).unwrap_or(0);
+    let gprs = crate::vmm::read_guest_gprs(h);
+    for i in 0..15 { vals[10 + i] = gprs[i]; }
+    for (i, &v) in vals.iter().enumerate() {
+        if i < 4 { regs::set_mr(&mut t.regs, i, v); }
+        else if ipc_buf::has(t) { ipc_buf::write(t, IPC_W_MSG + i, v); }
+    }
+    regs::set(&mut t.regs, regs::BADGE_REG, 0);
+    // msgInfo = SEL4_VMENTER_RESULT_FAULT (seL4 handleVmxFault).
+    regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(SEL4_VMENTER_RESULT_FAULT, 0, 0, 25));
+    t.state = sched::ST_RUNNABLE;
+}
+
+/// seL4 `handleUnknownSyscall`: deliver an UnknownSyscall fault to the thread's
+/// fault handler.
+fn handle_unknown_syscall(tid: usize, scno: u64) {
+    let t = sched::task_mut(tid);
+    t.fault = object::FaultInfo { ty: FAULT_UNKNOWN_SYSCALL, syscall_number: scno, ..object::FaultInfo::null() };
+    t.lookup_fault = error::LookupFault::none();
+    handle_fault(tid);
+}
+
+/// seL4 `handleFault`: send the fault IPC to the thread's fault endpoint.
+fn handle_fault(tid: usize) {
+    let (cap, can_donate) = {
+        let t = sched::task_ref(tid);
+        (t.fault_cap, t.sc_period != 0)
+    };
+    if let ObjKind::Endpoint(ep_id) = cap.kind {
+        if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
+            // seL4 faulthandler.c: fault delivery is a Call; the faulted
+            // thread blocks in BlockedOnReply until the handler replies
+            // (seL4 BlockedOnFault: it restarts or goes Inactive on reply).
+            sched::task_mut(tid).faulting = true;
+            sched::send_ipc(true, true, cap.badge, cap.can_grant(), cap.can_grant_reply(),
+                            can_donate, tid, ep_id);
+            return;
+        }
+    }
+    // No valid fault handler: the thread becomes inactive (seL4 ThreadState_Inactive).
+    sched::task_mut(tid).state = sched::ST_INACTIVE;
+}
+
+/// seL4 `handleInvocation`.
+fn handle_invocation(a: &Args, is_call: bool, is_blocking: bool, can_donate: bool, first_phase: bool) {
+    let tid = a.tid;
+    let (cap, slot) = match cspace::lookup_cap(tid, a.cptr) {
+        Ok(v) => v,
+        Err(lf) => {
+            let t = sched::task_mut(tid);
+            t.fault = object::FaultInfo { ty: FAULT_CAP, addr: a.cptr, ..object::FaultInfo::null() };
+            t.lookup_fault = lf;
+            if is_blocking { handle_fault(tid); }
+            return;
+        }
+    };
+    // seL4 handleInvocation: extra CPtrs are always resolved (a bad CPtr is a
+    // CapFault); only the transfer phase checks `canGrant` before sending them.
+    let extra = match sched::lookup_extra_caps(tid, a.info) {
+        Ok(x) => x,
+        Err((bad_cptr, _)) => {
+            // seL4 tcb.c lookupExtraCaps: CapFault address is the failing extra CPtr.
+            let t = sched::task_mut(tid);
+            t.fault = object::FaultInfo { ty: FAULT_CAP, addr: bad_cptr, ..object::FaultInfo::null() };
+            t.lookup_fault = error::get_lookup_fault();
+            if is_blocking { handle_fault(tid); }
+            return;
+        }
+    };
+    let mut length = a.length;
+    if length > regs::MSG_REGS.len() as u64 && !ipc_buf::has(sched::task_ref(tid)) {
+        length = regs::MSG_REGS.len() as u64;
+    }
+    let a = Args { extra, is_call, ..*a };
+    let res = decode_invocation(&a, cap, slot, length, is_blocking, can_donate, first_phase);
+    match res {
+        Ok(()) => {}
+        Err(err) => {
+            error::set_type(err);
+            if is_call {
+                sched::reply_from_kernel_error(tid);
+            }
+            sched::task_mut(tid).state = sched::ST_RESTART;
+        }
+    }
+    if sched::task_ref(tid).state == sched::ST_BLOCKED {
+        sched::schedule();
+    }
+}
+
+/// Send the empty success reply for an invocation that returned without an
+/// explicit reply (called by decoders through `complete_invocation`).
+pub(crate) fn complete_invocation_success(tid: usize, is_call: bool) {
+    if is_call {
+        sched::reply_from_kernel_success_empty(tid);
+    }
+    // seL4: a completed invocation enters ThreadState_Restart (the thread
+    // resumes at its restart PC on the next schedule).
+    let t = sched::task_mut(tid);
+    if t.state == sched::ST_RUNNABLE || t.state == sched::ST_RESTART {
+        t.state = sched::ST_RESTART;
+    } else if t.state == sched::ST_BLOCKED && t.blk_kind == sched::BLK_NONE {
+        t.state = sched::ST_RESTART;
+    }
+}
+
+/// seL4 `handleRecv`.
+fn handle_recv(tid: usize, is_blocking: bool, can_reply: bool) {
+    let cptr = regs::get(&sched::task_ref(tid).regs, regs::CAP_REG);
+    let (cap, _) = match cspace::lookup_cap(tid, cptr) {
+        Ok(v) => v,
+        Err(lf) => {
+            let t = sched::task_mut(tid);
+            t.fault = object::FaultInfo { ty: FAULT_CAP, addr: cptr, in_receive_phase: true, ..object::FaultInfo::null() };
+            t.lookup_fault = lf;
+            handle_fault(tid);
+            return;
+        }
+    };
+    match cap.kind {
+        ObjKind::Endpoint(ep_id) => {
+            if !cap.can_receive() {
+                let t = sched::task_mut(tid);
+                t.fault = object::FaultInfo { ty: FAULT_CAP, addr: cptr, in_receive_phase: true, ..object::FaultInfo::null() };
+                t.lookup_fault = error::LookupFault::missing_capability(0);
+                handle_fault(tid);
+                return;
+            }
+            let mut reply_obj = 0u64;
+            if can_reply {
+                let rcptr = regs::get(&sched::task_ref(tid).regs, regs::REPLY_REG);
+                match cspace::lookup_cap(tid, rcptr) {
+                    Ok((rcap, _)) => {
+                        if let ObjKind::Reply(rid) = rcap.kind { reply_obj = rid; }
+                        else {
+                            let t = sched::task_mut(tid);
+                            t.fault = object::FaultInfo { ty: FAULT_CAP, addr: rcptr, in_receive_phase: true, ..object::FaultInfo::null() };
+                            t.lookup_fault = error::LookupFault::missing_capability(0);
+                            handle_fault(tid);
+                            return;
+                        }
+                    }
+                    Err(lf) => {
+                        let t = sched::task_mut(tid);
+                        t.fault = object::FaultInfo { ty: FAULT_CAP, addr: rcptr, in_receive_phase: true, ..object::FaultInfo::null() };
+                        t.lookup_fault = lf;
+                        handle_fault(tid);
+                        return;
+                    }
+                }
+            }
+            sched::receive_ipc(tid, ep_id, is_blocking, reply_obj);
+        }
+        ObjKind::Notification(ntfn_id) => {
+            let bound = object::notification_bound_tcb(ntfn_id);
+            if !cap.can_receive() || (bound >= 0 && bound as usize != tid) {
+                let t = sched::task_mut(tid);
+                t.fault = object::FaultInfo { ty: FAULT_CAP, addr: cptr, in_receive_phase: true, ..object::FaultInfo::null() };
+                t.lookup_fault = error::LookupFault::missing_capability(0);
+                handle_fault(tid);
+                return;
+            }
+            sched::receive_signal(tid, ntfn_id, is_blocking);
+        }
+        _ => {
+            let t = sched::task_mut(tid);
+            t.fault = object::FaultInfo { ty: FAULT_CAP, addr: cptr, in_receive_phase: true, ..object::FaultInfo::null() };
+            t.lookup_fault = error::LookupFault::missing_capability(0);
+            handle_fault(tid);
+        }
+    }
+}
+
+/// seL4 `decodeInvocation`: dispatch on capability type.
+#[allow(clippy::too_many_arguments)]
+fn decode_invocation(
+    a: &Args, cap: Cap, slot: cspace::SlotRef, length: u64,
+    is_blocking: bool, can_donate: bool, first_phase: bool,
+) -> Result<(), u64> {
+    let tid = a.tid;
+    let is_call = a.is_call;
+    let extra = a.extra;
+    match cap.kind {
+        ObjKind::Empty => {
+            error::set_invalid_capability(0);
+            Err(SE_INVALID_CAPABILITY)
+        }
+        ObjKind::Endpoint(ep_id) => {
+            if !cap.can_send() {
+                error::set_invalid_capability(0);
+                return Err(SE_INVALID_CAPABILITY);
+            }
+            sched::send_ipc(is_blocking, is_call, cap.badge, cap.can_grant(), cap.can_grant_reply(),
+                            can_donate, tid, ep_id);
+            Ok(())
+        }
+        ObjKind::Notification(ntfn_id) => {
+            if !cap.can_send() {
+                error::set_invalid_capability(0);
+                return Err(SE_INVALID_CAPABILITY);
+            }
+            object::notify_signal(ntfn_id, cap.badge);
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            if is_call { sched::reply_from_kernel_success_empty(tid); }
+            Ok(())
+        }
+        ObjKind::Reply(reply_id) => {
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            if let Some(w) = sched::do_reply_transfer(tid, reply_id, cap.can_grant()) {
+                sched::possible_switch_to(w);
+            }
+            Ok(())
+        }
+        ObjKind::Tcb(tcb_id) => {
+            if first_phase {
+                error::set_invalid_capability(0);
+                return Err(SE_INVALID_CAPABILITY);
+            }
+            decode_tcb_invocation(a, tcb_id, slot, length, is_call)
+        }
+        ObjKind::Domain => {
+            if first_phase { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+            decode_domain_invocation(a, length)
+        }
+        ObjKind::CNode(_) => {
+            if first_phase { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+            decode_cnode_invocation(a, cap, length)
+        }
+        ObjKind::Untyped(_) => {
+            decode_untyped_invocation(a, cap, slot, length)
+        }
+        ObjKind::IrqControl => {
+            decode_irq_control_invocation(a, slot, length)
+        }
+        ObjKind::IrqHandler(irq_id) => {
+            decode_irq_handler_invocation(a, irq_id)
+        }
+        ObjKind::SchedControl(core) => {
+            decode_sched_control_invocation(a, core, length)
+        }
+        ObjKind::SchedContext(sc_id, _) => {
+            decode_sched_context_invocation(a, sc_id, is_call)
+        }
+        ObjKind::AsidControl => {
+            decode_asid_control_invocation(a, length)
+        }
+        ObjKind::AsidPool(pool_id) => {
+            decode_asid_pool_invocation(a, pool_id)
+        }
+        ObjKind::Frame(frame_id) => {
+            decode_frame_invocation(a, frame_id, slot, length, is_call)
+        }
+        ObjKind::PageTable(pt_id) => {
+            decode_pagetable_invocation(a, pt_id, slot, length)
+        }
+        ObjKind::VSpace(vs_id) => {
+            decode_vspace_invocation(a, vs_id, length)
+        }
+        ObjKind::Vcpu(vcpu_id) => {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            { decode_vcpu_invocation(a, vcpu_id, length, is_call) }
+            #[cfg(target_arch = "riscv64")]
+            { let _ = (vcpu_id, length, is_call); Err(SE_ILLEGAL_OPERATION) }
+        }
+        ObjKind::IoPortControl => {
+            decode_ioport_control_invocation(a, length)
+        }
+        ObjKind::IoPort(_) => {
+            decode_ioport_invocation(a, length)
+        }
+        ObjKind::EptPml4(_) | ObjKind::EptPdpt(_) | ObjKind::EptPd(_) | ObjKind::EptPt(_) => {
+            decode_ept_invocation(a, cap, slot, length)
+        }
+        ObjKind::IoPageTable(_) => {
+            decode_iopagetable_invocation(a, length)
+        }
+        ObjKind::Zombie(_) => Err(SE_ILLEGAL_OPERATION),
+        _ => Err(SE_ILLEGAL_OPERATION),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Untyped
+// ---------------------------------------------------------------------------
+
+fn decode_untyped_invocation(
+    a: &Args, cap: Cap, slot: cspace::SlotRef, length: u64,
+) -> Result<(), u64> {
+    let extra = a.extra;
+    let tid = a.tid;
+    if a.label as u32 != INV_UNTYPEDRETYPE {
+        return Err(SE_ILLEGAL_OPERATION);
+    }
+    if length < 6 || extra.n == 0 {
+        return Err(SE_TRUNCATED_MESSAGE);
+    }
+    let new_type = get_arg(tid, 0);
+    let user_obj_size = get_arg(tid, 1);
+    let node_index = get_arg(tid, 2);
+    let node_depth = get_arg(tid, 3);
+    let node_offset = get_arg(tid, 4);
+    let num_objects = get_arg(tid, 5);
+    if new_type >= OT_OBJECT_TYPE_COUNT {
+        error::set_invalid_argument(0);
+        return Err(SE_INVALID_ARGUMENT);
+    }
+    let object_size = match object::object_size_bits(new_type, user_obj_size) {
+        Some(b) => b,
+        None => { error::set_invalid_argument(0); return Err(SE_INVALID_ARGUMENT); }
+    };
+    if user_obj_size >= 64 || object_size > MAX_UNTYPED_BITS {
+        error::set_range_error(0, MAX_UNTYPED_BITS as u64);
+        return Err(SE_RANGE_ERROR);
+    }
+    if new_type == OT_CAP_TABLE && user_obj_size == 0 {
+        error::set_invalid_argument(1);
+        return Err(SE_INVALID_ARGUMENT);
+    }
+
+    if new_type == OT_UNTYPED && user_obj_size < MIN_UNTYPED_BITS as u64 {
+        error::set_invalid_argument(1);
+        return Err(SE_INVALID_ARGUMENT);
+    }
+    if new_type == OT_SCHED_CONTEXT && user_obj_size < MIN_SCHED_CONTEXT_BITS as u64 {
+        error::set_invalid_argument(1);
+        return Err(SE_INVALID_ARGUMENT);
+    }
+    // Destination CNode.
+    let root_cap = extra.caps[0];
+    let node_cap = if node_depth == 0 {
+        root_cap
+    } else {
+        let s = cspace::lookup_target_slot(tid, root_cap, node_index, node_depth)?;
+        s.cap(tid)
+    };
+    let node_id = match node_cap.kind {
+        ObjKind::CNode(id) => id,
+        _ => {
+            error::set_failed_lookup(false, error::LookupFault::missing_capability(node_depth));
+            return Err(SE_FAILED_LOOKUP);
+        }
+    };
+    let node_radix = node_cap.radix as u64;
+    let node_size = 1u64 << node_radix;
+    if node_offset > node_size - 1 {
+        error::set_range_error(0, node_size - 1);
+        return Err(SE_RANGE_ERROR);
+    }
+    if num_objects < 1 || num_objects > RETYPE_FAN_OUT_LIMIT {
+        error::set_range_error(1, RETYPE_FAN_OUT_LIMIT);
+        return Err(SE_RANGE_ERROR);
+    }
+    if num_objects > node_size - node_offset {
+        error::set_range_error(1, node_size - node_offset);
+        return Err(SE_RANGE_ERROR);
+    }
+    // Destination slots must all be empty.
+    {
+        let ct = cspace::cnode_table_ref(tid, node_id).ok_or(SE_FAILED_LOOKUP)?;
+        for i in node_offset..node_offset + num_objects {
+            if !ct.is_empty(i as usize) { return Err(SE_DELETE_FIRST); }
+        }
+    }
+    let untyped_id = match cap.kind { ObjKind::Untyped(id) => id, _ => return Err(SE_INVALID_CAPABILITY) };
+    let (base, len) = object::untyped_info(untyped_id).ok_or(SE_INVALID_CAPABILITY)?;
+    let device = cap.is_device;
+    let block_size = cap.block_size as u32;
+    let has_children = object::untyped_has_children(untyped_id);
+    let free_index = if has_children { cap.free_index } else { 0 };
+    let reset = !has_children;
+    let untyped_free = (1u64 << block_size).saturating_sub(free_index);
+    if (untyped_free >> object_size) < num_objects {
+        error::set_not_enough_memory(untyped_free);
+        return Err(SE_NOT_ENOUGH_MEMORY);
+    }
+    let is_frame_type = {
+        #[cfg(target_arch = "x86_64")]
+        { matches!(new_type, OT_X64_HUGE_PAGE | OT_X86_4K | OT_X86_LARGE_PAGE) }
+        #[cfg(target_arch = "aarch64")]
+        { matches!(new_type, OT_ARM_HUGE_PAGE | OT_ARM_SMALL_PAGE | OT_ARM_LARGE_PAGE) }
+        #[cfg(target_arch = "riscv64")]
+        { matches!(new_type, OT_RISCV_GIGA_PAGE | OT_RISCV_4K_PAGE | OT_RISCV_MEGA_PAGE) }
+    };
+    // seL4: a device untyped may only be retyped into frames.
+    if device && !is_frame_type {
+        error::set_invalid_argument(1);
+        return Err(SE_INVALID_ARGUMENT);
+    }
+    if reset && !device {
+        // Reset untyped cap (seL4 resetUntypedCap): zero the already-used prefix
+        // in chunks, with a preemption point between chunks so a large reset
+        // does not block interrupts/scheduling for the whole region.
+        let used = (1u64 << block_size).saturating_sub(untyped_free);
+        if used > 0 {
+            let bytes = (used as usize).min(len as usize);
+            const CHUNK: usize = 64 * 1024;
+            let mut off = 0usize;
+            while off < bytes {
+                let n = core::cmp::min(CHUNK, bytes - off);
+                unsafe { core::ptr::write_bytes((base as *mut u8).add(off), 0, n) };
+                off += n;
+                if off < bytes { crate::sched::preempt_point(); }
+            }
+        }
+    }
+    let obj_size_bytes = 1u64 << object_size;
+    let aligned = (free_index + obj_size_bytes - 1) & !(obj_size_bytes - 1);
+    let mut cur = aligned;
+    for i in 0..num_objects {
+        let addr = base + cur;
+        if cur + obj_size_bytes > len { break; }
+        // Zero the object memory (seL4 clears on retype) — never for device
+        // untypeds: MMIO must not be written by the kernel.
+        if !device {
+            unsafe { core::ptr::write_bytes(addr as *mut u8, 0, obj_size_bytes as usize) };
+        }
+        let (oid, kind) = match object::retype_one(new_type, addr, user_obj_size, device) {
+            Some(v) => v,
+            None => return Err(SE_NOT_ENOUGH_MEMORY),
+        };
+        if new_type != OT_UNTYPED {
+            object::untyped_add_child(untyped_id, oid);
+        }
+        let mut new_cap = Cap::new(kind, Rights::ALL, 0);
+        if let ObjKind::SchedContext(_, ref mut sz) = new_cap.kind { *sz = user_obj_size as u32; }
+        if let ObjKind::Untyped(_) = new_cap.kind {
+            new_cap.block_size = user_obj_size as u8;
+            new_cap.free_index = 0;
+            new_cap.is_device = device;
+        }
+        if let ObjKind::CNode(_) = new_cap.kind {
+            new_cap.radix = user_obj_size as u8;
+            new_cap.guard = 0;
+            new_cap.guard_size = 0;
+        }
+        new_cap.parent_id = cap.id;
+        let dest = cspace::SlotRef { cnode_id: node_id, index: (node_offset + i) as usize };
+        if !dest.is_empty(tid) || !dest.set(tid, new_cap) {
+            let _ = object::destroy(oid);
+            return Err(SE_DELETE_FIRST);
+        }
+        cur += obj_size_bytes;
+    }
+    // Update the untyped capability's free index in the invoking slot.
+    let mut uc = cap;
+    uc.free_index = cur;
+    slot.set(tid, uc);
+    if !has_children {
+        // Register the original untyped as parent for future revocations.
+        let _ = untyped_id;
+    }
+    complete_invocation_success(tid, a.is_call);
+    sched::task_mut(tid).state = sched::ST_RUNNABLE;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// CNode
+// ---------------------------------------------------------------------------
+
+fn decode_cnode_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
+    let tid = a.tid;
+    let label = a.label as u32;
+    if label < INV_CNODEREVOKE || label > INV_CNODEROTATE {
+        return Err(SE_ILLEGAL_OPERATION);
+    }
+    if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
+    let index = get_arg(tid, 0);
+    let depth = get_arg(tid, 1);
+    let dest_slot = cspace::lookup_target_slot(tid, cap, index, depth)?;
+    match label {
+        INV_CNODEREVOKE => {
+            let c = dest_slot.cap(tid);
+            let n = object::revoke_cap_subtree(c.id);
+            let _ = n;
+            // seL4 cteRevoke on an untyped cap: reclaim every child object
+            // carved from this untyped and reset its free index so the whole
+            // region can be retyped again.
+            if let ObjKind::Untyped(uid) = c.kind {
+                let _ = object::untyped_revoke(uid);
+                object::untyped_reset_children(uid);
+                object::untyped_reset_bits(uid);
+                let mut nc = c;
+                nc.free_index = 0;
+                dest_slot.set(tid, nc);
+            }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, a.is_call);
+            Ok(())
+        }
+        INV_CNODEDELETE => {
+            delete_slot(tid, dest_slot);
+            let st = sched::task_ref(tid).state;
+            if st != sched::ST_DEAD && st != sched::ST_INACTIVE {
+                sched::task_mut(tid).state = sched::ST_RUNNABLE;
+                complete_invocation_success(tid, a.is_call);
+            }
+            Ok(())
+        }
+        INV_CNODECANCELBADGEDSENDS => {
+            let c = dest_slot.cap(tid);
+            // seL4 hasCancelSendRights: Endpoint cap with Send+Receive+Grant+
+            // GrantReply rights; anything else is IllegalOperation.
+            if let ObjKind::Endpoint(ep_id) = c.kind {
+                if !(c.can_send() && c.can_receive() && c.can_grant() && c.can_grant_reply()) {
+                    return Err(SE_ILLEGAL_OPERATION);
+                }
+                if c.badge != 0 { sched::cancel_badged_sends(ep_id, c.badge); }
+                sched::task_mut(tid).state = sched::ST_RUNNABLE;
+                complete_invocation_success(tid, a.is_call);
+                Ok(())
+            } else {
+                Err(SE_ILLEGAL_OPERATION)
+            }
+        }
+        INV_CNODECOPY | INV_CNODEMINT | INV_CNODEMOVE | INV_CNODEMUTATE => {
+            if length < 4 || a.extra_caps_n() == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+            let src_index = get_arg(tid, 2);
+            let src_depth = get_arg(tid, 3);
+            let src_root = a.extra_cap(tid, 0);
+            if !dest_slot.is_empty(tid) { return Err(SE_DELETE_FIRST); }
+            let src_slot = cspace::lookup_source_slot(tid, src_root, src_index, src_depth)?;
+            let src_cap = src_slot.cap(tid);
+            if src_cap.is_null() {
+                error::set_failed_lookup(true, error::LookupFault::missing_capability(src_depth));
+                return Err(SE_FAILED_LOOKUP);
+            }
+            let mut new_cap;
+            let mut is_move = false;
+            match label {
+                INV_CNODECOPY => {
+                    if length < 5 { return Err(SE_TRUNCATED_MESSAGE); }
+                    let rights = Rights::from_word(get_arg(tid, 4));
+                    let masked = cspace::mask_cap_rights(rights, src_cap);
+                    // seL4 deriveCap: a zombie source yields a null cap ->
+                    // IllegalOperation.
+                    if matches!(masked.kind, ObjKind::Zombie(_)) { return Err(SE_ILLEGAL_OPERATION); }
+                    new_cap = match cspace::derive_cap_checked(masked, masked.rights, None, src_cap.id) {
+                        Some(c) => c,
+                        None => {
+                            if matches!(src_cap.kind, ObjKind::Untyped(_)) {
+                                error::set_revoke_first(0);
+                                return Err(SE_REVOKE_FIRST);
+                            }
+                            return Err(SE_ILLEGAL_OPERATION);
+                        }
+                    };
+                }
+                INV_CNODEMINT => {
+                    if length < 6 { return Err(SE_TRUNCATED_MESSAGE); }
+                    let rights = Rights::from_word(get_arg(tid, 4));
+                    let badge = get_arg(tid, 5);
+                    let masked = cspace::mask_cap_rights(rights, src_cap);
+                    let updated = cspace::update_cap_data(false, badge, masked);
+                    if updated.is_null() { return Err(SE_ILLEGAL_OPERATION); }
+                    new_cap = match cspace::derive_cap_checked(updated, updated.rights, None, src_cap.id) {
+                        Some(c) => c,
+                        None => {
+                            if matches!(src_cap.kind, ObjKind::Untyped(_)) {
+                                error::set_revoke_first(0);
+                                return Err(SE_REVOKE_FIRST);
+                            }
+                            return Err(SE_ILLEGAL_OPERATION);
+                        }
+                    };
+                }
+                INV_CNODEMOVE => { new_cap = src_cap; is_move = true; }
+                INV_CNODEMUTATE => {
+                    if length < 5 { return Err(SE_TRUNCATED_MESSAGE); }
+                    let badge = get_arg(tid, 4);
+                    new_cap = cspace::update_cap_data(true, badge, src_cap);
+                    is_move = true;
+                }
+                _ => unreachable!(),
+            }
+            if new_cap.is_null() { return Err(SE_ILLEGAL_OPERATION); }
+            if is_move {
+                let _ = src_slot.take(tid);
+                dest_slot.set(tid, new_cap);
+            } else {
+                dest_slot.set(tid, new_cap);
+            }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, a.is_call);
+            Ok(())
+        }
+        INV_CNODEROTATE => {
+            if length < 8 || a.extra_caps_n() < 2 { return Err(SE_TRUNCATED_MESSAGE); }
+            let pivot_badge = get_arg(tid, 2);
+            let pivot_index = get_arg(tid, 3);
+            let pivot_depth = get_arg(tid, 4);
+            let src_badge = get_arg(tid, 5);
+            let src_index = get_arg(tid, 6);
+            let src_depth = get_arg(tid, 7);
+            let pivot_root = a.extra_cap(tid, 0);
+            let src_root = a.extra_cap(tid, 1);
+            let src_slot = cspace::lookup_source_slot(tid, src_root, src_index, src_depth)?;
+            let pivot_slot = cspace::lookup_source_slot(tid, pivot_root, pivot_index, pivot_depth)?;
+            if pivot_slot.index == src_slot.index && pivot_slot.cnode_id == src_slot.cnode_id { return Err(SE_ILLEGAL_OPERATION); }
+            if dest_slot.index == pivot_slot.index && dest_slot.cnode_id == pivot_slot.cnode_id { return Err(SE_ILLEGAL_OPERATION); }
+            if !(dest_slot.index == src_slot.index && dest_slot.cnode_id == src_slot.cnode_id) {
+                if !dest_slot.is_empty(tid) { return Err(SE_DELETE_FIRST); }
+            }
+            let src_cap = src_slot.cap(tid);
+            let pivot_cap = pivot_slot.cap(tid);
+            if src_cap.is_null() { error::set_failed_lookup(true, error::LookupFault::missing_capability(src_depth)); return Err(SE_FAILED_LOOKUP); }
+            if pivot_cap.is_null() { error::set_failed_lookup(false, error::LookupFault::missing_capability(pivot_depth)); return Err(SE_FAILED_LOOKUP); }
+            let new_src = cspace::update_cap_data(true, src_badge, src_cap);
+            let new_pivot = cspace::update_cap_data(true, pivot_badge, pivot_cap);
+            if new_src.is_null() || new_pivot.is_null() { return Err(SE_ILLEGAL_OPERATION); }
+            if dest_slot.index == src_slot.index && dest_slot.cnode_id == src_slot.cnode_id {
+                // Swap dest (== src) and pivot.
+                dest_slot.set(tid, new_pivot);
+                pivot_slot.set(tid, new_src);
+            } else {
+                pivot_slot.set(tid, new_src);
+                src_slot.set(tid, crate::cap::EMPTY_CAP);
+                dest_slot.set(tid, new_pivot);
+            }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, a.is_call);
+            Ok(())
+        }
+        _ => Err(SE_ILLEGAL_OPERATION),
+    }
+}
+
+/// Delete the capability in `slot`, finalising the object if this was the last
+/// capability to it.
+/// seL4 `slotCapLongRunningDelete`: these cap kinds have embedded capability
+/// entries, so their final capability becomes a zombie first.
+fn has_embedded_caps(cap: &Cap) -> bool {
+    matches!(cap.kind, ObjKind::Tcb(_) | ObjKind::CNode(_))
+}
+
+/// seL4 `finaliseCap`: returns the zombie type/count for a TCB or CNode cap.
+fn zombie_shape(cap: &Cap) -> (u8, u64) {
+    match cap.kind {
+        ObjKind::Tcb(_) => (crate::cap::ZOMBIE_TCB, crate::cap::TCB_EMBEDDED_ENTRIES),
+        ObjKind::CNode(_) => (cap.radix.max(0), 1u64 << cap.radix),
+        _ => (0, 0),
+    }
+}
+
+/// seL4 `finaliseCap` for a TCB being deleted: unbind its notification and
+/// scheduling context, then suspend the thread (seL4 finaliseCap(thread_cap)).
+fn prepare_tcb_finalise(tcb_id: u64) {
+    if let Some(i) = object::idx(tcb_id) {
+        if (*object::objs())[i].live && (*object::objs())[i].ty == object::ObjType::Tcb {
+            let ntfn = (*object::objs())[i].tcb_bound_ntfn;
+            (*object::objs())[i].tcb_bound_ntfn = 0;
+            if ntfn != 0 { let _ = object::notification_unbind_tcb(ntfn); }
+            let sc = (*object::objs())[i].tcb_sc;
+            if sc != 0 {
+                (*object::objs())[i].tcb_sc = 0;
+                object::sc_unbind_tcb_by_sc(sc);
+            }
+        }
+    }
+    let bound = object::tcb_bound_tid(tcb_id);
+    if bound >= 0 && (bound as usize) < sched::task_count() {
+        let _ = sched::suspend_task(bound as usize);
+    }
+}
+
+/// Delete one capability cell, finalising the object if this is the cap's
+/// final reference. A final TCB/CNode cap becomes a zombie in its slot and its
+/// embedded entries are deleted one by one (seL4 `finaliseSlot`/`reduceZombie`);
+/// `place` is the slot the zombie is written to (None for TCB embedded entries,
+/// which are processed to completion in place).
+fn finalise_cap_value(mut cap: Cap, place: Option<cspace::SlotRef>, tid: usize) {
+    if cap.is_null() { return; }
+    if let ObjKind::Zombie(obj) = cap.kind {
+        // A zombie cap left in a slot: reduce the remaining embedded entries.
+        let zt = cap.zombie_type;
+        let n = cap.zombie_n;
+        reduce_zombie(obj, zt, n, place, tid);
+        return;
+    }
+    // seL4 cteDelete (CNode_Delete) removes only this capability cell; its
+    // derivation descendants are removed by CNode_Revoke (cteRevoke), not by
+    // Delete. The object is finalised only when no cap to it remains.
+    if let ObjKind::Untyped(uid) = cap.kind {
+        // seL4 finaliseCap(Untyped): the last cap to an untyped revokes every
+        // child object carved from the region and resets its allocation state.
+        if !object::any_cap_to(cap.kind) { reclaim_untyped(uid); }
+    }
+    if has_embedded_caps(&cap) && !object::any_cap_to(cap.kind) {
+        let (zt, n) = zombie_shape(&cap);
+        let obj = crate::cap::obj_id_of(cap.kind);
+        if let ObjKind::Tcb(_) = cap.kind { prepare_tcb_finalise(obj); }
+        if let Some(slot) = place {
+            slot.set(tid, Cap::zombie(obj, zt, n));
+        }
+        reduce_zombie(obj, zt, n, place, tid);
+        return;
+    }
+    finalise_cap(cap);
+}
+
+/// seL4 `reduceZombie`: delete the `n` embedded capability entries of the
+/// zombie's object (TCB embedded CNode or CNode table), then destroy the
+/// object and empty the zombie's slot when the count reaches zero.
+fn reduce_zombie(obj: u64, zombie_type: u8, mut n: u64, place: Option<cspace::SlotRef>, tid: usize) {
+    while n > 0 {
+        n -= 1;
+        if let Some(slot) = place {
+            slot.set(tid, Cap::zombie(obj, zombie_type, n));
+        }
+        if zombie_type == crate::cap::ZOMBIE_TCB {
+            let idx = n as usize;
+            let cap = object::tcb_slot(obj, idx);
+            let _ = object::tcb_set_slot(obj, idx, crate::cap::EMPTY_CAP);
+            finalise_cap_value(cap, None, tid);
+        } else {
+            let sr = cspace::SlotRef { cnode_id: obj, index: n as usize };
+            let cap = sr.take(tid);
+            finalise_cap_value(cap, Some(sr), tid);
+        }
+    }
+    if let Some(slot) = place {
+        slot.set(tid, crate::cap::EMPTY_CAP);
+    }
+    // Destroy the object itself (the last reference was the zombie).
+    if zombie_type == crate::cap::ZOMBIE_TCB {
+        let _ = object::destroy(obj);
+    } else {
+        let _ = object::destroy(obj);
+    }
+}
+
+pub fn delete_slot(tid: usize, slot: cspace::SlotRef) {
+    let cap = slot.take(tid);
+    if cap.is_null() { return; }
+    finalise_cap_value(cap, Some(slot), tid);
+}
+
+/// seL4 `finaliseCap(Untyped)`: revoke all children carved from `uid`, clear
+/// its allocation bitmap / free index and drop its child count, so the region
+/// is fully available again if a new untyped cap is ever created over it.
+fn reclaim_untyped(uid: u64) {
+    let _ = object::untyped_revoke(uid);
+    object::untyped_reset_children(uid);
+    object::untyped_reset_bits(uid);
+}
+
+/// Finalise an object when its last capability is removed.
+pub fn finalise_cap(cap: Cap) {
+    let id = crate::cap::obj_id_of(cap.kind);
+    if id == 0 { return; }
+    match cap.kind {
+        ObjKind::Untyped(_) => { /* untyped memory is not freed; revoke clears children */ }
+        _ => {
+            if !object::any_cap_to(cap.kind) {
+                let _ = object::destroy(id);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TCB
+// ---------------------------------------------------------------------------
+
+fn decode_tcb_invocation(
+    a: &Args, tcb_id: u64, _slot: cspace::SlotRef, length: u64, is_call: bool,
+) -> Result<(), u64> {
+    let extra = a.extra;
+    let tid = a.tid;
+    let label = a.label as u32;
+    let mut bound = object::tcb_bound_tid(tcb_id);
+    let mut target_tid = if bound > 0 && (bound as usize) < sched::task_count() { bound as usize } else { 0 };
+    match label {
+        INV_TCBCONFIGURE | INV_TCBSETSPACE | INV_TCBSETIPCBUFFER | INV_TCBWRITEREGISTERS
+        | INV_TCBSETSCHEDPARAMS | INV_TCBSETPRIORITY | INV_TCBSETMCPRIORITY
+        | INV_TCBSETTLSBASE | INV_TCBSETFLAGS | INV_TCBBINDNOTIFICATION
+        | INV_TCBRESUME | INV_TCBSUSPEND | INV_TCBCOPYREGISTERS | INV_TCBSETTIMEOUTENDPOINT => {
+            if target_tid == 0 {
+                if let Some(t) = sched::ensure_task_for_tcb(tcb_id) { target_tid = t; bound = t as i32; }
+            }
+        }
+        _ => {}
+    }
+    match label {
+        INV_TCBREADREGISTERS => {
+            if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
+            let flags = get_arg(tid, 0);
+            let n = get_arg(tid, 1) as usize;
+            // seL4 arch_flags = flags >> 8: only transfer type 0 (general
+            // purpose registers) is supported by Arch_decodeTransfer.
+            if (flags >> 8) != 0 { return Err(SE_ILLEGAL_OPERATION); }
+            let max = regs::FRAME_REGS.len() + regs::GP_REGS.len();
+            if n < 1 || n > max { error::set_range_error(1, max as u64); return Err(SE_RANGE_ERROR); }
+            if target_tid == tid { return Err(SE_ILLEGAL_OPERATION); }
+            if (flags & 1) != 0 && target_tid != 0 { sched::suspend_task(target_tid); }
+            let (src_regs, src_tls) = if target_tid != 0 {
+                (sched::task_ref(target_tid).regs, sched::task_ref(target_tid).tls_base)
+            } else {
+                (object::tcb_regs(tcb_id), object::tcb_tls_base(tcb_id))
+            };
+            if is_call {
+                let ct = sched::task_mut(tid);
+                for i in 0..n.min(4) {
+                    let v = regs::ctx_get(&src_regs, src_tls, i);
+                    regs::set_mr(&mut ct.regs, i, v);
+                }
+                if ipc_buf::has(ct) {
+                    for i in 4..n {
+                        let v = regs::ctx_get(&src_regs, src_tls, i);
+                        ipc_buf::write(ct, IPC_W_MSG + i, v);
+                    }
+                }
+                let mi = mi_new(0, 0, 0, n as u64);
+                regs::set(&mut ct.regs, regs::MSGINFO_REG, mi);
+                ct.state = sched::ST_RUNNABLE;
+            }
+            Ok(())
+        }
+        INV_TCBWRITEREGISTERS => {
+            if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
+            let flags = get_arg(tid, 0);
+            if (flags >> 8) != 0 { return Err(SE_ILLEGAL_OPERATION); }
+            let n = get_arg(tid, 1) as usize;
+            if length - 2 < n as u64 { return Err(SE_TRUNCATED_MESSAGE); }
+            if target_tid == tid { return Err(SE_ILLEGAL_OPERATION); }
+            let max = regs::FRAME_REGS.len() + regs::GP_REGS.len();
+            let n = n.min(max);
+            let mut vals = [0u64; 64];
+            for i in 0..n { vals[i] = get_arg(tid, 2 + i); }
+            if target_tid != 0 {
+                let tt = sched::task_mut(target_tid);
+                for i in 0..n { regs::ctx_set(&mut tt.regs, &mut tt.tls_base, i, vals[i]); }
+                tt.regs_valid = true;
+            } else {
+                let mut r = object::tcb_regs(tcb_id);
+                let mut tls = object::tcb_tls_base(tcb_id);
+                for i in 0..n { regs::ctx_set(&mut r, &mut tls, i, vals[i]); }
+                object::tcb_set_regs(tcb_id, &r);
+                object::tcb_set_tls_base(tcb_id, tls);
+            }
+            if (flags & 1) != 0 && target_tid != 0 { sched::resume_task(target_tid); }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, is_call);
+            Ok(())
+        }
+        INV_TCBCOPYREGISTERS => {
+            if length < 1 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+            let flags = get_arg(tid, 0);
+            let src_tcb = match extra.caps[0].kind {
+                ObjKind::Tcb(id) => id,
+                _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
+            };
+            let src_tid = object::tcb_bound_tid(src_tcb);
+            let src_tid = if src_tid > 0 && (src_tid as usize) < sched::task_count() { src_tid as usize } else { 0 };
+            let suspend_src = flags & 1 != 0;
+            let resume_target = flags & 2 != 0;
+            let transfer_frame = flags & 4 != 0;
+            let transfer_integer = flags & 8 != 0;
+            if suspend_src && src_tid != 0 { sched::suspend_task(src_tid); }
+            let (src_regs, src_tls) = if src_tid != 0 {
+                (sched::task_ref(src_tid).regs, sched::task_ref(src_tid).tls_base)
+            } else {
+                (object::tcb_regs(src_tcb), object::tcb_tls_base(src_tcb))
+            };
+            let nf = regs::FRAME_REGS.len();
+            let ntotal = nf + regs::GP_REGS.len();
+            let start = if transfer_frame { 0 } else if transfer_integer { nf } else { ntotal };
+            let end = if transfer_integer { ntotal } else if transfer_frame { nf } else { 0 };
+            if target_tid != 0 {
+                let tt = sched::task_mut(target_tid);
+                for i in start..end {
+                    let v = regs::ctx_get(&src_regs, src_tls, i);
+                    regs::ctx_set(&mut tt.regs, &mut tt.tls_base, i, v);
+                }
+                tt.regs_valid = true;
+            } else {
+                let mut r = object::tcb_regs(tcb_id);
+                let mut tls = object::tcb_tls_base(tcb_id);
+                for i in start..end {
+                    let v = regs::ctx_get(&src_regs, src_tls, i);
+                    regs::ctx_set(&mut r, &mut tls, i, v);
+                }
+                object::tcb_set_regs(tcb_id, &r);
+                object::tcb_set_tls_base(tcb_id, tls);
+            }
+            if resume_target && target_tid != 0 { sched::resume_task(target_tid); }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, is_call);
+            Ok(())
+        }
+        INV_TCBCONFIGURE => {
+            if length < 3 || extra.n < 3 { return Err(SE_TRUNCATED_MESSAGE); }
+            let c_root_data = get_arg(tid, 0);
+            let v_root_data = get_arg(tid, 1);
+            let buffer_addr = get_arg(tid, 2);
+            let c_root_cap = extra.caps[0];
+            let v_root_cap = extra.caps[1];
+            let buffer_cap = extra.caps[2];
+            let mut c_root = if c_root_data != 0 { cspace::update_cap_data(false, c_root_data, c_root_cap) } else { c_root_cap };
+            if !cspace::is_valid_cnode(&c_root) { return Err(SE_ILLEGAL_OPERATION); }
+            let mut v_root = if v_root_data != 0 { cspace::update_cap_data(false, v_root_data, v_root_cap) } else { v_root_cap };
+            if !cspace::is_valid_vspace(&v_root) { return Err(SE_ILLEGAL_OPERATION); }
+            let mut bcap = buffer_cap;
+            if buffer_addr != 0 {
+                if !matches!(bcap.kind, ObjKind::Frame(_)) || (buffer_addr & ((1u64 << IPC_BUF_SIZE_BITS) - 1)) != 0 {
+                    error::set_type(if matches!(bcap.kind, ObjKind::Frame(_)) { SE_ALIGNMENT_ERROR } else { SE_ILLEGAL_OPERATION });
+                    return Err(error::get().ty);
+                }
+            } else {
+                bcap = crate::cap::EMPTY_CAP;
+            }
+            // Update the TCB's embedded CNode slots and, if bound, the task.
+            object::tcb_set_slot(tcb_id, object::TCB_CTABLE, c_root);
+            object::tcb_set_slot(tcb_id, object::TCB_VTABLE, v_root);
+            object::tcb_set_slot(tcb_id, object::TCB_BUFFER, bcap);
+            object::tcb_set_ipcbuf_va(tcb_id, buffer_addr);
+            if target_tid != 0 {
+                apply_tcb_space_to_task(target_tid, c_root, v_root, bcap, buffer_addr);
+            }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, is_call);
+            Ok(())
+        }
+        INV_TCBSETSPACE => {
+            if length < 2 || extra.n < 3 { return Err(SE_TRUNCATED_MESSAGE); }
+            let c_root_data = get_arg(tid, 0);
+            let v_root_data = get_arg(tid, 1);
+            let fh_cap = extra.caps[0];
+            let c_root_cap = extra.caps[1];
+            let v_root_cap = extra.caps[2];
+            if !valid_fault_handler(&fh_cap) { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
+            let c_root = if c_root_data != 0 { cspace::update_cap_data(false, c_root_data, c_root_cap) } else { c_root_cap };
+            if !cspace::is_valid_cnode(&c_root) { return Err(SE_ILLEGAL_OPERATION); }
+            let v_root = if v_root_data != 0 { cspace::update_cap_data(false, v_root_data, v_root_cap) } else { v_root_cap };
+            if !cspace::is_valid_vspace(&v_root) { return Err(SE_ILLEGAL_OPERATION); }
+            object::tcb_set_slot(tcb_id, object::TCB_FAULT_HANDLER, fh_cap);
+            object::tcb_set_slot(tcb_id, object::TCB_CTABLE, c_root);
+            object::tcb_set_slot(tcb_id, object::TCB_VTABLE, v_root);
+            if target_tid != 0 {
+                let t = sched::task_mut(target_tid);
+                t.fault_cap = fh_cap;
+                t.root_cap = c_root;
+                if let ObjKind::CNode(id) = c_root.kind { t.cspace = id; }
+                if let ObjKind::VSpace(vs) = v_root.kind {
+                    if let Some(root) = object::vspace_root(vs) { t.cr3 = root; t.pcid = object::vspace_pcid(root); }
+                }
+            }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, is_call);
+            Ok(())
+        }
+        INV_TCBSETIPCBUFFER => {
+            if length < 1 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+            let buffer_addr = get_arg(tid, 0);
+            let bcap = extra.caps[0];
+            if !matches!(bcap.kind, ObjKind::Frame(_)) { return Err(SE_ILLEGAL_OPERATION); }
+            if (buffer_addr & ((1u64 << IPC_BUF_SIZE_BITS) - 1)) != 0 { return Err(SE_ALIGNMENT_ERROR); }
+            object::tcb_set_slot(tcb_id, object::TCB_BUFFER, bcap);
+            object::tcb_set_ipcbuf_va(tcb_id, buffer_addr);
+            if target_tid != 0 {
+                let t = sched::task_mut(target_tid);
+                t.ipcbuf_cap = bcap;
+                t.ipcbuf_va = buffer_addr;
+                if let ObjKind::Frame(fid) = bcap.kind {
+                    if let Some(phys) = object::frame_info(fid) {
+                        t.ipcbuf_phys = phys + (buffer_addr & 0xfff);
+                    }
+                }
+            }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, is_call);
+            Ok(())
+        }
+        INV_TCBSETPRIORITY => {
+            if length < 1 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+            let new_prio = get_arg(tid, 0);
+            let auth = extra.caps[0];
+            let auth_tcb = match auth.kind { ObjKind::Tcb(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
+            let mcp = object::tcb_mcp(auth_tcb) as u64;
+            if new_prio > mcp { error::set_range_error(0, mcp); return Err(SE_RANGE_ERROR); }
+            object::tcb_set_prio(tcb_id, new_prio as u8);
+            if target_tid != 0 { sched::set_priority(target_tid, new_prio as u8); }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, is_call);
+            Ok(())
+        }
+        INV_TCBSETMCPRIORITY => {
+            if length < 1 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+            let new_mcp = get_arg(tid, 0);
+            let auth = extra.caps[0];
+            let auth_tcb = match auth.kind { ObjKind::Tcb(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
+            let mcp = object::tcb_mcp(auth_tcb) as u64;
+            if new_mcp > mcp { error::set_range_error(0, mcp); return Err(SE_RANGE_ERROR); }
+            object::tcb_set_mcp(tcb_id, new_mcp as u8);
+            if target_tid != 0 { sched::set_mcp(target_tid, new_mcp as u8); }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, is_call);
+            Ok(())
+        }
+        INV_TCBSETSCHEDPARAMS => {
+            if length < 2 || extra.n < 3 { return Err(SE_TRUNCATED_MESSAGE); }
+            let new_mcp = get_arg(tid, 0);
+            let new_prio = get_arg(tid, 1);
+            let auth = extra.caps[0];
+            let sc_cap = extra.caps[1];
+            let fh_cap = extra.caps[2];
+            let auth_tcb = match auth.kind { ObjKind::Tcb(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
+            // seL4 decodeSetSchedParams order: checkPrio(mcp), checkPrio(prio),
+            // then scCap type/bind checks (incl. null-SC self check), then
+            // validFaultHandler.
+            let mcp = object::tcb_mcp(auth_tcb) as u64;
+            if new_mcp > mcp { error::set_range_error(0, mcp); return Err(SE_RANGE_ERROR); }
+            if new_prio > mcp { error::set_range_error(0, mcp); return Err(SE_RANGE_ERROR); }
+            if let ObjKind::SchedContext(sc_id, _) = sc_cap.kind {
+                if object::tcb_sc(tcb_id) != 0 && object::tcb_sc(tcb_id) != sc_id {
+                    return Err(SE_ILLEGAL_OPERATION);
+                }
+                if object::sc_bound_task(sc_id) >= 0 && object::sc_bound_task(sc_id) as usize != target_tid {
+                    return Err(SE_ILLEGAL_OPERATION);
+                }
+                if target_tid != 0 && sched::task_ref(target_tid).state == sched::ST_BLOCKED {
+                    // seL4: tcb blocked and SC not schedulable -> IllegalOperation.
+                    let (b, _) = object::sc_config(sc_id).unwrap_or((0, 0));
+                    let active = sched::task_ref(target_tid).sc_obj == sc_id && sched::sc_remaining_of(target_tid) > 0;
+                    if !active && b == 0 { return Err(SE_ILLEGAL_OPERATION); }
+                }
+                object::tcb_set_sc(tcb_id, sc_id);
+                if target_tid != 0 {
+                    if let Some((b, p)) = object::sc_config(sc_id) {
+                        sched::bind_sc_refills_pub(target_tid, sc_id, b, p);
+                    }
+                    sched::task_mut(target_tid).sc_obj = sc_id;
+                }
+                let _ = object::sc_bind(sc_id, target_tid);
+            } else if sc_cap.is_null() {
+                // seL4: changing the sched_context of the current thread to
+                // null is IllegalOperation.
+                if target_tid == tid { return Err(SE_ILLEGAL_OPERATION); }
+            } else {
+                error::set_invalid_capability(2);
+                return Err(SE_INVALID_CAPABILITY);
+            }
+            if !valid_fault_handler(&fh_cap) { error::set_invalid_capability(3); return Err(SE_INVALID_CAPABILITY); }
+            object::tcb_set_slot(tcb_id, object::TCB_FAULT_HANDLER, fh_cap);
+            object::tcb_set_prio(tcb_id, new_prio as u8);
+            object::tcb_set_mcp(tcb_id, new_mcp as u8);
+            if target_tid != 0 {
+                sched::set_priority(target_tid, new_prio as u8);
+                sched::set_mcp(target_tid, new_mcp as u8);
+                sched::task_mut(target_tid).fault_cap = fh_cap;
+            }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, is_call);
+            Ok(())
+        }
+        INV_TCBSETTIMEOUTENDPOINT => {
+            if extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+            let fh_cap = extra.caps[0];
+            if !valid_fault_handler(&fh_cap) { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
+            object::tcb_set_slot(tcb_id, object::TCB_TIMEOUT_HANDLER, fh_cap);
+            if target_tid != 0 { sched::task_mut(target_tid).timeout_cap = fh_cap; }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, is_call);
+            Ok(())
+        }
+        INV_TCBSUSPEND => {
+            if target_tid != 0 {
+                sched::suspend_task(target_tid);
+            } else {
+                // Unbound TCB: seL4 suspend() marks the thread Inactive and
+                // cancels any pending IPC state on the object.
+                object::tcb_set_entry_stack(tcb_id, 0, 0);
+                object::tcb_clear_ipc_state(tcb_id);
+            }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, is_call);
+            Ok(())
+        }
+        INV_TCBRESUME => {
+            if target_tid != 0 {
+                let t = sched::task_ref(target_tid);
+                if t.state == sched::ST_SUSPENDED {
+                    sched::start_task(target_tid);
+                } else {
+                    sched::resume_task(target_tid);
+                }
+            }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, is_call);
+            Ok(())
+        }
+        INV_TCBBINDNOTIFICATION => {
+            if extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+            let ncap = extra.caps[0];
+            // seL4 decodeBindNotification: every failure is IllegalOperation
+            // (wrong cap type, already bound, no receive right, ntfn busy).
+            let ntfn_id = match ncap.kind {
+                ObjKind::Notification(id) => id,
+                _ => return Err(SE_ILLEGAL_OPERATION),
+            };
+            if object::tcb_bound_ntfn(tcb_id) != 0 { return Err(SE_ILLEGAL_OPERATION); }
+            if !ncap.can_receive() { return Err(SE_ILLEGAL_OPERATION); }
+            if object::notification_bound_tcb(ntfn_id) >= 0 { return Err(SE_ILLEGAL_OPERATION); }
+            if object::notification_has_waiters(ntfn_id) { return Err(SE_ILLEGAL_OPERATION); }
+            object::tcb_set_bound_ntfn(tcb_id, ntfn_id);
+            if !object::notification_bind_tcb(ntfn_id, if target_tid != 0 { target_tid as i32 } else { -1 }) {
+                object::tcb_set_bound_ntfn(tcb_id, 0);
+                return Err(SE_ILLEGAL_OPERATION);
+            }
+            if target_tid != 0 { sched::task_mut(target_tid).bound_ntfn = ntfn_id; }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, is_call);
+            Ok(())
+        }
+        INV_TCBUNBINDNOTIFICATION => {
+            let old = object::tcb_bound_ntfn(tcb_id);
+            if old == 0 { return Err(SE_ILLEGAL_OPERATION); }
+            object::notification_unbind_tcb(old);
+            object::tcb_set_bound_ntfn(tcb_id, 0);
+            if target_tid != 0 { sched::task_mut(target_tid).bound_ntfn = 0; }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, is_call);
+            Ok(())
+        }
+        INV_TCBSETTLSBASE => {
+            if length < 1 { return Err(SE_TRUNCATED_MESSAGE); }
+            let tls = get_arg(tid, 0);
+            if target_tid != 0 {
+                sched::set_tls_base(target_tid, tls);
+                sched::task_mut(target_tid).regs_valid = true;
+                // seL4 invokeSetTLSBase: for the running thread publish the new
+                // TLS base to hardware immediately.
+                if target_tid == tid { crate::arch::set_hw_tls_base(tls); }
+            } else {
+                object::tcb_set_tls_base(tcb_id, tls);
+            }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, is_call);
+            Ok(())
+        }
+        INV_TCBSETFLAGS => {
+            if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
+            let clear = get_arg(tid, 0);
+            let set = get_arg(tid, 1);
+            let flags = (object::tcb_flags(tcb_id) & !clear) | (set & TCB_FLAG_MASK);
+            object::tcb_set_flags(tcb_id, flags);
+            if target_tid != 0 { sched::task_mut(target_tid).fpu_disabled = (flags & TCB_FLAG_FPU_DISABLED) != 0; }
+            // seL4 invokeSetFlags: fpuDisabled set -> fpuRelease(thread):
+            // discard the target thread's saved FPU state and, if it is the
+            // current thread, reset the hardware to the default state.
+            if (flags & TCB_FLAG_FPU_DISABLED) != 0 {
+                if target_tid != 0 {
+                    sched::task_mut(target_tid).fpu = sched::FpuArea::init_state();
+                }
+                if target_tid == tid { crate::arch::fpu_reset_current(); }
+            } else if target_tid == tid {
+                // clearing fpuDisabled on the running thread: lazyFPURestore
+                crate::arch::fpu_reset_current();
+            }
+            if is_call {
+                let ct = sched::task_mut(tid);
+                regs::set_mr(&mut ct.regs, 0, flags);
+                regs::set(&mut ct.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
+                regs::set(&mut ct.regs, regs::BADGE_REG, 0);
+                ct.state = sched::ST_RUNNABLE;
+            }
+            Ok(())
+        }
+        _ => {
+            // seL4 x86 TCB_SetEPTRoot (CONFIG_VTX only): extra cap must be an
+            // EPT PML4 cap; install its root as the thread's VCPU EPT root.
+            #[cfg(target_arch = "x86_64")]
+            if label == crate::abi::arch_labels::INV_TCBSETEPTROOT {
+                if extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+                let ecap = extra.caps[0];
+                let ept_id = match ecap.kind {
+                    ObjKind::EptPml4(id) => id,
+                    _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
+                };
+                let pa = object::ept_pml4_pa(ept_id).ok_or(SE_INVALID_CAPABILITY)?;
+                object::tcb_set_vcpu_ept(tcb_id, ept_id);
+                if target_tid != 0 {
+                    if let Some(vc) = object::tcb_vcpu(tcb_id) {
+                        if let Some(h) = object::vcpu_handle(vc) {
+                            let _ = crate::vmm::set_ept_root(h, pa, ept_id);
+                        }
+                    }
+                }
+                sched::task_mut(tid).state = sched::ST_RUNNABLE;
+                complete_invocation_success(tid, is_call);
+                return Ok(());
+            }
+            let _ = tcb_id;
+            return Err(SE_ILLEGAL_OPERATION);
+        }
+    }
+}
+
+fn valid_fault_handler(cap: &Cap) -> bool {
+    match cap.kind {
+        ObjKind::Empty => true,
+        ObjKind::Endpoint(_) => cap.can_send() && (cap.can_grant() || cap.can_grant_reply()),
+        _ => false,
+    }
+}
+
+fn apply_tcb_space_to_task(tid: usize, c_root: Cap, v_root: Cap, bcap: Cap, buffer_addr: u64) {
+    let t = sched::task_mut(tid);
+    t.root_cap = c_root;
+    if let ObjKind::CNode(id) = c_root.kind { t.cspace = id; }
+    if let ObjKind::VSpace(vs) = v_root.kind {
+        if let Some(root) = object::vspace_root(vs) {
+            t.cr3 = root;
+            t.pcid = object::vspace_pcid(root);
+            crate::clock::map_into(root);
+            if bcap.is_null() && t.ipcbuf_phys != 0 && t.ipcbuf_va != 0 {
+                crate::arch::map_page(root, t.ipcbuf_va, t.ipcbuf_phys,
+                    crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER);
+            }
+        }
+    }
+    t.ipcbuf_cap = bcap;
+    t.ipcbuf_va = buffer_addr;
+    if let ObjKind::Frame(fid) = bcap.kind {
+        if let Some(phys) = object::frame_info(fid) {
+            t.ipcbuf_phys = phys + (buffer_addr & 0xfff);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Domain
+// ---------------------------------------------------------------------------
+
+fn decode_domain_invocation(a: &Args, length: u64) -> Result<(), u64> {
+    let tid = a.tid;
+    match a.label as u32 {
+        INV_DOMAINSETSET => {
+            if length < 1 { return Err(SE_TRUNCATED_MESSAGE); }
+            if a.extra_caps_n() == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+            let domain = get_arg(tid, 0);
+            if domain >= NUM_DOMAINS as u64 { error::set_invalid_argument(0); return Err(SE_INVALID_ARGUMENT); }
+            let tcap = a.extra_cap(tid, 0);
+            let tcb_id = match tcap.kind {
+                ObjKind::Tcb(id) => id,
+                _ => { error::set_invalid_argument(1); return Err(SE_INVALID_ARGUMENT); }
+            };
+            object::tcb_set_domain(tcb_id, domain as u8);
+            let bound = object::tcb_bound_tid(tcb_id);
+            if bound > 0 && (bound as usize) < sched::task_count() { sched::set_task_domain(bound as usize, domain as u8); }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, a.is_call);
+            Ok(())
+        }
+        INV_DOMAINSCHEDULECONFIGURE => {
+            if length < 3 { return Err(SE_TRUNCATED_MESSAGE); }
+            // seL4 domain.c decodeDomainScheduleConfigure: error precedence is
+            // index -> domain -> duration range -> end-marker consistency ->
+            // starting schedule duration.
+            let index = get_arg(tid, 0) as usize;
+            let domain = get_arg(tid, 1);
+            let duration = get_arg(tid, 2);
+            if index >= sched::DOMAIN_SCHEDULE_LEN - 1 {
+                error::set_range_error(0, (sched::DOMAIN_SCHEDULE_LEN - 2) as u64);
+                return Err(SE_RANGE_ERROR);
+            }
+            if domain >= NUM_DOMAINS as u64 {
+                error::set_range_error(0, (NUM_DOMAINS - 1) as u64);
+                return Err(SE_RANGE_ERROR);
+            }
+            if duration > crate::abi::DSCHED_MAX_DURATION {
+                error::set_invalid_argument(2);
+                return Err(SE_INVALID_ARGUMENT);
+            }
+            if duration == 0 && domain != 0 {
+                error::set_invalid_argument(1);
+                return Err(SE_INVALID_ARGUMENT);
+            }
+            if index == sched::domain_schedule_start() && duration == 0 {
+                error::set_invalid_argument(2);
+                return Err(SE_INVALID_ARGUMENT);
+            }
+            sched::domain_schedule_configure(index, domain as u8, duration);
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, a.is_call);
+            Ok(())
+        }
+        INV_DOMAINSCHEDULESETSTART => {
+            if length < 1 { return Err(SE_TRUNCATED_MESSAGE); }
+            let index = get_arg(tid, 0) as usize;
+            if index >= sched::DOMAIN_SCHEDULE_LEN {
+                error::set_range_error(0, (sched::DOMAIN_SCHEDULE_LEN - 1) as u64);
+                return Err(SE_RANGE_ERROR);
+            }
+            if sched::domain_schedule_entry(index).map_or(true, sched::dsched_is_end_marker) {
+                error::set_invalid_argument(0);
+                return Err(SE_INVALID_ARGUMENT);
+            }
+            sched::domain_schedule_set_start(index);
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, a.is_call);
+            Ok(())
+        }
+        _ => Err(SE_ILLEGAL_OPERATION),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IRQ
+// ---------------------------------------------------------------------------
+
+fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) -> Result<(), u64> {
+    let extra = a.extra;
+    let tid = a.tid;
+    let label = a.label as u32;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::abi::arch_labels::*;
+        if label == INV_X86IRQISSUEIRQHANDLERIOAPIC || label == INV_X86IRQISSUEIRQHANDLERMSI {
+            return decode_x86_irq_control_invocation(a, length, label);
+        }
+    }
+    if label != INV_IRQISSUEIRQHANDLER { return Err(SE_ILLEGAL_OPERATION); }
+    if length < 3 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // seL4 Arch_checkIRQ on pc99 with PIC: only the ISA range 0..15 is
+        // an IRQIssueIRQHandler; everything else uses the IOAPIC/MSI variants.
+        let irq_w = get_arg(tid, 0);
+        if irq_w > 15 {
+            error::set_range_error(0, 15);
+            return Err(SE_RANGE_ERROR);
+        }
+    }
+    let irq_w = get_arg(tid, 0);
+    let index = get_arg(tid, 1);
+    let depth = get_arg(tid, 2);
+    if irq_w > 255 { error::set_range_error(0, 255); return Err(SE_RANGE_ERROR); }
+    let irq = irq_w as u8;
+    // seL4 isIRQActive: the global IRQ table tracks issued handlers (bound or
+    // not) plus kernel-reserved lines; already active -> RevokeFirst.
+    if object::irq_is_active(irq) || object::notification_for_irq(irq).is_some() {
+        return Err(SE_REVOKE_FIRST);
+    }
+    let cnode_cap = extra.caps[0];
+    let dest = cspace::lookup_target_slot(tid, cnode_cap, index, depth)?;
+    if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
+    let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
+    let cap = Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0);
+    dest.set(tid, cap);
+    sched::task_mut(tid).state = sched::ST_RUNNABLE;
+    complete_invocation_success(tid, a.is_call);
+    Ok(())
+}
+
+/// seL4 x86 `Arch_decodeIRQControlInvocation` for X86IRQIssueIRQHandlerIOAPIC
+/// and X86IRQIssueIRQHandlerMSI (irq = syscall arg 6, range irq_user_min..max).
+#[cfg(target_arch = "x86_64")]
+fn decode_x86_irq_control_invocation(
+    a: &Args, length: u64, label: u32,
+) -> Result<(), u64> {
+    use crate::abi::arch_labels::*;
+    let extra = a.extra;
+    let tid = a.tid;
+    // seL4 pc99: IRQ_INT_OFFSET = 0x20, irq_user_min = 8, irq_user_max = 123
+    // (vectors 0x28..0x9b); vector = irq + 0x20.
+    const IRQ_INT_OFFSET: u64 = 0x20;
+    const IRQ_USER_MIN: u64 = 8;
+    const IRQ_USER_MAX: u64 = 123;
+    if length < 7 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+    // seL4 reads index/depth from args 0/1 and the extra cap from slot 0;
+    // easyrt's irq_control_get passes [irq, index, depth] for the PIC variant,
+    // while libsel4's x86 GetIOAPIC/GetMSI pass [index, depth, ..., irq] (arg 6).
+    // Accept libsel4's exact layout for these two invocations.
+    let index = get_arg(tid, 0);
+    let depth = get_arg(tid, 1);
+    let irq_w = get_arg(tid, 6);
+    if irq_w > IRQ_USER_MAX - IRQ_USER_MIN {
+        error::set_range_error(0, IRQ_USER_MAX - IRQ_USER_MIN);
+        return Err(SE_RANGE_ERROR);
+    }
+    let irq = (irq_w + IRQ_USER_MIN) as u8;
+    if object::irq_is_active(irq) || object::notification_for_irq(irq).is_some() {
+        return Err(SE_REVOKE_FIRST);
+    }
+    let vector = (irq_w + IRQ_USER_MIN + IRQ_INT_OFFSET) as u8;
+    let cnode_cap = extra.caps[0];
+    let dest = cspace::lookup_target_slot(tid, cnode_cap, index, depth)?;
+    if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
+    if label == INV_X86IRQISSUEIRQHANDLERIOAPIC {
+        let ioapic = get_arg(tid, 2);
+        let pin = get_arg(tid, 3);
+        let level = get_arg(tid, 4);
+        let polarity = get_arg(tid, 5);
+        crate::arch::x86_64::ioapic::decode_map_pin(ioapic, pin, level, polarity)?;
+        if !crate::arch::x86_64::ioapic::map_pin(ioapic as u32, pin as u32, level as u32, polarity as u32, vector) {
+            error::set_range_error(0, 1);
+            return Err(SE_RANGE_ERROR);
+        }
+        let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
+        object::set_irq_handler_pin(hid, ioapic as u8, pin as u8);
+        let cap = Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0);
+        dest.set(tid, cap);
+        sched::task_mut(tid).state = sched::ST_RUNNABLE;
+        complete_invocation_success(tid, a.is_call);
+        return Ok(());
+    } else {
+        // X86IRQIssueIRQHandlerMSI: pci_bus, pci_dev, pci_func, handle. seL4
+        // validates the bus/dev/func ranges; the vector is trusted from user.
+        const PCI_BUS_MAX: u64 = 255;
+        const PCI_DEV_MAX: u64 = 31;
+        const PCI_FUNC_MAX: u64 = 7;
+        let pci_bus = get_arg(tid, 2);
+        let pci_dev = get_arg(tid, 3);
+        let pci_func = get_arg(tid, 4);
+        if pci_bus > PCI_BUS_MAX { error::set_range_error(0, PCI_BUS_MAX); return Err(SE_RANGE_ERROR); }
+        if pci_dev > PCI_DEV_MAX { error::set_range_error(0, PCI_DEV_MAX); return Err(SE_RANGE_ERROR); }
+        if pci_func > PCI_FUNC_MAX { error::set_range_error(0, PCI_FUNC_MAX); return Err(SE_RANGE_ERROR); }
+    }
+    let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
+    let cap = Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0);
+    dest.set(tid, cap);
+    sched::task_mut(tid).state = sched::ST_RUNNABLE;
+    complete_invocation_success(tid, a.is_call);
+    Ok(())
+}
+
+fn decode_irq_handler_invocation(a: &Args, irq_id: u64) -> Result<(), u64> {
+    let extra = a.extra;
+    let tid = a.tid;
+    match a.label as u32 {
+        INV_IRQACKIRQ => {
+            // seL4 invokeIRQHandler_AckIRQ: maskInterrupt(false, irq) unmasks
+            // the IOAPIC redirection entry (it was masked on delivery in the
+            // ISR, seL4 handleInterrupt IRQSignal). Never writes vector 0.
+            object::set_irq_handler_active(irq_id, false);
+            #[cfg(target_arch = "x86_64")]
+            if let Some((io, pin)) = object::irq_handler_pin(irq_id) {
+                let _ = crate::arch::x86_64::ioapic::mask_pin(io as u32, pin as u32, false);
+            }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, a.is_call);
+            Ok(())
+        }
+        INV_IRQSETIRQHANDLER => {
+            if extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+            let ncap = extra.caps[0];
+            let nid = match ncap.kind {
+                ObjKind::Notification(id) if ncap.can_send() => id,
+                _ => { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+            };
+            if !object::bind_irq_via_handler(irq_id, nid) { return Err(SE_ILLEGAL_OPERATION); }
+            // x86: route the GSI to a distinct vector so the IDT dispatches it
+            // to the bound notification (vector 0x40 + gsi).
+            // IOAPIC pins for user GSIs are programmed by the
+            // X86IRQIssueIRQHandlerIOAPIC invocation itself (seL4
+            // invokeIssueIRQHandlerIOAPIC). For the legacy IRQIssueIRQHandler
+            // ISA numbers (1..15) QEMU routes GSI == irq; program the pin once
+            // and remember it so AckIRQ can unmask it. IRQ0 is the kernel PIT
+            // timer (reserved, never issueable).
+            #[cfg(target_arch = "x86_64")]
+            {
+                let irq = object::irq_of_handler(irq_id);
+                if irq != 255 && object::irq_handler_pin(irq_id).is_none() && irq >= 1 && irq < 16 {
+                    let vec = 0x40 + irq;
+                    if crate::arch::x86_64::ioapic::map_pin(0, irq as u32, 1, 1, vec) {
+                        object::set_irq_handler_pin(irq_id, 0, irq);
+                    }
+                }
+            }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, a.is_call);
+            Ok(())
+        }
+        INV_IRQCLEARIRQHANDLER => {
+            let irq = object::irq_of_handler(irq_id);
+            if let Some(nid) = object::notification_for_irq(irq) {
+                object::unbind_notification_irq(nid);
+            }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, a.is_call);
+            Ok(())
+        }
+        _ => Err(SE_ILLEGAL_OPERATION),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SchedControl / SchedContext
+// ---------------------------------------------------------------------------
+
+fn decode_sched_control_invocation(a: &Args, _core: u64, length: u64) -> Result<(), u64> {
+    let extra = a.extra;
+    let tid = a.tid;
+    if a.label as u32 != INV_SCHEDCONTROLCONFIGUREFLAGS { return Err(SE_ILLEGAL_OPERATION); }
+    if extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+    if length < 5 { return Err(SE_TRUNCATED_MESSAGE); }
+    // seL4 schedcontrol.c decodeSchedControl_ConfigureFlags: the budget and
+    // period arguments are in microseconds; convert with usToTicks. Error
+    // checks follow seL4's order: budget range, period range, MIN_BUDGET,
+    // budget <= period, target cap type, extra_refills range.
+    let budget_us = get_arg(tid, 0);
+    let period_us = get_arg(tid, 1);
+    let extra_refills = get_arg(tid, 2);
+    let badge = get_arg(tid, 3);
+    let flags = get_arg(tid, 4);
+    if budget_us > MAX_PERIOD_US {
+        error::set_range_error(0, MAX_PERIOD_US);
+        return Err(SE_RANGE_ERROR);
+    }
+    let budget_ticks = crate::clock::us_to_ticks(budget_us);
+    if period_us > MAX_PERIOD_US {
+        error::set_range_error(0, MAX_PERIOD_US);
+        return Err(SE_RANGE_ERROR);
+    }
+    let period_ticks = crate::clock::us_to_ticks(period_us);
+    if budget_ticks < MIN_BUDGET_TICKS {
+        error::set_range_error(0, MAX_PERIOD_US);
+        return Err(SE_RANGE_ERROR);
+    }
+    if period_ticks < MIN_BUDGET_TICKS {
+        error::set_range_error(0, MAX_PERIOD_US);
+        return Err(SE_RANGE_ERROR);
+    }
+    if budget_ticks > period_ticks {
+        error::set_range_error(0, period_us);
+        return Err(SE_RANGE_ERROR);
+    }
+    let target = extra.caps[0];
+    let (sc_id, size_bits) = match target.kind {
+        ObjKind::SchedContext(id, sb) => (id, sb),
+        _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
+    };
+    // seL4 refill_absolute_max(targetCap): depends on the SC object size.
+    // extra_refills + MIN_REFILLS(2) is the refill capacity.
+    let max_refills = object::sc_absolute_max_refills(size_bits);
+    if max_refills < 2 || extra_refills > max_refills - 2 {
+        error::set_range_error(0, max_refills.saturating_sub(2));
+        return Err(SE_RANGE_ERROR);
+    }
+    let refill_cap = (extra_refills + 2) as u8;
+    // seL4 round-robin hack: budget == period is stored with period 0 (the
+    // budget is always ready to be refilled and the thread stays runnable).
+    let (budget, period) = if budget_ticks == period_ticks {
+        (budget_ticks, 0u64)
+    } else {
+        (budget_ticks, period_ticks)
+    };
+    let _ = object::sc_configure_refills(sc_id, budget, period, refill_cap);
+    object::sc_set_badge(sc_id, badge);
+    object::sc_set_sporadic(sc_id, (flags & SCHEDCONTEXT_SPORADIC) != 0);
+    // If bound to a task, propagate the new budget/period.
+    let bound = object::sc_bound_task(sc_id);
+    if bound > 0 && (bound as usize) < sched::task_count() {
+        sched::bind_sc_refills_pub(bound as usize, sc_id, budget, period);
+    }
+    sched::task_mut(tid).state = sched::ST_RUNNABLE;
+    complete_invocation_success(tid, a.is_call);
+    Ok(())
+}
+
+fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: bool) -> Result<(), u64> {
+    let extra = a.extra;
+    let tid = a.tid;
+    match a.label as u32 {
+        INV_SCHEDCONTEXTCONSUMED => {
+            // seL4 schedContext_updateConsumed: fold in the current thread's
+            // uncharged tick counter, return the total, and clear scConsumed.
+            // seL4 schedContext_updateConsumed: current thread folds in its
+            // uncharged ticks, returns time_t microseconds and clears scConsumed.
+            let cur_is_bound = {
+                let t = sched::task_ref(tid);
+                t.sc_obj == sc_id
+            };
+            if cur_is_bound { object::sc_charge_consumed(sc_id, 1); }
+            let consumed_ticks = object::sc_take_consumed(sc_id);
+            let consumed = crate::clock::ticks_to_us(consumed_ticks);
+            if is_call {
+                let t = sched::task_mut(tid);
+                regs::set_mr(&mut t.regs, 0, consumed);
+                regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
+                regs::set(&mut t.regs, regs::BADGE_REG, 0);
+                t.state = sched::ST_RUNNABLE;
+            }
+            Ok(())
+        }
+        INV_SCHEDCONTEXTBIND => {
+            if extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+            let c = extra.caps[0];
+            match c.kind {
+                ObjKind::Tcb(tcb_id) => {
+                    if object::sc_bound_task(sc_id) >= 0 || object::tcb_sc(tcb_id) != 0 { return Err(SE_ILLEGAL_OPERATION); }
+                    object::sc_bind(sc_id, object::tcb_bound_tid(tcb_id) as usize);
+                    object::tcb_set_sc(tcb_id, sc_id);
+                    let bound = object::tcb_bound_tid(tcb_id);
+                    if bound > 0 && (bound as usize) < sched::task_count() {
+                        if let Some((b, p)) = object::sc_config(sc_id) {
+                            sched::bind_sc_refills_pub(bound as usize, sc_id, b, p);
+                        }
+                    }
+                }
+                ObjKind::Notification(nid) => {
+                    if !object::sc_bind_ntfn(sc_id, nid) { return Err(SE_ILLEGAL_OPERATION); }
+                }
+                _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
+            }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, a.is_call);
+            Ok(())
+        }
+        INV_SCHEDCONTEXTUNBINDOBJECT => {
+            if extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+            let c = extra.caps[0];
+            match c.kind {
+                ObjKind::Tcb(tcb_id) => {
+                    let bound = object::tcb_bound_tid(tcb_id);
+                    if object::sc_bound_task(sc_id) != bound { return Err(SE_ILLEGAL_OPERATION); }
+                    if bound > 0 && bound as usize == tid { return Err(SE_ILLEGAL_OPERATION); }
+                    object::tcb_set_sc(tcb_id, 0);
+                    if bound > 0 && (bound as usize) < sched::task_count() { sched::unbind_sc_from_task(bound as usize); }
+                    object::sc_unbind_task(if bound > 0 { bound as usize } else { 0 });
+                }
+                ObjKind::Notification(nid) => {
+                    if object::notification_sc(nid) != sc_id { return Err(SE_ILLEGAL_OPERATION); }
+                    object::sc_unbind_ntfn(sc_id);
+                }
+                _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
+            }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, a.is_call);
+            Ok(())
+        }
+        INV_SCHEDCONTEXTUNBIND => {
+            let bound = object::sc_bound_task(sc_id);
+            if bound > 0 && bound as usize == tid { return Err(SE_ILLEGAL_OPERATION); }
+            if bound > 0 && (bound as usize) < sched::task_count() {
+                sched::unbind_sc_from_task(bound as usize);
+                object::tcb_set_sc(object::tcb_of_task(bound as usize), 0);
+            }
+            object::sc_unbind_task(if bound > 0 { bound as usize } else { 0 });
+            object::sc_unbind_ntfn(sc_id);
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, a.is_call);
+            Ok(())
+        }
+        INV_SCHEDCONTEXTYIELDTO => {
+            // seL4 decodeSchedContext_YieldTo: the target SC must be bound to a
+            // TCB that is not the current thread and whose priority is within
+            // the caller's MCP.
+            let bound = object::sc_bound_task(sc_id);
+            if bound <= 0 || (bound as usize) >= sched::task_count() {
+                return Err(SE_ILLEGAL_OPERATION); // inactive SC
+            }
+            let target = bound as usize;
+            if target == tid { return Err(SE_ILLEGAL_OPERATION); } // yield to self
+            let cur_mcp = sched::task_ref(tid).mcp as u64;
+            let tprio = sched::task_ref(target).prio as u64;
+            if tprio > cur_mcp { return Err(SE_ILLEGAL_OPERATION); }
+            // invokeSchedContext_YieldTo: make target ready, move it to the
+            // front of the ready queue if its priority is lower than ours;
+            // otherwise put the caller and target in the queue and resched
+            // (the target runs next because we yield to it).
+            let cur_prio = sched::task_ref(tid).prio;
+            sched::yield_to(tid, target, tprio < cur_prio as u64);
+            if is_call {
+                let t = sched::task_mut(tid);
+                regs::set_mr(&mut t.regs, 0, 0);
+                regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
+                regs::set(&mut t.regs, regs::BADGE_REG, 0);
+                t.state = sched::ST_RUNNABLE;
+            }
+            Ok(())
+        }
+        _ => Err(SE_ILLEGAL_OPERATION),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ASID control / pool
+// ---------------------------------------------------------------------------
+
+fn decode_asid_control_invocation(a: &Args, length: u64) -> Result<(), u64> {
+    let extra = a.extra;
+    let tid = a.tid;
+    #[cfg(target_arch = "x86_64")]
+    let label = crate::abi::arch_labels::INV_X86ASIDCONTROLMAKEPOOL;
+    #[cfg(target_arch = "aarch64")]
+    let label = crate::abi::arch_labels::INV_ARMASIDCONTROLMAKEPOOL;
+    #[cfg(target_arch = "riscv64")]
+    let label = crate::abi::arch_labels::INV_RISCVASIDCONTROLMAKEPOOL;
+    if a.label as u32 != label { return Err(SE_ILLEGAL_OPERATION); }
+    if length < 2 || extra.n < 2 { return Err(SE_TRUNCATED_MESSAGE); }
+    let index = get_arg(tid, 0);
+    let depth = get_arg(tid, 1);
+    let untyped_cap = extra.caps[0];
+    let root_cap = extra.caps[1];
+    let (untyped_id, block_size, is_device) = match untyped_cap.kind {
+        ObjKind::Untyped(id) => (id, untyped_cap.block_size, untyped_cap.is_device),
+        _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
+    };
+    // seL4 decodeX86ASIDControlInvocation: first find a free pool (no
+    // unallocated pool -> DeleteFirst), then validate the untyped / children.
+    let pool_cap = object::asid_pool_find_free_slot();
+    let Some(base) = pool_cap else { return Err(SE_DELETE_FIRST); };
+    if block_size as u32 != ASID_POOL_BITS || is_device {
+        error::set_invalid_capability(1);
+        return Err(SE_INVALID_CAPABILITY);
+    }
+    if object::untyped_has_children(untyped_id) { return Err(SE_REVOKE_FIRST); }
+    if untyped_cap.free_index != 0 { return Err(SE_REVOKE_FIRST); }
+    let dest = cspace::lookup_target_slot(tid, root_cap, index, depth)?;
+    if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
+    let (phys, len) = object::untyped_info(untyped_id).ok_or(SE_INVALID_CAPABILITY)?;
+    if len < (1u64 << ASID_POOL_BITS) { return Err(SE_INVALID_CAPABILITY); }
+    let pid = object::create_asid_pool(base << ASID_POOL_INDEX_BITS, phys).ok_or(SE_NOT_ENOUGH_MEMORY)?;
+    object::asid_pool_register_slot(pid, base);
+    object::untyped_add_child(untyped_id, pid);
+    let mut ncap = Cap::new(ObjKind::AsidPool(pid), Rights::ALL, 0);
+    ncap.parent_id = untyped_cap.id;
+    dest.set(tid, ncap);
+    sched::task_mut(tid).state = sched::ST_RUNNABLE;
+    complete_invocation_success(tid, a.is_call);
+    Ok(())
+}
+
+fn decode_asid_pool_invocation(a: &Args, pool_id: u64) -> Result<(), u64> {
+    let extra = a.extra;
+    let tid = a.tid;
+    #[cfg(target_arch = "x86_64")]
+    let label = crate::abi::arch_labels::INV_X86ASIDPOOLASSIGN;
+    #[cfg(target_arch = "aarch64")]
+    let label = crate::abi::arch_labels::INV_ARMASIDPOOLASSIGN;
+    #[cfg(target_arch = "riscv64")]
+    let label = crate::abi::arch_labels::INV_RISCVASIDPOOLASSIGN;
+    if a.label as u32 != label { return Err(SE_ILLEGAL_OPERATION); }
+    if extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+    let vcap = extra.caps[0];
+    // seL4: the VSpace root cap must be invalid/unmapped (not yet assigned an ASID).
+    let vs_id = match vcap.kind {
+        ObjKind::VSpace(id) => id,
+        _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
+    };
+    if vcap.mapped {
+        error::set_invalid_capability(1);
+        return Err(SE_INVALID_CAPABILITY);
+    }
+    // The pool must exist and be the pool registered at its base index.
+    if !object::asid_pool_registered(pool_id) {
+        error::set_failed_lookup(false, error::LookupFault::invalid_root());
+        return Err(SE_FAILED_LOOKUP);
+    }
+    let _root = object::vspace_root(vs_id).ok_or(SE_INVALID_CAPABILITY)?;
+    // First free ASID in the pool (bit 0 is never handed out: ASID 0 means invalid).
+    let asid = match object::asid_pool_alloc(pool_id) { Some(a) => a, None => return Err(SE_DELETE_FIRST) };
+    object::vspace_set_asid(vs_id, asid);
+    object::vspace_assign_pool(_root, pool_id, asid);
+    // seL4 performASIDPoolInvocation: write the updated (mapped, ASID-bearing)
+    // VSpace cap back into the slot the extra cap was looked up from.
+    let mut nc = vcap;
+    nc.mapped = true;
+    nc.map_type = crate::cap::MAP_VSPACE;
+    nc.mapped_asid = asid;
+    match extra.slots[0] {
+        Some(slot) => { slot.set(tid, nc); }
+        None => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
+    }
+    sched::task_mut(tid).state = sched::ST_RUNNABLE;
+    complete_invocation_success(tid, a.is_call);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Frame / PageTable / VSpace
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+fn page_map_label() -> u32 { crate::abi::arch_labels::INV_X86PAGEMAP }
+#[cfg(target_arch = "aarch64")]
+fn page_map_label() -> u32 { crate::abi::arch_labels::INV_ARMPAGEMAP }
+#[cfg(target_arch = "riscv64")]
+fn page_map_label() -> u32 { crate::abi::arch_labels::INV_RISCVPAGEMAP }
+
+#[cfg(target_arch = "x86_64")]
+fn page_unmap_label() -> u32 { crate::abi::arch_labels::INV_X86PAGEUNMAP }
+#[cfg(target_arch = "aarch64")]
+fn page_unmap_label() -> u32 { crate::abi::arch_labels::INV_ARMPAGEUNMAP }
+#[cfg(target_arch = "riscv64")]
+fn page_unmap_label() -> u32 { crate::abi::arch_labels::INV_RISCVPAGEUNMAP }
+
+#[cfg(target_arch = "x86_64")]
+fn page_getaddr_label() -> u32 { crate::abi::arch_labels::INV_X86PAGEGETADDRESS }
+#[cfg(target_arch = "aarch64")]
+fn page_getaddr_label() -> u32 { crate::abi::arch_labels::INV_ARMPAGEGETADDRESS }
+#[cfg(target_arch = "riscv64")]
+fn page_getaddr_label() -> u32 { crate::abi::arch_labels::INV_RISCVPAGEGETADDRESS }
+
+/// True if any live capability is a derivation descendant of `cap_id`
+/// (seL4 `isFinalCapability` negation, MDB children).
+fn cap_has_children(cap_id: u64) -> bool {
+    if cap_id == 0 { return false; }
+    use alloc::vec::Vec;
+    let mut edges: Vec<(u64, u64)> = Vec::new(); // (id, parent_id)
+    let mut collect = |caps: &crate::cap::CapTable| {
+        let n = caps.capacity();
+        for s in 0..n {
+            if let Some(c) = caps.get(s) {
+                if c.kind != ObjKind::Empty && c.parent_id != 0 { edges.push((c.id, c.parent_id)); }
+            }
+        }
+    };
+    for t in 0..sched::task_count() { collect(&sched::task_caps(t)); }
+    unsafe {
+        for i in 0..object::object_count() {
+            if let Some(ct) = object::cnode_table_at(i) { collect(ct); }
+        }
+    }
+    let mut ids: Vec<u64> = alloc::vec![cap_id];
+    let mut head = 0usize;
+    while head < ids.len() {
+        let cur = ids[head];
+        head += 1;
+        for &(id, parent) in edges.iter() {
+            if parent == cur && id != cap_id && !ids.contains(&id) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn decode_frame_invocation(
+    a: &Args, frame_id: u64, slot: cspace::SlotRef, length: u64, is_call: bool,
+) -> Result<(), u64> {
+    let extra = a.extra;
+    let tid = a.tid;
+    let label = a.label as u32;
+    if label == page_map_label() {
+        if length < 3 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+        let vaddr = get_arg(tid, 0);
+        let rights = Rights::from_word(get_arg(tid, 1));
+        let attr = get_arg(tid, 2);
+        let vspace_cap = extra.caps[0];
+        // seL4 decodeX86FrameInvocation / decodeARMFrameInvocation:
+        // isValidNativeRoot(vspaceCap) — the VSpace root must have an ASID
+        // (mapped) before a frame can be mapped into it.
+        if !cspace::is_valid_vspace(&vspace_cap) {
+            error::set_invalid_capability(1);
+            return Err(SE_INVALID_CAPABILITY);
+        }
+        let vs_id = match vspace_cap.kind { ObjKind::VSpace(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
+        let size = object::frame_size(frame_id);
+        let phys = object::frame_info(frame_id).ok_or(SE_INVALID_CAPABILITY)?;
+        let cap_rights = slot.cap(tid).rights;
+        let cur = slot.cap(tid);
+        // seL4 X86Frame/X86Page_Map: a mapped frame cap can only be remapped
+        // into the same VSpace (else InvalidCapability(1)) at the same VA
+        // (else InvalidArgument(0)).
+        if cur.mapped {
+            if cur.map_type != crate::cap::MAP_VSPACE || cur.mapped_asid != vs_id {
+                error::set_invalid_capability(1);
+                return Err(SE_INVALID_CAPABILITY);
+            }
+            if cur.mapped_vaddr != vaddr {
+                error::set_invalid_argument(0);
+                return Err(SE_INVALID_ARGUMENT);
+            }
+        }
+        // seL4 `vaddr > USER_TOP || vtop > USER_TOP`.
+        let top = vaddr.checked_add(size);
+        if vaddr > crate::arch::user_top() || top.is_none() || top.unwrap() > crate::arch::user_top() {
+            error::set_invalid_argument(0);
+            return Err(SE_INVALID_ARGUMENT);
+        }
+        // Restrict mapping rights by both the frame cap rights and the request.
+        let mut vm = Rights::NONE;
+        if rights.contains(Rights::READ) && cap_rights.contains(Rights::READ) { vm = vm | Rights::READ; }
+        if rights.contains(Rights::WRITE) && cap_rights.contains(Rights::WRITE) { vm = vm | Rights::WRITE; }
+        let mut perms = crate::arch::map::USER;
+        if vm.contains(Rights::READ) { perms |= crate::arch::map::READ; }
+        if vm.contains(Rights::WRITE) { perms |= crate::arch::map::WRITE; }
+        // seL4 makeUserPTE: nonexecutable = ExecuteNever attr || !cap_read.
+        let exec_never = {
+            #[cfg(target_arch = "x86_64")]
+            { false } // x86 user PTEs have no execute-never attribute (xd=0)
+            #[cfg(not(target_arch = "x86_64"))]
+            { (attr & VM_ATTR_EXECUTE_NEVER) != 0 }
+        };
+        if vm.contains(Rights::READ) && !exec_never { perms |= crate::arch::map::EXEC; }
+        if vaddr & (size - 1) != 0 { return Err(SE_ALIGNMENT_ERROR); }
+        let root = object::vspace_root(vs_id).ok_or(SE_INVALID_CAPABILITY)?;
+        let device_frame = object::frame_is_device(frame_id);
+        if cur.mapped {
+            // Remap: regenerate the leaf with the new rights/attributes; the
+            // existing leaf must have been mapped with the same frame size.
+            if crate::arch::probe_mapped_size(root, vaddr) != size {
+                error::set_invalid_argument(0);
+                return Err(SE_INVALID_ARGUMENT);
+            }
+            let ok = if device_frame {
+                crate::arch::protect_va(root, vaddr, perms, 0)
+            } else {
+                crate::arch::protect_va(root, vaddr, perms, attr)
+            };
+            if !ok { return Err(SE_ALIGNMENT_ERROR); }
+            object::note_vspace_mutation(root);
+            let mut nc = cur;
+            nc.mapped = true; nc.map_type = crate::cap::MAP_VSPACE; nc.mapped_asid = vs_id; nc.mapped_vaddr = vaddr;
+            slot.set(tid, nc);
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, is_call);
+            return Ok(());
+        }
+        if crate::arch::probe_mapped_size(root, vaddr) != 0 { return Err(SE_DELETE_FIRST); }
+        // seL4 Page_Map: a Frame retyped from a device untyped is mapped with
+        // device memory attributes (uncached, device-ordered) and is never
+        // treated as normal RAM.
+        if device_frame {
+            if size != crate::arch::page_size() { return Err(SE_INVALID_ARGUMENT); }
+            if !crate::arch::map_device_page(root, vaddr, phys, perms, attr) { return Err(SE_ALIGNMENT_ERROR); }
+        } else if !crate::arch::map_page_size(root, vaddr, phys, perms, attr, size) {
+            return Err(SE_ALIGNMENT_ERROR);
+        }
+        object::bump_frame_refs(frame_id, 1);
+        object::note_vspace_fresh_map(root);
+        // Record mapping on the frame cap.
+        let mut nc = slot.cap(tid);
+        nc.mapped = true;
+        nc.map_type = crate::cap::MAP_VSPACE;
+        nc.mapped_asid = vs_id;
+        nc.mapped_vaddr = vaddr;
+        slot.set(tid, nc);
+        sched::task_mut(tid).state = sched::ST_RUNNABLE;
+        complete_invocation_success(tid, is_call);
+        Ok(())
+    } else if {
+        #[cfg(target_arch = "x86_64")]
+        { label == crate::abi::arch_labels::INV_X86PAGEMAPIO }
+        #[cfg(not(target_arch = "x86_64"))]
+        { false }
+    } {
+        // seL4 decodeX86IOMapInvocation (X86PageMapIO): map a 4 KiB Frame into
+        // an IOSpace's I/O page table at `ioaddr` with DMA rights.
+        #[cfg(target_arch = "x86_64")]
+        {
+            if length < 2 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+            let ioaddr = get_arg(tid, 1);
+            let io_cap = extra.caps[0];
+            let io_id = match io_cap.kind {
+                ObjKind::IOSpace(id) => id,
+                _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
+            };
+            let size = object::frame_size(frame_id);
+            if size != crate::arch::page_size() {
+                error::set_invalid_capability(0);
+                return Err(SE_INVALID_CAPABILITY);
+            }
+            let mut cur = slot.cap(tid);
+            if cur.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+            if ioaddr & 0xfff != 0 { return Err(SE_ALIGNMENT_ERROR); }
+            let root = object::iospace_root(io_id).ok_or(SE_INVALID_CAPABILITY)?;
+            let phys = object::frame_info(frame_id).ok_or(SE_INVALID_CAPABILITY)?;
+            // DMA rights: read/write from the request masked by the frame cap.
+            let rights = Rights::from_word(get_arg(tid, 0));
+            let mut perms = 0u64;
+            if rights.contains(Rights::READ) && cur.rights.contains(Rights::READ) {
+                perms |= crate::arch::x86_64::iommu::R;
+            }
+            if rights.contains(Rights::WRITE) && cur.rights.contains(Rights::WRITE) {
+                perms |= crate::arch::x86_64::iommu::W;
+            }
+            if perms == 0 {
+                error::set_invalid_argument(0);
+                return Err(SE_INVALID_ARGUMENT);
+            }
+            if crate::vmm::iommu_translate(root, ioaddr).is_some() { return Err(SE_DELETE_FIRST); }
+            if !object::iospace_map(root, ioaddr, phys, perms) { return Err(SE_DELETE_FIRST); }
+            cur.mapped = true;
+            cur.map_type = crate::cap::MAP_IOSPACE;
+            cur.mapped_asid = io_id;
+            cur.mapped_vaddr = ioaddr;
+            slot.set(tid, cur);
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, is_call);
+            return Ok(());
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        { return Err(SE_ILLEGAL_OPERATION); }
+    } else if label == page_unmap_label() {
+        // seL4 Page_Unmap (performX86FrameInvocationUnmap -> unmapPage): remove
+        // only this cap's mapping (mapped VSpace + VA), sized to the frame.
+        let mut cap = slot.cap(tid);
+        let size = object::frame_size(frame_id);
+        let phys = object::frame_info(frame_id);
+        if cap.mapped {
+            let mut done = false;
+            #[cfg(target_arch = "x86_64")]
+            match cap.map_type {
+                crate::cap::MAP_IOSPACE => {
+                    if let Some(root) = object::iospace_root(cap.mapped_asid) {
+                        if crate::arch::x86_64::iommu::unmap(root, cap.mapped_vaddr) { done = true; }
+                    }
+                }
+                crate::cap::MAP_EPT => {
+                    if let Some(root) = object::ept_pml4_pa(cap.mapped_asid) {
+                        if crate::arch::x86_64::ept::unmap(root, cap.mapped_vaddr) { done = true; }
+                    }
+                }
+                _ => {}
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = &mut done;
+            if !done && cap.map_type == crate::cap::MAP_VSPACE {
+                if let Some(root) = object::vspace_root(cap.mapped_asid) {
+                    let va = cap.mapped_vaddr;
+                    // Only clear the leaf when it really maps this frame at the
+                    // frame's own size (a huge/small mix must not drop a leaf
+                    // belonging to another cap).
+                    let leaf_sz = crate::arch::probe_mapped_size(root, va);
+                    let pa = crate::arch::probe_paddr(root, va).map(|p| p & !(size - 1));
+                    if leaf_sz == size && (phys.is_none() || pa == phys) {
+                        let _ = crate::arch::unmap_va(root, va);
+                    }
+                    object::note_vspace_mutation(root);
+                }
+            }
+            object::bump_frame_refs(frame_id, -1);
+            cap.mapped = false;
+            cap.map_type = crate::cap::MAP_NONE;
+            cap.mapped_asid = 0;
+            cap.mapped_vaddr = 0;
+            slot.set(tid, cap);
+        }
+        sched::task_mut(tid).state = sched::ST_RUNNABLE;
+        complete_invocation_success(tid, is_call);
+        Ok(())
+    } else if {
+        #[cfg(target_arch = "x86_64")]
+        { label == crate::abi::arch_labels::INV_X86PAGEMAPEPT }
+        #[cfg(not(target_arch = "x86_64"))]
+        { false }
+    } {
+        // seL4 decodeX86EPTPageMap: map a Frame into an EPT PML4 at guest
+        // physical address `vaddr` with EPT R/W/X permissions (attr 6 =
+        // Uncached, 0 = Uncacheable per seL4_X86_EPT_VMAttributes).
+        #[cfg(target_arch = "x86_64")]
+        {
+            if length < 3 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+            let gpa = get_arg(tid, 0);
+            let rights = Rights::from_word(get_arg(tid, 1));
+            let _attr = get_arg(tid, 2);
+            let ept_id = match extra.caps[0].kind {
+                ObjKind::EptPml4(id) => id,
+                _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
+            };
+            let root = object::ept_pml4_pa(ept_id).ok_or(SE_INVALID_CAPABILITY)?;
+            let size = object::frame_size(frame_id);
+            let phys = object::frame_info(frame_id).ok_or(SE_INVALID_CAPABILITY)?;
+            let mut cur = slot.cap(tid);
+            if cur.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+            if gpa & (size - 1) != 0 { return Err(SE_ALIGNMENT_ERROR); }
+            let cap_rights = cur.rights;
+            let mut perms = 0u64;
+            if rights.contains(Rights::READ) && cap_rights.contains(Rights::READ) { perms |= crate::arch::x86_64::ept::EPT_R; }
+            if rights.contains(Rights::WRITE) && cap_rights.contains(Rights::WRITE) { perms |= crate::arch::x86_64::ept::EPT_W; }
+            // seL4 EPT map: execute permission is granted with read permission
+            // (Rights has no separate EXEC bit: seL4_CapRights has Grant/GrantReply
+            // in bits 2/3, and ept `vm_rights` derives X from the cap's Read).
+            if rights.contains(Rights::READ) && cap_rights.contains(Rights::READ) { perms |= crate::arch::x86_64::ept::EPT_X; }
+            if !crate::vmm::ept_map(root, gpa, phys, size, perms) { return Err(SE_DELETE_FIRST); }
+            cur.mapped = true;
+            cur.map_type = crate::cap::MAP_EPT;
+            cur.mapped_asid = ept_id;
+            cur.mapped_vaddr = gpa;
+            slot.set(tid, cur);
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, is_call);
+            return Ok(());
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        { return Err(SE_ILLEGAL_OPERATION); }
+    } else if label == page_getaddr_label() {
+        let phys = object::frame_info(frame_id).ok_or(SE_INVALID_CAPABILITY)?;
+        if is_call {
+            let t = sched::task_mut(tid);
+            regs::set_mr(&mut t.regs, 0, phys);
+            regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
+            regs::set(&mut t.regs, regs::BADGE_REG, 0);
+            t.state = sched::ST_RUNNABLE;
+        }
+        Ok(())
+    } else {
+        Err(SE_ILLEGAL_OPERATION)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn pt_map_label() -> u32 { crate::abi::arch_labels::INV_X86PAGETABLEMAP }
+#[cfg(target_arch = "x86_64")]
+fn pt_unmap_label() -> u32 { crate::abi::arch_labels::INV_X86PAGETABLEUNMAP }
+#[cfg(target_arch = "aarch64")]
+fn pt_map_label() -> u32 { crate::abi::arch_labels::INV_ARMPAGETABLEMAP }
+#[cfg(target_arch = "aarch64")]
+fn pt_unmap_label() -> u32 { crate::abi::arch_labels::INV_ARMPAGETABLEUNMAP }
+#[cfg(target_arch = "riscv64")]
+fn pt_map_label() -> u32 { crate::abi::arch_labels::INV_RISCVPAGETABLEMAP }
+#[cfg(target_arch = "riscv64")]
+fn pt_unmap_label() -> u32 { crate::abi::arch_labels::INV_RISCVPAGETABLEUNMAP }
+
+/// seL4 x86_64 X86PDPTMap/Unmap (level 1) and X86PageDirectoryMap/Unmap
+/// (level 2); `decode_pagetable_invocation` handles PageTable (level 3).
+/// Map checks: cap unmapped, vspace valid, vaddr aligned to the level's table
+/// size and <= USER_TOP, parent table present, target entry empty; the cap is
+/// written back mapped with the VSpace id + vaddr. Unmap requires a final cap
+/// (RevokeFirst otherwise), detaches from the parent and zeroes the table page.
+#[cfg(target_arch = "x86_64")]
+fn x86_table_invoke(
+    a: &Args, pt_id: u64, slot: cspace::SlotRef, length: u64, level: u64, map: bool,
+) -> Result<(), u64> {
+    let extra = a.extra;
+    let tid = a.tid;
+    if map {
+        if length < 2 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+        let cap = slot.cap(tid);
+        if cap.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+        let vaddr = get_arg(tid, 0);
+        // seL4: vaddr is masked to the table's own span; USER_TOP checked.
+        let align = 1u64 << (12 + 9 * (4 - level));
+        if vaddr & (align - 1) != 0 { error::set_invalid_argument(0); return Err(SE_ALIGNMENT_ERROR); }
+        let vs_cap = extra.caps[0];
+        if !cspace::is_valid_vspace(&vs_cap) {
+            error::set_invalid_capability(1);
+            return Err(SE_INVALID_CAPABILITY);
+        }
+        let vs_id = match vs_cap.kind { ObjKind::VSpace(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
+        if vaddr > crate::arch::user_top() {
+            error::set_invalid_argument(0);
+            return Err(SE_INVALID_ARGUMENT);
+        }
+        let root = object::vspace_root(vs_id).ok_or(SE_INVALID_CAPABILITY)?;
+        let table_pa = object::pagetable_pa(pt_id).ok_or(SE_INVALID_CAPABILITY)?;
+        if crate::arch::pt_table_at(root, level - 1, vaddr).is_none() {
+            error::set_failed_lookup(false, error::LookupFault::missing_capability(0));
+            return Err(SE_FAILED_LOOKUP);
+        }
+        if crate::arch::probe_mapped_size(root, vaddr) != 0 { return Err(SE_DELETE_FIRST); }
+        if crate::arch::pt_table_at(root, level, vaddr).is_some() { return Err(SE_DELETE_FIRST); }
+        if !crate::arch::attach_table(root, level, vaddr, table_pa) { return Err(SE_DELETE_FIRST); }
+        let mut nc = cap;
+        nc.mapped = true;
+        nc.map_type = crate::cap::MAP_VSPACE;
+        nc.mapped_asid = vs_id;
+        nc.mapped_vaddr = vaddr;
+        slot.set(tid, nc);
+        object::note_vspace_mutation(root);
+        sched::task_mut(tid).state = sched::ST_RUNNABLE;
+        complete_invocation_success(tid, a.is_call);
+        Ok(())
+    } else {
+        let cap = slot.cap(tid);
+        if cap_has_children(cap.id) {
+            error::set_revoke_first(0);
+            return Err(SE_REVOKE_FIRST);
+        }
+        if cap.mapped && cap.map_type == crate::cap::MAP_VSPACE {
+            if let Some(table_pa) = object::pagetable_pa(pt_id) {
+                let vaddr = cap.mapped_vaddr;
+                let _ = object::vspace_detach_table(cap.mapped_asid, level, vaddr, table_pa);
+                // seL4 clearMemory: zero the detached table page.
+                unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
+                if let Some(root) = object::vspace_root(cap.mapped_asid) { object::note_vspace_mutation(root); }
+            }
+            let mut nc = cap;
+            nc.mapped = false;
+            nc.map_type = crate::cap::MAP_NONE;
+            nc.mapped_asid = 0;
+            nc.mapped_vaddr = 0;
+            slot.set(tid, nc);
+        }
+        sched::task_mut(tid).state = sched::ST_RUNNABLE;
+        complete_invocation_success(tid, a.is_call);
+        Ok(())
+    }
+}
+
+fn decode_pagetable_invocation(
+    a: &Args, pt_id: u64, slot: cspace::SlotRef, length: u64,
+) -> Result<(), u64> {
+    let extra = a.extra;
+    let tid = a.tid;
+    let label = a.label as u32;
+    // x86_64 seL4 decodeX86MMUInvocation: PDPT (39/40), PageDirectory (41/42)
+    // and PageTable (43/44) each have their own Map/Unmap labels; a cap of
+    // the wrong level rejects the invocation as IllegalOperation.
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::abi::arch_labels::*;
+        if label == INV_X86PDPTMAP || label == INV_X86PDPTUNMAP {
+            if object::pagetable_level(pt_id) != Some(1) { return Err(SE_ILLEGAL_OPERATION); }
+            return x86_table_invoke(a, pt_id, slot, length, 1, label == INV_X86PDPTMAP);
+        }
+        if label == INV_X86PAGEDIRECTORYMAP || label == INV_X86PAGEDIRECTORYUNMAP {
+            if object::pagetable_level(pt_id) != Some(2) { return Err(SE_ILLEGAL_OPERATION); }
+            return x86_table_invoke(a, pt_id, slot, length, 2, label == INV_X86PAGEDIRECTORYMAP);
+        }
+        if label == INV_X86PAGETABLEMAP || label == INV_X86PAGETABLEUNMAP {
+            // X86PageTableMap/Unmap are only valid on a level-3 PageTable cap;
+            // a PDPT/PD cap invoked with these labels is IllegalOperation.
+            if object::pagetable_level(pt_id) != Some(3) { return Err(SE_ILLEGAL_OPERATION); }
+        }
+    }
+    if label == pt_map_label() {
+        if length < 2 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+        let mut cap = slot.cap(tid);
+        if cap.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+        let vaddr = get_arg(tid, 0);
+        // seL4 checks alignment of the table address (PageTableBits = 12).
+        if vaddr & 0xfff != 0 { error::set_invalid_argument(0); return Err(SE_ALIGNMENT_ERROR); }
+        let vs_cap = extra.caps[0];
+        if !cspace::is_valid_vspace(&vs_cap) {
+            error::set_invalid_capability(1);
+            return Err(SE_INVALID_CAPABILITY);
+        }
+        let vs_id = match vs_cap.kind { ObjKind::VSpace(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
+        let root = object::vspace_root(vs_id).ok_or(SE_INVALID_CAPABILITY)?;
+        let table_pa = object::pagetable_pa(pt_id).ok_or(SE_INVALID_CAPABILITY)?;
+        let level = object::pagetable_level(pt_id).unwrap_or(3);
+        // seL4 lookupPDSlot/lookupPDPTSlot: the parent table must exist.
+        if level > 1 && crate::arch::pt_table_at(root, level - 1, vaddr).is_none() {
+            error::set_failed_lookup(false, error::LookupFault::missing_capability(0));
+            return Err(SE_FAILED_LOOKUP);
+        }
+        // seL4 DeleteFirst when the target slot is occupied (leaf or table).
+        if crate::arch::probe_mapped_size(root, vaddr) != 0 { return Err(SE_DELETE_FIRST); }
+        if crate::arch::pt_table_at(root, level, vaddr).is_some() { return Err(SE_DELETE_FIRST); }
+        if !crate::arch::attach_table(root, level, vaddr, table_pa) { return Err(SE_DELETE_FIRST); }
+        cap.mapped = true;
+        cap.map_type = crate::cap::MAP_VSPACE;
+        cap.mapped_asid = vs_id;
+        cap.mapped_vaddr = vaddr;
+        slot.set(tid, cap);
+        object::note_vspace_mutation(root);
+        sched::task_mut(tid).state = sched::ST_RUNNABLE;
+        complete_invocation_success(tid, a.is_call);
+        Ok(())
+    } else if label == pt_unmap_label() {
+        // seL4 decodeX86PageTableInvocation(Unmap): the cap must be the final
+        // capability and mapped; then unmapPageTable + clearMemory.
+        let cap = slot.cap(tid);
+        if cap_has_children(cap.id) {
+            error::set_revoke_first(0);
+            return Err(SE_REVOKE_FIRST);
+        }
+        let mut cap = cap;
+        if cap.mapped && cap.map_type == crate::cap::MAP_VSPACE {
+            if let Some(table_pa) = object::pagetable_pa(pt_id) {
+                let vaddr = cap.mapped_vaddr;
+                let level = object::pagetable_level(pt_id).unwrap_or(3);
+                let _ = object::vspace_detach_table(cap.mapped_asid, level, vaddr, table_pa);
+                // seL4 clearMemory: zero the detached table page so stale
+                // entries cannot resurface.
+                unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
+            }
+            cap.mapped = false;
+            cap.map_type = crate::cap::MAP_NONE;
+            cap.mapped_asid = 0;
+            cap.mapped_vaddr = 0;
+            slot.set(tid, cap);
+        }
+        sched::task_mut(tid).state = sched::ST_RUNNABLE;
+        complete_invocation_success(tid, a.is_call);
+        Ok(())
+    } else {
+        Err(SE_ILLEGAL_OPERATION)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn vspace_clean_label() -> u32 { crate::abi::arch_labels::INV_ARMVSPACECLEAN_DATA }
+
+fn decode_vspace_invocation(a: &Args, vs_id: u64, length: u64) -> Result<(), u64> {
+    let tid = a.tid;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use crate::abi::arch_labels::*;
+        let label = a.label as u32;
+        if label == INV_ARMVSPACECLEAN_DATA
+            || label == INV_ARMVSPACEINVALIDATE_DATA
+            || label == INV_ARMVSPACECLEANINVALIDATE_DATA
+            || label == INV_ARMVSPACEUNIFY_INSTRUCTION
+        {
+            if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
+            let start = get_arg(tid, 0);
+            let end = get_arg(tid, 1);
+            // seL4 decodeARMVSpaceRootInvocation: sanity check the range first.
+            if end <= start {
+                error::set_invalid_argument(1);
+                return Err(SE_INVALID_ARGUMENT);
+            }
+            if end > crate::arch::user_top() {
+                return Err(SE_ILLEGAL_OPERATION);
+            }
+            if object::vspace_root(vs_id).is_none() { return Err(SE_INVALID_CAPABILITY); }
+            // Real cache maintenance over the VA range ([start, end), page-clipped).
+            let mut va = start & !0xfff;
+            let stop = end;
+            unsafe {
+                match label {
+                    INV_ARMVSPACECLEAN_DATA => {
+                        while va < stop { core::arch::asm!("dc cvau, {}", in(reg) va, options(nostack)); va += 64; }
+                        core::arch::asm!("dsb sy", options(nostack));
+                    }
+                    INV_ARMVSPACEINVALIDATE_DATA => {
+                        while va < stop { core::arch::asm!("dc ivac, {}", in(reg) va, options(nostack)); va += 64; }
+                        core::arch::asm!("dsb sy", options(nostack));
+                    }
+                    INV_ARMVSPACECLEANINVALIDATE_DATA => {
+                        while va < stop { core::arch::asm!("dc civac, {}", in(reg) va, options(nostack)); va += 64; }
+                        core::arch::asm!("dsb sy", options(nostack));
+                    }
+                    _ => {
+                        while va < stop { core::arch::asm!("dc cvau, {}", in(reg) va, options(nostack)); va += 64; }
+                        core::arch::asm!("dsb sy", "ic iallu", "dsb sy", "isb", options(nostack));
+                    }
+                }
+            }
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(tid, a.is_call);
+            return Ok(());
+        }
+    }
+    let _ = (vs_id, length);
+    Err(SE_ILLEGAL_OPERATION)
+}
+
+fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) -> Result<(), u64> {
+    let extra = a.extra;
+    let tid = a.tid;
+    let label = a.label as u32;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::abi::arch_labels::*;
+        match label {
+            INV_X86VCPUSETTCB => {
+                if extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+                let tcb_id = match extra.caps[0].kind {
+                    ObjKind::Tcb(id) => id,
+                    _ => return Err(SE_ILLEGAL_OPERATION), // seL4: wrong type -> IllegalOperation
+                };
+                // seL4 invokeSetTCB: overwrite any previous binding in both.
+                let bound = object::tcb_bound_tid(tcb_id);
+                if bound >= 0 && (bound as usize) < sched::task_count() {
+                    let prev = sched::task_mut(bound as usize).vcpu_obj;
+                    if prev != 0 && prev != vcpu_id {
+                        let _ = object::vcpu_set_tcb(prev, 0);
+                    }
+                    sched::task_mut(bound as usize).vcpu_obj = vcpu_id;
+                }
+                object::tcb_set_vcpu(tcb_id, vcpu_id);
+                let _ = object::vcpu_set_tcb(vcpu_id, tcb_id);
+            }
+            INV_X86VCPUREADVMCS => {
+                if length < 1 { return Err(SE_TRUNCATED_MESSAGE); }
+                let field = get_arg(tid, 0) as u32;
+                let val = object::vcpu_vmread(vcpu_id, field as u64).ok_or(SE_ILLEGAL_OPERATION)?;
+                if is_call {
+                    let t = sched::task_mut(tid);
+                    regs::set_mr(&mut t.regs, 0, val);
+                    regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
+                    regs::set(&mut t.regs, regs::BADGE_REG, 0);
+                }
+            }
+            INV_X86VCPUWRITEVMCS => {
+                if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
+                let field = get_arg(tid, 0) as u32;
+                let val = get_arg(tid, 1);
+                if !object::vcpu_vmwrite(vcpu_id, field as u64, val) { return Err(SE_ILLEGAL_OPERATION); }
+                if is_call {
+                    let t = sched::task_mut(tid);
+                    regs::set_mr(&mut t.regs, 0, val);
+                    regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
+                    regs::set(&mut t.regs, regs::BADGE_REG, 0);
+                    t.state = sched::ST_RUNNABLE;
+                }
+            }
+            INV_X86VCPUENABLEIOPORT | INV_X86VCPUDISABLEIOPORT => {
+                if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
+                if label == INV_X86VCPUENABLEIOPORT && extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+                let low = get_arg(tid, 0);
+                let high = get_arg(tid, 1);
+                if high > 0xffff || low > high { return Err(SE_INVALID_ARGUMENT); }
+                if label == INV_X86VCPUENABLEIOPORT {
+                    // seL4: the range must be within the supplied I/O port cap.
+                    let (first, last) = match extra.caps[0].kind {
+                        ObjKind::IoPort(id) => object::ioport_range(id).ok_or(SE_ILLEGAL_OPERATION)?,
+                        _ => return Err(SE_ILLEGAL_OPERATION),
+                    };
+                    if low < first || high > last {
+                        error::set_invalid_argument(0);
+                        return Err(SE_INVALID_ARGUMENT);
+                    }
+                }
+                let h = object::vcpu_handle(vcpu_id).ok_or(SE_ILLEGAL_OPERATION)?;
+                let trap = label == INV_X86VCPUENABLEIOPORT;
+                if !crate::vmm::set_io_bitmap(h, low as u16, high as u16, trap) {
+                    return Err(SE_ILLEGAL_OPERATION);
+                }
+            }
+            INV_X86VCPUWRITEREGISTERS => {
+                if length < 15 { return Err(SE_TRUNCATED_MESSAGE); }
+                let mut regs15 = [0u64; 15];
+                for i in 0..15 { regs15[i] = get_arg(tid, i); }
+                let h = object::vcpu_handle(vcpu_id).ok_or(SE_ILLEGAL_OPERATION)?;
+                if !crate::vmm::write_registers(h, &regs15) { return Err(SE_ILLEGAL_OPERATION); }
+            }
+            // CONFIG_X86_64_VTX_64BIT_GUESTS MSR virtualization invocations.
+            // seL4 only virtualizes LSTAR, STAR, CSTAR and FMASK.
+            INV_X86VCPUWRITEMSRS | INV_X86VCPUREADMSR => {
+                if length < 1 { return Err(SE_TRUNCATED_MESSAGE); }
+                let field = get_arg(tid, 0);
+                let is_write = label == INV_X86VCPUWRITEMSRS;
+                if is_write && length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
+                let val = if is_write { get_arg(tid, 1) } else { 0 };
+                // MSR numbers (Intel SDM): STAR 0xc0000081, LSTAR 0xc0000082,
+                // CSTAR 0xc0000083, FMASK 0xc0000084.
+                let which = match field {
+                    0xc000_0082 => 4u32, // LSTAR
+                    0xc000_0081 => 3u32, // STAR
+                    0xc000_0083 => 5u32, // CSTAR
+                    0xc000_0084 => 6u32, // FMASK
+                    _ => return Err(SE_ILLEGAL_OPERATION),
+                };
+                let h = object::vcpu_handle(vcpu_id).ok_or(SE_ILLEGAL_OPERATION)?;
+                if is_write {
+                    crate::vmm::set_guest_msr_shadow(h, which, val);
+                    if is_call {
+                        let t = sched::task_mut(tid);
+                        regs::set_mr(&mut t.regs, 0, val);
+                        regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
+                        regs::set(&mut t.regs, regs::BADGE_REG, 0);
+                    }
+                } else {
+                    let v = crate::vmm::get_guest_msr_shadow(h, which).unwrap_or(0);
+                    if is_call {
+                        let t = sched::task_mut(tid);
+                        regs::set_mr(&mut t.regs, 0, v);
+                        regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
+                        regs::set(&mut t.regs, regs::BADGE_REG, 0);
+                    }
+                }
+            }
+            _ => return Err(SE_ILLEGAL_OPERATION),
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use crate::abi::arch_labels::*;
+        match label {
+            INV_ARMVCPUSETTCB => {
+                if extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+                let tcb_id = match extra.caps[0].kind {
+                    ObjKind::Tcb(id) => id,
+                    _ => return Err(SE_ILLEGAL_OPERATION),
+                };
+                let bound = object::tcb_bound_tid(tcb_id);
+                if bound >= 0 && (bound as usize) < sched::task_count() {
+                    let prev = sched::task_mut(bound as usize).vcpu_obj;
+                    if prev != 0 && prev != vcpu_id {
+                        let _ = object::vcpu_set_tcb(prev, 0);
+                    }
+                    sched::task_mut(bound as usize).vcpu_obj = vcpu_id;
+                }
+                object::tcb_set_vcpu(tcb_id, vcpu_id);
+                let _ = object::vcpu_set_tcb(vcpu_id, tcb_id);
+            }
+            INV_ARMVCPUREADREG => {
+                if length < 1 { return Err(SE_TRUNCATED_MESSAGE); }
+                let field = get_arg(tid, 0) as u32;
+                let val = object::vcpu_vmread(vcpu_id, field as u64).ok_or(SE_ILLEGAL_OPERATION)?;
+                if is_call {
+                    let t = sched::task_mut(tid);
+                    regs::set_mr(&mut t.regs, 0, val);
+                    regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
+                    regs::set(&mut t.regs, regs::BADGE_REG, 0);
+                }
+            }
+            INV_ARMVCPUWRITEREG => {
+                if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
+                let field = get_arg(tid, 0) as u32;
+                let val = get_arg(tid, 1);
+                if !object::vcpu_vmwrite(vcpu_id, field as u64, val) { return Err(SE_ILLEGAL_OPERATION); }
+            }
+            INV_ARMVCPUINJECTIRQ => {
+                if length < 1 { return Err(SE_TRUNCATED_MESSAGE); }
+                let vec = get_arg(tid, 0) as u8;
+                let h = object::vcpu_handle(vcpu_id).ok_or(SE_ILLEGAL_OPERATION)?;
+                if !crate::vmm::inject_irq(h, vec) { return Err(SE_ILLEGAL_OPERATION); }
+            }
+            _ => return Err(SE_ILLEGAL_OPERATION),
+        }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        let _ = (vcpu_id, extra, length, is_call, label);
+        return Err(SE_ILLEGAL_OPERATION);
+    }
+    sched::task_mut(tid).state = sched::ST_RUNNABLE;
+    complete_invocation_success(tid, is_call);
+    Ok(())
+}
+
+/// seL4 EPT page-table invocations (X86EPTPDPT/PD/PT Map/Unmap): attach a
+/// lower EPT table object under an EPT PML4 at `gpa`, writing the mapped cap
+/// back into its slot; Unmap detaches it from the parent EPT and clears the
+/// table page (seL4 unmapEPTPageTable).
+fn decode_ept_invocation(a: &Args, cap: Cap, slot: cspace::SlotRef, length: u64) -> Result<(), u64> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::abi::arch_labels::*;
+        let tid = a.tid;
+        let label = a.label as u32;
+        match label {
+            INV_X86EPTPDPTMAP | INV_X86EPTPDMAP | INV_X86EPTPTMAP => {
+                if length < 2 || a.extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+                let gpa = get_arg(tid, 0);
+                let _attr = get_arg(tid, 1);
+                let mut cur = slot.cap(tid);
+                // seL4: the table cap must not already be mapped.
+                if cur.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+                let pml4_id = match a.extra.caps[0].kind {
+                    ObjKind::EptPml4(id) => id,
+                    _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
+                };
+                let root = object::ept_pml4_pa(pml4_id).ok_or_else(|| {
+                    error::set_invalid_capability(1);
+                    SE_INVALID_CAPABILITY
+                })?;
+                let (table_id, level) = match cap.kind {
+                    ObjKind::EptPdpt(id) => (id, 1u64),
+                    ObjKind::EptPd(id) => (id, 2u64),
+                    ObjKind::EptPt(id) => (id, 3u64),
+                    _ => return Err(SE_ILLEGAL_OPERATION),
+                };
+                let table_pa = object::ept_table_pa(table_id).ok_or(SE_INVALID_CAPABILITY)?;
+                // The table's GPA must be naturally aligned to its level.
+                let align = 1u64 << (12 + 9 * (3 - level + 1));
+                if gpa & (align - 1) != 0 { return Err(SE_ALIGNMENT_ERROR); }
+                if crate::arch::x86_64::ept::table_at(root, level as u32, gpa).is_some() {
+                    return Err(SE_DELETE_FIRST);
+                }
+                if !crate::arch::x86_64::ept::attach_table(root, level as u32, gpa, table_pa) {
+                    return Err(SE_DELETE_FIRST);
+                }
+                cur.mapped = true;
+                cur.map_type = crate::cap::MAP_EPT;
+                cur.mapped_asid = pml4_id;
+                cur.mapped_vaddr = gpa;
+                slot.set(tid, cur);
+                object::ept_set_parent(table_id, pml4_id, gpa);
+            }
+            INV_X86EPTPDPTUNMAP | INV_X86EPTPDUNMAP | INV_X86EPTPTUNMAP => {
+                let cur = slot.cap(tid);
+                let (table_id, level) = match cur.kind {
+                    ObjKind::EptPdpt(id) => (id, 1u64),
+                    ObjKind::EptPd(id) => (id, 2u64),
+                    ObjKind::EptPt(id) => (id, 3u64),
+                    _ => return Err(SE_ILLEGAL_OPERATION),
+                };
+                if !cur.mapped || cur.map_type != crate::cap::MAP_EPT {
+                    return Err(SE_INVALID_CAPABILITY);
+                }
+                let table_pa = object::ept_table_pa(table_id).ok_or(SE_INVALID_CAPABILITY)?;
+                let root = object::ept_pml4_pa(cur.mapped_asid).ok_or(SE_INVALID_CAPABILITY)?;
+                let _ = crate::arch::x86_64::ept::detach_table(root, level as u32, cur.mapped_vaddr, table_pa);
+                // seL4 clearMemory: zero the detached table page.
+                unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, 4096) };
+                object::ept_set_parent(table_id, 0, 0);
+                let mut nc = cur;
+                nc.mapped = false;
+                nc.map_type = crate::cap::MAP_NONE;
+                nc.mapped_asid = 0;
+                nc.mapped_vaddr = 0;
+                slot.set(tid, nc);
+            }
+            _ => return Err(SE_ILLEGAL_OPERATION),
+        }
+        sched::task_mut(tid).state = sched::ST_RUNNABLE;
+        complete_invocation_success(tid, a.is_call);
+        Ok(())
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (a, cap, slot, length);
+        Err(SE_ILLEGAL_OPERATION)
+    }
+}
+
+fn decode_iopagetable_invocation(a: &Args, length: u64) -> Result<(), u64> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::abi::arch_labels::*;
+        let label = a.label as u32;
+        if label == INV_X86IOPAGETABLEMAP || label == INV_X86IOPAGETABLEUNMAP {
+            if length < 2 && label == INV_X86IOPAGETABLEMAP { return Err(SE_TRUNCATED_MESSAGE); }
+            sched::task_mut(a.tid).state = sched::ST_RUNNABLE;
+            complete_invocation_success(a.tid, a.is_call);
+            return Ok(());
+        }
+        Err(SE_ILLEGAL_OPERATION)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (a, length);
+        Err(SE_ILLEGAL_OPERATION)
+    }
+}
+
+fn decode_ioport_control_invocation(a: &Args, length: u64) -> Result<(), u64> {
+    let extra = a.extra;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if a.label as u32 != crate::abi::arch_labels::INV_X86IOPORTCONTROLISSUE { return Err(SE_ILLEGAL_OPERATION); }
+        if length < 4 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
+        let tid = a.tid;
+        let first_port = get_arg(tid, 0);
+        let last_port = get_arg(tid, 1);
+        let index = get_arg(tid, 2);
+        let depth = get_arg(tid, 3);
+        if first_port > last_port { error::set_range_error(first_port, last_port); return Err(SE_RANGE_ERROR); }
+        let root = extra.caps[0];
+        let dest = cspace::lookup_target_slot(tid, root, index, depth)?;
+        if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
+        let pid = object::create_ioport(first_port, last_port).ok_or(SE_NOT_ENOUGH_MEMORY)?;
+        dest.set(tid, Cap::new(ObjKind::IoPort(pid), Rights::ALL, 0));
+        sched::task_mut(tid).state = sched::ST_RUNNABLE;
+        complete_invocation_success(tid, a.is_call);
+        Ok(())
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (a, extra, length);
+        Err(SE_ILLEGAL_OPERATION)
+    }
+}
+
+fn decode_ioport_invocation(a: &Args, length: u64) -> Result<(), u64> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::abi::arch_labels::*;
+        let tid = a.tid;
+        let label = a.label as u32;
+        match label {
+            INV_X86IOPORTIN8 | INV_X86IOPORTIN16 | INV_X86IOPORTIN32 => {
+                if length < 1 { return Err(SE_TRUNCATED_MESSAGE); }
+                let port = (get_arg(tid, 0) & 0xffff) as u16;
+                let val = unsafe {
+                    match label {
+                        INV_X86IOPORTIN8 => { let v: u8; core::arch::asm!("in al, dx", out("al") v, in("dx") port, options(nomem, nostack)); v as u64 }
+                        INV_X86IOPORTIN16 => { let v: u16; core::arch::asm!("in ax, dx", out("ax") v, in("dx") port, options(nomem, nostack)); v as u64 }
+                        _ => { let v: u32; core::arch::asm!("in eax, dx", out("eax") v, in("dx") port, options(nomem, nostack)); v as u64 }
+                    }
+                };
+                let t = sched::task_mut(tid);
+                regs::set_mr(&mut t.regs, 0, val);
+                regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
+                regs::set(&mut t.regs, regs::BADGE_REG, 0);
+                t.state = sched::ST_RUNNABLE;
+                Ok(())
+            }
+            INV_X86IOPORTOUT8 | INV_X86IOPORTOUT16 | INV_X86IOPORTOUT32 => {
+                if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
+                let port = (get_arg(tid, 0) & 0xffff) as u16;
+                let data = get_arg(tid, 1);
+                unsafe {
+                    match label {
+                        INV_X86IOPORTOUT8 => core::arch::asm!("out dx, al", in("dx") port, in("al") data as u8, options(nomem, nostack)),
+                        INV_X86IOPORTOUT16 => core::arch::asm!("out dx, ax", in("dx") port, in("ax") data as u16, options(nomem, nostack)),
+                        _ => core::arch::asm!("out dx, eax", in("dx") port, in("eax") data as u32, options(nomem, nostack)),
+                    }
+                }
+                sched::task_mut(tid).state = sched::ST_RUNNABLE;
+                complete_invocation_success(tid, a.is_call);
+                Ok(())
+            }
+            _ => Err(SE_ILLEGAL_OPERATION),
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (a, length);
+        Err(SE_ILLEGAL_OPERATION)
+    }
+}
+
+pub fn handle_fault_pub(tid: usize) { handle_fault(tid); }
+
+/// seL4 `handleTimeout`: deliver a `seL4_Fault_Timeout` fault (badge = SC badge)
+/// to the thread's timeout endpoint (MCS).
+pub fn timeout_fault_pub(tid: usize, badge: u64) {
+    // seL4: the Timeout fault carries the SC consumed time (microseconds,
+    // schedContext_updateConsumed) in MR1.
+    let sc_obj = sched::task_ref(tid).sc_obj;
+    let consumed_ticks = if sc_obj != 0 { object::sc_take_consumed(sc_obj) } else { 0 };
+    let consumed = crate::clock::ticks_to_us(consumed_ticks);
+    let t = sched::task_mut(tid);
+    t.fault = object::FaultInfo { ty: FAULT_TIMEOUT, badge, consumed, ..object::FaultInfo::null() };
+    t.lookup_fault = error::LookupFault::none();
+    let cap = t.timeout_cap;
+    if let ObjKind::Endpoint(ep_id) = cap.kind {
+        if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
+            let can_donate = false;
+            sched::send_ipc(true, true, cap.badge, cap.can_grant(), cap.can_grant_reply(),
+                            can_donate, tid, ep_id);
+            return;
+        }
+    }
+    // No valid timeout handler: let the scheduler postpone the thread.
 }

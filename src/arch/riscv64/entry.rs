@@ -7,8 +7,6 @@
 //!   * anything else                                         -> fault/unexpected
 //! Syscall ABI matches easyrt riscv64: a7=num, a0..a3=args, a0=result.
 
-use core::ptr;
-
 core::arch::global_asm!(r#"
 .section .text.boot, "ax"
 .global _start
@@ -251,7 +249,7 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
         let src = crate::arch::riscv64::plic::claim();
         if src != 0 {
             if let Some(nid) = crate::object::notification_for_irq((src & 0xff) as u8) {
-                crate::sched::notify(nid);
+                crate::object::notify(nid);
             }
             crate::arch::riscv64::plic::complete(src);
         }
@@ -262,7 +260,7 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
         crate::clock::tick();
         crate::sched::wake_sleepers();
         if let Some(nid) = crate::object::notification_for_irq(0) {
-            crate::sched::notify(nid);
+            crate::object::notify(nid);
         }
         let _ = crate::sched::sc_tick(crate::clock::now());
     let _ = crate::sched::domain_tick();
@@ -275,11 +273,9 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
         // ECALL from M-mode: only the SBI probe uses it (no firmware present
         // with `-bios none`). Record "not supported", advance mepc past the
         // ecall and return the sentinel result in a0.
-        if unsafe { crate::arch::riscv64::sbi::PROBE_ACTIVE } {
-            unsafe {
-                crate::arch::riscv64::sbi::PROBE_ACTIVE = false;
-                crate::arch::riscv64::sbi::PROBE_RESULT = u64::MAX;
-            }
+        if crate::arch::riscv64::sbi::PROBE_ACTIVE.load(core::sync::atomic::Ordering::SeqCst) {
+            crate::arch::riscv64::sbi::PROBE_ACTIVE.store(false, core::sync::atomic::Ordering::SeqCst);
+            crate::arch::riscv64::sbi::PROBE_RESULT.store(u64::MAX, core::sync::atomic::Ordering::SeqCst);
             f.set_x(10, u64::MAX);
             f.mepc = f.mepc.wrapping_add(4);
             return f;
@@ -288,44 +284,37 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
     }
     if cause == MCAUSE_ECALL_U {
         let tid = crate::sched::cur_tid();
-        // Syscall delegation: TCB register context + fault endpoint (same as x86).
-        if crate::sched::is_delegated(tid) {
-            let w = trapwords_rv(f);
-            if crate::sched::delegate_syscall_park(&w) {
-                crate::sched::schedule();
-                if let Some(sw) = crate::sched::delegated_frame(tid) {
-                    words_apply_rv(f, &sw);
-                }
-                return f;
-            }
+        if tid == 0 { return f; }
+        let w = trapwords_rv(f);
+        {
+            let t = crate::sched::task_mut(tid);
+            t.regs = w;
+            t.regs_valid = true;
         }
-        let num = f.x(17); // a7
-        let ret = crate::syscall::dispatch(num, f.x(10), f.x(11), f.x(12), f.x(13), f.x(14));
-        f.set_x(10, ret);
-        // mepc already points to the instruction AFTER ecall on riscv (the CSR is
-        // set to the faulting PC; ecall is 4 bytes, so advance past it).
+        let scno = crate::regs::get(&w, crate::regs::SCNO_REG);
+        crate::syscall::dispatch(tid, scno);
+        let out = crate::sched::task_ref(tid).regs;
+        words_apply_rv(f, &out);
+        // ecall is 4 bytes; the trap saved mepc at the ecall itself.
         f.mepc = f.mepc.wrapping_add(4);
         return f;
     }
-    // User fault (page fault cause 12/13/15) or unexpected: delegate/kill.
+    // seL4 c_traps.c: instruction/load/store access faults (1/5/7) and page
+    // faults (12/13/15) plus the illegal-instruction case all go through
+    // handleVMFaultEvent, same classification as crate::arch::classify_fault.
     let far = f.mtval;
-    let is_user_fault = matches!(cause, 12 | 13 | 15) || cause == 2; // inst/load/store/page fault
+    let is_user_fault = matches!(cause, 1 | 5 | 7 | 12 | 13 | 15 | 2);
     if is_user_fault && (f.mstatus & (3 << 11)) == 0 {
         let tid = crate::sched::cur_tid();
         let w = trapwords_rv(f);
-        crate::sched::delegate_fault_park(&w, far, f.mepc, cause);
-        if let Some(sw) = crate::sched::delegated_frame(tid) {
-            words_apply_rv(f, &sw);
-        }
+        crate::sched::deliver_user_fault(&w, cause, far, f.mepc, cause);
         return f;
     }
-    unsafe {
-        crate::serial::write_str("\n[mk-rv] unexpected trap mcause=");
-        crate::serial::write_hex(cause);
-        crate::serial::write_str(" mepc=");
-        crate::serial::write_hex(f.mepc);
-        crate::serial::write_str("\n");
-    }
+    crate::serial::write_str("\n[mk-rv] unexpected trap mcause=");
+    crate::serial::write_hex(cause);
+    crate::serial::write_str(" mepc=");
+    crate::serial::write_hex(f.mepc);
+    crate::serial::write_str("\n");
     loop { unsafe { core::arch::asm!("wfi", options(nomem, nostack)); } }
 }
 
@@ -365,7 +354,6 @@ pub extern "C" fn kmain_rv(dtb_arg: usize) -> ! {
     crate::arch::riscv64::boot::set_dtb(dtb);
     crate::arch::riscv64::platform::set_dtb(dtb);
     crate::acpi::probe_topology(dtb as u64);
-    crate::vmm::init();
     // PMM MUST be initialised BEFORE mmu_on(): new_kernel_space() allocates the
     // kernel page tables via pmm::alloc_frame(), which before pmm::init() has an
     // empty bitmap and falls back to a fixed 0x8020_0000. pmm::init then treats

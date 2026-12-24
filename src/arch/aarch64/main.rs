@@ -14,6 +14,16 @@
 use core::panic::PanicInfo;
 use core::ptr;
 
+/// Minimal interior-mutable cell for this standalone mini-kernel (it does not
+/// link the full kernel's sync module). Access is serialized by the timer IRQ
+/// masking in the boot/scheduler loop.
+struct SyncCell<T>(core::cell::UnsafeCell<T>);
+unsafe impl<T> Sync for SyncCell<T> {}
+impl<T> SyncCell<T> {
+    const fn new(v: T) -> Self { SyncCell(core::cell::UnsafeCell::new(v)) }
+    fn get(&self) -> *mut T { self.0.get() }
+}
+
 core::arch::global_asm!(r#"
 .section .text.boot, "ax"
 .global _start
@@ -161,7 +171,8 @@ unsafe fn hex(mut v:u64){puts("0x");let mut b=[0u8;16];let mut i=0;if v==0{putc(
 unsafe fn dsb(){core::arch::asm!("dsb sy","isb");}
 
 #[repr(C, align(4096))] struct Table([u64;512]);
-static mut L1: Table = Table([0;512]);
+/// Stage-1 identity map table; written once in `mmu_init`, read-only after.
+static L1: SyncCell<Table> = SyncCell::new(Table([0;512]));
 const MAIR: u64 = 0x00FF;                 // attr0=device, attr1=normal WB
 const TCR: u64 = 32 | (1<<8) | (1<<10) | (3<<12) | (2u64<<32);
 unsafe fn mmu_init() {
@@ -172,7 +183,7 @@ unsafe fn mmu_init() {
     while i<512 {
         // VA i*1GiB: index1 = 0x4000_0000 (RAM) normal; else device (GIC/UART).
         let d = if i==1 { norm } else { dev };
-        L1.0[i] = pa | d; pa += 0x4000_0000; i+=1;
+        (*L1.get()).0[i] = pa | d; pa += 0x4000_0000; i+=1;
     }
     core::arch::asm!(
         "msr mair_el1, {m}", "msr tcr_el1, {t}",
@@ -180,7 +191,7 @@ unsafe fn mmu_init() {
         "ic iallu", "tlbi vmalle1", "dsb sy", "isb",
         "mrs x0, sctlr_el1", "bic x0, x0, #4", "bic x0, x0, #0x1000",
         "orr x0, x0, #1", "msr sctlr_el1, x0", "isb",
-        m=in(reg) MAIR, t=in(reg) TCR, l=in(reg)(&raw const L1) as u64,
+        m=in(reg) MAIR, t=in(reg) TCR, l=in(reg)(L1.get() as u64),
     );
 }
 
@@ -195,20 +206,25 @@ pub struct TrapFrame {
 }
 const ZERO_FRAME: TrapFrame = TrapFrame { x: [0;31], elr:0, spsr:0, sp_el0:0, sp:0 };
 
-static mut STACK_A: [u8; 16*1024] = [0; 16*1024];
-static mut STACK_B: [u8; 16*1024] = [0; 16*1024];
-static mut TASKS: [TrapFrame; 2] = [ZERO_FRAME; 2];
-static mut CUR: usize = 0;
-static mut SWITCHES: u64 = 0;
-static mut THROTTLE: u64 = 0;
+/// Per-task stacks; each task owns its stack, initialised once at boot.
+static STACK_A: SyncCell<[u8; 16*1024]> = SyncCell::new([0; 16*1024]);
+static STACK_B: SyncCell<[u8; 16*1024]> = SyncCell::new([0; 16*1024]);
+/// Saved trap frames, only touched from the IRQ handler with interrupts masked
+/// on this single-core mini-kernel.
+static TASKS: SyncCell<[TrapFrame; 2]> = SyncCell::new([ZERO_FRAME; 2]);
+/// Current task index, only touched from the IRQ handler (interrupts masked).
+static CUR: SyncCell<usize> = SyncCell::new(0);
+static SWITCHES: SyncCell<u64> = SyncCell::new(0);
+static THROTTLE: SyncCell<u64> = SyncCell::new(0);
 
 extern "C" { fn task_a(); fn task_b(); }
 
 #[no_mangle]
 pub extern "C" fn task_putc(c: u64) {
     unsafe {
-        THROTTLE += 1;
-        if THROTTLE % 3_000_000 == 0 { putc(c as u8); }
+        let th = &mut *THROTTLE.get();
+        *th += 1;
+        if *th % 3_000_000 == 0 { putc(c as u8); }
     }
 }
 
@@ -221,19 +237,22 @@ pub extern "C" fn irq_handler(f: &mut TrapFrame) -> *mut TrapFrame {
             core::arch::asm!("msr cntp_tval_el0, {}", in(reg) 62_500_000u64/50);
             core::arch::asm!("msr cntv_tval_el0, {}", in(reg) 62_500_000u64/50);
             // Save current frame, switch to the other.
-            TASKS[CUR] = *f;
-            let next = CUR ^ 1;
-            CUR = next;
-            SWITCHES += 1;
-            if SWITCHES == 8 {
-                if TASKS[0].elr != 0 && TASKS[1].elr != 0 {
-                    puts("\nSCHED_OK tasks=2 switches="); hex(SWITCHES); puts("\n");
+            let tasks = &mut *TASKS.get();
+            let cur = *CUR.get();
+            tasks[cur] = *f;
+            let next = cur ^ 1;
+            *CUR.get() = next;
+            let sw = &mut *SWITCHES.get();
+            *sw += 1;
+            if *sw == 8 {
+                if tasks[0].elr != 0 && tasks[1].elr != 0 {
+                    puts("\nSCHED_OK tasks=2 switches="); hex(*sw); puts("\n");
                 }
             }
         }
         if id != 1023 { ptr::write_volatile((GICC+0x010) as *mut u32, iar); }
         dsb();
-        &raw mut TASKS[CUR]
+        &raw mut (*TASKS.get())[*CUR.get()]
     }
 }
 
@@ -264,11 +283,12 @@ pub extern "C" fn kmain(_x0: usize) -> ! {
         dsb();
 
         // Seed two task frames: entry + private stack + EL1h SPSR.
-        let sa = (&raw const STACK_A as *const u8 as usize + 16*1024 - 16) as u64;
-        let sb = (&raw const STACK_B as *const u8 as usize + 16*1024 - 16) as u64;
+        let sa = (STACK_A.get() as *const u8 as usize + 16*1024 - 16) as u64;
+        let sb = (STACK_B.get() as *const u8 as usize + 16*1024 - 16) as u64;
         // SPSR for EL1h: M[3:0]=0101, DAIF masked (will be unmasked by task's own IRQ? no)
-        TASKS[0].elr = task_a as u64; TASKS[0].spsr = 0x5; TASKS[0].sp = sa;
-        TASKS[1].elr = task_b as u64; TASKS[1].spsr = 0x5; TASKS[1].sp = sb;
+        let tasks = &mut *TASKS.get();
+        tasks[0].elr = task_a as *const () as u64; tasks[0].spsr = 0x5; tasks[0].sp = sa;
+        tasks[1].elr = task_b as *const () as u64; tasks[1].spsr = 0x5; tasks[1].sp = sb;
 
         // arm timers
         core::arch::asm!("msr cntp_ctl_el0, {}", in(reg) 1u64);
@@ -281,7 +301,7 @@ pub extern "C" fn kmain(_x0: usize) -> ! {
 
         // Bootstrap into task A by loading its frame and entering the restore path.
         // Since we're already EL1h with a valid sp, do: sp = &TASKS[0], restore, eret.
-        let pa = &raw const TASKS[0];
+        let pa = &raw const (*TASKS.get())[0];
         core::arch::asm!(
             "mov sp, {p}",
             "ldr x18, [sp, #(34*8)]",   // target SP

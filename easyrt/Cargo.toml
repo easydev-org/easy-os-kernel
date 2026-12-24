@@ -1,0 +1,15 @@
+[package]
+name = "easyrt"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+easy-abi = { path = "../abi" }
+
+[features]
+default = ["panic-handler"]
+panic-handler = []
+no-std-linux = []

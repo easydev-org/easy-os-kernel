@@ -8,6 +8,16 @@
 use core::panic::PanicInfo;
 use core::ptr;
 
+/// Minimal interior-mutable cell for this standalone mini-kernel (it does not
+/// link the full kernel's sync module). Access is serialized by the timer IRQ
+/// masking in the boot/scheduler loop.
+struct SyncCell<T>(core::cell::UnsafeCell<T>);
+unsafe impl<T> Sync for SyncCell<T> {}
+impl<T> SyncCell<T> {
+    const fn new(v: T) -> Self { SyncCell(core::cell::UnsafeCell::new(v)) }
+    fn get(&self) -> *mut T { self.0.get() }
+}
+
 core::arch::global_asm!(
     r#"
     .section .text.boot, "ax"
@@ -142,13 +152,16 @@ unsafe fn hex(mut v: u64) {
 
 // Throttle: only print a letter every Nth call so each task's output is a small,
 // readable run between ticks.
-static mut CALLS: u64 = 0;
+/// Print throttle counter, only touched from task code on this single-core
+/// mini-kernel (interrupts masked at the call sites).
+static CALLS: SyncCell<u64> = SyncCell::new(0);
 #[no_mangle]
 pub extern "C" fn task_putc(c: u64) {
     unsafe {
-        CALLS += 1;
+        let calls = &mut *CALLS.get();
+        *calls += 1;
         // One letter per ~many calls keeps the stopwatch between preemptions visible.
-        if CALLS % 400_000 == 0 { putc(c as u8); }
+        if *calls % 400_000 == 0 { putc(c as u8); }
     }
 }
 
@@ -171,11 +184,15 @@ const ZERO_FRAME: TrapFrame = TrapFrame {
     mcause:0,mepc:0,mstatus:0,mtval:0,
 };
 
-static mut STACK_A: [u8; 16*1024] = [0; 16*1024];
-static mut STACK_B: [u8; 16*1024] = [0; 16*1024];
-static mut TASKS: [TrapFrame; 2] = [ZERO_FRAME; 2];
-static mut CUR: usize = 0;
-static mut SWITCHES: u64 = 0;
+/// Per-task stacks; each task owns its stack, initialised once at boot.
+static STACK_A: SyncCell<[u8; 16*1024]> = SyncCell::new([0; 16*1024]);
+static STACK_B: SyncCell<[u8; 16*1024]> = SyncCell::new([0; 16*1024]);
+/// Saved trap frames, only touched from the trap handler with interrupts masked
+/// on this single-core mini-kernel.
+static TASKS: SyncCell<[TrapFrame; 2]> = SyncCell::new([ZERO_FRAME; 2]);
+/// Current task index, only touched from the trap handler (interrupts masked).
+static CUR: SyncCell<usize> = SyncCell::new(0);
+static SWITCHES: SyncCell<u64> = SyncCell::new(0);
 
 const MCAUSE_MTI: u64 = 0x8000_0000_0000_0007;
 const MSTATUS_M: u64 = (1 << 7) | (3 << 11);
@@ -188,17 +205,20 @@ pub extern "C" fn trap_handler(f: &mut TrapFrame) -> *mut TrapFrame {
         if f.mcause == MCAUSE_MTI {
             let now = ptr::read_volatile(MTIME as *const u64);
             ptr::write_volatile(MTIMECMP0 as *mut u64, now + TIMER_INTERVAL);
-            TASKS[CUR] = *f;
-            let next = CUR ^ 1;
-            CUR = next;
-            SWITCHES += 1;
-            if SWITCHES == 8 {
-                if TASKS[0].mepc != 0 && TASKS[1].mepc != 0 {
-                    puts("\nSCHED_OK tasks=2 switches="); hex(SWITCHES); puts("\n");
+            let tasks = &mut *TASKS.get();
+            let cur = *CUR.get();
+            tasks[cur] = *f;
+            let next = cur ^ 1;
+            *CUR.get() = next;
+            let sw = &mut *SWITCHES.get();
+            *sw += 1;
+            if *sw == 8 {
+                if tasks[0].mepc != 0 && tasks[1].mepc != 0 {
+                    puts("\nSCHED_OK tasks=2 switches="); hex(*sw); puts("\n");
                     ptr::write_volatile(0x0010_0000 as *mut u32, 0x5555);
                 }
             }
-            &raw mut TASKS[next]
+            &raw mut (*TASKS.get())[next]
         } else {
             puts("\n[trap] mcause="); hex(f.mcause); puts(" mepc="); hex(f.mepc); puts("\n");
             f as *mut TrapFrame
@@ -216,10 +236,11 @@ pub extern "C" fn kmain(_h: usize, _d: usize) -> ! {
             puts("[easyos/riscv64] uart base=<default>\n");
         }
 
-        let sa = (&raw const STACK_A as *const u8 as usize + 16*1024 - 16) as u64;
-        let sb = (&raw const STACK_B as *const u8 as usize + 16*1024 - 16) as u64;
-        TASKS[0].mepc = task_a as u64; TASKS[0].mstatus = MSTATUS_M; TASKS[0].x2 = sa;
-        TASKS[1].mepc = task_b as u64; TASKS[1].mstatus = MSTATUS_M; TASKS[1].x2 = sb;
+        let sa = (STACK_A.get() as *const u8 as usize + 16*1024 - 16) as u64;
+        let sb = (STACK_B.get() as *const u8 as usize + 16*1024 - 16) as u64;
+        let tasks = &mut *TASKS.get();
+        tasks[0].mepc = task_a as *const () as u64; tasks[0].mstatus = MSTATUS_M; tasks[0].x2 = sa;
+        tasks[1].mepc = task_b as *const () as u64; tasks[1].mstatus = MSTATUS_M; tasks[1].x2 = sb;
 
         let now = ptr::read_volatile(MTIME as *const u64);
         ptr::write_volatile(MTIMECMP0 as *mut u64, now + TIMER_INTERVAL);
@@ -228,7 +249,7 @@ pub extern "C" fn kmain(_h: usize, _d: usize) -> ! {
 
         puts("KERNEL_BOOT_OK\n");
 
-        let pa = &raw const TASKS[0];
+        let pa = &raw const (*TASKS.get())[0];
         core::arch::asm!(
             "mv sp, {p}",
             "ld t0, 264(sp)", "csrw mstatus, t0",

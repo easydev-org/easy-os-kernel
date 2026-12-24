@@ -12,10 +12,14 @@ ABI v2 (seL4/Genode-shaped) replaced the old per-operation syscall table:
   method selected by the capability at the slot: `a0 = slot | (method << 32)`,
   `a1..a4` = arguments. Authorization is holding the cap (and its rights), not a
   numeric object id. Adding a method never consumes a syscall number.
-- Task-control / kernel-root methods (spawn, kill, priority, object creation,
-  cap-table queries) are invoked on the **Root capability** granted to the root
-  task at boot (fixed slot 1, described by the bootinfo page). The legacy magic
-  selector `0xffff_ffff` is rejected.
+- **seL4 capability model**: there is no Root capability and no ambient
+  authority. The boot CSpace holds `[0] ClockPage, [1] IRQControl, [2] Untyped,
+  [3] Archive, [4] Tcb, [5] VSpace, [6] CNode-root` (the root task's own CSpace
+  root CNode), `[7]` first free (bootinfo `[13]/[14]/[15]` repeat the Tcb /
+  VSpace / CNode-root slots). Every task holds a Tcb capability for itself (slot
+  60) and its creator receives a Tcb capability for it (slot `3800 + tid`); all
+  TCB operations are invoked on that Tcb capability. The legacy magic selector
+  `0xffff_ffff` is rejected.
 - The old ABI v1 numbers were removed (not aliased); every in-tree user was
   rebuilt against v2.
 
@@ -27,11 +31,81 @@ semantics are unchanged.
 ## Calling convention (5 argument registers)
 
 - **x86_64**: `int $0x80`; `rax` = number, `rdi, rsi, rdx, r10, r8` = a0..a4,
-  result in `rax` (`u64::MAX` = error).
+  result in `rax`.
 - **aarch64**: `svc #0`; `x8` = number, `x0..x4` = a0..a4, result in `x0`.
 - **riscv64**: `ecall`; `a7` = number, `a0..a4` = a0..a4, result in `a0`.
 
-## Core syscalls
+## Structured errors (ABI v2)
+
+A failing operation returns a **tagged error word**:
+`bits 63..32 = 0xE000_0000` (`ERR_TAG`), `bits 31..0 = code`. Successful
+results are untagged, so `is_err(v)` (`(v & 0xFFFF_FFFF_0000_0000) ==
+0xE000_0000_0000_0000`) distinguishes errors from any ordinary value.
+
+| Code | Name | Meaning |
+|---|---|---|
+| 1 | `ERR_INVALID_ARGUMENT` | malformed argument |
+| 2 | `ERR_INVALID_CAPABILITY` | slot empty / wrong object kind |
+| 3 | `ERR_MISSING_CAPABILITY` | capability lacks the required right / authority |
+| 4 | `ERR_FAILED_LOOKUP` | bad user pointer, absent object / mapping |
+| 5 | `ERR_RANGE_ERROR` | index/count/offset out of range |
+| 6 | `ERR_ALIGNMENT_ERROR` | address/offset not aligned to the object size |
+| 7 | `ERR_OUT_OF_MEMORY` | object table / untyped / page-table allocation failed |
+| 8 | `ERR_TRUNCATED` | output truncated |
+| 9 | `ERR_NOT_SUPPORTED` | unknown syscall/method or unsupported on this target |
+| 10 | `ERR_REVOKED` | peer/object destroyed while waiting |
+| 11 | `ERR_TIMEOUT` | Call deadline elapsed |
+| 12 | `ERR_PEER_DIED` | Call's server died before replying |
+| 13 | `ERR_INVALID_STATE` | operation invalid in the current object/task state |
+| 14 | `ERR_DELETE_FIRST` | destination slot/object already occupied |
+
+`u64::MAX` remains an **input sentinel** only where an optional capability or
+bound is passed (e.g. `SYS_SEND` cap slot, "any id" for `CAP_FIND`, "clear"
+for endpoint binding); it is never a failure return.
+
+## IPC message model (seL4 CPtr + MessageInfo + IPC buffer)
+
+Every task has a **per-thread IPC buffer**: one 4 KiB page mapped by the kernel
+at `IPC_BUF_VA` (`0x80_3000_0000`, or `0x23_1000_0000` on riscv64) in the task's
+VSpace. Shared-VSpace threads (`TCB_THREAD_CREATE`) get distinct VAs
+(`IPC_BUF_VA + tid*0x1000`) so their buffers do not collide. The task's own Tcb
+capability reports the VA via `TCB_CAP_IPC_BUF` (36). Layout (u64 words):
+
+| Word | Meaning |
+|---|---|
+| 0 | `msgInfo` (`seL4_MessageInfo`: length[6:0], extraCaps[11:7], capsUnwrapped[15:12], label[51:16]) |
+| 2..9 | MR0..MR7 (message registers) |
+| 14..21 | extraCaps: CPtrs of capabilities transferred with the message |
+| 22 | receive badge (sender capability badge, 0 = none) |
+
+IPC syscalls take **capability CPtrs** (cap slots), never object ids, and carry
+their message through the IPC buffer (seL4 model):
+
+- `SYS_SEND` / `SYS_SENDV` / `SYS_SEND_CAPS` — all the same seL4 `Send`:
+  `a0 = endpoint CPtr`; the message is read from the caller's IPC buffer
+  (msgInfo, MRs, extraCaps). Transferring an extra cap requires `GRANT` on it.
+- `SYS_RECVV` — seL4 `Recv`: `a0 = endpoint CPtr`; the received message is
+  written into the caller's IPC buffer (msgInfo, MRs, extraCaps CPtrs, badge).
+- `SYS_RECVV_NB` — non-blocking `Recv`: returns 1 if a message was delivered
+  into the IPC buffer, 0 if none.
+- `SYS_CALL` / `SYS_CALLV` — seL4 `Call`: `a0 = endpoint CPtr`; send the
+  IPC-buffer message, block for the reply, and write the reply message into the
+  IPC buffer. Returns 0 or `ERR_PEER_DIED`.
+- `SYS_CALL_TIMEOUT` — `Call` with a deadline: `a0 = endpoint CPtr`,
+  `a1 = ticks`.
+- `SYS_REPLY` — seL4 `Reply`: reply with the IPC-buffer message to the caller
+  of the last received `Call` via the kernel one-shot reply binding.
+- `SYS_REPLY_RECV` — seL4 `ReplyRecv`: `a0 = endpoint CPtr`; reply with the
+  IPC-buffer message, then block receiving the next message on `a0` into the
+  IPC buffer.
+- `SYS_REPLY_RECV_REGS` — `ReplyRecv` with TCB register write-back:
+  `a0 = endpoint CPtr`, `a1 = regs ptr`, `a2 = regs count`.
+- `SYS_NOTIFY` / `SYS_WAIT_NOTIFY` / `SYS_NOTIFY_TRY` — Notification CPtr
+  (`a0`), bits (`a1` for Notify; optional badge out-pointer `a1` for Wait).
+- `SYS_WAIT` — `a0 = Tcb cap slot` of the task to wait on (seL4 capability
+  authority; no parentage). Returns its exit code.
+
+### Core syscalls
 
 | # | Name | Args | Returns |
 |---|---|---|---|
@@ -39,100 +113,122 @@ semantics are unchanged.
 | 2 | `SYS_EXIT` | a0=exit code | (does not return) |
 | 3 | `SYS_YIELD` | — | 0 |
 | 4 | `SYS_SLEEP` | a0=ticks | 0 |
-| 5 | `SYS_SEND` | a0=ep, a1=word, a2=cap slot or `u64::MAX` | 0 |
-| 7 | `SYS_CALL` | a0=send_ep, a1=reply_ep, a2=word | reply word |
-| 8 | `SYS_REPLY` | a0=word | 0 / `u64::MAX` |
-| 9 | `SYS_REPLY_RECV` | a0=ep, a1=word | reply / recv result |
-| 10 | `SYS_SENDV` | a0=ep, a1=word ptr, a2=count | 0 |
-| 11 | `SYS_RECVV` | a0=ep, a1=out ptr, a2=want | nwords |
-| 12 | `SYS_RECVV_NB` | a0=ep, a1=out ptr, a2=want | nwords (0 = none) |
-| 13 | `SYS_CALL_TIMEOUT` | a0=send_ep, a1=reply_ep, a2=word, a3=ticks | reply / `u64::MAX` |
-| 14 | `SYS_CALL_STATUS` | — | 0 ok, 1 peer died, 2 timeout |
-| 15 | `SYS_NOTIFY` | a0=notif cap, a1=bits | 0 / `u64::MAX` |
-| 16 | `SYS_WAIT_NOTIFY` | a0=notif cap | pending bits |
-| 17 | `SYS_NOTIFY_TRY` | a0=notif cap | pending bits (0 = none) |
+| 5 | `SYS_SEND` | a0=endpoint CPtr; message in IPC buffer | 0 |
+| 7 | `SYS_CALL` | a0=endpoint CPtr; message in IPC buffer | 0 / `ERR_PEER_DIED` |
+| 8 | `SYS_REPLY` | message in IPC buffer | 0 / `ERR_INVALID_STATE` |
+| 9 | `SYS_REPLY_RECV` | a0=endpoint CPtr; reply message in IPC buffer | 0 / ERR |
+| 10 | `SYS_SENDV` | alias of `SYS_SEND` (seL4 Send) | 0 |
+| 11 | `SYS_RECVV` | a0=endpoint CPtr; message written to IPC buffer | 0 / ERR |
+| 12 | `SYS_RECVV_NB` | a0=endpoint CPtr | 1 delivered / 0 none |
+| 13 | `SYS_CALL_TIMEOUT` | a0=endpoint CPtr, a1=ticks | 0 / `ERR_TIMEOUT` / `ERR_PEER_DIED` |
+| 15 | `SYS_NOTIFY` | a0=notif CPtr, a1=bits | 0 / `ERR_MISSING_CAPABILITY` |
+| 16 | `SYS_WAIT_NOTIFY` | a0=notif CPtr, a1=badge out ptr (0=skip) | pending bits |
+| 17 | `SYS_NOTIFY_TRY` | a0=notif CPtr | pending bits (0 = none) |
 | 18 | `SYS_SELF` | — | caller tid |
-| 19 | `SYS_INVOKE` | a0=slot\|method<<32, a1..a4 | method result |
+| 19 | `SYS_INVOKE` | a0=slot\|method<<32, a1..a5 | method result |
 | 21 | `SYS_CONSOLE_PUT` | a0=byte | 0 |
-| 23 | `SYS_WAIT` | a0=child tid | exit code |
-| 24 | `SYS_SEND_CAPS` | a0=ep, a1=word, a2=slot ptr, a3=count | 0 |
-| 25 | `SYS_CALLV` | a0=CallDesc ptr | reply nwords |
-| 26 | `SYS_REPLY_RECV_REGS` | a0=recv_ep, a1=reply word, a2=out ptr, a3=want\|regs_n<<16, a4=regs ptr (0=none) | nwords; writes badge at out[want] |
+| 23 | `SYS_WAIT` | a0=Tcb cap slot | exit code |
+| 24 | `SYS_SEND_CAPS` | alias of `SYS_SEND` (seL4 Send) | 0 |
+| 25 | `SYS_CALLV` | alias of `SYS_CALL` (seL4 Call) | 0 / ERR |
+| 26 | `SYS_REPLY_RECV_REGS` | a0=endpoint CPtr, a1=regs ptr, a2=regs count | 0 / ERR |
 
 ## INVOKE methods
 
 `a0 = (cap_slot & 0xffff_ffff) | ((method as u64) << 32)`. The capability at
 `cap_slot` selects the object kind (the kernel rejects a method whose kind does
-not match the cap). Kernel-root methods are invoked on the **Root capability**
-(`ObjKind::Root`, boot slot 1); there is no magic slot sentinel (an `a0` slot of
-`0xffff_ffff` is rejected).
+not match the cap). There is no magic slot sentinel (an `a0` slot of
+`0xffff_ffff` is rejected) and no Root capability: platform extensions that
+have no dedicated object (Vcpu create, region/device platform creation, MSR
+access, domain schedule) are invoked on the caller's own Tcb capability
+(methods 200..203, 43). `INVOKE` takes up to 6 arguments (`a1..a5`; a5 travels
+in r9 / x5 / a5) for the seL4 CNode/Retype signatures.
 
 ### Generic capability methods (any cap slot)
 
 | Method | Name | Args (a1..a4) |
 |---|---|---|
-| `0x1001` | `CAP_COPY` | target tid, rights, badge override (0 = keep), dest slot (`u64::MAX`/0 = allocate) — seL4 CNode_Copy / CNode_Mint |
-| `0x1003` | `CAP_DERIVE` | rights |
-| `0x1004` | `CAP_REVOKE` | — |
-| `0x1007` | `CAP_OBJID` | — |
+| `0x1001` | `CAP_COPY` | helper: CNode_Mint into the caller's own CSpace root |
+| `0x1003` | `CAP_DERIVE` | rights (mint into own CSpace root) |
+| `0x1004` | `CAP_REVOKE` | CNode_Revoke on own CSpace root |
+| `0x1005` | `CAP_FIND` | kind_tag, id (or `u64::MAX`), nth |
+| `0x1007` | `CAP_OBJID` | debug introspection: object id behind the cap |
+| `0x1008` | `CAP_LAST` | last received capability slot |
+| `0x1009` | `CAP_COUNT` | number of live caps in the caller's CSpace |
+| `0x100a` | `CAP_M_REPLY` | reply through a saved one-shot Reply capability |
+| `0x100b` | `CAP_MOVE` | helper: CNode_Move in own CSpace root |
+| `0x100c` | `CAP_MUTATE` | new rights, new badge (`u64::MAX` keeps) |
+| `0x100d` | `CAP_ROTATE` | helper: CNode_Rotate in own CSpace root |
+| `0x100e` | `CAP_DELETE` | helper: finalise the object behind the cap |
+| `0x1010` | `CAP_KIND` | slot to identify |
 
-### Root methods (invoked on the Root capability, boot slot 1)
+Rights are seL4's 4-bit `CapRights`: `READ=1, WRITE=2, GRANT=4, GRANT_REPLY=8`.
+On endpoints/notifications Read = receive/wait and Write = send/notify.
+
+### Notification badge
+
+- `SYS_NOTIFY` (15): `a0` Notification cap slot, `a1` bits (0 => bit 1). The
+  capability's `badge` is OR-accumulated on the Notification object.
+- `SYS_WAIT_NOTIFY` (16): `a0` Notification cap slot; if `a1` is non-zero it is
+  a user pointer receiving the accumulated badge alongside the returned pending
+  bits; both are cleared on consumption.
+
+### Tcb-capability methods (invoked on a Tcb cap; target = bound task)
+
+The target task is the one bound to the Tcb capability; no `tid` argument is
+taken. Configuration/control methods require `WRITE` on the Tcb cap, queries
+require `READ` or `WRITE`.
 
 | Method | Name | Args (a1..a4) |
 |---|---|---|
-| `0x1005` | `CAP_FIND` | kind_tag, id (or `u64::MAX`), nth |
-| `0x1008` | `CAP_LAST` | — |
-| `0x1009` | `CAP_COUNT` | — |
-| 43 | `OBJ_MSR` | write?, msr \| value<<32 (write) |
-| 61 | `TCB_SET_PRIORITY` | tid, priority |
-| 62 | `TCB_SET_SCHED_CONTEXT` | tid, budget, period |
-| 63 | `TCB_TICKS_RUN` | tid |
+| 10 | `TCB_CONFIGURE` | entry, stack_top |
+| 11 | `TCB_BIND_RUN` | sc cap slot, target tid |
+| 12 | `TCB_CREATE_THREAD` | vspace cap slot, arg -> tid (starts suspended) |
+| 13 | `TCB_SUSPEND` | — |
+| 27 | `TCB_FAULT_INFO` | out `[u64;3]` ptr (addr, rip, err) |
+| 32 | `TCB_CAP_TID` | — -> bound tid |
+| 33 | `TCB_CAP_GET_SPACE` | -> CNode cap slot to the task's CSpace root |
+| 34 | `TCB_MAP_INTO` | SharedPage cap slot, va |
+| 35 | `TCB_SPAWN` | ELF ptr, len -> tid (ELF spawn convenience) |
+| 50 | `TCB_CREATE` | vspace cap slot, entry, stack, arg -> tid |
+| 53 / 58 | `TCB_SET_TLS` / `TCB_GET_TLS` | base |
+| 54 | `TCB_RESUME` | resume a parked/faulted or suspended task |
+| 55 | `TCB_SET_SPACE` | vspace cap slot (`u64::MAX` keeps), cnode cap slot (`u64::MAX` keeps) |
+| 56 / 57 | `TCB_READ_REGS` / `TCB_WRITE_REGS` | out/in ptr, count |
+| 59 | `TCB_TASK_EXIT_CODE` | — -> exit code |
+| 61 | `TCB_SET_PRIORITY` | priority |
+| 62 | `TCB_SET_SCHED_CONTEXT` | budget, period |
+| 63 | `TCB_TICKS_RUN` | — |
 | 64 | `TCB_DISABLE_FPU` | — |
-| 65 | `TCB_SET_AFFINITY` | tid, cpu (0xff = pooled) |
-| 66 | `TCB_CPU_COUNT` | — |
-| 67 | `TCB_CORE_ID` | — |
-| 68 | `TCB_SAVE_CALLER` | — |
-| 69 | `TCB_SET_FAULT_ENDPOINT` | tid, endpoint cap slot (or `u64::MAX`) |
-| 70 | `TCB_SET_TIMEOUT_ENDPOINT` | tid, endpoint cap slot (or `u64::MAX`) |
-| 71 | `TCB_SC_REMAINING` | tid |
-| 72 | `TCB_SET_MCP` | tid, mcp |
-| 73 | `TCB_GET_MCP` | tid |
-| 74 | `IRQ_GET` | irq line -> IRQHandler cap slot |
-| 75 | `TCB_SET_DELEGATE` | tid, on (0/1): route syscalls to the fault endpoint |
-| 76 | `TCB_SET_DOMAIN` | tid, domain (0..15, 0xff = unrestricted) |
-| 77 | `TCB_GET_DOMAIN` | tid -> domain |
-| 78 | `SCHED_DOMAIN_SCHEDULE` | domain list ptr, count |
-| 100 | `TCB_THREAD_CREATE` | entry, stack_top, arg |
-| 101 | `TCB_THREAD_PARK` | — |
-| 102 | `TCB_THREAD_UNPARK` | tid |
+| 65 | `TCB_SET_AFFINITY` | cpu (0xff = pooled) |
+| 66 / 67 | `TCB_CPU_COUNT` / `TCB_CORE_ID` | — |
+| 68 | `TCB_SAVE_CALLER` | — -> Reply cap slot |
+| 69 / 70 | `TCB_SET_FAULT_ENDPOINT` / `TCB_SET_TIMEOUT_ENDPOINT` | endpoint cap slot (or `u64::MAX`) |
+| 71 | `TCB_SC_REMAINING` | — |
+| 72 / 73 | `TCB_SET_MCP` / `TCB_GET_MCP` | mcp |
+| 75 | `TCB_SET_DELEGATE` | on (0/1): route syscalls to the fault endpoint |
+| 76 / 77 | `TCB_SET_DOMAIN` / `TCB_GET_DOMAIN` | domain (0..15, 0xff = unrestricted) |
+| 100 | `TCB_THREAD_CREATE` | entry, stack_top, arg (shared address space) |
+| 101 / 102 | `TCB_THREAD_PARK` / `TCB_THREAD_UNPARK` | — |
 | 103 | `TCB_TASK_CREATE` | entry, stack_top, segptr, nseg |
 | 104 | `TCB_SPAWN_SUSPEND` | ELF ptr, len |
-| 105 | `TCB_TASK_START` | tid |
-| 106 | `TCB_TASK_ALIVE` | tid |
-| 107 | `TCB_TASK_STATE` | tid |
-| 108 | `TCB_TASK_KILL` | tid |
-| 109 | `TCB_TASK_RESUME` | tid |
-| 27 | `TCB_FAULT_INFO` | tid, out `[u64;3]` ptr |
-| 34 | `TCB_MAP_INTO` | tid, page cap slot, va |
-| 35 | `TCB_SPAWN` | ELF ptr, len |
-| 50 | `TCB_CREATE` | vspace cap slot, entry, stack, arg |
-| 53 | `TCB_SET_TLS` | tid, tls base |
-| 54 | `TCB_RESUME` | tid |
-| 55 | `TCB_SET_SPACE` | tid, vspace cap slot |
-| 56 | `TCB_READ_REGS` | tid, out ptr, count (<= TRAP_WORDS) |
-| 57 | `TCB_WRITE_REGS` | tid, in ptr, count |
-| 58 | `TCB_GET_TLS` | tid -> tls base / `u64::MAX` |
-| 59 | `TCB_TASK_EXIT_CODE` | tid -> exit code / `u64::MAX` if alive |
-| 14 | `REGION_CREATE` | pages, untyped slot (or `u64::MAX`), offset |
-| 11 | `DEVICE_PLATFORM` | virtio-mmio slot index |
-| 10 | `VCPU_CREATE` | — |
+| 105 | `TCB_TASK_START` | resume/start a suspended task |
+| 106 / 107 | `TCB_TASK_ALIVE` / `TCB_TASK_STATE` | — |
+| 108 | `TCB_TASK_KILL` | — |
+| 109 | `TCB_TASK_RESUME` | resume a parked/faulted task |
+| 200 | `TCB_VCPU_CREATE` | — (easyos extension) |
+| 201 | `TCB_REGION_CREATE` | pages, untyped slot (or `u64::MAX`), offset (easyos extension) |
+| 202 | `TCB_DEVICE_PLATFORM` | slot index (easyos extension) |
+| 203 | `TCB_DOMAIN_SCHEDULE` | domain list ptr, count (easyos extension) |
+| 43 | `OBJ_MSR` | write?, msr \| value<<32 (easyos extension) |
 
-Note: root methods and object-capability methods share one 32-bit method number
-space, so the root task-lifecycle methods live in the 100..109 block (they used
-to be 16..25, colliding with `TCB_M_CAP_KILL..TCB_M_CAP_SET_SPACE` on a Tcb cap).
+`TCB_M_PARENT_COMPAT` is removed: there is no parentage bypass.
 
 `UNTYPED_CREATE` does not exist: all memory comes from the boot untyped
 (boot slot 2) via `UNTYPED_SPLIT` / `UNTYPED_RETYPE`.
+
+Per-thread CSpace root: every task has a CNode object as its CSpace root. If
+that CNode has a non-zero guard depth, slot words are decoded as
+`guard(depth bits) | index` over the low 32 bits of the invocation slot.
 
 ### Object-kind methods (the cap's kind must match)
 
@@ -150,8 +246,19 @@ to be 16..25, colliding with `TCB_M_CAP_KILL..TCB_M_CAP_SET_SPACE` on a Tcb cap)
 | VSpace | 17 | `VSPACE_PROTECT_RANGE` | start VA, count (1..=4096), rights; one synchronous shootdown |
 | Frame | 10 | `FRAME_MAP` | — |
 | Frame | 11 | `FRAME_UNMAP` | — |
-| Untyped | 10 | `UNTYPED_RETYPE` | byte offset, type (0 frame, 1 tcb, 2 schedcontext, 3 vspace, 4 endpoint, 5 notification, 6 reply, 7 cnode, 8 sharedpage, 9 irqhandler), frame size, numObjects |
+| Untyped | 10 | `UNTYPED_RETYPE` | `a1 = type\|size_bits<<32, a2 = root CNode cap, a3 = node_index\|node_depth<<32, a4 = node_offset, a5 = num_objects\|untyped_offset<<32`; returns the first destination slot |
 | Untyped | 11 | `UNTYPED_SPLIT` | offset, pages |
+| Untyped | 13 | `UNTYPED_REVOKE` | — |
+| CNode | 10 / 11 | `CNODE_COPY` / `CNODE_MINT` | `dest_index\|dest_depth<<32, src_root, src_index\|src_depth<<32, rights[, badge]` -> 0 |
+| CNode | 12 | `CNODE_GET` | slot (debug) -> object id |
+| CNode | 13 | `CNODE_DELETE` | `index\|depth<<32` (finalises the object when last reference) |
+| CNode | 14 | `CNODE_REVOKE` | `index\|depth<<32` |
+| CNode | 15 | `CNODE_MOVE` | `dest_index\|dest_depth<<32, src_root, src_index\|src_depth<<32` |
+| CNode | 16 | `CNODE_ROTATE` | `dest_index\|dest_depth<<32, src_root, src_index\|src_depth<<32` |
+| CNode | 17 | `CNODE_MUTATE` | `index\|depth<<32, rights, badge` |
+| CNode | 18 | `CNODE_SET_GUARD` | guard word, guard depth (0..=31 over the low 32-bit slot word) |
+| CNode | 19 | `CNODE_SET_SIZE` | bits (2..=20): fixed CNode size 2^bits slots |
+| IRQControl | 10 | `IRQCONTROL_GET` | irq line -> IRQHandler cap slot (seL4 IRQControl_Get) |
 | SchedContext | 10 | `SC_CONFIGURE` | budget, period |
 | SharedRegion | 10 | `REGION_MAP` | — |
 | SharedRegion | 11 | `REGION_PHYS` | — |
@@ -306,7 +413,7 @@ argument that is a user pointer (`SENDV`, `RECVV`, `RECVV_NB`, `CALLV`,
 `SEND_CAPS`, `SPAWN`/`SPAWN_SUSPEND`, `TASK_CREATE`, `FAULT_INFO`,
 `READ_REGS`/`WRITE_REGS`, `LOG` line) is accessed by walking the task's page
 tables; the leaf must be USER-accessible (and WRITE when writing). An unmapped,
-supervisor-only or read-only pointer returns a syscall error (`u64::MAX` / 0)
+supervisor-only or read-only pointer returns a syscall error (`ERR_FAILED_LOOKUP`)
 instead of faulting in kernel mode.
 
 ## Ownership and lifetime
@@ -434,8 +541,7 @@ its previous contents.
     caller blocks in `BLK_REPLY` and is not queued on the reply endpoint; if the
     request is not yet received it sits on the send endpoint's sender queue.
     Timeout (`SYS_CALL_TIMEOUT`) or the server's death revokes the reply
-    capability; the caller returns `u64::MAX` with `CALL_STATUS_TIMEOUT` /
-    `CALL_STATUS_PEER_DIED`.
+    capability; the caller returns `ERR_TIMEOUT` / `ERR_PEER_DIED`.
   - **Reply object (seL4 MCS `reply_t`).** `TCB_SAVE_CALLER` (root method 68)
     turns the server's implicit one-shot reply binding into a first-class
     `Reply(id)` object capability in its own cap table; `CAP_REPLY` (cap method
@@ -474,8 +580,7 @@ its previous contents.
     `tid, endpoint cap slot`; `u64::MAX` clears) registers an Endpoint where a
     Call deadline expiry is delivered as a Timeout message `[3,0,0,0]` (one-shot
     reply cap on the handler), leaving the caller parked until the handler
-    replies; with no waiting handler the Call returns `u64::MAX` with
-    `CALL_STATUS_TIMEOUT` as before.
+    replies; with no waiting handler the Call returns `ERR_TIMEOUT`.
   - **SchedContext binding (seL4 SchedContext_Bind/Unbind).** A retyped SC
     object can be bound to at most one thread via `SC_M_BIND` (11, `tid`); the
     task's budget/period come from the SC. `SC_M_CONFIGURE` (10) is refused once
@@ -505,7 +610,7 @@ its previous contents.
     capability over IPC (`SYS_SEND_CAPS`, `SYS_CALLV` in_caps, `SYS_SEND` cap
     argument, `EP_M_NB_SEND` cap argument) requires the GRANT right on the
     source capability; otherwise the
-    syscall fails (`u64::MAX`) and nothing is sent. Derived caps without GRANT
+    syscall fails (`ERR_MISSING_CAPABILITY`) and nothing is sent. Derived caps without GRANT
     can be used locally but not delegated.
   - **Capability-authorized object destruction (seL4 CNode_Delete).**
     `CAP_M_DELETE` (0x100e) is invoked on a capability: it destroys the object
@@ -556,18 +661,17 @@ its previous contents.
     a WRITE capability to a Vcpu object and the MSR must be in the
     guest-emulation allowlist (STAR/LSTAR/CSTAR/FMASK, FS_BASE/GS_BASE/
     KERNEL_GS_BASE); any other write (e.g. IA32_EFER) is refused with
-    `u64::MAX` because an arbitrary `wrmsr` could hijack the kernel or wedge a
+    `ERR_NOT_SUPPORTED` because an arbitrary `wrmsr` could hijack the kernel or wedge a
     CPU.
   - **Fault classes beyond #PF.** User-mode `#UD` (invalid opcode), `#DE`
     (divide error) and `#GP` (software `int 13`) are delivered through the same
     fault path as `#PF` (saved TCB register context + fault endpoint message),
     never halting the kernel; ktest `faultclass_*` covers all three on x86_64.
   - **Capability-based task control (Tcb cap delegation).** Task-control
-    authority (`may_control`) is granted by (a) parentage — the spawner may
-    control its own child — or (b) holding a **WRITE** Tcb capability bound to
-    the target, so control can be delegated to a non-parent task through a Tcb
-    cap (a READ-only Tcb cap cannot control, only the Tcb-cap methods that
-    require READ). Cross-zone tasks with neither authority are denied.
+    authority (`may_control`) requires holding a **WRITE** Tcb capability bound
+    to the target (or acting on oneself); there is no parentage bypass. A
+    READ-only Tcb cap can only query. Cross-zone tasks without a Tcb cap are
+    denied.
   - **TCB endpoint-binding and bind-run rights.** `TCB_SET_FAULT_ENDPOINT` and
     `TCB_SET_TIMEOUT_ENDPOINT` require SEND (or GRANT) on the Endpoint cap;
     `TCB_BIND_RUN` requires WRITE on both the Tcb and SchedContext caps.
@@ -621,9 +725,10 @@ its previous contents.
     object bound to it is unbound (`SC_M_CONFIGURE`/`SC_M_BIND` work again), and
     any Notification bound to that TCB is unbound, so a recycled task slot never
     inherits a dead thread's object bindings.
-  - **IRQHandler capability (seL4 IRQControl / IRQHandler).** Root method
-    `IRQ_M_GET` (74, irq line) mints an `IrqHandler` object capability for one
-    IRQ line (or `UNTYPED_RETYPE` type 9, default IRQ 0); `CAP_M_KIND` = 14.
+  - **IRQHandler capability (seL4 IRQControl / IRQHandler).** `IRQCONTROL_GET`
+    (10 on the IRQControl cap at boot slot 1, irq line) mints an `IrqHandler`
+    object capability for one IRQ line (or `UNTYPED_RETYPE` type 9, default IRQ
+    0); `CAP_M_KIND` = 14.
     Methods on the handler cap: `IRQ_H_BIND_NOTIFICATION` (10, caller's
     Notification cap slot — binds that Notification to the handler's IRQ line,
     replacing any prior notification on the line, and routes the x86 GSI) and
@@ -646,12 +751,12 @@ its previous contents.
     that same TCB; each Notification is bound to at most one TCB.
   - **Notification destruction aborts its waiter.** Deleting a Notification
     wakes a thread blocked in `SYS_WAIT_NOTIFY` (seL4: the waiting thread is
-    aborted); `SYS_WAIT_NOTIFY` then returns `u64::MAX`. Notification
+    aborted); `SYS_WAIT_NOTIFY` then returns `ERR_REVOKED`. Notification
     `pending`/`waiter`/`bound_tcb` updates are serialized by a leaf lock so
     concurrent notify/wait on different cores cannot lose a bit.
   - **Endpoint destruction aborts waiters.** Deleting an endpoint
     (`CAP_M_DELETE` / last-cap revocation) wakes every blocked sender and
-    receiver with `u64::MAX` and revokes all caps to it.
+    receiver with `ERR_REVOKED` and revokes all caps to it.
   - **O(1) dequeue.** A dying task records the endpoint object indices it is
     currently queued on (`Task.queued_send_ep`/`queued_recv_ep`), so removing it
     from endpoint wait queues is O(1) instead of scanning all endpoints.

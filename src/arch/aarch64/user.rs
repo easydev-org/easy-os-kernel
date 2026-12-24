@@ -115,6 +115,7 @@ pub fn build(image: &[u8]) -> Option<(u64, u64)> {
     let span = end - base;
     let frames = ((span + pg::PAGE - 1) / pg::PAGE) as usize;
     let phys = crate::pmm::alloc_contiguous(frames)?;
+    crate::boot_task::record_root_image(phys, frames as u64, base, frames as u64);
     let _ = crate::elf::load_into(image, phys).ok()?;
     // Per-page permissions from PT_LOAD p_flags: W^X (code RX, data RW NX).
     let mut va = base & !(pg::PAGE - 1);

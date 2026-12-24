@@ -11,11 +11,12 @@
 //! loads its own with `ltr`.
 
 use core::arch::asm;
+use crate::sync::SyncCell;
 
 pub const KCODE: u16 = 0x08;
 pub const KDATA: u16 = 0x10;
-pub const UDATA: u16 = 0x18; // OR with RPL 3 => 0x1b
-pub const UCODE: u16 = 0x20; // OR with RPL 3 => 0x23
+ // OR with RPL 3 => 0x1b
+ // OR with RPL 3 => 0x23
 
 pub const MAX_CPUS: usize = 8;
 const TSS_BYTES: usize = 104;
@@ -24,11 +25,14 @@ const GDT_LEN: usize = 5 + 2 * MAX_CPUS;
 
 #[repr(C, align(16))]
 struct TssBytes([u8; TSS_BYTES]);
-static mut TSS: [TssBytes; MAX_CPUS] = [const { TssBytes([0; TSS_BYTES]) }; MAX_CPUS];
+/// Per-CPU TSS; each core owns its own slot after boot, and the GDT build
+/// runs once on the BSP before APs start.
+static TSS: SyncCell<[TssBytes; MAX_CPUS]> = SyncCell::new([const { TssBytes([0; TSS_BYTES]) }; MAX_CPUS]);
 
 #[repr(C, align(16))]
 struct Gdt([u64; GDT_LEN]);
-static mut GDT: Gdt = Gdt([0; GDT_LEN]);
+/// Shared GDT; built once at BSP init, then read-only for AP copies.
+static GDT: SyncCell<Gdt> = SyncCell::new(Gdt([0; GDT_LEN]));
 
 #[repr(C, packed)]
 struct GdtPtr {
@@ -39,11 +43,12 @@ struct GdtPtr {
 // The kernel stack the BSP switches to on interrupt/exception from ring 3.
 #[repr(C, align(16))]
 struct KStack([u8; 32768]);
-static mut KERNEL_STACK: KStack = KStack([0; 32768]);
+/// Boot kernel stack; only the BSP idle context uses it.
+static KERNEL_STACK: SyncCell<KStack> = SyncCell::new(KStack([0; 32768]));
 
 #[inline]
 fn tss_base_for(core: usize) -> u64 {
-    unsafe { &raw const TSS[core] as u64 }
+    unsafe { &raw const (*TSS.get())[core] as u64 }
 }
 
 /// Address of `core`'s TSS.rsp0 field — used by the asm switch fastpath to store
@@ -71,13 +76,6 @@ pub fn tss_base_sel() -> (u64, u16) {
     (tss_base_for(core), tss_sel(core))
 }
 
-/// Set the current CPU's TSS.rsp0 — the kernel stack used on ring3 traps.
-#[inline]
-pub fn set_rsp0(top: u64) {
-    let core = crate::smp::this_cpu();
-    unsafe { wr_u64(tss_base_for(core) + 4, top) }
-}
-
 #[inline]
 unsafe fn wr_u64(addr: u64, v: u64) {
     core::ptr::write_unaligned(addr as *mut u64, v);
@@ -89,11 +87,12 @@ unsafe fn wr_u16(addr: u64, v: u16) {
 
 fn build_gdt() {
     unsafe {
-        GDT.0[0] = 0x0000_0000_0000_0000; // 0x00 null
-        GDT.0[1] = 0x00AF_9A00_0000_FFFF; // 0x08 kernel code: P,DPL0,code,L=1,G=1
-        GDT.0[2] = 0x00CF_9200_0000_FFFF; // 0x10 kernel data
-        GDT.0[3] = 0x00CF_F200_0000_FFFF; // 0x18 user data: DPL3
-        GDT.0[4] = 0x00AF_FA00_0000_FFFF; // 0x20 user code: DPL3,L=1
+        let gdt = &mut *GDT.get();
+        gdt.0[0] = 0x0000_0000_0000_0000; // 0x00 null
+        gdt.0[1] = 0x00AF_9A00_0000_FFFF; // 0x08 kernel code: P,DPL0,code,L=1,G=1
+        gdt.0[2] = 0x00CF_9200_0000_FFFF; // 0x10 kernel data
+        gdt.0[3] = 0x00CF_F200_0000_FFFF; // 0x18 user data: DPL3
+        gdt.0[4] = 0x00AF_FA00_0000_FFFF; // 0x20 user code: DPL3,L=1
         for core in 0..MAX_CPUS {
             let base = tss_base_for(core);
             wr_u16(base + 102, TSS_BYTES as u16); // iomap_base = end (no bitmap)
@@ -105,33 +104,15 @@ fn build_gdt() {
                 | (((limit >> 16) & 0xF) << 48)
                 | (((base >> 24) & 0xFF) << 56);
             let hi = (base >> 32) & 0xFFFF_FFFF;
-            GDT.0[5 + 2 * core] = lo;
-            GDT.0[5 + 2 * core + 1] = hi;
+            gdt.0[5 + 2 * core] = lo;
+            gdt.0[5 + 2 * core + 1] = hi;
         }
     }
 }
 
-pub fn gdt_ptr_addr() -> u64 {
-     &raw const GDT_PTR as *const GdtPtr as u64
-}
-static mut GDT_PTR: GdtPtr = GdtPtr { limit: 0, base: 0 };
+/// BSP GDT descriptor cache (written once in load_gdt, read-only after).
+static GDT_PTR: SyncCell<GdtPtr> = SyncCell::new(GdtPtr { limit: 0, base: 0 });
 
-/// 6-byte (limit + 32-bit base) GDT descriptor for the 32-bit AP trampoline.
-#[repr(C, packed)]
-pub struct GdtPtr32 {
-    limit: u16,
-    base: u32,
-}
-static mut GDT_PTR32: GdtPtr32 = GdtPtr32 { limit: 0, base: 0 };
-
-pub fn gdt_32ptr_addr() -> u64 {
-    unsafe {
-        let b = &mut *core::ptr::addr_of_mut!(GDT_PTR32);
-        b.limit = (core::mem::size_of::<Gdt>() - 1) as u16;
-        b.base = (&raw const GDT as u64) as u32;
-        b as *const GdtPtr32 as u64
-    }
-}
 
 /// Copy the whole kernel GDT to `dst` and return the address of a 6-byte
 /// descriptor (limit+32-bit base) that points at it. Used by the AP trampoline,
@@ -139,7 +120,7 @@ pub fn gdt_32ptr_addr() -> u64 {
 /// `ltr` needs) — not a 3-entry mini-GDT.
 pub fn copy_gdt_to(dst: u64) -> u64 {
     unsafe {
-        let src = &raw const GDT as *const u8;
+        let src = GDT.get() as *const Gdt as *const u8;
         let n = core::mem::size_of::<Gdt>();
         core::ptr::copy_nonoverlapping(src, dst as *mut u8, n);
         // 6-byte descriptor right after the GDT image.
@@ -157,7 +138,7 @@ pub fn adopt_kernel_gdt() {
     unsafe {
         let mut ptr = GdtPtr { limit: 0, base: 0 };
         ptr.limit = (core::mem::size_of::<Gdt>() - 1) as u16;
-        ptr.base = &raw const GDT as u64;
+        ptr.base = GDT.get() as u64;
         asm!("lgdt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags));
         // The trampoline entered 64-bit on 0x08/0x10 with descriptors byte-identical
         // to the kernel GDT's 0x08/0x10, so CS/DS/SS stay valid after this swap —
@@ -167,9 +148,8 @@ pub fn adopt_kernel_gdt() {
 
 fn load_gdt() {
     unsafe {
-        GDT_PTR.limit = (core::mem::size_of::<Gdt>() - 1) as u16;
-        GDT_PTR.base = &raw const GDT as u64;
-        let ptr = GdtPtr { limit: GDT_PTR.limit, base: GDT_PTR.base };
+        *GDT_PTR.get() = GdtPtr { limit: (core::mem::size_of::<Gdt>() - 1) as u16, base: GDT.get() as u64 };
+        let ptr = GdtPtr { limit: (*GDT_PTR.get()).limit, base: (*GDT_PTR.get()).base };
         asm!("lgdt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags));
         asm!(
             "mov ax, 0x10",
@@ -188,7 +168,7 @@ fn load_gdt() {
 /// stack and load the task register with core 0's TSS selector.
 pub fn init() {
     let core = 0usize;
-    let kstack_top =  { (&raw const KERNEL_STACK as u64) + 32768 };
+    let kstack_top = { (KERNEL_STACK.get() as u64) + 32768 };
     build_gdt();
     unsafe { wr_u64(tss_base_for(core) + 4, kstack_top) };
     load_gdt();
@@ -201,14 +181,6 @@ pub fn init() {
             options(nostack, preserves_flags),
         );
     }
-}
-
-/// AP init: set this core's TSS.rsp0 and load this core's TSS selector. The
-/// trampoline already loaded the shared GDT, so no `lgdt`/CS reload is needed
-/// (which would fault on a freshly-brought-up core).
-pub fn reload_for_cpu(core: usize, rsp0: u64) {
-    set_rsp0_for(core, rsp0);
-    load_tr(core);
 }
 
 /// Set `core`'s TSS.rsp0 (kernel stack used on ring3 traps on that core).

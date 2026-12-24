@@ -169,5 +169,5 @@ fn decode_perms(e: u64) -> u64 {
 
 /// Encode a stage-2 root as the VTTBR_EL2 value (VMID 0, 4-level walk).
 pub fn vttbr(root: u64) -> u64 {
-    (root & ADDR_MASK)
+    root & ADDR_MASK
 }

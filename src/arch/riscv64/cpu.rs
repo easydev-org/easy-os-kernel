@@ -14,9 +14,7 @@ pub fn enable_fpu() {
     // FS never needs to be turned off or tracked lazily.
     unsafe { core::arch::asm!("csrs mstatus, {}", in(reg) (3u64 << 13), options(nomem, nostack)) }
 }
-pub fn lapic_id() -> u8 { 0 }
 pub static PCID_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub static INVPCID_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub static SYSCALL_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub fn has_pge() -> bool { false }
 pub fn has_pcid() -> bool { false }

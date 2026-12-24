@@ -14,7 +14,9 @@ pub const PTE_WRITE: u64 = 1 << 1;
 pub const PTE_USER: u64 = 1 << 2;
 pub const PTE_PWT: u64 = 1 << 3;
 pub const PTE_PCD: u64 = 1 << 4;
+pub const PTE_PAT: u64 = 1 << 7;   // PAT bit for 4 KiB PTEs
 pub const PTE_HUGE: u64 = 1 << 7;
+pub const PTE_PAT_HUGE: u64 = 1 << 12; // PAT bit for 2 MiB / 1 GiB leaves
 /// Global page: TLB entry survives a CR3 reload (when CR4.PGE is set). The
 /// kernel identity map is identical in every address space, so it is global.
 pub const PTE_GLOBAL: u64 = 1 << 8;
@@ -28,16 +30,9 @@ pub struct PageTable {
 }
 
 impl PageTable {
-    pub const fn zeroed() -> Self {
-        PageTable { entries: [0; ENTRIES] }
-    }
     #[inline]
     fn idx(vaddr: u64, level: u32) -> usize {
         ((vaddr >> (12 + level * 9)) & 0x1ff) as usize
-    }
-    #[inline]
-    fn addr(&self) -> u64 {
-        self as *const _ as u64
     }
 }
 
@@ -61,15 +56,14 @@ fn alloc_table() -> u64 {
 /// free_user_space because it is not a PMM frame).
 #[repr(C, align(4096))]
 struct EmergencyTable([u64; 512]);
-static mut EMERGENCY_TABLE_STORAGE: EmergencyTable = EmergencyTable([0; 512]);
-static mut EMERGENCY_TABLE: u64 = 0;
+static EMERGENCY_TABLE_STORAGE: EmergencyTable = EmergencyTable([0; 512]);
+static EMERGENCY_TABLE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 fn emergency_table() -> u64 {
-    unsafe {
-        if EMERGENCY_TABLE == 0 {
-            EMERGENCY_TABLE = (&raw const EMERGENCY_TABLE_STORAGE) as u64;
-        }
-        EMERGENCY_TABLE
-    }
+    let cur = EMERGENCY_TABLE.load(core::sync::atomic::Ordering::Relaxed);
+    if cur != 0 { return cur; }
+    let base = &raw const EMERGENCY_TABLE_STORAGE as u64;
+    let _ = EMERGENCY_TABLE.compare_exchange(0, base, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed);
+    EMERGENCY_TABLE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Install `child_pa` (a PageTable's page) into the parent table at `level`
@@ -108,6 +102,43 @@ pub fn attach_table(pml4: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
             return true;
         }
         false
+    }
+}
+
+/// Remove the PageTable page `child_pa` from the parent table at `level` for
+/// `vaddr` (seL4 `unmapPageTable`). Only clears the entry if it points at
+/// `child_pa`.
+pub fn detach_table(pml4: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
+    if pml4 == 0 || child_pa == 0 { return false; }
+    let i4 = PageTable::idx(vaddr, 3);
+    let i3 = PageTable::idx(vaddr, 2);
+    let i2 = PageTable::idx(vaddr, 1);
+    unsafe {
+        if level == 1 {
+            let e = (pml4 as *mut u64).add(i4);
+            if *e & PTE_PRESENT == 0 || *e & PTE_HUGE != 0 || (*e & !0xfff) != child_pa { return false; }
+            *e = 0;
+        } else {
+            let e4 = *((pml4 as *const u64).add(i4));
+            if e4 & PTE_PRESENT == 0 || e4 & PTE_HUGE != 0 { return false; }
+            let pdpt = (e4 & !0xfff) as *mut u64;
+            if level == 2 {
+                let e = pdpt.add(i3);
+                if *e & PTE_PRESENT == 0 || *e & PTE_HUGE != 0 || (*e & !0xfff) != child_pa { return false; }
+                *e = 0;
+            } else {
+                let e3 = *pdpt.add(i3);
+                if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 { return false; }
+                let pd = (e3 & !0xfff) as *mut u64;
+                if level == 3 {
+                    let e = pd.add(i2);
+                    if *e & PTE_PRESENT == 0 || *e & PTE_HUGE != 0 || (*e & !0xfff) != child_pa { return false; }
+                    *e = 0;
+                } else { return false; }
+            }
+        }
+        if read_cr3() == pml4 { flush_current_tlb(); }
+        true
     }
 }
 
@@ -224,6 +255,7 @@ fn get_or_alloc_lvl(table: u64, index: usize, flags: u64, child_level: u64) -> u
 /// Leaf permission bits are everything in a PTE except the frame address;
 /// protect_va/split carry the full permission set (incl. NX) across.
 const PTE_PERM_MASK: u64 = 0xfff | PTE_NX;
+const PTE_PERM_MASK_HUGE: u64 = 0xfff | PTE_PAT_HUGE | PTE_NX;
 
 /// True if `table[index]` is a present huge leaf (callers must not silently
 /// replace it with a page table; splitting huge pages is not implicit).
@@ -329,7 +361,8 @@ pub fn protect_va(pml4: u64, vaddr: u64, flags: u64) -> bool {
         if e3 & PTE_HUGE != 0 {
             let frame = e3 & 0x0000_FFFF_C000_0000;
             let g = e3 & PTE_GLOBAL;
-            *pdpt.add(i3) = frame | g | PTE_HUGE | (flags & PTE_PERM_MASK) | PTE_PRESENT;
+            let hf = if flags & PTE_PAT != 0 { (flags & !PTE_PAT) | PTE_PAT_HUGE } else { flags };
+            *pdpt.add(i3) = frame | g | PTE_HUGE | (hf & PTE_PERM_MASK_HUGE) | PTE_PRESENT;
             if read_cr3() == pml4 {
                 core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack));
             }
@@ -341,7 +374,8 @@ pub fn protect_va(pml4: u64, vaddr: u64, flags: u64) -> bool {
         if e2 & PTE_HUGE != 0 {
             let frame = e2 & 0x0000_FFFF_FFE0_0000;
             let g = e2 & PTE_GLOBAL;
-            *pd.add(i2) = frame | g | PTE_HUGE | (flags & PTE_PERM_MASK) | PTE_PRESENT;
+            let hf = if flags & PTE_PAT != 0 { (flags & !PTE_PAT) | PTE_PAT_HUGE } else { flags };
+            *pd.add(i2) = frame | g | PTE_HUGE | (hf & PTE_PERM_MASK_HUGE) | PTE_PRESENT;
             if read_cr3() == pml4 {
                 core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack));
             }
@@ -391,18 +425,27 @@ pub fn map_mmio(pml4: u64, paddr: u64) {
     map_page(pml4, paddr & !0xfff, paddr & !0xfff, PTE_PRESENT | PTE_WRITE | PTE_PCD);
 }
 
-/// Map an MMIO page (physical `paddr`) at virtual `vaddr` in `pml4`, user-
-/// accessible + cache-disabled. Used to hand a device's register window to a
-/// ring-3 driver at a high (PML4[1]) address so all levels can be U/S=1.
-pub fn map_mmio_user(pml4: u64, vaddr: u64, paddr: u64) {
-    map_mmio_user_rw(pml4, vaddr, paddr, true);
-}
-
 /// Map a device MMIO page into a user space with explicit write permission
 /// (DEVICE_MAP must not make a read-only Device cap writable).
 pub fn map_mmio_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) {
-    let mut flags = PTE_PRESENT | PTE_USER | PTE_PCD;
+    // Default MMIO attributes: uncached (PCD), non-executable (W^X).
+    map_mmio_user_rw_attrs(pml4, vaddr, paddr, write, 0);
+}
+
+/// seL4 `makeUserPTE`: device frames honour the VMAttributes PAT/PCD/PWT bits
+/// (x86PWTBit=bit0, x86PCDBit=bit1, x86PATBit=bit2). PCD stays set unless the
+/// caller explicitly selects a cacheable attribute combination, so legacy
+/// callers passing attrs=0 keep uncached device mappings.
+pub fn map_mmio_user_rw_attrs(pml4: u64, vaddr: u64, paddr: u64, write: bool, attrs: u64) {
+    let mut flags = PTE_PRESENT | PTE_USER | PTE_NX;
     if write { flags |= PTE_WRITE; }
+    let pwt = attrs & crate::abi::vm_attr::X86_PWT != 0;
+    let pcd = attrs & crate::abi::vm_attr::X86_PCD != 0;
+    let pat = attrs & crate::abi::vm_attr::X86_PAT != 0;
+    if pwt { flags |= PTE_PWT; }
+    if pcd { flags |= PTE_PCD; }
+    if pat { flags |= PTE_PAT; }
+    if !(pwt || pcd || pat) { flags |= PTE_PCD; }
     map_page(pml4, vaddr & !0xfff, paddr & !0xfff, flags);
 }
 
@@ -468,7 +511,8 @@ pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -
             let pdpt = get_or_alloc(pml4, i4, flags);
             let e3 = (pdpt as *mut u64).add(i3);
             if *e3 & PTE_PRESENT != 0 { return false; }
-            *e3 = (paddr & !0x3fff_ffff) | (flags & PTE_PERM_MASK) | PTE_PRESENT | PTE_HUGE;
+            let hf = if flags & PTE_PAT != 0 { (flags & !PTE_PAT) | PTE_PAT_HUGE } else { flags };
+            *e3 = (paddr & !0x3fff_ffff) | (hf & PTE_PERM_MASK_HUGE) | PTE_PRESENT | PTE_HUGE;
             if read_cr3() == pml4 {
                 core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack));
             }
@@ -501,7 +545,8 @@ pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -
         let pd = (*e3 & !0xfff) as *mut u64;
         let e2 = pd.add(i2);
         if *e2 & PTE_PRESENT != 0 { return false; }
-        *e2 = (paddr & !0x1f_ffff) | (flags & PTE_PERM_MASK) | PTE_PRESENT | PTE_HUGE;
+        let hf = if flags & PTE_PAT != 0 { (flags & !PTE_PAT) | PTE_PAT_HUGE } else { flags };
+        *e2 = (paddr & !0x1f_ffff) | (hf & PTE_PERM_MASK_HUGE) | PTE_PRESENT | PTE_HUGE;
         if read_cr3() == pml4 {
             core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack));
         }
@@ -692,22 +737,6 @@ pub unsafe fn load_cr3(pml4: u64) {
     core::arch::asm!("mov cr3, {}", in(reg) v, options(nostack, preserves_flags));
 }
 
-/// Invalidate all TLB entries for address space `pml4` tagged with `pcid`.
-/// Used when another task mapped/unmapped/protected pages in that space while it
-/// was not the active CR3 (the remote space's TLB may still hold stale entries).
-pub fn flush_space_tlb(pml4: u64, pcid: u16) {
-    if crate::cpu::INVPCID_ENABLED.load(core::sync::atomic::Ordering::Relaxed) && pcid != 0 {
-        unsafe { invpcid_single(pcid) };
-    } else if read_cr3() == pml4 {
-        // Active space without INVPCID: reload CR3 (full flush).
-        unsafe { load_cr3(pml4) };
-    } else {
-        // Inactive space: invalidate all non-global entries on next load by
-        // clearing the PCID tag (CR3 without NOFLUSH).
-        unsafe { load_cr3(pml4) };
-    }
-}
-
 /// Invalidate all TLB entries tagged with `pcid` (INVPCID type 1, "single
 /// address-space"), so a recycled PCID cannot resolve to a freed address
 /// space's stale mappings. Call before reusing a PCID or freeing a space.
@@ -841,16 +870,6 @@ pub fn flush_current_tlb() {
     } else {
         unsafe { load_cr3(read_cr3()) };
     }
-}
-
-/// Load `pml4` tagged with `pcid`, WITHOUT flushing the outgoing address space
-/// (CR3.NOFLUSH). This is the hot context-switch write: each task keeps its user
-/// TLB entries under its own PCID, so a switch no longer pays a page-walk for
-/// every user page it touches.
-#[inline]
-pub unsafe fn load_cr3_pcid(pml4: u64, pcid: u16) {
-    let v = cr3_value(pml4, pcid);
-    core::arch::asm!("mov cr3, {}", in(reg) v, options(nostack, preserves_flags));
 }
 
 /// Compute the CR3 value for `pml4` tagged with `pcid` (+NOFLUSH when valid).
