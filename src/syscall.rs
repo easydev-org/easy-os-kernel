@@ -1702,6 +1702,7 @@ fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) 
                 if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
                 let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
                 object::set_irq_handler_trigger(hid, trigger);
+                let _ = crate::arch::aarch64::timer::gic_route(irq as u32);
                 dest.set(tid, Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0));
                 sched::task_mut(tid).state = sched::ST_RUNNABLE;
                 complete_invocation_success(tid, a.is_call);
@@ -1731,6 +1732,7 @@ fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) 
                 if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
                 let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
                 object::set_irq_handler_trigger(hid, trigger);
+                let _ = crate::arch::aarch64::timer::gic_route(irq as u32);
                 dest.set(tid, Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0));
                 sched::task_mut(tid).state = sched::ST_RUNNABLE;
                 complete_invocation_success(tid, a.is_call);
@@ -1763,6 +1765,8 @@ fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) 
         if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
         let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
         object::set_irq_handler_trigger(hid, trigger);
+        // seL4 riscv: route the PLIC source to this hart when the handler is issued.
+        let _ = crate::arch::riscv64::plic::route(irq as u32);
         dest.set(tid, Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0));
         sched::task_mut(tid).state = sched::ST_RUNNABLE;
         complete_invocation_success(tid, a.is_call);
@@ -1914,6 +1918,8 @@ fn decode_irq_handler_invocation(a: &Args, irq_id: u64) -> Result<(), u64> {
             if let Some(nid) = object::notification_for_irq(irq) {
                 object::unbind_notification_irq(nid);
             }
+            #[cfg(target_arch = "riscv64")]
+            if irq != 255 { crate::arch::riscv64::plic::disable(irq as u32); }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
             Ok(())
