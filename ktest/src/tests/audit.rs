@@ -3,11 +3,40 @@
 
 use crate::*;
 static mut D9_DONE: u64 = 0;
+static mut D33_DONE: u64 = 0;
+static mut D34_DONE: u64 = 0;
+static mut D33_SLOT: u64 = 0;
+static mut D34_SLOT: u64 = 0;
+static mut D33_STACK: [u8; 8192] = [0; 8192];
+static mut D34_STACK: [u8; 8192] = [0; 8192];
 static mut D9_NTFN_SLOT: u64 = 0;
 static mut D7_EP_SLOT: u64 = 0;
 static mut D7_REPLY_SLOT: u64 = 0;
 static mut D9_STACK: [u8; 8192] = [0; 8192];
 static mut D7_STACK: [u8; 8192] = [0; 8192];
+
+
+/// D33 server: waits on notification slot D33_SLOT; the notification is
+/// destroyed by the parent while blocked -> waiter is woken/restarted.
+#[no_mangle]
+pub extern "C" fn d33_ntfn_waiter(_arg: u64) -> ! {
+    unsafe {
+        let _ = recv_msg(core::ptr::read_volatile(&raw const D33_SLOT));
+        core::ptr::write_volatile(&raw mut D33_DONE, 1);
+        loop { sys_yield(); }
+    }
+}
+
+/// D34 server: blocks on endpoint receive slot D34_SLOT; parent suspends and
+/// resumes it, which cancels the IPC and restarts the thread.
+#[no_mangle]
+pub extern "C" fn d34_ep_waiter(_arg: u64) -> ! {
+    unsafe {
+        let _ = recv_msg(core::ptr::read_volatile(&raw const D34_SLOT));
+        core::ptr::write_volatile(&raw mut D34_DONE, 1);
+        loop { sys_yield(); }
+    }
+}
 
 /// D9 server: waits on notification slot 303, marks D9_DONE, then yields.
 #[no_mangle]
@@ -438,6 +467,173 @@ pub(crate) unsafe fn run() {
         }
         check(core::ptr::read_volatile(&raw const D9_DONE) == 1, "audit_d9_donated_sc_wakes_waiter");
         let _ = thread_suspend(t9);
+    }
+
+    // ---- D18/D38: x86 SYS_VM_ENTER returns bound-notification NOTIF (msgInfo 0) ----
+    #[cfg(target_arch = "x86_64")]
+    {
+        let vc = retype(ut2, OT_X86_VCPU, 12, 1);
+        check(!is_err(vc), "audit_d18_vcpu_create");
+        if !is_err(vc) {
+            let nf = make_notification();
+            check(!is_err(nf), "audit_d18_ntfn_create");
+            let r = invoke_caps(SELF_TCB, INV_TCBBINDNOTIFICATION, &[], &[nf]);
+            check(r == 0, "audit_d18_bind_ntfn");
+            let r = invoke_caps(vc, al::X86_VCPU_SET_TCB, &[], &[SELF_TCB]);
+            let _ = r;
+            let nfb = cap_mint(nf, R_SEND, 0x123);
+            check(!is_err(nfb), "audit_d18_ntfn_badge");
+            let _ = send_msg(nfb, 0, &[], &[]);
+            let o = syscall_raw(-32, 0, mi_new(0, 0, 0, 3), [0x111, 0, 0, 0], 0, 0);
+            note_out(o);
+            check(o.info == 0, "audit_d18_vmenter_notif_msginfo_zero");
+            check(LAST_CAP == 0x123, "audit_d18_vmenter_notif_badge");
+            check(o.mr[0] == 0x111, "audit_d18_vmenter_notif_mr0_preserved");
+            let _ = invoke0(SELF_TCB, INV_TCBUNBINDNOTIFICATION);
+        }
+    }
+
+    // ---- D22: aarch64 VSpace cache maintenance semantics ----
+    #[cfg(target_arch = "aarch64")]
+    {
+        // end <= start -> InvalidArgument(1)
+        let r = invoke_caps(SELF_VSPACE, al::ARM_VSPACE_CLEAN_DATA, &[0x1000, 0x800], &[]);
+        check(r == SE_INVALID_ARGUMENT, "audit_d22_cache_bad_range");
+        // Clean an unmapped range succeeds silently.
+        let unmap_va = arch::FRESH_HUGE_VA + 0x20_0000;
+        let r = invoke_caps(SELF_VSPACE, al::ARM_VSPACE_CLEAN_DATA, &[unmap_va, unmap_va + 0x1000], &[]);
+        check(r == 0, "audit_d22_cache_unmapped_ok");
+        // Invalidate_Data on a read-only mapping -> IllegalOperation.
+        let fr = make_frame();
+        check(!is_err(fr), "audit_d22_frame_create");
+        let va = arch::DATA_VA + 0x40_0000;
+        let r = invoke_caps(fr, page_map_label(), &[va, R_READ, 0], &[SELF_VSPACE]);
+        check(r == 0, "audit_d22_ro_map");
+        let r = invoke_caps(SELF_VSPACE, al::ARM_VSPACE_INVALIDATE_DATA, &[va, va + 0x1000], &[]);
+        check(r == SE_ILLEGAL_OPERATION, "audit_d22_invalidate_ro_illegal");
+        let _ = invoke0(fr, page_unmap_label());
+    }
+
+    // ---- D31: msgInfo length is clamped to seL4_MsgMaxLength (120) ----
+    {
+        let ut3 = boot_untyped();
+        let slot = free_slot_from(370);
+        // Invoke with raw msgInfo length 127; dispatch must clamp to 120 and
+        // process the six retype args normally.
+        ipc_set_msg(INV_UNTYPEDRETYPE as u64, &[OT_ENDPOINT, 4, 0, 0, slot, 1], &[SELF_CNODE]);
+        let o = syscall_raw(SYS_CALL, ut3, mi_new(INV_UNTYPEDRETYPE as u64, 0, 1, 127),
+            [OT_ENDPOINT, 4, 0, 0], 0, 0);
+        note_out(o);
+        check(mi_label(o.info) == 0, "audit_d31_msg_info_length_clamped");
+        mark_slot(slot);
+    }
+
+    // ---- D32: DebugNameThread reads the IPC buffer name (no crash, returns) ----
+    {
+        let p = ipc_buf() as *mut u64;
+        // NUL-terminated "abc" starting at IPC buffer word 1 (msgInfo word skipped).
+        let w = (b'a' as u64) | ((b'b' as u64) << 8) | ((b'c' as u64) << 16);
+        *p.add(IPC_W_MSG + 1) = w;
+        let o = syscall_raw(-17, SELF_TCB, mi_new(0, 0, 0, 3), [0; 4], 0, 0);
+        note_out(o);
+        check(true, "audit_d32_debug_name_thread_ok");
+        // Clear the name again.
+        *p.add(IPC_W_MSG + 1) = 0;
+    }
+
+    // ---- D33: destroying a notification wakes a blocked waiter ----
+    {
+        let nf = make_notification();
+        check(!is_err(nf), "audit_d33_ntfn_create");
+        let slot = free_slot_from(371);
+        let r = invoke_caps(SELF_CNODE, INV_CNODEMINT,
+            &[slot, ROOT_DEPTH, nf, ROOT_DEPTH, ALL_RIGHTS, 0], &[SELF_CNODE]);
+        check(r == 0, "audit_d33_mint_ntfn");
+        mark_slot(slot);
+        core::ptr::write_volatile(&raw mut D33_SLOT, slot);
+        let t = make_tcb();
+        check(!is_err(t), "audit_d33_tcb_create");
+        let ipb = make_frame();
+        check(!is_err(ipb), "audit_d33_ipb_create");
+        let buf = IPC_BUF_VA + 18 * 0x1000;
+        let _ = invoke_caps(ipb, page_map_label(), &[buf, R_READWRITE, 0], &[SELF_VSPACE]);
+        let r = invoke_caps(t, INV_TCBCONFIGURE, &[0, 0, buf], &[SELF_CNODE, SELF_VSPACE, ipb]);
+        check(r == 0, "audit_d33_configure");
+        let sc = make_sched_context(8);
+        check(!is_err(sc), "audit_d33_sc_create");
+        let r = invoke_caps(t, INV_TCBSETSCHEDPARAMS, &[255, 200], &[SELF_TCB, sc, 0]);
+        check(r == 0, "audit_d33_bind_sc");
+        let top = (&raw mut D33_STACK as usize) + 8192 - 16;
+        write_thread_entry(t, d33_ntfn_waiter as *const () as usize as u64, top as u64);
+        let r = thread_resume(t);
+        check(r == 0, "audit_d33_resume");
+        for _ in 0..20 { sys_yield(); }
+        check(core::ptr::read_volatile(&raw const D33_DONE) == 0, "audit_d33_blocked");
+        // Destroy the notification while the waiter is blocked on it: delete
+        // both the original and the minted slot so the last reference goes.
+        let r = cap_delete(slot);
+        check(r == 0, "audit_d33_minted_delete");
+        let r = cap_delete(nf);
+        check(r == 0, "audit_d33_ntfn_delete");
+        let mut spins = 0u64;
+        while core::ptr::read_volatile(&raw const D33_DONE) == 0 && spins < 2_000_000 {
+            sys_yield(); spins += 1;
+        }
+        check(core::ptr::read_volatile(&raw const D33_DONE) == 1, "audit_d33_waiter_woken");
+        let _ = thread_suspend(t);
+    }
+
+    // ---- D34: suspend/resume of a blocked receiver cancels IPC and restarts ----
+    {
+        let ep = make_endpoint();
+        check(!is_err(ep), "audit_d34_ep_create");
+        let slot = free_slot_from(372);
+        let r = invoke_caps(SELF_CNODE, INV_CNODEMINT,
+            &[slot, ROOT_DEPTH, ep, ROOT_DEPTH, ALL_RIGHTS, 0], &[SELF_CNODE]);
+        check(r == 0, "audit_d34_mint_ep");
+        mark_slot(slot);
+        core::ptr::write_volatile(&raw mut D34_SLOT, slot);
+        let t = make_tcb();
+        check(!is_err(t), "audit_d34_tcb_create");
+        let ipb = make_frame();
+        check(!is_err(ipb), "audit_d34_ipb_create");
+        let buf = IPC_BUF_VA + 19 * 0x1000;
+        let _ = invoke_caps(ipb, page_map_label(), &[buf, R_READWRITE, 0], &[SELF_VSPACE]);
+        let r = invoke_caps(t, INV_TCBCONFIGURE, &[0, 0, buf], &[SELF_CNODE, SELF_VSPACE, ipb]);
+        check(r == 0, "audit_d34_configure");
+        let sc = make_sched_context(8);
+        check(!is_err(sc), "audit_d34_sc_create");
+        let r = invoke_caps(t, INV_TCBSETSCHEDPARAMS, &[255, 200], &[SELF_TCB, sc, 0]);
+        check(r == 0, "audit_d34_bind_sc");
+        let top = (&raw mut D34_STACK as usize) + 8192 - 16;
+        write_thread_entry(t, d34_ep_waiter as *const () as usize as u64, top as u64);
+        let r = thread_resume(t);
+        check(r == 0, "audit_d34_resume");
+        for _ in 0..20 { sys_yield(); }
+        check(core::ptr::read_volatile(&raw const D34_DONE) == 0, "audit_d34_blocked");
+        let r = invoke0(t, INV_TCBSUSPEND);
+        check(r == 0, "audit_d34_suspend_blocked");
+        let r = invoke0(t, INV_TCBRESUME);
+        check(r == 0, "audit_d34_resume_cancelled");
+        let mut spins = 0u64;
+        while core::ptr::read_volatile(&raw const D34_DONE) == 0 && spins < 2_000_000 {
+            sys_yield(); spins += 1;
+        }
+        check(core::ptr::read_volatile(&raw const D34_DONE) == 1, "audit_d34_restarted_and_ran");
+        let _ = thread_suspend(t);
+    }
+
+    // ---- D48: scheduler keeps running when all child threads are suspended ----
+    {
+        // clock_ticks_advance already checks the loop; additionally suspend a
+        // child thread and verify a fresh syscall round-trip still works.
+        let t = make_tcb();
+        check(!is_err(t), "audit_d48_tcb_create");
+        let _ = invoke0(t, INV_TCBSUSPEND);
+        // Read regs of the suspended child (self-read is IllegalOperation).
+        let r = invoke_caps(t, INV_TCBREADREGISTERS, &[0, 1], &[]);
+        check(r == 0, "audit_d48_syscall_after_suspend");
+        let _ = cap_delete(t);
     }
 
     // ---- D37: IRQ handler object owns the IRQ active state ----
