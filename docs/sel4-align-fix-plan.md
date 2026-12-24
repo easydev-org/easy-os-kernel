@@ -330,7 +330,7 @@
 
 ---
 
-## 7. 修复进展（`sel4-align` 已推送提交，截至 `3457b7f4`）
+## 7. 修复进展（`sel4-align` 已推送提交，截至 `67997005`）
 
 - `ced5cc4b`：P0 主体 + 一批 P1/P2：A4（x86 调用号重排，同步 ktest/abi_check/easyrt）、
   A29（IOPort 范围/位图/释放）、A55/B29（IO bitmap 默认全 trap + 删除 IOPort 清 trap）、
@@ -362,6 +362,9 @@
   文档/配置说明）。
 - `bf601332`：A62/A18（riscv 发包时 PLIC route、Clear 时 disable；aarch64 发包时 GIC route）。
 - `3457b7f4`：A34（fault reply 对负上下文 id 如 TLS base 走 ctx_set）。
+- `ee987565`：X2-7（删除遗留 easyos `sleep`/`park_self`/`exit_with`/`wake_sleepers`/
+  `kill_current`/`block_current` 与 `BLK_WAIT`/`BLK_SLEEP`/`BLK_FAULT` 死代码）。
+- `67997005`：A33（`receive_ipc` 遇到属于其它 TCB 的未执行 reply 对象先取消）。
 
 按评审撤回、不改的项：B7、A47、A71、A63、B27（见 `ad8e9410`）。A31 已按评审版实现
 （`can_donate` 按 SC live 判断；fault/timeout IPC 用 `do_call=false`）。
