@@ -327,3 +327,42 @@
 - `src/arch/*/entry.rs` / `user.rs` 的用户内存访问（`probe_user_paddr` 使用与 `words_apply` 回写）
 - `src/arch/riscv64/plic.rs` claim/complete 与 enable/disable
 - `ktest/src/harness.rs` 的 `OT_*` 常量与 `abi_invocation` 标签同步（A4/A5 后）
+
+---
+
+## 7. 修复进展（`sel4-align` 已推送提交，截至 `f9c47e90`）
+
+- `ced5cc4b`：P0 主体 + 一批 P1/P2：A4（x86 调用号重排，同步 ktest/abi_check/easyrt）、
+  A29（IOPort 范围/位图/释放）、A55/B29（IO bitmap 默认全 trap + 删除 IOPort 清 trap）、
+  A28（X86IOPageTableMap/Unmap 真实实现 + IOSpace CapData）、
+  A26/B14（aarch64 `seL4_VCPUReg` 枚举、InjectIRQ/ACKVPPI、VCPUSetTCB 双向解绑）、
+  A16/B1（arm/riscv IRQ trigger + x86 IOAPIC 语义）、A53/B10（per-core VMXON 引用计数）、
+  A67/B11/B24/B28（destroy 清 EPT/VCPU/Notification/SC 悬空引用）、
+  A68/B12（VSpace 销毁前 stall+shootdown）、A48/A49/B13（untyped revoke 无上限/递归 child）、
+  A13/B9（删最后 untyped cap 不自动 revoke，ktest 更新）、A43/A44/B6（`create_frame_at`）、
+  A66/B23（kstack/task 槽泄漏）、B22（共享 VSpace IPC buffer VA 按 tid）、
+  A2、A8、A9、A14、A19、A20、A22、A23、A25、A32、A33、A34/A35/B8、A41、A42、A58、A64、A74。
+- `10be3dd9`：A7（SchedControl `refill_update`/`scCore` 迁移）、A8（YieldTo `scYieldFrom`）、
+  A36/A46（跨核唤醒 IPI、BSP idle）。
+- `6b8de892`：A18（riscv AckIRQ PLIC complete）、A24（ARM VSpace cache 维护按 PA/页边界）、
+  A59/A60（stage-2 TLB 失效）。
+- `05a2810c`：A27（EPT label/表类型/final cap）、B19（DomainSetSet 错误顺序）、
+  A30（SetTLSBase 预算）、A45（extra BI 2 的幂）、A1（DebugSnapshot 文档化）。
+- `938800c2`：B29/A33（destroy IoPort 重 trap、阻塞 recv 归还通知捐赠 SC）。
+- `7c63d397`：B31（`pref_cpu=0xff` 归一）。
+- `a5613176`：A21（PageMapIO 要求已分配 rid 的 IOSpace、ioaddr 掩码）。
+- `3b242ddb`：A17（MSI PCI 元数据记录）、A52（ASID map 类型）、A10（`sc_released` 精确判据）。
+- `13733435`：文档重写（`docs/sel4-align.md`、`docs/sel4-vs-easyos-comparison.md`、
+  `docs/KERNEL-ABI.md`）。
+- `f9c47e90`：A40（arm/riscv 保留 timer PPI/SGI）、A57（EPT 1 GiB leaf）、A75（SchedControl
+  RangeError min）。
+
+按评审撤回、不改的项：B7、A47、A71、A63、B27（见 `ad8e9410`）。A31 按评审版实现
+（`can_donate = sc_obj != 0`；do_call 仍为 true，因为 easyos fault IPC 依赖现有 reply 路径，
+后续可按 seL4 `sendFaultIPC` 的 `do_call=false` 再收敛）。
+
+仍未处理或仅部分处理：A5（ARMSMCCall 条件化/SMC）、A6、A11 其余、A12 细节、A28 真实
+VT-d 机器验证、A33 剩余 reply 链细节、A39（已核对基本一致）、A51（设备 unmap 范围）、
+A54/A56 细节、A61（IOMMU 平台路径）、A62（PLIC/SBI 平台细节）、A65、A69/A70（设计差异/
+已核对）、A72/A73（已核对）、A39/A56 文档项、B17/B18 剩余、B20–B26 剩余、X2 清理项、
+X1-3/X1-5/X1-6 对象模型收敛。
