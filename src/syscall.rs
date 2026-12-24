@@ -336,7 +336,21 @@ fn handle_vm_enter(tid: usize, vcpu_obj: u64) {
         return;
     }
 
+    // seL4 ThreadState_RunningVM while the guest executes; an async
+    // notification on the bound notification preempts at the next VM exit.
+    sched::task_mut(tid).state = sched::ST_RUNNING_VM;
     let r = crate::vmm::run(h);
+    // VMCheckBoundNotification: if a notification became Active while the VM
+    // was running, return to user with the NOTIF result (badge set, MR0..2
+    // untouched, raw msgInfo = 0) instead of a VM-exit fault.
+    if bound != 0 && object::notification_state(bound) == object::NTFN_ACTIVE {
+        let t = sched::task_mut(tid);
+        let badge = object::notification_take_active(bound).unwrap_or(0);
+        regs::set(&mut t.regs, regs::BADGE_REG, badge);
+        regs::set(&mut t.regs, regs::MSGINFO_REG, SEL4_VMENTER_RESULT_NOTIF);
+        t.state = sched::ST_RUNNABLE;
+        return;
+    }
     let t = sched::task_mut(tid);
     let vmfail = matches!(r, None) || r == Some(crate::vmm::VMFAIL) || r == Some(u64::MAX);
     // seL4 setMRs_vmexit: MR0..2 always carry guest RIP / primary controls /

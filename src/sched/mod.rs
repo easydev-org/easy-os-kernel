@@ -48,6 +48,10 @@ pub const ST_INACTIVE: u8 = 6;
 /// next schedule. In this kernel synchrounous returns shortcut it, but fault
 /// replies use it explicitly so the scheduler re-enqueues the thread.
 pub const ST_RESTART: u8 = 7;
+/// seL4 ThreadState_RunningVM: the thread is executing a guest. Not runnable
+/// in the normal sense (it is already running); an async notification resumes
+/// it via `VMCheckBoundNotification` and returns the NOTIF VMEnter result.
+pub const ST_RUNNING_VM: u8 = 8;
 
 /// True when a thread state is schedulable (seL4 isRunnable/isSchedulable).
 #[inline]
