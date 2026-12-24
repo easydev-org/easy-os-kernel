@@ -105,6 +105,30 @@ Additional findings from verification:
 | D49 | NOT A DEFECT | Intentional easyos extensions/simplifications; keep documented, do not rewrite. |
 | D50 | NOT A DEFECT | Test-gap list, tracked as §5 of the audit. |
 
+## Fix progress (on `sel4-align`, commit series audit batch 1..15)
+
+All D1–D48 defects have code fixes on `sel4-align` (verification items D46/D49/D50 are
+documentation/extension/test-gap items, not kernel defects). Status by batch:
+
+| Batch | Commit | Items |
+|---|---|---|
+| 1 | `33fe91ce` | D1 (aarch64 labels + ktest harness + abi_check table), D5, D18 residual, D25, D26, D2, D3/D41 embedded caps + long-running delete, D4, D6/D43, D44, D8, D10, D16, D28, D30, D31, D32 |
+| 2 | `e0283f7b` | D7, D8, D9, D12, D13, D15 (syscall budget gate + Timeout/Restart), D34, D35 |
+| 3 | `052a8e59` | D11, D29, D33, D40, D45, D48 |
+| 4 | `75cb9b17` | D42 (revoke finalises objects), D17, D16 (CopyRegisters / fault reply), D21 (MSR errors/MR, IOPort cap VPID), D47 duplicate branch |
+| 5 | `b4a91f86` | D27 (riscv auto-level PageTableMap), D24 (EPT ASID/SetEPTRoot/alignment), D23 (x86/ARM overwrite; riscv DeleteFirst) |
+| 6 | `c293e641` | D36 (aarch64 maxIRQ 159 / reserved IRQs / TriggerCore, riscv maxIRQ 95 / trigger) |
+| 7 | `d4cf6b3d` | D22 (aarch64 VSpace/Page cache maintenance semantics) |
+| 8 | `2e0bd99f` | D39 (all free runs, x86 MBMMAP chunk, platform device ranges) |
+| 9 | `4b9f02f9` | D20 (virq bitfield, LR count, AckVPPI order/no HCR.VI) |
+| 10–11 | `4bd3c0c2`, `e3b48c97` | D14 (sporadic refill circular queue), D38 (RunningVM + async notification preemption) |
+| 12–15 | `c698ea18`..`1e7df50f` | D3/D15 refinements, D19 (aarch64 VCPU EL1/vGIC save/restore), D37 (ClearIRQHandler), D14 unblock check |
+| tests | `c494a435`, `8c89d384`, `d6da21e4` | non-VT-x x86 expectations, TCB regs restore, FailedLookup MR layout; ktest 395 passed x86_64 KVM |
+
+Residual / documented (not kernel rewrites): D21 VCPU side-table state remains outside the 16 KiB
+object page (documented extension D49); D37 IRQ internal cap reference model is a side table
+equivalent; D46/D49/D50 are documentation/test-plan items.
+
 ## Fix batches (dependencies first)
 
 1. **ABI/security P0**: D1 (+ktest harness + abi_check full label table), D5, D18 (residual),
