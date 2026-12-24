@@ -18,7 +18,13 @@ pub fn revoke_cap_subtree(root_id: u64) -> usize {
             }
         }
     }
-    for t in 0..crate::sched::task_count() { record_caps(&mut children, &crate::sched::task_caps(t)); }
+    for t in 0..crate::sched::task_count() {
+        record_caps(&mut children, &crate::sched::task_caps(t));
+        let task = crate::sched::task_ref(t);
+        for c in [task.root_cap, task.ipcbuf_cap, task.fault_cap, task.timeout_cap] {
+            if c.kind != crate::cap::ObjKind::Empty && c.parent_id != 0 { children.push((c.parent_id, c.id)); }
+        }
+    }
     unsafe {
         for i in 0..objs().len() {
             let e = &(*objs())[i];
@@ -107,6 +113,11 @@ pub fn revoke_and_finalise(root_id: u64) -> usize {
         let caps = crate::sched::task_caps(t);
         record_caps(&mut children, &caps);
         for s in 0..caps.capacity() { if let Some(c) = caps.get(s) { seen_kinds(c.kind, &mut kinds); } }
+        let task = crate::sched::task_ref(t);
+        for c in [task.root_cap, task.ipcbuf_cap, task.fault_cap, task.timeout_cap] {
+            seen_kinds(c.kind, &mut kinds);
+            if c.kind != crate::cap::ObjKind::Empty && c.parent_id != 0 { children.push((c.parent_id, c.id)); }
+        }
     }
     unsafe {
         for i in 0..objs().len() {
@@ -148,6 +159,10 @@ pub fn revoke_and_finalise(root_id: u64) -> usize {
         let caps = crate::sched::task_caps(t);
         for s in 0..caps.capacity() {
             if let Some(c) = caps.get(s) { if desc_matches(&c) && !candidates.contains(&c.kind) { candidates.push(c.kind); } }
+        }
+        let task = crate::sched::task_ref(t);
+        for c in [task.root_cap, task.ipcbuf_cap, task.fault_cap, task.timeout_cap] {
+            if desc_matches(&c) && !candidates.contains(&c.kind) { candidates.push(c.kind); }
         }
     }
     unsafe {
@@ -200,6 +215,12 @@ pub fn any_cap_to(kind: crate::cap::ObjKind) -> bool {
         let caps = crate::sched::task_caps(t);
         let cap = caps.capacity();
         for s in 0..cap { if let Some(c) = caps.get(s) { if matches(&c) { return true; } } }
+        // Task root/buffer/fault/timeout caps are derived capability instances
+        // held by the thread outside its CapTable (seL4 TCB embedded slots).
+        let task = crate::sched::task_ref(t);
+        for c in [task.root_cap, task.ipcbuf_cap, task.fault_cap, task.timeout_cap] {
+            if matches(&c) { return true; }
+        }
     }
     unsafe {
         for i in 0..objs().len() {
@@ -234,6 +255,10 @@ pub fn count_caps_to(kind: crate::cap::ObjKind) -> usize {
     for t in 0..crate::sched::task_count() {
         let caps = crate::sched::task_caps(t);
         for s in 0..caps.capacity() { if let Some(c) = caps.get(s) { if matches(&c) { n += 1; } } }
+        let task = crate::sched::task_ref(t);
+        for c in [task.root_cap, task.ipcbuf_cap, task.fault_cap, task.timeout_cap] {
+            if matches(&c) { n += 1; }
+        }
     }
     unsafe {
         for i in 0..objs().len() {

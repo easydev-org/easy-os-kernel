@@ -78,8 +78,12 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
     // the syscall body is skipped (thread restarts when replenished).
     {
         let t = sched::task_ref(tid);
-        if t.sc_obj != 0 && t.sc_period != 0 && t.sc_remaining == 0 {
-            if object::sc_live(t.sc_obj) {
+        let sc = t.sc_obj;
+        let exhausted = sc != 0 && t.sc_period != 0 && (t.sc_remaining == 0
+            || (object::sc_live(sc) && (!object::sc_refill_ready(sc, crate::clock::now())
+                || !object::sc_refill_sufficient(sc))));
+        if exhausted {
+            if object::sc_live(sc) {
                 let cap = t.timeout_cap;
                 if let ObjKind::Endpoint(_) = cap.kind {
                     if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
