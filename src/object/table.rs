@@ -80,6 +80,10 @@ pub(crate) struct Entry {
     pub(crate) sc_ntfn: u64,
     pub(crate) sc_refill: [(u64, u64); MAX_SC_REFILL],
     pub(crate) sc_refill_n: u8,
+    /// Refill circular queue indices (seL4 scRefillHead/Tail) and max.
+    pub(crate) sc_refill_head: u8,
+    pub(crate) sc_refill_tail: u8,
+    pub(crate) sc_refill_max: u8,
     pub(crate) frame_refs: u32,
     pub(crate) frame_size: u64,
     /// true when this object backs device memory (MMIO) rather than RAM
@@ -162,7 +166,7 @@ pub(crate) const DEAD: Entry = Entry {
     tcb_domain: 0, tcb_flags: 0, tcb_bound_ntfn: 0, tcb_sc: 0,
     tcb_fault: FaultInfo::null(), tcb_lookup_fault: crate::error::LookupFault::none(),
     sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_badge: 0, sc_sporadic: false,
-    sc_max_refills: 0, sc_consumed: 0, sc_ntfn: 0, sc_refill: [(0, 0); MAX_SC_REFILL], sc_refill_n: 0,
+    sc_max_refills: 0, sc_consumed: 0, sc_ntfn: 0, sc_refill: [(0, 0); MAX_SC_REFILL], sc_refill_n: 0, sc_refill_head: 0, sc_refill_tail: 0, sc_refill_max: 0,
     frame_refs: 0, frame_size: 0, is_device: false, reply_to: -1, reply_seq: 0,
     reply_can_grant: false, reply_prev: 0, reply_next: 0, cnode: core::ptr::null_mut(), badge: 0, ntfn_sc: 0,
     ntfn_state: 0, ntfn_q: crate::sched::WaitQ::new(),
