@@ -1,0 +1,119 @@
+# Verification of `docs/sel4-align-audit-669ba5f.md` (D1–D50)
+
+Source audit: `docs/sel4-align-audit-669ba5f.md` (`b9c0c004`), target `easy-os-kernel`
+`sel4-align` `669ba5f4`, reference seL4 `6afa59f` (`/tmp/sel4-ref`), config as in the audit
+(`MCS=y SMP=y IOMMU=y VTX=y ARM_HYPERVISOR=y; TK1_SMMU=n ARM_SMMU=n ALLOW_SMC_CALLS=n HW_DEBUG=n`).
+
+Verdict legend:
+- **CONFIRMED** — defect exists as described.
+- **CONFIRMED (corrected)** — defect exists, but the audit's description/count/encoding was partly wrong.
+- **PARTIAL** — part of the described divergence exists, part does not.
+- **NOT A DEFECT** — behaviour matches seL4 (or is an intentional documented extension/configuration).
+
+## Summary
+
+| Verdict | Items |
+|---|---|
+| CONFIRMED | D2 D3 D4 D6 D7 D8 D10 D11 D12 D13 D14 D15 D16 D17 D19 D21 D22 D23 D24 D25 D26 D27 D28 D29 D30 D31 D32 D33 D34 D35 D36 D38 D39 D40 D41 D42 D43 D44 D45 D47 D48 |
+| CONFIRMED (corrected) | D1 D9 D18 D20 |
+| PARTIAL / evidence weak | D37 |
+| NOT A DEFECT | D46 D49 D50 (documentation/extension/test-plan entries, not kernel defects) |
+
+Additional findings from verification:
+- **D1 also affects the tests**: `ktest/src/harness.rs` hardcodes the same wrong aarch64 labels
+  (`ARM_PAGE_TABLE_MAP=44/45` OK, but `ARM_PAGE_MAP=48`, `ARM_PAGE_GET_ADDRESS=55`,
+  `ARM_IRQ_ISSUE_TRIGGER=63/64`...) and `easyrt/tests/abi_check.py` expects
+  `INV_ARMASIDPOOLASSIGN=57`. Fixing D1 must fix those expectations too.
+- **D18 count corrected**: `SEL4_VMENTER_NUM_FAULT_MSGS` for `X86_64_VTX_64BIT_GUESTS` is
+  `3 + 7 + 15 = 25` (the audit said 33). `handle_vm_enter` already fills MR0..24 including
+  R8..R15. Real residual defects: Notification return uses `mi_new(0,0,0,3)` (length 3) instead of
+  raw `msgInfoRegister = 0` (length 0, MR0..2 kept as sent); `SYS_VM_ENTER` is not
+  `#[cfg(target_arch = "x86_64")]`-gated in dispatch.
+- **D20 encoding depends on GIC version**: qemu-arm-virt defaults to `QEMU_GIC_VERSION=2`
+  (`CONFIG_ARM_GIC_V3_SUPPORT` off). The non-GICv3 `virq_pending` bitfield in seL4 is
+  `IRQ[9:0] | priority[27:23] | type[29:28] | group[30]`, which matches easyos' current
+  construction (`vid | priority<<23 | 1<<28 | group<<30`). The audit's field offsets correspond
+  to the GICv3 layout. Real residual defects: fixed `VCPU_NUM_LR=16` instead of platform
+  `gic_vcpu_num_list_regs`; `AckVPPI` hardcodes IRQ 27 and manipulates `HCR_EL2.VI` instead of
+  clearing the `vppi_masked` slot; `decodeVCPUAckVPPI` rejects `irq != 27` with
+  `InvalidArgument(0)` before `Arch_checkIRQ` (seL4 checks range first, then
+  `irqVPPIEventIndex`).
+- **D9 is partial**: easyos has `maybe_donate_ntfn_sc` on `notify_signal`/
+  `notification_deliver_wake`, but `complete_signal` does not donate, and blocking
+  `receive_signal` does not call `maybeReturnSchedContext`.
+- **D37 is weak**: `ClearIRQHandler` unbinding the notification without changing IRQ state matches
+  seL4 `cteDeleteOne`; destroy setting `irq_set_active(false)` matches `deletedIRQHandler`.
+  Only real differences: riscv `Clear` additionally calls `plic::disable`, and the internal IRQ
+  cte/cap reference model is simulated by a side table.
+- **D15 is broader**: there is no syscall-entry `MCS_DO_IF_BUDGET`/`checkBudgetRestart` check at
+  all (not only for `SYS_SET_TLS_BASE`).
+- `963669f` introduced two memory-safety regressions (D25 explicit EPT tables freed by
+  `destroy(EptPml4)`; D26 IOSpace double free) — recommend treating both as P0.
+
+## Per-item verdicts
+
+| # | Verdict | Evidence / correction |
+|---|---|---|
+| D1 | CONFIRMED (corrected) | `abi/src/abi_invocation.rs:94-116` has 44/45 PT, 48/49 Page, 51..55 cache/addr, 56/57 ASID, 58..64 VCPU/IRQ. Generated headers (`/tmp/out_libsel4_arch_include_arm_interfaces_object-api-arch.xml.h`) with `TK1_SMMU=n`: base 1..38, sel4_arch 39..43, arch: 44 PageTableMap, 45 Unmap, 46 PageMap, 47 PageUnmap, 48..52 cache/GetAddress, 53 ASIDControlMakePool, 54 ASIDPoolAssign, 55 VCPUSetTCB, 56 InjectIRQ, 57 ReadReg, 58 WriteReg, 59 AckVPPI, 60 IRQTrigger, 61 IRQTriggerCore. `ktest/src/harness.rs:120-128` and `easyrt/tests/abi_check.py:96` mirror the wrong numbers. |
+| D2 | CONFIRMED | `src/sched/ipc.rs:296`: `cspace::derive_cap(...)` instead of `derive_cap_checked`; seL4 `src/kernel/thread.c:245-300` transferCaps uses `deriveCap` and breaks on `EXCEPTION_*` or null cap. |
+| D3 | CONFIRMED | `tcb_slots` (`src/object/table.rs:56`) are written with the caller's cap verbatim (`syscall.rs:1253-1255,1276-1278,1303,1390,1406`); `any_cap_to`/`revoke_cap_subtree` (`lifecycle.rs:8-80`) scan only task CapTables and CNode tables. |
+| D4 | CONFIRMED | `lifecycle.rs:400-407`: `dead_refs > 0` → `defer_free_frame` without unmapping. seL4 `finaliseCap`/`Arch_finaliseCap` unmaps by cap mapping info immediately. |
+| D5 | CONFIRMED | `ept.rs:135`: `let p = (perms & EPT_PERM_MASK) | EPT_R | ...`; `syscall.rs:2560-2565` derives EPT_X from Read. seL4 `src/arch/x86/kernel/ept.c:198-235` returns invalid PTE for `VMKernelOnly`, else read=1, write=WritableFromVMRights, execute=1. |
+| D6 | CONFIRMED | `syscall.rs:761-763`: `if new_type != OT_UNTYPED { untyped_add_child(...) }`; no `setUtfCapAsFull` anywhere. seL4 `src/object/cnode.c:396-411`. |
+| D7 | CONFIRMED | `sched/ipc.rs:754-759`: `if ct.sc_period == 0 { return false; }`; receiver check `rt.sc_period != 0 || rt.sc_donated_from >= 0`. seL4 `src/object/schedcontext.c:357-376` + `endpoint.c:95-105`: donation is based on `tcbSchedContext != NULL` / `dest->tcbSchedContext == NULL`; round-robin SC has `period==0` but is still a SC. |
+| D8 | CONFIRMED | `syscall.rs:1380-1384`: null SC branch only rejects self and does nothing. seL4 `src/object/tcb.c:1892-1898`: `schedContext_unbindTCB(target->tcbSchedContext)` when `sc == NULL`. |
+| D9 | CONFIRMED (corrected) | `ipc.rs:106-121` has `maybe_donate_ntfn_sc`, called from `notify_signal` paths (`ipc.rs:132,145`), but `complete_signal` (`ipc.rs:679`) does not donate and `receive_signal` (`ipc.rs:688-703`) does not call `maybeReturnSchedContext` when blocking. seL4 `notification.c:36-45,225,240,334`. |
+| D10 | CONFIRMED | `sched/ipc.rs:730-739` writes `MR0 = lf.ty+1`, no `failedLookupWasSource`. seL4 `src/object/tcb.c:2096-2125` + `src/api/faults.c:29-70`: MR0=wasSource, MR1=lufType+1, MR2=bitsLeft, MR3=..., MR4=... |
+| D11 | CONFIRMED | `ipc.rs:587-597`: `crate::sched::kill_task(c)`. seL4 `src/object/endpoint.c:151-157`: `cancelIPC(reply_tcb)`. |
+| D12 | CONFIRMED | `syscall.rs:2110-2122` unbinds task + ntfn only; `sc_unbind_replies` exists (`object/tcb.rs:959`) but is not called. seL4 `schedcontext.c:142-148`. |
+| D13 | CONFIRMED | `syscall.rs:2040-2044`: `if cur_is_bound { sc_charge_consumed(sc_id, 1); }` in addition to per-tick charge in `sched/task.rs:283`. seL4 `schedcontext.c:409-419`. |
+| D14 | CONFIRMED | `object/tcb.rs:286-308` fills `sc_refill` with identical `(budget, period)` pairs; `sched/task.rs:248-300` only rotates on `now >= sc_period_end`; no rTime/merge/split/release queue. seL4 `src/kernel/sporadic.c`. |
+| D15 | CONFIRMED (broader) | `syscall.rs:76-84` checks `t.sc_obj == 0 || t.sc_budget > 0` only for SetTLSBase; no `MCS_DO_IF_BUDGET`/`checkBudgetRestart` in dispatch for any syscall. seL4 `include/api/syscall.h:20-24`, `include/kernel/thread.h:292-300`. |
+| D16 | CONFIRMED | No `sanitiseRegister` implementation anywhere; WriteRegisters/CopyRegisters/SetTLSBase store raw values. seL4 `src/arch/x86/machine/registerset.c:28-44`, `include/arch/x86/arch/machine.h:386-402`. |
+| D17 | CONFIRMED | `src/regs.rs:155`: `SYSCALL_MSG_CTX = [0..7, 31, 33, 30, 32]` (index 10 = x30). seL4 `include/arch/arm/arch/64/mode/machine/registerset.h:204`: `seL4_UnknownSyscall_LR = ELR_EL1`. Note easyos packs ELR at trap word 31 (same as FaultIP is 31 in this layout; `regs::FAULT_IP=31`). |
+| D18 | CONFIRMED (corrected) | Count is 25, not 33. `syscall.rs:337` uses `mi_new(0,0,0,3)` for NOTIF; seL4 `c_traps.c:104` sets raw `SEL4_VMENTER_RESULT_NOTIF` (0). `syscall.rs:166` `SYS_VM_ENTER` not arch-gated. |
+| D19 | CONFIRMED | `arch/aarch64/vmm.rs:150-170` read/write only `v.regs[]`; `vcpu_run_asm` saves x0..x30/sp_el0/sp_el1/elr/spsr, no EL1 system registers, no GIC VMCR/APR/LR. seL4 `src/arch/arm/object/vcpu.c:30-102`, `armv/armv8-a/64/armv/vcpu.h:581-700`. |
+| D20 | CONFIRMED (corrected) | Non-GICv3 layout matches. Residual: `VCPU_NUM_LR=16` (`vmm.rs:47`), IRQ 27 hardcoded in `ack_vppi` (`vmm.rs:210-226`) and `inject_irq_mr0` toggles HCR.VI. seL4 derives LR count from `VGIC_VTR_NLISTREGS` (`vcpu.c:20-27`), AckVPPI via `irqVPPIEventIndex` (`include/arch/arm/arch/object/vcpu.h:202-210`). |
+| D21 | CONFIRMED | `syscall.rs:2969-2995`: length errors return `TruncatedMessage` (seL4 returns `IllegalOperation`, `vcpu.c:637-646,696-702`); ReadMSR only writes MR0 when `is_call`; `INV_X86VCPUENABLEIOPORT` (`syscall.rs:2937-2959`) does not update IOPort cap VPID. VCPU state in PMM side-table (`vmm.rs:187+`, `object/virt.rs`). |
+| D22 | CONFIRMED | `syscall.rs:2787-2861`: fixed 4 KiB cross-page check; no `ptBitsLeft`; no ASID/root match check; no write-rights check for Invalidate_Data; Unify uses `ic iallu`. seL4 `src/arch/arm/64/kernel/vspace.c:1408-1520`. |
+| D23 | CONFIRMED | `syscall.rs:2400`: `if probe_mapped_size(root, vaddr) != 0 { return Err(SE_DELETE_FIRST) }`. seL4 x86 `vspace.c:871-891,1052-1058` overwrites PTE and invalidates TLB; ARM `vspace.c:1303-1318` overwrites/invalidates; riscv `vspace.c:890-896` returns DeleteFirst. |
+| D24 | CONFIRMED | `syscall.rs:2220-2228`: ASIDPoolAssign only accepts `ObjKind::VSpace`; seL4 `x86/64/kernel/vspace.c:803-808` accepts `cap_ept_pml4_cap` and sets `asid_map_ept`. `syscall.rs:1520-1539` SetEPTRoot does not check mapped (seL4 `arch/x86/object/tcb.c:74-78`). EPT table map (`syscall.rs:3152-3153`) returns AlignmentError (seL4 masks down, `kernel/ept.c:354,555`). |
+| D25 | CONFIRMED (P0/UAF) | `lifecycle.rs:151-158`: `destroy(EptPml4)` calls `ept_destroy_children(root)` which `free_level(pa,2)` frees all lower tables including explicitly retyped `EptPdpt/EptPd/EptPt` objects (still live). seL4 finalises EPT tables per capability; PML4 finalise does not free user-installed table objects. |
+| D26 | CONFIRMED (P0/double free) | `lifecycle.rs:140-142` `IosSpace` → `iommu_destroy(root)` → `iommu.rs:298` `free_level(root,3)` frees root; then `lifecycle.rs:445-448` `_ => { unmap_frame_everywhere(frame); pmm::free_frame(frame); }` frees root again. |
+| D27 | CONFIRMED | `untyped.rs` retype sets `e.frame_size = 3` for riscv PageTable (`retype_one` path); `decode_pagetable_invocation` (`syscall.rs:2730-2739`) uses level 3 and `attach_table` only supports 1/2 (`riscv64/paging.rs:371-384`) → always DeleteFirst. seL4 `src/arch/riscv/kernel/vspace.c:765-780`. |
+| D28 | CONFIRMED | `syscall.rs:616` `ObjKind::Zombie(_) => Err(SE_ILLEGAL_OPERATION)`; seL4 `src/object/objecttype.c:672-676` returns `InvalidCapability(0)`. |
+| D29 | CONFIRMED | `syscall.rs:2234` returns FailedLookup(invalid_root) when pool not registered/mismatched; seL4 `src/arch/x86/kernel/vspace.c:1377-1389`: null slot → FailedLookup, mismatch pool → InvalidCapability(0). MakePool `syscall.rs:2187`: extra `free_index != 0 → RevokeFirst`; seL4 `src/arch/arm/64/kernel/vspace.c:1886` only `ensureNoChildren`. |
+| D30 | CONFIRMED | `syscall.rs:1121,1152`: `if (flags >> 8) != 0 { return Err(SE_ILLEGAL_OPERATION) }`; seL4 `src/arch/x86/object/tcb.c:14` `Arch_decodeTransfer` returns 0 (ignores). |
+| D31 | CONFIRMED | `syscall.rs:71`: `mi_length(info)` from raw register; `mi_from_word` exists (`abi_consts.rs:101`) but unused. seL4 `include/api/types.h:83-96`. |
+| D32 | CONFIRMED | `syscall.rs:131-147`: reads chars from MRs, len = min(length,15), no IPC-buffer lookup and no halt. seL4 `src/api/syscall.c:122-145`. |
+| D33 | CONFIRMED | `sched/ipc.rs:33-57`: waiters set `ST_RUNNABLE` + enqueue; seL4 `notification.c:252-268` (`ThreadState_Restart`) and `endpoint.c:335-370` (cancelAllIPC → Restart/possibleSwitchTo, reply_unlink for BlockedOnReceive). Notification waiters in easyos use `abort_notification_waiters` (`ipc.rs:156-166`) → Runnable. |
+| D34 | CONFIRMED | `ipc.rs:74-101`: `cancel_ipc_locked` sets `ST_SUSPENDED` for SEND/RECV/NOTIFY/REPLY; seL4 `endpoint.c:339-388` sets `ThreadState_Inactive`, `reply_unlink` for BlockedOnReceive, and `reply_remove_tcb` for BlockedOnReply. `suspend_task` (`sched/mod.rs:482-498`) does not clear `sc_yield_from`; seL4 `thread.c:72-89` calls `schedContext_cancelYieldTo`. |
+| D35 | CONFIRMED | `sched/mod.rs:1030-1048`: `resume_task` for BLOCKED cancels IPC then sets RUNNABLE; for other stopped states directly RUNNABLE; no `schedContext_resume`/`refill_unblock_check`/`isSchedulable`. seL4 `src/kernel/thread.c:91-112`. |
+| D36 | CONFIRMED | `syscall.rs:1691,1719` hardcode 1023; `syscall.rs:1756` riscv 1023; aarch64 reserved set `26|27|30|1|2` in one place and `26|27|30` in another; `gic_route` always CPU0 (`aarch64/timer.rs:138+`); riscv `set_irq_handler_trigger` does not call PLIC trigger. seL4 qemu-arm-virt `MAX_IRQ 159`, `NUM_PPI 32`, reserved timer/`VGIC_MAINTENANCE`/`VTIMER`; qemu-riscv-virt `MAX_IRQ 95`, `KERNEL_TIMER_IRQ`, `PLIC_MAX_IRQ`. |
+| D37 | PARTIAL / weak | `INV_IRQCLEARIRQHANDLER` (`syscall.rs:1916-1925`) unbinds notification, does not change IRQ state (matches seL4 `cteDeleteOne`); destroy sets inactive (matches `deletedIRQHandler`). Differences: riscv additionally `plic::disable`; internal cap ref model not implemented (folded into D33/D45). |
+| D38 | CONFIRMED | No `RunningVM` state (`sched/mod.rs` states); bound notification only checked before entry; `vcpu_handle` 0 → `handle_unknown_syscall`. seL4 `c_traps.c:99-118`, `notification.c:90-118`, `vcpu.c:1402-1426`. |
+| D39 | CONFIRMED | `boot_task.rs:361` `largest_free_run()` only; `aarch64/platform.rs:97`/`riscv64/platform.rs:83` `device_ranges` return only virtio slots; x86 extra BootInfo has RSDP(3)/TSC(5)/payload, no MBMMAP(2) (`boot_task.rs:510-560`); seL4 `libsel4/include/sel4/bootinfo_types.h:104` `SEL4_BOOTINFO_HEADER_X86_MBMMAP=2`. |
+| D40 | CONFIRMED | `sched/task.rs:381-431`: copies CNode/VSpace/IPCBuf/regs/tls/prio/mcp/domain/fpu/state/fault_cap, not `bound_ntfn`, timeout handler slot, `tcb_sc`/SC binding. |
+| D41 | CONFIRMED | `syscall.rs:1221-1256,1263-1300,1301-1315`: no `slotCapLongRunningDelete` check, buffer cap stored verbatim (not derived/unmapped). seL4 `object/tcb.c:1100-1210,1460-1610`. |
+| D42 | CONFIRMED | `lifecycle.rs:8-58` `revoke_cap_subtree` only clears slots via `revoke_ids` (`cap.rs:329-340`), no `finalise_cap`/`destroy`. seL4 `cteRevoke → cteDelete → finaliseSlot`. |
+| D43 | CONFIRMED | `syscall.rs:896-930` CNodeCopy/Mint `derive_cap_checked` only; no `setUntypedCapAsFull` (same root as D6). seL4 `cnode.c:396-439`. |
+| D44 | CONFIRMED | `object/untyped.rs:446-474` physical-range scan; `syscall.rs:817-829` CNodeRevoke on untyped resets bits/free_index immediately. seL4 MDB-based `cteRevoke`/`resetUntypedCap`. |
+| D45 | CONFIRMED | Notification destroy (`lifecycle.rs:271-294`) doesn't clear `sc_ntfn`; `sc_unbind_ntfn` exists but not called. Reply destroy `cancel_reply_target` (`ipc.rs:178-190`) handles only BLK_REPLY, not `BLK_RECV` with pending_reply_obj (seL4 `objecttype.c:136-165`: BlockedOnReply → reply_remove, BlockedOnReceive → cancelIPC). |
+| D46 | NOT A DEFECT | `ALLOW_SMC_CALLS=false`; label `ARMSMCCall=43` correctly retained (`abi_invocation.rs:98`, seL4 `object-api-sel4-arch.xml` condition only gates cap type). Document only. |
+| D47 | CONFIRMED | `syscall.rs:1854-1860` unreachable duplicate after `return`; `aarch64/vmm.rs:522` `set_ept_root(id, vttbr, _obj)` stores raw `pa` (callers at `syscall.rs:1534,2907,3059` pass `ept_pml4_pa` PA, not `vttbr()`); aarch64 `prepare_vmenter`/`read_guest_gprs`/`guest_*` are no-ops. |
+| D48 | CONFIRMED | `sched/mod.rs:1254-1262,1323-1331` `all_user_tasks_done` returns true when no runnable/blocked, `run()` returns → `main.rs:223` halts. seL4 idle loop never exits. |
+| D49 | NOT A DEFECT | Intentional easyos extensions/simplifications; keep documented, do not rewrite. |
+| D50 | NOT A DEFECT | Test-gap list, tracked as §5 of the audit. |
+
+## Fix batches (dependencies first)
+
+1. **ABI/security P0**: D1 (+ktest harness + abi_check full label table), D5, D18 (residual),
+   D25, D26, D28, D30, D31, D32.
+2. **Cap/lifecycle/MDB**: D2, D3, D4, D6, D41, D42, D43, D44, D45.
+3. **MCS**: D7, D8, D9, D12, D13, D15, D34, D35; D14 separately.
+4. **Virtualization**: D19, D20 (corrected), D21, D23, D24, D38, D47, D22.
+5. **Platform/IRQ/BootInfo**: D27, D29, D33, D36, D37, D39, D40, D48.
+6. **Docs/tests**: D46, D49, D50 + ktest/abi_check additions.
+
+Validation policy: local x86_64 KVM only; aarch64/riscv64 via GitHub Actions
+`workflow_dispatch` on `ktest.yml`.
