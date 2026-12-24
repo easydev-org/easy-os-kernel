@@ -330,7 +330,7 @@
 
 ---
 
-## 7. 修复进展（`sel4-align` 已推送提交，截至 `e6195dd8`）
+## 7. 修复进展（`sel4-align` 已推送提交，截至 `669ba5f4`）
 
 - `ced5cc4b`：P0 主体 + 一批 P1/P2：A4（x86 调用号重排，同步 ktest/abi_check/easyrt）、
   A29（IOPort 范围/位图/释放）、A55/B29（IO bitmap 默认全 trap + 删除 IOPort 清 trap）、
@@ -384,6 +384,14 @@
 - `e6195dd8`：修复 host-side `testprog/idl_test/cap_props.rs` 的编译（补齐 `abi` 模块路径，
   改用当前 `CapTable` API `init`/`mint_at`/`revoke_ids`）；`bash testprog/idl_test/run.sh`
   恢复 `[idl_proptest] ALL PASS`，`abi_check.py` 仍 `ABI_CHECK_PASS`。
+- `a42db88b` / `3c75a8a0` / `a3c024d4`：修复 ktest 在慢速 TCG 下的优先级饥饿与优化器提升问题
+  （`tcb_self_auth` 不再把 root 优先级降到其它可运行线程以下；通知等待线程改用 volatile 标志，
+  检查后 suspend），aarch64 TCG 从 900s 挂死恢复为 ~50s 通过。
+- `669ba5f4`：**x86 AMD `SYSRET` 的 `STAR[63:48]` 由 `0x10` 改为 `0x13`**——AMD 在 SYSRET 时
+  不会像 Intel 那样把 SS 强制成 RPL3，旧值导致用户态 SS 加载为 `0x18`(RPL0)，下一次中断
+  返回 CPL3 时 `iretq` 触发 `#GP(err=0x18)`（CI AMD runner 上在 `ipc_ntfn_*` 处复现）。
+  修复后 GitHub Actions `ktest.yml` 三架构全绿（run 51550962143）：
+  x86_64 KVM **388 passed**、aarch64 TCG **302 passed**、riscv64 TCG **300 passed**，0 failed。
 
 按评审撤回、不改的项：B7、A47、A71、A63、B27（见 `ad8e9410`）。A31 已按评审版实现
 （`can_donate` 按 SC live 判断；fault/timeout IPC 用 `do_call=false`）。
