@@ -106,6 +106,14 @@ pub(crate) unsafe fn run() {
 
     #[cfg(target_arch = "x86_64")]
     run_vtx();
+    // seL4 riscv has no VCPU object type: retyping the riscv VCPU object type
+    // number (the old easyos extension) is rejected as an invalid object type.
+    #[cfg(target_arch = "riscv64")]
+    {
+        let ut = boot_untyped();
+        let r = retype(ut, 17, 12, 1);
+        check(is_err(r), "virt_riscv_no_vcpu_object_type");
+    }
 }
 
 unsafe fn ep_dummy() -> u64 { make_endpoint() }
