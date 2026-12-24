@@ -504,10 +504,11 @@ fn copy_fault_reply_mrs(sender: usize, receiver: usize, map: &[i32], n: usize) {
     for i in 0..cnt {
         let r = map.get(i).copied().unwrap_or(-1);
         if r >= 0 && (r as usize) < rt.regs.len() {
-            // Frame/general register: write the trap frame word directly.
-            rt.regs[r as usize] = vals[i];
+            // Frame/general register: write the trap frame word directly,
+            // sanitised per arch (seL4 copyMRsFaultReply sanitiseRegister).
+            rt.regs[r as usize] = crate::arch::sanitise_register(i as i32, vals[i]);
         } else if r == regs::TLS_BASE {
-            rt.tls_base = vals[i];
+            rt.tls_base = crate::arch::sanitise_register(regs::TLS_BASE, vals[i]);
         }
     }
 }

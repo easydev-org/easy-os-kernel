@@ -152,8 +152,8 @@ pub const SYSCALL_MSG_CTX: [i32; 18] = [14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3,
 pub const EXCEPTION_MSG_CTX: [i32; 3] = [17, 20, 19]; // FaultIP, SP, FLAGS
 
 #[cfg(target_arch = "aarch64")]
-pub const SYSCALL_MSG_CTX: [i32; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 31, 33, 30, 32];
-// X0..X7, FaultIP, SP_EL0, LR(x30), SPSR
+pub const SYSCALL_MSG_CTX: [i32; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 31, 33, 31, 32];
+// X0..X7, FaultIP, SP_EL0, LR(=ELR_EL1, seL4 UnknownSyscall_LR), SPSR
 #[cfg(target_arch = "aarch64")]
 pub const EXCEPTION_MSG_CTX: [i32; 3] = [31, 33, 32]; // FaultIP, SP, SPSR
 

@@ -834,18 +834,24 @@ fn decode_cnode_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
     match label {
         INV_CNODEREVOKE => {
             let c = dest_slot.cap(tid);
-            let n = object::revoke_cap_subtree(c.id);
-            let _ = n;
             // seL4 cteRevoke on an untyped cap: reclaim every child object
             // carved from this untyped and reset its free index so the whole
-            // region can be retyped again.
+            // region can be retyped again (cteRevoke on an untyped finalises
+            // the descendants via resetUntypedCap).
             if let ObjKind::Untyped(uid) = c.kind {
+                let _ = object::revoke_cap_subtree(c.id);
                 let _ = object::untyped_revoke(uid);
                 object::untyped_reset_children(uid);
                 object::untyped_reset_bits(uid);
                 let mut nc = c;
                 nc.free_index = 0;
                 dest_slot.set(tid, nc);
+            } else {
+                // seL4 cteRevoke -> cteDelete -> finaliseSlot: after clearing
+                // the derivation subtree, any object whose last capability was
+                // removed is finalised immediately (frames freed, waiters
+                // cancelled, TCBs prepared).
+                let _ = object::revoke_and_finalise(c.id);
             }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
@@ -1241,11 +1247,13 @@ fn decode_tcb_invocation(
             let ntotal = nf + regs::GP_REGS.len();
             let start = if transfer_frame { 0 } else if transfer_integer { nf } else { ntotal };
             let end = if transfer_integer { ntotal } else if transfer_frame { nf } else { 0 };
+            let nf = regs::FRAME_REGS.len();
             if target_tid != 0 {
                 let tt = sched::task_mut(target_tid);
                 for i in start..end {
                     let v = regs::ctx_get(&src_regs, src_tls, i);
-                    regs::ctx_set(&mut tt.regs, &mut tt.tls_base, i, v);
+                    let sv = crate::arch::sanitise_register(if i < nf { regs::FRAME_REGS[i] as i32 } else { 0 }, v);
+                    regs::ctx_set(&mut tt.regs, &mut tt.tls_base, i, sv);
                 }
                 tt.regs_valid = true;
             } else {
@@ -1253,7 +1261,8 @@ fn decode_tcb_invocation(
                 let mut tls = object::tcb_tls_base(tcb_id);
                 for i in start..end {
                     let v = regs::ctx_get(&src_regs, src_tls, i);
-                    regs::ctx_set(&mut r, &mut tls, i, v);
+                    let sv = crate::arch::sanitise_register(if i < nf { regs::FRAME_REGS[i] as i32 } else { 0 }, v);
+                    regs::ctx_set(&mut r, &mut tls, i, sv);
                 }
                 object::tcb_set_regs(tcb_id, &r);
                 object::tcb_set_tls_base(tcb_id, tls);
@@ -1939,14 +1948,8 @@ fn decode_x86_irq_control_invocation(
         dest.set(tid, cap);
         sched::task_mut(tid).state = sched::ST_RUNNABLE;
         complete_invocation_success(tid, a.is_call);
-        return Ok(());
+        Ok(())
     }
-    let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
-    let cap = Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0);
-    dest.set(tid, cap);
-    sched::task_mut(tid).state = sched::ST_RUNNABLE;
-    complete_invocation_success(tid, a.is_call);
-    Ok(())
 }
 
 fn decode_irq_handler_invocation(a: &Args, irq_id: u64) -> Result<(), u64> {
@@ -3057,6 +3060,11 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                         error::set_invalid_argument(0);
                         return Err(SE_INVALID_ARGUMENT);
                     }
+                    // seL4 invokeEnableIOPort: record the VCPU id on the IOPort
+                    // cap (capIOPortVPID) so the mapping follows the VCPU.
+                    let mut iocap = extra.caps[0];
+                    iocap.mapped_asid = vcpu_id;
+                    if let Some(slot) = extra.slots[0] { slot.set(tid, iocap); }
                 }
                 let h = object::vcpu_handle(vcpu_id).ok_or(SE_ILLEGAL_OPERATION)?;
                 let trap = label == INV_X86VCPUENABLEIOPORT;
@@ -3074,10 +3082,10 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
             // CONFIG_X86_64_VTX_64BIT_GUESTS MSR virtualization invocations.
             // seL4 only virtualizes LSTAR, STAR, CSTAR and FMASK.
             INV_X86VCPUWRITEMSRS | INV_X86VCPUREADMSR => {
-                if length < 1 { return Err(SE_TRUNCATED_MESSAGE); }
+                if length < 1 { return Err(SE_ILLEGAL_OPERATION); }
                 let field = get_arg(tid, 0);
                 let is_write = label == INV_X86VCPUWRITEMSRS;
-                if is_write && length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
+                if is_write && length < 2 { return Err(SE_ILLEGAL_OPERATION); }
                 let val = if is_write { get_arg(tid, 1) } else { 0 };
                 // MSR numbers (Intel SDM): STAR 0xc0000081, LSTAR 0xc0000082,
                 // CSTAR 0xc0000083, FMASK 0xc0000084.
@@ -3089,12 +3097,11 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                     // seL4 decodeVCPUReadMSR allows IA32_VMX_MISC (0x485).
                     0x485 if !is_write => {
                         let v = crate::vmm::msr_read(0x485);
-                        if is_call {
-                            let t = sched::task_mut(tid);
-                            regs::set_mr(&mut t.regs, 0, v);
-                            regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
-                            regs::set(&mut t.regs, regs::BADGE_REG, 0);
-                        }
+                        // seL4 invokeReadMSR always sets MR0 and msgInfo.
+                        let t = sched::task_mut(tid);
+                        regs::set_mr(&mut t.regs, 0, v);
+                        regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
+                        regs::set(&mut t.regs, regs::BADGE_REG, 0);
                         sched::task_mut(tid).state = sched::ST_RUNNABLE;
                         complete_invocation_success(tid, is_call);
                         return Ok(());
@@ -3107,18 +3114,12 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                     // seL4 invokeWriteMSR always sets MR0 = value.
                     let t = sched::task_mut(tid);
                     regs::set_mr(&mut t.regs, 0, val);
-                    if is_call {
-                        regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
-                        regs::set(&mut t.regs, regs::BADGE_REG, 0);
-                    }
                 } else {
                     let v = crate::vmm::get_guest_msr_shadow(h, which).unwrap_or(0);
-                    if is_call {
-                        let t = sched::task_mut(tid);
-                        regs::set_mr(&mut t.regs, 0, v);
-                        regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
-                        regs::set(&mut t.regs, regs::BADGE_REG, 0);
-                    }
+                    let t = sched::task_mut(tid);
+                    regs::set_mr(&mut t.regs, 0, v);
+                    regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
+                    regs::set(&mut t.regs, regs::BADGE_REG, 0);
                 }
             }
             _ => return Err(SE_ILLEGAL_OPERATION),
