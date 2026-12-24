@@ -81,36 +81,38 @@ pub(crate) const INV_SCHEDCONTEXTYIELDTO: u32 = 38;
 pub(crate) mod al {
     pub const X86_PDPT_MAP: u32 = 39;
     pub const X86_PDPT_UNMAP: u32 = 40;
-    pub const X86_PAGE_DIRECTORY_MAP: u32 = 41;
-    pub const X86_PAGE_DIRECTORY_UNMAP: u32 = 42;
-    pub const X86_PAGE_TABLE_MAP: u32 = 43;
-    pub const X86_PAGE_TABLE_UNMAP: u32 = 44;
-    pub const X86_PAGE_MAP: u32 = 47;
-    pub const X86_PAGE_UNMAP: u32 = 48;
-    pub const X86_PAGE_GET_ADDRESS: u32 = 50;
-    pub const X86_ASID_CONTROL_MAKE_POOL: u32 = 52;
-    pub const X86_ASID_POOL_ASSIGN: u32 = 53;
+    pub const X86_VCPU_READ_MSR: u32 = 41;
+    pub const X86_VCPU_WRITE_MSR: u32 = 42;
+    pub const X86_PAGE_DIRECTORY_MAP: u32 = 43;
+    pub const X86_PAGE_DIRECTORY_UNMAP: u32 = 44;
+    pub const X86_PAGE_TABLE_MAP: u32 = 45;
+    pub const X86_PAGE_TABLE_UNMAP: u32 = 46;
+    pub const X86_IOPAGETABLE_MAP: u32 = 47;
+    pub const X86_IOPAGETABLE_UNMAP: u32 = 48;
+    pub const X86_PAGE_MAP: u32 = 49;
+    pub const X86_PAGE_UNMAP: u32 = 50;
+    pub const X86_PAGE_MAP_IO: u32 = 51;
+    pub const X86_PAGE_GET_ADDRESS: u32 = 52;
+    pub const X86_PAGE_MAP_EPT: u32 = 53;
+    pub const X86_ASID_CONTROL_MAKE_POOL: u32 = 54;
+    pub const X86_ASID_POOL_ASSIGN: u32 = 55;
     pub const ASID_POOL_ASSIGN: u32 = X86_ASID_POOL_ASSIGN;
-    pub const X86_IOPORT_CONTROL_ISSUE: u32 = 54;
-    pub const X86_IOPORT_IN8: u32 = 55;
-    pub const X86_IOPORT_OUT8: u32 = 58;
-    pub const X86_VCPU_SET_TCB: u32 = 64;
-    pub const X86_VCPU_READ_VMCS: u32 = 65;
-    pub const X86_VCPU_WRITE_VMCS: u32 = 66;
-    pub const X86_VCPU_ENABLE_IOPORT: u32 = 67;
-    pub const X86_VCPU_DISABLE_IOPORT: u32 = 68;
-    pub const X86_VCPU_WRITE_REGISTERS: u32 = 69;
-    pub const X86_PAGE_MAP_EPT: u32 = 51;
-    pub const X86_TCB_SET_EPT_ROOT: u32 = 63;
-    pub const X86_EPTPDPT_MAP: u32 = 70;
-    pub const X86_EPTPDPT_UNMAP: u32 = 71;
-    pub const X86_EPTPD_MAP: u32 = 72;
-    pub const X86_EPTPD_UNMAP: u32 = 73;
-    pub const X86_EPTPT_MAP: u32 = 74;
-    pub const X86_EPTPT_UNMAP: u32 = 75;
-    pub const X86_VCPU_READ_MSR: u32 = 76;
-    pub const X86_VCPU_WRITE_MSR: u32 = 77;
-    pub const X86_PAGE_MAP_IO: u32 = 49;
+    pub const X86_IOPORT_CONTROL_ISSUE: u32 = 56;
+    pub const X86_IOPORT_IN8: u32 = 57;
+    pub const X86_IOPORT_OUT8: u32 = 60;
+    pub const X86_TCB_SET_EPT_ROOT: u32 = 65;
+    pub const X86_VCPU_SET_TCB: u32 = 66;
+    pub const X86_VCPU_READ_VMCS: u32 = 67;
+    pub const X86_VCPU_WRITE_VMCS: u32 = 68;
+    pub const X86_VCPU_ENABLE_IOPORT: u32 = 69;
+    pub const X86_VCPU_DISABLE_IOPORT: u32 = 70;
+    pub const X86_VCPU_WRITE_REGISTERS: u32 = 71;
+    pub const X86_EPTPDPT_MAP: u32 = 72;
+    pub const X86_EPTPDPT_UNMAP: u32 = 73;
+    pub const X86_EPTPD_MAP: u32 = 74;
+    pub const X86_EPTPD_UNMAP: u32 = 75;
+    pub const X86_EPTPT_MAP: u32 = 76;
+    pub const X86_EPTPT_UNMAP: u32 = 77;
 }
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod al {
@@ -122,6 +124,8 @@ pub(crate) mod al {
     pub const ARM_PAGE_GET_ADDRESS: u32 = 55;
     pub const ARM_ASID_CONTROL_MAKE_POOL: u32 = 56;
     pub const ARM_ASID_POOL_ASSIGN: u32 = 57;
+    pub const ARM_IRQ_ISSUE_TRIGGER: u32 = 63;
+    pub const ARM_IRQ_ISSUE_TRIGGER_CORE: u32 = 64;
     pub const ASID_POOL_ASSIGN: u32 = ARM_ASID_POOL_ASSIGN;
 }
 #[cfg(target_arch = "riscv64")]
@@ -133,6 +137,7 @@ pub(crate) mod al {
     pub const RISCV_PAGE_GET_ADDRESS: u32 = 43;
     pub const RISCV_ASID_CONTROL_MAKE_POOL: u32 = 44;
     pub const RISCV_ASID_POOL_ASSIGN: u32 = 45;
+    pub const RISCV_IRQ_ISSUE_TRIGGER: u32 = 46;
     pub const ASID_POOL_ASSIGN: u32 = RISCV_ASID_POOL_ASSIGN;
 }
 

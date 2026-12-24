@@ -244,6 +244,25 @@ pub fn update_cap_data(preserve: bool, new_data: u64, cap: Cap) -> Cap {
             c.guard_size = guard_size;
             c
         }
+        #[cfg(target_arch = "x86_64")]
+        ObjKind::IOSpace(_) => {
+            // seL4 Arch_updateCapData (cap_io_space_cap): CapData layout for
+            // x86_64 has 32 bits padding, then domainID(16), pciBus(8),
+            // pciDev(5), pciFun(3). Only the master cap (PCIDevice == 0) can
+            // be specialised, and only with a valid non-zero domain ID.
+            let domain_id = ((new_data >> 32) & 0xffff) as u16;
+            let bus = ((new_data >> 48) & 0xff) as u16;
+            let dev = ((new_data >> 56) & 0x1f) as u16;
+            let fun = ((new_data >> 61) & 0x7) as u16;
+            let rid = (bus << 8) | (dev << 3) | fun;
+            if !preserve && cap.mapped_asid == 0 && domain_id != 0 {
+                c.mapped_asid = rid as u64;
+                c.guard = domain_id as u64;
+                c
+            } else {
+                crate::cap::EMPTY_CAP
+            }
+        }
         _ => c,
     }
 }

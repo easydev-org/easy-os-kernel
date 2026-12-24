@@ -127,11 +127,12 @@ pub(crate) unsafe fn run() {
             // Wrong-level invocation: PDPT cap with PageTable label -> IllegalOperation.
             let r = invoke_caps(pdpt, pt_map_label(), &[pdpt_va, 0], &[SELF_VSPACE]);
             check(r == SE_ILLEGAL_OPERATION, "vspace_pdpt_wrong_label_illegal");
-            // Misaligned address -> AlignmentError.
+            // seL4 mask vaddr down to the PDPT span: a misaligned address maps
+            // at the rounded-down 512 GiB boundary (no AlignmentError).
             let r = invoke_caps(pdpt, al::X86_PDPT_MAP, &[pdpt_va + 0x1000, 0], &[SELF_VSPACE]);
-            check(r == SE_ALIGNMENT_ERROR, "vspace_pdpt_map_unaligned");
+            check(r == 0, "vspace_pdpt_map_unaligned");
             let r = invoke_caps(pdpt, al::X86_PDPT_MAP, &[pdpt_va, 0], &[SELF_VSPACE]);
-            check(r == 0, "vspace_pdpt_map");
+            check(r == SE_INVALID_CAPABILITY || r == SE_DELETE_FIRST, "vspace_pdpt_map_twice_after_unaligned");
             let r = invoke_caps(pdpt, al::X86_PDPT_MAP, &[pdpt_va + (1u64 << 39), 0], &[SELF_VSPACE]);
             check(r == SE_INVALID_CAPABILITY, "vspace_pdpt_map_twice_rejected");
             // Map a PD under the PDPT at index 0 (1 GiB-aligned).

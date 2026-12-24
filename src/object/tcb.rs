@@ -570,13 +570,7 @@ fn take_slot_obj(ty: ObjType) -> Option<u64> {
 pub fn asid_pool_find_free_slot() -> Option<u64> {
     let n = 1u64 << crate::abi::NUM_ASID_POOLS_BITS;
     for b in 0..n {
-        let mut used = false;
-        for i in 0..objs().len() {
-            let e = &(*objs())[i];
-            if e.live && e.ty == ObjType::AsidPool && (e.asid_base >> crate::abi::ASID_POOL_INDEX_BITS) == b {
-                used = true; break;
-            }
-        }
+        let used = unsafe { (*ASID_TABLE.get())[b as usize] != 0 };
         if !used { return Some(b); }
     }
     None
@@ -584,14 +578,33 @@ pub fn asid_pool_find_free_slot() -> Option<u64> {
 
 /// Record that an AsidPool is installed in the ASID table at its base index.
 /// The pool object itself carries its base in `asid_base`; nothing else to do.
-pub fn asid_pool_register_slot(_pool_id: u64, _base: u64) {}
+/// seL4 `x86KSASIDTable`: for each pool base index (0..1<<NUM_ASID_POOLS_BITS)
+/// the object id of the registered ASID pool (0 = none).
+static ASID_TABLE: crate::sync::SyncCell<[u64; 8]> = crate::sync::SyncCell::new([0; 8]);
 
-/// seL4 `asidPool_get_cap` validity: the pool must be a live AsidPool object.
+/// seL4 performASIDControlInvocation: register the pool object at its base
+/// index in the ASID table.
+pub fn asid_pool_register_slot(pool_id: u64, base: u64) {
+    let n = 1u64 << crate::abi::NUM_ASID_POOLS_BITS;
+    if base >= n { return; }
+    unsafe { (*ASID_TABLE.get())[base as usize] = pool_id; }
+}
+
+/// seL4 `asidPool_get_cap` validity: the pool must be the live AsidPool object
+/// registered at its base index in the ASID table.
 pub fn asid_pool_registered(pool_id: u64) -> bool {
-    match idx(pool_id) {
+    let live = match idx(pool_id) {
         Some(i) => (*objs())[i].live && (*objs())[i].ty == ObjType::AsidPool,
         None => false,
-    }
+    };
+    if !live { return false; }
+    let base = match idx(pool_id) {
+        Some(i) => (*objs())[i].asid_base >> crate::abi::ASID_POOL_INDEX_BITS,
+        None => return false,
+    };
+    let n = 1u64 << crate::abi::NUM_ASID_POOLS_BITS;
+    if base >= n { return false; }
+    unsafe { (*ASID_TABLE.get())[base as usize] == pool_id }
 }
 
 pub fn asid_pool_alloc(pool_id: u64) -> Option<u64> {
@@ -651,6 +664,67 @@ pub fn vspace_free_asid(vs_id: u64) {
             asid_pool_free(asid);
             vspace_set_asid(vs_id, 0);
         }
+    }
+}
+
+/// seL4 `x86KSAllocatedIOPorts`: 65536 bits, 1024 u64 words, protected by the BKL.
+static IOPORT_BITMAP: crate::sync::SyncCell<[u64; 1024]> =
+    crate::sync::SyncCell::new([0u64; 1024]);
+
+#[inline]
+fn ioport_words() -> &'static mut [u64; 1024] { unsafe { &mut *IOPORT_BITMAP.get() } }
+
+fn ioport_mask(lo: u64, hi: u64) -> u64 {
+    // bits lo..=hi, both in 0..64
+    let width = hi - lo + 1;
+    if width >= 64 { u64::MAX } else { ((1u64 << width) - 1) << lo }
+}
+
+/// seL4 `isIOPortRangeFree`: true if no port in [first, last] is allocated.
+pub fn ioport_range_free(first: u64, last: u64) -> bool {
+    if first > last || last > 0xffff { return false; }
+    let words = ioport_words();
+    let low_word = (first >> 6) as usize;
+    let high_word = (last >> 6) as usize;
+    let low_index = first & 63;
+    let high_index = last & 63;
+    if low_word == high_word {
+        return (words[low_word] & ioport_mask(low_index, high_index)) == 0;
+    }
+    if (words[low_word] & ioport_mask(low_index, 63)) != 0 { return false; }
+    for w in (low_word + 1)..high_word {
+        if words[w] != 0 { return false; }
+    }
+    (words[high_word] & ioport_mask(0, high_index)) == 0
+}
+
+/// seL4 `setIOPortMask`: mark/unmark [first, last] allocated.
+pub fn ioport_set_range(first: u64, last: u64, set: bool) {
+    if first > last || last > 0xffff { return; }
+    let words = ioport_words();
+    let low_word = (first >> 6) as usize;
+    let high_word = (last >> 6) as usize;
+    let low_index = first & 63;
+    let high_index = last & 63;
+    if low_word == high_word {
+        let m = ioport_mask(low_index, high_index);
+        if set { words[low_word] |= m; } else { words[low_word] &= !m; }
+        return;
+    }
+    let m = ioport_mask(low_index, 63);
+    if set { words[low_word] |= m; } else { words[low_word] &= !m; }
+    for w in (low_word + 1)..high_word {
+        words[w] = if set { u64::MAX } else { 0 };
+    }
+    let m = ioport_mask(0, high_index);
+    if set { words[high_word] |= m; } else { words[high_word] &= !m; }
+}
+
+/// seL4 `ensurePortOperationAllowed`: [start, start+size) inside the cap range.
+pub fn ioport_operation_allowed(id: u64, start: u64, size: u64) -> bool {
+    match ioport_range(id) {
+        Some((f, l)) => start >= f && start + size - 1 <= l,
+        None => false,
     }
 }
 
@@ -850,5 +924,37 @@ pub fn tcb_clear_ipc_state(tcb_id: u64) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb {
             (*objs())[i].tcb_fault = FaultInfo::null();
         }
+    }
+}
+
+/// seL4 `schedContext_unbindReply`: clear the reply object field of replies
+/// owned by this SC (an SC is bound to a reply while donated).
+pub fn sc_unbind_replies(sc_id: u64) {
+    for i in 0..objs().len() {
+        let e = &mut (*objs())[i];
+        if e.live && e.ty == ObjType::Reply && e.tcb_sc == sc_id {
+            e.tcb_sc = 0;
+        }
+    }
+}
+
+/// seL4 `schedContext_completeYieldTo`: nothing to clear in the side table;
+/// the target's yield flag lives in the task. Drop any task's sc_yield_from
+/// pointing at this SC.
+pub fn sc_complete_yield_to(sc_id: u64) {
+    for tid in 1..crate::sched::task_count() {
+        let t = crate::sched::task_mut(tid);
+        if t.sc_obj == sc_id { t.sc_yield_from = -1; }
+    }
+}
+
+/// seL4 `sc_released`: the SC is active (has a refill ready) so it can be bound
+/// to a blocked TCB. A configured SC with a budget is considered released.
+pub fn sc_released(sc_id: u64) -> bool {
+    match idx(sc_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
+            (*objs())[i].sc_budget != 0
+        }
+        _ => false,
     }
 }

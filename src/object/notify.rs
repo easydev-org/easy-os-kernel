@@ -185,6 +185,16 @@ pub fn irq_of_handler(id: u64) -> u8 {
     }
 }
 
+pub fn set_irq_handler_trigger(id: u64, trigger: bool) {
+    if let Some(i) = idx(id) {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler {
+            (*objs())[i].irq_trigger = trigger;
+            #[cfg(target_arch = "aarch64")]
+            { let irq = (*objs())[i].irq as u32; let _ = crate::arch::aarch64::timer::gic_set_trigger(irq, trigger); }
+        }
+    }
+}
+
 pub fn set_irq_handler_pin(id: u64, ioapic: u8, pin: u8) {
     if let Some(i) = idx(id) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler {

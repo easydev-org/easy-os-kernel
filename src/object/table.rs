@@ -106,6 +106,8 @@ pub(crate) struct Entry {
     /// IRQ handler: IOAPIC index and pin (255 = no IOAPIC mapping, e.g. MSI).
     pub(crate) irq_ioapic: u8,
     pub(crate) irq_pin: u8,
+    /// IRQ handler: level/edge trigger configuration (ARM/riscv issue).
+    pub(crate) irq_trigger: bool,
     /// EPT table objects: parent EPT PML4 object id and mapped GPA (0 = unmapped).
     pub(crate) ept_parent: u64,
     pub(crate) ept_gpa: u64,
@@ -154,7 +156,7 @@ pub(crate) const DEAD: Entry = Entry {
     frame_refs: 0, frame_size: 0, is_device: false, reply_to: -1, reply_seq: 0,
     reply_can_grant: false, reply_prev: 0, reply_next: 0, cnode: core::ptr::null_mut(), badge: 0, ntfn_sc: 0,
     ntfn_state: 0, ntfn_q: crate::sched::WaitQ::new(),
-    asid_base: 0, asid_used: 0, irq_active: false, irq_ioapic: 255, irq_pin: 255,
+    asid_base: 0, asid_used: 0, irq_active: false, irq_ioapic: 255, irq_pin: 255, irq_trigger: false,
     ept_parent: 0, ept_gpa: 0,
     tcb_vcpu: 0, tcb_ept: 0, tcb_name: [0; 16],
 };
@@ -311,6 +313,20 @@ fn alloc_slot(ty: ObjType, mut init: impl FnMut(&mut Entry)) -> Option<u64> {
         }
     }
     None
+}
+
+/// Create a Frame object backed by an already-owned physical page `pa`
+/// (seL4 boot: the frame is carved from existing memory without allocating a
+/// new PMM page). `from_untyped` marks kernel-owned boot memory that must not
+/// be returned to the PMM on destroy. Avoids the PMM page leak of calling
+/// `create(Frame)` and overwriting `e.frame` (A43/A44/B6).
+pub fn create_frame_at(pa: u64, size: u64, from_untyped: bool) -> Option<u64> {
+    let _bkl = crate::sync::BKL.lock();
+    alloc_slot(ObjType::Frame, |e| {
+        e.frame = pa;
+        e.frame_size = size;
+        e.from_untyped = from_untyped;
+    })
 }
 
 /// Create a new object of `ty`; returns its object id.

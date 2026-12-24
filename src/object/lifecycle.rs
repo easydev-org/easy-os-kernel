@@ -122,11 +122,26 @@ pub fn destroy(id: u64) -> usize {
                 crate::sched::unbind_sc_from_task(bound as usize);
             }
             crate::object::sc_unbind_ntfn(id);
+            // seL4 schedContext_unbindReply: drop any reply object carrying
+            // this SC and complete a pending yield-to.
+            crate::object::sc_unbind_replies(id);
+            crate::object::sc_complete_yield_to(id);
+            // TCBs referencing it via tcb_sc must be unbound too.
+            for k in 0..objs().len() {
+                if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb
+                    && (*objs())[k].tcb_sc == id {
+                    (*objs())[k].tcb_sc = 0;
+                }
+            }
         }
         if t == ObjType::Tcb {
             let bound = (*objs())[i].tcb_tid;
             if bound > 0 && (bound as usize) < crate::sched::task_count() {
-                let _ = crate::sched::kill_task(bound as usize);
+                // Release the task's kernel stack now: the TCB was its owner
+                // (reclaim_dead skips tasks with tcb_obj != 0).
+                let tid = bound as usize;
+                let _ = crate::sched::kill_task(tid);
+                crate::sched::free_task_kstack(tid);
             }
         }
         if t == ObjType::IosSpace {
@@ -136,6 +151,26 @@ pub fn destroy(id: u64) -> usize {
         if t == ObjType::EptPml4 {
             let root = (*objs())[i].frame;
             if root != 0 { crate::vmm::ept_destroy(root); (*objs())[i].frame = 0; }
+            // seL4 finaliseCap(EPT PML4): clear the EPTP reference from every
+            // VCPU/TCB that pointed at this EPT root before freeing it (A67/B11).
+            for k in 0..objs().len() {
+                if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb
+                    && (*objs())[k].tcb_ept == id {
+                    (*objs())[k].tcb_ept = 0;
+                }
+            }
+            // Also drop any VCPU whose EPTP was programmed to this root page.
+            #[cfg(target_arch = "x86_64")]
+            if root != 0 {
+                for k in 0..objs().len() {
+                    if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Vcpu {
+                        let h = (*objs())[k].mmio_base;
+                        if h != 0 && crate::vmm::get_eptp(h) == Some(root) {
+                            crate::vmm::clear_eptp(h);
+                        }
+                    }
+                }
+            }
         }
         if t == ObjType::EptPdpt || t == ObjType::EptPd || t == ObjType::EptPt {
             // seL4 finaliseCap: unmapEPTPageTable detaches the table from its
@@ -159,13 +194,43 @@ pub fn destroy(id: u64) -> usize {
         if t == ObjType::Vcpu {
             let h = (*objs())[i].mmio_base;
             let _ = crate::vmm::destroy(h);
-            // Unlink from any TCB still referencing this VCPU.
+            // Unlink from any TCB/task still referencing this VCPU: clear the
+            // TCB's tcb_vcpu and the bound task's vcpu_obj so no stale/ABA
+            // reference survives object-id reuse (A67/B28).
+            let mut bound_tids: [usize; 8] = [0; 8];
+            let mut nb = 0usize;
             for k in 0..objs().len() {
-                if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb
-                    && (*objs())[k].tcb_vcpu == id {
-                    (*objs())[k].tcb_vcpu = 0;
+                if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb {
+                    let mut matched = false;
+                    if (*objs())[k].tcb_vcpu == id {
+                        (*objs())[k].tcb_vcpu = 0;
+                        matched = true;
+                    }
+                    // tcb_ept irrelevant here; find the task bound to this TCB.
+                    if (*objs())[k].tcb_tid > 0 && matched {
+                        let t = (*objs())[k].tcb_tid as usize;
+                        if nb < bound_tids.len() { bound_tids[nb] = t; nb += 1; }
+                    }
                 }
             }
+            for bi in 0..nb {
+                let t = bound_tids[bi];
+                if t < crate::sched::task_count() {
+                    let tk = crate::sched::task_mut(t);
+                    if tk.vcpu_obj == id { tk.vcpu_obj = 0; }
+                }
+            }
+            // Fallback: scan tasks whose vcpu_obj still names this VCPU.
+            for t in 1..crate::sched::task_count() {
+                let tk = crate::sched::task_mut(t);
+                if tk.vcpu_obj == id { tk.vcpu_obj = 0; }
+            }
+        }
+        if t == ObjType::IoPort {
+            // seL4 Arch_postCapDeletion: return the I/O port range to the
+            // global allocation bitmap when the final cap is deleted.
+            let (first, last) = ((*objs())[i].asid_base, (*objs())[i].asid_used);
+            crate::object::ioport_set_range(first, last, false);
         }
         if t == ObjType::IrqHandler {
             let irq = (*objs())[i].irq;
@@ -181,6 +246,23 @@ pub fn destroy(id: u64) -> usize {
         }
         if t == ObjType::Notification {
             crate::sched::abort_notification_waiters(id);
+            // seL4 unbindMaybeNotification: clear every TCB's bound notification
+            // reference and the task mirror before the object id is reused.
+            for k in 0..objs().len() {
+                if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb
+                    && (*objs())[k].tcb_bound_ntfn == id {
+                    (*objs())[k].tcb_bound_ntfn = 0;
+                    let tid = (*objs())[k].tcb_tid;
+                    if tid > 0 && (tid as usize) < crate::sched::task_count() {
+                        let tk = crate::sched::task_mut(tid as usize);
+                        if tk.bound_ntfn == id { tk.bound_ntfn = 0; }
+                    }
+                }
+            }
+            for tid in 1..crate::sched::task_count() {
+                let tk = crate::sched::task_mut(tid);
+                if tk.bound_ntfn == id { tk.bound_ntfn = 0; }
+            }
         }
         if t == ObjType::Endpoint {
             if let Some(q) = endpoint_queue_by_index(i) {
@@ -208,6 +290,9 @@ pub fn destroy(id: u64) -> usize {
         return crate::sched::revoke_object_everywhere(id);
     }
     if vspace_root != 0 {
+        // Flush/stall remote cores still running this address space BEFORE
+        // releasing its page-table frames (A68/B12).
+        crate::sched::stall_and_shootdown_vspace(vspace_root);
         crate::sched::detach_vspace(vspace_root);
         crate::arch::free_user_space(vspace_root);
         forget_vspace(vspace_root);

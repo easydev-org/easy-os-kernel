@@ -61,3 +61,18 @@ pub fn guest_int_state(_id: u64) -> Option<u64> { None }
 pub fn guest_primary_controls(_id: u64) -> Option<u64> { None }
 pub fn guest_entry_int_info(_id: u64) -> Option<u64> { None }
 pub fn read_guest_gprs(_id: u64) -> [u64; 15] { [0; 15] }
+
+pub fn iommu_set_context(_root: u64, _rid: u16, _present: bool, _asr: u64, _aw: u64) -> bool { false }
+pub fn iommu_insert_table(_asr: u64, _ioaddr: u64, _table_pa: u64) -> Option<u8> { None }
+pub fn iommu_leaf_slot(_asr: u64, _ioaddr: u64) -> Option<u64> { None }
+pub fn iommu_write_leaf(_slot_pa: u64, _table_pa: u64, _write: bool, _read: bool) {}
+pub fn iommu_clear_context_root(_root: u64, _rid: u16, _expected_root: u64) -> bool { false }
+
+pub fn iommu_clear_iopt_leaf(_asr: u64, _ioaddr: u64, _expected_pa: u64) -> bool { false }
+
+pub fn vcpu_read_reg(_id: u64, _field: u32) -> Option<u64> { None }
+pub fn vcpu_write_reg(_id: u64, _field: u32, _val: u64) -> bool { false }
+pub fn inject_irq_mr0(_id: u64, _mr0: u64) -> Result<(), u64> { Err(crate::abi::SE_ILLEGAL_OPERATION) }
+pub fn ack_vppi(_id: u64, _irq: u64) -> Result<(), u64> { Err(crate::abi::SE_ILLEGAL_OPERATION) }
+
+pub fn clear_eptp(_id: u64) {}

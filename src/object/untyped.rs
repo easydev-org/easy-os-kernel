@@ -444,20 +444,31 @@ pub fn init_boot_untyped(pages: usize) {
     }
 }
 
+/// seL4 `cteRevoke` on an untyped: delete every descendant object carved from
+/// this untyped region (including child untyped caps nested inside it, and
+/// their descendants). No artificial cap: the revoke runs to completion.
 pub fn untyped_revoke(untyped_id: u64) -> usize {
     let (base, len) = match untyped_info(untyped_id) { Some(v) => v, None => return 0 };
+    let self_idx = idx(untyped_id);
     let mut total = 0usize;
     loop {
         let mut victims = alloc::vec::Vec::new();
         for i in 0..objs().len() {
+            if Some(i) == self_idx { continue; }
             let e = &(*objs())[i];
             if !e.live || !e.from_untyped || e.frame == 0 { continue; }
-            if e.ty == ObjType::Untyped { continue; }
-            if e.frame >= base && e.frame < base + len { victims.push(OBJ_ID_BASE + (i as u64) + 1); }
+            if e.frame >= base && e.frame < base + len {
+                victims.push(OBJ_ID_BASE + (i as u64) + 1);
+            }
         }
         if victims.is_empty() { break; }
-        for id in victims { let _ = destroy(id); total += 1; }
-        if total > 1024 { break; }
+        let mut destroyed = 0usize;
+        for id in victims {
+            let n = destroy(id);
+            if n > 0 { destroyed += 1; }
+            total += 1;
+        }
+        if destroyed == 0 { break; }
     }
     total
 }

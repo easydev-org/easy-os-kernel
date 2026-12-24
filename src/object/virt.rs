@@ -141,3 +141,50 @@ pub fn pagetable_object_by_pa(pa: u64, level: u64) -> Option<u64> {
     }
     create_pagetable_borrowed(pa, level)
 }
+
+/// seL4 X86 IOPageTable capability state: raw `mapped`/`mapped_asid` (IOASID
+/// = PCI requester id), `mapped_vaddr` (I/O address), and `radix` (level:
+/// 0 = context root / first-level, N = second-level table level).
+pub fn iopt_state(id: u64) -> Option<(bool, u16, u64, u8)> {
+    match idx(id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IoPageTable => {
+            let e = &(*objs())[i];
+            Some((e.mmio_base != 0, (e.mmio_base & 0xffff) as u16, e.mmio_len, e.tcb_tid as u8))
+        }
+        _ => None,
+    }
+}
+/// Mark an IOPageTable cap as mapped to `rid` at `ioaddr` / `level`.
+pub fn iopt_set_mapped(id: u64, mapped: bool, rid: u16, ioaddr: u64, level: u8) {
+    if let Some(i) = idx(id) {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::IoPageTable {
+            let e = &mut (*objs())[i];
+            if mapped {
+                e.mmio_base = (rid as u64) | 1;
+                e.mmio_len = ioaddr;
+                e.tcb_tid = level as i32;
+            } else {
+                e.mmio_base = 0; e.mmio_len = 0; e.tcb_tid = -1;
+            }
+        }
+    }
+}
+
+/// Backing page physical address of an IOPageTable object.
+pub fn iopt_pa(id: u64) -> Option<u64> {
+    match idx(id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IoPageTable => {
+            let f = (*objs())[i].frame;
+            if f != 0 { Some(f) } else { None }
+        }
+        _ => None,
+    }
+}
+
+pub fn vcpu_read_reg(id: u64, field: u64) -> Option<u64> {
+    let h = vcpu_handle(id)?;
+    crate::vmm::vcpu_read_reg(h, field as u32)
+}
+pub fn vcpu_write_reg(id: u64, field: u64, val: u64) -> bool {
+    match vcpu_handle(id) { Some(h) => crate::vmm::vcpu_write_reg(h, field as u32, val), None => false }
+}

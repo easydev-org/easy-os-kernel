@@ -110,7 +110,7 @@ pub const CAP_RIGHT_GRANT_REPLY: u64 = 1 << 3;
 
 // ---- IPC buffer layout (seL4_IPCBuffer) ------------------------------------
 // tag | msg[120] | userData | caps_or_badges[3] | receiveCNode | receiveIndex | receiveDepth
-pub const IPC_BUF_WORDS: usize = 256; // 2^seL4_IPCBufferSizeBits(8)? No: 2^10 bytes = 128 words
+pub const IPC_BUF_WORDS: usize = 128; // 2^seL4_IPCBufferSizeBits (1024 B / 8)
 pub const IPC_BUF_SIZE_BITS: u32 = 10; // 1024 bytes on x86_64/aarch64/riscv64
 pub const IPC_BUF_BYTES: usize = 1 << IPC_BUF_SIZE_BITS;
 pub const IPC_W_TAG: usize = 0;

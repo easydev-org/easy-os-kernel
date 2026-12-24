@@ -176,3 +176,9 @@ pub fn ctx_to_frame(i: i32) -> i32 {
         if gi < GP_REGS.len() { GP_REGS[gi] } else { -99 }
     }
 }
+
+/// seL4 TIMEOUT_REPLY_MESSAGE register order: the first N_CTX context registers
+/// (FaultIP, SP, FLAGS, RAX.., TLS_BASE) for the timeout fault reply path.
+pub const TIMEOUT_REPLY_CTX: [i32; 0] = [];
+/// Number of timeout-reply message registers (n_timeoutMessage per arch).
+pub const N_TIMEOUT_REPLY: usize = N_TIMEOUT_MSG;

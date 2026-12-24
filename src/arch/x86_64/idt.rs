@@ -241,6 +241,9 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
                 // breaking every guest sleep/timeout.
                  { crate::smp::lapic_eoi() };
                 let _ = sched::sc_tick(crate::clock::now());
+                // seL4 timerTick calls checkDomainTime on every core, so AP
+                // domain accounting advances too (A64).
+                let _ = sched::domain_tick();
                 sched::preempt(f.cs & 3 == 3);
                 return;
             }

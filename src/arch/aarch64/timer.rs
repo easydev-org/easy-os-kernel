@@ -118,6 +118,20 @@ pub fn gic_init() {
     }
 }
 
+/// seL4 setIRQTrigger (GIC): configure an SPI's trigger mode in GICD_ICFGR.
+/// `edge` true = edge-triggered (0b10), false = level-sensitive (0b00).
+pub fn gic_set_trigger(intid: u32, edge: bool) -> bool {
+    if intid < 32 || intid >= 1020 { return false; }
+    let reg = 0xc00 + 4 * (intid / 16) as usize;
+    let bit = 2 * (intid % 16) as u32;
+    unsafe {
+        let cur = core::ptr::read_volatile((GICD + reg) as *const u32);
+        let next = if edge { cur | (2u32 << bit) } else { cur & !(3u32 << bit) };
+        core::ptr::write_volatile((GICD + reg) as *mut u32, next);
+    }
+    true
+}
+
 /// Route an SPI (GIC INTID >= 32) to the boot CPU: enable it in the
 /// distributor, give it high priority and target CPU 0. SGIs/PPIs (< 32) are
 /// already enabled by gic_init(). Returns true if the line is usable.

@@ -17,12 +17,37 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 pub const MAX_VCPU: usize = 8;
 
-pub const F_PC: u32 = 0x4000;
-pub const F_SPSR: u32 = 0x4001;
-pub const F_X0: u32 = 0x4100;
-pub const F_SP_EL0: u32 = 0x4200;
-pub const F_SP_EL1: u32 = 0x4201;
-pub const F_HCR: u32 = 0x4202;
+/// seL4 aarch64 `seL4_VCPUReg` enum values (libsel4/sel4_arch_include/aarch64/
+/// sel4/sel4_arch/constants.h). The legacy pseudo-VMCS field numbers that
+/// easyos used before are not part of the seL4 ABI (audit A26).
+pub const VCPUREG_SCTLR: u32 = 0;
+pub const VCPUREG_CPACR: u32 = 1;
+pub const VCPUREG_TCR: u32 = 2;
+pub const VCPUREG_TTBR0: u32 = 3;
+pub const VCPUREG_TTBR1: u32 = 4;
+pub const VCPUREG_MAIR: u32 = 5;
+pub const VCPUREG_AMAIR: u32 = 6;
+pub const VCPUREG_CIDR: u32 = 7;
+pub const VCPUREG_AFSR0: u32 = 8;
+pub const VCPUREG_AFSR1: u32 = 9;
+pub const VCPUREG_ESR: u32 = 10;
+pub const VCPUREG_FAR: u32 = 11;
+pub const VCPUREG_PAR: u32 = 12;
+pub const VCPUREG_VBAR: u32 = 13;
+pub const VCPUREG_TPIDR_EL1: u32 = 14;
+pub const VCPUREG_VMPIDR_EL2: u32 = 15;
+pub const VCPUREG_SP_EL1: u32 = 16;
+pub const VCPUREG_ELR_EL1: u32 = 17;
+pub const VCPUREG_SPSR_EL1: u32 = 18;
+pub const VCPUREG_CSSELR_EL1: u32 = 19;
+pub const VCPUREG_VDISR_EL2: u32 = 20;
+pub const VCPUREG_CNTV_CTL: u32 = 21;
+pub const VCPUREG_CNTV_CVAL: u32 = 22;
+pub const VCPUREG_CNTVOFF: u32 = 23;
+pub const VCPUREG_CNTKCTL_EL1: u32 = 24;
+pub const VCPUREG_NUM: u32 = 25;
+
+pub const VCPU_NUM_LR: usize = 16;
 
 #[repr(C)]
 pub struct Vcpu {
@@ -41,11 +66,15 @@ pub struct Vcpu {
     pub marker: u64,           // 336
     pub saved_hcr: u64,        // 344
     pub vttbr: u64,            // 352 (stage-2 root PA, 0 = none)
+    pub regs: [u64; VCPUREG_NUM as usize], // guest EL1 system registers
+    pub lr: [u64; VCPU_NUM_LR],            // vGIC list registers
+    pub vppi_masked: u64,                  // vppi events masked until AckVPPI
 }
 
 const ZERO_VCPU: Vcpu = Vcpu {
     x: [0; 31], sp_el0: 0, sp_el1: 0, pc: 0, spsr: 0, esr: 0, exit_pc: 0, live: 0,
     last_exit_reason: 0, last_exit_qual: 0, bound_tcb: 0, hcr: 0, marker: 0, saved_hcr: 0, vttbr: 0,
+    regs: [0; VCPUREG_NUM as usize], lr: [0; VCPU_NUM_LR], vppi_masked: 0,
 };
 
 /// VCPU table; protected by the BKL (object create/destroy/invoke).
@@ -113,28 +142,90 @@ fn vcpu(id: u64) -> Option<&'static mut Vcpu> {
     unsafe { let vcpus = &mut *VCPUS.get(); if vcpus[i].live != 0 { Some(&mut vcpus[i]) } else { None } }
 }
 
-pub fn vmwrite_field(id: u64, field: u32, val: u64) -> bool {
+/// seL4 `vcpu_write_reg`: set a `seL4_VCPUReg` value on the VCPU.
+pub fn vcpu_write_reg(id: u64, field: u32, val: u64) -> bool {
+    if field >= VCPUREG_NUM { return false; }
     let v = match vcpu(id) { Some(v) => v, None => return false };
-    if field == F_PC { v.pc = val; return true; }
-    if field == F_SPSR { v.spsr = val; return true; }
-    if field == F_SP_EL0 { v.sp_el0 = val; return true; }
-    if field == F_SP_EL1 { v.sp_el1 = val; return true; }
-    if field >= F_X0 && field < F_X0 + 31 {
-        v.x[(field - F_X0) as usize] = val;
-        return true;
+    match field {
+        VCPUREG_SP_EL1 => { v.sp_el1 = val; v.regs[field as usize] = val; }
+        VCPUREG_ELR_EL1 => { v.pc = val; v.regs[field as usize] = val; }
+        VCPUREG_SPSR_EL1 => { v.spsr = val; v.regs[field as usize] = val; }
+        _ => { v.regs[field as usize] = val; }
     }
-    false
+    true
 }
 
-pub fn vmread_field(id: u64, field: u32) -> Option<u64> {
+/// seL4 `vcpu_read_reg`: read a `seL4_VCPUReg` value from the VCPU.
+pub fn vcpu_read_reg(id: u64, field: u32) -> Option<u64> {
+    if field >= VCPUREG_NUM { return None; }
     let v = vcpu(id)?;
-    if field == F_PC { return Some(v.pc); }
-    if field == F_SPSR { return Some(v.spsr); }
-    if field == F_SP_EL0 { return Some(v.sp_el0); }
-    if field == F_SP_EL1 { return Some(v.sp_el1); }
-    if field == F_HCR { return Some(v.hcr); }
-    if field >= F_X0 && field < F_X0 + 31 { return Some(v.x[(field - F_X0) as usize]); }
-    None
+    Some(match field {
+        VCPUREG_SP_EL1 => v.sp_el1,
+        VCPUREG_ELR_EL1 => v.pc,
+        VCPUREG_SPSR_EL1 => v.spsr,
+        _ => v.regs[field as usize],
+    })
+}
+
+// Legacy aliases used by the generic virtual-machine helpers.
+pub fn vmwrite_field(id: u64, field: u32, val: u64) -> bool { vcpu_write_reg(id, field, val) }
+pub fn vmread_field(id: u64, field: u32) -> Option<u64> { vcpu_read_reg(id, field) }
+
+/// seL4 `decodeVCPUInjectIRQ` (aarch64): MR0 packs vid[15:0], priority[23:16],
+/// group[31:24], index[39:32]. Stores the vGIC list register and validates
+/// the ranges exactly as seL4 does.
+pub fn inject_irq_mr0(id: u64, mr0: u64) -> Result<(), u64> {
+    let v = match vcpu(id) { Some(v) => v, None => return Err(crate::abi::SE_ILLEGAL_OPERATION) };
+    let vid = (mr0 & 0xffff) as u64;
+    let priority = ((mr0 >> 16) & 0xff) as u64;
+    let group = ((mr0 >> 24) & 0xff) as u64;
+    let index = ((mr0 >> 32) & 0xff) as usize;
+    if vid > (1 << 10) - 1 {
+        crate::error::set_range_error(0, (1 << 10) - 1);
+        return Err(crate::abi::SE_RANGE_ERROR);
+    }
+    if priority > 31 {
+        crate::error::set_range_error(0, 31);
+        return Err(crate::abi::SE_RANGE_ERROR);
+    }
+    if group > 1 {
+        crate::error::set_range_error(0, 1);
+        return Err(crate::abi::SE_RANGE_ERROR);
+    }
+    if index >= VCPU_NUM_LR {
+        crate::error::set_range_error(0, (VCPU_NUM_LR - 1) as u64);
+        return Err(crate::abi::SE_RANGE_ERROR);
+    }
+    // virq_virq_pending_new(group, priority, state=Pending, vid)
+    // seL4 virq_virq_pending_new(group, priority, pending=1, vid):
+    //   vid bits 0..9, priority bits 23..27, pending bit 28, group bit 30.
+    let virq = (vid & 0x3ff)
+        | ((priority & 0x1f) << 23)
+        | ((1u64) << 28)
+        | ((group & 1) << 30);
+    v.lr[index] = virq;
+    // Also raise the virtual IRQ line (HCR_EL2.VI) so simple guests see it.
+    if vid != 0 { v.hcr |= 1 << 7; } else { v.hcr &= !(1 << 7); }
+    if vid == 27 { v.vppi_masked |= 1; }
+    Ok(())
+}
+
+/// seL4 `decodeVCPUAckVPPI`: clear the masked-vPPI bit for `irq` (only the
+/// virtual timer PPI 27 is a valid VPPI event on the reference ARM platform).
+pub fn ack_vppi(id: u64, irq: u64) -> Result<(), u64> {
+    if irq > 1023 {
+        crate::error::set_range_error(0, 1023);
+        return Err(crate::abi::SE_RANGE_ERROR);
+    }
+    let v = match vcpu(id) { Some(v) => v, None => return Err(crate::abi::SE_ILLEGAL_OPERATION) };
+    if irq != 27 {
+        crate::error::set_invalid_argument(0);
+        return Err(crate::abi::SE_INVALID_ARGUMENT);
+    }
+    v.vppi_masked &= !(1u64 << 0);
+    // Unmask the virtual timer line if no other vPPI event is pending.
+    if v.vppi_masked == 0 { v.hcr &= !(1 << 7); }
+    Ok(())
 }
 
 pub fn exit_reason(id: u64) -> Option<u64> { vcpu(id).map(|v| v.last_exit_reason) }
@@ -180,6 +271,8 @@ pub fn set_tcb(id: u64, tcb_id: u64) -> bool {
 pub fn get_tcb(id: u64) -> Option<u64> { vcpu(id).map(|v| v.bound_tcb) }
 
 /// Inject a virtual IRQ into the guest on the next entry (sets HCR_EL2.VI).
+/// Legacy helper kept for the generic IRQ injection path (not exposed as a
+/// seL4 invocation; ARMVCPUInjectIRQ uses `inject_irq_mr0`).
 pub fn inject_irq(id: u64, vector: u8) -> bool {
     match vcpu(id) {
         Some(v) => { if vector == 0 { v.hcr &= !(1 << 7); } else { v.hcr |= 1 << 7; } true }
@@ -228,6 +321,14 @@ pub fn run(id: u64) -> Option<u64> {
     let guest_hcr = if v.vttbr != 0 { v.hcr | 1 } else { v.hcr & !1 };
     unsafe {
         if v.vttbr != 0 {
+            // seL4 VTTBR/VTCR: 4 KiB granule, 40-bit IPA (T0SZ=24), SL0=1
+            // (start at level 1), inner/outer WB, SH inner, 40-bit PA.
+            // T0SZ=24 (40-bit IPA), SL0=1 (start level 1), IRGN0=01 (WB),
+            // ORGN0=01 (WB), SH0=11 (inner shareable), TG0=00 (4 KiB),
+            // PS=010 (40-bit PA). Bit 31 is RES1.
+            const VTCR_EL2_VAL: u64 = (1u64 << 31) | 24 | (1 << 8) | (1 << 10)
+                | (3 << 12) | (2 << 16);
+            core::arch::asm!("msr vtcr_el2, {}", in(reg) VTCR_EL2_VAL, options(nomem, nostack));
             core::arch::asm!("msr vttbr_el2, {}", in(reg) v.vttbr, options(nomem, nostack));
             core::arch::asm!("isb", options(nomem, nostack));
         }
@@ -411,8 +512,10 @@ vcpu_exit:
 
 /// seL4 VCPU_WriteRegisters (aarch64/riscv pseudo-VMCS GP registers).
 pub fn write_registers(id: u64, regs: &[u64; 15]) -> bool {
-    for i in 0..15 { if !vmwrite_field(id, 0x4100 + i as u32, regs[i]) { return false; } }
-    true
+    match vcpu(id) {
+        Some(v) => { for i in 0..15 { v.x[i] = regs[i]; } true }
+        None => false,
+    }
 }
 pub fn set_io_bitmap(_id: u64, _low: u16, _high: u16, _trap: bool) -> bool { false }
 pub fn set_ept_root(id: u64, vttbr: u64, _obj: u64) -> bool {
@@ -433,3 +536,13 @@ pub fn guest_primary_controls(_id: u64) -> Option<u64> { None }
 pub fn guest_entry_int_info(_id: u64) -> Option<u64> { None }
 pub fn write_registers_from_mr(_id: u64, _tid: usize) -> bool { false }
 pub fn prepare_vmenter(_id: u64, _a: u64, _b: u64, _c: u64) {}
+
+pub fn iommu_set_context(_root: u64, _rid: u16, _present: bool, _asr: u64, _aw: u64) -> bool { false }
+pub fn iommu_insert_table(_asr: u64, _ioaddr: u64, _table_pa: u64) -> Option<u8> { None }
+pub fn iommu_leaf_slot(_asr: u64, _ioaddr: u64) -> Option<u64> { None }
+pub fn iommu_write_leaf(_slot_pa: u64, _table_pa: u64, _write: bool, _read: bool) {}
+pub fn iommu_clear_context_root(_root: u64, _rid: u16, _expected_root: u64) -> bool { false }
+
+pub fn iommu_clear_iopt_leaf(_asr: u64, _ioaddr: u64, _expected_pa: u64) -> bool { false }
+
+pub fn clear_eptp(_id: u64) {}

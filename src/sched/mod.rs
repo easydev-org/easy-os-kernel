@@ -156,6 +156,8 @@ pub struct Task {
     pub sc_obj: u64,
     pub sc_refill_idx: u8,
     pub sc_donated_from: i32,
+    /// seL4 scYieldFrom target (task tid, -1 = none).
+    pub sc_yield_from: i32,
     pub ticks_run: u64,
     pub queued_send_ep: i32,
     pub queued_recv_ep: i32,
@@ -192,7 +194,7 @@ impl Task {
             faulting: false, exit_code: 0, waking_at: 0, unpark_pending: false,
             pref_cpu: 0, prio: 128, domain: 0, mcp: 255,
             sc_budget: 0, sc_period: 0, sc_remaining: 0, sc_period_end: 0,
-            sc_obj: 0, sc_refill_idx: 0, sc_donated_from: -1, ticks_run: 0,
+            sc_obj: 0, sc_refill_idx: 0, sc_donated_from: -1, sc_yield_from: -1, ticks_run: 0,
             queued_send_ep: NO_EP, queued_recv_ep: NO_EP,
             ep_prev: 0, ep_next: 0, ep_side: 0,
             fpu: FpuArea::init_state(),
@@ -503,6 +505,16 @@ pub fn wake_task(tid: usize) {
 }
 
 pub fn free_kstack_pub(phys: u64) { free_kstack(phys); }
+/// Release a task's kernel stack once (TCB destroy / dead task reclaim).
+pub fn free_task_kstack(tid: usize) {
+    if tid == 0 || tid >= task_count() { return; }
+    let t = task_mut(tid);
+    if t.kstack_phys != 0 {
+        let p = t.kstack_phys;
+        t.kstack_phys = 0;
+        free_kstack(p);
+    }
+}
 
 pub fn init_task_kstack_on(tid: usize, kphys: u64) {
     if !valid_tid(tid) || kphys == 0 { return; }
@@ -719,6 +731,22 @@ pub fn tlb_shootdown_ack(epoch: u64) {
             Err(v) => cur = v,
         }
     }
+}
+
+/// seL4 deleteASID for a VSpace about to be freed: flush TLB for this space on
+/// every core that has it loaded and stall those cores so no core is still
+/// executing user code / walking the page-table frames we are about to free
+/// (A68/B12 SMP use-after-free).
+pub fn stall_and_shootdown_vspace(root: u64) {
+    if root == 0 { return; }
+    let me = crate::smp::this_cpu() & (MAX_CORES - 1);
+    let mask = (crate::object::vspace_tlbbitmap(root) & !(1u64 << me)) as u32;
+    for c in 0..MAX_CORES {
+        if mask & (1u32 << c) != 0 {
+            let _ = remote_stall(Some(c));
+        }
+    }
+    shootdown_vspace_sync(root, crate::object::vspace_pcid(root));
 }
 
 pub fn shootdown_vspace_sync(root: u64, _pcid: u16) {
