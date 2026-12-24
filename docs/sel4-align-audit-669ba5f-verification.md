@@ -125,9 +125,24 @@ documentation/extension/test-gap items, not kernel defects). Status by batch:
 | 12–15 | `c698ea18`..`1e7df50f` | D3/D15 refinements, D19 (aarch64 VCPU EL1/vGIC save/restore), D37 (ClearIRQHandler), D14 unblock check |
 | tests | `c494a435`, `8c89d384`, `d6da21e4` | non-VT-x x86 expectations, TCB regs restore, FailedLookup MR layout; ktest 395 passed x86_64 KVM |
 
-Residual / documented (not kernel rewrites): D21 VCPU side-table state remains outside the 16 KiB
-object page (documented extension D49); D37 IRQ internal cap reference model is a side table
-equivalent; D46/D49/D50 are documentation/test-plan items.
+Residual follow-up batch (commit `cc9a0a12`..`94ea4c82`):
+- **D44**: `CNode_Revoke` on untyped no longer resets freeIndex/page bits; the reset happens
+  lazily in `Untyped_Retype` (clears the recorded freeIndex prefix, never device memory).
+- **D39**: x86 MBMMAP emits the full fixed `seL4_X86_BootInfo_mmap_t` (50 entries, zero-padded).
+- **D16**: x86 sanitise covers GS_BASE/TLS_BASE canonical check; non-canonical SetTLSBase sets
+  InvalidArgument(0) before replying; FLAGS mask matches seL4 (`MASK(12)=0xfff`).
+- **D37**: IRQ active state is derived from live IrqHandler objects (seL4 intStateIRQTable
+  handler requirement), replacing the separate IRQ_STATE side table.
+- **D14**: pick_next/any_pickable use the SC refill queue head (postpone), tick re-enqueues
+  awakened threads (`awaken`), `sc_released_for_tcb` uses refill_ready/sufficient; round-robin
+  head refill stays always-ready.
+- **D21**: VCPU state lives in the 16 KiB untyped object page (VMCS +0, IO bitmap +4096,
+  FPU/XSAVE +12288, host exit stack +13312); MSR bitmap is a single kernel-wide page and VMXON
+  regions are static per-core buffers — no per-VCPU PMM side-table pages.
+- **§5.2 tests**: `ktest/src/tests/audit.rs` added (D13/D15/D16/D37/D40/D42/D44/D45);
+  x86_64 KVM 436 passed, CI `ktest.yml` run 51579914526 green on x86_64/aarch64/riscv64.
+
+D46/D49/D50 remain documentation/test-plan items (not kernel defects).
 
 ## Fix batches (dependencies first)
 
