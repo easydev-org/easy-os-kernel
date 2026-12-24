@@ -47,7 +47,9 @@ pub const VCPUREG_CNTVOFF: u32 = 23;
 pub const VCPUREG_CNTKCTL_EL1: u32 = 24;
 pub const VCPUREG_NUM: u32 = 25;
 
-pub const VCPU_NUM_LR: usize = 16;
+/// seL4 `gic_vcpu_num_list_regs = VGIC_VTR_NLISTREGS(get_gic_vcpu_ctrl_vtr())`;
+/// qemu-arm-virt GICv2/GICv3 reports 4 list registers (VGIC_VTR_NLISTREGS min).
+pub const VCPU_NUM_LR: usize = 4;
 
 #[repr(C)]
 pub struct Vcpu {
@@ -196,25 +198,28 @@ pub fn inject_irq_mr0(id: u64, mr0: u64) -> Result<(), u64> {
         crate::error::set_range_error(0, (VCPU_NUM_LR - 1) as u64);
         return Err(crate::abi::SE_RANGE_ERROR);
     }
-    // virq_virq_pending_new(group, priority, state=Pending, vid)
-    // seL4 virq_virq_pending_new(group, priority, pending=1, vid):
-    //   vid bits 0..9, priority bits 23..27, pending bit 28, group bit 30.
+    // seL4 `virq_virq_pending_new(group, priority, state=Pending, vid)` with
+    // the non-GICv3 `virq_pending` bitfield layout (structures.bf):
+    //   IRQ[9:0], EOIIRQEN[19], priority[27:23], type[29:28]=1(Pending), group[30].
     let virq = (vid & 0x3ff)
+        | (1u64 << 19)
         | ((priority & 0x1f) << 23)
-        | ((1u64) << 28)
+        | (1u64 << 28)
         | ((group & 1) << 30);
     v.lr[index] = virq;
-    // Also raise the virtual IRQ line (HCR_EL2.VI) so simple guests see it.
-    if vid != 0 { v.hcr |= 1 << 7; } else { v.hcr &= !(1 << 7); }
-    if vid == 27 { v.vppi_masked |= 1; }
+    // vGIC interrupt routing uses the list registers; do not drive HCR.VI
+    // directly (seL4 only lends the PPI via VCPU_AckVPPI masking).
     Ok(())
 }
 
 /// seL4 `decodeVCPUAckVPPI`: clear the masked-vPPI bit for `irq` (only the
 /// virtual timer PPI 27 is a valid VPPI event on the reference ARM platform).
 pub fn ack_vppi(id: u64, irq: u64) -> Result<(), u64> {
-    if irq > 1023 {
-        crate::error::set_range_error(0, 1023);
+    // seL4 decodeVCPUAckVPPI: Arch_checkIRQ(irq) first (maxIRQ 159 on
+    // qemu-arm-virt), then irqVPPIEventIndex(irq): only the virtual timer PPI
+    // (27, INTERRUPT_VTIMER_EVENT) is a VPPI event, else InvalidArgument(0).
+    if irq > 159 {
+        crate::error::set_range_error(0, 159);
         return Err(crate::abi::SE_RANGE_ERROR);
     }
     let v = match vcpu(id) { Some(v) => v, None => return Err(crate::abi::SE_ILLEGAL_OPERATION) };
@@ -223,8 +228,6 @@ pub fn ack_vppi(id: u64, irq: u64) -> Result<(), u64> {
         return Err(crate::abi::SE_INVALID_ARGUMENT);
     }
     v.vppi_masked &= !(1u64 << 0);
-    // Unmask the virtual timer line if no other vPPI event is pending.
-    if v.vppi_masked == 0 { v.hcr &= !(1 << 7); }
     Ok(())
 }
 
