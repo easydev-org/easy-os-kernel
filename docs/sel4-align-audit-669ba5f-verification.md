@@ -150,6 +150,11 @@ Residual follow-up batch (commit `cc9a0a12`..`94ea4c82`):
   D32 (DebugNameThread IPC buffer), D33 (notification destroy wakes waiter), D34
   (suspend/resume cancels blocked receive and restarts), D48 (syscall after child suspend);
   aarch64 root VSpace ASID map type registered; riscv TCG race in ipc_sumserver fixed.
+- **Additional finding (not in D1–D50)**: `boot_task.rs` capped the boot payload at
+  `pages <= 512` (2 MiB), unlike seL4 (root task modules are handed out as Frame caps with no
+  such limit, bounded only by the initial CSpace). Fixed to bound by the remaining root CNode
+  slots (`ROOT_CNODE_SIZE_BITS` capacity minus used slots) so a multi-MiB rootfs/glibc payload
+  fits.
 - **§5.2 tests**: `ktest/src/tests/audit.rs` covers D13/D15/D16/D37/D40/D42/D44/D45 plus
   D23 (x86/ARM overwrite vs riscv DeleteFirst), D43 untyped copy, D41 zombie CNode SetSpace,
   D14 multi-refill/reconfigure, D25 EPT PML4 destroy keeps explicit PDPT, D24 unaligned EPT
