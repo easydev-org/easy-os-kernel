@@ -429,6 +429,12 @@ pub fn set_boot_untyped_range(base: u64, len: u64) {
     }
 }
 
+/// True when `addr` lies inside the kernel metadata pool (frames reserved
+/// for kernel-created objects: boot CNodes, TCBs, SchedContexts, page tables).
+pub fn in_kernel_meta(addr: u64) -> bool {
+    kpool_index(addr).is_some()
+}
+
 pub fn in_boot_untyped(addr: u64) -> bool {
     let n = unsafe { *BOOT_UNTYPED_N.get() };
     for i in 0..n {

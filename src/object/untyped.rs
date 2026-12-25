@@ -11,13 +11,12 @@ pub(crate) fn max_alloc_pages() -> usize {
     (pmm::ram_top() / pmm::FRAME_SIZE as u64) as usize
 }
 
-fn init_entry(ty: ObjType, frame: u64, len: u64, from_untyped: bool) -> Entry {
+fn init_entry(ty: ObjType, frame: u64, len: u64, _from_untyped: bool) -> Entry {
     let mut e = DEAD;
     e.live = true;
     e.ty = ty;
     e.frame = frame;
     e.mmio_len = len;
-    e.from_untyped = from_untyped;
     e
 }
 
@@ -277,7 +276,7 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
     };
     let (_ty, id, kind) = match ty {
         ObjType::Endpoint => {
-            let mut e = init_entry(ObjType::Endpoint, base, 0, true); e.from_untyped = true;
+            let mut e = init_entry(ObjType::Endpoint, base, 0, true);
             
             e.mmio_len = 1u64 << ENDPOINT_BITS;
             let id = take_slot(e)?;

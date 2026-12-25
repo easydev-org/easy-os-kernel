@@ -151,7 +151,6 @@ pub fn init_asid_pool_memory(base: u64, _base_asid: u64) {
 pub(crate) struct Entry {
     pub(crate) live: bool,
     pub(crate) ty: ObjType,
-    pub(crate) from_untyped: bool,
     /// Frame/Untyped carved from a device (MMIO) untyped.
     pub(crate) device: bool,
     /// Object base / backing page: Frame PA, Untyped base, VSpace root page,
@@ -196,9 +195,27 @@ pub(crate) const NOTIFICATION_ENTRY_OFF: usize = 32;
 const _: () = assert!(NOTIFICATION_ENTRY_OFF + core::mem::size_of::<Entry>()
     <= (1usize << crate::abi::NOTIFICATION_BITS));
 pub(crate) const DEAD: Entry = Entry {
-    live: false, ty: ObjType::Endpoint, from_untyped: false, device: false,
+    live: false, ty: ObjType::Endpoint, device: false,
     frame: 0, mmio_len: 0,
 };
+
+/// seL4 `from_untyped` is not stored: an object's untyped ownership is
+/// derived from its type and backing address. Frames/PageTables created by
+/// the kernel use the kernel metadata pool (never mapped as untyped memory);
+/// all other object types exist only inside untyped memory (or a boot kernel
+/// page for the root CNode/TCB/SC).
+#[inline]
+pub(crate) fn entry_from_untyped(e: &Entry) -> bool {
+    match e.ty {
+        ObjType::Untyped => true,
+        ObjType::Frame => !pmm::in_kernel_meta(e.frame),
+        ObjType::PageTable => !pmm::in_kernel_meta(e.frame) && !pagetable_borrowed_id(e),
+        ObjType::CNode => e.frame != 0 && !pmm::in_kernel_meta(e.frame),
+        ObjType::Tcb => e.frame != 0 && !pmm::in_kernel_meta(e.frame),
+        ObjType::SchedContext => e.frame != 0 && !pmm::in_kernel_meta(e.frame),
+        _ => e.frame != 0,
+    }
+}
 
 // ---- Global CNode table (seL4: a CNode object's cte_t array lives in the
 // CNode's own untyped memory; the small descriptor needed to address it is
@@ -655,17 +672,23 @@ fn alloc_slot(ty: ObjType, mut init: impl FnMut(&mut Entry)) -> Option<u64> {
     Some(obj_id_at(i))
 }
 
+/// True when a PageTable Entry is a borrowed VSpace table page (level byte
+/// carries the 0x100 borrowed flag).
+#[inline]
+pub(crate) fn pagetable_borrowed_id(e: &Entry) -> bool {
+    e.ty == ObjType::PageTable && (e.mmio_len & 0x100) != 0
+}
+
 /// Create a Frame object backed by an already-owned physical page `pa`
 /// (seL4 boot: the frame is carved from existing memory without allocating a
 /// new PMM page). `from_untyped` marks kernel-owned boot memory that must not
 /// be returned to the PMM on destroy. Avoids the PMM page leak of calling
 /// `create(Frame)` and overwriting `e.frame` (A43/A44/B6).
-pub fn create_frame_at(pa: u64, size: u64, from_untyped: bool) -> Option<u64> {
+pub fn create_frame_at(pa: u64, size: u64, _from_untyped: bool) -> Option<u64> {
     let _bkl = crate::sync::BKL.lock();
     alloc_slot(ObjType::Frame, |e| {
         e.frame = pa;
         e.mmio_len = size;
-        e.from_untyped = from_untyped;
     })
 }
 
@@ -701,7 +724,6 @@ pub fn create(ty: ObjType) -> Option<u64> {
             let id = alloc_slot(ObjType::SchedContext, |e| {
                 e.frame = page;
                 e.mmio_len = pmm::FRAME_SIZE as u64;
-                e.from_untyped = false;
             });
             if id.is_none() { pmm::free_frame(page); return None; }
             crate::object::init_sched_context_memory(page, 12);
@@ -737,7 +759,6 @@ pub fn create(ty: ObjType) -> Option<u64> {
             let mut e = new_entry(ObjType::Tcb);
             e.frame = base;
             e.mmio_len = bytes as u64;
-            e.from_untyped = false;
             let ep = (base + crate::cap::tcb_entry_offset() as u64) as *mut Entry;
             unsafe { core::ptr::write(ep, e); }
             if !objs().set_entry_ptr(i, ep) {

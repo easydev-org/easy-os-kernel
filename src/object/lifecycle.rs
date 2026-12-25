@@ -189,7 +189,7 @@ pub fn destroy(id: u64) -> usize {
         let mut f = (*objs())[i].frame;
         let t = (*objs())[i].ty;
         let rl = (*objs())[i].mmio_len;
-        let fu = (*objs())[i].from_untyped;
+        let fu = entry_from_untyped(&(*objs())[i]);
         let vr = if (*objs())[i].ty == ObjType::VSpace { (*objs())[i].frame } else { 0 };
         if t == ObjType::CNode {
             // The cte_t array lives in the CNode's untyped memory; the global

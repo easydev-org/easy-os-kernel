@@ -142,7 +142,7 @@ pub fn pagetable_is_untyped_page(pa: u64) -> bool {
     if pa == 0 { return false; }
     for i in 0..objs().len() {
         let e = &(*objs())[i];
-        if e.live && e.ty == ObjType::PageTable && e.from_untyped && e.frame == pa {
+        if e.live && e.ty == ObjType::PageTable && entry_from_untyped(e) && e.frame == pa {
             return true;
         }
     }

@@ -960,9 +960,9 @@ pub fn create_asid_pool(base_asid: u64, _phys: u64) -> Option<u64> {
 /// seL4 `performASIDControlInvocation`: the ASID pool is created inside the
 /// caller's 4 KiB untyped page (the page becomes the pool object).
 pub fn create_asid_pool_from_untyped(base_asid: u64, phys: u64) -> Option<u64> {
-    let id = create_asid_pool(base_asid, phys)?;
+    let id = take_slot_obj(ObjType::AsidPool)?;
     if let Some(i) = idx(id) {
-        (*objs())[i].from_untyped = true;
+        (*objs())[i].frame = phys;
         (*objs())[i].mmio_len = 1 << crate::abi::ASID_POOL_BITS;
         crate::object::init_asid_pool_memory(phys, base_asid);
     }
