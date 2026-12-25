@@ -162,6 +162,7 @@ pub(crate) fn notification_wake_bound(tid: usize, ntfn_id: u64, badge: u64) -> b
     t.state = ST_RUNNABLE;
     crate::sched::sc_unblock_check(tid);
     rq_enqueue_locked(tid);
+    request_resched();
     true
 }
 
@@ -179,6 +180,7 @@ pub(crate) fn notification_deliver_wake(tid: usize, ntfn_id: u64, badge: u64) {
         t.state = ST_RUNNABLE;
         crate::sched::sc_unblock_check(tid);
         rq_enqueue_locked(tid);
+        request_resched();
     }
 }
 
@@ -592,7 +594,7 @@ pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
                 dt.state = ST_RUNNABLE;
                 dt.blk_kind = BLK_NONE;
                 rq_enqueue_locked(dest);
-                RESCHED_REQ.store(true, Ordering::Release);
+                request_resched();
             } else {
                 let t = task_mut(thread);
                 t.state = ST_RUNNABLE;
@@ -600,7 +602,7 @@ pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
                 dt.state = ST_RUNNABLE;
                 dt.blk_kind = BLK_NONE;
                 rq_enqueue_locked(dest);
-                RESCHED_REQ.store(true, Ordering::Release);
+                request_resched();
             }
         } else if blocking {
             let t = task_mut(thread);
@@ -615,7 +617,7 @@ pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
             t.queued_send_ep = ep_obj_index(ep_id).map(|i| i as i32).unwrap_or(NO_EP);
             // seL4 scheduleTCB: the current thread is no longer schedulable, so
             // request a new thread at the trap return point.
-            RESCHED_REQ.store(true, Ordering::Release);
+            request_resched();
         } else {
             // seL4 scheduleTCB: a non-blocking send that cannot proceed leaves
             // the thread Runnable (still schedulable), so the scheduler must
@@ -736,7 +738,7 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
             }
         }
     }
-    if is_blocking { RESCHED_REQ.store(true, Ordering::Release); }
+    if is_blocking { request_resched(); }
 }
 
 pub(crate) fn complete_signal(ntfn: u64, thread: usize) {
@@ -767,7 +769,7 @@ pub(crate) fn receive_signal(thread: usize, ntfn_id: u64, is_blocking: bool) {
             t.blk_obj = ntfn_id;
         }
         crate::object::notification_set_waiting(ntfn_id, thread);
-        RESCHED_REQ.store(true, Ordering::Release);
+        request_resched();
     } else {
         let t = task_mut(thread);
         t.last_badge = 0;

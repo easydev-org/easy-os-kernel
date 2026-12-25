@@ -398,6 +398,7 @@ pub fn start_task(tid: usize) -> bool {
     if t.state != ST_SUSPENDED && t.state != ST_INACTIVE { return false; }
     t.state = ST_RUNNABLE;
     rq_enqueue_locked(tid);
+    request_resched();
     true
 }
 

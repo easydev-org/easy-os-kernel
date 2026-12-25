@@ -477,7 +477,10 @@ pub fn save_current_user_context(words: &[u64]) {
 
 /// Set the scheduler action to "choose a new thread" at the next syscall/trap
 /// return point (seL4 rescheduleRequired).
-pub(crate) fn request_resched() { RESCHED_REQ.store(true, Ordering::Release); }
+pub(crate) fn request_resched() {
+    let c = crate::smp::this_cpu() & (MAX_CORES - 1);
+    RESCHED_REQ[c].store(true, Ordering::Release);
+}
 
 /// Restore the user context of the currently selected task and enter user
 /// mode. Never returns: if no task is runnable it idles until one is.
@@ -538,8 +541,14 @@ pub fn return_to_user() -> ! {
 /// is no longer runnable.
 pub fn finish_user_trap() -> ! {
     if SCHED_ACTIVE.load(Ordering::Relaxed) {
-        schedule();
-        reclaim_dead();
+        let tid = cur();
+        let c = crate::smp::this_cpu() & (MAX_CORES - 1);
+        let need = RESCHED_REQ[c].load(Ordering::Acquire)
+            || tid == 0 || !valid_tid(tid) || !is_runnable_state(task(tid).state);
+        if need {
+            schedule();
+            reclaim_dead();
+        }
     }
     return_to_user();
 }
@@ -740,10 +749,19 @@ pub(crate) fn rq_enqueue_locked(tid: usize) {
     rq_push_locked(cpu, tid);
 }
 
-fn pick_next(_from: usize) -> usize {
+fn pick_next(from: usize) -> usize {
     let me = crate::smp::this_cpu() as u8;
     let next = rq_pop_locked(me as usize);
     if next != 0 { return next; }
+    // No pickable thread in the active domain: keep the current runnable
+    // thread running instead of idling the core (a configured domain schedule
+    // may have no TCB in the active domain). A thread whose SC is postponed
+    // must still yield so its budget/refill semantics are enforced.
+    if from != 0 && valid_tid(from) && is_runnable_state(task(from).state)
+        && !sc_task_postponed(from, crate::clock::now())
+    {
+        return from;
+    }
     0
 }
 
@@ -905,7 +923,7 @@ pub fn schedule() {
             }
         }
     }
-    RESCHED_REQ.store(false, Ordering::Release);
+    RESCHED_REQ[c].store(false, Ordering::Release);
 }
 
 /// seL4 `nextDomain`: advance to the next schedule entry (wrapping at the end
@@ -1054,6 +1072,7 @@ pub fn resume_task(tid: usize) -> bool {
     if sc_ok {
         sc_unblock_check(tid);
         rq_enqueue_locked(tid);
+        request_resched();
     }
     true
 }
@@ -1088,7 +1107,7 @@ pub(crate) fn possible_switch_to(target: usize) {
     if !is_runnable_state(task(target).state) { return; }
     let _l = crate::sync::sched_lock();
     rq_enqueue_locked(target);
-    RESCHED_REQ.store(true, Ordering::Release);
+    request_resched();
 }
 
 pub(crate) fn rq_enqueue_locked_pub(tid: usize) {
@@ -1101,6 +1120,7 @@ pub(crate) fn wake(tid: usize) {
     if t.state == ST_BLOCKED {
         t.state = ST_RUNNABLE;
         rq_enqueue_locked(tid);
+        request_resched();
     }
 }
 
@@ -1424,16 +1444,18 @@ pub fn set_pref_cpu_pub(tid: usize, core: u8) {
 
 /// Request a reschedule at the next syscall return point (seL4
 /// rescheduleRequired / possibleSwitchTo for a higher-priority runnable task).
-static RESCHED_REQ: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static RESCHED_REQ: [core::sync::atomic::AtomicBool; MAX_CORES] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; MAX_CORES];
 
 pub fn possible_switch_to_pub(target: usize) {
     if !valid_tid(target) || !is_runnable_state(task(target).state) { return; }
     if cur() == target { return; }
     let _l = crate::sync::sched_lock();
     rq_enqueue_locked(target);
-    RESCHED_REQ.store(true, Ordering::Release);
+    request_resched();
 }
 
 pub fn take_resched_req() -> bool {
-    RESCHED_REQ.swap(false, Ordering::AcqRel)
+    let c = crate::smp::this_cpu() & (MAX_CORES - 1);
+    RESCHED_REQ[c].swap(false, Ordering::AcqRel)
 }
