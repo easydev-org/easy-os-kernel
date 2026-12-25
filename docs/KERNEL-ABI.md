@@ -299,7 +299,9 @@ accounting, per-core VMXON with reference counting on x86.
   rather than from user untyped; object ids are entry addresses (object
   pointers) as in seL4. The scheduler operates on the TCB object's own
   `tcb_t` (`Task` is `TcbObjectState`); the tid -> slot vector is only the
-  scheduler index, not a copy of thread state.
+  scheduler index, not a copy of thread state. The root task's TCB is
+  created before scheduling starts (`sched::spawn`), so no thread uses a
+  standalone scheduler allocation.
 - Kernel-internal / boot mappings (kernel image, IPC buffers, BootInfo,
   device MMIO) still use a kernel-side `map_page_alloc` helper that may
   allocate intermediate tables from the PMM; ring-3 `Page_Map` does not.
