@@ -255,6 +255,7 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
         || sched::take_resched_req() {
         sched::request_resched();
     }
+    sched::sync_blk_to_tcb(tid);
     scno
 }
 

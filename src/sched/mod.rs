@@ -600,6 +600,18 @@ pub fn task_mut(i: usize) -> &'static mut Task { unsafe { &mut *ensure_task(i) }
 pub fn task(i: usize) -> &'static Task { unsafe { &*ensure_task(i) } }
 
 pub fn task_ref(i: usize) -> &'static Task { task(i) }
+
+/// Mirror the scheduler's IPC blocking/call state into the bound TCB object
+/// (the TCB object is authoritative; Task is the scheduler cache).
+pub fn sync_blk_to_tcb(tid: usize) {
+    if tid == 0 || tid >= task_count() { return; }
+    let t = task(tid);
+    if t.tcb_obj == 0 { return; }
+    crate::object::tcb_set_blk(t.tcb_obj,
+        (t.blk_kind, t.blk_obj, t.blk_badge, t.blk_can_grant, t.blk_can_grant_reply,
+         t.blk_is_call, t.pending_reply_obj, t.saved_reply_obj, t.call_seq, t.last_badge,
+         t.faulting));
+}
 pub fn task_mut_ref(i: usize) -> &'static mut Task { task_mut(i) }
 
 /// TCB embedded-slot authoritative capability getters: return the cap stored

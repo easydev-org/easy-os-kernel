@@ -33,6 +33,18 @@ pub struct TcbObjectState {
     pub ept: u64,
     pub name: [u8; 16],
     pub fpu: crate::sched::FpuArea,
+    /// IPC blocking / call state (seL4 `tcbState` + reply chain fields).
+    pub blk_kind: u8,
+    pub blk_obj: u64,
+    pub blk_badge: u64,
+    pub blk_can_grant: u8,
+    pub blk_can_grant_reply: u8,
+    pub blk_is_call: u8,
+    pub pending_reply_obj: u64,
+    pub saved_reply_obj: u64,
+    pub call_seq: u64,
+    pub last_badge: u64,
+    pub faulting: u8,
 }
 impl TcbObjectState {
     pub const fn new() -> Self {
@@ -42,6 +54,9 @@ impl TcbObjectState {
             prio: 0, mcp: 0, domain: 0, flags: 0, bound_ntfn: 0, sc: 0,
             fault: FaultInfo::null(), lookup_fault: crate::error::LookupFault::none(),
             tid: -1, vcpu: 0, ept: 0, name: [0u8; 16], fpu: crate::sched::FpuArea::init_state(),
+            blk_kind: 0, blk_obj: 0, blk_badge: 0, blk_can_grant: 0, blk_can_grant_reply: 0,
+            blk_is_call: 0, pending_reply_obj: 0, saved_reply_obj: 0, call_seq: 0,
+            last_badge: 0, faulting: 0,
         }
     }
 }
@@ -307,6 +322,24 @@ pub fn tcb_set_tls_for_task(tid: usize, v: u64) {
     let tcb = crate::sched::task_ref(tid).tcb_obj;
     if tcb != 0 { tcb_set_tls_base(tcb, v); }
     crate::sched::task_mut(tid).tls_base = v;
+}
+
+/// Authoritative IPC blocking state (seL4 tcbState + reply fields).
+pub fn tcb_blk(tcb_id: u64) -> (u8, u64, u64, bool, bool, bool, u64, u64, u64, u64, bool) {
+    tcb_with_state(tcb_id, |s| {
+        (s.blk_kind, s.blk_obj, s.blk_badge, s.blk_can_grant != 0, s.blk_can_grant_reply != 0,
+         s.blk_is_call != 0, s.pending_reply_obj, s.saved_reply_obj, s.call_seq, s.last_badge,
+         s.faulting != 0)
+    }).unwrap_or((0, 0, 0, false, false, false, 0, 0, 0, 0, false))
+}
+
+pub fn tcb_set_blk(tcb_id: u64, blk: (u8, u64, u64, bool, bool, bool, u64, u64, u64, u64, bool)) {
+    let _ = tcb_with_state(tcb_id, |s| {
+        s.blk_kind = blk.0; s.blk_obj = blk.1; s.blk_badge = blk.2;
+        s.blk_can_grant = blk.3 as u8; s.blk_can_grant_reply = blk.4 as u8;
+        s.blk_is_call = blk.5 as u8; s.pending_reply_obj = blk.6; s.saved_reply_obj = blk.7;
+        s.call_seq = blk.8; s.last_badge = blk.9; s.faulting = blk.10 as u8;
+    });
 }
 
 pub fn tcb_fpu(tcb_id: u64) -> crate::sched::FpuArea {
