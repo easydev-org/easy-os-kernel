@@ -31,6 +31,7 @@ pub struct TcbObjectState {
     pub vcpu: u64,
     pub ept: u64,
     pub name: [u8; 16],
+    pub fpu: crate::sched::FpuArea,
 }
 impl TcbObjectState {
     pub const fn new() -> Self {
@@ -39,7 +40,7 @@ impl TcbObjectState {
             entry: 0, stack: 0, ipcbuf_va: 0, vspace: 0, cspace: 0,
             prio: 0, mcp: 0, domain: 0, flags: 0, bound_ntfn: 0, sc: 0,
             fault: FaultInfo::null(), lookup_fault: crate::error::LookupFault::none(),
-            tid: -1, vcpu: 0, ept: 0, name: [0u8; 16],
+            tid: -1, vcpu: 0, ept: 0, name: [0u8; 16], fpu: crate::sched::FpuArea::init_state(),
         }
     }
 }
@@ -286,6 +287,26 @@ pub fn tcb_tls_base(tcb_id: u64) -> u64 {
 pub fn tcb_set_tls_base(tcb_id: u64, v: u64) {
     let _ = tcb_with_state(tcb_id, |s| { s.tls_base = v; });
     mirror_task(tcb_id, |t| t.tls_base = v);
+}
+
+pub fn tcb_fpu(tcb_id: u64) -> crate::sched::FpuArea {
+    let tid = tcb_bound_tid(tcb_id);
+    if tid > 0 && (tid as usize) < crate::sched::task_count() {
+        return crate::sched::task_ref(tid as usize).fpu;
+    }
+    tcb_with_state(tcb_id, |s| s.fpu).unwrap_or(crate::sched::FpuArea::init_state())
+}
+
+pub fn tcb_set_fpu(tcb_id: u64, fpu: crate::sched::FpuArea) {
+    let _ = tcb_with_state(tcb_id, |s| { s.fpu = fpu; });
+    mirror_task(tcb_id, |t| t.fpu = fpu);
+}
+
+pub fn tcb_fpu_ptr(tcb_id: u64) -> *mut crate::sched::FpuArea {
+    if let Some(b) = tcb_base(tcb_id) {
+        return unsafe { &mut tcb_state_mut(b).fpu as *mut crate::sched::FpuArea };
+    }
+    core::ptr::null_mut()
 }
 
 pub fn tcb_name(tcb_id: u64) -> [u8; 16] {
