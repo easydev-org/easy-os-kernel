@@ -699,3 +699,23 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
   minimum SchedContext); fully removing the pool requires migrating these
   fields into capability metadata / kernel-global tables (seL4 keeps no
   per-object kernel record for them).
+
+## Update: CNode CapTable moved to a global CNode table (2026-12-25, 7f86b45d)
+
+- **Entry.cnode removed**: `Entry` no longer embeds a `CapTable`. A CNode's
+  capability table (the descriptor of its `cte_t` array, which lives in the
+  CNode's own untyped memory) is registered in a kernel-global CNode table
+  keyed by CNode object id (`cnode_register`/`cnode_remove`/`cnode_table`/
+  `cnode_for_each`/`cnode_revoke_all`), with the CNode radix in
+  `Entry.mmio_len`. CNode destroy unregisters/drops the table; capability
+  sweeps (`revoke_object_everywhere`, `any_cap_to`, `count_caps_to`) iterate
+  the global CNode table.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- Remaining: the `Entry` record itself (`live/ty/frame/mmio_len/from_untyped/
+  device/slot`) is still allocated from the kernel Entry pool for object
+  types whose untyped memory is fully occupied by seL4 object data (Frame,
+  PageTable, ASID pool, Untyped, Endpoint, Notification, Reply, minimum
+  SchedContext); fully removing the pool requires migrating these fields into
+  capability metadata / kernel-global tables.
