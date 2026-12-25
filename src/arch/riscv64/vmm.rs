@@ -41,6 +41,7 @@ pub const VMFAIL: u64 = 0xFFFF;
 pub fn create() -> Option<u64> { None }
 pub fn destroy(_id: u64) -> bool { false }
 pub fn set_tcb(_id: u64, _tcb_id: u64) -> bool { false }
+pub fn get_tcb(_id: u64) -> Option<u64> { None }
 pub fn vmread_field(_id: u64, _field: u32) -> Option<u64> { None }
 pub fn vmwrite_field(_id: u64, _field: u32, _val: u64) -> bool { false }
 pub fn write_registers(_id: u64, _regs: &[u64; 15]) -> bool { false }
