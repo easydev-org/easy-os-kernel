@@ -52,11 +52,7 @@ pub(crate) struct Entry {
     pub(crate) tcb_kstack: u64,
     pub(crate) tcb_vspace: u64,
     pub(crate) tcb_cspace: u64,
-    /// seL4 TCB embedded CNode slots: [CTable, VTable, Buffer, FaultHandler, TimeoutHandler]
-    pub(crate) tcb_slots: [crate::cap::Cap; 5],
     pub(crate) tcb_ipcbuf_va: u64,
-    /// Unbound TCB register context (arch TrapFrame layout) + TLS base.
-    pub(crate) tcb_regs: [u64; crate::arch::TRAP_WORDS],
     pub(crate) tcb_tls_base: u64,
     /// Untyped ownership: id of the parent untyped (0 if not carved from one)
     /// and number of live child objects carved from this untyped.
@@ -167,8 +163,7 @@ pub(crate) const DEAD: Entry = Entry {
     live: false, ty: ObjType::Endpoint, frame: 0, mmio_base: 0, mmio_len: 0,
     pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
     tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, tcb_kstack: 0, tcb_vspace: 0, tcb_cspace: 0,
-    tcb_slots: [crate::cap::EMPTY_CAP; 5], tcb_ipcbuf_va: 0,
-    tcb_regs: [0u64; crate::arch::TRAP_WORDS], tcb_tls_base: 0,
+    tcb_ipcbuf_va: 0, tcb_tls_base: 0,
     untyped_parent: 0, untyped_children: 0,
     tcb_prio: 0, tcb_mcp: 0,
     tcb_domain: 0, tcb_flags: 0, tcb_bound_ntfn: 0, tcb_sc: 0,

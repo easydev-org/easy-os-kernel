@@ -4,6 +4,18 @@
 use super::*;
 use crate::pmm;
 
+/// Read/write a TCB object's embedded CNode slot from its untyped memory.
+#[inline]
+pub(crate) fn tcb_slot_by_base(base: u64, slot: usize) -> crate::cap::Cap {
+    if base == 0 || slot >= crate::cap::TCB_CNODE_SLOTS { return crate::cap::EMPTY_CAP; }
+    unsafe { *(base as *const crate::cap::Cap).add(slot) }
+}
+#[inline]
+pub(crate) fn tcb_set_slot_by_base(base: u64, slot: usize, cap: crate::cap::Cap) {
+    if base == 0 || slot >= crate::cap::TCB_CNODE_SLOTS { return; }
+    unsafe { *(base as *mut crate::cap::Cap).add(slot) = cap; }
+}
+
 /// Remove capability instance `root_id` and its whole derivation subtree from
 /// every capability table (seL4 MDB revoke across CSpace trees).
 pub fn revoke_cap_subtree(root_id: u64) -> usize {
@@ -31,8 +43,8 @@ pub fn revoke_cap_subtree(root_id: u64) -> usize {
             let e = &(*objs())[i];
             if !e.live { continue; }
             if e.ty == ObjType::Tcb {
-                for s in 0..5 {
-                    let c = e.tcb_slots[s];
+                for s in 0..crate::cap::TCB_CNODE_SLOTS {
+                    let c = tcb_slot_by_base(e.frame, s);
                     if c.kind != crate::cap::ObjKind::Empty && c.parent_id != 0 {
                         children.push((c.parent_id, c.id));
                     }
@@ -68,10 +80,10 @@ pub fn revoke_cap_subtree(root_id: u64) -> usize {
                 let e = &mut (*objs())[i];
                 if !e.live { continue; }
                 if e.ty == ObjType::Tcb {
-                    for s in 0..5 {
-                        let c = e.tcb_slots[s];
+                    for s in 0..crate::cap::TCB_CNODE_SLOTS {
+                        let c = tcb_slot_by_base(e.frame, s);
                         if c.kind != crate::cap::ObjKind::Empty && desc.contains(&c.id) {
-                            e.tcb_slots[s] = crate::cap::EMPTY_CAP;
+                            tcb_set_slot_by_base(e.frame, s, crate::cap::EMPTY_CAP);
                             n += 1;
                         }
                     }
@@ -125,8 +137,8 @@ pub fn revoke_and_finalise(root_id: u64) -> usize {
             let e = &(*objs())[i];
             if !e.live { continue; }
             if e.ty == ObjType::Tcb {
-                for s in 0..5 {
-                    let c = e.tcb_slots[s];
+                for s in 0..crate::cap::TCB_CNODE_SLOTS {
+                    let c = tcb_slot_by_base(e.frame, s);
                     if c.kind != crate::cap::ObjKind::Empty {
                         seen_kinds(c.kind, &mut kinds);
                         if c.parent_id != 0 { children.push((c.parent_id, c.id)); }
@@ -195,10 +207,10 @@ pub fn revoke_object_in_tcb_slots(id: u64) -> usize {
         for i in 0..objs().len() {
             let e = &mut (*objs())[i];
             if !e.live || e.ty != ObjType::Tcb { continue; }
-            for s in 0..5 {
-                let c = e.tcb_slots[s];
+            for s in 0..crate::cap::TCB_CNODE_SLOTS {
+                let c = tcb_slot_by_base(e.frame, s);
                 if c.kind != crate::cap::ObjKind::Empty && crate::cap::obj_id_of(c.kind) == id {
-                    e.tcb_slots[s] = crate::cap::EMPTY_CAP;
+                    tcb_set_slot_by_base(e.frame, s, crate::cap::EMPTY_CAP);
                     n += 1;
                 }
             }
@@ -234,7 +246,7 @@ pub fn any_cap_to(kind: crate::cap::ObjKind) -> bool {
                 // part of its CSpace only while the TCB is live; a destroyed
                 // target cannot be held by a stale slot because destroy() clears
                 // matching embedded slots (see below).
-                for s in 0..5 { if matches(&e.tcb_slots[s]) { return true; } }
+                for s in 0..crate::cap::TCB_CNODE_SLOTS { if matches(&tcb_slot_by_base(e.frame, s)) { return true; } }
                 continue;
             }
             if e.ty != ObjType::CNode || e.cnode.capacity() == 0 { continue; }
@@ -266,7 +278,7 @@ pub fn count_caps_to(kind: crate::cap::ObjKind) -> usize {
             let e = &(*objs())[i];
             if !e.live { continue; }
             if e.ty == ObjType::Tcb {
-                for s in 0..5 { if matches(&e.tcb_slots[s]) { n += 1; } }
+                for s in 0..crate::cap::TCB_CNODE_SLOTS { if matches(&tcb_slot_by_base(e.frame, s)) { n += 1; } }
                 continue;
             }
             if e.ty != ObjType::CNode || e.cnode.capacity() == 0 { continue; }
@@ -532,10 +544,10 @@ pub fn destroy(id: u64) -> usize {
     unsafe {
         for k in 0..objs().len() {
             if k == i || !(*objs())[k].live || (*objs())[k].ty != ObjType::Tcb { continue; }
-            for s in 0..5 {
-                let c = (*objs())[k].tcb_slots[s];
+            for s in 0..crate::cap::TCB_CNODE_SLOTS {
+                let c = tcb_slot_by_base((*objs())[k].frame, s);
                 if c.kind != crate::cap::ObjKind::Empty && dead_kind(c.kind) {
-                    (*objs())[k].tcb_slots[s] = crate::cap::EMPTY_CAP;
+                    tcb_set_slot_by_base((*objs())[k].frame, s, crate::cap::EMPTY_CAP);
                 }
             }
         }

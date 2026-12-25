@@ -68,6 +68,25 @@ pub enum ObjKind {
     Zombie(u64),
 }
 
+/// seL4 TCB embedded CNode (`cte_t` array at the start of the TCB object).
+/// `TCB_CNODE_RADIX` = 4 -> 16 entries (`structures.h`: `TCB_CNODE_SIZE_BITS =
+/// TCB_CNODE_RADIX + seL4_SlotBits`); MCS uses the first 5 indices:
+/// CTable, VTable, Buffer, FaultHandler, TimeoutHandler.
+pub const TCB_CNODE_RADIX: u8 = 4;
+pub const TCB_CNODE_SLOTS: usize = 1 << TCB_CNODE_RADIX;
+/// seL4 MCS TCB embedded slot indices (`enum tcb_cnode_index`).
+pub const TCB_CTABLE: usize = 0;
+pub const TCB_VTABLE: usize = 1;
+pub const TCB_BUFFER: usize = 2;
+pub const TCB_FAULT_HANDLER: usize = 3;
+pub const TCB_TIMEOUT_HANDLER: usize = 4;
+/// TCB kernel-side state region offset inside the TCB untyped object:
+/// seL4 `TCB_OFFSET = BIT(TCB_SIZE_BITS)` = half the object (2 KiB for a
+/// 4 KiB x86 TCB, 1 KiB for 2 KiB aarch64/riscv TCBs).
+pub fn tcb_state_offset() -> usize {
+    (1usize << crate::abi::TCB_BITS) / 2
+}
+
 #[derive(Clone, Copy)]
 pub struct Cap {
     pub kind: ObjKind,

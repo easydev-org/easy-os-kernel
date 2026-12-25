@@ -3,12 +3,38 @@
 
 use super::*;
 
-/// Embedded CNode slot indices in a seL4 MCS TCB.
-pub const TCB_CTABLE: usize = 0;
-pub const TCB_VTABLE: usize = 1;
-pub const TCB_BUFFER: usize = 2;
-pub const TCB_FAULT_HANDLER: usize = 3;
-pub const TCB_TIMEOUT_HANDLER: usize = 4;
+/// Embedded CNode slot indices in a seL4 MCS TCB (re-exported from cap.rs).
+pub use crate::cap::{TCB_CTABLE, TCB_VTABLE, TCB_BUFFER, TCB_FAULT_HANDLER, TCB_TIMEOUT_HANDLER};
+
+/// seL4 `tcb_t` kernel-side state stored inside the TCB untyped object at
+/// `base + TCB_OFFSET` (`tcb_state_offset()`): user register context + TLS
+/// base (seL4 `user_context_t` inside `arch_tcb_t`).
+#[repr(C)]
+pub struct TcbObjectState {
+    pub regs: [u64; crate::arch::TRAP_WORDS],
+    pub tls_base: u64,
+}
+
+#[inline]
+fn tcb_base(id: u64) -> Option<u64> {
+    match idx(id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => {
+            let b = (*objs())[i].frame;
+            if b != 0 { Some(b) } else { None }
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+unsafe fn tcb_ctes(base: u64) -> &'static mut [crate::cap::Cap; crate::cap::TCB_CNODE_SLOTS] {
+    &mut *(base as *mut [crate::cap::Cap; crate::cap::TCB_CNODE_SLOTS])
+}
+
+#[inline]
+unsafe fn tcb_state_mut(base: u64) -> &'static mut TcbObjectState {
+    &mut *((base + crate::cap::tcb_state_offset() as u64) as *mut TcbObjectState)
+}
 
 pub fn tcb_configure(tcb_id: u64, entry: u64, stack: u64) -> bool {
     match idx(tcb_id) {
@@ -90,26 +116,22 @@ pub fn tcb_set_tid(tcb_id: u64, tid: i32) {
 /// Get the capability in one of the TCB's embedded CNode slots.
 /// Read the cap stored in TCB embedded slot `slot` of live TCB `tcb_id`.
 pub fn tcb_slot_cap(tcb_id: u64, slot: usize) -> crate::cap::Cap {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb && slot < 5 => (*objs())[i].tcb_slots[slot],
-        _ => crate::cap::EMPTY_CAP,
-    }
+    tcb_slot(tcb_id, slot)
 }
 
 pub fn tcb_slot(tcb_id: u64, slot: usize) -> crate::cap::Cap {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb && slot < 5 => (*objs())[i].tcb_slots[slot],
-        _ => crate::cap::EMPTY_CAP,
+    if slot >= crate::cap::TCB_CNODE_SLOTS { return crate::cap::EMPTY_CAP; }
+    match tcb_base(tcb_id) {
+        Some(b) => unsafe { tcb_ctes(b)[slot] },
+        None => crate::cap::EMPTY_CAP,
     }
 }
 
 pub fn tcb_set_slot(tcb_id: u64, slot: usize, cap: crate::cap::Cap) -> bool {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb && slot < 5 => {
-            (*objs())[i].tcb_slots[slot] = cap;
-            true
-        }
-        _ => false,
+    if slot >= crate::cap::TCB_CNODE_SLOTS { return false; }
+    match tcb_base(tcb_id) {
+        Some(b) => { unsafe { tcb_ctes(b)[slot] = cap; } true }
+        None => false,
     }
 }
 
@@ -244,31 +266,51 @@ pub fn tcb_set_entry_stack(tcb_id: u64, entry: u64, stack: u64) {
 
 /// Saved register context of an unbound TCB object.
 pub fn tcb_regs(tcb_id: u64) -> [u64; crate::arch::TRAP_WORDS] {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => (*objs())[i].tcb_regs,
-        _ => [0u64; crate::arch::TRAP_WORDS],
+    // A bound TCB's live user context is mirrored in its Task (scheduler
+    // state); keep the TCB object memory as the authoritative store for
+    // unbound/configured TCBs and mirror the bound task's context.
+    let tid = tcb_bound_tid(tcb_id);
+    if tid > 0 && (tid as usize) < crate::sched::task_count() {
+        return crate::sched::task_ref(tid as usize).regs;
+    }
+    match tcb_base(tcb_id) {
+        Some(b) => unsafe { tcb_state_mut(b).regs },
+        None => [0u64; crate::arch::TRAP_WORDS],
     }
 }
 
 pub fn tcb_set_regs(tcb_id: u64, regs: &[u64]) {
-    if let Some(i) = idx(tcb_id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb {
-            let n = regs.len().min((*objs())[i].tcb_regs.len());
-            for k in 0..n { (*objs())[i].tcb_regs[k] = regs[k]; }
-        }
+    let n = regs.len().min(crate::arch::TRAP_WORDS);
+    let tid = tcb_bound_tid(tcb_id);
+    if tid > 0 && (tid as usize) < crate::sched::task_count() {
+        let t = crate::sched::task_mut(tid as usize);
+        for k in 0..n { t.regs[k] = regs[k]; }
+        t.regs_valid = true;
+    }
+    if let Some(b) = tcb_base(tcb_id) {
+        let st = unsafe { tcb_state_mut(b) };
+        for k in 0..n { st.regs[k] = regs[k]; }
     }
 }
 
 pub fn tcb_tls_base(tcb_id: u64) -> u64 {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => (*objs())[i].tcb_tls_base,
-        _ => 0,
+    let tid = tcb_bound_tid(tcb_id);
+    if tid > 0 && (tid as usize) < crate::sched::task_count() {
+        return crate::sched::task_ref(tid as usize).tls_base;
+    }
+    match tcb_base(tcb_id) {
+        Some(b) => unsafe { tcb_state_mut(b).tls_base },
+        None => 0,
     }
 }
 
 pub fn tcb_set_tls_base(tcb_id: u64, v: u64) {
-    if let Some(i) = idx(tcb_id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb { (*objs())[i].tcb_tls_base = v; }
+    let tid = tcb_bound_tid(tcb_id);
+    if tid > 0 && (tid as usize) < crate::sched::task_count() {
+        crate::sched::task_mut(tid as usize).tls_base = v;
+    }
+    if let Some(b) = tcb_base(tcb_id) {
+        unsafe { tcb_state_mut(b).tls_base = v; }
     }
 }
 

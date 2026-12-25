@@ -324,12 +324,30 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             (ty, id, ObjKind::CNode(id))
         }
         ObjType::Tcb => {
-            // TCB: initialize the embedded CNode slots to empty and register it.
-            // Entry.frame records the untyped base; the TCB kernel context and
-            // kernel stack live in the PMM-backed task slot for now (audit 4.5).
-            let mut e = init_entry(ObjType::Tcb, base, 0, true);
-            e.mmio_len = 1u64 << TCB_BITS;
-            let id = take_slot(e)?;
+            // seL4 createObject(TCB): the object's own untyped memory holds the
+            // embedded CNode cte array at offset 0 (TCB_CNODE_RADIX = 4 -> 16
+            // slots) and the TCB kernel state (user_context_t + TLS base) at
+            // TCB_OFFSET = half the object.
+            let id = take_slot(init_entry(ObjType::Tcb, base, 0, true))?;
+            let i = idx(id)?;
+            let bytes = 1u64 << TCB_BITS;
+            if base == 0 || (base as usize) & 7 != 0 {
+                free_obj_slot(i);
+                return None;
+            }
+            unsafe {
+                // Embedded CNode slots: all empty.
+                let ctes = base as *mut crate::cap::Cap;
+                for k in 0..crate::cap::TCB_CNODE_SLOTS {
+                    core::ptr::write(ctes.add(k), crate::cap::EMPTY_CAP);
+                }
+                // Kernel state region (user context + TLS base).
+                let st = (base + crate::cap::tcb_state_offset() as u64) as *mut crate::object::TcbObjectState;
+                core::ptr::write(st, crate::object::TcbObjectState {
+                    regs: [0u64; crate::arch::TRAP_WORDS], tls_base: 0,
+                });
+            }
+            (*objs())[i].mmio_len = bytes;
             (ty, id, ObjKind::Tcb(id))
         }
         ObjType::Untyped => {
