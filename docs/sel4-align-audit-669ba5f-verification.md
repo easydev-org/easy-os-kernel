@@ -282,3 +282,31 @@ rootfses:
   reads up to 896 bytes per `OP_GET`.
 - Regression: store/BlobFs host tests + QEMU 2000-entry rootfs with 200
   `stat`s via fs-image -> store (measured ~20-30 ms, fails if >10 s).
+
+## Update: object-table growth under PMM fragmentation + seL4 TCB/IPC alignment (2026-12-25)
+
+Kernel `a42b4ef4` (main) fixes issue #31 and continues the seL4 C reference
+convergence:
+
+- **Issue #31**: the object table is now a paged `ObjTable` (`Vec<*mut Entry>`):
+  each `Entry` is allocated individually from a pooled heap size class and the
+  pointer index grows by one slot at a time with `try_reserve`; allocation
+  failure returns `None` (`NotEnoughMemory`) instead of aborting in
+  `handle_alloc_error`. `owned_frame_ranges()` (a heap Vec built/sorted on every
+  `free_user_space`) is replaced by the allocation-free `frame_is_owned()`;
+  x86_64/aarch64 `free_user_space` check `in_boot_untyped` first.
+- **seL4 alignment** (reference `src/`):
+  - `checkBudgetRestart` (`include/kernel/thread.h`): Timeout fault only for
+    non-round-robin SCs; set Restart only if the thread is still runnable after
+    the fault.
+  - `decodeSetIPCBuffer`/`invokeSetTLSBase`: `buffer_addr == 0` clears the IPC
+    buffer; `TCB_SetTLSBase` sanitises `TLS_BASE` and requests a reschedule for
+    the current thread.
+  - `invokeTCB_CopyRegisters`/`WriteRegisters`: copy both frame and integer
+    ranges when both flags are set; call `setNextPC(getRestartPC)`.
+  - `SysDebugGetThreadAffinity` halts on non-TCB caps; `SysDebugNameThread`
+    reads the name at IPC buffer word 1 (`lookupIPCBuffer + 1`).
+  - `sendIPC` (EPState_Recv, non-call) donates the sender SC when the receiver
+    has none.
+- Verified: x86_64 KVM 534/0, aarch64 TCG 430/0, riscv64 TCG 428/0; coreland
+  QEMU `QEMU_INTEGRATION_PASS` (`CAPCHECK_OK` + `BIGSVC_OK`), CTest 2/2.
