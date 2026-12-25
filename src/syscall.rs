@@ -1239,7 +1239,12 @@ pub fn finalise_cap(cap: Cap) {
     let id = crate::cap::obj_id_of(cap.kind());
     if id == 0 { return; }
     match cap.kind() {
-        ObjKind::Untyped(_) => { /* untyped memory is not freed; revoke clears children */ }
+        ObjKind::Untyped(id) => {
+            // seL4 finaliseCap(untyped): the region is not memory-owned; drop
+            // its global-table entry when no capability to it remains (the
+            // children are not revoked, only an explicit CNode_Revoke does).
+            if !object::any_cap_to(cap.kind()) { let _ = object::untyped_remove(id); }
+        }
         _ => {
             if !object::any_cap_to(cap.kind()) {
                 finalise_mapping(cap);

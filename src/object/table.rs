@@ -199,6 +199,85 @@ pub(crate) const DEAD: Entry = Entry {
     frame: 0, mmio_len: 0,
 };
 
+// ---- Kernel-global Untyped table (seL4: an untyped object is the memory
+// region itself; its cap carries base/blockSize/device, and the kernel needs
+// only the region's size/device for teardown and ownership checks) ----
+
+#[derive(Clone, Copy)]
+struct UntypedReg {
+    base: u64,
+    size: u64,
+    device: bool,
+}
+
+static UNTYPEDS: SyncCell<Option<alloc::vec::Vec<UntypedReg>>> = SyncCell::new(None);
+
+fn untypeds() -> &'static mut alloc::vec::Vec<UntypedReg> {
+    unsafe {
+        if (*UNTYPEDS.get()).is_none() { *UNTYPEDS.get() = Some(alloc::vec::Vec::new()); }
+        (*UNTYPEDS.get()).as_mut().unwrap()
+    }
+}
+
+/// Register an untyped region at `base` (the untyped object id is the region
+/// base address). Overwrites an existing entry with the same base (a revoked
+/// child untyped region may be retyped with a different size).
+pub fn untyped_register(base: u64, size: u64, device: bool) -> bool {
+    if base == 0 || size == 0 { return false; }
+    let v = untypeds();
+    for r in v.iter_mut() {
+        if r.base == base {
+            r.size = size; r.device = device;
+            return true;
+        }
+    }
+    if v.try_reserve(1).is_err() { return false; }
+    v.push(UntypedReg { base, size, device });
+    true
+}
+
+/// Remove an untyped region from the global table (teardown).
+pub fn untyped_unregister(base: u64) -> bool {
+    let v = untypeds();
+    if let Some(pos) = v.iter().position(|r| r.base == base) {
+        v.swap_remove(pos);
+        return true;
+    }
+    false
+}
+
+/// `(base, size, device)` of the live untyped region starting at `base`.
+#[inline]
+pub fn untyped_lookup(base: u64) -> Option<(u64, u64, bool)> {
+    let v = untypeds();
+    for r in v.iter() {
+        if r.base == base { return Some((r.base, r.size, r.device)); }
+    }
+    None
+}
+
+/// Remove the untyped region starting at `base` (used when an untyped cap is
+/// destroyed/revoked and no live reference remains).
+pub fn untyped_remove(base: u64) -> bool { untyped_unregister(base) }
+
+/// True when `addr` lies inside any untyped region.
+pub fn untyped_contains(addr: u64) -> bool {
+    let v = untypeds();
+    for r in v.iter() {
+        if addr >= r.base && addr < r.base.saturating_add(r.size) { return true; }
+    }
+    false
+}
+
+/// True when `addr` lies inside a device (MMIO) untyped region.
+pub fn untyped_device_contains(addr: u64) -> bool {
+    let v = untypeds();
+    for r in v.iter() {
+        if r.device && addr >= r.base && addr < r.base.saturating_add(r.size) { return true; }
+    }
+    false
+}
+
 /// seL4 `from_untyped` is not stored: an object's untyped ownership is
 /// derived from its type and backing address. Frames/PageTables created by
 /// the kernel use the kernel metadata pool (never mapped as untyped memory);
@@ -1020,6 +1099,7 @@ pub(crate) fn idx(id: u64) -> Option<usize> {
 /// an untyped region (seL4 compares object pointers, which are physical
 /// addresses; easyos resolves the object's backing extent instead).
 pub fn object_extent(id: u64) -> Option<(u64, u64)> {
+    if let Some((base, size, _)) = untyped_lookup(id) { return Some((base, size)); }
     let i = idx(id)?;
     let e = &(*objs())[i];
     if !e.live { return None; }
@@ -1049,6 +1129,14 @@ pub fn object_extent(id: u64) -> Option<(u64, u64)> {
 /// destroy and fragmented the kernel heap under a desktop workload (issue #31).
 pub fn frame_is_owned(frame: u64) -> bool {
     let f = frame & !0xfff;
+    {
+        let v = untypeds();
+        for r in v.iter() {
+            if r.device { continue; }
+            let b = r.base & !0xfff;
+            if f >= b && f < b.saturating_add(r.size) { return true; }
+        }
+    }
     for i in 0..objs().len() {
         let e = &(*objs())[i];
         if !e.live || e.frame == 0 || e.device { continue; }
@@ -1071,6 +1159,7 @@ pub fn frame_is_owned(frame: u64) -> bool {
 #[inline]
 /// True when `addr` lies inside any live untyped object (RAM or device).
 pub fn in_any_untyped(addr: u64) -> bool {
+    if untyped_contains(addr) { return true; }
     for i in 0..objs().len() {
         let e = &(*objs())[i];
         if e.live && e.ty == ObjType::Untyped && e.frame != 0
@@ -1085,6 +1174,7 @@ pub fn in_any_untyped(addr: u64) -> bool {
 /// untyped). Device frames are never returned to the PMM.
 pub fn is_device_frame(frame: u64) -> bool {
     let f = frame & !0xfff;
+    if untyped_device_contains(f) { return true; }
     for i in 0..objs().len() {
         let e = &(*objs())[i];
         if !e.live { continue; }

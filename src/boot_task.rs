@@ -354,7 +354,6 @@ pub fn grant_root_caps(t: usize) -> bool {
             if crate::pmm::take_run(first, count) {
                 let size_bits = size.trailing_zeros() as u8;
                 if let Some(uid) = object::create_boot_untyped(cur, size) {
-                    if let Some(e) = object::entry(uid) { e.mmio_len = size; }
                     let mut cap = Cap::new(ObjKind::Untyped(uid), Rights::ALL, 0);
                     cap = cap.set_block_size_device(size_bits, false);
                     if crate::sched::give_cap_raw(t, slot as usize, cap) {
@@ -363,7 +362,7 @@ pub fn grant_root_caps(t: usize) -> bool {
                         untyped_count += 1;
                         slot += 1;
                     } else {
-                        let _ = object::destroy(uid);
+                        object::untyped_remove(uid);
                         break;
                     }
                 }
@@ -379,7 +378,6 @@ pub fn grant_root_caps(t: usize) -> bool {
         let bits = dev_bits[k];
         let size = 1u64 << bits;
         if let Some(uid) = object::create_device_untyped(pg, size) {
-            if let Some(e) = object::entry(uid) { e.mmio_len = size; }
             let mut cap = Cap::new(ObjKind::Untyped(uid), Rights::ALL, 0);
             cap = cap.set_block_size_device(bits, true);
             if crate::sched::give_cap_raw(t, slot as usize, cap) {
@@ -387,7 +385,7 @@ pub fn grant_root_caps(t: usize) -> bool {
                 untyped_count += 1;
                 slot += 1;
             } else {
-                let _ = object::destroy(uid);
+                object::untyped_remove(uid);
             }
         }
     }

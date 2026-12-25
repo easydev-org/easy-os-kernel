@@ -354,15 +354,12 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             (ty, id, ObjKind::Tcb(id))
         }
         ObjType::Untyped => {
-            // seL4 createObject(seL4_UntypedObject): the child untyped covers the
-            // full 2^user_size block, has a fresh free-index bitmap, and carries
-            // the device flag so it can be retyped again (audit 2.2).
+            // seL4 createObject(seL4_UntypedObject): the untyped object IS the
+            // memory region (id = region base); its size/device live in the
+            // kernel-global untyped table.
             let bytes = 1u64 << (user_size as u32);
-            let mut e = init_entry(ObjType::Untyped, base, bytes, true);
-            e.device = device;
-            let id = take_slot(e)?;
-            let pages = (bytes / pmm::FRAME_SIZE as u64) as usize;
-            let _ = pages;
+            if !crate::object::untyped_register(base, bytes, device) { return None; }
+            let id = base;
             (ty, id, ObjKind::Untyped(id))
         }
         ObjType::IrqControl | ObjType::IrqHandler | ObjType::IoPort | ObjType::VSpace
@@ -380,9 +377,8 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
 pub fn create_boot_untyped(base: u64, bytes: u64) -> Option<u64> {
     crate::pmm::set_boot_untyped_range(base, bytes);
     if base == 0 || bytes == 0 || bytes % pmm::FRAME_SIZE as u64 != 0 { return None; }
-    let pages = (bytes / pmm::FRAME_SIZE as u64) as usize;
-    let id = take_slot(init_entry(ObjType::Untyped, base, bytes, false))?;
-    let _ = pages;
+    if !crate::object::untyped_register(base, bytes, false) { return None; }
+    let id = base;
     BOOT_UNTYPED_ID.store(id, Ordering::Relaxed);
     Some(id)
 }
@@ -393,23 +389,14 @@ pub fn create_boot_untyped(base: u64, bytes: u64) -> Option<u64> {
 pub fn create_device_untyped(base: u64, bytes: u64) -> Option<u64> {
     if base == 0 || bytes == 0 || !bytes.is_power_of_two() || base & (bytes - 1) != 0 { return None; }
     if bytes < pmm::FRAME_SIZE as u64 { return None; }
-    let pages = (bytes / pmm::FRAME_SIZE as u64) as usize;
-    let mut e = init_entry(ObjType::Untyped, base, bytes, false);
-    e.device = true;
-    let id = take_slot(e)?;
-    let _ = pages;
-    Some(id)
+    if !crate::object::untyped_register(base, bytes, true) { return None; }
+    Some(base)
 }
 
 pub fn boot_untyped_id() -> u64 { BOOT_UNTYPED_ID.load(Ordering::Relaxed) }
 
 pub fn untyped_info(id: u64) -> Option<(u64, u64)> {
-    match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Untyped => {
-            Some(((*objs())[i].frame, (*objs())[i].mmio_len))
-        }
-        _ => None,
-    }
+    crate::object::untyped_lookup(id).map(|(base, size, _)| (base, size))
 }
 
 pub const FRAME_SIZE_SMALL: u64 = 4096;
