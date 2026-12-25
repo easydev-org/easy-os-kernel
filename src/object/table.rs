@@ -35,6 +35,86 @@ pub enum ObjType {
 
 pub const MAX_SC_REFILL: usize = 16;
 
+/// Endpoint object state (seL4 `endpoint_t`): send/receive wait queues.
+#[derive(Clone, Copy)]
+pub(crate) struct EpState {
+    pub(crate) q: crate::sched::Endpoint,
+}
+impl EpState {
+    pub(crate) const fn new() -> Self { EpState { q: crate::sched::Endpoint::new() } }
+}
+
+/// Notification object state (seL4 `notification_t`).
+#[derive(Clone, Copy)]
+pub(crate) struct NtfnState {
+    /// Bound SchedContext object id.
+    pub(crate) sc: u64,
+    /// seL4 NtfnState (0=Idle,1=Waiting,2=Active).
+    pub(crate) state: u8,
+    pub(crate) q: crate::sched::WaitQ,
+    pub(crate) badge: u64,
+}
+impl NtfnState {
+    pub(crate) const fn new() -> Self { NtfnState { sc: 0, state: 0, q: crate::sched::WaitQ::new(), badge: 0 } }
+}
+
+/// SchedContext object state (seL4 `sched_context_t`): budget/period, refill
+/// circular queue and binding fields.
+#[derive(Clone, Copy)]
+pub(crate) struct ScState {
+    pub(crate) budget: u64,
+    pub(crate) period: u64,
+    pub(crate) tcb: i32,
+    pub(crate) badge: u64,
+    pub(crate) sporadic: bool,
+    pub(crate) max_refills: u8,
+    pub(crate) consumed: u64,
+    pub(crate) ntfn: u64,
+    pub(crate) refill: [(u64, u64); MAX_SC_REFILL],
+    pub(crate) refill_n: u8,
+    pub(crate) refill_head: u8,
+    pub(crate) refill_tail: u8,
+    pub(crate) refill_max: u8,
+    pub(crate) core: u64,
+}
+impl ScState {
+    pub(crate) const fn new() -> Self {
+        ScState {
+            budget: 0, period: 0, tcb: -1, badge: 0, sporadic: false, max_refills: 0,
+            consumed: 0, ntfn: 0, refill: [(0, 0); MAX_SC_REFILL], refill_n: 0,
+            refill_head: 0, refill_tail: 0, refill_max: 0, core: 0,
+        }
+    }
+}
+
+/// VSpace object state (seL4 `vspace_t`): TLB generation, canonical PCID and
+/// per-core TLB bitmap.
+#[derive(Clone, Copy)]
+pub(crate) struct VsState {
+    pub(crate) gen: u32,
+    pub(crate) pcid: u16,
+    pub(crate) tlbbitmap: u64,
+}
+impl VsState {
+    pub(crate) const fn new() -> Self { VsState { gen: 0, pcid: 0, tlbbitmap: 0 } }
+}
+
+/// Reply object state (seL4 `reply_t`).
+#[derive(Clone, Copy)]
+pub(crate) struct ReplyState {
+    pub(crate) to: i32,
+    pub(crate) seq: u64,
+    pub(crate) can_grant: bool,
+    pub(crate) prev: u64,
+    pub(crate) next: u64,
+    pub(crate) sc: u64,
+}
+impl ReplyState {
+    pub(crate) const fn new() -> Self {
+        ReplyState { to: -1, seq: 0, can_grant: false, prev: 0, next: 0, sc: 0 }
+    }
+}
+
 pub(crate) struct Entry {
     pub(crate) live: bool,
     pub(crate) ty: ObjType,
@@ -50,38 +130,18 @@ pub(crate) struct Entry {
     /// and number of live child objects carved from this untyped.
     pub(crate) untyped_parent: u64,
     pub(crate) untyped_children: u32,
-    pub(crate) sc_budget: u64,
-    pub(crate) sc_period: u64,
-    pub(crate) sc_tcb: i32,
-    pub(crate) sc_badge: u64,
-    pub(crate) sc_sporadic: bool,
-    pub(crate) sc_max_refills: u8,
-    pub(crate) sc_consumed: u64,
-    pub(crate) sc_ntfn: u64,
-    pub(crate) sc_refill: [(u64, u64); MAX_SC_REFILL],
-    pub(crate) sc_refill_n: u8,
-    /// Refill circular queue indices (seL4 scRefillHead/Tail) and max.
-    pub(crate) sc_refill_head: u8,
-    pub(crate) sc_refill_tail: u8,
-    pub(crate) sc_refill_max: u8,
+    pub(crate) sc: ScState,
     pub(crate) frame_refs: u32,
     pub(crate) frame_size: u64,
     /// true when this object backs device memory (MMIO) rather than RAM
     /// (seL4: Frame retyped from a device untyped; never zeroed, never freed).
     pub(crate) is_device: bool,
-    pub(crate) reply_to: i32,
-    pub(crate) reply_seq: u64,
-    pub(crate) reply_can_grant: bool,
-    /// seL4 reply chain links (`replyPrev` / `replyNext` Reply object ids).
-    pub(crate) reply_prev: u64,
-    pub(crate) reply_next: u64,
+    pub(crate) reply: ReplyState,
     pub(crate) cnode: crate::cap::CapTable,
-    pub(crate) badge: u64,
-    /// Notification: bound SchedContext object id.
-    pub(crate) ntfn_sc: u64,
-    /// Notification: seL4 NtfnState (0=Idle,1=Waiting,2=Active) and wait queue.
-    pub(crate) ntfn_state: u8,
-    pub(crate) ntfn_q: crate::sched::WaitQ,
+    /// Per-type object state (split out of the Entry union).
+    pub(crate) ntfn: NtfnState,
+    pub(crate) ep: EpState,
+    pub(crate) vs: VsState,
     /// ASID pool: base ASID and allocation bitmap.
     pub(crate) asid_base: u64,
     pub(crate) asid_used: u64,
@@ -108,17 +168,6 @@ pub(crate) struct Entry {
     pub(crate) iopt_ios: u64,
     pub(crate) iopt_level: i8,
     pub(crate) vcpu_tcb: u64,
-    pub(crate) reply_sc: u64,
-    pub(crate) sc_core: u64,
-    /// TCB debug name (`seL4_DebugNameThread`).
-    /// Endpoint object state: send/receive wait queues live in the object
-    /// entry itself (no heap-allocated side table).
-    pub(crate) ep_q: crate::sched::Endpoint,
-    /// VSpace object state (seL4 vspace_t): TLB generation, canonical PCID and
-    /// per-core TLB bitmap live in the object entry, not a side table.
-    pub(crate) vs_gen: u32,
-    pub(crate) vs_pcid: u16,
-    pub(crate) vs_tlbbitmap: u64,
 }
 
 /// Fault record stored in a TCB (seL4 `seL4_Fault_t` + lookup failure).
@@ -148,16 +197,12 @@ pub(crate) const DEAD: Entry = Entry {
     live: false, ty: ObjType::Endpoint, frame: 0, mmio_base: 0, mmio_len: 0,
     pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
     untyped_parent: 0, untyped_children: 0,
-    sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_badge: 0, sc_sporadic: false,
-    sc_max_refills: 0, sc_consumed: 0, sc_ntfn: 0, sc_refill: [(0, 0); MAX_SC_REFILL], sc_refill_n: 0, sc_refill_head: 0, sc_refill_tail: 0, sc_refill_max: 0,
-    frame_refs: 0, frame_size: 0, is_device: false, reply_to: -1, reply_seq: 0,
-    reply_can_grant: false, reply_prev: 0, reply_next: 0, cnode: crate::cap::CapTable::new(), badge: 0, ntfn_sc: 0,
-    ntfn_state: 0, ntfn_q: crate::sched::WaitQ::new(),
+    sc: ScState::new(),
+    frame_refs: 0, frame_size: 0, is_device: false, reply: ReplyState::new(), cnode: crate::cap::CapTable::new(),
+    ntfn: NtfnState::new(), ep: EpState::new(), vs: VsState::new(),
     asid_base: 0, asid_used: 0, irq_active: false, irq_ioapic: 255, irq_pin: 255, irq_trigger: false, irq_bus: 0, irq_dev: 0, irq_func: 0, irq_handle: 0,
     ept_parent: 0, ept_gpa: 0,
-    pt_parent_vspace: 0, pt_mapped_addr: 0, iopt_ios: 0, iopt_level: -1, vcpu_tcb: 0, reply_sc: 0, sc_core: 0,
-    ep_q: crate::sched::Endpoint::new(),
-    vs_gen: 0, vs_pcid: 0, vs_tlbbitmap: 0,
+    pt_parent_vspace: 0, pt_mapped_addr: 0, iopt_ios: 0, iopt_level: -1, vcpu_tcb: 0,
 };
 
 /// Paged/chunked object table (seL4 keeps objects inside untyped memory; the
@@ -296,8 +341,7 @@ fn new_entry(ty: ObjType) -> Entry {
     e.waiter = -1;
     e.bound_tcb = -1;
     e.irq = 255;
-    e.sc_tcb = -1;
-    e.reply_to = -1;
+    e.reply.to = -1;
     e
 }
 
@@ -427,7 +471,7 @@ pub fn endpoint_index(id: u64) -> Option<usize> {
 
 pub fn endpoint_queue(id: u64) -> Option<&'static mut crate::sched::Endpoint> {
     match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Endpoint => Some(unsafe { &mut (*objs())[i].ep_q }),
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Endpoint => Some(unsafe { &mut (*objs())[i].ep.q }),
         _ => None,
     }
 }
@@ -435,14 +479,14 @@ pub fn endpoint_queue(id: u64) -> Option<&'static mut crate::sched::Endpoint> {
 pub fn endpoint_queue_by_index(i: usize) -> Option<&'static mut crate::sched::Endpoint> {
     if i >= objs().len() { return None; }
     if !(*objs())[i].live || (*objs())[i].ty != ObjType::Endpoint { return None; }
-    Some(unsafe { &mut (*objs())[i].ep_q })
+    Some(unsafe { &mut (*objs())[i].ep.q })
 }
 
 pub fn reply_obj_set(id: u64, caller: i32, seq: u64) -> bool {
     match idx(id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply => {
-            (*objs())[i].reply_to = caller;
-            (*objs())[i].reply_seq = seq;
+            (*objs())[i].reply.to = caller;
+            (*objs())[i].reply.seq = seq;
             true
         }
         _ => false,
@@ -453,21 +497,21 @@ pub fn reply_obj_set(id: u64, caller: i32, seq: u64) -> bool {
 pub fn reply_obj_set_grant(id: u64, can_grant: bool) {
     if let Some(i) = idx(id) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply {
-            (*objs())[i].reply_can_grant = can_grant;
+            (*objs())[i].reply.can_grant = can_grant;
         }
     }
 }
 pub fn reply_obj_can_grant(id: u64) -> bool {
     match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply => (*objs())[i].reply_can_grant,
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply => (*objs())[i].reply.can_grant,
         _ => false,
     }
 }
 
 pub fn reply_obj_info(id: u64) -> Option<(i32, u64)> {
     match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply && (*objs())[i].reply_to >= 0 => {
-            Some(((*objs())[i].reply_to, (*objs())[i].reply_seq))
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply && (*objs())[i].reply.to >= 0 => {
+            Some(((*objs())[i].reply.to, (*objs())[i].reply.seq))
         }
         _ => None,
     }
@@ -568,8 +612,8 @@ pub fn reply_chain_push(prev: u64, new: u64) -> bool {
     let (mi, ni) = match (idx(prev), idx(new)) { (Some(a), Some(b)) => (a, b), _ => return false };
     if !(*objs())[mi].live || (*objs())[mi].ty != ObjType::Reply { return false; }
     if !(*objs())[ni].live || (*objs())[ni].ty != ObjType::Reply { return false; }
-    (*objs())[mi].reply_next = new;
-    (*objs())[ni].reply_prev = prev;
+    (*objs())[mi].reply.next = new;
+    (*objs())[ni].reply.prev = prev;
     true
 }
 
@@ -577,23 +621,23 @@ pub fn reply_chain_push(prev: u64, new: u64) -> bool {
 pub fn reply_chain_break(id: u64) {
     let i = match idx(id) { Some(i) => i, None => return };
     if !(*objs())[i].live || (*objs())[i].ty != ObjType::Reply { return; }
-    let prev = (*objs())[i].reply_prev;
-    let next = (*objs())[i].reply_next;
+    let prev = (*objs())[i].reply.prev;
+    let next = (*objs())[i].reply.next;
     if prev != 0 {
-        if let Some(pi) = idx(prev) { if (*objs())[pi].live && (*objs())[pi].ty == ObjType::Reply { (*objs())[pi].reply_next = 0; } }
+        if let Some(pi) = idx(prev) { if (*objs())[pi].live && (*objs())[pi].ty == ObjType::Reply { (*objs())[pi].reply.next = 0; } }
     }
     if next != 0 {
-        if let Some(ni) = idx(next) { if (*objs())[ni].live && (*objs())[ni].ty == ObjType::Reply { (*objs())[ni].reply_prev = 0; } }
+        if let Some(ni) = idx(next) { if (*objs())[ni].live && (*objs())[ni].ty == ObjType::Reply { (*objs())[ni].reply.prev = 0; } }
     }
-    (*objs())[i].reply_prev = 0;
-    (*objs())[i].reply_next = 0;
+    (*objs())[i].reply.prev = 0;
+    (*objs())[i].reply.next = 0;
 }
 
 /// seL4 `reply_pop`: remove the head reply of a chain and return the next link.
 pub fn reply_chain_pop(id: u64) -> u64 {
     let i = match idx(id) { Some(i) => i, None => return 0 };
     if !(*objs())[i].live || (*objs())[i].ty != ObjType::Reply { return 0; }
-    let next = (*objs())[i].reply_next;
+    let next = (*objs())[i].reply.next;
     reply_chain_break(id);
     next
 }

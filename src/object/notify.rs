@@ -14,7 +14,7 @@ pub const NTFN_ACTIVE: u8 = 2;
 pub fn notify_signal(id: u64, badge: u64) -> bool {
     let _l = NOTIFY_LOCK.lock();
     let e = match entry(id) { Some(e) if e.ty == ObjType::Notification => e, _ => return false };
-    match e.ntfn_state {
+    match e.ntfn.state {
         NTFN_IDLE => {
             let tcb = e.bound_tcb;
             if tcb >= 0 {
@@ -22,22 +22,22 @@ pub fn notify_signal(id: u64, badge: u64) -> bool {
                     return true;
                 }
             }
-            e.ntfn_state = NTFN_ACTIVE;
-            e.badge = badge;
+            e.ntfn.state = NTFN_ACTIVE;
+            e.ntfn.badge = badge;
             true
         }
         NTFN_WAITING => {
-            if let Some(tid) = e.ntfn_q.pop() {
+            if let Some(tid) = e.ntfn.q.pop() {
                 crate::sched::clear_queue_slot_pub(tid, false);
                 crate::sched::notification_deliver_wake(tid, id, badge);
-                if e.ntfn_q.head() == 0 { e.ntfn_state = NTFN_IDLE; }
+                if e.ntfn.q.head() == 0 { e.ntfn.state = NTFN_IDLE; }
                 return true;
             }
-            e.ntfn_state = NTFN_IDLE;
+            e.ntfn.state = NTFN_IDLE;
             true
         }
         NTFN_ACTIVE => {
-            e.badge |= badge;
+            e.ntfn.badge |= badge;
             true
         }
         _ => false,
@@ -48,24 +48,24 @@ pub fn notify_signal(id: u64, badge: u64) -> bool {
 pub fn notification_bound_take(id: u64) -> Option<(i32, u64)> {
     let _l = NOTIFY_LOCK.lock();
     let e = entry(id)?;
-    if e.ty != ObjType::Notification || e.ntfn_state != NTFN_ACTIVE { return None; }
-    let b = e.badge;
-    e.badge = 0;
-    e.ntfn_state = NTFN_IDLE;
+    if e.ty != ObjType::Notification || e.ntfn.state != NTFN_ACTIVE { return None; }
+    let b = e.ntfn.badge;
+    e.ntfn.badge = 0;
+    e.ntfn.state = NTFN_IDLE;
     Some((e.bound_tcb, b))
 }
 
 pub fn notification_state(id: u64) -> u8 {
     let _l = NOTIFY_LOCK.lock();
-    entry(id).map(|e| e.ntfn_state).unwrap_or(0)
+    entry(id).map(|e| e.ntfn.state).unwrap_or(0)
 }
 
 pub fn notification_set_waiting(id: u64, tid: usize) {
     let _l = NOTIFY_LOCK.lock();
     if let Some(e) = entry(id) {
         if e.ty == ObjType::Notification {
-            e.ntfn_state = NTFN_WAITING;
-            e.ntfn_q.push(tid);
+            e.ntfn.state = NTFN_WAITING;
+            e.ntfn.q.push(tid);
         }
     }
 }
@@ -74,8 +74,8 @@ pub fn notification_remove_waiter(id: u64, tid: usize) {
     let _l = NOTIFY_LOCK.lock();
     if let Some(e) = entry(id) {
         if e.ty == ObjType::Notification {
-            e.ntfn_q.remove(tid);
-            if e.ntfn_q.head() == 0 && e.ntfn_state == NTFN_WAITING { e.ntfn_state = NTFN_IDLE; }
+            e.ntfn.q.remove(tid);
+            if e.ntfn.q.head() == 0 && e.ntfn.state == NTFN_WAITING { e.ntfn.state = NTFN_IDLE; }
         }
     }
 }
@@ -114,7 +114,7 @@ pub fn notification_unbind_tcb(notif_id: u64) {
 pub fn notification_has_waiters(notif_id: u64) -> bool {
     let _l = NOTIFY_LOCK.lock();
     match entry(notif_id) {
-        Some(e) if e.ty == ObjType::Notification => e.ntfn_q.head() != 0,
+        Some(e) if e.ty == ObjType::Notification => e.ntfn.q.head() != 0,
         _ => false,
     }
 }
@@ -130,14 +130,14 @@ pub fn notification_bound_tcb(notif_id: u64) -> i32 {
 pub fn notification_set_sc(notif_id: u64, sc: u64) {
     let _l = NOTIFY_LOCK.lock();
     if let Some(e) = entry(notif_id) {
-        if e.ty == ObjType::Notification { e.ntfn_sc = sc; }
+        if e.ty == ObjType::Notification { e.ntfn.sc = sc; }
     }
 }
 
 pub fn notification_sc(notif_id: u64) -> u64 {
     let _l = NOTIFY_LOCK.lock();
     match entry(notif_id) {
-        Some(e) if e.ty == ObjType::Notification => e.ntfn_sc,
+        Some(e) if e.ty == ObjType::Notification => e.ntfn.sc,
         _ => 0,
     }
 }
@@ -146,7 +146,7 @@ pub fn notification_sc(notif_id: u64) -> u64 {
 /// paths that are already called while NOTIFY_LOCK is held (notify_signal).
 pub fn notification_sc_unlocked(notif_id: u64) -> u64 {
     match entry(notif_id) {
-        Some(e) if e.ty == ObjType::Notification => e.ntfn_sc,
+        Some(e) if e.ty == ObjType::Notification => e.ntfn.sc,
         _ => 0,
     }
 }
@@ -156,10 +156,10 @@ pub fn notification_take_active(id: u64) -> Option<u64> {
     let _l = NOTIFY_LOCK.lock();
     let e = entry(id)?;
     if e.ty != ObjType::Notification { return None; }
-    if e.ntfn_state != NTFN_ACTIVE { return None; }
-    let b = e.badge;
-    e.badge = 0;
-    e.ntfn_state = NTFN_IDLE;
+    if e.ntfn.state != NTFN_ACTIVE { return None; }
+    let b = e.ntfn.badge;
+    e.ntfn.badge = 0;
+    e.ntfn.state = NTFN_IDLE;
     Some(b)
 }
 

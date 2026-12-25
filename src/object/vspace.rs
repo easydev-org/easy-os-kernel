@@ -33,7 +33,7 @@ fn vspace_entry(root: u64) -> Option<usize> {
 
 pub fn vspace_tlb_gen(root: u64) -> u32 {
     let _l = VSPACE_LOCK.lock();
-    match vspace_entry(root) { Some(i) => unsafe { (*objs())[i].vs_gen }, None => 0 }
+    match vspace_entry(root) { Some(i) => unsafe { (*objs())[i].vs.gen }, None => 0 }
 }
 
 /// The canonical PCID for a VSpace root (allocated lazily, monotonic, never
@@ -41,10 +41,10 @@ pub fn vspace_tlb_gen(root: u64) -> u32 {
 pub fn vspace_pcid(root: u64) -> u16 {
     let _l = VSPACE_LOCK.lock();
     if let Some(i) = vspace_entry(root) {
-        let p = unsafe { (*objs())[i].vs_pcid };
+        let p = unsafe { (*objs())[i].vs.pcid };
         if p != 0 { return p; }
         let p = crate::sched::alloc_pcid();
-        unsafe { (*objs())[i].vs_pcid = p; }
+        unsafe { (*objs())[i].vs.pcid = p; }
         return p;
     }
     crate::sched::alloc_pcid()
@@ -57,7 +57,7 @@ pub fn forget_vspace(_root: u64) {}
 pub fn bump_vspace_tlb(root: u64) {
     let _l = VSPACE_LOCK.lock();
     if let Some(i) = vspace_entry(root) {
-        unsafe { (*objs())[i].vs_gen = (*objs())[i].vs_gen.wrapping_add(1); }
+        unsafe { (*objs())[i].vs.gen = (*objs())[i].vs.gen.wrapping_add(1); }
     }
 }
 
@@ -69,11 +69,11 @@ pub fn vspace_switch_in(root: u64, core: usize) -> u16 {
     let bit = 1u64 << (core & 63);
     if let Some(i) = vspace_entry(root) {
         unsafe {
-            (*objs())[i].vs_tlbbitmap |= bit;
-            let p = (*objs())[i].vs_pcid;
+            (*objs())[i].vs.tlbbitmap |= bit;
+            let p = (*objs())[i].vs.pcid;
             if p != 0 { return p; }
             let p = crate::sched::alloc_pcid();
-            (*objs())[i].vs_pcid = p;
+            (*objs())[i].vs.pcid = p;
             return p;
         }
     }
@@ -86,14 +86,14 @@ pub fn vspace_switch_out(root: u64, core: usize) {
     let _l = VSPACE_LOCK.lock();
     let bit = 1u64 << (core & 63);
     if let Some(i) = vspace_entry(root) {
-        unsafe { (*objs())[i].vs_tlbbitmap &= !bit; }
+        unsafe { (*objs())[i].vs.tlbbitmap &= !bit; }
     }
 }
 
 /// Current TLB-bitmap mask for VSpace `root` (cores with it loaded).
 pub fn vspace_tlbbitmap(root: u64) -> u64 {
     let _l = VSPACE_LOCK.lock();
-    match vspace_entry(root) { Some(i) => unsafe { (*objs())[i].vs_tlbbitmap }, None => 0 }
+    match vspace_entry(root) { Some(i) => unsafe { (*objs())[i].vs.tlbbitmap }, None => 0 }
 }
 
 #[inline]

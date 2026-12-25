@@ -21,8 +21,6 @@ fn init_entry(ty: ObjType, frame: u64, len: u64, from_untyped: bool) -> Entry {
     e.waiter = -1;
     e.bound_tcb = -1;
     e.irq = 255;
-    e.sc_tcb = -1;
-    e.reply_to = -1;
     e
 }
 

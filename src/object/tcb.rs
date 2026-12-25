@@ -329,25 +329,25 @@ pub fn sc_configure_refills(sc_id: u64, budget: u64, period: u64, max_refills: u
             let e = &mut (*objs())[i];
             // seL4 round-robin: budget == period is stored as period 0.
             let period = if period != 0 && budget == period { 0 } else { period };
-            e.sc_budget = budget;
-            e.sc_period = period;
+            e.sc.budget = budget;
+            e.sc.period = period;
             let cap = (max_refills.max(2) as usize).min(MAX_SC_REFILL);
-            e.sc_max_refills = cap as u8;
-            e.sc_refill_max = cap as u8;
+            e.sc.max_refills = cap as u8;
+            e.sc.refill_max = cap as u8;
             // seL4 refill_new: head = tail = 0; head = { now, budget };
             // round-robin (period == 0) appends an empty accounting tail.
             let now = crate::clock::now();
-            for k in 0..MAX_SC_REFILL { e.sc_refill[k] = (0, 0); }
-            e.sc_refill[0] = (now, budget);
+            for k in 0..MAX_SC_REFILL { e.sc.refill[k] = (0, 0); }
+            e.sc.refill[0] = (now, budget);
             if period == 0 && cap >= 2 {
-                e.sc_refill[1] = (now, 0);
-                e.sc_refill_head = 0;
-                e.sc_refill_tail = 1;
-                e.sc_refill_n = 2;
+                e.sc.refill[1] = (now, 0);
+                e.sc.refill_head = 0;
+                e.sc.refill_tail = 1;
+                e.sc.refill_n = 2;
             } else {
-                e.sc_refill_head = 0;
-                e.sc_refill_tail = 0;
-                e.sc_refill_n = 1;
+                e.sc.refill_head = 0;
+                e.sc.refill_tail = 0;
+                e.sc.refill_n = 1;
             }
             true
         }
@@ -363,7 +363,7 @@ pub fn sc_configure(sc_id: u64, budget: u64, period: u64) -> bool {
 pub fn sc_refill_times(sc_id: u64) -> Option<([(u64, u64); MAX_SC_REFILL], usize)> {
     match idx(sc_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext =>
-            Some(((*objs())[i].sc_refill, (*objs())[i].sc_refill_n as usize)),
+            Some(((*objs())[i].sc.refill, (*objs())[i].sc.refill_n as usize)),
         _ => None,
     }
 }
@@ -372,12 +372,12 @@ pub fn sc_add_refill(sc_id: u64, budget: u64, period: u64) -> bool {
     if budget == 0 || period == 0 { return false; }
     match idx(sc_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext
-            && (*objs())[i].sc_tcb < 0 =>
+            && (*objs())[i].sc.tcb < 0 =>
         {
-            let n = (*objs())[i].sc_refill_n as usize;
+            let n = (*objs())[i].sc.refill_n as usize;
             if n == 0 || n >= MAX_SC_REFILL { return false; }
-            (*objs())[i].sc_refill[n] = (budget, period);
-            (*objs())[i].sc_refill_n = (n + 1) as u8;
+            (*objs())[i].sc.refill[n] = (budget, period);
+            (*objs())[i].sc.refill_n = (n + 1) as u8;
             true
         }
         _ => false,
@@ -387,7 +387,7 @@ pub fn sc_add_refill(sc_id: u64, budget: u64, period: u64) -> bool {
 pub fn sc_refills(sc_id: u64) -> Option<([(u64, u64); MAX_SC_REFILL], usize)> {
     match idx(sc_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
-            Some(((*objs())[i].sc_refill, (*objs())[i].sc_refill_n as usize))
+            Some(((*objs())[i].sc.refill, (*objs())[i].sc.refill_n as usize))
         }
         _ => None,
     }
@@ -401,38 +401,38 @@ pub fn sc_refills(sc_id: u64) -> Option<([(u64, u64); MAX_SC_REFILL], usize)> {
 fn refill_next(max: usize, idx: usize) -> usize { if idx + 1 >= max { 0 } else { idx + 1 } }
 
 fn refill_index(e: &Entry, idx: usize) -> (u64, u64) {
-    if idx < MAX_SC_REFILL { e.sc_refill[idx] } else { (0, 0) }
+    if idx < MAX_SC_REFILL { e.sc.refill[idx] } else { (0, 0) }
 }
 
 fn refill_size(e: &Entry) -> usize {
-    let (h, t, m) = (e.sc_refill_head as usize, e.sc_refill_tail as usize, e.sc_refill_max as usize);
+    let (h, t, m) = (e.sc.refill_head as usize, e.sc.refill_tail as usize, e.sc.refill_max as usize);
     if m == 0 { return 0; }
     if h <= t { t - h + 1 } else { t + 1 + (m - h) }
 }
 
-fn refill_head_val(e: &Entry) -> (u64, u64) { refill_index(e, e.sc_refill_head as usize) }
-fn refill_tail_val(e: &Entry) -> (u64, u64) { refill_index(e, e.sc_refill_tail as usize) }
+fn refill_head_val(e: &Entry) -> (u64, u64) { refill_index(e, e.sc.refill_head as usize) }
+fn refill_tail_val(e: &Entry) -> (u64, u64) { refill_index(e, e.sc.refill_tail as usize) }
 
 fn refill_set(e: &mut Entry, idx: usize, v: (u64, u64)) {
-    if idx < MAX_SC_REFILL { e.sc_refill[idx] = v; }
+    if idx < MAX_SC_REFILL { e.sc.refill[idx] = v; }
 }
 
 fn refill_add_tail(e: &mut Entry, v: (u64, u64)) {
-    let m = e.sc_refill_max as usize;
+    let m = e.sc.refill_max as usize;
     if m == 0 { return; }
-    let nt = refill_next(m, e.sc_refill_tail as usize);
-    e.sc_refill_tail = nt as u8;
+    let nt = refill_next(m, e.sc.refill_tail as usize);
+    e.sc.refill_tail = nt as u8;
     refill_set(e, nt, v);
     let sz = refill_size(e);
-    e.sc_refill_n = sz as u8;
+    e.sc.refill_n = sz as u8;
 }
 
 fn refill_pop_head(e: &mut Entry) -> (u64, u64) {
-    let m = e.sc_refill_max as usize;
+    let m = e.sc.refill_max as usize;
     let v = refill_head_val(e);
-    e.sc_refill_head = refill_next(m, e.sc_refill_head as usize) as u8;
+    e.sc.refill_head = refill_next(m, e.sc.refill_head as usize) as u8;
     let sz = refill_size(e);
-    e.sc_refill_n = sz as u8;
+    e.sc.refill_n = sz as u8;
     v
 }
 
@@ -441,7 +441,7 @@ pub fn sc_refill_head(sc_id: u64) -> Option<(u64, u64)> {
     match idx(sc_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
             let e = &(*objs())[i];
-            if e.sc_refill_max == 0 { None } else { Some(refill_head_val(e)) }
+            if e.sc.refill_max == 0 { None } else { Some(refill_head_val(e)) }
         }
         _ => None,
     }
@@ -454,10 +454,10 @@ pub fn sc_refill_advance(sc_id: u64, now: u64) -> Option<(u64, u64)> {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
             unsafe {
                 let e = &mut (*objs())[i];
-                if e.sc_refill_max == 0 { return None; }
+                if e.sc.refill_max == 0 { return None; }
                 // Round-robin (period 0): the head refill is always available;
                 // the empty tail only accounts for used time.
-                if e.sc_period == 0 {
+                if e.sc.period == 0 {
                     return Some(refill_head_val(e));
                 }
                 let mut guard = 0;
@@ -465,7 +465,7 @@ pub fn sc_refill_advance(sc_id: u64, now: u64) -> Option<(u64, u64)> {
                     let h = refill_head_val(e);
                     if h.0 > now { break; }
                     // Advance to the next refill when the next one is due.
-                    let next_idx = refill_next(e.sc_refill_max as usize, e.sc_refill_head as usize);
+                    let next_idx = refill_next(e.sc.refill_max as usize, e.sc.refill_head as usize);
                     let next = refill_index(e, next_idx);
                     if next.0 <= now {
                         let _ = refill_pop_head(e);
@@ -473,7 +473,7 @@ pub fn sc_refill_advance(sc_id: u64, now: u64) -> Option<(u64, u64)> {
                     guard += 1;
                 }
                 let h = refill_head_val(e);
-                if h.0 < now && e.sc_period != 0 {
+                if h.0 < now && e.sc.period != 0 {
                     // keep head activation in the past/now window
                 }
                 Some(h)
@@ -486,7 +486,7 @@ pub fn sc_refill_advance(sc_id: u64, now: u64) -> Option<(u64, u64)> {
 /// Period of the SC (0 = round-robin).
 pub fn sc_sporadic_period(sc_id: u64) -> u64 {
     match idx(sc_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].sc_period,
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].sc.period,
         _ => 0,
     }
 }
@@ -497,10 +497,10 @@ pub fn sc_thread_pickable(sc_id: u64, now: u64) -> bool {
     match idx(sc_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
             let e = &(*objs())[i];
-            if e.sc_refill_max == 0 { return false; }
+            if e.sc.refill_max == 0 { return false; }
             let h = refill_head_val(e);
             // Round-robin (period == 0) is always ready with its head budget.
-            if e.sc_period == 0 { return h.1 > 0 || e.sc_budget > 0; }
+            if e.sc.period == 0 { return h.1 > 0 || e.sc.budget > 0; }
             h.0 <= now && h.1 > 0
         }
         _ => true,
@@ -512,7 +512,7 @@ pub fn sc_refill_ready(sc_id: u64, now: u64) -> bool {
     match idx(sc_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
             let e = &(*objs())[i];
-            if e.sc_refill_max == 0 { return false; }
+            if e.sc.refill_max == 0 { return false; }
             let h = refill_head_val(e);
             h.0 <= now
         }
@@ -525,7 +525,7 @@ pub fn sc_refill_sufficient(sc_id: u64) -> bool {
     match idx(sc_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
             let e = &(*objs())[i];
-            if e.sc_refill_max == 0 { return false; }
+            if e.sc.refill_max == 0 { return false; }
             let h = refill_head_val(e);
             h.1 >= 1
         }
@@ -540,18 +540,18 @@ pub fn sc_refill_unblock(sc_id: u64, now: u64) {
         if !(*objs())[i].live || (*objs())[i].ty != ObjType::SchedContext { return; }
         unsafe {
             let e = &mut (*objs())[i];
-            if e.sc_period == 0 || e.sc_refill_max == 0 { return; }
+            if e.sc.period == 0 || e.sc.refill_max == 0 { return; }
             let h = refill_head_val(e);
             if h.0 <= now {
-                refill_set(e, e.sc_refill_head as usize, (now, h.1));
+                refill_set(e, e.sc.refill_head as usize, (now, h.1));
                 while refill_size(e) > 1 {
                     let head = refill_head_val(e);
-                    let next_idx = refill_next(e.sc_refill_max as usize, e.sc_refill_head as usize);
+                    let next_idx = refill_next(e.sc.refill_max as usize, e.sc.refill_head as usize);
                     let next = refill_index(e, next_idx);
                     if next.0 <= head.0 + head.1 {
                         let old = refill_pop_head(e);
                         let nh = refill_head_val(e);
-                        refill_set(e, e.sc_refill_head as usize, (old.0, old.1 + nh.1));
+                        refill_set(e, e.sc.refill_head as usize, (old.0, old.1 + nh.1));
                     } else { break; }
                 }
             }
@@ -564,34 +564,34 @@ pub fn sc_refill_unblock(sc_id: u64, now: u64) {
 /// one refill, then remainder scheduled one period in the future).
 pub fn sc_refill_update(sc_id: u64, budget: u64, period: u64, max_refills: u8, now: u64) -> bool {
     match idx(sc_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext && (*objs())[i].sc_refill_max > 0 => {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext && (*objs())[i].sc.refill_max > 0 => {
             unsafe {
                 let e = &mut (*objs())[i];
                 let cap = (max_refills.max(2) as usize).min(MAX_SC_REFILL);
                 let mut head = refill_head_val(e);
-                e.sc_budget = budget;
-                e.sc_period = period;
-                e.sc_max_refills = cap as u8;
-                e.sc_refill_max = cap as u8;
-                e.sc_refill_head = 0;
-                e.sc_refill_tail = 0;
-                e.sc_refill_n = 1;
-                for k in 0..MAX_SC_REFILL { if k != 0 { e.sc_refill[k] = (0, 0); } }
+                e.sc.budget = budget;
+                e.sc.period = period;
+                e.sc.max_refills = cap as u8;
+                e.sc.refill_max = cap as u8;
+                e.sc.refill_head = 0;
+                e.sc.refill_tail = 0;
+                e.sc.refill_n = 1;
+                for k in 0..MAX_SC_REFILL { if k != 0 { e.sc.refill[k] = (0, 0); } }
                 if head.0 <= now { head.0 = now; }
                 if head.1 >= budget {
                     head.1 = budget;
-                    e.sc_refill[0] = head;
+                    e.sc.refill[0] = head;
                     if period == 0 && cap >= 2 {
-                        e.sc_refill[1] = (head.0, 0);
-                        e.sc_refill_tail = 1;
-                        e.sc_refill_n = 2;
+                        e.sc.refill[1] = (head.0, 0);
+                        e.sc.refill_tail = 1;
+                        e.sc.refill_n = 2;
                     }
                 } else {
-                    e.sc_refill[0] = head;
+                    e.sc.refill[0] = head;
                     let rest = (head.0.saturating_add(period), budget - head.1);
-                    e.sc_refill_tail = 1;
-                    e.sc_refill[1] = rest;
-                    e.sc_refill_n = 2;
+                    e.sc.refill_tail = 1;
+                    e.sc.refill[1] = rest;
+                    e.sc.refill_n = 2;
                 }
                 true
             }
@@ -609,20 +609,20 @@ pub fn sc_refill_charge(sc_id: u64, usage: u64, now: u64, min_budget: u64) -> bo
     if !(*objs())[i].live || (*objs())[i].ty != ObjType::SchedContext { return false; }
     unsafe {
         let e = &mut (*objs())[i];
-        if e.sc_refill_max == 0 { return false; }
-        if e.sc_period == 0 {
+        if e.sc.refill_max == 0 { return false; }
+        if e.sc.period == 0 {
             // Round-robin: consume from the head; the empty tail accounts for
             // used time in seL4; when the head reaches MIN_BUDGET the head and
             // tail swap (always-ready refill replenished).
             let h = refill_head_val(e);
             let amt = h.1.saturating_sub(usage);
-            refill_set(e, e.sc_refill_head as usize, (h.0, amt));
+            refill_set(e, e.sc.refill_head as usize, (h.0, amt));
             if amt < min_budget {
-                refill_set(e, e.sc_refill_head as usize, (h.0, h.1.max(1)));
+                refill_set(e, e.sc.refill_head as usize, (h.0, h.1.max(1)));
             }
             return true;
         }
-        let m = e.sc_refill_max as usize;
+        let m = e.sc.refill_max as usize;
         let mut left = usage;
         // handle_overrun: fully consume heads while usage covers the head.
         let mut guard = 0;
@@ -635,19 +635,19 @@ pub fn sc_refill_charge(sc_id: u64, usage: u64, now: u64, min_budget: u64) -> bo
                 break;
             }
             if refill_size(e) == 1 {
-                refill_set(e, 0, (h.0.saturating_add(e.sc_period), h.1));
+                refill_set(e, 0, (h.0.saturating_add(e.sc.period), h.1));
                 left = left.saturating_sub(h.1);
                 break;
             }
             let old = refill_pop_head(e);
             left = left.saturating_sub(old.1);
             // schedule_used(old with rTime + period)
-            schedule_used(e, (old.0.saturating_add(e.sc_period), old.1));
+            schedule_used(e, (old.0.saturating_add(e.sc.period), old.1));
         }
         let h = refill_head_val(e);
         if left > 0 && h.1 > left {
-            let used = (h.0.saturating_add(e.sc_period), left);
-            refill_set(e, e.sc_refill_head as usize, (h.0.saturating_add(left), h.1 - left));
+            let used = (h.0.saturating_add(e.sc.period), left);
+            refill_set(e, e.sc.refill_head as usize, (h.0.saturating_add(left), h.1 - left));
             schedule_used(e, used);
         }
         // Ensure head has at least min_budget by merging non-overlapping next.
@@ -656,7 +656,7 @@ pub fn sc_refill_charge(sc_id: u64, usage: u64, now: u64, min_budget: u64) -> bo
             if h.1 >= min_budget { break; }
             let old = refill_pop_head(e);
             let nh = refill_head_val(e);
-            refill_set(e, e.sc_refill_head as usize, (nh.0.saturating_sub(old.1), nh.1 + old.1));
+            refill_set(e, e.sc.refill_head as usize, (nh.0.saturating_sub(old.1), nh.1 + old.1));
         }
         let _ = (m, now);
         true
@@ -664,17 +664,17 @@ pub fn sc_refill_charge(sc_id: u64, usage: u64, now: u64, min_budget: u64) -> bo
 }
 
 fn schedule_used(e: &mut Entry, new: (u64, u64)) {
-    let m = e.sc_refill_max as usize;
+    let m = e.sc.refill_max as usize;
     if m == 0 { return; }
     let tail = refill_tail_val(e);
     if tail.0.saturating_add(tail.1) >= new.0 {
         // Merge overlapping/adjacent refill into tail.
-        refill_set(e, e.sc_refill_tail as usize, (tail.0, tail.1 + new.1));
+        refill_set(e, e.sc.refill_tail as usize, (tail.0, tail.1 + new.1));
     } else if refill_size(e) < m {
         refill_add_tail(e, new);
     } else {
         // Delay existing tail to merge (keeps total budget).
-        refill_set(e, e.sc_refill_tail as usize, (new.0.saturating_sub(tail.1), tail.1 + new.1));
+        refill_set(e, e.sc.refill_tail as usize, (new.0.saturating_sub(tail.1), tail.1 + new.1));
     }
 }
 
@@ -690,9 +690,9 @@ pub fn sc_live(sc_id: u64) -> bool {
 pub fn sc_bind(sc_id: u64, tid: usize) -> bool {
     match idx(sc_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
-            let cur = (*objs())[i].sc_tcb;
+            let cur = (*objs())[i].sc.tcb;
             if cur >= 0 && cur as usize != tid { return false; }
-            (*objs())[i].sc_tcb = tid as i32;
+            (*objs())[i].sc.tcb = tid as i32;
             true
         }
         _ => false,
@@ -717,14 +717,14 @@ pub fn release_task_objects(tid: usize) {
         if !(*objs())[i].live { continue; }
         match (*objs())[i].ty {
             ObjType::SchedContext => {
-                if (*objs())[i].sc_tcb == t as i32 { (*objs())[i].sc_tcb = -1; }
+                if (*objs())[i].sc.tcb == t as i32 { (*objs())[i].sc.tcb = -1; }
             }
             ObjType::Notification => {
                 if (*objs())[i].bound_tcb == t as i32 { (*objs())[i].bound_tcb = -1; }
                 let _nl = NOTIFY_LOCK.lock();
-                (*objs())[i].ntfn_q.remove(tid);
-                if (*objs())[i].ntfn_q.head() == 0 && (*objs())[i].ntfn_state == NTFN_WAITING {
-                    (*objs())[i].ntfn_state = NTFN_IDLE;
+                (*objs())[i].ntfn.q.remove(tid);
+                if (*objs())[i].ntfn.q.head() == 0 && (*objs())[i].ntfn.state == NTFN_WAITING {
+                    (*objs())[i].ntfn.state = NTFN_IDLE;
                 }
             }
             _ => {}
@@ -737,8 +737,8 @@ pub fn release_task_objects(tid: usize) {
 pub fn sc_unbind_tcb_by_sc(sc_id: u64) {
     if let Some(i) = idx(sc_id) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext {
-            let t = (*objs())[i].sc_tcb;
-            (*objs())[i].sc_tcb = -1;
+            let t = (*objs())[i].sc.tcb;
+            (*objs())[i].sc.tcb = -1;
             if t >= 0 && (t as usize) < crate::sched::task_count() {
                 crate::sched::unbind_sc_from_task(t as usize);
             }
@@ -750,9 +750,9 @@ pub fn sc_unbind_task(tid: usize) -> u64 {
     if tid == 0 || tid >= crate::sched::task_count() { return 0; }
     for i in 0..objs().len() {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext
-            && (*objs())[i].sc_tcb == tid as i32
+            && (*objs())[i].sc.tcb == tid as i32
         {
-            (*objs())[i].sc_tcb = -1;
+            (*objs())[i].sc.tcb = -1;
             return OBJ_ID_BASE + (i as u64) + 1;
         }
     }
@@ -761,7 +761,7 @@ pub fn sc_unbind_task(tid: usize) -> u64 {
 
 pub fn sc_bound_task(sc_id: u64) -> i32 {
     match idx(sc_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].sc_tcb,
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].sc.tcb,
         _ => -1,
     }
 }
@@ -769,7 +769,7 @@ pub fn sc_bound_task(sc_id: u64) -> i32 {
 pub fn sc_config(sc_id: u64) -> Option<(u64, u64)> {
     match idx(sc_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
-            Some(((*objs())[i].sc_budget, (*objs())[i].sc_period))
+            Some(((*objs())[i].sc.budget, (*objs())[i].sc.period))
         }
         _ => None,
     }
@@ -777,46 +777,46 @@ pub fn sc_config(sc_id: u64) -> Option<(u64, u64)> {
 
 pub fn sc_badge(sc_id: u64) -> u64 {
     match idx(sc_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].sc_badge,
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].sc.badge,
         _ => 0,
     }
 }
 
 pub fn sc_set_badge(sc_id: u64, b: u64) {
     if let Some(i) = idx(sc_id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext { (*objs())[i].sc_badge = b; }
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext { (*objs())[i].sc.badge = b; }
     }
 }
 
 pub fn sc_sporadic(sc_id: u64) -> bool {
     match idx(sc_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].sc_sporadic,
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].sc.sporadic,
         _ => false,
     }
 }
 
 pub fn sc_set_sporadic(sc_id: u64, v: bool) {
     if let Some(i) = idx(sc_id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext { (*objs())[i].sc_sporadic = v; }
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext { (*objs())[i].sc.sporadic = v; }
     }
 }
 
 pub fn sc_max_refills(sc_id: u64) -> u8 {
     match idx(sc_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].sc_max_refills,
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].sc.max_refills,
         _ => 0,
     }
 }
 
 pub fn sc_set_max_refills(sc_id: u64, n: u8) {
     if let Some(i) = idx(sc_id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext { (*objs())[i].sc_max_refills = n; }
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext { (*objs())[i].sc.max_refills = n; }
     }
 }
 
 pub fn sc_consumed(sc_id: u64) -> u64 {
     match idx(sc_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].sc_consumed,
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].sc.consumed,
         _ => 0,
     }
 }
@@ -824,8 +824,8 @@ pub fn sc_consumed(sc_id: u64) -> u64 {
 pub fn sc_take_consumed(sc_id: u64) -> u64 {
     match idx(sc_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
-            let c = (*objs())[i].sc_consumed;
-            (*objs())[i].sc_consumed = 0;
+            let c = (*objs())[i].sc.consumed;
+            (*objs())[i].sc.consumed = 0;
             c
         }
         _ => 0,
@@ -835,7 +835,7 @@ pub fn sc_take_consumed(sc_id: u64) -> u64 {
 pub fn sc_charge_consumed(sc_id: u64, n: u64) {
     if let Some(i) = idx(sc_id) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext {
-            (*objs())[i].sc_consumed += n;
+            (*objs())[i].sc.consumed += n;
         }
     }
 }
@@ -844,21 +844,21 @@ pub fn sc_charge_consumed(sc_id: u64, n: u64) {
 pub fn sc_bind_ntfn(sc_id: u64, ntfn_id: u64) -> bool {
     let si = match idx(sc_id) { Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => i, _ => return false };
     let ni = match idx(ntfn_id) { Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Notification => i, _ => return false };
-    if (*objs())[si].sc_tcb >= 0 || (*objs())[si].sc_ntfn != 0 { return false; }
-    if (*objs())[ni].ntfn_sc != 0 { return false; }
-    (*objs())[ni].ntfn_sc = sc_id;
-    (*objs())[si].sc_ntfn = ntfn_id;
+    if (*objs())[si].sc.tcb >= 0 || (*objs())[si].sc.ntfn != 0 { return false; }
+    if (*objs())[ni].ntfn.sc != 0 { return false; }
+    (*objs())[ni].ntfn.sc = sc_id;
+    (*objs())[si].sc.ntfn = ntfn_id;
     true
 }
 
 pub fn sc_unbind_ntfn(sc_id: u64) {
     if let Some(i) = idx(sc_id) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext {
-            let ntfn = (*objs())[i].sc_ntfn;
-            (*objs())[i].sc_ntfn = 0;
+            let ntfn = (*objs())[i].sc.ntfn;
+            (*objs())[i].sc.ntfn = 0;
             if let Some(k) = idx(ntfn) {
-                if (*objs())[k].live && (*objs())[k].ty == ObjType::Notification && (*objs())[k].ntfn_sc == sc_id {
-                    (*objs())[k].ntfn_sc = 0;
+                if (*objs())[k].live && (*objs())[k].ty == ObjType::Notification && (*objs())[k].ntfn.sc == sc_id {
+                    (*objs())[k].ntfn.sc = 0;
                 }
             }
         }
@@ -867,7 +867,7 @@ pub fn sc_unbind_ntfn(sc_id: u64) {
 
 pub fn sc_ntfn(sc_id: u64) -> u64 {
     match idx(sc_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].sc_ntfn,
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].sc.ntfn,
         _ => 0,
     }
 }
@@ -890,7 +890,7 @@ fn take_slot_obj(ty: ObjType) -> Option<u64> {
     let mut e = DEAD;
     e.live = true; e.ty = ty;
     e.waiter = -1; e.bound_tcb = -1; e.irq = 255;
-    e.sc_tcb = -1; e.reply_to = -1;
+    e.sc.tcb = -1; e.reply.to = -1;
     (*objs())[i] = e;
     Some(OBJ_ID_BASE + (i as u64) + 1)
 }
@@ -1278,8 +1278,8 @@ pub fn tcb_clear_ipc_state(tcb_id: u64) {
 pub fn sc_unbind_replies(sc_id: u64) {
     for i in 0..objs().len() {
         let e = &mut (*objs())[i];
-        if e.live && e.ty == ObjType::Reply && e.reply_sc == sc_id {
-            e.reply_sc = 0;
+        if e.live && e.ty == ObjType::Reply && e.reply.sc == sc_id {
+            e.reply.sc = 0;
         }
     }
 }
@@ -1317,13 +1317,13 @@ pub fn sc_update_refill_params(sc_id: u64, budget: u64, period: u64, max_refills
 pub fn sc_set_core(sc_id: u64, core: u64) {
     if let Some(i) = idx(sc_id) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext {
-            (*objs())[i].sc_core = core;
+            (*objs())[i].sc.core = core;
         }
     }
 }
 pub fn sc_core(sc_id: u64) -> u64 {
     match idx(sc_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].sc_core,
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].sc.core,
         _ => 0,
     }
 }
@@ -1335,11 +1335,11 @@ pub fn sc_released_for_tcb(sc_id: u64, tid: usize) -> bool {
     match idx(sc_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
             let e = &(*objs())[i];
-            if e.sc_refill_max == 0 { return false; }
+            if e.sc.refill_max == 0 { return false; }
             let h = refill_head_val(e);
             // seL4 sc_released: refill_ready (head rTime <= now) and sufficient
             // (head has at least MIN_BUDGET); round-robin is always ready.
-            if e.sc_period == 0 { h.1 > 0 || e.sc_budget > 0 } else { h.0 <= crate::clock::now() && h.1 > 0 }
+            if e.sc.period == 0 { h.1 > 0 || e.sc.budget > 0 } else { h.0 <= crate::clock::now() && h.1 > 0 }
         }
         _ => false,
     }
