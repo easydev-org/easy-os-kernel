@@ -310,3 +310,47 @@ convergence:
     has none.
 - Verified: x86_64 KVM 534/0, aarch64 TCG 430/0, riscv64 TCG 428/0; coreland
   QEMU `QEMU_INTEGRATION_PASS` (`CAPCHECK_OK` + `BIGSVC_OK`), CTest 2/2.
+
+## Update: seL4 object-model convergence batch 1 (2026-12-25)
+
+Kernel main `4ea965df` (with `39c95ff1`, `721d4054`, `581c6c0d`, `847450db`,
+`02900a30`, `620faa52`, `ee9aa8de`, `94fbf334`, `1d5e8b34`, `347c85af`,
+`827b88da`, `36f3dbce`, `69429f78`):
+
+- **`Cap` = seL4 16-byte `cap_t` tagged union** (two words, 5-bit `capType`
+  at bits 59..63; per-arch payload bitfields from `structures_64.bf` and the
+  x86/aarch64/riscv `structures.bf` files, verified against the generated
+  `bitfield_gen.py` accessors) plus a 16-byte `mdb_node_t`
+  (`prev/next/revocable/firstBadged`). `cte_t` = 32 bytes = `1 << SlotBits`
+  (compile-time asserted).
+- **CNode**: capability slots are the CNode's own untyped memory
+  (`init_in_place`, `2^(radix+SlotBits)` bytes); `CapTable::init` for
+  bootstrap CNodes charges exact 32 B/slot PMM frames. CNode revoke/delete
+  use the real MDB list (`cteInsert`, `cteMove`, `cteSwap`, `emptySlot`,
+  `isMDBParentOf`, `cteRevoke`, `isFinalCapability`, `sameRegionAs`,
+  `sameObjectAs`).
+- **TCB**: embedded `cte_t[16]` at offset 0 + `TcbObjectState` at
+  `TCB_OFFSET` (regs, TLS, FPU, entry/stack, space, prio/mcp/domain/flags,
+  fault/lookup fault, bound notification, SC, tid, VCPU/EPT, name). TCB
+  object is authoritative; the scheduler `Task` mirrors on writes. Kernel
+  created TCBs allocate `1<<TCB_BITS` object memory.
+- **Entry** per-type state split into `EpState`, `NtfnState`, `ScState`,
+  `VsState`, `ReplyState`, `FrameState`, `TableState`, `IrqHandlerState`,
+  `AsidPoolState` (584/600 bytes, down from 1384/1496/1488).
+- **Issue #32** (CNode CapTable heap double-charge): fixed by the 32-byte
+  `cte_t`; radix-18 CNode no longer consumes 22 MiB PMM. `Untyped_Retype`
+  failure reports the remaining untyped bytes in MR0. Closed.
+- **Issue #26** (CapTable growth multi-MB allocation): no proportional heap
+  growth path remains. Closed.
+- **Issue #33** (1 KiB/Entry PMM exhaustion at ~32k objects): `Entry` slabs
+  are 4 KiB PMM pages (7/page, exact charging) and the boot kernel reserve
+  scales with RAM (2%, 32..256 MiB). Closed.
+- **riscv64** root VSpace is a `page_table_cap` (tag 3): `set_vspace_mapped`
+  handles it in ASIDPoolAssign. **reply** capabilities use seL4 MCS
+  `replyCanGrant` (set from the receiver's endpoint cap at call setup).
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS` (CAPCHECK_OK + BIGSVC_OK).
+
+Remaining for full convergence: global `Task` table as a minimal scheduler
+cache only (currently still holds duplicated state), and removal of the
+global `ObjTable`/`OBJS` side table so object ids become object pointers.
