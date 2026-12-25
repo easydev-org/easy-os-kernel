@@ -274,8 +274,8 @@ accounting, per-core VMXON with reference counting on x86.
 
 ## Deliberate differences from seL4
 
-- Kernel-internal allocations (page tables, VCPU VMCS pages, kernel
-  metadata and the object table's Entry slabs) come from the PMM, with a
+- Kernel-internal allocations (page tables, kernel metadata and the
+  object table's Entry slabs) come from the PMM, with a
   RAM-scaled reserve (2% of RAM, 32..256 MiB) kept out of the root untyped;
   user-visible objects are retyped from untyped.
 - The object table remains a kernel side table (Entry slabs) rather than

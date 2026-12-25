@@ -241,11 +241,13 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                     return Some((id, ObjKind::Frame(id)));
                 }
                 OT_ARM_VCPU => {
-                    // seL4 Arch_createObject(seL4_ARM_VCPUObject): initialise the
-                    // VCPU state via vmm::create() and keep the handle (0 when EL2
-                    // is unavailable; invocations then return IllegalOperation).
-                    let h = crate::vmm::create().unwrap_or(0);
+                    // seL4 Arch_createObject(seL4_ARM_VCPUObject): the VCPU state
+                    // lives in the 4 KiB object's untyped memory at `base`; the
+                    // handle is the object base (0 when EL2 is unavailable;
+                    // invocations then return IllegalOperation).
+                    let h = crate::vmm::create(base).unwrap_or(0);
                     let mut e = init_entry(ObjType::Vcpu, base, 0, true);
+                    e.frame = base;
                     e.fr.size = 4096;
                     e.mmio_base = h;
                     let id = take_slot(e)?;

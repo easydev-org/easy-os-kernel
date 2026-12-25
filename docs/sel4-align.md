@@ -140,8 +140,13 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   `kernel_stack_alloc[MAX_NUM_NODES]` (there is no per-task 32 KiB kernel
   stack: user context lives in the TCB and `return_to_user()` restores it).
   In seL4 the VCPU object page holds VMCS/IO bitmap/FPU/host stack, and all
-  kernel metadata is carved from untyped. Aligning those remaining allocations
-  is the remaining object-model work.
+  kernel metadata is carved from untyped. Aligned: x86 VCPU state (VMCS,
+  I/O bitmap, FPU/XSAVE area, host exit stack and the `Vcpu` struct) lives
+  inside the 16 KiB VCPU object memory (the MSR bitmap is the shared
+  kernel-wide static page as in seL4); aarch64 VCPU state (`Vcpu`: GPRs, EL1
+  system regs, vGIC list registers, host EL1 save area) lives inside the 4 KiB
+  VCPU object memory. Remaining: kernel metadata (Entry slabs) still comes
+  from the PMM.
 - Task/Entry side tables are global growable arrays rather than in-object
   storage. Completed so far: `Cap` is now the seL4 16-byte `cap_t` tagged
   union (two words, 5-bit `capType` in bits 59..63) with a 16-byte

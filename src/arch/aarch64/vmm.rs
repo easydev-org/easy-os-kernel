@@ -16,7 +16,11 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-pub const MAX_VCPU: usize = 8;
+/// seL4 `seL4_ARM_VCPUBits = 12`: the VCPU object is one 4 KiB page and the
+/// whole `Vcpu` state lives inside the object's untyped memory (seL4
+/// `Arch_createObject(seL4_ARM_VCPUObject)`).
+pub const VCPU_OBJECT_BYTES: u64 = 1 << 12;
+const VCPU_LIVE_MAGIC: u64 = 0x5643_5055;
 
 /// seL4 aarch64 `seL4_VCPUReg` enum values (libsel4/sel4_arch_include/aarch64/
 /// sel4/sel4_arch/constants.h). The legacy pseudo-VMCS field numbers that
@@ -88,9 +92,12 @@ const ZERO_VCPU: Vcpu = Vcpu {
     regs: [0; VCPUREG_NUM as usize], lr: [0; VCPU_NUM_LR], vppi_masked: 0,
     host_el1: [0; 13], vgic_hcr: 0, vgic_vmcr: 0, vgic_apr: 0,
 };
+const _: () = assert!(core::mem::size_of::<Vcpu>() <= VCPU_OBJECT_BYTES as usize);
 
-/// VCPU table; protected by the BKL (object create/destroy/invoke).
-static VCPUS: crate::sync::SyncCell<[Vcpu; MAX_VCPU]> = crate::sync::SyncCell::new([ZERO_VCPU; MAX_VCPU]);
+// The VCPU state lives in the VCPU object's untyped memory (at the object
+// base); no global side table. All access is protected by the BKL
+// (object create/destroy/invoke), as in seL4.
+const _: () = assert!(core::mem::size_of::<Vcpu>() <= VCPU_OBJECT_BYTES as usize);
 
 /// Per-core current-vcpu pointer (asm symbol, written by the exit trampoline).
 #[no_mangle]
@@ -112,46 +119,47 @@ pub fn init() {
     EL2_READY.store(has_el2 && el_is_el2(), Ordering::SeqCst);
 }
 
-pub fn create() -> Option<u64> {
+/// Initialise a Vcpu in the 4 KiB object memory at `base` (seL4
+/// Arch_createObject(seL4_ARM_VCPUObject)); returns the handle (= base PA),
+/// or None when EL2 is unavailable. No side-table allocation.
+pub fn create(base: u64) -> Option<u64> {
     if !EL2_READY.load(Ordering::SeqCst) { return None; }
+    if base == 0 || base & (VCPU_OBJECT_BYTES - 1) != 0 { return None; }
+    let v = base as *mut Vcpu;
     unsafe {
-        let vcpus = &mut *VCPUS.get();
-        for i in 0..MAX_VCPU {
-            if vcpus[i].live == 0 {
-                vcpus[i] = ZERO_VCPU;
-                vcpus[i].live = 1;
-                vcpus[i].pc = 0;
-                // Guest PSTATE: EL1h, DAIF masked (interrupts stay with the host).
-                vcpus[i].spsr = 0x3c5;
-                // Guest HCR: E2H(34) | RW(31) (VHE host, EL2&0 regime stays
-                // intact), TGE=0 so EL1 runs as a guest with its own EL1
-                // register file, plus TWI(13) | TWE(14) (trap WFI/WFE to EL2)
-                // and TID3(29) (trap ID-register reads). HVC is UNDEFINED from
-                // Secure EL1, so WFI/WFE is the synchronous exit used by ktest
-                // (seL4 uses the same trap controls for its VCPU exits).
-                vcpus[i].hcr = (1 << 34) | (1 << 31) | (1 << 13) | (1 << 14) | (1 << 29);
-                return Some(i as u64);
-            }
-        }
+        core::ptr::write(v, ZERO_VCPU);
+        let v = &mut *v;
+        v.live = VCPU_LIVE_MAGIC;
+        v.pc = 0;
+        // Guest PSTATE: EL1h, DAIF masked (interrupts stay with the host).
+        v.spsr = 0x3c5;
+        // Guest HCR: E2H(34) | RW(31) (VHE host, EL2&0 regime stays
+        // intact), TGE=0 so EL1 runs as a guest with its own EL1 register
+        // file, plus TWI(13) | TWE(14) (trap WFI/WFE to EL2) and TID3(29)
+        // (trap ID-register reads). HVC is UNDEFINED from Secure EL1, so
+        // WFI/WFE is the synchronous exit used by ktest (seL4 uses the same
+        // trap controls for its VCPU exits).
+        v.hcr = (1 << 34) | (1 << 31) | (1 << 13) | (1 << 14) | (1 << 29);
     }
-    None
+    Some(base)
 }
 
 pub fn destroy(id: u64) -> bool {
-    let i = id as usize;
-    if i >= MAX_VCPU { return false; }
-    unsafe {
-        let vcpus = &mut *VCPUS.get();
-        if vcpus[i].live == 0 { return false; }
-        vcpus[i] = ZERO_VCPU;
+    match vcpu(id) {
+        Some(v) => { unsafe { core::ptr::write(v as *mut Vcpu, ZERO_VCPU); } true }
+        None => false,
     }
-    true
 }
 
+/// Resolve a VCPU handle (the untyped object base physical address) to its
+/// in-object `Vcpu` state struct. Returns None if not a live VCPU object.
 fn vcpu(id: u64) -> Option<&'static mut Vcpu> {
-    let i = id as usize;
-    if i >= MAX_VCPU { return None; }
-    unsafe { let vcpus = &mut *VCPUS.get(); if vcpus[i].live != 0 { Some(&mut vcpus[i]) } else { None } }
+    if id < VCPU_OBJECT_BYTES || id & (VCPU_OBJECT_BYTES - 1) != 0 { return None; }
+    let p = id as *mut Vcpu;
+    unsafe {
+        if core::ptr::read_volatile(core::ptr::addr_of!((*p).live)) != VCPU_LIVE_MAGIC { return None; }
+        Some(&mut *p)
+    }
 }
 
 /// seL4 `vcpu_write_reg`: set a `seL4_VCPUReg` value on the VCPU.
@@ -678,10 +686,7 @@ pub fn write_registers(id: u64, regs: &[u64; 15]) -> bool {
 }
 pub fn set_io_bitmap(_id: u64, _low: u16, _high: u16, _trap: bool) -> bool { false }
 pub fn set_ept_root(id: u64, vttbr: u64, _obj: u64) -> bool {
-    let i = id as usize;
-    if i >= MAX_VCPU { return false; }
-    unsafe { let vcpus = &mut *VCPUS.get(); if vcpus[i].live == 0 { return false; } vcpus[i].vttbr = vttbr; }
-    true
+    match vcpu(id) { Some(v) => { v.vttbr = vttbr; true } None => false }
 }
 
 pub const VMFAIL: u64 = 0xFFFF;
