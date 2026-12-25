@@ -596,3 +596,18 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
 - Remaining: the `Entry` bookkeeping record itself (live/type/frame/
   untyped-ownership metadata) is a fixed kernel-untyped region rather than
   per-object in-untyped storage.
+
+## Update: Entry.reply_seq removed; reply matching via TCB back-pointer (2026-12-25, cbd7c677)
+
+- **Reply matching**: seL4 `doReplyTransfer` matches a reply by its
+  `replyTCBPtr` and the caller's BlockedOnReply state / reply object link,
+  not a call-sequence counter. `Entry.reply_seq` is removed; `reply_obj_set`
+  keeps only the `replyTCB` pointer and `do_reply_transfer` verifies the
+  caller's `pending_reply_obj` equals the invoked reply object (the TCB
+  back-pointer) plus BlockedOnReply.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- Remaining: the `Entry` bookkeeping record itself (live/type/frame/
+  untyped-ownership metadata) is a fixed kernel-untyped region rather than
+  per-object in-untyped storage.
