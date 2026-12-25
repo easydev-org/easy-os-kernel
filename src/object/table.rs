@@ -88,22 +88,6 @@ impl ScState {
     }
 }
 
-/// VSpace object state (seL4 `vspace_t`): TLB generation, canonical PCID and
-/// per-core TLB bitmap.
-#[derive(Clone, Copy)]
-pub(crate) struct VsState {
-    pub(crate) gen: u32,
-    pub(crate) pcid: u16,
-    pub(crate) tlbbitmap: u64,
-    /// ASID assigned via ASIDPoolAssign (seL4 keeps it in the vspace cap;
-    /// easyos also records it on the VSpace so object-id based callers resolve
-    /// it; the authoritative ASID->root map is the pool's asid_map_t array).
-    pub(crate) asid: u64,
-}
-impl VsState {
-    pub(crate) const fn new() -> Self { VsState { gen: 0, pcid: 0, tlbbitmap: 0, asid: 0 } }
-}
-
 /// Reply object state (seL4 `reply_t`, 32 bytes = 1 << REPLY_BITS): replyTCB
 /// (tid + canGrant), replySC, replyPrev, replyNext plus the call sequence used
 /// to reject stale reply reuse.
@@ -189,9 +173,6 @@ pub(crate) struct Entry {
     pub(crate) untyped_children: u32,
     pub(crate) fr: FrameState,
     pub(crate) cnode: crate::cap::CapTable,
-    /// Per-type object state (Endpoint/Notification/Reply/SchedContext state
-    /// lives in the object's own untyped memory, not in the Entry).
-    pub(crate) vs: VsState,
     /// Reply object call sequence (stale-reply-reuse guard; the seL4 reply_t
     /// fields themselves live in the reply object's untyped memory).
     pub(crate) reply_seq: u64,
@@ -225,7 +206,6 @@ pub(crate) const DEAD: Entry = Entry {
     from_untyped: false,
     untyped_parent: 0, untyped_children: 0,
     fr: FrameState::new(), cnode: crate::cap::CapTable::new(),
-    vs: VsState::new(),
     reply_seq: 0,
 };
 

@@ -1029,10 +1029,14 @@ pub fn asid_map_set(asid: u64, ty: u8) {
         for k in 0..objs().len() {
             let ek = &(*objs())[k];
             if !ek.live { continue; }
-            if ty == ASID_MAP_VSPACE && ek.ty == ObjType::VSpace && ek.vs.asid == asid {
+            if ty == ASID_MAP_VSPACE && ek.ty == ObjType::VSpace
+                && crate::object::vspace::root_meta_get(ek.mmio_base, crate::object::vspace::VS_META_ASID) == asid
+            {
                 r = ek.mmio_base; break;
             }
-            if ty == ASID_MAP_EPT && ek.ty == ObjType::EptPml4 && ek.vs.asid == asid {
+            if ty == ASID_MAP_EPT && ek.ty == ObjType::EptPml4
+                && crate::object::vspace::root_meta_get(ek.frame, crate::object::vspace::VS_META_ASID) == asid
+            {
                 r = ek.frame; break;
             }
         }
@@ -1126,16 +1130,15 @@ pub fn asid_pool_alloc(pool_id: u64) -> Option<u64> {
 }
 
 pub fn vspace_set_asid(vs_id: u64, asid: u64) {
-    if let Some(i) = idx(vs_id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::VSpace { (*objs())[i].vs.asid = asid; }
+    if let Some(root) = vspace_root(vs_id) {
+        crate::object::vspace::root_meta_set(root, crate::object::vspace::VS_META_ASID, asid);
     }
 }
 
 pub fn vspace_get_asid(vs_id: u64) -> Option<u64> {
-    match idx(vs_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::VSpace => Some((*objs())[i].vs.asid),
-        _ => None,
-    }
+    vspace_root(vs_id).map(|root| {
+        crate::object::vspace::root_meta_get(root, crate::object::vspace::VS_META_ASID)
+    })
 }
 
 /// seL4 `performASIDPoolInvocation`: the pool owns `asid` (its bit is set in
@@ -1457,7 +1460,9 @@ pub fn vspace_by_asid(asid: u64) -> u64 {
     if asid == 0 { return 0; }
     for i in 0..objs().len() {
         let e = &(*objs())[i];
-        if e.live && e.ty == ObjType::VSpace && e.vs.asid == asid {
+        if e.live && e.ty == ObjType::VSpace
+            && crate::object::vspace::root_meta_get(e.mmio_base, crate::object::vspace::VS_META_ASID) == asid
+        {
             return crate::object::obj_id_at(i);
         }
     }
@@ -1483,7 +1488,9 @@ pub fn ept_pml4_by_asid(asid: u64) -> u64 {
     // Prefer the ASID map (seL4 findEPTForASID).
     for i in 0..objs().len() {
         let e = &(*objs())[i];
-        if e.live && e.ty == ObjType::EptPml4 && e.vs.asid == asid {
+        if e.live && e.ty == ObjType::EptPml4
+            && crate::object::vspace::root_meta_get(e.frame, crate::object::vspace::VS_META_ASID) == asid
+        {
             return crate::object::obj_id_at(i);
         }
     }
@@ -1511,7 +1518,8 @@ pub fn ept_pml4_by_ref(v: u64) -> u64 {
 pub fn ept_set_asid(id: u64, asid: u64) {
     if let Some(i) = idx(id) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::EptPml4 {
-            (*objs())[i].vs.asid = asid;
+            let root = (*objs())[i].frame;
+            crate::object::vspace::root_meta_set(root, crate::object::vspace::VS_META_ASID, asid);
         }
     }
 }

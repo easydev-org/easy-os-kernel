@@ -21,6 +21,29 @@ use crate::pmm;
 /// and context switches on several cores touch it concurrently.
 pub(crate) static VSPACE_LOCK: crate::sync::SpinLock = crate::sync::SpinLock::new();
 
+/// Per-VSpace kernel metadata lives in the VSpace root page's reserved upper
+/// entries (seL4's `tlb_bitmap_init`/`tlb_bitmap_set` store TLB state in the
+/// root page's reserved top entries). User VAs stop at `user_top()` (index
+/// <= 255 on all three architectures), so entries 508..511 are unused by user
+/// mappings and by the kernel identity map (index 0). Values are stored
+/// shifted left by one so bit 0 (the hardware present/valid bit) stays clear:
+/// every page-table walker skips them as non-present.
+pub(crate) const VS_META_ASID: usize = 511;
+pub(crate) const VS_META_TLB: usize = 510;
+pub(crate) const VS_META_GEN_PCID: usize = 509;
+
+#[inline]
+pub(crate) fn root_meta_get(root: u64, slot: usize) -> u64 {
+    if root == 0 { return 0; }
+    unsafe { core::ptr::read_volatile((root as *const u64).add(slot)) >> 1 }
+}
+
+#[inline]
+pub(crate) fn root_meta_set(root: u64, slot: usize, v: u64) {
+    if root == 0 { return; }
+    unsafe { core::ptr::write_volatile((root as *mut u64).add(slot), (v & 0x7fff_ffff_ffff_ffff) << 1); }
+}
+
 /// Find the live VSpace object whose root page is `root`.
 fn vspace_entry(root: u64) -> Option<usize> {
     if root == 0 { return None; }
@@ -33,18 +56,19 @@ fn vspace_entry(root: u64) -> Option<usize> {
 
 pub fn vspace_tlb_gen(root: u64) -> u32 {
     let _l = VSPACE_LOCK.lock();
-    match vspace_entry(root) { Some(i) => unsafe { (*objs())[i].vs.gen }, None => 0 }
+    (root_meta_get(root, VS_META_GEN_PCID) >> 32) as u32
 }
 
 /// The canonical PCID for a VSpace root (allocated lazily, monotonic, never
 /// reused). 0 means "no PCID" (CPU lacks PCID or pool exhausted).
 pub fn vspace_pcid(root: u64) -> u16 {
     let _l = VSPACE_LOCK.lock();
-    if let Some(i) = vspace_entry(root) {
-        let p = unsafe { (*objs())[i].vs.pcid };
+    if root != 0 && vspace_entry(root).is_some() {
+        let v = root_meta_get(root, VS_META_GEN_PCID);
+        let p = v as u16;
         if p != 0 { return p; }
         let p = crate::sched::alloc_pcid();
-        unsafe { (*objs())[i].vs.pcid = p; }
+        root_meta_set(root, VS_META_GEN_PCID, (v & 0xffff_ffff_0000) | p as u64);
         return p;
     }
     crate::sched::alloc_pcid()
@@ -56,8 +80,10 @@ pub fn forget_vspace(_root: u64) {}
 
 pub fn bump_vspace_tlb(root: u64) {
     let _l = VSPACE_LOCK.lock();
-    if let Some(i) = vspace_entry(root) {
-        unsafe { (*objs())[i].vs.gen = (*objs())[i].vs.gen.wrapping_add(1); }
+    if root != 0 {
+        let v = root_meta_get(root, VS_META_GEN_PCID);
+        let gen = (v >> 32) as u32;
+        root_meta_set(root, VS_META_GEN_PCID, ((gen.wrapping_add(1) as u64) << 32) | (v & 0xffff_ffff));
     }
 }
 
@@ -67,15 +93,15 @@ pub fn vspace_switch_in(root: u64, core: usize) -> u16 {
     if root == 0 { return 0; }
     let _l = VSPACE_LOCK.lock();
     let bit = 1u64 << (core & 63);
-    if let Some(i) = vspace_entry(root) {
-        unsafe {
-            (*objs())[i].vs.tlbbitmap |= bit;
-            let p = (*objs())[i].vs.pcid;
-            if p != 0 { return p; }
-            let p = crate::sched::alloc_pcid();
-            (*objs())[i].vs.pcid = p;
-            return p;
-        }
+    if vspace_entry(root).is_some() {
+        let tlb = root_meta_get(root, VS_META_TLB);
+        root_meta_set(root, VS_META_TLB, tlb | bit);
+        let v = root_meta_get(root, VS_META_GEN_PCID);
+        let p = v as u16;
+        if p != 0 { return p; }
+        let p = crate::sched::alloc_pcid();
+        root_meta_set(root, VS_META_GEN_PCID, (v & 0xffff_ffff_0000) | p as u64);
+        return p;
     }
     crate::sched::alloc_pcid()
 }
@@ -85,15 +111,16 @@ pub fn vspace_switch_out(root: u64, core: usize) {
     if root == 0 { return; }
     let _l = VSPACE_LOCK.lock();
     let bit = 1u64 << (core & 63);
-    if let Some(i) = vspace_entry(root) {
-        unsafe { (*objs())[i].vs.tlbbitmap &= !bit; }
+    if vspace_entry(root).is_some() {
+        let tlb = root_meta_get(root, VS_META_TLB);
+        root_meta_set(root, VS_META_TLB, tlb & !bit);
     }
 }
 
 /// Current TLB-bitmap mask for VSpace `root` (cores with it loaded).
 pub fn vspace_tlbbitmap(root: u64) -> u64 {
     let _l = VSPACE_LOCK.lock();
-    match vspace_entry(root) { Some(i) => unsafe { (*objs())[i].vs.tlbbitmap }, None => 0 }
+    root_meta_get(root, VS_META_TLB)
 }
 
 #[inline]
