@@ -378,6 +378,9 @@ pub extern "C" fn kmain_rv(dtb_arg: usize) -> ! {
     // random PPNs). With no satp loaded yet, M-mode runs on bare physical
     // addresses, so pmm init is safe before the MMU is on.
     crate::pmm::init(0);
+    // Reserve the boot DTB page(s): qemu places the DTB inside RAM and the PMM
+    // would otherwise hand those frames to the kernel pool / boot untyped.
+    crate::pmm::reserve_range(dtb as u64, 0x100000);
     crate::serial::write_str("[mk-rv] pmm done\n");
     crate::pmm::init_kernel_pool(1024);
     crate::arch::riscv64::paging::mmu_on();

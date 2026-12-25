@@ -435,6 +435,9 @@ pub extern "C" fn kmain_arm() -> ! {
         crate::serial::init();
         crate::serial::write_str("\n[mk-arm] full microkernel core on aarch64 (vectors installed)\n");
         crate::pmm::init(0);
+        // Reserve the boot DTB page(s): qemu places the DTB inside RAM and the
+        // PMM would otherwise hand those frames to the kernel pool/untyped.
+        crate::pmm::reserve_range(0x4800_0000, 0x100000);
         crate::pmm::report();
         crate::pmm::init_kernel_pool(1024);
         crate::clock::init(100);
