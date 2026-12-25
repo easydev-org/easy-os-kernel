@@ -1223,11 +1223,7 @@ fn decode_tcb_invocation(
             if n < 1 || n > max { error::set_range_error(1, max as u64); return Err(SE_RANGE_ERROR); }
             if target_tid == tid { return Err(SE_ILLEGAL_OPERATION); }
             if (flags & 1) != 0 && target_tid != 0 { sched::suspend_task(target_tid); }
-            let (src_regs, src_tls) = if target_tid != 0 {
-                (sched::task_ref(target_tid).regs, sched::task_ref(target_tid).tls_base)
-            } else {
-                (object::tcb_regs(tcb_id), object::tcb_tls_base(tcb_id))
-            };
+            let (src_regs, src_tls) = (object::tcb_regs(tcb_id), object::tcb_tls_base(tcb_id));
             if is_call {
                 let ct = sched::task_mut(tid);
                 for i in 0..n.min(4) {
@@ -1256,35 +1252,26 @@ fn decode_tcb_invocation(
             let n = n.min(max);
             let mut vals = [0u64; 64];
             for i in 0..n { vals[i] = get_arg(tid, 2 + i); }
+            // The TCB object is authoritative for the register context;
+            // tcb_set_regs / tcb_set_tls_base mirror into the bound Task.
+            let mut r = object::tcb_regs(tcb_id);
+            let mut tls = object::tcb_tls_base(tcb_id);
+            for i in 0..n { regs::ctx_set(&mut r, &mut tls, i, vals[i]); }
+            let nf = regs::FRAME_REGS.len();
+            for i in 0..n {
+                let v = regs::ctx_get(&r, tls, i);
+                let sv = crate::arch::sanitise_register(if i < nf { regs::FRAME_REGS[i] as i32 } else { 0 }, v);
+                regs::ctx_set(&mut r, &mut tls, i, sv);
+            }
+            // seL4 invokeTCB_WriteRegisters: pc = getRestartPC(dest);
+            // setNextPC(dest, pc).
+            let pc = r[regs::FAULT_IP];
+            set_next_pc(&mut r, pc);
+            object::tcb_set_regs(tcb_id, &r);
+            object::tcb_set_tls_base(tcb_id, tls);
             if target_tid != 0 {
-                let tt = sched::task_mut(target_tid);
-                for i in 0..n { regs::ctx_set(&mut tt.regs, &mut tt.tls_base, i, vals[i]); }
-                // seL4 invokeTCB_WriteRegisters sanitises every written register.
-                let nf = regs::FRAME_REGS.len();
-                for i in 0..n {
-                    let v = regs::ctx_get(&tt.regs, tt.tls_base, i);
-                    let sv = crate::arch::sanitise_register(if i < nf { regs::FRAME_REGS[i] as i32 } else { 0 }, v);
-                    regs::ctx_set(&mut tt.regs, &mut tt.tls_base, i, sv);
-                }
-                // seL4 invokeTCB_WriteRegisters: pc = getRestartPC(dest);
-                // setNextPC(dest, pc).
-                let pc = tt.regs[regs::FAULT_IP];
-                set_next_pc(&mut tt.regs, pc);
-                tt.regs_valid = true;
-            } else {
-                let mut r = object::tcb_regs(tcb_id);
-                let mut tls = object::tcb_tls_base(tcb_id);
-                for i in 0..n { regs::ctx_set(&mut r, &mut tls, i, vals[i]); }
-                let nf = regs::FRAME_REGS.len();
-                for i in 0..n {
-                    let v = regs::ctx_get(&r, tls, i);
-                    let sv = crate::arch::sanitise_register(if i < nf { regs::FRAME_REGS[i] as i32 } else { 0 }, v);
-                    regs::ctx_set(&mut r, &mut tls, i, sv);
-                }
-                let pc = r[regs::FAULT_IP];
-                set_next_pc(&mut r, pc);
-                object::tcb_set_regs(tcb_id, &r);
-                object::tcb_set_tls_base(tcb_id, tls);
+                let t = sched::task_ref(target_tid);
+                let _ = t;
             }
             if (flags & 1) != 0 && target_tid != 0 { sched::resume_task(target_tid); }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
@@ -1305,11 +1292,7 @@ fn decode_tcb_invocation(
             let transfer_frame = flags & 4 != 0;
             let transfer_integer = flags & 8 != 0;
             if suspend_src && src_tid != 0 { sched::suspend_task(src_tid); }
-            let (src_regs, src_tls) = if src_tid != 0 {
-                (sched::task_ref(src_tid).regs, sched::task_ref(src_tid).tls_base)
-            } else {
-                (object::tcb_regs(src_tcb), object::tcb_tls_base(src_tcb))
-            };
+            let (src_regs, src_tls) = (object::tcb_regs(src_tcb), object::tcb_tls_base(src_tcb));
             // seL4 invokeTCB_CopyRegisters: transferFrame and transferInteger
             // are independent flags; both ranges are copied when both are set.
             let nf = regs::FRAME_REGS.len();
@@ -1318,19 +1301,7 @@ fn decode_tcb_invocation(
                 if transfer_frame { (0, nf) } else { (0, 0) },
                 if transfer_integer { (nf, ntotal) } else { (nf, nf) },
             ];
-            if target_tid != 0 {
-                let tt = sched::task_mut(target_tid);
-                for &(start, end) in ranges.iter() {
-                    for i in start..end {
-                        let v = regs::ctx_get(&src_regs, src_tls, i);
-                        let sv = crate::arch::sanitise_register(if i < nf { regs::FRAME_REGS[i] as i32 } else { 0 }, v);
-                        regs::ctx_set(&mut tt.regs, &mut tt.tls_base, i, sv);
-                    }
-                }
-                let pc = tt.regs[regs::FAULT_IP];
-                set_next_pc(&mut tt.regs, pc);
-                tt.regs_valid = true;
-            } else {
+            {
                 let mut r = object::tcb_regs(tcb_id);
                 let mut tls = object::tcb_tls_base(tcb_id);
                 for &(start, end) in ranges.iter() {
@@ -1344,6 +1315,9 @@ fn decode_tcb_invocation(
                 set_next_pc(&mut r, pc);
                 object::tcb_set_regs(tcb_id, &r);
                 object::tcb_set_tls_base(tcb_id, tls);
+                if target_tid != 0 {
+                    sched::task_mut(target_tid).regs_valid = true;
+                }
             }
             if resume_target && target_tid != 0 { sched::resume_task(target_tid); }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;

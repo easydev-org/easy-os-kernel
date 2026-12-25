@@ -467,6 +467,8 @@ pub fn save_current_user_context(words: &[u64]) {
     let t = task_mut(tid);
     for i in 0..n { t.regs[i] = words[i]; }
     t.regs_valid = true;
+    // Mirror the saved context into the authoritative TCB object.
+    if t.tcb_obj != 0 { crate::object::tcb_set_regs(t.tcb_obj, words); }
     if !t.fpu_disabled {
         let tcb = t.tcb_obj;
         if tcb != 0 {
@@ -1396,6 +1398,7 @@ pub fn deliver_user_fault(words: &[u64], vector: u64, addr: u64, _rip: u64, err:
         let t = task_mut(tid);
         for i in 0..n { t.regs[i] = words[i]; }
         t.regs_valid = true;
+        if t.tcb_obj != 0 { crate::object::tcb_set_regs(t.tcb_obj, words); }
         t.fault = if is_vm {
             crate::object::FaultInfo {
                 ty: crate::abi::FAULT_VM,
