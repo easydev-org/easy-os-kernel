@@ -754,3 +754,22 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
   take their Entry record (`live/ty/frame/mmio_len/device`) from the kernel
   Entry pool; seL4 keeps no per-object kernel record for these types (their
   metadata lives in capabilities and kernel-global tables).
+
+## Update: Untyped objects are the region itself (no Entry) (2026-12-25, 3e149692)
+
+- **Untyped Entry-pool record removed**: an untyped object's id is now its
+  region base address (seL4: the untyped object is the memory region; the
+  capability carries base/blockSize/device). Region size/device live in a
+  kernel-global untyped table keyed by base (`untyped_register`/
+  `untyped_remove`/`untyped_lookup`/`untyped_contains`/`untyped_device_contains`);
+  child retype, boot/device untyped creation and teardown register/unregister
+  there. `untyped_info`, `object_extent`, `frame_is_owned`, `in_any_untyped`
+  and `is_device_frame` consult the global table. `finaliseCap(untyped)`
+  drops the table entry when the last capability is gone (children are only
+  revoked by `CNode_Revoke`). No Entry pool slot is allocated for Untyped.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- Remaining: Frame, PageTable, ASID pool, Endpoint and Reply still take
+  their Entry record (`live/ty/frame/mmio_len/device`) from the kernel Entry
+  pool; seL4 keeps no per-object kernel record for these types.
