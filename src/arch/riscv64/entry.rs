@@ -383,6 +383,9 @@ pub extern "C" fn kmain_rv(dtb_arg: usize) -> ! {
     crate::pmm::reserve_range(dtb as u64, 0x100000);
     crate::serial::write_str("[mk-rv] pmm done\n");
     crate::pmm::init_kernel_pool(1024);
+    if !crate::object::init_object_table() {
+        crate::serial::write_str("[mk-rv] PANIC: object table region alloc failed\n");
+    }
     crate::arch::riscv64::paging::mmu_on();
     crate::serial::write_str("[mk-rv] Sv39 MMU on\n");
     crate::pmm::report();

@@ -440,6 +440,9 @@ pub extern "C" fn kmain_arm() -> ! {
         crate::pmm::reserve_range(0x4800_0000, 0x100000);
         crate::pmm::report();
         crate::pmm::init_kernel_pool(1024);
+        if !crate::object::init_object_table() {
+            crate::serial::write_str("[mk-arm] PANIC: object table region alloc failed\n");
+        }
         crate::clock::init(100);
         // Platform (virtio-mmio) description from the boot DTB (qemu pins it at
         // 0x4800_0000): a ring-3 driver requests a Device cap for a slot.

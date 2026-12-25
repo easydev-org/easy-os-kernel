@@ -90,6 +90,9 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     // Reserve a small static pool of frames for the kernel's own metadata
     // (TCBs, kernel stacks, page-table tables) before user memory is handed out.
     pmm::init_kernel_pool(1024);
+    // Object bookkeeping (Entry region) is carved once from kernel untyped
+    // memory (the PMM reserve kept out of the root task's untyped caps).
+    if !object::init_object_table() { serial::write_str("[mk] PANIC: object table region alloc failed\n"); }
     // The bootloader set up a fixed 1 GiB identity map. Now that PMM knows the real
     // RAM extent, extend the LIVE boot CR3 to cover all managed RAM (> 1 GiB), so
     // the kernel can dereference/zero every frame it hands out (large guest RAM).

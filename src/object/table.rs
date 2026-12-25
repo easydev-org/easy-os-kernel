@@ -268,134 +268,72 @@ pub(crate) const DEAD: Entry = Entry {
     reply_seq: 0,
 };
 
-/// Entries per PMM page slab. A slab is one 4 KiB page filled with `Entry`
-/// slots, allocated directly from the PMM (32 B/slot-level charging, no
-/// 1024-byte KernelHeap size-class rounding, issue #33).
-const ENTRIES_PER_SLAB: usize = crate::pmm::FRAME_SIZE / core::mem::size_of::<Entry>();
-
-/// Slab-backed object table (seL4 keeps objects inside untyped memory; the
-/// kernel-side bookkeeping table must not require a single multi-MiB
-/// contiguous kernel-heap block to grow — issues #31/#33). Entries live in
-/// 4 KiB PMM slabs (`ENTRIES_PER_SLAB` per page); only the slab pointer list
-/// grows. Allocation failure is reported as `None` (NotEnoughMemory).
+/// Entry bookkeeping region: a contiguous block of `Entry` slots allocated
+/// once at boot from kernel-reserved untyped memory (the PMM reserve, i.e.
+/// the frames kept out of the root task's untyped caps). There is no heap
+/// slab list or page-frame hash map: an object id is the Entry address, so
+/// pointer -> slot is a direct offset from `base`. Capacity is sized from RAM
+/// at boot; allocation past capacity reports NotEnoughMemory (seL4).
 pub(crate) struct ObjTable {
-    /// Packed slab pages, each holding `ENTRIES_PER_SLAB` `Entry` slots.
-    slabs: alloc::vec::Vec<*mut Entry>,
-    /// Open-addressing map from page frame number to slab index:
-    /// `(page_num + 1) << 32 | slab_index`, 0 = empty. Resolves an object
-    /// pointer (Entry address) back to its slot index in O(1).
-    page_map: alloc::vec::Vec<u64>,
+    base: *mut Entry,
+    cap: usize,
     len: usize,
 }
 
 impl ObjTable {
-    const fn new() -> Self { ObjTable { slabs: alloc::vec::Vec::new(), page_map: alloc::vec::Vec::new(), len: 0 } }
-    #[allow(dead_code)]
-    pub(crate) fn clear(&mut self) {
-        for p in self.slabs.drain(..) {
-            crate::pmm::free_frame(p as u64);
+    const fn new() -> Self { ObjTable { base: core::ptr::null_mut(), cap: 0, len: 0 } }
+
+    /// Allocate the Entry region: `cap` slots in contiguous kernel untyped
+    /// memory (4 KiB-granular PMM reserve).
+    pub(crate) fn init_region(&mut self, cap: usize) -> bool {
+        if self.base.is_null() == false { return true; }
+        if cap == 0 { return false; }
+        let bytes = cap * core::mem::size_of::<Entry>();
+        let frames = (bytes + crate::pmm::FRAME_SIZE - 1) / crate::pmm::FRAME_SIZE;
+        let base = match crate::pmm::alloc_contiguous(frames) { Some(b) => b, None => return false };
+        let p = base as *mut Entry;
+        unsafe {
+            for i in 0..cap { core::ptr::write(p.add(i), DEAD); }
         }
-        self.page_map.clear();
+        self.base = p;
+        self.cap = cap;
         self.len = 0;
+        true
     }
+
+    #[allow(dead_code)]
+    pub(crate) fn clear(&mut self) { self.len = 0; }
     #[inline]
     pub(crate) fn len(&self) -> usize { self.len }
-
-    fn map_slot(&mut self, page_num: u64) -> &mut u64 {
-        let cap = self.page_map.len();
-        let mut h = ((page_num.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) as usize & (cap - 1);
-        loop {
-            let e = &self.page_map[h];
-            if *e == 0 || (*e >> 32) == page_num + 1 { return &mut self.page_map[h]; }
-            h = (h + 1) & (cap - 1);
-        }
-    }
-
-    fn map_grow(&mut self) -> bool {
-        let new_cap = if self.page_map.is_empty() { 64 } else { self.page_map.len() * 2 };
-        let mut new = alloc::vec::Vec::new();
-        if new.try_reserve_exact(new_cap).is_err() { return false; }
-        new.resize(new_cap, 0u64);
-        let old = core::mem::replace(&mut self.page_map, new);
-        for e in old {
-            if e != 0 {
-                let page_num = (e >> 32) - 1;
-                let h = self.map_slot(page_num);
-                *h = e;
-            }
-        }
-        true
-    }
-
-    fn map_insert(&mut self, page_num: u64, slab_idx: u32) -> bool {
-        if self.page_map.is_empty() || (self.slabs.len() * 2) >= self.page_map.len() {
-            if !self.map_grow() { return false; }
-        }
-        let slot = self.map_slot(page_num);
-        *slot = ((page_num + 1) << 32) | (slab_idx as u64);
-        true
-    }
-
-    fn map_find(&self, page_num: u64) -> Option<u32> {
-        let cap = self.page_map.len();
-        if cap == 0 { return None; }
-        let mut h = ((page_num.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) as usize & (cap - 1);
-        loop {
-            let e = self.page_map[h];
-            if e == 0 { return None; }
-            if (e >> 32) == page_num + 1 { return Some(e as u32); }
-            h = (h + 1) & (cap - 1);
-        }
-    }
+    #[inline]
+    pub(crate) fn cap(&self) -> usize { self.cap }
 
     /// Resolve an object pointer (Entry address) to its slot index.
     #[inline]
     pub(crate) fn index_of_ptr(&self, id: u64) -> Option<usize> {
-        let page_num = id >> 12;
-        let off = (id & 0xfff) as usize;
+        if self.base.is_null() { return None; }
+        let base = self.base as u64;
+        if id < base { return None; }
+        let off = (id - base) as usize;
         let esz = core::mem::size_of::<Entry>();
         if off % esz != 0 { return None; }
-        let k = off / esz;
-        if k >= ENTRIES_PER_SLAB { return None; }
-        let si = self.map_find(page_num)? as usize;
-        let i = si * ENTRIES_PER_SLAB + k;
+        let i = off / esz;
         if i < self.len { Some(i) } else { None }
     }
 
-    /// Grow by one slab (a 4 KiB PMM page) when the current last slab is full.
+    /// Extend the used slot count by one (the region itself is fixed).
     fn grow_one(&mut self) -> bool {
-        if self.len % ENTRIES_PER_SLAB != 0 {
-            // Current slab still has room: only the index must extend.
-            if self.slabs.try_reserve(0).is_err() { return false; }
-            self.len += 1;
-            return true;
-        }
-        if self.slabs.try_reserve(1).is_err() { return false; }
-        let page = match crate::pmm::alloc_frame() { Some(p) => p, None => return false };
-        let slab_idx = self.slabs.len() as u32;
-        if !self.map_insert(page >> 12, slab_idx) {
-            crate::pmm::free_frame(page);
-            return false;
-        }
-        let p = page as *mut Entry;
-        unsafe {
-            for i in 0..ENTRIES_PER_SLAB { core::ptr::write(p.add(i), DEAD); }
-        }
-        self.slabs.push(p);
+        if self.base.is_null() || self.len >= self.cap { return false; }
         self.len += 1;
         true
     }
     #[inline]
     fn get(&self, i: usize) -> &Entry {
-        let si = i / ENTRIES_PER_SLAB;
-        let off = i % ENTRIES_PER_SLAB;
-        unsafe { &*self.slabs[si].add(off) }
+        unsafe { &*self.base.add(i) }
     }
     #[inline]
     fn get_mut(&mut self, i: usize) -> &mut Entry {
-        let si = i / ENTRIES_PER_SLAB;
-        let off = i % ENTRIES_PER_SLAB;
-        unsafe { &mut *self.slabs[si].add(off) }
+        unsafe { &mut *self.base.add(i) }
     }
 }
 
@@ -411,26 +349,40 @@ impl core::ops::IndexMut<usize> for ObjTable {
 
 pub(crate) static OBJS: SyncCell<Option<ObjTable>> = SyncCell::new(None);
 
+/// Boot-time Entry region capacity: sized from RAM (~1 slot per 64 KiB,
+/// clamped to 8192..65536). Entry is ~280 B, so 8192 slots = ~2.2 MiB of the
+/// kernel reserve (RAM-scaled reserve is 32..256 MiB).
+pub fn entry_region_capacity() -> usize {
+    let frames = (crate::pmm::ram_top() / crate::pmm::FRAME_SIZE as u64) as usize;
+    (frames / 16).max(8192).min(65536)
+}
+
+/// Allocate the Entry bookkeeping region from kernel untyped memory (PMM
+/// reserve) once at boot, before any object is created.
+pub fn init_object_table() -> bool {
+    let cap = entry_region_capacity();
+    unsafe {
+        if (*OBJS.get()).is_none() { *OBJS.get() = Some(ObjTable::new()); }
+        (*OBJS.get()).as_mut().unwrap().init_region(cap)
+    }
+}
+
 #[inline]
 pub(crate) fn objs() -> &'static mut ObjTable {
     unsafe {
         if (*OBJS.get()).is_none() {
             *OBJS.get() = Some(ObjTable::new());
         }
-        (*OBJS.get()).as_mut().unwrap()
+        let t = (*OBJS.get()).as_mut().unwrap();
+        if t.base.is_null() { let _ = t.init_region(entry_region_capacity()); }
+        t
     }
 }
 
 pub(crate) static LIVE_OBJS: SyncCell<usize> = SyncCell::new(0);
 pub(crate) static OBJ_HINT: SyncCell<usize> = SyncCell::new(0);
 
-pub(crate) fn reserve_one_obj() {
-    let len = objs().len();
-    if unsafe { *LIVE_OBJS.get() } >= len {
-        let n = if len == 0 { MAX_OBJ } else { len * 2 };
-        reserve_objs(n.max(MAX_OBJ));
-    }
-}
+pub(crate) fn reserve_one_obj() {}
 
 /// Allocate a free object slot, growing the paged table by one entry when
 /// full. Returns None on allocation failure (seL4 NotEnoughMemory) instead of
@@ -487,6 +439,10 @@ pub(crate) fn reserve_objs(n: usize) {
         if !v.grow_one() { break; }
     }
 }
+
+/// Initialise the boot object bookkeeping: allocate the fixed Entry region
+/// from kernel untyped memory before any object is created.
+pub fn init_boot_objects() -> bool { init_object_table() }
 
 /// Object id = the Entry's address (seL4 object-pointer model): the identity
 /// mapped physical address of the object's table entry.
