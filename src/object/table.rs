@@ -205,52 +205,73 @@ pub(crate) const DEAD: Entry = Entry {
     pt_parent_vspace: 0, pt_mapped_addr: 0, iopt_ios: 0, iopt_level: -1, vcpu_tcb: 0,
 };
 
-/// Paged/chunked object table (seL4 keeps objects inside untyped memory; the
+/// Entries per PMM page slab. A slab is one 4 KiB page filled with `Entry`
+/// slots, allocated directly from the PMM (32 B/slot-level charging, no
+/// 1024-byte KernelHeap size-class rounding, issue #33).
+const ENTRIES_PER_SLAB: usize = crate::pmm::FRAME_SIZE / core::mem::size_of::<Entry>();
+
+/// Slab-backed object table (seL4 keeps objects inside untyped memory; the
 /// kernel-side bookkeeping table must not require a single multi-MiB
-/// contiguous kernel-heap block to grow — issue #31). Each slot is an
-/// individually heap-allocated `Entry` (small pooled size class), and only the
-/// compact `Vec<*mut Entry>` index grows. Growth failures are reported as
-/// `None` (NotEnoughMemory) instead of aborting the kernel.
+/// contiguous kernel-heap block to grow — issues #31/#33). Entries live in
+/// 4 KiB PMM slabs (`ENTRIES_PER_SLAB` per page); only the slab pointer list
+/// grows. Allocation failure is reported as `None` (NotEnoughMemory).
 pub(crate) struct ObjTable {
-    slots: alloc::vec::Vec<*mut Entry>,
+    /// Packed slab pages, each holding `ENTRIES_PER_SLAB` `Entry` slots.
+    slabs: alloc::vec::Vec<*mut Entry>,
+    len: usize,
 }
 
 impl ObjTable {
-    const fn new() -> Self { ObjTable { slots: alloc::vec::Vec::new() } }
-    /// Free all per-slot entries (kernel shutdown/tests only).
+    const fn new() -> Self { ObjTable { slabs: alloc::vec::Vec::new(), len: 0 } }
     #[allow(dead_code)]
     pub(crate) fn clear(&mut self) {
-        let layout = core::alloc::Layout::new::<Entry>();
-        for p in self.slots.drain(..) {
-            unsafe { alloc::alloc::dealloc(p as *mut u8, layout); }
+        for p in self.slabs.drain(..) {
+            crate::pmm::free_frame(p as u64);
         }
+        self.len = 0;
     }
     #[inline]
-    pub(crate) fn len(&self) -> usize { self.slots.len() }
-    #[inline]
+    pub(crate) fn len(&self) -> usize { self.len }
+    /// Grow by one slab (a 4 KiB PMM page) when the current last slab is full.
     fn grow_one(&mut self) -> bool {
-        if self.slots.try_reserve(1).is_err() { return false; }
-        let layout = core::alloc::Layout::new::<Entry>();
-        let p = unsafe { alloc::alloc::alloc(layout) as *mut Entry };
-        if p.is_null() { return false; }
-        unsafe { core::ptr::write(p, DEAD); }
-        self.slots.push(p);
+        if self.len % ENTRIES_PER_SLAB != 0 {
+            // Current slab still has room: only the index must extend.
+            if self.slabs.try_reserve(0).is_err() { return false; }
+            self.len += 1;
+            return true;
+        }
+        if self.slabs.try_reserve(1).is_err() { return false; }
+        let page = match crate::pmm::alloc_frame() { Some(p) => p, None => return false };
+        let p = page as *mut Entry;
+        unsafe {
+            for i in 0..ENTRIES_PER_SLAB { core::ptr::write(p.add(i), DEAD); }
+        }
+        self.slabs.push(p);
+        self.len += 1;
         true
+    }
+    #[inline]
+    fn get(&self, i: usize) -> &Entry {
+        let si = i / ENTRIES_PER_SLAB;
+        let off = i % ENTRIES_PER_SLAB;
+        unsafe { &*self.slabs[si].add(off) }
+    }
+    #[inline]
+    fn get_mut(&mut self, i: usize) -> &mut Entry {
+        let si = i / ENTRIES_PER_SLAB;
+        let off = i % ENTRIES_PER_SLAB;
+        unsafe { &mut *self.slabs[si].add(off) }
     }
 }
 
 impl core::ops::Index<usize> for ObjTable {
     type Output = Entry;
     #[inline]
-    fn index(&self, i: usize) -> &Entry {
-        unsafe { &*self.slots[i] }
-    }
+    fn index(&self, i: usize) -> &Entry { self.get(i) }
 }
 impl core::ops::IndexMut<usize> for ObjTable {
     #[inline]
-    fn index_mut(&mut self, i: usize) -> &mut Entry {
-        unsafe { &mut *self.slots[i] }
-    }
+    fn index_mut(&mut self, i: usize) -> &mut Entry { self.get_mut(i) }
 }
 
 pub(crate) static OBJS: SyncCell<Option<ObjTable>> = SyncCell::new(None);

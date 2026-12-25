@@ -148,11 +148,18 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   `mdb_node_t` (`prev/next/revocable/firstBadged`), so `cte_t` is 32 bytes =
   `1 << seL4_SlotBits`; CNode slot arrays live in the CNode's untyped memory
   (`2^(radix+SlotBits)` bytes, compile-time asserted) and TCB embedded
-  CNode slots + kernel state live in the TCB's untyped memory. CNode/CNode
-  refill/revoke now follow seL4's MDB list (`cteInsert`, `cteMove`,
-  `cteSwap`, `emptySlot`, `isMDBParentOf`, `cteRevoke`, `isFinalCapability`).
-  Remaining: replace the global `Task` table with state embedded in the TCB
-  object, split `Entry` per object type, and drop the global `ObjTable`.
+  CNode slots + kernel state (`TcbObjectState` at `TCB_OFFSET`) live in the
+  TCB's untyped memory, which is authoritative for the TCB fields
+  (regs/TLS/space/prio/mcp/domain/flags/fault/bound_ntfn/SC/tid/vcpu/ept);
+  the scheduler Task mirrors them. CNode/CNode refill/revoke follow seL4's
+  MDB list (`cteInsert`, `cteMove`, `cteSwap`, `emptySlot`, `isMDBParentOf`,
+  `cteRevoke`, `isFinalCapability`). `Entry` per-type state is split into
+  `EpState`/`NtfnState`/`ScState`/`VsState`/`ReplyState`; Entry entries are
+  allocated from 4 KiB PMM slabs (7 per page) and the boot kernel reserve
+  scales with RAM (2%, 32..256 MiB), fixing issue #33 (1 KiB/Entry PMM
+  exhaustion under large Frame caches). Remaining: replace the global `Task`
+  table with state embedded in the TCB object and drop the global `ObjTable`
+  (objects become addressable by pointer as in seL4).
 - (removed) `easyos_payload` / `EASY_BOOTINFO_PAYLOAD` boot chunk (seL4-legal extra
   BootInfo chunk, platform extension).
 - x86 VMM nested-KVM compatibility heuristics (guest MSR shadows, EFER/IA32e

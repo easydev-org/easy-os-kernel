@@ -313,18 +313,21 @@ pub fn grant_root_caps(t: usize) -> bool {
     let mut slot = NUM_INITIAL_CAPS as u64;
     let ram_cap = MAX_NUM_BOOTINFO_UNTYPED_CAPS - dev_page_n;
     // seL4 hands all free memory to the root task as untypeds. easyos still
-    // allocates VSpace page tables, VCPU VMCS pages and kernel metadata from the
-    // PMM bitmap at runtime (until kernel objects are fully carved from untyped,
-    // audit 2.3), so keep a small explicit reserve out of the untyped region for
-    // those kernel-internal allocations: 8192 frames = 32 MiB (the static
-    // metadata pool `pmm::init_kernel_pool` is part of it).
-    const KERNEL_RESERVE_FRAMES: usize = 8192;
+    // allocates VSpace page tables, VCPU VMCS pages and the object table's
+    // Entry slabs from the PMM bitmap at runtime (until kernel objects are
+    // fully carved from untyped, audit 2.3), so keep an explicit reserve out
+    // of the untyped region. The reserve scales with RAM (2%, min 32 MiB,
+    // max 256 MiB) so large desktops can create tens of thousands of Frame
+    // objects without exhausting it (issue #33).
+    let ram_frames = (crate::pmm::ram_top() / crate::pmm::FRAME_SIZE as u64) as usize;
+    let scaled = ram_frames / 50;
+    let reserve_frames: usize = scaled.max(8192).min(65536);
     // seL4 create_untypeds iterates ALL free regions of the boot memory map,
     // not only the largest one; keep the small kernel reserve out of the first
     // (usually largest) run only so multiple RAM segments are all exposed.
     let mut runs: [(u64, usize); 64] = [(0, 0); 64];
     let nruns = crate::pmm::free_runs(&mut runs, 1 << MIN_UNTYPED_BITS as usize);
-    let mut reserve_left = KERNEL_RESERVE_FRAMES;
+    let mut reserve_left = reserve_frames;
     for run_i in 0..nruns.min(runs.len()) {
         let (base, mut frames) = runs[run_i];
         if reserve_left > 0 && frames > 1 {

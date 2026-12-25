@@ -268,4 +268,31 @@ pub(crate) unsafe fn run() {
             }
         }
     }
+
+    // issue #33: the object table must scale to thousands of live objects
+    // (each Entry lives in a 4 KiB PMM slab, 32 B/slot-level charging) and a
+    // following retype must still succeed.
+    {
+        let ut = boot_untyped();
+        // A radix-14 CNode (16384 slots, 512 KiB) as destination for the
+        // batch of Frames so the root CNode does not fill up.
+        let dst_cnode = retype(ut, OT_CAP_TABLE, 14, 1);
+        check(!is_err(dst_cnode), "cap_bigobj_cnode_create");
+        if !is_err(dst_cnode) {
+            let mut made = 0u64;
+            let mut i = 0u64;
+            let batch = 256u64;
+            while i < 4096 {
+                let r = invoke_caps(ut, INV_UNTYPEDRETYPE,
+                    &[OT_PAGE, 12, 0, 0, i, batch], &[dst_cnode]);
+                if r != 0 { break; }
+                i += batch;
+                made += batch;
+            }
+            check(made == 4096, "cap_bigobj_retype_4096_frames");
+            // A further endpoint retype must still succeed after 4k objects.
+            let epx = retype(ut, OT_ENDPOINT, 4, 1);
+            check(!is_err(epx), "cap_bigobj_followup_retype");
+        }
+    }
 }
