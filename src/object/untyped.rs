@@ -18,7 +18,6 @@ fn init_entry(ty: ObjType, frame: u64, len: u64, from_untyped: bool) -> Entry {
     e.frame = frame;
     e.mmio_len = len;
     e.from_untyped = from_untyped;
-    e.bound_tcb = -1;
     e.irq_h.irq = 255;
     e
 }
@@ -296,6 +295,7 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
         ObjType::Notification => {
             let mut e = init_entry(ObjType::Notification, base, 0, true);
             e.mmio_len = 1u64 << NOTIFICATION_BITS;
+            crate::object::init_notification_object_memory(base);
             let id = take_slot(e)?;
             (ty, id, ObjKind::Notification(id))
         }

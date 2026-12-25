@@ -785,7 +785,7 @@ pub fn release_task_objects(tid: usize) {
                 if sc_state_mut(&mut (*objs())[i]).tcb == t as i32 { sc_state_mut(&mut (*objs())[i]).tcb = -1; }
             }
             ObjType::Notification => {
-                if (*objs())[i].bound_tcb == t as i32 { (*objs())[i].bound_tcb = -1; }
+                if ntfn_state_mut(&mut (*objs())[i]).bound_tcb == t as i32 { ntfn_state_mut(&mut (*objs())[i]).bound_tcb = -1; }
                 let _nl = NOTIFY_LOCK.lock();
                 ntfn_state_mut(&mut (*objs())[i]).q.remove(tid);
                 if ntfn_state_mut(&mut (*objs())[i]).q.head() == 0 && ntfn_state_mut(&mut (*objs())[i]).state == NTFN_WAITING {
@@ -969,8 +969,7 @@ fn take_slot_obj(ty: ObjType) -> Option<u64> {
     let i = alloc_obj_slot()?;
     let mut e = DEAD;
     e.live = true; e.ty = ty;
-    e.bound_tcb = -1; e.irq_h.irq = 255;
-    e.sc.tcb = -1;
+    e.irq_h.irq = 255;
     (*objs())[i] = e;
     Some(crate::object::obj_id_at(i))
 }
@@ -1192,10 +1191,11 @@ pub fn create_ioport(first: u64, last: u64) -> Option<u64> {
     Some(id)
 }
 
+/// seL4 VCPU_SetTCB: the bound TCB pointer lives in the VCPU object's own
+/// state (vmm Vcpu.bound_tcb), not in the object table.
 pub fn vcpu_set_tcb(vcpu_id: u64, tcb_id: u64) -> bool {
     if let Some(i) = idx(vcpu_id) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::Vcpu {
-            (*objs())[i].vcpu_tcb = tcb_id;
             if let Some(h) = vcpu_handle(vcpu_id) {
                 return crate::vmm::set_tcb(h, tcb_id);
             }
@@ -1208,7 +1208,7 @@ pub fn vcpu_set_tcb(vcpu_id: u64, tcb_id: u64) -> bool {
 pub fn vcpu_tcb(vcpu_id: u64) -> u64 {
     match idx(vcpu_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Vcpu => {
-            (*objs())[i].vcpu_tcb
+            vcpu_handle(vcpu_id).and_then(|h| crate::vmm::get_tcb(h)).unwrap_or(0)
         }
         _ => 0,
     }

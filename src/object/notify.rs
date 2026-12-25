@@ -16,7 +16,7 @@ pub fn notify_signal(id: u64, badge: u64) -> bool {
     let e = match entry(id) { Some(e) if e.ty == ObjType::Notification => e, _ => return false };
     match ntfn_state_mut(e).state {
         NTFN_IDLE => {
-            let tcb = e.bound_tcb;
+            let tcb = ntfn_state_mut(e).bound_tcb;
             if tcb >= 0 {
                 if crate::sched::notification_wake_bound(tcb as usize, id, badge) {
                     return true;
@@ -52,7 +52,7 @@ pub fn notification_bound_take(id: u64) -> Option<(i32, u64)> {
     let b = ntfn_state_mut(e).badge;
     ntfn_state_mut(e).badge = 0;
     ntfn_state_mut(e).state = NTFN_IDLE;
-    Some((e.bound_tcb, b))
+    Some((ntfn_state_mut(e).bound_tcb, b))
 }
 
 pub fn notification_state(id: u64) -> u8 {
@@ -89,14 +89,14 @@ pub fn notification_bind_tcb(notif_id: u64, tid: i32) -> bool {
             if tid >= 0 {
                 for i in 0..objs().len() {
                     if (*objs())[i].live && (*objs())[i].ty == ObjType::Notification
-                        && (*objs())[i].bound_tcb == tid
+                        && ntfn_state_mut(&mut (*objs())[i]).bound_tcb == tid
                         && crate::object::obj_id_at(i) != notif_id
                     {
                         return false;
                     }
                 }
             }
-            e.bound_tcb = tid;
+            ntfn_state_mut(e).bound_tcb = tid;
             true
         }
         _ => false,
@@ -106,7 +106,7 @@ pub fn notification_bind_tcb(notif_id: u64, tid: i32) -> bool {
 pub fn notification_unbind_tcb(notif_id: u64) {
     let _l = NOTIFY_LOCK.lock();
     if let Some(e) = entry(notif_id) {
-        if e.ty == ObjType::Notification { e.bound_tcb = -1; }
+        if e.ty == ObjType::Notification { ntfn_state_mut(e).bound_tcb = -1; }
     }
 }
 
@@ -122,7 +122,7 @@ pub fn notification_has_waiters(notif_id: u64) -> bool {
 pub fn notification_bound_tcb(notif_id: u64) -> i32 {
     let _l = NOTIFY_LOCK.lock();
     match entry(notif_id) {
-        Some(e) if e.ty == ObjType::Notification => e.bound_tcb,
+        Some(e) if e.ty == ObjType::Notification => ntfn_state_mut(e).bound_tcb,
         _ => -1,
     }
 }

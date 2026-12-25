@@ -51,11 +51,13 @@ pub(crate) struct NtfnState {
     pub(crate) sc: u64,
     /// seL4 NtfnState (0=Idle,1=Waiting,2=Active).
     pub(crate) state: u8,
+    /// seL4 `ntfnBoundTCB` (tid, -1 = none): lives in the notification object.
+    pub(crate) bound_tcb: i32,
     pub(crate) q: crate::sched::WaitQ,
     pub(crate) badge: u64,
 }
 impl NtfnState {
-    pub(crate) const fn new() -> Self { NtfnState { sc: 0, state: 0, q: crate::sched::WaitQ::new(), badge: 0 } }
+    pub(crate) const fn new() -> Self { NtfnState { sc: 0, state: 0, bound_tcb: -1, q: crate::sched::WaitQ::new(), badge: 0 } }
 }
 
 /// SchedContext object state (seL4 `sched_context_t`): budget/period, refill
@@ -211,23 +213,18 @@ pub(crate) struct Entry {
     pub(crate) frame: u64,
     pub(crate) mmio_base: u64,
     pub(crate) mmio_len: u64,
-    pub(crate) bound_tcb: i32,
     pub(crate) from_untyped: bool,
     /// Untyped ownership: id of the parent untyped (0 if not carved from one)
     /// and number of live child objects carved from this untyped.
     pub(crate) untyped_parent: u64,
     pub(crate) untyped_children: u32,
-    pub(crate) sc: ScState,
     pub(crate) fr: FrameState,
-    pub(crate) reply: ReplyState,
     pub(crate) cnode: crate::cap::CapTable,
-    /// Per-type object state (split out of the Entry union).
-    pub(crate) ntfn: NtfnState,
-    pub(crate) ep: EpState,
+    /// Per-type object state (Endpoint/Notification/Reply/SchedContext state
+    /// lives in the object's own untyped memory, not in the Entry).
     pub(crate) vs: VsState,
     pub(crate) asid: AsidPoolState,
     pub(crate) irq_h: IrqHandlerState,
-    pub(crate) vcpu_tcb: u64,
     /// Reply object call sequence (stale-reply-reuse guard; the seL4 reply_t
     /// fields themselves live in the reply object's untyped memory).
     pub(crate) reply_seq: u64,
@@ -258,13 +255,11 @@ impl FaultInfo {
 
 pub(crate) const DEAD: Entry = Entry {
     live: false, ty: ObjType::Endpoint, frame: 0, mmio_base: 0, mmio_len: 0,
-    bound_tcb: -1, from_untyped: false,
+    from_untyped: false,
     untyped_parent: 0, untyped_children: 0,
-    sc: ScState::new(), fr: FrameState::new(), reply: ReplyState::new(),
-    cnode: crate::cap::CapTable::new(),
-    ntfn: NtfnState::new(), ep: EpState::new(), vs: VsState::new(),
+    fr: FrameState::new(), cnode: crate::cap::CapTable::new(),
+    vs: VsState::new(),
     asid: AsidPoolState::new(), irq_h: IrqHandlerState::new(),
-    vcpu_tcb: 0,
     reply_seq: 0,
 };
 
@@ -456,7 +451,6 @@ fn new_entry(ty: ObjType) -> Entry {
     let mut e = DEAD;
     e.live = true;
     e.ty = ty;
-    e.bound_tcb = -1;
     e.irq_h.irq = 255;
     e
 }
@@ -603,12 +597,14 @@ pub fn endpoint_index(id: u64) -> Option<usize> {
 /// endpoint object's own untyped memory at `Entry.frame` (16 bytes, zeroed on
 /// retype => empty queues). Kernel-created endpoints without untyped backing
 /// fall back to the Entry copy.
-#[inline]
+static EMPTY_EP: SyncCell<crate::sched::Endpoint> = SyncCell::new(crate::sched::Endpoint::new());
+
+/// seL4 `endpoint_t` lives in the endpoint object's own untyped memory.
 pub(crate) fn ep_queue_mut(e: &mut Entry) -> &'static mut crate::sched::Endpoint {
     if e.ty == ObjType::Endpoint && e.frame != 0 {
         unsafe { &mut *(e.frame as *mut crate::sched::Endpoint) }
     } else {
-        unsafe { &mut *(&mut e.ep.q as *mut crate::sched::Endpoint) }
+        unsafe { &mut *EMPTY_EP.get() }
     }
 }
 
@@ -616,14 +612,24 @@ pub(crate) fn ep_queue_mut(e: &mut Entry) -> &'static mut crate::sched::Endpoint
 /// queue live in the notification object's own untyped memory at `Entry.frame`
 /// (zeroed on retype == idle/empty). Falls back to the Entry copy when the
 /// object has no untyped backing.
-#[inline]
+static EMPTY_NTFN: SyncCell<NtfnState> = SyncCell::new(NtfnState::new());
+
+/// Initialise a notification object's in-untyped state (seL4
+/// createObject(Notification)): idle, no bound TCB (bound_tcb = -1), empty
+/// wait queue. Retype zeroes the object memory, so bound_tcb must be set.
+pub fn init_notification_object_memory(base: u64) {
+    if base == 0 { return; }
+    unsafe { core::ptr::write(base as *mut NtfnState, NtfnState::new()); }
+}
+
+/// seL4 `notification_t` lives in the notification object's own untyped memory.
 pub(crate) fn ntfn_state_mut(e: &mut Entry) -> &'static mut NtfnState {
     if e.ty == ObjType::Notification && e.frame != 0
         && e.mmio_len >= core::mem::size_of::<NtfnState>() as u64
     {
         unsafe { &mut *(e.frame as *mut NtfnState) }
     } else {
-        unsafe { &mut *(&mut e.ntfn as *mut NtfnState) }
+        unsafe { &mut *EMPTY_NTFN.get() }
     }
 }
 
@@ -637,13 +643,14 @@ pub(crate) const SC_CORE_SIZE: usize = core::mem::size_of::<ScState>();
 const _: () = assert!(SC_CORE_SIZE <= 96);
 const _: () = assert!(SC_CORE_SIZE + 2 * 16 <= (1usize << crate::abi::MIN_SCHED_CONTEXT_BITS));
 
-#[inline]
+static EMPTY_SC: SyncCell<ScState> = SyncCell::new(ScState::new());
+
+/// seL4 `sched_context_t` lives in the SC object's own untyped memory.
 pub(crate) fn sc_state_mut(e: &Entry) -> &'static mut ScState {
     if e.ty == ObjType::SchedContext && e.frame != 0 && e.mmio_len >= SC_CORE_SIZE as u64 {
         unsafe { &mut *(e.frame as *mut ScState) }
     } else {
-        let p = core::ptr::addr_of!(e.sc) as *mut ScState;
-        unsafe { &mut *p }
+        unsafe { &mut *EMPTY_SC.get() }
     }
 }
 
@@ -684,14 +691,16 @@ pub fn init_sched_context_memory(base: u64, size_bits: u32) {
 /// reply object's own untyped memory at `Entry.frame` (zeroed on retype, then
 /// `to = -1` is written by `init_reply_object_memory`). Falls back to the
 /// Entry copy when the object has no untyped backing.
-#[inline]
+static EMPTY_REPLY: SyncCell<ReplyState> = SyncCell::new(ReplyState::new());
+
+/// seL4 `reply_t` lives in the reply object's own untyped memory.
 pub(crate) fn reply_state_mut(e: &mut Entry) -> &'static mut ReplyState {
     if e.ty == ObjType::Reply && e.frame != 0
         && e.mmio_len >= core::mem::size_of::<ReplyState>() as u64
     {
         unsafe { &mut *(e.frame as *mut ReplyState) }
     } else {
-        unsafe { &mut *(&mut e.reply as *mut ReplyState) }
+        unsafe { &mut *EMPTY_REPLY.get() }
     }
 }
 
