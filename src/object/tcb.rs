@@ -987,10 +987,25 @@ pub fn sc_ntfn(sc_id: u64) -> u64 {
 pub fn create_asid_pool(base_asid: u64, phys: u64) -> Option<u64> {
     let id = take_slot_obj(ObjType::AsidPool)?;
     if let Some(i) = idx(id) {
-        (*objs())[i].asid.base = base_asid;
-        (*objs())[i].asid.used = 0;
         (*objs())[i].frame = phys;
         (*objs())[i].mmio_len = 1 << crate::abi::ASID_POOL_BITS;
+        // Kernel-created pools (boot init pool / ASIDControlMakePool) have no
+        // untyped backing page of their own; their state stays in the Entry.
+        let e = &mut (*objs())[i];
+        asid_pool_state_mut(e).base = base_asid;
+        asid_pool_state_mut(e).used = 0;
+    }
+    Some(id)
+}
+
+/// seL4 `performASIDControlInvocation`: the ASID pool is created inside the
+/// caller's 4 KiB untyped page (the page becomes the pool object).
+pub fn create_asid_pool_from_untyped(base_asid: u64, phys: u64) -> Option<u64> {
+    let id = create_asid_pool(base_asid, phys)?;
+    if let Some(i) = idx(id) {
+        (*objs())[i].from_untyped = true;
+        (*objs())[i].mmio_len = 1 << crate::abi::ASID_POOL_BITS;
+        crate::object::init_asid_pool_memory(phys, base_asid);
     }
     Some(id)
 }
@@ -1059,7 +1074,7 @@ pub fn asid_pool_register_slot(pool_id: u64, base: u64) {
 pub fn asid_pool_base_of(pool_id: u64) -> Option<u64> {
     idx(pool_id).and_then(|i| {
         let e = &(*objs())[i];
-        if e.live && e.ty == ObjType::AsidPool { Some(e.asid.base) } else { None }
+        if e.live && e.ty == ObjType::AsidPool { Some(asid_pool_state_mut(e).base) } else { None }
     })
 }
 
@@ -1070,7 +1085,7 @@ pub fn asid_pool_registered(pool_id: u64) -> bool {
     };
     if !live { return false; }
     let base = match idx(pool_id) {
-        Some(i) => (*objs())[i].asid.base >> crate::abi::ASID_POOL_INDEX_BITS,
+        Some(i) => asid_pool_state_mut(&(*objs())[i]).base >> crate::abi::ASID_POOL_INDEX_BITS,
         None => return false,
     };
     let n = 1u64 << crate::abi::NUM_ASID_POOLS_BITS;
@@ -1088,13 +1103,13 @@ pub fn asid_pool_at_base(base: u64) -> u64 {
 pub fn asid_pool_alloc(pool_id: u64) -> Option<u64> {
     let i = idx(pool_id)?;
     if !(*objs())[i].live || (*objs())[i].ty != ObjType::AsidPool { return None; }
-    let used = (*objs())[i].asid.used;
-    let base = (*objs())[i].asid.base;
+    let used = asid_pool_state_mut(&(*objs())[i]).used;
+    let base = asid_pool_state_mut(&(*objs())[i]).base;
     // Bit 0 of the pool is skipped when base==0: ASID 0 is asidInvalid in seL4.
     for bit in 0..(1u64 << crate::abi::ASID_POOL_INDEX_BITS) {
         if base + bit == 0 { continue; }
         if used & (1u64 << bit) == 0 {
-            (*objs())[i].asid.used |= 1u64 << bit;
+            asid_pool_state_mut(&(*objs())[i]).used |= 1u64 << bit;
             return Some(base + bit);
         }
     }
@@ -1131,10 +1146,11 @@ pub fn asid_pool_free(asid: u64) {
     for i in 0..objs().len() {
         let e = &mut (*objs())[i];
         if !e.live || e.ty != ObjType::AsidPool { continue; }
-        if (e.asid.base >> crate::abi::ASID_POOL_INDEX_BITS) != pool_slot { continue; }
-        let bit = asid - e.asid.base;
+        let pbase = asid_pool_state_mut(e).base;
+        if (pbase >> crate::abi::ASID_POOL_INDEX_BITS) != pool_slot { continue; }
+        let bit = asid - pbase;
         if bit < (1u64 << crate::abi::ASID_POOL_INDEX_BITS) {
-            e.asid.used &= !(1u64 << bit);
+            asid_pool_state_mut(e).used &= !(1u64 << bit);
         }
         asid_map_set(asid, ASID_MAP_INVALID);
     }

@@ -2388,7 +2388,7 @@ fn decode_asid_control_invocation(a: &Args, length: u64) -> Result<(), u64> {
     if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
     let (phys, len) = object::untyped_info(untyped_id).ok_or(SE_INVALID_CAPABILITY)?;
     if len < (1u64 << ASID_POOL_BITS) { return Err(SE_INVALID_CAPABILITY); }
-    let pid = object::create_asid_pool(base << ASID_POOL_INDEX_BITS, phys).ok_or(SE_NOT_ENOUGH_MEMORY)?;
+    let pid = object::create_asid_pool_from_untyped(base << ASID_POOL_INDEX_BITS, phys).ok_or(SE_NOT_ENOUGH_MEMORY)?;
     object::asid_pool_register_slot(pid, base);
     object::untyped_add_child(untyped_id, pid);
     // seL4 createObject(ASIDPool): the whole 4 KiB untyped becomes the pool's

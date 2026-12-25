@@ -154,6 +154,37 @@ impl AsidPoolState {
     pub(crate) const fn new() -> Self { AsidPoolState { base: 0, used: 0 } }
 }
 
+/// ASID pool object state (seL4 `asid_pool_t` = 4 KiB: 512 asid_map_t
+/// entries). easyos keeps the pool's base ASID and allocated-slot bitmap; for
+/// an AsidPool carved from untyped they live in the object's own memory at
+/// `Entry.frame` (zeroed on retype). VSpace/EptPml4 (stored ASID) and IoPort
+/// (first/last port) reuse the Entry `asid` field directly.
+pub(crate) const ASID_POOL_STATE_BYTES: usize = 16;
+const _: () = assert!(core::mem::size_of::<AsidPoolState>() <= ASID_POOL_STATE_BYTES);
+const _: () = assert!(ASID_POOL_STATE_BYTES <= (1usize << crate::abi::ASID_POOL_BITS));
+
+#[inline]
+pub(crate) fn asid_pool_state_mut(e: &Entry) -> &'static mut AsidPoolState {
+    if e.ty == ObjType::AsidPool && e.from_untyped && e.frame != 0
+        && e.mmio_len >= ASID_POOL_STATE_BYTES as u64
+    {
+        unsafe { &mut *(e.frame as *mut AsidPoolState) }
+    } else {
+        let p = core::ptr::addr_of!(e.asid) as *mut AsidPoolState;
+        unsafe { &mut *p }
+    }
+}
+
+/// Initialise an ASID pool object's memory (seL4 createObject(ASIDPool)):
+/// zero the 4 KiB object page and write the pool base.
+pub fn init_asid_pool_memory(base: u64, base_asid: u64) {
+    if base == 0 { return; }
+    unsafe {
+        core::ptr::write_bytes(base as *mut u8, 0, 1usize << crate::abi::ASID_POOL_BITS);
+        core::ptr::write(base as *mut AsidPoolState, AsidPoolState { base: base_asid, used: 0 });
+    }
+}
+
 /// Frame object state (seL4 `user_data_t` page frame).
 #[derive(Clone, Copy)]
 pub(crate) struct FrameState {
