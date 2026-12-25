@@ -70,7 +70,6 @@ pub(crate) struct ScState {
     pub(crate) max_refills: u8,
     pub(crate) consumed: u64,
     pub(crate) ntfn: u64,
-    pub(crate) refill: [(u64, u64); MAX_SC_REFILL],
     pub(crate) refill_n: u8,
     pub(crate) refill_head: u8,
     pub(crate) refill_tail: u8,
@@ -81,7 +80,7 @@ impl ScState {
     pub(crate) const fn new() -> Self {
         ScState {
             budget: 0, period: 0, tcb: -1, badge: 0, sporadic: false, max_refills: 0,
-            consumed: 0, ntfn: 0, refill: [(0, 0); MAX_SC_REFILL], refill_n: 0,
+            consumed: 0, ntfn: 0, refill_n: 0,
             refill_head: 0, refill_tail: 0, refill_max: 0, core: 0,
         }
     }
@@ -526,6 +525,20 @@ pub fn create(ty: ObjType) -> Option<u64> {
         ObjType::Reply | ObjType::IrqHandler | ObjType::IrqControl | ObjType::AsidPool => {
             alloc_slot(ty, |_| {})
         }
+        ObjType::SchedContext => {
+            // Kernel-created SchedContext (boot init SC): give it an object page
+            // from the kernel metadata pool so its core + refill queue live in
+            // object memory like retyped SCs (seL4 boot creates it from untyped).
+            let page = pmm::alloc_meta_contiguous(1)?;
+            let id = alloc_slot(ObjType::SchedContext, |e| {
+                e.frame = page;
+                e.mmio_len = pmm::FRAME_SIZE as u64;
+                e.from_untyped = false;
+            });
+            if id.is_none() { pmm::free_frame(page); return None; }
+            crate::object::init_sched_context_memory(page, 12);
+            id
+        }
         ObjType::PageTable => {
             let frame = crate::pagetable::alloc_table_frame()?;
             let id = alloc_slot(ObjType::PageTable, |e| { e.frame = frame; e.fr.size = 4096; });
@@ -636,6 +649,59 @@ pub(crate) fn ntfn_state_mut(e: &mut Entry) -> &'static mut NtfnState {
         unsafe { &mut *(e.frame as *mut NtfnState) }
     } else {
         unsafe { &mut *(&mut e.ntfn as *mut NtfnState) }
+    }
+}
+
+/// SchedContext object layout (seL4 `sched_context_t` + refill array): the
+/// core state sits at the object base and the `(rTime, rAmount)` refill queue
+/// immediately after it, both inside the object's untyped memory. The core is
+/// smaller than seL4's 96-byte sched_context_t; compile-time asserts keep it
+/// within the seL4 core size and the minimum 128-byte SC object able to hold
+/// the two MIN_REFILLS entries.
+pub(crate) const SC_CORE_SIZE: usize = core::mem::size_of::<ScState>();
+const _: () = assert!(SC_CORE_SIZE <= 96);
+const _: () = assert!(SC_CORE_SIZE + 2 * 16 <= (1usize << crate::abi::MIN_SCHED_CONTEXT_BITS));
+
+#[inline]
+pub(crate) fn sc_state_mut(e: &Entry) -> &'static mut ScState {
+    if e.ty == ObjType::SchedContext && e.frame != 0 && e.mmio_len >= SC_CORE_SIZE as u64 {
+        unsafe { &mut *(e.frame as *mut ScState) }
+    } else {
+        let p = core::ptr::addr_of!(e.sc) as *mut ScState;
+        unsafe { &mut *p }
+    }
+}
+
+/// Refill capacity of an SC object: `(size - core) / 16`, capped at
+/// `MAX_SC_REFILL` (seL4 `seL4_MaxExtraRefills` limits the user-visible
+/// capacity to the same object-size formula).
+#[inline]
+pub(crate) fn sc_refill_cap(e: &Entry) -> usize {
+    if e.ty == ObjType::SchedContext && e.frame != 0 && e.mmio_len > SC_CORE_SIZE as u64 {
+        (((e.mmio_len - SC_CORE_SIZE as u64) / 16) as usize).min(MAX_SC_REFILL)
+    } else { 0 }
+}
+
+#[inline]
+pub(crate) fn sc_refill_get(e: &Entry, idx: usize) -> (u64, u64) {
+    if idx >= sc_refill_cap(e) { return (0, 0); }
+    unsafe { *((e.frame + SC_CORE_SIZE as u64) as *const (u64, u64)).add(idx) }
+}
+
+#[inline]
+pub(crate) fn sc_refill_set(e: &Entry, idx: usize, v: (u64, u64)) {
+    if idx >= sc_refill_cap(e) { return; }
+    unsafe { *((e.frame + SC_CORE_SIZE as u64) as *mut (u64, u64)).add(idx) = v; }
+}
+
+/// Initialise a SchedContext object's memory (seL4 createObject(SchedContext)):
+/// core state at base (tcb = -1) and a zeroed refill queue after it.
+pub fn init_sched_context_memory(base: u64, size_bits: u32) {
+    if base == 0 || size_bits < crate::abi::MIN_SCHED_CONTEXT_BITS || size_bits > 20 { return; }
+    let bytes = 1usize << size_bits;
+    unsafe {
+        core::ptr::write_bytes(base as *mut u8, 0, bytes);
+        core::ptr::write(base as *mut ScState, ScState::new());
     }
 }
 

@@ -307,8 +307,11 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             (ty, id, ObjKind::Reply(id))
         }
         ObjType::SchedContext => {
+            // seL4 createObject(SchedContext): sched_context_t + refill queue
+            // live in the object's own untyped memory at `base`.
             let mut e = init_entry(ObjType::SchedContext, base, 0, true);
             e.mmio_len = 1u64 << (user_size as u32);
+            crate::object::init_sched_context_memory(base, user_size as u32);
             let id = take_slot(e)?;
             (ty, id, ObjKind::SchedContext(id, user_size as u32))
         }

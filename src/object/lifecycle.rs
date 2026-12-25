@@ -207,7 +207,7 @@ pub fn destroy(id: u64) -> usize {
             else { (*objs())[i].cnode = crate::cap::CapTable::new(); }
         }
         if t == ObjType::SchedContext {
-            let bound = (*objs())[i].sc.tcb;
+            let bound = sc_state_mut(&mut (*objs())[i]).tcb;
             if bound > 0 && (bound as usize) < crate::sched::task_count() {
                 crate::sched::unbind_sc_from_task(bound as usize);
             }
@@ -505,6 +505,11 @@ pub fn destroy(id: u64) -> usize {
                     crate::sched::unmap_frame_everywhere(f);
                     pmm::free_frame(f);
                 }
+            }
+            ObjType::SchedContext => {
+                // Kernel-created SC (boot init SC) owns a metadata-pool page;
+                // it was never mapped into a user VSpace.
+                pmm::free_meta_or_frame(frame);
             }
             ObjType::Frame => {
                 // Frames created by the kernel outside any untyped (boot payload
