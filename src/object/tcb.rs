@@ -969,7 +969,6 @@ fn take_slot_obj(ty: ObjType) -> Option<u64> {
     let i = alloc_obj_slot()?;
     let mut e = DEAD;
     e.live = true; e.ty = ty;
-    e.irq_h.irq = 255;
     (*objs())[i] = e;
     Some(crate::object::obj_id_at(i))
 }

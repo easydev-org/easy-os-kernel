@@ -126,26 +126,6 @@ impl ReplyState {
     }
 }
 
-/// IRQ handler object state (seL4 `irq_handler` / interrupt_t).
-#[derive(Clone, Copy)]
-pub(crate) struct IrqHandlerState {
-    pub(crate) irq: u8,
-    pub(crate) active: bool,
-    pub(crate) ioapic: u8,
-    pub(crate) pin: u8,
-    pub(crate) trigger: bool,
-    pub(crate) bus: u8,
-    pub(crate) dev: u8,
-    pub(crate) func: u8,
-    pub(crate) handle: u8,
-}
-impl IrqHandlerState {
-    pub(crate) const fn new() -> Self {
-        IrqHandlerState { irq: 255, active: false, ioapic: 255, pin: 255,
-            trigger: false, bus: 0, dev: 0, func: 0, handle: 0 }
-    }
-}
-
 /// ASID pool object state (seL4 `asid_pool_t`).
 #[derive(Clone, Copy)]
 pub(crate) struct AsidPoolState {
@@ -224,7 +204,6 @@ pub(crate) struct Entry {
     /// lives in the object's own untyped memory, not in the Entry).
     pub(crate) vs: VsState,
     pub(crate) asid: AsidPoolState,
-    pub(crate) irq_h: IrqHandlerState,
     /// Reply object call sequence (stale-reply-reuse guard; the seL4 reply_t
     /// fields themselves live in the reply object's untyped memory).
     pub(crate) reply_seq: u64,
@@ -259,7 +238,7 @@ pub(crate) const DEAD: Entry = Entry {
     untyped_parent: 0, untyped_children: 0,
     fr: FrameState::new(), cnode: crate::cap::CapTable::new(),
     vs: VsState::new(),
-    asid: AsidPoolState::new(), irq_h: IrqHandlerState::new(),
+    asid: AsidPoolState::new(),
     reply_seq: 0,
 };
 
@@ -451,7 +430,6 @@ fn new_entry(ty: ObjType) -> Entry {
     let mut e = DEAD;
     e.live = true;
     e.ty = ty;
-    e.irq_h.irq = 255;
     e
 }
 

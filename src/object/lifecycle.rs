@@ -326,18 +326,9 @@ pub fn destroy(id: u64) -> usize {
             crate::object::ioport_set_range(first, last, false);
         }
         if t == ObjType::IrqHandler {
-            let irq = (*objs())[i].irq_h.irq;
-            for k in 0..objs().len() {
-                if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Notification
-                    && (*objs())[k].irq_h.irq == irq
-                {
-                    (*objs())[k].irq_h.irq = 255;
-                }
-            }
-            // seL4 deletedIRQHandler: the IRQ returns to Inactive once the
-            // handler object is finalised; irq_is_active is derived from live
-            // IrqHandler objects, so nothing else to clear here.
-            let _ = irq;
+            // seL4 deletedIRQHandler: clear the kernel-global IRQ state (line
+            // free, notification unbound) when the handler is finalised.
+            crate::object::irq_clear_handler(id);
         }
         if t == ObjType::Notification {
             // seL4 finaliseCap(notification) -> schedContextMaybeUnbindNtfn.
