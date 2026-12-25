@@ -255,11 +255,14 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                 }
                 OT_RISCV_PAGE_TABLE => {
                     if user_size == 0 {
-                        let root = crate::arch::new_kernel_space();
+                        // seL4 VSpace root: the object's own untyped page is
+                        // the L2 root table (init_vspace_root builds the kernel
+                        // identity map in place, like x86/aarch64).
+                        let _ = crate::arch::riscv64::paging::init_vspace_root(base);
                         let mut e = init_entry(ObjType::VSpace, base, 0, true);
-                        e.frame = root; e.fr.size = (4096) as u32;
+                        e.frame = base; e.fr.size = (4096) as u32;
                         let i = alloc_obj_slot()?;
-                        if !place_object_entry(i, e, root + VSPACE_ENTRY_OFF as u64) {
+                        if !place_object_entry(i, e, base + VSPACE_ENTRY_OFF as u64) {
                             free_obj_slot(i); return None;
                         }
                         let id = obj_id_at(i);
