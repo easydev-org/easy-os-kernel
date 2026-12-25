@@ -177,7 +177,9 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   object's untyped memory (core at base, refills after it; asserts: core <=
   seL4 96 B, core+2 refills <= 1<<MinSchedContextBits), and an ASID pool
   created by `ASIDControlMakePool` lives in the caller's 4 KiB untyped page
-  (`asid_pool_t`). Frame/PageTable/EPT/IOPageTable mapping metadata
+  (`asid_pool_t`). The stale-reply call-sequence counter is gone: reply
+  matching uses the reply's `replyTCBPtr` and the caller's pending-reply
+  back-pointer (`do_reply_transfer`), as in seL4. Frame/PageTable/EPT/IOPageTable mapping metadata
   (isMapped/mappedASID/mappedAddress/level/IOASID) lives only in the
   capabilities, as in seL4; the Entry side-table copies (`TableState`,
   `FrameState.refs`) are gone and `finalise_cap` detaches mappings from the
