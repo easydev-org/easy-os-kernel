@@ -891,8 +891,8 @@ pub fn sc_ntfn(sc_id: u64) -> u64 {
 pub fn create_asid_pool(base_asid: u64, phys: u64) -> Option<u64> {
     let id = take_slot_obj(ObjType::AsidPool)?;
     if let Some(i) = idx(id) {
-        (*objs())[i].asid_base = base_asid;
-        (*objs())[i].asid_used = 0;
+        (*objs())[i].asid.base = base_asid;
+        (*objs())[i].asid.used = 0;
         (*objs())[i].frame = phys;
         (*objs())[i].mmio_len = 1 << crate::abi::ASID_POOL_BITS;
     }
@@ -903,7 +903,7 @@ fn take_slot_obj(ty: ObjType) -> Option<u64> {
     let i = alloc_obj_slot()?;
     let mut e = DEAD;
     e.live = true; e.ty = ty;
-    e.waiter = -1; e.bound_tcb = -1; e.irq = 255;
+    e.waiter = -1; e.bound_tcb = -1; e.irq_h.irq = 255;
     e.sc.tcb = -1; e.reply.to = -1;
     (*objs())[i] = e;
     Some(OBJ_ID_BASE + (i as u64) + 1)
@@ -963,7 +963,7 @@ pub fn asid_pool_register_slot(pool_id: u64, base: u64) {
 pub fn asid_pool_base_of(pool_id: u64) -> Option<u64> {
     idx(pool_id).and_then(|i| {
         let e = &(*objs())[i];
-        if e.live && e.ty == ObjType::AsidPool { Some(e.asid_base) } else { None }
+        if e.live && e.ty == ObjType::AsidPool { Some(e.asid.base) } else { None }
     })
 }
 
@@ -974,7 +974,7 @@ pub fn asid_pool_registered(pool_id: u64) -> bool {
     };
     if !live { return false; }
     let base = match idx(pool_id) {
-        Some(i) => (*objs())[i].asid_base >> crate::abi::ASID_POOL_INDEX_BITS,
+        Some(i) => (*objs())[i].asid.base >> crate::abi::ASID_POOL_INDEX_BITS,
         None => return false,
     };
     let n = 1u64 << crate::abi::NUM_ASID_POOLS_BITS;
@@ -992,13 +992,13 @@ pub fn asid_pool_at_base(base: u64) -> u64 {
 pub fn asid_pool_alloc(pool_id: u64) -> Option<u64> {
     let i = idx(pool_id)?;
     if !(*objs())[i].live || (*objs())[i].ty != ObjType::AsidPool { return None; }
-    let used = (*objs())[i].asid_used;
-    let base = (*objs())[i].asid_base;
+    let used = (*objs())[i].asid.used;
+    let base = (*objs())[i].asid.base;
     // Bit 0 of the pool is skipped when base==0: ASID 0 is asidInvalid in seL4.
     for bit in 0..(1u64 << crate::abi::ASID_POOL_INDEX_BITS) {
         if base + bit == 0 { continue; }
         if used & (1u64 << bit) == 0 {
-            (*objs())[i].asid_used |= 1u64 << bit;
+            (*objs())[i].asid.used |= 1u64 << bit;
             return Some(base + bit);
         }
     }
@@ -1007,13 +1007,13 @@ pub fn asid_pool_alloc(pool_id: u64) -> Option<u64> {
 
 pub fn vspace_set_asid(vs_id: u64, asid: u64) {
     if let Some(i) = idx(vs_id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::VSpace { (*objs())[i].asid_used = asid; }
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::VSpace { (*objs())[i].asid.used = asid; }
     }
 }
 
 pub fn vspace_get_asid(vs_id: u64) -> Option<u64> {
     match idx(vs_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::VSpace => Some((*objs())[i].asid_used),
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::VSpace => Some((*objs())[i].asid.used),
         _ => None,
     }
 }
@@ -1035,10 +1035,10 @@ pub fn asid_pool_free(asid: u64) {
     for i in 0..objs().len() {
         let e = &mut (*objs())[i];
         if !e.live || e.ty != ObjType::AsidPool { continue; }
-        if (e.asid_base >> crate::abi::ASID_POOL_INDEX_BITS) != pool_slot { continue; }
-        let bit = asid - e.asid_base;
+        if (e.asid.base >> crate::abi::ASID_POOL_INDEX_BITS) != pool_slot { continue; }
+        let bit = asid - e.asid.base;
         if bit < (1u64 << crate::abi::ASID_POOL_INDEX_BITS) {
-            e.asid_used &= !(1u64 << bit);
+            e.asid.used &= !(1u64 << bit);
         }
         asid_map_set(asid, ASID_MAP_INVALID);
     }
@@ -1119,8 +1119,8 @@ pub fn create_ioport(first: u64, last: u64) -> Option<u64> {
     let id = take_slot_obj(ObjType::IrqHandler)?;
     if let Some(i) = idx(id) {
         (*objs())[i].ty = ObjType::IoPort;
-        (*objs())[i].asid_base = first;
-        (*objs())[i].asid_used = last;
+        (*objs())[i].asid.base = first;
+        (*objs())[i].asid.used = last;
     }
     Some(id)
 }
@@ -1187,7 +1187,7 @@ pub fn vcpu_vmwrite(vcpu_id: u64, field: u64, val: u64) -> bool {
 pub fn ioport_range(id: u64) -> Option<(u64, u64)> {
     match idx(id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IoPort => {
-            Some(((*objs())[i].asid_base, (*objs())[i].asid_used))
+            Some(((*objs())[i].asid.base, (*objs())[i].asid.used))
         }
         _ => None,
     }
@@ -1237,17 +1237,17 @@ pub fn iospace_unmap(root: u64, iova: u64) -> bool {
 pub fn ept_set_parent(id: u64, parent: u64, gpa: u64) {
     if let Some(i) = idx(id) {
         if (*objs())[i].live {
-            (*objs())[i].ept_parent = parent;
-            (*objs())[i].ept_gpa = gpa;
+            (*objs())[i].tbl.ept_parent = parent;
+            (*objs())[i].tbl.ept_gpa = gpa;
         }
     }
 }
 /// `(parent EPT PML4 id, gpa)` for a mapped EPT table object, None if unmapped.
 pub fn ept_parent(id: u64) -> Option<(u64, u64)> {
     match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ept_parent != 0 => {
+        Some(i) if (*objs())[i].live && (*objs())[i].tbl.ept_parent != 0 => {
             let e = &(*objs())[i];
-            Some((e.ept_parent, e.ept_gpa))
+            Some((e.tbl.ept_parent, e.tbl.ept_gpa))
         }
         _ => None,
     }
@@ -1366,7 +1366,7 @@ pub fn vspace_by_asid(asid: u64) -> u64 {
     if asid == 0 { return 0; }
     for i in 0..objs().len() {
         let e = &(*objs())[i];
-        if e.live && e.ty == ObjType::VSpace && e.asid_used == asid {
+        if e.live && e.ty == ObjType::VSpace && e.asid.used == asid {
             return OBJ_ID_BASE + (i as u64) + 1;
         }
     }
@@ -1392,7 +1392,7 @@ pub fn ept_pml4_by_asid(asid: u64) -> u64 {
     // Prefer the ASID map (seL4 findEPTForASID).
     for i in 0..objs().len() {
         let e = &(*objs())[i];
-        if e.live && e.ty == ObjType::EptPml4 && e.asid_used == asid {
+        if e.live && e.ty == ObjType::EptPml4 && e.asid.used == asid {
             return OBJ_ID_BASE + (i as u64) + 1;
         }
     }
@@ -1420,7 +1420,7 @@ pub fn ept_pml4_by_ref(v: u64) -> u64 {
 pub fn ept_set_asid(id: u64, asid: u64) {
     if let Some(i) = idx(id) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::EptPml4 {
-            (*objs())[i].asid_used = asid;
+            (*objs())[i].asid.used = asid;
         }
     }
 }

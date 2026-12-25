@@ -312,7 +312,7 @@ pub fn frame_id_by_phys(phys: u64) -> Option<u64> {
         for i in 0..objs().len() {
             let e = &(*objs())[i];
             if e.live && e.ty == ObjType::Frame && e.frame != 0 {
-                let sz = if e.frame_size == 0 { FRAME_SIZE_SMALL } else { e.frame_size };
+                let sz = if e.fr.size == 0 { FRAME_SIZE_SMALL } else { e.fr.size };
                 if f >= e.frame && f < e.frame + sz {
                     return Some(OBJ_ID_BASE + (i as u64) + 1);
                 }
@@ -377,8 +377,8 @@ pub fn vspace_split(vspace_id: u64, vaddr: u64) -> bool {
 pub(crate) fn bump_frame_refs(frame_id: u64, delta: i32) {
     if let Some(i) = idx(frame_id) {
         if (*objs())[i].live {
-            let cur = (*objs())[i].frame_refs as i32;
-            (*objs())[i].frame_refs = (cur + delta).max(0) as u32;
+            let cur = (*objs())[i].fr.refs as i32;
+            (*objs())[i].fr.refs = (cur + delta).max(0) as u32;
         }
     }
 }

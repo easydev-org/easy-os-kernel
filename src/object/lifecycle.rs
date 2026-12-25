@@ -105,7 +105,6 @@ pub fn any_cap_to(kind: crate::cap::ObjKind) -> bool {
         for s in 0..cap { if let Some(c) = caps.get(s) { if matches(&c) { return true; } } }
         // Task root/buffer/fault/timeout caps are derived capability instances
         // held by the thread outside its CapTable (seL4 TCB embedded slots).
-        let task = crate::sched::task_ref(t);
         for c in [crate::sched::task_root_cap(t), crate::sched::task_ipcbuf_cap(t), crate::sched::task_fault_cap(t), crate::sched::task_timeout_cap(t)] {
             if matches(&c) { return true; }
         }
@@ -139,7 +138,6 @@ pub fn count_caps_to(kind: crate::cap::ObjKind) -> usize {
     for t in 0..crate::sched::task_count() {
         let caps = crate::sched::task_caps(t);
         for s in 0..caps.capacity() { if let Some(c) = caps.get(s) { if matches(&c) { n += 1; } } }
-        let task = crate::sched::task_ref(t);
         for c in [crate::sched::task_root_cap(t), crate::sched::task_ipcbuf_cap(t), crate::sched::task_fault_cap(t), crate::sched::task_timeout_cap(t)] {
             if matches(&c) { n += 1; }
         }
@@ -189,9 +187,9 @@ pub fn destroy(id: u64) -> usize {
     let i = match idx(id) { Some(i) => i, None => return 0 };
     let (frame, ty, region_len, from_untyped, vspace_root, _dead_refs, dead_fsize, is_dev) = {
         if !(*objs())[i].live { return 0; }
-        let dr = (*objs())[i].frame_refs;
-        let dfs = (*objs())[i].frame_size;
-        let is_dev = (*objs())[i].is_device;
+        let dr = (*objs())[i].fr.refs;
+        let dfs = (*objs())[i].fr.size;
+        let is_dev = (*objs())[i].fr.device;
         // seL4 deleteASID: return the VSpace's ASID to its pool while the
         // object entry is still live (before free_obj_slot).
         if (*objs())[i].ty == ObjType::VSpace {
@@ -290,7 +288,7 @@ pub fn destroy(id: u64) -> usize {
             // seL4 finaliseCap: unmapEPTPageTable detaches the table from its
             // parent EPT and clears its memory before the page is freed.
             #[cfg(target_arch = "x86_64")]
-            let (parent, gpa) = ((*objs())[i].ept_parent, (*objs())[i].ept_gpa);
+            let (parent, gpa) = ((*objs())[i].tbl.ept_parent, (*objs())[i].tbl.ept_gpa);
             let root = (*objs())[i].frame;
             #[cfg(target_arch = "x86_64")]
             if parent != 0 && root != 0 {
@@ -346,7 +344,7 @@ pub fn destroy(id: u64) -> usize {
             // guest passthrough for this port range (set the trap bits again on
             // every VCPU that may have enabled it) and return the range to the
             // global allocation bitmap.
-            let (first, last) = ((*objs())[i].asid_base, (*objs())[i].asid_used);
+            let (first, last) = ((*objs())[i].asid.base, (*objs())[i].asid.used);
             #[cfg(target_arch = "x86_64")]
             for k in 0..objs().len() {
                 if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Vcpu {
@@ -357,12 +355,12 @@ pub fn destroy(id: u64) -> usize {
             crate::object::ioport_set_range(first, last, false);
         }
         if t == ObjType::IrqHandler {
-            let irq = (*objs())[i].irq;
+            let irq = (*objs())[i].irq_h.irq;
             for k in 0..objs().len() {
                 if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Notification
-                    && (*objs())[k].irq == irq
+                    && (*objs())[k].irq_h.irq == irq
                 {
-                    (*objs())[k].irq = 255;
+                    (*objs())[k].irq_h.irq = 255;
                 }
             }
             // seL4 deletedIRQHandler: the IRQ returns to Inactive once the
@@ -407,7 +405,7 @@ pub fn destroy(id: u64) -> usize {
         if t != ObjType::PageTable { free_obj_slot(i); }
         if t != ObjType::PageTable {
             (*objs())[i].frame = 0;
-            (*objs())[i].frame_size = 0;
+            (*objs())[i].fr.size = 0;
         }
         (f, t, rl, fu, vr, dr, dfs, is_dev)
     };
@@ -447,7 +445,7 @@ pub fn destroy(id: u64) -> usize {
             pmm::free_meta_or_frame(frame);
         }
         (*objs())[i].frame = 0;
-        (*objs())[i].frame_size = 0;
+        (*objs())[i].fr.size = 0;
         free_obj_slot(i);
         return crate::sched::revoke_object_everywhere(id);
     }
@@ -523,7 +521,7 @@ pub fn destroy(id: u64) -> usize {
                     crate::sched::unmap_frame_everywhere(frame + (p * pmm::FRAME_SIZE) as u64);
                 }
                 if let Some(i) = idx(id) {
-                    (*objs())[i].frame_refs = 0;
+                    (*objs())[i].fr.refs = 0;
                 }
                 for p in 0..pages {
                     pmm::free_frame(frame + (p * pmm::FRAME_SIZE) as u64);

@@ -14,7 +14,7 @@ pub fn pagetable_set_level(id: u64, level: u64) -> bool {
     match idx(id) {
         Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable {
-                (*objs())[i].frame_size = level;
+                (*objs())[i].fr.size = level;
                 true
             } else { false }
         },
@@ -28,7 +28,7 @@ pub fn pagetable_level(id: u64) -> Option<u64> {
     match idx(id) {
         Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable {
-                let l = (*objs())[i].frame_size & 0x7;
+                let l = (*objs())[i].fr.size & 0x7;
                 Some(if l > 3 { 3 } else { l })
             } else { None }
         },
@@ -54,7 +54,7 @@ pub fn register_pagetable_page(pa: u64, level: u64) -> Option<u64> {
         for i in 0..objs().len() {
             let e = &(*objs())[i];
             if e.live && e.ty == ObjType::PageTable && e.frame == pa
-                && ((e.frame_size & 0x100) != 0) && ((e.frame_size & 0x7) == (level & 0x7)) {
+                && ((e.fr.size & 0x100) != 0) && ((e.fr.size & 0x7) == (level & 0x7)) {
                 return Some(OBJ_ID_BASE + (i as u64) + 1);
             }
         }
@@ -69,11 +69,11 @@ pub fn forget_pagetable_pages() {
     unsafe {
         for i in 0..objs().len() {
             let e = &mut (*objs())[i];
-            if e.live && e.ty == ObjType::PageTable && ((e.frame_size & 0x100) != 0) {
+            if e.live && e.ty == ObjType::PageTable && ((e.fr.size & 0x100) != 0) {
                 e.live = false;
                 e.ty = ObjType::Endpoint;
                 e.frame = 0;
-                e.frame_size = 0;
+                e.fr.size = 0;
                 if *LIVE_OBJS.get() > 0 { *LIVE_OBJS.get() -= 1; }
                 if i < *OBJ_HINT.get() { *OBJ_HINT.get() = i; }
             }
@@ -88,11 +88,11 @@ pub fn forget_pagetable_page(pa: u64) {
     unsafe {
     for i in 0..objs().len() {
         let e = &mut (*objs())[i];
-        if e.live && e.ty == ObjType::PageTable && e.frame == pa && ((e.frame_size & 0x100) != 0) {
+        if e.live && e.ty == ObjType::PageTable && e.frame == pa && ((e.fr.size & 0x100) != 0) {
             e.live = false;
             e.ty = ObjType::Endpoint;
             e.frame = 0;
-            e.frame_size = 0;
+            e.fr.size = 0;
             if *LIVE_OBJS.get() > 0 { *LIVE_OBJS.get() -= 1; }
             if i < *OBJ_HINT.get() { *OBJ_HINT.get() = i; }
         }
@@ -108,7 +108,7 @@ pub fn create_pagetable_borrowed(pa: u64, level: u64) -> Option<u64> {
     let i = alloc_obj_slot()?;
     let mut e = DEAD;
     e.live = true; e.ty = ObjType::PageTable; e.frame = pa;
-    e.frame_size = 0x100 | (level & 0x7);
+    e.fr.size = 0x100 | (level & 0x7);
     (*objs())[i] = e;
     Some(OBJ_ID_BASE + (i as u64) + 1)
 }
@@ -119,7 +119,7 @@ pub fn mark_pagetable_borrowed(id: u64) {
     if let Some(i) = idx(id) {
          {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable {
-                (*objs())[i].frame_size |= 0x100;
+                (*objs())[i].fr.size |= 0x100;
             }
         }
     }
@@ -130,7 +130,7 @@ pub fn mark_pagetable_borrowed(id: u64) {
 pub fn pagetable_borrowed(id: u64) -> bool {
     match idx(id) {
         Some(i) =>  {
-            (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable && ((*objs())[i].frame_size & 0x100) != 0
+            (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable && ((*objs())[i].fr.size & 0x100) != 0
         },
         None => false,
     }
@@ -140,8 +140,8 @@ pub fn pagetable_borrowed(id: u64) -> bool {
 pub fn pagetable_set_mapped(id: u64, vs_id: u64, vaddr: u64) {
     if let Some(i) = idx(id) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable {
-            (*objs())[i].pt_parent_vspace = vs_id;
-            (*objs())[i].pt_mapped_addr = vaddr;
+            (*objs())[i].tbl.parent_vspace = vs_id;
+            (*objs())[i].tbl.mapped_addr = vaddr;
         }
     }
 }
@@ -149,16 +149,16 @@ pub fn pagetable_set_mapped(id: u64, vs_id: u64, vaddr: u64) {
 pub fn pagetable_clear_mapped(id: u64) {
     if let Some(i) = idx(id) {
         if (*objs())[i].live {
-            (*objs())[i].pt_parent_vspace = 0;
-            (*objs())[i].pt_mapped_addr = 0;
+            (*objs())[i].tbl.parent_vspace = 0;
+            (*objs())[i].tbl.mapped_addr = 0;
         }
     }
 }
 pub fn pagetable_mapped(id: u64) -> Option<(u64, u64)> {
     match idx(id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable => {
-            let p = (*objs())[i].pt_parent_vspace;
-            if p != 0 { Some((p, (*objs())[i].pt_mapped_addr)) } else { None }
+            let p = (*objs())[i].tbl.parent_vspace;
+            if p != 0 { Some((p, (*objs())[i].tbl.mapped_addr)) } else { None }
         }
         _ => None,
     }
@@ -167,13 +167,13 @@ pub fn pagetable_mapped(id: u64) -> Option<(u64, u64)> {
 pub fn iopt_set_ios(id: u64, ios_id: u64) {
     if let Some(i) = idx(id) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::IoPageTable {
-            (*objs())[i].iopt_ios = ios_id;
+            (*objs())[i].tbl.iopt_ios = ios_id;
         }
     }
 }
 pub fn iopt_ios(id: u64) -> u64 {
     match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IoPageTable => (*objs())[i].iopt_ios,
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IoPageTable => (*objs())[i].tbl.iopt_ios,
         _ => 0,
     }
 }
@@ -208,7 +208,7 @@ pub fn pagetable_object_by_pa(pa: u64, level: u64) -> Option<u64> {
     if pa == 0 { return None; }
     for i in 0..objs().len() {
         let e = &(*objs())[i];
-        if e.live && e.ty == ObjType::PageTable && e.frame == pa && (e.frame_size & 0x100) != 0 {
+        if e.live && e.ty == ObjType::PageTable && e.frame == pa && (e.fr.size & 0x100) != 0 {
             return Some(OBJ_ID_BASE + (i as u64) + 1);
         }
     }
@@ -222,7 +222,7 @@ pub fn iopt_state(id: u64) -> Option<(bool, u16, u64, u8)> {
     match idx(id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IoPageTable => {
             let e = &(*objs())[i];
-            Some((e.mmio_base != 0, (e.mmio_base & 0xffff) as u16, e.mmio_len, e.iopt_level as u8))
+            Some((e.mmio_base != 0, (e.mmio_base & 0xffff) as u16, e.mmio_len, e.tbl.iopt_level as u8))
         }
         _ => None,
     }
@@ -235,9 +235,9 @@ pub fn iopt_set_mapped(id: u64, mapped: bool, rid: u16, ioaddr: u64, level: u8) 
             if mapped {
                 e.mmio_base = (rid as u64) | 1;
                 e.mmio_len = ioaddr;
-                e.iopt_level = level as i8;
+                e.tbl.iopt_level = level as i8;
             } else {
-                e.mmio_base = 0; e.mmio_len = 0; e.iopt_level = -1;
+                e.mmio_base = 0; e.mmio_len = 0; e.tbl.iopt_level = -1;
             }
         }
     }

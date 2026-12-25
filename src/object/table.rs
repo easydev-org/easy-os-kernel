@@ -115,6 +115,67 @@ impl ReplyState {
     }
 }
 
+/// IRQ handler object state (seL4 `irq_handler` / interrupt_t).
+#[derive(Clone, Copy)]
+pub(crate) struct IrqHandlerState {
+    pub(crate) irq: u8,
+    pub(crate) active: bool,
+    pub(crate) ioapic: u8,
+    pub(crate) pin: u8,
+    pub(crate) trigger: bool,
+    pub(crate) bus: u8,
+    pub(crate) dev: u8,
+    pub(crate) func: u8,
+    pub(crate) handle: u8,
+}
+impl IrqHandlerState {
+    pub(crate) const fn new() -> Self {
+        IrqHandlerState { irq: 255, active: false, ioapic: 255, pin: 255,
+            trigger: false, bus: 0, dev: 0, func: 0, handle: 0 }
+    }
+}
+
+/// ASID pool object state (seL4 `asid_pool_t`).
+#[derive(Clone, Copy)]
+pub(crate) struct AsidPoolState {
+    pub(crate) base: u64,
+    pub(crate) used: u64,
+}
+impl AsidPoolState {
+    pub(crate) const fn new() -> Self { AsidPoolState { base: 0, used: 0 } }
+}
+
+/// Frame object state (seL4 `user_data_t` page frame).
+#[derive(Clone, Copy)]
+pub(crate) struct FrameState {
+    pub(crate) refs: u32,
+    pub(crate) size: u64,
+    pub(crate) device: bool,
+}
+impl FrameState {
+    pub(crate) const fn new() -> Self { FrameState { refs: 0, size: 0, device: false } }
+}
+
+/// PageTable / EPT / IOPageTable object mapping state.
+#[derive(Clone, Copy)]
+pub(crate) struct TableState {
+    /// Explicit PageTable: parent VSpace object id + mapped VA.
+    pub(crate) parent_vspace: u64,
+    pub(crate) mapped_addr: u64,
+    /// EPT: parent EPT PML4 object id + mapped GPA.
+    pub(crate) ept_parent: u64,
+    pub(crate) ept_gpa: u64,
+    /// IOPageTable: IOSpace object id + level.
+    pub(crate) iopt_ios: u64,
+    pub(crate) iopt_level: i8,
+}
+impl TableState {
+    pub(crate) const fn new() -> Self {
+        TableState { parent_vspace: 0, mapped_addr: 0, ept_parent: 0, ept_gpa: 0,
+            iopt_ios: 0, iopt_level: -1 }
+    }
+}
+
 pub(crate) struct Entry {
     pub(crate) live: bool,
     pub(crate) ty: ObjType,
@@ -131,42 +192,16 @@ pub(crate) struct Entry {
     pub(crate) untyped_parent: u64,
     pub(crate) untyped_children: u32,
     pub(crate) sc: ScState,
-    pub(crate) frame_refs: u32,
-    pub(crate) frame_size: u64,
-    /// true when this object backs device memory (MMIO) rather than RAM
-    /// (seL4: Frame retyped from a device untyped; never zeroed, never freed).
-    pub(crate) is_device: bool,
+    pub(crate) fr: FrameState,
     pub(crate) reply: ReplyState,
     pub(crate) cnode: crate::cap::CapTable,
     /// Per-type object state (split out of the Entry union).
     pub(crate) ntfn: NtfnState,
     pub(crate) ep: EpState,
     pub(crate) vs: VsState,
-    /// ASID pool: base ASID and allocation bitmap.
-    pub(crate) asid_base: u64,
-    pub(crate) asid_used: u64,
-    /// IRQ handler: whether the handler is active/acknowledged.
-    pub(crate) irq_active: bool,
-    /// IRQ handler: IOAPIC index and pin (255 = no IOAPIC mapping, e.g. MSI).
-    pub(crate) irq_ioapic: u8,
-    pub(crate) irq_pin: u8,
-    /// IRQ handler: level/edge trigger configuration (ARM/riscv issue).
-    pub(crate) irq_trigger: bool,
-    /// IRQ handler: MSI PCI bus/dev/func + handle (seL4 x86_irq_state_irq_msi).
-    pub(crate) irq_bus: u8,
-    pub(crate) irq_dev: u8,
-    pub(crate) irq_func: u8,
-    pub(crate) irq_handle: u8,
-    /// EPT table objects: parent EPT PML4 object id and mapped GPA (0 = unmapped).
-    pub(crate) ept_parent: u64,
-    pub(crate) ept_gpa: u64,
-    /// TCB: bound VCPU object id and EPT root object id (TCB_SetEPTRoot).
-    /// Explicit PageTable object mapping: parent VSpace object id + VA.
-    pub(crate) pt_parent_vspace: u64,
-    pub(crate) pt_mapped_addr: u64,
-    /// IOPageTable object: IOSpace object id it is mapped under.
-    pub(crate) iopt_ios: u64,
-    pub(crate) iopt_level: i8,
+    pub(crate) asid: AsidPoolState,
+    pub(crate) irq_h: IrqHandlerState,
+    pub(crate) tbl: TableState,
     pub(crate) vcpu_tcb: u64,
 }
 
@@ -197,12 +232,11 @@ pub(crate) const DEAD: Entry = Entry {
     live: false, ty: ObjType::Endpoint, frame: 0, mmio_base: 0, mmio_len: 0,
     pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
     untyped_parent: 0, untyped_children: 0,
-    sc: ScState::new(),
-    frame_refs: 0, frame_size: 0, is_device: false, reply: ReplyState::new(), cnode: crate::cap::CapTable::new(),
+    sc: ScState::new(), fr: FrameState::new(), reply: ReplyState::new(),
+    cnode: crate::cap::CapTable::new(),
     ntfn: NtfnState::new(), ep: EpState::new(), vs: VsState::new(),
-    asid_base: 0, asid_used: 0, irq_active: false, irq_ioapic: 255, irq_pin: 255, irq_trigger: false, irq_bus: 0, irq_dev: 0, irq_func: 0, irq_handle: 0,
-    ept_parent: 0, ept_gpa: 0,
-    pt_parent_vspace: 0, pt_mapped_addr: 0, iopt_ios: 0, iopt_level: -1, vcpu_tcb: 0,
+    asid: AsidPoolState::new(), irq_h: IrqHandlerState::new(), tbl: TableState::new(),
+    vcpu_tcb: 0,
 };
 
 /// Entries per PMM page slab. A slab is one 4 KiB page filled with `Entry`
@@ -361,7 +395,7 @@ fn new_entry(ty: ObjType) -> Entry {
     e.ty = ty;
     e.waiter = -1;
     e.bound_tcb = -1;
-    e.irq = 255;
+    e.irq_h.irq = 255;
     e.reply.to = -1;
     e
 }
@@ -383,7 +417,7 @@ pub fn create_frame_at(pa: u64, size: u64, from_untyped: bool) -> Option<u64> {
     let _bkl = crate::sync::BKL.lock();
     alloc_slot(ObjType::Frame, |e| {
         e.frame = pa;
-        e.frame_size = size;
+        e.fr.size = size;
         e.from_untyped = from_untyped;
     })
 }
@@ -394,20 +428,20 @@ pub fn create(ty: ObjType) -> Option<u64> {
         ObjType::Frame => {
             let f = pmm::alloc_frame()?;
             unsafe { core::ptr::write_bytes(f as *mut u8, 0, pmm::FRAME_SIZE) };
-            let id = alloc_slot(ObjType::Frame, |e| { e.frame = f; e.frame_size = 4096; });
+            let id = alloc_slot(ObjType::Frame, |e| { e.frame = f; e.fr.size = 4096; });
             if id.is_none() { pmm::free_frame(f); }
             id
         }
         ObjType::VSpace => {
             let root = crate::arch::new_kernel_space();
-            alloc_slot(ObjType::VSpace, |e| { e.mmio_base = root; e.frame_size = 4096; })
+            alloc_slot(ObjType::VSpace, |e| { e.mmio_base = root; e.fr.size = 4096; })
         }
         ObjType::Reply | ObjType::IrqHandler | ObjType::IrqControl | ObjType::AsidPool => {
             alloc_slot(ty, |_| {})
         }
         ObjType::PageTable => {
             let frame = crate::pagetable::alloc_table_frame()?;
-            let id = alloc_slot(ObjType::PageTable, |e| { e.frame = frame; e.frame_size = 4096; });
+            let id = alloc_slot(ObjType::PageTable, |e| { e.frame = frame; e.fr.size = 4096; });
             if id.is_none() { pmm::free_frame(frame); }
             id
         }
@@ -447,7 +481,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
 
 pub fn create_vspace_for_root(root: u64) -> Option<u64> {
     let _bkl = crate::sync::BKL.lock();
-    alloc_slot(ObjType::VSpace, |e| { e.mmio_base = root; e.frame_size = 4096; })
+    alloc_slot(ObjType::VSpace, |e| { e.mmio_base = root; e.fr.size = 4096; })
 }
 
 pub fn create_vcpu() -> Option<u64> {
@@ -572,10 +606,10 @@ pub fn frame_is_owned(frame: u64) -> bool {
     let f = frame & !0xfff;
     for i in 0..objs().len() {
         let e = &(*objs())[i];
-        if !e.live || e.frame == 0 || e.is_device { continue; }
+        if !e.live || e.frame == 0 || e.fr.device { continue; }
         match e.ty {
             ObjType::Frame => {
-                let sz = if e.frame_size != 0 { e.frame_size } else { FRAME_SIZE_SMALL };
+                let sz = if e.fr.size != 0 { e.fr.size } else { FRAME_SIZE_SMALL };
                 let b = e.frame & !0xfff;
                 if f >= b && f < b.saturating_add(sz) { return true; }
             }
@@ -609,8 +643,8 @@ pub fn is_device_frame(frame: u64) -> bool {
     for i in 0..objs().len() {
         let e = &(*objs())[i];
         if !e.live { continue; }
-        if e.ty == ObjType::Frame && e.is_device && (e.frame & !0xfff) == f { return true; }
-        if e.ty == ObjType::Untyped && e.is_device && f >= e.frame && f < e.frame + e.mmio_len { return true; }
+        if e.ty == ObjType::Frame && e.fr.device && (e.frame & !0xfff) == f { return true; }
+        if e.ty == ObjType::Untyped && e.fr.device && f >= e.frame && f < e.frame + e.mmio_len { return true; }
     }
     false
 }

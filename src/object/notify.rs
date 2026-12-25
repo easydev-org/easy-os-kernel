@@ -196,7 +196,7 @@ pub fn irq_set_active(irq: u8, active: bool) {
 pub fn irq_handler_for(irq: u8) -> Option<u64> {
     for i in 0..objs().len() {
         let e = &(*objs())[i];
-        if e.live && e.ty == ObjType::IrqHandler && e.irq == irq {
+        if e.live && e.ty == ObjType::IrqHandler && e.irq_h.irq == irq {
             return Some(OBJ_ID_BASE + (i as u64) + 1);
         }
     }
@@ -207,14 +207,14 @@ pub fn create_irq_handler(irq: u8) -> Option<u64> {
     if irq_is_active(irq) { return None; }
     let id = create(ObjType::IrqHandler)?;
     let i = idx(id)?;
-    (*objs())[i].irq = irq;
-    (*objs())[i].irq_active = true;
+    (*objs())[i].irq_h.irq = irq;
+    (*objs())[i].irq_h.active = true;
     Some(id)
 }
 
 pub fn irq_of_handler(id: u64) -> u8 {
     match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler => (*objs())[i].irq,
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler => (*objs())[i].irq_h.irq,
         _ => 255,
     }
 }
@@ -222,11 +222,11 @@ pub fn irq_of_handler(id: u64) -> u8 {
 pub fn set_irq_handler_trigger(id: u64, trigger: bool) {
     if let Some(i) = idx(id) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler {
-            (*objs())[i].irq_trigger = trigger;
+            (*objs())[i].irq_h.trigger = trigger;
             #[cfg(target_arch = "aarch64")]
-            { let irq = (*objs())[i].irq as u32; let _ = crate::arch::aarch64::timer::gic_set_trigger(irq, trigger); }
+            { let irq = (*objs())[i].irq_h.irq as u32; let _ = crate::arch::aarch64::timer::gic_set_trigger(irq, trigger); }
             #[cfg(target_arch = "riscv64")]
-            { let irq = (*objs())[i].irq as u32; let _ = crate::arch::riscv64::plic::set_trigger(irq, trigger); }
+            { let irq = (*objs())[i].irq_h.irq as u32; let _ = crate::arch::riscv64::plic::set_trigger(irq, trigger); }
         }
     }
 }
@@ -234,8 +234,8 @@ pub fn set_irq_handler_trigger(id: u64, trigger: bool) {
 pub fn set_irq_handler_pin(id: u64, ioapic: u8, pin: u8) {
     if let Some(i) = idx(id) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler {
-            (*objs())[i].irq_ioapic = ioapic;
-            (*objs())[i].irq_pin = pin;
+            (*objs())[i].irq_h.ioapic = ioapic;
+            (*objs())[i].irq_h.pin = pin;
         }
     }
 }
@@ -243,21 +243,21 @@ pub fn irq_handler_pin(id: u64) -> Option<(u8, u8)> {
     match idx(id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler => {
             let e = &(*objs())[i];
-            if e.irq_ioapic != 255 && e.irq_pin != 255 { Some((e.irq_ioapic, e.irq_pin)) } else { None }
+            if e.irq_h.ioapic != 255 && e.irq_h.pin != 255 { Some((e.irq_h.ioapic, e.irq_h.pin)) } else { None }
         }
         _ => None,
     }
 }
 pub fn irq_handler_active(id: u64) -> bool {
     match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler => (*objs())[i].irq_active,
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler => (*objs())[i].irq_h.active,
         _ => false,
     }
 }
 
 pub fn set_irq_handler_active(id: u64, active: bool) {
     if let Some(i) = idx(id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler { (*objs())[i].irq_active = active; }
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler { (*objs())[i].irq_h.active = active; }
     }
 }
 
@@ -268,12 +268,12 @@ pub fn bind_irq_via_handler(handler_id: u64, notif_id: u64) -> bool {
         Some(ni) if (*objs())[ni].live && (*objs())[ni].ty == ObjType::Notification => {
             for i in 0..objs().len() {
                 if i != ni && (*objs())[i].live && (*objs())[i].ty == ObjType::Notification
-                    && (*objs())[i].irq == irq
+                    && (*objs())[i].irq_h.irq == irq
                 {
-                    (*objs())[i].irq = 255;
+                    (*objs())[i].irq_h.irq = 255;
                 }
             }
-            (*objs())[ni].irq = irq;
+            (*objs())[ni].irq_h.irq = irq;
             true
         }
         _ => false,
@@ -283,7 +283,7 @@ pub fn bind_irq_via_handler(handler_id: u64, notif_id: u64) -> bool {
 pub fn unbind_notification_irq(notif_id: u64) -> bool {
     match idx(notif_id) {
         Some(ni) if (*objs())[ni].live && (*objs())[ni].ty == ObjType::Notification => {
-            (*objs())[ni].irq = 255;
+            (*objs())[ni].irq_h.irq = 255;
             true
         }
         _ => false,
@@ -292,7 +292,7 @@ pub fn unbind_notification_irq(notif_id: u64) -> bool {
 
 pub fn notification_for_irq(irq: u8) -> Option<u64> {
     for i in 0..objs().len() {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Notification && (*objs())[i].irq == irq {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::Notification && (*objs())[i].irq_h.irq == irq {
             return Some(OBJ_ID_BASE + (i as u64) + 1);
         }
     }
@@ -308,7 +308,7 @@ pub fn set_irq_handler_msi(id: u64, bus: u8, dev: u8, func: u8, handle: u8) {
     if let Some(i) = idx(id) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler {
             let e = &mut (*objs())[i];
-            e.irq_bus = bus; e.irq_dev = dev; e.irq_func = func; e.irq_handle = handle;
+            e.irq_h.bus = bus; e.irq_h.dev = dev; e.irq_h.func = func; e.irq_h.handle = handle;
         }
     }
 }
@@ -316,7 +316,7 @@ pub fn irq_handler_msi(id: u64) -> Option<(u8, u8, u8, u8)> {
     match idx(id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IrqHandler => {
             let e = &(*objs())[i];
-            Some((e.irq_bus, e.irq_dev, e.irq_func, e.irq_handle))
+            Some((e.irq_h.bus, e.irq_h.dev, e.irq_h.func, e.irq_h.handle))
         }
         _ => None,
     }
