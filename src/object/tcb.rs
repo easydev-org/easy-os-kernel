@@ -972,7 +972,7 @@ pub fn create_asid_pool_from_untyped(base_asid: u64, phys: u64) -> Option<u64> {
 fn take_slot_obj(ty: ObjType) -> Option<u64> {
     let i = alloc_obj_slot()?;
     let mut e = DEAD;
-    e.live = true; e.ty = ty; e.slot = i as u32;
+    e.live = true; e.ty = ty;
     (*objs())[i] = e;
     Some(crate::object::obj_id_at(i))
 }

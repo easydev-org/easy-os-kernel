@@ -21,9 +21,8 @@ fn init_entry(ty: ObjType, frame: u64, len: u64, from_untyped: bool) -> Entry {
     e
 }
 
-fn take_slot(mut e: Entry) -> Option<u64> {
+fn take_slot(e: Entry) -> Option<u64> {
     let i = alloc_obj_slot()?;
-    e.slot = i as u32;
     (*objs())[i] = e;
     Some(crate::object::obj_id_at(i))
 }
@@ -288,7 +287,11 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             let mut e = init_entry(ObjType::Notification, base, 0, true);
             e.mmio_len = 1u64 << NOTIFICATION_BITS;
             crate::object::init_notification_object_memory(base);
-            let id = take_slot(e)?;
+            let i = alloc_obj_slot()?;
+            if !place_object_entry(i, e, base + NOTIFICATION_ENTRY_OFF as u64) {
+                free_obj_slot(i); return None;
+            }
+            let id = obj_id_at(i);
             (ty, id, ObjKind::Notification(id))
         }
         ObjType::Reply => {
@@ -300,11 +303,17 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
         }
         ObjType::SchedContext => {
             // seL4 createObject(SchedContext): sched_context_t + refill queue
-            // live in the object's own untyped memory at `base`.
+            // live in the object's own untyped memory at `base`; the last 32
+            // bytes of the object page hold its bookkeeping Entry record.
+            let bytes = 1u64 << (user_size as u32);
             let mut e = init_entry(ObjType::SchedContext, base, 0, true);
-            e.mmio_len = 1u64 << (user_size as u32);
+            e.mmio_len = bytes;
             crate::object::init_sched_context_memory(base, user_size as u32);
-            let id = take_slot(e)?;
+            let i = alloc_obj_slot()?;
+            if !place_object_entry(i, e, base + bytes - ENTRY_BYTES as u64) {
+                free_obj_slot(i); return None;
+            }
+            let id = obj_id_at(i);
             (ty, id, ObjKind::SchedContext(id, user_size as u32))
         }
         ObjType::CNode => {
@@ -334,8 +343,7 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             let bytes = 1u64 << TCB_BITS;
             if base == 0 || (base as usize) & 7 != 0 { return None; }
             let i = alloc_obj_slot()?;
-            let mut e = init_entry(ObjType::Tcb, base, bytes, true);
-            e.slot = i as u32;
+            let e = init_entry(ObjType::Tcb, base, bytes, true);
             let ep = (base + crate::cap::tcb_entry_offset() as u64) as *mut Entry;
             unsafe { core::ptr::write(ep, e); }
             if !objs().set_entry_ptr(i, ep) {

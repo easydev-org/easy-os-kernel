@@ -109,7 +109,6 @@ pub fn create_pagetable_borrowed(pa: u64, level: u64) -> Option<u64> {
     let mut e = DEAD;
     e.live = true; e.ty = ObjType::PageTable; e.frame = pa;
     e.mmio_len = 0x100 | (level & 0x7);
-    e.slot = i as u32;
     (*objs())[i] = e;
     Some(crate::object::obj_id_at(i))
 }

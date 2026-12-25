@@ -147,9 +147,13 @@ pub fn init_asid_pool_memory(base: u64, _base_asid: u64) {
 /// `FrameState.size`, backing page in `Entry.frame`); the old side-table copy
 /// of the mapping info has been removed.
 
+#[repr(C)]
 pub(crate) struct Entry {
     pub(crate) live: bool,
     pub(crate) ty: ObjType,
+    pub(crate) from_untyped: bool,
+    /// Frame/Untyped carved from a device (MMIO) untyped.
+    pub(crate) device: bool,
     /// Object base / backing page: Frame PA, Untyped base, VSpace root page,
     /// VCPU object base (also its vmm handle), IoPort first port, PageTable
     /// page, TCB object base, Endpoint/Notification/Reply/SC/ASID-pool object
@@ -159,15 +163,6 @@ pub(crate) struct Entry {
     /// last port, SchedContext object size, PageTable level (bit 0x100 =
     /// borrowed), Vcpu object size, CNode radix; 0 otherwise.
     pub(crate) mmio_len: u64,
-    pub(crate) from_untyped: bool,
-    /// Frame/Untyped carved from a device (MMIO) untyped.
-    pub(crate) device: bool,
-    /// Slot index of this Entry in the object directory (validated by the
-    /// directory pointer equality in `idx`). For TCB objects the Entry lives
-    /// in the TCB object's own untyped memory; for other objects in the
-    /// kernel Entry pool.
-    pub(crate) slot: u32,
-    pub(crate) _pad: [u8; 36],
 }
 
 /// Fault record stored in a TCB (seL4 `seL4_Fault_t` + lookup failure).
@@ -193,12 +188,16 @@ impl FaultInfo {
     }
 }
 
-const _: () = assert!(core::mem::size_of::<Entry>() == 64);
+pub(crate) const ENTRY_BYTES: usize = core::mem::size_of::<Entry>();
+const _: () = assert!(core::mem::size_of::<Entry>() == 24);
+/// Offset of the bookkeeping Entry inside a Notification object page: the
+/// seL4 `notification_t` state is 32 B, the object is 64 B (1<<NOTIFICATION_BITS).
+pub(crate) const NOTIFICATION_ENTRY_OFF: usize = 32;
+const _: () = assert!(NOTIFICATION_ENTRY_OFF + core::mem::size_of::<Entry>()
+    <= (1usize << crate::abi::NOTIFICATION_BITS));
 pub(crate) const DEAD: Entry = Entry {
-    live: false, ty: ObjType::Endpoint, frame: 0, mmio_len: 0,
-    from_untyped: false, device: false,
-    slot: u32::MAX,
-    _pad: [0u8; 36],
+    live: false, ty: ObjType::Endpoint, from_untyped: false, device: false,
+    frame: 0, mmio_len: 0,
 };
 
 // ---- Global CNode table (seL4: a CNode object's cte_t array lives in the
@@ -365,8 +364,7 @@ const _: () = assert!(VSPACE_ENTRY_OFF % 64 == 0);
 
 /// Write `e` as the object's bookkeeping Entry at `ptr` (inside the object's
 /// own untyped memory) and register it in the object directory slot `i`.
-pub(crate) fn place_object_entry(i: usize, mut e: Entry, ptr: u64) -> bool {
-    e.slot = i as u32;
+pub(crate) fn place_object_entry(i: usize, e: Entry, ptr: u64) -> bool {
     let p = ptr as *mut Entry;
     unsafe { core::ptr::write(p, e); }
     objs().set_entry_ptr(i, p)
@@ -436,7 +434,8 @@ impl ObjTable {
         new.resize(new_cap, 0u64);
         for &e in self.entry_map.iter() {
             if e == 0 { continue; }
-            let key = e >> 17;
+            let i = (e - 1) as usize;
+            let key = (self.slots[i] as u64) >> 3;
             let mut h = Self::map_hash(key, new_cap);
             while new[h] != 0 { h = (h + 1) & (new_cap - 1); }
             new[h] = e;
@@ -449,8 +448,8 @@ impl ObjTable {
         if self.entry_map.is_empty() || (self.map_used + 1) * 2 >= self.entry_map.len() {
             if !self.map_grow() { return false; }
         }
-        let key = addr >> 6;
-        let entry = (key << 17) | ((slot as u64) << 1) | 1;
+        let key = addr >> 3;
+        let entry = (slot as u64) + 1;
         let cap = self.entry_map.len();
         let mut h = Self::map_hash(key, cap);
         loop {
@@ -468,18 +467,16 @@ impl ObjTable {
     /// Resolve an object pointer (Entry address) to its slot index.
     #[inline]
     pub(crate) fn index_of_ptr(&self, id: u64) -> Option<usize> {
-        if self.entry_map.is_empty() || (id & 0x3f) != 0 { return None; }
-        let key = id >> 6;
+        if self.entry_map.is_empty() || (id & 0x7) != 0 { return None; }
+        let key = id >> 3;
         let cap = self.entry_map.len();
         let mut h = Self::map_hash(key, cap);
         loop {
             let e = self.entry_map[h];
             if e == 0 { return None; }
-            if (e >> 17) == key {
-                let i = ((e >> 1) & 0xffff) as usize;
-                if i < self.slots.len() && self.slots[i] as u64 == id {
-                    if unsafe { (*self.slots[i]).live } { return Some(i); }
-                }
+            let i = (e - 1) as usize;
+            if i < self.slots.len() && self.slots[i] as u64 == id {
+                if unsafe { (*self.slots[i]).live } { return Some(i); }
             }
             h = (h + 1) & (cap - 1);
         }
@@ -654,7 +651,6 @@ fn alloc_slot(ty: ObjType, mut init: impl FnMut(&mut Entry)) -> Option<u64> {
     let i = alloc_obj_slot()?;
     let mut e = new_entry(ty);
     init(&mut e);
-    e.slot = i as u32;
     (*objs())[i] = e;
     Some(obj_id_at(i))
 }
@@ -742,7 +738,6 @@ pub fn create(ty: ObjType) -> Option<u64> {
             e.frame = base;
             e.mmio_len = bytes as u64;
             e.from_untyped = false;
-            e.slot = i as u32;
             let ep = (base + crate::cap::tcb_entry_offset() as u64) as *mut Entry;
             unsafe { core::ptr::write(ep, e); }
             if !objs().set_entry_ptr(i, ep) {
@@ -861,7 +856,8 @@ pub(crate) fn ntfn_state_mut(e: &mut Entry) -> &'static mut NtfnState {
 /// the two MIN_REFILLS entries.
 pub(crate) const SC_CORE_SIZE: usize = core::mem::size_of::<ScState>();
 const _: () = assert!(SC_CORE_SIZE <= 96);
-const _: () = assert!(SC_CORE_SIZE + 2 * 16 <= (1usize << crate::abi::MIN_SCHED_CONTEXT_BITS));
+const _: () = assert!(SC_CORE_SIZE + 2 * 16 + core::mem::size_of::<Entry>()
+    <= (1usize << crate::abi::MIN_SCHED_CONTEXT_BITS));
 
 static EMPTY_SC: SyncCell<ScState> = SyncCell::new(ScState::new());
 
@@ -879,8 +875,13 @@ pub(crate) fn sc_state_mut(e: &Entry) -> &'static mut ScState {
 /// capacity to the same object-size formula).
 #[inline]
 pub(crate) fn sc_refill_cap(e: &Entry) -> usize {
-    if e.ty == ObjType::SchedContext && e.frame != 0 && e.mmio_len > SC_CORE_SIZE as u64 {
-        (((e.mmio_len - SC_CORE_SIZE as u64) / 16) as usize).min(MAX_SC_REFILL)
+    // The last `size_of::<Entry>()` bytes of the SC page hold the object's
+    // Entry record; refills occupy the space between the core and the Entry.
+    if e.ty == ObjType::SchedContext && e.frame != 0
+        && e.mmio_len > (SC_CORE_SIZE + core::mem::size_of::<Entry>()) as u64
+    {
+        (((e.mmio_len - SC_CORE_SIZE as u64 - core::mem::size_of::<Entry>() as u64) / 16) as usize)
+            .min(MAX_SC_REFILL)
     } else { 0 }
 }
 
