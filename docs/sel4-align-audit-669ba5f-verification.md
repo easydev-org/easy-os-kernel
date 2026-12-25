@@ -516,3 +516,17 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
   `grant_root_caps`) still use a temporary PMM-backed slot until bound to a
   TCB object; `Entry` bookkeeping is a kernel-untyped region rather than
   per-object in-untyped storage.
+
+## Update: root task TCB created before scheduling (2026-12-25, 5f7e7c82)
+
+- **No standalone scheduler Task slots**: `sched::spawn` and
+  `create_task_in_space` create the TCB object first and bind the scheduler
+  slot directly to its in-memory `tcb_t`; `alloc_task_slot_locked` only
+  extends the tid index (`grow_task_index`) instead of allocating a PMM
+  `Task` copy. `grant_root_caps` reuses the TCB object created by `spawn`.
+  Every thread's scheduler slot now points into its TCB object memory.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- Remaining: `Entry` bookkeeping is a fixed kernel-untyped region rather
+  than per-object in-untyped storage.
