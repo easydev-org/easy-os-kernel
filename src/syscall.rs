@@ -762,7 +762,9 @@ fn decode_untyped_invocation(
     let (base, len) = object::untyped_info(untyped_id).ok_or(SE_INVALID_CAPABILITY)?;
     let device = cap.is_device();
     let block_size = cap.block_size() as u32;
-    let has_children = object::untyped_has_children(untyped_id);
+    // seL4 decodeUntypedInvocation: ensureNoChildren on the invoking untyped
+    // cap's MDB slot (no reset if derived caps exist).
+    let has_children = cspace::cte_has_children(tid, slot);
     let prev_free = cap.free_index();
     let reset = !has_children;
     let free_index = if reset { 0 } else { prev_free };
@@ -825,7 +827,6 @@ fn decode_untyped_invocation(
                 return Err(SE_NOT_ENOUGH_MEMORY);
             }
         };
-        object::untyped_add_child(untyped_id, oid);
         let new_cap = Cap::from_kind(kind);
         let new_cap = match new_cap.cap_type() {
             crate::cap::captype::SCHED_CONTEXT => new_cap.sched_context_set_size_bits(user_obj_size as u8),
@@ -834,11 +835,13 @@ fn decode_untyped_invocation(
             _ => new_cap,
         };
         let dest = cspace::SlotRef { cnode_id: node_id, index: (node_offset + i) as usize };
-        let mdb = crate::cap::MdbNode::new(0, true, true, 0);
-        if !dest.is_empty(tid) || !insert_cap_with_mdb(tid, dest, new_cap, mdb) {
+        if !dest.is_empty(tid) {
             let _ = object::destroy(oid);
             return Err(SE_DELETE_FIRST);
         }
+        // seL4 createNewObjects -> insertNewCap: the new object cap is an MDB
+        // child of the parent untyped cap (revocation subtree).
+        cspace::cte_insert_new(tid, slot, dest, new_cap);
         cur += obj_size_bytes;
     }
     // Update the untyped capability's free index in the invoking slot.
@@ -874,14 +877,13 @@ fn decode_cnode_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
             // carved from this untyped and reset its free index so the whole
             // region can be retyped again (cteRevoke on an untyped finalises
             // the descendants via resetUntypedCap).
-            if let ObjKind::Untyped(uid) = c.kind() {
-                // seL4 cteRevoke on untyped: delete descendant objects/caps
-                // only. Do NOT reset freeIndex/page bits here — seL4 resets
-                // the untyped lazily in resetUntypedCap on the next Retype
-                // (when the cap has no children).
+            if let ObjKind::Untyped(_) = c.kind() {
+                // seL4 cteRevoke on an untyped cap: cteRevoke walks the MDB
+                // derivation subtree and deletes every descendant capability
+                // (finalising objects whose last cap is removed). The free
+                // index is reset lazily on the next Retype (resetUntypedCap
+                // when the cap has no children).
                 let _ = object::revoke_cap_subtree(tid, dest_slot);
-                let _ = object::untyped_revoke(uid);
-                object::untyped_reset_children(uid);
             } else {
                 // seL4 cteRevoke -> cteDelete -> finaliseSlot: after clearing
                 // the derivation subtree, any object whose last capability was
@@ -2439,14 +2441,14 @@ fn decode_asid_control_invocation(a: &Args, length: u64) -> Result<(), u64> {
     }
     // seL4 ensureNoChildren only; a non-zero free_index with no children is
     // legal (it is reset when the untyped is retyped as a pool).
-    if object::untyped_has_children(untyped_id) { return Err(SE_REVOKE_FIRST); }
+    let parent_slot = match extra.slots[0] { Some(s) => s, None => return Err(SE_INVALID_CAPABILITY) };
+    if cspace::cte_has_children(tid, parent_slot) { return Err(SE_REVOKE_FIRST); }
     let dest = cspace::lookup_target_slot(tid, root_cap, index, depth)?;
     if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
     let (phys, len) = object::untyped_info(untyped_id).ok_or(SE_INVALID_CAPABILITY)?;
     if len < (1u64 << ASID_POOL_BITS) { return Err(SE_INVALID_CAPABILITY); }
     let pid = object::create_asid_pool_from_untyped(base << ASID_POOL_INDEX_BITS, phys).ok_or(SE_NOT_ENOUGH_MEMORY)?;
     object::asid_pool_register_slot(pid, base);
-    object::untyped_add_child(untyped_id, pid);
     // seL4 createObject(ASIDPool): the whole 4 KiB untyped becomes the pool's
     // backing store, so the untyped cap is marked full (freeIndex = max) and
     // cannot be retyped again. Write the updated cap back into its slot.
@@ -2456,7 +2458,9 @@ fn decode_asid_control_invocation(a: &Args, length: u64) -> Result<(), u64> {
         uslot.set(tid, uc_full);
     }
     let ncap = Cap::asid_pool(base, pid);
-    cspace::cte_insert(tid, ncap, extra.slots[0].unwrap_or(dest), dest);
+    // seL4 performASIDControlInvocation: cteInsert under the parent untyped
+    // cap so the pool cap is part of its MDB derivation subtree.
+    cspace::cte_insert_new(tid, parent_slot, dest, ncap);
     sched::task_mut(tid).state = sched::ST_RUNNABLE;
     complete_invocation_success(tid, a.is_call);
     Ok(())

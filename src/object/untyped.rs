@@ -28,34 +28,6 @@ fn take_slot(mut e: Entry) -> Option<u64> {
     Some(crate::object::obj_id_at(i))
 }
 
-/// seL4 untyped free-index bookkeeping: each object carved from an untyped
-/// increments the untyped's child count and records its owning untyped.
-pub(crate) fn untyped_add_child(untyped_id: u64, obj_id: u64) {
-    if let (Some(ui), Some(oi)) = (idx(untyped_id), idx(obj_id)) {
-        (*objs())[ui].untyped_children = (*objs())[ui].untyped_children.saturating_add(1);
-        (*objs())[oi].untyped_parent = untyped_id;
-    }
-}
-
-pub(crate) fn untyped_remove_child(obj_id: u64) {
-    if let Some(oi) = idx(obj_id) {
-        let parent = (*objs())[oi].untyped_parent;
-        (*objs())[oi].untyped_parent = 0;
-        if let Some(ui) = idx(parent) {
-            if (*objs())[ui].live && (*objs())[ui].ty == ObjType::Untyped {
-                (*objs())[ui].untyped_children = (*objs())[ui].untyped_children.saturating_sub(1);
-            }
-        }
-    }
-}
-
-pub fn untyped_has_children(id: u64) -> bool {
-    match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Untyped => (*objs())[i].untyped_children > 0,
-        _ => false,
-    }
-}
-
 /// seL4 object size in bits (`getObjectSize`).
 pub fn object_size_bits(new_type: u64, user_obj_size: u64) -> Option<u32> {
     let bits = match new_type {
@@ -464,61 +436,9 @@ pub fn init_boot_untyped(pages: usize) {
     }
 }
 
-/// seL4 `cteRevoke` on an untyped: delete every descendant object carved from
-/// this untyped region (including child untyped caps nested inside it, and
-/// their descendants). No artificial cap: the revoke runs to completion.
-pub fn untyped_revoke(untyped_id: u64) -> usize {
-    let (base, len) = match untyped_info(untyped_id) { Some(v) => v, None => return 0 };
-    let self_idx = idx(untyped_id);
-    let mut total = 0usize;
-    loop {
-        let mut victims = alloc::vec::Vec::new();
-        for i in 0..objs().len() {
-            if Some(i) == self_idx { continue; }
-            let e = &(*objs())[i];
-            if !e.live || !e.from_untyped || e.frame == 0 { continue; }
-            if e.frame >= base && e.frame < base + len {
-                // seL4 MDB revoke only walks this untyped's derivation subtree;
-                // do not destroy a sibling untyped's object that merely lies in
-                // the same physical range.
-                let oid = crate::object::obj_id_at(i);
-                let mut p = e.untyped_parent;
-                let mut desc = false;
-                let mut guard = 0;
-                while p != 0 && guard < 64 {
-                    if p == untyped_id { desc = true; break; }
-                    p = idx(p).map(|pi| (*objs())[pi].untyped_parent).unwrap_or(0);
-                    guard += 1;
-                }
-                if oid == untyped_id || desc {
-                    victims.push(oid);
-                }
-            }
-        }
-        if victims.is_empty() { break; }
-        let mut destroyed = 0usize;
-        for id in victims {
-            let n = destroy(id);
-            if n > 0 { destroyed += 1; }
-            total += 1;
-        }
-        if destroyed == 0 { break; }
-    }
-    total
-}
-
 /// Untyped allocation is tracked solely by the capability's `free_index`
 /// (seL4 model); there is no out-of-object allocation bitmap side table.
 pub(crate) fn clear_untyped_bits_for(_frame: u64, _pages: usize) {}
-
-/// seL4 `resetUntypedCap`: after revoking every child, the untyped is empty.
-pub fn untyped_reset_children(id: u64) {
-    if let Some(i) = idx(id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Untyped {
-            (*objs())[i].untyped_children = 0;
-        }
-    }
-}
 
 /// seL4 `resetUntypedCap` allocation-state part: clear the untyped's page
 /// bitmap so every frame is free again (called after all children are revoked).

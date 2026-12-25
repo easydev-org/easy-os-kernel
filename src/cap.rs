@@ -128,7 +128,9 @@ pub const fn tcb_state_offset() -> usize {
 /// untyped memory: the last 64 bytes of the object page (after the state
 /// region). The TCB's object id (seL4 object pointer) is this address.
 pub const fn tcb_entry_offset() -> usize {
-    (1usize << crate::abi::TCB_BITS) - core::mem::size_of::<crate::object::Entry>()
+    // Reserve a fixed 64-byte slot at the top of the TCB page (the Entry
+    // record is <= 64 B; the hash key granularity is 64 bytes).
+    (1usize << crate::abi::TCB_BITS) - 64
 }
 
 // ---------------------------------------------------------------------------

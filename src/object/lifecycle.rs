@@ -386,7 +386,6 @@ pub fn destroy(id: u64) -> usize {
             }
         }
     }
-    untyped_remove_child(id);
     if ty == ObjType::PageTable {
         // seL4 Arch_finaliseCap(page_table): the mapping is detached from the
         // parent VSpace when the final capability is finalised (finalise_cap,

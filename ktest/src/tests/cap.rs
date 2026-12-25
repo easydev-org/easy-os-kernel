@@ -93,12 +93,16 @@ pub(crate) unsafe fn run() {
         let child2 = retype(parent, OT_UNTYPED, 16, 1);
         check(!is_err(child2), "cap_untyped_final_child");
         if !is_err(child2) {
+            // seL4 deriveCap(untyped) and decodeUntypedInvocation call
+            // ensureNoChildren on the untyped slot: once a child exists, a
+            // derived copy / retype is rejected. Copy first (no children yet),
+            // delete the copy, then retype the endpoint.
             let c2copy = cap_copy(child2, ALL_RIGHTS);
             check(!is_err(c2copy), "cap_untyped_final_copy");
-            let e3 = retype(child2, OT_ENDPOINT, 4, 1);
-            check(!is_err(e3), "cap_untyped_final_endpoint");
             let r = cap_delete(c2copy);
             check(r == 0, "cap_untyped_final_delete_copy");
+            let e3 = retype(child2, OT_ENDPOINT, 4, 1);
+            check(!is_err(e3), "cap_untyped_final_endpoint");
             let r = cap_delete(child2);
             check(r == 0, "cap_untyped_final_delete");
             // seL4: the endpoint cap is NOT revoked by deleting the untyped cap.

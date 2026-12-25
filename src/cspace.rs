@@ -179,11 +179,22 @@ pub fn same_region_as(a: &Cap, b: &Cap) -> bool {
     match a.cap_type() {
         captype::UNTYPED => {
             if !crate::cap::cap_is_physical(b) { return false; }
-            let b_base = crate::cap::cap_obj_ptr(b);
-            if b_base == 0 { return false; }
-            let a_base = a.untyped_ptr();
-            let a_top = a_base + ((1u64 << a.untyped_block_size()) - 1);
-            let b_top = b_base + ((1u64 << b.cap_size_bits()) - 1);
+            // seL4 compares object pointers, which are physical addresses
+            // inside the untyped. easyos object ids are Entry addresses, so
+            // resolve the object's backing extent instead.
+            let a_id = a.untyped_ptr();
+            let b_id = crate::cap::cap_obj_id(b);
+            let (a_base, a_size) = match crate::object::object_extent(a_id) {
+                Some(v) => v,
+                None => (a_id, 1u64 << a.untyped_block_size()),
+            };
+            let (b_base, b_size) = match crate::object::object_extent(b_id) {
+                Some(v) => v,
+                None => (crate::cap::cap_obj_ptr(b), 1u64 << b.cap_size_bits()),
+            };
+            if a_base == 0 || a_size == 0 || b_base == 0 || b_size == 0 { return false; }
+            let a_top = a_base + a_size - 1;
+            let b_top = b_base + b_size - 1;
             a_base <= b_base && b_top <= a_top && b_base <= b_top
         }
         captype::ENDPOINT => b.cap_type() == captype::ENDPOINT
@@ -278,6 +289,27 @@ pub fn cte_insert(tid: usize, new_cap: Cap, src_slot: SlotRef, dest_slot: SlotRe
         let ns = cte_to_slot(next);
         if let Some(nm) = cte_mdb(tid, ns) {
             cte_set_mdb(tid, ns, nm.set_prev(slot_token(dest_slot)));
+        }
+    }
+}
+
+/// seL4 `insertNewCap(parent, slot, cap)`: insert a freshly created object
+/// capability as the first MDB child of `parent` (the parent untyped cap).
+/// The new cap is revocable and first-badged; the parent's old first child
+/// becomes the new cap's next sibling.
+pub fn cte_insert_new(tid: usize, parent: SlotRef, dest: SlotRef, new_cap: Cap) {
+    let pm = cte_mdb(tid, parent).unwrap_or(crate::cap::MdbNode::NULL);
+    let next = pm.next();
+    let tok_parent = slot_token(parent);
+    let tok_dest = slot_token(dest);
+    let mdb = crate::cap::MdbNode::new(next, true, true, tok_parent);
+    cte_set_cap(tid, dest, new_cap);
+    cte_set_mdb(tid, dest, mdb);
+    cte_set_mdb(tid, parent, pm.set_next(tok_dest));
+    if next != 0 {
+        let ns = cte_to_slot(next);
+        if let Some(nm) = cte_mdb(tid, ns) {
+            cte_set_mdb(tid, ns, nm.set_prev(tok_dest));
         }
     }
 }

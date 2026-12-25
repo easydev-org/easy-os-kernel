@@ -174,10 +174,6 @@ pub(crate) struct Entry {
     /// SchedContext object size; 0 otherwise.
     pub(crate) mmio_len: u64,
     pub(crate) from_untyped: bool,
-    /// Untyped ownership: id of the parent untyped (0 if not carved from one)
-    /// and number of live child objects carved from this untyped.
-    pub(crate) untyped_parent: u64,
-    pub(crate) untyped_children: u32,
     pub(crate) fr: FrameState,
     pub(crate) cnode: crate::cap::CapTable,
     /// Slot index of this Entry in the object directory (validated by the
@@ -185,6 +181,7 @@ pub(crate) struct Entry {
     /// in the TCB object's own untyped memory; for other objects in the
     /// kernel Entry pool.
     pub(crate) slot: u32,
+    pub(crate) _pad: [u8; 16],
 }
 
 /// Fault record stored in a TCB (seL4 `seL4_Fault_t` + lookup failure).
@@ -214,8 +211,8 @@ const _: () = assert!(core::mem::size_of::<Entry>() == 64);
 pub(crate) const DEAD: Entry = Entry {
     live: false, ty: ObjType::Endpoint, frame: 0, mmio_len: 0,
     from_untyped: false,
-    untyped_parent: 0, untyped_children: 0,
     fr: FrameState::new(), cnode: crate::cap::CapTable::new(), slot: u32::MAX,
+    _pad: [0u8; 16],
 };
 
 /// Offset of the bookkeeping `Entry` record inside a VSpace root page: the
@@ -870,6 +867,35 @@ pub fn cnode_table(id: u64) -> Option<&'static mut crate::cap::CapTable> {
 pub(crate) fn idx(id: u64) -> Option<usize> {
     if id < 0x1000 { return None; }
     objs().index_of_ptr(id)
+}
+
+/// Physical extent `(base, size)` of the object behind capability object id
+/// `id` (the untyped memory the object was carved from, or its backing page).
+/// Used by `sameRegionAs` to test whether a capability names an object inside
+/// an untyped region (seL4 compares object pointers, which are physical
+/// addresses; easyos resolves the object's backing extent instead).
+pub fn object_extent(id: u64) -> Option<(u64, u64)> {
+    let i = idx(id)?;
+    let e = &(*objs())[i];
+    if !e.live { return None; }
+    let size = match e.ty {
+        ObjType::Untyped => e.mmio_len,
+        ObjType::Frame => { let sz = if e.fr.size == 0 { FRAME_SIZE_SMALL } else { e.fr.size as u64 }; sz }
+        ObjType::Tcb => 1u64 << crate::abi::TCB_BITS,
+        ObjType::Endpoint => 1u64 << crate::abi::ENDPOINT_BITS,
+        ObjType::Notification => 1u64 << crate::abi::NOTIFICATION_BITS,
+        ObjType::Reply => 1u64 << crate::abi::REPLY_BITS,
+        ObjType::SchedContext => if e.mmio_len != 0 { e.mmio_len } else { 1u64 << crate::abi::MIN_SCHED_CONTEXT_BITS },
+        ObjType::CNode => 1u64 << (e.cnode.bits as u32 + crate::abi::SLOT_BITS),
+        ObjType::AsidPool => 1u64 << crate::abi::ASID_POOL_BITS,
+        ObjType::VSpace => 4096,
+        ObjType::PageTable | ObjType::EptPml4 | ObjType::EptPdpt | ObjType::EptPd
+        | ObjType::EptPt | ObjType::IoPageTable => 4096,
+        ObjType::Vcpu => if e.fr.size != 0 { e.fr.size as u64 } else { 4096 },
+        _ => 4096,
+    };
+    if e.frame == 0 { return None; }
+    Some((e.frame, size))
 }
 
 /// Allocation-free check: is physical frame `frame` owned by a live Frame or
