@@ -106,7 +106,7 @@ pub fn any_cap_to(kind: crate::cap::ObjKind) -> bool {
         // Task root/buffer/fault/timeout caps are derived capability instances
         // held by the thread outside its CapTable (seL4 TCB embedded slots).
         let task = crate::sched::task_ref(t);
-        for c in [task.root_cap, task.ipcbuf_cap, task.fault_cap, task.timeout_cap] {
+        for c in [crate::sched::task_root_cap(t), crate::sched::task_ipcbuf_cap(t), crate::sched::task_fault_cap(t), crate::sched::task_timeout_cap(t)] {
             if matches(&c) { return true; }
         }
     }
@@ -140,7 +140,7 @@ pub fn count_caps_to(kind: crate::cap::ObjKind) -> usize {
         let caps = crate::sched::task_caps(t);
         for s in 0..caps.capacity() { if let Some(c) = caps.get(s) { if matches(&c) { n += 1; } } }
         let task = crate::sched::task_ref(t);
-        for c in [task.root_cap, task.ipcbuf_cap, task.fault_cap, task.timeout_cap] {
+        for c in [crate::sched::task_root_cap(t), crate::sched::task_ipcbuf_cap(t), crate::sched::task_fault_cap(t), crate::sched::task_timeout_cap(t)] {
             if matches(&c) { n += 1; }
         }
     }

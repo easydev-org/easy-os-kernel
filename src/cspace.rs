@@ -98,7 +98,7 @@ pub fn resolve(tid: usize, mut node_cap: Cap, capptr: u64, mut n_bits: u32) -> R
 
 /// seL4 `lookupSlot(thread, cptr)`: resolve against the thread's CSpace root.
 pub fn lookup_slot(tid: usize, cptr: u64) -> Result<SlotRef, LookupFault> {
-    let root = sched::task_ref(tid).root_cap;
+    let root = sched::task_root_cap(tid);
     let r = resolve(tid, root, cptr, 64)?;
     // seL4's lookupSlot ignores bitsRemaining and returns the slot it reached.
     Ok(r.slot)

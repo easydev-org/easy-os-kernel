@@ -153,9 +153,23 @@ pub fn tcb_slot(tcb_id: u64, slot: usize) -> crate::cap::Cap {
 pub fn tcb_set_slot(tcb_id: u64, slot: usize, cap: crate::cap::Cap) -> bool {
     if slot >= crate::cap::TCB_CNODE_SLOTS { return false; }
     match tcb_base(tcb_id) {
-        Some(b) => { unsafe { tcb_ctes(b)[slot].cap = cap; } true }
-        None => false,
+        Some(b) => { unsafe { tcb_ctes(b)[slot].cap = cap; } }
+        None => return false,
     }
+    // The TCB's embedded CNode slots are authoritative; mirror into the bound
+    // task's scheduler cache (root/ipcbuf/fault/timeout caps).
+    let tid = tcb_bound_tid(tcb_id);
+    if tid > 0 && (tid as usize) < crate::sched::task_count() {
+        let t = crate::sched::task_mut(tid as usize);
+        match slot {
+            crate::cap::TCB_CTABLE => t.root_cap = cap,
+            crate::cap::TCB_BUFFER => t.ipcbuf_cap = cap,
+            crate::cap::TCB_FAULT_HANDLER => t.fault_cap = cap,
+            crate::cap::TCB_TIMEOUT_HANDLER => t.timeout_cap = cap,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Run `f` with the TCB object's kernel-state region (base + TCB_OFFSET).

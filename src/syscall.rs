@@ -89,7 +89,7 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             // handler (if not round-robin), else postpones; only a thread
             // that is still Runnable afterwards is set to Restart.
             if object::sc_live(sc) && t.sc_period != 0 {
-                let cap = t.timeout_cap;
+                let cap = sched::task_timeout_cap(tid);
                 if let ObjKind::Endpoint(_) = cap.kind() {
                     if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
                         let badge = object::sc_badge(t.sc_obj);
@@ -419,7 +419,7 @@ fn handle_fault(tid: usize) {
         // i.e. the faulting thread donates its SC if it has one (including a
         // round-robin SC whose period is represented as 0).
         let sc = t.sc_obj;
-        (t.fault_cap, sc != 0 && object::sc_live(sc))
+        (sched::task_fault_cap(tid), sc != 0 && object::sc_live(sc))
     };
     if let ObjKind::Endpoint(ep_id) = cap.kind() {
         if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
@@ -3871,7 +3871,7 @@ pub fn timeout_fault_pub(tid: usize, badge: u64) {
     let t = sched::task_mut(tid);
     t.fault = object::FaultInfo { ty: FAULT_TIMEOUT, badge, consumed, ..object::FaultInfo::null() };
     t.lookup_fault = error::LookupFault::none();
-    let cap = t.timeout_cap;
+    let cap = sched::task_timeout_cap(tid);
     if let ObjKind::Endpoint(ep_id) = cap.kind() {
         if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
             // seL4 handleTimeout -> sendFaultIPC(..., can_donate=false) with

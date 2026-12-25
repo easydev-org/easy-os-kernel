@@ -314,7 +314,7 @@ pub fn sc_tick(now: u64) -> bool {
                     need_resched = true;
                     // seL4 endTimeslice: Timeout fault only for non-round-robin
                     // SCs with a valid timeout handler, else postpone to refill.
-                    let cap = t.timeout_cap;
+                    let cap = task_timeout_cap(c);
                     if let crate::cap::ObjKind::Endpoint(_) = cap.kind() {
                         if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
                             let badge = if t.sc_obj != 0 { crate::object::sc_badge(t.sc_obj) } else { 0 };

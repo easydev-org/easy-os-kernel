@@ -599,6 +599,34 @@ pub fn task(i: usize) -> &'static Task { unsafe { &*ensure_task(i) } }
 pub fn task_ref(i: usize) -> &'static Task { task(i) }
 pub fn task_mut_ref(i: usize) -> &'static mut Task { task_mut(i) }
 
+/// TCB embedded-slot authoritative capability getters: return the cap stored
+/// in the bound TCB object's embedded CNode slot, or the task cache copy when
+/// no TCB is bound.
+#[inline]
+pub fn task_root_cap(i: usize) -> Cap {
+    let t = task(i);
+    if t.tcb_obj != 0 { let c = crate::object::tcb_slot(t.tcb_obj, crate::cap::TCB_CTABLE); if !c.is_null() { return c; } }
+    t.root_cap
+}
+#[inline]
+pub fn task_ipcbuf_cap(i: usize) -> Cap {
+    let t = task(i);
+    if t.tcb_obj != 0 { let c = crate::object::tcb_slot(t.tcb_obj, crate::cap::TCB_BUFFER); if !c.is_null() { return c; } }
+    t.ipcbuf_cap
+}
+#[inline]
+pub fn task_fault_cap(i: usize) -> Cap {
+    let t = task(i);
+    if t.tcb_obj != 0 { let c = crate::object::tcb_slot(t.tcb_obj, crate::cap::TCB_FAULT_HANDLER); if !c.is_null() { return c; } }
+    t.fault_cap
+}
+#[inline]
+pub fn task_timeout_cap(i: usize) -> Cap {
+    let t = task(i);
+    if t.tcb_obj != 0 { let c = crate::object::tcb_slot(t.tcb_obj, crate::cap::TCB_TIMEOUT_HANDLER); if !c.is_null() { return c; } }
+    t.timeout_cap
+}
+
 pub fn task_caps(i: usize) -> &'static CapTable {
     let t = task(i);
     if t.cspace != 0 {
