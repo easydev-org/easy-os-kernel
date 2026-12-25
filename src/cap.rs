@@ -1023,15 +1023,20 @@ impl CapTable {
         true
     }
 
-    /// Heap-backed table for kernel-created CNodes (root task bootstrap).
-    /// Charged at 32 B/slot like an untyped CNode object.
+    /// PMM-backed table for kernel-created CNodes (root task bootstrap, before
+    /// any untyped exists for them). Charged at exactly 32 B/slot like an
+    /// untyped CNode object; no kernel-heap allocation proportional to radix.
     pub fn init(&mut self, bits: u8) -> bool {
         if bits < 1 || bits > 20 { return false; }
         let n = 1usize << bits;
-        let layout = match core::alloc::Layout::array::<Cte>(n) { Ok(l) => l, Err(_) => return false };
-        let p = unsafe { alloc::alloc::alloc_zeroed(layout) as *mut Cte };
-        if p.is_null() { return false; }
-        unsafe { for i in 0..n { core::ptr::write(p.add(i), Cte::EMPTY); } }
+        let bytes = n * core::mem::size_of::<Cte>();
+        let frames = (bytes + crate::pmm::FRAME_SIZE - 1) / crate::pmm::FRAME_SIZE;
+        let base = match crate::pmm::alloc_contiguous(frames) { Some(b) => b, None => return false };
+        let p = base as *mut Cte;
+        unsafe {
+            core::ptr::write_bytes(p as *mut u8, 0, bytes);
+            for i in 0..n { core::ptr::write(p.add(i), Cte::EMPTY); }
+        }
         self.ctes = p;
         self.bits = bits;
         self.owned = true;
@@ -1144,9 +1149,13 @@ impl CapTable {
 impl Drop for CapTable {
     fn drop(&mut self) {
         if self.owned && !self.ctes.is_null() {
+            // `init` allocates from the PMM in contiguous frames; free them.
             let n = self.capacity();
-            if let Ok(layout) = core::alloc::Layout::array::<Cte>(n) {
-                unsafe { alloc::alloc::dealloc(self.ctes as *mut u8, layout); }
+            let bytes = n * core::mem::size_of::<Cte>();
+            let frames = (bytes + crate::pmm::FRAME_SIZE - 1) / crate::pmm::FRAME_SIZE;
+            let base = self.ctes as u64;
+            for f in 0..frames {
+                crate::pmm::free_frame(base + (f * crate::pmm::FRAME_SIZE) as u64);
             }
         }
         self.ctes = core::ptr::null_mut();
@@ -1484,6 +1493,8 @@ impl Cap {
     pub fn set_vspace_mapped(self, mapped: bool, asid: u64) -> Cap {
         match self.cap_type() {
             captype::VSPACE => self.vspace_set_mapped(mapped, asid),
+            // riscv64 root VSpace caps are page_table_caps (no vspace_cap).
+            captype::PAGE_TABLE => self.vspace_set_mapped(mapped, asid),
             captype::EPT_PML4 => self.ept_set_mapped(mapped, asid, 0),
             _ => self,
         }
