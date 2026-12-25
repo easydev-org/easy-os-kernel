@@ -547,3 +547,18 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
 - Remaining: the `Entry` bookkeeping record itself (live/type/frame/
   untyped-ownership metadata) is a fixed kernel-untyped region rather than
   per-object in-untyped storage.
+
+## Update: IRQ state kernel-global; Entry.irq_h removed (2026-12-25, aea341b5)
+
+- **IRQ handler state out of Entry**: `IrqHandlerState` is removed from
+  `Entry`; line ownership, bound notification, IOAPIC pin / MSI metadata and
+  trigger mode live in a kernel-global IRQ table indexed by line (seL4
+  `x86KSIRQState[]`/`intStateIRQTable`). `irq_of_handler` resolves the line
+  from the table; `deletedIRQHandler` clears the line when the handler object
+  is finalised.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- Remaining: the `Entry` bookkeeping record itself (live/type/frame/
+  untyped-ownership metadata) is a fixed kernel-untyped region rather than
+  per-object in-untyped storage.
