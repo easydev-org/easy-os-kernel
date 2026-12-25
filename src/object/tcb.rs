@@ -27,8 +27,8 @@ fn tcb_base(id: u64) -> Option<u64> {
 }
 
 #[inline]
-unsafe fn tcb_ctes(base: u64) -> &'static mut [crate::cap::Cap; crate::cap::TCB_CNODE_SLOTS] {
-    &mut *(base as *mut [crate::cap::Cap; crate::cap::TCB_CNODE_SLOTS])
+unsafe fn tcb_ctes(base: u64) -> &'static mut [crate::cap::Cte; crate::cap::TCB_CNODE_SLOTS] {
+    &mut *(base as *mut [crate::cap::Cte; crate::cap::TCB_CNODE_SLOTS])
 }
 
 #[inline]
@@ -122,7 +122,7 @@ pub fn tcb_slot_cap(tcb_id: u64, slot: usize) -> crate::cap::Cap {
 pub fn tcb_slot(tcb_id: u64, slot: usize) -> crate::cap::Cap {
     if slot >= crate::cap::TCB_CNODE_SLOTS { return crate::cap::EMPTY_CAP; }
     match tcb_base(tcb_id) {
-        Some(b) => unsafe { tcb_ctes(b)[slot] },
+        Some(b) => unsafe { tcb_ctes(b)[slot].cap },
         None => crate::cap::EMPTY_CAP,
     }
 }
@@ -130,7 +130,7 @@ pub fn tcb_slot(tcb_id: u64, slot: usize) -> crate::cap::Cap {
 pub fn tcb_set_slot(tcb_id: u64, slot: usize, cap: crate::cap::Cap) -> bool {
     if slot >= crate::cap::TCB_CNODE_SLOTS { return false; }
     match tcb_base(tcb_id) {
-        Some(b) => { unsafe { tcb_ctes(b)[slot] = cap; } true }
+        Some(b) => { unsafe { tcb_ctes(b)[slot].cap = cap; } true }
         None => false,
     }
 }

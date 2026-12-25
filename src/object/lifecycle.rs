@@ -8,12 +8,17 @@ use crate::pmm;
 #[inline]
 pub(crate) fn tcb_slot_by_base(base: u64, slot: usize) -> crate::cap::Cap {
     if base == 0 || slot >= crate::cap::TCB_CNODE_SLOTS { return crate::cap::EMPTY_CAP; }
-    unsafe { *(base as *const crate::cap::Cap).add(slot) }
+    unsafe { (*(base as *const crate::cap::Cte).add(slot)).cap }
 }
 #[inline]
 pub(crate) fn tcb_set_slot_by_base(base: u64, slot: usize, cap: crate::cap::Cap) {
     if base == 0 || slot >= crate::cap::TCB_CNODE_SLOTS { return; }
-    unsafe { *(base as *mut crate::cap::Cap).add(slot) = cap; }
+    unsafe { (*(base as *mut crate::cap::Cte).add(slot)).cap = cap; }
+}
+#[inline]
+pub(crate) fn tcb_cte_by_base(base: u64, slot: usize) -> Option<&'static mut crate::cap::Cte> {
+    if base == 0 || slot >= crate::cap::TCB_CNODE_SLOTS { return None; }
+    Some(unsafe { &mut *(base as *mut crate::cap::Cte).add(slot) })
 }
 
 /// seL4 `cteRevoke` on one slot: walk the MDB list starting at the slot's

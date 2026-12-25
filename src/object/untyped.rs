@@ -336,10 +336,10 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                 return None;
             }
             unsafe {
-                // Embedded CNode slots: all empty.
-                let ctes = base as *mut crate::cap::Cap;
+                // Embedded CNode slots (seL4 cte_t[] with null MDB nodes).
+                let ctes = base as *mut crate::cap::Cte;
                 for k in 0..crate::cap::TCB_CNODE_SLOTS {
-                    core::ptr::write(ctes.add(k), crate::cap::EMPTY_CAP);
+                    core::ptr::write(ctes.add(k), crate::cap::Cte::EMPTY);
                 }
                 // Kernel state region (user context + TLS base).
                 let st = (base + crate::cap::tcb_state_offset() as u64) as *mut crate::object::TcbObjectState;
