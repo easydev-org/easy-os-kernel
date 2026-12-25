@@ -49,7 +49,7 @@ fn vspace_entry(root: u64) -> Option<usize> {
     if root == 0 { return None; }
     for i in 0..objs().len() {
         let e = &(*objs())[i];
-        if e.live && e.ty == ObjType::VSpace && e.mmio_base == root { return Some(i); }
+        if e.live && e.ty == ObjType::VSpace && e.frame == root { return Some(i); }
     }
     None
 }
@@ -148,7 +148,7 @@ pub fn vspace_root(id: u64) -> Option<u64> {
     match idx(id) {
         Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::VSpace {
-                Some((*objs())[i].mmio_base)
+                Some((*objs())[i].frame)
             } else { None }
         },
         None => None,
@@ -339,7 +339,7 @@ pub fn frame_id_by_phys(phys: u64) -> Option<u64> {
         for i in 0..objs().len() {
             let e = &(*objs())[i];
             if e.live && e.ty == ObjType::Frame && e.frame != 0 {
-                let sz = if e.fr.size == 0 { FRAME_SIZE_SMALL } else { e.fr.size };
+                let sz = if e.fr.size == 0 { FRAME_SIZE_SMALL } else { e.fr.size as u64 };
                 if f >= e.frame && f < e.frame + sz {
                     return Some(crate::object::obj_id_at(i));
                 }

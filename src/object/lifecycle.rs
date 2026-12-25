@@ -177,7 +177,7 @@ pub fn destroy(id: u64) -> usize {
     let (frame, ty, region_len, from_untyped, vspace_root, _dead_refs, dead_fsize, is_dev) = {
         if !(*objs())[i].live { return 0; }
         let dr = 0u32;
-        let dfs = (*objs())[i].fr.size;
+        let dfs = (*objs())[i].fr.size as u64;
         let is_dev = (*objs())[i].fr.device;
         // seL4 deleteASID: return the VSpace's ASID to its pool while the
         // object entry is still live (before free_obj_slot).
@@ -188,7 +188,7 @@ pub fn destroy(id: u64) -> usize {
         let t = (*objs())[i].ty;
         let rl = (*objs())[i].mmio_len;
         let fu = (*objs())[i].from_untyped;
-        let vr = if (*objs())[i].ty == ObjType::VSpace { (*objs())[i].mmio_base } else { 0 };
+        let vr = if (*objs())[i].ty == ObjType::VSpace { (*objs())[i].frame } else { 0 };
         if t == ObjType::CNode {
             // The slots live in the CNode's untyped memory (not owned heap).
             let owned = (*objs())[i].cnode.owned;
@@ -255,7 +255,7 @@ pub fn destroy(id: u64) -> usize {
             if root != 0 {
                 for k in 0..objs().len() {
                     if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Vcpu {
-                        let h = (*objs())[k].mmio_base;
+                        let h = (*objs())[k].frame;
                         if h != 0 && crate::vmm::get_eptp(h) == Some(root) {
                             crate::vmm::clear_eptp(h);
                         }
@@ -274,7 +274,7 @@ pub fn destroy(id: u64) -> usize {
             }
         }
         if t == ObjType::Vcpu {
-            let h = (*objs())[i].mmio_base;
+            let h = (*objs())[i].frame;
             let _ = crate::vmm::destroy(h);
             // Unlink from any TCB/task still referencing this VCPU: clear the
             // TCB's tcb_vcpu and the bound task's vcpu_obj so no stale/ABA
@@ -315,11 +315,11 @@ pub fn destroy(id: u64) -> usize {
             // guest passthrough for this port range (set the trap bits again on
             // every VCPU that may have enabled it) and return the range to the
             // global allocation bitmap.
-            let (first, last) = ((*objs())[i].mmio_base, (*objs())[i].mmio_len);
+            let (first, last) = ((*objs())[i].frame, (*objs())[i].mmio_len);
             #[cfg(target_arch = "x86_64")]
             for k in 0..objs().len() {
                 if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Vcpu {
-                    let h = (*objs())[k].mmio_base;
+                    let h = (*objs())[k].frame;
                     if h != 0 { let _ = crate::vmm::set_io_bitmap(h, first as u16, last as u16, true); }
                 }
             }
@@ -367,7 +367,7 @@ pub fn destroy(id: u64) -> usize {
         if t != ObjType::PageTable { free_obj_slot(i); }
         if t != ObjType::PageTable {
             (*objs())[i].frame = 0;
-            (*objs())[i].fr.size = 0;
+            (*objs())[i].fr.size = (0) as u32;
         }
         (f, t, rl, fu, vr, dr, dfs, is_dev)
     };
@@ -403,7 +403,7 @@ pub fn destroy(id: u64) -> usize {
             pmm::free_meta_or_frame(frame);
         }
         (*objs())[i].frame = 0;
-        (*objs())[i].fr.size = 0;
+        (*objs())[i].fr.size = (0) as u32;
         free_obj_slot(i);
         return crate::sched::revoke_object_everywhere(id);
     }

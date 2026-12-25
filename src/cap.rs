@@ -124,6 +124,13 @@ pub const fn tcb_state_offset() -> usize {
     TCB_CNODE_SLOTS * core::mem::size_of::<Cte>()
 }
 
+/// Offset of the TCB object's own bookkeeping `Entry` record inside the TCB
+/// untyped memory: the last 64 bytes of the object page (after the state
+/// region). The TCB's object id (seL4 object pointer) is this address.
+pub const fn tcb_entry_offset() -> usize {
+    (1usize << crate::abi::TCB_BITS) - core::mem::size_of::<crate::object::Entry>()
+}
+
 // ---------------------------------------------------------------------------
 // Per-arch capability bit layout (generated from seL4 structures.bf).
 // ---------------------------------------------------------------------------
@@ -1008,6 +1015,11 @@ const _: () = {
         <= (1usize << crate::abi::TCB_BITS));
     // ... and must not overlap the embedded cte_t[] array.
     assert!(tcb_state_offset() >= TCB_CNODE_SLOTS * core::mem::size_of::<Cte>());
+    // The TCB's bookkeeping Entry record fits after the state region and is
+    // 64-byte aligned (hash key granularity).
+    assert!(tcb_state_offset() + core::mem::size_of::<crate::object::TcbObjectState>()
+        <= tcb_entry_offset());
+    assert!(tcb_entry_offset() % 64 == 0);
 };
 
 /// A fixed-size CNode capability table: `2^bits` CTEs, living in the CNode

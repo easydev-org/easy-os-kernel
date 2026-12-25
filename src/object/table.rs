@@ -146,7 +146,9 @@ pub fn init_asid_pool_memory(base: u64, _base_asid: u64) {
 /// the capabilities, as in seL4).
 #[derive(Clone, Copy)]
 pub(crate) struct FrameState {
-    pub(crate) size: u64,
+    /// Frame size (4 KiB / 2 MiB / 1 GiB), PageTable level (+0x100 borrowed)
+    /// or VCPU/SC object size: fits in 32 bits.
+    pub(crate) size: u32,
     pub(crate) device: bool,
 }
 impl FrameState {
@@ -163,8 +165,13 @@ impl FrameState {
 pub(crate) struct Entry {
     pub(crate) live: bool,
     pub(crate) ty: ObjType,
+    /// Object base / backing page: Frame PA, Untyped base, VSpace root page,
+    /// VCPU object base (also its vmm handle), IoPort first port, PageTable
+    /// page, TCB object base, Endpoint/Notification/Reply/SC/ASID-pool object
+    /// base. (seL4: the object address itself.)
     pub(crate) frame: u64,
-    pub(crate) mmio_base: u64,
+    /// Object length / second scalar: Untyped region size, IoPort last port,
+    /// SchedContext object size; 0 otherwise.
     pub(crate) mmio_len: u64,
     pub(crate) from_untyped: bool,
     /// Untyped ownership: id of the parent untyped (0 if not carved from one)
@@ -173,6 +180,11 @@ pub(crate) struct Entry {
     pub(crate) untyped_children: u32,
     pub(crate) fr: FrameState,
     pub(crate) cnode: crate::cap::CapTable,
+    /// Slot index of this Entry in the object directory (validated by the
+    /// directory pointer equality in `idx`). For TCB objects the Entry lives
+    /// in the TCB object's own untyped memory; for other objects in the
+    /// kernel Entry pool.
+    pub(crate) slot: u32,
 }
 
 /// Fault record stored in a TCB (seL4 `seL4_Fault_t` + lookup failure).
@@ -198,32 +210,45 @@ impl FaultInfo {
     }
 }
 
+const _: () = assert!(core::mem::size_of::<Entry>() == 64);
 pub(crate) const DEAD: Entry = Entry {
-    live: false, ty: ObjType::Endpoint, frame: 0, mmio_base: 0, mmio_len: 0,
+    live: false, ty: ObjType::Endpoint, frame: 0, mmio_len: 0,
     from_untyped: false,
     untyped_parent: 0, untyped_children: 0,
-    fr: FrameState::new(), cnode: crate::cap::CapTable::new(),
+    fr: FrameState::new(), cnode: crate::cap::CapTable::new(), slot: u32::MAX,
 };
 
-/// Entry bookkeeping region: a contiguous block of `Entry` slots allocated
-/// once at boot from kernel-reserved untyped memory (the PMM reserve, i.e.
-/// the frames kept out of the root task's untyped caps). There is no heap
-/// slab list or page-frame hash map: an object id is the Entry address, so
-/// pointer -> slot is a direct offset from `base`. Capacity is sized from RAM
-/// at boot; allocation past capacity reports NotEnoughMemory (seL4).
+/// Object directory: maps object pointers (Entry addresses) to directory
+/// slots. The Entry bookkeeping record itself lives in the object's own
+/// untyped memory for TCB objects (seL4 `tcb_t` carries its own embedded
+/// CNode slots and state inside the object) and in a kernel-untyped Entry
+/// pool for the remaining object types. `entry_map` is an open-addressing
+/// hash set from Entry address to slot index (stale entries are validated
+/// against `slots[]`), giving O(1) pointer -> slot resolution.
 pub(crate) struct ObjTable {
-    base: *mut Entry,
-    cap: usize,
+    /// Entry pointer per directory slot (or a dead-slot sentinel once freed).
+    slots: alloc::vec::Vec<*mut Entry>,
+    /// Kernel-untyped pool backing the entries of non-TCB objects.
+    pool: *mut Entry,
+    pool_cap: usize,
+    /// Open-addressing set: `((addr >> 6) << 17) | (slot << 1) | 1`, 0 empty.
+    entry_map: alloc::vec::Vec<u64>,
+    map_used: usize,
+    /// Shared dead sentinel for freed slots.
+    dead: Entry,
     len: usize,
 }
 
 impl ObjTable {
-    const fn new() -> Self { ObjTable { base: core::ptr::null_mut(), cap: 0, len: 0 } }
+    const fn new() -> Self {
+        ObjTable { slots: alloc::vec::Vec::new(), pool: core::ptr::null_mut(), pool_cap: 0,
+            entry_map: alloc::vec::Vec::new(), map_used: 0, dead: DEAD, len: 0 }
+    }
 
-    /// Allocate the Entry region: `cap` slots in contiguous kernel untyped
+    /// Allocate the Entry pool: `cap` slots in contiguous kernel untyped
     /// memory (4 KiB-granular PMM reserve).
     pub(crate) fn init_region(&mut self, cap: usize) -> bool {
-        if self.base.is_null() == false { return true; }
+        if !self.pool.is_null() { return true; }
         if cap == 0 { return false; }
         let bytes = cap * core::mem::size_of::<Entry>();
         let frames = (bytes + crate::pmm::FRAME_SIZE - 1) / crate::pmm::FRAME_SIZE;
@@ -232,45 +257,107 @@ impl ObjTable {
         unsafe {
             for i in 0..cap { core::ptr::write(p.add(i), DEAD); }
         }
-        self.base = p;
-        self.cap = cap;
+        self.pool = p;
+        self.pool_cap = cap;
         self.len = 0;
         true
     }
 
     #[allow(dead_code)]
-    pub(crate) fn clear(&mut self) { self.len = 0; }
+    pub(crate) fn clear(&mut self) { self.len = 0; self.slots.clear(); self.entry_map.clear(); self.map_used = 0; }
     #[inline]
     pub(crate) fn len(&self) -> usize { self.len }
     #[inline]
-    pub(crate) fn cap(&self) -> usize { self.cap }
+    pub(crate) fn cap(&self) -> usize { self.pool_cap }
+
+    #[inline]
+    fn map_hash(key: u64, cap: usize) -> usize {
+        ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) as usize & (cap - 1)
+    }
+
+    fn map_grow(&mut self) -> bool {
+        let new_cap = if self.entry_map.is_empty() { 256 } else { self.entry_map.len() * 2 };
+        let mut new = alloc::vec::Vec::new();
+        if new.try_reserve_exact(new_cap).is_err() { return false; }
+        new.resize(new_cap, 0u64);
+        for &e in self.entry_map.iter() {
+            if e == 0 { continue; }
+            let key = e >> 17;
+            let mut h = Self::map_hash(key, new_cap);
+            while new[h] != 0 { h = (h + 1) & (new_cap - 1); }
+            new[h] = e;
+        }
+        self.entry_map = new;
+        true
+    }
+
+    fn map_insert(&mut self, addr: u64, slot: usize) -> bool {
+        if self.entry_map.is_empty() || (self.map_used + 1) * 2 >= self.entry_map.len() {
+            if !self.map_grow() { return false; }
+        }
+        let key = addr >> 6;
+        let entry = (key << 17) | ((slot as u64) << 1) | 1;
+        let cap = self.entry_map.len();
+        let mut h = Self::map_hash(key, cap);
+        loop {
+            let e = self.entry_map[h];
+            if e == 0 {
+                self.entry_map[h] = entry;
+                self.map_used += 1;
+                return true;
+            }
+            if e == entry { return true; }
+            h = (h + 1) & (cap - 1);
+        }
+    }
 
     /// Resolve an object pointer (Entry address) to its slot index.
     #[inline]
     pub(crate) fn index_of_ptr(&self, id: u64) -> Option<usize> {
-        if self.base.is_null() { return None; }
-        let base = self.base as u64;
-        if id < base { return None; }
-        let off = (id - base) as usize;
-        let esz = core::mem::size_of::<Entry>();
-        if off % esz != 0 { return None; }
-        let i = off / esz;
-        if i < self.len { Some(i) } else { None }
+        if self.entry_map.is_empty() || (id & 0x3f) != 0 { return None; }
+        let key = id >> 6;
+        let cap = self.entry_map.len();
+        let mut h = Self::map_hash(key, cap);
+        loop {
+            let e = self.entry_map[h];
+            if e == 0 { return None; }
+            if (e >> 17) == key {
+                let i = ((e >> 1) & 0xffff) as usize;
+                if i < self.slots.len() && self.slots[i] as u64 == id {
+                    if unsafe { (*self.slots[i]).live } { return Some(i); }
+                }
+            }
+            h = (h + 1) & (cap - 1);
+        }
     }
 
-    /// Extend the used slot count by one (the region itself is fixed).
+    /// Grow the directory by one slot (backed by the next pool entry).
     fn grow_one(&mut self) -> bool {
-        if self.base.is_null() || self.len >= self.cap { return false; }
+        if self.pool.is_null() || self.len >= self.pool_cap { return false; }
+        let i = self.len;
+        let p = unsafe { self.pool.add(i) };
+        unsafe { core::ptr::write(p, DEAD); }
+        if self.slots.try_reserve(1).is_err() { return false; }
+        self.slots.push(p);
         self.len += 1;
+        if !self.map_insert(p as u64, i) { return false; }
+        true
+    }
+
+    /// Install `entry` (in object memory) as slot `i`'s Entry.
+    pub(crate) fn set_entry_ptr(&mut self, i: usize, ptr: *mut Entry) -> bool {
+        let addr = ptr as u64;
+        if !self.map_insert(addr, i) { return false; }
+        self.slots[i] = ptr;
         true
     }
     #[inline]
     fn get(&self, i: usize) -> &Entry {
-        unsafe { &*self.base.add(i) }
+        unsafe { &*self.slots[i] }
     }
     #[inline]
     fn get_mut(&mut self, i: usize) -> &mut Entry {
-        unsafe { &mut *self.base.add(i) }
+        unsafe { &mut *self.slots[i] }
     }
 }
 
@@ -311,7 +398,7 @@ pub(crate) fn objs() -> &'static mut ObjTable {
             *OBJS.get() = Some(ObjTable::new());
         }
         let t = (*OBJS.get()).as_mut().unwrap();
-        if t.base.is_null() { let _ = t.init_region(entry_region_capacity()); }
+        if t.pool.is_null() { let _ = t.init_region(entry_region_capacity()); }
         t
     }
 }
@@ -327,7 +414,16 @@ pub(crate) fn reserve_one_obj() {}
 pub(crate) fn alloc_obj_slot() -> Option<usize> {
     loop {
         for i in FreeObjSlots::new() {
-            if !(*objs())[i].live { return Some(i); }
+            if !(*objs())[i].live {
+                // Re-arm the slot with its pool entry (a previous owner may
+                // have been a TCB whose embedded Entry was released).
+                let v = objs();
+                let p = unsafe { v.pool.add(i) };
+                unsafe { core::ptr::write(p, DEAD); }
+                v.slots[i] = p;
+                if !v.map_insert(p as u64, i) { return None; }
+                return Some(i);
+            }
         }
         let v = objs();
         if !v.grow_one() { return None; }
@@ -336,9 +432,14 @@ pub(crate) fn alloc_obj_slot() -> Option<usize> {
 
 pub(crate) fn free_obj_slot(i: usize) {
     unsafe {
-        if (*objs())[i].live {
-            (*objs())[i].live = false;
+        let v = objs();
+        if (*v)[i].live {
+            (*v)[i].live = false;
             if *LIVE_OBJS.get() > 0 { *LIVE_OBJS.get() -= 1; }
+            // Point the slot at the shared dead sentinel so no later access
+            // dereferences object memory that may already be freed.
+            let dead = &mut v.dead as *mut Entry;
+            v.slots[i] = dead;
         }
         if i < *OBJ_HINT.get() { *OBJ_HINT.get() = i; }
     }
@@ -385,8 +486,7 @@ pub fn init_boot_objects() -> bool { init_object_table() }
 /// mapped physical address of the object's table entry.
 #[inline]
 pub(crate) fn obj_id_at(i: usize) -> u64 {
-    let e = &(*objs())[i] as *const Entry;
-    e as u64
+    objs().slots[i] as u64
 }
 
 fn new_entry(ty: ObjType) -> Entry {
@@ -400,6 +500,7 @@ fn alloc_slot(ty: ObjType, mut init: impl FnMut(&mut Entry)) -> Option<u64> {
     let i = alloc_obj_slot()?;
     let mut e = new_entry(ty);
     init(&mut e);
+    e.slot = i as u32;
     (*objs())[i] = e;
     Some(obj_id_at(i))
 }
@@ -413,7 +514,7 @@ pub fn create_frame_at(pa: u64, size: u64, from_untyped: bool) -> Option<u64> {
     let _bkl = crate::sync::BKL.lock();
     alloc_slot(ObjType::Frame, |e| {
         e.frame = pa;
-        e.fr.size = size;
+        e.fr.size = size as u32;
         e.from_untyped = from_untyped;
     })
 }
@@ -430,7 +531,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
         }
         ObjType::VSpace => {
             let root = crate::arch::new_kernel_space();
-            alloc_slot(ObjType::VSpace, |e| { e.mmio_base = root; e.fr.size = 4096; })
+            alloc_slot(ObjType::VSpace, |e| { e.frame = root; e.fr.size = 4096; })
         }
         ObjType::Reply | ObjType::IrqHandler | ObjType::IrqControl | ObjType::AsidPool => {
             alloc_slot(ty, |_| {})
@@ -472,17 +573,21 @@ pub fn create(ty: ObjType) -> Option<u64> {
             let frames = (bytes + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE;
             let base = pmm::alloc_meta_contiguous(frames)?;
             unsafe { core::ptr::write_bytes(base as *mut u8, 0, bytes); }
-            let id = alloc_slot(ObjType::Tcb, |e| {
-                e.frame = base;
-                e.mmio_len = bytes as u64;
-                e.from_untyped = false;
-            });
-            if id.is_none() {
+            let i = alloc_obj_slot()?;
+            let mut e = new_entry(ObjType::Tcb);
+            e.frame = base;
+            e.mmio_len = bytes as u64;
+            e.from_untyped = false;
+            e.slot = i as u32;
+            let ep = (base + crate::cap::tcb_entry_offset() as u64) as *mut Entry;
+            unsafe { core::ptr::write(ep, e); }
+            if !objs().set_entry_ptr(i, ep) {
+                free_obj_slot(i);
                 for f in 0..frames { pmm::free_frame(base + (f * pmm::FRAME_SIZE) as u64); }
                 return None;
             }
             crate::object::init_tcb_object_memory(base);
-            id
+            Some(obj_id_at(i))
         }
         ObjType::Endpoint => alloc_slot(ObjType::Endpoint, |_| {}),
         _ => create_full(ty, 0, 0),
@@ -491,7 +596,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
 
 pub fn create_vspace_for_root(root: u64) -> Option<u64> {
     let _bkl = crate::sync::BKL.lock();
-    alloc_slot(ObjType::VSpace, |e| { e.mmio_base = root; e.fr.size = 4096; })
+    alloc_slot(ObjType::VSpace, |e| { e.frame = root; e.fr.size = 4096; })
 }
 
 pub fn create_vcpu() -> Option<u64> {
@@ -501,7 +606,12 @@ pub fn create_vcpu() -> Option<u64> {
 
 pub fn vcpu_handle(id: u64) -> Option<u64> {
     match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Vcpu => Some((*objs())[i].mmio_base),
+        // The VCPU handle is the object base (the vmm state lives in the
+        // object page); on x86/aarch64 vmm::create(base) returns `base`.
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Vcpu => {
+            let h = (*objs())[i].frame;
+            if h != 0 { Some(h) } else { None }
+        }
         _ => None,
     }
 }
@@ -520,11 +630,9 @@ pub(crate) static BOOT_UNTYPED_LEN: AtomicU64 = AtomicU64::new(0);
 
 /// Create an object of `ty` with a preallocated MMIO base/len (used by the
 /// root task's device/IO-space plumbing).
-pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
+pub fn create_full(ty: ObjType, _mmio_base: u64, _mmio_len: u64) -> Option<u64> {
     let _bkl = crate::sync::BKL.lock();
-    alloc_slot(ty, |e| {
-        e.mmio_base = mmio_base; e.mmio_len = mmio_len;
-    })
+    alloc_slot(ty, |_| {})
 }
 
 pub fn endpoint_index(id: u64) -> Option<usize> {
@@ -742,7 +850,7 @@ pub fn frame_is_owned(frame: u64) -> bool {
         if !e.live || e.frame == 0 || e.fr.device { continue; }
         match e.ty {
             ObjType::Frame => {
-                let sz = if e.fr.size != 0 { e.fr.size } else { FRAME_SIZE_SMALL };
+                let sz = if e.fr.size != 0 { e.fr.size as u64 } else { FRAME_SIZE_SMALL };
                 let b = e.frame & !0xfff;
                 if f >= b && f < b.saturating_add(sz) { return true; }
             }

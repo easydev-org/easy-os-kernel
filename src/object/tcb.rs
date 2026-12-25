@@ -972,7 +972,7 @@ pub fn create_asid_pool_from_untyped(base_asid: u64, phys: u64) -> Option<u64> {
 fn take_slot_obj(ty: ObjType) -> Option<u64> {
     let i = alloc_obj_slot()?;
     let mut e = DEAD;
-    e.live = true; e.ty = ty;
+    e.live = true; e.ty = ty; e.slot = i as u32;
     (*objs())[i] = e;
     Some(crate::object::obj_id_at(i))
 }
@@ -1030,9 +1030,9 @@ pub fn asid_map_set(asid: u64, ty: u8) {
             let ek = &(*objs())[k];
             if !ek.live { continue; }
             if ty == ASID_MAP_VSPACE && ek.ty == ObjType::VSpace
-                && crate::object::vspace::root_meta_get(ek.mmio_base, crate::object::vspace::VS_META_ASID) == asid
+                && crate::object::vspace::root_meta_get(ek.frame, crate::object::vspace::VS_META_ASID) == asid
             {
-                r = ek.mmio_base; break;
+                r = ek.frame; break;
             }
             if ty == ASID_MAP_EPT && ek.ty == ObjType::EptPml4
                 && crate::object::vspace::root_meta_get(ek.frame, crate::object::vspace::VS_META_ASID) == asid
@@ -1235,7 +1235,7 @@ pub fn create_ioport(first: u64, last: u64) -> Option<u64> {
     let id = take_slot_obj(ObjType::IrqHandler)?;
     if let Some(i) = idx(id) {
         (*objs())[i].ty = ObjType::IoPort;
-        (*objs())[i].mmio_base = first;
+        (*objs())[i].frame = first;
         (*objs())[i].mmio_len = last;
     }
     Some(id)
@@ -1304,7 +1304,7 @@ pub fn vcpu_vmwrite(vcpu_id: u64, field: u64, val: u64) -> bool {
 pub fn ioport_range(id: u64) -> Option<(u64, u64)> {
     match idx(id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IoPort => {
-            Some(((*objs())[i].mmio_base, (*objs())[i].mmio_len))
+            Some(((*objs())[i].frame, (*objs())[i].mmio_len))
         }
         _ => None,
     }
@@ -1461,7 +1461,7 @@ pub fn vspace_by_asid(asid: u64) -> u64 {
     for i in 0..objs().len() {
         let e = &(*objs())[i];
         if e.live && e.ty == ObjType::VSpace
-            && crate::object::vspace::root_meta_get(e.mmio_base, crate::object::vspace::VS_META_ASID) == asid
+            && crate::object::vspace::root_meta_get(e.frame, crate::object::vspace::VS_META_ASID) == asid
         {
             return crate::object::obj_id_at(i);
         }

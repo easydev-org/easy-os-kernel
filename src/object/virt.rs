@@ -14,7 +14,7 @@ pub fn pagetable_set_level(id: u64, level: u64) -> bool {
     match idx(id) {
         Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable {
-                (*objs())[i].fr.size = level;
+                (*objs())[i].fr.size = (level) as u32;
                 true
             } else { false }
         },
@@ -28,7 +28,7 @@ pub fn pagetable_level(id: u64) -> Option<u64> {
     match idx(id) {
         Some(i) =>  {
             if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable {
-                let l = (*objs())[i].fr.size & 0x7;
+                let l = ((*objs())[i].fr.size & 0x7) as u64;
                 Some(if l > 3 { 3 } else { l })
             } else { None }
         },
@@ -54,7 +54,7 @@ pub fn register_pagetable_page(pa: u64, level: u64) -> Option<u64> {
         for i in 0..objs().len() {
             let e = &(*objs())[i];
             if e.live && e.ty == ObjType::PageTable && e.frame == pa
-                && ((e.fr.size & 0x100) != 0) && ((e.fr.size & 0x7) == (level & 0x7)) {
+                && ((e.fr.size & 0x100) != 0) && (((e.fr.size & 0x7) as u64) == (level & 0x7)) {
                 return Some(crate::object::obj_id_at(i));
             }
         }
@@ -73,7 +73,7 @@ pub fn forget_pagetable_pages() {
                 e.live = false;
                 e.ty = ObjType::Endpoint;
                 e.frame = 0;
-                e.fr.size = 0;
+                e.fr.size = (0) as u32;
                 if *LIVE_OBJS.get() > 0 { *LIVE_OBJS.get() -= 1; }
                 if i < *OBJ_HINT.get() { *OBJ_HINT.get() = i; }
             }
@@ -92,7 +92,7 @@ pub fn forget_pagetable_page(pa: u64) {
             e.live = false;
             e.ty = ObjType::Endpoint;
             e.frame = 0;
-            e.fr.size = 0;
+            e.fr.size = (0) as u32;
             if *LIVE_OBJS.get() > 0 { *LIVE_OBJS.get() -= 1; }
             if i < *OBJ_HINT.get() { *OBJ_HINT.get() = i; }
         }
@@ -108,7 +108,8 @@ pub fn create_pagetable_borrowed(pa: u64, level: u64) -> Option<u64> {
     let i = alloc_obj_slot()?;
     let mut e = DEAD;
     e.live = true; e.ty = ObjType::PageTable; e.frame = pa;
-    e.fr.size = 0x100 | (level & 0x7);
+    e.fr.size = (0x100 | (level & 0x7)) as u32;
+    e.slot = i as u32;
     (*objs())[i] = e;
     Some(crate::object::obj_id_at(i))
 }
