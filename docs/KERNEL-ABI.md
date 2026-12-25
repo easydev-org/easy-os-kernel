@@ -270,6 +270,10 @@ accounting, per-core VMXON with reference counting on x86.
   (zeroed on retype); compile-time asserts keep each struct within its seL4
   object size. The Entry copies are fallbacks for kernel-created objects
   without untyped backing.
+- **SchedContext / ASID pool**: `sched_context_t` core state plus the
+  `(rTime, rAmount)` refill queue live in the SC object's untyped memory
+  (core at base, refill array immediately after); an ASID pool created via
+  `ASIDControlMakePool` lives in the caller's 4 KiB untyped page.
 - **Object table / object pointers**: object ids are the identity-mapped
   address of the object's table entry (`&Entry as u64`, seL4 object-pointer
   model); a capability payload carries that pointer and the object table
