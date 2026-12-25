@@ -719,3 +719,22 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
   PageTable, ASID pool, Untyped, Endpoint, Notification, Reply, minimum
   SchedContext); fully removing the pool requires migrating these fields into
   capability metadata / kernel-global tables.
+
+## Update: 24-byte Entry; Notification/SchedContext Entries embedded (2026-12-25, 0af7be9e)
+
+- **Entry shrunk to 24 B**: `Entry` is a `repr(C)` 24-byte record
+  (`live/ty/from_untyped/device/frame/mmio_len`; the redundant `slot` field
+  removed). The object directory map hashes Entry addresses at 8-byte
+  granularity.
+- **Notification / SchedContext Entries in object memory**: a Notification
+  object (64 B) places its Entry at offset 32 (32 B notification state + 24 B
+  Entry); a SchedContext places its Entry in the last 24 bytes of its page
+  (refill capacity reserves the tail). With TCB/VSpace/VCPU this makes five
+  object types whose Entry lives in their own untyped memory.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- Remaining: Frame (4 KiB data page), PageTable/ASID pool (512-entry pages),
+  Untyped (region), Endpoint (16 B) and Reply (32 B) still take their Entry
+  from the kernel Entry pool (their untyped memory is fully occupied by
+  seL4 object data); seL4 keeps no per-object kernel record for these types.
