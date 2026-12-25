@@ -207,12 +207,16 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   is gone. The VSpace TLB generation, canonical PCID, per-core TLB bitmap
   and assigned ASID live in the VSpace root page's reserved upper entries
   (seL4 `tlb_bitmap_init`/`tlb_bitmap_set` model); `Entry.vs` is gone.
-  TCB, VSpace and VCPU objects carry their own bookkeeping `Entry` record
-  inside their untyped memory: TCB in the last 64 bytes of the TCB page
-  (`tcb_entry_offset()`), VSpace in root-page reserved entries 496..503
-  (`VSPACE_ENTRY_OFF`, walkers stop at entry 256), VCPU in the last 64 bytes
-  of the VCPU page (`VCPU_ENTRY_OFF`). `Entry` is exactly 64 B and `ObjTable`
-  is an open-addressing Entry-address -> slot directory. Untyped ownership
+  TCB, VSpace, VCPU, Notification and SchedContext objects carry their own
+  bookkeeping `Entry` record inside their untyped memory: TCB in the last
+  64 bytes of the TCB page (`tcb_entry_offset()`), VSpace in root-page
+  reserved entries 496..503 (`VSPACE_ENTRY_OFF`, walkers stop at entry 256),
+  VCPU in the last 64 bytes of the VCPU page (`VCPU_ENTRY_OFF`), Notification
+  at offset 32 of its 64-byte page (32 B state + Entry), SchedContext in the
+  last 24 bytes of its page (refill capacity reserves the tail). `Entry` is
+  a 24-byte `repr(C)` record (`live/ty/from_untyped/device/frame/mmio_len`)
+  and `ObjTable` is an open-addressing Entry-address -> slot directory hashed
+  at 8-byte granularity. Untyped ownership
   is tracked purely by the capability MDB: `Untyped_Retype` inserts each new
   object cap as an MDB child of the invoking untyped cap (`cteInsert_new`,
   seL4 `createNewObjects -> insertNewCap`) and `ensureNoChildren` is tested on
@@ -229,7 +233,7 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   occupied by seL4-defined object data (Frame data pages, 512-entry
   PageTable/ASID-pool pages, Untyped regions, 16 B Endpoint, 64 B
   Notification, 32 B Reply, 128 B minimum SchedContext) still take their
-  `Entry` record (`live/ty/frame/mmio_len/from_untyped/device/slot`) from the
+  `Entry` record (`live/ty/frame/mmio_len/from_untyped/device`) from the
   kernel Entry pool; in seL4 these types have no per-object kernel record
   (their metadata lives in capabilities and kernel-global tables), so fully
   removing the pool needs the capability-side metadata migration.

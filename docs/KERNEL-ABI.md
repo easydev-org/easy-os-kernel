@@ -304,8 +304,9 @@ accounting, per-core VMXON with reference counting on x86.
   RAM-scaled reserve (2% of RAM, 32..256 MiB) kept out of the root untyped;
   user-visible objects are retyped from untyped.
 - Object ids are entry addresses (object pointers) as in seL4. TCB, VSpace
-  (root-page reserved entries 496..503) and VCPU objects keep their `Entry`
-  record inside their own untyped memory; object types whose untyped memory
+  (root-page reserved entries 496..503), VCPU, Notification (offset 32 of the
+  64-byte notification page) and SchedContext (last 24 bytes of the page)
+  objects keep their `Entry` record inside their own untyped memory; object types whose untyped memory
   is fully occupied by seL4 object data (Frame, PageTable, ASID pool,
   Untyped, Endpoint, Notification, Reply, minimum SchedContext) take their
   `Entry` from a kernel-untyped Entry pool carved once at boot (PMM reserve,
