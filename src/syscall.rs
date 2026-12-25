@@ -1377,6 +1377,15 @@ fn decode_tcb_invocation(
             object::tcb_set_slot(tcb_id, object::TCB_VTABLE, v_root);
             object::tcb_set_slot(tcb_id, object::TCB_BUFFER, bcap);
             object::tcb_set_ipcbuf_va(tcb_id, buffer_addr);
+            {
+                let mut ipb_phys = 0u64;
+                if let ObjKind::Frame(fid) = bcap.kind() {
+                    if let Some(phys) = object::frame_info(fid) {
+                        ipb_phys = phys + (buffer_addr & 0xfff);
+                    }
+                }
+                object::tcb_set_ipcbuf_phys(tcb_id, ipb_phys);
+            }
             if target_tid != 0 {
                 apply_tcb_space_to_task(target_tid, c_root, v_root, bcap, buffer_addr);
             }
@@ -1448,16 +1457,16 @@ fn decode_tcb_invocation(
             };
             object::tcb_set_slot(tcb_id, object::TCB_BUFFER, bcap);
             object::tcb_set_ipcbuf_va(tcb_id, buffer_addr);
+            let mut ipb_phys = 0u64;
+            if let ObjKind::Frame(fid) = bcap.kind() {
+                if let Some(phys) = object::frame_info(fid) {
+                    ipb_phys = phys + (buffer_addr & 0xfff);
+                }
+            }
+            object::tcb_set_ipcbuf_phys(tcb_id, ipb_phys);
             if target_tid != 0 {
                 let t = sched::task_mut(target_tid);
                 t.ipcbuf_cap = bcap;
-                t.ipcbuf_va = buffer_addr;
-                t.ipcbuf_phys = 0;
-                if let ObjKind::Frame(fid) = bcap.kind() {
-                    if let Some(phys) = object::frame_info(fid) {
-                        t.ipcbuf_phys = phys + (buffer_addr & 0xfff);
-                    }
-                }
             }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, is_call);
@@ -1748,12 +1757,6 @@ fn apply_tcb_space_to_task(tid: usize, c_root: Cap, v_root: Cap, bcap: Cap, buff
         }
     }
     t.ipcbuf_cap = bcap;
-    t.ipcbuf_va = buffer_addr;
-    if let ObjKind::Frame(fid) = bcap.kind() {
-        if let Some(phys) = object::frame_info(fid) {
-            t.ipcbuf_phys = phys + (buffer_addr & 0xfff);
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

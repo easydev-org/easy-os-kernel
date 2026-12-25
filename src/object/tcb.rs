@@ -17,6 +17,7 @@ pub struct TcbObjectState {
     pub entry: u64,
     pub stack: u64,
     pub ipcbuf_va: u64,
+    pub ipcbuf_phys: u64,
     pub vspace: u64,
     pub cspace: u64,
     pub prio: u8,
@@ -37,7 +38,7 @@ impl TcbObjectState {
     pub const fn new() -> Self {
         TcbObjectState {
             regs: [0u64; crate::arch::TRAP_WORDS], tls_base: 0,
-            entry: 0, stack: 0, ipcbuf_va: 0, vspace: 0, cspace: 0,
+            entry: 0, stack: 0, ipcbuf_va: 0, ipcbuf_phys: 0, vspace: 0, cspace: 0,
             prio: 0, mcp: 0, domain: 0, flags: 0, bound_ntfn: 0, sc: 0,
             fault: FaultInfo::null(), lookup_fault: crate::error::LookupFault::none(),
             tid: -1, vcpu: 0, ept: 0, name: [0u8; 16], fpu: crate::sched::FpuArea::init_state(),
@@ -185,7 +186,18 @@ pub fn tcb_ipcbuf_va(tcb_id: u64) -> u64 {
 }
 
 pub fn tcb_set_ipcbuf_va(tcb_id: u64, va: u64) -> bool {
-    match tcb_with_state(tcb_id, |s| { s.ipcbuf_va = va; }) { Some(()) => true, None => false }
+    let ok = match tcb_with_state(tcb_id, |s| { s.ipcbuf_va = va; }) { Some(()) => true, None => false };
+    mirror_task(tcb_id, |t| t.ipcbuf_va = va);
+    ok
+}
+
+pub fn tcb_ipcbuf_phys(tcb_id: u64) -> u64 {
+    tcb_with_state(tcb_id, |s| s.ipcbuf_phys).unwrap_or(0)
+}
+
+pub fn tcb_set_ipcbuf_phys(tcb_id: u64, phys: u64) {
+    let _ = tcb_with_state(tcb_id, |s| { s.ipcbuf_phys = phys; });
+    mirror_task(tcb_id, |t| t.ipcbuf_phys = phys);
 }
 
 #[inline]
