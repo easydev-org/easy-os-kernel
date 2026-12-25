@@ -289,6 +289,7 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
         ObjType::Endpoint => {
             let mut e = init_entry(ObjType::Endpoint, base, 0, true); e.from_untyped = true;
             e.fr.size = 0;
+            e.mmio_len = 1u64 << ENDPOINT_BITS;
             let id = take_slot(e)?;
             (ty, id, ObjKind::Endpoint(id))
         }
@@ -301,6 +302,7 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
         ObjType::Reply => {
             let mut e = init_entry(ObjType::Reply, base, 0, true);
             e.mmio_len = 1u64 << REPLY_BITS;
+            crate::object::init_reply_object_memory(base);
             let id = take_slot(e)?;
             (ty, id, ObjKind::Reply(id))
         }

@@ -99,19 +99,29 @@ impl VsState {
     pub(crate) const fn new() -> Self { VsState { gen: 0, pcid: 0, tlbbitmap: 0 } }
 }
 
-/// Reply object state (seL4 `reply_t`).
+/// Reply object state (seL4 `reply_t`, 32 bytes = 1 << REPLY_BITS): replyTCB
+/// (tid + canGrant), replySC, replyPrev, replyNext plus the call sequence used
+/// to reject stale reply reuse.
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub(crate) struct ReplyState {
-    pub(crate) to: i32,
-    pub(crate) seq: u64,
-    pub(crate) can_grant: bool,
+    /// replyTCB.replyTCBPtr (tid; -1 = none) | replyTCB.replyCanGrant in bit 32.
+    pub(crate) tcb_grant: u64,
+    pub(crate) sc: u64,
     pub(crate) prev: u64,
     pub(crate) next: u64,
-    pub(crate) sc: u64,
 }
 impl ReplyState {
     pub(crate) const fn new() -> Self {
-        ReplyState { to: -1, seq: 0, can_grant: false, prev: 0, next: 0, sc: 0 }
+        ReplyState { tcb_grant: u64::MAX, sc: 0, prev: 0, next: 0 }
+    }
+    #[inline] pub(crate) fn to(&self) -> i32 { self.tcb_grant as u32 as i32 }
+    #[inline] pub(crate) fn set_to(&mut self, tid: i32) {
+        self.tcb_grant = (self.tcb_grant & 0xffff_ffff_0000_0000) | (tid as u32 as u64);
+    }
+    #[inline] pub(crate) fn can_grant(&self) -> bool { (self.tcb_grant >> 32) & 1 != 0 }
+    #[inline] pub(crate) fn set_can_grant(&mut self, g: bool) {
+        self.tcb_grant = (self.tcb_grant & !(1 << 32)) | ((g as u64) << 32);
     }
 }
 
@@ -200,6 +210,9 @@ pub(crate) struct Entry {
     pub(crate) irq_h: IrqHandlerState,
     pub(crate) tbl: TableState,
     pub(crate) vcpu_tcb: u64,
+    /// Reply object call sequence (stale-reply-reuse guard; the seL4 reply_t
+    /// fields themselves live in the reply object's untyped memory).
+    pub(crate) reply_seq: u64,
 }
 
 /// Fault record stored in a TCB (seL4 `seL4_Fault_t` + lookup failure).
@@ -234,6 +247,7 @@ pub(crate) const DEAD: Entry = Entry {
     ntfn: NtfnState::new(), ep: EpState::new(), vs: VsState::new(),
     asid: AsidPoolState::new(), irq_h: IrqHandlerState::new(), tbl: TableState::new(),
     vcpu_tcb: 0,
+    reply_seq: 0,
 };
 
 /// Entries per PMM page slab. A slab is one 4 KiB page filled with `Entry`
@@ -470,7 +484,6 @@ fn new_entry(ty: ObjType) -> Entry {
     e.ty = ty;
     e.bound_tcb = -1;
     e.irq_h.irq = 255;
-    e.reply.to = -1;
     e
 }
 
@@ -598,9 +611,66 @@ pub fn endpoint_index(id: u64) -> Option<usize> {
     }
 }
 
+/// seL4 `endpoint_t`: an endpoint's send/receive wait queues live in the
+/// endpoint object's own untyped memory at `Entry.frame` (16 bytes, zeroed on
+/// retype => empty queues). Kernel-created endpoints without untyped backing
+/// fall back to the Entry copy.
+#[inline]
+pub(crate) fn ep_queue_mut(e: &mut Entry) -> &'static mut crate::sched::Endpoint {
+    if e.ty == ObjType::Endpoint && e.frame != 0 {
+        unsafe { &mut *(e.frame as *mut crate::sched::Endpoint) }
+    } else {
+        unsafe { &mut *(&mut e.ep.q as *mut crate::sched::Endpoint) }
+    }
+}
+
+/// seL4 `notification_t` (MCS, 64 bytes): notification state, badge and wait
+/// queue live in the notification object's own untyped memory at `Entry.frame`
+/// (zeroed on retype == idle/empty). Falls back to the Entry copy when the
+/// object has no untyped backing.
+#[inline]
+pub(crate) fn ntfn_state_mut(e: &mut Entry) -> &'static mut NtfnState {
+    if e.ty == ObjType::Notification && e.frame != 0
+        && e.mmio_len >= core::mem::size_of::<NtfnState>() as u64
+    {
+        unsafe { &mut *(e.frame as *mut NtfnState) }
+    } else {
+        unsafe { &mut *(&mut e.ntfn as *mut NtfnState) }
+    }
+}
+
+/// seL4 `reply_t` (32 bytes = 1 << REPLY_BITS): reply state lives in the
+/// reply object's own untyped memory at `Entry.frame` (zeroed on retype, then
+/// `to = -1` is written by `init_reply_object_memory`). Falls back to the
+/// Entry copy when the object has no untyped backing.
+#[inline]
+pub(crate) fn reply_state_mut(e: &mut Entry) -> &'static mut ReplyState {
+    if e.ty == ObjType::Reply && e.frame != 0
+        && e.mmio_len >= core::mem::size_of::<ReplyState>() as u64
+    {
+        unsafe { &mut *(e.frame as *mut ReplyState) }
+    } else {
+        unsafe { &mut *(&mut e.reply as *mut ReplyState) }
+    }
+}
+
+/// Initialise a reply object's in-untyped state (seL4 createObject(Reply)).
+pub fn init_reply_object_memory(base: u64) {
+    if base == 0 { return; }
+    unsafe { core::ptr::write(base as *mut ReplyState, ReplyState::new()); }
+}
+
+const _: () = assert!(core::mem::size_of::<ReplyState>()
+    <= (1usize << crate::abi::REPLY_BITS));
+const _: () = assert!(core::mem::size_of::<crate::sched::Endpoint>()
+    <= (1usize << crate::abi::ENDPOINT_BITS));
+const _: () = assert!(core::mem::size_of::<NtfnState>()
+    <= (1usize << crate::abi::NOTIFICATION_BITS));
+
 pub fn endpoint_queue(id: u64) -> Option<&'static mut crate::sched::Endpoint> {
     match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Endpoint => Some(unsafe { &mut (*objs())[i].ep.q }),
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Endpoint =>
+            Some(ep_queue_mut(&mut (*objs())[i])),
         _ => None,
     }
 }
@@ -608,14 +678,14 @@ pub fn endpoint_queue(id: u64) -> Option<&'static mut crate::sched::Endpoint> {
 pub fn endpoint_queue_by_index(i: usize) -> Option<&'static mut crate::sched::Endpoint> {
     if i >= objs().len() { return None; }
     if !(*objs())[i].live || (*objs())[i].ty != ObjType::Endpoint { return None; }
-    Some(unsafe { &mut (*objs())[i].ep.q })
+    Some(ep_queue_mut(&mut (*objs())[i]))
 }
 
 pub fn reply_obj_set(id: u64, caller: i32, seq: u64) -> bool {
     match idx(id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply => {
-            (*objs())[i].reply.to = caller;
-            (*objs())[i].reply.seq = seq;
+            reply_state_mut(&mut (*objs())[i]).set_to(caller);
+            (*objs())[i].reply_seq = seq;
             true
         }
         _ => false,
@@ -626,21 +696,21 @@ pub fn reply_obj_set(id: u64, caller: i32, seq: u64) -> bool {
 pub fn reply_obj_set_grant(id: u64, can_grant: bool) {
     if let Some(i) = idx(id) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply {
-            (*objs())[i].reply.can_grant = can_grant;
+            reply_state_mut(&mut (*objs())[i]).set_can_grant(can_grant);
         }
     }
 }
 pub fn reply_obj_can_grant(id: u64) -> bool {
     match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply => (*objs())[i].reply.can_grant,
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply => reply_state_mut(&mut (*objs())[i]).can_grant(),
         _ => false,
     }
 }
 
 pub fn reply_obj_info(id: u64) -> Option<(i32, u64)> {
     match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply && (*objs())[i].reply.to >= 0 => {
-            Some(((*objs())[i].reply.to, (*objs())[i].reply.seq))
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply && reply_state_mut(&mut (*objs())[i]).to() >= 0 => {
+            Some((reply_state_mut(&mut (*objs())[i]).to(), (*objs())[i].reply_seq))
         }
         _ => None,
     }
@@ -740,8 +810,8 @@ pub fn reply_chain_push(prev: u64, new: u64) -> bool {
     let (mi, ni) = match (idx(prev), idx(new)) { (Some(a), Some(b)) => (a, b), _ => return false };
     if !(*objs())[mi].live || (*objs())[mi].ty != ObjType::Reply { return false; }
     if !(*objs())[ni].live || (*objs())[ni].ty != ObjType::Reply { return false; }
-    (*objs())[mi].reply.next = new;
-    (*objs())[ni].reply.prev = prev;
+    reply_state_mut(&mut (*objs())[mi]).next = new;
+    reply_state_mut(&mut (*objs())[ni]).prev = prev;
     true
 }
 
@@ -749,23 +819,23 @@ pub fn reply_chain_push(prev: u64, new: u64) -> bool {
 pub fn reply_chain_break(id: u64) {
     let i = match idx(id) { Some(i) => i, None => return };
     if !(*objs())[i].live || (*objs())[i].ty != ObjType::Reply { return; }
-    let prev = (*objs())[i].reply.prev;
-    let next = (*objs())[i].reply.next;
+    let prev = reply_state_mut(&mut (*objs())[i]).prev;
+    let next = reply_state_mut(&mut (*objs())[i]).next;
     if prev != 0 {
-        if let Some(pi) = idx(prev) { if (*objs())[pi].live && (*objs())[pi].ty == ObjType::Reply { (*objs())[pi].reply.next = 0; } }
+        if let Some(pi) = idx(prev) { if (*objs())[pi].live && (*objs())[pi].ty == ObjType::Reply { reply_state_mut(&mut (*objs())[pi]).next = 0; } }
     }
     if next != 0 {
-        if let Some(ni) = idx(next) { if (*objs())[ni].live && (*objs())[ni].ty == ObjType::Reply { (*objs())[ni].reply.prev = 0; } }
+        if let Some(ni) = idx(next) { if (*objs())[ni].live && (*objs())[ni].ty == ObjType::Reply { reply_state_mut(&mut (*objs())[ni]).prev = 0; } }
     }
-    (*objs())[i].reply.prev = 0;
-    (*objs())[i].reply.next = 0;
+    reply_state_mut(&mut (*objs())[i]).prev = 0;
+    reply_state_mut(&mut (*objs())[i]).next = 0;
 }
 
 /// seL4 `reply_pop`: remove the head reply of a chain and return the next link.
 pub fn reply_chain_pop(id: u64) -> u64 {
     let i = match idx(id) { Some(i) => i, None => return 0 };
     if !(*objs())[i].live || (*objs())[i].ty != ObjType::Reply { return 0; }
-    let next = (*objs())[i].reply.next;
+    let next = reply_state_mut(&mut (*objs())[i]).next;
     reply_chain_break(id);
     next
 }

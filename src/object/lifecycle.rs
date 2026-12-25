@@ -370,7 +370,7 @@ pub fn destroy(id: u64) -> usize {
         }
         if t == ObjType::Notification {
             // seL4 finaliseCap(notification) -> schedContextMaybeUnbindNtfn.
-            let sc = (*objs())[i].ntfn.sc;
+            let sc = ntfn_state_mut(&mut (*objs())[i]).sc;
             if sc != 0 { crate::object::sc_unbind_ntfn(sc); }
             crate::sched::abort_notification_waiters(id);
             // seL4 unbindMaybeNotification: clear every TCB's bound notification
@@ -394,10 +394,10 @@ pub fn destroy(id: u64) -> usize {
         }
         if t == ObjType::Endpoint {
             // Wait queues are embedded in the object entry itself.
-            crate::sched::abort_endpoint_waiters(&mut (*objs())[i].ep.q);
+            crate::sched::abort_endpoint_waiters(ep_queue_mut(&mut (*objs())[i]));
         }
         if t == ObjType::Reply {
-            let target = (*objs())[i].reply.to;
+            let target = reply_state_mut(&mut (*objs())[i]).to();
             if target >= 0 && (target as usize) < crate::sched::task_count() {
                 crate::sched::cancel_reply_target(target as usize, id);
             }

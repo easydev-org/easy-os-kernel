@@ -828,9 +828,9 @@ pub fn release_task_objects(tid: usize) {
             ObjType::Notification => {
                 if (*objs())[i].bound_tcb == t as i32 { (*objs())[i].bound_tcb = -1; }
                 let _nl = NOTIFY_LOCK.lock();
-                (*objs())[i].ntfn.q.remove(tid);
-                if (*objs())[i].ntfn.q.head() == 0 && (*objs())[i].ntfn.state == NTFN_WAITING {
-                    (*objs())[i].ntfn.state = NTFN_IDLE;
+                ntfn_state_mut(&mut (*objs())[i]).q.remove(tid);
+                if ntfn_state_mut(&mut (*objs())[i]).q.head() == 0 && ntfn_state_mut(&mut (*objs())[i]).state == NTFN_WAITING {
+                    ntfn_state_mut(&mut (*objs())[i]).state = NTFN_IDLE;
                 }
             }
             _ => {}
@@ -951,8 +951,8 @@ pub fn sc_bind_ntfn(sc_id: u64, ntfn_id: u64) -> bool {
     let si = match idx(sc_id) { Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => i, _ => return false };
     let ni = match idx(ntfn_id) { Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Notification => i, _ => return false };
     if (*objs())[si].sc.tcb >= 0 || (*objs())[si].sc.ntfn != 0 { return false; }
-    if (*objs())[ni].ntfn.sc != 0 { return false; }
-    (*objs())[ni].ntfn.sc = sc_id;
+    if ntfn_state_mut(&mut (*objs())[ni]).sc != 0 { return false; }
+    ntfn_state_mut(&mut (*objs())[ni]).sc = sc_id;
     (*objs())[si].sc.ntfn = ntfn_id;
     true
 }
@@ -963,8 +963,8 @@ pub fn sc_unbind_ntfn(sc_id: u64) {
             let ntfn = (*objs())[i].sc.ntfn;
             (*objs())[i].sc.ntfn = 0;
             if let Some(k) = idx(ntfn) {
-                if (*objs())[k].live && (*objs())[k].ty == ObjType::Notification && (*objs())[k].ntfn.sc == sc_id {
-                    (*objs())[k].ntfn.sc = 0;
+                if (*objs())[k].live && (*objs())[k].ty == ObjType::Notification && ntfn_state_mut(&mut (*objs())[k]).sc == sc_id {
+                    ntfn_state_mut(&mut (*objs())[k]).sc = 0;
                 }
             }
         }
@@ -996,7 +996,7 @@ fn take_slot_obj(ty: ObjType) -> Option<u64> {
     let mut e = DEAD;
     e.live = true; e.ty = ty;
     e.bound_tcb = -1; e.irq_h.irq = 255;
-    e.sc.tcb = -1; e.reply.to = -1;
+    e.sc.tcb = -1; 
     (*objs())[i] = e;
     Some(crate::object::obj_id_at(i))
 }
@@ -1384,8 +1384,8 @@ pub fn tcb_clear_ipc_state(tcb_id: u64) {
 pub fn sc_unbind_replies(sc_id: u64) {
     for i in 0..objs().len() {
         let e = &mut (*objs())[i];
-        if e.live && e.ty == ObjType::Reply && e.reply.sc == sc_id {
-            e.reply.sc = 0;
+        if e.live && e.ty == ObjType::Reply && reply_state_mut(e).sc == sc_id {
+            reply_state_mut(e).sc = 0;
         }
     }
 }
