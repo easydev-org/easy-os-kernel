@@ -542,8 +542,12 @@ const VCPU_OFF_FPU: u64 = 12288;
 const VCPU_OFF_STATE: u64 = 13312;
 const VCPU_STATE_MAX: u64 = 1024;
 const VCPU_OFF_HOST_STACK: u64 = VCPU_OFF_STATE + VCPU_STATE_MAX;
-const VCPU_HOST_STACK_SIZE: u64 = VCPU_OBJECT_BYTES - VCPU_OFF_HOST_STACK;
+/// The last 64 bytes of the VCPU object hold its bookkeeping `Entry` record
+/// (written by the object layer at retype time).
+pub const VCPU_ENTRY_OFF: u64 = VCPU_OBJECT_BYTES - 64;
+const VCPU_HOST_STACK_SIZE: u64 = VCPU_ENTRY_OFF - VCPU_OFF_HOST_STACK;
 const _: () = assert!(core::mem::size_of::<Vcpu>() <= VCPU_STATE_MAX as usize);
+const _: () = assert!(VCPU_HOST_STACK_SIZE >= 1024);
 
 /// Create a Vcpu in the 16 KiB object memory at `base` (seL4
 /// Arch_createObject(seL4_X86_VCPUObject)): VMCS/IO bitmap/FPU state/host exit

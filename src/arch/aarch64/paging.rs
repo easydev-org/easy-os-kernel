@@ -315,7 +315,7 @@ pub fn unmap_frame(pml4: u64, frame: u64) -> usize {
     let want = frame & !0xfff;
     let mut cleared = 0usize;
     unsafe {
-        for i0 in 0..512usize {
+        for i0 in 0..256usize {
             // L0[0] is the kernel identity map; never touch it (user VAs live in
             // L0[1..], e.g. 0x80_0000_0000 => i0 = 1).
             if i0 == 0 { continue; }
@@ -545,7 +545,7 @@ pub fn free_user_space(pml4: u64) {
     if pml4 == 0 { return; }
     let clock_frame = crate::clock::phys();
     unsafe {
-        for i0 in 0..512usize {
+        for i0 in 0..256usize {
             let e0 = read_entry(pml4, i0);
             if e0 & D_VALID == 0 || (e0 & D_TABLE) == 0 { continue; }
             let l1 = e0 & 0x0000_FFFF_FFFF_F000;
@@ -715,7 +715,7 @@ pub fn unmap_frame_sized(pml4: u64, frame: u64, size: u64) -> usize {
     let hi = lo + sz;
     let mut cleared = 0usize;
     unsafe {
-        for i0 in 0..512usize {
+        for i0 in 0..256usize {
             if i0 == 0 { continue; }
             let e0 = read_entry(pml4, i0);
             if e0 & D_VALID == 0 || (e0 & D_TABLE) == 0 { continue; }

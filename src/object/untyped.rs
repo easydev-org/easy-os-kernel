@@ -136,7 +136,11 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                     let _ = crate::arch::x86_64::paging::init_vspace_root(base);
                     let mut e = init_entry(ObjType::VSpace, base, 0, true);
                     e.fr.size = (4096) as u32;
-                    let id = take_slot(e)?;
+                    let i = alloc_obj_slot()?;
+                    if !place_object_entry(i, e, base + VSPACE_ENTRY_OFF as u64) {
+                        free_obj_slot(i); return None;
+                    }
+                    let id = obj_id_at(i);
                     return Some((id, ObjKind::VSpace(id)));
                 }
                 OT_X86_PAGE_TABLE => {
@@ -169,13 +173,18 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                 }
                 OT_X86_VCPU => {
                     // seL4 Arch_createObject(seL4_X86_VCPUObject): the VCPU
-                    // object lives in 2^14 bytes carved from the untyped. The
-                    // architectural state handle is created lazily by vmm.
+                    // object lives in 2^14 bytes carved from the untyped; the
+                    // last 64 bytes hold the object's Entry record.
                     let _ = crate::vmm::create(base);
                     let mut e = init_entry(ObjType::Vcpu, base, 0, true);
                     e.frame = base;
                     e.fr.size = (1 << 14) as u32;
-                    let id = take_slot(e)?;
+                    let i = alloc_obj_slot()?;
+                    if !place_object_entry(i, e,
+                        base + crate::arch::x86_64::vmm::VCPU_ENTRY_OFF) {
+                        free_obj_slot(i); return None;
+                    }
+                    let id = obj_id_at(i);
                     return Some((id, ObjKind::Vcpu(id)));
                 }
                 OT_X86_EPT_PML4 => {
@@ -219,7 +228,11 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                     let _ = crate::arch::aarch64::paging::init_vspace_root(base);
                     let mut e = init_entry(ObjType::VSpace, base, 0, true);
                     e.fr.size = (4096) as u32;
-                    let id = take_slot(e)?;
+                    let i = alloc_obj_slot()?;
+                    if !place_object_entry(i, e, base + VSPACE_ENTRY_OFF as u64) {
+                        free_obj_slot(i); return None;
+                    }
+                    let id = obj_id_at(i);
                     return Some((id, ObjKind::VSpace(id)));
                 }
                 OT_ARM_PAGE_TABLE => {
@@ -241,13 +254,17 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                 OT_ARM_VCPU => {
                     // seL4 Arch_createObject(seL4_ARM_VCPUObject): the VCPU state
                     // lives in the 4 KiB object's untyped memory at `base`; the
-                    // handle is the object base (0 when EL2 is unavailable;
-                    // invocations then return IllegalOperation).
+                    // last 64 bytes hold the object's Entry record.
                     let _ = crate::vmm::create(base);
                     let mut e = init_entry(ObjType::Vcpu, base, 0, true);
                     e.frame = base;
                     e.fr.size = (4096) as u32;
-                    let id = take_slot(e)?;
+                    let i = alloc_obj_slot()?;
+                    if !place_object_entry(i, e,
+                        base + crate::arch::aarch64::vmm::VCPU_ENTRY_OFF) {
+                        free_obj_slot(i); return None;
+                    }
+                    let id = obj_id_at(i);
                     return Some((id, ObjKind::Vcpu(id)));
                 }
                 _ => {}
@@ -269,7 +286,11 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                         let root = crate::arch::new_kernel_space();
                         let mut e = init_entry(ObjType::VSpace, base, 0, true);
                         e.frame = root; e.fr.size = (4096) as u32;
-                        let id = take_slot(e)?;
+                        let i = alloc_obj_slot()?;
+                        if !place_object_entry(i, e, root + VSPACE_ENTRY_OFF as u64) {
+                            free_obj_slot(i); return None;
+                        }
+                        let id = obj_id_at(i);
                         return Some((id, ObjKind::VSpace(id)));
                     }
                     let mut e = init_entry(ObjType::PageTable, base, 0, true);

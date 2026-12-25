@@ -218,6 +218,23 @@ pub(crate) const DEAD: Entry = Entry {
     fr: FrameState::new(), cnode: crate::cap::CapTable::new(), slot: u32::MAX,
 };
 
+/// Offset of the bookkeeping `Entry` record inside a VSpace root page: the
+/// root page's reserved upper entries 496..503 (64 bytes), unused by user
+/// mappings (user VAs only reach entries 0..255) and by the kernel identity
+/// map (entry 0). Metadata entries 509..511 sit after it. 64-byte aligned.
+pub(crate) const VSPACE_ENTRY_OFF: usize = 496 * 8;
+const _: () = assert!(VSPACE_ENTRY_OFF + core::mem::size_of::<Entry>() <= 509 * 8);
+const _: () = assert!(VSPACE_ENTRY_OFF % 64 == 0);
+
+/// Write `e` as the object's bookkeeping Entry at `ptr` (inside the object's
+/// own untyped memory) and register it in the object directory slot `i`.
+pub(crate) fn place_object_entry(i: usize, mut e: Entry, ptr: u64) -> bool {
+    e.slot = i as u32;
+    let p = ptr as *mut Entry;
+    unsafe { core::ptr::write(p, e); }
+    objs().set_entry_ptr(i, p)
+}
+
 /// Object directory: maps object pointers (Entry addresses) to directory
 /// slots. The Entry bookkeeping record itself lives in the object's own
 /// untyped memory for TCB objects (seL4 `tcb_t` carries its own embedded
@@ -531,7 +548,15 @@ pub fn create(ty: ObjType) -> Option<u64> {
         }
         ObjType::VSpace => {
             let root = crate::arch::new_kernel_space();
-            alloc_slot(ObjType::VSpace, |e| { e.frame = root; e.fr.size = 4096; })
+            let i = alloc_obj_slot()?;
+            let mut e = new_entry(ObjType::VSpace);
+            e.frame = root;
+            e.fr.size = 4096;
+            if !place_object_entry(i, e, root + VSPACE_ENTRY_OFF as u64) {
+                free_obj_slot(i);
+                return None;
+            }
+            Some(obj_id_at(i))
         }
         ObjType::Reply | ObjType::IrqHandler | ObjType::IrqControl | ObjType::AsidPool => {
             alloc_slot(ty, |_| {})
@@ -596,7 +621,15 @@ pub fn create(ty: ObjType) -> Option<u64> {
 
 pub fn create_vspace_for_root(root: u64) -> Option<u64> {
     let _bkl = crate::sync::BKL.lock();
-    alloc_slot(ObjType::VSpace, |e| { e.frame = root; e.fr.size = 4096; })
+    let i = alloc_obj_slot()?;
+    let mut e = new_entry(ObjType::VSpace);
+    e.frame = root;
+    e.fr.size = 4096;
+    if !place_object_entry(i, e, root + VSPACE_ENTRY_OFF as u64) {
+        free_obj_slot(i);
+        return None;
+    }
+    Some(obj_id_at(i))
 }
 
 pub fn create_vcpu() -> Option<u64> {

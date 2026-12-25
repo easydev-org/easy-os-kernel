@@ -606,7 +606,7 @@ pub fn unmap_frame_sized(pml4: u64, frame: u64, size: u64) -> usize {
     };
     unsafe {
         let pml4p = pml4 as *mut u64;
-        for i4 in 0..512usize {
+        for i4 in 0..256usize {
             let e4 = *pml4p.add(i4);
             if e4 & PTE_PRESENT == 0 || i4 == 0 { continue; }
             let pdpt = (e4 & !0xfff) as *mut u64;
@@ -834,7 +834,7 @@ pub fn unmap_frame(pml4: u64, frame: u64) -> usize {
     let mut cleared = 0;
     unsafe {
         let pml4p = pml4 as *mut u64;
-        for i4 in 0..512usize {
+        for i4 in 0..256usize {
             let e4 = *pml4p.add(i4);
             if e4 & PTE_PRESENT == 0 || i4 == 0 {
                 continue;
@@ -965,7 +965,7 @@ pub fn free_user_space(pml4: u64) {
     let skip_frame = crate::clock::phys();
     unsafe {
         let pml4p = pml4 as *mut u64;
-        for i4 in 1..512usize {
+        for i4 in 1..256usize {
             let e4 = *pml4p.add(i4);
             if e4 & PTE_PRESENT == 0 { continue; }
             let pdpt = (e4 & !0xfff) as *mut u64;

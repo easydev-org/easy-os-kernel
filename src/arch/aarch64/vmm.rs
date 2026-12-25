@@ -20,6 +20,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 /// whole `Vcpu` state lives inside the object's untyped memory (seL4
 /// `Arch_createObject(seL4_ARM_VCPUObject)`).
 pub const VCPU_OBJECT_BYTES: u64 = 1 << 12;
+/// The last 64 bytes of the VCPU object hold its bookkeeping `Entry` record
+/// (written by the object layer at retype time).
+pub const VCPU_ENTRY_OFF: u64 = VCPU_OBJECT_BYTES - 64;
 const VCPU_LIVE_MAGIC: u64 = 0x5643_5055;
 
 /// seL4 aarch64 `seL4_VCPUReg` enum values (libsel4/sel4_arch_include/aarch64/
@@ -92,12 +95,12 @@ const ZERO_VCPU: Vcpu = Vcpu {
     regs: [0; VCPUREG_NUM as usize], lr: [0; VCPU_NUM_LR], vppi_masked: 0,
     host_el1: [0; 13], vgic_hcr: 0, vgic_vmcr: 0, vgic_apr: 0,
 };
-const _: () = assert!(core::mem::size_of::<Vcpu>() <= VCPU_OBJECT_BYTES as usize);
+const _: () = assert!(core::mem::size_of::<Vcpu>() <= VCPU_ENTRY_OFF as usize);
 
 // The VCPU state lives in the VCPU object's untyped memory (at the object
 // base); no global side table. All access is protected by the BKL
 // (object create/destroy/invoke), as in seL4.
-const _: () = assert!(core::mem::size_of::<Vcpu>() <= VCPU_OBJECT_BYTES as usize);
+const _: () = assert!(core::mem::size_of::<Vcpu>() <= VCPU_ENTRY_OFF as usize);
 
 /// Per-core current-vcpu pointer (asm symbol, written by the exit trampoline).
 #[no_mangle]

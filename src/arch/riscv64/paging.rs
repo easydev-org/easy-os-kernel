@@ -245,7 +245,7 @@ pub fn unmap_frame_sized(pml4: u64, frame: u64, size: u64) -> usize {
     let hi = lo + sz;
     let mut cleared = 0usize;
     unsafe {
-        for i2 in 0..ENTRIES {
+        for i2 in 0..256usize {
             if i2 < 4 { continue; }
             let e2 = read_entry(pml4, i2);
             if e2 & V == 0 { continue; }
@@ -364,7 +364,7 @@ pub fn unmap_frame(pml4: u64, frame: u64) -> usize {
     let fbytes = frame & !0xfff;
     let mut cleared = 0usize;
     unsafe {
-        for i2 in 0..ENTRIES {
+        for i2 in 0..256usize {
             // L2[0..4] is the kernel identity map (low 4 GiB); user VAs live
             // above that (0x20_0000_0000 => i2 = 128).
             if i2 < 4 { continue; }
@@ -539,7 +539,7 @@ pub fn free_user_space(pml4: u64) {
     crate::object::forget_pagetable_pages();
     if pml4 == 0 { return; }
     unsafe {
-        for i2 in 4..ENTRIES {
+        for i2 in 4..256usize {
             let e2 = read_entry(pml4, i2);
             if e2 & V == 0 || e2 & (R | W | X) != 0 { continue; }
             let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
