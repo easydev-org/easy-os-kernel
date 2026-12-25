@@ -600,7 +600,7 @@ pub fn sync_blk_to_tcb(tid: usize) {
     if tid == 0 || tid >= task_count() { return; }
     let t = task(tid);
     if t.tcb_obj == 0 { return; }
-    crate::object::tcb_set_blk(t.tcb_obj,
+    crate::object::tcb_sync_thread(t.tcb_obj, t.state, t.fault, t.lookup_fault,
         (t.blk_kind, t.blk_obj, t.blk_badge, t.blk_can_grant, t.blk_can_grant_reply,
          t.blk_is_call, t.pending_reply_obj, t.saved_reply_obj, t.call_seq, t.last_badge,
          t.faulting));
@@ -1428,6 +1428,7 @@ pub fn deliver_user_fault(words: &[u64], vector: u64, addr: u64, _rip: u64, err:
         if t.sc_obj != 0 { crate::object::sc_charge_consumed(t.sc_obj, 1); }
     }
     crate::syscall::handle_fault_pub(tid);
+    sync_blk_to_tcb(tid);
     // seL4: after the fault is delivered the thread is blocked on reply (or
     // Inactive when it has no fault handler), never left Runnable. The trap
     // return path (`finish_user_trap`) performs the actual reschedule.

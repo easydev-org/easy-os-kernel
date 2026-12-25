@@ -45,6 +45,8 @@ pub struct TcbObjectState {
     pub call_seq: u64,
     pub last_badge: u64,
     pub faulting: u8,
+    /// seL4 `tcbState` (thread state machine, mirrored from the scheduler).
+    pub state: u8,
 }
 impl TcbObjectState {
     pub const fn new() -> Self {
@@ -56,7 +58,7 @@ impl TcbObjectState {
             tid: -1, vcpu: 0, ept: 0, name: [0u8; 16], fpu: crate::sched::FpuArea::init_state(),
             blk_kind: 0, blk_obj: 0, blk_badge: 0, blk_can_grant: 0, blk_can_grant_reply: 0,
             blk_is_call: 0, pending_reply_obj: 0, saved_reply_obj: 0, call_seq: 0,
-            last_badge: 0, faulting: 0,
+            last_badge: 0, faulting: 0, state: 0,
         }
     }
 }
@@ -336,6 +338,26 @@ pub fn tcb_blk(tcb_id: u64) -> (u8, u64, u64, bool, bool, bool, u64, u64, u64, u
 
 pub fn tcb_set_blk(tcb_id: u64, blk: (u8, u64, u64, bool, bool, bool, u64, u64, u64, u64, bool)) {
     let _ = tcb_with_state(tcb_id, |s| {
+        s.blk_kind = blk.0; s.blk_obj = blk.1; s.blk_badge = blk.2;
+        s.blk_can_grant = blk.3 as u8; s.blk_can_grant_reply = blk.4 as u8;
+        s.blk_is_call = blk.5 as u8; s.pending_reply_obj = blk.6; s.saved_reply_obj = blk.7;
+        s.call_seq = blk.8; s.last_badge = blk.9; s.faulting = blk.10 as u8;
+    });
+}
+
+pub fn tcb_state(tcb_id: u64) -> u8 {
+    tcb_with_state(tcb_id, |s| s.state).unwrap_or(0)
+}
+
+/// Mirror the scheduler-visible thread state, fault record and IPC blocking
+/// state into the TCB object (seL4 `tcb_t` is the authoritative thread state).
+pub fn tcb_sync_thread(tcb_id: u64, state: u8, fault: FaultInfo,
+                       lf: crate::error::LookupFault,
+                       blk: (u8, u64, u64, bool, bool, bool, u64, u64, u64, u64, bool)) {
+    let _ = tcb_with_state(tcb_id, |s| {
+        s.state = state;
+        s.fault = fault;
+        s.lookup_fault = lf;
         s.blk_kind = blk.0; s.blk_obj = blk.1; s.blk_badge = blk.2;
         s.blk_can_grant = blk.3 as u8; s.blk_can_grant_reply = blk.4 as u8;
         s.blk_is_call = blk.5 as u8; s.pending_reply_obj = blk.6; s.saved_reply_obj = blk.7;
@@ -973,7 +995,7 @@ fn take_slot_obj(ty: ObjType) -> Option<u64> {
     let i = alloc_obj_slot()?;
     let mut e = DEAD;
     e.live = true; e.ty = ty;
-    e.waiter = -1; e.bound_tcb = -1; e.irq_h.irq = 255;
+    e.bound_tcb = -1; e.irq_h.irq = 255;
     e.sc.tcb = -1; e.reply.to = -1;
     (*objs())[i] = e;
     Some(crate::object::obj_id_at(i))

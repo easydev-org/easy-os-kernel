@@ -387,7 +387,7 @@ pub fn spawn(image: &[u8]) -> Option<usize> {
     t.pcid = crate::object::vspace_pcid(pml4);
     t.entry = entry;
     t.user_rsp = user::USER_STACK_TOP;
-    t.state = ST_SUSPENDED;
+    if t.state == ST_UNUSED { t.state = ST_SUSPENDED; }
     t.pref_cpu = crate::smp::this_cpu() as u8;
     let _ = create_task_cspace(tid);
     // Root task keeps the seL4 ipcBuffer vptr at IPC_BUF_VA (BootInfo.ipcBuffer).
@@ -446,6 +446,10 @@ pub fn ensure_task_for_tcb(tcb_id: u64) -> Option<usize> {
         t.pending_reply_obj = pr; t.saved_reply_obj = sr; t.call_seq = cs;
         t.last_badge = lb; t.faulting = flt;
     }
+    let st = crate::object::tcb_state(tcb_id);
+    if st != 0 { t.state = st; }
+    let f = crate::object::tcb_fault(tcb_id);
+    if f.ty != 0 { t.fault = f; }
     t.regs_valid = true;
     t.prio = crate::object::tcb_prio(tcb_id);
     t.mcp = crate::object::tcb_mcp(tcb_id);

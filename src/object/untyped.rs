@@ -18,7 +18,6 @@ fn init_entry(ty: ObjType, frame: u64, len: u64, from_untyped: bool) -> Entry {
     e.frame = frame;
     e.mmio_len = len;
     e.from_untyped = from_untyped;
-    e.waiter = -1;
     e.bound_tcb = -1;
     e.irq_h.irq = 255;
     e

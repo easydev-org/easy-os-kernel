@@ -182,10 +182,7 @@ pub(crate) struct Entry {
     pub(crate) frame: u64,
     pub(crate) mmio_base: u64,
     pub(crate) mmio_len: u64,
-    pub(crate) pending: u64,
-    pub(crate) waiter: i32,
     pub(crate) bound_tcb: i32,
-    pub(crate) irq: u8,
     pub(crate) from_untyped: bool,
     /// Untyped ownership: id of the parent untyped (0 if not carved from one)
     /// and number of live child objects carved from this untyped.
@@ -230,7 +227,7 @@ impl FaultInfo {
 
 pub(crate) const DEAD: Entry = Entry {
     live: false, ty: ObjType::Endpoint, frame: 0, mmio_base: 0, mmio_len: 0,
-    pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
+    bound_tcb: -1, from_untyped: false,
     untyped_parent: 0, untyped_children: 0,
     sc: ScState::new(), fr: FrameState::new(), reply: ReplyState::new(),
     cnode: crate::cap::CapTable::new(),
@@ -471,7 +468,6 @@ fn new_entry(ty: ObjType) -> Entry {
     let mut e = DEAD;
     e.live = true;
     e.ty = ty;
-    e.waiter = -1;
     e.bound_tcb = -1;
     e.irq_h.irq = 255;
     e.reply.to = -1;

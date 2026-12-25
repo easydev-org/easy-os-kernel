@@ -3837,7 +3837,7 @@ fn decode_ioport_invocation(a: &Args, io_id: u64, length: u64) -> Result<(), u64
     }
 }
 
-pub fn handle_fault_pub(tid: usize) { handle_fault(tid); }
+pub fn handle_fault_pub(tid: usize) { handle_fault(tid); sched::sync_blk_to_tcb(tid); }
 
 /// seL4 `handleTimeout`: deliver a `seL4_Fault_Timeout` fault (badge = SC badge)
 /// to the thread's timeout endpoint (MCS).
