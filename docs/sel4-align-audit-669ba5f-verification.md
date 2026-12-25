@@ -437,3 +437,25 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
 - Remaining: `Entry` bookkeeping slabs still allocated from the PMM (global
   `ObjTable` side table); scheduler `Task` table remains the mirror of TCB
   objects.
+
+## Update: SchedContext + ASID pool state in object untyped memory (2026-12-25, 229f6a7c)
+
+- **SchedContext** (`632f0b2c`): the SC core state (budget/period/tcb/badge/
+  sporadic/max_refills/consumed/ntfn/refill indices/core) and the refill
+  `(rTime, rAmount)` queue live in the SC object's untyped memory (core at
+  base, refill array immediately after, matching seL4 `sched_context_t` +
+  `refill_index`). `sc_state_mut`/`sc_refill_get`/`sc_refill_set`/
+  `sc_refill_cap` resolve object memory with Entry fallback; kernel-created
+  SCs (boot init SC) get a metadata-pool page so they use the same layout.
+  Compile-time asserts: core <= seL4 96-byte core, core + 2*refill <=
+  1<<MIN_SCHED_CONTEXT_BITS. Refill capacity follows object size.
+- **ASID pool** (`229f6a7c`): `ASIDControlMakePool` creates the pool inside
+  the caller's 4 KiB untyped page (`init_asid_pool_memory`); base/used bitmap
+  resolve from `Entry.frame` for untyped pools, Entry fallback for
+  kernel-created pools. Assert: `AsidPoolState <= 16 B <= 1<<ASID_POOL_BITS`.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- Remaining: global `ObjTable` side table (`Entry` bookkeeping still allocated
+  from PMM slabs); scheduler `Task` mirror table; Frame/Table/IrqHandler
+  mapping metadata (in seL4 these live in capabilities, not the object).
