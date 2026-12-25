@@ -419,3 +419,21 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
 - Remaining: `Entry` bookkeeping slabs still allocated from the PMM (global
   `ObjTable` side table); scheduler `Task` table remains the mirror of TCB
   objects.
+
+## Update: endpoint/notification/reply state in object untyped memory (2026-12-25, 23d7908a)
+
+- **In-object object state**: seL4 `endpoint_t` (16 B: send/recv wait queues),
+  `notification_t` (MCS, 64 B: bound TCB, badge, wait queue, state, SC) and
+  `reply_t` (32 B: replyTCB+replyCanGrant, replySC, replyPrev, replyNext) now
+  live in each object's own untyped memory at `Entry.frame` (zeroed on retype;
+  reply init writes `to = -1`), via `ep_queue_mut`/`ntfn_state_mut`/
+  `reply_state_mut`; compile-time asserts verify each struct fits its seL4
+  object size. `ReplyState` was reduced to the seL4 32-byte layout; the
+  stale-reply call-sequence guard moved to `Entry.reply_seq`. The Entry copies
+  remain only as fallbacks for kernel-created objects without untyped backing.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- Remaining: `Entry` bookkeeping slabs still allocated from the PMM (global
+  `ObjTable` side table); scheduler `Task` table remains the mirror of TCB
+  objects.
