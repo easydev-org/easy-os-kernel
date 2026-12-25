@@ -398,3 +398,24 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
   (`unused import: crate::pmm` in vspace.rs).
 - Remaining: carve `Entry` bookkeeping out of untyped memory / drop the global
   `ObjTable` side table; `Task` remains the scheduler-side mirror of TCB objects.
+
+## Update: VCPU state embedded in VCPU object memory (2026-12-25, 39243424)
+
+- **aarch64 VCPU object**: the static `VCPUS[8]` side table is gone. The whole
+  `Vcpu` struct (GPRs X0..X30, SP_EL0/SP_EL1/PC/SPSR, EL1 system registers,
+  vGIC list registers, host EL1 save area, exit state) now lives at the base
+  of the 4 KiB VCPU object untyped memory (`seL4_ARM_VCPUBits = 12`,
+  `Arch_createObject(seL4_ARM_VCPUObject)`), with a live magic and a
+  compile-time `size_of::<Vcpu>() <= 4096` assert. `vmm::create(base)`
+  initialises it in place and returns the object base as the handle (0 when
+  EL2 is unavailable); `destroy` zeroes the in-object state.
+- **x86 VCPU object** (already in place): VMCS, 8 KiB I/O bitmap, FPU/XSAVE
+  area, host exit stack and the `Vcpu` struct all live inside the 16 KiB
+  object page; only the MSR bitmap is the shared kernel-wide static page,
+  matching seL4 `msr_bitmap_region`.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- Remaining: `Entry` bookkeeping slabs still allocated from the PMM (global
+  `ObjTable` side table); scheduler `Task` table remains the mirror of TCB
+  objects.
