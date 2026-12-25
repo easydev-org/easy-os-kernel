@@ -234,13 +234,34 @@ pub const MAX_CAP_SLOTS: usize = 1 << 20;
 pub const MAX_SLOTS: usize = 4096;
 
 /// A fixed-size CNode capability table: 2^bits slots.
+///
+/// seL4 model (`include/object/structures.h`): a CNode object is an array of
+/// `cte_t` living *inside the CNode's untyped memory*. `slots` therefore points
+/// at the object's own untyped base (`init_in_place`) for user-retyped CNodes;
+/// only kernel-internal tables (root task bootstrap, before untyped handoff)
+/// use a heap-backed `init`. `owned` tracks which kind owns the storage.
 pub struct CapTable {
     slots: *mut Cap,
     pub bits: u8,
+    pub owned: bool,
 }
 
 impl CapTable {
-    pub const fn new() -> Self { CapTable { slots: core::ptr::null_mut(), bits: 0 } }
+    pub const fn new() -> Self { CapTable { slots: core::ptr::null_mut(), bits: 0, owned: false } }
+
+    /// seL4 `createObject(CNode)`: the capability slots are the object's own
+    /// untyped memory, already zeroed by Untyped_Retype. No heap allocation.
+    pub fn init_in_place(&mut self, base: u64, bits: u8) -> bool {
+        if base == 0 || bits < 1 || bits > 20 { return false; }
+        let n = 1usize << bits;
+        if (base as usize) & (core::mem::align_of::<Cap>() - 1) != 0 { return false; }
+        let p = base as *mut Cap;
+        unsafe { for i in 0..n { core::ptr::write(p.add(i), EMPTY_CAP); } }
+        self.slots = p;
+        self.bits = bits;
+        self.owned = false;
+        true
+    }
 
     pub fn init(&mut self, bits: u8) -> bool {
         if bits < 1 || bits > 20 { return false; }
@@ -251,6 +272,7 @@ impl CapTable {
         unsafe { for i in 0..n { core::ptr::write(p.add(i), EMPTY_CAP); } }
         self.slots = p;
         self.bits = bits;
+        self.owned = true;
         true
     }
 
@@ -365,13 +387,14 @@ impl CapTable {
 
 impl Drop for CapTable {
     fn drop(&mut self) {
-        if !self.slots.is_null() {
+        if self.owned && !self.slots.is_null() {
             let n = self.capacity();
             if let Ok(layout) = core::alloc::Layout::array::<Cap>(n) {
                 unsafe { alloc::alloc::dealloc(self.slots as *mut u8, layout); }
             }
-            self.slots = core::ptr::null_mut();
         }
+        self.slots = core::ptr::null_mut();
         self.bits = 0;
+        self.owned = false;
     }
 }

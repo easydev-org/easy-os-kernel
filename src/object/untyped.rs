@@ -313,11 +313,14 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             (ty, id, ObjKind::SchedContext(id, user_size as u32))
         }
         ObjType::CNode => {
+            // seL4 createObject(CNode): the cte_t array is the object's own
+            // untyped memory (base .. base + 2^(user_size + SlotBits)).
             let id = take_slot(init_entry(ObjType::CNode, base, 0, true))?;
             let i = idx(id)?;
-            let mut t = alloc::boxed::Box::new(crate::cap::CapTable::new());
-            if !t.init(user_size as u8) { free_obj_slot(i); return None; }
-            (*objs())[i].cnode = alloc::boxed::Box::into_raw(t);
+            if !(*objs())[i].cnode.init_in_place(base, user_size as u8) {
+                free_obj_slot(i);
+                return None;
+            }
             (ty, id, ObjKind::CNode(id))
         }
         ObjType::Tcb => {

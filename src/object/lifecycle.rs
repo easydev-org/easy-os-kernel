@@ -39,8 +39,8 @@ pub fn revoke_cap_subtree(root_id: u64) -> usize {
                 }
                 continue;
             }
-            if e.ty != ObjType::CNode || e.cnode.is_null() { continue; }
-            record_caps(&mut children, &*e.cnode);
+            if e.ty != ObjType::CNode || e.cnode.capacity() == 0 { continue; }
+            record_caps(&mut children, &e.cnode);
         }
     }
     let mut ids: Vec<u64> = Vec::new();
@@ -77,8 +77,8 @@ pub fn revoke_cap_subtree(root_id: u64) -> usize {
                     }
                     continue;
                 }
-                if e.ty != ObjType::CNode || e.cnode.is_null() { continue; }
-                n += (*e.cnode).revoke_ids(&desc, 0);
+                if e.ty != ObjType::CNode || e.cnode.capacity() == 0 { continue; }
+                n += e.cnode.revoke_ids(&desc, 0);
             }
         }
     }
@@ -134,9 +134,9 @@ pub fn revoke_and_finalise(root_id: u64) -> usize {
                 }
                 continue;
             }
-            if e.ty != ObjType::CNode || e.cnode.is_null() { continue; }
-            record_caps(&mut children, &*e.cnode);
-            let caps = &*e.cnode;
+            if e.ty != ObjType::CNode || e.cnode.capacity() == 0 { continue; }
+            record_caps(&mut children, &e.cnode);
+            let caps = &e.cnode;
             for s in 0..caps.capacity() { if let Some(c) = caps.get(s) { seen_kinds(c.kind, &mut kinds); } }
         }
     }
@@ -169,8 +169,8 @@ pub fn revoke_and_finalise(root_id: u64) -> usize {
     unsafe {
         for i in 0..objs().len() {
             let e = &(*objs())[i];
-            if !e.live || e.ty != ObjType::CNode || e.cnode.is_null() { continue; }
-            let caps = &*e.cnode;
+            if !e.live || e.ty != ObjType::CNode || e.cnode.capacity() == 0 { continue; }
+            let caps = &e.cnode;
             for s in 0..caps.capacity() {
                 if let Some(c) = caps.get(s) { if desc_matches(&c) && !candidates.contains(&c.kind) { candidates.push(c.kind); } }
             }
@@ -237,8 +237,8 @@ pub fn any_cap_to(kind: crate::cap::ObjKind) -> bool {
                 for s in 0..5 { if matches(&e.tcb_slots[s]) { return true; } }
                 continue;
             }
-            if e.ty != ObjType::CNode || e.cnode.is_null() { continue; }
-            let caps = &*e.cnode;
+            if e.ty != ObjType::CNode || e.cnode.capacity() == 0 { continue; }
+            let caps = &e.cnode;
             let cap = caps.capacity();
             for s in 0..cap { if let Some(c) = caps.get(s) { if matches(&c) { return true; } } }
         }
@@ -269,8 +269,8 @@ pub fn count_caps_to(kind: crate::cap::ObjKind) -> usize {
                 for s in 0..5 { if matches(&e.tcb_slots[s]) { n += 1; } }
                 continue;
             }
-            if e.ty != ObjType::CNode || e.cnode.is_null() { continue; }
-            let caps = &*e.cnode;
+            if e.ty != ObjType::CNode || e.cnode.capacity() == 0 { continue; }
+            let caps = &e.cnode;
             for s in 0..caps.capacity() { if let Some(c) = caps.get(s) { if matches(&c) { n += 1; } } }
         }
     }
@@ -320,9 +320,10 @@ pub fn destroy(id: u64) -> usize {
         let fu = (*objs())[i].from_untyped;
         let vr = if (*objs())[i].ty == ObjType::VSpace { (*objs())[i].mmio_base } else { 0 };
         if t == ObjType::CNode {
-            let cp = (*objs())[i].cnode;
-            (*objs())[i].cnode = core::ptr::null_mut();
-            if !cp.is_null() { unsafe { drop(alloc::boxed::Box::from_raw(cp)); } }
+            // The slots live in the CNode's untyped memory (not owned heap).
+            let owned = (*objs())[i].cnode.owned;
+            if owned { (*objs())[i].cnode = crate::cap::CapTable::new(); }
+            else { (*objs())[i].cnode = crate::cap::CapTable::new(); }
         }
         if t == ObjType::SchedContext {
             let bound = (*objs())[i].sc_tcb;

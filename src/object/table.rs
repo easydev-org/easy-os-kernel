@@ -35,7 +35,6 @@ pub enum ObjType {
 
 pub const MAX_SC_REFILL: usize = 16;
 
-#[derive(Clone, Copy)]
 pub(crate) struct Entry {
     pub(crate) live: bool,
     pub(crate) ty: ObjType,
@@ -96,7 +95,7 @@ pub(crate) struct Entry {
     /// seL4 reply chain links (`replyPrev` / `replyNext` Reply object ids).
     pub(crate) reply_prev: u64,
     pub(crate) reply_next: u64,
-    pub(crate) cnode: *mut crate::cap::CapTable,
+    pub(crate) cnode: crate::cap::CapTable,
     pub(crate) badge: u64,
     /// Notification: bound SchedContext object id.
     pub(crate) ntfn_sc: u64,
@@ -177,7 +176,7 @@ pub(crate) const DEAD: Entry = Entry {
     sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_badge: 0, sc_sporadic: false,
     sc_max_refills: 0, sc_consumed: 0, sc_ntfn: 0, sc_refill: [(0, 0); MAX_SC_REFILL], sc_refill_n: 0, sc_refill_head: 0, sc_refill_tail: 0, sc_refill_max: 0,
     frame_refs: 0, frame_size: 0, is_device: false, reply_to: -1, reply_seq: 0,
-    reply_can_grant: false, reply_prev: 0, reply_next: 0, cnode: core::ptr::null_mut(), badge: 0, ntfn_sc: 0,
+    reply_can_grant: false, reply_prev: 0, reply_next: 0, cnode: crate::cap::CapTable::new(), badge: 0, ntfn_sc: 0,
     ntfn_state: 0, ntfn_q: crate::sched::WaitQ::new(),
     asid_base: 0, asid_used: 0, irq_active: false, irq_ioapic: 255, irq_pin: 255, irq_trigger: false, irq_bus: 0, irq_dev: 0, irq_func: 0, irq_handle: 0,
     ept_parent: 0, ept_gpa: 0,
@@ -374,10 +373,14 @@ pub fn create(ty: ObjType) -> Option<u64> {
             id
         }
         ObjType::CNode => {
-            alloc_slot(ObjType::CNode, |e| {
-                let t = alloc::boxed::Box::new(crate::cap::CapTable::new());
-                e.cnode = alloc::boxed::Box::into_raw(t);
-            })
+            let id = alloc_slot(ObjType::CNode, |_| {})?;
+            if let Some(i) = idx(id) {
+                if !(*objs())[i].cnode.init(crate::abi::ROOT_CNODE_SIZE_BITS as u8) {
+                    free_obj_slot(i);
+                    return None;
+                }
+            }
+            Some(id)
         }
         ObjType::Endpoint => alloc_slot(ObjType::Endpoint, |_| {}),
         _ => create_full(ty, 0, 0),
@@ -417,17 +420,9 @@ pub(crate) static BOOT_UNTYPED_LEN: AtomicU64 = AtomicU64::new(0);
 /// root task's device/IO-space plumbing).
 pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
     let _bkl = crate::sync::BKL.lock();
-    let id = alloc_slot(ty, |e| {
+    alloc_slot(ty, |e| {
         e.mmio_base = mmio_base; e.mmio_len = mmio_len;
-    });
-    if let Some(id) = id {
-        let i = idx(id).unwrap();
-        if ty == ObjType::CNode {
-            let t = alloc::boxed::Box::new(crate::cap::CapTable::new());
-            (*objs())[i].cnode = alloc::boxed::Box::into_raw(t);
-        }
-    }
-    id
+    })
 }
 
 pub fn endpoint_index(id: u64) -> Option<usize> {
@@ -475,15 +470,15 @@ pub fn object_count() -> usize { objs().len() }
 pub fn cnode_table_at(i: usize) -> Option<&'static mut crate::cap::CapTable> {
     unsafe {
         let e = &mut (*objs())[i];
-        if e.live && e.ty == ObjType::CNode && !e.cnode.is_null() { Some(&mut *e.cnode) } else { None }
+        if e.live && e.ty == ObjType::CNode && e.cnode.capacity() != 0 { Some(&mut e.cnode) } else { None }
     }
 }
 
 pub fn cnode_table(id: u64) -> Option<&'static mut crate::cap::CapTable> {
     match idx(id) {
         Some(i) => unsafe {
-            if (*objs())[i].live && (*objs())[i].ty == ObjType::CNode && !(*objs())[i].cnode.is_null() {
-                Some(&mut *(*objs())[i].cnode)
+            if (*objs())[i].live && (*objs())[i].ty == ObjType::CNode && (*objs())[i].cnode.capacity() != 0 {
+                Some(&mut (*objs())[i].cnode)
             } else { None }
         },
         None => None,
