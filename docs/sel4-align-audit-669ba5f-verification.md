@@ -479,3 +479,21 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
 - Remaining: global `ObjTable` side table (`Entry` bookkeeping still
   allocated from PMM slabs rather than carved from untyped); scheduler
   `Task` mirror table.
+
+## Update: Entry bookkeeping as a fixed kernel-untyped region (2026-12-25, 6d841b5a)
+
+- **ObjTable side table replaced**: the growable PMM slab list and the
+  page-frame -> slab hash map are removed. `Entry` bookkeeping is now a
+  single contiguous region allocated once at boot from kernel untyped
+  memory (the PMM reserve kept out of the root task's untyped caps), sized
+  from RAM (1 slot / 64 KiB, 8192..65536 slots). An object id (Entry
+  address) resolves to its slot by direct pointer arithmetic from the region
+  base; exhausting the region returns NotEnoughMemory as in seL4. Boot
+  paths on x86_64/aarch64/riscv64 call `object::init_object_table()` right
+  after `pmm::init_kernel_pool`.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- Remaining: scheduler `Task` table still mirrors TCB object state (the
+  per-thread scheduler cache); in seL4 the TCB object itself is the
+  scheduler entity.
