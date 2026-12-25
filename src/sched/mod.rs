@@ -65,14 +65,21 @@ pub const BLK_REPLY: u8 = 3;
 pub const BLK_NOTIFY: u8 = 4;
 /// A thread waiting in an endpoint send queue because it faulted (fault IPC Call).
 
+#[cfg(target_arch = "x86_64")]
+pub const FPU_BYTES: usize = 1024;
+#[cfg(target_arch = "aarch64")]
+pub const FPU_BYTES: usize = 528;
+#[cfg(target_arch = "riscv64")]
+pub const FPU_BYTES: usize = 264;
+
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
-pub struct FpuArea(pub [u8; 1024]);
+pub struct FpuArea(pub [u8; FPU_BYTES]);
 
 impl FpuArea {
     pub const fn init_state() -> Self {
         #[cfg(not(target_arch = "x86_64"))]
-        { FpuArea([0u8; 1024]) }
+        { FpuArea([0u8; FPU_BYTES]) }
         #[cfg(target_arch = "x86_64")]
         {
             let mut b = [0u8; 1024];
@@ -126,8 +133,6 @@ pub struct Task {
     pub blk_can_grant: bool,
     pub blk_can_grant_reply: bool,
     pub blk_is_call: bool,
-    pub msg: Msg,
-    pub msg_len: usize,
     pub last_badge: u64,
     pub recv_extra_caps: u64,
     pub recv_caps_unwrapped: u64,
@@ -137,16 +142,12 @@ pub struct Task {
     /// (nested Call chain, restored when the callee replies).
     pub saved_reply_obj: u64,
     /// Receiver: the caller tid currently awaiting its reply.
-    pub pending_reply_to: i32,
-    pub pending_reply_seq: u64,
     pub call_seq: u64,
     pub call_server: i32,
     pub parent: i32,
     pub fault: crate::object::FaultInfo,
     pub lookup_fault: crate::error::LookupFault,
     pub faulting: bool,
-    pub exit_code: i64,
-    pub waking_at: u64,
     pub unpark_pending: bool,
     pub pref_cpu: u8,
     pub prio: u8,
@@ -188,13 +189,13 @@ impl Task {
             shared_vspace: false, tlb_seen: 0,
             blk_kind: BLK_NONE, blk_obj: 0, blk_badge: 0, blk_can_grant: false,
             blk_can_grant_reply: false, blk_is_call: false,
-            msg: Msg::empty(), msg_len: 0, last_badge: 0,
+            last_badge: 0,
             recv_extra_caps: 0, recv_caps_unwrapped: 0,
-            pending_reply_obj: 0, saved_reply_obj: 0, pending_reply_to: -1, pending_reply_seq: 0,
+            pending_reply_obj: 0, saved_reply_obj: 0,
             call_seq: 0, call_server: -1, parent: -1,
             fault: crate::object::FaultInfo::null(),
             lookup_fault: crate::error::LookupFault::none(),
-            faulting: false, exit_code: 0, waking_at: 0, unpark_pending: false,
+            faulting: false, unpark_pending: false,
             pref_cpu: 0, prio: 128, domain: 0, mcp: 255,
             sc_budget: 0, sc_period: 0, sc_remaining: 0, sc_period_end: 0,
             sc_obj: 0, sc_refill_idx: 0, sc_donated_from: -1, sc_yield_from: -1, ticks_run: 0,

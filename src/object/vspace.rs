@@ -373,59 +373,12 @@ pub fn vspace_split(vspace_id: u64, vaddr: u64) -> bool {
     true
 }
 
-pub(crate) fn deferred_free() -> &'static mut alloc::vec::Vec<(u64, u64)> {
-    unsafe {
-        if (*DEFERRED_FREE.get()).is_none() { *DEFERRED_FREE.get() = Some(alloc::vec::Vec::new()); }
-        (*DEFERRED_FREE.get()).as_mut().unwrap()
-    }
-}
-
-pub(crate) fn defer_free_frame(phys: u64, size: u64) {
-    let f = phys & !0xfff;
-    let v = deferred_free();
-    if !v.iter().any(|&(p, _)| p == f) { v.push((f, size)); }
-}
-
-pub(crate) fn is_deferred_free(phys: u64) -> bool {
-    let f = phys & !0xfff;
-    deferred_free().iter().any(|&(p, _)| p == f)
-}
-
-pub(crate) fn drop_deferred_free(phys: u64) -> u64 {
-    let f = phys & !0xfff;
-    let v = deferred_free();
-    if let Some(pos) = v.iter().position(|&(p, _)| p == f) {
-        let (_, sz) = v.remove(pos);
-        sz
-    } else { 0 }
-}
-
 /// Frame reference-count bump (saturating at 0). Caller holds the BKL.
 pub(crate) fn bump_frame_refs(frame_id: u64, delta: i32) {
-    let mut phys = 0u64;
-    let mut became_zero = false;
     if let Some(i) = idx(frame_id) {
-         {
-            if (*objs())[i].live {
-                let cur = (*objs())[i].frame_refs as i32;
-                let next = (cur + delta).max(0) as u32;
-                (*objs())[i].frame_refs = next;
-                if next == 0 && delta < 0 { became_zero = true; phys = (*objs())[i].frame; }
-            }
-        }
-    }
-    if became_zero && phys != 0 && is_deferred_free(phys) {
-        // Last mapping of a destroyed-but-mapped Frame is gone: free it now.
-        let sz = drop_deferred_free(phys);
-        let pages = core::cmp::max(1, (sz as usize) / pmm::FRAME_SIZE);
-        // A huge frame may still be mapped in other spaces via unmap_frame-based
-        // paths; unmap the whole range first, then free every 4 KiB page.
-        for p in 0..pages {
-            let f = phys + (p * pmm::FRAME_SIZE) as u64;
-            crate::sched::unmap_frame_everywhere(f);
-        }
-        for p in 0..pages {
-            pmm::free_frame(phys + (p * pmm::FRAME_SIZE) as u64);
+        if (*objs())[i].live {
+            let cur = (*objs())[i].frame_refs as i32;
+            (*objs())[i].frame_refs = (cur + delta).max(0) as u32;
         }
     }
 }

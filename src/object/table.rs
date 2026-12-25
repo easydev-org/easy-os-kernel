@@ -360,7 +360,6 @@ pub(crate) static BOOT_UNTYPED_BASE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BOOT_UNTYPED_OFF: SyncCell<u64> = SyncCell::new(0);
 pub(crate) static BOOT_UNTYPED_LEN: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) static DEFERRED_FREE: SyncCell<Option<alloc::vec::Vec<(u64, u64)>>> = SyncCell::new(None);
 
 /// Create an object of `ty` with a preallocated MMIO base/len (used by the
 /// root task's device/IO-space plumbing).
