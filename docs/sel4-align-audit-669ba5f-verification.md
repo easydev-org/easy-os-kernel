@@ -580,3 +580,19 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
 - Remaining: the `Entry` bookkeeping record itself (live/type/frame/
   untyped-ownership metadata) is a fixed kernel-untyped region rather than
   per-object in-untyped storage.
+
+## Update: VSpace TLB/ASID metadata in root page reserved entries (2026-12-25, df9e5145)
+
+- **VSpace metadata moved into the root page**: the per-VSpace TLB
+  generation, canonical PCID, per-core TLB bitmap and assigned ASID are stored
+  in the VSpace root page's reserved upper entries (509..511, shifted left by
+  one so the hardware present/valid bit stays clear and every page-table
+  walker skips them), mirroring seL4's `tlb_bitmap_init`/`tlb_bitmap_set`
+  storing TLB state in the root page's reserved top entries. `Entry.vs` and
+  `VsState` are removed.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- Remaining: the `Entry` bookkeeping record itself (live/type/frame/
+  untyped-ownership metadata) is a fixed kernel-untyped region rather than
+  per-object in-untyped storage.
