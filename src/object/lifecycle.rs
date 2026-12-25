@@ -315,7 +315,7 @@ pub fn destroy(id: u64) -> usize {
             // guest passthrough for this port range (set the trap bits again on
             // every VCPU that may have enabled it) and return the range to the
             // global allocation bitmap.
-            let (first, last) = ((*objs())[i].asid.base, (*objs())[i].asid.used);
+            let (first, last) = ((*objs())[i].mmio_base, (*objs())[i].mmio_len);
             #[cfg(target_arch = "x86_64")]
             for k in 0..objs().len() {
                 if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Vcpu {

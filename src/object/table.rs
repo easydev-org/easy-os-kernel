@@ -95,9 +95,13 @@ pub(crate) struct VsState {
     pub(crate) gen: u32,
     pub(crate) pcid: u16,
     pub(crate) tlbbitmap: u64,
+    /// ASID assigned via ASIDPoolAssign (seL4 keeps it in the vspace cap;
+    /// easyos also records it on the VSpace so object-id based callers resolve
+    /// it; the authoritative ASID->root map is the pool's asid_map_t array).
+    pub(crate) asid: u64,
 }
 impl VsState {
-    pub(crate) const fn new() -> Self { VsState { gen: 0, pcid: 0, tlbbitmap: 0 } }
+    pub(crate) const fn new() -> Self { VsState { gen: 0, pcid: 0, tlbbitmap: 0, asid: 0 } }
 }
 
 /// Reply object state (seL4 `reply_t`, 32 bytes = 1 << REPLY_BITS): replyTCB
@@ -126,45 +130,30 @@ impl ReplyState {
     }
 }
 
-/// ASID pool object state (seL4 `asid_pool_t`).
-#[derive(Clone, Copy)]
-pub(crate) struct AsidPoolState {
-    pub(crate) base: u64,
-    pub(crate) used: u64,
-}
-impl AsidPoolState {
-    pub(crate) const fn new() -> Self { AsidPoolState { base: 0, used: 0 } }
-}
-
-/// ASID pool object state (seL4 `asid_pool_t` = 4 KiB: 512 asid_map_t
-/// entries). easyos keeps the pool's base ASID and allocated-slot bitmap; for
-/// an AsidPool carved from untyped they live in the object's own memory at
-/// `Entry.frame` (zeroed on retype). VSpace/EptPml4 (stored ASID) and IoPort
-/// (first/last port) reuse the Entry `asid` field directly.
-pub(crate) const ASID_POOL_STATE_BYTES: usize = 16;
-const _: () = assert!(core::mem::size_of::<AsidPoolState>() <= ASID_POOL_STATE_BYTES);
-const _: () = assert!(ASID_POOL_STATE_BYTES <= (1usize << crate::abi::ASID_POOL_BITS));
+/// seL4 `asid_pool_t` (4 KiB = 512 `asid_map_t` entries): each entry carries
+/// the mapping type (bits 62..63: 0 none, 1 VSpace, 2 EPT) and the root page
+/// pointer (low 48 bits). The array lives in the pool object's own untyped
+/// memory at `Entry.frame`; the pool's base ASID is in the capability / the
+/// kernel ASID table (seL4 `x86KSASIDTable`).
+pub(crate) const ASID_POOL_ENTRIES: usize = 1usize << crate::abi::ASID_POOL_INDEX_BITS;
+const _: () = assert!(ASID_POOL_ENTRIES * 8 == (1usize << crate::abi::ASID_POOL_BITS));
 
 #[inline]
-pub(crate) fn asid_pool_state_mut(e: &Entry) -> &'static mut AsidPoolState {
-    if e.ty == ObjType::AsidPool && e.from_untyped && e.frame != 0
-        && e.mmio_len >= ASID_POOL_STATE_BYTES as u64
+pub(crate) fn asid_pool_array(e: &Entry) -> Option<&'static mut [u64; ASID_POOL_ENTRIES]> {
+    if e.ty == ObjType::AsidPool && e.frame != 0
+        && e.mmio_len >= (1u64 << crate::abi::ASID_POOL_BITS)
     {
-        unsafe { &mut *(e.frame as *mut AsidPoolState) }
+        Some(unsafe { &mut *(e.frame as *mut [u64; ASID_POOL_ENTRIES]) })
     } else {
-        let p = core::ptr::addr_of!(e.asid) as *mut AsidPoolState;
-        unsafe { &mut *p }
+        None
     }
 }
 
 /// Initialise an ASID pool object's memory (seL4 createObject(ASIDPool)):
-/// zero the 4 KiB object page and write the pool base.
-pub fn init_asid_pool_memory(base: u64, base_asid: u64) {
+/// the 4 KiB object page is the asid_map_t array (all entries `asid_map_none`).
+pub fn init_asid_pool_memory(base: u64, _base_asid: u64) {
     if base == 0 { return; }
-    unsafe {
-        core::ptr::write_bytes(base as *mut u8, 0, 1usize << crate::abi::ASID_POOL_BITS);
-        core::ptr::write(base as *mut AsidPoolState, AsidPoolState { base: base_asid, used: 0 });
-    }
+    unsafe { core::ptr::write_bytes(base as *mut u8, 0, 1usize << crate::abi::ASID_POOL_BITS); }
 }
 
 /// Frame object state: frame size + device attribute (seL4 keeps the frame's
@@ -203,7 +192,6 @@ pub(crate) struct Entry {
     /// Per-type object state (Endpoint/Notification/Reply/SchedContext state
     /// lives in the object's own untyped memory, not in the Entry).
     pub(crate) vs: VsState,
-    pub(crate) asid: AsidPoolState,
     /// Reply object call sequence (stale-reply-reuse guard; the seL4 reply_t
     /// fields themselves live in the reply object's untyped memory).
     pub(crate) reply_seq: u64,
@@ -238,7 +226,6 @@ pub(crate) const DEAD: Entry = Entry {
     untyped_parent: 0, untyped_children: 0,
     fr: FrameState::new(), cnode: crate::cap::CapTable::new(),
     vs: VsState::new(),
-    asid: AsidPoolState::new(),
     reply_seq: 0,
 };
 

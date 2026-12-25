@@ -663,7 +663,7 @@ fn decode_invocation(
             decode_ioport_control_invocation(a, length)
         }
         ObjKind::IoPort(io_id) => {
-            decode_ioport_invocation(a, io_id, length)
+            decode_ioport_invocation(a, io_id, cap, length)
         }
         ObjKind::EptPml4(_) | ObjKind::EptPdpt(_) | ObjKind::EptPd(_) | ObjKind::EptPt(_) => {
             decode_ept_invocation(a, cap, slot, length)
@@ -3397,8 +3397,9 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                 if high > 0xffff || low > high { return Err(SE_INVALID_ARGUMENT); }
                 if label == INV_X86VCPUENABLEIOPORT {
                     // seL4: the range must be within the supplied I/O port cap.
+                    // seL4 io_port_cap carries the [first, last] range.
                     let (first, last) = match extra.caps[0].kind() {
-                        ObjKind::IoPort(id) => object::ioport_range(id).ok_or(SE_ILLEGAL_OPERATION)?,
+                        ObjKind::IoPort(_) => (extra.caps[0].io_port_first(), extra.caps[0].io_port_last()),
                         _ => return Err(SE_ILLEGAL_OPERATION),
                     };
                     if low < first || high > last {
@@ -3810,16 +3811,18 @@ fn decode_ioport_control_invocation(a: &Args, length: u64) -> Result<(), u64> {
     }
 }
 
-fn decode_ioport_invocation(a: &Args, io_id: u64, length: u64) -> Result<(), u64> {
+fn decode_ioport_invocation(a: &Args, io_id: u64, cap: Cap, length: u64) -> Result<(), u64> {
     #[cfg(target_arch = "x86_64")]
     {
         use crate::abi::arch_labels::*;
         let tid = a.tid;
         let label = a.label as u32;
+        let _ = io_id;
         // seL4 ensurePortOperationAllowed: every operation width must lie in
         // the IOPort capability's [first, last] range (IllegalOperation).
+        let (first, last) = (cap.io_port_first(), cap.io_port_last());
         let allowed = |port: u64, size: u64| -> Result<(), u64> {
-            if object::ioport_operation_allowed(io_id, port, size) {
+            if size >= 1 && port >= first && port + size - 1 <= last {
                 Ok(())
             } else {
                 Err(SE_ILLEGAL_OPERATION)
@@ -3877,7 +3880,7 @@ fn decode_ioport_invocation(a: &Args, io_id: u64, length: u64) -> Result<(), u64
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (a, io_id, length);
+        let _ = (a, io_id, cap, length);
         Err(SE_ILLEGAL_OPERATION)
     }
 }
