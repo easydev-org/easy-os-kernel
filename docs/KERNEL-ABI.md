@@ -301,7 +301,8 @@ accounting, per-core VMXON with reference counting on x86.
   `tcb_t` (`Task` is `TcbObjectState`); the tid -> slot vector is only the
   scheduler index, not a copy of thread state. The root task's TCB is
   created before scheduling starts (`sched::spawn`), so no thread uses a
-  standalone scheduler allocation.
+  standalone scheduler allocation. Notification bound-TCB (`ntfnBoundTCB`)
+  and VCPU bound-TCB live in the notification/VCPU objects, not the Entry.
 - Kernel-internal / boot mappings (kernel image, IPC buffers, BootInfo,
   device MMIO) still use a kernel-side `map_page_alloc` helper that may
   allocate intermediate tables from the PMM; ring-3 `Page_Map` does not.
