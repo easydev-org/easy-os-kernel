@@ -562,3 +562,21 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
 - Remaining: the `Entry` bookkeeping record itself (live/type/frame/
   untyped-ownership metadata) is a fixed kernel-untyped region rather than
   per-object in-untyped storage.
+
+## Update: ASID pool asid_map_t in object memory; IOPort range from cap (2026-12-25, 65290c69)
+
+- **ASID pool (`asid_pool_t`)**: the 512-entry `asid_map_t` array
+  (occupied bit + type<<62 + root page) lives in the pool object's own 4 KiB
+  untyped page instead of a kernel `ASID_MAP_TYPE` side array; the pool base
+  ASID is in the kernel ASID table (`x86KSASIDTable`). The boot init pool gets
+  a metadata page for its array. `Entry.asid`/`AsidPoolState` removed; the
+  VSpace/EPT assigned ASID lives in `VsState`.
+- **IOPort**: the port range is read from the `io_port_cap` fields (seL4
+  `ensurePortOperationAllowed`), not from `Entry`; `decode_ioport_invocation`
+  takes the invoking capability.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- Remaining: the `Entry` bookkeeping record itself (live/type/frame/
+  untyped-ownership metadata) is a fixed kernel-untyped region rather than
+  per-object in-untyped storage.
