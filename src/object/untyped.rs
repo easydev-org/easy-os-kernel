@@ -27,7 +27,7 @@ fn init_entry(ty: ObjType, frame: u64, len: u64, from_untyped: bool) -> Entry {
 fn take_slot(e: Entry) -> Option<u64> {
     let i = alloc_obj_slot()?;
     (*objs())[i] = e;
-    Some(OBJ_ID_BASE + (i as u64) + 1)
+    Some(crate::object::obj_id_at(i))
 }
 
 /// seL4 untyped free-index bookkeeping: each object carved from an untyped
@@ -451,7 +451,7 @@ pub fn untyped_revoke(untyped_id: u64) -> usize {
                 // seL4 MDB revoke only walks this untyped's derivation subtree;
                 // do not destroy a sibling untyped's object that merely lies in
                 // the same physical range.
-                let oid = OBJ_ID_BASE + (i as u64) + 1;
+                let oid = crate::object::obj_id_at(i);
                 let mut p = e.untyped_parent;
                 let mut desc = false;
                 let mut guard = 0;

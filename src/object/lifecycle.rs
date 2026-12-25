@@ -219,8 +219,8 @@ pub fn destroy(id: u64) -> usize {
             // TCBs referencing it via tcb_sc must be unbound too.
             for k in 0..objs().len() {
                 if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb
-                    && tcb_sc(OBJ_ID_BASE + (k as u64) + 1) == id {
-                    tcb_set_sc(OBJ_ID_BASE + (k as u64) + 1, 0);
+                    && tcb_sc(crate::object::obj_id_at(k)) == id {
+                    tcb_set_sc(crate::object::obj_id_at(k), 0);
                 }
             }
         }
@@ -267,8 +267,8 @@ pub fn destroy(id: u64) -> usize {
             // VCPU/TCB that pointed at this EPT root before freeing it (A67/B11).
             for k in 0..objs().len() {
                 if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb
-                    && tcb_vcpu_ept(OBJ_ID_BASE + (k as u64) + 1) == id {
-                    tcb_set_vcpu_ept(OBJ_ID_BASE + (k as u64) + 1, 0);
+                    && tcb_vcpu_ept(crate::object::obj_id_at(k)) == id {
+                    tcb_set_vcpu_ept(crate::object::obj_id_at(k), 0);
                 }
             }
             // Also drop any VCPU whose EPTP was programmed to this root page.
@@ -313,13 +313,13 @@ pub fn destroy(id: u64) -> usize {
             for k in 0..objs().len() {
                 if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb {
                     let mut matched = false;
-                    let tid_k = OBJ_ID_BASE + (k as u64) + 1;
+                    let tid_k = crate::object::obj_id_at(k);
                     if tcb_vcpu(tid_k) == Some(id) {
                         tcb_set_vcpu(tid_k, 0);
                         matched = true;
                     }
                     // tcb_ept irrelevant here; find the task bound to this TCB.
-                    let tk_tid = tcb_bound_tid(OBJ_ID_BASE + (k as u64) + 1);
+                    let tk_tid = tcb_bound_tid(crate::object::obj_id_at(k));
                     if tk_tid > 0 && matched {
                         let t = tk_tid as usize;
                         if nb < bound_tids.len() { bound_tids[nb] = t; nb += 1; }
@@ -376,7 +376,7 @@ pub fn destroy(id: u64) -> usize {
             // seL4 unbindMaybeNotification: clear every TCB's bound notification
             // reference and the task mirror before the object id is reused.
             for k in 0..objs().len() {
-                let tid_k = OBJ_ID_BASE + (k as u64) + 1;
+                let tid_k = crate::object::obj_id_at(k);
                 if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb
                     && tcb_bound_ntfn(tid_k) == id {
                     tcb_set_bound_ntfn(tid_k, 0);

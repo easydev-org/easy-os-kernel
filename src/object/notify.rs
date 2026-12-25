@@ -90,7 +90,7 @@ pub fn notification_bind_tcb(notif_id: u64, tid: i32) -> bool {
                 for i in 0..objs().len() {
                     if (*objs())[i].live && (*objs())[i].ty == ObjType::Notification
                         && (*objs())[i].bound_tcb == tid
-                        && OBJ_ID_BASE + (i as u64) + 1 != notif_id
+                        && crate::object::obj_id_at(i) != notif_id
                     {
                         return false;
                     }
@@ -197,7 +197,7 @@ pub fn irq_handler_for(irq: u8) -> Option<u64> {
     for i in 0..objs().len() {
         let e = &(*objs())[i];
         if e.live && e.ty == ObjType::IrqHandler && e.irq_h.irq == irq {
-            return Some(OBJ_ID_BASE + (i as u64) + 1);
+            return Some(crate::object::obj_id_at(i));
         }
     }
     None
@@ -293,7 +293,7 @@ pub fn unbind_notification_irq(notif_id: u64) -> bool {
 pub fn notification_for_irq(irq: u8) -> Option<u64> {
     for i in 0..objs().len() {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::Notification && (*objs())[i].irq_h.irq == irq {
-            return Some(OBJ_ID_BASE + (i as u64) + 1);
+            return Some(crate::object::obj_id_at(i));
         }
     }
     None

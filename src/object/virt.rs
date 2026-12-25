@@ -55,7 +55,7 @@ pub fn register_pagetable_page(pa: u64, level: u64) -> Option<u64> {
             let e = &(*objs())[i];
             if e.live && e.ty == ObjType::PageTable && e.frame == pa
                 && ((e.fr.size & 0x100) != 0) && ((e.fr.size & 0x7) == (level & 0x7)) {
-                return Some(OBJ_ID_BASE + (i as u64) + 1);
+                return Some(crate::object::obj_id_at(i));
             }
         }
     }
@@ -110,7 +110,7 @@ pub fn create_pagetable_borrowed(pa: u64, level: u64) -> Option<u64> {
     e.live = true; e.ty = ObjType::PageTable; e.frame = pa;
     e.fr.size = 0x100 | (level & 0x7);
     (*objs())[i] = e;
-    Some(OBJ_ID_BASE + (i as u64) + 1)
+    Some(crate::object::obj_id_at(i))
 }
 
 /// Mark a PageTable object as borrowed (the VSpace owns its page now, so
@@ -209,7 +209,7 @@ pub fn pagetable_object_by_pa(pa: u64, level: u64) -> Option<u64> {
     for i in 0..objs().len() {
         let e = &(*objs())[i];
         if e.live && e.ty == ObjType::PageTable && e.frame == pa && (e.fr.size & 0x100) != 0 {
-            return Some(OBJ_ID_BASE + (i as u64) + 1);
+            return Some(crate::object::obj_id_at(i));
         }
     }
     create_pagetable_borrowed(pa, level)

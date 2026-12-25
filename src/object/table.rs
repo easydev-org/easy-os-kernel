@@ -252,20 +252,87 @@ const ENTRIES_PER_SLAB: usize = crate::pmm::FRAME_SIZE / core::mem::size_of::<En
 pub(crate) struct ObjTable {
     /// Packed slab pages, each holding `ENTRIES_PER_SLAB` `Entry` slots.
     slabs: alloc::vec::Vec<*mut Entry>,
+    /// Open-addressing map from page frame number to slab index:
+    /// `(page_num + 1) << 32 | slab_index`, 0 = empty. Resolves an object
+    /// pointer (Entry address) back to its slot index in O(1).
+    page_map: alloc::vec::Vec<u64>,
     len: usize,
 }
 
 impl ObjTable {
-    const fn new() -> Self { ObjTable { slabs: alloc::vec::Vec::new(), len: 0 } }
+    const fn new() -> Self { ObjTable { slabs: alloc::vec::Vec::new(), page_map: alloc::vec::Vec::new(), len: 0 } }
     #[allow(dead_code)]
     pub(crate) fn clear(&mut self) {
         for p in self.slabs.drain(..) {
             crate::pmm::free_frame(p as u64);
         }
+        self.page_map.clear();
         self.len = 0;
     }
     #[inline]
     pub(crate) fn len(&self) -> usize { self.len }
+
+    fn map_slot(&mut self, page_num: u64) -> &mut u64 {
+        let cap = self.page_map.len();
+        let mut h = ((page_num.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) as usize & (cap - 1);
+        loop {
+            let e = &self.page_map[h];
+            if *e == 0 || (*e >> 32) == page_num + 1 { return &mut self.page_map[h]; }
+            h = (h + 1) & (cap - 1);
+        }
+    }
+
+    fn map_grow(&mut self) -> bool {
+        let new_cap = if self.page_map.is_empty() { 64 } else { self.page_map.len() * 2 };
+        let mut new = alloc::vec::Vec::new();
+        if new.try_reserve_exact(new_cap).is_err() { return false; }
+        new.resize(new_cap, 0u64);
+        let old = core::mem::replace(&mut self.page_map, new);
+        for e in old {
+            if e != 0 {
+                let page_num = (e >> 32) - 1;
+                let h = self.map_slot(page_num);
+                *h = e;
+            }
+        }
+        true
+    }
+
+    fn map_insert(&mut self, page_num: u64, slab_idx: u32) -> bool {
+        if self.page_map.is_empty() || (self.slabs.len() * 2) >= self.page_map.len() {
+            if !self.map_grow() { return false; }
+        }
+        let slot = self.map_slot(page_num);
+        *slot = ((page_num + 1) << 32) | (slab_idx as u64);
+        true
+    }
+
+    fn map_find(&self, page_num: u64) -> Option<u32> {
+        let cap = self.page_map.len();
+        if cap == 0 { return None; }
+        let mut h = ((page_num.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) as usize & (cap - 1);
+        loop {
+            let e = self.page_map[h];
+            if e == 0 { return None; }
+            if (e >> 32) == page_num + 1 { return Some(e as u32); }
+            h = (h + 1) & (cap - 1);
+        }
+    }
+
+    /// Resolve an object pointer (Entry address) to its slot index.
+    #[inline]
+    pub(crate) fn index_of_ptr(&self, id: u64) -> Option<usize> {
+        let page_num = id >> 12;
+        let off = (id & 0xfff) as usize;
+        let esz = core::mem::size_of::<Entry>();
+        if off % esz != 0 { return None; }
+        let k = off / esz;
+        if k >= ENTRIES_PER_SLAB { return None; }
+        let si = self.map_find(page_num)? as usize;
+        let i = si * ENTRIES_PER_SLAB + k;
+        if i < self.len { Some(i) } else { None }
+    }
+
     /// Grow by one slab (a 4 KiB PMM page) when the current last slab is full.
     fn grow_one(&mut self) -> bool {
         if self.len % ENTRIES_PER_SLAB != 0 {
@@ -276,6 +343,11 @@ impl ObjTable {
         }
         if self.slabs.try_reserve(1).is_err() { return false; }
         let page = match crate::pmm::alloc_frame() { Some(p) => p, None => return false };
+        let slab_idx = self.slabs.len() as u32;
+        if !self.map_insert(page >> 12, slab_idx) {
+            crate::pmm::free_frame(page);
+            return false;
+        }
         let p = page as *mut Entry;
         unsafe {
             for i in 0..ENTRIES_PER_SLAB { core::ptr::write(p.add(i), DEAD); }
@@ -387,7 +459,13 @@ pub(crate) fn reserve_objs(n: usize) {
     }
 }
 
-pub(crate) const OBJ_ID_BASE: u64 = 0x1001;
+/// Object id = the Entry's address (seL4 object-pointer model): the identity
+/// mapped physical address of the object's table entry.
+#[inline]
+pub(crate) fn obj_id_at(i: usize) -> u64 {
+    let e = &(*objs())[i] as *const Entry;
+    e as u64
+}
 
 fn new_entry(ty: ObjType) -> Entry {
     let mut e = DEAD;
@@ -405,7 +483,7 @@ fn alloc_slot(ty: ObjType, mut init: impl FnMut(&mut Entry)) -> Option<u64> {
     let mut e = new_entry(ty);
     init(&mut e);
     (*objs())[i] = e;
-    Some(OBJ_ID_BASE + (i as u64) + 1)
+    Some(obj_id_at(i))
 }
 
 /// Create a Frame object backed by an already-owned physical page `pa`
@@ -593,9 +671,8 @@ pub fn cnode_table(id: u64) -> Option<&'static mut crate::cap::CapTable> {
 }
 
 pub(crate) fn idx(id: u64) -> Option<usize> {
-    if id < OBJ_ID_BASE { return None; }
-    let i = (id - OBJ_ID_BASE - 1) as usize;
-    if i < objs().len() { Some(i) } else { None }
+    if id < 0x1000 { return None; }
+    objs().index_of_ptr(id)
 }
 
 /// Allocation-free check: is physical frame `frame` owned by a live Frame or

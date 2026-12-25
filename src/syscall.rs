@@ -1741,7 +1741,7 @@ fn valid_fault_handler(cap: &Cap) -> bool {
     }
 }
 
-fn apply_tcb_space_to_task(tid: usize, c_root: Cap, v_root: Cap, bcap: Cap, buffer_addr: u64) {
+fn apply_tcb_space_to_task(tid: usize, c_root: Cap, v_root: Cap, bcap: Cap, _buffer_addr: u64) {
     let t = sched::task_mut(tid);
     t.root_cap = c_root;
     if let ObjKind::CNode(id) = c_root.kind() { t.cspace = id; }

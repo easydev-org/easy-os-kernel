@@ -314,7 +314,7 @@ pub fn frame_id_by_phys(phys: u64) -> Option<u64> {
             if e.live && e.ty == ObjType::Frame && e.frame != 0 {
                 let sz = if e.fr.size == 0 { FRAME_SIZE_SMALL } else { e.fr.size };
                 if f >= e.frame && f < e.frame + sz {
-                    return Some(OBJ_ID_BASE + (i as u64) + 1);
+                    return Some(crate::object::obj_id_at(i));
                 }
             }
         }

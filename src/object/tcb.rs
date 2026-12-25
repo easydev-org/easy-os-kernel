@@ -127,8 +127,8 @@ pub fn tcb_of_task(tid: usize) -> u64 {
     if tid == 0 || tid >= crate::sched::task_count() { return 0; }
     for i in 0..objs().len() {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb
-            && tcb_bound_tid(OBJ_ID_BASE + (i as u64) + 1) == tid as i32 {
-            return OBJ_ID_BASE + (i as u64) + 1;
+            && tcb_bound_tid(crate::object::obj_id_at(i)) == tid as i32 {
+            return crate::object::obj_id_at(i);
         }
     }
     0
@@ -753,7 +753,7 @@ pub fn unbind_tcb_task(tid: usize) {
     if tid == 0 || tid >= crate::sched::task_count() { return; }
     let t = tid;
     for i in 0..objs().len() {
-        let id = OBJ_ID_BASE + (i as u64) + 1;
+        let id = crate::object::obj_id_at(i);
         if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb && tcb_bound_tid(id) == t as i32 {
             tcb_set_tid(id, -1);
         }
@@ -803,7 +803,7 @@ pub fn sc_unbind_task(tid: usize) -> u64 {
             && (*objs())[i].sc.tcb == tid as i32
         {
             (*objs())[i].sc.tcb = -1;
-            return OBJ_ID_BASE + (i as u64) + 1;
+            return crate::object::obj_id_at(i);
         }
     }
     0
@@ -942,7 +942,7 @@ fn take_slot_obj(ty: ObjType) -> Option<u64> {
     e.waiter = -1; e.bound_tcb = -1; e.irq_h.irq = 255;
     e.sc.tcb = -1; e.reply.to = -1;
     (*objs())[i] = e;
-    Some(OBJ_ID_BASE + (i as u64) + 1)
+    Some(crate::object::obj_id_at(i))
 }
 
 /// Find the first free ASID pool table slot (seL4 `x86KSASIDTable[i] == NULL`).
@@ -1403,7 +1403,7 @@ pub fn vspace_by_asid(asid: u64) -> u64 {
     for i in 0..objs().len() {
         let e = &(*objs())[i];
         if e.live && e.ty == ObjType::VSpace && e.asid.used == asid {
-            return OBJ_ID_BASE + (i as u64) + 1;
+            return crate::object::obj_id_at(i);
         }
     }
     0
@@ -1429,7 +1429,7 @@ pub fn ept_pml4_by_asid(asid: u64) -> u64 {
     for i in 0..objs().len() {
         let e = &(*objs())[i];
         if e.live && e.ty == ObjType::EptPml4 && e.asid.used == asid {
-            return OBJ_ID_BASE + (i as u64) + 1;
+            return crate::object::obj_id_at(i);
         }
     }
     // Compatibility: easyos permits an EPT cap that was never ASID-assigned
@@ -1445,8 +1445,8 @@ pub fn ept_pml4_by_ref(v: u64) -> u64 {
     if by_asid != 0 { return by_asid; }
     for i in 0..objs().len() {
         let e = &(*objs())[i];
-        if e.live && e.ty == ObjType::EptPml4 && (OBJ_ID_BASE + (i as u64) + 1) & 0xffff == v & 0xffff {
-            return OBJ_ID_BASE + (i as u64) + 1;
+        if e.live && e.ty == ObjType::EptPml4 && (crate::object::obj_id_at(i)) & 0xffff == v & 0xffff {
+            return crate::object::obj_id_at(i);
         }
     }
     0
