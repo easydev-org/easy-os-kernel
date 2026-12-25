@@ -274,6 +274,11 @@ accounting, per-core VMXON with reference counting on x86.
   `(rTime, rAmount)` refill queue live in the SC object's untyped memory
   (core at base, refill array immediately after); an ASID pool created via
   `ASIDControlMakePool` lives in the caller's 4 KiB untyped page.
+- **Mapping metadata**: Frame/PageTable/EPT/IOPageTable mapping state
+  (isMapped, mappedASID, mappedAddress, level, IOASID) lives in the
+  capability only, as in seL4; finalising the last cap detaches the mapping
+  from those capability fields (`Arch_finaliseCap`). IRQ handler state
+  mirrors seL4's kernel-global IRQ state table.
 - **Object table / object pointers**: object ids are the identity-mapped
   address of the object's table entry (`&Entry as u64`, seL4 object-pointer
   model); a capability payload carries that pointer and the object table

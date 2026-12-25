@@ -174,10 +174,16 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   object's untyped memory (core at base, refills after it; asserts: core <=
   seL4 96 B, core+2 refills <= 1<<MinSchedContextBits), and an ASID pool
   created by `ASIDControlMakePool` lives in the caller's 4 KiB untyped page
-  (`asid_pool_t`). Remaining: carve the `Entry` bookkeeping (and the Frame/
-  Table/IrqHandler mapping metadata, which in seL4 lives in capabilities) out
-  of untyped memory and drop the global `ObjTable` side table; the `Task`
-  table remains a scheduler-side mirror of TCB objects.
+  (`asid_pool_t`). Frame/PageTable/EPT/IOPageTable mapping metadata
+  (isMapped/mappedASID/mappedAddress/level/IOASID) lives only in the
+  capabilities, as in seL4; the Entry side-table copies (`TableState`,
+  `FrameState.refs`) are gone and `finalise_cap` detaches mappings from the
+  capability's own fields (`Arch_finaliseCap`). The IRQ state (irq number,
+  IOAPIC pin/MSI routing, trigger) corresponds to seL4's kernel-global
+  `x86KSIRQState[]`/`intStateIRQTable`, not to per-object memory. Remaining:
+  carve the `Entry` bookkeeping out of untyped memory and drop the global
+  `ObjTable` side table; the `Task` table remains a scheduler-side mirror of
+  TCB objects.
 - (removed) `easyos_payload` / `EASY_BOOTINFO_PAYLOAD` boot chunk (seL4-legal extra
   BootInfo chunk, platform extension).
 - x86 VMM nested-KVM compatibility heuristics (guest MSR shadows, EFER/IA32e
