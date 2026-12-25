@@ -198,9 +198,13 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   VCPU bound TCB: those all resolve from the object's own untyped memory /
   VCPU state. IRQ handler state (line ownership, bound notification, IOAPIC
   pin / MSI routing, trigger mode) is the kernel-global IRQ table, matching
-  seL4 `x86KSIRQState[]`/`intStateIRQTable`, not `Entry` fields. Remaining:
-  `Entry` bookkeeping itself (live/type/frame/untyped-ownership fields) is
-  one kernel-untyped region rather than per-object in-untyped storage.
+  seL4 `x86KSIRQState[]`/`intStateIRQTable`, not `Entry` fields. The ASID
+  pool's 512-entry `asid_map_t` array lives in the pool object's untyped page
+  (`asid_pool_t`), the pool base ASID in the ASID table (`x86KSASIDTable`),
+  and the I/O port range comes from the `io_port_cap` fields; `Entry.asid`
+  is gone. Remaining: `Entry` bookkeeping itself (live/type/frame/
+  untyped-ownership fields) is one kernel-untyped region rather than
+  per-object in-untyped storage.
 - (removed) `easyos_payload` / `EASY_BOOTINFO_PAYLOAD` boot chunk (seL4-legal extra
   BootInfo chunk, platform extension).
 - x86 VMM nested-KVM compatibility heuristics (guest MSR shadows, EFER/IA32e
