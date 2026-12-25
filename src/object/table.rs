@@ -134,6 +134,11 @@ pub(crate) struct Entry {
     /// Endpoint object state: send/receive wait queues live in the object
     /// entry itself (no heap-allocated side table).
     pub(crate) ep_q: crate::sched::Endpoint,
+    /// VSpace object state (seL4 vspace_t): TLB generation, canonical PCID and
+    /// per-core TLB bitmap live in the object entry, not a side table.
+    pub(crate) vs_gen: u32,
+    pub(crate) vs_pcid: u16,
+    pub(crate) vs_tlbbitmap: u64,
 }
 
 /// Fault record stored in a TCB (seL4 `seL4_Fault_t` + lookup failure).
@@ -178,6 +183,7 @@ pub(crate) const DEAD: Entry = Entry {
     ept_parent: 0, ept_gpa: 0,
     tcb_vcpu: 0, tcb_ept: 0, pt_parent_vspace: 0, pt_mapped_addr: 0, iopt_ios: 0, tcb_name: [0; 16],
     ep_q: crate::sched::Endpoint::new(),
+    vs_gen: 0, vs_pcid: 0, vs_tlbbitmap: 0,
 };
 
 pub(crate) static OBJS: SyncCell<Option<alloc::vec::Vec<Entry>>> = SyncCell::new(None);
@@ -354,7 +360,6 @@ pub(crate) static BOOT_UNTYPED_BASE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BOOT_UNTYPED_OFF: SyncCell<u64> = SyncCell::new(0);
 pub(crate) static BOOT_UNTYPED_LEN: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) static VSPACE_GENS: SyncCell<Option<alloc::vec::Vec<VSpaceInfo>>> = SyncCell::new(None);
 pub(crate) static DEFERRED_FREE: SyncCell<Option<alloc::vec::Vec<(u64, u64)>>> = SyncCell::new(None);
 
 /// Create an object of `ty` with a preallocated MMIO base/len (used by the
@@ -506,8 +511,6 @@ pub fn frame_in_ranges(ranges: &[(u64, u64)], frame: u64) -> bool {
     }
     false
 }
-
-pub(crate) struct VSpaceInfo { pub(crate) root: u64, pub(crate) gen: u32, pub(crate) pcid: u16, pub(crate) tlbbitmap: u64 }
 
 /// seL4 `reply_push`: link a newly created reply `new` behind `prev` in the
 /// call chain (prev.replyNext = new; new.replyPrev = prev).

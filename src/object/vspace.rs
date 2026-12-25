@@ -17,52 +17,48 @@ use crate::pmm;
 /// instead of scanning other cores' current task, eliminating the race where a
 /// core switches into the VSpace between the scan and the IPI.
 
-/// Protects VSPACE_GENS: map/unmap/protect and context switches on several cores
-/// touch it concurrently, and the Vec may reallocate. Held only for the short
-/// table lookup/update — never across a shootdown or any lock the shootdown
-/// path acquires.
+/// Protects the per-VSpace TLB state in the object entries: map/unmap/protect
+/// and context switches on several cores touch it concurrently.
 pub(crate) static VSPACE_LOCK: crate::sync::SpinLock = crate::sync::SpinLock::new();
 
-pub(crate) fn vspace_gens() -> &'static mut alloc::vec::Vec<VSpaceInfo> {
-    unsafe {
-        if (*VSPACE_GENS.get()).is_none() { *VSPACE_GENS.get() = Some(alloc::vec::Vec::new()); }
-        (*VSPACE_GENS.get()).as_mut().unwrap()
+/// Find the live VSpace object whose root page is `root`.
+fn vspace_entry(root: u64) -> Option<usize> {
+    if root == 0 { return None; }
+    for i in 0..objs().len() {
+        let e = &(*objs())[i];
+        if e.live && e.ty == ObjType::VSpace && e.mmio_base == root { return Some(i); }
     }
+    None
 }
 
 pub fn vspace_tlb_gen(root: u64) -> u32 {
     let _l = VSPACE_LOCK.lock();
-    let v = vspace_gens();
-    for e in v.iter() { if e.root == root { return e.gen; } }
-    0
+    match vspace_entry(root) { Some(i) => unsafe { (*objs())[i].vs_gen }, None => 0 }
 }
 
 /// The canonical PCID for a VSpace root (allocated lazily, monotonic, never
 /// reused). 0 means "no PCID" (CPU lacks PCID or pool exhausted).
 pub fn vspace_pcid(root: u64) -> u16 {
     let _l = VSPACE_LOCK.lock();
-    let v = vspace_gens();
-    for e in v.iter() { if e.root == root { return e.pcid; } }
-    let p = crate::sched::alloc_pcid();
-    v.push(VSpaceInfo { root, gen: 0, pcid: p, tlbbitmap: 0 });
-    p
+    if let Some(i) = vspace_entry(root) {
+        let p = unsafe { (*objs())[i].vs_pcid };
+        if p != 0 { return p; }
+        let p = crate::sched::alloc_pcid();
+        unsafe { (*objs())[i].vs_pcid = p; }
+        return p;
+    }
+    crate::sched::alloc_pcid()
 }
 
-/// A VSpace object was destroyed: drop its gen/PCID record (the PCID is never
-/// reissued, so stale TLB entries under it remain unreachable).
-pub fn forget_vspace(root: u64) {
-    let _l = VSPACE_LOCK.lock();
-    let v = vspace_gens();
-    if let Some(pos) = v.iter().position(|e| e.root == root) { v.remove(pos); }
-}
+/// A VSpace object was destroyed: its entry is freed (PCID is never reissued,
+/// so stale TLB entries under it remain unreachable).
+pub fn forget_vspace(_root: u64) {}
 
 pub fn bump_vspace_tlb(root: u64) {
     let _l = VSPACE_LOCK.lock();
-    let v = vspace_gens();
-    for e in v.iter_mut() {
-        if e.root == root { e.gen = e.gen.wrapping_add(1); return; }
+    if let Some(i) = vspace_entry(root) {
+        unsafe { (*objs())[i].vs_gen = (*objs())[i].vs_gen.wrapping_add(1); }
     }
-    v.push(VSpaceInfo { root, gen: 1, pcid: 0, tlbbitmap: 0 });
 }
 
 /// Record that core `core` now has VSpace `root` loaded (context switch in).
@@ -70,36 +66,34 @@ pub fn bump_vspace_tlb(root: u64) {
 pub fn vspace_switch_in(root: u64, core: usize) -> u16 {
     if root == 0 { return 0; }
     let _l = VSPACE_LOCK.lock();
-    let v = vspace_gens();
     let bit = 1u64 << (core & 63);
-    for e in v.iter_mut() {
-        if e.root == root {
-            e.tlbbitmap |= bit;
-            return e.pcid;
+    if let Some(i) = vspace_entry(root) {
+        unsafe {
+            (*objs())[i].vs_tlbbitmap |= bit;
+            let p = (*objs())[i].vs_pcid;
+            if p != 0 { return p; }
+            let p = crate::sched::alloc_pcid();
+            (*objs())[i].vs_pcid = p;
+            return p;
         }
     }
-    let p = crate::sched::alloc_pcid();
-    v.push(VSpaceInfo { root, gen: 0, pcid: p, tlbbitmap: bit });
-    p
+    crate::sched::alloc_pcid()
 }
 
 /// Record that core `core` no longer has VSpace `root` loaded (context switch out).
 pub fn vspace_switch_out(root: u64, core: usize) {
     if root == 0 { return; }
     let _l = VSPACE_LOCK.lock();
-    let v = vspace_gens();
     let bit = 1u64 << (core & 63);
-    for e in v.iter_mut() {
-        if e.root == root { e.tlbbitmap &= !bit; return; }
+    if let Some(i) = vspace_entry(root) {
+        unsafe { (*objs())[i].vs_tlbbitmap &= !bit; }
     }
 }
 
 /// Current TLB-bitmap mask for VSpace `root` (cores with it loaded).
 pub fn vspace_tlbbitmap(root: u64) -> u64 {
     let _l = VSPACE_LOCK.lock();
-    let v = vspace_gens();
-    for e in v.iter() { if e.root == root { return e.tlbbitmap; } }
-    0
+    match vspace_entry(root) { Some(i) => unsafe { (*objs())[i].vs_tlbbitmap }, None => 0 }
 }
 
 #[inline]
