@@ -221,14 +221,18 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   lazily by the next retype). `Entry` no longer carries
   `untyped_parent`/`untyped_children`, and `FrameState` is folded into the
   flat `Entry` record (`mmio_len` carries the frame size / PageTable level /
-  VCPU size, `device` the MMIO flag). Remaining: object types whose untyped
-  memory is fully occupied by seL4-defined object data (Frame data pages,
-  512-entry PageTable/ASID-pool pages, Untyped regions, 16 B Endpoint, 64 B
+  VCPU size, `device` the MMIO flag). CNode capability tables are no longer
+  embedded in `Entry`: a CNode's `CapTable` (the descriptor of its `cte_t`
+  array, which itself lives in the CNode's untyped memory) is kept in a
+  kernel-global CNode table keyed by CNode object id, with the radix in
+  `Entry.mmio_len`. Remaining: object types whose untyped memory is fully
+  occupied by seL4-defined object data (Frame data pages, 512-entry
+  PageTable/ASID-pool pages, Untyped regions, 16 B Endpoint, 64 B
   Notification, 32 B Reply, 128 B minimum SchedContext) still take their
-  `Entry` record (`live/ty/frame/mmio_len/from_untyped/device/cnode/slot`)
-  from the kernel Entry pool; in seL4 these types have no per-object kernel
-  record (their metadata lives in capabilities and kernel-global tables), so
-  fully removing the pool needs the capability-side metadata migration.
+  `Entry` record (`live/ty/frame/mmio_len/from_untyped/device/slot`) from the
+  kernel Entry pool; in seL4 these types have no per-object kernel record
+  (their metadata lives in capabilities and kernel-global tables), so fully
+  removing the pool needs the capability-side metadata migration.
 - (removed) `easyos_payload` / `EASY_BOOTINFO_PAYLOAD` boot chunk (seL4-legal extra
   BootInfo chunk, platform extension).
 - x86 VMM nested-KVM compatibility heuristics (guest MSR shadows, EFER/IA32e

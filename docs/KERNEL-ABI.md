@@ -313,7 +313,9 @@ accounting, per-core VMXON with reference counting on x86.
   directory. Untyped child/ownership tracking is the capability MDB
   (`insertNewCap` under the untyped cap, `ensureNoChildren`, MDB revoke).
   `Entry` is a flat 64-byte record: frame size / PageTable level / VCPU size
-  live in `mmio_len` and the MMIO flag in `device` (no nested `FrameState`). The scheduler operates on the TCB object's own
+  / CNode radix live in `mmio_len` and the MMIO flag in `device` (no nested
+  `FrameState`); a CNode's `CapTable` is registered in a kernel-global CNode
+  table keyed by CNode object id rather than embedded in `Entry`. The scheduler operates on the TCB object's own
   `tcb_t` (`Task` is `TcbObjectState`); the tid -> slot vector is only the
   scheduler index, not a copy of thread state. The root task's TCB is
   created before scheduling starts (`sched::spawn`), so no thread uses a
