@@ -415,6 +415,11 @@ pub fn ensure_task_for_tcb(tcb_id: u64) -> Option<usize> {
     if bound > 0 && (bound as usize) < task_count() { return Some(bound as usize); }
     let _l = crate::sync::SCHED.lock();
     let tid = alloc_task_slot_locked()?;
+    // The scheduler slot for a TCB-bound thread IS the TCB object's own
+    // in-memory thread state (no separate Task copy).
+    if let Some(old_pa) = crate::sched::bind_task_to_tcb_state(tid, tcb_id) {
+        crate::pmm::free_meta_or_frame(old_pa);
+    }
     let c_cap = crate::object::tcb_slot(tcb_id, crate::object::TCB_CTABLE);
     let v_cap = crate::object::tcb_slot(tcb_id, crate::object::TCB_VTABLE);
     let b_cap = crate::object::tcb_slot(tcb_id, crate::object::TCB_BUFFER);

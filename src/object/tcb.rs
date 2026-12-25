@@ -6,62 +6,15 @@ use super::*;
 /// Embedded CNode slot indices in a seL4 MCS TCB (re-exported from cap.rs).
 pub use crate::cap::{TCB_CTABLE, TCB_VTABLE, TCB_BUFFER, TCB_FAULT_HANDLER, TCB_TIMEOUT_HANDLER};
 
-/// seL4 `tcb_t` kernel-side state stored inside the TCB untyped object at
-/// `base + TCB_OFFSET` (`tcb_state_offset()`): user register context + TLS
-/// base (seL4 `user_context_t` inside `arch_tcb_t`) and the thread control
-/// block fields (entry/stack/space/priority/fault/bound objects).
-#[repr(C)]
-pub struct TcbObjectState {
-    pub regs: [u64; crate::arch::TRAP_WORDS],
-    pub tls_base: u64,
-    pub entry: u64,
-    pub stack: u64,
-    pub ipcbuf_va: u64,
-    pub ipcbuf_phys: u64,
-    pub vspace: u64,
-    pub cspace: u64,
-    pub prio: u8,
-    pub mcp: u8,
-    pub domain: u8,
-    pub flags: u64,
-    pub bound_ntfn: u64,
-    pub sc: u64,
-    pub fault: FaultInfo,
-    pub lookup_fault: crate::error::LookupFault,
-    pub tid: i32,
-    pub vcpu: u64,
-    pub ept: u64,
-    pub name: [u8; 16],
-    pub fpu: crate::sched::FpuArea,
-    /// IPC blocking / call state (seL4 `tcbState` + reply chain fields).
-    pub blk_kind: u8,
-    pub blk_obj: u64,
-    pub blk_badge: u64,
-    pub blk_can_grant: u8,
-    pub blk_can_grant_reply: u8,
-    pub blk_is_call: u8,
-    pub pending_reply_obj: u64,
-    pub saved_reply_obj: u64,
-    pub call_seq: u64,
-    pub last_badge: u64,
-    pub faulting: u8,
-    /// seL4 `tcbState` (thread state machine, mirrored from the scheduler).
-    pub state: u8,
-}
-impl TcbObjectState {
-    pub const fn new() -> Self {
-        TcbObjectState {
-            regs: [0u64; crate::arch::TRAP_WORDS], tls_base: 0,
-            entry: 0, stack: 0, ipcbuf_va: 0, ipcbuf_phys: 0, vspace: 0, cspace: 0,
-            prio: 0, mcp: 0, domain: 0, flags: 0, bound_ntfn: 0, sc: 0,
-            fault: FaultInfo::null(), lookup_fault: crate::error::LookupFault::none(),
-            tid: -1, vcpu: 0, ept: 0, name: [0u8; 16], fpu: crate::sched::FpuArea::init_state(),
-            blk_kind: 0, blk_obj: 0, blk_badge: 0, blk_can_grant: 0, blk_can_grant_reply: 0,
-            blk_is_call: 0, pending_reply_obj: 0, saved_reply_obj: 0, call_seq: 0,
-            last_badge: 0, faulting: 0, state: 0,
-        }
-    }
-}
+/// seL4 `tcb_t`: the whole thread control block (kernel state + scheduler
+/// state). This is the single thread struct: it lives in the TCB object's
+/// untyped memory at `tcb_state_offset()` (after the embedded `cte_t[16]`),
+/// and the scheduler operates on it directly through its tid. There is no
+/// separate `Task` side table.
+pub type TcbObjectState = crate::sched::Task;
+
+#[inline]
+pub(crate) fn tcb_state_offset() -> usize { crate::cap::tcb_state_offset() }
 
 #[inline]
 fn tcb_base(id: u64) -> Option<u64> {
@@ -84,7 +37,7 @@ pub fn init_tcb_object_memory(base: u64) {
             core::ptr::write(ctes.add(k), crate::cap::Cte::EMPTY);
         }
         let st = (base + crate::cap::tcb_state_offset() as u64) as *mut TcbObjectState;
-        core::ptr::write(st, TcbObjectState::new());
+        core::ptr::write(st, crate::sched::Task::new());
     }
 }
 
@@ -98,11 +51,16 @@ unsafe fn tcb_state_mut(base: u64) -> &'static mut TcbObjectState {
     &mut *((base + crate::cap::tcb_state_offset() as u64) as *mut TcbObjectState)
 }
 
+/// Pointer to the TCB object's in-memory thread state (the single `tcb_t`).
+pub fn tcb_state_ptr(tcb_id: u64) -> Option<u64> {
+    tcb_base(tcb_id).map(|b| b + crate::cap::tcb_state_offset() as u64)
+}
+
 pub fn tcb_configure(tcb_id: u64, entry: u64, stack: u64) -> bool {
     tcb_configure_state(tcb_id, entry, stack) == Some(())
 }
 fn tcb_configure_state(tcb_id: u64, entry: u64, stack: u64) -> Option<()> {
-    tcb_with_state(tcb_id, |s| { s.entry = entry; s.stack = stack; })
+    tcb_with_state(tcb_id, |s| { s.entry = entry; s.user_rsp = stack; })
 }
 
 pub fn tcb_set_space(tcb_id: u64, vspace_root: u64, cspace_id: u64) -> bool {
@@ -110,7 +68,7 @@ pub fn tcb_set_space(tcb_id: u64, vspace_root: u64, cspace_id: u64) -> bool {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => {
             let _ = i;
             tcb_with_state(tcb_id, |st| {
-                if vspace_root != 0 { st.vspace = vspace_root; }
+                if vspace_root != 0 { st.cr3 = vspace_root; }
                 st.cspace = cspace_id;
             });
             true
@@ -120,13 +78,13 @@ pub fn tcb_set_space(tcb_id: u64, vspace_root: u64, cspace_id: u64) -> bool {
 }
 
 pub fn tcb_space_of(tcb_id: u64) -> Option<(u64, u64)> {
-    tcb_with_state(tcb_id, |s| (s.vspace, s.cspace))
+    tcb_with_state(tcb_id, |s| (s.cr3, s.cspace))
 }
 
 pub fn tcb_kstack(_tcb_id: u64) -> u64 { 0 }
 
 pub fn tcb_config(tcb_id: u64) -> Option<(u64, u64)> {
-    tcb_with_state(tcb_id, |s| (s.entry, s.stack))
+    tcb_with_state(tcb_id, |s| (s.entry, s.user_rsp))
 }
 
 pub fn tcb_bound_tid(tcb_id: u64) -> i32 {
@@ -217,13 +175,10 @@ pub fn tcb_set_ipcbuf_phys(tcb_id: u64, phys: u64) {
     mirror_task(tcb_id, |t| t.ipcbuf_phys = phys);
 }
 
+/// The scheduler's Task slot for a bound TCB is the TCB object's own
+/// in-memory state (`bind_task_to_tcb_state`), so no mirror copy exists.
 #[inline]
-fn mirror_task(tcb_id: u64, f: impl FnOnce(&mut crate::sched::Task)) {
-    let tid = tcb_bound_tid(tcb_id);
-    if tid > 0 && (tid as usize) < crate::sched::task_count() {
-        f(crate::sched::task_mut(tid as usize));
-    }
-}
+fn mirror_task(_tcb_id: u64, _f: impl FnOnce(&mut crate::sched::Task)) {}
 
 pub fn tcb_prio(tcb_id: u64) -> u8 { tcb_with_state(tcb_id, |s| s.prio).unwrap_or(0) }
 pub fn tcb_mcp(tcb_id: u64) -> u8 { tcb_with_state(tcb_id, |s| s.mcp).unwrap_or(0) }
@@ -236,9 +191,9 @@ pub fn tcb_set_mcp(tcb_id: u64, p: u8) {
     mirror_task(tcb_id, |t| t.mcp = p);
 }
 
-pub fn tcb_sc(tcb_id: u64) -> u64 { tcb_with_state(tcb_id, |s| s.sc).unwrap_or(0) }
+pub fn tcb_sc(tcb_id: u64) -> u64 { tcb_with_state(tcb_id, |s| s.sc_obj).unwrap_or(0) }
 pub fn tcb_set_sc(tcb_id: u64, sc: u64) -> bool {
-    match tcb_with_state(tcb_id, |s| { s.sc = sc; }) { Some(()) => true, None => false }
+    match tcb_with_state(tcb_id, |s| { s.sc_obj = sc; }) { Some(()) => true, None => false }
 }
 
 pub fn tcb_bound_ntfn(tcb_id: u64) -> u64 { tcb_with_state(tcb_id, |s| s.bound_ntfn).unwrap_or(0) }
@@ -277,12 +232,12 @@ pub fn tcb_set_domain(tcb_id: u64, d: u8) {
 }
 
 pub fn tcb_set_entry_stack(tcb_id: u64, entry: u64, stack: u64) {
-    let _ = tcb_with_state(tcb_id, |s| { s.entry = entry; s.stack = stack; });
+    let _ = tcb_with_state(tcb_id, |s| { s.entry = entry; s.user_rsp = stack; });
     mirror_task(tcb_id, |t| { t.entry = entry; t.user_rsp = stack; });
 }
 
 pub fn tcb_entry_stack(tcb_id: u64) -> (u64, u64) {
-    tcb_with_state(tcb_id, |s| (s.entry, s.stack)).unwrap_or((0, 0))
+    tcb_with_state(tcb_id, |s| (s.entry, s.user_rsp)).unwrap_or((0, 0))
 }
 
 /// Saved user register context (live in the TCB object; a bound task mirrors it
@@ -330,18 +285,18 @@ pub fn tcb_set_tls_for_task(tid: usize, v: u64) {
 /// Authoritative IPC blocking state (seL4 tcbState + reply fields).
 pub fn tcb_blk(tcb_id: u64) -> (u8, u64, u64, bool, bool, bool, u64, u64, u64, u64, bool) {
     tcb_with_state(tcb_id, |s| {
-        (s.blk_kind, s.blk_obj, s.blk_badge, s.blk_can_grant != 0, s.blk_can_grant_reply != 0,
-         s.blk_is_call != 0, s.pending_reply_obj, s.saved_reply_obj, s.call_seq, s.last_badge,
-         s.faulting != 0)
+        (s.blk_kind, s.blk_obj, s.blk_badge, s.blk_can_grant, s.blk_can_grant_reply,
+         s.blk_is_call, s.pending_reply_obj, s.saved_reply_obj, s.call_seq, s.last_badge,
+         s.faulting)
     }).unwrap_or((0, 0, 0, false, false, false, 0, 0, 0, 0, false))
 }
 
 pub fn tcb_set_blk(tcb_id: u64, blk: (u8, u64, u64, bool, bool, bool, u64, u64, u64, u64, bool)) {
     let _ = tcb_with_state(tcb_id, |s| {
         s.blk_kind = blk.0; s.blk_obj = blk.1; s.blk_badge = blk.2;
-        s.blk_can_grant = blk.3 as u8; s.blk_can_grant_reply = blk.4 as u8;
-        s.blk_is_call = blk.5 as u8; s.pending_reply_obj = blk.6; s.saved_reply_obj = blk.7;
-        s.call_seq = blk.8; s.last_badge = blk.9; s.faulting = blk.10 as u8;
+        s.blk_can_grant = blk.3; s.blk_can_grant_reply = blk.4;
+        s.blk_is_call = blk.5; s.pending_reply_obj = blk.6; s.saved_reply_obj = blk.7;
+        s.call_seq = blk.8; s.last_badge = blk.9; s.faulting = blk.10;
     });
 }
 
@@ -359,9 +314,9 @@ pub fn tcb_sync_thread(tcb_id: u64, state: u8, fault: FaultInfo,
         s.fault = fault;
         s.lookup_fault = lf;
         s.blk_kind = blk.0; s.blk_obj = blk.1; s.blk_badge = blk.2;
-        s.blk_can_grant = blk.3 as u8; s.blk_can_grant_reply = blk.4 as u8;
-        s.blk_is_call = blk.5 as u8; s.pending_reply_obj = blk.6; s.saved_reply_obj = blk.7;
-        s.call_seq = blk.8; s.last_badge = blk.9; s.faulting = blk.10 as u8;
+        s.blk_can_grant = blk.3; s.blk_can_grant_reply = blk.4;
+        s.blk_is_call = blk.5; s.pending_reply_obj = blk.6; s.saved_reply_obj = blk.7;
+        s.call_seq = blk.8; s.last_badge = blk.9; s.faulting = blk.10;
     });
 }
 
@@ -395,11 +350,11 @@ pub fn tcb_set_name(tcb_id: u64, name: &[u8], len: usize) {
 
 /// Bound VCPU object id (seL4 `tcbArch.tcbVCPU`).
 pub fn tcb_vcpu(tcb_id: u64) -> Option<u64> {
-    let v = tcb_with_state(tcb_id, |s| s.vcpu).unwrap_or(0);
+    let v = tcb_with_state(tcb_id, |s| s.vcpu_obj).unwrap_or(0);
     if v != 0 { Some(v) } else { None }
 }
 pub fn tcb_set_vcpu(tcb_id: u64, vcpu_id: u64) {
-    let _ = tcb_with_state(tcb_id, |s| { s.vcpu = vcpu_id; });
+    let _ = tcb_with_state(tcb_id, |s| { s.vcpu_obj = vcpu_id; });
 }
 pub fn tcb_set_vcpu_ept(tcb_id: u64, ept_id: u64) {
     let _ = tcb_with_state(tcb_id, |s| { s.ept = ept_id; });

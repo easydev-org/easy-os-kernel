@@ -98,6 +98,10 @@ pub fn grant_root_caps(t: usize) -> bool {
         tt.prio = MAX_PRIO;
         tt.mcp = MAX_PRIO;
         tt.domain = 0;
+        // Bind the scheduler slot to the TCB object's own thread state (the
+        // single authoritative tcb_t); keep the temporary boot slot frame
+        // (only its caps/scheduler fields were migrated) until reclaim.
+        let _ = crate::sched::bind_task_to_tcb_state(t, tcb_id);
     }
     crate::sched::give_cap_at(t, CAP_INIT_THREAD_TCB, ObjKind::Tcb(tcb_id), Rights::ALL, 0);
 

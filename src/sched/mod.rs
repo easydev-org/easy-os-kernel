@@ -157,12 +157,18 @@ pub struct Task {
     pub ep_prev: u32,
     pub ep_next: u32,
     pub ep_side: u8,
+    // seL4 tcb_t fields: the thread struct is the TCB object's in-memory state.
+    pub tid: i32,
+    pub name: [u8; 16],
+    pub ept: u64,
+    pub fpu: FpuArea,
+    pub flags: u64,
 }
 
 pub const NO_EP: i32 = -1;
 
 impl Task {
-    const fn new() -> Self {
+    pub const fn new() -> Self {
         Task {
             state: ST_UNUSED,
             cr3: 0, pcid: 0, ipcbuf_phys: 0, ipcbuf_va: 0,
@@ -188,6 +194,7 @@ impl Task {
             sc_obj: 0, sc_refill_idx: 0, sc_donated_from: -1, sc_yield_from: -1, ticks_run: 0,
             queued_send_ep: NO_EP, queued_recv_ep: NO_EP,
             ep_prev: 0, ep_next: 0, ep_side: 0,
+            tid: -1, name: [0u8; 16], ept: 0, fpu: FpuArea::init_state(), flags: 0,
         }
     }
 }
@@ -589,8 +596,94 @@ fn rq_remove_from_locked(core: usize, tid: usize) {
 }
 
 pub fn ensure_task_pub(i: usize) -> *mut Task { ensure_task(i) }
+
+/// Point tid `tid` at the TCB object's in-memory thread state (the single
+/// authoritative `tcb_t`), migrating any standalone scheduler slot contents
+/// and returning the old slot's backing frame (if any) for release.
+pub fn bind_task_to_tcb_state(tid: usize, tcb_id: u64) -> Option<u64> {
+    if tid == 0 || tid >= TASK_TABLE_HARD_LIMIT { return None; }
+    let state_ptr = crate::object::tcb_state_ptr(tcb_id)?;
+    unsafe {
+        let tasks = tasks_vec();
+        if tid >= tasks.len() { tasks.resize(tid + 1, core::ptr::null_mut()); }
+        let old = tasks[tid];
+        let newp = state_ptr as *mut Task;
+        if old != newp {
+            if !old.is_null() {
+                // Migrate the standalone slot's thread/scheduler fields into
+                // the TCB object's state; TCB fields already configured on the
+                // object (entry/prio/mcp/tid/fault/...) win when non-default.
+                let mut merged = core::ptr::read(newp);
+                let o = &*old;
+                if o.state != ST_UNUSED { merged.state = o.state; }
+                if o.tcb_obj != 0 { merged.tcb_obj = o.tcb_obj; }
+                merged.cr3 = o.cr3; merged.pcid = o.pcid;
+                merged.ipcbuf_phys = o.ipcbuf_phys; merged.ipcbuf_va = o.ipcbuf_va;
+                if merged.entry == 0 { merged.entry = o.entry; }
+                if merged.user_rsp == 0 { merged.user_rsp = o.user_rsp; }
+                if merged.prio == 0 { merged.prio = o.prio; }
+                if merged.mcp == 0 { merged.mcp = o.mcp; }
+                merged.cspace = o.cspace;
+                merged.root_cap = o.root_cap;
+                merged.ipcbuf_cap = o.ipcbuf_cap;
+                merged.fault_cap = o.fault_cap;
+                merged.timeout_cap = o.timeout_cap;
+                merged.bound_ntfn = if merged.bound_ntfn == 0 { o.bound_ntfn } else { merged.bound_ntfn };
+                merged.vcpu_obj = o.vcpu_obj;
+                merged.fpu_disabled = o.fpu_disabled;
+                // Move the caps table (bitwise; the old slot is released by the
+                // caller and must not run CapTable::drop on moved-out storage).
+                merged.caps = core::ptr::read(core::ptr::addr_of!(o.caps));
+                core::ptr::write(core::ptr::addr_of_mut!((*(old as *mut Task)).caps), crate::cap::CapTable::new());
+                merged.shared_vspace = o.shared_vspace;
+                merged.tlb_seen = o.tlb_seen;
+                merged.sc_budget = o.sc_budget;
+                merged.sc_period = o.sc_period;
+                merged.sc_remaining = o.sc_remaining;
+                merged.sc_period_end = o.sc_period_end;
+                merged.sc_obj = if merged.sc_obj == 0 { o.sc_obj } else { merged.sc_obj };
+                merged.sc_refill_idx = o.sc_refill_idx;
+                merged.sc_donated_from = o.sc_donated_from;
+                merged.sc_yield_from = o.sc_yield_from;
+                merged.ticks_run = o.ticks_run;
+                merged.queued_send_ep = o.queued_send_ep;
+                merged.queued_recv_ep = o.queued_recv_ep;
+                merged.ep_prev = o.ep_prev;
+                merged.ep_next = o.ep_next;
+                merged.ep_side = o.ep_side;
+                merged.pref_cpu = o.pref_cpu;
+                core::ptr::write(newp, merged);
+            }
+            tasks[tid] = newp;
+            return if old.is_null() { None } else { Some(old as u64) };
+        }
+    }
+    None
+}
+
+/// Detach tid `tid` from TCB-object memory (called when the TCB is destroyed);
+/// the slot becomes free for reuse.
+pub fn detach_task_slot(tid: usize) {
+    if tid == 0 { return; }
+    unsafe {
+        let tasks = tasks_vec();
+        if tid < tasks.len() {
+            let p = tasks[tid];
+            if !p.is_null() { tasks[tid] = core::ptr::null_mut(); }
+        }
+    }
+}
+/// Static "empty slot" task returned by `task(i)` for a detached / not yet
+/// bound tid. It is read-only by contract; writers use `task_mut`.
+static EMPTY_TASK: SyncCell<Task> = SyncCell::new(Task::new());
 pub fn task_mut(i: usize) -> &'static mut Task { unsafe { &mut *ensure_task(i) } }
-pub fn task(i: usize) -> &'static Task { unsafe { &*ensure_task(i) } }
+pub fn task(i: usize) -> &'static Task {
+    unsafe {
+        let tasks = tasks_vec();
+        if i >= tasks.len() || tasks[i].is_null() { return &*EMPTY_TASK.get(); }
+        &*tasks[i]
+    }
+}
 
 pub fn task_ref(i: usize) -> &'static Task { task(i) }
 
@@ -1118,6 +1211,12 @@ pub fn resume_task(tid: usize) -> bool {
 }
 
 pub fn reset_task_slot(tid: usize, t: &mut Task) {
+    if t.tcb_obj != 0 {
+        // TCB-bound slot: the memory is the TCB object, not a scheduler slot
+        // to wipe. Detach the tid so it can be reused.
+        detach_task_slot(tid);
+        return;
+    }
     crate::object::unbind_tcb_task(tid);
     *t = Task::new();
 }

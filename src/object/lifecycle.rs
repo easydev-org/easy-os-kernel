@@ -218,6 +218,9 @@ pub fn destroy(id: u64) -> usize {
             if bound > 0 && (bound as usize) < crate::sched::task_count() {
                 let tid = bound as usize;
                 let _ = crate::sched::kill_task(tid);
+                // The scheduler slot pointed into this TCB object's memory;
+                // detach it before the object memory is released.
+                crate::sched::detach_task_slot(tid);
             }
         }
         if t == ObjType::IosSpace {
