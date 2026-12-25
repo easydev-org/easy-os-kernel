@@ -855,18 +855,13 @@ pub fn create_asid_pool(base_asid: u64, phys: u64) -> Option<u64> {
 }
 
 fn take_slot_obj(ty: ObjType) -> Option<u64> {
-    reserve_one_obj();
-    for i in FreeObjSlots::new() {
-        if !(*objs())[i].live {
-            let mut e = DEAD;
-            e.live = true; e.ty = ty;
-            e.waiter = -1; e.bound_tcb = -1; e.irq = 255; e.tcb_tid = -1;
-            e.sc_tcb = -1; e.reply_to = -1;
-            (*objs())[i] = e;
-            return Some(OBJ_ID_BASE + (i as u64) + 1);
-        }
-    }
-    None
+    let i = alloc_obj_slot()?;
+    let mut e = DEAD;
+    e.live = true; e.ty = ty;
+    e.waiter = -1; e.bound_tcb = -1; e.irq = 255; e.tcb_tid = -1;
+    e.sc_tcb = -1; e.reply_to = -1;
+    (*objs())[i] = e;
+    Some(OBJ_ID_BASE + (i as u64) + 1)
 }
 
 /// Find the first free ASID pool table slot (seL4 `x86KSASIDTable[i] == NULL`).

@@ -596,6 +596,11 @@ pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
                 rq_enqueue_locked(dest);
                 request_resched();
             } else {
+                // seL4 sendIPC (EPState_Recv, non-call): if the sender has a
+                // scheduling context and the receiver has none, donate it.
+                if can_donate && task_ref(dest).sc_obj == 0 {
+                    let _ = donate_sc_locked(thread, dest);
+                }
                 let t = task_mut(thread);
                 t.state = ST_RUNNABLE;
                 let dt = task_mut(dest);

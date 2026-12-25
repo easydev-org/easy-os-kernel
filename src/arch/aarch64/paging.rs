@@ -543,7 +543,6 @@ pub fn pt_table_at(root: u64, level: u64, vaddr: u64) -> Option<u64> {
 /// kernel (not untyped-backed PageTable objects) are released.
 pub fn free_user_space(pml4: u64) {
     if pml4 == 0 { return; }
-    let owned = crate::object::owned_frame_ranges();
     let clock_frame = crate::clock::phys();
     unsafe {
         for i0 in 0..512usize {
@@ -564,7 +563,7 @@ pub fn free_user_space(pml4: u64) {
                         let e3 = read_entry(l3, i3);
                         if e3 & D_VALID == 0 { continue; }
                         let fr = e3 & 0x0000_FFFF_FFFF_F000;
-                        if i0 != 0 && fr != clock_frame && !crate::object::frame_in_ranges(&owned, fr) && !crate::pmm::in_boot_untyped(fr) {
+                        if i0 != 0 && fr != clock_frame && !crate::pmm::in_boot_untyped(fr) && !crate::object::frame_is_owned(fr) {
                             crate::pmm::free_frame(fr);
                         }
                     }

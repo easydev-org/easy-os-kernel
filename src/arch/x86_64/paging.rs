@@ -963,7 +963,6 @@ pub fn cr3_value(pml4: u64, pcid: u16) -> u64 {
 pub fn free_user_space(pml4: u64) {
     if pml4 == 0 { return; }
     let skip_frame = crate::clock::phys();
-    let owned = crate::object::owned_frame_ranges();
     unsafe {
         let pml4p = pml4 as *mut u64;
         for i4 in 1..512usize {
@@ -989,8 +988,8 @@ pub fn free_user_space(pml4: u64) {
                                 + crate::platform::MMIO_SLOTS * crate::platform::MMIO_STRIDE;
                         if frame != skip_frame
                             && !is_mmio
-                            && !crate::object::frame_in_ranges(&owned, frame)
                             && !pmm::in_boot_untyped(frame)
+                            && !crate::object::frame_is_owned(frame)
                         {
                             pmm::free_frame(frame);
                         }

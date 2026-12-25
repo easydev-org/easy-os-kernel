@@ -1019,6 +1019,8 @@ pub fn preempt(from_user: bool) {
     let me = crate::smp::this_cpu();
     if me != 0 && !AP_READY[me & (MAX_CORES - 1)].0.load(Ordering::Relaxed) { return; }
     let _ = service_stall_request(true);
+    // seL4 timerTick(): end the current timeslice (round-robin) or
+    // chargeBudget (MCS) and request a reschedule.
     request_resched();
 }
 

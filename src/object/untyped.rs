@@ -27,16 +27,10 @@ fn init_entry(ty: ObjType, frame: u64, len: u64, from_untyped: bool) -> Entry {
     e
 }
 
-fn take_slot(mut e: Entry) -> Option<u64> {
-    reserve_one_obj();
-    for i in FreeObjSlots::new() {
-        if !(*objs())[i].live {
-            (*objs())[i] = e;
-            return Some(OBJ_ID_BASE + (i as u64) + 1);
-        }
-    }
-    let _ = &mut e;
-    None
+fn take_slot(e: Entry) -> Option<u64> {
+    let i = alloc_obj_slot()?;
+    (*objs())[i] = e;
+    Some(OBJ_ID_BASE + (i as u64) + 1)
 }
 
 /// seL4 untyped free-index bookkeeping: each object carved from an untyped

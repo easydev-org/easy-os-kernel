@@ -84,7 +84,11 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             || (object::sc_live(sc) && (!object::sc_refill_ready(sc, crate::clock::now())
                 || !object::sc_refill_sufficient(sc))));
         if exhausted {
-            if object::sc_live(sc) {
+            // seL4 checkBudgetRestart(): on exhausted budget chargeBudget() ->
+            // endTimeslice() delivers a Timeout fault to a valid timeout
+            // handler (if not round-robin), else postpones; only a thread
+            // that is still Runnable afterwards is set to Restart.
+            if object::sc_live(sc) && t.sc_period != 0 {
                 let cap = t.timeout_cap;
                 if let ObjKind::Endpoint(_) = cap.kind {
                     if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
@@ -93,7 +97,9 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
                     }
                 }
             }
-            sched::task_mut(tid).state = sched::ST_RESTART;
+            if sched::is_runnable_state(sched::task_ref(tid).state) {
+                sched::task_mut(tid).state = sched::ST_RESTART;
+            }
             sched::request_resched();
             return scno;
         }
@@ -126,17 +132,19 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             return scno;
         }
         SYS_DEBUG_GET_THREAD_AFFINITY => {
-            let out = match cspace::lookup_cap(tid, cptr) {
-                Ok((cap, _)) => match cap.kind {
-                    ObjKind::Tcb(id) => {
-                        let bound = object::tcb_bound_tid(id);
-                        if bound > 0 && (bound as usize) < sched::task_count() {
-                            sched::task_ref(bound as usize).pref_cpu as u64
-                        } else { 0 }
-                    }
-                    _ => 0,
-                },
-                Err(_) => 0,
+            let cap = match cspace::lookup_cap(tid, cptr) {
+                Ok((cap, _)) => cap,
+                Err(_) => { crate::arch::arch_halt(); }
+            };
+            let id = match cap.kind {
+                ObjKind::Tcb(id) => id,
+                _ => { crate::arch::arch_halt(); }
+            };
+            let out = {
+                let bound = object::tcb_bound_tid(id);
+                if bound > 0 && (bound as usize) < sched::task_count() {
+                    sched::task_ref(bound as usize).pref_cpu as u64
+                } else { 0 }
             };
             let t = sched::task_mut(tid);
             regs::set(&mut t.regs, regs::CAP_REG, out);
@@ -159,7 +167,9 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             let mut name = [0u8; MSG_MAX_LENGTH * 8];
             let mut len = 0usize;
             while len < max {
-                let w = ipc_buf::read(t, IPC_W_MSG + 1 + len / 8);
+                // seL4: name = (const char *)(lookupIPCBuffer(true, thread) + 1);
+                // word 0 is msgInfo, so the name begins at IPC_W_MSG.
+                let w = ipc_buf::read(t, IPC_W_MSG + len / 8);
                 let b = ((w >> ((len % 8) * 8)) & 0xff) as u8;
                 if b == 0 { break; }
                 name[len] = b;
@@ -1231,6 +1241,10 @@ fn decode_tcb_invocation(
                     let sv = crate::arch::sanitise_register(if i < nf { regs::FRAME_REGS[i] as i32 } else { 0 }, v);
                     regs::ctx_set(&mut tt.regs, &mut tt.tls_base, i, sv);
                 }
+                // seL4 invokeTCB_WriteRegisters: pc = getRestartPC(dest);
+                // setNextPC(dest, pc).
+                let pc = tt.regs[regs::FAULT_IP];
+                set_next_pc(&mut tt.regs, pc);
                 tt.regs_valid = true;
             } else {
                 let mut r = object::tcb_regs(tcb_id);
@@ -1242,6 +1256,8 @@ fn decode_tcb_invocation(
                     let sv = crate::arch::sanitise_register(if i < nf { regs::FRAME_REGS[i] as i32 } else { 0 }, v);
                     regs::ctx_set(&mut r, &mut tls, i, sv);
                 }
+                let pc = r[regs::FAULT_IP];
+                set_next_pc(&mut r, pc);
                 object::tcb_set_regs(tcb_id, &r);
                 object::tcb_set_tls_base(tcb_id, tls);
             }
@@ -1269,27 +1285,38 @@ fn decode_tcb_invocation(
             } else {
                 (object::tcb_regs(src_tcb), object::tcb_tls_base(src_tcb))
             };
+            // seL4 invokeTCB_CopyRegisters: transferFrame and transferInteger
+            // are independent flags; both ranges are copied when both are set.
             let nf = regs::FRAME_REGS.len();
             let ntotal = nf + regs::GP_REGS.len();
-            let start = if transfer_frame { 0 } else if transfer_integer { nf } else { ntotal };
-            let end = if transfer_integer { ntotal } else if transfer_frame { nf } else { 0 };
-            let nf = regs::FRAME_REGS.len();
+            let ranges: [(usize, usize); 2] = [
+                if transfer_frame { (0, nf) } else { (0, 0) },
+                if transfer_integer { (nf, ntotal) } else { (nf, nf) },
+            ];
             if target_tid != 0 {
                 let tt = sched::task_mut(target_tid);
-                for i in start..end {
-                    let v = regs::ctx_get(&src_regs, src_tls, i);
-                    let sv = crate::arch::sanitise_register(if i < nf { regs::FRAME_REGS[i] as i32 } else { 0 }, v);
-                    regs::ctx_set(&mut tt.regs, &mut tt.tls_base, i, sv);
+                for &(start, end) in ranges.iter() {
+                    for i in start..end {
+                        let v = regs::ctx_get(&src_regs, src_tls, i);
+                        let sv = crate::arch::sanitise_register(if i < nf { regs::FRAME_REGS[i] as i32 } else { 0 }, v);
+                        regs::ctx_set(&mut tt.regs, &mut tt.tls_base, i, sv);
+                    }
                 }
+                let pc = tt.regs[regs::FAULT_IP];
+                set_next_pc(&mut tt.regs, pc);
                 tt.regs_valid = true;
             } else {
                 let mut r = object::tcb_regs(tcb_id);
                 let mut tls = object::tcb_tls_base(tcb_id);
-                for i in start..end {
-                    let v = regs::ctx_get(&src_regs, src_tls, i);
-                    let sv = crate::arch::sanitise_register(if i < nf { regs::FRAME_REGS[i] as i32 } else { 0 }, v);
-                    regs::ctx_set(&mut r, &mut tls, i, sv);
+                for &(start, end) in ranges.iter() {
+                    for i in start..end {
+                        let v = regs::ctx_get(&src_regs, src_tls, i);
+                        let sv = crate::arch::sanitise_register(if i < nf { regs::FRAME_REGS[i] as i32 } else { 0 }, v);
+                        regs::ctx_set(&mut r, &mut tls, i, sv);
+                    }
                 }
+                let pc = r[regs::FAULT_IP];
+                set_next_pc(&mut r, pc);
                 object::tcb_set_regs(tcb_id, &r);
                 object::tcb_set_tls_base(tcb_id, tls);
             }
@@ -1402,17 +1429,23 @@ fn decode_tcb_invocation(
         INV_TCBSETIPCBUFFER => {
             if length < 1 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
             let buffer_addr = get_arg(tid, 0);
-            let bcap = extra.caps[0];
-            // seL4 checkValidIPCBuffer: Frame cap, not a device frame,
-            // aligned to seL4_IPCBufferSizeBits.
-            if !matches!(bcap.kind, ObjKind::Frame(_)) { return Err(SE_ILLEGAL_OPERATION); }
-            if let ObjKind::Frame(fid) = bcap.kind {
-                if object::frame_is_device(fid) { return Err(SE_ILLEGAL_OPERATION); }
-            }
-            if (buffer_addr & ((1u64 << IPC_BUF_SIZE_BITS) - 1)) != 0 { return Err(SE_ALIGNMENT_ERROR); }
-            let bcap = match cspace::derive_cap_checked(bcap, bcap.rights, None, bcap.id) {
-                Some(c) => c,
-                None => return Err(SE_ILLEGAL_OPERATION),
+            // seL4 decodeSetIPCBuffer: bufferAddr == 0 clears the IPC buffer
+            // (bufferSlot = NULL) and does not derive or check the cap.
+            let bcap = if buffer_addr == 0 {
+                crate::cap::EMPTY_CAP
+            } else {
+                let raw = extra.caps[0];
+                // seL4 checkValidIPCBuffer: Frame cap, not a device frame,
+                // aligned to seL4_IPCBufferSizeBits.
+                if !matches!(raw.kind, ObjKind::Frame(_)) { return Err(SE_ILLEGAL_OPERATION); }
+                if let ObjKind::Frame(fid) = raw.kind {
+                    if object::frame_is_device(fid) { return Err(SE_ILLEGAL_OPERATION); }
+                }
+                if (buffer_addr & ((1u64 << IPC_BUF_SIZE_BITS) - 1)) != 0 { return Err(SE_ALIGNMENT_ERROR); }
+                match cspace::derive_cap_checked(raw, raw.rights, None, raw.id) {
+                    Some(c) => c,
+                    None => return Err(SE_ILLEGAL_OPERATION),
+                }
             };
             object::tcb_set_slot(tcb_id, object::TCB_BUFFER, bcap);
             object::tcb_set_ipcbuf_va(tcb_id, buffer_addr);
@@ -1420,6 +1453,7 @@ fn decode_tcb_invocation(
                 let t = sched::task_mut(target_tid);
                 t.ipcbuf_cap = bcap;
                 t.ipcbuf_va = buffer_addr;
+                t.ipcbuf_phys = 0;
                 if let ObjKind::Frame(fid) = bcap.kind {
                     if let Some(phys) = object::frame_info(fid) {
                         t.ipcbuf_phys = phys + (buffer_addr & 0xfff);
@@ -1596,12 +1630,17 @@ fn decode_tcb_invocation(
         INV_TCBSETTLSBASE => {
             if length < 1 { return Err(SE_TRUNCATED_MESSAGE); }
             let tls = get_arg(tid, 0);
+            // seL4 invokeSetTLSBase: setRegister(thread, TLS_BASE,
+            // sanitiseRegister(TLS_BASE, tls_base, archInfo)); if target is the
+            // current thread force a reschedule so the new TLS base is loaded.
+            let tls = crate::arch::sanitise_register(regs::TLS_BASE, tls);
             if target_tid != 0 {
                 sched::set_tls_base(target_tid, tls);
                 sched::task_mut(target_tid).regs_valid = true;
-                // seL4 invokeSetTLSBase: for the running thread publish the new
-                // TLS base to hardware immediately.
-                if target_tid == tid { crate::arch::set_hw_tls_base(tls); }
+                if target_tid == tid {
+                    crate::arch::set_hw_tls_base(tls);
+                    sched::request_resched();
+                }
             } else {
                 object::tcb_set_tls_base(tcb_id, tls);
             }
@@ -1673,6 +1712,16 @@ fn decode_tcb_invocation(
             return Err(SE_ILLEGAL_OPERATION);
         }
     }
+}
+
+/// seL4 `setNextPC(thread, v)` (arch/<arch>/machine/hardware.c): write the
+/// next-PC slot. seL4 keeps NextIP as a separate virtual register that the
+/// return path loads; easyos's TrapFrame has a single PC word (FaultIP slot),
+/// which is also the return PC, so setting NextIP = getRestartPC(thread)
+/// leaves that PC unchanged (seL4 uses it to make sure a resumed thread
+/// re-executes the faulting/syscall instruction rather than skipping it).
+fn set_next_pc(regs: &mut [u64; crate::arch::TRAP_WORDS], v: u64) {
+    regs[regs::FAULT_IP] = v;
 }
 
 fn valid_fault_handler(cap: &Cap) -> bool {

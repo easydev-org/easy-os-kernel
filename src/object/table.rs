@@ -186,15 +186,61 @@ pub(crate) const DEAD: Entry = Entry {
     vs_gen: 0, vs_pcid: 0, vs_tlbbitmap: 0,
 };
 
-pub(crate) static OBJS: SyncCell<Option<alloc::vec::Vec<Entry>>> = SyncCell::new(None);
+/// Paged/chunked object table (seL4 keeps objects inside untyped memory; the
+/// kernel-side bookkeeping table must not require a single multi-MiB
+/// contiguous kernel-heap block to grow — issue #31). Each slot is an
+/// individually heap-allocated `Entry` (small pooled size class), and only the
+/// compact `Vec<*mut Entry>` index grows. Growth failures are reported as
+/// `None` (NotEnoughMemory) instead of aborting the kernel.
+pub(crate) struct ObjTable {
+    slots: alloc::vec::Vec<*mut Entry>,
+}
+
+impl ObjTable {
+    const fn new() -> Self { ObjTable { slots: alloc::vec::Vec::new() } }
+    /// Free all per-slot entries (kernel shutdown/tests only).
+    #[allow(dead_code)]
+    pub(crate) fn clear(&mut self) {
+        let layout = core::alloc::Layout::new::<Entry>();
+        for p in self.slots.drain(..) {
+            unsafe { alloc::alloc::dealloc(p as *mut u8, layout); }
+        }
+    }
+    #[inline]
+    pub(crate) fn len(&self) -> usize { self.slots.len() }
+    #[inline]
+    fn grow_one(&mut self) -> bool {
+        if self.slots.try_reserve(1).is_err() { return false; }
+        let layout = core::alloc::Layout::new::<Entry>();
+        let p = unsafe { alloc::alloc::alloc(layout) as *mut Entry };
+        if p.is_null() { return false; }
+        unsafe { core::ptr::write(p, DEAD); }
+        self.slots.push(p);
+        true
+    }
+}
+
+impl core::ops::Index<usize> for ObjTable {
+    type Output = Entry;
+    #[inline]
+    fn index(&self, i: usize) -> &Entry {
+        unsafe { &*self.slots[i] }
+    }
+}
+impl core::ops::IndexMut<usize> for ObjTable {
+    #[inline]
+    fn index_mut(&mut self, i: usize) -> &mut Entry {
+        unsafe { &mut *self.slots[i] }
+    }
+}
+
+pub(crate) static OBJS: SyncCell<Option<ObjTable>> = SyncCell::new(None);
 
 #[inline]
-pub(crate) fn objs() -> &'static mut alloc::vec::Vec<Entry> {
+pub(crate) fn objs() -> &'static mut ObjTable {
     unsafe {
         if (*OBJS.get()).is_none() {
-            let mut v = alloc::vec::Vec::with_capacity(MAX_OBJ);
-            for _ in 0..MAX_OBJ { v.push(DEAD); }
-            *OBJS.get() = Some(v);
+            *OBJS.get() = Some(ObjTable::new());
         }
         (*OBJS.get()).as_mut().unwrap()
     }
@@ -206,8 +252,21 @@ pub(crate) static OBJ_HINT: SyncCell<usize> = SyncCell::new(0);
 pub(crate) fn reserve_one_obj() {
     let len = objs().len();
     if unsafe { *LIVE_OBJS.get() } >= len {
-        let n = len * 2;
+        let n = if len == 0 { MAX_OBJ } else { len * 2 };
         reserve_objs(n.max(MAX_OBJ));
+    }
+}
+
+/// Allocate a free object slot, growing the paged table by one entry when
+/// full. Returns None on allocation failure (seL4 NotEnoughMemory) instead of
+/// aborting the kernel (issue #31).
+pub(crate) fn alloc_obj_slot() -> Option<usize> {
+    loop {
+        for i in FreeObjSlots::new() {
+            if !(*objs())[i].live { return Some(i); }
+        }
+        let v = objs();
+        if !v.grow_one() { return None; }
     }
 }
 
@@ -249,10 +308,8 @@ impl Iterator for FreeObjSlots {
 
 pub(crate) fn reserve_objs(n: usize) {
     let v = objs();
-    if v.len() < n {
-        let mut newlen = v.len().max(MAX_OBJ);
-        while newlen < n { newlen *= 2; }
-        v.resize(newlen, DEAD);
+    while v.len() < n {
+        if !v.grow_one() { break; }
     }
 }
 
@@ -272,16 +329,11 @@ fn new_entry(ty: ObjType) -> Entry {
 }
 
 fn alloc_slot(ty: ObjType, mut init: impl FnMut(&mut Entry)) -> Option<u64> {
-    reserve_one_obj();
-    for i in FreeObjSlots::new() {
-        if !(*objs())[i].live {
-            let mut e = new_entry(ty);
-            init(&mut e);
-            (*objs())[i] = e;
-            return Some(OBJ_ID_BASE + (i as u64) + 1);
-        }
-    }
-    None
+    let i = alloc_obj_slot()?;
+    let mut e = new_entry(ty);
+    init(&mut e);
+    (*objs())[i] = e;
+    Some(OBJ_ID_BASE + (i as u64) + 1)
 }
 
 /// Create a Frame object backed by an already-owned physical page `pa`
@@ -444,8 +496,12 @@ pub(crate) fn idx(id: u64) -> Option<usize> {
     if i < objs().len() { Some(i) } else { None }
 }
 
-pub fn owned_frame_ranges() -> alloc::vec::Vec<(u64, u64)> {
-    let mut v: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+/// Allocation-free check: is physical frame `frame` owned by a live Frame or
+/// Untyped object (so a dying VSpace must not free it to the PMM)? Replaces
+/// `owned_frame_ranges()`'s heap Vec, which was allocated on every VSpace
+/// destroy and fragmented the kernel heap under a desktop workload (issue #31).
+pub fn frame_is_owned(frame: u64) -> bool {
+    let f = frame & !0xfff;
     for i in 0..objs().len() {
         let e = &(*objs())[i];
         if !e.live || e.frame == 0 || e.is_device { continue; }
@@ -453,24 +509,16 @@ pub fn owned_frame_ranges() -> alloc::vec::Vec<(u64, u64)> {
             ObjType::Frame => {
                 let sz = if e.frame_size != 0 { e.frame_size } else { FRAME_SIZE_SMALL };
                 let b = e.frame & !0xfff;
-                v.push((b, b + sz));
+                if f >= b && f < b.saturating_add(sz) { return true; }
             }
             ObjType::Untyped => {
                 let b = e.frame & !0xfff;
-                if e.mmio_len != 0 { v.push((b, b + e.mmio_len)); }
+                if e.mmio_len != 0 && f >= b && f < b.saturating_add(e.mmio_len) { return true; }
             }
             _ => {}
         }
     }
-    v.sort_unstable();
-    let mut out: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
-    for (b, e) in v {
-        if let Some(last) = out.last_mut() {
-            if b <= last.1 { if e > last.1 { last.1 = e; } continue; }
-        }
-        out.push((b, e));
-    }
-    out
+    false
 }
 
 #[inline]

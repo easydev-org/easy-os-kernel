@@ -105,19 +105,12 @@ pub fn forget_pagetable_page(pa: u64) {
 /// page (destroying it will not free the frame; the VSpace still owns it).
 pub fn create_pagetable_borrowed(pa: u64, level: u64) -> Option<u64> {
     if pa == 0 || level > 3 { return None; }
-     {
-        reserve_one_obj();
-        for i in FreeObjSlots::new() {
-            if !(*objs())[i].live {
-                let mut e = DEAD;
-                e.live = true; e.ty = ObjType::PageTable; e.frame = pa;
-                e.frame_size = 0x100 | (level & 0x7);
-                (*objs())[i] = e;
-                return Some(OBJ_ID_BASE + (i as u64) + 1);
-            }
-        }
-    }
-    None
+    let i = alloc_obj_slot()?;
+    let mut e = DEAD;
+    e.live = true; e.ty = ObjType::PageTable; e.frame = pa;
+    e.frame_size = 0x100 | (level & 0x7);
+    (*objs())[i] = e;
+    Some(OBJ_ID_BASE + (i as u64) + 1)
 }
 
 /// Mark a PageTable object as borrowed (the VSpace owns its page now, so
