@@ -196,9 +196,11 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   `Entry` no longer carries copies of Endpoint/Notification/Reply/
   SchedContext state, the notification bound TCB (seL4 `ntfnBoundTCB`) or the
   VCPU bound TCB: those all resolve from the object's own untyped memory /
-  VCPU state. Remaining: `Entry` bookkeeping itself (live/type/frame/
-  untyped-ownership fields) is one kernel-untyped region rather than
-  per-object in-untyped storage.
+  VCPU state. IRQ handler state (line ownership, bound notification, IOAPIC
+  pin / MSI routing, trigger mode) is the kernel-global IRQ table, matching
+  seL4 `x86KSIRQState[]`/`intStateIRQTable`, not `Entry` fields. Remaining:
+  `Entry` bookkeeping itself (live/type/frame/untyped-ownership fields) is
+  one kernel-untyped region rather than per-object in-untyped storage.
 - (removed) `easyos_payload` / `EASY_BOOTINFO_PAYLOAD` boot chunk (seL4-legal extra
   BootInfo chunk, platform extension).
 - x86 VMM nested-KVM compatibility heuristics (guest MSR shadows, EFER/IA32e
