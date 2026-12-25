@@ -278,7 +278,9 @@ accounting, per-core VMXON with reference counting on x86.
   (isMapped, mappedASID, mappedAddress, level, IOASID) lives in the
   capability only, as in seL4; finalising the last cap detaches the mapping
   from those capability fields (`Arch_finaliseCap`). IRQ handler state
-  mirrors seL4's kernel-global IRQ state table.
+  (line ownership, bound notification, IOAPIC pin / MSI routing, trigger
+  mode) lives in the kernel-global IRQ table mirroring seL4
+  `x86KSIRQState[]`/`intStateIRQTable`.
 - **Object table / object pointers**: object ids are the identity-mapped
   address of the object's table entry (`&Entry as u64`, seL4 object-pointer
   model); a capability payload carries that pointer and the object table
