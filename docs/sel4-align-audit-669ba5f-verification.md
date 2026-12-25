@@ -354,3 +354,24 @@ Kernel main `4ea965df` (with `39c95ff1`, `721d4054`, `581c6c0d`, `847450db`,
 Remaining for full convergence: global `Task` table as a minimal scheduler
 cache only (currently still holds duplicated state), and removal of the
 global `ObjTable`/`OBJS` side table so object ids become object pointers.
+
+## Update: object pointers + TCB object authority (2026-12-25, 0f1b5caf)
+
+- **Object ids = Entry addresses** (`obj_id_at(i) = &Entry as u64`): the
+  capability payload carries the object pointer as in seL4; `ObjTable` has
+  an open-addressing page-frame -> slab map so `idx()` resolves pointer ->
+  slot in O(1).
+- **TCB object authority**: user register context (`TcbObjectState.regs`),
+  TLS base, FPU state, IPC buffer VA/physical address, and the embedded
+  CNode capabilities (CTable/VTable/Buffer/FaultHandler/TimeoutHandler) are
+  authoritative in the TCB object; the scheduler `Task` is a mirror cache
+  (tcb_set_* mirror into the bound Task). `Task.fpu` removed; `Task` is
+  704 bytes (from 1728 at the start of the convergence).
+- **TcbObjectState placement**: `TcbObjectState` (1472 B x86 / 1152 B
+  aarch64 / 832 B riscv) sits right after the embedded `cte_t[16]` array
+  (512 B); compile-time asserts guarantee it fits inside `1 << TCB_BITS`
+  and does not overlap the embedded CTEs (fixes an aarch64 overflow at
+  TCB_OFFSET).
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
