@@ -140,21 +140,6 @@ pub fn init_asid_pool_memory(base: u64, _base_asid: u64) {
     unsafe { core::ptr::write_bytes(base as *mut u8, 0, 1usize << crate::abi::ASID_POOL_BITS); }
 }
 
-/// Frame object state: frame size + device attribute (seL4 keeps the frame's
-/// page size in the frame capability and the backing page as the object's
-/// untyped memory; `refs` is no longer tracked because mapping state lives in
-/// the capabilities, as in seL4).
-#[derive(Clone, Copy)]
-pub(crate) struct FrameState {
-    /// Frame size (4 KiB / 2 MiB / 1 GiB), PageTable level (+0x100 borrowed)
-    /// or VCPU/SC object size: fits in 32 bits.
-    pub(crate) size: u32,
-    pub(crate) device: bool,
-}
-impl FrameState {
-    pub(crate) const fn new() -> Self { FrameState { size: 0, device: false } }
-}
-
 /// PageTable / EPT / IOPageTable mapping metadata lives in the capability
 /// (`page_table_cap`, `ept_*_cap`, `io_page_table_cap`: isMapped, mappedASID,
 /// mappedAddress, level, IOASID), exactly as in seL4. The object keeps only
@@ -170,18 +155,20 @@ pub(crate) struct Entry {
     /// page, TCB object base, Endpoint/Notification/Reply/SC/ASID-pool object
     /// base. (seL4: the object address itself.)
     pub(crate) frame: u64,
-    /// Object length / second scalar: Untyped region size, IoPort last port,
-    /// SchedContext object size; 0 otherwise.
+    /// Object length / second scalar: Frame size, Untyped region size, IoPort
+    /// last port, SchedContext object size, PageTable level (bit 0x100 =
+    /// borrowed), Vcpu object size, CNode radix; 0 otherwise.
     pub(crate) mmio_len: u64,
     pub(crate) from_untyped: bool,
-    pub(crate) fr: FrameState,
+    /// Frame/Untyped carved from a device (MMIO) untyped.
+    pub(crate) device: bool,
     pub(crate) cnode: crate::cap::CapTable,
     /// Slot index of this Entry in the object directory (validated by the
     /// directory pointer equality in `idx`). For TCB objects the Entry lives
     /// in the TCB object's own untyped memory; for other objects in the
     /// kernel Entry pool.
     pub(crate) slot: u32,
-    pub(crate) _pad: [u8; 16],
+    pub(crate) _pad: [u8; 20],
 }
 
 /// Fault record stored in a TCB (seL4 `seL4_Fault_t` + lookup failure).
@@ -210,9 +197,9 @@ impl FaultInfo {
 const _: () = assert!(core::mem::size_of::<Entry>() == 64);
 pub(crate) const DEAD: Entry = Entry {
     live: false, ty: ObjType::Endpoint, frame: 0, mmio_len: 0,
-    from_untyped: false,
-    fr: FrameState::new(), cnode: crate::cap::CapTable::new(), slot: u32::MAX,
-    _pad: [0u8; 16],
+    from_untyped: false, device: false,
+    cnode: crate::cap::CapTable::new(), slot: u32::MAX,
+    _pad: [0u8; 20],
 };
 
 /// Offset of the bookkeeping `Entry` record inside a VSpace root page: the
@@ -528,7 +515,7 @@ pub fn create_frame_at(pa: u64, size: u64, from_untyped: bool) -> Option<u64> {
     let _bkl = crate::sync::BKL.lock();
     alloc_slot(ObjType::Frame, |e| {
         e.frame = pa;
-        e.fr.size = size as u32;
+        e.mmio_len = size;
         e.from_untyped = from_untyped;
     })
 }
@@ -539,7 +526,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
         ObjType::Frame => {
             let f = pmm::alloc_frame()?;
             unsafe { core::ptr::write_bytes(f as *mut u8, 0, pmm::FRAME_SIZE) };
-            let id = alloc_slot(ObjType::Frame, |e| { e.frame = f; e.fr.size = 4096; });
+            let id = alloc_slot(ObjType::Frame, |e| { e.frame = f; e.mmio_len = 4096; });
             if id.is_none() { pmm::free_frame(f); }
             id
         }
@@ -548,7 +535,6 @@ pub fn create(ty: ObjType) -> Option<u64> {
             let i = alloc_obj_slot()?;
             let mut e = new_entry(ObjType::VSpace);
             e.frame = root;
-            e.fr.size = 4096;
             if !place_object_entry(i, e, root + VSPACE_ENTRY_OFF as u64) {
                 free_obj_slot(i);
                 return None;
@@ -574,7 +560,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
         }
         ObjType::PageTable => {
             let frame = crate::pagetable::alloc_table_frame()?;
-            let id = alloc_slot(ObjType::PageTable, |e| { e.frame = frame; e.fr.size = 4096; });
+            let id = alloc_slot(ObjType::PageTable, |e| { e.frame = frame; e.mmio_len = 3; });
             if id.is_none() { pmm::free_frame(frame); }
             id
         }
@@ -621,7 +607,6 @@ pub fn create_vspace_for_root(root: u64) -> Option<u64> {
     let i = alloc_obj_slot()?;
     let mut e = new_entry(ObjType::VSpace);
     e.frame = root;
-    e.fr.size = 4096;
     if !place_object_entry(i, e, root + VSPACE_ENTRY_OFF as u64) {
         free_obj_slot(i);
         return None;
@@ -880,7 +865,7 @@ pub fn object_extent(id: u64) -> Option<(u64, u64)> {
     if !e.live { return None; }
     let size = match e.ty {
         ObjType::Untyped => e.mmio_len,
-        ObjType::Frame => { let sz = if e.fr.size == 0 { FRAME_SIZE_SMALL } else { e.fr.size as u64 }; sz }
+        ObjType::Frame => { if e.mmio_len == 0 { FRAME_SIZE_SMALL } else { e.mmio_len } }
         ObjType::Tcb => 1u64 << crate::abi::TCB_BITS,
         ObjType::Endpoint => 1u64 << crate::abi::ENDPOINT_BITS,
         ObjType::Notification => 1u64 << crate::abi::NOTIFICATION_BITS,
@@ -891,7 +876,7 @@ pub fn object_extent(id: u64) -> Option<(u64, u64)> {
         ObjType::VSpace => 4096,
         ObjType::PageTable | ObjType::EptPml4 | ObjType::EptPdpt | ObjType::EptPd
         | ObjType::EptPt | ObjType::IoPageTable => 4096,
-        ObjType::Vcpu => if e.fr.size != 0 { e.fr.size as u64 } else { 4096 },
+        ObjType::Vcpu => if e.mmio_len != 0 { e.mmio_len } else { 4096 },
         _ => 4096,
     };
     if e.frame == 0 { return None; }
@@ -906,10 +891,10 @@ pub fn frame_is_owned(frame: u64) -> bool {
     let f = frame & !0xfff;
     for i in 0..objs().len() {
         let e = &(*objs())[i];
-        if !e.live || e.frame == 0 || e.fr.device { continue; }
+        if !e.live || e.frame == 0 || e.device { continue; }
         match e.ty {
             ObjType::Frame => {
-                let sz = if e.fr.size != 0 { e.fr.size as u64 } else { FRAME_SIZE_SMALL };
+                let sz = if e.mmio_len != 0 { e.mmio_len } else { FRAME_SIZE_SMALL };
                 let b = e.frame & !0xfff;
                 if f >= b && f < b.saturating_add(sz) { return true; }
             }
@@ -943,8 +928,8 @@ pub fn is_device_frame(frame: u64) -> bool {
     for i in 0..objs().len() {
         let e = &(*objs())[i];
         if !e.live { continue; }
-        if e.ty == ObjType::Frame && e.fr.device && (e.frame & !0xfff) == f { return true; }
-        if e.ty == ObjType::Untyped && e.fr.device && f >= e.frame && f < e.frame + e.mmio_len { return true; }
+        if e.ty == ObjType::Frame && e.device && (e.frame & !0xfff) == f { return true; }
+        if e.ty == ObjType::Untyped && e.device && f >= e.frame && f < e.frame + e.mmio_len { return true; }
     }
     false
 }

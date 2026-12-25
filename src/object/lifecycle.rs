@@ -177,8 +177,8 @@ pub fn destroy(id: u64) -> usize {
     let (frame, ty, region_len, from_untyped, vspace_root, _dead_refs, dead_fsize, is_dev) = {
         if !(*objs())[i].live { return 0; }
         let dr = 0u32;
-        let dfs = (*objs())[i].fr.size as u64;
-        let is_dev = (*objs())[i].fr.device;
+        let dfs = (*objs())[i].mmio_len;
+        let is_dev = (*objs())[i].device;
         // seL4 deleteASID: return the VSpace's ASID to its pool while the
         // object entry is still live (before free_obj_slot).
         if (*objs())[i].ty == ObjType::VSpace {
@@ -367,7 +367,6 @@ pub fn destroy(id: u64) -> usize {
         if t != ObjType::PageTable { free_obj_slot(i); }
         if t != ObjType::PageTable {
             (*objs())[i].frame = 0;
-            (*objs())[i].fr.size = (0) as u32;
         }
         (f, t, rl, fu, vr, dr, dfs, is_dev)
     };
@@ -402,7 +401,6 @@ pub fn destroy(id: u64) -> usize {
             pmm::free_meta_or_frame(frame);
         }
         (*objs())[i].frame = 0;
-        (*objs())[i].fr.size = (0) as u32;
         free_obj_slot(i);
         return crate::sched::revoke_object_everywhere(id);
     }

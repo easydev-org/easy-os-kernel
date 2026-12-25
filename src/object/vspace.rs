@@ -339,7 +339,7 @@ pub fn frame_id_by_phys(phys: u64) -> Option<u64> {
         for i in 0..objs().len() {
             let e = &(*objs())[i];
             if e.live && e.ty == ObjType::Frame && e.frame != 0 {
-                let sz = if e.fr.size == 0 { FRAME_SIZE_SMALL } else { e.fr.size as u64 };
+                let sz = if e.mmio_len == 0 { FRAME_SIZE_SMALL } else { e.mmio_len };
                 if f >= e.frame && f < e.frame + sz {
                     return Some(crate::object::obj_id_at(i));
                 }
