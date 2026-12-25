@@ -383,3 +383,12 @@ pub(crate) fn bump_frame_refs(frame_id: u64, delta: i32) {
     }
 }
 
+
+/// True if `id` names a live VSpace object (used to decode riscv root caps,
+/// where the root is a page_table_cap).
+pub fn is_vspace_id(id: u64) -> bool {
+    match idx(id) {
+        Some(i) => (*objs())[i].live && (*objs())[i].ty == ObjType::VSpace,
+        None => false,
+    }
+}

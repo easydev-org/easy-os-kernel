@@ -239,4 +239,33 @@ pub(crate) unsafe fn run() {
         let e = retype(batch_ut, OT_ENDPOINT, 4, 1);
         check(!is_err(e), "cap_untyped_batch_reuse_after_revoke");
     }
+
+    // issue #32: a legal radix-18 CNode (2^18 slots) must be carved entirely
+    // from its untyped region (2^(18+SlotBits) = 8 MiB) with no additional
+    // kernel-heap table; a following object retype must still succeed.
+    let big_parent = boot_untyped();
+    let big_child = retype(big_parent, OT_UNTYPED, 23, 1); // 8 MiB region
+    check(!is_err(big_child), "cap_bigcnode_untyped");
+    if !is_err(big_child) {
+        let big_cnode = retype(big_child, OT_CAP_TABLE, 18, 1);
+        check(!is_err(big_cnode), "cap_bigcnode_retype_radix18");
+        // A second untyped child inside the big untyped must still retype:
+        // proves the CNode table writes stayed inside its own 8 MiB object.
+        let e2 = retype(big_parent, OT_ENDPOINT, 4, 64);
+        check(!is_err(e2), "cap_bigcnode_followup_retype");
+        if !is_err(big_cnode) {
+            // Copy an endpoint cap into slot 262143 (last slot of the 2^18 CNode).
+            let last_slot = (1u64 << 18) - 1;
+            let ep3 = make_endpoint();
+            check(!is_err(ep3), "cap_bigcnode_ep");
+            if !is_err(ep3) {
+                let r = invoke_caps(big_cnode, INV_CNODECOPY,
+                    &[last_slot, 18, ep3, ROOT_DEPTH, R_SEND], &[SELF_CNODE]);
+                check(r == 0, "cap_bigcnode_copy_last_slot");
+                let r = invoke_caps(SELF_CNODE, INV_CNODECOPY,
+                    &[free_slot_from(64), 0, last_slot, 18, R_SEND], &[big_cnode]);
+                let _ = r;
+            }
+        }
+    }
 }

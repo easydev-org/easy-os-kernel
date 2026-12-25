@@ -90,7 +90,7 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             // that is still Runnable afterwards is set to Restart.
             if object::sc_live(sc) && t.sc_period != 0 {
                 let cap = t.timeout_cap;
-                if let ObjKind::Endpoint(_) = cap.kind {
+                if let ObjKind::Endpoint(_) = cap.kind() {
                     if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
                         let badge = object::sc_badge(t.sc_obj);
                         timeout_fault_pub(tid, badge);
@@ -124,7 +124,7 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
         }
         SYS_DEBUG_CAP_IDENTIFY => {
             let out = match cspace::lookup_cap(tid, cptr) {
-                Ok((cap, _)) => cap_type_word(cap.kind),
+                Ok((cap, _)) => cap_type_word(cap.kind()),
                 Err(_) => 0,
             };
             let t = sched::task_mut(tid);
@@ -136,7 +136,7 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
                 Ok((cap, _)) => cap,
                 Err(_) => { crate::arch::arch_halt(); }
             };
-            let id = match cap.kind {
+            let id = match cap.kind() {
                 ObjKind::Tcb(id) => id,
                 _ => { crate::arch::arch_halt(); }
             };
@@ -157,7 +157,7 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
                 Ok((cap, _)) => cap,
                 Err(_) => { crate::arch::arch_halt(); }
             };
-            let id = match cap.kind {
+            let id = match cap.kind() {
                 ObjKind::Tcb(id) => id,
                 _ => { crate::arch::arch_halt(); }
             };
@@ -421,14 +421,14 @@ fn handle_fault(tid: usize) {
         let sc = t.sc_obj;
         (t.fault_cap, sc != 0 && object::sc_live(sc))
     };
-    if let ObjKind::Endpoint(ep_id) = cap.kind {
+    if let ObjKind::Endpoint(ep_id) = cap.kind() {
         if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
             // seL4 sendFaultIPC: sendIPC(true, /*do_call=*/false, badge,
             // canGrant, canGrantReply, canDonate, ...). The faulted thread
             // still blocks in BlockedOnReply because its fault is non-null;
             // do_call=false avoids the Call-specific path (A31).
             sched::task_mut(tid).faulting = true;
-            sched::send_ipc(true, false, cap.badge, cap.can_grant(), cap.can_grant_reply(),
+            sched::send_ipc(true, false, cap.badge(), cap.can_grant(), cap.can_grant_reply(),
                             can_donate, tid, ep_id);
             return;
         }
@@ -513,7 +513,7 @@ fn handle_recv(tid: usize, is_blocking: bool, can_reply: bool) {
             return;
         }
     };
-    match cap.kind {
+    match cap.kind() {
         ObjKind::Endpoint(ep_id) => {
             if !cap.can_receive() {
                 let t = sched::task_mut(tid);
@@ -527,7 +527,7 @@ fn handle_recv(tid: usize, is_blocking: bool, can_reply: bool) {
                 let rcptr = regs::get(&sched::task_ref(tid).regs, regs::REPLY_REG);
                 match cspace::lookup_cap(tid, rcptr) {
                     Ok((rcap, _)) => {
-                        if let ObjKind::Reply(rid) = rcap.kind { reply_obj = rid; }
+                        if let ObjKind::Reply(rid) = rcap.kind() { reply_obj = rid; }
                         else {
                             let t = sched::task_mut(tid);
                             t.fault = object::FaultInfo { ty: FAULT_CAP, addr: rcptr, in_receive_phase: true, ..object::FaultInfo::null() };
@@ -575,7 +575,7 @@ fn decode_invocation(
 ) -> Result<(), u64> {
     let tid = a.tid;
     let is_call = a.is_call;
-    match cap.kind {
+    match cap.kind() {
         ObjKind::Empty => {
             error::set_invalid_capability(0);
             Err(SE_INVALID_CAPABILITY)
@@ -585,7 +585,7 @@ fn decode_invocation(
                 error::set_invalid_capability(0);
                 return Err(SE_INVALID_CAPABILITY);
             }
-            sched::send_ipc(is_blocking, is_call, cap.badge, cap.can_grant(), cap.can_grant_reply(),
+            sched::send_ipc(is_blocking, is_call, cap.badge(), cap.can_grant(), cap.can_grant_reply(),
                             can_donate, tid, ep_id);
             Ok(())
         }
@@ -594,7 +594,7 @@ fn decode_invocation(
                 error::set_invalid_capability(0);
                 return Err(SE_INVALID_CAPABILITY);
             }
-            object::notify_signal(ntfn_id, cap.badge);
+            object::notify_signal(ntfn_id, cap.badge());
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             if is_call { sched::reply_from_kernel_success_empty(tid); }
             Ok(())
@@ -728,14 +728,14 @@ fn decode_untyped_invocation(
         let s = cspace::lookup_target_slot(tid, root_cap, node_index, node_depth)?;
         s.cap(tid)
     };
-    let node_id = match node_cap.kind {
+    let node_id = match node_cap.kind() {
         ObjKind::CNode(id) => id,
         _ => {
             error::set_failed_lookup(false, error::LookupFault::missing_capability(node_depth));
             return Err(SE_FAILED_LOOKUP);
         }
     };
-    let node_radix = node_cap.radix as u64;
+    let node_radix = node_cap.radix() as u64;
     let node_size = 1u64 << node_radix;
     if node_offset > node_size - 1 {
         error::set_range_error(0, node_size - 1);
@@ -756,12 +756,12 @@ fn decode_untyped_invocation(
             if !ct.is_empty(i as usize) { return Err(SE_DELETE_FIRST); }
         }
     }
-    let untyped_id = match cap.kind { ObjKind::Untyped(id) => id, _ => return Err(SE_INVALID_CAPABILITY) };
+    let untyped_id = match cap.kind() { ObjKind::Untyped(id) => id, _ => return Err(SE_INVALID_CAPABILITY) };
     let (base, len) = object::untyped_info(untyped_id).ok_or(SE_INVALID_CAPABILITY)?;
-    let device = cap.is_device;
-    let block_size = cap.block_size as u32;
+    let device = cap.is_device();
+    let block_size = cap.block_size() as u32;
     let has_children = object::untyped_has_children(untyped_id);
-    let prev_free = cap.free_index;
+    let prev_free = cap.free_index();
     let reset = !has_children;
     let free_index = if reset { 0 } else { prev_free };
     let untyped_free = (1u64 << block_size).saturating_sub(free_index);
@@ -817,33 +817,31 @@ fn decode_untyped_invocation(
         }
         let (oid, kind) = match object::retype_one(new_type, addr, user_obj_size, device) {
             Some(v) => v,
-            None => return Err(SE_NOT_ENOUGH_MEMORY),
+            None => {
+                let left = (1u64 << block_size).saturating_sub(cur);
+                error::set_not_enough_memory(left);
+                return Err(SE_NOT_ENOUGH_MEMORY);
+            }
         };
         object::untyped_add_child(untyped_id, oid);
-        let mut new_cap = Cap::new(kind, Rights::ALL, 0);
-        if let ObjKind::SchedContext(_, ref mut sz) = new_cap.kind { *sz = user_obj_size as u32; }
-        if let ObjKind::Untyped(_) = new_cap.kind {
-            new_cap.block_size = user_obj_size as u8;
-            new_cap.free_index = 0;
-            new_cap.is_device = device;
-        }
-        if let ObjKind::CNode(_) = new_cap.kind {
-            new_cap.radix = user_obj_size as u8;
-            new_cap.guard = 0;
-            new_cap.guard_size = 0;
-        }
-        new_cap.parent_id = cap.id;
+        let new_cap = Cap::from_kind(kind);
+        let new_cap = match new_cap.cap_type() {
+            crate::cap::captype::SCHED_CONTEXT => new_cap.sched_context_set_size_bits(user_obj_size as u8),
+            crate::cap::captype::UNTYPED => new_cap.set_block_size_device(user_obj_size as u8, device),
+            crate::cap::captype::CNODE => new_cap.set_radix_guard_size(user_obj_size as u8, 0, 0),
+            _ => new_cap,
+        };
         let dest = cspace::SlotRef { cnode_id: node_id, index: (node_offset + i) as usize };
-        if !dest.is_empty(tid) || !dest.set(tid, new_cap) {
+        let mdb = crate::cap::MdbNode::new(0, true, true, 0);
+        if !dest.is_empty(tid) || !insert_cap_with_mdb(tid, dest, new_cap, mdb) {
             let _ = object::destroy(oid);
             return Err(SE_DELETE_FIRST);
         }
         cur += obj_size_bytes;
     }
     // Update the untyped capability's free index in the invoking slot.
-    let mut uc = cap;
-    uc.free_index = cur;
-    slot.set(tid, uc);
+    let uc = cap.set_free_index(cur);
+    cspace::cte_set_cap(tid, slot, uc);
     if !has_children {
         // Register the original untyped as parent for future revocations.
         let _ = untyped_id;
@@ -874,12 +872,12 @@ fn decode_cnode_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
             // carved from this untyped and reset its free index so the whole
             // region can be retyped again (cteRevoke on an untyped finalises
             // the descendants via resetUntypedCap).
-            if let ObjKind::Untyped(uid) = c.kind {
+            if let ObjKind::Untyped(uid) = c.kind() {
                 // seL4 cteRevoke on untyped: delete descendant objects/caps
                 // only. Do NOT reset freeIndex/page bits here — seL4 resets
                 // the untyped lazily in resetUntypedCap on the next Retype
                 // (when the cap has no children).
-                let _ = object::revoke_cap_subtree(c.id);
+                let _ = object::revoke_cap_subtree(tid, dest_slot);
                 let _ = object::untyped_revoke(uid);
                 object::untyped_reset_children(uid);
             } else {
@@ -887,7 +885,7 @@ fn decode_cnode_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
                 // the derivation subtree, any object whose last capability was
                 // removed is finalised immediately (frames freed, waiters
                 // cancelled, TCBs prepared).
-                let _ = object::revoke_and_finalise(c.id);
+                let _ = object::revoke_and_finalise(tid, dest_slot);
             }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
@@ -906,11 +904,11 @@ fn decode_cnode_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
             let c = dest_slot.cap(tid);
             // seL4 hasCancelSendRights: Endpoint cap with Send+Receive+Grant+
             // GrantReply rights; anything else is IllegalOperation.
-            if let ObjKind::Endpoint(ep_id) = c.kind {
+            if let ObjKind::Endpoint(ep_id) = c.kind() {
                 if !(c.can_send() && c.can_receive() && c.can_grant() && c.can_grant_reply()) {
                     return Err(SE_ILLEGAL_OPERATION);
                 }
-                if c.badge != 0 { sched::cancel_badged_sends(ep_id, c.badge); }
+                if c.badge() != 0 { sched::cancel_badged_sends(ep_id, c.badge()); }
                 sched::task_mut(tid).state = sched::ST_RUNNABLE;
                 complete_invocation_success(tid, a.is_call);
                 Ok(())
@@ -939,11 +937,11 @@ fn decode_cnode_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
                     let masked = cspace::mask_cap_rights(rights, src_cap);
                     // seL4 deriveCap: a zombie source yields a null cap ->
                     // IllegalOperation.
-                    if matches!(masked.kind, ObjKind::Zombie(_)) { return Err(SE_ILLEGAL_OPERATION); }
-                    new_cap = match cspace::derive_cap_checked(masked, masked.rights, None, src_cap.id) {
+                    if matches!(masked.kind(), ObjKind::Zombie(_)) { return Err(SE_ILLEGAL_OPERATION); }
+                    new_cap = match cspace::derive_cap_checked(masked, tid, src_slot) {
                         Some(c) => c,
                         None => {
-                            if matches!(src_cap.kind, ObjKind::Untyped(_)) {
+                            if matches!(src_cap.kind(), ObjKind::Untyped(_)) {
                                 error::set_revoke_first(0);
                                 return Err(SE_REVOKE_FIRST);
                             }
@@ -958,10 +956,10 @@ fn decode_cnode_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
                     let masked = cspace::mask_cap_rights(rights, src_cap);
                     let updated = cspace::update_cap_data(false, badge, masked);
                     if updated.is_null() { return Err(SE_ILLEGAL_OPERATION); }
-                    new_cap = match cspace::derive_cap_checked(updated, updated.rights, None, src_cap.id) {
+                    new_cap = match cspace::derive_cap_checked(updated, tid, src_slot) {
                         Some(c) => c,
                         None => {
-                            if matches!(src_cap.kind, ObjKind::Untyped(_)) {
+                            if matches!(src_cap.kind(), ObjKind::Untyped(_)) {
                                 error::set_revoke_first(0);
                                 return Err(SE_REVOKE_FIRST);
                             }
@@ -980,20 +978,20 @@ fn decode_cnode_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
             }
             if new_cap.is_null() { return Err(SE_ILLEGAL_OPERATION); }
             if is_move {
-                let _ = src_slot.take(tid);
-                dest_slot.set(tid, new_cap);
+                cspace::cte_move(tid, new_cap, src_slot, dest_slot);
             } else {
-                dest_slot.set(tid, new_cap);
+                cspace::cte_insert(tid, new_cap, src_slot, dest_slot);
                 // seL4 cteInsert -> setUntypedCapAsFull: copying/minting an
                 // untyped cap of the same region and block size marks the
                 // source cap full so the parent cannot be retyped over it.
-                if let (ObjKind::Untyped(sid), ObjKind::Untyped(did)) = (src_cap.kind, new_cap.kind) {
-                    if sid == did && src_cap.block_size == new_cap.block_size {
-                        let mut sc = src_slot.cap(tid);
-                        if let ObjKind::Untyped(_) = sc.kind {
-                            sc.free_index = 1u64 << (sc.block_size as u32);
-                            src_slot.set(tid, sc);
-                        }
+                if src_cap.is_untyped() && new_cap.is_untyped()
+                    && src_cap.untyped_ptr() == new_cap.untyped_ptr()
+                    && src_cap.untyped_block_size() == new_cap.untyped_block_size()
+                {
+                    let sc = src_slot.cap(tid);
+                    if sc.is_untyped() {
+                        let full = 1u64 << (sc.untyped_block_size() as u32);
+                        cspace::cte_set_cap(tid, src_slot, sc.set_free_index(full));
                     }
                 }
             }
@@ -1047,14 +1045,14 @@ fn decode_cnode_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
 /// seL4 `slotCapLongRunningDelete`: these cap kinds have embedded capability
 /// entries, so their final capability becomes a zombie first.
 fn has_embedded_caps(cap: &Cap) -> bool {
-    matches!(cap.kind, ObjKind::Tcb(_) | ObjKind::CNode(_))
+    matches!(cap.kind(), ObjKind::Tcb(_) | ObjKind::CNode(_))
 }
 
 /// seL4 `finaliseCap`: returns the zombie type/count for a TCB or CNode cap.
 fn zombie_shape(cap: &Cap) -> (u8, u64) {
-    match cap.kind {
+    match cap.kind() {
         ObjKind::Tcb(_) => (crate::cap::ZOMBIE_TCB, crate::cap::TCB_EMBEDDED_ENTRIES),
-        ObjKind::CNode(_) => (cap.radix.max(0), 1u64 << cap.radix),
+        ObjKind::CNode(_) => (cap.radix().max(0), 1u64 << cap.radix()),
         _ => (0, 0),
     }
 }
@@ -1081,33 +1079,26 @@ fn prepare_tcb_finalise(tcb_id: u64) {
 }
 
 /// Delete one capability cell, finalising the object if this is the cap's
-/// final reference. A final TCB/CNode cap becomes a zombie in its slot and its
-/// embedded entries are deleted one by one (seL4 `finaliseSlot`/`reduceZombie`);
-/// `place` is the slot the zombie is written to (None for TCB embedded entries,
-/// which are processed to completion in place).
-fn finalise_cap_value(cap: Cap, place: Option<cspace::SlotRef>, tid: usize) {
+/// final reference (seL4 `cteDelete` -> `finaliseSlot` -> `emptySlot`).
+pub fn finalise_cap_value(cap: Cap, place: Option<cspace::SlotRef>, tid: usize) {
     if cap.is_null() { return; }
-    if let ObjKind::Zombie(obj) = cap.kind {
-        // A zombie cap left in a slot: reduce the remaining embedded entries.
-        let zt = cap.zombie_type;
-        let n = cap.zombie_n;
+    if cap.is_zombie() {
+        let zt = cap.zombie_type();
+        let n = cap.zombie_number();
+        let obj = cap.zombie_ptr();
         reduce_zombie(obj, zt, n, place, tid);
         return;
     }
-    // seL4 cteDelete (CNode_Delete) removes only this capability cell; its
-    // derivation descendants are removed by CNode_Revoke (cteRevoke), not by
-    // Delete. The object is finalised only when no cap to it remains.
-    // seL4 finaliseCap(Untyped) returns null for an untyped cap: deleting the
-    // last cap to an untyped does NOT revoke the child objects carved from it
-    // (only an explicit CNode_Revoke does). The region is reset lazily by
-    // resetUntypedCap on the next Retype.
-    if has_embedded_caps(&cap) && !object::any_cap_to(cap.kind) {
+    if has_embedded_caps(&cap) {
         let (zt, n) = zombie_shape(&cap);
-        let obj = crate::cap::obj_id_of(cap.kind);
-        if let ObjKind::Tcb(_) = cap.kind { prepare_tcb_finalise(obj); }
-        if let Some(slot) = place {
-            slot.set(tid, Cap::zombie(obj, zt, n));
+        let obj = crate::cap::obj_id_of(cap.kind());
+        // Only the final capability turns into a zombie (seL4 finaliseCap
+        // receives `final`); otherwise just drop this capability cell.
+        let is_final = place.map(|sl| cspace::is_final_capability(tid, sl)).unwrap_or(false);
+        if !is_final {
+            return;
         }
+        if let ObjKind::Tcb(_) = cap.kind() { prepare_tcb_finalise(obj); }
         reduce_zombie(obj, zt, n, place, tid);
         return;
     }
@@ -1120,9 +1111,6 @@ fn finalise_cap_value(cap: Cap, place: Option<cspace::SlotRef>, tid: usize) {
 fn reduce_zombie(obj: u64, zombie_type: u8, mut n: u64, place: Option<cspace::SlotRef>, tid: usize) {
     while n > 0 {
         n -= 1;
-        if let Some(slot) = place {
-            slot.set(tid, Cap::zombie(obj, zombie_type, n));
-        }
         if zombie_type == crate::cap::ZOMBIE_TCB {
             let idx = n as usize;
             let cap = object::tcb_slot(obj, idx);
@@ -1130,35 +1118,69 @@ fn reduce_zombie(obj: u64, zombie_type: u8, mut n: u64, place: Option<cspace::Sl
             finalise_cap_value(cap, None, tid);
         } else {
             let sr = cspace::SlotRef { cnode_id: obj, index: n as usize };
-            let cap = sr.take(tid);
+            let cap = cspace::empty_slot(tid, sr);
             finalise_cap_value(cap, Some(sr), tid);
         }
     }
-    if let Some(slot) = place {
-        slot.set(tid, crate::cap::EMPTY_CAP);
-    }
-    // Destroy the object itself (the last reference was the zombie).
-    if zombie_type == crate::cap::ZOMBIE_TCB {
-        let _ = object::destroy(obj);
-    } else {
-        let _ = object::destroy(obj);
+    let _ = place;
+    let _ = object::destroy(obj);
+}
+
+/// Insert a capability with an explicit MDB node (used for freshly retyped
+/// objects where seL4 `insertNewCap` makes the cap revocable+firstBadged).
+pub fn insert_cap_with_mdb(tid: usize, slot: cspace::SlotRef, cap: Cap, mdb: crate::cap::MdbNode) -> bool {
+    match cspace::cnode_table(tid, slot.cnode_id) {
+        Some(t) => t.insert_with_mdb(slot.index, cap, mdb),
+        None => false,
     }
 }
 
 pub fn delete_slot(tid: usize, slot: cspace::SlotRef) {
-    let cap = slot.take(tid);
+    // seL4 cteDelete(slot, true): finalise the capability, then unlink the
+    // CTE from the MDB (emptySlot).
+    let cap = slot.cap(tid);
     if cap.is_null() { return; }
-    finalise_cap_value(cap, Some(slot), tid);
+    empty_slot_and_finalise(tid, slot);
+}
+
+/// seL4 `cteDelete(slot, true)`: finalise the capability (while the CTE is
+/// still linked in the MDB, so `isFinalCapability` sees its siblings), then
+/// empty the slot.
+pub fn empty_slot_and_finalise(tid: usize, slot: cspace::SlotRef) {
+    let cap = slot.cap(tid);
+    if cap.is_null() { return; }
+    let is_final = cspace::is_final_capability(tid, slot);
+    if has_embedded_caps(&cap) {
+        if is_final {
+            let (zt, n) = zombie_shape(&cap);
+            let obj = crate::cap::obj_id_of(cap.kind());
+            if let ObjKind::Tcb(_) = cap.kind() { prepare_tcb_finalise(obj); }
+            let _ = cspace::empty_slot(tid, slot);
+            reduce_zombie(obj, zt, n, Some(slot), tid);
+        } else {
+            let _ = cspace::empty_slot(tid, slot);
+        }
+        return;
+    }
+    if cap.is_zombie() {
+        let _ = cspace::empty_slot(tid, slot);
+        let zt = cap.zombie_type();
+        let n = cap.zombie_number();
+        reduce_zombie(cap.zombie_ptr(), zt, n, Some(slot), tid);
+        return;
+    }
+    let _ = cspace::empty_slot(tid, slot);
+    finalise_cap(cap);
 }
 
 /// Finalise an object when its last capability is removed.
 pub fn finalise_cap(cap: Cap) {
-    let id = crate::cap::obj_id_of(cap.kind);
+    let id = crate::cap::obj_id_of(cap.kind());
     if id == 0 { return; }
-    match cap.kind {
+    match cap.kind() {
         ObjKind::Untyped(_) => { /* untyped memory is not freed; revoke clears children */ }
         _ => {
-            if !object::any_cap_to(cap.kind) {
+            if !object::any_cap_to(cap.kind()) {
                 let _ = object::destroy(id);
             }
         }
@@ -1269,7 +1291,7 @@ fn decode_tcb_invocation(
         INV_TCBCOPYREGISTERS => {
             if length < 1 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
             let flags = get_arg(tid, 0);
-            let src_tcb = match extra.caps[0].kind {
+            let src_tcb = match extra.caps[0].kind() {
                 ObjKind::Tcb(id) => id,
                 _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
             };
@@ -1341,24 +1363,24 @@ fn decode_tcb_invocation(
                 }
             }
             let c_root_in = if c_root_data != 0 { cspace::update_cap_data(false, c_root_data, c_root_cap) } else { c_root_cap };
-            let c_root = match cspace::derive_cap_checked(c_root_in, c_root_in.rights, None, c_root_in.id) {
+            let c_root = match cspace::derive_cap_checked(c_root_in, tid, extra.slots[0].unwrap_or(_slot)) {
                 Some(c) => c,
                 None => return Err(SE_ILLEGAL_OPERATION),
             };
             if !cspace::is_valid_cnode(&c_root) { return Err(SE_ILLEGAL_OPERATION); }
             let v_root_in = if v_root_data != 0 { cspace::update_cap_data(false, v_root_data, v_root_cap) } else { v_root_cap };
-            let v_root = match cspace::derive_cap_checked(v_root_in, v_root_in.rights, None, v_root_in.id) {
+            let v_root = match cspace::derive_cap_checked(v_root_in, tid, extra.slots[1].unwrap_or(_slot)) {
                 Some(c) => c,
                 None => return Err(SE_ILLEGAL_OPERATION),
             };
             if !cspace::is_valid_vspace(&v_root) { return Err(SE_ILLEGAL_OPERATION); }
             let mut bcap = crate::cap::EMPTY_CAP;
             if buffer_addr != 0 {
-                if !matches!(buffer_cap.kind, ObjKind::Frame(_)) {
+                if !matches!(buffer_cap.kind(), ObjKind::Frame(_)) {
                     error::set_type(SE_ILLEGAL_OPERATION);
                     return Err(SE_ILLEGAL_OPERATION);
                 }
-                if let ObjKind::Frame(fid) = buffer_cap.kind {
+                if let ObjKind::Frame(fid) = buffer_cap.kind() {
                     if object::frame_is_device(fid) {
                         error::set_type(SE_ILLEGAL_OPERATION);
                         return Err(SE_ILLEGAL_OPERATION);
@@ -1368,7 +1390,7 @@ fn decode_tcb_invocation(
                     error::set_type(SE_ALIGNMENT_ERROR);
                     return Err(SE_ALIGNMENT_ERROR);
                 }
-                bcap = match cspace::derive_cap_checked(buffer_cap, buffer_cap.rights, None, buffer_cap.id) {
+                bcap = match cspace::derive_cap_checked(buffer_cap, tid, extra.slots[2].unwrap_or(_slot)) {
                     Some(c) => c,
                     None => return Err(SE_ILLEGAL_OPERATION),
                 };
@@ -1399,13 +1421,13 @@ fn decode_tcb_invocation(
             }
             if !valid_fault_handler(&fh_cap) { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
             let c_root_in = if c_root_data != 0 { cspace::update_cap_data(false, c_root_data, c_root_cap) } else { c_root_cap };
-            let c_root = match cspace::derive_cap_checked(c_root_in, c_root_in.rights, None, c_root_in.id) {
+            let c_root = match cspace::derive_cap_checked(c_root_in, tid, extra.slots[1].unwrap_or(_slot)) {
                 Some(c) => c,
                 None => return Err(SE_ILLEGAL_OPERATION),
             };
             if !cspace::is_valid_cnode(&c_root) { return Err(SE_ILLEGAL_OPERATION); }
             let v_root_in = if v_root_data != 0 { cspace::update_cap_data(false, v_root_data, v_root_cap) } else { v_root_cap };
-            let v_root = match cspace::derive_cap_checked(v_root_in, v_root_in.rights, None, v_root_in.id) {
+            let v_root = match cspace::derive_cap_checked(v_root_in, tid, extra.slots[2].unwrap_or(_slot)) {
                 Some(c) => c,
                 None => return Err(SE_ILLEGAL_OPERATION),
             };
@@ -1417,8 +1439,8 @@ fn decode_tcb_invocation(
                 let t = sched::task_mut(target_tid);
                 t.fault_cap = fh_cap;
                 t.root_cap = c_root;
-                if let ObjKind::CNode(id) = c_root.kind { t.cspace = id; }
-                if let ObjKind::VSpace(vs) = v_root.kind {
+                if let ObjKind::CNode(id) = c_root.kind() { t.cspace = id; }
+                if let ObjKind::VSpace(vs) = v_root.kind() {
                     if let Some(root) = object::vspace_root(vs) { t.cr3 = root; t.pcid = object::vspace_pcid(root); }
                 }
             }
@@ -1437,12 +1459,12 @@ fn decode_tcb_invocation(
                 let raw = extra.caps[0];
                 // seL4 checkValidIPCBuffer: Frame cap, not a device frame,
                 // aligned to seL4_IPCBufferSizeBits.
-                if !matches!(raw.kind, ObjKind::Frame(_)) { return Err(SE_ILLEGAL_OPERATION); }
-                if let ObjKind::Frame(fid) = raw.kind {
+                if !matches!(raw.kind(), ObjKind::Frame(_)) { return Err(SE_ILLEGAL_OPERATION); }
+                if let ObjKind::Frame(fid) = raw.kind() {
                     if object::frame_is_device(fid) { return Err(SE_ILLEGAL_OPERATION); }
                 }
                 if (buffer_addr & ((1u64 << IPC_BUF_SIZE_BITS) - 1)) != 0 { return Err(SE_ALIGNMENT_ERROR); }
-                match cspace::derive_cap_checked(raw, raw.rights, None, raw.id) {
+                match cspace::derive_cap_checked(raw, tid, extra.slots[0].unwrap_or(_slot)) {
                     Some(c) => c,
                     None => return Err(SE_ILLEGAL_OPERATION),
                 }
@@ -1454,7 +1476,7 @@ fn decode_tcb_invocation(
                 t.ipcbuf_cap = bcap;
                 t.ipcbuf_va = buffer_addr;
                 t.ipcbuf_phys = 0;
-                if let ObjKind::Frame(fid) = bcap.kind {
+                if let ObjKind::Frame(fid) = bcap.kind() {
                     if let Some(phys) = object::frame_info(fid) {
                         t.ipcbuf_phys = phys + (buffer_addr & 0xfff);
                     }
@@ -1468,7 +1490,7 @@ fn decode_tcb_invocation(
             if length < 1 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
             let new_prio = get_arg(tid, 0);
             let auth = extra.caps[0];
-            let auth_tcb = match auth.kind { ObjKind::Tcb(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
+            let auth_tcb = match auth.kind() { ObjKind::Tcb(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
             let mcp = object::tcb_mcp(auth_tcb) as u64;
             if new_prio > mcp { error::set_range_error(0, mcp); return Err(SE_RANGE_ERROR); }
             object::tcb_set_prio(tcb_id, new_prio as u8);
@@ -1481,7 +1503,7 @@ fn decode_tcb_invocation(
             if length < 1 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
             let new_mcp = get_arg(tid, 0);
             let auth = extra.caps[0];
-            let auth_tcb = match auth.kind { ObjKind::Tcb(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
+            let auth_tcb = match auth.kind() { ObjKind::Tcb(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
             let mcp = object::tcb_mcp(auth_tcb) as u64;
             if new_mcp > mcp { error::set_range_error(0, mcp); return Err(SE_RANGE_ERROR); }
             object::tcb_set_mcp(tcb_id, new_mcp as u8);
@@ -1497,14 +1519,14 @@ fn decode_tcb_invocation(
             let auth = extra.caps[0];
             let sc_cap = extra.caps[1];
             let fh_cap = extra.caps[2];
-            let auth_tcb = match auth.kind { ObjKind::Tcb(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
+            let auth_tcb = match auth.kind() { ObjKind::Tcb(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
             // seL4 decodeSetSchedParams order: checkPrio(mcp), checkPrio(prio),
             // then scCap type/bind checks (incl. null-SC self check), then
             // validFaultHandler.
             let mcp = object::tcb_mcp(auth_tcb) as u64;
             if new_mcp > mcp { error::set_range_error(0, mcp); return Err(SE_RANGE_ERROR); }
             if new_prio > mcp { error::set_range_error(0, mcp); return Err(SE_RANGE_ERROR); }
-            if let ObjKind::SchedContext(sc_id, _) = sc_cap.kind {
+            if let ObjKind::SchedContext(sc_id, _) = sc_cap.kind() {
                 if object::tcb_sc(tcb_id) != 0 && object::tcb_sc(tcb_id) != sc_id {
                     return Err(SE_ILLEGAL_OPERATION);
                 }
@@ -1599,7 +1621,7 @@ fn decode_tcb_invocation(
             let ncap = extra.caps[0];
             // seL4 decodeBindNotification: every failure is IllegalOperation
             // (wrong cap type, already bound, no receive right, ntfn busy).
-            let ntfn_id = match ncap.kind {
+            let ntfn_id = match ncap.kind() {
                 ObjKind::Notification(id) => id,
                 _ => return Err(SE_ILLEGAL_OPERATION),
             };
@@ -1684,13 +1706,13 @@ fn decode_tcb_invocation(
             if label == crate::abi::arch_labels::INV_TCBSETEPTROOT {
                 if extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
                 let ecap = extra.caps[0];
-                let ept_id = match ecap.kind {
+                let ept_id = match ecap.kind() {
                     ObjKind::EptPml4(id) => id,
                     _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
                 };
                 // seL4 decodeSetEPTRoot: the EPT PML4 must be mapped (assigned
                 // an ASID via ASIDPoolAssign -> findEPTForASID finds it).
-                if !ecap.mapped || object::asid_map_type(ecap.mapped_asid) != object::ASID_MAP_EPT {
+                if !ecap.mapped() || object::asid_map_type(ecap.mapped_asid()) != object::ASID_MAP_EPT {
                     error::set_invalid_capability(1);
                     return Err(SE_INVALID_CAPABILITY);
                 }
@@ -1725,7 +1747,7 @@ fn set_next_pc(regs: &mut [u64; crate::arch::TRAP_WORDS], v: u64) {
 }
 
 fn valid_fault_handler(cap: &Cap) -> bool {
-    match cap.kind {
+    match cap.kind() {
         ObjKind::Empty => true,
         ObjKind::Endpoint(_) => cap.can_send() && (cap.can_grant() || cap.can_grant_reply()),
         _ => false,
@@ -1735,8 +1757,8 @@ fn valid_fault_handler(cap: &Cap) -> bool {
 fn apply_tcb_space_to_task(tid: usize, c_root: Cap, v_root: Cap, bcap: Cap, buffer_addr: u64) {
     let t = sched::task_mut(tid);
     t.root_cap = c_root;
-    if let ObjKind::CNode(id) = c_root.kind { t.cspace = id; }
-    if let ObjKind::VSpace(vs) = v_root.kind {
+    if let ObjKind::CNode(id) = c_root.kind() { t.cspace = id; }
+    if let ObjKind::VSpace(vs) = v_root.kind() {
         if let Some(root) = object::vspace_root(vs) {
             t.cr3 = root;
             t.pcid = object::vspace_pcid(root);
@@ -1749,7 +1771,7 @@ fn apply_tcb_space_to_task(tid: usize, c_root: Cap, v_root: Cap, bcap: Cap, buff
     }
     t.ipcbuf_cap = bcap;
     t.ipcbuf_va = buffer_addr;
-    if let ObjKind::Frame(fid) = bcap.kind {
+    if let ObjKind::Frame(fid) = bcap.kind() {
         if let Some(phys) = object::frame_info(fid) {
             t.ipcbuf_phys = phys + (buffer_addr & 0xfff);
         }
@@ -1771,7 +1793,7 @@ fn decode_domain_invocation(a: &Args, length: u64) -> Result<(), u64> {
             if domain >= NUM_DOMAINS as u64 { error::set_invalid_argument(0); return Err(SE_INVALID_ARGUMENT); }
             if a.extra_caps_n() == 0 { return Err(SE_TRUNCATED_MESSAGE); }
             let tcap = a.extra_cap(tid, 0);
-            let tcb_id = match tcap.kind {
+            let tcb_id = match tcap.kind() {
                 ObjKind::Tcb(id) => id,
                 _ => { error::set_invalid_argument(1); return Err(SE_INVALID_ARGUMENT); }
             };
@@ -1896,7 +1918,7 @@ fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) 
                 let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
                 object::set_irq_handler_trigger(hid, trigger);
                 let _ = crate::arch::aarch64::timer::gic_route(irq as u32);
-                dest.set(tid, Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0));
+                dest.set(tid, Cap::irq_handler_with_obj(irq as u64, hid));
                 sched::task_mut(tid).state = sched::ST_RUNNABLE;
                 complete_invocation_success(tid, a.is_call);
                 Ok(())
@@ -1926,7 +1948,7 @@ fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) 
                 object::set_irq_handler_trigger(hid, trigger);
                 // seL4 TriggerCore: route the PPI/SGI to the target core.
                 let _ = crate::arch::aarch64::timer::gic_route_core(irq as u32, target as u32);
-                dest.set(tid, Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0));
+                dest.set(tid, Cap::irq_handler_with_obj(irq as u64, hid));
                 sched::task_mut(tid).state = sched::ST_RUNNABLE;
                 complete_invocation_success(tid, a.is_call);
                 Ok(())
@@ -1961,7 +1983,7 @@ fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) 
         object::set_irq_handler_trigger(hid, trigger);
         // seL4 riscv: route the PLIC source to this hart when the handler is issued.
         let _ = crate::arch::riscv64::plic::route(irq as u32);
-        dest.set(tid, Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0));
+        dest.set(tid, Cap::irq_handler_with_obj(irq as u64, hid));
         sched::task_mut(tid).state = sched::ST_RUNNABLE;
         complete_invocation_success(tid, a.is_call);
         Ok(())
@@ -2019,7 +2041,7 @@ fn decode_x86_irq_control_invocation(
         }
         let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
         object::set_irq_handler_pin(hid, ioapic as u8, pin as u8);
-        let cap = Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0);
+        let cap = Cap::irq_handler_with_obj(irq as u64, hid);
         dest.set(tid, cap);
         sched::task_mut(tid).state = sched::ST_RUNNABLE;
         complete_invocation_success(tid, a.is_call);
@@ -2039,7 +2061,7 @@ fn decode_x86_irq_control_invocation(
         let handle = get_arg(tid, 5);
         let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
         object::set_irq_handler_msi(hid, pci_bus as u8, pci_dev as u8, pci_func as u8, handle as u8);
-        let cap = Cap::new(ObjKind::IrqHandler(hid), Rights::ALL, 0);
+        let cap = Cap::irq_handler_with_obj(irq as u64, hid);
         dest.set(tid, cap);
         sched::task_mut(tid).state = sched::ST_RUNNABLE;
         complete_invocation_success(tid, a.is_call);
@@ -2074,7 +2096,7 @@ fn decode_irq_handler_invocation(a: &Args, irq_id: u64) -> Result<(), u64> {
         INV_IRQSETIRQHANDLER => {
             if extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
             let ncap = extra.caps[0];
-            let nid = match ncap.kind {
+            let nid = match ncap.kind() {
                 ObjKind::Notification(id) if ncap.can_send() => id,
                 _ => { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
             };
@@ -2163,7 +2185,7 @@ fn decode_sched_control_invocation(a: &Args, core: u64, length: u64) -> Result<(
         return Err(SE_RANGE_ERROR);
     }
     let target = extra.caps[0];
-    let (sc_id, size_bits) = match target.kind {
+    let (sc_id, size_bits) = match target.kind() {
         ObjKind::SchedContext(id, sb) => (id, sb),
         _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
     };
@@ -2248,7 +2270,7 @@ fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: bool) -> Resul
         INV_SCHEDCONTEXTBIND => {
             if extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
             let c = extra.caps[0];
-            match c.kind {
+            match c.kind() {
                 ObjKind::Tcb(tcb_id) => {
                     if object::sc_bound_task(sc_id) >= 0 || object::tcb_sc(tcb_id) != 0 { return Err(SE_ILLEGAL_OPERATION); }
                     // seL4 decodeSchedContext_Bind: a blocked target TCB requires
@@ -2280,7 +2302,7 @@ fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: bool) -> Resul
         INV_SCHEDCONTEXTUNBINDOBJECT => {
             if extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
             let c = extra.caps[0];
-            match c.kind {
+            match c.kind() {
                 ObjKind::Tcb(tcb_id) => {
                     let bound = object::tcb_bound_tid(tcb_id);
                     if object::sc_bound_task(sc_id) != bound { return Err(SE_ILLEGAL_OPERATION); }
@@ -2365,8 +2387,8 @@ fn decode_asid_control_invocation(a: &Args, length: u64) -> Result<(), u64> {
     let depth = get_arg(tid, 1);
     let untyped_cap = extra.caps[0];
     let root_cap = extra.caps[1];
-    let (untyped_id, block_size, is_device) = match untyped_cap.kind {
-        ObjKind::Untyped(id) => (id, untyped_cap.block_size, untyped_cap.is_device),
+    let (untyped_id, block_size, is_device) = match untyped_cap.kind() {
+        ObjKind::Untyped(id) => (id, untyped_cap.block_size(), untyped_cap.is_device()),
         _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
     };
     // seL4 decodeX86ASIDControlInvocation: first find a free pool (no
@@ -2392,13 +2414,11 @@ fn decode_asid_control_invocation(a: &Args, length: u64) -> Result<(), u64> {
     // cannot be retyped again. Write the updated cap back into its slot.
     let full_len = 1u64 << block_size;
     if let Some(uslot) = extra.slots[0] {
-        let mut uc_full = untyped_cap;
-        uc_full.free_index = full_len;
+        let uc_full = untyped_cap.set_free_index(full_len);
         uslot.set(tid, uc_full);
     }
-    let mut ncap = Cap::new(ObjKind::AsidPool(pid), Rights::ALL, 0);
-    ncap.parent_id = untyped_cap.id;
-    dest.set(tid, ncap);
+    let ncap = Cap::asid_pool(base, pid);
+    cspace::cte_insert(tid, ncap, extra.slots[0].unwrap_or(dest), dest);
     sched::task_mut(tid).state = sched::ST_RUNNABLE;
     complete_invocation_success(tid, a.is_call);
     Ok(())
@@ -2419,15 +2439,15 @@ fn decode_asid_pool_invocation(a: &Args, pool_id: u64) -> Result<(), u64> {
     // seL4: the VSpace root cap must be invalid/unmapped (not yet assigned an
     // ASID). x86 also accepts an EPT PML4 cap (asid_map_ept).
     #[cfg(target_arch = "x86_64")]
-    let is_ept = matches!(vcap.kind, ObjKind::EptPml4(_));
+    let is_ept = matches!(vcap.kind(), ObjKind::EptPml4(_));
     #[cfg(not(target_arch = "x86_64"))]
     let is_ept = false;
-    let vs_id = match vcap.kind {
+    let vs_id = match vcap.kind() {
         ObjKind::VSpace(id) => id,
         ObjKind::EptPml4(id) if is_ept => id,
         _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
     };
-    if vcap.mapped {
+    if vcap.mapped() {
         error::set_invalid_capability(1);
         return Err(SE_INVALID_CAPABILITY);
     }
@@ -2453,6 +2473,7 @@ fn decode_asid_pool_invocation(a: &Args, pool_id: u64) -> Result<(), u64> {
     let asid = match object::asid_pool_alloc(pool_id) { Some(a) => a, None => return Err(SE_DELETE_FIRST) };
     if is_ept {
         object::asid_map_set(asid, object::ASID_MAP_EPT);
+        object::ept_set_asid(vs_id, asid);
     } else {
         object::vspace_set_asid(vs_id, asid);
         object::vspace_assign_pool(_root, pool_id, asid);
@@ -2461,9 +2482,7 @@ fn decode_asid_pool_invocation(a: &Args, pool_id: u64) -> Result<(), u64> {
     // seL4 performASIDPoolInvocation: write the updated (mapped, ASID-bearing)
     // VSpace/EPT cap back into the slot the extra cap was looked up from.
     let mut nc = vcap;
-    nc.mapped = true;
-    nc.map_type = if is_ept { crate::cap::MAP_EPT } else { crate::cap::MAP_VSPACE };
-    nc.mapped_asid = asid;
+    nc = nc.set_mapped(true, if is_ept { crate::cap::MAP_EPT } else { crate::cap::MAP_VSPACE }, asid, 0);
     match extra.slots[0] {
         Some(slot) => { slot.set(tid, nc); }
         None => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
@@ -2498,37 +2517,12 @@ fn page_getaddr_label() -> u32 { crate::abi::arch_labels::INV_ARMPAGEGETADDRESS 
 #[cfg(target_arch = "riscv64")]
 fn page_getaddr_label() -> u32 { crate::abi::arch_labels::INV_RISCVPAGEGETADDRESS }
 
-/// True if any live capability is a derivation descendant of `cap_id`
-/// (seL4 `isFinalCapability` negation, MDB children).
-fn cap_has_children(cap_id: u64) -> bool {
-    if cap_id == 0 { return false; }
-    use alloc::vec::Vec;
-    let mut edges: Vec<(u64, u64)> = Vec::new(); // (id, parent_id)
-    let mut collect = |caps: &crate::cap::CapTable| {
-        let n = caps.capacity();
-        for s in 0..n {
-            if let Some(c) = caps.get(s) {
-                if c.kind != ObjKind::Empty && c.parent_id != 0 { edges.push((c.id, c.parent_id)); }
-            }
-        }
-    };
-    for t in 0..sched::task_count() { collect(&sched::task_caps(t)); }
-    for i in 0..object::object_count() {
-        if let Some(ct) = object::cnode_table_at(i) { collect(ct); }
-    }
-    let ids: Vec<u64> = alloc::vec![cap_id];
-    let mut head = 0usize;
-    while head < ids.len() {
-        let cur = ids[head];
-        head += 1;
-        for &(id, parent) in edges.iter() {
-            if parent == cur && id != cap_id && !ids.contains(&id) {
-                return true;
-            }
-        }
-    }
-    false
+/// seL4 `ensureNoChildren(slot)` / RevokeFirst check on the invoking slot.
+fn cap_has_children(tid: usize, slot: cspace::SlotRef) -> bool {
+    cspace::cte_has_children(tid, slot)
 }
+
+fn mapped_vs_id(cap: Cap) -> u64 { object::mapped_vs_id(&cap) }
 
 fn decode_frame_invocation(
     a: &Args, frame_id: u64, slot: cspace::SlotRef, length: u64, is_call: bool,
@@ -2549,20 +2543,21 @@ fn decode_frame_invocation(
             error::set_invalid_capability(1);
             return Err(SE_INVALID_CAPABILITY);
         }
-        let vs_id = match vspace_cap.kind { ObjKind::VSpace(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
+        let vs_id = match vspace_cap.kind() { ObjKind::VSpace(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
         let size = object::frame_size(frame_id);
         let phys = object::frame_info(frame_id).ok_or(SE_INVALID_CAPABILITY)?;
-        let cap_rights = slot.cap(tid).rights;
+        let cap_rights = slot.cap(tid).rights();
         let cur = slot.cap(tid);
         // seL4 X86Frame/X86Page_Map: a mapped frame cap can only be remapped
         // into the same VSpace (else InvalidCapability(1)) at the same VA
         // (else InvalidArgument(0)).
-        if cur.mapped {
-            if cur.map_type != crate::cap::MAP_VSPACE || cur.mapped_asid != vs_id {
+        if cur.mapped() {
+            let vs_asid = object::vspace_get_asid(vs_id).unwrap_or(0);
+            if cur.map_type() != crate::cap::MAP_VSPACE || cur.mapped_asid() != vs_asid {
                 error::set_invalid_capability(1);
                 return Err(SE_INVALID_CAPABILITY);
             }
-            if cur.mapped_vaddr != vaddr {
+            if cur.mapped_vaddr() != vaddr {
                 error::set_invalid_argument(0);
                 return Err(SE_INVALID_ARGUMENT);
             }
@@ -2600,7 +2595,7 @@ fn decode_frame_invocation(
             return Err(SE_FAILED_LOOKUP);
         }
         let device_frame = object::frame_is_device(frame_id);
-        if cur.mapped {
+        if cur.mapped() {
             // Remap: regenerate the leaf with the new rights/attributes; the
             // existing leaf must have been mapped with the same frame size.
             if crate::arch::probe_mapped_size(root, vaddr) != size {
@@ -2614,8 +2609,8 @@ fn decode_frame_invocation(
             };
             if !ok { return Err(SE_ALIGNMENT_ERROR); }
             object::note_vspace_mutation(root);
-            let mut nc = cur;
-            nc.mapped = true; nc.map_type = crate::cap::MAP_VSPACE; nc.mapped_asid = vs_id; nc.mapped_vaddr = vaddr;
+            let vs_asid = object::vspace_get_asid(vs_id).unwrap_or(0);
+            let nc = cur.set_mapped(true, crate::cap::MAP_VSPACE, vs_asid, vaddr);
             slot.set(tid, nc);
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, is_call);
@@ -2653,10 +2648,8 @@ fn decode_frame_invocation(
         if prev_sz != 0 { object::note_vspace_mutation(root); } else { object::note_vspace_fresh_map(root); }
         // Record mapping on the frame cap.
         let mut nc = slot.cap(tid);
-        nc.mapped = true;
-        nc.map_type = crate::cap::MAP_VSPACE;
-        nc.mapped_asid = vs_id;
-        nc.mapped_vaddr = vaddr;
+        let vs_asid = object::vspace_get_asid(vs_id).unwrap_or(0);
+        nc = nc.set_mapped(true, crate::cap::MAP_VSPACE, vs_asid, vaddr);
         slot.set(tid, nc);
         sched::task_mut(tid).state = sched::ST_RUNNABLE;
         complete_invocation_success(tid, is_call);
@@ -2674,14 +2667,14 @@ fn decode_frame_invocation(
             if length < 2 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
             let ioaddr = get_arg(tid, 1);
             let io_cap = extra.caps[0];
-            let io_id = match io_cap.kind {
+            let io_id = match io_cap.kind() {
                 ObjKind::IOSpace(id) => id,
                 _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
             };
             // seL4 decodeX86IOMapInvocation: the IOSpace must be assigned to a
             // PCI device (CapData rid != asidInvalid == 0); the master IOSpace
             // cap (rid 0) is not usable for mapping (A21).
-            if io_cap.mapped_asid == 0 {
+            if io_cap.mapped_asid() == 0 {
                 error::set_invalid_capability(0);
                 return Err(SE_INVALID_CAPABILITY);
             }
@@ -2691,7 +2684,7 @@ fn decode_frame_invocation(
                 return Err(SE_INVALID_CAPABILITY);
             }
             let mut cur = slot.cap(tid);
-            if cur.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+            if cur.mapped() { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
             // seL4: ioaddr is masked to the page size (no AlignmentError).
             let ioaddr = ioaddr & !0xfff;
             let root = object::iospace_root(io_id).ok_or(SE_INVALID_CAPABILITY)?;
@@ -2699,10 +2692,10 @@ fn decode_frame_invocation(
             // DMA rights: read/write from the request masked by the frame cap.
             let rights = Rights::from_word(get_arg(tid, 0));
             let mut perms = 0u64;
-            if rights.contains(Rights::READ) && cur.rights.contains(Rights::READ) {
+            if rights.contains(Rights::READ) && cur.rights().contains(Rights::READ) {
                 perms |= crate::arch::x86_64::iommu::R;
             }
-            if rights.contains(Rights::WRITE) && cur.rights.contains(Rights::WRITE) {
+            if rights.contains(Rights::WRITE) && cur.rights().contains(Rights::WRITE) {
                 perms |= crate::arch::x86_64::iommu::W;
             }
             if perms == 0 {
@@ -2711,10 +2704,7 @@ fn decode_frame_invocation(
             }
             if crate::vmm::iommu_translate(root, ioaddr).is_some() { return Err(SE_DELETE_FIRST); }
             if !object::iospace_map(root, ioaddr, phys, perms) { return Err(SE_DELETE_FIRST); }
-            cur.mapped = true;
-            cur.map_type = crate::cap::MAP_IOSPACE;
-            cur.mapped_asid = io_id;
-            cur.mapped_vaddr = ioaddr;
+            cur = cur.set_mapped(true, crate::cap::MAP_IOSPACE, io_id, ioaddr);
             slot.set(tid, cur);
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, is_call);
@@ -2728,27 +2718,27 @@ fn decode_frame_invocation(
         let mut cap = slot.cap(tid);
         let size = object::frame_size(frame_id);
         let phys = object::frame_info(frame_id);
-        if cap.mapped {
+        if cap.mapped() {
             let mut done = false;
             #[cfg(target_arch = "x86_64")]
-            match cap.map_type {
+            match cap.map_type() {
                 crate::cap::MAP_IOSPACE => {
-                    if let Some(root) = object::iospace_root(cap.mapped_asid) {
-                        if crate::arch::x86_64::iommu::unmap(root, cap.mapped_vaddr) { done = true; }
+                    if let Some(root) = object::iospace_root(cap.mapped_asid()) {
+                        if crate::arch::x86_64::iommu::unmap(root, cap.mapped_vaddr()) { done = true; }
                     }
                 }
                 crate::cap::MAP_EPT => {
-                    if let Some(root) = object::ept_pml4_pa(cap.mapped_asid) {
-                        if crate::arch::x86_64::ept::unmap(root, cap.mapped_vaddr) { done = true; }
+                    if let Some(root) = object::ept_pml4_pa(object::ept_pml4_by_ref(cap.mapped_asid())) {
+                        if crate::arch::x86_64::ept::unmap(root, cap.mapped_vaddr()) { done = true; }
                     }
                 }
                 _ => {}
             }
             #[cfg(not(target_arch = "x86_64"))]
             let _ = &mut done;
-            if !done && cap.map_type == crate::cap::MAP_VSPACE {
-                if let Some(root) = object::vspace_root(cap.mapped_asid) {
-                    let va = cap.mapped_vaddr;
+            if !done && cap.map_type() == crate::cap::MAP_VSPACE {
+                if let Some(root) = object::vspace_root(mapped_vs_id(cap)) {
+                    let va = cap.mapped_vaddr();
                     // Only clear the leaf when it really maps this frame at the
                     // frame's own size (a huge/small mix must not drop a leaf
                     // belonging to another cap).
@@ -2761,10 +2751,7 @@ fn decode_frame_invocation(
                 }
             }
             object::bump_frame_refs(frame_id, -1);
-            cap.mapped = false;
-            cap.map_type = crate::cap::MAP_NONE;
-            cap.mapped_asid = 0;
-            cap.mapped_vaddr = 0;
+            cap = cap.set_mapped(false, crate::cap::MAP_NONE, 0, 0);
             slot.set(tid, cap);
         }
         sched::task_mut(tid).state = sched::ST_RUNNABLE;
@@ -2785,19 +2772,21 @@ fn decode_frame_invocation(
             let gpa = get_arg(tid, 0);
             let rights = Rights::from_word(get_arg(tid, 1));
             let attr = get_arg(tid, 2);
-            let ept_id = match extra.caps[0].kind {
+            let ept_id = match extra.caps[0].kind() {
                 ObjKind::EptPml4(id) => id,
                 _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
             };
+            let ept_asid_raw = extra.caps[0].ept_mapped_asid();
+            let ept_asid = if ept_asid_raw != 0 { ept_asid_raw } else { ept_id & 0xffff };
             let root = object::ept_pml4_pa(ept_id).ok_or(SE_INVALID_CAPABILITY)?;
             let size = object::frame_size(frame_id);
             let phys = object::frame_info(frame_id).ok_or(SE_INVALID_CAPABILITY)?;
             let mut cur = slot.cap(tid);
-            if cur.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+            if cur.mapped() { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
             // seL4 ept.c: gpa is masked down to the EPT page size (no AlignmentError).
             let gpa = gpa & !(size - 1);
             let mem_type = crate::arch::x86_64::ept::ept_cache_from_attr(attr);
-            let cap_rights = cur.rights;
+            let cap_rights = cur.rights();
             // seL4 makeEPTPTE/makeEPTPDELargePage: VMKernelOnly (no read with
             // rights mask/intersection) yields an invalid PTE, i.e. no guest
             // access; otherwise read=1, write per WritableFromVMRights,
@@ -2810,10 +2799,7 @@ fn decode_frame_invocation(
                 perms |= crate::arch::x86_64::ept::EPT_W;
             }
             if !crate::arch::x86_64::ept::map_attr(root, gpa, phys, size, perms, mem_type) { return Err(SE_DELETE_FIRST); }
-            cur.mapped = true;
-            cur.map_type = crate::cap::MAP_EPT;
-            cur.mapped_asid = ept_id;
-            cur.mapped_vaddr = gpa;
+            cur = cur.set_mapped(true, crate::cap::MAP_EPT, ept_asid, gpa);
             slot.set(tid, cur);
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, is_call);
@@ -2836,10 +2822,10 @@ fn decode_frame_invocation(
             use crate::abi::arch_labels::*;
             if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
             let cap = slot.cap(tid);
-            if !cap.mapped || cap.map_type != crate::cap::MAP_VSPACE {
+            if !cap.mapped() || cap.map_type() != crate::cap::MAP_VSPACE {
                 return Err(SE_ILLEGAL_OPERATION);
             }
-            let root = object::vspace_root(cap.mapped_asid).ok_or_else(|| {
+            let root = object::vspace_root(mapped_vs_id(cap)).ok_or_else(|| {
                 error::set_failed_lookup(false, error::LookupFault::invalid_root());
                 SE_FAILED_LOOKUP
             })?;
@@ -2856,7 +2842,7 @@ fn decode_frame_invocation(
             }
             let phys = object::frame_info(frame_id).ok_or(SE_INVALID_CAPABILITY)?;
             let pstart = phys + start;
-            let base = cap.mapped_vaddr;
+            let base = cap.mapped_vaddr();
             let _ = arm_cache_flush(label, root, base + start, base + end, pstart);
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, is_call);
@@ -2907,7 +2893,7 @@ fn x86_table_invoke(
     if map {
         if length < 2 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
         let cap = slot.cap(tid);
-        if cap.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+        if cap.mapped() { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
         // seL4 decodeX86PageDirectoryInvocation / decodeX64PDPTInvocation:
         // vaddr is masked down to the table's own span (no AlignmentError).
         let align = 1u64 << (12 + 9 * (4 - level));
@@ -2917,7 +2903,7 @@ fn x86_table_invoke(
             error::set_invalid_capability(1);
             return Err(SE_INVALID_CAPABILITY);
         }
-        let vs_id = match vs_cap.kind { ObjKind::VSpace(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
+        let vs_id = match vs_cap.kind() { ObjKind::VSpace(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
         if vaddr > crate::arch::user_top() {
             error::set_invalid_argument(0);
             return Err(SE_INVALID_ARGUMENT);
@@ -2932,10 +2918,8 @@ fn x86_table_invoke(
         if crate::arch::pt_table_at(root, level, vaddr).is_some() { return Err(SE_DELETE_FIRST); }
         if !crate::arch::attach_table(root, level, vaddr, table_pa) { return Err(SE_DELETE_FIRST); }
         let mut nc = cap;
-        nc.mapped = true;
-        nc.map_type = crate::cap::MAP_VSPACE;
-        nc.mapped_asid = vs_id;
-        nc.mapped_vaddr = vaddr;
+        let vs_asid = object::vspace_get_asid(vs_id).unwrap_or(0);
+        nc = nc.set_mapped(true, crate::cap::MAP_VSPACE, vs_asid, vaddr);
         slot.set(tid, nc);
         object::pagetable_set_mapped(pt_id, vs_id, vaddr);
         object::note_vspace_mutation(root);
@@ -2944,24 +2928,21 @@ fn x86_table_invoke(
         Ok(())
     } else {
         let cap = slot.cap(tid);
-        if cap_has_children(cap.id) {
+        if cap_has_children(tid, slot) {
             error::set_revoke_first(0);
             return Err(SE_REVOKE_FIRST);
         }
-        if cap.mapped && cap.map_type == crate::cap::MAP_VSPACE {
+        if cap.mapped() && cap.map_type() == crate::cap::MAP_VSPACE {
             if let Some(table_pa) = object::pagetable_pa(pt_id) {
-                let vaddr = cap.mapped_vaddr;
-                let _ = object::vspace_detach_table(cap.mapped_asid, level, vaddr, table_pa);
+                let vaddr = cap.mapped_vaddr();
+                let _ = object::vspace_detach_table(mapped_vs_id(cap), level, vaddr, table_pa);
                 // seL4 clearMemory: zero the detached table page.
                 unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
                 object::pagetable_clear_mapped(pt_id);
-                if let Some(root) = object::vspace_root(cap.mapped_asid) { object::note_vspace_mutation(root); }
+                if let Some(root) = object::vspace_root(mapped_vs_id(cap)) { object::note_vspace_mutation(root); }
             }
             let mut nc = cap;
-            nc.mapped = false;
-            nc.map_type = crate::cap::MAP_NONE;
-            nc.mapped_asid = 0;
-            nc.mapped_vaddr = 0;
+            nc = nc.set_mapped(false, crate::cap::MAP_NONE, 0, 0);
             slot.set(tid, nc);
         }
         sched::task_mut(tid).state = sched::ST_RUNNABLE;
@@ -3004,7 +2985,7 @@ fn decode_pagetable_invocation(
         if label == pt_map_label() {
             if length < 2 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
             let cap = slot.cap(tid);
-            if cap.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+            if cap.mapped() { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
             let vaddr = get_arg(tid, 0);
             if vaddr > crate::arch::user_top() {
                 error::set_invalid_argument(0);
@@ -3015,7 +2996,7 @@ fn decode_pagetable_invocation(
                 error::set_invalid_capability(1);
                 return Err(SE_INVALID_CAPABILITY);
             }
-            let vs_id = match vs_cap.kind { ObjKind::VSpace(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
+            let vs_id = match vs_cap.kind() { ObjKind::VSpace(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
             let root = object::vspace_root(vs_id).ok_or(SE_INVALID_CAPABILITY)?;
             let table_pa = object::pagetable_pa(pt_id).ok_or(SE_INVALID_CAPABILITY)?;
             let level = match crate::arch::aarch64::paging::attach_table_auto(root, vaddr, table_pa) {
@@ -3026,10 +3007,8 @@ fn decode_pagetable_invocation(
             let bits = match level { 1 => 39u32, 2 => 30, _ => 21 };
             let mapped_vaddr = vaddr & !((1u64 << bits) - 1);
             let mut nc = cap;
-            nc.mapped = true;
-            nc.map_type = crate::cap::MAP_VSPACE;
-            nc.mapped_asid = vs_id;
-            nc.mapped_vaddr = mapped_vaddr;
+            let vs_asid = object::vspace_get_asid(vs_id).unwrap_or(0);
+            nc = nc.set_mapped(true, crate::cap::MAP_VSPACE, vs_asid, mapped_vaddr);
             slot.set(tid, nc);
             object::pagetable_set_mapped(pt_id, vs_id, mapped_vaddr);
             object::note_vspace_mutation(root);
@@ -3038,25 +3017,22 @@ fn decode_pagetable_invocation(
             return Ok(());
         } else {
             let cap = slot.cap(tid);
-            if cap_has_children(cap.id) {
+            if cap_has_children(tid, slot) {
                 error::set_revoke_first(0);
                 return Err(SE_REVOKE_FIRST);
             }
             let mut cap = cap;
-            if cap.mapped && cap.map_type == crate::cap::MAP_VSPACE {
+            if cap.mapped() && cap.map_type() == crate::cap::MAP_VSPACE {
                 if let Some(table_pa) = object::pagetable_pa(pt_id) {
-                    let vaddr = cap.mapped_vaddr;
-                    if let Some(root) = object::vspace_root(cap.mapped_asid) {
+                    let vaddr = cap.mapped_vaddr();
+                    if let Some(root) = object::vspace_root(mapped_vs_id(cap)) {
                         let _ = crate::arch::aarch64::paging::detach_table_auto(root, vaddr, table_pa);
                         unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
                         object::note_vspace_mutation(root);
                     }
                     object::pagetable_clear_mapped(pt_id);
                 }
-                cap.mapped = false;
-                cap.map_type = crate::cap::MAP_NONE;
-                cap.mapped_asid = 0;
-                cap.mapped_vaddr = 0;
+                cap = cap.set_mapped(false, crate::cap::MAP_NONE, 0, 0);
                 slot.set(tid, cap);
             }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
@@ -3072,7 +3048,7 @@ fn decode_pagetable_invocation(
         if label == pt_map_label() {
             if length < 2 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
             let mut cap = slot.cap(tid);
-            if cap.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+            if cap.mapped() { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
             let vaddr = get_arg(tid, 0);
             if vaddr >= crate::arch::user_top() {
                 error::set_invalid_argument(0);
@@ -3083,7 +3059,7 @@ fn decode_pagetable_invocation(
                 error::set_invalid_capability(1);
                 return Err(SE_INVALID_CAPABILITY);
             }
-            let vs_id = match vs_cap.kind { ObjKind::VSpace(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
+            let vs_id = match vs_cap.kind() { ObjKind::VSpace(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
             let root = object::vspace_root(vs_id).ok_or(SE_INVALID_CAPABILITY)?;
             let table_pa = object::pagetable_pa(pt_id).ok_or(SE_INVALID_CAPABILITY)?;
             let level = match crate::arch::riscv64::paging::attach_table_auto(root, vaddr, table_pa) {
@@ -3092,10 +3068,8 @@ fn decode_pagetable_invocation(
             };
             object::pagetable_set_level(pt_id, level);
             let mapped_vaddr = vaddr & !((1u64 << (12 + 9 * (2 - level + 1) as u32)) - 1);
-            cap.mapped = true;
-            cap.map_type = crate::cap::MAP_VSPACE;
-            cap.mapped_asid = vs_id;
-            cap.mapped_vaddr = mapped_vaddr;
+            let vs_asid = object::vspace_get_asid(vs_id).unwrap_or(0);
+            cap = cap.set_mapped(true, crate::cap::MAP_VSPACE, vs_asid, mapped_vaddr);
             slot.set(tid, cap);
             object::pagetable_set_mapped(pt_id, vs_id, mapped_vaddr);
             object::note_vspace_mutation(root);
@@ -3104,25 +3078,22 @@ fn decode_pagetable_invocation(
             return Ok(());
         } else {
             let cap = slot.cap(tid);
-            if cap_has_children(cap.id) {
+            if cap_has_children(tid, slot) {
                 error::set_revoke_first(0);
                 return Err(SE_REVOKE_FIRST);
             }
             let mut cap = cap;
-            if cap.mapped && cap.map_type == crate::cap::MAP_VSPACE {
+            if cap.mapped() && cap.map_type() == crate::cap::MAP_VSPACE {
                 if let Some(table_pa) = object::pagetable_pa(pt_id) {
-                    let vaddr = cap.mapped_vaddr;
-                    if let Some(root) = object::vspace_root(cap.mapped_asid) {
+                    let vaddr = cap.mapped_vaddr();
+                    if let Some(root) = object::vspace_root(mapped_vs_id(cap)) {
                         let _ = crate::arch::riscv64::paging::detach_table_auto(root, vaddr, table_pa);
                         unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
                         object::note_vspace_mutation(root);
                     }
                     object::pagetable_clear_mapped(pt_id);
                 }
-                cap.mapped = false;
-                cap.map_type = crate::cap::MAP_NONE;
-                cap.mapped_asid = 0;
-                cap.mapped_vaddr = 0;
+                cap = cap.set_mapped(false, crate::cap::MAP_NONE, 0, 0);
                 slot.set(tid, cap);
             }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
@@ -3133,7 +3104,7 @@ fn decode_pagetable_invocation(
     if label == pt_map_label() {
         if length < 2 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
         let mut cap = slot.cap(tid);
-        if cap.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+        if cap.mapped() { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
         // seL4 decodeX86PageTableInvocation / decodeARMPageTableInvocation:
         // vaddr is masked down to the PT span (no AlignmentError); USER_TOP
         // is checked below.
@@ -3147,7 +3118,7 @@ fn decode_pagetable_invocation(
             error::set_invalid_capability(1);
             return Err(SE_INVALID_CAPABILITY);
         }
-        let vs_id = match vs_cap.kind { ObjKind::VSpace(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
+        let vs_id = match vs_cap.kind() { ObjKind::VSpace(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
         let root = object::vspace_root(vs_id).ok_or(SE_INVALID_CAPABILITY)?;
         let table_pa = object::pagetable_pa(pt_id).ok_or(SE_INVALID_CAPABILITY)?;
         let level = object::pagetable_level(pt_id).unwrap_or(3);
@@ -3161,10 +3132,8 @@ fn decode_pagetable_invocation(
         if crate::arch::probe_mapped_size(root, vaddr) != 0 { return Err(SE_DELETE_FIRST); }
         if crate::arch::pt_table_at(root, level, vaddr).is_some() { return Err(SE_DELETE_FIRST); }
         if !crate::arch::attach_table(root, level, vaddr, table_pa) { return Err(SE_DELETE_FIRST); }
-        cap.mapped = true;
-        cap.map_type = crate::cap::MAP_VSPACE;
-        cap.mapped_asid = vs_id;
-        cap.mapped_vaddr = vaddr;
+        let vs_asid = object::vspace_get_asid(vs_id).unwrap_or(0);
+        cap = cap.set_mapped(true, crate::cap::MAP_VSPACE, vs_asid, vaddr);
         slot.set(tid, cap);
         object::pagetable_set_mapped(pt_id, vs_id, vaddr);
         object::note_vspace_mutation(root);
@@ -3175,26 +3144,23 @@ fn decode_pagetable_invocation(
         // seL4 decodeX86PageTableInvocation(Unmap): the cap must be the final
         // capability and mapped; then unmapPageTable + clearMemory.
         let cap = slot.cap(tid);
-        if cap_has_children(cap.id) {
+        if cap_has_children(tid, slot) {
             error::set_revoke_first(0);
             return Err(SE_REVOKE_FIRST);
         }
         let mut cap = cap;
-        if cap.mapped && cap.map_type == crate::cap::MAP_VSPACE {
+        if cap.mapped() && cap.map_type() == crate::cap::MAP_VSPACE {
             if let Some(table_pa) = object::pagetable_pa(pt_id) {
-                let vaddr = cap.mapped_vaddr;
+                let vaddr = cap.mapped_vaddr();
                 let level = object::pagetable_level(pt_id).unwrap_or(3);
-                let _ = object::vspace_detach_table(cap.mapped_asid, level, vaddr, table_pa);
+                let _ = object::vspace_detach_table(mapped_vs_id(cap), level, vaddr, table_pa);
                 // seL4 clearMemory: zero the detached table page so stale
                 // entries cannot resurface.
                 unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
                 object::pagetable_clear_mapped(pt_id);
-                if let Some(root) = object::vspace_root(cap.mapped_asid) { object::note_vspace_mutation(root); }
+                if let Some(root) = object::vspace_root(mapped_vs_id(cap)) { object::note_vspace_mutation(root); }
             }
-            cap.mapped = false;
-            cap.map_type = crate::cap::MAP_NONE;
-            cap.mapped_asid = 0;
-            cap.mapped_vaddr = 0;
+            cap = cap.set_mapped(false, crate::cap::MAP_NONE, 0, 0);
             slot.set(tid, cap);
         }
         sched::task_mut(tid).state = sched::ST_RUNNABLE;
@@ -3329,7 +3295,7 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
         match label {
             INV_X86VCPUSETTCB => {
                 if extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
-                let tcb_id = match extra.caps[0].kind {
+                let tcb_id = match extra.caps[0].kind() {
                     ObjKind::Tcb(id) => id,
                     _ => return Err(SE_ILLEGAL_OPERATION), // seL4: wrong type -> IllegalOperation
                 };
@@ -3401,7 +3367,7 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                 if high > 0xffff || low > high { return Err(SE_INVALID_ARGUMENT); }
                 if label == INV_X86VCPUENABLEIOPORT {
                     // seL4: the range must be within the supplied I/O port cap.
-                    let (first, last) = match extra.caps[0].kind {
+                    let (first, last) = match extra.caps[0].kind() {
                         ObjKind::IoPort(id) => object::ioport_range(id).ok_or(SE_ILLEGAL_OPERATION)?,
                         _ => return Err(SE_ILLEGAL_OPERATION),
                     };
@@ -3412,7 +3378,7 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                     // seL4 invokeEnableIOPort: record the VCPU id on the IOPort
                     // cap (capIOPortVPID) so the mapping follows the VCPU.
                     let mut iocap = extra.caps[0];
-                    iocap.mapped_asid = vcpu_id;
+                    iocap = iocap.set_mapped(false, crate::cap::MAP_NONE, vcpu_id, 0);
                     if let Some(slot) = extra.slots[0] { slot.set(tid, iocap); }
                 }
                 let h = object::vcpu_handle(vcpu_id).ok_or(SE_ILLEGAL_OPERATION)?;
@@ -3481,7 +3447,7 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
         match label {
             INV_ARMVCPUSETTCB => {
                 if extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
-                let tcb_id = match extra.caps[0].kind {
+                let tcb_id = match extra.caps[0].kind() {
                     ObjKind::Tcb(id) => id,
                     _ => return Err(SE_ILLEGAL_OPERATION),
                 };
@@ -3591,18 +3557,20 @@ fn decode_ept_invocation(a: &Args, cap: Cap, slot: cspace::SlotRef, length: u64)
                 let _attr = get_arg(tid, 1);
                 let mut cur = slot.cap(tid);
                 // seL4: the table cap must not already be mapped.
-                if cur.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
-                let pml4_id = match a.extra.caps[0].kind {
+                if cur.mapped() { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+                let pml4_id = match a.extra.caps[0].kind() {
                     ObjKind::EptPml4(id) => id,
                     _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
                 };
+                let ept_asid_raw = a.extra.caps[0].ept_mapped_asid();
+                let ept_asid = if ept_asid_raw != 0 { ept_asid_raw } else { pml4_id & 0xffff };
                 let root = object::ept_pml4_pa(pml4_id).ok_or_else(|| {
                     error::set_invalid_capability(1);
                     SE_INVALID_CAPABILITY
                 })?;
                 // seL4 decodeX86EPTInvocation dispatches on the invocation
                 // label; a label/table kind mismatch is IllegalOperation.
-                let (table_id, level) = match (label, cap.kind) {
+                let (table_id, level) = match (label, cap.kind()) {
                     (INV_X86EPTPDPTMAP, ObjKind::EptPdpt(id)) => (id, 1u64),
                     (INV_X86EPTPDMAP, ObjKind::EptPd(id)) => (id, 2u64),
                     (INV_X86EPTPTMAP, ObjKind::EptPt(id)) => (id, 3u64),
@@ -3618,10 +3586,7 @@ fn decode_ept_invocation(a: &Args, cap: Cap, slot: cspace::SlotRef, length: u64)
                 if !crate::arch::x86_64::ept::attach_table(root, level as u32, gpa, table_pa) {
                     return Err(SE_DELETE_FIRST);
                 }
-                cur.mapped = true;
-                cur.map_type = crate::cap::MAP_EPT;
-                cur.mapped_asid = pml4_id;
-                cur.mapped_vaddr = gpa;
+                cur = cur.set_mapped(true, crate::cap::MAP_EPT, ept_asid, gpa);
                 slot.set(tid, cur);
                 object::ept_set_parent(table_id, pml4_id, gpa);
             }
@@ -3629,30 +3594,27 @@ fn decode_ept_invocation(a: &Args, cap: Cap, slot: cspace::SlotRef, length: u64)
                 let cur = slot.cap(tid);
                 // seL4 unmapEPT*: the cap must be the final capability
                 // (RevokeFirst otherwise), and the label must match the table.
-                if cap_has_children(cur.id) {
+                if cap_has_children(tid, slot) {
                     error::set_revoke_first(0);
                     return Err(SE_REVOKE_FIRST);
                 }
-                let (table_id, level) = match (label, cur.kind) {
+                let (table_id, level) = match (label, cur.kind()) {
                     (INV_X86EPTPDPTUNMAP, ObjKind::EptPdpt(id)) => (id, 1u64),
                     (INV_X86EPTPDUNMAP, ObjKind::EptPd(id)) => (id, 2u64),
                     (INV_X86EPTPTUNMAP, ObjKind::EptPt(id)) => (id, 3u64),
                     _ => return Err(SE_ILLEGAL_OPERATION),
                 };
-                if !cur.mapped || cur.map_type != crate::cap::MAP_EPT {
+                if !cur.mapped() || cur.map_type() != crate::cap::MAP_EPT {
                     return Err(SE_INVALID_CAPABILITY);
                 }
                 let table_pa = object::ept_table_pa(table_id).ok_or(SE_INVALID_CAPABILITY)?;
-                let root = object::ept_pml4_pa(cur.mapped_asid).ok_or(SE_INVALID_CAPABILITY)?;
-                let _ = crate::arch::x86_64::ept::detach_table(root, level as u32, cur.mapped_vaddr, table_pa);
+                let (pml4_id, _gpa) = object::ept_parent(table_id).unwrap_or((0, 0));
+                let root = object::ept_pml4_pa(pml4_id).ok_or(SE_INVALID_CAPABILITY)?;
+                let _ = crate::arch::x86_64::ept::detach_table(root, level as u32, cur.ept_mapped_addr(), table_pa);
                 // seL4 clearMemory: zero the detached table page.
                 unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, 4096) };
                 object::ept_set_parent(table_id, 0, 0);
-                let mut nc = cur;
-                nc.mapped = false;
-                nc.map_type = crate::cap::MAP_NONE;
-                nc.mapped_asid = 0;
-                nc.mapped_vaddr = 0;
+                let nc = cur.clear_ept_mapping();
                 slot.set(tid, nc);
             }
             _ => return Err(SE_ILLEGAL_OPERATION),
@@ -3684,17 +3646,17 @@ fn decode_iopagetable_invocation(
                 // device (rid != asidInvalid == 0) via its CapData.
                 if length < 1 || a.extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
                 let ioaddr = get_arg(tid, 0) & !0xfff;
-                if cap.mapped { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+                if cap.mapped() { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
                 let io_cap = a.extra.caps[0];
-                let io_id2 = match io_cap.kind {
+                let io_id2 = match io_cap.kind() {
                     ObjKind::IOSpace(id) => id,
                     _ => { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
                 };
-                let rid = io_cap.mapped_asid as u16;
+                let rid = io_cap.mapped_asid() as u16;
                 // seL4 master_iospace_cap has capPCIDevice == 0 (invalid) until
                 // CapData is applied (CNode_Mint/Mutate with IOSpace CapData:
                 // domainID in bits 32..47, bus/dev/fun in bits 48..63).
-                let domain_id = (io_cap.guard & 0xffff) as u16;
+                let domain_id = (io_cap.guard() & 0xffff) as u16;
                 if rid == 0 {
                     error::set_invalid_capability(0);
                     return Err(SE_INVALID_CAPABILITY);
@@ -3716,12 +3678,8 @@ fn decode_iopagetable_invocation(
                     if !crate::vmm::iommu_set_context(root, rid, true, table_pa, 2) {
                         return Err(SE_NOT_ENOUGH_MEMORY);
                     }
-                    cap.mapped = true;
-                    cap.map_type = crate::cap::MAP_IOSPACE;
-                    cap.mapped_asid = rid as u64;
-                    cap.mapped_vaddr = ioaddr;
-                    cap.radix = 0;
-                    cap.guard = io_id2;
+                    cap = cap.set_mapped(true, crate::cap::MAP_IOSPACE, rid as u64, ioaddr)
+                        .set_iopt_ios(io_id2, 0);
                     slot.set(tid, cap);
                     object::iopt_set_ios(io_id, io_id2);
                 } else {
@@ -3736,12 +3694,8 @@ fn decode_iopagetable_invocation(
                             return Err(SE_DELETE_FIRST);
                         }
                     };
-                    cap.mapped = true;
-                    cap.map_type = crate::cap::MAP_IOSPACE;
-                    cap.mapped_asid = rid as u64;
-                    cap.mapped_vaddr = ioaddr;
-                    cap.radix = level;
-                    cap.guard = io_id2;
+                    cap = cap.set_mapped(true, crate::cap::MAP_IOSPACE, rid as u64, ioaddr)
+                        .set_iopt_ios(io_id2, level as u8);
                     slot.set(tid, cap);
                     object::iopt_set_ios(io_id, io_id2);
                 }
@@ -3752,16 +3706,17 @@ fn decode_iopagetable_invocation(
             INV_X86IOPAGETABLEUNMAP => {
                 // seL4: only the final capability may unmap (RevokeFirst);
                 // then deleteIOPageTable and clearMemory the table page.
-                if cap_has_children(cap.id) {
+                if cap_has_children(tid, slot) {
                     error::set_revoke_first(0);
                     return Err(SE_REVOKE_FIRST);
                 }
                 let table_pa = object::iopt_pa(io_id);
-                if cap.mapped {
-                    let rid = cap.mapped_asid as u16;
-                    let ioaddr = cap.mapped_vaddr;
-                    let level = cap.radix;
-                    if let Some(ios_id) = object::idx(cap.guard).map(|_| cap.guard) {
+                if cap.mapped() {
+                    let rid = cap.mapped_asid() as u16;
+                    let ioaddr = cap.mapped_vaddr();
+                    let level = cap.io_page_table_level() as u64;
+                    let ios_id_saved = cap.iopt_ios_id();
+                    if let Some(ios_id) = object::idx(ios_id_saved).map(|_| ios_id_saved) {
                         if let Some(root) = object::iospace_root(ios_id) {
                             if level == 0 {
                                 let _ = crate::vmm::iommu_clear_context_root(root, rid, table_pa.unwrap_or(0));
@@ -3773,12 +3728,7 @@ fn decode_iopagetable_invocation(
                     if let Some(pa) = table_pa {
                         unsafe { core::ptr::write_bytes(pa as *mut u8, 0, 4096) };
                     }
-                    cap.mapped = false;
-                    cap.map_type = crate::cap::MAP_NONE;
-                    cap.mapped_asid = 0;
-                    cap.mapped_vaddr = 0;
-                    cap.radix = 0;
-                    cap.guard = 0;
+                    cap = cap.set_mapped(false, crate::cap::MAP_NONE, 0, 0).set_iopt_ios(0, 0);
                     slot.set(tid, cap);
                     object::iopt_set_ios(io_id, 0);
                 }
@@ -3821,7 +3771,7 @@ fn decode_ioport_control_invocation(a: &Args, length: u64) -> Result<(), u64> {
         if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
         let pid = object::create_ioport(first_port, last_port).ok_or(SE_NOT_ENOUGH_MEMORY)?;
         object::ioport_set_range(first_port, last_port, true);
-        dest.set(tid, Cap::new(ObjKind::IoPort(pid), Rights::ALL, 0));
+        dest.set(tid, Cap::io_port_with_id(pid, first_port, last_port));
         sched::task_mut(tid).state = sched::ST_RUNNABLE;
         complete_invocation_success(tid, a.is_call);
         Ok(())
@@ -3919,12 +3869,12 @@ pub fn timeout_fault_pub(tid: usize, badge: u64) {
     t.fault = object::FaultInfo { ty: FAULT_TIMEOUT, badge, consumed, ..object::FaultInfo::null() };
     t.lookup_fault = error::LookupFault::none();
     let cap = t.timeout_cap;
-    if let ObjKind::Endpoint(ep_id) = cap.kind {
+    if let ObjKind::Endpoint(ep_id) = cap.kind() {
         if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
             // seL4 handleTimeout -> sendFaultIPC(..., can_donate=false) with
             // the same do_call=false fault path (A31).
             let can_donate = false;
-            sched::send_ipc(true, false, cap.badge, cap.can_grant(), cap.can_grant_reply(),
+            sched::send_ipc(true, false, cap.badge(), cap.can_grant(), cap.can_grant_reply(),
                             can_donate, tid, ep_id);
             return;
         }

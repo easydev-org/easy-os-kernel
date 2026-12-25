@@ -126,8 +126,7 @@ pub fn grant_root_caps(t: usize) -> bool {
         object::asid_map_set(asid, object::ASID_MAP_VSPACE);
         object::vspace_assign_pool(root_cr3, pool, asid);
         let mut vc = vspace_cap;
-        vc.mapped = true;
-        vc.mapped_asid = asid;
+        vc = vc.set_vspace_mapped(true, asid);
         object::tcb_set_slot(tcb_id, object::TCB_VTABLE, vc);
         let _ = crate::sched::give_cap_raw(t, CAP_INIT_THREAD_VSPACE, vc);
     }
@@ -348,9 +347,7 @@ pub fn grant_root_caps(t: usize) -> bool {
                 if let Some(uid) = object::create_boot_untyped(cur, size) {
                     if let Some(e) = object::entry(uid) { e.mmio_len = size; }
                     let mut cap = Cap::new(ObjKind::Untyped(uid), Rights::ALL, 0);
-                    cap.block_size = size_bits;
-                    cap.free_index = 0;
-                    cap.is_device = false;
+                    cap = cap.set_block_size_device(size_bits, false);
                     if crate::sched::give_cap_raw(t, slot as usize, cap) {
                         if untyped_count == 0 { untyped_start = slot; }
                         untyped_list[untyped_count] = (cur, size_bits, 0);
@@ -375,9 +372,7 @@ pub fn grant_root_caps(t: usize) -> bool {
         if let Some(uid) = object::create_device_untyped(pg, size) {
             if let Some(e) = object::entry(uid) { e.mmio_len = size; }
             let mut cap = Cap::new(ObjKind::Untyped(uid), Rights::ALL, 0);
-            cap.block_size = bits;
-            cap.free_index = 0;
-            cap.is_device = true;
+            cap = cap.set_block_size_device(bits, true);
             if crate::sched::give_cap_raw(t, slot as usize, cap) {
                 untyped_list[untyped_count] = (pg, bits, 1);
                 untyped_count += 1;

@@ -318,9 +318,9 @@ pub(crate) fn do_ipc_transfer(sender: usize, ep_id: Option<u64>, badge: u64, can
                     let cap = x.caps[i];
                     if cap.is_null() { break; }
                     if let Some(ep) = ep_id {
-                        if let ObjKind::Endpoint(eid) = cap.kind {
+                        if let ObjKind::Endpoint(eid) = cap.kind() {
                             if eid == ep {
-                                ipc_buf::write(rt, IPC_W_CAPS + i, cap.badge);
+                                ipc_buf::write(rt, IPC_W_CAPS + i, cap.badge());
                                 unwrapped |= 1 << i;
                                 extra_caps_count = (i + 1) as u64;
                                 continue;
@@ -331,7 +331,8 @@ pub(crate) fn do_ipc_transfer(sender: usize, ep_id: Option<u64>, badge: u64, can
                         // seL4 transferCaps -> deriveCap: reject caps whose
                         // derivation is illegal (untyped with children,
                         // unmapped PageTable/VSpace, zombie, IRQControl).
-                        let nc = match cspace::derive_cap_checked(cap, cap.rights, None, cap.id) {
+                        let owner = x.slots[i].unwrap_or(cspace::SlotRef { cnode_id: 0, index: 0 });
+                        let nc = match cspace::derive_cap_checked(cap, sender, owner) {
                             Some(c) => c,
                             None => break,
                         };

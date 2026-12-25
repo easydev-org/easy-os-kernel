@@ -307,7 +307,7 @@ pub(crate) fn reserve_objs(n: usize) {
     }
 }
 
-pub(crate) const OBJ_ID_BASE: u64 = 0x1000_0000;
+pub(crate) const OBJ_ID_BASE: u64 = 0x1001;
 
 fn new_entry(ty: ObjType) -> Entry {
     let mut e = DEAD;

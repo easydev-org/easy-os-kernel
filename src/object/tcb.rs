@@ -1395,3 +1395,69 @@ pub fn sc_released_for_tcb(sc_id: u64, tid: usize) -> bool {
         _ => false,
     }
 }
+
+/// Object id of the VSpace whose ASID equals `asid` (0 if none). Used to
+/// resolve the parent VSpace of a mapped PageTable/Frame cap: seL4 stores the
+/// ASID in the cap and finds the root through the ASID table.
+pub fn vspace_by_asid(asid: u64) -> u64 {
+    if asid == 0 { return 0; }
+    for i in 0..objs().len() {
+        let e = &(*objs())[i];
+        if e.live && e.ty == ObjType::VSpace && e.asid_used == asid {
+            return OBJ_ID_BASE + (i as u64) + 1;
+        }
+    }
+    0
+}
+
+/// Resolve the VSpace object id for a capability that stores a VSpace ASID
+/// (seL4 findVSpaceForASID). easyos caps store the ASID in the cap payload.
+pub fn mapped_vs_id(cap: &crate::cap::Cap) -> u64 {
+    match cap.cap_type() {
+        crate::cap::captype::FRAME => vspace_by_asid(cap.frame_mapped_asid()),
+        crate::cap::captype::PAGE_TABLE | crate::cap::captype::PAGE_DIRECTORY
+        | crate::cap::captype::PDPT => vspace_by_asid(cap.page_table_mapped_asid()),
+        crate::cap::captype::IO_PAGE_TABLE => vspace_by_asid(cap.io_page_table_ioasid()),
+        _ => 0,
+    }
+}
+
+/// EPT PML4 object id whose assigned ASID equals `asid` (seL4
+/// findEPTForASID: walk the ASID map asid_map_ept -> ept_root).
+pub fn ept_pml4_by_asid(asid: u64) -> u64 {
+    if asid == 0 { return 0; }
+    // Prefer the ASID map (seL4 findEPTForASID).
+    for i in 0..objs().len() {
+        let e = &(*objs())[i];
+        if e.live && e.ty == ObjType::EptPml4 && e.asid_used == asid {
+            return OBJ_ID_BASE + (i as u64) + 1;
+        }
+    }
+    // Compatibility: easyos permits an EPT cap that was never ASID-assigned
+    // (its 16-bit payload carries the EPT PML4 object id low bits).
+    0
+}
+
+/// Resolve an EPT cap payload value to the EPT PML4 object id: first as an
+/// ASID (seL4 `asid_map_ept`), otherwise as the low 16 bits of the object id
+/// (easyos compatibility for caps that were never ASID-assigned).
+pub fn ept_pml4_by_ref(v: u64) -> u64 {
+    let by_asid = ept_pml4_by_asid(v);
+    if by_asid != 0 { return by_asid; }
+    for i in 0..objs().len() {
+        let e = &(*objs())[i];
+        if e.live && e.ty == ObjType::EptPml4 && (OBJ_ID_BASE + (i as u64) + 1) & 0xffff == v & 0xffff {
+            return OBJ_ID_BASE + (i as u64) + 1;
+        }
+    }
+    0
+}
+
+/// Assign the ASID to an EPT PML4 object (performASIDPoolInvocation for EPT).
+pub fn ept_set_asid(id: u64, asid: u64) {
+    if let Some(i) = idx(id) {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::EptPml4 {
+            (*objs())[i].asid_used = asid;
+        }
+    }
+}

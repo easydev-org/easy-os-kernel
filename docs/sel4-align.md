@@ -143,7 +143,16 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   kernel metadata is carved from untyped. Aligning those remaining allocations
   is the remaining object-model work.
 - Task/Entry side tables are global growable arrays rather than in-object
-  storage.
+  storage. Completed so far: `Cap` is now the seL4 16-byte `cap_t` tagged
+  union (two words, 5-bit `capType` in bits 59..63) with a 16-byte
+  `mdb_node_t` (`prev/next/revocable/firstBadged`), so `cte_t` is 32 bytes =
+  `1 << seL4_SlotBits`; CNode slot arrays live in the CNode's untyped memory
+  (`2^(radix+SlotBits)` bytes, compile-time asserted) and TCB embedded
+  CNode slots + kernel state live in the TCB's untyped memory. CNode/CNode
+  refill/revoke now follow seL4's MDB list (`cteInsert`, `cteMove`,
+  `cteSwap`, `emptySlot`, `isMDBParentOf`, `cteRevoke`, `isFinalCapability`).
+  Remaining: replace the global `Task` table with state embedded in the TCB
+  object, split `Entry` per object type, and drop the global `ObjTable`.
 - (removed) `easyos_payload` / `EASY_BOOTINFO_PAYLOAD` boot chunk (seL4-legal extra
   BootInfo chunk, platform extension).
 - x86 VMM nested-KVM compatibility heuristics (guest MSR shadows, EFER/IA32e

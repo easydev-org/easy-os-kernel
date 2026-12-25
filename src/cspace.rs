@@ -4,7 +4,7 @@
 //! `lookupSlotForCNodeOp`, `lookupCap`).
 #![allow(dead_code)]
 
-use crate::cap::{Cap, CapTable, ObjKind, Rights};
+use crate::cap::{Cap, CapTable, Rights, captype, VM_RIGHTS_NONE, VM_RIGHTS_READ, VM_RIGHTS_RW};
 use crate::error::{self, LookupFault};
 use crate::abi::*;
 use crate::sched;
@@ -37,12 +37,12 @@ pub struct SlotRef {
 impl SlotRef {
     pub fn cap(&self, tid: usize) -> Cap {
         cnode_table_ref(tid, self.cnode_id)
-            .and_then(|t| t.slot_ref(self.index).copied())
+            .map(|t| t.get_raw(self.index))
             .unwrap_or(crate::cap::EMPTY_CAP)
     }
     pub fn set(&self, tid: usize, cap: Cap) -> bool {
         match cnode_table(tid, self.cnode_id) {
-            Some(t) => match t.slot_mut(self.index) { Some(m) => { *m = cap; true } None => false },
+            Some(t) => t.set_slot(self.index, cap),
             None => false,
         }
     }
@@ -67,10 +67,11 @@ pub struct Resolved {
 /// seL4 `resolveAddressBits`.
 pub fn resolve(tid: usize, mut node_cap: Cap, capptr: u64, mut n_bits: u32) -> Result<Resolved, LookupFault> {
     loop {
-        let (cnode_id, radix, guard_bits, cap_guard) = match node_cap.kind {
-            ObjKind::CNode(id) => (id, node_cap.radix as u32, node_cap.guard_size as u32, node_cap.guard),
-            _ => return Err(LookupFault::invalid_root()),
-        };
+        if !node_cap.is_cnode() { return Err(LookupFault::invalid_root()); }
+        let radix = node_cap.cnode_radix() as u32;
+        let guard_bits = node_cap.cnode_guard_size() as u32;
+        let cap_guard = node_cap.cnode_guard();
+        let cnode_id = node_cap.cnode_ptr();
         let level_bits = radix + guard_bits;
         if level_bits == 0 { return Err(LookupFault::invalid_root()); }
         let guard = if guard_bits == 0 { 0 } else if guard_bits > n_bits { 0 }
@@ -88,7 +89,7 @@ pub fn resolve(tid: usize, mut node_cap: Cap, capptr: u64, mut n_bits: u32) -> R
         }
         n_bits -= level_bits;
         let next = slot.cap(tid);
-        if !matches!(next.kind, ObjKind::CNode(_)) {
+        if !next.is_cnode() {
             return Ok(Resolved { slot, bits_remaining: n_bits });
         }
         node_cap = next;
@@ -113,7 +114,7 @@ pub fn lookup_cap(tid: usize, cptr: u64) -> Result<(Cap, SlotRef), LookupFault> 
 pub fn lookup_slot_for_cnode_op(
     tid: usize, is_source: bool, root: Cap, capptr: u64, depth: u64,
 ) -> Result<SlotRef, u64> {
-    if !matches!(root.kind, ObjKind::CNode(_)) {
+    if !root.is_cnode() {
         error::set_failed_lookup(is_source, LookupFault::invalid_root());
         return Err(SE_FAILED_LOOKUP);
     }
@@ -154,99 +155,326 @@ pub fn insert_cap(tid: usize, slot: SlotRef, cap: Cap) -> bool {
     slot.set(tid, cap)
 }
 
-/// Allocate a fresh derived capability identity for an existing cap.
-pub fn derive_cap(cap: Cap, rights: Rights, new_badge: Option<u64>, parent_id: u64) -> Cap {
-    let mut c = cap;
-    c.rights = rights;
-    if let Some(b) = new_badge { c.badge = b; }
-    c.id = crate::cap::next_cap_id_pub();
-    c.parent_id = parent_id;
-    // seL4: CNode_Copy/Mint of a Frame cap yields an UNMAPPED capability (the
-    // mapping state belongs to the capability instance, so the copy can be
-    // mapped at another VA). PageTable/VSpace caps keep their mapped state
-    // (they are only derivable once mapped; see derive_cap_checked).
-    if let ObjKind::Frame(_) = cap.kind {
-        c.mapped = false;
-        c.mapped_asid = 0;
-        c.mapped_vaddr = 0;
+/// seL4 `isMDBParentOf(cte_a, cte_b)`.
+pub fn is_mdb_parent_of(a: &Cap, a_revocable: bool, b: &Cap, b_first_badged: bool) -> bool {
+    if !a_revocable { return false; }
+    if !same_region_as(a, b) { return false; }
+    match a.cap_type() {
+        captype::ENDPOINT => {
+            let badge = a.endpoint_badge();
+            if badge == 0 { return true; }
+            a.endpoint_badge() == b.endpoint_badge() && !b_first_badged
+        }
+        captype::NOTIFICATION => {
+            let badge = a.notification_badge();
+            if badge == 0 { return true; }
+            a.notification_badge() == b.notification_badge() && !b_first_badged
+        }
+        _ => true,
     }
-    c
 }
 
-/// seL4 `deriveCap`: returns None when the derived cap must be null
-/// (`RevokeFirst`/`IllegalOperation` for the caller to report).
-///   * untyped_cap: cannot be derived while it has child objects (RevokeFirst)
-///   * irq_control_cap: copy/mint yields a null cap (IllegalOperation)
-///   * arch caps (Frame/PageTable/VSpace) are copied as-is (rights masked by
-///     `maskCapRights` separately)
-pub fn derive_cap_checked(cap: Cap, rights: Rights, new_badge: Option<u64>, parent_id: u64) -> Option<Cap> {
-    match cap.kind {
-        ObjKind::Untyped(id) => {
-            if crate::object::untyped_has_children(id) { return None; }
+/// seL4 `sameRegionAs(cap_a, cap_b)`.
+pub fn same_region_as(a: &Cap, b: &Cap) -> bool {
+    match a.cap_type() {
+        captype::UNTYPED => {
+            if !crate::cap::cap_is_physical(b) { return false; }
+            let b_base = crate::cap::cap_obj_ptr(b);
+            if b_base == 0 { return false; }
+            let a_base = a.untyped_ptr();
+            let a_top = a_base + ((1u64 << a.untyped_block_size()) - 1);
+            let b_top = b_base + ((1u64 << b.cap_size_bits()) - 1);
+            a_base <= b_base && b_top <= a_top && b_base <= b_top
         }
-        ObjKind::IrqControl => return None,
-        // seL4 Arch_deriveCap: an unmapped PageTable or VSpace/root cap cannot
-        // be derived (IllegalOperation); a mapped one (= ASID assigned via
-        // ASIDPoolAssign) is copied as-is. Frame caps derive as unmapped.
-        ObjKind::PageTable(_) | ObjKind::VSpace(_) => {
-            if !cap.mapped { return None; }
+        captype::ENDPOINT => b.cap_type() == captype::ENDPOINT
+            && a.endpoint_ptr() == b.endpoint_ptr(),
+        captype::NOTIFICATION => b.cap_type() == captype::NOTIFICATION
+            && a.notification_ptr() == b.notification_ptr(),
+        captype::CNODE => b.cap_type() == captype::CNODE
+            && a.cnode_ptr() == b.cnode_ptr()
+            && a.cnode_radix() == b.cnode_radix(),
+        captype::THREAD => b.cap_type() == captype::THREAD
+            && a.thread_ptr() == b.thread_ptr(),
+        captype::REPLY => b.cap_type() == captype::REPLY
+            && a.reply_ptr() == b.reply_ptr(),
+        captype::DOMAIN => b.cap_type() == captype::DOMAIN,
+        captype::SCHED_CONTEXT => b.cap_type() == captype::SCHED_CONTEXT
+            && a.sched_context_ptr() == b.sched_context_ptr(),
+        captype::FRAME => {
+            if b.cap_type() != captype::FRAME { return false; }
+            a.frame_base() == b.frame_base() && a.frame_size() == b.frame_size()
         }
-        // seL4 deriveCap(zombie_cap) returns null_cap -> IllegalOperation.
-        ObjKind::Zombie(_) => return None,
-        _ => {}
+        captype::PAGE_TABLE | captype::PAGE_DIRECTORY | captype::PDPT => {
+            if a.cap_type() != b.cap_type() { return false; }
+            a.page_table_base() == b.page_table_base()
+        }
+        captype::VSPACE => b.cap_type() == captype::VSPACE && a.vspace_base() == b.vspace_base(),
+        captype::ASID_POOL => b.cap_type() == captype::ASID_POOL
+            && a.asid_pool_ptr() == b.asid_pool_ptr() && a.asid_pool_base() == b.asid_pool_base(),
+        captype::EPT_PT | captype::EPT_PD | captype::EPT_PDPT | captype::EPT_PML4 => {
+            a.cap_type() == b.cap_type() && a.ept_base() == b.ept_base()
+        }
+        captype::IO_PAGE_TABLE => b.cap_type() == captype::IO_PAGE_TABLE
+            && a.io_page_table_base() == b.io_page_table_base(),
+        captype::IO_SPACE => b.cap_type() == captype::IO_SPACE
+            && a.io_space_domain_id() == b.io_space_domain_id()
+            && a.io_space_pci_device() == b.io_space_pci_device(),
+        captype::VCPU => b.cap_type() == captype::VCPU && a.vcpu_ptr() == b.vcpu_ptr(),
+        captype::IRQ_HANDLER => b.cap_type() == captype::IRQ_HANDLER
+            && a.irq_handler_irq() == b.irq_handler_irq(),
+        captype::IO_PORT => b.cap_type() == captype::IO_PORT
+            && a.io_port_first() == b.io_port_first()
+            && a.io_port_last() == b.io_port_last(),
+        _ => false,
     }
-    Some(derive_cap(cap, rights, new_badge, parent_id))
 }
 
-/// seL4 `maskCapRights`: restrict a capability's rights.
-pub fn mask_cap_rights(rights: Rights, cap: Cap) -> Cap {
-    let mut c = cap;
-    match cap.kind {
-        ObjKind::Endpoint(_) | ObjKind::Notification(_) => {
-            c.rights = Rights(cap.rights.0 & rights.0);
+/// seL4 `sameObjectAs(cap_a, cap_b)`.
+pub fn same_object_as(a: &Cap, b: &Cap) -> bool {
+    if a.cap_type() == captype::UNTYPED || a.cap_type() == captype::IRQ_CONTROL { return false; }
+    if a.is_arch() && b.is_arch() { return same_region_as(a, b); }
+    same_region_as(a, b)
+}
+
+/// MDB link token for a slot: `CTE_REF(cte)` equivalent.  The CNode object id
+/// lives in the high bits, the slot index in the low 24 bits; 0 is null.
+#[inline]
+pub fn slot_token(slot: SlotRef) -> u64 {
+    if slot.cnode_id == 0 { return 0; }
+    // seL4 `mdbNext` is a 2-bit-aligned pointer: keep the low two bits zero
+    // by shifting the slot index left by 2 (MdbNode masks `next & !0x3`).
+    (slot.cnode_id << 26) | ((slot.index as u64 & 0xff_ffff) << 2)
+}
+#[inline]
+pub fn cte_to_slot(token: u64) -> SlotRef {
+    SlotRef { cnode_id: token >> 26, index: ((token >> 2) & 0xff_ffff) as usize }
+}
+
+#[inline]
+fn cte_mdb(tid: usize, slot: SlotRef) -> Option<crate::cap::MdbNode> {
+    cnode_table_ref(tid, slot.cnode_id).map(|t| t.mdb(slot.index))
+}
+#[inline]
+fn cte_set_mdb(tid: usize, slot: SlotRef, mdb: crate::cap::MdbNode) {
+    if let Some(t) = cnode_table(tid, slot.cnode_id) { t.set_mdb(slot.index, mdb); }
+}
+#[inline]
+pub fn cte_set_cap(tid: usize, slot: SlotRef, cap: Cap) {
+    if let Some(t) = cnode_table(tid, slot.cnode_id) { t.set_slot(slot.index, cap); }
+}
+
+/// seL4 `cteInsert(newCap, srcSlot, destSlot)`: insert `new_cap` at
+/// `dest_slot` (must be empty) as an MDB child of `src_slot`.
+pub fn cte_insert(tid: usize, new_cap: Cap, src_slot: SlotRef, dest_slot: SlotRef) {
+    let src_cap = src_slot.cap(tid);
+    let src_mdb = cte_mdb(tid, src_slot).unwrap_or(crate::cap::MdbNode::NULL);
+    let revocable = crate::cap::is_cap_revocable(&new_cap, &src_cap);
+    let next = src_mdb.next();
+    let new_mdb = crate::cap::MdbNode::new(next, revocable, revocable, slot_token(src_slot));
+    cte_set_cap(tid, dest_slot, new_cap);
+    cte_set_mdb(tid, dest_slot, new_mdb);
+    cte_set_mdb(tid, src_slot, src_mdb.set_next(slot_token(dest_slot)));
+    if next != 0 {
+        let ns = cte_to_slot(next);
+        if let Some(nm) = cte_mdb(tid, ns) {
+            cte_set_mdb(tid, ns, nm.set_prev(slot_token(dest_slot)));
         }
-        // seL4 Arch_maskCapRights (x86): a Frame cap's VM rights are masked by
-        // the requested rights: read is required for any access, write only
-        // with read+write; write-only or no-read yields VMKernelOnly (no access).
-        ObjKind::Frame(_) => {
-            let mut r = cap.rights;
-            if rights.contains(Rights::READ) {
-                if !cap.rights.contains(Rights::READ) { r = Rights::NONE; }
-                else if !rights.contains(Rights::WRITE) { r = Rights(r.0 & !Rights::WRITE.0); }
-            } else {
-                r = Rights::NONE;
-            }
-            c.rights = r;
-        }
-        _ => {}
     }
-    c
+}
+
+/// seL4 `cteMove(newCap, srcSlot, destSlot)`: move the CTE (cap + MDB links)
+/// from `src_slot` to the empty `dest_slot`.
+pub fn cte_move(tid: usize, new_cap: Cap, src_slot: SlotRef, dest_slot: SlotRef) {
+    let mdb = cte_mdb(tid, src_slot).unwrap_or(crate::cap::MdbNode::NULL);
+    let tok_dst = slot_token(dest_slot);
+    cte_set_cap(tid, dest_slot, new_cap);
+    cte_set_mdb(tid, dest_slot, mdb);
+    cte_set_cap(tid, src_slot, Cap::null());
+    cte_set_mdb(tid, src_slot, crate::cap::MdbNode::NULL);
+    let prev = mdb.prev();
+    if prev != 0 {
+        let ps = cte_to_slot(prev);
+        if let Some(pm) = cte_mdb(tid, ps) { cte_set_mdb(tid, ps, pm.set_next(tok_dst)); }
+    }
+    let next = mdb.next();
+    if next != 0 {
+        let ns = cte_to_slot(next);
+        if let Some(nm) = cte_mdb(tid, ns) { cte_set_mdb(tid, ns, nm.set_prev(tok_dst)); }
+    }
+}
+
+/// seL4 `cteSwap(cap1, slot1, cap2, slot2)`: swap two CTEs (cap + MDB).
+pub fn cte_swap(tid: usize, slot1: SlotRef, slot2: SlotRef) {
+    if slot1.cnode_id == slot2.cnode_id && slot1.index == slot2.index { return; }
+    let cap1 = slot1.cap(tid);
+    let cap2 = slot2.cap(tid);
+    let mdb1 = cte_mdb(tid, slot1).unwrap_or(crate::cap::MdbNode::NULL);
+    let mdb2 = cte_mdb(tid, slot2).unwrap_or(crate::cap::MdbNode::NULL);
+    let tok1 = slot_token(slot1);
+    let tok2 = slot_token(slot2);
+    cte_set_cap(tid, slot1, cap2);
+    cte_set_cap(tid, slot2, cap1);
+    cte_set_mdb(tid, slot1, mdb2);
+    cte_set_mdb(tid, slot2, mdb1);
+    let p1 = mdb1.prev();
+    if p1 != 0 { let ps = cte_to_slot(p1); if let Some(pm) = cte_mdb(tid, ps) { cte_set_mdb(tid, ps, pm.set_next(tok2)); } }
+    let n1 = mdb1.next();
+    if n1 != 0 { let ns = cte_to_slot(n1); if let Some(nm) = cte_mdb(tid, ns) { cte_set_mdb(tid, ns, nm.set_prev(tok2)); } }
+    let p2 = mdb2.prev();
+    if p2 != 0 { let ps = cte_to_slot(p2); if let Some(pm) = cte_mdb(tid, ps) { cte_set_mdb(tid, ps, pm.set_next(tok1)); } }
+    let n2 = mdb2.next();
+    if n2 != 0 { let ns = cte_to_slot(n2); if let Some(nm) = cte_mdb(tid, ns) { cte_set_mdb(tid, ns, nm.set_prev(tok1)); } }
+}
+
+/// seL4 `emptySlot(slot)`: unlink the CTE from the MDB list and make it null.
+/// Returns the capability that was in the slot.
+pub fn empty_slot(tid: usize, slot: SlotRef) -> Cap {
+    let cap = slot.cap(tid);
+    if cap.is_null() { return cap; }
+    let mdb = cte_mdb(tid, slot).unwrap_or(crate::cap::MdbNode::NULL);
+    let prev = mdb.prev();
+    let next = mdb.next();
+    if prev != 0 {
+        let ps = cte_to_slot(prev);
+        if let Some(pm) = cte_mdb(tid, ps) { cte_set_mdb(tid, ps, pm.set_next(next)); }
+    }
+    if next != 0 {
+        let ns = cte_to_slot(next);
+        if let Some(nm) = cte_mdb(tid, ns) {
+            cte_set_mdb(tid, ns, nm.set_prev(prev).set_first_badged(nm.first_badged() || mdb.first_badged()));
+        }
+    }
+    cte_set_cap(tid, slot, Cap::null());
+    cte_set_mdb(tid, slot, crate::cap::MdbNode::NULL);
+    cap
+}
+
+/// seL4 `isMDBParentOf(cte_a, cte_b)` on two slots.
+pub fn slot_is_mdb_parent_of(tid: usize, a: SlotRef, b: SlotRef) -> bool {
+    let ma = cte_mdb(tid, a).unwrap_or(crate::cap::MdbNode::NULL);
+    let mb = cte_mdb(tid, b).unwrap_or(crate::cap::MdbNode::NULL);
+    is_mdb_parent_of(&a.cap(tid), ma.revocable(), &b.cap(tid), mb.first_badged())
+}
+
+/// seL4 `ensureNoChildren(slot)`: true if the slot has an MDB child.
+pub fn cte_has_children(tid: usize, slot: SlotRef) -> bool {
+    let mdb = match cte_mdb(tid, slot) { Some(m) => m, None => return false };
+    let next = mdb.next();
+    if next == 0 { return false; }
+    let ns = cte_to_slot(next);
+    if ns.cap(tid).is_null() { return false; }
+    slot_is_mdb_parent_of(tid, slot, ns)
+}
+
+/// seL4 `isFinalCapability(cte)`: true when no neighbour in the MDB list
+/// refers to the same object.
+pub fn is_final_capability(tid: usize, slot: SlotRef) -> bool {
+    let mdb = match cte_mdb(tid, slot) { Some(m) => m, None => return true };
+    let cap = slot.cap(tid);
+    let prev = mdb.prev();
+    if prev != 0 {
+        let pc = cte_to_slot(prev).cap(tid);
+        if same_object_as(&pc, &cap) { return false; }
+    }
+    let next = mdb.next();
+    if next != 0 {
+        let nc = cte_to_slot(next).cap(tid);
+        return !same_object_as(&cap, &nc);
+    }
+    true
+}
+
+/// Collect every MDB child slot of `slot` (seL4 `cteRevoke` loop condition).
+pub fn mdb_children_of(tid: usize, slot: SlotRef) -> alloc::vec::Vec<SlotRef> {
+    let mut out = alloc::vec::Vec::new();
+    let mut next = cte_mdb(tid, slot).map(|m| m.next()).unwrap_or(0);
+    let mut guard = 0u64;
+    while next != 0 && guard < 1_000_000 {
+        guard += 1;
+        let ns = cte_to_slot(next);
+        let ncap = ns.cap(tid);
+        if ncap.is_null() { break; }
+        if !slot_is_mdb_parent_of(tid, slot, ns) { break; }
+        out.push(ns);
+        next = cte_mdb(tid, ns).map(|m| m.next()).unwrap_or(0);
+    }
+    out
+}
+
+/// seL4 `deriveCap(slot, cap)`: returns `Err(lookup, RevokeFirst?)` or `None`
+/// when the derived cap is a null cap (IllegalOperation).
+pub fn derive_cap_checked(cap: Cap, owner_tid: usize, owner: SlotRef) -> Option<Cap> {
+    match cap.cap_type() {
+        captype::ZOMBIE => None,
+        captype::IRQ_CONTROL => None,
+        captype::UNTYPED => {
+            if cte_has_children(owner_tid, owner) { return None; }
+            return Some(cap);
+        }
+        // seL4 Arch_deriveCap: an unmapped PageTable/VSpace root cannot be
+        // derived; frame caps derive as unmapped copies.
+        captype::PAGE_TABLE | captype::PAGE_DIRECTORY | captype::PDPT | captype::VSPACE => {
+            if !cap.page_table_is_mapped() && !cap.vspace_is_mapped() { None } else { Some(cap) }
+        }
+        captype::FRAME => Some(cap.frame_clear_mapping()),
+        _ => Some(cap),
+    }
+}
+
+/// seL4 `maskCapRights(mask, cap)`.
+pub fn mask_cap_rights(mask: Rights, cap: Cap) -> Cap {
+    match cap.cap_type() {
+        captype::ENDPOINT => {
+            let send = cap.ep_can_send() && mask.contains(Rights::WRITE);
+            let recv = cap.ep_can_receive() && mask.contains(Rights::READ);
+            let grant = cap.ep_can_grant() && mask.contains(Rights::GRANT);
+            let gr = cap.ep_can_grant_reply() && mask.contains(Rights::GRANT_REPLY);
+            let w0 = (cap.words[0] & !(0xf << 55))
+                | ((send as u64) << 55) | ((recv as u64) << 56)
+                | ((grant as u64) << 57) | ((gr as u64) << 58);
+            Cap { words: [w0, cap.words[1]] }
+        }
+        captype::NOTIFICATION => {
+            let send = cap.ep_can_send() & mask.contains(Rights::WRITE);
+            let recv = cap.ep_can_receive() & mask.contains(Rights::READ);
+            let w0 = (cap.words[0] & !((1u64 << 57) | (1u64 << 58)))
+                | ((send as u64) << 57) | ((recv as u64) << 58);
+            Cap { words: [w0, cap.words[1]] }
+        }
+        captype::FRAME => {
+            // seL4 maskVMRights: kernel-only stays kernel-only; read requires
+            // both the request and the cap to allow read; write requires
+            // read+write on both.
+            let req = mask;
+            let vm = match cap.frame_vm_rights() {
+                VM_RIGHTS_RW => if req.contains(Rights::READ) && req.contains(Rights::WRITE) { VM_RIGHTS_RW }
+                    else if req.contains(Rights::READ) { VM_RIGHTS_READ } else { VM_RIGHTS_NONE },
+                VM_RIGHTS_READ => if req.contains(Rights::READ) { VM_RIGHTS_READ } else { VM_RIGHTS_NONE },
+                _ => VM_RIGHTS_NONE,
+            };
+            cap.frame_set_vm_rights(vm)
+        }
+        _ => cap,
+    }
 }
 
 /// seL4 `updateCapData(preserve, newData, cap)`.
 pub fn update_cap_data(preserve: bool, new_data: u64, cap: Cap) -> Cap {
-    let mut c = cap;
-    match cap.kind {
-        ObjKind::Endpoint(_) | ObjKind::Notification(_) => {
-            if !preserve && cap.badge == 0 {
-                c.badge = new_data;
-                c
+    match cap.cap_type() {
+        captype::ENDPOINT | captype::NOTIFICATION => {
+            if !preserve && cap.badge_value() == 0 {
+                cap.set_badge_value(new_data)
             } else {
-                crate::cap::EMPTY_CAP
+                Cap::null()
             }
         }
-        ObjKind::CNode(_) => {
+        captype::CNODE => {
             let guard_size = (new_data & 0x3f) as u8;
-            if guard_size as u32 + cap.radix as u32 > 64 {
-                return crate::cap::EMPTY_CAP;
-            }
+            if guard_size as u32 + cap.cnode_radix() as u32 > 64 { return Cap::null(); }
             let guard = (new_data >> 6) & if guard_size >= 64 { u64::MAX } else { (1u64 << guard_size) - 1 };
-            c.guard = guard;
-            c.guard_size = guard_size;
-            c
+            cap.cnode_set_guard(guard, guard_size)
         }
-        #[cfg(target_arch = "x86_64")]
-        ObjKind::IOSpace(_) => {
+        captype::IO_SPACE => {
             // seL4 Arch_updateCapData (cap_io_space_cap): CapData layout for
             // x86_64 has 32 bits padding, then domainID(16), pciBus(8),
             // pciDev(5), pciFun(3). Only the master cap (PCIDevice == 0) can
@@ -255,24 +483,25 @@ pub fn update_cap_data(preserve: bool, new_data: u64, cap: Cap) -> Cap {
             let bus = ((new_data >> 48) & 0xff) as u16;
             let dev = ((new_data >> 56) & 0x1f) as u16;
             let fun = ((new_data >> 61) & 0x7) as u16;
-            let rid = (bus << 8) | (dev << 3) | fun;
-            if !preserve && cap.mapped_asid == 0 && domain_id != 0 {
-                c.mapped_asid = rid as u64;
-                c.guard = domain_id as u64;
-                c
+            let rid = ((bus << 8) | (dev << 3) | fun) as u16;
+            if !preserve && cap.io_space_pci_device() == 0 && domain_id != 0 {
+                cap.io_space_set_data(domain_id as u64, rid as u64)
             } else {
-                crate::cap::EMPTY_CAP
+                Cap::null()
             }
         }
-        _ => c,
+        _ => cap,
     }
 }
 
-/// True if `cap` is a valid CNode root (CNode cap).
-pub fn is_valid_cnode(cap: &Cap) -> bool { matches!(cap.kind, ObjKind::CNode(_)) }
+/// True if `cap` is a valid CNode root cap.
+pub fn is_valid_cnode(cap: &Cap) -> bool { cap.is_cnode() }
 
-/// True if `cap` is a VSpace root cap that has an ASID assigned (seL4
-/// `isValidVTableRoot`: cap must be mapped via ASIDPoolAssign).
+/// seL4 `isValidVTableRoot`: VSpace root cap with an ASID assigned.
 pub fn is_valid_vspace(cap: &Cap) -> bool {
-    matches!(cap.kind, ObjKind::VSpace(_)) && cap.mapped
+    match cap.cap_type() {
+        captype::VSPACE => cap.vspace_is_mapped(),
+        captype::PAGE_TABLE => cap.page_table_is_mapped(),
+        _ => false,
+    }
 }

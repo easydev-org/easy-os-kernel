@@ -107,7 +107,9 @@ pub fn set_task_cspace(tid: usize, cnode_id: u64, cap: Cap) -> bool {
 pub fn give_cap_at(tid: usize, slot: usize, kind: ObjKind, rights: Rights, badge: u64) -> Option<usize> {
     let t = task_mut(tid);
     if t.caps.capacity() == 0 { let _ = t.caps.init(ROOT_CNODE_SIZE_BITS as u8); }
-    if task_caps_mut(tid).mint_at(slot, kind, rights, badge, 0) { Some(slot) } else { None }
+    let c = Cap::new(kind, rights, badge);
+    let mdb = crate::cap::MdbNode::new(0, true, true, 0);
+    if task_caps_mut(tid).insert_with_mdb(slot, c, mdb) { Some(slot) } else { None }
 }
 
 pub fn give_cap(tid: usize, kind: ObjKind, rights: Rights, badge: u64) -> Option<usize> {
@@ -115,14 +117,17 @@ pub fn give_cap(tid: usize, kind: ObjKind, rights: Rights, badge: u64) -> Option
     if t.caps.capacity() == 0 { let _ = t.caps.init(ROOT_CNODE_SIZE_BITS as u8); }
     let root = task_caps_mut(tid);
     let slot = root.first_free()?;
-    if root.mint_at(slot, kind, rights, badge, 0) { Some(slot) } else { None }
+    let c = Cap::new(kind, rights, badge);
+    let mdb = crate::cap::MdbNode::new(0, true, true, 0);
+    if task_caps_mut(tid).insert_with_mdb(slot, c, mdb) { Some(slot) } else { None }
 }
 
 /// Place a capability (with its full CNode/guard data) into a task slot.
 pub fn give_cap_raw(tid: usize, slot: usize, cap: Cap) -> bool {
     let t = task_mut(tid);
     if t.caps.capacity() == 0 { let _ = t.caps.init(ROOT_CNODE_SIZE_BITS as u8); }
-    task_caps_mut(tid).insert(slot, cap)
+    let mdb = crate::cap::MdbNode::new(0, true, true, 0);
+    task_caps_mut(tid).insert_with_mdb(slot, cap, mdb)
 }
 
 /// Create a user task running in a page-table root `root`. Starts suspended.
@@ -306,7 +311,7 @@ pub fn sc_tick(now: u64) -> bool {
                     // seL4 endTimeslice: Timeout fault only for non-round-robin
                     // SCs with a valid timeout handler, else postpone to refill.
                     let cap = t.timeout_cap;
-                    if let crate::cap::ObjKind::Endpoint(_) = cap.kind {
+                    if let crate::cap::ObjKind::Endpoint(_) = cap.kind() {
                         if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
                             let badge = if t.sc_obj != 0 { crate::object::sc_badge(t.sc_obj) } else { 0 };
                             timeout = Some((c, badge));
@@ -416,8 +421,8 @@ pub fn ensure_task_for_tcb(tcb_id: u64) -> Option<usize> {
     t.tcb_obj = tcb_id;
     t.shared_vspace = true;
     t.root_cap = c_cap;
-    if let ObjKind::CNode(id) = c_cap.kind { t.cspace = id; }
-    if let ObjKind::VSpace(vs) = v_cap.kind {
+    if let ObjKind::CNode(id) = c_cap.kind() { t.cspace = id; }
+    if let ObjKind::VSpace(vs) = v_cap.kind() {
         if let Some(root) = crate::object::vspace_root(vs) {
             t.cr3 = root;
             t.pcid = crate::object::vspace_pcid(root);
@@ -426,7 +431,7 @@ pub fn ensure_task_for_tcb(tcb_id: u64) -> Option<usize> {
     t.ipcbuf_cap = b_cap;
     let buf_va = crate::object::tcb_ipcbuf_va(tcb_id);
     t.ipcbuf_va = buf_va;
-    if let ObjKind::Frame(fid) = b_cap.kind {
+    if let ObjKind::Frame(fid) = b_cap.kind() {
         if let Some(phys) = crate::object::frame_info(fid) {
             t.ipcbuf_phys = phys + (buf_va & 0xfff);
         }

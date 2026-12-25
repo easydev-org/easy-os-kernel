@@ -16,187 +16,57 @@ pub(crate) fn tcb_set_slot_by_base(base: u64, slot: usize, cap: crate::cap::Cap)
     unsafe { *(base as *mut crate::cap::Cap).add(slot) = cap; }
 }
 
-/// Remove capability instance `root_id` and its whole derivation subtree from
-/// every capability table (seL4 MDB revoke across CSpace trees).
-pub fn revoke_cap_subtree(root_id: u64) -> usize {
-    use alloc::vec::Vec;
-    if root_id == 0 { return 0; }
-    let mut children: Vec<(u64, u64)> = Vec::new();
-    fn record_caps(children: &mut Vec<(u64, u64)>, caps: &crate::cap::CapTable) {
-        let cap = caps.capacity();
-        for s in 0..cap {
-            if let Some(c) = caps.get(s) {
-                if c.kind == crate::cap::ObjKind::Empty { continue; }
-                if c.parent_id != 0 { children.push((c.parent_id, c.id)); }
+/// seL4 `cteRevoke` on one slot: walk the MDB list starting at the slot's
+/// `mdbNext`, deleting every entry that `isMDBParentOf(slot, child)` accepts.
+/// Returns the number of descendant capabilities removed. The capability at
+/// `root` itself is kept (as required by seL4).
+pub fn revoke_mdb_subtree(tid: usize, root: crate::cspace::SlotRef) -> usize {
+    use crate::cspace::{cte_to_slot, empty_slot, SlotRef};
+    let mut cleared: alloc::vec::Vec<SlotRef> = alloc::vec::Vec::new();
+    let mut n = 0usize;
+    // seL4 cteRevoke loop: always re-read the slot's mdbNext because deleting
+    // the child updates the list.
+    let mut guard = 0u64;
+    loop {
+        guard += 1;
+        if guard > 1_000_000 { break; }
+        let next_tok = match crate::cspace::cnode_table_ref(tid, root.cnode_id) {
+            Some(t) => t.mdb(root.index).next(),
+            None => break,
+        };
+        if next_tok == 0 { break; }
+        let child = cte_to_slot(next_tok);
+        let ccap = child.cap(tid);
+        if ccap.is_null() { break; }
+        if !crate::cspace::slot_is_mdb_parent_of(tid, root, child) { break; }
+        // seL4 cteDelete(child, true): finalise the descendant capability
+        // (while it is still MDB-linked), then unlink it from the MDB.
+        let is_final = crate::cspace::is_final_capability(tid, child);
+        let removed = empty_slot(tid, child);
+        if !removed.is_null() {
+            cleared.push(child);
+            let embedded = matches!(removed.kind(), crate::cap::ObjKind::Tcb(_) | crate::cap::ObjKind::CNode(_) | crate::cap::ObjKind::Zombie(_));
+            if !embedded {
+                crate::syscall::finalise_cap(removed);
+            } else if is_final {
+                crate::syscall::finalise_cap_value(removed, Some(child), tid);
             }
+            n += 1;
         }
     }
-    for t in 0..crate::sched::task_count() {
-        record_caps(&mut children, &crate::sched::task_caps(t));
-        let task = crate::sched::task_ref(t);
-        for c in [task.root_cap, task.ipcbuf_cap, task.fault_cap, task.timeout_cap] {
-            if c.kind != crate::cap::ObjKind::Empty && c.parent_id != 0 { children.push((c.parent_id, c.id)); }
-        }
-    }
-    unsafe {
-        for i in 0..objs().len() {
-            let e = &(*objs())[i];
-            if !e.live { continue; }
-            if e.ty == ObjType::Tcb {
-                for s in 0..crate::cap::TCB_CNODE_SLOTS {
-                    let c = tcb_slot_by_base(e.frame, s);
-                    if c.kind != crate::cap::ObjKind::Empty && c.parent_id != 0 {
-                        children.push((c.parent_id, c.id));
-                    }
-                }
-                continue;
-            }
-            if e.ty != ObjType::CNode || e.cnode.capacity() == 0 { continue; }
-            record_caps(&mut children, &e.cnode);
-        }
-    }
-    let mut ids: Vec<u64> = Vec::new();
-    ids.push(root_id);
-    let mut head = 0usize;
-    while head < ids.len() {
-        let cur = ids[head];
-        head += 1;
-        for &(parent, child) in children.iter() {
-            if parent == cur && !ids.contains(&child) { ids.push(child); }
-        }
-        if ids.len() > 1_000_000 { break; }
-    }
-    // seL4 cteRevoke: remove every derived capability but KEEP the capability
-    // at the revoked slot itself (root_id), so only descendants are cleared.
-    let desc: Vec<u64> = ids.iter().copied().filter(|&id| id != root_id).collect();
-    let mut n = 0;
-    if !desc.is_empty() {
-        for t in 0..crate::sched::task_count() {
-            let caps = &mut crate::sched::task_caps_mut(t);
-            n += caps.revoke_ids(&desc, 0);
-        }
-        unsafe {
-            for i in 0..objs().len() {
-                let e = &mut (*objs())[i];
-                if !e.live { continue; }
-                if e.ty == ObjType::Tcb {
-                    for s in 0..crate::cap::TCB_CNODE_SLOTS {
-                        let c = tcb_slot_by_base(e.frame, s);
-                        if c.kind != crate::cap::ObjKind::Empty && desc.contains(&c.id) {
-                            tcb_set_slot_by_base(e.frame, s, crate::cap::EMPTY_CAP);
-                            n += 1;
-                        }
-                    }
-                    continue;
-                }
-                if e.ty != ObjType::CNode || e.cnode.capacity() == 0 { continue; }
-                n += e.cnode.revoke_ids(&desc, 0);
-            }
-        }
-    }
+    let _ = cleared;
     n
 }
 
-/// seL4 `cteRevoke` + finalise: revoke the derivation subtree under `root_id`,
-/// then finalise any object whose last capability was removed by the revoke
-/// (frame released, endpoint/notification waiters cancelled, TCB prepared,
-/// untyped children reclaimed). This is what CNode_Revoke must do: capability
-/// removal is only the first half of seL4's delete; the finalise step frees
-/// the object. Returns the number of slots cleared.
-pub fn revoke_and_finalise(root_id: u64) -> usize {
-    if root_id == 0 { return 0; }
-    // Collect the object kinds whose capabilities are in the revoked subtree
-    // BEFORE clearing them, so we can decide finalisation afterwards.
-    use alloc::vec::Vec;
-    let mut children: Vec<(u64, u64)> = Vec::new();
-    fn record_caps(children: &mut Vec<(u64, u64)>, caps: &crate::cap::CapTable) {
-        let cap = caps.capacity();
-        for s in 0..cap {
-            if let Some(c) = caps.get(s) {
-                if c.kind == crate::cap::ObjKind::Empty { continue; }
-                if c.parent_id != 0 { children.push((c.parent_id, c.id)); }
-            }
-        }
-    }
-    let mut kinds: Vec<crate::cap::ObjKind> = Vec::new();
-    let seen_kinds = |k: crate::cap::ObjKind, kinds: &mut Vec<crate::cap::ObjKind>| {
-        if k != crate::cap::ObjKind::Empty && !kinds.contains(&k) { kinds.push(k); }
-    };
-    for t in 0..crate::sched::task_count() {
-        let caps = crate::sched::task_caps(t);
-        record_caps(&mut children, &caps);
-        for s in 0..caps.capacity() { if let Some(c) = caps.get(s) { seen_kinds(c.kind, &mut kinds); } }
-        let task = crate::sched::task_ref(t);
-        for c in [task.root_cap, task.ipcbuf_cap, task.fault_cap, task.timeout_cap] {
-            seen_kinds(c.kind, &mut kinds);
-            if c.kind != crate::cap::ObjKind::Empty && c.parent_id != 0 { children.push((c.parent_id, c.id)); }
-        }
-    }
-    unsafe {
-        for i in 0..objs().len() {
-            let e = &(*objs())[i];
-            if !e.live { continue; }
-            if e.ty == ObjType::Tcb {
-                for s in 0..crate::cap::TCB_CNODE_SLOTS {
-                    let c = tcb_slot_by_base(e.frame, s);
-                    if c.kind != crate::cap::ObjKind::Empty {
-                        seen_kinds(c.kind, &mut kinds);
-                        if c.parent_id != 0 { children.push((c.parent_id, c.id)); }
-                    }
-                }
-                continue;
-            }
-            if e.ty != ObjType::CNode || e.cnode.capacity() == 0 { continue; }
-            record_caps(&mut children, &e.cnode);
-            let caps = &e.cnode;
-            for s in 0..caps.capacity() { if let Some(c) = caps.get(s) { seen_kinds(c.kind, &mut kinds); } }
-        }
-    }
-    let mut ids: Vec<u64> = Vec::new();
-    ids.push(root_id);
-    let mut head = 0usize;
-    while head < ids.len() {
-        let cur = ids[head];
-        head += 1;
-        for &(parent, child) in children.iter() {
-            if parent == cur && !ids.contains(&child) { ids.push(child); }
-        }
-        if ids.len() > 1_000_000 { break; }
-    }
-    let desc: Vec<u64> = ids.iter().copied().filter(|&id| id != root_id).collect();
-    // Only finalise objects whose caps actually live in the revoked subtree;
-    // remember those still referenced by the revoked caps before clearing.
-    let mut candidates: Vec<crate::cap::ObjKind> = Vec::new();
-    let desc_matches = |c: &crate::cap::Cap| c.id != 0 && desc.contains(&c.id);
-    for t in 0..crate::sched::task_count() {
-        let caps = crate::sched::task_caps(t);
-        for s in 0..caps.capacity() {
-            if let Some(c) = caps.get(s) { if desc_matches(&c) && !candidates.contains(&c.kind) { candidates.push(c.kind); } }
-        }
-        let task = crate::sched::task_ref(t);
-        for c in [task.root_cap, task.ipcbuf_cap, task.fault_cap, task.timeout_cap] {
-            if desc_matches(&c) && !candidates.contains(&c.kind) { candidates.push(c.kind); }
-        }
-    }
-    unsafe {
-        for i in 0..objs().len() {
-            let e = &(*objs())[i];
-            if !e.live || e.ty != ObjType::CNode || e.cnode.capacity() == 0 { continue; }
-            let caps = &e.cnode;
-            for s in 0..caps.capacity() {
-                if let Some(c) = caps.get(s) { if desc_matches(&c) && !candidates.contains(&c.kind) { candidates.push(c.kind); } }
-            }
-        }
-    }
-    let n = revoke_cap_subtree(root_id);
-    // finalise any candidate object that no longer has any cap referring to it.
-    for k in candidates {
-        let oid = crate::cap::obj_id_of(k);
-        if oid != 0 && !any_cap_to(k) {
-            let _ = destroy(oid);
-        }
-    }
-    n
+/// Remove capability instance `root` and its whole derivation subtree from
+/// every capability table (seL4 MDB revoke across CSpace trees).
+pub fn revoke_cap_subtree(tid: usize, root: crate::cspace::SlotRef) -> usize {
+    revoke_mdb_subtree(tid, root)
+}
+
+/// seL4 `cteRevoke` + finalise for an invocation slot.
+pub fn revoke_and_finalise(tid: usize, root: crate::cspace::SlotRef) -> usize {
+    revoke_mdb_subtree(tid, root)
 }
 
 /// Remove every TCB embedded slot cap that references object `id` (seL4 MDB
@@ -209,7 +79,7 @@ pub fn revoke_object_in_tcb_slots(id: u64) -> usize {
             if !e.live || e.ty != ObjType::Tcb { continue; }
             for s in 0..crate::cap::TCB_CNODE_SLOTS {
                 let c = tcb_slot_by_base(e.frame, s);
-                if c.kind != crate::cap::ObjKind::Empty && crate::cap::obj_id_of(c.kind) == id {
+                if !c.is_null() && crate::cap::cap_obj_id(&c) == id {
                     tcb_set_slot_by_base(e.frame, s, crate::cap::EMPTY_CAP);
                     n += 1;
                 }
@@ -223,7 +93,7 @@ pub fn revoke_object_in_tcb_slots(id: u64) -> usize {
 pub fn any_cap_to(kind: crate::cap::ObjKind) -> bool {
     let oid = crate::cap::obj_id_of(kind);
     if oid == 0 { return false; }
-    let matches = |c: &crate::cap::Cap| c.kind != crate::cap::ObjKind::Empty && crate::cap::obj_id_of(c.kind) == oid;
+    let matches = |c: &crate::cap::Cap| !c.is_null() && crate::cap::cap_obj_id(c) == oid;
     for t in 0..crate::sched::task_count() {
         let caps = crate::sched::task_caps(t);
         let cap = caps.capacity();
@@ -242,10 +112,6 @@ pub fn any_cap_to(kind: crate::cap::ObjKind) -> bool {
             // TCB embedded caps (IPC buffer, cRoot, vRoot, fault/timeout
             // handler) also hold a capability to their object (D3).
             if e.ty == ObjType::Tcb {
-                // A TCB's embedded cRoot/vRoot/buffer/fault/timeout caps are
-                // part of its CSpace only while the TCB is live; a destroyed
-                // target cannot be held by a stale slot because destroy() clears
-                // matching embedded slots (see below).
                 for s in 0..crate::cap::TCB_CNODE_SLOTS { if matches(&tcb_slot_by_base(e.frame, s)) { return true; } }
                 continue;
             }
@@ -263,7 +129,7 @@ pub fn any_cap_to(kind: crate::cap::ObjKind) -> bool {
 pub fn count_caps_to(kind: crate::cap::ObjKind) -> usize {
     let oid = crate::cap::obj_id_of(kind);
     if oid == 0 { return 0; }
-    let matches = |c: &crate::cap::Cap| c.kind != crate::cap::ObjKind::Empty && crate::cap::obj_id_of(c.kind) == oid;
+    let matches = |c: &crate::cap::Cap| !c.is_null() && crate::cap::cap_obj_id(c) == oid;
     let mut n = 0usize;
     for t in 0..crate::sched::task_count() {
         let caps = crate::sched::task_caps(t);
@@ -293,9 +159,9 @@ pub fn count_caps_to(kind: crate::cap::ObjKind) -> usize {
 /// TCB or CNode (or a zombie) is still being deleted and cannot be installed
 /// as a thread's CSpace/VSpace root.
 pub fn slot_cap_long_running_delete(cap: &crate::cap::Cap) -> bool {
-    match cap.kind {
+    match cap.kind() {
         crate::cap::ObjKind::Zombie(_) => true,
-        crate::cap::ObjKind::Tcb(_) | crate::cap::ObjKind::CNode(_) => count_caps_to(cap.kind) <= 1,
+        crate::cap::ObjKind::Tcb(_) | crate::cap::ObjKind::CNode(_) => count_caps_to(cap.kind()) <= 1,
         _ => false,
     }
 }
@@ -546,7 +412,7 @@ pub fn destroy(id: u64) -> usize {
             if k == i || !(*objs())[k].live || (*objs())[k].ty != ObjType::Tcb { continue; }
             for s in 0..crate::cap::TCB_CNODE_SLOTS {
                 let c = tcb_slot_by_base((*objs())[k].frame, s);
-                if c.kind != crate::cap::ObjKind::Empty && dead_kind(c.kind) {
+                if !c.is_null() && dead_kind(c) {
                     tcb_set_slot_by_base((*objs())[k].frame, s, crate::cap::EMPTY_CAP);
                 }
             }
