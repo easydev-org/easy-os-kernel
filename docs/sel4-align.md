@@ -214,9 +214,11 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   VCPU in the last 64 bytes of the VCPU page (`VCPU_ENTRY_OFF`), Notification
   at offset 32 of its 64-byte page (32 B state + Entry), SchedContext in the
   last 24 bytes of its page (refill capacity reserves the tail). `Entry` is
-  a 24-byte `repr(C)` record (`live/ty/from_untyped/device/frame/mmio_len`)
-  and `ObjTable` is an open-addressing Entry-address -> slot directory hashed
-  at 8-byte granularity. Untyped ownership
+  a 24-byte `repr(C)` record (`live/ty/device/frame/mmio_len`) and `ObjTable`
+  is an open-addressing Entry-address -> slot directory hashed at 8-byte
+  granularity. Untyped ownership is derived (`entry_from_untyped`): Untyped
+  objects always, and other types when their backing page is not in the
+  kernel metadata pool (`pmm::in_kernel_meta`). Untyped ownership
   is tracked purely by the capability MDB: `Untyped_Retype` inserts each new
   object cap as an MDB child of the invoking untyped cap (`cteInsert_new`,
   seL4 `createNewObjects -> insertNewCap`) and `ensureNoChildren` is tested on
@@ -233,8 +235,8 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   occupied by seL4-defined object data (Frame data pages, 512-entry
   PageTable/ASID-pool pages, Untyped regions, 16 B Endpoint, 64 B
   Notification, 32 B Reply, 128 B minimum SchedContext) still take their
-  `Entry` record (`live/ty/frame/mmio_len/from_untyped/device`) from the
-  kernel Entry pool; in seL4 these types have no per-object kernel record
+  `Entry` record (`live/ty/frame/mmio_len/device`) from the kernel Entry
+  pool; in seL4 these types have no per-object kernel record
   (their metadata lives in capabilities and kernel-global tables), so fully
   removing the pool needs the capability-side metadata migration.
 - (removed) `easyos_payload` / `EASY_BOOTINFO_PAYLOAD` boot chunk (seL4-legal extra
