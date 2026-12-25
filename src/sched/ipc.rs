@@ -430,7 +430,7 @@ pub(crate) fn do_fault_transfer(badge: u64, sender: usize, receiver: usize) {
 
 /// seL4 `doReplyTransfer` for a Reply object.
 pub(crate) fn do_reply_transfer(sender: usize, reply_obj: u64, can_grant: bool) -> Option<usize> {
-    let (caller, seq) = match crate::object::reply_obj_info(reply_obj) {
+    let (caller, _seq) = match crate::object::reply_obj_info(reply_obj) {
         Some(v) => v,
         None => return None,
     };
@@ -439,7 +439,10 @@ pub(crate) fn do_reply_transfer(sender: usize, reply_obj: u64, can_grant: bool) 
     if !valid_tid(caller) { return None; }
     let _l = crate::sync::SCHED.lock();
     let ct = task_ref(caller);
-    if ct.call_seq != seq || ct.state != ST_BLOCKED || ct.blk_kind != BLK_REPLY {
+    // seL4 doReplyTransfer: the reply's replyTCBPtr must point at this caller
+    // and the caller must be blocked on reply with this reply object linked
+    // (the TCB's back-pointer, seL4 reply object chain link).
+    if ct.pending_reply_obj != reply_obj || ct.state != ST_BLOCKED || ct.blk_kind != BLK_REPLY {
         return None;
     }
     // Unlink the reply and break its chain (seL4 reply_remove -> reply_pop /

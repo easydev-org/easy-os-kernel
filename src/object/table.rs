@@ -173,9 +173,6 @@ pub(crate) struct Entry {
     pub(crate) untyped_children: u32,
     pub(crate) fr: FrameState,
     pub(crate) cnode: crate::cap::CapTable,
-    /// Reply object call sequence (stale-reply-reuse guard; the seL4 reply_t
-    /// fields themselves live in the reply object's untyped memory).
-    pub(crate) reply_seq: u64,
 }
 
 /// Fault record stored in a TCB (seL4 `seL4_Fault_t` + lookup failure).
@@ -206,7 +203,6 @@ pub(crate) const DEAD: Entry = Entry {
     from_untyped: false,
     untyped_parent: 0, untyped_children: 0,
     fr: FrameState::new(), cnode: crate::cap::CapTable::new(),
-    reply_seq: 0,
 };
 
 /// Entry bookkeeping region: a contiguous block of `Entry` slots allocated
@@ -676,11 +672,10 @@ pub fn endpoint_queue_by_index(i: usize) -> Option<&'static mut crate::sched::En
     Some(ep_queue_mut(&mut (*objs())[i]))
 }
 
-pub fn reply_obj_set(id: u64, caller: i32, seq: u64) -> bool {
+pub fn reply_obj_set(id: u64, caller: i32, _seq: u64) -> bool {
     match idx(id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply => {
             reply_state_mut(&mut (*objs())[i]).set_to(caller);
-            (*objs())[i].reply_seq = seq;
             true
         }
         _ => false,
@@ -705,7 +700,7 @@ pub fn reply_obj_can_grant(id: u64) -> bool {
 pub fn reply_obj_info(id: u64) -> Option<(i32, u64)> {
     match idx(id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply && reply_state_mut(&mut (*objs())[i]).to() >= 0 => {
-            Some((reply_state_mut(&mut (*objs())[i]).to(), (*objs())[i].reply_seq))
+            Some((reply_state_mut(&mut (*objs())[i]).to(), 0))
         }
         _ => None,
     }
