@@ -459,3 +459,23 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
 - Remaining: global `ObjTable` side table (`Entry` bookkeeping still allocated
   from PMM slabs); scheduler `Task` mirror table; Frame/Table/IrqHandler
   mapping metadata (in seL4 these live in capabilities, not the object).
+
+## Update: mapping metadata in capabilities (2026-12-25, 1e6670ab)
+
+- **Frame/Table mapping state moved to capabilities**: `TableState`
+  (parent VSpace/EPT, mapped address/GPA, IOASID) and `FrameState.refs` are
+  removed from `Entry`; `finalise_cap` now detaches mapped PageTable / EPT
+  table / IOPageTable objects from the capability's own fields (isMapped,
+  mappedASID, mappedAddress, level, IOASID) exactly like seL4
+  `Arch_finaliseCap`. Fixed `ept_mapped_asid` mask to the 16-bit
+  `capPTMappedASID` from seL4 `ept_*_cap` bitfields.
+- **IrqHandler state**: irq number / IOAPIC pin / MSI routing / trigger is
+  seL4's kernel-global IRQ state (`x86KSIRQState[]`, `intStateIRQTable`),
+  not per-object memory; kept as kernel-global state.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0 (one run stalled at
+  `virt_domain_sched_start_ok` under TCG and was re-run clean), riscv64 TCG
+  436/0; coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- Remaining: global `ObjTable` side table (`Entry` bookkeeping still
+  allocated from PMM slabs rather than carved from untyped); scheduler
+  `Task` mirror table.
