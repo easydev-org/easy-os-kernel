@@ -243,11 +243,40 @@ reschedule IPIs (x86 vector 0x31, aarch64 SGI 2, riscv MSI), remote TCB
 stall (`remote_stall`) and synchronous TLB shootdown, per-core domain
 accounting, per-core VMXON with reference counting on x86.
 
+## Object model (seL4 convergence)
+
+- **Capabilities**: a `Cap` is the seL4 16-byte `cap_t` tagged union (two
+  64-bit words, 5-bit `capType` in bits 59..63, per-arch payload bitfields
+  from `structures_64.bf`/arch `structures.bf`). A CNode slot is a 32-byte
+  `cte_t` = `cap_t` (16 B) + `mdb_node_t` (16 B: `prev/next/revocable/
+  firstBadged`), equal to `1 << seL4_SlotBits` (compile-time asserted).
+- **CNode**: the capability slot array is the CNode object's own untyped
+  memory (`2^(radix + SlotBits)` bytes); CNode_Revoke/Delete follow the seL4
+  MDB list (`cteInsert`, `cteMove`, `cteSwap`, `emptySlot`, `isMDBParentOf`,
+  `cteRevoke`, `isFinalCapability`).
+- **TCB**: the TCB object's untyped memory holds `cte_t[16]` at offset 0
+  (indices CTable/VTable/Buffer/FaultHandler/TimeoutHandler) and the
+  `TcbObjectState` at `TCB_OFFSET` (half the object): user register context,
+  TLS base, FPU state, entry/stack, space, priority/MCP/domain/flags,
+  fault/lookup fault, bound notification, scheduling context, VCPU/EPT
+  binding and debug name. The TCB object is the authority for these fields
+  and for the embedded CNode capabilities; the scheduler's `Task` is a
+  per-thread scheduler cache mirroring the TCB on writes. There is no fixed
+  per-thread kernel side allocation for untyped TCBs.
+- **Object table**: objects are still addressed by compact ids
+  (`0x1000_0000 + index + 1`); the object table's per-object `Entry` state
+  is split into per-type structs (Endpoint/Notification/SchedContext/
+  VSpace/Reply/Frame/Table/IrqHandler/AsidPool) and slabs allocated from
+  4 KiB PMM pages (no KernelHeap 1024-byte size-class rounding).
+
 ## Deliberate differences from seL4
 
-- Kernel-internal allocations (page tables, VCPU VMCS pages, TCB kernel
-  stacks, kernel metadata) come from the PMM, with a 32 MiB reserve kept out
-  of the root untyped; user-visible objects are still retyped from untyped.
+- Kernel-internal allocations (page tables, VCPU VMCS pages, kernel
+  metadata and the object table's Entry slabs) come from the PMM, with a
+  RAM-scaled reserve (2% of RAM, 32..256 MiB) kept out of the root untyped;
+  user-visible objects are retyped from untyped.
+- Object ids are table indices rather than raw object pointers (`CTE_PTR`
+  style) while the object table is kept as the global side table.
 - Kernel-internal / boot mappings (kernel image, IPC buffers, BootInfo,
   device MMIO) still use a kernel-side `map_page_alloc` helper that may
   allocate intermediate tables from the PMM; ring-3 `Page_Map` does not.
