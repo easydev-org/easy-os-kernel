@@ -375,3 +375,26 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
 - Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
   (`unused import: crate::pmm` in vspace.rs).
+
+## Update: TCB object thread state + Entry cleanup (2026-12-25, 6b76bc53)
+
+- **DTB reservation fix** (`950900e7`): aarch64/riscv64 reserve the boot DTB
+  range right after `pmm::init`; kernel image growth had pushed PMM allocations
+  over the QEMU DTB, dropping the BootInfo FDT chunk (`bootinfo_no_payload_chunk`).
+- **TCB object authoritative thread state**: `TcbObjectState` now also carries
+  the seL4 `tcbState` (thread state byte) and the fault/lookup-fault records;
+  `tcb_sync_thread` mirrors scheduler state + fault + IPC blocking/call state
+  into the TCB object on syscall exit, fault delivery and timeout.
+  `ensure_task_for_tcb` restores state/fault from the TCB object. Entry/stack
+  are mirrored via `tcb_set_entry_stack` and the boot task context is written
+  through the TCB object (`fdbc76de`).
+- **Task cleanup** (`fdbc76de`): removed dead fields (`recv_extra_caps`,
+  `recv_caps_unwrapped`, `call_server`, `parent`, `unpark_pending`,
+  `start_arg`); Task is now 648 bytes (from 1728 at convergence start).
+- **Entry cleanup** (`0b6a7507`): removed unused `pending`/`waiter`/`irq`
+  metadata fields from `Entry`.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- Remaining: carve `Entry` bookkeeping out of untyped memory / drop the global
+  `ObjTable` side table; `Task` remains the scheduler-side mirror of TCB objects.
