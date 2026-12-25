@@ -530,3 +530,20 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
   (`unused import: crate::pmm` in vspace.rs).
 - Remaining: `Entry` bookkeeping is a fixed kernel-untyped region rather
   than per-object in-untyped storage.
+
+## Update: Entry copies of in-object state removed (2026-12-25, e9a2f4af)
+
+- **Entry slimmed**: `EpState`/`NtfnState`/`ReplyState`/`ScState` fields are
+  removed from `Entry`; `ep_queue_mut`/`ntfn_state_mut`/`reply_state_mut`/
+  `sc_state_mut` resolve the object's own untyped memory only (empty static
+  fallback for non-untyped kernel objects). The notification bound TCB
+  (`ntfnBoundTCB`) lives in the notification object memory and is initialised
+  by `init_notification_object_memory` (`bound_tcb = -1` after retype zeroes
+  the object); the VCPU bound TCB resolves from the VCPU object state
+  (`vmm::get_tcb`/`set_tcb`) instead of `Entry.vcpu_tcb`.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- Remaining: the `Entry` bookkeeping record itself (live/type/frame/
+  untyped-ownership metadata) is a fixed kernel-untyped region rather than
+  per-object in-untyped storage.
