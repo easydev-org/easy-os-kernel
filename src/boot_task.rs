@@ -71,9 +71,11 @@ pub fn grant_root_caps(t: usize) -> bool {
     let _ = crate::sched::give_cap_at(t, 0, ObjKind::Empty, Rights::NONE, 0);
 
     // ---- InitThreadTCB (slot 1) ----
-    let tcb_id = match object::create(object::ObjType::Tcb) {
-        Some(id) => id,
-        None => { puts("[mk]   TCB alloc failed\n"); return false; }
+    // The root task's TCB object was created by `sched::spawn` and the
+    // scheduler slot already points at its in-memory tcb_t.
+    let tcb_id = match crate::sched::task_ref(t).tcb_obj {
+        0 => { puts("[mk]   TCB missing\n"); return false; }
+        id => id,
     };
     object::tcb_set_tid(tcb_id, t as i32);
     {
@@ -91,17 +93,13 @@ pub fn grant_root_caps(t: usize) -> bool {
     let vspace_cap = Cap::new(ObjKind::VSpace(vs_id), Rights::ALL, 0);
     object::tcb_set_slot(tcb_id, object::TCB_VTABLE, vspace_cap);
     {
+        // The scheduler slot already IS the TCB object's in-memory tcb_t.
         let tt = crate::sched::task_mut(t);
-        tt.tcb_obj = tcb_id;
         tt.root_cap = cnode_cap;
         tt.cspace = root_cnode;
         tt.prio = MAX_PRIO;
         tt.mcp = MAX_PRIO;
         tt.domain = 0;
-        // Bind the scheduler slot to the TCB object's own thread state (the
-        // single authoritative tcb_t); keep the temporary boot slot frame
-        // (only its caps/scheduler fields were migrated) until reclaim.
-        let _ = crate::sched::bind_task_to_tcb_state(t, tcb_id);
     }
     crate::sched::give_cap_at(t, CAP_INIT_THREAD_TCB, ObjKind::Tcb(tcb_id), Rights::ALL, 0);
 

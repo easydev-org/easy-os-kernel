@@ -597,6 +597,17 @@ fn rq_remove_from_locked(core: usize, tid: usize) {
 
 pub fn ensure_task_pub(i: usize) -> *mut Task { ensure_task(i) }
 
+/// Extend the tid index to include slot `i` with a detached (null) pointer.
+/// The caller binds the slot to a TCB object's in-memory tcb_t.
+pub fn grow_task_index(i: usize) -> Option<()> {
+    if i >= TASK_TABLE_HARD_LIMIT { return None; }
+    unsafe {
+        let tasks = tasks_vec();
+        if i >= tasks.len() { tasks.resize(i + 1, core::ptr::null_mut()); }
+    }
+    Some(())
+}
+
 /// Point tid `tid` at the TCB object's in-memory thread state (the single
 /// authoritative `tcb_t`), migrating any standalone scheduler slot contents
 /// and returning the old slot's backing frame (if any) for release.

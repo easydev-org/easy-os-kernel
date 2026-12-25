@@ -32,11 +32,12 @@ fn alloc_task_slot_locked() -> Option<usize> {
             return Some(i);
         }
     }
-    // No free slot: grow the task table (seL4: TCB count is bounded by memory
-    // and CSpace, not a fixed array). ensure_task allocates the Task + TCB.
+    // No free slot: grow the tid index (seL4: TCB count is bounded by memory
+    // and CSpace). The slot stays detached until the caller binds a TCB object
+    // (`bind_task_to_tcb_state`); no standalone Task memory is allocated here.
     let next = task_count();
     if next >= TASK_TABLE_HARD_LIMIT { return None; }
-    if ensure_task_pub(next).is_null() { return None; }
+    if crate::sched::grow_task_index(next).is_none() { return None; }
     Some(next)
 }
 
@@ -131,11 +132,20 @@ pub fn give_cap_raw(tid: usize, slot: usize, cap: Cap) -> bool {
 }
 
 /// Create a user task running in a page-table root `root`. Starts suspended.
+/// Like `spawn`, the TCB object is created first and the scheduler slot is
+/// bound directly to its in-memory `tcb_t` (no standalone Task allocation).
 pub fn create_task_in_space(parent: usize, root: u64, entry: u64, stack_top: u64, arg: u64) -> Option<usize> {
     if root == 0 { return None; }
+    let tcb_id = crate::object::create(crate::object::ObjType::Tcb)?;
     let _l = crate::sync::SCHED.lock();
     let tid = alloc_task_slot_locked()?;
+    if let Some(old_pa) = crate::sched::bind_task_to_tcb_state(tid, tcb_id) {
+        crate::pmm::free_meta_or_frame(old_pa);
+    }
     let t = task_mut(tid);
+    t.tcb_obj = tcb_id;
+    crate::object::tcb_set_tid(tcb_id, tid as i32);
+    crate::object::tcb_set_entry_stack(tcb_id, entry, stack_top);
     t.cr3 = root;
     t.pcid = crate::object::vspace_pcid(root);
     t.shared_vspace = true;
@@ -380,9 +390,17 @@ pub fn unmap_frame_everywhere(frame: u64) -> usize {
 /// Create a root task from an ELF image. Returns its tid.
 pub fn spawn(image: &[u8]) -> Option<usize> {
     let (pml4, entry) = user::build(image)?;
+    // seL4 root task: the TCB object exists before the thread is schedulable,
+    // and the scheduler slot points directly at the TCB object's in-memory
+    // tcb_t (no temporary PMM-backed Task copy).
+    let tcb_id = crate::object::create(crate::object::ObjType::Tcb)?;
     let _l = crate::sync::SCHED.lock();
     let tid = alloc_task_slot_locked()?;
+    if let Some(old_pa) = crate::sched::bind_task_to_tcb_state(tid, tcb_id) {
+        crate::pmm::free_meta_or_frame(old_pa);
+    }
     let t = task_mut(tid);
+    t.tcb_obj = tcb_id;
     t.cr3 = pml4;
     t.pcid = crate::object::vspace_pcid(pml4);
     t.entry = entry;
@@ -393,6 +411,9 @@ pub fn spawn(image: &[u8]) -> Option<usize> {
     // Root task keeps the seL4 ipcBuffer vptr at IPC_BUF_VA (BootInfo.ipcBuffer).
     t.ipcbuf_phys = alloc_ipc_buffer(pml4);
     t.ipcbuf_va = if t.ipcbuf_phys != 0 { IPC_BUF_VA } else { 0 };
+    crate::object::tcb_set_tid(tcb_id, tid as i32);
+    crate::object::tcb_set_entry_stack(tcb_id, entry, user::USER_STACK_TOP);
+    crate::object::tcb_set_ipcbuf_va(tcb_id, t.ipcbuf_va);
     Some(tid)
 }
 
