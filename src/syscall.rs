@@ -601,7 +601,8 @@ fn decode_invocation(
         }
         ObjKind::Reply(reply_id) => {
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
-            if let Some(w) = sched::do_reply_transfer(tid, reply_id, cap.can_grant()) {
+            let grant = object::reply_obj_can_grant(reply_id) || cap.can_grant();
+            if let Some(w) = sched::do_reply_transfer(tid, reply_id, grant) {
                 sched::possible_switch_to(w);
             }
             Ok(())

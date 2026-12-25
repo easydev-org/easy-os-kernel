@@ -573,6 +573,7 @@ pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
                     // stale/reused reply object can never match (A33).
                     let seq = { let t = task_mut(thread); t.call_seq = t.call_seq.wrapping_add(1); t.call_seq };
                     crate::object::reply_obj_set(reply_obj, thread as i32, seq);
+                    crate::object::reply_obj_set_grant(reply_obj, can_grant);
                     let ct = task_mut(thread);
                     // Nested Call: remember the reply object this thread was
                     // holding for its own caller, restore it when we resume.
@@ -692,6 +693,7 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
                         st.pending_reply_obj = reply_obj;
                         let seq = { let t = task_mut(sender); t.call_seq = t.call_seq.wrapping_add(1); t.call_seq };
                         crate::object::reply_obj_set(reply_obj, sender as i32, seq);
+                        crate::object::reply_obj_set_grant(reply_obj, can_grant);
                         st.state = ST_BLOCKED;
                         st.blk_kind = BLK_REPLY;
                         if task_ref(sender).sc_obj != 0 && task_ref(thread).sc_obj == 0 {

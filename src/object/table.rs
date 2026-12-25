@@ -451,6 +451,21 @@ pub fn reply_obj_set(id: u64, caller: i32, seq: u64) -> bool {
     }
 }
 
+/// seL4 MCS `reply_tcb.replyCanGrant`: set when the call is linked.
+pub fn reply_obj_set_grant(id: u64, can_grant: bool) {
+    if let Some(i) = idx(id) {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply {
+            (*objs())[i].reply_can_grant = can_grant;
+        }
+    }
+}
+pub fn reply_obj_can_grant(id: u64) -> bool {
+    match idx(id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply => (*objs())[i].reply_can_grant,
+        _ => false,
+    }
+}
+
 pub fn reply_obj_info(id: u64) -> Option<(i32, u64)> {
     match idx(id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply && (*objs())[i].reply_to >= 0 => {
