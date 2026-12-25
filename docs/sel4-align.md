@@ -207,9 +207,11 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   is gone. The VSpace TLB generation, canonical PCID, per-core TLB bitmap
   and assigned ASID live in the VSpace root page's reserved upper entries
   (seL4 `tlb_bitmap_init`/`tlb_bitmap_set` model); `Entry.vs` is gone.
-  Remaining: `Entry` bookkeeping itself (live/type/frame/untyped-ownership
-  fields) is one kernel-untyped region rather than per-object in-untyped
-  storage.
+  TCB objects carry their own bookkeeping `Entry` record in the last 64 bytes
+  of their untyped page (`tcb_entry_offset()`; `Entry` shrunk to exactly
+  64 B), and `ObjTable` is now an open-addressing Entry-address -> slot
+  directory. Remaining: non-TCB object types still take their `Entry` record
+  from the kernel Entry pool rather than their own untyped memory.
 - (removed) `easyos_payload` / `EASY_BOOTINFO_PAYLOAD` boot chunk (seL4-legal extra
   BootInfo chunk, platform extension).
 - x86 VMM nested-KVM compatibility heuristics (guest MSR shadows, EFER/IA32e
