@@ -1493,10 +1493,7 @@ pub fn revoke_object_everywhere(id: u64) -> usize {
     for i in 0..task_count() {
         n += task_caps_mut(i).revoke_object(id);
     }
-    let len = crate::object::object_count();
-    for i in 0..len {
-        if let Some(t) = crate::object::cnode_table_at(i) { n += t.revoke_object(id); }
-    }
+    n += crate::object::cnode_revoke_all(id);
     n += crate::object::revoke_object_in_tcb_slots(id);
     n
 }

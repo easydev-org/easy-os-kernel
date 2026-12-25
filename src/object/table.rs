@@ -162,13 +162,12 @@ pub(crate) struct Entry {
     pub(crate) from_untyped: bool,
     /// Frame/Untyped carved from a device (MMIO) untyped.
     pub(crate) device: bool,
-    pub(crate) cnode: crate::cap::CapTable,
     /// Slot index of this Entry in the object directory (validated by the
     /// directory pointer equality in `idx`). For TCB objects the Entry lives
     /// in the TCB object's own untyped memory; for other objects in the
     /// kernel Entry pool.
     pub(crate) slot: u32,
-    pub(crate) _pad: [u8; 20],
+    pub(crate) _pad: [u8; 36],
 }
 
 /// Fault record stored in a TCB (seL4 `seL4_Fault_t` + lookup failure).
@@ -198,9 +197,163 @@ const _: () = assert!(core::mem::size_of::<Entry>() == 64);
 pub(crate) const DEAD: Entry = Entry {
     live: false, ty: ObjType::Endpoint, frame: 0, mmio_len: 0,
     from_untyped: false, device: false,
-    cnode: crate::cap::CapTable::new(), slot: u32::MAX,
-    _pad: [0u8; 20],
+    slot: u32::MAX,
+    _pad: [0u8; 36],
 };
+
+// ---- Global CNode table (seL4: a CNode object's cte_t array lives in the
+// CNode's own untyped memory; the small descriptor needed to address it is
+// kept in a kernel-global table keyed by CNode object id, not in `Entry`) ----
+
+#[derive(Clone, Copy)]
+struct CnodeReg {
+    id: u64,
+    table: *mut crate::cap::CapTable,
+}
+
+static CNODES: SyncCell<Option<alloc::vec::Vec<CnodeReg>>> = SyncCell::new(None);
+/// Open-addressing map: `(id << 16) | (index + 1)`, 0 = empty.
+static CNODE_MAP: SyncCell<Option<alloc::vec::Vec<u64>>> = SyncCell::new(None);
+
+fn cnodes() -> &'static mut alloc::vec::Vec<CnodeReg> {
+    unsafe {
+        if (*CNODES.get()).is_none() { *CNODES.get() = Some(alloc::vec::Vec::new()); }
+        (*CNODES.get()).as_mut().unwrap()
+    }
+}
+fn cnode_map() -> &'static mut alloc::vec::Vec<u64> {
+    unsafe {
+        if (*CNODE_MAP.get()).is_none() { *CNODE_MAP.get() = Some(alloc::vec::Vec::new()); }
+        (*CNODE_MAP.get()).as_mut().unwrap()
+    }
+}
+fn cnode_hash(key: u64, cap: usize) -> usize {
+    ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) as usize & (cap - 1)
+}
+fn cnode_map_grow() -> bool {
+    let m = cnode_map();
+    let new_cap = if m.is_empty() { 128 } else { m.len() * 2 };
+    let mut new = alloc::vec::Vec::new();
+    if new.try_reserve_exact(new_cap).is_err() { return false; }
+    new.resize(new_cap, 0u64);
+    for &e in m.iter() {
+        if e == 0 { continue; }
+        let key = e >> 16;
+        let mut h = cnode_hash(key, new_cap);
+        while new[h] != 0 { h = (h + 1) & (new_cap - 1); }
+        new[h] = e;
+    }
+    *m = new;
+    true
+}
+fn cnode_map_insert(id: u64, idx: usize) -> bool {
+    let m = cnode_map();
+    let used = m.iter().filter(|&&e| e != 0).count();
+    if m.is_empty() || (used + 1) * 2 >= m.len() {
+        if !cnode_map_grow() { return false; }
+    }
+    let m = cnode_map();
+    let cap = m.len();
+    let entry = (id << 16) | ((idx as u64) + 1);
+    let mut h = cnode_hash(id, cap);
+    loop {
+        if m[h] == 0 { m[h] = entry; return true; }
+        if (m[h] >> 16) == id { m[h] = entry; return true; }
+        h = (h + 1) & (cap - 1);
+    }
+}
+fn cnode_index_of(id: u64) -> Option<usize> {
+    let m = cnode_map();
+    if m.is_empty() || id == 0 { return None; }
+    let cap = m.len();
+    let mut h = cnode_hash(id, cap);
+    loop {
+        let e = m[h];
+        if e == 0 { return None; }
+        if (e >> 16) == id {
+            let i = ((e & 0xffff) as usize).checked_sub(1)?;
+            if i < cnodes().len() && cnodes()[i].id == id { return Some(i); }
+            return None;
+        }
+        h = (h + 1) & (cap - 1);
+    }
+}
+
+/// Register a CNode's capability table under its object id.
+pub fn cnode_register(id: u64, table: crate::cap::CapTable) -> bool {
+    if id == 0 { return false; }
+    if cnode_index_of(id).is_some() { return true; }
+    let b = alloc::boxed::Box::new(table);
+    let ptr = alloc::boxed::Box::into_raw(b);
+    let v = cnodes();
+    if v.try_reserve(1).is_err() {
+        unsafe { drop(alloc::boxed::Box::from_raw(ptr)); }
+        return false;
+    }
+    let idx = v.len();
+    v.push(CnodeReg { id, table: ptr });
+    if !cnode_map_insert(id, idx) {
+        v.pop();
+        unsafe { drop(alloc::boxed::Box::from_raw(ptr)); }
+        return false;
+    }
+    true
+}
+
+/// Unregister and drop a CNode's capability table (called on destroy).
+pub fn cnode_remove(id: u64) -> bool {
+    if let Some(i) = cnode_index_of(id) {
+        let reg = cnodes()[i];
+        let ptr = reg.table;
+        // keep the slot but mark dead; compact if it is the last
+        cnodes()[i] = CnodeReg { id: 0, table: core::ptr::null_mut() };
+        // remove map entry by rehashing the bucket chain is overkill; point
+        // the map slot at a tombstone id=u64::MAX? Instead mark map entry 0.
+        let m = cnode_map();
+        let cap = m.len();
+        let mut h = cnode_hash(id, cap);
+        loop {
+            let e = m[h];
+            if e == 0 { break; }
+            if (e >> 16) == id { m[h] = 0; break; }
+            h = (h + 1) & (cap - 1);
+        }
+        if !ptr.is_null() {
+            unsafe { drop(alloc::boxed::Box::from_raw(ptr)); }
+        }
+        return true;
+    }
+    false
+}
+
+/// CNode capability table by object id.
+pub fn cnode_table(id: u64) -> Option<&'static mut crate::cap::CapTable> {
+    let i = idx(id)?;
+    if !(*objs())[i].live || (*objs())[i].ty != ObjType::CNode { return None; }
+    let ci = cnode_index_of(id)?;
+    let ptr = cnodes()[ci].table;
+    if ptr.is_null() { return None; }
+    let t = unsafe { &mut *ptr };
+    if t.capacity() == 0 { return None; }
+    Some(t)
+}
+
+/// Iterate every registered CNode capability table.
+pub fn cnode_for_each(mut f: impl FnMut(&mut crate::cap::CapTable)) {
+    let v = cnodes();
+    for r in v.iter_mut() {
+        if r.id != 0 && !r.table.is_null() {
+            unsafe { f(&mut *r.table); }
+        }
+    }
+}
+
+/// Clear every capability referencing object `id` in every CNode table.
+pub fn cnode_revoke_all(id: u64) -> usize {
+    let mut n = 0;
+    cnode_for_each(|t| { n += t.revoke_object(id); });
+    n
+}
 
 /// Offset of the bookkeeping `Entry` record inside a VSpace root page: the
 /// root page's reserved upper entries 496..503 (64 bytes), unused by user
@@ -565,12 +718,15 @@ pub fn create(ty: ObjType) -> Option<u64> {
             id
         }
         ObjType::CNode => {
-            let id = alloc_slot(ObjType::CNode, |_| {})?;
-            if let Some(i) = idx(id) {
-                if !(*objs())[i].cnode.init(crate::abi::ROOT_CNODE_SIZE_BITS as u8) {
-                    free_obj_slot(i);
-                    return None;
-                }
+            let id = alloc_slot(ObjType::CNode, |e| { e.mmio_len = crate::abi::ROOT_CNODE_SIZE_BITS as u64; })?;
+            let mut t = crate::cap::CapTable::new();
+            if !t.init(crate::abi::ROOT_CNODE_SIZE_BITS as u8) {
+                free_obj_slot(idx(id)?);
+                return None;
+            }
+            if !cnode_register(id, t) {
+                free_obj_slot(idx(id)?);
+                return None;
             }
             Some(id)
         }
@@ -831,24 +987,6 @@ pub fn reply_obj_info(id: u64) -> Option<(i32, u64)> {
 
 pub fn object_count() -> usize { objs().len() }
 
-pub fn cnode_table_at(i: usize) -> Option<&'static mut crate::cap::CapTable> {
-    unsafe {
-        let e = &mut (*objs())[i];
-        if e.live && e.ty == ObjType::CNode && e.cnode.capacity() != 0 { Some(&mut e.cnode) } else { None }
-    }
-}
-
-pub fn cnode_table(id: u64) -> Option<&'static mut crate::cap::CapTable> {
-    match idx(id) {
-        Some(i) => unsafe {
-            if (*objs())[i].live && (*objs())[i].ty == ObjType::CNode && (*objs())[i].cnode.capacity() != 0 {
-                Some(&mut (*objs())[i].cnode)
-            } else { None }
-        },
-        None => None,
-    }
-}
-
 pub(crate) fn idx(id: u64) -> Option<usize> {
     if id < 0x1000 { return None; }
     objs().index_of_ptr(id)
@@ -871,7 +1009,7 @@ pub fn object_extent(id: u64) -> Option<(u64, u64)> {
         ObjType::Notification => 1u64 << crate::abi::NOTIFICATION_BITS,
         ObjType::Reply => 1u64 << crate::abi::REPLY_BITS,
         ObjType::SchedContext => if e.mmio_len != 0 { e.mmio_len } else { 1u64 << crate::abi::MIN_SCHED_CONTEXT_BITS },
-        ObjType::CNode => 1u64 << (e.cnode.bits as u32 + crate::abi::SLOT_BITS),
+        ObjType::CNode => 1u64 << (e.mmio_len as u32 + crate::abi::SLOT_BITS),
         ObjType::AsidPool => 1u64 << crate::abi::ASID_POOL_BITS,
         ObjType::VSpace => 4096,
         ObjType::PageTable | ObjType::EptPml4 | ObjType::EptPdpt | ObjType::EptPd

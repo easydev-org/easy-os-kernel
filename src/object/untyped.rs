@@ -310,9 +310,16 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
         ObjType::CNode => {
             // seL4 createObject(CNode): the cte_t array is the object's own
             // untyped memory (base .. base + 2^(user_size + SlotBits)).
-            let id = take_slot(init_entry(ObjType::CNode, base, 0, true))?;
+            let mut e = init_entry(ObjType::CNode, base, 0, true);
+            e.mmio_len = user_size;
+            let id = take_slot(e)?;
             let i = idx(id)?;
-            if !(*objs())[i].cnode.init_in_place(base, user_size as u8) {
+            let mut t = crate::cap::CapTable::new();
+            if !t.init_in_place(base, user_size as u8) {
+                free_obj_slot(i);
+                return None;
+            }
+            if !crate::object::cnode_register(id, t) {
                 free_obj_slot(i);
                 return None;
             }

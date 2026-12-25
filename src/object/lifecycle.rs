@@ -119,13 +119,15 @@ pub fn any_cap_to(kind: crate::cap::ObjKind) -> bool {
                 for s in 0..crate::cap::TCB_CNODE_SLOTS { if matches(&tcb_slot_by_base(e.frame, s)) { return true; } }
                 continue;
             }
-            if e.ty != ObjType::CNode || e.cnode.capacity() == 0 { continue; }
-            let caps = &e.cnode;
-            let cap = caps.capacity();
-            for s in 0..cap { if let Some(c) = caps.get(s) { if matches(&c) { return true; } } }
         }
     }
-    false
+    let mut found = false;
+    crate::object::cnode_for_each(|caps| {
+        for s in 0..caps.capacity() {
+            if let Some(c) = caps.get(s) { if matches(&c) { found = true; } }
+        }
+    });
+    found
 }
 
 /// Number of live capability instances referencing the object kind `kind`
@@ -150,11 +152,11 @@ pub fn count_caps_to(kind: crate::cap::ObjKind) -> usize {
                 for s in 0..crate::cap::TCB_CNODE_SLOTS { if matches(&tcb_slot_by_base(e.frame, s)) { n += 1; } }
                 continue;
             }
-            if e.ty != ObjType::CNode || e.cnode.capacity() == 0 { continue; }
-            let caps = &e.cnode;
-            for s in 0..caps.capacity() { if let Some(c) = caps.get(s) { if matches(&c) { n += 1; } } }
         }
     }
+    crate::object::cnode_for_each(|caps| {
+        for s in 0..caps.capacity() { if let Some(c) = caps.get(s) { if matches(&c) { n += 1; } } }
+    });
     n
 }
 
@@ -190,10 +192,9 @@ pub fn destroy(id: u64) -> usize {
         let fu = (*objs())[i].from_untyped;
         let vr = if (*objs())[i].ty == ObjType::VSpace { (*objs())[i].frame } else { 0 };
         if t == ObjType::CNode {
-            // The slots live in the CNode's untyped memory (not owned heap).
-            let owned = (*objs())[i].cnode.owned;
-            if owned { (*objs())[i].cnode = crate::cap::CapTable::new(); }
-            else { (*objs())[i].cnode = crate::cap::CapTable::new(); }
+            // The cte_t array lives in the CNode's untyped memory; the global
+            // CNode table holds only the descriptor (dropped here).
+            let _ = crate::object::cnode_remove(id);
         }
         if t == ObjType::SchedContext {
             let bound = sc_state_mut(&mut (*objs())[i]).tcb;

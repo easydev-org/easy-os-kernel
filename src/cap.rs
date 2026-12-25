@@ -1054,6 +1054,7 @@ impl CapTable {
     /// any untyped exists for them). Charged at exactly 32 B/slot like an
     /// untyped CNode object; no kernel-heap allocation proportional to radix.
     pub fn init(&mut self, bits: u8) -> bool {
+        if self.capacity() != 0 { return true; }
         if bits < 1 || bits > 20 { return false; }
         let n = 1usize << bits;
         let bytes = n * core::mem::size_of::<Cte>();
