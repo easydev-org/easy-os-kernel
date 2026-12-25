@@ -263,11 +263,14 @@ accounting, per-core VMXON with reference counting on x86.
   and for the embedded CNode capabilities; the scheduler's `Task` is a
   per-thread scheduler cache mirroring the TCB on writes. There is no fixed
   per-thread kernel side allocation for untyped TCBs.
-- **Object table**: objects are still addressed by compact ids
-  (`0x1000_0000 + index + 1`); the object table's per-object `Entry` state
-  is split into per-type structs (Endpoint/Notification/SchedContext/
-  VSpace/Reply/Frame/Table/IrqHandler/AsidPool) and slabs allocated from
-  4 KiB PMM pages (no KernelHeap 1024-byte size-class rounding).
+- **Object table / object pointers**: object ids are the identity-mapped
+  address of the object's table entry (`&Entry as u64`, seL4 object-pointer
+  model); a capability payload carries that pointer and the object table
+  resolves pointer -> index in O(1) through an open-addressing page-frame
+  map. The per-object `Entry` state is split into per-type structs
+  (Endpoint/Notification/SchedContext/VSpace/Reply/Frame/Table/IrqHandler/
+  AsidPool) and allocated in 4 KiB PMM slabs (no KernelHeap 1024-byte
+  size-class rounding).
 
 ## Deliberate differences from seL4
 
@@ -275,8 +278,9 @@ accounting, per-core VMXON with reference counting on x86.
   metadata and the object table's Entry slabs) come from the PMM, with a
   RAM-scaled reserve (2% of RAM, 32..256 MiB) kept out of the root untyped;
   user-visible objects are retyped from untyped.
-- Object ids are table indices rather than raw object pointers (`CTE_PTR`
-  style) while the object table is kept as the global side table.
+- The object table remains a kernel side table (Entry slabs) rather than
+  carving the bookkeeping out of untyped memory; object ids are entry
+  addresses (object pointers) as in seL4.
 - Kernel-internal / boot mappings (kernel image, IPC buffers, BootInfo,
   device MMIO) still use a kernel-side `map_page_alloc` helper that may
   allocate intermediate tables from the PMM; ring-3 `Page_Map` does not.
