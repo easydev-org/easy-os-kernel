@@ -611,3 +611,23 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
 - Remaining: the `Entry` bookkeeping record itself (live/type/frame/
   untyped-ownership metadata) is a fixed kernel-untyped region rather than
   per-object in-untyped storage.
+
+## Update: per-object Entry for TCBs; ObjTable directory (2026-12-25, 660c276f)
+
+- **Entry shrunk to exactly 64 B**: `FrameState.size` is `u32`, `mmio_base`
+  folded into `frame` (VSpace root/VCPU handle/IoPort first port), `Entry.slot`
+  added; compile-time assert `size_of::<Entry>() == 64`.
+- **TCB Entry in object memory**: a TCB object's bookkeeping `Entry` record
+  now lives in the last 64 bytes of the TCB untyped page
+  (`tcb_entry_offset()` = `(1<<TCB_BITS) - 64`, asserted after the state
+  region and 64-byte aligned). Retype/create writes the Entry into the object
+  memory and registers its address in the ObjTable directory.
+- **ObjTable directory**: replaced the contiguous slot array with an
+  open-addressing Entry-address -> slot directory (`slots` pointers +
+  `entry_map`), stale slots point at a dead sentinel; the kernel Entry pool
+  remains for non-TCB object types.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- Remaining: non-TCB object types still take their `Entry` from the kernel
+  Entry pool rather than their own untyped memory.
