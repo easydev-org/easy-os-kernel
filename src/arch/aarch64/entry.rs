@@ -220,6 +220,18 @@ sync_unexp:
 
 extern "C" { static _stack_top: u8; }
 
+/// Top of `core`'s static per-CPU kernel stack (BSP `_stack_top`, APs
+/// `AP_STACKS[core]`). seL4 uses one kernel stack per CPU, not per TCB.
+#[inline]
+pub fn kernel_stack_top(core: usize) -> u64 {
+    if core == 0 {
+        (&raw const _stack_top) as u64
+    } else {
+        let c = core & 7;
+        unsafe { (&raw const (*crate::arch::aarch64::smp::AP_STACKS.get())[c] as u64) + 32768 }
+    }
+}
+
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 pub struct TrapFrame { pub x: [u64; 31], pub elr: u64, pub spsr: u64, pub sp_el0: u64, pub sp: u64, pub _pad536: u64 }
@@ -322,32 +334,34 @@ pub extern "C" fn svc_handler(f: &mut TrapFrame) -> *mut TrapFrame {
         let far: u64;
         unsafe { core::arch::asm!("mrs {}, far_el1", out(reg) far, options(nomem, nostack)); }
         let w = trapwords_arm(f);
+        crate::sched::save_current_user_context(&w);
         crate::sched::deliver_user_fault(&w, ec, far, f.elr, esr);
-        return f as *mut TrapFrame;
+        crate::sched::finish_user_trap();
     }
     if tid == 0 { return f as *mut TrapFrame; }
     let w = trapwords_arm(f);
-    {
-        let t = crate::sched::task_mut(tid);
-        t.regs = w;
-        t.regs_valid = true;
-    }
+    crate::sched::save_current_user_context(&w);
     let scno = crate::regs::get(&w, crate::regs::SCNO_REG);
     crate::syscall::dispatch(tid, scno);
-    let out = crate::sched::task_ref(tid).regs;
-    words_apply_arm(f, &out);
-    // NOTE: on this CPU/qemu config, SVC delivers ELR_EL1 = svc_address + 4 (already the
-    // next instruction), so we must NOT add 4 again — doing so skipped the instruction
-    // after every syscall (the root cause of syscall-state corruption).
-    // Return the frame pointer so RESTORE_FRAME's `mov sp,x0` uses the correct
-    // on-stack TrapFrame even if dispatch/*switch* clobbered x0.
-    f as *mut TrapFrame
+    // Return through the scheduler on this CPU's static kernel stack.
+    crate::sched::finish_user_trap();
 }
 
 /// Timer IRQ: charge a preemption (full preemptive switch is the next stage; for
 /// now re-arm the timer and yield so user tasks make progress).
 #[no_mangle]
 pub extern "C" fn irq_handler_arm(f: &mut TrapFrame) -> *mut TrapFrame {
+    let from_user = (f.spsr & 0xf) == 0;
+    if from_user {
+        let w = trapwords_arm(f);
+        crate::sched::save_current_user_context(&w);
+        let _ = irq_handler_arm_inner(f);
+        crate::sched::finish_user_trap();
+    }
+    irq_handler_arm_inner(f)
+}
+
+fn irq_handler_arm_inner(f: &mut TrapFrame) -> *mut TrapFrame {
     // GICv2: acknowledge, re-arm the CNTP timer, EOI. Then wake sleepers and charge
     // a preemption so a blocked/sleeping task yields to the next runnable one.
     let iar = crate::arch::aarch64::timer::irq_ack();

@@ -46,6 +46,64 @@ pub unsafe fn enter_user_frame(space: u64, frame: *const u64) -> ! {
     );
 }
 
+/// Enter EL0 restoring the full TCB register frame + FPU/SIMD state on this
+/// CPU's static kernel stack top `ksp`. Never returns.
+pub unsafe fn enter_user_frame_fpu(space: u64, frame: *const u64, fpu: *const u8, ksp: u64) -> ! {
+    crate::arch::aarch64::paging::load_cr3(space);
+    core::arch::asm!(
+        "mov sp, {ksp}",
+        // x9 = fpu area, x16 = TCB register frame (explicit reg inputs).
+        // Restore FP/SIMD state from fpu (q0..q31, fpsr, fpcr).
+        "ldp q0,  q1,  [x9, #0]",
+        "ldp q2,  q3,  [x9, #32]",
+        "ldp q4,  q5,  [x9, #64]",
+        "ldp q6,  q7,  [x9, #96]",
+        "ldp q8,  q9,  [x9, #128]",
+        "ldp q10, q11, [x9, #160]",
+        "ldp q12, q13, [x9, #192]",
+        "ldp q14, q15, [x9, #224]",
+        "ldp q16, q17, [x9, #256]",
+        "ldp q18, q19, [x9, #288]",
+        "ldp q20, q21, [x9, #320]",
+        "ldp q22, q23, [x9, #352]",
+        "ldp q24, q25, [x9, #384]",
+        "ldp q26, q27, [x9, #416]",
+        "ldp q28, q29, [x9, #448]",
+        "ldp q30, q31, [x9, #480]",
+        "ldr x10, [x9, #512]",
+        "msr fpsr, x10",
+        "ldr x10, [x9, #520]",
+        "msr fpcr, x10",
+        // Restore the TCB register frame (x16 base; x16 restored last).
+        "ldr x17, [x16, #31*8]", "msr elr_el1, x17",
+        "ldr x17, [x16, #32*8]", "msr spsr_el1, x17",
+        "ldr x17, [x16, #33*8]", "msr sp_el0, x17",
+        "ldp x0, x1, [x16, #0*8]",
+        "ldp x2, x3, [x16, #2*8]",
+        "ldp x4, x5, [x16, #4*8]",
+        "ldp x6, x7, [x16, #6*8]",
+        "ldp x8, x9, [x16, #8*8]",
+        "ldp x10, x11, [x16, #10*8]",
+        "ldp x12, x13, [x16, #12*8]",
+        "ldp x14, x15, [x16, #14*8]",
+        "ldr x17, [x16, #17*8]",
+        "ldp x18, x19, [x16, #18*8]",
+        "ldp x20, x21, [x16, #20*8]",
+        "ldp x22, x23, [x16, #22*8]",
+        "ldp x24, x25, [x16, #24*8]",
+        "ldp x26, x27, [x16, #26*8]",
+        "ldr x28, [x16, #28*8]",
+        "ldr x29, [x16, #29*8]",
+        "ldr x30, [x16, #30*8]",
+        "ldr x16, [x16, #16*8]",
+        "eret",
+        ksp = in(reg) ksp,
+        in("x9") fpu,
+        in("x16") frame as usize,
+        options(noreturn),
+    );
+}
+
 /// Enter EL0 at `entry` with user stack `user_rsp`, in address space `space`,
 /// passing `arg` in x0. Never returns (control comes back via the EL0 vector).
 pub unsafe fn enter_user_iretq(space: u64, entry: u64, user_rsp: u64, arg: u64) -> ! {

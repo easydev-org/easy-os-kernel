@@ -1,12 +1,10 @@
 //! Scheduler and thread management (seL4 task model).
 #![allow(dead_code)]
 
-use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::SyncCell;
 
 use crate::cap::{Cap, CapTable, ObjKind};
-use crate::gdt;
 use crate::paging;
 use crate::user;
 
@@ -25,6 +23,7 @@ unsafe fn arch_idle() {
 unsafe fn arch_idle_irq() {
     #[cfg(target_arch = "x86_64")] core::arch::asm!("sti; hlt", options(nomem, nostack));
     #[cfg(target_arch = "aarch64")] { core::arch::asm!("msr daifclr, #0xf", "wfe", options(nomem, nostack)); }
+    #[cfg(target_arch = "riscv64")] { core::arch::asm!("csrsi mstatus, 8", "wfi", options(nomem, nostack)); }
 }
 
 /// Soft sanity bound only (tids are `usize`; the task table grows on demand
@@ -34,7 +33,6 @@ unsafe fn arch_idle_irq() {
 /// its TCB carved from untyped). Kept as an explicit upper bound for the
 /// PMM-backed `Task` allocations; audit 4.5 model convergence target.
 pub const TASK_TABLE_HARD_LIMIT: usize = 65536;
-pub const KSTACK: usize = 32768;
 
 pub const ST_UNUSED: u8 = 0;
 pub const ST_RUNNABLE: u8 = 1;
@@ -97,11 +95,8 @@ pub struct Task {
     pub state: u8,
     pub cr3: u64,
     pub pcid: u16,
-    pub kstack_top: u64,
-    pub kstack_phys: u64,
     pub ipcbuf_phys: u64,
     pub ipcbuf_va: u64,
-    pub kctx: u64,
     pub entry: u64,
     pub user_rsp: u64,
     pub start_arg: u64,
@@ -177,8 +172,8 @@ impl Task {
     const fn new() -> Self {
         Task {
             state: ST_UNUSED,
-            cr3: 0, pcid: 0, kstack_top: 0, kstack_phys: 0, ipcbuf_phys: 0, ipcbuf_va: 0,
-            kctx: 0, entry: 0, user_rsp: 0, start_arg: 0, fpu_disabled: false,
+            cr3: 0, pcid: 0, ipcbuf_phys: 0, ipcbuf_va: 0,
+            entry: 0, user_rsp: 0, start_arg: 0, fpu_disabled: false,
             caps: CapTable::new(), cspace: 0,
             root_cap: crate::cap::EMPTY_CAP,
             ipcbuf_cap: crate::cap::EMPTY_CAP,
@@ -268,9 +263,6 @@ pub const MAX_CORES: usize = 8;
 #[repr(C, align(64))]
 pub struct Pad64<T>(pub T);
 static CUR_BY_CORE: [Pad64<AtomicUsize>; MAX_CORES] = [const { Pad64(AtomicUsize::new(0)) }; MAX_CORES];
-static IDLE_KCTX: [SyncCell<u64>; MAX_CORES] = [const { SyncCell::new(0) }; MAX_CORES];
-static IDLE_FPU: [SyncCell<FpuArea>; MAX_CORES] = [const { SyncCell::new(FpuArea::init_state()) }; MAX_CORES];
-static IDLE_CR3: [SyncCell<u64>; MAX_CORES] = [const { SyncCell::new(0) }; MAX_CORES];
 
 pub const MAX_DOMAINS: usize = 16;
 /// Number of domain schedule entries (seL4 `CONFIG_NUM_DOMAIN_SCHEDULES`); the
@@ -356,50 +348,200 @@ fn xsave_on() -> bool {
     { false }
 }
 
-#[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(include_str!("switch_x86.S"));
 #[cfg(target_arch = "aarch64")]
-core::arch::global_asm!(include_str!("switch_a64.S"));
+core::arch::global_asm!(r#"
+.section .text
+.global fpu_save_ctx
+fpu_save_ctx:
+    stp q0,  q1,  [x0, #0]
+    stp q2,  q3,  [x0, #32]
+    stp q4,  q5,  [x0, #64]
+    stp q6,  q7,  [x0, #96]
+    stp q8,  q9,  [x0, #128]
+    stp q10, q11, [x0, #160]
+    stp q12, q13, [x0, #192]
+    stp q14, q15, [x0, #224]
+    stp q16, q17, [x0, #256]
+    stp q18, q19, [x0, #288]
+    stp q20, q21, [x0, #320]
+    stp q22, q23, [x0, #352]
+    stp q24, q25, [x0, #384]
+    stp q26, q27, [x0, #416]
+    stp q28, q29, [x0, #448]
+    stp q30, q31, [x0, #480]
+    mrs x9, fpsr
+    mrs x10, fpcr
+    str x9, [x0, #512]
+    str x10, [x0, #520]
+    ret
+"#);
 #[cfg(target_arch = "riscv64")]
-core::arch::global_asm!(include_str!("switch_rv.S"));
+core::arch::global_asm!(r#"
+.section .text
+.global fpu_save_ctx
+fpu_save_ctx:
+    fsd f0,   0(a0)
+    fsd f1,   8(a0)
+    fsd f2,  16(a0)
+    fsd f3,  24(a0)
+    fsd f4,  32(a0)
+    fsd f5,  40(a0)
+    fsd f6,  48(a0)
+    fsd f7,  56(a0)
+    fsd f8,  64(a0)
+    fsd f9,  72(a0)
+    fsd f10, 80(a0)
+    fsd f11, 88(a0)
+    fsd f12, 96(a0)
+    fsd f13,104(a0)
+    fsd f14,112(a0)
+    fsd f15,120(a0)
+    fsd f16,128(a0)
+    fsd f17,136(a0)
+    fsd f18,144(a0)
+    fsd f19,152(a0)
+    fsd f20,160(a0)
+    fsd f21,168(a0)
+    fsd f22,176(a0)
+    fsd f23,184(a0)
+    fsd f24,192(a0)
+    fsd f25,200(a0)
+    fsd f26,208(a0)
+    fsd f27,216(a0)
+    fsd f28,224(a0)
+    fsd f29,232(a0)
+    fsd f30,240(a0)
+    fsd f31,248(a0)
+    frcsr t0
+    sd t0, 256(a0)
+    ret
+"#);
 
-#[repr(C)]
-pub struct SwitchMeta {
-    pub cr3: u64,
-    pub tss_rsp0_addr: u64,
-    pub gs_rsp_addr: u64,
-    pub kstack_top: u64,
-    pub fpu_flags: u64,
-    pub tls_base: u64,
-}
-
-#[cfg(target_arch = "x86_64")]
-extern "C" {
-    fn switch_context(old_rsp: *mut u64, new_rsp: u64, old_fpu: *mut u8, new_fpu: *const u8,
-                      meta: *const SwitchMeta);
-}
-#[cfg(target_arch = "aarch64")]
-extern "C" {
-    fn switch_context(old_sp: *mut u64, new_sp: u64, old_fpu: *mut u8, new_fpu: *const u8,
-                      meta: *const SwitchMeta);
-}
-#[cfg(target_arch = "riscv64")]
-extern "C" {
-    fn switch_context(old_sp: *mut u64, new_sp: u64, old_fpu: *mut u8, new_fpu: *const u8,
-                      meta: *const SwitchMeta);
-}
-
-// ---- Task bootstrap ----
-#[no_mangle]
-pub extern "C" fn task_bootstrap() -> ! {
-    let me = cur();
-    let (cr3, entry, user_rsp, start_arg) = { let t = task(me); (t.cr3, t.entry, t.user_rsp, t.start_arg) };
-    if task(me).regs_valid && task(me).regs[crate::arch::UNIX_PC_IDX] != 0 {
-        let w = task(me).regs;
-        unsafe { user::enter_user_frame(cr3, w.as_ptr()) }
-    } else {
-        unsafe { user::enter_user_iretq(cr3, entry, user_rsp, start_arg) }
+/// Initialise the per-CPU kernel stack state used on user traps. seL4 has one
+/// kernel stack per CPU (`kernel_stack_alloc[CONFIG_MAX_NUM_NODES]`), not one
+/// per task: trap entry switches to this static stack, user context lives in
+/// the TCB, and `return_to_user` restores the scheduled TCB's frame.
+pub fn init_kernel_stack(core: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let top = if core == 0 { crate::gdt::kernel_stack_top() }
+                  else { crate::smp::ap_stack_top_pub(core) };
+        crate::gdt::set_rsp0_for(core, top);
+        unsafe { *(crate::smp::gs_rsp_addr(core) as *mut u64) = top; }
     }
+    #[cfg(target_arch = "riscv64")]
+    {
+        let top = crate::arch::riscv64::entry::kernel_stack_top(core);
+        crate::arch::riscv64::entry::set_kernel_sp(top);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // No per-CPU stack register is needed: enter_user_frame_fpu resets SP_EL1
+        // to this core's static stack top on every user entry.
+        let _ = crate::arch::aarch64::entry::kernel_stack_top(core);
+    }
+}
+
+/// Save the current hardware user FPU state into `dst` (called on user trap
+/// entry before a possible switch).
+#[inline]
+pub(crate) unsafe fn save_fpu_state(dst: *mut u8) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::cpu::XSAVE_ENABLED.load(Ordering::Relaxed) {
+            core::arch::asm!("xsave64 [{}]", in(reg) dst, in("eax") -1i32, in("edx") -1i32, options(nostack));
+        } else {
+            core::arch::asm!("fxsave64 [{}]", in(reg) dst, options(nostack));
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    { extern "C" { fn fpu_save_ctx(ptr: *mut u8); } fpu_save_ctx(dst); }
+    #[cfg(target_arch = "riscv64")]
+    { extern "C" { fn fpu_save_ctx(ptr: *mut u8); } fpu_save_ctx(dst); }
+}
+
+/// Save the interrupted user register frame + FPU state into the current
+/// task's TCB before the scheduler may pick another task.
+pub fn save_current_user_context(words: &[u64]) {
+    let tid = cur();
+    if tid == 0 || !valid_tid(tid) { return; }
+    let n = words.len().min(crate::arch::TRAP_WORDS);
+    let t = task_mut(tid);
+    for i in 0..n { t.regs[i] = words[i]; }
+    t.regs_valid = true;
+    if !t.fpu_disabled {
+        let fpu = &mut t.fpu as *mut FpuArea as *mut u8;
+        unsafe { save_fpu_state(fpu); }
+    }
+}
+
+/// Set the scheduler action to "choose a new thread" at the next syscall/trap
+/// return point (seL4 rescheduleRequired).
+pub(crate) fn request_resched() { RESCHED_REQ.store(true, Ordering::Release); }
+
+/// Restore the user context of the currently selected task and enter user
+/// mode. Never returns: if no task is runnable it idles until one is.
+pub fn return_to_user() -> ! {
+    loop {
+        let tid = cur();
+        if tid != 0 && valid_tid(tid) {
+            let (cr3, tls_base, fpu_disabled) = {
+                let t = task_ref(tid);
+                (t.cr3, t.tls_base, t.fpu_disabled)
+            };
+            #[cfg(target_arch = "x86_64")]
+            {
+                if cr3 != 0 {
+                    let pcid = crate::object::vspace_pcid(cr3);
+                    let gen = crate::object::vspace_tlb_gen(cr3);
+                    let need_flush = gen != task_ref(tid).tlb_seen;
+                    if need_flush { task_mut(tid).tlb_seen = gen; }
+                    let cr3v = crate::paging::cr3_value(cr3, if need_flush { 0 } else { pcid });
+                    unsafe { crate::paging::load_cr3_value(cr3v); }
+                }
+                crate::arch::set_hw_tls_base(tls_base);
+                let fpu = if fpu_disabled { FpuArea::init_state() } else { task_ref(tid).fpu };
+                let xsave = crate::cpu::XSAVE_ENABLED.load(Ordering::Relaxed);
+                let ksp = if (crate::smp::this_cpu() & (MAX_CORES - 1)) == 0 {
+                    crate::gdt::kernel_stack_top()
+                } else {
+                    crate::smp::ap_stack_top_pub(crate::smp::this_cpu())
+                };
+                unsafe { user::enter_user_frame_fpu(cr3, task_ref(tid).regs.as_ptr(), fpu.0.as_ptr(), ksp, xsave as u64) }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                let ksp = crate::arch::aarch64::entry::kernel_stack_top(crate::smp::this_cpu());
+                crate::arch::set_hw_tls_base(tls_base);
+                let fpu = if fpu_disabled { FpuArea::init_state() } else { task_ref(tid).fpu };
+                unsafe { user::enter_user_frame_fpu(cr3, task_ref(tid).regs.as_ptr(), fpu.0.as_ptr(), ksp) }
+            }
+            #[cfg(target_arch = "riscv64")]
+            {
+                let ksp = crate::arch::riscv64::entry::kernel_stack_top(crate::smp::this_cpu());
+                crate::arch::set_hw_tls_base(tls_base);
+                let fpu = if fpu_disabled { FpuArea::init_state() } else { task_ref(tid).fpu };
+                unsafe { user::enter_user_frame_fpu(cr3, task_ref(tid).regs.as_ptr(), fpu.0.as_ptr(), ksp) }
+            }
+        }
+        // No runnable task: service interrupts in kernel idle mode.
+        schedule();
+        if cur() != 0 && valid_tid(cur()) { continue; }
+        unsafe { arch_idle_irq(); }
+    }
+}
+
+/// Common exit of every user-mode trap: choose the next task (seL4
+/// `schedule(); activateThread();`) and return to user mode through the
+/// selected task's TCB frame. Mirrors seL4's `SchedulerAction_ResumeCurrentThread`
+/// fast path: keep the current thread unless a reschedule was requested or it
+/// is no longer runnable.
+pub fn finish_user_trap() -> ! {
+    if SCHED_ACTIVE.load(Ordering::Relaxed) {
+        schedule();
+        reclaim_dead();
+    }
+    return_to_user();
 }
 
 fn cur() -> usize {
@@ -468,22 +610,6 @@ pub fn task_caps_mut(i: usize) -> &'static mut CapTable {
     &mut t.caps
 }
 
-const KSTACK_FRAMES: usize = (KSTACK + crate::pmm::FRAME_SIZE - 1) / crate::pmm::FRAME_SIZE;
-
-fn alloc_kstack() -> Option<(u64, u64)> {
-    let base = crate::pmm::alloc_meta_contiguous(KSTACK_FRAMES)?;
-    unsafe { core::ptr::write_bytes(base as *mut u8, 0, KSTACK_FRAMES * crate::pmm::FRAME_SIZE) };
-    let top = (base + KSTACK as u64) & !0xF;
-    Some((base, top))
-}
-
-fn free_kstack(phys: u64) {
-    if phys == 0 { return; }
-    for p in 0..KSTACK_FRAMES {
-        crate::pmm::free_meta_or_frame(phys + (p * crate::pmm::FRAME_SIZE) as u64);
-    }
-}
-
 pub fn suspend_task(tid: usize) -> bool {
     if !valid_tid(tid) { return false; }
     let p = task(tid).pref_cpu as usize;
@@ -512,58 +638,6 @@ pub fn wake_task(tid: usize) {
     if !valid_tid(tid) { return; }
     let _l = crate::sync::sched_lock();
     wake(tid);
-}
-
-pub fn free_kstack_pub(phys: u64) { free_kstack(phys); }
-/// Release a task's kernel stack once (TCB destroy / dead task reclaim).
-pub fn free_task_kstack(tid: usize) {
-    if tid == 0 || tid >= task_count() { return; }
-    let t = task_mut(tid);
-    if t.kstack_phys != 0 {
-        let p = t.kstack_phys;
-        t.kstack_phys = 0;
-        free_kstack(p);
-    }
-}
-
-pub fn init_task_kstack_on(tid: usize, kphys: u64) {
-    if !valid_tid(tid) || kphys == 0 { return; }
-    let _l = crate::sync::SCHED.lock();
-    let t = task_mut(tid);
-    let top = (kphys + KSTACK as u64) & !0xF;
-    init_task_kstack(t, kphys, top);
-}
-
-fn init_task_kstack(t: &mut Task, phys: u64, top: u64) {
-    t.kstack_phys = phys;
-    t.kstack_top = top;
-    #[cfg(target_arch = "x86_64")]
-    {
-        let ret_slot = (top - 8) as *mut u64;
-        unsafe {
-            *ret_slot = task_bootstrap as *const () as usize as u64;
-            for k in 0..6 { *((top - 16 - k * 8) as *mut u64) = 0; }
-        }
-        t.kctx = top - 56;
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        let frame = (top - 104) as *mut u64;
-        unsafe {
-            for k in 0..13 { *frame.add(k) = 0; }
-            *frame.add(11) = task_bootstrap as *const () as usize as u64;
-        }
-        t.kctx = top - 104;
-    }
-    #[cfg(target_arch = "riscv64")]
-    {
-        let frame = (top - 112) as *mut u64;
-        unsafe {
-            for k in 0..14 { *frame.add(k) = 0; }
-            *frame.add(0) = task_bootstrap as *const () as usize as u64;
-        }
-        t.kctx = top - 112;
-    }
 }
 
 // ---- Per-CPU ready queue ----
@@ -666,14 +740,11 @@ pub(crate) fn rq_enqueue_locked(tid: usize) {
     rq_push_locked(cpu, tid);
 }
 
-fn pick_next(from: usize) -> usize {
+fn pick_next(_from: usize) -> usize {
     let me = crate::smp::this_cpu() as u8;
     let next = rq_pop_locked(me as usize);
     if next != 0 { return next; }
-    let c = me as usize & (MAX_CORES - 1);
-    let idle_kctx = unsafe { *IDLE_KCTX[c].get() };
-    if idle_kctx != 0 { return 0; }
-    from
+    0
 }
 
 // ---- remote TCB stall ----
@@ -798,132 +869,43 @@ pub fn shootdown_vspace_sync(root: u64, _pcid: u16) {
     }
 }
 
-type SwitchSet = (*mut u64, u64, *mut u8, *const u8, SwitchMeta);
-
-fn switch_prep_locked(next: usize, keep_prev: bool) -> Option<SwitchSet> {
-    let me = crate::smp::this_cpu();
-    let c = me & (MAX_CORES - 1);
-    let prev = cur();
-    if prev == next { return None; }
-    // seL4 activateThread: a task with tcbYieldTo completes the yield-to when
-    // it is switched in (scYieldFrom is cleared, the yielder becomes runnable).
-    if next != 0 && task(next).sc_yield_from >= 0 {
-        let yf = task(next).sc_yield_from as usize;
-        task_mut(next).sc_yield_from = -1;
-        if yf != 0 && yf != next && valid_tid(yf) && task(yf).state == ST_BLOCKED {
-            let t = task_mut(yf);
-            t.state = ST_RUNNABLE;
-            t.blk_kind = BLK_NONE;
-            rq_enqueue_locked(yf);
-        }
-    }
-    if keep_prev && prev != 0 && is_runnable_state(task(prev).state) { rq_enqueue_locked(prev); }
-    unsafe {
-        if prev != 0 && task(prev).cr3 != 0 { crate::object::vspace_switch_out(task(prev).cr3, c); }
-        CUR_BY_CORE[c].0.store(next, Ordering::Relaxed);
-        let (new_cr3, new_pcid, ntop) = if next == 0 {
-            (*IDLE_CR3[c].get(), 0u16, task(0).kstack_top)
-        } else {
-            let n = task(next);
-            (n.cr3, crate::object::vspace_pcid(n.cr3), n.kstack_top)
-        };
-        if next != 0 && new_cr3 != 0 { crate::object::vspace_switch_in(new_cr3, c); }
-        let need_flush = next != 0 && new_cr3 != 0
-            && crate::object::vspace_tlb_gen(new_cr3) != task(next).tlb_seen;
-        if need_flush { task_mut(next).tlb_seen = crate::object::vspace_tlb_gen(new_cr3); }
-        // seL4 lazyFPURestore: a thread with the FPU disabled starts from the
-        // architectural default FPU state (fpuInitState) rather than stale
-        // hardware/previous state.
-        let next_fpu_disabled = next != 0 && task(next).fpu_disabled;
-        if next_fpu_disabled {
-            task_mut(next).fpu = FpuArea::init_state();
-        }
-        let meta = SwitchMeta {
-            cr3: if new_cr3 != 0 {
-                if need_flush { paging::cr3_value(new_cr3, 0) } else { paging::cr3_value(new_cr3, new_pcid) }
-            } else { 0 },
-            tss_rsp0_addr: gdt::tss_rsp0_addr(me),
-            gs_rsp_addr: crate::smp::gs_rsp_addr(me),
-            kstack_top: ntop,
-            fpu_flags: (if prev != 0 && task(prev).fpu_disabled { 1 } else { 0 })
-                     | (if next != 0 && task(next).fpu_disabled { 2 } else { 0 })
-                     | (if xsave_on() { 4 } else { 0 }),
-            tls_base: if next != 0 { task(next).tls_base } else { 0 },
-        };
-        let new_rsp = if next == 0 { *IDLE_KCTX[c].get() } else { task(next).kctx };
-        let old_slot = if prev == 0 { &mut *IDLE_KCTX[c].get() as *mut u64 }
-                       else { &mut task_mut(prev).kctx as *mut u64 };
-        let old_fpu = if prev == 0 { IDLE_FPU[c].get() as *mut FpuArea as *mut u8 }
-                      else { &mut task_mut(prev).fpu as *mut FpuArea as *mut u8 };
-        let new_fpu = if next == 0 { IDLE_FPU[c].get() as *const FpuArea as *const u8 }
-                      else { &task(next).fpu as *const FpuArea as *const u8 };
-        Some((old_slot, new_rsp, old_fpu, new_fpu, meta))
-    }
-}
-
-fn switch_to(next: usize, keep_prev: bool) {
-    let switch = {
-        let _l = crate::sync::sched_lock();
-        switch_prep_locked(next, keep_prev)
-    };
-    if let Some((old_slot, new_rsp, old_fpu, new_fpu, meta)) = switch {
-        unsafe { switch_context(old_slot, new_rsp, old_fpu, new_fpu, &meta) };
-    }
-}
-
+/// Pick the next runnable task on this CPU and update the current task /
+/// address-space bookkeeping. Does NOT switch kernel stacks: the caller
+/// returns to user mode via `return_to_user`, which restores the selected
+/// task's TCB context on this CPU's static kernel stack.
 pub fn schedule() {
     let me = crate::smp::this_cpu();
     let c = me & (MAX_CORES - 1);
-    let mut switch: Option<(*mut u64, u64, *mut u8, *const u8, SwitchMeta)> = None;
-    {
-        let _l = crate::sync::sched_lock();
-        let prev = cur();
-        if prev != 0 && is_runnable_state(task(prev).state) { rq_enqueue_locked(prev); }
-        let next = pick_next(prev);
-        if next != prev {
-            unsafe {
-                if prev != 0 && task(prev).cr3 != 0 { crate::object::vspace_switch_out(task(prev).cr3, c); }
-                CUR_BY_CORE[c].0.store(next, Ordering::Relaxed);
-                let (new_cr3, new_pcid, ntop) = if next == 0 {
-                    (*IDLE_CR3[c].get(), 0u16, task(0).kstack_top)
-                } else {
-                    let n = task(next);
-                    (n.cr3, crate::object::vspace_pcid(n.cr3), n.kstack_top)
-                };
-                if next != 0 && new_cr3 != 0 { crate::object::vspace_switch_in(new_cr3, c); }
-                let need_flush = next != 0 && new_cr3 != 0
-                    && crate::object::vspace_tlb_gen(new_cr3) != task(next).tlb_seen;
-                if need_flush { task_mut(next).tlb_seen = crate::object::vspace_tlb_gen(new_cr3); }
-                let next_fpu_disabled = next != 0 && task(next).fpu_disabled;
-                if next_fpu_disabled {
-                    task_mut(next).fpu = FpuArea::init_state();
+    let _l = crate::sync::sched_lock();
+    let prev = cur();
+    if prev != 0 && is_runnable_state(task(prev).state) { rq_enqueue_locked(prev); }
+    let next = pick_next(prev);
+    if next != prev {
+        unsafe {
+            if prev != 0 && task(prev).cr3 != 0 { crate::object::vspace_switch_out(task(prev).cr3, c); }
+            CUR_BY_CORE[c].0.store(next, Ordering::Relaxed);
+            if next != 0 {
+                // seL4 activateThread: complete a pending yield-to when the
+                // target is switched in.
+                let yf = task(next).sc_yield_from;
+                if yf >= 0 {
+                    task_mut(next).sc_yield_from = -1;
+                    if yf != 0 && yf as usize != next && valid_tid(yf as usize) && task(yf as usize).state == ST_BLOCKED {
+                        let t = task_mut(yf as usize);
+                        t.state = ST_RUNNABLE;
+                        t.blk_kind = BLK_NONE;
+                        rq_enqueue_locked(yf as usize);
+                    }
                 }
-                let meta = SwitchMeta {
-                    cr3: if new_cr3 != 0 {
-                        if need_flush { paging::cr3_value(new_cr3, 0) } else { paging::cr3_value(new_cr3, new_pcid) }
-                    } else { 0 },
-                    tss_rsp0_addr: gdt::tss_rsp0_addr(me),
-                    gs_rsp_addr: crate::smp::gs_rsp_addr(me),
-                    kstack_top: ntop,
-                    fpu_flags: (if prev != 0 && task(prev).fpu_disabled { 1 } else { 0 })
-                             | (if next != 0 && task(next).fpu_disabled { 2 } else { 0 })
-                             | (if xsave_on() { 4 } else { 0 }),
-                    tls_base: if next != 0 { task(next).tls_base } else { 0 },
-                };
-                let new_rsp = if next == 0 { *IDLE_KCTX[c].get() } else { task(next).kctx };
-                let old_slot = if prev == 0 { &mut *IDLE_KCTX[c].get() as *mut u64 }
-                               else { &mut task_mut(prev).kctx as *mut u64 };
-                let old_fpu = if prev == 0 { IDLE_FPU[c].get() as *mut FpuArea as *mut u8 }
-                              else { &mut task_mut(prev).fpu as *mut FpuArea as *mut u8 };
-                let new_fpu = if next == 0 { IDLE_FPU[c].get() as *const FpuArea as *const u8 }
-                              else { &task(next).fpu as *const FpuArea as *const u8 };
-                switch = Some((old_slot, new_rsp, old_fpu, new_fpu, meta));
+                let n = task(next);
+                if n.cr3 != 0 { crate::object::vspace_switch_in(n.cr3, c); }
+            } else {
+                let b = BOOT_CR3.load(Ordering::Relaxed);
+                if b != 0 { crate::arch::load_kernel_cr3(b); }
             }
         }
     }
-    if let Some((old_slot, new_rsp, old_fpu, new_fpu, meta)) = switch {
-        unsafe { switch_context(old_slot, new_rsp, old_fpu, new_fpu, &meta) };
-    }
+    RESCHED_REQ.store(false, Ordering::Release);
 }
 
 /// seL4 `nextDomain`: advance to the next schedule entry (wrapping at the end
@@ -1019,7 +1001,7 @@ pub fn preempt(from_user: bool) {
     let me = crate::smp::this_cpu();
     if me != 0 && !AP_READY[me & (MAX_CORES - 1)].0.load(Ordering::Relaxed) { return; }
     let _ = service_stall_request(true);
-    schedule();
+    request_resched();
 }
 
 pub fn kill_task(tid: usize) -> bool {
@@ -1082,15 +1064,17 @@ pub fn reset_task_slot(tid: usize, t: &mut Task) {
 }
 
 pub fn reclaim_dead() {
-    let active = paging::read_cr3() & !0xfff;
+    let cur_tid = cur();
+    let active = if cur_tid != 0 && valid_tid(cur_tid) { task(cur_tid).cr3 & !0xfff }
+                 else { paging::read_cr3() & !0xfff };
     let _l = crate::sync::SCHED.lock();
     for i in 1..task_count() {
+        if i == cur_tid { continue; }
         let t = task_mut(i);
         let reclaimable = t.state == ST_DEAD && t.cr3 != 0
             && (t.shared_vspace || (t.cr3 & !0xfff) != active);
         if reclaimable {
             if !t.shared_vspace { paging::free_user_space(t.cr3); }
-            if t.tcb_obj == 0 { free_kstack(t.kstack_phys); }
             free_ipc_buffer(t);
             reset_task_slot(i, t);
         }
@@ -1100,14 +1084,11 @@ pub fn reclaim_dead() {
 /// seL4 `possibleSwitchTo`: if the target is runnable and higher priority than
 /// the current thread (or the current thread is blocking), switch to it.
 pub(crate) fn possible_switch_to(target: usize) {
-    let cur = cur();
-    if !valid_tid(target) || target == cur { return; }
+    if !valid_tid(target) || target == cur() { return; }
     if !is_runnable_state(task(target).state) { return; }
-    let me = crate::smp::this_cpu() as u8;
-    if task(target).pref_cpu != me { rq_enqueue_locked_pub(target); return; }
-    if !is_runnable_state(task(cur).state) || task(target).prio > task(cur).prio {
-        switch_to(target, is_runnable_state(task(cur).state));
-    }
+    let _l = crate::sync::sched_lock();
+    rq_enqueue_locked(target);
+    RESCHED_REQ.store(true, Ordering::Release);
 }
 
 pub(crate) fn rq_enqueue_locked_pub(tid: usize) {
@@ -1259,74 +1240,16 @@ pub fn run() {
             if is_runnable_state(task(i).state) { rq_enqueue_locked(i); }
         }
     }
-    let boot_rsp: u64;
-    #[cfg(target_arch = "x86_64")]
-    unsafe { asm!("mov {}, rsp", out(reg) boot_rsp, options(nostack, preserves_flags)) };
-    #[cfg(target_arch = "aarch64")]
-    unsafe { asm!("mov {}, sp", out(reg) boot_rsp, options(nostack, preserves_flags)) };
-    #[cfg(target_arch = "riscv64")]
-    unsafe { asm!("mv {}, sp", out(reg) boot_rsp, options(nostack, preserves_flags)) };
     let me = crate::smp::this_cpu();
     unsafe {
         task_mut(0).state = ST_RUNNABLE;
         task_mut(0).cr3 = boot_cr3;
-        task_mut(0).kstack_top = boot_rsp;
         task_mut(0).fpu_disabled = true;
         CUR_BY_CORE[me & (MAX_CORES - 1)].0.store(0, Ordering::Relaxed);
-        *IDLE_CR3[me & (MAX_CORES - 1)].get() = boot_cr3;
-        *CURRENT.get() = 0;
     }
     SCHED_ACTIVE.store(true, Ordering::Relaxed);
-    let mut no_progress_spins: u64 = 0;
-    loop {
-        crate::cpu::enable_interrupts();
-        // seL4 kernel never exits the scheduler loop when all user threads are
-        // suspended/inactive: it stays idle and keeps servicing interrupts and
-        // IPC. Keep the loop alive (D48).
-        if false && all_user_tasks_done() {
-            return;
-        }
-        if !any_runnable() {
-            no_progress_spins += 1;
-            if no_progress_spins < 500_000 {
-                for _ in 0..64 { unsafe { arch_spin_hint() } }
-                continue;
-            }
-            if is_persistent() {
-                no_progress_spins = 0;
-                unsafe { arch_idle_irq() };
-                continue;
-            }
-            // Round complete: all remaining tasks are blocked (idle servers).
-            SCHED_ACTIVE.store(false, Ordering::Relaxed);
-            for i in 1..task_count() {
-                let t = task_mut(i);
-                if t.state == ST_BLOCKED { t.state = ST_DEAD; }
-            }
-            reclaim_dead();
-            let bcr3 = BOOT_CR3.load(Ordering::Relaxed);
-            unsafe { if bcr3 != 0 { paging::load_cr3(bcr3); } }
-            return;
-        }
-        no_progress_spins = 0;
-        if RQ_ATOMIC[0].0.load(Ordering::Acquire) == 0 {
-            // No work on this core: if another core has runnable work, idle
-            // (interrupts enabled) instead of burning CPU in a spin loop.
-            let other_work = (1..MAX_CORES).any(|c| RQ_ATOMIC[c].0.load(Ordering::Acquire) != 0);
-            if other_work {
-                unsafe { arch_idle_irq() };
-            } else {
-                for _ in 0..512 { unsafe { arch_spin_hint() } }
-            }
-            continue;
-        }
-        if !any_pickable() {
-            unsafe { arch_idle_irq() };
-            continue;
-        }
-        schedule();
-        reclaim_dead();
-    }
+    init_kernel_stack(me);
+    return_to_user();
 }
 
 fn any_runnable() -> bool {
@@ -1366,15 +1289,14 @@ fn all_user_tasks_done() -> bool {
 
 pub fn task_run_info(tid: usize) -> (u64,u64,u64,u64) {
     let n = task(tid);
-    (n.cr3, n.entry, n.user_rsp, n.kstack_top)
+    (n.cr3, n.entry, n.user_rsp, 0)
 }
 
 pub fn ap_sched_init(core: usize) {
     let idle_cr3 = paging::read_cr3();
     unsafe {
         CUR_BY_CORE[core & (MAX_CORES - 1)].0.store(0, Ordering::Relaxed);
-        *IDLE_CR3[core & (MAX_CORES - 1)].get() = idle_cr3;
-        *IDLE_KCTX[core & (MAX_CORES - 1)].get() = 0;
+        if BOOT_CR3.load(Ordering::Relaxed) == 0 { BOOT_CR3.store(idle_cr3, Ordering::Relaxed); }
         let c = core & (MAX_CORES - 1);
         *DOMAIN_SCHEDULE_IDX[c].get() = *DOMAIN_SCHEDULE_IDX[0].get();
         *DOMAIN_TIME[c].get() = *DOMAIN_TIME[0].get();
@@ -1393,21 +1315,8 @@ pub fn ap_scheduler_loop(core: usize) -> ! {
     crate::smp::AP_STAGE[core].0.store(11, Ordering::SeqCst);
     crate::smp::enable_lapic_timer(0x20);
     crate::cpu::enable_interrupts();
-    loop {
-        crate::cpu::enable_interrupts();
-        if RQ_ATOMIC[core].0.load(Ordering::Acquire) == 0 {
-            for _ in 0..8192 { unsafe { arch_spin_hint() } }
-            continue;
-        }
-        let has_work = { let _l = crate::sync::SCHED.lock(); rq_has_runnable_locked(core) };
-        if has_work {
-            crate::smp::AP_STAGE[core].0.store(12, Ordering::SeqCst);
-            schedule();
-            crate::smp::AP_STAGE[core].0.store(11, Ordering::SeqCst);
-        } else {
-            for _ in 0..8192 { unsafe { arch_spin_hint() } }
-        }
-    }
+    init_kernel_stack(core);
+    return_to_user();
 }
 
 pub fn revoke_object_everywhere(id: u64) -> usize {
@@ -1460,9 +1369,8 @@ pub fn deliver_user_fault(words: &[u64], vector: u64, addr: u64, _rip: u64, err:
     }
     crate::syscall::handle_fault_pub(tid);
     // seL4: after the fault is delivered the thread is blocked on reply (or
-    // Inactive when it has no fault handler), never left Runnable.
-    let (faulting, st) = { let t = task_ref(tid); (t.faulting, t.state) };
-    if faulting || st == ST_BLOCKED || st == ST_INACTIVE { schedule(); }
+    // Inactive when it has no fault handler), never left Runnable. The trap
+    // return path (`finish_user_trap`) performs the actual reschedule.
 }
 
 /// Preemption point for long-running kernel operations (seL4 `preemptionPoint`).
@@ -1488,9 +1396,9 @@ pub fn yield_to(caller: usize, target: usize, lower_prio: bool) {
         task_mut(target).sc_yield_from = caller as i32;
     }
     // The caller yields its timeslice; the target is enqueued and the caller is
-    // moved to the back of the run queue.
+    // moved to the back of the run queue. The trap return path reschedules.
     yield_budget(caller);
-    schedule();
+    request_resched();
 }
 
 pub fn set_pref_cpu_pub(tid: usize, core: u8) {
@@ -1520,13 +1428,10 @@ static RESCHED_REQ: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicB
 
 pub fn possible_switch_to_pub(target: usize) {
     if !valid_tid(target) || !is_runnable_state(task(target).state) { return; }
-    let me = crate::smp::this_cpu() as u8;
-    if task(target).pref_cpu != me { return; }
-    let cur = cur();
-    if cur == target { return; }
-    if !is_runnable_state(task(cur).state) || task(target).prio > task(cur).prio {
-        RESCHED_REQ.store(true, Ordering::Release);
-    }
+    if cur() == target { return; }
+    let _l = crate::sync::sched_lock();
+    rq_enqueue_locked(target);
+    RESCHED_REQ.store(true, Ordering::Release);
 }
 
 pub fn take_resched_req() -> bool {

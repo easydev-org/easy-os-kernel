@@ -66,10 +66,9 @@ trap_vector:
     // sscratch (unused by U-mode; M-mode has it). Using t0 before saving it
     // corrupted the user's t0 on every trap (timer preemption / syscall).
     csrw sscratch, t0
-    // Swap to the per-task kernel stack ONLY for a U-mode trap (mstatus.MPP==0).
-    // A trap taken in M-mode (idle/schedule) is already on a kernel stack; the
-    // idle task runs on the boot stack whose top == task0.kstack_top, so swapping
-    // would overwrite live frames and store-fault at the first sd.
+    // Swap to the per-CPU kernel stack ONLY for a U-mode trap (mstatus.MPP==0).
+    // A trap taken in M-mode is already on this CPU's kernel stack (trap_vector
+    // from idle); keep the current sp so the live kernel frame is preserved.
     csrr t0, mstatus
     srli t0, t0, 11
     andi t0, t0, 3
@@ -119,9 +118,8 @@ trap_vector:
     addi t0, sp, 288
 3:
     sd t0, 8(sp)
-    // Leave mscratch holding the interrupted sp; the epilogue sets it to this
-    // frame's stack top. (A switch-away from schedule() sets mscratch to the next
-    // task's kstack_top inside switch_context.)
+    // Leave mscratch holding the interrupted sp; the epilogue resets it to this
+    // CPU's kernel stack top (set_kernel_sp / enter_user_frame_fpu).
     csrr t0, mepc
     sd t0, 248(sp)
     csrr t0, mstatus
@@ -135,8 +133,8 @@ trap_vector:
     call trap_handler_rv
     mv sp, a0
 
-    // Epilogue: restore mscratch per origin mode. U-origin -> this task's kernel
-    // top (sp+288); M-origin -> leave mscratch as switch_context set it.
+    // Epilogue: restore mscratch per origin mode. U-origin -> this CPU's kernel
+    // stack top (sp+288); M-origin -> leave mscratch unchanged.
     // Compute mscratch BEFORE restoring the GPRs: the old code used t0/t1 after
     // restoring x5/x6, clobbering the user's t0/t1 on every trap return (timer
     // preemption / syscall) and corrupting live user registers (miniz
@@ -193,6 +191,25 @@ trap_vector:
 "#);
 
 extern "C" { static _stack_top: u8; }
+
+/// Top of `core`'s static per-CPU kernel stack (BSP `_stack_top`, APs
+/// `AP_STACKS[core]`). seL4 uses one kernel stack per CPU, not per TCB.
+#[inline]
+pub fn kernel_stack_top(core: usize) -> u64 {
+    if core == 0 {
+        (&raw const _stack_top) as u64
+    } else {
+        let c = core & 7;
+        unsafe { (&raw const (*crate::arch::riscv64::smp::AP_STACKS.get())[c] as u64) + 32768 }
+    }
+}
+
+/// Set mscratch to this CPU's kernel stack top (used by trap_vector to switch
+/// from a U-mode stack to the per-CPU kernel stack).
+#[inline]
+pub fn set_kernel_sp(top: u64) {
+    unsafe { core::arch::asm!("csrw mscratch, {}", in(reg) top, options(nomem, nostack)); }
+}
 
 /// TrapFrame layout MUST match the asm above. Slots: x1,x3..x31 in order,
 /// then [30]=orig_sp, [31]=mepc, [32]=mstatus, [33]=mcause, [34]=mtval.
@@ -265,8 +282,13 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
         let _ = crate::sched::sc_tick(crate::clock::now());
     let _ = crate::sched::domain_tick();
         let from_user = (f.mstatus & (3 << 11)) == 0; // MPP == U(00)
+        if from_user {
+            let w = trapwords_rv(f);
+            crate::sched::save_current_user_context(&w);
+        }
         let _ = crate::sched::service_stall_request(from_user);
         crate::sched::preempt(from_user);
+        if from_user { crate::sched::finish_user_trap(); }
         return f;
     }
     if cause == MCAUSE_ECALL_M {
@@ -286,18 +308,12 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
         let tid = crate::sched::cur_tid();
         if tid == 0 { return f; }
         let w = trapwords_rv(f);
-        {
-            let t = crate::sched::task_mut(tid);
-            t.regs = w;
-            t.regs_valid = true;
-        }
+        crate::sched::save_current_user_context(&w);
         let scno = crate::regs::get(&w, crate::regs::SCNO_REG);
         crate::syscall::dispatch(tid, scno);
-        let out = crate::sched::task_ref(tid).regs;
-        words_apply_rv(f, &out);
         // ecall is 4 bytes; the trap saved mepc at the ecall itself.
-        f.mepc = f.mepc.wrapping_add(4);
-        return f;
+        crate::sched::task_mut(tid).regs[31] = crate::sched::task_ref(tid).regs[31].wrapping_add(4);
+        crate::sched::finish_user_trap();
     }
     // seL4 c_traps.c: instruction/load/store access faults (1/5/7) and page
     // faults (12/13/15) plus the illegal-instruction case all go through
@@ -306,8 +322,9 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
     let is_user_fault = matches!(cause, 1 | 5 | 7 | 12 | 13 | 15 | 2);
     if is_user_fault && (f.mstatus & (3 << 11)) == 0 {
         let w = trapwords_rv(f);
+        crate::sched::save_current_user_context(&w);
         crate::sched::deliver_user_fault(&w, cause, far, f.mepc, cause);
-        return f;
+        crate::sched::finish_user_trap();
     }
     crate::serial::write_str("\n[mk-rv] unexpected trap mcause=");
     crate::serial::write_hex(cause);

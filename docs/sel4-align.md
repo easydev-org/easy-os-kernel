@@ -136,10 +136,12 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
 - Kernel-internal/boot mappings (kernel image, BootInfo, IPC buffers, device
   MMIO) still use a kernel-side `map_page_alloc` that may allocate
   intermediate tables from the PMM; user-visible objects are retyped from
-  untyped. In seL4 the TCB object itself holds the embedded kernel stack
-  (object size `seL4_TCBBits`), the VCPU object page holds VMCS/IO bitmap/FPU/
-  host stack, and all kernel metadata is carved from untyped. Aligning those
-  remaining allocations is the remaining object-model work.
+  untyped. Kernel stacks are per-CPU static stacks like seL4's
+  `kernel_stack_alloc[MAX_NUM_NODES]` (there is no per-task 32 KiB kernel
+  stack: user context lives in the TCB and `return_to_user()` restores it).
+  In seL4 the VCPU object page holds VMCS/IO bitmap/FPU/host stack, and all
+  kernel metadata is carved from untyped. Aligning those remaining allocations
+  is the remaining object-model work.
 - Task/Entry side tables are global growable arrays rather than in-object
   storage.
 - (removed) `easyos_payload` / `EASY_BOOTINFO_PAYLOAD` boot chunk (seL4-legal extra

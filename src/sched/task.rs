@@ -27,7 +27,7 @@ fn alloc_task_slot_locked() -> Option<usize> {
             && (t.shared_vspace || (t.cr3 & !0xfff) != active);
         if reclaimable {
             if !t.shared_vspace { paging::free_user_space(t.cr3); }
-            if t.kstack_phys != 0 { let p = t.kstack_phys; t.kstack_phys = 0; free_kstack(p); }
+            free_ipc_buffer(t);
             reset_task_slot(i, t);
             return Some(i);
         }
@@ -140,11 +140,6 @@ pub fn create_task_in_space(parent: usize, root: u64, entry: u64, stack_top: u64
     t.state = ST_SUSPENDED;
     t.parent = parent as i32;
     t.pref_cpu = crate::smp::this_cpu() as u8;
-    let (kphys, ktop) = match alloc_kstack() {
-        Some(v) => v,
-        None => { t.state = ST_UNUSED; return None; }
-    };
-    init_task_kstack(t, kphys, ktop);
     let _ = create_task_cspace(tid);
     crate::clock::map_into(root);
     let ipc_va = ipc_buffer_va_for(tid);
@@ -340,7 +335,7 @@ pub fn sc_tick(now: u64) -> bool {
     need_resched
 }
 
-pub fn yield_now() { schedule(); }
+pub fn yield_now() { request_resched(); }
 
 pub fn unpark_task(tid: usize) -> bool {
     if !valid_tid(tid) { return false; }
@@ -388,11 +383,6 @@ pub fn spawn(image: &[u8]) -> Option<usize> {
     t.user_rsp = user::USER_STACK_TOP;
     t.state = ST_SUSPENDED;
     t.pref_cpu = crate::smp::this_cpu() as u8;
-    let (kphys, ktop) = match alloc_kstack() {
-        Some(v) => v,
-        None => { t.state = ST_UNUSED; paging::free_user_space(pml4); return None; }
-    };
-    init_task_kstack(t, kphys, ktop);
     let _ = create_task_cspace(tid);
     // Root task keeps the seL4 ipcBuffer vptr at IPC_BUF_VA (BootInfo.ipcBuffer).
     t.ipcbuf_phys = alloc_ipc_buffer(pml4);
@@ -449,17 +439,6 @@ pub fn ensure_task_for_tcb(tcb_id: u64) -> Option<usize> {
     t.fpu_disabled = (crate::object::tcb_flags(tcb_id) & TCB_FLAG_FPU_DISABLED) != 0;
     t.state = ST_SUSPENDED;
     t.pref_cpu = crate::smp::this_cpu() as u8;
-    let (kphys, ktop) = match alloc_kstack() {
-        Some(v) => v,
-        None => {
-            // Roll back the partially initialised task slot so it is not leaked
-            // in a broken (kstack=0) state (B23).
-            let t = task_mut(tid);
-            reset_task_slot(tid, t);
-            return None;
-        }
-    };
-    init_task_kstack(t, kphys, ktop);
     let fh = crate::object::tcb_slot(tcb_id, crate::object::TCB_FAULT_HANDLER);
     t.fault_cap = fh;
     // seL4 TCB fields that may have been set before Configure/SetSpace created

@@ -938,6 +938,12 @@ pub fn flush_current_tlb() {
     }
 }
 
+/// Write a pre-computed CR3 value (includes PCID/NOFLUSH bits).
+#[inline]
+pub unsafe fn load_cr3_value(v: u64) {
+    core::arch::asm!("mov cr3, {}", in(reg) v, options(nostack, preserves_flags));
+}
+
 /// Compute the CR3 value for `pml4` tagged with `pcid` (+NOFLUSH when valid).
 /// Split out so the asm switch fastpath can pass a ready-to-write value.
 #[inline]

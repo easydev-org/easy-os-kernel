@@ -25,6 +25,9 @@ static AP_STACKS: SyncCell<[ApStack; 8]> = SyncCell::new([const { ApStack([0; AP
 fn ap_stack_top(core: usize) -> u64 {
     unsafe { (&raw const (*AP_STACKS.get())[core & 7] as u64) + AP_STACK_SIZE }
 }
+/// Top of `core`'s static kernel stack (per-CPU trap stack for APs).
+#[inline]
+pub fn ap_stack_top_pub(core: usize) -> u64 { ap_stack_top(core) }
 
 pub const MAX_CPUS: usize = 8;
 

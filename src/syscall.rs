@@ -94,7 +94,7 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
                 }
             }
             sched::task_mut(tid).state = sched::ST_RESTART;
-            sched::schedule();
+            sched::request_resched();
             return scno;
         }
     }
@@ -206,7 +206,7 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
     }
     if sys < SYSCALL_MIN || sys > SYSCALL_MAX {
         handle_unknown_syscall(tid, scno);
-        sched::schedule();
+        sched::request_resched();
         return scno;
     }
     match sys {
@@ -243,7 +243,7 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
     let st = sched::task_ref(tid).state;
     if st == sched::ST_BLOCKED || st == sched::ST_DEAD || st == sched::ST_INACTIVE || st == sched::ST_SUSPENDED
         || sched::take_resched_req() {
-        sched::schedule();
+        sched::request_resched();
     }
     scno
 }
@@ -311,7 +311,7 @@ fn handle_yield(tid: usize) {
     // refill (sporadic) or keeps a round-robin thread runnable; the scheduler
     // then picks the next thread (the yielder goes to the back of the queue).
     sched::yield_budget(tid);
-    sched::schedule();
+    sched::request_resched();
 }
 
 /// seL4 `SysVMEnter` (x86 VTX): enter the guest bound to the current thread's
@@ -470,7 +470,7 @@ fn handle_invocation(a: &Args, is_call: bool, is_blocking: bool, can_donate: boo
         }
     }
     if sched::task_ref(tid).state == sched::ST_BLOCKED {
-        sched::schedule();
+        sched::request_resched();
     }
 }
 

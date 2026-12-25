@@ -129,13 +129,10 @@ extern "C" {
 
 pub fn init() {
     unsafe {
-        // #PF uses a present interrupt gate on the task's own kernel stack (IST=0),
-        // NOT the shared IST1 stack: a delegated task parks inside its #PF handler
-        // (schedule() switches away and later resumes here), so multiple tasks can
-        // have live #PF frames simultaneously. With a single shared IST1 stack the
-        // second faulting task's frame overwrote the parked first task's frame and
-        // it resumed with the wrong registers (issue #18, COW fork trap-frame
-        // corruption). Each task's kernel stack is private (task.kstack_top).
+        // #PF uses a present interrupt gate on the per-CPU kernel stack (IST=0),
+        // NOT the shared IST1 stack: seL4-style, trap entry saves the user frame
+        // into the TCB and the kernel stack is per CPU (not per task), so a
+        // faulting task never parks a kernel stack frame across a context switch.
         (*IDT.get()).0[14].set(isr_page_fault as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
         (*IDT.get()).0[13].set(isr_gp as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
         (*IDT.get()).0[8].set(isr_df as *const () as u64, crate::gdt::KCODE, 0x8E, 1);
@@ -220,10 +217,26 @@ pub fn reload() {
     }
 }
 
-/// Rust dispatcher called from isr_common with `frame` = current RSP.
+/// Rust dispatcher called from isr_common/syscall_entry with `frame` = current
+/// RSP. Traps taken from ring 3 save the user register/FPU context into the
+/// current TCB, run the handler, then reschedule and return to user mode via
+/// `return_to_user` on this CPU's static kernel stack. Kernel-mode traps (e.g.
+/// the idle loop's timer) return normally to the interrupted kernel frame.
 #[no_mangle]
 pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
     let f = unsafe { &mut *frame };
+    let from_user = (f.cs & 3) == 3;
+    if from_user {
+        let w = trapwords(f);
+        crate::sched::save_current_user_context(&w);
+    }
+    isr_dispatch_inner(f);
+    if from_user {
+        crate::sched::finish_user_trap();
+    }
+}
+
+fn isr_dispatch_inner(f: &mut TrapFrame) {
     match f.vector {
         0x80 => syscall(f),
         0x20 => {

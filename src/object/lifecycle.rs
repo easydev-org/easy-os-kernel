@@ -345,11 +345,8 @@ pub fn destroy(id: u64) -> usize {
         if t == ObjType::Tcb {
             let bound = (*objs())[i].tcb_tid;
             if bound > 0 && (bound as usize) < crate::sched::task_count() {
-                // Release the task's kernel stack now: the TCB was its owner
-                // (reclaim_dead skips tasks with tcb_obj != 0).
                 let tid = bound as usize;
                 let _ = crate::sched::kill_task(tid);
-                crate::sched::free_task_kstack(tid);
             }
         }
         if t == ObjType::IosSpace {
@@ -599,7 +596,7 @@ pub fn destroy(id: u64) -> usize {
             | ObjType::Tcb | ObjType::SchedContext);
         let pages = match ty {
             ObjType::Frame => core::cmp::max(1, (dead_fsize as usize) / pmm::FRAME_SIZE),
-            ObjType::Tcb => 1 + (crate::sched::KSTACK + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE,
+            ObjType::Tcb => 1,
             ObjType::SchedContext => 1,
             ObjType::Vcpu => core::cmp::max(1, (dead_fsize as usize) / pmm::FRAME_SIZE),
             ObjType::EptPml4 | ObjType::EptPdpt | ObjType::EptPd | ObjType::EptPt

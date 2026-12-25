@@ -35,6 +35,11 @@ extern "C" {
     /// Enter ring 3 with the FULL register frame from the TCB register context
     /// (22 u64 words, TrapFrame layout: r15..r15, ..., rip, cs, rflags, rsp, ss).
     pub fn enter_user_frame(pml4: u64, frame: *const u64) -> !;
+    /// Enter ring 3 restoring the TCB register frame and FPU/vector state.
+    /// rdi=pml4 (CR3 already loaded), rsi=frame, rdx=fpu area, rcx=per-CPU
+    /// kernel stack top, r8=xsave-enabled flag.
+    pub fn enter_user_frame_fpu(pml4: u64, frame: *const u64, fpu: *const u8,
+                                kstack_top: u64, xsave: u64) -> !;
 }
 
 core::arch::global_asm!(
@@ -74,6 +79,46 @@ enter_user_frame:
     mov rax, [rsi + 17*8]   // rip
     push rax
     // Restore every GPR from the frame (rsi last: it is our base pointer).
+    mov r15, [rsi + 0*8]
+    mov r14, [rsi + 1*8]
+    mov r13, [rsi + 2*8]
+    mov r12, [rsi + 3*8]
+    mov r11, [rsi + 4*8]
+    mov r10, [rsi + 5*8]
+    mov r9,  [rsi + 6*8]
+    mov r8,  [rsi + 7*8]
+    mov rbp, [rsi + 8*8]
+    mov rdi, [rsi + 9*8]
+    mov rdx, [rsi + 11*8]
+    mov rcx, [rsi + 12*8]
+    mov rbx, [rsi + 13*8]
+    mov rax, [rsi + 14*8]
+    mov rsi, [rsi + 10*8]
+    iretq
+
+    .global enter_user_frame_fpu
+enter_user_frame_fpu:
+    cli
+    mov rsp, rcx            // reset to this CPU's static kernel stack top
+    mov r10, rdx            // fpu area
+    test r8, r8
+    jz 1f
+    mov eax, -1
+    mov edx, -1
+    xrstor64 [r10]
+    jmp 2f
+1:
+    fxrstor64 [r10]
+2:
+    // Build the iretq frame from the TCB register frame (rsi).
+    push 0x1b
+    mov rax, [rsi + 20*8]
+    push rax
+    mov rax, [rsi + 19*8]
+    push rax
+    push 0x23
+    mov rax, [rsi + 17*8]
+    push rax
     mov r15, [rsi + 0*8]
     mov r14, [rsi + 1*8]
     mov r13, [rsi + 2*8]

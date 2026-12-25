@@ -247,6 +247,16 @@ pub fn send_tlb_shootdown(core: usize) { Impl::send_tlb_shootdown(core) }
 pub fn new_kernel_space() -> u64 { Impl::new_kernel_space() }
 #[inline]
 pub fn read_space() -> u64 { Impl::read_space() }
+/// Load the kernel/idle address space root (used when no task is runnable).
+#[inline]
+pub fn load_kernel_cr3(root: u64) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe { crate::arch::x86_64::paging::load_cr3_value(root); }
+    #[cfg(target_arch = "aarch64")]
+    unsafe { crate::arch::aarch64::paging::load_cr3(root); }
+    #[cfg(target_arch = "riscv64")]
+    unsafe { crate::arch::riscv64::paging::load_cr3(root); }
+}
 #[inline]
 pub fn free_user_space(space: u64) { Impl::free_user_space(space) }
 #[inline]

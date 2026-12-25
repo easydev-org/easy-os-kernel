@@ -153,14 +153,16 @@ by adding methods or writing ring-3 servers, not by growing the syscall table.
   kernel-stack-on-interrupt) and an IST1 for #PF/#DF; per-process page tables put
   the kernel identity map (supervisor) in PML4[0] and the user image (U/S=1) in
   PML4[1] (512 GiB). `int 0x80` is a DPL=3 gate.
-- **Scheduler + IPC (M4):** each task has its own kernel stack + CR3.
-  `schedule()` saves/restores the kernel context with `switch_context` (callee-
-  saved regs). A task blocks by calling `schedule()` inside its syscall; its trap
-  frame stays on its own kernel stack, so resuming returns straight through
-  `isr_dispatch` and `iretq`s back to user space. Endpoints are rendezvous
-  (sender blocks until a receiver arrives and vice-versa); sending requires a
-  `SEND` cap and transfers an optional capability into the receiver's table
-  (no amplification).
+- **Scheduler + IPC (M4, seL4 per-CPU kernel stack model):** one static kernel
+  stack per CPU (not per task). Trap entry switches to the CPU stack, saves the
+  interrupted user register/FPU context into the TCB (`Task`), runs the
+  syscall/IPC/fault logic, then `schedule()` picks the next runnable task and
+  `return_to_user()` restores the selected TCB's full register + FPU frame and
+  enters user mode. Blocking paths only enqueue/wake tasks and request a
+  reschedule; they never switch kernel stacks mid-syscall. Endpoints are
+  rendezvous (sender blocks until a receiver arrives and vice-versa); sending
+  requires a `SEND` cap and transfers an optional capability into the receiver's
+  table (no amplification).
 - **Preemption (M5):** the 8259 PIC is remapped so IRQ0 = vector 0x20; the 8254
   PIT fires at 100 Hz. On each tick `sched::preempt()` round-robins user tasks.
   Preemption only happens when the interrupted context was ring 3 (`cs&3==3`),

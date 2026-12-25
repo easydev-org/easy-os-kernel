@@ -555,7 +555,6 @@ fn copy_fault_reply_ctx(sender: usize, receiver: usize, n: usize) {
 pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
                       can_grant: bool, can_grant_reply: bool, can_donate: bool,
                       thread: usize, ep_id: u64) {
-    let mut switch = None;
     {
         let _l = crate::sync::sched_lock();
         let e = ep(ep_id);
@@ -592,14 +591,16 @@ pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
                 let dt = task_mut(dest);
                 dt.state = ST_RUNNABLE;
                 dt.blk_kind = BLK_NONE;
-                switch = switch_prep_locked(dest, false);
+                rq_enqueue_locked(dest);
+                RESCHED_REQ.store(true, Ordering::Release);
             } else {
                 let t = task_mut(thread);
                 t.state = ST_RUNNABLE;
                 let dt = task_mut(dest);
                 dt.state = ST_RUNNABLE;
                 dt.blk_kind = BLK_NONE;
-                switch = switch_prep_locked(dest, true);
+                rq_enqueue_locked(dest);
+                RESCHED_REQ.store(true, Ordering::Release);
             }
         } else if blocking {
             let t = task_mut(thread);
@@ -612,13 +613,20 @@ pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
             t.blk_is_call = do_call;
             e.senders.push(thread);
             t.queued_send_ep = ep_obj_index(ep_id).map(|i| i as i32).unwrap_or(NO_EP);
+            // seL4 scheduleTCB: the current thread is no longer schedulable, so
+            // request a new thread at the trap return point.
+            RESCHED_REQ.store(true, Ordering::Release);
+        } else {
+            // seL4 scheduleTCB: a non-blocking send that cannot proceed leaves
+            // the thread Runnable (still schedulable), so the scheduler must
+            // keep it on the ready queue / not strand it.
+            let t = task_mut(thread);
+            if t.state == ST_RUNNABLE || t.state == ST_RESTART {
+                t.state = ST_RUNNABLE;
+                rq_enqueue_locked(thread);
+            }
         }
     }
-    if let Some((old_slot, new_rsp, old_fpu, new_fpu, meta)) = switch {
-        unsafe { switch_context(old_slot, new_rsp, old_fpu, new_fpu, &meta) };
-        return;
-    }
-    if blocking { schedule(); }
 }
 
 /// seL4 `receiveIPC` for an Endpoint capability.
@@ -720,9 +728,15 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
             t.recv_extra_caps = 0;
             t.recv_caps_unwrapped = 0;
             regs::set(&mut t.regs, regs::BADGE_REG, 0);
+            // A non-blocking receive with nothing pending leaves the thread
+            // Runnable: keep it enqueued so the scheduler does not strand it.
+            if t.state == ST_RUNNABLE || t.state == ST_RESTART {
+                t.state = ST_RUNNABLE;
+                rq_enqueue_locked(thread);
+            }
         }
     }
-    if is_blocking { schedule(); }
+    if is_blocking { RESCHED_REQ.store(true, Ordering::Release); }
 }
 
 pub(crate) fn complete_signal(ntfn: u64, thread: usize) {
@@ -753,7 +767,7 @@ pub(crate) fn receive_signal(thread: usize, ntfn_id: u64, is_blocking: bool) {
             t.blk_obj = ntfn_id;
         }
         crate::object::notification_set_waiting(ntfn_id, thread);
-        schedule();
+        RESCHED_REQ.store(true, Ordering::Release);
     } else {
         let t = task_mut(thread);
         t.last_badge = 0;

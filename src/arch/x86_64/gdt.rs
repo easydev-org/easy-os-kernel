@@ -53,6 +53,7 @@ fn tss_base_for(core: usize) -> u64 {
 
 /// Address of `core`'s TSS.rsp0 field — used by the asm switch fastpath to store
 /// the incoming task's kernel stack top inline (avoiding a C call per switch).
+#[allow(dead_code)]
 #[inline]
 pub fn tss_rsp0_addr(core: usize) -> u64 {
     tss_base_for(core & (MAX_CPUS - 1)) + 4
@@ -168,7 +169,7 @@ fn load_gdt() {
 /// stack and load the task register with core 0's TSS selector.
 pub fn init() {
     let core = 0usize;
-    let kstack_top = { (KERNEL_STACK.get() as u64) + 32768 };
+    let kstack_top = kernel_stack_top();
     build_gdt();
     unsafe { wr_u64(tss_base_for(core) + 4, kstack_top) };
     load_gdt();
@@ -181,6 +182,12 @@ pub fn init() {
             options(nostack, preserves_flags),
         );
     }
+}
+
+/// Top of the BSP's static kernel stack (the per-CPU trap stack for core 0).
+#[inline]
+pub fn kernel_stack_top() -> u64 {
+    (KERNEL_STACK.get() as u64) + 32768
 }
 
 /// Set `core`'s TSS.rsp0 (kernel stack used on ring3 traps on that core).
