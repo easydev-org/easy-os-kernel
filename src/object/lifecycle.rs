@@ -169,17 +169,6 @@ pub fn slot_cap_long_running_delete(cap: &crate::cap::Cap) -> bool {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-fn ept_pml4_pa_for_destroy(parent_id: u64) -> Option<u64> {
-    match idx(parent_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::EptPml4 => {
-            let f = (*objs())[i].frame;
-            if f != 0 { Some(f) } else { None }
-        }
-        _ => None,
-    }
-}
-
 /// Destroy an object: mark it dead, free its backing frames and revoke every
 /// capability referencing it. Returns the number of capabilities revoked.
 pub fn destroy(id: u64) -> usize {
@@ -187,7 +176,7 @@ pub fn destroy(id: u64) -> usize {
     let i = match idx(id) { Some(i) => i, None => return 0 };
     let (frame, ty, region_len, from_untyped, vspace_root, _dead_refs, dead_fsize, is_dev) = {
         if !(*objs())[i].live { return 0; }
-        let dr = (*objs())[i].fr.refs;
+        let dr = 0u32;
         let dfs = (*objs())[i].fr.size;
         let is_dev = (*objs())[i].fr.device;
         // seL4 deleteASID: return the VSpace's ASID to its pool while the
@@ -239,22 +228,9 @@ pub fn destroy(id: u64) -> usize {
             f = 0;
         }
         if t == ObjType::IoPageTable {
-            // seL4 deleteIOPageTable: detach the table from its IOSpace mapping
-            // and clear the page. The page is the object's untyped memory.
-            let ios_id = iopt_ios(id);
-            if ios_id != 0 {
-                if let Some((mapped, rid, ioaddr, level)) = iopt_state(id) {
-                    if mapped {
-                        if let Some(root) = iospace_root(ios_id) {
-                            if level == 0 {
-                                let _ = crate::vmm::iommu_clear_context_root(root, rid, (*objs())[i].frame);
-                            } else if let Some((_, asr, _)) = crate::vmm::iommu_context(root, rid) {
-                                let _ = crate::vmm::iommu_clear_iopt_leaf(asr, ioaddr, (*objs())[i].frame);
-                            }
-                        }
-                    }
-                }
-            }
+            // seL4 deleteIOPageTable detaches the mapping from the capability
+            // (finalise_cap) and clearMemory zeroes the table page, which is
+            // the object's untyped memory.
             let page = (*objs())[i].frame;
             if page != 0 { unsafe { core::ptr::write_bytes(page as *mut u8, 0, 4096) }; }
         }
@@ -286,17 +262,9 @@ pub fn destroy(id: u64) -> usize {
         }
         if t == ObjType::EptPdpt || t == ObjType::EptPd || t == ObjType::EptPt {
             // seL4 finaliseCap: unmapEPTPageTable detaches the table from its
-            // parent EPT and clears its memory before the page is freed.
-            #[cfg(target_arch = "x86_64")]
-            let (parent, gpa) = ((*objs())[i].tbl.ept_parent, (*objs())[i].tbl.ept_gpa);
+            // parent EPT (capability-driven, done in finalise_cap) and clears
+            // its memory before the page is freed.
             let root = (*objs())[i].frame;
-            #[cfg(target_arch = "x86_64")]
-            if parent != 0 && root != 0 {
-                let level = match t { ObjType::EptPdpt => 1u32, ObjType::EptPd => 2, _ => 3 };
-                if let Some(pml4_pa) = ept_pml4_pa_for_destroy(parent) {
-                    let _ = crate::arch::x86_64::ept::detach_table(pml4_pa, level, gpa, root);
-                }
-            }
             if root != 0 {
                 unsafe { core::ptr::write_bytes(root as *mut u8, 0, 4096) };
                 (*objs())[i].frame = 0;
@@ -426,16 +394,12 @@ pub fn destroy(id: u64) -> usize {
     }
     untyped_remove_child(id);
     if ty == ObjType::PageTable {
-        // seL4 Arch_finaliseCap(page_table): if mapped, unmap it from its parent
-        // VSpace (final cap only, guarded by the cap derivation check in the
-        // invocation paths), then clear the table page. The page is either the
-        // object's untyped memory (explicit PageTable) or borrowed from a VSpace
-        // (so free_user_space frees it), never an independent PMM allocation.
-        if let Some((vs_id, va)) = pagetable_mapped(id) {
-            let level = pagetable_level(id).unwrap_or(3);
-            let _ = vspace_detach_table(vs_id, level, va, frame);
-            if frame != 0 { unsafe { core::ptr::write_bytes(frame as *mut u8, 0, 4096) }; }
-        }
+        // seL4 Arch_finaliseCap(page_table): the mapping is detached from the
+        // parent VSpace when the final capability is finalised (finalise_cap,
+        // using the capability's mappedASID/mappedAddress). Here only release
+        // the backing page. The page is either the object's untyped memory
+        // (explicit PageTable) or borrowed from a VSpace (so free_user_space
+        // frees it), never an independent PMM allocation.
         if frame != 0 && from_untyped {
             clear_untyped_bits_for(frame, 1);
         }
@@ -524,9 +488,6 @@ pub fn destroy(id: u64) -> usize {
                 let pages = (fsz / pmm::FRAME_SIZE as u64) as usize;
                 for p in 0..pages {
                     crate::sched::unmap_frame_everywhere(frame + (p * pmm::FRAME_SIZE) as u64);
-                }
-                if let Some(i) = idx(id) {
-                    (*objs())[i].fr.refs = 0;
                 }
                 for p in 0..pages {
                     pmm::free_frame(frame + (p * pmm::FRAME_SIZE) as u64);

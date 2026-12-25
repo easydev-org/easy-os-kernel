@@ -374,13 +374,9 @@ pub fn vspace_split(vspace_id: u64, vaddr: u64) -> bool {
 }
 
 /// Frame reference-count bump (saturating at 0). Caller holds the BKL.
-pub(crate) fn bump_frame_refs(frame_id: u64, delta: i32) {
-    if let Some(i) = idx(frame_id) {
-        if (*objs())[i].live {
-            let cur = (*objs())[i].fr.refs as i32;
-            (*objs())[i].fr.refs = (cur + delta).max(0) as u32;
-        }
-    }
+pub(crate) fn bump_frame_refs(_frame_id: u64, _delta: i32) {
+    // seL4 keeps frame mapping state in the frame capability; the object has
+    // no reference counter to bump.
 }
 
 

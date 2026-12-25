@@ -185,36 +185,25 @@ pub fn init_asid_pool_memory(base: u64, base_asid: u64) {
     }
 }
 
-/// Frame object state (seL4 `user_data_t` page frame).
+/// Frame object state: frame size + device attribute (seL4 keeps the frame's
+/// page size in the frame capability and the backing page as the object's
+/// untyped memory; `refs` is no longer tracked because mapping state lives in
+/// the capabilities, as in seL4).
 #[derive(Clone, Copy)]
 pub(crate) struct FrameState {
-    pub(crate) refs: u32,
     pub(crate) size: u64,
     pub(crate) device: bool,
 }
 impl FrameState {
-    pub(crate) const fn new() -> Self { FrameState { refs: 0, size: 0, device: false } }
+    pub(crate) const fn new() -> Self { FrameState { size: 0, device: false } }
 }
 
-/// PageTable / EPT / IOPageTable object mapping state.
-#[derive(Clone, Copy)]
-pub(crate) struct TableState {
-    /// Explicit PageTable: parent VSpace object id + mapped VA.
-    pub(crate) parent_vspace: u64,
-    pub(crate) mapped_addr: u64,
-    /// EPT: parent EPT PML4 object id + mapped GPA.
-    pub(crate) ept_parent: u64,
-    pub(crate) ept_gpa: u64,
-    /// IOPageTable: IOSpace object id + level.
-    pub(crate) iopt_ios: u64,
-    pub(crate) iopt_level: i8,
-}
-impl TableState {
-    pub(crate) const fn new() -> Self {
-        TableState { parent_vspace: 0, mapped_addr: 0, ept_parent: 0, ept_gpa: 0,
-            iopt_ios: 0, iopt_level: -1 }
-    }
-}
+/// PageTable / EPT / IOPageTable mapping metadata lives in the capability
+/// (`page_table_cap`, `ept_*_cap`, `io_page_table_cap`: isMapped, mappedASID,
+/// mappedAddress, level, IOASID), exactly as in seL4. The object keeps only
+/// its intrinsic properties (PageTable level / borrowed flag in
+/// `FrameState.size`, backing page in `Entry.frame`); the old side-table copy
+/// of the mapping info has been removed.
 
 pub(crate) struct Entry {
     pub(crate) live: bool,
@@ -238,7 +227,6 @@ pub(crate) struct Entry {
     pub(crate) vs: VsState,
     pub(crate) asid: AsidPoolState,
     pub(crate) irq_h: IrqHandlerState,
-    pub(crate) tbl: TableState,
     pub(crate) vcpu_tcb: u64,
     /// Reply object call sequence (stale-reply-reuse guard; the seL4 reply_t
     /// fields themselves live in the reply object's untyped memory).
@@ -275,7 +263,7 @@ pub(crate) const DEAD: Entry = Entry {
     sc: ScState::new(), fr: FrameState::new(), reply: ReplyState::new(),
     cnode: crate::cap::CapTable::new(),
     ntfn: NtfnState::new(), ep: EpState::new(), vs: VsState::new(),
-    asid: AsidPoolState::new(), irq_h: IrqHandlerState::new(), tbl: TableState::new(),
+    asid: AsidPoolState::new(), irq_h: IrqHandlerState::new(),
     vcpu_tcb: 0,
     reply_seq: 0,
 };

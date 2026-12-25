@@ -1177,6 +1177,61 @@ pub fn empty_slot_and_finalise(tid: usize, slot: cspace::SlotRef) {
     finalise_cap(cap);
 }
 
+/// seL4 `Arch_finaliseCap`: detach a mapped table/IO page table from its
+/// parent using the capability's own mapping fields (isMapped, mappedASID,
+/// mappedAddress, level) before the object is destroyed.
+fn finalise_mapping(cap: Cap) {
+    match cap.kind() {
+        ObjKind::PageTable(id) => {
+            if cap.mapped() && cap.map_type() == crate::cap::MAP_VSPACE {
+                if let Some(table_pa) = object::pagetable_pa(id) {
+                    let vaddr = cap.mapped_vaddr();
+                    let level = object::pagetable_level(id).unwrap_or(3);
+                    let _ = object::vspace_detach_table(mapped_vs_id(cap), level, vaddr, table_pa);
+                    if let Some(root) = object::vspace_root(mapped_vs_id(cap)) { object::note_vspace_mutation(root); }
+                }
+            }
+        }
+        ObjKind::EptPdpt(id) | ObjKind::EptPd(id) | ObjKind::EptPt(id) => {
+            #[cfg(target_arch = "x86_64")]
+            if cap.ept_is_mapped() {
+                let table_pa = object::ept_table_pa(id).unwrap_or(0);
+                let pml4_id = object::ept_pml4_by_ref(cap.ept_mapped_asid());
+                if let Some(root) = object::ept_pml4_pa(pml4_id) {
+                    let level = match cap.kind() {
+                        ObjKind::EptPdpt(_) => 1u32,
+                        ObjKind::EptPd(_) => 2,
+                        _ => 3,
+                    };
+                    let _ = crate::arch::x86_64::ept::detach_table(root, level, cap.ept_mapped_addr(), table_pa);
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            { let _ = (id, cap); }
+        }
+        ObjKind::IoPageTable(id) => {
+            #[cfg(target_arch = "x86_64")]
+            if cap.mapped() {
+                let table_pa = object::iopt_pa(id).unwrap_or(0);
+                let rid = cap.mapped_asid() as u16;
+                let ioaddr = cap.mapped_vaddr();
+                let level = cap.io_page_table_level() as u64;
+                let ios_id = cap.iopt_ios_id();
+                if let Some(root) = object::iospace_root(ios_id) {
+                    if level == 0 {
+                        let _ = crate::vmm::iommu_clear_context_root(root, rid, table_pa);
+                    } else if let Some((_, asr, _)) = crate::vmm::iommu_context(root, rid) {
+                        let _ = crate::vmm::iommu_clear_iopt_leaf(asr, ioaddr, table_pa);
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            { let _ = (id, cap); }
+        }
+        _ => {}
+    }
+}
+
 /// Finalise an object when its last capability is removed.
 pub fn finalise_cap(cap: Cap) {
     let id = crate::cap::obj_id_of(cap.kind());
@@ -1185,6 +1240,7 @@ pub fn finalise_cap(cap: Cap) {
         ObjKind::Untyped(_) => { /* untyped memory is not freed; revoke clears children */ }
         _ => {
             if !object::any_cap_to(cap.kind()) {
+                finalise_mapping(cap);
                 let _ = object::destroy(id);
             }
         }
@@ -2903,7 +2959,6 @@ fn x86_table_invoke(
         let vs_asid = object::vspace_get_asid(vs_id).unwrap_or(0);
         nc = nc.set_mapped(true, crate::cap::MAP_VSPACE, vs_asid, vaddr);
         slot.set(tid, nc);
-        object::pagetable_set_mapped(pt_id, vs_id, vaddr);
         object::note_vspace_mutation(root);
         sched::task_mut(tid).state = sched::ST_RUNNABLE;
         complete_invocation_success(tid, a.is_call);
@@ -2920,7 +2975,6 @@ fn x86_table_invoke(
                 let _ = object::vspace_detach_table(mapped_vs_id(cap), level, vaddr, table_pa);
                 // seL4 clearMemory: zero the detached table page.
                 unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
-                object::pagetable_clear_mapped(pt_id);
                 if let Some(root) = object::vspace_root(mapped_vs_id(cap)) { object::note_vspace_mutation(root); }
             }
             let mut nc = cap;
@@ -2992,8 +3046,7 @@ fn decode_pagetable_invocation(
             let vs_asid = object::vspace_get_asid(vs_id).unwrap_or(0);
             nc = nc.set_mapped(true, crate::cap::MAP_VSPACE, vs_asid, mapped_vaddr);
             slot.set(tid, nc);
-            object::pagetable_set_mapped(pt_id, vs_id, mapped_vaddr);
-            object::note_vspace_mutation(root);
+                object::note_vspace_mutation(root);
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
             return Ok(());
@@ -3012,8 +3065,7 @@ fn decode_pagetable_invocation(
                         unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
                         object::note_vspace_mutation(root);
                     }
-                    object::pagetable_clear_mapped(pt_id);
-                }
+                    }
                 cap = cap.set_mapped(false, crate::cap::MAP_NONE, 0, 0);
                 slot.set(tid, cap);
             }
@@ -3053,8 +3105,7 @@ fn decode_pagetable_invocation(
             let vs_asid = object::vspace_get_asid(vs_id).unwrap_or(0);
             cap = cap.set_mapped(true, crate::cap::MAP_VSPACE, vs_asid, mapped_vaddr);
             slot.set(tid, cap);
-            object::pagetable_set_mapped(pt_id, vs_id, mapped_vaddr);
-            object::note_vspace_mutation(root);
+                object::note_vspace_mutation(root);
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
             return Ok(());
@@ -3073,8 +3124,7 @@ fn decode_pagetable_invocation(
                         unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
                         object::note_vspace_mutation(root);
                     }
-                    object::pagetable_clear_mapped(pt_id);
-                }
+                    }
                 cap = cap.set_mapped(false, crate::cap::MAP_NONE, 0, 0);
                 slot.set(tid, cap);
             }
@@ -3117,7 +3167,6 @@ fn decode_pagetable_invocation(
         let vs_asid = object::vspace_get_asid(vs_id).unwrap_or(0);
         cap = cap.set_mapped(true, crate::cap::MAP_VSPACE, vs_asid, vaddr);
         slot.set(tid, cap);
-        object::pagetable_set_mapped(pt_id, vs_id, vaddr);
         object::note_vspace_mutation(root);
         sched::task_mut(tid).state = sched::ST_RUNNABLE;
         complete_invocation_success(tid, a.is_call);
@@ -3139,7 +3188,6 @@ fn decode_pagetable_invocation(
                 // seL4 clearMemory: zero the detached table page so stale
                 // entries cannot resurface.
                 unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
-                object::pagetable_clear_mapped(pt_id);
                 if let Some(root) = object::vspace_root(mapped_vs_id(cap)) { object::note_vspace_mutation(root); }
             }
             cap = cap.set_mapped(false, crate::cap::MAP_NONE, 0, 0);
@@ -3570,7 +3618,6 @@ fn decode_ept_invocation(a: &Args, cap: Cap, slot: cspace::SlotRef, length: u64)
                 }
                 cur = cur.set_mapped(true, crate::cap::MAP_EPT, ept_asid, gpa);
                 slot.set(tid, cur);
-                object::ept_set_parent(table_id, pml4_id, gpa);
             }
             INV_X86EPTPDPTUNMAP | INV_X86EPTPDUNMAP | INV_X86EPTPTUNMAP => {
                 let cur = slot.cap(tid);
@@ -3590,12 +3637,13 @@ fn decode_ept_invocation(a: &Args, cap: Cap, slot: cspace::SlotRef, length: u64)
                     return Err(SE_INVALID_CAPABILITY);
                 }
                 let table_pa = object::ept_table_pa(table_id).ok_or(SE_INVALID_CAPABILITY)?;
-                let (pml4_id, _gpa) = object::ept_parent(table_id).unwrap_or((0, 0));
+                // seL4 unmapEPT*: the parent EPT and GPA come from the
+                // capability's mappedASID/mappedAddress (no object side copy).
+                let pml4_id = object::ept_pml4_by_ref(cur.ept_mapped_asid());
                 let root = object::ept_pml4_pa(pml4_id).ok_or(SE_INVALID_CAPABILITY)?;
                 let _ = crate::arch::x86_64::ept::detach_table(root, level as u32, cur.ept_mapped_addr(), table_pa);
                 // seL4 clearMemory: zero the detached table page.
                 unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, 4096) };
-                object::ept_set_parent(table_id, 0, 0);
                 let nc = cur.clear_ept_mapping();
                 slot.set(tid, nc);
             }
@@ -3663,7 +3711,6 @@ fn decode_iopagetable_invocation(
                     cap = cap.set_mapped(true, crate::cap::MAP_IOSPACE, rid as u64, ioaddr)
                         .set_iopt_ios(io_id2, 0);
                     slot.set(tid, cap);
-                    object::iopt_set_ios(io_id, io_id2);
                 } else {
                     // First-level root already installed: walk the second-level
                     // tree. An empty slot takes the table; an occupied leaf
@@ -3679,7 +3726,6 @@ fn decode_iopagetable_invocation(
                     cap = cap.set_mapped(true, crate::cap::MAP_IOSPACE, rid as u64, ioaddr)
                         .set_iopt_ios(io_id2, level as u8);
                     slot.set(tid, cap);
-                    object::iopt_set_ios(io_id, io_id2);
                 }
                 sched::task_mut(tid).state = sched::ST_RUNNABLE;
                 complete_invocation_success(tid, a.is_call);
@@ -3712,7 +3758,6 @@ fn decode_iopagetable_invocation(
                     }
                     cap = cap.set_mapped(false, crate::cap::MAP_NONE, 0, 0).set_iopt_ios(0, 0);
                     slot.set(tid, cap);
-                    object::iopt_set_ios(io_id, 0);
                 }
                 sched::task_mut(tid).state = sched::ST_RUNNABLE;
                 complete_invocation_success(tid, a.is_call);

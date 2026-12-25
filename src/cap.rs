@@ -771,7 +771,7 @@ impl Cap {
         }
     }
     #[inline] pub fn ept_mapped_asid(&self) -> u64 {
-        if self.cap_type() == captype::EPT_PML4 { self.words[0] & 0xffff } else { (self.words[0] >> 5) & 0x1fffe0 }
+        if self.cap_type() == captype::EPT_PML4 { self.words[0] & 0xffff } else { (self.words[0] >> 5) & 0xffff }
     }
     #[inline] pub fn ept_mapped_addr(&self) -> u64 {
         match self.cap_type() {

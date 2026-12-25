@@ -136,48 +136,6 @@ pub fn pagetable_borrowed(id: u64) -> bool {
     }
 }
 
-/// Record that explicit PageTable object `id` is mapped into VSpace `vs` at `vaddr`.
-pub fn pagetable_set_mapped(id: u64, vs_id: u64, vaddr: u64) {
-    if let Some(i) = idx(id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable {
-            (*objs())[i].tbl.parent_vspace = vs_id;
-            (*objs())[i].tbl.mapped_addr = vaddr;
-        }
-    }
-}
-/// Clear the recorded PageTable -> VSpace mapping.
-pub fn pagetable_clear_mapped(id: u64) {
-    if let Some(i) = idx(id) {
-        if (*objs())[i].live {
-            (*objs())[i].tbl.parent_vspace = 0;
-            (*objs())[i].tbl.mapped_addr = 0;
-        }
-    }
-}
-pub fn pagetable_mapped(id: u64) -> Option<(u64, u64)> {
-    match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable => {
-            let p = (*objs())[i].tbl.parent_vspace;
-            if p != 0 { Some((p, (*objs())[i].tbl.mapped_addr)) } else { None }
-        }
-        _ => None,
-    }
-}
-/// Record the IOSpace object id under which an IOPageTable is mapped.
-pub fn iopt_set_ios(id: u64, ios_id: u64) {
-    if let Some(i) = idx(id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::IoPageTable {
-            (*objs())[i].tbl.iopt_ios = ios_id;
-        }
-    }
-}
-pub fn iopt_ios(id: u64) -> u64 {
-    match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IoPageTable => (*objs())[i].tbl.iopt_ios,
-        _ => 0,
-    }
-}
-
 /// True when `pa` is the table page of a live PageTable object carved from an
 /// untyped (so the VSpace must not free it to the PMM on destroy).
 pub fn pagetable_is_untyped_page(pa: u64) -> bool {
@@ -213,34 +171,6 @@ pub fn pagetable_object_by_pa(pa: u64, level: u64) -> Option<u64> {
         }
     }
     create_pagetable_borrowed(pa, level)
-}
-
-/// seL4 X86 IOPageTable capability state: raw `mapped`/`mapped_asid` (IOASID
-/// = PCI requester id), `mapped_vaddr` (I/O address), and `radix` (level:
-/// 0 = context root / first-level, N = second-level table level).
-pub fn iopt_state(id: u64) -> Option<(bool, u16, u64, u8)> {
-    match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IoPageTable => {
-            let e = &(*objs())[i];
-            Some((e.mmio_base != 0, (e.mmio_base & 0xffff) as u16, e.mmio_len, e.tbl.iopt_level as u8))
-        }
-        _ => None,
-    }
-}
-/// Mark an IOPageTable cap as mapped to `rid` at `ioaddr` / `level`.
-pub fn iopt_set_mapped(id: u64, mapped: bool, rid: u16, ioaddr: u64, level: u8) {
-    if let Some(i) = idx(id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::IoPageTable {
-            let e = &mut (*objs())[i];
-            if mapped {
-                e.mmio_base = (rid as u64) | 1;
-                e.mmio_len = ioaddr;
-                e.tbl.iopt_level = level as i8;
-            } else {
-                e.mmio_base = 0; e.mmio_len = 0; e.tbl.iopt_level = -1;
-            }
-        }
-    }
 }
 
 /// Backing page physical address of an IOPageTable object.
