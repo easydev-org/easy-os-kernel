@@ -497,3 +497,22 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
 - Remaining: scheduler `Task` table still mirrors TCB object state (the
   per-thread scheduler cache); in seL4 the TCB object itself is the
   scheduler entity.
+
+## Update: scheduler operates on the TCB object's tcb_t (2026-12-25, a0712202)
+
+- **Task table merged into TCB objects**: `Task` is now a type alias of
+  `TcbObjectState` (one thread struct). A TCB-bound thread's scheduler slot
+  points directly at the TCB object's own `tcb_t` in untyped memory via
+  `bind_task_to_tcb_state`; migrating a standalone slot moves its scheduler
+  and caps fields into the in-object state. Detached tids resolve to a
+  read-only empty slot; TCB destroy detaches the tid before releasing the
+  object memory. The `mirror_task` shims are gone (scheduler state and TCB
+  state are the same memory). Only the tid -> slot pointer vector remains as
+  the scheduler index.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- Remaining: kernel-created bootstrap threads (root task before
+  `grant_root_caps`) still use a temporary PMM-backed slot until bound to a
+  TCB object; `Entry` bookkeeping is a kernel-untyped region rather than
+  per-object in-untyped storage.
