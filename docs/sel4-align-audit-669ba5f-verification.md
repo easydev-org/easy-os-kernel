@@ -631,3 +631,27 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
   (`unused import: crate::pmm` in vspace.rs).
 - Remaining: non-TCB object types still take their `Entry` from the kernel
   Entry pool rather than their own untyped memory.
+
+## Update: VSpace/VCPU per-object Entry records (2026-12-25, 2857a892)
+
+- **VSpace Entry in root page**: the VSpace object's bookkeeping `Entry`
+  lives in the root page's reserved upper entries 496..503 (64 B,
+  `VSPACE_ENTRY_OFF`), after the user range (entries 0..255) and before the
+  metadata entries 509..511. All page-table walker/teardown loops stop at
+  entry 256 so the reserved entries are never interpreted as mappings.
+  Retyped and kernel-created VSpaces register that address in the ObjTable
+  directory.
+- **VCPU Entry in object page**: the last 64 bytes of the VCPU object page
+  (`VCPU_ENTRY_OFF`: x86 16 KiB object, aarch64 4 KiB object) hold the VCPU's
+  Entry record; the x86 host exit stack ends at `VCPU_ENTRY_OFF` (asserted
+  >= 1 KiB).
+- **Remaining pool scope**: object types whose untyped memory is fully
+  occupied by seL4-defined object data (Frame data pages, 512-entry
+  PageTable/ASID-pool pages, Untyped regions, 16 B Endpoint, 64 B
+  Notification, 32 B Reply, 128 B minimum SchedContext) still take their
+  Entry from the kernel Entry pool. seL4 keeps no per-object kernel record
+  for these types (metadata lives in capabilities / kernel-global tables);
+  fully removing the pool requires the capability-side metadata migration.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
