@@ -212,14 +212,21 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   (`tcb_entry_offset()`), VSpace in root-page reserved entries 496..503
   (`VSPACE_ENTRY_OFF`, walkers stop at entry 256), VCPU in the last 64 bytes
   of the VCPU page (`VCPU_ENTRY_OFF`). `Entry` is exactly 64 B and `ObjTable`
-  is an open-addressing Entry-address -> slot directory. Remaining: object
-  types whose untyped memory is fully occupied by seL4-defined object data
-  (Frame data pages, 512-entry PageTable/ASID-pool pages, Untyped regions,
-  16 B Endpoint, 64 B Notification, 32 B Reply, 128 B minimum SchedContext)
-  still take their `Entry` record from the kernel Entry pool; in seL4 these
-  types have no per-object kernel record (their metadata lives in
-  capabilities and kernel-global tables), so fully removing the pool needs
-  the capability-side metadata migration.
+  is an open-addressing Entry-address -> slot directory. Untyped ownership
+  is tracked purely by the capability MDB: `Untyped_Retype` inserts each new
+  object cap as an MDB child of the invoking untyped cap (`cteInsert_new`,
+  seL4 `createNewObjects -> insertNewCap`) and `ensureNoChildren` is tested on
+  the cap slot; `CNode_Revoke` on an untyped walks the MDB derivation subtree
+  and finalises descendants whose last cap is removed (free index reset
+  lazily by the next retype). `Entry` no longer carries
+  `untyped_parent`/`untyped_children`. Remaining: object types whose untyped
+  memory is fully occupied by seL4-defined object data (Frame data pages,
+  512-entry PageTable/ASID-pool pages, Untyped regions, 16 B Endpoint, 64 B
+  Notification, 32 B Reply, 128 B minimum SchedContext) still take their
+  `Entry` record from the kernel Entry pool; in seL4 these types have no
+  per-object kernel record (their metadata lives in capabilities and
+  kernel-global tables), so fully removing the pool needs the capability-side
+  metadata migration.
 - (removed) `easyos_payload` / `EASY_BOOTINFO_PAYLOAD` boot chunk (seL4-legal extra
   BootInfo chunk, platform extension).
 - x86 VMM nested-KVM compatibility heuristics (guest MSR shadows, EFER/IA32e
