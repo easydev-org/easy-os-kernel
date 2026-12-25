@@ -681,3 +681,21 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
 - Remaining: `Entry` bookkeeping record (live/ty/frame/mmio_len/fr/cnode/
   from_untyped) still allocated from the kernel Entry pool for object types
   whose untyped memory is fully occupied by seL4 object data.
+
+## Update: FrameState folded into Entry; flat 64-byte Entry (2026-12-25, 9c84acbf)
+
+- **FrameState removed from Entry**: frame size / PageTable level (+0x100
+  borrowed) / VCPU object size are stored in `Entry.mmio_len`, and the
+  device/MMIO flag in `Entry.device`. `Entry` is now a flat 64-byte record
+  (compile-time assert `size_of::<Entry>() == 64`), still carrying
+  `live/ty/frame/mmio_len/from_untyped/device/cnode/slot`.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- Remaining: the Entry record itself (`live/ty/frame/mmio_len/from_untyped/
+  device/cnode/slot`) is still allocated from the kernel Entry pool for
+  object types whose untyped memory is fully occupied by seL4 object data
+  (Frame, PageTable, ASID pool, Untyped, Endpoint, Notification, Reply,
+  minimum SchedContext); fully removing the pool requires migrating these
+  fields into capability metadata / kernel-global tables (seL4 keeps no
+  per-object kernel record for them).
