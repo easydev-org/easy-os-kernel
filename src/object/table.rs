@@ -131,6 +131,9 @@ pub(crate) struct Entry {
     pub(crate) iopt_ios: u64,
     /// TCB debug name (`seL4_DebugNameThread`).
     pub(crate) tcb_name: [u8; 16],
+    /// Endpoint object state: send/receive wait queues live in the object
+    /// entry itself (no heap-allocated side table).
+    pub(crate) ep_q: crate::sched::Endpoint,
 }
 
 /// Fault record stored in a TCB (seL4 `seL4_Fault_t` + lookup failure).
@@ -174,6 +177,7 @@ pub(crate) const DEAD: Entry = Entry {
     asid_base: 0, asid_used: 0, irq_active: false, irq_ioapic: 255, irq_pin: 255, irq_trigger: false, irq_bus: 0, irq_dev: 0, irq_func: 0, irq_handle: 0,
     ept_parent: 0, ept_gpa: 0,
     tcb_vcpu: 0, tcb_ept: 0, pt_parent_vspace: 0, pt_mapped_addr: 0, iopt_ios: 0, tcb_name: [0; 16],
+    ep_q: crate::sched::Endpoint::new(),
 };
 
 pub(crate) static OBJS: SyncCell<Option<alloc::vec::Vec<Entry>>> = SyncCell::new(None);
@@ -243,62 +247,6 @@ pub(crate) fn reserve_objs(n: usize) {
         let mut newlen = v.len().max(MAX_OBJ);
         while newlen < n { newlen *= 2; }
         v.resize(newlen, DEAD);
-    }
-    let ub = ubits();
-    if ub.len() < v.len() { ub.resize_with(v.len(), alloc::vec::Vec::new); }
-    let eq = epq();
-    if eq.len() < v.len() { eq.resize(v.len(), core::ptr::null_mut()); }
-}
-
-pub(crate) static UNTYPED_BITS: SyncCell<Option<alloc::vec::Vec<alloc::vec::Vec<u64>>>> = SyncCell::new(None);
-
-pub(crate) static EPQ: SyncCell<Option<alloc::vec::Vec<*mut crate::sched::Endpoint>>> = SyncCell::new(None);
-
-pub(crate) fn epq() -> &'static mut alloc::vec::Vec<*mut crate::sched::Endpoint> {
-    unsafe {
-        if (*EPQ.get()).is_none() {
-            let mut v = alloc::vec::Vec::with_capacity(MAX_OBJ);
-            for _ in 0..MAX_OBJ { v.push(core::ptr::null_mut()); }
-            *EPQ.get() = Some(v);
-        }
-        (*EPQ.get()).as_mut().unwrap()
-    }
-}
-
-pub(crate) fn ensure_epq(i: usize) -> bool {
-    let q = epq();
-    if q.len() <= i {
-        let mut newlen = q.len().max(MAX_OBJ);
-        while newlen <= i { newlen *= 2; }
-        q.resize(newlen, core::ptr::null_mut());
-    }
-    true
-}
-
-pub(crate) fn alloc_ep_queue() -> *mut crate::sched::Endpoint {
-    let layout = core::alloc::Layout::new::<crate::sched::Endpoint>();
-    unsafe {
-        let p = alloc::alloc::alloc(layout) as *mut crate::sched::Endpoint;
-        if p.is_null() { return core::ptr::null_mut(); }
-        core::ptr::write(p, crate::sched::Endpoint::new());
-        p
-    }
-}
-
-pub(crate) fn free_ep_queue(p: *mut crate::sched::Endpoint) {
-    if p.is_null() { return; }
-    unsafe { alloc::alloc::dealloc(p as *mut u8, core::alloc::Layout::new::<crate::sched::Endpoint>()); }
-}
-
-#[inline]
-pub(crate) fn ubits() -> &'static mut alloc::vec::Vec<alloc::vec::Vec<u64>> {
-    unsafe {
-        if (*UNTYPED_BITS.get()).is_none() {
-            let mut v = alloc::vec::Vec::with_capacity(MAX_OBJ);
-            for _ in 0..MAX_OBJ { v.push(alloc::vec::Vec::new()); }
-            *UNTYPED_BITS.get() = Some(v);
-        }
-        (*UNTYPED_BITS.get()).as_mut().unwrap()
     }
 }
 
@@ -373,16 +321,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                 e.cnode = alloc::boxed::Box::into_raw(t);
             })
         }
-        ObjType::Endpoint => {
-            alloc_slot(ObjType::Endpoint, |_| {}).and_then(|id| {
-                let i = idx(id)?;
-                if !ensure_epq(i) { free_obj_slot(i); return None; }
-                let q = alloc_ep_queue();
-                if q.is_null() { free_obj_slot(i); return None; }
-                (*epq())[i] = q;
-                Some(id)
-            })
-        }
+        ObjType::Endpoint => alloc_slot(ObjType::Endpoint, |_| {}),
         _ => create_full(ty, 0, 0),
     }
 }
@@ -427,12 +366,6 @@ pub fn create_full(ty: ObjType, mmio_base: u64, mmio_len: u64) -> Option<u64> {
     });
     if let Some(id) = id {
         let i = idx(id).unwrap();
-        if ty == ObjType::Endpoint {
-            if !ensure_epq(i) { free_obj_slot(i); return None; }
-            let q = alloc_ep_queue();
-            if q.is_null() { free_obj_slot(i); return None; }
-            (*epq())[i] = q;
-        }
         if ty == ObjType::CNode {
             let t = alloc::boxed::Box::new(crate::cap::CapTable::new());
             (*objs())[i].cnode = alloc::boxed::Box::into_raw(t);
@@ -449,22 +382,16 @@ pub fn endpoint_index(id: u64) -> Option<usize> {
 }
 
 pub fn endpoint_queue(id: u64) -> Option<&'static mut crate::sched::Endpoint> {
-    let i = endpoint_index(id)?;
-    if !ensure_epq(i) { return None; }
-    unsafe {
-        let p = (*epq())[i];
-        if p.is_null() { None } else { Some(&mut *p) }
+    match idx(id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Endpoint => Some(unsafe { &mut (*objs())[i].ep_q }),
+        _ => None,
     }
 }
 
 pub fn endpoint_queue_by_index(i: usize) -> Option<&'static mut crate::sched::Endpoint> {
     if i >= objs().len() { return None; }
-    if (*objs())[i].ty != ObjType::Endpoint { return None; }
-    if !ensure_epq(i) { return None; }
-    unsafe {
-        let p = (*epq())[i];
-        if p.is_null() { None } else { Some(&mut *p) }
-    }
+    if !(*objs())[i].live || (*objs())[i].ty != ObjType::Endpoint { return None; }
+    Some(unsafe { &mut (*objs())[i].ep_q })
 }
 
 pub fn reply_obj_set(id: u64, caller: i32, seq: u64) -> bool {

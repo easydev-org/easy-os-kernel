@@ -298,11 +298,6 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             let mut e = init_entry(ObjType::Endpoint, base, 0, true); e.from_untyped = true;
             e.frame_size = 0;
             let id = take_slot(e)?;
-            let i = idx(id)?;
-            if !ensure_epq(i) { free_obj_slot(i); return None; }
-            let q = alloc_ep_queue();
-            if q.is_null() { free_obj_slot(i); return None; }
-            (*epq())[i] = q;
             (ty, id, ObjKind::Endpoint(id))
         }
         ObjType::Notification => {
@@ -349,7 +344,7 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             e.is_device = device;
             let id = take_slot(e)?;
             let pages = (bytes / pmm::FRAME_SIZE as u64) as usize;
-            if let Some(i) = idx(id) { (*ubits())[i] = alloc::vec![0u64; (pages + 63) / 64]; }
+            let _ = pages;
             (ty, id, ObjKind::Untyped(id))
         }
         ObjType::IrqControl | ObjType::IrqHandler | ObjType::IoPort | ObjType::VSpace
@@ -369,7 +364,7 @@ pub fn create_boot_untyped(base: u64, bytes: u64) -> Option<u64> {
     if base == 0 || bytes == 0 || bytes % pmm::FRAME_SIZE as u64 != 0 { return None; }
     let pages = (bytes / pmm::FRAME_SIZE as u64) as usize;
     let id = take_slot(init_entry(ObjType::Untyped, base, bytes, false))?;
-    if let Some(i) = idx(id) { (*ubits())[i] = alloc::vec![0u64; (pages + 63) / 64]; }
+    let _ = pages;
     BOOT_UNTYPED_ID.store(id, Ordering::Relaxed);
     Some(id)
 }
@@ -384,7 +379,7 @@ pub fn create_device_untyped(base: u64, bytes: u64) -> Option<u64> {
     let mut e = init_entry(ObjType::Untyped, base, bytes, false);
     e.is_device = true;
     let id = take_slot(e)?;
-    if let Some(i) = idx(id) { (*ubits())[i] = alloc::vec![0u64; (pages + 63) / 64]; }
+    let _ = pages;
     Some(id)
 }
 
@@ -481,27 +476,9 @@ pub fn untyped_revoke(untyped_id: u64) -> usize {
     total
 }
 
-pub(crate) fn clear_untyped_bits_for(frame: u64, pages: usize) {
-    let mut best: Option<usize> = None;
-    let mut best_len = u64::MAX;
-    for i in 0..objs().len() {
-        let e = &(*objs())[i];
-        if e.live && e.ty == ObjType::Untyped && e.frame != 0 {
-            let (ub, ul) = (e.frame, e.mmio_len);
-            if frame >= ub && frame < ub + ul && ul < best_len { best = Some(i); best_len = ul; }
-        }
-    }
-    if let Some(i) = best {
-        let ub = (*objs())[i].frame;
-        if frame >= ub {
-            let first = ((frame - ub) / pmm::FRAME_SIZE as u64) as usize;
-            for p in 0..pages {
-                let pg = first + p;
-                if pg / 64 < (*ubits())[i].len() { (*ubits())[i][pg / 64] &= !(1u64 << (pg % 64)); }
-            }
-        }
-    }
-}
+/// Untyped allocation is tracked solely by the capability's `free_index`
+/// (seL4 model); there is no out-of-object allocation bitmap side table.
+pub(crate) fn clear_untyped_bits_for(_frame: u64, _pages: usize) {}
 
 /// seL4 `resetUntypedCap`: after revoking every child, the untyped is empty.
 pub fn untyped_reset_children(id: u64) {
@@ -514,11 +491,7 @@ pub fn untyped_reset_children(id: u64) {
 
 /// seL4 `resetUntypedCap` allocation-state part: clear the untyped's page
 /// bitmap so every frame is free again (called after all children are revoked).
-pub fn untyped_reset_bits(id: u64) {
-    if let Some(i) = idx(id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Untyped {
-            let pages = ((*objs())[i].mmio_len / pmm::FRAME_SIZE as u64) as usize;
-            for w in (*ubits())[i].iter_mut().take((pages + 63) / 64) { *w = 0; }
-        }
-    }
+pub fn untyped_reset_bits(_id: u64) {
+    // The untyped's cap free_index is reset by the caller (Untyped_Retype);
+    // no side-table bitmap exists to clear.
 }

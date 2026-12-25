@@ -511,14 +511,8 @@ pub fn destroy(id: u64) -> usize {
             }
         }
         if t == ObjType::Endpoint {
-            if let Some(q) = endpoint_queue_by_index(i) {
-                crate::sched::abort_endpoint_waiters(q);
-            }
-            if i < epq().len() {
-                let p = (*epq())[i];
-                (*epq())[i] = core::ptr::null_mut();
-                free_ep_queue(p);
-            }
+            // Wait queues are embedded in the object entry itself.
+            crate::sched::abort_endpoint_waiters(&mut (*objs())[i].ep_q);
         }
         if t == ObjType::Reply {
             let target = (*objs())[i].reply_to;
