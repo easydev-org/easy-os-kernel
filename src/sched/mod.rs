@@ -99,7 +99,6 @@ pub struct Task {
     pub ipcbuf_va: u64,
     pub entry: u64,
     pub user_rsp: u64,
-    pub start_arg: u64,
     pub fpu_disabled: bool,
     pub caps: CapTable,
     pub cspace: u64,
@@ -129,8 +128,6 @@ pub struct Task {
     pub blk_can_grant_reply: bool,
     pub blk_is_call: bool,
     pub last_badge: u64,
-    pub recv_extra_caps: u64,
-    pub recv_caps_unwrapped: u64,
     /// Caller blocked on reply: the Reply object id linking back to it.
     pub pending_reply_obj: u64,
     /// Reply object this thread was holding before it made its current Call
@@ -138,12 +135,9 @@ pub struct Task {
     pub saved_reply_obj: u64,
     /// Receiver: the caller tid currently awaiting its reply.
     pub call_seq: u64,
-    pub call_server: i32,
-    pub parent: i32,
     pub fault: crate::object::FaultInfo,
     pub lookup_fault: crate::error::LookupFault,
     pub faulting: bool,
-    pub unpark_pending: bool,
     pub pref_cpu: u8,
     pub prio: u8,
     pub domain: u8,
@@ -172,7 +166,7 @@ impl Task {
         Task {
             state: ST_UNUSED,
             cr3: 0, pcid: 0, ipcbuf_phys: 0, ipcbuf_va: 0,
-            entry: 0, user_rsp: 0, start_arg: 0, fpu_disabled: false,
+            entry: 0, user_rsp: 0, fpu_disabled: false,
             caps: CapTable::new(), cspace: 0,
             root_cap: crate::cap::EMPTY_CAP,
             ipcbuf_cap: crate::cap::EMPTY_CAP,
@@ -184,12 +178,11 @@ impl Task {
             blk_kind: BLK_NONE, blk_obj: 0, blk_badge: 0, blk_can_grant: false,
             blk_can_grant_reply: false, blk_is_call: false,
             last_badge: 0,
-            recv_extra_caps: 0, recv_caps_unwrapped: 0,
             pending_reply_obj: 0, saved_reply_obj: 0,
-            call_seq: 0, call_server: -1, parent: -1,
+            call_seq: 0,
             fault: crate::object::FaultInfo::null(),
             lookup_fault: crate::error::LookupFault::none(),
-            faulting: false, unpark_pending: false,
+            faulting: false,
             pref_cpu: 0, prio: 128, domain: 0, mcp: 255,
             sc_budget: 0, sc_period: 0, sc_remaining: 0, sc_period_end: 0,
             sc_obj: 0, sc_refill_idx: 0, sc_donated_from: -1, sc_yield_from: -1, ticks_run: 0,
@@ -1296,7 +1289,6 @@ pub fn run() {
             if !(*TASKS_VEC.get()).as_ref().unwrap()[i].is_null() {
                 task_mut(i).queued_send_ep = NO_EP;
                 task_mut(i).queued_recv_ep = NO_EP;
-                task_mut(i).call_server = -1;
             }
         }
     }

@@ -172,8 +172,6 @@ pub(crate) fn notification_deliver_wake(tid: usize, ntfn_id: u64, badge: u64) {
     maybe_donate_ntfn_sc(tid, ntfn_id);
     let t = task_mut(tid);
     t.last_badge = badge;
-    t.recv_extra_caps = 0;
-    t.recv_caps_unwrapped = 0;
     t.blk_kind = BLK_NONE;
     regs::set(&mut t.regs, regs::BADGE_REG, badge);
     if t.state == ST_BLOCKED {
@@ -735,8 +733,6 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
         } else {
             let t = task_mut(thread);
             t.last_badge = 0;
-            t.recv_extra_caps = 0;
-            t.recv_caps_unwrapped = 0;
             regs::set(&mut t.regs, regs::BADGE_REG, 0);
             // A non-blocking receive with nothing pending leaves the thread
             // Runnable: keep it enqueued so the scheduler does not strand it.

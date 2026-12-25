@@ -141,9 +141,9 @@ pub fn create_task_in_space(parent: usize, root: u64, entry: u64, stack_top: u64
     t.shared_vspace = true;
     t.entry = entry;
     t.user_rsp = stack_top;
-    t.start_arg = arg;
+    let _ = arg;
     t.state = ST_SUSPENDED;
-    t.parent = parent as i32;
+    let _ = parent;
     t.pref_cpu = crate::smp::this_cpu() as u8;
     let _ = create_task_cspace(tid);
     crate::clock::map_into(root);
@@ -352,7 +352,6 @@ pub fn unpark_task(tid: usize) -> bool {
         t.state = ST_RUNNABLE;
         rq_enqueue_locked(tid);
     } else {
-        t.unpark_pending = true;
     }
     true
 }

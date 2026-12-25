@@ -276,6 +276,7 @@ pub fn tcb_set_domain(tcb_id: u64, d: u8) {
 
 pub fn tcb_set_entry_stack(tcb_id: u64, entry: u64, stack: u64) {
     let _ = tcb_with_state(tcb_id, |s| { s.entry = entry; s.stack = stack; });
+    mirror_task(tcb_id, |t| { t.entry = entry; t.user_rsp = stack; });
 }
 
 pub fn tcb_entry_stack(tcb_id: u64) -> (u64, u64) {

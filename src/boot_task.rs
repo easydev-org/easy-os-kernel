@@ -76,6 +76,10 @@ pub fn grant_root_caps(t: usize) -> bool {
         None => { puts("[mk]   TCB alloc failed\n"); return false; }
     };
     object::tcb_set_tid(tcb_id, t as i32);
+    {
+        let tt = crate::sched::task_ref(t);
+        object::tcb_set_entry_stack(tcb_id, tt.entry, tt.user_rsp);
+    }
     object::tcb_set_prio(tcb_id, MAX_PRIO);
     object::tcb_set_mcp(tcb_id, MAX_PRIO);
     let cnode_cap = Cap::cnode(root_cnode, ROOT_CNODE_SIZE_BITS as u8, 0, (64 - ROOT_CNODE_SIZE_BITS) as u8);
@@ -636,8 +640,10 @@ pub fn grant_root_caps(t: usize) -> bool {
     }
     // Initial thread registers: PC = entry, SP = stack top, capRegister = bootinfo VA.
     {
-        let entry = crate::sched::task_ref(t).entry;
-        let sp = crate::sched::task_ref(t).user_rsp;
+        let tcb = crate::sched::task_ref(t).tcb_obj;
+        let (entry, sp) = if tcb != 0 { object::tcb_entry_stack(tcb) } else {
+            let tt = crate::sched::task_ref(t); (tt.entry, tt.user_rsp)
+        };
         let mut regs = [0u64; crate::arch::TRAP_WORDS];
         #[cfg(target_arch = "x86_64")]
         {
