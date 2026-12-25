@@ -234,3 +234,51 @@ Coreland (`f891cab`, `6c4241d` on `main`):
 - Regression: `tests/ctest` (`coreland_host` + `coreland_qemu`, 2/2 pass),
   `capcheck` reads the disk rootfs blob via fs-image -> store and maps the
   last arena frame; QEMU prints `CAPCHECK_OK` + `BIGSVC_OK`.
+
+## Update: seL4 per-CPU kernel stack refactor (2026-12-25)
+
+Kernel `8391a929` + `ccd544d9` (main) remove the last per-task kernel stack
+deviation and converge on seL4's `kernel_stack_alloc[MAX_NUM_NODES]` model:
+
+- Removed `Task.kstack_top/kstack_phys/kctx`, `alloc_kstack/free_kstack`,
+  `init_task_kstack*`, `task_bootstrap`, `SwitchMeta/switch_context`,
+  `IDLE_KCTX/IDLE_FPU/IDLE_CR3` and the `src/sched/switch_*.S` files.
+  TCB objects no longer carry or own a kernel stack.
+- Trap entry switches to the architecture's static per-CPU kernel stack
+  (x86 TSS.rsp0/gs:[8], aarch64 SP_EL1, riscv mscratch), saves the
+  interrupted user register + FPU context into the TCB, runs the handler,
+  then `finish_user_trap()` reschedules (seL4 `schedule(); activateThread()`)
+  and `return_to_user()` restores the selected TCB's full register frame
+  and FPU/vector state via new `enter_user_frame_fpu` (x86 XRSTOR/FXRSTOR,
+  aarch64 q0..q31+FPSR/FPCR, riscv f0..f31+fcsr) and enters user mode.
+- `schedule()` now only picks the next task and updates address-space state
+  (`vspace_switch_in/out`, `load_kernel_cr3`); it never switches kernel
+  stacks. Blocking syscall/IPC paths (send/receive, notification wait,
+  handle_invocation, handle_yield, unknown syscall, budget exhaustion,
+  fault delivery, yield_to) only enqueue/wake tasks and set the per-CPU
+  `RESCHED_REQ`; `finish_user_trap()` takes the `ResumeCurrentThread` fast
+  path when no reschedule was requested and the current thread is runnable.
+- `pick_next()` keeps a runnable current thread running when the active
+  domain has no pickable TCB (unless its scheduling context is postponed),
+  so domain schedules without work in the active domain do not strand the
+  core on the idle thread.
+- Verified: x86_64 KVM 534/0, aarch64 TCG 430/0, riscv64 TCG 428/0
+  (`KTEST_SUITE_PASS`, 0 new warnings); coreland QEMU
+  `QEMU_INTEGRATION_PASS` (`CAPCHECK_OK` + `BIGSVC_OK`), CTest 2/2.
+
+## Update: coreland issue #3 large-rootfs metadata (2026-12-25)
+
+Coreland `3470f0b` (main) fixes `fs-image`/`store` metadata lookups for large
+rootfses:
+
+- `easy-svc::store::ContentStore` caches the parsed 256-entry on-disk index
+  (one 8 KiB bulk read, invalidated on every mutation), so `OP_GET` no longer
+  costs 256 block reads per lookup.
+- `fs-image::BlobFs::new_cached` loads the CUBEIMG1 entry table + path blob
+  once into a 4 x 2 MiB cache arena and builds an open-addressing hash table
+  (path hash -> entry); lookups are O(1) in memory, readdir scans cached
+  metadata, tiny arenas fall back to the on-demand path. `fs-image`
+  `service.ncl`/`service.rs` declare the four cache frames; `StoreBlob`
+  reads up to 896 bytes per `OP_GET`.
+- Regression: store/BlobFs host tests + QEMU 2000-entry rootfs with 200
+  `stat`s via fs-image -> store (measured ~20-30 ms, fails if >10 s).
