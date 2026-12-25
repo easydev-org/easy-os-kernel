@@ -156,6 +156,8 @@ pub fn create_task_in_space(parent: usize, root: u64, entry: u64, stack_top: u64
 pub fn set_tls_base(tid: usize, base: u64) {
     if !valid_tid(tid) { return; }
     let _l = crate::sync::SCHED.lock();
+    let tcb = task(tid).tcb_obj;
+    if tcb != 0 { crate::object::tcb_set_tls_base(tcb, base); }
     task_mut(tid).tls_base = base;
 }
 
@@ -169,6 +171,8 @@ pub fn task_space_root(tid: usize) -> u64 { task(tid).cr3 }
 pub fn set_priority(tid: usize, prio: u8) {
     if !valid_tid(tid) { return; }
     let _l = crate::sync::SCHED.lock();
+    let tcb = task(tid).tcb_obj;
+    if tcb != 0 { crate::object::tcb_set_prio(tcb, prio); }
     task_mut(tid).prio = prio;
 }
 pub fn priority_of(tid: usize) -> u8 {

@@ -173,10 +173,24 @@ pub fn tcb_set_ipcbuf_va(tcb_id: u64, va: u64) -> bool {
     match tcb_with_state(tcb_id, |s| { s.ipcbuf_va = va; }) { Some(()) => true, None => false }
 }
 
+#[inline]
+fn mirror_task(tcb_id: u64, f: impl FnOnce(&mut crate::sched::Task)) {
+    let tid = tcb_bound_tid(tcb_id);
+    if tid > 0 && (tid as usize) < crate::sched::task_count() {
+        f(crate::sched::task_mut(tid as usize));
+    }
+}
+
 pub fn tcb_prio(tcb_id: u64) -> u8 { tcb_with_state(tcb_id, |s| s.prio).unwrap_or(0) }
 pub fn tcb_mcp(tcb_id: u64) -> u8 { tcb_with_state(tcb_id, |s| s.mcp).unwrap_or(0) }
-pub fn tcb_set_prio(tcb_id: u64, p: u8) { let _ = tcb_with_state(tcb_id, |s| { s.prio = p; }); }
-pub fn tcb_set_mcp(tcb_id: u64, p: u8) { let _ = tcb_with_state(tcb_id, |s| { s.mcp = p; }); }
+pub fn tcb_set_prio(tcb_id: u64, p: u8) {
+    let _ = tcb_with_state(tcb_id, |s| { s.prio = p; });
+    mirror_task(tcb_id, |t| t.prio = p);
+}
+pub fn tcb_set_mcp(tcb_id: u64, p: u8) {
+    let _ = tcb_with_state(tcb_id, |s| { s.mcp = p; });
+    mirror_task(tcb_id, |t| t.mcp = p);
+}
 
 pub fn tcb_sc(tcb_id: u64) -> u64 { tcb_with_state(tcb_id, |s| s.sc).unwrap_or(0) }
 pub fn tcb_set_sc(tcb_id: u64, sc: u64) -> bool {
@@ -185,26 +199,38 @@ pub fn tcb_set_sc(tcb_id: u64, sc: u64) -> bool {
 
 pub fn tcb_bound_ntfn(tcb_id: u64) -> u64 { tcb_with_state(tcb_id, |s| s.bound_ntfn).unwrap_or(0) }
 pub fn tcb_set_bound_ntfn(tcb_id: u64, ntfn: u64) -> bool {
-    match tcb_with_state(tcb_id, |s| { s.bound_ntfn = ntfn; }) { Some(()) => true, None => false }
+    let ok = match tcb_with_state(tcb_id, |s| { s.bound_ntfn = ntfn; }) { Some(()) => true, None => false };
+    mirror_task(tcb_id, |t| t.bound_ntfn = ntfn);
+    ok
 }
 
 pub fn tcb_fault(tcb_id: u64) -> FaultInfo {
     tcb_with_state(tcb_id, |s| s.fault).unwrap_or(FaultInfo::null())
 }
-pub fn tcb_set_fault(tcb_id: u64, f: FaultInfo) { let _ = tcb_with_state(tcb_id, |s| { s.fault = f; }); }
+pub fn tcb_set_fault(tcb_id: u64, f: FaultInfo) {
+    let _ = tcb_with_state(tcb_id, |s| { s.fault = f; });
+    mirror_task(tcb_id, |t| t.fault = f);
+}
 
 pub fn tcb_lookup_fault(tcb_id: u64) -> crate::error::LookupFault {
     tcb_with_state(tcb_id, |s| s.lookup_fault).unwrap_or(crate::error::LookupFault::none())
 }
 pub fn tcb_set_lookup_fault(tcb_id: u64, lf: crate::error::LookupFault) {
     let _ = tcb_with_state(tcb_id, |s| { s.lookup_fault = lf; });
+    mirror_task(tcb_id, |t| t.lookup_fault = lf);
 }
 
 pub fn tcb_flags(tcb_id: u64) -> u64 { tcb_with_state(tcb_id, |s| s.flags).unwrap_or(0) }
-pub fn tcb_set_flags(tcb_id: u64, f: u64) { let _ = tcb_with_state(tcb_id, |s| { s.flags = f; }); }
+pub fn tcb_set_flags(tcb_id: u64, f: u64) {
+    let _ = tcb_with_state(tcb_id, |s| { s.flags = f; });
+    mirror_task(tcb_id, |t| t.fpu_disabled = (f & crate::abi::TCB_FLAG_FPU_DISABLED) != 0);
+}
 
 pub fn tcb_domain(tcb_id: u64) -> u8 { tcb_with_state(tcb_id, |s| s.domain).unwrap_or(0) }
-pub fn tcb_set_domain(tcb_id: u64, d: u8) { let _ = tcb_with_state(tcb_id, |s| { s.domain = d; }); }
+pub fn tcb_set_domain(tcb_id: u64, d: u8) {
+    let _ = tcb_with_state(tcb_id, |s| { s.domain = d; });
+    mirror_task(tcb_id, |t| t.domain = d);
+}
 
 pub fn tcb_set_entry_stack(tcb_id: u64, entry: u64, stack: u64) {
     let _ = tcb_with_state(tcb_id, |s| { s.entry = entry; s.stack = stack; });
@@ -244,11 +270,8 @@ pub fn tcb_tls_base(tcb_id: u64) -> u64 {
 }
 
 pub fn tcb_set_tls_base(tcb_id: u64, v: u64) {
-    let tid = tcb_bound_tid(tcb_id);
-    if tid > 0 && (tid as usize) < crate::sched::task_count() {
-        crate::sched::task_mut(tid as usize).tls_base = v;
-    }
     let _ = tcb_with_state(tcb_id, |s| { s.tls_base = v; });
+    mirror_task(tcb_id, |t| t.tls_base = v);
 }
 
 pub fn tcb_name(tcb_id: u64) -> [u8; 16] {

@@ -983,6 +983,8 @@ pub fn set_domain_schedule(entries: &[u64]) -> bool {
 pub fn set_task_domain(tid: usize, domain: u8) -> bool {
     if !valid_tid(tid) || domain as usize >= MAX_DOMAINS { return false; }
     let _l = crate::sync::SCHED.lock();
+    let tcb = task(tid).tcb_obj;
+    if tcb != 0 { crate::object::tcb_set_domain(tcb, domain); }
     task_mut(tid).domain = domain;
     true
 }
