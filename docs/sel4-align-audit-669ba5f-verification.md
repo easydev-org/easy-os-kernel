@@ -191,3 +191,46 @@ D46/D49/D50 remain documentation/test-plan items (not kernel defects).
 
 Validation policy: local x86_64 KVM only; aarch64/riscv64 via GitHub Actions
 `workflow_dispatch` on `ktest.yml`.
+
+## Update: explicit PageTable objects + disk-rootfs coreland (2026-12-25)
+
+Kernel `fe3fa378` (main) closes the implicit page-table allocation half of
+X1-5/X1-6 on all three architectures:
+
+- `Page_Map` / `PageTable Map` never allocate intermediate page tables.
+  A missing leaf path returns `FailedLookup` with the seL4 MR layout
+  (`MR0=0 wasSource`, `MR1=LUF_MISSING_CAPABILITY+1`, `MR2=bitsLeft`); a
+  missing parent on a table map reports `bitsLeft` too. New arch helpers
+  `missing_leaf_bits` / `table_parent_missing_bits` implement seL4
+  `lookupPTSlot` / `lookupPDSlot` semantics (x86 PDPT/PD/PT, aarch64
+  auto-level L1/L2/L3, riscv L1/L0).
+- VSpace roots retyped from untyped are initialised in-place by
+  `init_vspace_root` (zero the object page, copy shared kernel mappings —
+  seL4 `copyGlobalMappings`); aarch64 boot root uses static global tables,
+  riscv64 builds the identity map directly in the root page (fixes a
+  riscv64 TCG corruption where an untyped-root shared global tables and
+  destroyed sibling page tables, which had shown up as `ipc_*` failures).
+- Kernel-internal/boot mappings use `map_page_alloc`, never `Page_Map`.
+- ktest: helpers `ensure_leaf_tables`/`map_frame`, all `page_map_label`
+  callsites migrated, new `vspace_map_missing_table_failed_lookup` / `_mr` /
+  `_bitsleft` / `vspace_map_after_explicit_pagetable`.
+- Verified in pod: x86_64 KVM 534 passed / 0 failed, aarch64 TCG 430/0,
+  riscv64 TCG 428/0 (repeated runs, `KTEST_SUITE_PASS`), 0 new warnings;
+  CI `ktest.yml` dispatched on `main` (`51699222418`).
+- Residual (X1-5/X1-6 remainder): kernel/root-object metadata (TCB kernel
+  stacks, VCPU pages, CNode/Entry side tables) and `map_page_alloc` for
+  kernel-internal boot mappings still come from the PMM; user-visible
+  objects are retyped from untyped.
+
+Coreland (`f891cab`, `6c4241d` on `main`):
+
+- Issue #2 fixed: `fs-image` entry point + `service.ncl`/`service.rs`
+  `IF_STORE` cap alignment + `ROOTFS_LEN`; `init` pre-creates provider
+  endpoints (store still spawned last) and retries RAM untypeds;
+  `alloc_init_frame` only accepts real seL4 sizes; `displayd` arena is
+  N x 2 MiB Frames (`OP_FRAME_COUNT`, `OP_GET_FRAME` index) so 1024x768x32
+  needs 5 frames; `vfsd` uses 2 x 2 MiB + 4 KiB.
+- `easyrt`/`easy-abi` pinned to `easy-os-kernel` `main` (`fe3fa378`).
+- Regression: `tests/ctest` (`coreland_host` + `coreland_qemu`, 2/2 pass),
+  `capcheck` reads the disk rootfs blob via fs-image -> store and maps the
+  last arena frame; QEMU prints `CAPCHECK_OK` + `BIGSVC_OK`.
