@@ -294,9 +294,11 @@ accounting, per-core VMXON with reference counting on x86.
   object table's Entry slabs) come from the PMM, with a
   RAM-scaled reserve (2% of RAM, 32..256 MiB) kept out of the root untyped;
   user-visible objects are retyped from untyped.
-- The object table remains a kernel side table (Entry slabs) rather than
-  carving the bookkeeping out of untyped memory; object ids are entry
-  addresses (object pointers) as in seL4.
+- The object bookkeeping (`Entry` region) is one contiguous block carved
+  once at boot from kernel untyped memory (PMM reserve, sized from RAM)
+  rather than from user untyped; object ids are entry addresses (object
+  pointers) as in seL4. The scheduler `Task` table remains a mirror cache of
+  TCB objects.
 - Kernel-internal / boot mappings (kernel image, IPC buffers, BootInfo,
   device MMIO) still use a kernel-side `map_page_alloc` helper that may
   allocate intermediate tables from the PMM; ring-3 `Page_Map` does not.

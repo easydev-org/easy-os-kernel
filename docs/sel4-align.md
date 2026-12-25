@@ -163,10 +163,13 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   MDB list (`cteInsert`, `cteMove`, `cteSwap`, `emptySlot`, `isMDBParentOf`,
   `cteRevoke`, `isFinalCapability`). `Entry` per-type state is split into
   `EpState`/`NtfnState`/`ScState`/`VsState`/`ReplyState`/`FrameState`/
-  `TableState`/`IrqHandlerState`/`AsidPoolState`; Entry entries are
-  allocated from 4 KiB PMM slabs (6 per page) and the boot kernel reserve
-  scales with RAM (2%, 32..256 MiB), fixing issue #33 (1 KiB/Entry PMM
-  exhaustion under large Frame caches). seL4 `endpoint_t` (16 B),
+  `TableState`/`IrqHandlerState`/`AsidPoolState`; Entry bookkeeping is one
+  contiguous region allocated once at boot from kernel untyped memory (the
+  PMM reserve kept out of the root task's untyped caps), sized from RAM
+  (1 slot / 64 KiB, 8192..65536 slots; the boot kernel reserve scales with
+  RAM 2%, 32..256 MiB, fixing issue #33). Object ids (Entry addresses)
+  resolve by direct pointer arithmetic from the region base; no PMM slab
+  list or page-frame hash map. seL4 `endpoint_t` (16 B),
   `notification_t` (MCS, 64 B) and `reply_t` (32 B) state live in the
   object's own untyped memory (Entry.frame), with compile-time size asserts;
   the Entry copies are fallbacks only for kernel-created objects without
@@ -181,9 +184,9 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   capability's own fields (`Arch_finaliseCap`). The IRQ state (irq number,
   IOAPIC pin/MSI routing, trigger) corresponds to seL4's kernel-global
   `x86KSIRQState[]`/`intStateIRQTable`, not to per-object memory. Remaining:
-  carve the `Entry` bookkeeping out of untyped memory and drop the global
-  `ObjTable` side table; the `Task` table remains a scheduler-side mirror of
-  TCB objects.
+  the `ObjTable` side table is now a fixed kernel-untyped region (no
+  per-object PMM allocation); the `Task` table remains a scheduler-side
+  mirror of TCB objects and is the remaining convergence item.
 - (removed) `easyos_payload` / `EASY_BOOTINFO_PAYLOAD` boot chunk (seL4-legal extra
   BootInfo chunk, platform extension).
 - x86 VMM nested-KVM compatibility heuristics (guest MSR shadows, EFER/IA32e
