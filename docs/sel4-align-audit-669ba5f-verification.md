@@ -738,3 +738,19 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
   Untyped (region), Endpoint (16 B) and Reply (32 B) still take their Entry
   from the kernel Entry pool (their untyped memory is fully occupied by
   seL4 object data); seL4 keeps no per-object kernel record for these types.
+
+## Update: Entry.from_untyped derived (2026-12-25, 7947e64f)
+
+- **Entry.from_untyped removed**: untyped ownership is derived by
+  `entry_from_untyped(e)` from the object type and backing address (Untyped
+  always; Frame/PageTable/CNode/Tcb/SchedContext when the backing page is not
+  in the kernel metadata pool, with borrowed PageTable pages excluded; other
+  types when they have a backing base). `pmm::in_kernel_meta` exposes the
+  metadata pool range. `Entry` is now `live/ty/device/frame/mmio_len` (24 B).
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- Remaining: Frame, PageTable, ASID pool, Untyped, Endpoint and Reply still
+  take their Entry record (`live/ty/frame/mmio_len/device`) from the kernel
+  Entry pool; seL4 keeps no per-object kernel record for these types (their
+  metadata lives in capabilities and kernel-global tables).
