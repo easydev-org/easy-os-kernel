@@ -655,3 +655,29 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
 - Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
   (`unused import: crate::pmm` in vspace.rs).
+
+## Update: untyped ownership via capability MDB; riscv64 VSpace root (2026-12-25, 9398123f)
+
+- **Untyped child tracking moved to the capability MDB** (`70b6b557`):
+  `Untyped_Retype` inserts each new object cap as an MDB child of the
+  invoking untyped cap (`cteInsert_new`, seL4 `createNewObjects ->
+  insertNewCap`), `ensureNoChildren` is tested on the cap slot, and
+  `CNode_Revoke` on an untyped walks the MDB derivation subtree (finalising
+  descendants whose last cap is removed; free index reset lazily by the next
+  retype). `Entry.untyped_parent`/`untyped_children` and the
+  `untyped_add_child`/`remove_child`/`has_children`/`untyped_revoke`/
+  `reset_children` helpers are removed. `sameRegionAs` for untyped caps
+  compares physical object extents (object ids are Entry addresses).
+  ktest `cap_untyped_final` updated to seL4 `ensureNoChildren` order.
+- **riscv64 VSpace root retype in object page** (`9398123f`):
+  `OT_RISCV_PAGE_TABLE` with `user_size==0` initialises the object's own
+  untyped page as the L2 root (`init_vspace_root`) instead of allocating a
+  separate PMM root, keeping the VSpace Entry in its own page
+  (`VSPACE_ENTRY_OFF`) and fixing a use-after-free trap in `unmap_frame` on
+  riscv64 after the MDB revoke change.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- Remaining: `Entry` bookkeeping record (live/ty/frame/mmio_len/fr/cnode/
+  from_untyped) still allocated from the kernel Entry pool for object types
+  whose untyped memory is fully occupied by seL4 object data.
