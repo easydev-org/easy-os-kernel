@@ -263,6 +263,13 @@ accounting, per-core VMXON with reference counting on x86.
   and for the embedded CNode capabilities; the scheduler's `Task` is a
   per-thread scheduler cache mirroring the TCB on writes. There is no fixed
   per-thread kernel side allocation for untyped TCBs.
+- **Endpoint/Notification/Reply**: seL4 `endpoint_t` (16 B send/recv wait
+  queues), `notification_t` (MCS 64 B: bound TCB, badge, wait queue, state,
+  SC) and `reply_t` (32 B: replyTCB+replyCanGrant, replySC, replyPrev,
+  replyNext) live in the object's own untyped memory at `Entry.frame`
+  (zeroed on retype); compile-time asserts keep each struct within its seL4
+  object size. The Entry copies are fallbacks for kernel-created objects
+  without untyped backing.
 - **Object table / object pointers**: object ids are the identity-mapped
   address of the object's table entry (`&Entry as u64`, seL4 object-pointer
   model); a capability payload carries that pointer and the object table
