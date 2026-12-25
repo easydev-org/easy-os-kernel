@@ -181,8 +181,8 @@ pub const VM_RIGHTS_RW: u64 = 2;
 // Host-object identity helpers.
 //
 // seL4 capabilities store object *pointers* in their payloads; easyos keeps
-// object-table ids (`OBJ_ID_BASE + index + 1`) as object tokens.  The payload
-// accessors below therefore return the object id (the "pointer" word), while
+// Entry addresses (`&Entry as u64`) as object tokens (seL4 object-pointer model).
+// accessors below therefore return the object pointer (Entry address), while
 // the enclosing `Cte`/`CapTable` resolves ids to objects exactly like
 // `CTE_PTR` resolves a pointer in seL4.
 // ---------------------------------------------------------------------------
