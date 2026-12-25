@@ -156,9 +156,7 @@ pub fn create_task_in_space(parent: usize, root: u64, entry: u64, stack_top: u64
 pub fn set_tls_base(tid: usize, base: u64) {
     if !valid_tid(tid) { return; }
     let _l = crate::sync::SCHED.lock();
-    let tcb = task(tid).tcb_obj;
-    if tcb != 0 { crate::object::tcb_set_tls_base(tcb, base); }
-    task_mut(tid).tls_base = base;
+    crate::object::tcb_set_tls_for_task(tid, base);
 }
 
 pub fn get_tls_base(tid: usize) -> Option<u64> {

@@ -277,16 +277,18 @@ pub fn tcb_set_regs(tcb_id: u64, regs: &[u64]) {
 }
 
 pub fn tcb_tls_base(tcb_id: u64) -> u64 {
-    let tid = tcb_bound_tid(tcb_id);
-    if tid > 0 && (tid as usize) < crate::sched::task_count() {
-        return crate::sched::task_ref(tid as usize).tls_base;
-    }
     tcb_with_state(tcb_id, |s| s.tls_base).unwrap_or(0)
 }
 
 pub fn tcb_set_tls_base(tcb_id: u64, v: u64) {
     let _ = tcb_with_state(tcb_id, |s| { s.tls_base = v; });
     mirror_task(tcb_id, |t| t.tls_base = v);
+}
+/// Set TLS base for a bound task: write the authoritative TCB object if any.
+pub fn tcb_set_tls_for_task(tid: usize, v: u64) {
+    let tcb = crate::sched::task_ref(tid).tcb_obj;
+    if tcb != 0 { tcb_set_tls_base(tcb, v); }
+    crate::sched::task_mut(tid).tls_base = v;
 }
 
 pub fn tcb_fpu(tcb_id: u64) -> crate::sched::FpuArea {
