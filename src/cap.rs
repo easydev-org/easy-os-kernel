@@ -111,9 +111,17 @@ pub const TCB_EMBEDDED_ENTRIES: u64 = 5;
 /// `MASK(TCB_CNODE_RADIX)` used by seL4 `Zombie_new` for TCB zombies.
 pub const TCB_ZOMBIE_BITS: u64 = TCB_CNODE_RADIX as u64;
 
-/// seL4 `TCB_OFFSET = BIT(TCB_SIZE_BITS)` = half the TCB object.
-pub fn tcb_state_offset() -> usize {
-    (1usize << crate::abi::TCB_BITS) / 2
+/// Offset of the TCB kernel-state region inside the TCB's untyped object.
+///
+/// seL4 places `tcb_t` at `TCB_OFFSET = BIT(TCB_SIZE_BITS)` (half the object)
+/// and requires `BIT(TCB_SIZE_BITS) >= sizeof(tcb_t)`. easyos's state region
+/// also carries the debug name / VCPU / EPT binding / FPU state; on aarch64
+/// (`seL4_TCBBits = 11`, 2 KiB object) that exceeds 1 KiB, so the region is
+/// placed directly after the embedded `cte_t[TCB_CNODE_SLOTS]` array
+/// (512 bytes). The compile-time assert below guarantees it stays inside the
+/// object on all three architectures.
+pub const fn tcb_state_offset() -> usize {
+    TCB_CNODE_SLOTS * core::mem::size_of::<Cte>()
 }
 
 // ---------------------------------------------------------------------------
@@ -995,6 +1003,11 @@ const _: () = {
     assert!(core::mem::size_of::<Cap>() == 16);
     assert!(core::mem::size_of::<MdbNode>() == 16);
     assert!(core::mem::size_of::<Cte>() == (1 << crate::abi::SLOT_BITS));
+    // The TCB kernel-state region must fit inside the TCB object.
+    assert!(tcb_state_offset() + core::mem::size_of::<crate::object::TcbObjectState>()
+        <= (1usize << crate::abi::TCB_BITS));
+    // ... and must not overlap the embedded cte_t[] array.
+    assert!(tcb_state_offset() >= TCB_CNODE_SLOTS * core::mem::size_of::<Cte>());
 };
 
 /// A fixed-size CNode capability table: `2^bits` CTEs, living in the CNode
