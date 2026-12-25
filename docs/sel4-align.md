@@ -185,8 +185,13 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   IOAPIC pin/MSI routing, trigger) corresponds to seL4's kernel-global
   `x86KSIRQState[]`/`intStateIRQTable`, not to per-object memory. Remaining:
   the `ObjTable` side table is now a fixed kernel-untyped region (no
-  per-object PMM allocation); the `Task` table remains a scheduler-side
-  mirror of TCB objects and is the remaining convergence item.
+  per-object PMM allocation). The scheduler no longer keeps a mirror copy of
+  thread state: `Task` is `TcbObjectState` (one struct), a TCB-bound thread's
+  scheduler slot points directly at the TCB object's own `tcb_t` in untyped
+  memory, and only the tid -> slot pointer vector remains as the scheduler
+  index (the equivalent of seL4's TCB pointer lookups). Remaining: the
+  kernel-created bootstrap threads without an untyped TCB (root task before
+  `grant_root_caps`) still use a temporary PMM slot until bound to a TCB.
 - (removed) `easyos_payload` / `EASY_BOOTINFO_PAYLOAD` boot chunk (seL4-legal extra
   BootInfo chunk, platform extension).
 - x86 VMM nested-KVM compatibility heuristics (guest MSR shadows, EFER/IA32e
