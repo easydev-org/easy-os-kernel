@@ -303,11 +303,14 @@ accounting, per-core VMXON with reference counting on x86.
   object table's Entry slabs) come from the PMM, with a
   RAM-scaled reserve (2% of RAM, 32..256 MiB) kept out of the root untyped;
   user-visible objects are retyped from untyped.
-- Object ids are entry addresses (object pointers) as in seL4. A TCB
-  object's `Entry` record lives in the last 64 bytes of the TCB's own untyped
-  page; other object types take their `Entry` from a kernel-untyped Entry
-  pool carved once at boot (PMM reserve, sized from RAM). `ObjTable` is an
-  open-addressing Entry-address -> slot directory. The scheduler operates on the TCB object's own
+- Object ids are entry addresses (object pointers) as in seL4. TCB, VSpace
+  (root-page reserved entries 496..503) and VCPU objects keep their `Entry`
+  record inside their own untyped memory; object types whose untyped memory
+  is fully occupied by seL4 object data (Frame, PageTable, ASID pool,
+  Untyped, Endpoint, Notification, Reply, minimum SchedContext) take their
+  `Entry` from a kernel-untyped Entry pool carved once at boot (PMM reserve,
+  sized from RAM). `ObjTable` is an open-addressing Entry-address -> slot
+  directory. The scheduler operates on the TCB object's own
   `tcb_t` (`Task` is `TcbObjectState`); the tid -> slot vector is only the
   scheduler index, not a copy of thread state. The root task's TCB is
   created before scheduling starts (`sched::spawn`), so no thread uses a
