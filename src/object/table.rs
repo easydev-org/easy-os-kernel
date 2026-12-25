@@ -46,26 +46,10 @@ pub(crate) struct Entry {
     pub(crate) bound_tcb: i32,
     pub(crate) irq: u8,
     pub(crate) from_untyped: bool,
-    pub(crate) tcb_tid: i32,
-    pub(crate) tcb_entry: u64,
-    pub(crate) tcb_stack: u64,
-    pub(crate) tcb_kstack: u64,
-    pub(crate) tcb_vspace: u64,
-    pub(crate) tcb_cspace: u64,
-    pub(crate) tcb_ipcbuf_va: u64,
-    pub(crate) tcb_tls_base: u64,
     /// Untyped ownership: id of the parent untyped (0 if not carved from one)
     /// and number of live child objects carved from this untyped.
     pub(crate) untyped_parent: u64,
     pub(crate) untyped_children: u32,
-    pub(crate) tcb_prio: u8,
-    pub(crate) tcb_mcp: u8,
-    pub(crate) tcb_domain: u8,
-    pub(crate) tcb_flags: u64,
-    pub(crate) tcb_bound_ntfn: u64,
-    pub(crate) tcb_sc: u64,
-    pub(crate) tcb_fault: FaultInfo,
-    pub(crate) tcb_lookup_fault: crate::error::LookupFault,
     pub(crate) sc_budget: u64,
     pub(crate) sc_period: u64,
     pub(crate) sc_tcb: i32,
@@ -117,15 +101,16 @@ pub(crate) struct Entry {
     pub(crate) ept_parent: u64,
     pub(crate) ept_gpa: u64,
     /// TCB: bound VCPU object id and EPT root object id (TCB_SetEPTRoot).
-    pub(crate) tcb_vcpu: u64,
-    pub(crate) tcb_ept: u64,
     /// Explicit PageTable object mapping: parent VSpace object id + VA.
     pub(crate) pt_parent_vspace: u64,
     pub(crate) pt_mapped_addr: u64,
     /// IOPageTable object: IOSpace object id it is mapped under.
     pub(crate) iopt_ios: u64,
+    pub(crate) iopt_level: i8,
+    pub(crate) vcpu_tcb: u64,
+    pub(crate) reply_sc: u64,
+    pub(crate) sc_core: u64,
     /// TCB debug name (`seL4_DebugNameThread`).
-    pub(crate) tcb_name: [u8; 16],
     /// Endpoint object state: send/receive wait queues live in the object
     /// entry itself (no heap-allocated side table).
     pub(crate) ep_q: crate::sched::Endpoint,
@@ -162,12 +147,7 @@ impl FaultInfo {
 pub(crate) const DEAD: Entry = Entry {
     live: false, ty: ObjType::Endpoint, frame: 0, mmio_base: 0, mmio_len: 0,
     pending: 0, waiter: -1, bound_tcb: -1, irq: 255, from_untyped: false,
-    tcb_tid: -1, tcb_entry: 0, tcb_stack: 0, tcb_kstack: 0, tcb_vspace: 0, tcb_cspace: 0,
-    tcb_ipcbuf_va: 0, tcb_tls_base: 0,
     untyped_parent: 0, untyped_children: 0,
-    tcb_prio: 0, tcb_mcp: 0,
-    tcb_domain: 0, tcb_flags: 0, tcb_bound_ntfn: 0, tcb_sc: 0,
-    tcb_fault: FaultInfo::null(), tcb_lookup_fault: crate::error::LookupFault::none(),
     sc_budget: 0, sc_period: 0, sc_tcb: -1, sc_badge: 0, sc_sporadic: false,
     sc_max_refills: 0, sc_consumed: 0, sc_ntfn: 0, sc_refill: [(0, 0); MAX_SC_REFILL], sc_refill_n: 0, sc_refill_head: 0, sc_refill_tail: 0, sc_refill_max: 0,
     frame_refs: 0, frame_size: 0, is_device: false, reply_to: -1, reply_seq: 0,
@@ -175,7 +155,7 @@ pub(crate) const DEAD: Entry = Entry {
     ntfn_state: 0, ntfn_q: crate::sched::WaitQ::new(),
     asid_base: 0, asid_used: 0, irq_active: false, irq_ioapic: 255, irq_pin: 255, irq_trigger: false, irq_bus: 0, irq_dev: 0, irq_func: 0, irq_handle: 0,
     ept_parent: 0, ept_gpa: 0,
-    tcb_vcpu: 0, tcb_ept: 0, pt_parent_vspace: 0, pt_mapped_addr: 0, iopt_ios: 0, tcb_name: [0; 16],
+    pt_parent_vspace: 0, pt_mapped_addr: 0, iopt_ios: 0, iopt_level: -1, vcpu_tcb: 0, reply_sc: 0, sc_core: 0,
     ep_q: crate::sched::Endpoint::new(),
     vs_gen: 0, vs_pcid: 0, vs_tlbbitmap: 0,
 };
@@ -316,7 +296,6 @@ fn new_entry(ty: ObjType) -> Entry {
     e.waiter = -1;
     e.bound_tcb = -1;
     e.irq = 255;
-    e.tcb_tid = -1;
     e.sc_tcb = -1;
     e.reply_to = -1;
     e
@@ -376,6 +355,25 @@ pub fn create(ty: ObjType) -> Option<u64> {
                 }
             }
             Some(id)
+        }
+        ObjType::Tcb => {
+            // seL4 TCB object memory: cte_t[TCB_CNODE_SLOTS] at offset 0 plus
+            // tcb_t state at TCB_OFFSET, inside 1<<TCB_BITS contiguous bytes.
+            let bytes = 1usize << crate::abi::TCB_BITS;
+            let frames = (bytes + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE;
+            let base = pmm::alloc_meta_contiguous(frames)?;
+            unsafe { core::ptr::write_bytes(base as *mut u8, 0, bytes); }
+            let id = alloc_slot(ObjType::Tcb, |e| {
+                e.frame = base;
+                e.mmio_len = bytes as u64;
+                e.from_untyped = false;
+            });
+            if id.is_none() {
+                for f in 0..frames { pmm::free_frame(base + (f * pmm::FRAME_SIZE) as u64); }
+                return None;
+            }
+            crate::object::init_tcb_object_memory(base);
+            id
         }
         ObjType::Endpoint => alloc_slot(ObjType::Endpoint, |_| {}),
         _ => create_full(ty, 0, 0),

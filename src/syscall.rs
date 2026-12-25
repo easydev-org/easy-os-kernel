@@ -1063,12 +1063,14 @@ fn zombie_shape(cap: &Cap) -> (u8, u64) {
 fn prepare_tcb_finalise(tcb_id: u64) {
     if let Some(i) = object::idx(tcb_id) {
         if (*object::objs())[i].live && (*object::objs())[i].ty == object::ObjType::Tcb {
-            let ntfn = (*object::objs())[i].tcb_bound_ntfn;
-            (*object::objs())[i].tcb_bound_ntfn = 0;
-            if ntfn != 0 { let _ = object::notification_unbind_tcb(ntfn); }
-            let sc = (*object::objs())[i].tcb_sc;
+            let ntfn = object::tcb_bound_ntfn(tcb_id);
+            if ntfn != 0 {
+                object::tcb_set_bound_ntfn(tcb_id, 0);
+                let _ = object::notification_unbind_tcb(ntfn);
+            }
+            let sc = object::tcb_sc(tcb_id);
             if sc != 0 {
-                (*object::objs())[i].tcb_sc = 0;
+                object::tcb_set_sc(tcb_id, 0);
                 object::sc_unbind_tcb_by_sc(sc);
             }
         }

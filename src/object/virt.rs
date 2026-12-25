@@ -222,7 +222,7 @@ pub fn iopt_state(id: u64) -> Option<(bool, u16, u64, u8)> {
     match idx(id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IoPageTable => {
             let e = &(*objs())[i];
-            Some((e.mmio_base != 0, (e.mmio_base & 0xffff) as u16, e.mmio_len, e.tcb_tid as u8))
+            Some((e.mmio_base != 0, (e.mmio_base & 0xffff) as u16, e.mmio_len, e.iopt_level as u8))
         }
         _ => None,
     }
@@ -235,9 +235,9 @@ pub fn iopt_set_mapped(id: u64, mapped: bool, rid: u16, ioaddr: u64, level: u8) 
             if mapped {
                 e.mmio_base = (rid as u64) | 1;
                 e.mmio_len = ioaddr;
-                e.tcb_tid = level as i32;
+                e.iopt_level = level as i8;
             } else {
-                e.mmio_base = 0; e.mmio_len = 0; e.tcb_tid = -1;
+                e.mmio_base = 0; e.mmio_len = 0; e.iopt_level = -1;
             }
         }
     }

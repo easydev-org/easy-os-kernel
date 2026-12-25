@@ -21,7 +21,6 @@ fn init_entry(ty: ObjType, frame: u64, len: u64, from_untyped: bool) -> Entry {
     e.waiter = -1;
     e.bound_tcb = -1;
     e.irq = 255;
-    e.tcb_tid = -1;
     e.sc_tcb = -1;
     e.reply_to = -1;
     e
@@ -335,18 +334,7 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                 free_obj_slot(i);
                 return None;
             }
-            unsafe {
-                // Embedded CNode slots (seL4 cte_t[] with null MDB nodes).
-                let ctes = base as *mut crate::cap::Cte;
-                for k in 0..crate::cap::TCB_CNODE_SLOTS {
-                    core::ptr::write(ctes.add(k), crate::cap::Cte::EMPTY);
-                }
-                // Kernel state region (user context + TLS base).
-                let st = (base + crate::cap::tcb_state_offset() as u64) as *mut crate::object::TcbObjectState;
-                core::ptr::write(st, crate::object::TcbObjectState {
-                    regs: [0u64; crate::arch::TRAP_WORDS], tls_base: 0,
-                });
-            }
+            crate::object::init_tcb_object_memory(base);
             (*objs())[i].mmio_len = bytes;
             (ty, id, ObjKind::Tcb(id))
         }

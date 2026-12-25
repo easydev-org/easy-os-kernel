@@ -8,11 +8,40 @@ pub use crate::cap::{TCB_CTABLE, TCB_VTABLE, TCB_BUFFER, TCB_FAULT_HANDLER, TCB_
 
 /// seL4 `tcb_t` kernel-side state stored inside the TCB untyped object at
 /// `base + TCB_OFFSET` (`tcb_state_offset()`): user register context + TLS
-/// base (seL4 `user_context_t` inside `arch_tcb_t`).
+/// base (seL4 `user_context_t` inside `arch_tcb_t`) and the thread control
+/// block fields (entry/stack/space/priority/fault/bound objects).
 #[repr(C)]
 pub struct TcbObjectState {
     pub regs: [u64; crate::arch::TRAP_WORDS],
     pub tls_base: u64,
+    pub entry: u64,
+    pub stack: u64,
+    pub ipcbuf_va: u64,
+    pub vspace: u64,
+    pub cspace: u64,
+    pub prio: u8,
+    pub mcp: u8,
+    pub domain: u8,
+    pub flags: u64,
+    pub bound_ntfn: u64,
+    pub sc: u64,
+    pub fault: FaultInfo,
+    pub lookup_fault: crate::error::LookupFault,
+    pub tid: i32,
+    pub vcpu: u64,
+    pub ept: u64,
+    pub name: [u8; 16],
+}
+impl TcbObjectState {
+    pub const fn new() -> Self {
+        TcbObjectState {
+            regs: [0u64; crate::arch::TRAP_WORDS], tls_base: 0,
+            entry: 0, stack: 0, ipcbuf_va: 0, vspace: 0, cspace: 0,
+            prio: 0, mcp: 0, domain: 0, flags: 0, bound_ntfn: 0, sc: 0,
+            fault: FaultInfo::null(), lookup_fault: crate::error::LookupFault::none(),
+            tid: -1, vcpu: 0, ept: 0, name: [0u8; 16],
+        }
+    }
 }
 
 #[inline]
@@ -23,6 +52,20 @@ fn tcb_base(id: u64) -> Option<u64> {
             if b != 0 { Some(b) } else { None }
         }
         _ => None,
+    }
+}
+
+/// Initialise a TCB object's memory: seL4 cte_t[] at offset 0 (null MDB) and
+/// `TcbObjectState` at TCB_OFFSET.
+pub fn init_tcb_object_memory(base: u64) {
+    if base == 0 { return; }
+    unsafe {
+        let ctes = base as *mut crate::cap::Cte;
+        for k in 0..crate::cap::TCB_CNODE_SLOTS {
+            core::ptr::write(ctes.add(k), crate::cap::Cte::EMPTY);
+        }
+        let st = (base + crate::cap::tcb_state_offset() as u64) as *mut TcbObjectState;
+        core::ptr::write(st, TcbObjectState::new());
     }
 }
 
@@ -37,21 +80,20 @@ unsafe fn tcb_state_mut(base: u64) -> &'static mut TcbObjectState {
 }
 
 pub fn tcb_configure(tcb_id: u64, entry: u64, stack: u64) -> bool {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => {
-            (*objs())[i].tcb_entry = entry;
-            (*objs())[i].tcb_stack = stack;
-            true
-        }
-        _ => false,
-    }
+    tcb_configure_state(tcb_id, entry, stack) == Some(())
+}
+fn tcb_configure_state(tcb_id: u64, entry: u64, stack: u64) -> Option<()> {
+    tcb_with_state(tcb_id, |s| { s.entry = entry; s.stack = stack; })
 }
 
 pub fn tcb_set_space(tcb_id: u64, vspace_root: u64, cspace_id: u64) -> bool {
     match idx(tcb_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => {
-            if vspace_root != 0 { (*objs())[i].tcb_vspace = vspace_root; }
-            (*objs())[i].tcb_cspace = cspace_id;
+            let _ = i;
+            tcb_with_state(tcb_id, |st| {
+                if vspace_root != 0 { st.vspace = vspace_root; }
+                st.cspace = cspace_id;
+            });
             true
         }
         _ => false,
@@ -59,35 +101,17 @@ pub fn tcb_set_space(tcb_id: u64, vspace_root: u64, cspace_id: u64) -> bool {
 }
 
 pub fn tcb_space_of(tcb_id: u64) -> Option<(u64, u64)> {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => {
-            Some(((*objs())[i].tcb_vspace, (*objs())[i].tcb_cspace))
-        }
-        _ => None,
-    }
+    tcb_with_state(tcb_id, |s| (s.vspace, s.cspace))
 }
 
-pub fn tcb_kstack(tcb_id: u64) -> u64 {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => (*objs())[i].tcb_kstack,
-        _ => 0,
-    }
-}
+pub fn tcb_kstack(_tcb_id: u64) -> u64 { 0 }
 
 pub fn tcb_config(tcb_id: u64) -> Option<(u64, u64)> {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => {
-            Some(((*objs())[i].tcb_entry, (*objs())[i].tcb_stack))
-        }
-        _ => None,
-    }
+    tcb_with_state(tcb_id, |s| (s.entry, s.stack))
 }
 
 pub fn tcb_bound_tid(tcb_id: u64) -> i32 {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => (*objs())[i].tcb_tid,
-        _ => -1,
-    }
+    tcb_with_state(tcb_id, |s| s.tid).unwrap_or(-1)
 }
 
 pub fn tcb_create_for_task(tid: usize) -> u64 {
@@ -100,7 +124,8 @@ pub fn tcb_create_for_task(tid: usize) -> u64 {
 pub fn tcb_of_task(tid: usize) -> u64 {
     if tid == 0 || tid >= crate::sched::task_count() { return 0; }
     for i in 0..objs().len() {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb && (*objs())[i].tcb_tid == tid as i32 {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb
+            && tcb_bound_tid(OBJ_ID_BASE + (i as u64) + 1) == tid as i32 {
             return OBJ_ID_BASE + (i as u64) + 1;
         }
     }
@@ -108,9 +133,7 @@ pub fn tcb_of_task(tid: usize) -> u64 {
 }
 
 pub fn tcb_set_tid(tcb_id: u64, tid: i32) {
-    if let Some(i) = idx(tcb_id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb { (*objs())[i].tcb_tid = tid; }
-    }
+    let _ = tcb_with_state(tcb_id, |s| { s.tid = tid; });
 }
 
 /// Get the capability in one of the TCB's embedded CNode slots.
@@ -135,148 +158,70 @@ pub fn tcb_set_slot(tcb_id: u64, slot: usize, cap: crate::cap::Cap) -> bool {
     }
 }
 
+/// Run `f` with the TCB object's kernel-state region (base + TCB_OFFSET).
+#[inline]
+fn tcb_with_state<R>(tcb_id: u64, f: impl FnOnce(&mut TcbObjectState) -> R) -> Option<R> {
+    let b = tcb_base(tcb_id)?;
+    Some(f(unsafe { tcb_state_mut(b) }))
+}
+
 pub fn tcb_ipcbuf_va(tcb_id: u64) -> u64 {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => (*objs())[i].tcb_ipcbuf_va,
-        _ => 0,
-    }
+    tcb_with_state(tcb_id, |s| s.ipcbuf_va).unwrap_or(0)
 }
 
 pub fn tcb_set_ipcbuf_va(tcb_id: u64, va: u64) -> bool {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => {
-            (*objs())[i].tcb_ipcbuf_va = va;
-            true
-        }
-        _ => false,
-    }
+    match tcb_with_state(tcb_id, |s| { s.ipcbuf_va = va; }) { Some(()) => true, None => false }
 }
 
-pub fn tcb_prio(tcb_id: u64) -> u8 {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => (*objs())[i].tcb_prio,
-        _ => 0,
-    }
-}
+pub fn tcb_prio(tcb_id: u64) -> u8 { tcb_with_state(tcb_id, |s| s.prio).unwrap_or(0) }
+pub fn tcb_mcp(tcb_id: u64) -> u8 { tcb_with_state(tcb_id, |s| s.mcp).unwrap_or(0) }
+pub fn tcb_set_prio(tcb_id: u64, p: u8) { let _ = tcb_with_state(tcb_id, |s| { s.prio = p; }); }
+pub fn tcb_set_mcp(tcb_id: u64, p: u8) { let _ = tcb_with_state(tcb_id, |s| { s.mcp = p; }); }
 
-pub fn tcb_mcp(tcb_id: u64) -> u8 {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => (*objs())[i].tcb_mcp,
-        _ => 0,
-    }
-}
-
-pub fn tcb_set_prio(tcb_id: u64, p: u8) { if let Some(i) = idx(tcb_id) { if (*objs())[i].live { (*objs())[i].tcb_prio = p; } } }
-pub fn tcb_set_mcp(tcb_id: u64, p: u8) { if let Some(i) = idx(tcb_id) { if (*objs())[i].live { (*objs())[i].tcb_mcp = p; } } }
-
-pub fn tcb_sc(tcb_id: u64) -> u64 {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => (*objs())[i].tcb_sc,
-        _ => 0,
-    }
-}
-
+pub fn tcb_sc(tcb_id: u64) -> u64 { tcb_with_state(tcb_id, |s| s.sc).unwrap_or(0) }
 pub fn tcb_set_sc(tcb_id: u64, sc: u64) -> bool {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => {
-            (*objs())[i].tcb_sc = sc;
-            true
-        }
-        _ => false,
-    }
+    match tcb_with_state(tcb_id, |s| { s.sc = sc; }) { Some(()) => true, None => false }
 }
 
-pub fn tcb_bound_ntfn(tcb_id: u64) -> u64 {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => (*objs())[i].tcb_bound_ntfn,
-        _ => 0,
-    }
-}
-
+pub fn tcb_bound_ntfn(tcb_id: u64) -> u64 { tcb_with_state(tcb_id, |s| s.bound_ntfn).unwrap_or(0) }
 pub fn tcb_set_bound_ntfn(tcb_id: u64, ntfn: u64) -> bool {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => {
-            (*objs())[i].tcb_bound_ntfn = ntfn;
-            true
-        }
-        _ => false,
-    }
+    match tcb_with_state(tcb_id, |s| { s.bound_ntfn = ntfn; }) { Some(()) => true, None => false }
 }
 
 pub fn tcb_fault(tcb_id: u64) -> FaultInfo {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => (*objs())[i].tcb_fault,
-        _ => FaultInfo::null(),
-    }
+    tcb_with_state(tcb_id, |s| s.fault).unwrap_or(FaultInfo::null())
 }
-
-pub fn tcb_set_fault(tcb_id: u64, f: FaultInfo) {
-    if let Some(i) = idx(tcb_id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb { (*objs())[i].tcb_fault = f; }
-    }
-}
+pub fn tcb_set_fault(tcb_id: u64, f: FaultInfo) { let _ = tcb_with_state(tcb_id, |s| { s.fault = f; }); }
 
 pub fn tcb_lookup_fault(tcb_id: u64) -> crate::error::LookupFault {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => (*objs())[i].tcb_lookup_fault,
-        _ => crate::error::LookupFault::none(),
-    }
+    tcb_with_state(tcb_id, |s| s.lookup_fault).unwrap_or(crate::error::LookupFault::none())
 }
-
 pub fn tcb_set_lookup_fault(tcb_id: u64, lf: crate::error::LookupFault) {
-    if let Some(i) = idx(tcb_id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb { (*objs())[i].tcb_lookup_fault = lf; }
-    }
+    let _ = tcb_with_state(tcb_id, |s| { s.lookup_fault = lf; });
 }
 
-pub fn tcb_flags(tcb_id: u64) -> u64 {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => (*objs())[i].tcb_flags,
-        _ => 0,
-    }
-}
+pub fn tcb_flags(tcb_id: u64) -> u64 { tcb_with_state(tcb_id, |s| s.flags).unwrap_or(0) }
+pub fn tcb_set_flags(tcb_id: u64, f: u64) { let _ = tcb_with_state(tcb_id, |s| { s.flags = f; }); }
 
-pub fn tcb_set_flags(tcb_id: u64, f: u64) {
-    if let Some(i) = idx(tcb_id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb { (*objs())[i].tcb_flags = f; }
-    }
-}
-
-pub fn tcb_domain(tcb_id: u64) -> u8 {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => (*objs())[i].tcb_domain,
-        _ => 0,
-    }
-}
-
-pub fn tcb_set_domain(tcb_id: u64, d: u8) {
-    if let Some(i) = idx(tcb_id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb { (*objs())[i].tcb_domain = d; }
-    }
-}
+pub fn tcb_domain(tcb_id: u64) -> u8 { tcb_with_state(tcb_id, |s| s.domain).unwrap_or(0) }
+pub fn tcb_set_domain(tcb_id: u64, d: u8) { let _ = tcb_with_state(tcb_id, |s| { s.domain = d; }); }
 
 pub fn tcb_set_entry_stack(tcb_id: u64, entry: u64, stack: u64) {
-    if let Some(i) = idx(tcb_id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb {
-            (*objs())[i].tcb_entry = entry;
-            (*objs())[i].tcb_stack = stack;
-        }
-    }
+    let _ = tcb_with_state(tcb_id, |s| { s.entry = entry; s.stack = stack; });
 }
 
-/// Saved register context of an unbound TCB object.
+pub fn tcb_entry_stack(tcb_id: u64) -> (u64, u64) {
+    tcb_with_state(tcb_id, |s| (s.entry, s.stack)).unwrap_or((0, 0))
+}
+
+/// Saved user register context (live in the TCB object; a bound task mirrors it
+/// into its scheduler slot).
 pub fn tcb_regs(tcb_id: u64) -> [u64; crate::arch::TRAP_WORDS] {
-    // A bound TCB's live user context is mirrored in its Task (scheduler
-    // state); keep the TCB object memory as the authoritative store for
-    // unbound/configured TCBs and mirror the bound task's context.
     let tid = tcb_bound_tid(tcb_id);
     if tid > 0 && (tid as usize) < crate::sched::task_count() {
         return crate::sched::task_ref(tid as usize).regs;
     }
-    match tcb_base(tcb_id) {
-        Some(b) => unsafe { tcb_state_mut(b).regs },
-        None => [0u64; crate::arch::TRAP_WORDS],
-    }
+    tcb_with_state(tcb_id, |s| s.regs).unwrap_or([0u64; crate::arch::TRAP_WORDS])
 }
 
 pub fn tcb_set_regs(tcb_id: u64, regs: &[u64]) {
@@ -287,10 +232,7 @@ pub fn tcb_set_regs(tcb_id: u64, regs: &[u64]) {
         for k in 0..n { t.regs[k] = regs[k]; }
         t.regs_valid = true;
     }
-    if let Some(b) = tcb_base(tcb_id) {
-        let st = unsafe { tcb_state_mut(b) };
-        for k in 0..n { st.regs[k] = regs[k]; }
-    }
+    let _ = tcb_with_state(tcb_id, |s| { for k in 0..n { s.regs[k] = regs[k]; } });
 }
 
 pub fn tcb_tls_base(tcb_id: u64) -> u64 {
@@ -298,10 +240,7 @@ pub fn tcb_tls_base(tcb_id: u64) -> u64 {
     if tid > 0 && (tid as usize) < crate::sched::task_count() {
         return crate::sched::task_ref(tid as usize).tls_base;
     }
-    match tcb_base(tcb_id) {
-        Some(b) => unsafe { tcb_state_mut(b).tls_base },
-        None => 0,
-    }
+    tcb_with_state(tcb_id, |s| s.tls_base).unwrap_or(0)
 }
 
 pub fn tcb_set_tls_base(tcb_id: u64, v: u64) {
@@ -309,9 +248,35 @@ pub fn tcb_set_tls_base(tcb_id: u64, v: u64) {
     if tid > 0 && (tid as usize) < crate::sched::task_count() {
         crate::sched::task_mut(tid as usize).tls_base = v;
     }
-    if let Some(b) = tcb_base(tcb_id) {
-        unsafe { tcb_state_mut(b).tls_base = v; }
-    }
+    let _ = tcb_with_state(tcb_id, |s| { s.tls_base = v; });
+}
+
+pub fn tcb_name(tcb_id: u64) -> [u8; 16] {
+    tcb_with_state(tcb_id, |s| s.name).unwrap_or([0u8; 16])
+}
+
+/// Set a TCB debug name (`seL4_DebugNameThread`), stored in the TCB object.
+pub fn tcb_set_name(tcb_id: u64, name: &[u8], len: usize) {
+    let _ = tcb_with_state(tcb_id, |s| {
+        let n = len.min(15);
+        s.name = [0u8; 16];
+        for k in 0..n { s.name[k] = name[k]; }
+    });
+}
+
+/// Bound VCPU object id (seL4 `tcbArch.tcbVCPU`).
+pub fn tcb_vcpu(tcb_id: u64) -> Option<u64> {
+    let v = tcb_with_state(tcb_id, |s| s.vcpu).unwrap_or(0);
+    if v != 0 { Some(v) } else { None }
+}
+pub fn tcb_set_vcpu(tcb_id: u64, vcpu_id: u64) {
+    let _ = tcb_with_state(tcb_id, |s| { s.vcpu = vcpu_id; });
+}
+pub fn tcb_set_vcpu_ept(tcb_id: u64, ept_id: u64) {
+    let _ = tcb_with_state(tcb_id, |s| { s.ept = ept_id; });
+}
+pub fn tcb_vcpu_ept(tcb_id: u64) -> u64 {
+    tcb_with_state(tcb_id, |s| s.ept).unwrap_or(0)
 }
 
 // ---- SchedContext ----
@@ -715,8 +680,9 @@ pub fn unbind_tcb_task(tid: usize) {
     if tid == 0 || tid >= crate::sched::task_count() { return; }
     let t = tid;
     for i in 0..objs().len() {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb && (*objs())[i].tcb_tid == t as i32 {
-            (*objs())[i].tcb_tid = -1;
+        let id = OBJ_ID_BASE + (i as u64) + 1;
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb && tcb_bound_tid(id) == t as i32 {
+            tcb_set_tid(id, -1);
         }
     }
 }
@@ -900,7 +866,7 @@ fn take_slot_obj(ty: ObjType) -> Option<u64> {
     let i = alloc_obj_slot()?;
     let mut e = DEAD;
     e.live = true; e.ty = ty;
-    e.waiter = -1; e.bound_tcb = -1; e.irq = 255; e.tcb_tid = -1;
+    e.waiter = -1; e.bound_tcb = -1; e.irq = 255;
     e.sc_tcb = -1; e.reply_to = -1;
     (*objs())[i] = e;
     Some(OBJ_ID_BASE + (i as u64) + 1)
@@ -1125,7 +1091,7 @@ pub fn create_ioport(first: u64, last: u64) -> Option<u64> {
 pub fn vcpu_set_tcb(vcpu_id: u64, tcb_id: u64) -> bool {
     if let Some(i) = idx(vcpu_id) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::Vcpu {
-            (*objs())[i].tcb_tid = tcb_id as i32;
+            (*objs())[i].vcpu_tcb = tcb_id;
             if let Some(h) = vcpu_handle(vcpu_id) {
                 return crate::vmm::set_tcb(h, tcb_id);
             }
@@ -1138,8 +1104,7 @@ pub fn vcpu_set_tcb(vcpu_id: u64, tcb_id: u64) -> bool {
 pub fn vcpu_tcb(vcpu_id: u64) -> u64 {
     match idx(vcpu_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Vcpu => {
-            let t = (*objs())[i].tcb_tid;
-            if t > 0 { t as u64 } else { 0 }
+            (*objs())[i].vcpu_tcb
         }
         _ => 0,
     }
@@ -1176,32 +1141,11 @@ pub fn vcpu_vmwrite(vcpu_id: u64, field: u64, val: u64) -> bool {
 }
 
 /// TCB-bound VCPU object id (seL4 tcbArch.tcbVCPU).
-pub fn tcb_vcpu(tcb_id: u64) -> Option<u64> {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => {
-            let v = (*objs())[i].tcb_vcpu;
-            if v != 0 { Some(v) } else { None }
-        }
-        _ => None,
-    }
-}
-pub fn tcb_set_vcpu(tcb_id: u64, vcpu_id: u64) {
-    if let Some(i) = idx(tcb_id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb { (*objs())[i].tcb_vcpu = vcpu_id; }
-    }
-}
+
+
 /// EPT PML4 object id recorded on a TCB via TCB_SetEPTRoot.
-pub fn tcb_set_vcpu_ept(tcb_id: u64, ept_id: u64) {
-    if let Some(i) = idx(tcb_id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb { (*objs())[i].tcb_ept = ept_id; }
-    }
-}
-pub fn tcb_vcpu_ept(tcb_id: u64) -> u64 {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => (*objs())[i].tcb_ept,
-        _ => 0,
-    }
-}
+
+
 /// I/O port capability range (first, last).
 pub fn ioport_range(id: u64) -> Option<(u64, u64)> {
     match idx(id) {
@@ -1209,24 +1153,6 @@ pub fn ioport_range(id: u64) -> Option<(u64, u64)> {
             Some(((*objs())[i].asid_base, (*objs())[i].asid_used))
         }
         _ => None,
-    }
-}
-
-/// Record a debug name on a TCB (`seL4_DebugNameThread`, CONFIG_PRINTING).
-pub fn tcb_set_name(tcb_id: u64, name: &[u8], len: usize) {
-    if let Some(i) = idx(tcb_id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb {
-            let n = len.min(15);
-            let mut buf = [0u8; 16];
-            for k in 0..n { buf[k] = name[k]; }
-            (*objs())[i].tcb_name = buf;
-        }
-    }
-}
-pub fn tcb_name(tcb_id: u64) -> [u8; 16] {
-    match idx(tcb_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => (*objs())[i].tcb_name,
-        _ => [0; 16],
     }
 }
 
@@ -1319,7 +1245,7 @@ pub fn ept_table_pa(id: u64) -> Option<u64> {
 pub fn tcb_clear_ipc_state(tcb_id: u64) {
     if let Some(i) = idx(tcb_id) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb {
-            (*objs())[i].tcb_fault = FaultInfo::null();
+            tcb_set_fault(tcb_id, FaultInfo::null());
         }
     }
 }
@@ -1329,8 +1255,8 @@ pub fn tcb_clear_ipc_state(tcb_id: u64) {
 pub fn sc_unbind_replies(sc_id: u64) {
     for i in 0..objs().len() {
         let e = &mut (*objs())[i];
-        if e.live && e.ty == ObjType::Reply && e.tcb_sc == sc_id {
-            e.tcb_sc = 0;
+        if e.live && e.ty == ObjType::Reply && e.reply_sc == sc_id {
+            e.reply_sc = 0;
         }
     }
 }
@@ -1368,13 +1294,13 @@ pub fn sc_update_refill_params(sc_id: u64, budget: u64, period: u64, max_refills
 pub fn sc_set_core(sc_id: u64, core: u64) {
     if let Some(i) = idx(sc_id) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext {
-            (*objs())[i].tcb_tid = core as i32;
+            (*objs())[i].sc_core = core;
         }
     }
 }
 pub fn sc_core(sc_id: u64) -> u64 {
     match idx(sc_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].tcb_tid.max(0) as u64,
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => (*objs())[i].sc_core,
         _ => 0,
     }
 }
