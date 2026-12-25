@@ -163,7 +163,6 @@ pub struct Task {
     pub ep_prev: u32,
     pub ep_next: u32,
     pub ep_side: u8,
-    pub fpu: FpuArea,
 }
 
 pub const NO_EP: i32 = -1;
@@ -196,7 +195,6 @@ impl Task {
             sc_obj: 0, sc_refill_idx: 0, sc_donated_from: -1, sc_yield_from: -1, ticks_run: 0,
             queued_send_ep: NO_EP, queued_recv_ep: NO_EP,
             ep_prev: 0, ep_next: 0, ep_side: 0,
-            fpu: FpuArea::init_state(),
         }
     }
 }
@@ -474,9 +472,6 @@ pub fn save_current_user_context(words: &[u64]) {
         if tcb != 0 {
             let fpu = crate::object::tcb_fpu_ptr(tcb);
             if !fpu.is_null() { unsafe { save_fpu_state(fpu as *mut u8); } }
-        } else {
-            let fpu = &mut t.fpu as *mut FpuArea as *mut u8;
-            unsafe { save_fpu_state(fpu); }
         }
     }
 }
@@ -509,7 +504,7 @@ pub fn return_to_user() -> ! {
                     unsafe { crate::paging::load_cr3_value(cr3v); }
                 }
                 crate::arch::set_hw_tls_base(tls_base);
-                let fpu = if fpu_disabled { FpuArea::init_state() } else { let t = task_ref(tid); if t.tcb_obj != 0 { crate::object::tcb_fpu(t.tcb_obj) } else { t.fpu } };
+                let fpu = if fpu_disabled { FpuArea::init_state() } else { let tcb = task_ref(tid).tcb_obj; if tcb != 0 { crate::object::tcb_fpu(tcb) } else { FpuArea::init_state() } };
                 let xsave = crate::cpu::XSAVE_ENABLED.load(Ordering::Relaxed);
                 let ksp = if (crate::smp::this_cpu() & (MAX_CORES - 1)) == 0 {
                     crate::gdt::kernel_stack_top()
@@ -522,14 +517,14 @@ pub fn return_to_user() -> ! {
             {
                 let ksp = crate::arch::aarch64::entry::kernel_stack_top(crate::smp::this_cpu());
                 crate::arch::set_hw_tls_base(tls_base);
-                let fpu = if fpu_disabled { FpuArea::init_state() } else { let t = task_ref(tid); if t.tcb_obj != 0 { crate::object::tcb_fpu(t.tcb_obj) } else { t.fpu } };
+                let fpu = if fpu_disabled { FpuArea::init_state() } else { let tcb = task_ref(tid).tcb_obj; if tcb != 0 { crate::object::tcb_fpu(tcb) } else { FpuArea::init_state() } };
                 unsafe { user::enter_user_frame_fpu(cr3, task_ref(tid).regs.as_ptr(), fpu.0.as_ptr(), ksp) }
             }
             #[cfg(target_arch = "riscv64")]
             {
                 let ksp = crate::arch::riscv64::entry::kernel_stack_top(crate::smp::this_cpu());
                 crate::arch::set_hw_tls_base(tls_base);
-                let fpu = if fpu_disabled { FpuArea::init_state() } else { let t = task_ref(tid); if t.tcb_obj != 0 { crate::object::tcb_fpu(t.tcb_obj) } else { t.fpu } };
+                let fpu = if fpu_disabled { FpuArea::init_state() } else { let tcb = task_ref(tid).tcb_obj; if tcb != 0 { crate::object::tcb_fpu(tcb) } else { FpuArea::init_state() } };
                 unsafe { user::enter_user_frame_fpu(cr3, task_ref(tid).regs.as_ptr(), fpu.0.as_ptr(), ksp) }
             }
         }

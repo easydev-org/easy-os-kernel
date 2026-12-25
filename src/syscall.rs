@@ -1688,7 +1688,6 @@ fn decode_tcb_invocation(
                 if target_tid != 0 {
                     let tcb_t = sched::task_ref(target_tid).tcb_obj;
                     if tcb_t != 0 { crate::object::tcb_set_fpu(tcb_t, sched::FpuArea::init_state()); }
-                    sched::task_mut(target_tid).fpu = sched::FpuArea::init_state();
                 }
                 if target_tid == tid { crate::arch::fpu_reset_current(); }
             } else if target_tid == tid {

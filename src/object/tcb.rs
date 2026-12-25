@@ -290,16 +290,11 @@ pub fn tcb_set_tls_base(tcb_id: u64, v: u64) {
 }
 
 pub fn tcb_fpu(tcb_id: u64) -> crate::sched::FpuArea {
-    let tid = tcb_bound_tid(tcb_id);
-    if tid > 0 && (tid as usize) < crate::sched::task_count() {
-        return crate::sched::task_ref(tid as usize).fpu;
-    }
     tcb_with_state(tcb_id, |s| s.fpu).unwrap_or(crate::sched::FpuArea::init_state())
 }
 
 pub fn tcb_set_fpu(tcb_id: u64, fpu: crate::sched::FpuArea) {
     let _ = tcb_with_state(tcb_id, |s| { s.fpu = fpu; });
-    mirror_task(tcb_id, |t| t.fpu = fpu);
 }
 
 pub fn tcb_fpu_ptr(tcb_id: u64) -> *mut crate::sched::FpuArea {
