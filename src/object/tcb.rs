@@ -258,11 +258,17 @@ pub fn tcb_entry_stack(tcb_id: u64) -> (u64, u64) {
 /// Saved user register context (live in the TCB object; a bound task mirrors it
 /// into its scheduler slot).
 pub fn tcb_regs(tcb_id: u64) -> [u64; crate::arch::TRAP_WORDS] {
+    // TCB object memory is authoritative; the bound Task's copy is a mirror.
+    // Fall back to the Task cache when the state region is unavailable (e.g.
+    // a TCB created before the untyped object memory existed).
+    if let Some(b) = tcb_base(tcb_id) {
+        return unsafe { tcb_state_mut(b).regs };
+    }
     let tid = tcb_bound_tid(tcb_id);
     if tid > 0 && (tid as usize) < crate::sched::task_count() {
         return crate::sched::task_ref(tid as usize).regs;
     }
-    tcb_with_state(tcb_id, |s| s.regs).unwrap_or([0u64; crate::arch::TRAP_WORDS])
+    [0u64; crate::arch::TRAP_WORDS]
 }
 
 pub fn tcb_set_regs(tcb_id: u64, regs: &[u64]) {
