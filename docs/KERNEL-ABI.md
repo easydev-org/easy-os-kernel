@@ -282,7 +282,10 @@ accounting, per-core VMXON with reference counting on x86.
   mode) lives in the kernel-global IRQ table mirroring seL4
   `x86KSIRQState[]`/`intStateIRQTable`. An ASID pool is a 4 KiB object
   holding 512 `asid_map_t` entries (type + root page) in its own untyped
-  memory; the I/O port range is read from the `io_port_cap`.
+  memory; the I/O port range is read from the `io_port_cap`. VSpace TLB
+  generation/PCID/bitmap and the assigned ASID live in the VSpace root page's
+  reserved upper entries (entries 509..511, shifted left by one so the
+  hardware present bit stays clear).
 - **Object table / object pointers**: object ids are the identity-mapped
   address of the object's table entry (`&Entry as u64`, seL4 object-pointer
   model); a capability payload carries that pointer and the object table
