@@ -620,7 +620,6 @@ fn rq_remove_from_locked(core: usize, tid: usize) {
     }
 }
 
-pub fn ensure_task_pub(i: usize) -> *mut Task { ensure_task(i) }
 
 /// Extend the tid index to include slot `i` with a detached (null) pointer.
 /// The caller binds the slot to a TCB object's in-memory tcb_t.
@@ -685,7 +684,6 @@ pub fn sync_blk_to_tcb(tid: usize) {
          t.blk_is_call, t.pending_reply_obj, t.saved_reply_obj, t.call_seq, t.last_badge,
          t.faulting));
 }
-pub fn task_mut_ref(i: usize) -> &'static mut Task { task_mut(i) }
 
 /// TCB embedded-slot authoritative capability getters: return the cap stored
 /// in the bound TCB object's embedded CNode slot, or the task cache copy when

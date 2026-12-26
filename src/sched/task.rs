@@ -257,15 +257,6 @@ pub fn unbind_sc_from_task(tid: usize) {
     t.sc_obj = 0; t.sc_refill_idx = 0;
 }
 
-pub fn sc_remaining_of(tid: usize) -> u64 {
-    if !valid_tid(tid) { return 0; }
-    task(tid).sc_remaining
-}
-pub fn ticks_run_of(tid: usize) -> u64 {
-    if tid >= task_count() { return 0; }
-    task(tid).ticks_run
-}
-
 pub fn sc_tick(now: u64) -> bool {
     if !SCHED_ACTIVE.load(Ordering::Relaxed) { return false; }
     // seL4 MCS chargeBudget/endTimeslice: charge the elapsed tick to the
@@ -374,18 +365,6 @@ pub fn sc_tick(now: u64) -> bool {
 }
 
 pub fn yield_now() { request_resched(); }
-
-pub fn unpark_task(tid: usize) -> bool {
-    if !valid_tid(tid) { return false; }
-    let _l = crate::sync::SCHED.lock();
-    let t = task_mut(tid);
-    if t.state == ST_BLOCKED && t.blk_kind == BLK_NONE {
-        t.state = ST_RUNNABLE;
-        rq_enqueue_locked(tid);
-    } else {
-    }
-    true
-}
 
 pub fn detach_vspace(root: u64) {
     if root == 0 { return; }

@@ -81,7 +81,6 @@ pub fn tcb_space_of(tcb_id: u64) -> Option<(u64, u64)> {
     tcb_with_state(tcb_id, |s| (s.cr3, s.cspace))
 }
 
-pub fn tcb_kstack(_tcb_id: u64) -> u64 { 0 }
 
 pub fn tcb_config(tcb_id: u64) -> Option<(u64, u64)> {
     tcb_with_state(tcb_id, |s| (s.entry, s.user_rsp))
