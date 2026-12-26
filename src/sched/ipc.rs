@@ -744,6 +744,12 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
             t.blk_kind = BLK_RECV;
             t.blk_obj = ep_id;
             t.pending_reply_obj = reply_obj;
+            // seL4 receiveIPC: replyPtr->replyTCB = reply_tcb_new(thread, ...)
+            // while the callee is blocked on receive (reply_obj_info exposes
+            // this to a later receiveIPC's cancelIPC check).
+            if reply_obj != 0 {
+                crate::object::reply_obj_set(reply_obj, thread as i32, 0);
+            }
             e.receivers.push(thread);
             t.queued_recv_ep = ep_obj_index(ep_id).map(|i| i as i32).unwrap_or(NO_EP);
         } else {
