@@ -127,6 +127,9 @@ fn free_level(table: u64, level: u32) {
 fn ensure_child(table: u64, idx: usize) -> Option<u64> {
     let e = unsafe { core::ptr::read_volatile((table as *mut u64).add(idx)) };
     if e & EPT_R != 0 {
+        // An existing 2 MiB / 1 GiB leaf (PS set) blocks the walk: never
+        // descend into it as a table nor overwrite it with a new table.
+        if e & EPT_PS != 0 { return None; }
         let pa = e & EPT_ADDR_MASK;
         if pa != 0 { return Some(pa); }
     }

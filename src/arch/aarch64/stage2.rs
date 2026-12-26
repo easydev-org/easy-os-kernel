@@ -82,7 +82,11 @@ fn free_level(table: u64, level: u32) {
 
 fn ensure_child(table: u64, i: usize) -> Option<u64> {
     let e = unsafe { core::ptr::read_volatile((table as *mut u64).add(i)) };
-    if e & VALID != 0 && e & TABLE != 0 {
+    if e & VALID != 0 {
+        // An existing table entry is followed; an existing block leaf (valid
+        // with type=0) blocks the walk (seL4 Page_Map returns a conflict, it
+        // never overwrites a leaf with a new table).
+        if e & TABLE == 0 { return None; }
         let pa = e & ADDR_MASK;
         if pa != 0 { return Some(pa); }
     }
