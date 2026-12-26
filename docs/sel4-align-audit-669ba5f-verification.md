@@ -1383,3 +1383,37 @@ Base-linux ~10.7 us/op vs native Linux ~10.7 us/op; eventfd ~445-460 vs
 Verified at `88fa1e8a`: ktest x86_64 KVM 580/0, aarch64 TCG 473/0, riscv64 TCG
 471/0; coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
 `abi_check.py` `ABI_CHECK_PASS`.
+
+## Update: seL4 fastpath_call / fastpath_reply_recv (2026-12-26, f5e777f4)
+
+`src/sched/fastpath.rs` mirrors seL4 `src/fastpath/fastpath.c`:
+
+- `fastpath_call`: same-core Endpoint Call when the destination is blocked in
+  Recv with a linked reply object, message length <= 4 MRs with no extra
+  caps, no saved fault, same domain/affinity, destination highest-priority
+  runnable on the core, endpoint has grant/grant-reply rights. Transfers MRs
+  directly, links the reply object (`reply_link_caller`), donates the caller's
+  SC to a passive receiver, and switches to the destination directly
+  (`switchToThread_fp`, no run-queue round trip).
+- `fastpath_reply_recv`: same-core ReplyRecv when the reply object is at the
+  head of the call chain, the caller is BlockedOnReply, the caller is
+  highest-priority runnable on the core, no sender is waiting on the endpoint
+  and no bound notification is active. Replies directly, blocks the server on
+  the endpoint (linking the reply object) and switches to the caller.
+- Any precondition failure falls back to the generic invocation path with no
+  state modified, so ABI/semantics are identical to the slow path (ktest
+  580/0 x86_64, 473/0 aarch64, 471/0 riscv64).
+- Supporting changes: `cspace::fast_lookup_cap` for the root CNode (radix 12);
+  `WaitQ::peek/is_empty`; task endpoint queue links store the endpoint object
+  id directly (no registry linear scan); reply chain helpers do not scan the
+  reply registry.
+
+Measured (KVM pod, `-c 0,2,4,6`, 3 rounds): easyos mcbench per-pair median
+1/2/3 pairs = 4413 / 4458 / 6440 cycles/op (single-pair rounds ranged
+3700-4600; fastpath hit rate 20000/20000 Call and ReplyRecv per pair), vs
+seL4-SMP4 2400 / 3024 / ~4900 and seL4 single-core Call/ReplyRecv 692/573.
+mcbench server threads set TCB `fpuDisabled` to match sel4bench's IPC params.
+
+Verified at `f5e777f4`: ktest x86_64 KVM 580/0, aarch64 TCG 473/0, riscv64 TCG
+471/0; coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
+`abi_check.py` `ABI_CHECK_PASS`.
