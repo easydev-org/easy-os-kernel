@@ -63,27 +63,31 @@ monitor polls with `SYS_YIELD` so the BSP does not starve its own core.
 
 ## Measured example (reference KVM pod, 2026-12-26, `-c 0,2,4,6`)
 
+After the lazy-FPU / cached-CR3 / lock-free-VSpace-metadata / per-core-reply-lock
+changes (`88fa1e8a`):
+
 | layer | metric | result |
 |---|---|---|
-| native Linux | Call+ReplyRecv round-trip | 10.3 us/op |
-| native Linux | eventfd signal+wait | 426-472 ns/op |
-| easyrt base-linux | Call+ReplyRecv round-trip | 9.2-10.2 us/op |
-| easyrt base-linux | eventfd signal+wait | 446-452 ns/op |
-| seL4 single-core (sel4bench) | `seL4_Call` / `seL4_ReplyRecv` | 691 / 576 cycles |
-| seL4-SMP4 | per-pair, 1 / 2 / 3 pairs | ~2404 / ~3112 / ~5402-9862 cycles/op |
-| easyos mcbench | per-pair, 1 / 2 / 3 pairs | ~12200-16500 / ~19000-22000 / ~38000-66000 cycles/op |
+| native Linux | Call+ReplyRecv round-trip | ~10.7 us/op |
+| native Linux | eventfd signal+wait | ~430-460 ns/op |
+| easyrt base-linux | Call+ReplyRecv round-trip | ~10.7 us/op |
+| easyrt base-linux | eventfd signal+wait | ~445-460 ns/op |
+| seL4 single-core (sel4bench) | `seL4_Call` / `seL4_ReplyRecv` | 691 / 573 cycles |
+| seL4-SMP4 | per-pair, 1 / 2 / 3 pairs | ~2400 / ~3480 / ~5390 cycles/op |
+| easyos mcbench | per-pair, 1 / 2 / 3 pairs | ~7600-8600 / ~8000-9000 / ~7800-9000 cycles/op |
 
 Base-linux matches native Linux within a few percent (the cost is the Linux
-socket/eventfd transport itself). easyos is currently several times slower than
-seL4 per pair, and the gap grows with concurrency: each easyos IPC still takes
-the global `SCHED` lock in the send/receive/reply paths and scans `task_count()`
-entries in `sc_tick`/schedule bookkeeping, so independent pinned pairs contend
-on shared kernel state. The earlier README numbers (~1450 -> ~2440) came from
-the removed in-kernel C benchmark (`testprog/mcbench.c`, deleted in `88e9b8e1`)
-and a kernel state before the seL4 object-model convergence; they are kept only
-as history in `bench/sel4smp/README.md`. Multi-core numbers on a shared host are
-also noisy (co-scheduled pods, SMT/NUMA placement); use the median of several
-rounds and pin qemu.
+socket/eventfd transport itself). easyos improved from ~16k/22k/66k cycles/op
+(1/2/3 pairs) before these changes to ~8k flat across pair counts; multi-core
+scaling is now near-linear (the global SCHED lock is no longer taken on the
+same-core reply path). The remaining single-pair gap vs seL4 (~8k vs ~2.4k) is
+that easyos still executes the full generic invocation/decode/schedule path on
+every syscall instead of seL4's `fastpath_call` / `fastpath_reply_recv`
+(fast MR copy, direct switch without the run queue, no full dispatch decode).
+The earlier README numbers (~1450 -> ~2440) came from the removed in-kernel C
+benchmark (`testprog/mcbench.c`, deleted in `88e9b8e1`) and are not
+reproducible. Multi-core numbers on a shared host are noisy (co-scheduled pods,
+SMT/NUMA placement); use the median of several rounds and pin qemu.
 
 ## Kernel prerequisite (x86_64 SMP)
 
