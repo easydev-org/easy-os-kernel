@@ -435,6 +435,11 @@ unsafe fn take_msg(info: u64, mr: [u64; 4]) -> (u64, usize, [u64; MSG_MAX_LENGTH
 
 /// Deliver a message into the IPC buffer + output registers.
 unsafe fn put_msg(label: u64, words: &[u64], ncaps: u64, badge: u64) -> SysOut {
+    put_msg_slice(label, words, ncaps, badge)
+}
+
+#[inline]
+unsafe fn put_msg_slice(label: u64, words: &[u64], ncaps: u64, badge: u64) -> SysOut {
     let n = words.len().min(MSG_MAX_LENGTH);
     let mut mr = [0u64; 4];
     let k = n.min(4);
@@ -456,15 +461,18 @@ unsafe fn err_out(err: u64) -> SysOut {
 unsafe fn ep_fd(o: &Obj) -> u64 { if o.aux == 0 { o.a } else { o.b } }
 
 unsafe fn send_to_fd(fd: u64, info: u64, words: &[u64], ncaps: usize) -> bool {
-    let mut buf = [0u64; 1 + MSG_MAX_LENGTH];
-    buf[0] = info;
+    // Build the on-wire message (tag + words) without zeroing a full 121-word
+    // stack buffer: only the words actually sent are written.
     let n = words.len().min(MSG_MAX_LENGTH);
-    for i in 0..n { buf[1 + i] = words[i]; }
+    let mut buf = core::mem::MaybeUninit::<[u64; 1 + MSG_MAX_LENGTH]>::uninit();
+    let bp = buf.as_mut_ptr() as *mut u64;
+    *bp = info;
+    for i in 0..n { *bp.add(1 + i) = words[i]; }
     // cap transfer: send first extra cap's fd via SCM_RIGHTS is omitted in
     // base-linux (capability transfer is not required for the emulated tests).
     let _ = ncaps;
     let nb = (1 + n) * 8;
-    write_fd(fd, buf.as_ptr() as *const u8, nb as u64) == nb as i64
+    write_fd(fd, bp as *const u8, nb as u64) == nb as i64
 }
 
 unsafe fn recv_from_fd(fd: u64, dontwait: bool) -> Option<SysOut> {
@@ -474,14 +482,14 @@ unsafe fn recv_from_fd(fd: u64, dontwait: bool) -> Option<SysOut> {
         let mut p = PollFd { fd: fd as i32, events: 1, revents: 0 };
         if sc3(SYS_POLL, (&mut p) as *mut PollFd as u64, 1, 0) <= 0 { return None; }
     }
-    let mut buf = [0u64; 1 + MSG_MAX_LENGTH];
-    let r = read_fd(fd, buf.as_mut_ptr() as *mut u8, (buf.len() * 8) as u64);
+    let mut buf = core::mem::MaybeUninit::<[u64; 1 + MSG_MAX_LENGTH]>::uninit();
+    let bp = buf.as_mut_ptr() as *mut u64;
+    let r = read_fd(fd, bp as *mut u8, ((1 + MSG_MAX_LENGTH) * 8) as u64);
     if r < 8 { return None; }
-    let info = buf[0];
+    let info = *bp;
     let n = (mi_length(info) as usize).min((r as usize / 8) - 1).min(MSG_MAX_LENGTH);
-    let mut words = [0u64; MSG_MAX_LENGTH];
-    for i in 0..n { words[i] = buf[1 + i]; }
-    Some(put_msg(mi_label(info), &words[..n], mi_extra_caps(info), mi_caps_unwrapped(info)))
+    Some(put_msg_slice(mi_label(info), core::slice::from_raw_parts(bp.add(1), n),
+                       mi_extra_caps(info), mi_caps_unwrapped(info)))
 }
 
 // ---- dispatch -------------------------------------------------------------

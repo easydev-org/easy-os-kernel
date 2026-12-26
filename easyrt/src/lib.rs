@@ -260,14 +260,18 @@ impl Message {
         self
     }
     pub fn from_ipc(info: u64) -> Message {
-        let mut m = Message::new(mi_label(info));
+        // Fast path: copy the delivered words straight out of the IPC buffer
+        // (no intermediate 120-word temporary).
         let n = (mi_length(info) as usize).min(MSG_MAX_LENGTH);
-        let mut tmp = [0u64; MSG_MAX_LENGTH];
-        let (_, got) = unsafe { ipc_get_msg(&mut tmp) };
-        for i in 0..n.min(got) { m.words[i] = tmp[i]; }
-        m.len = n.min(got);
-        m.info = mi_new(mi_label(info), mi_caps_unwrapped(info), mi_extra_caps(info), m.len as u64);
-        m
+        let mut words = [0u64; MSG_MAX_LENGTH];
+        unsafe {
+            for i in 0..n { words[i] = ipc_buf_get(IPC_W_MSG + i); }
+        }
+        Message {
+            info: mi_new(mi_label(info), mi_caps_unwrapped(info), mi_extra_caps(info), n as u64),
+            len: n,
+            words,
+        }
     }
 }
 
