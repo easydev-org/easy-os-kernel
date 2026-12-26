@@ -978,3 +978,13 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   `VGICMaintenance`), so the VMM can re-inject the LR.
 - Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`.
+
+## Update: x86 VMX_MISC read, debug syscalls PRINTING gate (2026-12-26, e09407c2)
+
+- x86 `VCPU_ReadMSR(IA32_VMX_MISC=0x485)` now returns the hardware MSR
+  value (guarded by CPUID.VMX) as seL4 `decodeVCPUReadMSR` does; previously
+  `msr_read` returned 0 for 0x485.
+- `SYS_DEBUG_PUT_CHAR` / `SYS_DEBUG_HALT` become UnknownSyscall faults when
+  `PRINTING` is compiled out, matching seL4's `CONFIG_PRINTING` gating.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`.
