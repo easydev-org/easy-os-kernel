@@ -1252,3 +1252,40 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   destroy; `map_attr` selects MemAttr from VMAttributes cacheable bit.
 - Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
+
+## Update: per-item closure matrix for residual fix-plan entries (2026-12-26, 9fae214c)
+
+Each residual entry from the fix-plan is either closed in code (with the
+commit / code location) or recorded as an environment/design boundary:
+
+| Item | Status | Evidence |
+|---|---|---|
+| A5 ARMSMCCall | closed | `CONFIG_ALLOW_SMC_CALLS=false` (abi_consts) -> no SMC cap type; label 43 on any cap -> IllegalOperation |
+| A6 DomainSetSet | closed | `decode_domain_invocation`: `set_task_domain` + `request_resched()` when target is current |
+| A11 SetFlags | closed | `flags = (flags & ~clear) | (set & TCB_FLAG_MASK)`; caller set Running (`b3312625`) |
+| A12 CNode Rotate | closed | pivot==src / dest==pivot checked before dest-empty; FailedLookup flags/params aligned |
+| A17 x86 IRQ MSI/IOAPIC | closed | bus/dev/func range checks; `set_irq_handler_msi` stores bus/dev/func/handle |
+| A19 ASIDControlMakePool | closed | untyped cap `free_index` set full (1<<block_size) so the 4K untyped cannot be retyped again |
+| A22/A23 x86 PDPT/PD/PT vaddr | closed | vaddr masked down to the table span (`& !(align-1)`, `& !0xfff`), no AlignmentError; parent-slot check |
+| A27 EPT Map/Unmap | closed | label must match cap kind (IllegalOperation otherwise); Unmap checks final cap (RevokeFirst); `map_attr` uses VMAttributes cache type |
+| A35 extraCaps | closed | `transferCaps` does not count a null derived cap (`badf2550`) |
+| A41 BootInfo untyped | closed | all PMM free runs exposed; device truncation warning (`9fae214c`); `BI_NUM_IOPT_LEVELS` from DMAR count |
+| A42 device untyped granularity | closed | page-granular slot windows keep 4K granularity (never merged with non-page intervals); clipped against RAM |
+| A46 SMP wake | closed | `rq_push_locked` sends resched IPI to the target core on cross-core enqueue |
+| A48/A49 untyped revoke | closed | no 1024 cap; MDB-based `revoke_mdb_subtree` (strictly shrinking); child untyped caps are MDB children via `cte_insert_new` |
+| A52 ASID pool | closed | 512-entry `asid_map_t` array in pool untyped page; type/root recorded (`asid_map_set`) |
+| A53 VMX per-core | closed | per-core `VMXON_REFS`, `vmxon_on(core)`/`vmxoff_on(core)`; refcount keeps VMX root while VCPUs live |
+| A55 IO bitmap default | closed | `write_bytes(io_pa, 0xff, 8192)` (all trap); Enable clears, Disable sets |
+| A59/B18 stage2 | closed | `leaf_attr` Normal WB+SH inner / Device-nGnRnE+SH=0; `tlbi vmalls12e1is` on map/unmap/destroy (`d0fed5cb`) |
+| A64 AP domain tick | closed | AP timer calls `domain_tick()` like the BSP |
+| A66 IPC buffer free | closed | `free_ipc_buffer` frees only kernel-allocated buffers (`ipcbuf_cap.is_null()`) |
+| A68 TLB/PCID | closed | per-VSpace generation/PCID/tlbbitmap in root page; `stall_and_shootdown_vspace` before VSpace destroy |
+| A69/A70 free_user_space/block leaf | closed | only PMM-owned non-Frame frames freed (`frame_is_owned`); block leaves never split/overwritten |
+| B20-B26 | closed | see §8 notes + `b3312625`/`4c427312`/`57446bf0`/`772d4d0a`/`741f99eb`/`2557c6ba` |
+| A61 VT-d real hardware | environment boundary | QEMU has no DMAR path; code-level DMAR parse + `platform_attach_at` + IOSpace/IOPT paths verified (A21/A28 closed) |
+| riscv virtualization | design boundary | seL4 riscv has no VCPU object; `stage2`/`vmm` internal only, no ring-3 path |
+| X1-5/X1-6 boot mappings | platform boundary | kernel boot mappings use `map_page_alloc` (seL4 builds kernel mappings at boot too); all user-visible mappings/PageTables are untyped+explicit |
+| scheduler tid->TCB vector | design (not an object directory) | tid index mirrors seL4 TCB pointer lookups; object identity/metadata live in in-object `Entry` (`ObjTable` directory/hash/slot vector removed in `e507cb04`) |
+
+Verified at `9fae214c`: ktest x86_64 KVM 563/0, aarch64 TCG 459/0,
+riscv64 TCG 457/0; coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
