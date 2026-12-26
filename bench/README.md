@@ -74,15 +74,18 @@ changes (`88fa1e8a`) and the seL4-style fastpath (`f5e777f4`):
 | easyrt base-linux | eventfd signal+wait | ~445-460 ns/op |
 | seL4 single-core (sel4bench) | `seL4_Call` / `seL4_ReplyRecv` | 692 / 573 cycles |
 | seL4-SMP4 | per-pair, 1 / 2 / 3 pairs | ~2400 / ~3020 / ~4900 cycles/op |
-| easyos mcbench | per-pair, 1 / 2 / 3 pairs | ~3700-4600 / ~3900-4500 / ~3900-6400 cycles/op |
+| easyos mcbench | per-pair, 1 / 2 / 3 pairs | ~1900-2400 / ~2000-2850 / ~2100-3000 cycles/op |
 
 Base-linux matches native Linux within a few percent (the cost is the Linux
 socket/eventfd transport itself). easyos improved from ~16k/22k/66k cycles/op
-(1/2/3 pairs) before these changes to ~4k flat across pair counts. The mcbench
+(1/2/3 pairs) before these changes to ~4k after the seL4 fastpath and now
+~1.9k-3.0k with the direct x86_64 syscall entry (user registers stored
+straight into the current task's TrapFrame via `gs:[24]`), which is faster
+than seL4-SMP4 at every pair count (median ~2.5-3.0x at 3 pairs). The mcbench
 topology matches sel4bench's IPC params (client FPU enabled, server TCB
-`fpuDisabled`). The remaining ~1.6-1.8x single-pair gap vs seL4 is mostly the
-difference between easyos's Rust generic trap entry/exit (full TrapFrame copy,
-`restore_user_context`-equivalent) and seL4's assembly-level fastpath; the
+`fpuDisabled`). The remaining single-pair gap vs seL4 single-core (~690/580
+cycles) is mostly easyos's generic trap return path (iretq + full GPR reload,
+scheduler bookkeeping) versus seL4's hand-written assembly fastpath; the
 fastpath hit rate is ~99.8% (20000/20000 Call and ReplyRecv per pair in a
 20k-op round). The earlier README numbers (~1450 -> ~2440) came from the removed
 in-kernel C benchmark (`testprog/mcbench.c`, deleted in `88e9b8e1`) and are not
