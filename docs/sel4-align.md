@@ -295,7 +295,12 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   `PRINTING=y`, `SET_TLS_BASE_SELF=y`; `HARDWARE_DEBUG_API=n`,
   `ALLOW_SMC_CALLS=n` (the `ARMSMCCall` label 43 is retained per the seL4
   XML, but no `smc_cap` is exposed, matching the reference config),
-  `ARM_SMMU=n`, `TK1_SMMU=n`, `BENCHMARKS=n`, `DANGEROUS=n`.
+  `ARM_SMMU=n`, `TK1_SMMU=n`, `BENCHMARKS=n`, `DANGEROUS=n`. The root task's
+  boot scheduling context uses a 100-tick round-robin budget instead of
+  seL4's 5 ms `BOOT_THREAD_TIME_SLICE`: easyos's timer tick is 10 ms, so
+  5 ms would round to a single tick (below the scheduler's practical
+  minimum); the round-robin period-0 representation matches seL4
+  `configure_sched_context(sc, usToTicks(...), 0)`.
 
 ## Tests
 - `bash ktest/build.sh x86_64` (KVM), `aarch64` (TCG), `riscv64` (TCG):
