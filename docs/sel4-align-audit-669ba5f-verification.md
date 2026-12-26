@@ -1005,3 +1005,11 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   microseconds (seL4 `MIN_BUDGET_US`) instead of ticks.
 - Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
+
+## Update: YieldTo non-schedulable target and budget charge (2026-12-26, b6f282cc + follow-up)
+
+- `SchedContext_YieldTo` leaves a non-schedulable target untouched and only
+  charges the caller's timeslice/requests a reschedule when the yield is
+  actually pending (seL4 `invokeSchedContext_YieldTo` `return_now` paths).
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`.
