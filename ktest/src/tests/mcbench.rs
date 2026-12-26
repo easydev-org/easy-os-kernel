@@ -61,7 +61,9 @@ unsafe fn mcb_client(idx: usize) -> ! {
     let t1 = arch_counter();
     core::ptr::write_volatile(&raw mut MCB_CYCLES[idx], (t1 - t0) / N_ITERS);
     core::ptr::write_volatile(&raw mut MCB_DONE[idx], 1);
-    loop { sys_yield(); }
+    // Finished clients must not issue syscalls: a sys_yield loop would
+    // compete with the server on the same core while other pairs measure.
+    loop { core::hint::spin_loop(); }
 }
 
 macro_rules! mcb_threads {
@@ -159,6 +161,10 @@ pub(crate) unsafe fn run() {
         for i in 0..np {
             let s = make_pinned_thread(srv_entries[i], (i as u64) + 1, 2 * i);
             if is_err(s) { ok = false; break; }
+            // Match sel4bench's IPC benchmark params: client FPU enabled,
+            // server fpuDisabled (so the server never takes FPU ownership).
+            let r = invoke_caps(s, INV_TCBSETFLAGS, &[0, TCB_FLAG_FPU_DISABLED], &[]);
+            if r != 0 { ok = false; break; }
             tcbs[2 * i] = s;
             let c = make_pinned_thread(cli_entries[i], (i as u64) + 1, 2 * i + 1);
             if is_err(c) { ok = false; break; }

@@ -18,8 +18,8 @@ pub(crate) fn reset_eps() {}
 pub(crate) fn clear_queue_slot_pub(tid: usize, sender: bool) { clear_queue_slot(tid, sender) }
 pub(crate) fn clear_queue_slot(tid: usize, sender: bool) {
     if !valid_tid(tid) { return; }
-    if sender { task_mut(tid).queued_send_ep = NO_EP; }
-    else { task_mut(tid).queued_recv_ep = NO_EP; }
+    if sender { task_mut(tid).queued_send_ep = 0; }
+    else { task_mut(tid).queued_recv_ep = 0; }
 }
 
 static DUMMY_EP: crate::sync::SyncCell<Endpoint> =
@@ -67,14 +67,14 @@ pub(crate) fn dequeue_from_eps(tid: usize) {
     if !valid_tid(tid) { return; }
     let t = task_mut(tid);
     let se = t.queued_send_ep;
-    if se != NO_EP {
-        if let Some(q) = epq_at(se as usize) { q.senders.remove(tid); }
-        t.queued_send_ep = NO_EP;
+    if se != 0 {
+        ep(se).senders.remove(tid);
+        t.queued_send_ep = 0;
     }
     let re = t.queued_recv_ep;
-    if re != NO_EP {
-        if let Some(q) = epq_at(re as usize) { q.receivers.remove(tid); }
-        t.queued_recv_ep = NO_EP;
+    if re != 0 {
+        ep(re).receivers.remove(tid);
+        t.queued_recv_ep = 0;
     }
 }
 
@@ -690,7 +690,7 @@ pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
             t.blk_can_grant_reply = can_grant_reply;
             t.blk_is_call = do_call;
             e.senders.push(thread);
-            t.queued_send_ep = ep_obj_index(ep_id).map(|i| i as i32).unwrap_or(NO_EP);
+            t.queued_send_ep = ep_id;
             // seL4 scheduleTCB: the current thread is no longer schedulable, so
             // request a new thread at the trap return point.
             request_resched();
@@ -813,7 +813,7 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
                 crate::object::reply_obj_set(reply_obj, thread as i32);
             }
             e.receivers.push(thread);
-            t.queued_recv_ep = ep_obj_index(ep_id).map(|i| i as i32).unwrap_or(NO_EP);
+            t.queued_recv_ep = ep_id;
         } else {
             let t = task_mut(thread);
             t.last_badge = 0;

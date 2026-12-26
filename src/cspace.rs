@@ -110,6 +110,23 @@ pub fn lookup_cap(tid: usize, cptr: u64) -> Result<(Cap, SlotRef), LookupFault> 
     Ok((slot.cap(tid), slot))
 }
 
+/// seL4 `lookup_fp`: fast capability lookup for the common case of a thread
+/// whose CSpace root is a standard radix-12 CNode with the root guard. Falls
+/// back to None (caller takes the slow path) for any other CSpace shape.
+#[inline]
+pub fn fast_lookup_cap(tid: usize, cptr: u64) -> Option<Cap> {
+    let root = sched::task_root_cap(tid);
+    if !root.is_cnode() { return None; }
+    let radix = root.cnode_radix();
+    if radix != crate::abi::ROOT_CNODE_SIZE_BITS as u8 { return None; }
+    if root.cnode_guard_size() != (64 - radix) || root.cnode_guard() != 0 { return None; }
+    if cptr >= (1u64 << radix) { return None; }
+    let t = sched::task_ref(tid);
+    if t.cspace == 0 || t.cspace != root.cnode_ptr() { return None; }
+    let tbl = crate::object::cnode_table(t.cspace)?;
+    Some(tbl.get_raw(cptr as usize))
+}
+
 /// seL4 `lookupSlotForCNodeOp(isSource, root, capptr, depth)`.
 pub fn lookup_slot_for_cnode_op(
     tid: usize, is_source: bool, root: Cap, capptr: u64, depth: u64,

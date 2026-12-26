@@ -1448,7 +1448,7 @@ pub fn frame_in_ranges(ranges: &[(u64, u64)], frame: u64) -> bool {
 /// seL4 `reply_push`: link a newly created reply `new` behind `prev` in the
 /// call chain (prev.replyNext = new; new.replyPrev = prev).
 pub fn reply_chain_push(prev: u64, new: u64) -> bool {
-    if !reply_is_live(prev) || !reply_is_live(new) { return false; }
+    if prev == 0 || new == 0 { return false; }
     reply_state_at(prev).next = new;
     reply_state_at(new).prev = prev;
     true
@@ -1456,18 +1456,24 @@ pub fn reply_chain_push(prev: u64, new: u64) -> bool {
 
 /// seL4 `break_reply_chain_at`: unlink a reply from its neighbours.
 pub fn reply_chain_break(id: u64) {
-    if !reply_is_live(id) { return; }
+    if id == 0 { return; }
     let prev = reply_state_at(id).prev;
     let next = reply_state_at(id).next;
-    if prev != 0 && reply_is_live(prev) { reply_state_at(prev).next = 0; }
-    if next != 0 && reply_is_live(next) { reply_state_at(next).prev = 0; }
+    if prev != 0 { reply_state_at(prev).next = 0; }
+    if next != 0 { reply_state_at(next).prev = 0; }
     reply_state_at(id).prev = 0;
     reply_state_at(id).next = 0;
 }
 
+/// Previous link in a reply chain (0 = this reply is the chain head).
+pub fn reply_chain_prev(id: u64) -> u64 {
+    if id == 0 { return 0; }
+    reply_state_at(id).prev
+}
+
 /// seL4 `reply_pop`: remove the head reply of a chain and return the next link.
 pub fn reply_chain_pop(id: u64) -> u64 {
-    if !reply_is_live(id) { return 0; }
+    if id == 0 { return 0; }
     let next = reply_state_at(id).next;
     reply_chain_break(id);
     next

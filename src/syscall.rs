@@ -253,6 +253,11 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
         sched::request_resched();
         return scno;
     }
+    if sys == SYS_CALL {
+        if sched::fastpath_call(tid, cptr, info) { return scno; }
+    } else if sys == SYS_REPLY_RECV {
+        if sched::fastpath_reply_recv(tid, cptr, info, reply_cptr) { return scno; }
+    }
     match sys {
         SYS_CALL => {
             handle_invocation(&a, true, true, true, false);

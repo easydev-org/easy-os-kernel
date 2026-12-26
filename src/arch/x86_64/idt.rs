@@ -227,8 +227,6 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
     let f = unsafe { &mut *frame };
     let from_user = (f.cs & 3) == 3;
     if from_user && f.vector == 0x80 {
-        // Syscall fast entry: copy the frame once into the TCB context, run the
-        // dispatcher, copy the result back once, then schedule/return.
         syscall(f);
         crate::sched::finish_user_trap();
     }

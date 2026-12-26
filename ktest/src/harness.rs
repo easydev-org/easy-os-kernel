@@ -37,6 +37,7 @@ pub(crate) const SYS_DEBUG_NAME_THREAD: i64 = -17;
 pub(crate) const SYS_SET_TLS_BASE: i64 = -33;
 
 // ---- invocation labels (seL4 XML, MCS/SMP/VTX/IOMMU) ----
+pub(crate) const TCB_FLAG_FPU_DISABLED: u64 = 0x1;
 pub(crate) const INV_INVALID: u32 = 0;
 pub(crate) const INV_UNTYPEDRETYPE: u32 = 1;
 pub(crate) const INV_TCBREADREGISTERS: u32 = 2;

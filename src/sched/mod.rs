@@ -154,8 +154,8 @@ pub struct Task {
     /// (`schedContext_completeYieldTo`).
     pub tcb_yield_to: u64,
     pub ticks_run: u64,
-    pub queued_send_ep: i32,
-    pub queued_recv_ep: i32,
+    pub queued_send_ep: u64,
+    pub queued_recv_ep: u64,
     pub ep_prev: u32,
     pub ep_next: u32,
     pub ep_side: u8,
@@ -193,7 +193,7 @@ impl Task {
             pref_cpu: 0, prio: 128, domain: 0, mcp: 255,
             sc_budget: 0, sc_period: 0, sc_remaining: 0, sc_period_end: 0,
             sc_obj: 0, sc_refill_idx: 0, sc_donated_from: -1, sc_yield_from: -1, tcb_yield_to: 0, ticks_run: 0,
-            queued_send_ep: NO_EP, queued_recv_ep: NO_EP,
+            queued_send_ep: 0, queued_recv_ep: 0,
             ep_prev: 0, ep_next: 0, ep_side: 0,
             tid: -1, name: [0u8; 16], ept: 0, fpu: FpuArea::init_state(), flags: 0,
         }
@@ -656,20 +656,17 @@ pub fn return_to_user() -> ! {
                     let need_flush = gen != task_ref(tid).tlb_seen;
                     if need_flush { task_mut(tid).tlb_seen = gen; }
                     let cr3v = crate::paging::cr3_value(cr3, if need_flush { 0 } else { pcid });
-                    // seL4 getCurrentUserCR3(): skip the CR3 write when the
-                    // address space (and PCID) is unchanged.
                     if crate::percpu::CUR_USER_CR3[core].load(Ordering::Relaxed) != cr3v {
                         crate::percpu::CUR_USER_CR3[core].store(cr3v, Ordering::Relaxed);
                         unsafe { crate::paging::load_cr3_value(cr3v); }
                     }
                 }
-                // seL4 lazyFPURestore (switchToThread / fastpath).
                 lazy_fpu_restore(tid);
-                // FS_BASE is only written when it changed (seL4 caches it).
                 if crate::percpu::CUR_USER_FS_BASE[core].load(Ordering::Relaxed) != tls_base {
                     crate::percpu::CUR_USER_FS_BASE[core].store(tls_base, Ordering::Relaxed);
                     crate::arch::set_hw_tls_base(tls_base);
                 }
+
                 let ksp = if core == 0 {
                     crate::gdt::kernel_stack_top()
                 } else {
@@ -1142,6 +1139,52 @@ pub fn shootdown_vspace_sync(root: u64, _pcid: u16) {
     }
 }
 
+/// Fastpath check: can the scheduler pick `tid` directly on `core` right now?
+/// Equivalent to enqueuing `tid` and running `schedule()`/`pick_next` when no
+/// other runnable, domain-matching, non-postponed thread on this core has a
+/// priority >= `tid`'s, and no yield-to is pending. Caller holds the core lock.
+pub(crate) fn fastpath_can_pick(core: usize, tid: usize) -> bool {
+    if YIELD_TO_PENDING.load(Ordering::Relaxed) != 0 { return false; }
+    if !valid_tid(tid) { return false; }
+    let c = core & (MAX_CORES - 1);
+    let now = crate::clock::now();
+    // The fastpath candidate is about to be made runnable by the caller, so
+    // check its SC/domain/postponement rather than its current (blocked) state.
+    if sc_task_postponed(tid, now) { return false; }
+    let dom = task(tid).domain;
+    let cur_dom = unsafe { *SCHED_DOMAIN[c].get() };
+    if cur_dom >= 0 && dom as i16 != cur_dom { return false; }
+    let my_prio = task(tid).prio as u16;
+    let cur_tid = cur();
+    unsafe {
+        let rq = &(*RQ.get())[c];
+        for &t in rq.iter() {
+            if t == tid || t == cur_tid || t >= task_count() { continue; }
+            if !is_runnable_state(task(t).state) { continue; }
+            if sc_task_postponed(t, now) { continue; }
+            let d = task(t).domain;
+            if cur_dom >= 0 && d as i16 != cur_dom { continue; }
+            if task(t).prio as u16 >= my_prio { return false; }
+        }
+    }
+    true
+}
+
+/// Fastpath direct switch: activate `next` on `core` in place of `prev`
+/// without the run-queue round trip (seL4 switchToThread_fp). Caller holds the
+/// core lock and has verified `fastpath_can_pick(core, next)`.
+pub(crate) fn fastpath_switch_to(core: usize, prev: usize, next: usize) {
+    let c = core & (MAX_CORES - 1);
+    if prev != 0 {
+        let pcr3 = task(prev).cr3;
+        if pcr3 != 0 { crate::object::vspace_tlb_bitmap_clear(pcr3, c); }
+    }
+    CUR_BY_CORE[c].0.store(next, Ordering::Relaxed);
+    let ncr3 = task(next).cr3;
+    if ncr3 != 0 { crate::object::vspace_tlb_bitmap_set(ncr3, c); }
+    RESCHED_REQ[c].store(false, Ordering::Release);
+}
+
 /// Pick the next runnable task on this CPU and update the current task /
 /// address-space bookkeeping. Does NOT switch kernel stacks: the caller
 /// returns to user mode via `return_to_user`, which restores the selected
@@ -1507,6 +1550,8 @@ pub struct WaitQ {
 impl WaitQ {
     pub const fn new() -> WaitQ { WaitQ { head: 0, tail: 0 } }
     #[inline] pub fn head(&self) -> u32 { self.head }
+    #[inline] pub fn is_empty(&self) -> bool { self.head == 0 }
+    #[inline] pub fn peek(&self) -> Option<usize> { Self::link_get(self.head) }
     fn link_get(v: u32) -> Option<usize> { if v == 0 { None } else { Some((v - 1) as usize) } }
     fn enc(tid: usize) -> u32 { (tid + 1) as u32 }
     pub fn push(&mut self, tid: usize) {
@@ -1543,8 +1588,10 @@ impl WaitQ {
     }
 }
 
+mod fastpath;
 mod ipc;
 mod task;
+pub use fastpath::*;
 pub use ipc::*;
 pub use task::*;
 
@@ -1561,8 +1608,8 @@ pub fn run() {
     unsafe {
         for i in 0..task_count() {
             if !(*TASKS_VEC.get()).as_ref().unwrap()[i].is_null() {
-                task_mut(i).queued_send_ep = NO_EP;
-                task_mut(i).queued_recv_ep = NO_EP;
+                task_mut(i).queued_send_ep = 0;
+                task_mut(i).queued_recv_ep = 0;
             }
         }
     }
