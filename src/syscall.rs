@@ -2039,10 +2039,10 @@ fn apply_tcb_space_to_task(tid: usize, c_root: Cap, v_root: Cap, bcap: Cap, _buf
             t.cr3 = root;
             t.pcid = object::vspace_pcid(root);
             crate::clock::map_into(root);
-            if bcap.is_null() && t.ipcbuf_phys != 0 && t.ipcbuf_va != 0 {
-                crate::arch::map_page(root, t.ipcbuf_va, t.ipcbuf_phys,
-                    crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER);
-            }
+            // seL4 decodeTCBConfigure/decodeSetSpace: the kernel never maps the
+            // IPC buffer into the new VSpace on the thread's behalf. The IPC
+            // buffer frame is mapped by ring 3 (Page_Map) or by the boot-time
+            // root-task setup; a null buffer cap simply clears the reference.
         }
     }
     t.ipcbuf_cap = bcap;
