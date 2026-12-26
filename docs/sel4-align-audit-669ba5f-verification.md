@@ -1242,3 +1242,13 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   PageTable object is retyped from untyped and installed explicitly).
 - Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
+
+## Update: A59 stage2 MemAttr/shareable (2026-12-26, d0fed5cb)
+
+- aarch64 `stage2::leaf_attr` now follows seL4 `makeUserPagePTE`: cacheable
+  memory is Normal WB with SH=inner-shareable; non-cacheable (device) memory is
+  Device-nGnRnE with SH=0 (device mappings carry no shareable attribute).
+  Stage-2 TLB invalidation (`tlbi vmalls12e1is`) already runs on map/unmap/
+  destroy; `map_attr` selects MemAttr from VMAttributes cacheable bit.
+- Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.

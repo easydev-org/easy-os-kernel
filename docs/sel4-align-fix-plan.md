@@ -469,6 +469,9 @@ A39/A56 文档项、B17/B18 剩余、B20–B26 剩余、X2 清理项、X1-3/X1-5
   `refill_unblock_check`。
 - A35：`transferCaps` 不再把派生为 null 的 cap 计入 `extraCaps`。
 - A54/A56：x86 `vmread_field` 先 `vmptrld` 加载 VMCS 再读字段。
+- A59/B18：aarch64 `stage2::leaf_attr` 按 seL4 `makeUserPagePTE` 区分
+  cacheable（Normal WB + inner-shareable）与 device（Device-nGnRnE + SH=0）；
+  map/unmap/destroy 均有 `tlbi vmalls12e1is`。
 - X1-5/X1-6：内核启动映射（kernel image/BootInfo/IPC buffer/device MMIO）
   使用内核侧 `map_page_alloc`，明确记录为平台边界（seL4 的 kernel mappings 也在
   boot 阶段从 boot memory map 建立；所有用户可见映射与页表对象均由 untyped retype
