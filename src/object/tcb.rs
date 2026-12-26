@@ -948,25 +948,21 @@ pub fn create_asid_pool(base_asid: u64, _phys: u64) -> Option<u64> {
     // the kernel metadata pool for the asid_map_t array (seL4 carves the pool
     // from untyped; the boot pool is created before user untyped is usable).
     let page = crate::pmm::alloc_meta_contiguous(1)?;
-    let id = take_slot_obj(ObjType::AsidPool)?;
-    if let Some(i) = idx(id) {
-        (*objs())[i].frame = page;
-        (*objs())[i].mmio_len = 1 << crate::abi::ASID_POOL_BITS;
-        crate::object::init_asid_pool_memory(page, base_asid);
+    if !crate::object::asid_pool_register_obj(page, true) {
+        crate::pmm::free_meta_or_frame(page);
+        return None;
     }
-    Some(id)
+    crate::object::init_asid_pool_memory(page, base_asid);
+    Some(page)
 }
 
 /// seL4 `performASIDControlInvocation`: the ASID pool is created inside the
 /// caller's 4 KiB untyped page (the page becomes the pool object).
 pub fn create_asid_pool_from_untyped(base_asid: u64, phys: u64) -> Option<u64> {
-    let id = take_slot_obj(ObjType::AsidPool)?;
-    if let Some(i) = idx(id) {
-        (*objs())[i].frame = phys;
-        (*objs())[i].mmio_len = 1 << crate::abi::ASID_POOL_BITS;
-        crate::object::init_asid_pool_memory(phys, base_asid);
-    }
-    Some(id)
+    if phys == 0 { return None; }
+    if !crate::object::asid_pool_register_obj(phys, false) { return None; }
+    crate::object::init_asid_pool_memory(phys, base_asid);
+    Some(phys)
 }
 
 fn take_slot_obj(ty: ObjType) -> Option<u64> {
@@ -1010,10 +1006,7 @@ fn asid_pool_for_asid(asid: u64) -> Option<&'static mut [u64; crate::object::ASI
     let base_slot = (asid >> crate::abi::ASID_POOL_INDEX_BITS) as usize;
     let pool_id = asid_pool_at_base(base_slot as u64);
     if pool_id == 0 { return None; }
-    let i = idx(pool_id)?;
-    let e = &(*objs())[i];
-    if !e.live || e.ty != ObjType::AsidPool { return None; }
-    crate::object::asid_pool_array(e)
+    crate::object::asid_pool_array_at(pool_id)
 }
 
 /// Record the type/root of the mapping assigned to `asid` (seL4 setASIDMap).
@@ -1021,9 +1014,7 @@ pub fn asid_map_set(asid: u64, ty: u8) {
     let slot = (asid & ((1u64 << crate::abi::ASID_POOL_INDEX_BITS) - 1)) as usize;
     let pool_id = asid_pool_at_base(asid >> crate::abi::ASID_POOL_INDEX_BITS);
     if pool_id == 0 { return; }
-    let root = if let Some(i) = idx(pool_id) {
-        let e = &(*objs())[i];
-        if !e.live || e.ty != ObjType::AsidPool { return; }
+    let root = if crate::object::asid_pool_is_live(pool_id) {
         // Find the object whose ASID equals `asid` to store its root page.
         let mut r = 0u64;
         for k in 0..objs().len() {
@@ -1040,7 +1031,7 @@ pub fn asid_map_set(asid: u64, ty: u8) {
                 r = ek.frame; break;
             }
         }
-        if let Some(arr) = crate::object::asid_pool_array(e) {
+        if let Some(arr) = crate::object::asid_pool_array_at(pool_id) {
             if slot < arr.len() {
                 arr[slot] = ASID_MAP_OCCUPIED | ((ty as u64 & 0x3) << ASID_MAP_TYPE_SHIFT) | (r & 0x0000_ffff_ffff_ffff);
             }
@@ -1055,15 +1046,24 @@ pub fn asid_map_type(asid: u64) -> u8 {
     let slot = (asid & ((1u64 << crate::abi::ASID_POOL_INDEX_BITS) - 1)) as usize;
     let pool_id = asid_pool_at_base(asid >> crate::abi::ASID_POOL_INDEX_BITS);
     if pool_id == 0 { return ASID_MAP_INVALID; }
-    let i = match idx(pool_id) { Some(i) => i, None => return ASID_MAP_INVALID };
-    let e = &(*objs())[i];
-    if !e.live || e.ty != ObjType::AsidPool { return ASID_MAP_INVALID; }
-    match crate::object::asid_pool_array(e) {
+    match crate::object::asid_pool_array_at(pool_id) {
         Some(arr) if slot < arr.len() => {
             let v = arr[slot];
             if v & ASID_MAP_OCCUPIED == 0 { ASID_MAP_INVALID } else { ((v >> ASID_MAP_TYPE_SHIFT) & 0x3) as u8 }
         }
         _ => ASID_MAP_INVALID,
+    }
+}
+
+/// Clear the ASID table slot(s) pointing at pool `pool_id` (deleteASIDPool).
+pub fn asid_pool_clear_slot(pool_id: u64) {
+    let n = 1u64 << crate::abi::NUM_ASID_POOLS_BITS;
+    unsafe {
+        for b in 0..n {
+            if (*ASID_TABLE.get())[b as usize] == pool_id {
+                (*ASID_TABLE.get())[b as usize] = 0;
+            }
+        }
     }
 }
 
@@ -1077,11 +1077,7 @@ pub fn asid_pool_register_slot(pool_id: u64, base: u64) {
 
 /// Base ASID (`base << ASID_POOL_INDEX_BITS`) of a live AsidPool object.
 pub fn asid_pool_base_of(pool_id: u64) -> Option<u64> {
-    let live = idx(pool_id).map(|i| {
-        let e = &(*objs())[i];
-        e.live && e.ty == ObjType::AsidPool
-    }).unwrap_or(false);
-    if !live { return None; }
+    if !crate::object::asid_pool_is_live(pool_id) { return None; }
     let n = 1u64 << crate::abi::NUM_ASID_POOLS_BITS;
     for b in 0..n {
         if unsafe { (*ASID_TABLE.get())[b as usize] } == pool_id {
@@ -1092,11 +1088,7 @@ pub fn asid_pool_base_of(pool_id: u64) -> Option<u64> {
 }
 
 pub fn asid_pool_registered(pool_id: u64) -> bool {
-    let live = match idx(pool_id) {
-        Some(i) => (*objs())[i].live && (*objs())[i].ty == ObjType::AsidPool,
-        None => false,
-    };
-    if !live { return false; }
+    if !crate::object::asid_pool_is_live(pool_id) { return false; }
     let base = match asid_pool_base_of(pool_id) {
         Some(b) => b >> crate::abi::ASID_POOL_INDEX_BITS,
         None => return false,
@@ -1114,10 +1106,9 @@ pub fn asid_pool_at_base(base: u64) -> u64 {
 }
 
 pub fn asid_pool_alloc(pool_id: u64) -> Option<u64> {
-    let i = idx(pool_id)?;
-    if !(*objs())[i].live || (*objs())[i].ty != ObjType::AsidPool { return None; }
+    if !crate::object::asid_pool_is_live(pool_id) { return None; }
     let base = asid_pool_base_of(pool_id)?;
-    let arr = match crate::object::asid_pool_array(&(*objs())[i]) { Some(a) => a, None => return None };
+    let arr = match crate::object::asid_pool_array_at(pool_id) { Some(a) => a, None => return None };
     // ASID 0 is asidInvalid in seL4: skip bit 0 of the first pool.
     for bit in 0..crate::object::ASID_POOL_ENTRIES {
         if base + bit as u64 == 0 { continue; }
@@ -1384,12 +1375,11 @@ pub fn tcb_clear_ipc_state(tcb_id: u64) {
 /// seL4 `schedContext_unbindReply`: clear the reply object field of replies
 /// owned by this SC (an SC is bound to a reply while donated).
 pub fn sc_unbind_replies(sc_id: u64) {
-    for i in 0..objs().len() {
-        let e = &mut (*objs())[i];
-        if e.live && e.ty == ObjType::Reply && reply_state_mut(e).sc == sc_id {
-            reply_state_mut(e).sc = 0;
+    crate::object::reply_for_each(|base| {
+        if reply_state_at(base).sc == sc_id {
+            reply_state_at(base).sc = 0;
         }
-    }
+    });
 }
 
 /// seL4 `schedContext_completeYieldTo`: nothing to clear in the side table;

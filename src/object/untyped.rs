@@ -113,31 +113,26 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                     return Some((id, ObjKind::VSpace(id)));
                 }
                 OT_X86_PAGE_TABLE => {
-                    let mut e = init_entry(ObjType::PageTable, base, 0, true);
-                    e.mmio_len = 3;
-                    let id = take_slot(e)?;
+                    if !crate::object::pagetable_register(base, 3, false, false) { return None; }
+                    let id = base;
                     return Some((id, ObjKind::PageTable(id)));
                 }
                 OT_X86_PAGE_DIRECTORY => {
-                    let mut e = init_entry(ObjType::PageTable, base, 0, true);
-                    e.mmio_len = 2;
-                    let id = take_slot(e)?;
+                    if !crate::object::pagetable_register(base, 2, false, false) { return None; }
+                    let id = base;
                     return Some((id, ObjKind::PageTable(id)));
                 }
                 OT_X86_PDPT => {
-                    let mut e = init_entry(ObjType::PageTable, base, 0, true);
-                    e.mmio_len = 1;
-                    let id = take_slot(e)?;
+                    if !crate::object::pagetable_register(base, 1, false, false) { return None; }
+                    let id = base;
                     return Some((id, ObjKind::PageTable(id)));
                 }
                 OT_X64_HUGE_PAGE | OT_X86_LARGE_PAGE | OT_X86_4K => {
                     let sz = if new_type == OT_X64_HUGE_PAGE { FRAME_SIZE_HUGE }
                              else if new_type == OT_X86_LARGE_PAGE { FRAME_SIZE_LARGE }
                              else { FRAME_SIZE_SMALL };
-                    let mut e = init_entry(ObjType::Frame, base, 0, true);
-                    e.mmio_len = sz;
-                    e.device = device;
-                    let id = take_slot(e)?;
+                    if !crate::object::frame_register(base, sz, device, false) { return None; }
+                    let id = base;
                     return Some((id, ObjKind::Frame(id)));
                 }
                 OT_X86_VCPU => {
@@ -204,19 +199,16 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                     return Some((id, ObjKind::VSpace(id)));
                 }
                 OT_ARM_PAGE_TABLE => {
-                    let mut e = init_entry(ObjType::PageTable, base, 0, true);
-                    e.mmio_len = 3;
-                    let id = take_slot(e)?;
+                    if !crate::object::pagetable_register(base, 3, false, false) { return None; }
+                    let id = base;
                     return Some((id, ObjKind::PageTable(id)));
                 }
                 OT_ARM_HUGE_PAGE | OT_ARM_LARGE_PAGE | OT_ARM_SMALL_PAGE => {
                     let sz = if new_type == OT_ARM_HUGE_PAGE { FRAME_SIZE_HUGE }
                              else if new_type == OT_ARM_LARGE_PAGE { FRAME_SIZE_LARGE }
                              else { FRAME_SIZE_SMALL };
-                    let mut e = init_entry(ObjType::Frame, base, 0, true);
-                    e.mmio_len = sz;
-                    e.device = device;
-                    let id = take_slot(e)?;
+                    if !crate::object::frame_register(base, sz, device, false) { return None; }
+                    let id = base;
                     return Some((id, ObjKind::Frame(id)));
                 }
                 OT_ARM_VCPU => {
@@ -243,10 +235,8 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                     let sz = if new_type == OT_RISCV_GIGA_PAGE { FRAME_SIZE_HUGE }
                              else if new_type == OT_RISCV_MEGA_PAGE { FRAME_SIZE_LARGE }
                              else { FRAME_SIZE_SMALL };
-                    let mut e = init_entry(ObjType::Frame, base, 0, true);
-                    e.mmio_len = sz;
-                    e.device = device;
-                    let id = take_slot(e)?;
+                    if !crate::object::frame_register(base, sz, device, false) { return None; }
+                    let id = base;
                     return Some((id, ObjKind::Frame(id)));
                 }
                 OT_RISCV_PAGE_TABLE => {
@@ -264,9 +254,8 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                         let id = obj_id_at(i);
                         return Some((id, ObjKind::VSpace(id)));
                     }
-                    let mut e = init_entry(ObjType::PageTable, base, 0, true);
-                    e.mmio_len = 3;
-                    let id = take_slot(e)?;
+                    if !crate::object::pagetable_register(base, 3, false, false) { return None; }
+                    let id = base;
                     return Some((id, ObjKind::PageTable(id)));
                 }
                 _ => {}
@@ -276,10 +265,11 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
     };
     let (_ty, id, kind) = match ty {
         ObjType::Endpoint => {
-            let mut e = init_entry(ObjType::Endpoint, base, 0, true);
-            
-            e.mmio_len = 1u64 << ENDPOINT_BITS;
-            let id = take_slot(e)?;
+            // seL4 createObject(Endpoint): the 16 B endpoint_t lives in the
+            // object's own untyped memory (already zeroed by Untyped_Retype =>
+            // empty wait queues); the object id is the memory address.
+            if !crate::object::endpoint_register(base) { return None; }
+            let id = base;
             (ty, id, ObjKind::Endpoint(id))
         }
         ObjType::Notification => {
@@ -294,10 +284,11 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             (ty, id, ObjKind::Notification(id))
         }
         ObjType::Reply => {
-            let mut e = init_entry(ObjType::Reply, base, 0, true);
-            e.mmio_len = 1u64 << REPLY_BITS;
+            // seL4 createObject(Reply): the 32 B reply_t lives in the object's
+            // own untyped memory; the object id is the memory address.
             crate::object::init_reply_object_memory(base);
-            let id = take_slot(e)?;
+            if !crate::object::reply_register(base) { return None; }
+            let id = base;
             (ty, id, ObjKind::Reply(id))
         }
         ObjType::SchedContext => {
@@ -403,29 +394,32 @@ pub const FRAME_SIZE_SMALL: u64 = 4096;
 pub const FRAME_SIZE_LARGE: u64 = 0x20_0000;
 pub const FRAME_SIZE_HUGE: u64 = 0x4000_0000;
 
+/// seL4 frame capability size field (0=4K, 1=large, 2=huge) for a retype type.
+pub fn frame_cap_size_index(new_type: u64) -> u8 {
+    #[cfg(target_arch = "x86_64")]
+    { if new_type == OT_X64_HUGE_PAGE { return 2; } if new_type == OT_X86_LARGE_PAGE { return 1; } }
+    #[cfg(target_arch = "aarch64")]
+    { if new_type == OT_ARM_HUGE_PAGE { return 2; } if new_type == OT_ARM_LARGE_PAGE { return 1; } }
+    #[cfg(target_arch = "riscv64")]
+    { if new_type == OT_RISCV_GIGA_PAGE { return 2; } if new_type == OT_RISCV_MEGA_PAGE { return 1; } }
+    let _ = new_type;
+    0
+}
+
 pub fn frame_size(id: u64) -> u64 {
-    match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Frame => {
-            let sz = (*objs())[i].mmio_len;
-            if sz == 0 { FRAME_SIZE_SMALL } else { sz }
-        }
+    match crate::object::frame_lookup(id) {
+        Some((_, sz, _)) if sz != 0 => sz,
         _ => FRAME_SIZE_SMALL,
     }
 }
 
 pub fn frame_info(id: u64) -> Option<u64> {
-    match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Frame => Some((*objs())[i].frame),
-        _ => None,
-    }
+    crate::object::frame_lookup(id).map(|(base, _, _)| base)
 }
 
 /// True when the Frame was retyped from a device untyped (MMIO).
 pub fn frame_is_device(id: u64) -> bool {
-    match idx(id) {
-        Some(i) => (*objs())[i].live && (*objs())[i].ty == ObjType::Frame && (*objs())[i].device,
-        None => false,
-    }
+    crate::object::frame_lookup(id).map(|(_, _, d)| d).unwrap_or(false)
 }
 
 #[allow(dead_code)]

@@ -8,16 +8,10 @@ pub fn frame_for_phys(phys: u64) -> Option<u64> {
     crate::object::vspace::frame_id_by_phys(phys)
 }
 
-/// The PML4 root address of a VSpace object.
 /// Set the level (0..3) of a PageTable object.
 pub fn pagetable_set_level(id: u64, level: u64) -> bool {
-    match idx(id) {
-        Some(i) =>  {
-            if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable {
-                (*objs())[i].mmio_len = level & 0x7;
-                true
-            } else { false }
-        },
+    match crate::object::pagetable_lookup(id) {
+        Some((_, borrowed)) => crate::object::pagetable_register(id, level, borrowed, !borrowed && !crate::object::pagetable_is_untyped_page_raw(id)),
         None => false,
     }
 }
@@ -25,39 +19,23 @@ pub fn pagetable_set_level(id: u64, level: u64) -> bool {
 /// Level (0=root .. 3=PT) of a PageTable object; defaults to 3 (leaf PT)
 /// when the object was not explicitly configured via PT_M_LEVEL.
 pub fn pagetable_level(id: u64) -> Option<u64> {
-    match idx(id) {
-        Some(i) =>  {
-            if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable {
-                let l = (*objs())[i].mmio_len & 0x7;
-                Some(if l > 3 { 3 } else { l })
-            } else { None }
-        },
-        None => None,
-    }
+    crate::object::pagetable_lookup(id).map(|(l, _)| if l > 3 { 3 } else { l })
 }
 
 /// Register a page-table page that the paging walker just allocated as a live
 /// PageTable object (level 0=root..3=PT) so the kernel's implicit intermediate
-/// tables are first-class PageTable objects in the object table (the
-/// VSpace/PageTable split): ring 3 can look them up by physical address with
-/// VSPACE_PT_CAP / PT_* methods, and the object is revoked when the VSpace is
-/// destroyed. The VSpace still owns/frees the frame (borrowed flag set), so the
-/// object does not free it on destroy.
+/// tables are first-class PageTable objects (the VSpace/PageTable split): ring
+/// 3 can look them up by physical address with VSPACE_PT_CAP / PT_* methods,
+/// and the object is revoked when the VSpace is destroyed. The VSpace still
+/// owns/frees the frame (borrowed flag set), so the object does not free it.
 pub fn register_pagetable_page(pa: u64, level: u64) -> Option<u64> {
     if pa == 0 || level > 3 { return None; }
     // The kernel's boot page tables are built before pmm::init on aarch64
     // (mmu_on runs before the PMM/heap exist): skip registration then, the
     // boot root is not a user VSpace anyway.
     if crate::pmm::ram_top() == 0 { return None; }
-    // Reuse an existing object for the same page/level if already registered.
-     {
-        for i in 0..objs().len() {
-            let e = &(*objs())[i];
-            if e.live && e.ty == ObjType::PageTable && e.frame == pa
-                && ((e.mmio_len & 0x100) != 0) && ((e.mmio_len & 0x7) == (level & 0x7)) {
-                return Some(crate::object::obj_id_at(i));
-            }
-        }
+    if let Some((l, borrowed)) = crate::object::pagetable_lookup(pa) {
+        if borrowed && l == (level & 0x7) { return Some(pa); }
     }
     create_pagetable_borrowed(pa, level)
 }
@@ -66,37 +44,19 @@ pub fn register_pagetable_page(pa: u64, level: u64) -> Option<u64> {
 /// destroyed (called from free_user_space before the frames are freed).
 pub fn forget_pagetable_pages() {
     if crate::pmm::ram_top() == 0 { return; }
-    unsafe {
-        for i in 0..objs().len() {
-            let e = &mut (*objs())[i];
-            if e.live && e.ty == ObjType::PageTable && ((e.mmio_len & 0x100) != 0) {
-                e.live = false;
-                e.ty = ObjType::Endpoint;
-                e.frame = 0;
-                e.mmio_len = 0;
-                if *LIVE_OBJS.get() > 0 { *LIVE_OBJS.get() -= 1; }
-                if i < *OBJ_HINT.get() { *OBJ_HINT.get() = i; }
-            }
-        }
-    }
+    let mut victims: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    crate::object::pagetable_for_each(|pa, _l, borrowed| {
+        if borrowed { victims.push(pa); }
+    });
+    for pa in victims { let _ = crate::object::pagetable_unregister(pa); }
 }
 
 /// Drop the borrowed PageTable object (if any) for table page `pa` when its
 /// VSpace is being torn down and the page is about to be freed.
 pub fn forget_pagetable_page(pa: u64) {
     if pa == 0 || crate::pmm::ram_top() == 0 { return; }
-    unsafe {
-    for i in 0..objs().len() {
-        let e = &mut (*objs())[i];
-        if e.live && e.ty == ObjType::PageTable && e.frame == pa && ((e.mmio_len & 0x100) != 0) {
-            e.live = false;
-            e.ty = ObjType::Endpoint;
-            e.frame = 0;
-            e.mmio_len = 0;
-            if *LIVE_OBJS.get() > 0 { *LIVE_OBJS.get() -= 1; }
-            if i < *OBJ_HINT.get() { *OBJ_HINT.get() = i; }
-        }
-    }
+    if let Some((_, borrowed)) = crate::object::pagetable_lookup(pa) {
+        if borrowed { let _ = crate::object::pagetable_unregister(pa); }
     }
 }
 
@@ -105,58 +65,33 @@ pub fn forget_pagetable_page(pa: u64) {
 /// page (destroying it will not free the frame; the VSpace still owns it).
 pub fn create_pagetable_borrowed(pa: u64, level: u64) -> Option<u64> {
     if pa == 0 || level > 3 { return None; }
-    let i = alloc_obj_slot()?;
-    let mut e = DEAD;
-    e.live = true; e.ty = ObjType::PageTable; e.frame = pa;
-    e.mmio_len = 0x100 | (level & 0x7);
-    (*objs())[i] = e;
-    Some(crate::object::obj_id_at(i))
+    if !crate::object::pagetable_register(pa, level, true, false) { return None; }
+    Some(pa)
 }
 
 /// Mark a PageTable object as borrowed (the VSpace owns its page now, so
 /// destroying the PageTable cap must not free the frame).
 pub fn mark_pagetable_borrowed(id: u64) {
-    if let Some(i) = idx(id) {
-         {
-            if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable {
-                (*objs())[i].mmio_len |= 0x100;
-            }
-        }
+    if let Some((l, _)) = crate::object::pagetable_lookup(id) {
+        crate::object::pagetable_register(id, l, true, false);
     }
 }
 
 /// True if a PageTable object borrows a VSpace-owned table page (destroy must
 /// not free the frame).
 pub fn pagetable_borrowed(id: u64) -> bool {
-    match idx(id) {
-        Some(i) =>  {
-            (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable && ((*objs())[i].mmio_len & 0x100) != 0
-        },
-        None => false,
-    }
+    crate::object::pagetable_lookup(id).map(|(_, b)| b).unwrap_or(false)
 }
 
 /// True when `pa` is the table page of a live PageTable object carved from an
 /// untyped (so the VSpace must not free it to the PMM on destroy).
 pub fn pagetable_is_untyped_page(pa: u64) -> bool {
-    if pa == 0 { return false; }
-    for i in 0..objs().len() {
-        let e = &(*objs())[i];
-        if e.live && e.ty == ObjType::PageTable && entry_from_untyped(e) && e.frame == pa {
-            return true;
-        }
-    }
-    false
+    crate::object::pagetable_is_untyped_page_raw(pa)
 }
 
 /// Physical address of a PageTable object's table page.
 pub fn pagetable_pa(id: u64) -> Option<u64> {
-    match idx(id) {
-        Some(i) =>  {
-            if (*objs())[i].live && (*objs())[i].ty == ObjType::PageTable { Some((*objs())[i].frame) } else { None }
-        },
-        None => None,
-    }
+    if crate::object::pagetable_is_live(id) { Some(id) } else { None }
 }
 
 /// Find the PageTable object registered for physical page `pa` at `level`, or
@@ -164,12 +99,7 @@ pub fn pagetable_pa(id: u64) -> Option<u64> {
 /// task image's page tables).
 pub fn pagetable_object_by_pa(pa: u64, level: u64) -> Option<u64> {
     if pa == 0 { return None; }
-    for i in 0..objs().len() {
-        let e = &(*objs())[i];
-        if e.live && e.ty == ObjType::PageTable && e.frame == pa && (e.mmio_len & 0x100) != 0 {
-            return Some(crate::object::obj_id_at(i));
-        }
-    }
+    if let Some((_, true)) = crate::object::pagetable_lookup(pa) { return Some(pa); }
     create_pagetable_borrowed(pa, level)
 }
 

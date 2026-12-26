@@ -832,6 +832,9 @@ fn decode_untyped_invocation(
             crate::cap::captype::SCHED_CONTEXT => new_cap.sched_context_set_size_bits(user_obj_size as u8),
             crate::cap::captype::UNTYPED => new_cap.set_block_size_device(user_obj_size as u8, device),
             crate::cap::captype::CNODE => new_cap.set_radix_guard_size(user_obj_size as u8, 0, 0),
+            crate::cap::captype::FRAME => new_cap
+                .frame_set_size(object::frame_cap_size_index(new_type) as u64)
+                .frame_set_is_device(device),
             _ => new_cap,
         };
         let dest = cspace::SlotRef { cnode_id: node_id, index: (node_offset + i) as usize };

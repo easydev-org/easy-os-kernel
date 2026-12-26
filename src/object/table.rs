@@ -116,18 +116,53 @@ impl ReplyState {
 
 /// seL4 `asid_pool_t` (4 KiB = 512 `asid_map_t` entries): each entry carries
 /// the mapping type (bits 62..63: 0 none, 1 VSpace, 2 EPT) and the root page
-/// pointer (low 48 bits). The array lives in the pool object's own untyped
-/// memory at `Entry.frame`; the pool's base ASID is in the capability / the
+/// pointer (low 48 bits). The array is the pool object's own untyped memory;
+/// the object id is the page address and the pool's base ASID is in the
 /// kernel ASID table (seL4 `x86KSASIDTable`).
 pub(crate) const ASID_POOL_ENTRIES: usize = 1usize << crate::abi::ASID_POOL_INDEX_BITS;
 const _: () = assert!(ASID_POOL_ENTRIES * 8 == (1usize << crate::abi::ASID_POOL_BITS));
 
+#[derive(Clone, Copy)]
+struct AsidPoolReg {
+    base: u64,
+    freeable: bool,
+}
+static ASID_POOLS: SyncCell<Option<alloc::vec::Vec<AsidPoolReg>>> = SyncCell::new(None);
+fn asid_pools() -> &'static mut alloc::vec::Vec<AsidPoolReg> {
+    unsafe {
+        if (*ASID_POOLS.get()).is_none() { *ASID_POOLS.get() = Some(alloc::vec::Vec::new()); }
+        (*ASID_POOLS.get()).as_mut().unwrap()
+    }
+}
+
+/// Register an ASID pool object at its 4 KiB page base `base`.
+pub fn asid_pool_register_obj(base: u64, freeable: bool) -> bool {
+    if base == 0 { return false; }
+    let v = asid_pools();
+    for r in v.iter_mut() {
+        if r.base == base { r.freeable = freeable; return true; }
+    }
+    if v.try_reserve(1).is_err() { return false; }
+    v.push(AsidPoolReg { base, freeable });
+    true
+}
+/// Remove an ASID pool object; returns whether its page is kernel-freeable.
+pub fn asid_pool_unregister_obj(base: u64) -> Option<bool> {
+    let v = asid_pools();
+    if let Some(pos) = v.iter().position(|r| r.base == base) {
+        return Some(v.swap_remove(pos).freeable);
+    }
+    None
+}
+/// True when `base` is a live ASID pool object.
+pub fn asid_pool_is_live(base: u64) -> bool {
+    asid_pools().iter().any(|r| r.base == base)
+}
+/// The `asid_map_t` array of a live ASID pool at `base`.
 #[inline]
-pub(crate) fn asid_pool_array(e: &Entry) -> Option<&'static mut [u64; ASID_POOL_ENTRIES]> {
-    if e.ty == ObjType::AsidPool && e.frame != 0
-        && e.mmio_len >= (1u64 << crate::abi::ASID_POOL_BITS)
-    {
-        Some(unsafe { &mut *(e.frame as *mut [u64; ASID_POOL_ENTRIES]) })
+pub(crate) fn asid_pool_array_at(base: u64) -> Option<&'static mut [u64; ASID_POOL_ENTRIES]> {
+    if asid_pool_is_live(base) {
+        Some(unsafe { &mut *(base as *mut [u64; ASID_POOL_ENTRIES]) })
     } else {
         None
     }
@@ -276,6 +311,235 @@ pub fn untyped_device_contains(addr: u64) -> bool {
         if r.device && addr >= r.base && addr < r.base.saturating_add(r.size) { return true; }
     }
     false
+}
+
+// ---- Kernel-global Frame table (seL4: a Frame object is the physical page
+// itself; its id is the page base address and its size/device flag live in
+// the frame capability. The kernel keeps the live-frame registry keyed by
+// base for ownership checks and teardown, not an Entry-pool record) ----
+
+#[derive(Clone, Copy)]
+struct FrameReg {
+    base: u64,
+    size: u64,
+    device: bool,
+    /// True when the page came from the PMM (kernel-created Frame) and is
+    /// returned to the PMM on destroy; untyped/boot-image frames are not.
+    freeable: bool,
+}
+
+static FRAMES: SyncCell<Option<alloc::vec::Vec<FrameReg>>> = SyncCell::new(None);
+
+fn frames() -> &'static mut alloc::vec::Vec<FrameReg> {
+    unsafe {
+        if (*FRAMES.get()).is_none() { *FRAMES.get() = Some(alloc::vec::Vec::new()); }
+        (*FRAMES.get()).as_mut().unwrap()
+    }
+}
+
+/// Register a Frame object at physical base `base` with `size`/`device`.
+/// Overwrites an existing entry at the same base (a revoked frame region may
+/// be retyped with a different size).
+pub fn frame_register(base: u64, size: u64, device: bool, freeable: bool) -> bool {
+    if base == 0 || size == 0 { return false; }
+    let v = frames();
+    for r in v.iter_mut() {
+        if r.base == base {
+            r.size = size; r.device = device; r.freeable = freeable;
+            return true;
+        }
+    }
+    if v.try_reserve(1).is_err() { return false; }
+    v.push(FrameReg { base, size, device, freeable });
+    true
+}
+
+/// Remove a Frame object from the global table (teardown).
+pub fn frame_unregister(base: u64) -> Option<(u64, bool, bool)> {
+    let v = frames();
+    if let Some(pos) = v.iter().position(|r| r.base == base) {
+        let r = v.swap_remove(pos);
+        return Some((r.size, r.device, r.freeable));
+    }
+    None
+}
+
+/// `(base, size, device)` of the live Frame object at `base`.
+#[inline]
+pub fn frame_lookup(base: u64) -> Option<(u64, u64, bool)> {
+    let v = frames();
+    for r in v.iter() {
+        if r.base == base { return Some((r.base, r.size, r.device)); }
+    }
+    None
+}
+
+/// `(base, size)` of the live Frame whose physical range contains `phys`.
+pub fn frame_lookup_phys(phys: u64) -> Option<(u64, u64)> {
+    let f = phys & !0xfff;
+    let v = frames();
+    for r in v.iter() {
+        let b = r.base & !0xfff;
+        if f >= b && f < b.saturating_add(r.size) { return Some((r.base, r.size)); }
+    }
+    None
+}
+
+/// Iterate every live Frame `(base, size, device)`.
+pub fn frame_for_each(mut f: impl FnMut(u64, u64, bool)) {
+    let v = frames();
+    for r in v.iter() { f(r.base, r.size, r.device); }
+}
+
+// ---- Kernel-global Endpoint/Reply registries (seL4: the 16 B endpoint_t and
+// 32 B reply_t live in the object's own untyped memory; the object id is the
+// memory address and the capability carries the pointer, so the kernel needs
+// only the set of live object bases for liveness checks and teardown) ----
+
+static ENDPOINTS: SyncCell<Option<alloc::vec::Vec<u64>>> = SyncCell::new(None);
+static REPLIES: SyncCell<Option<alloc::vec::Vec<u64>>> = SyncCell::new(None);
+
+fn endpoints() -> &'static mut alloc::vec::Vec<u64> {
+    unsafe {
+        if (*ENDPOINTS.get()).is_none() { *ENDPOINTS.get() = Some(alloc::vec::Vec::new()); }
+        (*ENDPOINTS.get()).as_mut().unwrap()
+    }
+}
+fn replies() -> &'static mut alloc::vec::Vec<u64> {
+    unsafe {
+        if (*REPLIES.get()).is_none() { *REPLIES.get() = Some(alloc::vec::Vec::new()); }
+        (*REPLIES.get()).as_mut().unwrap()
+    }
+}
+
+/// Register an Endpoint object at `base` (its untyped memory address).
+pub fn endpoint_register(base: u64) -> bool {
+    if base == 0 { return false; }
+    let v = endpoints();
+    if v.contains(&base) { return true; }
+    if v.try_reserve(1).is_err() { return false; }
+    v.push(base);
+    true
+}
+/// Remove an Endpoint object from the registry.
+pub fn endpoint_unregister(base: u64) -> bool {
+    let v = endpoints();
+    if let Some(pos) = v.iter().position(|&b| b == base) { v.swap_remove(pos); return true; }
+    false
+}
+/// Index of the live Endpoint at `base` (used by task queue links).
+pub fn endpoint_index(base: u64) -> Option<usize> {
+    let v = endpoints();
+    v.iter().position(|&b| b == base)
+}
+/// True when `base` is a live Endpoint object.
+#[inline]
+pub fn endpoint_is_live(base: u64) -> bool {
+    endpoints().contains(&base)
+}
+/// Endpoint base by registry index.
+pub fn endpoint_base_at(i: usize) -> Option<u64> {
+    endpoints().get(i).copied()
+}
+
+/// Register a Reply object at `base`.
+pub fn reply_register(base: u64) -> bool {
+    if base == 0 { return false; }
+    let v = replies();
+    if v.contains(&base) { return true; }
+    if v.try_reserve(1).is_err() { return false; }
+    v.push(base);
+    true
+}
+/// Remove a Reply object from the registry.
+pub fn reply_unregister(base: u64) -> bool {
+    let v = replies();
+    if let Some(pos) = v.iter().position(|&b| b == base) { v.swap_remove(pos); return true; }
+    false
+}
+/// True when `base` is a live Reply object.
+#[inline]
+pub fn reply_is_live(base: u64) -> bool {
+    replies().contains(&base)
+}
+/// Iterate every live Reply base.
+pub fn reply_for_each(mut f: impl FnMut(u64)) {
+    let v = replies();
+    for &b in v.iter() { f(b); }
+}
+
+// ---- Kernel-global PageTable table (seL4: a PageTable object is the 4 KiB
+// page-table page itself; the cap carries the level and mapping info, and the
+// kernel keeps the live table registry keyed by page address for ownership
+// checks and teardown) ----
+
+#[derive(Clone, Copy)]
+struct PageTableReg {
+    pa: u64,
+    level: u64,
+    borrowed: bool,
+    freeable: bool,
+}
+
+static PAGETABLES: SyncCell<Option<alloc::vec::Vec<PageTableReg>>> = SyncCell::new(None);
+
+fn pagetables() -> &'static mut alloc::vec::Vec<PageTableReg> {
+    unsafe {
+        if (*PAGETABLES.get()).is_none() { *PAGETABLES.get() = Some(alloc::vec::Vec::new()); }
+        (*PAGETABLES.get()).as_mut().unwrap()
+    }
+}
+
+/// Register a PageTable object at page `pa` with `level`; `borrowed` marks a
+/// VSpace-owned table page, `freeable` a PMM-allocated kernel table.
+pub fn pagetable_register(pa: u64, level: u64, borrowed: bool, freeable: bool) -> bool {
+    if pa == 0 || level > 3 { return false; }
+    let v = pagetables();
+    for r in v.iter_mut() {
+        if r.pa == pa {
+            r.level = level; r.borrowed = borrowed; r.freeable = freeable;
+            return true;
+        }
+    }
+    if v.try_reserve(1).is_err() { return false; }
+    v.push(PageTableReg { pa, level, borrowed, freeable });
+    true
+}
+/// Remove a PageTable object from the registry.
+pub fn pagetable_unregister(pa: u64) -> Option<(u64, bool, bool)> {
+    let v = pagetables();
+    if let Some(pos) = v.iter().position(|r| r.pa == pa) {
+        let r = v.swap_remove(pos);
+        return Some((r.level, r.borrowed, r.freeable));
+    }
+    None
+}
+/// `(level, borrowed)` of the live PageTable at `pa`.
+pub fn pagetable_lookup(pa: u64) -> Option<(u64, bool)> {
+    let v = pagetables();
+    for r in v.iter() {
+        if r.pa == pa { return Some((r.level, r.borrowed)); }
+    }
+    None
+}
+/// True when `pa` is a live PageTable object.
+pub fn pagetable_is_live(pa: u64) -> bool {
+    pagetable_lookup(pa).is_some()
+}
+/// True when `pa` is a live PageTable object carved from untyped memory
+/// (so a VSpace teardown must not free the page to the PMM).
+pub fn pagetable_is_untyped_page_raw(pa: u64) -> bool {
+    if pa == 0 { return false; }
+    let v = pagetables();
+    for r in v.iter() {
+        if r.pa == pa { return !r.borrowed && !r.freeable && !pmm::in_kernel_meta(pa); }
+    }
+    false
+}
+/// Iterate every live PageTable `(pa, level, borrowed)`.
+pub fn pagetable_for_each(mut f: impl FnMut(u64, u64, bool)) {
+    let v = pagetables();
+    for r in v.iter() { f(r.pa, r.level, r.borrowed); }
 }
 
 /// seL4 `from_untyped` is not stored: an object's untyped ownership is
@@ -763,12 +1027,11 @@ pub(crate) fn pagetable_borrowed_id(e: &Entry) -> bool {
 /// new PMM page). `from_untyped` marks kernel-owned boot memory that must not
 /// be returned to the PMM on destroy. Avoids the PMM page leak of calling
 /// `create(Frame)` and overwriting `e.frame` (A43/A44/B6).
-pub fn create_frame_at(pa: u64, size: u64, _from_untyped: bool) -> Option<u64> {
+pub fn create_frame_at(pa: u64, size: u64, pmm_owned: bool) -> Option<u64> {
     let _bkl = crate::sync::BKL.lock();
-    alloc_slot(ObjType::Frame, |e| {
-        e.frame = pa;
-        e.mmio_len = size;
-    })
+    if pa == 0 || size == 0 { return None; }
+    if !frame_register(pa, size, false, pmm_owned) { return None; }
+    Some(pa)
 }
 
 /// Create a new object of `ty`; returns its object id.
@@ -777,9 +1040,8 @@ pub fn create(ty: ObjType) -> Option<u64> {
         ObjType::Frame => {
             let f = pmm::alloc_frame()?;
             unsafe { core::ptr::write_bytes(f as *mut u8, 0, pmm::FRAME_SIZE) };
-            let id = alloc_slot(ObjType::Frame, |e| { e.frame = f; e.mmio_len = 4096; });
-            if id.is_none() { pmm::free_frame(f); }
-            id
+            if !frame_register(f, 4096, false, true) { pmm::free_frame(f); return None; }
+            Some(f)
         }
         ObjType::VSpace => {
             let root = crate::arch::new_kernel_space();
@@ -810,9 +1072,8 @@ pub fn create(ty: ObjType) -> Option<u64> {
         }
         ObjType::PageTable => {
             let frame = crate::pagetable::alloc_table_frame()?;
-            let id = alloc_slot(ObjType::PageTable, |e| { e.frame = frame; e.mmio_len = 3; });
-            if id.is_none() { pmm::free_frame(frame); }
-            id
+            if !pagetable_register(frame, 3, false, true) { pmm::free_frame(frame); return None; }
+            Some(frame)
         }
         ObjType::CNode => {
             let id = alloc_slot(ObjType::CNode, |e| { e.mmio_len = crate::abi::ROOT_CNODE_SIZE_BITS as u64; })?;
@@ -901,23 +1162,15 @@ pub fn create_full(ty: ObjType, _mmio_base: u64, _mmio_len: u64) -> Option<u64> 
     alloc_slot(ty, |_| {})
 }
 
-pub fn endpoint_index(id: u64) -> Option<usize> {
-    match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Endpoint => Some(i),
-        _ => None,
-    }
-}
-
 /// seL4 `endpoint_t`: an endpoint's send/receive wait queues live in the
-/// endpoint object's own untyped memory at `Entry.frame` (16 bytes, zeroed on
-/// retype => empty queues). Kernel-created endpoints without untyped backing
-/// fall back to the Entry copy.
+/// endpoint object's own untyped memory at the object base (16 bytes, zeroed
+/// on retype => empty queues).
 static EMPTY_EP: SyncCell<crate::sched::Endpoint> = SyncCell::new(crate::sched::Endpoint::new());
 
 /// seL4 `endpoint_t` lives in the endpoint object's own untyped memory.
-pub(crate) fn ep_queue_mut(e: &mut Entry) -> &'static mut crate::sched::Endpoint {
-    if e.ty == ObjType::Endpoint && e.frame != 0 {
-        unsafe { &mut *(e.frame as *mut crate::sched::Endpoint) }
+pub(crate) fn ep_queue_at(base: u64) -> &'static mut crate::sched::Endpoint {
+    if base != 0 {
+        unsafe { &mut *(base as *mut crate::sched::Endpoint) }
     } else {
         unsafe { &mut *EMPTY_EP.get() }
     }
@@ -1009,17 +1262,13 @@ pub fn init_sched_context_memory(base: u64, size_bits: u32) {
 }
 
 /// seL4 `reply_t` (32 bytes = 1 << REPLY_BITS): reply state lives in the
-/// reply object's own untyped memory at `Entry.frame` (zeroed on retype, then
-/// `to = -1` is written by `init_reply_object_memory`). Falls back to the
-/// Entry copy when the object has no untyped backing.
+/// reply object's own untyped memory at the object base.
 static EMPTY_REPLY: SyncCell<ReplyState> = SyncCell::new(ReplyState::new());
 
 /// seL4 `reply_t` lives in the reply object's own untyped memory.
-pub(crate) fn reply_state_mut(e: &mut Entry) -> &'static mut ReplyState {
-    if e.ty == ObjType::Reply && e.frame != 0
-        && e.mmio_len >= core::mem::size_of::<ReplyState>() as u64
-    {
-        unsafe { &mut *(e.frame as *mut ReplyState) }
+pub(crate) fn reply_state_at(base: u64) -> &'static mut ReplyState {
+    if base != 0 {
+        unsafe { &mut *(base as *mut ReplyState) }
     } else {
         unsafe { &mut *EMPTY_REPLY.get() }
     }
@@ -1039,51 +1288,34 @@ const _: () = assert!(core::mem::size_of::<NtfnState>()
     <= (1usize << crate::abi::NOTIFICATION_BITS));
 
 pub fn endpoint_queue(id: u64) -> Option<&'static mut crate::sched::Endpoint> {
-    match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Endpoint =>
-            Some(ep_queue_mut(&mut (*objs())[i])),
-        _ => None,
-    }
+    if endpoint_is_live(id) { Some(ep_queue_at(id)) } else { None }
 }
 
 pub fn endpoint_queue_by_index(i: usize) -> Option<&'static mut crate::sched::Endpoint> {
-    if i >= objs().len() { return None; }
-    if !(*objs())[i].live || (*objs())[i].ty != ObjType::Endpoint { return None; }
-    Some(ep_queue_mut(&mut (*objs())[i]))
+    endpoint_base_at(i).map(ep_queue_at)
 }
 
 pub fn reply_obj_set(id: u64, caller: i32, _seq: u64) -> bool {
-    match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply => {
-            reply_state_mut(&mut (*objs())[i]).set_to(caller);
-            true
-        }
-        _ => false,
-    }
+    if reply_is_live(id) {
+        reply_state_at(id).set_to(caller);
+        true
+    } else { false }
 }
 
 /// seL4 MCS `reply_tcb.replyCanGrant`: set when the call is linked.
 pub fn reply_obj_set_grant(id: u64, can_grant: bool) {
-    if let Some(i) = idx(id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply {
-            reply_state_mut(&mut (*objs())[i]).set_can_grant(can_grant);
-        }
+    if reply_is_live(id) {
+        reply_state_at(id).set_can_grant(can_grant);
     }
 }
 pub fn reply_obj_can_grant(id: u64) -> bool {
-    match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply => reply_state_mut(&mut (*objs())[i]).can_grant(),
-        _ => false,
-    }
+    reply_is_live(id) && reply_state_at(id).can_grant()
 }
 
 pub fn reply_obj_info(id: u64) -> Option<(i32, u64)> {
-    match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Reply && reply_state_mut(&mut (*objs())[i]).to() >= 0 => {
-            Some((reply_state_mut(&mut (*objs())[i]).to(), 0))
-        }
-        _ => None,
-    }
+    if reply_is_live(id) && reply_state_at(id).to() >= 0 {
+        Some((reply_state_at(id).to(), 0))
+    } else { None }
 }
 
 pub fn object_count() -> usize { objs().len() }
@@ -1100,6 +1332,9 @@ pub(crate) fn idx(id: u64) -> Option<usize> {
 /// addresses; easyos resolves the object's backing extent instead).
 pub fn object_extent(id: u64) -> Option<(u64, u64)> {
     if let Some((base, size, _)) = untyped_lookup(id) { return Some((base, size)); }
+    if let Some((base, size, _)) = frame_lookup(id) { return Some((base, size)); }
+    if pagetable_is_live(id) { return Some((id, 4096)); }
+    if asid_pool_is_live(id) { return Some((id, 1u64 << crate::abi::ASID_POOL_BITS)); }
     let i = idx(id)?;
     let e = &(*objs())[i];
     if !e.live { return None; }
@@ -1137,20 +1372,20 @@ pub fn frame_is_owned(frame: u64) -> bool {
             if f >= b && f < b.saturating_add(r.size) { return true; }
         }
     }
+    {
+        let v = frames();
+        for r in v.iter() {
+            if r.device { continue; }
+            let b = r.base & !0xfff;
+            if f >= b && f < b.saturating_add(r.size) { return true; }
+        }
+    }
     for i in 0..objs().len() {
         let e = &(*objs())[i];
         if !e.live || e.frame == 0 || e.device { continue; }
-        match e.ty {
-            ObjType::Frame => {
-                let sz = if e.mmio_len != 0 { e.mmio_len } else { FRAME_SIZE_SMALL };
-                let b = e.frame & !0xfff;
-                if f >= b && f < b.saturating_add(sz) { return true; }
-            }
-            ObjType::Untyped => {
-                let b = e.frame & !0xfff;
-                if e.mmio_len != 0 && f >= b && f < b.saturating_add(e.mmio_len) { return true; }
-            }
-            _ => {}
+        if e.ty == ObjType::Untyped {
+            let b = e.frame & !0xfff;
+            if e.mmio_len != 0 && f >= b && f < b.saturating_add(e.mmio_len) { return true; }
         }
     }
     false
@@ -1175,11 +1410,9 @@ pub fn in_any_untyped(addr: u64) -> bool {
 pub fn is_device_frame(frame: u64) -> bool {
     let f = frame & !0xfff;
     if untyped_device_contains(f) { return true; }
-    for i in 0..objs().len() {
-        let e = &(*objs())[i];
-        if !e.live { continue; }
-        if e.ty == ObjType::Frame && e.device && (e.frame & !0xfff) == f { return true; }
-        if e.ty == ObjType::Untyped && e.device && f >= e.frame && f < e.frame + e.mmio_len { return true; }
+    let v = frames();
+    for r in v.iter() {
+        if r.device && (r.base & !0xfff) == f { return true; }
     }
     false
 }
@@ -1199,35 +1432,27 @@ pub fn frame_in_ranges(ranges: &[(u64, u64)], frame: u64) -> bool {
 /// seL4 `reply_push`: link a newly created reply `new` behind `prev` in the
 /// call chain (prev.replyNext = new; new.replyPrev = prev).
 pub fn reply_chain_push(prev: u64, new: u64) -> bool {
-    let (mi, ni) = match (idx(prev), idx(new)) { (Some(a), Some(b)) => (a, b), _ => return false };
-    if !(*objs())[mi].live || (*objs())[mi].ty != ObjType::Reply { return false; }
-    if !(*objs())[ni].live || (*objs())[ni].ty != ObjType::Reply { return false; }
-    reply_state_mut(&mut (*objs())[mi]).next = new;
-    reply_state_mut(&mut (*objs())[ni]).prev = prev;
+    if !reply_is_live(prev) || !reply_is_live(new) { return false; }
+    reply_state_at(prev).next = new;
+    reply_state_at(new).prev = prev;
     true
 }
 
 /// seL4 `break_reply_chain_at`: unlink a reply from its neighbours.
 pub fn reply_chain_break(id: u64) {
-    let i = match idx(id) { Some(i) => i, None => return };
-    if !(*objs())[i].live || (*objs())[i].ty != ObjType::Reply { return; }
-    let prev = reply_state_mut(&mut (*objs())[i]).prev;
-    let next = reply_state_mut(&mut (*objs())[i]).next;
-    if prev != 0 {
-        if let Some(pi) = idx(prev) { if (*objs())[pi].live && (*objs())[pi].ty == ObjType::Reply { reply_state_mut(&mut (*objs())[pi]).next = 0; } }
-    }
-    if next != 0 {
-        if let Some(ni) = idx(next) { if (*objs())[ni].live && (*objs())[ni].ty == ObjType::Reply { reply_state_mut(&mut (*objs())[ni]).prev = 0; } }
-    }
-    reply_state_mut(&mut (*objs())[i]).prev = 0;
-    reply_state_mut(&mut (*objs())[i]).next = 0;
+    if !reply_is_live(id) { return; }
+    let prev = reply_state_at(id).prev;
+    let next = reply_state_at(id).next;
+    if prev != 0 && reply_is_live(prev) { reply_state_at(prev).next = 0; }
+    if next != 0 && reply_is_live(next) { reply_state_at(next).prev = 0; }
+    reply_state_at(id).prev = 0;
+    reply_state_at(id).next = 0;
 }
 
 /// seL4 `reply_pop`: remove the head reply of a chain and return the next link.
 pub fn reply_chain_pop(id: u64) -> u64 {
-    let i = match idx(id) { Some(i) => i, None => return 0 };
-    if !(*objs())[i].live || (*objs())[i].ty != ObjType::Reply { return 0; }
-    let next = reply_state_mut(&mut (*objs())[i]).next;
+    if !reply_is_live(id) { return 0; }
+    let next = reply_state_at(id).next;
     reply_chain_break(id);
     next
 }

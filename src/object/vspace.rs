@@ -334,19 +334,7 @@ pub fn vspace_unmap_range(vspace_id: u64, vaddr: u64, count: u64) -> u64 {
 
 /// Find the Frame object id backed by physical page `phys` (if any).
 pub fn frame_id_by_phys(phys: u64) -> Option<u64> {
-    let f = phys & !0xfff;
-     {
-        for i in 0..objs().len() {
-            let e = &(*objs())[i];
-            if e.live && e.ty == ObjType::Frame && e.frame != 0 {
-                let sz = if e.mmio_len == 0 { FRAME_SIZE_SMALL } else { e.mmio_len };
-                if f >= e.frame && f < e.frame + sz {
-                    return Some(crate::object::obj_id_at(i));
-                }
-            }
-        }
-    }
-    None
+    crate::object::frame_lookup_phys(phys).map(|(base, _)| base)
 }
 
 /// Change permissions of the page at `vaddr` in the VSpace.

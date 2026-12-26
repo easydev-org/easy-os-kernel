@@ -175,6 +175,41 @@ pub fn slot_cap_long_running_delete(cap: &crate::cap::Cap) -> bool {
 /// capability referencing it. Returns the number of capabilities revoked.
 pub fn destroy(id: u64) -> usize {
     let _bkl = crate::sync::BKL.lock();
+    // Frame objects have no Entry-pool record: their id is the physical page
+    // base and their size/device flag live in the kernel-global Frame table.
+    if crate::object::endpoint_unregister(id) {
+        crate::sched::abort_endpoint_waiters(ep_queue_at(id));
+        return crate::sched::revoke_object_everywhere(id);
+    }
+    if crate::object::reply_unregister(id) {
+        let target = reply_state_at(id).to();
+        if target >= 0 && (target as usize) < crate::sched::task_count() {
+            crate::sched::cancel_reply_target(target as usize, id);
+        }
+        return crate::sched::revoke_object_everywhere(id);
+    }
+    if let Some(freeable) = crate::object::asid_pool_unregister_obj(id) {
+        // seL4 deleteASIDPool: clear the ASID table slot and free kernel pages.
+        crate::object::asid_pool_clear_slot(id);
+        if freeable { pmm::free_meta_or_frame(id); }
+        return crate::sched::revoke_object_everywhere(id);
+    }
+    if let Some((_level, borrowed, freeable)) = crate::object::pagetable_unregister(id) {
+        if !borrowed && freeable { pmm::free_meta_or_frame(id); }
+        return crate::sched::revoke_object_everywhere(id);
+    }
+    if let Some((size, device, freeable)) = crate::object::frame_unregister(id) {
+        let pages = core::cmp::max(1, (size / pmm::FRAME_SIZE as u64) as usize);
+        for p in 0..pages {
+            crate::sched::unmap_frame_everywhere(id + (p * pmm::FRAME_SIZE) as u64);
+        }
+        if freeable && !device {
+            for p in 0..pages {
+                pmm::free_frame(id + (p * pmm::FRAME_SIZE) as u64);
+            }
+        }
+        return crate::sched::revoke_object_everywhere(id);
+    }
     let i = match idx(id) { Some(i) => i, None => return 0 };
     let (frame, ty, region_len, from_untyped, vspace_root, _dead_refs, dead_fsize, is_dev) = {
         if !(*objs())[i].live { return 0; }
@@ -355,20 +390,8 @@ pub fn destroy(id: u64) -> usize {
                 if tk.bound_ntfn == id { tk.bound_ntfn = 0; }
             }
         }
-        if t == ObjType::Endpoint {
-            // Wait queues are embedded in the object entry itself.
-            crate::sched::abort_endpoint_waiters(ep_queue_mut(&mut (*objs())[i]));
-        }
-        if t == ObjType::Reply {
-            let target = reply_state_mut(&mut (*objs())[i]).to();
-            if target >= 0 && (target as usize) < crate::sched::task_count() {
-                crate::sched::cancel_reply_target(target as usize, id);
-            }
-        }
-        if t != ObjType::PageTable { free_obj_slot(i); }
-        if t != ObjType::PageTable {
-            (*objs())[i].frame = 0;
-        }
+        free_obj_slot(i);
+        (*objs())[i].frame = 0;
         (f, t, rl, fu, vr, dr, dfs, is_dev)
     };
     // seL4 finaliseCap: a TCB embedded slot holding a cap to the object being
@@ -385,25 +408,6 @@ pub fn destroy(id: u64) -> usize {
                 }
             }
         }
-    }
-    if ty == ObjType::PageTable {
-        // seL4 Arch_finaliseCap(page_table): the mapping is detached from the
-        // parent VSpace when the final capability is finalised (finalise_cap,
-        // using the capability's mappedASID/mappedAddress). Here only release
-        // the backing page. The page is either the object's untyped memory
-        // (explicit PageTable) or borrowed from a VSpace (so free_user_space
-        // frees it), never an independent PMM allocation.
-        if frame != 0 && from_untyped {
-            clear_untyped_bits_for(frame, 1);
-        }
-        if frame != 0 && !from_untyped && !pagetable_borrowed(id) {
-            // Kernel-created PageTable outside an untyped (boot setup): release
-            // the PMM metadata frame.
-            pmm::free_meta_or_frame(frame);
-        }
-        (*objs())[i].frame = 0;
-        free_obj_slot(i);
-        return crate::sched::revoke_object_everywhere(id);
     }
     if vspace_root != 0 {
         // Flush/stall remote cores still running this address space BEFORE
