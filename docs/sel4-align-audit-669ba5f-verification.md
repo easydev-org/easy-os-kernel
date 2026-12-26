@@ -1088,3 +1088,11 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   again after a refill period elapses.
 - Verified: ktest x86_64 KVM 554/0, aarch64 TCG 450/0, riscv64 TCG 448/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
+
+## Update: aarch64 SysDebugSendIPI (2026-12-26, 6aec4489)
+
+- Implemented `SYS_DEBUG_SEND_IPI` (seL4 `handle_SysDebugSendIPI`): on
+  aarch64 `capRegister` = target CPU, `msgInfoRegister` = SGI 0..15; out of
+  range halts as seL4; other architectures halt ("not supported").
+- Verified: ktest x86_64 KVM 554/0, aarch64 TCG 450/0, riscv64 TCG 448/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`.
