@@ -172,10 +172,12 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   `1 << seL4_SlotBits`; CNode slot arrays live in the CNode's untyped memory
   (`2^(radix+SlotBits)` bytes, compile-time asserted) and TCB embedded
   CNode slots + kernel state (`TcbObjectState` right after `cte_t[16]`)
-  live in the TCB's untyped memory. The TCB object is authoritative for the
-  thread fields (regs/TLS/FPU/space/entry/stack/prio/mcp/domain/flags/
-  fault/lookup-fault/bound_ntfn/SC/tid/vcpu/ept, IPC blocking/call state and
-  seL4 `tcbState`); the scheduler `Task` is a mirror cache. Object ids are
+  live in the TCB's untyped memory. No standalone scheduler `Task`
+  allocation exists: every thread's `tcb_t` is the TCB object's in-memory
+  state (tid 0 and detached slots map to static read-only Task state). The
+  TCB object is authoritative for the thread fields (regs/TLS/FPU/space/
+  entry/stack/prio/mcp/domain/flags/fault/lookup-fault/bound_ntfn/SC/tid/
+  vcpu/ept, IPC blocking/call state and seL4 `tcbState`). Object ids are
   the identity-mapped `Entry` addresses (seL4 object-pointer model) with an
   O(1) page-frame -> slab map. CNode/CNode refill/revoke follow seL4's
   MDB list (`cteInsert`, `cteMove`, `cteSwap`, `emptySlot`, `isMDBParentOf`,
