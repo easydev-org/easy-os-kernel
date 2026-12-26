@@ -242,9 +242,29 @@ pub fn vgic_maintenance_idx() -> (u64, bool) {
             | core::ptr::read_volatile((GICH + 0x024) as *const u32)
     };
     for i in 0..VCPU_NUM_LR {
-        if eisr & (1u32 << i) != 0 { return (i as u64, true); }
+        if eisr & (1u32 << i) != 0 {
+            // seL4 VGICMaintenance: clear the LR's EOIIRQEN bit (bit 19) so
+            // the guest can inject the next interrupt into this LR.
+            let lr_off = GICH + 0x100 + i * 4;
+            let lr = unsafe { core::ptr::read_volatile(lr_off as *const u32) };
+            let lr2 = lr & !(1u32 << 19);
+            unsafe { core::ptr::write_volatile(lr_off as *mut u32, lr2); }
+            // Sync the shadow LR used by decodeVCPUInjectIRQ.
+            if let Some(v) = vcpu_from_cur() {
+                v.lr[i] = lr2 as u64;
+            }
+            return (i as u64, true);
+        }
     }
     (0, false)
+}
+
+/// Current core's active VCPU (if any), for shadow sync from IRQ context.
+fn vcpu_from_cur() -> Option<&'static mut Vcpu> {
+    let c = crate::smp::this_cpu() & 7;
+    let id = unsafe { (*VCPU_CUR.get())[c] };
+    if id == 0 { return None; }
+    vcpu(id)
 }
 
 /// seL4 `handleVCPUFault`: classify an aarch64 EL2 exit from the guest.

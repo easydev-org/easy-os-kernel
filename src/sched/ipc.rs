@@ -661,15 +661,19 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
         if let Some((caller, _)) = crate::object::reply_obj_info(reply_obj) {
             if caller >= 0 && caller as usize != thread {
                 let c = caller as usize;
-                if valid_tid(c) && task_ref(c).state == ST_BLOCKED && task_ref(c).blk_kind == BLK_REPLY {
-                    // seL4 cancelIPC(reply_tcb): unlink the reply and leave the
-                    // thread Inactive (it can be restarted), never destroy it.
+                // seL4 cancelIPC(reply_tcb): the reply object may be owned by a
+                // caller BlockedOnReply (Call) or by a callee BlockedOnReceive
+                // (replyTCB set when that receive blocked). Cancel either.
+                let blocked = valid_tid(c) && task_ref(c).state == ST_BLOCKED
+                    && matches!(task_ref(c).blk_kind, BLK_REPLY | BLK_RECV);
+                if blocked {
                     let _l = crate::sync::sched_lock();
                     let t = task_mut(c);
                     if t.pending_reply_obj == reply_obj {
                         crate::object::reply_obj_set(reply_obj, -1, 0);
                         t.pending_reply_obj = 0;
                     }
+                    if t.blk_kind == BLK_RECV { dequeue_from_eps(c); }
                     t.blk_kind = BLK_NONE;
                     t.state = ST_INACTIVE;
                     let _ = return_donated_sc_locked(c);
