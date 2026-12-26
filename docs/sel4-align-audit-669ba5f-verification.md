@@ -874,11 +874,10 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
 - Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
   (`unused import: crate::pmm` in vspace.rs).
-- Remaining known deviations: x86 VMM nested-KVM MSR heuristics (documented
-  design choice instead of VM-entry/exit MSR load lists), aarch64 VCPU fault
-  types (VGICMaintenance/VCPUFault/VPPIEvent) not yet delivered to a fault
-  endpoint, `SYS_DEBUG_SNAPSHOT` no-op, IOMMU platform path and device-unmap
-  scope (documented in `docs/sel4-align.md`).
+- Remaining known deviations: aarch64 VCPU fault types
+  (VGICMaintenance/VCPUFault/VPPIEvent) not yet delivered to a fault endpoint,
+  `SYS_DEBUG_SNAPSHOT` no-op, IOMMU platform path and device-unmap scope
+  (documented in `docs/sel4-align.md`).
 
 ## Update: VCPU faults, Frame finalisation, DebugSnapshot (2026-12-26, 8d2f23bd)
 
@@ -901,5 +900,23 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
 - `SYS_DEBUG_SNAPSHOT` is no longer a no-op: it prints the kernel object
   table and per-TCB capability map in seL4 capDL text format
   (`[capdl] arch ... objects { } caps { }`).
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`.
+
+## Update: x86 VMM MSR switching aligned with seL4 (2026-12-26)
+
+- Neither seL4 nor easyos uses VMCS MSR load/store lists; seL4
+  `vcpu_restore_guest_msrs` manually `wrmsr`s guest STAR/LSTAR/CSTAR/FMASK,
+  `vcpu_restore_host_msrs` restores the host via `init_syscall_msrs()`, and
+  GS/FS/KERNEL_GS are saved/restored manually.
+- easyos `vmm::run()` now does the same: unconditional guest
+  `STAR/LSTAR/CSTAR/FMASK` and `KERNEL_GS_BASE` writes before entry (no
+  `!= 0` / `guest_kernel_gs_seen` guards), host syscall MSRs restored with
+  fixed constants via `cpu::restore_host_syscall_msrs()` (seL4
+  `vcpu_restore_host_msrs`), host GS/FS base refreshed from the current
+  core on each entry, guest GS/FS/KERNEL_GS shadows kept coherent with the
+  VMCS (seL4 `syscall_registers` analogue). EFER.LMA/IA32E reconciliation
+  removed from the kernel (VMM policy); VMM `WriteVMCS` updates guest
+  GS/FS shadows. `VCPU WriteMSR/ReadMSR` ABI unchanged.
 - Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`.
