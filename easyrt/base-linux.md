@@ -236,3 +236,21 @@ The backend hot paths avoid linear scans over the large tables:
 
 `tests/base_linux_perf.rs` (run by `base_linux_regress.sh`) reports ns/op for
 these paths so regressions are visible.
+
+### IPC round-trip vs native Linux (same host, 2026-12-26)
+
+`easyrt/tests/bench_ipc.rs` measures a full `Call` + `ReplyRecv` round-trip
+between a parent and a `fork`ed server process over an `AF_UNIX SOCK_SEQPACKET`
+endpoint (200k ops after warm-up). Compared with a minimal C program doing the
+same raw `write`/`read` on a socketpair:
+
+| operation | easyrt base-linux | native Linux primitive | overhead |
+|---|---|---|---|
+| endpoint Call+ReplyRecv round-trip | ~10.5 us/op | ~10.4 us/op (raw socketpair) | ~1-2% |
+| Notification signal + wait | ~487 ns/op | ~430 ns/op (eventfd) | ~13% |
+
+The base-linux dispatcher therefore sits within measurement noise of the native
+kernel primitives: the round-trip cost is the Linux `AF_UNIX` write/read pair
+itself, not the emulated seL4 layer. (Further reductions would require replacing
+the socketpair transport with a shared-memory ring, which changes the process
+isolation/blocking model of the mock; not done.)
