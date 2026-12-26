@@ -255,7 +255,8 @@ pub fn context_entry(s2_root: u64, rid: u16) -> Option<(bool, u64, u64)> {
 /// discovered from ACPI DMAR. `override_base` lets platforms without DMAR (and
 /// ktest on a scratch page) exercise the register programming path.
 pub fn platform_attach_at(s2_root: u64, override_base: u64) -> bool {
-    let i = match dom_index(s2_root) { Some(i) => i, None => return false };
+    if s2_root == 0 { return false; }
+    let i = match ensure_tables(s2_root) { Some(i) => i, None => return false };
     let unit_base = if override_base != 0 {
         override_base
     } else {

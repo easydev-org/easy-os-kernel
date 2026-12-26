@@ -121,9 +121,13 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   completes the source).
 - Virtualization / IOMMU / cache maintenance: VT-x VMXON is per-core with
   reference counting; EPT memory type from VMAttributes; VT-d-style I/O page
-  tables; aarch64 `ARMVSpaceClean/Invalidate` resolve the VA and operate on
-  the mapped frame's physical address (silent no-op when unmapped, RangeError
-  when crossing a 4 KiB page). Stage-2 TLB is flushed on map/unmap/destroy.
+  tables (the boot IOMMU domain programs the DMAR remapping unit at boot via
+  `platform_attach_at`, seL4 `vtd_init`); aarch64 `ARMVSpaceClean/Invalidate`
+  resolve the VA and operate on the mapped frame's physical address (silent
+  no-op when unmapped, RangeError when crossing a 4 KiB page). Stage-2 TLB is
+  flushed on map/unmap/destroy. aarch64 `VPPIEvent` masks the virtual timer
+  PPI (27) and records `vppi_masked`; `VCPU_AckVPPI` clears it and unmasks
+  the GIC line (GICv3 redistributor for PPIs, seL4 `maskInterrupt`).
 
 ### Remaining known defects (to align with seL4)
 - Explicit PageTable model implemented on all three architectures: ring-3

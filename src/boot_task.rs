@@ -117,6 +117,10 @@ pub fn grant_root_caps(t: usize) -> bool {
     {
         if crate::acpi::dmar_count() > 0 {
             if let Some(io) = object::create_iospace() {
+                // seL4 vtd_init: program the remapping unit(s) with the domain's
+                // VT-d root table and enable translation at boot (all DRHUs in
+                // seL4; easyos programs the first DMAR unit).
+                let _ = crate::vmm::iommu_platform_attach_at(io, 0);
                 let _ = crate::sched::give_cap_at(t, CAP_IO_SPACE, ObjKind::IOSpace(io), Rights::ALL, 0);
             }
         }

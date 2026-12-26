@@ -119,16 +119,25 @@ pub fn gic_init() {
 }
 
 /// seL4 `maskInterrupt(mask, irq)`: mask/unmask an SPI via GICD_ICENABLER /
-/// GICD_ISENABLER (PPIs/SGIs use the per-core redistributor/SGI path, not
-/// used for device IRQs here).
+/// GICD_ISENABLER, or an SGI/PPI via GICR_SGI_BASE (GICv3) / GICD_ICENABLER0
+/// (GICv2), matching seL4 gic_v3.h `gic_enable_clr/set` and gic_v2.h
+/// `dist_enable_clr/set`.
 pub fn gic_mask(irq: u32, mask: bool) -> bool {
-    if irq < 32 || irq > 1019 { return false; }
+    if irq > 1019 { return false; }
     unsafe {
-        let w = |off: usize, v: u32| core::ptr::write_volatile((GICD + off) as *mut u32, v);
-        let reg = 0x100 + (irq as usize / 32) * 4;
+        let word = (irq as usize / 32) * 4;
         let bit = 1u32 << (irq % 32);
-        if mask { w(0x180 + (irq as usize / 32) * 4, bit); } else { w(reg, bit); }
-        gicd_wait_rwp();
+        if irq < 32 && gic_v3() {
+            // GICv3: SGIs/PPIs live in this CPU's redistributor.
+            let sgi = GICR + 0x10000;
+            let off = if mask { 0x180 } else { 0x100 };
+            core::ptr::write_volatile((sgi + off) as *mut u32, bit);
+            core::arch::asm!("dsb sy", "isb");
+        } else {
+            let w = |off: usize, v: u32| core::ptr::write_volatile((GICD + off) as *mut u32, v);
+            if mask { w(0x180 + word, bit); } else { w(0x100 + word, bit); }
+            gicd_wait_rwp();
+        }
     }
     true
 }

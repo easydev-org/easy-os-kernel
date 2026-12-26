@@ -270,8 +270,18 @@ pub fn exit_fault(esr: u64, far: u64) -> crate::object::FaultInfo {
     }
 }
 
+/// seL4 `VPPIEvent()`: on delivery of a virtual PPI event (virtual timer PPI
+/// 27), mask the interrupt in the GIC and record it in `vppi_masked` until
+/// the VMM calls `VCPU_AckVPPI`.
+pub fn mask_vppi_event(id: u64, irq: u64) {
+    if irq != 27 { return; }
+    let _ = crate::arch::aarch64::timer::gic_mask(irq as u32, true);
+    if let Some(v) = vcpu(id) { v.vppi_masked |= 1u64 << 0; }
+}
+
 /// seL4 `decodeVCPUAckVPPI`: clear the masked-vPPI bit for `irq` (only the
-/// virtual timer PPI 27 is a valid VPPI event on the reference ARM platform).
+/// virtual timer PPI 27 is a valid VPPI event on the reference ARM platform)
+/// and unmask the interrupt, matching `invokeVCPUAckVPPI`.
 pub fn ack_vppi(id: u64, irq: u64) -> Result<(), u64> {
     // seL4 decodeVCPUAckVPPI: Arch_checkIRQ(irq) first (maxIRQ 159 on
     // qemu-arm-virt), then irqVPPIEventIndex(irq): only the virtual timer PPI
@@ -286,6 +296,7 @@ pub fn ack_vppi(id: u64, irq: u64) -> Result<(), u64> {
         return Err(crate::abi::SE_INVALID_ARGUMENT);
     }
     v.vppi_masked &= !(1u64 << 0);
+    let _ = crate::arch::aarch64::timer::gic_mask(irq as u32, false);
     Ok(())
 }
 

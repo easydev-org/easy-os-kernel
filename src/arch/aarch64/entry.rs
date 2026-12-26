@@ -390,6 +390,13 @@ fn irq_handler_arm_inner(f: &mut TrapFrame) -> *mut TrapFrame {
         let has_vcpu = tid != 0 && crate::sched::task_ref(tid).vcpu_obj != 0;
         if has_vcpu {
             {
+                // seL4 VPPIEvent: mask the PPI and record vppi_masked until
+                // the VMM acks it via VCPU_AckVPPI.
+                if intid == 27 {
+                    if let Some(h) = crate::object::vcpu_handle(crate::sched::task_ref(tid).vcpu_obj) {
+                        crate::arch::aarch64::vmm::mask_vppi_event(h, 27);
+                    }
+                }
                 let t = crate::sched::task_mut(tid);
                 t.fault = if intid == 27 {
                     crate::object::FaultInfo {
