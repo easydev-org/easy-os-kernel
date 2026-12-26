@@ -1271,7 +1271,7 @@ pub fn endpoint_queue_by_index(i: usize) -> Option<&'static mut crate::sched::En
     endpoint_base_at(i).map(ep_queue_at)
 }
 
-pub fn reply_obj_set(id: u64, caller: i32, _seq: u64) -> bool {
+pub fn reply_obj_set(id: u64, caller: i32) -> bool {
     if reply_is_live(id) {
         reply_state_at(id).set_to(caller);
         true
@@ -1288,9 +1288,9 @@ pub fn reply_obj_can_grant(id: u64) -> bool {
     reply_is_live(id) && reply_state_at(id).can_grant()
 }
 
-pub fn reply_obj_info(id: u64) -> Option<(i32, u64)> {
+pub fn reply_obj_info(id: u64) -> Option<i32> {
     if reply_is_live(id) && reply_state_at(id).to() >= 0 {
-        Some((reply_state_at(id).to(), 0))
+        Some(reply_state_at(id).to())
     } else { None }
 }
 

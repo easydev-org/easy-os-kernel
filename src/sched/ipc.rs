@@ -51,7 +51,7 @@ pub fn abort_endpoint_waiters(q: &mut Endpoint) {
             if t.state == ST_BLOCKED {
                 if t.pending_reply_obj != 0 {
                     let ro = t.pending_reply_obj;
-                    crate::object::reply_obj_set(ro, -1, 0);
+                    crate::object::reply_obj_set(ro, -1);
                     t.pending_reply_obj = 0;
                 }
                 t.blk_kind = BLK_NONE;
@@ -88,7 +88,7 @@ pub(crate) fn cancel_ipc_locked(tid: usize) {
             // object and set the thread Inactive.
             if t.blk_kind == BLK_RECV && t.pending_reply_obj != 0 {
                 let robj = t.pending_reply_obj;
-                crate::object::reply_obj_set(robj, -1, 0);
+                crate::object::reply_obj_set(robj, -1);
                 t.pending_reply_obj = 0;
             }
             t.blk_kind = BLK_NONE;
@@ -103,7 +103,7 @@ pub(crate) fn cancel_ipc_locked(tid: usize) {
         BLK_REPLY => {
             let robj = t.pending_reply_obj;
             if robj != 0 {
-                crate::object::reply_obj_set(robj, -1, 0);
+                crate::object::reply_obj_set(robj, -1);
                 t.pending_reply_obj = 0;
             }
             t.blk_kind = BLK_NONE;
@@ -451,7 +451,7 @@ pub(crate) fn do_fault_transfer(badge: u64, sender: usize, receiver: usize) {
 
 /// seL4 `doReplyTransfer` for a Reply object.
 pub(crate) fn do_reply_transfer(sender: usize, reply_obj: u64, can_grant: bool) -> Option<usize> {
-    let (caller, _seq) = match crate::object::reply_obj_info(reply_obj) {
+    let caller = match crate::object::reply_obj_info(reply_obj) {
         Some(v) => v,
         None => return None,
     };
@@ -468,7 +468,7 @@ pub(crate) fn do_reply_transfer(sender: usize, reply_obj: u64, can_grant: bool) 
     }
     // Unlink the reply and break its chain (seL4 reply_remove -> reply_pop /
     // break_reply_chain_at).
-    crate::object::reply_obj_set(reply_obj, -1, 0);
+    crate::object::reply_obj_set(reply_obj, -1);
     let _ = crate::object::reply_chain_pop(reply_obj);
     // seL4 doReplyTransfer: a sporadic SC of the woken caller is unblocked
     // before the reply transfer.
@@ -598,10 +598,10 @@ pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
             let sender_fault = task_ref(thread).fault.ty;
             if do_call || sender_fault != FAULT_NULL {
                 if (can_grant || can_grant_reply) && reply_obj != 0 {
-                    // seL4: each blocking Call gets a fresh call sequence so a
-                    // stale/reused reply object can never match (A33).
-                    let seq = { let t = task_mut(thread); t.call_seq = t.call_seq.wrapping_add(1); t.call_seq };
-                    crate::object::reply_obj_set(reply_obj, thread as i32, seq);
+                    // seL4 reply_link_caller: the reply's replyTCBPtr names the
+                    // caller; the caller's pending_reply_obj names the reply
+                    // (no call-sequence counter, matching seL4).
+                    crate::object::reply_obj_set(reply_obj, thread as i32);
                     crate::object::reply_obj_set_grant(reply_obj, can_grant);
                     let ct = task_mut(thread);
                     // Nested Call: remember the reply object this thread was
@@ -683,7 +683,7 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
     // is cancelled before the receive proceeds (reply_tcb != NULL && != thread
     // -> cancelIPC(reply_tcb)).
     if reply_obj != 0 {
-        if let Some((caller, _)) = crate::object::reply_obj_info(reply_obj) {
+        if let Some(caller) = crate::object::reply_obj_info(reply_obj) {
             if caller >= 0 && caller as usize != thread {
                 let c = caller as usize;
                 // seL4 cancelIPC(reply_tcb): the reply object may be owned by a
@@ -695,7 +695,7 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
                     let _l = crate::sync::sched_lock();
                     let t = task_mut(c);
                     if t.pending_reply_obj == reply_obj {
-                        crate::object::reply_obj_set(reply_obj, -1, 0);
+                        crate::object::reply_obj_set(reply_obj, -1);
                         t.pending_reply_obj = 0;
                     }
                     if t.blk_kind == BLK_RECV { dequeue_from_eps(c); }
@@ -734,8 +734,7 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
                         if prev_r != 0 { crate::object::reply_chain_push(prev_r, reply_obj); }
                         st.saved_reply_obj = prev_r;
                         st.pending_reply_obj = reply_obj;
-                        let seq = { let t = task_mut(sender); t.call_seq = t.call_seq.wrapping_add(1); t.call_seq };
-                        crate::object::reply_obj_set(reply_obj, sender as i32, seq);
+                        crate::object::reply_obj_set(reply_obj, sender as i32);
                         crate::object::reply_obj_set_grant(reply_obj, can_grant);
                         st.state = ST_BLOCKED;
                         st.blk_kind = BLK_REPLY;
@@ -781,7 +780,7 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
             // while the callee is blocked on receive (reply_obj_info exposes
             // this to a later receiveIPC's cancelIPC check).
             if reply_obj != 0 {
-                crate::object::reply_obj_set(reply_obj, thread as i32, 0);
+                crate::object::reply_obj_set(reply_obj, thread as i32);
             }
             e.receivers.push(thread);
             t.queued_recv_ep = ep_obj_index(ep_id).map(|i| i as i32).unwrap_or(NO_EP);
@@ -806,6 +805,15 @@ pub(crate) fn complete_signal(ntfn: u64, thread: usize) {
         let t = task_mut(thread);
         t.last_badge = badge;
         regs::set(&mut t.regs, regs::BADGE_REG, badge);
+        // seL4 completeSignal: after donating the notification's SC, run
+        // refill_unblock_check if the thread now runs on that sporadic SC and
+        // it is not the current SC (so the first activation uses the full
+        // replenished window).
+        let sc = t.sc_obj;
+        let cur_sc = if cur_tid() != 0 { task_ref(cur_tid()).sc_obj } else { 0 };
+        if sc != 0 && sc != cur_sc && crate::object::sc_live(sc) {
+            crate::object::sc_refill_unblock(sc, crate::clock::now());
+        }
     }
 }
 

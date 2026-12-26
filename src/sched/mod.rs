@@ -133,8 +133,6 @@ pub struct Task {
     /// Reply object this thread was holding before it made its current Call
     /// (nested Call chain, restored when the callee replies).
     pub saved_reply_obj: u64,
-    /// Receiver: the caller tid currently awaiting its reply.
-    pub call_seq: u64,
     pub fault: crate::object::FaultInfo,
     pub lookup_fault: crate::error::LookupFault,
     pub faulting: bool,
@@ -189,7 +187,6 @@ impl Task {
             blk_can_grant_reply: false, blk_is_call: false,
             last_badge: 0,
             pending_reply_obj: 0, saved_reply_obj: 0,
-            call_seq: 0,
             fault: crate::object::FaultInfo::null(),
             lookup_fault: crate::error::LookupFault::none(),
             faulting: false,
@@ -681,7 +678,7 @@ pub fn sync_blk_to_tcb(tid: usize) {
     if t.tcb_obj == 0 { return; }
     crate::object::tcb_sync_thread(t.tcb_obj, t.state, t.fault, t.lookup_fault,
         (t.blk_kind, t.blk_obj, t.blk_badge, t.blk_can_grant, t.blk_can_grant_reply,
-         t.blk_is_call, t.pending_reply_obj, t.saved_reply_obj, t.call_seq, t.last_badge,
+         t.blk_is_call, t.pending_reply_obj, t.saved_reply_obj, t.last_badge,
          t.faulting));
 }
 

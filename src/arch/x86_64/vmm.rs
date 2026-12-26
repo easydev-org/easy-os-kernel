@@ -815,15 +815,17 @@ pub fn vmwrite_field(id: u64, field: u32, val: u64) -> bool {
 pub fn vmread_field(id: u64, field: u32) -> Option<u64> {
     if !in_fields(&READ_VMCS_FIELDS, field) { return None; }
     let v = vcpu(id)?;
-    match field {
-        VMCS_CTL_EXCEPTION_BITMAP => return Some(v.exception_bitmap),
-        VMCS_GUEST_CR0 => return Some(v.cr0),
-        VMCS_CTL_CR0_MASK => return Some(v.cr0_mask),
-        VMCS_CTL_CR0_READ_SHADOW => return Some(v.cr0_shadow),
-        _ => {}
-    }
+    // seL4 invokeReadVMCS: the VMCS must be loaded (vmptrld) before vmread;
+    // the four cached fields are returned from the Vcpu shadow (kept in sync
+    // by vmwrite_field). No other field is answered without a valid VMCS.
     if !load_vmcs(v) { return None; }
-    Some(vmread(field))
+    match field {
+        VMCS_CTL_EXCEPTION_BITMAP => Some(v.exception_bitmap),
+        VMCS_GUEST_CR0 => Some(v.cr0),
+        VMCS_CTL_CR0_MASK => Some(v.cr0_mask),
+        VMCS_CTL_CR0_READ_SHADOW => Some(v.cr0_shadow),
+        _ => Some(vmread(field)),
+    }
 }
 pub fn exit_reason(id: u64) -> Option<u64> { vcpu(id).map(|v| v.last_exit_reason) }
 pub fn exit_qual(id: u64) -> Option<u64> { vcpu(id).map(|v| v.last_exit_qual) }

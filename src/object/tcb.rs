@@ -282,20 +282,20 @@ pub fn tcb_set_tls_for_task(tid: usize, v: u64) {
 }
 
 /// Authoritative IPC blocking state (seL4 tcbState + reply fields).
-pub fn tcb_blk(tcb_id: u64) -> (u8, u64, u64, bool, bool, bool, u64, u64, u64, u64, bool) {
+pub fn tcb_blk(tcb_id: u64) -> (u8, u64, u64, bool, bool, bool, u64, u64, u64, bool) {
     tcb_with_state(tcb_id, |s| {
         (s.blk_kind, s.blk_obj, s.blk_badge, s.blk_can_grant, s.blk_can_grant_reply,
-         s.blk_is_call, s.pending_reply_obj, s.saved_reply_obj, s.call_seq, s.last_badge,
+         s.blk_is_call, s.pending_reply_obj, s.saved_reply_obj, s.last_badge,
          s.faulting)
-    }).unwrap_or((0, 0, 0, false, false, false, 0, 0, 0, 0, false))
+    }).unwrap_or((0, 0, 0, false, false, false, 0, 0, 0, false))
 }
 
-pub fn tcb_set_blk(tcb_id: u64, blk: (u8, u64, u64, bool, bool, bool, u64, u64, u64, u64, bool)) {
+pub fn tcb_set_blk(tcb_id: u64, blk: (u8, u64, u64, bool, bool, bool, u64, u64, u64, bool)) {
     let _ = tcb_with_state(tcb_id, |s| {
         s.blk_kind = blk.0; s.blk_obj = blk.1; s.blk_badge = blk.2;
         s.blk_can_grant = blk.3; s.blk_can_grant_reply = blk.4;
         s.blk_is_call = blk.5; s.pending_reply_obj = blk.6; s.saved_reply_obj = blk.7;
-        s.call_seq = blk.8; s.last_badge = blk.9; s.faulting = blk.10;
+        s.last_badge = blk.8; s.faulting = blk.9;
     });
 }
 
@@ -307,7 +307,7 @@ pub fn tcb_state(tcb_id: u64) -> u8 {
 /// state into the TCB object (seL4 `tcb_t` is the authoritative thread state).
 pub fn tcb_sync_thread(tcb_id: u64, state: u8, fault: FaultInfo,
                        lf: crate::error::LookupFault,
-                       blk: (u8, u64, u64, bool, bool, bool, u64, u64, u64, u64, bool)) {
+                       blk: (u8, u64, u64, bool, bool, bool, u64, u64, u64, bool)) {
     let _ = tcb_with_state(tcb_id, |s| {
         s.state = state;
         s.fault = fault;
@@ -315,7 +315,7 @@ pub fn tcb_sync_thread(tcb_id: u64, state: u8, fault: FaultInfo,
         s.blk_kind = blk.0; s.blk_obj = blk.1; s.blk_badge = blk.2;
         s.blk_can_grant = blk.3; s.blk_can_grant_reply = blk.4;
         s.blk_is_call = blk.5; s.pending_reply_obj = blk.6; s.saved_reply_obj = blk.7;
-        s.call_seq = blk.8; s.last_badge = blk.9; s.faulting = blk.10;
+        s.last_badge = blk.8; s.faulting = blk.9;
     });
 }
 

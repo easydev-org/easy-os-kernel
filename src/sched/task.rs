@@ -471,10 +471,10 @@ pub fn ensure_task_for_tcb(tcb_id: u64) -> Option<usize> {
     t.regs = crate::object::tcb_regs(tcb_id);
     t.tls_base = crate::object::tcb_tls_base(tcb_id);
     {
-        let (bk, bo, bb, cg, cgr, ic, pr, sr, cs, lb, flt) = crate::object::tcb_blk(tcb_id);
+        let (bk, bo, bb, cg, cgr, ic, pr, sr, lb, flt) = crate::object::tcb_blk(tcb_id);
         t.blk_kind = bk; t.blk_obj = bo; t.blk_badge = bb;
         t.blk_can_grant = cg; t.blk_can_grant_reply = cgr; t.blk_is_call = ic;
-        t.pending_reply_obj = pr; t.saved_reply_obj = sr; t.call_seq = cs;
+        t.pending_reply_obj = pr; t.saved_reply_obj = sr;
         t.last_badge = lb; t.faulting = flt;
     }
     let st = crate::object::tcb_state(tcb_id);
