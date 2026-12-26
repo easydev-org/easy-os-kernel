@@ -408,3 +408,40 @@ A39/A56 文档项、B17/B18 剩余、B20–B26 剩余、X2 清理项、X1-3/X1-5
 - MCS 仍是 `sc_period_end` 单时间点 + `sc_refill_idx` 的近似，不是 seL4 的完整环形 refill
   队列（`refill_budget_check`/`schedule_used`/`refill_unblock_check`）；MCS 测试仅覆盖
   配置/绑定/接口边界，尚无 budget 耗尽精确时刻或 release queue 语义测试。
+
+---
+
+## 8. 后续收敛补记（2026-12-26，main 至 `3020cdbc`）
+
+以下原先列为“仍未处理/仅部分处理”的项已关闭：
+
+- **Boot SC 5 ms `BOOT_THREAD_TIME_SLICE`**（本轮 `3020cdbc`）：root task 的启动 SC
+  改为 seL4 `configure_sched_context(sc, usToTicks(5*1000), 0)` 的 round-robin
+  （period==0）；实现 round-robin head/tail refill 记账（`sc_round_robin_charge`，
+  seL4 `chargeBudget`/`commitTime` 的 `isRoundRobin` 分支）和 tick 上的
+  `SCHED_APPEND_CURRENT_TCB` 轮转（seL4 `endTimeslice`）；ktest D9/D33/D34 子线程改为
+  与 root 同优先级（seL4 MCS 下低优先级线程不可能抢占可运行的 MAX_PRIO root）；
+  coreland `init` 在 supervise yield 循环前降优先级到 1（否则 boot 线程 round-robin
+  会饿死服务）。三架构 ktest + coreland QEMU 全部通过。
+- **独立 `Task` side-table 分配**（`cdc1c6b7`）：`sched::ensure_task` 不再从 PMM
+  分配 `Task`；tid 0 与未绑定槽位映射到静态只读 `Task` 状态，TCB 线程的
+  `tcb_t` 只来自 TCB 对象自身内存（`bind_task_to_tcb_state` 仅写指针）。
+- **MDB revoke 迭代上限**（`6446b8d2`）：`revoke_mdb_subtree`/`mdb_children_of`
+  去掉 1,000,000 上限（list 严格收缩，自然终止）。
+- **YieldTo `tcbYieldTo`/`completeYieldTo`/`return_now` 路径**（`ae43c423`、
+  `b6f282cc`、`b8565119`）。
+- **SchedControl RangeError min 字段**（`ae43c423`）：使用微秒 `MIN_BUDGET_US`。
+- **x86 VCPU `IA32_VMX_MISC` / PRINTING 门控 debug syscall**（`e09407c2`）。
+- **aarch64 VPPI mask/ack、VGICMaintenance LR EOIIRQEN、VCPU save-range、
+  VSpace cache `isValidNativeRoot`**（`22418f6b`、`046b9576`、`b8f34684`）。
+- **ReplyRecv/NBSendRecv first-phase、receiveIPC reply owner/cancel、Timeout
+  reply 寄存器恢复**（`afde3a19`、`df287292`、`b8f34684`）。
+- **x86 EPT PML4 destroy 释放 ASID、PDPT/PD/PT 父槽位检查**（`ae43c423`）。
+
+仍开放（与代码/环境相关）：
+- VT-d 在真实带 DMAR 的物理机上的行为验证（A61）：当前仅在 QEMU 无 DMAR 路径与
+  代码层验证，boot 已调用 `platform_attach_at` 编程 DMAR 单元。
+- `Entry` 全局目录（slot 指针数组 + Entry-address hash）仍是内核 untyped 区内的
+  索引结构（对象自身元数据已在对象内存或全局注册表）；完全移除目录属于长期结构
+  重构，不影响 ABI/语义。
+- riscv 虚拟化：seL4 riscv 无 VCPU 对象，`stage2`/`vmm` 仅保留为内部机制。
