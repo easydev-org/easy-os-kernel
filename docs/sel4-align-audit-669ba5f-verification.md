@@ -943,3 +943,12 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   runnable thread to Restart (does not clobber a blocked state).
 - Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`.
+
+## Update: receiveIPC replyTCB owner (2026-12-26, df287292)
+
+- Blocking receive now records the callee as the reply object's owner
+  (seL4 `receiveIPC` `replyPtr->replyTCB = reply_tcb_new(thread, ...)`), so
+  `reply_obj_info` reflects the blocked callee and a later `receiveIPC` on
+  the same reply object cancels the previous owner (`cancelIPC`) as in seL4.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`.
