@@ -450,10 +450,17 @@ A39/A56 文档项、B17/B18 剩余、B20–B26 剩余、X2 清理项、X1-3/X1-5
   （target/irq 范围校验 + `send_sgi`；非 aarch64 按 seL4 halt）。
 - 新增测试基线：ktest x86_64 554、aarch64 450、riscv64 448。
 
+本轮补记：
+
+- **`ObjTable` 去哈希目录**（`3ff8f28a`）：去掉全局 Entry-address -> slot 哈希表，
+  改为在对象自身元数据区写入 slot tag（`id + 24`，放置时写入、释放时清除），
+  `idx(id)` 直接从对象内存解析；`ScState` 缩至 64 字节以容纳 slot tag，SC Entry /
+  refill 容量计算预留该 8 字节。
+- 新增测试基线：ktest x86_64 563、aarch64 459、riscv64 457。
+
 仍开放（与代码/环境相关）：
 - VT-d 在真实带 DMAR 的物理机上的行为验证（A61）：当前仅在 QEMU 无 DMAR 路径与
   代码层验证，boot 已调用 `platform_attach_at` 编程 DMAR 单元。
-- `Entry` 全局目录（slot 指针数组 + Entry-address hash）仍是内核 untyped 区内的
-  索引结构（对象自身元数据已在对象内存或全局注册表）；完全移除目录属于长期结构
-  重构，不影响 ABI/语义。
+- `ObjTable` 的 slot 指针数组本身仍存在（对象指针 -> slot 索引的映射表），对象元数据
+  已在对象内存或全局注册表；彻底移除需要把 `idx()` 的约 140 处调用改为直接指针。
 - riscv 虚拟化：seL4 riscv 无 VCPU 对象，`stage2`/`vmm` 仅保留为内部机制。

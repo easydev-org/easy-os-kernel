@@ -1117,3 +1117,18 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   `invokeDomainScheduleSetStart` (`rescheduleRequired`).
 - Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`.
+
+## Update: in-object slot tags replace global Entry-address hash (2026-12-26, 3ff8f28a)
+
+- `ObjTable` no longer keeps an open-addressing Entry-address -> slot hash:
+  each object's Entry metadata area now carries a slot tag at `id + 24`
+  (`SLOT_TAG_MAGIC | slot << 32`) written on placement and cleared on free, so
+  `idx(id)` resolves directly from object memory (validating the pointer
+  against `slots[slot]` and `live`). `free_obj_slot` invalidates the tag so a
+  stale pointer cannot resolve to a reused slot; TCB creation on both the
+  kernel `create` path and `Untyped_Retype` now uses `place_object_entry`.
+- Shrunk `ScState` to 64 bytes (u64 fields first) so the minimum 128-byte SC
+  object still fits its core + two minimum refills + Entry + slot tag; the
+  SC Entry/refill capacity calculations reserve the extra 8 bytes.
+- Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
