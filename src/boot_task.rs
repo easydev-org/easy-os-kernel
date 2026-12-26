@@ -316,6 +316,11 @@ pub fn grant_root_caps(t: usize) -> bool {
             dev_bits[k] = dev[k].1;
             dev_page_n = dn;
         }
+        if dn >= MAX_DEV_UNTYPEDS {
+            puts("[mk]   warning: device untyped list truncated at ");
+            crate::serial::write_u32(dn as u32);
+            puts("\n");
+        }
     }
 
     // ---- Untyped caps: free RAM as power-of-two aligned untypeds ----
@@ -397,6 +402,11 @@ pub fn grant_root_caps(t: usize) -> bool {
         }
     }
     let untyped_end = slot;
+    if untyped_count >= MAX_NUM_BOOTINFO_UNTYPED_CAPS {
+        puts("[mk]   warning: untyped list truncated at ");
+        crate::serial::write_u32(untyped_count as u32);
+        puts("\n");
+    }
 
     // ---- Extra BootInfo page(s): seL4 extraLen/extraBIPages mechanism --------
     // seL4 `calculate_extra_bi_size_bits`: size the platform chunks first, allocate
