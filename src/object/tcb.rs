@@ -676,15 +676,15 @@ pub fn sc_refill_charge(sc_id: u64, usage: u64, now: u64, min_budget: u64) -> bo
         let e = &mut (*objs())[i];
         if sc_state_mut(e).refill_max == 0 { return false; }
         if sc_state_mut(e).period == 0 {
-            // Round-robin: consume from the head; the empty tail accounts for
-            // used time in seL4; when the head reaches MIN_BUDGET the head and
-            // tail swap (always-ready refill replenished).
+            // seL4 chargeBudget (round-robin): head.rAmount += tail.rAmount;
+            // tail.rAmount = 0. The round-robin budget is always available
+            // (endTimeslice re-appends the thread); used time is accounted in
+            // the tail and folded back here.
             let h = refill_head_val(e);
-            let amt = h.1.saturating_sub(usage);
-            refill_set(e, sc_state_mut(e).refill_head as usize, (h.0, amt));
-            if amt < min_budget {
-                refill_set(e, sc_state_mut(e).refill_head as usize, (h.0, h.1.max(1)));
-            }
+            let t = refill_tail_val(e);
+            refill_set(e, sc_state_mut(e).refill_head as usize, (h.0, h.1.saturating_add(t.1)));
+            refill_set(e, sc_state_mut(e).refill_tail as usize, (t.0, 0));
+            let _ = (usage, min_budget);
             return true;
         }
         let m = sc_state_mut(e).refill_max as usize;

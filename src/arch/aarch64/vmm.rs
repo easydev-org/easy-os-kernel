@@ -387,7 +387,7 @@ fn restore_guest_el1(v: &Vcpu) {
         core::arch::asm!("msr ttbr1_el12, {}", in(reg) g[VCPUREG_TTBR1 as usize], options(nomem, nostack));
         core::arch::asm!("msr tcr_el12, {}", in(reg) g[VCPUREG_TCR as usize], options(nomem, nostack));
         core::arch::asm!("msr mair_el12, {}", in(reg) g[VCPUREG_MAIR as usize], options(nomem, nostack));
-        core::arch::asm!("msr amair_el122, {}", in(reg) g[VCPUREG_AMAIR as usize], options(nomem, nostack));
+        core::arch::asm!("msr amair_el12, {}", in(reg) g[VCPUREG_AMAIR as usize], options(nomem, nostack));
         core::arch::asm!("msr esr_el12, {}", in(reg) g[VCPUREG_ESR as usize], options(nomem, nostack));
         core::arch::asm!("msr far_el12, {}", in(reg) g[VCPUREG_FAR as usize], options(nomem, nostack));
         core::arch::asm!("msr vbar_el12, {}", in(reg) g[VCPUREG_VBAR as usize], options(nomem, nostack));
@@ -406,7 +406,7 @@ fn save_guest_el1(v: &mut Vcpu) {
         core::arch::asm!("mrs {}, ttbr1_el12", out(reg) v.regs[VCPUREG_TTBR1 as usize], options(nomem, nostack));
         core::arch::asm!("mrs {}, tcr_el12", out(reg) v.regs[VCPUREG_TCR as usize], options(nomem, nostack));
         core::arch::asm!("mrs {}, mair_el12", out(reg) v.regs[VCPUREG_MAIR as usize], options(nomem, nostack));
-        core::arch::asm!("mrs {}, amair_el122", out(reg) v.regs[VCPUREG_AMAIR as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, amair_el12", out(reg) v.regs[VCPUREG_AMAIR as usize], options(nomem, nostack));
         core::arch::asm!("mrs {}, esr_el12", out(reg) v.regs[VCPUREG_ESR as usize], options(nomem, nostack));
         core::arch::asm!("mrs {}, far_el12", out(reg) v.regs[VCPUREG_FAR as usize], options(nomem, nostack));
         core::arch::asm!("mrs {}, vbar_el12", out(reg) v.regs[VCPUREG_VBAR as usize], options(nomem, nostack));

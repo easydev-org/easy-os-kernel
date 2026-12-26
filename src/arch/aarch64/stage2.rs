@@ -25,6 +25,7 @@ const TABLE: u64 = 1 << 1;
 const AF: u64 = 1 << 10;
 const SH_INNER: u64 = 3 << 8;
 const MEMATTR_NORMAL: u64 = 0xf << 2; // stage-2 MemAttr[3:0] = 0b1111 (WB)
+const MEMATTR_DEVICE: u64 = 0x0 << 2; // Device-nGnRnE (MemAttr 0b0000)
 const S2AP_RW: u64 = 3 << 6;
 const S2AP_RO: u64 = 1 << 6;
 const XN: u64 = 1 << 54;
@@ -90,8 +91,9 @@ fn ensure_child(table: u64, i: usize) -> Option<u64> {
     Some(child)
 }
 
-fn leaf_attr(perms: u64) -> u64 {
-    let mut a = VALID | AF | SH_INNER | MEMATTR_NORMAL;
+fn leaf_attr(perms: u64, cacheable: bool) -> u64 {
+    let memattr = if cacheable { MEMATTR_NORMAL } else { MEMATTR_DEVICE };
+    let mut a = VALID | AF | SH_INNER | memattr;
     if perms & S2_W != 0 { a |= S2AP_RW; } else { a |= S2AP_RO; }
     if perms & S2_X == 0 { a |= XN; }
     a
@@ -105,13 +107,17 @@ pub fn map(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
 
 /// Map with seL4 VMAttributes (ARM: bit0 Cacheable, bit1 Parity, bit2 XN).
 pub fn map_attr(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64, attrs: u64) -> bool {
+    // seL4 ARM VMAttributes: bit0 Cacheable, bit1 Parity, bit2 XN. Non-cacheable
+    // memory uses Device-nGnRnE (MemAttr 0b0000), cacheable uses Normal WB
+    // (MemAttr 0b1111); XN forces execute-never.
     let cacheable = attrs & 1 != 0;
     let xn = attrs & 4 != 0;
-    let _ = (cacheable, xn);
-    map_inner(root, gpa, hpa, size, perms)
+    let mut p = perms;
+    if xn { p &= !S2_X; }
+    map_inner(root, gpa, hpa, size, p, cacheable)
 }
 
-fn map_inner(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
+fn map_inner(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64, cacheable: bool) -> bool {
     if root == 0 || (size != 0x1000 && size != 0x20_0000) { return false; }
     if gpa & (size - 1) != 0 || hpa & (size - 1) != 0 { return false; }
     let i0 = idx(gpa, 3);
@@ -123,7 +129,7 @@ fn map_inner(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
     if size == 0x20_0000 {
         let e = unsafe { core::ptr::read_volatile((l2 as *mut u64).add(i2)) };
         if e & VALID != 0 { return false; }
-        let attr = leaf_attr(perms) & !TABLE; // block descriptor (type=0)
+        let attr = leaf_attr(perms, cacheable) & !TABLE; // block descriptor (type=0)
         unsafe { core::ptr::write_volatile((l2 as *mut u64).add(i2), (hpa & !0x1f_ffff) | attr) };
         tlbi_stage2();
         return true;
@@ -131,7 +137,7 @@ fn map_inner(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
     let l3 = match ensure_child(l2, i2) { Some(t) => t, None => return false };
     let e = unsafe { core::ptr::read_volatile((l3 as *mut u64).add(i3)) };
     if e & VALID != 0 { return false; }
-    let attr = leaf_attr(perms) | TABLE; // page descriptor (type=1)
+    let attr = leaf_attr(perms, cacheable) | TABLE; // page descriptor (type=1)
     unsafe { core::ptr::write_volatile((l3 as *mut u64).add(i3), (hpa & ADDR_MASK) | attr) };
     tlbi_stage2();
     true

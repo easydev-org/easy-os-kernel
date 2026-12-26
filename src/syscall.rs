@@ -3425,7 +3425,9 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                     if let Some(slot) = extra.slots[0] { slot.set(tid, iocap); }
                 }
                 let h = object::vcpu_handle(vcpu_id).ok_or(SE_ILLEGAL_OPERATION)?;
-                let trap = label == INV_X86VCPUENABLEIOPORT;
+                // seL4 invokeEnableIOPort: setIOPortMask(vcpu->io, low, high,
+                // false) clears the trap bits (pass-through); Disable sets them.
+                let trap = label == INV_X86VCPUDISABLEIOPORT;
                 if !crate::vmm::set_io_bitmap(h, low as u16, high as u16, trap) {
                     return Err(SE_ILLEGAL_OPERATION);
                 }
