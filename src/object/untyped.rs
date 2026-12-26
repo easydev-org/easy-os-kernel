@@ -289,7 +289,7 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             e.mmio_len = bytes;
             crate::object::init_sched_context_memory(base, user_size as u32);
             let i = alloc_obj_slot()?;
-            if !place_object_entry(i, e, base + bytes - ENTRY_BYTES as u64) {
+            if !place_object_entry(i, e, base + bytes - (ENTRY_BYTES as u64 + 8)) {
                 free_obj_slot(i); return None;
             }
             let id = obj_id_at(i);
@@ -315,9 +315,8 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             if base == 0 || (base as usize) & 7 != 0 { return None; }
             let i = alloc_obj_slot()?;
             let e = init_entry(ObjType::Tcb, base, bytes, true);
-            let ep = (base + crate::cap::tcb_entry_offset() as u64) as *mut Entry;
-            unsafe { core::ptr::write(ep, e); }
-            if !objs().set_entry_ptr(i, ep) {
+            let ep = base + crate::cap::tcb_entry_offset() as u64;
+            if !place_object_entry(i, e, ep) {
                 free_obj_slot(i);
                 return None;
             }

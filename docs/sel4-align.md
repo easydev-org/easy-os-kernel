@@ -249,9 +249,12 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   VCPU in the last 64 bytes of the VCPU page (`VCPU_ENTRY_OFF`), Notification
   at offset 32 of its 64-byte page (32 B state + Entry), SchedContext in the
   last 24 bytes of its page (refill capacity reserves the tail). `Entry` is
-  a 24-byte `repr(C)` record (`live/ty/device/frame/mmio_len`) and `ObjTable`
-  is an open-addressing Entry-address -> slot directory hashed at 8-byte
-  granularity. Untyped ownership is derived (`entry_from_untyped`): Untyped
+  a 24-byte `repr(C)` record (`live/ty/device/frame/mmio_len`). Object
+  pointers resolve to their directory slot by an in-object slot tag stored
+  right after the Entry record (`id + 24`, magic + slot index), so the
+  directory is only the slot pointer vector — there is no global Entry-address
+  hash table. `ScState` is sized to 64 bytes so the minimum 128-byte SC object
+  still fits its core, two minimum refills, the Entry record and the slot tag. Untyped ownership is derived (`entry_from_untyped`): Untyped
   objects always, and other types when their backing page is not in the
   kernel metadata pool (`pmm::in_kernel_meta`). Untyped ownership
   is tracked purely by the capability MDB: `Untyped_Retype` inserts each new
@@ -279,8 +282,8 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   IOMMU root page), EPT PML4/PDPT/PD/PT and I/O page tables (id = table page)
   are likewise represented by kernel-global registries / tables, not Entries.
   The kernel Entry pool has been eliminated: `ObjTable` is only the slot
-  pointer vector plus the Entry-address -> slot hash, and `init_object_table`
-  no longer reserves a kernel-untyped region.
+  pointer vector (object pointers resolve via the in-object slot tag), and
+  `init_object_table` no longer reserves a kernel-untyped region.
 - (removed) `easyos_payload` / `EASY_BOOTINFO_PAYLOAD` boot chunk (seL4-legal extra
   BootInfo chunk, platform extension).
 - x86 VMM MSR switching follows seL4's manual `wrmsr` mechanism (neither
