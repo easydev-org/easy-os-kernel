@@ -114,7 +114,12 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   (`sc_refill_charge`), a thread is postponed when the head is not ready or
   insufficient (`sc_thread_pickable`), `Yield` consumes the whole head refill
   (`chargeBudget(head.rAmount, false)`), and a replenished refill makes the
-  postponed thread pickable again (ktest `mcs_refill_*`).
+  postponed thread pickable again (ktest `mcs_refill_*`). `refill_unblock_check`
+  runs on every wake path (endpoint send/receive, reply transfer, SC bind,
+  resume, notification donation), and `SchedContext Bind/Unbind/UnbindObject`
+  clean up pending yield-to and reply objects (`schedContext_unbindReply`).
+  `SetFlags` and `SchedContext_Consumed` leave the caller Running (seL4
+  `invokeSetFlags`/`invokeSchedContext_Consumed`).
 - Per-core run queues, `pref_cpu` affinity with migration and cross-core
   reschedule IPIs, remote TCB stall (`remote_stall`) and synchronous TLB
   shootdown, domain schedule/tick on all cores.
