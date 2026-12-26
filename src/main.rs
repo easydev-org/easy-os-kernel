@@ -178,7 +178,13 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
 
     // Program the PIT at 100 Hz and enable interrupts for preemption.
     timer::init(100);
+    // seL4 `setIRQState(IRQTimer, KERNEL_TIMER_IRQ)`: reserve the kernel timer
+    // interrupt line so ring 3 can never issue an IRQ handler for it. x86 uses
+    // the PIT on IRQ0; aarch64 qemu-virt uses the EL1 physical timer PPI 30.
+    #[cfg(target_arch = "x86_64")]
     object::irq_reserve_timer(0);
+    #[cfg(target_arch = "aarch64")]
+    object::irq_reserve_timer(30);
     clock::init(100);
     serial::write_str("[mk]   PIT @100Hz, IRQ0 -> vector 0x20, interrupts enabled\n");
 
