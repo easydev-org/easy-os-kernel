@@ -64,28 +64,28 @@ monitor polls with `SYS_YIELD` so the BSP does not starve its own core.
 ## Measured example (reference KVM pod, 2026-12-26, `-c 0,2,4,6`)
 
 After the lazy-FPU / cached-CR3 / lock-free-VSpace-metadata / per-core-reply-lock
-changes (`88fa1e8a`):
+changes (`88fa1e8a`) and the seL4-style fastpath (`f5e777f4`):
 
 | layer | metric | result |
 |---|---|---|
-| native Linux | Call+ReplyRecv round-trip | ~10.7 us/op |
-| native Linux | eventfd signal+wait | ~430-460 ns/op |
-| easyrt base-linux | Call+ReplyRecv round-trip | ~10.7 us/op |
+| native Linux | Call+ReplyRecv round-trip | ~10.4 us/op |
+| native Linux | eventfd signal+wait | ~425-460 ns/op |
+| easyrt base-linux | Call+ReplyRecv round-trip | ~10.2 us/op |
 | easyrt base-linux | eventfd signal+wait | ~445-460 ns/op |
-| seL4 single-core (sel4bench) | `seL4_Call` / `seL4_ReplyRecv` | 691 / 573 cycles |
-| seL4-SMP4 | per-pair, 1 / 2 / 3 pairs | ~2400 / ~3480 / ~5390 cycles/op |
-| easyos mcbench | per-pair, 1 / 2 / 3 pairs | ~7600-8600 / ~8000-9000 / ~7800-9000 cycles/op |
+| seL4 single-core (sel4bench) | `seL4_Call` / `seL4_ReplyRecv` | 692 / 573 cycles |
+| seL4-SMP4 | per-pair, 1 / 2 / 3 pairs | ~2400 / ~3020 / ~4900 cycles/op |
+| easyos mcbench | per-pair, 1 / 2 / 3 pairs | ~3700-4600 / ~3900-4500 / ~3900-6400 cycles/op |
 
 Base-linux matches native Linux within a few percent (the cost is the Linux
 socket/eventfd transport itself). easyos improved from ~16k/22k/66k cycles/op
-(1/2/3 pairs) before these changes to ~8k flat across pair counts; multi-core
-scaling is now near-linear (the global SCHED lock is no longer taken on the
-same-core reply path). The remaining single-pair gap vs seL4 (~8k vs ~2.4k) is
-that easyos still executes the full generic invocation/decode/schedule path on
-every syscall instead of seL4's `fastpath_call` / `fastpath_reply_recv`
-(fast MR copy, direct switch without the run queue, no full dispatch decode).
-The earlier README numbers (~1450 -> ~2440) came from the removed in-kernel C
-benchmark (`testprog/mcbench.c`, deleted in `88e9b8e1`) and are not
+(1/2/3 pairs) before these changes to ~4k flat across pair counts. The mcbench
+topology matches sel4bench's IPC params (client FPU enabled, server TCB
+`fpuDisabled`). The remaining ~1.6-1.8x single-pair gap vs seL4 is mostly the
+difference between easyos's Rust generic trap entry/exit (full TrapFrame copy,
+`restore_user_context`-equivalent) and seL4's assembly-level fastpath; the
+fastpath hit rate is ~99.8% (20000/20000 Call and ReplyRecv per pair in a
+20k-op round). The earlier README numbers (~1450 -> ~2440) came from the removed
+in-kernel C benchmark (`testprog/mcbench.c`, deleted in `88e9b8e1`) and are not
 reproducible. Multi-core numbers on a shared host are noisy (co-scheduled pods,
 SMT/NUMA placement); use the median of several rounds and pin qemu.
 
