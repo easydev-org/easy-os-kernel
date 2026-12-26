@@ -565,13 +565,19 @@ fn handle_fault(tid: usize) {
 /// seL4 `handleInvocation`.
 fn handle_invocation(a: &Args, is_call: bool, is_blocking: bool, can_donate: bool, first_phase: bool) {
     let tid = a.tid;
+    // seL4 handleInvocation: on lookup failure the CapFault is only delivered
+    // when isBlocking; in a first-phase invocation (SysReplyRecv/NBSendRecv)
+    // isBlocking is false, so no fault is recorded and the following receive
+    // phase still runs (A32).
     let (cap, slot) = match cspace::lookup_cap(tid, a.cptr) {
         Ok(v) => v,
         Err(lf) => {
-            let t = sched::task_mut(tid);
-            t.fault = object::FaultInfo { ty: FAULT_CAP, addr: a.cptr, ..object::FaultInfo::null() };
-            t.lookup_fault = lf;
-            if is_blocking { handle_fault(tid); }
+            if !first_phase {
+                let t = sched::task_mut(tid);
+                t.fault = object::FaultInfo { ty: FAULT_CAP, addr: a.cptr, ..object::FaultInfo::null() };
+                t.lookup_fault = lf;
+                if is_blocking { handle_fault(tid); }
+            }
             return;
         }
     };
@@ -580,11 +586,13 @@ fn handle_invocation(a: &Args, is_call: bool, is_blocking: bool, can_donate: boo
     let extra = match sched::lookup_extra_caps(tid, a.info) {
         Ok(x) => x,
         Err((bad_cptr, _)) => {
-            // seL4 tcb.c lookupExtraCaps: CapFault address is the failing extra CPtr.
-            let t = sched::task_mut(tid);
-            t.fault = object::FaultInfo { ty: FAULT_CAP, addr: bad_cptr, ..object::FaultInfo::null() };
-            t.lookup_fault = error::get_lookup_fault();
-            if is_blocking { handle_fault(tid); }
+            if !first_phase {
+                // seL4 tcb.c lookupExtraCaps: CapFault address is the failing extra CPtr.
+                let t = sched::task_mut(tid);
+                t.fault = object::FaultInfo { ty: FAULT_CAP, addr: bad_cptr, ..object::FaultInfo::null() };
+                t.lookup_fault = error::get_lookup_fault();
+                if is_blocking { handle_fault(tid); }
+            }
             return;
         }
     };
@@ -601,7 +609,12 @@ fn handle_invocation(a: &Args, is_call: bool, is_blocking: bool, can_donate: boo
             if is_call {
                 sched::reply_from_kernel_error(tid);
             }
-            sched::task_mut(tid).state = sched::ST_RESTART;
+            // seL4 syscall error leaves the thread state untouched (Running
+            // stays Running); only a runnable thread becomes Restart.
+            let t = sched::task_mut(tid);
+            if t.state == sched::ST_RUNNABLE || t.state == sched::ST_RESTART {
+                t.state = sched::ST_RESTART;
+            }
         }
     }
     if sched::task_ref(tid).state == sched::ST_BLOCKED {
