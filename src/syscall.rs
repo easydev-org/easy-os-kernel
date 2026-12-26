@@ -189,6 +189,27 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             object::tcb_set_name(id, &name, len);
             return scno;
         }
+        SYS_DEBUG_SEND_IPI => {
+            // seL4 handle_SysDebugSendIPI (CONFIG_DEBUG_BUILD + SMP): on ARM,
+            // target = capRegister, irq = msgInfoRegister; target >
+            // CONFIG_MAX_NUM_NODES or irq > 15 halts the kernel; other arches
+            // halt ("not supported on this architecture").
+            #[cfg(target_arch = "aarch64")]
+            {
+                let target = cptr;
+                let irq = info;
+                if target > crate::arch::aarch64::smp::MAX_CPUS as u64 || irq > 15 {
+                    crate::arch::arch_halt();
+                }
+                crate::arch::aarch64::smp::send_sgi(target as usize, irq as u32);
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let _ = (cptr, info);
+                crate::arch::arch_halt();
+            }
+            return scno;
+        }
         SYS_DEBUG_DUMP_SCHEDULER => {
             // seL4 DebugDumpScheduler (CONFIG_PRINTING): report runnable TCBs.
             crate::serial::write_str("[mk] scheduler dump: tasks=");
