@@ -713,14 +713,20 @@ fn return_to_user_core(core: usize) -> ! {
                     // and its TLB generation unchanged -> skip PCID/gen/CR3
                     // recomputation and reload entirely.
                     let gen = crate::object::vspace_tlb_gen(cr3);
+                    // Cache hit requires: same root loaded on this core, its
+                    // TLB generation unchanged, AND this task has already
+                    // observed that generation. Tasks sharing one VSpace have
+                    // distinct per-task tlb_seen, so a task that has not yet
+                    // seen `gen` must take the flush path below.
                     let same = CUR_CR3_ROOT[core].0.load(Ordering::Relaxed) == cr3
-                        && CUR_CR3_GEN[core].0.load(Ordering::Relaxed) == gen;
+                        && CUR_CR3_GEN[core].0.load(Ordering::Relaxed) == gen
+                        && task_ref(tid).tlb_seen == gen;
                     if !same {
                         let (pcid, gen2) = crate::object::vspace_pcid_gen(cr3);
                         let need_flush = gen2 != task_ref(tid).tlb_seen;
                         if need_flush { task_mut(tid).tlb_seen = gen2; }
                         let cr3v = crate::paging::cr3_value(cr3, if need_flush { 0 } else { pcid });
-                        if crate::percpu::CUR_USER_CR3[core].load(Ordering::Relaxed) != cr3v {
+                        if (crate::paging::read_cr3() & !(1u64 << 63)) != (cr3v & !(1u64 << 63)) {
                             crate::percpu::CUR_USER_CR3[core].store(cr3v, Ordering::Relaxed);
                             unsafe { crate::paging::load_cr3_value(cr3v); }
                         }
