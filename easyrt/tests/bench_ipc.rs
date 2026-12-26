@@ -31,6 +31,18 @@ fn main() -> ! {
         let ut = e::bi(e::BI_UNTYPED);
         if e::untyped_retype(ut, e::OT_ENDPOINT, 4, e::SELF_CNODE, 0, 0, 100, 1).is_err() { e::exit(1) }
         if e::untyped_retype(ut, e::OT_REPLY, 5, e::SELF_CNODE, 0, 0, 102, 1).is_err() { e::exit(2) }
+        if e::untyped_retype(ut, e::OT_NOTIFICATION, 6, e::SELF_CNODE, 0, 0, 104, 1).is_err() { e::exit(7) }
+        // Notification signal + wait (same-thread eventfd round trip).
+        {
+            let n = e::Notification(104);
+            for _ in 0..WARM { n.signal(0); let _ = n.wait(); }
+            let t0 = e::linux::mono_ns();
+            for _ in 0..N { n.signal(0); let _ = n.wait(); }
+            let t1 = e::linux::mono_ns();
+            e::console_write(b"notify_roundtrip_ns_per_op=");
+            put_u64((t1 - t0) / N);
+            e::console_write(b"\n");
+        }
         if !e::linux::endpoint_alias(100, 110) { e::exit(3) }
         let pid = match e::linux::fork() { None => e::exit(4), Some(p) => p };
         if pid == 0 {

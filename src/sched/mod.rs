@@ -1470,6 +1470,7 @@ pub fn ap_sched_init(core: usize) {
         *SCHED_DOMAIN[c].get() = *SCHED_DOMAIN[0].get();
     }
     AP_READY[core & (MAX_CORES - 1)].0.store(true, Ordering::Relaxed);
+    crate::smp::AP_READY_ANY.store(true, Ordering::Relaxed);
 }
 
 pub fn ap_scheduler_loop(core: usize) -> ! {

@@ -141,6 +141,22 @@ pub fn enable_lapic() {
     }
 }
 
+/// Enable the local APIC on an application processor and publish its APIC id
+/// in `APIC_OF_CORE` so IPIs (reschedule, TLB shootdown) can target it. Without
+/// this the AP's LAPIC timer never fires and `hlt` in the idle loop is never
+/// woken.
+pub fn enable_lapic_ap(core: usize) {
+    unsafe {
+        let mut b = rdmsr(0x1B);
+        b = (b & !0xFFFF_F000) | (APIC_BASE & 0xFFFF_F000);
+        b |= 1 << 11;
+        wrmsr(0x1B, b);
+        lapic_wr(0xF0, 0x1FF);
+    }
+    let id = unsafe { ((lapic_rd(0x20) >> 24) & 0xff) as u8 };
+    crate::percpu::APIC_OF_CORE[core & (MAX_CPUS - 1)].store(id, Ordering::Relaxed);
+}
+
 pub fn apic_id_from_lapic() -> Option<u8> {
     unsafe { Some(((lapic_rd(0x20) >> 24) & 0xff) as u8) }
 }
@@ -260,6 +276,7 @@ pub extern "C" fn ap_main() -> ! {
     crate::cpu::enable_fpu();
     crate::idt::reload();
     set_gs_core(core);
+    enable_lapic_ap(core);
     // Program the syscall fastpath MSRs on this AP too (same entry).
     unsafe {
         if crate::cpu::SYSCALL_ENABLED.load(Ordering::Relaxed) {

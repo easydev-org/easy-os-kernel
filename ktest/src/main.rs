@@ -20,6 +20,11 @@ pub extern "C" fn _start() -> ! {
 }
 
 unsafe fn main() -> ! {
+    #[cfg(mcbench)]
+    {
+        tests::mcbench::run();
+        exit(0);
+    }
     put_str("KTEST_BEGIN\n");
     tests::boot::run();
     tests::cap::run();

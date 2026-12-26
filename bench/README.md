@@ -1,0 +1,94 @@
+# IPC benchmark: four-layer comparison
+
+`bench/run_bench.sh` runs four layers on the same host and prints their IPC
+costs side by side:
+
+| layer | what runs | primitive | metric |
+|---|---|---|---|
+| native Linux | `bench/linux_native_ipc.c` | `AF_UNIX SOCK_SEQPACKET` ping-pong / `eventfd` | ns/op |
+| easyrt base-linux | `easyrt/tests/bench_ipc.rs` | same socketpair / eventfd through the seL4 ABI mock | ns/op |
+| seL4 | `bench/sel4/*` (single core) and `bench/sel4smp/*` (SMP4) | seL4 `Call`+`ReplyRecv` | cycles/op |
+| easyos | `ktest --cfg mcbench` (standalone root task via `-initrd`) | seL4 ABI `Call`+`ReplyRecv` | cycles/op |
+
+## What each row measures
+
+- **Linux native / base-linux (ns/op):** a full parent↔child `Call`+`ReplyRecv`
+  round-trip over `AF_UNIX SOCK_SEQPACKET` (write+read both ways), plus a
+  same-thread `eventfd` signal+wait. These are process-level transports, not a
+  kernel IPC fastpath, and use `CLOCK_MONOTONIC`. Compare these two rows with
+  each other; base-linux should sit within a few percent of native Linux.
+- **seL4 single-core (cycles/op):** prebuilt `sel4bench` (`bench/sel4/`, seL4
+  17.0.0, non-MCS, `-smp 1`) `JSON OUTPUT`: `seL4_Call` / `seL4_ReplyRecv` means.
+- **seL4-SMP / easyos (per-pair cycles/op):** N independent `Call`+`ReplyRecv`
+  pairs, pair k pinned to AP core k+1, BSP (core 0) as monitor. One op is one
+  full Call+ReplyRecv round-trip, measured in host TSC cycles. Both sides use
+  the same topology (seL4's patched SMP benchmark in `bench/sel4smp/` and
+  easyos's `ktest/src/tests/mcbench.rs`). seL4-SMP is a big-lock kernel; easyos
+  uses per-core scheduling state, so the gap widens with concurrency.
+
+Cycles/op and ns/op are not directly interchangeable (host TSC ≈ 2.19 GHz on the
+reference KVM host, i.e. ~1 cycle ≈ 0.46 ns), and the Linux primitives are a
+different mechanism from the seL4 ABI. Report the four rows as two comparable
+pairs rather than one mixed ranking.
+
+## Running
+
+```
+BENCH_CPUS=0,2,4,6 BENCH_ROUNDS=3 bash bench/run_bench.sh
+```
+
+Pin qemu to distinct physical cores. Without pinning, two guest vCPUs can share
+the two SMT threads of one physical core (or straddle NUMA), and throughput
+drops nondeterministically.
+
+Requirements: `gcc`, `rustc` with the `x86_64-unknown-none` target (for the
+kernel and mcbench root task), `qemu-system-x86_64` with KVM, and the prebuilt
+seL4 images under `bench/sel4/` and `bench/sel4smp/`.
+
+## easyos mcbench details
+
+`ktest/src/tests/mcbench.rs` is compiled as a standalone root task with
+`--cfg mcbench`; it is not part of the regular ktest suite. It creates N
+server/client pairs with round-robin scheduling contexts pinned to cores 1..N,
+runs 20,000 `SYS_CALL`s per client after all servers report ready, and prints:
+
+```
+MCBENCH pairs=1 core=1 cycles/op=... ns/op=...
+MCBENCH pairs=2 core=1 ...
+...
+```
+
+`ns/op` uses a TSC frequency calibrated against the 100 Hz clock page. The
+monitor polls with `SYS_YIELD` so the BSP does not starve its own core.
+
+## Measured example (reference KVM pod, 2026-12-26, `-c 0,2,4,6`)
+
+| layer | metric | result |
+|---|---|---|
+| native Linux | Call+ReplyRecv round-trip | 10.3 us/op |
+| native Linux | eventfd signal+wait | 426-472 ns/op |
+| easyrt base-linux | Call+ReplyRecv round-trip | 9.2-10.2 us/op |
+| easyrt base-linux | eventfd signal+wait | 446-452 ns/op |
+| seL4 single-core (sel4bench) | `seL4_Call` / `seL4_ReplyRecv` | 691 / 576 cycles |
+| seL4-SMP4 | per-pair, 1 / 2 / 3 pairs | ~2404 / ~3112 / ~5402-9862 cycles/op |
+| easyos mcbench | per-pair, 1 / 2 / 3 pairs | ~12200-16500 / ~19000-22000 / ~38000-66000 cycles/op |
+
+Base-linux matches native Linux within a few percent (the cost is the Linux
+socket/eventfd transport itself). easyos is currently several times slower than
+seL4 per pair, and the gap grows with concurrency: each easyos IPC still takes
+the global `SCHED` lock in the send/receive/reply paths and scans `task_count()`
+entries in `sc_tick`/schedule bookkeeping, so independent pinned pairs contend
+on shared kernel state. The earlier README numbers (~1450 -> ~2440) came from
+the removed in-kernel C benchmark (`testprog/mcbench.c`, deleted in `88e9b8e1`)
+and a kernel state before the seL4 object-model convergence; they are kept only
+as history in `bench/sel4smp/README.md`. Multi-core numbers on a shared host are
+also noisy (co-scheduled pods, SMT/NUMA placement); use the median of several
+rounds and pin qemu.
+
+## Kernel prerequisite (x86_64 SMP)
+
+AP cores must enable their local APIC and publish their APIC id in
+`APIC_OF_CORE` before entering the scheduler loop; otherwise the AP timer never
+fires, `hlt` in the idle loop is never woken, and cross-core IPIs (reschedule /
+TLB shootdown) are dropped. `enable_lapic_ap` in `src/arch/x86_64/smp.rs` does
+this at AP bring-up, and `ap_sched_init` sets `AP_READY_ANY`.

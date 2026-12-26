@@ -7,6 +7,7 @@ pub struct Pad64<T>(pub T);
 pub static AP_STAGE: [Pad64<core::sync::atomic::AtomicU64>; MAX_CPUS] =
     [const { Pad64(core::sync::atomic::AtomicU64::new(0)) }; MAX_CPUS];
 pub static AP_GO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub static AP_READY_ANY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 pub fn this_cpu() -> usize {
     let mpidr: u64;

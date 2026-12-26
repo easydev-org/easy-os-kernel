@@ -433,6 +433,31 @@ pub(crate) unsafe fn syscall_raw(scno: i64, cap: u64, info: u64, mr: [u64; 4], r
     SysOut { cap: x0, info: x1, mr: [x2, x3, x4, x5] }
 }
 
+/// Arch monotonic cycle counter (x86 rdtsc, aarch64 cntvct_el0, riscv rdtime).
+/// Used by the benchmark suite to measure cycles/op on the same clock seL4's
+/// sel4bench reads on the host.
+#[inline]
+pub(crate) unsafe fn arch_counter() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let lo: u32; let hi: u32;
+        core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack));
+        ((hi as u64) << 32) | lo as u64
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let v: u64;
+        core::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nostack));
+        v
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        let v: u64;
+        core::arch::asm!("rdtime {}", out(reg) v, options(nostack));
+        v
+    }
+}
+
 #[cfg(target_arch = "riscv64")]
 pub(crate) unsafe fn syscall_raw(scno: i64, cap: u64, info: u64, mr: [u64; 4], reply: u64, nbsend_dest: u64) -> SysOut {
     let mut a0 = cap;
