@@ -23,6 +23,10 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   `NBSendWait -4`, `Send -5`, `NBSend -6`, `Recv -7`, `NBRecv -8`, `Wait -9`,
   `NBWait -10`, `Yield -11`, debug syscalls `-12..-20`, `VMEnter -32`,
   `SetTLSBase -33` (`abi/src/abi_consts.rs`).
+- MCS round-robin (`period == 0`) head/tail refill charging is implemented
+  (`sc_round_robin_charge`; seL4 `isRoundRobin` in `chargeBudget`/
+  `commitTime`); the boot SC uses the 5 ms `BOOT_THREAD_TIME_SLICE` and
+  rotates on timer ticks.
 - `ReplyRecv`, `NBSendRecv`, `NBSendWait` are MCS two-phase invocations
   (`first_phase=true`): the reply/nbsend phase is a non-blocking first phase
   and the receive phase always follows.
@@ -298,11 +302,15 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   `ALLOW_SMC_CALLS=n` (the `ARMSMCCall` label 43 is retained per the seL4
   XML, but no `smc_cap` is exposed, matching the reference config),
   `ARM_SMMU=n`, `TK1_SMMU=n`, `BENCHMARKS=n`, `DANGEROUS=n`. The root task's
-  boot scheduling context uses a 100-tick round-robin budget instead of
-  seL4's 5 ms `BOOT_THREAD_TIME_SLICE`: easyos's timer tick is 10 ms, so
-  5 ms would round to a single tick (below the scheduler's practical
-  minimum); the round-robin period-0 representation matches seL4
-  `configure_sched_context(sc, usToTicks(...), 0)`.
+  boot scheduling context is configured like seL4 `create_initial_thread` ->
+  `configure_sched_context(sc, usToTicks(CONFIG_BOOT_THREAD_TIME_SLICE *
+  US_IN_MS))`: a round-robin SC (`period == 0`) with the 5 ms boot time slice
+  (`us_to_ticks(5*1000)` = 1 tick at the 100 Hz timer tick). Round-robin
+  charging follows seL4 `chargeBudget`/`endTimeslice`: each tick moves budget
+  from the head refill to the tail and, once the head has less than
+  `MIN_BUDGET` left (seL4's `refill_sufficient(head, 0)`), the running thread
+  is appended to the back of its priority queue (`SCHED_APPEND_CURRENT_TCB`)
+  and the scheduler is asked to reschedule.
 
 ## Tests
 - `bash ktest/build.sh x86_64` (KVM), `aarch64` (TCG), `riscv64` (TCG):

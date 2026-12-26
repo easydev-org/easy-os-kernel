@@ -142,14 +142,18 @@ pub fn grant_root_caps(t: usize) -> bool {
     }
 
     // ---- InitThreadSC (slot 14): initial scheduling context ----
+    // seL4 create_initial_thread -> configure_sched_context(sc,
+    // usToTicks(CONFIG_BOOT_THREAD_TIME_SLICE * US_IN_MS)): refill_new with
+    // the 5 ms default boot time slice and period 0 (round-robin).
     if let Some(sc) = object::create(object::ObjType::SchedContext) {
-        object::sc_configure(sc, 100, 100);
+        let boot_slice = crate::clock::us_to_ticks(5 * 1000).max(1);
+        object::sc_configure(sc, boot_slice, 0);
         object::sc_set_max_refills(sc, 2);
         object::sc_bind(sc, t);
         object::tcb_set_sc(tcb_id, sc);
         let _ = crate::sched::give_cap_at(t, CAP_INIT_THREAD_SC,
             ObjKind::SchedContext(sc, MIN_SCHED_CONTEXT_BITS), Rights::ALL, 0);
-        crate::sched::bind_sc_refills_pub(t, sc, 100, 100);
+        crate::sched::bind_sc_refills_pub(t, sc, boot_slice, 0);
     }
 
     // ---- Domain cap (slot 11) ----

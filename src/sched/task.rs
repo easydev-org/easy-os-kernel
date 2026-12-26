@@ -308,6 +308,20 @@ pub fn sc_tick(now: u64) -> bool {
             if t.sc_obj != 0 {
                 crate::object::sc_charge_consumed(t.sc_obj, 1);
             }
+            if t.sc_period == 0 && t.sc_obj != 0 && crate::object::sc_live(t.sc_obj) {
+                // seL4 chargeBudget/endTimeslice for a round-robin SC
+                // (period 0): charge the tick into the head/tail refill pair
+                // and end the timeslice (SCHED_APPEND_CURRENT_TCB) once the
+                // head refill has fewer than MIN_BUDGET ticks left (or, for
+                // the boot SC whose budget is large, at the period boundary).
+                let (head_amt, tail_amt) = crate::object::sc_round_robin_charge(t.sc_obj, 1);
+                if head_amt < crate::abi::MIN_BUDGET_TICKS || t.sc_budget <= 1 {
+                    rq_remove_locked(c);
+                    rq_enqueue_locked(c);
+                    need_resched = true;
+                }
+                let _ = tail_amt;
+            }
             if t.sc_period != 0 {
                 if t.sc_obj != 0 && crate::object::sc_live(t.sc_obj) {
                     // Charge one tick into the SC refill queue (splits the head

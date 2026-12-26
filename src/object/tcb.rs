@@ -897,6 +897,36 @@ pub fn sc_take_consumed(sc_id: u64) -> u64 {
     }
 }
 
+/// seL4 round-robin charge (`chargeBudget`/`commitTime` for `isRoundRobin`):
+/// the two refills are HEAD (available budget) and TAIL (consumed); move `n`
+/// ticks from head to tail and return `(head.rAmount, tail.rAmount)`.
+pub fn sc_round_robin_charge(sc_id: u64, n: u64) -> (u64, u64) {
+    match idx(sc_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
+            let e = &(*objs())[i];
+            if sc_state_mut(e).period != 0 { return (0, 0); }
+            let h = refill_head_val(e);
+            let t = refill_tail_val(e);
+            let mut head_amt = h.1;
+            let mut tail_amt = t.1;
+            if head_amt >= n {
+                head_amt -= n;
+                tail_amt += n;
+            } else {
+                // Round-robin refill check: head + tail is the full budget, so
+                // a wrap refills the head from the tail first.
+                let total = head_amt + tail_amt;
+                if total >= n { head_amt = total - n; tail_amt = n; }
+                else { head_amt = 0; tail_amt = total; }
+            }
+            sc_refill_set(e, sc_state_mut(e).refill_head as usize, (h.0, head_amt));
+            sc_refill_set(e, sc_state_mut(e).refill_tail as usize, (t.0, tail_amt));
+            (head_amt, tail_amt)
+        }
+        _ => (0, 0),
+    }
+}
+
 pub fn sc_charge_consumed(sc_id: u64, n: u64) {
     if let Some(i) = idx(sc_id) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext {

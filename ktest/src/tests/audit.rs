@@ -461,6 +461,11 @@ pub(crate) unsafe fn run() {
         check(r == 0, "audit_d9_ipb_map");
         let r = invoke_caps(t9, INV_TCBCONFIGURE, &[0, 0, buf9], &[SELF_CNODE, SELF_VSPACE, ipb9]);
         check(r == 0, "audit_d9_configure");
+        // seL4 MCS: the boot thread's SC is round-robin at MAX_PRIO, so the
+        // waiter must share the root task's priority to be scheduled by
+        // sys_yield() (a lower-priority thread never preempts priority 255).
+        let r = invoke_caps(t9, INV_TCBSETPRIORITY, &[255], &[SELF_TCB]);
+        check(r == 0, "audit_d9_set_priority");
         let r = invoke_caps(t9, INV_TCBBINDNOTIFICATION, &[], &[nf9]);
         check(r == 0, "audit_d9_bind_ntfn_to_tcb");
         let stack_top = ((&raw mut D9_STACK as usize) + 8192 - 16) & !15usize;
@@ -570,7 +575,7 @@ pub(crate) unsafe fn run() {
         check(r == 0, "audit_d33_configure");
         let sc = make_sched_context(8);
         check(!is_err(sc), "audit_d33_sc_create");
-        let r = invoke_caps(t, INV_TCBSETSCHEDPARAMS, &[255, 200], &[SELF_TCB, sc, 0]);
+        let r = invoke_caps(t, INV_TCBSETSCHEDPARAMS, &[255, 255], &[SELF_TCB, sc, 0]);
         check(r == 0, "audit_d33_bind_sc");
         let top = ((&raw mut D33_STACK as usize) + 8192 - 16) & !15usize;
         write_thread_entry(t, d33_ntfn_waiter as *const () as usize as u64, top as u64);
@@ -612,7 +617,7 @@ pub(crate) unsafe fn run() {
         check(r == 0, "audit_d34_configure");
         let sc = make_sched_context(8);
         check(!is_err(sc), "audit_d34_sc_create");
-        let r = invoke_caps(t, INV_TCBSETSCHEDPARAMS, &[255, 200], &[SELF_TCB, sc, 0]);
+        let r = invoke_caps(t, INV_TCBSETSCHEDPARAMS, &[255, 255], &[SELF_TCB, sc, 0]);
         check(r == 0, "audit_d34_bind_sc");
         let top = ((&raw mut D34_STACK as usize) + 8192 - 16) & !15usize;
         write_thread_entry(t, d34_ep_waiter as *const () as usize as u64, top as u64);
