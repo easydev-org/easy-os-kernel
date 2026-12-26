@@ -4,6 +4,7 @@ use crate::*;
 
 pub(crate) unsafe fn run() {
     run_refill_exhaustion();
+    run_round_robin_rotation();
     let sc_ctrl = bi(BI_SCHEDCONTROL);
 
     // 1) SchedControl_ConfigureFlags boundaries.
@@ -199,5 +200,55 @@ pub(crate) unsafe fn run_refill_exhaustion() {
         spins += 1;
     }
     check(resumed, "mcs_refill_replenished_and_ran");
+    let _ = thread_suspend(t);
+}
+
+static mut MCS_EQ_COUNT: u64 = 0;
+static mut MCS_EQ_STACK: [u8; 8192] = [0; 8192];
+
+/// Equal-priority round-robin peer: keeps counting while yielding.
+#[no_mangle]
+pub extern "C" fn mcs_rr_peer(_arg: u64) -> ! {
+    unsafe {
+        loop {
+            core::ptr::write_volatile(&raw mut MCS_EQ_COUNT,
+                core::ptr::read_volatile(&raw const MCS_EQ_COUNT).wrapping_add(1));
+            sys_yield();
+        }
+    }
+}
+
+/// seL4 MCS round-robin: two threads at the same priority both make progress
+/// (SCHED_APPEND_CURRENT_TCB rotation on yield and on timeslice end).
+pub(crate) unsafe fn run_round_robin_rotation() {
+    let sc_ctrl = bi(BI_SCHEDCONTROL);
+    let t = make_tcb();
+    check(!is_err(t), "mcs_rr_tcb_create");
+    let ipb = make_frame();
+    check(!is_err(ipb), "mcs_rr_ipb_create");
+    let buf = IPC_BUF_VA + 14 * 0x1000;
+    let r = map_frame(SELF_VSPACE, ipb, buf, R_READWRITE, 0);
+    check(r == 0, "mcs_rr_ipb_map");
+    let r = invoke_caps(t, INV_TCBCONFIGURE, &[0, 0, buf], &[SELF_CNODE, SELF_VSPACE, ipb]);
+    check(r == 0, "mcs_rr_configure");
+    let sc = make_sched_context(8);
+    check(!is_err(sc), "mcs_rr_sc_create");
+    // round robin: budget == period
+    let r = invoke_caps(sc_ctrl, INV_SCHEDCONTROLCONFIGUREFLAGS, &[100_000, 100_000, 0, 0, 0], &[sc]);
+    check(r == 0, "mcs_rr_sc_configure");
+    let r = invoke_caps(t, INV_TCBSETSCHEDPARAMS, &[255, 255], &[SELF_TCB, sc, 0]);
+    check(r == 0, "mcs_rr_bind");
+    let top = ((&raw mut MCS_EQ_STACK as usize) + 8192 - 16) & !15usize;
+    write_thread_entry(t, mcs_rr_peer as *const () as usize as u64, top as u64);
+    core::ptr::write_volatile(&raw mut MCS_EQ_COUNT, 0);
+    let r = thread_resume(t);
+    check(r == 0, "mcs_rr_resume");
+    // Both the root and the equal-priority peer must make progress: yield
+    // enough times for the peer to be scheduled and count.
+    let mut spins = 0u64;
+    while core::ptr::read_volatile(&raw const MCS_EQ_COUNT) == 0 && spins < 200_000 {
+        sys_yield(); spins += 1;
+    }
+    check(core::ptr::read_volatile(&raw const MCS_EQ_COUNT) > 0, "mcs_rr_peer_progress");
     let _ = thread_suspend(t);
 }
