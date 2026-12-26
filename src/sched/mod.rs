@@ -1594,31 +1594,29 @@ pub fn yield_to(caller: usize, target: usize, lower_prio: bool) {
     // target is on another core), it is enqueued and the caller returns now;
     // otherwise the caller records tcbYieldTo and the target runs next
     // (the caller is requeued behind it).
-    let caller_sc = task_ref(caller).sc_obj;
     let t = task_ref(target);
-    let target_runnable = is_runnable_state(t.state);
+    let target_schedulable = is_runnable_state(t.state);
     let cur_prio = task_ref(caller).prio;
     let tprio = t.prio;
-    if !target_runnable {
-        // seL4: !isSchedulable(tcb) -> return_now; the target is made ready if
-        // it was blocked (the SC is active by decode checks).
-        wake_task(target);
-    }
     {
         let _l = crate::sync::SCHED.lock();
         let ct = task_mut(caller);
         if ct.tcb_yield_to != 0 { ct.tcb_yield_to = 0; }
-        if tprio < cur_prio {
-            // seL4: lower priority target -> dequeue/re-enqueue target, return
-            // now (caller continues after the syscall; no yield-to pending).
-            if valid_tid(target) { rq_remove_locked(target); rq_enqueue_locked(target); }
-        } else {
-            // seL4: set tcbYieldTo on the caller and scYieldFrom on the target.
+        if target_schedulable && tprio >= cur_prio {
+            // seL4 invokeSchedContext_YieldTo: target schedulable and not
+            // lower priority -> set tcbYieldTo on the caller and scYieldFrom
+            // on the target; both are enqueued and the target runs next.
             ct.tcb_yield_to = task_ref(target).sc_obj;
             task_mut(target).sc_yield_from = caller as i32;
+            if valid_tid(target) { rq_remove_locked(target); rq_enqueue_locked(target); }
+        } else if target_schedulable {
+            // seL4: lower-priority target -> dequeue/re-enqueue it and return
+            // now (caller continues; no yield-to pending).
+            rq_remove_locked(target);
+            rq_enqueue_locked(target);
         }
+        // Not schedulable: return now, leave the target's state untouched.
     }
-    let _ = caller_sc;
     // The caller yields its timeslice; the target is enqueued and the caller is
     // moved to the back of the run queue. The trap return path reschedules.
     yield_budget(caller);
