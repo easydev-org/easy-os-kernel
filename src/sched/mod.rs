@@ -317,6 +317,9 @@ pub fn domain_schedule_configure(index: usize, domain: u8, duration: u64) {
 /// seL4 `invokeDomainScheduleSetStart`: end the current schedule and force an
 /// immediate switch to the new starting index on the next domain tick.
 pub fn domain_schedule_set_start(index: usize) {
+    // Lock SCHED: domain_tick/next_domain_locked read these fields on other
+    // cores, and seL4 invokeDomainScheduleSetStart forces a reschedule.
+    let _l = crate::sync::SCHED.lock();
     unsafe {
         *DOMAIN_SCHEDULE_START.get() = index;
         for c in 0..MAX_CORES {
@@ -326,6 +329,7 @@ pub fn domain_schedule_set_start(index: usize) {
             *DOMAIN_SCHEDULE_IDX[c].get() = DOMAIN_SCHEDULE_LEN - 2;
         }
     }
+    request_resched();
 }
 
 static AP_READY: [Pad64<core::sync::atomic::AtomicBool>; MAX_CORES] = [

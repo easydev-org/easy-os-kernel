@@ -2097,11 +2097,14 @@ fn decode_domain_invocation(a: &Args, length: u64) -> Result<(), u64> {
                 error::set_range_error(0, (sched::DOMAIN_SCHEDULE_LEN - 1) as u64);
                 return Err(SE_RANGE_ERROR);
             }
+            // seL4 invokeDomainScheduleSetStart ends the current schedule and
+            // forces an immediate switch to the new start index.
             if sched::domain_schedule_entry(index).map_or(true, sched::dsched_is_end_marker) {
                 error::set_invalid_argument(0);
                 return Err(SE_INVALID_ARGUMENT);
             }
             sched::domain_schedule_set_start(index);
+            sched::request_resched();
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
             Ok(())
