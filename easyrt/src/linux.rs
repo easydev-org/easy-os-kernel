@@ -420,17 +420,24 @@ unsafe fn ipc_w(idx: usize, v: u64) { IPC_BUF[idx] = v; }
 #[inline]
 unsafe fn ipc_r(idx: usize) -> u64 { IPC_BUF[idx] }
 
+/// Scratch buffers for decoding the current message. base-linux is
+/// single-threaded per process (a thread is a process), so one static buffer
+/// per message direction avoids zeroing/copying a 120-word array on every
+/// syscall; only the delivered words are written.
+static mut MSG_WORDS: [u64; MSG_MAX_LENGTH] = [0; MSG_MAX_LENGTH];
+static mut MSG_CAPS: [u64; MSG_MAX_EXTRA_CAPS] = [0; MSG_MAX_EXTRA_CAPS];
+
 /// Take the message from the IPC buffer + MR registers.
-unsafe fn take_msg(info: u64, mr: [u64; 4]) -> (u64, usize, [u64; MSG_MAX_LENGTH], [u64; MSG_MAX_EXTRA_CAPS]) {
-    let mut words = [0u64; MSG_MAX_LENGTH];
+unsafe fn take_msg(info: u64, mr: [u64; 4]) -> (u64, usize, &'static [u64], [u64; MSG_MAX_EXTRA_CAPS]) {
+    let wp = (&raw mut MSG_WORDS) as *mut u64;
     let len = (mi_length(info) as usize).min(MSG_MAX_LENGTH);
     for i in 0..len {
-        words[i] = if i < 4 { mr[i] } else { ipc_r(IPC_W_MSG + i) };
+        *wp.add(i) = if i < 4 { mr[i] } else { ipc_r(IPC_W_MSG + i) };
     }
     let mut caps = [0u64; MSG_MAX_EXTRA_CAPS];
     let nc = (mi_extra_caps(info) as usize).min(MSG_MAX_EXTRA_CAPS);
     for i in 0..nc { caps[i] = ipc_r(IPC_W_CAPS + i); }
-    (mi_label(info), len, words, caps)
+    (mi_label(info), len, core::slice::from_raw_parts(wp, len), caps)
 }
 
 /// Deliver a message into the IPC buffer + output registers.
@@ -534,14 +541,14 @@ pub unsafe fn dispatch(
             match get_cap(cap) {
                 Some(o) if o.kind == K_ENDPOINT => {
                     if o.rights & 1 == 0 { return err_out(SE_INVALID_CAPABILITY); }
-                    send_to_fd(ep_fd(&o), info, &words[..len], nc);
+                    send_to_fd(ep_fd(&o), info, words, nc);
                     SysOut { cap: 0, info: 0, mr: [0; 4] }
                 }
                 Some(o) if o.kind == K_REPLY => {
                     // reply transfer: write to the stored reply fd
                     let fd = REPLY_FD[o.a as usize];
                     if fd == 0 { return SysOut { cap: 0, info: 0, mr: [0; 4] }; }
-                    let _ = send_to_fd(fd, info, &words[..len], nc);
+                    let _ = send_to_fd(fd, info, words, nc);
                     SysOut { cap: 0, info: 0, mr: [0; 4] }
                 }
                 Some(o) if o.kind == K_NOTIF => {
@@ -564,7 +571,7 @@ pub unsafe fn dispatch(
                     #[repr(C)] struct PollFd { fd: i32, events: i16, revents: i16 }
                     let mut p = PollFd { fd: fd as i32, events: 0x0004 /*POLLOUT*/, revents: 0 };
                     if sc3(SYS_POLL, (&mut p) as *mut PollFd as u64, 1, 0) > 0 {
-                        let _ = send_to_fd(fd, info, &words[..len], nc);
+                        let _ = send_to_fd(fd, info, words, nc);
                     }
                     SysOut { cap: 0, info: 0, mr: [0; 4] }
                 }
@@ -580,7 +587,7 @@ pub unsafe fn dispatch(
                 Some(o) if o.kind == K_ENDPOINT => {
                     if o.rights & 1 == 0 { return err_out(SE_INVALID_CAPABILITY); }
                     let fd = ep_fd(&o);
-                    if !send_to_fd(fd, info, &words[..len], nc) { return err_out(SE_ILLEGAL_OPERATION); }
+                    if !send_to_fd(fd, info, words, nc) { return err_out(SE_ILLEGAL_OPERATION); }
                     match recv_from_fd(fd, false) {
                         Some(o) => o,
                         None => err_out(SE_ILLEGAL_OPERATION),
@@ -588,7 +595,7 @@ pub unsafe fn dispatch(
                 }
                 Some(o) if o.kind == K_REPLY => {
                     let fd = REPLY_FD[o.a as usize];
-                    if fd != 0 { let _ = send_to_fd(fd, info, &words[..len], nc); }
+                    if fd != 0 { let _ = send_to_fd(fd, info, words, nc); }
                     SysOut { cap: 0, info: 0, mr: [0; 4] }
                 }
                 Some(o) if o.kind == K_NOTIF => { signal_notif(&o); SysOut { cap: 0, info: 0, mr: [0; 4] } }
@@ -613,7 +620,7 @@ pub unsafe fn dispatch(
             if let Some(ro) = get_cap(reply) {
                 if ro.kind == K_REPLY {
                     let fd = REPLY_FD[ro.a as usize];
-                    if fd != 0 { let _ = send_to_fd(fd, info, &words[..len], nc); }
+                    if fd != 0 { let _ = send_to_fd(fd, info, words, nc); }
                 }
             }
             // Receive phase on `cap` with the same reply object.
@@ -628,7 +635,7 @@ pub unsafe fn dispatch(
                     #[repr(C)] struct PollFd { fd: i32, events: i16, revents: i16 }
                     let mut p = PollFd { fd: fd as i32, events: 0x0004, revents: 0 };
                     if sc3(SYS_POLL, (&mut p) as *mut PollFd as u64, 1, 0) > 0 {
-                        let _ = send_to_fd(fd, info, &words[..len], nc);
+                        let _ = send_to_fd(fd, info, words, nc);
                     }
                 } else if o.kind == K_NOTIF { signal_notif(&o); }
             }
@@ -643,7 +650,7 @@ pub unsafe fn dispatch(
                     #[repr(C)] struct PollFd { fd: i32, events: i16, revents: i16 }
                     let mut p = PollFd { fd: fd as i32, events: 0x0004, revents: 0 };
                     if sc3(SYS_POLL, (&mut p) as *mut PollFd as u64, 1, 0) > 0 {
-                        let _ = send_to_fd(fd, info, &words[..len], nc);
+                        let _ = send_to_fd(fd, info, words, nc);
                     }
                 } else if o.kind == K_NOTIF { signal_notif(&o); }
             }
@@ -815,12 +822,12 @@ unsafe fn invoke_cap(cap: u64, info: u64, mr: [u64; 4]) -> SysOut {
             INV_CNODECANCELBADGEDSENDS => ok_out(),
             _ => err_out(SE_ILLEGAL_OPERATION),
         },
-        K_TCB => tcb_invoke(cap, o, label as u32, len, &args, &caps, true),
+        K_TCB => tcb_invoke(cap, o, label as u32, len, args, &caps, true),
         K_REPLY => {
             // invoke a reply object with Call/Send: reply transfer
             let (_, wl, words, _) = take_msg(info, mr);
             let fd = REPLY_FD[o.a as usize];
-            if fd != 0 { let _ = send_to_fd(fd, info, &words[..wl], 0); }
+            if fd != 0 { let _ = send_to_fd(fd, info, words, 0); }
             ok_out()
         }
         K_IRQCTL => match label as u32 {
@@ -858,7 +865,7 @@ unsafe fn invoke_cap(cap: u64, info: u64, mr: [u64; 4]) -> SysOut {
             52 | 53 | 56 | 57 | 44 | 45 => ok_out(),
             _ => err_out(SE_ILLEGAL_OPERATION),
         },
-        K_FRAME => frame_invoke(o, label as u32, len, &args, &caps),
+        K_FRAME => frame_invoke(o, label as u32, len, args, &caps),
         K_VSPACE => {
             // VSpace_* invocations: only ARM VSpace clean/invalidate exist.
             match label as u32 {
@@ -883,7 +890,7 @@ unsafe fn invoke_cap(cap: u64, info: u64, mr: [u64; 4]) -> SysOut {
             if o.kind == K_NOTIF { signal_notif(&o); return ok_out(); }
             let nc = mi_extra_caps(info) as usize;
             let fd = ep_fd(&o);
-            if !send_to_fd(fd, info, &args[..len], nc) { return err_out(SE_ILLEGAL_OPERATION); }
+            if !send_to_fd(fd, info, args, nc) { return err_out(SE_ILLEGAL_OPERATION); }
             match recv_from_fd(fd, false) { Some(x) => x, None => err_out(SE_ILLEGAL_OPERATION) }
         }
         _ => err_out(SE_ILLEGAL_OPERATION),
