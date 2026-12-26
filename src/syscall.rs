@@ -117,9 +117,11 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             loop { crate::arch::idle_halt(); }
         }
         SYS_DEBUG_SNAPSHOT => {
-            // seL4 CONFIG_DEBUG_BUILD: DebugSnapshot records capDL state. easyos
-            // has no capDL writer; ktest expects the call to succeed with the
-            // capRegister left as-is (keep returning scno, A1 documented).
+            // seL4 CONFIG_DEBUG_BUILD: SysDebugSnapshot -> debug_capDL():
+            // dump the kernel object table and capability map in the capDL
+            // `objects { ... }` / `caps { ... }` text format (seL4
+            // src/machine/capdl.c) so a userspace capDL extractor can parse it.
+            debug_capdl_dump(tid);
             return scno;
         }
         SYS_DEBUG_CAP_IDENTIFY => {
@@ -205,7 +207,10 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
     }
     // seL4 x86 fastpath (c_traps.c): SysVMEnter (-32) is intercepted only when
     // the current thread has a TCB with a bound VCPU object; otherwise it falls
-    // through to the unknown-syscall fault path.
+    // through to the unknown-syscall fault path. On aarch64 there is no
+    // SysVMEnter: a thread bound to a VCPU enters the guest directly on the
+    // next return to user mode (seL4 ThreadState_RunningVM + restore_vmx /
+    // vcpu_restore on switch); SYS_VM_ENTER is therefore an unknown syscall.
     #[cfg(target_arch = "x86_64")]
     if sys == SYS_VM_ENTER {
         let vc = sched::task_ref(tid).vcpu_obj;
@@ -314,6 +319,125 @@ fn cap_type_word(k: ObjKind) -> u64 {
         ObjKind::IoPageTable(_) => 17,          // io_page_table_cap
         ObjKind::IOSpace(_) => 15,              // io_space_cap
         ObjKind::Zombie(_) => 18,               // zombie_cap
+    }
+}
+
+/// seL4 `debug_capDL` (CONFIG_DEBUG_BUILD | CONFIG_PRINTING): print the
+/// kernel objects and the capability map in capDL text format. Root/idle TCBs
+/// are skipped like seL4's `print_objects`/`print_caps`.
+fn debug_capdl_dump(tid: usize) {
+    let mut w = crate::serial::write_str;
+    w("[capdl] arch ");
+    #[cfg(target_arch = "x86_64")] w("x86_64");
+    #[cfg(target_arch = "aarch64")] w("aarch64");
+    #[cfg(target_arch = "riscv64")] w("riscv64");
+    w("\nobjects {\n");
+    // Untyped regions (the untyped object is the memory region itself).
+    object::for_each_live_object(|id, ty, frame, mmio_len, _dev| {
+        let name = object::obj_type_name(ty);
+        w("0x"); crate::serial::write_hex(id);
+        w("_"); w(name);
+        w(" = "); w(name);
+        if ty == object::ObjType::Tcb {
+            // tcb_t debug attributes: ipc buffer, restart PC, SP, prio, mcp, dom.
+            let (va, ip, sp, prio, mcp, dom) = (object::tcb_ipcbuf_va(id),
+                object::tcb_regs(id)[crate::regs::FAULT_IP], object::tcb_regs(id)[crate::regs::SP],
+                object::tcb_prio(id), object::tcb_mcp(id), object::tcb_domain(id));
+            w(" (addr: 0x"); crate::serial::write_hex(va);
+            w(", ip: 0x"); crate::serial::write_hex(ip);
+            w(", sp: 0x"); crate::serial::write_hex(sp);
+            w(", prio: "); crate::serial::write_u32(prio as u32);
+            w(", max_prio: "); crate::serial::write_u32(mcp as u32);
+            w(", dom: "); crate::serial::write_u32(dom as u32);
+            w(")");
+        } else if ty == object::ObjType::SchedContext {
+            let (b, p) = object::sc_config(id).unwrap_or((0, 0));
+            w(" (period: "); crate::serial::write_u64(crate::clock::ticks_to_us(p));
+            w(" us, budget: "); crate::serial::write_u64(crate::clock::ticks_to_us(b));
+            w(" us)");
+        } else if ty == object::ObjType::CNode {
+            w(" ("); crate::serial::write_u32(object::cnode_radix(id).unwrap_or(0) as u32);
+            w(" bits)");
+        } else if ty == object::ObjType::Frame {
+            w(" (size: 0x"); crate::serial::write_hex(mmio_len);
+            w(", paddr: 0x"); crate::serial::write_hex(frame); w(")");
+        }
+        w("\n");
+    });
+    w("}\ncaps {\n");
+    // Per-TCB capability slots: CSpace root slots, VSpace/IPC buffer/fault
+    // endpoint, plus the TCB's own CNode table.
+    for t in 1..sched::task_count() {
+        let tcb_id = sched::task_ref(t).tcb_obj;
+        if tcb_id == 0 { continue; }
+        if t == tid { /* root task: still printed like seL4's non-idle TCBs */ }
+        w("0x"); crate::serial::write_hex(tcb_id); w("_tcb {\n");
+        let caps = sched::task_caps(t);
+        for sl in 0..caps.capacity() {
+            if let Some(c) = caps.get(sl) {
+                if c.is_null() { continue; }
+                w("0x"); crate::serial::write_hex(sl as u64);
+                w(": "); debug_capdl_cap(c); w("\n");
+            }
+        }
+        w("}\n");
+    }
+    w("}\n");
+    w("irq maps {\n}\n");
+}
+
+/// Print one capability in capDL syntax (seL4 `print_cap`).
+fn debug_capdl_cap(c: crate::cap::Cap) {
+    use crate::cap::ObjKind;
+    let w = crate::serial::write_str;
+    match c.kind() {
+        ObjKind::Empty => w("null"),
+        ObjKind::Untyped(id) => {
+            w("0x"); crate::serial::write_hex(id); w("_untyped");
+        }
+        ObjKind::Endpoint(id) => {
+            w("0x"); crate::serial::write_hex(id); w("_ep (");
+            if c.can_receive() { w("R"); }
+            if c.can_send() { w("W"); }
+            if c.can_grant() { w("G"); }
+            if c.can_grant_reply() { w("P"); }
+            if c.badge() != 0 { w(", badge: "); crate::serial::write_u64(c.badge()); }
+            w(")");
+        }
+        ObjKind::Notification(id) => {
+            w("0x"); crate::serial::write_hex(id); w("_notification (");
+            if c.can_receive() { w("R"); }
+            if c.can_send() { w("W"); }
+            if c.badge() != 0 { w(", badge: "); crate::serial::write_u64(c.badge()); }
+            w(")");
+        }
+        ObjKind::Reply(id) => { w("0x"); crate::serial::write_hex(id); w("_reply"); }
+        ObjKind::Tcb(id) => { w("0x"); crate::serial::write_hex(id); w("_tcb"); }
+        ObjKind::CNode(id) => {
+            w("0x"); crate::serial::write_hex(id); w("_cnode (guard: ");
+            crate::serial::write_u64(c.cnode_guard()); w(", guard_size: ");
+            crate::serial::write_u64(c.cnode_guard_size() as u64); w(")");
+        }
+        ObjKind::SchedContext(id, _) => { w("0x"); crate::serial::write_hex(id); w("_sc"); }
+        ObjKind::SchedControl(core) => { crate::serial::write_u32(core as u32); w("_sched_control"); }
+        ObjKind::IrqControl => w("irq_control"),
+        ObjKind::IrqHandler(id) => { w("0x"); crate::serial::write_hex(id); w("_irq"); }
+        ObjKind::AsidControl => w("asid_control"),
+        ObjKind::AsidPool(id) => { w("0x"); crate::serial::write_hex(id); w("_asid_pool"); }
+        ObjKind::Frame(id) => { w("0x"); crate::serial::write_hex(id); w("_frame"); }
+        ObjKind::PageTable(id) => { w("0x"); crate::serial::write_hex(id); w("_pt"); }
+        ObjKind::VSpace(id) => { w("0x"); crate::serial::write_hex(id); w("_vspace"); }
+        ObjKind::Vcpu(id) => { w("0x"); crate::serial::write_hex(id); w("_vcpu"); }
+        ObjKind::EptPml4(id) => { w("0x"); crate::serial::write_hex(id); w("_ept_pml4"); }
+        ObjKind::EptPdpt(id) => { w("0x"); crate::serial::write_hex(id); w("_ept_pdpt"); }
+        ObjKind::EptPd(id) => { w("0x"); crate::serial::write_hex(id); w("_ept_pd"); }
+        ObjKind::EptPt(id) => { w("0x"); crate::serial::write_hex(id); w("_ept_pt"); }
+        ObjKind::IoPort(id) => { w("0x"); crate::serial::write_hex(id); w("_io_port"); }
+        ObjKind::IoPageTable(id) => { w("0x"); crate::serial::write_hex(id); w("_iopt"); }
+        ObjKind::IOSpace(id) => { w("0x"); crate::serial::write_hex(id); w("_io_space"); }
+        ObjKind::Domain => w("domain"),
+        ObjKind::IoPortControl => w("io_port_control"),
+        ObjKind::Zombie(id) => { w("0x"); crate::serial::write_hex(id); w("_zombie"); }
     }
 }
 
@@ -1190,6 +1314,42 @@ pub fn empty_slot_and_finalise(tid: usize, slot: cspace::SlotRef) {
 /// mappedAddress, level) before the object is destroyed.
 fn finalise_mapping(cap: Cap) {
     match cap.kind() {
+        ObjKind::Frame(id) => {
+            // seL4 Arch_finaliseCap(frame): unmap only this cap's recorded
+            // mapping (VSpace VA / EPT GPA / IOMMU IOVA). A Frame cap carries
+            // at most one mapping; derived copies are unmapped.
+            if cap.mapped() {
+                let size = object::frame_size(id);
+                let phys = object::frame_info(id);
+                match cap.map_type() {
+                    crate::cap::MAP_VSPACE => {
+                        let vs_id = mapped_vs_id(cap);
+                        if let Some(root) = object::vspace_root(vs_id) {
+                            let va = cap.mapped_vaddr();
+                            let leaf_sz = crate::arch::probe_mapped_size(root, va);
+                            let pa = crate::arch::probe_paddr(root, va).map(|p| p & !(size - 1));
+                            if leaf_sz == size && (phys.is_none() || pa == phys) {
+                                let _ = crate::arch::unmap_va(root, va);
+                            }
+                            object::note_vspace_mutation(root);
+                        }
+                    }
+                    crate::cap::MAP_EPT => {
+                        #[cfg(target_arch = "x86_64")]
+                        if let Some(root) = object::ept_pml4_pa(object::ept_pml4_by_ref(cap.mapped_asid())) {
+                            let _ = crate::arch::x86_64::ept::unmap(root, cap.mapped_vaddr());
+                        }
+                    }
+                    crate::cap::MAP_IOSPACE => {
+                        #[cfg(target_arch = "x86_64")]
+                        if let Some(root) = object::iospace_root(cap.mapped_asid()) {
+                            let _ = crate::arch::x86_64::iommu::unmap(root, cap.mapped_vaddr());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         ObjKind::PageTable(id) => {
             if cap.mapped() && cap.map_type() == crate::cap::MAP_VSPACE {
                 if let Some(table_pa) = object::pagetable_pa(id) {

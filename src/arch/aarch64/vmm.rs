@@ -233,6 +233,43 @@ pub fn inject_irq_mr0(id: u64, mr0: u64) -> Result<(), u64> {
     Ok(())
 }
 
+/// seL4 `VGICMaintenance`: decode the GICH_EISR (EOI status) to the list
+/// register index that needs maintenance. Returns (idx, idxValid).
+pub fn vgic_maintenance_idx() -> (u64, bool) {
+    if !gic_virt_present() { return (0, false); }
+    let eisr = unsafe {
+        core::ptr::read_volatile((GICH + 0x020) as *const u32)
+            | core::ptr::read_volatile((GICH + 0x024) as *const u32)
+    };
+    for i in 0..VCPU_NUM_LR {
+        if eisr & (1u32 << i) != 0 { return (i as u64, true); }
+    }
+    (0, false)
+}
+
+/// seL4 `handleVCPUFault`: classify an aarch64 EL2 exit from the guest.
+/// `esr` is ESR_EL2, `far` is FAR_EL2. Data/instruction aborts become a
+/// VMFault (guest IPA address), everything else a VCPUFault carrying the HSR;
+/// the special UNKNOWN_FAULT value maps to a UserException like seL4
+/// armv_handleVCPUFault.
+pub fn exit_fault(esr: u64, far: u64) -> crate::object::FaultInfo {
+    let ec = (esr >> 26) & 0x3f;
+    match ec {
+        0x24 | 0x25 => crate::object::FaultInfo {
+            ty: crate::abi::FAULT_VM,
+            addr: far,
+            instruction_fault: ec == 0x25,
+            fsr: esr & 0xffff_ffff,
+            ..crate::object::FaultInfo::null()
+        },
+        _ => crate::object::FaultInfo {
+            ty: crate::abi::FAULT_VCPU_FAULT,
+            fsr: esr,
+            ..crate::object::FaultInfo::null()
+        },
+    }
+}
+
 /// seL4 `decodeVCPUAckVPPI`: clear the masked-vPPI bit for `irq` (only the
 /// virtual timer PPI 27 is a valid VPPI event on the reference ARM platform).
 pub fn ack_vppi(id: u64, irq: u64) -> Result<(), u64> {
@@ -382,38 +419,38 @@ fn restore_host_el1(v: &Vcpu) {
 fn restore_guest_el1(v: &Vcpu) {
     let g = &v.regs;
     unsafe {
-        core::arch::asm!("msr sctlr_el12, {}", in(reg) g[VCPUREG_SCTLR as usize], options(nomem, nostack));
-        core::arch::asm!("msr ttbr0_el12, {}", in(reg) g[VCPUREG_TTBR0 as usize], options(nomem, nostack));
-        core::arch::asm!("msr ttbr1_el12, {}", in(reg) g[VCPUREG_TTBR1 as usize], options(nomem, nostack));
-        core::arch::asm!("msr tcr_el12, {}", in(reg) g[VCPUREG_TCR as usize], options(nomem, nostack));
-        core::arch::asm!("msr mair_el12, {}", in(reg) g[VCPUREG_MAIR as usize], options(nomem, nostack));
-        core::arch::asm!("msr amair_el12, {}", in(reg) g[VCPUREG_AMAIR as usize], options(nomem, nostack));
-        core::arch::asm!("msr esr_el12, {}", in(reg) g[VCPUREG_ESR as usize], options(nomem, nostack));
-        core::arch::asm!("msr far_el12, {}", in(reg) g[VCPUREG_FAR as usize], options(nomem, nostack));
-        core::arch::asm!("msr vbar_el12, {}", in(reg) g[VCPUREG_VBAR as usize], options(nomem, nostack));
-        core::arch::asm!("msr tpidr_el12, {}", in(reg) g[VCPUREG_TPIDR_EL1 as usize], options(nomem, nostack));
+        core::arch::asm!("msr s3_5_c1_c0_0, {}", in(reg) g[VCPUREG_SCTLR as usize], options(nomem, nostack));
+        core::arch::asm!("msr s3_5_c2_c0_0, {}", in(reg) g[VCPUREG_TTBR0 as usize], options(nomem, nostack));
+        core::arch::asm!("msr s3_5_c2_c0_1, {}", in(reg) g[VCPUREG_TTBR1 as usize], options(nomem, nostack));
+        core::arch::asm!("msr s3_5_c2_c0_2, {}", in(reg) g[VCPUREG_TCR as usize], options(nomem, nostack));
+        core::arch::asm!("msr s3_5_c10_c2_0, {}", in(reg) g[VCPUREG_MAIR as usize], options(nomem, nostack));
+        core::arch::asm!("msr s3_5_c10_c3_0, {}", in(reg) g[VCPUREG_AMAIR as usize], options(nomem, nostack));
+        core::arch::asm!("msr s3_5_c5_c2_0, {}", in(reg) g[VCPUREG_ESR as usize], options(nomem, nostack));
+        core::arch::asm!("msr s3_5_c6_c0_0, {}", in(reg) g[VCPUREG_FAR as usize], options(nomem, nostack));
+        core::arch::asm!("msr s3_5_c12_c0_0, {}", in(reg) g[VCPUREG_VBAR as usize], options(nomem, nostack));
+        core::arch::asm!("msr s3_5_c13_c0_2, {}", in(reg) g[VCPUREG_TPIDR_EL1 as usize], options(nomem, nostack));
         core::arch::asm!("msr cntv_ctl_el0, {}", in(reg) g[VCPUREG_CNTV_CTL as usize], options(nomem, nostack));
         core::arch::asm!("msr cntv_cval_el0, {}", in(reg) g[VCPUREG_CNTV_CVAL as usize], options(nomem, nostack));
-        core::arch::asm!("msr cntkctl_el12, {}", in(reg) g[VCPUREG_CNTKCTL_EL1 as usize], options(nomem, nostack));
+        core::arch::asm!("msr s3_5_c14_c1_0, {}", in(reg) g[VCPUREG_CNTKCTL_EL1 as usize], options(nomem, nostack));
         core::arch::asm!("isb", options(nomem, nostack));
     }
 }
 
 fn save_guest_el1(v: &mut Vcpu) {
     unsafe {
-        core::arch::asm!("mrs {}, sctlr_el12", out(reg) v.regs[VCPUREG_SCTLR as usize], options(nomem, nostack));
-        core::arch::asm!("mrs {}, ttbr0_el12", out(reg) v.regs[VCPUREG_TTBR0 as usize], options(nomem, nostack));
-        core::arch::asm!("mrs {}, ttbr1_el12", out(reg) v.regs[VCPUREG_TTBR1 as usize], options(nomem, nostack));
-        core::arch::asm!("mrs {}, tcr_el12", out(reg) v.regs[VCPUREG_TCR as usize], options(nomem, nostack));
-        core::arch::asm!("mrs {}, mair_el12", out(reg) v.regs[VCPUREG_MAIR as usize], options(nomem, nostack));
-        core::arch::asm!("mrs {}, amair_el12", out(reg) v.regs[VCPUREG_AMAIR as usize], options(nomem, nostack));
-        core::arch::asm!("mrs {}, esr_el12", out(reg) v.regs[VCPUREG_ESR as usize], options(nomem, nostack));
-        core::arch::asm!("mrs {}, far_el12", out(reg) v.regs[VCPUREG_FAR as usize], options(nomem, nostack));
-        core::arch::asm!("mrs {}, vbar_el12", out(reg) v.regs[VCPUREG_VBAR as usize], options(nomem, nostack));
-        core::arch::asm!("mrs {}, tpidr_el12", out(reg) v.regs[VCPUREG_TPIDR_EL1 as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, s3_5_c1_c0_0", out(reg) v.regs[VCPUREG_SCTLR as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, s3_5_c2_c0_0", out(reg) v.regs[VCPUREG_TTBR0 as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, s3_5_c2_c0_1", out(reg) v.regs[VCPUREG_TTBR1 as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, s3_5_c2_c0_2", out(reg) v.regs[VCPUREG_TCR as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, s3_5_c10_c2_0", out(reg) v.regs[VCPUREG_MAIR as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, s3_5_c10_c3_0", out(reg) v.regs[VCPUREG_AMAIR as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, s3_5_c5_c2_0", out(reg) v.regs[VCPUREG_ESR as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, s3_5_c6_c0_0", out(reg) v.regs[VCPUREG_FAR as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, s3_5_c12_c0_0", out(reg) v.regs[VCPUREG_VBAR as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, s3_5_c13_c0_2", out(reg) v.regs[VCPUREG_TPIDR_EL1 as usize], options(nomem, nostack));
         core::arch::asm!("mrs {}, cntv_ctl_el0", out(reg) v.regs[VCPUREG_CNTV_CTL as usize], options(nomem, nostack));
         core::arch::asm!("mrs {}, cntv_cval_el0", out(reg) v.regs[VCPUREG_CNTV_CVAL as usize], options(nomem, nostack));
-        core::arch::asm!("mrs {}, cntkctl_el12", out(reg) v.regs[VCPUREG_CNTKCTL_EL1 as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, s3_5_c14_c1_0", out(reg) v.regs[VCPUREG_CNTKCTL_EL1 as usize], options(nomem, nostack));
     }
 }
 

@@ -332,6 +332,14 @@ pub const FAULT_UNKNOWN_SYSCALL: u64 = 2;
 pub const FAULT_USER_EXCEPTION: u64 = 3;
 pub const FAULT_TIMEOUT: u64 = 5;
 pub const FAULT_VM: u64 = 6;
+// aarch64 hypervisor fault types (seL4 arch/arm shared_types.bf).
+pub const FAULT_VGIC_MAINTENANCE: u64 = 7;
+pub const FAULT_VCPU_FAULT: u64 = 8;
+pub const FAULT_VPPI_EVENT: u64 = 9;
+// MR indices for the aarch64 VCPU faults.
+pub const VGICMAINT_IDX: usize = 0;
+pub const VCPUFAULT_HSR: usize = 0;
+pub const VPPIEVENT_IRQ: usize = 0;
 
 // seL4_TCBFlag bits (libsel4/include/sel4/constants.h)
 pub const TCB_FLAG_FPU_DISABLED: u64 = 0x1;

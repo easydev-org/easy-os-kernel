@@ -382,6 +382,39 @@ fn irq_handler_arm_inner(f: &mut TrapFrame) -> *mut TrapFrame {
         crate::sched::preempt(from_user);
         return f as *mut TrapFrame;
     }
+    // seL4 VPPIEvent (virtual timer PPI 27) / VGICMaintenance (INTID 25):
+    // deliver a VCPU fault to the current thread's fault endpoint when it has
+    // a bound VCPU (the guest is the thread's EL1 context).
+    if intid == 27 || intid == 25 {
+        let tid = crate::sched::cur_tid();
+        let has_vcpu = tid != 0 && crate::sched::task_ref(tid).vcpu_obj != 0;
+        if has_vcpu {
+            {
+                let t = crate::sched::task_mut(tid);
+                t.fault = if intid == 27 {
+                    crate::object::FaultInfo {
+                        ty: crate::abi::FAULT_VPPI_EVENT, number: 27,
+                        ..crate::object::FaultInfo::null()
+                    }
+                } else {
+                    // seL4 VGICMaintenance: idxValid from GICH_EISR; without a
+                    // valid LR index the fault carries IDX = -1.
+                    let (idx, valid) = crate::arch::aarch64::vmm::vgic_maintenance_idx();
+                    crate::object::FaultInfo {
+                        ty: crate::abi::FAULT_VGIC_MAINTENANCE,
+                        number: idx, code: if valid { 1 } else { 0 },
+                        ..crate::object::FaultInfo::null()
+                    }
+                };
+                t.lookup_fault = crate::error::LookupFault::none();
+            }
+            crate::arch::aarch64::timer::irq_eoi(iar);
+            crate::syscall::handle_fault_pub(tid);
+            return f as *mut TrapFrame;
+        }
+        crate::arch::aarch64::timer::irq_eoi(iar);
+        return f as *mut TrapFrame;
+    }
     // Device IRQ (GIC SPI, INTID >= 32): deliver to the Notification bound to
     // that INTID via IRQHandler and EOI, without touching the timer.
     // seL4 handleInterrupt: mask the line before signalling (IRQSignal ->

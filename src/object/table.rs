@@ -205,9 +205,12 @@ pub struct FaultInfo {
     pub ty: u64,
     pub addr: u64,
     pub in_receive_phase: bool,
+    /// VMFault FSR / aarch64 VCPUFault HSR.
     pub fsr: u64,
     pub instruction_fault: bool,
+    /// UserException number / VGICMaintenance IDX / VPPIEvent IRQ.
     pub number: u64,
+    /// UserException code / VGICMaintenance idxValid (1 = valid).
     pub code: u64,
     pub syscall_number: u64,
     pub badge: u64,
@@ -1396,6 +1399,44 @@ pub fn reply_obj_info(id: u64) -> Option<(i32, u64)> {
 }
 
 pub fn object_count() -> usize { objs().len() }
+
+/// Iterate every live Entry-backed object `(id, ty, frame, mmio_len, device)`.
+/// Used by DebugSnapshot (capDL dump) and diagnostics.
+pub fn for_each_live_object(mut f: impl FnMut(u64, ObjType, u64, u64, bool)) {
+    let t = objs();
+    for i in 0..t.len() {
+        let e = &t[i];
+        if !e.live { continue; }
+        f(obj_id_at(i), e.ty, e.frame, e.mmio_len, e.device);
+    }
+}
+
+/// Short name for an object type (capDL `print_objects` naming).
+pub fn obj_type_name(ty: ObjType) -> &'static str {
+    match ty {
+        ObjType::Endpoint => "ep",
+        ObjType::Notification => "notification",
+        ObjType::Untyped => "untyped",
+        ObjType::Frame => "frame",
+        ObjType::Tcb => "tcb",
+        ObjType::SchedContext => "sc",
+        ObjType::VSpace => "vspace",
+        ObjType::Vcpu => "vcpu",
+        ObjType::Reply => "reply",
+        ObjType::CNode => "cnode",
+        ObjType::IrqHandler => "irq",
+        ObjType::PageTable => "pt",
+        ObjType::IrqControl => "irq_control",
+        ObjType::AsidPool => "asid_pool",
+        ObjType::IoPort => "io_port",
+        ObjType::IoPageTable => "iopt",
+        ObjType::EptPml4 => "ept_pml4",
+        ObjType::EptPdpt => "ept_pdpt",
+        ObjType::EptPd => "ept_pd",
+        ObjType::EptPt => "ept_pt",
+        ObjType::IosSpace => "io_space",
+    }
+}
 
 pub(crate) fn idx(id: u64) -> Option<usize> {
     if id < 0x1000 { return None; }

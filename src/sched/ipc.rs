@@ -415,6 +415,19 @@ pub(crate) fn do_fault_transfer(badge: u64, sender: usize, receiver: usize) {
             words[TIMEOUT_CONSUMED] = fault.consumed;
             n = 2;
         }
+        // seL4 Arch_setMRs_fault (aarch64): one MR per VCPU fault.
+        FAULT_VGIC_MAINTENANCE => {
+            words[VGICMAINT_IDX] = if fault.code != 0 { fault.number } else { u64::MAX };
+            n = 1;
+        }
+        FAULT_VCPU_FAULT => {
+            words[VCPUFAULT_HSR] = fault.fsr;
+            n = 1;
+        }
+        FAULT_VPPI_EVENT => {
+            words[VPPIEVENT_IRQ] = fault.number;
+            n = 1;
+        }
         _ => {}
     }
     let rt = task_mut(receiver);
@@ -485,7 +498,7 @@ pub(crate) fn handle_fault_reply(receiver: usize, sender: usize) -> bool {
     let length = mi_length(tag) as usize;
     let fault = task_ref(receiver).fault;
     match fault.ty {
-        FAULT_CAP | FAULT_VM => true,
+        FAULT_CAP | FAULT_VM | FAULT_VGIC_MAINTENANCE | FAULT_VCPU_FAULT | FAULT_VPPI_EVENT => true,
         FAULT_UNKNOWN_SYSCALL => {
             let n = length.min(regs::N_SYSCALL_MSG);
             copy_fault_reply_mrs(sender, receiver, &regs::SYSCALL_MSG_CTX, n);

@@ -491,6 +491,25 @@ pub fn return_to_user() -> ! {
     loop {
         let tid = cur();
         if tid != 0 && valid_tid(tid) {
+            #[cfg(target_arch = "aarch64")]
+            {
+                // seL4: a thread bound to a VCPU with ThreadState_RunningVM
+                // resumes its guest at EL1 on activation (vcpu_restore + eret
+                // to EL1, not EL0). handle_vm_enter() performs one guest
+                // entry and converts the exit into the SYS_VM_ENTER ABI; if
+                // the thread is still ST_RUNNING_VM after a reschedule it
+                // re-enters here.
+                let t = task_ref(tid);
+                if t.state == ST_RUNNING_VM && t.vcpu_obj != 0 {
+                    let h = match crate::object::vcpu_handle(t.vcpu_obj) {
+                        Some(h) => h,
+                        None => 0,
+                    };
+                    if h != 0 {
+                        let _ = crate::vmm::run(h);
+                    }
+                }
+            }
             let (cr3, tls_base, fpu_disabled) = {
                 let t = task_ref(tid);
                 (t.cr3, t.tls_base, t.fpu_disabled)

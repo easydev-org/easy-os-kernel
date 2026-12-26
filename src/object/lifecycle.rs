@@ -250,9 +250,9 @@ pub fn destroy(id: u64) -> usize {
     }
     if let Some((size, device, freeable)) = crate::object::frame_unregister(id) {
         let pages = core::cmp::max(1, (size / pmm::FRAME_SIZE as u64) as usize);
-        for p in 0..pages {
-            crate::sched::unmap_frame_everywhere(id + (p * pmm::FRAME_SIZE) as u64);
-        }
+        // The mapping (if any) was unmapped by finalise_mapping from the
+        // capability's own mapped ASID/address/type fields (seL4
+        // Arch_finaliseCap(frame)); do not sweep other VSpaces here.
         if freeable && !device {
             for p in 0..pages {
                 pmm::free_frame(id + (p * pmm::FRAME_SIZE) as u64);
