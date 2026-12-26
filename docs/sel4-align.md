@@ -4,11 +4,11 @@ Formal verification is out of scope; this document tracks functional /
 authority-model alignment with seL4 in the kernel repository, verified by
 `ktest` on all three targets and `easyrt/tests/abi_check.py`.
 
-| target | accelerator | ktest (e3b97184 baseline) |
+| target | accelerator | ktest (current) |
 |---|---|---|
-| x86_64 | KVM | ~330 PASS |
-| aarch64 | TCG (virt, secure=on) | ~250 PASS |
-| riscv64 | TCG (virt) | ~250 PASS |
+| x86_64 | KVM | 542 PASS / 0 FAIL |
+| aarch64 | TCG (virt, secure=on) | 438 PASS / 0 FAIL |
+| riscv64 | TCG (virt) | 436 PASS / 0 FAIL |
 
 The authoritative current state is the source tree; audit history and the
 remaining fix list live on the `sel4-ref-audit` branch:
@@ -290,6 +290,12 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
 - `SYS_DEBUG_SNAPSHOT` dumps the kernel objects and per-TCB capability map in
   capDL text format (`[capdl] objects { } / caps { }`), matching seL4
   `debug_capDL`.
+- Reference configuration parity: `CONFIG_KERNEL_MCS=y`, `SMP=y`, `IOMMU=y`,
+  `VTX=y`, `X86_64_VTX_64BIT_GUESTS=y`, `ARM_HYPERVISOR=y`, `DEBUG_BUILD=y`,
+  `PRINTING=y`, `SET_TLS_BASE_SELF=y`; `HARDWARE_DEBUG_API=n`,
+  `ALLOW_SMC_CALLS=n` (the `ARMSMCCall` label 43 is retained per the seL4
+  XML, but no `smc_cap` is exposed, matching the reference config),
+  `ARM_SMMU=n`, `TK1_SMMU=n`, `BENCHMARKS=n`, `DANGEROUS=n`.
 
 ## Tests
 - `bash ktest/build.sh x86_64` (KVM), `aarch64` (TCG), `riscv64` (TCG):
