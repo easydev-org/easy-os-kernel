@@ -114,8 +114,7 @@ pub fn lookup_cap(tid: usize, cptr: u64) -> Result<(Cap, SlotRef), LookupFault> 
 /// whose CSpace root is a standard radix-12 CNode with the root guard. Falls
 /// back to None (caller takes the slow path) for any other CSpace shape.
 #[inline]
-pub fn fast_lookup_cap(tid: usize, cptr: u64) -> Option<Cap> {
-    let t = sched::task_ref(tid);
+pub fn fast_lookup_cap_t(t: &sched::Task, cptr: u64) -> Option<Cap> {
     // Task.root_cap mirrors the TCB embedded CSpace-root slot (tcb_set_slot)
     // and is updated whenever the task's CSpace root changes; read it directly
     // instead of walking tcb_slot -> object table on every fastpath lookup.
@@ -131,6 +130,10 @@ pub fn fast_lookup_cap(tid: usize, cptr: u64) -> Option<Cap> {
     // Guard against a stale cached pointer (CNode destroyed/reused).
     if tbl.base() != t.cspace { return None; }
     Some(tbl.get_raw(cptr as usize))
+}
+#[inline]
+pub fn fast_lookup_cap(tid: usize, cptr: u64) -> Option<Cap> {
+    fast_lookup_cap_t(sched::task_ref(tid), cptr)
 }
 
 /// seL4 `lookupSlotForCNodeOp(isSource, root, capptr, depth)`.

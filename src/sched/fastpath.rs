@@ -31,7 +31,7 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     if cur.pref_cpu as usize != core { return false; }
 
     // Fast capability lookup (root CNode, radix 12).
-    let ep_cap = match crate::cspace::fast_lookup_cap(tid, cptr) { Some(c) => c, None => return false };
+    let ep_cap = match crate::cspace::fast_lookup_cap_t(cur, cptr) { Some(c) => c, None => return false };
     if ep_cap.cap_type() != crate::cap::captype::ENDPOINT { return false; }
     if !ep_cap.can_send() || (!ep_cap.can_grant() && !ep_cap.can_grant_reply()) { return false; }
     let ep_id = ep_cap.endpoint_ptr();
@@ -125,11 +125,11 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     if cur.pref_cpu as usize != core { return false; }
 
     // Endpoint cap (receive right) and Reply cap.
-    let ep_cap = match crate::cspace::fast_lookup_cap(tid, cptr) { Some(c) => c, None => return false };
+    let ep_cap = match crate::cspace::fast_lookup_cap_t(cur, cptr) { Some(c) => c, None => return false };
     if ep_cap.cap_type() != crate::cap::captype::ENDPOINT || !ep_cap.can_receive() { return false; }
     let ep_id = ep_cap.endpoint_ptr();
     if ep_id == 0 { return false; }
-    let reply_cap = match crate::cspace::fast_lookup_cap(tid, reply_cptr) { Some(c) => c, None => return false };
+    let reply_cap = match crate::cspace::fast_lookup_cap_t(cur, reply_cptr) { Some(c) => c, None => return false };
     if reply_cap.cap_type() != crate::cap::captype::REPLY { return false; }
     let reply_obj = reply_cap.reply_ptr();
     if reply_obj == 0 { return false; }
