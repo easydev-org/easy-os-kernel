@@ -207,8 +207,10 @@ pub fn send_resched_ipi(core: usize) {
 ///   gs:[0]  core index            (this_cpu() reads this)
 ///   gs:[8]  syscall kernel RSP    (kernel stack top of the running task)
 ///   gs:[16] scratch: user RSP saved by the entry stub
+///   gs:[24] current task's saved TrapFrame pointer (set on return_to_user)
+///   gs:[32] scratch: user RDI saved by the entry stub
 /// Per-CPU syscall state: each core writes its own slot (GS base points at it).
-static PERCPU: SyncCell<[[u64; 4]; MAX_CPUS]> = SyncCell::new([[0, 0, 0, 0]; MAX_CPUS]);
+static PERCPU: SyncCell<[[u64; 8]; MAX_CPUS]> = SyncCell::new([[0; 8]; MAX_CPUS]);
 pub fn set_gs_core(core: usize) {
     let c = core & (MAX_CPUS - 1);
     unsafe {
@@ -225,6 +227,13 @@ pub fn set_gs_core(core: usize) {
 #[inline]
 pub fn gs_rsp_addr(core: usize) -> u64 {
     unsafe { &raw const (*PERCPU.get())[core & (MAX_CPUS - 1)][1] as u64 }
+}
+/// Set gs:[24] = pointer to the current task's saved register frame (TrapFrame
+/// layout). syscall_entry stores user registers directly there (seL4
+/// currentThreadUserContext), avoiding a stack frame + copy.
+#[inline]
+pub fn set_gs_regs_ptr(core: usize, ptr: u64) {
+    unsafe { (*PERCPU.get())[core & (MAX_CPUS - 1)][3] = ptr; }
 }
 /// Copy the trampoline to 0x8000 and write its fixed data slots.
 /// Base of the first per-AP trampoline page. Each AP (core 1,2,...) gets its own

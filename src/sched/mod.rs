@@ -672,6 +672,7 @@ pub fn return_to_user() -> ! {
                 } else {
                     crate::smp::ap_stack_top_pub(core)
                 };
+                crate::smp::set_gs_regs_ptr(core, task_ref(tid).regs.as_ptr() as u64);
                 unsafe { user::enter_user_frame_regs(cr3, task_ref(tid).regs.as_ptr(), ksp) }
             }
             #[cfg(target_arch = "aarch64")]

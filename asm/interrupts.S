@@ -83,65 +83,43 @@ isr_syscall:
  */
     .global syscall_entry
 syscall_entry:
-    cld                 /* FMASK clears DF on entry; keep kernel DF=0 explicitly */
-    /* Save user RSP into GS scratch (gs:[16]) so we can reload it on return. */
+    cld                 /* FMASK clears DF on entry; keep kernel DF=0 */
+    /* Save user RSP / RDI in GS scratch, then switch to the kernel stack. */
     movq %rsp, %gs:16
-    /* Switch to the kernel stack for this task/core. */
+    movq %rdi, %gs:32
     movq %gs:8, %rsp
-    /* Full TrapFrame (22 words, same layout as the int-0x80 path): the syscall
-     * delegation / OS-server model needs EVERY GPR in the shared trap-frame page,
-     * including callee-saved r12-r15/rbp/rbx, so save and restore the complete
-     * register set. Per the syscall ABI rcx/r11 are clobbered by `syscall` itself
-     * (they carry return RIP/RFLAGS). */
-    subq $176, %rsp
-    movq %r15, 0(%rsp)
-    movq %r14, 8(%rsp)
-    movq %r13, 16(%rsp)
-    movq %r12, 24(%rsp)
-    movq %r10, 40(%rsp)
-    movq %r9,  48(%rsp)
-    movq %r8,  56(%rsp)
-    movq %rbp, 64(%rsp)
-    movq %rdi, 72(%rsp)
-    movq %rsi, 80(%rsp)
-    movq %rdx, 88(%rsp)
-    movq %rbx, 104(%rsp)
-    movq %rax, 112(%rsp)        /* rax = syscall number / return value */
-    movq $0x80, 120(%rsp)       /* vector = syscall */
-    movq $0, 128(%rsp)          /* error = 0 */
-    movq %rcx, 136(%rsp)        /* rip   (syscall saved return RIP) */
-    movq $0x23, 144(%rsp)       /* cs = UCODE|3 */
-    movq %r11, 152(%rsp)        /* rflags */
+    andq $-16, %rsp
+    /* gs:[24] points at the current task's saved TrapFrame (seL4
+     * currentThreadUserContext): store user registers directly there. */
+    movq %gs:24, %rdi
+    movq %rax, 14*8(%rdi)       /* rax = syscall number */
+    movq %r15, 0*8(%rdi)
+    movq %r14, 1*8(%rdi)
+    movq %r13, 2*8(%rdi)
+    movq %r12, 3*8(%rdi)
+    movq $0,   4*8(%rdi)        /* r11 clobbered by syscall */
+    movq %r10, 5*8(%rdi)
+    movq %r9,  6*8(%rdi)
+    movq %r8,  7*8(%rdi)
+    movq %rbp, 8*8(%rdi)
+    movq %gs:32, %rax
+    movq %rax, 9*8(%rdi)        /* rdi */
+    movq %rsi, 10*8(%rdi)
+    movq %rdx, 11*8(%rdi)
+    movq $0,   12*8(%rdi)       /* rcx clobbered by syscall */
+    movq %rbx, 13*8(%rdi)
+    movq $0x80, 15*8(%rdi)      /* vector */
+    movq $0, 16*8(%rdi)         /* error */
+    movq %rcx, 17*8(%rdi)       /* rip */
+    movq $0x23, 18*8(%rdi)      /* cs */
+    movq %r11, 19*8(%rdi)       /* rflags */
     movq %gs:16, %rax
-    movq %rax, 160(%rsp)        /* rsp   (user stack) */
-    movq $0x1b, 168(%rsp)       /* ss = UDATA|3 */
-    /* syscall clobbers rcx (-> return RIP) and r11 (-> user RFLAGS). Store
-     * zero in those TrapFrame GPR slots so a delegated syscall never sees
-     * stale kernel-stack words in the shared trap-frame page. */
-    movq $0, 32(%rsp)           /* r11 slot (clobbered by syscall) */
-    movq $0, 96(%rsp)           /* rcx slot (clobbered by syscall) */
-    movq %rsp, %rdi             /* arg0 = *mut TrapFrame */
-    sti                         /* interrupts on now (we were masked by FMASK) */
-    call isr_dispatch
+    movq %rax, 20*8(%rdi)       /* rsp */
+    movq $0x1b, 21*8(%rdi)      /* ss */
+    sti
+    call syscall_dispatch_entry
     cli
-    /* Restore the full user register set + return value, then sysretq. */
-    movq 0(%rsp),  %r15
-    movq 8(%rsp),  %r14
-    movq 16(%rsp), %r13
-    movq 24(%rsp), %r12
-    movq 40(%rsp), %r10
-    movq 48(%rsp), %r9
-    movq 56(%rsp), %r8
-    movq 64(%rsp), %rbp
-    movq 72(%rsp), %rdi
-    movq 80(%rsp), %rsi
-    movq 88(%rsp), %rdx
-    movq 104(%rsp), %rbx
-    movq 112(%rsp), %rax        /* return value */
-    movq 136(%rsp), %rcx        /* user RIP */
-    movq 152(%rsp), %r11        /* user RFLAGS */
-    movq 160(%rsp), %rsp        /* user RSP (last) */
-    sysretq
+    ud2
 
 
 

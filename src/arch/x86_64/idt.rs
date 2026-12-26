@@ -428,6 +428,18 @@ fn words_apply(f: &mut TrapFrame, w: &[u64]) {
     for i in 0..crate::arch::TRAP_WORDS { if i < w.len() { unsafe { core::ptr::write(p.add(i), w[i]) }; } }
 }
 
+/// Entry from `syscall_entry` (x86 `syscall` fastpath): the asm stub already
+/// stored the user registers directly into the current task's saved frame.
+#[no_mangle]
+pub extern "C" fn syscall_dispatch_entry() -> ! {
+    let tid = crate::sched::cur_tid();
+    if tid != 0 {
+        let scno = crate::regs::get(&crate::sched::task_ref(tid).regs, crate::regs::SCNO_REG);
+        crate::syscall::dispatch(tid, scno);
+    }
+    crate::sched::finish_user_trap();
+}
+
 fn syscall(f: &mut TrapFrame) {
     // seL4 syscall entry: the caller's register context is kept in the TCB so
     // the arch-neutral dispatcher can read/write it, then copied back into the
