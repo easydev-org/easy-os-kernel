@@ -102,6 +102,9 @@ impl Arch for X86_64 {
     fn pt_table_at(space: u64, level: u64, vaddr: u64) -> Option<u64> {
         crate::paging::pt_table_at(space, level, vaddr)
     }
+    fn slot_present_at(space: u64, level: u64, vaddr: u64) -> bool {
+        crate::paging::slot_present_at(space, level, vaddr)
+    }
     fn attach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
         crate::paging::attach_table(space, level, vaddr, child_pa)
     }

@@ -132,7 +132,13 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   and syncs the VCPU shadow LR; `receiveIPC` cancels an unexecuted reply
   object owned by a TCB blocked on reply or receive. x86 `VCPU_ReadMSR`
   returns `IA32_VMX_MISC` (0x485) on VT-x hosts; `SYS_DEBUG_PUT_CHAR/HALT`
-  fault as unknown syscalls when `PRINTING` is compiled out.
+  fault as unknown syscalls when `PRINTING` is compiled out. x86
+  `PageTable`/`PageDirectory`/`PDPT Map` checks only the parent slot at that
+  level (seL4 `lookupPDPTSlot`/`lookupPDSlot`) instead of the whole leaf walk;
+  EPT PML4 destruction frees its ASID slot (`deleteEPTASID`); `YieldTo`
+  implements seL4 `tcbYieldTo`/`scYieldFrom` and completes the yield when the
+  target SC is switched in (`schedContext_completeYieldTo`); `SchedControl`
+  `RangeError` uses the microsecond `MIN_BUDGET_US` field.
 
 ### Remaining known defects (to align with seL4)
 - Explicit PageTable model implemented on all three architectures: ring-3

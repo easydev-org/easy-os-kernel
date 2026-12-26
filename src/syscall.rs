@@ -2397,8 +2397,9 @@ fn decode_sched_control_invocation(a: &Args, core: u64, length: u64) -> Result<(
     let badge = get_arg(tid, 3);
     let flags = get_arg(tid, 4);
     // seL4 RangeError fields: rangeErrorMin = MIN_BUDGET_US (easyos WCET is
-    // 1 tick), rangeErrorMax = MAX_PERIOD_US / period_us.
-    let min_budget_us = MIN_BUDGET_TICKS;
+    // 1 tick, converted to microseconds like seL4's getKernelWcetUs-derived
+    // MIN_BUDGET_US), rangeErrorMax = MAX_PERIOD_US / period_us.
+    let min_budget_us = crate::clock::ticks_to_us(MIN_BUDGET_TICKS).max(1);
     if budget_us > MAX_PERIOD_US {
         error::set_range_error(min_budget_us, MAX_PERIOD_US);
         return Err(SE_RANGE_ERROR);
@@ -3158,8 +3159,10 @@ fn x86_table_invoke(
             error::set_failed_lookup(false, error::LookupFault::missing_capability(bits));
             return Err(SE_FAILED_LOOKUP);
         }
-        if crate::arch::probe_mapped_size(root, vaddr) != 0 { return Err(SE_DELETE_FIRST); }
-        if crate::arch::pt_table_at(root, level, vaddr).is_some() { return Err(SE_DELETE_FIRST); }
+        // seL4 lookupPDPTSlot/lookupPDSlot: only the parent slot at this
+        // level must be free; a leaf mapping at a different lower index does
+        // not conflict.
+        if crate::arch::slot_present_at(root, level, vaddr) { return Err(SE_DELETE_FIRST); }
         if !crate::arch::attach_table(root, level, vaddr, table_pa) { return Err(SE_DELETE_FIRST); }
         let mut nc = cap;
         let vs_asid = object::vspace_get_asid(vs_id).unwrap_or(0);

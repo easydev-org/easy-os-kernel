@@ -202,6 +202,13 @@ pub fn destroy(id: u64) -> usize {
     }
     if let Some(kind) = crate::object::ept_unregister(id) {
         if kind == crate::object::EptKind::Pml4 {
+            // seL4 finaliseCap(ept_pml4_cap): deleteEPTASID frees the ASID
+            // slot assigned via ASIDPoolAssign.
+            let ept_asid = crate::object::vspace::root_meta_get(id, crate::object::vspace::VS_META_ASID);
+            if ept_asid != 0 {
+                crate::object::asid_pool_free(ept_asid);
+                crate::object::vspace::root_meta_set(id, crate::object::vspace::VS_META_ASID, 0);
+            }
             crate::vmm::ept_destroy_children(id);
             // seL4 finaliseCap(EPT PML4): clear EPTP references on TCBs/VCPUs.
             for k in 0..objs().len() {

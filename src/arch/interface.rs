@@ -64,6 +64,11 @@ pub trait Arch {
     fn free_user_space(space: u64);
     /// Physical PA of the page-table page at `level` covering `vaddr`.
     fn pt_table_at(space: u64, level: u64, vaddr: u64) -> Option<u64>;
+    /// True if the parent-table slot for a PageTable at `level` is occupied at
+    /// `vaddr` (default: any table at that level present).
+    fn slot_present_at(space: u64, level: u64, vaddr: u64) -> bool {
+        Self::pt_table_at(space, level, vaddr).is_some()
+    }
     /// Install a PageTable's page into the parent table at `level` for `vaddr`.
     fn attach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool;
     /// Remove a PageTable's page from its parent table at `level` for `vaddr`
@@ -261,6 +266,8 @@ pub fn load_kernel_cr3(root: u64) {
 pub fn free_user_space(space: u64) { Impl::free_user_space(space) }
 #[inline]
 pub fn pt_table_at(space: u64, level: u64, vaddr: u64) -> Option<u64> { Impl::pt_table_at(space, level, vaddr) }
+#[inline]
+pub fn slot_present_at(space: u64, level: u64, vaddr: u64) -> bool { Impl::slot_present_at(space, level, vaddr) }
 #[inline]
 pub fn attach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool { Impl::attach_table(space, level, vaddr, child_pa) }
 #[allow(dead_code)]

@@ -151,6 +151,10 @@ pub struct Task {
     pub sc_donated_from: i32,
     /// seL4 scYieldFrom target (task tid, -1 = none).
     pub sc_yield_from: i32,
+    /// seL4 `tcbYieldTo`: the SchedContext id this caller is yielding to
+    /// (0 = none); cleared when the target SC is switched in
+    /// (`schedContext_completeYieldTo`).
+    pub tcb_yield_to: u64,
     pub ticks_run: u64,
     pub queued_send_ep: i32,
     pub queued_recv_ep: i32,
@@ -191,7 +195,7 @@ impl Task {
             faulting: false,
             pref_cpu: 0, prio: 128, domain: 0, mcp: 255,
             sc_budget: 0, sc_period: 0, sc_remaining: 0, sc_period_end: 0,
-            sc_obj: 0, sc_refill_idx: 0, sc_donated_from: -1, sc_yield_from: -1, ticks_run: 0,
+            sc_obj: 0, sc_refill_idx: 0, sc_donated_from: -1, sc_yield_from: -1, tcb_yield_to: 0, ticks_run: 0,
             queued_send_ep: NO_EP, queued_recv_ep: NO_EP,
             ep_prev: 0, ep_next: 0, ep_side: 0,
             tid: -1, name: [0u8; 16], ept: 0, fpu: FpuArea::init_state(), flags: 0,
@@ -675,6 +679,7 @@ pub fn bind_task_to_tcb_state(tid: usize, tcb_id: u64) -> Option<u64> {
                 merged.sc_refill_idx = o.sc_refill_idx;
                 merged.sc_donated_from = o.sc_donated_from;
                 merged.sc_yield_from = o.sc_yield_from;
+                merged.tcb_yield_to = o.tcb_yield_to;
                 merged.ticks_run = o.ticks_run;
                 merged.queued_send_ep = o.queued_send_ep;
                 merged.queued_recv_ep = o.queued_recv_ep;
@@ -1072,6 +1077,16 @@ pub fn schedule() {
                         t.state = ST_RUNNABLE;
                         t.blk_kind = BLK_NONE;
                         rq_enqueue_locked(yf as usize);
+                    }
+                }
+                // seL4 schedContext_completeYieldTo: a yielder whose tcbYieldTo
+                // is the SC now being activated has its yield completed.
+                let next_sc = task(next).sc_obj;
+                for i in 1..task_count() {
+                    if i == next { continue; }
+                    let ty = task(i).tcb_yield_to;
+                    if ty != 0 && ty == next_sc {
+                        task_mut(i).tcb_yield_to = 0;
                     }
                 }
                 let n = task(next);
@@ -1573,15 +1588,37 @@ pub fn preempt_point() {
 /// lower priority than the caller).
 pub fn yield_to(caller: usize, target: usize, lower_prio: bool) {
     let _ = lower_prio;
+    // seL4 invokeSchedContext_YieldTo: clear any pending tcbYieldTo on the
+    // caller (complete the previous yield), then yield to the target's SC.
+    // If the target is runnable and its priority is lower than ours (or the
+    // target is on another core), it is enqueued and the caller returns now;
+    // otherwise the caller records tcbYieldTo and the target runs next
+    // (the caller is requeued behind it).
+    let caller_sc = task_ref(caller).sc_obj;
     let t = task_ref(target);
-    if !is_runnable_state(t.state) { wake_task(target); }
-    // seL4 decodeSchedContext_YieldTo: set tcbYieldTo on the target so that
-    // when it next runs, activateThread sees tcbYieldTo and completes the
-    // yield-to (scYieldFrom). Record the caller as the yield-from task.
+    let target_runnable = is_runnable_state(t.state);
+    let cur_prio = task_ref(caller).prio;
+    let tprio = t.prio;
+    if !target_runnable {
+        // seL4: !isSchedulable(tcb) -> return_now; the target is made ready if
+        // it was blocked (the SC is active by decode checks).
+        wake_task(target);
+    }
     {
         let _l = crate::sync::SCHED.lock();
-        task_mut(target).sc_yield_from = caller as i32;
+        let ct = task_mut(caller);
+        if ct.tcb_yield_to != 0 { ct.tcb_yield_to = 0; }
+        if tprio < cur_prio {
+            // seL4: lower priority target -> dequeue/re-enqueue target, return
+            // now (caller continues after the syscall; no yield-to pending).
+            if valid_tid(target) { rq_remove_locked(target); rq_enqueue_locked(target); }
+        } else {
+            // seL4: set tcbYieldTo on the caller and scYieldFrom on the target.
+            ct.tcb_yield_to = task_ref(target).sc_obj;
+            task_mut(target).sc_yield_from = caller as i32;
+        }
     }
+    let _ = caller_sc;
     // The caller yields its timeslice; the target is enqueued and the caller is
     // moved to the back of the run queue. The trap return path reschedules.
     yield_budget(caller);

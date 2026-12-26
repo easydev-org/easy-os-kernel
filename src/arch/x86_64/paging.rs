@@ -220,6 +220,30 @@ pub fn pt_table_at(pml4: u64, level: u64, vaddr: u64) -> Option<u64> {
     }
 }
 
+/// True if the parent-table slot for a PageTable at `level` (1=PDPT in PML4,
+/// 2=PD in PDPT, 3=PT in PD) is occupied at `vaddr`. seL4
+/// lookupPDPTSlot/lookupPDSlot/lookupPTSlot only tests that one slot, not the
+/// whole 4 KiB leaf walk (a leaf mapping at a different lower-level index
+/// does not conflict with installing a table at this level).
+pub fn slot_present_at(pml4: u64, level: u64, vaddr: u64) -> bool {
+    if pml4 == 0 { return false; }
+    let i4 = PageTable::idx(vaddr, 3);
+    let i3 = PageTable::idx(vaddr, 2);
+    let i2 = PageTable::idx(vaddr, 1);
+    unsafe {
+        let e4 = *((pml4 as *const u64).add(i4));
+        if e4 & PTE_PRESENT == 0 { return false; }
+        if level <= 1 { return true; }
+        let pdpt = (e4 & !0xfff) as *const u64;
+        let e3 = *pdpt.add(i3);
+        if e3 & PTE_PRESENT == 0 { return false; }
+        if level == 2 { return true; }
+        let pd = (e3 & !0xfff) as *const u64;
+        let e2 = *pd.add(i2);
+        e2 & PTE_PRESENT != 0
+    }
+}
+
 /// A new kernel-managed VSpace root (boot/root-task VSpace): allocate a PML4
 /// page and copy the shared global kernel mapping (PML4[0]) into it.
 pub fn new_kernel_space() -> u64 {
