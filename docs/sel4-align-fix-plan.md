@@ -478,10 +478,13 @@ A39/A56 文档项、B17/B18 剩余、B20–B26 剩余、X2 清理项、X1-3/X1-5
   并显式 PageTable Map）。
 
 仍开放（与代码/环境相关）：
-- VT-d 在真实带 DMAR 的物理机上的行为验证（A61）：当前仅在 QEMU 无 DMAR 路径与
-  代码层验证，boot 已调用 `platform_attach_at` 编程 DMAR 单元。
+- VT-d 在真实带 DMAR 的物理机上的行为验证（A61）：**环境阻塞边界**——当前环境只有
+  QEMU（无 DMAR 路径），无法覆盖真机 IOMMU 硬件行为；代码层已实现 DMAR 解析、
+  `platform_attach_at` 编程与 IOSpace/IO page table 对象路径（A21/A28 已关闭），
+  QEMU 下以无 DMAR 路径（`numIOPTLevels=0`）验证。
 - **`ObjTable` 完全移除**（`e507cb04`）：无 slot 指针数组、无 Entry-address hash；
   `Entry` 32 字节（`magic/live/ty/device/next_live/frame/mmio_len`），对象 id 即
   Entry 地址，`idx(id)` 直接校验对象内存中的 magic+live；活跃对象通过 Entry 内嵌
   `next_live` 侵入式链表枚举，释放时清 magic/live 并摘链。
-- riscv 虚拟化：seL4 riscv 无 VCPU 对象，`stage2`/`vmm` 仅保留为内部机制。
+- riscv 虚拟化：**设计边界**——seL4 riscv 无 VCPU 对象，`stage2`/`vmm` 仅保留为内部
+  机制，无 ring-3 可达路径。
