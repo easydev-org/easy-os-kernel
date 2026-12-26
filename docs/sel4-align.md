@@ -162,7 +162,11 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   EPT PML4 destruction frees its ASID slot (`deleteEPTASID`); `YieldTo`
   implements seL4 `tcbYieldTo`/`scYieldFrom` and completes the yield when the
   target SC is switched in (`schedContext_completeYieldTo`); `SchedControl`
-  `RangeError` uses the microsecond `MIN_BUDGET_US` field.
+  `RangeError` uses the microsecond `MIN_BUDGET_US` field. `completeSignal`
+  performs the post-donation `refill_unblock_check` for a donated sporadic SC
+  that is not the current SC (seL4 `completeSignal`); x86 `VCPU_ReadVMCS`
+  loads the VMCS before reading (seL4 `invokeReadVMCS` requires a loaded
+  VMCS, with the four cached fields read from the Vcpu shadow).
 
 ### Remaining known defects (to align with seL4)
 - Explicit PageTable model implemented on all three architectures: ring-3
@@ -221,7 +225,8 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   created by `ASIDControlMakePool` lives in the caller's 4 KiB untyped page
   (`asid_pool_t`). The stale-reply call-sequence counter is gone: reply
   matching uses the reply's `replyTCBPtr` and the caller's pending-reply
-  back-pointer (`do_reply_transfer`), as in seL4. Frame/PageTable/EPT/IOPageTable mapping metadata
+  back-pointer (`do_reply_transfer`), as in seL4 (the `call_seq` field was
+  removed from the TCB/scheduler task state as well). Frame/PageTable/EPT/IOPageTable mapping metadata
   (isMapped/mappedASID/mappedAddress/level/IOASID) lives only in the
   capabilities, as in seL4; the Entry side-table copies (`TableState`,
   `FrameState.refs`) are gone and `finalise_cap` detaches mappings from the
