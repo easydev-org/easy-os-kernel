@@ -403,17 +403,14 @@ pub fn destroy(id: u64) -> usize {
         forget_vspace(vspace_root);
     }
     let n = crate::sched::revoke_object_everywhere(id);
-    // Device (MMIO) frames/untypeds are platform memory: unmap, never free to PMM.
+    // Device (MMIO) frames/untypeds are platform memory: never freed to the
+    // PMM. seL4 finaliseCap(untyped/frame) does not sweep other address
+    // spaces by physical address: a device Frame's own mapping is removed by
+    // finalise_mapping(cap) from the capability's mapping fields, and other
+    // still-live caps/mappings of the same MMIO window must be left intact
+    // (A51).
     if is_dev {
-        if frame != 0 {
-            let pages = core::cmp::max(1, (dead_fsize as usize) / pmm::FRAME_SIZE);
-            if ty == ObjType::Untyped {
-                let pages = (region_len as usize + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE;
-                for p in 0..pages { crate::sched::unmap_frame_everywhere(frame + (p * pmm::FRAME_SIZE) as u64); }
-            } else {
-                for p in 0..pages { crate::sched::unmap_frame_everywhere(frame + (p * pmm::FRAME_SIZE) as u64); }
-            }
-        }
+        let _ = (frame, dead_fsize, region_len);
         return n;
     }
     if frame != 0 && from_untyped {
