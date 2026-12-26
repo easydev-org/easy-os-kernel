@@ -773,3 +773,30 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
 - Remaining: Frame, PageTable, ASID pool, Endpoint and Reply still take
   their Entry record (`live/ty/frame/mmio_len/device`) from the kernel Entry
   pool; seL4 keeps no per-object kernel record for these types.
+
+## Update: Frame/PageTable/ASID pool/Endpoint/Reply use base-address ids + global tables (2026-12-26, e8af88e2)
+
+- **Frame**: object id is the physical page base; size/device/freeable live in
+  a kernel-global Frame table (`frame_register`/`frame_unregister`/
+  `frame_lookup`/`frame_lookup_phys`/`frame_for_each`). Retype, boot/image
+  frame creation and teardown use the table; frame caps carry size/device
+  (set at retype); `frame_size`/`frame_info`/`frame_is_device`,
+  `object_extent`, `frame_is_owned`, `is_device_frame` and
+  `frame_id_by_phys` consult it.
+- **PageTable**: object id is the table page PA; level/borrowed/freeable live
+  in a kernel-global PageTable table (`pagetable_register`/`unregister`/
+  `lookup`/`for_each`/`is_untyped_page_raw`). `virt.rs` functions and destroy
+  use the table.
+- **ASID pool**: object id is the 4 KiB page base; live pools live in a global
+  registry (`asid_pool_register_obj`/`unregister_obj`/`array_at`); destroy
+  clears the ASID table slot and frees kernel pages.
+- **Endpoint (16 B) / Reply (32 B)**: object ids are their untyped memory
+  addresses; live bases live in kernel-global registries; wait queues and
+  `reply_t` are read directly from object memory; destroy aborts waiters /
+  cancels the reply target and unregisters.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- Remaining: the Entry pool still backs the other object types' directory
+  slots (CNode, IrqHandler, IoPort, IosSpace, EPT/IOPageTable, plus the
+  in-object Entry types whose Entry record is placed inside object memory).
