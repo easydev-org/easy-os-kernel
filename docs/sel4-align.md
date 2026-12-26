@@ -239,11 +239,13 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   their metadata lives in kernel-global tables (Frame table: base/size/
   device/freeable; PageTable table: pa/level/borrowed/freeable; ASID pool
   registry keyed by page base; Endpoint/Reply registries of live bases, with
-  wait queues / `reply_t` read directly from object memory). Frame caps carry
-  size/device; PageTable caps carry level/mapping. Remaining: the Entry pool
-  still backs the other object types' directory slots (CNode, IrqHandler,
-  IoPort, IosSpace, EPT/IOPageTable, plus the in-object Entry types whose
-  Entry record is placed inside object memory).
+  wait queues / `reply_t` read directly from object memory). CNode (id = CTE
+  array base), IrqHandler (id = IRQ line), IoPort (tagged id), IOSpace (id =
+  IOMMU root page), EPT PML4/PDPT/PD/PT and I/O page tables (id = table page)
+  are likewise represented by kernel-global registries / tables, not Entries.
+  The kernel Entry pool has been eliminated: `ObjTable` is only the slot
+  pointer vector plus the Entry-address -> slot hash, and `init_object_table`
+  no longer reserves a kernel-untyped region.
 - (removed) `easyos_payload` / `EASY_BOOTINFO_PAYLOAD` boot chunk (seL4-legal extra
   BootInfo chunk, platform extension).
 - x86 VMM nested-KVM compatibility heuristics (guest MSR shadows, EFER/IA32e

@@ -312,11 +312,12 @@ accounting, per-core VMXON with reference counting on x86.
   have no `Entry`: their metadata lives in kernel-global tables keyed by
   object id, and Frame/PageTable capability fields carry size/device and
   level/mapping. Untyped objects are the memory region itself (id = region
-  base; size/device in a kernel-global untyped table). The kernel Entry pool
-  (carved once at boot, sized from RAM) still backs the remaining object
-  types' directory slots (CNode, IrqHandler, IoPort, IosSpace, EPT/
-  IOPageTable, and the in-object Entry types). `ObjTable` is an
-  open-addressing Entry-address -> slot directory. Untyped child/ownership tracking is the capability MDB
+  base; size/device in a kernel-global untyped table). CNode (id = CTE array
+  base), IrqHandler (id = IRQ line), IoPort (tagged id), IOSpace (id = IOMMU
+  root), EPT tables and I/O page tables (id = table page) also live in
+  kernel-global registries, not Entries. There is no kernel Entry pool:
+  `ObjTable` is only the slot pointer vector plus the Entry-address -> slot
+  hash, and every live object's Entry lives in its own untyped memory. Untyped child/ownership tracking is the capability MDB
   (`insertNewCap` under the untyped cap, `ensureNoChildren`, MDB revoke).
   `Entry` is a flat 24-byte `repr(C)` record: frame size / PageTable level /
   VCPU size / CNode radix live in `mmio_len`, the MMIO flag in `device`, and
