@@ -1183,3 +1183,13 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   `unpark_task`, legacy `SLOT_UNTYPED` alias).
 - Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
+
+## Update: aarch64 kernel timer IRQ reservation (2026-12-26, d23bd9bb)
+
+- `main` reserves the aarch64 EL1 physical timer PPI 30 as `IRQTimer`
+  (seL4 `setIRQState(IRQTimer, KERNEL_TIMER_IRQ)`) in addition to x86 PIT
+  IRQ0, so ring 3 cannot issue an IRQ handler for the kernel timer line.
+- Docs: corrected the object-directory/Entry-region history in
+  `docs/sel4-align.md` (no Entry pool/region; intrusive live list).
+- Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
