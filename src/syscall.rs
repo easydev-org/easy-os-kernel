@@ -2126,12 +2126,17 @@ fn decode_irq_handler_invocation(a: &Args, irq_id: u64) -> Result<(), u64> {
     match a.label as u32 {
         INV_IRQACKIRQ => {
             // seL4 invokeIRQHandler_AckIRQ: maskInterrupt(false, irq) unmasks
-            // the IOAPIC redirection entry (it was masked on delivery in the
-            // ISR, seL4 handleInterrupt IRQSignal). Never writes vector 0.
+            // the line (it was masked on delivery, seL4 handleInterrupt
+            // IRQSignal). Never writes vector 0.
             object::set_irq_handler_active(irq_id, false);
             #[cfg(target_arch = "x86_64")]
             if let Some((io, pin)) = object::irq_handler_pin(irq_id) {
                 let _ = crate::arch::x86_64::ioapic::mask_pin(io as u32, pin as u32, false);
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                let irq = object::irq_of_handler(irq_id);
+                if irq != 255 { let _ = crate::arch::aarch64::timer::gic_mask(irq as u32, false); }
             }
             #[cfg(target_arch = "riscv64")]
             {

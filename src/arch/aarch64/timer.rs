@@ -118,6 +118,21 @@ pub fn gic_init() {
     }
 }
 
+/// seL4 `maskInterrupt(mask, irq)`: mask/unmask an SPI via GICD_ICENABLER /
+/// GICD_ISENABLER (PPIs/SGIs use the per-core redistributor/SGI path, not
+/// used for device IRQs here).
+pub fn gic_mask(irq: u32, mask: bool) -> bool {
+    if irq < 32 || irq > 1019 { return false; }
+    unsafe {
+        let w = |off: usize, v: u32| core::ptr::write_volatile((GICD + off) as *mut u32, v);
+        let reg = 0x100 + (irq as usize / 32) * 4;
+        let bit = 1u32 << (irq % 32);
+        if mask { w(0x180 + (irq as usize / 32) * 4, bit); } else { w(reg, bit); }
+        gicd_wait_rwp();
+    }
+    true
+}
+
 /// seL4 setIRQTrigger (GIC): configure an SPI's trigger mode in GICD_ICFGR.
 /// `edge` true = edge-triggered (0b10), false = level-sensitive (0b00).
 pub fn gic_set_trigger(intid: u32, edge: bool) -> bool {

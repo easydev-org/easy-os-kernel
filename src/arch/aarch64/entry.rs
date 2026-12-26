@@ -384,8 +384,17 @@ fn irq_handler_arm_inner(f: &mut TrapFrame) -> *mut TrapFrame {
     }
     // Device IRQ (GIC SPI, INTID >= 32): deliver to the Notification bound to
     // that INTID via IRQHandler and EOI, without touching the timer.
+    // seL4 handleInterrupt: mask the line before signalling (IRQSignal ->
+    // maskInterrupt(true)); IRQHandler_AckIRQ unmasks it again. Without the
+    // mask a level-triggered SPI would re-enter the handler immediately.
     if intid >= 32 && intid != 1023 {
-        if let Some(nid) = crate::object::notification_for_irq(intid as u8) {
+        let irq = intid as u8;
+        if let Some(nid) = crate::object::notification_for_irq(irq) {
+            // seL4: mask the line on delivery for GICv2 only (GICv3 keeps the
+            // distributor enable and relies on the CPU-interface EOI).
+            if !crate::arch::aarch64::timer::gic_v3() {
+                let _ = crate::arch::aarch64::timer::gic_mask(irq as u32, true);
+            }
             crate::object::notify(nid);
         }
         crate::arch::aarch64::timer::irq_eoi(iar);
