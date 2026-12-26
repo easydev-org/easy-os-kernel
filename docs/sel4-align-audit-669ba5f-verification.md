@@ -988,3 +988,20 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   `PRINTING` is compiled out, matching seL4's `CONFIG_PRINTING` gating.
 - Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`.
+
+## Update: YieldTo tcbYieldTo, EPT ASID free, PT slot check, MIN_BUDGET_US (2026-12-26, ae43c423)
+
+- `SchedContext_YieldTo` now implements seL4 `invokeSchedContext_YieldTo`:
+  lower-priority runnable targets are re-enqueued and the caller returns
+  immediately; otherwise the caller records `tcbYieldTo` and the target
+  `scYieldFrom`, and the yield completes when the target SC is switched in
+  (`schedContext_completeYieldTo`).
+- x86 EPT PML4 destruction frees the ASID slot assigned via
+  `ASIDPoolAssign` (seL4 `deleteEPTASID`).
+- x86 `PDPT/PD/PT Map` checks only the parent-table slot at the requested
+  level (seL4 `lookupPDPTSlot`/`lookupPDSlot`/`lookupPTSlot`) rather than
+  treating any lower-level leaf as a conflict.
+- `SchedControl_ConfigureFlags` `RangeError` reports `MIN_BUDGET_US` in
+  microseconds (seL4 `MIN_BUDGET_US`) instead of ticks.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
