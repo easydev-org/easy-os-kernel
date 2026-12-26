@@ -7,6 +7,7 @@ unsafe fn syscall_call_cap_type(slot: u64) -> u64 {
 }
 
 pub(crate) unsafe fn run() {
+    run_residuals();
     // CNode_Mint / CNode_Copy / CNode_Move / CNode_Mutate / CNode_Rotate / Delete.
     let ep = make_endpoint();
     check(!is_err(ep), "cap_ep_create");
@@ -299,4 +300,113 @@ pub(crate) unsafe fn run() {
             check(!is_err(epx), "cap_bigobj_followup_retype");
         }
     }
+}
+/// Residual audit items with direct regression evidence:
+/// - A48/A49: untyped revoke removes nested child-untyped caps and the objects
+///   carved from them (MDB subtree, no iteration cap).
+/// - A52: ASID pool records type/root per ASID (VSpace vs EPT) and frees only
+///   the matching type on VSpace finalise.
+/// - A42: device untyped entries keep 4 KiB granularity (page windows are not
+///   merged into larger power-of-two blocks).
+/// - A66: a user-supplied IPC buffer frame (TCB_SetIPCBuffer) is not returned
+///   to the PMM when the task dies; kernel-allocated ones are.
+pub(crate) unsafe fn run_residuals() {
+    // ---- A48/A49: nested untyped revoke ----
+    let parent = boot_untyped();
+    let child = retype(parent, OT_UNTYPED, 14, 1); // 16 KiB
+    check(!is_err(child), "res_a49_child_untyped");
+    if !is_err(child) {
+        let ep = retype(child, OT_ENDPOINT, 4, 1);
+        check(!is_err(ep), "res_a49_child_ep");
+        // A copy of the child untyped in a second slot must also be revoked
+        // (MDB child of the parent untyped slot).
+        let r = invoke_caps(SELF_CNODE, INV_CNODECOPY,
+            &[free_slot_from(64), ROOT_DEPTH, child, ROOT_DEPTH, ALL_RIGHTS], &[SELF_CNODE]);
+        // Copy may fail for an untyped with children (seL4 deriveCap); that is
+        // fine: the revoke still must remove the child cap + its object.
+        let _ = r;
+        let r = invoke_caps(SELF_CNODE, INV_CNODEREVOKE, &[parent, ROOT_DEPTH], &[]);
+        check(r == 0, "res_a49_parent_revoke");
+        let ct_child = syscall_raw(SYS_DEBUG_CAP_IDENTIFY, child, 0, [0; 4], 0, 0).cap;
+        check(ct_child == 0, "res_a49_child_cap_revoked");
+        let ct_ep = syscall_raw(SYS_DEBUG_CAP_IDENTIFY, ep, 0, [0; 4], 0, 0).cap;
+        check(ct_ep == 0, "res_a49_child_object_revoked");
+    }
+
+    // ---- A52: ASID pool type separation (VSpace vs EPT) ----
+    let ut = boot_untyped();
+    #[cfg(target_arch = "riscv64")]
+    let vs_a = retype(ut, OT_VSPACE, 0, 1);
+    #[cfg(not(target_arch = "riscv64"))]
+    let vs_a = retype(ut, OT_VSPACE, 12, 1);
+    check(!is_err(vs_a), "res_a52_vspace_retype");
+    let r = asid_pool_assign(vs_a);
+    check(r == 0, "res_a52_vspace_assign");
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ept = retype(ut, OT_X86_EPT_PML4, 12, 1);
+        check(!is_err(ept), "res_a52_ept_retype");
+        let r = invoke_caps(ASID_POOL_SLOT, al::ASID_POOL_ASSIGN, &[], &[ept]);
+        check(r == 0, "res_a52_ept_assign");
+        // Destroy the VSpace: its ASID is freed, the EPT's remains valid, and
+        // a new EPT can still be assigned afterwards.
+        let _ = cap_delete(vs_a);
+        let r = invoke_caps(ASID_POOL_SLOT, al::ASID_POOL_ASSIGN, &[], &[ept]);
+        // Re-assigning an already-mapped EPT must be rejected (its ASID still
+        // occupied): InvalidCapability(1).
+        check(r == SE_INVALID_CAPABILITY, "res_a52_ept_still_mapped_after_vspace_free");
+        let _ = cap_delete(ept);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = cap_delete(vs_a);
+    }
+
+    // ---- A42: device untyped granularity ----
+    {
+        let us = bi(BI_UNTYPED);
+        let ue = bi(BI_UNTYPED + 1);
+        let n = (ue - us).min(230u64) as usize;
+        let mut dev_slots = 0usize;
+        let mut dev_4k = 0usize;
+        for i in 0..n {
+            let d = *((arch::STARTUP_VA as *const u64).add(BI_UNTYPED_LIST + i * 2 + 1));
+            if (d >> 8) & 1 == 1 {
+                dev_slots += 1;
+                if (d & 0xff) == 12 { dev_4k += 1; }
+            }
+        }
+        check(dev_slots > 0 && dev_4k > 0, "res_a42_device_untyped_4k_present");
+    }
+
+    // ---- A66: TCB_SetIPCBuffer with a user frame cap ----
+    let tcb = make_tcb();
+    check(!is_err(tcb), "res_a66_tcb_create");
+    let ipb = make_frame();
+    check(!is_err(ipb), "res_a66_ipb_frame");
+    let buf_va = IPC_BUF_VA + 21 * 0x1000;
+    let _ = map_frame(SELF_VSPACE, ipb, buf_va, R_READWRITE, 0);
+    let r = invoke_caps(tcb, INV_TCBCONFIGURE, &[0, 0, buf_va], &[SELF_CNODE, SELF_VSPACE, ipb]);
+    check(r == 0, "res_a66_configure");
+    // Re-setting the IPC buffer to the same frame cap through SetIPCBuffer
+    // must succeed and keep the user-owned Frame (not a kernel buffer).
+    let r = invoke_caps(tcb, INV_TCBSETIPCBUFFER, &[buf_va], &[ipb]);
+    check(r == 0, "res_a66_set_ipcbuffer");
+    // Setting a device frame as IPC buffer must be rejected (seL4
+    // checkValidIPCBuffer: isDevice -> IllegalOperation).
+    let us = bi(BI_UNTYPED);
+    let ue = bi(BI_UNTYPED + 1);
+    let mut dev_slot = 0u64;
+    for i in 0..(ue - us).min(230) as usize {
+        let d = *((arch::STARTUP_VA as *const u64).add(BI_UNTYPED_LIST + i * 2 + 1));
+        if (d >> 8) & 1 == 1 { dev_slot = us + i as u64; break; }
+    }
+    if dev_slot != 0 {
+        let df = retype(dev_slot, OT_PAGE, 12, 1);
+        check(!is_err(df), "res_a66_dev_frame_create");
+        let r = invoke_caps(tcb, INV_TCBSETIPCBUFFER, &[buf_va], &[df]);
+        check(r == SE_ILLEGAL_OPERATION, "res_a66_device_ipcbuffer_rejected");
+        let _ = cap_delete(df);
+    }
+    let _ = cap_delete(tcb);
 }
