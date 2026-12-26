@@ -933,3 +933,13 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   remapping unit (seL4 `vtd_init` at boot).
 - Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`.
+
+## Update: ReplyRecv/NBSendRecv first-phase semantics (2026-12-26, afde3a19)
+
+- seL4 `handleInvocation` with `isBlocking=false` (SysReplyRecv/NBSendRecv/
+  NBSendWait first phase) does not record a fault on a cap/extra-cap lookup
+  failure; the receive phase still runs. easyos now skips the CapFault
+  record/handler for `first_phase` and a syscall error only moves a
+  runnable thread to Restart (does not clobber a blocked state).
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`.
