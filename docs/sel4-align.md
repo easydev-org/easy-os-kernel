@@ -203,13 +203,11 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   MDB list (`cteInsert`, `cteMove`, `cteSwap`, `emptySlot`, `isMDBParentOf`,
   `cteRevoke`, `isFinalCapability`). `Entry` per-type state is split into
   `EpState`/`NtfnState`/`ScState`/`VsState`/`ReplyState`/`FrameState`/
-  `TableState`/`IrqHandlerState`/`AsidPoolState`; Entry bookkeeping is one
-  contiguous region allocated once at boot from kernel untyped memory (the
-  PMM reserve kept out of the root task's untyped caps), sized from RAM
-  (1 slot / 64 KiB, 8192..65536 slots; the boot kernel reserve scales with
-  RAM 2%, 32..256 MiB, fixing issue #33). Object ids (Entry addresses)
-  resolve by direct pointer arithmetic from the region base; no PMM slab
-  list or page-frame hash map. seL4 `endpoint_t` (16 B),
+  `TableState`/`IrqHandlerState`/`AsidPoolState`. There is no Entry pool and
+  no boot-reserved Entry region: each object's 32-byte `Entry` lives in its
+  own untyped memory (validated by its magic), object ids are the Entry
+  addresses, and live objects are linked through the intrusive `next_live`
+  list. No PMM slab list or page-frame hash map is kept. seL4 `endpoint_t` (16 B),
   `notification_t` (MCS, 64 B) and `reply_t` (32 B) state live in the
   object's own untyped memory (Entry.frame), with compile-time size asserts;
   the Entry copies are fallbacks only for kernel-created objects without
@@ -232,8 +230,9 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   (validated by the Entry's magic). The scheduler no longer keeps a mirror copy of
   thread state: `Task` is `TcbObjectState` (one struct), a TCB-bound thread's
   scheduler slot points directly at the TCB object's own `tcb_t` in untyped
-  memory, and only the tid -> slot pointer vector remains as the scheduler
-  index (the equivalent of seL4's TCB pointer lookups). Every thread
+  memory, and only the tid -> TCB-pointer vector remains as the scheduler
+  index (the equivalent of seL4's TCB pointer lookups; it is not an object
+  directory — object identity and metadata live in the object's own Entry). Every thread
   (including the root task: `sched::spawn` creates its TCB object first and
   `grant_root_caps` reuses it) has its scheduler slot bound directly to its
   TCB object's `tcb_t`; no standalone scheduler `Task` memory is allocated.
