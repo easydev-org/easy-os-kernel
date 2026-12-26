@@ -757,14 +757,16 @@ fn return_to_user_core(core: usize) -> ! {
                 // building and consuming a 5-word iretq frame. Only safe when
                 // the saved RIP is canonical, TF is clear and the frame uses
                 // the standard user CS/SS selectors.
+                // CS/SS are never user-writable (not in FRAME_REGS), so the
+                // selectors written by syscall_entry stay standard; error == -1
+                // uniquely marks a syscall entry (int-0x80 stores error == 0).
                 let sysret_ok = unsafe {
                     *fptr.add(16) == u64::MAX
-                        && *fptr.add(18) == 0x23
-                        && *fptr.add(21) == 0x1b
                         && (*fptr.add(19) & (1 << 8)) == 0
-                } && {
-                    let rip = unsafe { *fptr.add(17) };
-                    (((rip as i64) << 16) >> 16) as u64 == rip
+                        && {
+                            let rip = *fptr.add(17);
+                            (((rip as i64) << 16) >> 16) as u64 == rip
+                        }
                 };
                 if sysret_ok {
                     unsafe { user::enter_user_frame_sysret(fptr, ksp) }
