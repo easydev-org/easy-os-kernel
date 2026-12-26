@@ -434,19 +434,26 @@ fn syscall(f: &mut TrapFrame) {
     // trap frame before returning to user mode.
     let tid = crate::sched::cur_tid();
     if tid == 0 { return; }
-    // The TrapFrame is already the live register image; copy it once into the
-    // task's saved context (the scheduler may switch away during dispatch).
-    let w = trapwords(f);
+    // Copy the TrapFrame straight into the task's saved register context (the
+    // scheduler may switch away during dispatch). The TrapFrame layout is the
+    // register context layout, so this is a single 22-word copy.
+    let scno;
     {
         let t = crate::sched::task_mut(tid);
-        t.regs = w;
+        let dst = t.regs.as_mut_ptr();
+        let src = f as *const TrapFrame as *const u64;
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, crate::arch::TRAP_WORDS); }
         t.regs_valid = true;
+        scno = crate::regs::get(&t.regs, crate::regs::SCNO_REG);
     }
-    let scno = crate::regs::get(&w, crate::regs::SCNO_REG);
     crate::syscall::dispatch(tid, scno);
     // dispatch may have switched away and back; always reload the context.
-    let out = crate::sched::task_ref(tid).regs;
-    words_apply(f, &out);
+    {
+        let t = crate::sched::task_ref(tid);
+        let src = t.regs.as_ptr();
+        let dst = f as *mut TrapFrame as *mut u64;
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, crate::arch::TRAP_WORDS); }
+    }
 }
 
 /// CPU exceptions that carry no error code and can be raised by user code

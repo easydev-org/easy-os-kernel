@@ -17,13 +17,20 @@ use crate::regs;
 use crate::sched;
 use crate::serial;
 
-/// Per-CPU syscall counts.
-pub static SYSCALLS_PERCPU: [core::sync::atomic::AtomicU64; crate::smp::MAX_CPUS] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; crate::smp::MAX_CPUS];
+/// Per-CPU syscall counts, cache-line padded so independent cores do not
+/// bounce the counter line on every syscall.
+#[repr(C, align(64))]
+pub struct PaddedCounter(pub core::sync::atomic::AtomicU64);
+pub static SYSCALLS_PERCPU: [PaddedCounter; crate::smp::MAX_CPUS] =
+    [const { PaddedCounter(core::sync::atomic::AtomicU64::new(0)) }; crate::smp::MAX_CPUS];
 #[inline]
 pub fn bump_syscall() {
     let me = crate::smp::this_cpu() & (crate::smp::MAX_CPUS - 1);
-    SYSCALLS_PERCPU[me].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    // Each core owns its padded counter line; a plain load/store avoids a
+    // locked RMW on every syscall.
+    let c = &SYSCALLS_PERCPU[me].0;
+    c.store(c.load(core::sync::atomic::Ordering::Relaxed).wrapping_add(1),
+            core::sync::atomic::Ordering::Relaxed);
 }
 
 /// Decoded syscall arguments.

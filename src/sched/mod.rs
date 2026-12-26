@@ -1175,13 +1175,17 @@ pub(crate) fn fastpath_can_pick(core: usize, tid: usize) -> bool {
 /// core lock and has verified `fastpath_can_pick(core, next)`.
 pub(crate) fn fastpath_switch_to(core: usize, prev: usize, next: usize) {
     let c = core & (MAX_CORES - 1);
-    if prev != 0 {
-        let pcr3 = task(prev).cr3;
+    // seL4 setVMRoot: only touch the VSpace TLB bitmap when the address space
+    // actually changes. Same-VSpace pairs (the common case) share one root
+    // page, and an unconditional set/clear would bounce that cache line
+    // between cores.
+    let pcr3 = if prev != 0 { task(prev).cr3 } else { 0 };
+    let ncr3 = task(next).cr3;
+    if pcr3 != ncr3 {
         if pcr3 != 0 { crate::object::vspace_tlb_bitmap_clear(pcr3, c); }
+        if ncr3 != 0 { crate::object::vspace_tlb_bitmap_set(ncr3, c); }
     }
     CUR_BY_CORE[c].0.store(next, Ordering::Relaxed);
-    let ncr3 = task(next).cr3;
-    if ncr3 != 0 { crate::object::vspace_tlb_bitmap_set(ncr3, c); }
     RESCHED_REQ[c].store(false, Ordering::Release);
 }
 
@@ -1198,8 +1202,9 @@ pub fn schedule() {
     let next = pick_next(prev);
     if next != prev {
         unsafe {
-            if prev != 0 {
-                let pcr3 = task(prev).cr3;
+            let pcr3 = if prev != 0 { task(prev).cr3 } else { 0 };
+            let ncr3 = if next != 0 { task(next).cr3 } else { 0 };
+            if pcr3 != ncr3 {
                 if pcr3 != 0 { crate::object::vspace_tlb_bitmap_clear(pcr3, c); }
             }
             CUR_BY_CORE[c].0.store(next, Ordering::Relaxed);
@@ -1229,11 +1234,10 @@ pub fn schedule() {
                         }
                     }
                 }
-                let n = task(next);
-                if n.cr3 != 0 {
+                if ncr3 != 0 && ncr3 != pcr3 {
                     // seL4 setVMRoot: mark this core in the VSpace TLB bitmap
                     // (metadata in the root page, no object-table scan).
-                    crate::object::vspace_tlb_bitmap_set(n.cr3, c);
+                    crate::object::vspace_tlb_bitmap_set(ncr3, c);
                 }
             } else {
                 let b = BOOT_CR3.load(Ordering::Relaxed);

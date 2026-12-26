@@ -70,14 +70,18 @@ impl LookupFault {
 /// Currently pending syscall error and lookup fault. Kernel entry code
 /// serialises all syscall/invocation execution (global BKL), so a single
 /// cell matches seL4's global `current_syscall_error`.
+///
+/// The pending error is only observed when a syscall fails, so `reset` just
+/// clears the type tag (lazy reset); fields are always written together with
+/// the tag by the setters below.
 static CURRENT_ERROR: SyncCell<SyscallError> = SyncCell::new(SyscallError::none());
 static CURRENT_LOOKUP_FAULT: SyncCell<LookupFault> = SyncCell::new(LookupFault::none());
 
 #[inline]
 pub fn reset() {
     unsafe {
-        *CURRENT_ERROR.get() = SyscallError::none();
-        *CURRENT_LOOKUP_FAULT.get() = LookupFault::none();
+        (*CURRENT_ERROR.get()).ty = SE_NO_ERROR;
+        (*CURRENT_LOOKUP_FAULT.get()).ty = LUF_NO_FAILURE;
     }
 }
 
@@ -88,10 +92,10 @@ pub fn set(err: SyscallError) {
 
 #[inline]
 pub fn set_revoke_first(cap_number: u64) {
-    unsafe {
-        (*CURRENT_ERROR.get()).ty = SE_REVOKE_FIRST;
-        (*CURRENT_ERROR.get()).revoke_first_cap = cap_number;
-    }
+    let mut e = get();
+    e.ty = SE_REVOKE_FIRST;
+    e.revoke_first_cap = cap_number;
+    set(e);
 }
 
 pub fn set_type(ty: Error) {

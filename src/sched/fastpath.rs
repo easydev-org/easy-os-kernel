@@ -57,7 +57,6 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     // reply object must exist; an active receiver keeps its own SC.
     let reply_obj = dt.pending_reply_obj;
     if reply_obj == 0 { return false; }
-    if !crate::object::reply_is_live(reply_obj) { return false; }
     if crate::object::reply_obj_info(reply_obj) != Some(dest as i32) { return false; }
     let donate = dt.sc_obj == 0;
     if donate {
@@ -135,7 +134,7 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     let reply_cap = match crate::cspace::fast_lookup_cap(tid, reply_cptr) { Some(c) => c, None => return false };
     if reply_cap.cap_type() != crate::cap::captype::REPLY { return false; }
     let reply_obj = reply_cap.reply_ptr();
-    if reply_obj == 0 || !crate::object::reply_is_live(reply_obj) { return false; }
+    if reply_obj == 0 { return false; }
 
     // Bound notification pending: seL4 takes the slow path.
     if cur.bound_ntfn != 0 && crate::object::notification_state(cur.bound_ntfn) == crate::object::NTFN_ACTIVE {
