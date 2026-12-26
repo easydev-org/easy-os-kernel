@@ -1315,3 +1315,36 @@ only code-location evidence:
 
 Verified: ktest x86_64 KVM 580/0, aarch64 TCG 473/0, riscv64 TCG 471/0;
 coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
+
+## Update: restored 4-layer IPC benchmark + x86 AP LAPIC (2026-12-26, 9bf11114)
+
+`bench/run_bench.sh` now runs four layers on the same pinned host:
+
+- native Linux (`bench/linux_native_ipc.c`): AF_UNIX SOCK_SEQPACKET
+  Call+ReplyRecv round-trip and eventfd signal+wait, ns/op;
+- easyrt base-linux (`easyrt/tests/bench_ipc.rs`, now also notification):
+  the same two round-trips through the seL4 ABI mock, ns/op;
+- seL4 single-core (`bench/sel4/`, sel4bench JSON): `seL4_Call` /
+  `seL4_ReplyRecv` means, cycles/op;
+- seL4-SMP4 (`bench/sel4smp/`) and easyos `ktest --cfg mcbench`: N independent
+  pinned Call+ReplyRecv pairs, per-pair cycles/op (same topology).
+
+Reference measurements (KVM pod, `taskset -c 0,2,4,6`, 3 rounds):
+native Linux 10.3 us/op Call+ReplyRecv, 426-472 ns/op eventfd; base-linux
+9.2-10.2 us/op, 446-452 ns/op; seL4 single-core Call 691 / ReplyRecv 576
+cycles; seL4-SMP4 median 2404 / 3112 / 9862 cycles/op (1/2/3 pairs); easyos
+mcbench 16496 / 22369 / 66681 cycles/op (1/2/3 pairs). easyos is currently
+slower than seL4 per pair because IPC send/receive/reply still take the global
+`SCHED` lock and scheduler tick scans `task_count()`; this is a performance
+finding, not an ABI/object-model difference. (The earlier ~1450 -> ~2440
+numbers were from the removed in-kernel C benchmark before object-model
+convergence and are not reproducible.)
+
+Kernel fix required for AP-pinned threads: x86 APs now enable their local
+APIC and publish `APIC_OF_CORE` (`enable_lapic_ap`), and `ap_sched_init` sets
+`AP_READY_ANY`. Before this, AP LAPIC timers never fired and IPIs to APs were
+dropped, so AP-pinned threads could not run.
+
+Verified at `9bf11114`: ktest x86_64 KVM 580/0, aarch64 TCG 473/0, riscv64 TCG
+471/0; coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
+`abi_check.py` `ABI_CHECK_PASS`.
