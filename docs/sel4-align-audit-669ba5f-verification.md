@@ -1073,3 +1073,18 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   services.
 - Verified: ktest x86_64 KVM 543/0, aarch64 TCG 439/0, riscv64 TCG 437/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`.
+
+## Update: MCS refill queue as scheduler authority (2026-12-26, 24897262)
+
+- The SC object's in-untyped refill circular queue is now the sole authority
+  for MCS scheduling: `sc_tick` advances due refills (`sc_refill_advance`),
+  mirrors the head into the task cache, charges the elapsed tick via
+  `sc_refill_charge` (`refill_budget_check`), and declares the timeslice
+  exhausted from `sc_refill_sufficient` rather than a separate counter.
+  `yield_budget` consumes the whole head refill (`chargeBudget(head.rAmount,
+  false)`); round-robin rotates head/tail via `sc_round_robin_charge`.
+- New ktest `mcs_refill_*` (11 checks): a 3-tick-budget / 20-tick-period
+  sporadic child consumes its budget, stops advancing (postponed), and runs
+  again after a refill period elapses.
+- Verified: ktest x86_64 KVM 554/0, aarch64 TCG 450/0, riscv64 TCG 448/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
