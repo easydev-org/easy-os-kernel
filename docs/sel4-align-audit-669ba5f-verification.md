@@ -1478,3 +1478,30 @@ seL4-SMP4 2428/3045/5686.
 Verified at `5cd8e4bc`: ktest x86_64 KVM 580/0, aarch64 TCG 473/0, riscv64 TCG
 471/0; coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
 `abi_check.py` `ABI_CHECK_PASS`.
+
+## Update: fastpath reuse + CR3-cache correctness fix (2026-12-26, 2810e892)
+
+- `fastpath_call`/`fastpath_reply_recv` reuse the initial current-task
+  reference for MR copies and SC checks, and merge `queued_recv_ep` into the
+  same receive-state mutation.
+- Correctness fix (b8d5a044): the per-core (vspace root, tlb gen) return cache
+  also requires `task.tlb_seen == gen`; tasks sharing one VSpace have distinct
+  per-task `tlb_seen`, and skipping the flush made a later phase's server fail
+  to become ready (`MCBENCH notready` at 2 pairs). CR3 reload comparison masks
+  the PCID NOFLUSH bit.
+- Round-robin SCs (period == 0) short-circuit `fastpath_can_pick` (no clock
+  read) and skip `sc_refill_unblock`; `fast_lookup_cap` reads `Task.root_cap`
+  directly; sysretq precondition drops CS/SS checks (selectors are not
+  user-writable, error == -1 marks syscall entry).
+
+Measured (KVM pod, `-c 0,2,4,6`, `bench/run_bench.sh`, 3 rounds, host load
+~19): easyos mcbench median 1/2/3 pairs = 1755 / 2360 / 2714 cycles/op;
+seL4-SMP4 2405 / 3930 / 6719; easyos 2.48x seL4-SMP4 throughput at 3 pairs.
+seL4 single-core Call/ReplyRecv 773/676 (sum ~1449) in this run; easyos single
+pair ~1600-1755 cycles/op (1.1-1.2x). Earlier low-noise run: single pair
+1605-1671 vs seL4 689/573 (sum 1262, ~1.27x). Native Linux Call+ReplyRecv
+~10.7 us/op, eventfd ~435 ns/op; base-linux ~10.5 us/op, eventfd ~457 ns/op.
+
+Verified at `2810e892`: ktest x86_64 KVM 580/0, aarch64 TCG 473/0, riscv64 TCG
+471/0; coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
+`abi_check.py` `ABI_CHECK_PASS`.
