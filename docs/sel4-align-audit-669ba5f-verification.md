@@ -800,3 +800,29 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
 - Remaining: the Entry pool still backs the other object types' directory
   slots (CNode, IrqHandler, IoPort, IosSpace, EPT/IOPageTable, plus the
   in-object Entry types whose Entry record is placed inside object memory).
+
+## Update: kernel Entry pool eliminated (2026-12-26, a0497fdc)
+
+- **ObjTable pool removed**: `ObjTable` is now only the slot pointer vector
+  plus the open-addressing Entry-address -> slot hash; `pool`/`init_region`/
+  `entry_region_capacity` are gone and `init_object_table` just initialises
+  the empty directory (no kernel-untyped Entry region at boot).
+- **CNode**: object id is its CTE array base (untyped memory for retyped
+  CNodes, PMM-allocated array for kernel CNodes); registered in the global
+  CNode table; no Entry.
+- **IrqHandler**: object id is the IRQ line itself (seL4 `irq_handler_cap`
+  names the line); `create_irq_handler` claims the line in the IRQ table.
+- **IoPort**: kernel-global registry of `(id, first, last)` with tagged ids.
+- **IOSpace**: object id is the IOMMU root page; global registry.
+- **EPT PML4/PDPT/PD/PT and I/O page tables**: object ids are their table
+  page addresses; global EPT/IOPT registries keyed by page.
+- **Removed** `alloc_slot`/`take_slot`/`take_slot_obj`/`create_full` object
+  creation; kernel-created SchedContext places its Entry in the last 24 B of
+  its page (state initialised before Entry placement).
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- All object types now use in-object Entries (TCB/VSpace/VCPU/Notification/
+  SchedContext) or kernel-global tables/registries keyed by object id (Frame,
+  PageTable, ASID pool, Endpoint, Reply, Untyped, CNode, IrqHandler, IoPort,
+  IOSpace, EPT/IOPageTable).
