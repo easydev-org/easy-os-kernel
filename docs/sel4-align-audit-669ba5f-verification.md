@@ -1013,3 +1013,14 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   actually pending (seL4 `invokeSchedContext_YieldTo` `return_now` paths).
 - Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`.
+
+## Update: uncapped MDB revoke loops, TCB state precondition (2026-12-26, 6446b8d2)
+
+- `revoke_mdb_subtree` and `cspace::mdb_children_of` no longer cap the MDB
+  walk at 1,000,000 iterations; the list strictly shrinks on each unlink, so
+  the loop terminates naturally (seL4 `cteRevoke` has no cap).
+- `ensure_task_for_tcb` refuses to allocate a detached scheduler slot when
+  the TCB object has no in-memory thread state (no standalone Task fallback
+  that could later be dereferenced as null).
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`.
