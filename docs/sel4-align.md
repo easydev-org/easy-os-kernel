@@ -269,7 +269,13 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
 - aarch64 VCPU fault delivery: VGICMaintenance/VCPUFault/VPPIEvent fault
   types, their MR layouts and reply handling are implemented; the scheduler
   enters the guest for a VCPU-bound thread in ThreadState_RunningVM, and
-  `exit_fault` classifies ESR_EL2 aborts into VMFault/VCPUFault.
+  `exit_fault` classifies ESR_EL2 aborts into VMFault/VCPUFault. VCPU
+  save/restore covers the full seL4 `seL4_VCPURegSaveRange` (CPACR, CSSELR,
+  AFSR0/1, PAR, CNTVOFF, VMPIDR_EL2 in addition to SCTLR/TCR/TTBR/MAIR/
+  AMAIR/CIDR/ESR/FAR/VBAR/TPIDR_EL1/CNTV_CTL/CNTV_CVAL/CNTKCTL_EL1);
+  `ARMVSpaceClean/Invalidate` checks `isValidNativeRoot` (mapped VSpace cap)
+  before ASID lookup as in seL4; `ensure_task_for_tcb` mirrors the TCB's
+  bound VCPU into the scheduler task.
 - `SYS_DEBUG_SNAPSHOT` dumps the kernel objects and per-TCB capability map in
   capDL text format (`[capdl] objects { } / caps { }`), matching seL4
   `debug_capDL`.
