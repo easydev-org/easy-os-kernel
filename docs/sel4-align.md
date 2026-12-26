@@ -128,6 +128,11 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   flushed on map/unmap/destroy. aarch64 `VPPIEvent` masks the virtual timer
   PPI (27) and records `vppi_masked`; `VCPU_AckVPPI` clears it and unmasks
   the GIC line (GICv3 redistributor for PPIs, seL4 `maskInterrupt`).
+  `VGICMaintenance` clears the EOIIRQEN bit of the LR reported by GICH_EISR
+  and syncs the VCPU shadow LR; `receiveIPC` cancels an unexecuted reply
+  object owned by a TCB blocked on reply or receive. x86 `VCPU_ReadMSR`
+  returns `IA32_VMX_MISC` (0x485) on VT-x hosts; `SYS_DEBUG_PUT_CHAR/HALT`
+  fault as unknown syscalls when `PRINTING` is compiled out.
 
 ### Remaining known defects (to align with seL4)
 - Explicit PageTable model implemented on all three architectures: ring-3
