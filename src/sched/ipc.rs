@@ -138,7 +138,6 @@ fn maybe_donate_ntfn_sc(tid: usize, ntfn_id: u64) {
             t.sc_period_end = if p == 0 { 0 } else { crate::clock::now() + p };
             t.sc_obj = sc_id;
             t.sc_refill_idx = 0;
-            drop(t);
             if p != 0 {
                 crate::object::sc_refill_unblock(sc_id, crate::clock::now());
             }

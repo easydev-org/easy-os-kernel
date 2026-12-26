@@ -100,7 +100,7 @@ pub fn tcb_create_for_task(tid: usize) -> u64 {
 #[allow(dead_code)]
 pub fn tcb_of_task(tid: usize) -> u64 {
     if tid == 0 || tid >= crate::sched::task_count() { return 0; }
-    for i in 0..objs().len() {
+    for i in crate::object::live_entry_addrs() {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb
             && tcb_bound_tid(crate::object::obj_id_at(i)) == tid as i32 {
             return crate::object::obj_id_at(i);
@@ -763,7 +763,7 @@ pub fn sc_bind(sc_id: u64, tid: usize) -> bool {
 pub fn unbind_tcb_task(tid: usize) {
     if tid == 0 || tid >= crate::sched::task_count() { return; }
     let t = tid;
-    for i in 0..objs().len() {
+    for i in crate::object::live_entry_addrs() {
         let id = crate::object::obj_id_at(i);
         if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb && tcb_bound_tid(id) == t as i32 {
             tcb_set_tid(id, -1);
@@ -774,7 +774,7 @@ pub fn unbind_tcb_task(tid: usize) {
 pub fn release_task_objects(tid: usize) {
     if tid == 0 || tid >= crate::sched::task_count() { return; }
     let t = tid;
-    for i in 0..objs().len() {
+    for i in crate::object::live_entry_addrs() {
         if !(*objs())[i].live { continue; }
         match (*objs())[i].ty {
             ObjType::SchedContext => {
@@ -809,7 +809,7 @@ pub fn sc_unbind_tcb_by_sc(sc_id: u64) {
 
 pub fn sc_unbind_task(tid: usize) -> u64 {
     if tid == 0 || tid >= crate::sched::task_count() { return 0; }
-    for i in 0..objs().len() {
+    for i in crate::object::live_entry_addrs() {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext
             && sc_state_mut(&mut (*objs())[i]).tcb == tid as i32
         {
@@ -1035,7 +1035,7 @@ pub fn asid_map_set(asid: u64, ty: u8) {
     let root = if crate::object::asid_pool_is_live(pool_id) {
         // Find the object whose ASID equals `asid` to store its root page.
         let mut r = 0u64;
-        for k in 0..objs().len() {
+        for k in crate::object::live_entry_addrs() {
             let ek = &(*objs())[k];
             if !ek.live { continue; }
             if ty == ASID_MAP_VSPACE && ek.ty == ObjType::VSpace
@@ -1424,7 +1424,7 @@ pub fn sc_released_for_tcb(sc_id: u64, tid: usize) -> bool {
 /// ASID in the cap and finds the root through the ASID table.
 pub fn vspace_by_asid(asid: u64) -> u64 {
     if asid == 0 { return 0; }
-    for i in 0..objs().len() {
+    for i in crate::object::live_entry_addrs() {
         let e = &(*objs())[i];
         if e.live && e.ty == ObjType::VSpace
             && crate::object::vspace::root_meta_get(e.frame, crate::object::vspace::VS_META_ASID) == asid

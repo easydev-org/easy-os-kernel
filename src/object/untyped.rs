@@ -99,11 +99,9 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                     // untyped memory; copyGlobalMappings initialises PML4[0].
                     let _ = crate::arch::x86_64::paging::init_vspace_root(base);
                     let e = init_entry(ObjType::VSpace, base, 0, true);
-                    let i = alloc_obj_slot()?;
-                    if !place_object_entry(i, e, base + VSPACE_ENTRY_OFF as u64) {
-                        free_obj_slot(i); return None;
-                    }
-                    let id = obj_id_at(i);
+                    let ep = base + VSPACE_ENTRY_OFF as u64;
+                    if !place_object_entry(0, e, ep) { return None; }
+                    let id = ep;
                     return Some((id, ObjKind::VSpace(id)));
                 }
                 OT_X86_PAGE_TABLE => {
@@ -137,12 +135,9 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                     let mut e = init_entry(ObjType::Vcpu, base, 0, true);
                     e.frame = base;
                     e.mmio_len = 1 << 14;
-                    let i = alloc_obj_slot()?;
-                    if !place_object_entry(i, e,
-                        base + crate::arch::x86_64::vmm::VCPU_ENTRY_OFF) {
-                        free_obj_slot(i); return None;
-                    }
-                    let id = obj_id_at(i);
+                    let ep = base + crate::arch::x86_64::vmm::VCPU_ENTRY_OFF;
+                    if !place_object_entry(0, e, ep) { return None; }
+                    let id = ep;
                     return Some((id, ObjKind::Vcpu(id)));
                 }
                 OT_X86_EPT_PML4 => {
@@ -180,11 +175,9 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                 OT_ARM_VSPACE => {
                     let _ = crate::arch::aarch64::paging::init_vspace_root(base);
                     let e = init_entry(ObjType::VSpace, base, 0, true);
-                    let i = alloc_obj_slot()?;
-                    if !place_object_entry(i, e, base + VSPACE_ENTRY_OFF as u64) {
-                        free_obj_slot(i); return None;
-                    }
-                    let id = obj_id_at(i);
+                    let ep = base + VSPACE_ENTRY_OFF as u64;
+                    if !place_object_entry(0, e, ep) { return None; }
+                    let id = ep;
                     return Some((id, ObjKind::VSpace(id)));
                 }
                 OT_ARM_PAGE_TABLE => {
@@ -208,12 +201,9 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                     let mut e = init_entry(ObjType::Vcpu, base, 0, true);
                     e.frame = base;
                     e.mmio_len = 4096;
-                    let i = alloc_obj_slot()?;
-                    if !place_object_entry(i, e,
-                        base + crate::arch::aarch64::vmm::VCPU_ENTRY_OFF) {
-                        free_obj_slot(i); return None;
-                    }
-                    let id = obj_id_at(i);
+                    let ep = base + crate::arch::aarch64::vmm::VCPU_ENTRY_OFF;
+                    if !place_object_entry(0, e, ep) { return None; }
+                    let id = ep;
                     return Some((id, ObjKind::Vcpu(id)));
                 }
                 _ => {}
@@ -236,11 +226,9 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                         let _ = crate::arch::riscv64::paging::init_vspace_root(base);
                         let mut e = init_entry(ObjType::VSpace, base, 0, true);
                         e.frame = base;
-                        let i = alloc_obj_slot()?;
-                        if !place_object_entry(i, e, base + VSPACE_ENTRY_OFF as u64) {
-                            free_obj_slot(i); return None;
-                        }
-                        let id = obj_id_at(i);
+                        let ep = base + VSPACE_ENTRY_OFF as u64;
+                        if !place_object_entry(0, e, ep) { return None; }
+                        let id = ep;
                         return Some((id, ObjKind::VSpace(id)));
                     }
                     if !crate::object::pagetable_register(base, 3, false, false) { return None; }
@@ -265,11 +253,9 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             let mut e = init_entry(ObjType::Notification, base, 0, true);
             e.mmio_len = 1u64 << NOTIFICATION_BITS;
             crate::object::init_notification_object_memory(base);
-            let i = alloc_obj_slot()?;
-            if !place_object_entry(i, e, base + NOTIFICATION_ENTRY_OFF as u64) {
-                free_obj_slot(i); return None;
-            }
-            let id = obj_id_at(i);
+            let ep = base + NOTIFICATION_ENTRY_OFF as u64;
+            if !place_object_entry(0, e, ep) { return None; }
+            let id = ep;
             (ty, id, ObjKind::Notification(id))
         }
         ObjType::Reply => {
@@ -288,11 +274,9 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             let mut e = init_entry(ObjType::SchedContext, base, 0, true);
             e.mmio_len = bytes;
             crate::object::init_sched_context_memory(base, user_size as u32);
-            let i = alloc_obj_slot()?;
-            if !place_object_entry(i, e, base + bytes - (ENTRY_BYTES as u64 + 8)) {
-                free_obj_slot(i); return None;
-            }
-            let id = obj_id_at(i);
+            let ep = base + bytes - ENTRY_BYTES as u64;
+            if !place_object_entry(0, e, ep) { return None; }
+            let id = ep;
             (ty, id, ObjKind::SchedContext(id, user_size as u32))
         }
         ObjType::CNode => {
@@ -313,15 +297,11 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             // the object page.
             let bytes = 1u64 << TCB_BITS;
             if base == 0 || (base as usize) & 7 != 0 { return None; }
-            let i = alloc_obj_slot()?;
             let e = init_entry(ObjType::Tcb, base, bytes, true);
             let ep = base + crate::cap::tcb_entry_offset() as u64;
-            if !place_object_entry(i, e, ep) {
-                free_obj_slot(i);
-                return None;
-            }
+            if !place_object_entry(0, e, ep) { return None; }
             crate::object::init_tcb_object_memory(base);
-            let id = obj_id_at(i);
+            let id = ep;
             (ty, id, ObjKind::Tcb(id))
         }
         ObjType::Untyped => {

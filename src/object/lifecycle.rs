@@ -79,7 +79,7 @@ pub fn revoke_and_finalise(tid: usize, root: crate::cspace::SlotRef) -> usize {
 pub fn revoke_object_in_tcb_slots(id: u64) -> usize {
     let mut n = 0usize;
     unsafe {
-        for i in 0..objs().len() {
+        for i in crate::object::live_entry_addrs() {
             let e = &mut (*objs())[i];
             if !e.live || e.ty != ObjType::Tcb { continue; }
             for s in 0..crate::cap::TCB_CNODE_SLOTS {
@@ -110,7 +110,7 @@ pub fn any_cap_to(kind: crate::cap::ObjKind) -> bool {
         }
     }
     unsafe {
-        for i in 0..objs().len() {
+        for i in crate::object::live_entry_addrs() {
             let e = &(*objs())[i];
             if !e.live { continue; }
             // TCB embedded caps (IPC buffer, cRoot, vRoot, fault/timeout
@@ -145,7 +145,7 @@ pub fn count_caps_to(kind: crate::cap::ObjKind) -> usize {
         }
     }
     unsafe {
-        for i in 0..objs().len() {
+        for i in crate::object::live_entry_addrs() {
             let e = &(*objs())[i];
             if !e.live { continue; }
             if e.ty == ObjType::Tcb {
@@ -183,7 +183,7 @@ pub fn destroy(id: u64) -> usize {
     }
     if let Some((first, last)) = crate::object::ioport_unregister(id) {
         #[cfg(target_arch = "x86_64")]
-        for k in 0..objs().len() {
+        for k in crate::object::live_entry_addrs() {
             if (*objs())[k].live && (*objs())[k].ty == ObjType::Vcpu {
                 let h = (*objs())[k].frame;
                 if h != 0 { let _ = crate::vmm::set_io_bitmap(h, first as u16, last as u16, true); }
@@ -211,14 +211,14 @@ pub fn destroy(id: u64) -> usize {
             }
             crate::vmm::ept_destroy_children(id);
             // seL4 finaliseCap(EPT PML4): clear EPTP references on TCBs/VCPUs.
-            for k in 0..objs().len() {
+            for k in crate::object::live_entry_addrs() {
                 if (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb {
                     let tcb = crate::object::obj_id_at(k);
                     if tcb_vcpu_ept(tcb) == id { tcb_set_vcpu_ept(tcb, 0); }
                 }
             }
             #[cfg(target_arch = "x86_64")]
-            for k in 0..objs().len() {
+            for k in crate::object::live_entry_addrs() {
                 if (*objs())[k].live && (*objs())[k].ty == ObjType::Vcpu {
                     let h = (*objs())[k].frame;
                     if h != 0 && crate::vmm::get_eptp(h) == Some(id) { crate::vmm::clear_eptp(h); }
@@ -294,7 +294,7 @@ pub fn destroy(id: u64) -> usize {
             crate::object::sc_unbind_replies(id);
             crate::object::sc_complete_yield_to(id);
             // TCBs referencing it via tcb_sc must be unbound too.
-            for k in 0..objs().len() {
+            for k in crate::object::live_entry_addrs() {
                 if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb
                     && tcb_sc(crate::object::obj_id_at(k)) == id {
                     tcb_set_sc(crate::object::obj_id_at(k), 0);
@@ -319,7 +319,7 @@ pub fn destroy(id: u64) -> usize {
             // reference survives object-id reuse (A67/B28).
             let mut bound_tids: [usize; 8] = [0; 8];
             let mut nb = 0usize;
-            for k in 0..objs().len() {
+            for k in crate::object::live_entry_addrs() {
                 if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb {
                     let mut matched = false;
                     let tid_k = crate::object::obj_id_at(k);
@@ -358,7 +358,7 @@ pub fn destroy(id: u64) -> usize {
             crate::sched::abort_notification_waiters(id);
             // seL4 unbindMaybeNotification: clear every TCB's bound notification
             // reference and the task mirror before the object id is reused.
-            for k in 0..objs().len() {
+            for k in crate::object::live_entry_addrs() {
                 let tid_k = crate::object::obj_id_at(k);
                 if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb
                     && tcb_bound_ntfn(tid_k) == id {
@@ -384,7 +384,7 @@ pub fn destroy(id: u64) -> usize {
     // caps before revoking user-space capabilities.
     let dead_kind = crate::cap::obj_id_of_match(id);
     unsafe {
-        for k in 0..objs().len() {
+        for k in crate::object::live_entry_addrs() {
             if k == i || !(*objs())[k].live || (*objs())[k].ty != ObjType::Tcb { continue; }
             for s in 0..crate::cap::TCB_CNODE_SLOTS {
                 let c = tcb_slot_by_base((*objs())[k].frame, s);

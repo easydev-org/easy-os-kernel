@@ -202,13 +202,13 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
                     crate::arch::arch_halt();
                 }
                 crate::arch::aarch64::smp::send_sgi(target as usize, irq as u32);
+                return scno;
             }
             #[cfg(not(target_arch = "aarch64"))]
             {
                 let _ = (cptr, info);
                 crate::arch::arch_halt();
             }
-            return scno;
         }
         SYS_DEBUG_DUMP_SCHEDULER => {
             // seL4 DebugDumpScheduler (CONFIG_PRINTING): report runnable TCBs.

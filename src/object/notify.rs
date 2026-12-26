@@ -87,7 +87,7 @@ pub fn notification_bind_tcb(notif_id: u64, tid: i32) -> bool {
             // seL4: a notification can only be bound to one TCB; never silently
             // steal the binding from another TCB/notification.
             if tid >= 0 {
-                for i in 0..objs().len() {
+                for i in crate::object::live_entry_addrs() {
                     if (*objs())[i].live && (*objs())[i].ty == ObjType::Notification
                         && ntfn_state_mut(&mut (*objs())[i]).bound_tcb == tid
                         && crate::object::obj_id_at(i) != notif_id

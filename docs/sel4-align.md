@@ -221,8 +221,10 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   capability's own fields (`Arch_finaliseCap`). The IRQ state (irq number,
   IOAPIC pin/MSI routing, trigger) corresponds to seL4's kernel-global
   `x86KSIRQState[]`/`intStateIRQTable`, not to per-object memory. Remaining:
-  the `ObjTable` side table is now a fixed kernel-untyped region (no
-  per-object PMM allocation). The scheduler no longer keeps a mirror copy of
+  the global object directory no longer exists: every live Entry-backed
+  object is linked into an intrusive live-object list through its own in-object
+  `Entry::next_live`, and object ids are the Entry addresses themselves
+  (validated by the Entry's magic). The scheduler no longer keeps a mirror copy of
   thread state: `Task` is `TcbObjectState` (one struct), a TCB-bound thread's
   scheduler slot points directly at the TCB object's own `tcb_t` in untyped
   memory, and only the tid -> slot pointer vector remains as the scheduler
@@ -248,13 +250,15 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   reserved entries 496..503 (`VSPACE_ENTRY_OFF`, walkers stop at entry 256),
   VCPU in the last 64 bytes of the VCPU page (`VCPU_ENTRY_OFF`), Notification
   at offset 32 of its 64-byte page (32 B state + Entry), SchedContext in the
-  last 24 bytes of its page (refill capacity reserves the tail). `Entry` is
-  a 24-byte `repr(C)` record (`live/ty/device/frame/mmio_len`). Object
-  pointers resolve to their directory slot by an in-object slot tag stored
-  right after the Entry record (`id + 24`, magic + slot index), so the
-  directory is only the slot pointer vector — there is no global Entry-address
-  hash table. `ScState` is sized to 64 bytes so the minimum 128-byte SC object
-  still fits its core, two minimum refills, the Entry record and the slot tag. Untyped ownership is derived (`entry_from_untyped`): Untyped
+  last 32 bytes of its page (refill capacity reserves the tail). `Entry` is
+  a 32-byte `repr(C)` record (`magic/live/ty/device/next_live/frame/mmio_len`).
+  There is no object directory side table, no slot pointer vector and no
+  Entry-address hash: `idx(id)` validates the magic and `live` flag at the
+  Entry address itself, and live objects are enumerated by walking the
+  intrusive `next_live` list rooted at `ENTRY_LIST_HEAD`. Finalisation clears
+  magic/live and unlinks the Entry so a stale pointer cannot alias reused
+  memory. `ScState` is sized to 64 bytes so the minimum 128-byte SC object
+  still fits its core, two minimum refills and the Entry record. Untyped ownership is derived (`entry_from_untyped`): Untyped
   objects always, and other types when their backing page is not in the
   kernel metadata pool (`pmm::in_kernel_meta`). Untyped ownership
   is tracked purely by the capability MDB: `Untyped_Retype` inserts each new
@@ -281,9 +285,9 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   array base), IrqHandler (id = IRQ line), IoPort (tagged id), IOSpace (id =
   IOMMU root page), EPT PML4/PDPT/PD/PT and I/O page tables (id = table page)
   are likewise represented by kernel-global registries / tables, not Entries.
-  The kernel Entry pool has been eliminated: `ObjTable` is only the slot
-  pointer vector (object pointers resolve via the in-object slot tag), and
-  `init_object_table` no longer reserves a kernel-untyped region.
+  The kernel Entry pool has been eliminated, and so has the object directory:
+  live Entry-backed objects form an intrusive list through `Entry::next_live`
+  in their own untyped memory, and `init_object_table` reserves nothing.
 - (removed) `easyos_payload` / `EASY_BOOTINFO_PAYLOAD` boot chunk (seL4-legal extra
   BootInfo chunk, platform extension).
 - x86 VMM MSR switching follows seL4's manual `wrmsr` mechanism (neither

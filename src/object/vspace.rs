@@ -47,7 +47,7 @@ pub(crate) fn root_meta_set(root: u64, slot: usize, v: u64) {
 /// Find the live VSpace object whose root page is `root`.
 fn vspace_entry(root: u64) -> Option<usize> {
     if root == 0 { return None; }
-    for i in 0..objs().len() {
+    for i in crate::object::live_entry_addrs() {
         let e = &(*objs())[i];
         if e.live && e.ty == ObjType::VSpace && e.frame == root { return Some(i); }
     }
