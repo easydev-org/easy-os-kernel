@@ -328,6 +328,9 @@ pub(crate) fn do_ipc_transfer(sender: usize, ep_id: Option<u64>, badge: u64, can
                             if eid == ep {
                                 ipc_buf::write(rt, IPC_W_CAPS + i, cap.badge());
                                 unwrapped |= 1 << i;
+                                // seL4 transferCaps: `i` counts the cap slot
+                                // (the endpoint is unwrapped, not installed),
+                                // so extraCaps = i+1 as well.
                                 extra_caps_count = (i + 1) as u64;
                                 continue;
                             }
@@ -342,7 +345,10 @@ pub(crate) fn do_ipc_transfer(sender: usize, ep_id: Option<u64>, badge: u64, can
                             Some(c) => c,
                             None => break,
                         };
-                        if !nc.is_null() && s.set(receiver, nc) {
+                        // seL4: a null derived cap is not installed and stops
+                        // the transfer; do not count it as transferred.
+                        if nc.is_null() { break; }
+                        if s.set(receiver, nc) {
                             installed_slot = Some(s.index);
                             extra_caps_count = (i + 1) as u64;
                             dest = None;

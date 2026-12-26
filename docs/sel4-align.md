@@ -177,9 +177,13 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   L1/L0) and VSpace roots retyped from untyped are initialised in-place with
   the shared kernel mappings (`init_vspace_root`, seL4 `copyGlobalMappings`).
 - Kernel-internal/boot mappings (kernel image, BootInfo, IPC buffers, device
-  MMIO) still use a kernel-side `map_page_alloc` that may allocate
-  intermediate tables from the PMM; user-visible objects are retyped from
-  untyped. Kernel stacks are per-CPU static stacks like seL4's
+  MMIO) use a kernel-side `map_page_alloc` that may allocate intermediate
+  tables from the PMM. This is the documented platform boundary (X1-5/X1-6):
+  these mappings are created before/outside the untyped capability model
+  (seL4 builds its kernel mappings at boot too, via `create_global_mappings` /
+  `map_kernel_frame` from the boot memory map); every user-visible mapping and
+  page-table object is retyped from untyped and installed explicitly with
+  PageTable Map. Kernel stacks are per-CPU static stacks like seL4's
   `kernel_stack_alloc[MAX_NUM_NODES]` (there is no per-task 32 KiB kernel
   stack: user context lives in the TCB and `return_to_user()` restores it).
   In seL4 the VCPU object page holds VMCS/IO bitmap/FPU/host stack, and all
