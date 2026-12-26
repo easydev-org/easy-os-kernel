@@ -449,6 +449,9 @@ pub fn msr_read(msr: u32) -> u64 {
         0x10 | 0x1b | 0x3a | 0x8b | 0x277 | 0x1a0 | 0xfe
         | 0xc0000080..=0xc0000084 | 0xc0000103
         | 0x200..=0x20f | 0x250..=0x26f | 0x2ff => rdmsr(msr),
+        // seL4 decodeVCPUReadMSR allows IA32_VMX_MISC (0x485) and returns
+        // the hardware value; guard with CPUID.VMX so non-VMX hosts do not #GP.
+        0x485 if cpuid_vmx() => rdmsr(msr),
         // Everything else (incl. x2APIC 0x800-0x8ff): emulate as 0, never #GP the host.
         _ => 0,
     }

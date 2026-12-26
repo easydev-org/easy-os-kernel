@@ -108,11 +108,19 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
     match sys {
         SYS_DEBUG_PUT_CHAR => {
             // seL4 CONFIG_PRINTING: the debug putchar syscall exists only when
-            // printing is enabled (the reference config has it on).
+            // printing is enabled; otherwise it is an UnknownSyscall fault.
+            if !crate::PRINTING {
+                handle_unknown_syscall(tid, sys as u64);
+                return scno;
+            }
             serial::write_byte(cptr as u8);
             return scno;
         }
         SYS_DEBUG_HALT => {
+            if !crate::PRINTING {
+                handle_unknown_syscall(tid, sys as u64);
+                return scno;
+            }
             serial::write_str("[mk] DebugHalt\n");
             loop { crate::arch::idle_halt(); }
         }
