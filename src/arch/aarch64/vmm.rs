@@ -431,6 +431,13 @@ fn restore_guest_el1(v: &Vcpu) {
     let g = &v.regs;
     unsafe {
         core::arch::asm!("msr s3_5_c1_c0_0, {}", in(reg) g[VCPUREG_SCTLR as usize], options(nomem, nostack));
+        core::arch::asm!("msr s3_5_c1_c0_2, {}", in(reg) g[VCPUREG_CPACR as usize], options(nomem, nostack));
+        core::arch::asm!("msr s3_5_c0_c0_0, {}", in(reg) g[VCPUREG_CSSELR_EL1 as usize], options(nomem, nostack));
+        core::arch::asm!("msr s3_5_c5_c1_0, {}", in(reg) g[VCPUREG_AFSR0 as usize], options(nomem, nostack));
+        core::arch::asm!("msr s3_5_c5_c1_1, {}", in(reg) g[VCPUREG_AFSR1 as usize], options(nomem, nostack));
+        core::arch::asm!("msr s3_0_c7_c4_0, {}", in(reg) g[VCPUREG_PAR as usize], options(nomem, nostack));
+        core::arch::asm!("msr s3_4_c14_c0_3, {}", in(reg) g[VCPUREG_CNTVOFF as usize], options(nomem, nostack));
+        core::arch::asm!("msr s3_4_c0_c0_5, {}", in(reg) g[VCPUREG_VMPIDR_EL2 as usize], options(nomem, nostack));
         core::arch::asm!("msr s3_5_c2_c0_0, {}", in(reg) g[VCPUREG_TTBR0 as usize], options(nomem, nostack));
         core::arch::asm!("msr s3_5_c2_c0_1, {}", in(reg) g[VCPUREG_TTBR1 as usize], options(nomem, nostack));
         core::arch::asm!("msr s3_5_c2_c0_2, {}", in(reg) g[VCPUREG_TCR as usize], options(nomem, nostack));
@@ -450,6 +457,13 @@ fn restore_guest_el1(v: &Vcpu) {
 fn save_guest_el1(v: &mut Vcpu) {
     unsafe {
         core::arch::asm!("mrs {}, s3_5_c1_c0_0", out(reg) v.regs[VCPUREG_SCTLR as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, s3_5_c1_c0_2", out(reg) v.regs[VCPUREG_CPACR as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, s3_5_c0_c0_0", out(reg) v.regs[VCPUREG_CSSELR_EL1 as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, s3_5_c5_c1_0", out(reg) v.regs[VCPUREG_AFSR0 as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, s3_5_c5_c1_1", out(reg) v.regs[VCPUREG_AFSR1 as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, s3_0_c7_c4_0", out(reg) v.regs[VCPUREG_PAR as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, s3_4_c14_c0_3", out(reg) v.regs[VCPUREG_CNTVOFF as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, s3_4_c0_c0_5", out(reg) v.regs[VCPUREG_VMPIDR_EL2 as usize], options(nomem, nostack));
         core::arch::asm!("mrs {}, s3_5_c2_c0_0", out(reg) v.regs[VCPUREG_TTBR0 as usize], options(nomem, nostack));
         core::arch::asm!("mrs {}, s3_5_c2_c0_1", out(reg) v.regs[VCPUREG_TTBR1 as usize], options(nomem, nostack));
         core::arch::asm!("mrs {}, s3_5_c2_c0_2", out(reg) v.regs[VCPUREG_TCR as usize], options(nomem, nostack));

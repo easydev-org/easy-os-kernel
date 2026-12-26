@@ -788,7 +788,7 @@ fn decode_invocation(
             decode_pagetable_invocation(a, pt_id, slot, length)
         }
         ObjKind::VSpace(vs_id) => {
-            decode_vspace_invocation(a, vs_id, length)
+            decode_vspace_invocation(a, vs_id, length, slot)
         }
         ObjKind::Vcpu(vcpu_id) => {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -3443,7 +3443,7 @@ fn arm_cache_flush(label: u32, root: u64, start: u64, end: u64, pstart: u64) -> 
 #[cfg(not(target_arch = "aarch64"))]
 fn arm_cache_flush(_label: u32, _root: u64, _start: u64, _end: u64, _pstart: u64) -> bool { false }
 
-fn decode_vspace_invocation(a: &Args, vs_id: u64, length: u64) -> Result<(), u64> {
+fn decode_vspace_invocation(a: &Args, vs_id: u64, length: u64, slot: cspace::SlotRef) -> Result<(), u64> {
     let _ = a;
     #[cfg(target_arch = "aarch64")]
     let tid = a.tid;
@@ -3467,8 +3467,13 @@ fn decode_vspace_invocation(a: &Args, vs_id: u64, length: u64) -> Result<(), u64
             if end > crate::arch::user_top() {
                 return Err(SE_ILLEGAL_OPERATION);
             }
-            // isValidNativeRoot(cap) + findVSpaceForASID: the VSpace must be
-            // mapped and registered in the ASID table (root match).
+            // seL4 decodeARMVSpaceRootInvocation: isValidNativeRoot(cap)
+            // (VSpace cap mapped) is checked before findVSpaceForASID, so an
+            // unmapped VSpace cap is InvalidCapability(0) (not FailedLookup).
+            if !slot.cap(tid).vspace_is_mapped() {
+                error::set_invalid_capability(0);
+                return Err(SE_INVALID_CAPABILITY);
+            }
             let root = match object::vspace_root(vs_id) {
                 Some(r) => r,
                 None => { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
@@ -3509,7 +3514,7 @@ fn decode_vspace_invocation(a: &Args, vs_id: u64, length: u64) -> Result<(), u64
             return Ok(());
         }
     }
-    let _ = (vs_id, length);
+    let _ = (vs_id, length, slot);
     Err(SE_ILLEGAL_OPERATION)
 }
 

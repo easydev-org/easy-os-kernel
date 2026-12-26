@@ -490,6 +490,9 @@ pub fn ensure_task_for_tcb(tcb_id: u64) -> Option<usize> {
     // context (with its binding).
     t.timeout_cap = crate::object::tcb_slot(tcb_id, crate::object::TCB_TIMEOUT_HANDLER);
     t.bound_ntfn = crate::object::tcb_bound_ntfn(tcb_id);
+    // seL4 TCB fields set before Configure/SetSpace: the bound VCPU (A67/B30)
+    // and the stored EPT root (TCB_SetEPTRoot before VCPU_SetTCB).
+    t.vcpu_obj = crate::object::tcb_vcpu(tcb_id).unwrap_or(0);
     let sc_id = crate::object::tcb_sc(tcb_id);
     if sc_id != 0 {
         t.sc_obj = sc_id;
