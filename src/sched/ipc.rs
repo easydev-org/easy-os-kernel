@@ -118,7 +118,9 @@ pub(crate) fn cancel_ipc_locked(tid: usize) {
 
 /// Notification signalling of a bound TCB (seL4 `sendSignal` idle case).
 /// seL4 `maybeDonateSchedContext`: if the thread has no SC and the
-/// notification has a bound, unbound SC, donate it (bind it to the thread).
+/// notification has a bound, unbound SC, donate it (bind it to the thread),
+/// then `schedContext_resume` + `refill_unblock_check` when the donated SC is
+/// sporadic and becoming active (seL4 `receiveSignal` active case).
 fn maybe_donate_ntfn_sc(tid: usize, ntfn_id: u64) {
     if task_ref(tid).sc_obj != 0 { return; }
     let sc_id = crate::object::notification_sc_unlocked(ntfn_id);
@@ -126,6 +128,9 @@ fn maybe_donate_ntfn_sc(tid: usize, ntfn_id: u64) {
     if crate::object::sc_bound_task(sc_id) >= 0 { return; }
     if let Some((b, p)) = crate::object::sc_config(sc_id) {
         if crate::object::sc_bind(sc_id, tid) {
+            // NB: called with SCHED held (notification_wake_bound) or
+            // NOTIFY_LOCK held (notify_signal): update the task mirror
+            // directly without re-locking.
             let t = task_mut(tid);
             t.sc_budget = b;
             t.sc_period = p;
@@ -133,6 +138,10 @@ fn maybe_donate_ntfn_sc(tid: usize, ntfn_id: u64) {
             t.sc_period_end = if p == 0 { 0 } else { crate::clock::now() + p };
             t.sc_obj = sc_id;
             t.sc_refill_idx = 0;
+            drop(t);
+            if p != 0 {
+                crate::object::sc_refill_unblock(sc_id, crate::clock::now());
+            }
         }
     }
 }
