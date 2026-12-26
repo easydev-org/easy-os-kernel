@@ -3432,9 +3432,16 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                         error::set_invalid_argument(0);
                         return Err(SE_INVALID_ARGUMENT);
                     }
-                    // seL4 invokeEnableIOPort: record the VCPU id on the IOPort
-                    // cap (capIOPortVPID) so the mapping follows the VCPU.
+                    // seL4 invokeEnableIOPort: clear the port range from the
+                    // previously assigned VCPU (clearVPIDIOPortMappings) before
+                    // recording this VCPU id on the IOPort cap (capIOPortVPID).
                     let mut iocap = extra.caps[0];
+                    let prev_vcpu = iocap.mapped_asid();
+                    if prev_vcpu != 0 && prev_vcpu != vcpu_id {
+                        if let Some(ph) = object::vcpu_handle(prev_vcpu) {
+                            let _ = crate::vmm::set_io_bitmap(ph, first as u16, last as u16, true);
+                        }
+                    }
                     iocap = iocap.set_mapped(false, crate::cap::MAP_NONE, vcpu_id, 0);
                     if let Some(slot) = extra.slots[0] { slot.set(tid, iocap); }
                 }

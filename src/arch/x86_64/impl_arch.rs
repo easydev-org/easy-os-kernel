@@ -57,7 +57,11 @@ impl Arch for X86_64 {
     fn map_device_page(space: u64, vaddr: u64, paddr: u64, perms: u64, attrs: u64) -> bool {
         use crate::arch::interface::map;
         if vaddr & 0xfff != 0 || paddr & 0xfff != 0 { return false; }
-        crate::paging::map_mmio_user_rw_attrs(space, vaddr, paddr, perms & map::WRITE != 0, attrs)
+        // seL4 makeUserPTE: x86 user PTEs are executable when the cap has
+        // read rights (XD = 0); VMKernelOnly (no read) sets XD.
+        let exec = perms & map::READ != 0;
+        crate::paging::map_mmio_user_attrs(space, vaddr, paddr,
+            perms & map::WRITE != 0, exec, attrs)
     }
     fn unmap_frame_sized(space: u64, frame: u64, size: u64) -> usize {
         crate::paging::unmap_frame_sized(space, frame, size)

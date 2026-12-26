@@ -41,7 +41,10 @@ impl Arch for Riscv64 {
     fn map_device_page(space: u64, vaddr: u64, paddr: u64, perms: u64, attrs: u64) -> bool {
         use crate::arch::interface::map;
         if vaddr & 0xfff != 0 || paddr & 0xfff != 0 { return false; }
-        crate::arch::riscv64::paging::map_device_user_attrs(space, vaddr, paddr, perms & map::WRITE != 0, attrs)
+        // seL4 makeUserPTE: executable = !riscvExecuteNever && cap_read.
+        let exec = perms & map::READ != 0 && attrs & crate::abi::vm_attr::EXECUTE_NEVER == 0;
+        crate::arch::riscv64::paging::map_device_user_attrs(space, vaddr, paddr,
+            perms & map::WRITE != 0, exec, attrs)
     }
     fn unmap_frame_sized(space: u64, frame: u64, size: u64) -> usize {
         crate::arch::riscv64::paging::unmap_frame_sized(space, frame, size)

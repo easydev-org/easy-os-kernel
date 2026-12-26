@@ -493,7 +493,14 @@ pub fn map_mmio_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) {
 /// caller explicitly selects a cacheable attribute combination, so legacy
 /// callers passing attrs=0 keep uncached device mappings.
 pub fn map_mmio_user_rw_attrs(pml4: u64, vaddr: u64, paddr: u64, write: bool, attrs: u64) -> bool {
-    let mut flags = PTE_PRESENT | PTE_USER | PTE_NX;
+    map_mmio_user_attrs(pml4, vaddr, paddr, write, false, attrs)
+}
+
+/// seL4 `makeUserPTE` for device frames: x86 user PTEs have no execute-never
+/// attribute when the cap has read rights (XD = 0), and XD = 1 otherwise.
+pub fn map_mmio_user_attrs(pml4: u64, vaddr: u64, paddr: u64, write: bool, exec: bool, attrs: u64) -> bool {
+    let mut flags = PTE_PRESENT | PTE_USER;
+    if !exec { flags |= PTE_NX; }
     if write { flags |= PTE_WRITE; }
     let pwt = attrs & crate::abi::vm_attr::X86_PWT != 0;
     let pcd = attrs & crate::abi::vm_attr::X86_PCD != 0;

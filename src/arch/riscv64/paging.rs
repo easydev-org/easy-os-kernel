@@ -536,7 +536,6 @@ pub fn pt_table_at(root: u64, level: u64, vaddr: u64) -> Option<u64> {
 /// Leaf frames are owned by Frame/SharedPage/SharedRegion/Untyped objects and
 /// are never freed here (seL4: VSpace does not own mapped frames).
 pub fn free_user_space(pml4: u64) {
-    crate::object::forget_pagetable_pages();
     if pml4 == 0 { return; }
     unsafe {
         for i2 in 4..256usize {
@@ -547,11 +546,23 @@ pub fn free_user_space(pml4: u64) {
                 let e1 = read_entry(l1, i1);
                 if e1 & V == 0 || e1 & (R | W | X) != 0 { continue; }
                 let l0 = ((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
-                if !crate::object::pagetable_is_untyped_page(l0) { crate::pmm::free_meta_or_frame(l0); }
+                if !crate::object::pagetable_is_untyped_page(l0) {
+                    crate::object::forget_pagetable_page(l0);
+                    crate::pmm::free_meta_or_frame(l0);
+                }
             }
-            if !crate::object::pagetable_is_untyped_page(l1) { crate::pmm::free_meta_or_frame(l1); }
+            if !crate::object::pagetable_is_untyped_page(l1) {
+                crate::object::forget_pagetable_page(l1);
+                crate::pmm::free_meta_or_frame(l1);
+            }
         }
-        crate::pmm::free_meta_or_frame(pml4);
+        // Only free the root page when it is a kernel-allocated VSpace root
+        // (create(VSpace) / new_kernel_space); retyped untyped roots are owned
+        // by their untyped, not the PMM. Mirrors x86_64/aarch64.
+        if !crate::object::pagetable_is_untyped_page(pml4) && !crate::pmm::in_boot_untyped(pml4) {
+            crate::object::forget_pagetable_page(pml4);
+            crate::pmm::free_meta_or_frame(pml4);
+        }
     }
 }
 
@@ -651,15 +662,15 @@ pub fn mmu_on() {
 
 /// Map a device MMIO page into a user space with explicit write permission.
 pub fn map_device_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) -> bool {
-    map_device_user_attrs(pml4, vaddr, paddr, write, 0)
+    map_device_user_attrs(pml4, vaddr, paddr, write, false, 0)
 }
 
 /// seL4 riscv `makeUserPTE` for device frames: VMAttributes has only the
 /// ExecuteNever bit (bit0); device pages are non-executable by default and
 /// carry the device (non-cached) mapping.
-pub fn map_device_user_attrs(pml4: u64, vaddr: u64, paddr: u64, write: bool, attrs: u64) -> bool {
-    let _ = attrs; // riscvExecuteNever: device memory is always NX here
-    map_user_ex(pml4, vaddr, paddr, write, false).is_some()
+pub fn map_device_user_attrs(pml4: u64, vaddr: u64, paddr: u64, write: bool, exec: bool, attrs: u64) -> bool {
+    let exec = exec && attrs & crate::abi::vm_attr::EXECUTE_NEVER == 0;
+    map_user_ex(pml4, vaddr, paddr, write, exec).is_some()
 }
 
 /// Translate a user virtual address to a physical address by walking Sv39 `root`.
