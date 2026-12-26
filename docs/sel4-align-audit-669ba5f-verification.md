@@ -1037,3 +1037,15 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   instead of seL4's 5 ms `BOOT_THREAD_TIME_SLICE`, because easyos's timer
   tick is 10 ms and 5 ms would round to a single tick; documented.
 - Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0.
+
+## Update: standalone Task allocation eliminated (2026-12-26, cdc1c6b7)
+
+- `sched::ensure_task` no longer allocates a standalone `Task` from the PMM
+  for unbound slots: tid 0 uses a static idle `Task`, and detached/never-bound
+  slots map to a shared read-only empty `Task`. `bind_task_to_tcb_state`
+  simply points the tid slot at the TCB object's in-memory `tcb_t` (no
+  migration or freeing of standalone Task memory). `reset_task_slot` never
+  wipes the shared sentinel/tid 0 state. This removes the last scheduler-side
+  side-table `Task` allocation (X1-3 residual).
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
