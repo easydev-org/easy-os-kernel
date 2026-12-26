@@ -1598,6 +1598,7 @@ pub fn yield_to(caller: usize, target: usize, lower_prio: bool) {
     let target_schedulable = is_runnable_state(t.state);
     let cur_prio = task_ref(caller).prio;
     let tprio = t.prio;
+    let mut yielded = false;
     {
         let _l = crate::sync::SCHED.lock();
         let ct = task_mut(caller);
@@ -1609,18 +1610,21 @@ pub fn yield_to(caller: usize, target: usize, lower_prio: bool) {
             ct.tcb_yield_to = task_ref(target).sc_obj;
             task_mut(target).sc_yield_from = caller as i32;
             if valid_tid(target) { rq_remove_locked(target); rq_enqueue_locked(target); }
+            yielded = true;
         } else if target_schedulable {
             // seL4: lower-priority target -> dequeue/re-enqueue it and return
-            // now (caller continues; no yield-to pending).
+            // now (caller continues; no yield-to pending, no budget charge).
             rq_remove_locked(target);
             rq_enqueue_locked(target);
         }
         // Not schedulable: return now, leave the target's state untouched.
     }
-    // The caller yields its timeslice; the target is enqueued and the caller is
-    // moved to the back of the run queue. The trap return path reschedules.
-    yield_budget(caller);
-    request_resched();
+    if yielded {
+        // The caller yields its timeslice; the target is enqueued and the
+        // caller is moved to the back of the run queue.
+        yield_budget(caller);
+        request_resched();
+    }
 }
 
 pub fn set_pref_cpu_pub(tid: usize, core: u8) {
