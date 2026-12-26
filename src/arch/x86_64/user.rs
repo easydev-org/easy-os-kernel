@@ -138,9 +138,9 @@ enter_user_frame_sysret:
     // TCB's saved RIP (rcx), RFLAGS (r11) and RSP. Only used when the frame
     // was entered via `syscall` (error == -1), RIP is canonical and TF is
     // clear, so the slow iretq path is avoided on every syscall round-trip.
+    // No kernel-stack traffic: restore every GPR straight from the TCB frame
+    // (rdi = frame pointer) and load user RSP last.
     cli
-    mov rsp, rsi            // reset to this CPU's static kernel stack top
-    push qword ptr [rdi + 20*8]   // user RSP (popped last)
     mov r15, [rdi + 0*8]
     mov r14, [rdi + 1*8]
     mov r13, [rdi + 2*8]
@@ -156,8 +156,8 @@ enter_user_frame_sysret:
     mov rax, [rdi + 14*8]
     mov rcx, [rdi + 17*8]
     mov rsi, [rdi + 10*8]
+    mov rsp, [rdi + 20*8]   // user RSP
     mov rdi, [rdi + 9*8]
-    pop rsp
     sysretq
 
     .global enter_user_frame_fpu

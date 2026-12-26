@@ -286,12 +286,19 @@ static CUR_BY_CORE: [Pad64<AtomicUsize>; MAX_CORES] = [const { Pad64(AtomicUsize
 static CUR_CR3_ROOT: [Pad64<AtomicU64>; MAX_CORES] = [const { Pad64(AtomicU64::new(0)) }; MAX_CORES];
 static CUR_CR3_VAL: [Pad64<AtomicU64>; MAX_CORES] = [const { Pad64(AtomicU64::new(0)) }; MAX_CORES];
 static CUR_CR3_GEN: [Pad64<AtomicU32>; MAX_CORES] = [const { Pad64(AtomicU32::new(0)) }; MAX_CORES];
-/// seL4 `ksCurFPUOwner` per core: tid that currently owns this core's live
-/// hardware FPU state (0 = none; the core's CR0.TS is set so user FPU use
-/// traps and is restored lazily).
-static FPU_OWNER: [Pad64<AtomicUsize>; MAX_CORES] = [const { Pad64(AtomicUsize::new(0)) }; MAX_CORES];
-/// Per-core CR0.TS state (true = FPU disabled on this core).
-static FPU_TS: [Pad64<AtomicBool>; MAX_CORES] = [const { Pad64(AtomicBool::new(false)) }; MAX_CORES];
+/// Per-core FPU state packed on one cache line (seL4 ksCurFPUOwner + CR0.TS):
+/// `owner` = tid that currently owns this core's live hardware FPU state
+/// (0 = none); `ts` = CR0.TS currently set on this core. Accesses happen with
+/// interrupts disabled on the owning core, so plain loads/stores suffice
+/// (avoids locked RMW / false sharing between owner and TS lines).
+#[repr(C, align(64))]
+pub struct FpuCore {
+    pub owner: AtomicUsize,
+    pub ts: AtomicBool,
+}
+static FPU_CORE: [FpuCore; MAX_CORES] = [
+    const { FpuCore { owner: AtomicUsize::new(0), ts: AtomicBool::new(false) } }; MAX_CORES
+];
 static FPU_RELEASE_REQ: [Pad64<AtomicBool>; MAX_CORES] = [const { Pad64(AtomicBool::new(false)) }; MAX_CORES];
 
 /// Service a pending remote FPU release request on this core (called from the
@@ -513,18 +520,20 @@ pub fn switch_local_fpu_owner(new_owner: usize) {
     #[cfg(target_arch = "x86_64")]
     {
         let c = crate::smp::this_cpu() & (MAX_CORES - 1);
-        let old = FPU_OWNER[c].0.swap(new_owner, Ordering::Relaxed);
+        let old = FPU_CORE[c].owner.load(Ordering::Relaxed);
+        FPU_CORE[c].owner.store(new_owner, Ordering::Relaxed);
         if old == new_owner {
-            if !FPU_TS[c].0.swap(false, Ordering::Relaxed) { return; }
+            if !FPU_CORE[c].ts.load(Ordering::Relaxed) { return; }
+            FPU_CORE[c].ts.store(false, Ordering::Relaxed);
             crate::arch::fpu_enable_hw();
             if new_owner != 0 && valid_tid(new_owner) && task_ref(new_owner).fpu_disabled {
                 crate::arch::fpu_disable_hw();
-                FPU_TS[c].0.store(true, Ordering::Relaxed);
+                FPU_CORE[c].ts.store(true, Ordering::Relaxed);
             }
             return;
         }
         crate::arch::fpu_enable_hw();
-        FPU_TS[c].0.store(false, Ordering::Relaxed);
+        FPU_CORE[c].ts.store(false, Ordering::Relaxed);
         if old != 0 && valid_tid(old) {
             let ot = task_mut(old);
             if !ot.fpu_disabled {
@@ -538,7 +547,7 @@ pub fn switch_local_fpu_owner(new_owner: usize) {
             let nt = task_mut(new_owner);
             if nt.fpu_disabled {
                 crate::arch::fpu_disable_hw();
-                FPU_TS[c].0.store(true, Ordering::Relaxed);
+                FPU_CORE[c].ts.store(true, Ordering::Relaxed);
             } else {
                 let fpu = if nt.tcb_obj != 0 { crate::object::tcb_fpu(nt.tcb_obj) } else { FpuArea::init_state() };
                 let xsave = crate::cpu::XSAVE_ENABLED.load(Ordering::Relaxed);
@@ -546,7 +555,7 @@ pub fn switch_local_fpu_owner(new_owner: usize) {
             }
         } else {
             crate::arch::fpu_disable_hw();
-            FPU_TS[c].0.store(true, Ordering::Relaxed);
+            FPU_CORE[c].ts.store(true, Ordering::Relaxed);
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -578,18 +587,20 @@ pub fn lazy_fpu_restore(tid: usize) {
             // seL4 lazyFPURestore: disableFpu() only sets CR0.TS; it keeps
             // ksCurFPUOwner unchanged so the previous owner's live state is
             // reused (no xsave/xrstor) when it runs again.
-            if !FPU_TS[c].0.load(Ordering::Relaxed) {
+            if !FPU_CORE[c].ts.load(Ordering::Relaxed) {
                 crate::arch::fpu_disable_hw();
-                FPU_TS[c].0.store(true, Ordering::Relaxed);
+                FPU_CORE[c].ts.store(true, Ordering::Relaxed);
             }
         } else {
-            let owner = FPU_OWNER[c].0.load(Ordering::Relaxed);
+            let owner = FPU_CORE[c].owner.load(Ordering::Relaxed);
             if owner == tid {
-                if FPU_TS[c].0.swap(false, Ordering::Relaxed) {
+                if FPU_CORE[c].ts.load(Ordering::Relaxed) {
+                    FPU_CORE[c].ts.store(false, Ordering::Relaxed);
                     crate::arch::fpu_enable_hw();
                 }
             } else {
-                if FPU_TS[c].0.swap(false, Ordering::Relaxed) {
+                if FPU_CORE[c].ts.load(Ordering::Relaxed) {
+                    FPU_CORE[c].ts.store(false, Ordering::Relaxed);
                     crate::arch::fpu_enable_hw();
                 }
                 switch_local_fpu_owner(tid);
@@ -623,7 +634,7 @@ pub fn fpu_release(tid: usize) {
     {
         if !valid_tid(tid) { return; }
         let c = task_ref(tid).pref_cpu as usize;
-        if c < MAX_CORES && FPU_OWNER[c].0.load(Ordering::Relaxed) == tid {
+        if c < MAX_CORES && FPU_CORE[c].owner.load(Ordering::Relaxed) == tid {
             if c == (crate::smp::this_cpu() & (MAX_CORES - 1)) {
                 switch_local_fpu_owner(0);
             } else {
@@ -739,9 +750,9 @@ fn return_to_user_core(core: usize) -> ! {
                     // seL4 lazyFPURestore fpuDisabled branch: only ensure
                     // CR0.TS is set; keep the previous FPU owner (its live
                     // state stays in the registers).
-                    if !FPU_TS[core].0.load(Ordering::Relaxed) {
+                    if !FPU_CORE[core].ts.load(Ordering::Relaxed) {
                         crate::arch::fpu_disable_hw();
-                        FPU_TS[core].0.store(true, Ordering::Relaxed);
+                        FPU_CORE[core].ts.store(true, Ordering::Relaxed);
                     }
                 } else {
                     lazy_fpu_restore(tid);
