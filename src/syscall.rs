@@ -867,11 +867,18 @@ fn decode_untyped_invocation(
         error::set_invalid_argument(0);
         return Err(SE_INVALID_ARGUMENT);
     }
+    // seL4 decodeUntypedInvocation checks userObjSize >= wordBits BEFORE
+    // calling getObjectSize (so the object-size computation never sees an
+    // out-of-range shift).
+    if user_obj_size >= 64 {
+        error::set_range_error(0, MAX_UNTYPED_BITS as u64);
+        return Err(SE_RANGE_ERROR);
+    }
     let object_size = match object::object_size_bits(new_type, user_obj_size) {
         Some(b) => b,
         None => { error::set_invalid_argument(0); return Err(SE_INVALID_ARGUMENT); }
     };
-    if user_obj_size >= 64 || object_size > MAX_UNTYPED_BITS {
+    if object_size > MAX_UNTYPED_BITS {
         error::set_range_error(0, MAX_UNTYPED_BITS as u64);
         return Err(SE_RANGE_ERROR);
     }
@@ -3973,11 +3980,13 @@ fn decode_iopagetable_invocation(
                     ObjKind::IOSpace(id) => id,
                     _ => { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
                 };
-                let rid = io_cap.mapped_asid() as u16;
                 // seL4 master_iospace_cap has capPCIDevice == 0 (invalid) until
                 // CapData is applied (CNode_Mint/Mutate with IOSpace CapData:
                 // domainID in bits 32..47, bus/dev/fun in bits 48..63).
-                let domain_id = (io_cap.guard() & 0xffff) as u16;
+                // io_space_pci_device()/io_space_domain_id() are the cap fields
+                // (mapped_asid()/guard() are for other cap types and return 0).
+                let rid = io_cap.io_space_pci_device() as u16;
+                let domain_id = io_cap.io_space_domain_id() as u16;
                 if rid == 0 {
                     error::set_invalid_capability(0);
                     return Err(SE_INVALID_CAPABILITY);

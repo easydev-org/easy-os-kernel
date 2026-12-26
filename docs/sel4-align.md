@@ -119,7 +119,11 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   resume, notification donation), and `SchedContext Bind/Unbind/UnbindObject`
   clean up pending yield-to and reply objects (`schedContext_unbindReply`).
   `SetFlags` and `SchedContext_Consumed` leave the caller Running (seL4
-  `invokeSetFlags`/`invokeSchedContext_Consumed`).
+  `invokeSetFlags`/`invokeSchedContext_Consumed`). `Untyped_Retype` checks
+  `userObjSize >= 64` before computing the object size (seL4
+  `decodeUntypedInvocation` order); `X86IOPageTableMap` reads the PCI
+  requestor id / domain id from the IOSpace capability's CapData fields
+  (`io_space_pci_device`/`io_space_domain_id`, seL4 `cap_io_space_cap`).
 - Per-core run queues, `pref_cpu` affinity with migration and cross-core
   reschedule IPIs, remote TCB stall (`remote_stall`) and synchronous TLB
   shootdown, domain schedule/tick on all cores.
