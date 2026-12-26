@@ -115,13 +115,16 @@ pub fn lookup_cap(tid: usize, cptr: u64) -> Result<(Cap, SlotRef), LookupFault> 
 /// back to None (caller takes the slow path) for any other CSpace shape.
 #[inline]
 pub fn fast_lookup_cap(tid: usize, cptr: u64) -> Option<Cap> {
-    let root = sched::task_root_cap(tid);
+    let t = sched::task_ref(tid);
+    // Task.root_cap mirrors the TCB embedded CSpace-root slot (tcb_set_slot)
+    // and is updated whenever the task's CSpace root changes; read it directly
+    // instead of walking tcb_slot -> object table on every fastpath lookup.
+    let root = t.root_cap;
     if !root.is_cnode() { return None; }
     let radix = root.cnode_radix();
     if radix != crate::abi::ROOT_CNODE_SIZE_BITS as u8 { return None; }
     if root.cnode_guard_size() != (64 - radix) || root.cnode_guard() != 0 { return None; }
     if cptr >= (1u64 << radix) { return None; }
-    let t = sched::task_ref(tid);
     if t.cspace == 0 || t.cspace != root.cnode_ptr() { return None; }
     if t.cnode_tbl.is_null() { return None; }
     let tbl = unsafe { &*t.cnode_tbl };

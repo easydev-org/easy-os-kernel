@@ -702,9 +702,9 @@ fn return_to_user_core(core: usize) -> ! {
                     }
                 }
             }
-            let (cr3, tls_base, fpu_disabled) = {
+            let (cr3, tls_base, fpu_disabled, fptr) = {
                 let t = task_ref(tid);
-                (t.cr3, t.tls_base, t.fpu_disabled)
+                (t.cr3, t.tls_base, t.fpu_disabled, t.regs.as_ptr())
             };
             #[cfg(target_arch = "x86_64")]
             {
@@ -729,7 +729,17 @@ fn return_to_user_core(core: usize) -> ! {
                         CUR_CR3_GEN[core].0.store(gen2, Ordering::Relaxed);
                     }
                 }
-                lazy_fpu_restore(tid);
+                if fpu_disabled {
+                    // seL4 lazyFPURestore fpuDisabled branch: only ensure
+                    // CR0.TS is set; keep the previous FPU owner (its live
+                    // state stays in the registers).
+                    if !FPU_TS[core].0.load(Ordering::Relaxed) {
+                        crate::arch::fpu_disable_hw();
+                        FPU_TS[core].0.store(true, Ordering::Relaxed);
+                    }
+                } else {
+                    lazy_fpu_restore(tid);
+                }
                 if crate::percpu::CUR_USER_FS_BASE[core].load(Ordering::Relaxed) != tls_base {
                     crate::percpu::CUR_USER_FS_BASE[core].store(tls_base, Ordering::Relaxed);
                     crate::arch::set_hw_tls_base(tls_base);
@@ -740,7 +750,6 @@ fn return_to_user_core(core: usize) -> ! {
                 } else {
                     crate::smp::ap_stack_top_pub(core)
                 };
-                let fptr = task_ref(tid).regs.as_ptr();
                 crate::smp::set_gs_regs_ptr(core, fptr as u64);
                 // seL4 restore_user_context fast path: a frame saved by the
                 // x86_64 `syscall` stub (error == -1) returns with `sysretq`,
@@ -755,9 +764,7 @@ fn return_to_user_core(core: usize) -> ! {
                         && (*fptr.add(19) & (1 << 8)) == 0
                 } && {
                     let rip = unsafe { *fptr.add(17) };
-                    let sign = (rip >> 47) & 1;
-                    let hi = rip >> 48;
-                    (sign == 0 && hi == 0) || (sign == 1 && hi == 0xffff)
+                    (((rip as i64) << 16) >> 16) as u64 == rip
                 };
                 if sysret_ok {
                     unsafe { user::enter_user_frame_sysret(fptr, ksp) }
@@ -1259,24 +1266,31 @@ pub(crate) fn fastpath_can_pick(core: usize, tid: usize) -> bool {
     if YIELD_TO_PENDING.load(Ordering::Relaxed) != 0 { return false; }
     if !valid_tid(tid) { return false; }
     let c = core & (MAX_CORES - 1);
-    let now = crate::clock::now();
-    // The fastpath candidate is about to be made runnable by the caller, so
-    // check its SC/domain/postponement rather than its current (blocked) state.
-    if sc_task_postponed(tid, now) { return false; }
-    let dom = task(tid).domain;
+    let t = task(tid);
+    // Fast reject: a sporadic SC that is postponed cannot be switched to
+    // directly; round-robin SCs (period == 0) are always ready (seL4
+    // refill_ready / refill_sufficient short-circuit), so do not even read the
+    // clock page in the common round-robin case.
+    if t.sc_obj != 0 && t.sc_period != 0 {
+        if sc_task_postponed(tid, crate::clock::now()) { return false; }
+    }
+    let dom = t.domain;
     let cur_dom = unsafe { *SCHED_DOMAIN[c].get() };
     if cur_dom >= 0 && dom as i16 != cur_dom { return false; }
-    let my_prio = task(tid).prio as u16;
-    let cur_tid = cur();
+    let my_prio = t.prio as u16;
+    let cur_tid = CUR_BY_CORE[c].0.load(Ordering::Relaxed);
+    let tc = task_count();
     unsafe {
         let rq = &(*RQ.get())[c];
-        for &t in rq.iter() {
-            if t == tid || t == cur_tid || t >= task_count() { continue; }
-            if !is_runnable_state(task(t).state) { continue; }
-            if sc_task_postponed(t, now) { continue; }
-            let d = task(t).domain;
+        for &q in rq.iter() {
+            if q == tid || q == cur_tid || q >= tc { continue; }
+            let qt = task(q);
+            if !is_runnable_state(qt.state) { continue; }
+            if qt.sc_obj != 0 && qt.sc_period != 0
+                && sc_task_postponed(q, crate::clock::now()) { continue; }
+            let d = qt.domain;
             if cur_dom >= 0 && d as i16 != cur_dom { continue; }
-            if task(t).prio as u16 >= my_prio { return false; }
+            if qt.prio as u16 >= my_prio { return false; }
         }
     }
     true

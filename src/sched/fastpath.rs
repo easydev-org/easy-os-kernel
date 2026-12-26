@@ -103,8 +103,9 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     if donate { let _ = donate_sc_locked(tid, dest); }
 
     // seL4 sendIPC: refill_unblock_check for a sporadic SC becoming active.
+    // Round-robin SCs (period == 0) never need refill re-arming.
     let dest_sc = task_ref(dest).sc_obj;
-    if dest_sc != 0 && crate::object::sc_live(dest_sc) {
+    if dest_sc != 0 && task_ref(dest).sc_period != 0 && crate::object::sc_live(dest_sc) {
         let cur_sc = task_ref(tid).sc_obj;
         if dest_sc != cur_sc { crate::object::sc_refill_unblock(dest_sc, crate::clock::now()); }
     }
@@ -184,7 +185,7 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     // Return a donated SC to the caller before the server blocks again.
     let _ = return_donated_sc_locked(tid);
     let caller_sc = task_ref(caller).sc_obj;
-    if caller_sc != 0 && crate::object::sc_live(caller_sc) {
+    if caller_sc != 0 && task_ref(caller).sc_period != 0 && crate::object::sc_live(caller_sc) {
         crate::object::sc_refill_unblock(caller_sc, crate::clock::now());
     }
 
