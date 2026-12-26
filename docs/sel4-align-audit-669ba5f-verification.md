@@ -1024,3 +1024,16 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   that could later be dereferenced as null).
 - Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`.
+
+## Update: docs parity, boot SC budget note (2026-12-26, 139679c7..ce3dd046)
+
+- `docs/sel4-align.md` test counts updated to current (x86_64 542/0,
+  aarch64 438/0, riscv64 436/0) and reference configuration parity recorded
+  (MCS/SMP/IOMMU/VTX/64-bit guests/ARM_HYPERVISOR/DEBUG_BUILD/PRINTING/
+  SET_TLS_BASE_SELF on; HW debug, ALLOW_SMC_CALLS, ARM SMMU, TK1 SMMU,
+  benchmarks, dangerous injection off).
+- Root-task boot scheduling context uses a 100-tick round-robin budget
+  (period 0, seL4 `configure_sched_context` round-robin representation)
+  instead of seL4's 5 ms `BOOT_THREAD_TIME_SLICE`, because easyos's timer
+  tick is 10 ms and 5 ms would round to a single tick; documented.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0.
