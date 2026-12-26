@@ -142,7 +142,9 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   `VGICMaintenance` clears the EOIIRQEN bit of the LR reported by GICH_EISR
   and syncs the VCPU shadow LR; `receiveIPC` cancels an unexecuted reply
   object owned by a TCB blocked on reply or receive. x86 `VCPU_ReadMSR`
-  returns `IA32_VMX_MISC` (0x485) on VT-x hosts; `SYS_DEBUG_SEND_IPI`
+  returns `IA32_VMX_MISC` (0x485) on VT-x hosts; notification SC donation
+  (`receiveSignal`/`sendSignal` active path) performs `refill_unblock_check`
+  for a donated sporadic SC; `SYS_DEBUG_SEND_IPI`
   (aarch64 `send_sgi` for SGI 0..15, other arches halt as seL4's
   `handle_SysDebugSendIPI`); `SYS_DEBUG_PUT_CHAR/HALT`
   fault as unknown syscalls when `PRINTING` is compiled out. x86
