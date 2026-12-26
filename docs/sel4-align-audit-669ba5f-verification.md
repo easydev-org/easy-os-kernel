@@ -952,3 +952,18 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   the same reply object cancels the previous owner (`cancelIPC`) as in seL4.
 - Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`.
+
+## Update: aarch64 VCPU save range, VSpace cache check, TCB vcpu mirror (2026-12-26, 046b9576)
+
+- aarch64 VCPU save/restore now covers the full seL4
+  `seL4_VCPURegSaveRange` (CPACR, CSSELR_EL1, AFSR0/1, PAR_EL1, CNTVOFF,
+  VMPIDR_EL2 in addition to the already-saved SCTLR/TCR/TTBR/MAIR/AMAIR/
+  CIDR/ESR/FAR/VBAR/TPIDR_EL1/CNTV_CTL/CNTV_CVAL/CNTKCTL_EL1).
+- aarch64 `ARMVSpaceClean/Invalidate` checks `isValidNativeRoot` (the VSpace
+  cap is mapped) before the ASID lookup, returning InvalidCapability(0) for
+  an unmapped VSpace cap as seL4 does.
+- `ensure_task_for_tcb` mirrors the TCB's bound VCPU (`tcb_vcpu`) into the
+  scheduler task so a TCB configured after `VCPU_SetTCB` keeps its VCPU
+  binding.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`.
