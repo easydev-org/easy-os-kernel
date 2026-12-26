@@ -1348,3 +1348,38 @@ dropped, so AP-pinned threads could not run.
 Verified at `9bf11114`: ktest x86_64 KVM 580/0, aarch64 TCG 473/0, riscv64 TCG
 471/0; coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
 `abi_check.py` `ABI_CHECK_PASS`.
+
+## Update: hot-path performance work preserving seL4 semantics (2026-12-26, 88fa1e8a)
+
+Profiling the IPC round-trip showed the gap vs seL4 was not object-model
+semantics but fixed per-syscall costs. Changes (all keep seL4 semantics):
+
+- Lazy FPU ownership (`ksCurFPUOwner` per core, CR0.TS + #NM lazy restore,
+  `switchLocalFpuOwner` / `lazyFPURestore` / `fpuRelease`) replaces
+  unconditional XSAVE/XRSTOR on every trap and switch, matching seL4
+  `src/machine/fpu.c` and `lazyFPURestore`.
+- Cached user CR3 and FS_BASE per core (seL4 `x64KSCurrentUserCR3` /
+  `x86KSCurrentFSBase`): no redundant CR3 or `wrmsr` writes on return-to-user.
+- VSpace PCID / TLB generation / TLB bitmap read and updated atomically in the
+  root page's reserved metadata; the context-switch and return-to-user paths no
+  longer scan the live object list or take `VSPACE_LOCK`.
+- `schedule()` only scans for pending `tcbYieldTo` when one exists; dead-task
+  reclaim short-circuits when no dead tasks are pending.
+- Same-core reply transfer uses the per-core `SCHED_CORE` lock instead of the
+  global `SCHED` lock; short MR transfer avoids materialising the 120-word
+  `Msg`; endpoint/reply access does not scan the live registry; syscall entry
+  copies the TrapFrame once.
+- `tcb_set_regs` / `sync_blk_to_tcb` skip duplicate copies because the bound
+  TCB's in-memory state IS the scheduler Task.
+- x86 AP LAPIC timer runs at 100 Hz (was ~2 kHz), matching the BSP PIT tick
+  rate and avoiding constant global SCHED lock traffic on short IPC.
+
+Measured (KVM pod, `-c 0,2,4,6`, 3 rounds): easyos mcbench per-pair median
+1/2/3 pairs = 8005 / 8012 / 7771 cycles/op (was 16496 / 22369 / 66681 before);
+seL4-SMP4 2399 / 3477 / 5393; seL4 single-core Call/ReplyRecv 691/573.
+Base-linux ~10.7 us/op vs native Linux ~10.7 us/op; eventfd ~445-460 vs
+~430-460 ns/op.
+
+Verified at `88fa1e8a`: ktest x86_64 KVM 580/0, aarch64 TCG 473/0, riscv64 TCG
+471/0; coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
+`abi_check.py` `ABI_CHECK_PASS`.
