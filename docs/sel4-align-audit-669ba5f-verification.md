@@ -920,3 +920,16 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   GS/FS shadows. `VCPU WriteMSR/ReadMSR` ABI unchanged.
 - Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`.
+
+## Update: aarch64 VPPI mask/ack, x86 IOMMU platform attach (2026-12-26, 22418f6b)
+
+- aarch64 `VPPIEvent` delivery now masks the virtual timer PPI (27) in the GIC
+  and sets `vppi_masked`, and `VCPU_AckVPPI` clears the bit and unmasks the
+  line (seL4 `VPPIEvent()` / `invokeVCPUAckVPPI` + `maskInterrupt`).
+  `timer::gic_mask` supports SGIs/PPIs via the GICv3 redistributor and
+  GICv2 GICD_ICENABLER0.
+- x86 IOMMU: `platform_attach_at` now creates the domain VT-d tables if
+  needed, and boot creates the master IOSpace then programs the DMAR
+  remapping unit (seL4 `vtd_init` at boot).
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`.
