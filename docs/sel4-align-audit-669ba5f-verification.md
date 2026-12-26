@@ -1096,3 +1096,15 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   range halts as seL4; other architectures halt ("not supported").
 - Verified: ktest x86_64 KVM 554/0, aarch64 TCG 450/0, riscv64 TCG 448/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`.
+
+## Update: MCS refill authority, tier rotation test, notification SC donation (2026-12-26, 24897262..12e96c43)
+
+- SC object's refill queue is the scheduling authority (advance/mirror/charge
+  per tick, `refill_sufficient` decides timeslice end, `Yield` consumes the
+  whole head refill); ktest `mcs_refill_*` verifies budget exhaustion and
+  replenishment; ktest `mcs_rr_*` verifies equal-priority round-robin peers
+  both make progress.
+- Notification SC donation (active case) now performs `refill_unblock_check`
+  on the donated sporadic SC (`maybeDonateSchedContext` + `schedContext_resume`).
+- Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
