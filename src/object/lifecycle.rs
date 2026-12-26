@@ -31,10 +31,10 @@ pub fn revoke_mdb_subtree(tid: usize, root: crate::cspace::SlotRef) -> usize {
     let mut n = 0usize;
     // seL4 cteRevoke loop: always re-read the slot's mdbNext because deleting
     // the child updates the list.
-    let mut guard = 0u64;
+    // seL4 cteRevoke has no iteration cap: each iteration unlinks one MDB
+    // child, so the list strictly shrinks and the loop terminates when the
+    // next entry is no longer a child.
     loop {
-        guard += 1;
-        if guard > 1_000_000 { break; }
         let next_tok = match crate::cspace::cnode_table_ref(tid, root.cnode_id) {
             Some(t) => t.mdb(root.index).next(),
             None => break,

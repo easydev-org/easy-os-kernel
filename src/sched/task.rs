@@ -435,6 +435,10 @@ pub fn ensure_task_for_tcb(tcb_id: u64) -> Option<usize> {
     let bound = crate::object::tcb_bound_tid(tcb_id);
     if bound > 0 && (bound as usize) < task_count() { return Some(bound as usize); }
     let _l = crate::sync::SCHED.lock();
+    // A live TCB object always owns its in-memory thread state; refuse to
+    // create a detached scheduler slot when it does not (no standalone Task
+    // fallback that could later be dereferenced as null on OOM).
+    if crate::object::tcb_state_ptr(tcb_id).is_none() { return None; }
     let tid = alloc_task_slot_locked()?;
     // The scheduler slot for a TCB-bound thread IS the TCB object's own
     // in-memory thread state (no separate Task copy).

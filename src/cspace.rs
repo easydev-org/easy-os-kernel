@@ -420,9 +420,7 @@ pub fn is_final_capability(tid: usize, slot: SlotRef) -> bool {
 pub fn mdb_children_of(tid: usize, slot: SlotRef) -> alloc::vec::Vec<SlotRef> {
     let mut out = alloc::vec::Vec::new();
     let mut next = cte_mdb(tid, slot).map(|m| m.next()).unwrap_or(0);
-    let mut guard = 0u64;
-    while next != 0 && guard < 1_000_000 {
-        guard += 1;
+    while next != 0 {
         let ns = cte_to_slot(next);
         let ncap = ns.cap(tid);
         if ncap.is_null() { break; }
