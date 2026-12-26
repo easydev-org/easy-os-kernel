@@ -1142,3 +1142,13 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   of the same MMIO window intact (A51).
 - Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
+
+## Update: stage-2 / EPT block-leaf walk safety (2026-12-26, 87397582)
+
+- `aarch64::stage2::ensure_child` now returns None when the entry is an
+  existing block leaf (valid, type=0) instead of treating it as a table or
+  overwriting it; `x86_64::ept::ensure_child` likewise refuses to descend
+  through a set PS (2 MiB / 1 GiB leaf). `EPT::map_attr`/`stage2::map` thus
+  return a conflict (not a silent overwrite) when a leaf blocks the walk.
+- Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
