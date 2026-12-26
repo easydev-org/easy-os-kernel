@@ -42,7 +42,6 @@ pub fn root_image_va() -> Option<(u64, u64)> {
 /// ABI constants directly; there is no legacy `SLOT_ROOT` (the old alias that
 /// pointed at IRQControl was misleading and has been removed, A77).
 pub const SLOT_IRQCONTROL: usize = CAP_IRQ_CONTROL;
-pub const SLOT_UNTYPED: usize = NUM_INITIAL_CAPS;
 pub const SLOT_TCB: usize = CAP_INIT_THREAD_TCB;
 pub const SLOT_VSPACE: usize = CAP_INIT_THREAD_VSPACE;
 pub const SLOT_CNODE: usize = CAP_INIT_THREAD_CNODE;

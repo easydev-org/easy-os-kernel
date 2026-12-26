@@ -1806,6 +1806,14 @@ fn decode_tcb_invocation(
                     sched::task_mut(target_tid).sc_obj = sc_id;
                 }
                 let _ = object::sc_bind(sc_id, target_tid);
+                // seL4 invokeTCB_ThreadControlSched -> schedContext_bindTCB:
+                // unblock a sporadic SC and enqueue a runnable target.
+                if target_tid != 0 {
+                    sched::sc_unblock_check(target_tid);
+                    if sched::is_runnable_state(sched::task_ref(target_tid).state) {
+                        sched::possible_switch_to_pub(target_tid);
+                    }
+                }
             } else if sc_cap.is_null() {
                 // seL4: changing the sched_context of the current thread to
                 // null is IllegalOperation; for another thread, unbind the old
@@ -2537,8 +2545,9 @@ fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: bool) -> Resul
                 regs::set_mr(&mut t.regs, 0, consumed);
                 regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
                 regs::set(&mut t.regs, regs::BADGE_REG, 0);
-                t.state = sched::ST_RUNNABLE;
             }
+            // seL4 invokeSchedContext_Consumed sets the caller Running.
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
             Ok(())
         }
         INV_SCHEDCONTEXTBIND => {

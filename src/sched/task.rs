@@ -443,6 +443,11 @@ pub fn start_task(tid: usize) -> bool {
     let t = task_mut(tid);
     if t.state != ST_SUSPENDED && t.state != ST_INACTIVE { return false; }
     t.state = ST_RUNNABLE;
+    // seL4 restart(): unblock a sporadic SC before making the thread runnable.
+    let sc = t.sc_obj;
+    if sc != 0 && crate::object::sc_live(sc) {
+        crate::object::sc_refill_unblock(sc, crate::clock::now());
+    }
     rq_enqueue_locked(tid);
     request_resched();
     true
