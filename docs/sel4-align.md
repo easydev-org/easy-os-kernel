@@ -145,10 +145,13 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   inside the 16 KiB VCPU object memory (the MSR bitmap is the shared
   kernel-wide static page as in seL4); aarch64 VCPU state (`Vcpu`: GPRs, EL1
   system regs, vGIC list registers, host EL1 save area) lives inside the 4 KiB
-  VCPU object memory. Remaining: kernel metadata (Entry slabs) still comes
-  from the PMM.
-- Task/Entry side tables are global growable arrays rather than in-object
-  storage. Completed so far: `Cap` is now the seL4 16-byte `cap_t` tagged
+  VCPU object memory. The kernel Entry pool has been eliminated: all object
+  metadata now lives in-object (TCB/VSpace/VCPU/Notification/SchedContext
+  Entries) or in kernel-global tables/registries keyed by object id (Frame,
+  PageTable, ASID pool, Endpoint, Reply, Untyped, CNode, IrqHandler, IoPort,
+  IOSpace, EPT/IOPageTable).
+- Object/side-table convergence (largely completed; the remaining notes
+  below record the history). `Cap` is now the seL4 16-byte `cap_t` tagged
   union (two words, 5-bit `capType` in bits 59..63) with a 16-byte
   `mdb_node_t` (`prev/next/revocable/firstBadged`), so `cte_t` is 32 bytes =
   `1 << seL4_SlotBits`; CNode slot arrays live in the CNode's untyped memory
