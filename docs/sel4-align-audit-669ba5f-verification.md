@@ -1049,3 +1049,27 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   side-table `Task` allocation (X1-3 residual).
 - Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
+
+## Update: boot SC 5 ms round-robin parity (2026-12-26, 3020cdbc)
+
+- The root task's boot scheduling context now matches seL4
+  `create_initial_thread` -> `configure_sched_context(sc,
+  usToTicks(CONFIG_BOOT_THREAD_TIME_SLICE * US_IN_MS))`: round-robin
+  (`period == 0`) with the 5 ms boot time slice (`us_to_ticks(5*1000)` = 1
+  tick at 100 Hz).
+- Implemented seL4 round-robin charging: per tick the running round-robin SC
+  moves one tick from the head refill to the tail refill
+  (`sc_round_robin_charge`, seL4 `chargeBudget`/`commitTime`); when the head
+  has less than `MIN_BUDGET` left, the thread is appended to the back of its
+  priority queue (`SCHED_APPEND_CURRENT_TCB`) and a reschedule is requested
+  (seL4 `endTimeslice`).
+- ktest D9/D33/D34 slightly updated to reflect seL4 MCS semantics: children
+  sharing the boot thread's queue must run at the root priority (255), which
+  is the only way a lower-priority child can ever be scheduled while the root
+  is runnable.
+- coreland `init` now lowers its priority below the services before its
+  supervise yield loop, matching seL4 MCS where the boot thread's
+  round-robin SC at `MAX_PRIO` would otherwise starve all lower-priority
+  services.
+- Verified: ktest x86_64 KVM 543/0, aarch64 TCG 439/0, riscv64 TCG 437/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`.
