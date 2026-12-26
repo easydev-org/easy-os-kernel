@@ -967,3 +967,14 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   binding.
 - Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`.
+
+## Update: receiveIPC reply owner cancel, VGICMaintenance LR EOIIRQEN (2026-12-26, b8f34684)
+
+- `receiveIPC` now cancels an unexecuted reply object whose owner is another
+  TCB blocked on either reply (Call) or receive (callee replyTCB), matching
+  seL4 `cancelIPC(reply_tcb)` for both states.
+- aarch64 `VGICMaintenance` clears the EOIIRQEN bit in the list register
+  reported by GICH_EISR and syncs the VCPU's shadow LR (seL4
+  `VGICMaintenance`), so the VMM can re-inject the LR.
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`.
