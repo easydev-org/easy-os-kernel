@@ -438,6 +438,18 @@ A39/A56 文档项、B17/B18 剩余、B20–B26 剩余、X2 清理项、X1-3/X1-5
   reply 寄存器恢复**（`afde3a19`、`df287292`、`b8f34684`）。
 - **x86 EPT PML4 destroy 释放 ASID、PDPT/PD/PT 父槽位检查**（`ae43c423`）。
 
+本轮补记（继续关闭项）：
+
+- **MCS refill 队列权威化**（`24897262`）：SC 对象内的 refill 环形队列成为调度唯一
+  权威（`sc_tick` 每 tick 调 `sc_refill_advance` 并镜像 head，`sc_refill_charge` 实现
+  `refill_budget_check`，用 `sc_refill_sufficient` 判定时间段耗尽；`yield_budget`
+  消耗整个 head `chargeBudget(head.rAmount, false)`）；新增 ktest `mcs_refill_*`
+  （11 项：3 tick 预算 / 20 tick 周期线程耗尽后被 postpone、下一个 refill 周期补充后
+  再次运行）。
+- **aarch64 `SysDebugSendIPI`**（`6aec4489`）：实现 seL4 `handle_SysDebugSendIPI`
+  （target/irq 范围校验 + `send_sgi`；非 aarch64 按 seL4 halt）。
+- 新增测试基线：ktest x86_64 554、aarch64 450、riscv64 448。
+
 仍开放（与代码/环境相关）：
 - VT-d 在真实带 DMAR 的物理机上的行为验证（A61）：当前仅在 QEMU 无 DMAR 路径与
   代码层验证，boot 已调用 `platform_attach_at` 编程 DMAR 单元。
