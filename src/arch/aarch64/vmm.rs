@@ -486,12 +486,13 @@ pub fn run(id: u64) -> Option<u64> {
     vgic_restore_guest(v);
     unsafe {
         if v.vttbr != 0 {
-            // seL4 VTTBR/VTCR: 4 KiB granule, 40-bit IPA (T0SZ=24), SL0=1
-            // (start at level 1), inner/outer WB, SH inner, 40-bit PA.
-            // T0SZ=24 (40-bit IPA), SL0=1 (start level 1), IRGN0=01 (WB),
-            // ORGN0=01 (WB), SH0=11 (inner shareable), TG0=00 (4 KiB),
-            // PS=010 (40-bit PA). Bit 31 is RES1.
-            const VTCR_EL2_VAL: u64 = (1u64 << 31) | 24 | (1 << 8) | (1 << 10)
+            // seL4 VTTBR/VTCR: 4 KiB granule, inner/outer WB, SH inner,
+            // 40-bit PA. easyos stage2 builds a 4-level 48-bit IPA tree
+            // (L0 indexed by IPA[47:39]), so T0SZ=16 (48-bit IPA) and
+            // SL0=2 (4K, start at level 0).
+            // IRGN0=01 (WB), ORGN0=01 (WB), SH0=11 (inner shareable),
+            // TG0=00 (4 KiB), PS=010 (40-bit PA). Bit 31 is RES1.
+            const VTCR_EL2_VAL: u64 = (1u64 << 31) | 16 | (2 << 6) | (1 << 8) | (1 << 10)
                 | (3 << 12) | (2 << 16);
             core::arch::asm!("msr vtcr_el2, {}", in(reg) VTCR_EL2_VAL, options(nomem, nostack));
             core::arch::asm!("msr vttbr_el2, {}", in(reg) v.vttbr, options(nomem, nostack));

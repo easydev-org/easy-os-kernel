@@ -250,14 +250,14 @@ pub(crate) unsafe fn run_vtx() {
         // seL4: an EPT PML4 without an ASID (not assigned via ASIDPoolAssign)
         // is rejected with InvalidCapability(1).
         let r = invoke_caps(tcb, X86_TCB_SET_EPT_ROOT, &[], &[ept]);
-        check(r == SE_INVALID_CAPABILITY, "vtx_tcb_set_ept_root_unmapped_rejected");
+        check(r == SE_ILLEGAL_OPERATION, "vtx_tcb_set_ept_root_unmapped_rejected");
         let r = invoke_caps(ASID_POOL_SLOT, al::ASID_POOL_ASSIGN, &[], &[ept]);
         check(r == 0, "vtx_ept_asid_assign");
         let r = invoke_caps(tcb, X86_TCB_SET_EPT_ROOT, &[], &[ept]);
         if vtx_host { check(r == 0, "vtx_tcb_set_ept_root"); }
         else { check(r == SE_ILLEGAL_OPERATION || r == 0, "vtx_tcb_set_ept_root_no_vtx"); }
         let r = invoke_caps(tcb, X86_TCB_SET_EPT_ROOT, &[], &[ep_dummy()]);
-        check(r == SE_INVALID_CAPABILITY, "vtx_tcb_set_ept_root_bad_cap");
+        check(r == SE_ILLEGAL_OPERATION, "vtx_tcb_set_ept_root_bad_cap");
 
         let _ = invoke_caps(vcpu, X86_VCPU_SET_TCB, &[], &[tcb]);
     }

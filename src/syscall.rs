@@ -1031,13 +1031,16 @@ fn decode_cnode_invocation(a: &Args, cap: Cap, length: u64) -> Result<(), u64> {
             let new_pivot = cspace::update_cap_data(true, pivot_badge, pivot_cap);
             if new_src.is_null() || new_pivot.is_null() { return Err(SE_ILLEGAL_OPERATION); }
             if dest_slot.index == src_slot.index && dest_slot.cnode_id == src_slot.cnode_id {
-                // Swap dest (== src) and pivot.
-                dest_slot.set(tid, new_pivot);
-                pivot_slot.set(tid, new_src);
+                // seL4 invokeCNodeRotate (slot1 == slot3): cteSwap(cap1, slot1,
+                // cap2, slot2). Swap the CTEs (caps + MDB nodes) and install the
+                // updated cap data.
+                cspace::cte_swap(tid, src_slot, pivot_slot);
+                cspace::cte_set_cap(tid, src_slot, new_pivot);
+                cspace::cte_set_cap(tid, pivot_slot, new_src);
             } else {
-                pivot_slot.set(tid, new_src);
-                src_slot.set(tid, crate::cap::EMPTY_CAP);
-                dest_slot.set(tid, new_pivot);
+                // seL4: cteMove(cap2, slot2, slot3); cteMove(cap1, slot1, slot2).
+                cspace::cte_move(tid, new_pivot, pivot_slot, dest_slot);
+                cspace::cte_move(tid, new_src, src_slot, pivot_slot);
             }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
@@ -1762,13 +1765,13 @@ fn decode_tcb_invocation(
                 let ecap = extra.caps[0];
                 let ept_id = match ecap.kind() {
                     ObjKind::EptPml4(id) => id,
-                    _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
+                    _ => return Err(SE_ILLEGAL_OPERATION),
                 };
                 // seL4 decodeSetEPTRoot: the EPT PML4 must be mapped (assigned
-                // an ASID via ASIDPoolAssign -> findEPTForASID finds it).
+                // an ASID via ASIDPoolAssign -> findEPTForASID finds it);
+                // an unmapped EPT cap is IllegalOperation.
                 if !ecap.mapped() || object::asid_map_type(ecap.mapped_asid()) != object::ASID_MAP_EPT {
-                    error::set_invalid_capability(1);
-                    return Err(SE_INVALID_CAPABILITY);
+                    return Err(SE_ILLEGAL_OPERATION);
                 }
                 let pa = object::ept_pml4_pa(ept_id).ok_or(SE_INVALID_CAPABILITY)?;
                 // seL4 performSetEPTRoot: store the EPT root on the TCB and apply
@@ -2263,13 +2266,18 @@ fn decode_sched_control_invocation(a: &Args, core: u64, length: u64) -> Result<(
     let active_and_runnable = bound_tid != 0 && {
         let t = sched::task_ref(bound_tid);
         t.sc_obj == sc_id && sched::is_runnable_state(t.state)
+            && object::sc_core(sc_id) == core
     };
-    if budget_ticks != period_ticks && active_and_runnable {
+    if budget_ticks == period_ticks {
+        // seL4: budget == period -> refill_new(target, MIN_REFILLS, budget, 0)
+        // (round robin always uses exactly the minimum two refills).
+        let _ = object::sc_configure_refills(sc_id, budget_ticks, 0, 2);
+    } else if active_and_runnable {
         // refill_update: keep the remaining budget/refill phase of the active SC
         // and only replace the period and maximum refill count.
         let _ = object::sc_update_refill_params(sc_id, budget_ticks, period_ticks, refill_cap);
     } else {
-        let _ = object::sc_configure_refills(sc_id, budget, period, refill_cap);
+        let _ = object::sc_configure_refills(sc_id, budget_ticks, period_ticks, refill_cap);
     }
     object::sc_set_badge(sc_id, badge);
     object::sc_set_sporadic(sc_id, (flags & SCHEDCONTEXT_SPORADIC) != 0);
@@ -3386,6 +3394,10 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                     regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
                     regs::set(&mut t.regs, regs::BADGE_REG, 0);
                 }
+                // seL4 invokeReadVMCS leaves the thread Running (not Restart):
+                // the 1-word reply is not overwritten by an empty kernel reply.
+                sched::task_mut(tid).state = sched::ST_RUNNABLE;
+                return Ok(());
             }
             INV_X86VCPUWRITEVMCS => {
                 // seL4 decodeWriteVMCS: missing length is IllegalOperation.
@@ -3398,8 +3410,10 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                     regs::set_mr(&mut t.regs, 0, val);
                     regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
                     regs::set(&mut t.regs, regs::BADGE_REG, 0);
-                    t.state = sched::ST_RUNNABLE;
                 }
+                // seL4 invokeWriteVMCS sets ThreadState_Running; keep the reply.
+                sched::task_mut(tid).state = sched::ST_RUNNABLE;
+                return Ok(());
             }
             INV_X86VCPUENABLEIOPORT | INV_X86VCPUDISABLEIOPORT => {
                 if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
@@ -3457,13 +3471,14 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                     // seL4 decodeVCPUReadMSR allows IA32_VMX_MISC (0x485).
                     0x485 if !is_write => {
                         let v = crate::vmm::msr_read(0x485);
-                        // seL4 invokeReadMSR always sets MR0 and msgInfo.
+                        // seL4 invokeReadMSR always sets MR0 and msgInfo, and
+                        // leaves the thread Running (not Restart, which would
+                        // overwrite the 1-word reply with the empty success).
                         let t = sched::task_mut(tid);
                         regs::set_mr(&mut t.regs, 0, v);
                         regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
                         regs::set(&mut t.regs, regs::BADGE_REG, 0);
-                        sched::task_mut(tid).state = sched::ST_RUNNABLE;
-                        complete_invocation_success(tid, is_call);
+                        t.state = sched::ST_RUNNABLE;
                         return Ok(());
                     }
                     _ => return Err(SE_ILLEGAL_OPERATION),
@@ -3472,7 +3487,8 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                 if !crate::vmm::vcpu_valid(h) { return Err(SE_ILLEGAL_OPERATION); }
                 if is_write {
                     crate::vmm::set_guest_msr_shadow(h, which, val);
-                    // seL4 invokeWriteMSR always sets MR0 = value.
+                    // seL4 invokeWriteMSR sets MR0 = value and ThreadState_Restart
+                    // (the common completion sends the empty success reply).
                     let t = sched::task_mut(tid);
                     regs::set_mr(&mut t.regs, 0, val);
                 } else {
@@ -3481,6 +3497,10 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                     regs::set_mr(&mut t.regs, 0, v);
                     regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
                     regs::set(&mut t.regs, regs::BADGE_REG, 0);
+                    // seL4 invokeReadMSR sets ThreadState_Running: the 1-word
+                    // reply survives (no empty success overwrite).
+                    t.state = sched::ST_RUNNABLE;
+                    return Ok(());
                 }
             }
             _ => return Err(SE_ILLEGAL_OPERATION),
@@ -3545,6 +3565,10 @@ fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_call: bool) ->
                     regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
                     regs::set(&mut t.regs, regs::BADGE_REG, 0);
                 }
+                // seL4 invokeVCPUReadReg sets ThreadState_Running; the 1-word
+                // reply (MR0 + msgInfo length 1) must survive the syscall.
+                sched::task_mut(tid).state = sched::ST_RUNNABLE;
+                return Ok(());
             }
             INV_ARMVCPUWRITEREG => {
                 if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
