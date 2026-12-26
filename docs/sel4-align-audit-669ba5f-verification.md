@@ -1289,3 +1289,29 @@ commit / code location) or recorded as an environment/design boundary:
 
 Verified at `9fae214c`: ktest x86_64 KVM 563/0, aarch64 TCG 459/0,
 riscv64 TCG 457/0; coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
+
+## Update: direct ktest evidence for A42/A48/A49/A52/A66 (2026-12-26, a4032b59)
+
+New ktest suite `cap::run_residuals` (called first in `cap::run`) provides
+direct regression evidence for the residual matrix entries that previously had
+only code-location evidence:
+
+- A48/A49: retype a child untyped, carve an endpoint from it, revoke the
+  parent untyped -> both the child untyped cap and the carved endpoint cap are
+  gone (`res_a49_parent_revoke`, `res_a49_child_cap_revoked`,
+  `res_a49_child_object_revoked`). The revoke walks the MDB derivation subtree
+  (`revoke_mdb_subtree`, no 1024 cap; child untyped caps are inserted as MDB
+  children via `cte_insert_new`), so no `untyped_revoke`/`untyped_add_child`
+  side-table exists by design.
+- A52: ASID pool type separation: assign a VSpace (type VSpace) and on x86 an
+  EPT PML4 (type EPT); delete the VSpace (frees only its ASID); the EPT remains
+  mapped (re-assign rejected with InvalidCapability(1)) until deleted.
+- A42: BootInfo device untyped descriptors include 4 KiB-granular entries
+  (`res_a42_device_untyped_4k_present`) and do not overlap RAM (existing
+  `bootinfo_device_untyped_no_ram_overlap`).
+- A66: TCB_SetIPCBuffer accepts a user Frame cap and rejects a device Frame
+  with IllegalOperation; the user-owned Frame is not freed by the kernel
+  (`res_a66_set_ipcbuffer`, `res_a66_device_ipcbuffer_rejected`).
+
+Verified: ktest x86_64 KVM 580/0, aarch64 TCG 473/0, riscv64 TCG 471/0;
+coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
