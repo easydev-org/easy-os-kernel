@@ -1193,3 +1193,23 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   `docs/sel4-align.md` (no Entry pool/region; intrusive live list).
 - Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
+
+## Update: audit residuals — A14/A21/A28/A34/A66-type items (2026-12-26, 57446bf0..2557c6ba)
+
+- A14: `Untyped_Retype` now checks `userObjSize >= 64` before computing the
+  object size (seL4 `decodeUntypedInvocation` order; no out-of-range shift).
+- A21/A28: `X86IOPageTableMap` reads the PCI requestor id / domain id from the
+  IOSpace capability's CapData fields (`io_space_pci_device()` /
+  `io_space_domain_id()`, seL4 `cap_io_space_cap`) instead of
+  `mapped_asid()`/`guard()` which are 0 for IO_SPACE caps; `Page_MapIO`
+  likewise validates the IOSpace CapData PCI device.
+- TCB SetSpace/Configure: the kernel no longer maps the IPC buffer into the
+  newly installed VSpace on the thread's behalf (seL4 decodeTCBConfigure /
+  decodeSetSpace leaves mapping to ring 3; the root task's boot mapping is
+  unchanged).
+- A34: fault-reply register sanitisation is now keyed by the logical register
+  index (`copyMRsFaultReply` sanitiseRegister) rather than the raw trap word.
+- Docs: `docs/sel4-align.md` records the Untyped_Retype check order and the
+  IOSpace CapData rid/domain read.
+- Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
