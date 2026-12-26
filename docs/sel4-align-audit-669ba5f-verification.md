@@ -1167,3 +1167,19 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   no-ops; scanners iterate a `live_entry_addrs()` snapshot of the list.
 - Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
+
+## Update: MCS wake/SC-bind alignment and dead-code cleanup (2026-12-26, 4c427312..f3da02ad)
+
+- `refill_unblock_check` now runs on all IPC wake paths (endpoint send/receive,
+  reply transfer), SC bind, resume, and notification donation; `SchedContext
+  Bind/Unbind/UnbindObject` also clean pending yield-to and reply objects
+  (`schedContext_unbindReply`/`completeYieldTo`).
+- `SetFlags` and `SchedContext_Consumed` leave the caller Running (seL4
+  `invokeSetFlags`/`invokeSchedContext_Consumed`); `DomainSetSet` on the current
+  thread requests a reschedule; riscv `stage2::ensure_child` no longer
+  overwrites an existing megapage leaf with a lower-level table.
+- Removed dead legacy helpers flagged by the audit (`tcb_kstack`,
+  `ensure_task_pub`, `task_mut_ref`, `sc_remaining_of`, `ticks_run_of`,
+  `unpark_task`, legacy `SLOT_UNTYPED` alias).
+- Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
