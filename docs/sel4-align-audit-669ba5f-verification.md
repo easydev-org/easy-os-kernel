@@ -1213,3 +1213,19 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   IOSpace CapData rid/domain read.
 - Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
+
+## Update: A33 call_seq removal, completeSignal unblock, A54/A56 VMCS read (2026-12-26, c46a7ff4..04d81466)
+
+- A33: removed the dead `call_seq` field from `Task`/`TcbObjectState` and the
+  `tcb_blk`/`tcb_sync_thread` tuples; `reply_obj_set(id, caller)` /
+  `reply_obj_info(id) -> Option<i32>` no longer carry a sequence number (reply
+  matching is purely replyTCBPtr + caller pending-reply back-pointer, as seL4).
+- A33/MCS: `completeSignal` runs `refill_unblock_check` after SC donation when
+  the donated sporadic SC is not the current SC (seL4 `completeSignal`).
+- A54/A56: x86 `vmread_field` loads the VMCS before reading any field (seL4
+  `invokeReadVMCS` requires a loaded VMCS; the four cached fields come from the
+  Vcpu shadow after `vmptrld` succeeds) instead of answering cached fields
+  without a loaded VMCS.
+- Docs: `docs/sel4-align.md` updated.
+- Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
