@@ -826,3 +826,56 @@ global `ObjTable`/`OBJS` side table so object ids become object pointers.
   SchedContext) or kernel-global tables/registries keyed by object id (Frame,
   PageTable, ASID pool, Endpoint, Reply, Untyped, CNode, IrqHandler, IoPort,
   IOSpace, EPT/IOPageTable).
+
+## Update: ABI/semantics fixes after Entry pool elimination (2026-12-26)
+
+Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
+`23fc4736`.
+
+- `ce26c988`:
+  - x86 `VCPU_EnableIOPort` clears the I/O bitmap trap bits (pass-through) and
+    `DisableIOPort` sets them (seL4 `setIOPortMask(vcpu->io, ..., false/true)`).
+  - aarch64 stage-2 `map_attr` honours seL4 `VMAttributes` (Cacheable ->
+    Normal WB vs Device-nGnRnE, XN forces execute-never).
+  - aarch64 guest EL1 restore/save used the invalid alias `amair_el122`
+    instead of `amair_el12`.
+  - MCS round-robin refill charge matches seL4 `chargeBudget`
+    (`head.rAmount += tail.rAmount; tail.rAmount = 0`).
+- `083ed864`: aarch64 stage-2 `map()` default attributes are
+  `seL4_ARM_Default_VMAttributes` (0x03 Cacheable|Parity), not 0.
+- `31d8b814`:
+  - `CNode_Rotate` uses `cteSwap`/`cteMove` so MDB derivation links survive
+    (seL4 `invokeCNodeRotate`), instead of raw slot writes.
+  - `SchedControl_ConfigureFlags`: budget == period -> `refill_new` with
+    `MIN_REFILLS` and period 0; `refill_update` only when `scCore` matches the
+    invoked core (seL4 SMP condition).
+  - x86 `VCPU_ReadVMCS`/`WriteVMCS`/`ReadMSR` and aarch64 `VCPU_ReadReg` leave
+    the thread Running (seL4 `invoke*` sets `ThreadState_Running`) so the
+    1-word reply (MR0 + msgInfo length 1) is not overwritten by the empty
+    kernel success reply.
+  - `TCB_SetEPTRoot` returns `IllegalOperation` for a wrong-type or unmapped
+    EPT cap (seL4 `decodeSetEPTRoot`).
+  - aarch64 `VTCR_EL2` uses `T0SZ=16` (48-bit IPA) and `SL0=2` (start level 0)
+    to match easyos's 4-level stage-2 tables.
+- `1d62de65`:
+  - Device Frame `Page_Map` honours `VMAttributes`/cap read rights: aarch64 and
+    riscv executable only when the cap has read rights and ExecuteNever is
+    clear; x86 user PTEs executable when the cap has read rights (XD = 0),
+    matching seL4 `makeUserPTE`/`makeUserPagePTE`.
+  - riscv64 `free_user_space` frees the root page only when it is a
+    kernel-owned VSpace root and forgets the PageTable registry entry for every
+    freed table page (x86_64/aarch64 parity).
+  - Notification finalisation unbinds any IRQ handler slot pointing at it.
+  - `VCPU_EnableIOPort` clears the port range from the previously assigned VCPU
+    before recording the new VPID (seL4 `clearVPIDIOPortMappings`).
+- `23fc4736`: aarch64 GICv2 device interrupts are masked on delivery and
+  unmasked by `IRQHandler_AckIRQ` (seL4 `handleInterrupt` IRQSignal /
+  `invokeIRQHandler_AckIRQ`; GICv3 keeps the distributor enable as in seL4).
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; 1 pre-existing warning
+  (`unused import: crate::pmm` in vspace.rs).
+- Remaining known deviations: x86 VMM nested-KVM MSR heuristics (documented
+  design choice instead of VM-entry/exit MSR load lists), aarch64 VCPU fault
+  types (VGICMaintenance/VCPUFault/VPPIEvent) not yet delivered to a fault
+  endpoint, `SYS_DEBUG_SNAPSHOT` no-op, IOMMU platform path and device-unmap
+  scope (documented in `docs/sel4-align.md`).
