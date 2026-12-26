@@ -1108,3 +1108,12 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   on the donated sporadic SC (`maybeDonateSchedContext` + `schedContext_resume`).
 - Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
+
+## Update: DomainScheduleSetStart reschedule (2026-12-26, 9a5866c6)
+
+- `DomainScheduleSetStart` now takes SCHED and calls `request_resched` so the
+  forced immediate switch (`ksDomScheduleIdx = domScheduleLength - 2`,
+  `ksDomainTime = 0`) happens on the next trap return, matching seL4
+  `invokeDomainScheduleSetStart` (`rescheduleRequired`).
+- Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`.
