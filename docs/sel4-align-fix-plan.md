@@ -461,6 +461,8 @@ A39/A56 文档项、B17/B18 剩余、B20–B26 剩余、X2 清理项、X1-3/X1-5
 仍开放（与代码/环境相关）：
 - VT-d 在真实带 DMAR 的物理机上的行为验证（A61）：当前仅在 QEMU 无 DMAR 路径与
   代码层验证，boot 已调用 `platform_attach_at` 编程 DMAR 单元。
-- `ObjTable` 的 slot 指针数组本身仍存在（对象指针 -> slot 索引的映射表），对象元数据
-  已在对象内存或全局注册表；彻底移除需要把 `idx()` 的约 140 处调用改为直接指针。
+- **`ObjTable` 完全移除**（`e507cb04`）：无 slot 指针数组、无 Entry-address hash；
+  `Entry` 32 字节（`magic/live/ty/device/next_live/frame/mmio_len`），对象 id 即
+  Entry 地址，`idx(id)` 直接校验对象内存中的 magic+live；活跃对象通过 Entry 内嵌
+  `next_live` 侵入式链表枚举，释放时清 magic/live 并摘链。
 - riscv 虚拟化：seL4 riscv 无 VCPU 对象，`stage2`/`vmm` 仅保留为内部机制。

@@ -1152,3 +1152,18 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   return a conflict (not a silent overwrite) when a leaf blocks the walk.
 - Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
+
+## Update: ObjTable slot vector eliminated (2026-12-26, e507cb04)
+
+- The global `ObjTable` directory is gone: no slot pointer vector, no
+  Entry-address hash, no per-object directory slot. `Entry` is now 32 bytes
+  (`magic/live/ty/device/next_live/frame/mmio_len`), each object's Entry lives
+  in its own untyped memory, and live Entry-backed objects are enumerated by
+  walking the intrusive `next_live` list (`ENTRY_LIST_HEAD`).
+- `idx(id)` validates the magic and `live` flag at the Entry address itself
+  (object id == Entry address, seL4 object-pointer model). Finalisation clears
+  magic/live and unlinks the Entry; `place_object_entry` links it and
+  increments the live count. `free_obj_slot`/`alloc_obj_slot` are compatibility
+  no-ops; scanners iterate a `live_entry_addrs()` snapshot of the list.
+- Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
