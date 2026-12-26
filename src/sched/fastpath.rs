@@ -75,9 +75,8 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
 
     // Message transfer (MRs + msgInfo + badge); <= 4 MRs, no extra caps.
     {
-        let st = task_ref(tid);
         let rt = task_mut(dest);
-        for i in 0..len { regs::set_mr(&mut rt.regs, i, regs::get_mr(&st.regs, i)); }
+        for i in 0..len { regs::set_mr(&mut rt.regs, i, regs::get_mr(&cur.regs, i)); }
         regs::set(&mut rt.regs, regs::MSGINFO_REG, mi_new(mi_label(mi_from_word(info)), 0, 0, len as u64));
         regs::set(&mut rt.regs, regs::BADGE_REG, badge);
         rt.last_badge = badge;
@@ -104,9 +103,10 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
 
     // seL4 sendIPC: refill_unblock_check for a sporadic SC becoming active.
     // Round-robin SCs (period == 0) never need refill re-arming.
-    let dest_sc = task_ref(dest).sc_obj;
-    if dest_sc != 0 && task_ref(dest).sc_period != 0 && crate::object::sc_live(dest_sc) {
-        let cur_sc = task_ref(tid).sc_obj;
+    let dt2 = task_ref(dest);
+    let dest_sc = dt2.sc_obj;
+    if dest_sc != 0 && dt2.sc_period != 0 && crate::object::sc_live(dest_sc) {
+        let cur_sc = cur.sc_obj;
         if dest_sc != cur_sc { crate::object::sc_refill_unblock(dest_sc, crate::clock::now()); }
     }
 
@@ -167,9 +167,8 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     let len = mi_length(mi_from_word(info)) as usize;
     // Reply transfer: copy the server's MRs to the caller, unlink reply.
     {
-        let st = task_ref(tid);
         let ct = task_mut(caller);
-        for i in 0..len { regs::set_mr(&mut ct.regs, i, regs::get_mr(&st.regs, i)); }
+        for i in 0..len { regs::set_mr(&mut ct.regs, i, regs::get_mr(&cur.regs, i)); }
         regs::set(&mut ct.regs, regs::MSGINFO_REG, mi_new(mi_label(mi_from_word(info)), 0, 0, len as u64));
         regs::set(&mut ct.regs, regs::BADGE_REG, 0);
         ct.last_badge = 0;
@@ -184,8 +183,9 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     let _ = crate::object::reply_chain_pop(reply_obj);
     // Return a donated SC to the caller before the server blocks again.
     let _ = return_donated_sc_locked(tid);
-    let caller_sc = task_ref(caller).sc_obj;
-    if caller_sc != 0 && task_ref(caller).sc_period != 0 && crate::object::sc_live(caller_sc) {
+    let ct2 = task_ref(caller);
+    let caller_sc = ct2.sc_obj;
+    if caller_sc != 0 && ct2.sc_period != 0 && crate::object::sc_live(caller_sc) {
         crate::object::sc_refill_unblock(caller_sc, crate::clock::now());
     }
 
@@ -197,10 +197,10 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
         st.blk_kind = BLK_RECV;
         st.blk_obj = ep_id;
         st.pending_reply_obj = reply_obj;
+        st.queued_recv_ep = ep_id;
     }
     crate::object::reply_obj_set(reply_obj, tid as i32);
     e.receivers.push(tid);
-    task_mut(tid).queued_recv_ep = ep_id;
 
     fastpath_switch_to(core, tid, caller);
     true
