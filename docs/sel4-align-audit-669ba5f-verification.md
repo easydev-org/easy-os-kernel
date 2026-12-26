@@ -1132,3 +1132,13 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   SC Entry/refill capacity calculations reserve the extra 8 bytes.
 - Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
+
+## Update: device MMIO finalise unmap scope (2026-12-26)
+
+- Destroying a device (MMIO) frame/untyped no longer calls
+  `unmap_frame_everywhere` over every task's address space: a device Frame's
+  own mapping is removed by `finalise_mapping(cap)` from the capability's
+  mapping fields (seL4 `Arch_finaliseCap(frame)`), leaving other live mappings
+  of the same MMIO window intact (A51).
+- Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
