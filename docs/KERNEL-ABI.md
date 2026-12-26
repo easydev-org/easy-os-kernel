@@ -308,10 +308,11 @@ accounting, per-core VMXON with reference counting on x86.
   64-byte notification page) and SchedContext (last 24 bytes of the page)
   objects keep their `Entry` record inside their own untyped memory; object types whose untyped memory
   is fully occupied by seL4 object data (Frame, PageTable, ASID pool,
-  Untyped, Endpoint, Notification, Reply, minimum SchedContext) take their
-  `Entry` from a kernel-untyped Entry pool carved once at boot (PMM reserve,
-  sized from RAM). `ObjTable` is an open-addressing Entry-address -> slot
-  directory. Untyped child/ownership tracking is the capability MDB
+  Endpoint, Reply) take their `Entry` from a kernel-untyped Entry pool carved
+  once at boot (PMM reserve, sized from RAM). Untyped objects are the memory
+  region itself (id = region base; size/device in a kernel-global untyped
+  table), not an Entry-pool record. `ObjTable` is an open-addressing
+  Entry-address -> slot directory. Untyped child/ownership tracking is the capability MDB
   (`insertNewCap` under the untyped cap, `ensureNoChildren`, MDB revoke).
   `Entry` is a flat 24-byte `repr(C)` record: frame size / PageTable level /
   VCPU size / CNode radix live in `mmio_len`, the MMIO flag in `device`, and
