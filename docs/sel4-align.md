@@ -252,10 +252,17 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
 - (removed) `easyos_payload` / `EASY_BOOTINFO_PAYLOAD` boot chunk (seL4-legal extra
   BootInfo chunk, platform extension).
 - x86 VMM nested-KVM compatibility heuristics (guest MSR shadows, EFER/IA32e
-  reconciliation, manual host STAR/GS restore) instead of MSR load lists.
+  reconciliation, manual host STAR/GS restore) instead of MSR load lists
+  (documented design choice for running under nested KVM).
 - `riscv64` stage2/vmm helpers exist as internal modules without a ring-3
   VCPU object (seL4 riscv has no VCPU type).
-- `SYS_DEBUG_SNAPSHOT` is a no-op success (no capDL writer).
+- aarch64 VCPU fault delivery: VGICMaintenance/VCPUFault/VPPIEvent fault
+  types, their MR layouts and reply handling are implemented; the scheduler
+  enters the guest for a VCPU-bound thread in ThreadState_RunningVM, and
+  `exit_fault` classifies ESR_EL2 aborts into VMFault/VCPUFault.
+- `SYS_DEBUG_SNAPSHOT` dumps the kernel objects and per-TCB capability map in
+  capDL text format (`[capdl] objects { } / caps { }`), matching seL4
+  `debug_capDL`.
 
 ## Tests
 - `bash ktest/build.sh x86_64` (KVM), `aarch64` (TCG), `riscv64` (TCG):
