@@ -2976,8 +2976,10 @@ fn decode_frame_invocation(
             };
             // seL4 decodeX86IOMapInvocation: the IOSpace must be assigned to a
             // PCI device (CapData rid != asidInvalid == 0); the master IOSpace
-            // cap (rid 0) is not usable for mapping (A21).
-            if io_cap.mapped_asid() == 0 {
+            // cap (rid 0) is not usable for mapping (A21). The PCI device lives
+            // in the IOSpace cap's CapData fields (io_space_pci_device), not in
+            // mapped_asid() (which is 0 for IO_SPACE caps).
+            if io_cap.io_space_pci_device() == 0 {
                 error::set_invalid_capability(0);
                 return Err(SE_INVALID_CAPABILITY);
             }
