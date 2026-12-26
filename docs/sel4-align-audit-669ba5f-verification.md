@@ -879,3 +879,27 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
   types (VGICMaintenance/VCPUFault/VPPIEvent) not yet delivered to a fault
   endpoint, `SYS_DEBUG_SNAPSHOT` no-op, IOMMU platform path and device-unmap
   scope (documented in `docs/sel4-align.md`).
+
+## Update: VCPU faults, Frame finalisation, DebugSnapshot (2026-12-26, 8d2f23bd)
+
+- aarch64 VCPU faults: added seL4 fault types `VGICMaintenance=7`,
+  `VCPUFault=8`, `VPPIEvent=9` with their one-MR fault messages
+  (`VGICMaintenance_IDX` including the invalid-index `-1`, `VCPUFault_HSR`,
+  `VPPIEvent_IRQ`) and fault-reply handling. VPPIEvent (vtimer PPI 27) and
+  VGICMaintenance (INTID 25, GICH_EISR index) are delivered to the fault
+  endpoint of a thread with a bound VCPU; `vmm::exit_fault` classifies
+  ESR_EL2 aborts into VMFault/VCPUFault.
+- aarch64 guest EL1 save/restore uses the raw EL12 sysreg encodings
+  (`s3_5_c*_c*_*`), which the assembler accepts; the previous `*_el12`
+  names were rejected by rustc's inline-asm parser (aarch64 VCPU code did
+  not compile without this).
+- aarch64: a VCPU-bound thread in `ST_RUNNING_VM` enters its guest from the
+  scheduler return path (seL4 `ThreadState_RunningVM` activation).
+- Frame finalisation unmaps only the capability's own recorded mapping
+  (VSpace/EPT/IOMMU) instead of sweeping every VSpace for the physical frame
+  (seL4 `Arch_finaliseCap(frame)`).
+- `SYS_DEBUG_SNAPSHOT` is no longer a no-op: it prints the kernel object
+  table and per-TCB capability map in seL4 capDL text format
+  (`[capdl] arch ... objects { } caps { }`).
+- Verified: ktest x86_64 KVM 542/0, aarch64 TCG 438/0, riscv64 TCG 436/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`.
