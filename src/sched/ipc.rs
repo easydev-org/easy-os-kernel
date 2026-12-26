@@ -470,6 +470,12 @@ pub(crate) fn do_reply_transfer(sender: usize, reply_obj: u64, can_grant: bool) 
     // break_reply_chain_at).
     crate::object::reply_obj_set(reply_obj, -1, 0);
     let _ = crate::object::reply_chain_pop(reply_obj);
+    // seL4 doReplyTransfer: a sporadic SC of the woken caller is unblocked
+    // before the reply transfer.
+    let caller_sc = task_ref(caller).sc_obj;
+    if caller_sc != 0 && crate::object::sc_live(caller_sc) {
+        crate::object::sc_refill_unblock(caller_sc, crate::clock::now());
+    }
     let fault_type = task_ref(caller).fault.ty;
     if fault_type == FAULT_NULL {
         do_ipc_transfer(sender, None, 0, can_grant, caller);
@@ -617,7 +623,13 @@ pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
                 let dt = task_mut(dest);
                 dt.state = ST_RUNNABLE;
                 dt.blk_kind = BLK_NONE;
+                let dest_sc = dt.sc_obj;
                 rq_enqueue_locked(dest);
+                // seL4 sendIPC: refill_unblock_check for a sporadic SC becoming
+                // active (seL4 sendIPC EPState_Recv path).
+                if dest_sc != 0 && crate::object::sc_live(dest_sc) {
+                    crate::object::sc_refill_unblock(dest_sc, crate::clock::now());
+                }
                 request_resched();
             } else {
                 // seL4 sendIPC (EPState_Recv, non-call): if the sender has a
@@ -630,7 +642,11 @@ pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
                 let dt = task_mut(dest);
                 dt.state = ST_RUNNABLE;
                 dt.blk_kind = BLK_NONE;
+                let dest_sc = dt.sc_obj;
                 rq_enqueue_locked(dest);
+                if dest_sc != 0 && crate::object::sc_live(dest_sc) {
+                    crate::object::sc_refill_unblock(dest_sc, crate::clock::now());
+                }
                 request_resched();
             }
         } else if blocking {
@@ -735,7 +751,11 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
                 let st = task_mut(sender);
                 st.state = ST_RUNNABLE;
                 st.blk_kind = BLK_NONE;
+                let ssc = st.sc_obj;
                 rq_enqueue_locked(sender);
+                if ssc != 0 && crate::object::sc_live(ssc) {
+                    crate::object::sc_refill_unblock(ssc, crate::clock::now());
+                }
             }
             let t = task_mut(thread);
             t.state = ST_RUNNABLE;

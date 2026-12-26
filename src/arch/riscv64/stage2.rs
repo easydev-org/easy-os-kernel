@@ -88,7 +88,11 @@ fn alloc_table() -> Option<u64> {
 
 fn ensure_child(table: u64, i: usize) -> Option<u64> {
     let e = unsafe { core::ptr::read_volatile((table as *mut u64).add(i)) };
-    if e & V != 0 && e & (R | W | X) == 0 {
+    if e & V != 0 {
+        // A valid leaf (megapage: R|W|X set) blocks the walk: never overwrite
+        // it with a new lower-level table (same rule as x86 EPT / aarch64
+        // stage-2; seL4 Page_Map reports a conflict).
+        if e & (R | W | X) != 0 { return None; }
         let pa = ppn_pa(e);
         if pa != 0 { return Some(pa); }
     }

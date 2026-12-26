@@ -1954,8 +1954,10 @@ fn decode_tcb_invocation(
                 regs::set_mr(&mut ct.regs, 0, flags);
                 regs::set(&mut ct.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 1));
                 regs::set(&mut ct.regs, regs::BADGE_REG, 0);
-                ct.state = sched::ST_RUNNABLE;
             }
+            // seL4 invokeSetFlags sets the caller ThreadState_Running (not
+            // Restart) in both call and non-call cases.
+            sched::task_mut(tid).state = sched::ST_RUNNABLE;
             Ok(())
         }
         _ => {
@@ -2044,6 +2046,8 @@ fn decode_domain_invocation(a: &Args, length: u64) -> Result<(), u64> {
             if length < 1 { return Err(SE_TRUNCATED_MESSAGE); }
             let domain = get_arg(tid, 0);
             if domain >= NUM_DOMAINS as u64 { error::set_invalid_argument(0); return Err(SE_INVALID_ARGUMENT); }
+            // seL4 decodeDomainSetSet checks the domain range before looking
+            // for the TCB extra cap (so a bad domain wins over a missing cap).
             if a.extra_caps_n() == 0 { return Err(SE_TRUNCATED_MESSAGE); }
             let tcap = a.extra_cap(tid, 0);
             let tcb_id = match tcap.kind() {
@@ -2052,7 +2056,10 @@ fn decode_domain_invocation(a: &Args, length: u64) -> Result<(), u64> {
             };
             object::tcb_set_domain(tcb_id, domain as u8);
             let bound = object::tcb_bound_tid(tcb_id);
-            if bound > 0 && (bound as usize) < sched::task_count() { sched::set_task_domain(bound as usize, domain as u8); }
+            if bound > 0 && (bound as usize) < sched::task_count() {
+                sched::set_task_domain(bound as usize, domain as u8);
+                if bound as usize == tid { sched::request_resched(); }
+            }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
             Ok(())
@@ -2555,6 +2562,12 @@ fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: bool) -> Resul
                         if let Some((b, p)) = object::sc_config(sc_id) {
                             sched::bind_sc_refills_pub(bound as usize, sc_id, b, p);
                         }
+                        // seL4 schedContext_bindTCB: refill_unblock_check for an
+                        // active sporadic SC and enqueue the runnable thread.
+                        sched::sc_unblock_check(bound as usize);
+                        if sched::is_runnable_state(sched::task_ref(bound as usize).state) {
+                            sched::possible_switch_to_pub(bound as usize);
+                        }
                     }
                 }
                 ObjKind::Notification(nid) => {
@@ -2577,10 +2590,14 @@ fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: bool) -> Resul
                     object::tcb_set_sc(tcb_id, 0);
                     if bound > 0 && (bound as usize) < sched::task_count() { sched::unbind_sc_from_task(bound as usize); }
                     object::sc_unbind_task(if bound > 0 { bound as usize } else { 0 });
+                    object::sc_unbind_replies(sc_id);
+                    object::sc_complete_yield_to(sc_id);
                 }
                 ObjKind::Notification(nid) => {
                     if object::notification_sc(nid) != sc_id { return Err(SE_ILLEGAL_OPERATION); }
                     object::sc_unbind_ntfn(sc_id);
+                    object::sc_unbind_replies(sc_id);
+                    object::sc_complete_yield_to(sc_id);
                 }
                 _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
             }
@@ -2599,6 +2616,7 @@ fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: bool) -> Resul
             object::sc_unbind_ntfn(sc_id);
             // seL4 invokeSchedContext_Unbind also detaches pending reply objects.
             object::sc_unbind_replies(sc_id);
+            object::sc_complete_yield_to(sc_id);
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
             Ok(())
