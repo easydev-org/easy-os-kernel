@@ -251,9 +251,15 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   no longer reserves a kernel-untyped region.
 - (removed) `easyos_payload` / `EASY_BOOTINFO_PAYLOAD` boot chunk (seL4-legal extra
   BootInfo chunk, platform extension).
-- x86 VMM nested-KVM compatibility heuristics (guest MSR shadows, EFER/IA32e
-  reconciliation, manual host STAR/GS restore) instead of MSR load lists
-  (documented design choice for running under nested KVM).
+- x86 VMM MSR switching follows seL4's manual `wrmsr` mechanism (neither
+  seL4 nor easyos uses VMCS MSR load/store lists): guest `STAR/LSTAR/CSTAR/
+  FMASK` and `KERNEL_GS_BASE` are written unconditionally before entry, and
+  the host's fixed syscall MSRs are restored after exit via
+  `cpu::restore_host_syscall_msrs` (seL4 `vcpu_restore_host_msrs` ->
+  `init_syscall_msrs`). Guest MSR shadows (`VCPU Read/WriteMSR`) remain the
+  VCPU state, as in seL4 `syscall_registers`. EFER.LMA/IA32E reconciliation
+  is VMM policy (not done in the kernel); nested-KVM compatibility is limited
+  to platform quirks in the ring-3 VMM.
 - `riscv64` stage2/vmm helpers exist as internal modules without a ring-3
   VCPU object (seL4 riscv has no VCPU type).
 - aarch64 VCPU fault delivery: VGICMaintenance/VCPUFault/VPPIEvent fault

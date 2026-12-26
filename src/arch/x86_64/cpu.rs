@@ -311,6 +311,20 @@ pub unsafe fn init_syscall_msrs(entry: u64) {
     asm!("wrmsr", in("ecx") 0xC0000084u32, in("eax") fmask, in("edx") 0u32, options(nostack));
 }
 
+/// seL4 `vcpu_restore_host_msrs` / `init_syscall_msrs`: restore the kernel's
+/// fixed STAR/LSTAR/FMASK after a VM-exit (no saved host state needed).
+#[inline]
+pub unsafe fn restore_host_syscall_msrs() {
+    extern "C" { fn syscall_entry(); }
+    // Same fixed values as init_syscall_msrs, without touching EFER.
+    let star: u64 = (0x13u64 << 48) | (0x08u64 << 32);
+    asm!("wrmsr", in("ecx") 0xC0000081u32, in("eax") star as u32, in("edx") (star >> 32) as u32, options(nostack));
+    let entry = syscall_entry as *const () as u64;
+    asm!("wrmsr", in("ecx") 0xC0000082u32, in("eax") entry as u32, in("edx") (entry >> 32) as u32, options(nostack));
+    let fmask: u32 = (1 << 9) | (1 << 8) | (1 << 10) | (1 << 14) | (1 << 18);
+    asm!("wrmsr", in("ecx") 0xC0000084u32, in("eax") fmask, in("edx") 0u32, options(nostack));
+}
+
 /// True if the CPU supports INVPCID: CPUID.7.0:EBX[10].
 #[inline]
 pub fn has_invpcid() -> bool {
