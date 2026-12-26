@@ -78,7 +78,7 @@ pub fn create_task_cspace(tid: usize) -> Option<u64> {
     if let Some(t) = crate::object::cnode_table(cn) {
         if !t.init(ROOT_CNODE_SIZE_BITS as u8) { let _ = crate::object::destroy(cn); return None; }
     }
-    task_mut(tid).cspace = cn;
+    crate::sched::set_task_cspace_meta(tid, cn);
     task_mut(tid).root_cap = Cap::cnode(cn, ROOT_CNODE_SIZE_BITS as u8, 0, (64 - ROOT_CNODE_SIZE_BITS) as u8);
     Some(cn)
 }
@@ -91,7 +91,7 @@ pub fn task_cspace_of(tid: usize) -> Option<u64> {
 
 pub fn set_task_cspace_existing(tid: usize, cnode_id: u64) {
     if !valid_tid(tid) { return; }
-    task_mut(tid).cspace = cnode_id;
+    crate::sched::set_task_cspace_meta(tid, cnode_id);
     task_mut(tid).root_cap = Cap::cnode(cnode_id, ROOT_CNODE_SIZE_BITS as u8, 0, (64 - ROOT_CNODE_SIZE_BITS) as u8);
 }
 
@@ -99,7 +99,7 @@ pub fn set_task_cspace(tid: usize, cnode_id: u64, cap: Cap) -> bool {
     if !valid_tid(tid) || cnode_id == 0 { return false; }
     if crate::object::cnode_table(cnode_id).is_none() { return false; }
     let _l = crate::sync::SCHED.lock();
-    task_mut(tid).cspace = cnode_id;
+    crate::sched::set_task_cspace_meta(tid, cnode_id);
     task_mut(tid).root_cap = cap;
     true
 }
@@ -453,7 +453,7 @@ pub fn ensure_task_for_tcb(tcb_id: u64) -> Option<usize> {
     t.tcb_obj = tcb_id;
     t.shared_vspace = true;
     t.root_cap = c_cap;
-    if let ObjKind::CNode(id) = c_cap.kind() { t.cspace = id; }
+    if let ObjKind::CNode(id) = c_cap.kind() { t.cspace = id; t.cnode_tbl = crate::object::cnode_table(id).map(|tbl| tbl as *mut crate::cap::CapTable).unwrap_or(core::ptr::null_mut()); }
     if let ObjKind::VSpace(vs) = v_cap.kind() {
         if let Some(root) = crate::object::vspace_root(vs) {
             t.cr3 = root;

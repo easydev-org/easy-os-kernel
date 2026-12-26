@@ -43,6 +43,10 @@ extern "C" {
     /// Enter ring 3 restoring only the GPR/frame context; the hardware FPU
     /// state is owned lazily (seL4 lazyFPURestore) and restored on #NM.
     pub fn enter_user_frame_regs(pml4: u64, frame: *const u64, kstack_top: u64) -> !;
+    /// Enter ring 3 via `sysretq` (seL4 restore_user_context fast path) when the
+    /// frame came from a `syscall` entry (frame.error == -1). rdi=frame,
+    /// rsi=per-CPU kernel stack top.
+    pub fn enter_user_frame_sysret(frame: *const u64, kstack_top: u64) -> !;
 }
 
 core::arch::global_asm!(
@@ -127,6 +131,34 @@ enter_user_frame_regs:
     mov rax, [rsi + 14*8]
     mov rsi, [rsi + 10*8]
     iretq
+
+    .global enter_user_frame_sysret
+enter_user_frame_sysret:
+    // seL4 restore_user_context fast path: return with sysretq using the
+    // TCB's saved RIP (rcx), RFLAGS (r11) and RSP. Only used when the frame
+    // was entered via `syscall` (error == -1), RIP is canonical and TF is
+    // clear, so the slow iretq path is avoided on every syscall round-trip.
+    cli
+    mov rsp, rsi            // reset to this CPU's static kernel stack top
+    push qword ptr [rdi + 20*8]   // user RSP (popped last)
+    mov r15, [rdi + 0*8]
+    mov r14, [rdi + 1*8]
+    mov r13, [rdi + 2*8]
+    mov r12, [rdi + 3*8]
+    // r11 = saved RFLAGS, rcx = saved RIP for sysretq
+    mov r11, [rdi + 19*8]
+    mov r10, [rdi + 5*8]
+    mov r9,  [rdi + 6*8]
+    mov r8,  [rdi + 7*8]
+    mov rbp, [rdi + 8*8]
+    mov rdx, [rdi + 11*8]
+    mov rbx, [rdi + 13*8]
+    mov rax, [rdi + 14*8]
+    mov rcx, [rdi + 17*8]
+    mov rsi, [rdi + 10*8]
+    mov rdi, [rdi + 9*8]
+    pop rsp
+    sysretq
 
     .global enter_user_frame_fpu
 enter_user_frame_fpu:

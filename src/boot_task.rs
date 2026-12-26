@@ -95,7 +95,7 @@ pub fn grant_root_caps(t: usize) -> bool {
         // The scheduler slot already IS the TCB object's in-memory tcb_t.
         let tt = crate::sched::task_mut(t);
         tt.root_cap = cnode_cap;
-        tt.cspace = root_cnode;
+        tt.cspace = root_cnode; tt.cnode_tbl = crate::object::cnode_table(root_cnode).map(|tbl| tbl as *mut crate::cap::CapTable).unwrap_or(core::ptr::null_mut());
         tt.prio = MAX_PRIO;
         tt.mcp = MAX_PRIO;
         tt.domain = 0;

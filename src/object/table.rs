@@ -814,6 +814,12 @@ pub fn cnode_remove(id: u64) -> bool {
         if !ptr.is_null() {
             unsafe { drop(alloc::boxed::Box::from_raw(ptr)); }
         }
+        // Drop cached CapTable pointers for tasks whose CSpace was this CNode.
+        for t in 1..crate::sched::task_count() {
+            if crate::sched::task_ref(t).cspace == id {
+                crate::sched::task_mut(t).cnode_tbl = core::ptr::null_mut();
+            }
+        }
         return true;
     }
     false

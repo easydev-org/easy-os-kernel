@@ -1,7 +1,7 @@
 //! Scheduler and thread management (seL4 task model).
 #![allow(dead_code)]
 
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::SyncCell;
 
 use crate::cap::{Cap, CapTable, ObjKind};
@@ -102,6 +102,8 @@ pub struct Task {
     pub fpu_disabled: bool,
     pub caps: CapTable,
     pub cspace: u64,
+    /// Cached CapTable pointer for `cspace` (fast_lookup_cap hot path).
+    pub cnode_tbl: *mut crate::cap::CapTable,
     /// seL4 CSpace root capability (CNode cap with guard/radix).
     pub root_cap: Cap,
     /// IPC buffer frame cap + VA.
@@ -175,7 +177,7 @@ impl Task {
             state: ST_UNUSED,
             cr3: 0, pcid: 0, ipcbuf_phys: 0, ipcbuf_va: 0,
             entry: 0, user_rsp: 0, fpu_disabled: false,
-            caps: CapTable::new(), cspace: 0,
+            caps: CapTable::new(), cspace: 0, cnode_tbl: core::ptr::null_mut(),
             root_cap: crate::cap::EMPTY_CAP,
             ipcbuf_cap: crate::cap::EMPTY_CAP,
             fault_cap: crate::cap::EMPTY_CAP,
@@ -203,6 +205,16 @@ impl Task {
 static TASKS_VEC: SyncCell<Option<alloc::vec::Vec<*mut Task>>> = SyncCell::new(None);
 
 /// The growable task table (index = tid). Grows on demand.
+/// A raw (ptr,len) mirror is kept in atomics so the hot `task()` lookup does
+/// not re-check the Option / unwrap / Vec header on every access.
+static TASKS_PTR: AtomicU64 = AtomicU64::new(0);
+static TASKS_LEN: AtomicUsize = AtomicUsize::new(0);
+
+fn sync_task_cache(v: &alloc::vec::Vec<*mut Task>) {
+    TASKS_PTR.store(v.as_ptr() as u64, Ordering::Relaxed);
+    TASKS_LEN.store(v.len(), Ordering::Relaxed);
+}
+
 fn tasks_vec() -> &'static mut alloc::vec::Vec<*mut Task> {
     unsafe {
         if (*TASKS_VEC.get()).is_none() {
@@ -210,12 +222,21 @@ fn tasks_vec() -> &'static mut alloc::vec::Vec<*mut Task> {
             v.push(core::ptr::null_mut()); // tid 0 = idle/root context
             *TASKS_VEC.get() = Some(v);
         }
-        (*TASKS_VEC.get()).as_mut().unwrap()
+        let v = (*TASKS_VEC.get()).as_mut().unwrap();
+        if TASKS_PTR.load(Ordering::Relaxed) != v.as_ptr() as u64
+            || TASKS_LEN.load(Ordering::Relaxed) != v.len() {
+            sync_task_cache(v);
+        }
+        v
     }
 }
 
 /// Number of task slots currently allocated (tid < task_count()).
-pub fn task_count() -> usize { tasks_vec().len() }
+#[inline]
+pub fn task_count() -> usize {
+    let n = TASKS_LEN.load(Ordering::Relaxed);
+    if n != 0 { n } else { tasks_vec().len() }
+}
 #[inline]
 pub fn valid_tid(tid: usize) -> bool { tid != 0 && tid < task_count() }
 static CURRENT: SyncCell<usize> = SyncCell::new(0);
@@ -260,10 +281,17 @@ pub const MAX_CORES: usize = 8;
 #[repr(C, align(64))]
 pub struct Pad64<T>(pub T);
 static CUR_BY_CORE: [Pad64<AtomicUsize>; MAX_CORES] = [const { Pad64(AtomicUsize::new(0)) }; MAX_CORES];
+/// Per-core cached (user vspace root, cr3 value, tlb gen seen) so the common
+/// same-task syscall return does not recompute PCID/gen/CR3 on every trap.
+static CUR_CR3_ROOT: [Pad64<AtomicU64>; MAX_CORES] = [const { Pad64(AtomicU64::new(0)) }; MAX_CORES];
+static CUR_CR3_VAL: [Pad64<AtomicU64>; MAX_CORES] = [const { Pad64(AtomicU64::new(0)) }; MAX_CORES];
+static CUR_CR3_GEN: [Pad64<AtomicU32>; MAX_CORES] = [const { Pad64(AtomicU32::new(0)) }; MAX_CORES];
 /// seL4 `ksCurFPUOwner` per core: tid that currently owns this core's live
 /// hardware FPU state (0 = none; the core's CR0.TS is set so user FPU use
 /// traps and is restored lazily).
 static FPU_OWNER: [Pad64<AtomicUsize>; MAX_CORES] = [const { Pad64(AtomicUsize::new(0)) }; MAX_CORES];
+/// Per-core CR0.TS state (true = FPU disabled on this core).
+static FPU_TS: [Pad64<AtomicBool>; MAX_CORES] = [const { Pad64(AtomicBool::new(false)) }; MAX_CORES];
 static FPU_RELEASE_REQ: [Pad64<AtomicBool>; MAX_CORES] = [const { Pad64(AtomicBool::new(false)) }; MAX_CORES];
 
 /// Service a pending remote FPU release request on this core (called from the
@@ -486,8 +514,17 @@ pub fn switch_local_fpu_owner(new_owner: usize) {
     {
         let c = crate::smp::this_cpu() & (MAX_CORES - 1);
         let old = FPU_OWNER[c].0.swap(new_owner, Ordering::Relaxed);
-        if old == new_owner { return; }
+        if old == new_owner {
+            if !FPU_TS[c].0.swap(false, Ordering::Relaxed) { return; }
+            crate::arch::fpu_enable_hw();
+            if new_owner != 0 && valid_tid(new_owner) && task_ref(new_owner).fpu_disabled {
+                crate::arch::fpu_disable_hw();
+                FPU_TS[c].0.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
         crate::arch::fpu_enable_hw();
+        FPU_TS[c].0.store(false, Ordering::Relaxed);
         if old != 0 && valid_tid(old) {
             let ot = task_mut(old);
             if !ot.fpu_disabled {
@@ -501,6 +538,7 @@ pub fn switch_local_fpu_owner(new_owner: usize) {
             let nt = task_mut(new_owner);
             if nt.fpu_disabled {
                 crate::arch::fpu_disable_hw();
+                FPU_TS[c].0.store(true, Ordering::Relaxed);
             } else {
                 let fpu = if nt.tcb_obj != 0 { crate::object::tcb_fpu(nt.tcb_obj) } else { FpuArea::init_state() };
                 let xsave = crate::cpu::XSAVE_ENABLED.load(Ordering::Relaxed);
@@ -508,6 +546,7 @@ pub fn switch_local_fpu_owner(new_owner: usize) {
             }
         } else {
             crate::arch::fpu_disable_hw();
+            FPU_TS[c].0.store(true, Ordering::Relaxed);
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -532,13 +571,27 @@ pub fn lazy_fpu_restore(tid: usize) {
     {
         if !valid_tid(tid) { return; }
         let t = task_ref(tid);
+        let c = crate::smp::this_cpu() & (MAX_CORES - 1);
         if t.fpu_disabled {
-            crate::arch::fpu_disable_hw();
+            // Track CR0.TS per core so repeated switches to fpuDisabled
+            // threads do not rewrite CR0 (seL4 disableFpu is idempotent).
+            // seL4 lazyFPURestore: disableFpu() only sets CR0.TS; it keeps
+            // ksCurFPUOwner unchanged so the previous owner's live state is
+            // reused (no xsave/xrstor) when it runs again.
+            if !FPU_TS[c].0.load(Ordering::Relaxed) {
+                crate::arch::fpu_disable_hw();
+                FPU_TS[c].0.store(true, Ordering::Relaxed);
+            }
         } else {
-            let c = crate::smp::this_cpu() & (MAX_CORES - 1);
-            if FPU_OWNER[c].0.load(Ordering::Relaxed) == tid {
-                crate::arch::fpu_enable_hw();
+            let owner = FPU_OWNER[c].0.load(Ordering::Relaxed);
+            if owner == tid {
+                if FPU_TS[c].0.swap(false, Ordering::Relaxed) {
+                    crate::arch::fpu_enable_hw();
+                }
             } else {
+                if FPU_TS[c].0.swap(false, Ordering::Relaxed) {
+                    crate::arch::fpu_enable_hw();
+                }
                 switch_local_fpu_owner(tid);
             }
         }
@@ -622,9 +675,14 @@ pub(crate) fn request_resched() {
 /// Restore the user context of the currently selected task and enter user
 /// mode. Never returns: if no task is runnable it idles until one is.
 pub fn return_to_user() -> ! {
+    let core = crate::smp::this_cpu() & (MAX_CORES - 1);
+    return_to_user_core(core)
+}
+
+fn return_to_user_core(core: usize) -> ! {
     loop {
-        let tid = cur();
-        if tid != 0 && valid_tid(tid) {
+        let tid = CUR_BY_CORE[core].0.load(Ordering::Relaxed);
+        if tid != 0 {
             #[cfg(target_arch = "aarch64")]
             {
                 // seL4: a thread bound to a VCPU with ThreadState_RunningVM
@@ -650,15 +708,25 @@ pub fn return_to_user() -> ! {
             };
             #[cfg(target_arch = "x86_64")]
             {
-                let core = crate::smp::this_cpu() & (MAX_CORES - 1);
                 if cr3 != 0 {
-                    let (pcid, gen) = crate::object::vspace_pcid_gen(cr3);
-                    let need_flush = gen != task_ref(tid).tlb_seen;
-                    if need_flush { task_mut(tid).tlb_seen = gen; }
-                    let cr3v = crate::paging::cr3_value(cr3, if need_flush { 0 } else { pcid });
-                    if crate::percpu::CUR_USER_CR3[core].load(Ordering::Relaxed) != cr3v {
-                        crate::percpu::CUR_USER_CR3[core].store(cr3v, Ordering::Relaxed);
-                        unsafe { crate::paging::load_cr3_value(cr3v); }
+                    // Fast path: same vspace root already loaded on this core
+                    // and its TLB generation unchanged -> skip PCID/gen/CR3
+                    // recomputation and reload entirely.
+                    let gen = crate::object::vspace_tlb_gen(cr3);
+                    let same = CUR_CR3_ROOT[core].0.load(Ordering::Relaxed) == cr3
+                        && CUR_CR3_GEN[core].0.load(Ordering::Relaxed) == gen;
+                    if !same {
+                        let (pcid, gen2) = crate::object::vspace_pcid_gen(cr3);
+                        let need_flush = gen2 != task_ref(tid).tlb_seen;
+                        if need_flush { task_mut(tid).tlb_seen = gen2; }
+                        let cr3v = crate::paging::cr3_value(cr3, if need_flush { 0 } else { pcid });
+                        if crate::percpu::CUR_USER_CR3[core].load(Ordering::Relaxed) != cr3v {
+                            crate::percpu::CUR_USER_CR3[core].store(cr3v, Ordering::Relaxed);
+                            unsafe { crate::paging::load_cr3_value(cr3v); }
+                        }
+                        CUR_CR3_ROOT[core].0.store(cr3, Ordering::Relaxed);
+                        CUR_CR3_VAL[core].0.store(cr3v, Ordering::Relaxed);
+                        CUR_CR3_GEN[core].0.store(gen2, Ordering::Relaxed);
                     }
                 }
                 lazy_fpu_restore(tid);
@@ -672,8 +740,30 @@ pub fn return_to_user() -> ! {
                 } else {
                     crate::smp::ap_stack_top_pub(core)
                 };
-                crate::smp::set_gs_regs_ptr(core, task_ref(tid).regs.as_ptr() as u64);
-                unsafe { user::enter_user_frame_regs(cr3, task_ref(tid).regs.as_ptr(), ksp) }
+                let fptr = task_ref(tid).regs.as_ptr();
+                crate::smp::set_gs_regs_ptr(core, fptr as u64);
+                // seL4 restore_user_context fast path: a frame saved by the
+                // x86_64 `syscall` stub (error == -1) returns with `sysretq`,
+                // which restores RIP/RFLAGS/RSP in one instruction instead of
+                // building and consuming a 5-word iretq frame. Only safe when
+                // the saved RIP is canonical, TF is clear and the frame uses
+                // the standard user CS/SS selectors.
+                let sysret_ok = unsafe {
+                    *fptr.add(16) == u64::MAX
+                        && *fptr.add(18) == 0x23
+                        && *fptr.add(21) == 0x1b
+                        && (*fptr.add(19) & (1 << 8)) == 0
+                } && {
+                    let rip = unsafe { *fptr.add(17) };
+                    let sign = (rip >> 47) & 1;
+                    let hi = rip >> 48;
+                    (sign == 0 && hi == 0) || (sign == 1 && hi == 0xffff)
+                };
+                if sysret_ok {
+                    unsafe { user::enter_user_frame_sysret(fptr, ksp) }
+                } else {
+                    unsafe { user::enter_user_frame_regs(cr3, fptr, ksp) }
+                }
             }
             #[cfg(target_arch = "aarch64")]
             {
@@ -703,9 +793,9 @@ pub fn return_to_user() -> ! {
 /// fast path: keep the current thread unless a reschedule was requested or it
 /// is no longer runnable.
 pub fn finish_user_trap() -> ! {
+    let c = crate::smp::this_cpu() & (MAX_CORES - 1);
     if SCHED_ACTIVE.load(Ordering::Relaxed) {
-        let tid = cur();
-        let c = crate::smp::this_cpu() & (MAX_CORES - 1);
+        let tid = CUR_BY_CORE[c].0.load(Ordering::Relaxed);
         let need = RESCHED_REQ[c].load(Ordering::Acquire)
             || tid == 0 || !valid_tid(tid) || !is_runnable_state(task(tid).state);
         if need {
@@ -713,7 +803,7 @@ pub fn finish_user_trap() -> ! {
             reclaim_dead();
         }
     }
-    return_to_user();
+    return_to_user_core(c);
 }
 
 fn cur() -> usize {
@@ -762,7 +852,7 @@ pub fn grow_task_index(i: usize) -> Option<()> {
     if i >= TASK_TABLE_HARD_LIMIT { return None; }
     unsafe {
         let tasks = tasks_vec();
-        if i >= tasks.len() { tasks.resize(i + 1, core::ptr::null_mut()); }
+        if i >= tasks.len() { tasks.resize(i + 1, core::ptr::null_mut()); sync_task_cache(tasks); }
     }
     Some(())
 }
@@ -776,6 +866,7 @@ pub fn bind_task_to_tcb_state(tid: usize, tcb_id: u64) -> Option<u64> {
     unsafe {
         let tasks = tasks_vec();
         if tid >= tasks.len() { tasks.resize(tid + 1, core::ptr::null_mut()); }
+        sync_task_cache(tasks);
         // The scheduler slot points directly at the TCB object's in-memory
         // tcb_t. No standalone Task memory exists, so there is nothing to
         // migrate or release (an existing pointer is another TCB object's
@@ -793,12 +884,21 @@ pub fn detach_task_slot(tid: usize) {
         let tasks = tasks_vec();
         if tid < tasks.len() {
             let p = tasks[tid];
-            if !p.is_null() { tasks[tid] = core::ptr::null_mut(); }
+            if !p.is_null() { tasks[tid] = core::ptr::null_mut(); sync_task_cache(tasks); }
         }
     }
 }
 pub fn task_mut(i: usize) -> &'static mut Task { unsafe { &mut *ensure_task(i) } }
 pub fn task(i: usize) -> &'static Task {
+    let len = TASKS_LEN.load(Ordering::Relaxed);
+    if len != 0 {
+        if i < len {
+            let ptr = TASKS_PTR.load(Ordering::Relaxed) as *const *mut Task;
+            let p = unsafe { *ptr.add(i) };
+            if !p.is_null() { return unsafe { &*p }; }
+        }
+        return unsafe { &*EMPTY_TASK.get() };
+    }
     unsafe {
         let tasks = tasks_vec();
         if i >= tasks.len() || tasks[i].is_null() { return &*EMPTY_TASK.get(); }
@@ -827,6 +927,17 @@ pub fn sync_blk_to_tcb(tid: usize) {
 /// TCB embedded-slot authoritative capability getters: return the cap stored
 /// in the bound TCB object's embedded CNode slot, or the task cache copy when
 /// no TCB is bound.
+/// Update a task's CSpace root id and its cached CapTable pointer.
+#[inline]
+pub fn set_task_cspace_meta(tid: usize, cnode_id: u64) {
+    if !valid_tid(tid) { return; }
+    let t = task_mut(tid);
+    t.cspace = cnode_id;
+    t.cnode_tbl = crate::object::cnode_table(cnode_id)
+        .map(|tbl| tbl as *mut crate::cap::CapTable)
+        .unwrap_or(core::ptr::null_mut());
+}
+
 #[inline]
 pub fn task_root_cap(i: usize) -> Cap {
     let t = task(i);
@@ -1243,6 +1354,9 @@ pub fn schedule() {
             } else {
                 let b = BOOT_CR3.load(Ordering::Relaxed);
                 if b != 0 { crate::arch::load_kernel_cr3(b); }
+                // Hardware CR3 no longer holds the cached user vspace.
+                CUR_CR3_ROOT[c].0.store(0, Ordering::Relaxed);
+                CUR_CR3_VAL[c].0.store(0, Ordering::Relaxed);
             }
         }
     }

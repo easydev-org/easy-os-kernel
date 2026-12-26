@@ -70,6 +70,7 @@ pub fn tcb_set_space(tcb_id: u64, vspace_root: u64, cspace_id: u64) -> bool {
             tcb_with_state(tcb_id, |st| {
                 if vspace_root != 0 { st.cr3 = vspace_root; }
                 st.cspace = cspace_id;
+                st.cnode_tbl = crate::object::cnode_table(cspace_id).map(|tbl| tbl as *mut crate::cap::CapTable).unwrap_or(core::ptr::null_mut());
             });
             true
         }

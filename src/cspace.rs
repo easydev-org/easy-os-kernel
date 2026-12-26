@@ -123,7 +123,10 @@ pub fn fast_lookup_cap(tid: usize, cptr: u64) -> Option<Cap> {
     if cptr >= (1u64 << radix) { return None; }
     let t = sched::task_ref(tid);
     if t.cspace == 0 || t.cspace != root.cnode_ptr() { return None; }
-    let tbl = crate::object::cnode_table(t.cspace)?;
+    if t.cnode_tbl.is_null() { return None; }
+    let tbl = unsafe { &*t.cnode_tbl };
+    // Guard against a stale cached pointer (CNode destroyed/reused).
+    if tbl.base() != t.cspace { return None; }
     Some(tbl.get_raw(cptr as usize))
 }
 

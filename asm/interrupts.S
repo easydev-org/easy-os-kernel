@@ -109,7 +109,7 @@ syscall_entry:
     movq $0,   12*8(%rdi)       /* rcx clobbered by syscall */
     movq %rbx, 13*8(%rdi)
     movq $0x80, 15*8(%rdi)      /* vector */
-    movq $0, 16*8(%rdi)         /* error */
+    movq $-1, 16*8(%rdi)        /* error = -1 marks a syscall entry (seL4) */
     movq %rcx, 17*8(%rdi)       /* rip */
     movq $0x23, 18*8(%rdi)      /* cs */
     movq %r11, 19*8(%rdi)       /* rflags */

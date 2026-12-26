@@ -62,12 +62,9 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     if donate {
         if cur.sc_obj == 0 || !crate::object::sc_live(cur.sc_obj) { return false; }
     }
-    // seL4 priority check: if the destination has a lower priority than the
-    // current thread it may still be switched to directly only when it is the
-    // highest-priority runnable thread on this core.
-    if dt.prio < cur.prio && !fastpath_can_pick(core, dest) { return false; }
-    // Also ensure no other runnable thread outranks the destination (after
-    // the current thread blocks).
+    // seL4 switchToThread_fp precondition: the destination must be the
+    // highest-priority runnable thread on this core after the caller blocks
+    // (one scan; also covers the lower-priority destination case).
     if !fastpath_can_pick(core, dest) { return false; }
 
     // ---- point of no return ----
@@ -145,7 +142,9 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     let e = ep(ep_id);
     if !e.senders.is_empty() { return false; }
 
-    // Reply must be linked to the caller, and the caller blocked on reply.
+    // Reply must be linked to the caller, at the head of the call chain, and
+    // the caller blocked on reply (seL4 fastpath_reply_recv preconditions).
+    if crate::object::reply_chain_prev(reply_obj) != 0 { return false; }
     let caller = match crate::object::reply_obj_info(reply_obj) {
         Some(c) if c > 0 && (c as usize) < task_count() => c as usize,
         _ => return false,
@@ -158,11 +157,7 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     if ct.fault.ty != FAULT_NULL { return false; }
     if ct.pref_cpu as usize != core { return false; }
     if ct.domain != cur.domain { return false; }
-    // seL4 MCS fastpath_reply_recv: reply must be at the head of the call
-    // chain (replySC == current SC); in our model the reply chain head has no
-    // previous reply and the caller has no saved outer reply.
     if ct.saved_reply_obj != 0 { return false; }
-    if crate::object::reply_chain_prev(reply_obj) != 0 { return false; }
     // The reply phase needs the caller to become the highest-priority
     // runnable thread on this core so we can switch to it directly.
     if !fastpath_can_pick(core, caller) { return false; }

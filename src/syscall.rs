@@ -74,18 +74,12 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
     let info = regs::get(&t.regs, regs::MSGINFO_REG);
     let cptr = regs::get(&t.regs, regs::CAP_REG);
     let reply_cptr = regs::get(&t.regs, regs::REPLY_REG);
-    let nbsend_recv_dest = regs::get(&t.regs, regs::NBSEND_RECV_DEST);
-    let a = Args {
-        tid, info, length: mi_length(mi_from_word(info)), label: mi_label(info), cptr, reply_cptr, nbsend_recv_dest,
-        extra: sched::CapXfer::empty(), is_call: false,
-    };
     let sys = scno as i64;
     // seL4 MCS MCS_DO_IF_BUDGET: a syscall only runs if the current scheduling
     // context has remaining budget and sufficient refill; otherwise the budget
     // is charged (delivering a Timeout fault to a valid timeout handler) and
     // the syscall body is skipped (thread restarts when replenished).
     {
-        let t = sched::task_ref(tid);
         let sc = t.sc_obj;
         let exhausted = sc != 0 && t.sc_period != 0 && (t.sc_remaining == 0
             || (object::sc_live(sc) && (!object::sc_refill_ready(sc, crate::clock::now())
@@ -111,6 +105,18 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             return scno;
         }
     }
+    // seL4 fastpath: handle the common same-core Call / ReplyRecv before
+    // decoding the full invocation arguments.
+    if sys == SYS_CALL {
+        if sched::fastpath_call(tid, cptr, info) { return scno; }
+    } else if sys == SYS_REPLY_RECV {
+        if sched::fastpath_reply_recv(tid, cptr, info, reply_cptr) { return scno; }
+    }
+    let nbsend_recv_dest = regs::get(&t.regs, regs::NBSEND_RECV_DEST);
+    let a = Args {
+        tid, info, length: mi_length(mi_from_word(info)), label: mi_label(info), cptr, reply_cptr, nbsend_recv_dest,
+        extra: sched::CapXfer::empty(), is_call: false,
+    };
     // Debug / extension syscalls (seL4 handleUnknownSyscall path).
     match sys {
         SYS_DEBUG_PUT_CHAR => {
@@ -259,11 +265,6 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
         handle_unknown_syscall(tid, scno);
         sched::request_resched();
         return scno;
-    }
-    if sys == SYS_CALL {
-        if sched::fastpath_call(tid, cptr, info) { return scno; }
-    } else if sys == SYS_REPLY_RECV {
-        if sched::fastpath_reply_recv(tid, cptr, info, reply_cptr) { return scno; }
     }
     match sys {
         SYS_CALL => {
@@ -1716,7 +1717,7 @@ fn decode_tcb_invocation(
                 let t = sched::task_mut(target_tid);
                 t.fault_cap = fh_cap;
                 t.root_cap = c_root;
-                if let ObjKind::CNode(id) = c_root.kind() { t.cspace = id; }
+                if let ObjKind::CNode(id) = c_root.kind() { t.cspace = id; t.cnode_tbl = crate::object::cnode_table(id).map(|tbl| tbl as *mut crate::cap::CapTable).unwrap_or(core::ptr::null_mut()); }
                 if let ObjKind::VSpace(vs) = v_root.kind() {
                     if let Some(root) = object::vspace_root(vs) { t.cr3 = root; t.pcid = object::vspace_pcid(root); }
                 }
@@ -2047,7 +2048,7 @@ fn valid_fault_handler(cap: &Cap) -> bool {
 fn apply_tcb_space_to_task(tid: usize, c_root: Cap, v_root: Cap, bcap: Cap, _buffer_addr: u64) {
     let t = sched::task_mut(tid);
     t.root_cap = c_root;
-    if let ObjKind::CNode(id) = c_root.kind() { t.cspace = id; }
+    if let ObjKind::CNode(id) = c_root.kind() { t.cspace = id; t.cnode_tbl = crate::object::cnode_table(id).map(|tbl| tbl as *mut crate::cap::CapTable).unwrap_or(core::ptr::null_mut()); }
     if let ObjKind::VSpace(vs) = v_root.kind() {
         if let Some(root) = object::vspace_root(vs) {
             t.cr3 = root;
