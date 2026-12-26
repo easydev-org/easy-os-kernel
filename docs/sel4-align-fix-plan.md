@@ -458,6 +458,22 @@ A39/A56 文档项、B17/B18 剩余、B20–B26 剩余、X2 清理项、X1-3/X1-5
   refill 容量计算预留该 8 字节。
 - 新增测试基线：ktest x86_64 563、aarch64 459、riscv64 457。
 
+本轮补记（2026-12-26，`57446bf0..badf2550`）：
+
+- A14：`Untyped_Retype` 先检查 `userObjSize >= 64` 再计算对象大小。
+- A21/A28：`X86IOPageTableMap`/`Page_MapIO` 从 IOSpace cap 的 CapData 字段读取
+  PCI rid / domain id（`io_space_pci_device`/`io_space_domain_id`）。
+- TCB SetSpace/Configure 不再由内核把 IPC buffer 映射进新 VSpace。
+- A34：fault reply 按逻辑寄存器索引做 `sanitise_register`。
+- A33：移除失效的 `call_seq` 字段；`completeSignal` 捐赠后执行
+  `refill_unblock_check`。
+- A35：`transferCaps` 不再把派生为 null 的 cap 计入 `extraCaps`。
+- A54/A56：x86 `vmread_field` 先 `vmptrld` 加载 VMCS 再读字段。
+- X1-5/X1-6：内核启动映射（kernel image/BootInfo/IPC buffer/device MMIO）
+  使用内核侧 `map_page_alloc`，明确记录为平台边界（seL4 的 kernel mappings 也在
+  boot 阶段从 boot memory map 建立；所有用户可见映射与页表对象均由 untyped retype
+  并显式 PageTable Map）。
+
 仍开放（与代码/环境相关）：
 - VT-d 在真实带 DMAR 的物理机上的行为验证（A61）：当前仅在 QEMU 无 DMAR 路径与
   代码层验证，boot 已调用 `platform_attach_at` 编程 DMAR 单元。

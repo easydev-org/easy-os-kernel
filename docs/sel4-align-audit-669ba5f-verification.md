@@ -1229,3 +1229,16 @@ Kernel commits on `main`: `ce26c988`, `083ed864`, `31d8b814`, `1d62de65`,
 - Docs: `docs/sel4-align.md` updated.
 - Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
   coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
+
+## Update: A35 extraCaps counting + X1-5/X1-6 platform boundary (2026-12-26, badf2550)
+
+- A35: `do_ipc_transfer` no longer counts a null derived cap in the receiver's
+  `extraCaps` (seL4 `transferCaps`: a null derived cap is not installed and
+  stops the loop; only actually transferred/unwrapped caps increment `i`).
+- X1-5/X1-6: kernel-internal boot mappings (kernel image, BootInfo, IPC buffer,
+  device MMIO) use kernel-side `map_page_alloc`; documented in
+  `docs/sel4-align.md` as the platform boundary (seL4 also builds kernel
+  mappings at boot from the boot memory map; every user-visible mapping and
+  PageTable object is retyped from untyped and installed explicitly).
+- Verified: ktest x86_64 KVM 563/0, aarch64 TCG 459/0, riscv64 TCG 457/0;
+  coreland QEMU `QEMU_INTEGRATION_PASS`; `abi_check.py` PASS.
