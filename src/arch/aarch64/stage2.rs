@@ -102,7 +102,8 @@ fn leaf_attr(perms: u64, cacheable: bool) -> u64 {
 /// Map IPA `[gpa, gpa+size)` -> HPA `[hpa, hpa+size)` (4 KiB or 2 MiB leaves,
 /// `perms` = S2_R/S2_W/S2_X). Refuses conflicts and misalignment.
 pub fn map(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
-    map_attr(root, gpa, hpa, size, perms, 0)
+    // seL4_ARM_Default_VMAttributes = 0x03 (Cacheable | Parity).
+    map_attr(root, gpa, hpa, size, perms, 0x03)
 }
 
 /// Map with seL4 VMAttributes (ARM: bit0 Cacheable, bit1 Parity, bit2 XN).
