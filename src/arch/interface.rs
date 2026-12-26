@@ -211,6 +211,25 @@ pub fn set_hw_tls_base(v: u64) {
     unsafe { core::arch::asm!("mv tp, {}", in(reg) v, options(nomem, nostack)); }
 }
 
+/// seL4 `enableFpu` / `disableFpu` (x86 CR0.TS): when disabled, any FPU
+/// instruction in user mode raises #NM so the kernel can lazily load the
+/// thread's FPU state (lazyFPURestore).
+#[inline]
+pub fn fpu_enable_hw() {
+    #[cfg(target_arch = "x86_64")]
+    unsafe { core::arch::asm!("clts", options(nostack)); }
+}
+#[inline]
+pub fn fpu_disable_hw() {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let mut cr0: u64;
+        core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nostack));
+        cr0 |= 1 << 3;
+        core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nostack));
+    }
+}
+
 /// Reset the current core's FPU to the architectural default (seL4
 /// `fpuRelease`/`fpuInitState` when TCB_SetFlags sets fpuDisabled).
 #[inline]

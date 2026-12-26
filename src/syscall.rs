@@ -229,7 +229,7 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             }
             let t = sched::task_mut(tid);
             t.tls_base = crate::arch::sanitise_register(0, cptr);
-            crate::arch::set_hw_tls_base(t.tls_base);
+            sched::set_user_fs_base(t.tls_base);
             return scno;
         }
         _ => {}
@@ -1933,7 +1933,7 @@ fn decode_tcb_invocation(
                 sched::set_tls_base(target_tid, tls);
                 sched::task_mut(target_tid).regs_valid = true;
                 if target_tid == tid {
-                    crate::arch::set_hw_tls_base(tls);
+                    sched::set_user_fs_base(tls);
                     sched::request_resched();
                 }
             } else {
@@ -1955,14 +1955,16 @@ fn decode_tcb_invocation(
             // discard the target thread's saved FPU state and, if it is the
             // current thread, reset the hardware to the default state.
             if (flags & TCB_FLAG_FPU_DISABLED) != 0 {
+                // seL4 invokeSetFlags: fpuRelease(thread) saves the live state
+                // (if owned) and switches the owner away; the TCB's saved FPU
+                // area stays as saved (not reset).
                 if target_tid != 0 {
-                    let tcb_t = sched::task_ref(target_tid).tcb_obj;
-                    if tcb_t != 0 { crate::object::tcb_set_fpu(tcb_t, sched::FpuArea::init_state()); }
+                    sched::fpu_release(target_tid);
+                    if target_tid == tid { crate::arch::fpu_disable_hw(); }
                 }
-                if target_tid == tid { crate::arch::fpu_reset_current(); }
             } else if target_tid == tid {
                 // clearing fpuDisabled on the running thread: lazyFPURestore
-                crate::arch::fpu_reset_current();
+                sched::lazy_fpu_restore(tid);
             }
             if is_call {
                 let ct = sched::task_mut(tid);

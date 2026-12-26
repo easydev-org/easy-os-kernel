@@ -40,6 +40,9 @@ extern "C" {
     /// kernel stack top, r8=xsave-enabled flag.
     pub fn enter_user_frame_fpu(pml4: u64, frame: *const u64, fpu: *const u8,
                                 kstack_top: u64, xsave: u64) -> !;
+    /// Enter ring 3 restoring only the GPR/frame context; the hardware FPU
+    /// state is owned lazily (seL4 lazyFPURestore) and restored on #NM.
+    pub fn enter_user_frame_regs(pml4: u64, frame: *const u64, kstack_top: u64) -> !;
 }
 
 core::arch::global_asm!(
@@ -79,6 +82,35 @@ enter_user_frame:
     mov rax, [rsi + 17*8]   // rip
     push rax
     // Restore every GPR from the frame (rsi last: it is our base pointer).
+    mov r15, [rsi + 0*8]
+    mov r14, [rsi + 1*8]
+    mov r13, [rsi + 2*8]
+    mov r12, [rsi + 3*8]
+    mov r11, [rsi + 4*8]
+    mov r10, [rsi + 5*8]
+    mov r9,  [rsi + 6*8]
+    mov r8,  [rsi + 7*8]
+    mov rbp, [rsi + 8*8]
+    mov rdi, [rsi + 9*8]
+    mov rdx, [rsi + 11*8]
+    mov rcx, [rsi + 12*8]
+    mov rbx, [rsi + 13*8]
+    mov rax, [rsi + 14*8]
+    mov rsi, [rsi + 10*8]
+    iretq
+
+    .global enter_user_frame_regs
+enter_user_frame_regs:
+    cli
+    mov rsp, rdx            // reset to this CPU's static kernel stack top
+    push 0x1b
+    mov rax, [rsi + 20*8]
+    push rax
+    mov rax, [rsi + 19*8]
+    push rax
+    push 0x23
+    mov rax, [rsi + 17*8]
+    push rax
     mov r15, [rsi + 0*8]
     mov r14, [rsi + 1*8]
     mov r13, [rsi + 2*8]

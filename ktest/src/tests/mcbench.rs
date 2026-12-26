@@ -195,8 +195,19 @@ pub(crate) unsafe fn run() {
             sys_yield();
             core::hint::spin_loop();
         }
-        if !done { put_str("MCBENCH notdone\n"); break; }
+        if !done {
+            // Host contention can leave one core's client still spinning when
+            // the monitor's budget expires; report whatever completed and move
+            // on rather than aborting the whole run.
+            let mut any = false;
+            for i in 0..np {
+                if core::ptr::read_volatile(&raw const MCB_DONE[i]) != 0 { any = true; }
+            }
+            put_str("MCBENCH notdone\n");
+            if !any { break; }
+        }
         for i in 0..np {
+            if core::ptr::read_volatile(&raw const MCB_DONE[i]) == 0 { continue; }
             let cyc = core::ptr::read_volatile(&raw const MCB_CYCLES[i]);
             let ns = if hz != 0 { cyc.saturating_mul(1_000_000_000) / hz } else { 0 };
             put_str("MCBENCH pairs="); put_dec(np as u64);
@@ -209,6 +220,7 @@ pub(crate) unsafe fn run() {
         for i in 0..2 * np {
             let _ = thread_suspend(tcbs[i]);
         }
+        for _ in 0..1000 { core::hint::spin_loop(); }
     }
     put_str("MCBENCH_END\n");
 }

@@ -257,13 +257,20 @@ pub fn tcb_regs(tcb_id: u64) -> [u64; crate::arch::TRAP_WORDS] {
 
 pub fn tcb_set_regs(tcb_id: u64, regs: &[u64]) {
     let n = regs.len().min(crate::arch::TRAP_WORDS);
+    // The scheduler Task for a bound TCB IS the TCB object's state region, so
+    // writing through tcb_with_state is sufficient (no second copy).
+    if let Some(b) = tcb_base(tcb_id) {
+        let s = unsafe { tcb_state_mut(b) };
+        for k in 0..n { s.regs[k] = regs[k]; }
+        s.regs_valid = true;
+        return;
+    }
     let tid = tcb_bound_tid(tcb_id);
     if tid > 0 && (tid as usize) < crate::sched::task_count() {
         let t = crate::sched::task_mut(tid as usize);
         for k in 0..n { t.regs[k] = regs[k]; }
         t.regs_valid = true;
     }
-    let _ = tcb_with_state(tcb_id, |s| { for k in 0..n { s.regs[k] = regs[k]; } });
 }
 
 pub fn tcb_tls_base(tcb_id: u64) -> u64 {

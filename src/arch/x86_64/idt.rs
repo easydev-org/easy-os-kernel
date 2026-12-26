@@ -226,6 +226,12 @@ pub fn reload() {
 pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
     let f = unsafe { &mut *frame };
     let from_user = (f.cs & 3) == 3;
+    if from_user && f.vector == 0x80 {
+        // Syscall fast entry: copy the frame once into the TCB context, run the
+        // dispatcher, copy the result back once, then schedule/return.
+        syscall(f);
+        crate::sched::finish_user_trap();
+    }
     if from_user {
         let w = trapwords(f);
         crate::sched::save_current_user_context(&w);
@@ -286,6 +292,7 @@ fn isr_dispatch_inner(f: &mut TrapFrame) {
             // shootdown, seL4 ipi_remote_call semantics).
             let ep = crate::sched::tlb_shootdown_begin();
             crate::paging::flush_current_tlb();
+            crate::sched::service_fpu_release();
             crate::sched::tlb_shootdown_ack(ep);
             // A stall request may ride this IPI: if so, park the current user
             // task and reschedule away (we are in kernel context here).
@@ -309,7 +316,18 @@ fn isr_dispatch_inner(f: &mut TrapFrame) {
              { crate::smp::lapic_eoi() };
         }
         14 => page_fault(f),
-        0 | 6 | 7 | 16 | 19 => user_exception(f),
+        7 => {
+            // #NM: lazy FPU restore (seL4 lazyFPURestore). If the current
+            // thread has the FPU disabled, #NM is a genuine user exception
+            // (seL4 delegates it); otherwise load its FPU state and retry.
+            let tid = crate::sched::cur_tid();
+            if tid != 0 && (f.cs & 3) == 3 && !crate::sched::task_ref(tid).fpu_disabled {
+                crate::sched::lazy_fpu_restore(tid);
+                return;
+            }
+            user_exception(f);
+        }
+        0 | 6 | 16 | 19 => user_exception(f),
         13 => {
             GPAULTS.fetch_add(1, Ordering::SeqCst);
             serial::write_str("[mk]   #GP rip=");
@@ -418,6 +436,8 @@ fn syscall(f: &mut TrapFrame) {
     // trap frame before returning to user mode.
     let tid = crate::sched::cur_tid();
     if tid == 0 { return; }
+    // The TrapFrame is already the live register image; copy it once into the
+    // task's saved context (the scheduler may switch away during dispatch).
     let w = trapwords(f);
     {
         let t = crate::sched::task_mut(tid);
@@ -426,6 +446,7 @@ fn syscall(f: &mut TrapFrame) {
     }
     let scno = crate::regs::get(&w, crate::regs::SCNO_REG);
     crate::syscall::dispatch(tid, scno);
+    // dispatch may have switched away and back; always reload the context.
     let out = crate::sched::task_ref(tid).regs;
     words_apply(f, &out);
 }

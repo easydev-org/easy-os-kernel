@@ -44,7 +44,8 @@ pub(crate) fn root_meta_set(root: u64, slot: usize, v: u64) {
     unsafe { core::ptr::write_volatile((root as *mut u64).add(slot), (v & 0x7fff_ffff_ffff_ffff) << 1); }
 }
 
-/// Find the live VSpace object whose root page is `root`.
+/// Find the live VSpace object whose root page is `root` (slow path only:
+/// mapping/teardown; the context-switch fastpath uses the root-page metadata).
 fn vspace_entry(root: u64) -> Option<usize> {
     if root == 0 { return None; }
     for i in crate::object::live_entry_addrs() {
@@ -54,71 +55,86 @@ fn vspace_entry(root: u64) -> Option<usize> {
     None
 }
 
-pub fn vspace_tlb_gen(root: u64) -> u32 {
+/// Ensure the root page carries a canonical PCID (allocated lazily, monotonic,
+/// never reused) and return (pcid, tlb_gen). seL4 keeps both in the VSpace
+/// root (ASID + TLB bitmap); here they live in the root's reserved entries.
+#[inline]
+pub fn vspace_pcid_gen(root: u64) -> (u16, u32) {
+    if root == 0 { return (0, 0); }
+    let v = root_meta_get(root, VS_META_GEN_PCID);
+    let p = v as u16;
+    if p != 0 { return (p, (v >> 32) as u32); }
     let _l = VSPACE_LOCK.lock();
+    let v = root_meta_get(root, VS_META_GEN_PCID);
+    let p = v as u16;
+    if p != 0 { return (p, (v >> 32) as u32); }
+    let p = crate::sched::alloc_pcid();
+    root_meta_set(root, VS_META_GEN_PCID, (v & 0xffff_ffff_0000) | p as u64);
+    (p, (v >> 32) as u32)
+}
+
+pub fn vspace_tlb_gen(root: u64) -> u32 {
+    if root == 0 { return 0; }
     (root_meta_get(root, VS_META_GEN_PCID) >> 32) as u32
 }
 
 /// The canonical PCID for a VSpace root (allocated lazily, monotonic, never
 /// reused). 0 means "no PCID" (CPU lacks PCID or pool exhausted).
-pub fn vspace_pcid(root: u64) -> u16 {
-    let _l = VSPACE_LOCK.lock();
-    if root != 0 && vspace_entry(root).is_some() {
-        let v = root_meta_get(root, VS_META_GEN_PCID);
-        let p = v as u16;
-        if p != 0 { return p; }
-        let p = crate::sched::alloc_pcid();
-        root_meta_set(root, VS_META_GEN_PCID, (v & 0xffff_ffff_0000) | p as u64);
-        return p;
-    }
-    crate::sched::alloc_pcid()
-}
+pub fn vspace_pcid(root: u64) -> u16 { vspace_pcid_gen(root).0 }
 
 /// A VSpace object was destroyed: its entry is freed (PCID is never reissued,
 /// so stale TLB entries under it remain unreachable).
 pub fn forget_vspace(_root: u64) {}
 
 pub fn bump_vspace_tlb(root: u64) {
+    if root == 0 { return; }
     let _l = VSPACE_LOCK.lock();
-    if root != 0 {
-        let v = root_meta_get(root, VS_META_GEN_PCID);
-        let gen = (v >> 32) as u32;
-        root_meta_set(root, VS_META_GEN_PCID, ((gen.wrapping_add(1) as u64) << 32) | (v & 0xffff_ffff));
+    let v = root_meta_get(root, VS_META_GEN_PCID);
+    let gen = (v >> 32) as u32;
+    root_meta_set(root, VS_META_GEN_PCID, ((gen.wrapping_add(1) as u64) << 32) | (v & 0xffff_ffff));
+}
+
+/// seL4 `tlb_bitmap_set`: mark this core as having the VSpace loaded. The
+/// bitmap lives in the root page's reserved metadata (atomic RMW, no lock, no
+/// object-table scan). Encoding: value stored shifted left by 1.
+#[inline]
+pub fn vspace_tlb_bitmap_set(root: u64, core: usize) {
+    if root == 0 { return; }
+    let bit = 1u64 << ((core & 63) + 1);
+    unsafe {
+        let p = (root as *const core::sync::atomic::AtomicU64).add(VS_META_TLB);
+        (*p).fetch_or(bit, core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// seL4 `tlb_bitmap_unset`: clear this core's bit on context switch out.
+#[inline]
+pub fn vspace_tlb_bitmap_clear(root: u64, core: usize) {
+    if root == 0 { return; }
+    let bit = 1u64 << ((core & 63) + 1);
+    unsafe {
+        let p = (root as *const core::sync::atomic::AtomicU64).add(VS_META_TLB);
+        (*p).fetch_and(!bit, core::sync::atomic::Ordering::Release);
     }
 }
 
 /// Record that core `core` now has VSpace `root` loaded (context switch in).
-/// Also returns the VSpace's PCID (one lock acquisition for both).
+/// Also returns the VSpace's PCID.
 pub fn vspace_switch_in(root: u64, core: usize) -> u16 {
     if root == 0 { return 0; }
-    let _l = VSPACE_LOCK.lock();
-    let bit = 1u64 << (core & 63);
-    if vspace_entry(root).is_some() {
-        let tlb = root_meta_get(root, VS_META_TLB);
-        root_meta_set(root, VS_META_TLB, tlb | bit);
-        let v = root_meta_get(root, VS_META_GEN_PCID);
-        let p = v as u16;
-        if p != 0 { return p; }
-        let p = crate::sched::alloc_pcid();
-        root_meta_set(root, VS_META_GEN_PCID, (v & 0xffff_ffff_0000) | p as u64);
-        return p;
-    }
-    crate::sched::alloc_pcid()
+    vspace_tlb_bitmap_set(root, core);
+    vspace_pcid(root)
 }
 
 /// Record that core `core` no longer has VSpace `root` loaded (context switch out).
 pub fn vspace_switch_out(root: u64, core: usize) {
     if root == 0 { return; }
-    let _l = VSPACE_LOCK.lock();
-    let bit = 1u64 << (core & 63);
-    if vspace_entry(root).is_some() {
-        let tlb = root_meta_get(root, VS_META_TLB);
-        root_meta_set(root, VS_META_TLB, tlb & !bit);
-    }
+    vspace_tlb_bitmap_clear(root, core);
 }
 
 /// Current TLB-bitmap mask for VSpace `root` (cores with it loaded).
 pub fn vspace_tlbbitmap(root: u64) -> u64 {
+    if root == 0 { return 0; }
     let _l = VSPACE_LOCK.lock();
     root_meta_get(root, VS_META_TLB)
 }

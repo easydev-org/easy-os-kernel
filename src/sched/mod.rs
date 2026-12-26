@@ -260,6 +260,23 @@ pub const MAX_CORES: usize = 8;
 #[repr(C, align(64))]
 pub struct Pad64<T>(pub T);
 static CUR_BY_CORE: [Pad64<AtomicUsize>; MAX_CORES] = [const { Pad64(AtomicUsize::new(0)) }; MAX_CORES];
+/// seL4 `ksCurFPUOwner` per core: tid that currently owns this core's live
+/// hardware FPU state (0 = none; the core's CR0.TS is set so user FPU use
+/// traps and is restored lazily).
+static FPU_OWNER: [Pad64<AtomicUsize>; MAX_CORES] = [const { Pad64(AtomicUsize::new(0)) }; MAX_CORES];
+static FPU_RELEASE_REQ: [Pad64<AtomicBool>; MAX_CORES] = [const { Pad64(AtomicBool::new(false)) }; MAX_CORES];
+
+/// Service a pending remote FPU release request on this core (called from the
+/// TLB-shootdown IPI handler).
+pub fn service_fpu_release() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let c = crate::smp::this_cpu() & (MAX_CORES - 1);
+        if FPU_RELEASE_REQ[c].0.swap(false, Ordering::AcqRel) {
+            switch_local_fpu_owner(0);
+        }
+    }
+}
 
 pub const MAX_DOMAINS: usize = 16;
 /// Number of domain schedule entries (seL4 `CONFIG_NUM_DOMAIN_SCHEDULES`); the
@@ -461,6 +478,120 @@ pub(crate) unsafe fn save_fpu_state(dst: *mut u8) {
     { extern "C" { fn fpu_save_ctx(ptr: *mut u8); } fpu_save_ctx(dst); }
 }
 
+/// seL4 `switchLocalFpuOwner`: save the old owner's live FPU state, load the
+/// new owner's saved state, or disable the FPU (CR0.TS) when there is none so
+/// the next user FPU instruction traps to `lazy_fpu_restore`.
+pub fn switch_local_fpu_owner(new_owner: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let c = crate::smp::this_cpu() & (MAX_CORES - 1);
+        let old = FPU_OWNER[c].0.swap(new_owner, Ordering::Relaxed);
+        if old == new_owner { return; }
+        crate::arch::fpu_enable_hw();
+        if old != 0 && valid_tid(old) {
+            let ot = task_mut(old);
+            if !ot.fpu_disabled {
+                if ot.tcb_obj != 0 {
+                    let p = crate::object::tcb_fpu_ptr(ot.tcb_obj);
+                    if !p.is_null() { unsafe { save_fpu_state(p as *mut u8); } }
+                }
+            }
+        }
+        if new_owner != 0 && valid_tid(new_owner) {
+            let nt = task_mut(new_owner);
+            if nt.fpu_disabled {
+                crate::arch::fpu_disable_hw();
+            } else {
+                let fpu = if nt.tcb_obj != 0 { crate::object::tcb_fpu(nt.tcb_obj) } else { FpuArea::init_state() };
+                let xsave = crate::cpu::XSAVE_ENABLED.load(Ordering::Relaxed);
+                unsafe { load_fpu_state(fpu.0.as_ptr(), xsave as u64) };
+            }
+        } else {
+            crate::arch::fpu_disable_hw();
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let _ = new_owner; }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn load_fpu_state(src: *const u8, xsave: u64) {
+    if xsave != 0 {
+        core::arch::asm!("xrstor64 [{}]", in(reg) src, in("eax") -1i32, in("edx") -1i32, options(nostack));
+    } else {
+        core::arch::asm!("fxrstor64 [{}]", in(reg) src, options(nostack));
+    }
+}
+
+/// seL4 `lazyFPURestore`: called when a thread is activated (switch-in) and
+/// on #NM from user mode. Disable the FPU if the thread has fpuDisabled, keep
+/// the current owner's live state, or switch ownership to this thread.
+pub fn lazy_fpu_restore(tid: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !valid_tid(tid) { return; }
+        let t = task_ref(tid);
+        if t.fpu_disabled {
+            crate::arch::fpu_disable_hw();
+        } else {
+            let c = crate::smp::this_cpu() & (MAX_CORES - 1);
+            if FPU_OWNER[c].0.load(Ordering::Relaxed) == tid {
+                crate::arch::fpu_enable_hw();
+            } else {
+                switch_local_fpu_owner(tid);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let _ = tid; }
+}
+
+/// Write the current core's hardware FS_BASE and update its cache (x86 only;
+/// other arches load the TLS base directly in enter_user_frame_fpu).
+pub fn set_user_fs_base(v: u64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let c = crate::smp::this_cpu() & (MAX_CORES - 1);
+        if crate::percpu::CUR_USER_FS_BASE[c].load(Ordering::Relaxed) != v {
+            crate::percpu::CUR_USER_FS_BASE[c].store(v, Ordering::Relaxed);
+            crate::arch::set_hw_tls_base(v);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    { crate::arch::set_hw_tls_base(v); }
+}
+
+/// seL4 `fpuRelease`: if `tid` currently owns the FPU on its core, save its
+/// state and switch the owner away (used when fpuDisabled is set or a TCB is
+/// destroyed/migrated).
+pub fn fpu_release(tid: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !valid_tid(tid) { return; }
+        let c = task_ref(tid).pref_cpu as usize;
+        if c < MAX_CORES && FPU_OWNER[c].0.load(Ordering::Relaxed) == tid {
+            if c == (crate::smp::this_cpu() & (MAX_CORES - 1)) {
+                switch_local_fpu_owner(0);
+            } else {
+                // Remote core: request release on that core and wait for the
+                // IPI handler to save+release its FPU owner (seL4
+                // doRemoteswitchFpuOwner).
+                FPU_RELEASE_REQ[c].0.store(true, Ordering::Release);
+                crate::arch::send_tlb_shootdown(c);
+                let mut spins = 0u32;
+                while FPU_RELEASE_REQ[c].0.load(Ordering::Acquire) {
+                    core::hint::spin_loop();
+                    spins += 1;
+                    if spins > 40_000_000 { break; }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let _ = tid; }
+}
+
 /// Save the interrupted user register frame + FPU state into the current
 /// task's TCB before the scheduler may pick another task.
 pub fn save_current_user_context(words: &[u64]) {
@@ -470,15 +601,15 @@ pub fn save_current_user_context(words: &[u64]) {
     let t = task_mut(tid);
     for i in 0..n { t.regs[i] = words[i]; }
     t.regs_valid = true;
-    // Mirror the saved context into the authoritative TCB object.
-    if t.tcb_obj != 0 { crate::object::tcb_set_regs(t.tcb_obj, words); }
-    if !t.fpu_disabled {
-        let tcb = t.tcb_obj;
-        if tcb != 0 {
-            let fpu = crate::object::tcb_fpu_ptr(tcb);
-            if !fpu.is_null() { unsafe { save_fpu_state(fpu as *mut u8); } }
-        }
+    // Mirror the saved context into the authoritative TCB object. The TCB
+    // object's state region IS the scheduler Task (bound directly), so this
+    // only needs to run when the slot is detached from its TCB.
+    if t.tcb_obj != 0 {
+        let state = crate::object::tcb_state_ptr(t.tcb_obj).unwrap_or(0) as *const Task;
+        if (t as *const Task) != state { crate::object::tcb_set_regs(t.tcb_obj, words); }
     }
+    // FPU state is saved lazily when this thread loses FPU ownership
+    // (`switch_local_fpu_owner`), matching seL4 lazyFPURestore.
 }
 
 /// Set the scheduler action to "choose a new thread" at the next syscall/trap
@@ -519,23 +650,32 @@ pub fn return_to_user() -> ! {
             };
             #[cfg(target_arch = "x86_64")]
             {
+                let core = crate::smp::this_cpu() & (MAX_CORES - 1);
                 if cr3 != 0 {
-                    let pcid = crate::object::vspace_pcid(cr3);
-                    let gen = crate::object::vspace_tlb_gen(cr3);
+                    let (pcid, gen) = crate::object::vspace_pcid_gen(cr3);
                     let need_flush = gen != task_ref(tid).tlb_seen;
                     if need_flush { task_mut(tid).tlb_seen = gen; }
                     let cr3v = crate::paging::cr3_value(cr3, if need_flush { 0 } else { pcid });
-                    unsafe { crate::paging::load_cr3_value(cr3v); }
+                    // seL4 getCurrentUserCR3(): skip the CR3 write when the
+                    // address space (and PCID) is unchanged.
+                    if crate::percpu::CUR_USER_CR3[core].load(Ordering::Relaxed) != cr3v {
+                        crate::percpu::CUR_USER_CR3[core].store(cr3v, Ordering::Relaxed);
+                        unsafe { crate::paging::load_cr3_value(cr3v); }
+                    }
                 }
-                crate::arch::set_hw_tls_base(tls_base);
-                let fpu = if fpu_disabled { FpuArea::init_state() } else { let tcb = task_ref(tid).tcb_obj; if tcb != 0 { crate::object::tcb_fpu(tcb) } else { FpuArea::init_state() } };
-                let xsave = crate::cpu::XSAVE_ENABLED.load(Ordering::Relaxed);
-                let ksp = if (crate::smp::this_cpu() & (MAX_CORES - 1)) == 0 {
+                // seL4 lazyFPURestore (switchToThread / fastpath).
+                lazy_fpu_restore(tid);
+                // FS_BASE is only written when it changed (seL4 caches it).
+                if crate::percpu::CUR_USER_FS_BASE[core].load(Ordering::Relaxed) != tls_base {
+                    crate::percpu::CUR_USER_FS_BASE[core].store(tls_base, Ordering::Relaxed);
+                    crate::arch::set_hw_tls_base(tls_base);
+                }
+                let ksp = if core == 0 {
                     crate::gdt::kernel_stack_top()
                 } else {
-                    crate::smp::ap_stack_top_pub(crate::smp::this_cpu())
+                    crate::smp::ap_stack_top_pub(core)
                 };
-                unsafe { user::enter_user_frame_fpu(cr3, task_ref(tid).regs.as_ptr(), fpu.0.as_ptr(), ksp, xsave as u64) }
+                unsafe { user::enter_user_frame_regs(cr3, task_ref(tid).regs.as_ptr(), ksp) }
             }
             #[cfg(target_arch = "aarch64")]
             {
@@ -676,6 +816,10 @@ pub fn sync_blk_to_tcb(tid: usize) {
     if tid == 0 || tid >= task_count() { return; }
     let t = task(tid);
     if t.tcb_obj == 0 { return; }
+    // The bound TCB's in-memory state IS this Task, so the sync is already
+    // done in place. Only detached copies need mirroring.
+    let state = crate::object::tcb_state_ptr(t.tcb_obj).unwrap_or(0) as *const Task;
+    if (t as *const Task) == state { return; }
     crate::object::tcb_sync_thread(t.tcb_obj, t.state, t.fault, t.lookup_fault,
         (t.blk_kind, t.blk_obj, t.blk_badge, t.blk_can_grant, t.blk_can_grant_reply,
          t.blk_is_call, t.pending_reply_obj, t.saved_reply_obj, t.last_badge,
@@ -1011,7 +1155,10 @@ pub fn schedule() {
     let next = pick_next(prev);
     if next != prev {
         unsafe {
-            if prev != 0 && task(prev).cr3 != 0 { crate::object::vspace_switch_out(task(prev).cr3, c); }
+            if prev != 0 {
+                let pcr3 = task(prev).cr3;
+                if pcr3 != 0 { crate::object::vspace_tlb_bitmap_clear(pcr3, c); }
+            }
             CUR_BY_CORE[c].0.store(next, Ordering::Relaxed);
             if next != 0 {
                 // seL4 activateThread: complete a pending yield-to when the
@@ -1028,16 +1175,23 @@ pub fn schedule() {
                 }
                 // seL4 schedContext_completeYieldTo: a yielder whose tcbYieldTo
                 // is the SC now being activated has its yield completed.
-                let next_sc = task(next).sc_obj;
-                for i in 1..task_count() {
-                    if i == next { continue; }
-                    let ty = task(i).tcb_yield_to;
-                    if ty != 0 && ty == next_sc {
-                        task_mut(i).tcb_yield_to = 0;
+                if YIELD_TO_PENDING.load(Ordering::Relaxed) != 0 {
+                    let next_sc = task(next).sc_obj;
+                    for i in 1..task_count() {
+                        if i == next { continue; }
+                        let ty = task(i).tcb_yield_to;
+                        if ty != 0 && ty == next_sc {
+                            task_mut(i).tcb_yield_to = 0;
+                            YIELD_TO_PENDING.fetch_sub(1, Ordering::Relaxed);
+                        }
                     }
                 }
                 let n = task(next);
-                if n.cr3 != 0 { crate::object::vspace_switch_in(n.cr3, c); }
+                if n.cr3 != 0 {
+                    // seL4 setVMRoot: mark this core in the VSpace TLB bitmap
+                    // (metadata in the root page, no object-table scan).
+                    crate::object::vspace_tlb_bitmap_set(n.cr3, c);
+                }
             } else {
                 let b = BOOT_CR3.load(Ordering::Relaxed);
                 if b != 0 { crate::arch::load_kernel_cr3(b); }
@@ -1171,7 +1325,9 @@ pub fn kill_task(tid: usize) -> bool {
     let t = task_mut(tid);
     if t.state == ST_UNUSED || t.state == ST_DEAD { return false; }
     ipc::cancel_ipc_locked(tid);
+    fpu_release(tid);
     t.state = ST_DEAD;
+    note_dead_task();
     crate::object::release_task_objects(tid);
     let _ = crate::sched::return_donated_sc_locked(tid);
     true
@@ -1230,22 +1386,29 @@ pub fn reset_task_slot(tid: usize, t: &mut Task) {
     detach_task_slot(tid);
 }
 
+static DEAD_TASKS: AtomicUsize = AtomicUsize::new(0);
+pub fn note_dead_task() { DEAD_TASKS.fetch_add(1, Ordering::Relaxed); }
 pub fn reclaim_dead() {
+    if DEAD_TASKS.load(Ordering::Relaxed) == 0 { return; }
     let cur_tid = cur();
     let active = if cur_tid != 0 && valid_tid(cur_tid) { task(cur_tid).cr3 & !0xfff }
                  else { paging::read_cr3() & !0xfff };
     let _l = crate::sync::SCHED.lock();
+    let mut remaining = 0usize;
     for i in 1..task_count() {
         if i == cur_tid { continue; }
         let t = task_mut(i);
-        let reclaimable = t.state == ST_DEAD && t.cr3 != 0
-            && (t.shared_vspace || (t.cr3 & !0xfff) != active);
+        if t.state != ST_DEAD { continue; }
+        let reclaimable = t.cr3 != 0 && (t.shared_vspace || (t.cr3 & !0xfff) != active);
         if reclaimable {
             if !t.shared_vspace { paging::free_user_space(t.cr3); }
             free_ipc_buffer(t);
             reset_task_slot(i, t);
+        } else {
+            remaining += 1;
         }
     }
+    DEAD_TASKS.store(remaining, Ordering::Relaxed);
 }
 
 /// seL4 `possibleSwitchTo`: if the target is runnable and higher priority than
@@ -1386,6 +1549,9 @@ pub use ipc::*;
 pub use task::*;
 
 static BOOT_CR3: AtomicU64 = AtomicU64::new(0);
+/// Count of tasks with a pending seL4 `tcbYieldTo` (avoids scanning the task
+/// table on every context switch when no yield-to is in flight).
+static YIELD_TO_PENDING: AtomicUsize = AtomicUsize::new(0);
 
 pub fn run() {
     let boot_cr3 = paging::read_cr3();
@@ -1567,12 +1733,16 @@ pub fn yield_to(caller: usize, target: usize, lower_prio: bool) {
     {
         let _l = crate::sync::SCHED.lock();
         let ct = task_mut(caller);
-        if ct.tcb_yield_to != 0 { ct.tcb_yield_to = 0; }
+        if ct.tcb_yield_to != 0 {
+            ct.tcb_yield_to = 0;
+            YIELD_TO_PENDING.fetch_sub(1, Ordering::Relaxed);
+        }
         if target_schedulable && tprio >= cur_prio {
             // seL4 invokeSchedContext_YieldTo: target schedulable and not
             // lower priority -> set tcbYieldTo on the caller and scYieldFrom
             // on the target; both are enqueued and the target runs next.
             ct.tcb_yield_to = task_ref(target).sc_obj;
+            YIELD_TO_PENDING.fetch_add(1, Ordering::Relaxed);
             task_mut(target).sc_yield_from = caller as i32;
             if valid_tid(target) { rq_remove_locked(target); rq_enqueue_locked(target); }
             yielded = true;
@@ -1598,6 +1768,8 @@ pub fn set_pref_cpu_pub(tid: usize, core: u8) {
     let _l = crate::sync::SCHED.lock();
     let old = task(tid).pref_cpu;
     if old == core { return; }
+    // seL4 migrateTCB: release the old core's FPU ownership first.
+    fpu_release(tid);
     // seL4 migrateTCB: dequeue from the old core's run queue and enqueue on the
     // new core if runnable.
     rq_remove_locked(tid);

@@ -28,7 +28,8 @@ static DUMMY_EP: crate::sync::SyncCell<Endpoint> =
 pub(crate) fn ep_obj_index(idx: u64) -> Option<usize> { crate::object::endpoint_index(idx) }
 pub(crate) fn epq_at(i: usize) -> Option<&'static mut Endpoint> { crate::object::endpoint_queue_by_index(i) }
 pub(crate) fn ep(idx: u64) -> &'static mut Endpoint {
-    match crate::object::endpoint_queue(idx) { Some(q) => q, None => unsafe { &mut *DUMMY_EP.get() } }
+    if idx == 0 { return unsafe { &mut *DUMMY_EP.get() }; }
+    crate::object::ep_queue_at(idx)
 }
 
 pub fn abort_endpoint_waiters(q: &mut Endpoint) {
@@ -286,9 +287,23 @@ pub(crate) fn do_ipc_transfer(sender: usize, ep_id: Option<u64>, badge: u64, can
         return;
     }
     let mi = regs::get(&st.regs, regs::MSGINFO_REG);
+    let len = (mi_length(mi) as usize).min(MSG_WORDS);
+    let extra = if can_grant { lookup_extra_caps(sender, mi).ok() } else { None };
+
+    // Copy MRs into the receiver's registers / IPC buffer. For the common
+    // short message (<= 4 MRs, no extra caps) avoid materialising the 120-word
+    // Msg buffer.
+    if len <= MR_COUNT && extra.is_none() {
+        let rt = task_mut(receiver);
+        let out_mi = mi_new(mi_label(mi), 0, 0, len as u64);
+        for i in 0..len { regs::set_mr(&mut rt.regs, i, regs::get_mr(&st.regs, i)); }
+        regs::set(&mut rt.regs, regs::MSGINFO_REG, out_mi);
+        regs::set(&mut rt.regs, regs::BADGE_REG, badge);
+        rt.last_badge = badge;
+        return;
+    }
     let msg = load_msg(sender, mi);
     let n = msg.len;
-    let extra = if can_grant { lookup_extra_caps(sender, mi).ok() } else { None };
 
     // Copy MRs into the receiver's registers / IPC buffer.
     {
@@ -464,7 +479,16 @@ pub(crate) fn do_reply_transfer(sender: usize, reply_obj: u64, can_grant: bool) 
     if caller < 0 { return None; }
     let caller = caller as usize;
     if !valid_tid(caller) { return None; }
-    let _l = crate::sync::SCHED.lock();
+    // Same-core reply transfer (the common pinned-pair case): use this core's
+    // scheduler lock so independent pairs on other cores do not serialize on
+    // the global SCHED lock; cross-core replies keep the global lock.
+    let cur_core = crate::smp::this_cpu() & (MAX_CORES - 1);
+    let caller_core = task_ref(caller).pref_cpu as usize;
+    let _l = if caller_core < MAX_CORES && caller_core == cur_core {
+        crate::sync::sched_lock()
+    } else {
+        crate::sync::SCHED.lock()
+    };
     let ct = task_ref(caller);
     // seL4 doReplyTransfer: the reply's replyTCBPtr must point at this caller
     // and the caller must be blocked on reply with this reply object linked

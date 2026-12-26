@@ -93,10 +93,14 @@ pub fn online_cores() -> usize { 1 + AP_COUNT.load(Ordering::SeqCst) }
 /// divide makes the AP tick (and thus preempt) slowly, so a tight AP scheduling
 /// loop still makes forward progress between interrupts.
 pub fn enable_lapic_timer(vec: u32) {
+    // seL4 timerTick rate: APs tick at the same 100 Hz as the BSP PIT. With
+    // divide-by-128 and a ~2 GHz bus, 160_000 counts ≈ 10 ms. (A much faster
+    // AP tick would take the global SCHED lock thousands of times per second
+    // and dominate short IPC paths.)
     unsafe {
-        lapic_wr(0x3E0, 0x3); // divide by 16
+        lapic_wr(0x3E0, 0xB); // divide by 128
         lapic_wr(0x320, (1 << 17) | (vec & 0xff)); // periodic, vector
-        lapic_wr(0x380, 5_000_000); // initial count
+        lapic_wr(0x380, 160_000); // initial count (~10 ms)
     }
 }
 

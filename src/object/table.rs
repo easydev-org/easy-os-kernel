@@ -1272,24 +1272,21 @@ pub fn endpoint_queue_by_index(i: usize) -> Option<&'static mut crate::sched::En
 }
 
 pub fn reply_obj_set(id: u64, caller: i32) -> bool {
-    if reply_is_live(id) {
-        reply_state_at(id).set_to(caller);
-        true
-    } else { false }
+    if id == 0 { return false; }
+    reply_state_at(id).set_to(caller);
+    true
 }
 
 /// seL4 MCS `reply_tcb.replyCanGrant`: set when the call is linked.
 pub fn reply_obj_set_grant(id: u64, can_grant: bool) {
-    if reply_is_live(id) {
-        reply_state_at(id).set_can_grant(can_grant);
-    }
+    if id != 0 { reply_state_at(id).set_can_grant(can_grant); }
 }
 pub fn reply_obj_can_grant(id: u64) -> bool {
-    reply_is_live(id) && reply_state_at(id).can_grant()
+    id != 0 && reply_state_at(id).can_grant()
 }
 
 pub fn reply_obj_info(id: u64) -> Option<i32> {
-    if reply_is_live(id) && reply_state_at(id).to() >= 0 {
+    if id != 0 && reply_state_at(id).to() >= 0 {
         Some(reply_state_at(id).to())
     } else { None }
 }

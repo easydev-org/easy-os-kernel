@@ -29,3 +29,21 @@ pub fn bump_tick(core: usize) {
     crate::smp::TICKS[core & (crate::smp::MAX_CPUS - 1)].0
         .fetch_add(1, Ordering::Relaxed);
 }
+
+/// Per-core cached user CR3 value (seL4 x64KSCurrentUserCR3): lets the
+/// context-switch path skip redundant CR3 writes when the address space has
+/// not changed.
+pub static CUR_USER_CR3: [core::sync::atomic::AtomicU64; MAX_CPUS] = [
+    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
+];
+
+/// Per-core cached user FS_BASE (seL4 x86KSCurrentFSBase).
+pub static CUR_USER_FS_BASE: [core::sync::atomic::AtomicU64; MAX_CPUS] = [
+    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
+];
