@@ -108,6 +108,13 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   `SchedControl_ConfigureFlags` (preserve-bandwidth `refill_update` for an
   active runnable SC, `scCore` migration), `SchedContext Bind/Unbind/
   UnbindObject/Consumed/YieldTo`, timeout faults to the TCB timeout endpoint.
+  The SC object's in-untyped refill circular queue is the authority for
+  scheduling: the scheduler mirrors the head each tick (`sc_refill_advance`),
+  `refill_budget_check` charges the elapsed tick into the queue
+  (`sc_refill_charge`), a thread is postponed when the head is not ready or
+  insufficient (`sc_thread_pickable`), `Yield` consumes the whole head refill
+  (`chargeBudget(head.rAmount, false)`), and a replenished refill makes the
+  postponed thread pickable again (ktest `mcs_refill_*`).
 - Per-core run queues, `pref_cpu` affinity with migration and cross-core
   reschedule IPIs, remote TCB stall (`remote_stall`) and synchronous TLB
   shootdown, domain schedule/tick on all cores.

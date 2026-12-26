@@ -1122,20 +1122,32 @@ pub fn task_domain_of(tid: usize) -> u8 {
 pub fn yield_budget(tid: usize) {
     if !valid_tid(tid) { return; }
     let t = task_mut(tid);
-    if t.sc_period != 0 {
-        // seL4 handleYield: consumed = scConsumed + ksConsumed;
-        // chargeBudget(head.rAmount, false); scConsumed = consumed. Charging the
-        // remaining head refill consumes the rest of this period's budget and
-        // postpones a sporadic SC until its next refill.
-        let rem = t.sc_remaining;
-        if rem > 0 && t.sc_obj != 0 {
-            crate::object::sc_charge_consumed(t.sc_obj, rem);
+    if t.sc_obj != 0 && crate::object::sc_live(t.sc_obj) {
+        let sc = t.sc_obj;
+        let now = crate::clock::now();
+        // seL4 handleYield: `head = *refill_head(sc); chargeBudget(head.rAmount,
+        // false)` — consume the whole head refill of a sporadic SC (the queue
+        // schedules the used part one period later, parking the thread until
+        // its next refill); round-robin just folds tail back into head.
+        if t.sc_period != 0 {
+            // seL4: `head = *refill_head(sc); chargeBudget(head.rAmount, false)`
+            // — the head refill amount is the remaining budget of this period.
+            let head = crate::object::sc_refill_head(sc).map(|h| h.1).unwrap_or(0);
+            if head > 0 {
+                let _ = crate::object::sc_refill_charge(sc, head, now, crate::abi::MIN_BUDGET_TICKS);
+                crate::object::sc_charge_consumed(sc, head);
+            }
+            t.sc_remaining = 0;
+        } else {
+            let _ = crate::object::sc_round_robin_charge(sc, 0);
         }
+        // Mirror the authoritative refill head into the scheduler cache.
+        if let Some((_, amt)) = crate::object::sc_refill_head(sc) {
+            t.sc_remaining = amt;
+        }
+    } else if t.sc_period != 0 {
         t.sc_remaining = 0;
-        if t.sc_period_end == 0 { t.sc_period_end = crate::clock::now() + t.sc_period; }
     }
-    // Round-robin (period == 0): budget stays available; the thread simply
-    // moves to the back of the ready queue (seL4 refill_head = head + tail).
 }
 
 pub fn preempt(from_user: bool) {

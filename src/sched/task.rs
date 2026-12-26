@@ -278,27 +278,28 @@ pub fn sc_tick(now: u64) -> bool {
         let _l = crate::sync::SCHED.lock();
         for i in 0..task_count() {
             let t = task_mut(i);
-            if t.sc_period != 0 && t.state != ST_UNUSED && now >= t.sc_period_end {
-                if t.sc_obj != 0 && crate::object::sc_live(t.sc_obj) {
-                    // Advance the SC's refill circular queue to the due refill
-                    // and mirror its (rTime, rAmount) into the scheduler task.
-                    if let Some((rtime, ramt)) = crate::object::sc_refill_advance(t.sc_obj, now) {
-                        if ramt > 0 { t.sc_budget = ramt; t.sc_remaining = ramt; }
+            if t.state == ST_UNUSED { continue; }
+            if t.sc_obj != 0 && crate::object::sc_live(t.sc_obj) {
+                // The SC object's refill circular queue is the sole
+                // authority (seL4 `sched_context_t`): advance due refills and
+                // mirror the head into the scheduler cache each tick.
+                if t.sc_period != 0 {
+                    let _ = crate::object::sc_refill_advance(t.sc_obj, now);
+                }
+                if let Some((rtime, ramt)) = crate::object::sc_refill_head(t.sc_obj) {
+                    t.sc_budget = ramt;
+                    t.sc_remaining = ramt;
+                    if t.sc_period != 0 {
                         let mut pe = if rtime > now { rtime } else { t.sc_period_end };
                         while pe <= now { pe = pe.saturating_add(t.sc_period.max(1)); }
                         t.sc_period_end = pe;
-                    } else {
-                        t.sc_remaining = t.sc_budget;
-                        let mut pe = t.sc_period_end;
-                        while pe <= now { pe += t.sc_period.max(1); }
-                        t.sc_period_end = pe;
                     }
-                } else {
-                    t.sc_remaining = t.sc_budget;
-                    let mut pe = t.sc_period_end;
-                    while pe <= now { pe += t.sc_period.max(1); }
-                    t.sc_period_end = pe;
                 }
+            } else if t.sc_period != 0 {
+                t.sc_remaining = t.sc_budget;
+                let mut pe = t.sc_period_end;
+                while pe <= now { pe += t.sc_period.max(1); }
+                t.sc_period_end = pe;
             }
         }
         let c = cur();
@@ -324,16 +325,24 @@ pub fn sc_tick(now: u64) -> bool {
             }
             if t.sc_period != 0 {
                 if t.sc_obj != 0 && crate::object::sc_live(t.sc_obj) {
-                    // Charge one tick into the SC refill queue (splits the head
-                    // and schedules the used part one period ahead, seL4
-                    // refill_budget_check).
-                    let _ = crate::object::sc_refill_charge(t.sc_obj, 1, now, 1);
+                    // seL4 refill_budget_check: charge one tick into the SC's
+                    // refill queue and decide from the head refill's
+                    // sufficiency (not a separate counter) whether the
+                    // timeslice ended.
+                    let _ = crate::object::sc_refill_charge(t.sc_obj, 1, now, crate::abi::MIN_BUDGET_TICKS);
+                    if let Some((_, amt)) = crate::object::sc_refill_head(t.sc_obj) {
+                        t.sc_budget = amt;
+                        t.sc_remaining = amt;
+                    }
+                } else if t.sc_remaining > 0 {
+                    t.sc_remaining -= 1;
                 }
-                if t.sc_remaining > 0 { t.sc_remaining -= 1; }
-                if t.sc_remaining == 0 {
+                let exhausted = t.sc_obj == 0 || !crate::object::sc_live(t.sc_obj)
+                    || !crate::object::sc_refill_sufficient(t.sc_obj);
+                if exhausted {
                     need_resched = true;
-                    // seL4 endTimeslice: Timeout fault only for non-round-robin
-                    // SCs with a valid timeout handler, else postpone to refill.
+                    // seL4 endTimeslice: Timeout fault only for sporadic SCs
+                    // with a valid timeout handler, else postpone to refill.
                     let cap = task_timeout_cap(c);
                     if let crate::cap::ObjKind::Endpoint(_) = cap.kind() {
                         if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {

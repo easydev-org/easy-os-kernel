@@ -537,11 +537,7 @@ pub fn sc_refill_advance(sc_id: u64, now: u64) -> Option<(u64, u64)> {
                     } else { break; }
                     guard += 1;
                 }
-                let h = refill_head_val(e);
-                if h.0 < now && sc_state_mut(e).period != 0 {
-                    // keep head activation in the past/now window
-                }
-                Some(h)
+                Some(refill_head_val(e))
             }
         }
         _ => None,

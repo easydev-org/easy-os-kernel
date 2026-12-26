@@ -3,6 +3,7 @@
 use crate::*;
 
 pub(crate) unsafe fn run() {
+    run_refill_exhaustion();
     let sc_ctrl = bi(BI_SCHEDCONTROL);
 
     // 1) SchedControl_ConfigureFlags boundaries.
@@ -112,4 +113,91 @@ pub(crate) unsafe fn run() {
     check(r == 0, "mcs_timeout_set_ok");
     let r = invoke_caps(tcb_to, INV_TCBSETTIMEOUTENDPOINT, &[], &[]);
     check(r == SE_TRUNCATED_MESSAGE, "mcs_timeout_truncated");
+}
+
+static mut MCS_SPIN_COUNT: u64 = 0;
+static mut MCS_SPIN_STACK: [u8; 8192] = [0; 8192];
+
+/// Sporadic child: spins yielding until its SC budget is exhausted.
+#[no_mangle]
+pub extern "C" fn mcs_spin_child(_arg: u64) -> ! {
+    unsafe {
+        loop {
+            core::ptr::write_volatile(&raw mut MCS_SPIN_COUNT,
+                core::ptr::read_volatile(&raw const MCS_SPIN_COUNT).wrapping_add(1));
+            sys_yield();
+        }
+    }
+}
+
+/// seL4 MCS refill-queue semantics: a sporadic SC's budget is charged into
+/// the refill queue each tick; once exhausted the thread is postponed until
+/// the next refill period, then replenished and runs again.
+pub(crate) unsafe fn run_refill_exhaustion() {
+    let sc_ctrl = bi(BI_SCHEDCONTROL);
+    let t = make_tcb();
+    check(!is_err(t), "mcs_refill_tcb_create");
+    let ipb = make_frame();
+    check(!is_err(ipb), "mcs_refill_ipb_create");
+    let buf = IPC_BUF_VA + 13 * 0x1000;
+    let r = map_frame(SELF_VSPACE, ipb, buf, R_READWRITE, 0);
+    check(r == 0, "mcs_refill_ipb_map");
+    let r = invoke_caps(t, INV_TCBCONFIGURE, &[0, 0, buf], &[SELF_CNODE, SELF_VSPACE, ipb]);
+    check(r == 0, "mcs_refill_configure");
+    let sc = make_sched_context(8);
+    check(!is_err(sc), "mcs_refill_sc_create");
+    // budget 30 ms (3 ticks), period 200 ms (20 ticks) at 100 Hz.
+    let r = invoke_caps(sc_ctrl, INV_SCHEDCONTROLCONFIGUREFLAGS, &[30_000, 200_000, 0, 0, 0], &[sc]);
+    check(r == 0, "mcs_refill_sc_configure");
+    let r = invoke_caps(t, INV_TCBSETSCHEDPARAMS, &[255, 255], &[SELF_TCB, sc, 0]);
+    check(r == 0, "mcs_refill_bind");
+    let top = ((&raw mut MCS_SPIN_STACK as usize) + 8192 - 16) & !15usize;
+    write_thread_entry(t, mcs_spin_child as *const () as usize as u64, top as u64);
+    core::ptr::write_volatile(&raw mut MCS_SPIN_COUNT, 0);
+    let r = thread_resume(t);
+    check(r == 0, "mcs_refill_resume");
+
+    // Let the child run; it should have consumed budget and executed.
+    let mut spins = 0u64;
+    while core::ptr::read_volatile(&raw const MCS_SPIN_COUNT) == 0 && spins < 200_000 {
+        sys_yield(); spins += 1;
+    }
+    let first = core::ptr::read_volatile(&raw const MCS_SPIN_COUNT);
+    check(first > 0, "mcs_refill_child_ran");
+
+    // Wait for budget exhaustion to be visible: the counter stops advancing
+    // while the parent yields (child postponed in its release period).
+    let mut stable_spins = 0u64;
+    let mut prev = first;
+    let mut stopped = false;
+    spins = 0;
+    while spins < 2_000_000 {
+        sys_yield();
+        let cur = core::ptr::read_volatile(&raw const MCS_SPIN_COUNT);
+        if cur == prev {
+            stable_spins += 1;
+        } else {
+            stable_spins = 0;
+            prev = cur;
+        }
+        if stable_spins > 2000 { stopped = true; break; }
+        spins += 1;
+    }
+    check(stopped, "mcs_refill_budget_exhausted");
+    let exhausted_count = core::ptr::read_volatile(&raw const MCS_SPIN_COUNT);
+
+    // The child must stay postponed until its next refill period elapses,
+    // then be replenished and run again.
+    let mut resumed = false;
+    spins = 0;
+    while spins < 5_000_000 {
+        sys_yield();
+        if core::ptr::read_volatile(&raw const MCS_SPIN_COUNT) > exhausted_count {
+            resumed = true;
+            break;
+        }
+        spins += 1;
+    }
+    check(resumed, "mcs_refill_replenished_and_ran");
+    let _ = thread_suspend(t);
 }
