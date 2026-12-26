@@ -1417,3 +1417,35 @@ mcbench server threads set TCB `fpuDisabled` to match sel4bench's IPC params.
 Verified at `f5e777f4`: ktest x86_64 KVM 580/0, aarch64 TCG 473/0, riscv64 TCG
 471/0; coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
 `abi_check.py` `ABI_CHECK_PASS`.
+
+## Update: direct x86_64 syscall entry + multi-core beats seL4-SMP4 (2026-12-26, 0b756687)
+
+`syscall_entry` no longer builds a 22-word TrapFrame on the kernel stack and
+copies it in/out of `Task.regs`. `gs:[24]` points at the current task's saved
+TrapFrame (updated in `return_to_user`), and the asm stub stores the user GPRs
+directly there, then calls `syscall_dispatch_entry` (x86_64 only; aarch64 /
+riscv64 still use the generic svc/ecall trap path). The per-CPU GS block was
+widened from 4 to 8 u64 slots: the new `gs:[32]` scratch (user RDI) would
+otherwise overflow into the next core's `gs:[0]` core index (that was the cause
+of the initial hang). Also committed: same-VSpace TLB bitmap skip, direct
+TrapFrame copy for the int-0x80 path, padded syscall counter, lazy error reset
+(46ec0b34).
+
+Measured (KVM pod, `-c 0,2,4,6`, `bench/run_bench.sh`, 3 rounds):
+
+| concurrent pairs | seL4-SMP4 (median) | easyos (median) |
+|---|---|---|
+| 1 | 2748 | 2358 |
+| 2 | 3879 | 2846 |
+| 3 | 5715 | 2988 |
+
+Earlier run on the same build: easyos 1929 / 2041 / 2286 vs seL4-SMP4
+2428 / 3045 / 5686 cycles/op. easyos now beats seL4-SMP4 at every pair count
+(1.9-2.5x throughput at 3 pairs). seL4 single-core Call/ReplyRecv remains
+692/585 cycles/op; easyos single-pair is ~1900-2400 cycles/op. Native Linux
+Call+ReplyRecv ~10.2-10.4 us/op, eventfd ~427-445 ns/op; base-linux
+~10.3-11.0 us/op, eventfd ~441-445 ns/op.
+
+Verified at `0b756687`: ktest x86_64 KVM 580/0, aarch64 TCG 473/0, riscv64 TCG
+471/0; coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
+`abi_check.py` `ABI_CHECK_PASS`.
