@@ -96,8 +96,12 @@ fn ensure_child(table: u64, i: usize) -> Option<u64> {
 }
 
 fn leaf_attr(perms: u64, cacheable: bool) -> u64 {
+    // seL4 makeUserPagePTE (ARM): cacheable memory is Normal WB with the
+    // inner-shareable attribute; non-cacheable memory is Device-nGnRnE with
+    // SH = 0 (device mappings must not carry a shareable attribute).
     let memattr = if cacheable { MEMATTR_NORMAL } else { MEMATTR_DEVICE };
-    let mut a = VALID | AF | SH_INNER | memattr;
+    let share = if cacheable { SH_INNER } else { 0 };
+    let mut a = VALID | AF | share | memattr;
     if perms & S2_W != 0 { a |= S2AP_RW; } else { a |= S2AP_RO; }
     if perms & S2_X == 0 { a |= XN; }
     a
