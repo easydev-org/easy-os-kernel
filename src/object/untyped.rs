@@ -20,12 +20,6 @@ fn init_entry(ty: ObjType, frame: u64, len: u64, _from_untyped: bool) -> Entry {
     e
 }
 
-fn take_slot(e: Entry) -> Option<u64> {
-    let i = alloc_obj_slot()?;
-    (*objs())[i] = e;
-    Some(crate::object::obj_id_at(i))
-}
-
 /// seL4 object size in bits (`getObjectSize`).
 pub fn object_size_bits(new_type: u64, user_obj_size: u64) -> Option<u32> {
     let bits = match new_type {
@@ -155,33 +149,28 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                     // seL4 Arch_createObject(seL4_X86_EPTPML4Object): the EPT
                     // PML4 table page is the object's own untyped memory (already
                     // zeroed by Untyped_Retype), not a PMM allocation.
-                    let mut e = init_entry(ObjType::EptPml4, base, 0, true);
-                    e.frame = base;
-                    let id = take_slot(e)?;
+                    if !crate::object::ept_register(base, crate::object::EptKind::Pml4) { return None; }
+                    let id = base;
                     return Some((id, ObjKind::EptPml4(id)));
                 }
                 OT_X86_EPT_PDPT => {
-                    let mut e = init_entry(ObjType::EptPdpt, base, 0, true);
-                    e.frame = base;
-                    let id = take_slot(e)?;
+                    if !crate::object::ept_register(base, crate::object::EptKind::Pdpt) { return None; }
+                    let id = base;
                     return Some((id, ObjKind::EptPdpt(id)));
                 }
                 OT_X86_EPT_PD => {
-                    let mut e = init_entry(ObjType::EptPd, base, 0, true);
-                    e.frame = base;
-                    let id = take_slot(e)?;
+                    if !crate::object::ept_register(base, crate::object::EptKind::Pd) { return None; }
+                    let id = base;
                     return Some((id, ObjKind::EptPd(id)));
                 }
                 OT_X86_EPT_PT => {
-                    let mut e = init_entry(ObjType::EptPt, base, 0, true);
-                    e.frame = base;
-                    let id = take_slot(e)?;
+                    if !crate::object::ept_register(base, crate::object::EptKind::Pt) { return None; }
+                    let id = base;
                     return Some((id, ObjKind::EptPt(id)));
                 }
                 OT_X86_IO_PAGE_TABLE => {
-                    let mut e = init_entry(ObjType::IoPageTable, base, 0, true);
-                    e.frame = base;
-                    let id = take_slot(e)?;
+                    if !crate::object::iopt_register(base) { return None; }
+                    let id = base;
                     return Some((id, ObjKind::IoPageTable(id)));
                 }
                 _ => {}
@@ -308,20 +297,12 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
         }
         ObjType::CNode => {
             // seL4 createObject(CNode): the cte_t array is the object's own
-            // untyped memory (base .. base + 2^(user_size + SlotBits)).
-            let mut e = init_entry(ObjType::CNode, base, 0, true);
-            e.mmio_len = user_size;
-            let id = take_slot(e)?;
-            let i = idx(id)?;
+            // untyped memory (base .. base + 2^(user_size + SlotBits)); the
+            // object id is that base address (no Entry-pool record).
             let mut t = crate::cap::CapTable::new();
-            if !t.init_in_place(base, user_size as u8) {
-                free_obj_slot(i);
-                return None;
-            }
-            if !crate::object::cnode_register(id, t) {
-                free_obj_slot(i);
-                return None;
-            }
+            if !t.init_in_place(base, user_size as u8) { return None; }
+            if !crate::object::cnode_register(base, t) { return None; }
+            let id = base;
             (ty, id, ObjKind::CNode(id))
         }
         ObjType::Tcb => {

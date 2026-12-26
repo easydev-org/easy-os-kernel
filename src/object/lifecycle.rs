@@ -177,6 +177,56 @@ pub fn destroy(id: u64) -> usize {
     let _bkl = crate::sync::BKL.lock();
     // Frame objects have no Entry-pool record: their id is the physical page
     // base and their size/device flag live in the kernel-global Frame table.
+    if crate::object::irq_clear_handler(id) {
+        // seL4 deletedIRQHandler: the IRQ line becomes free.
+        return crate::sched::revoke_object_everywhere(id);
+    }
+    if let Some((first, last)) = crate::object::ioport_unregister(id) {
+        #[cfg(target_arch = "x86_64")]
+        for k in 0..objs().len() {
+            if (*objs())[k].live && (*objs())[k].ty == ObjType::Vcpu {
+                let h = (*objs())[k].frame;
+                if h != 0 { let _ = crate::vmm::set_io_bitmap(h, first as u16, last as u16, true); }
+            }
+        }
+        crate::object::ioport_set_range(first, last, false);
+        return crate::sched::revoke_object_everywhere(id);
+    }
+    if crate::object::iospace_unregister(id) {
+        crate::vmm::iommu_destroy(id);
+        return crate::sched::revoke_object_everywhere(id);
+    }
+    if crate::object::iopt_unregister(id) {
+        unsafe { core::ptr::write_bytes(id as *mut u8, 0, 4096) };
+        return crate::sched::revoke_object_everywhere(id);
+    }
+    if let Some(kind) = crate::object::ept_unregister(id) {
+        if kind == crate::object::EptKind::Pml4 {
+            crate::vmm::ept_destroy_children(id);
+            // seL4 finaliseCap(EPT PML4): clear EPTP references on TCBs/VCPUs.
+            for k in 0..objs().len() {
+                if (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb {
+                    let tcb = crate::object::obj_id_at(k);
+                    if tcb_vcpu_ept(tcb) == id { tcb_set_vcpu_ept(tcb, 0); }
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            for k in 0..objs().len() {
+                if (*objs())[k].live && (*objs())[k].ty == ObjType::Vcpu {
+                    let h = (*objs())[k].frame;
+                    if h != 0 && crate::vmm::get_eptp(h) == Some(id) { crate::vmm::clear_eptp(h); }
+                }
+            }
+        } else {
+            unsafe { core::ptr::write_bytes(id as *mut u8, 0, 4096) };
+        }
+        return crate::sched::revoke_object_everywhere(id);
+    }
+    if crate::object::cnode_remove(id) {
+        // CNode object id is its CTE array base; removing the table drops the
+        // descriptor (and frees the CTE frames for kernel-created CNodes).
+        return crate::sched::revoke_object_everywhere(id);
+    }
     if crate::object::endpoint_unregister(id) {
         crate::sched::abort_endpoint_waiters(ep_queue_at(id));
         return crate::sched::revoke_object_everywhere(id);
@@ -221,16 +271,11 @@ pub fn destroy(id: u64) -> usize {
         if (*objs())[i].ty == ObjType::VSpace {
             crate::object::vspace_free_asid(id);
         }
-        let mut f = (*objs())[i].frame;
+        let f = (*objs())[i].frame;
         let t = (*objs())[i].ty;
         let rl = (*objs())[i].mmio_len;
         let fu = entry_from_untyped(&(*objs())[i]);
         let vr = if (*objs())[i].ty == ObjType::VSpace { (*objs())[i].frame } else { 0 };
-        if t == ObjType::CNode {
-            // The cte_t array lives in the CNode's untyped memory; the global
-            // CNode table holds only the descriptor (dropped here).
-            let _ = crate::object::cnode_remove(id);
-        }
         if t == ObjType::SchedContext {
             let bound = sc_state_mut(&mut (*objs())[i]).tcb;
             if bound > 0 && (bound as usize) < crate::sched::task_count() {
@@ -257,56 +302,6 @@ pub fn destroy(id: u64) -> usize {
                 // The scheduler slot pointed into this TCB object's memory;
                 // detach it before the object memory is released.
                 crate::sched::detach_task_slot(tid);
-            }
-        }
-        if t == ObjType::IosSpace {
-            let root = (*objs())[i].frame;
-            if root != 0 { crate::vmm::iommu_destroy(root); }
-            // seL4 finaliseCap(IOSpace): iommu_destroy already released the root
-            // (and lower tables) exactly once; do not free it again below.
-            f = 0;
-        }
-        if t == ObjType::IoPageTable {
-            // seL4 deleteIOPageTable detaches the mapping from the capability
-            // (finalise_cap) and clearMemory zeroes the table page, which is
-            // the object's untyped memory.
-            let page = (*objs())[i].frame;
-            if page != 0 { unsafe { core::ptr::write_bytes(page as *mut u8, 0, 4096) }; }
-        }
-        if t == ObjType::EptPml4 {
-            let root = (*objs())[i].frame;
-            // Free lower EPT tables allocated by the kernel, but not the PML4
-            // page itself: it is the EPT PML4 object's own untyped memory.
-            if root != 0 { crate::vmm::ept_destroy_children(root); (*objs())[i].frame = 0; }
-            // seL4 finaliseCap(EPT PML4): clear the EPTP reference from every
-            // VCPU/TCB that pointed at this EPT root before freeing it (A67/B11).
-            for k in 0..objs().len() {
-                if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb
-                    && tcb_vcpu_ept(crate::object::obj_id_at(k)) == id {
-                    tcb_set_vcpu_ept(crate::object::obj_id_at(k), 0);
-                }
-            }
-            // Also drop any VCPU whose EPTP was programmed to this root page.
-            #[cfg(target_arch = "x86_64")]
-            if root != 0 {
-                for k in 0..objs().len() {
-                    if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Vcpu {
-                        let h = (*objs())[k].frame;
-                        if h != 0 && crate::vmm::get_eptp(h) == Some(root) {
-                            crate::vmm::clear_eptp(h);
-                        }
-                    }
-                }
-            }
-        }
-        if t == ObjType::EptPdpt || t == ObjType::EptPd || t == ObjType::EptPt {
-            // seL4 finaliseCap: unmapEPTPageTable detaches the table from its
-            // parent EPT (capability-driven, done in finalise_cap) and clears
-            // its memory before the page is freed.
-            let root = (*objs())[i].frame;
-            if root != 0 {
-                unsafe { core::ptr::write_bytes(root as *mut u8, 0, 4096) };
-                (*objs())[i].frame = 0;
             }
         }
         if t == ObjType::Vcpu {
@@ -345,26 +340,6 @@ pub fn destroy(id: u64) -> usize {
                 let tk = crate::sched::task_mut(t);
                 if tk.vcpu_obj == id { tk.vcpu_obj = 0; }
             }
-        }
-        if t == ObjType::IoPort {
-            // seL4 Arch_finaliseCap(io_port) + Arch_postCapDeletion: remove any
-            // guest passthrough for this port range (set the trap bits again on
-            // every VCPU that may have enabled it) and return the range to the
-            // global allocation bitmap.
-            let (first, last) = ((*objs())[i].frame, (*objs())[i].mmio_len);
-            #[cfg(target_arch = "x86_64")]
-            for k in 0..objs().len() {
-                if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Vcpu {
-                    let h = (*objs())[k].frame;
-                    if h != 0 { let _ = crate::vmm::set_io_bitmap(h, first as u16, last as u16, true); }
-                }
-            }
-            crate::object::ioport_set_range(first, last, false);
-        }
-        if t == ObjType::IrqHandler {
-            // seL4 deletedIRQHandler: clear the kernel-global IRQ state (line
-            // free, notification unbound) when the handler is finalised.
-            crate::object::irq_clear_handler(id);
         }
         if t == ObjType::Notification {
             // seL4 finaliseCap(notification) -> schedContextMaybeUnbindNtfn.

@@ -229,8 +229,10 @@ pub fn irq_handler_for(irq: u8) -> Option<u64> {
 }
 
 pub fn create_irq_handler(irq: u8) -> Option<u64> {
-    if irq_is_active(irq) { return None; }
-    let id = create(ObjType::IrqHandler)?;
+    if irq == 0 || irq_is_active(irq) { return None; }
+    // seL4 irq_handler_cap names the IRQ line itself (no separate object);
+    // the line doubles as the handler object id (irq 0 is irqInvalid).
+    let id = irq as u64;
     let st = irq_state_mut(irq);
     st.irq = irq;
     st.active = true;
@@ -328,12 +330,13 @@ pub fn irq_handler_msi(id: u64) -> Option<(u8, u8, u8, u8)> {
 
 /// seL4 `deletedIRQHandler`: clear the kernel-global IRQ state when the
 /// handler object is destroyed (line becomes free, notification unbound).
-pub fn irq_clear_handler(id: u64) {
+pub fn irq_clear_handler(id: u64) -> bool {
     let irq = irq_of_handler(id);
-    if irq == IRQ_NONE { return; }
+    if irq == IRQ_NONE { return false; }
     let st = irq_state_mut(irq);
     st.handler_obj = 0;
     st.notif = 0;
     st.active = false;
     st.ioapic = 255; st.pin = 255;
+    true
 }

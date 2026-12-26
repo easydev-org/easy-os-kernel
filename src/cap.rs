@@ -1036,6 +1036,10 @@ pub struct CapTable {
 impl CapTable {
     pub const fn new() -> Self { CapTable { ctes: core::ptr::null_mut(), bits: 0, owned: false } }
 
+    /// Base address of the CTE array (the CNode object id).
+    #[inline]
+    pub fn base(&self) -> u64 { self.ctes as u64 }
+
     /// seL4 `createObject(CNode)`: the cte_t array is the object's untyped
     /// memory (`base .. base + 2^(bits+SlotBits)`), already zeroed.
     pub fn init_in_place(&mut self, base: u64, bits: u8) -> bool {

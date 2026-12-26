@@ -560,6 +560,125 @@ pub(crate) fn entry_from_untyped(e: &Entry) -> bool {
     }
 }
 
+// ---- Kernel-global EPT / I/O page-table / I/O-port / IOSpace registries ----
+// These object kinds are 4 KiB table pages or small metadata records; their
+// object id is the page address (or a tagged registry id) and no Entry-pool
+// record is allocated.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EptKind { Pml4, Pdpt, Pd, Pt }
+
+#[derive(Clone, Copy)]
+struct EptReg { pa: u64, kind: EptKind }
+static EPTS: SyncCell<Option<alloc::vec::Vec<EptReg>>> = SyncCell::new(None);
+fn epts() -> &'static mut alloc::vec::Vec<EptReg> {
+    unsafe {
+        if (*EPTS.get()).is_none() { *EPTS.get() = Some(alloc::vec::Vec::new()); }
+        (*EPTS.get()).as_mut().unwrap()
+    }
+}
+pub fn ept_register(pa: u64, kind: EptKind) -> bool {
+    if pa == 0 { return false; }
+    let v = epts();
+    for r in v.iter_mut() {
+        if r.pa == pa { r.kind = kind; return true; }
+    }
+    if v.try_reserve(1).is_err() { return false; }
+    v.push(EptReg { pa, kind });
+    true
+}
+pub fn ept_unregister(pa: u64) -> Option<EptKind> {
+    let v = epts();
+    if let Some(pos) = v.iter().position(|r| r.pa == pa) {
+        return Some(v.swap_remove(pos).kind);
+    }
+    None
+}
+pub fn ept_kind_of(pa: u64) -> Option<EptKind> {
+    epts().iter().find(|r| r.pa == pa).map(|r| r.kind)
+}
+pub fn ept_for_each(mut f: impl FnMut(u64, EptKind)) {
+    for r in epts().iter() { f(r.pa, r.kind); }
+}
+pub fn ept_table_is_object_raw(pa: u64) -> bool {
+    matches!(ept_kind_of(pa), Some(EptKind::Pdpt) | Some(EptKind::Pd) | Some(EptKind::Pt))
+}
+
+static IOPTS: SyncCell<Option<alloc::vec::Vec<u64>>> = SyncCell::new(None);
+fn iopts() -> &'static mut alloc::vec::Vec<u64> {
+    unsafe {
+        if (*IOPTS.get()).is_none() { *IOPTS.get() = Some(alloc::vec::Vec::new()); }
+        (*IOPTS.get()).as_mut().unwrap()
+    }
+}
+pub fn iopt_register(pa: u64) -> bool {
+    if pa == 0 { return false; }
+    let v = iopts();
+    if v.contains(&pa) { return true; }
+    if v.try_reserve(1).is_err() { return false; }
+    v.push(pa);
+    true
+}
+pub fn iopt_unregister(pa: u64) -> bool {
+    let v = iopts();
+    if let Some(pos) = v.iter().position(|&p| p == pa) { v.swap_remove(pos); return true; }
+    false
+}
+pub fn iopt_is_live(pa: u64) -> bool { iopts().contains(&pa) }
+
+struct IoportReg { id: u64, first: u64, last: u64 }
+static IOPORT_REGS: SyncCell<Option<alloc::vec::Vec<IoportReg>>> = SyncCell::new(None);
+static IOPORT_NEXT: SyncCell<u64> = SyncCell::new(0x8000_0000_0000_0000);
+fn ioport_regs() -> &'static mut alloc::vec::Vec<IoportReg> {
+    unsafe {
+        if (*IOPORT_REGS.get()).is_none() { *IOPORT_REGS.get() = Some(alloc::vec::Vec::new()); }
+        (*IOPORT_REGS.get()).as_mut().unwrap()
+    }
+}
+/// Register an I/O port range object and return its tagged id.
+pub fn ioport_register(first: u64, last: u64) -> Option<u64> {
+    if first > last || last > 0xffff { return None; }
+    let v = ioport_regs();
+    if v.try_reserve(1).is_err() { return None; }
+    let id = unsafe { *IOPORT_NEXT.get() };
+    unsafe { *IOPORT_NEXT.get() = id.wrapping_add(1); }
+    v.push(IoportReg { id, first, last });
+    Some(id)
+}
+pub fn ioport_unregister(id: u64) -> Option<(u64, u64)> {
+    let v = ioport_regs();
+    if let Some(pos) = v.iter().position(|r| r.id == id) {
+        let r = v.swap_remove(pos);
+        return Some((r.first, r.last));
+    }
+    None
+}
+pub fn ioport_lookup(id: u64) -> Option<(u64, u64)> {
+    ioport_regs().iter().find(|r| r.id == id).map(|r| (r.first, r.last))
+}
+
+static IOSPACES: SyncCell<Option<alloc::vec::Vec<u64>>> = SyncCell::new(None);
+fn iospaces() -> &'static mut alloc::vec::Vec<u64> {
+    unsafe {
+        if (*IOSPACES.get()).is_none() { *IOSPACES.get() = Some(alloc::vec::Vec::new()); }
+        (*IOSPACES.get()).as_mut().unwrap()
+    }
+}
+pub fn iospace_register(root: u64) -> bool {
+    if root == 0 { return false; }
+    let v = iospaces();
+    if v.contains(&root) { return true; }
+    if v.try_reserve(1).is_err() { return false; }
+    v.push(root);
+    true
+}
+pub fn iospace_unregister(root: u64) -> bool {
+    let v = iospaces();
+    if let Some(pos) = v.iter().position(|&p| p == root) { v.swap_remove(pos); return true; }
+    false
+}
+pub fn iospace_is_live(root: u64) -> bool { iospaces().contains(&root) }
+
 // ---- Global CNode table (seL4: a CNode object's cte_t array lives in the
 // CNode's own untyped memory; the small descriptor needed to address it is
 // kept in a kernel-global table keyed by CNode object id, not in `Entry`) ----
@@ -685,16 +804,20 @@ pub fn cnode_remove(id: u64) -> bool {
     false
 }
 
-/// CNode capability table by object id.
+/// CNode capability table by object id (CNode id = CTE array base).
 pub fn cnode_table(id: u64) -> Option<&'static mut crate::cap::CapTable> {
-    let i = idx(id)?;
-    if !(*objs())[i].live || (*objs())[i].ty != ObjType::CNode { return None; }
     let ci = cnode_index_of(id)?;
     let ptr = cnodes()[ci].table;
     if ptr.is_null() { return None; }
     let t = unsafe { &mut *ptr };
     if t.capacity() == 0 { return None; }
     Some(t)
+}
+
+/// CNode radix (bits) by object id.
+#[inline]
+pub fn cnode_radix(id: u64) -> Option<u8> {
+    cnode_table(id).map(|t| t.bits)
 }
 
 /// Iterate every registered CNode capability table.
@@ -731,19 +854,15 @@ pub(crate) fn place_object_entry(i: usize, e: Entry, ptr: u64) -> bool {
 }
 
 /// Object directory: maps object pointers (Entry addresses) to directory
-/// slots. The Entry bookkeeping record itself lives in the object's own
-/// untyped memory for TCB objects (seL4 `tcb_t` carries its own embedded
-/// CNode slots and state inside the object) and in a kernel-untyped Entry
-/// pool for the remaining object types. `entry_map` is an open-addressing
-/// hash set from Entry address to slot index (stale entries are validated
-/// against `slots[]`), giving O(1) pointer -> slot resolution.
+/// slots. Every live object's Entry record lives in the object's own untyped
+/// memory (TCB/VSpace/VCPU/Notification/SchedContext); the directory only
+/// holds the pointer vector plus an open-addressing hash from Entry address
+/// to slot index (stale entries are validated against `slots[]`). There is
+/// no kernel Entry pool.
 pub(crate) struct ObjTable {
-    /// Entry pointer per directory slot (or a dead-slot sentinel once freed).
+    /// Entry pointer per directory slot (or the shared dead sentinel once freed).
     slots: alloc::vec::Vec<*mut Entry>,
-    /// Kernel-untyped pool backing the entries of non-TCB objects.
-    pool: *mut Entry,
-    pool_cap: usize,
-    /// Open-addressing set: `((addr >> 6) << 17) | (slot << 1) | 1`, 0 empty.
+    /// Open-addressing set: slot+1 indexed by `Entry address >> 3`.
     entry_map: alloc::vec::Vec<u64>,
     map_used: usize,
     /// Shared dead sentinel for freed slots.
@@ -753,26 +872,8 @@ pub(crate) struct ObjTable {
 
 impl ObjTable {
     const fn new() -> Self {
-        ObjTable { slots: alloc::vec::Vec::new(), pool: core::ptr::null_mut(), pool_cap: 0,
+        ObjTable { slots: alloc::vec::Vec::new(),
             entry_map: alloc::vec::Vec::new(), map_used: 0, dead: DEAD, len: 0 }
-    }
-
-    /// Allocate the Entry pool: `cap` slots in contiguous kernel untyped
-    /// memory (4 KiB-granular PMM reserve).
-    pub(crate) fn init_region(&mut self, cap: usize) -> bool {
-        if !self.pool.is_null() { return true; }
-        if cap == 0 { return false; }
-        let bytes = cap * core::mem::size_of::<Entry>();
-        let frames = (bytes + crate::pmm::FRAME_SIZE - 1) / crate::pmm::FRAME_SIZE;
-        let base = match crate::pmm::alloc_contiguous(frames) { Some(b) => b, None => return false };
-        let p = base as *mut Entry;
-        unsafe {
-            for i in 0..cap { core::ptr::write(p.add(i), DEAD); }
-        }
-        self.pool = p;
-        self.pool_cap = cap;
-        self.len = 0;
-        true
     }
 
     #[allow(dead_code)]
@@ -780,7 +881,7 @@ impl ObjTable {
     #[inline]
     pub(crate) fn len(&self) -> usize { self.len }
     #[inline]
-    pub(crate) fn cap(&self) -> usize { self.pool_cap }
+    pub(crate) fn cap(&self) -> usize { self.len }
 
     #[inline]
     fn map_hash(key: u64, cap: usize) -> usize {
@@ -842,16 +943,13 @@ impl ObjTable {
         }
     }
 
-    /// Grow the directory by one slot (backed by the next pool entry).
+    /// Grow the directory by one empty slot (no Entry pool: the slot stays
+    /// pointed at the shared dead sentinel until an object places its Entry).
     fn grow_one(&mut self) -> bool {
-        if self.pool.is_null() || self.len >= self.pool_cap { return false; }
-        let i = self.len;
-        let p = unsafe { self.pool.add(i) };
-        unsafe { core::ptr::write(p, DEAD); }
         if self.slots.try_reserve(1).is_err() { return false; }
-        self.slots.push(p);
+        let dead = &mut self.dead as *mut Entry;
+        self.slots.push(dead);
         self.len += 1;
-        if !self.map_insert(p as u64, i) { return false; }
         true
     }
 
@@ -884,22 +982,14 @@ impl core::ops::IndexMut<usize> for ObjTable {
 
 pub(crate) static OBJS: SyncCell<Option<ObjTable>> = SyncCell::new(None);
 
-/// Boot-time Entry region capacity: sized from RAM (~1 slot per 64 KiB,
-/// clamped to 8192..65536). Entry is ~280 B, so 8192 slots = ~2.2 MiB of the
-/// kernel reserve (RAM-scaled reserve is 32..256 MiB).
-pub fn entry_region_capacity() -> usize {
-    let frames = (crate::pmm::ram_top() / crate::pmm::FRAME_SIZE as u64) as usize;
-    (frames / 16).max(8192).min(65536)
-}
-
-/// Allocate the Entry bookkeeping region from kernel untyped memory (PMM
-/// reserve) once at boot, before any object is created.
+/// Initialise the object directory (no Entry pool: every live object's Entry
+/// lives in its own untyped memory; the directory is just the slot pointer
+/// vector + hash map).
 pub fn init_object_table() -> bool {
-    let cap = entry_region_capacity();
     unsafe {
         if (*OBJS.get()).is_none() { *OBJS.get() = Some(ObjTable::new()); }
-        (*OBJS.get()).as_mut().unwrap().init_region(cap)
     }
+    true
 }
 
 #[inline]
@@ -908,9 +998,7 @@ pub(crate) fn objs() -> &'static mut ObjTable {
         if (*OBJS.get()).is_none() {
             *OBJS.get() = Some(ObjTable::new());
         }
-        let t = (*OBJS.get()).as_mut().unwrap();
-        if t.pool.is_null() { let _ = t.init_region(entry_region_capacity()); }
-        t
+        (*OBJS.get()).as_mut().unwrap()
     }
 }
 
@@ -926,13 +1014,11 @@ pub(crate) fn alloc_obj_slot() -> Option<usize> {
     loop {
         for i in FreeObjSlots::new() {
             if !(*objs())[i].live {
-                // Re-arm the slot with its pool entry (a previous owner may
-                // have been a TCB whose embedded Entry was released).
+                // The slot is empty; the caller places the object's in-memory
+                // Entry via `place_object_entry` (no pool record).
                 let v = objs();
-                let p = unsafe { v.pool.add(i) };
-                unsafe { core::ptr::write(p, DEAD); }
-                v.slots[i] = p;
-                if !v.map_insert(p as u64, i) { return None; }
+                let dead = &mut v.dead as *mut Entry;
+                v.slots[i] = dead;
                 return Some(i);
             }
         }
@@ -1007,14 +1093,6 @@ fn new_entry(ty: ObjType) -> Entry {
     e
 }
 
-fn alloc_slot(ty: ObjType, mut init: impl FnMut(&mut Entry)) -> Option<u64> {
-    let i = alloc_obj_slot()?;
-    let mut e = new_entry(ty);
-    init(&mut e);
-    (*objs())[i] = e;
-    Some(obj_id_at(i))
-}
-
 /// True when a PageTable Entry is a borrowed VSpace table page (level byte
 /// carries the 0x100 borrowed flag).
 #[inline]
@@ -1054,21 +1132,24 @@ pub fn create(ty: ObjType) -> Option<u64> {
             }
             Some(obj_id_at(i))
         }
-        ObjType::Reply | ObjType::IrqHandler | ObjType::IrqControl | ObjType::AsidPool => {
-            alloc_slot(ty, |_| {})
-        }
         ObjType::SchedContext => {
             // Kernel-created SchedContext (boot init SC): give it an object page
             // from the kernel metadata pool so its core + refill queue live in
             // object memory like retyped SCs (seL4 boot creates it from untyped).
+            // Its bookkeeping Entry record lives in the last 24 bytes of the page.
             let page = pmm::alloc_meta_contiguous(1)?;
-            let id = alloc_slot(ObjType::SchedContext, |e| {
-                e.frame = page;
-                e.mmio_len = pmm::FRAME_SIZE as u64;
-            });
-            if id.is_none() { pmm::free_frame(page); return None; }
+            let i = alloc_obj_slot()?;
+            let mut e = new_entry(ObjType::SchedContext);
+            e.frame = page;
+            e.mmio_len = pmm::FRAME_SIZE as u64;
             crate::object::init_sched_context_memory(page, 12);
-            id
+            let ep = page + pmm::FRAME_SIZE as u64 - ENTRY_BYTES as u64;
+            if !place_object_entry(i, e, ep) {
+                free_obj_slot(i);
+                pmm::free_meta_or_frame(page);
+                return None;
+            }
+            Some(obj_id_at(i))
         }
         ObjType::PageTable => {
             let frame = crate::pagetable::alloc_table_frame()?;
@@ -1076,16 +1157,13 @@ pub fn create(ty: ObjType) -> Option<u64> {
             Some(frame)
         }
         ObjType::CNode => {
-            let id = alloc_slot(ObjType::CNode, |e| { e.mmio_len = crate::abi::ROOT_CNODE_SIZE_BITS as u64; })?;
+            // seL4 createObject(CNode): the CTE array is the CNode object; its
+            // id is the CTE array base address (registered in the global CNode
+            // table; no Entry-pool record).
             let mut t = crate::cap::CapTable::new();
-            if !t.init(crate::abi::ROOT_CNODE_SIZE_BITS as u8) {
-                free_obj_slot(idx(id)?);
-                return None;
-            }
-            if !cnode_register(id, t) {
-                free_obj_slot(idx(id)?);
-                return None;
-            }
+            if !t.init(crate::abi::ROOT_CNODE_SIZE_BITS as u8) { return None; }
+            let id = t.base();
+            if id == 0 || !cnode_register(id, t) { return None; }
             Some(id)
         }
         ObjType::Tcb => {
@@ -1109,8 +1187,10 @@ pub fn create(ty: ObjType) -> Option<u64> {
             crate::object::init_tcb_object_memory(base);
             Some(obj_id_at(i))
         }
-        ObjType::Endpoint => alloc_slot(ObjType::Endpoint, |_| {}),
-        _ => create_full(ty, 0, 0),
+        // Reply / IrqHandler / IoPort / IosSpace / EPT / IoPageTable / AsidPool
+        // are created from untyped memory or their kernel-global registries,
+        // not through the generic Entry-backed `create`.
+        _ => None,
     }
 }
 
@@ -1155,12 +1235,9 @@ pub(crate) static BOOT_UNTYPED_OFF: SyncCell<u64> = SyncCell::new(0);
 pub(crate) static BOOT_UNTYPED_LEN: AtomicU64 = AtomicU64::new(0);
 
 
-/// Create an object of `ty` with a preallocated MMIO base/len (used by the
-/// root task's device/IO-space plumbing).
-pub fn create_full(ty: ObjType, _mmio_base: u64, _mmio_len: u64) -> Option<u64> {
-    let _bkl = crate::sync::BKL.lock();
-    alloc_slot(ty, |_| {})
-}
+/// Create an object of `ty` with a preallocated MMIO base/len (legacy helper;
+/// object kinds without an Entry-backed representation return None).
+pub fn create_full(_ty: ObjType, _mmio_base: u64, _mmio_len: u64) -> Option<u64> { None }
 
 /// seL4 `endpoint_t`: an endpoint's send/receive wait queues live in the
 /// endpoint object's own untyped memory at the object base (16 bytes, zeroed
@@ -1335,6 +1412,12 @@ pub fn object_extent(id: u64) -> Option<(u64, u64)> {
     if let Some((base, size, _)) = frame_lookup(id) { return Some((base, size)); }
     if pagetable_is_live(id) { return Some((id, 4096)); }
     if asid_pool_is_live(id) { return Some((id, 1u64 << crate::abi::ASID_POOL_BITS)); }
+    if let Some(r) = cnode_radix(id) {
+        return Some((id, 1u64 << (r as u32 + crate::abi::SLOT_BITS)));
+    }
+    if ept_kind_of(id).is_some() || iopt_is_live(id) || iospace_is_live(id) {
+        return Some((id, 4096));
+    }
     let i = idx(id)?;
     let e = &(*objs())[i];
     if !e.live { return None; }

@@ -965,14 +965,6 @@ pub fn create_asid_pool_from_untyped(base_asid: u64, phys: u64) -> Option<u64> {
     Some(phys)
 }
 
-fn take_slot_obj(ty: ObjType) -> Option<u64> {
-    let i = alloc_obj_slot()?;
-    let mut e = DEAD;
-    e.live = true; e.ty = ty;
-    (*objs())[i] = e;
-    Some(crate::object::obj_id_at(i))
-}
-
 /// Find the first free ASID pool table slot (seL4 `x86KSASIDTable[i] == NULL`).
 /// A pool occupies its base index `base` in the ASID table (NUM_ASID_POOLS_BITS
 /// entries). The root task's initial pool is registered at base 0 by boot.
@@ -1223,13 +1215,7 @@ pub fn ioport_operation_allowed(id: u64, start: u64, size: u64) -> bool {
 }
 
 pub fn create_ioport(first: u64, last: u64) -> Option<u64> {
-    let id = take_slot_obj(ObjType::IrqHandler)?;
-    if let Some(i) = idx(id) {
-        (*objs())[i].ty = ObjType::IoPort;
-        (*objs())[i].frame = first;
-        (*objs())[i].mmio_len = last;
-    }
-    Some(id)
+    crate::object::ioport_register(first, last)
 }
 
 /// seL4 VCPU_SetTCB: the bound TCB pointer lives in the VCPU object's own
@@ -1257,12 +1243,7 @@ pub fn vcpu_tcb(vcpu_id: u64) -> u64 {
 
 /// Phys address of an EPT PML4 object page (seL4 cap_ept_pml4_cap base ptr).
 pub fn ept_pml4_pa(id: u64) -> Option<u64> {
-    match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::EptPml4 && (*objs())[i].frame != 0 => {
-            Some((*objs())[i].frame)
-        }
-        _ => None,
-    }
+    if crate::object::ept_kind_of(id) == Some(crate::object::EptKind::Pml4) { Some(id) } else { None }
 }
 
 /// Phys address of a VCPU object's bound TCB? helper for task lookup.
@@ -1293,34 +1274,19 @@ pub fn vcpu_vmwrite(vcpu_id: u64, field: u64, val: u64) -> bool {
 
 /// I/O port capability range (first, last).
 pub fn ioport_range(id: u64) -> Option<(u64, u64)> {
-    match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IoPort => {
-            Some(((*objs())[i].frame, (*objs())[i].mmio_len))
-        }
-        _ => None,
-    }
+    crate::object::ioport_lookup(id)
 }
 
 /// Create an IOSpace object (seL4 master_iospace_cap / IOMMU DMA domain): the
 /// backing I/O page-table root is allocated by the arch IOMMU module.
 pub fn create_iospace() -> Option<u64> {
     let root = crate::vmm::iommu_create()?;
-    let id = take_slot_obj(ObjType::IosSpace)?;
-    if let Some(i) = idx(id) {
-        (*objs())[i].frame = root;
-        (*objs())[i].mmio_len = 4096;
-    }
-    Some(id)
+    if !crate::object::iospace_register(root) { return None; }
+    Some(root)
 }
 
 pub fn iospace_root(id: u64) -> Option<u64> {
-    match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IosSpace => {
-            let r = (*objs())[i].frame;
-            if r != 0 { Some(r) } else { None }
-        }
-        _ => None,
-    }
+    if crate::object::iospace_is_live(id) { Some(id) } else { None }
 }
 
 /// seL4 `lookup_vtd_context_slot`: IOSpace caps carry the PCI request id in
@@ -1340,27 +1306,11 @@ pub fn iospace_unmap(root: u64, iova: u64) -> bool {
 
 /// True when `pa` is the backing page of a live explicit EPT table object.
 pub fn ept_table_is_object(pa: u64) -> bool {
-    if pa == 0 { return false; }
-    for i in 0..objs().len() {
-        let e = &(*objs())[i];
-        if e.live && (e.ty == ObjType::EptPdpt || e.ty == ObjType::EptPd || e.ty == ObjType::EptPt)
-            && e.frame == pa {
-            return true;
-        }
-    }
-    false
+    crate::object::ept_table_is_object_raw(pa)
 }
 
 pub fn ept_table_pa(id: u64) -> Option<u64> {
-    match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::EptPml4
-            || ((*objs())[i].live && ((*objs())[i].ty == ObjType::EptPdpt
-                || (*objs())[i].ty == ObjType::EptPd || (*objs())[i].ty == ObjType::EptPt)) => {
-            let f = (*objs())[i].frame;
-            if f != 0 { Some(f) } else { None }
-        }
-        _ => None,
-    }
+    if crate::object::ept_kind_of(id).is_some() { Some(id) } else { None }
 }
 
 /// Clear pending IPC state on an unbound TCB (seL4 suspend/cancelIPC).
@@ -1475,18 +1425,15 @@ pub fn mapped_vs_id(cap: &crate::cap::Cap) -> u64 {
 /// findEPTForASID: walk the ASID map asid_map_ept -> ept_root).
 pub fn ept_pml4_by_asid(asid: u64) -> u64 {
     if asid == 0 { return 0; }
-    // Prefer the ASID map (seL4 findEPTForASID).
-    for i in 0..objs().len() {
-        let e = &(*objs())[i];
-        if e.live && e.ty == ObjType::EptPml4
-            && crate::object::vspace::root_meta_get(e.frame, crate::object::vspace::VS_META_ASID) == asid
+    let mut found = 0u64;
+    crate::object::ept_for_each(|pa, kind| {
+        if found == 0 && kind == crate::object::EptKind::Pml4
+            && crate::object::vspace::root_meta_get(pa, crate::object::vspace::VS_META_ASID) == asid
         {
-            return crate::object::obj_id_at(i);
+            found = pa;
         }
-    }
-    // Compatibility: easyos permits an EPT cap that was never ASID-assigned
-    // (its 16-bit payload carries the EPT PML4 object id low bits).
-    0
+    });
+    found
 }
 
 /// Resolve an EPT cap payload value to the EPT PML4 object id: first as an
@@ -1495,21 +1442,18 @@ pub fn ept_pml4_by_asid(asid: u64) -> u64 {
 pub fn ept_pml4_by_ref(v: u64) -> u64 {
     let by_asid = ept_pml4_by_asid(v);
     if by_asid != 0 { return by_asid; }
-    for i in 0..objs().len() {
-        let e = &(*objs())[i];
-        if e.live && e.ty == ObjType::EptPml4 && (crate::object::obj_id_at(i)) & 0xffff == v & 0xffff {
-            return crate::object::obj_id_at(i);
+    let mut found = 0u64;
+    crate::object::ept_for_each(|pa, kind| {
+        if found == 0 && kind == crate::object::EptKind::Pml4 && (pa & 0xffff) == (v & 0xffff) {
+            found = pa;
         }
-    }
-    0
+    });
+    found
 }
 
 /// Assign the ASID to an EPT PML4 object (performASIDPoolInvocation for EPT).
 pub fn ept_set_asid(id: u64, asid: u64) {
-    if let Some(i) = idx(id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::EptPml4 {
-            let root = (*objs())[i].frame;
-            crate::object::vspace::root_meta_set(root, crate::object::vspace::VS_META_ASID, asid);
-        }
+    if crate::object::ept_kind_of(id) == Some(crate::object::EptKind::Pml4) {
+        crate::object::vspace::root_meta_set(id, crate::object::vspace::VS_META_ASID, asid);
     }
 }

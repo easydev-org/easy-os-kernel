@@ -105,13 +105,7 @@ pub fn pagetable_object_by_pa(pa: u64, level: u64) -> Option<u64> {
 
 /// Backing page physical address of an IOPageTable object.
 pub fn iopt_pa(id: u64) -> Option<u64> {
-    match idx(id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::IoPageTable => {
-            let f = (*objs())[i].frame;
-            if f != 0 { Some(f) } else { None }
-        }
-        _ => None,
-    }
+    if crate::object::iopt_is_live(id) { Some(id) } else { None }
 }
 
 pub fn vcpu_read_reg(id: u64, field: u64) -> Option<u64> {
