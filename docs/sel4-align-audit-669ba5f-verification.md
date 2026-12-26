@@ -1449,3 +1449,32 @@ Call+ReplyRecv ~10.2-10.4 us/op, eventfd ~427-445 ns/op; base-linux
 Verified at `0b756687`: ktest x86_64 KVM 580/0, aarch64 TCG 473/0, riscv64 TCG
 471/0; coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
 `abi_check.py` `ABI_CHECK_PASS`.
+
+## Update: x86_64 sysretq return fastpath (2026-12-26, 5cd8e4bc)
+
+- `syscall_entry` now stores `error = -1` in the saved TrapFrame (seL4's
+  syscall-entry marker). `return_to_user` returns via `enter_user_frame_sysret`
+  (`sysretq` restoring RIP/RFLAGS/RSP from the TCB frame) when the frame came
+  from `syscall`, RIP is canonical, TF is clear and CS/SS are the standard
+  user selectors; otherwise it keeps the iretq path.
+- `lazy_fpu_restore` tracks per-core CR0.TS (`FPU_TS`) and, matching seL4
+  `disableFpu`, leaves `ksCurFPUOwner` unchanged when disabling the FPU
+  (avoids repeated CR0 writes and redundant xsave/xrstor on fpuDisabled
+  switches).
+- Cached task-table (ptr,len) atomics for `task()`/`task_count()`; cached CNode
+  CapTable pointer per Task (validated on lookup, cleared in `cnode_remove`);
+  per-core cached (vspace root, tlb gen) so same-vspace syscall returns skip
+  PCID/gen/CR3 recomputation; `fastpath_call`/`fastpath_reply_recv` run before
+  generic Args decoding; single `fastpath_can_pick` scan.
+
+Measured (KVM pod, `-c 0,2,4,6`, shared host load ~23 so single-pair runs vary;
+min/median of repeated runs): easyos single pair ~1536-2250 cycles/op (was
+~1900-2400 before this change; A/B same-window old ~3200-3400 vs new
+~2200-2500 when the host was heavily loaded). seL4 single-core Call/ReplyRecv
+692/585 cycles/op (sum ~1277); easyos is now within ~1.2-1.7x of seL4 single
+core for a full round-trip. Multi-core (prior window) 1929/2041/2286 vs
+seL4-SMP4 2428/3045/5686.
+
+Verified at `5cd8e4bc`: ktest x86_64 KVM 580/0, aarch64 TCG 473/0, riscv64 TCG
+471/0; coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
+`abi_check.py` `ABI_CHECK_PASS`.
