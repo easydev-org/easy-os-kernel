@@ -168,6 +168,23 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
   loads the VMCS before reading (seL4 `invokeReadVMCS` requires a loaded
   VMCS, with the four cached fields read from the Vcpu shadow).
 
+### Residual audit items (closure status)
+All code-level items of the audit fix-plan are closed; the per-item matrix
+(commit / code location for A5-A70, B17-B26) lives in the
+`sel4-ref-audit` branch verification log. The only remaining entries are
+boundaries, not open code work:
+- **VT-d real-hardware validation (A61)**: environment-blocked (no DMAR
+  machine here; QEMU has no DMAR path). DMAR parsing, `platform_attach_at`,
+  IOSpace and IO page-table objects are implemented and covered by the
+  non-DMAR QEMU path (`numIOPTLevels = 0`).
+- **riscv virtualization**: design boundary (seL4 riscv has no VCPU object;
+  `stage2`/`vmm` are internal mechanisms with no ring-3 path).
+- **Kernel boot mappings (X1-5/X1-6)**: platform boundary (`map_page_alloc` is
+  used for kernel image/BootInfo/IPC buffer/device MMIO, as seL4 builds kernel
+  mappings at boot; every user-visible mapping/PageTable is untyped + explicit).
+- **Scheduler tid -> TCB vector**: a tid index (seL4 TCB pointer lookups), not
+  an object directory; object identity/metadata live in the in-object `Entry`.
+
 ### Remaining known defects (to align with seL4)
 - Explicit PageTable model implemented on all three architectures: ring-3
   `Page_Map` never allocates intermediate tables and returns `FailedLookup`
