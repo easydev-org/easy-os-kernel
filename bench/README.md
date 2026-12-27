@@ -85,7 +85,10 @@ return fastpath (frame.error == -1 marker, canonical RIP/TF/CS/SS check) and
 lazy FPU CR0.TS tracking, which is faster than seL4-SMP4 at every pair count
 (median ~1.9-2.5x at 3 pairs). The mcbench
 topology matches sel4bench's IPC params (client FPU enabled, server TCB
-`fpuDisabled`). The remaining single-pair gap vs seL4 single-core (~690/580
+`fpuDisabled`); the server is passive (its SC is unbound after it blocks in
+Wait, like sel4bench `api_sc_unbind_object`), so each Call donates the
+client's SC and links it to the reply object (seL4 `reply_push` /
+`replySC` semantics). The remaining single-pair gap vs seL4 single-core (~690/580
 cycles) is mostly easyos's generic trap return path (iretq + full GPR reload,
 scheduler bookkeeping) versus seL4's hand-written assembly fastpath; the
 fastpath hit rate is ~99.8% (20000/20000 Call and ReplyRecv per pair in a
