@@ -888,6 +888,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! { panic_default(info) }
 macro_rules! easy_entry {
     ($real:ident) => {
         #[cfg(target_os = "linux")]
+        #[allow(unsafe_code)]
         core::arch::global_asm!(
             ".global _start",
             "_start:",
@@ -919,6 +920,7 @@ macro_rules! easy_entry {
             "ebreak",
         );
         #[cfg(target_os = "linux")]
+        #[allow(unsafe_code)]
         #[export_name = "__easy_program_main"]
         pub extern "C" fn __easy_program_main_shim() -> ! {
             unsafe {
@@ -927,6 +929,7 @@ macro_rules! easy_entry {
             $real()
         }
         #[cfg(not(target_os = "linux"))]
+        #[allow(unsafe_code)]
         #[export_name = "_start"]
         pub extern "C" fn __easy_program_start_shim(bootinfo: u64) -> ! {
             unsafe { $crate::init_bootinfo(bootinfo); }
@@ -934,6 +937,14 @@ macro_rules! easy_entry {
         }
     };
 }
+
+/// Safe, typed capability / RAII facade over the raw seL4 ABI.
+///
+/// Downstream service crates can `#![deny(unsafe_code)]` and use this module
+/// (plus `easy-svc` / `easy-alloc`) without touching raw capability slots,
+/// IPC buffer words or `unsafe fn`s. The raw functions above stay available
+/// for foundational crates (easy-svc, easy-alloc, drivers).
+pub mod safe;
 
 #[cfg(not(target_os = "linux"))]
 pub mod baremetal;
