@@ -1698,3 +1698,21 @@ from TCB state 826 -> 818 median (noise). Single pair ~776-862 cycles/op,
 Verified: ktest x86_64 582/0, aarch64 473/0, riscv64 471/0; coreland
 QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`; `abi_check.py`
 `ABI_CHECK_PASS`.
+
+## Update: fastpath task-table lookup (2026-12-27, 7534fc9a)
+
+- `task_fast` / `task_mut_fast` for tids already validated by `valid_tid`
+  (single TASKS_PTR load, no len/null checks).
+- `task()` reordered so the common case is one TASKS_LEN load + one
+  TASKS_PTR load; EMPTY_TASK/tasks_vec fallbacks moved out of the hot path.
+- `fastpath_call` / `fastpath_reply_recv` use the validated-tid accessors for
+  dest/caller after their tid checks.
+- Tried `#[inline(never)]` on fastpath_call/reply_recv: much slower (847 ->
+  2003 median), reverted; both stay inlined into `fastpath_try`.
+
+A/B (12 rounds): median 817 -> 757 cycles/op, min 749. Post-commit 6 runs:
+727 760 788 796 807 830 (median ~792). seL4 single-core reference 691/575.
+
+Verified: ktest x86_64 582/0, aarch64 473/0, riscv64 471/0; coreland
+QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`; `abi_check.py`
+`ABI_CHECK_PASS`.
