@@ -21,6 +21,7 @@ static mut MCB_DONE: [u64; MAX_PAIRS] = [0; MAX_PAIRS];
 static mut MCB_CYCLES: [u64; MAX_PAIRS] = [0; MAX_PAIRS];
 static mut MCB_GO: u64 = 0;
 static mut MCB_READY: [u64; MAX_PAIRS] = [0; MAX_PAIRS];
+static mut MCB_NOP_CYCLES: u64 = 0;
 
 /// Print `v` in decimal.
 unsafe fn put_dec(mut v: u64) {
@@ -34,6 +35,33 @@ unsafe fn put_dec(mut v: u64) {
 #[inline]
 unsafe fn mcb_call(ep: u64) {
     let _ = syscall_raw(SYS_CALL, ep, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
+}
+
+/// Same wrapper as `mcb_call` (same registers/clobbers) with the `syscall`
+/// instruction replaced by a 2-byte no-op (sel4bench `DO_NOP_CALL`), used to
+/// measure and subtract the userspace wrapper overhead from the IPC result.
+#[inline]
+unsafe fn mcb_nop_call(ep: u64) -> u64 {
+    let mut out_cap = ep;
+    let mut out_info = mi_new(0, 0, 0, 0);
+    let mut m0 = 0u64; let mut m1 = 0u64; let mut m2 = 0u64; let mut m3 = 0u64;
+    #[cfg(target_arch = "x86_64")]
+    core::arch::asm!(
+        "xchg ax, ax",
+        inlateout("rdi") out_cap,
+        inlateout("rsi") out_info,
+        in("rdx") SYS_CALL,
+        inlateout("r10") m0,
+        inlateout("r8") m1,
+        inlateout("r9") m2,
+        inlateout("r15") m3,
+        in("r12") 0u64,
+        in("r13") 0u64,
+        lateout("rcx") _, lateout("r11") _,
+        options(nostack),
+    );
+    let _ = (m0, m1, m2, m3);
+    out_info
 }
 
 unsafe fn mcb_server(idx: usize) -> ! {
@@ -53,6 +81,14 @@ unsafe fn mcb_client(idx: usize) -> ! {
     // Start barrier: wait until the monitor flips MCB_GO, then ping.
     while core::ptr::read_volatile(&raw const MCB_GO) == 0 {
         core::hint::spin_loop();
+    }
+    // sel4bench-style overhead: same wrapper with the syscall replaced by a
+    // 2-byte no-op (only reported once, by pair 0).
+    if idx == 0 {
+        let n0 = arch_counter();
+        for _ in 0..N_ITERS { let _ = mcb_nop_call(ep); }
+        let n1 = arch_counter();
+        core::ptr::write_volatile(&raw mut MCB_NOP_CYCLES, (n1 - n0) / N_ITERS);
     }
     let t0 = arch_counter();
     for _ in 0..N_ITERS {
@@ -224,11 +260,17 @@ pub(crate) unsafe fn run() {
         for i in 0..np {
             if core::ptr::read_volatile(&raw const MCB_DONE[i]) == 0 { continue; }
             let cyc = core::ptr::read_volatile(&raw const MCB_CYCLES[i]);
+            let nop = core::ptr::read_volatile(&raw const MCB_NOP_CYCLES);
+            let adj = cyc.saturating_sub(nop);
             let ns = if hz != 0 { cyc.saturating_mul(1_000_000_000) / hz } else { 0 };
+            let ns_adj = if hz != 0 { adj.saturating_mul(1_000_000_000) / hz } else { 0 };
             put_str("MCBENCH pairs="); put_dec(np as u64);
             put_str(" core="); put_dec((i + 1) as u64);
             put_str(" cycles/op="); put_dec(cyc);
+            put_str(" adj_cycles/op="); put_dec(adj);
             put_str(" ns/op="); put_dec(ns);
+            put_str(" adj_ns/op="); put_dec(ns_adj);
+            put_str(" nop="); put_dec(nop);
             put_str("\n");
         }
         // Suspend all pair threads so they do not compete with the next run.

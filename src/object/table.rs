@@ -1293,6 +1293,16 @@ pub fn reply_obj_set(id: u64, caller: i32) -> bool {
 pub fn reply_obj_set_grant(id: u64, can_grant: bool) {
     if id != 0 { reply_state_at(id).set_can_grant(can_grant); }
 }
+/// Set replyTCBPtr and replyCanGrant in one state write (fastpath_reply_recv
+/// BlockedOnReceive: `reply_tcb_new(thread, capCanGrant)`).
+#[inline(always)]
+pub fn reply_obj_link_tcb_grant(id: u64, caller: i32, can_grant: bool) {
+    if id != 0 {
+        let r = reply_state_at(id);
+        let g = if can_grant { 1u64 << 32 } else { 0 };
+        r.tcb_grant = g | (caller as u32 as u64);
+    }
+}
 /// SchedContext state for object id `sc_id` (None if not a live SC). The SC's
 /// core state lives at `Entry.frame`; validate the Entry directly in one pass.
 #[inline(always)]

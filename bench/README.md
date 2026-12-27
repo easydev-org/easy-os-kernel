@@ -17,8 +17,10 @@ costs side by side:
   same-thread `eventfd` signal+wait. These are process-level transports, not a
   kernel IPC fastpath, and use `CLOCK_MONOTONIC`. Compare these two rows with
   each other; base-linux should sit within a few percent of native Linux.
-- **seL4 single-core (cycles/op):** prebuilt `sel4bench` (`bench/sel4/`, seL4
-  17.0.0, non-MCS, `-smp 1`) `JSON OUTPUT`: `seL4_Call` / `seL4_ReplyRecv` means.
+- **seL4 single-core (cycles/op):** prebuilt `sel4bench` `JSON OUTPUT`:
+  `seL4_Call` / `seL4_ReplyRecv` means for `bench/sel4/` (non-MCS) and
+  `bench/sel4mcs/` (`KernelIsMCS=ON`, same sel4bench sources — semantically
+  the equivalent reference for easyos, which is MCS).
 - **seL4-SMP / easyos (per-pair cycles/op):** N independent `Call`+`ReplyRecv`
   pairs, pair k pinned to AP core k+1, BSP (core 0) as monitor. One op is one
   full Call+ReplyRecv round-trip, measured in host TSC cycles. Both sides use

@@ -162,7 +162,7 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     // the caller blocked on reply (seL4 fastpath_reply_recv preconditions).
     if crate::object::reply_chain_prev(reply_obj) != 0 { return false; }
     let caller = match crate::object::reply_obj_info(reply_obj) {
-        Some(c) if c > 0 && (c as usize) < task_count() => c as usize,
+        Some(c) if c > 0 && (c as usize) < TASKS_LEN.load(Ordering::Relaxed) => c as usize,
         _ => return false,
     };
     if caller == tid { return false; }
@@ -179,11 +179,8 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     // seL4 MCS fastpath_reply_recv: the reply object must be pushed onto the
     // current thread's SC (donated by the caller), and the caller must be
     // passive (its SC is currently donated to us).
-    if crate::object::reply_obj_sc(reply_obj) == 0
-        || crate::object::reply_obj_sc(reply_obj) != cur.sc_obj
-    {
-        return false;
-    }
+    let rsc = crate::object::reply_obj_sc(reply_obj);
+    if rsc == 0 || rsc != cur.sc_obj { return false; }
     if ct.sc_obj != 0 { return false; }
     // The reply phase needs the caller to become the highest-priority
     // runnable thread on this core so we can switch to it directly.
@@ -201,8 +198,7 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
         st.pending_reply_obj = reply_obj;
         st.queued_recv_ep = ep_id;
     }
-    crate::object::reply_obj_set(reply_obj, tid as i32);
-    crate::object::reply_obj_set_grant(reply_obj, ep_cap.can_grant());
+    crate::object::reply_obj_link_tcb_grant(reply_obj, tid as i32, ep_cap.can_grant());
     e.receivers.push(tid);
     // Unlink the caller from its reply, donate the SC back (schedContext_donate)
     // and pop the reply from the SC's call stack (seL4 reply_pop).
@@ -218,7 +214,7 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     if caller_sc != 0 && ct2.sc_period != 0 && crate::object::sc_live(caller_sc) {
         crate::object::sc_refill_unblock(caller_sc, crate::clock::now());
     }
-    // Reply transfer: copy the server's MRs to the caller.
+    // Reply transfer: copy the server's MRs to the caller and make it runnable.
     {
         let ct = task_mut_fast(caller);
         for i in 0..len { regs::set_mr(&mut ct.regs, i, regs::get_mr(&cur.regs, i)); }

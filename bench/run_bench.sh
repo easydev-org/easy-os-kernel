@@ -24,6 +24,8 @@ CPUS=${BENCH_CPUS:-0,2,4,6}
 ROUNDS=${BENCH_ROUNDS:-3}
 SEL4_K=bench/sel4/kernel-x86_64-pc99
 SEL4_I=bench/sel4/sel4benchapp-image-x86_64-pc99
+SEL4_MCS_K=bench/sel4mcs/kernel-x86_64-pc99
+SEL4_MCS_I=bench/sel4mcs/sel4benchapp-image-x86_64-pc99
 SEL4_SMP_K=bench/sel4smp/kernel-smp4-x86_64-pc99
 SEL4_SMP_I=bench/sel4smp/sel4benchapp-image-x86_64-pc99
 
@@ -65,6 +67,21 @@ if [ -f "$SEL4_K" ] && [ -f "$SEL4_I" ]; then
   done
 else
   say "  (bench/sel4 prebuilt not present; skipping)"
+fi
+
+# ---- 3a'. seL4 single-core IPC (MCS kernel, semantically == easyos) ----------
+say ""
+say "== [3/4] seL4 single-core IPC (MCS kernel, sel4bench) =="
+if [ -f "$SEL4_MCS_K" ] && [ -f "$SEL4_MCS_I" ]; then
+  blob=$(timeout 120 taskset -c "$CPUS" qemu-system-x86_64 \
+           -machine q35,accel=kvm -cpu host -smp 1 -m 2G -nographic -no-reboot \
+           -kernel "$SEL4_MCS_K" -initrd "$SEL4_MCS_I" 2>/dev/null \
+           | tr -d '\n' | grep -aoE 'JSON OUTPUT.*END JSON' || true)
+  printf '%s' "$blob" | python3 bench/parse_sel4_json.py single | while IFS=$'\t' read -r fn same mean; do
+    say "  seL4-MCS $fn (same_vspace=$same): Mean=$mean cycles/op"
+  done
+else
+  say "  (bench/sel4mcs prebuilt not present; skipping)"
 fi
 
 # ---- 4. easyos mcbench (ktest --cfg mcbench) -------------------------------
