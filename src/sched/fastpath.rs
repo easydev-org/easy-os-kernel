@@ -54,15 +54,14 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     if dt.bound_ntfn != 0 && crate::object::notification_state(dt.bound_ntfn) == crate::object::NTFN_ACTIVE {
         return false;
     }
-    // seL4: a passive receiver (no SC) gets the caller's SC donated, and the
-    // reply object must exist; an active receiver keeps its own SC.
+    // seL4 MCS fastpath_call: the destination must be passive (no SC), and the
+    // reply object it passed to Recv must exist and be linked to it.
     let reply_obj = dt.pending_reply_obj;
     if reply_obj == 0 { return false; }
     if crate::object::reply_obj_info(reply_obj) != Some(dest as i32) { return false; }
-    let donate = dt.sc_obj == 0;
-    if donate {
-        if cur.sc_obj == 0 || !crate::object::sc_live(cur.sc_obj) { return false; }
-    }
+    if dt.sc_obj != 0 { return false; }
+    let donate = true;
+    if cur.sc_obj == 0 || !crate::object::sc_live(cur.sc_obj) { return false; }
     // seL4 fastpath_call: only test isHighestPrio when the destination has a
     // lower priority than the current thread; at >= priority the current
     // thread is already the highest runnable and blocks here.
@@ -99,7 +98,13 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
         ct.blk_kind = BLK_REPLY;
         ct.blk_obj = 0;
     }
-    if donate { let _ = donate_sc_locked(tid, dest); }
+    if donate {
+        let _ = donate_sc_locked(tid, dest);
+        // seL4 fastpath_call: reply_push(sc, reply) after schedContext_donate.
+        if let Some(sc) = { let d = task_ref(dest); if d.sc_obj != 0 { Some(d.sc_obj) } else { None } } {
+            crate::object::reply_obj_push_sc(reply_obj, sc);
+        }
+    }
 
     // seL4 sendIPC: refill_unblock_check for a sporadic SC becoming active.
     // Round-robin SCs (period == 0) never need refill re-arming.
@@ -165,6 +170,15 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     if ct.pref_cpu as usize != core { return false; }
     if ct.domain != cur.domain { return false; }
     if ct.saved_reply_obj != 0 { return false; }
+    // seL4 MCS fastpath_reply_recv: the reply object must be pushed onto the
+    // current thread's SC (donated by the caller), and the caller must be
+    // passive (its SC is currently donated to us).
+    if crate::object::reply_obj_sc(reply_obj) == 0
+        || crate::object::reply_obj_sc(reply_obj) != cur.sc_obj
+    {
+        return false;
+    }
+    if ct.sc_obj != 0 { return false; }
     // The reply phase needs the caller to become the highest-priority
     // runnable thread on this core so we can switch to it directly.
     if !fastpath_can_pick(core, caller) { return false; }
@@ -186,7 +200,9 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
         ct.state = ST_RUNNABLE;
     }
     crate::object::reply_obj_unlink(reply_obj);
-    // Return a donated SC to the caller before the server blocks again.
+    // seL4 reply_pop: pop the reply object from the donated SC, then return the
+    // SC to the caller before the server blocks again (schedContext_donate).
+    let _ = crate::object::reply_obj_pop_sc(reply_obj);
     let _ = return_donated_sc_locked(tid);
     let ct2 = task_ref(caller);
     let caller_sc = ct2.sc_obj;

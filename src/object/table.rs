@@ -1315,6 +1315,30 @@ pub fn reply_obj_unlink(id: u64) {
     r.next = 0;
     r.set_to(-1);
 }
+/// seL4 `reply_push(sc, reply)` (MCS): link the donated SC to the reply object
+/// (reply->replySC = sc; sc->scReply = reply). Our model stores the SC id in
+/// ReplyState::sc and the reply id in ScState::reply (see `sc_reply`).
+#[inline(always)]
+pub fn reply_obj_push_sc(id: u64, sc_id: u64) {
+    if id == 0 { return; }
+    reply_state_at(id).sc = sc_id;
+}
+/// seL4 `reply_pop(reply)`: detach the reply object from its SC and return the
+/// SC id (0 if none).
+#[inline(always)]
+pub fn reply_obj_pop_sc(id: u64) -> u64 {
+    if id == 0 { return 0; }
+    let r = reply_state_at(id);
+    let sc = r.sc;
+    r.sc = 0;
+    sc
+}
+/// The SC a reply object is currently pushed onto (seL4 reply->replySC).
+#[inline(always)]
+pub fn reply_obj_sc(id: u64) -> u64 {
+    if id == 0 { return 0; }
+    reply_state_at(id).sc
+}
 pub fn reply_obj_can_grant(id: u64) -> bool {
     id != 0 && reply_state_at(id).can_grant()
 }

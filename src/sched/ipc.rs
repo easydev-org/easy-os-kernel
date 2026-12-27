@@ -107,6 +107,7 @@ pub(crate) fn cancel_ipc_locked(tid: usize) {
             let robj = t.pending_reply_obj;
             if robj != 0 {
                 crate::object::reply_obj_set(robj, -1);
+                let _ = crate::object::reply_obj_pop_sc(robj);
                 t.pending_reply_obj = 0;
             }
             t.blk_kind = BLK_NONE;
@@ -506,6 +507,7 @@ pub(crate) fn do_reply_transfer(sender: usize, reply_obj: u64, can_grant: bool) 
     // break_reply_chain_at).
     crate::object::reply_obj_set(reply_obj, -1);
     let _ = crate::object::reply_chain_pop(reply_obj);
+    let _ = crate::object::reply_obj_pop_sc(reply_obj);
     // seL4 doReplyTransfer: a sporadic SC of the woken caller is unblocked
     // before the reply transfer.
     let caller_sc = task_ref(caller).sc_obj;
@@ -652,6 +654,8 @@ pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
                     ct.blk_kind = BLK_REPLY;
                     if can_donate && sender_fault != FAULT_TIMEOUT {
                         let _ = donate_sc_locked(thread, dest);
+                        let dsc = task_ref(dest).sc_obj;
+                        if dsc != 0 { crate::object::reply_obj_push_sc(reply_obj, dsc); }
                     }
                 } else {
                     // seL4 endpoint.c: Call without Grant/GrantReply -> Inactive.
@@ -776,6 +780,8 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
                         st.blk_kind = BLK_REPLY;
                         if task_ref(sender).sc_obj != 0 && task_ref(thread).sc_obj == 0 {
                             let _ = donate_sc_locked(sender, thread);
+                            let dsc = task_ref(thread).sc_obj;
+                            if dsc != 0 { crate::object::reply_obj_push_sc(reply_obj, dsc); }
                         }
                     } else {
                         task_mut(sender).state = ST_INACTIVE;

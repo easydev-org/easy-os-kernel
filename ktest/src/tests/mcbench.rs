@@ -189,6 +189,15 @@ pub(crate) unsafe fn run() {
             core::hint::spin_loop();
         }
         if !ready { put_str("MCBENCH notready\n"); break; }
+        // seL4 MCS IPC benchmark: the server is passive (no SC) so the client's
+        // Call donates its SC to it; unbind each server's SC after it blocked
+        // in Wait (sel4bench support.c: api_sc_unbind_object after ready).
+        for i in 0..np {
+            let s = tcbs[2 * i];
+            let r = invoke_caps(s, INV_TCBSETSCHEDPARAMS, &[255, 255], &[SELF_TCB, CAP_NULL, 0]);
+            if r != 0 { put_str("MCBENCH passivize\n"); ok = false; break; }
+        }
+        if !ok { break; }
         MCB_GO = 1;
         let t0 = arch_counter();
         let mut done = false;
