@@ -205,18 +205,19 @@ pub fn same_region_as(a: &Cap, b: &Cap) -> bool {
     match a.cap_type() {
         captype::UNTYPED => {
             if !crate::cap::cap_is_physical(b) { return false; }
-            // seL4 compares object pointers, which are physical addresses
-            // inside the untyped. easyos object ids are Entry addresses, so
-            // resolve the object's backing extent instead.
-            let a_id = a.untyped_ptr();
-            let b_id = crate::cap::cap_obj_id(b);
-            let (a_base, a_size) = match crate::object::object_extent(a_id) {
-                Some(v) => v,
-                None => (a_id, 1u64 << a.untyped_block_size()),
-            };
-            let (b_base, b_size) = match crate::object::object_extent(b_id) {
-                Some(v) => v,
-                None => (crate::cap::cap_obj_ptr(b), 1u64 << b.cap_size_bits()),
+            // seL4 sameRegionAs(untyped, cap): the untyped's extent comes from
+            // its own capability (capPtr + capBlockSize), never from a global
+            // base-keyed table: a child untyped carved at offset 0 shares its
+            // base with the parent but has a smaller blockSize.
+            let (a_base, a_size) = (a.untyped_ptr(), 1u64 << a.untyped_block_size());
+            let (b_base, b_size) = if b.cap_type() == captype::UNTYPED {
+                (b.untyped_ptr(), 1u64 << b.untyped_block_size())
+            } else {
+                let b_id = crate::cap::cap_obj_id(b);
+                match crate::object::object_extent(b_id) {
+                    Some(v) => v,
+                    None => (crate::cap::cap_obj_ptr(b), 1u64 << b.cap_size_bits()),
+                }
             };
             if a_base == 0 || a_size == 0 || b_base == 0 || b_size == 0 { return false; }
             let a_top = a_base + a_size - 1;

@@ -2751,7 +2751,9 @@ fn decode_asid_control_invocation(a: &Args, length: u64) -> Result<(), u64> {
     if cspace::cte_has_children(tid, parent_slot) { return Err(SE_REVOKE_FIRST); }
     let dest = cspace::lookup_target_slot(tid, root_cap, index, depth)?;
     if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
-    let (phys, len) = object::untyped_info(untyped_id).ok_or(SE_INVALID_CAPABILITY)?;
+    // seL4 decodeASIDControlInvocation: the untyped extent is the cap's own
+    // blockSize (a child untyped at offset 0 shares the parent's base).
+    let (phys, len) = (untyped_cap.untyped_ptr(), 1u64 << block_size);
     if len < (1u64 << ASID_POOL_BITS) { return Err(SE_INVALID_CAPABILITY); }
     let pid = object::create_asid_pool_from_untyped(base << ASID_POOL_INDEX_BITS, phys).ok_or(SE_NOT_ENOUGH_MEMORY)?;
     object::asid_pool_register_slot(pid, base);
