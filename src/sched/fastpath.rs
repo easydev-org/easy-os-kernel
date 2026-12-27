@@ -99,20 +99,18 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
         ct.blk_kind = BLK_REPLY;
         ct.blk_obj = 0;
     }
+    // seL4 sendIPC: refill_unblock_check for a sporadic SC becoming active.
+    // Round-robin SCs (period == 0) never need refill re-arming. The SC being
+    // donated is `cur.sc_obj` (checked live above); read its period before the
+    // donation moves it to dest, so no extra Task lookup is needed.
+    let donated_sc = cur.sc_obj;
+    let donated_period = cur.sc_period;
     // seL4 fastpath_call MCS: the SC is moved to the passive dest, then
     // reply_push(sc, reply) links the reply object as the SC's call-stack
     // head (reply->replySC = sc only for the head).
     fastpath_donate_sc_push(tid, dest, reply_obj);
-
-    // seL4 sendIPC: refill_unblock_check for a sporadic SC becoming active.
-    // Round-robin SCs (period == 0) never need refill re-arming. The donated
-    // SC was `cur.sc_obj`, which was just moved to dest, so this is a no-op
-    // when the donation happened (dest_sc == cur_sc); skip the lookup.
-    let dest_sc = task_fast(dest).sc_obj;
-    if dest_sc != 0 && task_fast(dest).sc_period != 0 {
-        if dest_sc != cur.sc_obj && crate::object::sc_live(dest_sc) {
-            crate::object::sc_refill_unblock(dest_sc, crate::clock::now());
-        }
+    if donated_period != 0 {
+        crate::object::sc_refill_unblock(donated_sc, crate::clock::now());
     }
 
     fastpath_switch_to(core, tid, dest);
