@@ -177,9 +177,17 @@ pub fn task_space_root(tid: usize) -> u64 { task(tid).cr3 }
 pub fn set_priority(tid: usize, prio: u8) {
     if !valid_tid(tid) { return; }
     let _l = crate::sync::SCHED.lock();
+    // seL4 MCS setPriority: a queued or running runnable thread is dequeued,
+    // re-prioritised and re-enqueued; a blocked thread is simply updated.
+    let was_queued = task_ref(tid).sched_queued;
+    if was_queued { rq_remove_locked(tid); }
     let tcb = task(tid).tcb_obj;
     if tcb != 0 { crate::object::tcb_set_prio(tcb, prio); }
     task_mut(tid).prio = prio;
+    if was_queued || is_runnable_state(task_ref(tid).state) {
+        if is_runnable_state(task_ref(tid).state) { rq_enqueue_locked(tid); }
+        request_resched();
+    }
 }
 pub fn priority_of(tid: usize) -> u8 {
     if !valid_tid(tid) { return 255; }
@@ -308,8 +316,9 @@ pub fn sc_tick(now: u64) -> bool {
                 // the boot SC whose budget is large, at the period boundary).
                 let (head_amt, tail_amt) = crate::object::sc_round_robin_charge(t.sc_obj, 1);
                 if head_amt < crate::abi::MIN_BUDGET_TICKS || t.sc_budget <= 1 {
+                    // seL4 timerTick endTimeslice -> SCHED_APPEND_CURRENT_TCB.
                     rq_remove_locked(c);
-                    rq_enqueue_locked(c);
+                    rq_append_enqueue_locked(c);
                     need_resched = true;
                 }
                 let _ = tail_amt;

@@ -161,6 +161,10 @@ pub struct Task {
     pub ep_prev: u32,
     pub ep_next: u32,
     pub ep_side: u8,
+    /// seL4 tcbSchedPrev/tcbSchedNext/tcbQueued: intrusive ready-queue links.
+    pub sched_prev: u32,
+    pub sched_next: u32,
+    pub sched_queued: bool,
     // seL4 tcb_t fields: the thread struct is the TCB object's in-memory state.
     pub tid: i32,
     pub name: [u8; 16],
@@ -197,6 +201,7 @@ impl Task {
             sc_obj: 0, sc_refill_idx: 0, sc_donated_from: -1, sc_yield_from: -1, tcb_yield_to: 0, ticks_run: 0,
             queued_send_ep: 0, queued_recv_ep: 0,
             ep_prev: 0, ep_next: 0, ep_side: 0,
+            sched_prev: 0, sched_next: 0, sched_queued: false,
             tid: -1, name: [0u8; 16], ept: 0, fpu: FpuArea::init_state(), flags: 0,
         }
     }
@@ -864,16 +869,6 @@ pub fn set_pref_cpu(tid: usize, cpu: u8) {
     }
 }
 
-fn rq_remove_from_locked(core: usize, tid: usize) {
-    let c = core & (MAX_CORES - 1);
-    unsafe {
-        let rq = &mut (*RQ.get())[c];
-        rq.retain(|&t| t != tid);
-        let n = rq.len();
-        *RQ_LEN[c].get() = n;
-        RQ_ATOMIC[c].0.store(n, Ordering::Release);
-    }
-}
 
 
 /// Extend the tid index to include slot `i` with a detached (null) pointer.
@@ -1043,30 +1038,114 @@ pub fn wake_task(tid: usize) {
     wake(tid);
 }
 
-// ---- Per-CPU ready queue ----
-static RQ: SyncCell<[alloc::vec::Vec<usize>; MAX_CORES]> = SyncCell::new([const { alloc::vec::Vec::new() }; MAX_CORES]);
-static RQ_LEN: [SyncCell<usize>; MAX_CORES] = [const { SyncCell::new(0) }; MAX_CORES];
-static RQ_ATOMIC: [Pad64<core::sync::atomic::AtomicUsize>; MAX_CORES] = [
+// ---- Per-CPU ready queues (seL4 ksReadyQueues + L1/L2 bitmaps) ----
+// Mirrors include/kernel/thread.h and src/object/tcb.c: one intrusive
+// doubly-linked list per (core, domain, priority), plus a two-level bitmap
+// per (core, domain) so isHighestPrio()/getHighestPrio() are O(1) word ops.
+// A tid is encoded as (tid + 1) in the links (0 = NULL).
+pub const NUM_PRIORITIES: usize = 256;
+const L1_WORDS: usize = NUM_PRIORITIES / 64; // 4
+const L2_WORDS: usize = NUM_PRIORITIES / 64; // 4 per L1 word
+
+#[derive(Clone, Copy)]
+pub struct RqHead { head: u32, tail: u32 }
+impl RqHead { pub const fn new() -> Self { RqHead { head: 0, tail: 0 } } }
+
+static RQ_HEADS: SyncCell<[[[RqHead; NUM_PRIORITIES]; MAX_DOMAINS]; MAX_CORES]> =
+    SyncCell::new([[[RqHead::new(); NUM_PRIORITIES]; MAX_DOMAINS]; MAX_CORES]);
+static RQ_L1: SyncCell<[[u64; MAX_DOMAINS]; MAX_CORES]> =
+    SyncCell::new([[0u64; MAX_DOMAINS]; MAX_CORES]);
+/// L2 bitmap per (core, domain, inverted L1 index) -- seL4
+/// ksReadyQueuesL2Bitmap[dom][l1index_inverted]. Inverted so the highest
+/// priority's word sits next to the L1 word in cache (same trick as seL4).
+static RQ_L2: SyncCell<[[[u64; L2_WORDS]; MAX_DOMAINS]; MAX_CORES]> =
+    SyncCell::new([[[0u64; L2_WORDS]; MAX_DOMAINS]; MAX_CORES]);
+/// Number of queued threads per core (for cheap emptiness checks).
+static RQ_COUNT: [Pad64<core::sync::atomic::AtomicUsize>; MAX_CORES] = [
     const { Pad64(core::sync::atomic::AtomicUsize::new(0)) }, const { Pad64(core::sync::atomic::AtomicUsize::new(0)) },
     const { Pad64(core::sync::atomic::AtomicUsize::new(0)) }, const { Pad64(core::sync::atomic::AtomicUsize::new(0)) },
     const { Pad64(core::sync::atomic::AtomicUsize::new(0)) }, const { Pad64(core::sync::atomic::AtomicUsize::new(0)) },
     const { Pad64(core::sync::atomic::AtomicUsize::new(0)) }, const { Pad64(core::sync::atomic::AtomicUsize::new(0)) },
 ];
 
-fn rq_push_locked(core: usize, tid: usize) {
-    let c = core & (MAX_CORES - 1);
-    let added;
+#[inline]
+fn rq_enc(tid: usize) -> u32 { (tid + 1) as u32 }
+#[inline]
+fn rq_dec(v: u32) -> Option<usize> { if v == 0 { None } else { Some((v - 1) as usize) } }
+#[inline]
+fn l1_index(prio: usize) -> usize { prio >> 6 }
+#[inline]
+fn l2_index(prio: usize) -> usize { L2_WORDS - 1 - (prio >> 6) }
+#[inline]
+fn l1_bit(prio: usize) -> u64 { 1u64 << (prio >> 6) }
+#[inline]
+fn l2_bit(prio: usize) -> u64 { 1u64 << (prio & 63) }
+
+#[inline]
+fn rq_add_to_bitmap(core: usize, dom: usize, prio: usize) {
     unsafe {
-        let rq = &mut (*RQ.get())[c];
-        if rq.iter().any(|&t| t == tid) { return; }
-        rq.push(tid);
-        *RQ_LEN[c].get() = rq.len();
-        RQ_ATOMIC[c].0.store(rq.len(), Ordering::Release);
-        added = true;
+        let l1 = &mut (*RQ_L1.get())[core][dom];
+        *l1 |= l1_bit(prio);
+        (*RQ_L2.get())[core][dom][l2_index(prio)] |= l2_bit(prio);
     }
-    // Cross-core wakeup: if work was enqueued on another core, send it a
-    // reschedule IPI so it does not wait for its next timer tick (A36/A46).
-    if added && c != (crate::smp::this_cpu() & (MAX_CORES - 1)) {
+}
+#[inline]
+fn rq_remove_from_bitmap(core: usize, dom: usize, prio: usize) {
+    unsafe {
+        let l2 = &mut (*RQ_L2.get())[core][dom][l2_index(prio)];
+        *l2 &= !l2_bit(prio);
+        if *l2 == 0 {
+            (*RQ_L1.get())[core][dom] &= !l1_bit(prio);
+        }
+    }
+}
+/// seL4 `getHighestPrio(dom)`: highest-priority ready queue in `dom` on core.
+#[inline]
+pub(crate) fn rq_highest_prio(core: usize, dom: usize) -> usize {
+    unsafe {
+        let l1 = (*RQ_L1.get())[core][dom];
+        if l1 == 0 { return 0; }
+        let li = 63 - l1.leading_zeros() as usize;
+        let l2 = (*RQ_L2.get())[core][dom][L2_WORDS - 1 - li];
+        let bi = 63 - l2.leading_zeros() as usize;
+        (li << 6) | bi
+    }
+}
+/// seL4 `isHighestPrio(dom, prio)`.
+#[inline]
+pub(crate) fn rq_is_highest_prio(core: usize, dom: usize, prio: u8) -> bool {
+    unsafe {
+        let l1 = (*RQ_L1.get())[core][dom];
+        l1 == 0 || prio as usize >= rq_highest_prio(core, dom)
+    }
+}
+
+/// seL4 `tcbSchedEnqueue` (prepend to the head of the ready queue).
+pub(crate) fn rq_push_locked(core: usize, tid: usize) {
+    if !valid_tid(tid) { return; }
+    let c = core & (MAX_CORES - 1);
+    let t = task_mut(tid);
+    if t.sched_queued { return; }
+    let dom = (t.domain as usize).min(MAX_DOMAINS - 1);
+    let prio = (t.prio as usize).min(NUM_PRIORITIES - 1);
+    t.sched_prev = 0;
+    t.sched_next = 0;
+    t.sched_queued = true;
+    unsafe {
+        let q = &mut (*RQ_HEADS.get())[c][dom][prio];
+        if q.head == 0 {
+            rq_add_to_bitmap(c, dom, prio);
+            q.head = rq_enc(tid);
+            q.tail = rq_enc(tid);
+        } else {
+            let old = q.head;
+            q.head = rq_enc(tid);
+            if let Some(o) = rq_dec(old) { task_mut(o).sched_prev = rq_enc(tid); }
+            task_mut(tid).sched_next = old;
+        }
+    }
+    RQ_COUNT[c].0.fetch_add(1, Ordering::Relaxed);
+    if c != (crate::smp::this_cpu() & (MAX_CORES - 1)) {
         #[cfg(target_arch = "x86_64")]
         crate::arch::x86_64::smp::send_resched_ipi(c);
         #[cfg(target_arch = "aarch64")]
@@ -1076,63 +1155,140 @@ fn rq_push_locked(core: usize, tid: usize) {
     }
 }
 
-fn rq_remove_locked(tid: usize) {
+/// seL4 `tcbSchedAppend` (append to the tail of the ready queue).
+pub(crate) fn rq_append_locked(core: usize, tid: usize) {
+    if !valid_tid(tid) { return; }
+    let c = core & (MAX_CORES - 1);
+    let t = task_mut(tid);
+    if t.sched_queued { return; }
+    let dom = (t.domain as usize).min(MAX_DOMAINS - 1);
+    let prio = (t.prio as usize).min(NUM_PRIORITIES - 1);
+    t.sched_prev = 0;
+    t.sched_next = 0;
+    t.sched_queued = true;
     unsafe {
-        for c in 0..MAX_CORES {
-            let rq = &mut (*RQ.get())[c];
-            rq.retain(|&t| t != tid);
-            *RQ_LEN[c].get() = rq.len();
-            RQ_ATOMIC[c].0.store(rq.len(), Ordering::Release);
+        let q = &mut (*RQ_HEADS.get())[c][dom][prio];
+        if q.head == 0 {
+            rq_add_to_bitmap(c, dom, prio);
+            q.head = rq_enc(tid);
+            q.tail = rq_enc(tid);
+        } else {
+            let old = q.tail;
+            q.tail = rq_enc(tid);
+            if let Some(o) = rq_dec(old) { task_mut(o).sched_next = rq_enc(tid); }
+            task_mut(tid).sched_prev = old;
         }
     }
+    RQ_COUNT[c].0.fetch_add(1, Ordering::Relaxed);
+    if c != (crate::smp::this_cpu() & (MAX_CORES - 1)) {
+        #[cfg(target_arch = "x86_64")]
+        crate::arch::x86_64::smp::send_resched_ipi(c);
+        #[cfg(target_arch = "aarch64")]
+        crate::arch::aarch64::smp::send_resched_ipi(c);
+        #[cfg(target_arch = "riscv64")]
+        crate::arch::riscv64::smp::send_resched_ipi(c);
+    }
+}
+
+/// seL4 `tcbSchedDequeue` from a specific core (ready queue of tid's
+/// domain/prio on that core).
+pub(crate) fn rq_remove_from_core_locked(core: usize, tid: usize) {
+    if !valid_tid(tid) { return; }
+    let c = core & (MAX_CORES - 1);
+    let t = task_ref(tid);
+    if !t.sched_queued { return; }
+    let dom = (t.domain as usize).min(MAX_DOMAINS - 1);
+    let prio = (t.prio as usize).min(NUM_PRIORITIES - 1);
+    let prev = t.sched_prev;
+    let next = t.sched_next;
+    unsafe {
+        let q = &mut (*RQ_HEADS.get())[c][dom][prio];
+        if prev != 0 {
+            if let Some(p) = rq_dec(prev) { task_mut(p).sched_next = next; }
+        } else { q.head = next; }
+        if next != 0 {
+            if let Some(n) = rq_dec(next) { task_mut(n).sched_prev = prev; }
+        } else { q.tail = prev; }
+        if q.head == 0 { rq_remove_from_bitmap(c, dom, prio); }
+    }
+    let tm = task_mut(tid);
+    tm.sched_prev = 0;
+    tm.sched_next = 0;
+    tm.sched_queued = false;
+    RQ_COUNT[c].0.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// seL4 `tcbSchedDequeue`: dequeue `tid` from its affinity core's ready queue
+/// (seL4 uses tcb->tcbAffinity to locate the queue, not a scan).
+fn rq_remove_locked(tid: usize) {
+    if !valid_tid(tid) { return; }
+    let t = task_ref(tid);
+    if !t.sched_queued { return; }
+    let p = t.pref_cpu as usize;
+    let c = if p < MAX_CORES { p } else { crate::smp::this_cpu() & (MAX_CORES - 1) };
+    rq_remove_from_core_locked(c, tid);
+}
+fn rq_remove_from_locked(core: usize, tid: usize) {
+    rq_remove_from_core_locked(core, tid);
 }
 
 fn rq_has_runnable_locked(core: usize) -> bool {
     let c = core & (MAX_CORES - 1);
-    unsafe {
-        for &tid in (*RQ.get())[c].iter() {
-            if tid < task_count() && is_runnable_state(task(tid).state) { return true; }
-        }
-    }
-    false
+    unsafe { (*RQ_L1.get())[c][*SCHED_DOMAIN[c].get() as usize & (MAX_DOMAINS - 1)] != 0 }
 }
 
+/// seL4 `chooseThread` pick: highest-priority ready thread in the active
+/// domain on this core. Sporadic threads whose refill is not ready are
+/// skipped (they stay queued; seL4 keeps them in the release queue).
 fn rq_pop_locked(core: usize) -> usize {
     let c = core & (MAX_CORES - 1);
-    unsafe {
-        loop {
-            let rq = &mut (*RQ.get())[c];
-            if rq.is_empty() { return 0; }
-            let n = rq.len();
-            let tc = task_count();
-            let mut best: usize = 0;
-            let mut best_prio: u16 = 0;
-            let mut found = false;
-            for k in 0..n {
-                let t = rq[k];
-                // seL4 postpone: a thread whose SC head refill is not ready
-                // or has no budget stays postponed (release queue) until the
-                // next tick advances its refill.
-                if t < tc && sc_task_postponed(t, crate::clock::now()) { continue; }
-                if t < tc {
-                    let dom = task(t).domain;
-                    let cur_dom = { *SCHED_DOMAIN[c].get() };
-                    if cur_dom >= 0 && dom as i16 != cur_dom { continue; }
-                }
-                // seL4 priority: numerically larger priority is scheduled first.
-                let p = if t < tc { task(t).prio as u16 } else { 0 };
-                if !found || p > best_prio { best_prio = p; best = k; found = true; }
-            }
-            if !found { return 0; }
-            let tid = rq.remove(best);
-            *RQ_LEN[c].get() = rq.len();
-            RQ_ATOMIC[c].0.store(rq.len(), Ordering::Release);
-            if tid < task_count() && is_runnable_state(task(tid).state) {
-                if task(tid).state == ST_RESTART { task_mut(tid).state = ST_RUNNABLE; }
-                return tid;
-            }
+    let dom = unsafe {
+        let d = *SCHED_DOMAIN[c].get();
+        if d < 0 { 0 } else { (d as usize).min(MAX_DOMAINS - 1) }
+    };
+    let now = crate::clock::now();
+    // Work on a local copy of the L1 bitmap so skipping a postponed priority
+    // never clears the authoritative bitmap.
+    let mut l1 = unsafe { (*RQ_L1.get())[c][dom] };
+    while l1 != 0 {
+        let li = 63 - l1.leading_zeros() as usize;
+        let l2 = unsafe { (*RQ_L2.get())[c][dom][L2_WORDS - 1 - li] };
+        if l2 == 0 {
+            l1 &= !(1u64 << li);
+            continue;
         }
+        let bi = 63 - l2.leading_zeros() as usize;
+        let prio = (li << 6) | bi;
+        let head = unsafe { (*RQ_HEADS.get())[c][dom][prio].head };
+        let mut cur = head;
+        let mut pick = 0usize;
+        while let Some(q) = rq_dec(cur) {
+            if q >= task_count() {
+                rq_remove_from_core_locked(c, q);
+                cur = head;
+                continue;
+            }
+            let qt = task_ref(q);
+            if qt.state == ST_UNUSED || !is_runnable_state(qt.state) {
+                rq_remove_from_core_locked(c, q);
+                cur = head;
+                continue;
+            }
+            if qt.sc_obj == 0 || qt.sc_period == 0 || !sc_task_postponed(q, now) {
+                pick = q;
+                break;
+            }
+            cur = qt.sched_next;
+        }
+        if pick != 0 {
+            rq_remove_from_core_locked(c, pick);
+            if task(pick).state == ST_RESTART { task_mut(pick).state = ST_RUNNABLE; }
+            return pick;
+        }
+        // Entire queue at this priority is postponed; try lower priorities.
+        l1 &= !(1u64 << li);
     }
+    0
 }
 
 pub(crate) fn rq_enqueue_locked(tid: usize) {
@@ -1141,6 +1297,13 @@ pub(crate) fn rq_enqueue_locked(tid: usize) {
     let p = task(tid).pref_cpu;
     let cpu = if p as usize >= MAX_CORES { crate::smp::this_cpu() & (MAX_CORES - 1) } else { p as usize };
     rq_push_locked(cpu, tid);
+}
+
+/// seL4 `tcbSchedAppend` on the task's affinity core.
+pub(crate) fn rq_append_enqueue_locked(tid: usize) {
+    let p = task(tid).pref_cpu;
+    let cpu = if p as usize >= MAX_CORES { crate::smp::this_cpu() & (MAX_CORES - 1) } else { p as usize };
+    rq_append_locked(cpu, tid);
 }
 
 fn pick_next(from: usize) -> usize {
@@ -1154,6 +1317,7 @@ fn pick_next(from: usize) -> usize {
     if from != 0 && valid_tid(from) && is_runnable_state(task(from).state)
         && !sc_task_postponed(from, crate::clock::now())
     {
+        if task_ref(from).sched_queued { rq_remove_locked(from); }
         return from;
     }
     0
@@ -1301,19 +1465,40 @@ pub(crate) fn fastpath_can_pick(core: usize, tid: usize) -> bool {
     let cur_dom = unsafe { *SCHED_DOMAIN[c].get() };
     if cur_dom >= 0 && dom as i16 != cur_dom { return false; }
     let my_prio = t.prio as u16;
+    // seL4 isHighestPrio(dom, prio): O(1) bitmap test. `tid` itself is about
+    // to be made runnable (it is not in the ready queue yet), and the current
+    // thread is blocking, so any queued thread at prio >= my_prio blocks the
+    // direct switch.
+    let dom_idx = (dom as usize).min(MAX_DOMAINS - 1);
     let cur_tid = CORE[c].cur_tid.load(Ordering::Relaxed);
-    let tc = task_count();
-    unsafe {
-        let rq = &(*RQ.get())[c];
-        for &q in rq.iter() {
-            if q == tid || q == cur_tid || q >= tc { continue; }
-            let qt = task(q);
-            if !is_runnable_state(qt.state) { continue; }
-            if qt.sc_obj != 0 && qt.sc_period != 0
-                && sc_task_postponed(q, crate::clock::now()) { continue; }
-            let d = qt.domain;
-            if cur_dom >= 0 && d as i16 != cur_dom { continue; }
-            if qt.prio as u16 >= my_prio { return false; }
+    if cur_tid != 0 && valid_tid(cur_tid) && cur_tid != tid {
+        let ct = task(cur_tid);
+        if is_runnable_state(ct.state) && ct.prio as u16 >= my_prio {
+            // Current thread is running (not queued) but has >= priority and
+            // is about to block in this fastpath; it is excluded by seL4's
+            // fastpath (caller blocks), so do not count it.
+        }
+    }
+    if !rq_is_highest_prio(c, dom_idx, t.prio) {
+        // A queued thread at a higher (or equal) priority exists. Check
+        // whether every such entry is a postponed sporadic thread; if not,
+        // the direct switch is not allowed.
+        let now = crate::clock::now();
+        let hi = rq_highest_prio(c, dom_idx);
+        if hi as u16 >= my_prio {
+            unsafe {
+                let q = &(*RQ_HEADS.get())[c][dom_idx][hi.min(NUM_PRIORITIES - 1)];
+                let mut cur = q.head;
+                let mut pickable = false;
+                while let Some(x) = rq_dec(cur) {
+                    let xt = task(x);
+                    if x != tid && x != cur_tid && is_runnable_state(xt.state)
+                        && !(xt.sc_obj != 0 && xt.sc_period != 0 && sc_task_postponed(x, now))
+                    { pickable = true; break; }
+                    cur = xt.sched_next;
+                }
+                if pickable { return false; }
+            }
         }
     }
     true
@@ -1324,6 +1509,17 @@ pub(crate) fn fastpath_can_pick(core: usize, tid: usize) -> bool {
 /// core lock and has verified `fastpath_can_pick(core, next)`.
 pub(crate) fn fastpath_switch_to(core: usize, prev: usize, next: usize) {
     let c = core & (MAX_CORES - 1);
+    // seL4 switchToThread_fp invariant: the thread being switched to is not in
+    // the ready queue (it was dequeued from the endpoint), and the switching-
+    // away thread is blocking. A timer tick may have appended `prev` to the
+    // ready queue just before this fastpath; dequeue both so neither is both
+    // running and queued.
+    if prev != 0 && valid_tid(prev) && task_ref(prev).sched_queued {
+        rq_remove_locked(prev);
+    }
+    if valid_tid(next) && task_ref(next).sched_queued {
+        rq_remove_locked(next);
+    }
     // seL4 setVMRoot: only touch the VSpace TLB bitmap when the address space
     // actually changes. Same-VSpace pairs (the common case) share one root
     // page, and an unconditional set/clear would bounce that cache line
@@ -1347,7 +1543,25 @@ pub fn schedule() {
     let c = me & (MAX_CORES - 1);
     let _l = crate::sync::sched_lock();
     let prev = cur();
-    if prev != 0 && is_runnable_state(task(prev).state) { rq_enqueue_locked(prev); }
+    // seL4 invariant: only schedulable threads are in the ready queue. A timer
+    // tick may have appended `prev` before a slow-path syscall blocked it, so
+    // dequeue a non-runnable current thread first.
+    if prev != 0 && valid_tid(prev) && task_ref(prev).sched_queued
+        && !is_runnable_state(task_ref(prev).state)
+    {
+        rq_remove_locked(prev);
+    }
+    // seL4 schedule(): SCHED_ENQUEUE_CURRENT_TCB only when the current thread
+    // is schedulable (runnable, has an SC, and is not postponed in the release
+    // queue). A sporadic thread whose refill is exhausted stays postponed
+    // until awaken() re-enqueues it when its refill becomes ready.
+    if prev != 0 && is_runnable_state(task(prev).state) && !task(prev).sched_queued {
+        let t = task_ref(prev);
+        let postponed = t.sc_obj != 0 && t.sc_period != 0 && sc_task_postponed(prev, crate::clock::now());
+        if !postponed {
+            rq_enqueue_locked(prev);
+        }
+    }
     let next = pick_next(prev);
     if next != prev {
         unsafe {
@@ -1457,9 +1671,17 @@ pub fn set_domain_schedule(entries: &[u64]) -> bool {
 pub fn set_task_domain(tid: usize, domain: u8) -> bool {
     if !valid_tid(tid) || domain as usize >= MAX_DOMAINS { return false; }
     let _l = crate::sync::SCHED.lock();
+    // seL4 setDomain: dequeue from the old domain's ready queue, update the
+    // domain and re-enqueue if the thread is schedulable.
+    let was_queued = task_ref(tid).sched_queued;
+    if was_queued { rq_remove_locked(tid); }
     let tcb = task(tid).tcb_obj;
     if tcb != 0 { crate::object::tcb_set_domain(tcb, domain); }
     task_mut(tid).domain = domain;
+    if is_runnable_state(task_ref(tid).state) {
+        rq_enqueue_locked(tid);
+        request_resched();
+    }
     true
 }
 pub fn task_domain_of(tid: usize) -> u8 {
@@ -1492,6 +1714,10 @@ pub fn yield_budget(tid: usize) {
             t.sc_remaining = 0;
         } else {
             let _ = crate::object::sc_round_robin_charge(sc, 0);
+            // seL4 handleYield (MCS) -> chargeBudget -> endTimeslice:
+            // round-robin thread is appended to the back of its ready queue.
+            rq_remove_locked(tid);
+            rq_append_enqueue_locked(tid);
         }
         // Mirror the authoritative refill head into the scheduler cache.
         if let Some((_, amt)) = crate::object::sc_refill_head(sc) {
@@ -1507,8 +1733,22 @@ pub fn preempt(from_user: bool) {
     let me = crate::smp::this_cpu();
     if me != 0 && !AP_READY[me & (MAX_CORES - 1)].0.load(Ordering::Relaxed) { return; }
     let _ = service_stall_request(true);
-    // seL4 timerTick(): end the current timeslice (round-robin) or
-    // chargeBudget (MCS) and request a reschedule.
+    // seL4 timerTick(): end the current timeslice with SCHED_APPEND_CURRENT_TCB
+    // (append the running thread to the back of its priority queue), then
+    // rescheduleRequired. schedule() leaves an already-queued current thread in
+    // place, so an equal-priority peer at the queue head gets its turn.
+    {
+        let c = me & (MAX_CORES - 1);
+        let tid = CORE[c].cur_tid.load(Ordering::Relaxed);
+        if tid != 0 && valid_tid(tid) && is_runnable_state(task(tid).state)
+            && !task_ref(tid).sched_queued
+        {
+            let _l = crate::sync::sched_lock();
+            if !task_ref(tid).sched_queued {
+                rq_append_enqueue_locked(tid);
+            }
+        }
+    }
     request_resched();
 }
 
@@ -1570,6 +1810,7 @@ pub fn resume_task(tid: usize) -> bool {
 }
 
 pub fn reset_task_slot(tid: usize, t: &mut Task) {
+    if t.sched_queued { rq_remove_locked(tid); }
     if t.tcb_obj != 0 {
         // TCB-bound slot: the memory is the TCB object, not a scheduler slot
         // to wipe. Detach the tid so it can be reused.
@@ -1771,7 +2012,14 @@ pub fn run() {
     }
     unsafe {
         let _l = crate::sync::SCHED.lock();
-        for c in 0..MAX_CORES { *RQ_LEN[c].get() = 0; RQ_ATOMIC[c].0.store(0, Ordering::Release); }
+        for c in 0..MAX_CORES {
+            unsafe {
+                (*RQ_L1.get())[c] = [0u64; MAX_DOMAINS];
+                (*RQ_L2.get())[c] = [[0u64; L2_WORDS]; MAX_DOMAINS];
+                (*RQ_HEADS.get())[c] = [[RqHead::new(); NUM_PRIORITIES]; MAX_DOMAINS];
+            }
+            RQ_COUNT[c].0.store(0, Ordering::Release);
+        }
         for i in 1..task_count() {
             if is_runnable_state(task(i).state) { rq_enqueue_locked(i); }
         }
