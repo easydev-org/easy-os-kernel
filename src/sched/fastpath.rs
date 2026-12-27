@@ -67,7 +67,7 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     // seL4 fastpath_call: only test isHighestPrio when the destination has a
     // lower priority than the current thread; at >= priority the current
     // thread is already the highest runnable and blocks here.
-    if !fastpath_can_pick_prio(core, dest, Some(cur.prio)) { return false; }
+    if !fastpath_can_pick_prio_t(core, dest, dt, Some(cur.prio)) { return false; }
 
     // ---- point of no return ----
     e.receivers.pop();
@@ -187,7 +187,7 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     if ct.sc_obj != 0 { return false; }
     // The reply phase needs the caller to become the highest-priority
     // runnable thread on this core so we can switch to it directly.
-    if !fastpath_can_pick(core, caller) { return false; }
+    if !fastpath_can_pick_prio_t(core, caller, ct, None) { return false; }
 
     // ---- point of no return (seL4 fastpath_reply_recv order) ----
     let len = mi_length(mi_from_word(info)) as usize;

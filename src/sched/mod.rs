@@ -1480,8 +1480,15 @@ pub(crate) fn fastpath_can_pick(core: usize, tid: usize) -> bool {
 pub(crate) fn fastpath_can_pick_prio(core: usize, tid: usize, cur_prio: Option<u8>) -> bool {
     if YIELD_TO_PENDING.load(Ordering::Relaxed) != 0 { return false; }
     if !valid_tid(tid) { return false; }
+    fastpath_can_pick_prio_t(core, tid, task_fast(tid), cur_prio)
+}
+
+/// Same as `fastpath_can_pick_prio` with the candidate task already loaded
+/// (avoids a second task-table lookup on the fastpath). `t` must be the task
+/// for `tid`.
+#[inline(always)]
+pub(crate) fn fastpath_can_pick_prio_t(core: usize, tid: usize, t: &Task, cur_prio: Option<u8>) -> bool {
     let c = core & (MAX_CORES - 1);
-    let t = task(tid);
     // Fast reject: a sporadic SC that is postponed cannot be switched to
     // directly; round-robin SCs (period == 0) are always ready (seL4
     // refill_ready / refill_sufficient short-circuit), so do not even read the
@@ -1500,11 +1507,11 @@ pub(crate) fn fastpath_can_pick_prio(core: usize, tid: usize, cur_prio: Option<u
     // about to block in this fastpath and is not in the ready queue, so only
     // other queued threads at prio >= my_prio block the direct switch.
     let dom_idx = (dom as usize).min(MAX_DOMAINS - 1);
-    let cur_tid = CORE[c].cur_tid.load(Ordering::Relaxed);
     if !rq_is_highest_prio(c, dom_idx, t.prio) {
         // A queued thread at a higher (or equal) priority exists. Check
         // whether every such entry is a postponed sporadic thread; if not,
         // the direct switch is not allowed.
+        let cur_tid = CORE[c].cur_tid.load(Ordering::Relaxed);
         let now = crate::clock::now();
         let hi = rq_highest_prio(c, dom_idx);
         if hi as u16 >= my_prio {
@@ -1533,7 +1540,7 @@ pub(crate) fn fastpath_can_pick_prio(core: usize, tid: usize, cur_prio: Option<u
 #[inline(always)]
 pub(crate) fn fastpath_restore(next: usize) -> ! {
     let core = crate::smp::this_cpu() & (MAX_CORES - 1);
-    let t = task_ref(next);
+    let t = task_fast(next);
     let (cr3, tls_base, fpu_disabled, fptr) = (t.cr3, t.tls_base, t.fpu_disabled, t.regs.as_ptr());
     if cr3 != 0 && CORE[core].cr3_root.load(Ordering::Relaxed) != cr3 {
         let cr3v = crate::paging::cr3_value(cr3, crate::object::vspace_pcid(cr3));
@@ -1579,23 +1586,24 @@ pub(crate) fn fastpath_restore(next: usize) -> ! {
 #[inline(always)]
 pub(crate) fn fastpath_switch_to(core: usize, prev: usize, next: usize) {
     let c = core & (MAX_CORES - 1);
+    let nt = task_fast(next);
     // seL4 switchToThread_fp invariant: the thread being switched to is not in
     // the ready queue (it was dequeued from the endpoint), and the switching-
     // away thread is blocking. A timer tick may have appended `prev` to the
     // ready queue just before this fastpath; dequeue both so neither is both
     // running and queued.
-    if prev != 0 && valid_tid(prev) && task_ref(prev).sched_queued {
+    if prev != 0 && valid_tid(prev) && task_fast(prev).sched_queued {
         rq_remove_locked(prev);
     }
-    if valid_tid(next) && task_ref(next).sched_queued {
+    if nt.sched_queued {
         rq_remove_locked(next);
     }
     // seL4 setVMRoot: only touch the VSpace TLB bitmap when the address space
     // actually changes. Same-VSpace pairs (the common case) share one root
     // page, and an unconditional set/clear would bounce that cache line
     // between cores.
-    let pcr3 = if prev != 0 { task(prev).cr3 } else { 0 };
-    let ncr3 = task(next).cr3;
+    let pcr3 = if prev != 0 { task_fast(prev).cr3 } else { 0 };
+    let ncr3 = nt.cr3;
     if pcr3 != ncr3 {
         if pcr3 != 0 { crate::object::vspace_tlb_bitmap_clear(pcr3, c); }
         if ncr3 != 0 { crate::object::vspace_tlb_bitmap_set(ncr3, c); }
