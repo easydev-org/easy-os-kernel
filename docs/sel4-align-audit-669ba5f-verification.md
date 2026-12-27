@@ -1596,3 +1596,45 @@ Measured (KVM pod, `-c 0,2,4,6`): mcbench single pair 1034-1550 cycles/op,
 Verified at `62d74b88`: ktest x86_64 582/0, aarch64 473/0, riscv64 471/0;
 coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
 `abi_check.py` `ABI_CHECK_PASS`.
+
+## Update: seL4 scReply stack / replySC-at-head / VTable-root fastpath checks (2026-12-27, 358bd383)
+
+Aligned the remaining MCS reply-stack and fastpath precondition mechanisms with
+seL4 `include/object/reply.h`, `src/object/reply.c`, `src/object/endpoint.c`,
+`src/object/schedcontext.c` and `src/fastpath/fastpath.c`:
+
+- `ScState` now holds seL4 `scReply` (call-stack head). `reply_obj_push_sc` /
+  `reply_obj_pop_sc` implement `reply_push` / `reply_pop` exactly:
+  `reply->replySC` (ReplyState.sc) is non-NULL only for the stack head; pushing
+  clears the old head's replySC, linking prev/next; popping restores the
+  previous reply's replySC. `break_reply_chain_at` clears scReply/replySC at
+  the head. `schedContext_unbindReply` clears only the SC head reply instead of
+  scanning every reply object.
+- `replyCanGrant` is set from the receiver's Recv endpoint cap
+  (`cap_endpoint_cap_get_capCanGrant`, seL4 receiveIPC) and preserved by Call,
+  which only sets replyTCBPtr (`reply_set_tcb`). MCS Reply grants using
+  `replyTCB.replyCanGrant` only (seL4 `performInvocation_Reply`). The slow path
+  `send_ipc`/`receive_ipc`/`fastpath_call` now share this invariant.
+- `fastpath_call` / `fastpath_reply_recv` check the VTable root of the current
+  thread and the switch target with seL4 `isValidVTableRoot_fp` +
+  `findMapForASID`: the TCB VTable slot must be a mapped VSpace cap and the
+  ASID map must be type VSpace with root == the TCB root page
+  (`tcb_vtable_root_valid`, `asid_map_entry`).
+- `fastpath_reply_recv` follows seL4's post-point-of-no-return order: set the
+  server BlockedOnReceive with the reply object and its `replyCanGrant` from
+  the Recv cap, donate the SC back to the caller, `reply_pop`, then transfer
+  the reply MRs.
+- slow path `do_reply_transfer` / `cancel_ipc` follow seL4 `reply_remove` /
+  `reply_remove_tcb` (pop from SC stack or break the chain; a cancelled
+  BlockedOnReply caller no longer pulls a donated SC back from the callee).
+
+Note: `ScState` shrunk to 64 bytes with the same fields as before plus `reply`
+(`max_refills` duplicate removed; `core` packed to u8) so SC core + 2 refills
++ Entry still fits in the 128-byte minimum SchedContext.
+
+Measured (KVM pod, `-c 0,2,4,6`): mcbench single pair 1061-1136 cycles/op
+(median 1108); seL4 single-core Call/ReplyRecv 690/574 (non-MCS images).
+
+Verified at `358bd383`: ktest x86_64 582/0, aarch64 473/0, riscv64 471/0;
+coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
+`abi_check.py` `ABI_CHECK_PASS`.
