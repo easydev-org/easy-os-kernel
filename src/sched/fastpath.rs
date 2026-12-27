@@ -195,7 +195,7 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
         st.queued_recv_ep = ep_id;
     }
     crate::object::reply_obj_link_tcb_grant(reply_obj, tid as i32, ep_cap.can_grant());
-    e.receivers.push(tid);
+    e.receivers.push_valid(tid);
     // Unlink the caller from its reply, donate the SC back (schedContext_donate)
     // and pop the reply from the SC's call stack (seL4 reply_pop).
     {
@@ -203,7 +203,11 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
         ct.pending_reply_obj = ct.saved_reply_obj;
         ct.saved_reply_obj = 0;
     }
-    let _ = return_donated_sc_locked(tid);
+    if cur.sc_donated_from == caller as i32 {
+        fastpath_return_sc_to_caller(tid, caller);
+    } else {
+        let _ = return_donated_sc_locked(tid);
+    }
     let _ = crate::object::reply_obj_pop_sc(reply_obj);
     let ct2 = task_fast(caller);
     let caller_sc = ct2.sc_obj;

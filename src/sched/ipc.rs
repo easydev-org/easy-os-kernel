@@ -1011,6 +1011,29 @@ pub(crate) fn fastpath_donate_sc_push(caller: usize, dest: usize, reply_obj: u64
     crate::object::reply_obj_push_sc(reply_obj, sc);
 }
 
+/// seL4 `schedContext_donate(sc, caller)` on the ReplyRecv fastpath: the server
+/// `tid` returns the SC it holds to `caller` (the thread that donated it) and
+/// becomes passive. Both tids are validated by the caller and the donation
+/// relation was verified (`srv.sc_donated_from == caller`).
+#[inline(always)]
+pub(crate) fn fastpath_return_sc_to_caller(tid: usize, caller: usize) {
+    let srv = task_fast(tid);
+    let (b, per, rem, pend, obj, idx) = (
+        srv.sc_budget, srv.sc_period, srv.sc_remaining, srv.sc_period_end, srv.sc_obj, srv.sc_refill_idx,
+    );
+    debug_assert!(srv.sc_donated_from == caller as i32);
+    {
+        let s = task_mut_fast(tid);
+        s.sc_budget = 0; s.sc_period = 0; s.sc_remaining = 0; s.sc_period_end = 0;
+        s.sc_obj = 0; s.sc_refill_idx = 0; s.sc_donated_from = -1;
+    }
+    {
+        let c = task_mut_fast(caller);
+        c.sc_budget = b; c.sc_period = per; c.sc_remaining = rem; c.sc_period_end = pend;
+        c.sc_obj = obj; c.sc_refill_idx = idx;
+    }
+}
+
 /// Cancel blocked senders with matching badge on an Endpoint (CNode_CancelBadgedSends).
 pub fn cancel_badged_sends(ep_id: u64, badge: u64) -> u64 {
     let _l = crate::sync::sched_lock();

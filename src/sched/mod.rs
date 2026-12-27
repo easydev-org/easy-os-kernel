@@ -2044,6 +2044,21 @@ impl WaitQ {
         }
         self.tail = Self::enc(tid);
     }
+    /// Append an already-validated tid (fastpath: the receiver tid was checked
+    /// earlier in the same critical section; avoids re-checking valid_tid and a
+    /// second table lookup on the common empty-queue case).
+    #[inline(always)]
+    pub fn push_valid(&mut self, tid: usize) {
+        let t = task_mut_fast(tid);
+        t.ep_prev = self.tail;
+        t.ep_next = 0;
+        if self.tail != 0 {
+            if let Some(pt) = Self::link_get(self.tail) { task_mut_fast(pt).ep_next = Self::enc(tid); }
+        } else {
+            self.head = Self::enc(tid);
+        }
+        self.tail = Self::enc(tid);
+    }
     #[inline]
     pub fn pop(&mut self) -> Option<usize> {
         let h = Self::link_get(self.head)?;
