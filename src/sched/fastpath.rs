@@ -104,10 +104,7 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
         // seL4 fastpath_call MCS: the SC is moved to the passive dest, then
         // reply_push(sc, reply) links the reply object as the SC's call-stack
         // head (reply->replySC = sc only for the head).
-        let _ = donate_sc_locked(tid, dest);
-        if let Some(sc) = { let d = task_fast(dest); if d.sc_obj != 0 { Some(d.sc_obj) } else { None } } {
-            crate::object::reply_obj_push_sc(reply_obj, sc);
-        }
+        fastpath_donate_sc_push(tid, dest, reply_obj);
     }
 
     // seL4 sendIPC: refill_unblock_check for a sporadic SC becoming active.
@@ -115,8 +112,7 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     let dt2 = task_fast(dest);
     let dest_sc = dt2.sc_obj;
     if dest_sc != 0 && dt2.sc_period != 0 {
-        let cur_sc = cur.sc_obj;
-        if dest_sc != cur_sc && crate::object::sc_live(dest_sc) {
+        if dest_sc != cur.sc_obj && crate::object::sc_live(dest_sc) {
             crate::object::sc_refill_unblock(dest_sc, crate::clock::now());
         }
     }

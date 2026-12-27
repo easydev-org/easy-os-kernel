@@ -90,6 +90,9 @@ impl FpuArea {
     }
 }
 
+/// Architectural-default FPU state used when a thread has no TCB backing.
+pub static INIT_FPU: FpuArea = FpuArea::init_state();
+
 #[repr(C, align(64))]
 pub struct Task {
     pub state: u8,
@@ -550,24 +553,23 @@ pub fn switch_local_fpu_owner(new_owner: usize) {
         }
         crate::arch::fpu_enable_hw();
         CORE[c].fpu_ts.store(false, Ordering::Relaxed);
+        // The FPU area is a field of the Task itself (seL4 tcbArch.tcbContext
+        // .fpuState); save/load it in place via the Task pointer, without an
+        // object-table lookup or a by-value copy of the 1 KiB area.
         if old != 0 && valid_tid(old) {
-            let ot = task_mut(old);
+            let ot = task_fast(old);
             if !ot.fpu_disabled {
-                if ot.tcb_obj != 0 {
-                    let p = crate::object::tcb_fpu_ptr(ot.tcb_obj);
-                    if !p.is_null() { unsafe { save_fpu_state(p as *mut u8); } }
-                }
+                unsafe { save_fpu_state(&ot.fpu as *const FpuArea as *mut u8); }
             }
         }
         if new_owner != 0 && valid_tid(new_owner) {
-            let nt = task_mut(new_owner);
+            let nt = task_fast(new_owner);
             if nt.fpu_disabled {
                 crate::arch::fpu_disable_hw();
                 CORE[c].fpu_ts.store(true, Ordering::Relaxed);
             } else {
-                let fpu = if nt.tcb_obj != 0 { crate::object::tcb_fpu(nt.tcb_obj) } else { FpuArea::init_state() };
-                let xsave = crate::cpu::XSAVE_ENABLED.load(Ordering::Relaxed);
-                unsafe { load_fpu_state(fpu.0.as_ptr(), xsave as u64) };
+                let xsave = crate::cpu::XSAVE_ENABLED.load(Ordering::Relaxed) as u64;
+                unsafe { load_fpu_state(&nt.fpu as *const FpuArea as *const u8, xsave); }
             }
         } else {
             crate::arch::fpu_disable_hw();

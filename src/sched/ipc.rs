@@ -937,15 +937,14 @@ pub(crate) fn reply_from_kernel_success_empty(tid: usize) {
 
 // ---- SC donation (MCS) ----
 #[inline(always)]
-#[inline(always)]
 pub(crate) fn donate_sc_locked(caller: usize, rid: usize) -> bool {
+    if rid == caller { return false; }
     let ct = task_ref(caller);
     // seL4: donation is keyed on tcbSchedContext != NULL, not period != 0; a
     // round-robin SC has period == 0 but is still a scheduling context.
     if ct.sc_obj == 0 || !crate::object::sc_live(ct.sc_obj) { return false; }
     let rt = task_ref(rid);
     if rt.sc_obj != 0 || rt.sc_donated_from >= 0 { return false; }
-    if rid == caller { return false; }
     let (b, per, rem, pend, obj, idx) = (
         ct.sc_budget, ct.sc_period, ct.sc_remaining, ct.sc_period_end, ct.sc_obj, ct.sc_refill_idx,
     );
@@ -981,6 +980,35 @@ pub(crate) fn return_donated_sc_locked(tid: usize) -> bool {
         c.sc_obj = obj; c.sc_refill_idx = idx;
     }
     true
+}
+
+/// seL4 `schedContext_donate` fastpath form + `reply_push(sc, reply)`:
+/// the caller's live SC is moved to the passive receiver and the reply object
+/// is pushed onto the SC's call stack (reply->replySC = sc only for the head).
+/// Preconditions verified by the caller: caller has a live SC, receiver has
+/// none, receiver is not currently inside a call stack, and reply != 0.
+/// Returns the donated SC object id (0 on failure, no state modified).
+#[inline(always)]
+pub(crate) fn fastpath_donate_sc_push(caller: usize, dest: usize, reply_obj: u64) {
+    let ct = task_fast(caller);
+    let sc = ct.sc_obj;
+    debug_assert!(sc != 0 && crate::object::sc_live(sc));
+    debug_assert!(task_fast(dest).sc_obj == 0 && dest != caller);
+    let (b, per, rem, pend, idx) = (
+        ct.sc_budget, ct.sc_period, ct.sc_remaining, ct.sc_period_end, ct.sc_refill_idx,
+    );
+    {
+        let c = task_mut_fast(caller);
+        c.sc_budget = 0; c.sc_period = 0; c.sc_remaining = 0; c.sc_period_end = 0;
+        c.sc_obj = 0; c.sc_refill_idx = 0;
+    }
+    {
+        let r = task_mut_fast(dest);
+        r.sc_budget = b; r.sc_period = per; r.sc_remaining = rem; r.sc_period_end = pend;
+        r.sc_obj = sc; r.sc_refill_idx = idx;
+        r.sc_donated_from = caller as i32;
+    }
+    crate::object::reply_obj_push_sc(reply_obj, sc);
 }
 
 /// Cancel blocked senders with matching badge on an Endpoint (CNode_CancelBadgedSends).
