@@ -74,9 +74,15 @@ changes (`88fa1e8a`) and the seL4-style fastpath (`f5e777f4`):
 | native Linux | eventfd signal+wait | ~425-460 ns/op |
 | easyrt base-linux | Call+ReplyRecv round-trip | ~10.2 us/op |
 | easyrt base-linux | eventfd signal+wait | ~445-460 ns/op |
-| seL4 single-core (sel4bench) | `seL4_Call` / `seL4_ReplyRecv` | 692 / 573 cycles |
-| seL4-SMP4 | per-pair, 1 / 2 / 3 pairs | ~2400-2585 / ~3070-3585 / ~5300-8285 cycles/op |
-| easyos mcbench | per-pair, 1 / 2 / 3 pairs | ~910-1575 / ~925-3218 / ~1210-1580 cycles/op |
+| seL4 single-core (sel4bench, non-MCS) | `seL4_Call` / `seL4_ReplyRecv` | 691 / 575 cycles |
+| seL4 single-core (sel4bench, **MCS**) | `seL4_Call` / `seL4_ReplyRecv` | 692 / 588 cycles |
+| seL4-SMP4 | per-pair, 1 / 2 / 3 pairs | ~2436 / ~3016 / ~5539 cycles/op |
+| easyos mcbench | per-pair, 1 / 2 / 3 pairs | ~707 / ~894 / ~1065 cycles/op |
+
+Later same-window run (2026-12-27, after FPU in-place switch + fastpath SC
+donation, `e626a4c3`): easyos median 1/2/3 pairs = 707 / 894 / 1065
+cycles/op vs seL4-SMP4 2755 / 3154 / 5539 (5.2x throughput at 3 pairs);
+seL4 single-core 691/575 (non-MCS), 692/588 (MCS).
 
 Base-linux matches native Linux within a few percent (the cost is the Linux
 socket/eventfd transport itself). easyos improved from ~16k/22k/66k cycles/op
