@@ -1716,3 +1716,19 @@ A/B (12 rounds): median 817 -> 757 cycles/op, min 749. Post-commit 6 runs:
 Verified: ktest x86_64 582/0, aarch64 473/0, riscv64 471/0; coreland
 QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`; `abi_check.py`
 `ABI_CHECK_PASS`.
+
+## Update: reuse loaded Task in fastpath priority/switch/restore (2026-12-27, fec407c1)
+
+- `fastpath_can_pick_prio_t` takes the candidate Task already loaded by the
+  caller (`dt` for Call, `ct` for ReplyRecv); avoids re-reading TASKS_PTR/LEN
+  and re-checking bounds in the priority/domain/isHighestPrio check.
+- `fastpath_switch_to` / `fastpath_restore` use `task_fast` for the validated
+  prev/next tids (single task-table pointer load, no len/null re-check).
+
+A/B (16 rounds): median 813 -> 758 cycles/op, min 733. Post-commit single-pair
+runs: 672 734 735 785 811 1220 (best 672, median ~760). Same-window seL4
+(non-MCS sel4bench) `seL4_Call`/`seL4_ReplyRecv` = 691-693 / 573-577.
+
+Verified at `fec407c1`: ktest x86_64 582/0, aarch64 473/0, riscv64 471/0;
+coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
+`abi_check.py` `ABI_CHECK_PASS`.
