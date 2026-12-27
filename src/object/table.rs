@@ -1360,6 +1360,12 @@ pub fn reply_obj_can_grant(id: u64) -> bool {
     id != 0 && reply_state_at(id).can_grant()
 }
 
+/// True when the reply object's `replyTCBPtr` names `caller`.
+#[inline(always)]
+pub fn reply_obj_is(id: u64, caller: i32) -> bool {
+    id != 0 && reply_state_at(id).to() == caller
+}
+
 #[inline(always)]
 pub fn reply_obj_info(id: u64) -> Option<i32> {
     if id == 0 { return None; }

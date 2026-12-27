@@ -60,7 +60,7 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     // reply object it passed to Recv must exist and be linked to it.
     let reply_obj = dt.pending_reply_obj;
     if reply_obj == 0 { return false; }
-    if crate::object::reply_obj_info(reply_obj) != Some(dest as i32) { return false; }
+    if !crate::object::reply_obj_is(reply_obj, dest as i32) { return false; }
     if dt.sc_obj != 0 { return false; }
     if cur.sc_obj == 0 || !crate::object::sc_live(cur.sc_obj) { return false; }
     // seL4 fastpath_call: only test isHighestPrio when the destination has a
@@ -69,7 +69,10 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     if !fastpath_can_pick_prio_t(core, dest, dt, Some(cur.prio)) { return false; }
 
     // ---- point of no return ----
-    e.receivers.pop();
+    // seL4 fastpath_call dequeues the receiver directly (head = next, tail
+    // unchanged unless the queue becomes empty). The common case is a
+    // single-node queue.
+    e.receivers.pop_head_fast(dest);
     let badge = ep_cap.badge();
     let len = mi_length(mi_from_word(info)) as usize;
 

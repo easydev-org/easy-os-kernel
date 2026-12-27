@@ -2065,6 +2065,23 @@ impl WaitQ {
         self.remove(h);
         Some(h)
     }
+    /// seL4 fastpath dequeue: pop the head node whose tid is already known
+    /// (`head == tid`), avoiding valid_tid and the linked-list walk when the
+    /// queue is a single node (the common fastpath case).
+    #[inline(always)]
+    pub fn pop_head_fast(&mut self, tid: usize) {
+        let t = task_mut_fast(tid);
+        let next = t.ep_next;
+        t.ep_prev = 0;
+        t.ep_next = 0;
+        t.ep_side = 0;
+        self.head = next;
+        if next != 0 {
+            if let Some(nt) = Self::link_get(next) { task_mut_fast(nt).ep_prev = 0; }
+        } else {
+            self.tail = 0;
+        }
+    }
     #[inline(always)]
     pub fn remove(&mut self, tid: usize) {
         if !valid_tid(tid) { return; }
