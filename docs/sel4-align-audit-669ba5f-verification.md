@@ -1777,3 +1777,23 @@ replyTCB+replyCanGrant in one store (`reply_obj_link_tcb_grant`).
 Verified at `18ed14ef`: ktest x86_64 582/0, aarch64 473/0, riscv64 471/0;
 coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
 `abi_check.py` `ABI_CHECK_PASS`.
+
+## Update: single-read reply head + VTable checks on loaded Task (2026-12-27, bbd29772)
+
+- `tcb_vtable_root_valid_t` uses the caller's already-loaded Task (`dt` in
+  `fastpath_call`, `ct` in `fastpath_reply_recv`).
+- `reply_obj_fp_head` returns `(replyTCB, replySC)` from one ReplyState read
+  and rejects non-head replies (`replyPrev != 0`) in the same check,
+  replacing separate `reply_chain_prev` + `reply_obj_info` + `reply_obj_sc`
+  reads.
+- `fastpath_reply_recv` reads the reply head once.
+
+A/B: noise band (780 vs 796 and 810 vs 796 medians); kept as a structural
+simplification.
+
+Post-commit single-pair runs: 761 710 775 751 - 730 800 694 (median ~755,
+best 694) vs seL4-MCS Call/ReplyRecv 692/590.
+
+Verified at `bbd29772`: ktest x86_64 582/0, aarch64 473/0, riscv64 471/0;
+coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
+`abi_check.py` `ABI_CHECK_PASS`.
