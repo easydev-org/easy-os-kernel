@@ -1638,3 +1638,43 @@ Measured (KVM pod, `-c 0,2,4,6`): mcbench single pair 1061-1136 cycles/op
 Verified at `358bd383`: ktest x86_64 582/0, aarch64 473/0, riscv64 471/0;
 coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
 `abi_check.py` `ABI_CHECK_PASS`.
+
+## Update: x86 fastpath cost cuts — stts + inline VTable-root checks (2026-12-27, 3eeadcaf)
+
+Profiled the fastpath per Call+ReplyRecv pair on core 1 (rdtsc marks around
+`syscall_dispatch_entry`, `fastpath_call`/`fastpath_reply_recv` pre-check,
+point-of-no-return state update, `fastpath_switch_to`, `fastpath_restore`
+CR3/FPU/TLS/gs+sysret). Cuts:
+
+- `fpu_disable_hw` on x86_64 uses `stts` (`0F 06`) instead of `mov cr0` /
+  `or $8` / `mov cr0` to set CR0.TS: same architectural effect (seL4
+  `disableFpu`), no CR0 read/write round-trip.
+  A/B `stts` vs prior: median 1072 -> 812 cycles/op, min 757.
+- `tcb_base` / `tcb_slot` / `tcb_vtable_root_valid` / `asid_map_entry` /
+  `asid_pool_at_base` are `#[inline(always)]`; `asid_map_entry` reads the
+  ASID pool page directly through the ASID table (seL4 `x86KSASIDTable`
+  model; the slot is cleared when the pool is destroyed) instead of the
+  linear `asid_pool_is_live` vector scan.
+  A/B inline VTable checks: median 1234 -> 1112 cycles/op, min 973.
+- Removed the redundant current-thread VTable-root check in `fastpath_call`
+  / `fastpath_reply_recv`; seL4 validates only the switch target's VTable.
+
+Same-window single-core comparison (KVM pod, `taskset -c 0,2,4,6`, each
+Call+ReplyRecv pair, seL4 sel4bench JSON `seL4_Call`/`seL4_ReplyRecv` with
+same_vspace=true 691/575 cycles/op):
+
+| round | easyos mcbench single pair | seL4 Call | seL4 ReplyRecv |
+|---|---|---|---|
+| 1 | 818 | 691 | 573 |
+| 2 | 852 | 691 | 576 |
+| 3 | 764 | 692 | 574 |
+| 4 | 773 | 691 | 575 |
+| 5 | 842 | 691 | 573 |
+
+easyos single pair 764-852 cycles/op (median ~818) vs seL4 691/575; gap is now
+~1.2-1.4x on the non-MCS seL4 images (easyos is MCS and performs per-Call SC
+donation/reply stack bookkeeping the non-MCS image does not).
+
+Verified at `3eeadcaf`: ktest x86_64 582/0, aarch64 473/0, riscv64 471/0;
+coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
+`abi_check.py` `ABI_CHECK_PASS`.
