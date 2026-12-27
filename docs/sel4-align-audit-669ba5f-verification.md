@@ -1541,3 +1541,27 @@ Native Linux Call+ReplyRecv ~10.8 us/op, eventfd ~427 ns/op; base-linux
 Verified at `16e97bf4`: ktest x86_64 KVM 580/0, aarch64 TCG 473/0, riscv64 TCG
 471/0; coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
 `abi_check.py` `ABI_CHECK_PASS`.
+
+## Update: fastpath_restore, kernel-IF semantics, fastpath entry (2026-12-27, 686e8f37)
+
+- `fastpath_call` / `fastpath_reply_recv` are NORETURN on x86_64: after
+  `switchToThread_fp` they call `fastpath_restore` (seL4 `fastpath_restore`),
+  which restores the target's CR3/FPU/FS/GS frame and `sysretq`s directly.
+- Kernel syscall entry keeps IF disabled (seL4 FMASK semantics); `preempt_point`
+  opens a brief window. Per-core scheduler lock is a plain flag with interrupt
+  save/restore (no atomic MCS queue traffic); `syscall_dispatch_entry` calls a
+  dedicated non-inlined `fastpath_try` before the generic 1.4 KiB dispatch
+  frame; `notification_state` is lock-free volatile read; `fastpath_call` skips
+  `isHighestPrio` when dest priority >= caller (seL4 condition); hot helpers
+  inlined (`task`/`task_mut`/`fast_lookup_cap_t`/`ep`/`WaitQ`/bitmap/
+  `fastpath_can_pick_prio`/`fastpath_restore`/`vspace_pcid_gen`).
+
+Measured (KVM pod, `-c 0,2,4,6`, `bench/run_bench.sh`, 5 rounds): easyos
+mcbench median 1/2/3 pairs = 1293 / 1204 / 1571 cycles/op (single-pair best
+910-955); seL4-SMP4 2481 / 3385 / 5604; easyos 3.57x seL4-SMP4 throughput at
+3 pairs. seL4 single-core Call/ReplyRecv 690/574 cycles/op; easyos single pair
+still ~1.3-1.9x (best rounds 910-1000).
+
+Verified at `686e8f37`: ktest x86_64 KVM 580/0, aarch64 TCG 473/0, riscv64 TCG
+471/0; coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
+`abi_check.py` `ABI_CHECK_PASS`.
