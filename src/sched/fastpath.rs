@@ -70,7 +70,6 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
 
     // ---- point of no return ----
     e.receivers.pop();
-    clear_queue_slot(dest, false);
     let badge = ep_cap.badge();
     let len = mi_length(mi_from_word(info)) as usize;
 
@@ -84,13 +83,13 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
         rt.pending_reply_obj = 0;
         rt.blk_kind = BLK_NONE;
         rt.blk_obj = 0;
+        rt.queued_recv_ep = 0;
         rt.state = ST_RUNNABLE;
     }
 
     // Link the reply object to the caller (seL4 reply_link_caller).
     {
-        crate::object::reply_obj_set(reply_obj, tid as i32);
-        crate::object::reply_obj_set_grant(reply_obj, ep_cap.can_grant());
+        crate::object::reply_obj_link(reply_obj, tid as i32, ep_cap.can_grant());
         let ct = task_mut(tid);
         let prev_r = ct.pending_reply_obj;
         if prev_r != 0 { crate::object::reply_chain_push(prev_r, reply_obj); }
@@ -186,8 +185,7 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
         ct.blk_obj = 0;
         ct.state = ST_RUNNABLE;
     }
-    crate::object::reply_obj_set(reply_obj, -1);
-    let _ = crate::object::reply_chain_pop(reply_obj);
+    crate::object::reply_obj_unlink(reply_obj);
     // Return a donated SC to the caller before the server blocks again.
     let _ = return_donated_sc_locked(tid);
     let ct2 = task_ref(caller);

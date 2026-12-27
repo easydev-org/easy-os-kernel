@@ -1291,6 +1291,30 @@ pub fn reply_obj_set(id: u64, caller: i32) -> bool {
 pub fn reply_obj_set_grant(id: u64, can_grant: bool) {
     if id != 0 { reply_state_at(id).set_can_grant(can_grant); }
 }
+/// Link a reply object to `caller` with `can_grant` in one state write
+/// (seL4 `reply_link_caller`: replyTCB + replyCanGrant).
+#[inline(always)]
+pub fn reply_obj_link(id: u64, caller: i32, can_grant: bool) {
+    if id != 0 {
+        let r = reply_state_at(id);
+        let g = if can_grant { 1u64 << 32 } else { 0 };
+        r.tcb_grant = g | (caller as u32 as u64);
+    }
+}
+/// Unlink a reply object from its caller and its chain in one pass
+/// (seL4 reply_unlink: replyTCB = NULL, reply_pop/break chain).
+#[inline(always)]
+pub fn reply_obj_unlink(id: u64) {
+    if id == 0 { return; }
+    let r = reply_state_at(id);
+    let prev = r.prev;
+    let next = r.next;
+    if prev != 0 { reply_state_at(prev).next = 0; }
+    if next != 0 { reply_state_at(next).prev = 0; }
+    r.prev = 0;
+    r.next = 0;
+    r.set_to(-1);
+}
 pub fn reply_obj_can_grant(id: u64) -> bool {
     id != 0 && reply_state_at(id).can_grant()
 }
