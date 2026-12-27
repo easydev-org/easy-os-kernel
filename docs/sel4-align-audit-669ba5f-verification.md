@@ -1797,3 +1797,33 @@ best 694) vs seL4-MCS Call/ReplyRecv 692/590.
 Verified at `bbd29772`: ktest x86_64 582/0, aarch64 473/0, riscv64 471/0;
 coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
 `abi_check.py` `ABI_CHECK_PASS`.
+
+## Update: FPU in-place switch + fastpath SC donation inline; full bench table (2026-12-27, e626a4c3 / 5ecc69db)
+
+Changes:
+- `switch_local_fpu_owner` saves/loads the FPU area as a field of the Task
+  itself (seL4 `tcbArch.tcbContext.fpuState`) via the Task pointer, instead of
+  `tcb_fpu_ptr(tcb_obj)` (object-table lookup) and a by-value copy of the
+  1 KiB `FpuArea` on every owner switch.
+  A/B (12 rounds): median 773 -> 750 cycles/op, min 695.
+- `fastpath_donate_sc_push`: inlined seL4 `schedContext_donate` + `reply_push`
+  for the fastpath_call case; `donate_sc_locked` rejects self-donation before
+  task lookups. (A/B in noise band: 753 vs 803-910; kept as simplification.)
+
+Full `bench/run_bench.sh` same-window run (KVM pod, `-c 0,2,4,6`, 3 rounds each
+for easyos/seL4-SMP, single rounds for the other rows):
+
+| layer | metric | result |
+|---|---|---|
+| seL4 single-core (non-MCS) | Call / ReplyRecv | 691 / 575 cycles/op |
+| seL4 single-core (MCS) | Call / ReplyRecv | 692 / 588 cycles/op |
+| easyos mcbench | per-pair 1 / 2 / 3 pairs (median) | **707 / 894 / 1065 cycles/op** |
+| seL4-SMP4 | per-pair 1 / 2 / 3 pairs (median) | 2755 / 3154 / 5539 cycles/op |
+
+easyos 3-pair throughput is 5.2x seL4-SMP4 (1065 vs 5539 cycles/op); single-pair
+easyos 707 (best 693-706 across runs) vs seL4-MCS Call 692 / ReplyRecv 588 —
+Call is at parity, the ReplyRecv half remains ~1.2x.
+
+Verified at `e626a4c3`: ktest x86_64 582/0, aarch64 473/0, riscv64 471/0;
+coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
+`abi_check.py` `ABI_CHECK_PASS`.
