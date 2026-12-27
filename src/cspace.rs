@@ -113,7 +113,7 @@ pub fn lookup_cap(tid: usize, cptr: u64) -> Result<(Cap, SlotRef), LookupFault> 
 /// seL4 `lookup_fp`: fast capability lookup for the common case of a thread
 /// whose CSpace root is a standard radix-12 CNode with the root guard. Falls
 /// back to None (caller takes the slow path) for any other CSpace shape.
-#[inline]
+#[inline(always)]
 pub fn fast_lookup_cap_t(t: &sched::Task, cptr: u64) -> Option<Cap> {
     // Task.root_cap mirrors the TCB embedded CSpace-root slot (tcb_set_slot)
     // and is updated whenever the task's CSpace root changes; read it directly

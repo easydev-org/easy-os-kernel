@@ -1149,6 +1149,7 @@ pub fn create_full(_ty: ObjType, _mmio_base: u64, _mmio_len: u64) -> Option<u64>
 static EMPTY_EP: SyncCell<crate::sched::Endpoint> = SyncCell::new(crate::sched::Endpoint::new());
 
 /// seL4 `endpoint_t` lives in the endpoint object's own untyped memory.
+#[inline(always)]
 pub(crate) fn ep_queue_at(base: u64) -> &'static mut crate::sched::Endpoint {
     if base != 0 {
         unsafe { &mut *(base as *mut crate::sched::Endpoint) }
@@ -1248,6 +1249,7 @@ pub fn init_sched_context_memory(base: u64, size_bits: u32) {
 static EMPTY_REPLY: SyncCell<ReplyState> = SyncCell::new(ReplyState::new());
 
 /// seL4 `reply_t` lives in the reply object's own untyped memory.
+#[inline(always)]
 pub(crate) fn reply_state_at(base: u64) -> &'static mut ReplyState {
     if base != 0 {
         unsafe { &mut *(base as *mut ReplyState) }
@@ -1277,6 +1279,7 @@ pub fn endpoint_queue_by_index(i: usize) -> Option<&'static mut crate::sched::En
     endpoint_base_at(i).map(ep_queue_at)
 }
 
+#[inline(always)]
 pub fn reply_obj_set(id: u64, caller: i32) -> bool {
     if id == 0 { return false; }
     reply_state_at(id).set_to(caller);
@@ -1284,6 +1287,7 @@ pub fn reply_obj_set(id: u64, caller: i32) -> bool {
 }
 
 /// seL4 MCS `reply_tcb.replyCanGrant`: set when the call is linked.
+#[inline(always)]
 pub fn reply_obj_set_grant(id: u64, can_grant: bool) {
     if id != 0 { reply_state_at(id).set_can_grant(can_grant); }
 }
@@ -1291,6 +1295,7 @@ pub fn reply_obj_can_grant(id: u64) -> bool {
     id != 0 && reply_state_at(id).can_grant()
 }
 
+#[inline(always)]
 pub fn reply_obj_info(id: u64) -> Option<i32> {
     if id != 0 && reply_state_at(id).to() >= 0 {
         Some(reply_state_at(id).to())
@@ -1472,12 +1477,14 @@ pub fn reply_chain_break(id: u64) {
 }
 
 /// Previous link in a reply chain (0 = this reply is the chain head).
+#[inline(always)]
 pub fn reply_chain_prev(id: u64) -> u64 {
     if id == 0 { return 0; }
     reply_state_at(id).prev
 }
 
 /// seL4 `reply_pop`: remove the head reply of a chain and return the next link.
+#[inline(always)]
 pub fn reply_chain_pop(id: u64) -> u64 {
     if id == 0 { return 0; }
     let next = reply_state_at(id).next;

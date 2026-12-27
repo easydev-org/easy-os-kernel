@@ -23,6 +23,7 @@ fn mi_ok(info: u64) -> bool {
 /// message info `info`, using the reply object in `reply_cptr`.
 /// Returns true if handled (the caller must return to user mode directly);
 /// false means "take the slow path" with no state modified.
+#[inline]
 pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     if !mi_ok(info) { return false; }
     let cur = task_ref(tid);
@@ -105,9 +106,11 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     // Round-robin SCs (period == 0) never need refill re-arming.
     let dt2 = task_ref(dest);
     let dest_sc = dt2.sc_obj;
-    if dest_sc != 0 && dt2.sc_period != 0 && crate::object::sc_live(dest_sc) {
+    if dest_sc != 0 && dt2.sc_period != 0 {
         let cur_sc = cur.sc_obj;
-        if dest_sc != cur_sc { crate::object::sc_refill_unblock(dest_sc, crate::clock::now()); }
+        if dest_sc != cur_sc && crate::object::sc_live(dest_sc) {
+            crate::object::sc_refill_unblock(dest_sc, crate::clock::now());
+        }
     }
 
     fastpath_switch_to(core, tid, dest);
@@ -120,6 +123,7 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
 /// seL4 `fastpath_reply_recv`: current thread `tid` replies via the reply
 /// object in `reply_cptr` and then receives on endpoint `cptr` (ReplyRecv).
 /// Returns true if handled; false means "take the slow path" untouched.
+#[inline]
 pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: u64) -> bool {
     if !mi_ok(info) { return false; }
     let cur = task_ref(tid);

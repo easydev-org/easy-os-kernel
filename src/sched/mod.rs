@@ -236,12 +236,12 @@ fn tasks_vec() -> &'static mut alloc::vec::Vec<*mut Task> {
 }
 
 /// Number of task slots currently allocated (tid < task_count()).
-#[inline]
+#[inline(always)]
 pub fn task_count() -> usize {
     let n = TASKS_LEN.load(Ordering::Relaxed);
     if n != 0 { n } else { tasks_vec().len() }
 }
-#[inline]
+#[inline(always)]
 pub fn valid_tid(tid: usize) -> bool { tid != 0 && tid < task_count() }
 static CURRENT: SyncCell<usize> = SyncCell::new(0);
 
@@ -271,7 +271,17 @@ static EMPTY_TASK: SyncCell<Task> = SyncCell::new(Task::new());
 /// Return the `tcb_t` for `i`. TCB-bound threads use the TCB object's memory;
 /// tid 0 uses the static idle Task; a detached/never-bound slot maps to the
 /// shared empty Task (read-only by contract; writers bind a TCB first).
+#[inline(always)]
 fn ensure_task(i: usize) -> *mut Task {
+    let len = TASKS_LEN.load(Ordering::Relaxed);
+    if len != 0 {
+        if i < len {
+            let ptr = TASKS_PTR.load(Ordering::Relaxed) as *const *mut Task;
+            let p = unsafe { *ptr.add(i) };
+            if !p.is_null() { return p; }
+        }
+        return EMPTY_TASK.get();
+    }
     if i == 0 { return TASK0.get(); }
     if i >= TASK_TABLE_HARD_LIMIT { return EMPTY_TASK.get(); }
     unsafe {
@@ -901,7 +911,9 @@ pub fn detach_task_slot(tid: usize) {
         }
     }
 }
+#[inline(always)]
 pub fn task_mut(i: usize) -> &'static mut Task { unsafe { &mut *ensure_task(i) } }
+#[inline(always)]
 pub fn task(i: usize) -> &'static Task {
     let len = TASKS_LEN.load(Ordering::Relaxed);
     if len != 0 {
@@ -919,6 +931,7 @@ pub fn task(i: usize) -> &'static Task {
     }
 }
 
+#[inline(always)]
 pub fn task_ref(i: usize) -> &'static Task { task(i) }
 
 /// Mirror the scheduler's IPC blocking/call state into the bound TCB object
@@ -1437,6 +1450,7 @@ pub fn shootdown_vspace_sync(root: u64, _pcid: u16) {
 /// Equivalent to enqueuing `tid` and running `schedule()`/`pick_next` when no
 /// other runnable, domain-matching, non-postponed thread on this core has a
 /// priority >= `tid`'s, and no yield-to is pending. Caller holds the core lock.
+#[inline(always)]
 pub(crate) fn fastpath_can_pick(core: usize, tid: usize) -> bool {
     if YIELD_TO_PENDING.load(Ordering::Relaxed) != 0 { return false; }
     if !valid_tid(tid) { return false; }
@@ -1544,6 +1558,7 @@ pub(crate) fn fastpath_restore(next: usize) -> ! {
 /// Fastpath direct switch: activate `next` on `core` in place of `prev`
 /// without the run-queue round trip (seL4 switchToThread_fp). Caller holds the
 /// core lock and has verified `fastpath_can_pick(core, next)`.
+#[inline(always)]
 pub(crate) fn fastpath_switch_to(core: usize, prev: usize, next: usize) {
     let c = core & (MAX_CORES - 1);
     // seL4 switchToThread_fp invariant: the thread being switched to is not in
@@ -1988,6 +2003,7 @@ impl WaitQ {
     #[inline] pub fn peek(&self) -> Option<usize> { Self::link_get(self.head) }
     fn link_get(v: u32) -> Option<usize> { if v == 0 { None } else { Some((v - 1) as usize) } }
     fn enc(tid: usize) -> u32 { (tid + 1) as u32 }
+    #[inline]
     pub fn push(&mut self, tid: usize) {
         if !valid_tid(tid) { return; }
         let t = task_mut(tid);
@@ -2000,11 +2016,13 @@ impl WaitQ {
         }
         self.tail = Self::enc(tid);
     }
+    #[inline]
     pub fn pop(&mut self) -> Option<usize> {
         let h = Self::link_get(self.head)?;
         self.remove(h);
         Some(h)
     }
+    #[inline]
     pub fn remove(&mut self, tid: usize) {
         if !valid_tid(tid) { return; }
         let t = task_mut(tid);
@@ -2197,8 +2215,11 @@ pub fn deliver_user_fault(words: &[u64], vector: u64, addr: u64, _rip: u64, err:
 /// Preemption point for long-running kernel operations (seL4 `preemptionPoint`).
 /// Lets pending timer interrupts run between chunks of a large untyped reset.
 pub fn preempt_point() {
+    // Syscalls run with interrupts disabled (seL4); briefly open a window
+    // for a pending tick, then restore the disabled state.
     crate::cpu::enable_interrupts();
     for _ in 0..16 { core::hint::spin_loop(); }
+    crate::cpu::disable_interrupts();
 }
 
 /// seL4 `invokeSchedContext_YieldTo`: wake the target thread (if blocked) and

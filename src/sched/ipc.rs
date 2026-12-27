@@ -14,8 +14,9 @@ use crate::regs;
 
 pub(crate) fn reset_eps() {}
 
-#[inline]
+#[inline(always)]
 pub(crate) fn clear_queue_slot_pub(tid: usize, sender: bool) { clear_queue_slot(tid, sender) }
+#[inline(always)]
 pub(crate) fn clear_queue_slot(tid: usize, sender: bool) {
     if !valid_tid(tid) { return; }
     if sender { task_mut(tid).queued_send_ep = 0; }
@@ -27,6 +28,7 @@ static DUMMY_EP: crate::sync::SyncCell<Endpoint> =
 
 pub(crate) fn ep_obj_index(idx: u64) -> Option<usize> { crate::object::endpoint_index(idx) }
 pub(crate) fn epq_at(i: usize) -> Option<&'static mut Endpoint> { crate::object::endpoint_queue_by_index(i) }
+#[inline(always)]
 pub(crate) fn ep(idx: u64) -> &'static mut Endpoint {
     if idx == 0 { return unsafe { &mut *DUMMY_EP.get() }; }
     crate::object::ep_queue_at(idx)
@@ -484,11 +486,15 @@ pub(crate) fn do_reply_transfer(sender: usize, reply_obj: u64, can_grant: bool) 
     // the global SCHED lock; cross-core replies keep the global lock.
     let cur_core = crate::smp::this_cpu() & (MAX_CORES - 1);
     let caller_core = task_ref(caller).pref_cpu as usize;
-    let _l = if caller_core < MAX_CORES && caller_core == cur_core {
-        crate::sync::sched_lock()
+    let _core_g;
+    let _global_g;
+    if caller_core < MAX_CORES && caller_core == cur_core {
+        _core_g = Some(crate::sync::sched_lock());
+        _global_g = None;
     } else {
-        crate::sync::SCHED.lock()
-    };
+        _core_g = None;
+        _global_g = Some(crate::sync::SCHED.lock());
+    }
     let ct = task_ref(caller);
     // seL4 doReplyTransfer: the reply's replyTCBPtr must point at this caller
     // and the caller must be blocked on reply with this reply object linked

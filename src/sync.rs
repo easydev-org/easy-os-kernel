@@ -174,12 +174,42 @@ pub static SCHED: McsLock = McsLock::new();
 /// independent pairs run in parallel. Cross-core setup (pin/enqueue a task onto
 /// another core) takes the TARGET core's lock; whole-table management (spawn,
 /// rebalance, kill) keeps `SCHED`, done before the concurrent phase.
-pub static SCHED_CORE: [McsLock; MAX_CORES] = [
-    McsLock::new(), McsLock::new(), McsLock::new(), McsLock::new(),
-    McsLock::new(), McsLock::new(), McsLock::new(), McsLock::new(),
+/// Per-core scheduler lock: only the owning core ever acquires it (kernel
+/// runs with interrupts disabled, so no IRQ can re-enter on this core), hence
+/// a plain flag with interrupt save/restore is enough — no atomic RMW / MCS
+/// queue traffic on every syscall.
+pub struct CoreLock {
+    held: core::cell::UnsafeCell<bool>,
+}
+unsafe impl Sync for CoreLock {}
+pub struct CoreGuard {
+    lock: &'static CoreLock,
+    if_was: bool,
+}
+impl CoreLock {
+    pub const fn new() -> Self { CoreLock { held: core::cell::UnsafeCell::new(false) } }
+    pub fn lock(&'static self) -> CoreGuard {
+        let if_was = crate::cpu::interrupts_enabled();
+        crate::cpu::disable_interrupts();
+        unsafe {
+            debug_assert!(!*self.held.get());
+            *self.held.get() = true;
+        }
+        CoreGuard { lock: self, if_was }
+    }
+}
+impl Drop for CoreGuard {
+    fn drop(&mut self) {
+        unsafe { *self.lock.held.get() = false; }
+        if self.if_was { crate::cpu::enable_interrupts(); }
+    }
+}
+pub static SCHED_CORE: [CoreLock; MAX_CORES] = [
+    CoreLock::new(), CoreLock::new(), CoreLock::new(), CoreLock::new(),
+    CoreLock::new(), CoreLock::new(), CoreLock::new(), CoreLock::new(),
 ];
-pub fn sched_lock() -> McsGuard { SCHED_CORE[crate::smp::this_cpu() & (MAX_CORES - 1)].lock() }
-pub fn sched_lock_core(core: usize) -> McsGuard { SCHED_CORE[core & (MAX_CORES - 1)].lock() }
+pub fn sched_lock() -> CoreGuard { SCHED_CORE[crate::smp::this_cpu() & (MAX_CORES - 1)].lock() }
+pub fn sched_lock_core(core: usize) -> CoreGuard { SCHED_CORE[core & (MAX_CORES - 1)].lock() }
 
 /// Interior-mutable cell for kernel global state.
 ///

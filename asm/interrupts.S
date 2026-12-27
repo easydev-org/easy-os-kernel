@@ -116,7 +116,9 @@ syscall_entry:
     movq %gs:16, %rax
     movq %rax, 20*8(%rdi)       /* rsp */
     movq $0x1b, 21*8(%rdi)      /* ss */
-    sti
+    /* seL4 semantics: the kernel runs with interrupts disabled (FMASK
+     * cleared IF on entry); sysretq restores the user RFLAGS with IF set, so
+     * pending IRQs are taken immediately after the return. */
     call syscall_dispatch_entry
     cli
     ud2
