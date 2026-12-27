@@ -121,7 +121,6 @@ pub struct Task {
     pub regs_valid: bool,
     pub tls_base: u64,
     pub shared_vspace: bool,
-    pub tlb_seen: u32,
     // blocking
     pub blk_kind: u8,
     pub blk_obj: u64,
@@ -188,7 +187,7 @@ impl Task {
             timeout_cap: crate::cap::EMPTY_CAP,
             bound_ntfn: 0, tcb_obj: 0, vcpu_obj: 0,
             regs: [0u64; crate::arch::TRAP_WORDS], regs_valid: false, tls_base: 0,
-            shared_vspace: false, tlb_seen: 0,
+            shared_vspace: false,
             blk_kind: BLK_NONE, blk_obj: 0, blk_badge: 0, blk_can_grant: false,
             blk_can_grant_reply: false, blk_is_call: false,
             last_badge: 0,
@@ -294,7 +293,6 @@ pub struct CoreSched {
     pub cur_tid: AtomicUsize,
     pub cr3_root: AtomicU64,
     pub cr3_val: AtomicU64,
-    pub cr3_gen: AtomicU32,
     pub fpu_owner: AtomicUsize,
     pub fpu_ts: AtomicBool,
 }
@@ -303,7 +301,6 @@ static CORE: [CoreSched; MAX_CORES] = [const {
         cur_tid: AtomicUsize::new(0),
         cr3_root: AtomicU64::new(0),
         cr3_val: AtomicU64::new(0),
-        cr3_gen: AtomicU32::new(0),
         fpu_owner: AtomicUsize::new(0),
         fpu_ts: AtomicBool::new(false),
     }
@@ -729,30 +726,21 @@ fn return_to_user_core(core: usize) -> ! {
             #[cfg(target_arch = "x86_64")]
             {
                 if cr3 != 0 {
-                    // Fast path: same vspace root already loaded on this core
-                    // and its TLB generation unchanged -> skip PCID/gen/CR3
-                    // recomputation and reload entirely.
-                    let gen = crate::object::vspace_tlb_gen(cr3);
-                    // Cache hit requires: same root loaded on this core, its
-                    // TLB generation unchanged, AND this task has already
-                    // observed that generation. Tasks sharing one VSpace have
-                    // distinct per-task tlb_seen, so a task that has not yet
-                    // seen `gen` must take the flush path below.
-                    let same = CORE[core].cr3_root.load(Ordering::Relaxed) == cr3
-                        && CORE[core].cr3_gen.load(Ordering::Relaxed) == gen
-                        && task_ref(tid).tlb_seen == gen;
-                    if !same {
-                        let (pcid, gen2) = crate::object::vspace_pcid_gen(cr3);
-                        let need_flush = gen2 != task_ref(tid).tlb_seen;
-                        if need_flush { task_mut(tid).tlb_seen = gen2; }
-                        let cr3v = crate::paging::cr3_value(cr3, if need_flush { 0 } else { pcid });
-                        if (crate::paging::read_cr3() & !(1u64 << 63)) != (cr3v & !(1u64 << 63)) {
-                            crate::percpu::CUR_USER_CR3[core].store(cr3v, Ordering::Relaxed);
-                            unsafe { crate::paging::load_cr3_value(cr3v); }
-                        }
+                    // seL4 setVMRoot: makeCR3(vspace root, asid) and compare
+                    // with the current user CR3; reload only when different.
+                    // Fresh mappings need no flush (TLB has no entry for a
+                    // previously non-present page); replace/unmap/protect
+                    // paths already performed a synchronous shootdown.
+                    // seL4 setVMRoot: compare the VSpace root already loaded
+                    // on this core; only build makeCR3 + reload on a change.
+                    // No hardware CR3 read (serialising) on the common path.
+                    if CORE[core].cr3_root.load(Ordering::Relaxed) != cr3 {
+                        let cr3v = crate::paging::cr3_value(cr3, crate::object::vspace_pcid(cr3));
+                        crate::percpu::CUR_USER_CR3[core].store(cr3v, Ordering::Relaxed);
+                        unsafe { crate::paging::load_cr3_value(cr3v); }
+                        crate::object::vspace_tlb_bitmap_set(cr3, core);
                         CORE[core].cr3_root.store(cr3, Ordering::Relaxed);
                         CORE[core].cr3_val.store(cr3v, Ordering::Relaxed);
-                        CORE[core].cr3_gen.store(gen2, Ordering::Relaxed);
                     }
                 }
                 if fpu_disabled {
