@@ -74,13 +74,14 @@ fn get_arg(tid: usize, i: usize) -> u64 {
 #[inline(never)]
 pub fn fastpath_try(tid: usize) -> bool {
     let t = sched::task_ref(tid);
-    let scno = regs::get(&t.regs, regs::SCNO_REG) as i64;
-    let info = regs::get(&t.regs, regs::MSGINFO_REG);
-    let cptr = regs::get(&t.regs, regs::CAP_REG);
+    // Direct indexed reads (the frame is a fixed [u64; TRAP_WORDS] array).
+    let scno = t.regs[regs::SCNO_REG] as i64;
+    let info = t.regs[regs::MSGINFO_REG];
+    let cptr = t.regs[regs::CAP_REG];
     if scno == SYS_CALL {
         sched::fastpath_call(tid, cptr, info)
     } else if scno == SYS_REPLY_RECV {
-        let reply_cptr = regs::get(&t.regs, regs::REPLY_REG);
+        let reply_cptr = t.regs[regs::REPLY_REG];
         sched::fastpath_reply_recv(tid, cptr, info, reply_cptr)
     } else {
         false

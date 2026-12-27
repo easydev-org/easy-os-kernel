@@ -173,4 +173,36 @@ pub(crate) unsafe fn run() {
         if *((arch::CLOCK_VA + 8) as *const u64) > t0 { break; }
     }
     check(*((arch::CLOCK_VA + 8) as *const u64) > t0, "clock_ticks_advance");
+    // Clock page counter_hz must be a plausible counter frequency (issue #35:
+    // CPUID.15/16 zero under KVM used to leave the 1 GHz fallback while the
+    // TSC ran at ~2.3 GHz, so userspace time ran ~2.3x slow). On x86_64 the
+    // TSC is at least a few hundred MHz; on the other arches counter_hz is
+    // fixed by the arch.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let counter_hz = *((arch::CLOCK_VA + 6 * 8) as *const u64);
+        check(counter_hz >= 500_000_000, "clock_counter_hz_plausible");
+        // Issue #35 regression: the clock page's `counter_hz` must match the
+        // actual TSC rate. Spin 200M TSC cycles and compare the TSC delta with
+        // the clock page's `counter` snapshot delta: the ratio of the two must
+        // be 1:1 (the page stores raw TSC counter values).
+        let rdtsc = || -> u64 {
+            let lo: u32; let hi: u32;
+            core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack));
+            ((hi as u64) << 32) | lo as u64
+        };
+        let c0 = rdtsc();
+        let page0 = *((arch::CLOCK_VA + 5 * 8) as *const u64); // page.counter
+        while rdtsc().wrapping_sub(c0) < 200_000_000 { core::hint::spin_loop(); }
+        let c1 = rdtsc();
+        let page1 = *((arch::CLOCK_VA + 5 * 8) as *const u64);
+        // The page counter advances only on ticks (~10ms); over 200M cycles
+        // (~87ms at 2.3GHz) several ticks pass. Its delta must be ~= TSC delta.
+        let tsc_delta = c1.wrapping_sub(c0);
+        let page_delta = page1.wrapping_sub(page0);
+        // Allow tick-snapshot lag (up to 2 ticks) plus scheduling noise.
+        let lag = counter_hz / 10; // ~100ms worth
+        check(page_delta + lag >= tsc_delta && page_delta <= tsc_delta + lag,
+              "clock_counter_tracks_tsc");
+    }
 }

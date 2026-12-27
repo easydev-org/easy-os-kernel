@@ -379,9 +379,14 @@ pub fn cpu_identity() -> ([u8; 12], u32) {
 
 
 /// Best-effort TSC frequency in Hz via CPUID leaves 0x15/0x16, cached once.
-/// Falls back to a nominal 1 GHz if the CPU reports none (only used for the
-/// clock page's nanosecond projection; ticks/Hz remain authoritative).
+/// When the CPU reports neither leaf (e.g. KVM guests with CPUID.15/16 zero),
+/// fall back to a PIT-measured calibration (seL4 `tsc_mhz_from_pit`), then a
+/// nominal 1 GHz only if that fails too.
 static TSC_HZ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Set the calibrated TSC frequency (from the PIT measurement at boot).
+pub fn set_tsc_hz(hz: u64) {
+    if hz != 0 { TSC_HZ.store(hz, Ordering::Relaxed); }
+}
 pub fn tsc_hz() -> u64 {
     let cached = TSC_HZ.load(Ordering::Relaxed);
     if cached != 0 { return cached; }
@@ -403,6 +408,10 @@ pub fn tsc_hz() -> u64 {
         }
         let mhz = a & 0xffff;
         if mhz != 0 { hz = (mhz as u64) * 1_000_000; }
+    }
+    if hz == 0 {
+        // seL4 tsc_init fallback: measure against the PIT wraparound interval.
+        hz = crate::timer::calibrate_tsc_hz();
     }
     if hz == 0 { hz = 1_000_000_000; }
     TSC_HZ.store(hz, Ordering::Relaxed);
