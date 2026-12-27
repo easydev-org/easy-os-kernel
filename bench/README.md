@@ -73,8 +73,8 @@ changes (`88fa1e8a`) and the seL4-style fastpath (`f5e777f4`):
 | easyrt base-linux | Call+ReplyRecv round-trip | ~10.2 us/op |
 | easyrt base-linux | eventfd signal+wait | ~445-460 ns/op |
 | seL4 single-core (sel4bench) | `seL4_Call` / `seL4_ReplyRecv` | 692 / 573 cycles |
-| seL4-SMP4 | per-pair, 1 / 2 / 3 pairs | ~2400-2750 / ~3020-3560 / ~4900-8690 cycles/op |
-| easyos mcbench | per-pair, 1 / 2 / 3 pairs | ~1430-2480 / ~1535-2130 / ~2210-3480 cycles/op |
+| seL4-SMP4 | per-pair, 1 / 2 / 3 pairs | ~2400-2585 / ~3070-3585 / ~5300-8285 cycles/op |
+| easyos mcbench | per-pair, 1 / 2 / 3 pairs | ~910-1575 / ~925-3218 / ~1210-1580 cycles/op |
 
 Base-linux matches native Linux within a few percent (the cost is the Linux
 socket/eventfd transport itself). easyos improved from ~16k/22k/66k cycles/op
