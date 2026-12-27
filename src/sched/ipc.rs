@@ -937,6 +937,7 @@ pub(crate) fn reply_from_kernel_success_empty(tid: usize) {
 
 // ---- SC donation (MCS) ----
 #[inline(always)]
+#[inline(always)]
 pub(crate) fn donate_sc_locked(caller: usize, rid: usize) -> bool {
     let ct = task_ref(caller);
     // seL4: donation is keyed on tcbSchedContext != NULL, not period != 0; a

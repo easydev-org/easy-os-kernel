@@ -995,7 +995,7 @@ pub(crate) fn obj_id_at(i: usize) -> u64 { i as u64 }
 
 /// Resolve an object pointer to its Entry address (identity): validates the
 /// Entry magic and `live` flag stored in the object's own memory.
-#[inline]
+#[inline(always)]
 pub(crate) fn idx(id: u64) -> Option<usize> {
     if id < 0x1000 || (id & 7) != 0 { return None; }
     let e = unsafe { &*(id as *const Entry) };
@@ -1293,14 +1293,14 @@ pub fn reply_obj_set(id: u64, caller: i32) -> bool {
 pub fn reply_obj_set_grant(id: u64, can_grant: bool) {
     if id != 0 { reply_state_at(id).set_can_grant(can_grant); }
 }
-/// SchedContext state for object id `sc_id` (None if not a live SC).
-#[inline]
+/// SchedContext state for object id `sc_id` (None if not a live SC). The SC's
+/// core state lives at `Entry.frame`; validate the Entry directly in one pass.
+#[inline(always)]
 pub(crate) fn sc_state_of(sc_id: u64) -> Option<&'static mut ScState> {
-    match idx(sc_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext
-            && (*objs())[i].frame != 0 => Some(sc_state_mut(&(*objs())[i])),
-        _ => None,
-    }
+    if sc_id < 0x1000 || (sc_id & 7) != 0 { return None; }
+    let e = unsafe { &*(sc_id as *const Entry) };
+    if e.magic != ENTRY_MAGIC || !e.live || e.ty != ObjType::SchedContext || e.frame == 0 { return None; }
+    Some(unsafe { &mut *(e.frame as *mut ScState) })
 }
 
 /// seL4 `reply_push(sc, reply)` (MCS, include/object/reply.h): push `reply` on
@@ -1348,9 +1348,9 @@ pub fn reply_obj_can_grant(id: u64) -> bool {
 
 #[inline(always)]
 pub fn reply_obj_info(id: u64) -> Option<i32> {
-    if id != 0 && reply_state_at(id).to() >= 0 {
-        Some(reply_state_at(id).to())
-    } else { None }
+    if id == 0 { return None; }
+    let t = reply_state_at(id).to();
+    if t >= 0 { Some(t) } else { None }
 }
 
 pub fn object_count() -> usize { objs().len() }

@@ -766,11 +766,11 @@ fn schedule_used(e: &mut Entry, new: (u64, u64)) {
 
 /// snip: keep sc_refills / refill times compatible with scheduler mirror.
 
+#[inline(always)]
 pub fn sc_live(sc_id: u64) -> bool {
-    match idx(sc_id) {
-        Some(i) => (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext,
-        None => false,
-    }
+    if sc_id < 0x1000 || (sc_id & 7) != 0 { return false; }
+    let e = unsafe { &*(sc_id as *const crate::object::Entry) };
+    e.magic == crate::object::ENTRY_MAGIC && e.live && e.ty == crate::object::ObjType::SchedContext
 }
 
 pub fn sc_bind(sc_id: u64, tid: usize) -> bool {
