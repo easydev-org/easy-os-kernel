@@ -80,6 +80,7 @@ pub fn vspace_tlb_gen(root: u64) -> u32 {
 
 /// The canonical PCID for a VSpace root (allocated lazily, monotonic, never
 /// reused). 0 means "no PCID" (CPU lacks PCID or pool exhausted).
+#[inline]
 pub fn vspace_pcid(root: u64) -> u16 { vspace_pcid_gen(root).0 }
 
 /// A VSpace object was destroyed: its entry is freed (PCID is never reissued,

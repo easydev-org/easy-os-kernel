@@ -1101,7 +1101,7 @@ fn rq_remove_from_bitmap(core: usize, dom: usize, prio: usize) {
     }
 }
 /// seL4 `getHighestPrio(dom)`: highest-priority ready queue in `dom` on core.
-#[inline]
+#[inline(always)]
 pub(crate) fn rq_highest_prio(core: usize, dom: usize) -> usize {
     unsafe {
         let l1 = (*RQ_L1.get())[core][dom];
@@ -1113,7 +1113,7 @@ pub(crate) fn rq_highest_prio(core: usize, dom: usize) -> usize {
     }
 }
 /// seL4 `isHighestPrio(dom, prio)`.
-#[inline]
+#[inline(always)]
 pub(crate) fn rq_is_highest_prio(core: usize, dom: usize, prio: u8) -> bool {
     unsafe {
         let l1 = (*RQ_L1.get())[core][dom];
@@ -1221,6 +1221,7 @@ pub(crate) fn rq_remove_from_core_locked(core: usize, tid: usize) {
 
 /// seL4 `tcbSchedDequeue`: dequeue `tid` from its affinity core's ready queue
 /// (seL4 uses tcb->tcbAffinity to locate the queue, not a scan).
+#[inline]
 fn rq_remove_locked(tid: usize) {
     if !valid_tid(tid) { return; }
     let t = task_ref(tid);
@@ -1458,6 +1459,7 @@ pub(crate) fn fastpath_can_pick(core: usize, tid: usize) -> bool {
 /// `min_prio_guard`: when `Some(cur_prio)` and the candidate's priority is >=
 /// `cur_prio`, skip the `isHighestPrio` bitmap check (seL4 `fastpath_call`:
 /// `dest->tcbPriority < ksCurThread->tcbPriority && !isHighestPrio(...)`).
+#[inline(always)]
 pub(crate) fn fastpath_can_pick_prio(core: usize, tid: usize, cur_prio: Option<u8>) -> bool {
     if YIELD_TO_PENDING.load(Ordering::Relaxed) != 0 { return false; }
     if !valid_tid(tid) { return false; }
@@ -1511,6 +1513,7 @@ pub(crate) fn fastpath_can_pick_prio(core: usize, tid: usize, cur_prio: Option<u
 /// context and return to ring 3 directly (no generic scheduler loop). Called
 /// from the NORETURN fastpaths. `next` is already the current task on `core`.
 #[cfg(target_arch = "x86_64")]
+#[inline(always)]
 pub(crate) fn fastpath_restore(next: usize) -> ! {
     let core = crate::smp::this_cpu() & (MAX_CORES - 1);
     let t = task_ref(next);
@@ -2013,7 +2016,7 @@ impl WaitQ {
     #[inline] pub fn peek(&self) -> Option<usize> { Self::link_get(self.head) }
     fn link_get(v: u32) -> Option<usize> { if v == 0 { None } else { Some((v - 1) as usize) } }
     fn enc(tid: usize) -> u32 { (tid + 1) as u32 }
-    #[inline]
+    #[inline(always)]
     pub fn push(&mut self, tid: usize) {
         if !valid_tid(tid) { return; }
         let t = task_mut(tid);
@@ -2032,7 +2035,7 @@ impl WaitQ {
         self.remove(h);
         Some(h)
     }
-    #[inline]
+    #[inline(always)]
     pub fn remove(&mut self, tid: usize) {
         if !valid_tid(tid) { return; }
         let t = task_mut(tid);
@@ -2111,6 +2114,7 @@ fn any_runnable() -> bool {
 /// True when a runnable thread must stay postponed because its tied SC's
 /// head refill is not ready (rTime > now) or lacks budget (seL4 refill_ready /
 /// refill_sufficient: release-queue/postpone state).
+#[inline(always)]
 fn sc_task_postponed(tid: usize, now: u64) -> bool {
     let t = task(tid);
     if t.sc_obj == 0 || t.sc_period == 0 { return false; }
