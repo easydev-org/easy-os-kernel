@@ -191,6 +191,23 @@ pub fn tcb_set_mcp(tcb_id: u64, p: u8) {
     mirror_task(tcb_id, |t| t.mcp = p);
 }
 
+/// seL4 `isValidVTableRoot_fp` + `findMapForASID` fastpath precondition for
+/// the thread bound to `tid`: its TCB VTable cap must be a mapped VSpace root
+/// whose ASID still maps to the same root page. Returns the root page (0 if
+/// the check fails, which sends the caller to the slow path).
+#[inline]
+pub fn tcb_vtable_root_valid(tid: usize) -> u64 {
+    let t = crate::sched::task(tid);
+    let tcb = t.tcb_obj;
+    if tcb == 0 || t.cr3 == 0 { return 0; }
+    let vc = tcb_slot(tcb, TCB_VTABLE);
+    if vc.cap_type() != crate::cap::captype::VSPACE || !vc.vspace_is_mapped() { return 0; }
+    let asid = vc.vspace_mapped_asid();
+    let (ty, root) = asid_map_entry(asid);
+    if ty != ASID_MAP_VSPACE || root != t.cr3 { return 0; }
+    t.cr3
+}
+
 pub fn tcb_sc(tcb_id: u64) -> u64 { tcb_with_state(tcb_id, |s| s.sc_obj).unwrap_or(0) }
 pub fn tcb_set_sc(tcb_id: u64, sc: u64) -> bool {
     match tcb_with_state(tcb_id, |s| { s.sc_obj = sc; }) { Some(()) => true, None => false }
@@ -400,7 +417,6 @@ pub fn sc_configure_refills(sc_id: u64, budget: u64, period: u64, max_refills: u
             sc_state_mut(e).budget = budget;
             sc_state_mut(e).period = period;
             let cap = (max_refills.max(2) as usize).min(sc_refill_cap(e));
-            sc_state_mut(e).max_refills = cap as u8;
             sc_state_mut(e).refill_max = cap as u8;
             // seL4 refill_new: head = tail = 0; head = { now, budget };
             // round-robin (period == 0) appends an empty accounting tail.
@@ -640,7 +656,7 @@ pub fn sc_refill_update(sc_id: u64, budget: u64, period: u64, max_refills: u8, n
                 let mut head = refill_head_val(e);
                 sc_state_mut(e).budget = budget;
                 sc_state_mut(e).period = period;
-                sc_state_mut(e).max_refills = cap as u8;
+                
                 sc_state_mut(e).refill_max = cap as u8;
                 sc_state_mut(e).refill_head = 0;
                 sc_state_mut(e).refill_tail = 0;
@@ -872,14 +888,14 @@ pub fn sc_set_sporadic(sc_id: u64, v: bool) {
 
 pub fn sc_max_refills(sc_id: u64) -> u8 {
     match idx(sc_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => sc_state_mut(&mut (*objs())[i]).max_refills,
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => sc_state_mut(&mut (*objs())[i]).refill_max,
         _ => 0,
     }
 }
 
 pub fn sc_set_max_refills(sc_id: u64, n: u8) {
     if let Some(i) = idx(sc_id) {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext { sc_state_mut(&mut (*objs())[i]).max_refills = n; }
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext { sc_state_mut(&mut (*objs())[i]).refill_max = n; }
     }
 }
 
@@ -1065,6 +1081,22 @@ pub fn asid_map_set(asid: u64, ty: u8) {
         r
     } else { 0 };
     let _ = root;
+}
+
+/// seL4 findMapForASID: return `(type, root)` for an ASID's mapping.
+#[inline]
+pub fn asid_map_entry(asid: u64) -> (u8, u64) {
+    let slot = (asid & ((1u64 << crate::abi::ASID_POOL_INDEX_BITS) - 1)) as usize;
+    let pool_id = asid_pool_at_base(asid >> crate::abi::ASID_POOL_INDEX_BITS);
+    if pool_id == 0 { return (ASID_MAP_INVALID, 0); }
+    match crate::object::asid_pool_array_at(pool_id) {
+        Some(arr) if slot < arr.len() => {
+            let v = arr[slot];
+            if v & ASID_MAP_OCCUPIED == 0 { (ASID_MAP_INVALID, 0) }
+            else { (((v >> ASID_MAP_TYPE_SHIFT) & 0x3) as u8, v & 0x0000_ffff_ffff_ffff) }
+        }
+        _ => (ASID_MAP_INVALID, 0),
+    }
 }
 
 /// seL4 findMapForASID / asid_map_get_type.
@@ -1359,11 +1391,14 @@ pub fn tcb_clear_ipc_state(tcb_id: u64) {
 /// seL4 `schedContext_unbindReply`: clear the reply object field of replies
 /// owned by this SC (an SC is bound to a reply while donated).
 pub fn sc_unbind_replies(sc_id: u64) {
-    crate::object::reply_for_each(|base| {
-        if reply_state_at(base).sc == sc_id {
-            reply_state_at(base).sc = 0;
+    // seL4 schedContext_unbindReply(sc): only the head reply carries replySC.
+    if let Some(sc) = crate::object::sc_state_of(sc_id) {
+        let head = sc.reply;
+        if head != 0 {
+            crate::object::reply_state_at(head).sc = 0;
+            sc.reply = 0;
         }
-    });
+    }
 }
 
 /// seL4 `schedContext_completeYieldTo`: nothing to clear in the side table;
@@ -1399,13 +1434,13 @@ pub fn sc_update_refill_params(sc_id: u64, budget: u64, period: u64, max_refills
 pub fn sc_set_core(sc_id: u64, core: u64) {
     if let Some(i) = idx(sc_id) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext {
-            sc_state_mut(&mut (*objs())[i]).core = core;
+            sc_state_mut(&mut (*objs())[i]).core = core as u8;
         }
     }
 }
 pub fn sc_core(sc_id: u64) -> u64 {
     match idx(sc_id) {
-        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => sc_state_mut(&mut (*objs())[i]).core,
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => sc_state_mut(&mut (*objs())[i]).core as u64,
         _ => 0,
     }
 }

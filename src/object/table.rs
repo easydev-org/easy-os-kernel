@@ -72,10 +72,12 @@ pub(crate) struct ScState {
     pub(crate) badge: u64,
     pub(crate) consumed: u64,
     pub(crate) ntfn: u64,
-    pub(crate) core: u64,
+    /// seL4 `scReply`: head reply object of this SC's call stack (0 = none).
+    /// `reply->replySC` is non-NULL only for the head (seL4 reply_push/pop).
+    pub(crate) reply: u64,
     pub(crate) tcb: i32,
+    pub(crate) core: u8,
     pub(crate) sporadic: bool,
-    pub(crate) max_refills: u8,
     pub(crate) refill_n: u8,
     pub(crate) refill_head: u8,
     pub(crate) refill_tail: u8,
@@ -84,8 +86,8 @@ pub(crate) struct ScState {
 impl ScState {
     pub(crate) const fn new() -> Self {
         ScState {
-            budget: 0, period: 0, tcb: -1, badge: 0, sporadic: false, max_refills: 0,
-            consumed: 0, ntfn: 0, refill_n: 0,
+            budget: 0, period: 0, tcb: -1, badge: 0, sporadic: false,
+            consumed: 0, ntfn: 0, reply: 0, refill_n: 0,
             refill_head: 0, refill_tail: 0, refill_max: 0, core: 0,
         }
     }
@@ -1291,47 +1293,48 @@ pub fn reply_obj_set(id: u64, caller: i32) -> bool {
 pub fn reply_obj_set_grant(id: u64, can_grant: bool) {
     if id != 0 { reply_state_at(id).set_can_grant(can_grant); }
 }
-/// Link a reply object to `caller` with `can_grant` in one state write
-/// (seL4 `reply_link_caller`: replyTCB + replyCanGrant).
-#[inline(always)]
-pub fn reply_obj_link(id: u64, caller: i32, can_grant: bool) {
-    if id != 0 {
-        let r = reply_state_at(id);
-        let g = if can_grant { 1u64 << 32 } else { 0 };
-        r.tcb_grant = g | (caller as u32 as u64);
+/// SchedContext state for object id `sc_id` (None if not a live SC).
+#[inline]
+pub(crate) fn sc_state_of(sc_id: u64) -> Option<&'static mut ScState> {
+    match idx(sc_id) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext
+            && (*objs())[i].frame != 0 => Some(sc_state_mut(&(*objs())[i])),
+        _ => None,
     }
 }
-/// Unlink a reply object from its caller and its chain in one pass
-/// (seL4 reply_unlink: replyTCB = NULL, reply_pop/break chain).
-#[inline(always)]
-pub fn reply_obj_unlink(id: u64) {
-    if id == 0 { return; }
-    let r = reply_state_at(id);
-    let prev = r.prev;
-    let next = r.next;
-    if prev != 0 { reply_state_at(prev).next = 0; }
-    if next != 0 { reply_state_at(next).prev = 0; }
-    r.prev = 0;
-    r.next = 0;
-    r.set_to(-1);
-}
-/// seL4 `reply_push(sc, reply)` (MCS): link the donated SC to the reply object
-/// (reply->replySC = sc; sc->scReply = reply). Our model stores the SC id in
-/// ReplyState::sc and the reply id in ScState::reply (see `sc_reply`).
+
+/// seL4 `reply_push(sc, reply)` (MCS, include/object/reply.h): push `reply` on
+/// the SC's call stack. The previous head loses its `replySC`; `reply->replySC`
+/// is set only for the new head, and scReply points at it.
 #[inline(always)]
 pub fn reply_obj_push_sc(id: u64, sc_id: u64) {
-    if id == 0 { return; }
-    reply_state_at(id).sc = sc_id;
+    if id == 0 || sc_id == 0 { return; }
+    let r = reply_state_at(id);
+    let sc = match sc_state_of(sc_id) { Some(s) => s, None => return };
+    let last = sc.reply;
+    if last != 0 { reply_state_at(last).sc = 0; }
+    r.next = 0;
+    r.prev = last;
+    if last != 0 { reply_state_at(last).next = id; }
+    sc.reply = id;
+    r.sc = sc_id;
 }
-/// seL4 `reply_pop(reply)`: detach the reply object from its SC and return the
-/// SC id (0 if none).
+/// seL4 `reply_pop(reply)`: unlink the head reply from its SC, make the previous
+/// reply the new head (restoring its replySC) and return the SC id.
 #[inline(always)]
 pub fn reply_obj_pop_sc(id: u64) -> u64 {
     if id == 0 { return 0; }
     let r = reply_state_at(id);
-    let sc = r.sc;
+    let sc_id = r.sc;
+    let prev = r.prev;
     r.sc = 0;
-    sc
+    r.prev = 0;
+    if prev != 0 { reply_state_at(prev).next = 0; }
+    if sc_id != 0 {
+        if let Some(sc) = sc_state_of(sc_id) { sc.reply = prev; }
+    }
+    if prev != 0 { reply_state_at(prev).sc = sc_id; }
+    sc_id
 }
 /// The SC a reply object is currently pushed onto (seL4 reply->replySC).
 #[inline(always)]
@@ -1504,24 +1507,22 @@ pub fn frame_in_ranges(ranges: &[(u64, u64)], frame: u64) -> bool {
     false
 }
 
-/// seL4 `reply_push`: link a newly created reply `new` behind `prev` in the
-/// call chain (prev.replyNext = new; new.replyPrev = prev).
-pub fn reply_chain_push(prev: u64, new: u64) -> bool {
-    if prev == 0 || new == 0 { return false; }
-    reply_state_at(prev).next = new;
-    reply_state_at(new).prev = prev;
-    true
-}
-
-/// seL4 `break_reply_chain_at`: unlink a reply from its neighbours.
+/// seL4 `break_reply_chain_at`: unlink a reply from its neighbours and, if it
+/// is the head of its SC's reply stack, clear the SC's scReply and replySC.
 pub fn reply_chain_break(id: u64) {
     if id == 0 { return; }
-    let prev = reply_state_at(id).prev;
-    let next = reply_state_at(id).next;
+    let r = reply_state_at(id);
+    let prev = r.prev;
+    let next = r.next;
     if prev != 0 { reply_state_at(prev).next = 0; }
     if next != 0 { reply_state_at(next).prev = 0; }
-    reply_state_at(id).prev = 0;
-    reply_state_at(id).next = 0;
+    r.prev = 0;
+    r.next = 0;
+    let sc_id = r.sc;
+    if sc_id != 0 {
+        if let Some(sc) = sc_state_of(sc_id) { sc.reply = 0; }
+        r.sc = 0;
+    }
 }
 
 /// Previous link in a reply chain (0 = this reply is the chain head).
@@ -1531,11 +1532,3 @@ pub fn reply_chain_prev(id: u64) -> u64 {
     reply_state_at(id).prev
 }
 
-/// seL4 `reply_pop`: remove the head reply of a chain and return the next link.
-#[inline(always)]
-pub fn reply_chain_pop(id: u64) -> u64 {
-    if id == 0 { return 0; }
-    let next = reply_state_at(id).next;
-    reply_chain_break(id);
-    next
-}

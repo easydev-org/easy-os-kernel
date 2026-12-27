@@ -106,15 +106,19 @@ pub(crate) fn cancel_ipc_locked(tid: usize) {
         BLK_REPLY => {
             let robj = t.pending_reply_obj;
             if robj != 0 {
+                // seL4 reply_remove_tcb: break the reply chain / pop from the
+                // SC call stack, then reply_unlink. The SC (if donated to the
+                // callee) is not taken back from the callee here.
+                if crate::object::reply_obj_sc(robj) != 0 {
+                    let _ = crate::object::reply_obj_pop_sc(robj);
+                } else {
+                    crate::object::reply_chain_break(robj);
+                }
                 crate::object::reply_obj_set(robj, -1);
-                let _ = crate::object::reply_obj_pop_sc(robj);
                 t.pending_reply_obj = 0;
             }
             t.blk_kind = BLK_NONE;
             t.state = ST_INACTIVE;
-            // seL4 reply_remove: a BlockedOnReply caller with no SC gets its
-            // donated SC returned when its call is cancelled.
-            let _ = return_donated_sc_locked(tid);
         }
         _ => {}
     }
@@ -503,11 +507,14 @@ pub(crate) fn do_reply_transfer(sender: usize, reply_obj: u64, can_grant: bool) 
     if ct.pending_reply_obj != reply_obj || ct.state != ST_BLOCKED || ct.blk_kind != BLK_REPLY {
         return None;
     }
-    // Unlink the reply and break its chain (seL4 reply_remove -> reply_pop /
-    // break_reply_chain_at).
+    // seL4 reply_remove: if the reply is on an SC stack, pop it (reply_pop);
+    // otherwise break the reply chain at it. Then reply_unlink clears replyTCB.
+    if crate::object::reply_obj_sc(reply_obj) != 0 {
+        let _ = crate::object::reply_obj_pop_sc(reply_obj);
+    } else {
+        crate::object::reply_chain_break(reply_obj);
+    }
     crate::object::reply_obj_set(reply_obj, -1);
-    let _ = crate::object::reply_chain_pop(reply_obj);
-    let _ = crate::object::reply_obj_pop_sc(reply_obj);
     // seL4 doReplyTransfer: a sporadic SC of the woken caller is unblocked
     // before the reply transfer.
     let caller_sc = task_ref(caller).sc_obj;
@@ -640,20 +647,14 @@ pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
                     // caller; the caller's pending_reply_obj names the reply
                     // (no call-sequence counter, matching seL4).
                     crate::object::reply_obj_set(reply_obj, thread as i32);
-                    crate::object::reply_obj_set_grant(reply_obj, can_grant);
                     let ct = task_mut(thread);
-                    // Nested Call: remember the reply object this thread was
-                    // holding for its own caller, restore it when we resume.
-                    // seL4 reply chain: link the new reply object behind the
-                    // caller's previous reply (replyNext/replyPrev).
-                    let prev_r = ct.pending_reply_obj;
-                    if prev_r != 0 { crate::object::reply_chain_push(prev_r, reply_obj); }
-                    ct.saved_reply_obj = prev_r;
+                    ct.saved_reply_obj = ct.pending_reply_obj;
                     ct.pending_reply_obj = reply_obj;
                     ct.state = ST_BLOCKED;
                     ct.blk_kind = BLK_REPLY;
-                    if can_donate && sender_fault != FAULT_TIMEOUT {
-                        let _ = donate_sc_locked(thread, dest);
+                    if can_donate && sender_fault != FAULT_TIMEOUT
+                        && donate_sc_locked(thread, dest)
+                    {
                         let dsc = task_ref(dest).sc_obj;
                         if dsc != 0 { crate::object::reply_obj_push_sc(reply_obj, dsc); }
                     }
@@ -718,7 +719,7 @@ pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
 }
 
 /// seL4 `receiveIPC` for an Endpoint capability.
-pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_obj: u64) {
+pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_obj: u64, recv_can_grant: bool) {
     // seL4 receiveIPC (MCS): an unexecuted reply object owned by another TCB
     // is cancelled before the receive proceeds (reply_tcb != NULL && != thread
     // -> cancelIPC(reply_tcb)).
@@ -770,16 +771,15 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
                         rt.pending_reply_obj = 0;
                         rt.blk_kind = BLK_NONE;
                         let st = task_mut(sender);
-                        let prev_r = st.pending_reply_obj;
-                        if prev_r != 0 { crate::object::reply_chain_push(prev_r, reply_obj); }
-                        st.saved_reply_obj = prev_r;
+                        st.saved_reply_obj = st.pending_reply_obj;
                         st.pending_reply_obj = reply_obj;
                         crate::object::reply_obj_set(reply_obj, sender as i32);
-                        crate::object::reply_obj_set_grant(reply_obj, can_grant);
+                        crate::object::reply_obj_set_grant(reply_obj, recv_can_grant);
                         st.state = ST_BLOCKED;
                         st.blk_kind = BLK_REPLY;
-                        if task_ref(sender).sc_obj != 0 && task_ref(thread).sc_obj == 0 {
-                            let _ = donate_sc_locked(sender, thread);
+                        if task_ref(sender).sc_obj != 0 && task_ref(thread).sc_obj == 0
+                            && donate_sc_locked(sender, thread)
+                        {
                             let dsc = task_ref(thread).sc_obj;
                             if dsc != 0 { crate::object::reply_obj_push_sc(reply_obj, dsc); }
                         }
@@ -823,6 +823,9 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
             // this to a later receiveIPC's cancelIPC check).
             if reply_obj != 0 {
                 crate::object::reply_obj_set(reply_obj, thread as i32);
+                // seL4 receiveIPC: replyTCB.replyCanGrant = the Recv endpoint
+                // cap's capCanGrant (the replier's grant right).
+                crate::object::reply_obj_set_grant(reply_obj, recv_can_grant);
             }
             e.receivers.push(thread);
             t.queued_recv_ep = ep_id;

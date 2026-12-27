@@ -741,7 +741,7 @@ fn handle_recv(tid: usize, is_blocking: bool, can_reply: bool) {
                     }
                 }
             }
-            sched::receive_ipc(tid, ep_id, is_blocking, reply_obj);
+            sched::receive_ipc(tid, ep_id, is_blocking, reply_obj, cap.can_grant());
         }
         ObjKind::Notification(ntfn_id) => {
             let bound = object::notification_bound_tcb(ntfn_id);
@@ -797,7 +797,9 @@ fn decode_invocation(
         }
         ObjKind::Reply(reply_id) => {
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
-            let grant = object::reply_obj_can_grant(reply_id) || cap.can_grant();
+            // seL4 performInvocation_Reply (MCS): grant = replyTCB.replyCanGrant,
+            // recorded from the receiver's endpoint cap when it called Recv.
+            let grant = object::reply_obj_can_grant(reply_id);
             if let Some(w) = sched::do_reply_transfer(tid, reply_id, grant) {
                 sched::possible_switch_to(w);
             }

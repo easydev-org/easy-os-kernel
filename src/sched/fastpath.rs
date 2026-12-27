@@ -30,6 +30,7 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     if cur.fault.ty != FAULT_NULL { return false; }
     let core = crate::smp::this_cpu() & (MAX_CORES - 1);
     if cur.pref_cpu as usize != core { return false; }
+    if crate::object::tcb_vtable_root_valid(tid) == 0 { return false; }
 
     // Fast capability lookup (root CNode, radix 12).
     let ep_cap = match crate::cspace::fast_lookup_cap_t(cur, cptr) { Some(c) => c, None => return false };
@@ -51,6 +52,8 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     if dt.fault.ty != FAULT_NULL { return false; }
     if dt.pref_cpu as usize != core { return false; }
     if dt.domain != cur.domain { return false; }
+    // seL4 fastpath_call: destination VTable root must be valid + mapped.
+    if crate::object::tcb_vtable_root_valid(dest) == 0 { return false; }
     if dt.bound_ntfn != 0 && crate::object::notification_state(dt.bound_ntfn) == crate::object::NTFN_ACTIVE {
         return false;
     }
@@ -86,21 +89,23 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
         rt.state = ST_RUNNABLE;
     }
 
-    // Link the reply object to the caller (seL4 reply_link_caller).
+    // Link the reply object to the caller: seL4 `reply_set_tcb` only sets the
+    // replyTCB pointer; replyCanGrant was already set by the receiver's Recv
+    // endpoint cap (receiveIPC) and is preserved.
     {
-        crate::object::reply_obj_link(reply_obj, tid as i32, ep_cap.can_grant());
+        crate::object::reply_obj_set(reply_obj, tid as i32);
         let ct = task_mut(tid);
-        let prev_r = ct.pending_reply_obj;
-        if prev_r != 0 { crate::object::reply_chain_push(prev_r, reply_obj); }
-        ct.saved_reply_obj = prev_r;
+        ct.saved_reply_obj = ct.pending_reply_obj;
         ct.pending_reply_obj = reply_obj;
         ct.state = ST_BLOCKED;
         ct.blk_kind = BLK_REPLY;
         ct.blk_obj = 0;
     }
     if donate {
+        // seL4 fastpath_call MCS: the SC is moved to the passive dest, then
+        // reply_push(sc, reply) links the reply object as the SC's call-stack
+        // head (reply->replySC = sc only for the head).
         let _ = donate_sc_locked(tid, dest);
-        // seL4 fastpath_call: reply_push(sc, reply) after schedContext_donate.
         if let Some(sc) = { let d = task_ref(dest); if d.sc_obj != 0 { Some(d.sc_obj) } else { None } } {
             crate::object::reply_obj_push_sc(reply_obj, sc);
         }
@@ -134,6 +139,7 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     if cur.fault.ty != FAULT_NULL { return false; }
     let core = crate::smp::this_cpu() & (MAX_CORES - 1);
     if cur.pref_cpu as usize != core { return false; }
+    if crate::object::tcb_vtable_root_valid(tid) == 0 { return false; }
 
     // Endpoint cap (receive right) and Reply cap.
     let ep_cap = match crate::cspace::fast_lookup_cap_t(cur, cptr) { Some(c) => c, None => return false };
@@ -169,6 +175,8 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     if ct.fault.ty != FAULT_NULL { return false; }
     if ct.pref_cpu as usize != core { return false; }
     if ct.domain != cur.domain { return false; }
+    // seL4 fastpath_reply_recv: caller VTable root must be valid + mapped.
+    if crate::object::tcb_vtable_root_valid(caller) == 0 { return false; }
     if ct.saved_reply_obj != 0 { return false; }
     // seL4 MCS fastpath_reply_recv: the reply object must be pushed onto the
     // current thread's SC (donated by the caller), and the caller must be
@@ -183,35 +191,10 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     // runnable thread on this core so we can switch to it directly.
     if !fastpath_can_pick(core, caller) { return false; }
 
-    // ---- point of no return ----
+    // ---- point of no return (seL4 fastpath_reply_recv order) ----
     let len = mi_length(mi_from_word(info)) as usize;
-    // Reply transfer: copy the server's MRs to the caller, unlink reply.
-    {
-        let ct = task_mut(caller);
-        for i in 0..len { regs::set_mr(&mut ct.regs, i, regs::get_mr(&cur.regs, i)); }
-        regs::set(&mut ct.regs, regs::MSGINFO_REG, mi_new(mi_label(mi_from_word(info)), 0, 0, len as u64));
-        regs::set(&mut ct.regs, regs::BADGE_REG, 0);
-        ct.last_badge = 0;
-        ct.faulting = false;
-        ct.pending_reply_obj = ct.saved_reply_obj;
-        ct.saved_reply_obj = 0;
-        ct.blk_kind = BLK_NONE;
-        ct.blk_obj = 0;
-        ct.state = ST_RUNNABLE;
-    }
-    crate::object::reply_obj_unlink(reply_obj);
-    // seL4 reply_pop: pop the reply object from the donated SC, then return the
-    // SC to the caller before the server blocks again (schedContext_donate).
-    let _ = crate::object::reply_obj_pop_sc(reply_obj);
-    let _ = return_donated_sc_locked(tid);
-    let ct2 = task_ref(caller);
-    let caller_sc = ct2.sc_obj;
-    if caller_sc != 0 && ct2.sc_period != 0 && crate::object::sc_live(caller_sc) {
-        crate::object::sc_refill_unblock(caller_sc, crate::clock::now());
-    }
-
-    // Receive phase: block the server on the endpoint, linking the reply
-    // object to it (seL4 sets replyTCB = current thread while BlockedOnReceive).
+    // Set the server BlockedOnReceive on the endpoint with the reply object and
+    // record replyCanGrant from this Recv endpoint cap (seL4 endpoint.c).
     {
         let st = task_mut(tid);
         st.state = ST_BLOCKED;
@@ -221,7 +204,34 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
         st.queued_recv_ep = ep_id;
     }
     crate::object::reply_obj_set(reply_obj, tid as i32);
+    crate::object::reply_obj_set_grant(reply_obj, ep_cap.can_grant());
     e.receivers.push(tid);
+    // Unlink the caller from its reply, donate the SC back (schedContext_donate)
+    // and pop the reply from the SC's call stack (seL4 reply_pop).
+    {
+        let ct = task_mut(caller);
+        ct.pending_reply_obj = ct.saved_reply_obj;
+        ct.saved_reply_obj = 0;
+    }
+    let _ = return_donated_sc_locked(tid);
+    let _ = crate::object::reply_obj_pop_sc(reply_obj);
+    let ct2 = task_ref(caller);
+    let caller_sc = ct2.sc_obj;
+    if caller_sc != 0 && ct2.sc_period != 0 && crate::object::sc_live(caller_sc) {
+        crate::object::sc_refill_unblock(caller_sc, crate::clock::now());
+    }
+    // Reply transfer: copy the server's MRs to the caller.
+    {
+        let ct = task_mut(caller);
+        for i in 0..len { regs::set_mr(&mut ct.regs, i, regs::get_mr(&cur.regs, i)); }
+        regs::set(&mut ct.regs, regs::MSGINFO_REG, mi_new(mi_label(mi_from_word(info)), 0, 0, len as u64));
+        regs::set(&mut ct.regs, regs::BADGE_REG, 0);
+        ct.last_badge = 0;
+        ct.faulting = false;
+        ct.blk_kind = BLK_NONE;
+        ct.blk_obj = 0;
+        ct.state = ST_RUNNABLE;
+    }
 
     fastpath_switch_to(core, tid, caller);
     #[cfg(target_arch = "x86_64")]
