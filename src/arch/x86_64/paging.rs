@@ -977,7 +977,7 @@ pub unsafe fn load_cr3_value(v: u64) {
 
 /// Compute the CR3 value for `pml4` tagged with `pcid` (+NOFLUSH when valid).
 /// Split out so the asm switch fastpath can pass a ready-to-write value.
-#[inline]
+#[inline(always)]
 pub fn cr3_value(pml4: u64, pcid: u16) -> u64 {
     let mut v = pml4 & !0xfff;
     if crate::cpu::PCID_ENABLED.load(core::sync::atomic::Ordering::Relaxed) && pcid != 0 {

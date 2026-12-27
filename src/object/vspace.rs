@@ -58,7 +58,7 @@ fn vspace_entry(root: u64) -> Option<usize> {
 /// Ensure the root page carries a canonical PCID (allocated lazily, monotonic,
 /// never reused) and return (pcid, tlb_gen). seL4 keeps both in the VSpace
 /// root (ASID + TLB bitmap); here they live in the root's reserved entries.
-#[inline]
+#[inline(always)]
 pub fn vspace_pcid_gen(root: u64) -> (u16, u32) {
     if root == 0 { return (0, 0); }
     let v = root_meta_get(root, VS_META_GEN_PCID);

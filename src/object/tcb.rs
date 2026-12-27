@@ -561,6 +561,7 @@ pub fn sc_sporadic_period(sc_id: u64) -> u64 {
 
 /// seL4 `refill_ready` + `refill_sufficient`: whether a thread bound to this
 /// SC is currently schedulable/pickable (head refill ready and has budget).
+#[inline]
 pub fn sc_thread_pickable(sc_id: u64, now: u64) -> bool {
     match idx(sc_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
