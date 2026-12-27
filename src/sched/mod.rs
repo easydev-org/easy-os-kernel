@@ -1552,20 +1552,8 @@ pub(crate) fn fastpath_restore(next: usize) -> ! {
         crate::arch::set_hw_tls_base(tls_base);
     }
     let ksp = if core == 0 { crate::gdt::kernel_stack_top() } else { crate::smp::ap_stack_top_pub(core) };
-    crate::smp::set_gs_regs_ptr(core, fptr as u64);
-    let sysret_ok = unsafe {
-        *fptr.add(16) == u64::MAX
-            && (*fptr.add(19) & (1 << 8)) == 0
-            && {
-                let rip = *fptr.add(17);
-                (((rip as i64) << 16) >> 16) as u64 == rip
-            }
-    };
-    if sysret_ok {
-        unsafe { user::enter_user_frame_sysret(fptr, ksp) }
-    } else {
-        unsafe { user::enter_user_frame_regs(cr3, fptr, ksp) }
-    }
+    let slot = crate::smp::gs_regs_addr(core);
+    unsafe { user::fastpath_restore_sysret(fptr, ksp, slot) }
 }
 
 /// Fastpath direct switch: activate `next` on `core` in place of `prev`

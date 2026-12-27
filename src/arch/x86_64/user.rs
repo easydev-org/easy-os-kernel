@@ -47,6 +47,12 @@ extern "C" {
     /// frame came from a `syscall` entry (frame.error == -1). rdi=frame,
     /// rsi=per-CPU kernel stack top.
     pub fn enter_user_frame_sysret(frame: *const u64, kstack_top: u64) -> !;
+    /// seL4 fastpath_restore: validate the TCB frame (syscall marker, TF clear,
+    /// canonical RIP), update gs:[24] (currentThreadUserContext) and restore
+    /// the frame with sysretq in one assembly block. rdi=frame, rsi=kstack_top,
+    /// rdx=per-core gs:[24] slot address. If the frame cannot use sysretq it
+    /// falls through to the generic iretq restore (`enter_user_frame_regs`).
+    pub fn fastpath_restore_sysret(frame: *const u64, kstack_top: u64, gs_regs_slot: *mut u64) -> !;
 }
 
 core::arch::global_asm!(
@@ -159,6 +165,45 @@ enter_user_frame_sysret:
     mov rsp, [rdi + 20*8]   // user RSP
     mov rdi, [rdi + 9*8]
     sysretq
+
+    .global fastpath_restore_sysret
+fastpath_restore_sysret:
+    // rdi = frame, rsi = ksp, rdx = &gs:[24] (Intel syntax like the rest of
+    // this file). seL4 fastpath_restore: validate the frame, publish
+    // currentThreadUserContext and sysretq; fall back to iretq otherwise.
+    mov [rdx], rdi
+    cmp qword ptr [rdi + 16*8], -1    // error == -1 (syscall entry marker)
+    jne 9f
+    test qword ptr [rdi + 19*8], (1<<8)  // TF must be clear for sysretq
+    jnz 9f
+    mov rax, [rdi + 17*8]             // RIP must be canonical
+    mov rcx, rax
+    shl rcx, 16
+    sar rcx, 16
+    cmp rcx, rax
+    jne 9f
+    mov r15, [rdi + 0*8]
+    mov r14, [rdi + 1*8]
+    mov r13, [rdi + 2*8]
+    mov r12, [rdi + 3*8]
+    mov r11, [rdi + 19*8]
+    mov r10, [rdi + 5*8]
+    mov r9,  [rdi + 6*8]
+    mov r8,  [rdi + 7*8]
+    mov rbp, [rdi + 8*8]
+    mov rdx, [rdi + 11*8]
+    mov rbx, [rdi + 13*8]
+    mov rax, [rdi + 14*8]
+    mov rcx, [rdi + 17*8]
+    mov rsi, [rdi + 10*8]
+    mov rsp, [rdi + 20*8]
+    mov rdi, [rdi + 9*8]
+    sysretq
+9:
+    // Slow iretq restore: enter_user_frame_regs(rdi=pml4, rsi=frame, rdx=ksp).
+    mov rdx, rsi
+    mov rsi, rdi
+    jmp enter_user_frame_regs
 
     .global enter_user_frame_fpu
 enter_user_frame_fpu:

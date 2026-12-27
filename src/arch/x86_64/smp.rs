@@ -235,6 +235,12 @@ pub fn gs_rsp_addr(core: usize) -> u64 {
 pub fn set_gs_regs_ptr(core: usize, ptr: u64) {
     unsafe { (*PERCPU.get())[core & (MAX_CPUS - 1)][3] = ptr; }
 }
+/// Address of `core`'s gs:[24] currentThreadUserContext slot (asm fastpath
+/// restore writes it directly).
+#[inline]
+pub fn gs_regs_addr(core: usize) -> *mut u64 {
+    unsafe { &raw mut (*PERCPU.get())[core & (MAX_CPUS - 1)][3] }
+}
 /// Copy the trampoline to 0x8000 and write its fixed data slots.
 /// Base of the first per-AP trampoline page. Each AP (core 1,2,...) gets its own
 /// page at TRAMPOLINE_BASE + (core-1)*0x1000, so the BSP never rewrites a page
