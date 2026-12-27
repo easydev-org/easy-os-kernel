@@ -1732,3 +1732,48 @@ runs: 672 734 735 785 811 1220 (best 672, median ~760). Same-window seL4
 Verified at `fec407c1`: ktest x86_64 582/0, aarch64 473/0, riscv64 471/0;
 coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
 `abi_check.py` `ABI_CHECK_PASS`.
+
+## Update: MCS=ON seL4 reference built; mcbench nop-calibrated overhead (2026-12-27, 18ed14ef)
+
+Built the semantically equivalent single-core baseline: seL4 + sel4bench from
+the same manifest revisions as `bench/sel4/` (seL4
+`8ba0f98b6f`, sel4bench `18f9d5f079`) but `-DKernelIsMCS=ON` (`CONFIG_KERNEL_MCS=1`,
+`CONFIG_FASTPATH=1`). Images committed under `bench/sel4mcs/` with build
+instructions in its README; `bench/run_bench.sh` prints the seL4-MCS row.
+
+Same-window comparison (KVM pod, `taskset -c 0,2,4,6`, one full
+Call+ReplyRecv pair, sel4bench same_vspace=true, kept in 8 rounds):
+
+| round | easyos mcbench single pair | seL4-MCS Call | seL4-MCS ReplyRecv |
+|---|---|---|---|
+| 1 | 1082 | 692 | 585 |
+| 2 | 1352 | 690 | 590 |
+| 3 | 1239 | 697 | 592 |
+| 4 | 784 | 694 | 591 |
+| 5 | 1102 | 692 | 587 |
+| 6 | 780 | 691 | 601 |
+| 7 | 1126 | 693 | 585 |
+| 8 | 763 | 692 | 599 |
+
+seL4-MCS: Call 690-697, ReplyRecv 585-601 cycles/op (non-MCS `bench/sel4/`
+was 691-693 / 573-577 — MCS costs ~15-20 cycles on ReplyRecv and ~0 on Call).
+easyos single pair at low-noise rounds: 763-784 (best 672 earlier, ~750-800
+typical), vs seL4-MCS 692/590 → still ~1.1-1.3x on the raw op, with the
+remaining gap in the MCS SC donation/reply stack + FPU-owner switch on each
+Call.
+
+mcbench now measures the wrapper overhead with a DO_NOP_CALL-equivalent asm
+block (same clobbers, `xchg ax,ax` instead of `syscall`) and reports
+`adj_cycles/op` / `nop` alongside raw `cycles/op` (nop ~3 cycles on the pod).
+Note sel4bench's `process_result` subtracts its measured `DO_NOP_CALL` min
+overhead (which includes the cpuid/rdtsc pair used for timing in the
+benchmark loop) from each raw result, so the absolute numbers are not
+directly subtractable across harnesses; the post-overhead values here were
+read from the reported `Mean`/`Median` as published.
+
+Also in 18ed14ef: `fastpath_reply_recv` reads reply_obj_sc once and writes
+replyTCB+replyCanGrant in one store (`reply_obj_link_tcb_grant`).
+
+Verified at `18ed14ef`: ktest x86_64 582/0, aarch64 473/0, riscv64 471/0;
+coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
+`abi_check.py` `ABI_CHECK_PASS`.
