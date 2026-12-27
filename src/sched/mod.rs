@@ -916,14 +916,13 @@ pub fn task_mut(i: usize) -> &'static mut Task { unsafe { &mut *ensure_task(i) }
 #[inline(always)]
 pub fn task(i: usize) -> &'static Task {
     let len = TASKS_LEN.load(Ordering::Relaxed);
-    if len != 0 {
-        if i < len {
-            let ptr = TASKS_PTR.load(Ordering::Relaxed) as *const *mut Task;
-            let p = unsafe { *ptr.add(i) };
-            if !p.is_null() { return unsafe { &*p }; }
-        }
+    if i < len {
+        let ptr = TASKS_PTR.load(Ordering::Relaxed) as *const *mut Task;
+        let p = unsafe { *ptr.add(i) };
+        if !p.is_null() { return unsafe { &*p }; }
         return unsafe { &*EMPTY_TASK.get() };
     }
+    if len != 0 { return unsafe { &*EMPTY_TASK.get() }; }
     unsafe {
         let tasks = tasks_vec();
         if i >= tasks.len() || tasks[i].is_null() { return &*EMPTY_TASK.get(); }
@@ -933,6 +932,24 @@ pub fn task(i: usize) -> &'static Task {
 
 #[inline(always)]
 pub fn task_ref(i: usize) -> &'static Task { task(i) }
+
+/// Task pointer for an already-validated tid (`valid_tid(i)` true). Skips the
+/// length/null checks of `task()`: the task table is only grown before a tid is
+/// issued and every live tid maps to a TCB object's in-memory `Task`.
+#[inline(always)]
+pub fn task_fast(i: usize) -> &'static Task {
+    unsafe {
+        let ptr = TASKS_PTR.load(Ordering::Relaxed) as *const *mut Task;
+        &**ptr.add(i)
+    }
+}
+#[inline(always)]
+pub fn task_mut_fast(i: usize) -> &'static mut Task {
+    unsafe {
+        let ptr = TASKS_PTR.load(Ordering::Relaxed) as *const *mut Task;
+        &mut **ptr.add(i)
+    }
+}
 
 /// Mirror the scheduler's IPC blocking/call state into the bound TCB object
 /// (the TCB object is authoritative; Task is the scheduler cache).
