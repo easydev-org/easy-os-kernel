@@ -49,6 +49,7 @@ impl SpinLock {
 }
 
 impl Drop for Guard {
+    #[inline(always)]
     fn drop(&mut self) {
         self.lock.unlock();
         if self.if_was {
@@ -189,11 +190,11 @@ pub struct CoreGuard {
 impl CoreLock {
     pub const fn new() -> Self { CoreLock { held: core::cell::UnsafeCell::new(false) } }
     /// Acquire for a caller that already runs with interrupts disabled (the
-    /// syscall fastpath: seL4 keeps IF=0 for the whole kernel entry). Skips the
-    /// pushfq/pop IF save and never re-enables interrupts on release.
+    /// syscall fastpath: seL4 keeps IF=0 for the whole kernel entry). The
+    /// entry path has already executed `cli` (syscall_entry / isr_common), so
+    /// no further interrupt-flag instruction is needed here.
     #[inline(always)]
     pub fn lock_nosave(&'static self) -> CoreGuard {
-        crate::cpu::disable_interrupts();
         unsafe {
             debug_assert!(!*self.held.get());
             *self.held.get() = true;
