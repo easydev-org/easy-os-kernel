@@ -63,10 +63,10 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     if donate {
         if cur.sc_obj == 0 || !crate::object::sc_live(cur.sc_obj) { return false; }
     }
-    // seL4 switchToThread_fp precondition: the destination must be the
-    // highest-priority runnable thread on this core after the caller blocks
-    // (one scan; also covers the lower-priority destination case).
-    if !fastpath_can_pick(core, dest) { return false; }
+    // seL4 fastpath_call: only test isHighestPrio when the destination has a
+    // lower priority than the current thread; at >= priority the current
+    // thread is already the highest runnable and blocks here.
+    if !fastpath_can_pick_prio(core, dest, Some(cur.prio)) { return false; }
 
     // ---- point of no return ----
     e.receivers.pop();

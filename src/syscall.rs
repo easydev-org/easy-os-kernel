@@ -65,6 +65,28 @@ fn get_arg(tid: usize, i: usize) -> u64 {
     }
 }
 
+/// seL4 `c_handle_syscall` fastpath dispatch: handle the common same-core
+/// Call / ReplyRecv before the generic invocation decoder (and before the
+/// per-core syscall counter / error reset, which the fastpath never reads).
+/// On x86_64 a fastpath hit returns to user mode directly and never returns
+/// here; the bool result is only consumed on the other architectures (and on
+/// an x86_64 miss, where false means "take the slow path untouched").
+#[inline(never)]
+pub fn fastpath_try(tid: usize) -> bool {
+    let t = sched::task_ref(tid);
+    let scno = regs::get(&t.regs, regs::SCNO_REG) as i64;
+    let info = regs::get(&t.regs, regs::MSGINFO_REG);
+    let cptr = regs::get(&t.regs, regs::CAP_REG);
+    if scno == SYS_CALL {
+        sched::fastpath_call(tid, cptr, info)
+    } else if scno == SYS_REPLY_RECV {
+        let reply_cptr = regs::get(&t.regs, regs::REPLY_REG);
+        sched::fastpath_reply_recv(tid, cptr, info, reply_cptr)
+    } else {
+        false
+    }
+}
+
 /// Entry point called by the arch trap handler. Returns the syscall number so
 /// the arch can advance the program counter where needed.
 pub fn dispatch(tid: usize, scno: u64) -> u64 {
@@ -102,14 +124,6 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             sched::request_resched();
             return scno;
         }
-    }
-    // seL4 fastpath: handle the common same-core Call / ReplyRecv before
-    // decoding the full invocation arguments (and before touching the
-    // per-core syscall counter / error state, which the fastpath never reads).
-    if sys == SYS_CALL {
-        if sched::fastpath_call(tid, cptr, info) { return scno; }
-    } else if sys == SYS_REPLY_RECV {
-        if sched::fastpath_reply_recv(tid, cptr, info, reply_cptr) { return scno; }
     }
     bump_syscall();
     error::reset();

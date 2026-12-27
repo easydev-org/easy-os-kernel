@@ -434,6 +434,9 @@ fn words_apply(f: &mut TrapFrame, w: &[u64]) {
 pub extern "C" fn syscall_dispatch_entry() -> ! {
     let tid = crate::sched::cur_tid();
     if tid != 0 {
+        if crate::syscall::fastpath_try(tid) {
+            crate::sched::finish_user_trap();
+        }
         let scno = crate::regs::get(&crate::sched::task_ref(tid).regs, crate::regs::SCNO_REG);
         crate::syscall::dispatch(tid, scno);
     }

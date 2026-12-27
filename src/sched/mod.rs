@@ -1452,6 +1452,13 @@ pub fn shootdown_vspace_sync(root: u64, _pcid: u16) {
 /// priority >= `tid`'s, and no yield-to is pending. Caller holds the core lock.
 #[inline(always)]
 pub(crate) fn fastpath_can_pick(core: usize, tid: usize) -> bool {
+    fastpath_can_pick_prio(core, tid, None)
+}
+
+/// `min_prio_guard`: when `Some(cur_prio)` and the candidate's priority is >=
+/// `cur_prio`, skip the `isHighestPrio` bitmap check (seL4 `fastpath_call`:
+/// `dest->tcbPriority < ksCurThread->tcbPriority && !isHighestPrio(...)`).
+pub(crate) fn fastpath_can_pick_prio(core: usize, tid: usize, cur_prio: Option<u8>) -> bool {
     if YIELD_TO_PENDING.load(Ordering::Relaxed) != 0 { return false; }
     if !valid_tid(tid) { return false; }
     let c = core & (MAX_CORES - 1);
@@ -1467,6 +1474,9 @@ pub(crate) fn fastpath_can_pick(core: usize, tid: usize) -> bool {
     let cur_dom = unsafe { *SCHED_DOMAIN[c].get() };
     if cur_dom >= 0 && dom as i16 != cur_dom { return false; }
     let my_prio = t.prio as u16;
+    if let Some(cp) = cur_prio {
+        if t.prio >= cp { return true; }
+    }
     // seL4 isHighestPrio(dom, prio): O(1) bitmap test. The current thread is
     // about to block in this fastpath and is not in the ready queue, so only
     // other queued threads at prio >= my_prio block the direct switch.

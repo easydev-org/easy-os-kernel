@@ -55,9 +55,14 @@ pub fn notification_bound_take(id: u64) -> Option<(i32, u64)> {
     Some((ntfn_state_mut(e).bound_tcb, b))
 }
 
+/// Read a notification's state without taking NOTIFY_LOCK (the fastpaths call
+/// this on every IPC to test for a pending bound notification). The state
+/// byte is only ever written under NOTIFY_LOCK with interrupts disabled, so a
+/// plain volatile read is sufficient for the fastpath's conservative check.
+#[inline(always)]
 pub fn notification_state(id: u64) -> u8 {
-    let _l = NOTIFY_LOCK.lock();
-    entry(id).map(|e| ntfn_state_mut(e).state).unwrap_or(0)
+    let Some(e) = entry(id) else { return 0 };
+    unsafe { core::ptr::read_volatile(&raw const ntfn_state_mut(e).state) }
 }
 
 pub fn notification_set_waiting(id: u64, tid: usize) {
