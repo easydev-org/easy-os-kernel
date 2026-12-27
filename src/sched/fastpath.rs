@@ -52,7 +52,7 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     if dt.pref_cpu as usize != core { return false; }
     if dt.domain != cur.domain { return false; }
     // seL4 fastpath_call: destination VTable root must be valid + mapped.
-    if crate::object::tcb_vtable_root_valid(dest) == 0 { return false; }
+    if crate::object::tcb_vtable_root_valid_t(dt) == 0 { return false; }
     if dt.bound_ntfn != 0 && crate::object::notification_state(dt.bound_ntfn) == crate::object::NTFN_ACTIVE {
         return false;
     }
@@ -160,11 +160,12 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
 
     // Reply must be linked to the caller, at the head of the call chain, and
     // the caller blocked on reply (seL4 fastpath_reply_recv preconditions).
-    if crate::object::reply_chain_prev(reply_obj) != 0 { return false; }
-    let caller = match crate::object::reply_obj_info(reply_obj) {
-        Some(c) if c > 0 && (c as usize) < TASKS_LEN.load(Ordering::Relaxed) => c as usize,
-        _ => return false,
+    let (caller_i, rsc) = match crate::object::reply_obj_fp_head(reply_obj) {
+        Some(v) => v,
+        None => return false,
     };
+    let caller = caller_i as usize;
+    if caller == 0 || caller >= TASKS_LEN.load(Ordering::Relaxed) { return false; }
     if caller == tid { return false; }
     let ct = task_fast(caller);
     if ct.pending_reply_obj != reply_obj || ct.state != ST_BLOCKED || ct.blk_kind != BLK_REPLY {
@@ -174,12 +175,11 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     if ct.pref_cpu as usize != core { return false; }
     if ct.domain != cur.domain { return false; }
     // seL4 fastpath_reply_recv: caller VTable root must be valid + mapped.
-    if crate::object::tcb_vtable_root_valid(caller) == 0 { return false; }
+    if crate::object::tcb_vtable_root_valid_t(ct) == 0 { return false; }
     if ct.saved_reply_obj != 0 { return false; }
     // seL4 MCS fastpath_reply_recv: the reply object must be pushed onto the
     // current thread's SC (donated by the caller), and the caller must be
     // passive (its SC is currently donated to us).
-    let rsc = crate::object::reply_obj_sc(reply_obj);
     if rsc == 0 || rsc != cur.sc_obj { return false; }
     if ct.sc_obj != 0 { return false; }
     // The reply phase needs the caller to become the highest-priority

@@ -1363,6 +1363,19 @@ pub fn reply_obj_info(id: u64) -> Option<i32> {
     if t >= 0 { Some(t) } else { None }
 }
 
+/// Fastpath view of a reply that must be the head of its call chain
+/// (replyPrev == NULL) and linked to a caller: returns `(replyTCB, replySC)`
+/// with the single ReplyState read.
+#[inline(always)]
+pub fn reply_obj_fp_head(id: u64) -> Option<(i32, u64)> {
+    if id == 0 { return None; }
+    let r = reply_state_at(id);
+    if r.prev != 0 { return None; }
+    let to = r.to();
+    if to < 0 { return None; }
+    Some((to, r.sc))
+}
+
 pub fn object_count() -> usize { objs().len() }
 
 /// Iterate every live Entry-backed object `(id, ty, frame, mmio_len, device)`.

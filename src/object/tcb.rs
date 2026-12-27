@@ -208,12 +208,11 @@ pub fn task_vtable_cap(t: &crate::sched::Task) -> crate::cap::Cap {
 }
 
 /// seL4 `isValidVTableRoot_fp` + `findMapForASID` fastpath precondition for
-/// the thread bound to `tid`: its TCB VTable cap must be a mapped VSpace root
-/// whose ASID still maps to the same root page. Returns the root page (0 if
-/// the check fails, which sends the caller to the slow path).
+/// the thread `t`: its TCB VTable cap must be a mapped VSpace root whose ASID
+/// still maps to the same root page. Returns the root page (0 if the check
+/// fails, which sends the caller to the slow path).
 #[inline(always)]
-pub fn tcb_vtable_root_valid(tid: usize) -> u64 {
-    let t = crate::sched::task(tid);
+pub fn tcb_vtable_root_valid_t(t: &crate::sched::Task) -> u64 {
     if t.cr3 == 0 { return 0; }
     let vc = task_vtable_cap(t);
     if vc.cap_type() != crate::cap::captype::VSPACE || !vc.vspace_is_mapped() { return 0; }
@@ -221,6 +220,11 @@ pub fn tcb_vtable_root_valid(tid: usize) -> u64 {
     let (ty, root) = asid_map_entry(asid);
     if ty != ASID_MAP_VSPACE || root != t.cr3 { return 0; }
     t.cr3
+}
+
+#[inline(always)]
+pub fn tcb_vtable_root_valid(tid: usize) -> u64 {
+    tcb_vtable_root_valid_t(crate::sched::task(tid))
 }
 
 pub fn tcb_sc(tcb_id: u64) -> u64 { tcb_with_state(tcb_id, |s| s.sc_obj).unwrap_or(0) }
