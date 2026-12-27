@@ -16,7 +16,7 @@ pub type TcbObjectState = crate::sched::Task;
 #[inline]
 pub(crate) fn tcb_state_offset() -> usize { crate::cap::tcb_state_offset() }
 
-#[inline]
+#[inline(always)]
 fn tcb_base(id: u64) -> Option<u64> {
     match idx(id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb => {
@@ -119,6 +119,7 @@ pub fn tcb_slot_cap(tcb_id: u64, slot: usize) -> crate::cap::Cap {
     tcb_slot(tcb_id, slot)
 }
 
+#[inline(always)]
 pub fn tcb_slot(tcb_id: u64, slot: usize) -> crate::cap::Cap {
     if slot >= crate::cap::TCB_CNODE_SLOTS { return crate::cap::EMPTY_CAP; }
     match tcb_base(tcb_id) {
@@ -195,7 +196,7 @@ pub fn tcb_set_mcp(tcb_id: u64, p: u8) {
 /// the thread bound to `tid`: its TCB VTable cap must be a mapped VSpace root
 /// whose ASID still maps to the same root page. Returns the root page (0 if
 /// the check fails, which sends the caller to the slow path).
-#[inline]
+#[inline(always)]
 pub fn tcb_vtable_root_valid(tid: usize) -> u64 {
     let t = crate::sched::task(tid);
     let tcb = t.tcb_obj;
@@ -1083,20 +1084,17 @@ pub fn asid_map_set(asid: u64, ty: u8) {
     let _ = root;
 }
 
-/// seL4 findMapForASID: return `(type, root)` for an ASID's mapping.
-#[inline]
+/// seL4 findMapForASID: return `(type, root)` for an ASID's mapping. The ASID
+/// table slot is only populated while the pool is live (cleared on pool
+/// destroy), so index the pool page directly like seL4's `x86KSASIDTable`.
+#[inline(always)]
 pub fn asid_map_entry(asid: u64) -> (u8, u64) {
     let slot = (asid & ((1u64 << crate::abi::ASID_POOL_INDEX_BITS) - 1)) as usize;
     let pool_id = asid_pool_at_base(asid >> crate::abi::ASID_POOL_INDEX_BITS);
     if pool_id == 0 { return (ASID_MAP_INVALID, 0); }
-    match crate::object::asid_pool_array_at(pool_id) {
-        Some(arr) if slot < arr.len() => {
-            let v = arr[slot];
-            if v & ASID_MAP_OCCUPIED == 0 { (ASID_MAP_INVALID, 0) }
-            else { (((v >> ASID_MAP_TYPE_SHIFT) & 0x3) as u8, v & 0x0000_ffff_ffff_ffff) }
-        }
-        _ => (ASID_MAP_INVALID, 0),
-    }
+    let v = unsafe { core::ptr::read_volatile((pool_id as *const u64).add(slot)) };
+    if v & ASID_MAP_OCCUPIED == 0 { (ASID_MAP_INVALID, 0) }
+    else { (((v >> ASID_MAP_TYPE_SHIFT) & 0x3) as u8, v & 0x0000_ffff_ffff_ffff) }
 }
 
 /// seL4 findMapForASID / asid_map_get_type.
@@ -1157,6 +1155,7 @@ pub fn asid_pool_registered(pool_id: u64) -> bool {
 }
 
 /// ASID pool object registered at table index `base` (0 = empty).
+#[inline(always)]
 pub fn asid_pool_at_base(base: u64) -> u64 {
     let n = 1u64 << crate::abi::NUM_ASID_POOLS_BITS;
     if base >= n { return 0; }

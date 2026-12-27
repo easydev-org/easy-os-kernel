@@ -223,10 +223,9 @@ pub fn fpu_enable_hw() {
 pub fn fpu_disable_hw() {
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        let mut cr0: u64;
-        core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nostack));
-        cr0 |= 1 << 3;
-        core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nostack));
+        // seL4 disableFpu writes CR0.TS via read-modify-write; the x86 `stts`
+        // instruction (0F 06) sets CR0.TS without the CR0 read/write round-trip.
+        core::arch::asm!(".byte 0x0f, 0x06", options(nostack));
     }
 }
 

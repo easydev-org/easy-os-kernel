@@ -30,7 +30,6 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     if cur.fault.ty != FAULT_NULL { return false; }
     let core = crate::smp::this_cpu() & (MAX_CORES - 1);
     if cur.pref_cpu as usize != core { return false; }
-    if crate::object::tcb_vtable_root_valid(tid) == 0 { return false; }
 
     // Fast capability lookup (root CNode, radix 12).
     let ep_cap = match crate::cspace::fast_lookup_cap_t(cur, cptr) { Some(c) => c, None => return false };
@@ -139,7 +138,6 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     if cur.fault.ty != FAULT_NULL { return false; }
     let core = crate::smp::this_cpu() & (MAX_CORES - 1);
     if cur.pref_cpu as usize != core { return false; }
-    if crate::object::tcb_vtable_root_valid(tid) == 0 { return false; }
 
     // Endpoint cap (receive right) and Reply cap.
     let ep_cap = match crate::cspace::fast_lookup_cap_t(cur, cptr) { Some(c) => c, None => return false };
