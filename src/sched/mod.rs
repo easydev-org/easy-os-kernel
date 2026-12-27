@@ -1453,20 +1453,11 @@ pub(crate) fn fastpath_can_pick(core: usize, tid: usize) -> bool {
     let cur_dom = unsafe { *SCHED_DOMAIN[c].get() };
     if cur_dom >= 0 && dom as i16 != cur_dom { return false; }
     let my_prio = t.prio as u16;
-    // seL4 isHighestPrio(dom, prio): O(1) bitmap test. `tid` itself is about
-    // to be made runnable (it is not in the ready queue yet), and the current
-    // thread is blocking, so any queued thread at prio >= my_prio blocks the
-    // direct switch.
+    // seL4 isHighestPrio(dom, prio): O(1) bitmap test. The current thread is
+    // about to block in this fastpath and is not in the ready queue, so only
+    // other queued threads at prio >= my_prio block the direct switch.
     let dom_idx = (dom as usize).min(MAX_DOMAINS - 1);
     let cur_tid = CORE[c].cur_tid.load(Ordering::Relaxed);
-    if cur_tid != 0 && valid_tid(cur_tid) && cur_tid != tid {
-        let ct = task(cur_tid);
-        if is_runnable_state(ct.state) && ct.prio as u16 >= my_prio {
-            // Current thread is running (not queued) but has >= priority and
-            // is about to block in this fastpath; it is excluded by seL4's
-            // fastpath (caller blocks), so do not count it.
-        }
-    }
     if !rq_is_highest_prio(c, dom_idx, t.prio) {
         // A queued thread at a higher (or equal) priority exists. Check
         // whether every such entry is a postponed sporadic thread; if not,
@@ -1490,6 +1481,64 @@ pub(crate) fn fastpath_can_pick(core: usize, tid: usize) -> bool {
         }
     }
     true
+}
+
+/// seL4 `fastpath_restore` / `restore_user_context`: switch to `next`'s user
+/// context and return to ring 3 directly (no generic scheduler loop). Called
+/// from the NORETURN fastpaths. `next` is already the current task on `core`.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn fastpath_restore(next: usize) -> ! {
+    let core = crate::smp::this_cpu() & (MAX_CORES - 1);
+    let t = task_ref(next);
+    let (cr3, tls_base, fpu_disabled, fptr) = (t.cr3, t.tls_base, t.fpu_disabled, t.regs.as_ptr());
+    if cr3 != 0 && CORE[core].cr3_root.load(Ordering::Relaxed) != cr3 {
+        let cr3v = crate::paging::cr3_value(cr3, crate::object::vspace_pcid(cr3));
+        crate::percpu::CUR_USER_CR3[core].store(cr3v, Ordering::Relaxed);
+        unsafe { crate::paging::load_cr3_value(cr3v); }
+        crate::object::vspace_tlb_bitmap_set(cr3, core);
+        CORE[core].cr3_root.store(cr3, Ordering::Relaxed);
+        CORE[core].cr3_val.store(cr3v, Ordering::Relaxed);
+    }
+    if fpu_disabled {
+        if !CORE[core].fpu_ts.load(Ordering::Relaxed) {
+            crate::arch::fpu_disable_hw();
+            CORE[core].fpu_ts.store(true, Ordering::Relaxed);
+        }
+    } else {
+        // Inline seL4 lazyFPURestore using the already-loaded task/core.
+        let owner = CORE[core].fpu_owner.load(Ordering::Relaxed);
+        if owner == next {
+            if CORE[core].fpu_ts.load(Ordering::Relaxed) {
+                CORE[core].fpu_ts.store(false, Ordering::Relaxed);
+                crate::arch::fpu_enable_hw();
+            }
+        } else {
+            if CORE[core].fpu_ts.load(Ordering::Relaxed) {
+                CORE[core].fpu_ts.store(false, Ordering::Relaxed);
+                crate::arch::fpu_enable_hw();
+            }
+            switch_local_fpu_owner(next);
+        }
+    }
+    if crate::percpu::CUR_USER_FS_BASE[core].load(Ordering::Relaxed) != tls_base {
+        crate::percpu::CUR_USER_FS_BASE[core].store(tls_base, Ordering::Relaxed);
+        crate::arch::set_hw_tls_base(tls_base);
+    }
+    let ksp = if core == 0 { crate::gdt::kernel_stack_top() } else { crate::smp::ap_stack_top_pub(core) };
+    crate::smp::set_gs_regs_ptr(core, fptr as u64);
+    let sysret_ok = unsafe {
+        *fptr.add(16) == u64::MAX
+            && (*fptr.add(19) & (1 << 8)) == 0
+            && {
+                let rip = *fptr.add(17);
+                (((rip as i64) << 16) >> 16) as u64 == rip
+            }
+    };
+    if sysret_ok {
+        unsafe { user::enter_user_frame_sysret(fptr, ksp) }
+    } else {
+        unsafe { user::enter_user_frame_regs(cr3, fptr, ksp) }
+    }
 }
 
 /// Fastpath direct switch: activate `next` on `core` in place of `prev`

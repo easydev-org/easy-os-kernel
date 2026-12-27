@@ -111,7 +111,10 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     }
 
     fastpath_switch_to(core, tid, dest);
-    true
+    #[cfg(target_arch = "x86_64")]
+    { drop(_l); super::fastpath_restore(dest); }
+    #[cfg(not(target_arch = "x86_64"))]
+    { true }
 }
 
 /// seL4 `fastpath_reply_recv`: current thread `tid` replies via the reply
@@ -203,5 +206,8 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     e.receivers.push(tid);
 
     fastpath_switch_to(core, tid, caller);
-    true
+    #[cfg(target_arch = "x86_64")]
+    { drop(_l); super::fastpath_restore(caller); }
+    #[cfg(not(target_arch = "x86_64"))]
+    { true }
 }

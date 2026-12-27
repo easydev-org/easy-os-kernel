@@ -68,8 +68,6 @@ fn get_arg(tid: usize, i: usize) -> u64 {
 /// Entry point called by the arch trap handler. Returns the syscall number so
 /// the arch can advance the program counter where needed.
 pub fn dispatch(tid: usize, scno: u64) -> u64 {
-    bump_syscall();
-    error::reset();
     let t = sched::task_ref(tid);
     let info = regs::get(&t.regs, regs::MSGINFO_REG);
     let cptr = regs::get(&t.regs, regs::CAP_REG);
@@ -106,12 +104,15 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
         }
     }
     // seL4 fastpath: handle the common same-core Call / ReplyRecv before
-    // decoding the full invocation arguments.
+    // decoding the full invocation arguments (and before touching the
+    // per-core syscall counter / error state, which the fastpath never reads).
     if sys == SYS_CALL {
         if sched::fastpath_call(tid, cptr, info) { return scno; }
     } else if sys == SYS_REPLY_RECV {
         if sched::fastpath_reply_recv(tid, cptr, info, reply_cptr) { return scno; }
     }
+    bump_syscall();
+    error::reset();
     let nbsend_recv_dest = regs::get(&t.regs, regs::NBSEND_RECV_DEST);
     let a = Args {
         tid, info, length: mi_length(mi_from_word(info)), label: mi_label(info), cptr, reply_cptr, nbsend_recv_dest,
