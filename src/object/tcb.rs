@@ -192,6 +192,21 @@ pub fn tcb_set_mcp(tcb_id: u64, p: u8) {
     mirror_task(tcb_id, |t| t.mcp = p);
 }
 
+/// Read a task's TCB VTable cap directly from the TCB object's embedded CNode.
+/// A task's `Task` state lives inside its TCB object at `tcb_state_offset()`,
+/// so the base (and therefore the embedded cte_t[1]) is derived from the Task
+/// pointer itself, avoiding the object-table lookup (`tcb_slot`/`idx`).
+#[inline(always)]
+pub fn task_vtable_cap(t: &crate::sched::Task) -> crate::cap::Cap {
+    if t.tcb_obj == 0 { return crate::cap::EMPTY_CAP; }
+    let base = (t as *const crate::sched::Task as u64)
+        .wrapping_sub(crate::cap::tcb_state_offset() as u64);
+    if t.tcb_obj != base.wrapping_add(crate::cap::tcb_entry_offset() as u64) {
+        return crate::cap::EMPTY_CAP;
+    }
+    unsafe { (*(base as *const [crate::cap::Cte; crate::cap::TCB_CNODE_SLOTS]))[TCB_VTABLE].cap }
+}
+
 /// seL4 `isValidVTableRoot_fp` + `findMapForASID` fastpath precondition for
 /// the thread bound to `tid`: its TCB VTable cap must be a mapped VSpace root
 /// whose ASID still maps to the same root page. Returns the root page (0 if
@@ -199,9 +214,8 @@ pub fn tcb_set_mcp(tcb_id: u64, p: u8) {
 #[inline(always)]
 pub fn tcb_vtable_root_valid(tid: usize) -> u64 {
     let t = crate::sched::task(tid);
-    let tcb = t.tcb_obj;
-    if tcb == 0 || t.cr3 == 0 { return 0; }
-    let vc = tcb_slot(tcb, TCB_VTABLE);
+    if t.cr3 == 0 { return 0; }
+    let vc = task_vtable_cap(t);
     if vc.cap_type() != crate::cap::captype::VSPACE || !vc.vspace_is_mapped() { return 0; }
     let asid = vc.vspace_mapped_asid();
     let (ty, root) = asid_map_entry(asid);
