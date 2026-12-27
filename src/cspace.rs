@@ -209,15 +209,29 @@ pub fn same_region_as(a: &Cap, b: &Cap) -> bool {
             // its own capability (capPtr + capBlockSize), never from a global
             // base-keyed table: a child untyped carved at offset 0 shares its
             // base with the parent but has a smaller blockSize.
+            // seL4 sameRegionAs(untyped, cap) uses the cap's own pointer and
+            // size bits (cap_get_capPtr / cap_get_capSizeBits), never a global
+            // base-keyed table: a frame carved at the untyped's base address
+            // must be compared with its frame size (4 KiB), not the untyped's
+            // extent.
             let (a_base, a_size) = (a.untyped_ptr(), 1u64 << a.untyped_block_size());
-            let (b_base, b_size) = if b.cap_type() == captype::UNTYPED {
-                (b.untyped_ptr(), 1u64 << b.untyped_block_size())
-            } else {
-                let b_id = crate::cap::cap_obj_id(b);
-                match crate::object::object_extent(b_id) {
+            let (b_base, b_size) = match b.cap_type() {
+                captype::UNTYPED => (b.untyped_ptr(), 1u64 << b.untyped_block_size()),
+                captype::FRAME => (b.frame_base(), 1u64 << b.cap_size_bits()),
+                captype::PAGE_TABLE | captype::PAGE_DIRECTORY | captype::PDPT => {
+                    (b.page_table_base(), 1u64 << crate::abi::PAGE_TABLE_BITS)
+                }
+                captype::VSPACE => (b.vspace_base(), 1u64 << crate::abi::PAGE_TABLE_BITS),
+                captype::CNODE => (b.cnode_ptr(), 1u64 << b.cap_size_bits()),
+                captype::IO_PAGE_TABLE => (b.io_page_table_base(), 1u64 << crate::abi::PAGE_TABLE_BITS),
+                captype::EPT_PT | captype::EPT_PD | captype::EPT_PDPT | captype::EPT_PML4 => {
+                    (b.ept_base(), 1u64 << crate::abi::PAGE_TABLE_BITS)
+                }
+                captype::ASID_POOL => (b.asid_pool_ptr(), 1u64 << crate::abi::ASID_POOL_BITS),
+                _ => match crate::object::object_extent(crate::cap::cap_obj_id(b)) {
                     Some(v) => v,
                     None => (crate::cap::cap_obj_ptr(b), 1u64 << b.cap_size_bits()),
-                }
+                },
             };
             if a_base == 0 || a_size == 0 || b_base == 0 || b_size == 0 { return false; }
             let a_top = a_base + a_size - 1;
@@ -278,14 +292,18 @@ pub fn same_object_as(a: &Cap, b: &Cap) -> bool {
 /// lives in the high bits, the slot index in the low 24 bits; 0 is null.
 #[inline]
 pub fn slot_token(slot: SlotRef) -> u64 {
-    if slot.cnode_id == 0 { return 0; }
     // seL4 `mdbNext` is a 2-bit-aligned pointer: keep the low two bits zero
     // by shifting the slot index left by 2 (MdbNode masks `next & !0x3`).
-    (slot.cnode_id << 26) | ((slot.index as u64 & 0xff_ffff) << 2)
+    // easyos encodes the CTE location as (CNode object id, slot index):
+    //   bits 2..21  : slot index (20 bits, matching the maximum CNode radix)
+    //   bits 22..61 : CNode object id (40 bits of physical address)
+    // This makes the MDB list global across CNodes and tasks like seL4's
+    // CTE_REF pointers, without per-table ambiguity.
+    ((slot.cnode_id & 0xff_ffff_ffff) << 22) | ((slot.index as u64 & 0xf_ffff) << 2)
 }
 #[inline]
 pub fn cte_to_slot(token: u64) -> SlotRef {
-    SlotRef { cnode_id: token >> 26, index: ((token >> 2) & 0xff_ffff) as usize }
+    SlotRef { cnode_id: token >> 22, index: ((token >> 2) & 0xf_ffff) as usize }
 }
 
 #[inline]
@@ -301,21 +319,54 @@ pub fn cte_set_cap(tid: usize, slot: SlotRef, cap: Cap) {
     if let Some(t) = cnode_table(tid, slot.cnode_id) { t.set_slot(slot.index, cap); }
 }
 
+/// seL4 `setUntypedCapAsFull`: creating a child untyped cap over the same
+/// region as its parent (same ptr + blockSize) marks the parent full so it
+/// cannot be retyped again.
+fn set_untyped_cap_as_full(src_cap: &Cap, new_cap: &Cap, src_tid: usize, src_slot: SlotRef) {
+    if src_cap.cap_type() == captype::UNTYPED && new_cap.cap_type() == captype::UNTYPED {
+        if src_cap.untyped_ptr() == new_cap.untyped_ptr()
+            && src_cap.untyped_block_size() == new_cap.untyped_block_size()
+        {
+            // easyos stores freeIndex in bytes (not seL4's 16-byte units), so
+            // "full" is the whole region length.
+            let max = 1u64 << src_cap.untyped_block_size();
+            let updated = src_cap.untyped_set_free_index(max);
+            cte_set_cap(src_tid, src_slot, updated);
+        }
+    }
+}
+
 /// seL4 `cteInsert(newCap, srcSlot, destSlot)`: insert `new_cap` at
 /// `dest_slot` (must be empty) as an MDB child of `src_slot`.
 pub fn cte_insert(tid: usize, new_cap: Cap, src_slot: SlotRef, dest_slot: SlotRef) {
-    let src_cap = src_slot.cap(tid);
-    let src_mdb = cte_mdb(tid, src_slot).unwrap_or(crate::cap::MdbNode::NULL);
+    cte_insert_cross(tid, new_cap, src_slot, tid, dest_slot);
+}
+
+/// seL4 `cteInsert(newCap, srcSlot, destSlot)` where the source slot belongs
+/// to `src_tid` and the destination slot to `dest_tid` (IPC capability
+/// transfer: the sender's cap is the MDB parent of the receiver's copy).
+/// The MDB list is global (tokens name the CNode object id + slot index), so
+/// the links cross CNode and task boundaries exactly like seL4's CTE_REFs.
+pub fn cte_insert_cross(src_tid: usize, new_cap: Cap, src_slot: SlotRef,
+                        dest_tid: usize, dest_slot: SlotRef) {
+    let src_cap = src_slot.cap(src_tid);
+    let src_mdb = cte_mdb(src_tid, src_slot).unwrap_or(crate::cap::MdbNode::NULL);
     let revocable = crate::cap::is_cap_revocable(&new_cap, &src_cap);
     let next = src_mdb.next();
     let new_mdb = crate::cap::MdbNode::new(next, revocable, revocable, slot_token(src_slot));
-    cte_set_cap(tid, dest_slot, new_cap);
-    cte_set_mdb(tid, dest_slot, new_mdb);
-    cte_set_mdb(tid, src_slot, src_mdb.set_next(slot_token(dest_slot)));
+    // seL4 cteInsert: prevent the parent untyped cap from being used again if
+    // creating a child untyped from it.
+    set_untyped_cap_as_full(&src_cap, &new_cap, src_tid, src_slot);
+    cte_set_cap(dest_tid, dest_slot, new_cap);
+    cte_set_mdb(dest_tid, dest_slot, new_mdb);
+    cte_set_mdb(src_tid, src_slot, src_mdb.set_next(slot_token(dest_slot)));
     if next != 0 {
         let ns = cte_to_slot(next);
-        if let Some(nm) = cte_mdb(tid, ns) {
-            cte_set_mdb(tid, ns, nm.set_prev(slot_token(dest_slot)));
+        // The next sibling may live in any CNode/task; cte_to_slot resolves by
+        // the encoded CNode object id (non-zero for every real CNode).
+        let ntid = if ns.cnode_id == 0 { src_tid } else { 0 };
+        if let Some(nm) = cte_mdb(ntid, ns) {
+            cte_set_mdb(ntid, ns, nm.set_prev(slot_token(dest_slot)));
         }
     }
 }
@@ -330,13 +381,16 @@ pub fn cte_insert_new(tid: usize, parent: SlotRef, dest: SlotRef, new_cap: Cap) 
     let tok_parent = slot_token(parent);
     let tok_dest = slot_token(dest);
     let mdb = crate::cap::MdbNode::new(next, true, true, tok_parent);
+    let src_cap = parent.cap(tid);
+    set_untyped_cap_as_full(&src_cap, &new_cap, tid, parent);
     cte_set_cap(tid, dest, new_cap);
     cte_set_mdb(tid, dest, mdb);
     cte_set_mdb(tid, parent, pm.set_next(tok_dest));
     if next != 0 {
         let ns = cte_to_slot(next);
-        if let Some(nm) = cte_mdb(tid, ns) {
-            cte_set_mdb(tid, ns, nm.set_prev(tok_dest));
+        let ntid = if ns.cnode_id == 0 { tid } else { 0 };
+        if let Some(nm) = cte_mdb(ntid, ns) {
+            cte_set_mdb(ntid, ns, nm.set_prev(tok_dest));
         }
     }
 }
@@ -353,12 +407,14 @@ pub fn cte_move(tid: usize, new_cap: Cap, src_slot: SlotRef, dest_slot: SlotRef)
     let prev = mdb.prev();
     if prev != 0 {
         let ps = cte_to_slot(prev);
-        if let Some(pm) = cte_mdb(tid, ps) { cte_set_mdb(tid, ps, pm.set_next(tok_dst)); }
+        let ptid = if ps.cnode_id == 0 { tid } else { 0 };
+        if let Some(pm) = cte_mdb(ptid, ps) { cte_set_mdb(ptid, ps, pm.set_next(tok_dst)); }
     }
     let next = mdb.next();
     if next != 0 {
         let ns = cte_to_slot(next);
-        if let Some(nm) = cte_mdb(tid, ns) { cte_set_mdb(tid, ns, nm.set_prev(tok_dst)); }
+        let ntid = if ns.cnode_id == 0 { tid } else { 0 };
+        if let Some(nm) = cte_mdb(ntid, ns) { cte_set_mdb(ntid, ns, nm.set_prev(tok_dst)); }
     }
 }
 
@@ -376,13 +432,13 @@ pub fn cte_swap(tid: usize, slot1: SlotRef, slot2: SlotRef) {
     cte_set_mdb(tid, slot1, mdb2);
     cte_set_mdb(tid, slot2, mdb1);
     let p1 = mdb1.prev();
-    if p1 != 0 { let ps = cte_to_slot(p1); if let Some(pm) = cte_mdb(tid, ps) { cte_set_mdb(tid, ps, pm.set_next(tok2)); } }
+    if p1 != 0 { let ps = cte_to_slot(p1); let pt = if ps.cnode_id == 0 { tid } else { 0 }; if let Some(pm) = cte_mdb(pt, ps) { cte_set_mdb(pt, ps, pm.set_next(tok2)); } }
     let n1 = mdb1.next();
-    if n1 != 0 { let ns = cte_to_slot(n1); if let Some(nm) = cte_mdb(tid, ns) { cte_set_mdb(tid, ns, nm.set_prev(tok2)); } }
+    if n1 != 0 { let ns = cte_to_slot(n1); let nt = if ns.cnode_id == 0 { tid } else { 0 }; if let Some(nm) = cte_mdb(nt, ns) { cte_set_mdb(nt, ns, nm.set_prev(tok2)); } }
     let p2 = mdb2.prev();
-    if p2 != 0 { let ps = cte_to_slot(p2); if let Some(pm) = cte_mdb(tid, ps) { cte_set_mdb(tid, ps, pm.set_next(tok1)); } }
+    if p2 != 0 { let ps = cte_to_slot(p2); let pt = if ps.cnode_id == 0 { tid } else { 0 }; if let Some(pm) = cte_mdb(pt, ps) { cte_set_mdb(pt, ps, pm.set_next(tok1)); } }
     let n2 = mdb2.next();
-    if n2 != 0 { let ns = cte_to_slot(n2); if let Some(nm) = cte_mdb(tid, ns) { cte_set_mdb(tid, ns, nm.set_prev(tok1)); } }
+    if n2 != 0 { let ns = cte_to_slot(n2); let nt = if ns.cnode_id == 0 { tid } else { 0 }; if let Some(nm) = cte_mdb(nt, ns) { cte_set_mdb(nt, ns, nm.set_prev(tok1)); } }
 }
 
 /// seL4 `emptySlot(slot)`: unlink the CTE from the MDB list and make it null.
@@ -395,12 +451,14 @@ pub fn empty_slot(tid: usize, slot: SlotRef) -> Cap {
     let next = mdb.next();
     if prev != 0 {
         let ps = cte_to_slot(prev);
-        if let Some(pm) = cte_mdb(tid, ps) { cte_set_mdb(tid, ps, pm.set_next(next)); }
+        let ptid = if ps.cnode_id == 0 { tid } else { 0 };
+        if let Some(pm) = cte_mdb(ptid, ps) { cte_set_mdb(ptid, ps, pm.set_next(next)); }
     }
     if next != 0 {
         let ns = cte_to_slot(next);
-        if let Some(nm) = cte_mdb(tid, ns) {
-            cte_set_mdb(tid, ns, nm.set_prev(prev).set_first_badged(nm.first_badged() || mdb.first_badged()));
+        let ntid = if ns.cnode_id == 0 { tid } else { 0 };
+        if let Some(nm) = cte_mdb(ntid, ns) {
+            cte_set_mdb(ntid, ns, nm.set_prev(prev).set_first_badged(nm.first_badged() || mdb.first_badged()));
         }
     }
     cte_set_cap(tid, slot, Cap::null());
@@ -410,50 +468,59 @@ pub fn empty_slot(tid: usize, slot: SlotRef) -> Cap {
 
 /// seL4 `isMDBParentOf(cte_a, cte_b)` on two slots.
 pub fn slot_is_mdb_parent_of(tid: usize, a: SlotRef, b: SlotRef) -> bool {
-    let ma = cte_mdb(tid, a).unwrap_or(crate::cap::MdbNode::NULL);
-    let mb = cte_mdb(tid, b).unwrap_or(crate::cap::MdbNode::NULL);
-    is_mdb_parent_of(&a.cap(tid), ma.revocable(), &b.cap(tid), mb.first_badged())
+    let at = if a.cnode_id == 0 { tid } else { 0 };
+    let bt = if b.cnode_id == 0 { tid } else { 0 };
+    let ma = cte_mdb(at, a).unwrap_or(crate::cap::MdbNode::NULL);
+    let mb = cte_mdb(bt, b).unwrap_or(crate::cap::MdbNode::NULL);
+    is_mdb_parent_of(&a.cap(at), ma.revocable(), &b.cap(bt), mb.first_badged())
 }
 
 /// seL4 `ensureNoChildren(slot)`: true if the slot has an MDB child.
 pub fn cte_has_children(tid: usize, slot: SlotRef) -> bool {
-    let mdb = match cte_mdb(tid, slot) { Some(m) => m, None => return false };
+    let st = if slot.cnode_id == 0 { tid } else { 0 };
+    let mdb = match cte_mdb(st, slot) { Some(m) => m, None => return false };
     let next = mdb.next();
     if next == 0 { return false; }
     let ns = cte_to_slot(next);
-    if ns.cap(tid).is_null() { return false; }
+    let nt = if ns.cnode_id == 0 { tid } else { 0 };
+    if ns.cap(nt).is_null() { return false; }
     slot_is_mdb_parent_of(tid, slot, ns)
 }
 
 /// seL4 `isFinalCapability(cte)`: true when no neighbour in the MDB list
 /// refers to the same object.
 pub fn is_final_capability(tid: usize, slot: SlotRef) -> bool {
-    let mdb = match cte_mdb(tid, slot) { Some(m) => m, None => return true };
-    let cap = slot.cap(tid);
+    let st = if slot.cnode_id == 0 { tid } else { 0 };
+    let mdb = match cte_mdb(st, slot) { Some(m) => m, None => return true };
+    let cap = slot.cap(st);
     let prev = mdb.prev();
     if prev != 0 {
-        let pc = cte_to_slot(prev).cap(tid);
-        if same_object_as(&pc, &cap) { return false; }
+        let ps = cte_to_slot(prev);
+        let pt = if ps.cnode_id == 0 { tid } else { 0 };
+        if same_object_as(&ps.cap(pt), &cap) { return false; }
     }
     let next = mdb.next();
     if next != 0 {
-        let nc = cte_to_slot(next).cap(tid);
-        return !same_object_as(&cap, &nc);
+        let ns = cte_to_slot(next);
+        let nt = if ns.cnode_id == 0 { tid } else { 0 };
+        return !same_object_as(&cap, &ns.cap(nt));
     }
     true
 }
 
 /// Collect every MDB child slot of `slot` (seL4 `cteRevoke` loop condition).
 pub fn mdb_children_of(tid: usize, slot: SlotRef) -> alloc::vec::Vec<SlotRef> {
+    let st = if slot.cnode_id == 0 { tid } else { 0 };
     let mut out = alloc::vec::Vec::new();
-    let mut next = cte_mdb(tid, slot).map(|m| m.next()).unwrap_or(0);
+    let mut next = cte_mdb(st, slot).map(|m| m.next()).unwrap_or(0);
     while next != 0 {
         let ns = cte_to_slot(next);
-        let ncap = ns.cap(tid);
+        let nt = if ns.cnode_id == 0 { tid } else { 0 };
+        let ncap = ns.cap(nt);
         if ncap.is_null() { break; }
         if !slot_is_mdb_parent_of(tid, slot, ns) { break; }
         out.push(ns);
-        next = cte_mdb(tid, ns).map(|m| m.next()).unwrap_or(0);
+        next = cte_mdb(nt, ns).map(|m| m.next()).unwrap_or(0);
     }
     out
 }

@@ -370,7 +370,12 @@ pub(crate) fn do_ipc_transfer(sender: usize, ep_id: Option<u64>, badge: u64, can
                         // seL4: a null derived cap is not installed and stops
                         // the transfer; do not count it as transferred.
                         if nc.is_null() { break; }
-                        if s.set(receiver, nc) {
+                        // seL4 transferCaps -> cteInsert(dc_ret.cap, slot, destSlot):
+                        // the installed capability becomes an MDB child of the
+                        // sender's capability slot so the receiver's untyped
+                        // freeIndex / revoke / ensureNoChildren semantics work.
+                        if s.is_empty(receiver) {
+                            cspace::cte_insert_cross(sender, nc, owner, receiver, s);
                             installed_slot = Some(s.index);
                             extra_caps_count = (i + 1) as u64;
                             dest = None;

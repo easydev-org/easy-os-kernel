@@ -179,6 +179,40 @@ pub(crate) unsafe fn run() {
         check(r == 0, "cap_untyped_tiny_revoke");
     }
 
+    // seL4 sameRegionAs(untyped, frame): a frame carved at the untyped's base
+    // address must compare with its own frame size (4 KiB), not the untyped's
+    // extent; the untyped is the MDB parent of the frame cap (isMDBParentOf).
+    let sr_parent = retype(pool, OT_UNTYPED, 16, 1); // 64 KiB child at offset
+    check(!is_err(sr_parent), "cap_untyped_sr_parent");
+    if !is_err(sr_parent) {
+        let sr_frame = retype(sr_parent, OT_PAGE, 12, 1);
+        check(!is_err(sr_frame), "cap_untyped_sr_frame");
+        if !is_err(sr_frame) {
+            // Retype a second frame from the same parent: the parent must not
+            // have been marked full by the 4 KiB frame child.
+            let sr_frame2 = retype(sr_parent, OT_PAGE, 12, 1);
+            check(!is_err(sr_frame2), "cap_untyped_sr_second_frame");
+            let r = invoke_caps(SELF_CNODE, INV_CNODEREVOKE, &[sr_parent, ROOT_DEPTH], &[]);
+            check(r == 0, "cap_untyped_sr_revoke");
+            let c0 = syscall_raw(SYS_DEBUG_CAP_IDENTIFY, sr_frame, 0, [0; 4], 0, 0).cap;
+            check(c0 == 0, "cap_untyped_sr_frame_revoked");
+        }
+    }
+
+    // seL4 setUntypedCapAsFull: retyping a child untyped that covers the
+    // whole parent region marks the parent full, so it cannot be retyped again.
+    let full_parent = retype(pool, OT_UNTYPED, 14, 1); // 16 KiB child at offset
+    check(!is_err(full_parent), "cap_untyped_full_parent");
+    if !is_err(full_parent) {
+        let same = retype(full_parent, OT_UNTYPED, 14, 1); // same ptr + size
+        check(!is_err(same), "cap_untyped_full_child_same_region");
+        let r = invoke_caps(full_parent, INV_UNTYPEDRETYPE,
+            &[OT_ENDPOINT, 4, 0, 0, free_slot_from(64), 1], &[SELF_CNODE]);
+        check(r == SE_NOT_ENOUGH_MEMORY, "cap_untyped_full_parent_retype_rejected");
+        let r = invoke_caps(SELF_CNODE, INV_CNODEREVOKE, &[full_parent, ROOT_DEPTH], &[]);
+        check(r == 0, "cap_untyped_full_revoke");
+    }
+
     // seL4 zombie caps (finaliseCap/cteDelete/reduceZombie):
     // (a) Deleting a TCB cap that is NOT the last reference just removes that
     //     cap (no zombie).

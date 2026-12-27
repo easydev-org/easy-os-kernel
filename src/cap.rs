@@ -1261,18 +1261,18 @@ pub fn cap_obj_id(c: &Cap) -> u64 {
 }
 
 /// seL4 `isCapRevocable(derivedCap, srcCap)`: only endpoint/notification
-/// badges can be revoked (badge 0 -> revocable; badged derived caps are not
-/// revocable unless the source has the same badge... simplified as seL4).
+/// seL4 `isCapRevocable(derivedCap, srcCap)` (objecttype.c + arch hooks):
+/// only an untyped cap, a re-badged endpoint/notification cap, or an IRQ
+/// handler issued from IRQControl is revocable. Frames, CNodes, TCBs and
+/// other derived caps are not MDB-revocable children.
 #[inline]
 pub fn is_cap_revocable(derived: &Cap, src: &Cap) -> bool {
     match derived.cap_type() {
-        captype::ENDPOINT | captype::NOTIFICATION => {
-            let _ = src;
-            true
-        }
+        captype::ENDPOINT => derived.endpoint_badge() != src.endpoint_badge(),
+        captype::NOTIFICATION => derived.notification_badge() != src.notification_badge(),
+        captype::IRQ_HANDLER => src.cap_type() == captype::IRQ_CONTROL,
         captype::UNTYPED => true,
-        captype::FRAME | captype::CNODE | captype::THREAD | captype::SCHED_CONTEXT
-        | captype::REPLY | captype::ASID_POOL => true,
+        captype::IO_PORT => src.cap_type() == captype::IO_PORT_CONTROL,
         _ => false,
     }
 }

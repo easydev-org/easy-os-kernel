@@ -35,26 +35,28 @@ pub fn revoke_mdb_subtree(tid: usize, root: crate::cspace::SlotRef) -> usize {
     // child, so the list strictly shrinks and the loop terminates when the
     // next entry is no longer a child.
     loop {
-        let next_tok = match crate::cspace::cnode_table_ref(tid, root.cnode_id) {
+        let root_tid = if root.cnode_id == 0 { tid } else { 0 };
+        let next_tok = match crate::cspace::cnode_table_ref(root_tid, root.cnode_id) {
             Some(t) => t.mdb(root.index).next(),
             None => break,
         };
         if next_tok == 0 { break; }
         let child = cte_to_slot(next_tok);
-        let ccap = child.cap(tid);
+        let child_tid = if child.cnode_id == 0 { tid } else { 0 };
+        let ccap = child.cap(child_tid);
         if ccap.is_null() { break; }
         if !crate::cspace::slot_is_mdb_parent_of(tid, root, child) { break; }
         // seL4 cteDelete(child, true): finalise the descendant capability
         // (while it is still MDB-linked), then unlink it from the MDB.
-        let is_final = crate::cspace::is_final_capability(tid, child);
-        let removed = empty_slot(tid, child);
+        let is_final = crate::cspace::is_final_capability(child_tid, child);
+        let removed = empty_slot(child_tid, child);
         if !removed.is_null() {
             cleared.push(child);
             let embedded = matches!(removed.kind(), crate::cap::ObjKind::Tcb(_) | crate::cap::ObjKind::CNode(_) | crate::cap::ObjKind::Zombie(_));
             if !embedded {
                 crate::syscall::finalise_cap(removed);
             } else if is_final {
-                crate::syscall::finalise_cap_value(removed, Some(child), tid);
+                crate::syscall::finalise_cap_value(removed, Some(child), child_tid);
             }
             n += 1;
         }

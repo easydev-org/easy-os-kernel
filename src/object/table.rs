@@ -1430,7 +1430,9 @@ pub fn obj_type_name(ty: ObjType) -> &'static str {
 /// an untyped region (seL4 compares object pointers, which are physical
 /// addresses; easyos resolves the object's backing extent instead).
 pub fn object_extent(id: u64) -> Option<(u64, u64)> {
-    if let Some((base, size, _)) = untyped_lookup(id) { return Some((base, size)); }
+    // Untyped caps are compared from their own capPtr/capBlockSize in
+    // `sameRegionAs`; do not consult the base-keyed bookkeeping table here
+    // (a child untyped at offset 0 shares its parent's base address).
     if let Some((base, size, _)) = frame_lookup(id) { return Some((base, size)); }
     if pagetable_is_live(id) { return Some((id, 4096)); }
     if asid_pool_is_live(id) { return Some((id, 1u64 << crate::abi::ASID_POOL_BITS)); }

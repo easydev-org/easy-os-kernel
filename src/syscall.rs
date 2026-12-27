@@ -963,12 +963,11 @@ fn decode_untyped_invocation(
         }
     }
     let untyped_id = match cap.kind() { ObjKind::Untyped(id) => id, _ => return Err(SE_INVALID_CAPABILITY) };
-    let (base, _) = object::untyped_info(untyped_id).ok_or(SE_INVALID_CAPABILITY)?;
+    // seL4 decodeUntypedInvocation: the untyped's base is the capability's
+    // capPtr and its extent is 1 << capBlockSize (no global table).
+    let base = cap.untyped_ptr();
     let device = cap.is_device();
     let block_size = cap.block_size() as u32;
-    // seL4 derives the untyped's extent from the capability's blockSize (the
-    // global table entry is keyed by base and may describe a smaller child
-    // untyped carved at offset 0 of this parent).
     let len = 1u64 << block_size;
     // seL4 decodeUntypedInvocation: ensureNoChildren on the invoking untyped
     // cap's MDB slot (no reset if derived caps exist).
