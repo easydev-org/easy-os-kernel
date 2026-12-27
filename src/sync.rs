@@ -188,9 +188,25 @@ pub struct CoreGuard {
 }
 impl CoreLock {
     pub const fn new() -> Self { CoreLock { held: core::cell::UnsafeCell::new(false) } }
-    pub fn lock(&'static self) -> CoreGuard {
-        let if_was = crate::cpu::interrupts_enabled();
+    /// Acquire for a caller that already runs with interrupts disabled (the
+    /// syscall fastpath: seL4 keeps IF=0 for the whole kernel entry). Skips the
+    /// pushfq/pop IF save and never re-enables interrupts on release.
+    #[inline(always)]
+    pub fn lock_nosave(&'static self) -> CoreGuard {
         crate::cpu::disable_interrupts();
+        unsafe {
+            debug_assert!(!*self.held.get());
+            *self.held.get() = true;
+        }
+        CoreGuard { lock: self, if_was: false }
+    }
+    #[inline(always)]
+    pub fn lock(&'static self) -> CoreGuard {
+        // Kernel entries run with IF=0 (seL4 FMASK semantics); only the owning
+        // core can reach this lock, so a plain flag suffices. Still save IF in
+        // case an interrupt window was opened (preempt_point / boot paths).
+        let if_was = crate::cpu::interrupts_enabled();
+        if if_was { crate::cpu::disable_interrupts(); }
         unsafe {
             debug_assert!(!*self.held.get());
             *self.held.get() = true;
@@ -199,6 +215,7 @@ impl CoreLock {
     }
 }
 impl Drop for CoreGuard {
+    #[inline(always)]
     fn drop(&mut self) {
         unsafe { *self.lock.held.get() = false; }
         if self.if_was { crate::cpu::enable_interrupts(); }
@@ -208,7 +225,11 @@ pub static SCHED_CORE: [CoreLock; MAX_CORES] = [
     CoreLock::new(), CoreLock::new(), CoreLock::new(), CoreLock::new(),
     CoreLock::new(), CoreLock::new(), CoreLock::new(), CoreLock::new(),
 ];
+#[inline(always)]
 pub fn sched_lock() -> CoreGuard { SCHED_CORE[crate::smp::this_cpu() & (MAX_CORES - 1)].lock() }
+#[inline(always)]
+pub fn sched_lock_nosave() -> CoreGuard { SCHED_CORE[crate::smp::this_cpu() & (MAX_CORES - 1)].lock_nosave() }
+#[inline(always)]
 pub fn sched_lock_core(core: usize) -> CoreGuard { SCHED_CORE[core & (MAX_CORES - 1)].lock() }
 
 /// Interior-mutable cell for kernel global state.

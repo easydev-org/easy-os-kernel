@@ -38,7 +38,7 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     let ep_id = ep_cap.endpoint_ptr();
     if ep_id == 0 { return false; }
 
-    let _l = crate::sync::sched_lock();
+    let _l = crate::sync::sched_lock_nosave();
     let e = ep(ep_id);
     let dest = match e.receivers.peek() { Some(d) => d, None => return false };
     if !valid_tid(dest) { return false; }
@@ -146,7 +146,7 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
         return false;
     }
 
-    let _l = crate::sync::sched_lock();
+    let _l = crate::sync::sched_lock_nosave();
     let e = ep(ep_id);
     if !e.senders.is_empty() { return false; }
 
