@@ -1350,6 +1350,20 @@ pub fn reply_obj_pop_sc(id: u64) -> u64 {
     if prev != 0 { reply_state_at(prev).sc = sc_id; }
     sc_id
 }
+
+/// seL4 fastpath `reply_pop` for a validated head reply: the caller has
+/// already checked `replyPrev == NULL` and `replySC == sc_id` (fastpath
+/// preconditions), so this only clears the two links and `sc->scReply`.
+#[inline(always)]
+pub fn reply_obj_pop_head(id: u64, sc_id: u64) {
+    if id == 0 { return; }
+    let r = reply_state_at(id);
+    r.sc = 0;
+    r.prev = 0;
+    if sc_id != 0 {
+        if let Some(sc) = sc_state_of(sc_id) { sc.reply = 0; }
+    }
+}
 /// The SC a reply object is currently pushed onto (seL4 reply->replySC).
 #[inline(always)]
 pub fn reply_obj_sc(id: u64) -> u64 {

@@ -202,12 +202,15 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
         ct.pending_reply_obj = ct.saved_reply_obj;
         ct.saved_reply_obj = 0;
     }
+    let sc_before = cur.sc_obj;
     if cur.sc_donated_from == caller as i32 {
         fastpath_return_sc_to_caller(tid, caller);
     } else {
         let _ = return_donated_sc_locked(tid);
     }
-    let _ = crate::object::reply_obj_pop_sc(reply_obj);
+    // seL4 reply_pop: the fastpath validated replyPrev == NULL and
+    // replySC == sc_before (== the donated SC), so pop only clears the head.
+    crate::object::reply_obj_pop_head(reply_obj, sc_before);
     let ct2 = task_fast(caller);
     let caller_sc = ct2.sc_obj;
     if caller_sc != 0 && ct2.sc_period != 0 && crate::object::sc_live(caller_sc) {
