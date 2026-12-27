@@ -84,6 +84,15 @@ donation, `e626a4c3`): easyos median 1/2/3 pairs = 707 / 894 / 1065
 cycles/op vs seL4-SMP4 2755 / 3154 / 5539 (5.2x throughput at 3 pairs);
 seL4 single-core 691/575 (non-MCS), 692/588 (MCS).
 
+Final same-window run (2026-12-27, after the fastpath trims `af864f4d`..
+`a8895a16`, pinned to idle cores `126,121,115,113` on the 128-core host; the
+default `0,2,4,6` set was contended with loadavg ~24): easyos pairs=1 median
+**713** (min 690) cycles/op vs seL4-MCS Call **695** / ReplyRecv **596**.
+The easyos figure is one full Call+ReplyRecv round-trip; the two sel4bench
+numbers are one Call or one ReplyRecv each. Within measurement noise the
+single-core round-trip is at parity with seL4-MCS, and 3-pair multi-core
+throughput remains ~5x seL4-SMP4.
+
 Base-linux matches native Linux within a few percent (the cost is the Linux
 socket/eventfd transport itself). easyos improved from ~16k/22k/66k cycles/op
 (1/2/3 pairs) before these changes to ~4k after the seL4 fastpath and now
