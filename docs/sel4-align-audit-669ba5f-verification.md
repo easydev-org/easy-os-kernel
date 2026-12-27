@@ -1565,3 +1565,34 @@ still ~1.3-1.9x (best rounds 910-1000).
 Verified at `686e8f37`: ktest x86_64 KVM 580/0, aarch64 TCG 473/0, riscv64 TCG
 471/0; coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
 `abi_check.py` `ABI_CHECK_PASS`.
+
+## Update: issue #34/#35 closed; seL4 MCS fastpath replySC/passive alignment (2026-12-27, 62d74b88)
+
+Issue status: #34 closed 2026-12-26T21:22:53Z (coreland d623b5c, init drops to
+prio 1 before the yield loop); #35 closed 2026-12-27T05:56:37Z (kernel 140d4c30,
+PIT-calibrated TSC frequency: 2294 MHz on the KVM pod).
+
+Fastpath alignment with seL4 MCS (`src/fastpath/fastpath.c`, `reply.h`):
+
+- `fastpath_call` requires the destination to be passive (`tcbSchedContext ==
+  NULL`, seL4's `dest->tcbSchedContext != NULL -> slowpath`) and the caller to
+  hold a live SC; the donated SC is linked to the reply object
+  (`reply_obj_push_sc`, seL4 `reply_push`).
+- `fastpath_reply_recv` checks `reply->replySC == curThread->tcbSchedContext`
+  and `caller->tcbSchedContext == NULL`, pops the reply from the SC
+  (`reply_obj_pop_sc`, seL4 `reply_pop`) and returns the donated SC.
+- slow-path `send_ipc` / `receive_ipc` / `do_reply_transfer` / `cancel_ipc`
+  maintain the same replySC link so fast and slow paths share one invariant.
+- mcbench unbinds the server SC after it blocks in Wait (sel4bench
+  `api_sc_unbind_object`), matching seL4's passive-server IPC topology.
+
+Note: the checked-in `bench/sel4*` images are `KernelIsMCS=OFF`, so their
+fastpath omits the MCS SC/reply bookkeeping that easyos now performs per Call.
+
+Measured (KVM pod, `-c 0,2,4,6`): mcbench single pair 1034-1550 cycles/op,
+2 pairs ~1148-1929, 3 pairs ~1577-2145; seL4 single-core Call/ReplyRecv
+690/574, seL4-SMP4 1/2/3 pairs ~2481/3385/5604.
+
+Verified at `62d74b88`: ktest x86_64 582/0, aarch64 473/0, riscv64 471/0;
+coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
+`abi_check.py` `ABI_CHECK_PASS`.
