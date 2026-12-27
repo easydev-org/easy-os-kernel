@@ -1505,3 +1505,39 @@ pair ~1600-1755 cycles/op (1.1-1.2x). Earlier low-noise run: single pair
 Verified at `2810e892`: ktest x86_64 KVM 580/0, aarch64 TCG 473/0, riscv64 TCG
 471/0; coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
 `abi_check.py` `ABI_CHECK_PASS`.
+
+## Update: seL4-aligned ready queues and VMRoot (2026-12-27, 16e97bf4)
+
+Replaced ad-hoc scheduler internals with seL4's mechanisms:
+
+- **Ready queues** (`b5dcec07`): `ksReadyQueuesL1Bitmap`/`L2Bitmap` per
+  (core, domain) with seL4's inverted L1 index, so `getHighestPrio` /
+  `isHighestPrio` are O(1) word ops; intrusive per-(core, domain, priority)
+  doubly-linked queues via `tcbSchedPrev/Next/tcbQueued`; `tcbSchedEnqueue`
+  (prepend), `tcbSchedAppend` (append), `tcbSchedDequeue` (uses the task's
+  affinity core, not a scan); `fastpath_can_pick` uses `isHighestPrio`;
+  `setPriority`/`setDomain` dequeue-reprioritise-requeue; timerTick appends the
+  running thread (`SCHED_APPEND_CURRENT_TCB`); `schedule()` keeps an
+  already-queued current thread in place and dequeues non-runnable leftovers;
+  `fastpath_switch_to` enforces "running thread is never also queued".
+  Bugs found and fixed while porting: deferred mcs_refill_replenished_and_ran
+  (postponed thread re-enqueued by schedule), MCBENCH notdone (stale queued
+  flag after a slow-path block; dequeue scanned every core instead of using
+  affinity).
+- **VMRoot** (`16e97bf4`): dropped the ad-hoc per-task `tlb_seen` generation.
+  Return-to-user follows seL4 `setVMRoot`: if the VSpace root loaded on this
+  core differs, build `makeCR3(root, asid)`, reload CR3 and `tlb_bitmap_set`;
+  otherwise no work. Replace/unmap/protect paths already perform synchronous
+  shootdowns; fresh mappings need no flush.
+
+Measured (KVM pod, `-c 0,2,4,6`, `bench/run_bench.sh`, 5 rounds): easyos
+mcbench median 1/2/3 pairs = 1655 / 2049 / 2570 cycles/op (best round
+1475/1535/2462); seL4-SMP4 2738 / 3558 / 8685; easyos 3.38x seL4-SMP4
+throughput at 3 pairs. seL4 single-core Call/ReplyRecv 692/575 (sum 1267);
+easyos single pair best 1428-1475 (noise floor ~1430, typical 1550-1650).
+Native Linux Call+ReplyRecv ~10.8 us/op, eventfd ~427 ns/op; base-linux
+~10.3 us/op, eventfd ~452 ns/op.
+
+Verified at `16e97bf4`: ktest x86_64 KVM 580/0, aarch64 TCG 473/0, riscv64 TCG
+471/0; coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
+`abi_check.py` `ABI_CHECK_PASS`.
