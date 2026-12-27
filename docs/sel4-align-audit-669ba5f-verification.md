@@ -1678,3 +1678,23 @@ donation/reply stack bookkeeping the non-MCS image does not).
 Verified at `3eeadcaf`: ktest x86_64 582/0, aarch64 473/0, riscv64 471/0;
 coreland QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`;
 `abi_check.py` `ABI_CHECK_PASS`.
+
+## Update: fastpath inlines + TCB VTable cap from TCB state (2026-12-27, 4c845c54, 87519a94)
+
+- `idx` / `sc_live` `#[inline(always)]`, `sc_live` validates the Entry
+  directly; `sc_state_of` validates the SchedContext Entry and loads its core
+  in one pass; `reply_obj_info` reads replyTCB once; `donate_sc_locked` /
+  `return_donated_sc_locked` are `#[inline(always)]`.
+- `task_vtable_cap`: a task's `Task` state lives inside its TCB object at
+  `tcb_state_offset()`, so the TCB VTable cap (embedded cte_t[1]) is read from
+  that memory without a `tcb_slot`/`idx` object-table lookup; it verifies
+  `tcb_obj == base + tcb_entry_offset` and falls back to EMPTY_CAP otherwise.
+  Used by `tcb_vtable_root_valid` on the fastpath.
+
+A/B (12 rounds): `idx`/`sc_live` inlines 805 -> 803 median (noise); VTable cap
+from TCB state 826 -> 818 median (noise). Single pair ~776-862 cycles/op,
+2 pairs ~834-1093, 3 pairs ~891-1992 (node noise; best 3-pair 891/1107/1238).
+
+Verified: ktest x86_64 582/0, aarch64 473/0, riscv64 471/0; coreland
+QEMU `QEMU_INTEGRATION_PASS`; base-linux `BASELINUX_ALL_PASS`; `abi_check.py`
+`ABI_CHECK_PASS`.
