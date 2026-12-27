@@ -132,6 +132,53 @@ pub(crate) unsafe fn run() {
         }
     }
 
+    // A child untyped carved at offset 0 shares its base address with the
+    // parent. Retyping a smaller child first must not shrink the parent's
+    // registered extent (issue #4: memmgr allocates 32 KiB then 64 KiB child
+    // untypeds from the same pool).
+    let pool = boot_untyped();
+    let c_small = retype(pool, OT_UNTYPED, 15, 1); // 32 KiB at offset 0
+    check(!is_err(c_small), "cap_untyped_child_small_offset0");
+    let c_big = retype(pool, OT_UNTYPED, 16, 1); // 64 KiB after it
+    check(!is_err(c_big), "cap_untyped_child_big_after_small");
+    if !is_err(c_small) && !is_err(c_big) {
+        let ep_s = retype(c_small, OT_ENDPOINT, 4, 1);
+        check(!is_err(ep_s), "cap_untyped_small_endpoint");
+        let ep_b = retype(c_big, OT_ENDPOINT, 4, 1);
+        check(!is_err(ep_b), "cap_untyped_big_endpoint");
+        // Retyping a batch of two objects from the 64 KiB child must create
+        // both caps (the kernel used to stop at the truncated table extent
+        // and return success with zero caps created).
+        let two = retype(c_big, OT_ENDPOINT, 4, 2);
+        check(!is_err(two), "cap_untyped_big_batch_two");
+        if !is_err(two) {
+            let c0 = syscall_raw(SYS_DEBUG_CAP_IDENTIFY, two, 0, [0; 4], 0, 0).cap;
+            let c1 = syscall_raw(SYS_DEBUG_CAP_IDENTIFY, two + 1, 0, [0; 4], 0, 0).cap;
+            check(c0 == 4 && c1 == 4, "cap_untyped_big_batch_two_caps_present");
+        }
+        let r = invoke_caps(SELF_CNODE, INV_CNODEREVOKE, &[c_big, ROOT_DEPTH], &[]);
+        check(r == 0, "cap_untyped_big_revoke");
+    }
+    if !is_err(c_small) {
+        let r = invoke_caps(SELF_CNODE, INV_CNODEREVOKE, &[c_small, ROOT_DEPTH], &[]);
+        check(r == 0, "cap_untyped_small_revoke");
+    }
+
+    // Retyping more objects than fit in an untyped must fail with
+    // NotEnoughMemory and leave no partial caps behind.
+    let tiny = retype(pool, OT_UNTYPED, 4, 1); // 16 bytes (one endpoint)
+    check(!is_err(tiny), "cap_untyped_tiny_child");
+    if !is_err(tiny) {
+        let dst = free_slot_from(64);
+        let r = invoke_caps(tiny, INV_UNTYPEDRETYPE,
+            &[OT_ENDPOINT, 4, 0, 0, dst, 2], &[SELF_CNODE]);
+        check(r == SE_NOT_ENOUGH_MEMORY, "cap_untyped_overfull_not_enough_memory");
+        let c0 = syscall_raw(SYS_DEBUG_CAP_IDENTIFY, dst, 0, [0; 4], 0, 0).cap;
+        check(c0 == 0, "cap_untyped_overfull_no_cap");
+        let r = invoke_caps(SELF_CNODE, INV_CNODEREVOKE, &[tiny, ROOT_DEPTH], &[]);
+        check(r == 0, "cap_untyped_tiny_revoke");
+    }
+
     // seL4 zombie caps (finaliseCap/cteDelete/reduceZombie):
     // (a) Deleting a TCB cap that is NOT the last reference just removes that
     //     cap (no zombie).

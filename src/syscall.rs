@@ -963,9 +963,13 @@ fn decode_untyped_invocation(
         }
     }
     let untyped_id = match cap.kind() { ObjKind::Untyped(id) => id, _ => return Err(SE_INVALID_CAPABILITY) };
-    let (base, len) = object::untyped_info(untyped_id).ok_or(SE_INVALID_CAPABILITY)?;
+    let (base, _) = object::untyped_info(untyped_id).ok_or(SE_INVALID_CAPABILITY)?;
     let device = cap.is_device();
     let block_size = cap.block_size() as u32;
+    // seL4 derives the untyped's extent from the capability's blockSize (the
+    // global table entry is keyed by base and may describe a smaller child
+    // untyped carved at offset 0 of this parent).
+    let len = 1u64 << block_size;
     // seL4 decodeUntypedInvocation: ensureNoChildren on the invoking untyped
     // cap's MDB slot (no reset if derived caps exist).
     let has_children = cspace::cte_has_children(tid, slot);
@@ -1015,9 +1019,16 @@ fn decode_untyped_invocation(
     let obj_size_bytes = 1u64 << object_size;
     let aligned = (free_index + obj_size_bytes - 1) & !(obj_size_bytes - 1);
     let mut cur = aligned;
+    let mut made = 0u64;
     for i in 0..num_objects {
         let addr = base + cur;
-        if cur + obj_size_bytes > len { break; }
+        if cur + obj_size_bytes > len {
+            if made == 0 {
+                error::set_not_enough_memory(len.saturating_sub(cur));
+                return Err(SE_NOT_ENOUGH_MEMORY);
+            }
+            break;
+        }
         // Zero the object memory (seL4 clears on retype) — never for device
         // untypeds: MMIO must not be written by the kernel.
         if !device {
@@ -1050,6 +1061,7 @@ fn decode_untyped_invocation(
         // child of the parent untyped cap (revocation subtree).
         cspace::cte_insert_new(tid, slot, dest, new_cap);
         cur += obj_size_bytes;
+        made += 1;
     }
     // Update the untyped capability's free index in the invoking slot.
     let uc = cap.set_free_index(cur);

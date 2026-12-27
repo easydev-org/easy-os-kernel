@@ -279,7 +279,11 @@ pub fn untyped_register(base: u64, size: u64, device: bool) -> bool {
     let v = untypeds();
     for r in v.iter_mut() {
         if r.base == base {
-            r.size = size; r.device = device;
+            // A child untyped carved at offset 0 of a parent shares the
+            // parent's base address: never shrink the registered extent, or
+            // subsequent retypes from the parent would be truncated.
+            if size > r.size { r.size = size; }
+            r.device = device;
             return true;
         }
     }
