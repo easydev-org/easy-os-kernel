@@ -16,7 +16,22 @@ costs side by side:
   round-trip over `AF_UNIX SOCK_SEQPACKET` (write+read both ways), plus a
   same-thread `eventfd` signal+wait. These are process-level transports, not a
   kernel IPC fastpath, and use `CLOCK_MONOTONIC`. Compare these two rows with
-  each other; base-linux should sit within a few percent of native Linux.
+  each other only; base-linux should sit within a few percent of native Linux.
+
+  **Why base-linux is slower than the KVM guest here (and why that is not a
+  bug or a regression):** base-linux (`easyrt/src/linux.rs`) is a development
+  / CI / cross-arch *mock* of the seL4 ABI on Linux, not a fast IPC runtime.
+  Its endpoint/session IPC is emulated with `AF_UNIX SOCK_SEQPACKET` writes and
+  reads, so one `Call+ReplyRecv` round trip pays Linux's cross-process wake-up
+  and copy cost (~10–22 µs). Inside a KVM guest, easyos runs its real
+  microkernel fastpath (hundreds of cycles, ~0.2–0.4 µs), because KVM only
+  virtualises hardware — guest syscalls still execute the guest kernel
+  directly. CPU-bound code, `mmap`/shared memory and file/network syscalls in
+  base-linux are native Linux speed; only blocking IPC is emulator-bound.
+  base-linux is kept as the functional / cross-architecture (ARM hosts without
+  `/dev/kvm`) test backend and for easyrt's own `base_linux_regress.sh`, not as
+  a performance target. The `cycles/op` rows (seL4 vs easyos) are the only
+  numbers used to judge kernel performance.
 - **seL4 single-core (cycles/op):** prebuilt `sel4bench` `JSON OUTPUT`:
   `seL4_Call` / `seL4_ReplyRecv` means for `bench/sel4/` (non-MCS) and
   `bench/sel4mcs/` (`KernelIsMCS=ON`, same sel4bench sources — semantically
@@ -43,6 +58,14 @@ table to the job summary, and uploads `bench.log` + `bench-summary.md` as the
 `benchmark-kvm` artifact. The script prints `BENCH ...` lines that the workflow
 parses for the gate and summary; no result is accepted without an easyos
 `pairs=1` and single-core `call_rt`/`rr_rt` measurement.
+
+For a kernel change, use `.github/workflows/bench-ab.yml`
+(`gh workflow run bench-ab.yml -f base_ref=<before> -f cand_ref=<candidate>`).
+Runner speed drifts 15–30% between GitHub Actions jobs, so that workflow builds
+both kernels and runs them interleaved (`base, cand` then `cand, base` per
+round) on the same runner and reports the medians for `call_rt`/`rr_rt` and
+1/2/3-pair throughput. Use the A/B workflow — not two separate benchmark runs —
+to prove a kernel optimization.
 
 For ad-hoc repro on a dedicated KVM machine (not the shared pod):
 
