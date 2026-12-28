@@ -953,6 +953,23 @@ pub fn task_mut_fast(i: usize) -> &'static mut Task {
     }
 }
 
+/// Snapshot of the task-table base pointer for the duration of one fastpath
+/// (the table is only grown under the scheduler lock; the fastpath holds the
+/// core lock and never grows it). Passing this around avoids re-loading the
+/// atomic `TASKS_PTR` on every task lookup in the hot path.
+#[inline(always)]
+pub fn tasks_base() -> *const *mut Task {
+    TASKS_PTR.load(Ordering::Relaxed) as *const *mut Task
+}
+#[inline(always)]
+pub unsafe fn task_at(base: *const *mut Task, i: usize) -> &'static Task {
+    &**base.add(i)
+}
+#[inline(always)]
+pub unsafe fn task_mut_at(base: *const *mut Task, i: usize) -> &'static mut Task {
+    &mut **base.add(i)
+}
+
 /// Mirror the scheduler's IPC blocking/call state into the bound TCB object
 /// (the TCB object is authoritative; Task is the scheduler cache).
 pub fn sync_blk_to_tcb(tid: usize) {

@@ -995,20 +995,30 @@ pub(crate) fn return_donated_sc_locked(tid: usize) -> bool {
 /// Returns the donated SC object id (0 on failure, no state modified).
 #[inline(always)]
 pub(crate) fn fastpath_donate_sc_push(caller: usize, dest: usize, reply_obj: u64) {
-    let ct = task_fast(caller);
+    let tb = tasks_base();
+    fastpath_donate_sc_push_t(tb, caller, dest, reply_obj);
+}
+
+/// Same as [`fastpath_donate_sc_push`] with the task-table base already
+/// snapshotted by the fastpath (avoids repeated atomic table loads).
+#[inline(always)]
+pub(crate) fn fastpath_donate_sc_push_t(
+    tbase: *const *mut Task, caller: usize, dest: usize, reply_obj: u64,
+) {
+    let ct = unsafe { task_at(tbase, caller) };
     let sc = ct.sc_obj;
     debug_assert!(sc != 0 && crate::object::sc_live(sc));
-    debug_assert!(task_fast(dest).sc_obj == 0 && dest != caller);
+    debug_assert!(unsafe { task_at(tbase, dest) }.sc_obj == 0 && dest != caller);
     let (b, per, rem, pend, idx) = (
         ct.sc_budget, ct.sc_period, ct.sc_remaining, ct.sc_period_end, ct.sc_refill_idx,
     );
     {
-        let c = task_mut_fast(caller);
+        let c = unsafe { task_mut_at(tbase, caller) };
         c.sc_budget = 0; c.sc_period = 0; c.sc_remaining = 0; c.sc_period_end = 0;
         c.sc_obj = 0; c.sc_refill_idx = 0;
     }
     {
-        let r = task_mut_fast(dest);
+        let r = unsafe { task_mut_at(tbase, dest) };
         r.sc_budget = b; r.sc_period = per; r.sc_remaining = rem; r.sc_period_end = pend;
         r.sc_obj = sc; r.sc_refill_idx = idx;
         r.sc_donated_from = caller as i32;
