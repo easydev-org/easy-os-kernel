@@ -847,7 +847,7 @@ impl ReceivedCap {
 /// one capability installed into [`RECV_SLOT`].
 pub struct Message {
     pub label: u64,
-    pub words: [u64; 16],
+    pub words: [u64; MSG_MAX_LENGTH],
     pub len: usize,
     pub badge: u64,
     pub cap: Option<ReceivedCap>,
@@ -870,9 +870,9 @@ impl core::fmt::Debug for Message {
 }
 
 unsafe fn collect_safe(info: u64) -> Message {
-    let mut words = [0u64; 16];
+    let mut words = [0u64; MSG_MAX_LENGTH];
     let (_, n) = ipc_get_msg(&mut words);
-    let len = n.min(16);
+    let len = n.min(MSG_MAX_LENGTH);
     let label = mi_label(info);
     let badge = last_badge();
     let extra = (mi_extra_caps(info) as usize).min(MSG_MAX_EXTRA_CAPS);
@@ -953,7 +953,7 @@ impl Endpoint {
     /// gets them in its receive slot). `caps` are raw CPtrs of caps the caller
     /// owns (e.g. `frame.slot()`).
     pub fn call_with_caps(&self, label: u64, words: &[u64], caps: &[u64]) -> Message {
-        let n = words.len().min(16);
+        let n = words.len().min(MSG_MAX_LENGTH);
         let nc = caps.len().min(MSG_MAX_EXTRA_CAPS);
         let info = mi_new(label, 0, nc as u64, n as u64);
         unsafe {
@@ -970,7 +970,7 @@ impl Endpoint {
 
     /// Non-blocking send carrying extra capability CPtrs.
     pub fn send_with_caps(&self, label: u64, words: &[u64], caps: &[u64]) {
-        let n = words.len().min(16);
+        let n = words.len().min(MSG_MAX_LENGTH);
         let nc = caps.len().min(MSG_MAX_EXTRA_CAPS);
         let info = mi_new(label, 0, nc as u64, n as u64);
         unsafe { send(self.raw(), info, &words[..n], &caps[..nc]); }
@@ -1002,6 +1002,144 @@ impl Endpoint {
             Some(collect_safe(info))
         }
     }
+
+    /// Blocking receive of a fault message using `reply` as the one-shot
+    /// Reply object; the sender's badge identifies the faulting thread.
+    pub fn recv_fault(&self, reply: &Reply) -> FaultMessage {
+        let m = self.recv(reply);
+        FaultMessage {
+            kind: m.label, words: m.words, len: m.len, badge: m.badge,
+            reply_slot: reply.slot(),
+        }
+    }
+
+    /// Non-blocking fault receive (`NBRecv`).
+    pub fn nb_recv_fault(&self, reply: &Reply) -> Option<FaultMessage> {
+        self.nb_recv(reply).map(|m| FaultMessage {
+            kind: m.label, words: m.words, len: m.len, badge: m.badge,
+            reply_slot: reply.slot(),
+        })
+    }
+}
+
+/// A received seL4 fault message (`seL4_Fault_t` in the label; payload in
+/// `words`), carrying the faulting task's badge (per-TID demux) and the
+/// one-shot Reply object slot the fault handler completes with
+/// [`endpoint_reply_fault`](FaultMessage::reply).
+#[derive(Clone, Copy)]
+pub struct FaultMessage {
+    /// seL4 fault type tag (`FAULT_CAP`/`FAULT_UNKNOWN_SYSCALL`/
+    /// `FAULT_USER_EXCEPTION`/`FAULT_TIMEOUT`/`FAULT_VM`).
+    pub kind: u64,
+    pub words: [u64; MSG_MAX_LENGTH],
+    pub len: usize,
+    /// Badge of the faulting task's badged fault endpoint cap.
+    pub badge: u64,
+    /// CPtr of the server-side Reply object that was passed to `recv`.
+    pub reply_slot: u64,
+}
+
+impl FaultMessage {
+    /// True when the label is a seL4 fault tag (non-zero, <= 0x40).
+    pub fn is_fault(&self) -> bool { self.kind != 0 && self.kind <= 0x40 }
+    pub fn word(&self, i: usize) -> u64 { if i < self.len { self.words[i] } else { 0 } }
+
+    /// VMFault payload: `(fault_ip, fault_addr, is_prefetch, fsr)`.
+    pub fn vm_fault(&self) -> Option<(u64, u64, bool, u64)> {
+        if self.kind != crate::FAULT_VM { return None; }
+        Some((self.words[crate::VMFAULT_IP], self.words[crate::VMFAULT_ADDR],
+              self.words[crate::VMFAULT_PREFETCH_FAULT] != 0, self.words[crate::VMFAULT_FSR]))
+    }
+    /// UserException payload: `(fault_ip, sp, flags, number, code)`.
+    pub fn user_exception(&self) -> Option<(u64, u64, u64, u64, u64)> {
+        if self.kind != crate::FAULT_USER_EXCEPTION { return None; }
+        // Frame registers FaultIP, SP, FLAGS followed by number and code
+        // (seL4 `do_fault_transfer` FAULT_USER_EXCEPTION).
+        Some((self.words[0], self.words[1], self.words[2], self.words[3], self.words[4]))
+    }
+    /// UnknownSyscall payload: the syscall register context words before the
+    /// trailing syscall number.
+    pub fn unknown_syscall(&self) -> Option<(usize, u64)> {
+        if self.kind != crate::FAULT_UNKNOWN_SYSCALL { return None; }
+        #[cfg(target_arch = "x86_64")]
+        let n = 18usize;
+        #[cfg(target_arch = "aarch64")]
+        let n = 12usize;
+        #[cfg(target_arch = "riscv64")]
+        let n = 10usize;
+        Some((n, self.words[n]))
+    }
+    /// CapFault payload: `(ip, addr, in_receive_phase, lookup_failure_type)`.
+    pub fn cap_fault(&self) -> Option<(u64, u64, bool, u64)> {
+        if self.kind != crate::FAULT_CAP { return None; }
+        Some((self.words[crate::CAPFAULT_IP], self.words[crate::CAPFAULT_ADDR],
+              self.words[crate::CAPFAULT_IN_RECV_PHASE] != 0,
+              self.words[crate::CAPFAULT_LOOKUP_FAILURE_TYPE]))
+    }
+    /// Timeout payload: `(badge, consumed_us)`.
+    pub fn timeout(&self) -> Option<(u64, u64)> {
+        if self.kind != crate::FAULT_TIMEOUT { return None; }
+        Some((self.words[crate::TIMEOUT_DATA], self.words[crate::TIMEOUT_CONSUMED]))
+    }
+
+    /// Reply to the fault using the borrowed Reply object at `reply_slot`.
+    /// The reply words update the faulted thread's registers per seL4
+    /// `copyMRsFaultReply` (e.g. exception IP/SP/flags).
+    pub fn reply(&self, words: &[u64]) -> Result<()> {
+        let r = Reply::from_slot_borrowed(self.reply_slot)?;
+        r.reply(0, words);
+        Ok(())
+    }
+
+    /// Reply to the fault and then block receiving the next fault on `ep`
+    /// as a deferred reply (`ReplyRecv`).
+    pub fn reply_recv(&self, ep: &Endpoint, words: &[u64]) -> Message {
+        match Reply::from_slot_borrowed(self.reply_slot) {
+            Ok(r) => r.reply_recv(ep, 0, words),
+            Err(_) => Message { label: 0, words: [0; MSG_MAX_LENGTH], len: 0, badge: 0, cap: None },
+        }
+    }
+}
+
+/// Park a received call's reply for a deferred (blocking) operation such as
+/// `wait4`: the reply object stays in the server's CSpace while the server
+/// serves other clients, and is completed later with [`DeferredReply::reply`].
+pub struct DeferredReply {
+    reply_slot: u64,
+    label: u64,
+    words: [u64; MSG_MAX_LENGTH],
+    len: usize,
+}
+
+impl Reply {
+    /// Save this Reply object's slot and reply words for a later completion.
+    pub fn defer(&self, words: &[u64]) -> DeferredReply {
+        let n = words.len().min(MSG_MAX_LENGTH);
+        let mut w = [0u64; MSG_MAX_LENGTH];
+        for i in 0..n { w[i] = words[i]; }
+        DeferredReply { reply_slot: self.slot(), label: 0, words: w, len: n }
+    }
+}
+
+impl DeferredReply {
+    /// Complete the deferred reply (sends the saved words; with extra words
+    /// overriding/appending).
+    pub fn reply(&self, words: &[u64]) -> Result<()> {
+        let r = Reply::from_slot_borrowed(self.reply_slot)?;
+        if words.is_empty() { r.reply(self.label, &self.words[..self.len]); }
+        else { r.reply(self.label, words); }
+        Ok(())
+    }
+    /// Complete the deferred reply and receive the next call.
+    pub fn reply_recv(&self, ep: &Endpoint, words: &[u64]) -> Message {
+        match Reply::from_slot_borrowed(self.reply_slot) {
+            Ok(r) => if words.is_empty() { r.reply_recv(ep, self.label, &self.words[..self.len]) }
+                     else { r.reply_recv(ep, self.label, words) },
+            Err(_) => Message { label: 0, words: [0; MSG_MAX_LENGTH], len: 0, badge: 0, cap: None },
+        }
+    }
+    /// Saved inline words of the original request.
+    pub fn words(&self) -> &[u64] { &self.words[..self.len] }
 }
 
 /// An owned Reply object capability.
@@ -1042,7 +1180,7 @@ impl Reply {
     /// `seL4_ReplyRecv` (MCS): reply with `label`/`words` through this Reply
     /// object and then block receiving on `ep` with the same reply object.
     pub fn reply_recv(&self, ep: &Endpoint, label: u64, words: &[u64]) -> Message {
-        let n = words.len().min(16);
+        let n = words.len().min(MSG_MAX_LENGTH);
         let info = mi_new(label, 0, 0, n as u64);
         unsafe {
             ipc_set_receive_slot(SELF_CNODE, RECV_SLOT, ROOT_DEPTH as u64);
@@ -1053,7 +1191,7 @@ impl Reply {
 
     /// Reply with `label`, `words` and up to 3 extra capability CPtrs.
     pub fn reply_with_caps(&self, label: u64, words: &[u64], caps: &[u64]) {
-        let n = words.len().min(16);
+        let n = words.len().min(MSG_MAX_LENGTH);
         let nc = caps.len().min(MSG_MAX_EXTRA_CAPS);
         let info = mi_new(label, 0, nc as u64, n as u64);
         unsafe { reply_send(self.slot.raw(), info, &words[..n], &caps[..nc]); }
@@ -1061,7 +1199,7 @@ impl Reply {
 
     /// Reply with `label` and `words`.
     pub fn reply(&self, label: u64, words: &[u64]) {
-        let n = words.len().min(16);
+        let n = words.len().min(MSG_MAX_LENGTH);
         let info = mi_new(label, 0, 0, n as u64);
         unsafe { reply_send(self.slot.raw(), info, &words[..n], &[]); }
     }
@@ -1069,7 +1207,7 @@ impl Reply {
     /// Reply and transfer a copy of `cap` (a child Untyped with no children,
     /// or a Frame) to the caller's receive slot.
     pub fn reply_with_untyped(&self, label: u64, words: &[u64], cap: &Untyped) {
-        let n = words.len().min(16);
+        let n = words.len().min(MSG_MAX_LENGTH);
         let info = mi_new(label, 0, 1, n as u64);
         let caps = [cap.slot.raw()];
         unsafe { reply_send(self.slot.raw(), info, &words[..n], &caps); }
@@ -1077,7 +1215,7 @@ impl Reply {
 
     /// Reply and transfer a copy of `frame`.
     pub fn reply_with_frame(&self, label: u64, words: &[u64], frame: &Frame) {
-        let n = words.len().min(16);
+        let n = words.len().min(MSG_MAX_LENGTH);
         let info = mi_new(label, 0, 1, n as u64);
         let caps = [frame.slot.raw()];
         unsafe { reply_send(self.slot.raw(), info, &words[..n], &caps); }
@@ -1222,6 +1360,57 @@ impl Tcb {
         unsafe { tcb_set_sched_params(self.raw(), authority.raw(), mcp, priority, sc.slot.raw(), 0) }
     }
 
+    /// Set MCPriority, priority, SchedContext and a fault endpoint
+    /// (`TCB_SetSchedParams` with a non-null fault handler).
+    pub fn set_sched_params_with_fault(&self, authority: &Tcb, mcp: u64, priority: u64,
+                                       sc: &SchedContext, fault: Option<&Endpoint>) -> Result<()> {
+        let fh = fault.map(|f| f.raw()).unwrap_or(0);
+        unsafe { tcb_set_sched_params(self.raw(), authority.raw(), mcp, priority, sc.slot.raw(), fh) }
+    }
+
+    /// Configure the thread's CSpace, VSpace, IPC buffer and optional fault
+    /// endpoint (`TCB_SetSpace` under MCS). Pass `fault: None` to clear it.
+    pub fn set_space_with_fault(&self, cspace: &CNode, cspace_data: u64, vspace: &VSpace,
+                                fault: Option<&Endpoint>) -> Result<()> {
+        let fh = fault.map(|f| f.raw()).unwrap_or(0);
+        unsafe { tcb_set_space(self.raw(), fh, cspace.raw(), cspace_data, vspace.raw(), 0) }
+    }
+
+    /// Configure the full initial thread context and space in one call:
+    /// `TCB_Configure(cspace_data, 0, ipc_va)` + `TCB_SetSpace(fault, ...)`.
+    pub fn configure_with_fault(&self, cspace: &CNode, cspace_data: u64, vspace: &VSpace,
+                                ipc_buffer_va: u64, ipc_frame: &Frame,
+                                fault: Option<&Endpoint>) -> Result<()> {
+        self.configure(cspace, cspace_data, vspace, ipc_buffer_va, ipc_frame)?;
+        self.set_space_with_fault(cspace, cspace_data, vspace, fault)
+    }
+
+    /// Read the full seL4 user register context (frame registers then gp
+    /// registers: 20 words on x86_64, 36 on aarch64, 32 on riscv64) into
+    /// `out`. Returns the number of register words delivered.
+    pub fn read_registers(&self, out: &mut [u64]) -> Result<usize> {
+        unsafe { tcb_read_registers_into(self.raw(), false, out) }
+    }
+
+    /// Suspend the thread, read its full register context, then resume it.
+    pub fn read_registers_suspend(&self, out: &mut [u64]) -> Result<usize> {
+        unsafe { tcb_read_registers_into(self.raw(), true, out) }
+    }
+
+    /// Write the full seL4 user register context (frame registers then gp
+    /// registers, including TLS/GS base), optionally resuming the thread.
+    pub fn write_registers(&self, regs: &[u64], resume: bool) -> Result<()> {
+        unsafe { tcb_write_registers(self.raw(), resume, regs.len() as u64, regs) }
+    }
+
+    /// Configure a fault endpoint only (`TCB_SetSchedParams` with the
+    /// thread's current priority/SC and the given fault handler). Pass
+    /// `None` to clear the fault handler.
+    pub fn set_fault_endpoint(&self, authority: &Tcb, sc: &SchedContext,
+                              mcp: u64, priority: u64, fault: Option<&Endpoint>) -> Result<()> {
+        self.set_sched_params_with_fault(authority, mcp, priority, sc, fault)
+    }
+
     /// Set the thread's initial user context: program counter `entry`, stack
     /// pointer `stack`, and the arch default user flags (IF set on x86_64).
     pub fn set_entry(&self, entry: u64, stack: u64) -> Result<()> {
@@ -1251,7 +1440,8 @@ impl CNode {
         Ok(CNode { slot: SlotKind::Owned(OwnedSlot::new(slot)), radix: radix_bits })
     }
 
-    pub(crate) fn raw(&self) -> u64 {
+    /// Raw CPtr of the CNode capability.
+    pub fn raw(&self) -> u64 {
         match &self.slot {
             SlotKind::Owned(s) => s.raw(),
             SlotKind::Borrowed(s) => s.0,
@@ -1284,6 +1474,54 @@ impl CNode {
     /// Guard encoding for a root CNode of this radix: guard_size = 64 - radix,
     /// guard = 0, so 64-bit CPtrs resolve directly to slots.
     pub fn root_guard_data(&self) -> u64 { (64u64 - self.radix as u64) & 0x3f }
+
+    /// Copy capability `src_cap` (a raw CPtr in the caller's CSpace, e.g.
+    /// `frame.slot()` or `endpoint.slot()`) into this CNode at `dest_slot`
+    /// with `rights` (`CNode_Copy`: extra cap = source CNode root, defaults
+    /// to the caller's root CNode).
+    pub fn copy_into(&self, dest_slot: u64, src_cap: u64, rights: Rights) -> Result<()> {
+        self.copy_from(&CNode::root_borrowed(), dest_slot, src_cap, rights)
+    }
+
+    /// Copy capability `src_slot` from `src_root` (a CNode capability; use
+    /// [`CNode::root_borrowed`] for the caller's root CSpace) into this CNode
+    /// at `dest_slot` with `rights`.
+    pub fn copy_from(&self, src_root: &CNode, dest_slot: u64, src_slot: u64,
+                     rights: Rights) -> Result<()> {
+        unsafe {
+            cnode_copy(dest_slot, self.raw_depth(), src_root.raw(), src_slot,
+                       ROOT_DEPTH as u64, rights.word(), self.raw())
+        }
+    }
+
+    /// Mint a copy of `src_cap` into this CNode at `dest_slot` with `rights`
+    /// and a `badge` (`CNode_Mint`, updating endpoint/notification badge
+    /// data). `badge` is the full `updateCapData` word (for an unbadged
+    /// endpoint cap it is the badge value).
+    pub fn mint_into(&self, dest_slot: u64, src_cap: u64, rights: Rights, badge: u64) -> Result<()> {
+        self.mint_from(&CNode::root_borrowed(), dest_slot, src_cap, rights, badge)
+    }
+
+    /// Mint from `src_root` (see [`CNode::copy_from`]).
+    pub fn mint_from(&self, src_root: &CNode, dest_slot: u64, src_slot: u64,
+                     rights: Rights, badge: u64) -> Result<()> {
+        unsafe {
+            cnode_mint(dest_slot, self.raw_depth(), src_root.raw(), src_slot,
+                       ROOT_DEPTH as u64, rights.word(), badge, self.raw())
+        }
+    }
+
+    /// Borrow the calling task's root CNode capability (slot `SELF_CNODE`),
+    /// not deleted on drop.
+    pub fn root_borrowed() -> CNode {
+        CNode { slot: SlotKind::Borrowed(BorrowedSlot(SELF_CNODE)), radix: ROOT_DEPTH as u8 }
+    }
+
+    fn raw_depth(&self) -> u64 {
+        // Guarded child CNode view: the CSpace root resolution depth is 64
+        // (the guard data makes bit positions resolve directly to slots).
+        ROOT_DEPTH as u64
+    }
 
     /// Mint a guarded capability to this CNode into a fresh slot of the
     /// calling task's root CNode (with `rights`). The returned CNode owns the
@@ -1497,6 +1735,21 @@ impl IrqHandler {
 /// CNode, TCB and SchedContext from an `Untyped`, maps an IPC buffer and stack,
 /// configures the thread and starts it in the caller's VSpace (or a supplied
 /// one). All operations are safe; the resulting [`Process`] owns the caps.
+pub const MAX_GRANTS: usize = 8;
+/// Size of the startup page (`EASYSVC1`) mapped into spawned children.
+pub const STARTUP_PAGE_BYTES: usize = 4096;
+/// `EASYSVC1` magic (must match `easy_svc::startup::STARTUP_MAGIC`).
+pub const STARTUP_MAGIC: u64 = u64::from_le_bytes(*b"EASYSVC1");
+const STARTUP_BLOB_OFF: usize = 1024;
+const STARTUP_MAX_ARGS: usize = 64;
+const STARTUP_MAX_CAPS: usize = 64;
+
+struct StartupSpec {
+    argv_len: usize,
+    env_len: usize,
+    cap_len: usize,
+}
+
 pub struct ProcessBuilder<'a> {
     untyped: &'a Untyped,
     vspace: Option<&'a VSpace>,
@@ -1508,6 +1761,13 @@ pub struct ProcessBuilder<'a> {
     stack_va: u64,
     stack_pages: usize,
     entry: u64,
+    fault_ep: Option<&'a Endpoint>,
+    grants: [(u64, u64, Rights); MAX_GRANTS],
+    gbadge: [u64; MAX_GRANTS],
+    ngrants: usize,
+    startup: Option<(Frame, u64, StartupSpec)>,
+    startup_data: [u8; STARTUP_PAGE_BYTES],
+    startup_ok: bool,
 }
 
 impl<'a> ProcessBuilder<'a> {
@@ -1526,6 +1786,13 @@ impl<'a> ProcessBuilder<'a> {
             stack_va: 0x6000_0000_6000,
             stack_pages: 1,
             entry,
+            fault_ep: None,
+            grants: [(0, 0, Rights::ALL); MAX_GRANTS],
+            gbadge: [0; MAX_GRANTS],
+            ngrants: 0,
+            startup: None,
+            startup_data: [0; STARTUP_PAGE_BYTES],
+            startup_ok: false,
         }
     }
 
@@ -1538,6 +1805,39 @@ impl<'a> ProcessBuilder<'a> {
     pub fn ipc_buffer_va(mut self, va: u64) -> Self { self.ipc_va = va; self }
     pub fn stack(mut self, va: u64, pages: usize) -> Self {
         self.stack_va = va; self.stack_pages = pages; self
+    }
+    /// Grant the fault endpoint to the child TCB (fault delegation).
+    pub fn fault_endpoint(mut self, ep: &'a Endpoint) -> Self { self.fault_ep = Some(ep); self }
+
+    /// Install a copy of the capability at `cap_slot` (a raw CPtr in the
+    /// caller's CSpace, e.g. `frame.slot()` / `endpoint.slot()`) into the
+    /// child's CSpace at `child_slot` with `rights`. Multiple grants may be
+    /// configured; each is applied after the child CNode is created.
+    pub fn grant(mut self, child_slot: u64, cap_slot: u64, rights: Rights) -> Self {
+        if self.ngrants < MAX_GRANTS { self.grants[self.ngrants] = (child_slot, cap_slot, rights); self.ngrants += 1; }
+        self
+    }
+
+    /// Mint a copy of `cap_slot` into the child CSpace at `child_slot` with
+    /// `rights` and `badge` (seL4 `CNode_Mint`).
+    pub fn grant_badged(mut self, child_slot: u64, cap_slot: u64, rights: Rights, badge: u64) -> Self {
+        if self.ngrants < MAX_GRANTS { self.grants[self.ngrants] = (child_slot, cap_slot, rights); self.gbadge[self.ngrants] = badge; self.ngrants += 1; }
+        self
+    }
+
+    /// Map a startup page (an owned 4 KiB Frame) into the child VSpace at
+    /// `STACK`-independent `va` and fill it with argv/env and `cap_slots`
+    /// (using the shared `EASYSVC1` startup-page layout). The frame stays
+    /// owned by the returned [`Process`].
+    pub fn startup_page(mut self, frame: Frame, va: u64, argv: &[&[u8]], env: &[&[u8]], cap_slots: &[u64]) -> Self {
+        self.startup = Some((frame, va, StartupSpec { argv_len: argv.len(), env_len: env.len(), cap_len: cap_slots.len() }));
+        // Copy the strings/entries into a bounded buffer now (no allocation).
+        let mut blob = [0u8; STARTUP_PAGE_BYTES];
+        if startup_build(&mut blob, argv, env, cap_slots) {
+            self.startup_data = blob;
+            self.startup_ok = true;
+        }
+        self
     }
 
     /// Allocate and configure the process, returning its owned capabilities.
@@ -1576,6 +1876,93 @@ impl<'a> ProcessBuilder<'a> {
         }
         let stack_top = self.stack_va + (self.stack_pages as u64) * 4096 - 16;
 
+        // Install initial capabilities into the child CSpace (seL4 fixed
+        // slots 1 TCB, 2 root CNode, 3 VSpace, 10 IPC buffer, plus the
+        // caller's grants): children reference their own kernel objects by
+        // these slots (SELF_TCB/SELF_CNODE/SELF_VSPACE/SELF_IPCBUFFER).
+        let root_cnode = CNode::root_borrowed();
+        unsafe {
+            // 1 = child TCB.
+            cnode_copy(1, cnode.raw_depth(), root_cnode.raw(), tcb.slot(),
+                       ROOT_DEPTH as u64, Rights::ALL.word(), cnode.raw())?;
+            // 2 = child's own root CNode.
+            cnode_copy(2, cnode.raw_depth(), root_cnode.raw(), cnode.slot(),
+                       ROOT_DEPTH as u64, Rights::ALL.word(), cnode.raw())?;
+            // 3 = child VSpace (or the caller's root VSpace).
+            let vs_slot = match self.vspace {
+                Some(v) => v.slot(),
+                None => SELF_VSPACE,
+            };
+            cnode_copy(3, cnode.raw_depth(), root_cnode.raw(), vs_slot,
+                       ROOT_DEPTH as u64, Rights::ALL.word(), cnode.raw())?;
+            // 10 = IPC buffer Frame.
+            cnode_copy(10, cnode.raw_depth(), root_cnode.raw(), ipc_map.frame_cap().slot(),
+                       ROOT_DEPTH as u64, Rights::ALL.word(), cnode.raw())?;
+        }
+        for k in 0..self.ngrants {
+            let (cslot, src, rights) = self.grants[k];
+            let badge = self.gbadge[k];
+            if badge != 0 {
+                unsafe {
+                    cnode_mint(cslot, cnode.raw_depth(), root_cnode.raw(), src,
+                               ROOT_DEPTH as u64, rights.word(), badge, cnode.raw())?;
+                }
+            } else {
+                unsafe {
+                    cnode_copy(cslot, cnode.raw_depth(), root_cnode.raw(), src,
+                               ROOT_DEPTH as u64, rights.word(), cnode.raw())?;
+                }
+            }
+        }
+        // Startup page: map the prepared EASYSVC1 frame into the child VSpace
+        // and copy the pre-built page contents through a temporary mapping.
+        let mut startup_maps: Option<MappedFrame> = None;
+        if let Some((frame, va, _spec)) = self.startup {
+            if !self.startup_ok { return Err(Error::RangeError); }
+            match self.vspace {
+                None => {
+                    // Same VSpace: map the startup page at `va` read-write so
+                    // both the parent filling it and the child read it, then
+                    // fill it directly.
+                    let mut m = frame.map_self(va, Rights::READ_WRITE, self.untyped)?;
+                    m.bytes_mut()[..STARTUP_PAGE_BYTES].copy_from_slice(&self.startup_data);
+                    startup_maps = Some(m);
+                }
+                Some(vs) => {
+                    // Separate child VSpace: map the page read-only into the
+                    // child, and fill it through a temporary mapping of the
+                    // same frame in the caller's own VSpace.
+                    let m = frame.map(vs, va, Rights::READ, self.untyped)?;
+                    let scratch_va = if va >= 0x4000_0000_0000 { 0x3F00_0000_0000u64 } else { 0x5F00_0000_0000u64 };
+                    let mut filled = false;
+                    for attempt in 0..4u8 {
+                        match m.frame_cap().map_ref(&VSpace::root(), scratch_va, Rights::READ_WRITE, self.untyped) {
+                            Ok(mut r) => {
+                                r.bytes_mut()[..STARTUP_PAGE_BYTES].copy_from_slice(&self.startup_data);
+                                filled = true;
+                                break;
+                            }
+                            Err(Error::FailedLookup) => {
+                                #[cfg(target_arch = "x86_64")]
+                                let level = (attempt + 1).min(3);
+                                #[cfg(not(target_arch = "x86_64"))]
+                                let level = 3u8;
+                                let ty = pt_type_for_level(level);
+                                if let Ok(pt_slot) = self.untyped.retype_raw(ty, 12) {
+                                    if pt_map_raw(pt_slot, SELF_VSPACE, scratch_va, level).is_err() {
+                                        unclaim_slot(pt_slot);
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if !filled { return Err(Error::FailedLookup); }
+                    startup_maps = Some(m);
+                }
+            }
+        }
+
         // Configure the TCB with a guarded view of the child CNode (seL4 root
         // CNode caps carry guard_size = wordBits - radix so full-depth CPtrs
         // resolve directly into the child's slots).
@@ -1589,9 +1976,14 @@ impl<'a> ProcessBuilder<'a> {
         }
         drop(view);
         let auth = Tcb::self_tcb();
-        tcb.set_sched_params(&auth, self.priority, self.priority, &sc)?;
+        if let Some(fep) = self.fault_ep {
+            tcb.set_sched_params_with_fault(&auth, self.priority, self.priority, &sc, Some(fep))?;
+        } else {
+            tcb.set_sched_params(&auth, self.priority, self.priority, &sc)?;
+        }
         tcb.set_entry(self.entry, stack_top)?;
-        Ok(Process { tcb, sc, cnode, ipc_map, stack_maps, stack_count })
+        Ok(Process { tcb, sc, cnode, ipc_map, stack_maps, stack_count,
+                     startup_map: startup_maps, killed: core::cell::Cell::new(false) })
     }
 }
 
@@ -1612,6 +2004,9 @@ pub struct Process {
     ipc_map: MappedFrame,
     stack_maps: [Option<MappedFrame>; MAX_STACK_PAGES],
     stack_count: usize,
+    startup_map: Option<MappedFrame>,
+    /// Set by [`Process::kill`] so [`Process::wait`] can report exit.
+    killed: core::cell::Cell<bool>,
 }
 
 impl Process {
@@ -1639,6 +2034,74 @@ impl Process {
     pub fn sched_context(&self) -> &SchedContext { &self.sc }
     /// CSpace root capability.
     pub fn cspace(&self) -> &CNode { &self.cnode }
+
+    /// Stop the child thread (`TCB_Suspend`) and mark it exited; the child
+    /// can be restarted with [`start`](Self::start) if needed.
+    pub fn kill(&self) -> Result<()> {
+        self.killed.set(true);
+        self.tcb.suspend()
+    }
+
+    /// Wait for the child to stop/exit. With the seL4 ABI there is no user
+    /// exit syscall (a child ends by faulting or being killed), so this
+    /// yields until the TCB capability no longer resolves or the process was
+    /// killed through [`kill`](Self::kill). Returns the exit status (0).
+    pub fn wait(&self) -> Result<i64> {
+        loop {
+            if self.killed.get() || cap_identify(self.tcb.slot()) != 12 {
+                return Ok(0);
+            }
+            yield_now();
+        }
+    }
+
+    /// True while the child TCB capability still resolves to a live thread.
+    pub fn is_running(&self) -> bool {
+        !self.killed.get() && cap_identify(self.tcb.slot()) == 12
+    }
+}
+
+/// Build an `EASYSVC1` startup page into `dst` (mirrors the shared
+/// `easy_svc::startup::build` layout): magic, argc/envc/cap_count, argv/env
+/// entries, cap slot list, then the string blob at offset 1024.
+pub fn startup_build(dst: &mut [u8], argv: &[&[u8]], env: &[&[u8]], cap_slots: &[u64]) -> bool {
+    if dst.len() < STARTUP_PAGE_BYTES || argv.len() > STARTUP_MAX_ARGS
+        || env.len() > STARTUP_MAX_ARGS || cap_slots.len() > STARTUP_MAX_CAPS
+    { return false; }
+    let mut off = STARTUP_BLOB_OFF;
+    let mut ents = [(0u32, 0u32); STARTUP_MAX_ARGS * 2];
+    let mut nent = 0usize;
+    for list in [argv, env] {
+        for s in list {
+            if off + s.len() > dst.len() { return false; }
+            dst[off..off + s.len()].copy_from_slice(s);
+            ents[nent] = (off as u32, s.len() as u32);
+            nent += 1;
+            off += s.len();
+        }
+    }
+    for b in dst[..32].iter_mut() { *b = 0; }
+    put_le64(dst, 0, STARTUP_MAGIC);
+    put_le64(dst, 8, argv.len() as u64);
+    put_le64(dst, 16, env.len() as u64);
+    put_le64(dst, 24, cap_slots.len() as u64);
+    for i in 0..nent {
+        put_le32(dst, 32 + i * 8, ents[i].0);
+        put_le32(dst, 32 + i * 8 + 4, ents[i].1);
+    }
+    let mut ho = 32 + nent * 8;
+    for &s in cap_slots {
+        put_le64(dst, ho, s);
+        ho += 8;
+    }
+    true
+}
+
+fn put_le32(b: &mut [u8], o: usize, v: u32) {
+    if o + 4 <= b.len() { b[o..o + 4].copy_from_slice(&v.to_le_bytes()); }
+}
+fn put_le64(b: &mut [u8], o: usize, v: u64) {
+    if o + 8 <= b.len() { b[o..o + 8].copy_from_slice(&v.to_le_bytes()); }
 }
 
 // ---------------------------------------------------------------------------

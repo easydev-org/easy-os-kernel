@@ -330,8 +330,10 @@ struct TcbState {
     prio: u64,
     mcp: u64,
     tls_set: bool,
+    fault_ep: u64,
+    spaces_set: bool,
 }
-const EMPTY_TCB: TcbState = TcbState { exists: false, regs: [0; 36], tls: 0, flags: 0, prio: 0, mcp: 0, tls_set: false };
+const EMPTY_TCB: TcbState = TcbState { exists: false, regs: [0; 36], tls: 0, flags: 0, prio: 0, mcp: 0, tls_set: false, fault_ep: 0, spaces_set: false };
 static mut TCBS: [TcbState; 16] = [EMPTY_TCB; 16];
 static mut TCB_NEXT: usize = 1;
 /// SchedContext binding state (0 = unbound, 1 = TCB, 2 = notification).
@@ -1256,17 +1258,29 @@ unsafe fn tcb_invoke(cap: u64, o: Obj, label: u32, len: usize, args: &[u64], cap
         }
         INV_TCBSETSPACE => {
             if len < 2 || caps.len() < 3 { return err_out(SE_TRUNCATED_MESSAGE); }
+            // MCS extra caps: [fault_handler (null or endpoint), cspace, vspace].
+            if caps[0] != 0 && !matches!(obj_at(caps[0] as usize), Some(c) if c.kind == K_ENDPOINT) {
+                return err_out(SE_INVALID_CAPABILITY);
+            }
             if !matches!(obj_at(caps[1] as usize), Some(c) if c.kind == K_CNODE) {
                 return err_out(SE_ILLEGAL_OPERATION);
             }
             if !matches!(obj_at(caps[2] as usize), Some(c) if c.kind == K_VSPACE) {
                 return err_out(SE_ILLEGAL_OPERATION);
             }
+            if t < TCBS.len() {
+                TCBS[t].exists = true;
+                TCBS[t].fault_ep = caps[0];
+                TCBS[t].spaces_set = true;
+            }
             ok_out()
         }
         INV_TCBSETSCHEDPARAMS => {
             if len < 2 || caps.len() < 3 { return err_out(SE_TRUNCATED_MESSAGE); }
-            if t < TCBS.len() { TCBS[t].mcp = a(0); TCBS[t].prio = a(1); }
+            if t < TCBS.len() {
+                TCBS[t].mcp = a(0); TCBS[t].prio = a(1);
+                TCBS[t].fault_ep = caps[2];
+            }
             ok_out()
         }
         INV_TCBSETPRIORITY => {
@@ -1296,21 +1310,22 @@ unsafe fn tcb_invoke(cap: u64, o: Obj, label: u32, len: usize, args: &[u64], cap
         INV_TCBREADREGISTERS => {
             if len < 2 { return err_out(SE_TRUNCATED_MESSAGE); }
             let n = a(1) as usize;
-            if n < 1 || n > 32 { return err_out(SE_RANGE_ERROR); }
+            if n < 1 || n > 36 { return err_out(SE_RANGE_ERROR); }
             if t == 0 { return err_out(SE_ILLEGAL_OPERATION); }
             let st = TCBS.get(t).copied().unwrap_or(EMPTY_TCB);
-            let mut words = [0u64; 32];
-            for i in 0..n.min(32) { words[i] = st.regs[i]; }
-            put_msg(0, &words[..n.min(16)], 0, 0)
+            let mut words = [0u64; 36];
+            for i in 0..n.min(36) { words[i] = st.regs[i]; }
+            put_msg(0, &words[..n.min(36)], 0, 0)
         }
         INV_TCBWRITEREGISTERS => {
             if len < 2 { return err_out(SE_TRUNCATED_MESSAGE); }
             let n = a(1) as usize;
-            if n > 32 { return err_out(SE_RANGE_ERROR); }
+            if n > 36 { return err_out(SE_RANGE_ERROR); }
+            if len < 2 + n { return err_out(SE_TRUNCATED_MESSAGE); }
             if t == 0 { return err_out(SE_ILLEGAL_OPERATION); }
             if t < TCBS.len() {
                 TCBS[t].exists = true;
-                for i in 0..n.min(32) { TCBS[t].regs[i] = a(2 + i); }
+                for i in 0..n.min(36) { TCBS[t].regs[i] = a(2 + i); }
             }
             ok_out()
         }

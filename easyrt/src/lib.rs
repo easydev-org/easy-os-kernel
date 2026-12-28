@@ -518,13 +518,15 @@ pub unsafe fn tcb_set_ipc_buffer(tcb: CPtr, ipc_buffer: u64, ipc_frame: CPtr) ->
     invoke(tcb, INV_TCBSETIPCBUFFER, &[ipc_buffer], &[ipc_frame])
 }
 
-/// `TCB_SetSpace`: fault endpoint, CSpace root and VSpace root.
+/// `TCB_SetSpace` (MCS ABI): cRootData, vRootData in words; extra caps are
+/// `[fault_handler, cspace_root, vspace_root]` (seL4 `decodeSetSpace` under
+/// `CONFIG_KERNEL_MCS`). `fault_ep` is 0 for a null fault handler.
 pub unsafe fn tcb_set_space(tcb: CPtr, fault_ep: CPtr,
                             cspace_root: CPtr, cspace_data: u64,
                             vspace_root: CPtr, vspace_data: u64) -> Result<()> {
     invoke(tcb, INV_TCBSETSPACE,
-        &[fault_ep, cspace_data, vspace_data, 0, 0],
-        &[cspace_root, vspace_root, 0])
+        &[cspace_data, vspace_data],
+        &[fault_ep, cspace_root, vspace_root])
 }
 
 /// `TCB_SetSchedParams(authority, mcp, priority, sched_context, fault_ep)`
@@ -561,17 +563,34 @@ pub unsafe fn tcb_unbind_notification(tcb: CPtr) -> Result<()> {
 pub unsafe fn tcb_set_tls_base(tcb: CPtr, base: u64) -> Result<()> {
     invoke(tcb, INV_TCBSETTLSBASE, &[base], &[])
 }
-/// `TCB_ReadRegisters(suspend, count)` — returns the register words (up to 4
-/// via MR registers; use read_registers_buf for the full context).
+/// `TCB_ReadRegisters(suspend, count)` — returns the first four register
+/// words via MR registers; use [`tcb_read_registers_into`] for the full
+/// context (frame registers + gp registers, partly in the IPC buffer).
 pub unsafe fn tcb_read_registers(tcb: CPtr, suspend: bool, count: u64) -> Result<[u64; 4]> {
     invoke_ret4(tcb, INV_TCBREADREGISTERS, &[if suspend { 1 } else { 0 }, count], &[])
 }
-/// `TCB_WriteRegisters(resume, count, regs...)`
+/// `TCB_ReadRegisters(suspend, count)` into `out` (full seL4 user context:
+/// frameRegisters ++ gpRegisters; 20 words on x86_64, 36 on aarch64, 32 on
+/// riscv64). Returns the number of register words delivered.
+pub unsafe fn tcb_read_registers_into(tcb: CPtr, suspend: bool, out: &mut [u64]) -> Result<usize> {
+    let n = out.len().min(64);
+    if n == 0 { return Err(Error::InvalidArgument); }
+    let o = invoke_raw(tcb, INV_TCBREADREGISTERS, &[if suspend { 1 } else { 0 }, n as u64], &[]);
+    Error::wrap(mi_label(o.info))?;
+    let got = (mi_length(o.info) as usize).min(n);
+    let p = ipc_buffer();
+    for i in 0..got {
+        out[i] = if i < 4 { o.mr[i] } else if p != 0 { ipc_buf_get(IPC_W_MSG + i) } else { 0 };
+    }
+    Ok(got)
+}
+/// `TCB_WriteRegisters(resume, count, regs...)` — full user context (up to
+/// 40 words; aarch64 needs 36 register words after the two header words).
 pub unsafe fn tcb_write_registers(tcb: CPtr, resume: bool, count: u64, regs: &[u64]) -> Result<()> {
-    let mut args = [0u64; 24];
+    let mut args = [0u64; 42];
     args[0] = if resume { 1 } else { 0 };
     args[1] = count;
-    let n = regs.len().min(22).min(count as usize);
+    let n = regs.len().min(40).min(count as usize);
     for i in 0..n { args[2 + i] = regs[i]; }
     invoke(tcb, INV_TCBWRITEREGISTERS, &args[..2 + n], &[])
 }

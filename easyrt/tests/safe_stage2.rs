@@ -152,6 +152,70 @@ fn main() -> ! {
     }
     for i in 0..4u64 { let _ = easyrt::safe::delete_slot(base + i); }
 
+    // 9) Fault delegation + full register context (issue #38).
+    {
+        let ep = match ut.retype_endpoint() { Ok(e) => e, Err(_) => fail(80) };
+        let tcb3 = match ut.retype_tcb() { Ok(t) => t, Err(_) => fail(81) };
+        let ipc3 = match ut.retype_frame() { Ok(f) => f, Err(_) => fail(82) };
+        let ipc3_va: u64 = 0x7000_0000_C000;
+        let ipc3_map = match ipc3.map(&root, ipc3_va, Rights::READ_WRITE, &ut) { Ok(m) => m, Err(_) => fail(83) };
+        let v3 = match cnode.mint_view(Rights::ALL, guard) { Ok(v) => v, Err(_) => fail(84) };
+        if tcb3.configure_with_fault(&v3, 0, &root, ipc3_va, ipc_frame_ref(&ipc3_map), Some(&ep)).is_err() { fail(85) }
+        if tcb3.set_space_with_fault(&v3, 0, &root, None).is_err() { fail(86) }
+        let mut regs_in = [0u64; 20];
+        regs_in[0] = 0x1111_2222_3333_4444;
+        regs_in[18] = 0x5555_6666_7777_8888;
+        regs_in[19] = 0x9999_AAAA_BBBB_CCCC;
+        if tcb3.write_registers(&regs_in, false).is_err() { fail(87) }
+        let mut regs_out = [0u64; 20];
+        let n = match tcb3.read_registers(&mut regs_out) { Ok(n) => n, Err(_) => fail(88) };
+        if n != 20 { fail(89) }
+        if regs_out[0] != regs_in[0] || regs_out[18] != regs_in[18] || regs_out[19] != regs_in[19] { fail(90) }
+        let n2 = match tcb3.read_registers_suspend(&mut regs_out) { Ok(n) => n, Err(_) => fail(91) };
+        if n2 != 20 { fail(92) }
+        let sc3 = match ut.retype_sched_context(7) { Ok(s) => s, Err(_) => fail(93) };
+        if sc3.configure_round_robin(&ctrl, 100_000, 100_000).is_err() { fail(94) }
+        if tcb3.set_sched_params_with_fault(&auth, 100, 100, &sc3, Some(&ep)).is_err() { fail(95) }
+        if tcb3.set_fault_endpoint(&auth, &sc3, 100, 100, None).is_err() { fail(96) }
+    }
+    // 9b) CNode copy_into / mint_into into a child CSpace.
+    {
+        let cn3 = match ut.retype_cnode(8) { Ok(c) => c, Err(_) => fail(100) };
+        let ep3 = match ut.retype_endpoint() { Ok(e) => e, Err(_) => fail(101) };
+        if cn3.copy_into(16, ep3.slot(), Rights::READ_WRITE).is_err() { fail(102) }
+        if cn3.mint_into(17, ep3.slot(), Rights::READ_WRITE, 0x77).is_err() { fail(103) }
+        // copying into an occupied slot is DeleteFirst
+        match cn3.copy_into(16, ep3.slot(), Rights::READ_WRITE) {
+            Err(e::Error::DeleteFirst) => {}
+            _ => fail(104),
+        }
+    }
+    // 9c) ProcessBuilder grant + startup page + kill/wait.
+    {
+        let put2 = match ut.retype_child(18) { Ok(u) => u, Err(_) => fail(110) };
+        let epg = match ut.retype_endpoint() { Ok(e) => e, Err(_) => fail(111) };
+        let spf = match ut.retype_frame() { Ok(f) => f, Err(_) => fail(112) };
+        let fep = match ut.retype_endpoint() { Ok(e) => e, Err(_) => fail(113) };
+        let proc2 = match ProcessBuilder::new(&put2, child_idle as *const () as usize as u64)
+            .ipc_buffer_va(0x7000_0000_D000)
+            .stack(0x7000_0000_E000, 2)
+            .priority(100)
+            .fault_endpoint(&fep)
+            .grant(16, epg.slot(), Rights::READ_WRITE)
+            .grant_badged(17, epg.slot(), Rights::READ_WRITE, 0x55)
+            .startup_page(spf, 0x7000_0001_0000, &[b"child", b"--flag"], &[b"K=V"], &[16, 17])
+            .build()
+        {
+            Ok(p) => p, Err(_) => fail(114),
+        };
+        if proc2.start().is_err() { fail(115) }
+        if !proc2.is_running() { fail(116) }
+        if proc2.kill().is_err() { fail(117) }
+        if proc2.wait() != Ok(0) { fail(118) }
+        if proc2.is_running() { fail(119) }
+        drop(proc2);
+        drop(put2);
+    }
     // 10) Typed endpoints/notifications still construct cleanly.
     let _ep = match ut.retype_endpoint() { Ok(ep) => ep, Err(_) => fail(50) };
     let _ep2 = match Endpoint::from_slot(0) { Ok(_) => fail(51), Err(_) => () };
