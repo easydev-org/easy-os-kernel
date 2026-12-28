@@ -288,11 +288,19 @@ pub fn save_user_gp_state(t: &mut crate::sched::Task) {
             core::arch::asm!("rdmsr", in("ecx") 0xc000_0100u32, out("eax") lo, out("edx") hi, options(nostack));
             fs = ((hi as u64) << 32) | lo as u64;
         }
-        // The user GS base is in IA32_KERNEL_GS_BASE while in the kernel (SMP
-        // swapgs scheme); one rdmsr reads it directly with no swapgs pair.
-        let (glo, ghi): (u32, u32);
-        core::arch::asm!("rdmsr", in("ecx") 0xc000_0102u32, out("eax") glo, out("edx") ghi, options(nostack));
-        let gs = ((ghi as u64) << 32) | glo as u64;
+        // User GS lives in KERNEL_GS_BASE while in the kernel (SMP swapgs
+        // scheme). With CR4.FSGSBASE, read it with rdgsbase under a swapgs
+        // pair (a guest rdmsr is an expensive VM exit on the KVM benchmark
+        // runners); rdmsr stays the fallback without FSGSBASE.
+        let gs: u64;
+        if crate::cpu::fsgsbase_enabled() {
+            core::arch::asm!("swapgs", "rdgsbase {}", "swapgs", out(reg) gs,
+                              options(nomem, nostack, preserves_flags));
+        } else {
+            let (glo, ghi): (u32, u32);
+            core::arch::asm!("rdmsr", in("ecx") 0xc000_0102u32, out("eax") glo, out("edx") ghi, options(nostack));
+            gs = ((ghi as u64) << 32) | glo as u64;
+        }
         t.tls_base = fs;
         t.extra_gp = gs;
         let c = crate::smp::this_cpu() & (crate::sched::MAX_CORES - 1);
