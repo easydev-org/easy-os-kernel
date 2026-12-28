@@ -47,3 +47,12 @@ pub static CUR_USER_FS_BASE: [core::sync::atomic::AtomicU64; MAX_CPUS] = [
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
 ];
+
+/// Per-core cached user GS_BASE (seL4 x86KSCurrentGSBase): the cached value is
+/// the user GS base, stored in IA32_KERNEL_GS_BASE while the kernel runs.
+pub static CUR_USER_GS_BASE: [core::sync::atomic::AtomicU64; MAX_CPUS] = [
+    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
+];

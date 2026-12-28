@@ -24,11 +24,14 @@ pub(crate) unsafe fn run() {
     let mut args = [0u64; 24];
     args[0] = 0; args[1] = 4;
     args[2] = 0x1000; args[3] = 0x2000; args[4] = 0x202; args[5] = 0x4000;
+    // aarch64 slot 2 is SPSR_EL1, sanitised to EL0t (0); x86 FLAGS keeps
+    // 0x202 and riscv slot 2 (sp) is identity.
+    let exp2: u64 = if cfg!(target_arch = "aarch64") { 0 } else { 0x202 };
     let r = invoke(tcb, INV_TCBWRITEREGISTERS, &args, &[]);
     check(r == 0, "tcb_write_regs");
     let r = invoke_caps(tcb, INV_TCBREADREGISTERS, &[0, 4], &[]);
     check(r == 0, "tcb_read_regs");
-    check(cur_mr(0) == 0x1000 && cur_mr(1) == 0x2000 && cur_mr(2) == 0x202 && cur_mr(3) == 0x4000,
+    check(cur_mr(0) == 0x1000 && cur_mr(1) == 0x2000 && cur_mr(2) == exp2 && cur_mr(3) == 0x4000,
           "tcb_regs_roundtrip");
     let mut restore = [0u64; 24];
     restore[0] = 0; restore[1] = 4;
@@ -59,6 +62,77 @@ pub(crate) unsafe fn run() {
     // Set TLS base and read it back.
     let r = invoke1(tcb, INV_TCBSETTLSBASE, 0x1234_5678);
     check(r == 0, "tcb_set_tls");
+
+    // ---- Arch GP context registers (seL4 gpRegisters: x86 FS/GS base,
+    // aarch64 TPIDR_EL0/TPIDRRO_EL0, riscv tp) via TCB Read/WriteRegisters. ----
+    #[cfg(target_arch = "x86_64")]
+    {
+        const NF: usize = 18;
+        let mut wargs = [0u64; 24];
+        wargs[0] = 0; wargs[1] = NF as u64 + 2;
+        for i in 0..NF + 2 { wargs[2 + i] = 0x1000 + i as u64 * 0x100; }
+        wargs[2 + NF] = 0x1111_2000;       // FS_BASE (TLS_BASE)
+        wargs[2 + NF + 1] = 0x2222_3000;   // GS_BASE
+        let r = invoke(tcb, INV_TCBWRITEREGISTERS, &wargs, &[]);
+        check(r == 0, "tcb_gp_write");
+        let mut out = [0u64; 20];
+        let r = tcb_read_regs(tcb, &mut out);
+        check(r == 0 && out[NF] == 0x1111_2000 && out[NF + 1] == 0x2222_3000, "tcb_gp_roundtrip");
+        // Non-canonical GS_BASE is sanitised to 0 (seL4 Mode_sanitiseRegister).
+        wargs[2 + NF + 1] = 0x8000_0000_0000_0000;
+        let r = invoke(tcb, INV_TCBWRITEREGISTERS, &wargs, &[]);
+        check(r == 0, "tcb_gp_write_noncanon_gs");
+        let r = tcb_read_regs(tcb, &mut out);
+        check(r == 0 && out[NF + 1] == 0, "tcb_gp_noncanon_gs_zero");
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        const NF: usize = 17;
+        let mut wargs = [0u64; 40];
+        wargs[0] = 0; wargs[1] = (NF + 19) as u64;
+        for i in 0..NF + 19 { wargs[2 + i] = 0x1000 + i as u64 * 0x100; }
+        wargs[2 + NF + 17] = 0x1111_2000;  // TPIDR_EL0 (TLS_BASE)
+        wargs[2 + NF + 18] = 0x2222_3000;  // TPIDRRO_EL0
+        let r = invoke(tcb, INV_TCBWRITEREGISTERS, &wargs[..2 + NF + 19], &[]);
+        check(r == 0, "tcb_gp_write");
+        let mut out = [0u64; 36];
+        let r = tcb_read_regs(tcb, &mut out);
+        check(r == 0 && out[NF + 17] == 0x1111_2000 && out[NF + 18] == 0x2222_3000, "tcb_gp_roundtrip");
+        // SPSR_EL1 without a bound VCPU is forced to EL0t with IRQ/FIQ open.
+        let r = invoke_caps(tcb, INV_TCBREADREGISTERS, &[0, 3], &[]);
+        check(r == 0 && (cur_mr(2) & 0x3ff) == 0, "tcb_spsr_sanitised_el0t");
+        let mut sargs = [0u64; 5];
+        sargs[0] = 0; sargs[1] = 3; sargs[2] = 0; sargs[3] = 0; sargs[4] = 0xffff_ffff_ffff_ffff;
+        let r = invoke(tcb, INV_TCBWRITEREGISTERS, &sargs, &[]);
+        check(r == 0, "tcb_spsr_write_all");
+        let r = invoke_caps(tcb, INV_TCBREADREGISTERS, &[0, 3], &[]);
+        check(r == 0 && cur_mr(2) == 0xf000_0000, "tcb_spsr_sanitise_mask");
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        const NF: usize = 16;
+        let mut wargs = [0u64; 40];
+        wargs[0] = 0; wargs[1] = (NF + 16) as u64;
+        for i in 0..NF + 16 { wargs[2 + i] = 0x1000 + i as u64 * 0x100; }
+        wargs[2 + NF + 15] = 0x3333_4000;  // tp (TLS_BASE), gpRegisters last
+        let r = invoke(tcb, INV_TCBWRITEREGISTERS, &wargs[..2 + NF + 16], &[]);
+        check(r == 0, "tcb_gp_write");
+        let mut out = [0u64; 32];
+        let r = tcb_read_regs(tcb, &mut out);
+        check(r == 0 && out[NF + 15] == 0x3333_4000, "tcb_gp_roundtrip");
+    }
+    // TCB_SetTLSBase is the arch TLS_BASE register: read it back via the
+    // context register (x86 FS_BASE, aarch64 TPIDR_EL0, riscv tp).
+    {
+        #[cfg(target_arch = "x86_64")] const TIDX: usize = 18;
+        #[cfg(target_arch = "aarch64")] const TIDX: usize = 34;
+        #[cfg(target_arch = "riscv64")] const TIDX: usize = 31;
+        let r = invoke1(tcb, INV_TCBSETTLSBASE, 0x0000_0000_5678_9000);
+        check(r == 0, "tcb_set_tls_readable_set");
+        let mut out = [0u64; TIDX + 1];
+        let r = tcb_read_regs(tcb, &mut out);
+        check(r == 0 && out[TIDX] == 0x5678_9000, "tcb_set_tls_ctx_readback");
+    }
 
     // SetFlags.
     let r = invoke_caps(tcb, INV_TCBSETFLAGS, &[0, 1], &[]);

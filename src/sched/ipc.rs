@@ -402,7 +402,8 @@ pub(crate) fn do_fault_transfer(badge: u64, sender: usize, receiver: usize) {
     let lf = task_ref(sender).lookup_fault;
     match fault.ty {
         FAULT_CAP => {
-            let rip = regs::ctx_get(&task_ref(sender).regs, task_ref(sender).tls_base, 0);
+            let st = task_ref(sender);
+            let rip = regs::ctx_get(&st.regs, st.tls_base, st.extra_gp, 0);
             words[CAPFAULT_IP] = rip;
             words[CAPFAULT_ADDR] = fault.addr;
             words[CAPFAULT_IN_RECV_PHASE] = if fault.in_receive_phase { 1 } else { 0 };
@@ -426,7 +427,7 @@ pub(crate) fn do_fault_transfer(badge: u64, sender: usize, receiver: usize) {
         }
         FAULT_VM => {
             let st = task_ref(sender);
-            words[VMFAULT_IP] = regs::ctx_get(&st.regs, st.tls_base, 0);
+            words[VMFAULT_IP] = regs::ctx_get(&st.regs, st.tls_base, st.extra_gp, 0);
             words[VMFAULT_ADDR] = fault.addr;
             words[VMFAULT_PREFETCH_FAULT] = if fault.instruction_fault { 1 } else { 0 };
             words[VMFAULT_FSR] = fault.fsr;
@@ -597,15 +598,24 @@ fn copy_fault_reply_mrs(sender: usize, receiver: usize, map: &[i32], n: usize) {
         }
     }
     let rt = task_mut(receiver);
+    let rt_vcpu = {
+        #[cfg(target_arch = "aarch64")]
+        { let tcb = rt.tcb_obj; tcb != 0 && crate::object::tcb_vcpu(tcb).is_some() }
+        #[cfg(not(target_arch = "aarch64"))]
+        { false }
+    };
     for i in 0..cnt {
         let r = map.get(i).copied().unwrap_or(-1);
-        let v = crate::arch::sanitise_register(r, vals[i]);
+        let v = crate::arch::sanitise_register_info(r, vals[i], rt_vcpu);
         if r >= 0 {
             // Frame/general register: write the trap frame word directly,
             // sanitised per arch (seL4 copyMRsFaultReply sanitiseRegister).
             if (r as usize) < rt.regs.len() { rt.regs[r as usize] = v; }
+            if r == regs::TLS_BASE { rt.tls_base = v; }
         } else if r == regs::TLS_BASE {
             rt.tls_base = v;
+        } else if r == regs::EXTRA_REG {
+            rt.extra_gp = v;
         }
     }
 }
@@ -625,9 +635,15 @@ fn copy_fault_reply_ctx(sender: usize, receiver: usize, n: usize) {
         }
     }
     let rt = task_mut(receiver);
+    let rt_vcpu = {
+        #[cfg(target_arch = "aarch64")]
+        { let tcb = rt.tcb_obj; tcb != 0 && crate::object::tcb_vcpu(tcb).is_some() }
+        #[cfg(not(target_arch = "aarch64"))]
+        { false }
+    };
     for i in 0..cnt {
-        let v = vals[i];
-        regs::ctx_set(&mut rt.regs, &mut rt.tls_base, i, v);
+        let v = crate::arch::sanitise_register_info(regs::ctx_reg_id(i), vals[i], rt_vcpu);
+        regs::ctx_set(&mut rt.regs, &mut rt.tls_base, &mut rt.extra_gp, i, v);
     }
     rt.regs_valid = true;
     let _ = &mut cnt;

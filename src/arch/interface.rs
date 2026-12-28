@@ -152,11 +152,14 @@ pub fn arch_halt() -> ! {
 }
 
 /// Arch-specific register sanitisation (seL4 `sanitiseRegister`).
-/// x86: canonical RIP/FS_BASE, FLAGS mask; other arches identity.
+/// x86: canonical RIP/FS_BASE/GS_BASE, FLAGS mask; aarch64: SPSR_EL1 mode
+/// sanitation (EL1 modes allowed only with arch_info, i.e. a bound VCPU);
+/// riscv: identity.
 #[inline]
-pub fn sanitise_register(reg: i32, v: u64) -> u64 {
+pub fn sanitise_register_info(reg: i32, v: u64, arch_info: bool) -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
+        let _ = arch_info;
         use crate::regs;
         // seL4 Mode_sanitiseRegister: FaultIP, NextIP, FS_BASE and GS_BASE
         // must be canonical 48-bit addresses; non-canonical becomes 0.
@@ -183,11 +186,40 @@ pub fn sanitise_register(reg: i32, v: u64) -> u64 {
         }
         v
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
     {
-        let _ = reg;
+        use crate::regs;
+        if reg == regs::FLAGS as i32 {
+            // seL4 sanitiseRegister (aarch64): with archInfo (bound VCPU) allow
+            // EL0t/EL1t/EL1h modes; otherwise force EL0t with interrupts open.
+            // seL4's PSTATE_USER masks its unused line (PMODE_FIRQ or
+            // PMODE_SERROR); easyos runs at secure EL1 with Group-0 GIC lines
+            // signalled as FIQ, so both FIQ and IRQ must stay unmasked and only
+            // the high condition-flag bits are preserved.
+            const PMODE_EL0t: u64 = 0;
+            const PMODE_EL1t: u64 = 4;
+            const PMODE_EL1h: u64 = 5;
+            const PSTATE_USER: u64 = 0;
+            if arch_info {
+                match v & 0x1f {
+                    PMODE_EL0t | PMODE_EL1t | PMODE_EL1h => return v,
+                    _ => {}
+                }
+            }
+            return (v & 0xf000_0000) | PSTATE_USER;
+        }
         v
     }
+    #[cfg(target_arch = "riscv64")]
+    {
+        let _ = (reg, arch_info);
+        v
+    }
+}
+
+#[inline]
+pub fn sanitise_register(reg: i32, v: u64) -> u64 {
+    sanitise_register_info(reg, v, false)
 }
 
 /// True if a TLS-base value is acceptable for the arch (x86 canonical).
@@ -202,13 +234,80 @@ pub fn tls_base_valid(v: u64) -> bool {
 pub fn set_hw_tls_base(v: u64) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        let lo = v as u32; let hi = (v >> 32) as u32;
-        core::arch::asm!("wrmsr", in("ecx") 0xc000_0100u32, in("eax") lo, in("edx") hi, options(nomem, nostack));
+        if crate::cpu::fsgsbase_enabled() {
+            // seL4 CONFIG_FSGSBASE_INST: x86_write_fs_base_impl = wrfsbase.
+            core::arch::asm!(".byte 0xf3,0x0f,0xae,0xd0", inout("rax") v => _, options(nomem, nostack, preserves_flags));
+        } else {
+            let lo = v as u32; let hi = (v >> 32) as u32;
+            core::arch::asm!("wrmsr", in("ecx") 0xc000_0100u32, in("eax") lo, in("edx") hi, options(nomem, nostack));
+        }
     }
     #[cfg(target_arch = "aarch64")]
     unsafe { core::arch::asm!("msr tpidr_el0, {}", in(reg) v, options(nomem, nostack)); }
     #[cfg(target_arch = "riscv64")]
     unsafe { core::arch::asm!("mv tp, {}", in(reg) v, options(nomem, nostack)); }
+}
+
+/// Publish the arch's extra GP context register (x86_64 user GS_BASE stored in
+/// IA32_KERNEL_GS_BASE while the kernel runs with the per-CPU GS base;
+/// aarch64 TPIDRRO_EL0; riscv has no extra register).
+pub fn set_hw_extra_gp(v: u64) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let lo = v as u32; let hi = (v >> 32) as u32;
+        core::arch::asm!("wrmsr", in("ecx") 0xc000_0102u32, in("eax") lo, in("edx") hi, options(nomem, nostack));
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe { core::arch::asm!("msr tpidrro_el0, {}", in(reg) v, options(nomem, nostack)); }
+    #[cfg(target_arch = "riscv64")]
+    { let _ = v; }
+}
+
+/// seL4 `arch_c_entry_hook` (x86) / trap-entry TLS save (aarch64) / TP sync
+/// (riscv): capture the GP context registers user mode can change directly
+/// into the current TCB context.
+#[inline]
+pub fn save_user_gp_state(t: &mut crate::sched::Task) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        // On entry swapgs has already run: GS_BASE = per-CPU, KERNEL_GS_BASE =
+        // user GS_BASE. FS_BASE is not swapped.
+        let fs: u64;
+        if crate::cpu::fsgsbase_enabled() {
+            core::arch::asm!(".byte 0xf3,0x0f,0xae,0xc0", out("rax") fs, options(nomem, nostack, preserves_flags));
+        } else {
+            let (lo, hi): (u32, u32);
+            core::arch::asm!("rdmsr", in("ecx") 0xc000_0100u32, out("eax") lo, out("edx") hi, options(nostack));
+            fs = ((hi as u64) << 32) | lo as u64;
+        }
+        let (glo, ghi): (u32, u32);
+        core::arch::asm!("rdmsr", in("ecx") 0xc000_0102u32, out("eax") glo, out("edx") ghi, options(nostack));
+        let gs = ((ghi as u64) << 32) | glo as u64;
+        t.tls_base = fs;
+        t.extra_gp = gs;
+        let c = crate::smp::this_cpu() & (crate::sched::MAX_CORES - 1);
+        crate::percpu::CUR_USER_FS_BASE[c].store(fs, core::sync::atomic::Ordering::Relaxed);
+        crate::percpu::CUR_USER_GS_BASE[c].store(gs, core::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let tls: u64;
+        let tpro: u64;
+        core::arch::asm!("mrs {}, tpidr_el0", out(reg) tls, options(nomem, nostack));
+        core::arch::asm!("mrs {}, tpidrro_el0", out(reg) tpro, options(nomem, nostack));
+        t.tls_base = tls;
+        t.extra_gp = tpro;
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        // The trap vector already saved x4 (tp) in regs[3]; keep TLS_BASE
+        // (seL4 `tp`) in sync with the saved register.
+        use crate::regs;
+        if (regs::TLS_BASE as usize) < t.regs.len() {
+            t.tls_base = t.regs[regs::TLS_BASE as usize];
+        }
+    }
+    let _ = t;
 }
 
 /// seL4 `enableFpu` / `disableFpu` (x86 CR0.TS): when disabled, any FPU

@@ -24,6 +24,7 @@ mod imp {
     pub const GP_REGS: [i32; 2] = [-1, -2];
     pub const TLS_BASE: i32 = -1;
     pub const GS_BASE: i32 = -2;
+    pub const EXTRA_REG: i32 = GS_BASE;
     pub const FAULT_IP: usize = 17;
     pub const SP: usize = 20;
     pub const FLAGS: usize = 19;
@@ -54,6 +55,7 @@ mod imp {
     ];
     pub const TLS_BASE: i32 = -1;
     pub const TPIDRRO: i32 = -3;
+    pub const EXTRA_REG: i32 = TPIDRRO;
     pub const FAULT_IP: usize = 31;
     pub const SP: usize = 33;
     pub const FLAGS: usize = 32;
@@ -83,6 +85,7 @@ mod imp {
         3, // tp
     ];
     pub const TLS_BASE: i32 = 3;
+    pub const EXTRA_REG: i32 = i32::MIN;
     pub const FAULT_IP: usize = 31;
     pub const SP: usize = 1;
     pub const FLAGS: usize = 32;
@@ -94,10 +97,19 @@ mod imp {
 
 pub use imp::*;
 
-/// Read logical context register `i` (frameRegisters ++ gpRegisters) from a
-/// trap frame + task TLS base.
+/// Logical context-register id (as passed to `sanitiseRegister`) for index
+/// `i` in the seL4 UserContext order (frameRegisters ++ gpRegisters).
 #[inline]
-pub fn ctx_get(frame: &[u64], tls_base: u64, i: usize) -> u64 {
+pub fn ctx_reg_id(i: usize) -> i32 {
+    let nf = FRAME_REGS.len();
+    if i < nf { FRAME_REGS[i] as i32 } else { GP_REGS[i - nf] }
+}
+
+/// Read logical context register `i` (frameRegisters ++ gpRegisters) from a
+/// trap frame + task TLS base + arch extra GP register (x86 GS_BASE /
+/// aarch64 TPIDRRO_EL0).
+#[inline]
+pub fn ctx_get(frame: &[u64], tls_base: u64, extra: u64, i: usize) -> u64 {
     let nf = FRAME_REGS.len();
     if i < nf {
         return frame.get(FRAME_REGS[i]).copied().unwrap_or(0);
@@ -105,15 +117,16 @@ pub fn ctx_get(frame: &[u64], tls_base: u64, i: usize) -> u64 {
     let gi = i - nf;
     if gi < GP_REGS.len() {
         let r = GP_REGS[gi];
-        if r >= 0 { return frame.get(r as usize).copied().unwrap_or(0); }
         if r == TLS_BASE { return tls_base; }
+        if r == EXTRA_REG { return extra; }
+        if r >= 0 { return frame.get(r as usize).copied().unwrap_or(0); }
         return 0;
     }
     0
 }
 
 #[inline]
-pub fn ctx_set(frame: &mut [u64], tls_base: &mut u64, i: usize, v: u64) {
+pub fn ctx_set(frame: &mut [u64], tls_base: &mut u64, extra: &mut u64, i: usize, v: u64) {
     let nf = FRAME_REGS.len();
     if i < nf {
         let r = FRAME_REGS[i];
@@ -123,10 +136,14 @@ pub fn ctx_set(frame: &mut [u64], tls_base: &mut u64, i: usize, v: u64) {
     let gi = i - nf;
     if gi < GP_REGS.len() {
         let r = GP_REGS[gi];
-        if r >= 0 {
-            if (r as usize) < frame.len() { frame[r as usize] = v; }
-        } else if r == TLS_BASE {
+        if r == TLS_BASE {
             *tls_base = v;
+            #[cfg(target_arch = "riscv64")]
+            if (r as usize) < frame.len() { frame[r as usize] = v; }
+        } else if r == EXTRA_REG {
+            *extra = v;
+        } else if r >= 0 {
+            if (r as usize) < frame.len() { frame[r as usize] = v; }
         }
     }
 }

@@ -77,6 +77,7 @@ enter_user_iretq:
     // old stack_top in %rdx made glibc call the stack on exit -> #PF issue #24).
     mov rdi, rcx
     mov rdx, rcx
+    swapgs
     iretq
 
     .global enter_user_frame
@@ -107,6 +108,7 @@ enter_user_frame:
     mov rbx, [rsi + 13*8]
     mov rax, [rsi + 14*8]
     mov rsi, [rsi + 10*8]
+    swapgs
     iretq
 
     .global enter_user_frame_regs
@@ -136,6 +138,7 @@ enter_user_frame_regs:
     mov rbx, [rsi + 13*8]
     mov rax, [rsi + 14*8]
     mov rsi, [rsi + 10*8]
+    swapgs
     iretq
 
     .global enter_user_frame_sysret
@@ -164,6 +167,7 @@ enter_user_frame_sysret:
     mov rsi, [rdi + 10*8]
     mov rsp, [rdi + 20*8]   // user RSP
     mov rdi, [rdi + 9*8]
+    swapgs
     sysretq
 
     .global fastpath_restore_sysret
@@ -198,6 +202,7 @@ fastpath_restore_sysret:
     mov rsi, [rdi + 10*8]
     mov rsp, [rdi + 20*8]
     mov rdi, [rdi + 9*8]
+    swapgs
     sysretq
 9:
     // Slow iretq restore: enter_user_frame_regs(rdi=pml4, rsi=frame, rdx=ksp).
@@ -243,6 +248,7 @@ enter_user_frame_fpu:
     mov rbx, [rsi + 13*8]
     mov rax, [rsi + 14*8]
     mov rsi, [rsi + 10*8]
+    swapgs
     iretq
 "#
 );

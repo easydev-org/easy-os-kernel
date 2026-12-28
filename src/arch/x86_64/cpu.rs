@@ -3,6 +3,15 @@
 use core::arch::asm;
 use core::sync::atomic::Ordering;
 
+/// True once CR4.FSGSBASE was enabled on this CPU (seL4 CONFIG_FSGSBASE_INST).
+pub static FSGSBASE_ENABLED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+pub fn fsgsbase_enabled() -> bool {
+    FSGSBASE_ENABLED.load(Ordering::Relaxed)
+}
+
 #[inline]
 pub fn enable_interrupts() {
     unsafe { asm!("sti", options(nomem, nostack)) }
@@ -137,11 +146,16 @@ pub fn enable_fpu() {
         // ring-0 from executing user pages; SMAP (EBX[20]) stops ring-0 from
         // touching user pages without STAC; UMIP (ECX[11]) blocks SGDT/SIDT and
         // friends in ring 3; CR0.WP enforces read-only pages in ring 0.
+        // FSGSBASE (EBX[0]): CR4.FSGSBASE enables user wrfsbase/rdgsbase and
+        // mirrors seL4 CONFIG_FSGSBASE_INST (reference x86_64 config).
+        let fsgsbase_ok;
         {
             let (ebx7, ecx7) = cpuid7_ebx_ecx();
             if ebx7 & (1 << 7) != 0 { cr4 |= 1 << 20; }  // SMEP
             if ebx7 & (1 << 20) != 0 { cr4 |= 1 << 21; } // SMAP
             if ecx7 & (1 << 11) != 0 { cr4 |= 1 << 11; } // UMIP
+            fsgsbase_ok = ebx7 & 1 != 0;
+            if fsgsbase_ok { cr4 |= 1 << 16; }           // FSGSBASE
             cr0 |= 1 << 16; // CR0.WP
             asm!("mov cr0, {}", in(reg) cr0, options(nomem, nostack));
         }
@@ -156,6 +170,7 @@ pub fn enable_fpu() {
             asm!("xsetbv", in("ecx") 0u32, in("eax") lo, in("edx") hi, options(nostack));
         }
         XSAVE_ENABLED.store(xsave_ok, Ordering::Relaxed);
+        FSGSBASE_ENABLED.store(fsgsbase_ok, Ordering::Relaxed);
         // Cache capability results so hot paths never run CPUID (a VM-exit under
         // KVM). PCID is on iff we set CR4.PCIDE above.
         PCID_ENABLED.store(has_pcid(), Ordering::Relaxed);

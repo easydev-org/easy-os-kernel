@@ -123,6 +123,8 @@ pub struct Task {
     pub regs: [u64; crate::arch::TRAP_WORDS],
     pub regs_valid: bool,
     pub tls_base: u64,
+    /// Arch extra GP context register: x86_64 GS_BASE, aarch64 TPIDRRO_EL0.
+    pub extra_gp: u64,
     pub shared_vspace: bool,
     // blocking
     pub blk_kind: u8,
@@ -189,7 +191,7 @@ impl Task {
             fault_cap: crate::cap::EMPTY_CAP,
             timeout_cap: crate::cap::EMPTY_CAP,
             bound_ntfn: 0, tcb_obj: 0, vcpu_obj: 0,
-            regs: [0u64; crate::arch::TRAP_WORDS], regs_valid: false, tls_base: 0,
+            regs: [0u64; crate::arch::TRAP_WORDS], regs_valid: false, tls_base: 0, extra_gp: 0,
             shared_vspace: false,
             blk_kind: BLK_NONE, blk_obj: 0, blk_badge: 0, blk_can_grant: false,
             blk_can_grant_reply: false, blk_is_call: false,
@@ -683,6 +685,10 @@ pub fn save_current_user_context(words: &[u64]) {
     let t = task_mut(tid);
     for i in 0..n { t.regs[i] = words[i]; }
     t.regs_valid = true;
+    // seL4 arch_c_entry_hook: save the arch GP context registers that user
+    // mode can modify directly (x86 FS/GS base with FSGSBASE, aarch64
+    // TPIDR_EL0/TPIDRRO_EL0, riscv TP) into the current TCB context.
+    crate::arch::save_user_gp_state(t);
     // Mirror the saved context into the authoritative TCB object. The TCB
     // object's state region IS the scheduler Task (bound directly), so this
     // only needs to run when the slot is detached from its TCB.
@@ -692,6 +698,14 @@ pub fn save_current_user_context(words: &[u64]) {
     }
     // FPU state is saved lazily when this thread loses FPU ownership
     // (`switch_local_fpu_owner`), matching seL4 lazyFPURestore.
+}
+
+/// Save the arch GP context registers for tid (used by the x86 syscall
+/// entry, which bypasses `save_current_user_context`).
+pub fn save_current_user_gp_state(tid: usize) {
+    if tid == 0 || !valid_tid(tid) { return; }
+    let t = task_mut(tid);
+    crate::arch::save_user_gp_state(t);
 }
 
 /// Set the scheduler action to "choose a new thread" at the next syscall/trap
@@ -731,9 +745,9 @@ fn return_to_user_core(core: usize) -> ! {
                     }
                 }
             }
-            let (cr3, tls_base, fpu_disabled, fptr) = {
+            let (cr3, tls_base, extra_gp, fpu_disabled, fptr) = {
                 let t = task_ref(tid);
-                (t.cr3, t.tls_base, t.fpu_disabled, t.regs.as_ptr())
+                (t.cr3, t.tls_base, t.extra_gp, t.fpu_disabled, t.regs.as_ptr())
             };
             #[cfg(target_arch = "x86_64")]
             {
@@ -770,6 +784,10 @@ fn return_to_user_core(core: usize) -> ! {
                     crate::percpu::CUR_USER_FS_BASE[core].store(tls_base, Ordering::Relaxed);
                     crate::arch::set_hw_tls_base(tls_base);
                 }
+                if crate::percpu::CUR_USER_GS_BASE[core].load(Ordering::Relaxed) != extra_gp {
+                    crate::percpu::CUR_USER_GS_BASE[core].store(extra_gp, Ordering::Relaxed);
+                    crate::arch::set_hw_extra_gp(extra_gp);
+                }
 
                 let ksp = if core == 0 {
                     crate::gdt::kernel_stack_top()
@@ -804,6 +822,7 @@ fn return_to_user_core(core: usize) -> ! {
             {
                 let ksp = crate::arch::aarch64::entry::kernel_stack_top(crate::smp::this_cpu());
                 crate::arch::set_hw_tls_base(tls_base);
+                crate::arch::set_hw_extra_gp(extra_gp);
                 let fpu = if fpu_disabled { FpuArea::init_state() } else { let tcb = task_ref(tid).tcb_obj; if tcb != 0 { crate::object::tcb_fpu(tcb) } else { FpuArea::init_state() } };
                 unsafe { user::enter_user_frame_fpu(cr3, task_ref(tid).regs.as_ptr(), fpu.0.as_ptr(), ksp) }
             }
@@ -1558,7 +1577,7 @@ pub(crate) fn fastpath_can_pick_prio_t(core: usize, tid: usize, t: &Task, cur_pr
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
 fn fastpath_restore_slow(core: usize, next: usize, t: &Task) {
-    let (cr3, tls_base, fpu_disabled) = (t.cr3, t.tls_base, t.fpu_disabled);
+    let (cr3, tls_base, extra_gp, fpu_disabled) = (t.cr3, t.tls_base, t.extra_gp, t.fpu_disabled);
     if cr3 != 0 && CORE[core].cr3_root.load(Ordering::Relaxed) != cr3 {
         let cr3v = crate::paging::cr3_value(cr3, crate::object::vspace_pcid(cr3));
         crate::percpu::CUR_USER_CR3[core].store(cr3v, Ordering::Relaxed);
@@ -1591,6 +1610,10 @@ fn fastpath_restore_slow(core: usize, next: usize, t: &Task) {
         crate::percpu::CUR_USER_FS_BASE[core].store(tls_base, Ordering::Relaxed);
         crate::arch::set_hw_tls_base(tls_base);
     }
+    if crate::percpu::CUR_USER_GS_BASE[core].load(Ordering::Relaxed) != extra_gp {
+        crate::percpu::CUR_USER_GS_BASE[core].store(extra_gp, Ordering::Relaxed);
+        crate::arch::set_hw_extra_gp(extra_gp);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1598,14 +1621,15 @@ fn fastpath_restore_slow(core: usize, next: usize, t: &Task) {
 pub(crate) fn fastpath_restore(next: usize) -> ! {
     let core = crate::smp::this_cpu() & (MAX_CORES - 1);
     let t = task_fast(next);
-    let (cr3, tls_base, fpu_disabled, fptr) = (t.cr3, t.tls_base, t.fpu_disabled, t.regs.as_ptr());
+    let (cr3, tls_base, extra_gp, fpu_disabled, fptr) = (t.cr3, t.tls_base, t.extra_gp, t.fpu_disabled, t.regs.as_ptr());
     // Hot path: same address space and same FS base. seL4 lazyFPURestore
     // toggles CR0.TS inline when switching between an FPU-enabled thread and
     // an fpuDisabled thread (the server half of the benchmark pair); only an
     // actual FPU owner change needs the out-of-line xsave/xrstor path.
     let cr3_ok = cr3 == 0 || CORE[core].cr3_root.load(Ordering::Relaxed) == cr3;
     let fs_ok = crate::percpu::CUR_USER_FS_BASE[core].load(Ordering::Relaxed) == tls_base;
-    if !(cr3_ok && fs_ok) {
+    let gs_ok = crate::percpu::CUR_USER_GS_BASE[core].load(Ordering::Relaxed) == extra_gp;
+    if !(cr3_ok && fs_ok && gs_ok) {
         fastpath_restore_slow(core, next, t);
     }
     let ts = CORE[core].fpu_ts.load(Ordering::Relaxed);

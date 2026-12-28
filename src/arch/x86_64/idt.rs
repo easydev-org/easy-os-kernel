@@ -144,11 +144,12 @@ pub fn init() {
         (*IDT.get()).0[7].set(isr_nm as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
         (*IDT.get()).0[16].set(isr_mf as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
         (*IDT.get()).0[19].set(isr_xm as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
-        // Trap gate (0xEF) so IF stays set on entry: the timer must keep firing
-        // even while a syscall runs (e.g. a task blocks in SYS_SLEEP and the CPU
-        // idles). Preemption only happens on ring3 (checked in the tick handler),
-        // so kernel syscall code is still never preempted.
-        (*IDT.get()).0[0x80].set(isr_syscall as *const () as u64, crate::gdt::KCODE, 0xEF, 0);
+        // Interrupt gate (0x8E): IF is cleared on entry so no timer IRQ can
+        // land between the ring-3 entry and the `swapgs` in isr_common (the
+        // kernel GS base must be installed first). Preemption happens on the
+        // return to ring 3, and idle enables IF explicitly. This matches seL4
+        // running kernel code with interrupts disabled.
+        (*IDT.get()).0[0x80].set(isr_syscall as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
         (*IDT.get()).0[0x20].set(isr_timer as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
         // TLB shootdown IPI (vector 0x30): flush the current space's TLB.
         (*IDT.get()).0[0x30].set(isr_tlb as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
@@ -226,6 +227,12 @@ pub fn reload() {
 pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
     let f = unsafe { &mut *frame };
     let from_user = (f.cs & 3) == 3;
+    if from_user {
+        // Capture FS/GS base right at entry (seL4 arch_c_entry_hook) before
+        // dispatch or any context switch can run.
+        let tid = crate::sched::cur_tid();
+        crate::sched::save_current_user_gp_state(tid);
+    }
     if from_user && f.vector == 0x80 {
         syscall(f);
         crate::sched::finish_user_trap();
@@ -434,6 +441,9 @@ fn words_apply(f: &mut TrapFrame, w: &[u64]) {
 pub extern "C" fn syscall_dispatch_entry() -> ! {
     let tid = crate::sched::cur_tid();
     if tid != 0 {
+        // seL4 arch_c_entry_hook: capture user FS/GS base (with FSGSBASE user
+        // mode can change them directly) before any fastpath switch.
+        crate::sched::save_current_user_gp_state(tid);
         if crate::syscall::fastpath_try(tid) {
             crate::sched::finish_user_trap();
         }

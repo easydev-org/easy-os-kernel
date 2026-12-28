@@ -71,9 +71,11 @@ isr_syscall:
  *   2. build the SAME TrapFrame the int-0x80 path builds, so isr_dispatch is
  *      reused verbatim;
  *   3. return with `sysretq` (RCX->RIP, R11->RFLAGS), restoring user RSP.
- * GS base is permanently the kernel per-CPU area (user never uses GS), so no
- * swapgs is needed. Because `syscall` masks IF via FMASK, the window before we
- * re-enable interrupts is atomic on this core (no timer IRQ mid-entry).
+ * In user mode GS base is the task's user GS base and KERNEL_GS_BASE is the
+ * kernel per-CPU area; swapgs on entry swaps them so %gs: accesses the per-CPU
+ * state, and the user return stubs swapgs back (seL4 SMP scheme). Because
+ * `syscall` masks IF via FMASK, the window before interrupts are enabled is
+ * atomic on this core (no timer IRQ mid-entry).
  *
  * Register save order must match TrapFrame (src/idt.rs):
  *   r15 r14 r13 r12 r11 r10 r9 r8 rbp rdi rsi rdx rcx rbx rax vector error
@@ -83,6 +85,7 @@ isr_syscall:
  */
     .global syscall_entry
 syscall_entry:
+    swapgs              /* GS <- kernel per-CPU area; user GS -> KERNEL_GS_BASE */
     cld                 /* FMASK clears DF on entry; keep kernel DF=0 */
     /* Save user RSP / RDI in GS scratch, then switch to the kernel stack. */
     movq %rsp, %gs:16
@@ -345,6 +348,14 @@ isr_dev5f:
 
 
 isr_common:
+    /* Trap from ring 3: swap to the kernel GS base before touching any
+     * per-CPU state. KERNEL_GS_BASE then holds the user GS base. At isr_common
+     * entry the CPU frame is [vector,error,rip,cs,...], so CS is at 24(%rsp).
+     * Kernel-origin traps (CS RPL=0) keep the kernel GS base. */
+    testq $3, 24(%rsp)
+    jz 1f
+    swapgs
+1:
     cld                 /* kernel code must run with DF=0: a user task may have
                          * set DF (e.g. backward memmove) when the interrupt
                          * hit; the saved RFLAGS on the stack still restores
@@ -368,6 +379,9 @@ isr_common:
     movq %rsp, %rdi     /* arg0 = *mut TrapFrame */
     call isr_dispatch
 
+    /* Restore the user GS base for the iretq path (user traps normally diverge
+     * through finish_user_trap -> user return stubs). After the pops CS is at
+     * 8(%rsp) (past vector,error). */
     popq %r15
     popq %r14
     popq %r13
@@ -384,5 +398,9 @@ isr_common:
     popq %rbx
     popq %rax
 
+    testq $3, 24(%rsp)  /* saved CS (past vector,error,rip) */
+    jz 2f
+    swapgs
+2:
     addq $16, %rsp      /* discard vector + error code */
     iretq

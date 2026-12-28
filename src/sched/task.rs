@@ -479,6 +479,7 @@ pub fn ensure_task_for_tcb(tcb_id: u64) -> Option<usize> {
     }
     t.regs = crate::object::tcb_regs(tcb_id);
     t.tls_base = crate::object::tcb_tls_base(tcb_id);
+    t.extra_gp = crate::object::tcb_extra_gp(tcb_id);
     {
         let (bk, bo, bb, cg, cgr, ic, pr, sr, lb, flt) = crate::object::tcb_blk(tcb_id);
         t.blk_kind = bk; t.blk_obj = bo; t.blk_badge = bb;

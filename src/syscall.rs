@@ -257,8 +257,11 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
                 sched::task_mut(tid).state = sched::ST_RESTART;
                 return scno;
             }
+            let sanitised = crate::arch::sanitise_register_info(regs::TLS_BASE, cptr, false);
             let t = sched::task_mut(tid);
-            t.tls_base = crate::arch::sanitise_register(0, cptr);
+            t.tls_base = sanitised;
+            #[cfg(target_arch = "riscv64")]
+            { let i = regs::TLS_BASE as usize; if i < t.regs.len() { t.regs[i] = sanitised; } }
             sched::set_user_fs_base(t.tls_base);
             return scno;
         }
@@ -1545,16 +1548,16 @@ fn decode_tcb_invocation(
             if n < 1 || n > max { error::set_range_error(1, max as u64); return Err(SE_RANGE_ERROR); }
             if target_tid == tid { return Err(SE_ILLEGAL_OPERATION); }
             if (flags & 1) != 0 && target_tid != 0 { sched::suspend_task(target_tid); }
-            let (src_regs, src_tls) = (object::tcb_regs(tcb_id), object::tcb_tls_base(tcb_id));
+            let (src_regs, src_tls, src_extra) = (object::tcb_regs(tcb_id), object::tcb_tls_base(tcb_id), object::tcb_extra_gp(tcb_id));
             if is_call {
                 let ct = sched::task_mut(tid);
                 for i in 0..n.min(4) {
-                    let v = regs::ctx_get(&src_regs, src_tls, i);
+                    let v = regs::ctx_get(&src_regs, src_tls, src_extra, i);
                     regs::set_mr(&mut ct.regs, i, v);
                 }
                 if ipc_buf::has(ct) {
                     for i in 4..n {
-                        let v = regs::ctx_get(&src_regs, src_tls, i);
+                        let v = regs::ctx_get(&src_regs, src_tls, src_extra, i);
                         ipc_buf::write(ct, IPC_W_MSG + i, v);
                     }
                 }
@@ -1578,12 +1581,18 @@ fn decode_tcb_invocation(
             // tcb_set_regs / tcb_set_tls_base mirror into the bound Task.
             let mut r = object::tcb_regs(tcb_id);
             let mut tls = object::tcb_tls_base(tcb_id);
-            for i in 0..n { regs::ctx_set(&mut r, &mut tls, i, vals[i]); }
-            let nf = regs::FRAME_REGS.len();
+            let mut extra = object::tcb_extra_gp(tcb_id);
+            // seL4 Arch_getSanitiseRegisterInfo(dest): aarch64 allows EL1 SPSR
+            // modes only when the destination has a bound VCPU; x86/riscv false.
+            let arch_info = {
+                #[cfg(target_arch = "aarch64")]
+                { object::tcb_vcpu(tcb_id).is_some() }
+                #[cfg(not(target_arch = "aarch64"))]
+                { false }
+            };
             for i in 0..n {
-                let v = regs::ctx_get(&r, tls, i);
-                let sv = crate::arch::sanitise_register(if i < nf { regs::FRAME_REGS[i] as i32 } else { 0 }, v);
-                regs::ctx_set(&mut r, &mut tls, i, sv);
+                let sv = crate::arch::sanitise_register_info(regs::ctx_reg_id(i), vals[i], arch_info);
+                regs::ctx_set(&mut r, &mut tls, &mut extra, i, sv);
             }
             // seL4 invokeTCB_WriteRegisters: pc = getRestartPC(dest);
             // setNextPC(dest, pc).
@@ -1591,6 +1600,7 @@ fn decode_tcb_invocation(
             set_next_pc(&mut r, pc);
             object::tcb_set_regs(tcb_id, &r);
             object::tcb_set_tls_base(tcb_id, tls);
+            object::tcb_set_extra_gp(tcb_id, extra);
             if target_tid != 0 {
                 let t = sched::task_ref(target_tid);
                 let _ = t;
@@ -1614,7 +1624,7 @@ fn decode_tcb_invocation(
             let transfer_frame = flags & 4 != 0;
             let transfer_integer = flags & 8 != 0;
             if suspend_src && src_tid != 0 { sched::suspend_task(src_tid); }
-            let (src_regs, src_tls) = (object::tcb_regs(src_tcb), object::tcb_tls_base(src_tcb));
+            let (src_regs, src_tls, src_extra) = (object::tcb_regs(src_tcb), object::tcb_tls_base(src_tcb), object::tcb_extra_gp(src_tcb));
             // seL4 invokeTCB_CopyRegisters: transferFrame and transferInteger
             // are independent flags; both ranges are copied when both are set.
             let nf = regs::FRAME_REGS.len();
@@ -1623,24 +1633,33 @@ fn decode_tcb_invocation(
                 if transfer_frame { (0, nf) } else { (0, 0) },
                 if transfer_integer { (nf, ntotal) } else { (nf, nf) },
             ];
+            let arch_info = {
+                #[cfg(target_arch = "aarch64")]
+                { object::tcb_vcpu(tcb_id).is_some() }
+                #[cfg(not(target_arch = "aarch64"))]
+                { false }
+            };
             {
                 let mut r = object::tcb_regs(tcb_id);
                 let mut tls = object::tcb_tls_base(tcb_id);
+                let mut extra = object::tcb_extra_gp(tcb_id);
                 for &(start, end) in ranges.iter() {
                     for i in start..end {
-                        let v = regs::ctx_get(&src_regs, src_tls, i);
-                        let sv = crate::arch::sanitise_register(if i < nf { regs::FRAME_REGS[i] as i32 } else { 0 }, v);
-                        regs::ctx_set(&mut r, &mut tls, i, sv);
+                        let v = regs::ctx_get(&src_regs, src_tls, src_extra, i);
+                        let sv = crate::arch::sanitise_register_info(regs::ctx_reg_id(i), v, arch_info);
+                        regs::ctx_set(&mut r, &mut tls, &mut extra, i, sv);
                     }
                 }
                 let pc = r[regs::FAULT_IP];
                 set_next_pc(&mut r, pc);
                 object::tcb_set_regs(tcb_id, &r);
                 object::tcb_set_tls_base(tcb_id, tls);
+                object::tcb_set_extra_gp(tcb_id, extra);
                 if target_tid != 0 {
                     sched::task_mut(target_tid).regs_valid = true;
                 }
             }
+            if target_tid == tid { sched::request_resched(); }
             if resume_target && target_tid != 0 { sched::resume_task(target_tid); }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, is_call);
@@ -1971,7 +1990,13 @@ fn decode_tcb_invocation(
             // seL4 invokeSetTLSBase: setRegister(thread, TLS_BASE,
             // sanitiseRegister(TLS_BASE, tls_base, archInfo)); if target is the
             // current thread force a reschedule so the new TLS base is loaded.
-            let tls = crate::arch::sanitise_register(regs::TLS_BASE, tls);
+            let arch_info = {
+                #[cfg(target_arch = "aarch64")]
+                { object::tcb_vcpu(tcb_id).is_some() }
+                #[cfg(not(target_arch = "aarch64"))]
+                { false }
+            };
+            let tls = crate::arch::sanitise_register_info(regs::TLS_BASE, tls, arch_info);
             if target_tid != 0 {
                 sched::set_tls_base(target_tid, tls);
                 sched::task_mut(target_tid).regs_valid = true;

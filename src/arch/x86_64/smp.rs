@@ -200,10 +200,10 @@ pub fn send_resched_ipi(core: usize) {
     }
 }
 
-/// Per-CPU syscall fastpath state. GS base points at `PERCPU[core]`; the kernel
-/// keeps GS base permanently on the kernel per-CPU area (user code never uses
-/// GS), so the `syscall` entry needs no `swapgs` — it just reads the fields via
-/// the GS segment.
+/// Per-CPU syscall fastpath state. In kernel mode GS base points at
+/// `PERCPU[core]` and IA32_KERNEL_GS_BASE holds the user GS base; user mode has
+/// the two swapped (seL4 SMP `swapgs` scheme), so every user entry/exit swaps
+/// them and the kernel accesses its fields via the GS segment.
 ///   gs:[0]  core index            (this_cpu() reads this)
 ///   gs:[8]  syscall kernel RSP    (kernel stack top of the running task)
 ///   gs:[16] scratch: user RSP saved by the entry stub
@@ -217,8 +217,14 @@ pub fn set_gs_core(core: usize) {
         (*PERCPU.get())[c][0] = c as u64;
         let slot = (&raw const (*PERCPU.get())[c][0] as *const u64) as u64;
         let (lo, hi) = (slot as u32, (slot >> 32) as u32);
-        core::arch::asm!("mov ax, 0x10", "mov gs, ax", out("ax") _, options(nostack));
+        // Null GS selector (base comes from the MSR, like seL4's x64_install_gdt).
+        core::arch::asm!("xor eax, eax", "mov gs, ax", out("eax") _, options(nostack));
+        // Kernel GS base = per-CPU area; user GS base (swapped in/out with
+        // swapgs on every user entry/exit) lives in IA32_KERNEL_GS_BASE.
         core::arch::asm!("wrmsr", in("ecx") 0xC0000101u32, in("eax") lo, in("edx") hi, options(nostack));
+        core::arch::asm!("wrmsr", in("ecx") 0xC0000102u32, in("eax") 0u32, in("edx") 0u32, options(nostack));
+        crate::percpu::CUR_USER_FS_BASE[c].store(0, Ordering::Relaxed);
+        crate::percpu::CUR_USER_GS_BASE[c].store(0, Ordering::Relaxed);
     }
 }
 
