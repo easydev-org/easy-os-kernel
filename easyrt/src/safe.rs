@@ -584,9 +584,11 @@ unsafe fn collect_safe(info: u64) -> Message {
     Message { label, words, len, badge, cap }
 }
 
-/// An owned Endpoint capability.
+/// An Endpoint capability: owned (deleted on drop) when adopted with
+/// [`Endpoint::from_slot`], borrowed for a startup interface cap when
+/// accessed via [`Endpoint::borrow_slot`].
 pub struct Endpoint {
-    slot: OwnedSlot,
+    slot: SlotKind,
 }
 
 impl Endpoint {
@@ -597,7 +599,24 @@ impl Endpoint {
             return Err(Error::InvalidCapability);
         }
         if !claim_slot(slot) { return Err(Error::DeleteFirst); }
-        Ok(Endpoint { slot: OwnedSlot::new(slot) })
+        Ok(Endpoint { slot: SlotKind::Owned(OwnedSlot::new(slot)) })
+    }
+
+    /// Borrow an endpoint cap at `slot` without taking ownership (the cap is
+    /// not deleted on drop). Used when several typed clients share one
+    /// startup interface capability.
+    pub fn borrow_slot(slot: u64) -> Result<Endpoint> {
+        if slot == 0 || unsafe { debug_cap_identify(slot) } != 4 {
+            return Err(Error::InvalidCapability);
+        }
+        Ok(Endpoint { slot: SlotKind::Borrowed(BorrowedSlot(slot)) })
+    }
+
+    fn raw(&self) -> u64 {
+        match &self.slot {
+            SlotKind::Owned(s) => s.raw(),
+            SlotKind::Borrowed(s) => s.0,
+        }
     }
 
     /// Call the endpoint with `label` and `words`; blocks until a reply
@@ -608,7 +627,7 @@ impl Endpoint {
         let info = mi_new(label, 0, 0, n as u64);
         unsafe {
             ipc_set_receive_slot(SELF_CNODE, RECV_SLOT, ROOT_DEPTH as u64);
-            let out = call(self.slot.raw(), info, &words[..n], &[]);
+            let out = call(self.raw(), info, &words[..n], &[]);
             collect_safe(out)
         }
     }
@@ -617,14 +636,14 @@ impl Endpoint {
     pub fn send(&self, label: u64, words: &[u64]) {
         let n = words.len().min(16);
         let info = mi_new(label, 0, 0, n as u64);
-        unsafe { send(self.slot.raw(), info, &words[..n], &[]); }
+        unsafe { send(self.raw(), info, &words[..n], &[]); }
     }
 
     /// Blocking receive with `reply` as the per-request reply object.
     pub fn recv(&self, reply: &Reply) -> Message {
         unsafe {
             ipc_set_receive_slot(SELF_CNODE, RECV_SLOT, ROOT_DEPTH as u64);
-            let info = recv(self.slot.raw(), reply.slot.raw());
+            let info = recv(self.raw(), reply.slot.raw());
             collect_safe(info)
         }
     }
