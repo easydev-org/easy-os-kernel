@@ -227,18 +227,17 @@ pub fn reload() {
 pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
     let f = unsafe { &mut *frame };
     let from_user = (f.cs & 3) == 3;
-    if from_user {
+    if from_user && f.vector == 0x80 {
         // Capture FS/GS base right at entry (seL4 arch_c_entry_hook) before
         // dispatch or any context switch can run.
         let tid = crate::sched::cur_tid();
         crate::sched::save_current_user_gp_state(tid);
-    }
-    if from_user && f.vector == 0x80 {
         syscall(f);
         crate::sched::finish_user_trap();
     }
     if from_user {
         let w = trapwords(f);
+        // save_current_user_context also captures the GP context registers.
         crate::sched::save_current_user_context(&w);
     }
     isr_dispatch_inner(f);

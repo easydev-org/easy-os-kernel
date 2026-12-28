@@ -254,16 +254,11 @@ pub fn set_hw_tls_base(v: u64) {
 pub fn set_hw_extra_gp(v: u64) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        if crate::cpu::fsgsbase_enabled() {
-            // User GS lives in KERNEL_GS_BASE in kernel mode: swap GS to the
-            // user slot, write it directly, swap back. All callers run with
-            // IF=0 (syscall/trap return paths).
-            core::arch::asm!("swapgs", "wrgsbase {}", "swapgs", in(reg) v,
-                              options(nostack, preserves_flags));
-        } else {
-            let lo = v as u32; let hi = (v >> 32) as u32;
-            core::arch::asm!("wrmsr", in("ecx") 0xc000_0102u32, in("eax") lo, in("edx") hi, options(nomem, nostack));
-        }
+        // In kernel mode the user GS base lives in IA32_KERNEL_GS_BASE (the
+        // per-CPU kernel base is in GS_BASE). Writing it with one wrmsr avoids
+        // a swapgs round-trip; the next user return swaps it into GS_BASE.
+        let lo = v as u32; let hi = (v >> 32) as u32;
+        core::arch::asm!("wrmsr", in("ecx") 0xc000_0102u32, in("eax") lo, in("edx") hi, options(nomem, nostack));
     }
     #[cfg(target_arch = "aarch64")]
     unsafe { core::arch::asm!("msr tpidrro_el0, {}", in(reg) v, options(nomem, nostack)); }
@@ -293,15 +288,11 @@ pub fn save_user_gp_state(t: &mut crate::sched::Task) {
             core::arch::asm!("rdmsr", in("ecx") 0xc000_0100u32, out("eax") lo, out("edx") hi, options(nostack));
             fs = ((hi as u64) << 32) | lo as u64;
         }
-        let gs: u64;
-        if crate::cpu::fsgsbase_enabled() {
-            core::arch::asm!("swapgs", "rdgsbase {}", "swapgs", out(reg) gs,
-                              options(nomem, nostack, preserves_flags));
-        } else {
-            let (glo, ghi): (u32, u32);
-            core::arch::asm!("rdmsr", in("ecx") 0xc000_0102u32, out("eax") glo, out("edx") ghi, options(nostack));
-            gs = ((ghi as u64) << 32) | glo as u64;
-        }
+        // The user GS base is in IA32_KERNEL_GS_BASE while in the kernel (SMP
+        // swapgs scheme); one rdmsr reads it directly with no swapgs pair.
+        let (glo, ghi): (u32, u32);
+        core::arch::asm!("rdmsr", in("ecx") 0xc000_0102u32, out("eax") glo, out("edx") ghi, options(nostack));
+        let gs = ((ghi as u64) << 32) | glo as u64;
         t.tls_base = fs;
         t.extra_gp = gs;
         let c = crate::smp::this_cpu() & (crate::sched::MAX_CORES - 1);
