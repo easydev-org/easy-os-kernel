@@ -836,10 +836,13 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
             t.queued_recv_ep = ep_id;
         } else {
             let t = task_mut(thread);
+            // seL4 doNBRecvFailedTransfer: a non-blocking receive with nothing
+            // pending reports badge 0 and a zero-length MessageInfo.
             t.last_badge = 0;
             regs::set(&mut t.regs, regs::BADGE_REG, 0);
-            // A non-blocking receive with nothing pending leaves the thread
-            // Runnable: keep it enqueued so the scheduler does not strand it.
+            regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 0));
+            // Leave the thread Runnable: keep it enqueued so the scheduler
+            // does not strand it.
             if t.state == ST_RUNNABLE || t.state == ST_RESTART {
                 t.state = ST_RUNNABLE;
                 rq_enqueue_locked(thread);
