@@ -26,17 +26,20 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
-      - name: Checkout baseline kernel
+      - name: Checkout kernel history (full, so any revision can be built)
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.base_ref || 'f79746a3' }}
-          path: base-src
+          fetch-depth: 0
 
-      - name: Checkout candidate kernel
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.inputs.cand_ref || 'main' }}
-          path: cand-src
+      - name: Materialize baseline + candidate revisions as worktrees
+        run: |
+          set -euo pipefail
+          BASE="${{ github.event.inputs.base_ref || 'f79746a3' }}"
+          CAND="${{ github.event.inputs.cand_ref || 'main' }}"
+          git rev-parse --verify "$BASE^{commit}"
+          git rev-parse --verify "$CAND^{commit}"
+          git worktree add --detach base-src "$BASE"
+          git worktree add --detach cand-src "$CAND"
 
       - name: Install Rust bare-metal target
         run: |
