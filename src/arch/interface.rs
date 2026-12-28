@@ -273,34 +273,22 @@ pub fn set_hw_extra_gp(v: u64) {
 pub fn save_user_gp_state(t: &mut crate::sched::Task) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
+        // With CR4.FSGSBASE off user mode cannot change FS/GS base
+        // (wrfsbase/rdgsbase #UD), so the kernel cache stays authoritative on
+        // this path and the entry read is skipped (seL4 CONFIG_FSGSBASE_MSR
+        // mode caches instead of reading back; reading MSRs on every syscall
+        // is also a KVM VM-exit where the hypervisor does not virtualise them).
+        if !crate::cpu::fsgsbase_enabled() { return; }
         // On entry swapgs has already run: GS_BASE = per-CPU, KERNEL_GS_BASE =
-        // user GS_BASE. FS_BASE is not swapped. With CR4.FSGSBASE enabled use
-        // the fast register instructions (seL4 CONFIG_FSGSBASE_INST); the user
-        // GS read is bracketed by swapgs because SMP keeps it in
-        // KERNEL_GS_BASE while in the kernel. MSR rdmsr on these registers is
-        // a VM exit on the KVM benchmark runners, so it stays the fallback for
-        // CPUs without FSGSBASE. Trap entry runs with IF=0.
+        // user GS_BASE. FS_BASE is not swapped. Read FS with rdfsbase (seL4
+        // CONFIG_FSGSBASE_INST) and the user GS with rdgsbase under a swapgs
+        // pair; reading KERNEL_GS_BASE via rdmsr is slower on the KVM
+        // benchmark runners. Trap entry runs with IF=0.
         let fs: u64;
-        if crate::cpu::fsgsbase_enabled() {
-            core::arch::asm!("rdfsbase {}", out(reg) fs, options(nomem, nostack, preserves_flags));
-        } else {
-            let (lo, hi): (u32, u32);
-            core::arch::asm!("rdmsr", in("ecx") 0xc000_0100u32, out("eax") lo, out("edx") hi, options(nostack));
-            fs = ((hi as u64) << 32) | lo as u64;
-        }
-        // User GS lives in KERNEL_GS_BASE while in the kernel (SMP swapgs
-        // scheme). With CR4.FSGSBASE, read it with rdgsbase under a swapgs
-        // pair (a guest rdmsr is an expensive VM exit on the KVM benchmark
-        // runners); rdmsr stays the fallback without FSGSBASE.
+        core::arch::asm!("rdfsbase {}", out(reg) fs, options(nomem, nostack, preserves_flags));
         let gs: u64;
-        if crate::cpu::fsgsbase_enabled() {
-            core::arch::asm!("swapgs", "rdgsbase {}", "swapgs", out(reg) gs,
-                              options(nomem, nostack, preserves_flags));
-        } else {
-            let (glo, ghi): (u32, u32);
-            core::arch::asm!("rdmsr", in("ecx") 0xc000_0102u32, out("eax") glo, out("edx") ghi, options(nostack));
-            gs = ((ghi as u64) << 32) | glo as u64;
-        }
+        core::arch::asm!("swapgs", "rdgsbase {}", "swapgs", out(reg) gs,
+                          options(nomem, nostack, preserves_flags));
         t.tls_base = fs;
         t.extra_gp = gs;
         let c = crate::smp::this_cpu() & (crate::sched::MAX_CORES - 1);
