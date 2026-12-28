@@ -88,8 +88,8 @@ if [ -f "$SEL4_K" ] && [ -f "$SEL4_I" ]; then
   while IFS=$'\t' read -r fn same mean; do
     [ -n "${fn:-}" ] || continue
     say "  seL4 $fn (same_vspace=$same): Mean=$mean cycles/op"
-    if [ "$same" = "true" ] && [ "$fn" = "seL4_Call" ]; then SEL4_CALL=$mean; fi
-    if [ "$same" = "true" ] && [ "$fn" = "seL4_ReplyRecv" ]; then SEL4_RR=$mean; fi
+    if [ "$same" = "True" ] && [ "$fn" = "seL4_Call" ] && [ "$SEL4_CALL" = "NA" ]; then SEL4_CALL=$mean; fi
+    if [ "$same" = "True" ] && [ "$fn" = "seL4_ReplyRecv" ] && [ "$SEL4_RR" = "NA" ]; then SEL4_RR=$mean; fi
   done <<< "$parsed"
 else
   say "  (bench/sel4 prebuilt not present; skipping)"
@@ -109,8 +109,8 @@ if [ -f "$SEL4_MCS_K" ] && [ -f "$SEL4_MCS_I" ]; then
   while IFS=$'\t' read -r fn same mean; do
     [ -n "${fn:-}" ] || continue
     say "  seL4-MCS $fn (same_vspace=$same): Mean=$mean cycles/op"
-    if [ "$same" = "true" ] && [ "$fn" = "seL4_Call" ]; then SEL4MCS_CALL=$mean; fi
-    if [ "$same" = "true" ] && [ "$fn" = "seL4_ReplyRecv" ]; then SEL4MCS_RR=$mean; fi
+    if [ "$same" = "True" ] && [ "$fn" = "seL4_Call" ] && [ "$SEL4MCS_CALL" = "NA" ]; then SEL4MCS_CALL=$mean; fi
+    if [ "$same" = "True" ] && [ "$fn" = "seL4_ReplyRecv" ] && [ "$SEL4MCS_RR" = "NA" ]; then SEL4MCS_RR=$mean; fi
   done <<< "$parsed"
 else
   say "  (bench/sel4mcs prebuilt not present; skipping)"
