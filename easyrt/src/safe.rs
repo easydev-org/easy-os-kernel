@@ -210,7 +210,21 @@ impl Untyped {
     /// Carve a new TCB.
     pub fn retype_tcb(&self) -> Result<Tcb> {
         let slot = self.retype_raw(OT_TCB, 0)?;
-        Ok(Tcb { slot: OwnedSlot::new(slot) })
+        Ok(Tcb { slot: SlotKind::Owned(OwnedSlot::new(slot)) })
+    }
+
+    /// Carve a new CNode with `1 << radix_bits` slots.
+    pub fn retype_cnode(&self, radix_bits: u8) -> Result<CNode> {
+        if radix_bits == 0 || radix_bits > 20 { return Err(Error::InvalidArgument); }
+        let slot = self.retype_raw(OT_CAP_TABLE, radix_bits as u64)?;
+        Ok(CNode { slot: SlotKind::Owned(OwnedSlot::new(slot)), radix: radix_bits })
+    }
+
+    /// Carve a new SchedContext (`size_bits` bytes; minimum 7 = 128 B).
+    pub fn retype_sched_context(&self, size_bits: u8) -> Result<SchedContext> {
+        if size_bits < crate::MIN_SCHED_CONTEXT_BITS as u8 { return Err(Error::RangeError); }
+        let slot = self.retype_raw(OT_SCHED_CONTEXT, size_bits as u64)?;
+        Ok(SchedContext { slot: OwnedSlot::new(slot) })
     }
 
     /// Carve a new VSpace root and assign it an ASID from the initial pool.
@@ -343,11 +357,116 @@ impl MappedFrame {
     pub fn bytes_mut(&mut self) -> &mut [u8] {
         unsafe { core::slice::from_raw_parts_mut(self.va as *mut u8, self.len) }
     }
+
+    /// Borrow the underlying Frame capability (e.g. to pass it to
+    /// [`Tcb::configure`] as the IPC buffer frame).
+    pub fn frame_cap(&self) -> &Frame { &self.frame }
 }
 
 impl Drop for MappedFrame {
     fn drop(&mut self) {
         unsafe { let _ = frame_unmap(self.frame.slot.raw()); }
+    }
+}
+
+/// A safely mapped MMIO (device register) window: volatile 8/16/32/64-bit
+/// register accesses with bounds checks, no raw pointers in caller code.
+pub struct Mmio {
+    map: MappedFrame,
+}
+
+impl Mmio {
+    /// Take over an existing mapping as an MMIO window (the frame should be a
+    /// device frame mapped with device attributes).
+    pub fn from_mapped(map: MappedFrame) -> Mmio {
+        Mmio { map }
+    }
+
+    /// Map a device Frame at `vaddr` (device frames are mapped with device
+    /// attributes by the kernel) and wrap it as an MMIO window.
+    pub fn map(frame: Frame, vaddr: u64, rights: Rights, pt_untyped: &Untyped) -> Result<Mmio> {
+        Ok(Mmio { map: frame.map_self(vaddr, rights, pt_untyped)? })
+    }
+
+    pub fn len(&self) -> usize { self.map.len() }
+    pub fn va(&self) -> u64 { self.map.va() }
+
+    #[inline]
+    fn check(&self, off: usize, size: usize) -> Result<()> {
+        if off.checked_add(size).map(|e| e <= self.map.len()).unwrap_or(false) {
+            Ok(())
+        } else {
+            Err(Error::InvalidArgument)
+        }
+    }
+
+    pub fn read8(&self, off: usize) -> Result<u8> {
+        self.check(off, 1)?;
+        Ok(unsafe { core::ptr::read_volatile((self.map.va() + off as u64) as *const u8) })
+    }
+    pub fn read16(&self, off: usize) -> Result<u16> {
+        self.check(off, 2)?;
+        if off & 1 != 0 { return Err(Error::AlignmentError); }
+        Ok(unsafe { core::ptr::read_volatile((self.map.va() + off as u64) as *const u16) })
+    }
+    pub fn read32(&self, off: usize) -> Result<u32> {
+        self.check(off, 4)?;
+        if off & 3 != 0 { return Err(Error::AlignmentError); }
+        Ok(unsafe { core::ptr::read_volatile((self.map.va() + off as u64) as *const u32) })
+    }
+    pub fn read64(&self, off: usize) -> Result<u64> {
+        self.check(off, 8)?;
+        if off & 7 != 0 { return Err(Error::AlignmentError); }
+        Ok(unsafe { core::ptr::read_volatile((self.map.va() + off as u64) as *const u64) })
+    }
+    pub fn write8(&self, off: usize, v: u8) -> Result<()> {
+        self.check(off, 1)?;
+        unsafe { core::ptr::write_volatile((self.map.va() + off as u64) as *mut u8, v) };
+        Ok(())
+    }
+    pub fn write16(&self, off: usize, v: u16) -> Result<()> {
+        self.check(off, 2)?;
+        if off & 1 != 0 { return Err(Error::AlignmentError); }
+        unsafe { core::ptr::write_volatile((self.map.va() + off as u64) as *mut u16, v) };
+        Ok(())
+    }
+    pub fn write32(&self, off: usize, v: u32) -> Result<()> {
+        self.check(off, 4)?;
+        if off & 3 != 0 { return Err(Error::AlignmentError); }
+        unsafe { core::ptr::write_volatile((self.map.va() + off as u64) as *mut u32, v) };
+        Ok(())
+    }
+    pub fn write64(&self, off: usize, v: u64) -> Result<()> {
+        self.check(off, 8)?;
+        if off & 7 != 0 { return Err(Error::AlignmentError); }
+        unsafe { core::ptr::write_volatile((self.map.va() + off as u64) as *mut u64, v) };
+        Ok(())
+    }
+}
+
+/// A DMA-capable buffer: a mapped frame plus its physical address (the device
+/// side of the mapping). The mapping stays valid until drop (Page_Unmap).
+pub struct Dma {
+    map: MappedFrame,
+    phys: u64,
+}
+
+impl Dma {
+    /// Map `frame` at `vaddr` and record its physical address.
+    pub fn new(frame: Frame, vaddr: u64, rights: Rights, pt_untyped: &Untyped) -> Result<Dma> {
+        let phys = frame.phys_addr()?;
+        let map = frame.map_self(vaddr, rights, pt_untyped)?;
+        Ok(Dma { map, phys })
+    }
+
+    pub fn phys(&self) -> u64 { self.phys }
+    pub fn va(&self) -> u64 { self.map.va() }
+    pub fn len(&self) -> usize { self.map.len() }
+    pub fn as_slice(&self) -> &[u8] { self.map.bytes() }
+    pub fn as_mut_slice(&mut self) -> &mut [u8] { self.map.bytes_mut() }
+    /// Physical address of byte offset `off` inside this DMA buffer.
+    pub fn phys_at(&self, off: usize) -> Result<u64> {
+        if off < self.len() { Ok(self.phys + off as u64) } else { Err(Error::InvalidArgument) }
     }
 }
 
@@ -378,7 +497,7 @@ impl VSpace {
         Ok(VSpace { slot: SlotKind::Owned(OwnedSlot::new(slot)) })
     }
 
-    fn raw(&self) -> u64 {
+    pub(crate) fn raw(&self) -> u64 {
         match &self.slot {
             SlotKind::Owned(s) => s.raw(),
             SlotKind::Borrowed(s) => s.0,
@@ -401,6 +520,11 @@ impl Rights {
     pub const READ_WRITE: Rights = Rights(CAP_READ | CAP_WRITE);
 
     pub const fn word(self) -> u64 { self.0 }
+}
+
+impl Rights {
+    /// All capability rights (read/write/grant/grant-reply).
+    pub const ALL: Rights = Rights(CAP_ALL_RIGHTS);
 }
 
 // ---------------------------------------------------------------------------
@@ -585,9 +709,11 @@ impl Notification {
     }
 }
 
-/// An owned TCB capability.
+/// A TCB capability: owned when created via [`Untyped::retype_tcb`], borrowed
+/// for the calling task's own TCB ([`Tcb::self_tcb`], used as the authority
+/// for `TCB_SetSchedParams`).
 pub struct Tcb {
-    slot: OwnedSlot,
+    slot: SlotKind,
 }
 
 impl Tcb {
@@ -597,26 +723,421 @@ impl Tcb {
             return Err(Error::InvalidCapability);
         }
         if !claim_slot(slot) { return Err(Error::DeleteFirst); }
-        Ok(Tcb { slot: OwnedSlot::new(slot) })
+        Ok(Tcb { slot: SlotKind::Owned(OwnedSlot::new(slot)) })
+    }
+
+    /// The calling task's own TCB capability (borrowed; not deleted on drop).
+    pub fn self_tcb() -> Tcb {
+        Tcb { slot: SlotKind::Borrowed(BorrowedSlot(SELF_TCB)) }
+    }
+
+    pub(crate) fn raw(&self) -> u64 {
+        match &self.slot {
+            SlotKind::Owned(s) => s.raw(),
+            SlotKind::Borrowed(s) => s.0,
+        }
     }
 
     /// Suspend the thread.
     pub fn suspend(&self) -> Result<()> {
-        unsafe { tcb_suspend(self.slot.raw()) }
+        unsafe { tcb_suspend(self.raw()) }
     }
     /// Resume the thread.
     pub fn resume(&self) -> Result<()> {
-        unsafe { tcb_resume(self.slot.raw()) }
+        unsafe { tcb_resume(self.raw()) }
     }
     /// Set the thread's TLS base.
     pub fn set_tls_base(&self, base: u64) -> Result<()> {
-        unsafe { tcb_set_tls_base(self.slot.raw(), base) }
+        unsafe { tcb_set_tls_base(self.raw(), base) }
     }
+
+    /// Configure the thread's CSpace, VSpace and IPC buffer.
+    /// `cspace_data` is the CNode guard encoding `(guard << 6) | guard_size`
+    /// (0 to use the CNode cap's own guard).
+    pub fn configure(&self, cspace: &CNode, cspace_data: u64, vspace: &VSpace,
+                     ipc_buffer_va: u64, ipc_frame: &Frame) -> Result<()> {
+        unsafe {
+            tcb_configure(self.raw(), cspace.raw(), cspace_data, vspace.raw(), 0,
+                          ipc_buffer_va, ipc_frame.slot.raw())
+        }
+    }
+
+    /// Set MCPriority, priority, SchedContext and fault endpoint using
+    /// `authority` (normally [`Tcb::self_tcb`]) as the authority cap.
+    pub fn set_sched_params(&self, authority: &Tcb, mcp: u64, priority: u64,
+                            sc: &SchedContext) -> Result<()> {
+        unsafe { tcb_set_sched_params(self.raw(), authority.raw(), mcp, priority, sc.slot.raw(), 0) }
+    }
+
+    /// Set the thread's initial user context: program counter `entry`, stack
+    /// pointer `stack`, and the arch default user flags (IF set on x86_64).
+    pub fn set_entry(&self, entry: u64, stack: u64) -> Result<()> {
+        #[cfg(target_arch = "riscv64")]
+        let regs: &[u64] = &[entry, 0, stack, 0];
+        #[cfg(target_arch = "x86_64")]
+        let regs: &[u64] = &[entry, stack, 0x202];
+        #[cfg(target_arch = "aarch64")]
+        let regs: &[u64] = &[entry, stack, 0];
+        unsafe { tcb_write_registers(self.raw(), false, regs.len() as u64, regs) }
+    }
+}
+
+/// An owned CNode capability (a child CSpace).
+pub struct CNode {
+    slot: SlotKind,
+    radix: u8,
+}
+
+impl CNode {
+    /// Take ownership of a CNode cap already present in this task's CSpace.
+    pub fn from_slot(slot: u64, radix_bits: u8) -> Result<CNode> {
+        if slot == 0 || unsafe { debug_cap_identify(slot) } != 10 {
+            return Err(Error::InvalidCapability);
+        }
+        if !claim_slot(slot) { return Err(Error::DeleteFirst); }
+        Ok(CNode { slot: SlotKind::Owned(OwnedSlot::new(slot)), radix: radix_bits })
+    }
+
+    pub(crate) fn raw(&self) -> u64 {
+        match &self.slot {
+            SlotKind::Owned(s) => s.raw(),
+            SlotKind::Borrowed(s) => s.0,
+        }
+    }
+
+    pub fn radix_bits(&self) -> u8 { self.radix }
+
+    /// Guard encoding for a root CNode of this radix: guard_size = 64 - radix,
+    /// guard = 0, so 64-bit CPtrs resolve directly to slots.
+    pub fn root_guard_data(&self) -> u64 { (64u64 - self.radix as u64) & 0x3f }
+
+    /// Mint a guarded capability to this CNode into a fresh slot of the
+    /// calling task's root CNode (with `rights`). The returned CNode owns the
+    /// new slot (deleted on drop).
+    pub fn mint_view(&self, rights: Rights, guard_data: u64) -> Result<CNode> {
+        let dest_slot = alloc_slot().ok_or(Error::NotEnoughMemory)?;
+        match unsafe {
+            cnode_mint(dest_slot, ROOT_DEPTH as u64, SELF_CNODE, self.raw(),
+                       ROOT_DEPTH as u64, rights.word(), guard_data, SELF_CNODE)
+        } {
+            Ok(()) => Ok(CNode { slot: SlotKind::Owned(OwnedSlot::new(dest_slot)), radix: self.radix }),
+            Err(e) => { unclaim_slot(dest_slot); Err(e) }
+        }
+    }
+}
+
+/// An owned SchedContext capability.
+pub struct SchedContext {
+    slot: OwnedSlot,
+}
+
+impl SchedContext {
+    /// Take ownership of a SchedContext cap already present in this task's CSpace.
+    pub fn from_slot(slot: u64) -> Result<SchedContext> {
+        if slot == 0 || unsafe { debug_cap_identify(slot) } != 22 {
+            return Err(Error::InvalidCapability);
+        }
+        if !claim_slot(slot) { return Err(Error::DeleteFirst); }
+        Ok(SchedContext { slot: OwnedSlot::new(slot) })
+    }
+
+    /// Configure a round-robin schedule: budget == period in microseconds.
+    pub fn configure_round_robin(&self, ctrl: &SchedControl, budget_us: u64, period_us: u64) -> Result<()> {
+        if budget_us == 0 || period_us == 0 || budget_us > period_us { return Err(Error::RangeError); }
+        unsafe {
+            sched_control_configure_flags(ctrl.slot.0, self.slot.raw(), budget_us, period_us, 0, 0, 0)
+        }
+    }
+
+    /// Configure a sporadic schedule with an explicit budget/period (us).
+    pub fn configure(&self, ctrl: &SchedControl, budget_us: u64, period_us: u64,
+                     extra_refills: u64, flags: u64) -> Result<()> {
+        unsafe {
+            sched_control_configure_flags(ctrl.slot.0, self.slot.raw(), budget_us, period_us,
+                                          extra_refills, 0, flags)
+        }
+    }
+}
+
+/// A borrowed SchedControl capability (used to configure SchedContexts).
+pub struct SchedControl {
+    slot: BorrowedSlot,
+}
+
+impl SchedControl {
+    /// Take the SchedControl capability from the task's BootInfo
+    /// (`BI_SCHEDCONTROL`, installed by init at a fixed slot).
+    pub fn from_bootinfo() -> Result<SchedControl> {
+        let slot = unsafe { crate::bi(crate::BI_SCHEDCONTROL) };
+        if slot == 0 || unsafe { debug_cap_identify(slot) } != 24 {
+            return Err(Error::InvalidCapability);
+        }
+        Ok(SchedControl { slot: BorrowedSlot(slot) })
+    }
+
+    /// Wrap a SchedControl cap already present at `slot`.
+    pub fn from_slot(slot: u64) -> Result<SchedControl> {
+        if slot == 0 || unsafe { debug_cap_identify(slot) } != 24 {
+            return Err(Error::InvalidCapability);
+        }
+        Ok(SchedControl { slot: BorrowedSlot(slot) })
+    }
+}
+
+/// A capability that can issue IRQ handler capabilities (the initial
+/// `IRQControl` capability, slot 4).
+pub struct IrqControl {
+    slot: u64,
+}
+
+impl IrqControl {
+    /// The calling task's IRQControl capability (if granted at the seL4
+    /// initial slot).
+    pub fn new() -> IrqControl { IrqControl { slot: IRQCONTROL_SLOT } }
+
+    /// x86 `IRQControl_GetIOAPIC`: issue a handler for an IOAPIC pin.
+    /// `irq` is relative to the user IRQ base (vector = irq + 0x28).
+    #[cfg(target_arch = "x86_64")]
+    pub fn issue_ioapic(&self, ioapic: u64, pin: u64, level: u64, polarity: u64,
+                        irq: u64) -> Result<IrqHandler> {
+        let slot = alloc_slot().ok_or(Error::NotEnoughMemory)?;
+        match unsafe {
+            irq_control_get_ioapic(slot, ROOT_DEPTH as u64, ioapic, pin, level, polarity,
+                                   irq, SELF_CNODE)
+        } {
+            Ok(()) => Ok(IrqHandler { slot: OwnedSlot::new(slot) }),
+            Err(e) => { unclaim_slot(slot); Err(e) }
+        }
+    }
+
+    /// x86 `IRQControl_GetMSI`: issue a handler for an MSI vector.
+    #[cfg(target_arch = "x86_64")]
+    pub fn issue_msi(&self, pci_bus: u64, pci_dev: u64, pci_func: u64, handle: u64,
+                     irq: u64) -> Result<IrqHandler> {
+        let slot = alloc_slot().ok_or(Error::NotEnoughMemory)?;
+        match unsafe {
+            irq_control_get_msi(slot, ROOT_DEPTH as u64, pci_bus, pci_dev, pci_func,
+                                handle, irq, SELF_CNODE)
+        } {
+            Ok(()) => Ok(IrqHandler { slot: OwnedSlot::new(slot) }),
+            Err(e) => { unclaim_slot(slot); Err(e) },
+        }
+    }
+
+    /// ARM `IRQIssueIRQHandlerTrigger`: issue a handler for `irq`.
+    #[cfg(target_arch = "aarch64")]
+    pub fn issue_trigger(&self, irq: u64, trigger: bool) -> Result<IrqHandler> {
+        let slot = alloc_slot().ok_or(Error::NotEnoughMemory)?;
+        let label = arch_labels::INV_ARMIRQISSUEIRQHANDLERTRIGGER;
+        let args = [irq, trigger as u64, slot, ROOT_DEPTH as u64];
+        match unsafe { invoke(self.slot, label, &args, &[SELF_CNODE]) } {
+            Ok(()) => Ok(IrqHandler { slot: OwnedSlot::new(slot) }),
+            Err(e) => { unclaim_slot(slot); Err(e) },
+        }
+    }
+
+    /// RISC-V `IRQIssueIRQHandlerTrigger`: issue a handler for `irq`.
+    #[cfg(target_arch = "riscv64")]
+    pub fn issue_trigger(&self, irq: u64, trigger: bool) -> Result<IrqHandler> {
+        let slot = alloc_slot().ok_or(Error::NotEnoughMemory)?;
+        let label = arch_labels::INV_RISCVIRQISSUEIRQHANDLERTRIGGER;
+        let args = [irq, trigger as u64, slot, ROOT_DEPTH as u64];
+        match unsafe { invoke(self.slot, label, &args, &[SELF_CNODE]) } {
+            Ok(()) => Ok(IrqHandler { slot: OwnedSlot::new(slot) }),
+            Err(e) => { unclaim_slot(slot); Err(e) },
+        }
+    }
+}
+
+/// An owned IRQ handler capability: binds an IRQ line to a Notification and
+/// acknowledges it from user space.
+pub struct IrqHandler {
+    slot: OwnedSlot,
+}
+
+impl IrqHandler {
+    /// Take ownership of an IRQ handler cap already present in this task's CSpace.
+    pub fn from_slot(slot: u64) -> Result<IrqHandler> {
+        if slot == 0 || unsafe { debug_cap_identify(slot) } != 16 {
+            return Err(Error::InvalidCapability);
+        }
+        if !claim_slot(slot) { return Err(Error::DeleteFirst); }
+        Ok(IrqHandler { slot: OwnedSlot::new(slot) })
+    }
+
+    /// Bind the IRQ to `notification` (delivered as a notification signal).
+    pub fn bind_notification(&self, notification: &Notification) -> Result<()> {
+        unsafe { irq_handler_set_notification(self.slot.raw(), notification.slot.raw()) }
+    }
+
+    /// Clear the notification binding (mask the line).
+    pub fn clear(&self) -> Result<()> {
+        unsafe { irq_handler_clear(self.slot.raw()) }
+    }
+
+    /// Acknowledge the IRQ (unmask the line for the next delivery).
+    pub fn ack(&self) -> Result<()> {
+        unsafe { irq_handler_ack(self.slot.raw()) }
+    }
+}
+
+/// Builder for a child thread/process using seL4's object model: allocates a
+/// CNode, TCB and SchedContext from an `Untyped`, maps an IPC buffer and stack,
+/// configures the thread and starts it in the caller's VSpace (or a supplied
+/// one). All operations are safe; the resulting [`Process`] owns the caps.
+pub struct ProcessBuilder<'a> {
+    untyped: &'a Untyped,
+    vspace: Option<&'a VSpace>,
+    cnode_radix: u8,
+    priority: u64,
+    budget_us: u64,
+    period_us: u64,
+    ipc_va: u64,
+    stack_va: u64,
+    stack_pages: usize,
+    entry: u64,
+}
+
+impl<'a> ProcessBuilder<'a> {
+    /// Start building a process with the given entry point, allocating from
+    /// `untyped`. Defaults: 8-bit CNode (256 slots), priority 100, round-robin
+    /// 100 ms, caller's VSpace.
+    pub fn new(untyped: &'a Untyped, entry: u64) -> ProcessBuilder<'a> {
+        ProcessBuilder {
+            untyped,
+            vspace: None,
+            cnode_radix: 8,
+            priority: 100,
+            budget_us: 100_000,
+            period_us: 100_000,
+            ipc_va: 0x6000_0000_5000,
+            stack_va: 0x6000_0000_6000,
+            stack_pages: 1,
+            entry,
+        }
+    }
+
+    pub fn vspace(mut self, v: &'a VSpace) -> Self { self.vspace = Some(v); self }
+    pub fn cnode_radix(mut self, bits: u8) -> Self { self.cnode_radix = bits; self }
+    pub fn priority(mut self, prio: u64) -> Self { self.priority = prio; self }
+    pub fn schedule(mut self, budget_us: u64, period_us: u64) -> Self {
+        self.budget_us = budget_us; self.period_us = period_us; self
+    }
+    pub fn ipc_buffer_va(mut self, va: u64) -> Self { self.ipc_va = va; self }
+    pub fn stack(mut self, va: u64, pages: usize) -> Self {
+        self.stack_va = va; self.stack_pages = pages; self
+    }
+
+    /// Allocate and configure the process, returning its owned capabilities.
+    /// The thread is configured but not yet resumed ([`Process::start`]).
+    pub fn build(self) -> Result<Process> {
+        let cnode = self.untyped.retype_cnode(self.cnode_radix)?;
+        let tcb = self.untyped.retype_tcb()?;
+        let sc = self.untyped.retype_sched_context(crate::MIN_SCHED_CONTEXT_BITS as u8)?;
+        let ctrl = SchedControl::from_bootinfo()?;
+        sc.configure_round_robin(&ctrl, self.budget_us, self.period_us)?;
+
+        // IPC buffer frame mapped in the target VSpace.
+        let ipc_frame = self.untyped.retype_frame()?;
+        let ipc_va = self.ipc_va;
+        let vspace_ref = self.vspace;
+        let ipc_map = match vspace_ref {
+            Some(vs) => ipc_frame.map(vs, ipc_va, Rights::READ_WRITE, self.untyped)?,
+            None => ipc_frame.map_self(ipc_va, Rights::READ_WRITE, self.untyped)?,
+        };
+
+        // Stack: up to MAX_STACK_PAGES mapped frames starting at stack VA.
+        if self.stack_pages == 0 || self.stack_pages > MAX_STACK_PAGES {
+            return Err(Error::RangeError);
+        }
+        let mut stack_maps: [Option<MappedFrame>; MAX_STACK_PAGES] = [None, None, None, None];
+        let mut stack_count = 0usize;
+        for i in 0..self.stack_pages {
+            let f = self.untyped.retype_frame()?;
+            let va = self.stack_va + (i as u64) * 4096;
+            let m = match vspace_ref {
+                Some(vs) => f.map(vs, va, Rights::READ_WRITE, self.untyped)?,
+                None => f.map_self(va, Rights::READ_WRITE, self.untyped)?,
+            };
+            stack_maps[i] = Some(m);
+            stack_count = i + 1;
+        }
+        let stack_top = self.stack_va + (self.stack_pages as u64) * 4096 - 16;
+
+        // Configure the TCB with a guarded view of the child CNode (seL4 root
+        // CNode caps carry guard_size = wordBits - radix so full-depth CPtrs
+        // resolve directly into the child's slots).
+        let view = cnode.mint_view(Rights::ALL, cnode.root_guard_data())?;
+        match vspace_ref {
+            Some(vs) => tcb.configure(&view, 0, vs, ipc_va, ipc_frame_cap(&ipc_map))?,
+            None => {
+                let root = VSpace::root();
+                tcb.configure(&view, 0, &root, ipc_va, ipc_frame_cap(&ipc_map))?;
+            }
+        }
+        drop(view);
+        let auth = Tcb::self_tcb();
+        tcb.set_sched_params(&auth, self.priority, self.priority, &sc)?;
+        tcb.set_entry(self.entry, stack_top)?;
+        Ok(Process { tcb, sc, cnode, ipc_map, stack_maps, stack_count })
+    }
+}
+
+/// The IPC buffer Frame capability held inside a [`MappedFrame`]. The mapping
+/// keeps the frame cap alive; `Tcb::configure` needs the frame cap itself.
+fn ipc_frame_cap(map: &MappedFrame) -> &Frame {
+    &map.frame
+}
+
+/// Maximum stack frames [`ProcessBuilder::stack`] supports.
+pub const MAX_STACK_PAGES: usize = 4;
+
+/// A configured child thread/process produced by [`ProcessBuilder`].
+pub struct Process {
+    tcb: Tcb,
+    sc: SchedContext,
+    cnode: CNode,
+    ipc_map: MappedFrame,
+    stack_maps: [Option<MappedFrame>; MAX_STACK_PAGES],
+    stack_count: usize,
+}
+
+impl Process {
+    /// Resume (start) the thread.
+    pub fn start(&self) -> Result<()> {
+        self.tcb.resume()
+    }
+    /// Suspend the thread.
+    pub fn suspend(&self) -> Result<()> {
+        self.tcb.suspend()
+    }
+    /// Stack top virtual address.
+    pub fn stack_top(&self) -> u64 {
+        if self.stack_count == 0 { return 0; }
+        match self.stack_maps[self.stack_count - 1] {
+            Some(ref m) => m.va() + m.len() as u64 - 16,
+            None => 0,
+        }
+    }
+    /// IPC buffer virtual address.
+    pub fn ipc_va(&self) -> u64 { self.ipc_map.va() }
+    /// TCB capability.
+    pub fn tcb(&self) -> &Tcb { &self.tcb }
+    /// SchedContext capability.
+    pub fn sched_context(&self) -> &SchedContext { &self.sc }
+    /// CSpace root capability.
+    pub fn cspace(&self) -> &CNode { &self.cnode }
 }
 
 // ---------------------------------------------------------------------------
 // Free functions
 // ---------------------------------------------------------------------------
+
+/// Slot of the boot RAM untyped from BootInfo (`BI_UNTYPED`), for root tasks
+/// that start with the seL4 initial CSpace.
+pub fn boot_untyped_slot() -> u64 {
+    unsafe { crate::bi(crate::BI_UNTYPED) }
+}
 
 /// Yield the current thread.
 pub fn yield_now() {

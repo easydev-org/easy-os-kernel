@@ -23,6 +23,94 @@ static mut MCB_GO: u64 = 0;
 static mut MCB_READY: [u64; MAX_PAIRS] = [0; MAX_PAIRS];
 static mut MCB_NOP_CYCLES: u64 = 0;
 
+// ---- sel4bench-caliber one-way IPC halves --------------------------------
+// Exact same pairing as sel4bench apps/ipc/src/main.c + libsel4benchsupport:
+//   seL4_Call      = server timed ReplyRecv end   - client timed Call start
+//   seL4_ReplyRecv = client timed Call end        - server timed ReplyRecv start
+// i.e. the Call send-half and the ReplyRecv reply-half; their sum is one full
+// Call+ReplyRecv round trip. 16 warmup + 16 timed samples, overhead measured
+// with the no-op wrapper and subtracted (sel4bench process_result).
+const SAMPLE_N: usize = 16;
+static mut MCB_S_READY: u64 = 0;
+static mut MCB_S_GO: u64 = 0;
+static mut MCB_S_DONE: [u64; 2] = [0; 2];
+static mut MCB_S_C_START: [u64; SAMPLE_N] = [0; SAMPLE_N];
+static mut MCB_S_C_END: [u64; SAMPLE_N] = [0; SAMPLE_N];
+static mut MCB_S_R_START: [u64; SAMPLE_N] = [0; SAMPLE_N];
+static mut MCB_S_R_END: [u64; SAMPLE_N] = [0; SAMPLE_N];
+static mut MCB_S_NOP_SUM: u64 = 0;
+
+#[inline]
+unsafe fn ts_before() -> u64 {
+    let lo: u32; let hi: u32;
+    core::arch::asm!("lfence", "rdtsc", out("eax") lo, out("edx") hi, options(nostack));
+    ((hi as u64) << 32) | lo as u64
+}
+#[inline]
+unsafe fn ts_after() -> u64 {
+    let lo: u32; let hi: u32; let aux: u32;
+    core::arch::asm!("rdtscp", out("eax") lo, out("edx") hi, out("ecx") aux, options(nostack));
+    let _ = aux;
+    core::arch::asm!("lfence", options(nostack));
+    ((hi as u64) << 32) | lo as u64
+}
+
+#[no_mangle]
+pub extern "C" fn mcbench_single_srv(_arg: u64) -> ! {
+    unsafe {
+        let ep = core::ptr::read_volatile(&raw const MCB_EP[0]);
+        let rep = core::ptr::read_volatile(&raw const MCB_REPLY[0]);
+        core::ptr::write_volatile(&raw mut MCB_S_READY, 1);
+        // Initial Recv pairs with the client's initial Call.
+        let _ = syscall_raw(SYS_RECV, ep, 0, [0; 4], rep, 0);
+        for _ in 0..SAMPLE_N {
+            let _ = syscall_raw(SYS_REPLY_RECV, ep, mi_new(0, 0, 0, 0), [0; 4], rep, 0);
+        }
+        for k in 0..SAMPLE_N {
+            let t0 = ts_before();
+            let _ = syscall_raw(SYS_REPLY_RECV, ep, mi_new(0, 0, 0, 0), [0; 4], rep, 0);
+            let t1 = ts_after();
+            core::ptr::write_volatile(&raw mut MCB_S_R_START[k], t0);
+            core::ptr::write_volatile(&raw mut MCB_S_R_END[k], t1);
+        }
+        core::ptr::write_volatile(&raw mut MCB_S_DONE[1], 1);
+        loop {
+            let _ = syscall_raw(SYS_REPLY_RECV, ep, mi_new(0, 0, 0, 0), [0; 4], rep, 0);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mcbench_single_cli(_arg: u64) -> ! {
+    unsafe {
+        let ep = core::ptr::read_volatile(&raw const MCB_EP[0]);
+        while core::ptr::read_volatile(&raw const MCB_S_GO) == 0 { core::hint::spin_loop(); }
+        let mut nsum = 0u64;
+        for _ in 0..SAMPLE_N {
+            let t0 = ts_before();
+            let _ = mcb_nop_call(ep);
+            let t1 = ts_after();
+            nsum = nsum.wrapping_add(t1.wrapping_sub(t0));
+        }
+        core::ptr::write_volatile(&raw mut MCB_S_NOP_SUM, nsum);
+        // Initial Call pairs with the server's initial Recv.
+        mcb_call(ep);
+        for _ in 0..SAMPLE_N { mcb_call(ep); }
+        for k in 0..SAMPLE_N {
+            let t0 = ts_before();
+            mcb_call(ep);
+            let t1 = ts_after();
+            core::ptr::write_volatile(&raw mut MCB_S_C_START[k], t0);
+            core::ptr::write_volatile(&raw mut MCB_S_C_END[k], t1);
+        }
+        core::ptr::write_volatile(&raw mut MCB_S_DONE[0], 1);
+        // One more Call lets the server's final timed ReplyRecv return, and
+        // the server's next ReplyRecv replies to it.
+        mcb_call(ep);
+        loop { core::hint::spin_loop(); }
+    }
+}
+
 /// Print `v` in decimal.
 unsafe fn put_dec(mut v: u64) {
     let mut buf = [0u8; 20];
@@ -278,6 +366,77 @@ pub(crate) unsafe fn run() {
             let _ = thread_suspend(tcbs[i]);
         }
         for _ in 0..1000 { core::hint::spin_loop(); }
+    }
+    // ---- sel4bench-caliber one-way IPC halves -----------------------------
+    {
+        let ep = make_endpoint();
+        let rep = retype(boot_untyped(), OT_REPLY, 5, 1);
+        if !is_err(ep) && !is_err(rep) {
+            MCB_EP[0] = ep;
+            MCB_REPLY[0] = rep;
+            MCB_S_READY = 0; MCB_S_GO = 0;
+            MCB_S_DONE[0] = 0; MCB_S_DONE[1] = 0;
+            MCB_S_NOP_SUM = 0;
+            let s = make_pinned_thread(mcbench_single_srv as *const () as usize as u64, 1, 6);
+            let c = make_pinned_thread(mcbench_single_cli as *const () as usize as u64, 1, 7);
+            if !is_err(s) && !is_err(c) {
+                let _ = invoke_caps(s, INV_TCBSETFLAGS, &[0, TCB_FLAG_FPU_DISABLED], &[]);
+                let _ = thread_resume(s);
+                let _ = thread_resume(c);
+                let t0 = arch_counter();
+                while core::ptr::read_volatile(&raw const MCB_S_READY) == 0
+                    && arch_counter().wrapping_sub(t0) < MON_TIMEOUT
+                { sys_yield(); core::hint::spin_loop(); }
+                let _ = invoke_caps(s, INV_TCBSETSCHEDPARAMS, &[255, 255], &[SELF_TCB, CAP_NULL, 0]);
+                MCB_S_GO = 1;
+                let t0 = arch_counter();
+                while (core::ptr::read_volatile(&raw const MCB_S_DONE[0]) == 0
+                    || core::ptr::read_volatile(&raw const MCB_S_DONE[1]) == 0)
+                    && arch_counter().wrapping_sub(t0) < MON_TIMEOUT
+                { sys_yield(); core::hint::spin_loop(); }
+                if core::ptr::read_volatile(&raw const MCB_S_DONE[0]) != 0
+                    && core::ptr::read_volatile(&raw const MCB_S_DONE[1]) != 0
+                {
+                    let mut call_half = 0u64;
+                    let mut rr_half = 0u64;
+                    let mut call_rt = 0u64;
+                    let mut rr_rt = 0u64;
+                    for k in 0..SAMPLE_N {
+                        let cs = core::ptr::read_volatile(&raw const MCB_S_C_START[k]);
+                        let ce = core::ptr::read_volatile(&raw const MCB_S_C_END[k]);
+                        let rs = core::ptr::read_volatile(&raw const MCB_S_R_START[k]);
+                        let re = core::ptr::read_volatile(&raw const MCB_S_R_END[k]);
+                        // Same-caliber numbers as sel4bench:
+                        //   seL4_Call      = client Call start..end (round trip)
+                        //   seL4_ReplyRecv = server ReplyRecv start..end (round trip)
+                        call_rt = call_rt.wrapping_add(ce.wrapping_sub(cs));
+                        rr_rt = rr_rt.wrapping_add(re.wrapping_sub(rs));
+                        // Send/reply halves for decomposition.
+                        call_half = call_half.wrapping_add(re.wrapping_sub(cs));
+                        if k + 1 < SAMPLE_N {
+                            let rs1 = core::ptr::read_volatile(&raw const MCB_S_R_START[k + 1]);
+                            rr_half = rr_half.wrapping_add(ce.wrapping_sub(rs1));
+                        }
+                    }
+                    let n = SAMPLE_N as u64;
+                    let nop = core::ptr::read_volatile(&raw const MCB_S_NOP_SUM) / n;
+                    let crt = (call_rt / n).saturating_sub(nop);
+                    let rrt = (rr_rt / n).saturating_sub(nop);
+                    let ch = (call_half / n).saturating_sub(nop);
+                    let rh = (rr_half / (n - 1)).saturating_sub(nop);
+                    put_str("MCBENCH sel4bench call_rt="); put_dec(crt);
+                    put_str(" rr_rt="); put_dec(rrt);
+                    put_str(" call_half="); put_dec(ch);
+                    put_str(" rr_half="); put_dec(rh);
+                    put_str(" overhead="); put_dec(nop);
+                    put_str("\n");
+                } else {
+                    put_str("MCBENCH sel4bench timeout\n");
+                }
+                let _ = thread_suspend(s);
+                let _ = thread_suspend(c);
+            }
+        }
     }
     put_str("MCBENCH_END\n");
 }

@@ -803,9 +803,15 @@ unsafe fn invoke_cap(cap: u64, info: u64, mr: [u64; 4]) -> SysOut {
                     INV_CNODEMUTATE => {
                         nc.badge = a(4);
                     }
-                    INV_CNODEMINT => {
+        INV_CNODEMINT => {
                         nc.rights = src.rights & (a(4) as u8);
                         nc.badge = a(5);
+                        // CNode guard update (capData = (guard << 6) | guard_size):
+                        // base-linux stores the guard bits on the minted CNode cap
+                        // so safe CNode::mint_view / ProcessBuilder work on host.
+                        if nc.kind == K_CNODE && nc.a == 0 {
+                            nc.aux = a(5);
+                        }
                     }
                     _ => { // COPY
                         nc.rights = src.rights & (a(4) as u8);
@@ -840,6 +846,16 @@ unsafe fn invoke_cap(cap: u64, info: u64, mr: [u64; 4]) -> SysOut {
                 let no = Obj { kind: K_IRQHANDLER, a: irq, b: 0, rights: 0x0f, badge: 0, aux: 0 };
                 if cnode_put(root, idx, no) { ok_out() } else { err_out(SE_DELETE_FIRST) }
             }
+            // x86 IOAPIC/MSI variants: args [index, depth, ..., irq], dest CNode
+            // is the first extra cap (same as libsel4).
+            63 | 64 => {
+                if len < 7 { return err_out(SE_TRUNCATED_MESSAGE); }
+                let root = if caps[0] != 0 { caps[0] } else { CAP_INIT_THREAD_CNODE as u64 };
+                let idx = a(0) & 0xffff_ffff;
+                if cnode_lookup(root, idx).is_some() { return err_out(SE_DELETE_FIRST); }
+                let no = Obj { kind: K_IRQHANDLER, a: a(6), b: 0, rights: 0x0f, badge: 0, aux: 0 };
+                if cnode_put(root, idx, no) { ok_out() } else { err_out(SE_DELETE_FIRST) }
+            }
             _ => err_out(SE_ILLEGAL_OPERATION),
         },
         K_IRQHANDLER => match label as u32 {
@@ -862,7 +878,7 @@ unsafe fn invoke_cap(cap: u64, info: u64, mr: [u64; 4]) -> SysOut {
             _ => err_out(SE_ILLEGAL_OPERATION),
         },
         K_ASIDCTL | K_ASIDPOOL => match label as u32 {
-            52 | 53 | 56 | 57 | 44 | 45 => ok_out(),
+            52 | 53 | 54 | 55 | 56 | 57 | 44 | 45 => ok_out(),
             _ => err_out(SE_ILLEGAL_OPERATION),
         },
         K_FRAME => frame_invoke(o, label as u32, len, args, &caps),
