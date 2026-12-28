@@ -98,6 +98,33 @@ MCBENCH pairs=2 core=1 ...
 `ns/op` uses a TSC frequency calibrated against the 100 Hz clock page. The
 monitor polls with `SYS_YIELD` so the BSP does not starve its own core.
 
+## Latest GitHub Actions KVM run (2026-12-28, run 52320653384, after `c186b5de`)
+
+All numbers produced in one CI job on `ubuntu-26.04` (4 vCPU, KVM, pinning
+`0,1,2,3`, 3 rounds). The single-core easyos row is measured with the UP kernel
+(`EASYOS_UP=1 ./build.sh`, `-smp 1`), matching seL4-MCS's UP configuration; the
+1/2/3-pair row uses the SMP kernel (`-smp 4`).
+
+| layer | metric | result |
+|---|---|---|
+| native Linux | Call+ReplyRecv round-trip | see artifact |
+| native Linux | eventfd signal+wait | see artifact |
+| easyrt base-linux | Call+ReplyRecv round-trip | see artifact |
+| easyrt base-linux | eventfd signal+wait | see artifact |
+| seL4 single-core (MCS) | `seL4_Call` / `seL4_ReplyRecv` | 590 / 566 cycles/op |
+| easyos single-core (UP kernel) | `call_rt` / `rr_rt` (same caliber) | 406 / 406 cycles/op |
+| easyos mcbench | 1 / 2 / 3 pinned pairs | 709 / 800 / 854 cycles/op |
+| seL4-SMP4 | 1 / 2 / 3 pinned pairs | 2115 / 2972 / 4947 cycles/op |
+
+easyos single-core is now **faster than seL4-MCS** (406/406 vs 590/566 cycles/op,
+~31% fewer cycles); at 3 concurrent pairs easyos is **5.79x** the throughput of
+seL4-SMP. Same-runner interleaved A/B (run 52319503267, base `87788350` SMP vs
+cand `c186b5de` UP, 5 rounds): `call_rt` 633 -> 438 (+30.8%), `rr_rt` 643 -> 450
+(+30.0%), `pairs1` 871 -> 917 (-5.3%), `pairs2` 966 -> 959 (+0.7%), `pairs3` 1025
+-> 1001 (+2.3%). The pairs1 delta is the UP run being measured with `-smp 1`
+where the baseline ran `-smp 2` (single pair on AP core 1); the full benchmark
+above measures pairs with the SMP kernel on both sides.
+
 ## Latest GitHub Actions KVM run (2026-12-28, run 52246385020, after `a2d5363f`)
 
 All numbers produced in one CI job on `ubuntu-26.04` (4 vCPU, KVM, pinning
