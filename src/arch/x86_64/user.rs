@@ -47,11 +47,9 @@ extern "C" {
     /// frame came from a `syscall` entry (frame.error == -1). rdi=frame,
     /// rsi=per-CPU kernel stack top.
     pub fn enter_user_frame_sysret(frame: *const u64, kstack_top: u64) -> !;
-    /// seL4 fastpath_restore: validate the TCB frame (syscall marker, TF clear,
-    /// canonical RIP), update gs:[24] (currentThreadUserContext) and restore
-    /// the frame with sysretq in one assembly block. rdi=frame, rsi=kstack_top,
-    /// rdx=per-core gs:[24] slot address. If the frame cannot use sysretq it
-    /// falls through to the generic iretq restore (`enter_user_frame_regs`).
+    /// seL4 fastpath_restore: update gs:[24] (currentThreadUserContext) and
+    /// restore a syscall-entry frame with sysretq in one assembly block.
+    /// rdi=frame, rsi=kstack_top, rdx=per-core gs:[24] slot address.
     pub fn fastpath_restore_sysret(frame: *const u64, kstack_top: u64, gs_regs_slot: *mut u64) -> !;
 }
 
@@ -184,19 +182,13 @@ enter_user_frame_sysret:
     .global fastpath_restore_sysret
 fastpath_restore_sysret:
     // rdi = frame, rsi = ksp, rdx = &gs:[24] (Intel syntax like the rest of
-    // this file). seL4 fastpath_restore: validate the frame, publish
-    // currentThreadUserContext and sysretq; fall back to iretq otherwise.
+    // this file). seL4 fastpath_restore: publish currentThreadUserContext and
+    // sysretq. The fastpath only runs for a frame entered via `syscall`
+    // (error == -1, RIP = user return address, FLAGS sanitised); seL4's
+    // fastpath_restore likewise returns with sysretq unconditionally. Frames
+    // that need iretq (non-syscall entry, TF, non-canonical RIP) go through
+    // return_to_user_core, which checks them before enter_user_frame_sysret.
     mov [rdx], rdi
-    cmp qword ptr [rdi + 16*8], -1    // error == -1 (syscall entry marker)
-    jne 9f
-    test qword ptr [rdi + 19*8], (1<<8)  // TF must be clear for sysretq
-    jnz 9f
-    mov rax, [rdi + 17*8]             // RIP must be canonical
-    mov rcx, rax
-    shl rcx, 16
-    sar rcx, 16
-    cmp rcx, rax
-    jne 9f
     mov r15, [rdi + 0*8]
     mov r14, [rdi + 1*8]
     mov r13, [rdi + 2*8]
@@ -217,11 +209,6 @@ fastpath_restore_sysret:
     swapgs
 .endif
     sysretq
-9:
-    // Slow iretq restore: enter_user_frame_regs(rdi=pml4, rsi=frame, rdx=ksp).
-    mov rdx, rsi
-    mov rsi, rdi
-    jmp enter_user_frame_regs
 
     .global enter_user_frame_fpu
 enter_user_frame_fpu:

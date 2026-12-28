@@ -73,7 +73,8 @@ fn get_arg(tid: usize, i: usize) -> u64 {
 /// an x86_64 miss, where false means "take the slow path untouched").
 #[inline(never)]
 pub fn fastpath_try(tid: usize) -> bool {
-    if tid == 0 || tid >= sched::task_count() { return false; }
+    // Callers (arch entry paths) validate the current tid before dispatching;
+    // avoid the second TASKS_LEN load on every syscall.
     let t = sched::task_fast(tid);
     // Direct indexed reads (the frame is a fixed [u64; TRAP_WORDS] array).
     let scno = t.regs[regs::SCNO_REG] as i64;

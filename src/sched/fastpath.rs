@@ -61,9 +61,11 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     // reply object it passed to Recv must exist and be linked to it.
     let reply_obj = dt.pending_reply_obj;
     if reply_obj == 0 { return false; }
-    if !crate::object::reply_obj_is(reply_obj, dest as i32) { return false; }
+    if !crate::object::reply_obj_is_fp(reply_obj, dest as i32) { return false; }
     if dt.sc_obj != 0 { return false; }
-    if cur.sc_obj == 0 || !crate::object::sc_live(cur.sc_obj) { return false; }
+    // cur.sc_ptr is the cached live ScState (null for an unbound/dead SC);
+    // the slow path revalidates, so the fastpath does not re-deref the Entry.
+    if cur.sc_obj == 0 || cur.sc_ptr.is_null() { return false; }
     // seL4 fastpath_call: only test isHighestPrio when the destination has a
     // lower priority than the current thread; at >= priority the current
     // thread is already the highest runnable and blocks here.
@@ -222,7 +224,7 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
         ct.blk_obj = 0;
         ct.state = ST_RUNNABLE;
         let caller_sc = ct.sc_obj;
-        if caller_sc != 0 && ct.sc_period() != 0 && crate::object::sc_live(caller_sc) {
+        if caller_sc != 0 && !ct.sc_ptr.is_null() && ct.sc_period() != 0 {
             crate::object::sc_refill_unblock(caller_sc, crate::clock::now());
         }
     }

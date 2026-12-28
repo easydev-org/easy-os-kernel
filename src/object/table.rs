@@ -1433,6 +1433,17 @@ pub fn reply_obj_is(id: u64, caller: i32) -> bool {
     id != 0 && reply_state_at(id).to() == caller
 }
 
+/// Fastpath reply check (seL4 fastpath_call): the reply object's replyTCB must
+/// name `caller` and its replySC must be unset (the reply is not pushed on a
+/// call stack). One ReplyState load, no Entry validation (caller validated the
+/// cap/reply object chain).
+#[inline(always)]
+pub fn reply_obj_is_fp(id: u64, caller: i32) -> bool {
+    if id == 0 { return false; }
+    let r = reply_state_at(id);
+    r.tcb_grant as u32 as i32 == caller && r.sc == 0
+}
+
 #[inline(always)]
 pub fn reply_obj_info(id: u64) -> Option<i32> {
     if id == 0 { return None; }

@@ -1684,12 +1684,13 @@ pub(crate) fn fastpath_restore(next: usize) -> ! {
 pub(crate) fn fastpath_switch_to(core: usize, prev: usize, next: usize) {
     let c = core & (MAX_CORES - 1);
     let nt = task_fast(next);
+    let pt = if prev != 0 { Some(task_fast(prev)) } else { None };
     // seL4 switchToThread_fp invariant: the thread being switched to is not in
     // the ready queue (it was dequeued from the endpoint), and the switching-
     // away thread is blocking. A timer tick may have appended `prev` to the
     // ready queue just before this fastpath; dequeue both so neither is both
     // running and queued.
-    if prev != 0 && valid_tid(prev) && task_fast(prev).sched_queued {
+    if pt.map_or(false, |p| p.sched_queued) {
         rq_remove_locked(prev);
     }
     if nt.sched_queued {
@@ -1699,7 +1700,7 @@ pub(crate) fn fastpath_switch_to(core: usize, prev: usize, next: usize) {
     // actually changes. Same-VSpace pairs (the common case) share one root
     // page, and an unconditional set/clear would bounce that cache line
     // between cores.
-    let pcr3 = if prev != 0 { task_fast(prev).cr3 } else { 0 };
+    let pcr3 = pt.map_or(0, |p| p.cr3);
     let ncr3 = nt.cr3;
     if pcr3 != ncr3 {
         if pcr3 != 0 { crate::object::vspace_tlb_bitmap_clear(pcr3, c); }
