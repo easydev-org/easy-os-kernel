@@ -309,10 +309,16 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
         if tid == 0 { return f; }
         let w = trapwords_rv(f);
         crate::sched::save_current_user_context(&w);
+        // ecall is 4 bytes; the trap saved mepc at the ecall itself. Advance
+        // the saved context before the fastpath (which may switch away).
+        crate::sched::task_mut(tid).regs[31] = crate::sched::task_ref(tid).regs[31].wrapping_add(4);
+        // seL4 riscv fastpath: same-core Call/ReplyRecv bypasses the generic
+        // invocation decoder.
+        if crate::sched::valid_tid(tid) && crate::syscall::fastpath_try(tid) {
+            crate::sched::finish_user_trap();
+        }
         let scno = crate::regs::get(&w, crate::regs::SCNO_REG);
         crate::syscall::dispatch(tid, scno);
-        // ecall is 4 bytes; the trap saved mepc at the ecall itself.
-        crate::sched::task_mut(tid).regs[31] = crate::sched::task_ref(tid).regs[31].wrapping_add(4);
         crate::sched::finish_user_trap();
     }
     // seL4 c_traps.c: instruction/load/store access faults (1/5/7) and page

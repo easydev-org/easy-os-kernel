@@ -341,6 +341,12 @@ pub extern "C" fn svc_handler(f: &mut TrapFrame) -> *mut TrapFrame {
     if tid == 0 { return f as *mut TrapFrame; }
     let w = trapwords_arm(f);
     crate::sched::save_current_user_context(&w);
+    // seL4 c_handle_fastpath_call/reply_recv: common same-core Call/ReplyRecv
+    // bypasses the generic invocation decoder (works on aarch64 too; the
+    // fastpath returns here and finish_user_trap returns to user mode).
+    if crate::sched::valid_tid(tid) && crate::syscall::fastpath_try(tid) {
+        crate::sched::finish_user_trap();
+    }
     let scno = crate::regs::get(&w, crate::regs::SCNO_REG);
     crate::syscall::dispatch(tid, scno);
     // Return through the scheduler on this CPU's static kernel stack.

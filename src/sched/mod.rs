@@ -332,6 +332,11 @@ pub struct CoreSched {
     pub cr3_val: AtomicU64,
     pub fpu_owner: AtomicUsize,
     pub fpu_ts: AtomicBool,
+    /// Cached hardware user FS_BASE / GS_BASE (seL4 x86KSCurrentFSBase/
+    /// GSBase): kept on the same cache line as the rest of the switch state
+    /// so fastpath_restore touches one line instead of three arrays.
+    pub fs_base: AtomicU64,
+    pub gs_base: AtomicU64,
 }
 static CORE: [CoreSched; MAX_CORES] = [const {
     CoreSched {
@@ -340,6 +345,8 @@ static CORE: [CoreSched; MAX_CORES] = [const {
         cr3_val: AtomicU64::new(0),
         fpu_owner: AtomicUsize::new(0),
         fpu_ts: AtomicBool::new(false),
+        fs_base: AtomicU64::new(0),
+        gs_base: AtomicU64::new(0),
     }
 }; MAX_CORES];
 static FPU_RELEASE_REQ: [Pad64<AtomicBool>; MAX_CORES] = [const { Pad64(AtomicBool::new(false)) }; MAX_CORES];
@@ -659,8 +666,8 @@ pub fn set_user_fs_base(v: u64) {
     #[cfg(target_arch = "x86_64")]
     {
         let c = crate::smp::this_cpu() & (MAX_CORES - 1);
-        if crate::percpu::CUR_USER_FS_BASE[c].load(Ordering::Relaxed) != v {
-            crate::percpu::CUR_USER_FS_BASE[c].store(v, Ordering::Relaxed);
+        if CORE[c].fs_base.load(Ordering::Relaxed) != v {
+            CORE[c].fs_base.store(v, Ordering::Relaxed);
             crate::arch::set_hw_tls_base(v);
         }
     }
@@ -806,12 +813,12 @@ fn return_to_user_core(core: usize) -> ! {
                 } else {
                     lazy_fpu_restore(tid);
                 }
-                if crate::percpu::CUR_USER_FS_BASE[core].load(Ordering::Relaxed) != tls_base {
-                    crate::percpu::CUR_USER_FS_BASE[core].store(tls_base, Ordering::Relaxed);
+                if CORE[core].fs_base.load(Ordering::Relaxed) != tls_base {
+                    CORE[core].fs_base.store(tls_base, Ordering::Relaxed);
                     crate::arch::set_hw_tls_base(tls_base);
                 }
-                if crate::percpu::CUR_USER_GS_BASE[core].load(Ordering::Relaxed) != extra_gp {
-                    crate::percpu::CUR_USER_GS_BASE[core].store(extra_gp, Ordering::Relaxed);
+                if CORE[core].gs_base.load(Ordering::Relaxed) != extra_gp {
+                    CORE[core].gs_base.store(extra_gp, Ordering::Relaxed);
                     crate::arch::set_hw_extra_gp(extra_gp);
                 }
 
@@ -892,6 +899,14 @@ fn cur() -> usize {
 }
 
 pub fn cur_tid() -> usize { cur() }
+
+/// Reset the per-core cached user FS/GS bases (boot / AP init).
+#[inline]
+pub fn reset_user_base_cache(core: usize) {
+    let c = core & (MAX_CORES - 1);
+    CORE[c].fs_base.store(0, Ordering::Relaxed);
+    CORE[c].gs_base.store(0, Ordering::Relaxed);
+}
 
 pub fn pref_cpu_of(tid: usize) -> u8 {
     if !valid_tid(tid) { return 0xff; }
@@ -1632,12 +1647,12 @@ fn fastpath_restore_slow(core: usize, next: usize, t: &Task) {
             switch_local_fpu_owner(next);
         }
     }
-    if crate::percpu::CUR_USER_FS_BASE[core].load(Ordering::Relaxed) != tls_base {
-        crate::percpu::CUR_USER_FS_BASE[core].store(tls_base, Ordering::Relaxed);
+    if CORE[core].fs_base.load(Ordering::Relaxed) != tls_base {
+        CORE[core].fs_base.store(tls_base, Ordering::Relaxed);
         crate::arch::set_hw_tls_base(tls_base);
     }
-    if crate::percpu::CUR_USER_GS_BASE[core].load(Ordering::Relaxed) != extra_gp {
-        crate::percpu::CUR_USER_GS_BASE[core].store(extra_gp, Ordering::Relaxed);
+    if CORE[core].gs_base.load(Ordering::Relaxed) != extra_gp {
+        CORE[core].gs_base.store(extra_gp, Ordering::Relaxed);
         crate::arch::set_hw_extra_gp(extra_gp);
     }
 }
@@ -1653,8 +1668,8 @@ pub(crate) fn fastpath_restore(next: usize) -> ! {
     // an fpuDisabled thread (the server half of the benchmark pair); only an
     // actual FPU owner change needs the out-of-line xsave/xrstor path.
     let cr3_ok = cr3 == 0 || CORE[core].cr3_root.load(Ordering::Relaxed) == cr3;
-    let fs_ok = crate::percpu::CUR_USER_FS_BASE[core].load(Ordering::Relaxed) == tls_base;
-    let gs_ok = crate::percpu::CUR_USER_GS_BASE[core].load(Ordering::Relaxed) == extra_gp;
+    let fs_ok = CORE[core].fs_base.load(Ordering::Relaxed) == tls_base;
+    let gs_ok = CORE[core].gs_base.load(Ordering::Relaxed) == extra_gp;
     if !(cr3_ok && fs_ok && gs_ok) {
         fastpath_restore_slow(core, next, t);
     }

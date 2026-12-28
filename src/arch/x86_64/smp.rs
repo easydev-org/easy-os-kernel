@@ -247,8 +247,7 @@ pub fn set_gs_core(core: usize) {
             core::arch::asm!("wrmsr", in("ecx") 0xC0000101u32, in("eax") 0u32, in("edx") 0u32, options(nostack));
             core::arch::asm!("wrmsr", in("ecx") 0xC0000102u32, in("eax") 0u32, in("edx") 0u32, options(nostack));
         }
-        crate::percpu::CUR_USER_FS_BASE[c].store(0, Ordering::Relaxed);
-        crate::percpu::CUR_USER_GS_BASE[c].store(0, Ordering::Relaxed);
+        crate::sched::reset_user_base_cache(c);
     }
 }
 
