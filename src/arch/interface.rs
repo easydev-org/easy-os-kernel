@@ -291,9 +291,9 @@ pub fn save_user_gp_state(t: &mut crate::sched::Task) {
                           options(nomem, nostack, preserves_flags));
         t.tls_base = fs;
         t.extra_gp = gs;
-        let c = crate::smp::this_cpu() & (crate::sched::MAX_CORES - 1);
-        crate::percpu::CUR_USER_FS_BASE[c].store(fs, core::sync::atomic::Ordering::Relaxed);
-        crate::percpu::CUR_USER_GS_BASE[c].store(gs, core::sync::atomic::Ordering::Relaxed);
+        // The per-core caches track the last values published to hardware;
+        // return paths compare them with the task fields and reload only when
+        // the user changed FS/GS or the scheduler switched tasks.
     }
     #[cfg(target_arch = "aarch64")]
     unsafe {
