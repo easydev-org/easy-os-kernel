@@ -1,0 +1,158 @@
+name: bench-ab
+
+# Same-runner A/B for a kernel change: builds two kernel revisions, builds the
+# mcbench root task once, and runs the two kernels interleaved on the same KVM
+# runner (A,B then B,A per round) so host-speed drift cancels out. Everything
+# runs in GitHub Actions; do not benchmark on the shared dev host/pod.
+on:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: 'Baseline git revision (kernel before the change)'
+        required: false
+        default: 'f79746a3'
+      cand_ref:
+        description: 'Candidate git revision (kernel with the change)'
+        required: false
+        default: 'main'
+      rounds:
+        description: 'A/B rounds (each round runs A and B once)'
+        required: false
+        default: '5'
+
+jobs:
+  ab:
+    name: ipc-benchmark-ab-kvm
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout baseline kernel
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.base_ref || 'f79746a3' }}
+          path: base-src
+
+      - name: Checkout candidate kernel
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.cand_ref || 'main' }}
+          path: cand-src
+
+      - name: Install Rust bare-metal target
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add x86_64-unknown-none
+
+      - name: Install toolchain + qemu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential qemu-system-x86 python3 util-linux
+
+      - name: Enable KVM access
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo chmod 666 /dev/kvm || true
+          ls -l /dev/kvm
+          test -e /dev/kvm
+
+      - name: Build baseline + candidate kernels and mcbench
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          (cd base-src && ./build.sh)
+          (cd cand-src && ./build.sh)
+          rustc --edition 2021 --target x86_64-unknown-none -C panic=abort -C opt-level=2 \
+            -C relocation-model=pic -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-no-pie \
+            -C link-arg=--image-base=0x8000000000 -C link-arg=--build-id=none -C link-arg=-s \
+            --cfg mcbench -o mcbench-x86_64.elf cand-src/ktest/src/main.rs
+          ls -l base-src/build/kernel.elf cand-src/build/kernel.elf mcbench-x86_64.elf
+          echo "base=$(cd base-src && git rev-parse HEAD)" | tee revisions.txt
+          echo "cand=$(cd cand-src && git rev-parse HEAD)" | tee -a revisions.txt
+
+      - name: Interleaved A/B mcbench (same runner, same cores)
+        run: |
+          set -euo pipefail
+          CORE_LIST=$(python3 -c "import os;c=sorted(os.sched_getaffinity(0));print(','.join(str(x) for x in c))")
+          echo "cores: $CORE_LIST"
+          python3 - "$CORE_LIST" "${{ github.event.inputs.rounds || '5' }}" <<'PY' | tee ab.log
+          import statistics, subprocess, sys, time
+          cpus, rounds = sys.argv[1], int(sys.argv[2])
+          variants = {
+              "base": "base-src/build/kernel.elf",
+              "cand": "cand-src/build/kernel.elf",
+          }
+          def run_one(kernel):
+              cmd = ["taskset", "-c", cpus, "timeout", "90",
+                     "qemu-system-x86_64", "-machine", "microvm,accel=kvm", "-cpu", "host",
+                     "-smp", "4", "-m", "512M", "-nographic", "-no-reboot",
+                     "-global", "virtio-mmio.force-legacy=false",
+                     "-initrd", "mcbench-x86_64.elf", "-kernel", kernel]
+              out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   timeout=120).stdout.decode("latin1", "replace")
+              rec = {"pairs1": None, "pairs2": None, "pairs3": None, "call_rt": None, "rr_rt": None}
+              for line in out.splitlines():
+                  if "MCBENCH pairs=" in line:
+                      try:
+                          np = int(line.split("pairs=")[1].split()[0])
+                          cyc = int(line.split("cycles/op=")[1].split()[0])
+                          rec[f"pairs{np}"] = cyc
+                      except Exception:
+                          pass
+                  if "MCBENCH sel4bench" in line:
+                      for tok in line.split():
+                          if tok.startswith("call_rt="):
+                              rec["call_rt"] = int(tok.split("=")[1])
+                          if tok.startswith("rr_rt="):
+                              rec["rr_rt"] = int(tok.split("=")[1])
+              return rec
+          samples = {k: {f: [] for f in ("pairs1","pairs2","pairs3","call_rt","rr_rt")} for k in variants}
+          for r in range(rounds):
+              order = ["base", "cand"] if r % 2 == 0 else ["cand", "base"]
+              for name in order:
+                  rec = run_one(variants[name])
+                  for k, v in rec.items():
+                      if v is not None:
+                          samples[name][k].append(v)
+                  print(f"round {r+1} {name}: {rec}", flush=True)
+          print()
+          print("| metric | base median | cand median | delta |")
+          print("|---|---|---|---|")
+          for k in ("call_rt", "rr_rt", "pairs1", "pairs2", "pairs3"):
+              a, b = samples["base"][k], samples["cand"][k]
+              if not a or not b:
+                  print(f"| {k} | NA | NA | NA |")
+                  continue
+              ma, mb = statistics.median(a), statistics.median(b)
+              d = (ma - mb) / ma * 100.0 if ma else 0.0
+              print(f"| {k} | {ma:.0f} | {mb:.0f} | {d:+.1f}% |")
+          print()
+          print("BENCH_AB base=%s cand=%s rounds=%d" % (sys.argv[1], sys.argv[2], rounds))
+          PY
+
+      - name: Write summary
+        if: always()
+        run: |
+          {
+            echo "# Kernel IPC A/B (same GitHub Actions KVM runner)"
+            echo
+            cat revisions.txt || true
+            echo
+            sed -n '/^| metric/,$p' ab.log || cat ab.log || true
+            echo
+            echo "Order alternates base/cand then cand/base per round; median of each side."
+          } | tee ab-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload A/B log + summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-ab-kvm
+          path: |
+            ab.log
+            ab-summary.md
+            revisions.txt
+          retention-days: 30
