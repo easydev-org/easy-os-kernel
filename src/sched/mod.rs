@@ -1599,17 +1599,27 @@ pub(crate) fn fastpath_restore(next: usize) -> ! {
     let core = crate::smp::this_cpu() & (MAX_CORES - 1);
     let t = task_fast(next);
     let (cr3, tls_base, fpu_disabled, fptr) = (t.cr3, t.tls_base, t.fpu_disabled, t.regs.as_ptr());
-    // Hot path: same address space, same FS base, FPU already owned by `next`
-    // (or disabled with TS already set) -> straight to sysretq.
+    // Hot path: same address space and same FS base. seL4 lazyFPURestore
+    // toggles CR0.TS inline when switching between an FPU-enabled thread and
+    // an fpuDisabled thread (the server half of the benchmark pair); only an
+    // actual FPU owner change needs the out-of-line xsave/xrstor path.
     let cr3_ok = cr3 == 0 || CORE[core].cr3_root.load(Ordering::Relaxed) == cr3;
     let fs_ok = crate::percpu::CUR_USER_FS_BASE[core].load(Ordering::Relaxed) == tls_base;
-    let fpu_ok = if fpu_disabled {
-        CORE[core].fpu_ts.load(Ordering::Relaxed)
+    if !(cr3_ok && fs_ok) {
+        fastpath_restore_slow(core, next, t);
+    }
+    let ts = CORE[core].fpu_ts.load(Ordering::Relaxed);
+    if fpu_disabled {
+        if !ts {
+            crate::arch::fpu_disable_hw();
+            CORE[core].fpu_ts.store(true, Ordering::Relaxed);
+        }
+    } else if CORE[core].fpu_owner.load(Ordering::Relaxed) == next {
+        if ts {
+            CORE[core].fpu_ts.store(false, Ordering::Relaxed);
+            crate::arch::fpu_enable_hw();
+        }
     } else {
-        CORE[core].fpu_owner.load(Ordering::Relaxed) == next
-            && !CORE[core].fpu_ts.load(Ordering::Relaxed)
-    };
-    if !(cr3_ok && fs_ok && fpu_ok) {
         fastpath_restore_slow(core, next, t);
     }
     let ksp = if core == 0 { crate::gdt::kernel_stack_top() } else { crate::smp::ap_stack_top_pub(core) };
