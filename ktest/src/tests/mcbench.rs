@@ -42,17 +42,31 @@ static mut MCB_S_NOP_SUM: u64 = 0;
 
 #[inline]
 unsafe fn ts_before() -> u64 {
-    let lo: u32; let hi: u32;
-    core::arch::asm!("lfence", "rdtsc", out("eax") lo, out("edx") hi, options(nostack));
-    ((hi as u64) << 32) | lo as u64
+    #[cfg(target_arch = "x86_64")]
+    {
+        let lo: u32; let hi: u32;
+        core::arch::asm!("lfence", "rdtsc", out("eax") lo, out("edx") hi, options(nostack));
+        ((hi as u64) << 32) | lo as u64
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        arch_counter()
+    }
 }
 #[inline]
 unsafe fn ts_after() -> u64 {
-    let lo: u32; let hi: u32; let aux: u32;
-    core::arch::asm!("rdtscp", out("eax") lo, out("edx") hi, out("ecx") aux, options(nostack));
-    let _ = aux;
-    core::arch::asm!("lfence", options(nostack));
-    ((hi as u64) << 32) | lo as u64
+    #[cfg(target_arch = "x86_64")]
+    {
+        let lo: u32; let hi: u32; let aux: u32;
+        core::arch::asm!("rdtscp", out("eax") lo, out("edx") hi, out("ecx") aux, options(nostack));
+        let _ = aux;
+        core::arch::asm!("lfence", options(nostack));
+        ((hi as u64) << 32) | lo as u64
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        arch_counter()
+    }
 }
 
 #[no_mangle]
