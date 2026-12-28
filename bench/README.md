@@ -75,7 +75,29 @@ MCBENCH pairs=2 core=1 ...
 `ns/op` uses a TSC frequency calibrated against the 100 Hz clock page. The
 monitor polls with `SYS_YIELD` so the BSP does not starve its own core.
 
-## Measured example (reference KVM pod, 2026-12-26, `-c 0,2,4,6`)
+## Latest GitHub Actions KVM run (2026-12-28, run 52234440946)
+
+All numbers below were produced in one CI job on `ubuntu-26.04` (4 vCPU,
+`/dev/kvm`, same runner and pinning `BENCH_CPUS=0,1,2,3`, 3 rounds):
+
+| layer | metric | result |
+|---|---|---|
+| native Linux | Call+ReplyRecv round-trip | 21327 ns/op |
+| native Linux | eventfd signal+wait | 761 ns/op |
+| easyrt base-linux | Call+ReplyRecv round-trip | 22317 ns/op |
+| easyrt base-linux | eventfd signal+wait | 806 ns/op |
+| seL4 single-core (non-MCS) | `seL4_Call` / `seL4_ReplyRecv` (same-vspace) | 611 / 544 cycles/op |
+| seL4 single-core (MCS) | `seL4_Call` / `seL4_ReplyRecv` (same-vspace) | 617 / 599 cycles/op |
+| easyos single-core | `call_rt` / `rr_rt` (same caliber) | 672 / 667 cycles/op |
+| easyos mcbench | 1 / 2 / 3 pinned pairs | 797 / 821 / 886 cycles/op |
+| seL4-SMP4 | 1 / 2 / 3 pinned pairs | 2491 / 3826 / 6137 cycles/op |
+
+Single-core same-caliber gap vs seL4-MCS is ~9% on Call and ~11% on
+ReplyRecv on this CI runner; at 3 concurrent pairs easyos is **6.93x** the
+throughput of seL4-SMP. The `benchmark-kvm` artifact of the run carries the
+full `bench.log` and `bench-summary.md`.
+
+## Historical measured example (dev pod, 2026-12-26, `-c 0,2,4,6`)
 
 After the lazy-FPU / cached-CR3 / lock-free-VSpace-metadata / per-core-reply-lock
 changes (`88fa1e8a`) and the seL4-style fastpath (`f5e777f4`):
