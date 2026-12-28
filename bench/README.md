@@ -88,10 +88,23 @@ Final same-window run (2026-12-27, after the fastpath trims `af864f4d`..
 `a8895a16`, pinned to idle cores `126,121,115,113` on the 128-core host; the
 default `0,2,4,6` set was contended with loadavg ~24): easyos pairs=1 median
 **713** (min 690) cycles/op vs seL4-MCS Call **695** / ReplyRecv **596**.
-The easyos figure is one full Call+ReplyRecv round-trip; the two sel4bench
-numbers are one Call or one ReplyRecv each. Within measurement noise the
-single-core round-trip is at parity with seL4-MCS, and 3-pair multi-core
-throughput remains ~5x seL4-SMP4.
+All three numbers are the same caliber: a *complete* blocking syscall round
+trip. sel4bench's `seL4_Call` times the client's `Call` from entry to return
+(blocking until the server replies); `seL4_ReplyRecv` times the server's
+`ReplyRecv` from entry to return (blocking until the next Call arrives).
+Their sum is NOT a round trip; each is a full round trip from one side.
+easyos `pairs=1` is the same client Call loop.
+
+The same-caliber per-syscall measurement is also printed by mcbench as
+`MCBENCH sel4bench call_rt=... rr_rt=... call_half=... rr_half=...`
+(client Call start..end and server ReplyRecv start..end, 16 warmup + 16
+timed samples with the sel4bench cpuid/rdtsc/rdtscp sequence and overhead
+subtraction). Measured on idle cores `66,19,71,65` (2026-12-28, loadavg
+~22): easyos `call_rt=806 rr_rt=804` vs seL4-MCS `seL4_Call=692`,
+`seL4_ReplyRecv=592` — i.e. easyos is ~14% slower per blocking syscall than
+seL4-MCS at the same caliber; the tight-loop `pairs=1` average (~713)
+benefits from back-to-back calls in the same cache/branch state. 3-pair
+multi-core throughput remains ~5x seL4-SMP4.
 
 Base-linux matches native Linux within a few percent (the cost is the Linux
 socket/eventfd transport itself). easyos improved from ~16k/22k/66k cycles/op
