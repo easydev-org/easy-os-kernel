@@ -44,5 +44,6 @@ run bootabi     "$HERE/boot_abi.rs"     10485770
 run ipcnotify   "$HERE/ipc_notify.rs"   10485763
 run framevspace "$HERE/frame_vspace.rs" 10485765
 run safestage2  "$HERE/safe_stage2.rs"  10485766
+run archwrap    "$HERE/arch_wrappers.rs" 10485772
 
 if [ "$fail" -eq 0 ]; then echo "BASELINUX_ALL_PASS"; else echo "BASELINUX_FAIL"; exit 1; fi

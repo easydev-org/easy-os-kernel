@@ -766,6 +766,266 @@ pub unsafe fn ept_table_unmap(table: CPtr, level: u8) -> Result<()> {
 pub unsafe fn tcb_set_ept_root(tcb: CPtr, ept_pml4: CPtr) -> Result<()> {
     invoke(tcb, arch_labels::INV_TCBSETEPTROOT, &[], &[ept_pml4])
 }
+
+/// `TCB_CopyRegisters(source, suspend_source, resume_target, transfer_frame,
+/// transfer_integer, arch_flags)` on destination TCB `tcb`: the extra cap is
+/// the source TCB; the register flags are packed in MR0 as in libsel4
+/// (`CopyRegisters_suspendSource`=1, `resumeTarget`=2, `transferFrame`=4,
+/// `transferInteger`=8, `transferArch` in bits 8..15).
+pub unsafe fn tcb_copy_registers(
+    tcb: CPtr, source: CPtr, suspend_source: bool, resume_target: bool,
+    transfer_frame: bool, transfer_integer: bool, arch_flags: u8,
+) -> Result<()> {
+    let flags = (suspend_source as u64)
+        | ((resume_target as u64) << 1)
+        | ((transfer_frame as u64) << 2)
+        | ((transfer_integer as u64) << 3)
+        | ((arch_flags as u64) << 8);
+    invoke(tcb, INV_TCBCOPYREGISTERS, &[flags], &[source])
+}
+
+/// `CNode_CancelBadgedSends(index, depth)` on `root`.
+pub unsafe fn cnode_cancel_badged_sends(root: CPtr, index: u64, depth: u64) -> Result<()> {
+    invoke(root, INV_CNODECANCELBADGEDSENDS, &[index, depth], &[])
+}
+
+/// `ASIDControl_MakePool(untyped, root, index, depth)` (cross-arch label).
+pub unsafe fn asid_control_make_pool(
+    untyped: CPtr, root: CPtr, index: u64, depth: u64,
+) -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    let label = arch_labels::INV_X86ASIDCONTROLMAKEPOOL;
+    #[cfg(target_arch = "aarch64")]
+    let label = arch_labels::INV_ARMASIDCONTROLMAKEPOOL;
+    #[cfg(target_arch = "riscv64")]
+    let label = arch_labels::INV_RISCVASIDCONTROLMAKEPOOL;
+    invoke(ASIDCONTROL_SLOT, label, &[index, depth], &[untyped, root])
+}
+
+// ---- Domain schedule (all arches) -----------------------------------------
+
+/// `Domain_SetSet(domain, thread)` (extra cap: TCB).
+pub unsafe fn domain_set_set(domain: u64, tcb: CPtr) -> Result<()> {
+    invoke(DOMAIN_SLOT, INV_DOMAINSETSET, &[domain], &[tcb])
+}
+
+/// `Domain_ScheduleConfigure(index, domain, duration)`.
+pub unsafe fn domain_schedule_configure(index: u64, domain: u64, duration: u64) -> Result<()> {
+    invoke(DOMAIN_SLOT, INV_DOMAINSCHEDULECONFIGURE, &[index, domain, duration], &[])
+}
+
+/// `Domain_ScheduleSetStart(index)`.
+pub unsafe fn domain_schedule_set_start(index: u64) -> Result<()> {
+    invoke(DOMAIN_SLOT, INV_DOMAINSCHEDULESETSTART, &[index], &[])
+}
+
+// ---- SchedContext (MCS, all arches) ---------------------------------------
+
+/// `SchedContext_Bind(cap)` (extra cap: TCB or Notification).
+pub unsafe fn sched_context_bind(sc: CPtr, cap: CPtr) -> Result<()> {
+    invoke(sc, INV_SCHEDCONTEXTBIND, &[], &[cap])
+}
+
+/// `SchedContext_Unbind()`.
+pub unsafe fn sched_context_unbind(sc: CPtr) -> Result<()> {
+    invoke(sc, INV_SCHEDCONTEXTUNBIND, &[], &[])
+}
+
+/// `SchedContext_UnbindObject(cap)` (extra cap: TCB or Notification).
+pub unsafe fn sched_context_unbind_object(sc: CPtr, cap: CPtr) -> Result<()> {
+    invoke(sc, INV_SCHEDCONTEXTUNBINDOBJECT, &[], &[cap])
+}
+
+/// `SchedContext_YieldTo()` -> consumed time.
+pub unsafe fn sched_context_yield_to(sc: CPtr) -> Result<u64> {
+    invoke_ret1(sc, INV_SCHEDCONTEXTYIELDTO, &[], &[])
+}
+
+// ---- x86 I/O ports and I/O page tables ------------------------------------
+
+/// `X86IOPortControlIssue(first_port, last_port, root, index, depth)`:
+/// issue an IOPort capability covering [first_port, last_port].
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn ioport_control_issue(
+    first_port: u64, last_port: u64, root: CPtr, index: u64, depth: u64,
+) -> Result<()> {
+    invoke(CAP_IO_PORT_CONTROL as CPtr, arch_labels::INV_X86IOPORTCONTROLISSUE,
+        &[first_port, last_port, index, depth], &[root])
+}
+
+/// `X86IOPort_In8(port)`.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn ioport_in8(ioport: CPtr, port: u64) -> Result<u64> {
+    invoke_ret1(ioport, arch_labels::INV_X86IOPORTIN8, &[port], &[])
+}
+/// `X86IOPort_In16(port)`.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn ioport_in16(ioport: CPtr, port: u64) -> Result<u64> {
+    invoke_ret1(ioport, arch_labels::INV_X86IOPORTIN16, &[port], &[])
+}
+/// `X86IOPort_In32(port)`.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn ioport_in32(ioport: CPtr, port: u64) -> Result<u64> {
+    invoke_ret1(ioport, arch_labels::INV_X86IOPORTIN32, &[port], &[])
+}
+/// `X86IOPort_Out8(port, data)`.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn ioport_out8(ioport: CPtr, port: u64, data: u64) -> Result<()> {
+    invoke(ioport, arch_labels::INV_X86IOPORTOUT8, &[port, data], &[])
+}
+/// `X86IOPort_Out16(port, data)`.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn ioport_out16(ioport: CPtr, port: u64, data: u64) -> Result<()> {
+    invoke(ioport, arch_labels::INV_X86IOPORTOUT16, &[port, data], &[])
+}
+/// `X86IOPort_Out32(port, data)`.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn ioport_out32(ioport: CPtr, port: u64, data: u64) -> Result<()> {
+    invoke(ioport, arch_labels::INV_X86IOPORTOUT32, &[port, data], &[])
+}
+
+/// `X86IOPageTable_Map(iospace, ioaddr)`: map an I/O page table into an
+/// IOSpace at `ioaddr` (extra cap: IOSpace).
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn iopt_map(iopt: CPtr, iospace: CPtr, ioaddr: u64) -> Result<()> {
+    invoke(iopt, arch_labels::INV_X86IOPAGETABLEMAP, &[ioaddr], &[iospace])
+}
+/// `X86IOPageTable_Unmap()`.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn iopt_unmap(iopt: CPtr) -> Result<()> {
+    invoke(iopt, arch_labels::INV_X86IOPAGETABLEUNMAP, &[], &[])
+}
+
+// ---- PageTable Map/Unmap wrappers (all arches) ----------------------------
+
+/// `X86PDPT_Map(vspace, vaddr, attr)` (level 1) on x86_64; on aarch64 and
+/// riscv64 `PageTable_Map` is auto-level (the level argument is ignored).
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn pdpt_map(pdpt: CPtr, vspace: CPtr, vaddr: u64, attr: u64) -> Result<()> {
+    invoke(pdpt, arch_labels::INV_X86PDPTMAP, &[vaddr, attr], &[vspace])
+}
+/// `X86PDPT_Unmap()`.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn pdpt_unmap(pdpt: CPtr) -> Result<()> {
+    invoke(pdpt, arch_labels::INV_X86PDPTUNMAP, &[], &[])
+}
+/// `X86PageDirectory_Map(vspace, vaddr, attr)` (level 2).
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn page_directory_map(pd: CPtr, vspace: CPtr, vaddr: u64, attr: u64) -> Result<()> {
+    invoke(pd, arch_labels::INV_X86PAGEDIRECTORYMAP, &[vaddr, attr], &[vspace])
+}
+/// `X86PageDirectory_Unmap()`.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn page_directory_unmap(pd: CPtr) -> Result<()> {
+    invoke(pd, arch_labels::INV_X86PAGEDIRECTORYUNMAP, &[], &[])
+}
+/// `PageTable_Map(vspace, vaddr, attr)` (x86 level 3, aarch64/riscv auto-level).
+pub unsafe fn page_table_map(pt: CPtr, vspace: CPtr, vaddr: u64, attr: u64) -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    let label = arch_labels::INV_X86PAGETABLEMAP;
+    #[cfg(target_arch = "aarch64")]
+    let label = arch_labels::INV_ARMPAGETABLEMAP;
+    #[cfg(target_arch = "riscv64")]
+    let label = arch_labels::INV_RISCVPAGETABLEMAP;
+    invoke(pt, label, &[vaddr, attr], &[vspace])
+}
+/// `PageTable_Unmap()`.
+pub unsafe fn page_table_unmap(pt: CPtr) -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    let label = arch_labels::INV_X86PAGETABLEUNMAP;
+    #[cfg(target_arch = "aarch64")]
+    let label = arch_labels::INV_ARMPAGETABLEUNMAP;
+    #[cfg(target_arch = "riscv64")]
+    let label = arch_labels::INV_RISCVPAGETABLEUNMAP;
+    invoke(pt, label, &[], &[])
+}
+
+// ---- aarch64 VCPU / cache / VSpace cache wrappers -------------------------
+
+/// `ARMVCPU_ReadReg(field)` -> value.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn vcpu_read_reg(vcpu: CPtr, field: u64) -> Result<u64> {
+    invoke_ret1(vcpu, arch_labels::INV_ARMVCPUREADREG, &[field], &[])
+}
+/// `ARMVCPU_WriteReg(field, value)`.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn vcpu_write_reg(vcpu: CPtr, field: u64, value: u64) -> Result<()> {
+    invoke(vcpu, arch_labels::INV_ARMVCPUWRITEREG, &[field, value], &[])
+}
+/// `ARMVCPU_InjectIRQ(virq, priority, group, index)` (MR0 packed as in seL4).
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn vcpu_inject_irq(
+    vcpu: CPtr, virq: u64, priority: u64, group: u64, index: u64,
+) -> Result<()> {
+    let mr0 = (virq & 0xffff)
+        | ((priority & 0xff) << 16)
+        | ((group & 0xff) << 24)
+        | ((index & 0xff) << 32);
+    invoke(vcpu, arch_labels::INV_ARMVCPUINJECTIRQ, &[mr0], &[])
+}
+/// `ARMVCPU_AckVPPI(irq)`.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn vcpu_ack_vppi(vcpu: CPtr, irq: u64) -> Result<()> {
+    invoke(vcpu, arch_labels::INV_ARMVCPUACKVPPI, &[irq], &[])
+}
+
+/// aarch64 page cache operation (`Clean_Data`/`Invalidate_Data`/
+/// `CleanInvalidate_Data`/`Unify_Instruction`) over [start_offset, end_offset).
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn page_cache_op(frame: CPtr, kind: PageCacheOp, start: u64, end: u64) -> Result<()> {
+    let label = match kind {
+        PageCacheOp::CleanData => arch_labels::INV_ARMPAGECLEAN_DATA,
+        PageCacheOp::InvalidateData => arch_labels::INV_ARMPAGEINVALIDATE_DATA,
+        PageCacheOp::CleanInvalidateData => arch_labels::INV_ARMPAGECLEANINVALIDATE_DATA,
+        PageCacheOp::UnifyInstruction => arch_labels::INV_ARMPAGEUNIFY_INSTRUCTION,
+    };
+    invoke(frame, label, &[start, end], &[])
+}
+/// aarch64 VSpace cache operation over [start, end).
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn vspace_cache_op(vspace: CPtr, kind: VSpaceCacheOp, start: u64, end: u64) -> Result<()> {
+    let label = match kind {
+        VSpaceCacheOp::CleanData => arch_labels::INV_ARMVSPACECLEAN_DATA,
+        VSpaceCacheOp::InvalidateData => arch_labels::INV_ARMVSPACEINVALIDATE_DATA,
+        VSpaceCacheOp::CleanInvalidateData => arch_labels::INV_ARMVSPACECLEANINVALIDATE_DATA,
+        VSpaceCacheOp::UnifyInstruction => arch_labels::INV_ARMVSPACEUNIFY_INSTRUCTION,
+    };
+    invoke(vspace, label, &[start, end], &[])
+}
+/// aarch64 page cache operation selector.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+pub enum PageCacheOp { CleanData, InvalidateData, CleanInvalidateData, UnifyInstruction }
+/// aarch64 VSpace cache operation selector.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+pub enum VSpaceCacheOp { CleanData, InvalidateData, CleanInvalidateData, UnifyInstruction }
+
+/// aarch64 `IRQControl_GetTrigger(irq, trigger, root, index, depth)`.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn irq_control_get_trigger(
+    irq: u64, trigger: bool, root: CPtr, index: u64, depth: u64,
+) -> Result<()> {
+    invoke(IRQCONTROL_SLOT, arch_labels::INV_ARMIRQISSUEIRQHANDLERTRIGGER,
+        &[irq, trigger as u64, index, depth], &[root])
+}
+/// aarch64 `IRQControl_GetTriggerCore(irq, trigger, root, index, depth, target)`.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn irq_control_get_trigger_core(
+    irq: u64, trigger: bool, root: CPtr, index: u64, depth: u64, target: u64,
+) -> Result<()> {
+    invoke(IRQCONTROL_SLOT, arch_labels::INV_ARMIRQISSUEIRQHANDLERTRIGGERCORE,
+        &[irq, trigger as u64, index, depth, target], &[root])
+}
+
+/// riscv64 `IRQControl_GetTrigger(irq, trigger, root, index, depth)`.
+#[cfg(target_arch = "riscv64")]
+pub unsafe fn irq_control_get_trigger(
+    irq: u64, trigger: bool, root: CPtr, index: u64, depth: u64,
+) -> Result<()> {
+    invoke(IRQCONTROL_SLOT, arch_labels::INV_RISCVIRQISSUEIRQHANDLERTRIGGER,
+        &[irq, trigger as u64, index, depth], &[root])
+}
 /// `IRQHandler_SetNotification`
 pub unsafe fn irq_handler_set_notification(irq_handler: CPtr, notification: CPtr) -> Result<()> {
     invoke(irq_handler, INV_IRQSETIRQHANDLER, &[], &[notification])

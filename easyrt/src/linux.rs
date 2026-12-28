@@ -210,6 +210,9 @@ const K_VCPU: u64 = 18;
 const K_IO_PORT: u64 = 19;
 const K_IO_PAGE_TABLE: u64 = 20;
 const K_IO_SPACE: u64 = 21;
+const K_IO_PORT_CONTROL: u64 = 22;
+const K_PAGE_TABLE: u64 = 23;
+const K_EPT_TABLE: u64 = 24;
 
 #[derive(Clone, Copy)]
 struct Obj {
@@ -331,6 +334,10 @@ struct TcbState {
 const EMPTY_TCB: TcbState = TcbState { exists: false, regs: [0; 36], tls: 0, flags: 0, prio: 0, mcp: 0, tls_set: false };
 static mut TCBS: [TcbState; 16] = [EMPTY_TCB; 16];
 static mut TCB_NEXT: usize = 1;
+/// SchedContext binding state (0 = unbound, 1 = TCB, 2 = notification).
+static mut SC_BOUND: [u8; 64] = [0; 64];
+/// Bound TCB index for a SchedContext.
+static mut SC_OBJ: [u64; 64] = [0; 64];
 
 static mut FRAME_FD: i64 = -1;
 static mut FRAME_NEXT: u64 = 1;   // in 4K units
@@ -381,7 +388,7 @@ pub unsafe fn init() {
     OBJ[CAP_ASID_CONTROL] = Obj { kind: K_ASIDCTL, a: 0, b: 0, rights: 0x0f, badge: 0, aux: 0 }; mark_used(CAP_ASID_CONTROL);
     OBJ[CAP_INIT_THREAD_ASID_POOL] = Obj { kind: K_ASIDPOOL, a: 0, b: 0, rights: 0x0f, badge: 0, aux: 0 }; mark_used(CAP_INIT_THREAD_ASID_POOL);
     #[cfg(target_arch = "x86_64")]
-    { OBJ[CAP_IO_PORT_CONTROL] = Obj { kind: K_DOMAIN, a: 0, b: 0, rights: 0x0f, badge: 0, aux: 0 }; mark_used(CAP_IO_PORT_CONTROL); }
+    { OBJ[CAP_IO_PORT_CONTROL] = Obj { kind: K_IO_PORT_CONTROL, a: 0, b: 0, rights: 0x0f, badge: 0, aux: 0 }; mark_used(CAP_IO_PORT_CONTROL); }
     OBJ[CAP_BOOTINFO_FRAME] = Obj { kind: K_FRAME, a: 0, b: 4096, rights: 0x0f, badge: 0, aux: 0 }; mark_used(CAP_BOOTINFO_FRAME);
     OBJ[CAP_INIT_THREAD_IPCBUFFER] = Obj { kind: K_FRAME, a: 0, b: 4096, rights: 0x0f, badge: 0, aux: 0 }; mark_used(CAP_INIT_THREAD_IPCBUFFER);
     OBJ[CAP_DOMAIN] = Obj { kind: K_DOMAIN, a: 0, b: 0, rights: 0x0f, badge: 0, aux: 0 }; mark_used(CAP_DOMAIN);
@@ -722,6 +729,7 @@ unsafe fn cap_type_word(k: u64) -> u64 {
         K_SC => 22, K_SCHEDCTL => 24, K_ASIDCTL => 11, K_ASIDPOOL => 13,
         K_FRAME => 1, K_VSPACE => 9, K_ZOMBIE => 18, K_EPT_PML4 => 29,
         K_VCPU => 21, K_IO_PORT => 19, K_IO_PAGE_TABLE => 17, K_IO_SPACE => 15,
+        K_PAGE_TABLE => 3, K_IO_PORT_CONTROL => 31,
         _ => 0,
     }
 }
@@ -825,7 +833,14 @@ unsafe fn invoke_cap(cap: u64, info: u64, mr: [u64; 4]) -> SysOut {
                 ok_out()
             }
             INV_CNODEROTATE => err_out(SE_ILLEGAL_OPERATION),
-            INV_CNODECANCELBADGEDSENDS => ok_out(),
+            INV_CNODECANCELBADGEDSENDS => {
+                if len < 2 { return err_out(SE_TRUNCATED_MESSAGE); }
+                let idx = a(0) & 0xffff_ffff;
+                if !matches!(cnode_lookup(cap, idx), Some((c, _, _)) if c.kind == K_ENDPOINT) {
+                    return err_out(SE_ILLEGAL_OPERATION);
+                }
+                ok_out()
+            }
             _ => err_out(SE_ILLEGAL_OPERATION),
         },
         K_TCB => tcb_invoke(cap, o, label as u32, len, args, &caps, true),
@@ -868,8 +883,32 @@ unsafe fn invoke_cap(cap: u64, info: u64, mr: [u64; 4]) -> SysOut {
         },
         K_SC => match label as u32 {
             INV_SCHEDCONTEXTCONSUMED => put_msg(0, &[0], 0, 0),
-            INV_SCHEDCONTEXTBIND | INV_SCHEDCONTEXTUNBIND | INV_SCHEDCONTEXTUNBINDOBJECT => ok_out(),
-            INV_SCHEDCONTEXTYIELDTO => ok_out(),
+            INV_SCHEDCONTEXTBIND => {
+                if caps.is_empty() { return err_out(SE_TRUNCATED_MESSAGE); }
+                let kind = obj_at(caps[0] as usize).map(|c| c.kind).unwrap_or(0);
+                if kind != K_TCB && kind != K_NOTIF { return err_out(SE_INVALID_CAPABILITY); }
+                // Track binding on the SC so YieldTo / unbind behave like the
+                // kernel: an unbound SC rejects YieldTo.
+                SC_BOUND[o.a as usize] = if kind == K_TCB { 1 } else { 2 };
+                if kind == K_TCB { SC_OBJ[o.a as usize] = obj_at(caps[0] as usize).map(|c| c.a).unwrap_or(0); }
+                ok_out()
+            }
+            INV_SCHEDCONTEXTUNBINDOBJECT => {
+                if caps.is_empty() { return err_out(SE_TRUNCATED_MESSAGE); }
+                if SC_BOUND[o.a as usize] == 0 { return err_out(SE_ILLEGAL_OPERATION); }
+                SC_BOUND[o.a as usize] = 0;
+                ok_out()
+            }
+            INV_SCHEDCONTEXTUNBIND => {
+                SC_BOUND[o.a as usize] = 0;
+                ok_out()
+            }
+            INV_SCHEDCONTEXTYIELDTO => {
+                if SC_BOUND[o.a as usize] != 1 || SC_OBJ[o.a as usize] == 0 {
+                    return err_out(SE_ILLEGAL_OPERATION);
+                }
+                put_msg(0, &[0], 0, 0)
+            }
             _ => err_out(SE_ILLEGAL_OPERATION),
         },
         K_DOMAIN => match label as u32 {
@@ -877,11 +916,53 @@ unsafe fn invoke_cap(cap: u64, info: u64, mr: [u64; 4]) -> SysOut {
             INV_DOMAINSCHEDULECONFIGURE | INV_DOMAINSCHEDULESETSTART => ok_out(),
             _ => err_out(SE_ILLEGAL_OPERATION),
         },
-        K_ASIDCTL | K_ASIDPOOL => match label as u32 {
-            52 | 53 | 54 | 55 | 56 | 57 | 44 | 45 => ok_out(),
-            _ => err_out(SE_ILLEGAL_OPERATION),
-        },
+        K_ASIDCTL => {
+            // MakePool: x86 54, arm 53, riscv 44; creates a pool cap at
+            // index in the extra root CNode. Any other label is Assign/other.
+            let make_pool = {
+                #[cfg(target_arch = "x86_64")] { label as u32 == 54 }
+                #[cfg(target_arch = "aarch64")] { label as u32 == 53 }
+                #[cfg(target_arch = "riscv64")] { label as u32 == 44 }
+            };
+            if make_pool {
+                if len < 2 || caps.is_empty() { return err_out(SE_TRUNCATED_MESSAGE); }
+                let idx = a(0) & 0xffff_ffff;
+                let root = if caps.len() > 1 && caps[1] != 0 { caps[1] } else { CAP_INIT_THREAD_CNODE as u64 };
+                if cnode_lookup(root, idx).is_some() { return err_out(SE_DELETE_FIRST); }
+                let no = Obj { kind: K_ASIDPOOL, a: idx, b: 0, rights: 0x0f, badge: 0, aux: 0 };
+                if cnode_put(root, idx, no) { ok_out() } else { err_out(SE_DELETE_FIRST) }
+            } else {
+                ok_out()
+            }
+        }
+        K_ASIDPOOL => {
+            let assign = {
+                #[cfg(target_arch = "x86_64")] { label as u32 == 55 }
+                #[cfg(target_arch = "aarch64")] { label as u32 == 54 }
+                #[cfg(target_arch = "riscv64")] { label as u32 == 45 }
+            };
+            if assign { ok_out() } else { err_out(SE_ILLEGAL_OPERATION) }
+        }
+        K_IO_PORT_CONTROL => {
+            if len < 4 || caps.is_empty() { return err_out(SE_TRUNCATED_MESSAGE); }
+            let first = a(0) & 0xffff;
+            let last = a(1) & 0xffff;
+            if last < first { return err_out(SE_INVALID_ARGUMENT); }
+            let root = if caps[0] != 0 { caps[0] } else { CAP_INIT_THREAD_CNODE as u64 };
+            let idx = a(2) & 0xffff_ffff;
+            if cnode_lookup(root, idx).is_some() { return err_out(SE_DELETE_FIRST); }
+            let no = Obj { kind: K_IO_PORT, a: first | (last << 16), b: 0, rights: 0x0f, badge: 0, aux: 0 };
+            if cnode_put(root, idx, no) { ok_out() } else { err_out(SE_DELETE_FIRST) }
+        }
         K_FRAME => frame_invoke(o, label as u32, len, args, &caps),
+        K_PAGE_TABLE => {
+            let ok = {
+                #[cfg(target_arch = "x86_64")] { matches!(label as u32, 39 | 40 | 43 | 44 | 45 | 46) }
+                #[cfg(target_arch = "aarch64")] { matches!(label as u32, 44 | 45) }
+                #[cfg(target_arch = "riscv64")] { matches!(label as u32, 39 | 40) }
+            };
+            if ok { ok_out() } else { err_out(SE_ILLEGAL_OPERATION) }
+        }
         K_VSPACE => {
             // VSpace_* invocations: only ARM VSpace clean/invalidate exist.
             match label as u32 {
@@ -890,16 +971,69 @@ unsafe fn invoke_cap(cap: u64, info: u64, mr: [u64; 4]) -> SysOut {
             }
         }
         K_EPT_PML4 => match label as u32 {
-            70 | 71 | 72 | 73 | 74 | 75 => ok_out(),
+            53 | 72..=77 => ok_out(),
             _ => err_out(SE_ILLEGAL_OPERATION),
         },
-        K_VCPU => match label as u32 {
+        K_EPT_TABLE => match label as u32 {
+            72..=77 => {
+                if matches!(label as u32, 72 | 74 | 76) {
+                    if len < 2 || caps.is_empty() { return err_out(SE_TRUNCATED_MESSAGE); }
+                    if !matches!(obj_at(caps[0] as usize), Some(c) if c.kind == K_EPT_PML4) {
+                        return err_out(SE_INVALID_CAPABILITY);
+                    }
+                }
+                ok_out()
+            }
+            _ => err_out(SE_ILLEGAL_OPERATION),
+        },
+        K_VCPU => {
             // X86VCPUSetTCB/ReadVMCS/WriteVMCS/Enable-DisableIOPort/
-            // WriteRegisters/ReadMSR/WriteMSRs; ARM equivalents.
-            58 | 59 | 60 | 61 | 62 | 64 | 65 | 66 | 67 | 68 | 69 | 76 | 77 => ok_out(),
-            _ => err_out(SE_ILLEGAL_OPERATION),
-        },
-        K_IO_PAGE_TABLE | K_IO_PORT | K_IO_SPACE => ok_out(),
+            // WriteRegisters/ReadMSR/WriteMSRs; ARM VCPUSetTCB/InjectIRQ/
+            // ReadReg/WriteReg/AckVPPI.
+            let ok = {
+                #[cfg(target_arch = "x86_64")]
+                { matches!(label as u32, 41 | 42 | 65..=77) }
+                #[cfg(target_arch = "aarch64")]
+                { matches!(label as u32, 55..=59) }
+                #[cfg(target_arch = "riscv64")]
+                { false }
+            };
+            if ok { ok_out() } else { err_out(SE_ILLEGAL_OPERATION) }
+        }
+        K_IO_PORT => {
+            let ok = {
+                #[cfg(target_arch = "x86_64")]
+                { matches!(label as u32, 57..=62) }
+                #[cfg(not(target_arch = "x86_64"))]
+                { false }
+            };
+            if !ok { return err_out(SE_ILLEGAL_OPERATION); }
+            // Check [port, port+size) lies inside the cap's [first, last] range.
+            let (first, last) = (o.a & 0xffff, (o.a >> 16) & 0xffff);
+            let size = match label as u32 { 57 | 60 => 1, 58 | 61 => 2, _ => 4 };
+            let port = a(0) & 0xffff;
+            if port < first || port + size - 1 > last { return err_out(SE_ILLEGAL_OPERATION); }
+            let out = matches!(label as u32, 60..=62);
+            if out && len < 2 { return err_out(SE_TRUNCATED_MESSAGE); }
+            if out { ok_out() } else { put_msg(0, &[0], 0, 0) }
+        }
+        K_IO_PAGE_TABLE => {
+            let (map_lbl, unmap_lbl) = {
+                #[cfg(target_arch = "x86_64")] { (47u32, 48u32) }
+                #[cfg(target_arch = "aarch64")] { (86u32, 113u32) }
+                #[cfg(target_arch = "riscv64")] { (u32::MAX, u32::MAX) }
+            };
+            let l = label as u32;
+            if l == map_lbl {
+                if len < 1 || caps.is_empty() { return err_out(SE_TRUNCATED_MESSAGE); }
+                if !matches!(obj_at(caps[0] as usize), Some(c) if c.kind == K_IO_SPACE) {
+                    return err_out(SE_INVALID_CAPABILITY);
+                }
+                ok_out()
+            } else if l == unmap_lbl { ok_out() }
+            else { err_out(SE_ILLEGAL_OPERATION) }
+        }
+        K_IO_SPACE => ok_out(),
         K_ZOMBIE => err_out(SE_ILLEGAL_OPERATION),
         // Endpoints/notifications invoked with Call: do a send.
         K_ENDPOINT | K_NOTIF => {
@@ -981,6 +1115,13 @@ unsafe fn retype_into(
             Obj { kind: K_EPT_PML4, a: node_offset + i, b: size_bits, rights: 0x0f, badge: 0, aux: 0 }
         } else if {
             #[cfg(target_arch = "x86_64")]
+            { ty == OT_X86_EPT_PDPT || ty == OT_X86_EPT_PD || ty == OT_X86_EPT_PT }
+            #[cfg(not(target_arch = "x86_64"))]
+            { false }
+        } {
+            Obj { kind: K_EPT_TABLE, a: node_offset + i, b: size_bits, rights: 0x0f, badge: 0, aux: 0 }
+        } else if {
+            #[cfg(target_arch = "x86_64")]
             { ty == OT_X86_VCPU }
             #[cfg(target_arch = "aarch64")]
             { ty == OT_ARM_VCPU }
@@ -995,6 +1136,15 @@ unsafe fn retype_into(
             { false }
         } {
             Obj { kind: K_IO_PAGE_TABLE, a: node_offset + i, b: size_bits, rights: 0x0f, badge: 0, aux: 0 }
+        } else if {
+            #[cfg(target_arch = "x86_64")]
+            { ty == OT_X86_PAGE_TABLE || ty == OT_X86_PAGE_DIRECTORY || ty == OT_X86_PDPT }
+            #[cfg(target_arch = "aarch64")]
+            { ty == OT_ARM_PAGE_TABLE }
+            #[cfg(target_arch = "riscv64")]
+            { ty == OT_RISCV_PAGE_TABLE && size_bits != 0 }
+        } {
+            Obj { kind: K_PAGE_TABLE, a: node_offset + i, b: size_bits, rights: 0x0f, badge: 0, aux: 0 }
         } else if is_frame {
             let fsize = 1u64 << size_bits.min(30);
             let pages = (fsize / 4096).max(1);
@@ -1046,6 +1196,33 @@ unsafe fn frame_invoke(o: Obj, label: u32, len: usize, args: &[u64], caps: &[u64
         ok_out()
     } else if label == page_getaddr_label() {
         put_msg(0, &[0x1000_0000 + o.a * 4096], 0, 0)
+    } else if {
+        #[cfg(target_arch = "x86_64")]
+        { label == 53 }
+        #[cfg(not(target_arch = "x86_64"))]
+        { false }
+    } {
+        // X86Page_MapEPT(gpa, rights, attrs) + EPT PML4 extra cap.
+        if len < 3 || caps.is_empty() || caps[0] == 0 { return err_out(SE_TRUNCATED_MESSAGE); }
+        let ok = matches!(obj_at(caps[0] as usize), Some(c) if c.kind == K_EPT_PML4);
+        if !ok { return err_out(SE_INVALID_CAPABILITY); }
+        // seL4: rights must grant at least READ or WRITE.
+        if args[1] & (CAP_READ | CAP_WRITE) == 0 { return err_out(SE_INVALID_CAPABILITY); }
+        if args[0] & (size - 1) != 0 { return err_out(SE_ALIGNMENT_ERROR); }
+        ok_out()
+    } else if {
+        #[cfg(target_arch = "x86_64")]
+        { label == 51 }
+        #[cfg(not(target_arch = "x86_64"))]
+        { false }
+    } {
+        // X86Page_MapIO(rights, ioaddr) + IOSpace extra cap; 4 KiB frames only.
+        if len < 2 || caps.is_empty() || caps[0] == 0 { return err_out(SE_TRUNCATED_MESSAGE); }
+        let ok = matches!(obj_at(caps[0] as usize), Some(c) if c.kind == K_IO_SPACE);
+        if !ok { return err_out(SE_INVALID_CAPABILITY); }
+        if size != 4096 { return err_out(SE_INVALID_CAPABILITY); }
+        if args[0] & (CAP_READ | CAP_WRITE) == 0 { return err_out(SE_INVALID_ARGUMENT); }
+        ok_out()
     } else {
         err_out(SE_ILLEGAL_OPERATION)
     }
@@ -1063,6 +1240,12 @@ unsafe fn tcb_invoke(cap: u64, o: Obj, label: u32, len: usize, args: &[u64], cap
     match label {
         INV_TCBCONFIGURE => {
             if len < 3 || caps.len() < 3 { return err_out(SE_TRUNCATED_MESSAGE); }
+            if !matches!(obj_at(caps[1] as usize), Some(c) if c.kind == K_VSPACE) {
+                return err_out(SE_ILLEGAL_OPERATION);
+            }
+            if a(2) != 0 && !matches!(obj_at(caps[2] as usize), Some(c) if c.kind == K_FRAME) {
+                return err_out(SE_ILLEGAL_OPERATION);
+            }
             if t < TCBS.len() { TCBS[t].exists = true; }
             ok_out()
         }
@@ -1071,7 +1254,16 @@ unsafe fn tcb_invoke(cap: u64, o: Obj, label: u32, len: usize, args: &[u64], cap
             if a(0) & ((1u64 << IPC_BUF_SIZE_BITS) - 1) != 0 { return err_out(SE_ALIGNMENT_ERROR); }
             ok_out()
         }
-        INV_TCBSETSPACE => ok_out(),
+        INV_TCBSETSPACE => {
+            if len < 2 || caps.len() < 3 { return err_out(SE_TRUNCATED_MESSAGE); }
+            if !matches!(obj_at(caps[1] as usize), Some(c) if c.kind == K_CNODE) {
+                return err_out(SE_ILLEGAL_OPERATION);
+            }
+            if !matches!(obj_at(caps[2] as usize), Some(c) if c.kind == K_VSPACE) {
+                return err_out(SE_ILLEGAL_OPERATION);
+            }
+            ok_out()
+        }
         INV_TCBSETSCHEDPARAMS => {
             if len < 2 || caps.len() < 3 { return err_out(SE_TRUNCATED_MESSAGE); }
             if t < TCBS.len() { TCBS[t].mcp = a(0); TCBS[t].prio = a(1); }
@@ -1122,7 +1314,54 @@ unsafe fn tcb_invoke(cap: u64, o: Obj, label: u32, len: usize, args: &[u64], cap
             }
             ok_out()
         }
-        INV_TCBCOPYREGISTERS => ok_out(),
+        65 => {
+            // x86 TCB_SetEPTRoot: extra cap must be an EPT PML4 cap.
+            #[cfg(target_arch = "x86_64")]
+            {
+                if caps.is_empty() { return err_out(SE_TRUNCATED_MESSAGE); }
+                if !matches!(obj_at(caps[0] as usize), Some(c) if c.kind == K_EPT_PML4) {
+                    return err_out(SE_ILLEGAL_OPERATION);
+                }
+                ok_out()
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            { err_out(SE_ILLEGAL_OPERATION) }
+        }
+        INV_TCBCOPYREGISTERS => {
+            if len < 1 || caps.is_empty() { return err_out(SE_TRUNCATED_MESSAGE); }
+            let flags = a(0);
+            let src = match obj_at(caps[0] as usize) {
+                Some(c) if c.kind == K_TCB => c.a as usize,
+                _ => return err_out(SE_INVALID_CAPABILITY),
+            };
+            if src == 0 || src >= TCBS.len() || !TCBS[src].exists { return err_out(SE_ILLEGAL_OPERATION); }
+            if t == 0 || t >= TCBS.len() { return err_out(SE_ILLEGAL_OPERATION); }
+            let transfer_frame = flags & 4 != 0;
+            let transfer_integer = flags & 8 != 0;
+            // seL4 UserContext order: frame regs [0..nf], integer regs
+            // [nf..total]. base-linux keeps the same indices in TcbState.regs.
+            let nf = {
+                #[cfg(target_arch = "x86_64")] { 18usize }
+                #[cfg(target_arch = "aarch64")] { 17usize }
+                #[cfg(target_arch = "riscv64")] { 16usize }
+            };
+            let total = {
+                #[cfg(target_arch = "x86_64")] { 20usize }
+                #[cfg(target_arch = "aarch64")] { 36usize }
+                #[cfg(target_arch = "riscv64")] { 32usize }
+            };
+            let (lo, hi) = match (transfer_frame, transfer_integer) {
+                (true, true) => (0usize, total),
+                (true, false) => (0usize, nf),
+                (false, true) => (nf, total),
+                (false, false) => (0usize, 0usize),
+            };
+            let src_regs = TCBS[src].regs;
+            for i in lo..hi { TCBS[t].regs[i] = src_regs[i]; }
+            if transfer_integer && TCBS[src].tls_set { TCBS[t].tls = TCBS[src].tls; }
+            TCBS[t].exists = true;
+            ok_out()
+        }
         _ => err_out(SE_ILLEGAL_OPERATION),
     }
 }
