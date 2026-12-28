@@ -2,6 +2,8 @@
 #![allow(dead_code)]
 
 pub const MAX_CPUS: usize = 8;
+/// BootInfo numNodes (seL4 CONFIG_MAX_NUM_NODES).
+pub const NUM_NODES: usize = MAX_CPUS;
 pub struct Pad64<T>(pub T);
 
 pub static AP_STAGE: [Pad64<core::sync::atomic::AtomicU64>; MAX_CPUS] =

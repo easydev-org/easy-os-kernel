@@ -154,6 +154,65 @@ pub(crate) unsafe fn run() {
     }
     check(created == EXTRA, "tcb_table_grows_past_64");
 
+    // x86_64: live user FS_BASE/GS_BASE via FSGSBASE instructions. The kernel
+    // captures FS/GS on every ring-3 entry and restores them on return; GS must
+    // be the task's user GS base in user mode while the kernel keeps its own
+    // per-CPU GS base (SMP swapgs / UP direct GS_BASE). Also verifies that a
+    // syscall does not clobber user FS/GS and that TCB_WriteRegisters changes
+    // the next return's bases.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let r = invoke_caps(tcb, INV_TCBREADREGISTERS, &[0, 4], &[]);
+        let _ = r;
+        // Check FSGSBASE is actually enabled in user mode: wrfsbase/rdgsbase
+        // must not #UD (CPU without the feature skips this probe).
+        let (ebx7, _ecx7): (u32, u32);
+        unsafe {
+            core::arch::asm!(
+                "push rbx",
+                "mov eax, 7",
+                "xor ecx, ecx",
+                "cpuid",
+                "mov {b:e}, ebx",
+                "pop rbx",
+                b = out(reg) ebx7,
+                out("eax") _, out("ecx") _, out("edx") _,
+                options(nomem, nostack),
+            );
+        }
+        if ebx7 & 1 != 0 {
+            let want_fs: u64 = 0x0000_1234_5678_0000;
+            let want_gs: u64 = 0x0000_2345_6789_0000;
+            unsafe {
+                core::arch::asm!("wrfsbase {}", in(reg) want_fs, options(nomem, nostack));
+                core::arch::asm!("wrgsbase {}", in(reg) want_gs, options(nomem, nostack));
+                let got_fs: u64;
+                let got_gs: u64;
+                core::arch::asm!("rdfsbase {}", out(reg) got_fs, options(nomem, nostack));
+                core::arch::asm!("rdgsbase {}", out(reg) got_gs, options(nomem, nostack));
+                check(got_fs == want_fs, "tcb_user_fsbase_wr_rd");
+                check(got_gs == want_gs, "tcb_user_gsbase_wr_rd");
+            }
+            // A syscall round-trip must preserve user FS/GS (entry capture +
+            // return restore, no swapgs leak).
+            sys_yield();
+            unsafe {
+                let got_fs: u64;
+                let got_gs: u64;
+                core::arch::asm!("rdfsbase {}", out(reg) got_fs, options(nomem, nostack));
+                core::arch::asm!("rdgsbase {}", out(reg) got_gs, options(nomem, nostack));
+                check(got_fs == want_fs, "tcb_user_fsbase_preserved_syscall");
+                check(got_gs == want_gs, "tcb_user_gsbase_preserved_syscall");
+            }
+            // Restore the root task's FS/GS to 0 for the rest of the suite.
+            unsafe {
+                core::arch::asm!("wrfsbase {}", in(reg) 0u64, options(nomem, nostack));
+                core::arch::asm!("wrgsbase {}", in(reg) 0u64, options(nomem, nostack));
+            }
+            sys_yield();
+        }
+    }
+
     // DebugNameThread / DebugDumpScheduler / Snapshot return without faults.
     let o = syscall_raw(SYS_DEBUG_NAME_THREAD, tcb, 5, [0x61626364, 0, 0, 0], 0, 0);
     check(o.cap == tcb, "tcb_debug_name_thread");

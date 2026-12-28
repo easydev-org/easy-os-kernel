@@ -68,6 +68,15 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           (cd base-src && ./build.sh)
           (cd cand-src && ./build.sh)
+          # UP (single-core) kernel builds for the same-caliber single-core
+          # metric; older revisions without EASYOS_UP fall back to the SMP ELF.
+          for side in base-src cand-src; do
+            if grep -q "EASYOS_UP" "$side/build.sh"; then
+              (cd "$side" && EASYOS_UP=1 EASYOS_OUT=build/kernel-up.elf ./build.sh)
+            else
+              cp "$side/build/kernel.elf" "$side/build/kernel-up.elf"
+            fi
+          done
           rustc --edition 2021 --target x86_64-unknown-none -C panic=abort -C opt-level=2 \
             -C relocation-model=pic -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-no-pie \
             -C link-arg=--image-base=0x8000000000 -C link-arg=--build-id=none -C link-arg=-s \
@@ -85,13 +94,13 @@ jobs:
           import statistics, subprocess, sys, time
           cpus, rounds = sys.argv[1], int(sys.argv[2])
           variants = {
-              "base": "base-src/build/kernel.elf",
-              "cand": "cand-src/build/kernel.elf",
+              "base": ("base-src/build/kernel.elf", "base-src/build/kernel-up.elf"),
+              "cand": ("cand-src/build/kernel.elf", "cand-src/build/kernel-up.elf"),
           }
-          def run_one(kernel):
+          def run_one(kernel, smp):
               cmd = ["taskset", "-c", cpus,
                      "qemu-system-x86_64", "-machine", "microvm,accel=kvm", "-cpu", "host",
-                     "-smp", "4", "-m", "512M", "-nographic", "-no-reboot",
+                     "-smp", str(smp), "-m", "512M", "-nographic", "-no-reboot",
                      "-global", "virtio-mmio.force-legacy=false",
                      "-initrd", "mcbench-x86_64.elf", "-kernel", kernel]
               # Stream stdout and stop as soon as MCBENCH_END is printed: the
@@ -137,7 +146,13 @@ jobs:
           for r in range(rounds):
               order = ["base", "cand"] if r % 2 == 0 else ["cand", "base"]
               for name in order:
-                  rec = run_one(variants[name])
+                  # Multi-pair metrics from the SMP kernel (-smp 4); single-core
+                  # call_rt/rr_rt from the UP kernel (-smp 1, seL4-MCS caliber).
+                  smp_k, up_k = variants[name]
+                  rec = run_one(smp_k, 4)
+                  urec = run_one(up_k, 1)
+                  for k in ("call_rt", "rr_rt"):
+                      rec[k] = urec.get(k)
                   for k, v in rec.items():
                       if v is not None:
                           samples[name][k].append(v)

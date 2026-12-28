@@ -12,6 +12,11 @@
 //! `.note.Xen` PVH note, etc.), so the linker script and `extern` decls keep
 //! working.
 
+/// 1 for a UP (single-core) kernel build (`--cfg easyos_up`), 0 for SMP.
+/// Matches seL4's compile-time `ENABLE_SMP_SUPPORT` split: the UP kernel has no
+/// `swapgs` and no `%gs`-based per-CPU state.
+pub(crate) const EASYOS_UP: i32 = if cfg!(easyos_up) { 1 } else { 0 };
+
 core::arch::global_asm!(include_str!("../../../asm/boot.S"));
-core::arch::global_asm!(include_str!("../../../asm/interrupts.S"));
+core::arch::global_asm!(include_str!("../../../asm/interrupts.S"), EASYOS_UP = const EASYOS_UP);
 core::arch::global_asm!(include_str!("../../../asm/trampoline.S"));

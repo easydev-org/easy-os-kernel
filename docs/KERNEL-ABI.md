@@ -95,6 +95,12 @@ registers are arch-specific and not part of the trap frame:
   supports it, so user `rdfsbase/wrfsbase/rdgsbase/wrgsbase` work as in seL4
   `CONFIG_FSGSBASE_INST`). `FS_BASE`/`GS_BASE`/`FaultIP` are canonicalised to 0
   if non-canonical; `FLAGS` is masked as in seL4.
+  A UP (single-core) kernel is built with `EASYOS_UP=1 ./build.sh` (or
+  `./build.sh up`), matching seL4's UP configuration (`KernelMaxNumNodes=1`,
+  `ENABLE_SMP_SUPPORT` off): no `swapgs`, no `%gs`-based per-CPU state, user
+  `GS_BASE` is the hardware `GS_BASE`, `BootInfo.numNodes` is 1, and only one
+  `SchedControl` cap is exposed. The ABI seen by user mode is otherwise
+  identical.
 - **aarch64**: `X9..X28`, `TPIDR_EL0` (`TLS_BASE`), `TPIDRRO_EL0`. EL0 can
   write `TPIDR_EL0`; both are captured on trap entry and restored on return.
   `SPSR_EL1` is sanitised to EL0t unless the TCB has a bound VCPU (EL1

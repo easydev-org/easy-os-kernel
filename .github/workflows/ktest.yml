@@ -50,12 +50,25 @@ jobs:
       - name: Host-side IDL/cap-table unit tests
         run: bash testprog/idl_test/run.sh
 
+      - name: Build UP (single-core) kernel
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          EASYOS_UP=1 EASYOS_OUT=build/kernel-up.elf ./build.sh
+
       - name: Kernel regression (ktest, x86_64 KVM)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           bash ktest/build.sh x86_64 | tee ktest-x86.log
           grep -q "KTEST_SUITE_PASS" ktest-x86.log
           echo "PASS count: $(grep -c 'KTEST PASS' build/ktest/serial-x86_64.log)"
+
+      - name: Kernel regression (ktest, x86_64 KVM, UP build)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          KTEST_SMP=1 KTEST_KERNEL="$PWD/build/kernel-up.elf" KTEST_LOG=build/ktest/serial-x86_64-up.log \
+            bash ktest/build.sh x86_64 | tee ktest-x86-up.log
+          grep -q "KTEST_SUITE_PASS" ktest-x86-up.log
+          echo "UP PASS count: $(grep -c 'KTEST PASS' build/ktest/serial-x86_64-up.log)"
 
       - name: Upload ktest serial log
         if: always()

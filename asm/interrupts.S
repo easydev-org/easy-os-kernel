@@ -85,8 +85,11 @@ isr_syscall:
  */
     .global syscall_entry
 syscall_entry:
+.if {EASYOS_UP} == 0
     swapgs              /* GS <- kernel per-CPU area; user GS -> KERNEL_GS_BASE */
+.endif
     cld                 /* FMASK clears DF on entry; keep kernel DF=0 */
+.if {EASYOS_UP} == 0
     /* Save user RSP / RDI in GS scratch, then switch to the kernel stack. */
     movq %rsp, %gs:16
     movq %rdi, %gs:32
@@ -95,6 +98,15 @@ syscall_entry:
     /* gs:[24] points at the current task's saved TrapFrame (seL4
      * currentThreadUserContext): store user registers directly there. */
     movq %gs:24, %rdi
+.else
+    /* UP (seL4 ENABLE_SMP_SUPPORT off): no swapgs and no per-CPU GS base;
+     * the single core's entry state lives in the global UP_PERCPU array. */
+    movq %rsp, UP_PERCPU+16(%rip)
+    movq %rdi, UP_PERCPU+32(%rip)
+    movq UP_PERCPU+8(%rip), %rsp
+    andq $-16, %rsp
+    movq UP_PERCPU+24(%rip), %rdi
+.endif
     movq %rax, 14*8(%rdi)       /* rax = syscall number */
     movq %r15, 0*8(%rdi)
     movq %r14, 1*8(%rdi)
@@ -105,7 +117,11 @@ syscall_entry:
     movq %r9,  6*8(%rdi)
     movq %r8,  7*8(%rdi)
     movq %rbp, 8*8(%rdi)
+.if {EASYOS_UP} == 0
     movq %gs:32, %rax
+.else
+    movq UP_PERCPU+32(%rip), %rax
+.endif
     movq %rax, 9*8(%rdi)        /* rdi */
     movq %rsi, 10*8(%rdi)
     movq %rdx, 11*8(%rdi)
@@ -116,7 +132,11 @@ syscall_entry:
     movq %rcx, 17*8(%rdi)       /* rip */
     movq $0x23, 18*8(%rdi)      /* cs */
     movq %r11, 19*8(%rdi)       /* rflags */
+.if {EASYOS_UP} == 0
     movq %gs:16, %rax
+.else
+    movq UP_PERCPU+16(%rip), %rax
+.endif
     movq %rax, 20*8(%rdi)       /* rsp */
     movq $0x1b, 21*8(%rdi)      /* ss */
     /* seL4 semantics: the kernel runs with interrupts disabled (FMASK
@@ -352,10 +372,12 @@ isr_common:
      * per-CPU state. KERNEL_GS_BASE then holds the user GS base. At isr_common
      * entry the CPU frame is [vector,error,rip,cs,...], so CS is at 24(%rsp).
      * Kernel-origin traps (CS RPL=0) keep the kernel GS base. */
+.if {EASYOS_UP} == 0
     testq $3, 24(%rsp)
     jz 1f
     swapgs
 1:
+.endif
     cld                 /* kernel code must run with DF=0: a user task may have
                          * set DF (e.g. backward memmove) when the interrupt
                          * hit; the saved RFLAGS on the stack still restores
@@ -398,9 +420,11 @@ isr_common:
     popq %rbx
     popq %rax
 
+.if {EASYOS_UP} == 0
     testq $3, 24(%rsp)  /* saved CS (past vector,error,rip) */
     jz 2f
     swapgs
 2:
+.endif
     addq $16, %rsp      /* discard vector + error code */
     iretq

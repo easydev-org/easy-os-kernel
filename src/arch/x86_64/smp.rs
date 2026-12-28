@@ -30,6 +30,10 @@ fn ap_stack_top(core: usize) -> u64 {
 pub fn ap_stack_top_pub(core: usize) -> u64 { ap_stack_top(core) }
 
 pub const MAX_CPUS: usize = 8;
+/// BootInfo numNodes (seL4 CONFIG_MAX_NUM_NODES): 1 in a UP build, else the
+/// maximum supported nodes. UP builds expose one SchedControl cap and never
+/// bring up APs.
+pub const NUM_NODES: usize = if cfg!(easyos_up) { 1 } else { MAX_CPUS };
 
 pub static AP_COUNT: AtomicUsize = AtomicUsize::new(0);
 static AP_ID_BITS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -77,9 +81,14 @@ pub fn lapic_eoi() { unsafe { lapic_wr(0xB0, 0) }; }
 /// loops keyed by that register. (A full per-CPU scheduler would derive this from
 /// GS/TR; deferred.)
 pub fn this_cpu() -> usize {
-    let core: u64;
-    unsafe { core::arch::asm!("mov {0}, gs:[0]", out(reg) core, options(nostack, readonly, preserves_flags)) };
-    (core as usize) & (MAX_CPUS - 1)
+    #[cfg(easyos_up)]
+    { 0 }
+    #[cfg(not(easyos_up))]
+    {
+        let core: u64;
+        unsafe { core::arch::asm!("mov {0}, gs:[0]", out(reg) core, options(nostack, readonly, preserves_flags)) };
+        (core as usize) & (MAX_CPUS - 1)
+    }
 }
 
 pub fn bump_core_work(core: usize) {
@@ -211,6 +220,11 @@ pub fn send_resched_ipi(core: usize) {
 ///   gs:[32] scratch: user RDI saved by the entry stub
 /// Per-CPU syscall state: each core writes its own slot (GS base points at it).
 static PERCPU: SyncCell<[[u64; 8]; MAX_CPUS]> = SyncCell::new([[0; 8]; MAX_CPUS]);
+/// UP (single-core) entry scratch: same layout as one `PERCPU` row, but a
+/// fixed global address so the assembly entry/return path needs no GS base.
+#[no_mangle]
+pub static mut UP_PERCPU: [u64; 8] = [0; 8];
+
 pub fn set_gs_core(core: usize) {
     let c = core & (MAX_CPUS - 1);
     unsafe {
@@ -219,10 +233,20 @@ pub fn set_gs_core(core: usize) {
         let (lo, hi) = (slot as u32, (slot >> 32) as u32);
         // Null GS selector (base comes from the MSR, like seL4's x64_install_gdt).
         core::arch::asm!("xor eax, eax", "mov gs, ax", out("eax") _, options(nostack));
-        // Kernel GS base = per-CPU area; user GS base (swapped in/out with
-        // swapgs on every user entry/exit) lives in IA32_KERNEL_GS_BASE.
-        core::arch::asm!("wrmsr", in("ecx") 0xC0000101u32, in("eax") lo, in("edx") hi, options(nostack));
-        core::arch::asm!("wrmsr", in("ecx") 0xC0000102u32, in("eax") 0u32, in("edx") 0u32, options(nostack));
+        #[cfg(not(easyos_up))]
+        {
+            // Kernel GS base = per-CPU area; user GS base (swapped in/out with
+            // swapgs on every user entry/exit) lives in IA32_KERNEL_GS_BASE.
+            core::arch::asm!("wrmsr", in("ecx") 0xC0000101u32, in("eax") lo, in("edx") hi, options(nostack));
+            core::arch::asm!("wrmsr", in("ecx") 0xC0000102u32, in("eax") 0u32, in("edx") 0u32, options(nostack));
+        }
+        #[cfg(easyos_up)]
+        {
+            // UP: GS_BASE holds the user GS base directly; start at 0.
+            let _ = (lo, hi);
+            core::arch::asm!("wrmsr", in("ecx") 0xC0000101u32, in("eax") 0u32, in("edx") 0u32, options(nostack));
+            core::arch::asm!("wrmsr", in("ecx") 0xC0000102u32, in("eax") 0u32, in("edx") 0u32, options(nostack));
+        }
         crate::percpu::CUR_USER_FS_BASE[c].store(0, Ordering::Relaxed);
         crate::percpu::CUR_USER_GS_BASE[c].store(0, Ordering::Relaxed);
     }
@@ -232,20 +256,29 @@ pub fn set_gs_core(core: usize) {
 /// the incoming task's kernel stack top here inline (no C call per switch).
 #[inline]
 pub fn gs_rsp_addr(core: usize) -> u64 {
-    unsafe { &raw const (*PERCPU.get())[core & (MAX_CPUS - 1)][1] as u64 }
+    #[cfg(easyos_up)]
+    { let _ = core; unsafe { &raw const UP_PERCPU[1] as u64 } }
+    #[cfg(not(easyos_up))]
+    { unsafe { &raw const (*PERCPU.get())[core & (MAX_CPUS - 1)][1] as u64 } }
 }
 /// Set gs:[24] = pointer to the current task's saved register frame (TrapFrame
 /// layout). syscall_entry stores user registers directly there (seL4
 /// currentThreadUserContext), avoiding a stack frame + copy.
 #[inline]
 pub fn set_gs_regs_ptr(core: usize, ptr: u64) {
-    unsafe { (*PERCPU.get())[core & (MAX_CPUS - 1)][3] = ptr; }
+    #[cfg(easyos_up)]
+    { let _ = core; unsafe { UP_PERCPU[3] = ptr; } }
+    #[cfg(not(easyos_up))]
+    { unsafe { (*PERCPU.get())[core & (MAX_CPUS - 1)][3] = ptr; } }
 }
 /// Address of `core`'s gs:[24] currentThreadUserContext slot (asm fastpath
 /// restore writes it directly).
 #[inline]
 pub fn gs_regs_addr(core: usize) -> *mut u64 {
-    unsafe { &raw mut (*PERCPU.get())[core & (MAX_CPUS - 1)][3] }
+    #[cfg(easyos_up)]
+    { let _ = core; unsafe { &raw mut UP_PERCPU[3] } }
+    #[cfg(not(easyos_up))]
+    { unsafe { &raw mut (*PERCPU.get())[core & (MAX_CPUS - 1)][3] } }
 }
 /// Copy the trampoline to 0x8000 and write its fixed data slots.
 /// Base of the first per-AP trampoline page. Each AP (core 1,2,...) gets its own
@@ -342,6 +375,8 @@ unsafe fn delay() {
 /// Bring up all APs in `ids` except `bsp_id`. Each AP gets its own stack.
 pub fn bring_up(ids: &[u8], bsp_id: u8) -> usize {
     BSP_ID.store(bsp_id, Ordering::Relaxed);
+    #[cfg(easyos_up)]
+    { let _ = ids; return 0; }
     let cr3 = paging::read_cr3();
     // Phase 1: lay down EVERY AP's trampoline page up front. Pages are
     // per-AP/independent, so this can't disturb any running AP; doing all

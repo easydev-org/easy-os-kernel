@@ -22,6 +22,10 @@ static mut MCB_CYCLES: [u64; MAX_PAIRS] = [0; MAX_PAIRS];
 static mut MCB_GO: u64 = 0;
 static mut MCB_READY: [u64; MAX_PAIRS] = [0; MAX_PAIRS];
 static mut MCB_NOP_CYCLES: u64 = 0;
+/// Completion endpoint used in UP mode (BI_NUM_NODES == 1): the client sends
+/// here after its final call so the monitor can block instead of spinning on
+/// the same single core.
+static mut MCB_DONE_EP: u64 = 0;
 
 // ---- sel4bench-caliber one-way IPC halves --------------------------------
 // Exact same pairing as sel4bench apps/ipc/src/main.c + libsel4benchsupport:
@@ -121,6 +125,12 @@ pub extern "C" fn mcbench_single_cli(_arg: u64) -> ! {
         // One more Call lets the server's final timed ReplyRecv return, and
         // the server's next ReplyRecv replies to it.
         mcb_call(ep);
+        // UP (single core): wake the monitor, which is blocked in Wait on
+        // MCB_DONE_EP instead of competing with the pair via sys_yield.
+        if bi(BI_NUM_NODES) == 1 {
+            let dep = core::ptr::read_volatile(&raw const MCB_DONE_EP);
+            let _ = syscall_raw(SYS_SEND, dep, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
+        }
         loop { core::hint::spin_loop(); }
     }
 }
@@ -272,6 +282,9 @@ pub(crate) unsafe fn run() {
     put_str(" ctr_hz="); put_dec(hz);
     put_str("\n");
 
+    // Single-core sel4bench-caliber measurement runs on the only core in a UP
+    // kernel (BI_NUM_NODES == 1), else on AP core 1 (BSP is the monitor).
+    let single_core: u64 = if bi(BI_NUM_NODES) > 1 { 1 } else { 0 };
     let srv_entries = [mcbench_srv0 as *const () as usize as u64,
                        mcbench_srv1 as *const () as usize as u64,
                        mcbench_srv2 as *const () as usize as u64];
@@ -280,6 +293,8 @@ pub(crate) unsafe fn run() {
                        mcbench_cli2 as *const () as usize as u64];
 
     for np in 1..=MAX_PAIRS {
+        // Multi-pair measurement needs cores 1..np; a UP build has only core 0.
+        if bi(BI_NUM_NODES) <= 1 { break; }
         let mut ok = true;
         for i in 0..np {
             let ep = make_endpoint();
@@ -385,14 +400,16 @@ pub(crate) unsafe fn run() {
     {
         let ep = make_endpoint();
         let rep = retype(boot_untyped(), OT_REPLY, 5, 1);
-        if !is_err(ep) && !is_err(rep) {
+        let dep = make_endpoint();
+        if !is_err(ep) && !is_err(rep) && !is_err(dep) {
             MCB_EP[0] = ep;
             MCB_REPLY[0] = rep;
+            MCB_DONE_EP = dep;
             MCB_S_READY = 0; MCB_S_GO = 0;
             MCB_S_DONE[0] = 0; MCB_S_DONE[1] = 0;
             MCB_S_NOP_SUM = 0;
-            let s = make_pinned_thread(mcbench_single_srv as *const () as usize as u64, 1, 6);
-            let c = make_pinned_thread(mcbench_single_cli as *const () as usize as u64, 1, 7);
+            let s = make_pinned_thread(mcbench_single_srv as *const () as usize as u64, single_core, 6);
+            let c = make_pinned_thread(mcbench_single_cli as *const () as usize as u64, single_core, 7);
             if !is_err(s) && !is_err(c) {
                 let _ = invoke_caps(s, INV_TCBSETFLAGS, &[0, TCB_FLAG_FPU_DISABLED], &[]);
                 let _ = thread_resume(s);
@@ -403,11 +420,17 @@ pub(crate) unsafe fn run() {
                 { sys_yield(); core::hint::spin_loop(); }
                 let _ = invoke_caps(s, INV_TCBSETSCHEDPARAMS, &[255, 255], &[SELF_TCB, CAP_NULL, 0]);
                 MCB_S_GO = 1;
-                let t0 = arch_counter();
-                while (core::ptr::read_volatile(&raw const MCB_S_DONE[0]) == 0
-                    || core::ptr::read_volatile(&raw const MCB_S_DONE[1]) == 0)
-                    && arch_counter().wrapping_sub(t0) < MON_TIMEOUT
-                { sys_yield(); core::hint::spin_loop(); }
+                if bi(BI_NUM_NODES) == 1 {
+                    // Single core: block until the client's final send, so the
+                    // monitor does not compete with the measured pair.
+                    let _ = recv_msg(dep);
+                } else {
+                    let t0 = arch_counter();
+                    while (core::ptr::read_volatile(&raw const MCB_S_DONE[0]) == 0
+                        || core::ptr::read_volatile(&raw const MCB_S_DONE[1]) == 0)
+                        && arch_counter().wrapping_sub(t0) < MON_TIMEOUT
+                    { sys_yield(); core::hint::spin_loop(); }
+                }
                 if core::ptr::read_volatile(&raw const MCB_S_DONE[0]) != 0
                     && core::ptr::read_volatile(&raw const MCB_S_DONE[1]) != 0
                 {

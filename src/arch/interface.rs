@@ -254,11 +254,25 @@ pub fn set_hw_tls_base(v: u64) {
 pub fn set_hw_extra_gp(v: u64) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        // In kernel mode the user GS base lives in IA32_KERNEL_GS_BASE (the
-        // per-CPU kernel base is in GS_BASE). Writing it with one wrmsr avoids
-        // a swapgs round-trip; the next user return swaps it into GS_BASE.
-        let lo = v as u32; let hi = (v >> 32) as u32;
-        core::arch::asm!("wrmsr", in("ecx") 0xc000_0102u32, in("eax") lo, in("edx") hi, options(nomem, nostack));
+        #[cfg(easyos_up)]
+        {
+            // UP: the kernel does not use GS for per-CPU state, so user GS lives
+            // directly in GS_BASE (seL4 UP x86_write_gs_base_impl = wrgsbase).
+            if crate::cpu::fsgsbase_enabled() {
+                core::arch::asm!("wrgsbase {}", in(reg) v, options(nomem, nostack, preserves_flags));
+            } else {
+                let lo = v as u32; let hi = (v >> 32) as u32;
+                core::arch::asm!("wrmsr", in("ecx") 0xc000_0101u32, in("eax") lo, in("edx") hi, options(nomem, nostack));
+            }
+        }
+        #[cfg(not(easyos_up))]
+        {
+            // In kernel mode the user GS base lives in IA32_KERNEL_GS_BASE (the
+            // per-CPU kernel base is in GS_BASE). Writing it with one wrmsr avoids
+            // a swapgs round-trip; the next user return swaps it into GS_BASE.
+            let lo = v as u32; let hi = (v >> 32) as u32;
+            core::arch::asm!("wrmsr", in("ecx") 0xc000_0102u32, in("eax") lo, in("edx") hi, options(nomem, nostack));
+        }
     }
     #[cfg(target_arch = "aarch64")]
     unsafe { core::arch::asm!("msr tpidrro_el0, {}", in(reg) v, options(nomem, nostack)); }
@@ -287,8 +301,17 @@ pub fn save_user_gp_state(t: &mut crate::sched::Task) {
         let fs: u64;
         core::arch::asm!("rdfsbase {}", out(reg) fs, options(nomem, nostack, preserves_flags));
         let gs: u64;
-        core::arch::asm!("swapgs", "rdgsbase {}", "swapgs", out(reg) gs,
-                          options(nomem, nostack, preserves_flags));
+        #[cfg(easyos_up)]
+        {
+            // UP: user GS is directly in GS_BASE (no swapgs / no KERNEL_GS_BASE).
+            core::arch::asm!("rdgsbase {}", out(reg) gs,
+                              options(nomem, nostack, preserves_flags));
+        }
+        #[cfg(not(easyos_up))]
+        {
+            core::arch::asm!("swapgs", "rdgsbase {}", "swapgs", out(reg) gs,
+                              options(nomem, nostack, preserves_flags));
+        }
         t.tls_base = fs;
         t.extra_gp = gs;
         // The per-core caches track the last values published to hardware;

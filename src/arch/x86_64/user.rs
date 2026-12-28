@@ -55,6 +55,9 @@ extern "C" {
     pub fn fastpath_restore_sysret(frame: *const u64, kstack_top: u64, gs_regs_slot: *mut u64) -> !;
 }
 
+/// 1 for a UP build (`--cfg easyos_up`): no swapgs on user return.
+const EASYOS_UP: i32 = if cfg!(easyos_up) { 1 } else { 0 };
+
 core::arch::global_asm!(
     r#"
     .section .text
@@ -77,7 +80,9 @@ enter_user_iretq:
     // old stack_top in %rdx made glibc call the stack on exit -> #PF issue #24).
     mov rdi, rcx
     mov rdx, rcx
+.if {EASYOS_UP} == 0
     swapgs
+.endif
     iretq
 
     .global enter_user_frame
@@ -108,7 +113,9 @@ enter_user_frame:
     mov rbx, [rsi + 13*8]
     mov rax, [rsi + 14*8]
     mov rsi, [rsi + 10*8]
+.if {EASYOS_UP} == 0
     swapgs
+.endif
     iretq
 
     .global enter_user_frame_regs
@@ -138,7 +145,9 @@ enter_user_frame_regs:
     mov rbx, [rsi + 13*8]
     mov rax, [rsi + 14*8]
     mov rsi, [rsi + 10*8]
+.if {EASYOS_UP} == 0
     swapgs
+.endif
     iretq
 
     .global enter_user_frame_sysret
@@ -167,7 +176,9 @@ enter_user_frame_sysret:
     mov rsi, [rdi + 10*8]
     mov rsp, [rdi + 20*8]   // user RSP
     mov rdi, [rdi + 9*8]
+.if {EASYOS_UP} == 0
     swapgs
+.endif
     sysretq
 
     .global fastpath_restore_sysret
@@ -202,7 +213,9 @@ fastpath_restore_sysret:
     mov rsi, [rdi + 10*8]
     mov rsp, [rdi + 20*8]
     mov rdi, [rdi + 9*8]
+.if {EASYOS_UP} == 0
     swapgs
+.endif
     sysretq
 9:
     // Slow iretq restore: enter_user_frame_regs(rdi=pml4, rsi=frame, rdx=ksp).
@@ -248,9 +261,12 @@ enter_user_frame_fpu:
     mov rbx, [rsi + 13*8]
     mov rax, [rsi + 14*8]
     mov rsi, [rsi + 10*8]
+.if {EASYOS_UP} == 0
     swapgs
+.endif
     iretq
-"#
+"#,
+    EASYOS_UP = const EASYOS_UP
 );
 
 /// Build a user address space containing `image` mapped at its link addresses,

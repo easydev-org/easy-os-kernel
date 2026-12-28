@@ -558,7 +558,7 @@ pub fn grant_root_caps(t: usize) -> bool {
 
     // ---- SchedControl caps: one per core (seL4 init_sched_control) ----
     let schedcontrol_start = slot;
-    let ncpus = crate::smp::MAX_CPUS; // seL4 numNodes = CONFIG_MAX_NUM_NODES
+    let ncpus = crate::smp::NUM_NODES; // seL4 numNodes = CONFIG_MAX_NUM_NODES
     for core in 0..ncpus.min(crate::sched::MAX_CORES) {
         if crate::sched::give_cap_at(t, slot as usize, ObjKind::SchedControl(core as u64), Rights::ALL, 0).is_some() {
             slot += 1;

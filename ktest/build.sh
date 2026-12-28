@@ -43,8 +43,8 @@ case "$ARCH" in
       echo "ktest: /dev/kvm not accessible; x86 easyos requires KVM (no TCG)" >&2
       exit 1
     fi
-    QARGS="-machine microvm,accel=kvm -cpu host -smp 2 -m 512M"
-    LOG="$OUT/serial-x86_64.log"
+    QARGS="-machine microvm,accel=kvm -cpu host -smp ${KTEST_SMP:-2} -m 512M"
+    LOG="${KTEST_LOG:-$OUT/serial-x86_64.log}"
     ;;
   aarch64)
     TARGET=aarch64-unknown-none; BASE=0x8000000000

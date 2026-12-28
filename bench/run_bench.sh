@@ -121,6 +121,9 @@ bench_line "sel4-mcs call=${SEL4MCS_CALL} rr=${SEL4MCS_RR} units=cycles/op"
 say ""
 say "== [4/4] easyos mcbench (pinned -c $CPUS, per-pair cycles/op) =="
 ./build.sh >/dev/null 2>&1 || { say "BUILD FAILED"; exit 1; }
+# UP (single-core) kernel for the same-caliber single-core measurement: the
+# seL4-MCS reference is a UP build (KernelMaxNumNodes=1, no swapgs).
+EASYOS_UP=1 EASYOS_OUT=build/kernel-up.elf ./build.sh >/dev/null 2>&1 || { say "UP BUILD FAILED"; exit 1; }
 rustc --edition 2021 --target x86_64-unknown-none -C panic=abort -C opt-level=2 \
   -C relocation-model=pic -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-no-pie \
   -C link-arg=--image-base=0x8000000000 -C link-arg=--build-id=none -C link-arg=-s \
@@ -129,11 +132,12 @@ rustc --edition 2021 --target x86_64-unknown-none -C panic=abort -C opt-level=2 
 declare -A EO_ALL
 EO_ALL[call]=""; EO_ALL[rr]=""
 for r in $(seq 1 "$ROUNDS"); do
+  # Multi-pair throughput: SMP kernel, 4 vCPUs (pairs on cores 1..3).
   out=$(run_pinned timeout 90 qemu-system-x86_64 \
           -machine microvm,accel=kvm -cpu host -smp 4 -m 512M -nographic -no-reboot \
           -global virtio-mmio.force-legacy=false \
           -initrd build/mcbench-x86_64.elf -kernel build/kernel.elf 2>/dev/null \
-        | tr -d '\r' | grep -aE 'MCBENCH pairs=|MCBENCH sel4bench' || true)
+        | tr -d '\r' | grep -aE 'MCBENCH pairs=' || true)
   for np in 1 2 3; do
     vals=$(printf '%s\n' "$out" | grep -a "pairs=$np " | grep -aoE 'cycles/op=[0-9]+' | grep -oE '[0-9]+')
     # per-pair median of the reported cores in this round
@@ -141,7 +145,13 @@ for r in $(seq 1 "$ROUNDS"); do
     say "  round $r: pairs=$np per-pair cycles/op=$m"
     [ "$m" != "NA" ] && EO_ALL[$np]="${EO_ALL[$np]:-} $m"
   done
-  sline=$(printf '%s\n' "$out" | grep -a 'MCBENCH sel4bench' | head -1)
+  # Same-caliber single-core halves: UP kernel, 1 vCPU (matches seL4-MCS UP).
+  uout=$(run_pinned timeout 90 qemu-system-x86_64 \
+          -machine microvm,accel=kvm -cpu host -smp 1 -m 512M -nographic -no-reboot \
+          -global virtio-mmio.force-legacy=false \
+          -initrd build/mcbench-x86_64.elf -kernel build/kernel-up.elf 2>/dev/null \
+        | tr -d '\r' | grep -aE 'MCBENCH sel4bench' || true)
+  sline=$(printf '%s\n' "$uout" | grep -a 'MCBENCH sel4bench' | head -1)
   if [ -n "$sline" ]; then
     say "  round $r: $sline"
     c=$(printf '%s\n' "$sline" | grep -aoE 'call_rt=[0-9]+' | cut -d= -f2)
