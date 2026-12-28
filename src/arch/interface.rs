@@ -234,13 +234,8 @@ pub fn tls_base_valid(v: u64) -> bool {
 pub fn set_hw_tls_base(v: u64) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        if crate::cpu::fsgsbase_enabled() {
-            // seL4 CONFIG_FSGSBASE_INST: x86_write_fs_base_impl = wrfsbase.
-            core::arch::asm!(".byte 0xf3,0x0f,0xae,0xd0", inout("rax") v => _, options(nomem, nostack, preserves_flags));
-        } else {
-            let lo = v as u32; let hi = (v >> 32) as u32;
-            core::arch::asm!("wrmsr", in("ecx") 0xc000_0100u32, in("eax") lo, in("edx") hi, options(nomem, nostack));
-        }
+        let lo = v as u32; let hi = (v >> 32) as u32;
+        core::arch::asm!("wrmsr", in("ecx") 0xc000_0100u32, in("eax") lo, in("edx") hi, options(nomem, nostack));
     }
     #[cfg(target_arch = "aarch64")]
     unsafe { core::arch::asm!("msr tpidr_el0, {}", in(reg) v, options(nomem, nostack)); }
@@ -272,14 +267,9 @@ pub fn save_user_gp_state(t: &mut crate::sched::Task) {
     unsafe {
         // On entry swapgs has already run: GS_BASE = per-CPU, KERNEL_GS_BASE =
         // user GS_BASE. FS_BASE is not swapped.
-        let fs: u64;
-        if crate::cpu::fsgsbase_enabled() {
-            core::arch::asm!(".byte 0xf3,0x0f,0xae,0xc0", out("rax") fs, options(nomem, nostack, preserves_flags));
-        } else {
-            let (lo, hi): (u32, u32);
-            core::arch::asm!("rdmsr", in("ecx") 0xc000_0100u32, out("eax") lo, out("edx") hi, options(nostack));
-            fs = ((hi as u64) << 32) | lo as u64;
-        }
+        let (lo, hi): (u32, u32);
+        core::arch::asm!("rdmsr", in("ecx") 0xc000_0100u32, out("eax") lo, out("edx") hi, options(nostack));
+        let fs = ((hi as u64) << 32) | lo as u64;
         let (glo, ghi): (u32, u32);
         core::arch::asm!("rdmsr", in("ecx") 0xc000_0102u32, out("eax") glo, out("edx") ghi, options(nostack));
         let gs = ((ghi as u64) << 32) | glo as u64;
