@@ -98,7 +98,31 @@ MCBENCH pairs=2 core=1 ...
 `ns/op` uses a TSC frequency calibrated against the 100 Hz clock page. The
 monitor polls with `SYS_YIELD` so the BSP does not starve its own core.
 
-## Latest GitHub Actions KVM run (2026-12-28, run 52234440946)
+## Latest GitHub Actions KVM run (2026-12-28, run 52246385020, after `a2d5363f`)
+
+All numbers produced in one CI job on `ubuntu-26.04` (4 vCPU, KVM, pinning
+`0,1,2,3`, 3 rounds):
+
+| layer | metric | result |
+|---|---|---|
+| native Linux | Call+ReplyRecv round-trip | 22266 ns/op |
+| native Linux | eventfd signal+wait | 766 ns/op |
+| easyrt base-linux | Call+ReplyRecv round-trip | 22048 ns/op |
+| easyrt base-linux | eventfd signal+wait | 811 ns/op |
+| seL4 single-core (non-MCS) | `seL4_Call` / `seL4_ReplyRecv` | 628 / 583 cycles/op |
+| seL4 single-core (MCS) | `seL4_Call` / `seL4_ReplyRecv` | 625 / 620 cycles/op |
+| easyos single-core | `call_rt` / `rr_rt` (same caliber) | 630 / 628 cycles/op |
+| easyos mcbench | 1 / 2 / 3 pinned pairs | 678 / 785 / 878 cycles/op |
+| seL4-SMP4 | 1 / 2 / 3 pinned pairs | 2493 / 3848 / 6175 cycles/op |
+
+easyos is now at single-core parity with seL4-MCS (630/628 vs 625/620 cycles/op
+on the same runner; the previous run before the inline FPU toggle was 672/667 vs
+617/599). Same-runner interleaved A/B (run 52242454578, base `4cb6f2d5` vs cand
+`a2d5363f`, 5 rounds, alternating order): `call_rt` 1266 → 1098 (+13.3%), `rr_rt`
+1275 → 1126 (+11.7%), `pairs=1` 1565 → 1455 (+7.0%). 3-pair throughput is 7.03x
+seL4-SMP.
+
+## Earlier GitHub Actions KVM run (2026-12-28, run 52234440946)
 
 All numbers below were produced in one CI job on `ubuntu-26.04` (4 vCPU,
 `/dev/kvm`, same runner and pinning `BENCH_CPUS=0,1,2,3`, 3 rounds):
