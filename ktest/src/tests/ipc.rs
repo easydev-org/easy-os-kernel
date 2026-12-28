@@ -37,11 +37,13 @@ pub extern "C" fn sum_server(_arg: u64) -> ! {
 static mut NOTIF_BADGE: u64 = 0;
 static mut NOTIF_DONE: u64 = 0;
 
+static mut NOTIF_SLOT: u64 = 0;
+
 // Thread that waits on a notification.
 #[no_mangle]
 pub extern "C" fn notif_waiter(_arg: u64) -> ! {
     unsafe {
-        let _tag = recv_msg(302);
+        let _tag = recv_msg(core::ptr::read_volatile(&raw const NOTIF_SLOT));
         core::ptr::write_volatile(&raw mut NOTIF_BADGE, LAST_CAP); // badge register
         core::ptr::write_volatile(&raw mut NOTIF_DONE, 1);
         loop { sys_yield(); }
@@ -56,11 +58,9 @@ pub(crate) unsafe fn run() {
     check(!is_err(reply_obj), "ipc_reply_create");
     // Place the endpoint and reply object in the shared root CSpace at fixed
     // slots so the server thread can address them.
-    let _ = cap_delete(300);
     let r = invoke_caps(SELF_CNODE, INV_CNODEMINT, &[300, ROOT_DEPTH, ep, ROOT_DEPTH, ALL_RIGHTS, 0], &[SELF_CNODE]);
     check(r == 0, "ipc_mint_slot300");
     mark_slot(300);
-    let _ = cap_delete(301);
     let r = invoke_caps(SELF_CNODE, INV_CNODEMINT, &[301, ROOT_DEPTH, reply_obj, ROOT_DEPTH, ALL_RIGHTS, 0], &[SELF_CNODE]);
     check(r == 0, "ipc_mint_slot301");
     mark_slot(301);
@@ -99,13 +99,14 @@ pub(crate) unsafe fn run() {
     // 4) Notification: signal (Send) and wait (Recv) with badge delivery.
     let nf = make_notification();
     check(!is_err(nf), "ipc_ntfn_create");
-    // Slot 302 might have been used as an IPC-buffer/scratch slot by an
-    // earlier retype on some architecture; delete it first so the mint
-    // target is empty.
-    let _ = cap_delete(302);
-    let r = invoke_caps(SELF_CNODE, INV_CNODEMINT, &[302, ROOT_DEPTH, nf, ROOT_DEPTH, ALL_RIGHTS, 0], &[SELF_CNODE]);
+    // Fixed slot 302 may be occupied by an earlier test's retype on some
+    // architectures (e.g. aarch64 TCG); pick the next free slot and hand it
+    // to the waiter through NOTIF_SLOT (the CSpace root is shared).
+    let nf_slot = free_slot_from(302);
+    core::ptr::write_volatile(&raw mut NOTIF_SLOT, nf_slot);
+    let r = invoke_caps(SELF_CNODE, INV_CNODEMINT, &[nf_slot, ROOT_DEPTH, nf, ROOT_DEPTH, ALL_RIGHTS, 0], &[SELF_CNODE]);
     check(r == 0, "ipc_mint_ntfn302");
-    mark_slot(302);
+    mark_slot(nf_slot);
     let tw = new_thread(notif_waiter as *const () as usize as u64);
     check(!is_err(tw), "ipc_ntfn_waiter_create");
     check(thread_resume(tw) == 0, "ipc_ntfn_waiter_resume");
