@@ -111,8 +111,10 @@ pub fn lookup_cap(tid: usize, cptr: u64) -> Result<(Cap, SlotRef), LookupFault> 
 }
 
 /// seL4 `lookup_fp`: fast capability lookup for the common case of a thread
-/// whose CSpace root is a standard radix-12 CNode with the root guard. Falls
-/// back to None (caller takes the slow path) for any other CSpace shape.
+/// whose CSpace root is a guarded CNode with guard_size = 64 - radix and
+/// guard 0 (full 64-bit CPtrs resolve directly to slots). Supports any root
+/// radix from 12 (4096 slots) up to 20 (1M slots); falls back to None
+/// (caller takes the slow path) for any other CSpace shape.
 #[inline(always)]
 pub fn fast_lookup_cap_t(t: &sched::Task, cptr: u64) -> Option<Cap> {
     // Task.root_cap mirrors the TCB embedded CSpace-root slot (tcb_set_slot)
@@ -121,7 +123,7 @@ pub fn fast_lookup_cap_t(t: &sched::Task, cptr: u64) -> Option<Cap> {
     let root = t.root_cap;
     if !root.is_cnode() { return None; }
     let radix = root.cnode_radix();
-    if radix != crate::abi::ROOT_CNODE_SIZE_BITS as u8 { return None; }
+    if radix < crate::abi::ROOT_CNODE_SIZE_BITS as u8 || radix > 20 { return None; }
     if root.cnode_guard_size() != (64 - radix) || root.cnode_guard() != 0 { return None; }
     if cptr >= (1u64 << radix) { return None; }
     if t.cspace == 0 || t.cspace != root.cnode_ptr() { return None; }

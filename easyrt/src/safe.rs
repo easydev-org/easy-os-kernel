@@ -322,15 +322,28 @@ impl Untyped {
         // The range may already have been reserved with `reserve_slots`.
         let pre_reserved = range_claimed(dest_base, count);
         if !pre_reserved && !claim_range(dest_base, count) { return Err(Error::DeleteFirst); }
-        match unsafe {
-            untyped_retype(self.slot.raw(), ty, size_bits, SELF_CNODE, 0, 0, dest_base, count)
-        } {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                for s in dest_base..dest_base + count { unclaim_slot(s); }
-                Err(e)
+        // seL4 Untyped_Retype caps a single invocation at RETYPE_FAN_OUT_LIMIT
+        // (256) objects; larger requests are issued as consecutive retypes in
+        // the same untyped (the free index advances across invocations).
+        const BATCH: u64 = 256;
+        let mut done = 0u64;
+        let mut last = Error::RangeError;
+        while done < count {
+            let n = (count - done).min(BATCH);
+            match unsafe {
+                untyped_retype(self.slot.raw(), ty, size_bits, SELF_CNODE, 0, 0,
+                               dest_base + done, n)
+            } {
+                Ok(()) => done += n,
+                Err(e) => { last = e; break; }
             }
         }
+        if done == count { return Ok(()); }
+        // Roll back the tracking for the slots that were not populated.
+        if !pre_reserved {
+            for s in dest_base + done..dest_base + count { unclaim_slot(s); }
+        }
+        Err(last)
     }
 
     /// Batched retype of `count` 4 KiB Frames into contiguous slots starting
