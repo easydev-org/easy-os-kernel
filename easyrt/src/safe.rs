@@ -192,7 +192,7 @@ impl Untyped {
     /// Carve a new Endpoint.
     pub fn retype_endpoint(&self) -> Result<Endpoint> {
         let slot = self.retype_raw(OT_ENDPOINT, 4)?;
-        Ok(Endpoint { slot: OwnedSlot::new(slot) })
+        Ok(Endpoint { slot: SlotKind::Owned(OwnedSlot::new(slot)) })
     }
 
     /// Carve a new Notification.
