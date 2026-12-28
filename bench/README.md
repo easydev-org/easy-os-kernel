@@ -35,13 +35,25 @@ pairs rather than one mixed ranking.
 
 ## Running
 
+All benchmark runs are executed in GitHub Actions on a KVM runner — do not run
+them on the shared dev host/pod. Trigger `.github/workflows/benchmark.yml`
+manually (Actions tab or `gh workflow run benchmark.yml`), or via a PR / version
+tag. The job runs the four-layer script on the same runner, writes a summary
+table to the job summary, and uploads `bench.log` + `bench-summary.md` as the
+`benchmark-kvm` artifact. The script prints `BENCH ...` lines that the workflow
+parses for the gate and summary; no result is accepted without an easyos
+`pairs=1` and single-core `call_rt`/`rr_rt` measurement.
+
+For ad-hoc repro on a dedicated KVM machine (not the shared pod):
+
 ```
 BENCH_CPUS=0,2,4,6 BENCH_ROUNDS=3 bash bench/run_bench.sh
 ```
 
-Pin qemu to distinct physical cores. Without pinning, two guest vCPUs can share
-the two SMT threads of one physical core (or straddle NUMA), and throughput
-drops nondeterministically.
+When `BENCH_CPUS` is unset the script uses every CPU in its affinity mask (the
+CI runner's full set). Pin qemu to distinct physical cores on multi-socket
+hosts. Without pinning, two guest vCPUs can share the two SMT threads of one
+physical core (or straddle NUMA), and throughput drops nondeterministically.
 
 Requirements: `gcc`, `rustc` with the `x86_64-unknown-none` target (for the
 kernel and mcbench root task), `qemu-system-x86_64` with KVM, and the prebuilt

@@ -14,13 +14,20 @@
 #                       concurrent pinned pairs (same topology and metric as
 #                       the seL4-SMP benchmark).
 #
-# IMPORTANT: pin qemu to distinct physical cores (default "-c 0,2,4,6").
-# Without pinning two guest vCPUs can land on two SMT threads of one physical
-# core (or straddle NUMA), halving throughput nondeterministically.
+# IMPORTANT: pin qemu to distinct physical cores via BENCH_CPUS (for example
+# "-c 0,2,4,6"). Without pinning two guest vCPUs can land on two SMT threads of
+# one physical core (or straddle NUMA), halving throughput nondeterministically.
+# When BENCH_CPUS is unset, use the CPUs in this process's affinity mask (CI
+# runners have a small, fixed set; the dev host can pass explicit cores).
 set -u
+export PATH="${HOME}/.cargo/bin:/root/.cargo/bin:${PATH}"
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
-CPUS=${BENCH_CPUS:-0,2,4,6}
+if [ -z "${BENCH_CPUS:-}" ]; then
+  CPUS=$(python3 -c 'import os; print(",".join(str(x) for x in sorted(os.sched_getaffinity(0))))')
+else
+  CPUS=${BENCH_CPUS}
+fi
 ROUNDS=${BENCH_ROUNDS:-3}
 SEL4_K=bench/sel4/kernel-x86_64-pc99
 SEL4_I=bench/sel4/sel4benchapp-image-x86_64-pc99
@@ -32,11 +39,21 @@ SEL4_SMP_I=bench/sel4smp/sel4benchapp-image-x86_64-pc99
 mkdir -p build
 say() { printf '%s\n' "$*"; }
 median() { printf '%s\n' "$@" | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -n | awk '{a[NR]=$1} END{if(NR==0)print "NA"; else print a[int((NR+1)/2)]}'; }
+# Machine-readable result line consumed by .github/workflows/benchmark.yml.
+bench_line() { printf 'BENCH %s\n' "$*"; }
+run_pinned() {
+  if command -v taskset >/dev/null 2>&1; then taskset -c "$CPUS" "$@"; else "$@"; fi
+}
+say "== host: cpus=$CPUS rounds=$ROUNDS =="
 
 # ---- 1. native Linux -------------------------------------------------------
 say "== [1/4] native Linux (socketpair Call+ReplyRecv / eventfd notify) =="
 gcc -O2 -o build/linux_native_ipc bench/linux_native_ipc.c || { say "gcc failed"; exit 1; }
-taskset -c "$CPUS" build/linux_native_ipc 2>/dev/null || build/linux_native_ipc
+NATIVE_OUT=$(run_pinned build/linux_native_ipc 2>/dev/null)
+say "$NATIVE_OUT"
+N_CALL=$(printf '%s\n' "$NATIVE_OUT" | grep -aoE 'call_roundtrip_ns_per_op=[0-9]+' | cut -d= -f2 | tail -1)
+N_NOTIFY=$(printf '%s\n' "$NATIVE_OUT" | grep -aoE 'notify_roundtrip_ns_per_op=[0-9]+' | cut -d= -f2 | tail -1)
+bench_line "native call_roundtrip_ns_per_op=${N_CALL:-NA} notify_roundtrip_ns_per_op=${N_NOTIFY:-NA}"
 
 # ---- 2. easyrt base-linux --------------------------------------------------
 say ""
@@ -52,37 +69,53 @@ rustc --edition 2021 --target x86_64-unknown-linux-gnu -O \
   -C panic=abort -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-no-pie \
   -L dependency="$OUT" --extern easyrt="$OUT/libeasyrt.rlib" --extern easy_abi="$OUT/libeasy_abi.rlib" \
   easyrt/tests/bench_ipc.rs -o "$OUT/bench_ipc"
-taskset -c "$CPUS" "$OUT/bench_ipc" 2>/dev/null || "$OUT/bench_ipc"
+BASELINUX_OUT=$(run_pinned "$OUT/bench_ipc" 2>/dev/null)
+say "$BASELINUX_OUT"
+B_CALL=$(printf '%s\n' "$BASELINUX_OUT" | grep -aoE 'call_roundtrip_ns_per_op=[0-9]+' | cut -d= -f2 | tail -1)
+B_NOTIFY=$(printf '%s\n' "$BASELINUX_OUT" | grep -aoE 'notify_roundtrip_ns_per_op=[0-9]+' | cut -d= -f2 | tail -1)
+bench_line "base-linux call_roundtrip_ns_per_op=${B_CALL:-NA} notify_roundtrip_ns_per_op=${B_NOTIFY:-NA}"
 
 # ---- 3a. seL4 single-core IPC (sel4bench JSON) -----------------------------
 say ""
 say "== [3/4] seL4 single-core IPC (sel4bench) =="
+SEL4_CALL=NA; SEL4_RR=NA
 if [ -f "$SEL4_K" ] && [ -f "$SEL4_I" ]; then
-  blob=$(timeout 120 taskset -c "$CPUS" qemu-system-x86_64 \
+  blob=$(run_pinned timeout 120 qemu-system-x86_64 \
            -machine q35,accel=kvm -cpu host -smp 1 -m 2G -nographic -no-reboot \
            -kernel "$SEL4_K" -initrd "$SEL4_I" 2>/dev/null \
            | tr -d '\n' | grep -aoE 'JSON OUTPUT.*END JSON' || true)
-  printf '%s' "$blob" | python3 bench/parse_sel4_json.py single | while IFS=$'\t' read -r fn same mean; do
+  parsed=$(printf '%s' "$blob" | python3 bench/parse_sel4_json.py single)
+  while IFS=$'\t' read -r fn same mean; do
+    [ -n "${fn:-}" ] || continue
     say "  seL4 $fn (same_vspace=$same): Mean=$mean cycles/op"
-  done
+    if [ "$same" = "true" ] && [ "$fn" = "seL4_Call" ]; then SEL4_CALL=$mean; fi
+    if [ "$same" = "true" ] && [ "$fn" = "seL4_ReplyRecv" ]; then SEL4_RR=$mean; fi
+  done <<< "$parsed"
 else
   say "  (bench/sel4 prebuilt not present; skipping)"
 fi
+bench_line "sel4 call=${SEL4_CALL} rr=${SEL4_RR} units=cycles/op"
 
 # ---- 3a'. seL4 single-core IPC (MCS kernel, semantically == easyos) ----------
 say ""
 say "== [3/4] seL4 single-core IPC (MCS kernel, sel4bench) =="
+SEL4MCS_CALL=NA; SEL4MCS_RR=NA
 if [ -f "$SEL4_MCS_K" ] && [ -f "$SEL4_MCS_I" ]; then
-  blob=$(timeout 120 taskset -c "$CPUS" qemu-system-x86_64 \
+  blob=$(run_pinned timeout 120 qemu-system-x86_64 \
            -machine q35,accel=kvm -cpu host -smp 1 -m 2G -nographic -no-reboot \
            -kernel "$SEL4_MCS_K" -initrd "$SEL4_MCS_I" 2>/dev/null \
            | tr -d '\n' | grep -aoE 'JSON OUTPUT.*END JSON' || true)
-  printf '%s' "$blob" | python3 bench/parse_sel4_json.py single | while IFS=$'\t' read -r fn same mean; do
+  parsed=$(printf '%s' "$blob" | python3 bench/parse_sel4_json.py single)
+  while IFS=$'\t' read -r fn same mean; do
+    [ -n "${fn:-}" ] || continue
     say "  seL4-MCS $fn (same_vspace=$same): Mean=$mean cycles/op"
-  done
+    if [ "$same" = "true" ] && [ "$fn" = "seL4_Call" ]; then SEL4MCS_CALL=$mean; fi
+    if [ "$same" = "true" ] && [ "$fn" = "seL4_ReplyRecv" ]; then SEL4MCS_RR=$mean; fi
+  done <<< "$parsed"
 else
   say "  (bench/sel4mcs prebuilt not present; skipping)"
 fi
+bench_line "sel4-mcs call=${SEL4MCS_CALL} rr=${SEL4MCS_RR} units=cycles/op"
 
 # ---- 4. easyos mcbench (ktest --cfg mcbench) -------------------------------
 say ""
@@ -94,13 +127,13 @@ rustc --edition 2021 --target x86_64-unknown-none -C panic=abort -C opt-level=2 
   --cfg mcbench -o build/mcbench-x86_64.elf ktest/src/main.rs || { say "mcbench build failed"; exit 1; }
 
 declare -A EO_ALL
+EO_ALL[call]=""; EO_ALL[rr]=""
 for r in $(seq 1 "$ROUNDS"); do
-  pkill -9 qemu-system-x86_64 2>/dev/null; sleep 1
-  out=$(timeout 90 taskset -c "$CPUS" qemu-system-x86_64 \
+  out=$(run_pinned timeout 90 qemu-system-x86_64 \
           -machine microvm,accel=kvm -cpu host -smp 4 -m 512M -nographic -no-reboot \
           -global virtio-mmio.force-legacy=false \
           -initrd build/mcbench-x86_64.elf -kernel build/kernel.elf 2>/dev/null \
-        | tr -d '\r' | grep -aE 'MCBENCH pairs=')
+        | tr -d '\r' | grep -aE 'MCBENCH pairs=|MCBENCH sel4bench' || true)
   for np in 1 2 3; do
     vals=$(printf '%s\n' "$out" | grep -a "pairs=$np " | grep -aoE 'cycles/op=[0-9]+' | grep -oE '[0-9]+')
     # per-pair median of the reported cores in this round
@@ -108,11 +141,24 @@ for r in $(seq 1 "$ROUNDS"); do
     say "  round $r: pairs=$np per-pair cycles/op=$m"
     [ "$m" != "NA" ] && EO_ALL[$np]="${EO_ALL[$np]:-} $m"
   done
+  sline=$(printf '%s\n' "$out" | grep -a 'MCBENCH sel4bench' | head -1)
+  if [ -n "$sline" ]; then
+    say "  round $r: $sline"
+    c=$(printf '%s\n' "$sline" | grep -aoE 'call_rt=[0-9]+' | cut -d= -f2)
+    rr=$(printf '%s\n' "$sline" | grep -aoE 'rr_rt=[0-9]+' | cut -d= -f2)
+    [ -n "$c" ] && EO_ALL[call]="${EO_ALL[call]:-} $c"
+    [ -n "$rr" ] && EO_ALL[rr]="${EO_ALL[rr]:-} $rr"
+  fi
 done
 EO_MED1=$(median ${EO_ALL[1]:-})
 EO_MED2=$(median ${EO_ALL[2]:-})
 EO_MED3=$(median ${EO_ALL[3]:-})
+EO_CALL=$(median ${EO_ALL[call]:-})
+EO_RR=$(median ${EO_ALL[rr]:-})
 say "  easyos median: 1 pair=$EO_MED1  2 pairs=$EO_MED2  3 pairs=$EO_MED3 cycles/op"
+say "  easyos sel4bench-caliber: call_rt=$EO_CALL rr_rt=$EO_RR cycles/op"
+bench_line "easyos pairs1=${EO_MED1} pairs2=${EO_MED2} pairs3=${EO_MED3} units=cycles/op"
+bench_line "easyos single call_rt=${EO_CALL} rr_rt=${EO_RR} units=cycles/op"
 
 # ---- 3b. seL4 SMP (big lock, patched TSC benchmark) ------------------------
 say ""
@@ -120,8 +166,7 @@ say "== [3/4] seL4-SMP4 (big lock, patched TSC benchmark) =="
 declare -A S4_ALL
 if [ -f "$SEL4_SMP_K" ] && [ -f "$SEL4_SMP_I" ]; then
   for r in $(seq 1 "$ROUNDS"); do
-    pkill -9 qemu-system-x86_64 2>/dev/null; sleep 1
-    blob=$(timeout 120 taskset -c "$CPUS" qemu-system-x86_64 \
+    blob=$(run_pinned timeout 120 qemu-system-x86_64 \
              -machine q35,accel=kvm -cpu host -smp 4 -m 2G -nographic \
              -kernel "$SEL4_SMP_K" -initrd "$SEL4_SMP_I" 2>/dev/null \
              | tr -d '\n' | grep -aoE 'JSON OUTPUT.*END JSON' || true)
@@ -140,6 +185,7 @@ else
   say "  (bench/sel4smp prebuilt not present; skipping)"
   S4_MED1=NA; S4_MED2=NA; S4_MED3=NA
 fi
+bench_line "sel4-smp pairs1=${S4_MED1} pairs2=${S4_MED2} pairs3=${S4_MED3} units=cycles/op"
 
 # ---- summary ---------------------------------------------------------------
 say ""
@@ -149,7 +195,13 @@ say "  1 pair           | $S4_MED1 | $EO_MED1"
 say "  2 pairs          | $S4_MED2 | $EO_MED2"
 say "  3 pairs          | $S4_MED3 | $EO_MED3"
 if [ "$EO_MED3" != "NA" ] && [ "$S4_MED3" != "NA" ] && [ "$EO_MED3" != "0" ]; then
-  python3 -c "e=$EO_MED3; s=$S4_MED3; print(f'  easyos is {s/e:.2f}x the throughput of seL4-SMP at 3 pairs ({e} vs {s} cycles/op)')"
+  ratio=$(python3 -c "e=$EO_MED3; s=$S4_MED3; print(f'{s/e:.2f}')")
+  say "  easyos is $ratio x the throughput of seL4-SMP at 3 pairs ($EO_MED3 vs $S4_MED3 cycles/op)"
+  bench_line "compare-3pair ratio=${ratio} easyos=${EO_MED3} sel4_smp=${S4_MED3}"
+fi
+if [ "$EO_CALL" != "NA" ] && [ "$EO_RR" != "NA" ] && [ "$SEL4MCS_CALL" != "NA" ] && [ "$SEL4MCS_RR" != "NA" ]; then
+  say "  single-core same caliber: easyos call_rt=$EO_CALL rr_rt=$EO_RR vs seL4-MCS call=$SEL4MCS_CALL rr=$SEL4MCS_RR cycles/op"
+  bench_line "compare-single easyos_call=${EO_CALL} easyos_rr=${EO_RR} sel4_mcs_call=${SEL4MCS_CALL} sel4_mcs_rr=${SEL4MCS_RR}"
 fi
 say ""
 say "Native Linux / base-linux rows above are ns/op (different primitive and"

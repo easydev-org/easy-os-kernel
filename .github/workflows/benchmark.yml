@@ -1,31 +1,31 @@
 name: benchmark
 
 on:
-  # Full build+boot (QEMU) is expensive, so it no longer runs on every push to
-  # main. Trigger it deliberately: open a PR, push a version tag, or run it by
-  # hand from the Actions tab (workflow_dispatch). Cheap local iteration is done
-  # on the dev pod; CI is the final gate.
+  # Full benchmark build+boot (QEMU/KVM) is expensive, so it does not run on
+  # every push to main. Trigger it deliberately: open a PR, push a version tag,
+  # or run it by hand from the Actions tab (workflow_dispatch). ALL benchmark
+  # runs happen on GitHub Actions runners with KVM; do not run them on the
+  # shared dev host/pod.
   pull_request:
   push:
     tags: [ 'v*' ]
   workflow_dispatch:
 
-# Multi-core IPC benchmark: builds easyos, boots it on KVM, and measures the
-# in-kernel mcbench (3 concurrent Call+ReplyRecv pairs, one per AP core). If the
-# prebuilt seL4-SMP benchmark is present under bench/sel4smp/, it also measures
-# seL4's big-lock SMP for a same-host, same-metric comparison.
+# Four-layer IPC benchmark on KVM (see bench/README.md):
+#   1. native Linux AF_UNIX + eventfd (ns/op)
+#   2. easyrt base-linux over the same primitives (ns/op)
+#   3. seL4 single-core sel4bench (non-MCS + MCS, cycles/op) and seL4-SMP4
+#   4. easyos mcbench (1/2/3 pinned pairs + sel4bench-caliber call_rt/rr_rt)
+# Everything runs on the SAME runner so the ratios are apples-to-apples.
 jobs:
   bench:
-    runs-on: ubuntu-latest
+    name: ipc-benchmark-kvm
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
     env:
-      USERLAND: ${{ github.workspace }}/easy-userland
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v4
-      - name: Checkout userland (separate repo, not vendored here)
-        uses: actions/checkout@v4
-        with:
-          repository: easydev-org/easy-userland
-          path: easy-userland
 
       - name: Install Rust bare-metal target
         run: |
@@ -35,7 +35,8 @@ jobs:
       - name: Install toolchain + qemu
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential qemu-system-x86 python3
+          sudo apt-get install -y --no-install-recommends \
+            build-essential qemu-system-x86 python3 util-linux
 
       - name: Enable KVM access
         run: |
@@ -44,34 +45,102 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
           sudo chmod 666 /dev/kvm || true
-          ls -l /dev/kvm || true
+          ls -l /dev/kvm
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::/dev/kvm not available — benchmark requires KVM" >&2
+            exit 1
+          fi
 
       - name: Build kernel
-        run: ./build.sh
-
-      - name: Multi-core IPC benchmark (easyos + seL4-SMP)
         run: |
-          # GitHub runners are typically 2 vCPU; pin whatever cores exist. The
-          # benchmark still runs and compares like-for-like; on a >=4-core runner
-          # it also pins to distinct physical cores. BENCH_ROUNDS keeps it short.
-          CORE_LIST=$(python3 -c "import os;c=sorted(os.sched_getaffinity(0));print(','.join(str(x) for x in c))")
-          echo "cores available: $CORE_LIST"
-          BENCH_CPUS="$CORE_LIST" BENCH_ROUNDS=2 bash bench/run_bench.sh 2>&1 | tee bench.log
-          # Fail if the benchmark produced no easyos measurement.
-          if ! grep -q "easyos 3-pair median" bench.log; then
-            echo "ERROR: no easyos benchmark result" >&2; exit 1
-          fi
-          # Summarise the result lines into the job summary.
-          {
-            echo "### Multi-core IPC benchmark";
-            grep -A6 "== RESULT" bench.log || true;
-            echo "";
-            grep "median over" bench.log || true;
-          } >> "$GITHUB_STEP_SUMMARY"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          ./build.sh
 
-      - name: Upload benchmark log
+      - name: Four-layer IPC benchmark (native, base-linux, seL4, easyos)
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          # GitHub runners are 2-4 vCPU; use all CPUs in the runner's affinity
+          # mask. Both seL4-SMP and easyos use the same pinning and topology.
+          CORE_LIST=$(python3 -c "import os;c=sorted(os.sched_getaffinity(0));print(','.join(str(x) for x in c))")
+          echo "cores available: $CORE_LIST ($(nproc) logical)"
+          BENCH_CPUS="$CORE_LIST" BENCH_ROUNDS=3 bash bench/run_bench.sh 2>&1 | tee bench.log
+          if ! grep -q "^BENCH easyos pairs1=" bench.log \
+             || ! grep -q "^BENCH easyos single" bench.log; then
+            echo "::error::no easyos benchmark result" >&2
+            exit 1
+          fi
+          if ! grep -q "^BENCH sel4-mcs call=" bench.log \
+             || ! grep -q "^BENCH sel4-smp pairs1=" bench.log; then
+            echo "::error::seL4 benchmark result missing" >&2
+            exit 1
+          fi
+
+      - name: Build benchmark summary
+        if: always()
+        run: |
+          python3 - <<'PY' | tee bench-summary.md >> "$GITHUB_STEP_SUMMARY"
+          import os, re
+          lines = []
+          if os.path.exists("bench.log"):
+              lines = open("bench.log", errors="replace").read().splitlines()
+          # Each machine-readable line is "BENCH <kind> [tag] key=value ...".
+          recs = []
+          for l in lines:
+              if not l.startswith("BENCH "):
+                  continue
+              toks = l.split()[1:]
+              kind = toks[0]
+              kv = dict(t.split("=", 1) for t in toks[1:] if "=" in t)
+              recs.append((kind, kv))
+          def one(kind, key, default="NA"):
+              for k, kv in recs:
+                  if k == kind and key in kv:
+                      return kv[key]
+              return default
+          def pair_table(kind):
+              for k, kv in recs:
+                  if k == kind:
+                      return [kv.get("pairs1", "NA"), kv.get("pairs2", "NA"), kv.get("pairs3", "NA")]
+              return ["NA", "NA", "NA"]
+          eo = pair_table("easyos")
+          s4 = pair_table("sel4-smp")
+          print("# IPC benchmark (GitHub Actions runner, KVM)")
+          print()
+          print("| layer | metric | result |")
+          print("|---|---|---|")
+          print(f"| native Linux | Call+ReplyRecv round-trip | {one('native','call_roundtrip_ns_per_op')} ns/op |")
+          print(f"| native Linux | eventfd signal+wait | {one('native','notify_roundtrip_ns_per_op')} ns/op |")
+          print(f"| easyrt base-linux | Call+ReplyRecv round-trip | {one('base-linux','call_roundtrip_ns_per_op')} ns/op |")
+          print(f"| easyrt base-linux | eventfd signal+wait | {one('base-linux','notify_roundtrip_ns_per_op')} ns/op |")
+          print(f"| seL4 single-core (non-MCS) | seL4_Call / seL4_ReplyRecv | {one('sel4','call')} / {one('sel4','rr')} cycles/op |")
+          print(f"| seL4 single-core (MCS) | seL4_Call / seL4_ReplyRecv | {one('sel4-mcs','call')} / {one('sel4-mcs','rr')} cycles/op |")
+          print(f"| easyos single-core | call_rt / rr_rt (same caliber) | {one('easyos','call_rt')} / {one('easyos','rr_rt')} cycles/op |")
+          print(f"| easyos mcbench | 1 / 2 / 3 pinned pairs | {eo[0]} / {eo[1]} / {eo[2]} cycles/op |")
+          print(f"| seL4-SMP4 | 1 / 2 / 3 pinned pairs | {s4[0]} / {s4[1]} / {s4[2]} cycles/op |")
+          ratio = one("compare-3pair", "ratio")
+          if ratio != "NA":
+              print()
+              print(f"easyos is **{ratio}x** the throughput of seL4-SMP at 3 concurrent pairs.")
+          print()
+          print("All rows were produced on the same runner in the same job. `ns/op`")
+          print("rows use Linux socketpair/eventfd and `cycles/op` rows use each")
+          print("kernel's IPC fastpath; see `bench/README.md` for metric definitions.")
+          print()
+          print("## Raw bench log")
+          print("```")
+          for l in lines[-200:]:
+              print(l)
+          print("```")
+          PY
+          test -s bench-summary.md
+
+      - name: Upload benchmark log + summary
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bench-log
-          path: bench.log
+          name: benchmark-kvm
+          path: |
+            bench.log
+            bench-summary.md
+          retention-days: 30
