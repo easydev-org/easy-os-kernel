@@ -87,6 +87,26 @@ UnsetBreakpoint/ConfigureSingleStepping` (HARDWARE_DEBUG_API),
 `SetTLSBase`, `SetFlags`, and x86 `SetEPTRoot` (CONFIG_VTX, extra cap an
 EPT PML4 cap). Error codes and check order follow seL4 decode.
 
+UserContext order (`frameRegisters ++ gpRegisters`) matches seL4; the GP
+registers are arch-specific and not part of the trap frame:
+- **x86_64**: `FS_BASE` (`TLS_BASE`), `GS_BASE`. User `FS_BASE`/`GS_BASE` are
+  captured on every ring-3 entry and restored on every return (SMP `swapgs`
+  scheme for the kernel GS base; `CR4.FSGSBASE` is enabled when the CPU
+  supports it, so user `rdfsbase/wrfsbase/rdgsbase/wrgsbase` work as in seL4
+  `CONFIG_FSGSBASE_INST`). `FS_BASE`/`GS_BASE`/`FaultIP` are canonicalised to 0
+  if non-canonical; `FLAGS` is masked as in seL4.
+- **aarch64**: `X9..X28`, `TPIDR_EL0` (`TLS_BASE`), `TPIDRRO_EL0`. EL0 can
+  write `TPIDR_EL0`; both are captured on trap entry and restored on return.
+  `SPSR_EL1` is sanitised to EL0t unless the TCB has a bound VCPU (EL1
+  modes allowed), matching `Arch_getSanitiseRegisterInfo`.
+- **riscv64**: `a0..a7`, `t0..t6`, `tp` (`TLS_BASE`). `tp` is part of the
+  saved GPR context; `SetTLSBase` and `Read/WriteRegisters`/`CopyRegisters`
+  stay in sync.
+
+`SetTLSBase` (syscall `-33`) accepts a canonical base on x86_64 and returns
+`InvalidArgument(0)` otherwise; like seL4 x86 `Arch_setTLSRegister` it writes
+the hardware FS base (the TCB copy is refreshed on the next entry).
+
 ### CNode
 `Revoke` / `Delete` / `CancelBadgedSends` / `Copy` / `Mint` / `Move` /
 `Mutate` / `Rotate`. Delete of a final TCB/CNode cap creates a zombie and
