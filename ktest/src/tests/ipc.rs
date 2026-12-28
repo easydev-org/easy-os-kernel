@@ -56,9 +56,11 @@ pub(crate) unsafe fn run() {
     check(!is_err(reply_obj), "ipc_reply_create");
     // Place the endpoint and reply object in the shared root CSpace at fixed
     // slots so the server thread can address them.
+    let _ = cap_delete(300);
     let r = invoke_caps(SELF_CNODE, INV_CNODEMINT, &[300, ROOT_DEPTH, ep, ROOT_DEPTH, ALL_RIGHTS, 0], &[SELF_CNODE]);
     check(r == 0, "ipc_mint_slot300");
     mark_slot(300);
+    let _ = cap_delete(301);
     let r = invoke_caps(SELF_CNODE, INV_CNODEMINT, &[301, ROOT_DEPTH, reply_obj, ROOT_DEPTH, ALL_RIGHTS, 0], &[SELF_CNODE]);
     check(r == 0, "ipc_mint_slot301");
     mark_slot(301);
@@ -97,6 +99,10 @@ pub(crate) unsafe fn run() {
     // 4) Notification: signal (Send) and wait (Recv) with badge delivery.
     let nf = make_notification();
     check(!is_err(nf), "ipc_ntfn_create");
+    // Slot 302 might have been used as an IPC-buffer/scratch slot by an
+    // earlier retype on some architecture; delete it first so the mint
+    // target is empty.
+    let _ = cap_delete(302);
     let r = invoke_caps(SELF_CNODE, INV_CNODEMINT, &[302, ROOT_DEPTH, nf, ROOT_DEPTH, ALL_RIGHTS, 0], &[SELF_CNODE]);
     check(r == 0, "ipc_mint_ntfn302");
     mark_slot(302);
