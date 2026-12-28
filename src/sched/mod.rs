@@ -123,8 +123,6 @@ pub struct Task {
     pub regs: [u64; crate::arch::TRAP_WORDS],
     pub regs_valid: bool,
     pub tls_base: u64,
-    /// Arch extra GP context register: x86_64 GS_BASE, aarch64 TPIDRRO_EL0.
-    pub extra_gp: u64,
     pub shared_vspace: bool,
     // blocking
     pub blk_kind: u8,
@@ -173,6 +171,10 @@ pub struct Task {
     pub tid: i32,
     pub name: [u8; 16],
     pub ept: u64,
+    /// Arch extra GP context register: x86_64 GS_BASE, aarch64 TPIDRRO_EL0.
+    /// Placed in the tail padding before the 64-byte-aligned FPU area so the
+    /// offsets of all hot scheduler fields stay unchanged.
+    pub extra_gp: u64,
     pub fpu: FpuArea,
     pub flags: u64,
 }
@@ -191,7 +193,7 @@ impl Task {
             fault_cap: crate::cap::EMPTY_CAP,
             timeout_cap: crate::cap::EMPTY_CAP,
             bound_ntfn: 0, tcb_obj: 0, vcpu_obj: 0,
-            regs: [0u64; crate::arch::TRAP_WORDS], regs_valid: false, tls_base: 0, extra_gp: 0,
+            regs: [0u64; crate::arch::TRAP_WORDS], regs_valid: false, tls_base: 0,
             shared_vspace: false,
             blk_kind: BLK_NONE, blk_obj: 0, blk_badge: 0, blk_can_grant: false,
             blk_can_grant_reply: false, blk_is_call: false,
@@ -206,7 +208,7 @@ impl Task {
             queued_send_ep: 0, queued_recv_ep: 0,
             ep_prev: 0, ep_next: 0, ep_side: 0,
             sched_prev: 0, sched_next: 0, sched_queued: false,
-            tid: -1, name: [0u8; 16], ept: 0, fpu: FpuArea::init_state(), flags: 0,
+            tid: -1, name: [0u8; 16], ept: 0, extra_gp: 0, fpu: FpuArea::init_state(), flags: 0,
         }
     }
 }
