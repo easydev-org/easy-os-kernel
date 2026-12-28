@@ -281,15 +281,15 @@ pub fn save_user_gp_state(t: &mut crate::sched::Task) {
         // virtualised FSGSBASE, so skip it entirely.
         if !crate::cpu::fsgsbase_enabled() { return; }
         // On entry swapgs has already run: GS_BASE = per-CPU, KERNEL_GS_BASE =
-        // user GS_BASE. FS_BASE is not swapped. Read both with the fast
-        // register instructions (seL4 CONFIG_FSGSBASE_INST); the user GS read
-        // is bracketed by swapgs because SMP keeps it in KERNEL_GS_BASE while
-        // in the kernel. Trap entry runs with IF=0.
+        // user GS_BASE. FS_BASE is not swapped. Read FS with rdfsbase (seL4
+        // CONFIG_FSGSBASE_INST) and the user GS from IA32_KERNEL_GS_BASE
+        // (seL4 SMP x86_read_gs_base_impl = x86_rdmsr(KERNEL_GS_BASE)); a
+        // swapgs round-trip here would add two more swapgs per syscall.
         let fs: u64;
         core::arch::asm!("rdfsbase {}", out(reg) fs, options(nomem, nostack, preserves_flags));
-        let gs: u64;
-        core::arch::asm!("swapgs", "rdgsbase {}", "swapgs", out(reg) gs,
-                          options(nomem, nostack, preserves_flags));
+        let (glo, ghi): (u32, u32);
+        core::arch::asm!("rdmsr", in("ecx") 0xc000_0102u32, out("eax") glo, out("edx") ghi, options(nostack));
+        let gs = ((ghi as u64) << 32) | glo as u64;
         t.tls_base = fs;
         t.extra_gp = gs;
         let c = crate::smp::this_cpu() & (crate::sched::MAX_CORES - 1);
