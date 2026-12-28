@@ -970,6 +970,8 @@ pub(crate) fn donate_sc_locked(caller: usize, rid: usize) -> bool {
         let r = task_mut(rid);
         r.set_sc(obj);
         r.sc_donated_from = caller as i32;
+        // seL4 schedContext_donate: sc->scTcb = dest.
+        if !r.sc_ptr.is_null() { unsafe { (*r.sc_ptr).tcb = rid as i32; } }
     }
     true
 }
@@ -987,7 +989,9 @@ pub(crate) fn return_donated_sc_locked(tid: usize) -> bool {
         s.sc_donated_from = -1;
     }
     if d < task_count() && d != 0 {
-        task_mut(d).set_sc(obj);
+        let c = task_mut(d);
+        c.set_sc(obj);
+        if !c.sc_ptr.is_null() { unsafe { (*c.sc_ptr).tcb = d as i32; } }
     }
     true
 }
@@ -1028,6 +1032,8 @@ pub(crate) fn fastpath_donate_sc_push_t(
         r.sc_obj = sc;
         r.sc_ptr = sc_ptr;
         r.sc_donated_from = caller as i32;
+        // seL4 fastpath_call MCS: sc->scTcb = dest.
+        if !sc_ptr.is_null() { unsafe { (*sc_ptr).tcb = dest as i32; } }
     }
     // seL4 fastpath_call MCS: link the reply to the caller (replyTCBPtr) and
     // push it onto the donated SC's call stack in one ReplyState pass.
@@ -1063,6 +1069,8 @@ pub(crate) fn fastpath_return_sc_to_caller_t(
         let c = unsafe { task_mut_at(tbase, caller) };
         c.sc_obj = obj;
         c.sc_ptr = sc_ptr;
+        // seL4 fastpath_reply_recv MCS: sc->scTcb = caller.
+        if !sc_ptr.is_null() { unsafe { (*sc_ptr).tcb = caller as i32; } }
     }
 }
 
