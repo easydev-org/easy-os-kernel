@@ -28,11 +28,19 @@ pub const RECV_SLOT: u64 = 128;
 // Slot ownership and allocation
 // ---------------------------------------------------------------------------
 
-const CLAIM_WORDS: usize = 64; // 4096 slots
+/// The safe layer tracks slot ownership for the full 20-bit root-CNode range
+/// (1,048,576 slots = 128 KiB of bitmap in .bss) so services with a large
+/// root CNode are not capped at 4096 live capabilities.
+const MAX_SAFE_SLOTS: u64 = 1 << 20;
+const CLAIM_WORDS: usize = (MAX_SAFE_SLOTS / 64) as usize;
 static CLAIMED: [AtomicU64; CLAIM_WORDS] = [const { AtomicU64::new(0) }; CLAIM_WORDS];
+/// Slots that were claimed once and released again: reused before the
+/// high-water mark is advanced so a long-lived service (heap pages) recycles
+/// CNode slots instead of exhausting the CSpace.
+static FREE_WORDS: [AtomicU64; CLAIM_WORDS] = [const { AtomicU64::new(0) }; CLAIM_WORDS];
 
 fn claim_slot(slot: u64) -> bool {
-    if slot >= (CLAIM_WORDS as u64) * 64 { return false; }
+    if slot >= MAX_SAFE_SLOTS { return false; }
     let word = &CLAIMED[(slot / 64) as usize];
     let bit = 1u64 << (slot % 64);
     let old = word.fetch_or(bit, Ordering::AcqRel);
@@ -40,17 +48,48 @@ fn claim_slot(slot: u64) -> bool {
 }
 
 fn unclaim_slot(slot: u64) {
-    if slot >= (CLAIM_WORDS as u64) * 64 { return; }
-    CLAIMED[(slot / 64) as usize].fetch_and(!(1u64 << (slot % 64)), Ordering::AcqRel);
+    if slot >= MAX_SAFE_SLOTS { return; }
+    let word = (slot / 64) as usize;
+    let bit = 1u64 << (slot % 64);
+    // Only slots actually owned by the safe allocator are offered for reuse.
+    if CLAIMED[word].fetch_and(!bit, Ordering::AcqRel) & bit == 0 { return; }
+    if slot >= 64 && slot != RECV_SLOT {
+        FREE_WORDS[word].fetch_or(bit, Ordering::Release);
+    }
 }
 
 static NEXT_SLOT: AtomicU64 = AtomicU64::new(64);
 
+/// Pop a previously released slot (lowest index first). Returns None when no
+/// released slot is pending.
+fn take_free_slot() -> Option<u64> {
+    for w in 0..CLAIM_WORDS {
+        loop {
+            let bits = FREE_WORDS[w].load(Ordering::Acquire);
+            if bits == 0 { break; }
+            let b = bits.trailing_zeros() as u64;
+            let bit = 1u64 << b;
+            if FREE_WORDS[w].compare_exchange(bits, bits & !bit, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                let s = (w as u64) * 64 + b;
+                if s >= MAX_SAFE_SLOTS { continue; }
+                // Re-claim: the slot may already have been taken by a raw
+                // allocator path; claim_slot is the authoritative guard.
+                if claim_slot(s) && unsafe { debug_cap_identify(s) } == 0 {
+                    return Some(s);
+                }
+                unclaim_slot(s);
+            }
+        }
+    }
+    None
+}
+
 /// Allocate a free CNode slot for a newly created capability.
 fn alloc_slot() -> Option<u64> {
+    if let Some(s) = take_free_slot() { return Some(s); }
     loop {
         let s = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
-        if s >= 4096 { return None; }
+        if s >= MAX_SAFE_SLOTS { return None; }
         if s == RECV_SLOT { continue; }
         // Occupied slots (initial caps, startup caps, or caps created through
         // the raw API) answer Debug_CapIdentify with a non-zero cap type.
@@ -60,27 +99,88 @@ fn alloc_slot() -> Option<u64> {
     }
 }
 
+/// Reserve a specific slot range `[base, base + count)` (used by batched
+/// retype into caller-chosen slots).
+fn claim_range(base: u64, count: u64) -> bool {
+    if count == 0 || base.checked_add(count).map(|e| e > MAX_SAFE_SLOTS).unwrap_or(true) {
+        return false;
+    }
+    for s in base..base + count {
+        if s == RECV_SLOT || !claim_slot(s) { 
+            for u in base..s { unclaim_slot(u); }
+            return false;
+        }
+        if unsafe { debug_cap_identify(s) } != 0 {
+            for u in base..=s { unclaim_slot(u); }
+            return false;
+        }
+    }
+    true
+}
+
+/// Reserve `count` contiguous free CNode slots from the safe allocator's
+/// tracking without creating typed capabilities (for batched `Untyped_Retype`
+/// into caller-chosen slots). The caller must release them with
+/// [`release_slot`] once the capabilities are deleted.
+pub fn reserve_slots(count: u64) -> Option<u64> {
+    if count == 0 || count > MAX_SAFE_SLOTS { return None; }
+    loop {
+        let base = NEXT_SLOT.fetch_add(count, Ordering::Relaxed);
+        if base.checked_add(count)? > MAX_SAFE_SLOTS { return None; }
+        if base <= RECV_SLOT && RECV_SLOT < base + count { continue; }
+        if !claim_range(base, count) { continue; }
+        return Some(base);
+    }
+}
+
+/// Reserve one free CNode slot without creating a typed capability.
+pub fn reserve_slot() -> Option<u64> {
+    reserve_slots(1)
+}
+
+/// Release a slot reserved with [`reserve_slot`]/[`reserve_slots`] (the
+/// capability in the slot must already be deleted or moved away).
+pub fn release_slot(slot: u64) {
+    unclaim_slot(slot);
+}
+
+/// True when `slot` is within the tracked range and not claimed.
+fn slot_claimed(slot: u64) -> bool {
+    if slot >= MAX_SAFE_SLOTS { return false; }
+    CLAIMED[(slot / 64) as usize].load(Ordering::Acquire) & (1u64 << (slot % 64)) != 0
+}
+
 /// A capability slot that is freed (and its object finalised when it was the
 /// last reference) on `Drop`. Constructed only by this module.
 struct OwnedSlot {
     slot: u64,
+    /// Delete the capability on drop (false = the cap is kept in the CSpace;
+    /// the slot is merely released from the safe-layer tracking).
+    delete_on_drop: bool,
 }
 
 impl OwnedSlot {
     fn new(slot: u64) -> OwnedSlot {
-        OwnedSlot { slot }
+        OwnedSlot { slot, delete_on_drop: true }
+    }
+    fn kept(slot: u64) -> OwnedSlot {
+        OwnedSlot { slot, delete_on_drop: false }
     }
     fn raw(&self) -> u64 { self.slot }
 }
 
 impl Drop for OwnedSlot {
     fn drop(&mut self) {
-        unsafe { let _ = cnode_delete(self.slot, ROOT_DEPTH as u64); }
-        unclaim_slot(self.slot);
+        if self.delete_on_drop {
+            unsafe { let _ = cnode_delete(self.slot, ROOT_DEPTH as u64); }
+            unclaim_slot(self.slot);
+        }
+        // Borrowed (kept) caps were never claimed: nothing to release.
     }
 }
 
-/// A slot that must not be deleted on drop (the initial root caps).
+/// A slot that must not be deleted on drop (the initial root caps / borrowed
+/// caps). The slot is not tracked by the safe allocator.
 struct BorrowedSlot(u64);
 
 // ---------------------------------------------------------------------------
@@ -155,6 +255,36 @@ impl Untyped {
         Ok(u)
     }
 
+    /// Raw CPtr of this capability (interop with raw invokes / stored slot
+    /// tables; the capability remains owned by `self`).
+    pub fn slot(&self) -> u64 { self.slot.raw() }
+
+    /// Wrap an existing untyped slot without taking ownership: the cap is not
+    /// deleted on drop and the slot is not claimed by the safe allocator.
+    pub fn from_slot_borrowed(slot: u64) -> Result<Untyped> {
+        if slot == 0 || unsafe { debug_cap_identify(slot) } != 2 {
+            return Err(Error::InvalidCapability);
+        }
+        Ok(Untyped { slot: OwnedSlot::kept(slot), bits: 0 })
+    }
+
+    /// Same as [`from_slot_borrowed`](Self::from_slot_borrowed) with a
+    /// declared size in bits.
+    pub fn from_slot_borrowed_with_bits(slot: u64, bits: u8) -> Result<Untyped> {
+        let mut u = Self::from_slot_borrowed(slot)?;
+        u.bits = bits;
+        Ok(u)
+    }
+
+    /// Give up ownership of the capability without deleting it, returning its
+    /// raw CPtr. The slot is released from the safe allocator's tracking.
+    pub fn into_raw(self) -> u64 {
+        let this = core::mem::ManuallyDrop::new(self);
+        let s = this.slot.slot;
+        if this.slot.delete_on_drop { unclaim_slot(s); }
+        s
+    }
+
     /// Declared size in bits (0 when the untyped was adopted without a size).
     pub fn size_bits(&self) -> u8 { self.bits }
 
@@ -169,6 +299,29 @@ impl Untyped {
             Ok(()) => Ok(slot),
             Err(e) => { unclaim_slot(slot); Err(e) }
         }
+    }
+
+    /// `Untyped_Retype` of `count` objects of type `ty`/`size_bits` into
+    /// contiguous slots starting at `dest_base` of the calling task's root
+    /// CNode (seL4 `Untyped_Retype` with `nodeOffset = dest_base`). The range
+    /// is reserved in the safe allocator's tracking.
+    pub fn retype_at(&self, ty: u64, size_bits: u64, dest_base: u64, count: u64) -> Result<()> {
+        if count == 0 || !claim_range(dest_base, count) { return Err(Error::DeleteFirst); }
+        match unsafe {
+            untyped_retype(self.slot.raw(), ty, size_bits, SELF_CNODE, 0, 0, dest_base, count)
+        } {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                for s in dest_base..dest_base + count { unclaim_slot(s); }
+                Err(e)
+            }
+        }
+    }
+
+    /// Batched retype of `count` 4 KiB Frames into contiguous slots starting
+    /// at `dest_base` (the pager hot path: 64 Frames per invocation).
+    pub fn retype_frames_at(&self, dest_base: u64, count: u64) -> Result<()> {
+        self.retype_at(OT_FRAME_4K, 12, dest_base, count)
     }
 
     /// Carve a 4 KiB Frame.
@@ -260,6 +413,33 @@ impl Frame {
         Ok(Frame { slot: OwnedSlot::new(slot), size: 4096 })
     }
 
+    /// Raw CPtr of this frame capability.
+    pub fn slot(&self) -> u64 { self.slot.raw() }
+
+    /// Borrow a Frame cap at `slot` without owning/deleting it (e.g. a frame
+    /// also referenced by a server's own tables).
+    pub fn from_slot_borrowed(slot: u64) -> Result<Frame> {
+        if slot == 0 || unsafe { debug_cap_identify(slot) } != 1 {
+            return Err(Error::InvalidCapability);
+        }
+        Ok(Frame { slot: OwnedSlot::kept(slot), size: 4096 })
+    }
+
+    /// Give up ownership without deleting the capability.
+    pub fn into_raw(self) -> u64 {
+        let s = self.slot.slot;
+        let this = core::mem::ManuallyDrop::new(self);
+        if this.slot.delete_on_drop { unclaim_slot(this.slot.slot); }
+        s
+    }
+
+    /// Map this frame into `vspace` without consuming the Frame cap: the
+    /// returned [`MappedRef`] unmaps the page on drop while the caller keeps
+    /// the `Frame` (and its cap).
+    pub fn map_ref(&self, vspace: &VSpace, vaddr: u64, rights: Rights, pt_untyped: &Untyped) -> Result<MappedRef> {
+        map_checked_ref(self.slot.raw(), self.size, vspace, vaddr, rights, Some(pt_untyped))
+    }
+
     /// Frame size in bytes (4 KiB for adopted frames).
     pub fn size(&self) -> u64 { self.size }
 
@@ -313,6 +493,60 @@ fn map_checked(frame: Frame, vspace: &VSpace, vaddr: u64, rights: Rights, pt_unt
     }
     // The frame cap is consumed; delete it if the mapping failed.
     drop(frame);
+    Err(last)
+}
+
+/// A frame mapped by a borrowed Frame cap: unmaps on drop, does not own or
+/// delete the Frame capability.
+pub struct MappedRef {
+    raw: u64,
+    va: u64,
+    len: usize,
+}
+
+impl MappedRef {
+    pub fn va(&self) -> u64 { self.va }
+    pub fn len(&self) -> usize { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+    pub fn bytes(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.va as *const u8, self.len) }
+    }
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.va as *mut u8, self.len) }
+    }
+}
+
+impl Drop for MappedRef {
+    fn drop(&mut self) {
+        unsafe { let _ = frame_unmap(self.raw); }
+    }
+}
+
+fn map_checked_ref(raw: u64, size: u64, vspace: &VSpace, vaddr: u64, rights: Rights, pt_untyped: Option<&Untyped>) -> Result<MappedRef> {
+    let len = size as usize;
+    let vs = vspace.raw();
+    let mut last = Error::FailedLookup;
+    for attempt in 0..4u8 {
+        match unsafe { frame_map(raw, vs, vaddr, rights.word(), 0) } {
+            Ok(()) => return Ok(MappedRef { raw, va: vaddr, len }),
+            Err(Error::FailedLookup) => {
+                last = Error::FailedLookup;
+                let Some(ut) = pt_untyped else { break; };
+                #[cfg(target_arch = "x86_64")]
+                let level = (attempt + 1).min(3);
+                #[cfg(not(target_arch = "x86_64"))]
+                let level = 3u8;
+                let ty = pt_type_for_level(level);
+                if let Ok(pt_slot) = ut.retype_raw(ty, 12) {
+                    if pt_map_raw(pt_slot, vs, vaddr, level).is_err() {
+                        unsafe { let _ = cnode_delete(pt_slot, ROOT_DEPTH as u64); }
+                        unclaim_slot(pt_slot);
+                    }
+                }
+            }
+            Err(e) => { last = e; break; }
+        }
+    }
     Err(last)
 }
 
@@ -504,6 +738,27 @@ impl VSpace {
         }
     }
 
+    /// Raw CPtr of the VSpace root capability.
+    pub fn slot(&self) -> u64 { self.raw() }
+
+    /// Borrow an existing VSpace root cap without owning it.
+    pub fn from_slot_borrowed(slot: u64) -> Result<VSpace> {
+        if slot == 0 || unsafe { debug_cap_identify(slot) } != 9 {
+            return Err(Error::InvalidCapability);
+        }
+        Ok(VSpace { slot: SlotKind::Owned(OwnedSlot::kept(slot)) })
+    }
+
+    /// Give up ownership without deleting the capability.
+    pub fn into_raw(self) -> u64 {
+        let s = self.raw();
+        let this = core::mem::ManuallyDrop::new(self);
+        if let SlotKind::Owned(o) = &this.slot {
+            if o.delete_on_drop { unclaim_slot(o.slot); }
+        }
+        s
+    }
+
     /// Map an owned frame into this VSpace.
     pub fn map(&self, frame: Frame, vaddr: u64, rights: Rights, pt_untyped: &Untyped) -> Result<MappedFrame> {
         map_checked(frame, self, vaddr, rights, Some(pt_untyped))
@@ -538,6 +793,28 @@ pub enum ReceivedCap {
     Other(u64),
 }
 
+impl ReceivedCap {
+    /// Raw CPtr of the delivered capability (RECV_SLOT unless the message
+    /// carried a cap that was adopted into a typed wrapper).
+    pub fn slot(&self) -> u64 {
+        match self {
+            ReceivedCap::Frame(f) => f.slot(),
+            ReceivedCap::Untyped(u) => u.slot(),
+            ReceivedCap::Other(s) => *s,
+        }
+    }
+
+    /// Move the raw slot out without deleting it (the caller takes ownership
+    /// of the capability in the CSpace, e.g. moving it into its own tables).
+    pub fn into_raw_slot(self) -> u64 {
+        match self {
+            ReceivedCap::Frame(f) => f.into_raw(),
+            ReceivedCap::Untyped(u) => u.into_raw(),
+            ReceivedCap::Other(s) => s,
+        }
+    }
+}
+
 /// A received or sent message: label, inline words and (on receive) at most
 /// one capability installed into [`RECV_SLOT`].
 pub struct Message {
@@ -551,6 +828,10 @@ pub struct Message {
 impl Message {
     pub fn word(&self, i: usize) -> u64 {
         if i < self.len { self.words[i] } else { 0 }
+    }
+    /// Raw CPtr of the capability delivered with this message, if any.
+    pub fn cap_slot(&self) -> Option<u64> {
+        self.cap.as_ref().map(|c| c.slot())
     }
 }
 
@@ -619,24 +900,52 @@ impl Endpoint {
         }
     }
 
+    /// Raw CPtr of the endpoint capability.
+    pub fn slot(&self) -> u64 { self.raw() }
+
+    /// Give up ownership without deleting the capability.
+    pub fn into_raw(self) -> u64 {
+        let s = self.raw();
+        let this = core::mem::ManuallyDrop::new(self);
+        if let SlotKind::Owned(o) = &this.slot {
+            if o.delete_on_drop { unclaim_slot(o.slot); }
+        }
+        s
+    }
+
     /// Call the endpoint with `label` and `words`; blocks until a reply
     /// arrives. A capability returned with the reply is adopted into
     /// `Message::cap`.
     pub fn call(&self, label: u64, words: &[u64]) -> Message {
+        self.call_with_caps(label, words, &[])
+    }
+
+    /// Call the endpoint with `label`, `words` and up to 3 extra capability
+    /// CPtrs sent with the message (seL4 `seL4_Call` extra caps; the receiver
+    /// gets them in its receive slot). `caps` are raw CPtrs of caps the caller
+    /// owns (e.g. `frame.slot()`).
+    pub fn call_with_caps(&self, label: u64, words: &[u64], caps: &[u64]) -> Message {
         let n = words.len().min(16);
-        let info = mi_new(label, 0, 0, n as u64);
+        let nc = caps.len().min(MSG_MAX_EXTRA_CAPS);
+        let info = mi_new(label, 0, nc as u64, n as u64);
         unsafe {
             ipc_set_receive_slot(SELF_CNODE, RECV_SLOT, ROOT_DEPTH as u64);
-            let out = call(self.raw(), info, &words[..n], &[]);
+            let out = call(self.raw(), info, &words[..n], &caps[..nc]);
             collect_safe(out)
         }
     }
 
     /// Non-blocking send.
     pub fn send(&self, label: u64, words: &[u64]) {
+        self.send_with_caps(label, words, &[]);
+    }
+
+    /// Non-blocking send carrying extra capability CPtrs.
+    pub fn send_with_caps(&self, label: u64, words: &[u64], caps: &[u64]) {
         let n = words.len().min(16);
-        let info = mi_new(label, 0, 0, n as u64);
-        unsafe { send(self.raw(), info, &words[..n], &[]); }
+        let nc = caps.len().min(MSG_MAX_EXTRA_CAPS);
+        let info = mi_new(label, 0, nc as u64, n as u64);
+        unsafe { send(self.raw(), info, &words[..n], &caps[..nc]); }
     }
 
     /// Blocking receive with `reply` as the per-request reply object.
@@ -645,6 +954,24 @@ impl Endpoint {
             ipc_set_receive_slot(SELF_CNODE, RECV_SLOT, ROOT_DEPTH as u64);
             let info = recv(self.raw(), reply.slot.raw());
             collect_safe(info)
+        }
+    }
+
+    /// Non-blocking receive (`seL4_NBRecv`) with `reply` as the reply object;
+    /// returns None when no sender is waiting.
+    pub fn nb_recv(&self, reply: &Reply) -> Option<Message> {
+        unsafe {
+            ipc_set_receive_slot(SELF_CNODE, RECV_SLOT, ROOT_DEPTH as u64);
+            let info = nb_recv(self.raw(), reply.slot.raw());
+            if mi_length(mi_from_word(info)) == 0 && mi_label(mi_from_word(info)) == 0
+                && last_badge() == 0
+            {
+                // seL4 NBRecv with no sender leaves the thread Running and
+                // returns an empty message with badge 0; distinguish it from a
+                // real zero-length message by the kernel's badge.
+                return None;
+            }
+            Some(collect_safe(info))
         }
     }
 }
@@ -663,6 +990,45 @@ impl Reply {
         }
         if !claim_slot(slot) { return Err(Error::DeleteFirst); }
         Ok(Reply { slot: OwnedSlot::new(slot) })
+    }
+
+    /// Raw CPtr of the Reply capability.
+    pub fn slot(&self) -> u64 { self.slot.raw() }
+
+    /// Borrow a Reply cap at `slot` without owning/deleting it.
+    pub fn from_slot_borrowed(slot: u64) -> Result<Reply> {
+        if slot == 0 || unsafe { debug_cap_identify(slot) } != 8 {
+            return Err(Error::InvalidCapability);
+        }
+        Ok(Reply { slot: OwnedSlot::kept(slot) })
+    }
+
+    /// Give up ownership without deleting the capability.
+    pub fn into_raw(self) -> u64 {
+        let s = self.slot.slot;
+        let this = core::mem::ManuallyDrop::new(self);
+        if this.slot.delete_on_drop { unclaim_slot(this.slot.slot); }
+        s
+    }
+
+    /// `seL4_ReplyRecv` (MCS): reply with `label`/`words` through this Reply
+    /// object and then block receiving on `ep` with the same reply object.
+    pub fn reply_recv(&self, ep: &Endpoint, label: u64, words: &[u64]) -> Message {
+        let n = words.len().min(16);
+        let info = mi_new(label, 0, 0, n as u64);
+        unsafe {
+            ipc_set_receive_slot(SELF_CNODE, RECV_SLOT, ROOT_DEPTH as u64);
+            let out = reply_recv(ep.raw(), self.slot.raw(), info, &words[..n], &[]);
+            collect_safe(out)
+        }
+    }
+
+    /// Reply with `label`, `words` and up to 3 extra capability CPtrs.
+    pub fn reply_with_caps(&self, label: u64, words: &[u64], caps: &[u64]) {
+        let n = words.len().min(16);
+        let nc = caps.len().min(MSG_MAX_EXTRA_CAPS);
+        let info = mi_new(label, 0, nc as u64, n as u64);
+        unsafe { reply_send(self.slot.raw(), info, &words[..n], &caps[..nc]); }
     }
 
     /// Reply with `label` and `words`.
@@ -704,6 +1070,25 @@ impl Notification {
         }
         if !claim_slot(slot) { return Err(Error::DeleteFirst); }
         Ok(Notification { slot: OwnedSlot::new(slot) })
+    }
+
+    /// Raw CPtr of the notification capability.
+    pub fn slot(&self) -> u64 { self.slot.raw() }
+
+    /// Borrow a Notification cap at `slot` without owning/deleting it.
+    pub fn from_slot_borrowed(slot: u64) -> Result<Notification> {
+        if slot == 0 || unsafe { debug_cap_identify(slot) } != 6 {
+            return Err(Error::InvalidCapability);
+        }
+        Ok(Notification { slot: OwnedSlot::kept(slot) })
+    }
+
+    /// Give up ownership without deleting the capability.
+    pub fn into_raw(self) -> u64 {
+        let s = self.slot.slot;
+        let this = core::mem::ManuallyDrop::new(self);
+        if this.slot.delete_on_drop { unclaim_slot(this.slot.slot); }
+        s
     }
 
     /// Signal the notification (badge 0).
@@ -755,6 +1140,27 @@ impl Tcb {
             SlotKind::Owned(s) => s.raw(),
             SlotKind::Borrowed(s) => s.0,
         }
+    }
+
+    /// Raw CPtr of the TCB capability.
+    pub fn slot(&self) -> u64 { self.raw() }
+
+    /// Borrow a TCB cap at `slot` without owning/deleting it.
+    pub fn from_slot_borrowed(slot: u64) -> Result<Tcb> {
+        if slot == 0 || unsafe { debug_cap_identify(slot) } != 12 {
+            return Err(Error::InvalidCapability);
+        }
+        Ok(Tcb { slot: SlotKind::Owned(OwnedSlot::kept(slot)) })
+    }
+
+    /// Give up ownership without deleting the capability.
+    pub fn into_raw(self) -> u64 {
+        let s = self.raw();
+        let this = core::mem::ManuallyDrop::new(self);
+        if let SlotKind::Owned(o) = &this.slot {
+            if o.delete_on_drop { unclaim_slot(o.slot); }
+        }
+        s
     }
 
     /// Suspend the thread.
@@ -824,6 +1230,27 @@ impl CNode {
         }
     }
 
+    /// Raw CPtr of the CNode capability.
+    pub fn slot(&self) -> u64 { self.raw() }
+
+    /// Borrow a CNode cap at `slot` without owning/deleting it.
+    pub fn from_slot_borrowed(slot: u64, radix_bits: u8) -> Result<CNode> {
+        if slot == 0 || unsafe { debug_cap_identify(slot) } != 10 {
+            return Err(Error::InvalidCapability);
+        }
+        Ok(CNode { slot: SlotKind::Owned(OwnedSlot::kept(slot)), radix: radix_bits })
+    }
+
+    /// Give up ownership without deleting the capability.
+    pub fn into_raw(self) -> u64 {
+        let s = self.raw();
+        let this = core::mem::ManuallyDrop::new(self);
+        if let SlotKind::Owned(o) = &this.slot {
+            if o.delete_on_drop { unclaim_slot(o.slot); }
+        }
+        s
+    }
+
     pub fn radix_bits(&self) -> u8 { self.radix }
 
     /// Guard encoding for a root CNode of this radix: guard_size = 64 - radix,
@@ -858,6 +1285,25 @@ impl SchedContext {
         }
         if !claim_slot(slot) { return Err(Error::DeleteFirst); }
         Ok(SchedContext { slot: OwnedSlot::new(slot) })
+    }
+
+    /// Raw CPtr of the SchedContext capability.
+    pub fn slot(&self) -> u64 { self.slot.raw() }
+
+    /// Borrow a SchedContext cap at `slot` without owning/deleting it.
+    pub fn from_slot_borrowed(slot: u64) -> Result<SchedContext> {
+        if slot == 0 || unsafe { debug_cap_identify(slot) } != 22 {
+            return Err(Error::InvalidCapability);
+        }
+        Ok(SchedContext { slot: OwnedSlot::kept(slot) })
+    }
+
+    /// Give up ownership without deleting the capability.
+    pub fn into_raw(self) -> u64 {
+        let s = self.slot.slot;
+        let this = core::mem::ManuallyDrop::new(self);
+        if this.slot.delete_on_drop { unclaim_slot(this.slot.slot); }
+        s
     }
 
     /// Configure a round-robin schedule: budget == period in microseconds.
@@ -982,6 +1428,25 @@ impl IrqHandler {
         }
         if !claim_slot(slot) { return Err(Error::DeleteFirst); }
         Ok(IrqHandler { slot: OwnedSlot::new(slot) })
+    }
+
+    /// Raw CPtr of the IRQ handler capability.
+    pub fn slot(&self) -> u64 { self.slot.raw() }
+
+    /// Borrow an IRQ handler cap at `slot` without owning/deleting it.
+    pub fn from_slot_borrowed(slot: u64) -> Result<IrqHandler> {
+        if slot == 0 || unsafe { debug_cap_identify(slot) } != 16 {
+            return Err(Error::InvalidCapability);
+        }
+        Ok(IrqHandler { slot: OwnedSlot::kept(slot) })
+    }
+
+    /// Give up ownership without deleting the capability.
+    pub fn into_raw(self) -> u64 {
+        let s = self.slot.slot;
+        let this = core::mem::ManuallyDrop::new(self);
+        if this.slot.delete_on_drop { unclaim_slot(this.slot.slot); }
+        s
     }
 
     /// Bind the IRQ to `notification` (delivered as a notification signal).
@@ -1152,6 +1617,18 @@ impl Process {
 // Free functions
 // ---------------------------------------------------------------------------
 
+/// seL4 `Debug_CapIdentify` for a raw CPtr (0 = empty slot). Safe interop
+/// helper for checking whether a slot holds a capability.
+pub fn cap_identify(slot: u64) -> u64 {
+    unsafe { debug_cap_identify(slot) }
+}
+
+/// Delete the capability in a raw CPtr slot (safe interop helper for slots
+/// managed outside the typed wrappers, e.g. batched retype destinations).
+pub fn delete_slot(slot: u64) -> Result<()> {
+    unsafe { cnode_delete(slot, ROOT_DEPTH as u64) }
+}
+
 /// Slot of the boot RAM untyped from BootInfo (`BI_UNTYPED`), for root tasks
 /// that start with the seL4 initial CSpace.
 pub fn boot_untyped_slot() -> u64 {
@@ -1176,5 +1653,28 @@ mod tests {
     fn rights_words() {
         assert_eq!(Rights::READ.word(), CAP_READ);
         assert_eq!(Rights::READ_WRITE.word(), CAP_READ | CAP_WRITE);
+    }
+
+    #[test]
+    fn slot_reuse_and_range() {
+        // claim/unclaim/reuse: a released slot is handed out again.
+        assert!(claim_slot(5000));
+        assert!(!claim_slot(5000));
+        unclaim_slot(5000);
+        assert!(!slot_claimed(5000));
+        assert_eq!(take_free_slot(), Some(5000));
+        assert!(slot_claimed(5000));
+        assert_eq!(take_free_slot(), None);
+        unclaim_slot(5000);
+        // ranges are claimed atomically and rolled back on overlap.
+        assert!(claim_range(6000, 4));
+        assert!(!claim_range(6003, 2));
+        assert!(!slot_claimed(6004));
+        assert!(slot_claimed(6003));
+        for s in 6000..6004 { unclaim_slot(s); }
+        // slots above the old 4096 limit are tracked.
+        assert!(claim_slot(70000));
+        assert!(slot_claimed(70000));
+        unclaim_slot(70000);
     }
 }

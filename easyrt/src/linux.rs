@@ -345,7 +345,7 @@ unsafe fn frame_fd() -> i64 {
     fd
 }
 
-const MAX_MAPS: usize = 256;
+const MAX_MAPS: usize = 4096;
 #[derive(Clone, Copy)]
 struct MapEnt { va: u64, len: u64, frame: u64, vspace: u64 }
 static mut MAPS: [MapEnt; MAX_MAPS] = [MapEnt { va: 0, len: 0, frame: 0, vspace: 0 }; MAX_MAPS];

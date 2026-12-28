@@ -113,7 +113,46 @@ fn main() -> ! {
     if handler.clear().is_err() { fail(48) }
     if handler.ack().is_err() { fail(49) }
 
-    // 8) Typed endpoints/notifications still construct cleanly.
+    // 8) Interop primitives (kernel #37): raw slot access, borrowed caps,
+    // into_raw, batched retype into explicit slots.
+    let ep2 = match ut.retype_endpoint() { Ok(ep) => ep, Err(_) => fail(50) };
+    if ep2.slot() == 0 { fail(60) }
+    let ep2_raw = ep2.slot();
+    let ep2_borrowed = match Endpoint::borrow_slot(ep2_raw) { Ok(e) => e, Err(_) => fail(61) };
+    if ep2_borrowed.slot() != ep2_raw { fail(62) }
+    // into_raw: keeps the cap alive and releases safe tracking; then the slot
+    // can be adopted again with from_slot.
+    let ep2_slot = ep2.into_raw();
+    if ep2_slot != ep2_raw { fail(65) }
+    if easyrt::safe::cap_identify(ep2_slot) != 4 { fail(66) }
+    let ep2_owned_again = match Endpoint::from_slot(ep2_slot) { Ok(e) => e, Err(_) => fail(63) };
+    if ep2_owned_again.slot() != ep2_raw { fail(64) }
+    drop(ep2_owned_again);
+    // A borrowed Frame can be mapped without consuming the cap.
+    let f3 = match ut.retype_frame() { Ok(f) => f, Err(_) => fail(67) };
+    let f3_slot = f3.slot();
+    let f3_ref = match Frame::from_slot_borrowed(f3_slot) { Ok(f) => f, Err(_) => fail(68) };
+    let mref_va: u64 = 0x7000_0000_B000;
+    let mut mref = match f3_ref.map_ref(&root, mref_va, Rights::READ_WRITE, &ut) { Ok(m) => m, Err(_) => fail(69) };
+    if mref.len() != 4096 { fail(70) }
+    mref.bytes_mut()[0] = 0x77;
+    if mref.bytes()[0] != 0x77 { fail(71) }
+    drop(mref);
+    if easyrt::safe::cap_identify(f3_slot) != 1 { fail(72) }
+    drop(f3_ref);
+    if easyrt::safe::cap_identify(f3_slot) != 1 { fail(73) }
+    drop(f3);
+    // Batched retype into explicit slots: 4 contiguous Frames at 0x2000.
+    let base: u64 = 0x300;
+    if ut.retype_frames_at(base, 4).is_err() { fail(74) }
+    for i in 0..4u64 {
+        if easyrt::safe::cap_identify(base + i) != 1 { fail(75) }
+        let fb = match Frame::from_slot_borrowed(base + i) { Ok(f) => f, Err(_) => fail(76) };
+        drop(fb);
+    }
+    for i in 0..4u64 { let _ = easyrt::safe::delete_slot(base + i); }
+
+    // 10) Typed endpoints/notifications still construct cleanly.
     let _ep = match ut.retype_endpoint() { Ok(ep) => ep, Err(_) => fail(50) };
     let _ep2 = match Endpoint::from_slot(0) { Ok(_) => fail(51), Err(_) => () };
     let _ = Frame::from_slot(0).is_err();

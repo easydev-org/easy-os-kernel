@@ -1556,11 +1556,9 @@ pub(crate) fn fastpath_can_pick_prio_t(core: usize, tid: usize, t: &Task, cur_pr
 /// context and return to ring 3 directly (no generic scheduler loop). Called
 /// from the NORETURN fastpaths. `next` is already the current task on `core`.
 #[cfg(target_arch = "x86_64")]
-#[inline(always)]
-pub(crate) fn fastpath_restore(next: usize) -> ! {
-    let core = crate::smp::this_cpu() & (MAX_CORES - 1);
-    let t = task_fast(next);
-    let (cr3, tls_base, fpu_disabled, fptr) = (t.cr3, t.tls_base, t.fpu_disabled, t.regs.as_ptr());
+#[inline(never)]
+fn fastpath_restore_slow(core: usize, next: usize, t: &Task) {
+    let (cr3, tls_base, fpu_disabled) = (t.cr3, t.tls_base, t.fpu_disabled);
     if cr3 != 0 && CORE[core].cr3_root.load(Ordering::Relaxed) != cr3 {
         let cr3v = crate::paging::cr3_value(cr3, crate::object::vspace_pcid(cr3));
         crate::percpu::CUR_USER_CR3[core].store(cr3v, Ordering::Relaxed);
@@ -1575,7 +1573,6 @@ pub(crate) fn fastpath_restore(next: usize) -> ! {
             CORE[core].fpu_ts.store(true, Ordering::Relaxed);
         }
     } else {
-        // Inline seL4 lazyFPURestore using the already-loaded task/core.
         let owner = CORE[core].fpu_owner.load(Ordering::Relaxed);
         if owner == next {
             if CORE[core].fpu_ts.load(Ordering::Relaxed) {
@@ -1593,6 +1590,27 @@ pub(crate) fn fastpath_restore(next: usize) -> ! {
     if crate::percpu::CUR_USER_FS_BASE[core].load(Ordering::Relaxed) != tls_base {
         crate::percpu::CUR_USER_FS_BASE[core].store(tls_base, Ordering::Relaxed);
         crate::arch::set_hw_tls_base(tls_base);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn fastpath_restore(next: usize) -> ! {
+    let core = crate::smp::this_cpu() & (MAX_CORES - 1);
+    let t = task_fast(next);
+    let (cr3, tls_base, fpu_disabled, fptr) = (t.cr3, t.tls_base, t.fpu_disabled, t.regs.as_ptr());
+    // Hot path: same address space, same FS base, FPU already owned by `next`
+    // (or disabled with TS already set) -> straight to sysretq.
+    let cr3_ok = cr3 == 0 || CORE[core].cr3_root.load(Ordering::Relaxed) == cr3;
+    let fs_ok = crate::percpu::CUR_USER_FS_BASE[core].load(Ordering::Relaxed) == tls_base;
+    let fpu_ok = if fpu_disabled {
+        CORE[core].fpu_ts.load(Ordering::Relaxed)
+    } else {
+        CORE[core].fpu_owner.load(Ordering::Relaxed) == next
+            && !CORE[core].fpu_ts.load(Ordering::Relaxed)
+    };
+    if !(cr3_ok && fs_ok && fpu_ok) {
+        fastpath_restore_slow(core, next, t);
     }
     let ksp = if core == 0 { crate::gdt::kernel_stack_top() } else { crate::smp::ap_stack_top_pub(core) };
     let slot = crate::smp::gs_regs_addr(core);
