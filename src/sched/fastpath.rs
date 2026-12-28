@@ -95,7 +95,6 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     // replyTCB pointer; replyCanGrant was already set by the receiver's Recv
     // endpoint cap (receiveIPC) and is preserved.
     {
-        crate::object::reply_obj_set(reply_obj, tid as i32);
         let ct = unsafe { task_mut_at(tbase, tid) };
         ct.saved_reply_obj = ct.pending_reply_obj;
         ct.pending_reply_obj = reply_obj;
@@ -195,32 +194,25 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
         st.pending_reply_obj = reply_obj;
         st.queued_recv_ep = ep_id;
     }
-    crate::object::reply_obj_link_tcb_grant(reply_obj, tid as i32, ep_cap.can_grant());
+    let sc_before = cur.sc_obj;
+    // seL4 ReplyRecv: re-link the reply to the server (BlockedOnReceive with
+    // replyCanGrant) and pop it from the SC call stack (validated head) in a
+    // single ReplyState pass, then push the server on the endpoint's receive
+    // queue.
+    crate::object::reply_obj_link_and_pop_head(reply_obj, tid as i32, ep_cap.can_grant(), sc_before);
     e.receivers.push_valid(tid);
-    // Unlink the caller from its reply, donate the SC back (schedContext_donate)
-    // and pop the reply from the SC's call stack (seL4 reply_pop).
+    // Donate the SC back to the caller (schedContext_donate).
+    if cur.sc_donated_from == caller as i32 {
+        fastpath_return_sc_to_caller_t(tbase, tid, caller);
+    } else {
+        let _ = return_donated_sc_locked(tid);
+    }
+    // Reply transfer: unlink the caller from its reply, copy the server's MRs,
+    // re-arm a sporadic SC and make the caller runnable in one pass.
     {
         let ct = unsafe { task_mut_at(tbase, caller) };
         ct.pending_reply_obj = ct.saved_reply_obj;
         ct.saved_reply_obj = 0;
-    }
-    let sc_before = cur.sc_obj;
-    if cur.sc_donated_from == caller as i32 {
-        fastpath_return_sc_to_caller(tid, caller);
-    } else {
-        let _ = return_donated_sc_locked(tid);
-    }
-    // seL4 reply_pop: the fastpath validated replyPrev == NULL and
-    // replySC == sc_before (== the donated SC), so pop only clears the head.
-    crate::object::reply_obj_pop_head(reply_obj, sc_before);
-    let ct2 = unsafe { task_at(tbase, caller) };
-    let caller_sc = ct2.sc_obj;
-    if caller_sc != 0 && ct2.sc_period != 0 && crate::object::sc_live(caller_sc) {
-        crate::object::sc_refill_unblock(caller_sc, crate::clock::now());
-    }
-    // Reply transfer: copy the server's MRs to the caller and make it runnable.
-    {
-        let ct = unsafe { task_mut_at(tbase, caller) };
         for i in 0..len { regs::set_mr(&mut ct.regs, i, regs::get_mr(&cur.regs, i)); }
         regs::set(&mut ct.regs, regs::MSGINFO_REG, mi_new(mi_label(mi_from_word(info)), 0, 0, len as u64));
         regs::set(&mut ct.regs, regs::BADGE_REG, 0);
@@ -229,6 +221,10 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
         ct.blk_kind = BLK_NONE;
         ct.blk_obj = 0;
         ct.state = ST_RUNNABLE;
+        let caller_sc = ct.sc_obj;
+        if caller_sc != 0 && ct.sc_period != 0 && crate::object::sc_live(caller_sc) {
+            crate::object::sc_refill_unblock(caller_sc, crate::clock::now());
+        }
     }
 
     fastpath_switch_to(core, tid, caller);

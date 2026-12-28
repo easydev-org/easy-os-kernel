@@ -1333,6 +1333,41 @@ pub fn reply_obj_push_sc(id: u64, sc_id: u64) {
     sc.reply = id;
     r.sc = sc_id;
 }
+/// seL4 `reply_set_tcb` + `reply_push` in one pass over the ReplyState: link
+/// `reply` to `caller` (preserving replyCanGrant, which was set by the
+/// receiver's Recv endpoint cap) and push it onto `sc_id`'s call stack.
+#[inline(always)]
+pub fn reply_obj_link_and_push(id: u64, caller: i32, sc_id: u64) {
+    if id == 0 || sc_id == 0 { return; }
+    let r = reply_state_at(id);
+    let sc = match sc_state_of(sc_id) { Some(s) => s, None => return };
+    let last = sc.reply;
+    if last != 0 { reply_state_at(last).sc = 0; }
+    r.tcb_grant = (r.tcb_grant & 0xffff_ffff_0000_0000) | (caller as u32 as u64);
+    r.next = 0;
+    r.prev = last;
+    if last != 0 { reply_state_at(last).next = id; }
+    sc.reply = id;
+    r.sc = sc_id;
+}
+
+/// seL4 MCS ReplyRecv fastpath: the reply object is re-linked to the server
+/// (BlockedOnReceive, replyCanGrant from the Recv endpoint cap) and popped
+/// from the SC's call stack (it is the validated head). One pass over the
+/// ReplyState instead of `reply_obj_link_tcb_grant` + `reply_obj_pop_head`.
+#[inline(always)]
+pub fn reply_obj_link_and_pop_head(id: u64, caller: i32, can_grant: bool, sc_id: u64) {
+    if id == 0 { return; }
+    let r = reply_state_at(id);
+    let g = if can_grant { 1u64 << 32 } else { 0 };
+    r.tcb_grant = g | (caller as u32 as u64);
+    r.sc = 0;
+    r.prev = 0;
+    if sc_id != 0 {
+        if let Some(sc) = sc_state_of(sc_id) { sc.reply = 0; }
+    }
+}
+
 /// seL4 `reply_pop(reply)`: unlink the head reply from its SC, make the previous
 /// reply the new head (restoring its replySC) and return the SC id.
 #[inline(always)]
