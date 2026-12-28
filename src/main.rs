@@ -130,6 +130,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         serial::write_u32(cpu::has_pcid() as u32);
         serial::write_str(" INVPCID=");
         serial::write_u32(cpu::has_invpcid() as u32);
+        serial::write_str(" FSGSBASE=");
+        serial::write_u32(cpu::fsgsbase_enabled() as u32);
         serial::write_str("\n");
     }
     smp::set_gs_core(0);
