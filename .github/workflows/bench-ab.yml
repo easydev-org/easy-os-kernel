@@ -73,6 +73,7 @@ jobs:
           for side in base-src cand-src; do
             if grep -q "EASYOS_UP" "$side/build.sh"; then
               (cd "$side" && EASYOS_UP=1 EASYOS_OUT=build/kernel-up.elf ./build.sh)
+              touch "$side/up_mode"
             else
               cp "$side/build/kernel.elf" "$side/build/kernel-up.elf"
             fi
@@ -96,6 +97,13 @@ jobs:
           variants = {
               "base": ("base-src/build/kernel.elf", "base-src/build/kernel-up.elf"),
               "cand": ("cand-src/build/kernel.elf", "cand-src/build/kernel-up.elf"),
+          }
+          # A baseline without the UP build mode needs 2 vCPUs so the single
+          # pair can run on AP core 1; a UP candidate needs only 1 vCPU.
+          import os
+          single_smp = {
+              "base": 1 if os.path.exists("base-src/up_mode") else 2,
+              "cand": 1 if os.path.exists("cand-src/up_mode") else 2,
           }
           def run_one(kernel, smp):
               cmd = ["taskset", "-c", cpus,
@@ -150,7 +158,7 @@ jobs:
                   # call_rt/rr_rt from the UP kernel (-smp 1, seL4-MCS caliber).
                   smp_k, up_k = variants[name]
                   rec = run_one(smp_k, 4)
-                  urec = run_one(up_k, 1)
+                  urec = run_one(up_k, single_smp[name])
                   for k in ("call_rt", "rr_rt"):
                       rec[k] = urec.get(k)
                   for k, v in rec.items():
