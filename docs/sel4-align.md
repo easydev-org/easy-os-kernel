@@ -372,6 +372,15 @@ boundaries, not open code work:
   SMP affinity, error codes.
 - `python3 easyrt/tests/abi_check.py`: syscall numbers, error codes,
   invocation label table and kernel/easyrt shared ABI source.
+- `bash easyrt/tests/base_linux_regress.sh` (base-linux mock): hello,
+  boot_abi, ipc_notify, frame_vspace, safe_stage2 and arch_wrappers (all seL4
+  invocation wrappers: TCB_CopyRegisters, CNode_CancelBadgedSends,
+  ASIDControl_MakePool, Domain/SchedContext, x86 IOPort/IOPageTable,
+  PageTable Map/Unmap, EPT/VCPU/VSpace cache, aarch64/riscv IRQ triggers).
+- easyrt wrapper coverage: every invocation label in
+  `abi/src/abi_invocation.rs` that has a kernel handler is wrapped in
+  `easyrt::*` (issue #27 residual; `INV_ARMSMCCALL` has no capability in the
+  reference configuration, `INV_INVALID` is never invoked).
 - `easy-os-coreland/tests/run_qemu.sh`: coreland services on the real kernel
   (init manifest spawn, timer, multi-frame displayd arena, disk rootfs via
   fs-image -> store, capcheck); wrapped by `easy-os-coreland/tests/ctest`

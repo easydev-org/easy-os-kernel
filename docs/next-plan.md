@@ -153,8 +153,14 @@ invocation”。
 
 - [ ] kernel `sel4-align` 合并到 main；easyrt `sel4-align` 合并到 main，
   去掉 CI 中 `ref: sel4-align`。
-- [ ] easyrt 后续补齐：EPT/IOMMU/PageTable/vcpu_set_ept 封装、
-  `create_task_in_vspace` 授 untyped、base-linux kind 映射（Clock/Root/Untyped）。
+- [x] easyrt 后续补齐：EPT/IOMMU/PageTable/vcpu_set_ept 封装
+  （`easyrt::frame_map_ept`/`ept_table_map`/`tcb_set_ept_root`/`vcpu_*`/
+  `ioport_*`/`iopt_*`/`page_table_map` 等，base-linux mock + `arch_wrappers`
+  回归覆盖）；`create_task_in_vspace` 路径已随旧 Root/easyos 扩展删除，
+  子任务 untyped 改由调用方以标准 `Untyped_Retype`/`CNode_*` 授予
+  （`easyrt::safe::ProcessBuilder`/`Untyped::retype_child`）；base-linux
+  初始槽位 kind 映射已与 seL4 一致（Clock/Root 已按 seL4 初始槽位模型移除，
+  Untyped=2/CNode=10/TCB=12/VSpace=9/SC=22/SchedControl=24/IRQControl=14）。
 - [ ] `easy-os-servers` 适配：`init_rs` 槽位与 untyped 内存、`vmm_rs`/
   `easyemu_vmm_rs` EPT 对象迁移、`zonemgr_rs` untyped 化。
 - [ ] `easy-os-cube` / `unixulator` / `easy-os-userland` 依赖升级与回归。
