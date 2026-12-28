@@ -250,6 +250,40 @@ pub(crate) unsafe fn run() {
     check(!is_err(vs3), "asid_vspace_retype_again");
     let r = asid_pool_assign(vs3);
     check(r == 0, "asid_pool_assign_after_reclaim");
+
+    // 7) issue #22: the execve VSpace-swap pattern — TCB_SetSpace to a fresh
+    //    VSpace with a mapped frame, then delete the old VSpace cap, repeated
+    //    many times. Must not leak page-table frames, corrupt the PMM or panic
+    //    the kernel heap.
+    {
+        let tcb_swap = make_tcb();
+        check(!is_err(tcb_swap), "vspace_swap_tcb_create");
+        let mut vs_cur = make_vspace();
+        check(!is_err(vs_cur), "vspace_swap_initial_vspace");
+        let mut swap_ok = !is_err(tcb_swap) && !is_err(vs_cur);
+        for i in 0..64u64 {
+            let vs_new = make_vspace();
+            if is_err(vs_new) { swap_ok = false; break; }
+            let f_new = make_frame();
+            if is_err(f_new) { swap_ok = false; break; }
+            let va = arch::DATA_VA + 0x20_0000 + (i % 8) * 0x1000;
+            if map_frame(vs_new, f_new, va, R_READWRITE, 0) != 0 { swap_ok = false; break; }
+            let r = invoke_caps(tcb_swap, INV_TCBSETSPACE, &[0, 0], &[0, SELF_CNODE, vs_new]);
+            if r != 0 { swap_ok = false; break; }
+            let r = cap_delete(vs_cur);
+            if r != 0 { swap_ok = false; break; }
+            vs_cur = vs_new;
+        }
+        check(swap_ok, "vspace_swap_repeated_set_destroy");
+        let _ = cap_delete(tcb_swap);
+        let _ = cap_delete(vs_cur);
+        // Kernel still healthy after the loop: a fresh frame retype + map works.
+        let f_after = make_frame();
+        check(!is_err(f_after), "vspace_swap_frame_after_loop");
+        let r = map_frame(SELF_VSPACE, f_after, arch::TEST_VA + 0x3000_0000, R_READWRITE, 0);
+        check(r == 0, "vspace_swap_map_after_loop");
+        if r == 0 { let _ = invoke0(f_after, page_unmap_label()); }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
