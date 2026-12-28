@@ -144,6 +144,18 @@ pub fn release_slot(slot: u64) {
     unclaim_slot(slot);
 }
 
+/// True when every slot in `[base, base+count)` is already claimed by the
+/// safe allocator (e.g. returned by `reserve_slots`).
+fn range_claimed(base: u64, count: u64) -> bool {
+    if count == 0 || base.checked_add(count).map(|e| e > MAX_SAFE_SLOTS).unwrap_or(true) {
+        return false;
+    }
+    for s in base..base + count {
+        if !slot_claimed(s) { return false; }
+    }
+    true
+}
+
 /// True when `slot` is within the tracked range and not claimed.
 fn slot_claimed(slot: u64) -> bool {
     if slot >= MAX_SAFE_SLOTS { return false; }
@@ -306,7 +318,10 @@ impl Untyped {
     /// CNode (seL4 `Untyped_Retype` with `nodeOffset = dest_base`). The range
     /// is reserved in the safe allocator's tracking.
     pub fn retype_at(&self, ty: u64, size_bits: u64, dest_base: u64, count: u64) -> Result<()> {
-        if count == 0 || !claim_range(dest_base, count) { return Err(Error::DeleteFirst); }
+        if count == 0 { return Err(Error::DeleteFirst); }
+        // The range may already have been reserved with `reserve_slots`.
+        let pre_reserved = range_claimed(dest_base, count);
+        if !pre_reserved && !claim_range(dest_base, count) { return Err(Error::DeleteFirst); }
         match unsafe {
             untyped_retype(self.slot.raw(), ty, size_bits, SELF_CNODE, 0, 0, dest_base, count)
         } {
