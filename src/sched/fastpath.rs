@@ -197,11 +197,12 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
         st.queued_recv_ep = ep_id;
     }
     let sc_before = cur.sc_obj;
+    let sc_ptr_before = cur.sc_ptr;
     // seL4 ReplyRecv: re-link the reply to the server (BlockedOnReceive with
     // replyCanGrant) and pop it from the SC call stack (validated head) in a
     // single ReplyState pass, then push the server on the endpoint's receive
     // queue.
-    crate::object::reply_obj_link_and_pop_head(reply_obj, tid as i32, ep_cap.can_grant(), sc_before);
+    crate::object::reply_obj_link_and_pop_head_sc(reply_obj, tid as i32, ep_cap.can_grant(), sc_ptr_before);
     e.receivers.push_valid(tid);
     // Donate the SC back to the caller (schedContext_donate).
     if cur.sc_donated_from == caller as i32 {

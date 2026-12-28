@@ -1359,6 +1359,14 @@ pub fn reply_obj_link_and_push(id: u64, caller: i32, sc_id: u64) {
     if id == 0 || sc_id == 0 { return; }
     let r = reply_state_at(id);
     let sc = match sc_state_of(sc_id) { Some(s) => s, None => return };
+    reply_obj_link_and_push_sc(id, r, caller, sc_id, sc);
+}
+
+/// Same as `reply_obj_link_and_push` with the SC's `ScState` pointer already
+/// loaded by the fastpath (no second Entry dereference).
+#[inline(always)]
+pub fn reply_obj_link_and_push_sc(id: u64, r: &'static mut ReplyState, caller: i32, sc_id: u64, sc_ptr: *mut ScState) {
+    let sc = unsafe { &mut *sc_ptr };
     let last = sc.reply;
     if last != 0 { reply_state_at(last).sc = 0; }
     r.tcb_grant = (r.tcb_grant & 0xffff_ffff_0000_0000) | (caller as u32 as u64);
@@ -1384,6 +1392,18 @@ pub fn reply_obj_link_and_pop_head(id: u64, caller: i32, can_grant: bool, sc_id:
     if sc_id != 0 {
         if let Some(sc) = sc_state_of(sc_id) { sc.reply = 0; }
     }
+}
+
+/// Same as `reply_obj_link_and_pop_head` with the SC pointer already loaded.
+#[inline(always)]
+pub fn reply_obj_link_and_pop_head_sc(id: u64, caller: i32, can_grant: bool, sc_ptr: *mut ScState) {
+    if id == 0 { return; }
+    let r = reply_state_at(id);
+    let g = if can_grant { 1u64 << 32 } else { 0 };
+    r.tcb_grant = g | (caller as u32 as u64);
+    r.sc = 0;
+    r.prev = 0;
+    if !sc_ptr.is_null() { unsafe { (*sc_ptr).reply = 0; } }
 }
 
 /// seL4 `reply_pop(reply)`: unlink the head reply from its SC, make the previous

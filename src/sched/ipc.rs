@@ -1037,7 +1037,7 @@ pub(crate) fn fastpath_donate_sc_push_t(
     }
     // seL4 fastpath_call MCS: link the reply to the caller (replyTCBPtr) and
     // push it onto the donated SC's call stack in one ReplyState pass.
-    crate::object::reply_obj_link_and_push(reply_obj, caller as i32, sc);
+    crate::object::reply_obj_link_and_push_sc(reply_obj, crate::object::reply_state_at(reply_obj), caller as i32, sc, sc_ptr);
 }
 
 /// seL4 `schedContext_donate(sc, caller)` on the ReplyRecv fastpath: the server
