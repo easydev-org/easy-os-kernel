@@ -229,7 +229,9 @@ pub fn tcb_vtable_root_valid(tid: usize) -> u64 {
 
 pub fn tcb_sc(tcb_id: u64) -> u64 { tcb_with_state(tcb_id, |s| s.sc_obj).unwrap_or(0) }
 pub fn tcb_set_sc(tcb_id: u64, sc: u64) -> bool {
-    match tcb_with_state(tcb_id, |s| { s.sc_obj = sc; }) { Some(()) => true, None => false }
+    match tcb_with_state(tcb_id, |s| { s.sc_obj = sc; s.sc_ptr = crate::object::sc_state_ptr(sc); }) {
+        Some(()) => true, None => false,
+    }
 }
 
 pub fn tcb_bound_ntfn(tcb_id: u64) -> u64 { tcb_with_state(tcb_id, |s| s.bound_ntfn).unwrap_or(0) }

@@ -1250,6 +1250,24 @@ pub fn init_sched_context_memory(base: u64, size_bits: u32) {
     }
 }
 
+/// Raw `*mut ScState` for a live SC object id (null if not live): the
+/// scheduler Task caches this pointer so a scheduling-context ownership move
+/// (IPC donation) is a pointer swap, as in seL4 `tcbSchedContext`/`scTcb`.
+#[inline(always)]
+pub(crate) fn sc_state_ptr(sc_id: u64) -> *mut ScState {
+    match sc_state_of(sc_id) { Some(s) => s as *mut ScState, None => core::ptr::null_mut() }
+}
+
+/// Current head refill amount of an SC (0 when unconfigured/round-robin tail).
+#[inline(always)]
+pub(crate) fn sc_head_remaining(sc: *const ScState) -> u64 {
+    if sc.is_null() { return 0; }
+    let s = unsafe { &*sc };
+    if s.refill_max == 0 { return 0; }
+    let base = unsafe { (sc as *const u8).add(SC_CORE_SIZE) as *const (u64, u64) };
+    unsafe { (*base.add(s.refill_head as usize)).1 }
+}
+
 /// seL4 `reply_t` (32 bytes = 1 << REPLY_BITS): reply state lives in the
 /// reply object's own untyped memory at the object base.
 static EMPTY_REPLY: SyncCell<ReplyState> = SyncCell::new(ReplyState::new());

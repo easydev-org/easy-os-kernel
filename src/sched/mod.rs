@@ -144,12 +144,12 @@ pub struct Task {
     pub prio: u8,
     pub domain: u8,
     pub mcp: u8,
-    pub sc_budget: u64,
-    pub sc_period: u64,
-    pub sc_remaining: u64,
-    pub sc_period_end: u64,
+    /// SchedContext object id (0 = passive). The SC's budget/period/refill
+    /// state lives in the SC object; `sc_ptr` caches its ScState address so a
+    /// donation moves ownership by pointer swap (seL4 `tcbSchedContext` /
+    /// `scTcb`), not by copying fields.
     pub sc_obj: u64,
-    pub sc_refill_idx: u8,
+    pub sc_ptr: *mut crate::object::ScState,
     pub sc_donated_from: i32,
     /// seL4 scYieldFrom target (task tid, -1 = none).
     pub sc_yield_from: i32,
@@ -179,6 +179,26 @@ pub struct Task {
     pub flags: u64,
 }
 
+impl Task {
+    /// Bind a SchedContext object (0 clears) and refresh the cached pointer.
+    #[inline(always)]
+    pub fn set_sc(&mut self, sc_id: u64) {
+        self.sc_obj = sc_id;
+        self.sc_ptr = if sc_id == 0 { core::ptr::null_mut() }
+                      else { crate::object::sc_state_ptr(sc_id) };
+    }
+    /// SC period (0 = round-robin, or no SC).
+    #[inline(always)]
+    pub fn sc_period(&self) -> u64 {
+        if self.sc_ptr.is_null() { 0 } else { unsafe { (*self.sc_ptr).period } }
+    }
+    /// Remaining budget of the SC's current head refill (0 if none).
+    #[inline(always)]
+    pub fn sc_remaining(&self) -> u64 {
+        crate::object::sc_head_remaining(self.sc_ptr)
+    }
+}
+
 pub const NO_EP: i32 = -1;
 
 impl Task {
@@ -203,8 +223,8 @@ impl Task {
             lookup_fault: crate::error::LookupFault::none(),
             faulting: false,
             pref_cpu: 0, prio: 128, domain: 0, mcp: 255,
-            sc_budget: 0, sc_period: 0, sc_remaining: 0, sc_period_end: 0,
-            sc_obj: 0, sc_refill_idx: 0, sc_donated_from: -1, sc_yield_from: -1, tcb_yield_to: 0, ticks_run: 0,
+            sc_obj: 0, sc_ptr: core::ptr::null_mut(), sc_donated_from: -1,
+            sc_yield_from: -1, tcb_yield_to: 0, ticks_run: 0,
             queued_send_ep: 0, queued_recv_ep: 0,
             ep_prev: 0, ep_next: 0, ep_side: 0,
             sched_prev: 0, sched_next: 0, sched_queued: false,
@@ -1337,7 +1357,7 @@ fn rq_pop_locked(core: usize) -> usize {
                 cur = head;
                 continue;
             }
-            if qt.sc_obj == 0 || qt.sc_period == 0 || !sc_task_postponed(q, now) {
+            if qt.sc_ptr.is_null() || qt.sc_period() == 0 || !sc_task_postponed(q, now) {
                 pick = q;
                 break;
             }
@@ -1537,7 +1557,7 @@ pub(crate) fn fastpath_can_pick_prio_t(core: usize, tid: usize, t: &Task, cur_pr
     // directly; round-robin SCs (period == 0) are always ready (seL4
     // refill_ready / refill_sufficient short-circuit), so do not even read the
     // clock page in the common round-robin case.
-    if t.sc_obj != 0 && t.sc_period != 0 {
+    if !t.sc_ptr.is_null() && t.sc_period() != 0 {
         if sc_task_postponed(tid, crate::clock::now()) { return false; }
     }
     let dom = t.domain;
@@ -1566,7 +1586,7 @@ pub(crate) fn fastpath_can_pick_prio_t(core: usize, tid: usize, t: &Task, cur_pr
                 while let Some(x) = rq_dec(cur) {
                     let xt = task(x);
                     if x != tid && x != cur_tid && is_runnable_state(xt.state)
-                        && !(xt.sc_obj != 0 && xt.sc_period != 0 && sc_task_postponed(x, now))
+                        && !(!xt.sc_ptr.is_null() && xt.sc_period() != 0 && sc_task_postponed(x, now))
                     { pickable = true; break; }
                     cur = xt.sched_next;
                 }
@@ -1712,7 +1732,7 @@ pub fn schedule() {
     // until awaken() re-enqueues it when its refill becomes ready.
     if prev != 0 && is_runnable_state(task(prev).state) && !task(prev).sched_queued {
         let t = task_ref(prev);
-        let postponed = t.sc_obj != 0 && t.sc_period != 0 && sc_task_postponed(prev, crate::clock::now());
+        let postponed = !t.sc_ptr.is_null() && t.sc_period() != 0 && sc_task_postponed(prev, crate::clock::now());
         if !postponed {
             rq_enqueue_locked(prev);
         }
@@ -1858,7 +1878,7 @@ pub fn yield_budget(tid: usize) {
         // false)` — consume the whole head refill of a sporadic SC (the queue
         // schedules the used part one period later, parking the thread until
         // its next refill); round-robin just folds tail back into head.
-        if t.sc_period != 0 {
+        if t.sc_period() != 0 {
             // seL4: `head = *refill_head(sc); chargeBudget(head.rAmount, false)`
             // — the head refill amount is the remaining budget of this period.
             let head = crate::object::sc_refill_head(sc).map(|h| h.1).unwrap_or(0);
@@ -1866,7 +1886,6 @@ pub fn yield_budget(tid: usize) {
                 let _ = crate::object::sc_refill_charge(sc, head, now, crate::abi::MIN_BUDGET_TICKS);
                 crate::object::sc_charge_consumed(sc, head);
             }
-            t.sc_remaining = 0;
         } else {
             let _ = crate::object::sc_round_robin_charge(sc, 0);
             // seL4 handleYield (MCS) -> chargeBudget -> endTimeslice:
@@ -1874,12 +1893,6 @@ pub fn yield_budget(tid: usize) {
             rq_remove_locked(tid);
             rq_append_enqueue_locked(tid);
         }
-        // Mirror the authoritative refill head into the scheduler cache.
-        if let Some((_, amt)) = crate::object::sc_refill_head(sc) {
-            t.sc_remaining = amt;
-        }
-    } else if t.sc_period != 0 {
-        t.sc_remaining = 0;
     }
 }
 
@@ -2239,8 +2252,8 @@ fn any_runnable() -> bool {
 #[inline(always)]
 fn sc_task_postponed(tid: usize, now: u64) -> bool {
     let t = task(tid);
-    if t.sc_obj == 0 || t.sc_period == 0 { return false; }
-    if t.sc_remaining == 0 { return true; }
+    if t.sc_obj == 0 || t.sc_period() == 0 { return false; }
+    if t.sc_remaining() == 0 { return true; }
     !crate::object::sc_thread_pickable(t.sc_obj, now)
 }
 

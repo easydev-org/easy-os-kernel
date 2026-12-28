@@ -103,7 +103,7 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
     // the syscall body is skipped (thread restarts when replenished).
     {
         let sc = t.sc_obj;
-        let exhausted = sc != 0 && t.sc_period != 0 && (t.sc_remaining == 0
+        let exhausted = sc != 0 && t.sc_period() != 0 && (t.sc_remaining() == 0
             || (object::sc_live(sc) && (!object::sc_refill_ready(sc, crate::clock::now())
                 || !object::sc_refill_sufficient(sc))));
         if exhausted {
@@ -111,7 +111,7 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             // endTimeslice() delivers a Timeout fault to a valid timeout
             // handler (if not round-robin), else postpones; only a thread
             // that is still Runnable afterwards is set to Restart.
-            if object::sc_live(sc) && t.sc_period != 0 {
+            if object::sc_live(sc) && t.sc_period() != 0 {
                 let cap = sched::task_timeout_cap(tid);
                 if let ObjKind::Endpoint(_) = cap.kind() {
                     if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
@@ -1871,8 +1871,9 @@ fn decode_tcb_invocation(
                 if target_tid != 0 {
                     if let Some((b, p)) = object::sc_config(sc_id) {
                         sched::bind_sc_refills_pub(target_tid, sc_id, b, p);
+                    } else {
+                        sched::task_mut(target_tid).set_sc(sc_id);
                     }
-                    sched::task_mut(target_tid).sc_obj = sc_id;
                 }
                 let _ = object::sc_bind(sc_id, target_tid);
                 // seL4 invokeTCB_ThreadControlSched -> schedContext_bindTCB:

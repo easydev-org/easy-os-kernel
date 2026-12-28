@@ -139,14 +139,9 @@ fn maybe_donate_ntfn_sc(tid: usize, ntfn_id: u64) {
             // NB: called with SCHED held (notification_wake_bound) or
             // NOTIFY_LOCK held (notify_signal): update the task mirror
             // directly without re-locking.
-            let t = task_mut(tid);
-            t.sc_budget = b;
-            t.sc_period = p;
-            t.sc_remaining = b;
-            t.sc_period_end = if p == 0 { 0 } else { crate::clock::now() + p };
-            t.sc_obj = sc_id;
-            t.sc_refill_idx = 0;
-            if p != 0 {
+            let _ = (b, p);
+            task_mut(tid).set_sc(sc_id);
+            if crate::object::sc_sporadic_period(sc_id) != 0 {
                 crate::object::sc_refill_unblock(sc_id, crate::clock::now());
             }
         }
@@ -969,18 +964,13 @@ pub(crate) fn donate_sc_locked(caller: usize, rid: usize) -> bool {
     if ct.sc_obj == 0 || !crate::object::sc_live(ct.sc_obj) { return false; }
     let rt = task_ref(rid);
     if rt.sc_obj != 0 || rt.sc_donated_from >= 0 { return false; }
-    let (b, per, rem, pend, obj, idx) = (
-        ct.sc_budget, ct.sc_period, ct.sc_remaining, ct.sc_period_end, ct.sc_obj, ct.sc_refill_idx,
-    );
+    let obj = ct.sc_obj;
+    task_mut(caller).set_sc(0);
     {
-        let c = task_mut(caller);
-        c.sc_budget = 0; c.sc_period = 0; c.sc_remaining = 0; c.sc_period_end = 0;
-        c.sc_obj = 0; c.sc_refill_idx = 0;
+        let r = task_mut(rid);
+        r.set_sc(obj);
+        r.sc_donated_from = caller as i32;
     }
-    let r = task_mut(rid);
-    r.sc_budget = b; r.sc_period = per; r.sc_remaining = rem; r.sc_period_end = pend;
-    r.sc_obj = obj; r.sc_refill_idx = idx;
-    r.sc_donated_from = caller as i32;
     true
 }
 
@@ -990,18 +980,14 @@ pub(crate) fn return_donated_sc_locked(tid: usize) -> bool {
     let donor = srv.sc_donated_from;
     if donor < 0 { return false; }
     let d = donor as usize;
-    let (b, per, rem, pend, obj, idx) = (
-        srv.sc_budget, srv.sc_period, srv.sc_remaining, srv.sc_period_end, srv.sc_obj, srv.sc_refill_idx,
-    );
+    let obj = srv.sc_obj;
     {
         let s = task_mut(tid);
-        s.sc_budget = 0; s.sc_period = 0; s.sc_remaining = 0; s.sc_period_end = 0;
-        s.sc_obj = 0; s.sc_refill_idx = 0; s.sc_donated_from = -1;
+        s.set_sc(0);
+        s.sc_donated_from = -1;
     }
     if d < task_count() && d != 0 {
-        let c = task_mut(d);
-        c.sc_budget = b; c.sc_period = per; c.sc_remaining = rem; c.sc_period_end = pend;
-        c.sc_obj = obj; c.sc_refill_idx = idx;
+        task_mut(d).set_sc(obj);
     }
     true
 }
@@ -1026,20 +1012,21 @@ pub(crate) fn fastpath_donate_sc_push_t(
 ) {
     let ct = unsafe { task_at(tbase, caller) };
     let sc = ct.sc_obj;
-    debug_assert!(sc != 0 && crate::object::sc_live(sc));
+    let sc_ptr = ct.sc_ptr;
+    debug_assert!(sc != 0 && !sc_ptr.is_null());
     debug_assert!(unsafe { task_at(tbase, dest) }.sc_obj == 0 && dest != caller);
-    let (b, per, rem, pend, idx) = (
-        ct.sc_budget, ct.sc_period, ct.sc_remaining, ct.sc_period_end, ct.sc_refill_idx,
-    );
+    // seL4 fastpath_call MCS: the SC is moved to the passive dest by pointer
+    // only (tcbSchedContext = sc, scTcb = dest), then reply_push(sc, reply)
+    // links the reply object as the SC's call-stack head.
     {
         let c = unsafe { task_mut_at(tbase, caller) };
-        c.sc_budget = 0; c.sc_period = 0; c.sc_remaining = 0; c.sc_period_end = 0;
-        c.sc_obj = 0; c.sc_refill_idx = 0;
+        c.sc_obj = 0;
+        c.sc_ptr = core::ptr::null_mut();
     }
     {
         let r = unsafe { task_mut_at(tbase, dest) };
-        r.sc_budget = b; r.sc_period = per; r.sc_remaining = rem; r.sc_period_end = pend;
-        r.sc_obj = sc; r.sc_refill_idx = idx;
+        r.sc_obj = sc;
+        r.sc_ptr = sc_ptr;
         r.sc_donated_from = caller as i32;
     }
     // seL4 fastpath_call MCS: link the reply to the caller (replyTCBPtr) and
@@ -1063,19 +1050,19 @@ pub(crate) fn fastpath_return_sc_to_caller_t(
     tbase: *const *mut Task, tid: usize, caller: usize,
 ) {
     let srv = unsafe { task_at(tbase, tid) };
-    let (b, per, rem, pend, obj, idx) = (
-        srv.sc_budget, srv.sc_period, srv.sc_remaining, srv.sc_period_end, srv.sc_obj, srv.sc_refill_idx,
-    );
+    let obj = srv.sc_obj;
+    let sc_ptr = srv.sc_ptr;
     debug_assert!(srv.sc_donated_from == caller as i32);
     {
         let s = unsafe { task_mut_at(tbase, tid) };
-        s.sc_budget = 0; s.sc_period = 0; s.sc_remaining = 0; s.sc_period_end = 0;
-        s.sc_obj = 0; s.sc_refill_idx = 0; s.sc_donated_from = -1;
+        s.sc_obj = 0;
+        s.sc_ptr = core::ptr::null_mut();
+        s.sc_donated_from = -1;
     }
     {
         let c = unsafe { task_mut_at(tbase, caller) };
-        c.sc_budget = b; c.sc_period = per; c.sc_remaining = rem; c.sc_period_end = pend;
-        c.sc_obj = obj; c.sc_refill_idx = idx;
+        c.sc_obj = obj;
+        c.sc_ptr = sc_ptr;
     }
 }
 

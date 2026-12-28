@@ -107,7 +107,7 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     // donated is `cur.sc_obj` (checked live above); read its period before the
     // donation moves it to dest, so no extra Task lookup is needed.
     let donated_sc = cur.sc_obj;
-    let donated_period = cur.sc_period;
+    let donated_period = cur.sc_period();
     // seL4 fastpath_call MCS: the SC is moved to the passive dest, then
     // reply_push(sc, reply) links the reply object as the SC's call-stack
     // head (reply->replySC = sc only for the head).
@@ -222,7 +222,7 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
         ct.blk_obj = 0;
         ct.state = ST_RUNNABLE;
         let caller_sc = ct.sc_obj;
-        if caller_sc != 0 && ct.sc_period != 0 && crate::object::sc_live(caller_sc) {
+        if caller_sc != 0 && ct.sc_period() != 0 && crate::object::sc_live(caller_sc) {
             crate::object::sc_refill_unblock(caller_sc, crate::clock::now());
         }
     }

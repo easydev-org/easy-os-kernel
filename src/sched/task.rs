@@ -205,41 +205,13 @@ pub fn set_mcp(tid: usize, mcp: u8) -> bool {
     true
 }
 
-pub fn set_scheduling_context(tid: usize, budget: u64, period: u64) {
-    if !valid_tid(tid) { return; }
-    let _l = crate::sync::SCHED.lock();
-    let t = task_mut(tid);
-    t.sc_budget = budget;
-    t.sc_period = period;
-    t.sc_remaining = budget;
-    t.sc_period_end = if period == 0 { 0 } else { crate::clock::now() + period };
-    t.sc_obj = 0;
-    t.sc_refill_idx = 0;
-}
-
 fn bind_sc_refills(tid: usize, sc_id: u64, fallback_budget: u64, fallback_period: u64) {
-    let (mut b, mut p) = (fallback_budget, fallback_period);
-    let mut period_end = 0u64;
-    if let Some((refills, n)) = crate::object::sc_refills(sc_id) {
-        if n > 0 {
-            // Head refill: rAmount is the available budget; rTime is when it
-            // becomes ready (seL4 refill_t). The next refill is one period later.
-            b = refills[0].1;
-            p = fallback_period;
-            let now = crate::clock::now();
-            if refills[0].0 > now { period_end = refills[0].0; }
-        }
-    }
-    // Round-robin (period == 0): budget is always ready.
-    if p == 0 { b = fallback_budget; period_end = 0; }
+    let _ = (fallback_budget, fallback_period);
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(tid);
-    t.sc_budget = b;
-    t.sc_period = p;
-    t.sc_remaining = b;
-    t.sc_period_end = if p == 0 { 0 } else if period_end != 0 { period_end } else { crate::clock::now() + p };
-    t.sc_obj = sc_id;
-    t.sc_refill_idx = 0;
+    t.set_sc(sc_id);
+    // Keep the SC's `tcb` binding field coherent (seL4 schedContext_bindTCB).
+    if sc_id != 0 { let _ = crate::object::sc_bind(sc_id, tid); }
 }
 
 pub fn bind_tcb_sc(tcb_id: u64, sc_id: u64, tid: usize) -> bool {
@@ -261,8 +233,7 @@ pub fn unbind_sc_from_task(tid: usize) {
     if !valid_tid(tid) { return; }
     let _l = crate::sync::SCHED.lock();
     let t = task_mut(tid);
-    t.sc_budget = 0; t.sc_period = 0; t.sc_remaining = 0; t.sc_period_end = 0;
-    t.sc_obj = 0; t.sc_refill_idx = 0;
+    t.set_sc(0);
 }
 
 pub fn sc_tick(now: u64) -> bool {
@@ -275,30 +246,14 @@ pub fn sc_tick(now: u64) -> bool {
     let mut need_resched = false;
     {
         let _l = crate::sync::SCHED.lock();
+        // Advance due refills on every bound SC; the SC object's refill queue
+        // is the sole authority (seL4 sched_context_t), so no Task mirror is
+        // maintained.
         for i in 0..task_count() {
-            let t = task_mut(i);
+            let t = task_ref(i);
             if t.state == ST_UNUSED { continue; }
-            if t.sc_obj != 0 && crate::object::sc_live(t.sc_obj) {
-                // The SC object's refill circular queue is the sole
-                // authority (seL4 `sched_context_t`): advance due refills and
-                // mirror the head into the scheduler cache each tick.
-                if t.sc_period != 0 {
-                    let _ = crate::object::sc_refill_advance(t.sc_obj, now);
-                }
-                if let Some((rtime, ramt)) = crate::object::sc_refill_head(t.sc_obj) {
-                    t.sc_budget = ramt;
-                    t.sc_remaining = ramt;
-                    if t.sc_period != 0 {
-                        let mut pe = if rtime > now { rtime } else { t.sc_period_end };
-                        while pe <= now { pe = pe.saturating_add(t.sc_period.max(1)); }
-                        t.sc_period_end = pe;
-                    }
-                }
-            } else if t.sc_period != 0 {
-                t.sc_remaining = t.sc_budget;
-                let mut pe = t.sc_period_end;
-                while pe <= now { pe += t.sc_period.max(1); }
-                t.sc_period_end = pe;
+            if t.sc_obj != 0 && crate::object::sc_live(t.sc_obj) && t.sc_period() != 0 {
+                let _ = crate::object::sc_refill_advance(t.sc_obj, now);
             }
         }
         let c = cur();
@@ -308,14 +263,13 @@ pub fn sc_tick(now: u64) -> bool {
             if t.sc_obj != 0 {
                 crate::object::sc_charge_consumed(t.sc_obj, 1);
             }
-            if t.sc_period == 0 && t.sc_obj != 0 && crate::object::sc_live(t.sc_obj) {
+            if t.sc_period() == 0 && t.sc_obj != 0 && crate::object::sc_live(t.sc_obj) {
                 // seL4 chargeBudget/endTimeslice for a round-robin SC
                 // (period 0): charge the tick into the head/tail refill pair
                 // and end the timeslice (SCHED_APPEND_CURRENT_TCB) once the
-                // head refill has fewer than MIN_BUDGET ticks left (or, for
-                // the boot SC whose budget is large, at the period boundary).
+                // head refill has fewer than MIN_BUDGET ticks left.
                 let (head_amt, tail_amt) = crate::object::sc_round_robin_charge(t.sc_obj, 1);
-                if head_amt < crate::abi::MIN_BUDGET_TICKS || t.sc_budget <= 1 {
+                if head_amt < crate::abi::MIN_BUDGET_TICKS {
                     // seL4 timerTick endTimeslice -> SCHED_APPEND_CURRENT_TCB.
                     rq_remove_locked(c);
                     rq_append_enqueue_locked(c);
@@ -323,19 +277,13 @@ pub fn sc_tick(now: u64) -> bool {
                 }
                 let _ = tail_amt;
             }
-            if t.sc_period != 0 {
+            if t.sc_period() != 0 {
                 if t.sc_obj != 0 && crate::object::sc_live(t.sc_obj) {
                     // seL4 refill_budget_check: charge one tick into the SC's
                     // refill queue and decide from the head refill's
                     // sufficiency (not a separate counter) whether the
                     // timeslice ended.
                     let _ = crate::object::sc_refill_charge(t.sc_obj, 1, now, crate::abi::MIN_BUDGET_TICKS);
-                    if let Some((_, amt)) = crate::object::sc_refill_head(t.sc_obj) {
-                        t.sc_budget = amt;
-                        t.sc_remaining = amt;
-                    }
-                } else if t.sc_remaining > 0 {
-                    t.sc_remaining -= 1;
                 }
                 let exhausted = t.sc_obj == 0 || !crate::object::sc_live(t.sc_obj)
                     || !crate::object::sc_refill_sufficient(t.sc_obj);
@@ -364,7 +312,7 @@ pub fn sc_tick(now: u64) -> bool {
         let _l = crate::sync::SCHED.lock();
         for i in 1..task_count() {
             let t = task_mut(i);
-            if !is_runnable_state(t.state) || t.sc_obj == 0 || t.sc_period == 0 { continue; }
+            if !is_runnable_state(t.state) || t.sc_obj == 0 || t.sc_period() == 0 { continue; }
             if crate::object::sc_thread_pickable(t.sc_obj, now) {
                 crate::sched::rq_enqueue_locked(i);
             }
@@ -510,10 +458,7 @@ pub fn ensure_task_for_tcb(tcb_id: u64) -> Option<usize> {
     t.vcpu_obj = crate::object::tcb_vcpu(tcb_id).unwrap_or(0);
     let sc_id = crate::object::tcb_sc(tcb_id);
     if sc_id != 0 {
-        t.sc_obj = sc_id;
-        if let Some((b, p)) = crate::object::sc_config(sc_id) {
-            bind_sc_refills(tid, sc_id, b, p);
-        }
+        t.set_sc(sc_id);
         let _ = crate::object::sc_bind(sc_id, tid);
     }
     crate::object::tcb_set_tid(tcb_id, tid as i32);
