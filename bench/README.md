@@ -107,10 +107,10 @@ All numbers produced in one CI job on `ubuntu-26.04` (4 vCPU, KVM, pinning
 
 | layer | metric | result |
 |---|---|---|
-| native Linux | Call+ReplyRecv round-trip | see artifact |
-| native Linux | eventfd signal+wait | see artifact |
-| easyrt base-linux | Call+ReplyRecv round-trip | see artifact |
-| easyrt base-linux | eventfd signal+wait | see artifact |
+| native Linux | Call+ReplyRecv round-trip | 17074 ns/op |
+| native Linux | eventfd signal+wait | 959 ns/op |
+| easyrt base-linux | Call+ReplyRecv round-trip | 17282 ns/op |
+| easyrt base-linux | eventfd signal+wait | 986 ns/op |
 | seL4 single-core (MCS) | `seL4_Call` / `seL4_ReplyRecv` | 590 / 566 cycles/op |
 | easyos single-core (UP kernel) | `call_rt` / `rr_rt` (same caliber) | 406 / 406 cycles/op |
 | easyos mcbench | 1 / 2 / 3 pinned pairs | 709 / 800 / 854 cycles/op |
