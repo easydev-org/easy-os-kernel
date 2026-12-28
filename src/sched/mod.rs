@@ -702,9 +702,13 @@ pub fn save_current_user_context(words: &[u64]) {
 
 /// Save the arch GP context registers for tid (used by the x86 syscall
 /// entry, which bypasses `save_current_user_context`).
+#[inline]
 pub fn save_current_user_gp_state(tid: usize) {
-    if tid == 0 || !valid_tid(tid) { return; }
-    let t = task_mut(tid);
+    // valid_tid: task_table length + non-null stable pointer for the running
+    // tid (the hot path calls this before every syscall); task_fast skips the
+    // generic task() fallback branches.
+    if tid == 0 || tid >= task_count() { return; }
+    let t = task_mut_fast(tid);
     crate::arch::save_user_gp_state(t);
 }
 

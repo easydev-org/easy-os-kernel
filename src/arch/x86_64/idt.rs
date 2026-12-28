@@ -441,10 +441,13 @@ pub extern "C" fn syscall_dispatch_entry() -> ! {
     let tid = crate::sched::cur_tid();
     if tid != 0 {
         // seL4 arch_c_entry_hook: capture user FS/GS base (with FSGSBASE user
-        // mode can change them directly) before any fastpath switch.
-        crate::sched::save_current_user_gp_state(tid);
-        if crate::syscall::fastpath_try(tid) {
-            crate::sched::finish_user_trap();
+        // mode can change them directly) before any fastpath switch. The
+        // fastpath only runs for a thread known to be on this core (valid_tid).
+        if crate::sched::valid_tid(tid) {
+            crate::sched::save_current_user_gp_state(tid);
+            if crate::syscall::fastpath_try(tid) {
+                crate::sched::finish_user_trap();
+            }
         }
         let scno = crate::regs::get(&crate::sched::task_ref(tid).regs, crate::regs::SCNO_REG);
         crate::syscall::dispatch(tid, scno);
