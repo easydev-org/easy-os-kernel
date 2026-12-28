@@ -128,20 +128,33 @@ fn cap_arch_bitfields_roundtrip() {
     let mut s = 19u64;
     for _ in 0..10000 {
         // Frame: base + size index + vm rights + device + map type + address.
-        let base = rng(&mut s) & 0x0000_ffff_ffff_f000;
+        // Field widths are arch-specific (see src/cap.rs): riscv64 has 39-bit
+        // addresses and no stored ASID/map-type bits; aarch64 derives map_type
+        // from the mapped ASID; x86_64 stores map_type explicitly.
+        #[cfg(target_arch = "riscv64")]
+        let (addr_mask, asid_mask) = (0x7f_ffff_f000u64, 0u64);
+        #[cfg(not(target_arch = "riscv64"))]
+        let (addr_mask, asid_mask) = (0x0000_ffff_ffff_f000u64, 0xfffu64);
+        let base = rng(&mut s) & addr_mask;
         let size = rng(&mut s) & 0x3;
         let vr = rng(&mut s) % 3;
         let dev = rng(&mut s) & 1 != 0;
         let mt = rng(&mut s) % 4;
-        let addr = rng(&mut s) & 0x0000_ffff_ffff_f000;
-        let asid = rng(&mut s) & 0xfff;
+        let addr = rng(&mut s) & addr_mask;
+        let asid = rng(&mut s) & asid_mask;
         let f = Cap::frame(base, size, vr, dev, mt, asid, addr);
         assert_eq!(f.cap_type(), captype::FRAME);
         assert_eq!(f.frame_base(), base);
         assert_eq!(f.frame_size(), size);
         assert_eq!(f.frame_vm_rights(), vr);
         assert_eq!(f.frame_is_device(), dev);
-        assert_eq!(f.frame_map_type() as u64, mt);
+        #[cfg(target_arch = "x86_64")]
+        { assert_eq!(f.frame_map_type() as u64, mt); }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let exp = if asid != 0 { MAP_VSPACE } else { MAP_NONE };
+            assert_eq!(f.frame_map_type(), exp);
+        }
         assert_eq!(f.frame_mapped_asid(), asid);
         assert_eq!(f.frame_mapped_addr(), addr);
         assert_eq!(cap_obj_id(&f), base);

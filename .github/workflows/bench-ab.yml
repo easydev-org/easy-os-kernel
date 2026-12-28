@@ -89,15 +89,32 @@ jobs:
               "cand": "cand-src/build/kernel.elf",
           }
           def run_one(kernel):
-              cmd = ["taskset", "-c", cpus, "timeout", "90",
+              cmd = ["taskset", "-c", cpus,
                      "qemu-system-x86_64", "-machine", "microvm,accel=kvm", "-cpu", "host",
                      "-smp", "4", "-m", "512M", "-nographic", "-no-reboot",
                      "-global", "virtio-mmio.force-legacy=false",
                      "-initrd", "mcbench-x86_64.elf", "-kernel", kernel]
-              out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                   timeout=120).stdout.decode("latin1", "replace")
+              # Stream stdout and stop as soon as MCBENCH_END is printed: the
+              # root task exits into the idle loop and QEMU would otherwise sit
+              # until a timeout. Keep stderr on failure for diagnosis.
+              proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              lines = []
+              deadline = time.time() + 60
+              try:
+                  while time.time() < deadline:
+                      raw = proc.stdout.readline()
+                      if not raw:
+                          break
+                      line = raw.decode("latin1", "replace").rstrip("\r\n")
+                      lines.append(line)
+                      if "MCBENCH_END" in line:
+                          break
+              finally:
+                  if proc.poll() is None:
+                      proc.kill()
+                  _, err = proc.communicate()
               rec = {"pairs1": None, "pairs2": None, "pairs3": None, "call_rt": None, "rr_rt": None}
-              for line in out.splitlines():
+              for line in lines:
                   if "MCBENCH pairs=" in line:
                       try:
                           np = int(line.split("pairs=")[1].split()[0])
@@ -111,6 +128,10 @@ jobs:
                               rec["call_rt"] = int(tok.split("=")[1])
                           if tok.startswith("rr_rt="):
                               rec["rr_rt"] = int(tok.split("=")[1])
+              if all(v is None for v in rec.values()):
+                  print(f"  [no data] kernel={kernel} last_lines={lines[-5:]}", flush=True)
+                  if err:
+                      print(f"  [stderr] {err.decode('latin1', 'replace')[-500:]}", flush=True)
               return rec
           samples = {k: {f: [] for f in ("pairs1","pairs2","pairs3","call_rt","rr_rt")} for k in variants}
           for r in range(rounds):
