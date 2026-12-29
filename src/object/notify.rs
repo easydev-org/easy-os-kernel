@@ -296,7 +296,10 @@ pub fn create_irq_handler(irq: u8) -> Option<u64> {
 /// line; easyos resolves it from the kernel-global IRQ table).
 pub fn irq_of_handler(id: u64) -> u8 {
     if id == 0 { return IRQ_NONE; }
-    for irq in 0..256usize {
+    // seL4 irq_handler_cap names the IRQ line; easyos's handler object id is
+    // the line number itself (create_irq_handler), so resolve it directly.
+    let irq = id as usize;
+    if irq < 256 {
         let st = unsafe { &(*IRQ_TABLE.get())[irq] };
         if st.handler_obj == id { return st.irq; }
     }
@@ -344,14 +347,27 @@ pub fn bind_irq_via_handler(handler_id: u64, notif_id: u64) -> bool {
     // replaces any previous notification for this line.
     let st = irq_state_mut(irq);
     st.notif = notif_id;
+    if let Some(e) = entry(notif_id) {
+        if e.ty == ObjType::Notification { ntfn_state_mut(e).irq = irq; }
+    }
     true
 }
 
 pub fn unbind_notification_irq(notif_id: u64) -> bool {
+    // seL4 has a single IRQHandler object per line; a notification bound to an
+    // IRQ line remembers the line in its NtfnState so teardown clears that one
+    // line instead of scanning the 256-entry IRQ table.
     let mut found = false;
-    for irq in 0..256usize {
-        let st = unsafe { &mut (*IRQ_TABLE.get())[irq] };
-        if st.notif == notif_id { st.notif = 0; found = true; }
+    if let Some(e) = entry(notif_id) {
+        if e.ty == ObjType::Notification {
+            let st = ntfn_state_mut(e);
+            let irq = st.irq as usize;
+            if irq < 256 {
+                let is = unsafe { &mut (*IRQ_TABLE.get())[irq] };
+                if is.notif == notif_id { is.notif = 0; found = true; }
+            }
+            st.irq = 0xff;
+        }
     }
     found
 }

@@ -55,9 +55,12 @@ pub(crate) struct NtfnState {
     pub(crate) bound_tcb: i32,
     pub(crate) q: crate::sched::WaitQ,
     pub(crate) badge: u64,
+    /// IRQ line this notification is bound to as an IRQ handler's notif
+    /// (seL4 irq_handler_cap slot; 0xff = none).
+    pub(crate) irq: u8,
 }
 impl NtfnState {
-    pub(crate) const fn new() -> Self { NtfnState { sc: 0, state: 0, bound_tcb: -1, q: crate::sched::WaitQ::new(), badge: 0 } }
+    pub(crate) const fn new() -> Self { NtfnState { sc: 0, state: 0, bound_tcb: -1, q: crate::sched::WaitQ::new(), badge: 0, irq: 0xff } }
 }
 
 /// SchedContext object state (seL4 `sched_context_t`): budget/period, refill

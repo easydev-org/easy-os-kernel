@@ -150,14 +150,20 @@ fn destroy_entry_obj(i: usize, ty: ObjType) -> usize {
             crate::object::tcb_cte_unregister(frame);
         }
         ObjType::Notification => {
-            // seL4 unbindMaybeNotification: the notification holds its bound
-            // TCB (`ntfnBoundTCB`), so clear the TCB side through that single
-            // reference instead of scanning every TCB.
-            let bound = ntfn_state_mut(&mut (*objs())[i]).bound_tcb;
-            let sc = ntfn_state_mut(&mut (*objs())[i]).sc;
+            // seL4 finaliseCap(notification) -> schedContextMaybeUnbindNtfn,
+            // unbindMaybeNotification, cancelAllSignals. The notification's
+            // own wait queue is the only place waiters are linked (no TCB
+            // scan needed); an idle notification skips the IRQ-table scan and
+            // the scheduler lock entirely.
+            let (bound, sc, state) = {
+                let st = ntfn_state_mut(&mut (*objs())[i]);
+                (st.bound_tcb, st.sc, st.state)
+            };
             if sc != 0 { crate::object::sc_unbind_ntfn(sc); }
-            crate::object::unbind_notification_irq(id);
-            crate::sched::abort_notification_waiters(id);
+            if state != crate::object::NTFN_IDLE || bound >= 0 {
+                crate::object::unbind_notification_irq(id);
+                crate::sched::abort_notification_waiters(id);
+            }
             if bound >= 0 {
                 let t = bound as usize;
                 if t > 0 && t < crate::sched::task_count() {
@@ -280,7 +286,12 @@ fn destroy_registry(id: u64) -> usize {
         return 0;
     }
     if crate::object::endpoint_unregister(id) {
-        crate::sched::abort_endpoint_waiters(ep_queue_at(id));
+        // seL4 cancelAllIPC: only touch the scheduler when the endpoint
+        // actually has waiters (the common idle endpoint teardown is O(1)).
+        let q = ep_queue_at(id);
+        if !q.senders.is_empty() || !q.receivers.is_empty() {
+            crate::sched::abort_endpoint_waiters(q);
+        }
         return 0;
     }
     if crate::object::reply_unregister(id) {
