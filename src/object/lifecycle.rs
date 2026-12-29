@@ -9,8 +9,7 @@ use crate::pmm;
 /// Returns the number of descendant capabilities removed. The capability at
 /// `root` itself is kept (as required by seL4).
 pub fn revoke_mdb_subtree(tid: usize, root: crate::cspace::SlotRef) -> usize {
-    use crate::cspace::{cte_to_slot, empty_slot, SlotRef};
-    let mut cleared: alloc::vec::Vec<SlotRef> = alloc::vec::Vec::new();
+    use crate::cspace::{cte_to_slot, empty_slot};
     let mut n = 0usize;
     // seL4 cteRevoke loop: always re-read the slot's mdbNext because deleting
     // the child updates the list.
@@ -34,7 +33,6 @@ pub fn revoke_mdb_subtree(tid: usize, root: crate::cspace::SlotRef) -> usize {
         let is_final = crate::cspace::is_final_capability(child_tid, child);
         let removed = empty_slot(child_tid, child);
         if !removed.is_null() {
-            cleared.push(child);
             let embedded = matches!(removed.kind(), crate::cap::ObjKind::Tcb(_) | crate::cap::ObjKind::CNode(_) | crate::cap::ObjKind::Zombie(_));
             if !embedded {
                 crate::syscall::finalise_cap(removed, is_final);
@@ -44,7 +42,6 @@ pub fn revoke_mdb_subtree(tid: usize, root: crate::cspace::SlotRef) -> usize {
             n += 1;
         }
     }
-    let _ = cleared;
     n
 }
 
