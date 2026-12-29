@@ -47,7 +47,7 @@ VTX=y, X86_64_VTX_64BIT_GUESTS=y, ARM_HYPERVISOR_SUPPORT=y`）与 easyos
 | Untyped revoke/delete | Revoke 递归删除子对象（含 child untyped）；Delete 不撤销子对象 | 同（无 1024 对象上限） | ✅ |
 | 对象内存来源 | 对象全部从 untyped carve | 侧表对象 + PMM 分配的页表/内核栈/VMCS 页 | ❌ 内部收敛项 |
 | 页表映射 | 用户先 Map PageTable/PD/PDPT 再 Map Frame | `Page_Map` 自动分配中间页表（也可显式 Map 表对象） | ⚠️ 扩展 |
-| VSpace/PageTable 生命周期 | untyped 回收；ASID 释放 | 销毁时释放表帧并同步 stall/shootdown 其它核 | ✅ |
+| VSpace/PageTable 生命周期 | untyped 回收；ASID 释放 | 销毁时释放表帧并同步 stall/shootdown 其它核；teardown 用 boot untyped 范围 + Frame 注册表判断帧归属（无全局 untyped 表） | ✅ |
 | ASID | ASIDPool + asid_map 类型（VSpace/EPT） | 同；跟踪 asid_map 类型 | ✅ |
 
 ## 4. IPC
@@ -55,7 +55,7 @@ VTX=y, X86_64_VTX_64BIT_GUESTS=y, ARM_HYPERVISOR_SUPPORT=y`）与 easyos
 | 项目 | seL4 | easyos | 状态 |
 |---|---|---|---|
 | Send/Recv/Call/Reply | 同 | 同（含 Call 序列号与 reply chain） | ✅ |
-| Notification | signal/wait + badge | 同 | ✅ |
+| Notification | signal/wait + badge | 同；`CONFIG_SIGNAL_FASTPATH` fastpath_signal（Active/Idle/bound TCB/Waiting） | ✅ |
 | 能力传递 | extraCaps / capsUnwrapped，计数为实际传输数 | 同 | ✅ |
 | MCS SC 捐赠 | Call 捐赠，reply 归还，notification 捐赠在阻塞 recv 归还 | 同 | ✅ |
 | Fault 交付 | CapFault/UnknownSyscall/UserException/VMFault/Timeout + 回复恢复寄存器 | 同（含 TimeoutReply 上下文恢复） | ✅ |
