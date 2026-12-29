@@ -130,7 +130,10 @@ jobs:
                   if proc.poll() is None:
                       proc.kill()
                   _, err = proc.communicate()
-              rec = {"pairs1": None, "pairs2": None, "pairs3": None, "call_rt": None, "rr_rt": None}
+              rec = {"pairs1": None, "pairs2": None, "pairs3": None,
+                     "call_rt": None, "rr_rt": None,
+                     "cross_call_rt": None, "cross_rr_rt": None,
+                     "ntfn_send": None}
               for line in lines:
                   if "MCBENCH pairs=" in line:
                       try:
@@ -139,18 +142,29 @@ jobs:
                           rec[f"pairs{np}"] = cyc
                       except Exception:
                           pass
-                  if "MCBENCH sel4bench" in line:
+                  if "MCBENCH sel4bench-cross" in line:
+                      for tok in line.split():
+                          if tok.startswith("call_rt="):
+                              rec["cross_call_rt"] = int(tok.split("=")[1])
+                          if tok.startswith("rr_rt="):
+                              rec["cross_rr_rt"] = int(tok.split("=")[1])
+                  elif "MCBENCH sel4bench" in line:
                       for tok in line.split():
                           if tok.startswith("call_rt="):
                               rec["call_rt"] = int(tok.split("=")[1])
                           if tok.startswith("rr_rt="):
                               rec["rr_rt"] = int(tok.split("=")[1])
+                  if "MCBENCH ntfn-signal" in line:
+                      for tok in line.split():
+                          if tok.startswith("send_cycles="):
+                              rec["ntfn_send"] = int(tok.split("=")[1])
               if all(v is None for v in rec.values()):
                   print(f"  [no data] kernel={kernel} last_lines={lines[-5:]}", flush=True)
                   if err:
                       print(f"  [stderr] {err.decode('latin1', 'replace')[-500:]}", flush=True)
               return rec
-          samples = {k: {f: [] for f in ("pairs1","pairs2","pairs3","call_rt","rr_rt")} for k in variants}
+          samples = {k: {f: [] for f in ("pairs1","pairs2","pairs3","call_rt","rr_rt",
+                                         "cross_call_rt","cross_rr_rt","ntfn_send")} for k in variants}
           for r in range(rounds):
               order = ["base", "cand"] if r % 2 == 0 else ["cand", "base"]
               for name in order:
@@ -159,7 +173,7 @@ jobs:
                   smp_k, up_k = variants[name]
                   rec = run_one(smp_k, 4)
                   urec = run_one(up_k, single_smp[name])
-                  for k in ("call_rt", "rr_rt"):
+                  for k in ("call_rt", "rr_rt", "cross_call_rt", "cross_rr_rt", "ntfn_send"):
                       rec[k] = urec.get(k)
                   for k, v in rec.items():
                       if v is not None:
@@ -168,7 +182,8 @@ jobs:
           print()
           print("| metric | base median | cand median | delta |")
           print("|---|---|---|---|")
-          for k in ("call_rt", "rr_rt", "pairs1", "pairs2", "pairs3"):
+          for k in ("call_rt", "rr_rt", "cross_call_rt", "cross_rr_rt", "ntfn_send",
+                    "pairs1", "pairs2", "pairs3"):
               a, b = samples["base"][k], samples["cand"][k]
               if not a or not b:
                   print(f"| {k} | NA | NA | NA |")
