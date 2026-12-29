@@ -210,6 +210,17 @@ trip. sel4bench's `seL4_Call` times the client's `Call` from entry to return
 Their sum is NOT a round trip; each is a full round trip from one side.
 easyos `pairs=1` is the same client Call loop.
 
+**Cross-VSpace (same-vspace=False) fix (2026-12-29, kernel `perf-xvspace`):**
+the CR3 switch was moved inline into `fastpath_restore` (seL4
+`switchToThread_fp`), the VSpace PCID is read from the cached Task instead
+of the root page, the TLB bitmap is a plain set on switch-in only (no
+switch-out clear, no locked RMW once the bit is set), and `cur_cr3` is a
+single per-core word. UP kernel, pinned `0,2,4,6`, 4 runs: same-VSpace
+call_rt `648..658` / rr_rt `648..656`; cross-VSpace call_rt `1017..1021` /
+rr_rt `1016..1022` cycles/op (was `1164..1279` / `1165..1280`; -~150
+cycles, all that remains is the `mov cr3` + TLB refill cost of a real
+address-space switch).
+
 The same-caliber per-syscall measurement is also printed by mcbench as
 `MCBENCH sel4bench call_rt=... rr_rt=... call_half=... rr_half=...`
 (client Call start..end and server ReplyRecv start..end, 16 warmup + 16

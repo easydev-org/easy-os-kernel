@@ -329,7 +329,11 @@ pub struct Pad64<T>(pub T);
 pub struct CoreSched {
     pub cur_tid: AtomicUsize,
     pub cr3_root: AtomicU64,
-    pub cr3_val: AtomicU64,
+    /// seL4 `x64KSCurrentUserCR3`: the CR3 value (root | PCID | NOFLUSH) the
+    /// core's hardware CR3 holds while running user mode. Plain store/load on
+    /// the owning core (no locked RMW); read by the return path so the CR3
+    /// switch is one inline `mov %rsp, %cr3` in the asm restore stub.
+    pub cur_cr3: AtomicU64,
     pub fpu_owner: AtomicUsize,
     pub fpu_ts: AtomicBool,
     /// Cached hardware user FS_BASE / GS_BASE (seL4 x86KSCurrentFSBase/
@@ -342,7 +346,7 @@ static CORE: [CoreSched; MAX_CORES] = [const {
     CoreSched {
         cur_tid: AtomicUsize::new(0),
         cr3_root: AtomicU64::new(0),
-        cr3_val: AtomicU64::new(0),
+        cur_cr3: AtomicU64::new(0),
         fpu_owner: AtomicUsize::new(0),
         fpu_ts: AtomicBool::new(false),
         fs_base: AtomicU64::new(0),
@@ -794,12 +798,11 @@ fn return_to_user_core(core: usize) -> ! {
                     // on this core; only build makeCR3 + reload on a change.
                     // No hardware CR3 read (serialising) on the common path.
                     if CORE[core].cr3_root.load(Ordering::Relaxed) != cr3 {
-                        let cr3v = crate::paging::cr3_value(cr3, crate::object::vspace_pcid(cr3));
-                        crate::percpu::CUR_USER_CR3[core].store(cr3v, Ordering::Relaxed);
+                        let cr3v = crate::paging::cr3_value(cr3, task_ref(tid).pcid);
+                        CORE[core].cur_cr3.store(cr3v, Ordering::Relaxed);
                         unsafe { crate::paging::load_cr3_value(cr3v); }
                         crate::object::vspace_tlb_bitmap_set(cr3, core);
                         CORE[core].cr3_root.store(cr3, Ordering::Relaxed);
-                        CORE[core].cr3_val.store(cr3v, Ordering::Relaxed);
                     }
                 }
                 if fpu_disabled {
@@ -1512,13 +1515,28 @@ pub fn tlb_shootdown_ack(epoch: u64) {
 pub fn stall_and_shootdown_vspace(root: u64) {
     if root == 0 { return; }
     let me = crate::smp::this_cpu() & (MAX_CORES - 1);
-    let mask = (crate::object::vspace_tlbbitmap(root) & !(1u64 << me)) as u32;
+    let mask = live_vspace_mask(root, me);
     for c in 0..MAX_CORES {
         if mask & (1u32 << c) != 0 {
             let _ = remote_stall(Some(c));
         }
     }
     shootdown_vspace_sync(root, crate::object::vspace_pcid(root));
+}
+
+/// Cores that may have VSpace `root` loaded, minus `me` (seL4 `tlb_bitmap_get`).
+/// The bitmap bit is set on switch-in (seL4 `tlb_bitmap_set`, plain OR) and
+/// is not cleared on switch-out; stale bits are cleared by `invalidateLocalASID`
+/// after a shootdown when the core is no longer running this VSpace.
+fn live_vspace_mask(root: u64, me: usize) -> u32 {
+    let bm = crate::object::vspace_tlbbitmap(root);
+    let mut eff = 0u32;
+    for c in 0..MAX_CORES {
+        if c == me { continue; }
+        if bm & (1u64 << c) == 0 { continue; }
+        eff |= 1u32 << c;
+    }
+    eff
 }
 
 pub fn shootdown_vspace_sync(root: u64, _pcid: u16) {
@@ -1528,7 +1546,7 @@ pub fn shootdown_vspace_sync(root: u64, _pcid: u16) {
     if crate::paging::read_cr3() & !0xfff == root & !0xfff { crate::paging::flush_current_tlb(); }
     #[cfg(not(target_arch = "x86_64"))]
     if root == crate::arch::read_space() { crate::arch::tlb_flush_all(); }
-    let mask = (crate::object::vspace_tlbbitmap(root) & !(1u64 << (me & 63))) as u32;
+    let mask = live_vspace_mask(root, me & 63);
     if mask == 0 { return; }
     let epoch = TLB_EPOCH.fetch_add(1, core::sync::atomic::Ordering::AcqRel) + 1;
     for c in 0..MAX_CORES {
@@ -1539,6 +1557,15 @@ pub fn shootdown_vspace_sync(root: u64, _pcid: u16) {
             while TLB_ACK[c].0.load(core::sync::atomic::Ordering::Acquire) < epoch {
                 core::hint::spin_loop();
             }
+        }
+    }
+    // seL4 invalidateLocalASID: a core that is no longer running this VSpace
+    // after the flush drops its bitmap bit (keeps the mask from growing stale).
+    for c in 0..MAX_CORES {
+        if mask & (1u32 << c) != 0
+            && CORE[c].cr3_root.load(core::sync::atomic::Ordering::Relaxed) != root
+        {
+            crate::object::vspace_tlb_bitmap_clear(root, c);
         }
     }
 }
@@ -1612,67 +1639,30 @@ pub(crate) fn fastpath_can_pick_prio_t(core: usize, tid: usize, t: &Task, cur_pr
     true
 }
 
-/// seL4 `fastpath_restore` / `restore_user_context`: switch to `next`'s user
-/// context and return to ring 3 directly (no generic scheduler loop). Called
-/// from the NORETURN fastpaths. `next` is already the current task on `core`.
-#[cfg(target_arch = "x86_64")]
-#[inline(never)]
-fn fastpath_restore_slow(core: usize, next: usize, t: &Task) {
-    let (cr3, tls_base, extra_gp, fpu_disabled) = (t.cr3, t.tls_base, t.extra_gp, t.fpu_disabled);
-    if cr3 != 0 && CORE[core].cr3_root.load(Ordering::Relaxed) != cr3 {
-        let cr3v = crate::paging::cr3_value(cr3, crate::object::vspace_pcid(cr3));
-        crate::percpu::CUR_USER_CR3[core].store(cr3v, Ordering::Relaxed);
-        unsafe { crate::paging::load_cr3_value(cr3v); }
-        crate::object::vspace_tlb_bitmap_set(cr3, core);
-        CORE[core].cr3_root.store(cr3, Ordering::Relaxed);
-        CORE[core].cr3_val.store(cr3v, Ordering::Relaxed);
-    }
-    if fpu_disabled {
-        if !CORE[core].fpu_ts.load(Ordering::Relaxed) {
-            crate::arch::fpu_disable_hw();
-            CORE[core].fpu_ts.store(true, Ordering::Relaxed);
-        }
-    } else {
-        let owner = CORE[core].fpu_owner.load(Ordering::Relaxed);
-        if owner == next {
-            if CORE[core].fpu_ts.load(Ordering::Relaxed) {
-                CORE[core].fpu_ts.store(false, Ordering::Relaxed);
-                crate::arch::fpu_enable_hw();
-            }
-        } else {
-            if CORE[core].fpu_ts.load(Ordering::Relaxed) {
-                CORE[core].fpu_ts.store(false, Ordering::Relaxed);
-                crate::arch::fpu_enable_hw();
-            }
-            switch_local_fpu_owner(next);
-        }
-    }
-    if CORE[core].fs_base.load(Ordering::Relaxed) != tls_base {
-        CORE[core].fs_base.store(tls_base, Ordering::Relaxed);
-        crate::arch::set_hw_tls_base(tls_base);
-    }
-    if CORE[core].gs_base.load(Ordering::Relaxed) != extra_gp {
-        CORE[core].gs_base.store(extra_gp, Ordering::Relaxed);
-        crate::arch::set_hw_extra_gp(extra_gp);
-    }
-}
-
+/// seL4 `fastpath_restore` (x86 `switchToThread_fp` + `fastpath_restore`):
+/// switch to `next`'s user context and return to ring 3 directly. Mirrors
+/// seL4's inline switch: the CR3 write, the `lazyFPURestore` CR0.TS toggle and
+/// the FS/GS base writes are all inline; only an actual FPU owner change calls
+/// the out-of-line `switch_local_fpu_owner` (xsave/xrstor). Called from the
+/// NORETURN fastpaths; `next` is already the current task on `core`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) fn fastpath_restore(next: usize) -> ! {
     let core = crate::smp::this_cpu() & (MAX_CORES - 1);
     let t = task_fast(next);
-    let (cr3, tls_base, extra_gp, fpu_disabled, fptr) = (t.cr3, t.tls_base, t.extra_gp, t.fpu_disabled, t.regs.as_ptr());
-    // Hot path: same address space and same FS base. seL4 lazyFPURestore
-    // toggles CR0.TS inline when switching between an FPU-enabled thread and
-    // an fpuDisabled thread (the server half of the benchmark pair); only an
-    // actual FPU owner change needs the out-of-line xsave/xrstor path.
-    let cr3_ok = cr3 == 0 || CORE[core].cr3_root.load(Ordering::Relaxed) == cr3;
-    let fs_ok = CORE[core].fs_base.load(Ordering::Relaxed) == tls_base;
-    let gs_ok = CORE[core].gs_base.load(Ordering::Relaxed) == extra_gp;
-    if !(cr3_ok && fs_ok && gs_ok) {
-        fastpath_restore_slow(core, next, t);
+    let (cr3, pcid, tls_base, extra_gp, fpu_disabled, fptr) =
+        (t.cr3, t.pcid, t.tls_base, t.extra_gp, t.fpu_disabled, t.regs.as_ptr());
+    // seL4 switchToThread_fp: switch CR3 (with PCID/NOFLUSH) only when the
+    // VSpace root differs; same-VSpace pairs never write CR3.
+    if cr3 != 0 && CORE[core].cr3_root.load(Ordering::Relaxed) != cr3 {
+        let cr3v = crate::paging::cr3_value(cr3, pcid);
+        CORE[core].cur_cr3.store(cr3v, Ordering::Relaxed);
+        unsafe { crate::paging::load_cr3_value(cr3v); }
+        crate::object::vspace_tlb_bitmap_set(cr3, core);
+        CORE[core].cr3_root.store(cr3, Ordering::Relaxed);
     }
+    // seL4 lazyFPURestore: fpuDisabled -> disableFpu (stts) inline; current
+    // owner -> enableFpu (clts) inline; otherwise switchLocalFpuOwner.
     let ts = CORE[core].fpu_ts.load(Ordering::Relaxed);
     if fpu_disabled {
         if !ts {
@@ -1685,7 +1675,18 @@ pub(crate) fn fastpath_restore(next: usize) -> ! {
             crate::arch::fpu_enable_hw();
         }
     } else {
-        fastpath_restore_slow(core, next, t);
+        switch_local_fpu_owner(next);
+    }
+    // seL4 c_exit_hook (x86_load_fsgs_base): write only when the cached value
+    // differs from the task's (seL4 CONFIG_FSGSBASE_INST writes unconditionally;
+    // the cache skips the redundant wrfsbase/wrgsbase).
+    if CORE[core].fs_base.load(Ordering::Relaxed) != tls_base {
+        CORE[core].fs_base.store(tls_base, Ordering::Relaxed);
+        crate::arch::set_hw_tls_base(tls_base);
+    }
+    if CORE[core].gs_base.load(Ordering::Relaxed) != extra_gp {
+        CORE[core].gs_base.store(extra_gp, Ordering::Relaxed);
+        crate::arch::set_hw_extra_gp(extra_gp);
     }
     let ksp = if core == 0 { crate::gdt::kernel_stack_top() } else { crate::smp::ap_stack_top_pub(core) };
     let slot = crate::smp::gs_regs_addr(core);
@@ -1711,16 +1712,21 @@ pub(crate) fn fastpath_switch_to(core: usize, prev: usize, next: usize) {
     if nt.sched_queued {
         rq_remove_locked(next);
     }
-    // seL4 setVMRoot: only touch the VSpace TLB bitmap when the address space
-    // actually changes. Same-VSpace pairs (the common case) share one root
-    // page, and an unconditional set/clear would bounce that cache line
-    // between cores.
-    let pcr3 = pt.map_or(0, |p| p.cr3);
-    let ncr3 = nt.cr3;
-    if pcr3 != ncr3 {
-        if pcr3 != 0 { crate::object::vspace_tlb_bitmap_clear(pcr3, c); }
-        if ncr3 != 0 { crate::object::vspace_tlb_bitmap_set(ncr3, c); }
+    // seL4 switchToThread_fp: tlb_bitmap_set on switch-in only (never on
+    // switch-out; the shootdown / ASID release path clears it once the TLB
+    // is flushed). On x86_64 the CR3 write and the bitmap update happen
+    // together in fastpath_restore (where the actual context switch is
+    // performed); the other arches set the bitmap here.
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let pcr3 = pt.map_or(0, |p| p.cr3);
+        let ncr3 = nt.cr3;
+        if pcr3 != ncr3 && ncr3 != 0 {
+            crate::object::vspace_tlb_bitmap_set(ncr3, c);
+        }
     }
+    #[cfg(target_arch = "x86_64")]
+    let _ = (pt, nt, c);
     CORE[c].cur_tid.store(next, Ordering::Relaxed);
     RESCHED_REQ[c].store(false, Ordering::Release);
 }
@@ -1758,9 +1764,7 @@ pub fn schedule() {
         unsafe {
             let pcr3 = if prev != 0 { task(prev).cr3 } else { 0 };
             let ncr3 = if next != 0 { task(next).cr3 } else { 0 };
-            if pcr3 != ncr3 {
-                if pcr3 != 0 { crate::object::vspace_tlb_bitmap_clear(pcr3, c); }
-            }
+            let _ = pcr3;
             CORE[c].cur_tid.store(next, Ordering::Relaxed);
             if next != 0 {
                 // seL4 activateThread: complete a pending yield-to when the
@@ -1798,7 +1802,7 @@ pub fn schedule() {
                 if b != 0 { crate::arch::load_kernel_cr3(b); }
                 // Hardware CR3 no longer holds the cached user vspace.
                 CORE[c].cr3_root.store(0, Ordering::Relaxed);
-                CORE[c].cr3_val.store(0, Ordering::Relaxed);
+                CORE[c].cur_cr3.store(0, Ordering::Relaxed);
             }
         }
     }

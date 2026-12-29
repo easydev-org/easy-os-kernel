@@ -96,19 +96,33 @@ pub fn bump_vspace_tlb(root: u64) {
 }
 
 /// seL4 `tlb_bitmap_set`: mark this core as having the VSpace loaded. The
-/// bitmap lives in the root page's reserved metadata (atomic RMW, no lock, no
-/// object-table scan). Encoding: value stored shifted left by 1.
+/// bitmap lives in the root page's reserved metadata (no lock, no object-table
+/// scan). seL4's x86 implementation is a plain, non-atomic OR of the core's
+/// bit: each core writes its own bit and the bitmap is only used as a
+/// shootdown hint (switch-out never clears it; `invalidateLocalASID` clears a
+/// core's bit when the ASID is flushed on that core). Encoding: value stored
+/// shifted left by 1.
 #[inline]
 pub fn vspace_tlb_bitmap_set(root: u64, core: usize) {
     if root == 0 { return; }
     let bit = 1u64 << ((core & 63) + 1);
     unsafe {
+        // seL4's x86 tlb_bitmap_set is a plain OR under the single big kernel
+        // lock. easyos runs the fastpath under a per-core lock, so two cores
+        // can switch into the same VSpace concurrently: the OR must be atomic.
+        // Once the bit is already set (the common case after the first switch
+        // into this VSpace: the bit is only cleared by a shootdown while this
+        // core is not running it) a plain load skips the locked OR.
         let p = (root as *const core::sync::atomic::AtomicU64).add(VS_META_TLB);
-        (*p).fetch_or(bit, core::sync::atomic::Ordering::Release);
+        if (*p).load(core::sync::atomic::Ordering::Relaxed) & bit == 0 {
+            (*p).fetch_or(bit, core::sync::atomic::Ordering::Release);
+        }
     }
 }
 
-/// seL4 `tlb_bitmap_unset`: clear this core's bit on context switch out.
+/// seL4 `tlb_bitmap_unset`: clear this core's bit (`invalidateLocalASID` when
+/// the VSpace is not current on this core; also used to drop stale bits).
+/// Off the context-switch hot path.
 #[inline]
 pub fn vspace_tlb_bitmap_clear(root: u64, core: usize) {
     if root == 0 { return; }

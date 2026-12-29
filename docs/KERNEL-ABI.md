@@ -269,6 +269,18 @@ reschedule IPIs (x86 vector 0x31, aarch64 SGI 2, riscv MSI), remote TCB
 stall (`remote_stall`) and synchronous TLB shootdown, per-core domain
 accounting, per-core VMXON with reference counting on x86.
 
+x86 context switch follows seL4's `switchToThread_fp` / `fastpath_restore`:
+`fastpath_restore` is `#[inline(always)]` and performs the CR3 write (only
+when the VSpace root changes, with the VSpace PCID cached in the Task —
+never reading the root page on the hot path), the `lazyFPURestore` CR0.TS
+toggle (`stts`/`clts` inline; only an FPU owner change calls
+`switch_local_fpu_owner`), and the cached FS/GS base writes inline before
+the `sysretq` stub. The VSpace TLB bitmap (`root[VS_META_TLB]`) is set on
+switch-in only (plain load, atomic OR only when the bit is clear; switch-out
+never clears it — `shootdown_vspace_sync` clears a core's bit after the
+flush when that core is no longer running the VSpace, matching seL4
+`invalidateLocalASID`).
+
 ## Object model (seL4 convergence)
 
 - **Capabilities**: a `Cap` is the seL4 16-byte `cap_t` tagged union (two
