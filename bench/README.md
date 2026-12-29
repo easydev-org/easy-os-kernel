@@ -114,6 +114,12 @@ MCBENCH pairs=2 core=1 ...
 `ns/op` uses a TSC frequency calibrated against the 100 Hz clock page. The
 monitor polls with `SYS_YIELD` so the BSP does not starve its own core.
 
+- **seL4 opbench (`parse_sel4_json.py opbench`):** `bench/sel4-opbench/`
+  (sel4bench-MCS x86_64 image with the extra `opbench` app) runs the exact same
+  19 kernel-operation loops as easyos `MCBENCH misc`, with the same
+  `lfence;rdtsc` / `rdtscp;lfence` sequence and 8 warmup + 64 timed samples per
+  op. `run_bench.sh` emits `BENCH sel4-opbench <op>=... units=cycles/op` and
+  `benchmark.yml` prints an easyos/seL4 ratio table for every op.
 - **easyos misc kernel operations (`MCBENCH misc`):** single-thread loops in
   the mcbench root task timing one operation per iteration with the same
   `lfence;rdtsc` / `rdtscp;lfence` sequence as the IPC rows (8 warmup + 64

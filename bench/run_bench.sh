@@ -35,6 +35,8 @@ SEL4_MCS_K=bench/sel4mcs/kernel-x86_64-pc99
 SEL4_MCS_I=bench/sel4mcs/sel4benchapp-image-x86_64-pc99
 SEL4_SMP_K=bench/sel4smp/kernel-smp4-x86_64-pc99
 SEL4_SMP_I=bench/sel4smp/sel4benchapp-image-x86_64-pc99
+SEL4_OP_K=bench/sel4-opbench/kernel-x86_64-pc99
+SEL4_OP_I=bench/sel4-opbench/sel4benchapp-image-x86_64-pc99
 
 mkdir -p build
 say() { printf '%s\n' "$*"; }
@@ -238,6 +240,32 @@ else
   S4_MED1=NA; S4_MED2=NA; S4_MED3=NA
 fi
 bench_line "sel4-smp pairs1=${S4_MED1} pairs2=${S4_MED2} pairs3=${S4_MED3} units=cycles/op"
+
+# ---- 3c. seL4 opbench (kernel-operation microbenchmarks, mcbench misc parity) ----
+say ""
+say "== [3/4] seL4 opbench (MCS, all sel4bench modules + opbench) =="
+declare -A SO_ALL
+if [ -f "$SEL4_OP_K" ] && [ -f "$SEL4_OP_I" ]; then
+  for r in $(seq 1 "$ROUNDS"); do
+    opout=$(run_pinned timeout 180 qemu-system-x86_64 \
+              -machine q35,accel=kvm -cpu host -smp 1 -m 2G -nographic -no-reboot \
+              -kernel "$SEL4_OP_K" -initrd "$SEL4_OP_I" 2>/dev/null || true)
+    opline=$(printf '%s\n' "$opout" | python3 bench/parse_sel4_json.py opbench 2>/dev/null || true)
+    say "  round $r: $(printf '%s' "$opline" | tr '\n' ' ')"
+    for kv in $opline; do
+      k=${kv%%=*}; v=${kv##*=}
+      SO_ALL[$k]="${SO_ALL[$k]:-} $v"
+    done
+  done
+  SO_VALS=""
+  for k in $(printf '%s\n' "${!SO_ALL[@]}" | sort); do
+    mv=$(median ${SO_ALL[$k]})
+    SO_VALS="$SO_VALS $k=$mv"
+  done
+  bench_line "sel4-opbench$SO_VALS units=cycles/op"
+else
+  say "  (bench/sel4-opbench prebuilt not present; skipping)"
+fi
 
 # ---- summary ---------------------------------------------------------------
 say ""

@@ -126,6 +126,21 @@ jobs:
                   "page_map", "sys_yield", "nbwait_empty")]
           for k, v in misc:
               print(f"| easyos misc | {k} | {v} cycles/op |")
+          # seL4 opbench counterpart (same ops, same runner) with easyos/sel4 ratio
+          print()
+          print("| op | easyos cycles/op | seL4 opbench cycles/op | easyos/seL4 |")
+          print("|---|---|---|---|")
+          for k, _ in misc:
+              ev = one('easyos', k)
+              sv = one('sel4-opbench', k)
+              ratio = "NA"
+              try:
+                  e, s = float(ev), float(sv)
+                  if s > 0:
+                      ratio = f"{e / s:.2f}x"
+              except Exception:
+                  pass
+              print(f"| {k} | {ev} | {sv} | {ratio} |")
           print(f"| easyos mcbench | 1 / 2 / 3 pinned pairs | {eo[0]} / {eo[1]} / {eo[2]} cycles/op |")
           print(f"| seL4-SMP4 | 1 / 2 / 3 pinned pairs | {s4[0]} / {s4[1]} / {s4[2]} cycles/op |")
           ratio = one("compare-3pair", "ratio")

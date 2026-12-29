@@ -30,6 +30,21 @@ if mode == "single":
             name = x.get("Function", x.get("Benchmark", ""))
             same = x.get("Same vspace?")
             print(f"{name}\t{same}\t{x.get('Mean')}")
+elif mode == "opbench":
+    # opbench: only the 19 op names (one "Benchmark" entry each, 64 samples).
+    names = {"invoke_tcb_readregisters", "create_endpoint", "create_notification",
+             "create_reply", "create_tcb", "create_frame", "create_pagetable",
+             "create_cnode", "cnode_mint_delete", "cnode_copy_delete",
+             "cnode_delete_nonfinal", "delete_final_frame", "untyped_revoke_child",
+             "vspace_empty_teardown", "vspace_map64_teardown", "page_map",
+             "sys_yield", "nbwait_empty", "ntfn_send"}
+    for bench in results:
+        name = bench.get("Benchmark", "")
+        rows = bench.get("Results", [])
+        if name in names and len(rows) == 1:
+            med = rows[0].get("Median", 0) or 0
+            if med > 0:
+                print(f"{name}={int(round(med))}")
 else:
     for bench in results:
         for x in bench.get("Results", []):
