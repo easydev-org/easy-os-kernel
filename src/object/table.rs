@@ -251,46 +251,14 @@ pub(crate) const DEAD: Entry = Entry {
     next_live: 0, frame: 0, mmio_len: 0,
 };
 
-// ---- Kernel-global Untyped table (seL4: an untyped object is the memory
-// region itself; its cap carries base/blockSize/device, and the kernel needs
-// only the region's size/device for teardown and ownership checks) ----
+// ---- Untyped (seL4 model: an untyped is only a capability)
 
-#[derive(Clone, Copy)]
-struct UntypedReg {
-    base: u64,
-    size: u64,
-    device: bool,
-}
-
-static UNTYPEDS: SyncCell<Option<alloc::vec::Vec<UntypedReg>>> = SyncCell::new(None);
-
-fn untypeds() -> &'static mut alloc::vec::Vec<UntypedReg> {
-    unsafe {
-        if (*UNTYPEDS.get()).is_none() { *UNTYPEDS.get() = Some(alloc::vec::Vec::new()); }
-        (*UNTYPEDS.get()).as_mut().unwrap()
-    }
-}
-
-/// Register an untyped region at `base` (the untyped object id is the region
-/// base address). Overwrites an existing entry with the same base (a revoked
-/// child untyped region may be retyped with a different size).
-pub fn untyped_register(base: u64, size: u64, device: bool) -> bool {
-    if base == 0 || size == 0 { return false; }
-    let v = untypeds();
-    for r in v.iter_mut() {
-        if r.base == base {
-            // A child untyped carved at offset 0 of a parent shares the
-            // parent's base address: never shrink the registered extent, or
-            // subsequent retypes from the parent would be truncated.
-            if size > r.size { r.size = size; }
-            r.device = device;
-            return true;
-        }
-    }
-    if v.try_reserve(1).is_err() { return false; }
-    v.push(UntypedReg { base, size, device });
-    true
-}
+// There is no kernel-global untyped table. An untyped capability carries
+// capPtr (base), capBlockSize, capFreeIndex and capIsDevice; allocation state
+// lives in the capability itself plus the MDB derivation tree (seL4
+// `cap_untyped_cap` / `Untyped_Retype` / `ensureNoChildren` /
+// `resetUntypedCap`). Boot RAM untyped ranges are kept only in `pmm` for the
+// PMM's "never return untyped memory to the free pool" guard.
 
 // ---- Kernel-global Frame table (seL4: a Frame object is the physical page
 // itself; its id is the page base address and its size/device flag live in
@@ -1565,12 +1533,13 @@ pub fn object_extent(id: u64) -> Option<(u64, u64)> {
     Some((e.frame, size))
 }
 
-/// Sorted snapshot of physical ranges owned by live Frame/Untyped objects and
-/// live Untyped object entries, built once per VSpace teardown (issue #39:
-/// `free_user_space` called `frame_is_owned` per leaf, which linearly scanned
-/// untypeds() + frames() + every live object entry — O(pages * entries)).
-/// Building the snapshot once and binary-searching makes teardown
-/// O(entries log entries + pages log entries).
+/// Sorted snapshot of physical ranges owned by live Frame objects, built once
+/// per VSpace teardown (issue #39: `free_user_space` called `frame_is_owned`
+/// per leaf, which linearly scanned the frame registry — O(pages * entries)).
+/// Memory carved from a RAM untyped is covered by `pmm::in_boot_untyped`;
+/// this snapshot covers kernel/boot-payload Frame objects. Building the
+/// snapshot once and binary-searching makes teardown O(entries log entries +
+/// pages log entries).
 pub struct OwnedFrameIndex {
     ranges: alloc::vec::Vec<(u64, u64)>,
 }
@@ -1578,23 +1547,10 @@ pub struct OwnedFrameIndex {
 impl OwnedFrameIndex {
     pub fn build() -> OwnedFrameIndex {
         let mut ranges: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
-        for r in untypeds().iter() {
-            if r.device { continue; }
-            let b = r.base & !0xfff;
-            ranges.push((b, b.saturating_add(r.size)));
-        }
         for r in frames().iter() {
             if r.device { continue; }
             let b = r.base & !0xfff;
             ranges.push((b, b.saturating_add(r.size)));
-        }
-        for i in crate::object::live_entry_addrs() {
-            let e = &(*objs())[i];
-            if !e.live || e.frame == 0 || e.device { continue; }
-            if e.ty == ObjType::Untyped && e.mmio_len != 0 {
-                let b = e.frame & !0xfff;
-                ranges.push((b, b.saturating_add(e.mmio_len)));
-            }
         }
         ranges.sort_unstable_by_key(|&(b, _)| b);
         // Merge overlapping/adjacent ranges so the binary search only needs a
@@ -1654,51 +1610,6 @@ impl UntypedPageIndex {
     pub fn contains(&self, pa: u64) -> bool {
         self.pages.binary_search(&pa).is_ok()
     }
-}
-
-/// Allocation-free check: is physical frame `frame` owned by a live Frame or
-/// Untyped object (so a dying VSpace must not free it to the PMM)? Replaces
-/// `owned_frame_ranges()`'s heap Vec, which was allocated on every VSpace
-/// destroy and fragmented the kernel heap under a desktop workload (issue #31).
-pub fn frame_is_owned(frame: u64) -> bool {
-    let f = frame & !0xfff;
-    {
-        let v = untypeds();
-        for r in v.iter() {
-            if r.device { continue; }
-            let b = r.base & !0xfff;
-            if f >= b && f < b.saturating_add(r.size) { return true; }
-        }
-    }
-    {
-        let v = frames();
-        for r in v.iter() {
-            if r.device { continue; }
-            let b = r.base & !0xfff;
-            if f >= b && f < b.saturating_add(r.size) { return true; }
-        }
-    }
-    for i in crate::object::live_entry_addrs() {
-        let e = &(*objs())[i];
-        if !e.live || e.frame == 0 || e.device { continue; }
-        if e.ty == ObjType::Untyped {
-            let b = e.frame & !0xfff;
-            if e.mmio_len != 0 && f >= b && f < b.saturating_add(e.mmio_len) { return true; }
-        }
-    }
-    false
-}
-
-pub fn frame_in_ranges(ranges: &[(u64, u64)], frame: u64) -> bool {
-    let f = frame & !0xfff;
-    let mut lo = 0usize;
-    let mut hi = ranges.len();
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        let (b, e) = ranges[mid];
-        if f < b { hi = mid; } else if f >= e { lo = mid + 1; } else { return true; }
-    }
-    false
 }
 
 /// seL4 `break_reply_chain_at`: unlink a reply from its neighbours and, if it

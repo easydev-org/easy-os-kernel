@@ -308,11 +308,10 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             (ty, id, ObjKind::Tcb(id))
         }
         ObjType::Untyped => {
-            // seL4 createObject(seL4_UntypedObject): the untyped object IS the
-            // memory region (id = region base); its size/device live in the
-            // kernel-global untyped table.
-            let bytes = 1u64 << (user_size as u32);
-            if !crate::object::untyped_register(base, bytes, device) { return None; }
+            // seL4 createObject(seL4_UntypedObject): an untyped is only a
+            // capability (capPtr = region base, capBlockSize, capIsDevice);
+            // there is no kernel-global untyped table.
+            if base == 0 || (user_size as u32) >= 64 { return None; }
             let id = base;
             (ty, id, ObjKind::Untyped(id))
         }
@@ -331,7 +330,6 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
 pub fn create_boot_untyped(base: u64, bytes: u64) -> Option<u64> {
     crate::pmm::set_boot_untyped_range(base, bytes);
     if base == 0 || bytes == 0 || bytes % pmm::FRAME_SIZE as u64 != 0 { return None; }
-    if !crate::object::untyped_register(base, bytes, false) { return None; }
     let id = base;
     BOOT_UNTYPED_ID.store(id, Ordering::Relaxed);
     Some(id)
@@ -343,7 +341,6 @@ pub fn create_boot_untyped(base: u64, bytes: u64) -> Option<u64> {
 pub fn create_device_untyped(base: u64, bytes: u64) -> Option<u64> {
     if base == 0 || bytes == 0 || !bytes.is_power_of_two() || base & (bytes - 1) != 0 { return None; }
     if bytes < pmm::FRAME_SIZE as u64 { return None; }
-    if !crate::object::untyped_register(base, bytes, true) { return None; }
     Some(base)
 }
 
