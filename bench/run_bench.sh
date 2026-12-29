@@ -150,7 +150,7 @@ for r in $(seq 1 "$ROUNDS"); do
           -machine microvm,accel=kvm -cpu host -smp 1 -m 512M -nographic -no-reboot \
           -global virtio-mmio.force-legacy=false \
           -initrd build/mcbench-x86_64.elf -kernel build/kernel-up.elf 2>/dev/null \
-        | tr -d '\r' | grep -aE 'MCBENCH sel4bench' || true)
+        | tr -d '\r' | grep -aE 'MCBENCH (sel4bench|ntfn-signal)' || true)
   sline=$(printf '%s\n' "$uout" | grep -a 'MCBENCH sel4bench ' | head -1)
   if [ -n "$sline" ]; then
     say "  round $r: $sline"
@@ -169,6 +169,14 @@ for r in $(seq 1 "$ROUNDS"); do
     [ -n "$cc" ] && EO_ALL[callx]="${EO_ALL[callx]:-} $cc"
     [ -n "$crr" ] && EO_ALL[rrx]="${EO_ALL[rrx]:-} $crr"
   fi
+  # Notification signal (seL4 CONFIG_SIGNAL_FASTPATH / fastpath_signal):
+  # single-thread Send on a notification cap (Idle -> Active, then Active OR).
+  nline=$(printf '%s\n' "$uout" | grep -a 'MCBENCH ntfn-signal' | head -1)
+  if [ -n "$nline" ]; then
+    say "  round $r: $nline"
+    ns=$(printf '%s\n' "$nline" | grep -aoE 'send_cycles=[0-9]+' | cut -d= -f2)
+    [ -n "$ns" ] && EO_ALL[ntfn]="${EO_ALL[ntfn]:-} $ns"
+  fi
 done
 EO_MED1=$(median ${EO_ALL[1]:-})
 EO_MED2=$(median ${EO_ALL[2]:-})
@@ -177,11 +185,13 @@ EO_CALL=$(median ${EO_ALL[call]:-})
 EO_RR=$(median ${EO_ALL[rr]:-})
 EO_CALLX=$(median ${EO_ALL[callx]:-})
 EO_RRX=$(median ${EO_ALL[rrx]:-})
+EO_NTFN=$(median ${EO_ALL[ntfn]:-})
 say "  easyos median: 1 pair=$EO_MED1  2 pairs=$EO_MED2  3 pairs=$EO_MED3 cycles/op"
 say "  easyos sel4bench-caliber: call_rt=$EO_CALL rr_rt=$EO_RR cycles/op (same vspace)"
 say "  easyos sel4bench-caliber: cross call_rt=$EO_CALLX rr_rt=$EO_RRX cycles/op (different vspaces)"
+say "  easyos notification Send (fastpath_signal): send_cycles=$EO_NTFN cycles/op"
 bench_line "easyos pairs1=${EO_MED1} pairs2=${EO_MED2} pairs3=${EO_MED3} units=cycles/op"
-bench_line "easyos single call_rt=${EO_CALL} rr_rt=${EO_RR} cross_call_rt=${EO_CALLX} cross_rr_rt=${EO_RRX} units=cycles/op"
+bench_line "easyos single call_rt=${EO_CALL} rr_rt=${EO_RR} cross_call_rt=${EO_CALLX} cross_rr_rt=${EO_RRX} ntfn_send=${EO_NTFN} units=cycles/op"
 
 # ---- 3b. seL4 SMP (big lock, patched TSC benchmark) ------------------------
 say ""

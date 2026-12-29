@@ -47,6 +47,14 @@ static mut MCB_S_C_END: [u64; SAMPLE_N] = [0; SAMPLE_N];
 static mut MCB_S_R_START: [u64; SAMPLE_N] = [0; SAMPLE_N];
 static mut MCB_S_R_END: [u64; SAMPLE_N] = [0; SAMPLE_N];
 static mut MCB_S_NOP_SUM: u64 = 0;
+// Notification signal benchmark (seL4 `SIGNAL_FASTPATH` fastpath_signal):
+// the client signals a notification with no waiter (Idle -> Active) and then
+// keeps signalling it while Active (badge OR path). Cycle count per Send
+// syscall, measured in a single thread so no scheduling is involved.
+static mut MCB_NTFN: u64 = 0;
+static mut MCB_NTFN_DONE: u64 = 0;
+static mut MCB_NTFN_SUM: u64 = 0;
+static mut MCB_NTFN_N: u64 = 0;
 
 #[inline]
 unsafe fn ts_before() -> u64 {
@@ -99,6 +107,27 @@ pub extern "C" fn mcbench_single_srv(_arg: u64) -> ! {
         loop {
             let _ = syscall_raw(SYS_REPLY_RECV, ep, mi_new(0, 0, 0, 0), [0; 4], rep, 0);
         }
+    }
+}
+
+/// Notification signalling client: Send on a notification cap MCB_NTFN_N
+/// times (first Send takes Idle -> Active; the rest take the Active badge-OR
+/// path), timing each Send with the cycle counter.
+#[no_mangle]
+pub extern "C" fn mcbench_ntfn_send(_arg: u64) -> ! {
+    unsafe {
+        let nf = core::ptr::read_volatile(&raw const MCB_NTFN);
+        let n = core::ptr::read_volatile(&raw const MCB_NTFN_N);
+        let mut sum = 0u64;
+        for i in 0..n {
+            let t0 = ts_before();
+            let _ = syscall_raw(SYS_SEND, nf, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
+            let t1 = ts_after();
+            if i >= 16 { sum = sum.wrapping_add(t1.wrapping_sub(t0)); }
+        }
+        core::ptr::write_volatile(&raw mut MCB_NTFN_SUM, sum);
+        core::ptr::write_volatile(&raw mut MCB_NTFN_DONE, 1);
+        loop { core::hint::spin_loop(); }
     }
 }
 
@@ -597,6 +626,44 @@ pub(crate) unsafe fn run() {
                 }
             } else {
                 put_str("MCBENCH sel4bench-cross setupfail\n");
+            }
+        }
+    }
+    // ---- notification signal fastpath (seL4 CONFIG_SIGNAL_FASTPATH) -------
+    // Single thread on the single core: create a notification (with a send
+    // right, no waiter), signal it N times with Send and report the mean
+    // cycles per Send. The first Send takes Idle -> Active; the rest take the
+    // Active badge-OR path. seL4-MCS sel4bench seL4_Send (notification Send,
+    // same_vspace=False, slow path in upstream) is 5021 cycles; easyos's
+    // pre-fastpath SysSend path was the generic invocation decoder.
+    {
+        let nf = make_notification();
+        if !is_err(nf) && bi(BI_NUM_NODES) >= 1 {
+            let nfb = cap_mint(nf, R_SEND, 0x5A);
+            if !is_err(nfb) {
+                MCB_NTFN = nfb;
+                MCB_NTFN_N = 2000;
+                MCB_NTFN_DONE = 0;
+                MCB_NTFN_SUM = 0;
+                let c = make_pinned_thread(mcbench_ntfn_send as *const () as usize as u64, single_core, 0);
+                if !is_err(c) {
+                    let _ = thread_resume(c);
+                    let t0 = arch_counter();
+                    while core::ptr::read_volatile(&raw const MCB_NTFN_DONE) == 0
+                        && arch_counter().wrapping_sub(t0) < MON_TIMEOUT
+                    { sys_yield(); core::hint::spin_loop(); }
+                    if core::ptr::read_volatile(&raw const MCB_NTFN_DONE) != 0 {
+                        let n = core::ptr::read_volatile(&raw const MCB_NTFN_N) - 16;
+                        let avg = core::ptr::read_volatile(&raw const MCB_NTFN_SUM) / n;
+                        put_str("MCBENCH ntfn-signal send_cycles="); put_dec(avg);
+                        put_str("\n");
+                    } else {
+                        put_str("MCBENCH ntfn-signal timeout\n");
+                    }
+                    let _ = thread_suspend(c);
+                } else {
+                    put_str("MCBENCH ntfn-signal threadfail\n");
+                }
             }
         }
     }

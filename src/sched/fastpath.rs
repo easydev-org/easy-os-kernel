@@ -1,4 +1,5 @@
-//! seL4 fastpath: `fastpath_call` and `fastpath_reply_recv`.
+//! seL4 fastpath: `fastpath_call`, `fastpath_reply_recv` and
+//! `fastpath_signal` (CONFIG_SIGNAL_FASTPATH).
 //!
 //! Mirrors `src/fastpath/fastpath.c`: the common same-core Endpoint
 //! Call + ReplyRecv round-trip is handled without the generic invocation
@@ -235,4 +236,47 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     { drop(_l); super::fastpath_restore(caller); }
     #[cfg(not(target_arch = "x86_64"))]
     { true }
+}
+
+
+/// seL4 `fastpath_signal` (CONFIG_SIGNAL_FASTPATH): `SysSend` to a
+/// Notification cap in the common non-blocking cases. Mirrors the notification
+/// state transitions of seL4 `sendSignal` (src/object/notification.c):
+///   * Active: OR the badge into the pending identifier, return to the
+///     current thread (`restore_user_context`, no scheduling change);
+///   * Idle without a bound TCB: publish the badge as active.
+/// All cases that would wake a thread (Idle with a bound TCB, Waiting) and all
+/// precondition failures fall back to the slow path unchanged.
+#[inline]
+pub(crate) fn fastpath_signal(tid: usize, cptr: u64) -> bool {
+    let tbase = tasks_base();
+    let cur = unsafe { task_at(tbase, tid) };
+    if cur.fault.ty != FAULT_NULL { return false; }
+    let core = crate::smp::this_cpu() & (MAX_CORES - 1);
+    if cur.pref_cpu as usize != core { return false; }
+    // lookup_fp + cap_notification_cap_get_capNtfnCanSend.
+    let cap = match crate::cspace::fast_lookup_cap_t(cur, cptr) { Some(c) => c, None => return false };
+    if cap.cap_type() != crate::cap::captype::NOTIFICATION { return false; }
+    if !cap.can_send() { return false; }
+    let ntfn_id = cap.notification_ptr();
+    if ntfn_id == 0 { return false; }
+    // seL4 isCurDomainExpired.
+    if crate::sched::domain_expired() { return false; }
+    let badge = cap.badge();
+    let _nl = crate::object::NOTIFY_LOCK.lock();
+    let (state, bound) = match crate::object::fastpath_ntfn_snapshot(ntfn_id) {
+        Some(v) => v,
+        None => return false,
+    };
+    match state {
+        crate::object::NTFN_ACTIVE => {
+            crate::object::fastpath_ntfn_or_active(ntfn_id, badge);
+            true
+        }
+        crate::object::NTFN_IDLE if bound < 0 => {
+            crate::object::fastpath_ntfn_set_active(ntfn_id, badge);
+            true
+        }
+        _ => false,
+    }
 }

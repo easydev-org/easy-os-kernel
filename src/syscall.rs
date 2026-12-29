@@ -85,6 +85,9 @@ pub fn fastpath_try(tid: usize) -> bool {
     } else if scno == SYS_REPLY_RECV {
         let reply_cptr = t.regs[regs::REPLY_REG];
         sched::fastpath_reply_recv(tid, cptr, info, reply_cptr)
+    } else if scno == SYS_SEND {
+        // seL4 CONFIG_SIGNAL_FASTPATH: SysSend to a Notification.
+        sched::fastpath_signal(tid, cptr)
     } else {
         false
     }

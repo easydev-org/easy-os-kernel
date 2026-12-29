@@ -128,6 +128,14 @@ child Untyped only. When Retaping a device untyped into an ASIDPool the
 untyped is marked full.
 
 ### Endpoint / Notification
+
+- `SysSend` on a Notification cap takes the seL4 `CONFIG_SIGNAL_FASTPATH`
+  fastpath (`sched::fastpath_signal`) for the two non-blocking cases: Active
+  (badge OR into the pending identifier) and Idle with no bound TCB (set
+  Active). Both leave the caller's scheduling state untouched, matching seL4
+  `fastpath_signal` -> `restore_user_context()`; the woken-thread cases
+  (Idle with a bound TCB blocked on receive, Waiting) fall back to the slow
+  path (`object::notify_signal`), which keeps seL4 `sendSignal` semantics.
 Endpoint caps implement Send/Recv/Call/Reply via the syscalls above and can
 be invoked to CancelBadgedSends (through CNode). Notification caps are
 signalled/wait via Send/Recv/Wait; `SchedContext_Bind` can bind an SC to a

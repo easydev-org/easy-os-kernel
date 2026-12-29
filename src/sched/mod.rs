@@ -1960,6 +1960,19 @@ pub fn kill_task(tid: usize) -> bool {
     true
 }
 
+/// seL4 `isCurDomainExpired`: with the default single-entry domain schedule
+/// (`dsched[0] = dschedule_make(0, DSCHED_MAX_DURATION)`) the domain never
+/// expires. Conservative check: true if a multi-entry schedule is configured
+/// or the current core's domain time is zero (so the signal fastpath falls
+/// back to the slow path where the scheduler can switch domains).
+#[inline]
+pub(crate) fn domain_expired() -> bool {
+    let c = crate::smp::this_cpu() & (MAX_CORES - 1);
+    if unsafe { *DOMAIN_TIME[c].get() } == 0 { return true; }
+    // A configured multi-entry domain schedule may expire between ticks.
+    unsafe { !dsched_is_end_marker((*DOMAIN_SCHEDULE.get())[1]) }
+}
+
 /// seL4 `refill_unblock_check`: called when a thread bound to a sporadic SC
 /// becomes runnable (e.g. Resume or IPC wake), advancing the SC head refill to
 /// now and merging overlapping replenishments.

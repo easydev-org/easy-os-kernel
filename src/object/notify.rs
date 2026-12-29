@@ -44,6 +44,32 @@ pub fn notify_signal(id: u64, badge: u64) -> bool {
     }
 }
 
+/// Fastpath view of a notification (called with NOTIFY_LOCK held):
+/// `(state, bound_tcb)`.
+#[inline(always)]
+pub(crate) fn fastpath_ntfn_snapshot(id: u64) -> Option<(u8, i32)> {
+    let e = entry(id)?;
+    if e.ty != ObjType::Notification { return None; }
+    let st = ntfn_state_mut(e);
+    Some((st.state, st.bound_tcb))
+}
+
+/// Fastpath Active case: OR the badge into the pending identifier.
+#[inline(always)]
+pub(crate) fn fastpath_ntfn_or_active(id: u64, badge: u64) {
+    if let Some(e) = entry(id) { ntfn_state_mut(e).badge |= badge; }
+}
+
+/// Fastpath Idle case: publish the badge as active.
+#[inline(always)]
+pub(crate) fn fastpath_ntfn_set_active(id: u64, badge: u64) {
+    if let Some(e) = entry(id) {
+        let st = ntfn_state_mut(e);
+        st.state = NTFN_ACTIVE;
+        st.badge = badge;
+    }
+}
+
 /// Wake the bound TCB if it is blocked on receive (seL4 sendSignal idle case).
 pub fn notification_bound_take(id: u64) -> Option<(i32, u64)> {
     let _l = NOTIFY_LOCK.lock();

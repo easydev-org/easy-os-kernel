@@ -50,6 +50,21 @@ pub extern "C" fn notif_waiter(_arg: u64) -> ! {
     }
 }
 
+// Thread bound to a notification: blocks in Recv on an endpoint; a signal on
+// the bound notification cancels the receive and wakes it with the badge.
+static mut BOUND_BADGE: u64 = 0;
+static mut BOUND_DONE: u64 = 0;
+static mut BOUND_EP_SLOT: u64 = 0;
+#[no_mangle]
+pub extern "C" fn bound_recv_waiter(_arg: u64) -> ! {
+    unsafe {
+        let _tag = recv_msg(core::ptr::read_volatile(&raw const BOUND_EP_SLOT));
+        core::ptr::write_volatile(&raw mut BOUND_BADGE, LAST_CAP);
+        core::ptr::write_volatile(&raw mut BOUND_DONE, 1);
+        loop { sys_yield(); }
+    }
+}
+
 pub(crate) unsafe fn run() {
     // 1) Endpoint creation and Call/ReplyRecv round-trip.
     let ep = make_endpoint();
@@ -123,6 +138,54 @@ pub(crate) unsafe fn run() {
     // Stop the priority-255 waiter loop so later tests that temporarily lower
     // the root task's priority cannot be starved on slow TCG architectures.
     let _ = thread_suspend(tw);
+
+    // 4a) fastpath_signal Active case: signalling an idle notification makes it
+    // active; a second signal while active ORs the badges; Wait consumes the
+    // combined badge and returns the notification to idle.
+    let nf3 = make_notification();
+    check(!is_err(nf3), "ipc_ntfn3_create");
+    let nf3a = cap_mint(nf3, R_SEND, 0x11);
+    check(!is_err(nf3a), "ipc_ntfn3_badge_a");
+    let nf3b = cap_mint(nf3, R_SEND, 0x22);
+    check(!is_err(nf3b), "ipc_ntfn3_badge_b");
+    let _ = send_msg(nf3a, 0, &[], &[]);
+    let _ = send_msg(nf3b, 0, &[], &[]);
+    let _tag3 = recv_msg(nf3);
+    check(LAST_CAP == 0x33, "ipc_ntfn_active_badge_or");
+    // Back to idle after the wait: another signal delivers a fresh badge.
+    let _ = send_msg(nf3a, 0, &[], &[]);
+    let _tag4 = recv_msg(nf3);
+    check(LAST_CAP == 0x11, "ipc_ntfn_idle_after_wait");
+
+    // 4a') Notification Idle + bound TCB blocked on an endpoint receive:
+    // sending to the notification cancels the receive and wakes the TCB with
+    // the send cap's badge (seL4 sendSignal idle bound-TCB case).
+    {
+        let epb = make_endpoint();
+        check(!is_err(epb), "ipc_bound_ep_create");
+        let ep_slot = free_slot_from(330);
+        let r = invoke_caps(SELF_CNODE, INV_CNODEMINT, &[ep_slot, ROOT_DEPTH, epb, ROOT_DEPTH, ALL_RIGHTS, 0], &[SELF_CNODE]);
+        check(r == 0, "ipc_bound_ep_mint");
+        mark_slot(ep_slot);
+        core::ptr::write_volatile(&raw mut BOUND_EP_SLOT, ep_slot);
+        let nfb2 = make_notification();
+        check(!is_err(nfb2), "ipc_bound_ntfn_create");
+        let tb = new_thread(bound_recv_waiter as *const () as usize as u64);
+        check(!is_err(tb), "ipc_bound_tcb_create");
+        let r = invoke_caps(tb, INV_TCBBINDNOTIFICATION, &[], &[nfb2]);
+        check(r == 0, "ipc_bound_tcb_bind_ntfn");
+        check(thread_resume(tb) == 0, "ipc_bound_tcb_resume");
+        for _ in 0..20 { sys_yield(); }
+        check(core::ptr::read_volatile(&raw const BOUND_DONE) == 0, "ipc_bound_tcb_blocked");
+        let nfb2b = cap_mint(nfb2, R_SEND, 0xB0B);
+        check(!is_err(nfb2b), "ipc_bound_ntfn_badge");
+        let _ = send_msg(nfb2b, 0, &[], &[]);
+        for _ in 0..50 { sys_yield(); }
+        check(core::ptr::read_volatile(&raw const BOUND_DONE) == 1
+              && core::ptr::read_volatile(&raw const BOUND_BADGE) == 0xB0B,
+              "ipc_bound_tcb_woken_with_badge");
+        let _ = thread_suspend(tb);
+    }
 
     // 4b) TCB_Resume on a thread blocked on receive cancels the IPC and makes
     // it runnable again (seL4 restart()).

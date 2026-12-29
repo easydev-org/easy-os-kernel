@@ -36,6 +36,15 @@ costs side by side:
   `seL4_Call` / `seL4_ReplyRecv` means for `bench/sel4/` (non-MCS) and
   `bench/sel4mcs/` (`KernelIsMCS=ON`, same sel4bench sources — semantically
   the equivalent reference for easyos, which is MCS).
+- **easyos notification signal (`ntfn-signal`):** `MCBENCH ntfn-signal
+  send_cycles=...` is a single-thread `SysSend` loop on a notification cap
+  (first Send Idle->Active, the rest the Active badge-OR path; seL4
+  `CONFIG_SIGNAL_FASTPATH` `fastpath_signal`). UP kernel, 1 vCPU, pinned
+  `0,2,4,6`: ~200-215 cycles/Send with the fastpath vs ~406 cycles/Send
+  without it (generic invocation decoder slow path). seL4-MCS sel4bench
+  `seL4_Send` (same_vspace=False) is ~5021 cycles, but that row measures a
+  different operation (Send to an Endpoint, `SIGNAL_FASTPATH` off in the
+  upstream image) and is not directly comparable.
 - **easyos same-vspace vs cross-vspace:** `ktest --cfg mcbench` prints two
   sel4bench-caliber rows: `MCBENCH sel4bench` (client and server share the
   monitor's VSpace, `same_vspace=True`) and `MCBENCH sel4bench-cross` (the
