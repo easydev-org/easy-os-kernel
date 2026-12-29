@@ -151,7 +151,7 @@ for r in $(seq 1 "$ROUNDS"); do
           -global virtio-mmio.force-legacy=false \
           -initrd build/mcbench-x86_64.elf -kernel build/kernel-up.elf 2>/dev/null \
         | tr -d '\r' | grep -aE 'MCBENCH sel4bench' || true)
-  sline=$(printf '%s\n' "$uout" | grep -a 'MCBENCH sel4bench' | head -1)
+  sline=$(printf '%s\n' "$uout" | grep -a 'MCBENCH sel4bench ' | head -1)
   if [ -n "$sline" ]; then
     say "  round $r: $sline"
     c=$(printf '%s\n' "$sline" | grep -aoE 'call_rt=[0-9]+' | cut -d= -f2)
@@ -159,16 +159,29 @@ for r in $(seq 1 "$ROUNDS"); do
     [ -n "$c" ] && EO_ALL[call]="${EO_ALL[call]:-} $c"
     [ -n "$rr" ] && EO_ALL[rr]="${EO_ALL[rr]:-} $rr"
   fi
+  # Cross-VSpace pair (seL4 same_vspace=False): client and server in two
+  # different VSpaces (two page-table roots, CR3/PCID switch per IPC).
+  cline=$(printf '%s\n' "$uout" | grep -a 'MCBENCH sel4bench-cross' | head -1)
+  if [ -n "$cline" ]; then
+    say "  round $r: $cline"
+    cc=$(printf '%s\n' "$cline" | grep -aoE 'call_rt=[0-9]+' | cut -d= -f2)
+    crr=$(printf '%s\n' "$cline" | grep -aoE 'rr_rt=[0-9]+' | cut -d= -f2)
+    [ -n "$cc" ] && EO_ALL[callx]="${EO_ALL[callx]:-} $cc"
+    [ -n "$crr" ] && EO_ALL[rrx]="${EO_ALL[rrx]:-} $crr"
+  fi
 done
 EO_MED1=$(median ${EO_ALL[1]:-})
 EO_MED2=$(median ${EO_ALL[2]:-})
 EO_MED3=$(median ${EO_ALL[3]:-})
 EO_CALL=$(median ${EO_ALL[call]:-})
 EO_RR=$(median ${EO_ALL[rr]:-})
+EO_CALLX=$(median ${EO_ALL[callx]:-})
+EO_RRX=$(median ${EO_ALL[rrx]:-})
 say "  easyos median: 1 pair=$EO_MED1  2 pairs=$EO_MED2  3 pairs=$EO_MED3 cycles/op"
-say "  easyos sel4bench-caliber: call_rt=$EO_CALL rr_rt=$EO_RR cycles/op"
+say "  easyos sel4bench-caliber: call_rt=$EO_CALL rr_rt=$EO_RR cycles/op (same vspace)"
+say "  easyos sel4bench-caliber: cross call_rt=$EO_CALLX rr_rt=$EO_RRX cycles/op (different vspaces)"
 bench_line "easyos pairs1=${EO_MED1} pairs2=${EO_MED2} pairs3=${EO_MED3} units=cycles/op"
-bench_line "easyos single call_rt=${EO_CALL} rr_rt=${EO_RR} units=cycles/op"
+bench_line "easyos single call_rt=${EO_CALL} rr_rt=${EO_RR} cross_call_rt=${EO_CALLX} cross_rr_rt=${EO_RRX} units=cycles/op"
 
 # ---- 3b. seL4 SMP (big lock, patched TSC benchmark) ------------------------
 say ""

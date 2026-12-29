@@ -36,6 +36,13 @@ costs side by side:
   `seL4_Call` / `seL4_ReplyRecv` means for `bench/sel4/` (non-MCS) and
   `bench/sel4mcs/` (`KernelIsMCS=ON`, same sel4bench sources — semantically
   the equivalent reference for easyos, which is MCS).
+- **easyos same-vspace vs cross-vspace:** `ktest --cfg mcbench` prints two
+  sel4bench-caliber rows: `MCBENCH sel4bench` (client and server share the
+  monitor's VSpace, `same_vspace=True`) and `MCBENCH sel4bench-cross` (the
+  client runs in its own VSpace with the same image frames + clock page
+  mapped, `same_vspace=False`). The cross row is the like-for-like comparison
+  against seL4's `Same vspace? = False` rows: both sides switch CR3 with PCID
+  per IPC (no TLB flush).
 - **seL4-SMP / easyos (per-pair cycles/op):** N independent `Call`+`ReplyRecv`
   pairs, pair k pinned to AP core k+1, BSP (core 0) as monitor. One op is one
   full Call+ReplyRecv round-trip, measured in host TSC cycles. Both sides use

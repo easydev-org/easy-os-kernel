@@ -26,6 +26,10 @@ static mut MCB_NOP_CYCLES: u64 = 0;
 /// here after its final call so the monitor can block instead of spinning on
 /// the same single core.
 static mut MCB_DONE_EP: u64 = 0;
+/// 1 when the kernel is a UP build (BI_NUM_NODES == 1). Stored in a static so
+/// a client thread running in a different VSpace (no BootInfo page mapped)
+/// can read it from the shared image page.
+static mut MCB_UP_MODE: u64 = 0;
 
 // ---- sel4bench-caliber one-way IPC halves --------------------------------
 // Exact same pairing as sel4bench apps/ipc/src/main.c + libsel4benchsupport:
@@ -127,7 +131,7 @@ pub extern "C" fn mcbench_single_cli(_arg: u64) -> ! {
         mcb_call(ep);
         // UP (single core): wake the monitor, which is blocked in Wait on
         // MCB_DONE_EP instead of competing with the pair via sys_yield.
-        if bi(BI_NUM_NODES) == 1 {
+        if core::ptr::read_volatile(&raw const MCB_UP_MODE) != 0 {
             let dep = core::ptr::read_volatile(&raw const MCB_DONE_EP);
             let _ = syscall_raw(SYS_SEND, dep, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
         }
@@ -228,19 +232,29 @@ mcb_threads!(mcbench_srv2, mcbench_cli2, 2);
 
 /// Create a thread (TCB+SC+IPC buffer), bind it to a round-robin SC on `core`.
 /// `slot` selects the stack and IPC-buffer VA (0..7, one per live thread).
+/// Uses the caller's VSpace (same-vspace pairs, as before).
 unsafe fn make_pinned_thread(entry: u64, core: u64, slot: usize) -> u64 {
+    make_pinned_thread_in(entry, core, slot, SELF_VSPACE, None)
+}
+
+/// Same as `make_pinned_thread`, but the thread runs in `vspace` (a root cap
+/// from `make_vspace()`). The IPC buffer Frame is mapped into that VSpace at
+/// `buf_va`; `ipb` is the Frame cap (needed so the TCB's embedded tcbBuffer
+/// slot can hold it). For the same-vspace case pass `SELF_VSPACE` and `None`.
+unsafe fn make_pinned_thread_in(entry: u64, core: u64, slot: usize,
+                                vspace: u64, ipb_in: Option<u64>) -> u64 {
     let ut = boot_untyped();
     let tcb = retype(ut, OT_TCB, 0, 1);
     if is_err(tcb) { return tcb; }
     let sc = retype(ut, OT_SCHED_CONTEXT, 7, 1);
     if is_err(sc) { return sc; }
-    let ipb = make_frame();
+    let ipb = match ipb_in { Some(f) => f, None => make_frame() };
     if is_err(ipb) { return ipb; }
     let buf_va = IPC_BUF_VA + ((slot as u64) + 1) * 0x1000;
-    let r = map_frame(SELF_VSPACE, ipb, buf_va, R_READWRITE, 0);
+    let r = map_frame(vspace, ipb, buf_va, R_READWRITE, 0);
     if is_err(r) { return r; }
     let r = invoke_caps(tcb, INV_TCBCONFIGURE,
-        &[0, 0, buf_va], &[SELF_CNODE, SELF_VSPACE, ipb]);
+        &[0, 0, buf_va], &[SELF_CNODE, vspace, ipb]);
     if is_err(r) { return r; }
     let r = invoke_caps(tcb, INV_TCBSETSCHEDPARAMS, &[255, 255], &[SELF_TCB, sc, 0]);
     if is_err(r) { return r; }
@@ -277,6 +291,7 @@ unsafe fn calibrate_hz() -> u64 {
 
 pub(crate) unsafe fn run() {
     put_str("MCBENCH_BEGIN\n");
+    MCB_UP_MODE = if bi(BI_NUM_NODES) == 1 { 1 } else { 0 };
     let hz = calibrate_hz();
     put_str("MCBENCH cpus="); put_dec(bi(BI_NUM_NODES));
     put_str(" ctr_hz="); put_dec(hz);
@@ -472,6 +487,116 @@ pub(crate) unsafe fn run() {
                 }
                 let _ = thread_suspend(s);
                 let _ = thread_suspend(c);
+            }
+        }
+    }
+    // ---- sel4bench-caliber cross-VSpace pair (same_vspace=False) ----------
+    // seL4 sel4bench measures the same Call/ReplyRecv pair with client and
+    // server in different VSpaces (two page-table roots, CR3 switch per IPC
+    // with PCID). easyos: give the client its own VSpace with the same image
+    // mappings (the root task's image frames are exposed in BootInfo
+    // userImageFrames) plus the IPC buffer and clock pages; the server stays
+    // in the monitor's VSpace. Uses the single-core path (UP kernel) so the
+    // numbers are comparable to the seL4-MCS single-core rows.
+    {
+        let ep = make_endpoint();
+        let rep = retype(boot_untyped(), OT_REPLY, 5, 1);
+        let dep = make_endpoint();
+        if !is_err(ep) && !is_err(rep) && !is_err(dep) {
+            MCB_EP[0] = ep;
+            MCB_REPLY[0] = rep;
+            MCB_DONE_EP = dep;
+            MCB_S_READY = 0; MCB_S_GO = 0;
+            MCB_S_DONE[0] = 0; MCB_S_DONE[1] = 0;
+            MCB_S_NOP_SUM = 0;
+            // The client runs in its own VSpace: build one and map the image
+            // frames (BootInfo userImageFrames, one Frame cap per page) at the
+            // same VAs they occupy in the root task, plus the shared clock
+            // page. The server stays in SELF_VSPACE.
+            let vs_cli = make_vspace();
+            let mut vs_ok = !is_err(vs_cli);
+
+            if vs_ok {
+                let (uif_s, uif_e) = (bi(BI_USER_IMAGE_FRAMES), bi(BI_USER_IMAGE_FRAMES + 1));
+                // The image VA base is the ELF link address (0x80_0000_0000 on
+                // x86_64, 0x20_0000_0000 on riscv64). Map each image frame at
+                // the VA of its page; the kernel exposes the caps in order.
+                #[cfg(target_arch = "x86_64")]
+                let img_base: u64 = 0x80_0000_0000;
+                #[cfg(target_arch = "aarch64")]
+                let img_base: u64 = 0x80_0000_0000;
+                #[cfg(target_arch = "riscv64")]
+                let img_base: u64 = 0x20_0000_0000;
+                let n = (uif_e - uif_s).min(4096);
+                for p in 0..n {
+                    let f = uif_s + p;
+                    let r = map_frame(vs_cli, f, img_base + p * 0x1000, R_READWRITE, 0);
+                    if r != 0 { vs_ok = false; break; }
+                }
+                // Clock page (read-only) at CLOCK_VA, like every VSpace.
+                if vs_ok {
+                    let clock_f = make_frame();
+                    if !is_err(clock_f) {
+                        let r = map_frame(vs_cli, clock_f, arch::CLOCK_VA, R_READ, 0);
+                        if r != 0 { vs_ok = false; }
+                    } else { vs_ok = false; }
+                }
+            }
+            if vs_ok {
+                // Server in the monitor VSpace, client in its own VSpace.
+                let s = make_pinned_thread(mcbench_single_srv as *const () as usize as u64, single_core, 6);
+                let ipb_c = make_frame();
+                let c = if !is_err(ipb_c) {
+                    make_pinned_thread_in(mcbench_single_cli as *const () as usize as u64, single_core, 7, vs_cli, Some(ipb_c))
+                } else { ipb_c };
+                if !is_err(s) && !is_err(c) {
+                    let _ = invoke_caps(s, INV_TCBSETFLAGS, &[0, TCB_FLAG_FPU_DISABLED], &[]);
+                    let _ = thread_resume(s);
+                    let _ = thread_resume(c);
+                    let t0 = arch_counter();
+                    while core::ptr::read_volatile(&raw const MCB_S_READY) == 0
+                        && arch_counter().wrapping_sub(t0) < MON_TIMEOUT
+                    { sys_yield(); core::hint::spin_loop(); }
+                    let _ = invoke_caps(s, INV_TCBSETSCHEDPARAMS, &[255, 255], &[SELF_TCB, CAP_NULL, 0]);
+                    MCB_S_GO = 1;
+                    if bi(BI_NUM_NODES) == 1 {
+                        let _ = recv_msg(dep);
+                    } else {
+                        let t0 = arch_counter();
+                        while (core::ptr::read_volatile(&raw const MCB_S_DONE[0]) == 0
+                            || core::ptr::read_volatile(&raw const MCB_S_DONE[1]) == 0)
+                            && arch_counter().wrapping_sub(t0) < MON_TIMEOUT
+                        { sys_yield(); core::hint::spin_loop(); }
+                    }
+                    if core::ptr::read_volatile(&raw const MCB_S_DONE[0]) != 0
+                        && core::ptr::read_volatile(&raw const MCB_S_DONE[1]) != 0
+                    {
+                        let mut call_rt = 0u64;
+                        let mut rr_rt = 0u64;
+                        for k in 0..SAMPLE_N {
+                            let cs = core::ptr::read_volatile(&raw const MCB_S_C_START[k]);
+                            let ce = core::ptr::read_volatile(&raw const MCB_S_C_END[k]);
+                            let rs = core::ptr::read_volatile(&raw const MCB_S_R_START[k]);
+                            let re = core::ptr::read_volatile(&raw const MCB_S_R_END[k]);
+                            call_rt = call_rt.wrapping_add(ce.wrapping_sub(cs));
+                            rr_rt = rr_rt.wrapping_add(re.wrapping_sub(rs));
+                        }
+                        let n = SAMPLE_N as u64;
+                        let nop = core::ptr::read_volatile(&raw const MCB_S_NOP_SUM) / n;
+                        let crt = (call_rt / n).saturating_sub(nop);
+                        let rrt = (rr_rt / n).saturating_sub(nop);
+                        put_str("MCBENCH sel4bench-cross call_rt="); put_dec(crt);
+                        put_str(" rr_rt="); put_dec(rrt);
+                        put_str(" overhead="); put_dec(nop);
+                        put_str("\n");
+                    } else {
+                        put_str("MCBENCH sel4bench-cross timeout\n");
+                    }
+                    let _ = thread_suspend(s);
+                    let _ = thread_suspend(c);
+                }
+            } else {
+                put_str("MCBENCH sel4bench-cross setupfail\n");
             }
         }
     }
