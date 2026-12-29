@@ -45,13 +45,33 @@ pub fn notify_signal(id: u64, badge: u64) -> bool {
 }
 
 /// Fastpath view of a notification (called with NOTIFY_LOCK held):
-/// `(state, bound_tcb)`.
+/// `(state, bound_tcb, wait-queue head tid (0 if empty))`.
 #[inline(always)]
-pub(crate) fn fastpath_ntfn_snapshot(id: u64) -> Option<(u8, i32)> {
+pub(crate) fn fastpath_ntfn_snapshot(id: u64) -> Option<(u8, i32, usize)> {
     let e = entry(id)?;
     if e.ty != ObjType::Notification { return None; }
     let st = ntfn_state_mut(e);
-    Some((st.state, st.bound_tcb))
+    let head = match st.q.head() { 0 => 0usize, h => (h - 1) as usize };
+    Some((st.state, st.bound_tcb, head))
+}
+
+/// Fastpath Waiting case: remove the head waiter `tid` from the notification
+/// queue. Returns true when the queue became empty (caller sets Idle).
+#[inline(always)]
+pub(crate) fn fastpath_ntfn_pop_head(id: u64, tid: usize) -> bool {
+    match entry(id) {
+        Some(e) => {
+            let st = ntfn_state_mut(e);
+            st.q.remove(tid);
+            st.q.head() == 0
+        }
+        None => false,
+    }
+}
+
+#[inline(always)]
+pub(crate) fn fastpath_ntfn_set_idle(id: u64) {
+    if let Some(e) = entry(id) { ntfn_state_mut(e).state = NTFN_IDLE; }
 }
 
 /// Fastpath Active case: OR the badge into the pending identifier.

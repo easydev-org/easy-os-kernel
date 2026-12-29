@@ -240,15 +240,41 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
 
 
 /// seL4 `fastpath_signal` (CONFIG_SIGNAL_FASTPATH): `SysSend` to a
-/// Notification cap in the common non-blocking cases. Mirrors the notification
-/// state transitions of seL4 `sendSignal` (src/object/notification.c):
-///   * Active: OR the badge into the pending identifier, return to the
-///     current thread (`restore_user_context`, no scheduling change);
-///   * Idle without a bound TCB: publish the badge as active.
-/// All cases that would wake a thread (Idle with a bound TCB, Waiting) and all
-/// precondition failures fall back to the slow path unchanged.
+/// Notification cap in the common cases. Mirrors `src/fastpath/fastpath.c`:
+///   * Active: OR the badge into the pending identifier and return to the
+///     current thread (no scheduling change);
+///   * Idle: no bound TCB -> mark active; bound TCB blocked on a receive ->
+///     cancel its receive, transfer the badge and make it runnable;
+///   * Waiting: dequeue the head waiter, transfer the badge, make it runnable.
+/// The thread that continues running is still `tid` (seL4 `restore_user_context`
+/// does not switch to `dest`; the woken thread is only enqueued). Returns false
+/// (no state modified) when the slow path must run: pending fault, non-Notification
+/// cap, missing send right, expired domain, bound TCB not blocked on receive, no
+/// schedulable SC (donation / refill-ready cases), cross-core / cross-domain or a
+/// higher-priority target, or a bound-receive with a pending reply object.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 pub(crate) fn fastpath_signal(tid: usize, cptr: u64) -> bool {
+    if !fastpath_signal_pre(tid, cptr) { return false; }
+    // Point of no return succeeded: seL4 returns to the current thread
+    // directly (restore_user_context), which on x86 is fastpath_restore.
+    super::fastpath_restore(tid)
+}
+
+/// Non-x86: the arch trap-return path (`finish_user_trap`) returns to the
+/// current thread when no reschedule is requested (fastpath_signal never sets
+/// RESCHED_REQ), so handling the signal is enough.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+pub(crate) fn fastpath_signal(tid: usize, cptr: u64) -> bool {
+    fastpath_signal_pre(tid, cptr)
+}
+
+/// Shared precondition + state transition for `fastpath_signal`. Returns true
+/// when the signal was handled (the caller must return to user mode without
+/// entering the slow path).
+#[inline]
+pub(crate) fn fastpath_signal_pre(tid: usize, cptr: u64) -> bool {
     let tbase = tasks_base();
     let cur = unsafe { task_at(tbase, tid) };
     if cur.fault.ty != FAULT_NULL { return false; }
@@ -260,22 +286,112 @@ pub(crate) fn fastpath_signal(tid: usize, cptr: u64) -> bool {
     if !cap.can_send() { return false; }
     let ntfn_id = cap.notification_ptr();
     if ntfn_id == 0 { return false; }
-    // seL4 isCurDomainExpired.
+    // seL4 isCurDomainExpired: default single-entry domain schedule never expires.
     if crate::sched::domain_expired() { return false; }
     let badge = cap.badge();
+
+    // seL4 runs the fastpath under the big kernel lock; easyos uses the per-core
+    // scheduler lock for the task/run-queue state and NOTIFY_LOCK for the
+    // notification object (same order as `notify_signal`).
     let _nl = crate::object::NOTIFY_LOCK.lock();
-    let (state, bound) = match crate::object::fastpath_ntfn_snapshot(ntfn_id) {
+    // Snapshot the notification (held under NOTIFY_LOCK).
+    let (state, bound, head) = match crate::object::fastpath_ntfn_snapshot(ntfn_id) {
         Some(v) => v,
         None => return false,
     };
     match state {
         crate::object::NTFN_ACTIVE => {
             crate::object::fastpath_ntfn_or_active(ntfn_id, badge);
-            true
+            return true;
         }
-        crate::object::NTFN_IDLE if bound < 0 => {
-            crate::object::fastpath_ntfn_set_active(ntfn_id, badge);
-            true
+        crate::object::NTFN_IDLE => {
+            if bound < 0 {
+                crate::object::fastpath_ntfn_set_active(ntfn_id, badge);
+                return true;
+            }
+            // A bound TCB that is not blocked on a receive: seL4 marks the
+            // notification active without waking it. easyos keeps that path
+            // in the slow path (notification_wake_bound handles a TCB blocked
+            // on its own bound notification too).
+            let dest = bound as usize;
+            if !valid_tid(dest) { return false; }
+            let dt = unsafe { task_at(tbase, dest) };
+            if !(dt.state == ST_BLOCKED && dt.blk_kind == BLK_RECV) { return false; }
+            // Wake the bound TCB blocked on receive (seL4 sendSignal Idle +
+            // cancelIPC_fp). Same checks as the slow notification_wake_bound.
+            if dt.fault.ty != FAULT_NULL { return false; }
+            if dt.domain != cur.domain { return false; }
+            if dt.pref_cpu as usize != core { return false; }
+            if dt.pending_reply_obj != 0 { return false; } // slow path unlinks it
+            if dt.queued_recv_ep == 0 { return false; }
+            if dt.bound_ntfn != ntfn_id { return false; }
+            let sc_id = dt.sc_obj;
+            if sc_id == 0 || dt.sc_ptr.is_null() || !crate::object::sc_live(sc_id) { return false; }
+            if crate::object::sc_core(sc_id) as usize != core { return false; }
+            if !crate::object::sc_thread_pickable(sc_id, crate::clock::now()) { return false; }
+            if dt.prio > cur.prio { return false; }
+            // ---- point of no return ----
+            let _sl = crate::sync::sched_lock_nosave();
+            let rt = unsafe { task_mut_at(tbase, dest) };
+            crate::sched::dequeue_from_eps(dest);
+            rt.blk_kind = BLK_NONE;
+            rt.blk_obj = 0;
+            rt.last_badge = badge;
+            regs::set(&mut rt.regs, regs::BADGE_REG, badge);
+            rt.state = ST_RUNNABLE;
+            let sp = rt.sc_period();
+            let sc_cur = cur.sc_obj;
+            if sp != 0 && sc_id != sc_cur {
+                crate::object::sc_refill_unblock(sc_id, crate::clock::now());
+            }
+            // seL4: cur->tcbPriority > dest->tcbPriority -> SCHED_ENQUEUE
+            // (prepend), else SCHED_APPEND (tail).
+            if cur.prio > dt.prio {
+                crate::sched::rq_push_locked(core, dest);
+            } else {
+                crate::sched::rq_append_locked(core, dest);
+            }
+            return true;
+        }
+        crate::object::NTFN_WAITING => {
+            let dest = head;
+            if !valid_tid(dest) || dest == tid { return false; }
+            let dt = unsafe { task_at(tbase, dest) };
+            if !(dt.state == ST_BLOCKED && dt.blk_kind == BLK_NOTIFY && dt.blk_obj == ntfn_id) { return false; }
+            if dt.fault.ty != FAULT_NULL { return false; }
+            if dt.domain != cur.domain { return false; }
+            if dt.pref_cpu as usize != core { return false; }
+            // SC: bound SC, or one donated from the notification (slow path).
+            let sc_id = dt.sc_obj;
+            if sc_id == 0 || dt.sc_ptr.is_null() || !crate::object::sc_live(sc_id) {
+                return false;
+            }
+            if crate::object::sc_core(sc_id) as usize != core { return false; }
+            if !crate::object::sc_thread_pickable(sc_id, crate::clock::now()) { return false; }
+            if dt.prio > cur.prio { return false; }
+            // ---- point of no return ----
+            let _sl = crate::sync::sched_lock_nosave();
+            let empty = crate::object::fastpath_ntfn_pop_head(ntfn_id, dest);
+            let rt = unsafe { task_mut_at(tbase, dest) };
+            rt.blk_kind = BLK_NONE;
+            rt.blk_obj = 0;
+            rt.last_badge = badge;
+            regs::set(&mut rt.regs, regs::BADGE_REG, badge);
+            rt.state = ST_RUNNABLE;
+            let sp = rt.sc_period();
+            let sc_cur = cur.sc_obj;
+            if sp != 0 && sc_id != sc_cur {
+                crate::object::sc_refill_unblock(sc_id, crate::clock::now());
+            }
+            if cur.prio > dt.prio {
+                crate::sched::rq_push_locked(core, dest);
+            } else {
+                crate::sched::rq_append_locked(core, dest);
+            }
+            if empty {
+                crate::object::fastpath_ntfn_set_idle(ntfn_id);
+            }
+            return true;
         }
         _ => false,
     }
