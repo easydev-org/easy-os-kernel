@@ -1129,36 +1129,20 @@ fn asid_pool_for_asid(asid: u64) -> Option<&'static mut [u64; crate::object::ASI
     crate::object::asid_pool_array_at(pool_id)
 }
 
-/// Record the type/root of the mapping assigned to `asid` (seL4 setASIDMap).
-pub fn asid_map_set(asid: u64, ty: u8) {
+/// Record the type/root of the mapping assigned to `asid` (seL4
+/// `performASIDPoolInvocation`: the caller already holds the VSpace/EPT root
+/// page from the capability, so no object-list scan is needed).
+pub fn asid_map_set(asid: u64, ty: u8, root: u64) {
     let slot = (asid & ((1u64 << crate::abi::ASID_POOL_INDEX_BITS) - 1)) as usize;
     let pool_id = asid_pool_at_base(asid >> crate::abi::ASID_POOL_INDEX_BITS);
     if pool_id == 0 { return; }
-    let root = if crate::object::asid_pool_is_live(pool_id) {
-        // Find the object whose ASID equals `asid` to store its root page.
-        let mut r = 0u64;
-        for k in crate::object::live_entry_addrs() {
-            let ek = &(*objs())[k];
-            if !ek.live { continue; }
-            if ty == ASID_MAP_VSPACE && ek.ty == ObjType::VSpace
-                && crate::object::vspace::root_meta_get(ek.frame, crate::object::vspace::VS_META_ASID) == asid
-            {
-                r = ek.frame; break;
-            }
-            if ty == ASID_MAP_EPT && ek.ty == ObjType::EptPml4
-                && crate::object::vspace::root_meta_get(ek.frame, crate::object::vspace::VS_META_ASID) == asid
-            {
-                r = ek.frame; break;
-            }
+    if let Some(arr) = crate::object::asid_pool_array_at(pool_id) {
+        if slot < arr.len() {
+            arr[slot] = ASID_MAP_OCCUPIED
+                | ((ty as u64 & 0x3) << ASID_MAP_TYPE_SHIFT)
+                | (root & 0x0000_ffff_ffff_ffff);
         }
-        if let Some(arr) = crate::object::asid_pool_array_at(pool_id) {
-            if slot < arr.len() {
-                arr[slot] = ASID_MAP_OCCUPIED | ((ty as u64 & 0x3) << ASID_MAP_TYPE_SHIFT) | (r & 0x0000_ffff_ffff_ffff);
-            }
-        }
-        r
-    } else { 0 };
-    let _ = root;
+    }
 }
 
 /// seL4 findMapForASID: return `(type, root)` for an ASID's mapping. The ASID

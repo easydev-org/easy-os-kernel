@@ -14,22 +14,40 @@ use crate::sched;
 pub fn cnode_table(tid: usize, cnode_id: u64) -> Option<&'static mut CapTable> {
     if cnode_id == 0 {
         Some(sched::task_caps_mut(tid))
-    } else if let Some(t) = crate::object::cnode_table(cnode_id) {
-        Some(t)
     } else {
-        // A TCB object base addresses its embedded `cte_t[16]` array
-        // (seL4 `TCB_PTR_CTE_PTR`): the TCB slots are first-class MDB CTEs.
-        crate::object::tcb_cte_lookup(cnode_id)
+        // Fast path: the calling task's own CSpace root. seL4 resolves the
+        // root CNode through the capability/CTE pointer directly; easyos
+        // caches the CapTable pointer in the Task (validated against the
+        // CNode base so a destroyed/reused CNode can never alias).
+        let t = sched::task_ref(tid);
+        if cnode_id == t.cspace && !t.cnode_tbl.is_null() {
+            let tbl = unsafe { &mut *t.cnode_tbl };
+            if tbl.base() == cnode_id { return Some(tbl); }
+        }
+        if let Some(t) = crate::object::cnode_table(cnode_id) {
+            Some(t)
+        } else {
+            // A TCB object base addresses its embedded `cte_t[16]` array
+            // (seL4 `TCB_PTR_CTE_PTR`): the TCB slots are first-class MDB CTEs.
+            crate::object::tcb_cte_lookup(cnode_id)
+        }
     }
 }
 
 pub fn cnode_table_ref(tid: usize, cnode_id: u64) -> Option<&'static CapTable> {
     if cnode_id == 0 {
         Some(sched::task_caps(tid))
-    } else if let Some(t) = crate::object::cnode_table(cnode_id) {
-        Some(&*t)
     } else {
-        crate::object::tcb_cte_lookup(cnode_id).map(|t| &*t)
+        let t = sched::task_ref(tid);
+        if cnode_id == t.cspace && !t.cnode_tbl.is_null() {
+            let tbl = unsafe { &*t.cnode_tbl };
+            if tbl.base() == cnode_id { return Some(tbl); }
+        }
+        if let Some(t) = crate::object::cnode_table(cnode_id) {
+            Some(&*t)
+        } else {
+            crate::object::tcb_cte_lookup(cnode_id).map(|t| &*t)
+        }
     }
 }
 
@@ -112,6 +130,27 @@ pub fn lookup_slot(tid: usize, cptr: u64) -> Result<SlotRef, LookupFault> {
 
 /// seL4 `lookupCap(thread, cptr)`.
 pub fn lookup_cap(tid: usize, cptr: u64) -> Result<(Cap, SlotRef), LookupFault> {
+    // seL4 lookupCap fast path (`lookup_fp`): for the standard guard-0 root
+    // CNode (guard_size = 64 - radix) the whole CPtr resolves directly to a
+    // slot index with no guard/radix walking. Only fall back to `resolve`
+    // for non-standard CSpaces (nested CNodes / non-zero guards).
+    let t = sched::task_ref(tid);
+    let root = t.root_cap;
+    if root.is_cnode() {
+        let radix = root.cnode_radix();
+        if radix >= crate::abi::ROOT_CNODE_SIZE_BITS as u8 && radix <= 20
+            && root.cnode_guard_size() == (64 - radix) && root.cnode_guard() == 0
+            && cptr < (1u64 << radix)
+            && t.cspace != 0 && t.cspace == root.cnode_ptr()
+            && !t.cnode_tbl.is_null()
+        {
+            let tbl = unsafe { &*t.cnode_tbl };
+            if tbl.base() == t.cspace {
+                return Ok((tbl.get_raw(cptr as usize),
+                           SlotRef { cnode_id: t.cspace, index: cptr as usize }));
+            }
+        }
+    }
     let slot = lookup_slot(tid, cptr)?;
     Ok((slot.cap(tid), slot))
 }
@@ -384,21 +423,35 @@ pub fn cte_insert_cross(src_tid: usize, new_cap: Cap, src_slot: SlotRef,
 /// The new cap is revocable and first-badged; the parent's old first child
 /// becomes the new cap's next sibling.
 pub fn cte_insert_new(tid: usize, parent: SlotRef, dest: SlotRef, new_cap: Cap) {
-    let pm = cte_mdb(tid, parent).unwrap_or(crate::cap::MdbNode::NULL);
+    // Resolve the parent and destination CTE tables once (seL4 cteInsert works
+    // on CTE pointers directly; repeated table resolution dominated the
+    // per-object retype cost).
+    let p_tid = if parent.cnode_id == 0 { tid } else { 0 };
+    let d_tid = if dest.cnode_id == 0 { tid } else { 0 };
+    let ptbl = match cnode_table(p_tid, parent.cnode_id) { Some(t) => t, None => return };
+    let dtbl = match cnode_table(d_tid, dest.cnode_id) { Some(t) => t, None => return };
+    let pm = ptbl.mdb(parent.index);
     let next = pm.next();
     let tok_parent = slot_token(parent);
     let tok_dest = slot_token(dest);
     let mdb = crate::cap::MdbNode::new(next, true, true, tok_parent);
-    let src_cap = parent.cap(tid);
-    set_untyped_cap_as_full(&src_cap, &new_cap, tid, parent);
-    cte_set_cap(tid, dest, new_cap);
-    cte_set_mdb(tid, dest, mdb);
-    cte_set_mdb(tid, parent, pm.set_next(tok_dest));
+    let src_cap = ptbl.get_raw(parent.index);
+    if src_cap.cap_type() == captype::UNTYPED && new_cap.cap_type() == captype::UNTYPED
+        && src_cap.untyped_ptr() == new_cap.untyped_ptr()
+        && src_cap.untyped_block_size() == new_cap.untyped_block_size()
+    {
+        let max = 1u64 << src_cap.untyped_block_size();
+        ptbl.set_slot(parent.index, src_cap.untyped_set_free_index(max));
+    }
+    dtbl.set_slot(dest.index, new_cap);
+    dtbl.set_mdb(dest.index, mdb);
+    ptbl.set_mdb(parent.index, pm.set_next(tok_dest));
     if next != 0 {
         let ns = cte_to_slot(next);
         let ntid = if ns.cnode_id == 0 { tid } else { 0 };
-        if let Some(nm) = cte_mdb(ntid, ns) {
-            cte_set_mdb(ntid, ns, nm.set_prev(tok_dest));
+        if let Some(ntbl) = cnode_table(ntid, ns.cnode_id) {
+            let nm = ntbl.mdb(ns.index);
+            ntbl.set_mdb(ns.index, nm.set_prev(tok_dest));
         }
     }
 }

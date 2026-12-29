@@ -1045,9 +1045,10 @@ impl CapTable {
     pub fn init_in_place(&mut self, base: u64, bits: u8) -> bool {
         if base == 0 || bits < 1 || bits > 20 { return false; }
         if (base as usize) & (core::mem::align_of::<Cte>() - 1) != 0 { return false; }
-        let n = 1usize << bits;
         let p = base as *mut Cte;
-        unsafe { for i in 0..n { core::ptr::write(p.add(i), Cte::EMPTY); } }
+        // The untyped memory was zeroed by resetUntypedCap (or is boot-zero);
+        // Cte::EMPTY is all-zero, so no per-slot initialisation is needed
+        // (seL4 createObject(CapTable) only creates the cap).
         self.ctes = p;
         self.bits = bits;
         self.owned = false;
@@ -1065,10 +1066,8 @@ impl CapTable {
         let frames = (bytes + crate::pmm::FRAME_SIZE - 1) / crate::pmm::FRAME_SIZE;
         let base = match crate::pmm::alloc_contiguous(frames) { Some(b) => b, None => return false };
         let p = base as *mut Cte;
-        unsafe {
-            core::ptr::write_bytes(p as *mut u8, 0, bytes);
-            for i in 0..n { core::ptr::write(p.add(i), Cte::EMPTY); }
-        }
+        crate::object::fast_zero(base, bytes);
+        let _ = (p, n);
         self.ctes = p;
         self.bits = bits;
         self.owned = true;

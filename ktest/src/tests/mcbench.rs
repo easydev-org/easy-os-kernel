@@ -730,8 +730,14 @@ unsafe fn mcbench_misc() {
     let misc_slot = s0 + 400;
     let _ = retype_at(ut, OT_UNTYPED, 22, misc_slot, 1);
     let ut = misc_slot;
+    // The revoke benchmark's child untyped must NOT be a child of `ut`:
+    // seL4 decodeUntypedInvocation only resets (and zeroes) the untyped when
+    // it has no children. If `ru` stays a live child of `ut`, every retype on
+    // `ut` skips resetUntypedCap and `freeIndex` grows linearly across all
+    // measurements until the 4 MiB is exhausted (later ops then take the
+    // NotEnoughMemory / edge paths). Carve `ru` from the boot untyped instead.
     let ru_slot = s0 + 401;
-    let _ = retype_at(ut, OT_UNTYPED, 20, ru_slot, 1);
+    let _ = retype_at(boot_untyped(), OT_UNTYPED, 16, ru_slot, 1);
     let ru = ru_slot;
 
     // ---- 1. invocation decode: no-op TCB_ReadRegisters (generic invocation) ----

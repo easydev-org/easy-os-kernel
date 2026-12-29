@@ -16,18 +16,28 @@ pub fn revoke_mdb_subtree(tid: usize, root: crate::cspace::SlotRef) -> usize {
     // seL4 cteRevoke has no iteration cap: each iteration unlinks one MDB
     // child, so the list strictly shrinks and the loop terminates when the
     // next entry is no longer a child.
+    // Resolve the root and child capability tables/CTEs directly (seL4
+    // `CTE_PTR` arithmetic): avoid repeated cnode_table lookups and
+    // SlotRef::cap/cnode_table_ref round-trips per revocation step.
+    let root_tid = if root.cnode_id == 0 { tid } else { 0 };
+    let root_tbl = match crate::cspace::cnode_table_ref(root_tid, root.cnode_id) {
+        Some(t) => t,
+        None => return 0,
+    };
+    let root_cap0 = root_tbl.get_raw(root.index);
     loop {
-        let root_tid = if root.cnode_id == 0 { tid } else { 0 };
-        let next_tok = match crate::cspace::cnode_table_ref(root_tid, root.cnode_id) {
-            Some(t) => t.mdb(root.index).next(),
-            None => break,
-        };
+        let next_tok = root_tbl.mdb(root.index).next();
         if next_tok == 0 { break; }
         let child = cte_to_slot(next_tok);
         let child_tid = if child.cnode_id == 0 { tid } else { 0 };
-        let ccap = child.cap(child_tid);
+        let child_tbl = match crate::cspace::cnode_table_ref(child_tid, child.cnode_id) {
+            Some(t) => t,
+            None => break,
+        };
+        let ccap = child_tbl.get_raw(child.index);
         if ccap.is_null() { break; }
-        if !crate::cspace::slot_is_mdb_parent_of(tid, root, child) { break; }
+        if !crate::cspace::is_mdb_parent_of(&root_cap0, root_tbl.mdb(root.index).revocable(),
+                                         &ccap, child_tbl.mdb(child.index).first_badged()) { break; }
         // seL4 cteDelete(child, true): finalise the descendant capability
         // (while it is still MDB-linked), then unlink it from the MDB.
         let is_final = crate::cspace::is_final_capability(child_tid, child);
@@ -115,6 +125,58 @@ pub fn destroy(id: u64) -> usize {
         }
     }
     destroy_registry(id)
+}
+
+/// Typed teardown: the caller's capability already carries the object kind
+/// (seL4 `finaliseCap` switches on `cap_get_capType`), so the common registry
+/// kinds are torn down directly without probing the other object registries.
+pub fn destroy_by_kind(id: u64, kind: crate::cap::ObjKind) -> usize {
+    use crate::cap::ObjKind;
+    match kind {
+        ObjKind::Frame(_) => {
+            let _bkl = crate::sync::BKL.lock();
+            if let Some((size, device, freeable)) = crate::object::frame_unregister(id) {
+                let pages = core::cmp::max(1, (size / pmm::FRAME_SIZE as u64) as usize);
+                if freeable && !device {
+                    for p in 0..pages {
+                        pmm::free_frame(id + (p * pmm::FRAME_SIZE) as u64);
+                    }
+                }
+            }
+            0
+        }
+        ObjKind::PageTable(_) => {
+            let _bkl = crate::sync::BKL.lock();
+            if let Some((_level, borrowed, freeable)) = crate::object::pagetable_unregister(id) {
+                if !borrowed && freeable { pmm::free_meta_or_frame(id); }
+            }
+            0
+        }
+        ObjKind::Endpoint(_) => {
+            let _bkl = crate::sync::BKL.lock();
+            crate::object::endpoint_unregister(id);
+            let q = ep_queue_at(id);
+            if !q.senders.is_empty() || !q.receivers.is_empty() {
+                crate::sched::abort_endpoint_waiters(q);
+            }
+            0
+        }
+        ObjKind::Reply(_) => {
+            let _bkl = crate::sync::BKL.lock();
+            let target = reply_state_at(id).to();
+            crate::object::reply_unregister(id);
+            if target >= 0 && (target as usize) < crate::sched::task_count() {
+                crate::sched::cancel_reply_target(target as usize, id);
+            }
+            0
+        }
+        ObjKind::CNode(_) => {
+            let _bkl = crate::sync::BKL.lock();
+            crate::object::cnode_remove(id);
+            0
+        }
+        _ => destroy(id),
+    }
 }
 
 /// Destroy an Entry-backed object (`i` = Entry address, `ty` = object type).
@@ -220,6 +282,40 @@ fn destroy_entry_obj(i: usize, ty: ObjType) -> usize {
 /// Registry-backed (side-table) object teardown (Frame / PageTable /
 /// Endpoint / Reply / CNode / IRQ / IOMMU / EPT / ASID pool / ...).
 fn destroy_registry(id: u64) -> usize {
+    // Frame / PageTable / CNode are the common untyped-carved objects; probe
+    // them first (their registries are the hot ones).
+    if let Some((size, device, freeable)) = crate::object::frame_unregister(id) {
+        let pages = core::cmp::max(1, (size / pmm::FRAME_SIZE as u64) as usize);
+        if freeable && !device {
+            for p in 0..pages {
+                pmm::free_frame(id + (p * pmm::FRAME_SIZE) as u64);
+            }
+        }
+        return 0;
+    }
+    if let Some((_level, borrowed, freeable)) = crate::object::pagetable_unregister(id) {
+        if !borrowed && freeable { pmm::free_meta_or_frame(id); }
+        return 0;
+    }
+    if crate::object::cnode_remove(id) {
+        return 0;
+    }
+    if crate::object::endpoint_unregister(id) {
+        // seL4 cancelAllIPC: only touch the scheduler when the endpoint
+        // actually has waiters (the common idle endpoint teardown is O(1)).
+        let q = ep_queue_at(id);
+        if !q.senders.is_empty() || !q.receivers.is_empty() {
+            crate::sched::abort_endpoint_waiters(q);
+        }
+        return 0;
+    }
+    if crate::object::reply_unregister(id) {
+        let target = reply_state_at(id).to();
+        if target >= 0 && (target as usize) < crate::sched::task_count() {
+            crate::sched::cancel_reply_target(target as usize, id);
+        }
+        return 0;
+    }
     // seL4 deletedIRQHandler: the IRQ handler object id is the IRQ line, so
     // clear that line's IRQ state directly instead of scanning all 256 lines.
     if id < 256 {
@@ -279,41 +375,9 @@ fn destroy_registry(id: u64) -> usize {
         }
         return 0;
     }
-    if crate::object::cnode_remove(id) {
-        return 0;
-    }
-    if crate::object::endpoint_unregister(id) {
-        // seL4 cancelAllIPC: only touch the scheduler when the endpoint
-        // actually has waiters (the common idle endpoint teardown is O(1)).
-        let q = ep_queue_at(id);
-        if !q.senders.is_empty() || !q.receivers.is_empty() {
-            crate::sched::abort_endpoint_waiters(q);
-        }
-        return 0;
-    }
-    if crate::object::reply_unregister(id) {
-        let target = reply_state_at(id).to();
-        if target >= 0 && (target as usize) < crate::sched::task_count() {
-            crate::sched::cancel_reply_target(target as usize, id);
-        }
-        return 0;
-    }
     if let Some(freeable) = crate::object::asid_pool_unregister_obj(id) {
         crate::object::asid_pool_clear_slot(id);
         if freeable { pmm::free_meta_or_frame(id); }
-        return 0;
-    }
-    if let Some((_level, borrowed, freeable)) = crate::object::pagetable_unregister(id) {
-        if !borrowed && freeable { pmm::free_meta_or_frame(id); }
-        return 0;
-    }
-    if let Some((size, device, freeable)) = crate::object::frame_unregister(id) {
-        let pages = core::cmp::max(1, (size / pmm::FRAME_SIZE as u64) as usize);
-        if freeable && !device {
-            for p in 0..pages {
-                pmm::free_frame(id + (p * pmm::FRAME_SIZE) as u64);
-            }
-        }
         return 0;
     }
     // Unknown object id: nothing to do (seL4 finaliseCap on an untyped is a

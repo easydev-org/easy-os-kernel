@@ -365,8 +365,10 @@ fn replies() -> &'static mut alloc::vec::Vec<u64> {
 /// Register an Endpoint object at `base` (its untyped memory address).
 pub fn endpoint_register(base: u64) -> bool {
     if base == 0 { return false; }
+    // Object memory is freshly retyped (already zeroed and never reused while
+    // live), so no linear `contains` dedup is needed (seL4 createObject has no
+    // registry at all).
     let v = endpoints();
-    if v.contains(&base) { return true; }
     if v.try_reserve(1).is_err() { return false; }
     v.push(base);
     true
@@ -396,7 +398,6 @@ pub fn endpoint_base_at(i: usize) -> Option<u64> {
 pub fn reply_register(base: u64) -> bool {
     if base == 0 { return false; }
     let v = replies();
-    if v.contains(&base) { return true; }
     if v.try_reserve(1).is_err() { return false; }
     v.push(base);
     true
@@ -674,9 +675,11 @@ fn cnode_map_grow() -> bool {
     *m = new;
     true
 }
+static CNODE_MAP_USED: SyncCell<usize> = SyncCell::new(0);
+unsafe fn map_used() -> &'static mut usize { &mut *CNODE_MAP_USED.get() }
 fn cnode_map_insert(id: u64, idx: usize) -> bool {
     let m = cnode_map();
-    let used = m.iter().filter(|&&e| e != 0).count();
+    let used = unsafe { *map_used() };
     if m.is_empty() || (used + 1) * 2 >= m.len() {
         if !cnode_map_grow() { return false; }
     }
@@ -685,7 +688,7 @@ fn cnode_map_insert(id: u64, idx: usize) -> bool {
     let entry = (id << 16) | ((idx as u64) + 1);
     let mut h = cnode_hash(id, cap);
     loop {
-        if m[h] == 0 { m[h] = entry; return true; }
+        if m[h] == 0 { m[h] = entry; unsafe { *map_used() += 1; } return true; }
         if (m[h] >> 16) == id { m[h] = entry; return true; }
         h = (h + 1) & (cap - 1);
     }
@@ -743,7 +746,7 @@ pub fn cnode_remove(id: u64) -> bool {
         loop {
             let e = m[h];
             if e == 0 { break; }
-            if (e >> 16) == id { m[h] = 0; break; }
+            if (e >> 16) == id { m[h] = 0; unsafe { if *map_used() > 0 { *map_used() -= 1; } } break; }
             h = (h + 1) & (cap - 1);
         }
         if !ptr.is_null() {

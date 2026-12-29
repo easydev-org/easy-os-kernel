@@ -213,7 +213,6 @@ int main(int argc, char **argv)
             if (retype_at(untyped, seL4_X86_4K, seL4_PageBits, SCRATCH_SLOT + 300 + i) != seL4_NoError) { break; }
             nf++;
         }
-        printf("[opbench] diag frames nf=%d\n", nf);
         if (nf == 64) {
             seL4_Word test_va = 0x40000000; /* 1 GiB, same window easyos uses */
             /* 64 frames mapped into a fresh VSpace, then delete VSpace cap.

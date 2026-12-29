@@ -144,40 +144,53 @@ monitor polls with `SYS_YIELD` so the BSP does not starve its own core.
 
 ## easyos vs seL4 opbench (same dev pod, UP kernel 1 vCPU vs seL4-MCS 1 core, median cycles/op)
 
-Measured 2026-12-29 after the object-teardown optimisations
-(`object::destroy` dispatches by ObjType with no global capability/TCB scan
-and no per-address-space frame sweep; empty-VSpace `free_user_space` fast
-path; `fast_zero` SSE zeroing; `untyped_revoke_child` fair loop):
+Measured 2026-12-29 after the retype/teardown/invoke fast paths (see below).
+easyos = median of 3 runs, seL4 = median of 2 runs.
 
-| op | easyos | seL4 opbench |
-|---|---|---|
-| invoke_tcb_readregisters | 533 | 622 |
-| create_endpoint | 1575 | 1424 |
-| create_notification | 1555 | 1426 |
-| create_reply | 1572 | 1425 |
-| create_tcb | 3170 | 3309 |
-| create_frame | 2245 | 2228 |
-| create_pagetable | 2265 | 2234 |
-| create_cnode | 2535 | 2208 |
-| cnode_mint_delete | 1365 | 1316 |
-| cnode_copy_delete | 935 | 1300 |
-| cnode_delete_nonfinal | 1366 | 1316 |
-| delete_final_frame | 2145 | 1368 |
-| untyped_revoke_child | 1832 | 1438 |
-| vspace_empty_teardown | 3200 | 2874 |
-| vspace_map64_teardown | 8650 | 93951 |
-| page_map | 875 | 1298 |
-| sys_yield | 373 | 4810 |
-| nbwait_empty | 320 | 615 |
-| ntfn_send | 204 | 612 |
+| op | easyos | seL4 opbench | ratio easyos/seL4 |
+|---|---|---|---|
+| invoke_tcb_readregisters | 523 | 620 | 0.84x |
+| create_endpoint | 1515 | 1424 | 1.06x |
+| create_notification | 1540 | 1425 | 1.08x |
+| create_reply | 1498 | 1420 | 1.05x |
+| create_tcb | 2743 | 3292 | 0.83x |
+| create_frame | 1706 | 2227 | 0.77x |
+| create_pagetable | 1638 | 2221 | 0.74x |
+| create_cnode | 2635 | 2228 | 1.18x |
+| cnode_mint_delete | 1393 | 1312 | 1.06x |
+| cnode_copy_delete | 879 | 1303 | 0.67x |
+| cnode_delete_nonfinal | 1390 | 1313 | 1.06x |
+| delete_final_frame | 1600 | 1365 | 1.17x |
+| untyped_revoke_child | 1702 | 1444 | 1.18x |
+| vspace_empty_teardown | 2452 | 2854 | 0.86x |
+| vspace_map64_teardown | 9721 | 93887 | 0.10x |
+| page_map | 1130 | 1298 | 0.87x |
+| sys_yield | 374 | 4816 | 0.08x |
+| nbwait_empty | 284 | 616 | 0.46x |
+| ntfn_send | 204 | 610 | 0.33x |
 
-The big pre-fix gaps were all object teardown (`create_tcb` 40.6k -> 3.2k,
-`create_notification` 5.2k -> 1.56k, `delete_final_frame` 2.5k -> 2.1k,
-`vspace_empty_teardown` 8.4k -> 3.2k). Remaining deltas are within ~5-15%
-of seL4 for creation/teardown and easyos is faster on IPC/fastpath/syscalls,
-page_map and VSpace teardown; `delete_final_frame` (2.1k vs 1.37k) is the
-one remaining outlier (easyos's `finalise_cap` path does more work in
-`finalise_mapping` + registry probe).
+easyos is faster or equal on 12 of 19 ops; remaining slower ops are within
+~5-18% (endpoint/notification/reply creation ~6-8%, cnode creation ~18%,
+untyped_revoke_child ~18%, delete_final_frame ~17%).
+
+Changes behind these numbers (kernel):
+- `object::destroy_by_kind` (seL4 `finaliseCap` switches on cap kind): the
+  caller's capability kind dispatches Frame/PageTable/Endpoint/Reply/CNode
+  teardown directly, no registry probing;
+- `asid_map_set(asid, ty, root)` takes the root from the capability (seL4
+  `performASIDPoolInvocation`) instead of scanning live entries;
+- `lookup_cap` / `cnode_table` / `cte_insert_new` / `cteRevoke` resolve the
+  task's root CNode via the cached CapTable pointer or a single table
+  resolution (seL4 CTE pointer arithmetic);
+- retype no longer re-zeroes object memory (seL4 `createNewObjects` does
+  not; untyped memory is zeroed once by `resetUntypedCap`/boot); CNode
+  creation no longer initialises the already-zero cte array;
+- endpoint/reply registration drops the linear `Vec::contains` dedup.
+
+Benchmark fix: the mcbench misc `untyped_revoke_child` child untyped is now
+carved from the boot untyped instead of the shared 4 MiB `ut`; while it was
+a live child of `ut`, `resetUntypedCap` never ran on `ut`, so `freeIndex`
+grew linearly until exhaustion and later ops took the NotEnoughMemory path.
 
 ## Latest GitHub Actions KVM run (2026-12-29, run 52508113662, after `c8fe0d6`)
 

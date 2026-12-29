@@ -1035,11 +1035,12 @@ fn decode_untyped_invocation(
             }
             break;
         }
-        // Zero the object memory (seL4 clears on retype) — never for device
-        // untypeds: MMIO must not be written by the kernel.
-        if !device {
-            object::fast_zero(addr, obj_size_bytes as usize);
-        }
+        // seL4 createNewObjects does NOT clear object memory: the untyped
+        // memory is zero from boot, and resetUntypedCap already cleared the
+        // used prefix above when the untyped had no children; when it had
+        // children the new objects come from never-used memory beyond the
+        // free index. Re-zeroing here was a redundant pass over every new
+        // object (4 KiB frame / 1 KiB TCB) on every retype.
         let (oid, kind) = match object::retype_one(new_type, addr, user_obj_size, device) {
             Some(v) => v,
             None => {
@@ -1534,13 +1535,13 @@ pub fn finalise_cap(cap: Cap, is_final: bool) {
                 finalise_mapping(cap);
             }
             if is_final {
-                let _ = object::destroy_leaf_final(id);
+                let _ = object::destroy_by_kind(id, cap.kind());
             }
         }
         _ => {
             if is_final {
                 finalise_mapping(cap);
-                let _ = object::destroy(id);
+                let _ = object::destroy_by_kind(id, cap.kind());
             }
         }
     }
@@ -2887,12 +2888,12 @@ fn decode_asid_pool_invocation(a: &Args, pool_id: u64) -> Result<(), u64> {
     // First free ASID in the pool (bit 0 is never handed out: ASID 0 means invalid).
     let asid = match object::asid_pool_alloc(pool_id) { Some(a) => a, None => return Err(SE_DELETE_FIRST) };
     if is_ept {
-        object::asid_map_set(asid, object::ASID_MAP_EPT);
+        object::asid_map_set(asid, object::ASID_MAP_EPT, _root);
         object::ept_set_asid(vs_id, asid);
     } else {
         object::vspace_set_asid(vs_id, asid);
         object::vspace_assign_pool(_root, pool_id, asid);
-        object::asid_map_set(asid, object::ASID_MAP_VSPACE);
+        object::asid_map_set(asid, object::ASID_MAP_VSPACE, _root);
     }
     // seL4 performASIDPoolInvocation: write the updated (mapped, ASID-bearing)
     // VSpace/EPT cap back into the slot the extra cap was looked up from.
