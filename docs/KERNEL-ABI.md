@@ -306,17 +306,25 @@ flush when that core is no longer running the VSpace, matching seL4
   mapped Frame, its own mapping — seL4 `Arch_finaliseCap` frame case has no
   `final` guard; PageTable unmap is gated on `final`). Leaf objects (Frame /
   PageTable) whose final cap is deleted take an O(1) teardown path
-  (`object::destroy_leaf_final`) instead of the O(total caps)
-  `any_cap_to`/`revoke_object_everywhere` sweep (issue #40). TCB embedded
-  slots (cTable/vTable/buffer/fault/timeout) are first-class MDB CTEs
-  (`object::tcb_cte_register`: the TCB object's own `cte_t[16]` array at
+  (`object::destroy_leaf_final`). All other object kinds (Endpoint,
+  Notification, Reply, TCB, CNode, SchedContext, VSpace, IRQ, IOMMU, EPT,
+  VCPU, ...) also finalise only when `final` — the same shape as seL4
+  `finaliseCap`: there is no `any_cap_to` global capability scan on the
+  deletion path. `Untyped` is a no-op (seL4 `sameObjectAs(untyped) == false`
+  so `final` is always true and `finaliseCap(untyped)` does nothing).
+  `object::destroy` no longer calls the global `revoke_object_everywhere`
+  sweep: MDB revocation (`CNode_Revoke`) owns capability cleanup, as in seL4;
+  `destroy` only clears the object's own scheduler/notification/TCB state.
+  TCB embedded slots (cTable/vTable/buffer/fault/timeout) are first-class MDB
+  CTEs (`object::tcb_cte_register`: the TCB object's own `cte_t[16]` array at
   offset 0, addressed by the TCB base exactly like seL4 `TCB_PTR_CTE_PTR`),
   so `isFinalCapability` sees them through the global MDB list; TCB runtime
   invocations install them with `object::tcb_install_cap` (`cteDelete` of the
   old slot + `cteInsert(newCap, srcSlot, rootSlot)`, seL4 `installTCBCap`),
   and the boot path links them with `cteInsert_cross` under the root CNode's
-  InitThread* slots (`create_initial_thread`). TCB zombie reduction and other
-  non-leaf kinds keep the conservative scan.
+  InitThread* slots (`create_initial_thread`). `slotCapLongRunningDelete`
+  checks `isFinalCapability` on the TCB embedded CTE slots (seL4
+  `slotCapLongRunningDelete`).
 - **TCB**: the TCB object's untyped memory holds `cte_t[16]` at offset 0
   (indices CTable/VTable/Buffer/FaultHandler/TimeoutHandler) and the
   `TcbObjectState` at `TCB_OFFSET` (half the object): user register context,

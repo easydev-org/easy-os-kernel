@@ -1316,9 +1316,9 @@ fn prepare_tcb_finalise(tcb_id: u64) {
 /// Delete one capability cell, finalising the object if this is the cap's
 /// final reference (seL4 `cteDelete` -> `finaliseSlot` -> `emptySlot`).
 /// `is_final` is the caller's `isFinalCapability(slot)` computed BEFORE the
-/// CTE was emptied (`None` when the caller cannot tell, e.g. a TCB embedded
-/// slot that is not MDB-linked in easyos).
-pub fn finalise_cap_value(cap: Cap, is_final: Option<bool>, tid: usize) {
+/// CTE was emptied (seL4 passes `final = isFinalCapability(slot)`; there is no
+/// global capability scan).
+pub fn finalise_cap_value(cap: Cap, is_final: bool, tid: usize) {
     if cap.is_null() { return; }
     if cap.is_zombie() {
         let zt = cap.zombie_type();
@@ -1332,8 +1332,7 @@ pub fn finalise_cap_value(cap: Cap, is_final: Option<bool>, tid: usize) {
         let obj = crate::cap::obj_id_of(cap.kind());
         // Only the final capability turns into a zombie (seL4 finaliseCap
         // receives `final`); otherwise just drop this capability cell.
-        let final_ref = is_final.unwrap_or_else(|| !object::any_cap_to(cap.kind()));
-        if !final_ref {
+        if !is_final {
             return;
         }
         if let ObjKind::Tcb(_) = cap.kind() { prepare_tcb_finalise(obj); }
@@ -1357,12 +1356,12 @@ fn reduce_zombie(obj: u64, zombie_type: u8, mut n: u64, tid: usize) {
             let sr = cspace::SlotRef { cnode_id: base, index: n as usize };
             let is_final = cspace::is_final_capability(0, sr);
             let cap = cspace::empty_slot(0, sr);
-            finalise_cap_value(cap, Some(is_final), tid);
+            finalise_cap_value(cap, is_final, tid);
         } else {
             let sr = cspace::SlotRef { cnode_id: obj, index: n as usize };
             let is_final = cspace::is_final_capability(tid, sr);
             let cap = cspace::empty_slot(tid, sr);
-            finalise_cap_value(cap, Some(is_final), tid);
+            finalise_cap_value(cap, is_final, tid);
         }
     }
     let _ = object::destroy(obj);
@@ -1412,7 +1411,7 @@ pub fn empty_slot_and_finalise(tid: usize, slot: cspace::SlotRef) {
         return;
     }
     let _ = cspace::empty_slot(tid, slot);
-    finalise_cap(cap, Some(is_final));
+    finalise_cap(cap, is_final);
 }
 
 /// seL4 `Arch_finaliseCap`: detach a mapped table/IO page table from its
@@ -1508,47 +1507,39 @@ fn finalise_mapping(cap: Cap) {
 
 /// Finalise an object when a capability to it is removed.
 ///
-/// Mirrors seL4 `finaliseCap(cap, final, exposed)`:
-///   * `is_final` is `isFinalCapability(slot)` (no MDB neighbour refers to
-///     the same object); `None` means the caller cannot tell (zombie
-///     reduction) and the conservative `any_cap_to` scan is used.
-///   * A mapped Frame is unmapped by `finalise_mapping` whether or not this
-///     is the final cap (seL4 `Arch_finaliseCap` frame case:
-///     `if (cap_frame_cap_get_capFMappedASID(cap))` without `final`);
-///     PageTable unmap is gated on `final`, as in seL4.
-///   * The object is only destroyed when this was the final reference. The
-///     fast path avoids the O(total caps) `any_cap_to`/`revoke_object_everywhere`
-///     sweep (issue #40) once `is_final` is known and no TCB embedded slot
-///     (not part of the MDB in easyos) still references the object.
-pub fn finalise_cap(cap: Cap, is_final: Option<bool>) {
+/// Mirrors seL4 `finaliseCap(cap, final, exposed)` (`src/object/objecttype.c`,
+/// `src/arch/x86/object/objecttype.c`): `final` is `isFinalCapability(slot)`
+/// (MDB neighbours only — no global capability scan anywhere on this path):
+///   * Frame: `Arch_finaliseCap` unmaps the cap's own mapping whether or not
+///     this is the final cap (`capFMappedASID` check has no `final` guard);
+///     the object is destroyed only when `final`;
+///   * PageTable: unmap and destruction are both gated on `final`;
+///   * Untyped: seL4 `sameObjectAs(untyped) == false`, so `final` is always
+///     true and `finaliseCap(untyped)` does nothing (children are only
+///     revoked by an explicit CNode_Revoke);
+///   * Endpoint / Notification / Reply / TCB / SchedContext / CNode / IRQ /
+///     VSpace / IOMMU / EPT: seL4 does the object teardown only when `final`.
+pub fn finalise_cap(cap: Cap, is_final: bool) {
     let id = crate::cap::obj_id_of(cap.kind());
     if id == 0 { return; }
     match cap.kind() {
-        ObjKind::Untyped(id) => {
-            // seL4 finaliseCap(untyped): the region is not memory-owned; drop
-            // its global-table entry when no capability to it remains (the
-            // children are not revoked, only an explicit CNode_Revoke does).
-            if !object::any_cap_to(cap.kind()) { let _ = object::untyped_remove(id); }
+        ObjKind::Untyped(_) => {
+            // seL4 finaliseCap(untyped): nothing to do. The untyped region is
+            // not memory-owned; its children are only revoked by CNode_Revoke.
         }
         ObjKind::Frame(_) | ObjKind::PageTable(_) => {
-            // TCB embedded slots are first-class MDB CTEs (seL4
-            // TCB_PTR_CTE_PTR): `isFinalCapability` sees them through the
-            // global MDB list, so no extra TCB-slot scan is needed here.
-            let final_ref = match is_final {
-                Some(f) => f,
-                None => !object::any_cap_to(cap.kind()),
-            };
-            // Frame: unmap the cap's own mapping regardless of final; PageTable:
-            // only the final cap unmaps (seL4 Arch_finaliseCap).
-            if matches!(cap.kind(), ObjKind::Frame(_)) || final_ref {
+            // seL4 Arch_finaliseCap: Frame unmaps regardless of `final`;
+            // PageTable unmap is gated on `final`. The object is destroyed
+            // only when this was the final capability.
+            if matches!(cap.kind(), ObjKind::Frame(_)) || is_final {
                 finalise_mapping(cap);
             }
-            if final_ref {
+            if is_final {
                 let _ = object::destroy_leaf_final(id);
             }
         }
         _ => {
-            if !object::any_cap_to(cap.kind()) {
+            if is_final {
                 finalise_mapping(cap);
                 let _ = object::destroy(id);
             }
@@ -1715,9 +1706,12 @@ fn decode_tcb_invocation(
             let v_root_cap = extra.caps[1];
             let buffer_cap = extra.caps[2];
             // seL4 decodeTCBConfigure: reject while an old cRoot/vRoot is
-            // mid-deletion (zombie / final TCB or CNode reference).
+            // mid-deletion (zombie / final TCB or CNode reference), checked
+            // with slotCapLongRunningDelete on the TCB's embedded CTE slots.
+            let tb = object::tcb_base_addr(tcb_id).unwrap_or(0);
             for s in [object::TCB_CTABLE, object::TCB_VTABLE] {
-                if object::slot_cap_long_running_delete(&object::tcb_slot(tcb_id, s)) {
+                let sr = cspace::SlotRef { cnode_id: tb, index: s };
+                if object::slot_cap_long_running_delete(0, sr) {
                     return Err(SE_ILLEGAL_OPERATION);
                 }
             }
@@ -1784,8 +1778,10 @@ fn decode_tcb_invocation(
             let fh_cap = extra.caps[0];
             let c_root_cap = extra.caps[1];
             let v_root_cap = extra.caps[2];
+            let tb = object::tcb_base_addr(tcb_id).unwrap_or(0);
             for s in [object::TCB_CTABLE, object::TCB_VTABLE] {
-                if object::slot_cap_long_running_delete(&object::tcb_slot(tcb_id, s)) {
+                let sr = cspace::SlotRef { cnode_id: tb, index: s };
+                if object::slot_cap_long_running_delete(0, sr) {
                     return Err(SE_ILLEGAL_OPERATION);
                 }
             }

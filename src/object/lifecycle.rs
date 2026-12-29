@@ -54,9 +54,9 @@ pub fn revoke_mdb_subtree(tid: usize, root: crate::cspace::SlotRef) -> usize {
             cleared.push(child);
             let embedded = matches!(removed.kind(), crate::cap::ObjKind::Tcb(_) | crate::cap::ObjKind::CNode(_) | crate::cap::ObjKind::Zombie(_));
             if !embedded {
-                crate::syscall::finalise_cap(removed, Some(is_final));
+                crate::syscall::finalise_cap(removed, is_final);
             } else if is_final {
-                crate::syscall::finalise_cap_value(removed, Some(true), child_tid);
+                crate::syscall::finalise_cap_value(removed, true, child_tid);
             }
             n += 1;
         }
@@ -184,15 +184,16 @@ pub fn destroy_leaf_final(id: u64) -> usize {
     destroy(id)
 }
 
-/// seL4 `slotCapLongRunningDelete`: a capability whose final reference is a
-/// TCB or CNode (or a zombie) is still being deleted and cannot be installed
-/// as a thread's CSpace/VSpace root.
-pub fn slot_cap_long_running_delete(cap: &crate::cap::Cap) -> bool {
-    match cap.kind() {
-        crate::cap::ObjKind::Zombie(_) => true,
-        crate::cap::ObjKind::Tcb(_) | crate::cap::ObjKind::CNode(_) => count_caps_to(cap.kind()) <= 1,
-        _ => false,
-    }
+/// seL4 `slotCapLongRunningDelete(cte_t *slot)`: a capability whose final
+/// reference (`isFinalCapability`, MDB neighbours only) is a TCB or CNode (or
+/// a zombie) is still being deleted and cannot be installed as a thread's
+/// CSpace/VSpace root.
+pub fn slot_cap_long_running_delete(tid: usize, slot: crate::cspace::SlotRef) -> bool {
+    let cap = slot.cap(tid);
+    if cap.is_null() { return false; }
+    if !crate::cspace::is_final_capability(tid, slot) { return false; }
+    matches!(cap.kind(),
+        crate::cap::ObjKind::Zombie(_) | crate::cap::ObjKind::Tcb(_) | crate::cap::ObjKind::CNode(_))
 }
 
 /// Destroy an object: mark it dead, free its backing frames and revoke every
@@ -203,7 +204,7 @@ pub fn destroy(id: u64) -> usize {
     // base and their size/device flag live in the kernel-global Frame table.
     if crate::object::irq_clear_handler(id) {
         // seL4 deletedIRQHandler: the IRQ line becomes free.
-        return crate::sched::revoke_object_everywhere(id);
+        return 0;
     }
     if let Some((first, last)) = crate::object::ioport_unregister(id) {
         #[cfg(target_arch = "x86_64")]
@@ -214,15 +215,15 @@ pub fn destroy(id: u64) -> usize {
             }
         }
         crate::object::ioport_set_range(first, last, false);
-        return crate::sched::revoke_object_everywhere(id);
+        return 0;
     }
     if crate::object::iospace_unregister(id) {
         crate::vmm::iommu_destroy(id);
-        return crate::sched::revoke_object_everywhere(id);
+        return 0;
     }
     if crate::object::iopt_unregister(id) {
         unsafe { core::ptr::write_bytes(id as *mut u8, 0, 4096) };
-        return crate::sched::revoke_object_everywhere(id);
+        return 0;
     }
     if let Some(kind) = crate::object::ept_unregister(id) {
         if kind == crate::object::EptKind::Pml4 {
@@ -251,33 +252,33 @@ pub fn destroy(id: u64) -> usize {
         } else {
             unsafe { core::ptr::write_bytes(id as *mut u8, 0, 4096) };
         }
-        return crate::sched::revoke_object_everywhere(id);
+        return 0;
     }
     if crate::object::cnode_remove(id) {
         // CNode object id is its CTE array base; removing the table drops the
         // descriptor (and frees the CTE frames for kernel-created CNodes).
-        return crate::sched::revoke_object_everywhere(id);
+        return 0;
     }
     if crate::object::endpoint_unregister(id) {
         crate::sched::abort_endpoint_waiters(ep_queue_at(id));
-        return crate::sched::revoke_object_everywhere(id);
+        return 0;
     }
     if crate::object::reply_unregister(id) {
         let target = reply_state_at(id).to();
         if target >= 0 && (target as usize) < crate::sched::task_count() {
             crate::sched::cancel_reply_target(target as usize, id);
         }
-        return crate::sched::revoke_object_everywhere(id);
+        return 0;
     }
     if let Some(freeable) = crate::object::asid_pool_unregister_obj(id) {
         // seL4 deleteASIDPool: clear the ASID table slot and free kernel pages.
         crate::object::asid_pool_clear_slot(id);
         if freeable { pmm::free_meta_or_frame(id); }
-        return crate::sched::revoke_object_everywhere(id);
+        return 0;
     }
     if let Some((_level, borrowed, freeable)) = crate::object::pagetable_unregister(id) {
         if !borrowed && freeable { pmm::free_meta_or_frame(id); }
-        return crate::sched::revoke_object_everywhere(id);
+        return 0;
     }
     if let Some((size, device, freeable)) = crate::object::frame_unregister(id) {
         let pages = core::cmp::max(1, (size / pmm::FRAME_SIZE as u64) as usize);
@@ -289,7 +290,7 @@ pub fn destroy(id: u64) -> usize {
                 pmm::free_frame(id + (p * pmm::FRAME_SIZE) as u64);
             }
         }
-        return crate::sched::revoke_object_everywhere(id);
+        return 0;
     }
     let i = match idx(id) { Some(i) => i, None => return 0 };
     let (frame, ty, region_len, from_untyped, vspace_root, _dead_refs, dead_fsize, is_dev) = {
@@ -435,7 +436,7 @@ pub fn destroy(id: u64) -> usize {
         crate::arch::free_user_space(vspace_root);
         forget_vspace(vspace_root);
     }
-    let n = crate::sched::revoke_object_everywhere(id);
+    let n = 0usize;
     // Device (MMIO) frames/untypeds are platform memory: never freed to the
     // PMM. seL4 finaliseCap(untyped/frame) does not sweep other address
     // spaces by physical address: a device Frame's own mapping is removed by
