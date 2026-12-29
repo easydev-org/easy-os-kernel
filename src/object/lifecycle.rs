@@ -54,9 +54,9 @@ pub fn revoke_mdb_subtree(tid: usize, root: crate::cspace::SlotRef) -> usize {
             cleared.push(child);
             let embedded = matches!(removed.kind(), crate::cap::ObjKind::Tcb(_) | crate::cap::ObjKind::CNode(_) | crate::cap::ObjKind::Zombie(_));
             if !embedded {
-                crate::syscall::finalise_cap(removed);
+                crate::syscall::finalise_cap(removed, Some(is_final));
             } else if is_final {
-                crate::syscall::finalise_cap_value(removed, Some(child), child_tid);
+                crate::syscall::finalise_cap_value(removed, Some(true), child_tid);
             }
             n += 1;
         }
@@ -160,6 +160,66 @@ pub fn count_caps_to(kind: crate::cap::ObjKind) -> usize {
         for s in 0..caps.capacity() { if let Some(c) = caps.get(s) { if matches(&c) { n += 1; } } }
     });
     n
+}
+
+/// True if any TCB embedded CNode slot or task mirror cap still references
+/// object `id`. Those slots are written directly by the kernel (TCB_Configure,
+/// TCB_SetSpace, TCB_SetIPCBuffer, ...) and are not part of the global MDB
+/// list, so `isFinalCapability` cannot see them. Used by the leaf-object fast
+/// path in `finalise_cap` before destroying an object without the full
+/// `any_cap_to` sweep.
+pub fn tcb_embedded_refs(id: u64) -> bool {
+    let matches = |c: &crate::cap::Cap| !c.is_null() && crate::cap::cap_obj_id(c) == id;
+    for t in 0..crate::sched::task_count() {
+        for c in [crate::sched::task_root_cap(t), crate::sched::task_ipcbuf_cap(t),
+                  crate::sched::task_fault_cap(t), crate::sched::task_timeout_cap(t)] {
+            if matches(&c) { return true; }
+        }
+        // Tasks without a CNode root keep their caps in the inline Task table
+        // (not MDB-linked): scan it too.
+        if crate::sched::task(t).cspace == 0 {
+            let caps = crate::sched::task_caps(t);
+            for s in 0..caps.capacity() {
+                if let Some(c) = caps.get(s) { if matches(&c) { return true; } }
+            }
+        }
+    }
+    unsafe {
+        for i in crate::object::live_entry_addrs() {
+            let e = &(*objs())[i];
+            if !e.live || e.ty != ObjType::Tcb { continue; }
+            for s in 0..crate::cap::TCB_CNODE_SLOTS {
+                if matches(&tcb_slot_by_base(e.frame, s)) { return true; }
+            }
+        }
+    }
+    false
+}
+
+/// seL4 `finaliseCap` for a leaf object (Frame / PageTable) whose capability
+/// being deleted is the final reference: `isFinalCapability` said no MDB
+/// neighbour refers to the same object and no TCB embedded slot holds one.
+/// Tear the object down without the O(total caps) `revoke_object_everywhere`
+/// sweep: seL4 has no such sweep (the MDB owns revocation), easyos keeps it
+/// only as a defence-in-depth pass for the generic `destroy` path.
+pub fn destroy_leaf_final(id: u64) -> usize {
+    let _bkl = crate::sync::BKL.lock();
+    if let Some((size, device, freeable)) = crate::object::frame_unregister(id) {
+        let pages = core::cmp::max(1, (size / pmm::FRAME_SIZE as u64) as usize);
+        if freeable && !device {
+            for p in 0..pages {
+                pmm::free_frame(id + (p * pmm::FRAME_SIZE) as u64);
+            }
+        }
+        return 0;
+    }
+    if let Some((_level, borrowed, freeable)) = crate::object::pagetable_unregister(id) {
+        if !borrowed && freeable { pmm::free_meta_or_frame(id); }
+        return 0;
+    }
+    // Non-leaf kinds keep the full teardown path.
+    drop(_bkl);
+    destroy(id)
 }
 
 /// seL4 `slotCapLongRunningDelete`: a capability whose final reference is a

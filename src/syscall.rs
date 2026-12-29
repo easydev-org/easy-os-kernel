@@ -1312,13 +1312,16 @@ fn prepare_tcb_finalise(tcb_id: u64) {
 
 /// Delete one capability cell, finalising the object if this is the cap's
 /// final reference (seL4 `cteDelete` -> `finaliseSlot` -> `emptySlot`).
-pub fn finalise_cap_value(cap: Cap, place: Option<cspace::SlotRef>, tid: usize) {
+/// `is_final` is the caller's `isFinalCapability(slot)` computed BEFORE the
+/// CTE was emptied (`None` when the caller cannot tell, e.g. a TCB embedded
+/// slot that is not MDB-linked in easyos).
+pub fn finalise_cap_value(cap: Cap, is_final: Option<bool>, tid: usize) {
     if cap.is_null() { return; }
     if cap.is_zombie() {
         let zt = cap.zombie_type();
         let n = cap.zombie_number();
         let obj = cap.zombie_ptr();
-        reduce_zombie(obj, zt, n, place, tid);
+        reduce_zombie(obj, zt, n, tid);
         return;
     }
     if has_embedded_caps(&cap) {
@@ -1326,35 +1329,37 @@ pub fn finalise_cap_value(cap: Cap, place: Option<cspace::SlotRef>, tid: usize) 
         let obj = crate::cap::obj_id_of(cap.kind());
         // Only the final capability turns into a zombie (seL4 finaliseCap
         // receives `final`); otherwise just drop this capability cell.
-        let is_final = place.map(|sl| cspace::is_final_capability(tid, sl)).unwrap_or(false);
-        if !is_final {
+        let final_ref = is_final.unwrap_or_else(|| !object::any_cap_to(cap.kind()));
+        if !final_ref {
             return;
         }
         if let ObjKind::Tcb(_) = cap.kind() { prepare_tcb_finalise(obj); }
-        reduce_zombie(obj, zt, n, place, tid);
+        reduce_zombie(obj, zt, n, tid);
         return;
     }
-    finalise_cap(cap);
+    finalise_cap(cap, is_final);
 }
 
 /// seL4 `reduceZombie`: delete the `n` embedded capability entries of the
 /// zombie's object (TCB embedded CNode or CNode table), then destroy the
 /// object and empty the zombie's slot when the count reaches zero.
-fn reduce_zombie(obj: u64, zombie_type: u8, mut n: u64, place: Option<cspace::SlotRef>, tid: usize) {
+fn reduce_zombie(obj: u64, zombie_type: u8, mut n: u64, tid: usize) {
     while n > 0 {
         n -= 1;
         if zombie_type == crate::cap::ZOMBIE_TCB {
             let idx = n as usize;
             let cap = object::tcb_slot(obj, idx);
             let _ = object::tcb_set_slot(obj, idx, crate::cap::EMPTY_CAP);
+            // TCB embedded slots are not MDB-linked in easyos: use the
+            // conservative scan to decide whether this was the last cap.
             finalise_cap_value(cap, None, tid);
         } else {
             let sr = cspace::SlotRef { cnode_id: obj, index: n as usize };
+            let is_final = cspace::is_final_capability(tid, sr);
             let cap = cspace::empty_slot(tid, sr);
-            finalise_cap_value(cap, Some(sr), tid);
+            finalise_cap_value(cap, Some(is_final), tid);
         }
     }
-    let _ = place;
     let _ = object::destroy(obj);
 }
 
@@ -1388,7 +1393,7 @@ pub fn empty_slot_and_finalise(tid: usize, slot: cspace::SlotRef) {
             let obj = crate::cap::obj_id_of(cap.kind());
             if let ObjKind::Tcb(_) = cap.kind() { prepare_tcb_finalise(obj); }
             let _ = cspace::empty_slot(tid, slot);
-            reduce_zombie(obj, zt, n, Some(slot), tid);
+            reduce_zombie(obj, zt, n, tid);
         } else {
             let _ = cspace::empty_slot(tid, slot);
         }
@@ -1398,11 +1403,11 @@ pub fn empty_slot_and_finalise(tid: usize, slot: cspace::SlotRef) {
         let _ = cspace::empty_slot(tid, slot);
         let zt = cap.zombie_type();
         let n = cap.zombie_number();
-        reduce_zombie(cap.zombie_ptr(), zt, n, Some(slot), tid);
+        reduce_zombie(cap.zombie_ptr(), zt, n, tid);
         return;
     }
     let _ = cspace::empty_slot(tid, slot);
-    finalise_cap(cap);
+    finalise_cap(cap, Some(is_final));
 }
 
 /// seL4 `Arch_finaliseCap`: detach a mapped table/IO page table from its
@@ -1496,8 +1501,21 @@ fn finalise_mapping(cap: Cap) {
     }
 }
 
-/// Finalise an object when its last capability is removed.
-pub fn finalise_cap(cap: Cap) {
+/// Finalise an object when a capability to it is removed.
+///
+/// Mirrors seL4 `finaliseCap(cap, final, exposed)`:
+///   * `is_final` is `isFinalCapability(slot)` (no MDB neighbour refers to
+///     the same object); `None` means the caller cannot tell (zombie
+///     reduction) and the conservative `any_cap_to` scan is used.
+///   * A mapped Frame is unmapped by `finalise_mapping` whether or not this
+///     is the final cap (seL4 `Arch_finaliseCap` frame case:
+///     `if (cap_frame_cap_get_capFMappedASID(cap))` without `final`);
+///     PageTable unmap is gated on `final`, as in seL4.
+///   * The object is only destroyed when this was the final reference. The
+///     fast path avoids the O(total caps) `any_cap_to`/`revoke_object_everywhere`
+///     sweep (issue #40) once `is_final` is known and no TCB embedded slot
+///     (not part of the MDB in easyos) still references the object.
+pub fn finalise_cap(cap: Cap, is_final: Option<bool>) {
     let id = crate::cap::obj_id_of(cap.kind());
     if id == 0 { return; }
     match cap.kind() {
@@ -1506,6 +1524,22 @@ pub fn finalise_cap(cap: Cap) {
             // its global-table entry when no capability to it remains (the
             // children are not revoked, only an explicit CNode_Revoke does).
             if !object::any_cap_to(cap.kind()) { let _ = object::untyped_remove(id); }
+        }
+        ObjKind::Frame(_) | ObjKind::PageTable(_) => {
+            // TCB embedded slots are not MDB-linked in easyos: a final MDB cap
+            // still leaves the object alive while a TCB slot holds it.
+            let final_ref = match is_final {
+                Some(f) => f && !object::tcb_embedded_refs(id),
+                None => !object::any_cap_to(cap.kind()),
+            };
+            // Frame: unmap the cap's own mapping regardless of final; PageTable:
+            // only the final cap unmaps (seL4 Arch_finaliseCap).
+            if matches!(cap.kind(), ObjKind::Frame(_)) || final_ref {
+                finalise_mapping(cap);
+            }
+            if final_ref {
+                let _ = object::destroy_leaf_final(id);
+            }
         }
         _ => {
             if !object::any_cap_to(cap.kind()) {

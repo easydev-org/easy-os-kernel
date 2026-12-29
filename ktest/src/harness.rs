@@ -623,6 +623,24 @@ pub(crate) unsafe fn put_hex(mut v: u64) {
         shift -= 4;
     }
 }
+/// Print an unsigned decimal value (used by timing diagnostics).
+pub(crate) unsafe fn put_dec(mut v: u64) {
+    let mut buf = [0u8; 20];
+    let mut n = 0usize;
+    if v == 0 {
+        let _ = syscall_raw(SYS_DEBUG_PUT_CHAR, b'0' as u64, 0, [0; 4], 0, 0);
+        return;
+    }
+    while v > 0 && n < buf.len() {
+        buf[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        let _ = syscall_raw(SYS_DEBUG_PUT_CHAR, buf[n] as u64, 0, [0; 4], 0, 0);
+    }
+}
 /// End the ktest run: halt the machine via DebugHalt.
 pub(crate) unsafe fn exit(_code: u64) -> ! {
     let _ = syscall_raw(SYS_DEBUG_HALT, 0, 0, [0; 4], 0, 0);
