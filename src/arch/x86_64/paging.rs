@@ -994,6 +994,19 @@ pub fn cr3_value(pml4: u64, pcid: u16) -> u64 {
 pub fn free_user_space(pml4: u64) {
     if pml4 == 0 { return; }
     let skip_frame = crate::clock::phys();
+    // Issue #39: build ownership snapshots once (O(entries log entries)) so
+    // each leaf is a binary search instead of three linear scans, and free
+    // leaf frames in batches under one PMM lock.
+    let owned = crate::object::OwnedFrameIndex::build();
+    let untyped_pt = crate::object::UntypedPageIndex::build();
+    let mut batch = [0u64; 256];
+    let mut nb = 0usize;
+    let mut flush = |batch: &mut [u64; 256], nb: &mut usize| {
+        if *nb > 0 {
+            pmm::free_frame_batch(&batch[..*nb]);
+            *nb = 0;
+        }
+    };
     unsafe {
         let pml4p = pml4 as *mut u64;
         for i4 in 1..256usize {
@@ -1020,30 +1033,32 @@ pub fn free_user_space(pml4: u64) {
                         if frame != skip_frame
                             && !is_mmio
                             && !pmm::in_boot_untyped(frame)
-                            && !crate::object::frame_is_owned(frame)
+                            && !owned.contains(frame)
                         {
-                            pmm::free_frame(frame);
+                            batch[nb] = frame; nb += 1;
+                            if nb == batch.len() { flush(&mut batch, &mut nb); }
                         }
                     }
                     let pa = pt as u64;
-                    if !crate::object::pagetable_is_untyped_page(pa) && !pmm::in_boot_untyped(pa) {
+                    if !untyped_pt.contains(pa) && !pmm::in_boot_untyped(pa) {
                         crate::object::forget_pagetable_page(pa);
                         pmm::free_meta_or_frame(pa);
                     }
                 }
                 let pa = pd as u64;
-                if !crate::object::pagetable_is_untyped_page(pa) && !pmm::in_boot_untyped(pa) {
+                if !untyped_pt.contains(pa) && !pmm::in_boot_untyped(pa) {
                     crate::object::forget_pagetable_page(pa);
                     pmm::free_meta_or_frame(pa);
                 }
             }
             let pa = pdpt as u64;
-            if !crate::object::pagetable_is_untyped_page(pa) && !pmm::in_boot_untyped(pa) {
+            if !untyped_pt.contains(pa) && !pmm::in_boot_untyped(pa) {
                 crate::object::forget_pagetable_page(pa);
                 pmm::free_meta_or_frame(pa);
             }
         }
-        if !crate::object::pagetable_is_untyped_page(pml4) && !pmm::in_boot_untyped(pml4) {
+        flush(&mut batch, &mut nb);
+        if !untyped_pt.contains(pml4) && !pmm::in_boot_untyped(pml4) {
             crate::object::forget_pagetable_page(pml4);
             pmm::free_meta_or_frame(pml4);
         }

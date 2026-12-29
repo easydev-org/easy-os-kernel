@@ -537,6 +537,8 @@ pub fn pt_table_at(root: u64, level: u64, vaddr: u64) -> Option<u64> {
 /// are never freed here (seL4: VSpace does not own mapped frames).
 pub fn free_user_space(pml4: u64) {
     if pml4 == 0 { return; }
+    // Issue #39: snapshot once per teardown (O(entries log entries)).
+    let untyped_pt = crate::object::UntypedPageIndex::build();
     unsafe {
         for i2 in 4..256usize {
             let e2 = read_entry(pml4, i2);
@@ -546,12 +548,12 @@ pub fn free_user_space(pml4: u64) {
                 let e1 = read_entry(l1, i1);
                 if e1 & V == 0 || e1 & (R | W | X) != 0 { continue; }
                 let l0 = ((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
-                if !crate::object::pagetable_is_untyped_page(l0) {
+                if !untyped_pt.contains(l0) {
                     crate::object::forget_pagetable_page(l0);
                     crate::pmm::free_meta_or_frame(l0);
                 }
             }
-            if !crate::object::pagetable_is_untyped_page(l1) {
+            if !untyped_pt.contains(l1) {
                 crate::object::forget_pagetable_page(l1);
                 crate::pmm::free_meta_or_frame(l1);
             }
@@ -559,7 +561,7 @@ pub fn free_user_space(pml4: u64) {
         // Only free the root page when it is a kernel-allocated VSpace root
         // (create(VSpace) / new_kernel_space); retyped untyped roots are owned
         // by their untyped, not the PMM. Mirrors x86_64/aarch64.
-        if !crate::object::pagetable_is_untyped_page(pml4) && !crate::pmm::in_boot_untyped(pml4) {
+        if !untyped_pt.contains(pml4) && !crate::pmm::in_boot_untyped(pml4) {
             crate::object::forget_pagetable_page(pml4);
             crate::pmm::free_meta_or_frame(pml4);
         }

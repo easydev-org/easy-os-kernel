@@ -1569,6 +1569,97 @@ pub fn object_extent(id: u64) -> Option<(u64, u64)> {
     Some((e.frame, size))
 }
 
+/// Sorted snapshot of physical ranges owned by live Frame/Untyped objects and
+/// live Untyped object entries, built once per VSpace teardown (issue #39:
+/// `free_user_space` called `frame_is_owned` per leaf, which linearly scanned
+/// untypeds() + frames() + every live object entry — O(pages * entries)).
+/// Building the snapshot once and binary-searching makes teardown
+/// O(entries log entries + pages log entries).
+pub struct OwnedFrameIndex {
+    ranges: alloc::vec::Vec<(u64, u64)>,
+}
+
+impl OwnedFrameIndex {
+    pub fn build() -> OwnedFrameIndex {
+        let mut ranges: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+        for r in untypeds().iter() {
+            if r.device { continue; }
+            let b = r.base & !0xfff;
+            ranges.push((b, b.saturating_add(r.size)));
+        }
+        for r in frames().iter() {
+            if r.device { continue; }
+            let b = r.base & !0xfff;
+            ranges.push((b, b.saturating_add(r.size)));
+        }
+        for i in crate::object::live_entry_addrs() {
+            let e = &(*objs())[i];
+            if !e.live || e.frame == 0 || e.device { continue; }
+            if e.ty == ObjType::Untyped && e.mmio_len != 0 {
+                let b = e.frame & !0xfff;
+                ranges.push((b, b.saturating_add(e.mmio_len)));
+            }
+        }
+        ranges.sort_unstable_by_key(|&(b, _)| b);
+        // Merge overlapping/adjacent ranges so the binary search only needs a
+        // single containment test.
+        let mut merged: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::with_capacity(ranges.len());
+        for (b, e) in ranges {
+            if let Some(last) = merged.last_mut() {
+                if b <= last.1 {
+                    if e > last.1 { last.1 = e; }
+                    continue;
+                }
+            }
+            merged.push((b, e));
+        }
+        OwnedFrameIndex { ranges: merged }
+    }
+
+    #[inline]
+    pub fn contains(&self, frame: u64) -> bool {
+        let f = frame & !0xfff;
+        let ranges = &self.ranges;
+        let mut lo = 0usize;
+        let mut hi = ranges.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let (b, e) = ranges[mid];
+            if f < b { hi = mid; }
+            else if f >= e { lo = mid + 1; }
+            else { return true; }
+        }
+        false
+    }
+}
+
+/// Sorted snapshot of physical pages that are live PageTable objects carved
+/// from untyped memory (so VSpace teardown must not free them to the PMM).
+/// Built once per teardown (issue #39: `pagetable_is_untyped_page` linearly
+/// scanned the PageTable registry per table page).
+pub struct UntypedPageIndex {
+    pages: alloc::vec::Vec<u64>,
+}
+
+impl UntypedPageIndex {
+    pub fn build() -> UntypedPageIndex {
+        let mut pages: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        for r in pagetables().iter() {
+            if !r.borrowed && !r.freeable && !pmm::in_kernel_meta(r.pa) {
+                pages.push(r.pa);
+            }
+        }
+        pages.sort_unstable();
+        pages.dedup();
+        UntypedPageIndex { pages }
+    }
+
+    #[inline]
+    pub fn contains(&self, pa: u64) -> bool {
+        self.pages.binary_search(&pa).is_ok()
+    }
+}
+
 /// Allocation-free check: is physical frame `frame` owned by a live Frame or
 /// Untyped object (so a dying VSpace must not free it to the PMM)? Replaces
 /// `owned_frame_ranges()`'s heap Vec, which was allocated on every VSpace

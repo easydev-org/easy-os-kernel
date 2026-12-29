@@ -416,14 +416,23 @@ static BOOT_UNTYPED_N: SyncCell<usize> = SyncCell::new(0);
 pub fn set_boot_untyped_range(base: u64, len: u64) {
     if base == 0 || len == 0 { return; }
     let n = unsafe { *BOOT_UNTYPED_N.get() };
-    // Overwrite an identical range (re-created) or append a new one.
+    let hi_new = base.saturating_add(len);
+    // Overwrite an identical range (re-created).
     for i in 0..n {
         let (lo, hi) = unsafe { (*BOOT_UNTYPED_RANGES.get())[i] };
-        if lo == base && hi == base.saturating_add(len) { return; }
+        if lo == base && hi == hi_new { return; }
     }
     if n < MAX_BOOT_UNTYPED_RANGES {
         unsafe {
-            (*BOOT_UNTYPED_RANGES.get())[n] = (base, base.saturating_add(len));
+            // Keep the table sorted by base so `in_boot_untyped` can binary
+            // search (issue #39: it was a linear scan per VSpace leaf).
+            let ranges = &mut *BOOT_UNTYPED_RANGES.get();
+            let mut pos = n;
+            while pos > 0 && ranges[pos - 1].0 > base {
+                ranges[pos] = ranges[pos - 1];
+                pos -= 1;
+            }
+            ranges[pos] = (base, hi_new);
             *BOOT_UNTYPED_N.get() = n + 1;
         }
     }
@@ -437,11 +446,41 @@ pub fn in_kernel_meta(addr: u64) -> bool {
 
 pub fn in_boot_untyped(addr: u64) -> bool {
     let n = unsafe { *BOOT_UNTYPED_N.get() };
-    for i in 0..n {
-        let (lo, hi) = unsafe { (*BOOT_UNTYPED_RANGES.get())[i] };
-        if addr >= lo && addr < hi { return true; }
+    let ranges = unsafe { &*BOOT_UNTYPED_RANGES.get() };
+    let mut lo = 0usize;
+    let mut hi = n;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let (b, e) = ranges[mid];
+        if addr < b { hi = mid; }
+        else if addr >= e { lo = mid + 1; }
+        else { return true; }
     }
     false
+}
+
+/// Return a batch of frames to the PMM under a single lock acquisition
+/// (issue #39: `free_user_space` called `free_frame` per leaf, taking the PMM
+/// lock each time). Frames that are boot-untyped/kernel-meta/out of range are
+/// skipped exactly as in `free_frame`.
+pub fn free_frame_batch(addrs: &[u64]) {
+    if addrs.is_empty() { return; }
+    lock();
+    unsafe {
+        let cap = (*BITMAP.get()).cap_frames;
+        let kend = kernel_end();
+        for &addr in addrs {
+            let f = (addr as usize) / FRAME_SIZE;
+            if f >= cap || addr < kend { continue; }
+            if in_boot_untyped(addr) { continue; }
+            if kpool_index(addr).is_some() { continue; }
+            if bit_get(f) {
+                bit_clear(f);
+                (*BITMAP.get()).free += 1;
+            }
+        }
+    }
+    unlock();
 }
 
 pub fn free_frame(addr: u64) {
