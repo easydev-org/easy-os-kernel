@@ -159,9 +159,14 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
 
     // Reply must be linked to the caller, at the head of the call chain, and
     // the caller blocked on reply (seL4 fastpath_reply_recv preconditions).
-    let (caller_i, rsc) = match crate::object::reply_obj_fp_head(reply_obj) {
-        Some(v) => v,
-        None => return false,
+    // Head-of-call-chain check + caller/SC extraction in one ReplyState read
+    // (seL4 fastpath_reply_recv reads reply->replyTCB and reply->replySC).
+    let (caller_i, rsc) = {
+        let r = crate::object::reply_state_at(reply_obj);
+        if r.prev != 0 { return false; }
+        let to = r.to();
+        if to < 0 { return false; }
+        (to, r.sc)
     };
     let caller = caller_i as usize;
     if caller == 0 || caller >= TASKS_LEN.load(Ordering::Relaxed) { return false; }

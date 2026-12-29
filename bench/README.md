@@ -192,6 +192,30 @@ Benchmark note: the `untyped_revoke_child` child untyped is carved from the
 boot untyped (not the shared 4 MiB `ut`), so the shared untyped really has no
 children and `resetUntypedCap` runs as on seL4.
 
+## sel4bench other modules vs easyos (same dev pod, 2026-12-29)
+
+| sel4bench module / metric | easyos | seL4-MCS (same host) |
+|---|---|---|
+| IPC seL4_Call (same vspace, `call_rt`) | 627-650 | 692 |
+| IPC seL4_ReplyRecv (same vspace, `rr_rt`) | 627-650 | 587 |
+| IPC seL4_Call (different vspace) | 1045-1054 | 692 |
+| IPC seL4_ReplyRecv (different vspace) | 1045-1055 | 589 |
+| signal fastpath (`ntfn_send` vs `ntfn_send`) | 204 | 604 |
+| SysYield / seL4_Yield (no thread switch) | 368 | 4831 |
+| SysNBWait / NBWait | 280 | 608 |
+| page map (1 page, `page_map` vs Mapping) | 882 | 1889 |
+| page map/unmap 64 pages teardown | 9049 | 93800 |
+
+Notes: easyos is faster on Call, signal, yield, NBWait and page mapping.
+`seL4_ReplyRecv` is ~10% slower (the reply_recv fastpath does one extra
+ReplyState validation + SC re-donation than seL4's inlined version).
+Cross-vspace is ~50% slower: easyos CORE still issues `mov cr3` with PCID
+NOFLUSH; the remaining gap is the TLB refill for the client's user pages
+(seL4's sel4bench "diff" row reuses one vspace for many iterations; the
+easyos cross row switches CR3 on every Call/ReplyRecv pair).
+sel4bench Fault / Sched / Sync modules have no direct easyos root-task
+counterpart yet (easyos ktest covers fault handling functionally).
+
 ## Latest GitHub Actions KVM run (2026-12-29, run 52508113662, after `c8fe0d6`)
 
 All numbers produced in one CI job on `ubuntu-26.04` (4 vCPU, KVM, pinning
