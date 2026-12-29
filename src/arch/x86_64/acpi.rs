@@ -14,10 +14,14 @@ use crate::sync::SyncCell;
 // out-of-range reads behave as zero so parsing fails cleanly and falls back.
 #[inline]
 fn acpi_mapped(a: u64) -> bool {
-    let top = crate::pmm::ram_top();
-    // The very first pages (IVT/boot data) are reserved, and the kernel sits in
-    // the low region; ACPI tables are always below ram_top and above 0x100000.
-    a >= 0x100000 && a < top
+    // The boot identity map covers at least the low 1 GiB (extended to ram_top
+    // when RAM is larger). QEMU microvm places the ACPI tables in the last
+    // pages of that window (e.g. XSDT at 0x3fffff97 with RAM ending at
+    // 0x3fffc000), and the RSDP itself lives in the legacy BIOS area
+    // (seL4 `acpi_get_rsdp` scans BIOS_PADDR_START 0xe0000 .. 0x100000).
+    // Guard reads only against addresses outside the identity-mapped window.
+    let top = crate::pmm::ram_top().max(1u64 << 30);
+    (a >= 0x100000 || (a >= 0xe0000 && a < 0x100000)) && a < top
 }
 #[inline]
 fn rd8(a: u64) -> u8 { if !acpi_mapped(a) { return 0; } unsafe { core::ptr::read_unaligned(a as *const u8) } }
