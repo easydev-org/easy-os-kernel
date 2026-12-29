@@ -77,19 +77,26 @@ pub fn revoke_and_finalise(tid: usize, root: crate::cspace::SlotRef) -> usize {
 }
 
 /// Remove every TCB embedded slot cap that references object `id` (seL4 MDB
-/// revoke also removes TCB-held caps; returns number cleared).
+/// revoke also removes TCB-held caps; returns number cleared). The TCB slots
+/// are MDB CTEs (seL4 TCB_PTR_CTE_PTR), so clear them through `empty_slot`
+/// (which unlinks them from the MDB list) instead of overwriting the slot.
 pub fn revoke_object_in_tcb_slots(id: u64) -> usize {
     let mut n = 0usize;
+    let mut bases: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     unsafe {
         for i in crate::object::live_entry_addrs() {
-            let e = &mut (*objs())[i];
+            let e = &(*objs())[i];
             if !e.live || e.ty != ObjType::Tcb { continue; }
-            for s in 0..crate::cap::TCB_CNODE_SLOTS {
-                let c = tcb_slot_by_base(e.frame, s);
-                if !c.is_null() && crate::cap::cap_obj_id(&c) == id {
-                    tcb_set_slot_by_base(e.frame, s, crate::cap::EMPTY_CAP);
-                    n += 1;
-                }
+            bases.push(e.frame);
+        }
+    }
+    for base in bases {
+        for s in 0..crate::cap::TCB_CNODE_SLOTS {
+            let sr = crate::cspace::SlotRef { cnode_id: base, index: s };
+            let c = sr.cap(0);
+            if !c.is_null() && crate::cap::cap_obj_id(&c) == id {
+                let _ = crate::cspace::empty_slot(0, sr);
+                n += 1;
             }
         }
     }
@@ -111,22 +118,18 @@ pub fn any_cap_to(kind: crate::cap::ObjKind) -> bool {
             if matches(&c) { return true; }
         }
     }
-    unsafe {
-        for i in crate::object::live_entry_addrs() {
-            let e = &(*objs())[i];
-            if !e.live { continue; }
-            // TCB embedded caps (IPC buffer, cRoot, vRoot, fault/timeout
-            // handler) also hold a capability to their object (D3).
-            if e.ty == ObjType::Tcb {
-                for s in 0..crate::cap::TCB_CNODE_SLOTS { if matches(&tcb_slot_by_base(e.frame, s)) { return true; } }
-                continue;
-            }
-        }
-    }
     let mut found = false;
     crate::object::cnode_for_each(|caps| {
         for s in 0..caps.capacity() {
             if let Some(c) = caps.get(s) { if matches(&c) { found = true; } }
+        }
+    });
+    if found { return true; }
+    // TCB embedded slots are MDB CTEs addressed by the TCB base
+    // (seL4 TCB_PTR_CTE_PTR); they are not in cnode_for_each, so scan them.
+    crate::object::tcb_cte_for_each(|t| {
+        for s in 0..t.capacity() {
+            if let Some(c) = t.get(s) { if matches(&c) { found = true; } }
         }
     });
     found
@@ -146,59 +149,18 @@ pub fn count_caps_to(kind: crate::cap::ObjKind) -> usize {
             if matches(&c) { n += 1; }
         }
     }
-    unsafe {
-        for i in crate::object::live_entry_addrs() {
-            let e = &(*objs())[i];
-            if !e.live { continue; }
-            if e.ty == ObjType::Tcb {
-                for s in 0..crate::cap::TCB_CNODE_SLOTS { if matches(&tcb_slot_by_base(e.frame, s)) { n += 1; } }
-                continue;
-            }
-        }
-    }
     crate::object::cnode_for_each(|caps| {
         for s in 0..caps.capacity() { if let Some(c) = caps.get(s) { if matches(&c) { n += 1; } } }
+    });
+    crate::object::tcb_cte_for_each(|t| {
+        for s in 0..t.capacity() { if let Some(c) = t.get(s) { if matches(&c) { n += 1; } } }
     });
     n
 }
 
-/// True if any TCB embedded CNode slot or task mirror cap still references
-/// object `id`. Those slots are written directly by the kernel (TCB_Configure,
-/// TCB_SetSpace, TCB_SetIPCBuffer, ...) and are not part of the global MDB
-/// list, so `isFinalCapability` cannot see them. Used by the leaf-object fast
-/// path in `finalise_cap` before destroying an object without the full
-/// `any_cap_to` sweep.
-pub fn tcb_embedded_refs(id: u64) -> bool {
-    let matches = |c: &crate::cap::Cap| !c.is_null() && crate::cap::cap_obj_id(c) == id;
-    for t in 0..crate::sched::task_count() {
-        for c in [crate::sched::task_root_cap(t), crate::sched::task_ipcbuf_cap(t),
-                  crate::sched::task_fault_cap(t), crate::sched::task_timeout_cap(t)] {
-            if matches(&c) { return true; }
-        }
-        // Tasks without a CNode root keep their caps in the inline Task table
-        // (not MDB-linked): scan it too.
-        if crate::sched::task(t).cspace == 0 {
-            let caps = crate::sched::task_caps(t);
-            for s in 0..caps.capacity() {
-                if let Some(c) = caps.get(s) { if matches(&c) { return true; } }
-            }
-        }
-    }
-    unsafe {
-        for i in crate::object::live_entry_addrs() {
-            let e = &(*objs())[i];
-            if !e.live || e.ty != ObjType::Tcb { continue; }
-            for s in 0..crate::cap::TCB_CNODE_SLOTS {
-                if matches(&tcb_slot_by_base(e.frame, s)) { return true; }
-            }
-        }
-    }
-    false
-}
-
 /// seL4 `finaliseCap` for a leaf object (Frame / PageTable) whose capability
-/// being deleted is the final reference: `isFinalCapability` said no MDB
-/// neighbour refers to the same object and no TCB embedded slot holds one.
+/// being deleted is the final reference (`isFinalCapability` said no MDB
+/// neighbour refers to the same object; TCB embedded slots are MDB CTEs).
 /// Tear the object down without the O(total caps) `revoke_object_everywhere`
 /// sweep: seL4 has no such sweep (the MDB owns revocation), easyos keeps it
 /// only as a defence-in-depth pass for the generic `destroy` path.
@@ -372,6 +334,7 @@ pub fn destroy(id: u64) -> usize {
                 // detach it before the object memory is released.
                 crate::sched::detach_task_slot(tid);
             }
+            crate::object::tcb_cte_unregister(f);
         }
         if t == ObjType::Vcpu {
             let h = (*objs())[i].frame;
@@ -442,17 +405,25 @@ pub fn destroy(id: u64) -> usize {
         (f, t, rl, fu, vr, dr, dfs, is_dev)
     };
     // seL4 finaliseCap: a TCB embedded slot holding a cap to the object being
-    // destroyed must not keep a dangling reference. Clear matching embedded
-    // caps before revoking user-space capabilities.
+    // destroyed must not keep a dangling reference. TCB slots are MDB CTEs
+    // (seL4 TCB_PTR_CTE_PTR): clear them through empty_slot so the MDB list
+    // stays consistent. (revoke_object_everywhere below repeats the sweep
+    // through the CNode/TCB tables; this early pass covers TCBs whose slot
+    // caps were not reached by the MDB revoke.)
     let dead_kind = crate::cap::obj_id_of_match(id);
+    let mut tcb_bases: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     unsafe {
         for k in crate::object::live_entry_addrs() {
             if k == i || !(*objs())[k].live || (*objs())[k].ty != ObjType::Tcb { continue; }
-            for s in 0..crate::cap::TCB_CNODE_SLOTS {
-                let c = tcb_slot_by_base((*objs())[k].frame, s);
-                if !c.is_null() && dead_kind(c) {
-                    tcb_set_slot_by_base((*objs())[k].frame, s, crate::cap::EMPTY_CAP);
-                }
+            tcb_bases.push((*objs())[k].frame);
+        }
+    }
+    for base in tcb_bases {
+        for s in 0..crate::cap::TCB_CNODE_SLOTS {
+            let sr = crate::cspace::SlotRef { cnode_id: base, index: s };
+            let c = sr.cap(0);
+            if !c.is_null() && dead_kind(c) {
+                let _ = crate::cspace::empty_slot(0, sr);
             }
         }
     }

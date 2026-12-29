@@ -84,13 +84,27 @@ pub fn grant_root_caps(t: usize) -> bool {
     object::tcb_set_prio(tcb_id, MAX_PRIO);
     object::tcb_set_mcp(tcb_id, MAX_PRIO);
     let cnode_cap = Cap::cnode(root_cnode, ROOT_CNODE_SIZE_BITS as u8, 0, (64 - ROOT_CNODE_SIZE_BITS) as u8);
-    object::tcb_set_slot(tcb_id, object::TCB_CTABLE, cnode_cap);
+    // seL4 create_initial_thread: cteInsert(root_cnode_cap, SLOT(InitThreadCNode),
+    // TCB_PTR_CTE_PTR(tcb, tcbCTable)) — the root CNode's InitThreadCNode slot
+    // is the MDB parent of the TCB cTable slot. The root CNode slots are
+    // written by give_cap_raw before this point (slot 2 = InitThreadCNode).
+    let root_slot = |idx: usize| crate::cspace::SlotRef { cnode_id: 0, index: idx };
+    let _ = crate::sched::give_cap_raw(t, CAP_INIT_THREAD_CNODE, cnode_cap);
+    let tcb_base = object::tcb_base_addr(tcb_id).unwrap_or(0);
+    if tcb_base != 0 {
+        crate::cspace::cte_insert_cross(t, cnode_cap, root_slot(CAP_INIT_THREAD_CNODE),
+                                        t, crate::cspace::SlotRef { cnode_id: tcb_base, index: object::TCB_CTABLE });
+    } else {
+        object::tcb_set_slot(tcb_id, object::TCB_CTABLE, cnode_cap);
+    }
     let vs_id = match object::create_vspace_for_root(root_cr3) {
         Some(id) => id,
         None => { puts("[mk]   VSpace alloc failed\n"); return false; }
     };
     let vspace_cap = Cap::new(ObjKind::VSpace(vs_id), Rights::ALL, 0);
-    object::tcb_set_slot(tcb_id, object::TCB_VTABLE, vspace_cap);
+    // The VSpace cap is installed into the TCB vTable slot only after
+    // ASIDPoolAssign marks it mapped (seL4 create_initial_thread inserts the
+    // final mapped cap; the slot stays null until then).
     {
         // The scheduler slot already IS the TCB object's in-memory tcb_t.
         let tt = crate::sched::task_mut(t);
@@ -102,9 +116,10 @@ pub fn grant_root_caps(t: usize) -> bool {
     }
     crate::sched::give_cap_at(t, CAP_INIT_THREAD_TCB, ObjKind::Tcb(tcb_id), Rights::ALL, 0);
 
-    // ---- InitThreadCNode (slot 2), InitThreadVSpace (slot 3: granted after
-    // the ASID pool assigns it an ASID, so the cap is marked mapped) ----
-    let _ = crate::sched::give_cap_raw(t, CAP_INIT_THREAD_CNODE, cnode_cap);
+    // ---- InitThreadCNode (slot 2) was granted above (MDB parent of the TCB
+    // cTable slot, seL4 create_initial_thread); InitThreadVSpace (slot 3) is
+    // granted after the ASID pool assigns it an ASID, so the cap is marked
+    // mapped (and becomes the MDB parent of the TCB vTable slot).
 
     // ---- IRQControl (4), ASIDControl (5), IOPortControl (7) ----
     let _ = crate::sched::give_cap_at(t, CAP_IRQ_CONTROL, ObjKind::IrqControl, Rights::ALL, 0);
@@ -136,8 +151,14 @@ pub fn grant_root_caps(t: usize) -> bool {
         object::vspace_assign_pool(root_cr3, pool, asid);
         let mut vc = vspace_cap;
         vc = vc.set_vspace_mapped(true, asid);
-        object::tcb_set_slot(tcb_id, object::TCB_VTABLE, vc);
         let _ = crate::sched::give_cap_raw(t, CAP_INIT_THREAD_VSPACE, vc);
+        let tcb_base = object::tcb_base_addr(tcb_id).unwrap_or(0);
+        if tcb_base != 0 {
+            crate::cspace::cte_insert_cross(t, vc, root_slot(CAP_INIT_THREAD_VSPACE),
+                                            t, crate::cspace::SlotRef { cnode_id: tcb_base, index: object::TCB_VTABLE });
+        } else {
+            object::tcb_set_slot(tcb_id, object::TCB_VTABLE, vc);
+        }
     }
 
     // ---- InitThreadSC (slot 14): initial scheduling context ----
@@ -182,7 +203,13 @@ pub fn grant_root_caps(t: usize) -> bool {
         if ipb_id != 0 {
             let cap = Cap::new(ObjKind::Frame(ipb_id), Rights::ALL, 0);
             let _ = crate::sched::give_cap_raw(t, CAP_INIT_THREAD_IPCBUFFER, cap);
-            object::tcb_set_slot(tcb_id, object::TCB_BUFFER, cap);
+            let tcb_base = object::tcb_base_addr(tcb_id).unwrap_or(0);
+            if tcb_base != 0 {
+                crate::cspace::cte_insert_cross(t, cap, root_slot(CAP_INIT_THREAD_IPCBUFFER),
+                                                t, crate::cspace::SlotRef { cnode_id: tcb_base, index: object::TCB_BUFFER });
+            } else {
+                object::tcb_set_slot(tcb_id, object::TCB_BUFFER, cap);
+            }
             object::tcb_set_ipcbuf_va(tcb_id, ipb_va);
             crate::sched::task_mut(t).ipcbuf_cap = cap;
         }

@@ -841,6 +841,70 @@ pub fn cnode_table(id: u64) -> Option<&'static mut crate::cap::CapTable> {
     Some(t)
 }
 
+/// TCB embedded CNode (`TCB_PTR_CTE_PTR(tcb, i)`): the TCB object's own
+/// `cte_t[TCB_CNODE_SLOTS]` array at offset 0, treated as a fixed CTE table
+/// whose "cnode id" is the TCB object base address (seL4 `TCB_PTR_CTE_PTR`
+/// derives the CTE from the TCB pointer the same way). This makes the TCB
+/// slots first-class MDB entries: `cteInsert`/`cteDelete`/`isFinalCapability`
+/// link them into the global MDB list exactly like CNode slots.
+///
+/// The table is a view over the TCB object's untyped memory (`owned=false`,
+/// no heap allocation): `tcb_cte_register` records a small CapTable descriptor
+/// keyed by the TCB base, `tcb_cte_unregister` drops it on TCB destroy.
+static TCB_CTES: SyncCell<Option<alloc::vec::Vec<(u64, *mut crate::cap::CapTable)>>> = SyncCell::new(None);
+
+fn tcb_ctes() -> &'static mut alloc::vec::Vec<(u64, *mut crate::cap::CapTable)> {
+    unsafe {
+        if (*TCB_CTES.get()).is_none() { *TCB_CTES.get() = Some(alloc::vec::Vec::new()); }
+        (*TCB_CTES.get()).as_mut().unwrap()
+    }
+}
+
+/// Register the embedded CTE table of TCB object at `base` (its `cte_t[16]`
+/// array). Called when the TCB object is created.
+pub fn tcb_cte_register(base: u64) -> bool {
+    if base == 0 || tcb_cte_lookup(base).is_some() { return base != 0; }
+    let mut t = crate::cap::CapTable::new();
+    if !t.init_in_place(base, crate::cap::TCB_CNODE_RADIX) { return false; }
+    let ptr = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(t));
+    let v = tcb_ctes();
+    if v.try_reserve(1).is_err() {
+        unsafe { drop(alloc::boxed::Box::from_raw(ptr)); }
+        return false;
+    }
+    v.push((base, ptr));
+    true
+}
+
+/// Drop the embedded CTE table descriptor of TCB object at `base` (the TCB
+/// object memory itself is freed by the object teardown).
+pub fn tcb_cte_unregister(base: u64) {
+    let v = tcb_ctes();
+    if let Some(pos) = v.iter().position(|&(b, _)| b == base) {
+        let (_, ptr) = v.swap_remove(pos);
+        if !ptr.is_null() { unsafe { drop(alloc::boxed::Box::from_raw(ptr)); } }
+    }
+}
+
+/// CTE table view of a live TCB object's embedded slots.
+pub fn tcb_cte_lookup(base: u64) -> Option<&'static mut crate::cap::CapTable> {
+    let v = tcb_ctes();
+    for &(b, ptr) in v.iter() {
+        if b == base && !ptr.is_null() { return Some(unsafe { &mut *ptr }); }
+    }
+    None
+}
+
+/// Iterate every live TCB embedded CTE table (the `cte_t[16]` arrays of live
+/// TCB objects, addressed by their TCB base). Used by the object-scan helpers
+/// that walk CNodes, since TCB CTEs are not in the CNode registry.
+pub fn tcb_cte_for_each(mut f: impl FnMut(&mut crate::cap::CapTable)) {
+    let v = tcb_ctes();
+    for &(_, ptr) in v.iter() {
+        if !ptr.is_null() { unsafe { f(&mut *ptr); } }
+    }
+}
+
 /// CNode radix (bits) by object id.
 #[inline]
 pub fn cnode_radix(id: u64) -> Option<u8> {
@@ -857,10 +921,12 @@ pub fn cnode_for_each(mut f: impl FnMut(&mut crate::cap::CapTable)) {
     }
 }
 
-/// Clear every capability referencing object `id` in every CNode table.
+/// Clear every capability referencing object `id` in every CNode table and
+/// every TCB embedded CTE table (seL4 TCB_PTR_CTE_PTR slots are MDB CTEs too).
 pub fn cnode_revoke_all(id: u64) -> usize {
     let mut n = 0;
     cnode_for_each(|t| { n += t.revoke_object(id); });
+    tcb_cte_for_each(|t| { n += t.revoke_object(id); });
     n
 }
 
@@ -1098,6 +1164,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                 return None;
             }
             crate::object::init_tcb_object_memory(base);
+            crate::object::tcb_cte_register(base);
             Some(ep)
         }
         // Reply / IrqHandler / IoPort / IosSpace / EPT / IoPageTable / AsidPool

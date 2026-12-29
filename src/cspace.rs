@@ -14,16 +14,22 @@ use crate::sched;
 pub fn cnode_table(tid: usize, cnode_id: u64) -> Option<&'static mut CapTable> {
     if cnode_id == 0 {
         Some(sched::task_caps_mut(tid))
+    } else if let Some(t) = crate::object::cnode_table(cnode_id) {
+        Some(t)
     } else {
-        crate::object::cnode_table(cnode_id)
+        // A TCB object base addresses its embedded `cte_t[16]` array
+        // (seL4 `TCB_PTR_CTE_PTR`): the TCB slots are first-class MDB CTEs.
+        crate::object::tcb_cte_lookup(cnode_id)
     }
 }
 
 pub fn cnode_table_ref(tid: usize, cnode_id: u64) -> Option<&'static CapTable> {
     if cnode_id == 0 {
         Some(sched::task_caps(tid))
+    } else if let Some(t) = crate::object::cnode_table(cnode_id) {
+        Some(&*t)
     } else {
-        crate::object::cnode_table(cnode_id).map(|t| &*t)
+        crate::object::tcb_cte_lookup(cnode_id).map(|t| &*t)
     }
 }
 

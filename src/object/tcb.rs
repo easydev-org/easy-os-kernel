@@ -128,14 +128,9 @@ pub fn tcb_slot(tcb_id: u64, slot: usize) -> crate::cap::Cap {
     }
 }
 
-pub fn tcb_set_slot(tcb_id: u64, slot: usize, cap: crate::cap::Cap) -> bool {
-    if slot >= crate::cap::TCB_CNODE_SLOTS { return false; }
-    match tcb_base(tcb_id) {
-        Some(b) => { unsafe { tcb_ctes(b)[slot].cap = cap; } }
-        None => return false,
-    }
-    // The TCB's embedded CNode slots are authoritative; mirror into the bound
-    // task's scheduler cache (root/ipcbuf/fault/timeout caps).
+/// Mirror a TCB embedded slot write into the bound task's scheduler cache
+/// (`root_cap` / `ipcbuf_cap` / `fault_cap` / `timeout_cap`).
+pub fn tcb_mirror_slot(tcb_id: u64, slot: usize, cap: crate::cap::Cap) {
     let tid = tcb_bound_tid(tcb_id);
     if tid > 0 && (tid as usize) < crate::sched::task_count() {
         let t = crate::sched::task_mut(tid as usize);
@@ -147,6 +142,47 @@ pub fn tcb_set_slot(tcb_id: u64, slot: usize, cap: crate::cap::Cap) -> bool {
             _ => {}
         }
     }
+}
+
+/// Physical base of the TCB object `tcb_id` (its embedded `cte_t[]` array).
+pub fn tcb_base_addr(tcb_id: u64) -> Option<u64> { tcb_base(tcb_id) }
+
+/// seL4 `installTCBCap` / `invokeTCB_ThreadControlCaps`: replace the capability
+/// in TCB embedded slot `index` (cTable/vTable/buffer/fault/timeout) with
+/// `new_cap`. The old cap is deleted with `cteDelete(rootSlot, true)` (so
+/// `isFinalCapability` decides whether its object is destroyed) and the new
+/// cap is inserted with `cteInsert(newCap, srcSlot, rootSlot)` — the caller's
+/// source slot becomes its MDB parent, exactly as in seL4.
+pub fn tcb_install_cap(tcb_id: u64, index: usize, new_cap: crate::cap::Cap,
+                      src_tid: usize, src_slot: Option<crate::cspace::SlotRef>) -> bool {
+    if index >= crate::cap::TCB_CNODE_SLOTS { return false; }
+    let base = match tcb_base(tcb_id) { Some(b) => b, None => return false };
+    let root = crate::cspace::SlotRef { cnode_id: base, index };
+    // cteDelete(rootSlot, true): finalise the old cap, then empty the CTE.
+    let old = root.cap(0);
+    if !old.is_null() {
+        crate::syscall::empty_slot_and_finalise(0, root);
+    }
+    if !new_cap.is_null() {
+        match src_slot {
+            Some(ss) => crate::cspace::cte_insert_cross(src_tid, new_cap, ss, 0, root),
+            None => { let _ = root.set(0, new_cap); }
+        }
+    }
+    tcb_mirror_slot(tcb_id, index, new_cap);
+    true
+}
+
+/// Kernel-internal direct write of a TCB embedded slot (boot-time setup only;
+/// no MDB parent). Kept for the root-task bootstrap where seL4 uses
+/// `write_slot`-style setup; all runtime TCB invocations use `tcb_install_cap`.
+pub fn tcb_set_slot(tcb_id: u64, slot: usize, cap: crate::cap::Cap) -> bool {
+    if slot >= crate::cap::TCB_CNODE_SLOTS { return false; }
+    match tcb_base(tcb_id) {
+        Some(b) => { unsafe { tcb_ctes(b)[slot].cap = cap; } }
+        None => return false,
+    }
+    tcb_mirror_slot(tcb_id, slot, cap);
     true
 }
 

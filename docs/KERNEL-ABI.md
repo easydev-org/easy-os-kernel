@@ -287,11 +287,16 @@ accounting, per-core VMXON with reference counting on x86.
   `final` guard; PageTable unmap is gated on `final`). Leaf objects (Frame /
   PageTable) whose final cap is deleted take an O(1) teardown path
   (`object::destroy_leaf_final`) instead of the O(total caps)
-  `any_cap_to`/`revoke_object_everywhere` sweep (issue #40). Because easyos
-  writes TCB embedded slots (cTable/vTable/buffer/fault/timeout) directly
-  rather than through `cteInsert`, the leaf fast path checks those slots
-  (`object::tcb_embedded_refs`) before destroying the object; TCB zombie
-  reduction and other non-leaf kinds keep the conservative scan.
+  `any_cap_to`/`revoke_object_everywhere` sweep (issue #40). TCB embedded
+  slots (cTable/vTable/buffer/fault/timeout) are first-class MDB CTEs
+  (`object::tcb_cte_register`: the TCB object's own `cte_t[16]` array at
+  offset 0, addressed by the TCB base exactly like seL4 `TCB_PTR_CTE_PTR`),
+  so `isFinalCapability` sees them through the global MDB list; TCB runtime
+  invocations install them with `object::tcb_install_cap` (`cteDelete` of the
+  old slot + `cteInsert(newCap, srcSlot, rootSlot)`, seL4 `installTCBCap`),
+  and the boot path links them with `cteInsert_cross` under the root CNode's
+  InitThread* slots (`create_initial_thread`). TCB zombie reduction and other
+  non-leaf kinds keep the conservative scan.
 - **TCB**: the TCB object's untyped memory holds `cte_t[16]` at offset 0
   (indices CTable/VTable/Buffer/FaultHandler/TimeoutHandler) and the
   `TcbObjectState` at `TCB_OFFSET` (half the object): user register context,

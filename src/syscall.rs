@@ -1347,12 +1347,14 @@ fn reduce_zombie(obj: u64, zombie_type: u8, mut n: u64, tid: usize) {
     while n > 0 {
         n -= 1;
         if zombie_type == crate::cap::ZOMBIE_TCB {
-            let idx = n as usize;
-            let cap = object::tcb_slot(obj, idx);
-            let _ = object::tcb_set_slot(obj, idx, crate::cap::EMPTY_CAP);
-            // TCB embedded slots are not MDB-linked in easyos: use the
-            // conservative scan to decide whether this was the last cap.
-            finalise_cap_value(cap, None, tid);
+            // seL4 reduceZombie: the zombie points at the TCB's embedded
+            // cte_t[] array; each step is cteDelete(&ctes[n-1], false):
+            // isFinalCapability, finaliseCap, then emptySlot (MDB unlink).
+            let base = match object::tcb_base_addr(obj) { Some(b) => b, None => break };
+            let sr = cspace::SlotRef { cnode_id: base, index: n as usize };
+            let is_final = cspace::is_final_capability(0, sr);
+            let cap = cspace::empty_slot(0, sr);
+            finalise_cap_value(cap, Some(is_final), tid);
         } else {
             let sr = cspace::SlotRef { cnode_id: obj, index: n as usize };
             let is_final = cspace::is_final_capability(tid, sr);
@@ -1526,10 +1528,11 @@ pub fn finalise_cap(cap: Cap, is_final: Option<bool>) {
             if !object::any_cap_to(cap.kind()) { let _ = object::untyped_remove(id); }
         }
         ObjKind::Frame(_) | ObjKind::PageTable(_) => {
-            // TCB embedded slots are not MDB-linked in easyos: a final MDB cap
-            // still leaves the object alive while a TCB slot holds it.
+            // TCB embedded slots are first-class MDB CTEs (seL4
+            // TCB_PTR_CTE_PTR): `isFinalCapability` sees them through the
+            // global MDB list, so no extra TCB-slot scan is needed here.
             let final_ref = match is_final {
-                Some(f) => f && !object::tcb_embedded_refs(id),
+                Some(f) => f,
                 None => !object::any_cap_to(cap.kind()),
             };
             // Frame: unmap the cap's own mapping regardless of final; PageTable:
@@ -1748,10 +1751,12 @@ fn decode_tcb_invocation(
                     None => return Err(SE_ILLEGAL_OPERATION),
                 };
             }
-            // Update the TCB's embedded CNode slots and, if bound, the task.
-            object::tcb_set_slot(tcb_id, object::TCB_CTABLE, c_root);
-            object::tcb_set_slot(tcb_id, object::TCB_VTABLE, v_root);
-            object::tcb_set_slot(tcb_id, object::TCB_BUFFER, bcap);
+            // seL4 invokeTCB_ThreadControlCaps / installTCBCap: the TCB
+            // embedded slots are MDB CTEs; the caller's extra-cap slots become
+            // their MDB parents via cteInsert (the old caps are cteDelete'd).
+            let _ = object::tcb_install_cap(tcb_id, object::TCB_CTABLE, c_root, tid, extra.slots[0]);
+            let _ = object::tcb_install_cap(tcb_id, object::TCB_VTABLE, v_root, tid, extra.slots[1]);
+            let _ = object::tcb_install_cap(tcb_id, object::TCB_BUFFER, bcap, tid, extra.slots[2]);
             object::tcb_set_ipcbuf_va(tcb_id, buffer_addr);
             {
                 let mut ipb_phys = 0u64;
@@ -1794,9 +1799,9 @@ fn decode_tcb_invocation(
                 None => return Err(SE_ILLEGAL_OPERATION),
             };
             if !cspace::is_valid_vspace(&v_root) { return Err(SE_ILLEGAL_OPERATION); }
-            object::tcb_set_slot(tcb_id, object::TCB_FAULT_HANDLER, fh_cap);
-            object::tcb_set_slot(tcb_id, object::TCB_CTABLE, c_root);
-            object::tcb_set_slot(tcb_id, object::TCB_VTABLE, v_root);
+            let _ = object::tcb_install_cap(tcb_id, object::TCB_FAULT_HANDLER, fh_cap, tid, extra.slots[0]);
+            let _ = object::tcb_install_cap(tcb_id, object::TCB_CTABLE, c_root, tid, extra.slots[1]);
+            let _ = object::tcb_install_cap(tcb_id, object::TCB_VTABLE, v_root, tid, extra.slots[2]);
             if target_tid != 0 {
                 let t = sched::task_mut(target_tid);
                 t.fault_cap = fh_cap;
@@ -1831,7 +1836,8 @@ fn decode_tcb_invocation(
                     None => return Err(SE_ILLEGAL_OPERATION),
                 }
             };
-            object::tcb_set_slot(tcb_id, object::TCB_BUFFER, bcap);
+            let _ = object::tcb_install_cap(tcb_id, object::TCB_BUFFER, bcap, tid,
+                if buffer_addr == 0 { None } else { extra.slots[0] });
             object::tcb_set_ipcbuf_va(tcb_id, buffer_addr);
             let mut ipb_phys = 0u64;
             if let ObjKind::Frame(fid) = bcap.kind() {
@@ -1939,7 +1945,7 @@ fn decode_tcb_invocation(
                 return Err(SE_INVALID_CAPABILITY);
             }
             if !valid_fault_handler(&fh_cap) { error::set_invalid_capability(3); return Err(SE_INVALID_CAPABILITY); }
-            object::tcb_set_slot(tcb_id, object::TCB_FAULT_HANDLER, fh_cap);
+            let _ = object::tcb_install_cap(tcb_id, object::TCB_FAULT_HANDLER, fh_cap, tid, extra.slots[2]);
             object::tcb_set_prio(tcb_id, new_prio as u8);
             object::tcb_set_mcp(tcb_id, new_mcp as u8);
             if target_tid != 0 {
@@ -1955,7 +1961,7 @@ fn decode_tcb_invocation(
             if extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
             let fh_cap = extra.caps[0];
             if !valid_fault_handler(&fh_cap) { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
-            object::tcb_set_slot(tcb_id, object::TCB_TIMEOUT_HANDLER, fh_cap);
+            let _ = object::tcb_install_cap(tcb_id, object::TCB_TIMEOUT_HANDLER, fh_cap, tid, extra.slots[0]);
             if target_tid != 0 { sched::task_mut(target_tid).timeout_cap = fh_cap; }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, is_call);
