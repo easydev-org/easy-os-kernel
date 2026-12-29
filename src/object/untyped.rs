@@ -327,6 +327,66 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
     Some((id, kind))
 }
 
+/// Fast zero for untyped memory (object zeroing on retype and
+/// `resetUntypedCap`). `core::ptr::write_bytes` lowers to `memset` whose
+/// `rep stos` is slow under KVM, and LLVM folds plain zero loops back into
+/// memset. seL4's `memzero` stays a vectorised store loop (`-ffreestanding`);
+/// emit the same with SSE2 16-byte stores (x86_64) / volatile word stores.
+#[inline]
+pub fn fast_zero(s: u64, n: usize) {
+    if n == 0 { return; }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let mut p = s as *mut u8;
+        let mut rem = n;
+        core::arch::asm!(
+            "pxor xmm0, xmm0",
+            "2:",
+            "cmp rdx, 64",
+            "jb 3f",
+            "movdqu [rdi], xmm0",
+            "movdqu [rdi+16], xmm0",
+            "movdqu [rdi+32], xmm0",
+            "movdqu [rdi+48], xmm0",
+            "add rdi, 64",
+            "sub rdx, 64",
+            "jmp 2b",
+            "3:",
+            "cmp rdx, 16",
+            "jb 4f",
+            "movdqu [rdi], xmm0",
+            "add rdi, 16",
+            "sub rdx, 16",
+            "jmp 3b",
+            "4:",
+            "test rdx, rdx",
+            "jz 5f",
+            "xor eax, eax",
+            "6:",
+            "mov byte ptr [rdi], al",
+            "inc rdi",
+            "dec rdx",
+            "jnz 6b",
+            "5:",
+            inout("rdi") p,
+            inout("rdx") rem,
+            out("rax") _,
+            out("xmm0") _,
+            options(nostack),
+        );
+        let _ = (p, rem);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe {
+        let p = s as *mut u64;
+        let words = n / 8;
+        for i in 0..words { core::ptr::write_volatile(p.add(i), 0); }
+        let rem = n % 8;
+        let tail = (s + (n - rem) as u64) as *mut u8;
+        for i in 0..rem { core::ptr::write_volatile(tail.add(i), 0); }
+    }
+}
+
 pub fn create_boot_untyped(base: u64, bytes: u64) -> Option<u64> {
     crate::pmm::set_boot_untyped_range(base, bytes);
     if base == 0 || bytes == 0 || bytes % pmm::FRAME_SIZE as u64 != 0 { return None; }

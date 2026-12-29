@@ -109,10 +109,9 @@ pub fn init_vspace_root(base: u64) -> bool {
     if base == 0 || base & 0xfff != 0 { return false; }
     let g = global_root();
     if g == 0 { return false; }
-    unsafe {
-        core::ptr::write_bytes(base as *mut u8, 0, 4096);
-        *(base as *mut u64) = *(g as *const u64);
-    }
+    // The untyped memory was already zeroed by Untyped_Retype; only install
+    // the shared kernel PML4[0] entry (seL4 copyGlobalMappings).
+    unsafe { *(base as *mut u64) = *(g as *const u64); }
     true
 }
 
@@ -994,6 +993,24 @@ pub fn cr3_value(pml4: u64, pcid: u16) -> u64 {
 pub fn free_user_space(pml4: u64) {
     if pml4 == 0 { return; }
     let skip_frame = crate::clock::phys();
+    // Fast path for an empty VSpace (only the shared kernel PML4[0]): do not
+    // build the ownership snapshots (allocates + walks the Frame registry and
+    // PageTable registry) when there are no user mappings at all. seL4
+    // deleteASID on an unused VSpace is likewise O(1).
+    unsafe {
+        let pml4p = pml4 as *const u64;
+        let mut empty = true;
+        for i4 in 1..256usize {
+            if *pml4p.add(i4) & PTE_PRESENT != 0 { empty = false; break; }
+        }
+        if empty {
+            if !pmm::in_boot_untyped(pml4) && !pmm::in_kernel_meta(pml4) {
+                crate::object::forget_pagetable_page(pml4);
+                pmm::free_meta_or_frame(pml4);
+            }
+            return;
+        }
+    }
     // Issue #39: build ownership snapshots once (O(entries log entries)) so
     // each leaf is a binary search instead of three linear scans, and free
     // leaf frames in batches under one PMM lock.

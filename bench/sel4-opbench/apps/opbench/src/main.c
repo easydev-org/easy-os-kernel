@@ -174,17 +174,24 @@ int main(int argc, char **argv)
             /* final delete of a frame: retype + delete its only cap (use a
                free scratch slot; 2000/2001 hold cn/frame until section end) */
             TIMED(res->op[OP_DELETE_FINAL_FRAME], (void)one_retype_delete_at(untyped, seL4_X86_4K, seL4_PageBits, SCRATCH_SLOT + 50));
-            /* untyped revoke with a child endpoint */
+            /* untyped revoke with a child endpoint: carve a 64 KiB child
+               untyped from the 1 MiB `untyped`, carve an endpoint from it,
+               revoke the child (reclaims the endpoint) and delete the child.
+               Both sides use a 1 MiB parent untyped (easyos mcbench uses a
+               dedicated 1 MiB parent for this measurement too). */
             seL4_Word cus = SCRATCH_SLOT + 3;
-            TIMED(res->op[OP_UNTYPED_REVOKE_CHILD], {
-                if (retype_at(untyped, seL4_UntypedObject, 16, cus) == seL4_NoError) {
+            if (retype_at(untyped, seL4_UntypedObject, 16, cus) == seL4_NoError) {
+                /* carve the child untyped once (untimed); the loop is exactly
+                   endpoint retype from the child + revoke the child, same as
+                   easyos mcbench misc */
+                TIMED(res->op[OP_UNTYPED_REVOKE_CHILD], {
                     (void)seL4_Untyped_Retype(cus, seL4_EndpointObject, seL4_EndpointBits,
                                               SEL4UTILS_CNODE_SLOT, SEL4UTILS_CNODE_SLOT,
                                               seL4_WordBits, SCRATCH_SLOT + 4, 1);
                     (void)seL4_CNode_Revoke(cnode, cus, seL4_WordBits);
-                    (void)cap_delete(cnode, cus);
-                }
-            });
+                });
+                (void)cap_delete(cnode, cus);
+            }
         }
         (void)cap_delete(cnode, fslot);
         (void)cap_delete(cnode, SCRATCH_SLOT);

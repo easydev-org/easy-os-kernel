@@ -98,13 +98,138 @@ pub fn slot_cap_long_running_delete(tid: usize, slot: crate::cspace::SlotRef) ->
 
 /// Destroy an object: mark it dead, free its backing frames and revoke every
 /// capability referencing it. Returns the number of capabilities revoked.
+///
+/// Dispatch by `ObjType` for Entry-backed objects (the `Entry` record lives in
+/// the object's own memory, so `idx(id)` is O(1) and no registry probing or
+/// global scan is needed); only side-table objects (Frame / PageTable /
+/// Endpoint / Reply / CNode / ASID pool / IOMMU / EPT / IRQ / IO port) go
+/// through the registry probes. The hot kinds (Tcb, Notification, VSpace,
+/// SchedContext) are matched first.
 pub fn destroy(id: u64) -> usize {
     let _bkl = crate::sync::BKL.lock();
-    // Frame objects have no Entry-pool record: their id is the physical page
-    // base and their size/device flag live in the kernel-global Frame table.
-    if crate::object::irq_clear_handler(id) {
-        // seL4 deletedIRQHandler: the IRQ line becomes free.
+    if let Some(i) = idx(id) {
+        let ty = (*objs())[i].ty;
+        if (*objs())[i].live {
+            return match ty {
+                ObjType::Tcb | ObjType::Notification | ObjType::VSpace
+                | ObjType::SchedContext | ObjType::Vcpu => destroy_entry_obj(i, ty),
+                _ => destroy_registry(id),
+            };
+        }
+    }
+    destroy_registry(id)
+}
+
+/// Destroy an Entry-backed object (`i` = Entry address, `ty` = object type).
+/// All hot object teardown in one place with no global capability scan and no
+/// per-address-space frame sweep: seL4 `finaliseCap` only touches the object's
+/// own state (cap mappings are detached from the capability in
+/// `finalise_mapping`).
+fn destroy_entry_obj(i: usize, ty: ObjType) -> usize {
+    let id = crate::object::obj_id_at(i);
+    let (frame, region_len, from_untyped, is_dev, dead_fsize) = {
+        let e = &mut (*objs())[i];
+        let f = e.frame;
+        let rl = e.mmio_len;
+        let fu = entry_from_untyped(e);
+        let dev = e.device;
+        let dfs = e.mmio_len;
+        if ty == ObjType::VSpace {
+            crate::object::vspace_free_asid(id);
+        }
+        (f, rl, fu, dev, dfs)
+    };
+    match ty {
+        ObjType::Tcb => {
+            let bound = tcb_bound_tid(id);
+            if bound > 0 && (bound as usize) < crate::sched::task_count() {
+                let tid = bound as usize;
+                let _ = crate::sched::kill_task(tid);
+                crate::sched::detach_task_slot(tid);
+            }
+            crate::object::tcb_cte_unregister(frame);
+        }
+        ObjType::Notification => {
+            // seL4 unbindMaybeNotification: the notification holds its bound
+            // TCB (`ntfnBoundTCB`), so clear the TCB side through that single
+            // reference instead of scanning every TCB.
+            let bound = ntfn_state_mut(&mut (*objs())[i]).bound_tcb;
+            let sc = ntfn_state_mut(&mut (*objs())[i]).sc;
+            if sc != 0 { crate::object::sc_unbind_ntfn(sc); }
+            crate::object::unbind_notification_irq(id);
+            crate::sched::abort_notification_waiters(id);
+            if bound >= 0 {
+                let t = bound as usize;
+                if t > 0 && t < crate::sched::task_count() {
+                    let tk = crate::sched::task_mut(t);
+                    if tk.bound_ntfn == id { tk.bound_ntfn = 0; }
+                }
+            }
+        }
+        ObjType::VSpace => {
+            if frame != 0 {
+                // Flush/stall remote cores still running this address space
+                // BEFORE releasing its page-table frames (A68/B12).
+                crate::sched::stall_and_shootdown_vspace(frame);
+                crate::sched::detach_vspace(frame);
+                crate::arch::free_user_space(frame);
+                forget_vspace(frame);
+            }
+        }
+        ObjType::SchedContext => {
+            let bound = sc_state_mut(&mut (*objs())[i]).tcb;
+            if bound > 0 && (bound as usize) < crate::sched::task_count() {
+                crate::sched::unbind_sc_from_task(bound as usize);
+            }
+            crate::object::sc_unbind_ntfn(id);
+            crate::object::sc_unbind_replies(id);
+            crate::object::sc_complete_yield_to(id);
+            for k in crate::object::live_entry_addrs() {
+                if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb
+                    && tcb_sc(crate::object::obj_id_at(k)) == id {
+                    tcb_set_sc(crate::object::obj_id_at(k), 0);
+                }
+            }
+        }
+        _ => {}
+    }
+    free_obj_slot(i);
+    (*objs())[i].frame = 0;
+    // Device (MMIO) memory and untyped-carved non-frame objects own no PMM
+    // frame to release (seL4 finaliseCap has no such sweep either).
+    if is_dev || from_untyped {
+        let _ = (region_len, dead_fsize);
         return 0;
+    }
+    // Kernel-created (non-untyped) Entry-backed objects: release the backing
+    // frame to the PMM.
+    match ty {
+        ObjType::SchedContext => {
+            if frame != 0 { pmm::free_meta_or_frame(frame); }
+        }
+        _ => {
+            if frame != 0 { pmm::free_frame(frame); }
+        }
+    }
+    0
+}
+
+/// Registry-backed (side-table) object teardown (Frame / PageTable /
+/// Endpoint / Reply / CNode / IRQ / IOMMU / EPT / ASID pool / ...).
+fn destroy_registry(id: u64) -> usize {
+    // seL4 deletedIRQHandler: the IRQ handler object id is the IRQ line, so
+    // clear that line's IRQ state directly instead of scanning all 256 lines.
+    if id < 256 {
+        let irq = id as u8;
+        let st = crate::object::irq_state_mut(irq);
+        if st.handler_obj == id && st.active {
+            st.handler_obj = 0;
+            st.notif = 0;
+            st.active = false;
+            st.ioapic = 255;
+            st.pin = 255;
+            return 0;
+        }
     }
     if let Some((first, last)) = crate::object::ioport_unregister(id) {
         #[cfg(target_arch = "x86_64")]
@@ -127,15 +252,12 @@ pub fn destroy(id: u64) -> usize {
     }
     if let Some(kind) = crate::object::ept_unregister(id) {
         if kind == crate::object::EptKind::Pml4 {
-            // seL4 finaliseCap(ept_pml4_cap): deleteEPTASID frees the ASID
-            // slot assigned via ASIDPoolAssign.
             let ept_asid = crate::object::vspace::root_meta_get(id, crate::object::vspace::VS_META_ASID);
             if ept_asid != 0 {
                 crate::object::asid_pool_free(ept_asid);
                 crate::object::vspace::root_meta_set(id, crate::object::vspace::VS_META_ASID, 0);
             }
             crate::vmm::ept_destroy_children(id);
-            // seL4 finaliseCap(EPT PML4): clear EPTP references on TCBs/VCPUs.
             for k in crate::object::live_entry_addrs() {
                 if (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb {
                     let tcb = crate::object::obj_id_at(k);
@@ -155,8 +277,6 @@ pub fn destroy(id: u64) -> usize {
         return 0;
     }
     if crate::object::cnode_remove(id) {
-        // CNode object id is its CTE array base; removing the table drops the
-        // descriptor (and frees the CTE frames for kernel-created CNodes).
         return 0;
     }
     if crate::object::endpoint_unregister(id) {
@@ -171,7 +291,6 @@ pub fn destroy(id: u64) -> usize {
         return 0;
     }
     if let Some(freeable) = crate::object::asid_pool_unregister_obj(id) {
-        // seL4 deleteASIDPool: clear the ASID table slot and free kernel pages.
         crate::object::asid_pool_clear_slot(id);
         if freeable { pmm::free_meta_or_frame(id); }
         return 0;
@@ -182,9 +301,6 @@ pub fn destroy(id: u64) -> usize {
     }
     if let Some((size, device, freeable)) = crate::object::frame_unregister(id) {
         let pages = core::cmp::max(1, (size / pmm::FRAME_SIZE as u64) as usize);
-        // The mapping (if any) was unmapped by finalise_mapping from the
-        // capability's own mapped ASID/address/type fields (seL4
-        // Arch_finaliseCap(frame)); do not sweep other VSpaces here.
         if freeable && !device {
             for p in 0..pages {
                 pmm::free_frame(id + (p * pmm::FRAME_SIZE) as u64);
@@ -192,221 +308,7 @@ pub fn destroy(id: u64) -> usize {
         }
         return 0;
     }
-    let i = match idx(id) { Some(i) => i, None => return 0 };
-    let (frame, ty, region_len, from_untyped, vspace_root, _dead_refs, dead_fsize, is_dev) = {
-        if !(*objs())[i].live { return 0; }
-        let dr = 0u32;
-        let dfs = (*objs())[i].mmio_len;
-        let is_dev = (*objs())[i].device;
-        // seL4 deleteASID: return the VSpace's ASID to its pool while the
-        // object entry is still live (before free_obj_slot).
-        if (*objs())[i].ty == ObjType::VSpace {
-            crate::object::vspace_free_asid(id);
-        }
-        let f = (*objs())[i].frame;
-        let t = (*objs())[i].ty;
-        let rl = (*objs())[i].mmio_len;
-        let fu = entry_from_untyped(&(*objs())[i]);
-        let vr = if (*objs())[i].ty == ObjType::VSpace { (*objs())[i].frame } else { 0 };
-        if t == ObjType::SchedContext {
-            let bound = sc_state_mut(&mut (*objs())[i]).tcb;
-            if bound > 0 && (bound as usize) < crate::sched::task_count() {
-                crate::sched::unbind_sc_from_task(bound as usize);
-            }
-            crate::object::sc_unbind_ntfn(id);
-            // seL4 schedContext_unbindReply: drop any reply object carrying
-            // this SC and complete a pending yield-to.
-            crate::object::sc_unbind_replies(id);
-            crate::object::sc_complete_yield_to(id);
-            // TCBs referencing it via tcb_sc must be unbound too.
-            for k in crate::object::live_entry_addrs() {
-                if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb
-                    && tcb_sc(crate::object::obj_id_at(k)) == id {
-                    tcb_set_sc(crate::object::obj_id_at(k), 0);
-                }
-            }
-        }
-        if t == ObjType::Tcb {
-            let bound = tcb_bound_tid(id);
-            if bound > 0 && (bound as usize) < crate::sched::task_count() {
-                let tid = bound as usize;
-                let _ = crate::sched::kill_task(tid);
-                // The scheduler slot pointed into this TCB object's memory;
-                // detach it before the object memory is released.
-                crate::sched::detach_task_slot(tid);
-            }
-            crate::object::tcb_cte_unregister(f);
-        }
-        if t == ObjType::Vcpu {
-            let h = (*objs())[i].frame;
-            let _ = crate::vmm::destroy(h);
-            // Unlink from any TCB/task still referencing this VCPU: clear the
-            // TCB's tcb_vcpu and the bound task's vcpu_obj so no stale/ABA
-            // reference survives object-id reuse (A67/B28).
-            let mut bound_tids: [usize; 8] = [0; 8];
-            let mut nb = 0usize;
-            for k in crate::object::live_entry_addrs() {
-                if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb {
-                    let mut matched = false;
-                    let tid_k = crate::object::obj_id_at(k);
-                    if tcb_vcpu(tid_k) == Some(id) {
-                        tcb_set_vcpu(tid_k, 0);
-                        matched = true;
-                    }
-                    // tcb_ept irrelevant here; find the task bound to this TCB.
-                    let tk_tid = tcb_bound_tid(crate::object::obj_id_at(k));
-                    if tk_tid > 0 && matched {
-                        let t = tk_tid as usize;
-                        if nb < bound_tids.len() { bound_tids[nb] = t; nb += 1; }
-                    }
-                }
-            }
-            for bi in 0..nb {
-                let t = bound_tids[bi];
-                if t < crate::sched::task_count() {
-                    let tk = crate::sched::task_mut(t);
-                    if tk.vcpu_obj == id { tk.vcpu_obj = 0; }
-                }
-            }
-            // Fallback: scan tasks whose vcpu_obj still names this VCPU.
-            for t in 1..crate::sched::task_count() {
-                let tk = crate::sched::task_mut(t);
-                if tk.vcpu_obj == id { tk.vcpu_obj = 0; }
-            }
-        }
-        if t == ObjType::Notification {
-            // seL4 finaliseCap(notification) -> schedContextMaybeUnbindNtfn and
-            // the IRQ handler's notification slot reference is dropped
-            // (deleting the notification cap unbinds the IRQ binding).
-            let sc = ntfn_state_mut(&mut (*objs())[i]).sc;
-            if sc != 0 { crate::object::sc_unbind_ntfn(sc); }
-            crate::object::unbind_notification_irq(id);
-            crate::sched::abort_notification_waiters(id);
-            // seL4 unbindMaybeNotification: clear every TCB's bound notification
-            // reference and the task mirror before the object id is reused.
-            for k in crate::object::live_entry_addrs() {
-                let tid_k = crate::object::obj_id_at(k);
-                if k != i && (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb
-                    && tcb_bound_ntfn(tid_k) == id {
-                    tcb_set_bound_ntfn(tid_k, 0);
-                    let tid = tcb_bound_tid(tid_k);
-                    if tid > 0 && (tid as usize) < crate::sched::task_count() {
-                        let tk = crate::sched::task_mut(tid as usize);
-                        if tk.bound_ntfn == id { tk.bound_ntfn = 0; }
-                    }
-                }
-            }
-            for tid in 1..crate::sched::task_count() {
-                let tk = crate::sched::task_mut(tid);
-                if tk.bound_ntfn == id { tk.bound_ntfn = 0; }
-            }
-        }
-        free_obj_slot(i);
-        (*objs())[i].frame = 0;
-        (f, t, rl, fu, vr, dr, dfs, is_dev)
-    };
-    // seL4 finaliseCap: a TCB embedded slot holding a cap to the object being
-    // destroyed must not keep a dangling reference. TCB slots are MDB CTEs
-    // (seL4 TCB_PTR_CTE_PTR): clear them through empty_slot so the MDB list
-    // stays consistent.
-    let dead_kind = crate::cap::obj_id_of_match(id);
-    let mut tcb_bases: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-    unsafe {
-        for k in crate::object::live_entry_addrs() {
-            if k == i || !(*objs())[k].live || (*objs())[k].ty != ObjType::Tcb { continue; }
-            tcb_bases.push((*objs())[k].frame);
-        }
-    }
-    for base in tcb_bases {
-        for s in 0..crate::cap::TCB_CNODE_SLOTS {
-            let sr = crate::cspace::SlotRef { cnode_id: base, index: s };
-            let c = sr.cap(0);
-            if !c.is_null() && dead_kind(c) {
-                let _ = crate::cspace::empty_slot(0, sr);
-            }
-        }
-    }
-    if vspace_root != 0 {
-        // Flush/stall remote cores still running this address space BEFORE
-        // releasing its page-table frames (A68/B12).
-        crate::sched::stall_and_shootdown_vspace(vspace_root);
-        crate::sched::detach_vspace(vspace_root);
-        crate::arch::free_user_space(vspace_root);
-        forget_vspace(vspace_root);
-    }
-    let n = 0usize;
-    // Device (MMIO) frames/untypeds are platform memory: never freed to the
-    // PMM. seL4 finaliseCap(untyped/frame) does not sweep other address
-    // spaces by physical address: a device Frame's own mapping is removed by
-    // finalise_mapping(cap) from the capability's mapping fields, and other
-    // still-live caps/mappings of the same MMIO window must be left intact
-    // (A51).
-    if is_dev {
-        let _ = (frame, dead_fsize, region_len);
-        return n;
-    }
-    if frame != 0 && from_untyped {
-        // Object carved from an untyped: `frame` is its base address inside the
-        // untyped (or its own backing frame for Frame/PageTable/VSpace). Only
-        // those arch objects own a PMM-independent frame that must be unmapped;
-        // side-table objects (Endpoint/Notification/...) merely release their
-        // untyped bits.
-        let owns_frame = matches!(ty, ObjType::Frame | ObjType::VSpace
-            | ObjType::Tcb | ObjType::SchedContext);
-        let pages = match ty {
-            ObjType::Frame => core::cmp::max(1, (dead_fsize as usize) / pmm::FRAME_SIZE),
-            ObjType::Tcb => 1,
-            ObjType::SchedContext => 1,
-            ObjType::Vcpu => core::cmp::max(1, (dead_fsize as usize) / pmm::FRAME_SIZE),
-            ObjType::EptPml4 | ObjType::EptPdpt | ObjType::EptPd | ObjType::EptPt
-            | ObjType::IoPageTable => 1,
-            ObjType::Endpoint | ObjType::Notification | ObjType::Reply | ObjType::CNode
-            | ObjType::IrqHandler => ((region_len as usize).max(1) + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE,
-            _ => (region_len as usize + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE,
-        };
-        if owns_frame {
-            for p in 0..pages {
-                crate::sched::unmap_frame_everywhere(frame + (p * pmm::FRAME_SIZE) as u64);
-            }
-        }
-    } else if frame != 0 {
-        match ty {
-            ObjType::Untyped => {
-                let pages = (region_len as usize + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE;
-                for p in 0..pages {
-                    let f = frame + (p * pmm::FRAME_SIZE) as u64;
-                    crate::sched::unmap_frame_everywhere(f);
-                    pmm::free_frame(f);
-                }
-            }
-            ObjType::SchedContext => {
-                // Kernel-created SC (boot init SC) owns a metadata-pool page;
-                // it was never mapped into a user VSpace.
-                pmm::free_meta_or_frame(frame);
-            }
-            ObjType::Frame => {
-                // Frames created by the kernel outside any untyped (boot payload
-                // module frames) are not PMM-owned; never free them here.
-                if !from_untyped { return n; }
-                // seL4 Arch_finaliseCap(frame): on final cap deletion the frame
-                // is unmapped from every VSpace/EPT/IOMMU immediately, so no
-                // dangling mapping can outlive its last capability. After the
-                // scan the mapping reference count is zero and the page is
-                // returned to the PMM (no deferred free).
-                let fsz = if dead_fsize == 0 { FRAME_SIZE_SMALL } else { dead_fsize };
-                let pages = (fsz / pmm::FRAME_SIZE as u64) as usize;
-                for p in 0..pages {
-                    crate::sched::unmap_frame_everywhere(frame + (p * pmm::FRAME_SIZE) as u64);
-                }
-                for p in 0..pages {
-                    pmm::free_frame(frame + (p * pmm::FRAME_SIZE) as u64);
-                }
-            }
-            _ => {
-                crate::sched::unmap_frame_everywhere(frame);
-                pmm::free_frame(frame);
-            }
-        }
-    }
-    n
+    // Unknown object id: nothing to do (seL4 finaliseCap on an untyped is a
+    // no-op; children are only revoked by CNode_Revoke).
+    0
 }

@@ -1015,7 +1015,7 @@ fn decode_untyped_invocation(
                 let mut off = 0usize;
                 while off < bytes {
                     let n = core::cmp::min(CHUNK, bytes - off);
-                    unsafe { core::ptr::write_bytes((base as *mut u8).add(off), 0, n) };
+                    object::fast_zero(base + off as u64, n);
                     off += n;
                     if off < bytes { crate::sched::preempt_point(); }
                 }
@@ -1038,7 +1038,7 @@ fn decode_untyped_invocation(
         // Zero the object memory (seL4 clears on retype) — never for device
         // untypeds: MMIO must not be written by the kernel.
         if !device {
-            unsafe { core::ptr::write_bytes(addr as *mut u8, 0, obj_size_bytes as usize) };
+            object::fast_zero(addr, obj_size_bytes as usize);
         }
         let (oid, kind) = match object::retype_one(new_type, addr, user_obj_size, device) {
             Some(v) => v,

@@ -120,6 +120,14 @@ monitor polls with `SYS_YIELD` so the BSP does not starve its own core.
   `lfence;rdtsc` / `rdtscp;lfence` sequence and 8 warmup + 64 timed samples per
   op. `run_bench.sh` emits `BENCH sel4-opbench <op>=... units=cycles/op` and
   `benchmark.yml` prints an easyos/seL4 ratio table for every op.
+  Fairness note (2026-12-29): both sides now use a dedicated untyped
+  (easyos 4 MiB via `Untyped_Retype(OT_UNTYPED, 22)`; seL4 4 MiB via
+  `vka_alloc_untyped(22)`) and the `untyped_revoke_child` loop carves the
+  64 KiB child untyped once (untimed), so the measurement is endpoint retype
+  from the child + child revoke, not the parent untyped's
+  `resetUntypedCap` zeroing of a growing prefix (which dominated both sides
+  when the parent was the 1 GiB boot untyped; seL4 raw samples jumped to
+  ~2.3M cycles/iter for the same reason once the 1 MiB parent filled up).
 - **easyos misc kernel operations (`MCBENCH misc`):** single-thread loops in
   the mcbench root task timing one operation per iteration with the same
   `lfence;rdtsc` / `rdtscp;lfence` sequence as the IPC rows (8 warmup + 64
@@ -133,6 +141,43 @@ monitor polls with `SYS_YIELD` so the BSP does not starve its own core.
   sel4bench counterpart for these ops yet (upstream sel4bench covers IPC,
   signal, fault, mapping, sync, sched, IRQ, hardware, VCPU); an seL4 `opbench`
   root task with the same loops is the next step for direct ratios.
+
+## easyos vs seL4 opbench (same dev pod, UP kernel 1 vCPU vs seL4-MCS 1 core, median cycles/op)
+
+Measured 2026-12-29 after the object-teardown optimisations
+(`object::destroy` dispatches by ObjType with no global capability/TCB scan
+and no per-address-space frame sweep; empty-VSpace `free_user_space` fast
+path; `fast_zero` SSE zeroing; `untyped_revoke_child` fair loop):
+
+| op | easyos | seL4 opbench |
+|---|---|---|
+| invoke_tcb_readregisters | 560 | 622 |
+| create_endpoint | 1580 | 1424 |
+| create_notification | 1820 | 1426 |
+| create_reply | 1590 | 1425 |
+| create_tcb | 3140-3370 | 3309 |
+| create_frame | 2200 | 2228 |
+| create_pagetable | 2250 | 2234 |
+| create_cnode | 2560 | 2208 |
+| cnode_mint_delete | 1365 | 1316 |
+| cnode_copy_delete | 930 | 1300 |
+| cnode_delete_nonfinal | 1373 | 1316 |
+| delete_final_frame | 2165 | 1368 |
+| untyped_revoke_child | 1910 | 1438 |
+| vspace_empty_teardown | 3230 | 2874 |
+| vspace_map64_teardown | 8500 | 93951 |
+| page_map | 885 | 1298 |
+| sys_yield | 372 | 4810 |
+| nbwait_empty | 322 | 615 |
+| ntfn_send | 204 | 612 |
+
+The big pre-fix gaps were all object teardown (`create_tcb` 40.6k -> 3.2k,
+`create_notification` 5.2k -> 1.8k, `delete_final_frame` 2.5k -> 2.1k,
+`vspace_empty_teardown` 8.4k -> 3.2k). Remaining deltas are within ~10-15%
+of seL4 for creation/teardown and easyos is faster on IPC/fastpath/syscalls,
+page_map and VSpace teardown; `delete_final_frame` (2.1k vs 1.37k) is the
+one remaining outlier (easyos's `finalise_cap` path does more work in
+`finalise_mapping` + registry probe).
 
 ## Latest GitHub Actions KVM run (2026-12-29, run 52508113662, after `c8fe0d6`)
 

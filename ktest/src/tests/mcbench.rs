@@ -721,6 +721,18 @@ unsafe fn mcbench_misc() {
     // root task (ktest/mcbench never allocate that high).
     let base = (root_sz.saturating_sub(512)).min(3800);
     let s0 = base;
+    // Dedicated 4 MiB parent untyped for all misc measurements, matching
+    // seL4 opbench's dedicated `untyped` (vka_alloc_untyped(22)). The boot
+    // untyped is ~1 GiB, so carving and deleting children directly from it
+    // makes resetUntypedCap clear the whole accumulated used prefix on the
+    // next retype (several MB, dominating a single measurement); seL4's
+    // opbench never touches the boot untyped.
+    let misc_slot = s0 + 400;
+    let _ = retype_at(ut, OT_UNTYPED, 22, misc_slot, 1);
+    let ut = misc_slot;
+    let ru_slot = s0 + 401;
+    let _ = retype_at(ut, OT_UNTYPED, 20, ru_slot, 1);
+    let ru = ru_slot;
 
     // ---- 1. invocation decode: no-op TCB_ReadRegisters (generic invocation) ----
     let tcb = make_tcb();
@@ -797,16 +809,21 @@ unsafe fn mcbench_misc() {
                     let _ = cap_delete(f2s);
                 });
                 put_str(" delete_final_frame="); put_dec(del_final);
-                // revoke an untyped child with one child object (endpoint)
+                // revoke an untyped child with one child object (endpoint).
+                // The child untyped is carved once (untimed) so the measured
+                // loop is exactly: retype endpoint from child, revoke child.
+                // (Carving/deleting the child inside the loop would make the
+                // parent untyped's resetUntypedCap clear a growing prefix on
+                // every iteration, dominating the measurement.)
                 let cus = s0 + 3;
+                let _ = retype_at(ru, OT_UNTYPED, 16, cus, 1);
                 let rev = timed_op(MISC_N, || {
-                    let _ = retype_at(ut, OT_UNTYPED, 16, cus, 1);
                     let _ = invoke_caps(cus, INV_UNTYPEDRETYPE,
                         &[OT_ENDPOINT, 4, 0, 0, 0, 1], &[SELF_CNODE]);
                     let _ = invoke_caps(SELF_CNODE, INV_CNODEREVOKE, &[cus, ROOT_DEPTH], &[]);
-                    let _ = cap_delete(cus);
                 });
                 put_str(" untyped_revoke_child="); put_dec(rev);
+                let _ = cap_delete(cus);
             }
             let _ = cap_delete(fslot);
         }
@@ -827,7 +844,6 @@ unsafe fn mcbench_misc() {
             }
         });
         put_str("MCBENCH misc vspace_empty_teardown="); put_dec(vs_empty);
-
         // mapped 64 x 4 KiB frames (fresh VSpace each iteration; frames are
         // pre-created once and re-mapped, so only mapping + teardown is timed)
         let mut frames = [0u64; 64];
@@ -956,5 +972,7 @@ unsafe fn mcbench_misc() {
         }
         put_str("\n");
     }
+    let _ = cap_delete(ru);
+    let _ = cap_delete(misc_slot);
 }
 

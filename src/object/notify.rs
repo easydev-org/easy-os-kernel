@@ -246,7 +246,7 @@ static IRQ_TABLE: crate::sync::SyncCell<[IrqState; 256]> =
     crate::sync::SyncCell::new([const { IrqState::new(IRQ_NONE) }; 256]);
 
 #[inline]
-fn irq_state_mut(irq: u8) -> &'static mut IrqState {
+pub(crate) fn irq_state_mut(irq: u8) -> &'static mut IrqState {
     unsafe { &mut (*IRQ_TABLE.get())[irq as usize] }
 }
 

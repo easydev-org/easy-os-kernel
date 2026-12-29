@@ -100,10 +100,9 @@ pub fn init_vspace_root(base: u64) -> bool {
     if base == 0 || base & 0xfff != 0 { return false; }
     let g = global_root();
     if g == 0 { return false; }
-    unsafe {
-        core::ptr::write_bytes(base as *mut u8, 0, 0x1000);
-        write_entry(base, 0, read_entry(g, 0));
-    }
+    // Untyped memory was already zeroed by Untyped_Retype; only install the
+    // shared kernel mapping entry (seL4 copyGlobalMappings).
+    unsafe { write_entry(base, 0, read_entry(g, 0)); }
     true
 }
 
@@ -544,6 +543,22 @@ pub fn pt_table_at(root: u64, level: u64, vaddr: u64) -> Option<u64> {
 pub fn free_user_space(pml4: u64) {
     if pml4 == 0 { return; }
     let clock_frame = crate::clock::phys();
+    // Fast path for an empty VSpace: skip the ownership snapshots when no
+    // user mappings exist (only the shared kernel entry at L0[0]).
+    unsafe {
+        let mut empty = true;
+        for i0 in 1..256usize {
+            let e0 = read_entry(pml4, i0);
+            if e0 & D_VALID != 0 { empty = false; break; }
+        }
+        if empty {
+            if !crate::pmm::in_boot_untyped(pml4) && !crate::pmm::in_kernel_meta(pml4) {
+                crate::object::forget_pagetable_page(pml4);
+                crate::pmm::free_meta_or_frame(pml4);
+            }
+            return;
+        }
+    }
     // Issue #39: ownership snapshots built once per teardown + batched frees.
     let owned = crate::object::OwnedFrameIndex::build();
     let untyped_pt = crate::object::UntypedPageIndex::build();
