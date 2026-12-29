@@ -209,10 +209,13 @@ children and `resetUntypedCap` runs as on seL4.
 Notes: easyos is faster on Call, signal, yield, NBWait and page mapping.
 `seL4_ReplyRecv` is ~10% slower (the reply_recv fastpath does one extra
 ReplyState validation + SC re-donation than seL4's inlined version).
-Cross-vspace is ~50% slower: easyos CORE still issues `mov cr3` with PCID
-NOFLUSH; the remaining gap is the TLB refill for the client's user pages
-(seL4's sel4bench "diff" row reuses one vspace for many iterations; the
-easyos cross row switches CR3 on every Call/ReplyRecv pair).
+Cross-vspace is ~50% slower (~+400 cycles/round-trip): both sides write CR3
+with a PCID/NOFLUSH value on every switch, but seL4's "diff vspace" row
+measures ~692 cycles (same as same-vspace) while the easyos cross row pays
+~1000 cycles. The extra cost is still under investigation (likely a TLB
+refill caused by the per-task PCID/global-mapping setup or the task-switch
+path; the same-vspace Call/ReplyRecv and all 19 opbench ops are already at or
+below seL4).
 sel4bench Fault / Sched / Sync modules have no direct easyos root-task
 counterpart yet (easyos ktest covers fault handling functionally).
 
