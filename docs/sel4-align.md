@@ -387,3 +387,34 @@ boundaries, not open code work:
   (`coreland_host` + `coreland_qemu`).
 - ktest `vspace_map_missing_table_*` / `vspace_map_after_explicit_pagetable`:
   `Page_Map` FailedLookup MR layout and explicit PageTableMap on all arches.
+
+
+## Known deviations to fix (tracked)
+
+### Global untyped bookkeeping table (`UNTYPEDS`) — NOT seL4
+
+easyos keeps a kernel-global `UNTYPEDS: Vec<UntypedReg { base, size, device }>`
+(src/object/table.rs) populated by `object::untyped_register()` from
+`retype_one(OT_UNTYPED)`, `create_boot_untyped()` and `create_device_untyped()`.
+seL4 has no such table: an untyped is just a capability
+(`capPtr`/`capBlockSize`/`capFreeIndex`/`capIsDevice`), boot writes the untyped
+caps into the root CNode plus the BootInfo `untypedList`, and allocation is
+tracked by the capability's `freeIndex` + MDB children (`ensureNoChildren`,
+`resetUntypedCap`). There is no `untyped_register`/`untyped_lookup`/
+`untyped_contains`.
+
+Why easyos still has it: object memory comes from the PMM rather than untyped
+carving, so `OwnedFrameIndex::build()` (used by `free_user_space` on
+x86_64/aarch64) consults `UNTYPEDS` + `frames()` to decide which physical
+frames a dying VSpace must NOT return to the PMM. `frame_is_owned()` is the
+same check per frame (currently has no caller). The table is therefore a
+compensating mechanism for the PMM-backed object model, not seL4 semantics.
+
+To align (future work):
+- make `free_user_space`/teardown decide frame ownership from the untyped
+  capabilities' `(capPtr, capBlockSize, isDevice)` + the Frame/PageTable
+  object registries (or from the boot untyped ranges, which seL4 boot already
+  has) instead of a separately maintained `UNTYPEDS` table;
+- then delete `UNTYPEDS`/`untyped_register` and the remaining readers
+  (`OwnedFrameIndex::build`, `frame_is_owned`), matching seL4's
+  capability-only untyped model.

@@ -393,7 +393,12 @@ flush when that core is no longer running the VSpace, matching seL4
   `Entry` is a flat 24-byte `repr(C)` record: frame size / PageTable level /
   VCPU size / CNode radix live in `mmio_len`, the MMIO flag in `device`, and
   untyped ownership is derived from the object type and backing pool (no
-  stored `from_untyped`); a CNode's `CapTable` is registered in a
+  stored `from_untyped`); **known deviation (tracked in `docs/sel4-align.md`)**:
+  a kernel-global `UNTYPEDS` table (`untyped_register`) still records
+  `(base, size, device)` for `OwnedFrameIndex`/`frame_is_owned` VSpace-teardown
+  ownership checks — seL4 has no such table (an untyped is only a capability
+  with `capPtr/capBlockSize/capFreeIndex/capIsDevice` + MDB children);
+  a CNode's `CapTable` is registered in a
   kernel-global CNode table keyed by CNode object id rather than embedded in
   `Entry`. The scheduler operates on the TCB object's own
   `tcb_t` (`Task` is `TcbObjectState`); the tid -> slot vector is only the
