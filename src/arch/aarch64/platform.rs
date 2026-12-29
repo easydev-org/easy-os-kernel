@@ -95,7 +95,7 @@ pub fn dtb_info() -> Option<(u64, u64)> {
 
 /// Non-RAM MMIO ranges discovered (DT platforms: the discovered device windows;
 /// the GIC/UART/platform windows are additionally carved by the boot loader).
-pub fn device_ranges(out: &mut [(u64, u64); 8]) -> usize {
+pub fn device_ranges(out: &mut [(u64, u64)]) -> usize {
     // seL4 create_untypeds covers ALL non-RAM platform MMIO, not only the
     // virtio windows: add the qemu-arm-virt GIC distributor/CPU interface/
     // redistributor and PL011 UART windows so ring 3 can obtain Device caps

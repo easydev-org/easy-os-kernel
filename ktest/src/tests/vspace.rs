@@ -112,7 +112,11 @@ pub(crate) unsafe fn run() {
     let mut dev_bits = 0u64;
     for i in 0..(uend - ustart).min(50) as usize {
         let d = *((arch::STARTUP_VA as *const u64).add(BI_UNTYPED_LIST + i * 2 + 1));
-        if (d >> 8) & 1 == 1 { dev_slot = ustart + i as u64; dev_bits = d & 0xff; break; }
+        // Pick a 4 KiB page-granular device untyped: the low RAM gap (BIOS
+        // area 0xf0000, bits 16) and the ACPI table block are larger device
+        // untypeds now listed before the page-granular MMIO windows, so the
+        // first isDevice entry is no longer guaranteed to be 4 KiB.
+        if (d >> 8) & 1 == 1 && (d & 0xff) == 12 { dev_slot = ustart + i as u64; dev_bits = d & 0xff; break; }
     }
     check(dev_slot != 0 && dev_bits == 12, "vspace_device_untyped_present");
     if dev_slot != 0 {

@@ -81,7 +81,7 @@ pub fn dtb_info() -> Option<(u64, u64)> {
 
 /// Non-RAM MMIO ranges discovered (DT platforms: the discovered device windows;
 /// the GIC/UART/platform windows are additionally carved by the boot loader).
-pub fn device_ranges(out: &mut [(u64, u64); 8]) -> usize {
+pub fn device_ranges(out: &mut [(u64, u64)]) -> usize {
     // seL4 create_untypeds covers all non-RAM platform MMIO: qemu-riscv-virt
     // CLINT, PLIC, PL011 UART and the Goldfish RTC.
     const PLATFORM_MMIO: [(u64, u64); 4] = [

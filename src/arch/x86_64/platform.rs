@@ -129,10 +129,19 @@ pub fn dtb_info() -> Option<(u64, u64)> { None }
 /// cover the platform's non-RAM physical space). On x86 microvm the device
 /// space is the [0xF000_0000, 0x1_0000_0000) MMIO hole (LAPIC, IOAPIC, PCI
 /// ECAM/MCFG, virtio-mmio, ...). Entries are (base, len).
-pub fn device_ranges(out: &mut [(u64, u64); 8]) -> usize {
-    let ranges: [(u64, u64); 7] = [
+pub fn device_ranges(out: &mut [(u64, u64)]) -> usize {
+    // The PCI/MMIO hole is split around the ACPI GED register page
+    // (0xfea0_0000..0xfea0_1000, QEMU microvm hw-reduced ACPI sleep/reset
+    // registers) so the kernel can hand that page out as its own 4 KiB
+    // device untyped (the merge pass gives the lower-base coarse range
+    // priority, so the page must not be covered by it). The split points are
+    // 2 MiB-aligned / leave the virtio-mmio window (0xfeb0_0000) as its own
+    // page-granular slot windows.
+    let ranges: [(u64, u64); 9] = [
         (0x0000_0000_000f_0000, 0x1000),   // legacy BIOS/ROM area (low)
-        (0xe000_0000, 0x4000_0000),        // PCI ECAM/MCFG + device MMIO window
+        (0xe000_0000, 0x1ea0_0000),        // PCI ECAM/MCFG + MMIO up to GED
+        (0xfea0_1000, 0x000f_f000),        // GED+1 .. virtio-mmio window
+        (0xfeb0_4000, 0x1f4f_c000),        // above virtio-mmio .. 0x1_2000_0000
         (0xfec0_0000, 0x0001_0000),        // IOAPIC + LAPIC window
         (0xfed0_0000, 0x0010_0000),        // HPET / TPM / I/O APIC window
         (0xfee0_0000, 0x0010_0000),        // LAPIC + reserved MMIO

@@ -224,11 +224,42 @@ pub fn grant_root_caps(t: usize) -> bool {
         for i in 0..nslots as u64 {
             if let Some((b, l)) = crate::platform::slot_window(i) { push_iv(b, l, true); }
         }
-        let mut ranges: [(u64, u64); 8] = [(0, 0); 8];
+        // ACPI event/GED register window (hw-reduced ACPI reset/sleep), x86
+        // microvm: GED_MMIO_BASE_REGS = 0xfea0_0200, page 0xfea0_0000. Pushed
+        // page-granular before the coarse PCI/MMIO hole so the merge pass gives
+        // it its own 4 KiB device untyped (platform maps it for power-off).
+        #[cfg(target_arch = "x86_64")]
+        push_iv(0xfea0_0000, 0x1000, true);
+        let mut ranges: [(u64, u64); 10] = [(0, 0); 10];
         let nr = crate::platform::device_ranges(&mut ranges);
         for r in 0..nr {
             let (b, l) = ranges[r];
             push_iv(b, l, false);
+        }
+        // seL4 create_untypeds: every non-RAM physical interval of the boot
+        // memory map (ACPI tables, BIOS/RSDP area, reserved holes) becomes a
+        // device untyped so ring-3 services can retype Frames over it (e.g.
+        // platform reads the ACPI tables and the FADT reset/sleep registers).
+        // Push these BEFORE the coarse platform ranges so a 4 KiB page-granular
+        // window (GED, virtio-mmio) keeps its granularity when it sits inside
+        // a larger range (the PCI/MMIO hole): the merge pass gives the lower
+        // base priority, so page-granular intervals are pushed first.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let si = PVH_START_INFO.load(core::sync::atomic::Ordering::Relaxed);
+            if si != 0 {
+                crate::boot::for_each_mmap(si, |addr, size, ty| {
+                    if ty != crate::boot::MEM_RAM && addr != 0 && size != 0 {
+                        // Skip the legacy low page 0..0x1000 (IVT/boot data is
+                        // not a usable device window) and cap huge non-RAM
+                        // regions (the 1 GiB PCI/MMIO window is already listed
+                        // by platform::device_ranges).
+                        if addr >= 0x1000 && size <= (1u64 << 24) {
+                            push_iv(addr, size, false);
+                        }
+                    }
+                });
+            }
         }
         // Sort by base (insertion sort; tiny array).
         for i in 1..n_iv {
