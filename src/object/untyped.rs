@@ -349,10 +349,6 @@ pub fn create_device_untyped(base: u64, bytes: u64) -> Option<u64> {
 
 pub fn boot_untyped_id() -> u64 { BOOT_UNTYPED_ID.load(Ordering::Relaxed) }
 
-pub fn untyped_info(id: u64) -> Option<(u64, u64)> {
-    crate::object::untyped_lookup(id).map(|(base, size, _)| (base, size))
-}
-
 pub const FRAME_SIZE_SMALL: u64 = 4096;
 pub const FRAME_SIZE_LARGE: u64 = 0x20_0000;
 pub const FRAME_SIZE_HUGE: u64 = 0x4000_0000;
@@ -395,13 +391,3 @@ pub fn init_boot_untyped(pages: usize) {
     }
 }
 
-/// Untyped allocation is tracked solely by the capability's `free_index`
-/// (seL4 model); there is no out-of-object allocation bitmap side table.
-pub(crate) fn clear_untyped_bits_for(_frame: u64, _pages: usize) {}
-
-/// seL4 `resetUntypedCap` allocation-state part: clear the untyped's page
-/// bitmap so every frame is free again (called after all children are revoked).
-pub fn untyped_reset_bits(_id: u64) {
-    // The untyped's cap free_index is reset by the caller (Untyped_Retype);
-    // no side-table bitmap exists to clear.
-}

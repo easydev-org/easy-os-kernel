@@ -2341,16 +2341,6 @@ pub fn ap_scheduler_loop(core: usize) -> ! {
     return_to_user();
 }
 
-pub fn revoke_object_everywhere(id: u64) -> usize {
-    let mut n = 0;
-    for i in 0..task_count() {
-        n += task_caps_mut(i).revoke_object(id);
-    }
-    n += crate::object::cnode_revoke_all(id);
-    n += crate::object::revoke_object_in_tcb_slots(id);
-    n
-}
-
 /// Deliver a user-mode fault (seL4 `handleFault`): record the fault in the TCB
 /// and send it to the thread's fault endpoint.
 pub fn deliver_user_fault(words: &[u64], vector: u64, addr: u64, _rip: u64, err: u64) {

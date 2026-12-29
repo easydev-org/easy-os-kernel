@@ -552,11 +552,6 @@ pub fn largest_free_run() -> Option<(u64, usize)> {
 /// Refuses if any frame in the range is not free. Returns false otherwise.
 /// Reserve an arbitrary physical range `[addr, addr+len)` from the PMM (used
 /// for boot payload modules that must not appear in the RAM untypeds).
-/// True when `addr` lies inside any live untyped object (RAM or device).
-pub fn in_any_untyped(addr: u64) -> bool {
-    crate::object::in_any_untyped(addr)
-}
-
 pub fn reserve_range(addr: u64, len: u64) -> bool {
     if len == 0 { return false; }
     let lo = (addr / FRAME_SIZE as u64) as usize;

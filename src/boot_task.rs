@@ -432,7 +432,6 @@ pub fn grant_root_caps(t: usize) -> bool {
                         untyped_count += 1;
                         slot += 1;
                     } else {
-                        object::untyped_remove(uid);
                         break;
                     }
                 }
@@ -454,8 +453,6 @@ pub fn grant_root_caps(t: usize) -> bool {
                 untyped_list[untyped_count] = (pg, bits, 1);
                 untyped_count += 1;
                 slot += 1;
-            } else {
-                object::untyped_remove(uid);
             }
         }
     }

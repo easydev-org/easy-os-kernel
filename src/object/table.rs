@@ -292,48 +292,6 @@ pub fn untyped_register(base: u64, size: u64, device: bool) -> bool {
     true
 }
 
-/// Remove an untyped region from the global table (teardown).
-pub fn untyped_unregister(base: u64) -> bool {
-    let v = untypeds();
-    if let Some(pos) = v.iter().position(|r| r.base == base) {
-        v.swap_remove(pos);
-        return true;
-    }
-    false
-}
-
-/// `(base, size, device)` of the live untyped region starting at `base`.
-#[inline]
-pub fn untyped_lookup(base: u64) -> Option<(u64, u64, bool)> {
-    let v = untypeds();
-    for r in v.iter() {
-        if r.base == base { return Some((r.base, r.size, r.device)); }
-    }
-    None
-}
-
-/// Remove the untyped region starting at `base` (used when an untyped cap is
-/// destroyed/revoked and no live reference remains).
-pub fn untyped_remove(base: u64) -> bool { untyped_unregister(base) }
-
-/// True when `addr` lies inside any untyped region.
-pub fn untyped_contains(addr: u64) -> bool {
-    let v = untypeds();
-    for r in v.iter() {
-        if addr >= r.base && addr < r.base.saturating_add(r.size) { return true; }
-    }
-    false
-}
-
-/// True when `addr` lies inside a device (MMIO) untyped region.
-pub fn untyped_device_contains(addr: u64) -> bool {
-    let v = untypeds();
-    for r in v.iter() {
-        if r.device && addr >= r.base && addr < r.base.saturating_add(r.size) { return true; }
-    }
-    false
-}
-
 // ---- Kernel-global Frame table (seL4: a Frame object is the physical page
 // itself; its id is the page base address and its size/device flag live in
 // the frame capability. The kernel keeps the live-frame registry keyed by
@@ -895,39 +853,10 @@ pub fn tcb_cte_lookup(base: u64) -> Option<&'static mut crate::cap::CapTable> {
     None
 }
 
-/// Iterate every live TCB embedded CTE table (the `cte_t[16]` arrays of live
-/// TCB objects, addressed by their TCB base). Used by the object-scan helpers
-/// that walk CNodes, since TCB CTEs are not in the CNode registry.
-pub fn tcb_cte_for_each(mut f: impl FnMut(&mut crate::cap::CapTable)) {
-    let v = tcb_ctes();
-    for &(_, ptr) in v.iter() {
-        if !ptr.is_null() { unsafe { f(&mut *ptr); } }
-    }
-}
-
 /// CNode radix (bits) by object id.
 #[inline]
 pub fn cnode_radix(id: u64) -> Option<u8> {
     cnode_table(id).map(|t| t.bits)
-}
-
-/// Iterate every registered CNode capability table.
-pub fn cnode_for_each(mut f: impl FnMut(&mut crate::cap::CapTable)) {
-    let v = cnodes();
-    for r in v.iter_mut() {
-        if r.id != 0 && !r.table.is_null() {
-            unsafe { f(&mut *r.table); }
-        }
-    }
-}
-
-/// Clear every capability referencing object `id` in every CNode table and
-/// every TCB embedded CTE table (seL4 TCB_PTR_CTE_PTR slots are MDB CTEs too).
-pub fn cnode_revoke_all(id: u64) -> usize {
-    let mut n = 0;
-    cnode_for_each(|t| { n += t.revoke_object(id); });
-    tcb_cte_for_each(|t| { n += t.revoke_object(id); });
-    n
 }
 
 /// Offset of the bookkeeping `Entry` record inside a VSpace root page: the
@@ -1756,32 +1685,6 @@ pub fn frame_is_owned(frame: u64) -> bool {
             let b = e.frame & !0xfff;
             if e.mmio_len != 0 && f >= b && f < b.saturating_add(e.mmio_len) { return true; }
         }
-    }
-    false
-}
-
-#[inline]
-/// True when `addr` lies inside any live untyped object (RAM or device).
-pub fn in_any_untyped(addr: u64) -> bool {
-    if untyped_contains(addr) { return true; }
-    for i in crate::object::live_entry_addrs() {
-        let e = &(*objs())[i];
-        if e.live && e.ty == ObjType::Untyped && e.frame != 0
-            && addr >= e.frame && addr < e.frame.saturating_add(e.mmio_len) {
-            return true;
-        }
-    }
-    false
-}
-
-/// True if `frame` is device memory (a live device Frame or inside a device
-/// untyped). Device frames are never returned to the PMM.
-pub fn is_device_frame(frame: u64) -> bool {
-    let f = frame & !0xfff;
-    if untyped_device_contains(f) { return true; }
-    let v = frames();
-    for r in v.iter() {
-        if r.device && (r.base & !0xfff) == f { return true; }
     }
     false
 }

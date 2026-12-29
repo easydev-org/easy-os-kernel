@@ -1143,21 +1143,6 @@ impl CapTable {
         *self.cte_mut(b).unwrap() = ca;
         true
     }
-    /// Clear every slot whose capability references object id `id` (used when
-    /// an object is destroyed: seL4 has no such sweep because destroy walks
-    /// the object's own MDB list; easyos keeps the object-id sweep as a
-    /// defence-in-depth pass).
-    pub fn revoke_object(&mut self, id: u64) -> usize {
-        let mut n = 0;
-        for i in 0..self.capacity() {
-            let c = self.get_raw(i);
-            if !c.is_null() && cap_obj_id(&c) == id {
-                if let Some(cte) = self.cte_mut(i) { *cte = Cte::EMPTY; }
-                n += 1;
-            }
-        }
-        n
-    }
     pub fn first_free(&self) -> Option<usize> {
         for i in 0..self.capacity() { if self.is_empty(i) { return Some(i); } }
         None

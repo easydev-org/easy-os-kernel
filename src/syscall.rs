@@ -1021,7 +1021,6 @@ fn decode_untyped_invocation(
                 }
             }
         }
-        object::untyped_reset_bits(untyped_id);
     }
     let obj_size_bytes = 1u64 << object_size;
     let aligned = (free_index + obj_size_bytes - 1) & !(obj_size_bytes - 1);
