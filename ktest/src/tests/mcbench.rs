@@ -814,13 +814,17 @@ unsafe fn mcbench_misc() {
         put_str("\n");
     }
 
-    // ---- 4. VSpace teardown: empty VSpace, mapped VSpace (64 pages), and
-    //        mapped + PageTable objects (explicit untyped tables) ----
+    // ---- 4. VSpace teardown: empty VSpace (retype + ASIDPoolAssign +
+    //        delete), and mapped VSpace (64 pages, explicit PageTable objects
+    //        required by seL4 Page_Map) ----
     {
-        // empty VSpace create+delete
+        // empty VSpace create (+ ASID assign) + delete
         let vs_empty = timed_op(MISC_N, || {
             let vs = misc_retype(ut, OT_VSPACE, 12, s0);
-            if !is_err(vs) { let _ = cap_delete(s0); }
+            if !is_err(vs) {
+                let _ = asid_pool_assign(s0);
+                let _ = cap_delete(s0);
+            }
         });
         put_str("MCBENCH misc vspace_empty_teardown="); put_dec(vs_empty);
 
@@ -835,23 +839,80 @@ unsafe fn mcbench_misc() {
             frames[i] = sl; nf += 1;
         }
         if nf == 64 {
-            let vs_mapped = timed_op(MISC_N, || {
+            // Pre-create the explicit page tables once: a page-table cap can be
+            // mapped into only one VSpace at a time, so they are re-created per
+            // iteration (untimed) and the teardown (cap_delete) is what times.
+            let mut vs_mapped_sum = 0u64;
+            for it in 0..MISC_N + MISC_WARM {
                 let vs = misc_retype(ut, OT_VSPACE, 12, s0);
-                if !is_err(vs) {
-                    for i in 0..64usize {
-                        let va = arch::TEST_VA + (i as u64) * 0x1000;
-                        let _ = invoke_caps(frames[i], page_map_label(), &[va, R_READWRITE, 0], &[vs]);
+                if is_err(vs) { break; }
+                let _ = asid_pool_assign(s0);
+                let mut pt_slots = [0u64; 8];
+                let mut npt = 0usize;
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let base = s0 + 200;
+                    let pdpt = retype_at(ut, OT_X86_PDPT, 12, base, 1);
+                    if !is_err(pdpt) {
+                        let _ = invoke_caps(pdpt, al::X86_PDPT_MAP, &[arch::TEST_VA, 0], &[vs]);
+                        pt_slots[0] = pdpt; npt = 1;
                     }
-                    let _ = cap_delete(s0);
+                    let pd = retype_at(ut, OT_PAGE_DIRECTORY, 12, base + 1, 1);
+                    if !is_err(pd) {
+                        let _ = invoke_caps(pd, al::X86_PAGE_DIRECTORY_MAP, &[arch::TEST_VA, 0], &[vs]);
+                        pt_slots[1] = pd; npt = 2;
+                    }
+                    let pt = retype_at(ut, OT_PAGE_TABLE, 12, base + 2, 1);
+                    if !is_err(pt) {
+                        let _ = invoke_caps(pt, al::X86_PAGE_TABLE_MAP, &[arch::TEST_VA, 0], &[vs]);
+                        pt_slots[2] = pt; npt = 3;
+                    }
                 }
-            });
+                for i in 0..64usize {
+                    let va = arch::TEST_VA + (i as u64) * 0x1000;
+                    let _ = invoke_caps(frames[i], page_map_label(), &[va, R_READWRITE, 0], &[vs]);
+                }
+                let t0 = ts_before();
+                let _ = cap_delete(s0);
+                let t1 = ts_after();
+                if it >= MISC_WARM { vs_mapped_sum = vs_mapped_sum.wrapping_add(t1.wrapping_sub(t0)); }
+                for k in 0..npt { let _ = cap_delete(pt_slots[k]); }
+                // put the frames back in the free list for the next iteration
+                for i in 0..64usize {
+                    let _ = invoke_caps(frames[i], page_map_label(), &[arch::TEST_VA + (i as u64) * 0x1000, R_READWRITE, 0], &[SELF_VSPACE]);
+                }
+            }
+            let vs_mapped = if MISC_N == 0 { 0 } else { vs_mapped_sum / MISC_N };
             put_str(" vspace_map64_teardown="); put_dec(vs_mapped);
-            // re-map same frames without teardown (map only)
+            // map + unmap single page with leaf tables pre-created
             let vs_map_only = {
                 let vs = misc_retype(ut, OT_VSPACE, 12, s0 + 1);
                 let mut t = 0u64;
                 if !is_err(vs) {
-                    // warmup map on this VSpace then time 64 unmap+map cycles
+                    let _ = asid_pool_assign(s0 + 1);
+                    // create PDPT/PD/PT objects and map them (seL4 explicit
+                    // page-table model); uses the rotating VA window.
+                    let mut pt_slots = [0u64; 8];
+                    let mut npt = 0usize;
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        let base = s0 + 200;
+                        let pdpt = retype_at(ut, OT_X86_PDPT, 12, base, 1);
+                        if !is_err(pdpt) {
+                            let _ = invoke_caps(pdpt, al::X86_PDPT_MAP, &[arch::TEST_VA, 0], &[vs]);
+                            pt_slots[0] = pdpt; npt = 1;
+                        }
+                        let pd = retype_at(ut, OT_PAGE_DIRECTORY, 12, base + 1, 1);
+                        if !is_err(pd) {
+                            let _ = invoke_caps(pd, al::X86_PAGE_DIRECTORY_MAP, &[arch::TEST_VA, 0], &[vs]);
+                            pt_slots[1] = pd; npt = 2;
+                        }
+                        let pt = retype_at(ut, OT_PAGE_TABLE, 12, base + 2, 1);
+                        if !is_err(pt) {
+                            let _ = invoke_caps(pt, al::X86_PAGE_TABLE_MAP, &[arch::TEST_VA, 0], &[vs]);
+                            pt_slots[2] = pt; npt = 3;
+                        }
+                    }
                     for i in 0..64usize {
                         let va = arch::TEST_VA + (i as u64) * 0x1000;
                         let _ = invoke_caps(frames[i], page_map_label(), &[va, R_READWRITE, 0], &[vs]);
@@ -870,6 +931,7 @@ unsafe fn mcbench_misc() {
                         let _ = invoke_caps(frames[(i as usize) & 63], page_unmap_label(), &[va], &[vs]);
                     }
                     t = sum / MISC_N;
+                    for k in 0..npt { let _ = cap_delete(pt_slots[k]); }
                     let _ = cap_delete(s0 + 1);
                 }
                 t
