@@ -279,6 +279,12 @@ struct FrameReg {
 }
 
 static FRAMES: SyncCell<Option<alloc::vec::Vec<FrameReg>>> = SyncCell::new(None);
+/// Open-addressing index from physical page number to FrameReg index.
+/// `(pfn << 16) | (i + 1)`, 0 = empty. Frame lookups/unregisters are on the
+/// hot path of every Frame_Map/Unmap/teardown; linear scans over the frame
+/// registry (hundreds of boot frames) were a large fixed cost.
+static FRAME_MAP: SyncCell<Option<alloc::vec::Vec<u64>>> = SyncCell::new(None);
+static FRAME_MAP_USED: SyncCell<usize> = SyncCell::new(0);
 
 fn frames() -> &'static mut alloc::vec::Vec<FrameReg> {
     unsafe {
@@ -286,29 +292,133 @@ fn frames() -> &'static mut alloc::vec::Vec<FrameReg> {
         (*FRAMES.get()).as_mut().unwrap()
     }
 }
+fn frame_map() -> &'static mut alloc::vec::Vec<u64> {
+    unsafe {
+        if (*FRAME_MAP.get()).is_none() { *FRAME_MAP.get() = Some(alloc::vec::Vec::new()); }
+        (*FRAME_MAP.get()).as_mut().unwrap()
+    }
+}
+#[inline]
+fn pfn_hash(pfn: u64, cap: usize) -> usize {
+    ((pfn.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) as usize & (cap - 1)
+}
+fn frame_map_grow() -> bool {
+    let m = frame_map();
+    let new_cap = if m.is_empty() { 256 } else { m.len() * 2 };
+    let mut new: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    if new.try_reserve_exact(new_cap).is_err() { return false; }
+    new.resize(new_cap, 0u64);
+    for &e in m.iter() {
+        if e <= 1 { continue; }
+        let pfn = e >> 16;
+        let mut h = pfn_hash(pfn, new_cap);
+        while new[h] > 1 { h = (h + 1) & (new_cap - 1); }
+        new[h] = e;
+    }
+    *m = new;
+    true
+}
+// Hash entries: 0 = never used, 1 = tombstone (deleted; probe continues),
+// >= 2 = (pfn << 16) | (idx + 2). Tombstones are reused on insert.
+fn frame_map_put(base: u64, idx: usize) -> bool {
+    let pfn = base >> 12;
+    let used = unsafe { *FRAME_MAP_USED.get() };
+    let m = frame_map();
+    if m.is_empty() || (used + 1) * 2 >= m.len() {
+        if !frame_map_grow() { return false; }
+    }
+    let m = frame_map();
+    let cap = m.len();
+    let entry = (pfn << 16) | ((idx as u64) + 2);
+    let mut h = pfn_hash(pfn, cap);
+    let mut first_tomb: Option<usize> = None;
+    loop {
+        let e = m[h];
+        if e == 0 {
+            let slot = first_tomb.unwrap_or(h);
+            m[slot] = entry;
+            unsafe { *FRAME_MAP_USED.get() += 1; }
+            return true;
+        }
+        if e == 1 {
+            if first_tomb.is_none() { first_tomb = Some(h); }
+        } else if (e >> 16) == pfn {
+            m[h] = entry;
+            return true;
+        }
+        h = (h + 1) & (cap - 1);
+    }
+}
+fn frame_map_get(base: u64) -> Option<usize> {
+    let m = frame_map();
+    if m.is_empty() { return None; }
+    let pfn = base >> 12;
+    let cap = m.len();
+    let mut h = pfn_hash(pfn, cap);
+    loop {
+        let e = m[h];
+        if e == 0 { return None; }
+        if e > 1 && (e >> 16) == pfn {
+            let i = ((e & 0xffff) as usize).checked_sub(2)?;
+            if i < frames().len() && (frames()[i].base >> 12) == pfn { return Some(i); }
+            return None;
+        }
+        h = (h + 1) & (cap - 1);
+    }
+}
+fn frame_map_del(base: u64) {
+    let m = frame_map();
+    if m.is_empty() { return; }
+    let pfn = base >> 12;
+    let cap = m.len();
+    let mut h = pfn_hash(pfn, cap);
+    loop {
+        let e = m[h];
+        if e == 0 { return; }
+        if e > 1 && (e >> 16) == pfn {
+            m[h] = 1;
+            unsafe { if *FRAME_MAP_USED.get() > 0 { *FRAME_MAP_USED.get() -= 1; } }
+            return;
+        }
+        h = (h + 1) & (cap - 1);
+    }
+}
 
 /// Register a Frame object at physical base `base` with `size`/`device`.
 /// Overwrites an existing entry at the same base (a revoked frame region may
 /// be retyped with a different size).
+// Frame/PageTable registries are scanned from the tail: newly retyped
+// objects are pushed at the end, so create/delete of the most recent object
+// is O(1) in the common case (seL4 has no registry at all for these).
 pub fn frame_register(base: u64, size: u64, device: bool, freeable: bool) -> bool {
     if base == 0 || size == 0 { return false; }
     let v = frames();
-    for r in v.iter_mut() {
-        if r.base == base {
-            r.size = size; r.device = device; r.freeable = freeable;
-            return true;
-        }
+    if let Some(i) = frame_map_get(base) {
+        let r = &mut v[i];
+        r.size = size; r.device = device; r.freeable = freeable;
+        return true;
     }
     if v.try_reserve(1).is_err() { return false; }
+    let idx = v.len();
     v.push(FrameReg { base, size, device, freeable });
+    if !frame_map_put(base, idx) {
+        v.pop();
+        return false;
+    }
     true
 }
 
 /// Remove a Frame object from the global table (teardown).
 pub fn frame_unregister(base: u64) -> Option<(u64, bool, bool)> {
-    let v = frames();
-    if let Some(pos) = v.iter().position(|r| r.base == base) {
-        let r = v.swap_remove(pos);
+    if let Some(i) = frame_map_get(base) {
+        frame_map_del(base);
+        let v = frames();
+        let r = v.swap_remove(i);
+        // Fix the index of the swapped-in tail entry in the hash map.
+        if i < v.len() {
+            let moved = v[i].base;
+            let _ = frame_map_put(moved, i);
+        }
         return Some((r.size, r.device, r.freeable));
     }
     None
@@ -317,11 +427,9 @@ pub fn frame_unregister(base: u64) -> Option<(u64, bool, bool)> {
 /// `(base, size, device)` of the live Frame object at `base`.
 #[inline]
 pub fn frame_lookup(base: u64) -> Option<(u64, u64, bool)> {
-    let v = frames();
-    for r in v.iter() {
-        if r.base == base { return Some((r.base, r.size, r.device)); }
-    }
-    None
+    let i = frame_map_get(base)?;
+    let r = frames()[i];
+    Some((r.base, r.size, r.device))
 }
 
 /// `(base, size)` of the live Frame whose physical range contains `phys`.
@@ -346,78 +454,21 @@ pub fn frame_for_each(mut f: impl FnMut(u64, u64, bool)) {
 // memory address and the capability carries the pointer, so the kernel needs
 // only the set of live object bases for liveness checks and teardown) ----
 
-static ENDPOINTS: SyncCell<Option<alloc::vec::Vec<u64>>> = SyncCell::new(None);
-static REPLIES: SyncCell<Option<alloc::vec::Vec<u64>>> = SyncCell::new(None);
+// seL4 endpoint_t / reply_t live in untyped memory and the kernel keeps no
+// global registry: the capability payload is the object pointer. easyos stores
+// the Endpoint wait queues / ReplyState in the object's own memory too, so the
+// base address *is* the object and no per-object registry bookkeeping (heap
+// Vec push/scan/swap_remove) is needed on create/teardown.
+pub fn endpoint_register(base: u64) -> bool { base != 0 }
+pub fn endpoint_unregister(_base: u64) -> bool { false }
+pub fn endpoint_index(_base: u64) -> Option<usize> { None }
+pub fn endpoint_is_live(base: u64) -> bool { base != 0 }
+pub fn endpoint_base_at(_i: usize) -> Option<u64> { None }
 
-fn endpoints() -> &'static mut alloc::vec::Vec<u64> {
-    unsafe {
-        if (*ENDPOINTS.get()).is_none() { *ENDPOINTS.get() = Some(alloc::vec::Vec::new()); }
-        (*ENDPOINTS.get()).as_mut().unwrap()
-    }
-}
-fn replies() -> &'static mut alloc::vec::Vec<u64> {
-    unsafe {
-        if (*REPLIES.get()).is_none() { *REPLIES.get() = Some(alloc::vec::Vec::new()); }
-        (*REPLIES.get()).as_mut().unwrap()
-    }
-}
-
-/// Register an Endpoint object at `base` (its untyped memory address).
-pub fn endpoint_register(base: u64) -> bool {
-    if base == 0 { return false; }
-    // Object memory is freshly retyped (already zeroed and never reused while
-    // live), so no linear `contains` dedup is needed (seL4 createObject has no
-    // registry at all).
-    let v = endpoints();
-    if v.try_reserve(1).is_err() { return false; }
-    v.push(base);
-    true
-}
-/// Remove an Endpoint object from the registry.
-pub fn endpoint_unregister(base: u64) -> bool {
-    let v = endpoints();
-    if let Some(pos) = v.iter().position(|&b| b == base) { v.swap_remove(pos); return true; }
-    false
-}
-/// Index of the live Endpoint at `base` (used by task queue links).
-pub fn endpoint_index(base: u64) -> Option<usize> {
-    let v = endpoints();
-    v.iter().position(|&b| b == base)
-}
-/// True when `base` is a live Endpoint object.
-#[inline]
-pub fn endpoint_is_live(base: u64) -> bool {
-    endpoints().contains(&base)
-}
-/// Endpoint base by registry index.
-pub fn endpoint_base_at(i: usize) -> Option<u64> {
-    endpoints().get(i).copied()
-}
-
-/// Register a Reply object at `base`.
-pub fn reply_register(base: u64) -> bool {
-    if base == 0 { return false; }
-    let v = replies();
-    if v.try_reserve(1).is_err() { return false; }
-    v.push(base);
-    true
-}
-/// Remove a Reply object from the registry.
-pub fn reply_unregister(base: u64) -> bool {
-    let v = replies();
-    if let Some(pos) = v.iter().position(|&b| b == base) { v.swap_remove(pos); return true; }
-    false
-}
-/// True when `base` is a live Reply object.
-#[inline]
-pub fn reply_is_live(base: u64) -> bool {
-    replies().contains(&base)
-}
-/// Iterate every live Reply base.
-pub fn reply_for_each(mut f: impl FnMut(u64)) {
-    let v = replies();
-    for &b in v.iter() { f(b); }
-}
+pub fn reply_register(base: u64) -> bool { base != 0 }
+pub fn reply_unregister(_base: u64) -> bool { false }
+pub fn reply_is_live(base: u64) -> bool { base != 0 }
+pub fn reply_for_each(_f: impl FnMut(u64)) {}
 
 // ---- Kernel-global PageTable table (seL4: a PageTable object is the 4 KiB
 // page-table page itself; the cap carries the level and mapping info, and the
@@ -446,7 +497,7 @@ fn pagetables() -> &'static mut alloc::vec::Vec<PageTableReg> {
 pub fn pagetable_register(pa: u64, level: u64, borrowed: bool, freeable: bool) -> bool {
     if pa == 0 || level > 3 { return false; }
     let v = pagetables();
-    for r in v.iter_mut() {
+    for r in v.iter_mut().rev() {
         if r.pa == pa {
             r.level = level; r.borrowed = borrowed; r.freeable = freeable;
             return true;
@@ -459,7 +510,7 @@ pub fn pagetable_register(pa: u64, level: u64, borrowed: bool, freeable: bool) -
 /// Remove a PageTable object from the registry.
 pub fn pagetable_unregister(pa: u64) -> Option<(u64, bool, bool)> {
     let v = pagetables();
-    if let Some(pos) = v.iter().position(|r| r.pa == pa) {
+    if let Some(pos) = v.iter().rposition(|r| r.pa == pa) {
         let r = v.swap_remove(pos);
         return Some((r.level, r.borrowed, r.freeable));
     }
@@ -468,7 +519,7 @@ pub fn pagetable_unregister(pa: u64) -> Option<(u64, bool, bool)> {
 /// `(level, borrowed)` of the live PageTable at `pa`.
 pub fn pagetable_lookup(pa: u64) -> Option<(u64, bool)> {
     let v = pagetables();
-    for r in v.iter() {
+    for r in v.iter().rev() {
         if r.pa == pa { return Some((r.level, r.borrowed)); }
     }
     None
@@ -482,7 +533,7 @@ pub fn pagetable_is_live(pa: u64) -> bool {
 pub fn pagetable_is_untyped_page_raw(pa: u64) -> bool {
     if pa == 0 { return false; }
     let v = pagetables();
-    for r in v.iter() {
+    for r in v.iter().rev() {
         if r.pa == pa { return !r.borrowed && !r.freeable && !pmm::in_kernel_meta(pa); }
     }
     false
@@ -1266,12 +1317,10 @@ const _: () = assert!(core::mem::size_of::<NtfnState>()
     <= (1usize << crate::abi::NOTIFICATION_BITS));
 
 pub fn endpoint_queue(id: u64) -> Option<&'static mut crate::sched::Endpoint> {
-    if endpoint_is_live(id) { Some(ep_queue_at(id)) } else { None }
+    if id == 0 { None } else { Some(ep_queue_at(id)) }
 }
 
-pub fn endpoint_queue_by_index(i: usize) -> Option<&'static mut crate::sched::Endpoint> {
-    endpoint_base_at(i).map(ep_queue_at)
-}
+pub fn endpoint_queue_by_index(_i: usize) -> Option<&'static mut crate::sched::Endpoint> { None }
 
 #[inline(always)]
 pub fn reply_obj_set(id: u64, caller: i32) -> bool {

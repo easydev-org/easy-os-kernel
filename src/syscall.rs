@@ -1354,17 +1354,26 @@ fn reduce_zombie(obj: u64, zombie_type: u8, mut n: u64, tid: usize) {
             // isFinalCapability, finaliseCap, then emptySlot (MDB unlink).
             let base = match object::tcb_base_addr(obj) { Some(b) => b, None => break };
             let sr = cspace::SlotRef { cnode_id: base, index: n as usize };
+            if sr.cap(0).is_null() { continue; }
             let is_final = cspace::is_final_capability(0, sr);
             let cap = cspace::empty_slot(0, sr);
             finalise_cap_value(cap, is_final, tid);
         } else {
             let sr = cspace::SlotRef { cnode_id: obj, index: n as usize };
+            // seL4 reduceZombie skips empty slots (`if (cte->cap is null)
+            // continue`): most CNode slots of a freshly deleted CNode are
+            // empty, so checking the cap first avoids isFinalCapability +
+            // emptySlot table lookups for every empty slot.
+            if sr.cap(tid).is_null() { continue; }
             let is_final = cspace::is_final_capability(tid, sr);
             let cap = cspace::empty_slot(tid, sr);
             finalise_cap_value(cap, is_final, tid);
         }
     }
-    let _ = object::destroy(obj);
+    let _ = object::destroy_by_kind(obj, match zombie_type {
+        crate::cap::ZOMBIE_TCB => ObjKind::Tcb(obj),
+        _ => ObjKind::CNode(obj),
+    });
 }
 
 /// Insert a capability with an explicit MDB node (used for freshly retyped
@@ -1377,10 +1386,8 @@ pub fn insert_cap_with_mdb(tid: usize, slot: cspace::SlotRef, cap: Cap, mdb: cra
 }
 
 pub fn delete_slot(tid: usize, slot: cspace::SlotRef) {
-    // seL4 cteDelete(slot, true): finalise the capability, then unlink the
-    // CTE from the MDB (emptySlot).
-    let cap = slot.cap(tid);
-    if cap.is_null() { return; }
+    // seL4 cteDelete(slot, true): unlink the CTE from the MDB and finalise the
+    // capability. cte_empty_with_final already checks the empty slot.
     empty_slot_and_finalise(tid, slot);
 }
 
@@ -1388,29 +1395,25 @@ pub fn delete_slot(tid: usize, slot: cspace::SlotRef) {
 /// still linked in the MDB, so `isFinalCapability` sees its siblings), then
 /// empty the slot.
 pub fn empty_slot_and_finalise(tid: usize, slot: cspace::SlotRef) {
-    let cap = slot.cap(tid);
+    // Single table resolution for isFinalCapability + emptySlot (seL4
+    // cteDelete on a `cte_t *`), then finalise the removed capability.
+    let (cap, is_final) = cspace::cte_empty_with_final(tid, slot);
     if cap.is_null() { return; }
-    let is_final = cspace::is_final_capability(tid, slot);
     if has_embedded_caps(&cap) {
         if is_final {
             let (zt, n) = zombie_shape(&cap);
             let obj = crate::cap::obj_id_of(cap.kind());
             if let ObjKind::Tcb(_) = cap.kind() { prepare_tcb_finalise(obj); }
-            let _ = cspace::empty_slot(tid, slot);
             reduce_zombie(obj, zt, n, tid);
-        } else {
-            let _ = cspace::empty_slot(tid, slot);
         }
         return;
     }
     if cap.is_zombie() {
-        let _ = cspace::empty_slot(tid, slot);
         let zt = cap.zombie_type();
         let n = cap.zombie_number();
         reduce_zombie(cap.zombie_ptr(), zt, n, tid);
         return;
     }
-    let _ = cspace::empty_slot(tid, slot);
     finalise_cap(cap, is_final);
 }
 
@@ -1520,28 +1523,33 @@ fn finalise_mapping(cap: Cap) {
 ///   * Endpoint / Notification / Reply / TCB / SchedContext / CNode / IRQ /
 ///     VSpace / IOMMU / EPT: seL4 does the object teardown only when `final`.
 pub fn finalise_cap(cap: Cap, is_final: bool) {
-    let id = crate::cap::obj_id_of(cap.kind());
-    if id == 0 { return; }
-    match cap.kind() {
+    // Decode the capability kind once (seL4 finaliseCap switches on the cap
+    // type once) and dispatch on it for both the mapping and object teardown.
+    let kind = cap.kind();
+    match kind {
         ObjKind::Untyped(_) => {
             // seL4 finaliseCap(untyped): nothing to do. The untyped region is
             // not memory-owned; its children are only revoked by CNode_Revoke.
         }
-        ObjKind::Frame(_) | ObjKind::PageTable(_) => {
-            // seL4 Arch_finaliseCap: Frame unmaps regardless of `final`;
-            // PageTable unmap is gated on `final`. The object is destroyed
-            // only when this was the final capability.
-            if matches!(cap.kind(), ObjKind::Frame(_)) || is_final {
-                finalise_mapping(cap);
-            }
+        ObjKind::Frame(id) => {
+            // seL4 Arch_finaliseCap(frame): unmap regardless of `final`;
+            // destroy only when this was the final capability.
+            finalise_mapping(cap);
+            if is_final { let _ = object::destroy_frame_final(id); }
+        }
+        ObjKind::PageTable(id) => {
             if is_final {
-                let _ = object::destroy_by_kind(id, cap.kind());
+                finalise_mapping(cap);
+                let _ = object::destroy_pagetable_final(id);
             }
         }
         _ => {
             if is_final {
-                finalise_mapping(cap);
-                let _ = object::destroy_by_kind(id, cap.kind());
+                let id = crate::cap::obj_id_of(kind);
+                if id != 0 {
+                    finalise_mapping(cap);
+                    let _ = object::destroy_by_kind(id, kind);
+                }
             }
         }
     }

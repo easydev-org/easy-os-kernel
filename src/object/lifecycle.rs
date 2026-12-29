@@ -9,7 +9,7 @@ use crate::pmm;
 /// Returns the number of descendant capabilities removed. The capability at
 /// `root` itself is kept (as required by seL4).
 pub fn revoke_mdb_subtree(tid: usize, root: crate::cspace::SlotRef) -> usize {
-    use crate::cspace::{cte_to_slot, empty_slot};
+    use crate::cspace::cte_to_slot;
     let mut n = 0usize;
     // seL4 cteRevoke loop: always re-read the slot's mdbNext because deleting
     // the child updates the list.
@@ -30,18 +30,63 @@ pub fn revoke_mdb_subtree(tid: usize, root: crate::cspace::SlotRef) -> usize {
         if next_tok == 0 { break; }
         let child = cte_to_slot(next_tok);
         let child_tid = if child.cnode_id == 0 { tid } else { 0 };
-        let child_tbl = match crate::cspace::cnode_table_ref(child_tid, child.cnode_id) {
+        let child_tbl = match crate::cspace::cnode_table(child_tid, child.cnode_id) {
             Some(t) => t,
             None => break,
         };
         let ccap = child_tbl.get_raw(child.index);
         if ccap.is_null() { break; }
+        let cmdb = child_tbl.mdb(child.index);
         if !crate::cspace::is_mdb_parent_of(&root_cap0, root_tbl.mdb(root.index).revocable(),
-                                         &ccap, child_tbl.mdb(child.index).first_badged()) { break; }
-        // seL4 cteDelete(child, true): finalise the descendant capability
-        // (while it is still MDB-linked), then unlink it from the MDB.
-        let is_final = crate::cspace::is_final_capability(child_tid, child);
-        let removed = empty_slot(child_tid, child);
+                                         &ccap, cmdb.first_badged()) { break; }
+        // seL4 cteDelete(child, true): isFinalCapability + emptySlot on the
+        // already-resolved child CTE (no repeated table lookups).
+        let is_final = {
+            let prev = cmdb.prev();
+            let mut f = true;
+            if prev != 0 {
+                let ps = cte_to_slot(prev);
+                let pt = if ps.cnode_id == 0 { tid } else { 0 };
+                if let Some(ptbl) = crate::cspace::cnode_table_ref(pt, ps.cnode_id) {
+                    if crate::cspace::same_object_as(&ptbl.get_raw(ps.index), &ccap) { f = false; }
+                }
+            }
+            if f {
+                let next = cmdb.next();
+                if next != 0 {
+                    let ns = cte_to_slot(next);
+                    let nt = if ns.cnode_id == 0 { tid } else { 0 };
+                    if let Some(ntbl) = crate::cspace::cnode_table_ref(nt, ns.cnode_id) {
+                        f = !crate::cspace::same_object_as(&ccap, &ntbl.get_raw(ns.index));
+                    }
+                }
+            }
+            f
+        };
+        // unlink the child CTE from the MDB (seL4 emptySlot) in place.
+        {
+            let prev = cmdb.prev();
+            let next = cmdb.next();
+            if prev != 0 {
+                let ps = cte_to_slot(prev);
+                let ptid = if ps.cnode_id == 0 { tid } else { 0 };
+                if let Some(ptbl) = crate::cspace::cnode_table(ptid, ps.cnode_id) {
+                    let pm = ptbl.mdb(ps.index);
+                    ptbl.set_mdb(ps.index, pm.set_next(next));
+                }
+            }
+            if next != 0 {
+                let ns = cte_to_slot(next);
+                let ntid = if ns.cnode_id == 0 { tid } else { 0 };
+                if let Some(ntbl) = crate::cspace::cnode_table(ntid, ns.cnode_id) {
+                    let nm = ntbl.mdb(ns.index);
+                    ntbl.set_mdb(ns.index, nm.set_prev(prev).set_first_badged(nm.first_badged() || cmdb.first_badged()));
+                }
+            }
+            child_tbl.set_slot(child.index, crate::cap::Cap::null());
+            child_tbl.set_mdb(child.index, crate::cap::MdbNode::NULL);
+        }
+        let removed = ccap;
         if !removed.is_null() {
             let embedded = matches!(removed.kind(), crate::cap::ObjKind::Tcb(_) | crate::cap::ObjKind::CNode(_) | crate::cap::ObjKind::Zombie(_));
             if !embedded {
@@ -89,6 +134,33 @@ pub fn destroy_leaf_final(id: u64) -> usize {
     // Non-leaf kinds keep the full teardown path.
     drop(_bkl);
     destroy(id)
+}
+
+/// seL4 Arch_finaliseCap(frame) object teardown: unregister and return the
+/// frame page to the PMM (the capability's own mapping was already removed by
+/// finalise_mapping). No registry probing and no capability scan.
+#[inline]
+pub fn destroy_frame_final(id: u64) -> usize {
+    let _bkl = crate::sync::BKL.lock();
+    if let Some((size, device, freeable)) = crate::object::frame_unregister(id) {
+        let pages = core::cmp::max(1, (size / pmm::FRAME_SIZE as u64) as usize);
+        if freeable && !device {
+            for p in 0..pages {
+                pmm::free_frame(id + (p * pmm::FRAME_SIZE) as u64);
+            }
+        }
+    }
+    0
+}
+
+/// seL4 Arch_finaliseCap(page table) object teardown.
+#[inline]
+pub fn destroy_pagetable_final(id: u64) -> usize {
+    let _bkl = crate::sync::BKL.lock();
+    if let Some((_level, borrowed, freeable)) = crate::object::pagetable_unregister(id) {
+        if !borrowed && freeable { pmm::free_meta_or_frame(id); }
+    }
+    0
 }
 
 /// seL4 `slotCapLongRunningDelete(cte_t *slot)`: a capability whose final
@@ -154,7 +226,6 @@ pub fn destroy_by_kind(id: u64, kind: crate::cap::ObjKind) -> usize {
         }
         ObjKind::Endpoint(_) => {
             let _bkl = crate::sync::BKL.lock();
-            crate::object::endpoint_unregister(id);
             let q = ep_queue_at(id);
             if !q.senders.is_empty() || !q.receivers.is_empty() {
                 crate::sched::abort_endpoint_waiters(q);
@@ -164,7 +235,6 @@ pub fn destroy_by_kind(id: u64, kind: crate::cap::ObjKind) -> usize {
         ObjKind::Reply(_) => {
             let _bkl = crate::sync::BKL.lock();
             let target = reply_state_at(id).to();
-            crate::object::reply_unregister(id);
             if target >= 0 && (target as usize) < crate::sched::task_count() {
                 crate::sched::cancel_reply_target(target as usize, id);
             }
@@ -298,22 +368,6 @@ fn destroy_registry(id: u64) -> usize {
         return 0;
     }
     if crate::object::cnode_remove(id) {
-        return 0;
-    }
-    if crate::object::endpoint_unregister(id) {
-        // seL4 cancelAllIPC: only touch the scheduler when the endpoint
-        // actually has waiters (the common idle endpoint teardown is O(1)).
-        let q = ep_queue_at(id);
-        if !q.senders.is_empty() || !q.receivers.is_empty() {
-            crate::sched::abort_endpoint_waiters(q);
-        }
-        return 0;
-    }
-    if crate::object::reply_unregister(id) {
-        let target = reply_state_at(id).to();
-        if target >= 0 && (target as usize) < crate::sched::task_count() {
-            crate::sched::cancel_reply_target(target as usize, id);
-        }
         return 0;
     }
     // seL4 deletedIRQHandler: the IRQ handler object id is the IRQ line, so

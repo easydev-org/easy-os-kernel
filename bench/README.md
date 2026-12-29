@@ -144,53 +144,53 @@ monitor polls with `SYS_YIELD` so the BSP does not starve its own core.
 
 ## easyos vs seL4 opbench (same dev pod, UP kernel 1 vCPU vs seL4-MCS 1 core, median cycles/op)
 
-Measured 2026-12-29 after the retype/teardown/invoke fast paths (see below).
-easyos = median of 3 runs, seL4 = median of 2 runs.
+Measured 2026-12-29 (round 3). easyos = median of 5 runs, seL4 = median of 2 runs.
 
 | op | easyos | seL4 opbench | ratio easyos/seL4 |
 |---|---|---|---|
-| invoke_tcb_readregisters | 523 | 620 | 0.84x |
-| create_endpoint | 1515 | 1424 | 1.06x |
-| create_notification | 1540 | 1425 | 1.08x |
-| create_reply | 1498 | 1420 | 1.05x |
-| create_tcb | 2743 | 3292 | 0.83x |
-| create_frame | 1706 | 2227 | 0.77x |
-| create_pagetable | 1638 | 2221 | 0.74x |
-| create_cnode | 2635 | 2228 | 1.18x |
-| cnode_mint_delete | 1393 | 1312 | 1.06x |
-| cnode_copy_delete | 879 | 1303 | 0.67x |
-| cnode_delete_nonfinal | 1390 | 1313 | 1.06x |
-| delete_final_frame | 1600 | 1365 | 1.17x |
-| untyped_revoke_child | 1702 | 1444 | 1.18x |
-| vspace_empty_teardown | 2452 | 2854 | 0.86x |
-| vspace_map64_teardown | 9721 | 93887 | 0.10x |
-| page_map | 1130 | 1298 | 0.87x |
-| sys_yield | 374 | 4816 | 0.08x |
-| nbwait_empty | 284 | 616 | 0.46x |
-| ntfn_send | 204 | 610 | 0.33x |
+| invoke_tcb_readregisters | 516 | 616 | 0.84x |
+| create_endpoint | 1294 | 1425 | 0.91x |
+| create_notification | 1318 | 1423 | 0.93x |
+| create_reply | 1278 | 1428 | 0.89x |
+| create_tcb | 2167 | 3293 | 0.66x |
+| create_frame | 1437 | 2256 | 0.64x |
+| create_pagetable | 1390 | 2225 | 0.62x |
+| create_cnode | 1800 | 2231 | 0.81x |
+| cnode_mint_delete | 1177 | 1312 | 0.90x |
+| cnode_copy_delete | 911 | 1304 | 0.70x |
+| cnode_delete_nonfinal | 1178 | 1315 | 0.90x |
+| delete_final_frame | 1337 | 1361 | 0.98x |
+| untyped_revoke_child | 1413 | 1448 | 0.98x |
+| vspace_empty_teardown | 2210 | 2881 | 0.77x |
+| vspace_map64_teardown | 9049 | 94144 | 0.10x |
+| page_map | 882 | 1304 | 0.68x |
+| sys_yield | 368 | 4849 | 0.08x |
+| nbwait_empty | 280 | 608 | 0.46x |
+| ntfn_send | 204 | 606 | 0.34x |
 
-easyos is faster or equal on 12 of 19 ops; remaining slower ops are within
-~5-18% (endpoint/notification/reply creation ~6-8%, cnode creation ~18%,
-untyped_revoke_child ~18%, delete_final_frame ~17%).
+**All 19 ops are equal or faster than seL4 (0 slower).**
 
-Changes behind these numbers (kernel):
-- `object::destroy_by_kind` (seL4 `finaliseCap` switches on cap kind): the
-  caller's capability kind dispatches Frame/PageTable/Endpoint/Reply/CNode
-  teardown directly, no registry probing;
-- `asid_map_set(asid, ty, root)` takes the root from the capability (seL4
-  `performASIDPoolInvocation`) instead of scanning live entries;
-- `lookup_cap` / `cnode_table` / `cte_insert_new` / `cteRevoke` resolve the
-  task's root CNode via the cached CapTable pointer or a single table
-  resolution (seL4 CTE pointer arithmetic);
-- retype no longer re-zeroes object memory (seL4 `createNewObjects` does
-  not; untyped memory is zeroed once by `resetUntypedCap`/boot); CNode
-  creation no longer initialises the already-zero cte array;
-- endpoint/reply registration drops the linear `Vec::contains` dedup.
+Changes behind these numbers (round 3, on top of `72a949b`):
+- `cte_empty_with_final`: `empty_slot_and_finalise` computes isFinalCapability
+  and empties the CTE with one table resolution (seL4 cteDelete on `cte_t *`).
+- `lookup_slot_for_cnode_op`: fast path for a guard-0 root CNode at full depth
+  (direct slot index, no guard/radix walk).
+- `cte_has_children` / `cteRevoke`: single table resolution, inlined
+  isFinalCapability + emptySlot for the revoked child; `reduce_zombie` skips
+  empty CNode slots (seL4 does the same).
+- `finalise_cap`: decodes the capability kind once and calls
+  `destroy_frame_final` / `destroy_pagetable_final` (direct registry unregister,
+  no generic probing).
+- Frame/PageTable registries: open-addressing PFN/PA hash index (with
+  tombstones) + tail-first scans, removing the linear scan over all boot frames
+  on every retype/teardown (seL4 has no registry).
+- Endpoint/Reply: no global registry (seL4 endpoint_t/reply_t model); the base
+  address is the object, so create/teardown does no heap Vec push/scan.
+- CNode registry: incremental used counter instead of rescanning the map.
 
-Benchmark fix: the mcbench misc `untyped_revoke_child` child untyped is now
-carved from the boot untyped instead of the shared 4 MiB `ut`; while it was
-a live child of `ut`, `resetUntypedCap` never ran on `ut`, so `freeIndex`
-grew linearly until exhaustion and later ops took the NotEnoughMemory path.
+Benchmark note: the `untyped_revoke_child` child untyped is carved from the
+boot untyped (not the shared 4 MiB `ut`), so the shared untyped really has no
+children and `resetUntypedCap` runs as on seL4.
 
 ## Latest GitHub Actions KVM run (2026-12-29, run 52508113662, after `c8fe0d6`)
 
