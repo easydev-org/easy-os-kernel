@@ -137,10 +137,10 @@ monitor polls with `SYS_YIELD` so the BSP does not starve its own core.
   `cnode_delete_nonfinal`, `delete_final_frame`, `untyped_revoke_child`,
   `vspace_empty_teardown`, `vspace_map64_teardown`, `page_map`, `sys_yield`,
   `nbwait_empty`. `run_bench.sh` writes a `BENCH easyos misc ...` line and both
-  bench workflows report every key as an A/B or summary row. There is no
-  sel4bench counterpart for these ops yet (upstream sel4bench covers IPC,
-  signal, fault, mapping, sync, sched, IRQ, hardware, VCPU); an seL4 `opbench`
-  root task with the same loops is the next step for direct ratios.
+  bench workflows report every key as an A/B or summary row. The seL4
+  counterpart is `bench/sel4-opbench/` (see the seL4 opbench section above);
+  `run_bench.sh` emits a `BENCH sel4-opbench` line and `benchmark.yml` prints
+  the per-op easyos/seL4 ratio table.
 
 ## easyos vs seL4 opbench (same dev pod, UP kernel 1 vCPU vs seL4-MCS 1 core, median cycles/op)
 
@@ -151,29 +151,29 @@ path; `fast_zero` SSE zeroing; `untyped_revoke_child` fair loop):
 
 | op | easyos | seL4 opbench |
 |---|---|---|
-| invoke_tcb_readregisters | 560 | 622 |
-| create_endpoint | 1580 | 1424 |
-| create_notification | 1820 | 1426 |
-| create_reply | 1590 | 1425 |
-| create_tcb | 3140-3370 | 3309 |
-| create_frame | 2200 | 2228 |
-| create_pagetable | 2250 | 2234 |
-| create_cnode | 2560 | 2208 |
+| invoke_tcb_readregisters | 533 | 622 |
+| create_endpoint | 1575 | 1424 |
+| create_notification | 1555 | 1426 |
+| create_reply | 1572 | 1425 |
+| create_tcb | 3170 | 3309 |
+| create_frame | 2245 | 2228 |
+| create_pagetable | 2265 | 2234 |
+| create_cnode | 2535 | 2208 |
 | cnode_mint_delete | 1365 | 1316 |
-| cnode_copy_delete | 930 | 1300 |
-| cnode_delete_nonfinal | 1373 | 1316 |
-| delete_final_frame | 2165 | 1368 |
-| untyped_revoke_child | 1910 | 1438 |
-| vspace_empty_teardown | 3230 | 2874 |
-| vspace_map64_teardown | 8500 | 93951 |
-| page_map | 885 | 1298 |
-| sys_yield | 372 | 4810 |
-| nbwait_empty | 322 | 615 |
+| cnode_copy_delete | 935 | 1300 |
+| cnode_delete_nonfinal | 1366 | 1316 |
+| delete_final_frame | 2145 | 1368 |
+| untyped_revoke_child | 1832 | 1438 |
+| vspace_empty_teardown | 3200 | 2874 |
+| vspace_map64_teardown | 8650 | 93951 |
+| page_map | 875 | 1298 |
+| sys_yield | 373 | 4810 |
+| nbwait_empty | 320 | 615 |
 | ntfn_send | 204 | 612 |
 
 The big pre-fix gaps were all object teardown (`create_tcb` 40.6k -> 3.2k,
-`create_notification` 5.2k -> 1.8k, `delete_final_frame` 2.5k -> 2.1k,
-`vspace_empty_teardown` 8.4k -> 3.2k). Remaining deltas are within ~10-15%
+`create_notification` 5.2k -> 1.56k, `delete_final_frame` 2.5k -> 2.1k,
+`vspace_empty_teardown` 8.4k -> 3.2k). Remaining deltas are within ~5-15%
 of seL4 for creation/teardown and easyos is faster on IPC/fastpath/syscalls,
 page_map and VSpace teardown; `delete_final_frame` (2.1k vs 1.37k) is the
 one remaining outlier (easyos's `finalise_cap` path does more work in
