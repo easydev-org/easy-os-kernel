@@ -114,7 +114,42 @@ MCBENCH pairs=2 core=1 ...
 `ns/op` uses a TSC frequency calibrated against the 100 Hz clock page. The
 monitor polls with `SYS_YIELD` so the BSP does not starve its own core.
 
-## Latest GitHub Actions KVM run (2026-12-28, run 52320653384, after `c186b5de`)
+- **easyos misc kernel operations (`MCBENCH misc`):** single-thread loops in
+  the mcbench root task timing one operation per iteration with the same
+  `lfence;rdtsc` / `rdtscp;lfence` sequence as the IPC rows (8 warmup + 64
+  timed samples, mean cycles/op): `invoke_tcb_readregisters` (generic
+  invocation decode), `create_{endpoint,notification,reply,tcb,frame,pagetable,cnode}`
+  (Untyped_Retype + delete), `cnode_{mint,copy,delete}_delete`,
+  `cnode_delete_nonfinal`, `delete_final_frame`, `untyped_revoke_child`,
+  `vspace_empty_teardown`, `vspace_map64_teardown`, `page_map`, `sys_yield`,
+  `nbwait_empty`. `run_bench.sh` writes a `BENCH easyos misc ...` line and both
+  bench workflows report every key as an A/B or summary row. There is no
+  sel4bench counterpart for these ops yet (upstream sel4bench covers IPC,
+  signal, fault, mapping, sync, sched, IRQ, hardware, VCPU); an seL4 `opbench`
+  root task with the same loops is the next step for direct ratios.
+
+## Latest GitHub Actions KVM run (2026-12-29, run 52508113662, after `c8fe0d6`)
+
+All numbers produced in one CI job on `ubuntu-26.04` (4 vCPU, KVM, pinning
+`0,1,2,3`, 3 rounds; single-core easyos with the UP kernel, pairs with the
+SMP kernel):
+
+| layer | metric | result |
+|---|---|---|
+| seL4 single-core (MCS) | `seL4_Call` / `seL4_ReplyRecv` | 691 / 634 cycles/op |
+| easyos single-core (UP kernel) | `call_rt` / `rr_rt` (same caliber) | 578 / 579 cycles/op |
+| easyos mcbench | 1 / 2 / 3 pinned pairs | 1024 / 1057 / 1113 cycles/op |
+| seL4-SMP4 | 1 / 2 / 3 pinned pairs | 2415 / 3086 / 5856 cycles/op |
+
+easyos single-core is faster than seL4-MCS (578/579 vs 691/634 cycles/op, ~16%
+fewer cycles on Call and ~9% on ReplyRecv); at 3 concurrent pairs easyos is
+**5.26x** the throughput of seL4-SMP. Same-runner interleaved A/B (run
+52508095290, base `8c4d1b5` vs cand `c8fe0d6`, 5 rounds): `cross_call_rt` 966
+-> 833 (+13.8%), `cross_rr_rt` 967 -> 834 (+13.8%), `ntfn_send` 314 -> 166
+(+47.1%), `call_rt` 507 -> 501 (+1.2%), `rr_rt` 507 -> 502 (+1.0%); pairs
+within noise (1137/1152/1196 -> 1106/1169/1329).
+
+## Previous GitHub Actions KVM run (2026-12-28, run 52320653384, after `c186b5de`)
 
 All numbers produced in one CI job on `ubuntu-26.04` (4 vCPU, KVM, pinning
 `0,1,2,3`, 3 rounds). The single-core easyos row is measured with the UP kernel

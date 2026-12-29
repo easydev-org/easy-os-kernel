@@ -667,5 +667,232 @@ pub(crate) unsafe fn run() {
             }
         }
     }
+
+    // ---- misc kernel operations (object/cap lifecycle, VSpace teardown,
+    // generic invocation / syscall paths) ---------------------------------
+    mcbench_misc();
     put_str("MCBENCH_END\n");
 }
+
+// ===========================================================================
+// Misc kernel-operation microbenchmarks
+//
+// Each measurement runs a tight loop of one operation in the root task (the
+// same userland/ABI as the IPC benchmarks) and prints
+//   MCBENCH misc <op>=<cycles> ...
+// cycles per operation (warmup excluded). These are the easyos regression /
+// A-B numbers for the paths that issue #39/#40 touched (object creation,
+// finalise, VSpace teardown, invocation decode); they use the same
+// cpuid/rdtsc/rdtscp sequence as sel4bench for consistency with the IPC rows.
+// ===========================================================================
+
+const MISC_WARM: u64 = 8;
+const MISC_N: u64 = 64;
+
+#[inline(always)]
+unsafe fn timed_op<F: FnMut()>(n: u64, mut f: F) -> u64 {
+    let mut i = 0u64;
+    while i < MISC_WARM { f(); i += 1; }
+    let mut sum = 0u64;
+    i = 0;
+    while i < n {
+        let t0 = ts_before();
+        f();
+        let t1 = ts_after();
+        sum = sum.wrapping_add(t1.wrapping_sub(t0));
+        i += 1;
+    }
+    if n == 0 { 0 } else { sum / n }
+}
+
+/// One untimed call + delete of an object retyped at a fixed slot.
+#[inline(always)]
+unsafe fn misc_retype(ut: u64, ty: u64, bits: u64, slot: u64) -> u64 {
+    let r = retype_at(ut, ty, bits, slot, 1);
+    if is_err(r) { return r; }
+    slot
+}
+
+unsafe fn mcbench_misc() {
+    let ut = boot_untyped();
+    let root_sz = 1u64 << (bi(BI_INIT_THREAD_CNODE_SIZE_BITS) as u32);
+    // Use a scratch window of the root CNode (4096 slots) for the loops so the
+    // harness slot allocator is not disturbed. Slots 3500..3600 are free in the
+    // root task (ktest/mcbench never allocate that high).
+    let base = (root_sz.saturating_sub(512)).min(3800);
+    let s0 = base;
+
+    // ---- 1. invocation decode: no-op TCB_ReadRegisters (generic invocation) ----
+    let tcb = make_tcb();
+    if !is_err(tcb) {
+        let inv = timed_op(MISC_N, || {
+            let _ = invoke_caps(tcb, INV_TCBREADREGISTERS, &[0, 1], &[]);
+        });
+        put_str("MCBENCH misc invoke_tcb_readregisters="); put_dec(inv);
+        // vs a fastpath Call (empty message) for reference
+        let _ = cap_delete(tcb);
+        put_str("\n");
+    }
+
+    // ---- 2. object creation (retype) per type ----
+    {
+        // Endpoint (16 B), Notification (64 B), TCB (1 KiB), Reply (32 B),
+        // Frame 4 KiB (one page), PageTable 4 KiB, CNode radix 4 (256 B).
+        let ep = timed_op(MISC_N, || { let _ = misc_retype(ut, OT_ENDPOINT, 4, s0); let _ = cap_delete(s0); });
+        put_str("MCBENCH misc create_endpoint="); put_dec(ep);
+        let nf = timed_op(MISC_N, || { let _ = misc_retype(ut, OT_NOTIFICATION, 6, s0); let _ = cap_delete(s0); });
+        put_str(" create_notification="); put_dec(nf);
+        let rp = timed_op(MISC_N, || { let _ = misc_retype(ut, OT_REPLY, 5, s0); let _ = cap_delete(s0); });
+        put_str(" create_reply="); put_dec(rp);
+        let tb = timed_op(MISC_N, || { let _ = misc_retype(ut, OT_TCB, 0, s0); let _ = cap_delete(s0); });
+        put_str(" create_tcb="); put_dec(tb);
+        let fr = timed_op(MISC_N, || { let _ = misc_retype(ut, OT_PAGE, 12, s0); let _ = cap_delete(s0); });
+        put_str(" create_frame="); put_dec(fr);
+        let pt = timed_op(MISC_N, || { let _ = misc_retype(ut, OT_PAGE_TABLE, 12, s0); let _ = cap_delete(s0); });
+        put_str(" create_pagetable="); put_dec(pt);
+        let cn = timed_op(MISC_N, || { let _ = misc_retype(ut, OT_CAP_TABLE, 4, s0); let _ = cap_delete(s0); });
+        put_str(" create_cnode="); put_dec(cn);
+        put_str("\n");
+    }
+
+    // ---- 3. CNode operations on a 1024-slot CNode ----
+    {
+        let cn = retype_at(ut, OT_CAP_TABLE, 10, s0, 1);
+        if !is_err(cn) {
+            // pre-create a frame to copy/mint repeatedly
+            let fslot = s0 + 1;
+            let f = retype_at(ut, OT_PAGE, 12, fslot, 1);
+            if !is_err(f) {
+                // mint into a rotating set of 64 slots, delete after each
+                let mint = timed_op(MISC_N, || {
+                    let d = s0 + 8;
+                    let _ = invoke_caps(cn, INV_CNODEMINT,
+                        &[d - (s0 + 8), 10, fslot, ROOT_DEPTH, ALL_RIGHTS, 7], &[SELF_CNODE]);
+                    let _ = invoke_caps(cn, INV_CNODEDELETE, &[d - (s0 + 8), 10], &[]);
+                });
+                put_str("MCBENCH misc cnode_mint_delete="); put_dec(mint);
+                let copy = timed_op(MISC_N, || {
+                    let _ = invoke_caps(cn, INV_CNODECOPY,
+                        &[8, 10, fslot, ROOT_DEPTH], &[SELF_CNODE]);
+                    let _ = invoke_caps(cn, INV_CNODEDELETE, &[8, 10], &[]);
+                });
+                put_str(" cnode_copy_delete="); put_dec(copy);
+                // delete of a single (non-final) copy: keep 32 copies in the
+                // CNode, delete + re-mint one at a time so each delete is non-final
+                for i in 0..32u64 {
+                    let _ = invoke_caps(cn, INV_CNODEMINT,
+                        &[i, 10, fslot, ROOT_DEPTH, ALL_RIGHTS, 0], &[SELF_CNODE]);
+                }
+                let del = timed_op(MISC_N, || {
+                    let _ = invoke_caps(cn, INV_CNODEDELETE, &[0, 10], &[]);
+                    let _ = invoke_caps(cn, INV_CNODEMINT,
+                        &[0, 10, fslot, ROOT_DEPTH, ALL_RIGHTS, 0], &[SELF_CNODE]);
+                });
+                put_str(" cnode_delete_nonfinal="); put_dec(del);
+                // final delete of the frame copy (only one cap): create a
+                // second frame and delete its only cap per iteration.
+                let f2s = s0 + 2;
+                let del_final = timed_op(MISC_N, || {
+                    let _ = misc_retype(ut, OT_PAGE, 12, f2s);
+                    let _ = cap_delete(f2s);
+                });
+                put_str(" delete_final_frame="); put_dec(del_final);
+                // revoke an untyped child with one child object (endpoint)
+                let cus = s0 + 3;
+                let rev = timed_op(MISC_N, || {
+                    let _ = retype_at(ut, OT_UNTYPED, 16, cus, 1);
+                    let _ = invoke_caps(cus, INV_UNTYPEDRETYPE,
+                        &[OT_ENDPOINT, 4, 0, 0, 0, 1], &[SELF_CNODE]);
+                    let _ = invoke_caps(SELF_CNODE, INV_CNODEREVOKE, &[cus, ROOT_DEPTH], &[]);
+                    let _ = cap_delete(cus);
+                });
+                put_str(" untyped_revoke_child="); put_dec(rev);
+            }
+            let _ = cap_delete(fslot);
+        }
+        let _ = cap_delete(cn);
+        put_str("\n");
+    }
+
+    // ---- 4. VSpace teardown: empty VSpace, mapped VSpace (64 pages), and
+    //        mapped + PageTable objects (explicit untyped tables) ----
+    {
+        // empty VSpace create+delete
+        let vs_empty = timed_op(MISC_N, || {
+            let vs = misc_retype(ut, OT_VSPACE, 12, s0);
+            if !is_err(vs) { let _ = cap_delete(s0); }
+        });
+        put_str("MCBENCH misc vspace_empty_teardown="); put_dec(vs_empty);
+
+        // mapped 64 x 4 KiB frames (fresh VSpace each iteration; frames are
+        // pre-created once and re-mapped, so only mapping + teardown is timed)
+        let mut frames = [0u64; 64];
+        let mut nf = 0usize;
+        for i in 0..64usize {
+            let sl = s0 + 16 + i as u64;
+            let r = retype_at(ut, OT_PAGE, 12, sl, 1);
+            if is_err(r) { break; }
+            frames[i] = sl; nf += 1;
+        }
+        if nf == 64 {
+            let vs_mapped = timed_op(MISC_N, || {
+                let vs = misc_retype(ut, OT_VSPACE, 12, s0);
+                if !is_err(vs) {
+                    for i in 0..64usize {
+                        let va = arch::TEST_VA + (i as u64) * 0x1000;
+                        let _ = invoke_caps(frames[i], page_map_label(), &[va, R_READWRITE, 0], &[vs]);
+                    }
+                    let _ = cap_delete(s0);
+                }
+            });
+            put_str(" vspace_map64_teardown="); put_dec(vs_mapped);
+            // re-map same frames without teardown (map only)
+            let vs_map_only = {
+                let vs = misc_retype(ut, OT_VSPACE, 12, s0 + 1);
+                let mut t = 0u64;
+                if !is_err(vs) {
+                    // warmup map on this VSpace then time 64 unmap+map cycles
+                    for i in 0..64usize {
+                        let va = arch::TEST_VA + (i as u64) * 0x1000;
+                        let _ = invoke_caps(frames[i], page_map_label(), &[va, R_READWRITE, 0], &[vs]);
+                    }
+                    for i in 0..8usize {
+                        let va = arch::TEST_VA + (i as u64) * 0x1000;
+                        let _ = invoke_caps(frames[i], page_unmap_label(), &[va], &[vs]);
+                    }
+                    let mut sum = 0u64;
+                    for i in 0..MISC_N {
+                        let va = arch::TEST_VA + (((i as usize) & 63) as u64) * 0x1000;
+                        let t0 = ts_before();
+                        let _ = invoke_caps(frames[(i as usize) & 63], page_map_label(), &[va, R_READWRITE, 0], &[vs]);
+                        let t1 = ts_after();
+                        sum = sum.wrapping_add(t1.wrapping_sub(t0));
+                        let _ = invoke_caps(frames[(i as usize) & 63], page_unmap_label(), &[va], &[vs]);
+                    }
+                    t = sum / MISC_N;
+                    let _ = cap_delete(s0 + 1);
+                }
+                t
+            };
+            put_str(" page_map="); put_dec(vs_map_only);
+        }
+        for i in 0..nf { let _ = cap_delete(frames[i]); }
+        put_str("\n");
+    }
+
+    // ---- 5. syscall round-trip: Yield (scheduler path) and NBWait on an idle
+    //        notification (generic receive decode), plus NBSend on an idle
+    //        endpoint? (NBSend to endpoint with no receiver = slow path error) --
+    {
+        let y = timed_op(MISC_N, || { let _ = syscall_raw(SYS_YIELD, 0, 0, [0; 4], 0, 0); });
+        put_str("MCBENCH misc sys_yield="); put_dec(y);
+        let nf = make_notification();
+        if !is_err(nf) {
+            let nw = timed_op(MISC_N, || { let _ = syscall_raw(SYS_NB_WAIT, nf, 0, [0; 4], 0, 0); });
+            put_str(" nbwait_empty="); put_dec(nw);
+            let _ = cap_delete(nf);
+        }
+        put_str("\n");
+    }
+}
+

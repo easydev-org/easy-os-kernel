@@ -105,6 +105,11 @@ jobs:
               "base": 1 if os.path.exists("base-src/up_mode") else 2,
               "cand": 1 if os.path.exists("cand-src/up_mode") else 2,
           }
+          MISC_KEYS = ["invoke_tcb_readregisters", "create_endpoint", "create_notification",
+                       "create_reply", "create_tcb", "create_frame", "create_pagetable",
+                       "create_cnode", "cnode_mint_delete", "cnode_copy_delete",
+                       "cnode_delete_nonfinal", "delete_final_frame", "untyped_revoke_child",
+                       "vspace_empty_teardown", "vspace_map64_teardown"]
           def run_one(kernel, smp):
               cmd = ["taskset", "-c", cpus,
                      "qemu-system-x86_64", "-machine", "microvm,accel=kvm", "-cpu", "host",
@@ -133,7 +138,12 @@ jobs:
               rec = {"pairs1": None, "pairs2": None, "pairs3": None,
                      "call_rt": None, "rr_rt": None,
                      "cross_call_rt": None, "cross_rr_rt": None,
-                     "ntfn_send": None}
+                     "ntfn_send": None,
+                     MISC_KEYS[0]: None, MISC_KEYS[1]: None, MISC_KEYS[2]: None,
+                     MISC_KEYS[3]: None, MISC_KEYS[4]: None, MISC_KEYS[5]: None,
+                     MISC_KEYS[6]: None, MISC_KEYS[7]: None, MISC_KEYS[8]: None,
+                     MISC_KEYS[9]: None, MISC_KEYS[10]: None, MISC_KEYS[11]: None,
+                     MISC_KEYS[12]: None, MISC_KEYS[13]: None, MISC_KEYS[14]: None}
               for line in lines:
                   if "MCBENCH pairs=" in line:
                       try:
@@ -158,13 +168,23 @@ jobs:
                       for tok in line.split():
                           if tok.startswith("send_cycles="):
                               rec["ntfn_send"] = int(tok.split("=")[1])
+                  if "MCBENCH misc " in line:
+                      for tok in line.split():
+                          if "=" in tok:
+                              k, v = tok.split("=", 1)
+                              if k in rec:
+                                  try:
+                                      rec[k] = int(v)
+                                  except Exception:
+                                      pass
               if all(v is None for v in rec.values()):
                   print(f"  [no data] kernel={kernel} last_lines={lines[-5:]}", flush=True)
                   if err:
                       print(f"  [stderr] {err.decode('latin1', 'replace')[-500:]}", flush=True)
               return rec
           samples = {k: {f: [] for f in ("pairs1","pairs2","pairs3","call_rt","rr_rt",
-                                         "cross_call_rt","cross_rr_rt","ntfn_send")} for k in variants}
+                                         "cross_call_rt","cross_rr_rt","ntfn_send")
+                         + tuple(MISC_KEYS)} for k in variants}
           for r in range(rounds):
               order = ["base", "cand"] if r % 2 == 0 else ["cand", "base"]
               for name in order:
@@ -182,8 +202,8 @@ jobs:
           print()
           print("| metric | base median | cand median | delta |")
           print("|---|---|---|---|")
-          for k in ("call_rt", "rr_rt", "cross_call_rt", "cross_rr_rt", "ntfn_send",
-                    "pairs1", "pairs2", "pairs3"):
+          for k in (("call_rt", "rr_rt", "cross_call_rt", "cross_rr_rt", "ntfn_send",
+                     "pairs1", "pairs2", "pairs3") + tuple(MISC_KEYS)):
               a, b = samples["base"][k], samples["cand"][k]
               if not a or not b:
                   print(f"| {k} | NA | NA | NA |")

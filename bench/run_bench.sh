@@ -131,6 +131,7 @@ rustc --edition 2021 --target x86_64-unknown-none -C panic=abort -C opt-level=2 
 
 declare -A EO_ALL
 EO_ALL[call]=""; EO_ALL[rr]=""
+declare -A EO_MISC
 for r in $(seq 1 "$ROUNDS"); do
   # Multi-pair throughput: SMP kernel, 4 vCPUs (pairs on cores 1..3).
   out=$(run_pinned timeout 90 qemu-system-x86_64 \
@@ -177,6 +178,16 @@ for r in $(seq 1 "$ROUNDS"); do
     ns=$(printf '%s\n' "$nline" | grep -aoE 'send_cycles=[0-9]+' | cut -d= -f2)
     [ -n "$ns" ] && EO_ALL[ntfn]="${EO_ALL[ntfn]:-} $ns"
   fi
+  # Misc kernel operations: object/cap lifecycle, finalise, VSpace teardown,
+  # generic invocation decode (one "MCBENCH misc" line per round).
+  mline=$(printf '%s\n' "$uout" | grep -a 'MCBENCH misc ' | head -1)
+  if [ -n "$mline" ]; then
+    say "  round $r: $mline"
+    for tok in $(printf '%s\n' "$mline" | grep -aoE '[a-z0-9_]+=[0-9]+'); do
+      mk=${tok%%=*}; mv=${tok##*=}
+      EO_MISC[$mk]="${EO_MISC[$mk]:-} $mv"
+    done
+  fi
 done
 EO_MED1=$(median ${EO_ALL[1]:-})
 EO_MED2=$(median ${EO_ALL[2]:-})
@@ -192,6 +203,14 @@ say "  easyos sel4bench-caliber: cross call_rt=$EO_CALLX rr_rt=$EO_RRX cycles/op
 say "  easyos notification Send (fastpath_signal): send_cycles=$EO_NTFN cycles/op"
 bench_line "easyos pairs1=${EO_MED1} pairs2=${EO_MED2} pairs3=${EO_MED3} units=cycles/op"
 bench_line "easyos single call_rt=${EO_CALL} rr_rt=${EO_RR} cross_call_rt=${EO_CALLX} cross_rr_rt=${EO_RRX} ntfn_send=${EO_NTFN} units=cycles/op"
+if [ "${#EO_MISC[@]}" -gt 0 ]; then
+  mvals=""
+  for mk in $(printf '%s\n' "${!EO_MISC[@]}" | sort); do
+    mv=$(median ${EO_MISC[$mk]})
+    mvals="$mvals $mk=$mv"
+  done
+  bench_line "easyos misc$mvals units=cycles/op"
+fi
 
 # ---- 3b. seL4 SMP (big lock, patched TSC benchmark) ------------------------
 say ""
