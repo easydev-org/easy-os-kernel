@@ -49,7 +49,10 @@ pub unsafe fn enter_user_frame(space: u64, frame: *const u64) -> ! {
 /// Enter EL0 restoring the full TCB register frame + FPU/SIMD state on this
 /// CPU's static kernel stack top `ksp`. Never returns.
 pub unsafe fn enter_user_frame_fpu(space: u64, frame: *const u64, fpu: *const u8, ksp: u64) -> ! {
-    crate::arch::aarch64::paging::load_cr3(space);
+    // The caller (return_to_user_core) has already loaded TTBR0 when the
+    // address space changed; do not rewrite it (and flush the TLB) on every
+    // same-VSpace syscall return.
+    let _ = space;
     core::arch::asm!(
         "mov sp, {ksp}",
         // x9 = fpu area, x16 = TCB register frame (explicit reg inputs).

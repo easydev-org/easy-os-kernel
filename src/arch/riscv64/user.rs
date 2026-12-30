@@ -62,7 +62,9 @@ pub unsafe fn enter_user_frame(space: u64, frame: *const u64) -> ! {
 /// Enter U-mode restoring the full TCB register frame + FPU state, and set
 /// mscratch to this CPU's static kernel stack top `ksp`. Never returns.
 pub unsafe fn enter_user_frame_fpu(space: u64, frame: *const u64, fpu: *const u8, ksp: u64) -> ! {
-    crate::arch::riscv64::paging::load_cr3(space);
+    // The caller (return_to_user_core) has already loaded satp when the
+    // address space changed; do not sfence.vma on every same-space return.
+    let _ = space;
     core::arch::asm!(
         "fence.i",
         "csrw mscratch, {ksp}",

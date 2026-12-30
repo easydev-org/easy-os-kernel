@@ -282,32 +282,40 @@ IPC/sched/fault rows run on the single core.
 
 | sel4bench metric (median, TCG ticks) | seL4-MCS aarch64 | easyos aarch64 | ratio |
 |---|---|---|---|
-| IPC seL4_Call (same vspace) | 2213 | 3084 | 1.39x |
-| IPC seL4_ReplyRecv (same vspace) | 2274 | 3094 | 1.36x |
-| IPC seL4_Call (diff vspace) | 8678 | 3172 | 0.37x |
-| IPC seL4_ReplyRecv (diff vspace) | 9063 | 3169 | 0.35x |
+| IPC seL4_Call (same vspace) | 2213 | 1663 | 0.75x |
+| IPC seL4_ReplyRecv (same vspace) | 2274 | 1684 | 0.74x |
+| IPC seL4_Call (diff vspace) | 8678 | 4157 | 0.48x |
+| IPC seL4_ReplyRecv (diff vspace) | 9063 | 4157 | 0.46x |
 | IPC seL4_Call (diff vspace, 10 words) | 13190 | n/a | |
 | IPC seL4_Send (diff vspace) | 12410 | n/a | |
-| Thread yield | 2460 | 2274 | 0.92x |
-| Signal overhead (ntfn Send) | 157 | 1470 | 9.4x |
-| Signal to high prio thread | 2541 | 10569 | 4.2x |
-| Signal to low prio thread | 1930 | 5270 | 2.7x |
-| Fault round trip | 5468 | 25739 | 4.7x |
+| Thread yield | 2460 | 939 | 0.38x |
+| Signal overhead (NOP-signal, not the same metric) | 157 | 682 (real Send) | n/a |
+| Signal to high prio thread | 2541 | 4473 | 1.76x |
+| Signal to low prio thread | 1930 | 2158 | 1.12x |
+| Fault round trip | 5468 | 5067 | 0.93x |
 | Sync: Broadcast time | 5953 | n/a (userspace) | |
 | Sync: Producer to consumer | 5772 | n/a | |
 | Sync: Consumer to producer | 5794 | n/a | |
-| Page mapping (1 page) | 4647 | 2945 | 0.63x |
+| Page mapping (1 page) | 4647 | 1394 | 0.30x |
 | Page mapping (512 pages) | 1063271 | n/a | |
 | Page mapping (2048 pages) | 4250442 | n/a | |
+
+easyos aarch64 values are after the TTBR0 lazy-load fix (`return_to_user_core`
+only rewrites TTBR0 + `tlbi vmalle1` when the address space changes, seL4
+`setVMRoot` semantics; same for riscv64 `satp`/`sfence.vma`): before the fix
+Call/ReplyRecv were 3084/3094, cross 3172, fault 25739, page map 2945.
 
 Notes / caveats:
 - QEMU TCG is a software CPU: absolute ticks are much larger than KVM and
   include translation overhead that is not proportional to guest instructions.
   The x86_64 KVM tables above remain the primary performance comparison.
-- easyos aarch64 IPC `call_rt/rr_rt` (3084/3094) is ~40% slower than seL4
-  aarch64 in this TCG run, while easyos cross-vspace (3172) is much faster
-  than seL4's cross-vspace (8678): easyos switches TTBR0/ASID cheaply, seL4
-  aarch64 takes a large trap/TLB cost on the diff-vspace row.
+- After the TTBR0 lazy-load fix, easyos aarch64 is faster than seL4 aarch64
+  on same-vspace Call/ReplyRecv (1663/1684 vs 2213/2274), cross-vspace
+  (4157 vs 8678/9063), thread yield (939 vs 2460), fault round trip (5067 vs
+  5468) and single-page mapping (1394 vs 4647). Remaining TCG gaps: signal
+  to high/low prio thread (4473/2158 vs 2541/1930) - the Notification
+  fastpath wakeup path; sel4bench's "Signal overhead" is a NOP-signal
+  (measurement wrapper) and is not comparable to easyos's real `SysSend`.
 - easyos `ntfn-signal` (1470) vs seL4 `Signal overhead` (157) is not the same
   metric: sel4bench's `Signal overhead` is the NOP-signal measurement (a
   `DO_NOP_SIGNAL` with the syscall replaced by a 2-byte nop) used to subtract
@@ -316,9 +324,6 @@ Notes / caveats:
   thread` (2541 vs 10569) and `Signal to low prio thread` (1930 vs 5270), where
   easyos is 2.7-4.2x slower in TCG (different trap/entry cost and scheduling
   path on aarch64; x86_64 KVM numbers are the reverse: easyos faster).
-- easyos fault round trip (25739) is ~4.7x slower than seL4 aarch64 (5468) in
-  TCG; on x86_64 KVM easyos is 3.2x faster (2295 vs 7470). The TCG gap is
-  dominated by the exception-entry/exit path cost per trap on QEMU TCG.
 - seL4 `Sync` is a userspace library benchmark (bin_sem/condition variable
   implemented on seL4 notifications/endpoints in libsel4utils); easyos has no
   microkernel counterpart (its sync primitives live in easyrt), so no ratio.
@@ -344,28 +349,30 @@ not comparable to the x86_64 KVM cycle numbers in the table above):
 
 | op | aarch64 | riscv64 |
 |---|---|---|
-| invoke_tcb_readregisters | 113037 | 164 |
-| create_endpoint | 6015 | 403 |
-| create_notification | 6234 | 397 |
-| create_reply | 5882 | 392 |
-| create_tcb | 7409 | 437 |
-| create_frame | 6753 | 417 |
-| create_pagetable | 6596 | 411 |
-| create_cnode | 7230 | 494 |
-| cnode_mint_delete | 5976 | 391 |
-| cnode_copy_delete | 5191 | 352 |
-| cnode_delete_nonfinal | 6053 | 386 |
-| delete_final_frame | 6834 | 419 |
-| untyped_revoke_child | 29772 | 429 |
-| vspace_empty_teardown | 41895 | 559 |
-| vspace_map64_teardown | 4016 | 211 |
-| page_map | 2854 | 159 |
-| sys_yield | 1988 | 141 |
-| nbwait_empty | 1756 | 129 |
+| invoke_tcb_readregisters | 1253 | 59 |
+| create_endpoint | 3607 | 146 |
+| create_notification | 3729 | 158 |
+| create_reply | 3664 | 146 |
+| create_tcb | 4950 | 172 |
+| create_frame | 4464 | 161 |
+| create_pagetable | 4228 | 160 |
+| create_cnode | 4728 | 180 |
+| cnode_mint_delete | 3413 | 160 |
+| cnode_copy_delete | 2765 | 132 |
+| cnode_delete_nonfinal | 3398 | 158 |
+| delete_final_frame | 3965 | 160 |
+| untyped_revoke_child | 4226 | 176 |
+| vspace_empty_teardown | 6532 | 213 |
+| vspace_map64_teardown | 2607 | 81 |
+| page_map | 1394 | 58 |
+| sys_yield | 1035 | 55 |
+| nbwait_empty | 873 | 48 |
 
-Notes: aarch64 `invoke_tcb_readregisters` / `untyped_revoke_child` /
-`vspace_empty_teardown` are the TCG EL2 trap/exception entry cost (not a
-counterpart on the x86_64 table); riscv64 TCG values are uniformly small.
+Notes (values after the aarch64/riscv64 TTBR0/satp lazy-load fix, which cut
+the aarch64 numbers ~40% and riscv64 ~60% vs the first run): aarch64
+`invoke_tcb_readregisters` / `untyped_revoke_child` / `vspace_empty_teardown`
+are the TCG EL2 trap/exception entry cost (not a counterpart on the x86_64
+table); riscv64 TCG values are uniformly small.
 There is no seL4-MCS aarch64/riscv64 opbench image in this repo yet (the seL4
 sel4bench image here is x86_64 only), so these rows demonstrate functional and
 timing parity of the easyos opbench across architectures rather than a

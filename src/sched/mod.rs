@@ -863,6 +863,15 @@ fn return_to_user_core(core: usize) -> ! {
                 let ksp = crate::arch::aarch64::entry::kernel_stack_top(crate::smp::this_cpu());
                 crate::arch::set_hw_tls_base(tls_base);
                 crate::arch::set_hw_extra_gp(extra_gp);
+                // seL4 setVMRoot: only rewrite TTBR0 (and flush the TLB) when
+                // the address space actually changes. Same-VSpace IPC pairs
+                // keep the root loaded, so the common syscall return does no
+                // TLB invalidation at all.
+                if cr3 != 0 && CORE[core].cr3_root.load(Ordering::Relaxed) != cr3 {
+                    unsafe { crate::arch::aarch64::paging::load_cr3(cr3); }
+                    CORE[core].cr3_root.store(cr3, Ordering::Relaxed);
+                    crate::object::vspace_tlb_bitmap_set(cr3, core);
+                }
                 let fpu = if fpu_disabled { FpuArea::init_state() } else { let tcb = task_ref(tid).tcb_obj; if tcb != 0 { crate::object::tcb_fpu(tcb) } else { FpuArea::init_state() } };
                 unsafe { user::enter_user_frame_fpu(cr3, task_ref(tid).regs.as_ptr(), fpu.0.as_ptr(), ksp) }
             }
@@ -870,6 +879,13 @@ fn return_to_user_core(core: usize) -> ! {
             {
                 let ksp = crate::arch::riscv64::entry::kernel_stack_top(crate::smp::this_cpu());
                 crate::arch::set_hw_tls_base(tls_base);
+                // seL4 setVMRoot: reload satp (and sfence.vma) only when the
+                // address space changed.
+                if cr3 != 0 && CORE[core].cr3_root.load(Ordering::Relaxed) != cr3 {
+                    unsafe { crate::arch::riscv64::paging::load_cr3(cr3); }
+                    CORE[core].cr3_root.store(cr3, Ordering::Relaxed);
+                    crate::object::vspace_tlb_bitmap_set(cr3, core);
+                }
                 let fpu = if fpu_disabled { FpuArea::init_state() } else { let tcb = task_ref(tid).tcb_obj; if tcb != 0 { crate::object::tcb_fpu(tcb) } else { FpuArea::init_state() } };
                 unsafe { user::enter_user_frame_fpu(cr3, task_ref(tid).regs.as_ptr(), fpu.0.as_ptr(), ksp) }
             }
