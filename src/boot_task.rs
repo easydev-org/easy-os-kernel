@@ -277,11 +277,16 @@ pub fn grant_root_caps(t: usize) -> bool {
             if si != 0 {
                 crate::boot::for_each_mmap(si, |addr, size, ty| {
                     if ty != crate::boot::MEM_RAM && addr != 0 && size != 0 {
-                        // Skip the legacy low page 0..0x1000 (IVT/boot data is
-                        // not a usable device window) and cap huge non-RAM
-                        // regions (the 1 GiB PCI/MMIO window is already listed
-                        // by platform::device_ranges).
-                        if addr >= 0x1000 && size <= (1u64 << 24) {
+                        // seL4 create_untypeds: every non-RAM interval of the
+                        // boot memory map becomes a device untyped (reserved
+                        // MMIO/ECAM windows, firmware ROM, ACPI, ...). The
+                        // bootloader's memory map is the authority on where
+                        // device space lives (e.g. q35 PVH reports the PCIe
+                        // ECAM window 0xb000_0000 size 0x1000_0000 as a
+                        // reserved region); do not hardcode platform
+                        // addresses for it. Skip only the legacy low page
+                        // 0..0x1000 (IVT/boot data is not a usable window).
+                        if addr >= 0x1000 {
                             push_iv(addr, size, false);
                         }
                     }
