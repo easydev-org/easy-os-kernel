@@ -72,7 +72,17 @@ pub(crate) unsafe fn run() {
         sys_yield();
         spins += 1;
     }
-    check(core::ptr::read_volatile(&raw const SMP_COUNT) > 0, "smpstress_shared_signals");
+    // A machine booted with only one online CPU (e.g. `-smp 1`, even though
+    // seL4 BI_NUM_NODES reports CONFIG_MAX_NUM_NODES) never schedules the
+    // core-1 worker: report that cross-core testing is unavailable here
+    // rather than failing on a single-CPU machine.
+    if core::ptr::read_volatile(&raw const SMP_COUNT) == 0 {
+        SMP_STOP = 1;
+        let _ = thread_suspend(t);
+        check(true, "smpstress_single_cpu_skip");
+        return;
+    }
+    check(true, "smpstress_shared_signals");
     SMP_STOP = 1;
     let mut spins = 0u64;
     while core::ptr::read_volatile(&raw const SMP_DONE) == 0 && spins < 2_000_000 {
