@@ -2,8 +2,9 @@
 #![allow(dead_code)]
 
 pub const MAX_CPUS: usize = 8;
-/// BootInfo numNodes (seL4 CONFIG_MAX_NUM_NODES).
-pub const NUM_NODES: usize = MAX_CPUS;
+/// BootInfo numNodes (seL4 CONFIG_MAX_NUM_NODES): 1 in a UP build
+/// (`--cfg easyos_up`, matching x86_64), else MAX_CPUS.
+pub const NUM_NODES: usize = if cfg!(easyos_up) { 1 } else { MAX_CPUS };
 pub struct Pad64<T>(pub T);
 
 pub static AP_STAGE: [Pad64<core::sync::atomic::AtomicU64>; MAX_CPUS] =

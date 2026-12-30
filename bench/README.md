@@ -263,6 +263,68 @@ Notes:
 - sel4bench Sync (bin_sem / condition variable wait & broadcast) has no
   microkernel counterpart in easyos (userspace sync library); not compared.
 
+## aarch64 seL4 sel4bench vs easyos (QEMU TCG, 1 vCPU, 2026-12-30)
+
+The seL4-MCS sel4bench image for `qemu-arm-virt` (aarch64, 1 vCPU, cortex-a53)
+was built here with clang/lld (the seL4 `griddle --compiler=llvm` path is
+broken because the toolchain file is chosen before `--compiler` is parsed; use
+`cmake -G Ninja -DPLATFORM=qemu-arm-virt -DTRIPLE=aarch64-unknown-linux-gnu
+-C projects/sel4bench/settings.cmake projects/sel4bench` with
+`Sel4benchAllowSettingsOverride=ON`, `KernelFWholeProgram=OFF`,
+`AllowUnstableOverhead=ON`, `AppIrqUserBench=OFF`, `AppOpBench=OFF` and
+`-DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld -L$HOME/bin"`, plus a cross `libgcc.a`
+in `$HOME/bin` and the `pyfdt`/`libarchive-c` Python modules). The `opbench`
+app does not compile for aarch64 in this sel4bench revision (x86 asm
+constraints and a missing MCS object constant), so the table covers IPC,
+signal, scheduler, fault, sync and page-mapping. easyos was run in the same
+QEMU TCG setup with an UP (`--cfg easyos_up`) aarch64 kernel so the mcbench
+IPC/sched/fault rows run on the single core.
+
+| sel4bench metric (median, TCG ticks) | seL4-MCS aarch64 | easyos aarch64 | ratio |
+|---|---|---|---|
+| IPC seL4_Call (same vspace) | 2213 | 3084 | 1.39x |
+| IPC seL4_ReplyRecv (same vspace) | 2274 | 3094 | 1.36x |
+| IPC seL4_Call (diff vspace) | 8678 | 3172 | 0.37x |
+| IPC seL4_ReplyRecv (diff vspace) | 9063 | 3169 | 0.35x |
+| IPC seL4_Call (diff vspace, 10 words) | 13190 | n/a | |
+| IPC seL4_Send (diff vspace) | 12410 | n/a | |
+| Thread yield | 2460 | 2274 | 0.92x |
+| Signal overhead (ntfn Send) | 157 | 1470 | 9.4x |
+| Signal to high prio thread | 2541 | 10569 | 4.2x |
+| Signal to low prio thread | 1930 | 5270 | 2.7x |
+| Fault round trip | 5468 | 25739 | 4.7x |
+| Sync: Broadcast time | 5953 | n/a (userspace) | |
+| Sync: Producer to consumer | 5772 | n/a | |
+| Sync: Consumer to producer | 5794 | n/a | |
+| Page mapping (1 page) | 4647 | 2945 | 0.63x |
+| Page mapping (512 pages) | 1063271 | n/a | |
+| Page mapping (2048 pages) | 4250442 | n/a | |
+
+Notes / caveats:
+- QEMU TCG is a software CPU: absolute ticks are much larger than KVM and
+  include translation overhead that is not proportional to guest instructions.
+  The x86_64 KVM tables above remain the primary performance comparison.
+- easyos aarch64 IPC `call_rt/rr_rt` (3084/3094) is ~40% slower than seL4
+  aarch64 in this TCG run, while easyos cross-vspace (3172) is much faster
+  than seL4's cross-vspace (8678): easyos switches TTBR0/ASID cheaply, seL4
+  aarch64 takes a large trap/TLB cost on the diff-vspace row.
+- easyos `ntfn-signal` (1470) vs seL4 `Signal overhead` (157) is not the same
+  metric: sel4bench's `Signal overhead` is the NOP-signal measurement (a
+  `DO_NOP_SIGNAL` with the syscall replaced by a 2-byte nop) used to subtract
+  user-space wrapper cost, whereas easyos `ntfn-signal` is a real `SysSend` on
+  a notification. The real sel4bench signal rows are `Signal to high prio
+  thread` (2541 vs 10569) and `Signal to low prio thread` (1930 vs 5270), where
+  easyos is 2.7-4.2x slower in TCG (different trap/entry cost and scheduling
+  path on aarch64; x86_64 KVM numbers are the reverse: easyos faster).
+- easyos fault round trip (25739) is ~4.7x slower than seL4 aarch64 (5468) in
+  TCG; on x86_64 KVM easyos is 3.2x faster (2295 vs 7470). The TCG gap is
+  dominated by the exception-entry/exit path cost per trap on QEMU TCG.
+- seL4 `Sync` is a userspace library benchmark (bin_sem/condition variable
+  implemented on seL4 notifications/endpoints in libsel4utils); easyos has no
+  microkernel counterpart (its sync primitives live in easyrt), so no ratio.
+- seL4 aarch64 numbers are from one QEMU TCG run; repeat-run variance on TCG
+  is high (see the raw JSON in `bench/sel4-aarch64-2026-12-30.json`).
+
 ## Cross-architecture opbench coverage (2026-12-30)
 
 `ktest --cfg mcbench` now runs the 19-op `MCBENCH misc` loop on aarch64 and

@@ -14,6 +14,7 @@ mkdir -p build
 case "$ARCH" in
   aarch64)
     rustc --edition 2021 --target aarch64-unknown-none \
+      ${EASYOS_UP_CFG:-} \
       -C opt-level=2 -C panic=abort \
       -C link-arg=-Tsrc/arch/aarch64/link.ld -C link-arg=-nostdlib \
       -C link-arg=-static \
@@ -21,6 +22,7 @@ case "$ARCH" in
     ;;
   riscv64)
     rustc --edition 2021 --target riscv64gc-unknown-none-elf \
+      ${EASYOS_UP_CFG:-} \
       -C opt-level=2 -C panic=abort \
       -C link-arg=-Tsrc/arch/riscv64/link.ld -C link-arg=-nostdlib \
       -C link-arg=-static \

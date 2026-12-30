@@ -395,6 +395,20 @@ unsafe fn mcb_nop_call(ep: u64) -> u64 {
         lateout("rcx") _, lateout("r11") _,
         options(nostack),
     );
+    #[cfg(target_arch = "aarch64")]
+    core::arch::asm!(
+        "nop",
+        inlateout("x0") out_cap,
+        inlateout("x1") out_info,
+        inlateout("x2") m0,
+        inlateout("x3") m1,
+        inlateout("x4") m2,
+        inlateout("x5") m3,
+        in("x6") 0u64,
+        in("x7") SYS_CALL,
+        in("x8") 0u64,
+        options(nostack),
+    );
     let _ = (m0, m1, m2, m3);
     out_info
 }
@@ -540,13 +554,18 @@ pub(crate) unsafe fn run() {
     // x86_64 root-task topology (pinned AP cores, x86 rdtsc samples). On the
     // TCG aarch64/riscv64 targets run only the architecture-neutral opbench
     // (`MCBENCH misc`) rows, which is what the opbench comparison uses.
-    #[cfg(not(target_arch = "x86_64"))]
+    // On the TCG aarch64/riscv64 targets an UP build (`--cfg easyos_up`, the
+    // same single-core configuration used for the x86_64 sel4bench-caliber
+    // rows) runs the full IPC/sched/fault set too; the default SMP build runs
+    // only the architecture-neutral opbench rows (the multi-pair section needs
+    // AP cores pinned by the x86_64 root-task topology).
+    #[cfg(all(not(target_arch = "x86_64"), not(easyos_up)))]
     {
         mcbench_misc();
         put_str("MCBENCH_END\n");
         return;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", easyos_up))]
     for np in 1..=MAX_PAIRS {
         // Multi-pair measurement needs cores 1..np; a UP build has only core 0.
         if bi(BI_NUM_NODES) <= 1 { break; }
