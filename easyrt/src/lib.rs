@@ -449,12 +449,18 @@ pub mod clock {
         { 1_000_000_000 }
         #[cfg(all(not(target_os = "linux"), target_arch = "aarch64"))]
         {
+            let e = startup_ctr_hz();
+            if e != 0 { return e; }
             let v: u64;
             unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) v, options(nostack)); }
             if v != 0 { v } else { 62_500_000 }
         }
         #[cfg(all(not(target_os = "linux"), target_arch = "riscv64"))]
-        { 10_000_000 }
+        {
+            let e = startup_ctr_hz();
+            if e != 0 { return e; }
+            10_000_000
+        }
         #[cfg(all(not(target_os = "linux"), target_arch = "x86_64"))]
         { x86_tsc_hz() }
     }

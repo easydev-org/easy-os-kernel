@@ -5,10 +5,11 @@
 const CLINT: usize = 0x0200_0000;
 const MTIMECMP0: usize = CLINT + 0x4000;
 const MTIME: usize = CLINT + 0xBFF8;
-// QEMU virt timebase is 10 MHz. hz ticks/sec => period = 10_000_000/hz.
-const TIMEBASE: u64 = 10_000_000;
+// Timebase from the boot DTB `timebase-frequency` (seL4 platform
+// TIMER_FREQUENCY); QEMU virt default is 10 MHz. hz ticks/sec => period = freq/hz.
+fn timebase() -> u64 { crate::arch::riscv64::boot::timebase_hz() }
 
-fn period(hz: u32) -> u64 { if hz > 0 { TIMEBASE / hz as u64 } else { TIMEBASE / 100 } }
+fn period(hz: u32) -> u64 { let t = timebase(); if hz > 0 { t / hz as u64 } else { t / 100 } }
 
 fn mtime() -> u64 { unsafe { core::ptr::read_volatile(MTIME as *const u64) } }
 /// Each hart has its own mtimecmp at CLINT+0x4000+8*hart (hart 0 = MTIMECMP0).

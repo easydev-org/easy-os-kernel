@@ -89,6 +89,42 @@ pub fn cmdline(_si: u64) -> &'static [u8] {
     }
 }
 
+/// Timer/counter frequency (Hz) from the boot DTB `/cpus/timebase-frequency`
+/// (seL4 platform TIMER_FREQUENCY, which comes from the same DTS property).
+/// Falls back to the QEMU virt 10 MHz timebase when the DTB/property is absent.
+pub fn timebase_hz() -> u64 {
+    let base = dtb_ptr() as *const u8;
+    unsafe {
+        if be32(base) != 0xd00d_feed { return 10_000_000; }
+        let total = be32(base.add(4)) as usize;
+        let off_rsv = be32(base.add(16)) as usize;
+        let off_struct = dtb_ptr() + off_rsv;
+        let off_strings = dtb_ptr() + be32(base.add(12)) as usize;
+        let end = dtb_ptr() + total;
+        let mut p = off_struct as *const u8;
+        let mut found = 0u64;
+        while (p as usize) < end {
+            let tok = be32(p); p = p.add(4);
+            match tok {
+                1 => { let mut l = 0; while *p.add(l) != 0 { l += 1; } p = p.add((l + 1 + 3) & !3); }
+                2 => {}
+                3 => {
+                    let len = be32(p) as usize; let no = be32(p.add(4)) as usize; p = p.add(8);
+                    let val = p; p = p.add((len + 3) & !3);
+                    let np = (off_strings + no) as *const u8; let mut nl = 0; while *np.add(nl) != 0 { nl += 1; }
+                    let nm = core::slice::from_raw_parts(np, nl);
+                    if nm == b"timebase-frequency" && len >= 4 {
+                        found = be32(val) as u64;
+                        if found != 0 { break; }
+                    }
+                }
+                4 => {} 9 => break, _ => {}
+            }
+        }
+        if found != 0 { found } else { 10_000_000 }
+    }
+}
+
 pub fn dtb(_si: u64) -> Option<&'static [u8]> { None }
 pub fn module(_si: u64, i: usize) -> Option<(u64, u64)> {
     if i != 0 { return None; }

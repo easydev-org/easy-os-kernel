@@ -75,5 +75,5 @@ impl Arch for Riscv64 {
         unsafe { core::arch::asm!("rdtime {}", out(reg) v, options(nomem, nostack)); }
         v
     }
-    fn counter_hz() -> u64 { 10_000_000 }
+    fn counter_hz() -> u64 { crate::arch::riscv64::boot::timebase_hz() }
 }
