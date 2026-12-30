@@ -64,6 +64,48 @@ reference KVM host, i.e. ~1 cycle ≈ 0.46 ns), and the Linux primitives are a
 different mechanism from the seL4 ABI. Report the four rows as two comparable
 pairs rather than one mixed ranking.
 
+## Unified-timer benchmark (2026-12-30): same timer macro on both sides
+
+All sel4bench x86_64 modules were rebuilt with the same timer sequence as
+easyos mcbench (`lfence;rdtsc` / `rdtscp;lfence`; see
+`bench/sel4bench-timer-unified.patch`) and the seL4-MCS image was re-run
+(`bench/sel4mcs-unified.json`). easyos has matching measurements in
+`ktest --cfg mcbench` (`MCBENCH aligned ...`, same algorithm per module:
+per-run samples, median after subtracting the module's own overhead = min of
+two consecutive `READ_CCNT`s). Same host, UP kernel / 1 seL4 core, median
+cycles/op:
+
+| metric | seL4-MCS (unified timer) | easyos (unified timer) | ratio |
+|---|---|---|---|
+| IPC seL4_Call (same vspace) | 672 | 631-640 | 0.95x faster |
+| IPC seL4_ReplyRecv (same vspace) | 570 | 632-640 | 1.11x slower |
+| IPC seL4_Call (diff vspace) | 672 | 1047-1058 | 1.56x slower |
+| IPC seL4_ReplyRecv (diff vspace) | 574 | 1047-1058 | 1.83x slower |
+| Scheduler: thread yield | 5018 | 646 | 0.13x faster |
+| Scheduler: signal to high prio | 5017 | 912 | 0.18x faster |
+| Scheduler: signal to low prio | 575 | 168 | 0.29x faster |
+| Fault round trip (UD exception -> ReplyRecv) | 7376 | 7824 | 1.06x slower |
+| Notification Send fastpath (`ntfn_send`) | 608 | 202 | 0.33x faster |
+| Page map 1 page (Mapping phase) | 1511 | 882 | 0.58x faster |
+| Sync producer/consumer (bin_sem + cv) | 5985 | n/a (userspace lib) | |
+| Sync broadcast (25 waiters) | 10384 | n/a (userspace lib) | |
+| 19-op opbench | all <= easyos | 19/19 | all faster/equal |
+
+Notes:
+- After unifying the timer, the earlier "yield/signal much faster" numbers are
+  still faster, but now because of the measured path itself: sel4bench's
+  scheduler/signal rows time a thread switch / two-thread round trip with the
+  same lfence timer, while the easyos aligned rows use the same algorithm; the
+  remaining easyos advantage on signal_low (168 vs 575) is the notification
+  fastpath + scheduler wakeup cost.
+- Real remaining x86 gaps: `seL4_ReplyRecv` (+11%), diff-vspace Call/ReplyRecv
+  (+56%/+83%) and `fault round trip` (+6%).
+- The sel4bench IPC rows are a full Call+ReplyRecv round trip (client Call
+  start..end, server ReplyRecv start..end); the easyos `call_rt`/`rr_rt` rows
+  are the same two timings from the mcbench pair.
+- sel4bench Sync is a userspace library benchmark (bin_sem/cv over
+  notifications); easyos has no microkernel counterpart.
+
 ## What is measured with the same methodology (same caliber)
 
 Only these comparisons use the same timer sequence and the same NOP-subtraction

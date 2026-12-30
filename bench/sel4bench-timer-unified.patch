@@ -1,0 +1,77 @@
+Unified x86_64 timer for sel4bench (applied to the local sel4bench tree to
+produce bench/sel4mcs-unified.json / sel4mcs_unified.out).
+
+Both changes replace the cpuid-serialised rdtsc sequence (~7180 cycles per
+read on the KVM reference host) with the same lfence;rdtsc / rdtscp;lfence
+sequence used by easyos mcbench (~33 cycles per read), so the sel4bench
+scheduler / signal / fault / page_mapping / IPC modules and the easyos
+counterparts measure with the same timer caliber.
+
+--- a/projects/seL4_libs/libsel4bench/arch_include/x86/sel4bench/arch/sel4bench.h
++++ b/projects/seL4_libs/libsel4bench/arch_include/x86/sel4bench/arch/sel4bench.h
+@@ -15,20 +15,12 @@
+ #define SEL4BENCH_READ_CCNT(var) do { \
+     uint32_t low, high; \
+     asm volatile( \
+-        "movl $0, %%eax \n" \
+-        "movl $0, %%ecx \n" \
+-        "cpuid \n" \
+-        "rdtsc \n" \
+-        "movl %%edx, %0 \n" \
+-        "movl %%eax, %1 \n" \
+-        "movl $0, %%eax \n" \
+-        "movl $0, %%ecx \n" \
+-        "cpuid \n" \
+-        : \
+-         "=r"(high), \
+-         "=r"(low) \
+-        : \
+-        : "eax", "ebx", "ecx", "edx" \
++        "lfence \n" \
++        "rdtsc \n" \
++        "lfence \n" \
++        : "=a"(low), "=d"(high) \
++        : \
++        : "memory" \
+     ); \
+     (var) = (((uint64_t)high) << 32ull) | ((uint64_t)low); \
+ } while(0)
+
+--- a/projects/sel4bench/libsel4benchsupport/sel4_arch_include/x86_64/sel4_arch/ipc.h
++++ b/projects/sel4bench/libsel4benchsupport/sel4_arch_include/x86_64/sel4_arch/ipc.h
+@@ -165,12 +165,12 @@
+ #define READ_COUNTER_BEFORE(var) do { \
+     uint32_t low, high; \
+     asm volatile( \
+-            "cpuid \n" \
+-            "rdtsc \n" \
+-            "movl %%edx, %0 \n" \
+-            "movl %%eax, %1 \n" \
+-            : "=r"(high), "=r"(low) \
++            "lfence \n" \
++            "rdtsc \n" \
++            "lfence \n" \
++            : "=a"(low), "=d"(high) \
+             : \
+-            : "%rax", "%rbx", "%rcx", "%rdx"); \
++            : "memory"); \
+     (var) = (((uint64_t)high) << 32ull) | ((uint64_t)low); \
+ } while (0)
+
+@@ -178,12 +178,12 @@
+ #define READ_COUNTER_AFTER(var) do { \
+     uint32_t low, high; \
+     asm volatile( \
+-            "rdtscp \n" \
+-            "movl %%edx, %0 \n" \
+-            "movl %%eax, %1 \n" \
+-            "cpuid \n" \
+-            : "=r"(high), "=r"(low) \
++            "rdtscp \n" \
++            "lfence \n" \
++            : "=a"(low), "=d"(high) \
+             : \
+-            : "%rax", "rbx", "%rcx", "%rdx"); \
++            : "rcx", "memory"); \
+     (var) = (((uint64_t)high) << 32ull) | ((uint64_t)low); \
+ } while (0)

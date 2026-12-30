@@ -1015,6 +1015,8 @@ pub(crate) unsafe fn run() {
         }
     }
 
+    // ---- sel4bench-aligned measurements (same algorithms as sel4bench) ----
+    mcbench_aligned();
     // ---- misc kernel operations (object/cap lifecycle, VSpace teardown,
     // generic invocation / syscall paths) ---------------------------------
     mcbench_misc();
@@ -1329,3 +1331,341 @@ unsafe fn mcbench_misc() {
     let _ = cap_delete(misc_slot);
 }
 
+
+// ===========================================================================
+// sel4bench-aligned measurements (x86_64 UP, same algorithms as sel4bench
+// scheduler / signal / fault modules, using the unified lfence/rdtscp timer).
+// Each row is the median of the per-run samples minus the module's own
+// overhead (min of two consecutive READ_CCNTs), matching sel4bench's
+// process_result(desc.overhead) flow.
+// ===========================================================================
+
+const AL_N: usize = 110;
+const AL_IGN: usize = 10;
+
+static mut AL_SIG_NTFN: u64 = 0;
+static mut AL_SIG_ACK: u64 = 0;
+static mut AL_SIG_DEP: u64 = 0;
+static mut AL_SIG_STOP: u64 = 0;
+static mut AL_SIG_END: u64 = 0;
+static mut AL_SIG_N: u64 = 0;
+static mut AL_SIG_RES: [u64; AL_N] = [0; AL_N];
+
+#[inline(always)]
+unsafe fn sel4_yield_sys() {
+    core::arch::asm!(
+        "syscall",
+        in("rdx") SYS_YIELD,
+        in("rdi") 0u64, in("rsi") 0u64,
+        in("r10") 0u64, in("r8") 0u64, in("r9") 0u64, in("r15") 0u64,
+        in("r12") 0u64, in("r13") 0u64,
+        lateout("rcx") _, lateout("r11") _,
+        options(nostack),
+    );
+}
+
+#[inline(always)]
+unsafe fn nop_recv(ep: u64, reply: u64) {
+    let mut cap = ep;
+    let mut info = 0u64;
+    core::arch::asm!(
+        "xchg ax, ax",
+        inlateout("rdi") cap,
+        inlateout("rsi") info,
+        in("rdx") SYS_RECV,
+        in("r10") 0u64, in("r8") 0u64, in("r9") 0u64, in("r15") 0u64,
+        in("r12") reply, in("r13") 0u64,
+        lateout("rcx") _, lateout("r11") _,
+        options(nostack),
+    );
+    let _ = (cap, info);
+}
+
+#[inline(always)]
+unsafe fn ccnt_overhead_min() -> u64 {
+    let mut ov = u64::MAX;
+    for _ in 0..100 {
+        let a = ts_before(); let b = ts_after();
+        let d = b.wrapping_sub(a);
+        if d < ov { ov = d; }
+    }
+    ov
+}
+
+/// Median of the samples [AL_IGN..AL_N] after subtracting `ov` (sel4bench
+/// process_result uses the median of the per-run samples).
+unsafe fn report_aligned(name: &str, vals: &mut [u64; AL_N], ov: u64) {
+    let mut tmp = [0u64; AL_N];
+    for i in AL_IGN..AL_N { tmp[i - AL_IGN] = vals[i].saturating_sub(ov); }
+    let mut n = AL_N - AL_IGN;
+    // insertion sort
+    for i in 1..n {
+        let v = tmp[i];
+        let mut j = i;
+        while j > 0 && tmp[j - 1] > v { tmp[j] = tmp[j - 1]; j -= 1; }
+        tmp[j] = v;
+    }
+    let med = if n % 2 == 1 { tmp[n / 2] } else { (tmp[n / 2 - 1] + tmp[n / 2]) / 2 };
+    put_str("MCBENCH aligned "); put_str(name); put_str("="); put_dec(med);
+    put_str(" overhead="); put_dec(ov); put_str("\n");
+}
+
+// ---- signal module: signal to high prio thread ----
+// waiter (prio MaxPrio-1) loops Wait(ntfn); stamp *end; then ack on the ack
+// endpoint. signaller (prio MaxPrio-2): READ_CCNT(start); Send(ntfn); wait for
+// the waiter to finish the round; res = *end - start.
+#[no_mangle]
+pub extern "C" fn mcbench_al_sig_hi_waiter(_arg: u64) -> ! {
+    unsafe {
+        let ntfn = core::ptr::read_volatile(&raw const AL_SIG_NTFN);
+        let n = core::ptr::read_volatile(&raw const AL_SIG_N);
+        for i in 0..n {
+            let _ = syscall_raw(SYS_WAIT, ntfn, 0, [0; 4], 0, 0);
+            core::ptr::write_volatile(&raw mut AL_SIG_END, ts_after());
+        }
+        // Park (blocking) at high priority so the lower-prio signaller can
+        // finish its last Send and signal the monitor.
+        let stop = core::ptr::read_volatile(&raw const AL_SIG_STOP);
+        let _ = syscall_raw(SYS_WAIT, stop, 0, [0; 4], 0, 0);
+        loop { core::hint::spin_loop(); }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mcbench_al_sig_hi_signaller(_arg: u64) -> ! {
+    unsafe {
+        let ntfn = core::ptr::read_volatile(&raw const AL_SIG_NTFN);
+        let dep = core::ptr::read_volatile(&raw const AL_SIG_DEP);
+        let n = core::ptr::read_volatile(&raw const AL_SIG_N);
+        for i in 0..n {
+            let t0 = ts_before();
+            let _ = syscall_raw(SYS_SEND, ntfn, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
+            let end = core::ptr::read_volatile(&raw const AL_SIG_END);
+            core::ptr::write_volatile(&raw mut AL_SIG_RES[i as usize], end.wrapping_sub(t0));
+        }
+        let _ = syscall_raw(SYS_SEND, dep, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
+        loop { core::hint::spin_loop(); }
+    }
+}
+
+// ---- signal module: signal to low prio thread ----
+// waiter (prio MaxPrio-1) blocked in Wait(ntfn); signaller (prio MaxPrio):
+// READ_CCNT(start); Send(ntfn); READ_CCNT(end); res = end - start.
+#[no_mangle]
+pub extern "C" fn mcbench_al_sig_lo_waiter(_arg: u64) -> ! {
+    unsafe {
+        let ntfn = core::ptr::read_volatile(&raw const AL_SIG_NTFN);
+        let n = core::ptr::read_volatile(&raw const AL_SIG_N);
+        for _ in 0..n {
+            let _ = syscall_raw(SYS_WAIT, ntfn, 0, [0; 4], 0, 0);
+        }
+        loop { core::hint::spin_loop(); }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mcbench_al_sig_lo_signaller(_arg: u64) -> ! {
+    unsafe {
+        let ntfn = core::ptr::read_volatile(&raw const AL_SIG_NTFN);
+        let dep = core::ptr::read_volatile(&raw const AL_SIG_DEP);
+        let n = core::ptr::read_volatile(&raw const AL_SIG_N);
+        // yield once so the low-prio waiter blocks on the notification
+        let _ = syscall_raw(SYS_YIELD, 0, 0, [0; 4], 0, 0);
+        for i in 0..n {
+            let t0 = ts_before();
+            let _ = syscall_raw(SYS_SEND, ntfn, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
+            let t1 = ts_after();
+            core::ptr::write_volatile(&raw mut AL_SIG_RES[i as usize], t1.wrapping_sub(t0));
+        }
+        let _ = syscall_raw(SYS_SEND, dep, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
+        loop { core::hint::spin_loop(); }
+    }
+}
+
+unsafe fn mcbench_signal_aligned() {
+    let ntfn = make_notification();
+    let ack = make_endpoint();
+    let dep = make_endpoint();
+    if is_err(ntfn) || is_err(ack) || is_err(dep) { return; }
+    AL_SIG_NTFN = ntfn; AL_SIG_ACK = ack; AL_SIG_DEP = dep;
+    AL_SIG_STOP = make_endpoint();
+    AL_SIG_N = AL_N as u64;
+
+    // signal to high prio thread: waiter prio 200, signaller prio 100
+    {
+        AL_SIG_END = 0;
+        let w = make_pinned_thread(mcbench_al_sig_hi_waiter as *const () as usize as u64, 0, 4);
+        let s = make_pinned_thread(mcbench_al_sig_hi_signaller as *const () as usize as u64, 0, 5);
+        if !is_err(w) && !is_err(s) {
+            let _ = invoke_caps(w, INV_TCBSETPRIORITY, &[200], &[SELF_TCB]);
+            let _ = invoke_caps(s, INV_TCBSETPRIORITY, &[100], &[SELF_TCB]);
+            let _ = thread_resume(w);
+            let _ = thread_resume(s);
+            let _ = recv_msg(dep);
+            let ov = ccnt_overhead_min();
+            let mut vals = [0u64; AL_N];
+            for i in 0..AL_N { vals[i] = core::ptr::read_volatile(&raw const AL_SIG_RES[i]); }
+            report_aligned("signal_high_prio", &mut vals, ov);
+            let _ = thread_suspend(w); let _ = thread_suspend(s);
+        }
+    }
+    // signal to low prio thread: waiter prio 199, signaller prio 200
+    {
+        let w = make_pinned_thread(mcbench_al_sig_lo_waiter as *const () as usize as u64, 0, 4);
+        let s = make_pinned_thread(mcbench_al_sig_lo_signaller as *const () as usize as u64, 0, 5);
+        if !is_err(w) && !is_err(s) {
+            let _ = invoke_caps(w, INV_TCBSETPRIORITY, &[199], &[SELF_TCB]);
+            let _ = invoke_caps(s, INV_TCBSETPRIORITY, &[200], &[SELF_TCB]);
+            let _ = thread_resume(w);
+            let _ = thread_resume(s);
+            let _ = recv_msg(dep);
+            let ov = ccnt_overhead_min();
+            let mut vals = [0u64; AL_N];
+            for i in 0..AL_N { vals[i] = core::ptr::read_volatile(&raw const AL_SIG_RES[i]); }
+            report_aligned("signal_low_prio", &mut vals, ov);
+            let _ = thread_suspend(w); let _ = thread_suspend(s);
+        }
+    }
+    let _ = cap_delete(ntfn); let _ = cap_delete(ack); let _ = cap_delete(dep);
+}
+
+// ---- scheduler module: thread yield ----
+static mut AL_YIELD_END: u64 = 0;
+static mut AL_YIELD_N: u64 = 0;
+static mut AL_YIELD_RES: [u64; AL_N] = [0; AL_N];
+static mut AL_YIELD_DEP: u64 = 0;
+
+#[no_mangle]
+pub extern "C" fn mcbench_al_yielder(_arg: u64) -> ! {
+    unsafe {
+        let dep = core::ptr::read_volatile(&raw const AL_YIELD_DEP);
+        let n = core::ptr::read_volatile(&raw const AL_YIELD_N);
+        for _ in 0..n {
+            core::ptr::write_volatile(&raw mut AL_YIELD_END, ts_after());
+            sel4_yield_sys();
+        }
+        let _ = syscall_raw(SYS_SEND, dep, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
+        loop { core::hint::spin_loop(); }
+    }
+}
+
+unsafe fn mcbench_yield_aligned() {
+    let dep = make_endpoint();
+    if is_err(dep) { return; }
+    AL_YIELD_DEP = dep;
+    AL_YIELD_N = AL_N as u64;
+    AL_YIELD_END = 0;
+    // both at MaxPrio (255): the monitor yields, the yielder stamps *end and
+    // yields back, the monitor measures *end - start (sel4bench benchmark_yield).
+    let y = make_pinned_thread(mcbench_al_yielder as *const () as usize as u64, 0, 4);
+    if !is_err(y) {
+        let _ = invoke_caps(y, INV_TCBSETPRIORITY, &[255], &[SELF_TCB]);
+        let _ = thread_resume(y);
+        let mut vals = [0u64; AL_N];
+        for i in 0..AL_N {
+            let t0 = ts_before();
+            sel4_yield_sys();
+            let end = core::ptr::read_volatile(&raw const AL_YIELD_END);
+            vals[i] = end.wrapping_sub(t0);
+        }
+        let _ = recv_msg(dep);
+        let ov = ccnt_overhead_min();
+        report_aligned("thread_yield", &mut vals, ov);
+        let _ = thread_suspend(y);
+    }
+    let _ = cap_delete(dep);
+}
+
+// ---- fault module: fault round trip (UD exception -> handler ReplyRecv) ----
+static mut AL_FLT_EP: u64 = 0;
+static mut AL_FLT_REP: u64 = 0;
+static mut AL_FLT_DEP: u64 = 0;
+static mut AL_FLT_N: u64 = 0;
+static mut AL_FLT_RES: [u64; AL_N] = [0; AL_N];
+
+core::arch::global_asm!(
+    ".section .text",
+    ".global al_ud2_stub",
+    "al_ud2_stub:",
+    "ud2",
+    "ret",
+);
+extern "C" { fn al_ud2_stub(); }
+
+#[no_mangle]
+pub extern "C" fn mcbench_al_fault_handler(_arg: u64) -> ! {
+    unsafe {
+        let ep = core::ptr::read_volatile(&raw const AL_FLT_EP);
+        let rep = core::ptr::read_volatile(&raw const AL_FLT_REP);
+        let n = core::ptr::read_volatile(&raw const AL_FLT_N);
+        // first fault: plain Recv (links the reply)
+        let _ = syscall_raw(SYS_RECV, ep, 0, [0; 4], rep, 0);
+        // sel4bench fault handler: reply with FaultIP = ud2 + 2 (skip the UD2)
+        let ip = al_ud2_stub as usize as u64 + 2;
+        for _ in 0..(n + 2) {
+            let _ = syscall_raw(SYS_REPLY_RECV, ep, mi_new(0, 0, 0, 1), [ip, 0, 0, 0], rep, 0);
+        }
+        loop { core::hint::spin_loop(); }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mcbench_al_faulter(_arg: u64) -> ! {
+    unsafe {
+        let n = core::ptr::read_volatile(&raw const AL_FLT_N);
+        let dep = core::ptr::read_volatile(&raw const AL_FLT_DEP);
+        // sel4bench `fault()`: execute a fixed-address invalid instruction;
+        // the handler replies with FaultIP = ud2 + 2 (the `ret`).
+        for _ in 0..2 { al_ud2_stub(); }
+        for i in 0..n as usize {
+            let t0 = ts_before();
+            al_ud2_stub();
+            let t1 = ts_after();
+            core::ptr::write_volatile(&raw mut AL_FLT_RES[i], t1.wrapping_sub(t0));
+        }
+        let _ = syscall_raw(SYS_SEND, dep, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
+        loop { core::hint::spin_loop(); }
+    }
+}
+
+unsafe fn mcbench_fault_aligned() {
+    let fep = make_endpoint();
+    let rep = retype(boot_untyped(), OT_REPLY, 5, 1);
+    let dep = make_endpoint();
+    if is_err(fep) || is_err(rep) || is_err(dep) { return; }
+    AL_FLT_EP = fep; AL_FLT_REP = rep; AL_FLT_DEP = dep;
+    AL_FLT_N = AL_N as u64;
+    let h = make_pinned_thread(mcbench_al_fault_handler as *const () as usize as u64, 0, 4);
+    let f = make_pinned_thread(mcbench_al_faulter as *const () as usize as u64, 0, 5);
+    if !is_err(h) && !is_err(f) {
+        let _ = invoke_caps(f, INV_TCBSETSPACE, &[0, 0], &[fep, SELF_CNODE, SELF_VSPACE]);
+        let _ = invoke_caps(f, INV_TCBSETPRIORITY, &[100], &[SELF_TCB]);
+        let _ = invoke_caps(h, INV_TCBSETPRIORITY, &[200], &[SELF_TCB]);
+        let _ = thread_resume(h);
+        let _ = thread_resume(f);
+        let _ = recv_msg(dep);
+        // sel4bench fault round trip subtracts the min NOP replyrecv overhead
+        let mut ov = u64::MAX;
+        for _ in 0..100 {
+            let a = ts_before();
+            nop_recv(0, 0);
+            let b = ts_after();
+            let d = b.wrapping_sub(a);
+            if d < ov { ov = d; }
+        }
+        let mut vals = [0u64; AL_N];
+        for i in 0..AL_N { vals[i] = core::ptr::read_volatile(&raw const AL_FLT_RES[i]); }
+        report_aligned("fault_round_trip", &mut vals, ov);
+        let _ = thread_suspend(h); let _ = thread_suspend(f);
+    }
+    let _ = cap_delete(fep); let _ = cap_delete(rep); let _ = cap_delete(dep);
+}
+
+unsafe fn mcbench_aligned() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        mcbench_signal_aligned();
+        mcbench_yield_aligned();
+        mcbench_fault_aligned();
+    }
+}
