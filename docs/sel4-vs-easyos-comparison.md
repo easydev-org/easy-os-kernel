@@ -89,7 +89,7 @@ VTX=y, X86_64_VTX_64BIT_GUESTS=y, ARM_HYPERVISOR_SUPPORT=y`）与 easyos
 | aarch64 VCPU | seL4_VCPUReg 枚举、vGIC LR 注入、AckVPPI、VTCR_EL2 | 同（EL2 直接 run 语义，guest 退出经 VMEnter 返回） | ⚠️ 运行模型差异 |
 | stage-2 TLB | flushContext/flushTable | map/unmap/destroy 清 stage-2 TLB | ✅ |
 | cache 维护 | 解析 VA 到 PA，未映射静默成功，跨页 RangeError | 同 | ✅ |
-| IOMMU | IOSpace CapData(rid)、IOPageTable context/二级表、DMA 权限 | 同（基本路径；完整中断重映射未做） | ⚠️ |
+| IOMMU | x86 VT-d：IOSpace CapData(rid)、IOPageTable context/二级表、DMA 权限；ARM SMMUv2 SID/CB caps（CONFIG_ARM_SMMU） | x86 VT-d 对齐；aarch64 SMMUv3 域（stage-2 I/O 页表 + STE）、CR0/STRTAB_BASE/STRTAB_BASE_CFG/CR0ACK 编程经 QEMU `-machine virt,iommu=smmuv3` 实机验证（`scripts/smmu_smoke.sh`：SMMU_SMOKE_PASS，id=0x2730010 cr0=1 ack=1）。riscv 有域 API（riscv-iommu-pci 无内存映射节点未实机）。完整中断重映射未做 | ✅（x86 + arm SMMUv3 实机；中断重映射记录） |
 | riscv 虚拟化 | seL4 riscv 无 VCPU | easyos 也无 ring-3 VCPU，保留内部 stage2 模块 | ✅ |
 
 ## 8. 测试

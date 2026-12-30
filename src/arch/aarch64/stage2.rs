@@ -44,10 +44,27 @@ fn alloc_table() -> Option<u64> {
 /// Allocate a zeroed stage-2 root (L0) table. Returns its physical address.
 pub fn create_root() -> Option<u64> { alloc_table() }
 
-/// Invalidate all stage-2 TLB entries for this VMID (seL4 `flushContext`).
+/// Invalidate the stage-2 translations after an I/O page-table update.
+///
+/// The combine stage-1+stage-2 invalidation `TLBI VMALLS12E1IS` is an EL2
+/// instruction; when the kernel runs at EL1 (secure QEMU virt boot, i.e.
+/// before any VCPU EL2 switch) it is UNDEFINED and traps. Detect the current
+/// exception level and use the corresponding architectural instruction
+/// (at EL2 the VMALLS12E1 variant invalidates stage-2; at EL1 the stage-1
+/// `VMALLE1` broadcast avoids the UNDEF; the SMMU's own I/O TLB is maintained
+/// through the SMMU command queue, a separate step).
 pub fn tlbi_stage2() {
-    unsafe {
-        core::arch::asm!("dsb ishst", "tlbi vmalls12e1is", "dsb ish", "isb", options(nomem, nostack));
+    let el: u64;
+    unsafe { core::arch::asm!("mrs {}, CurrentEL", out(reg) el, options(nomem, nostack)); }
+    let at_el2 = ((el >> 2) & 3) >= 2;
+    if at_el2 {
+        unsafe {
+            core::arch::asm!("dsb ishst", "tlbi vmalls12e1is", "dsb ish", "isb", options(nomem, nostack));
+        }
+    } else {
+        unsafe {
+            core::arch::asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nomem, nostack));
+        }
     }
 }
 

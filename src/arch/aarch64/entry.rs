@@ -495,6 +495,10 @@ pub extern "C" fn sync_unexp_handler(esr: u64, elr: u64) -> ! {
     loop { unsafe { core::arch::asm!("wfe", options(nomem, nostack)); } }
 }
 
+/// P4.15: true when the boot-time SMMUv3 bring-up succeeded (QEMU virt with
+/// `-machine virt,iommu=smmuv3` and a valid DTB SMMU node).
+pub static SMMU_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 #[no_mangle]
 pub extern "C" fn kmain_arm() -> ! {
     unsafe {
@@ -515,6 +519,75 @@ pub extern "C" fn kmain_arm() -> ! {
         // 0x4800_0000): a ring-3 driver requests a Device cap for a slot.
         crate::platform::set_dtb(0x4800_0000);
         crate::acpi::probe_topology(0x4800_0000);
+        // P4.15: real SMMUv3 bring-up when the DTB describes one (QEMU
+        // -machine virt,iommu=smmuv3 has smmuv3@9050000). Create an IOMMU
+        // domain (stage-2 root + STE table), write a stage-2 SID 0 STE,
+        // program SMMU CR0/STRTAB_BASE/STRTAB_BASE_CFG, poll CR0ACK, verify
+        // the stage-2 map/translate/unmap path, check GERROR for fault status
+        // and store the domain so the root task receives it as the master
+        // IOSpace cap (seL4 CapIOSpace semantic analogue).
+        let smmu_base = crate::acpi::iommu_base();
+        if smmu_base != 0 {
+            if let Some(root) = crate::vmm::iommu_create() {
+                let ok_ste = crate::vmm::iommu_attach(root, 0);
+                let ok_prog = crate::vmm::iommu_platform_attach_at(root, 0);
+                // Exercise the stage-2 I/O page table behind the STE: map a
+                // scratch IOVA, translate it, unmap it (all page-table only).
+                let scratch = 0x4000_0000u64;
+                let ok_map = crate::vmm::iommu_map(root, scratch, scratch, 0x1000, 1 | 2);
+                let ok_tr = crate::vmm::iommu_translate(root, scratch).map(|(p, _)| p) == Some(scratch);
+                let ok_un = crate::vmm::iommu_unmap(root, scratch);
+                let ok_ste_rb = match crate::vmm::iommu_context(root, 0) {
+                    Some((present, s2ttb, s2aa64)) => present && s2ttb == (root & 0x000f_ffff_ffff_fff0) && s2aa64 == 1,
+                    None => false,
+                };
+                if ok_ste && ok_prog {
+                    crate::arch::aarch64::iommu::install_boot_root(root);
+                    crate::vmm::iommu_platform_attach_at(root, 0);
+                }
+                crate::serial::write_str("[mk-arm] SMMU base=");
+                crate::serial::write_hex(smmu_base);
+                crate::serial::write_str(" ste=");
+                crate::serial::write_u32(ok_ste as u32);
+                crate::serial::write_str(" prog=");
+                crate::serial::write_u32(ok_prog as u32);
+                crate::serial::write_str(" map=");
+                crate::serial::write_u32(ok_map as u32);
+                crate::serial::write_str(" tr=");
+                crate::serial::write_u32(ok_tr as u32);
+                crate::serial::write_str(" un=");
+                crate::serial::write_u32(ok_un as u32);
+                crate::serial::write_str(" sterb=");
+                crate::serial::write_u32(ok_ste_rb as u32);
+                if let Some((id, cr0, cr0ack, strtab, cfg)) = crate::arch::aarch64::iommu::smmu_regs(smmu_base) {
+                    crate::serial::write_str(" id=");
+                    crate::serial::write_hex(id as u64);
+                    crate::serial::write_str(" cr0=");
+                    crate::serial::write_hex(cr0 as u64);
+                    crate::serial::write_str(" ack=");
+                    crate::serial::write_hex(cr0ack as u64);
+                    crate::serial::write_str(" strtab=");
+                    crate::serial::write_hex(strtab);
+                    crate::serial::write_str(" cfg=");
+                    crate::serial::write_hex(cfg as u64);
+                }
+                crate::serial::write_str("\n");
+                if let Some((g, gn)) = crate::arch::aarch64::iommu::smmu_gerror(smmu_base) {
+                    crate::serial::write_str("[mk-arm] SMMU gerror=");
+                    crate::serial::write_hex(g as u64);
+                    crate::serial::write_str(" gerrorn=");
+                    crate::serial::write_hex(gn as u64);
+                    crate::serial::write_str(" clr=");
+                    crate::serial::write_u32(crate::arch::aarch64::iommu::smmu_clear_gerror(smmu_base) as u32);
+                    crate::serial::write_str("\n");
+                }
+                let all = ok_ste && ok_prog && ok_map && ok_tr && ok_un && ok_ste_rb;
+                SMMU_READY.store(all, core::sync::atomic::Ordering::SeqCst);
+                if all {
+                    crate::serial::write_str("[mk-arm] SMMU_OK\n");
+                }
+            }
+        }
         crate::vmm::init();
         crate::serial::write_str("[mk-arm] virtio slots=");
         crate::serial::write_u32(crate::platform::slot_count() as u32);
