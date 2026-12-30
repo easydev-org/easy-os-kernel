@@ -284,9 +284,8 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
     if cause == MCAUSE_MTI || cause == MCAUSE_STI {
         crate::arch::riscv64::timer::rearm();
         crate::clock::tick();
-            if let Some(nid) = crate::object::notification_for_irq(0) {
-            crate::object::notify(nid);
-        }
+        // seL4 IRQTimer: the timer line is kernel-owned (reserved, never issued
+        // as an IRQHandler and never signalled to user space).
         let _ = crate::sched::sc_tick(crate::clock::now());
     let _ = crate::sched::domain_tick();
         let from_user = (f.mstatus & (3 << 11)) == 0; // MPP == U(00)
@@ -403,6 +402,17 @@ pub extern "C" fn kmain_rv(dtb_arg: usize) -> ! {
     crate::arch::riscv64::paging::mmu_on();
     crate::serial::write_str("[mk-rv] Sv39 MMU on\n");
     crate::pmm::report();
+    // seL4 riscv platform_gen.h: KERNEL_TIMER_IRQ follows PLIC_MAX_IRQ=95 (and
+    // the two IPIs in SMP builds): 96 in UP builds, 98 in SMP. Reserved at boot
+    // (setIRQState(IRQTimer/IRQIPI)) so user space cannot issue handlers for it.
+    {
+        let timer_irq: u8 = if cfg!(easyos_up) { 96 } else { 98 };
+        crate::object::irq_reserve_timer(timer_irq);
+        if !cfg!(easyos_up) {
+            crate::object::irq_reserve_timer(96); // IPI 0
+            crate::object::irq_reserve_timer(97); // IPI 1
+        }
+    }
     crate::clock::init(100);
     crate::object::init_boot_untyped(65536);
     crate::platform::scan_virtio();

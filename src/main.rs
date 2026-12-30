@@ -208,6 +208,17 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     object::irq_reserve_timer(0);
     #[cfg(target_arch = "aarch64")]
     object::irq_reserve_timer(30);
+    #[cfg(target_arch = "riscv64")]
+    {
+        // seL4 riscv platform_gen.h: KERNEL_TIMER_IRQ follows PLIC_MAX_IRQ=95
+        // (and the two IPIs in SMP builds): 96 in UP builds, 98 in SMP.
+        let timer_irq: u8 = if cfg!(easyos_up) { 96 } else { 98 };
+        object::irq_reserve_timer(timer_irq);
+        if !cfg!(easyos_up) {
+            object::irq_reserve_timer(96); // IPI 0
+            object::irq_reserve_timer(97); // IPI 1
+        }
+    }
     clock::init(100);
     serial::write_str("[mk]   PIT @100Hz, IRQ0 -> vector 0x20, interrupts enabled\n");
 

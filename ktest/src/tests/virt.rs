@@ -41,11 +41,17 @@ pub(crate) unsafe fn run() {
     }
     #[cfg(target_arch = "riscv64")]
     {
-        // qemu-riscv-virt maxIRQ = 95: 96 is out of range, 0 is invalid.
+        // qemu-riscv-virt: PLIC_MAX_IRQ=95, then IPI0=96/IPI1=97 (SMP) and
+        // KERNEL_TIMER_IRQ=98 (96 in UP); maxIRQ = KERNEL_TIMER_IRQ. 99 is out
+        // of range, 0 is invalid, and the kernel timer IRQ is reserved.
         let d_bad = free_slot_from(64);
+        let timer = if cfg!(easyos_up) { 96u64 } else { 98u64 };
         let r = invoke_caps(IRQCONTROL_SLOT, al::RISCV_IRQ_ISSUE_TRIGGER,
-            &[96, 1, d_bad, ROOT_DEPTH], &[SELF_CNODE]);
+            &[timer + 1, 1, d_bad, ROOT_DEPTH], &[SELF_CNODE]);
         check(r == SE_RANGE_ERROR, "virt_irq_over_max_irq_rejected");
+        let r = invoke_caps(IRQCONTROL_SLOT, al::RISCV_IRQ_ISSUE_TRIGGER,
+            &[timer, 1, d_bad, ROOT_DEPTH], &[SELF_CNODE]);
+        check(r == SE_REVOKE_FIRST, "virt_irq_reserved_rejected");
         let r = invoke_caps(IRQCONTROL_SLOT, al::RISCV_IRQ_ISSUE_TRIGGER,
             &[0, 1, d_bad, ROOT_DEPTH], &[SELF_CNODE]);
         check(r == SE_RANGE_ERROR, "virt_irq_zero_rejected");
@@ -365,9 +371,10 @@ pub(crate) unsafe fn run_vtx() {
     let r = invoke_caps(IRQCONTROL_SLOT, 63,
         &[d_bad, ROOT_DEPTH, 0, 11, 2, 0, 11], &[SELF_CNODE]);
     check(r == SE_RANGE_ERROR, "vtx_irq_issue_ioapic_bad_level");
-    // irq arg is relative to irq_user_min=8: valid range is 0..=115.
+    // irq arg is relative to irq_user_min=16: valid range is 0..=107 (seL4
+    // pc99 PIC_IRQ_LINES=16).
     let r = invoke_caps(IRQCONTROL_SLOT, 63,
-        &[d_bad, ROOT_DEPTH, 0, 12, 1, 0, 116], &[SELF_CNODE]);
+        &[d_bad, ROOT_DEPTH, 0, 12, 1, 0, 108], &[SELF_CNODE]);
     check(r == SE_RANGE_ERROR, "vtx_irq_issue_ioapic_bad_irq_range");
     // MSI: PCI bus/dev/func range validation, then issuance.
     let r = invoke_caps(IRQCONTROL_SLOT, 64,
@@ -383,9 +390,9 @@ pub(crate) unsafe fn run_vtx() {
         &[d_bad, ROOT_DEPTH, 0, 1, 0, 1, 20], &[SELF_CNODE]);
     check(r == 0, "vtx_irq_issue_msi");
     if r == 0 { mark_slot(d_bad); }
-    // irq argument outside 0..=irq_user_max-irq_user_min -> RangeError.
+    // irq argument outside 0..=irq_user_max-irq_user_min (107) -> RangeError.
     let d_t = free_slot_from(64);
-    let r = invoke_caps(IRQCONTROL_SLOT, 63, &[d_t, ROOT_DEPTH, 0, 7, 1, 0, 116], &[SELF_CNODE]);
+    let r = invoke_caps(IRQCONTROL_SLOT, 63, &[d_t, ROOT_DEPTH, 0, 7, 1, 0, 108], &[SELF_CNODE]);
     check(r == SE_RANGE_ERROR, "vtx_irq_issue_irq_out_of_range");
 
     // 5f) IOPort range enforcement (A29): an IOPort cap only permits its own

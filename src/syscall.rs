@@ -2268,7 +2268,13 @@ fn is_reserved_irq(irq: u64) -> bool {
     // VTIMER_EVENT = 27 (CNTV), CNTHP = 26, SGI 0..15 (IPIs 0/1 used by SMP).
     matches!(irq, 0 | 1 | 2 | 25 | 26 | 27 | 30) || irq < 16
 }
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(target_arch = "riscv64")]
+fn is_reserved_irq(irq: u64) -> bool {
+    // seL4 riscv: KERNEL_TIMER_IRQ (+ IPIs in SMP builds) are kernel-owned.
+    let timer = if cfg!(easyos_up) { 96u64 } else { 98u64 };
+    if cfg!(easyos_up) { irq == timer } else { irq == timer || irq == 96 || irq == 97 }
+}
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
 fn is_reserved_irq(_irq: u64) -> bool { false }
 
 fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) -> Result<(), u64> {
@@ -2366,14 +2372,24 @@ fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) 
         let trigger = get_arg(tid, 1) != 0;
         let index = get_arg(tid, 2);
         let depth = get_arg(tid, 3);
-        // Arch_checkIRQ (riscv qemu-riscv-virt): PLIC_MAX_IRQ = 95; irq 0 is
-        // irqInvalid -> RangeError(1, maxIRQ).
-        if irq_w == 0 || irq_w > 95 {
-            error::set_range_error(1, 95);
+        // Arch_checkIRQ (riscv qemu-riscv-virt): PLIC_MAX_IRQ = 95, then the
+        // kernel-owned interrupts follow (seL4 platform_gen.h): SMP builds add
+        // INTERRUPT_IPI_0=96, INTERRUPT_IPI_1=97, KERNEL_TIMER_IRQ=98;
+        // UP builds have KERNEL_TIMER_IRQ=96. maxIRQ = KERNEL_TIMER_IRQ.
+        let kernel_timer_irq = if cfg!(easyos_up) { 96u64 } else { 98u64 };
+        let max_irq = kernel_timer_irq;
+        if irq_w == 0 || irq_w > max_irq {
+            error::set_range_error(1, max_irq);
             return Err(SE_RANGE_ERROR);
         }
         let irq = irq_w as u8;
-        if object::irq_is_active(irq) || object::notification_for_irq(irq).is_some() {
+        // seL4: isIRQActive(irq) -> RevokeFirst. The timer/IPI lines are
+        // reserved at boot (setIRQState(IRQTimer/IRQIPI)) so they are active
+        // and cannot be issued as user IRQHandlers.
+        if object::irq_is_reserved(irq)
+            || object::irq_is_active(irq)
+            || object::notification_for_irq(irq).is_some()
+        {
             return Err(SE_REVOKE_FIRST);
         }
         let dest = cspace::lookup_target_slot(tid, extra.caps[0], index, depth)?;
@@ -2403,10 +2419,13 @@ fn decode_x86_irq_control_invocation(
     use crate::abi::arch_labels::*;
     let extra = a.extra;
     let tid = a.tid;
-    // seL4 pc99: IRQ_INT_OFFSET = 0x20, irq_user_min = 8, irq_user_max = 123
-    // (vectors 0x28..0x9b); vector = irq + 0x20.
+    // seL4 pc99: IRQ_INT_OFFSET = 0x20, PIC_IRQ_LINES = 16 ->
+    // irq_user_min = 16, irq_user_max = 123 (vectors 0x30..0x9b); the user
+    // irq argument is relative to irq_user_min (0..=107). IRQ 8..15 are ISA
+    // lines and are not issuable to user space (seL4 rejects them with
+    // RangeError(0, 107)).
     const IRQ_INT_OFFSET: u64 = 0x20;
-    const IRQ_USER_MIN: u64 = 8;
+    const IRQ_USER_MIN: u64 = 16;
     const IRQ_USER_MAX: u64 = 123;
     if length < 7 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
     // seL4 reads index/depth from args 0/1 and the extra cap from slot 0;
