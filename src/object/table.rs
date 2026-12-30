@@ -280,9 +280,12 @@ struct FrameReg {
 
 static FRAMES: SyncCell<Option<alloc::vec::Vec<FrameReg>>> = SyncCell::new(None);
 /// Open-addressing index from physical page number to FrameReg index.
-/// `(pfn << 16) | (i + 1)`, 0 = empty. Frame lookups/unregisters are on the
-/// hot path of every Frame_Map/Unmap/teardown; linear scans over the frame
-/// registry (hundreds of boot frames) were a large fixed cost.
+/// Entry = `(pfn << FRAME_IDX_BITS) | (i + 2)`, 0 = empty, 1 = tombstone.
+/// The index field is 24 bits (frames().len() up to 2^24-2), the PFN field
+/// 40 bits (physical addresses up to 4 TiB): a 16-bit index field overflowed
+/// at ~65534 live Frames and clobbered the PFN (issue #43). Frame
+/// lookups/unregisters are on the hot path of every Frame_Map/Unmap/teardown;
+/// linear scans over the frame registry were a large fixed cost.
 static FRAME_MAP: SyncCell<Option<alloc::vec::Vec<u64>>> = SyncCell::new(None);
 static FRAME_MAP_USED: SyncCell<usize> = SyncCell::new(0);
 
@@ -298,6 +301,12 @@ fn frame_map() -> &'static mut alloc::vec::Vec<u64> {
         (*FRAME_MAP.get()).as_mut().unwrap()
     }
 }
+/// Low bits of a FRAME_MAP entry holding the FrameReg index (+2 / tombstone).
+const FRAME_IDX_BITS: u32 = 24;
+const FRAME_IDX_MASK: u64 = (1u64 << FRAME_IDX_BITS) - 1;
+/// Track the highest valid physical address the 40-bit PFN field can hold.
+const FRAME_PFN_MAX: u64 = 1u64 << (64 - FRAME_IDX_BITS);
+
 #[inline]
 fn pfn_hash(pfn: u64, cap: usize) -> usize {
     ((pfn.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) as usize & (cap - 1)
@@ -310,7 +319,7 @@ fn frame_map_grow() -> bool {
     new.resize(new_cap, 0u64);
     for &e in m.iter() {
         if e <= 1 { continue; }
-        let pfn = e >> 16;
+        let pfn = e >> FRAME_IDX_BITS;
         let mut h = pfn_hash(pfn, new_cap);
         while new[h] > 1 { h = (h + 1) & (new_cap - 1); }
         new[h] = e;
@@ -319,9 +328,13 @@ fn frame_map_grow() -> bool {
     true
 }
 // Hash entries: 0 = never used, 1 = tombstone (deleted; probe continues),
-// >= 2 = (pfn << 16) | (idx + 2). Tombstones are reused on insert.
+// >= 2 = (pfn << 24) | (idx + 2). Tombstones are reused on insert.
 fn frame_map_put(base: u64, idx: usize) -> bool {
     let pfn = base >> 12;
+    // Reject an index or PFN that would not fit the packed entry (issue #43);
+    // the caller (frame_register) propagates the failure instead of inserting
+    // a corrupt entry.
+    if pfn >= FRAME_PFN_MAX || idx as u64 + 2 > FRAME_IDX_MASK { return false; }
     let used = unsafe { *FRAME_MAP_USED.get() };
     let m = frame_map();
     if m.is_empty() || (used + 1) * 2 >= m.len() {
@@ -329,7 +342,7 @@ fn frame_map_put(base: u64, idx: usize) -> bool {
     }
     let m = frame_map();
     let cap = m.len();
-    let entry = (pfn << 16) | ((idx as u64) + 2);
+    let entry = (pfn << FRAME_IDX_BITS) | ((idx as u64) + 2);
     let mut h = pfn_hash(pfn, cap);
     let mut first_tomb: Option<usize> = None;
     loop {
@@ -342,7 +355,7 @@ fn frame_map_put(base: u64, idx: usize) -> bool {
         }
         if e == 1 {
             if first_tomb.is_none() { first_tomb = Some(h); }
-        } else if (e >> 16) == pfn {
+        } else if (e >> FRAME_IDX_BITS) == pfn {
             m[h] = entry;
             return true;
         }
@@ -358,8 +371,8 @@ fn frame_map_get(base: u64) -> Option<usize> {
     loop {
         let e = m[h];
         if e == 0 { return None; }
-        if e > 1 && (e >> 16) == pfn {
-            let i = ((e & 0xffff) as usize).checked_sub(2)?;
+        if e > 1 && (e >> FRAME_IDX_BITS) == pfn {
+            let i = ((e & FRAME_IDX_MASK) as usize).checked_sub(2)?;
             if i < frames().len() && (frames()[i].base >> 12) == pfn { return Some(i); }
             return None;
         }
@@ -375,7 +388,7 @@ fn frame_map_del(base: u64) {
     loop {
         let e = m[h];
         if e == 0 { return; }
-        if e > 1 && (e >> 16) == pfn {
+        if e > 1 && (e >> FRAME_IDX_BITS) == pfn {
             m[h] = 1;
             unsafe { if *FRAME_MAP_USED.get() > 0 { *FRAME_MAP_USED.get() -= 1; } }
             return;
@@ -692,7 +705,8 @@ struct CnodeReg {
 }
 
 static CNODES: SyncCell<Option<alloc::vec::Vec<CnodeReg>>> = SyncCell::new(None);
-/// Open-addressing map: `(id << 16) | (index + 1)`, 0 = empty.
+/// Open-addressing map: `(id << CNODE_IDX_BITS) | (index + 1)`, 0 = empty.
+/// 24-bit index field (same widening as FRAME_MAP, issue #43).
 static CNODE_MAP: SyncCell<Option<alloc::vec::Vec<u64>>> = SyncCell::new(None);
 
 fn cnodes() -> &'static mut alloc::vec::Vec<CnodeReg> {
@@ -710,6 +724,9 @@ fn cnode_map() -> &'static mut alloc::vec::Vec<u64> {
 fn cnode_hash(key: u64, cap: usize) -> usize {
     ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) as usize & (cap - 1)
 }
+const CNODE_IDX_BITS: u32 = 24;
+const CNODE_IDX_MASK: u64 = (1u64 << CNODE_IDX_BITS) - 1;
+const CNODE_ID_MAX: u64 = 1u64 << (64 - CNODE_IDX_BITS);
 fn cnode_map_grow() -> bool {
     let m = cnode_map();
     let new_cap = if m.is_empty() { 128 } else { m.len() * 2 };
@@ -718,7 +735,7 @@ fn cnode_map_grow() -> bool {
     new.resize(new_cap, 0u64);
     for &e in m.iter() {
         if e == 0 { continue; }
-        let key = e >> 16;
+        let key = e >> CNODE_IDX_BITS;
         let mut h = cnode_hash(key, new_cap);
         while new[h] != 0 { h = (h + 1) & (new_cap - 1); }
         new[h] = e;
@@ -734,13 +751,14 @@ fn cnode_map_insert(id: u64, idx: usize) -> bool {
     if m.is_empty() || (used + 1) * 2 >= m.len() {
         if !cnode_map_grow() { return false; }
     }
+    if id >= CNODE_ID_MAX || idx as u64 + 1 > CNODE_IDX_MASK { return false; }
     let m = cnode_map();
     let cap = m.len();
-    let entry = (id << 16) | ((idx as u64) + 1);
+    let entry = (id << CNODE_IDX_BITS) | ((idx as u64) + 1);
     let mut h = cnode_hash(id, cap);
     loop {
         if m[h] == 0 { m[h] = entry; unsafe { *map_used() += 1; } return true; }
-        if (m[h] >> 16) == id { m[h] = entry; return true; }
+        if (m[h] >> CNODE_IDX_BITS) == id { m[h] = entry; return true; }
         h = (h + 1) & (cap - 1);
     }
 }
@@ -752,8 +770,8 @@ fn cnode_index_of(id: u64) -> Option<usize> {
     loop {
         let e = m[h];
         if e == 0 { return None; }
-        if (e >> 16) == id {
-            let i = ((e & 0xffff) as usize).checked_sub(1)?;
+        if (e >> CNODE_IDX_BITS) == id {
+            let i = ((e & CNODE_IDX_MASK) as usize).checked_sub(1)?;
             if i < cnodes().len() && cnodes()[i].id == id { return Some(i); }
             return None;
         }
@@ -797,7 +815,7 @@ pub fn cnode_remove(id: u64) -> bool {
         loop {
             let e = m[h];
             if e == 0 { break; }
-            if (e >> 16) == id { m[h] = 0; unsafe { if *map_used() > 0 { *map_used() -= 1; } } break; }
+            if (e >> CNODE_IDX_BITS) == id { m[h] = 0; unsafe { if *map_used() > 0 { *map_used() -= 1; } } break; }
             h = (h + 1) & (cap - 1);
         }
         if !ptr.is_null() {
