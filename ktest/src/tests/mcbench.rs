@@ -85,6 +85,8 @@ static mut MCB_FAULT_HE_SUM: u64 = 0;
 static mut MCB_SCHED_LOW_EP: u64 = 0;
 static mut MCB_SCHED_DONE_EP: u64 = 0;
 static mut MCB_SCHED_LOW_RDY: u64 = 0;
+static mut MCB_SCHED_LOW_ACK: u64 = 0;
+static mut MCB_SCHED_LO_END: u64 = 0;
 static mut MCB_SCHED_SIGLOW_SUM: u64 = 0;
 static mut MCB_SCHED_NLOW: u64 = 0;
 
@@ -181,19 +183,20 @@ pub extern "C" fn mcbench_sched_lo(_arg: u64) -> ! {
         }
         core::ptr::write_volatile(&raw mut MCB_SCHED_SIG_SUM, ssum);
         core::ptr::write_volatile(&raw mut MCB_SCHED_SIG2_SUM, ssum2);
-        // 3) signal to a low-prio thread (the high thread times Send to this
-        //    low thread blocked in Wait; we just wait for its signals here).
-        put_str("D1\n");
+        // 3) signal to a low-prio thread: sel4bench "signal to low prio
+        //    thread" = high-prio Notification signal followed by a Wait on a
+        //    low-prio Notification; the low thread wakes, stamps the cycle
+        //    counter and acknowledges. (Notification Send -> fastpath_signal.)
         let rdy = core::ptr::read_volatile(&raw const MCB_SCHED_LOW_RDY);
         let _ = syscall_raw(SYS_SEND, rdy, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
-        put_str("D2\n");
         let low_ep = core::ptr::read_volatile(&raw const MCB_SCHED_LOW_EP);
+        let low_ack = core::ptr::read_volatile(&raw const MCB_SCHED_LOW_ACK);
         let nlow = core::ptr::read_volatile(&raw const MCB_SCHED_NLOW);
-        for k in 0..nlow {
+        for _ in 0..nlow {
             let _ = syscall_raw(SYS_WAIT, low_ep, 0, [0; 4], 0, 0);
-            if k < 2 { put_str("D3 "); put_dec(k); put_str("\n"); }
+            core::ptr::write_volatile(&raw mut MCB_SCHED_LO_END, ts_after());
+            let _ = syscall_raw(SYS_SEND, low_ack, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
         }
-        put_str("D4\n");
         core::ptr::write_volatile(&raw mut MCB_SCHED_DONE, 1);
         let dep = core::ptr::read_volatile(&raw const MCB_SCHED_DONE_EP);
         let _ = syscall_raw(SYS_SEND, dep, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
@@ -223,13 +226,15 @@ pub extern "C" fn mcbench_sched_hi(_arg: u64) -> ! {
             let _ = syscall_raw(SYS_WAIT, rdy, 0, [0; 4], 0, 0);
             }
         let low_ep = core::ptr::read_volatile(&raw const MCB_SCHED_LOW_EP);
+        let low_ack = core::ptr::read_volatile(&raw const MCB_SCHED_LOW_ACK);
         let nlow = core::ptr::read_volatile(&raw const MCB_SCHED_NLOW);
         let mut sl = 0u64;
         for i in 0..nlow {
-            let t0 = ts_before();
             let _ = syscall_raw(SYS_SEND, low_ep, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
-            let t1 = ts_after();
-            if i >= 16 { sl = sl.wrapping_add(t1.wrapping_sub(t0)); }
+            let t0 = ts_before();
+            let _ = syscall_raw(SYS_WAIT, low_ack, 0, [0; 4], 0, 0);
+            let lo_end = core::ptr::read_volatile(&raw const MCB_SCHED_LO_END);
+            if i >= 16 { sl = sl.wrapping_add(lo_end.wrapping_sub(t0)); }
         }
         core::ptr::write_volatile(&raw mut MCB_SCHED_SIGLOW_SUM, sl);
         // Park (blocking) at high priority so the low thread can finish and
@@ -890,7 +895,8 @@ pub(crate) unsafe fn run() {
             MCB_SCHED_DEP = dep;
             MCB_SCHED_N = 200;
             MCB_SCHED_NLOW = 200;
-            MCB_SCHED_LOW_EP = make_endpoint();
+            MCB_SCHED_LOW_EP = make_notification();
+            MCB_SCHED_LOW_ACK = make_endpoint();
             MCB_SCHED_DONE_EP = dep;
             MCB_SCHED_LOW_RDY = make_endpoint();
             MCB_SCHED_DONE = 0;

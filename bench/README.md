@@ -237,7 +237,7 @@ single core, cycles/op):
 |---|---|---|
 | Thread yield (`seL4_Yield`) | 333 | 5256 |
 | Signal to high prio thread | 2488 | 5194-5240 |
-| Signal to low prio thread | 1378 | 824-848 |
+| Signal to low prio thread | 955 | 824-848 |
 | Fault round trip (faulter -> handler -> reply) | 2295 | 7470 |
 | fault handler -> faulter (reply half) | ~1985 (`signal_high_prio2`) | 1308 |
 | faulter -> fault handler (send half) | ~2000-2300 (`round_trip - reply`) | 6364 |
@@ -246,14 +246,19 @@ Notes:
 - The easyos sched numbers are two threads on one vCPU: `thread_yield` times
   `SysYield` with a single runnable thread; `signal_high_prio` times a
   signal-to-blocked-high-prio + wait round trip; `signal_high_prio2` times only
-  the high-prio thread's reply send; `signal_low_prio` times a high-prio SEND
-  to a low-prio thread blocked in Wait.
+  the high-prio thread's reply send; `signal_low_prio` follows sel4bench's
+  scheduler module: the high-prio thread signals a Notification, the low-prio
+  thread blocked in Wait on the second Notification wakes, stamps the cycle
+  counter and acknowledges (so it measures the high-prio Notification signal
+  fastpath + wakeup of a lower-priority thread).
 - `fault round_trip` is SYS_CALL on a CPtr past the CNode radix (CapFault ->
   fault endpoint, handler receives and replies); the final iteration (which
   carries the monitor wake-up) is excluded.
 - easyos is faster on yield, high-prio signal and fault round trip; `signal to
-  low prio thread` is ~65% slower (the endpoint send slow path), the one
-  remaining sel4bench-module gap.
+  low prio thread` is ~13% slower (955 vs 824-848: the Notification fastpath
+  signal wakeup of a lower-priority thread enqueues the waiter and returns to
+  the sender; the difference is the per-syscall entry/restore cost plus the
+  notification lock).
 - sel4bench Sync (bin_sem / condition variable wait & broadcast) has no
   microkernel counterpart in easyos (userspace sync library); not compared.
 
