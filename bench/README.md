@@ -215,7 +215,9 @@ Measurement of `fastpath_reply_recv` internally: pre-checks 49, checks 50,
 post 63 cycles (~160), the rest is the hardware `syscall`/`sysretq` +
 kernel entry frame save/restore shared by Call and ReplyRecv.
 
-Notes: easyos is faster on Call, signal, yield, NBWait and page mapping.
+Notes: easyos is faster on Call, NBWait and page mapping (same-caliber
+wrapper); the earlier "signal/yield much faster" claims were timer-caliber
+artifacts, see the caveat in the Scheduler/Fault section below.
 `seL4_ReplyRecv` is ~10% slower (the reply_recv fastpath does one extra
 ReplyState validation + SC re-donation than seL4's inlined version).
 Cross-vspace is ~50% slower (~+400 cycles/round-trip): both sides write CR3
@@ -230,17 +232,56 @@ counterpart yet (easyos ktest covers fault handling functionally).
 
 ## sel4bench Fault / Scheduler / Sync vs easyos mcbench (2026-12-30)
 
-easyos now has root-task counterparts in `ktest --cfg mcbench` (x86_64, UP,
-single core, cycles/op):
+easyos has root-task counterparts in `ktest --cfg mcbench` (x86_64, UP,
+single core, cycles/op). **Read the timer-caliber caveat first**: sel4bench's
+x86 `SEL4BENCH_READ_CCNT` is `cpuid; rdtsc; cpuid` twice per sample, while
+easyos mcbench's `ts_before/ts_after` is `lfence; rdtsc` / `rdtscp; lfence`.
+Measured on this host: one sel4bench `READ_CCNT` costs ~7180 cycles, one
+easyos read ~33 cycles. sel4bench subtracts a *different* overhead
+(`measure_yield_overhead` = two consecutive `READ_CCNT`s = ~8200; the IPC
+module subtracts a NOP-syscall sample of the same wrapper; the scheduler
+module subtracts the minimum overhead, which leaves one wrapper on the
+measured path), so the two columns are not the same measurement for the
+`READ_CCNT`-based rows. Running the exact sel4bench methodology on easyos
+(`READ_CCNT; SYS_YIELD; READ_CCNT` minus overhead) gives ~7563 cycles, i.e.
+easyos is not 15x faster on yield - the 333 row is just the `lfence;rdtsc`
+syscall measurement.
 
-| sel4bench metric | easyos mcbench | seL4-MCS (same host) |
-|---|---|---|
-| Thread yield (`seL4_Yield`) | 333 | 5256 |
-| Signal to high prio thread | 1973 | 5194-5240 |
-| Signal to low prio thread | 955 | 824-848 |
-| Fault round trip (faulter -> handler -> reply) | 2295 | 7470 |
-| fault handler -> faulter (reply half) | 186 (`signal_high_prio2`) | 1308 |
-| faulter -> fault handler (send half) | ~2110 (`round_trip - reply`) | 6364 |
+| sel4bench metric | easyos mcbench | seL4-MCS (same host) | same caliber? |
+|---|---|---|---|
+| Thread yield (`seL4_Yield`) | 333 | 5256 | NO (timer macro differs) |
+| Signal to high prio thread | 1973 | 5194-5240 | NO (timer macro differs) |
+| Signal to low prio thread | 955 | 824-848 | partially (both subtract an overhead; easyos uses a clean thread stamp) |
+| Fault round trip (faulter -> handler -> reply) | 2295 | 7470 | NO (timer macro differs) |
+| fault handler -> faulter (reply half) | 186 (`signal_high_prio2`) | 1308 | NO |
+| faulter -> fault handler (send half) | ~2110 (`round_trip - reply`) | 6364 | NO |
+
+The same-caliber rows are the IPC table (`seL4_Call` / `seL4_ReplyRecv`:
+both sides time one round trip with their own wrapper and subtract the NOP
+wrapper overhead of the same module) and the 19-op opbench (both sides use
+`lfence;rdtsc` / `rdtscp;lfence` with the same NOP subtraction; seL4's opbench
+was built with that instrumentation for this repo). In those rows easyos is
+19/19 at or below seL4, Call ~7% faster and ReplyRecv ~8% slower.
+
+Notes:
+- The easyos sched numbers are two threads on one vCPU: `thread_yield` times
+  `SysYield` with a single runnable thread; `signal_high_prio` times a
+  Notification signal + wait round trip between the low and high threads;
+  `signal_high_prio2` times only the high-prio thread's reply Notification
+  signal; `signal_low_prio` follows sel4bench's scheduler module: the high-prio
+  thread signals a Notification, the low-prio thread blocked in Wait on the
+  second Notification wakes, stamps the cycle counter and acknowledges (so it
+  measures the high-prio Notification signal fastpath + scheduler wakeup of a
+  lower-priority thread).
+- `fault round_trip` is SYS_CALL on a CPtr past the CNode radix (CapFault ->
+  fault endpoint, handler receives and replies); the final iteration (which
+  carries the monitor wake-up) is excluded.
+- `signal to low prio thread` is ~13% slower (955 vs 824-848: the Notification
+  fastpath signal wakeup of a lower-priority thread enqueues the waiter and
+  returns to the sender; the difference is the per-syscall entry/restore cost
+  plus the notification lock).
+- sel4bench Sync (bin_sem / condition variable wait & broadcast) has no
+  microkernel counterpart in easyos (userspace sync library); not compared.
 
 Notes:
 - The easyos sched numbers are two threads on one vCPU: `thread_yield` times
