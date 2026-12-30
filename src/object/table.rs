@@ -280,13 +280,11 @@ struct FrameReg {
 
 static FRAMES: SyncCell<Option<alloc::vec::Vec<FrameReg>>> = SyncCell::new(None);
 /// Open-addressing index from physical page number to FrameReg index.
-/// Entry = `(pfn << FRAME_IDX_BITS) | (i + 2)`, 0 = empty, 1 = tombstone.
-/// The index field is 24 bits (frames().len() up to 2^24-2), the PFN field
-/// 40 bits (physical addresses up to 4 TiB): a 16-bit index field overflowed
-/// at ~65534 live Frames and clobbered the PFN (issue #43). Frame
-/// lookups/unregisters are on the hot path of every Frame_Map/Unmap/teardown;
-/// linear scans over the frame registry were a large fixed cost.
-static FRAME_MAP: SyncCell<Option<alloc::vec::Vec<u64>>> = SyncCell::new(None);
+/// Kept as (pfn, idx) pairs so neither field is width-limited (seL4 has no
+/// registry at all: a Frame capability carries its base pointer directly;
+/// this is only an internal acceleration index — issue #43 showed a narrowed
+/// packed encoding broke lookups at >= 65534 live Frames).
+static FRAME_MAP: SyncCell<Option<alloc::vec::Vec<(u64, u64)>>> = SyncCell::new(None);
 static FRAME_MAP_USED: SyncCell<usize> = SyncCell::new(0);
 
 fn frames() -> &'static mut alloc::vec::Vec<FrameReg> {
@@ -295,18 +293,12 @@ fn frames() -> &'static mut alloc::vec::Vec<FrameReg> {
         (*FRAMES.get()).as_mut().unwrap()
     }
 }
-fn frame_map() -> &'static mut alloc::vec::Vec<u64> {
+fn frame_map() -> &'static mut alloc::vec::Vec<(u64, u64)> {
     unsafe {
         if (*FRAME_MAP.get()).is_none() { *FRAME_MAP.get() = Some(alloc::vec::Vec::new()); }
         (*FRAME_MAP.get()).as_mut().unwrap()
     }
 }
-/// Low bits of a FRAME_MAP entry holding the FrameReg index (+2 / tombstone).
-const FRAME_IDX_BITS: u32 = 24;
-const FRAME_IDX_MASK: u64 = (1u64 << FRAME_IDX_BITS) - 1;
-/// Track the highest valid physical address the 40-bit PFN field can hold.
-const FRAME_PFN_MAX: u64 = 1u64 << (64 - FRAME_IDX_BITS);
-
 #[inline]
 fn pfn_hash(pfn: u64, cap: usize) -> usize {
     ((pfn.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) as usize & (cap - 1)
@@ -314,27 +306,21 @@ fn pfn_hash(pfn: u64, cap: usize) -> usize {
 fn frame_map_grow() -> bool {
     let m = frame_map();
     let new_cap = if m.is_empty() { 256 } else { m.len() * 2 };
-    let mut new: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    let mut new: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
     if new.try_reserve_exact(new_cap).is_err() { return false; }
-    new.resize(new_cap, 0u64);
+    new.resize(new_cap, (0, 0));
     for &e in m.iter() {
-        if e <= 1 { continue; }
-        let pfn = e >> FRAME_IDX_BITS;
-        let mut h = pfn_hash(pfn, new_cap);
-        while new[h] > 1 { h = (h + 1) & (new_cap - 1); }
+        if e.1 <= 1 { continue; }
+        let mut h = pfn_hash(e.0, new_cap);
+        while new[h].1 > 1 { h = (h + 1) & (new_cap - 1); }
         new[h] = e;
     }
     *m = new;
     true
 }
-// Hash entries: 0 = never used, 1 = tombstone (deleted; probe continues),
-// >= 2 = (pfn << 24) | (idx + 2). Tombstones are reused on insert.
+// Hash entries: val 0 = never used, 1 = tombstone, >= 2 = idx + 2.
 fn frame_map_put(base: u64, idx: usize) -> bool {
     let pfn = base >> 12;
-    // Reject an index or PFN that would not fit the packed entry (issue #43);
-    // the caller (frame_register) propagates the failure instead of inserting
-    // a corrupt entry.
-    if pfn >= FRAME_PFN_MAX || idx as u64 + 2 > FRAME_IDX_MASK { return false; }
     let used = unsafe { *FRAME_MAP_USED.get() };
     let m = frame_map();
     if m.is_empty() || (used + 1) * 2 >= m.len() {
@@ -342,20 +328,20 @@ fn frame_map_put(base: u64, idx: usize) -> bool {
     }
     let m = frame_map();
     let cap = m.len();
-    let entry = (pfn << FRAME_IDX_BITS) | ((idx as u64) + 2);
+    let entry = (pfn, (idx as u64) + 2);
     let mut h = pfn_hash(pfn, cap);
     let mut first_tomb: Option<usize> = None;
     loop {
         let e = m[h];
-        if e == 0 {
+        if e.1 == 0 {
             let slot = first_tomb.unwrap_or(h);
             m[slot] = entry;
             unsafe { *FRAME_MAP_USED.get() += 1; }
             return true;
         }
-        if e == 1 {
+        if e.1 == 1 {
             if first_tomb.is_none() { first_tomb = Some(h); }
-        } else if (e >> FRAME_IDX_BITS) == pfn {
+        } else if e.0 == pfn {
             m[h] = entry;
             return true;
         }
@@ -370,9 +356,9 @@ fn frame_map_get(base: u64) -> Option<usize> {
     let mut h = pfn_hash(pfn, cap);
     loop {
         let e = m[h];
-        if e == 0 { return None; }
-        if e > 1 && (e >> FRAME_IDX_BITS) == pfn {
-            let i = ((e & FRAME_IDX_MASK) as usize).checked_sub(2)?;
+        if e.1 == 0 { return None; }
+        if e.1 > 1 && e.0 == pfn {
+            let i = (e.1 as usize).checked_sub(2)?;
             if i < frames().len() && (frames()[i].base >> 12) == pfn { return Some(i); }
             return None;
         }
@@ -387,9 +373,9 @@ fn frame_map_del(base: u64) {
     let mut h = pfn_hash(pfn, cap);
     loop {
         let e = m[h];
-        if e == 0 { return; }
-        if e > 1 && (e >> FRAME_IDX_BITS) == pfn {
-            m[h] = 1;
+        if e.1 == 0 { return; }
+        if e.1 > 1 && e.0 == pfn {
+            m[h].1 = 1;
             unsafe { if *FRAME_MAP_USED.get() > 0 { *FRAME_MAP_USED.get() -= 1; } }
             return;
         }
@@ -400,9 +386,17 @@ fn frame_map_del(base: u64) {
 /// Register a Frame object at physical base `base` with `size`/`device`.
 /// Overwrites an existing entry at the same base (a revoked frame region may
 /// be retyped with a different size).
-// Frame/PageTable registries are scanned from the tail: newly retyped
-// objects are pushed at the end, so create/delete of the most recent object
-// is O(1) in the common case (seL4 has no registry at all for these).
+//
+// NOTE (seL4 semantics): seL4 keeps NO global frame registry — a Frame
+// capability carries its base pointer (capFBasePtr) and size directly, and
+// `Page_Map`/`Page_GetAddress`/`finaliseCap` read them from the cap
+// (ref/sel4 src/arch/x86/64/object/objecttype.c). This table is purely an
+// internal acceleration index over the physical addresses that currently have
+// a live Frame object (used for lookup-by-physical-address paths such as
+// frame_for_phys and device-frame classification); it must never change the
+// externally observable seL4 semantics. Issue #43 (a packed 16-bit index
+// overflowing at 65534 live Frames) was a bug in this internal index, not a
+// seL4 semantic deviation.
 pub fn frame_register(base: u64, size: u64, device: bool, freeable: bool) -> bool {
     if base == 0 || size == 0 { return false; }
     let v = frames();
@@ -705,9 +699,9 @@ struct CnodeReg {
 }
 
 static CNODES: SyncCell<Option<alloc::vec::Vec<CnodeReg>>> = SyncCell::new(None);
-/// Open-addressing map: `(id << CNODE_IDX_BITS) | (index + 1)`, 0 = empty.
-/// 24-bit index field (same widening as FRAME_MAP, issue #43).
-static CNODE_MAP: SyncCell<Option<alloc::vec::Vec<u64>>> = SyncCell::new(None);
+/// Open-addressing map from CNode object id to index into `CNODES`, stored as
+/// (id, val) pairs: val 0 = empty, 1 = tombstone, >= 2 = idx + 2.
+static CNODE_MAP: SyncCell<Option<alloc::vec::Vec<(u64, u64)>>> = SyncCell::new(None);
 
 fn cnodes() -> &'static mut alloc::vec::Vec<CnodeReg> {
     unsafe {
@@ -715,7 +709,7 @@ fn cnodes() -> &'static mut alloc::vec::Vec<CnodeReg> {
         (*CNODES.get()).as_mut().unwrap()
     }
 }
-fn cnode_map() -> &'static mut alloc::vec::Vec<u64> {
+fn cnode_map() -> &'static mut alloc::vec::Vec<(u64, u64)> {
     unsafe {
         if (*CNODE_MAP.get()).is_none() { *CNODE_MAP.get() = Some(alloc::vec::Vec::new()); }
         (*CNODE_MAP.get()).as_mut().unwrap()
@@ -724,20 +718,16 @@ fn cnode_map() -> &'static mut alloc::vec::Vec<u64> {
 fn cnode_hash(key: u64, cap: usize) -> usize {
     ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) as usize & (cap - 1)
 }
-const CNODE_IDX_BITS: u32 = 24;
-const CNODE_IDX_MASK: u64 = (1u64 << CNODE_IDX_BITS) - 1;
-const CNODE_ID_MAX: u64 = 1u64 << (64 - CNODE_IDX_BITS);
 fn cnode_map_grow() -> bool {
     let m = cnode_map();
     let new_cap = if m.is_empty() { 128 } else { m.len() * 2 };
     let mut new = alloc::vec::Vec::new();
     if new.try_reserve_exact(new_cap).is_err() { return false; }
-    new.resize(new_cap, 0u64);
+    new.resize(new_cap, (0u64, 0u64));
     for &e in m.iter() {
-        if e == 0 { continue; }
-        let key = e >> CNODE_IDX_BITS;
-        let mut h = cnode_hash(key, new_cap);
-        while new[h] != 0 { h = (h + 1) & (new_cap - 1); }
+        if e.1 == 0 { continue; }
+        let mut h = cnode_hash(e.0, new_cap);
+        while new[h].1 != 0 { h = (h + 1) & (new_cap - 1); }
         new[h] = e;
     }
     *m = new;
@@ -751,14 +741,13 @@ fn cnode_map_insert(id: u64, idx: usize) -> bool {
     if m.is_empty() || (used + 1) * 2 >= m.len() {
         if !cnode_map_grow() { return false; }
     }
-    if id >= CNODE_ID_MAX || idx as u64 + 1 > CNODE_IDX_MASK { return false; }
     let m = cnode_map();
     let cap = m.len();
-    let entry = (id << CNODE_IDX_BITS) | ((idx as u64) + 1);
+    let entry = (id, (idx as u64) + 2);
     let mut h = cnode_hash(id, cap);
     loop {
-        if m[h] == 0 { m[h] = entry; unsafe { *map_used() += 1; } return true; }
-        if (m[h] >> CNODE_IDX_BITS) == id { m[h] = entry; return true; }
+        if m[h].1 == 0 { m[h] = entry; unsafe { *map_used() += 1; } return true; }
+        if m[h].1 > 1 && m[h].0 == id { m[h] = entry; return true; }
         h = (h + 1) & (cap - 1);
     }
 }
@@ -769,9 +758,9 @@ fn cnode_index_of(id: u64) -> Option<usize> {
     let mut h = cnode_hash(id, cap);
     loop {
         let e = m[h];
-        if e == 0 { return None; }
-        if (e >> CNODE_IDX_BITS) == id {
-            let i = ((e & CNODE_IDX_MASK) as usize).checked_sub(1)?;
+        if e.1 == 0 { return None; }
+        if e.1 > 1 && e.0 == id {
+            let i = (e.1 as usize).checked_sub(2)?;
             if i < cnodes().len() && cnodes()[i].id == id { return Some(i); }
             return None;
         }
@@ -814,8 +803,8 @@ pub fn cnode_remove(id: u64) -> bool {
         let mut h = cnode_hash(id, cap);
         loop {
             let e = m[h];
-            if e == 0 { break; }
-            if (e >> CNODE_IDX_BITS) == id { m[h] = 0; unsafe { if *map_used() > 0 { *map_used() -= 1; } } break; }
+            if e.1 == 0 { break; }
+            if e.1 > 1 && e.0 == id { m[h].1 = 1; unsafe { if *map_used() > 0 { *map_used() -= 1; } } break; }
             h = (h + 1) & (cap - 1);
         }
         if !ptr.is_null() {
