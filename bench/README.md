@@ -64,6 +64,28 @@ reference KVM host, i.e. ~1 cycle ≈ 0.46 ns), and the Linux primitives are a
 different mechanism from the seL4 ABI. Report the four rows as two comparable
 pairs rather than one mixed ranking.
 
+## What is measured with the same methodology (same caliber)
+
+Only these comparisons use the same timer sequence and the same NOP-subtraction
+on both sides:
+
+- **19-op opbench** (`bench/sel4-opbench` vs `MCBENCH misc`): both use
+  `lfence;rdtsc` / `rdtscp;lfence`, 8 warmup + 64 samples, dedicated 4 MiB
+  untyped, no NOP subtraction (the timed body is the syscall itself; the
+  easyos/seL4 wrapper difference is the 2-instruction `syscall` vs C call,
+  identical on both sides because both are compiled from the same loop shape).
+- **IPC Call / ReplyRecv** (same and diff vspace): both time one round trip
+  with their own wrapper and subtract the NOP-syscall overhead measured with
+  the same wrapper (`DO_NOP_CALL` / `mcb_nop_call`).
+- **Notification Send fastpath**: both `lfence;rdtsc` + NOP subtraction.
+
+Everything based on sel4bench's `SEL4BENCH_READ_CCNT` (`cpuid;rdtsc;cpuid`,
+~7180 cycles per read on the reference host) is **not** directly comparable to
+easyos mcbench's `lfence;rdtsc`/`rdtscp;lfence` (~33 cycles per read): that
+covers the sel4bench scheduler/fault/page_mapping rows and the `ntfn-signal`
+vs `Signal overhead` mismatch. Use the same-caliber rows above for judging
+kernel performance; the others are kept for reference only.
+
 ## Running
 
 All benchmark runs are executed in GitHub Actions on a KVM runner — do not run
@@ -194,17 +216,17 @@ children and `resetUntypedCap` runs as on seL4.
 
 ## sel4bench other modules vs easyos (same dev pod, 2026-12-29)
 
-| sel4bench module / metric | easyos | seL4-MCS (same host) |
-|---|---|---|
-| IPC seL4_Call (same vspace, `call_rt`) | 631-647 | 692 |
-| IPC seL4_ReplyRecv (same vspace, `rr_rt`) | 629-639 | 587 |
-| IPC seL4_Call (different vspace) | 1045-1054 | 692 |
-| IPC seL4_ReplyRecv (different vspace) | 1045-1055 | 589 |
-| signal fastpath (`ntfn_send` vs `ntfn_send`) | 204 | 604 |
-| SysYield / seL4_Yield (no thread switch) | 368 | 4831 |
-| SysNBWait / NBWait | 280 | 608 |
-| page map (1 page, `page_map` vs Mapping) | 882 | 1889 |
-| page map/unmap 64 pages teardown | 9049 | 93800 |
+| sel4bench module / metric | easyos | seL4-MCS (same host) | same caliber? |
+|---|---|---|---|
+| IPC seL4_Call (same vspace, `call_rt`) | 631-647 | 692 | YES (same wrapper + NOP subtraction) |
+| IPC seL4_ReplyRecv (same vspace, `rr_rt`) | 629-639 | 587 | YES |
+| IPC seL4_Call (different vspace) | 1045-1054 | 692 | YES (both switch CR3 with PCID) |
+| IPC seL4_ReplyRecv (different vspace) | 1045-1055 | 589 | YES |
+| Notification Send fastpath (`ntfn_send`) | 204 | 604 | YES (both `lfence;rdtsc`/`rdtscp`, NOP-subtracted; see `bench/sel4-opbench` opbench) |
+| SysYield / seL4_Yield (no thread switch) | 368 | 4831 | NO (sel4bench `SEL4BENCH_READ_CCNT` = `cpuid;rdtsc;cpuid` ~7180 vs our `lfence;rdtsc` ~33) |
+| SysNBWait / NBWait | 280 | 608 | NO (same timer-macro difference) |
+| page map (1 page, `page_map` vs Mapping) | 882 | 1889 | NO (sel4bench page_mapping uses `SEL4BENCH_READ_CCNT` + phase-loop; easyos `page_map` is a single-op `lfence;rdtsc` loop) |
+| page map/unmap 64 pages teardown | 9049 | 93800 | NO (same) |
 
 Update (2026-12-30): the x86 syscall entry now inlines the fastpath dispatch
 (`syscall_dispatch_entry` -> `fastpath_call`/`fastpath_reply_recv`/
