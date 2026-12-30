@@ -2369,10 +2369,16 @@ pub fn deliver_user_fault(words: &[u64], vector: u64, addr: u64, _rip: u64, err:
     let n = words.len().min(crate::arch::TRAP_WORDS);
     let (is_vm, instr, fsr_or_code, number) = crate::arch::classify_fault(vector, err);
     {
-        let t = task_mut(tid);
+        let t = task_mut_fast(tid);
+        // The TCB object's state region IS the scheduler Task when bound, so
+        // writing the registers through the Task is enough in the common case;
+        // only mirror to the TCB object when the slot is detached.
         for i in 0..n { t.regs[i] = words[i]; }
         t.regs_valid = true;
-        if t.tcb_obj != 0 { crate::object::tcb_set_regs(t.tcb_obj, words); }
+        if t.tcb_obj != 0 {
+            let state = crate::object::tcb_state_ptr(t.tcb_obj).unwrap_or(0) as *const Task;
+            if (t as *const Task) != state { crate::object::tcb_set_regs(t.tcb_obj, words); }
+        }
         t.fault = if is_vm {
             crate::object::FaultInfo {
                 ty: crate::abi::FAULT_VM,
@@ -2398,7 +2404,6 @@ pub fn deliver_user_fault(words: &[u64], vector: u64, addr: u64, _rip: u64, err:
         if t.sc_obj != 0 { crate::object::sc_charge_consumed(t.sc_obj, 1); }
     }
     crate::syscall::handle_fault_pub(tid);
-    sync_blk_to_tcb(tid);
     // seL4: after the fault is delivered the thread is blocked on reply (or
     // Inactive when it has no fault handler), never left Runnable. The trap
     // return path (`finish_user_trap`) performs the actual reschedule.

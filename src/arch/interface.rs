@@ -80,7 +80,7 @@ pub trait Arch {
 
 
     /// Monotonic arch counter value (x86 TSC / aarch64 CNTVCT / riscv time).
-    /// Pure mechanism behind the read-only clock page's high-resolution time.
+    /// Minimal arch counter read (x86 TSC / aarch64 CNTVCT / riscv time).
     fn counter() -> u64;
     /// Frequency (Hz) of `counter()`, 0 if unavailable.
     fn counter_hz() -> u64;

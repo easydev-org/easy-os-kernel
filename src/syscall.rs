@@ -1815,7 +1815,10 @@ fn decode_tcb_invocation(
                 t.root_cap = c_root;
                 if let ObjKind::CNode(id) = c_root.kind() { t.cspace = id; t.cnode_tbl = crate::object::cnode_table(id).map(|tbl| tbl as *mut crate::cap::CapTable).unwrap_or(core::ptr::null_mut()); }
                 if let ObjKind::VSpace(vs) = v_root.kind() {
-                    if let Some(root) = object::vspace_root(vs) { t.cr3 = root; t.pcid = object::vspace_pcid(root); }
+                    if let Some(root) = object::vspace_root(vs) {
+                        t.cr3 = root;
+                        t.pcid = object::vspace_pcid(root);
+                    }
                 }
             }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
@@ -2157,7 +2160,6 @@ fn apply_tcb_space_to_task(tid: usize, c_root: Cap, v_root: Cap, bcap: Cap, _buf
         if let Some(root) = object::vspace_root(vs) {
             t.cr3 = root;
             t.pcid = object::vspace_pcid(root);
-            crate::clock::map_into(root);
             // seL4 decodeTCBConfigure/decodeSetSpace: the kernel never maps the
             // IPC buffer into the new VSpace on the thread's behalf. The IPC
             // buffer frame is mapped by ring 3 (Page_Map) or by the boot-time

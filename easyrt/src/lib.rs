@@ -401,6 +401,169 @@ pub unsafe fn bootinfo_untyped_desc(n: usize) -> (u64, u64, bool) {
 }
 
 // ---------------------------------------------------------------------------
+// Time: direct hardware counter + frequency (no kernel clock page)
+// ---------------------------------------------------------------------------
+//
+// Time semantics live in user space (seL4-style: the kernel only provides the
+// mechanism of the hardware counter). User code reads the arch counter
+// directly and converts to nanoseconds with the counter frequency:
+//   x86_64  : `rdtsc` + BootInfo extra chunk id 5 (X86_TSC_FREQ, MHz)
+//   aarch64 : `CNTVCT_EL0` + `CNTFRQ_EL0`
+//   riscv64 : `rdtime` + the 10 MHz QEMU virt timebase.
+// On base-linux the host monotonic clock is used instead.
+
+pub mod clock {
+    /// BootInfo extra chunk id for the x86_64 TSC frequency (seL4
+    /// `SEL4_BOOTINFO_HEADER_X86_TSC_FREQ`, payload = u32 MHz).
+    pub const BOOTINFO_X86_TSC_FREQ: u64 = 5;
+
+    /// Raw monotonic hardware counter value (cycles / counter ticks).
+    #[inline]
+    pub fn counter() -> u64 {
+        #[cfg(target_os = "linux")]
+        { crate::linux::mono_ns() }
+        #[cfg(all(not(target_os = "linux"), target_arch = "x86_64"))]
+        {
+            let lo: u32; let hi: u32;
+            unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
+            ((hi as u64) << 32) | lo as u64
+        }
+        #[cfg(all(not(target_os = "linux"), target_arch = "aarch64"))]
+        {
+            let v: u64;
+            unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nostack)); }
+            v
+        }
+        #[cfg(all(not(target_os = "linux"), target_arch = "riscv64"))]
+        {
+            let v: u64;
+            unsafe { core::arch::asm!("rdtime {}", out(reg) v, options(nostack)); }
+            v
+        }
+    }
+
+    /// Counter frequency in Hz (0 if unavailable).
+    #[inline]
+    pub fn counter_hz() -> u64 {
+        #[cfg(target_os = "linux")]
+        { 1_000_000_000 }
+        #[cfg(all(not(target_os = "linux"), target_arch = "aarch64"))]
+        {
+            let v: u64;
+            unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) v, options(nostack)); }
+            if v != 0 { v } else { 62_500_000 }
+        }
+        #[cfg(all(not(target_os = "linux"), target_arch = "riscv64"))]
+        { 10_000_000 }
+        #[cfg(all(not(target_os = "linux"), target_arch = "x86_64"))]
+        { x86_tsc_hz() }
+    }
+
+    /// Hardware counter frequency advertised as `CTR_HZ=<Hz>` in the startup
+    /// page (mapped by init at `STARTUP_VA` for services). Returns 0 when the
+    /// page/env is absent.
+    #[cfg(not(target_os = "linux"))]
+    fn startup_ctr_hz() -> u64 {
+        // The startup page layout (easy-svc::startup): magic "EASYSVC1" at 0,
+        // argc at 8, env_count at 16, cap_count at 24, then argc+env entries as
+        // (u32 off, u32 len) relative to the string blob at offset 1024.
+        #[cfg(target_arch = "riscv64")]
+        const STARTUP_VA: u64 = 0x2C_0000_0000;
+        #[cfg(not(target_arch = "riscv64"))]
+        const STARTUP_VA: u64 = 0x86_0000_0000;
+        unsafe {
+            let p = STARTUP_VA as *const u8;
+            let bytes = [
+                core::ptr::read_volatile(p), core::ptr::read_volatile(p.add(1)),
+                core::ptr::read_volatile(p.add(2)), core::ptr::read_volatile(p.add(3)),
+                core::ptr::read_volatile(p.add(4)), core::ptr::read_volatile(p.add(5)),
+                core::ptr::read_volatile(p.add(6)), core::ptr::read_volatile(p.add(7)),
+            ];
+            if bytes != *b"EASYSVC1" { return 0; }
+            let argc = core::ptr::read_volatile(p.add(8) as *const u64) as usize;
+            let envc = core::ptr::read_volatile(p.add(16) as *const u64) as usize;
+            let mut i = 0usize;
+            while i < envc {
+                let e = p.add(32 + (argc + i) * 8);
+                let off = core::ptr::read_volatile(e as *const u32) as usize;
+                let len = core::ptr::read_volatile(e.add(4) as *const u32) as usize;
+                if len > 7 && len < 64 {
+                    let s = p.add(off);
+                    let mut is_key = true;
+                    for (k, &want) in b"CTR_HZ=".iter().enumerate() {
+                        if core::ptr::read_volatile(s.add(k)) != want { is_key = false; break; }
+                    }
+                    if is_key {
+                        let mut v = 0u64;
+                        for k in 7..len {
+                            let c = core::ptr::read_volatile(s.add(k));
+                            if c < b'0' || c > b'9' { break; }
+                            v = v * 10 + (c - b'0') as u64;
+                        }
+                        if v != 0 { return v; }
+                    }
+                }
+                i += 1;
+            }
+        }
+        0
+    }
+
+    /// x86_64 TSC frequency: `CTR_HZ` startup env (services), else BootInfo
+    /// extra chunk id 5 (u32 MHz, root task), cached on first use. Returns 0
+    /// when neither is present (caller should calibrate).
+    #[cfg(all(not(target_os = "linux"), target_arch = "x86_64"))]
+    fn x86_tsc_hz() -> u64 {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static CACHE: AtomicU64 = AtomicU64::new(0);
+        let c = CACHE.load(Ordering::Relaxed);
+        if c != 0 { return c; }
+        let mut hz = startup_ctr_hz();
+        unsafe {
+            let extra_len = crate::bi(crate::BI_EXTRA_LEN) as usize;
+            let base = crate::bootinfo_ptr() + crate::BI_EXTRA_OFFSET as u64;
+            if hz == 0 && base != 0 && extra_len != 0 {
+                let mut off = 0usize;
+                while off + 16 <= extra_len {
+                    let p = base as *const u8;
+                    let id = core::ptr::read_volatile(p.add(off) as *const u64);
+                    let len = core::ptr::read_volatile(p.add(off + 8) as *const u64) as usize;
+                    if len < 16 || off + len > extra_len { break; }
+                    if id == BOOTINFO_X86_TSC_FREQ && len >= 16 + 4 {
+                        let mhz = core::ptr::read_volatile(p.add(off + 16) as *const u32);
+                        hz = (mhz as u64) * 1_000_000;
+                        break;
+                    }
+                    off += len;
+                }
+            }
+        }
+        if hz != 0 { CACHE.store(hz, Ordering::Relaxed); }
+        hz
+    }
+
+    /// Monotonic nanoseconds since boot (counter / counter_hz * 1e9).
+    #[inline]
+    pub fn now_ns() -> u64 {
+        #[cfg(target_os = "linux")]
+        { crate::linux::mono_ns() }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let hz = counter_hz();
+            if hz == 0 { return 0; }
+            ((counter() as u128 * 1_000_000_000u128) / hz as u128) as u64
+        }
+    }
+
+    /// Monotonic microseconds since boot.
+    #[inline]
+    pub fn now_us() -> u64 { now_ns() / 1_000 }
+    /// Monotonic milliseconds since boot.
+    #[inline]
+    pub fn now_ms() -> u64 { now_ns() / 1_000_000 }
+}
+
+// ---------------------------------------------------------------------------
 // Initial CSpace slots (seL4_RootCNodeCapSlots)
 // ---------------------------------------------------------------------------
 

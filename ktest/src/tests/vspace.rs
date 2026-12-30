@@ -288,6 +288,99 @@ pub(crate) unsafe fn run() {
         check(r == 0, "vspace_swap_map_after_loop");
         if r == 0 { let _ = invoke0(f_after, page_unmap_label()); }
     }
+    run_issue41();
+}
+
+// Time regression for the D design (seL4-style: the kernel provides no clock
+// page; user space reads the hardware counter directly + the platform
+// frequency). After TCB_SetSpace switches a thread to a fresh VSpace (the
+// execve pattern, issue #41), the thread still gets monotonic time from the
+// hardware counter with no kernel mapping at all.
+static mut CLK_READY: u64 = 0;
+static mut CLK_T0: u64 = 0;
+static mut CLK_T1: u64 = 0;
+static mut CLK_HZ: u64 = 0;
+
+#[no_mangle]
+pub extern "C" fn clock_reader_thread(_arg: u64) -> ! {
+    unsafe {
+        // The fresh VSpace maps only the image frames + stack (no BootInfo
+        // page), so the counter frequency comes from the parent via the shared
+        // image statics; the counter itself is read directly in user mode.
+        let hz = core::ptr::read_volatile(&raw const CLK_HZ);
+        let c0 = arch_counter();
+        while arch_counter().wrapping_sub(c0) == 0 { core::hint::spin_loop(); }
+        let t0 = if hz != 0 { ((c0 as u128 * 1_000_000_000u128) / hz as u128) as u64 } else { 0 };
+        let c1 = arch_counter();
+        let t1 = if hz != 0 { ((c1 as u128 * 1_000_000_000u128) / hz as u128) as u64 } else { 0 };
+        core::ptr::write_volatile(&raw mut CLK_T0, t0);
+        core::ptr::write_volatile(&raw mut CLK_T1, t1);
+        core::ptr::write_volatile(&raw mut CLK_READY, 1);
+        loop { sys_yield(); }
+    }
+}
+
+pub(crate) unsafe fn run_issue41() {
+    // Fresh VSpace containing only the image frames at their link VA plus a
+    // stack page: no clock page is mapped by the kernel anywhere.
+    let vs_new = make_vspace();
+    check(!is_err(vs_new), "dtime_vspace_create");
+    let (uif_s, uif_e) = (bi(BI_USER_IMAGE_FRAMES), bi(BI_USER_IMAGE_FRAMES + 1));
+    #[cfg(target_arch = "x86_64")]
+    let img_base: u64 = 0x80_0000_0000;
+    #[cfg(target_arch = "aarch64")]
+    let img_base: u64 = 0x80_0000_0000;
+    #[cfg(target_arch = "riscv64")]
+    let img_base: u64 = 0x20_0000_0000;
+    let n = (uif_e - uif_s).min(4096);
+    let mut ok = true;
+    for p in 0..n {
+        let r = map_frame(vs_new, uif_s + p, img_base + p * 0x1000, R_READWRITE, 0);
+        if r != 0 { ok = false; break; }
+    }
+    check(ok, "dtime_image_map");
+
+    // Fresh TCB + SC configured against a scratch VSpace (via TCB_Configure),
+    // then switched to vs_new with TCB_SetSpace.
+    let vs_init = make_vspace();
+    check(!is_err(vs_init), "dtime_init_vspace");
+    let tcb = make_tcb();
+    check(!is_err(tcb), "dtime_tcb_create");
+    let sc = make_sched_context(7);
+    check(!is_err(sc), "dtime_sc_create");
+    let ipb = make_frame();
+    check(!is_err(ipb), "dtime_ipb_create");
+    let buf_va = IPC_BUF_VA + 9 * 0x1000;
+    let r = map_frame(vs_init, ipb, buf_va, R_READWRITE, 0);
+    check(r == 0, "dtime_ipb_map");
+    let r = invoke_caps(tcb, INV_TCBCONFIGURE, &[0, 0, buf_va], &[SELF_CNODE, vs_init, ipb]);
+    check(r == 0, "dtime_tcb_configure");
+    let r = invoke_caps(tcb, INV_TCBSETSCHEDPARAMS, &[255, 255], &[SELF_TCB, sc, 0]);
+    check(r == 0, "dtime_tcb_sched");
+    let stk = make_frame();
+    check(!is_err(stk), "dtime_stack_create");
+    let stk_va = arch::DATA_VA + 0x40_0000;
+    let r = map_frame(vs_new, stk, stk_va, R_READWRITE, 0);
+    check(r == 0, "dtime_stack_map");
+    let r = invoke_caps(tcb, INV_TCBSETSPACE, &[0, 0], &[0, SELF_CNODE, vs_new]);
+    check(r == 0, "dtime_tcb_setspace");
+    core::ptr::write_volatile(&raw mut CLK_HZ, arch_counter_hz());
+    write_thread_entry(tcb, clock_reader_thread as *const () as usize as u64, stk_va + 0x1000 - 16);
+    let r = thread_resume(tcb);
+    check(r == 0, "dtime_resume");
+    let mut tries = 0u64;
+    while core::ptr::read_volatile(&raw const CLK_READY) == 0 && tries < 2000 {
+        sys_yield();
+        tries += 1;
+    }
+    check(core::ptr::read_volatile(&raw const CLK_READY) != 0, "dtime_thread_ran");
+    check(core::ptr::read_volatile(&raw const CLK_HZ) != 0, "dtime_counter_hz");
+    #[cfg(target_arch = "x86_64")]
+    check(core::ptr::read_volatile(&raw const CLK_HZ) >= 500_000_000, "dtime_counter_hz_plausible");
+    check(core::ptr::read_volatile(&raw const CLK_T0) != 0, "dtime_time_nonzero");
+    check(core::ptr::read_volatile(&raw const CLK_T1) > core::ptr::read_volatile(&raw const CLK_T0),
+          "dtime_time_advances");
+    let _ = thread_suspend(tcb);
 }
 
 #[cfg(target_arch = "x86_64")]

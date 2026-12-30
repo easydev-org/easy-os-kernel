@@ -11,8 +11,8 @@ pub const USER_BASE: u64 = 0x80_0000_0000;
 
 pub const USER_STACK_TOP: u64 = 0x80_0000_0000 + 0x2000_0000;
 
-/// User virtual address where shared pages are mapped (below the clock page at
-/// CLOCK_VA = 0x80_2000_0000). Each shared-page object maps at a slot here.
+/// User virtual address where shared pages are mapped. Each shared-page
+/// object maps at a slot here.
 pub const SHARED_VA_BASE: u64 = 0x81_0000_0000;
 /// User VA base for device MMIO windows (PML4[1], high addresses so every page
 /// table level can be U/S=1 without exposing the kernel's low identity map).
@@ -327,9 +327,6 @@ pub fn build(image: &[u8]) -> Option<(u64, u64)> {
         paging::map_page_alloc(pml4, va, phys + (va - base), f);
         va += PAGE;
     }
-
-    // Every task's address space gets the shared read-only clock page.
-    crate::clock::map_into(pml4);
 
     // Device MMIO is NOT mapped into task address spaces by the kernel: a ring-3
     // driver obtains a Device capability and maps its own window via SYS_DEVICE_MAP

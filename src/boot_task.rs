@@ -551,9 +551,10 @@ pub fn grant_root_caps(t: usize) -> bool {
                 // (1224) so the next BootInfo chunk stays 8-byte aligned.
                 let chunk_len = (BOOTINFO_HEADER_BYTES + 4 + MAX_ENTRIES * 24 + 7) & !7;
                 unsafe {
-                    *ep.add(off / 8) = 2; // SEL4_BOOTINFO_HEADER_X86_MBMMAP
-                    *ep.add(off / 8 + 1) = chunk_len as u64;
-                    core::ptr::write_unaligned((ep as *mut u8).add(off + BOOTINFO_HEADER_BYTES) as *mut u32,
+                    let hp = (ep as *mut u8).add(off);
+                    core::ptr::write_unaligned(hp as *mut u64, 2); // SEL4_BOOTINFO_HEADER_X86_MBMMAP
+                    core::ptr::write_unaligned(hp.add(8) as *mut u64, chunk_len as u64);
+                    core::ptr::write_unaligned(hp.add(BOOTINFO_HEADER_BYTES) as *mut u32,
                         (MAX_ENTRIES * 24) as u32);
                 }
                 off += chunk_len;
@@ -563,8 +564,12 @@ pub fn grant_root_caps(t: usize) -> bool {
         if let Some(rsdp_pa) = crate::acpi::rsdp_pa() {
             if off + BOOTINFO_HEADER_BYTES + 36 <= extra_cap {
                 unsafe {
-                    *ep.add(off / 8) = 3; // SEL4_BOOTINFO_HEADER_X86_ACPI_RSDP
-                    *ep.add(off / 8 + 1) = (BOOTINFO_HEADER_BYTES + 36) as u64;
+                    // Chunks are packed at arbitrary 4-byte offsets (the 52-byte
+                    // ACPI RSDP chunk is not 8-byte aligned); write header
+                    // fields unaligned at the byte offset.
+                    let hp = (ep as *mut u8).add(off);
+                    core::ptr::write_unaligned(hp as *mut u64, 3); // SEL4_BOOTINFO_HEADER_X86_ACPI_RSDP
+                    core::ptr::write_unaligned(hp.add(8) as *mut u64, (BOOTINFO_HEADER_BYTES + 36) as u64);
                     let dst = (ep as *mut u8).add(off + BOOTINFO_HEADER_BYTES);
                     let src = rsdp_pa as *const u8;
                     for i in 0..36 { *dst.add(i) = core::ptr::read_volatile(src.add(i)); }
@@ -576,9 +581,10 @@ pub fn grant_root_caps(t: usize) -> bool {
         if off + BOOTINFO_HEADER_BYTES + 4 <= extra_cap {
             let mhz = (crate::cpu::tsc_hz() / 1_000_000) as u32;
             unsafe {
-                *ep.add(off / 8) = 5; // SEL4_BOOTINFO_HEADER_X86_TSC_FREQ
-                *ep.add(off / 8 + 1) = (BOOTINFO_HEADER_BYTES + 4) as u64;
-                core::ptr::write_volatile((ep as *mut u8).add(off + BOOTINFO_HEADER_BYTES) as *mut u32, mhz);
+                let hp = (ep as *mut u8).add(off);
+                core::ptr::write_unaligned(hp as *mut u64, 5); // SEL4_BOOTINFO_HEADER_X86_TSC_FREQ
+                core::ptr::write_unaligned(hp.add(8) as *mut u64, (BOOTINFO_HEADER_BYTES + 4) as u64);
+                core::ptr::write_unaligned(hp.add(BOOTINFO_HEADER_BYTES) as *mut u32, mhz);
             }
             off += BOOTINFO_HEADER_BYTES + 4;
         }
@@ -589,8 +595,9 @@ pub fn grant_root_caps(t: usize) -> bool {
             // kernel's extra-BI page budget (MAX_EXTRA_BI_PAGES).
             if dtb_pa != 0 && off + BOOTINFO_HEADER_BYTES + sz8 <= extra_cap {
                 unsafe {
-                    *ep.add(off / 8) = 6; // SEL4_BOOTINFO_HEADER_FDT
-                    *ep.add(off / 8 + 1) = (BOOTINFO_HEADER_BYTES + sz8) as u64;
+                    let hp = (ep as *mut u8).add(off);
+                    core::ptr::write_unaligned(hp as *mut u64, 6); // SEL4_BOOTINFO_HEADER_FDT
+                    core::ptr::write_unaligned(hp.add(8) as *mut u64, (BOOTINFO_HEADER_BYTES + sz8) as u64);
                     let dst = (ep as *mut u8).add(off + BOOTINFO_HEADER_BYTES);
                     let src = dtb_pa as *const u8;
                     for i in 0..dtb_sz as usize { *dst.add(i) = core::ptr::read_volatile(src.add(i)); }
@@ -608,7 +615,8 @@ pub fn grant_root_caps(t: usize) -> bool {
             }
             off = BOOTINFO_HEADER_BYTES;
         }
-        extra_len = off as u64;
+        // seL4: extraLen is rounded up to a word boundary.
+        extra_len = ((off + 7) & !7) as u64;
     }
 
     // ---- SchedControl caps: one per core (seL4 init_sched_control) ----

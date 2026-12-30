@@ -85,6 +85,11 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
 
     // ---- M2b: physical frame allocator + kernel heap ----
     serial::write_str("[mk] M2b: physical page allocator + heap\n");
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Reserve ACPI tables before the PMM hands out their RAM frames.
+        acpi::reserve_tables(boot::rsdp_addr(start_info));
+    }
     pmm::init(start_info);
     pmm::report();
     // Reserve a small static pool of frames for the kernel's own metadata
@@ -184,7 +189,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     // Program the PIT at 100 Hz and enable interrupts for preemption.
     timer::init(100);
     // seL4 tsc_init: resolve the TSC frequency (CPUID/MSR, else PIT-measured)
-    // before the clock page is initialised, so counter_hz is correct.
+    // before the BootInfo extra chunk (X86_TSC_FREQ) is emitted.
     #[cfg(target_arch = "x86_64")]
     {
         let hz = cpu::tsc_hz();

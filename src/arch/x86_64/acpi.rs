@@ -94,6 +94,59 @@ pub fn probe_topology(rsdp: u64) -> bool {
         false
     }
 }
+/// Reserve the physical pages holding the ACPI tables (RSDP's XSDT/RSDT and the
+/// tables it lists) so the PMM never hands them out as free RAM. On QEMU
+/// microvm the ACPI tables sit in the last pages of the highest RAM region;
+/// without this reserve a user service that gets those frames overwrites the
+/// FADT/DSDT/etc. before ring-3 `platform` maps and parses them.
+/// Must run before `pmm::init`.
+pub fn reserve_tables(rsdp: u64) {
+    if rsdp == 0 { return; }
+    let raw8 = |a: u64| -> u8 { unsafe { core::ptr::read_unaligned(a as *const u8) } };
+    let raw32 = |a: u64| -> u32 { unsafe { core::ptr::read_unaligned(a as *const u32) } };
+    let raw64 = |a: u64| -> u64 { unsafe { core::ptr::read_unaligned(a as *const u64) } };
+    if raw8(rsdp) != b'R' || raw8(rsdp + 1) != b'S' || raw8(rsdp + 2) != b'D' || raw8(rsdp + 3) != b' ' { return; }
+    let rev = raw8(rsdp + 15);
+    let root = if rev >= 2 { raw64(rsdp + 24) } else { raw32(rsdp + 16) as u64 };
+    if root == 0 { return; }
+    let mut lo = root & !0xfff;
+    let mut hi = (root + 36).min(root + 0x1000);
+    let rd32 = |a: u64| -> u32 { raw32(a) };
+    let rd64 = |a: u64| -> u64 { raw64(a) };
+    let is_sig = |a: u64, sig: &[u8; 4]| -> bool {
+        raw8(a) == sig[0] && raw8(a + 1) == sig[1] && raw8(a + 2) == sig[2] && raw8(a + 3) == sig[3]
+    };
+    // Walk the XSDT/RSDT entries and cover every listed table too.
+    if is_sig(root, b"XSDT") || is_sig(root, b"RSDT") {
+        let len = rd32(root + 4) as usize;
+        let esz = if is_sig(root, b"XSDT") { 8 } else { 4 };
+        if len >= 36 && len <= 0x10000 {
+            let n = (len - 36) / esz;
+            for i in 0..n {
+                let e = if esz == 8 { rd64(root + 36 + (i as u64) * 8) } else { rd32(root + 36 + (i as u64) * 4) as u64 };
+                if e == 0 { continue; }
+                let elen = rd32(e + 4) as u64;
+                let e_len = if elen >= 36 && elen <= 0x10000 { elen } else { 0x1000 };
+                let es = e & !0xfff;
+                let ee = e + e_len;
+                if es < lo { lo = es; }
+                if ee > hi { hi = ee; }
+            }
+        }
+    }
+    // Also cover the RSDP page and a guard page span (tables often share pages).
+    let rs = rsdp & !0xfff;
+    crate::pmm::reserve_platform_range(rs, 0x1000);
+    // Round the end UP so the last table's bytes are covered.
+    let hi = (hi + 0xfff) & !0xfff;
+    crate::pmm::reserve_platform_range(lo, hi.saturating_sub(lo));
+    crate::serial::write_str("[mk]   ACPI tables reserved [");
+    crate::serial::write_hex(lo);
+    crate::serial::write_str(", ");
+    crate::serial::write_hex(hi);
+    crate::serial::write_str(")\n");
+}
+
 pub fn topo_count() -> usize { unsafe { *TOPO_COUNT.get() } }
 pub fn topo_ids() -> [u8; MAX_CPUS] { unsafe { *TOPO_IDS.get() } }
 // ---- ACPI DMAR (DMA Remapping Reporting) table discovery ----

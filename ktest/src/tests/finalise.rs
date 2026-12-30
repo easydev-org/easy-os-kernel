@@ -119,23 +119,22 @@ pub(crate) unsafe fn run() {
             }
             check(made == 1024, "fin_bulk_mint_1024");
             // Delete every copy: only the last one is final.
-            let clock = arch::CLOCK_VA as *const u64;
-            let ticks = |p: *const u64| core::ptr::read_volatile(p.add(1));
-            let t0 = ticks(clock);
+            // D: user-space time from the hardware counter (no kernel clock
+            // page). 1024 deletes must complete in < 0.5 s (the old O(n^2)
+            // path needed several seconds for this size).
+            let t0 = arch_now_ns();
             let mut ok = 0u64;
             for i in 0..made {
                 let r = invoke_caps(cn, INV_CNODEDELETE, &[i, 11], &[]);
                 if r == 0 { ok += 1; }
             }
-            let t1 = ticks(clock);
+            let t1 = arch_now_ns();
             check(ok == made, "fin_bulk_delete_1024");
-            // 100 Hz clock: 1024 deletes must complete in < 50 ticks (0.5 s);
-            // the old O(n^2) path needed several seconds for this size.
-            let dt = t1.wrapping_sub(t0);
-            put_str("KTEST fin_bulk_delete_ticks ");
-            put_dec(dt);
+            let dt_ms = t1.saturating_sub(t0) / 1_000_000;
+            put_str("KTEST fin_bulk_delete_ms ");
+            put_dec(dt_ms);
             put_str("\n");
-            check(dt < 50, "fin_bulk_delete_fast");
+            check(dt_ms < 500, "fin_bulk_delete_fast");
             let _ = cap_delete(cn);
         }
         let _ = cap_delete(big);

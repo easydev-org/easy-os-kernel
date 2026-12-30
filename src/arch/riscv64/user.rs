@@ -203,7 +203,6 @@ pub fn build_from_segments(segs: &[crate::sched::Seg], _stack_top: u64) -> Optio
     let stack_lo = USER_STACK_TOP - stack_bytes;
     let mut o = 0u64;
     while o < stack_bytes { let _ = pg::map_user_ex(root, stack_lo + o, stack_phys + o, true, false); o += pg::PAGE; }
-    crate::clock::map_into(root);
     Some(root)
 }
 
@@ -230,6 +229,5 @@ pub fn build(image: &[u8]) -> Option<(u64, u64)> {
     let stack_lo = USER_STACK_TOP - stack_bytes;
     let mut o = 0u64;
     while o < stack_bytes { let _ = pg::map_user_ex(root, stack_lo + o, stack_phys + o, true, false); o += pg::PAGE; }
-    crate::clock::map_into(root);
     Some((root, entry))
 }

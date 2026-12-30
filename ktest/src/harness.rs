@@ -459,6 +459,47 @@ pub(crate) unsafe fn arch_counter() -> u64 {
     }
 }
 
+/// Hardware counter frequency (Hz), read from the platform (D: no kernel
+/// clock page). x86_64: BootInfo extra chunk id 5 (X86_TSC_FREQ, u32 MHz;
+/// seL4 SEL4_BOOTINFO_HEADER_X86_TSC_FREQ); aarch64: CNTFRQ_EL0;
+/// riscv64: the 10 MHz QEMU virt timebase.
+#[inline]
+pub(crate) unsafe fn arch_counter_hz() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let extra_len = bi(BI_EXTRA_LEN) as usize;
+        let base = (arch::STARTUP_VA + BI_EXTRA_OFFSET as u64) as *const u8;
+        let mut off = 0usize;
+        while off + 16 <= extra_len {
+            let id = core::ptr::read_volatile(base.add(off) as *const u64);
+            let len = core::ptr::read_volatile(base.add(off + 8) as *const u64) as usize;
+            if len < 16 || off + len > extra_len { break; }
+            if id == 5 && len >= 16 + 4 {
+                let mhz = core::ptr::read_volatile(base.add(off + 16) as *const u32);
+                return (mhz as u64) * 1_000_000;
+            }
+            off += len;
+        }
+        0
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let v: u64;
+        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) v, options(nostack));
+        v
+    }
+    #[cfg(target_arch = "riscv64")]
+    { 10_000_000 }
+}
+
+/// Monotonic nanoseconds from the hardware counter (D: user-space time).
+#[inline]
+pub(crate) unsafe fn arch_now_ns() -> u64 {
+    let hz = arch_counter_hz();
+    if hz == 0 { return 0; }
+    ((arch_counter() as u128 * 1_000_000_000u128) / hz as u128) as u64
+}
+
 #[cfg(target_arch = "riscv64")]
 pub(crate) unsafe fn syscall_raw(scno: i64, cap: u64, info: u64, mr: [u64; 4], reply: u64, nbsend_dest: u64) -> SysOut {
     let mut a0 = cap;

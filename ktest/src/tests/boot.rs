@@ -38,14 +38,17 @@ pub(crate) unsafe fn run() {
     // seL4 BootInfo has no boot-payload chunk: extra BootInfo chunks are only
     // the standard platform chunks (ids 2/3/5 on x86, 6 on DT platforms).
     let xp = (arch::STARTUP_VA + BI_EXTRA_OFFSET as u64) as *const u64;
+    let xpb = xp as *const u8;
     let mut off = 0usize;
     // seL4 extraLen is the exact length of valid chunks: no zero-length
     // terminator entry; traversal must consume exactly extraLen bytes.
+    // Chunks are packed at 4-byte alignment (the 52-byte ACPI RSDP chunk is
+    // not 8-byte aligned), so headers are read at byte offsets.
     let mut chunks = 0usize;
     let mut no_payload_chunk = true;
     while off + 16 <= extra_len as usize {
-        let id = *xp.add(off / 8);
-        let len = *xp.add(off / 8 + 1) as usize;
+        let id = core::ptr::read_unaligned(xpb.add(off) as *const u64);
+        let len = core::ptr::read_unaligned(xpb.add(off + 8) as *const u64) as usize;
         if len < 16 || off + len > extra_len as usize { break; }
         if id != 2 && id != 3 && id != 5 && id != 6 { no_payload_chunk = false; }
         off += len;
@@ -60,8 +63,8 @@ pub(crate) unsafe fn run() {
     {
         let mut seen_rsdp = false; let mut seen_tsc = false; let mut seen_mbmmap = false; let mut o2 = 0usize;
         while o2 + 16 <= extra_len as usize {
-            let id = *xp.add(o2 / 8);
-            let len = *xp.add(o2 / 8 + 1) as usize;
+            let id = core::ptr::read_unaligned(xpb.add(o2) as *const u64);
+            let len = core::ptr::read_unaligned(xpb.add(o2 + 8) as *const u64) as usize;
             if len < 16 || o2 + len > extra_len as usize { break; }
             if id == 3 {
                 seen_rsdp = true;
@@ -162,47 +165,36 @@ pub(crate) unsafe fn run() {
     sys_yield();
     check(true, "sys_yield");
 
-    // Clock page still mapped and advancing (kernel-internal optimisation).
-    let clk = *(arch::CLOCK_VA as *const u64);
-    check(clk == 0x434c_4f43_4b00_0001, "clock_magic");
-    let t0 = *((arch::CLOCK_VA + 8) as *const u64);
+    // D (seL4-style): no kernel clock page. Time comes from the hardware
+    // counter read directly in user mode plus the platform frequency: x86_64
+    // BootInfo extra chunk id 5 (X86_TSC_FREQ), aarch64 CNTFRQ_EL0, riscv64
+    // 10 MHz timebase.
+    let hz = arch_counter_hz();
+    check(hz != 0, "boot_counter_hz_present");
+    #[cfg(target_arch = "x86_64")]
+    check(hz >= 500_000_000, "boot_counter_hz_plausible");
+    let c0 = arch_counter();
+    let n0 = arch_now_ns();
     let mut spins = 0u64;
     while spins < 5_000_000 {
         sys_yield();
         spins += 1;
-        if *((arch::CLOCK_VA + 8) as *const u64) > t0 { break; }
+        if arch_counter().wrapping_sub(c0) > 0 && arch_now_ns() > n0 { break; }
     }
-    check(*((arch::CLOCK_VA + 8) as *const u64) > t0, "clock_ticks_advance");
-    // Clock page counter_hz must be a plausible counter frequency (issue #35:
-    // CPUID.15/16 zero under KVM used to leave the 1 GHz fallback while the
-    // TSC ran at ~2.3 GHz, so userspace time ran ~2.3x slow). On x86_64 the
-    // TSC is at least a few hundred MHz; on the other arches counter_hz is
-    // fixed by the arch.
-    #[cfg(target_arch = "x86_64")]
-    {
-        let counter_hz = *((arch::CLOCK_VA + 6 * 8) as *const u64);
-        check(counter_hz >= 500_000_000, "clock_counter_hz_plausible");
-        // Issue #35 regression: the clock page's `counter_hz` must match the
-        // actual TSC rate. Spin 200M TSC cycles and compare the TSC delta with
-        // the clock page's `counter` snapshot delta: the ratio of the two must
-        // be 1:1 (the page stores raw TSC counter values).
-        let rdtsc = || -> u64 {
-            let lo: u32; let hi: u32;
-            core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack));
-            ((hi as u64) << 32) | lo as u64
-        };
-        let c0 = rdtsc();
-        let page0 = *((arch::CLOCK_VA + 5 * 8) as *const u64); // page.counter
-        while rdtsc().wrapping_sub(c0) < 200_000_000 { core::hint::spin_loop(); }
-        let c1 = rdtsc();
-        let page1 = *((arch::CLOCK_VA + 5 * 8) as *const u64);
-        // The page counter advances only on ticks (~10ms); over 200M cycles
-        // (~87ms at 2.3GHz) several ticks pass. Its delta must be ~= TSC delta.
-        let tsc_delta = c1.wrapping_sub(c0);
-        let page_delta = page1.wrapping_sub(page0);
-        // Allow tick-snapshot lag (up to 2 ticks) plus scheduling noise.
-        let lag = counter_hz / 10; // ~100ms worth
-        check(page_delta + lag >= tsc_delta && page_delta <= tsc_delta + lag,
-              "clock_counter_tracks_tsc");
+    check(arch_counter().wrapping_sub(c0) > 0, "boot_counter_advances");
+    check(arch_now_ns() > n0, "boot_time_advances");
+    // The old shared clock page must no longer be mapped by the kernel: the
+    // legacy CLOCK_VA is unmapped, so the kernel leaves it for user mappings.
+    // (Verified by the absence of the mapping in a fresh VSpace: Page_Map of a
+    // frame at that VA succeeds and reads back the frame's contents.)
+    let legacy_va = arch::CLOCK_VA;
+    let f = make_frame();
+    check(!is_err(f), "boot_legacy_clock_frame");
+    let r = map_frame(SELF_VSPACE, f, legacy_va, R_READWRITE, 0);
+    check(r == 0, "boot_legacy_clock_va_free");
+    if r == 0 {
+        let p = legacy_va as *mut u64;
+        core::ptr::write_volatile(p, 0x1234_5678_9abc_def0);
+        check(core::ptr::read_volatile(p) == 0x1234_5678_9abc_def0, "boot_legacy_clock_va_rw");
     }
 }

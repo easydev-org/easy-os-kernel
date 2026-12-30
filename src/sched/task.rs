@@ -154,7 +154,6 @@ pub fn create_task_in_space(parent: usize, root: u64, entry: u64, stack_top: u64
     let _ = parent;
     t.pref_cpu = crate::smp::this_cpu() as u8;
     let _ = create_task_cspace(tid);
-    crate::clock::map_into(root);
     let ipc_va = ipc_buffer_va_for(tid);
     t.ipcbuf_phys = alloc_ipc_buffer_at(root, ipc_va);
     t.ipcbuf_va = if t.ipcbuf_phys != 0 { ipc_va } else { 0 };

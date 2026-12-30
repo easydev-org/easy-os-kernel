@@ -236,9 +236,18 @@ pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
         crate::sched::finish_user_trap();
     }
     if from_user {
-        let w = trapwords(f);
-        // save_current_user_context also captures the GP context registers.
-        crate::sched::save_current_user_context(&w);
+        // Exception vectors that go through deliver_user_fault copy the
+        // register frame into the Task there; only the GP context (FS/GS base)
+        // needs capturing here. Other user entries (interrupts) save the full
+        // context now because they may reschedule without a fault path.
+        let fault_vector = matches!(f.vector, 0 | 6 | 13 | 14 | 16 | 19);
+        if fault_vector {
+            let tid = crate::sched::cur_tid();
+            crate::sched::save_current_user_gp_state(tid);
+        } else {
+            let w = trapwords(f);
+            crate::sched::save_current_user_context(&w);
+        }
     }
     isr_dispatch_inner(f);
     if from_user {

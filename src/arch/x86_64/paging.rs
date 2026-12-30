@@ -992,7 +992,6 @@ pub fn cr3_value(pml4: u64, pcid: u16) -> u64 {
 /// PageTable pages are skipped (owned by their PageTable objects).
 pub fn free_user_space(pml4: u64) {
     if pml4 == 0 { return; }
-    let skip_frame = crate::clock::phys();
     // Fast path for an empty VSpace (only the shared kernel PML4[0]): do not
     // build the ownership snapshots (allocates + walks the Frame registry and
     // PageTable registry) when there are no user mappings at all. seL4
@@ -1047,8 +1046,7 @@ pub fn free_user_space(pml4: u64) {
                         let is_mmio = frame >= crate::platform::MMIO_BASE
                             && frame < crate::platform::MMIO_BASE
                                 + crate::platform::MMIO_SLOTS * crate::platform::MMIO_STRIDE;
-                        if frame != skip_frame
-                            && !is_mmio
+                        if !is_mmio
                             && !pmm::in_boot_untyped(frame)
                             && !owned.contains(frame)
                         {

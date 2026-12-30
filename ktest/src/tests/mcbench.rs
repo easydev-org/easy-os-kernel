@@ -503,33 +503,11 @@ unsafe fn make_pinned_thread_in(entry: u64, core: u64, slot: usize,
     tcb
 }
 
-/// Calibrate the arch counter frequency against the 100 Hz clock page.
+/// Hardware counter frequency (Hz). D: read from the platform (x86_64
+/// BootInfo extra chunk X86_TSC_FREQ, aarch64 CNTFRQ_EL0, riscv64 10 MHz);
+/// the old clock-page calibration loop is gone with the kernel clock page.
 unsafe fn calibrate_hz() -> u64 {
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        // TCG guests may not deliver the 100 Hz clock tick reliably before
-        // interrupts are enabled for the root task; the misc/opbench rows use
-        // the arch counter directly and do not need this calibration.
-        return 0;
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-    let clock = arch::CLOCK_VA as *const u64;
-    let ticks = |p: *const u64| core::ptr::read_volatile(p.add(1));
-    let hz = core::ptr::read_volatile(clock.add(2));
-    let hz = if hz != 0 { hz } else { 100 };
-    let t0 = ticks(clock);
-    let c0 = arch_counter();
-    let mut t1 = t0;
-    while t1.wrapping_sub(t0) < hz / 10 { // ~100 ms
-        t1 = ticks(clock);
-        core::hint::spin_loop();
-    }
-    let c1 = arch_counter();
-    let dt = t1.wrapping_sub(t0);
-    if dt == 0 { return 0; }
-    (c1.wrapping_sub(c0)).saturating_mul(hz) / dt
-    }
+    arch_counter_hz()
 }
 
 pub(crate) unsafe fn run() {
@@ -770,8 +748,8 @@ pub(crate) unsafe fn run() {
             MCB_S_NOP_SUM = 0;
             // The client runs in its own VSpace: build one and map the image
             // frames (BootInfo userImageFrames, one Frame cap per page) at the
-            // same VAs they occupy in the root task, plus the shared clock
-            // page. The server stays in SELF_VSPACE.
+            // same VAs they occupy in the root task. The server stays in
+            // SELF_VSPACE.
             let vs_cli = make_vspace();
             let mut vs_ok = !is_err(vs_cli);
 
@@ -792,14 +770,8 @@ pub(crate) unsafe fn run() {
                     let r = map_frame(vs_cli, f, img_base + p * 0x1000, R_READWRITE, 0);
                     if r != 0 { vs_ok = false; break; }
                 }
-                // Clock page (read-only) at CLOCK_VA, like every VSpace.
-                if vs_ok {
-                    let clock_f = make_frame();
-                    if !is_err(clock_f) {
-                        let r = map_frame(vs_cli, clock_f, arch::CLOCK_VA, R_READ, 0);
-                        if r != 0 { vs_ok = false; }
-                    } else { vs_ok = false; }
-                }
+                // D: no clock page is mapped into the client VSpace (time is
+                // read directly from the hardware counter, no kernel page).
             }
             if vs_ok {
                 // Server in the monitor VSpace, client in its own VSpace.
@@ -1332,6 +1304,9 @@ unsafe fn mcbench_misc() {
 }
 
 
+#[cfg(target_arch = "x86_64")]
+mod aligned {
+    use super::*;
 // ===========================================================================
 // sel4bench-aligned measurements (x86_64 UP, same algorithms as sel4bench
 // scheduler / signal / fault modules, using the unified lfence/rdtscp timer).
@@ -1415,7 +1390,7 @@ unsafe fn report_aligned(name: &str, vals: &mut [u64; AL_N], ov: u64) {
 // endpoint. signaller (prio MaxPrio-2): READ_CCNT(start); Send(ntfn); wait for
 // the waiter to finish the round; res = *end - start.
 #[no_mangle]
-pub extern "C" fn mcbench_al_sig_hi_waiter(_arg: u64) -> ! {
+pub(super) extern "C" fn mcbench_al_sig_hi_waiter(_arg: u64) -> ! {
     unsafe {
         let ntfn = core::ptr::read_volatile(&raw const AL_SIG_NTFN);
         let n = core::ptr::read_volatile(&raw const AL_SIG_N);
@@ -1432,7 +1407,7 @@ pub extern "C" fn mcbench_al_sig_hi_waiter(_arg: u64) -> ! {
 }
 
 #[no_mangle]
-pub extern "C" fn mcbench_al_sig_hi_signaller(_arg: u64) -> ! {
+pub(super) extern "C" fn mcbench_al_sig_hi_signaller(_arg: u64) -> ! {
     unsafe {
         let ntfn = core::ptr::read_volatile(&raw const AL_SIG_NTFN);
         let dep = core::ptr::read_volatile(&raw const AL_SIG_DEP);
@@ -1452,7 +1427,7 @@ pub extern "C" fn mcbench_al_sig_hi_signaller(_arg: u64) -> ! {
 // waiter (prio MaxPrio-1) blocked in Wait(ntfn); signaller (prio MaxPrio):
 // READ_CCNT(start); Send(ntfn); READ_CCNT(end); res = end - start.
 #[no_mangle]
-pub extern "C" fn mcbench_al_sig_lo_waiter(_arg: u64) -> ! {
+pub(super) extern "C" fn mcbench_al_sig_lo_waiter(_arg: u64) -> ! {
     unsafe {
         let ntfn = core::ptr::read_volatile(&raw const AL_SIG_NTFN);
         let n = core::ptr::read_volatile(&raw const AL_SIG_N);
@@ -1464,7 +1439,7 @@ pub extern "C" fn mcbench_al_sig_lo_waiter(_arg: u64) -> ! {
 }
 
 #[no_mangle]
-pub extern "C" fn mcbench_al_sig_lo_signaller(_arg: u64) -> ! {
+pub(super) extern "C" fn mcbench_al_sig_lo_signaller(_arg: u64) -> ! {
     unsafe {
         let ntfn = core::ptr::read_volatile(&raw const AL_SIG_NTFN);
         let dep = core::ptr::read_volatile(&raw const AL_SIG_DEP);
@@ -1482,7 +1457,7 @@ pub extern "C" fn mcbench_al_sig_lo_signaller(_arg: u64) -> ! {
     }
 }
 
-unsafe fn mcbench_signal_aligned() {
+pub(super) unsafe fn mcbench_signal_aligned() {
     let ntfn = make_notification();
     let ack = make_endpoint();
     let dep = make_endpoint();
@@ -1536,7 +1511,7 @@ static mut AL_YIELD_RES: [u64; AL_N] = [0; AL_N];
 static mut AL_YIELD_DEP: u64 = 0;
 
 #[no_mangle]
-pub extern "C" fn mcbench_al_yielder(_arg: u64) -> ! {
+pub(super) extern "C" fn mcbench_al_yielder(_arg: u64) -> ! {
     unsafe {
         let dep = core::ptr::read_volatile(&raw const AL_YIELD_DEP);
         let n = core::ptr::read_volatile(&raw const AL_YIELD_N);
@@ -1549,7 +1524,7 @@ pub extern "C" fn mcbench_al_yielder(_arg: u64) -> ! {
     }
 }
 
-unsafe fn mcbench_yield_aligned() {
+pub(super) unsafe fn mcbench_yield_aligned() {
     let dep = make_endpoint();
     if is_err(dep) { return; }
     AL_YIELD_DEP = dep;
@@ -1593,7 +1568,7 @@ core::arch::global_asm!(
 extern "C" { fn al_ud2_stub(); }
 
 #[no_mangle]
-pub extern "C" fn mcbench_al_fault_handler(_arg: u64) -> ! {
+pub(super) extern "C" fn mcbench_al_fault_handler(_arg: u64) -> ! {
     unsafe {
         let ep = core::ptr::read_volatile(&raw const AL_FLT_EP);
         let rep = core::ptr::read_volatile(&raw const AL_FLT_REP);
@@ -1610,7 +1585,7 @@ pub extern "C" fn mcbench_al_fault_handler(_arg: u64) -> ! {
 }
 
 #[no_mangle]
-pub extern "C" fn mcbench_al_faulter(_arg: u64) -> ! {
+pub(super) extern "C" fn mcbench_al_faulter(_arg: u64) -> ! {
     unsafe {
         let n = core::ptr::read_volatile(&raw const AL_FLT_N);
         let dep = core::ptr::read_volatile(&raw const AL_FLT_DEP);
@@ -1626,6 +1601,12 @@ pub extern "C" fn mcbench_al_faulter(_arg: u64) -> ! {
         let _ = syscall_raw(SYS_SEND, dep, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
         loop { core::hint::spin_loop(); }
     }
+}
+
+pub(super) unsafe fn run() {
+    mcbench_signal_aligned();
+    mcbench_yield_aligned();
+    mcbench_fault_aligned();
 }
 
 unsafe fn mcbench_fault_aligned() {
@@ -1661,11 +1642,10 @@ unsafe fn mcbench_fault_aligned() {
     let _ = cap_delete(fep); let _ = cap_delete(rep); let _ = cap_delete(dep);
 }
 
+
+}
+
 unsafe fn mcbench_aligned() {
     #[cfg(target_arch = "x86_64")]
-    {
-        mcbench_signal_aligned();
-        mcbench_yield_aligned();
-        mcbench_fault_aligned();
-    }
+    { aligned::run(); }
 }

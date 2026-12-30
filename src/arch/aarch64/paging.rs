@@ -542,7 +542,6 @@ pub fn pt_table_at(root: u64, level: u64, vaddr: u64) -> Option<u64> {
 /// kernel (not untyped-backed PageTable objects) are released.
 pub fn free_user_space(pml4: u64) {
     if pml4 == 0 { return; }
-    let clock_frame = crate::clock::phys();
     // Fast path for an empty VSpace: skip the ownership snapshots when no
     // user mappings exist (only the shared kernel entry at L0[0]).
     unsafe {
@@ -589,7 +588,7 @@ pub fn free_user_space(pml4: u64) {
                         let e3 = read_entry(l3, i3);
                         if e3 & D_VALID == 0 { continue; }
                         let fr = e3 & 0x0000_FFFF_FFFF_F000;
-                        if i0 != 0 && fr != clock_frame && !crate::pmm::in_boot_untyped(fr) && !owned.contains(fr) {
+                        if i0 != 0 && !crate::pmm::in_boot_untyped(fr) && !owned.contains(fr) {
                             batch[nb] = fr; nb += 1;
                             if nb == batch.len() { flush(&mut batch, &mut nb); }
                         }
