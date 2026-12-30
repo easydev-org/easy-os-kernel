@@ -100,9 +100,15 @@ Notes:
   fastpath + scheduler wakeup cost.
 - Real remaining x86 gaps: `seL4_ReplyRecv` (+11%), diff-vspace Call/ReplyRecv
   (+56%/+83%) and `fault round trip` (+6%).
-- The sel4bench IPC rows are a full Call+ReplyRecv round trip (client Call
-  start..end, server ReplyRecv start..end); the easyos `call_rt`/`rr_rt` rows
-  are the same two timings from the mcbench pair.
+- The easyos `call_rt`/`rr_rt` rows are full round trips (client Call
+  start..end / server ReplyRecv start..end) with the same NOP wrapper
+  subtracted from both. sel4bench's IPC rows instead subtract different NOP
+  overheads for the Call row (`CALL_OVERHEAD`) and the ReplyRecv row
+  (`REPLY_RECV_OVERHEAD`) and take the cross-thread end-start span; this
+  asymmetry is why sel4bench reports ReplyRecv 570 < Call 672 while easyos
+  reports both ~635-640. A fully identical cross-thread IPC metric is the
+  remaining alignment item; until then treat the easyos IPC rows as an
+  upper bound and the ReplyRecv gap as unresolved.
 - sel4bench Sync is a userspace library benchmark (bin_sem/cv over
   notifications); easyos has no microkernel counterpart.
 
