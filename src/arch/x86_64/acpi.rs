@@ -136,10 +136,10 @@ pub fn reserve_tables(rsdp: u64) {
     }
     // Also cover the RSDP page and a guard page span (tables often share pages).
     let rs = rsdp & !0xfff;
-    crate::pmm::reserve_platform_range(rs, 0x1000);
+    crate::pmm::reserve_range(rs, 0x1000);
     // Round the end UP so the last table's bytes are covered.
     let hi = (hi + 0xfff) & !0xfff;
-    crate::pmm::reserve_platform_range(lo, hi.saturating_sub(lo));
+    crate::pmm::reserve_range(lo, hi.saturating_sub(lo));
     crate::serial::write_str("[mk]   ACPI tables reserved [");
     crate::serial::write_hex(lo);
     crate::serial::write_str(", ");

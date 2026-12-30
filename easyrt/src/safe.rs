@@ -1880,37 +1880,44 @@ impl<'a> ProcessBuilder<'a> {
         // slots 1 TCB, 2 root CNode, 3 VSpace, 10 IPC buffer, plus the
         // caller's grants): children reference their own kernel objects by
         // these slots (SELF_TCB/SELF_CNODE/SELF_VSPACE/SELF_IPCBUFFER).
+        //
+        // The freshly retyped child CNode cap is unguarded (radix 8, guard 0),
+        // so resolving a slot into it needs the guarded view (guard_size =
+        // 64 - radix; minted once and reused for every CNode_Copy/Mint and the
+        // TCB_Configure below). Invoking the raw cap at depth 64 fails with
+        // depth mismatch (FailedLookup) — that broke ProcessBuilder::build.
         let root_cnode = CNode::root_borrowed();
+        let view = cnode.mint_view(Rights::ALL, cnode.root_guard_data())?;
         unsafe {
             // 1 = child TCB.
-            cnode_copy(1, cnode.raw_depth(), root_cnode.raw(), tcb.slot(),
-                       ROOT_DEPTH as u64, Rights::ALL.word(), cnode.raw())?;
+            cnode_copy(1, ROOT_DEPTH as u64, root_cnode.raw(), tcb.slot(),
+                       ROOT_DEPTH as u64, Rights::ALL.word(), view.raw())?;
             // 2 = child's own root CNode.
-            cnode_copy(2, cnode.raw_depth(), root_cnode.raw(), cnode.slot(),
-                       ROOT_DEPTH as u64, Rights::ALL.word(), cnode.raw())?;
+            cnode_copy(2, ROOT_DEPTH as u64, root_cnode.raw(), cnode.slot(),
+                       ROOT_DEPTH as u64, Rights::ALL.word(), view.raw())?;
             // 3 = child VSpace (or the caller's root VSpace).
             let vs_slot = match self.vspace {
                 Some(v) => v.slot(),
                 None => SELF_VSPACE,
             };
-            cnode_copy(3, cnode.raw_depth(), root_cnode.raw(), vs_slot,
-                       ROOT_DEPTH as u64, Rights::ALL.word(), cnode.raw())?;
+            cnode_copy(3, ROOT_DEPTH as u64, root_cnode.raw(), vs_slot,
+                       ROOT_DEPTH as u64, Rights::ALL.word(), view.raw())?;
             // 10 = IPC buffer Frame.
-            cnode_copy(10, cnode.raw_depth(), root_cnode.raw(), ipc_map.frame_cap().slot(),
-                       ROOT_DEPTH as u64, Rights::ALL.word(), cnode.raw())?;
+            cnode_copy(10, ROOT_DEPTH as u64, root_cnode.raw(), ipc_map.frame_cap().slot(),
+                       ROOT_DEPTH as u64, Rights::ALL.word(), view.raw())?;
         }
         for k in 0..self.ngrants {
             let (cslot, src, rights) = self.grants[k];
             let badge = self.gbadge[k];
             if badge != 0 {
                 unsafe {
-                    cnode_mint(cslot, cnode.raw_depth(), root_cnode.raw(), src,
-                               ROOT_DEPTH as u64, rights.word(), badge, cnode.raw())?;
+                    cnode_mint(cslot, ROOT_DEPTH as u64, root_cnode.raw(), src,
+                               ROOT_DEPTH as u64, rights.word(), badge, view.raw())?;
                 }
             } else {
                 unsafe {
-                    cnode_copy(cslot, cnode.raw_depth(), root_cnode.raw(), src,
-                               ROOT_DEPTH as u64, rights.word(), cnode.raw())?;
+                    cnode_copy(cslot, ROOT_DEPTH as u64, root_cnode.raw(), src,
+                               ROOT_DEPTH as u64, rights.word(), view.raw())?;
                 }
             }
         }
@@ -1963,10 +1970,9 @@ impl<'a> ProcessBuilder<'a> {
             }
         }
 
-        // Configure the TCB with a guarded view of the child CNode (seL4 root
+        // Configure the TCB with the guarded view of the child CNode (seL4 root
         // CNode caps carry guard_size = wordBits - radix so full-depth CPtrs
         // resolve directly into the child's slots).
-        let view = cnode.mint_view(Rights::ALL, cnode.root_guard_data())?;
         match vspace_ref {
             Some(vs) => tcb.configure(&view, 0, vs, ipc_va, ipc_frame_cap(&ipc_map))?,
             None => {

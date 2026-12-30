@@ -238,42 +238,6 @@ fn bit_clear(f: usize) {
 
 /// Mark all frames used, then free the RAM regions that lie at or above
 /// `reserved_end` (the end of the kernel image + reserved bitmap area).
-/// Physical intervals reserved out of the PMM free list (e.g. ACPI tables at
-/// the top of RAM on QEMU microvm, which the firmware places inside the last
-/// RAM region). Recorded before `init()` scans RAM; frames in these ranges are
-/// never handed out and never become boot untypeds.
-static RESERVED_RANGES: SyncCell<[(u64, u64); 8]> = SyncCell::new([(0, 0); 8]);
-static RESERVED_N: AtomicU64 = AtomicU64::new(0);
-
-/// Record `[addr, addr+len)` (page rounded) as kernel-reserved ACPI/platform
-/// memory. Must be called before `pmm::init`.
-pub fn reserve_platform_range(addr: u64, len: u64) {
-    if len == 0 { return; }
-    let start = addr & !(FRAME_SIZE as u64 - 1);
-    let end = (addr + len + FRAME_SIZE as u64 - 1) & !(FRAME_SIZE as u64 - 1);
-    let n = RESERVED_N.load(Ordering::Relaxed) as usize;
-    unsafe {
-        if n < 8 {
-            (*RESERVED_RANGES.get())[n] = (start, end);
-            RESERVED_N.store((n + 1) as u64, Ordering::Relaxed);
-        }
-    }
-}
-
-#[inline]
-fn is_reserved(addr: u64, len: u64) -> bool {
-    let n = RESERVED_N.load(Ordering::Relaxed) as usize;
-    let start = addr & !(FRAME_SIZE as u64 - 1);
-    let end = (addr + len + FRAME_SIZE as u64 - 1) & !(FRAME_SIZE as u64 - 1);
-    unsafe {
-        for i in 0..n {
-            let (a, b) = (*RESERVED_RANGES.get())[i];
-            if start < b && end > a { return true; }
-        }
-    }
-    false
-}
-
 pub fn init(start_info: u64) {
     // Pass 1: find the highest physical byte of RAM to size the bitmap.
     let mut max_addr: u64 = 0;
@@ -328,8 +292,6 @@ pub fn init(start_info: u64) {
         }
         for f in first..last {
             if bit_get(f) {
-                let fa = (f as u64) * FRAME_SIZE as u64;
-                if is_reserved(fa, FRAME_SIZE as u64) { continue; }
                 bit_clear(f);
                 unsafe {
                     let bm = &mut *BITMAP.get();
