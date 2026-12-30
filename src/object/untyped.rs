@@ -123,9 +123,11 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                     let sz = if new_type == OT_X64_HUGE_PAGE { FRAME_SIZE_HUGE }
                              else if new_type == OT_X86_LARGE_PAGE { FRAME_SIZE_LARGE }
                              else { FRAME_SIZE_SMALL };
-                    if !crate::object::frame_register(base, sz, device, false) { return None; }
-                    let id = base;
-                    return Some((id, ObjKind::Frame(id)));
+                    // seL4: a Frame object is the physical page itself; no
+                    // object state is created and nothing is registered. The
+                    // capability carries base/size/isDevice.
+                    let _ = sz;
+                    return Some((base, ObjKind::Frame(base)));
                 }
                 OT_X86_VCPU => {
                     // seL4 Arch_createObject(seL4_X86_VCPUObject): the VCPU
@@ -189,9 +191,10 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                     let sz = if new_type == OT_ARM_HUGE_PAGE { FRAME_SIZE_HUGE }
                              else if new_type == OT_ARM_LARGE_PAGE { FRAME_SIZE_LARGE }
                              else { FRAME_SIZE_SMALL };
-                    if !crate::object::frame_register(base, sz, device, false) { return None; }
-                    let id = base;
-                    return Some((id, ObjKind::Frame(id)));
+                    // seL4: a Frame object is the physical page itself; no
+                    // object state is created and nothing is registered.
+                    let _ = sz;
+                    return Some((base, ObjKind::Frame(base)));
                 }
                 OT_ARM_VCPU => {
                     // seL4 Arch_createObject(seL4_ARM_VCPUObject): the VCPU state
@@ -214,9 +217,10 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                     let sz = if new_type == OT_RISCV_GIGA_PAGE { FRAME_SIZE_HUGE }
                              else if new_type == OT_RISCV_MEGA_PAGE { FRAME_SIZE_LARGE }
                              else { FRAME_SIZE_SMALL };
-                    if !crate::object::frame_register(base, sz, device, false) { return None; }
-                    let id = base;
-                    return Some((id, ObjKind::Frame(id)));
+                    // seL4: a Frame object is the physical page itself; no
+                    // object state is created and nothing is registered.
+                    let _ = sz;
+                    return Some((base, ObjKind::Frame(base)));
                 }
                 OT_RISCV_PAGE_TABLE => {
                     if user_size == 0 {
@@ -420,22 +424,6 @@ pub fn frame_cap_size_index(new_type: u64) -> u8 {
     { if new_type == OT_RISCV_GIGA_PAGE { return 2; } if new_type == OT_RISCV_MEGA_PAGE { return 1; } }
     let _ = new_type;
     0
-}
-
-pub fn frame_size(id: u64) -> u64 {
-    match crate::object::frame_lookup(id) {
-        Some((_, sz, _)) if sz != 0 => sz,
-        _ => FRAME_SIZE_SMALL,
-    }
-}
-
-pub fn frame_info(id: u64) -> Option<u64> {
-    crate::object::frame_lookup(id).map(|(base, _, _)| base)
-}
-
-/// True when the Frame was retyped from a device untyped (MMIO).
-pub fn frame_is_device(id: u64) -> bool {
-    crate::object::frame_lookup(id).map(|(_, _, d)| d).unwrap_or(false)
 }
 
 #[allow(dead_code)]

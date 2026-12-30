@@ -419,10 +419,8 @@ pub fn ensure_task_for_tcb(tcb_id: u64) -> Option<usize> {
     t.ipcbuf_cap = b_cap;
     let buf_va = crate::object::tcb_ipcbuf_va(tcb_id);
     t.ipcbuf_va = buf_va;
-    if let ObjKind::Frame(fid) = b_cap.kind() {
-        if let Some(phys) = crate::object::frame_info(fid) {
-            t.ipcbuf_phys = phys + (buf_va & 0xfff);
-        }
+    if let ObjKind::Frame(_) = b_cap.kind() {
+        t.ipcbuf_phys = b_cap.frame_base() + (buf_va & 0xfff);
     }
     t.regs = crate::object::tcb_regs(tcb_id);
     t.tls_base = crate::object::tcb_tls_base(tcb_id);

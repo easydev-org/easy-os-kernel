@@ -558,17 +558,9 @@ pub fn free_user_space(pml4: u64) {
             return;
         }
     }
-    // Issue #39: ownership snapshots built once per teardown + batched frees.
-    let owned = crate::object::OwnedFrameIndex::build();
+    // seL4 deleteASID: only kernel/VSpace-owned page tables are freed here;
+    // mapped leaf frames belong to their Frame capabilities.
     let untyped_pt = crate::object::UntypedPageIndex::build();
-    let mut batch = [0u64; 256];
-    let mut nb = 0usize;
-    let mut flush = |batch: &mut [u64; 256], nb: &mut usize| {
-        if *nb > 0 {
-            crate::pmm::free_frame_batch(&batch[..*nb]);
-            *nb = 0;
-        }
-    };
     unsafe {
         for i0 in 0..256usize {
             let e0 = read_entry(pml4, i0);
@@ -584,15 +576,6 @@ pub fn free_user_space(pml4: u64) {
                     if e2 & D_VALID == 0 { continue; }
                     if (e2 & D_TABLE) != D_TABLE { continue; }
                     let l3 = e2 & 0x0000_FFFF_FFFF_F000;
-                    for i3 in 0..512usize {
-                        let e3 = read_entry(l3, i3);
-                        if e3 & D_VALID == 0 { continue; }
-                        let fr = e3 & 0x0000_FFFF_FFFF_F000;
-                        if i0 != 0 && !crate::pmm::in_boot_untyped(fr) && !owned.contains(fr) {
-                            batch[nb] = fr; nb += 1;
-                            if nb == batch.len() { flush(&mut batch, &mut nb); }
-                        }
-                    }
                     if i0 != 0 && !untyped_pt.contains(l3) && !crate::pmm::in_boot_untyped(l3) {
                         crate::object::forget_pagetable_page(l3);
                         crate::pmm::free_meta_or_frame(l3);
@@ -608,7 +591,6 @@ pub fn free_user_space(pml4: u64) {
                 crate::pmm::free_meta_or_frame(l1);
             }
         }
-        flush(&mut batch, &mut nb);
         if !untyped_pt.contains(pml4) && !crate::pmm::in_boot_untyped(pml4) {
             crate::object::forget_pagetable_page(pml4);
             crate::pmm::free_meta_or_frame(pml4);

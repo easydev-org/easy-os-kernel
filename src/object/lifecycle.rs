@@ -118,15 +118,10 @@ pub fn revoke_and_finalise(tid: usize, root: crate::cspace::SlotRef) -> usize {
 /// such sweep (the MDB owns revocation).
 pub fn destroy_leaf_final(id: u64) -> usize {
     let _bkl = crate::sync::BKL.lock();
-    if let Some((size, device, freeable)) = crate::object::frame_unregister(id) {
-        let pages = core::cmp::max(1, (size / pmm::FRAME_SIZE as u64) as usize);
-        if freeable && !device {
-            for p in 0..pages {
-                pmm::free_frame(id + (p * pmm::FRAME_SIZE) as u64);
-            }
-        }
-        return 0;
-    }
+    // seL4 finaliseCap(frame): the Frame has no object state; nothing to tear
+    // down except returning a kernel-owned PMM frame (e.g. bootinfo/ipcbuf
+    // frames the kernel allocated itself). Guest frames live in an untyped.
+    destroy_frame_final_locked(id);
     if let Some((_level, borrowed, freeable)) = crate::object::pagetable_unregister(id) {
         if !borrowed && freeable { pmm::free_meta_or_frame(id); }
         return 0;
@@ -142,15 +137,21 @@ pub fn destroy_leaf_final(id: u64) -> usize {
 #[inline]
 pub fn destroy_frame_final(id: u64) -> usize {
     let _bkl = crate::sync::BKL.lock();
-    if let Some((size, device, freeable)) = crate::object::frame_unregister(id) {
+    destroy_frame_final_locked(id);
+    0
+}
+
+/// Lock held: return a kernel-owned RAM frame (bootinfo / ipcbuf / extra
+/// bootinfo pages, i.e. what `create_frame_at(.., pmm_owned=true)` recorded)
+/// to the PMM. Guest frames carved from an untyped are not in this list and
+/// need no teardown (seL4: Frame object == the physical page itself).
+fn destroy_frame_final_locked(id: u64) {
+    if let Some(size) = crate::object::kernel_frame_unregister(id) {
         let pages = core::cmp::max(1, (size / pmm::FRAME_SIZE as u64) as usize);
-        if freeable && !device {
-            for p in 0..pages {
-                pmm::free_frame(id + (p * pmm::FRAME_SIZE) as u64);
-            }
+        for p in 0..pages {
+            pmm::free_frame(id + (p * pmm::FRAME_SIZE) as u64);
         }
     }
-    0
 }
 
 /// seL4 Arch_finaliseCap(page table) object teardown.
@@ -207,14 +208,7 @@ pub fn destroy_by_kind(id: u64, kind: crate::cap::ObjKind) -> usize {
     match kind {
         ObjKind::Frame(_) => {
             let _bkl = crate::sync::BKL.lock();
-            if let Some((size, device, freeable)) = crate::object::frame_unregister(id) {
-                let pages = core::cmp::max(1, (size / pmm::FRAME_SIZE as u64) as usize);
-                if freeable && !device {
-                    for p in 0..pages {
-                        pmm::free_frame(id + (p * pmm::FRAME_SIZE) as u64);
-                    }
-                }
-            }
+            destroy_frame_final_locked(id);
             0
         }
         ObjKind::PageTable(_) => {
@@ -354,13 +348,11 @@ fn destroy_entry_obj(i: usize, ty: ObjType) -> usize {
 fn destroy_registry(id: u64) -> usize {
     // Frame / PageTable / CNode are the common untyped-carved objects; probe
     // them first (their registries are the hot ones).
-    if let Some((size, device, freeable)) = crate::object::frame_unregister(id) {
-        let pages = core::cmp::max(1, (size / pmm::FRAME_SIZE as u64) as usize);
-        if freeable && !device {
-            for p in 0..pages {
-                pmm::free_frame(id + (p * pmm::FRAME_SIZE) as u64);
-            }
-        }
+    // seL4 finaliseCap(frame): no object state; only kernel-owned PMM frames
+    // (bootinfo/ipcbuf/extra bootinfo) are returned to the PMM. Guest frames
+    // carved from an untyped are not kernel frames and must NOT be freed here.
+    if crate::object::is_kernel_frame(id) {
+        destroy_frame_final_locked(id);
         return 0;
     }
     if let Some((_level, borrowed, freeable)) = crate::object::pagetable_unregister(id) {

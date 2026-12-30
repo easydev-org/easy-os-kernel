@@ -263,197 +263,56 @@ pub(crate) const DEAD: Entry = Entry {
 // `resetUntypedCap`). Boot RAM untyped ranges are kept only in `pmm` for the
 // PMM's "never return untyped memory to the free pool" guard.
 
-// ---- Kernel-global Frame table (seL4: a Frame object is the physical page
-// itself; its id is the page base address and its size/device flag live in
-// the frame capability. The kernel keeps the live-frame registry keyed by
-// base for ownership checks and teardown, not an Entry-pool record) ----
+// ---- Kernel-owned RAM frames (seL4: a Frame object is the physical page
+// itself — no object state, no global registry. Its base/size/device flag live
+// in the Frame capability (capFBasePtr / capFSize / capFIsDevice) and every
+// invocation reads them from the cap. easyos only keeps a tiny list of RAM
+// frames the *kernel itself* allocated from the PMM (bootinfo, root IPC buffer,
+// extra bootinfo pages, kernel-created frames) so finalisation can return them
+// to the PMM; frames carved from a user untyped are not tracked at all. ----
 
 #[derive(Clone, Copy)]
-struct FrameReg {
+struct KernelFrame {
     base: u64,
     size: u64,
-    device: bool,
-    /// True when the page came from the PMM (kernel-created Frame) and is
-    /// returned to the PMM on destroy; untyped/boot-image frames are not.
-    freeable: bool,
 }
 
-static FRAMES: SyncCell<Option<alloc::vec::Vec<FrameReg>>> = SyncCell::new(None);
-/// Open-addressing index from physical page number to FrameReg index.
-/// Kept as (pfn, idx) pairs so neither field is width-limited (seL4 has no
-/// registry at all: a Frame capability carries its base pointer directly;
-/// this is only an internal acceleration index — issue #43 showed a narrowed
-/// packed encoding broke lookups at >= 65534 live Frames).
-static FRAME_MAP: SyncCell<Option<alloc::vec::Vec<(u64, u64)>>> = SyncCell::new(None);
-static FRAME_MAP_USED: SyncCell<usize> = SyncCell::new(0);
+static KERNEL_FRAMES: SyncCell<Option<alloc::vec::Vec<KernelFrame>>> = SyncCell::new(None);
 
-fn frames() -> &'static mut alloc::vec::Vec<FrameReg> {
+fn kernel_frames() -> &'static mut alloc::vec::Vec<KernelFrame> {
     unsafe {
-        if (*FRAMES.get()).is_none() { *FRAMES.get() = Some(alloc::vec::Vec::new()); }
-        (*FRAMES.get()).as_mut().unwrap()
-    }
-}
-fn frame_map() -> &'static mut alloc::vec::Vec<(u64, u64)> {
-    unsafe {
-        if (*FRAME_MAP.get()).is_none() { *FRAME_MAP.get() = Some(alloc::vec::Vec::new()); }
-        (*FRAME_MAP.get()).as_mut().unwrap()
-    }
-}
-#[inline]
-fn pfn_hash(pfn: u64, cap: usize) -> usize {
-    ((pfn.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) as usize & (cap - 1)
-}
-fn frame_map_grow() -> bool {
-    let m = frame_map();
-    let new_cap = if m.is_empty() { 256 } else { m.len() * 2 };
-    let mut new: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
-    if new.try_reserve_exact(new_cap).is_err() { return false; }
-    new.resize(new_cap, (0, 0));
-    for &e in m.iter() {
-        if e.1 <= 1 { continue; }
-        let mut h = pfn_hash(e.0, new_cap);
-        while new[h].1 > 1 { h = (h + 1) & (new_cap - 1); }
-        new[h] = e;
-    }
-    *m = new;
-    true
-}
-// Hash entries: val 0 = never used, 1 = tombstone, >= 2 = idx + 2.
-fn frame_map_put(base: u64, idx: usize) -> bool {
-    let pfn = base >> 12;
-    let used = unsafe { *FRAME_MAP_USED.get() };
-    let m = frame_map();
-    if m.is_empty() || (used + 1) * 2 >= m.len() {
-        if !frame_map_grow() { return false; }
-    }
-    let m = frame_map();
-    let cap = m.len();
-    let entry = (pfn, (idx as u64) + 2);
-    let mut h = pfn_hash(pfn, cap);
-    let mut first_tomb: Option<usize> = None;
-    loop {
-        let e = m[h];
-        if e.1 == 0 {
-            let slot = first_tomb.unwrap_or(h);
-            m[slot] = entry;
-            unsafe { *FRAME_MAP_USED.get() += 1; }
-            return true;
-        }
-        if e.1 == 1 {
-            if first_tomb.is_none() { first_tomb = Some(h); }
-        } else if e.0 == pfn {
-            m[h] = entry;
-            return true;
-        }
-        h = (h + 1) & (cap - 1);
-    }
-}
-fn frame_map_get(base: u64) -> Option<usize> {
-    let m = frame_map();
-    if m.is_empty() { return None; }
-    let pfn = base >> 12;
-    let cap = m.len();
-    let mut h = pfn_hash(pfn, cap);
-    loop {
-        let e = m[h];
-        if e.1 == 0 { return None; }
-        if e.1 > 1 && e.0 == pfn {
-            let i = (e.1 as usize).checked_sub(2)?;
-            if i < frames().len() && (frames()[i].base >> 12) == pfn { return Some(i); }
-            return None;
-        }
-        h = (h + 1) & (cap - 1);
-    }
-}
-fn frame_map_del(base: u64) {
-    let m = frame_map();
-    if m.is_empty() { return; }
-    let pfn = base >> 12;
-    let cap = m.len();
-    let mut h = pfn_hash(pfn, cap);
-    loop {
-        let e = m[h];
-        if e.1 == 0 { return; }
-        if e.1 > 1 && e.0 == pfn {
-            m[h].1 = 1;
-            unsafe { if *FRAME_MAP_USED.get() > 0 { *FRAME_MAP_USED.get() -= 1; } }
-            return;
-        }
-        h = (h + 1) & (cap - 1);
+        if (*KERNEL_FRAMES.get()).is_none() { *KERNEL_FRAMES.get() = Some(alloc::vec::Vec::new()); }
+        (*KERNEL_FRAMES.get()).as_mut().unwrap()
     }
 }
 
-/// Register a Frame object at physical base `base` with `size`/`device`.
-/// Overwrites an existing entry at the same base (a revoked frame region may
-/// be retyped with a different size).
-//
-// NOTE (seL4 semantics): seL4 keeps NO global frame registry — a Frame
-// capability carries its base pointer (capFBasePtr) and size directly, and
-// `Page_Map`/`Page_GetAddress`/`finaliseCap` read them from the cap
-// (ref/sel4 src/arch/x86/64/object/objecttype.c). This table is purely an
-// internal acceleration index over the physical addresses that currently have
-// a live Frame object (used for lookup-by-physical-address paths such as
-// frame_for_phys and device-frame classification); it must never change the
-// externally observable seL4 semantics. Issue #43 (a packed 16-bit index
-// overflowing at 65534 live Frames) was a bug in this internal index, not a
-// seL4 semantic deviation.
-pub fn frame_register(base: u64, size: u64, device: bool, freeable: bool) -> bool {
+/// Record a kernel-allocated RAM frame (from the PMM, not from an untyped)
+/// so its finalisation returns the page to the PMM. Guest frames retyped from
+/// an untyped are never registered here.
+pub fn kernel_frame_register(base: u64, size: u64) -> bool {
     if base == 0 || size == 0 { return false; }
-    let v = frames();
-    if let Some(i) = frame_map_get(base) {
-        let r = &mut v[i];
-        r.size = size; r.device = device; r.freeable = freeable;
-        return true;
+    let v = kernel_frames();
+    for r in v.iter_mut() {
+        if r.base == base { r.size = size; return true; }
     }
     if v.try_reserve(1).is_err() { return false; }
-    let idx = v.len();
-    v.push(FrameReg { base, size, device, freeable });
-    if !frame_map_put(base, idx) {
-        v.pop();
-        return false;
-    }
+    v.push(KernelFrame { base, size });
     true
 }
 
-/// Remove a Frame object from the global table (teardown).
-pub fn frame_unregister(base: u64) -> Option<(u64, bool, bool)> {
-    if let Some(i) = frame_map_get(base) {
-        frame_map_del(base);
-        let v = frames();
-        let r = v.swap_remove(i);
-        // Fix the index of the swapped-in tail entry in the hash map.
-        if i < v.len() {
-            let moved = v[i].base;
-            let _ = frame_map_put(moved, i);
-        }
-        return Some((r.size, r.device, r.freeable));
+/// Remove a kernel-allocated RAM frame from the bookkeeping list; returns its
+/// size when this was a kernel-owned frame (the caller returns it to the PMM).
+pub fn kernel_frame_unregister(base: u64) -> Option<u64> {
+    let v = kernel_frames();
+    if let Some(pos) = v.iter().position(|r| r.base == base) {
+        return Some(v.swap_remove(pos).size);
     }
     None
 }
 
-/// `(base, size, device)` of the live Frame object at `base`.
-#[inline]
-pub fn frame_lookup(base: u64) -> Option<(u64, u64, bool)> {
-    let i = frame_map_get(base)?;
-    let r = frames()[i];
-    Some((r.base, r.size, r.device))
-}
-
-/// `(base, size)` of the live Frame whose physical range contains `phys`.
-pub fn frame_lookup_phys(phys: u64) -> Option<(u64, u64)> {
-    let f = phys & !0xfff;
-    let v = frames();
-    for r in v.iter() {
-        let b = r.base & !0xfff;
-        if f >= b && f < b.saturating_add(r.size) { return Some((r.base, r.size)); }
-    }
-    None
-}
-
-/// Iterate every live Frame `(base, size, device)`.
-pub fn frame_for_each(mut f: impl FnMut(u64, u64, bool)) {
-    let v = frames();
-    for r in v.iter() { f(r.base, r.size, r.device); }
+/// True when `base` is a live kernel-allocated RAM frame.
+pub fn is_kernel_frame(base: u64) -> bool {
+    kernel_frames().iter().any(|r| r.base == base)
 }
 
 // ---- Kernel-global Endpoint/Reply registries (seL4: the 16 B endpoint_t and
@@ -1056,7 +915,9 @@ pub(crate) fn pagetable_borrowed_id(e: &Entry) -> bool {
 pub fn create_frame_at(pa: u64, size: u64, pmm_owned: bool) -> Option<u64> {
     let _bkl = crate::sync::BKL.lock();
     if pa == 0 || size == 0 { return None; }
-    if !frame_register(pa, size, false, pmm_owned) { return None; }
+    // seL4: a Frame object is just the physical page; no registry entry. Only
+    // a kernel-owned PMM frame is remembered (to return it to the PMM later).
+    if pmm_owned && !kernel_frame_register(pa, size) { return None; }
     Some(pa)
 }
 
@@ -1066,7 +927,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
         ObjType::Frame => {
             let f = pmm::alloc_frame()?;
             unsafe { core::ptr::write_bytes(f as *mut u8, 0, pmm::FRAME_SIZE) };
-            if !frame_register(f, 4096, false, true) { pmm::free_frame(f); return None; }
+            if !kernel_frame_register(f, 4096) { pmm::free_frame(f); return None; }
             Some(f)
         }
         ObjType::VSpace => {
@@ -1563,7 +1424,6 @@ pub fn object_extent(id: u64) -> Option<(u64, u64)> {
     // Untyped caps are compared from their own capPtr/capBlockSize in
     // `sameRegionAs`; do not consult the base-keyed bookkeeping table here
     // (a child untyped at offset 0 shares its parent's base address).
-    if let Some((base, size, _)) = frame_lookup(id) { return Some((base, size)); }
     if pagetable_is_live(id) { return Some((id, 4096)); }
     if asid_pool_is_live(id) { return Some((id, 1u64 << crate::abi::ASID_POOL_BITS)); }
     if let Some(r) = cnode_radix(id) {
@@ -1577,7 +1437,6 @@ pub fn object_extent(id: u64) -> Option<(u64, u64)> {
     if !e.live { return None; }
     let size = match e.ty {
         ObjType::Untyped => e.mmio_len,
-        ObjType::Frame => { if e.mmio_len == 0 { FRAME_SIZE_SMALL } else { e.mmio_len } }
         ObjType::Tcb => 1u64 << crate::abi::TCB_BITS,
         ObjType::Endpoint => 1u64 << crate::abi::ENDPOINT_BITS,
         ObjType::Notification => 1u64 << crate::abi::NOTIFICATION_BITS,
@@ -1593,58 +1452,6 @@ pub fn object_extent(id: u64) -> Option<(u64, u64)> {
     };
     if e.frame == 0 { return None; }
     Some((e.frame, size))
-}
-
-/// Sorted snapshot of physical ranges owned by live Frame objects, built once
-/// per VSpace teardown (issue #39: `free_user_space` called `frame_is_owned`
-/// per leaf, which linearly scanned the frame registry — O(pages * entries)).
-/// Memory carved from a RAM untyped is covered by `pmm::in_boot_untyped`;
-/// this snapshot covers kernel/boot-payload Frame objects. Building the
-/// snapshot once and binary-searching makes teardown O(entries log entries +
-/// pages log entries).
-pub struct OwnedFrameIndex {
-    ranges: alloc::vec::Vec<(u64, u64)>,
-}
-
-impl OwnedFrameIndex {
-    pub fn build() -> OwnedFrameIndex {
-        let mut ranges: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
-        for r in frames().iter() {
-            if r.device { continue; }
-            let b = r.base & !0xfff;
-            ranges.push((b, b.saturating_add(r.size)));
-        }
-        ranges.sort_unstable_by_key(|&(b, _)| b);
-        // Merge overlapping/adjacent ranges so the binary search only needs a
-        // single containment test.
-        let mut merged: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::with_capacity(ranges.len());
-        for (b, e) in ranges {
-            if let Some(last) = merged.last_mut() {
-                if b <= last.1 {
-                    if e > last.1 { last.1 = e; }
-                    continue;
-                }
-            }
-            merged.push((b, e));
-        }
-        OwnedFrameIndex { ranges: merged }
-    }
-
-    #[inline]
-    pub fn contains(&self, frame: u64) -> bool {
-        let f = frame & !0xfff;
-        let ranges = &self.ranges;
-        let mut lo = 0usize;
-        let mut hi = ranges.len();
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            let (b, e) = ranges[mid];
-            if f < b { hi = mid; }
-            else if f >= e { lo = mid + 1; }
-            else { return true; }
-        }
-        false
-    }
 }
 
 /// Sorted snapshot of physical pages that are live PageTable objects carved

@@ -3,11 +3,6 @@
 
 use super::*;
 
-/// Frame object id whose physical range contains `phys`.
-pub fn frame_for_phys(phys: u64) -> Option<u64> {
-    crate::object::vspace::frame_id_by_phys(phys)
-}
-
 /// Set the level (0..3) of a PageTable object.
 pub fn pagetable_set_level(id: u64, level: u64) -> bool {
     match crate::object::pagetable_lookup(id) {
