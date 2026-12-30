@@ -61,6 +61,14 @@ el2_entry:
     movk x0, #4, lsl #32
     msr hcr_el2, x0
     msr cptr_el2, xzr
+    // Allow EL1 (VHE host) and EL0 tasks to read the physical/virtual counter
+    // (CNTPCT_EL0 / CNTVCT_EL0). Without CNTHCTL_EL2.EL1PCTEN/EL1PCEN (bits
+    // 0/1) the kernel's own arch_counter() traps at EL2, and without
+    // CNTKCTL_EL1.EL0PCTEN/EL0VCTEN (bits 0/1) user tasks reading the counter
+    // (easyos mcbench / seL4-style cycle counters) trap to EL1.
+    mov x0, #3
+    msr cnthctl_el2, x0
+    msr cntkctl_el1, x0
     isb
     b el1_entry
 el1_drop:
@@ -72,6 +80,10 @@ el1_drop:
 el1_entry:
     mov x0, #(3 << 20)
     msr cpacr_el1, x0
+    // Allow EL0 reads of CNTVCT_EL0 (seL4 sel4bench / easyos mcbench read the
+    // arch counter from user mode).
+    mov x0, #3
+    msr cntkctl_el1, x0
     isb
     ldr x1, =_vectors
     msr vbar_el1, x1

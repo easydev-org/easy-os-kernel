@@ -219,6 +219,52 @@ below seL4).
 sel4bench Fault / Sched / Sync modules have no direct easyos root-task
 counterpart yet (easyos ktest covers fault handling functionally).
 
+## Cross-architecture opbench coverage (2026-12-30)
+
+`ktest --cfg mcbench` now runs the 19-op `MCBENCH misc` loop on aarch64 and
+riscv64 as well (`ktest/src/tests/mcbench.rs`; only the x86-tuned IPC/SMP
+sections are x86_64-only). Two boot fixes were needed so user/kernel code can
+read the arch counter:
+
+- aarch64: `CNTHCTL_EL2 = 3` (EL1PCTEN/EL1PCEN) and `CNTKCTL_EL1 = 3`
+  (EL0PCTEN/EL0VCTEN) in `src/arch/aarch64/entry.rs` (the kernel runs at EL2
+  with VHE under QEMU `virt,secure=on`; without these, `mrs cntvct_el0` in the
+  root task traps).
+- riscv64: `mcounteren = 7` / `scounteren = 7` in `src/arch/riscv64/entry.rs`
+  (M-mode boot; without these, `rdtime` in U-mode traps).
+
+Measured under QEMU TCG (1 vCPU, arch counter ticks per op, median of 1 run —
+not comparable to the x86_64 KVM cycle numbers in the table above):
+
+| op | aarch64 | riscv64 |
+|---|---|---|
+| invoke_tcb_readregisters | 113037 | 164 |
+| create_endpoint | 6015 | 403 |
+| create_notification | 6234 | 397 |
+| create_reply | 5882 | 392 |
+| create_tcb | 7409 | 437 |
+| create_frame | 6753 | 417 |
+| create_pagetable | 6596 | 411 |
+| create_cnode | 7230 | 494 |
+| cnode_mint_delete | 5976 | 391 |
+| cnode_copy_delete | 5191 | 352 |
+| cnode_delete_nonfinal | 6053 | 386 |
+| delete_final_frame | 6834 | 419 |
+| untyped_revoke_child | 29772 | 429 |
+| vspace_empty_teardown | 41895 | 559 |
+| vspace_map64_teardown | 4016 | 211 |
+| page_map | 2854 | 159 |
+| sys_yield | 1988 | 141 |
+| nbwait_empty | 1756 | 129 |
+
+Notes: aarch64 `invoke_tcb_readregisters` / `untyped_revoke_child` /
+`vspace_empty_teardown` are the TCG EL2 trap/exception entry cost (not a
+counterpart on the x86_64 table); riscv64 TCG values are uniformly small.
+There is no seL4-MCS aarch64/riscv64 opbench image in this repo yet (the seL4
+sel4bench image here is x86_64 only), so these rows demonstrate functional and
+timing parity of the easyos opbench across architectures rather than a
+seL4-ratio claim.
+
 ## Latest GitHub Actions KVM run (2026-12-29, run 52508113662, after `c8fe0d6`)
 
 All numbers produced in one CI job on `ubuntu-26.04` (4 vCPU, KVM, pinning

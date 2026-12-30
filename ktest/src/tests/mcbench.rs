@@ -301,6 +301,15 @@ unsafe fn make_pinned_thread_in(entry: u64, core: u64, slot: usize,
 
 /// Calibrate the arch counter frequency against the 100 Hz clock page.
 unsafe fn calibrate_hz() -> u64 {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        // TCG guests may not deliver the 100 Hz clock tick reliably before
+        // interrupts are enabled for the root task; the misc/opbench rows use
+        // the arch counter directly and do not need this calibration.
+        return 0;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
     let clock = arch::CLOCK_VA as *const u64;
     let ticks = |p: *const u64| core::ptr::read_volatile(p.add(1));
     let hz = core::ptr::read_volatile(clock.add(2));
@@ -316,6 +325,7 @@ unsafe fn calibrate_hz() -> u64 {
     let dt = t1.wrapping_sub(t0);
     if dt == 0 { return 0; }
     (c1.wrapping_sub(c0)).saturating_mul(hz) / dt
+    }
 }
 
 pub(crate) unsafe fn run() {
@@ -336,6 +346,17 @@ pub(crate) unsafe fn run() {
                        mcbench_cli1 as *const () as usize as u64,
                        mcbench_cli2 as *const () as usize as u64];
 
+    // The multi-pair / sel4bench-caliber IPC sections are calibrated for the
+    // x86_64 root-task topology (pinned AP cores, x86 rdtsc samples). On the
+    // TCG aarch64/riscv64 targets run only the architecture-neutral opbench
+    // (`MCBENCH misc`) rows, which is what the opbench comparison uses.
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        mcbench_misc();
+        put_str("MCBENCH_END\n");
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
     for np in 1..=MAX_PAIRS {
         // Multi-pair measurement needs cores 1..np; a UP build has only core 0.
         if bi(BI_NUM_NODES) <= 1 { break; }

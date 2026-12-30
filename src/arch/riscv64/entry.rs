@@ -34,6 +34,11 @@ _start:
     csrw pmpaddr0, t0
     li t0, 0x1F
     csrw pmpcfg0, t0
+    // Allow U-mode tasks to read the cycle/time counters (seL4-style user
+    // rdtime for benchmarks: the mcbench root task times with rdtime).
+    li t0, 7
+    csrw mcounteren, t0
+    csrw scounteren, t0
     // a1 holds the DTB physical address at boot (qemu).
     mv s0, a1
     call kmain_rv
@@ -55,6 +60,9 @@ ap_start_asm:
     csrw pmpaddr0, t0
     li t0, 0x1F
     csrw pmpcfg0, t0
+    li t0, 7
+    csrw mcounteren, t0
+    csrw scounteren, t0
     mv a0, s1
     call ap_entry_rv
 2:  wfi
