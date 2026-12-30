@@ -137,8 +137,14 @@ pub fn device_ranges(out: &mut [(u64, u64)]) -> usize {
     // priority, so the page must not be covered by it). The split points are
     // 2 MiB-aligned / leave the virtio-mmio window (0xfeb0_0000) as its own
     // page-granular slot windows.
-    let ranges: [(u64, u64); 9] = [
+    let ranges: [(u64, u64); 10] = [
         (0x0000_0000_000f_0000, 0x1000),   // legacy BIOS/ROM area (low)
+        // q35 PCIe ECAM (MMCONFIG): 256 buses x 1 MiB at 0xb000_0000
+        // (0xb000_0000..0xc000_0000). Microvm places its ECAM at 0xe000_0000
+        // (covered by the range below); offering both lets init find the
+        // machine's ECAM by probing the PCI hole. RAM clipping in boot_task
+        // keeps these out of RAM on larger-memory machines.
+        (0xb000_0000, 0x1000_0000),
         (0xe000_0000, 0x1ea0_0000),        // PCI ECAM/MCFG + MMIO up to GED
         (0xfea0_1000, 0x000f_f000),        // GED+1 .. virtio-mmio window
         (0xfeb0_4000, 0x1f4f_c000),        // above virtio-mmio .. 0x1_2000_0000
