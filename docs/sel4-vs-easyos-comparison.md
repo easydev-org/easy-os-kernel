@@ -46,7 +46,7 @@ VTX=y, X86_64_VTX_64BIT_GUESTS=y, ARM_HYPERVISOR_SUPPORT=y`）与 easyos
 | Zombie | 最后一个 TCB/CNode cap 变 zombie，逐个 reduce 内嵌槽 | 同 | ✅ |
 | Untyped revoke/delete | Revoke 递归删除子对象（含 child untyped）；Delete 不撤销子对象 | 同（无 1024 对象上限） | ✅ |
 | 对象内存来源 | 对象全部从 untyped carve | 侧表对象 + PMM 分配的页表/内核栈/VMCS 页 | ❌ 内部收敛项 |
-| 页表映射 | 用户先 Map PageTable/PD/PDPT 再 Map Frame | `Page_Map` 自动分配中间页表（也可显式 Map 表对象） | ⚠️ 扩展 |
+| 页表映射 | 用户先 Map PageTable/PD/PDPT 再 Map Frame | 同：`Page_Map` 缺少中间页表返回 `FailedLookup`（不隐式分配）；用户态 `easyrt`/`easy_svc::caps::frame_map` 按 seL4 语义创建并 Map PageTable 对象 | ✅ |
 | VSpace/PageTable 生命周期 | untyped 回收；ASID 释放 | 销毁时释放表帧并同步 stall/shootdown 其它核；teardown 用 boot untyped 范围 + Frame 注册表判断帧归属（无全局 untyped 表） | ✅ |
 | ASID | ASIDPool + asid_map 类型（VSpace/EPT） | 同；跟踪 asid_map 类型 | ✅ |
 
