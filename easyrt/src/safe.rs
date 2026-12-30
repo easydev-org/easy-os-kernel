@@ -20,9 +20,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::error::{Error, Result};
 use crate::*;
 
-/// Reserved receive slot for transferred capabilities (matches
-/// `easy_svc::ipc::RECV_SLOT`). The dynamic slot allocator never hands it out.
-pub const RECV_SLOT: u64 = 128;
+/// Reserved receive slot for transferred capabilities. Must match
+/// `easy_svc::ipc::RECV_SLOT = 4095` (kernel #44: the coreland slot allocator
+/// starts at slot 64 and otherwise hands out 128 to the first object, so a
+/// safe-mode receiver waiting at 128 collides with an unrelated cap). The
+/// dynamic slot allocator reserves this slot.
+pub const RECV_SLOT: u64 = 4095;
 
 // ---------------------------------------------------------------------------
 // Slot ownership and allocation
