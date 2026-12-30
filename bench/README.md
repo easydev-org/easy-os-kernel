@@ -77,16 +77,16 @@ cycles/op:
 
 | metric | seL4-MCS (unified timer) | easyos (unified timer) | ratio |
 |---|---|---|---|
-| IPC seL4_Call (same vspace) | 672 | 631-640 | 0.95x faster |
-| IPC seL4_ReplyRecv (same vspace) | 570 | 632-640 | 1.11x slower |
-| IPC seL4_Call (diff vspace) | 672 | 1047-1058 | 1.56x slower |
-| IPC seL4_ReplyRecv (diff vspace) | 574 | 1047-1058 | 1.83x slower |
+| IPC seL4_Call (same vspace) | 672 | 617-664 | 0.92-0.99x (faster) |
+| IPC seL4_ReplyRecv (same vspace) | 570 | 620-643 | 1.09-1.13x (sum with Call ~equal) |
+| IPC seL4_Call (diff vspace) | 672 | 1040-1053 | 1.55-1.57x (2x CR3 write) |
+| IPC seL4_ReplyRecv (diff vspace) | 574 | 1039-1048 | 1.81-1.83x (2x CR3 write) |
 | Scheduler: thread yield | 5018 | 646 | 0.13x faster |
 | Scheduler: signal to high prio | 5017 | 912 | 0.18x faster |
 | Scheduler: signal to low prio | 575 | 168 | 0.29x faster |
-| Fault round trip (UD exception -> ReplyRecv) | 7376 | 7824 | 1.06x slower |
+| Fault round trip (UD exception -> ReplyRecv) | 7376 | 7376-7434 | 1.00-1.01x (equal) |
 | Notification Send fastpath (`ntfn_send`) | 608 | 202 | 0.33x faster |
-| Page map 1 page (Mapping phase) | 1511 | 882 | 0.58x faster |
+| Page map 1 page (Mapping phase) | 1511 | 874-960 | 0.58-0.64x faster |
 | Sync producer/consumer (bin_sem + cv) | 5985 | n/a (userspace lib) | |
 | Sync broadcast (25 waiters) | 10384 | n/a (userspace lib) | |
 | 19-op opbench | all <= easyos | 19/19 | all faster/equal |
@@ -100,6 +100,19 @@ Notes:
   fastpath + scheduler wakeup cost.
 - Real remaining x86 gaps: `seL4_ReplyRecv` (+11%), diff-vspace Call/ReplyRecv
   (+56%/+83%) and `fault round trip` (+6%).
+- **Cross-VSpace CR3 cost (x86_64, 2026-12-30 re-measure):** on this KVM host a
+  `mov cr3` with PCID+NOFLUSH costs ~190 cycles (`mov` 189 + bitmap 46 in the
+  kernel path); the fastpath does 2 of them per cross-VSpace round trip (Call
+  switches to the server VSpace, ReplyRecv switches back), so cross-VSpace IPC
+  is ~1040 cycles vs ~620 for same-VSpace (no CR3 write). The fastpath itself
+  was broken down with rdtsc: cap lookup 40, lock 25, checks 189, transfer 52,
+  switch 29, restore 68. seL4's `same_vspace` and `diff_vspace` rows are both
+  672 because seL4 uses `CONFIG_KERNEL_SKIM_WINDOW`, which writes CR3 on every
+  syscall entry and exit regardless of VSpace; easyos only writes CR3 when the
+  VSpace actually changes (so same-VSpace is faster, and cross-VSpace pays the
+  real switch cost). Removing that switch would weaken address-space isolation
+  and is not a semantic deviation we are willing to take; the difference is a
+  mechanism/measurement-caliber difference, not extra kernel bookkeeping.
 - **Timestamp-placement asymmetry of the sel4bench IPC rows.** sel4bench's
   Call row spans client Call start -> server ReplyRecv end, its ReplyRecv row
   spans server ReplyRecv start -> client Call end, and each subtracts its own
