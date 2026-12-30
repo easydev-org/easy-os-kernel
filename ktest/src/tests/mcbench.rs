@@ -886,9 +886,12 @@ pub(crate) unsafe fn run() {
     // thread signals a high-prio thread and blocks in Wait; the high-prio
     // thread wakes, records the cycle counter and signals back.
     {
-        let ep = make_endpoint();
+        // sel4bench scheduler uses Notification objects for the signal/consume
+        // handshake (vka_alloc_notification) so the signal goes through the
+        // notification fastpath (seL4 CONFIG_SIGNAL_FASTPATH).
+        let ep = make_notification();
         let dep = make_endpoint();
-        let hb = make_endpoint();
+        let hb = make_notification();
         if !is_err(ep) && !is_err(dep) && !is_err(hb) {
             MCB_SCHED_EP = ep;
             MCB_SCHED_HB = hb;

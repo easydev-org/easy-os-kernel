@@ -236,21 +236,22 @@ single core, cycles/op):
 | sel4bench metric | easyos mcbench | seL4-MCS (same host) |
 |---|---|---|
 | Thread yield (`seL4_Yield`) | 333 | 5256 |
-| Signal to high prio thread | 2488 | 5194-5240 |
+| Signal to high prio thread | 1973 | 5194-5240 |
 | Signal to low prio thread | 955 | 824-848 |
 | Fault round trip (faulter -> handler -> reply) | 2295 | 7470 |
-| fault handler -> faulter (reply half) | ~1985 (`signal_high_prio2`) | 1308 |
-| faulter -> fault handler (send half) | ~2000-2300 (`round_trip - reply`) | 6364 |
+| fault handler -> faulter (reply half) | 186 (`signal_high_prio2`) | 1308 |
+| faulter -> fault handler (send half) | ~2110 (`round_trip - reply`) | 6364 |
 
 Notes:
 - The easyos sched numbers are two threads on one vCPU: `thread_yield` times
   `SysYield` with a single runnable thread; `signal_high_prio` times a
-  signal-to-blocked-high-prio + wait round trip; `signal_high_prio2` times only
-  the high-prio thread's reply send; `signal_low_prio` follows sel4bench's
-  scheduler module: the high-prio thread signals a Notification, the low-prio
-  thread blocked in Wait on the second Notification wakes, stamps the cycle
-  counter and acknowledges (so it measures the high-prio Notification signal
-  fastpath + wakeup of a lower-priority thread).
+  Notification signal + wait round trip between the low and high threads;
+  `signal_high_prio2` times only the high-prio thread's reply Notification
+  signal; `signal_low_prio` follows sel4bench's scheduler module: the high-prio
+  thread signals a Notification, the low-prio thread blocked in Wait on the
+  second Notification wakes, stamps the cycle counter and acknowledges (so it
+  measures the high-prio Notification signal fastpath + scheduler wakeup of a
+  lower-priority thread).
 - `fault round_trip` is SYS_CALL on a CPtr past the CNode radix (CapFault ->
   fault endpoint, handler receives and replies); the final iteration (which
   carries the monitor wake-up) is excluded.
