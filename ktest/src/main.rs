@@ -32,6 +32,7 @@ unsafe fn main() -> ! {
     tests::tcb::run();
     tests::mcs::run();
     tests::spawn::run();
+    tests::robust::run();
     tests::stress::run();
     tests::vspace::run();
     tests::virt::run();
