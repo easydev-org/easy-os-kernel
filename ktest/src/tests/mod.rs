@@ -10,6 +10,7 @@ pub(crate) mod ipc;
 pub(crate) mod mcbench;
 pub(crate) mod mcs;
 pub(crate) mod smp;
+pub(crate) mod smpstress;
 pub(crate) mod robust;
 pub(crate) mod spawn;
 pub(crate) mod stress;

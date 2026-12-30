@@ -7,11 +7,11 @@ use crate::*;
 #[no_mangle]
 pub extern "C" fn echo_server(_arg: u64) -> ! {
     unsafe {
-        let mut tag = recv_reply_obj(300, 301);
+        let mut tag = recv_reply_obj(2000, 2001);
         loop {
             let w = cur_mr(0);
             let _ = tag;
-            tag = reply_recv(300, 301, 0, &[w.wrapping_add(1)], &[]);
+            tag = reply_recv(2000, 2001, 0, &[w.wrapping_add(1)], &[]);
         }
     }
 }
@@ -20,7 +20,7 @@ pub extern "C" fn echo_server(_arg: u64) -> ! {
 #[no_mangle]
 pub extern "C" fn sum_server(_arg: u64) -> ! {
     unsafe {
-        let mut tag = recv_reply_obj(300, 301);
+        let mut tag = recv_reply_obj(2000, 2001);
         loop {
             let n = mi_length(tag) as usize;
             let mut sum = 0u64;
@@ -29,7 +29,7 @@ pub extern "C" fn sum_server(_arg: u64) -> ! {
                 let v = if i < 4 { cur_mr(i) } else { *b.add(IPC_W_MSG + i) };
                 sum = sum.wrapping_add(v);
             }
-            tag = reply_recv(300, 301, 0, &[sum], &[]);
+            tag = reply_recv(2000, 2001, 0, &[sum], &[]);
         }
     }
 }
@@ -73,22 +73,26 @@ pub(crate) unsafe fn run() {
     check(!is_err(reply_obj), "ipc_reply_create");
     // Place the endpoint and reply object in the shared root CSpace at fixed
     // slots so the server thread can address them.
-    let r = invoke_caps(SELF_CNODE, INV_CNODEMINT, &[300, ROOT_DEPTH, ep, ROOT_DEPTH, ALL_RIGHTS, 0], &[SELF_CNODE]);
-    check(r == 0, "ipc_mint_slot300");
-    mark_slot(300);
-    let r = invoke_caps(SELF_CNODE, INV_CNODEMINT, &[301, ROOT_DEPTH, reply_obj, ROOT_DEPTH, ALL_RIGHTS, 0], &[SELF_CNODE]);
-    check(r == 0, "ipc_mint_slot301");
-    mark_slot(301);
+    // Fixed CSpace slots for the server's endpoint/reply object. Must stay
+    // above the boot-granted cap range (BI_EMPTY..): as the ktest image grows,
+    // more image-frame/page-table caps are granted at boot, and a low fixed
+    // slot (300) ends up holding a boot cap with children (RevokeFirst).
+    let r = invoke_caps(SELF_CNODE, INV_CNODEMINT, &[2000, ROOT_DEPTH, ep, ROOT_DEPTH, ALL_RIGHTS, 0], &[SELF_CNODE]);
+    check(r == 0, "ipc_mint_slot2000");
+    mark_slot(2000);
+    let r = invoke_caps(SELF_CNODE, INV_CNODEMINT, &[2001, ROOT_DEPTH, reply_obj, ROOT_DEPTH, ALL_RIGHTS, 0], &[SELF_CNODE]);
+    check(r == 0, "ipc_mint_slot2001");
+    mark_slot(2001);
 
     let srv = new_thread(echo_server as *const () as usize as u64);
     check(!is_err(srv), "ipc_thread_create");
     check(thread_resume(srv) == 0, "ipc_thread_resume");
     sys_yield();
-    let _tag = call_msg(300, 0, &[41], &[]);
+    let _tag = call_msg(2000, 0, &[41], &[]);
     check(cur_mr(0) == 42, "ipc_roundtrip");
 
     // Second call on the same server (ReplyRecv loops).
-    let _tag = call_msg(300, 0, &[100], &[]);
+    let _tag = call_msg(2000, 0, &[100], &[]);
     check(cur_mr(0) == 101, "ipc_roundtrip2");
 
     // 2) Multi-word message (MRs beyond the 4 inline registers live in the
@@ -102,7 +106,7 @@ pub(crate) unsafe fn run() {
     sys_yield();
     let mut words = [0u64; 8];
     for i in 0..8 { words[i] = (i as u64) + 1; }
-    let _tag = call_msg(300, 0, &words, &[]);
+    let _tag = call_msg(2000, 0, &words, &[]);
     check(cur_mr(0) == 36, "ipc_multiword_sum");
 
     // 3) Badged endpoint cap: the receiver's badge register carries the badge.
@@ -220,6 +224,6 @@ pub(crate) unsafe fn run() {
     // installs it into slot 350 then replies. Simplified: NBSend with caps to
     // a waiting receiver (the sum server's next call path) is complex; test
     // that Call with an extra cap does not error.
-    let _tag = call_msg(300, 0, &[1], &[ep4b]);
+    let _tag = call_msg(2000, 0, &[1], &[ep4b]);
     check(cur_mr(0) == 1, "ipc_call_with_extra_cap");
 }
