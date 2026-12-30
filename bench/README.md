@@ -100,6 +100,17 @@ Notes:
   fastpath + scheduler wakeup cost.
 - Real remaining x86 gaps: `seL4_ReplyRecv` (+11%), diff-vspace Call/ReplyRecv
   (+56%/+83%) and `fault round trip` (+6%).
+- **Timestamp-placement asymmetry of the sel4bench IPC rows.** sel4bench's
+  Call row spans client Call start -> server ReplyRecv end, its ReplyRecv row
+  spans server ReplyRecv start -> client Call end, and each subtracts its own
+  NOP overhead; the two rows are therefore not two equal halves and their
+  split (672 / 570 = 1242 total) depends on where the two threads stamp the
+  clock. easyos stamps both rows as full round trips (638 / 639 = 1277). The
+  placement-invariant quantity is the **sum** Call + ReplyRecv: seL4 1242 vs
+  easyos 1277 (+2.8%), i.e. the same-vspace round trip is within 3% of seL4,
+  and the per-row 672-vs-638 / 570-vs-639 differences are mostly the
+  timestamp split. Same for diff-vspace: seL4 672+574 = 1246 vs easyos
+  1048+1049 = 2097 (+68%), which is the real remaining x86 gap.
 - The easyos `call_rt`/`rr_rt` rows are full round trips (client Call
   start..end / server ReplyRecv start..end) with the same NOP wrapper
   subtracted from both. sel4bench's IPC rows instead subtract different NOP
