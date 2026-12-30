@@ -196,8 +196,8 @@ children and `resetUntypedCap` runs as on seL4.
 
 | sel4bench module / metric | easyos | seL4-MCS (same host) |
 |---|---|---|
-| IPC seL4_Call (same vspace, `call_rt`) | 627-650 | 692 |
-| IPC seL4_ReplyRecv (same vspace, `rr_rt`) | 627-650 | 587 |
+| IPC seL4_Call (same vspace, `call_rt`) | 631-647 | 692 |
+| IPC seL4_ReplyRecv (same vspace, `rr_rt`) | 629-639 | 587 |
 | IPC seL4_Call (different vspace) | 1045-1054 | 692 |
 | IPC seL4_ReplyRecv (different vspace) | 1045-1055 | 589 |
 | signal fastpath (`ntfn_send` vs `ntfn_send`) | 204 | 604 |
@@ -205,6 +205,15 @@ children and `resetUntypedCap` runs as on seL4.
 | SysNBWait / NBWait | 280 | 608 |
 | page map (1 page, `page_map` vs Mapping) | 882 | 1889 |
 | page map/unmap 64 pages teardown | 9049 | 93800 |
+
+Update (2026-12-30): the x86 syscall entry now inlines the fastpath dispatch
+(`syscall_dispatch_entry` -> `fastpath_call`/`fastpath_reply_recv`/
+`fastpath_signal` are `#[inline(always)]`, no out-of-line `fastpath_try`) and
+`fastpath_reply_recv` resolves the endpoint and reply caps from one root-CNode
+decode; median of 7 runs: call_rt 634, rr_rt 635 (was ~646), cross 1047.
+Measurement of `fastpath_reply_recv` internally: pre-checks 49, checks 50,
+post 63 cycles (~160), the rest is the hardware `syscall`/`sysretq` +
+kernel entry frame save/restore shared by Call and ReplyRecv.
 
 Notes: easyos is faster on Call, signal, yield, NBWait and page mapping.
 `seL4_ReplyRecv` is ~10% slower (the reply_recv fastpath does one extra

@@ -24,7 +24,7 @@ fn mi_ok(info: u64) -> bool {
 /// message info `info`, using the reply object in `reply_cptr`.
 /// Returns true if handled (the caller must return to user mode directly);
 /// false means "take the slow path" with no state modified.
-#[inline]
+#[inline(always)]
 pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     if !mi_ok(info) { return false; }
     let tbase = tasks_base();
@@ -129,7 +129,7 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
 /// seL4 `fastpath_reply_recv`: current thread `tid` replies via the reply
 /// object in `reply_cptr` and then receives on endpoint `cptr` (ReplyRecv).
 /// Returns true if handled; false means "take the slow path" untouched.
-#[inline]
+#[inline(always)]
 pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: u64) -> bool {
     if !mi_ok(info) { return false; }
     let tbase = tasks_base();
@@ -138,12 +138,14 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     let core = crate::smp::this_cpu() & (MAX_CORES - 1);
     if cur.pref_cpu as usize != core { return false; }
 
-    // Endpoint cap (receive right) and Reply cap.
-    let ep_cap = match crate::cspace::fast_lookup_cap_t(cur, cptr) { Some(c) => c, None => return false };
+    // Endpoint cap (receive right) and Reply cap: same root CNode, decoded once.
+    let (ep_cap, reply_cap) = match crate::cspace::fast_lookup_cap_pair_t(cur, cptr, reply_cptr) {
+        Some(v) => v,
+        None => return false,
+    };
     if ep_cap.cap_type() != crate::cap::captype::ENDPOINT || !ep_cap.can_receive() { return false; }
     let ep_id = ep_cap.endpoint_ptr();
     if ep_id == 0 { return false; }
-    let reply_cap = match crate::cspace::fast_lookup_cap_t(cur, reply_cptr) { Some(c) => c, None => return false };
     if reply_cap.cap_type() != crate::cap::captype::REPLY { return false; }
     let reply_obj = reply_cap.reply_ptr();
     if reply_obj == 0 { return false; }
@@ -258,7 +260,7 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
 /// schedulable SC (donation / refill-ready cases), cross-core / cross-domain or a
 /// higher-priority target, or a bound-receive with a pending reply object.
 #[cfg(target_arch = "x86_64")]
-#[inline]
+#[inline(always)]
 pub(crate) fn fastpath_signal(tid: usize, cptr: u64) -> bool {
     if !fastpath_signal_pre(tid, cptr) { return false; }
     // Point of no return succeeded: seL4 returns to the current thread

@@ -183,6 +183,25 @@ pub fn fast_lookup_cap(tid: usize, cptr: u64) -> Option<Cap> {
     fast_lookup_cap_t(sched::task_ref(tid), cptr)
 }
 
+/// Resolve two CPtrs in the same task's root CNode with the root capability
+/// validation and table pointer decoded once (seL4 fastpath reads both CTEs
+/// via `TCB_PTR_CTE_PTR(cur, tcbCTable)->cap` + `lookup_fp` from one root).
+#[inline(always)]
+pub fn fast_lookup_cap_pair_t(t: &sched::Task, cptr: u64, cptr2: u64) -> Option<(Cap, Cap)> {
+    let root = t.root_cap;
+    if !root.is_cnode() { return None; }
+    let radix = root.cnode_radix();
+    if radix < crate::abi::ROOT_CNODE_SIZE_BITS as u8 || radix > 20 { return None; }
+    if root.cnode_guard_size() != (64 - radix) || root.cnode_guard() != 0 { return None; }
+    let limit = 1u64 << radix;
+    if cptr >= limit || cptr2 >= limit { return None; }
+    if t.cspace == 0 || t.cspace != root.cnode_ptr() { return None; }
+    if t.cnode_tbl.is_null() { return None; }
+    let tbl = unsafe { &*t.cnode_tbl };
+    if tbl.base() != t.cspace { return None; }
+    Some((tbl.get_raw(cptr as usize), tbl.get_raw(cptr2 as usize)))
+}
+
 /// seL4 `lookupSlotForCNodeOp(isSource, root, capptr, depth)`.
 pub fn lookup_slot_for_cnode_op(
     tid: usize, is_source: bool, root: Cap, capptr: u64, depth: u64,

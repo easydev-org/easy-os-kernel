@@ -436,19 +436,41 @@ fn words_apply(f: &mut TrapFrame, w: &[u64]) {
 
 /// Entry from `syscall_entry` (x86 `syscall` fastpath): the asm stub already
 /// stored the user registers directly into the current task's saved frame.
+#[inline(always)]
+fn fastpath_try_inline(tid: usize) -> bool {
+    let t = crate::sched::task_fast(tid);
+    let scno = t.regs[crate::regs::SCNO_REG] as i64;
+    let info = t.regs[crate::regs::MSGINFO_REG];
+    let cptr = t.regs[crate::regs::CAP_REG];
+    if scno == crate::abi::SYS_CALL {
+        crate::sched::fastpath_call(tid, cptr, info)
+    } else if scno == crate::abi::SYS_REPLY_RECV {
+        let reply_cptr = t.regs[crate::regs::REPLY_REG];
+        crate::sched::fastpath_reply_recv(tid, cptr, info, reply_cptr)
+    } else if scno == crate::abi::SYS_SEND {
+        crate::sched::fastpath_signal(tid, cptr)
+    } else {
+        false
+    }
+}
+
+/// Entry from `syscall_entry` (x86 `syscall` fastpath): the asm stub already
+/// stored the user registers directly into the current task's saved frame.
+/// The fastpath dispatch and handlers are inlined here so a fastpath syscall
+/// is one straight-line code path (seL4 c_handle_syscall -> fastpath_*).
 #[no_mangle]
 pub extern "C" fn syscall_dispatch_entry() -> ! {
     let tid = crate::sched::cur_tid();
-    if tid != 0 {
-        // seL4 arch_c_entry_hook: capture user FS/GS base (with FSGSBASE user
-        // mode can change them directly) before any fastpath switch. The
-        // fastpath only runs for a thread known to be on this core (valid_tid).
-        if crate::sched::valid_tid(tid) {
-            crate::sched::save_current_user_gp_state(tid);
-            if crate::syscall::fastpath_try(tid) {
-                crate::sched::finish_user_trap();
-            }
+    if tid != 0 && crate::sched::valid_tid(tid) {
+        // seL4 arch_c_entry_hook: capture user FS/GS base before any fastpath
+        // switch (FSGSBASE mode reads rdfsbase/rdgsbase on entry).
+        crate::sched::save_current_user_gp_state_checked(tid);
+        if fastpath_try_inline(tid) {
+            crate::sched::finish_user_trap();
         }
+        let scno = crate::regs::get(&crate::sched::task_ref(tid).regs, crate::regs::SCNO_REG);
+        crate::syscall::dispatch(tid, scno);
+    } else if tid != 0 {
         let scno = crate::regs::get(&crate::sched::task_ref(tid).regs, crate::regs::SCNO_REG);
         crate::syscall::dispatch(tid, scno);
     }
