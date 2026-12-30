@@ -525,27 +525,19 @@ pub fn ioport_lookup(id: u64) -> Option<(u64, u64)> {
     ioport_regs().iter().find(|r| r.id == id).map(|r| (r.first, r.last))
 }
 
-static IOSPACES: SyncCell<Option<alloc::vec::Vec<u64>>> = SyncCell::new(None);
-fn iospaces() -> &'static mut alloc::vec::Vec<u64> {
-    unsafe {
-        if (*IOSPACES.get()).is_none() { *IOSPACES.get() = Some(alloc::vec::Vec::new()); }
-        (*IOSPACES.get()).as_mut().unwrap()
-    }
+// seL4: the VT-d root/context tables are kernel-global state
+// (x86KSvtdRootTable), not per-object memory — an IOSpace capability is only
+// CapData (domainID, pci_request_id). `iospace_is_live` reports the global
+// root table's presence; IOSpace finalisation only clears the device context
+// entry (unmapVTDContextEntry).
+pub fn iospace_register(_root: u64) -> bool { true }
+pub fn iospace_unregister(_root: u64) -> bool { false }
+pub fn iospace_is_live(root: u64) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    { root != 0 && root == crate::arch::x86_64::iommu::root_table() }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let _ = root; false }
 }
-pub fn iospace_register(root: u64) -> bool {
-    if root == 0 { return false; }
-    let v = iospaces();
-    if v.contains(&root) { return true; }
-    if v.try_reserve(1).is_err() { return false; }
-    v.push(root);
-    true
-}
-pub fn iospace_unregister(root: u64) -> bool {
-    let v = iospaces();
-    if let Some(pos) = v.iter().position(|&p| p == root) { v.swap_remove(pos); return true; }
-    false
-}
-pub fn iospace_is_live(root: u64) -> bool { iospaces().contains(&root) }
 
 // ---- Global CNode table (seL4: a CNode object's cte_t array lives in the
 // CNode's own untyped memory; the small descriptor needed to address it is
@@ -1429,7 +1421,7 @@ pub fn object_extent(id: u64) -> Option<(u64, u64)> {
     if let Some(r) = cnode_radix(id) {
         return Some((id, 1u64 << (r as u32 + crate::abi::SLOT_BITS)));
     }
-    if ept_kind_of(id).is_some() || iopt_is_live(id) || iospace_is_live(id) {
+    if ept_kind_of(id).is_some() || iopt_is_live(id) {
         return Some((id, 4096));
     }
     let i = idx(id)?;

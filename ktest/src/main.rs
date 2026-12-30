@@ -37,6 +37,7 @@ unsafe fn main() -> ! {
     tests::smp::run();
     tests::errno::run();
     tests::finalise::run();
+    tests::iommu::run();
     tests::audit::run();
     let failed = FAILED;
     if failed == 0 {

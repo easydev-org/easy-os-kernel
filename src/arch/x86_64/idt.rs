@@ -94,6 +94,7 @@ extern "C" {
     fn isr_timer();
     fn isr_spurious();
     fn isr_dev40();
+    fn isr_iommu();
     fn isr_dev41();
     fn isr_dev42();
     fn isr_dev43();
@@ -154,6 +155,9 @@ pub fn init() {
         // TLB shootdown IPI (vector 0x30): flush the current space's TLB.
         (*IDT.get()).0[0x30].set(isr_tlb as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
         (*IDT.get()).0[0x40].set(isr_dev40 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        // seL4 int_iommu = 156 (0x9c): VT-d fault event interrupt. The kernel
+        // prints and clears fault records (vtd_handle_fault); not a user IRQ.
+        (*IDT.get()).0[0x9c].set(isr_iommu as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
         (*IDT.get()).0[0x41].set(isr_dev41 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
         (*IDT.get()).0[0x42].set(isr_dev42 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
         (*IDT.get()).0[0x43].set(isr_dev43 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
@@ -326,7 +330,13 @@ fn isr_dispatch_inner(f: &mut TrapFrame) {
                 crate::object::notify(nid);
             }
             crate::arch::x86_64::ioapic::mask(gsi as u32, true);
-             { crate::smp::lapic_eoi() };
+            { crate::smp::lapic_eoi() };
+        }
+        0x9c => {
+            // seL4 handleReservedIRQ(irq_iommu) -> vtd_handle_fault: print
+            // each fault record and clear its F bit; no user notification.
+            crate::arch::x86_64::iommu::handle_fault();
+            { crate::smp::lapic_eoi() };
         }
         14 => page_fault(f),
         7 => {

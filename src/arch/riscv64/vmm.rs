@@ -65,13 +65,16 @@ pub fn guest_primary_controls(_id: u64) -> Option<u64> { None }
 pub fn guest_entry_int_info(_id: u64) -> Option<u64> { None }
 pub fn read_guest_gprs(_id: u64) -> [u64; 15] { [0; 15] }
 
-pub fn iommu_set_context(_root: u64, _rid: u16, _present: bool, _asr: u64, _aw: u64) -> bool { false }
-pub fn iommu_insert_table(_asr: u64, _ioaddr: u64, _table_pa: u64) -> Option<u8> { None }
-pub fn iommu_leaf_slot(_asr: u64, _ioaddr: u64) -> Option<u64> { None }
-pub fn iommu_write_leaf(_slot_pa: u64, _table_pa: u64, _write: bool, _read: bool) {}
-pub fn iommu_clear_context_root(_root: u64, _rid: u16, _expected_root: u64) -> bool { false }
-
-pub fn iommu_clear_iopt_leaf(_asr: u64, _ioaddr: u64, _expected_pa: u64) -> bool { false }
+// x86-only VT-d IOPageTable / IOSpace operations (unreachable on riscv).
+pub fn iommu_map_iopt(_rid: u16, _did: u16, _ioaddr: u64, _table_pa: u64) -> Result<u8, u64> {
+    Err(crate::abi::SE_ILLEGAL_OPERATION)
+}
+pub fn iommu_map_iopage(_rid: u16, _ioaddr: u64, _hpa: u64, _write: bool, _read: bool) -> Result<(), u64> {
+    Err(crate::abi::SE_ILLEGAL_OPERATION)
+}
+pub fn iommu_unmap_iopage(_rid: u16, _ioaddr: u64, _pa: u64) {}
+pub fn iommu_delete_iopt(_rid: u16, _ioaddr: u64, _level: u8, _table_pa: u64) {}
+pub fn iommu_unmap_context(_rid: u16) {}
 
 pub fn vcpu_read_reg(_id: u64, _field: u32) -> Option<u64> { None }
 pub fn vcpu_write_reg(_id: u64, _field: u32, _val: u64) -> bool { false }

@@ -504,6 +504,20 @@ pub fn map_mmio(pml4: u64, paddr: u64) {
     map_page_alloc(pml4, paddr & !0xfff, paddr & !0xfff, PTE_PRESENT | PTE_WRITE | PTE_PCD);
 }
 
+/// Map a device MMIO page in the shared global kernel root (seL4 global
+/// kernel mapping) so every VSpace sees it — used for the VT-d remapping
+/// unit's register page (DMAR DRHD base), which is touched from the kernel
+/// while any task's CR3 is loaded (fault handling / invalidation).
+pub fn map_mmio_global(paddr: u64) {
+    let g = global_root();
+    if g == 0 { return; }
+    map_page_alloc(g, paddr & !0xfff, paddr & !0xfff,
+        PTE_PRESENT | PTE_WRITE | PTE_PCD | PTE_GLOBAL);
+    // Invalidate any stale non-present entries on the current core (the TLB
+    // may have cached a faulting translation for this address).
+    flush_current_tlb();
+}
+
 /// Map a device MMIO page into a user space with explicit write permission
 /// (DEVICE_MAP must not make a read-only Device cap writable).
 pub fn map_mmio_user_rw(pml4: u64, vaddr: u64, paddr: u64, write: bool) {

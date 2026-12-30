@@ -1451,9 +1451,11 @@ fn finalise_mapping(cap: Cap) {
                     }
                     crate::cap::MAP_IOSPACE => {
                         #[cfg(target_arch = "x86_64")]
-                        if let Some(root) = object::iospace_root(cap.mapped_asid()) {
-                            let _ = crate::arch::x86_64::iommu::unmap(root, cap.mapped_vaddr());
-                        }
+                        // seL4 Arch_finaliseCap(frame, X86_MappingIOSpace):
+                        // unmapIOPage(cap) — the PCI request id is the cap's
+                        // mapped ASID (capFMappedASID).
+                        crate::vmm::iommu_unmap_iopage(cap.mapped_asid() as u16,
+                            cap.mapped_vaddr(), cap.frame_base());
                     }
                     _ => {}
                 }
@@ -1492,18 +1494,22 @@ fn finalise_mapping(cap: Cap) {
                 let table_pa = object::iopt_pa(id).unwrap_or(0);
                 let rid = cap.mapped_asid() as u16;
                 let ioaddr = cap.mapped_vaddr();
-                let level = cap.io_page_table_level() as u64;
-                let ios_id = cap.iopt_ios_id();
-                if let Some(root) = object::iospace_root(ios_id) {
-                    if level == 0 {
-                        let _ = crate::vmm::iommu_clear_context_root(root, rid, table_pa);
-                    } else if let Some((_, asr, _)) = crate::vmm::iommu_context(root, rid) {
-                        let _ = crate::vmm::iommu_clear_iopt_leaf(asr, ioaddr, table_pa);
-                    }
-                }
+                let level = cap.io_page_table_level();
+                crate::vmm::iommu_delete_iopt(rid, ioaddr, level, table_pa);
             }
             #[cfg(not(target_arch = "x86_64"))]
             { let _ = (id, cap); }
+        }
+        ObjKind::IOSpace(_) => {
+            // seL4 Arch_finaliseCap(io_space, final) -> unmapVTDContextEntry:
+            // clear the PCI device's context entry when the final IOSpace
+            // capability is deleted (master cap has rid 0 = no entry).
+            #[cfg(target_arch = "x86_64")]
+            if cap.io_space_pci_device() != 0 {
+                crate::vmm::iommu_unmap_context(cap.io_space_pci_device() as u16);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            { let _ = cap; }
         }
         _ => {}
     }
@@ -1542,6 +1548,23 @@ pub fn finalise_cap(cap: Cap, is_final: bool) {
             if is_final {
                 finalise_mapping(cap);
                 let _ = object::destroy_pagetable_final(id);
+            }
+        }
+        ObjKind::IoPageTable(id) => {
+            // seL4 finaliseCap(io_page_table_cap): deleteIOPageTable only
+            // when this is the final capability; the table page is kernel
+            // object memory (cleared by destroy_by_kind).
+            if is_final {
+                finalise_mapping(cap);
+                let _ = object::destroy_by_kind(id, kind);
+            }
+        }
+        ObjKind::IOSpace(id) => {
+            // seL4 finaliseCap(io_space_cap): unmapVTDContextEntry on final
+            // delete. The global VT-d root/context tables stay kernel state.
+            if is_final {
+                finalise_mapping(cap);
+                let _ = object::destroy_by_kind(id, kind);
             }
         }
         _ => {
@@ -3109,46 +3132,52 @@ fn decode_frame_invocation(
             if length < 2 || extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
             let ioaddr = get_arg(tid, 1);
             let io_cap = extra.caps[0];
-            let io_id = match io_cap.kind() {
-                ObjKind::IOSpace(id) => id,
-                _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
-            };
-            // seL4 decodeX86IOMapInvocation: the IOSpace must be assigned to a
-            // PCI device (CapData rid != asidInvalid == 0); the master IOSpace
-            // cap (rid 0) is not usable for mapping (A21). The PCI device lives
-            // in the IOSpace cap's CapData fields (io_space_pci_device), not in
-            // mapped_asid() (which is 0 for IO_SPACE caps).
-            if io_cap.io_space_pci_device() == 0 {
-                error::set_invalid_capability(0);
-                return Err(SE_INVALID_CAPABILITY);
-            }
             let size = frame_sz;
+            // seL4: X86PageMapIO: Invalid page size (SmallPage only).
             if size != crate::arch::page_size() {
                 error::set_invalid_capability(0);
                 return Err(SE_INVALID_CAPABILITY);
             }
             let mut cur = cap;
             if cur.mapped() { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+            // seL4 decodeX86IOMapInvocation: the extra cap must be a
+            // cap_io_space_cap (InvalidCapability(0)), and its CapData
+            // pci_request_id must not be asidInvalid (0).
+            match io_cap.kind() {
+                ObjKind::IOSpace(_) => {
+                    if io_cap.io_space_pci_device() == 0 {
+                        error::set_invalid_capability(0);
+                        return Err(SE_INVALID_CAPABILITY);
+                    }
+                }
+                _ => { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
+            }
+            let rid = io_cap.io_space_pci_device() as u16;
             // seL4: ioaddr is masked to the page size (no AlignmentError).
             let ioaddr = ioaddr & !0xfff;
-            let root = object::iospace_root(io_id).ok_or(SE_INVALID_CAPABILITY)?;
             let phys = frame_id;
-            // DMA rights: read/write from the request masked by the frame cap.
-            let rights = Rights::from_word(get_arg(tid, 0));
-            let mut perms = 0u64;
-            if rights.contains(Rights::READ) && cur.rights().contains(Rights::READ) {
-                perms |= crate::arch::x86_64::iommu::R;
-            }
-            if rights.contains(Rights::WRITE) && cur.rights().contains(Rights::WRITE) {
-                perms |= crate::arch::x86_64::iommu::W;
-            }
-            if perms == 0 {
+            // seL4: write = dmaAllowWrite && vmRights == VMReadWrite;
+            // read = dmaAllowRead && vmRights != VMKernelOnly.
+            let dma_rights = Rights::from_word(get_arg(tid, 0));
+            let vm = cur.frame_vm_rights();
+            let write = dma_rights.contains(Rights::WRITE) && vm == crate::cap::VM_RIGHTS_RW;
+            let read = dma_rights.contains(Rights::READ) && vm != crate::cap::VM_RIGHTS_NONE;
+            if !(write || read) {
                 error::set_invalid_argument(0);
                 return Err(SE_INVALID_ARGUMENT);
             }
-            if crate::vmm::iommu_translate(root, ioaddr).is_some() { return Err(SE_DELETE_FIRST); }
-            if !object::iospace_map(root, ioaddr, phys, perms) { return Err(SE_DELETE_FIRST); }
-            cur = cur.set_mapped(true, crate::cap::MAP_IOSPACE, io_id, ioaddr);
+            // seL4: context entry must be present (set by IOPageTable_Map),
+            // the walk must reach an empty leaf slot; else FailedLookup /
+            // DeleteFirst.
+            if let Err(e) = crate::vmm::iommu_map_iopage(rid, ioaddr, phys, write, read) {
+                match e {
+                    SE_FAILED_LOOKUP => error::set_failed_lookup(false,
+                        error::LookupFault::missing_capability(0)),
+                    _ => {}
+                }
+                return Err(e);
+            }
+            cur = cur.set_mapped(true, crate::cap::MAP_IOSPACE, rid as u64, ioaddr);
             slot.set(tid, cur);
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, is_call);
@@ -3167,9 +3196,12 @@ fn decode_frame_invocation(
             #[cfg(target_arch = "x86_64")]
             match cap.map_type() {
                 crate::cap::MAP_IOSPACE => {
-                    if let Some(root) = object::iospace_root(cap.mapped_asid()) {
-                        if crate::arch::x86_64::iommu::unmap(root, cap.mapped_vaddr()) { done = true; }
-                    }
+                    // seL4 unmapIOPage(cap): clear the leaf at the cap's
+                    // mapped ASID (PCI rid) / mapped address when it still
+                    // points at capFBasePtr.
+                    crate::vmm::iommu_unmap_iopage(cap.mapped_asid() as u16,
+                        cap.mapped_vaddr(), frame_id);
+                    done = true;
                 }
                 crate::cap::MAP_EPT => {
                     if let Some(root) = object::ept_pml4_pa(object::ept_pml4_by_ref(cap.mapped_asid())) {
@@ -4113,59 +4145,49 @@ fn decode_iopagetable_invocation(
                 // cap and an I/O address; that IOSpace must be assigned to a PCI
                 // device (rid != asidInvalid == 0) via its CapData.
                 if length < 1 || a.extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
-                let ioaddr = get_arg(tid, 0) & !0xfff;
+                // seL4: io_address = arg & ~MASK(VTD_PT_INDEX_BITS + PageBits)
+                let ioaddr = get_arg(tid, 0) & !0x1f_ffff;
                 if cap.mapped() { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
                 let io_cap = a.extra.caps[0];
-                let io_id2 = match io_cap.kind() {
-                    ObjKind::IOSpace(id) => id,
+                match io_cap.kind() {
+                    ObjKind::IOSpace(_) => {}
                     _ => { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
-                };
+                }
                 // seL4 master_iospace_cap has capPCIDevice == 0 (invalid) until
                 // CapData is applied (CNode_Mint/Mutate with IOSpace CapData:
                 // domainID in bits 32..47, bus/dev/fun in bits 48..63).
-                // io_space_pci_device()/io_space_domain_id() are the cap fields
-                // (mapped_asid()/guard() are for other cap types and return 0).
                 let rid = io_cap.io_space_pci_device() as u16;
                 let domain_id = io_cap.io_space_domain_id() as u16;
                 if rid == 0 {
                     error::set_invalid_capability(0);
                     return Err(SE_INVALID_CAPABILITY);
                 }
-                let root = object::iospace_root(io_id2).ok_or_else(|| {
-                    error::set_invalid_capability(0);
-                    SE_INVALID_CAPABILITY
-                })?;
                 let table_pa = object::iopt_pa(io_id).ok_or(SE_INVALID_CAPABILITY)?;
-                // First-level (context root) vs second-level entry.
-                let ctx = crate::vmm::iommu_context(root, rid);
-                let mapped_ctx = matches!(ctx, Some((true, _, _)));
-                if !mapped_ctx {
-                    if domain_id == 0 {
-                        error::set_invalid_capability(0);
-                        return Err(SE_INVALID_CAPABILITY);
+                // seL4 decodeX86IOPTInvocation: a context root needs a valid
+                // DomainID (0 is invalid); map its 128-bit vtd_cte.
+                let (lo, _) = {
+                    // only the context-root case requires a non-zero domain ID
+                    // when the entry is not yet present; let the kernel helper
+                    // decide, but validate the DomainID here like seL4.
+                    (0u64, 0u64)
+                };
+                let _ = (lo, domain_id);
+                match crate::vmm::iommu_map_iopt(rid, domain_id, ioaddr, table_pa) {
+                    Ok(level) => {
+                        cap = cap.set_mapped(true, crate::cap::MAP_IOSPACE, rid as u64, ioaddr)
+                            .set_iopt_ios(io_id, level);
+                        slot.set(tid, cap);
                     }
-                    // Install the first-level root in the device's context entry.
-                    if !crate::vmm::iommu_set_context(root, rid, true, table_pa, 2) {
-                        return Err(SE_NOT_ENOUGH_MEMORY);
-                    }
-                    cap = cap.set_mapped(true, crate::cap::MAP_IOSPACE, rid as u64, ioaddr)
-                        .set_iopt_ios(io_id2, 0);
-                    slot.set(tid, cap);
-                } else {
-                    // First-level root already installed: walk the second-level
-                    // tree. An empty slot takes the table; an occupied leaf
-                    // (or an occupied table slot at the leaf level) is DeleteFirst.
-                    let (_, asr, _aw) = ctx.unwrap();
-                    let level = match crate::vmm::iommu_insert_table(asr, ioaddr, table_pa) {
-                        Some(l) => l,
-                        None => {
-                            error::set_revoke_first(0);
-                            return Err(SE_DELETE_FIRST);
+                    Err(e) => {
+                        match e {
+                            SE_FAILED_LOOKUP => error::set_failed_lookup(false,
+                                error::LookupFault::missing_capability(0)),
+                            SE_DELETE_FIRST => error::set_revoke_first(0),
+                            SE_INVALID_CAPABILITY => error::set_invalid_capability(0),
+                            _ => {}
                         }
-                    };
-                    cap = cap.set_mapped(true, crate::cap::MAP_IOSPACE, rid as u64, ioaddr)
-                        .set_iopt_ios(io_id2, level as u8);
-                    slot.set(tid, cap);
+                        return Err(e);
+                    }
                 }
                 sched::task_mut(tid).state = sched::ST_RUNNABLE;
                 complete_invocation_success(tid, a.is_call);
@@ -4182,17 +4204,8 @@ fn decode_iopagetable_invocation(
                 if cap.mapped() {
                     let rid = cap.mapped_asid() as u16;
                     let ioaddr = cap.mapped_vaddr();
-                    let level = cap.io_page_table_level() as u64;
-                    let ios_id_saved = cap.iopt_ios_id();
-                    if let Some(ios_id) = object::idx(ios_id_saved).map(|_| ios_id_saved) {
-                        if let Some(root) = object::iospace_root(ios_id) {
-                            if level == 0 {
-                                let _ = crate::vmm::iommu_clear_context_root(root, rid, table_pa.unwrap_or(0));
-                            } else if let Some((_, asr, _)) = crate::vmm::iommu_context(root, rid) {
-                                let _ = crate::vmm::iommu_clear_iopt_leaf(asr, ioaddr, table_pa.unwrap_or(0));
-                            }
-                        }
-                    }
+                    let level = cap.io_page_table_level();
+                    crate::vmm::iommu_delete_iopt(rid, ioaddr, level, table_pa.unwrap_or(0));
                     if let Some(pa) = table_pa {
                         unsafe { core::ptr::write_bytes(pa as *mut u8, 0, 4096) };
                     }

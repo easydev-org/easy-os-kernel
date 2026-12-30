@@ -726,11 +726,9 @@ impl Cap {
         Cap::pack(captype::IO_PAGE_TABLE, w0, w1)
     }
     #[inline] pub fn io_page_table_is_mapped(&self) -> bool { (self.words[0] >> 52) & 1 != 0 }
-    #[inline] pub fn io_page_table_level(&self) -> u8 {
-        let l = ((self.words[0] >> 48) & 0xf) as u8;
-        let l2 = ((self.words[1] >> 20) & 0xf) as u8;
-        if l == 0 { l2 } else { l }
-    }
+    /// seL4 `capIOPTLevel` (w0 bits 48..51): 0 = context root, 1.. = table
+    /// at that depth in the I/O page-table tree.
+    #[inline] pub fn io_page_table_level(&self) -> u8 { ((self.words[0] >> 48) & 0xf) as u8 }
     #[inline] pub fn io_page_table_mapped_addr(&self) -> u64 { self.words[0] & 0x0000_ffff_ffff_ffff }
     #[inline] pub fn io_page_table_ioasid(&self) -> u64 { (self.words[1] >> 48) & 0xffff }
     #[inline] pub fn io_page_table_base(&self) -> u64 { self.words[1] & 0x0000_ffff_ffff_ffff }
@@ -1579,19 +1577,18 @@ impl Cap {
     /// `object::iopt_set_ios`). For the shrink step the id is carried in
     /// the unused bits of the mapped address field via this helper.
     #[inline]
-    pub fn set_iopt_ios(self, ios_id: u64, level: u8) -> Cap {
-        // Keep the IOSpace object id in the high bits of the 48-bit base
-        // pointer field when no physical base is needed by these invocations;
-        // easyos' IOMMU tree already tracks the table page by object id.
-        let id_bits = (ios_id & 0x00ff_ffff) << 24;
-        let w1 = (self.words[1] & 0xffff_0000_00ff_ffff) | id_bits | ((level as u64 & 0xf) << 20);
-        let w0 = self.words[0] & !(0xf << 48);
+    /// seL4 io_page_table_cap has no IOSpace pointer: the parent context/table
+    /// is found from the cap's mapped ASID (PCI request id) + level + mapped
+    /// address (lookup_vtd_context_slot / deleteIOPageTable). Only the level
+    /// (capIOPTLevel, w0 bits 48..51) is stored; the base pointer (w1 low 48
+    /// bits) is never disturbed.
+    pub fn set_iopt_ios(self, _ios_id: u64, level: u8) -> Cap {
+        let w0 = (self.words[0] & !(0xf << 48)) | ((level as u64 & 0xf) << 48);
+        let w1 = self.words[1] & 0xffff_0000_ffff_ffff;
         Cap { words: [w0, w1] }
     }
     #[inline]
-    pub fn iopt_ios_id(&self) -> u64 {
-        (self.words[1] >> 24) & 0x00ff_ffff
-    }
+    pub fn iopt_ios_id(&self) -> u64 { 0 }
     #[inline]
     pub fn set_mapped_asid_only(self, asid: u64) -> Cap {
         match self.cap_type() {

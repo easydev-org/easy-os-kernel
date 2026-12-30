@@ -354,7 +354,6 @@ pub fn same_region_as(a: &Cap, b: &Cap) -> bool {
         captype::IO_PAGE_TABLE => b.cap_type() == captype::IO_PAGE_TABLE
             && a.io_page_table_base() == b.io_page_table_base(),
         captype::IO_SPACE => b.cap_type() == captype::IO_SPACE
-            && a.io_space_domain_id() == b.io_space_domain_id()
             && a.io_space_pci_device() == b.io_space_pci_device(),
         captype::VCPU => b.cap_type() == captype::VCPU && a.vcpu_ptr() == b.vcpu_ptr(),
         captype::IRQ_HANDLER => b.cap_type() == captype::IRQ_HANDLER

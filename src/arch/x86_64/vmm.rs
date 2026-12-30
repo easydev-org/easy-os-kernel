@@ -943,20 +943,19 @@ pub fn set_guest_msr_shadow(id: u64, which: u32, val: u64) {
 
 /// Windows/VMX side: I/O page-table (DMA domain) mechanism.
 pub fn iommu_create() -> Option<u64> { crate::arch::x86_64::iommu::create() }
-pub fn iommu_destroy(root: u64) { crate::arch::x86_64::iommu::destroy(root) }
-pub fn iommu_map(root: u64, iova: u64, hpa: u64, size: u64, perms: u64) -> bool {
-    crate::arch::x86_64::iommu::map(root, iova, hpa, size, perms)
+pub fn iommu_map_iopt(rid: u16, did: u16, ioaddr: u64, table_pa: u64) -> Result<u8, u64> {
+    crate::arch::x86_64::iommu::map_iopt(rid, did, ioaddr, table_pa)
 }
-pub fn iommu_unmap(root: u64, iova: u64) -> bool { crate::arch::x86_64::iommu::unmap(root, iova) }
-pub fn iommu_translate(root: u64, iova: u64) -> Option<(u64, u64)> { crate::arch::x86_64::iommu::translate(root, iova) }
-pub fn iommu_attach(root: u64, rid: u16) -> bool { crate::arch::x86_64::iommu::attach_device(root, rid) }
-pub fn iommu_context(root: u64, rid: u16) -> Option<(bool, u64, u64)> { crate::arch::x86_64::iommu::context_entry(root, rid) }
-pub fn iommu_set_context(root: u64, rid: u16, present: bool, asr: u64, aw: u64) -> bool { crate::arch::x86_64::iommu::set_context_entry(root, rid, present, asr, aw) }
-pub fn iommu_insert_table(asr: u64, ioaddr: u64, table_pa: u64) -> Option<u8> { crate::arch::x86_64::iommu::iopt_insert_table(asr, ioaddr, table_pa) }
-pub fn iommu_leaf_slot(asr: u64, ioaddr: u64) -> Option<u64> { crate::arch::x86_64::iommu::iopt_leaf_slot(asr, ioaddr) }
-pub fn iommu_write_leaf(slot_pa: u64, table_pa: u64, write: bool, read: bool) { crate::arch::x86_64::iommu::iopt_write_leaf(slot_pa, table_pa, write, read) }
-pub fn iommu_clear_context_root(root: u64, rid: u16, expected_root: u64) -> bool { crate::arch::x86_64::iommu::clear_context_root(root, rid, expected_root) }
-pub fn iommu_clear_iopt_leaf(asr: u64, ioaddr: u64, expected_pa: u64) -> bool { crate::arch::x86_64::iommu::clear_iopt_leaf(asr, ioaddr, expected_pa) }
+pub fn iommu_map_iopage(rid: u16, ioaddr: u64, hpa: u64, write: bool, read: bool) -> Result<(), u64> {
+    crate::arch::x86_64::iommu::map_iopage(rid, ioaddr, hpa, write, read)
+}
+pub fn iommu_unmap_iopage(rid: u16, ioaddr: u64, pa: u64) {
+    crate::arch::x86_64::iommu::unmap_iopage(rid, ioaddr, pa)
+}
+pub fn iommu_delete_iopt(rid: u16, ioaddr: u64, level: u8, table_pa: u64) {
+    crate::arch::x86_64::iommu::delete_iopt(rid, ioaddr, level, table_pa)
+}
+pub fn iommu_unmap_context(rid: u16) { crate::arch::x86_64::iommu::unmap_context(rid) }
 pub fn iommu_platform_attach_at(root: u64, base: u64) -> bool { crate::arch::x86_64::iommu::platform_attach_at(root, base) }
 /// Create an EPT root (zeroed 4-level table) — kernel-owned EPT object.
 pub fn ept_create() -> Option<u64> { crate::arch::x86_64::ept::create_root() }

@@ -787,13 +787,17 @@ pub fn guest_entry_int_info(_id: u64) -> Option<u64> { None }
 pub fn write_registers_from_mr(_id: u64, _tid: usize) -> bool { false }
 pub fn prepare_vmenter(_id: u64, _a: u64, _b: u64, _c: u64) {}
 
-pub fn iommu_set_context(_root: u64, _rid: u16, _present: bool, _asr: u64, _aw: u64) -> bool { false }
-pub fn iommu_insert_table(_asr: u64, _ioaddr: u64, _table_pa: u64) -> Option<u8> { None }
-pub fn iommu_leaf_slot(_asr: u64, _ioaddr: u64) -> Option<u64> { None }
-pub fn iommu_write_leaf(_slot_pa: u64, _table_pa: u64, _write: bool, _read: bool) {}
-pub fn iommu_clear_context_root(_root: u64, _rid: u16, _expected_root: u64) -> bool { false }
-
-pub fn iommu_clear_iopt_leaf(_asr: u64, _ioaddr: u64, _expected_pa: u64) -> bool { false }
+// seL4 aarch64/riscv have no x86 VT-d IOMMU capability API; these are the
+// x86-only IOPageTable / IOSpace operations (unreachable on this arch).
+pub fn iommu_map_iopt(_rid: u16, _did: u16, _ioaddr: u64, _table_pa: u64) -> Result<u8, u64> {
+    Err(crate::abi::SE_ILLEGAL_OPERATION)
+}
+pub fn iommu_map_iopage(_rid: u16, _ioaddr: u64, _hpa: u64, _write: bool, _read: bool) -> Result<(), u64> {
+    Err(crate::abi::SE_ILLEGAL_OPERATION)
+}
+pub fn iommu_unmap_iopage(_rid: u16, _ioaddr: u64, _pa: u64) {}
+pub fn iommu_delete_iopt(_rid: u16, _ioaddr: u64, _level: u8, _table_pa: u64) {}
+pub fn iommu_unmap_context(_rid: u16) {}
 
 pub fn clear_eptp(id: u64) {
     if let Some(v) = vcpu(id) { v.vttbr = 0; }

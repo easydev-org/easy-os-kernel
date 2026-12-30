@@ -5,6 +5,7 @@ pub(crate) mod boot;
 pub(crate) mod cap;
 pub(crate) mod errno;
 pub(crate) mod finalise;
+pub(crate) mod iommu;
 pub(crate) mod ipc;
 pub(crate) mod mcbench;
 pub(crate) mod mcs;

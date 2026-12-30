@@ -387,10 +387,6 @@ fn destroy_registry(id: u64) -> usize {
         crate::object::ioport_set_range(first, last, false);
         return 0;
     }
-    if crate::object::iospace_unregister(id) {
-        crate::vmm::iommu_destroy(id);
-        return 0;
-    }
     if crate::object::iopt_unregister(id) {
         unsafe { core::ptr::write_bytes(id as *mut u8, 0, 4096) };
         return 0;

@@ -1406,28 +1406,14 @@ pub fn ioport_range(id: u64) -> Option<(u64, u64)> {
 /// Create an IOSpace object (seL4 master_iospace_cap / IOMMU DMA domain): the
 /// backing I/O page-table root is allocated by the arch IOMMU module.
 pub fn create_iospace() -> Option<u64> {
+    // seL4 master_iospace_cap: the VT-d root table is kernel-global state
+    // (x86KSvtdRootTable); the master capability is CapData (0, 0) over it.
     let root = crate::vmm::iommu_create()?;
-    if !crate::object::iospace_register(root) { return None; }
     Some(root)
 }
 
 pub fn iospace_root(id: u64) -> Option<u64> {
     if crate::object::iospace_is_live(id) { Some(id) } else { None }
-}
-
-/// seL4 `lookup_vtd_context_slot`: IOSpace caps carry the PCI request id in
-/// their cap data (we store it in Cap.guard). Returns the IOMMU root PA and
-/// attaches the rid to the domain context table.
-pub fn iospace_bind_device(ios_id: u64, rid: u16) -> bool {
-    let root = match iospace_root(ios_id) { Some(r) => r, None => return false };
-    crate::vmm::iommu_attach(root, rid)
-}
-
-pub fn iospace_map(root: u64, iova: u64, hpa: u64, perms: u64) -> bool {
-    crate::vmm::iommu_map(root, iova, hpa, 4096, perms)
-}
-pub fn iospace_unmap(root: u64, iova: u64) -> bool {
-    crate::vmm::iommu_unmap(root, iova)
 }
 
 /// True when `pa` is the backing page of a live explicit EPT table object.

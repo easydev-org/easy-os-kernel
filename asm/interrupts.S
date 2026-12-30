@@ -180,6 +180,14 @@ isr_dev40:
     pushq $64        /* vector */
     jmp isr_common
 
+/* IOMMU fault event MSI (seL4 int_iommu = 156 = vector 0x9c). The kernel
+ * prints and clears the VT-d fault records (vtd_handle_fault). */
+    .global isr_iommu
+isr_iommu:
+    pushq $0            /* fake error code */
+    pushq $156          /* vector 0x9c */
+    jmp isr_common
+
     .global isr_dev41
 isr_dev41:
     pushq $0            /* fake error code */

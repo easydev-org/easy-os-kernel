@@ -206,6 +206,14 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     // the PIT on IRQ0; aarch64 qemu-virt uses the EL1 physical timer PPI 30.
     #[cfg(target_arch = "x86_64")]
     object::irq_reserve_timer(0);
+    #[cfg(target_arch = "x86_64")]
+    {
+        // seL4 init_irqs: `setIRQState(IRQReserved, irq_iommu)` when an IOMMU
+        // is present (irq_iommu = int_iommu - 0x20 = 124, vector 0x9c).
+        if acpi::dmar_count() > 0 {
+            object::irq_reserve_timer((crate::arch::x86_64::iommu::INT_IOMMU - 0x20) as u8);
+        }
+    }
     #[cfg(target_arch = "aarch64")]
     object::irq_reserve_timer(30);
     #[cfg(target_arch = "riscv64")]

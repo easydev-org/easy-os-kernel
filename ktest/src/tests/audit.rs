@@ -284,7 +284,9 @@ pub(crate) unsafe fn run() {
     #[cfg(target_arch = "x86_64")]
     {
         let ct = syscall_raw(SYS_DEBUG_CAP_IDENTIFY, CAP_IO_SPACE, 0, [0; 4], 0, 0).cap;
-        check(ct == 0 || ct >= 20, "audit_d26_iospace_cap_present_or_absent");
+        // seL4 x86_64: master_iospace_cap is cap_io_space_cap (tag 15) when a
+        // DMAR unit exists; a null cap when no IOMMU is present.
+        check(ct == 0 || ct == 15, "audit_d26_iospace_cap_present_or_absent");
     }
 
     // ---- D19/D20: aarch64 VCPU register/inject/ack VPPI ----
