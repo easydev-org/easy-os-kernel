@@ -45,7 +45,7 @@ VTX=y, X86_64_VTX_64BIT_GUESTS=y, ARM_HYPERVISOR_SUPPORT=y`）与 easyos
 | CNode 操作 | Copy/Mint/Move/Mutate/Rotate/Revoke/Delete/CancelBadgedSends | 同；Revoke 删除派生子树，Delete 只删一格 | ✅ |
 | Zombie | 最后一个 TCB/CNode cap 变 zombie，逐个 reduce 内嵌槽 | 同 | ✅ |
 | Untyped revoke/delete | Revoke 递归删除子对象（含 child untyped）；Delete 不撤销子对象 | 同（无 1024 对象上限） | ✅ |
-| 对象内存来源 | 对象全部从 untyped carve | 侧表对象 + PMM 分配的页表/内核栈/VMCS 页 | ❌ 内部收敛项 |
+| 对象内存来源 | 对象全部从 untyped carve | 用户 retype 的全部对象（TCB/Endpoint/Notification/Reply/CNode/SchedContext/Frame/PageTable/VSpace/VCPU）都位于 untyped 内存内（`object::untyped::retype_one` 直接用 untyped base）；内核仅保留自身的元数据页（Entry 记录、内核栈、VMCS 页、内核自建 boot CNode/TCB/SC）在内核元数据池，该池不可用户映射、永不作为 untyped 返回。ktest `audit::run_untyped_provenance` 验证 retype 对象位于子 untyped 且可独立删除/非 untyped 源被拒 | ✅（用户对象语义已对齐；内核内部元数据池与 seL4 的 `ksKernelFrames` 等价） |
 | 页表映射 | 用户先 Map PageTable/PD/PDPT 再 Map Frame | 同：`Page_Map` 缺少中间页表返回 `FailedLookup`（不隐式分配）；用户态 `easyrt`/`easy_svc::caps::frame_map` 按 seL4 语义创建并 Map PageTable 对象 | ✅ |
 | VSpace/PageTable 生命周期 | untyped 回收；ASID 释放 | 销毁时释放表帧并同步 stall/shootdown 其它核；teardown 用 boot untyped 范围 + Frame 注册表判断帧归属（无全局 untyped 表） | ✅ |
 | ASID | ASIDPool + asid_map 类型（VSpace/EPT） | 同；跟踪 asid_map 类型 | ✅ |

@@ -42,6 +42,7 @@ unsafe fn main() -> ! {
     tests::finalise::run();
     tests::iommu::run();
     tests::audit::run();
+    tests::audit::run_untyped_provenance();
     let failed = FAILED;
     if failed == 0 {
         put_str("KTEST_ALL_PASS\n");
