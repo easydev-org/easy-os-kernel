@@ -55,6 +55,38 @@ static mut MCB_NTFN: u64 = 0;
 static mut MCB_NTFN_DONE: u64 = 0;
 static mut MCB_NTFN_SUM: u64 = 0;
 static mut MCB_NTFN_N: u64 = 0;
+// Scheduler benchmark (sel4bench scheduler module counterpart): thread yield
+// and signal-to-high-priority-thread on the single core.
+static mut MCB_SCHED_EP: u64 = 0;
+static mut MCB_SCHED_HB: u64 = 0;
+static mut MCB_SCHED_DEP: u64 = 0;
+static mut MCB_SCHED_N: u64 = 0;
+static mut MCB_SCHED_DONE: u64 = 0;
+static mut MCB_SCHED_ROUND: u64 = 0;
+static mut MCB_SCHED_YIELD_SUM: u64 = 0;
+static mut MCB_SCHED_SIG_SUM: u64 = 0;
+static mut MCB_SCHED_SIG2_SUM: u64 = 0;
+static mut MCB_SCHED_HI_MID: u64 = 0;
+static mut MCB_SCHED_HI_END: u64 = 0;
+// Fault benchmark (sel4bench fault module counterpart): faulter thread does
+// SYS_CALL on a null cap (CapFault) in a loop; a handler thread receives the
+// fault IPC and replies.
+static mut MCB_FAULT_EP: u64 = 0;
+static mut MCB_FAULT_DEP: u64 = 0;
+static mut MCB_FAULT_REP: u64 = 0;
+static mut MCB_FAULT_N: u64 = 0;
+static mut MCB_FAULT_READY: u64 = 0;
+static mut MCB_FAULT_DONE: u64 = 0;
+static mut MCB_FAULT_SUM: u64 = 0;
+static mut MCB_FAULT_HS: u64 = 0;
+static mut MCB_FAULT_HE: u64 = 0;
+static mut MCB_FAULT_HS_SUM: u64 = 0;
+static mut MCB_FAULT_HE_SUM: u64 = 0;
+static mut MCB_SCHED_LOW_EP: u64 = 0;
+static mut MCB_SCHED_DONE_EP: u64 = 0;
+static mut MCB_SCHED_LOW_RDY: u64 = 0;
+static mut MCB_SCHED_SIGLOW_SUM: u64 = 0;
+static mut MCB_SCHED_NLOW: u64 = 0;
 
 #[inline]
 unsafe fn ts_before() -> u64 {
@@ -113,6 +145,159 @@ pub extern "C" fn mcbench_single_srv(_arg: u64) -> ! {
 /// Notification signalling client: Send on a notification cap MCB_NTFN_N
 /// times (first Send takes Idle -> Active; the rest take the Active badge-OR
 /// path), timing each Send with the cycle counter.
+/// Scheduler benchmark low-priority thread: measures N yields to a same-prio
+/// peer (none here on UP: yield returns immediately), then N signal->wait
+/// round trips to the high-priority thread.
+#[no_mangle]
+pub extern "C" fn mcbench_sched_lo(_arg: u64) -> ! {
+    unsafe {
+        let ep = core::ptr::read_volatile(&raw const MCB_SCHED_EP);
+        let hb = core::ptr::read_volatile(&raw const MCB_SCHED_HB);
+        let n = core::ptr::read_volatile(&raw const MCB_SCHED_N);
+        // 1) seL4_Yield round trip with a second same-priority runnable thread
+        //    is not available on a 1-vCPU UP kernel; time the syscall itself.
+        let mut ysum = 0u64;
+        for i in 0..n {
+            let t0 = ts_before();
+            let _ = syscall_raw(SYS_YIELD, 0, 0, [0; 4], 0, 0);
+            let t1 = ts_after();
+            if i >= 16 { ysum = ysum.wrapping_add(t1.wrapping_sub(t0)); }
+        }
+        core::ptr::write_volatile(&raw mut MCB_SCHED_YIELD_SUM, ysum);
+        // 2) signal high-prio thread (prio 200): it wakes, records a timestamp
+        //    and signals back on hb.
+        let mut ssum = 0u64;
+        let mut ssum2 = 0u64;
+        for i in 0..n {
+            let t0 = ts_before();
+            let _ = syscall_raw(SYS_SEND, ep, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
+            let _ = syscall_raw(SYS_WAIT, hb, 0, [0; 4], 0, 0);
+            let t1 = ts_after();
+            let hi_delta = core::ptr::read_volatile(&raw const MCB_SCHED_HI_MID);
+            if i >= 16 {
+                ssum = ssum.wrapping_add(t1.wrapping_sub(t0));
+                ssum2 = ssum2.wrapping_add(hi_delta);
+            }
+        }
+        core::ptr::write_volatile(&raw mut MCB_SCHED_SIG_SUM, ssum);
+        core::ptr::write_volatile(&raw mut MCB_SCHED_SIG2_SUM, ssum2);
+        // 3) signal to a low-prio thread (the high thread times Send to this
+        //    low thread blocked in Wait; we just wait for its signals here).
+        put_str("D1\n");
+        let rdy = core::ptr::read_volatile(&raw const MCB_SCHED_LOW_RDY);
+        let _ = syscall_raw(SYS_SEND, rdy, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
+        put_str("D2\n");
+        let low_ep = core::ptr::read_volatile(&raw const MCB_SCHED_LOW_EP);
+        let nlow = core::ptr::read_volatile(&raw const MCB_SCHED_NLOW);
+        for k in 0..nlow {
+            let _ = syscall_raw(SYS_WAIT, low_ep, 0, [0; 4], 0, 0);
+            if k < 2 { put_str("D3 "); put_dec(k); put_str("\n"); }
+        }
+        put_str("D4\n");
+        core::ptr::write_volatile(&raw mut MCB_SCHED_DONE, 1);
+        let dep = core::ptr::read_volatile(&raw const MCB_SCHED_DONE_EP);
+        let _ = syscall_raw(SYS_SEND, dep, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
+        loop { core::hint::spin_loop(); }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mcbench_sched_hi(_arg: u64) -> ! {
+    unsafe {
+        let ep = core::ptr::read_volatile(&raw const MCB_SCHED_EP);
+        let hb = core::ptr::read_volatile(&raw const MCB_SCHED_HB);
+        let n = core::ptr::read_volatile(&raw const MCB_SCHED_N);
+        for _ in 0..n {
+            let _ = syscall_raw(SYS_WAIT, ep, 0, [0; 4], 0, 0);
+            let t0 = ts_before();
+            let _ = syscall_raw(SYS_SEND, hb, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
+            let t1 = ts_after();
+            // Store the duration delta (the low thread may run the moment our
+            // Send wakes it, so separate mid/end words would race).
+            core::ptr::write_volatile(&raw mut MCB_SCHED_HI_MID, t1.wrapping_sub(t0));
+        }
+        // 3) signal the low-prio thread (blocked in Wait): wait for the
+        //    low thread's ready message, then time the Send syscall only.
+        {
+                let rdy = core::ptr::read_volatile(&raw const MCB_SCHED_LOW_RDY);
+            let _ = syscall_raw(SYS_WAIT, rdy, 0, [0; 4], 0, 0);
+            }
+        let low_ep = core::ptr::read_volatile(&raw const MCB_SCHED_LOW_EP);
+        let nlow = core::ptr::read_volatile(&raw const MCB_SCHED_NLOW);
+        let mut sl = 0u64;
+        for i in 0..nlow {
+            let t0 = ts_before();
+            let _ = syscall_raw(SYS_SEND, low_ep, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
+            let t1 = ts_after();
+            if i >= 16 { sl = sl.wrapping_add(t1.wrapping_sub(t0)); }
+        }
+        core::ptr::write_volatile(&raw mut MCB_SCHED_SIGLOW_SUM, sl);
+        // Park (blocking) at high priority so the low thread can finish and
+        // signal the monitor.
+        let _ = syscall_raw(SYS_WAIT, ep, 0, [0; 4], 0, 0);
+        core::ptr::write_volatile(&raw mut MCB_SCHED_DONE, 1);
+        loop { core::hint::spin_loop(); }
+    }
+}
+
+/// Fault handler thread: receive the faulter's CapFault IPC and reply.
+#[no_mangle]
+pub extern "C" fn mcbench_fault_handler(_arg: u64) -> ! {
+    unsafe {
+        let ep = core::ptr::read_volatile(&raw const MCB_FAULT_EP);
+        let rep = core::ptr::read_volatile(&raw const MCB_FAULT_REP);
+        let n = core::ptr::read_volatile(&raw const MCB_FAULT_N);
+        core::ptr::write_volatile(&raw mut MCB_FAULT_READY, 1);
+        for _ in 0..n {
+            let _ = syscall_raw(SYS_RECV, ep, 0, [0; 4], rep, 0);
+            let t0 = ts_before();
+            let _ = syscall_raw(SYS_SEND, rep, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
+            let t1 = ts_after();
+            let hs = core::ptr::read_volatile(&raw const MCB_FAULT_HS);
+            core::ptr::write_volatile(&raw mut MCB_FAULT_HE, t1);
+            if hs != 0 {
+                core::ptr::write_volatile(&raw mut MCB_FAULT_HS_SUM,
+                    core::ptr::read_volatile(&raw const MCB_FAULT_HS_SUM).wrapping_add(0));
+            }
+        }
+        let hs = core::ptr::read_volatile(&raw const MCB_FAULT_HS);
+        let he = core::ptr::read_volatile(&raw const MCB_FAULT_HE);
+        core::ptr::write_volatile(&raw mut MCB_FAULT_HE_SUM, he);
+        core::ptr::write_volatile(&raw mut MCB_FAULT_DONE, 1);
+        loop { core::hint::spin_loop(); }
+    }
+}
+
+/// Faulter thread: loop SYS_CALL on a null slot (CapFault -> fault IPC to the
+/// handler, which replies and resumes us here).
+#[no_mangle]
+pub extern "C" fn mcbench_faulter(_arg: u64) -> ! {
+    unsafe {
+        let n = core::ptr::read_volatile(&raw const MCB_FAULT_N);
+        // wait for the handler to block in Recv
+        while core::ptr::read_volatile(&raw const MCB_FAULT_READY) == 0 {
+            core::hint::spin_loop();
+        }
+        let mut sum = 0u64;
+        for i in 0..n {
+            let t0 = ts_before();
+            // A CPtr past the root CNode radix fails capability lookup with a
+            // CapFault (seL4 lookupSlot -> missing capability), which is sent to
+            // the thread's fault handler.
+            let _ = syscall_raw(SYS_CALL, 1u64 << 20, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
+            let t1 = ts_after();
+            // The final iteration is excluded (the monitor's wake-up on the
+            // fault-complete send lands there and can take a scheduling tick).
+            if i >= 16 && i + 1 < n { sum = sum.wrapping_add(t1.wrapping_sub(t0)); }
+        }
+        core::ptr::write_volatile(&raw mut MCB_FAULT_SUM, sum);
+        core::ptr::write_volatile(&raw mut MCB_FAULT_DONE, 1);
+        let dep = core::ptr::read_volatile(&raw const MCB_FAULT_DEP);
+        let _ = syscall_raw(SYS_SEND, dep, mi_new(0, 0, 0, 0), [0; 4], 0, 0);
+        loop { core::hint::spin_loop(); }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn mcbench_ntfn_send(_arg: u64) -> ! {
     unsafe {
@@ -685,6 +870,119 @@ pub(crate) unsafe fn run() {
                 } else {
                     put_str("MCBENCH ntfn-signal threadfail\n");
                 }
+            }
+        }
+    }
+
+    // ---- scheduler: two threads on the single core ----
+    // Sel4bench scheduler module: thread yield (two same-prio threads yield
+    // to each other), signal to high/low prio thread, thread signal round
+    // trip. easyos: two pinned threads on the single core; the low-prio
+    // thread signals a high-prio thread and blocks in Wait; the high-prio
+    // thread wakes, records the cycle counter and signals back.
+    {
+        let ep = make_endpoint();
+        let dep = make_endpoint();
+        let hb = make_endpoint();
+        if !is_err(ep) && !is_err(dep) && !is_err(hb) {
+            MCB_SCHED_EP = ep;
+            MCB_SCHED_HB = hb;
+            MCB_SCHED_DEP = dep;
+            MCB_SCHED_N = 200;
+            MCB_SCHED_NLOW = 200;
+            MCB_SCHED_LOW_EP = make_endpoint();
+            MCB_SCHED_DONE_EP = dep;
+            MCB_SCHED_LOW_RDY = make_endpoint();
+            MCB_SCHED_DONE = 0;
+            MCB_SCHED_ROUND = 0;
+            MCB_SCHED_YIELD_SUM = 0;
+            MCB_SCHED_SIG_SUM = 0;
+            MCB_SCHED_SIG2_SUM = 0;
+            // Low-prio thread (prio 100) runs yield loop; then signals the
+            // high-prio thread (prio 200) and blocks in Wait while it records
+            // the timestamp.
+            let lo = make_pinned_thread(mcbench_sched_lo as *const () as usize as u64, single_core, 4);
+            let hi = make_pinned_thread(mcbench_sched_hi as *const () as usize as u64, single_core, 5);
+            if !is_err(lo) && !is_err(hi) {
+                let _ = invoke_caps(lo, INV_TCBSETPRIORITY, &[100], &[SELF_TCB]);
+                let _ = invoke_caps(hi, INV_TCBSETPRIORITY, &[200], &[SELF_TCB]);
+
+                let _ = thread_resume(hi);
+                let _ = thread_resume(lo);
+                if bi(BI_NUM_NODES) == 1 {
+                    // Monitor (prio 255) blocks so the lower-prio scheduler
+                    // pair can run; the low-prio thread wakes us with a Send.
+                    let _ = recv_msg(dep);
+                } else {
+                    let t0 = arch_counter();
+                    while core::ptr::read_volatile(&raw const MCB_SCHED_DONE) == 0
+                        && arch_counter().wrapping_sub(t0) < MON_TIMEOUT
+                    { sys_yield(); core::hint::spin_loop(); }
+                }
+                if core::ptr::read_volatile(&raw const MCB_SCHED_DONE) != 0 {
+                    let n = core::ptr::read_volatile(&raw const MCB_SCHED_N);
+                    put_str("MCBENCH sched thread_yield=");
+                    put_dec(core::ptr::read_volatile(&raw const MCB_SCHED_YIELD_SUM) / n);
+                    put_str(" signal_high_prio=");
+                    put_dec(core::ptr::read_volatile(&raw const MCB_SCHED_SIG_SUM) / n);
+                    put_str(" signal_high_prio2=");
+                    put_dec(core::ptr::read_volatile(&raw const MCB_SCHED_SIG2_SUM) / n);
+                    put_str(" signal_low_prio=");
+                    let nl = core::ptr::read_volatile(&raw const MCB_SCHED_NLOW) - 16;
+                    put_dec(core::ptr::read_volatile(&raw const MCB_SCHED_SIGLOW_SUM) / nl);
+                    put_str("\n");
+                } else {
+                    put_str("MCBENCH sched timeout\n");
+                }
+                let _ = thread_suspend(lo);
+                let _ = thread_suspend(hi);
+            } else {
+                put_str("MCBENCH sched threadfail\n");
+            }
+        }
+    }
+
+    // ---- fault round trip: faulter CapFault -> handler -> reply ----
+    {
+        let fep = make_endpoint();
+        let rep = retype(boot_untyped(), OT_REPLY, 5, 1);
+        let dep = make_endpoint();
+        if !is_err(fep) && !is_err(rep) && !is_err(dep) {
+            MCB_FAULT_EP = fep;
+            MCB_FAULT_DEP = dep;
+            MCB_FAULT_REP = rep;
+            MCB_FAULT_N = 200;
+            MCB_FAULT_READY = 0;
+            MCB_FAULT_DONE = 0;
+            MCB_FAULT_SUM = 0;
+            let h = make_pinned_thread(mcbench_fault_handler as *const () as usize as u64, single_core, 4);
+            let f = make_pinned_thread(mcbench_faulter as *const () as usize as u64, single_core, 5);
+            if !is_err(h) && !is_err(f) {
+                // faulter's fault handler endpoint = fep (keeps its SC).
+                let r = invoke_caps(f, INV_TCBSETSPACE, &[0, 0], &[fep, SELF_CNODE, SELF_VSPACE]);
+                if r != 0 { put_str("MCBENCH fault setspace-fail\n"); }
+                let _ = thread_resume(h);
+                let _ = thread_resume(f);
+                if bi(BI_NUM_NODES) == 1 {
+                    let _ = recv_msg(dep);
+                } else {
+                    let t0 = arch_counter();
+                    while core::ptr::read_volatile(&raw const MCB_FAULT_DONE) == 0
+                        && arch_counter().wrapping_sub(t0) < MON_TIMEOUT
+                    { sys_yield(); core::hint::spin_loop(); }
+                }
+                if core::ptr::read_volatile(&raw const MCB_FAULT_DONE) != 0 {
+                    let n = core::ptr::read_volatile(&raw const MCB_FAULT_N) - 17;
+                    put_str("MCBENCH fault round_trip=");
+                    put_dec(core::ptr::read_volatile(&raw const MCB_FAULT_SUM) / n);
+                    put_str("\n");
+                } else {
+                    put_str("MCBENCH fault timeout\n");
+                }
+                let _ = thread_suspend(h);
+                let _ = thread_suspend(f);
+            } else {
+                put_str("MCBENCH fault threadfail\n");
             }
         }
     }

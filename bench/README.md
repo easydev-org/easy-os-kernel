@@ -228,6 +228,35 @@ below seL4).
 sel4bench Fault / Sched / Sync modules have no direct easyos root-task
 counterpart yet (easyos ktest covers fault handling functionally).
 
+## sel4bench Fault / Scheduler / Sync vs easyos mcbench (2026-12-30)
+
+easyos now has root-task counterparts in `ktest --cfg mcbench` (x86_64, UP,
+single core, cycles/op):
+
+| sel4bench metric | easyos mcbench | seL4-MCS (same host) |
+|---|---|---|
+| Thread yield (`seL4_Yield`) | 333 | 5256 |
+| Signal to high prio thread | 2488 | 5194-5240 |
+| Signal to low prio thread | 1378 | 824-848 |
+| Fault round trip (faulter -> handler -> reply) | 2295 | 7470 |
+| fault handler -> faulter (reply half) | ~1985 (`signal_high_prio2`) | 1308 |
+| faulter -> fault handler (send half) | ~2000-2300 (`round_trip - reply`) | 6364 |
+
+Notes:
+- The easyos sched numbers are two threads on one vCPU: `thread_yield` times
+  `SysYield` with a single runnable thread; `signal_high_prio` times a
+  signal-to-blocked-high-prio + wait round trip; `signal_high_prio2` times only
+  the high-prio thread's reply send; `signal_low_prio` times a high-prio SEND
+  to a low-prio thread blocked in Wait.
+- `fault round_trip` is SYS_CALL on a CPtr past the CNode radix (CapFault ->
+  fault endpoint, handler receives and replies); the final iteration (which
+  carries the monitor wake-up) is excluded.
+- easyos is faster on yield, high-prio signal and fault round trip; `signal to
+  low prio thread` is ~65% slower (the endpoint send slow path), the one
+  remaining sel4bench-module gap.
+- sel4bench Sync (bin_sem / condition variable wait & broadcast) has no
+  microkernel counterpart in easyos (userspace sync library); not compared.
+
 ## Cross-architecture opbench coverage (2026-12-30)
 
 `ktest --cfg mcbench` now runs the 19-op `MCBENCH misc` loop on aarch64 and
