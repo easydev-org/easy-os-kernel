@@ -1486,6 +1486,9 @@ pub(crate) fn next_interrupt_locked(core: usize, now: u64) -> u64 {
         let rt = rel_ready_time(h);
         if rt < next { next = rt; }
     }
+    // The domain schedule is still driven by the periodic 100 Hz tick (the
+    // domain duration values are configured in 100 Hz ticks); do not fold
+    // ksDomainTime into the counter-based deadline.
     next
 }
 
@@ -1938,14 +1941,19 @@ pub fn schedule() {
     let next = pick_next(prev);
     // seL4 `switchSchedContext()`: when switching to a thread whose SC differs
     // from the current SC (or the current SC was released), commit ksConsumed
-    // to the outgoing thread's SC (commitTime) before the switch.
-    if next != prev && prev != 0 {
-        let sc_prev = task(prev).sc_obj;
+    // to the outgoing thread's SC (commitTime) before the switch. When
+    // ksReprogram was set (timer IRQ / chargeBudget / postpone), commitTime
+    // runs for the outgoing thread as well (seL4 thread.c switchSchedContext).
+    {
+        let now = crate::sched::mcs::cur_time().max(crate::clock::now());
+        let sc_prev = if prev != 0 { task(prev).sc_obj } else { 0 };
         let sc_next = if next != 0 { task(next).sc_obj } else { 0 };
-        if sc_prev != sc_next || sc_prev == 0 {
-            let now = crate::sched::mcs::cur_time().max(crate::clock::now());
-            crate::sched::mcs::commit_time(now);
+        let reprogram = crate::sched::mcs::take_reprogram();
+        if prev != 0 && (prev == next && reprogram || next != prev && (sc_prev != sc_next || sc_prev == 0)) {
+            crate::sched::mcs::commit_time_for(prev, now);
         }
+        let _ = sc_prev;
+        let _ = sc_next;
     }
     if next != prev {
         unsafe {
@@ -1994,6 +2002,10 @@ pub fn schedule() {
         }
     }
     RESCHED_REQ[c].store(false, Ordering::Release);
+    // seL4 schedule() epilogue: `switchSchedContext(); if (ksReprogram)
+    // setNextInterrupt();` — program the one-shot timer for the selected
+    // thread's budget / release-queue head.
+    crate::sched::mcs::set_next_interrupt_locked();
 }
 
 /// seL4 `nextDomain`: advance to the next schedule entry (wrapping at the end
@@ -2506,7 +2518,7 @@ pub fn ap_scheduler_loop(core: usize) -> ! {
         for _ in 0..1024 { unsafe { arch_spin_hint() } }
     }
     crate::smp::AP_STAGE[core].0.store(11, Ordering::SeqCst);
-    crate::smp::enable_lapic_timer(0x20);
+    crate::smp::enable_lapic_timer_periodic(0x20);
     crate::cpu::enable_interrupts();
     init_kernel_stack(core);
     return_to_user();

@@ -40,6 +40,26 @@ pub fn rearm() {
     }
 }
 
+/// seL4 `ackDeadlineIRQ` (MCS): park the comparator in the far future so the
+/// level-triggered timer interrupt deasserts until `set_deadline_ticks`.
+pub fn ack_deadline() {
+    if crate::arch::riscv64::sbi::available() {
+        crate::arch::riscv64::sbi::set_timer(u64::MAX);
+    } else {
+        set_cmp(u64::MAX);
+    }
+}
+
+/// seL4 `setDeadline(deadline)`: absolute mtime deadline (one-shot). SBI
+/// set_timer or the per-hart CLINT mtimecmp (same as rearm, absolute value).
+pub fn set_deadline_ticks(counter_deadline: u64) {
+    if crate::arch::riscv64::sbi::available() {
+        crate::arch::riscv64::sbi::set_timer(counter_deadline);
+    } else {
+        set_cmp(counter_deadline);
+    }
+}
+
 /// Full bring-up: enable MTIE + arm the comparator. IRQs are unmasked by sched::run.
 /// Per-hart timer setup for an AP: arm this hart's comparator + enable MTIE.
 pub fn init_cpu() {

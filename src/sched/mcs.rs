@@ -28,7 +28,7 @@
 //!   * else postpone (thread stays runnable but unqueued until `awaken`
 //!     re-enqueues it when the head refill is ready again).
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::*;
 
@@ -36,6 +36,15 @@ use super::*;
 static CUR_TIME: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
 /// Per-core `ksConsumed`: ticks consumed since the last commit.
 static CONSUMED: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
+/// Per-core currently programmed one-shot deadline in hardware-counter units
+/// (so a later `set_next_interrupt` can only move the deadline earlier, never
+/// push an armed timer further out — seL4's ksCurTime + head.rAmount naturally
+/// keeps the same absolute deadline as `commitTime` consumes the head).
+static PROGRAMMED: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
+/// Per-core `ksReprogram` (seL4 thread.c): set when the scheduling state
+/// changed (timer IRQ, chargeBudget, postpone); the next schedule() commits
+/// ksConsumed (commitTime) and reprograms the one-shot timer.
+static REPROGRAM: [AtomicBool; MAX_CORES] = [const { AtomicBool::new(false) }; MAX_CORES];
 
 #[inline]
 fn core_idx() -> usize { crate::smp::this_cpu() & (MAX_CORES - 1) }
@@ -79,12 +88,19 @@ fn is_round_robin(sc: u64) -> bool {
     sc != 0 && crate::object::sc_live(sc) && crate::object::sc_sporadic_period(sc) == 0
 }
 
+/// Set this core's `ksReprogram` (seL4 `ksReprogram = true`).
+#[inline]
+pub fn set_reprogram() { REPROGRAM[core_idx()].store(true, Ordering::Relaxed); }
+#[inline]
+pub fn take_reprogram() -> bool { REPROGRAM[core_idx()].swap(false, Ordering::Relaxed) }
+
 /// seL4 `commitTime`: charge `ksConsumed` to the current SC's refill queue and
 /// add it to `scConsumed`; reset `ksConsumed`.
-pub fn commit_time(now: u64) -> u64 {
+pub fn commit_time(now: u64) -> u64 { commit_time_for(cur_tid(), now) }
+
+pub fn commit_time_for(tid: usize, now: u64) -> u64 {
     let c = core_idx();
     let consumed = CONSUMED[c].swap(0, Ordering::Relaxed);
-    let tid = cur_tid();
     if tid == 0 || !valid_tid(tid) { return consumed; }
     let t = task_ref(tid);
     let sc = t.sc_obj;
@@ -164,7 +180,11 @@ pub fn postpone(tid: usize) {
 pub fn charge_budget(tid: usize, consumed: u64, can_timeout_fault: bool) -> u64 {
     if tid == 0 || !valid_tid(tid) { return 0; }
     let sc = task_ref(tid).sc_obj;
-    let now = cur_time().max(crate::clock::now());
+    // Callers update timestamps first (MCS_DO_IF_BUDGET / timer_check /
+    // handleYield), so `cur_time()` is the reference time. Do NOT clamp with
+    // wall clock::now here: any drift between the cached time and the live
+    // counter would make `now` jump ahead of the SC refill schedule.
+    let now = cur_time();
 
     if sc != 0 && crate::object::sc_live(sc) {
         if is_round_robin(sc) {
@@ -178,6 +198,7 @@ pub fn charge_budget(tid: usize, consumed: u64, can_timeout_fault: bool) -> u64 
         crate::object::sc_charge_consumed(sc, consumed);
     }
     CONSUMED[core_idx()].store(0, Ordering::Relaxed);
+    set_reprogram();
     if is_runnable_state(task_ref(tid).state) {
         end_timeslice(tid, now, can_timeout_fault);
         request_resched();
@@ -235,16 +256,62 @@ pub fn check_budget_restart() -> bool {
 
 /// seL4 `awaken()`: while the release queue head is ready (`rTime <= now`),
 /// `tcbReleaseDequeue` it and `possibleSwitchTo` (enqueue on the ready queue).
-pub fn awaken(now: u64) {
+/// Returns true when at least one TCB was moved back to the ready queue.
+pub fn awaken(now: u64) -> bool {
     let _l = crate::sync::SCHED.lock();
+    awaken_locked(now)
+}
+
+fn awaken_locked(now: u64) -> bool {
     let c = crate::smp::this_cpu() & (MAX_CORES - 1);
+    let mut woke = false;
     while rel_head_ready_locked(c, now) {
         let head = unsafe { REL_HEAD_GET(c) };
         let Some(tid) = rq_dec_u32(head) else { break };
         rel_remove_locked(tid);
         if valid_tid(tid) && is_runnable_state(task_ref(tid).state) {
             rq_enqueue_locked(tid);
+            woke = true;
         }
+    }
+    woke
+}
+
+/// seL4 `setNextInterrupt()` (src/kernel/thread.c): program this core's timer
+/// to the earliest of
+///   * the current thread's SC head refill deadline (`ksCurTime + head.rAmount`),
+///   * the release queue head's ready time,
+///   * the domain-schedule expiry (when a multi-domain schedule is configured).
+/// The deadline is converted back to the hardware counter and written with
+/// `setDeadline` (x86 TSC-deadline MSR / aarch64 CNTP_CVAL / riscv mtimecmp).
+pub fn set_next_interrupt() {
+    let _l = crate::sync::SCHED.lock();
+    set_next_interrupt_locked();
+}
+
+pub(crate) fn set_next_interrupt_locked() {
+    let c = crate::smp::this_cpu() & (MAX_CORES - 1);
+    let now = cur_time();
+    let mut next = next_interrupt_locked(c, now);
+    if next == u64::MAX {
+        // Idle (no SC, empty release queue): wake on the next domain tick or a
+        // 10 ms safety deadline so idle time still makes progress.
+        next = now.saturating_add(crate::clock::us_to_ticks(10_000));
+    }
+    // seL4 `setDeadline(next_interrupt - getTimerPrecision())`: convert the
+    // tick delta to hardware-counter units relative to the live counter.
+    let prec = 1u64;
+    let delta_ticks = next.saturating_sub(now).saturating_sub(prec).max(1);
+    let delta_cnt = crate::clock::ticks_to_counter_delta(delta_ticks).max(1);
+    let now_cnt = crate::clock::counter_now();
+    let dl = now_cnt.wrapping_add(delta_cnt);
+    let c = crate::smp::this_cpu() & (MAX_CORES - 1);
+    let prev = PROGRAMMED[c].load(Ordering::Relaxed);
+    // Keep an already-armed earlier deadline: reprogramming from a fresh
+    // "now + budget" would otherwise push the timer out on every schedule().
+    if prev == 0 || dl < prev {
+        PROGRAMMED[c].store(dl, Ordering::Relaxed);
+        crate::arch::set_deadline_ticks(dl);
     }
 }
 
@@ -253,8 +320,15 @@ pub fn awaken(now: u64) {
 /// Returns true when the caller must reschedule (budget expired / Timeout
 /// fault delivered or thread postponed).
 pub fn timer_check() -> bool {
+    // The one-shot timer fired: the deadline is consumed.
+    let c = crate::smp::this_cpu() & (MAX_CORES - 1);
+    PROGRAMMED[c].store(0, Ordering::Relaxed);
     update_timestamp();
     let ok = check_budget();
-    awaken(cur_time());
-    !ok
+    let woke = awaken(cur_time());
+    // seL4 IRQTimer sets ksReprogram and handleInterruptEntry() always runs
+    // schedule(): commit ksConsumed to the SC and reprogram the deadline.
+    set_reprogram();
+    request_resched();
+    !ok || woke
 }

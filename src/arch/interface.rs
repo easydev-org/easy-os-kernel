@@ -84,6 +84,9 @@ pub trait Arch {
     fn counter() -> u64;
     /// Frequency (Hz) of `counter()`, 0 if unavailable.
     fn counter_hz() -> u64;
+    /// seL4 `setDeadline`: arm this core's one-shot timer at an absolute
+    /// hardware-counter deadline (MCS setNextInterrupt).
+    fn set_deadline_ticks(counter_deadline: u64);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -100,6 +103,8 @@ use crate::arch::riscv64::Riscv64 as Impl;
 pub fn counter() -> u64 { Impl::counter() }
 #[inline]
 pub fn counter_hz() -> u64 { Impl::counter_hz() }
+#[inline]
+pub fn set_deadline_ticks(counter_deadline: u64) { Impl::set_deadline_ticks(counter_deadline) }
 #[inline]
 pub const fn page_size() -> u64 { Impl::PAGE }
 #[inline]

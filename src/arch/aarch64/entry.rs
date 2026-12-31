@@ -474,7 +474,9 @@ fn irq_handler_arm_inner(f: &mut TrapFrame) -> *mut TrapFrame {
         crate::arch::aarch64::timer::irq_eoi(iar);
         return f as *mut TrapFrame;
     }
-    crate::arch::aarch64::timer::rearm();
+    // seL4 MCS IRQTimer: ackDeadlineIRQ (CNTP_CVAL = MAX) then charge budget;
+    // schedule() reprogrammes the one-shot deadline via setNextInterrupt.
+    crate::arch::aarch64::timer::ack_deadline();
     if intid != 1023 {
         crate::arch::aarch64::timer::irq_eoi(iar);
     }
@@ -496,6 +498,12 @@ fn irq_handler_arm_inner(f: &mut TrapFrame) -> *mut TrapFrame {
     // safe to yield (user mode); the caller reschedules away.
     let _ = crate::sched::service_stall_request(from_user);
     crate::sched::preempt(from_user);
+    if !from_user {
+        // Interrupted kernel/idle context: this path does not go through
+        // finish_user_trap(), so re-arm the deadline here (the idle loop's
+        // schedule() would also do it).
+        crate::sched::mcs::set_next_interrupt();
+    }
     // If preempt() switched away and later back, execution resumes HERE for THIS task
     // and we return THIS task's frame. Each task returns its own on-stack frame.
     f as *mut TrapFrame

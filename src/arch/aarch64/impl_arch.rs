@@ -87,4 +87,5 @@ impl Arch for AArch64 {
         unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) v, options(nomem, nostack)); }
         v
     }
+    fn set_deadline_ticks(counter_deadline: u64) { crate::arch::aarch64::timer::set_deadline_ticks(counter_deadline); }
 }

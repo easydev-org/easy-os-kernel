@@ -1,24 +1,23 @@
-//! Kernel timer tick accounting (internal only).
+//! Kernel time accounting (seL4 MCS `usToTicks`/`ticksToUs` model).
 //!
-//! The kernel provides only the mechanism: the timer interrupt increments an
-//! internal tick counter that the scheduler and MCS budget accounting read.
-//! There is no shared user-visible clock page — time semantics live entirely
-//! in user space, which reads the hardware counter directly (x86_64 `rdtsc`,
-//! aarch64 `CNTVCT_EL0`, riscv64 `rdtime`) and converts with the counter
-//! frequency (x86_64: BootInfo extra chunk `X86_TSC_FREQ`; aarch64:
-//! `CNTFRQ_EL0`; riscv64: the 10 MHz QEMU virt timebase).
-
+//! The kernel tick is 100 Hz (the timer interrupt rate, seL4 `TIMER_FREQUENCY`
+//! in easyos): `now()` counts ticks. MCS deadlines are programmed to the
+//! hardware counter (rdtsc / CNTVCT / rdtime) by converting a tick delta to
+//! counter units with the counter frequency (`ticks_to_counter`).
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// Timer interrupt frequency (Hz) programmed at boot.
+/// Counter frequency (Hz) = seL4 `TIMER_FREQUENCY`.
 static HZ: AtomicU64 = AtomicU64::new(0);
-/// Timer interrupts since boot.
+/// Timer interrupts since boot (statistics only; `now` uses the counter).
 static TICKS: AtomicU64 = AtomicU64::new(0);
+/// Hardware counter value at boot (origin of `now()`).
+static COUNTER0: AtomicU64 = AtomicU64::new(0);
 
 /// Program the timer frequency. Called once at boot after the PMM is up.
 pub fn init(hz: u32) {
     HZ.store(hz as u64, Ordering::Relaxed);
     TICKS.store(0, Ordering::Relaxed);
+    COUNTER0.store(crate::arch::counter(), Ordering::Relaxed);
 }
 
 /// Bump the tick counter — called from the timer ISR.
@@ -48,7 +47,18 @@ pub fn ticks_to_us(ticks: u64) -> u64 {
     ((ticks as u128 * 1_000_000u128) / h as u128) as u64
 }
 
-/// Current timer tick count (for sleep/timeouts/scheduling).
+/// seL4 `getCurrentTime` (tick units, 100 Hz in easyos).
 pub fn now() -> u64 {
     TICKS.load(Ordering::Relaxed)
+}
+
+/// Hardware counter value now (used to compute relative deadlines).
+pub fn counter_now() -> u64 { crate::arch::counter() }
+
+/// Convert a tick *delta* to hardware-counter units (relative to a counter
+/// value): used by `setDeadline` which takes the native counter.
+pub fn ticks_to_counter_delta(ticks: u64) -> u64 {
+    let h = HZ.load(Ordering::Relaxed).max(1);
+    let freq = crate::arch::counter_hz().max(1);
+    ((ticks as u128 * freq as u128) / h as u128) as u64
 }

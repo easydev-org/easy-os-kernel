@@ -17,6 +17,7 @@ pub fn this_cpu() -> usize {
     unsafe { core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack)) };
     (mpidr & 0xff) as usize
 }
+pub fn enable_lapic_timer_periodic(_vec: u32) { crate::arch::aarch64::timer::init(100); }
 pub fn enable_lapic_timer(_vec: u32) { crate::arch::aarch64::timer::init(100); }
 pub fn set_gs_core(_core: usize) {}
 pub fn gs_rsp_addr(_core: usize) -> u64 { 0 }

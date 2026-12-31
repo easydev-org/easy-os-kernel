@@ -282,7 +282,9 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
         return f;
     }
     if cause == MCAUSE_MTI || cause == MCAUSE_STI {
-        crate::arch::riscv64::timer::rearm();
+        // seL4 MCS IRQTimer: ackDeadlineIRQ (park the comparator) then charge
+        // budget; schedule() reprograms via setNextInterrupt (one-shot).
+        crate::arch::riscv64::timer::ack_deadline();
         crate::clock::tick();
         // seL4 IRQTimer: the timer line is kernel-owned (reserved, never issued
         // as an IRQHandler and never signalled to user space).
@@ -296,6 +298,7 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
         let _ = crate::sched::service_stall_request(from_user);
         crate::sched::preempt(from_user);
         if from_user { crate::sched::finish_user_trap(); }
+        crate::sched::mcs::set_next_interrupt();
         return f;
     }
     if cause == MCAUSE_ECALL_M {

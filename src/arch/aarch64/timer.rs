@@ -252,6 +252,23 @@ pub fn rearm() {
     }
 }
 
+/// seL4 `setDeadline(deadline)`: program CNTP_CVAL_EL0 to an absolute counter
+/// value (one-shot). Under VHE at EL2, CNTP_*_EL0 aliases CNTHP_*_EL2.
+pub fn set_deadline_ticks(counter_deadline: u64) {
+    unsafe {
+        core::arch::asm!("msr cntp_cval_el0, {}", in(reg) counter_deadline, options(nomem, nostack));
+    }
+}
+
+/// seL4 `ackDeadlineIRQ`: clear the timer condition before EOI (CNTP_CVAL to
+/// max) so a level-triggered PPI deasserts.
+pub fn ack_deadline() {
+    unsafe {
+        core::arch::asm!("msr cntp_cval_el0, {}", in(reg) u64::MAX, options(nomem, nostack));
+        core::arch::asm!("isb", options(nomem, nostack));
+    }
+}
+
 /// Full bring-up: GIC init + arm CNTP + unmask IRQs (DAIF.I). Call once at boot.
 /// Per-CPU GICv2 interface setup for an AP: enable the banked CPU interface and
 /// its priority mask. The distributor-side enables (SGI 1, CNTP/CNTV PPIs) are

@@ -122,4 +122,5 @@ impl Arch for X86_64 {
         ((hi as u64) << 32) | lo as u64
     }
     fn counter_hz() -> u64 { crate::cpu::tsc_hz() }
+    fn set_deadline_ticks(counter_deadline: u64) { crate::arch::x86_64::smp::set_deadline_ticks(counter_deadline); }
 }

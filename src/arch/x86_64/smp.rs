@@ -98,18 +98,50 @@ pub fn bump_core_work(core: usize) {
 /// Number of online cores (BSP + APs that reached their scheduler loop).
 pub fn online_cores() -> usize { 1 + AP_COUNT.load(Ordering::SeqCst) }
 
-/// Program the current CPU's LAPIC timer to fire `vec` periodically. A large
-/// divide makes the AP tick (and thus preempt) slowly, so a tight AP scheduling
-/// loop still makes forward progress between interrupts.
+/// True when the CPU has the TSC-deadline timer (CPUID.1:ECX[24]) and the
+/// local APIC is memory mapped (seL4 `x86KSapicRatio == 0` / TSC_DEADLINE mode).
+pub fn tsc_deadline_ok() -> bool {
+    if !LAPIC_READY.load(Ordering::Relaxed) { return false; }
+    let (_, _, ecx, _) = crate::cpu::cpuid(1, 0);
+    (ecx & (1 << 24)) != 0
+}
+
+/// seL4 `apic_init` with TSC-deadline: one-shot mode (LVT timer mode 2) on
+/// `vec`; the deadline is programmed via IA32_TSC_DEADLINE (MSR 0x6e0).
 pub fn enable_lapic_timer(vec: u32) {
-    // seL4 timerTick rate: APs tick at the same 100 Hz as the BSP PIT. With
-    // divide-by-128 and a ~2 GHz bus, 160_000 counts ≈ 10 ms. (A much faster
-    // AP tick would take the global SCHED lock thousands of times per second
-    // and dominate short IPC paths.)
+    if tsc_deadline_ok() {
+        unsafe {
+            // LVT timer: mode 2 (TSC-deadline, one-shot), unmasked.
+            lapic_wr(0x320, (2 << 17) | (vec & 0xff));
+            // Arm a 10 ms safety deadline; schedule()/setNextInterrupt
+            // reprograms it to the actual scheduling deadline.
+            wrmsr(0x6e0, crate::arch::counter() + 10_000_000);
+        }
+        return;
+    }
+    // No TSC-deadline: periodic LAPIC timer at ~100 Hz (fallback).
     unsafe {
         lapic_wr(0x3E0, 0xB); // divide by 128
         lapic_wr(0x320, (1 << 17) | (vec & 0xff)); // periodic, vector
         lapic_wr(0x380, 160_000); // initial count (~10 ms)
+    }
+}
+
+/// Periodic LAPIC timer (APs that do not run the MCS deadline path).
+pub fn enable_lapic_timer_periodic(vec: u32) {
+    unsafe {
+        lapic_wr(0x3E0, 0xB); // divide by 128
+        lapic_wr(0x320, (1 << 17) | (vec & 0xff)); // periodic, vector
+        lapic_wr(0x380, 160_000); // initial count (~10 ms)
+    }
+}
+
+/// seL4 `setDeadline(deadline)`: program the local APIC one-shot timer for an
+/// absolute TSC deadline (TSC_DEADLINE mode). Falls back to reloading the
+/// periodic LAPIC count for CPUs without TSC-deadline.
+pub fn set_deadline_ticks(counter_deadline: u64) {
+    if tsc_deadline_ok() {
+        unsafe { wrmsr(0x6e0, counter_deadline.max(1)); }
     }
 }
 

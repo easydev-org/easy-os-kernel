@@ -76,4 +76,5 @@ impl Arch for Riscv64 {
         v
     }
     fn counter_hz() -> u64 { crate::arch::riscv64::boot::timebase_hz() }
+    fn set_deadline_ticks(counter_deadline: u64) { crate::arch::riscv64::timer::set_deadline_ticks(counter_deadline); }
 }

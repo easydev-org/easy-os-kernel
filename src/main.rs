@@ -180,6 +180,9 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             smp::AP_GO.store(true, core::sync::atomic::Ordering::SeqCst);
             for _ in 0..80_000_000u64 { core::hint::spin_loop(); }
             let online = smp::AP_COUNT.load(core::sync::atomic::Ordering::SeqCst);
+            // seL4 apic_init: enable the BSP's LAPIC timer in TSC-deadline mode
+            // (vector 0x20, one-shot; setNextInterrupt programs the deadline).
+            smp::enable_lapic_timer(0x20);
             serial::write_str("[mk] SMP: cpus=");
             serial::write_u32(n as u32);
             serial::write_str(" APs launched=");

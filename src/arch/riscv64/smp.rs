@@ -15,6 +15,7 @@ pub fn this_cpu() -> usize {
     unsafe { core::arch::asm!("csrr {}, mhartid", out(reg) id, options(nomem, nostack)) };
     (id & 0xff) as usize
 }
+pub fn enable_lapic_timer_periodic(_vec: u32) { crate::arch::riscv64::timer::init(100); }
 pub fn enable_lapic_timer(_vec: u32) { crate::arch::riscv64::timer::init(100); }
 pub fn set_gs_core(_core: usize) {}
 pub fn gs_rsp_addr(_core: usize) -> u64 { 0 }

@@ -287,6 +287,11 @@ fn isr_dispatch_inner(f: &mut TrapFrame) {
             // The PIT timer line is kernel-owned (seL4 IRQTimer, irq 0 is
             // reserved and cannot be issued as a user IRQHandler).
             crate::timer::eoi();
+            // seL4 apic EOI: the same vector is also the LAPIC TSC-deadline
+            // one-shot timer (setNextInterrupt -> IA32_TSC_DEADLINE).
+            if crate::arch::x86_64::smp::LAPIC_READY.load(core::sync::atomic::Ordering::Relaxed) {
+                crate::smp::lapic_eoi();
+            }
             // MCS: charge the running task's scheduling-context budget each tick.
             // The budget is enforced in the scheduler's pick step (an exhausted
             // task is skipped until replenished) rather than by forcing an unsafe
