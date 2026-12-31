@@ -139,6 +139,16 @@ pub fn grant_root_caps(t: usize) -> bool {
             }
         }
     }
+    // P1-6: aarch64 SMMUv3 boot domain (installed by kmain_arm when the DTB
+    // describes an SMMU) is handed to the root task as the master IOSpace
+    // cap, the same seL4 master_iospace_cap slot as x86.
+    #[cfg(target_arch = "aarch64")]
+    {
+        let io = crate::arch::aarch64::iommu::boot_root();
+        if io != 0 {
+            let _ = crate::sched::give_cap_at(t, CAP_IO_SPACE, ObjKind::IOSpace(io), Rights::ALL, 0);
+        }
+    }
 
     // ---- InitThreadASIDPool (6) ----
     if let Some(pool) = object::create_asid_pool(0, root_cr3) {

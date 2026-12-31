@@ -581,7 +581,23 @@ pub extern "C" fn kmain_arm() -> ! {
                     crate::serial::write_u32(crate::arch::aarch64::iommu::smmu_clear_gerror(smmu_base) as u32);
                     crate::serial::write_str("\n");
                 }
-                let all = ok_ste && ok_prog && ok_map && ok_tr && ok_un && ok_ste_rb;
+                // Command queue: CFGI_STE + TLBI_S2_IPA + CMD_SYNC must be
+                // consumed by the model (CMDQ_CONS advances); event queue
+                // drain must see no pending fault (0 events) after the
+                // scratch map/unmap.
+                let ok_cfgi = crate::arch::aarch64::iommu::invalidate_ste(smmu_base, 0);
+                let ok_tlbi = crate::arch::aarch64::iommu::invalidate_iotlb(smmu_base, 1, scratch);
+                let mut first = (0u8, 0u32, 0u64);
+                let n_ev = crate::arch::aarch64::iommu::evtq_drain(smmu_base, Some(&mut first));
+                let ok_evt = n_ev == 0;
+                crate::serial::write_str("[mk-arm] SMMU cmdq cfgi=");
+                crate::serial::write_u32(ok_cfgi as u32);
+                crate::serial::write_str(" tlbi=");
+                crate::serial::write_u32(ok_tlbi as u32);
+                crate::serial::write_str(" evtq_n=");
+                crate::serial::write_u32(n_ev as u32);
+                crate::serial::write_str("\n");
+                let all = ok_ste && ok_prog && ok_map && ok_tr && ok_un && ok_ste_rb && ok_cfgi && ok_tlbi && ok_evt;
                 SMMU_READY.store(all, core::sync::atomic::Ordering::SeqCst);
                 if all {
                     crate::serial::write_str("[mk-arm] SMMU_OK\n");
