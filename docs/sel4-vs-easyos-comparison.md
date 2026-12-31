@@ -89,7 +89,7 @@ VTX=y, X86_64_VTX_64BIT_GUESTS=y, ARM_HYPERVISOR_SUPPORT=y`）与 easyos
 | aarch64 VCPU | seL4_VCPUReg 枚举、vGIC LR 注入、AckVPPI、VTCR_EL2 | 同（EL2 直接 run 语义，guest 退出经 VMEnter 返回） | ⚠️ 运行模型差异 |
 | stage-2 TLB | flushContext/flushTable | map/unmap/destroy 清 stage-2 TLB | ✅ |
 | cache 维护 | 解析 VA 到 PA，未映射静默成功，跨页 RangeError | 同 | ✅ |
-| IOMMU | x86 VT-d：IOSpace CapData(rid)、IOPageTable context/二级表、DMA 权限；ARM SMMUv2 SID/CB caps（CONFIG_ARM_SMMU） | x86 VT-d 对齐；aarch64 SMMUv3 域（stage-2 I/O 页表 + STE）、CR0/STRTAB_BASE/STRTAB_BASE_CFG/CR0ACK 编程经 QEMU `-machine virt,iommu=smmuv3` 实机验证（`scripts/smmu_smoke.sh`：SMMU_SMOKE_PASS，id=0x2730010 cr0=1 ack=1）。riscv 有域 API（riscv-iommu-pci 无内存映射节点未实机）。完整中断重映射未做 | ✅（x86 + arm SMMUv3 实机；中断重映射记录） |
+| IOMMU | x86 VT-d：IOSpace CapData(rid)、IOPageTable context/二级表、DMA 权限；ARM SMMUv2 的 SIDControl/CBControl/SID/CB caps（`seL4_CapSMMUSIDControl`/`seL4_CapSMMUCBControl`、`ARMSIDIssueSIDManager`/`ARMSIDBindCB`/`ARMCBIssueCBManager`，CONFIG_ARM_SMMU） | x86 VT-d 对齐；aarch64 SMMUv3 域（stage-2 I/O 页表 + 全局 stream table + 每域 VMID）、CMD_CFGI_STE/CMD_TLBI_S2_IPA + CMD_SYNC、EVTQ drain、GERROR，经 QEMU `-machine virt,iommu=smmuv3` 实机验证（`scripts/smmu_smoke.sh` SMMU_SMOKE_PASS cr0=0xd；`scripts/smmu_e2e.sh` SMMU_E2E_PASS）。riscv 有域 API（riscv-iommu-pci 无内存映射节点未实机）。完整中断重映射未做 | ⚠️ 能力模型偏差（见 §7.1） |
 | riscv 虚拟化 | seL4 riscv 无 VCPU | easyos 也无 ring-3 VCPU，保留内部 stage2 模块 | ✅ |
 
 ## 8. 测试
@@ -97,3 +97,18 @@ VTX=y, X86_64_VTX_64BIT_GUESTS=y, ARM_HYPERVISOR_SUPPORT=y`）与 easyos
 - 三架构 ktest（x86 KVM / aarch64 TCG / riscv64 TCG）全通过。
 - `easyrt/tests/abi_check.py` ABI 一致性检查通过。
 - `easy-os-coreland/tests/run_qemu.sh` QEMU 集成通过。
+
+
+## 7.1 aarch64 IOMMU 能力模型对照（P2-7）
+
+| 项目 | seL4 (CONFIG_ARM_SMMU, SMMUv2) | easyos aarch64 (SMMUv3) | 状态 |
+|---|---|---|---|
+| 控制 cap | `seL4_CapSMMUSIDControl`(12) / `seL4_CapSMMUCBControl`(13) | `CAP_IO_SPACE`(8) master IOSpace（与 x86 同一槽位） | 偏差（槽位/类型不同） |
+| 设备分配 | `ARMSIDIssueSIDManager(sid, root, index, depth)` 产生 SID cap；`ARMCBIssueCBManager(cb, ...)` 产生 CB cap | `platform` `OP_DOMAIN_CREATE(rid, domain)` 代理（seL4 VT-d 风格），kernel 域 API `iommu_create/attach_device/map/unmap` | 偏差（机制等价，接口不同） |
+| 绑定 | `ARMSIDBindCB(cb)`（SID cap 绑定已分配 VSpace 的 CB） | `attach_device(root, sid)` 写全局 stream table 的 STE（S2TTB + VMID），发 CMD_CFGI_STE | 偏差（无 SID/CB cap 对象） |
+| 页表 | CB 使用 VSpace 的 stage-1 页表（SMMUv2 两级翻译） | stage-2 I/O 页表（独立域 root，`stage2` 复用），DMA IOVA→HPA | 偏差（SMMUv3 stage-2 模型） |
+| 失效 | `invalidateSMMUTLBByASID`/`invalidateSMMUTLBByASIDVA` | `map/unmap` 后发 CMD_TLBI_S2_IPA + CMD_SYNC（轮询 CMDQ_CONS） | 已实现（等价语义） |
+| fault | `ARMSIDGetFault`/`ARMSIDClearFault`（SMMUv2 全局状态） | EVTQ drain（id/sid/syndrome）+ `smmu_gerror()`/`smmu_clear_gerror()` | 部分（无 fault→fault endpoint 路由） |
+
+结论：easyos aarch64 用 SMMUv3 + IOSpace 风格（与 x86 VT-d 统一），**未**实现 seL4 ARM 的 SID/CB 能力对象。
+若要与 seL4 ARM 完全对齐，需要新增 `SIDControl/SID/CBControl/CB` 对象与 `ARMSIDIssueSIDManager`/`ARMSIDBindCB` 等 invocation（属 P3 范围）；当前偏差已在此记录，避免误判为已对齐。
