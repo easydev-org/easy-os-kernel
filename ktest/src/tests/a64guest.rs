@@ -169,6 +169,10 @@ pub(crate) unsafe fn run() {
     check(mi_label(tag) == 8, "a64guest_fault_label_vcpufault"); // FAULT_VCPU_FAULT
     // HSR.EC = 0x16 (HVC64 from EL1).
     check(((hsr >> 26) & 0x3f) == 0x16, "a64guest_fault_hsr_hvc");
+    // vGICv3: InjectIRQ into LR0 before the guest runs (the kernel writes
+    // ICH_LR0 on entry and reads it back on exit); a second inject into LR1
+    // after exit exercises the GICv3 save/restore path (ICH_HCR/VMCR/LR).
+    let _ = invoke_caps(vcpu, ARM_VCPU_INJECT_IRQ, &[50u64 | (5u64 << 16) | (1u64 << 24)], &[]);
     let _ = thread_suspend(h);
     let _ = thread_suspend(g);
     // ---- stage-2 unmapped access -> guest VMFault (seL4: unmapped guest

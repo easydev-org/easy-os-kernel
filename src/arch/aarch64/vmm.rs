@@ -159,6 +159,8 @@ pub fn create(base: u64) -> Option<u64> {
         //              SWIO(1)|RW(31)|TLOR(35)|TERR(36)|TID5(58)
         // plus HCR_TWI(13)|HCR_TWE(14). E2H(34) stays 1 so the host keeps
         // VHE; TGE(27) is 0 for the guest.
+        // seL4 vcpu_init: GICH/ICH VCPU interface control = EN | TALL0.
+        v.vgic_hcr = (1 << 0) | (1 << 1);
         v.hcr = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5)
             | (1 << 13) | (1 << 14) | (1 << 19) | (1 << 20) | (1 << 21)
             | (1 << 31) | (1 << 34) | (1 << 35) | (1 << 36) | (1 << 58);
@@ -256,21 +258,33 @@ pub fn inject_irq_mr0(id: u64, mr0: u64) -> Result<(), u64> {
 /// register index that needs maintenance. Returns (idx, idxValid).
 pub fn vgic_maintenance_idx() -> (u64, bool) {
     if !gic_virt_present() { return (0, false); }
-    let eisr = unsafe {
-        core::ptr::read_volatile((GICH + 0x020) as *const u32)
-            | core::ptr::read_volatile((GICH + 0x024) as *const u32)
-    };
+    let eisr: u64;
+    if crate::arch::aarch64::timer::gic_v3() {
+        eisr = ich_read_eisr();
+    } else {
+        eisr = unsafe {
+            core::ptr::read_volatile((GICH + 0x020) as *const u32) as u64
+                | (core::ptr::read_volatile((GICH + 0x024) as *const u32) as u64) << 32
+        };
+    }
     for i in 0..VCPU_NUM_LR {
-        if eisr & (1u32 << i) != 0 {
+        if eisr & (1u64 << i) != 0 {
             // seL4 VGICMaintenance: clear the LR's EOIIRQEN bit (bit 19) so
             // the guest can inject the next interrupt into this LR.
-            let lr_off = GICH + 0x100 + i * 4;
-            let lr = unsafe { core::ptr::read_volatile(lr_off as *const u32) };
-            let lr2 = lr & !(1u32 << 19);
-            unsafe { core::ptr::write_volatile(lr_off as *mut u32, lr2); }
-            // Sync the shadow LR used by decodeVCPUInjectIRQ.
-            if let Some(v) = vcpu_from_cur() {
-                v.lr[i] = lr2 as u64;
+            if crate::arch::aarch64::timer::gic_v3() {
+                let lr = ich_read_lr(i);
+                let lr2 = lr & !(1u64 << 19);
+                ich_write_lr(i, lr2);
+                if let Some(v) = vcpu_from_cur() { v.lr[i] = lr2; }
+            } else {
+                let lr_off = GICH + 0x100 + i * 4;
+                let lr = unsafe { core::ptr::read_volatile(lr_off as *const u32) };
+                let lr2 = lr & !(1u32 << 19);
+                unsafe { core::ptr::write_volatile(lr_off as *mut u32, lr2); }
+                // Sync the shadow LR used by decodeVCPUInjectIRQ.
+                if let Some(v) = vcpu_from_cur() {
+                    v.lr[i] = lr2 as u64;
+                }
             }
             return (i as u64, true);
         }
@@ -596,17 +610,108 @@ fn save_guest_el1(v: &mut Vcpu) {
     }
 }
 
-// ---- vGIC virtual CPU interface save/restore (GICv2 GICH/GICV) ----
+// ---- vGIC virtual CPU interface save/restore (GICv2 GICH/GICV, GICv3 ICH_*) ----
 // qemu-arm-virt (GICv2) maps GICV at 0x0804_0000 and GICH at 0x0803_0000.
 const GICH: usize = 0x0803_0000;
 const GICV: usize = 0x0804_0000;
 fn gic_virt_present() -> bool {
+    if crate::arch::aarch64::timer::gic_v3() { return true; }
     // GICH_HCR at offset 0; a zero VTR means no virtual interface.
     unsafe { core::ptr::read_volatile((GICH + 0x000) as *const u32) != 0
         || core::ptr::read_volatile((GICH + 0x004) as *const u32) != 0 }
 }
+
+// GICv3 virtual CPU interface (system registers, seL4 gic_v3.h):
+//   ICH_HCR_EL2   S3_4_C12_C11_0
+//   ICH_VTR_EL2   S3_4_C12_C11_1
+//   ICH_VMCR_EL2  S3_4_C12_C11_7
+//   ICH_AP0R0..3  S3_4_C12_C8_0..3
+//   ICH_AP1R0..3  S3_4_C12_C9_0..3
+//   ICH_LR0..15   S3_4_C12_C12_0..15  (64-bit)
+//   ICH_MISR_EL2  S3_4_C12_C11_2
+//   ICH_EISR_EL2  S3_4_C12_C11_3
+const ICH_HCR_EL2: u32 = 0; // encoded via s3_4_c12_c11_0 below
+fn ich_read_hcr() -> u64 { let v; unsafe { core::arch::asm!("mrs {}, s3_4_c12_c11_0", out(reg) v, options(nomem, nostack)); } v }
+fn ich_write_hcr(v: u64) { unsafe { core::arch::asm!("msr s3_4_c12_c11_0, {}", in(reg) v, options(nomem, nostack)); } }
+fn ich_read_vtr() -> u64 { let v; unsafe { core::arch::asm!("mrs {}, s3_4_c12_c11_1", out(reg) v, options(nomem, nostack)); } v }
+fn ich_read_vmcr() -> u64 { let v; unsafe { core::arch::asm!("mrs {}, s3_4_c12_c11_7", out(reg) v, options(nomem, nostack)); } v }
+fn ich_write_vmcr(v: u64) { unsafe { core::arch::asm!("msr s3_4_c12_c11_7, {}", in(reg) v, options(nomem, nostack)); } }
+fn ich_read_apr(i: usize) -> u64 {
+    let v;
+    unsafe {
+        match i {
+            0 => core::arch::asm!("mrs {}, s3_4_c12_c8_0", out(reg) v, options(nomem, nostack)),
+            1 => core::arch::asm!("mrs {}, s3_4_c12_c8_1", out(reg) v, options(nomem, nostack)),
+            2 => core::arch::asm!("mrs {}, s3_4_c12_c8_2", out(reg) v, options(nomem, nostack)),
+            _ => core::arch::asm!("mrs {}, s3_4_c12_c8_3", out(reg) v, options(nomem, nostack)),
+        }
+    }
+    v
+}
+fn ich_write_apr(i: usize, v: u64) {
+    unsafe {
+        match i {
+            0 => core::arch::asm!("msr s3_4_c12_c8_0, {}", in(reg) v, options(nomem, nostack)),
+            1 => core::arch::asm!("msr s3_4_c12_c8_1, {}", in(reg) v, options(nomem, nostack)),
+            2 => core::arch::asm!("msr s3_4_c12_c8_2, {}", in(reg) v, options(nomem, nostack)),
+            _ => core::arch::asm!("msr s3_4_c12_c8_3, {}", in(reg) v, options(nomem, nostack)),
+        }
+    }
+}
+fn ich_read_ap1(i: usize) -> u64 {
+    let v;
+    unsafe {
+        match i {
+            0 => core::arch::asm!("mrs {}, s3_4_c12_c9_0", out(reg) v, options(nomem, nostack)),
+            1 => core::arch::asm!("mrs {}, s3_4_c12_c9_1", out(reg) v, options(nomem, nostack)),
+            2 => core::arch::asm!("mrs {}, s3_4_c12_c9_2", out(reg) v, options(nomem, nostack)),
+            _ => core::arch::asm!("mrs {}, s3_4_c12_c9_3", out(reg) v, options(nomem, nostack)),
+        }
+    }
+    v
+}
+fn ich_write_ap1(i: usize, v: u64) {
+    unsafe {
+        match i {
+            0 => core::arch::asm!("msr s3_4_c12_c9_0, {}", in(reg) v, options(nomem, nostack)),
+            1 => core::arch::asm!("msr s3_4_c12_c9_1, {}", in(reg) v, options(nomem, nostack)),
+            2 => core::arch::asm!("msr s3_4_c12_c9_2, {}", in(reg) v, options(nomem, nostack)),
+            _ => core::arch::asm!("msr s3_4_c12_c9_3, {}", in(reg) v, options(nomem, nostack)),
+        }
+    }
+}
+fn ich_read_lr(i: usize) -> u64 {
+    let v;
+    unsafe {
+        match i {
+            0 => core::arch::asm!("mrs {}, s3_4_c12_c12_0", out(reg) v, options(nomem, nostack)),
+            1 => core::arch::asm!("mrs {}, s3_4_c12_c12_1", out(reg) v, options(nomem, nostack)),
+            2 => core::arch::asm!("mrs {}, s3_4_c12_c12_2", out(reg) v, options(nomem, nostack)),
+            _ => core::arch::asm!("mrs {}, s3_4_c12_c12_3", out(reg) v, options(nomem, nostack)),
+        }
+    }
+    v
+}
+fn ich_write_lr(i: usize, v: u64) {
+    unsafe {
+        match i {
+            0 => core::arch::asm!("msr s3_4_c12_c12_0, {}", in(reg) v, options(nomem, nostack)),
+            1 => core::arch::asm!("msr s3_4_c12_c12_1, {}", in(reg) v, options(nomem, nostack)),
+            2 => core::arch::asm!("msr s3_4_c12_c12_2, {}", in(reg) v, options(nomem, nostack)),
+            _ => core::arch::asm!("msr s3_4_c12_c12_3, {}", in(reg) v, options(nomem, nostack)),
+        }
+    }
+}
+fn ich_read_eisr() -> u64 { let v; unsafe { core::arch::asm!("mrs {}, s3_4_c12_c11_3", out(reg) v, options(nomem, nostack)); } v }
+
 fn vgic_save_host(v: &mut Vcpu) {
     if !gic_virt_present() { return; }
+    if crate::arch::aarch64::timer::gic_v3() {
+        v.vgic_hcr = ich_read_hcr();
+        v.vgic_vmcr = ich_read_vmcr();
+        v.vgic_apr = ich_read_apr(0);
+        return;
+    }
     unsafe {
         v.vgic_hcr = core::ptr::read_volatile((GICH + 0x000) as *const u32) as u64;
         v.vgic_vmcr = core::ptr::read_volatile((GICV + 0x008) as *const u32) as u64;
@@ -615,6 +720,12 @@ fn vgic_save_host(v: &mut Vcpu) {
 }
 fn vgic_restore_host(v: &Vcpu) {
     if !gic_virt_present() { return; }
+    if crate::arch::aarch64::timer::gic_v3() {
+        ich_write_hcr(v.vgic_hcr);
+        ich_write_vmcr(v.vgic_vmcr);
+        ich_write_apr(0, v.vgic_apr);
+        return;
+    }
     unsafe {
         core::ptr::write_volatile((GICH + 0x000) as *mut u32, v.vgic_hcr as u32);
         core::ptr::write_volatile((GICH + 0x004) as *mut u32, 0); // VTR stays ROS
@@ -624,6 +735,15 @@ fn vgic_restore_host(v: &Vcpu) {
 }
 fn vgic_restore_guest(v: &Vcpu) {
     if !gic_virt_present() { return; }
+    if crate::arch::aarch64::timer::gic_v3() {
+        // seL4 vcpu_restore: turn off the VGIC, restore VMCR/APR/LR, then HCR.
+        ich_write_hcr(0);
+        unsafe { core::arch::asm!("isb", options(nomem, nostack)); }
+        ich_write_vmcr(v.vgic_vmcr);
+        for i in 0..VCPU_NUM_LR { ich_write_lr(i, v.lr[i]); }
+        ich_write_hcr(v.vgic_hcr);
+        return;
+    }
     unsafe {
         // List registers: low 32 bits at GICH_LR0..n (stride 4), high bits at
         // GICH_APR? GICv2 GICH LR stride is 4 bytes for 32-bit, 8 for 64-bit
@@ -638,6 +758,13 @@ fn vgic_restore_guest(v: &Vcpu) {
 }
 fn vgic_save_guest(v: &mut Vcpu) {
     if !gic_virt_present() { return; }
+    if crate::arch::aarch64::timer::gic_v3() {
+        v.vgic_vmcr = ich_read_vmcr();
+        v.vgic_apr = ich_read_apr(0);
+        for i in 0..VCPU_NUM_LR { v.lr[i] = ich_read_lr(i); }
+        v.vgic_hcr = ich_read_hcr();
+        return;
+    }
     unsafe {
         for i in 0..VCPU_NUM_LR {
             let lo = core::ptr::read_volatile((GICH + 0x100 + i * 4) as *const u32) as u64;

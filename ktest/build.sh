@@ -60,6 +60,9 @@ case "$ARCH" in
     if [ "${KTEST_EL2:-0}" = "1" ]; then
       AARCH64_MACHINE="virt,virtualization=on"
       AARCH64_CPU="max"
+      if [ "${KTEST_GICV3:-0}" = "1" ]; then
+        AARCH64_MACHINE="virt,gic-version=3,virtualization=on"
+      fi
     else
       AARCH64_MACHINE="virt,secure=on"
       AARCH64_CPU="cortex-a57"
