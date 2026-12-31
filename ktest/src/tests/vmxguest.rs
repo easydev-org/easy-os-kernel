@@ -1,10 +1,17 @@
 //! ktest: minimal VMX guest run (x86_64, QEMU -cpu host,+vmx).
 //!
 //! Proves the full seL4 VCPU path on easyos: EPT PML4 + guest pages (code at
-//! GPA 0 plus an identity 4-level page-table hierarchy), TCB_SetEPTRoot,
+//! GPA 0 plus a 4-level guest page-table hierarchy), TCB_SetEPTRoot,
 //! VCPU_SetTCB, VMCS guest state (64-bit long mode, flat segments), then
-//! SYS_VM_ENTER enters the guest and returns the HLT VM-exit (reason 12) in
-//! MR3. This is the kernel mechanism an easyos VMM drives.
+//! SYS_VM_ENTER enters the guest and returns the CPUID VM-exit (reason 10)
+//! in MR3; re-entering at RIP 2 (the guest's `hlt`) returns the HLT VM-exit
+//! (reason 12). This is the kernel mechanism an easyos VMM drives.
+//!
+//! seL4 vmenter ABI: MR0 = guest RIP, MR1 = primary processor controls,
+//! MR2 = VM-entry interruption info. The kernel writes MR1 to
+//! VMCS_CTL_PRIMARY on every entry (`vcpu_update_state_sysvmenter`), so the
+//! caller must pass the HLT-exiting control bit each time (passing 0 clears
+//! it and a guest `hlt` then spins forever instead of exiting).
 
 use crate::*;
 
@@ -36,8 +43,10 @@ pub(crate) unsafe fn run() {
     let gva = arch::DATA_VA + 0x2000;
     let w64 = |va: u64, off: u64, v: u64| core::ptr::write_volatile((va + off) as *mut u64, v);
     check(map_frame(SELF_VSPACE, pages[0], gva, R_READWRITE, 0) == 0, "vmxguest_map_code");
-    // Fill the whole page with HLT (0xF4) so any RIP lands on HLT.
+    // Code page: `cpuid` (0F A2) at RIP 0, `hlt` (F4) at RIP 2, rest `hlt`.
     for i in 0..4096usize { core::ptr::write_volatile((gva as *mut u8).add(i), 0xF4u8); }
+    core::ptr::write_volatile((gva as *mut u8).add(0), 0x0Fu8);
+    core::ptr::write_volatile((gva as *mut u8).add(1), 0xA2u8);
     let _ = invoke0(pages[0], page_unmap_label());
     check(map_frame(SELF_VSPACE, pages[1], gva, R_READWRITE, 0) == 0, "vmxguest_map_pml4");
     w64(gva, 0, pa[2] | 0x3);
@@ -49,7 +58,8 @@ pub(crate) unsafe fn run() {
     w64(gva, 0, pa[4] | 0x3);
     let _ = invoke0(pages[3], page_unmap_label());
     check(map_frame(SELF_VSPACE, pages[4], gva, R_READWRITE, 0) == 0, "vmxguest_map_pt");
-    w64(gva, 0, pa[0] | 0x3);
+    // PT[0]: linear 0 -> GPA 0 (the EPT translates GPA 0 -> the code page).
+    w64(gva, 0, 0x3);
     let _ = invoke0(pages[4], page_unmap_label());
     // EPT: code page at GPA 0 (guest RIP 0), page tables identity at their PAs.
     if invoke_caps(pages[0], X86_PAGE_MAP_EPT, &[0, R_READWRITE | 4, 0], &[ept]) != 0 {
@@ -112,25 +122,30 @@ pub(crate) unsafe fn run() {
     let entry_eff = if r == 0 { cur_mr(0) } else { 0 };
     check(r == 0 && entry_eff & (1 << 9) != 0, "vmxguest_entry_ia32e");
 
-
+    // seL4 vmenter ABI: MR0 = guest RIP, MR1 = primary controls (the kernel
+    // writes MR1 to VMCS_CTL_PRIMARY on every entry), MR2 = int info.
+    let ppc = (1u64 << 7) | (1u64 << 31);
+    // Entry 1: RIP 0 -> `cpuid` -> VM-exit reason 10.
     for i in 0..25 { *((ipc_buf() as *mut u64).add(IPC_W_MSG + i)) = 0; }
-    let o = syscall_raw(-32, 0, mi_new(0, 0, 0, 3), [0, 0, 0, 0], 0, 0);
+    let o = syscall_raw(-32, 0, mi_new(0, 0, 0, 3), [0, ppc, 0, 0], 0, 0);
     note_out(o);
     check(mi_label(o.info) == 1, "vmxguest_vmenter_result_fault");
     check(cur_mr(0) == 0, "vmxguest_mr0_rip0");
     let reason = cur_mr(3);
-    // VM-entry succeeded and the CPU returned a real VM-exit reason (not the
-    // VMFAIL marker 0xffff_ffff_ffff_ffff). The first exit is an EPT violation
-    // (0x30) on the guest page-table walk: the guest page tables are mapped
-    // through the EPT at their own PAs, which needs the remaining EPT layout
-    // work (see P3-PLAN §9.2).
-    check(reason != u64::MAX, "vmxguest_entered_and_exited");
-    if reason == 12 { check(true, "vmxguest_exit_hlt"); }
-    if reason != 12 {
+    check(reason == 10, "vmxguest_exit_cpuid");
+
+    // Entry 2: re-enter at RIP 2 -> `hlt` -> VM-exit reason 12.
+    for i in 0..25 { *((ipc_buf() as *mut u64).add(IPC_W_MSG + i)) = 0; }
+    let o2 = syscall_raw(-32, 0, mi_new(0, 0, 0, 3), [2, ppc, 0, 0], 0, 0);
+    note_out(o2);
+    check(mi_label(o2.info) == 1, "vmxguest_vmenter2_result_fault");
+    check(cur_mr(0) == 2, "vmxguest_mr0_rip2");
+    let reason2 = cur_mr(3);
+    check(reason2 == 12, "vmxguest_exit_hlt");
+    if reason2 != 12 {
         let r = invoke_caps(vcpu, X86_VCPU_READ_VMCS, &[0x4400], &[]);
         put_str("DBG vmxguest instr_err="); put_hex(if r == 0 { cur_mr(0) } else { 0xdead });
-        put_str(" fault_gpa="); put_hex(cur_mr(6));
-        put_str(" reason="); put_hex(reason);
+        put_str(" reason="); put_hex(reason2);
         put_str(" qual="); put_hex(cur_mr(4));
         put_str(" rip="); put_hex(cur_mr(0));
         put_str("\n");
