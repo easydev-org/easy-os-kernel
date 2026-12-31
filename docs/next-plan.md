@@ -163,7 +163,7 @@ invocation”。
   Untyped=2/CNode=10/TCB=12/VSpace=9/SC=22/SchedControl=24/IRQControl=14）。
 - [ ] `easy-os-servers` 适配：`init_rs` 槽位与 untyped 内存、`vmm_rs`/
   `easyemu_vmm_rs` EPT 对象迁移、`zonemgr_rs` untyped 化。
-- [ ] `easy-os-cube` / `unixulator` / `easy-os-userland` 依赖升级与回归。
+- [ ] `easy-os-zone` / `unixulator` / `easy-os-userland` 依赖升级与回归。
 - [ ] issue #22 linuxserver 复测并关闭；issue #27 逐项勾选关闭。
 
 ---
@@ -184,7 +184,7 @@ invocation”。
 | M3 | 阶段3 完成 | `syscall.rs` <600 行，ktest 拆模块，三架构全绿 |
 | M4 | 阶段4 完成 | SMP domain/revoke/cap_find 测试通过 |
 | M5 | 阶段5 完成 | 每线程 CSpace、notification badge、Root 移除 / Tcb-cap 寻址、seL4 CNode/Retype 签名等 ktest 通过 |
-| M6 | 阶段6 完成 | servers/cube/unixulator 回归通过，issue #22/#27 关闭 |
+| M6 | 阶段6 完成 | servers/zone/unixulator 回归通过，issue #22/#27 关闭 |
 
 ## 风险与注意事项
 
