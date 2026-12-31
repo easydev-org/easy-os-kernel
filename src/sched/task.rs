@@ -284,7 +284,14 @@ pub fn sc_tick(now: u64) -> bool {
                     // timeslice ended.
                     let _ = crate::object::sc_refill_charge(t.sc_obj, 1, now, crate::abi::MIN_BUDGET_TICKS);
                 }
+                // seL4 refill_budget_check: after charging, the timeslice ends
+                // when the head refill is not yet ready (rTime > now: the
+                // thread was charged ahead of its next period / merged refill)
+                // or has no budget left (< MIN_BUDGET). A sporadic SC whose
+                // budget just ran out therefore transitions to the Timeout
+                // fault at this tick instead of spinning until the next refill.
                 let exhausted = t.sc_obj == 0 || !crate::object::sc_live(t.sc_obj)
+                    || !crate::object::sc_refill_ready(t.sc_obj, now)
                     || !crate::object::sc_refill_sufficient(t.sc_obj);
                 if exhausted {
                     need_resched = true;

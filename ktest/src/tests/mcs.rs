@@ -5,6 +5,7 @@ use crate::*;
 pub(crate) unsafe fn run() {
     run_refill_exhaustion();
     run_round_robin_rotation();
+    run_timeout_fault();
     let sc_ctrl = bi(BI_SCHEDCONTROL);
 
     // 1) SchedControl_ConfigureFlags boundaries.
@@ -129,6 +130,81 @@ pub extern "C" fn mcs_spin_child(_arg: u64) -> ! {
             sys_yield();
         }
     }
+}
+
+/// Sporadic child with a tiny budget: spins until the budget is exhausted so
+/// the kernel delivers a Timeout fault to its timeout endpoint.
+#[no_mangle]
+pub extern "C" fn mcs_timeout_child(_arg: u64) -> ! {
+    unsafe {
+        core::ptr::write_volatile(&raw mut MCS_TO_CHILD_RAN, 1);
+        // Busy spin (no syscalls) so the PIT tick charges this SC while it is
+        // the current thread; the timeout handler then blocks it on the fault.
+        loop { core::hint::spin_loop(); }
+    }
+}
+static mut MCS_TO_CHILD_RAN: u64 = 0;
+static mut MCS_TO_STACK: [u8; 8192] = [0; 8192];
+
+/// seL4 MCS Timeout fault delivery (`TCB_SetTimeoutEndpoint`): a sporadic
+/// thread whose SC budget expires gets a Timeout fault (label 5, MR0 = badge,
+/// MR1 = consumed us) delivered to its timeout endpoint; the handler blocks
+/// on the fault reply and the parent receives it. This is the mechanism the
+/// futex MCS wait (`easy-svc::futex::wait_mcs`) relies on.
+pub(crate) unsafe fn run_timeout_fault() {
+    let sc_ctrl = bi(BI_SCHEDCONTROL);
+    let t = make_tcb();
+    check(!is_err(t), "mcs_to_tcb_create");
+    let ipb = make_frame();
+    check(!is_err(ipb), "mcs_to_ipb_create");
+    #[cfg(target_arch = "riscv64")]
+    let buf = arch::DATA_VA + 0x9000;
+    #[cfg(not(target_arch = "riscv64"))]
+    let buf = IPC_BUF_VA + 14 * 0x1000;
+    let r = map_frame(SELF_VSPACE, ipb, buf, R_READWRITE, 0);
+    check(r == 0, "mcs_to_ipb_map");
+    let r = invoke_caps(t, INV_TCBCONFIGURE, &[0, 0, buf], &[SELF_CNODE, SELF_VSPACE, ipb]);
+    check(r == 0, "mcs_to_configure");
+    let sc = make_sched_context(8);
+    check(!is_err(sc), "mcs_to_sc_create");
+    // budget 30 ms, period 400 ms (sporadic: budget < period).
+    let r = invoke_caps(sc_ctrl, INV_SCHEDCONTROLCONFIGUREFLAGS, &[30_000, 400_000, 0, 0, 0], &[sc]);
+    check(r == 0, "mcs_to_sc_configure");
+    let r = invoke_caps(t, INV_TCBSETSCHEDPARAMS, &[255, 255], &[SELF_TCB, sc, 0]);
+    check(r == 0, "mcs_to_bind_sc");
+    // Timeout endpoint with SEND|GRANT: seL4 valid_fault_handler requires
+    // grant (or grant_reply) on an endpoint timeout handler.
+    let tep0 = make_endpoint();
+    check(!is_err(tep0), "mcs_to_ep_create");
+    let tep = cap_mint(tep0, R_SEND | R_GRANT, 0);
+    check(!is_err(tep), "mcs_to_ep_mint");
+    let r = invoke_caps(t, INV_TCBSETTIMEOUTENDPOINT, &[], &[tep]);
+    check(r == 0, "mcs_to_set_endpoint");
+    let top = ((&raw mut MCS_TO_STACK as usize) + 8192 - 16) & !15usize;
+    write_thread_entry(t, mcs_timeout_child as *const () as usize as u64, top as u64);
+    core::ptr::write_volatile(&raw mut MCS_TO_CHILD_RAN, 0);
+    let r = thread_resume(t);
+    check(r == 0, "mcs_to_resume");
+    // Wait until the child actually runs (it sets MCS_TO_CHILD_RAN first).
+    let mut spins0 = 0u64;
+    while core::ptr::read_volatile(&raw const MCS_TO_CHILD_RAN) == 0 && spins0 < 200_000 {
+        sys_yield(); spins0 += 1;
+    }
+    check(core::ptr::read_volatile(&raw const MCS_TO_CHILD_RAN) == 1, "mcs_to_child_ran");
+    // Block on the timeout endpoint: the child spins on the CPU until its
+    // budget expires; the kernel then sends the Timeout fault to `tep`, which
+    // wakes this blocked receiver.
+    // seL4 MCS Recv needs a Reply object cap in the reply register; the Timeout
+    // fault send is a non-call fault IPC (do_call=false), so a plain Wait
+    // (SYS_WAIT, no reply phase) receives it.
+    // Receive on the original endpoint cap (full rights): the minted `tep`
+    // above has only SEND|GRANT for TCB_SetTimeoutEndpoint and cannot receive.
+    let o = syscall_raw(SYS_WAIT, tep0, 0, [0; 4], 0, 0);
+    let label = mi_label(o.info);
+    check(label == 5, "mcs_to_fault_timeout_label");
+    check(o.mr[0] == 0, "mcs_to_fault_badge");
+    check(o.mr[1] > 0, "mcs_to_fault_consumed_nonzero");
+    let _ = thread_suspend(t);
 }
 
 /// seL4 MCS refill-queue semantics: a sporadic SC's budget is charged into
