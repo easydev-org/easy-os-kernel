@@ -1028,10 +1028,6 @@ pub(crate) static BOOT_UNTYPED_OFF: SyncCell<u64> = SyncCell::new(0);
 pub(crate) static BOOT_UNTYPED_LEN: AtomicU64 = AtomicU64::new(0);
 
 
-/// Create an object of `ty` with a preallocated MMIO base/len (legacy helper;
-/// object kinds without an Entry-backed representation return None).
-pub fn create_full(_ty: ObjType, _mmio_base: u64, _mmio_len: u64) -> Option<u64> { None }
-
 /// seL4 `endpoint_t`: an endpoint's send/receive wait queues live in the
 /// endpoint object's own untyped memory at the object base (16 bytes, zeroed
 /// on retype => empty queues).

@@ -1380,16 +1380,27 @@ pub fn task_of_vcpu(vcpu_id: u64) -> Option<usize> {
     if tid > 0 && (tid as usize) < crate::sched::task_count() { Some(tid as usize) } else { None }
 }
 
+/// Generic VCPU register access for the x86 ReadVMCS/WriteVMCS invocations.
+/// x86 uses VMCS field access; aarch64 uses the seL4 VCPUReg ABI
+/// (`ARMVCPU_ReadReg`/`WriteReg`) and has no VMCS invocation.
 pub fn vcpu_vmread(vcpu_id: u64, field: u64) -> Option<u64> {
     let h = vcpu_handle(vcpu_id)?;
-    crate::vmm::vmread_field(h, field as u32)
+    #[cfg(target_arch = "x86_64")]
+    { crate::vmm::vmread_field(h, field as u32) }
+    #[cfg(target_arch = "aarch64")]
+    { crate::vmm::vcpu_read_reg(h, field as u32) }
+    #[cfg(target_arch = "riscv64")]
+    { let _ = (h, field); None }
 }
 
 pub fn vcpu_vmwrite(vcpu_id: u64, field: u64, val: u64) -> bool {
-    match vcpu_handle(vcpu_id) {
-        Some(h) => crate::vmm::vmwrite_field(h, field as u32, val),
-        None => false,
-    }
+    let Some(h) = vcpu_handle(vcpu_id) else { return false };
+    #[cfg(target_arch = "x86_64")]
+    { crate::vmm::vmwrite_field(h, field as u32, val) }
+    #[cfg(target_arch = "aarch64")]
+    { crate::vmm::vcpu_write_reg(h, field as u32, val) }
+    #[cfg(target_arch = "riscv64")]
+    { let _ = (h, field, val); false }
 }
 
 /// TCB-bound VCPU object id (seL4 tcbArch.tcbVCPU).

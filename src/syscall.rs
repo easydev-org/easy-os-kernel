@@ -2546,24 +2546,10 @@ fn decode_irq_handler_invocation(a: &Args, irq_id: u64) -> Result<(), u64> {
                 _ => { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
             };
             if !object::bind_irq_via_handler(irq_id, nid) { return Err(SE_ILLEGAL_OPERATION); }
-            // x86: route the GSI to a distinct vector so the IDT dispatches it
-            // to the bound notification (vector 0x40 + gsi).
             // IOAPIC pins for user GSIs are programmed by the
             // X86IRQIssueIRQHandlerIOAPIC invocation itself (seL4
-            // invokeIssueIRQHandlerIOAPIC). For the legacy IRQIssueIRQHandler
-            // ISA numbers (1..15) QEMU routes GSI == irq; program the pin once
-            // and remember it so AckIRQ can unmask it. IRQ0 is the kernel PIT
-            // timer (reserved, never issueable).
-            #[cfg(target_arch = "x86_64")]
-            {
-                let irq = object::irq_of_handler(irq_id);
-                if irq != 255 && object::irq_handler_pin(irq_id).is_none() && irq >= 1 && irq < 16 {
-                    let vec = 0x40 + irq;
-                    if crate::arch::x86_64::ioapic::map_pin(0, irq as u32, 1, 1, vec) {
-                        object::set_irq_handler_pin(irq_id, 0, irq);
-                    }
-                }
-            }
+            // invokeIssueIRQHandlerIOAPIC); there is no legacy ISA-number
+            // IRQIssueIRQHandler path on x86.
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
             Ok(())

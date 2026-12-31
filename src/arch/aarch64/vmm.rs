@@ -211,10 +211,6 @@ pub fn vcpu_read_reg(id: u64, field: u32) -> Option<u64> {
     })
 }
 
-// Legacy aliases used by the generic virtual-machine helpers.
-pub fn vmwrite_field(id: u64, field: u32, val: u64) -> bool { vcpu_write_reg(id, field, val) }
-pub fn vmread_field(id: u64, field: u32) -> Option<u64> { vcpu_read_reg(id, field) }
-
 /// seL4 `decodeVCPUInjectIRQ` (aarch64): MR0 packs vid[15:0], priority[23:16],
 /// group[31:24], index[39:32]. Stores the vGIC list register and validates
 /// the ranges exactly as seL4 does.
