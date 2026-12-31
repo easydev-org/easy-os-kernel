@@ -829,6 +829,12 @@ pub(crate) unsafe fn new_thread(entry: u64) -> u64 {
     let r = invoke_caps(tcb, INV_TCBCONFIGURE,
         &[0, 0, buf_va], &[SELF_CNODE, SELF_VSPACE, ipcbuf_frame]);
     if is_err(r) { return r; }
+    // seL4: an SC must be configured (SchedControl_ConfigureFlags) before a
+    // thread bound to it is schedulable (sc_active). Use a 10 ms x 10 ms
+    // round-robin slice for the test threads.
+    let sc_ctrl = bi(BI_SCHEDCONTROL);
+    let _ = invoke_caps(sc_ctrl, INV_SCHEDCONTROLCONFIGUREFLAGS,
+        &[10_000, 10_000, 0, 0, 0], &[sc]);
     let r = invoke_caps(tcb, INV_TCBSETSCHEDPARAMS, &[255, 255], &[SELF_TCB, sc, 0]);
     if is_err(r) { return r; }
     // Write initial registers: entry + stack top.

@@ -167,6 +167,10 @@ pub struct Task {
     pub sched_prev: u32,
     pub sched_next: u32,
     pub sched_queued: bool,
+    /// seL4 `tcbInReleaseQueue` + release-queue links (sorted by rTime).
+    pub rel_prev: u32,
+    pub rel_next: u32,
+    pub rel_queued: bool,
     // seL4 tcb_t fields: the thread struct is the TCB object's in-memory state.
     pub tid: i32,
     pub name: [u8; 16],
@@ -228,6 +232,7 @@ impl Task {
             queued_send_ep: 0, queued_recv_ep: 0,
             ep_prev: 0, ep_next: 0, ep_side: 0,
             sched_prev: 0, sched_next: 0, sched_queued: false,
+            rel_prev: 0, rel_next: 0, rel_queued: false,
             tid: -1, name: [0u8; 16], ept: 0, extra_gp: 0, fpu: FpuArea::init_state(), flags: 0,
         }
     }
@@ -1364,6 +1369,126 @@ pub(crate) fn rq_remove_from_core_locked(core: usize, tid: usize) {
     RQ_COUNT[c].0.fetch_sub(1, Ordering::Relaxed);
 }
 
+/// seL4 `ksReleaseQueue` (per core): a doubly-linked list of postponed
+/// TCBs sorted by `refill_head(sc)->rTime` (tcb.c tcbReleaseEnqueue /
+/// tcbReleaseDequeue / find_time_after). Threads in this queue are RUNNABLE
+/// but not in a ready queue; `awaken()` moves the ready ones back.
+static REL_HEAD: [core::sync::atomic::AtomicU32; MAX_CORES] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; MAX_CORES];
+static REL_TAIL: [core::sync::atomic::AtomicU32; MAX_CORES] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; MAX_CORES];
+
+/// Ready time (head refill rTime) of a queued TCB; u64::MAX when no SC.
+#[inline]
+fn rel_ready_time(tid: usize) -> u64 {
+    let t = task_ref(tid);
+    if t.sc_obj == 0 { return u64::MAX; }
+    crate::object::sc_refill_head(t.sc_obj).map(|h| h.0).unwrap_or(u64::MAX)
+}
+
+/// seL4 `tcbReleaseEnqueue`: insert `tid` into its affinity core's release
+/// queue in sorted rTime order; sets `tcbInReleaseQueue`.
+pub(crate) fn rel_enqueue(tid: usize) { rel_enqueue_locked(tid) }
+pub(crate) fn rel_enqueue_locked(tid: usize) {
+    if !valid_tid(tid) { return; }
+    let p = task(tid).pref_cpu as usize;
+    let c = if p < MAX_CORES { p } else { crate::smp::this_cpu() & (MAX_CORES - 1) };
+    if task_ref(tid).sched_queued { rq_remove_locked(tid); }
+    if task_ref(tid).rel_queued { return; }
+    let new_t = rel_ready_time(tid);
+    let head = REL_HEAD[c].load(Ordering::Relaxed);
+    let tail = REL_TAIL[c].load(Ordering::Relaxed);
+    let tm = task_mut(tid);
+    tm.rel_prev = 0;
+    tm.rel_next = 0;
+    tm.rel_queued = true;
+    if head == 0 {
+        REL_HEAD[c].store(rq_enc(tid), Ordering::Relaxed);
+        REL_TAIL[c].store(rq_enc(tid), Ordering::Relaxed);
+        return;
+    }
+    // Insert before the first node whose ready time is > new_t (sorted).
+    let mut cur = head;
+    let mut insert_before = 0u32;
+    while let Some(n) = rq_dec(cur) {
+        if rel_ready_time(n) > new_t { insert_before = cur; break; }
+        let nx = task(n).rel_next;
+        if nx == 0 { break; }
+        cur = nx;
+    }
+    if insert_before == 0 {
+        // append after tail
+        task_mut(tid).rel_prev = tail;
+        if let Some(tn) = rq_dec(tail) { task_mut(tn).rel_next = rq_enc(tid); }
+        REL_TAIL[c].store(rq_enc(tid), Ordering::Relaxed);
+    } else {
+        let before = rq_dec(insert_before).unwrap();
+        let prev = task(before).rel_prev;
+        task_mut(tid).rel_prev = prev;
+        task_mut(tid).rel_next = insert_before;
+        task_mut(before).rel_prev = rq_enc(tid);
+        if prev == 0 {
+            REL_HEAD[c].store(rq_enc(tid), Ordering::Relaxed);
+        } else if let Some(pn) = rq_dec(prev) {
+            task_mut(pn).rel_next = rq_enc(tid);
+        }
+    }
+}
+
+/// seL4 `tcbReleaseRemove`: unlink `tid` from its core's release queue.
+pub(crate) fn rel_remove_locked(tid: usize) {
+    if !valid_tid(tid) || !task_ref(tid).rel_queued { return; }
+    let p = task(tid).pref_cpu as usize;
+    let c = if p < MAX_CORES { p } else { crate::smp::this_cpu() & (MAX_CORES - 1) };
+    let prev = task_ref(tid).rel_prev;
+    let next = task_ref(tid).rel_next;
+    if prev != 0 {
+        if let Some(pn) = rq_dec(prev) { task_mut(pn).rel_next = next; }
+    } else { REL_HEAD[c].store(next, Ordering::Relaxed); }
+    if next != 0 {
+        if let Some(nn) = rq_dec(next) { task_mut(nn).rel_prev = prev; }
+    } else { REL_TAIL[c].store(prev, Ordering::Relaxed); }
+    let tm = task_mut(tid);
+    tm.rel_prev = 0;
+    tm.rel_next = 0;
+    tm.rel_queued = false;
+}
+
+/// seL4 `release_q_non_empty_and_ready`: head of the release queue is ready
+/// (head.rTime <= ksCurTime).
+pub(crate) unsafe fn REL_HEAD_GET(core: usize) -> u32 { REL_HEAD[core & (MAX_CORES - 1)].load(Ordering::Relaxed) }
+pub(crate) fn rq_dec_u32(v: u32) -> Option<usize> { if v == 0 { None } else { Some((v - 1) as usize) } }
+
+pub(crate) fn rel_head_ready_locked(core: usize, now: u64) -> bool {
+    let head = REL_HEAD[core & (MAX_CORES - 1)].load(Ordering::Relaxed);
+    match rq_dec(head) {
+        Some(h) => rel_ready_time(h) <= now,
+        None => false,
+    }
+}
+
+/// seL4 `setNextInterrupt`: next interrupt = min(ksCurTime + cur_sc.head.rAmount,
+/// release queue head rTime) (single-domain kernel: no domain time).
+pub(crate) fn next_interrupt_locked(core: usize, now: u64) -> u64 {
+    let c = core & (MAX_CORES - 1);
+    let mut next = u64::MAX;
+    let cur = CORE[c].cur_tid.load(Ordering::Relaxed);
+    if cur != 0 && valid_tid(cur) {
+        let t = task_ref(cur);
+        if t.sc_obj != 0 {
+            if let Some((_, amt)) = crate::object::sc_refill_head(t.sc_obj) {
+                if amt != 0 { next = now.saturating_add(amt); }
+            }
+        }
+    }
+    let head = REL_HEAD[c].load(Ordering::Relaxed);
+    if let Some(h) = rq_dec(head) {
+        let rt = rel_ready_time(h);
+        if rt < next { next = rt; }
+    }
+    next
+}
+
 /// seL4 `tcbSchedDequeue`: dequeue `tid` from its affinity core's ready queue
 /// (seL4 uses tcb->tcbAffinity to locate the queue, not a scan).
 #[inline]
@@ -1421,6 +1546,8 @@ fn rq_pop_locked(core: usize) -> usize {
                 cur = head;
                 continue;
             }
+            // seL4 ready queue only holds schedulable threads (postponed ones
+            // live in the release queue); skip any stray not-ready SC.
             if qt.sc_ptr.is_null() || qt.sc_period() == 0 || !sc_task_postponed(q, now) {
                 pick = q;
                 break;
@@ -1462,6 +1589,7 @@ fn pick_next(from: usize) -> usize {
     // may have no TCB in the active domain). A thread whose SC is postponed
     // must still yield so its budget/refill semantics are enforced.
     if from != 0 && valid_tid(from) && is_runnable_state(task(from).state)
+        && !task_ref(from).rel_queued
         && !sc_task_postponed(from, crate::clock::now())
     {
         if task_ref(from).sched_queued { rq_remove_locked(from); }
@@ -1798,7 +1926,9 @@ pub fn schedule() {
     // is schedulable (runnable, has an SC, and is not postponed in the release
     // queue). A sporadic thread whose refill is exhausted stays postponed
     // until awaken() re-enqueues it when its refill becomes ready.
-    if prev != 0 && is_runnable_state(task(prev).state) && !task(prev).sched_queued {
+    if prev != 0 && is_runnable_state(task(prev).state) && !task(prev).sched_queued
+        && !task_ref(prev).rel_queued
+    {
         let t = task_ref(prev);
         let postponed = !t.sc_ptr.is_null() && t.sc_period() != 0 && sc_task_postponed(prev, crate::clock::now());
         if !postponed {
@@ -1806,11 +1936,13 @@ pub fn schedule() {
         }
     }
     let next = pick_next(prev);
-    // seL4 switchSchedContext/commitTime: when the outgoing thread disables
-    // its SC (donates / releases it while switching) or the incoming thread
-    // has no current SC, charge the pending ksConsumed first.
-    if prev != 0 {
-        if task(prev).sc_obj == 0 {
+    // seL4 `switchSchedContext()`: when switching to a thread whose SC differs
+    // from the current SC (or the current SC was released), commit ksConsumed
+    // to the outgoing thread's SC (commitTime) before the switch.
+    if next != prev && prev != 0 {
+        let sc_prev = task(prev).sc_obj;
+        let sc_next = if next != 0 { task(next).sc_obj } else { 0 };
+        if sc_prev != sc_next || sc_prev == 0 {
             let now = crate::sched::mcs::cur_time().max(crate::clock::now());
             crate::sched::mcs::commit_time(now);
         }
@@ -1945,31 +2077,20 @@ pub fn task_domain_of(tid: usize) -> u8 {
 ///     head = *refill_head(sc)
 ///     chargeBudget(head.rAmount, /*canTimeoutFault=*/false)
 ///     sc->scConsumed = consumed
-/// Round-robin: chargeBudget folds tail into head and endTimeslice appends the
-/// thread (SCHED_APPEND_CURRENT_TCB); sporadic: the head budget is charged
-/// (postponed until its next refill, no Timeout fault on yield).
+/// chargeBudget consumes the whole head refill and runs endTimeslice: a
+/// sporadic SC is postponed into the release queue until its next refill; a
+/// round-robin SC folds tail into head and is appended to its ready queue.
 pub fn yield_budget(tid: usize) {
     if !valid_tid(tid) { return; }
     mcs::update_timestamp();
-    let now = mcs::cur_time();
-    let pending = mcs::take_consumed();
-    let t = task_mut(tid);
-    if t.sc_obj != 0 && crate::object::sc_live(t.sc_obj) {
-        let sc = t.sc_obj;
-        if t.sc_period() == 0 {
-            // seL4 handleYield -> chargeBudget(head.rAmount, false) -> RR fold
-            // (head += tail; tail = 0) -> endTimeslice appends the thread.
-            let _ = crate::object::sc_refill_charge(sc, pending, now, crate::abi::MIN_BUDGET_TICKS);
-            rq_remove_locked(tid);
-            rq_append_enqueue_locked(tid);
-        } else {
-            let head = crate::object::sc_refill_head(sc).map(|h| h.1).unwrap_or(0);
-            if head > 0 {
-                let _ = crate::object::sc_refill_charge(sc, head, now, crate::abi::MIN_BUDGET_TICKS);
-            }
-            crate::object::sc_charge_consumed(sc, pending.saturating_add(head));
-        }
-    }
+    let sc = task_ref(tid).sc_obj;
+    if sc == 0 || !crate::object::sc_live(sc) { return; }
+    let consumed_before = crate::object::sc_consumed(sc).saturating_add(mcs::take_consumed());
+    let head = crate::object::sc_refill_head(sc).map(|h| h.1).unwrap_or(0);
+    mcs::charge_budget(tid, head, false);
+    // seL4: scConsumed = old scConsumed + ksConsumed (not + head.rAmount).
+    let _ = crate::object::sc_take_consumed(sc);
+    crate::object::sc_charge_consumed(sc, consumed_before);
 }
 
 pub fn preempt(from_user: bool) {
@@ -1977,23 +2098,14 @@ pub fn preempt(from_user: bool) {
     let me = crate::smp::this_cpu();
     if me != 0 && !AP_READY[me & (MAX_CORES - 1)].0.load(Ordering::Relaxed) { return; }
     let _ = service_stall_request(true);
-    // seL4 timerTick(): end the current timeslice with SCHED_APPEND_CURRENT_TCB
-    // (append the running thread to the back of its priority queue), then
-    // rescheduleRequired. schedule() leaves an already-queued current thread in
-    // place, so an equal-priority peer at the queue head gets its turn.
-    {
-        let c = me & (MAX_CORES - 1);
-        let tid = CORE[c].cur_tid.load(Ordering::Relaxed);
-        if tid != 0 && valid_tid(tid) && is_runnable_state(task(tid).state)
-            && !task_ref(tid).sched_queued
-        {
-            let _l = crate::sync::sched_lock();
-            if !task_ref(tid).sched_queued {
-                rq_append_enqueue_locked(tid);
-            }
-        }
+    // seL4 CONFIG_KERNEL_MCS: the timeslice end is owned by chargeBudget /
+    // endTimeslice (SCHED_APPEND_CURRENT_TCB only when refill_ready &&
+    // refill_sufficient; otherwise postpone); timerTick() itself only appends
+    // in the non-MCS kernel. Here we just make sure the scheduler runs when a
+    // new thread became pickable (awaken) or the current timeslice ended.
+    if RESCHED_REQ[me & (MAX_CORES - 1)].load(Ordering::Acquire) {
+        request_resched();
     }
-    request_resched();
 }
 
 pub fn kill_task(tid: usize) -> bool {
@@ -2338,15 +2450,14 @@ fn any_runnable() -> bool {
     false
 }
 
-/// True when a runnable thread must stay postponed because its tied SC's
-/// head refill is not ready (rTime > now) or lacks budget (seL4 refill_ready /
-/// refill_sufficient: release-queue/postpone state).
+/// seL4 `tcbInReleaseQueue`: a runnable thread is postponed iff it sits in
+/// the release queue (postpone() adds it there; awaken() removes it once the
+/// head refill is ready). Round-robin threads are never postponed.
 #[inline(always)]
-fn sc_task_postponed(tid: usize, now: u64) -> bool {
+fn sc_task_postponed(tid: usize, _now: u64) -> bool {
     let t = task(tid);
     if t.sc_obj == 0 || t.sc_period() == 0 { return false; }
-    if t.sc_remaining() == 0 { return true; }
-    !crate::object::sc_thread_pickable(t.sc_obj, now)
+    t.rel_queued
 }
 
 fn any_pickable() -> bool {

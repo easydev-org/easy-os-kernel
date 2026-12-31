@@ -109,13 +109,18 @@ fn sc_active(sc: u64) -> bool {
     crate::object::sc_sporadic_period(sc) != 0 || crate::object::sc_refill_head(sc).is_some()
 }
 
-/// seL4 `validTimeoutHandler(tptr)`: the timeout handler cap is an endpoint
-/// cap with send rights (and grant/grant-reply, seL4 `validFaultHandler`).
+/// seL4 `validTimeoutHandler(tptr)`: the timeout handler CTE cap is an
+/// endpoint cap (seL4 include/kernel/faulthandler.h: `cap_get_capType(
+/// timeoutHandlerCap) == cap_endpoint_cap`). The TCB CTE slot holds the
+/// installed capability; a never-installed slot is null. The endpoint's
+/// send/grant rights were checked by `validFaultHandler` at install time
+/// (`TCB_SetTimeoutEndpoint`).
 #[inline]
 pub(crate) fn valid_timeout_handler(tid: usize) -> bool {
-    let cap = task_timeout_cap(tid);
+    let t = task_ref(tid);
+    if t.tcb_obj == 0 { return false; }
+    let cap = crate::object::tcb_slot(t.tcb_obj, crate::cap::TCB_TIMEOUT_HANDLER);
     matches!(cap.kind(), crate::cap::ObjKind::Endpoint(_))
-        && cap.can_send() && (cap.can_grant() || cap.can_grant_reply())
 }
 
 /// seL4 `endTimeslice(can_timeout_fault)`: deliver a Timeout fault to a valid
@@ -130,16 +135,29 @@ fn end_timeslice(tid: usize, now: u64, can_timeout_fault: bool) {
         crate::syscall::timeout_fault_pub(tid, badge);
         return;
     }
-    let released = sc == 0 || !crate::object::sc_live(sc)
+    // seL4 `sc_active`: an unconfigured SC (no refill list) has no budget to
+    // wait for; endTimeslice then takes the "apply round robin / append"
+    // branch instead of postponing a thread that could never be awakened.
+    let released = sc == 0 || !crate::object::sc_live(sc) || !sc_active(sc)
         || (crate::object::sc_refill_ready(sc, now) && crate::object::sc_refill_sufficient(sc));
     if released && valid_tid(tid) && is_runnable_state(task_ref(tid).state) {
         // SCHED_APPEND_CURRENT_TCB: dequeue (if queued), append to the tail.
         if task_ref(tid).sched_queued { rq_remove_locked(tid); }
         rq_append_enqueue_locked(tid);
         request_resched();
+    } else if valid_tid(tid) && is_runnable_state(task_ref(tid).state) {
+        // seL4 postpone(sc): tcbSchedDequeue(tcb); tcbReleaseEnqueue(tcb).
+        postpone(tid);
     }
-    // else: postpone (the scheduler's pick skips a not-ready SC; `awaken`
-    // re-enqueues it once the head refill becomes ready).
+}
+
+/// seL4 `postpone(sc)`: remove the thread from its ready queue and put it in
+/// the per-core release queue (sorted by refill head rTime); `awaken` moves
+/// it back when its refill is ready.
+pub fn postpone(tid: usize) {
+    if !valid_tid(tid) { return; }
+    if task_ref(tid).sched_queued { rq_remove_locked(tid); }
+    rel_enqueue_locked(tid);
 }
 
 /// seL4 `chargeBudget(consumed, canTimeoutFault)`.
@@ -147,6 +165,7 @@ pub fn charge_budget(tid: usize, consumed: u64, can_timeout_fault: bool) -> u64 
     if tid == 0 || !valid_tid(tid) { return 0; }
     let sc = task_ref(tid).sc_obj;
     let now = cur_time().max(crate::clock::now());
+
     if sc != 0 && crate::object::sc_live(sc) {
         if is_round_robin(sc) {
             // seL4 chargeBudget (isRoundRobin): head.rAmount += tail.rAmount;
@@ -214,15 +233,17 @@ pub fn check_budget_restart() -> bool {
     ok
 }
 
-/// seL4 `awaken()`: release-queue equivalent — any runnable sporadic thread
-/// whose head refill became ready is re-enqueued on its core's ready queue.
+/// seL4 `awaken()`: while the release queue head is ready (`rTime <= now`),
+/// `tcbReleaseDequeue` it and `possibleSwitchTo` (enqueue on the ready queue).
 pub fn awaken(now: u64) {
     let _l = crate::sync::SCHED.lock();
-    for i in 1..task_count() {
-        let t = task_mut(i);
-        if !is_runnable_state(t.state) || t.sc_obj == 0 || t.sc_period() == 0 { continue; }
-        if crate::object::sc_thread_pickable(t.sc_obj, now) {
-            rq_enqueue_locked(i);
+    let c = crate::smp::this_cpu() & (MAX_CORES - 1);
+    while rel_head_ready_locked(c, now) {
+        let head = unsafe { REL_HEAD_GET(c) };
+        let Some(tid) = rq_dec_u32(head) else { break };
+        rel_remove_locked(tid);
+        if valid_tid(tid) && is_runnable_state(task_ref(tid).state) {
+            rq_enqueue_locked(tid);
         }
     }
 }
