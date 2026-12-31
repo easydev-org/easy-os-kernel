@@ -132,6 +132,12 @@ jobs:
           grep -q "KTEST_SUITE_PASS" ktest-a64.log
           echo "PASS count: $(grep -c 'KTEST PASS' build/ktest/serial-aarch64.log)"
 
+      - name: SMMUv3 real-device smoke (QEMU arm-smmuv3)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          bash scripts/smmu_smoke.sh | tee smmu-smoke.log
+          grep -q "SMMU_SMOKE_PASS" smmu-smoke.log
+
       - name: Upload ktest serial log
         if: always()
         uses: actions/upload-artifact@v4
