@@ -250,6 +250,11 @@ pub struct Vcpu {
     pub exception_bitmap: u64,
     /// Core this VCPU was created on (per-core VMXON reference accounting).
     pub owning_core: u64,
+    /// seL4 `vcpu_t.vpid`: the guest VPID assigned on first VM entry
+    /// (`restoreVMCS`: `findFreeVPID` + `vmwrite(VMX_CONTROL_VPID, vpid)`),
+    /// `VPID_INVALID` (0) until then; released in `destroy`.
+    pub vpid: u32,
+    pub _vpid_pad: u32,
 }
 
 /// VT-x capability fixed-bit values (seL4 init_vtx_fixed_values): high = bits
@@ -324,18 +329,61 @@ fn fixed_bits() -> FixedBits {
     }
 }
 
-/// seL4 `VPID_FIRST`/`VPID_LAST` (include/arch/x86/arch/object/vcpu.h):
-/// when the "enable VPID" secondary control is active, the VMCS guest VPID
-/// field (0x0000) must be non-zero and unique per VCPU. seL4 assigns one in
-/// `restoreVMCS` (`findFreeVPID` + `vmwrite(VMX_CONTROL_VPID, vpid)`);
-/// easyos assigns a unique VPID at VCPU creation and writes it to the VMCS
-/// so VM-entry is valid with the forced secondary control bit.
+/// seL4 VPID management (vcpu.c:1439-1447, 1496-1545, 1613-1618): when the
+/// "enable VPID" secondary control is active, each VCPU gets a non-zero VPID
+/// on its first VM entry (`restoreVMCS`: `findFreeVPID` + `storeVPID` +
+/// `vmwrite(VMX_CONTROL_VPID, vpid)`); changing the EPT root and releasing
+/// the VCPU invalidate that VPID context with `invvpid`.
 static NEXT_VPID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
-fn alloc_vpid() -> u32 {
-    loop {
-        let v = NEXT_VPID.fetch_add(1, core::sync::atomic::Ordering::Relaxed) & 0x7fff;
-        if v != 0 { return v; }
+/// seL4 `x86KSVPIDTable[VPID_LAST + 1]`: which VCPU owns each VPID.
+/// `VPID_INVALID` = 0, `VPID_FIRST` = 1, `VPID_LAST` = 0x7fff.
+const VPID_INVALID: u32 = 0;
+const VPID_LAST: u32 = 0x7fff;
+static VPID_TABLE: [core::sync::atomic::AtomicU64; (VPID_LAST + 1) as usize] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; (VPID_LAST + 1) as usize];
+
+/// seL4 `findFreeVPID` (vcpu.c:1527-1545): scan from the next VPID for an
+/// unused slot; if none is free, forcibly take the next one (releasing it).
+fn find_free_vpid() -> u32 {
+    let start = NEXT_VPID.fetch_add(1, core::sync::atomic::Ordering::Relaxed) & VPID_LAST;
+    let start = if start == 0 { 1 } else { start };
+    for k in 0..VPID_LAST {
+        let v = ((start - 1 + k) % VPID_LAST) + 1;
+        if VPID_TABLE[v as usize].load(core::sync::atomic::Ordering::Relaxed) == 0 {
+            return v;
+        }
     }
+    // Forcibly take the next VPID (seL4: releaseVPID(vpid); nextVPID).
+    let v = start;
+    let owner = VPID_TABLE[v as usize].swap(0, core::sync::atomic::Ordering::Relaxed);
+    if owner != 0 { invvpid_context(v); }
+    v
+}
+
+/// seL4 `invvpid_context(vpid)` (vcpu.c:1439-1447): invalidate all TLB
+/// entries tagged with `vpid`.
+fn invvpid_context(vpid: u32) {
+    if vpid == 0 { return; }
+    let cr4: u64;
+    unsafe { asm!("mov {}, cr4", out(reg) cr4, options(nostack)) };
+    if cr4 & (1 << 13) == 0 { return; }
+    #[repr(C, packed)]
+    struct Operand { vpid: u64, rsvd: u64, address: u64 }
+    let op = Operand { vpid: (vpid & 0xffff) as u64, rsvd: 0, address: 0 };
+    unsafe { asm!("invvpid {kind}, [{op}]", kind = in(reg) 1u64, op = in(reg) &op, options(nostack)); }
+}
+
+/// seL4 `storeVPID`: record the owner (VCPU handle) of `vpid`.
+fn store_vpid(vpid: u32, vcpu_handle: u64) {
+    VPID_TABLE[vpid as usize].store(vcpu_handle, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// seL4 `releaseVPID` (vcpu.c:1518-1526): drop the table entry and
+/// invalidate the VPID context (`invalidateVPID`: invvpid_context).
+fn release_vpid(vpid: u32) {
+    if vpid == 0 || vpid > VPID_LAST { return; }
+    let prev = VPID_TABLE[vpid as usize].swap(0, core::sync::atomic::Ordering::Relaxed);
+    if prev != 0 { invvpid_context(vpid); }
 }
 
 /// seL4 `VMX_CR0_KERNEL_OWNED_BITS` (CD | NW | reserved bits 28:19, 17, 15:6).
@@ -638,14 +686,8 @@ pub fn create(base: u64) -> Option<u64> {
     // link pointer is checked for the "VMCS shadowing" bit.
     vmwrite(0x2800, u64::MAX);
     vmwrite(0x2801, u64::MAX);
-    // seL4 restoreVMCS: with "enable VPID" set in the secondary controls the
-    // VMCS guest VPID (field 0x0000) must be non-zero; seL4 allocates one per
-    // VCPU (findFreeVPID) and writes VMX_CONTROL_VPID. easyos forces the VPID
-    // control bit (init_vtx_fixed_values) so it must write the field too.
-    if fb.secondary_high & (1 << 5) != 0 {
-        let vpid = alloc_vpid();
-        vmwrite(0x0000, vpid as u64); // VMCS guest VPID field
-    }
+    // seL4: the guest VPID is assigned in restoreVMCS on first VM entry
+    // (findFreeVPID + vmwrite(VMX_CONTROL_VPID, vpid)), not at creation.
     crate::serial::write_str("[vmm] create: done\n");
 
     // The whole Vcpu state struct lives in the object page at VCPU_OFF_STATE.
@@ -661,6 +703,8 @@ pub fn create(base: u64) -> Option<u64> {
         cr0: init_cr0, cr0_mask: VMX_CR0_KERNEL_OWNED_BITS as u64,
         cr0_shadow: 0, exception_bitmap: 0,
         owning_core: my_core() as u64,
+        vpid: 0, // VPID_INVALID until first VM entry (seL4 restoreVMCS)
+        _vpid_pad: 0,
     };
     for m in [
         0xc000_0080u32, 0xc000_0081, 0xc000_0082, 0xc000_0083, 0xc000_0084,
@@ -679,6 +723,12 @@ pub fn create(base: u64) -> Option<u64> {
 /// referenced. Safe to call with a stale/unknown handle (returns false).
 pub fn destroy(id: u64) -> bool {
     let v = match vcpu(id) { Some(v) => v, None => return false };
+    // seL4 vcpu_finalise (vcpu.c:569-570) -> releaseVPID (invalidateVPID:
+    // invvpid_context, vcpu.c:1505-1515).
+    if v.vpid != VPID_INVALID {
+        release_vpid(v.vpid);
+        v.vpid = VPID_INVALID;
+    }
     let owning_core = v.owning_core as usize;
     let vmcs_pa = v.vmcs_pa;
     // vmclear requires the VMCS pointer; ignore failure (may not be current).
@@ -1065,6 +1115,8 @@ pub fn set_eptp(id: u64, ept_root: u64) -> bool {
         Some(v) => {
             if !load_vmcs(v) { return false; }
             vmwrite(VMCS_CTL_EPT_PTR, eptp);
+            // seL4 setEPTRoot: invalidate the VPID context on EPTP change.
+            if v.vpid != VPID_INVALID { invvpid_context(v.vpid); }
             true
         }
         None => false,
@@ -1076,7 +1128,12 @@ pub fn set_eptp(id: u64, ept_root: u64) -> bool {
 pub fn set_ept_root(id: u64, ept_root_pa: u64, ept_root_obj: u64) -> bool {
     let ok = set_eptp(id, ept_root_pa);
     if !ok { return false; }
-    if let Some(v) = vcpu(id) { v.ept_root_id = ept_root_obj; }
+    if let Some(v) = vcpu(id) {
+        v.ept_root_id = ept_root_obj;
+        // seL4 setEPTRoot (vcpu.c:1477-1478): after changing the EPT pointer,
+        // invalidate the VPID context so stale TLB entries do not survive.
+        if v.vpid != VPID_INVALID { invvpid_context(v.vpid); }
+    }
     true
 }
 
@@ -1155,6 +1212,19 @@ unsafe fn fpu_init() {
 pub fn run(id: u64) -> Option<u64> {
     let v = vcpu(id)?;
     if !load_vmcs(v) { return None; }
+    // seL4 restoreVMCS (vcpu.c:1613-1618): on the first VM entry of a VCPU,
+    // assign a free VPID, record it in the table, and write it to the VMCS
+    // guest VPID field (VMX_CONTROL_VPID, 0x0000). With "enable VPID" forced
+    // in the secondary controls, field 0 is rejected by VM-entry.
+    if v.vpid == VPID_INVALID {
+        let fb = fixed_bits();
+        if fb.secondary_high & (1 << 5) != 0 {
+            let vpid = find_free_vpid();
+            store_vpid(vpid, id);
+            v.vpid = vpid;
+            vmwrite(0x0000, vpid as u64);
+        }
+    }
     // seL4: the VCPU GPRs live in Vcpu.gp_registers and are loaded/restored by
     // the VM-entry/exit trampoline; the VMCS guest GPR fields are never written
     // (0x6800.. are CR/segment-base/RSP fields, not GPRs).
