@@ -784,13 +784,26 @@ fn return_to_user_core(core: usize) -> ! {
                         None => 0,
                     };
                     if h != 0 {
-                        if let Some(ec) = crate::vmm::run(h) {
+                        if let Some(_ec) = crate::vmm::run(h) {
+                            // seL4: a data/instruction abort from the guest is
+                            // a VMFault whose address is the IPA (FAR translated
+                            // through stage-1), other exits are a VCPUFault
+                            // carrying the HSR. Deliver via handleFault, then
+                            // schedule + activateThread (seL4 handleVCPUFault).
                             let esr = crate::vmm::exit_qual(h).unwrap_or(0);
                             let far = crate::vmm::vcpu_far(h);
                             let t = task_mut(tid);
                             t.fault = crate::vmm::exit_fault(esr, far);
                             t.lookup_fault = crate::error::LookupFault::none();
                             crate::syscall::handle_fault_pub(tid);
+                            // seL4 handleVCPUFault: schedule(); activateThread().
+                            // The thread's fault delivery blocks it on the
+                            // handler's reply; pick the next runnable task.
+                            if !is_runnable_state(task(tid).state) {
+                                schedule();
+                                reclaim_dead();
+                                continue;
+                            }
                         }
                     }
                 }

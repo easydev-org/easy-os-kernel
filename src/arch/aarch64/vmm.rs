@@ -96,6 +96,8 @@ const ZERO_VCPU: Vcpu = Vcpu {
     host_el1: [0; 13], vgic_hcr: 0, vgic_vmcr: 0, vgic_apr: 0,
 };
 const _: () = assert!(core::mem::size_of::<Vcpu>() <= VCPU_ENTRY_OFF as usize);
+const _: () = assert!(core::mem::offset_of!(Vcpu, regs) == 360);
+const _: () = assert!(core::mem::offset_of!(Vcpu, regs) + 11 * 8 == 448);
 
 // The VCPU state lives in the VCPU object's untyped memory (at the object
 // base); no global side table. All access is protected by the BKL
@@ -267,26 +269,52 @@ fn vcpu_from_cur() -> Option<&'static mut Vcpu> {
     vcpu(id)
 }
 
-/// seL4 `handleVCPUFault`: classify an aarch64 EL2 exit from the guest.
-/// `esr` is ESR_EL2, `far` is FAR_EL2. Data/instruction aborts become a
-/// VMFault (guest IPA address), everything else a VCPUFault carrying the HSR;
-/// the special UNKNOWN_FAULT value maps to a UserException like seL4
-/// armv_handleVCPUFault.
+/// seL4 aarch64 lower-EL exception classification (`src/arch/arm/64/traps.S`
+/// lower_el_sync + `src/arch/arm/object/vcpu.c` handleVCPUFault +
+/// `include/arch/arm/armv/armv8-a/64/armv/vcpu.h` armv_handleVCPUFault):
+///   * EC 0x24 (data abort from lower EL) -> VMFault(addr = IPA, FSR = ESR,
+///     instruction_fault = false) (`handleVMFault`, vspace.c:817-834);
+///   * EC 0x20 (instruction abort from lower EL) -> VMFault(addr = IPA,
+///     FSR = ESR, instruction_fault = true) (vspace.c:836-848);
+///   * anything else -> VCPUFault(HSR = ESR) (vcpu.c:578), except the
+///     UNKNOWN_FAULT value 0x2000000 which armv_handleVCPUFault turns into a
+///     UserException (armv_handleVCPUFault -> handleUserLevelFault(esr, 0)).
+/// `addr` is the IPA: seL4 translates the guest VA through stage-1 with
+/// `addressTranslateS1` (`at s1e1r` + PAR_EL1) when a VCPU is active.
 pub fn exit_fault(esr: u64, far: u64) -> crate::object::FaultInfo {
     let ec = (esr >> 26) & 0x3f;
     match ec {
-        0x24 | 0x25 => crate::object::FaultInfo {
+        0x24 => crate::object::FaultInfo {
             ty: crate::abi::FAULT_VM,
             addr: far,
-            instruction_fault: ec == 0x25,
+            instruction_fault: false,
             fsr: esr & 0xffff_ffff,
             ..crate::object::FaultInfo::null()
         },
-        _ => crate::object::FaultInfo {
-            ty: crate::abi::FAULT_VCPU_FAULT,
-            fsr: esr,
+        0x20 => crate::object::FaultInfo {
+            ty: crate::abi::FAULT_VM,
+            addr: far,
+            instruction_fault: true,
+            fsr: esr & 0xffff_ffff,
             ..crate::object::FaultInfo::null()
         },
+        _ => {
+            // seL4 armv_handleVCPUFault: UNKNOWN_FAULT (0x2000000) is a
+            // UserException, everything else a VCPUFault carrying the HSR.
+            if esr == 0x200_0000 {
+                crate::object::FaultInfo {
+                    ty: crate::abi::FAULT_USER_EXCEPTION,
+                    number: esr,
+                    ..crate::object::FaultInfo::null()
+                }
+            } else {
+                crate::object::FaultInfo {
+                    ty: crate::abi::FAULT_VCPU_FAULT,
+                    fsr: esr,
+                    ..crate::object::FaultInfo::null()
+                }
+            }
+        }
     }
 }
 
@@ -735,6 +763,11 @@ vcpu_exit:
     str x2, [x0, #272]
     mrs x3, esr_el2
     str x3, [x0, #280]
+    // FAR_EL2 (seL4 getFAR -> far_el2 under CONFIG_ARM_HYPERVISOR_SUPPORT):
+    // save the guest fault address so a data/instruction abort becomes a
+    // VMFault with the IPA (seL4 handleVMFault / seL4_Fault_VMFault_new).
+    mrs x5, far_el2
+    str x5, [x0, #360 + 11*8]
     lsr x4, x3, #26
     str x4, [x0, #304]
     str x3, [x0, #312]
