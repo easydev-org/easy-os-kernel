@@ -178,7 +178,7 @@ static mut IPC_BUF: [u64; 128] = [0; 128];
 static mut BOOTINFO: [u64; BI_WORDS + 16] = [0; BI_WORDS + 16];
 static mut INIT_DONE: bool = false;
 
-pub fn ipc_buf_addr() -> u64 { unsafe { (&raw mut IPC_BUF) as u64 } }
+pub fn ipc_buf_addr() -> u64 { (&raw mut IPC_BUF) as u64 }
 pub fn bootinfo_addr() -> u64 {
     unsafe {
         init();
@@ -545,7 +545,7 @@ pub unsafe fn dispatch(
             SysOut { cap: 0, info: 0, mr: [0; 4] }
         }
         SYS_SEND => {
-            let (_, len, words, _) = take_msg(info, mr);
+            let (_, _len, words, _) = take_msg(info, mr);
             let nc = mi_extra_caps(info) as usize;
             match get_cap(cap) {
                 Some(o) if o.kind == K_ENDPOINT => {
@@ -570,7 +570,7 @@ pub unsafe fn dispatch(
             }
         }
         SYS_NBSEND => {
-            let (_, len, words, _) = take_msg(info, mr);
+            let (_, _len, words, _) = take_msg(info, mr);
             let nc = mi_extra_caps(info) as usize;
             match get_cap(cap) {
                 Some(o) if o.kind == K_ENDPOINT => {
@@ -590,7 +590,7 @@ pub unsafe fn dispatch(
             }
         }
         SYS_CALL => {
-            let (_, len, words, _) = take_msg(info, mr);
+            let (_, _len, words, _) = take_msg(info, mr);
             let nc = mi_extra_caps(info) as usize;
             match get_cap(cap) {
                 Some(o) if o.kind == K_ENDPOINT => {
@@ -624,7 +624,7 @@ pub unsafe fn dispatch(
         SYS_NB_WAIT => do_recv(cap, 0, None, false),
         SYS_REPLY_RECV => {
             // Reply phase: invoke reply_cap (send message to its stored fd).
-            let (_, len, words, _) = take_msg(info, mr);
+            let (_, _len, words, _) = take_msg(info, mr);
             let nc = mi_extra_caps(info) as usize;
             if let Some(ro) = get_cap(reply) {
                 if ro.kind == K_REPLY {
@@ -636,7 +636,7 @@ pub unsafe fn dispatch(
             do_recv(cap, reply, get_cap(reply), true)
         }
         SYS_NBSEND_RECV => {
-            let (_, len, words, _) = take_msg(info, mr);
+            let (_, _len, words, _) = take_msg(info, mr);
             let nc = mi_extra_caps(info) as usize;
             if let Some(o) = get_cap(nbsend_dest) {
                 if o.kind == K_ENDPOINT {
@@ -651,7 +651,7 @@ pub unsafe fn dispatch(
             do_recv(cap, reply, get_cap(reply), true)
         }
         SYS_NBSEND_WAIT => {
-            let (_, len, words, _) = take_msg(info, mr);
+            let (_, _len, words, _) = take_msg(info, mr);
             let nc = mi_extra_caps(info) as usize;
             if let Some(o) = get_cap(nbsend_dest) {
                 if o.kind == K_ENDPOINT {
@@ -672,7 +672,7 @@ pub unsafe fn dispatch(
 unsafe fn signal_notif(o: &Obj) -> bool {
     // badge is stored on the notification object's cap (mint); OR-accumulate.
     let idx = o.a as usize;
-    if idx < NOTIF_BITS.len() {
+    if idx < 8 {
         NOTIF_BITS[idx] |= o.badge;
         if NOTIF_BITS[idx] == 0 { NOTIF_BITS[idx] = 1; }
     }
@@ -704,7 +704,7 @@ unsafe fn do_recv(cap: u64, reply_cap: u64, reply_obj: Option<Obj>, blocking: bo
             if r <= 0 { return put_msg(0, &[], 0, 0); }
         }
         let mut b = 0u64;
-        if idx < NOTIF_BITS.len() { b = NOTIF_BITS[idx]; NOTIF_BITS[idx] = 0; }
+        if idx < 8 { b = NOTIF_BITS[idx]; NOTIF_BITS[idx] = 0; }
         return put_msg(0, &[], 0, b);
     }
     if o.kind != K_ENDPOINT { return err_out(SE_ILLEGAL_OPERATION); }
@@ -712,7 +712,7 @@ unsafe fn do_recv(cap: u64, reply_cap: u64, reply_obj: Option<Obj>, blocking: bo
     let fd = ep_fd(&o);
     // Record the reply fd on the reply object (server side).
     if let Some(ro) = reply_obj {
-        if ro.kind == K_REPLY && (ro.a as usize) < REPLY_FD.len() {
+        if ro.kind == K_REPLY && (ro.a as usize) < 16 {
             REPLY_FD[ro.a as usize] = fd;
         }
     }
@@ -848,7 +848,7 @@ unsafe fn invoke_cap(cap: u64, info: u64, mr: [u64; 4]) -> SysOut {
         K_TCB => tcb_invoke(cap, o, label as u32, len, args, &caps, true),
         K_REPLY => {
             // invoke a reply object with Call/Send: reply transfer
-            let (_, wl, words, _) = take_msg(info, mr);
+            let (_, _wl, words, _) = take_msg(info, mr);
             let fd = REPLY_FD[o.a as usize];
             if fd != 0 { let _ = send_to_fd(fd, info, words, 0); }
             ok_out()
@@ -1077,7 +1077,7 @@ unsafe fn retype_into(
         let o: Obj = if ty == OT_UNTYPED {
             Obj { kind: K_UNTYPED, a: 0, b: 4u64 << 30, rights: 0x0f, badge: 0, aux: 0 }
         } else if ty == OT_TCB {
-            if TCB_NEXT >= TCBS.len() { return err_out(SE_NOT_ENOUGH_MEMORY); }
+            if TCB_NEXT >= 16 { return err_out(SE_NOT_ENOUGH_MEMORY); }
             let t = TCB_NEXT; TCB_NEXT += 1;
             TCBS[t] = EMPTY_TCB;
             TCBS[t].exists = true;
@@ -1091,7 +1091,7 @@ unsafe fn retype_into(
         } else if ty == OT_NOTIFICATION {
             let fd = sc3(SYS_EVENTFD2, 0, 0, 0);
             if fd < 0 { return err_out(SE_NOT_ENOUGH_MEMORY); }
-            if NOTIF_NEXT >= NOTIF_BITS.len() { return err_out(SE_NOT_ENOUGH_MEMORY); }
+            if NOTIF_NEXT >= 8 { return err_out(SE_NOT_ENOUGH_MEMORY); }
             let idx = NOTIF_NEXT; NOTIF_NEXT += 1;
             NOTIF_BITS[idx] = 0;
             Obj { kind: K_NOTIF, a: idx as u64, b: fd as u64, rights: 0x0f, badge: 0, aux: 0 }
@@ -1101,7 +1101,7 @@ unsafe fn retype_into(
         } else if ty == OT_SCHED_CONTEXT {
             Obj { kind: K_SC, a: 0, b: size_bits, rights: 0x0f, badge: 0, aux: 0 }
         } else if ty == OT_REPLY {
-            if REPLY_NEXT >= REPLY_FD.len() { return err_out(SE_NOT_ENOUGH_MEMORY); }
+            if REPLY_NEXT >= 16 { return err_out(SE_NOT_ENOUGH_MEMORY); }
             let id = REPLY_NEXT; REPLY_NEXT += 1;
             REPLY_FD[id] = 0;
             Obj { kind: K_REPLY, a: id as u64, b: 0, rights: 0x0f, badge: 0, aux: 0 }
@@ -1235,10 +1235,10 @@ unsafe fn maps_find_by_frame(frame: u64) -> Option<usize> {
     None
 }
 
-unsafe fn tcb_invoke(cap: u64, o: Obj, label: u32, len: usize, args: &[u64], caps: &[u64], _is_call: bool) -> SysOut {
+unsafe fn tcb_invoke(_cap: u64, o: Obj, label: u32, len: usize, args: &[u64], caps: &[u64], _is_call: bool) -> SysOut {
     let a = |i: usize| -> u64 { if i < len { args[i] } else { 0 } };
     let t = o.a as usize;
-    if t != 0 && t < TCBS.len() && !TCBS[t].exists { /* lazy init */ }
+    if t != 0 && t < 16 && !TCBS[t].exists { /* lazy init */ }
     match label {
         INV_TCBCONFIGURE => {
             if len < 3 || caps.len() < 3 { return err_out(SE_TRUNCATED_MESSAGE); }
@@ -1248,7 +1248,7 @@ unsafe fn tcb_invoke(cap: u64, o: Obj, label: u32, len: usize, args: &[u64], cap
             if a(2) != 0 && !matches!(obj_at(caps[2] as usize), Some(c) if c.kind == K_FRAME) {
                 return err_out(SE_ILLEGAL_OPERATION);
             }
-            if t < TCBS.len() { TCBS[t].exists = true; }
+            if t < 16 { TCBS[t].exists = true; }
             ok_out()
         }
         INV_TCBSETIPCBUFFER => {
@@ -1268,7 +1268,7 @@ unsafe fn tcb_invoke(cap: u64, o: Obj, label: u32, len: usize, args: &[u64], cap
             if !matches!(obj_at(caps[2] as usize), Some(c) if c.kind == K_VSPACE) {
                 return err_out(SE_ILLEGAL_OPERATION);
             }
-            if t < TCBS.len() {
+            if t < 16 {
                 TCBS[t].exists = true;
                 TCBS[t].fault_ep = caps[0];
                 TCBS[t].spaces_set = true;
@@ -1277,7 +1277,7 @@ unsafe fn tcb_invoke(cap: u64, o: Obj, label: u32, len: usize, args: &[u64], cap
         }
         INV_TCBSETSCHEDPARAMS => {
             if len < 2 || caps.len() < 3 { return err_out(SE_TRUNCATED_MESSAGE); }
-            if t < TCBS.len() {
+            if t < 16 {
                 TCBS[t].mcp = a(0); TCBS[t].prio = a(1);
                 TCBS[t].fault_ep = caps[2];
             }
@@ -1285,23 +1285,23 @@ unsafe fn tcb_invoke(cap: u64, o: Obj, label: u32, len: usize, args: &[u64], cap
         }
         INV_TCBSETPRIORITY => {
             if len < 1 || caps.is_empty() { return err_out(SE_TRUNCATED_MESSAGE); }
-            if t < TCBS.len() { TCBS[t].prio = a(0); }
+            if t < 16 { TCBS[t].prio = a(0); }
             ok_out()
         }
         INV_TCBSETMCPRIORITY => {
             if len < 1 || caps.is_empty() { return err_out(SE_TRUNCATED_MESSAGE); }
-            if t < TCBS.len() { TCBS[t].mcp = a(0); }
+            if t < 16 { TCBS[t].mcp = a(0); }
             ok_out()
         }
         INV_TCBSETTLSBASE => {
             if len < 1 { return err_out(SE_TRUNCATED_MESSAGE); }
-            if t < TCBS.len() { TCBS[t].tls = a(0); TCBS[t].tls_set = true; }
+            if t < 16 { TCBS[t].tls = a(0); TCBS[t].tls_set = true; }
             ok_out()
         }
         INV_TCBSETFLAGS => {
             if len < 2 { return err_out(SE_TRUNCATED_MESSAGE); }
-            let flags = (TCBS.get(t).map(|x| x.flags).unwrap_or(0) & !a(0)) | (a(1) & TCB_FLAG_MASK);
-            if t < TCBS.len() { TCBS[t].flags = flags; }
+            let flags = (if t < 16 { TCBS[t].flags } else { 0 } & !a(0)) | (a(1) & TCB_FLAG_MASK);
+            if t < 16 { TCBS[t].flags = flags; }
             put_msg(0, &[flags], 0, 0)
         }
         INV_TCBRESUME | INV_TCBSUSPEND => ok_out(),
@@ -1312,7 +1312,7 @@ unsafe fn tcb_invoke(cap: u64, o: Obj, label: u32, len: usize, args: &[u64], cap
             let n = a(1) as usize;
             if n < 1 || n > 36 { return err_out(SE_RANGE_ERROR); }
             if t == 0 { return err_out(SE_ILLEGAL_OPERATION); }
-            let st = TCBS.get(t).copied().unwrap_or(EMPTY_TCB);
+            let st = if t < 16 { TCBS[t] } else { EMPTY_TCB };
             let mut words = [0u64; 36];
             for i in 0..n.min(36) { words[i] = st.regs[i]; }
             put_msg(0, &words[..n.min(36)], 0, 0)
@@ -1323,7 +1323,7 @@ unsafe fn tcb_invoke(cap: u64, o: Obj, label: u32, len: usize, args: &[u64], cap
             if n > 36 { return err_out(SE_RANGE_ERROR); }
             if len < 2 + n { return err_out(SE_TRUNCATED_MESSAGE); }
             if t == 0 { return err_out(SE_ILLEGAL_OPERATION); }
-            if t < TCBS.len() {
+            if t < 16 {
                 TCBS[t].exists = true;
                 for i in 0..n.min(36) { TCBS[t].regs[i] = a(2 + i); }
             }
@@ -1349,8 +1349,8 @@ unsafe fn tcb_invoke(cap: u64, o: Obj, label: u32, len: usize, args: &[u64], cap
                 Some(c) if c.kind == K_TCB => c.a as usize,
                 _ => return err_out(SE_INVALID_CAPABILITY),
             };
-            if src == 0 || src >= TCBS.len() || !TCBS[src].exists { return err_out(SE_ILLEGAL_OPERATION); }
-            if t == 0 || t >= TCBS.len() { return err_out(SE_ILLEGAL_OPERATION); }
+            if src == 0 || src >= 16 || !TCBS[src].exists { return err_out(SE_ILLEGAL_OPERATION); }
+            if t == 0 || t >= 16 { return err_out(SE_ILLEGAL_OPERATION); }
             let transfer_frame = flags & 4 != 0;
             let transfer_integer = flags & 8 != 0;
             // seL4 UserContext order: frame regs [0..nf], integer regs
