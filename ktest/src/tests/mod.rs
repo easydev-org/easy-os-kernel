@@ -1,5 +1,6 @@
 //! ktest suites split by subsystem.
 
+pub(crate) mod a64guest;
 pub(crate) mod audit;
 pub(crate) mod boot;
 pub(crate) mod cap;

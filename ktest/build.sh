@@ -54,7 +54,17 @@ case "$ARCH" in
     if [ -z "$KERNEL_OVERRIDE" ]; then
       bash "$EASY_KERNEL/scripts/build-full-arch.sh" aarch64 "$KERNEL" >/dev/null
     fi
-    QARGS="-machine virt,secure=on -cpu cortex-a57 -smp 2 -m 256M"
+    # KTEST_EL2=1 boots the kernel at EL2 with VHE (qemu virt,virtualization=on,
+    # -cpu max) so the VCPU objects have a backend and the aarch64 guest test
+    # (tests/a64guest.rs) runs; the default stays the EL1 secure=on config.
+    if [ "${KTEST_EL2:-0}" = "1" ]; then
+      AARCH64_MACHINE="virt,virtualization=on"
+      AARCH64_CPU="max"
+    else
+      AARCH64_MACHINE="virt,secure=on"
+      AARCH64_CPU="cortex-a57"
+    fi
+    QARGS="-machine $AARCH64_MACHINE -cpu $AARCH64_CPU -smp 2 -m 256M"
     LOG="$OUT/serial-aarch64.log"
     ;;
   riscv64)
@@ -116,7 +126,7 @@ else
     INITRD=0x44000000; DTB_ADDR=0x48000000
     # Use qemu's own virt DTB (it contains the virtio_mmio nodes the kernel's
     # platform scan enumerates) and patch in /chosen linux,initrd-start/end.
-    qemu-system-aarch64 -machine virt,secure=on,dumpdtb="$W/base.dtb" -cpu cortex-a57 -smp 2 -m 256M -nographic >/dev/null 2>&1 || true
+    qemu-system-aarch64 -machine "$AARCH64_MACHINE",dumpdtb="$W/base.dtb" -cpu "$AARCH64_CPU" -smp 2 -m 256M -nographic >/dev/null 2>&1 || true
     dtc -I dtb -O dts "$W/base.dtb" -o "$W/base.dts" 2>/dev/null
     sed "s|chosen {|chosen { linux,initrd-start = <0x44000000>; linux,initrd-end = <0x$(printf %x $((INITRD + SZ)))>;|" \
       "$W/base.dts" > "$W/t.dts"
