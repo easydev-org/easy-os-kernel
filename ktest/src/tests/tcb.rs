@@ -296,4 +296,47 @@ pub(crate) unsafe fn run() {
     check(r == 0, "tcb_bind_notification");
     let r = invoke0(tcb, INV_TCBUNBINDNOTIFICATION);
     check(r == 0, "tcb_unbind_notification");
+
+    // Shared VSpace (clone(CLONE_VM) mechanism): two TCBs bound to the same
+    // VSpace root (SELF_VSPACE) are two threads of one address space. The
+    // second thread runs with the same CR3/PCID as the root, writes a shared
+    // static word, and the root observes it. The kernel keeps shared_vspace
+    // = true so reclaiming one thread never frees the other's page tables.
+    let sv = make_tcb();
+    check(!is_err(sv), "tcb_shv_tcb_create");
+    let sv_sc = make_sched_context(7);
+    check(!is_err(sv_sc), "tcb_shv_sc_create");
+    let sc_ctrl = bi(BI_SCHEDCONTROL);
+    let r = invoke_caps(sc_ctrl, INV_SCHEDCONTROLCONFIGUREFLAGS, &[10_000, 10_000, 0, 0, 0], &[sv_sc]);
+    check(r == 0, "tcb_shv_sc_configure");
+    let r = invoke_caps(sv, INV_TCBCONFIGURE, &[0, 0, IPC_BUF_VA + 12 * 0x1000],
+        &[SELF_CNODE, SELF_VSPACE, ipb]);
+    check(r == 0, "tcb_shv_configure");
+    let r = invoke_caps(sv, INV_TCBSETSCHEDPARAMS, &[255, 255], &[SELF_TCB, sv_sc, 0]);
+    check(r == 0, "tcb_shv_bind");
+    let sv_stack = (&mut SHV_STACK as *mut [u8; 8192] as usize) + 8192 - 16;
+    write_thread_entry(sv, shv_child as *const () as usize as u64, (sv_stack & !15) as u64);
+    core::ptr::write_volatile(&raw mut SHV_FLAG, 0);
+    let r = thread_resume(sv);
+    check(r == 0, "tcb_shv_resume");
+    let mut spins = 0u64;
+    while core::ptr::read_volatile(&raw const SHV_FLAG) == 0 && spins < 500_000 {
+        sys_yield(); spins += 1;
+    }
+    check(core::ptr::read_volatile(&raw const SHV_FLAG) == 0x5A5A, "tcb_shv_shared_memory_visible");
+    let _ = thread_suspend(sv);
+    let _ = cap_delete(sv);
+}
+
+static mut SHV_FLAG: u64 = 0;
+static mut SHV_STACK: [u8; 8192] = [0; 8192];
+
+/// Thread running in the root task's VSpace (shared address space): writes a
+/// marker to a static in that VSpace.
+#[no_mangle]
+pub extern "C" fn shv_child(_arg: u64) -> ! {
+    unsafe {
+        core::ptr::write_volatile(&raw mut SHV_FLAG, 0x5A5A);
+        loop { sys_yield(); }
+    }
 }
