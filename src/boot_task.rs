@@ -176,7 +176,11 @@ pub fn grant_root_caps(t: usize) -> bool {
     // usToTicks(CONFIG_BOOT_THREAD_TIME_SLICE * US_IN_MS)): refill_new with
     // the 5 ms default boot time slice and period 0 (round-robin).
     if let Some(sc) = object::create(object::ObjType::SchedContext) {
-        let boot_slice = crate::clock::us_to_ticks(5 * 1000).max(1);
+        // seL4 CONFIG_BOOT_THREAD_TIME_SLICE = 5 ms; the easyos timer runs at
+        // 100 Hz (10 ms/tick), so 5 ms rounds to 0 ticks -> use 2 ticks
+        // (20 ms) so the boot thread can pass checkBudget(refill_sufficient
+        // requires head >= ksConsumed + MIN_BUDGET = 2 ticks after one tick).
+        let boot_slice = crate::clock::us_to_ticks(5 * 1000).max(2);
         object::sc_configure(sc, boot_slice, 0);
         object::sc_set_max_refills(sc, 2);
         object::sc_bind(sc, t);

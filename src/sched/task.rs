@@ -235,96 +235,14 @@ pub fn unbind_sc_from_task(tid: usize) {
     t.set_sc(0);
 }
 
-pub fn sc_tick(now: u64) -> bool {
+/// Timer-IRQ entry MCS accounting (seL4 `handleInterruptEntry` MCS part):
+/// `updateTimestamp()` then `checkBudget()`; when the budget is exhausted
+/// `chargeBudget(ksConsumed, true)` delivers the Timeout fault (or postpones
+/// the thread), exactly like seL4 `chargeBudget` + `endTimeslice`.
+/// Returns true when the caller must reschedule.
+pub fn sc_tick(_now: u64) -> bool {
     if !SCHED_ACTIVE.load(Ordering::Relaxed) { return false; }
-    // seL4 MCS chargeBudget/endTimeslice: charge the elapsed tick to the
-    // running scheduling context, replenish expired periods, and when a
-    // sporadic SC's refill is exhausted either deliver a Timeout fault to a
-    // valid timeout handler or postpone the thread until its next refill.
-    let mut timeout: Option<(usize, u64)> = None;
-    let mut need_resched = false;
-    {
-        let _l = crate::sync::SCHED.lock();
-        // Advance due refills on every bound SC; the SC object's refill queue
-        // is the sole authority (seL4 sched_context_t), so no Task mirror is
-        // maintained.
-        for i in 0..task_count() {
-            let t = task_ref(i);
-            if t.state == ST_UNUSED { continue; }
-            if t.sc_obj != 0 && crate::object::sc_live(t.sc_obj) && t.sc_period() != 0 {
-                let _ = crate::object::sc_refill_advance(t.sc_obj, now);
-            }
-        }
-        let c = cur();
-        if c != 0 {
-            let t = task_mut(c);
-            t.ticks_run += 1;
-            if t.sc_obj != 0 {
-                crate::object::sc_charge_consumed(t.sc_obj, 1);
-            }
-            if t.sc_period() == 0 && t.sc_obj != 0 && crate::object::sc_live(t.sc_obj) {
-                // seL4 chargeBudget/endTimeslice for a round-robin SC
-                // (period 0): charge the tick into the head/tail refill pair
-                // and end the timeslice (SCHED_APPEND_CURRENT_TCB) once the
-                // head refill has fewer than MIN_BUDGET ticks left.
-                let (head_amt, tail_amt) = crate::object::sc_round_robin_charge(t.sc_obj, 1);
-                if head_amt < crate::abi::MIN_BUDGET_TICKS {
-                    // seL4 timerTick endTimeslice -> SCHED_APPEND_CURRENT_TCB.
-                    rq_remove_locked(c);
-                    rq_append_enqueue_locked(c);
-                    need_resched = true;
-                }
-                let _ = tail_amt;
-            }
-            if t.sc_period() != 0 {
-                if t.sc_obj != 0 && crate::object::sc_live(t.sc_obj) {
-                    // seL4 refill_budget_check: charge one tick into the SC's
-                    // refill queue and decide from the head refill's
-                    // sufficiency (not a separate counter) whether the
-                    // timeslice ended.
-                    let _ = crate::object::sc_refill_charge(t.sc_obj, 1, now, crate::abi::MIN_BUDGET_TICKS);
-                }
-                // seL4 refill_budget_check: after charging, the timeslice ends
-                // when the head refill is not yet ready (rTime > now: the
-                // thread was charged ahead of its next period / merged refill)
-                // or has no budget left (< MIN_BUDGET). A sporadic SC whose
-                // budget just ran out therefore transitions to the Timeout
-                // fault at this tick instead of spinning until the next refill.
-                let exhausted = t.sc_obj == 0 || !crate::object::sc_live(t.sc_obj)
-                    || !crate::object::sc_refill_ready(t.sc_obj, now)
-                    || !crate::object::sc_refill_sufficient(t.sc_obj);
-                if exhausted {
-                    need_resched = true;
-                    // seL4 endTimeslice: Timeout fault only for sporadic SCs
-                    // with a valid timeout handler, else postpone to refill.
-                    let cap = task_timeout_cap(c);
-                    if let crate::cap::ObjKind::Endpoint(_) = cap.kind() {
-                        if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
-                            let badge = if t.sc_obj != 0 { crate::object::sc_badge(t.sc_obj) } else { 0 };
-                            timeout = Some((c, badge));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some((tid, badge)) = timeout {
-        crate::syscall::timeout_fault_pub(tid, badge);
-    }
-    // seL4 awaken: any postponed runnable thread whose refill has become ready
-    // is re-enqueued on its core's ready queue (it stays in RQ but was
-    // skipped by pick_next while postponed; ensure it is present and unparked).
-    {
-        let _l = crate::sync::SCHED.lock();
-        for i in 1..task_count() {
-            let t = task_mut(i);
-            if !is_runnable_state(t.state) || t.sc_obj == 0 || t.sc_period() == 0 { continue; }
-            if crate::object::sc_thread_pickable(t.sc_obj, now) {
-                crate::sched::rq_enqueue_locked(i);
-            }
-        }
-    }
-    need_resched
+    crate::sched::mcs::timer_check()
 }
 
 pub fn yield_now() { request_resched(); }

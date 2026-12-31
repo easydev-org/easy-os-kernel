@@ -101,35 +101,17 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
     let cptr = regs::get(&t.regs, regs::CAP_REG);
     let reply_cptr = regs::get(&t.regs, regs::REPLY_REG);
     let sys = scno as i64;
-    // seL4 MCS MCS_DO_IF_BUDGET: a syscall only runs if the current scheduling
-    // context has remaining budget and sufficient refill; otherwise the budget
-    // is charged (delivering a Timeout fault to a valid timeout handler) and
-    // the syscall body is skipped (thread restarts when replenished).
-    {
-        let sc = t.sc_obj;
-        let exhausted = sc != 0 && t.sc_period() != 0 && (t.sc_remaining() == 0
-            || (object::sc_live(sc) && (!object::sc_refill_ready(sc, crate::clock::now())
-                || !object::sc_refill_sufficient(sc))));
-        if exhausted {
-            // seL4 checkBudgetRestart(): on exhausted budget chargeBudget() ->
-            // endTimeslice() delivers a Timeout fault to a valid timeout
-            // handler (if not round-robin), else postpones; only a thread
-            // that is still Runnable afterwards is set to Restart.
-            if object::sc_live(sc) && t.sc_period() != 0 {
-                let cap = sched::task_timeout_cap(tid);
-                if let ObjKind::Endpoint(_) = cap.kind() {
-                    if cap.can_send() && (cap.can_grant() || cap.can_grant_reply()) {
-                        let badge = object::sc_badge(t.sc_obj);
-                        timeout_fault_pub(tid, badge);
-                    }
-                }
-            }
-            if sched::is_runnable_state(sched::task_ref(tid).state) {
-                sched::task_mut(tid).state = sched::ST_RESTART;
-            }
-            sched::request_resched();
-            return scno;
-        }
+    // seL4 MCS `MCS_DO_IF_BUDGET` (include/api/syscall.h):
+    //   updateTimestamp();
+    //   if (!checkBudgetRestart()) { /* skip syscall body */ }
+    // checkBudget() only returns false when the current SC cannot cover
+    // ksConsumed; chargeBudget(ksConsumed, true) then delivers the Timeout
+    // fault (or postpones), and the thread is set to Restart when still
+    // runnable (callbacks/restores happen at the trap return).
+    sched::mcs::update_timestamp();
+    if !sched::mcs::check_budget_restart() {
+        sched::request_resched();
+        return scno;
     }
     bump_syscall();
     error::reset();

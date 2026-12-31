@@ -1806,6 +1806,15 @@ pub fn schedule() {
         }
     }
     let next = pick_next(prev);
+    // seL4 switchSchedContext/commitTime: when the outgoing thread disables
+    // its SC (donates / releases it while switching) or the incoming thread
+    // has no current SC, charge the pending ksConsumed first.
+    if prev != 0 {
+        if task(prev).sc_obj == 0 {
+            let now = crate::sched::mcs::cur_time().max(crate::clock::now());
+            crate::sched::mcs::commit_time(now);
+        }
+    }
     if next != prev {
         unsafe {
             let pcr3 = if prev != 0 { task(prev).cr3 } else { 0 };
@@ -1930,34 +1939,35 @@ pub fn task_domain_of(tid: usize) -> u8 {
     task(tid).domain
 }
 
-/// seL4 MCS `handleYield`: `chargeBudget(head.rAmount)` consumes the current
-/// refill of a sporadic SC (period != 0), postponing the thread until its next
-/// refill. Round-robin SCs (budget == period, represented as period == 0) keep
-/// their budget and simply move to the back of the scheduler queue.
+/// seL4 MCS `handleYield` (src/api/syscall.c:535):
+///     updateTimestamp (via MCS_DO_IF_BUDGET)
+///     consumed = sc->scConsumed + ksConsumed
+///     head = *refill_head(sc)
+///     chargeBudget(head.rAmount, /*canTimeoutFault=*/false)
+///     sc->scConsumed = consumed
+/// Round-robin: chargeBudget folds tail into head and endTimeslice appends the
+/// thread (SCHED_APPEND_CURRENT_TCB); sporadic: the head budget is charged
+/// (postponed until its next refill, no Timeout fault on yield).
 pub fn yield_budget(tid: usize) {
     if !valid_tid(tid) { return; }
+    mcs::update_timestamp();
+    let now = mcs::cur_time();
+    let pending = mcs::take_consumed();
     let t = task_mut(tid);
     if t.sc_obj != 0 && crate::object::sc_live(t.sc_obj) {
         let sc = t.sc_obj;
-        let now = crate::clock::now();
-        // seL4 handleYield: `head = *refill_head(sc); chargeBudget(head.rAmount,
-        // false)` — consume the whole head refill of a sporadic SC (the queue
-        // schedules the used part one period later, parking the thread until
-        // its next refill); round-robin just folds tail back into head.
-        if t.sc_period() != 0 {
-            // seL4: `head = *refill_head(sc); chargeBudget(head.rAmount, false)`
-            // — the head refill amount is the remaining budget of this period.
+        if t.sc_period() == 0 {
+            // seL4 handleYield -> chargeBudget(head.rAmount, false) -> RR fold
+            // (head += tail; tail = 0) -> endTimeslice appends the thread.
+            let _ = crate::object::sc_refill_charge(sc, pending, now, crate::abi::MIN_BUDGET_TICKS);
+            rq_remove_locked(tid);
+            rq_append_enqueue_locked(tid);
+        } else {
             let head = crate::object::sc_refill_head(sc).map(|h| h.1).unwrap_or(0);
             if head > 0 {
                 let _ = crate::object::sc_refill_charge(sc, head, now, crate::abi::MIN_BUDGET_TICKS);
-                crate::object::sc_charge_consumed(sc, head);
             }
-        } else {
-            let _ = crate::object::sc_round_robin_charge(sc, 0);
-            // seL4 handleYield (MCS) -> chargeBudget -> endTimeslice:
-            // round-robin thread is appended to the back of its ready queue.
-            rq_remove_locked(tid);
-            rq_append_enqueue_locked(tid);
+            crate::object::sc_charge_consumed(sc, pending.saturating_add(head));
         }
     }
 }
@@ -2269,9 +2279,11 @@ impl WaitQ {
 
 mod fastpath;
 mod ipc;
+pub mod mcs;
 mod task;
 pub use fastpath::*;
 pub use ipc::*;
+pub use mcs::*;
 pub use task::*;
 
 static BOOT_CR3: AtomicU64 = AtomicU64::new(0);
@@ -2314,6 +2326,7 @@ pub fn run() {
         CORE[me & (MAX_CORES - 1)].cur_tid.store(0, Ordering::Relaxed);
     }
     SCHED_ACTIVE.store(true, Ordering::Relaxed);
+    mcs::init_core();
     init_kernel_stack(me);
     return_to_user();
 }
@@ -2369,6 +2382,7 @@ pub fn ap_sched_init(core: usize) {
         *DOMAIN_TIME[c].get() = *DOMAIN_TIME[0].get();
         *SCHED_DOMAIN[c].get() = *SCHED_DOMAIN[0].get();
     }
+    mcs::init_core();
     AP_READY[core & (MAX_CORES - 1)].0.store(true, Ordering::Relaxed);
     crate::smp::AP_READY_ANY.store(true, Ordering::Relaxed);
 }
@@ -2423,12 +2437,11 @@ pub fn deliver_user_fault(words: &[u64], vector: u64, addr: u64, _rip: u64, err:
         };
         t.lookup_fault = crate::error::LookupFault::none();
     }
-    // seL4 MCS: the fault path runs inside MCS_DO_IF_BUDGET (the fault handling
-    // is charged to the faulting thread's scheduling context).
-    {
-        let t = task_ref(tid);
-        if t.sc_obj != 0 { crate::object::sc_charge_consumed(t.sc_obj, 1); }
-    }
+    // seL4 MCS: the fault path runs inside MCS_DO_IF_BUDGET (updateTimestamp +
+    // checkBudgetRestart); the fault handling is charged to the faulting
+    // thread's scheduling context before the fault is delivered.
+    mcs::update_timestamp();
+    let _ = mcs::check_budget_restart();
     crate::syscall::handle_fault_pub(tid);
     // seL4: after the fault is delivered the thread is blocked on reply (or
     // Inactive when it has no fault handler), never left Runnable. The trap
