@@ -215,8 +215,51 @@ pub static LAPIC_READY: core::sync::atomic::AtomicBool = core::sync::atomic::Ato
 /// True once at least one AP reached its scheduler loop.
 pub static AP_READY_ANY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Send a TLB shootdown IPI to core `core`. The target ISR flushes its current
-/// address space. No-op before LAPIC/APs are ready (boot/early init).
+/// Per-CPU TLB shootdown argument (seL4 `ipi_remote_call` args: type, asid,
+/// vaddr). 0 asid = "flush this core's current address space" (used by the
+/// FPU-release / stall IPIs that share vector 0x30); a non-zero asid is a
+/// target PCID to invalidate with INVPCID (seL4 `invalidateLocalPCID`).
+static SHOOTDOWN_TYPE: [Pad64<core::sync::atomic::AtomicU64>; MAX_CPUS] = [
+    const { Pad64(core::sync::atomic::AtomicU64::new(0)) }, const { Pad64(core::sync::atomic::AtomicU64::new(0)) },
+    const { Pad64(core::sync::atomic::AtomicU64::new(0)) }, const { Pad64(core::sync::atomic::AtomicU64::new(0)) },
+    const { Pad64(core::sync::atomic::AtomicU64::new(0)) }, const { Pad64(core::sync::atomic::AtomicU64::new(0)) },
+    const { Pad64(core::sync::atomic::AtomicU64::new(0)) }, const { Pad64(core::sync::atomic::AtomicU64::new(0)) },
+];
+static SHOOTDOWN_ASID: [Pad64<core::sync::atomic::AtomicU64>; MAX_CPUS] = [
+    const { Pad64(core::sync::atomic::AtomicU64::new(0)) }, const { Pad64(core::sync::atomic::AtomicU64::new(0)) },
+    const { Pad64(core::sync::atomic::AtomicU64::new(0)) }, const { Pad64(core::sync::atomic::AtomicU64::new(0)) },
+    const { Pad64(core::sync::atomic::AtomicU64::new(0)) }, const { Pad64(core::sync::atomic::AtomicU64::new(0)) },
+    const { Pad64(core::sync::atomic::AtomicU64::new(0)) }, const { Pad64(core::sync::atomic::AtomicU64::new(0)) },
+];
+static SHOOTDOWN_VADDR: [Pad64<core::sync::atomic::AtomicU64>; MAX_CPUS] = [
+    const { Pad64(core::sync::atomic::AtomicU64::new(0)) }, const { Pad64(core::sync::atomic::AtomicU64::new(0)) },
+    const { Pad64(core::sync::atomic::AtomicU64::new(0)) }, const { Pad64(core::sync::atomic::AtomicU64::new(0)) },
+    const { Pad64(core::sync::atomic::AtomicU64::new(0)) }, const { Pad64(core::sync::atomic::AtomicU64::new(0)) },
+    const { Pad64(core::sync::atomic::AtomicU64::new(0)) }, const { Pad64(core::sync::atomic::AtomicU64::new(0)) },
+];
+
+/// Program the target's shootdown argument: (type, pcid, vaddr). seL4
+/// `doRemoteInvalidatePCID(type, vaddr, asid, mask)`.
+pub fn set_shootdown_arg(core: usize, typ: u64, pcid: u16, vaddr: u64) {
+    let c = core & (MAX_CPUS - 1);
+    SHOOTDOWN_TYPE[c].0.store(typ, Ordering::Relaxed);
+    SHOOTDOWN_ASID[c].0.store(pcid as u64, Ordering::Relaxed);
+    SHOOTDOWN_VADDR[c].0.store(vaddr, Ordering::Relaxed);
+}
+
+/// Consume this CPU's shootdown argument (called by the IPI handler).
+/// Returns (type, pcid, vaddr); pcid == 0 means "flush current CR3".
+pub fn take_shootdown_arg() -> (u64, u16, u64) {
+    let c = crate::smp::this_cpu() & (MAX_CPUS - 1);
+    let typ = SHOOTDOWN_TYPE[c].0.swap(0, Ordering::Relaxed);
+    let asid = SHOOTDOWN_ASID[c].0.swap(0, Ordering::Relaxed) as u16;
+    let va = SHOOTDOWN_VADDR[c].0.swap(0, Ordering::Relaxed);
+    (typ, asid, va)
+}
+
+/// Send a TLB shootdown IPI to core `core` (with the argument already set by
+/// `set_shootdown_arg`, or none for "flush current CR3"). No-op before
+/// LAPIC/APs are ready (boot/early init).
 pub fn send_tlb_shootdown(core: usize) {
     let apic = crate::percpu::APIC_OF_CORE[core & (MAX_CPUS - 1)].load(Ordering::Relaxed);
     if apic == 0xff { return; }
@@ -224,6 +267,13 @@ pub fn send_tlb_shootdown(core: usize) {
     if LAPIC_READY.load(Ordering::Relaxed) {
         unsafe { send_ipi(apic, 0x000C_4000 | TLB_SHOOTDOWN_VEC) };
     }
+}
+
+/// seL4 `doRemoteInvalidatePCID` + send: set the target's (type, asid, vaddr)
+/// and raise the shootdown IPI.
+pub fn send_tlb_shootdown_pcid(core: usize, typ: u64, pcid: u16, vaddr: u64) {
+    set_shootdown_arg(core, typ, pcid, vaddr);
+    send_tlb_shootdown(core);
 }
 
 /// Vector of the reschedule IPI (cross-core wakeup): the target core runs the

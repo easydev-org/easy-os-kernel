@@ -307,13 +307,21 @@ fn isr_dispatch_inner(f: &mut TrapFrame) {
             sched::preempt(f.cs & 3 == 3);
         }
         0x30 => {
-            // TLB shootdown IPI: flush this core's TLB for the current address
-            // space (the source core mutated a PTE while we were running it).
+            // TLB shootdown IPI (seL4 ipi_remote_call / Mode_handleRemoteCall):
+            // invalidate the target PCID carried in the per-CPU argument
+            // (seL4 invalidateLocalPCID(type, vaddr, asid) -> INVPCID), or
+            // this core's current address space when no argument was set
+            // (FPU-release / stall IPIs share this vector).
             // Load the epoch BEFORE flushing so the page-table writes are
             // visible to this core, then ACK after the flush (synchronous
             // shootdown, seL4 ipi_remote_call semantics).
             let ep = crate::sched::tlb_shootdown_begin();
-            crate::paging::flush_current_tlb();
+            let (typ, pcid, va) = crate::arch::x86_64::smp::take_shootdown_arg();
+            if pcid != 0 && crate::cpu::INVPCID_ENABLED.load(core::sync::atomic::Ordering::Relaxed) {
+                unsafe { crate::paging::invpcid_pcid(typ, pcid, va) };
+            } else {
+                crate::paging::flush_current_tlb();
+            }
             crate::sched::service_fpu_release();
             crate::sched::tlb_shootdown_ack(ep);
             // A stall request may ride this IPI: if so, park the current user

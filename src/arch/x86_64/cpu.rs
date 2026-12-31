@@ -122,7 +122,11 @@ pub fn enable_fpu() {
         // CPUID.1:ECX[17]. Without this a CR3 write flushes the whole TLB and a
         // switch re-walks every user page — the dominant per-switch cost we
         // measured (seL4, which uses PCID, writes CR3 for free: 690 vs 690).
-        if has_pcid() {
+        // seL4 CONFIG_SUPPORT_PCID requires INVPCID too (head.S pcid_check
+        // then invpcid_check): without INVPCID there is no way to invalidate
+        // one PCID without flushing everything, so do not enable PCIDE.
+        let invpcid_ok = has_invpcid();
+        if has_pcid() && invpcid_ok {
             cr4 |= 1 << 17;
         }
         // XSAVE/AVX: set CR4.OSXSAVE (bit 18) and XCR0 = x87|SSE|AVX (0x7) when
@@ -172,9 +176,9 @@ pub fn enable_fpu() {
         XSAVE_ENABLED.store(xsave_ok, Ordering::Relaxed);
         FSGSBASE_ENABLED.store(fsgsbase_ok, Ordering::Relaxed);
         // Cache capability results so hot paths never run CPUID (a VM-exit under
-        // KVM). PCID is on iff we set CR4.PCIDE above.
-        PCID_ENABLED.store(has_pcid(), Ordering::Relaxed);
-        INVPCID_ENABLED.store(has_invpcid(), Ordering::Relaxed);
+        // KVM). PCID is on iff we set CR4.PCIDE above (pcid && invpcid).
+        PCID_ENABLED.store(has_pcid() && invpcid_ok, Ordering::Relaxed);
+        INVPCID_ENABLED.store(invpcid_ok, Ordering::Relaxed);
     }
 }
 

@@ -847,26 +847,35 @@ pub unsafe fn load_cr3(pml4: u64) {
     core::arch::asm!("mov cr3, {}", in(reg) v, options(nostack, preserves_flags));
 }
 
-/// Invalidate all TLB entries tagged with `pcid` (INVPCID type 1, "single
-/// address-space"), so a recycled PCID cannot resolve to a freed address
-/// space's stale mappings. Call before reusing a PCID or freeing a space.
-/// (Not needed by the current monotonic, never-reused PCID allocator; kept as
-/// the correct primitive if recycling is introduced.)
-#[allow(dead_code)]
+/// seL4 `invalidateLocalPCID(type, vaddr, asid)` (include/arch/x86/arch/64/
+/// mode/machine.h): INVPCID with `{asid = pcid & 0xfff, addr = vaddr}`.
+/// type 0 = single VA in that PCID, type 1 = the whole PCID, type 2/3 = all.
+/// Does NOT depend on the currently loaded CR3 (can invalidate any PCID).
 #[inline]
-pub unsafe fn invpcid_single(pcid: u16) {
-    if crate::cpu::INVPCID_ENABLED.load(core::sync::atomic::Ordering::Relaxed) {
-        let desc: u128 = (pcid as u128) & 0xfff; // type 1 = single-AS, low 12 = PCID
-        core::arch::asm!(
-            "invpcid {typ}, [{desc}]",
-            typ = in(reg) 1u64,
-            desc = in(reg) &desc as *const u128,
-            options(nostack, preserves_flags),
-        );
-    } else {
-        // No INVPCID: fall back to a full flush (rare teardown path only).
-        core::arch::asm!("mov cr3, {}", in(reg) read_cr3() & !0xfff, options(nostack, preserves_flags));
-    }
+pub unsafe fn invpcid_pcid(typ: u64, pcid: u16, vaddr: u64) {
+    #[repr(C, align(16))]
+    struct Desc { asid: u64, addr: u64 }
+    let desc = Desc { asid: (pcid as u64) & 0xfff, addr: vaddr };
+    core::arch::asm!(
+        "invpcid {typ}, [{desc}]",
+        typ = in(reg) typ,
+        desc = in(reg) &desc as *const Desc,
+        options(nostack, preserves_flags),
+    );
+}
+
+/// seL4 `invalidateLocalASID(vspace, asid)`: invalidate every TLB entry tagged
+/// with `pcid` (INVPCID type 1). Independent of the current CR3.
+#[inline]
+pub unsafe fn invalidate_pcid(pcid: u16) {
+    invpcid_pcid(1, pcid, 0);
+}
+
+/// seL4 `invalidateTranslationSingleASID(vptr, asid)` (unmapPage): invalidate
+/// one VA for `pcid` (INVPCID type 0).
+#[inline]
+pub unsafe fn invalidate_va_pcid(vaddr: u64, pcid: u16) {
+    invpcid_pcid(0, pcid, vaddr);
 }
 
 /// Unmap every 4 KiB mapping of `frame` in address space `pml4` (any virtual
@@ -968,17 +977,24 @@ pub fn current_pcid() -> u16 {
     (v & 0xfff) as u16
 }
 
-/// Flush the current core's TLB entries for the address space in CR3 (the
-/// TLB-shootdown IPI handler and the same-space mutation path). Prefer INVPCID
-/// for the current PCID so other PCID-tagged entries survive; otherwise reload
-/// CR3 without the NOFLUSH bit (full non-global flush).
+/// Flush the current core's TLB entries for the address space currently in
+/// CR3 (seL4 `invalidateLocalASID` for the current PCID / `setCurrentCR3(cr3,
+/// 0)` without PCID). Prefer INVPCID type 1 for the current PCID so other
+/// PCID-tagged entries survive; otherwise write CR3 with the PCID field kept
+/// and bit 63 (NOFLUSH) cleared — seL4 `setCurrentCR3(getCurrentCR3(), 0)`.
+/// Never go through `load_cr3()` here: it ORs NOFLUSH back in (a no-op).
 #[inline]
 pub fn flush_current_tlb() {
     let pcid = current_pcid();
     if crate::cpu::INVPCID_ENABLED.load(core::sync::atomic::Ordering::Relaxed) && pcid != 0 {
-        unsafe { invpcid_single(pcid) };
+        unsafe { invalidate_pcid(pcid) };
     } else {
-        unsafe { load_cr3(read_cr3()) };
+        let mut v: u64;
+        unsafe { core::arch::asm!("mov {}, cr3", out(reg) v, options(nostack, preserves_flags)) };
+        // Keep the low 12 bits (PCID) when PCID is enabled; clear NOFLUSH.
+        v &= !CR3_NOFLUSH;
+        if !crate::cpu::PCID_ENABLED.load(core::sync::atomic::Ordering::Relaxed) { v &= !0xfff; }
+        unsafe { core::arch::asm!("mov cr3, {}", in(reg) v, options(nostack, preserves_flags)) };
     }
 }
 

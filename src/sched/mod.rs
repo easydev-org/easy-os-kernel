@@ -1716,18 +1716,51 @@ fn live_vspace_mask(root: u64, me: usize) -> u32 {
     eff
 }
 
-pub fn shootdown_vspace_sync(root: u64, _pcid: u16) {
+pub fn shootdown_vspace_sync(root: u64, pcid: u16) {
     if root == 0 { return; }
-    let me = crate::smp::this_cpu();
+    let me = crate::smp::this_cpu() & (MAX_CORES - 1);
     #[cfg(target_arch = "x86_64")]
-    if crate::paging::read_cr3() & !0xfff == root & !0xfff { crate::paging::flush_current_tlb(); }
+    {
+        // seL4 `invalidateLocalASID(vspace, asid)`:
+        //   invalidateLocalPCID(INVPCID_TYPE_SINGLE, 0, asid)
+        // i.e. INVPCID type 1 on the TARGET VSpace's PCID, independent of the
+        // currently loaded CR3 (the mutating ring-3 server runs in its own
+        // VSpace). Without INVPCID all VSpaces share PCID 0, so flush the
+        // current CR3 if it is the target.
+        let cur = crate::paging::read_cr3();
+        if pcid != 0 && crate::cpu::INVPCID_ENABLED.load(core::sync::atomic::Ordering::Relaxed) {
+            unsafe { crate::paging::invalidate_pcid(pcid) };
+        } else if cur == root & !0xfff {
+            crate::paging::flush_current_tlb();
+        }
+        // seL4 invalidateLocalASID: if this core is not currently running the
+        // VSpace, drop its bitmap bit after the invalidate (the line is no
+        // longer needed for this core).
+        if cur != root & !0xfff {
+            crate::object::vspace_tlb_bitmap_clear(root, me);
+        }
+    }
     #[cfg(not(target_arch = "x86_64"))]
     if root == crate::arch::read_space() { crate::arch::tlb_flush_all(); }
-    let mask = live_vspace_mask(root, me & 63);
+    let mask = live_vspace_mask(root, me);
     if mask == 0 { return; }
     let epoch = TLB_EPOCH.fetch_add(1, core::sync::atomic::Ordering::AcqRel) + 1;
     for c in 0..MAX_CORES {
-        if mask & (1u32 << c) != 0 { crate::arch::send_tlb_shootdown(c); }
+        if mask & (1u32 << c) != 0 {
+            // seL4 `doRemoteInvalidateASID(vspace, asid, mask)` -> each core
+            // runs `invalidateLocalPCID(INVPCID_TYPE_SINGLE, 0, asid)`.
+            #[cfg(target_arch = "x86_64")]
+            {
+                if pcid != 0 && crate::cpu::INVPCID_ENABLED.load(core::sync::atomic::Ordering::Relaxed) {
+                    crate::arch::x86_64::smp::send_tlb_shootdown_pcid(c, 1, pcid, 0);
+                } else {
+                    crate::arch::x86_64::smp::set_shootdown_arg(c, 0, 0, 0);
+                    crate::arch::send_tlb_shootdown(c);
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            crate::arch::send_tlb_shootdown(c);
+        }
     }
     for c in 0..MAX_CORES {
         if mask & (1u32 << c) != 0 {
