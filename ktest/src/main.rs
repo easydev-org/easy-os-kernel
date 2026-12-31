@@ -36,6 +36,7 @@ unsafe fn main() -> ! {
     tests::stress::run();
     tests::vspace::run();
     tests::virt::run();
+    tests::vmxguest::run();
     tests::smp::run();
     tests::smpstress::run();
     tests::errno::run();

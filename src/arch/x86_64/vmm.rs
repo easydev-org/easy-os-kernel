@@ -324,6 +324,20 @@ fn fixed_bits() -> FixedBits {
     }
 }
 
+/// seL4 `VPID_FIRST`/`VPID_LAST` (include/arch/x86/arch/object/vcpu.h):
+/// when the "enable VPID" secondary control is active, the VMCS guest VPID
+/// field (0x0000) must be non-zero and unique per VCPU. seL4 assigns one in
+/// `restoreVMCS` (`findFreeVPID` + `vmwrite(VMX_CONTROL_VPID, vpid)`);
+/// easyos assigns a unique VPID at VCPU creation and writes it to the VMCS
+/// so VM-entry is valid with the forced secondary control bit.
+static NEXT_VPID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+fn alloc_vpid() -> u32 {
+    loop {
+        let v = NEXT_VPID.fetch_add(1, core::sync::atomic::Ordering::Relaxed) & 0x7fff;
+        if v != 0 { return v; }
+    }
+}
+
 /// seL4 `VMX_CR0_KERNEL_OWNED_BITS` (CD | NW | reserved bits 28:19, 17, 15:6).
 const VMX_CR0_KERNEL_OWNED_BITS: u32 = (1 << 30) | (1 << 29) | (0x3ff << 19) | (1 << 17) | (0x3ff << 6);
 
@@ -619,6 +633,19 @@ pub fn create(base: u64) -> Option<u64> {
     vmwrite(VMCS_CTL_CR0_READ_SHADOW, 0);
     vmwrite(VMCS_GUEST_CR4, (fb.cr4_high & fb.cr4_low) as u64);
     vmwrite(VMCS_CTL_EXCEPTION_BITMAP, 0);
+    // seL4 vcpu_init: VMCS link pointer = ~0 (no shadow VMCS); without it
+    // VM-entry fails with 0xc (invalid guest state) because the default 0
+    // link pointer is checked for the "VMCS shadowing" bit.
+    vmwrite(0x2800, u64::MAX);
+    vmwrite(0x2801, u64::MAX);
+    // seL4 restoreVMCS: with "enable VPID" set in the secondary controls the
+    // VMCS guest VPID (field 0x0000) must be non-zero; seL4 allocates one per
+    // VCPU (findFreeVPID) and writes VMX_CONTROL_VPID. easyos forces the VPID
+    // control bit (init_vtx_fixed_values) so it must write the field too.
+    if fb.secondary_high & (1 << 5) != 0 {
+        let vpid = alloc_vpid();
+        vmwrite(0x0000, vpid as u64); // VMCS guest VPID field
+    }
     crate::serial::write_str("[vmm] create: done\n");
 
     // The whole Vcpu state struct lives in the object page at VCPU_OFF_STATE.

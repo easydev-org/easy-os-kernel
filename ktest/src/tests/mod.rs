@@ -16,4 +16,5 @@ pub(crate) mod spawn;
 pub(crate) mod stress;
 pub(crate) mod tcb;
 pub(crate) mod virt;
+pub(crate) mod vmxguest;
 pub(crate) mod vspace;
