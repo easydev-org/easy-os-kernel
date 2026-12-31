@@ -94,6 +94,15 @@ el1_entry:
     isb
     ldr x1, =_vectors
     msr vbar_el1, x1
+    // Under VHE (E2H=1, TGE=1) exceptions from EL0 are taken to EL2 using
+    // VBAR_EL2; VBAR_EL1 is not aliased to VBAR_EL2, so set it too when the
+    // kernel runs at EL2.
+    mrs x0, CurrentEL
+    lsr x0, x0, #2
+    cmp x0, #2
+    b.ne 3f
+    msr vbar_el2, x1
+3:
     isb
     cbnz x10, ap_entry_asm
     ldr x1, =_stack_top
@@ -494,10 +503,14 @@ fn irq_handler_arm_inner(f: &mut TrapFrame) -> *mut TrapFrame {
 
 #[no_mangle]
 pub extern "C" fn sync_unexp_handler(esr: u64, elr: u64) -> ! {
+    let spsr: u64;
+    unsafe { core::arch::asm!("mrs {}, spsr_el1", out(reg) spsr, options(nomem, nostack)); }
     crate::serial::write_str("\n[mk-arm] unexpected exception esr=");
     crate::serial::write_hex(esr);
     crate::serial::write_str(" elr=");
     crate::serial::write_hex(elr);
+    crate::serial::write_str(" spsr=");
+    crate::serial::write_hex(spsr);
     crate::serial::write_str("\n");
     loop { unsafe { core::arch::asm!("wfe", options(nomem, nostack)); } }
 }

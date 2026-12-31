@@ -353,6 +353,29 @@ pub fn exit_qual(id: u64) -> Option<u64> { vcpu(id).map(|v| v.last_exit_qual) }
 /// FAR_EL2 (guest fault address) saved at exit: seL4 handleVCPUFault passes
 /// the HSR to VCPUFault and the FAR to VMFault.
 pub fn vcpu_far(id: u64) -> u64 { vcpu(id).map(|v| v.regs[VCPUREG_FAR as usize]).unwrap_or(0) }
+
+/// seL4 `addressTranslateS1` (`include/arch/arm/arch/64/mode/machine.h:387`):
+/// translate a guest VA through stage-1 (`at s1e1r` + `par_el1`), preserving
+/// par_el1, and return the IPA (PAR_EL1 address mask 0x0000_ffff_ffff_f000)
+/// with the page offset preserved (`GET_PAR_ADDR(x) | (x & 0xfff)`).
+/// Under VHE the guest's EL1&0 translation regime is the active one.
+pub fn translate_guest_va(va: u64) -> u64 {
+    let saved_par: u64;
+    let par: u64;
+    unsafe {
+        // seL4 addressTranslateS1 preserves par_el1 under hyp support.
+        core::arch::asm!("mrs {}, par_el1", out(reg) saved_par, options(nostack));
+        core::arch::asm!("at s1e1r, {va}", va = in(reg) va, options(nostack));
+        core::arch::asm!("isb", options(nostack));
+        core::arch::asm!("mrs {}, par_el1", out(reg) par, options(nostack));
+        core::arch::asm!("msr par_el1, {}", in(reg) saved_par, options(nostack));
+    }
+    // PAR_EL1: bit 0 = F (fault), bits 12..47 = PA/IPA. On a fault keep the VA
+    // (seL4 handleVMFault uses the translated address regardless; a fault in
+    // the walk is itself unusual — keep the original VA so the VMM sees it).
+    if par & 1 != 0 { return va; }
+    (par & 0x0000_ffff_ffff_f000) | (va & 0xfff)
+}
 pub fn fault_gpa(id: u64) -> Option<u64> { vcpu(id).map(|v| v.marker) }
 pub fn host_cr3(_id: u64) -> Option<u64> { None }
 pub fn last_cr2(_id: u64) -> Option<u64> { None }

@@ -364,6 +364,11 @@ fn find_free_vpid() -> u32 {
 /// entries tagged with `vpid`.
 fn invvpid_context(vpid: u32) {
     if vpid == 0 { return; }
+    // seL4 `vmx_feature_vpid` (vcpu.c:306-313): VPID support is gated on the
+    // secondary-controls allowed bits (IA32_VMX_PROCBASED_CTLS2 high dword
+    // BIT(5)); invvpid_context is only called when it is set.
+    let fb = fixed_bits();
+    if fb.secondary_low & (1 << 5) == 0 { return; }
     let cr4: u64;
     unsafe { asm!("mov {}, cr4", out(reg) cr4, options(nostack)) };
     if cr4 & (1 << 13) == 0 { return; }

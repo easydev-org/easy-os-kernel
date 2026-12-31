@@ -792,6 +792,10 @@ fn return_to_user_core(core: usize) -> ! {
                             // schedule + activateThread (seL4 handleVCPUFault).
                             let esr = crate::vmm::exit_qual(h).unwrap_or(0);
                             let far = crate::vmm::vcpu_far(h);
+                            // seL4 handleVMFault: the VMFault address is the
+                            // IPA (guest VA translated through stage-1 by
+                            // addressTranslateS1 when a VCPU is active).
+                            let far = crate::vmm::translate_guest_va(far);
                             let t = task_mut(tid);
                             t.fault = crate::vmm::exit_fault(esr, far);
                             t.lookup_fault = crate::error::LookupFault::none();
