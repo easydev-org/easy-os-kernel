@@ -322,6 +322,9 @@ pub fn ack_vppi(id: u64, irq: u64) -> Result<(), u64> {
 
 pub fn exit_reason(id: u64) -> Option<u64> { vcpu(id).map(|v| v.last_exit_reason) }
 pub fn exit_qual(id: u64) -> Option<u64> { vcpu(id).map(|v| v.last_exit_qual) }
+/// FAR_EL2 (guest fault address) saved at exit: seL4 handleVCPUFault passes
+/// the HSR to VCPUFault and the FAR to VMFault.
+pub fn vcpu_far(id: u64) -> u64 { vcpu(id).map(|v| v.regs[VCPUREG_FAR as usize]).unwrap_or(0) }
 pub fn fault_gpa(id: u64) -> Option<u64> { vcpu(id).map(|v| v.marker) }
 pub fn host_cr3(_id: u64) -> Option<u64> { None }
 pub fn last_cr2(_id: u64) -> Option<u64> { None }

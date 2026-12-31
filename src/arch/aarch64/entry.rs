@@ -13,9 +13,16 @@ core::arch::global_asm!(r#"
 _start:
     msr daifset, #0xf
     // Every core (BSP + APs) enters here: qemu -machine virt,secure=on starts all
-    // of them at the reset vector in EL3. Read MPIDR.aff0 (core index) early.
+    // of them at the reset vector in EL3; -machine virt,virtualization=on (no
+    // secure) starts them directly at EL2. Read MPIDR.aff0 (core index) early.
     mrs x10, mpidr_el1
     and x10, x10, #0xff
+    // If we already run at EL2 (no EL3), skip the EL3 setup and enter the VHE
+    // host path directly.
+    mrs x11, CurrentEL
+    lsr x11, x11, #2
+    cmp x11, #2
+    b.eq el2_entry
     mov x0, #0x430
     msr scr_el3, x0
     // GICv3: allow EL1 to use the ICC_* system registers (ICC_SRE_EL3.Enable=1).

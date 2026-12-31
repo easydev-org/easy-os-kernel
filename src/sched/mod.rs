@@ -769,20 +769,29 @@ fn return_to_user_core(core: usize) -> ! {
         if tid != 0 {
             #[cfg(target_arch = "aarch64")]
             {
-                // seL4: a thread bound to a VCPU with ThreadState_RunningVM
-                // resumes its guest at EL1 on activation (vcpu_restore + eret
-                // to EL1, not EL0). handle_vm_enter() performs one guest
-                // entry and converts the exit into the SYS_VM_ENTER ABI; if
-                // the thread is still ST_RUNNING_VM after a reschedule it
-                // re-enters here.
+                // seL4 aarch64: a thread bound to a VCPU (VCPU_SetTCB) enters
+                // its guest at EL1 on activation (Arch_switchToThread ->
+                // vcpu_switch -> vcpu_restore + eret to EL1). There is no
+                // SYS_VM_ENTER on aarch64. On a guest exit (EL2 trap) the
+                // kernel classifies ESR_EL2/FAR_EL2 into a VMFault or
+                // VCPUFault (seL4 handleVCPUFault -> armv_handleVCPUFault /
+                // seL4_Fault_VCPUFault_new(HSR)) and delivers it to the
+                // thread's fault endpoint (handleFault), then reschedules.
                 let t = task_ref(tid);
-                if t.state == ST_RUNNING_VM && t.vcpu_obj != 0 {
+                if t.vcpu_obj != 0 {
                     let h = match crate::object::vcpu_handle(t.vcpu_obj) {
                         Some(h) => h,
                         None => 0,
                     };
                     if h != 0 {
-                        let _ = crate::vmm::run(h);
+                        if let Some(ec) = crate::vmm::run(h) {
+                            let esr = crate::vmm::exit_qual(h).unwrap_or(0);
+                            let far = crate::vmm::vcpu_far(h);
+                            let t = task_mut(tid);
+                            t.fault = crate::vmm::exit_fault(esr, far);
+                            t.lookup_fault = crate::error::LookupFault::none();
+                            crate::syscall::handle_fault_pub(tid);
+                        }
                     }
                 }
             }
