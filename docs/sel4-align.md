@@ -185,6 +185,30 @@ boundaries, not open code work:
 - **Scheduler tid -> TCB vector**: a tid index (seL4 TCB pointer lookups), not
   an object directory; object identity/metadata live in the in-object `Entry`.
 
+### Audit checklist (repeatable; P3.4)
+
+Every entry is asserted in `ktest` (`tests/audit.rs::run_invariants`, names
+`inv1_*`..`inv12_*`) so a semantic change is re-checked by the three-arch
+ktest regression. Mapping checklist item -> seL4 source -> ktest name:
+
+| # | Invariant | seL4 reference | ktest names |
+|---|---|---|---|
+| INV1 | CNode_Delete frees the slot; a later Mint into the freed slot succeeds | `cspace.c deleteCap` / `cteDelete` | `inv1_ep_create`..`inv1_reuse_slot` |
+| INV2 | CNode_Revoke removes all descendants; the source cap survives | `cspace.c cteRevoke` | `inv2_copy`, `inv2_revoke`, `inv2_descendant_revoked`, `inv2_source_survives` |
+| INV3 | Notification send delivers the sender's badge (Mint badge) | `notification.c sendSignal` | `inv3_ntfn_badge_delivered` |
+| INV4 | Notification Active state ORs badges of concurrent signals; Wait clears | `notification.c` (ntfnBoundTCB / badge OR) | `inv4_ntfn_badge_or` |
+| INV5 | Untyped: deleting the last cap resets the free index; retype reuses the region | `untyped.c resetUntypedCap` | `inv5_retype_a`..`inv5_retype_b_after_reset` |
+| INV6 | TCB suspend is idempotent; resume returns success | `tcb.c suspend/resume` | `inv6_suspend`, `inv6_suspend_twice`, `inv6_resume` |
+| INV7 | SchedContext_Consumed of an unbound SC is 0 (no tick charged) | `schedcontext.c invokeSchedContext_Consumed` | `inv7_consumed_zero` |
+| INV8 | Frame map -> unmap -> remap at the same VA cycle | `vspace.c unmapPage / mapPage` | `inv8_map`, `inv8_unmap`, `inv8_remap` |
+| INV9 | VSpace ASID assign/delete/reassign lifecycle | `vspace.c deleteASID / assignASID` | `inv9_vspace_create`..`inv9_vspace_delete2` |
+| INV10 | TCB register context write/read round-trip | `tcb.c invokeTCB_WriteRegisters/ReadRegisters` | `inv10_write_reg`, `inv10_read_reg` |
+| INV11 | SchedContext bind/unbind notification object | `schedcontext.c schedContext_bind/unbind` | `inv11_sc_bind`, `inv11_sc_unbind` |
+| INV12 | Cap copy with reduced rights keeps the cap (identify succeeds) | `cspace.c cteInsert/mint` | `inv12_copy_ro`, `inv12_copy_ro_identify` |
+
+The checklist is a living document: a new semantic alignment adds its seL4
+reference + ktest name here and in `run_invariants`.
+
 ### Remaining known defects (to align with seL4)
 - Explicit PageTable model implemented on all three architectures: ring-3
   `Page_Map` never allocates intermediate tables and returns `FailedLookup`

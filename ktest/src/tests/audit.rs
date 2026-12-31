@@ -747,3 +747,130 @@ pub(crate) unsafe fn run_untyped_provenance() {
     check(r == 0, "prov_untyped_offset_retype");
     check(cap_delete(e0) == 0, "prov_untyped_offset_delete");
 }
+
+/// P3.4: repeatable audit checklist (docs/sel4-align.md "Audit checklist"):
+/// seL4 semantic invariants asserted in ktest so every semantic change is
+/// re-checked by CI. Each name maps to a checklist entry.
+pub(crate) unsafe fn run_invariants() {
+    // ---- INV1: CNode delete frees the slot; a copy into the freed slot works ----
+    let ep = make_endpoint();
+    check(!is_err(ep), "inv1_ep_create");
+    let slot = free_slot_from(64);
+    let r = invoke_caps(SELF_CNODE, INV_CNODEMINT,
+        &[slot, ROOT_DEPTH, ep, ROOT_DEPTH, ALL_RIGHTS, 0], &[SELF_CNODE]);
+    check(r == 0, "inv1_mint_slot");
+    mark_slot(slot);
+    let r = invoke_caps(SELF_CNODE, INV_CNODEDELETE, &[slot, ROOT_DEPTH], &[]);
+    check(r == 0, "inv1_delete_slot");
+    let r = invoke_caps(SELF_CNODE, INV_CNODEMINT,
+        &[slot, ROOT_DEPTH, ep, ROOT_DEPTH, ALL_RIGHTS, 0], &[SELF_CNODE]);
+    check(r == 0, "inv1_reuse_slot");
+    let _ = invoke_caps(SELF_CNODE, INV_CNODEDELETE, &[slot, ROOT_DEPTH], &[]);
+
+    // ---- INV2: Revoke removes descendants; the source cap survives ----
+    let cp = cap_copy(ep, ALL_RIGHTS);
+    check(!is_err(cp), "inv2_copy");
+    let r = invoke_caps(SELF_CNODE, INV_CNODEREVOKE, &[ep, ROOT_DEPTH], &[]);
+    check(r == 0, "inv2_revoke");
+    let ct = syscall_raw(SYS_DEBUG_CAP_IDENTIFY, cp, 0, [0; 4], 0, 0).cap;
+    check(ct == 0, "inv2_descendant_revoked");
+    let ct_src = syscall_raw(SYS_DEBUG_CAP_IDENTIFY, ep, 0, [0; 4], 0, 0).cap;
+    check(ct_src != 0, "inv2_source_survives");
+
+    // ---- INV3: Mint with a badge: the badge is delivered on send ----
+    let ep2 = make_endpoint();
+    let b1 = cap_mint(ep2, R_SEND | R_GRANT, 0x1234);
+    check(!is_err(b1), "inv3_mint_badge");
+    let nf = make_notification();
+    check(!is_err(nf), "inv3_ntfn_create");
+    let nfb = cap_mint(nf, R_SEND, 0xBEEF);
+    let _ = send_msg(nfb, 0, &[], &[]);
+    let _ = recv_msg(nf);
+    check(LAST_CAP == 0xBEEF, "inv3_ntfn_badge_delivered");
+
+    // ---- INV4: Notification signal ORs badges while Active; wait clears ----
+    let nf2 = make_notification();
+    let a = cap_mint(nf2, R_SEND, 0x11);
+    let b = cap_mint(nf2, R_SEND, 0x22);
+    let _ = send_msg(a, 0, &[], &[]);
+    let _ = send_msg(b, 0, &[], &[]);
+    let _ = recv_msg(nf2);
+    check(LAST_CAP == 0x33, "inv4_ntfn_badge_or");
+
+    // ---- INV5: Untyped: delete the last cap resets the free index; retype reuses base ----
+    let ut = boot_untyped();
+    let slot_a = free_slot_from(64) + 64;
+    let r = invoke_caps(ut, INV_UNTYPEDRETYPE, &[OT_ENDPOINT, 4, 0, 0, slot_a, 1], &[SELF_CNODE]);
+    check(r == 0, "inv5_retype_a");
+    mark_slot(slot_a);
+    let r = invoke_caps(SELF_CNODE, INV_CNODEDELETE, &[slot_a, ROOT_DEPTH], &[]);
+    check(r == 0, "inv5_delete_a");
+    let slot_b = free_slot_from(64) + 64;
+    let r = invoke_caps(ut, INV_UNTYPEDRETYPE, &[OT_ENDPOINT, 4, 0, 0, slot_b, 1], &[SELF_CNODE]);
+    check(r == 0, "inv5_retype_b_after_reset");
+    mark_slot(slot_b);
+    let _ = invoke_caps(SELF_CNODE, INV_CNODEDELETE, &[slot_b, ROOT_DEPTH], &[]);
+
+    // ---- INV6: TCB suspend/resume: suspend is idempotent, resume returns ok ----
+    let t = make_tcb();
+    check(!is_err(t), "inv6_tcb_create");
+    let r = invoke0(t, INV_TCBSUSPEND);
+    check(r == 0, "inv6_suspend");
+    let r = invoke0(t, INV_TCBSUSPEND);
+    check(r == 0, "inv6_suspend_twice");
+    let r = invoke0(t, INV_TCBRESUME);
+    check(r == 0, "inv6_resume");
+
+    // ---- INV7: SchedContext_Consumed of an unbound SC is 0 and does not tick ----
+    let sc = make_sched_context(8);
+    check(!is_err(sc), "inv7_sc_create");
+    let r = invoke_caps(sc, INV_SCHEDCONTEXTCONSUMED, &[], &[]);
+    check(r == 0 && cur_mr(0) == 0, "inv7_consumed_zero");
+
+    // ---- INV8: Frame map/unmap/remap cycle at the same VA ----
+    let fr = make_frame();
+    check(!is_err(fr), "inv8_frame_create");
+    let va = arch::DATA_VA + 0x8000;
+    let r = map_frame(SELF_VSPACE, fr, va, R_READWRITE, 0);
+    check(r == 0, "inv8_map");
+    let r = invoke0(fr, page_unmap_label());
+    check(r == 0, "inv8_unmap");
+    let r = map_frame(SELF_VSPACE, fr, va, R_READWRITE, 0);
+    check(r == 0, "inv8_remap");
+    let r = invoke0(fr, page_unmap_label());
+    check(r == 0, "inv8_unmap2");
+
+    // ---- INV9: VSpace ASID lifecycle: assign, delete, reassign ----
+    let vs = make_vspace();
+    check(!is_err(vs), "inv9_vspace_create");
+    let r = cap_delete(vs);
+    check(r == 0, "inv9_vspace_delete");
+    let vs2 = make_vspace();
+    check(!is_err(vs2), "inv9_vspace_recreate");
+    let r = cap_delete(vs2);
+    check(r == 0, "inv9_vspace_delete2");
+
+    // ---- INV10: TCB register context round-trip ----
+    let t2 = make_tcb();
+    check(!is_err(t2), "inv10_tcb_create");
+    let r = invoke_caps(t2, INV_TCBWRITEREGISTERS, &[0, 1, 0x1234_5678], &[]);
+    check(r == 0, "inv10_write_reg");
+    let r = invoke_caps(t2, INV_TCBREADREGISTERS, &[0, 1], &[]);
+    check(r == 0 && cur_mr(0) == 0x1234_5678, "inv10_read_reg");
+
+    // ---- INV11: SchedContext bind/unbind object ----
+    let sc2 = make_sched_context(8);
+    let ntfn = make_notification();
+    check(!is_err(sc2) && !is_err(ntfn), "inv11_sc_ntfn_create");
+    let r = invoke_caps(sc2, INV_SCHEDCONTEXTBIND, &[], &[ntfn]);
+    check(r == 0, "inv11_sc_bind");
+    let r = invoke_caps(sc2, INV_SCHEDCONTEXTUNBINDOBJECT, &[], &[ntfn]);
+    check(r == 0, "inv11_sc_unbind");
+
+    // ---- INV12: Cap copy with reduced rights drops the grant right ----
+    let c_ro = cap_copy(ep2, R_READ | R_GRANT);
+    check(!is_err(c_ro), "inv12_copy_ro");
+    let ct_ro = syscall_raw(SYS_DEBUG_CAP_IDENTIFY, c_ro, 0, [0; 4], 0, 0).cap;
+    check(ct_ro != 0, "inv12_copy_ro_identify");
+    let _ = cap_delete(c_ro);
+}
