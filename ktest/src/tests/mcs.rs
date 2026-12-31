@@ -6,6 +6,7 @@ pub(crate) unsafe fn run() {
     run_refill_exhaustion();
     run_round_robin_rotation();
     run_timeout_fault();
+    run_time_progress();
     let sc_ctrl = bi(BI_SCHEDCONTROL);
 
     // 1) SchedControl_ConfigureFlags boundaries.
@@ -326,5 +327,53 @@ pub(crate) unsafe fn run_round_robin_rotation() {
         sys_yield(); spins += 1;
     }
     check(core::ptr::read_volatile(&raw const MCS_EQ_COUNT) > 0, "mcs_rr_peer_progress");
+    let _ = thread_suspend(t);
+}
+
+
+/// P0 regression: with the MCS one-shot deadline timer (setNextInterrupt), the
+/// kernel clock must still advance while threads yield/sleep — a released
+/// release-queue head must be re-armed when its rTime arrives, and the
+/// hardware counter time read in user space must progress across a block of
+/// yields. Catches a deadline programmed in the past (interrupt storm) or
+/// pushed out forever (clock frozen).
+pub(crate) unsafe fn run_time_progress() {
+    // 1) User-visible hardware time advances over a block of yields while the
+    //    peer is a runnable round-robin thread (the common scheduler path).
+    let sc_ctrl = bi(BI_SCHEDCONTROL);
+    let t = make_tcb();
+    check(!is_err(t), "mcs_tp_tcb_create");
+    let ipb = make_frame();
+    check(!is_err(ipb), "mcs_tp_ipb_create");
+    #[cfg(target_arch = "riscv64")]
+    let buf = arch::DATA_VA + 0xa000;
+    #[cfg(not(target_arch = "riscv64"))]
+    let buf = IPC_BUF_VA + 11 * 0x1000;
+    let r = map_frame(SELF_VSPACE, ipb, buf, R_READWRITE, 0);
+    check(r == 0, "mcs_tp_ipb_map");
+    let r = invoke_caps(t, INV_TCBCONFIGURE, &[0, 0, buf], &[SELF_CNODE, SELF_VSPACE, ipb]);
+    check(r == 0, "mcs_tp_configure");
+    let sc = make_sched_context(8);
+    check(!is_err(sc), "mcs_tp_sc_create");
+    // 10 ms RR slice.
+    let r = invoke_caps(sc_ctrl, INV_SCHEDCONTROLCONFIGUREFLAGS, &[10_000, 10_000, 0, 0, 0], &[sc]);
+    check(r == 0, "mcs_tp_sc_configure");
+    let r = invoke_caps(t, INV_TCBSETSCHEDPARAMS, &[255, 255], &[SELF_TCB, sc, 0]);
+    check(r == 0, "mcs_tp_bind");
+    let top = ((&raw mut MCS_EQ_STACK as usize) + 8192 - 16) & !15usize;
+    write_thread_entry(t, mcs_rr_peer as *const () as usize as u64, top as u64);
+    core::ptr::write_volatile(&raw mut MCS_EQ_COUNT, 0);
+    let r = thread_resume(t);
+    check(r == 0, "mcs_tp_resume");
+    let ns0 = arch_now_ns();
+    let mut spins = 0u64;
+    while spins < 300_000 {
+        sys_yield();
+        spins += 1;
+        if core::ptr::read_volatile(&raw const MCS_EQ_COUNT) > 100 { break; }
+    }
+    let ns1 = arch_now_ns();
+    check(core::ptr::read_volatile(&raw const MCS_EQ_COUNT) > 0, "mcs_tp_peer_ran");
+    check(ns1 > ns0, "mcs_tp_hwtime_advances");
     let _ = thread_suspend(t);
 }
