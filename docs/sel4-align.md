@@ -336,9 +336,13 @@ boundaries, not open code work:
 - `riscv64` stage2/vmm helpers exist as internal modules without a ring-3
   VCPU object (seL4 riscv has no VCPU type).
 - aarch64 VCPU fault delivery: VGICMaintenance/VCPUFault/VPPIEvent fault
-  types, their MR layouts and reply handling are implemented; the scheduler
-  enters the guest for a VCPU-bound thread in ThreadState_RunningVM, and
-  `exit_fault` classifies ESR_EL2 aborts into VMFault/VCPUFault. VCPU
+  types, their MR layouts and reply handling are implemented; a thread bound
+  to a VCPU (VCPU_SetTCB) enters its guest on activation
+  (`return_to_user_core`: `vmm::run`, matching seL4 `Arch_switchToThread` ->
+  `vcpu_switch`), and `exit_fault` classifies ESR_EL2 aborts into
+  VMFault/VCPUFault delivered to the fault endpoint (`handleVCPUFault` ->
+  `seL4_Fault_VCPUFault_new(hsr)` -> `handleFault`). `_start` accepts both
+  EL3 (secure=on) and EL2 (`-machine virt,virtualization=on`, VHE host). VCPU
   save/restore covers the full seL4 `seL4_VCPURegSaveRange` (CPACR, CSSELR,
   AFSR0/1, PAR, CNTVOFF, VMPIDR_EL2 in addition to SCTLR/TCR/TTBR/MAIR/
   AMAIR/CIDR/ESR/FAR/VBAR/TPIDR_EL1/CNTV_CTL/CNTV_CVAL/CNTKCTL_EL1);
