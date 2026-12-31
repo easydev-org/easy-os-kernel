@@ -175,8 +175,15 @@ pub const OT_ARM_LARGE_PAGE: u64 = OT_NON_ARCH_COUNT + 3;
 pub const OT_ARM_PAGE_TABLE: u64 = OT_NON_ARCH_COUNT + 4;
 #[cfg(target_arch = "aarch64")]
 pub const OT_ARM_VCPU: u64 = OT_NON_ARCH_COUNT + 5;
+/// easyos aarch64 extension: stage-2 root object (the aarch64 analogue of the
+/// x86 EPT PML4). seL4 aarch64 uses the VSpace object itself (stage-2 page
+/// table format) as the stage-2 root; easyos keeps stage-1 VSpaces for user
+/// tasks and a separate stage-2 object for guests, so non-VCPU tasks are
+/// unaffected.
 #[cfg(target_arch = "aarch64")]
-pub const OT_OBJECT_TYPE_COUNT: u64 = OT_NON_ARCH_COUNT + 6;
+pub const OT_ARM_STAGE2: u64 = OT_NON_ARCH_COUNT + 6;
+#[cfg(target_arch = "aarch64")]
+pub const OT_OBJECT_TYPE_COUNT: u64 = OT_NON_ARCH_COUNT + 7;
 
 // riscv64: GigaPage, 4K, MegaPage, PageTable
 #[cfg(target_arch = "riscv64")]

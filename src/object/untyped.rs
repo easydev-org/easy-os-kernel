@@ -62,6 +62,7 @@ pub fn arch_object_size_bits(new_type: u64, _user_obj_size: u64) -> Option<u32> 
             OT_ARM_LARGE_PAGE => LARGE_PAGE_BITS,
             OT_ARM_PAGE_TABLE => PAGE_TABLE_BITS,
             OT_ARM_VCPU => 12,
+            OT_ARM_STAGE2 => VSPACE_BITS,
             _ => return None,
         };
         return Some(b);
@@ -195,6 +196,14 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                     // object state is created and nothing is registered.
                     let _ = sz;
                     return Some((base, ObjKind::Frame(base)));
+                }
+                OT_ARM_STAGE2 => {
+                    // easyos aarch64 stage-2 root (x86 EPT PML4 analogue): the
+                    // table page is the object's own untyped memory (already
+                    // zeroed by Untyped_Retype).
+                    if !crate::object::ept_register(base, crate::object::EptKind::Pml4) { return None; }
+                    let id = base;
+                    return Some((id, ObjKind::EptPml4(id)));
                 }
                 OT_ARM_VCPU => {
                     // seL4 Arch_createObject(seL4_ARM_VCPUObject): the VCPU state

@@ -132,6 +132,24 @@ jobs:
           grep -q "KTEST_SUITE_PASS" ktest-a64.log
           echo "PASS count: $(grep -c 'KTEST PASS' build/ktest/serial-aarch64.log)"
 
+      - name: Kernel regression (ktest, aarch64 EL2/VHE, KTEST_EL2=1)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          KTEST_EL2=1 KTEST_LOG=build/ktest/serial-aarch64-el2.log \
+            bash ktest/build.sh aarch64 | tee ktest-a64-el2.log
+          grep -q "KTEST_SUITE_PASS" ktest-a64-el2.log
+          echo "EL2 PASS count: $(grep -c 'KTEST PASS' build/ktest/serial-aarch64-el2.log)"
+          grep -q "a64guest_fault_label_vcpufault" build/ktest/serial-aarch64-el2.log
+          grep -q "a64guest_unmap_fault_label_vm" build/ktest/serial-aarch64-el2.log
+
+      - name: Upload ktest EL2 serial log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ktest-serial-aarch64-el2
+          path: build/ktest/serial-aarch64-el2.log
+          retention-days: 14
+
       - name: SMMUv3 real-device smoke (QEMU arm-smmuv3)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

@@ -65,7 +65,7 @@ case "$ARCH" in
       AARCH64_CPU="cortex-a57"
     fi
     QARGS="-machine $AARCH64_MACHINE -cpu $AARCH64_CPU -smp 2 -m 256M"
-    LOG="$OUT/serial-aarch64.log"
+    LOG="${KTEST_LOG:-$OUT/serial-aarch64.log}"
     ;;
   riscv64)
     TARGET=riscv64gc-unknown-none-elf; BASE=0x2000000000
@@ -76,7 +76,7 @@ case "$ARCH" in
       bash "$EASY_KERNEL/scripts/build-full-arch.sh" riscv64 "$KERNEL" >/dev/null
     fi
     QARGS="-machine virt -bios none -smp 2 -m 512M"
-    LOG="$OUT/serial-riscv64.log"
+    LOG="${KTEST_LOG:-$OUT/serial-riscv64.log}"
     ;;
   *) echo "unknown arch $ARCH (x86_64|aarch64|riscv64)" >&2; exit 2 ;;
 esac

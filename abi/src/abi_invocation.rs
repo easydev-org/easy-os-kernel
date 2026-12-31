@@ -114,7 +114,11 @@ pub mod arch_labels {
     pub const INV_ARMVCPUACKVPPI: u32 = 59;
     pub const INV_ARMIRQISSUEIRQHANDLERTRIGGER: u32 = 60;
     pub const INV_ARMIRQISSUEIRQHANDLERTRIGGERCORE: u32 = 61;
-    pub const ARCH_LABELS_END: u32 = 61;
+    /// easyos aarch64 extension (x86_64 seL4 has INV_TCBSETEPTROOT=65; aarch64
+    /// seL4 uses the VSpace as the stage-2 root so it needs no label): bind a
+    /// stage-2 root (an OT_ARM_VSPACE object) to a TCB's VCPU.
+    pub const INV_TCBSETEPTROOT: u32 = 65;
+    pub const ARCH_LABELS_END: u32 = 65;
 }
 
 #[cfg(target_arch = "riscv64")]

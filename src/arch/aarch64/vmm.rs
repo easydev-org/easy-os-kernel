@@ -87,23 +87,20 @@ pub struct Vcpu {
     pub vgic_hcr: u64,
     pub vgic_vmcr: u64,
     pub vgic_apr: u64,
-    /// Kernel-created stage-2 root used when the VCPU was bound without an
-    /// explicit stage-2 table (seL4: the thread's VSpace is the stage-2 root;
-    /// easyos aarch64 keeps stage-1 VSpaces and a separate stage2 module, so
-    /// until the stage-2 object model exists this lazily identity-maps the
-    /// guest's entry page). 0 = none.
-    pub stage2_auto: u64,
+    /// FAR_EL2 at the last guest exit (seL4 getFAR() under hyp support). The
+    /// guest's own FAR_EL1 is regs[seL4_VCPUReg_FAR].
+    pub far: u64,
 }
 
 const ZERO_VCPU: Vcpu = Vcpu {
     x: [0; 31], sp_el0: 0, sp_el1: 0, pc: 0, spsr: 0, esr: 0, exit_pc: 0, live: 0,
     last_exit_reason: 0, last_exit_qual: 0, bound_tcb: 0, hcr: 0, marker: 0, saved_hcr: 0, vttbr: 0,
     regs: [0; VCPUREG_NUM as usize], lr: [0; VCPU_NUM_LR], vppi_masked: 0,
-    host_el1: [0; 13], vgic_hcr: 0, vgic_vmcr: 0, vgic_apr: 0, stage2_auto: 0,
+    host_el1: [0; 13], vgic_hcr: 0, vgic_vmcr: 0, vgic_apr: 0, far: 0,
 };
 const _: () = assert!(core::mem::size_of::<Vcpu>() <= VCPU_ENTRY_OFF as usize);
+const _: () = assert!(core::mem::offset_of!(Vcpu, far) == 728);
 const _: () = assert!(core::mem::offset_of!(Vcpu, regs) == 360);
-const _: () = assert!(core::mem::offset_of!(Vcpu, regs) + 11 * 8 == 448);
 
 // The VCPU state lives in the VCPU object's untyped memory (at the object
 // base); no global side table. All access is protected by the BKL
@@ -128,6 +125,13 @@ pub fn init() {
     unsafe { core::arch::asm!("mrs {}, id_aa64pfr0_el1", out(reg) pfr0, options(nomem, nostack)); }
     let has_el2 = ((pfr0 >> 8) & 0xf) != 0;
     EL2_READY.store(has_el2 && el_is_el2(), Ordering::SeqCst);
+}
+
+/// seL4 `cpu_has_ras()`: ID_AA64PFR0_EL1.RAS (bits 31:28) != 0.
+fn cpu_has_ras() -> bool {
+    let pfr0: u64;
+    unsafe { core::arch::asm!("mrs {}, id_aa64pfr0_el1", out(reg) pfr0, options(nomem, nostack)); }
+    ((pfr0 >> 28) & 0xf) != 0
 }
 
 /// Initialise a Vcpu in the 4 KiB object memory at `base` (seL4
@@ -164,13 +168,7 @@ pub fn create(base: u64) -> Option<u64> {
 
 pub fn destroy(id: u64) -> bool {
     match vcpu(id) {
-        Some(v) => {
-            if v.stage2_auto != 0 {
-                crate::arch::aarch64::stage2::destroy_root(v.stage2_auto);
-            }
-            unsafe { core::ptr::write(v as *mut Vcpu, ZERO_VCPU); }
-            true
-        }
+        Some(v) => { unsafe { core::ptr::write(v as *mut Vcpu, ZERO_VCPU); } true }
         None => false,
     }
 }
@@ -371,7 +369,19 @@ pub fn exit_reason(id: u64) -> Option<u64> { vcpu(id).map(|v| v.last_exit_reason
 pub fn exit_qual(id: u64) -> Option<u64> { vcpu(id).map(|v| v.last_exit_qual) }
 /// FAR_EL2 (guest fault address) saved at exit: seL4 handleVCPUFault passes
 /// the HSR to VCPUFault and the FAR to VMFault.
-pub fn vcpu_far(id: u64) -> u64 { vcpu(id).map(|v| v.regs[VCPUREG_FAR as usize]).unwrap_or(0) }
+pub fn vcpu_far(id: u64) -> u64 { vcpu(id).map(|v| v.far).unwrap_or(0) }
+/// Guest PC at the last exit (ELR_EL2 saved on exit): seL4 `handleVMFault`
+/// ARMPrefetchAbort uses `getRestartPC(thread)` (the faulting PC), not FAR.
+pub fn vcpu_pc(id: u64) -> u64 { vcpu(id).map(|v| v.pc).unwrap_or(0) }
+/// seL4 `handleVMFault` address: data abort (EC 0x24) = translate(getFAR());
+/// instruction abort (EC 0x20) = translate(getRestartPC()) — the guest PC.
+/// `addressTranslateS1` is only meaningful while the guest's stage-1 is
+/// active; for the PC-based abort the caller passes the PC and the IPA is
+/// its translation (identity here: the guest runs with SCTLR.M=0).
+pub fn vm_fault_ipa(esr: u64, far: u64, pc: u64) -> u64 {
+    let ec = (esr >> 26) & 0x3f;
+    if ec == 0x20 { translate_guest_va(pc) } else { translate_guest_va(far) }
+}
 
 /// seL4 `addressTranslateS1` (`include/arch/arm/arch/64/mode/machine.h:387`):
 /// translate a guest VA through stage-1 (`at s1e1r` + `par_el1`), preserving
@@ -544,9 +554,13 @@ fn restore_guest_el1(v: &Vcpu) {
         // TPIDR_EL1 has no _EL12 alias (S3_5_C13_C0_2 is UNDEFINED); seL4
         // uses the EL1 name (`REG_TPIDR_EL1 "tpidr_el1"`).
         core::arch::asm!("msr tpidr_el1, {}", in(reg) g[VCPUREG_TPIDR_EL1 as usize], options(nomem, nostack));
+        // seL4 writeVDISR_EL2: VDISR_EL2 is UNDEFINED without FEAT_RAS.
+        if cpu_has_ras() {
+            core::arch::asm!("msr s3_4_c12_c1_1, {}", in(reg) g[VCPUREG_VDISR_EL2 as usize], options(nomem, nostack));
+        }
         core::arch::asm!("msr cntv_ctl_el0, {}", in(reg) g[VCPUREG_CNTV_CTL as usize], options(nomem, nostack));
         core::arch::asm!("msr cntv_cval_el0, {}", in(reg) g[VCPUREG_CNTV_CVAL as usize], options(nomem, nostack));
-        core::arch::asm!("msr s3_5_c14_c1_0, {}", in(reg) g[VCPUREG_CNTKCTL_EL1 as usize], options(nomem, nostack));
+        core::arch::asm!("msr s3_4_c14_c1_0, {}", in(reg) g[VCPUREG_CNTKCTL_EL1 as usize], options(nomem, nostack));
         core::arch::asm!("isb", options(nomem, nostack));
     }
 }
@@ -570,9 +584,15 @@ fn save_guest_el1(v: &mut Vcpu) {
         core::arch::asm!("mrs {}, s3_5_c6_c0_0", out(reg) v.regs[VCPUREG_FAR as usize], options(nomem, nostack));
         core::arch::asm!("mrs {}, s3_5_c12_c0_0", out(reg) v.regs[VCPUREG_VBAR as usize], options(nomem, nostack));
         core::arch::asm!("mrs {}, tpidr_el1", out(reg) v.regs[VCPUREG_TPIDR_EL1 as usize], options(nomem, nostack));
+        // seL4 readVDISR_EL2: returns 0 without FEAT_RAS.
+        if cpu_has_ras() {
+            core::arch::asm!("mrs {}, s3_4_c12_c1_1", out(reg) v.regs[VCPUREG_VDISR_EL2 as usize], options(nomem, nostack));
+        } else {
+            v.regs[VCPUREG_VDISR_EL2 as usize] = 0;
+        }
         core::arch::asm!("mrs {}, cntv_ctl_el0", out(reg) v.regs[VCPUREG_CNTV_CTL as usize], options(nomem, nostack));
         core::arch::asm!("mrs {}, cntv_cval_el0", out(reg) v.regs[VCPUREG_CNTV_CVAL as usize], options(nomem, nostack));
-        core::arch::asm!("mrs {}, s3_5_c14_c1_0", out(reg) v.regs[VCPUREG_CNTKCTL_EL1 as usize], options(nomem, nostack));
+        core::arch::asm!("mrs {}, s3_4_c14_c1_0", out(reg) v.regs[VCPUREG_CNTKCTL_EL1 as usize], options(nomem, nostack));
     }
 }
 
@@ -637,28 +657,38 @@ pub fn run(id: u64) -> Option<u64> {
     // Program VTTBR_EL2 when a stage-2 table was attached. Without one the
     // guest must not run with VM=0: at EL1 that would use the HOST's
     // TTBR0_EL1 (kernel page tables), not guest VA==PA.
-    if v.vttbr == 0 {
-        // seL4 aarch64: the VSpace is the stage-2 root. easyos keeps stage-1
-        // VSpaces; until the stage-2 object model exists, map the guest entry
-        // page identity (IPA == PA) so the guest can fetch its first
-        // instruction. The rest of the guest address space stays unmapped
-        // and faults like seL4 would.
-        if v.stage2_auto == 0 {
-            let root = crate::arch::aarch64::stage2::create_root()?;
-            let page = v.pc & !0xfff;
-            let ok = crate::arch::aarch64::stage2::map_attr(
-                root, page, page, 0x1000,
-                crate::arch::aarch64::stage2::S2_R | crate::arch::aarch64::stage2::S2_W | crate::arch::aarch64::stage2::S2_X,
-                0x03);
-            if !ok { crate::arch::aarch64::stage2::destroy_root(root); return None; }
-            v.stage2_auto = root;
-        }
-        v.vttbr = v.stage2_auto;
-    }
+    // A VCPU must have an explicit stage-2 root (VCPU_SetTCB applied the
+    // TCB's TCB_SetEPTRoot root, or set_eptp programmed it). Without one the
+    // guest cannot run: return None (the caller faults the thread), matching
+    // seL4 where a VCPU's VSpace is the stage-2 root and unmapped accesses
+    // fault rather than being auto-mapped.
+    if v.vttbr == 0 { return None; }
     let guest_hcr = v.hcr | 1;
-    // seL4 arch_clean_invalidate_caches: the guest's instruction fetch must
-    // see the bytes the VMM wrote into guest memory.
-    unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nomem, nostack)); }
+    // seL4 arch_clean_invalidate_caches (src/arch/arm/machine/cache.c):
+    // cleanCaches_PoU + invalidate I PoU. The VMM writes guest code with
+    // normal stores, so clean D-cache lines to PoU (dc cvau) and invalidate
+    // the I-cache (ic ialluis) before entry; without this a guest fetch can
+    // see stale bytes (we saw an occasional HVC read back as UNDEF).
+    unsafe {
+        core::arch::asm!(
+            "dsb ish",
+            "mov x9, {base}",
+            "mov x10, {end}",
+            "1:",
+            "dc cvau, x9",
+            "add x9, x9, #64",
+            "cmp x9, x10",
+            "b.lo 1b",
+            "dsb ish",
+            "ic ialluis",
+            "dsb ish",
+            "isb",
+            base = in(reg) (v.pc & !63u64),
+            end = in(reg) ((v.pc & !63u64) + 0x1000),
+            out("x9") _, out("x10") _,
+            options(nomem, nostack),
+        );
+    }
     // seL4 vcpu_restore: load the guest EL1 system registers (via the EL12
     // aliases active under VHE) and the vGIC virtual CPU interface state;
     // save the host's EL1 state for vcpu_save on exit.
@@ -833,10 +863,12 @@ vcpu_exit:
     mrs x3, esr_el2
     str x3, [x0, #280]
     // FAR_EL2 (seL4 getFAR -> far_el2 under CONFIG_ARM_HYPERVISOR_SUPPORT):
-    // save the guest fault address so a data/instruction abort becomes a
-    // VMFault with the IPA (seL4 handleVMFault / seL4_Fault_VMFault_new).
+    // save the exception's guest fault address in the Vcpu `marker` slot
+    // (offset 336). NOT in regs[seL4_VCPUReg_FAR]: that slot is the guest's
+    // FAR_EL1 (context-switched by save_guest_el1 after the asm), which would
+    // overwrite the exit FAR with 0.
     mrs x5, far_el2
-    str x5, [x0, #360 + 11*8]
+    str x5, [x0, #728]
     lsr x4, x3, #26
     str x4, [x0, #304]
     str x3, [x0, #312]

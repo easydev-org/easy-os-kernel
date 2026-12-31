@@ -134,10 +134,15 @@ pub(crate) mod al {
     pub const ARM_VCPU_ACK_VPPI: u32 = 59;
     pub const ARM_IRQ_ISSUE_TRIGGER: u32 = 60;
     pub const ARM_IRQ_ISSUE_TRIGGER_CORE: u32 = 61;
+    /// easyos aarch64 extension: bind a stage-2 root (OT_ARM_STAGE2 cap) to
+    /// the TCB's VCPU (x86_64 seL4 has the same label for the EPT PML4).
+    pub const ARM_TCB_SET_EPT_ROOT: u32 = 65;
     pub const ASID_POOL_ASSIGN: u32 = ARM_ASID_POOL_ASSIGN;
     pub const ARM_VCPU: u64 = 12;
     pub const ARM_PAGE_TABLE: u64 = 11;
     pub const ARM_SMALL_PAGE: u64 = 9;
+    /// easyos aarch64 stage-2 root object type (the EPT PML4 analogue).
+    pub const ARM_STAGE2: u64 = 13;
 }
 #[cfg(target_arch = "riscv64")]
 pub(crate) mod al {

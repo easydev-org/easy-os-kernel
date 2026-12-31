@@ -791,11 +791,11 @@ fn return_to_user_core(core: usize) -> ! {
                             // carrying the HSR. Deliver via handleFault, then
                             // schedule + activateThread (seL4 handleVCPUFault).
                             let esr = crate::vmm::exit_qual(h).unwrap_or(0);
-                            let far = crate::vmm::vcpu_far(h);
-                            // seL4 handleVMFault: the VMFault address is the
-                            // IPA (guest VA translated through stage-1 by
-                            // addressTranslateS1 when a VCPU is active).
-                            let far = crate::vmm::translate_guest_va(far);
+                            // seL4 handleVMFault: data abort (EC 0x24) uses
+                            // getFAR(); instruction abort (EC 0x20) uses
+                            // getRestartPC(thread) (the faulting guest PC).
+                            // The VMFault address is the IPA (addressTranslateS1).
+                            let far = crate::vmm::vm_fault_ipa(esr, crate::vmm::vcpu_far(h), crate::vmm::vcpu_pc(h));
                             let t = task_mut(tid);
                             t.fault = crate::vmm::exit_fault(esr, far);
                             t.lookup_fault = crate::error::LookupFault::none();
