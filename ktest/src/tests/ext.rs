@@ -261,15 +261,32 @@ static mut EXT_SP_EP: u64 = 0;
 static mut EXT_SP_GOT: u64 = 0;
 static mut EXT_SP_SENDER_DONE: u64 = 0;
 
+static mut EXT_SP_REPLY: u64 = 0;
+static mut EXT_SP_ACK_EP: u64 = 0;
+
 #[no_mangle]
 pub extern "C" fn ext_send_target(_arg: u64) -> ! {
     unsafe {
         let ep = core::ptr::read_volatile(&raw const EXT_SP_EP);
-        let o = syscall_raw(SYS_WAIT, ep, 0, [0; 4], 0, 0);
+        let ack = core::ptr::read_volatile(&raw const EXT_SP_ACK_EP);
+        // Blocking Recv with a Reply object in the reply register: a plain
+        // Send (fastpath_send or slow send_ipc) must discard that pending
+        // reply object when it wakes us, so the reply object is free for the
+        // next Recv and the badge/message are delivered.
+        let rep = core::ptr::read_volatile(&raw const EXT_SP_REPLY);
+        let o = syscall_raw(SYS_RECV, ep, 0, [0; 4], rep, 0);
         core::ptr::write_volatile(&raw mut EXT_SP_GOT, o.mr[0]);
+        let _ = send_msg(ack, 0, &[1], &[]);
+        // Second blocking Recv with the same reply object: succeeds only if
+        // the first wake discarded the pending reply (otherwise the reply
+        // object would still be linked to this TCB and cancelIPC would fire).
+        let o2 = syscall_raw(SYS_RECV, ep, 0, [0; 4], rep, 0);
+        core::ptr::write_volatile(&raw mut EXT_SP_GOT2, o2.mr[0]);
+        let _ = send_msg(ack, 0, &[2], &[]);
         loop { sys_yield(); }
     }
 }
+static mut EXT_SP_GOT2: u64 = 0;
 
 unsafe fn fastpath_send_recv() {
     let ep = make_endpoint();
@@ -285,15 +302,39 @@ unsafe fn fastpath_send_recv() {
     check(!is_err(recv), "ext_asp_recv_create");
     let r = invoke_caps(recv, INV_TCBSETPRIORITY, &[100], &[SELF_TCB]);
     check(r == 0, "ext_asp_recv_prio");
+    // Give it a reply object at slot 2111 so its blocking Recv (SYS_WAIT has
+    // no reply phase, so pass the reply via SYS_RECV instead) — use a plain
+    // Send path where the receiver waited with SYS_WAIT (no reply object) to
+    // exercise fastpath_send's pending_reply_obj clear, then a second round
+    // where the receiver waited with SYS_RECV + a reply object cap.
+    let robj = retype(boot_untyped(), OT_REPLY, 5, 1);
+    check(!is_err(robj), "ext_asp_reply_create");
+    let r = invoke_caps(SELF_CNODE, INV_CNODEMINT,
+        &[2111, ROOT_DEPTH, robj, ROOT_DEPTH, ALL_RIGHTS, 0], &[SELF_CNODE]);
+    check(r == 0, "ext_asp_mint_reply");
+    mark_slot(2111);
+    EXT_SP_REPLY = 2111;
+    EXT_SP_GOT = 0;
+    EXT_SP_GOT2 = 0;
+    let ack = make_endpoint();
+    check(!is_err(ack), "ext_asp_ack_create");
+    let r = invoke_caps(SELF_CNODE, INV_CNODEMINT,
+        &[2112, ROOT_DEPTH, ack, ROOT_DEPTH, R_SEND | R_RECV, 0], &[SELF_CNODE]);
+    check(r == 0, "ext_asp_mint_ack");
+    mark_slot(2112);
+    EXT_SP_ACK_EP = 2112;
     check(thread_resume(recv) == 0, "ext_asp_resume_recv");
     sys_yield();
     // Root task (prio 255) sends: sender strictly outranks the receiver.
     let _ = send_msg(2110, 0, &[0xABCD_1234], &[]);
-    let mut spins = 0u64;
-    while core::ptr::read_volatile(&raw const EXT_SP_GOT) == 0 && spins < 100_000 {
-        sys_yield(); spins += 1;
-    }
+    // Block on the ack endpoint so the lower-priority receiver gets to run.
+    let _ = recv_msg(2112);
     check(core::ptr::read_volatile(&raw const EXT_SP_GOT) == 0xABCD_1234, "ext_asp_send_delivered");
+    // The receiver loops back into a second blocking Recv with the same reply
+    // object; send a second message to prove the reply object was discarded.
+    let _ = send_msg(2110, 0, &[0x5678_9ABC], &[]);
+    let _ = recv_msg(2112);
+    check(core::ptr::read_volatile(&raw const EXT_SP_GOT2) == 0x5678_9ABC, "ext_asp_second_recv_after_reply_discard");
     let _ = thread_suspend(recv);
     let _ = cap_delete(recv);
     let _ = core::ptr::read_volatile(&raw const EXT_SP_SENDER_DONE);

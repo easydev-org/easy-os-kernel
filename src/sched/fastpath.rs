@@ -490,6 +490,8 @@ pub(crate) fn fastpath_send(tid: usize, cptr: u64, info: u64) -> bool {
     // reschedule, so the sender keeps running only when it is the highest
     // priority runnable thread and strictly outranks the receiver.
     if dt.prio >= cur.prio { return false; }
+    // A pending yield-to changes who the scheduler may pick next: decline it.
+    if crate::sched::YIELD_TO_PENDING.load(Ordering::Relaxed) != 0 { return false; }
     let dom = unsafe {
         let d = *super::SCHED_DOMAIN[core].get();
         if d < 0 { 0usize } else { (d as usize).min(MAX_DOMAINS - 1) }
@@ -506,6 +508,9 @@ pub(crate) fn fastpath_send(tid: usize, cptr: u64, info: u64) -> bool {
         regs::set(&mut rt.regs, regs::MSGINFO_REG, mi_new(mi_label(mi_from_word(info)), 0, 0, len as u64));
         regs::set(&mut rt.regs, regs::BADGE_REG, badge);
         rt.last_badge = badge;
+        // A plain Send never links a reply object: the receiver's pending
+        // reply (passed to its blocking Recv) is discarded, as in send_ipc.
+        rt.pending_reply_obj = 0;
         rt.blk_kind = BLK_NONE;
         rt.blk_obj = 0;
         rt.queued_recv_ep = 0;
@@ -566,6 +571,8 @@ pub(crate) fn fastpath_recv(tid: usize, cptr: u64, is_blocking: bool, reply_cptr
     // The fastpath keeps the receiver running; require it to strictly outrank
     // the woken sender and be the highest priority runnable thread.
     if st.prio >= cur.prio { return false; }
+    // A pending yield-to changes who the scheduler may pick next: decline it.
+    if crate::sched::YIELD_TO_PENDING.load(Ordering::Relaxed) != 0 { return false; }
     let dom = unsafe {
         let d = *super::SCHED_DOMAIN[core].get();
         if d < 0 { 0usize } else { (d as usize).min(MAX_DOMAINS - 1) }
