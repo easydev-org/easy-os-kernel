@@ -185,8 +185,21 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
                 handle_unknown_syscall(tid, sys as u64);
                 return scno;
             }
-            serial::write_str("[mk] DebugHalt\n");
-            loop { crate::arch::idle_halt(); }
+            // Root task (tid 1) exiting is a fatal boot failure: halt the
+            // machine. Any other task calling `e::exit` is treated as a
+            // service that stopped/failed: deliver an UnknownSyscall fault to
+            // its fault handler (init) so the supervisor can reap/restart the
+            // service instead of freezing the whole VM (issue #29).
+            if tid == 1 {
+                serial::write_str("[mk] DebugHalt\n");
+                loop { crate::arch::idle_halt(); }
+            }
+            serial::write_str("[mk] DebugHalt tid=");
+            crate::serial::write_u32(tid as u32);
+            serial::write_str(" (task stopped, supervised)\n");
+            handle_unknown_syscall(tid, scno);
+            sched::sync_blk_to_tcb(tid);
+            return scno;
         }
         SYS_DEBUG_SNAPSHOT => {
             // seL4 CONFIG_DEBUG_BUILD: SysDebugSnapshot -> debug_capDL():

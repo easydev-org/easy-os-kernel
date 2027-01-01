@@ -280,6 +280,12 @@ fn isr_dispatch_inner(f: &mut TrapFrame) {
                 // seL4 timerTick calls checkDomainTime on every core, so AP
                 // domain accounting advances too (A64).
                 let _ = sched::domain_tick();
+                // easyos extension P1-2: the notification timer may be armed
+                // on this (AP) core (arm()/set_next_interrupt() program the
+                // local LAPIC of the arming core); fire due timers here too or
+                // a sleeping task scheduled on an AP never wakes (issue #29
+                // analysis: timerd sleep_ms hung when timerd ran on CPU 1).
+                let _ = crate::extension::timer_notify::fire_due(crate::clock::now());
                 sched::preempt(f.cs & 3 == 3);
                 return;
             }
