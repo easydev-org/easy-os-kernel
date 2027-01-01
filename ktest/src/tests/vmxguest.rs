@@ -47,6 +47,10 @@ pub(crate) unsafe fn run() {
     for i in 0..4096usize { core::ptr::write_volatile((gva as *mut u8).add(i), 0xF4u8); }
     core::ptr::write_volatile((gva as *mut u8).add(0), 0x0Fu8);
     core::ptr::write_volatile((gva as *mut u8).add(1), 0xA2u8);
+    // Issue #26 guest loop at offset 0x100: mov ecx,0x4000000; dec ecx; jnz -3; cpuid
+    let insn: [u8; 10] = [0xB9, 0x00, 0x00, 0x00, 0x04, 0xFF, 0xC9, 0x75, 0xFC, 0x0F];
+    for i in 0..10usize { core::ptr::write_volatile((gva as *mut u8).add(0x100 + i), insn[i]); }
+    core::ptr::write_volatile((gva as *mut u8).add(0x10A), 0xA2);
     let _ = invoke0(pages[0], page_unmap_label());
     check(map_frame(SELF_VSPACE, pages[1], gva, R_READWRITE, 0) == 0, "vmxguest_map_pml4");
     w64(gva, 0, pa[2] | 0x3);
@@ -151,7 +155,24 @@ pub(crate) unsafe fn run() {
         put_str("\n");
     }
     let _ = invoke_caps(vcpu, X86_VCPU_SET_TCB, &[], &[SELF_TCB]);
-}
 
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) unsafe fn run() {}
+    // Issue #26 (seL4 handleVmexit EXTERNAL_INTERRUPT): a host interrupt
+    // arriving while the guest runs must be handled by the kernel (then the
+    // guest re-entered), not surfaced to the ring-3 VMM as exit reason 1.
+    // The guest code page already has at offset 0x100:
+    //   mov ecx, 0x4000000   ; ~67M iterations (~30 ms on KVM)
+    // loop: dec ecx; jnz loop
+    //   cpuid                -> exit reason 10
+    // Entry at RIP 0x100 (linear 0x100 -> PT[0] -> GPA 0x100 -> code page).
+    for i in 0..25 { *((ipc_buf() as *mut u64).add(IPC_W_MSG + i)) = 0; }
+    let o3 = syscall_raw(-32, 0, mi_new(0, 0, 0, 3), [0x100, ppc, 0, 0], 0, 0);
+    note_out(o3);
+    check(mi_label(o3.info) == 1, "vmxguest_irq_vmenter_result");
+    let reason3 = cur_mr(3);
+    check(reason3 == 10, "vmxguest_irq_exit_cpuid");
+    if reason3 != 10 {
+        put_str("DBG vmxguest_irq reason="); put_hex(reason3);
+        put_str(" rip="); put_hex(cur_mr(0));
+        put_str("\n");
+    }
+}

@@ -530,7 +530,37 @@ fn handle_vm_enter(tid: usize, vcpu_obj: u64) {
     // seL4 ThreadState_RunningVM while the guest executes; an async
     // notification on the bound notification preempts at the next VM exit.
     sched::task_mut(tid).state = sched::ST_RUNNING_VM;
-    let r = crate::vmm::run(h);
+    // seL4 `handleVmexit` (src/arch/x86/object/vcpu.c): a VM exit with basic
+    // reason 1 (EXTERNAL_INTERRUPT) is NOT returned to the ring-3 VMM — the
+    // kernel services the pending host interrupt (handleInterruptEntry /
+    // receivePendingIRQ), then VMRESUMEs into the guest (restore_user_context
+    // sees ThreadState_RunningVM and restore_vmx). easyos enters the guest
+    // synchronously inside SYS_VM_ENTER, so the equivalent is: open a short
+    // interrupt window so the pending IRQ is taken through the IDT and
+    // EOI'd, then re-enter with the preserved VMCS guest state. A bound
+    // notification still preempts (VMCheckBoundNotification).
+    let mut r;
+    let mut ext_irq_retries = 0u32;
+    loop {
+        r = crate::vmm::run(h);
+        if r != Some(1) { break; }
+        // VMCheckBoundNotification: a bound notification preempts before the
+        // pending interrupt is serviced (seL4 handleVmexit returns to
+        // restore_user_context -> VMCheckBoundNotification).
+        if bound != 0 && object::notification_state(bound) == object::NTFN_ACTIVE { break; }
+        // seL4: `reason == EXTERNAL_INTERRUPT` -> the kernel takes the pending
+        // interrupt (not the ring-3 VMM). Open a short interrupt window so the
+        // pending IRQ is handled through the IDT (and EOI'd), then re-enter.
+        crate::cpu::enable_interrupts();
+        for _ in 0..32 { core::hint::spin_loop(); }
+        crate::cpu::disable_interrupts();
+        ext_irq_retries += 1;
+        if ext_irq_retries >= 64 { break; }
+        // The interrupt handling may have changed the thread state (fault
+        // delivery / block) or requested a reschedule: do not re-enter the
+        // guest in that case — return with the exit information as usual.
+        if sched::task_ref(tid).state != sched::ST_RUNNING_VM { break; }
+    }
     // VMCheckBoundNotification: if a notification became Active while the VM
     // was running, return to user with the NOTIF result (badge set, MR0..2
     // untouched, raw msgInfo = 0) instead of a VM-exit fault.
