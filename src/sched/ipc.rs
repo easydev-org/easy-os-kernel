@@ -161,7 +161,19 @@ pub(crate) fn notification_wake_bound(tid: usize, ntfn_id: u64, badge: u64) -> b
     let blocked_recv = state == ST_BLOCKED && kind == BLK_RECV;
     let blocked_notify = state == ST_BLOCKED && kind == BLK_NOTIFY && obj == ntfn_id;
     if !blocked_recv && !blocked_notify { return false; }
-    if blocked_recv { dequeue_from_eps(tid); }
+    if blocked_recv {
+        dequeue_from_eps(tid);
+        // seL4 sendSignal (Idle + bound TCB BlockedOnReceive) -> cancelIPC(tcb):
+        // the receive's Reply object is unlinked (MCS reply_tcb) before the
+        // thread is woken with the notification badge. Without this the reply
+        // object stays linked to a runnable thread and the next receiveIPC
+        // would cancel the thread (cancelIPC) or double-link the reply.
+        let robj = task_ref(tid).pending_reply_obj;
+        if robj != 0 {
+            crate::object::reply_obj_set(robj, -1);
+            task_mut(tid).pending_reply_obj = 0;
+        }
+    }
     // NB: for a blocked notification waiter the caller (notify_signal) holds
     // NOTIFY_LOCK; do not re-lock it here. The waiter's own schedule() return
     // path clears blk_kind after wake, so leaving the queue entry is safe.
