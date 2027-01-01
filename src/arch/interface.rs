@@ -129,15 +129,6 @@ pub fn table_parent_missing_bits(space: u64, level: u64, vaddr: u64) -> Option<u
 pub fn unmap_frame(space: u64, frame: u64) -> usize { Impl::unmap_frame(space, frame) }
 #[inline]
 pub fn unmap_va(space: u64, vaddr: u64) -> bool { Impl::unmap_va(space, vaddr) }
-/// P1-3 extension: copy a 4 KiB leaf entry from `src_root` to `dst_root`.
-pub fn copy_leaf_entry(dst_root: u64, src_va: u64, dst_va: u64, src_root: u64) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    { crate::arch::x86_64::paging::copy_leaf_entry(dst_root, src_va, dst_va, src_root) }
-    #[cfg(target_arch = "aarch64")]
-    { crate::arch::aarch64::paging::copy_leaf_entry(dst_root, src_va, dst_va, src_root) }
-    #[cfg(target_arch = "riscv64")]
-    { crate::arch::riscv64::paging::copy_leaf_entry(dst_root, src_va, dst_va, src_root) }
-}
 #[inline]
 pub fn protect_va(space: u64, vaddr: u64, perms: u64, attrs: u64) -> bool { Impl::protect_va(space, vaddr, perms, attrs) }
 #[inline]

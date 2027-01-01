@@ -249,6 +249,9 @@ pub(crate) const ENTRY_MAGIC: u32 = 0x454e_5452; // "ENTR"
 pub(crate) const NOTIFICATION_ENTRY_OFF: usize = 32;
 const _: () = assert!(NOTIFICATION_ENTRY_OFF + core::mem::size_of::<Entry>()
     <= (1usize << crate::abi::NOTIFICATION_BITS));
+// The Notification state lives at offset 0 and the bookkeeping Entry at
+// NOTIFICATION_ENTRY_OFF: the state must not overlap the Entry.
+const _: () = assert!(core::mem::size_of::<NtfnState>() <= NOTIFICATION_ENTRY_OFF);
 pub(crate) const DEAD: Entry = Entry {
     magic: 0, live: false, ty: ObjType::Endpoint, device: false,
     next_live: 0, frame: 0, mmio_len: 0,

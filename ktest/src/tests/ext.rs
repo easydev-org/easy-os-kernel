@@ -1,13 +1,9 @@
 //! ktest: easyos extension fastpaths (P0-1 syscall delegate, P0-2 fastpath
-//! send/recv/yield, P1-1 batched Page_Map/Unmap, P1-2 timer notification,
-//! P1-3 VSpace clone).
+//! send/recv/yield, P1-2 timer notification).
 
 use crate::*;
 
 pub(crate) const TCB_FLAG_SYSCALL_DELEGATE: u64 = 1 << 16;
-pub(crate) const INV_EXT_PAGEMAPRANGE: u32 = 0xE000_0001;
-pub(crate) const INV_EXT_PAGEUNMAPRANGE: u32 = 0xE000_0002;
-pub(crate) const INV_EXT_VSPACECLONE: u32 = 0xE000_0003;
 pub(crate) const SYS_EXT_NTFN_TIMEOUT: i64 = -1000;
 
 #[cfg(target_arch = "x86_64")]
@@ -24,9 +20,7 @@ fn ext_va_base() -> u64 { arch::DATA_VA + 0x80_0000 }
 
 pub(crate) unsafe fn run() {
     syscall_delegate();
-    batch_page_range();
     timer_notification();
-    vspace_clone();
     fastpath_send_recv();
 }
 
@@ -136,52 +130,6 @@ unsafe fn syscall_delegate() {
 }
 
 // ---------------------------------------------------------------------------
-// P1-1: batched Page_Map / Page_Unmap range over a contiguous Frame run.
-// ---------------------------------------------------------------------------
-
-unsafe fn batch_page_range() {
-    let ut = boot_untyped();
-    let fs = retype(ut, OT_PAGE, 12, 4);
-    check(!is_err(fs), "ext_pr_retype4");
-    if is_err(fs) { return; }
-    let base_va = ext_va_base() + 0x10_0000;
-    ensure_leaf_tables(SELF_VSPACE, base_va);
-    ensure_leaf_tables(SELF_VSPACE, base_va + 0x2000);
-    let r = invoke_caps(fs, INV_EXT_PAGEMAPRANGE,
-        &[base_va, 4, R_READWRITE, 0], &[SELF_VSPACE]);
-    check(r == 0, "ext_pr_map_range_ok");
-    // All four pages are distinct and writable.
-    let mut ok = true;
-    for i in 0..4u64 {
-        let p = (base_va + i * 0x1000) as *mut u64;
-        core::ptr::write_volatile(p, 0xE000_0000 + i);
-    }
-    for i in 0..4u64 {
-        let p = (base_va + i * 0x1000) as *const u64;
-        if core::ptr::read_volatile(p) != 0xE000_0000 + i { ok = false; }
-    }
-    check(ok, "ext_pr_mapped_pages_distinct");
-    // Validation: count 0 and count > MAX rejected with RangeError.
-    let r = invoke_caps(fs, INV_EXT_PAGEMAPRANGE, &[base_va, 0, R_READWRITE, 0], &[SELF_VSPACE]);
-    check(r == SE_RANGE_ERROR, "ext_pr_count0_range_error");
-    let r = invoke_caps(fs, INV_EXT_PAGEMAPRANGE, &[base_va, 65, R_READWRITE, 0], &[SELF_VSPACE]);
-    check(r == SE_RANGE_ERROR, "ext_pr_count65_range_error");
-    // Unmap the whole run in one invocation.
-    let r = invoke_caps(fs, INV_EXT_PAGEUNMAPRANGE, &[4], &[]);
-    check(r == 0, "ext_pr_unmap_range_ok");
-
-    // Fresh VSpace: without leaf tables the batch map is FailedLookup.
-    let vs = make_vspace();
-    check(!is_err(vs), "ext_pr_vs_create");
-    let f2 = retype(ut, OT_PAGE, 12, 2);
-    check(!is_err(f2), "ext_pr_retype2");
-    let r = invoke_caps(f2, INV_EXT_PAGEMAPRANGE, &[base_va, 2, R_READWRITE, 0], &[vs]);
-    check(r == SE_FAILED_LOOKUP, "ext_pr_no_pt_failed_lookup");
-    let _ = cap_delete(f2);
-    let _ = cap_delete(vs);
-}
-
-// ---------------------------------------------------------------------------
 // P1-2: extension syscall -1000 arms a Notification timer.
 // ---------------------------------------------------------------------------
 
@@ -189,66 +137,46 @@ unsafe fn timer_notification() {
     let nf = make_notification();
     check(!is_err(nf), "ext_tn_ntfn_create");
     if is_err(nf) { return; }
+    // Badged notification cap (minted with badge 0xBEEF): the timer signal must
+    // carry the arming cap's badge, exactly like a direct Send on that cap.
+    let nf_b = cap_mint(nf, R_SEND | R_RECV, 0xBEEF);
+    check(!is_err(nf_b), "ext_tn_badge_mint");
+    let nf_zero = cap_mint(nf, R_SEND | R_RECV, 0);
+    check(!is_err(nf_zero), "ext_tn_zero_mint");
     // Invalid cap type is rejected.
     let r = syscall_raw(SYS_EXT_NTFN_TIMEOUT, SELF_TCB, 0, [1000, 0, 0, 0], 0, 0);
     check(r.mr[0] == SE_INVALID_CAPABILITY, "ext_tn_bad_cap");
-    // Arm for 20 ms, then Wait on the notification: the timer signals badge 1.
+    // Arm for 20 ms on the badged cap, then Wait: the timer signals badge 0xBEEF.
     let t0 = arch_now_ns();
-    let r = syscall_raw(SYS_EXT_NTFN_TIMEOUT, nf, 0, [20_000, 0, 0, 0], 0, 0);
+    let r = syscall_raw(SYS_EXT_NTFN_TIMEOUT, nf_b, 0, [20_000, 0, 0, 0], 0, 0);
     check(r.mr[0] == 0, "ext_tn_arm_ok");
     let o = syscall_raw(SYS_WAIT, nf, 0, [0; 4], 0, 0);
     let t1 = arch_now_ns();
-    check(o.cap == 1, "ext_tn_badge");
+    check(o.cap == 0xBEEF, "ext_tn_badge_is_cap_badge");
     check(t1.wrapping_sub(t0) >= 10_000_000, "ext_tn_waited_at_least_10ms");
     check(t1.wrapping_sub(t0) < 2_000_000_000, "ext_tn_not_too_late");
+    // A cap with badge 0 delivers badge 0 (no hard-coded badge 1).
+    let r = syscall_raw(SYS_EXT_NTFN_TIMEOUT, nf_zero, 0, [10_000, 0, 0, 0], 0, 0);
+    check(r.mr[0] == 0, "ext_tn_arm_zero_badge_ok");
+    let o = syscall_raw(SYS_WAIT, nf, 0, [0; 4], 0, 0);
+    check(o.cap == 0, "ext_tn_zero_badge_delivered");
     // Cancel semantics: arm then cancel with 0; a non-blocking wait sees no signal.
-    let r = syscall_raw(SYS_EXT_NTFN_TIMEOUT, nf, 0, [50_000, 0, 0, 0], 0, 0);
+    let r = syscall_raw(SYS_EXT_NTFN_TIMEOUT, nf_b, 0, [50_000, 0, 0, 0], 0, 0);
     check(r.mr[0] == 0, "ext_tn_arm2_ok");
-    let r = syscall_raw(SYS_EXT_NTFN_TIMEOUT, nf, 0, [0, 0, 0, 0], 0, 0);
+    let r = syscall_raw(SYS_EXT_NTFN_TIMEOUT, nf_b, 0, [0, 0, 0, 0], 0, 0);
     check(r.mr[0] == 0, "ext_tn_cancel_ok");
     let o = syscall_raw(SYS_NB_WAIT, nf, 0, [0; 4], 0, 0);
     check(o.cap == 0, "ext_tn_cancelled_no_signal");
-}
-
-// ---------------------------------------------------------------------------
-// P1-3: VSpace clone copies present 4 KiB leaves to a destination VA range.
-// ---------------------------------------------------------------------------
-
-unsafe fn vspace_clone() {
-    let ut = boot_untyped();
-    let f = make_frame();
-    check(!is_err(f), "ext_vc_frame_create");
-    let src_va = ext_va_base() + 0x20_0000;
-    let dst_va = ext_va_base() + 0x30_0000;
-    let r = map_frame(SELF_VSPACE, f, src_va, R_READWRITE, 0);
-    check(r == 0, "ext_vc_map_src");
-    core::ptr::write_volatile(src_va as *mut u64, 0xCAFE_BABE_1234_5678);
-    ensure_leaf_tables(SELF_VSPACE, dst_va);
-    // Clone into the same VSpace at a different VA: easy to verify by reading.
-    let r = invoke_caps(SELF_VSPACE, INV_EXT_VSPACECLONE,
-        &[src_va, 0x1000, dst_va], &[SELF_VSPACE]);
-    check(r == 0, "ext_vc_clone_same_vspace_ok");
-    check(core::ptr::read_volatile(dst_va as *const u64) == 0xCAFE_BABE_1234_5678,
-          "ext_vc_cloned_value");
-    // Clone into a fresh VSpace (leaf tables pre-created): succeeds.
-    let vs = make_vspace();
-    check(!is_err(vs), "ext_vc_vs_create");
-    let dst2 = ext_va_base() + 0x40_0000;
-    ensure_leaf_tables(vs, dst2);
-    let r = invoke_caps(vs, INV_EXT_VSPACECLONE, &[src_va, 0x1000, dst2], &[SELF_VSPACE]);
-    check(r == 0, "ext_vc_clone_other_vspace_ok");
-    // Without destination leaf tables -> FailedLookup.
-    let vs2 = make_vspace();
-    check(!is_err(vs2), "ext_vc_vs2_create");
-    let r = invoke_caps(vs2, INV_EXT_VSPACECLONE, &[src_va, 0x1000, dst2], &[SELF_VSPACE]);
-    check(r == SE_FAILED_LOOKUP, "ext_vc_no_pt_failed_lookup");
-    // len not page-aligned -> RangeError.
-    let r = invoke_caps(SELF_VSPACE, INV_EXT_VSPACECLONE, &[src_va, 0x800, dst_va], &[SELF_VSPACE]);
-    check(r == SE_RANGE_ERROR, "ext_vc_unaligned_len");
-    let _ = cap_delete(f);
-    let _ = cap_delete(vs);
-    let _ = cap_delete(vs2);
-    let _ = ut;
+    // Out-of-range read of the timer state: per-Notification, no global table,
+    // so re-arming the same notification several times never exhausts a pool.
+    let mut i = 0;
+    while i < 40 {
+        let r = syscall_raw(SYS_EXT_NTFN_TIMEOUT, nf_b, 0, [1_000_000, 0, 0, 0], 0, 0);
+        if r.mr[0] != 0 { break; }
+        i += 1;
+    }
+    check(i == 40, "ext_tn_rearm_no_exhaustion");
+    let _ = syscall_raw(SYS_EXT_NTFN_TIMEOUT, nf_b, 0, [0, 0, 0, 0], 0, 0);
 }
 
 // ---------------------------------------------------------------------------

@@ -149,7 +149,9 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             Ok((cap, _)) if cap.cap_type() == crate::cap::captype::NOTIFICATION && cap.can_send() => {
                 let ntfn_id = cap.notification_ptr();
                 let us = regs::get_mr(&sched::task_ref(tid).regs, 0);
-                let r = crate::extension::timer_notify::arm(ntfn_id, us);
+                // The timer signal carries the arming cap's badge: the same
+                // badge a direct Send on this cap would deliver.
+                let r = crate::extension::timer_notify::arm(ntfn_id, us, cap.badge());
                 if r == 0 {
                     sched::mcs::set_next_interrupt();
                     sched::request_resched();
@@ -3426,9 +3428,6 @@ fn decode_frame_invocation(
         }
         #[cfg(not(target_arch = "aarch64"))]
         { return Err(SE_ILLEGAL_OPERATION); }
-    } else if crate::extension::ENABLED && crate::extension::page_range::is_ext_label(label) {
-        // easyos extension P1-1: batched Page_Map / Page_Unmap range.
-        crate::extension::page_range::frame_invoke(a, cap, slot, length, is_call)
     } else if label == page_getaddr_label() {
         let phys = frame_id;
         if is_call {
@@ -3789,10 +3788,6 @@ fn arm_cache_flush(label: u32, root: u64, start: u64, end: u64, pstart: u64) -> 
 fn arm_cache_flush(_label: u32, _root: u64, _start: u64, _end: u64, _pstart: u64) -> bool { false }
 
 fn decode_vspace_invocation(a: &Args, vs_id: u64, length: u64, slot: cspace::SlotRef) -> Result<(), u64> {
-    // easyos extension P1-3: VSpace clone (extension namespace label).
-    if crate::extension::ENABLED && crate::extension::vspace_clone::is_ext_label(a.label as u32) {
-        return crate::extension::vspace_clone::vspace_invoke(a, vs_id, length, slot);
-    }
     let _ = a;
     #[cfg(target_arch = "aarch64")]
     let tid = a.tid;

@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 use super::*;
+use crate::sync::SyncCell;
 
 pub(crate) static NOTIFY_LOCK: crate::sync::SpinLock = crate::sync::SpinLock::new();
 
@@ -412,4 +413,87 @@ pub fn irq_clear_handler(id: u64) -> bool {
     st.active = false;
     st.ioapic = 255; st.pin = 255;
     true
+}
+
+// ---- easyos extension P1-2: per-Notification one-shot timer ----
+// One arm per Notification object (keyed by the Notification object id): a
+// later arm replaces the previous deadline, and the arm is removed when the
+// timer fires or the Notification is destroyed. The list grows with the
+// number of armed Notification objects (no fixed kernel pool to exhaust).
+
+struct TimerArm { id: u64, deadline: u64, badge: u64 }
+
+static TIMER_LOCK: crate::sync::SpinLock = crate::sync::SpinLock::new();
+static TIMER_ARMS: SyncCell<alloc::vec::Vec<TimerArm>> = SyncCell::new(alloc::vec::Vec::new());
+
+#[inline(always)]
+fn timer_arms() -> &'static mut alloc::vec::Vec<TimerArm> {
+    unsafe { &mut *TIMER_ARMS.get() }
+}
+
+/// Arm (or replace) `id`'s timer. `deadline == 0` cancels. Returns false when
+/// `id` is not a live Notification.
+pub fn notification_arm_timer(id: u64, deadline: u64, badge: u64) -> bool {
+    {
+        let _l = NOTIFY_LOCK.lock();
+        match entry(id) { Some(e) if e.ty == ObjType::Notification => {}, _ => return false }
+    }
+    let _l = TIMER_LOCK.lock();
+    let arms = timer_arms();
+    if let Some(pos) = arms.iter().position(|a| a.id == id) {
+        if deadline == 0 { arms.swap_remove(pos); }
+        else { arms[pos].deadline = deadline; arms[pos].badge = badge; }
+        return true;
+    }
+    if deadline != 0 {
+        if arms.len() >= crate::extension::timer_notify::MAX_TIMERS { return false; }
+        arms.push(TimerArm { id, deadline, badge });
+    }
+    true
+}
+
+pub fn notification_cancel_timer(id: u64) -> bool {
+    let _l = TIMER_LOCK.lock();
+    let arms = timer_arms();
+    if let Some(pos) = arms.iter().position(|a| a.id == id) {
+        arms.swap_remove(pos);
+    }
+    true
+}
+
+/// Armed deadline of `id` (0 when none).
+pub fn notification_timer_deadline(id: u64) -> u64 {
+    let _l = TIMER_LOCK.lock();
+    timer_arms().iter().find(|a| a.id == id).map(|a| a.deadline).unwrap_or(0)
+}
+
+/// Earliest armed deadline across all notifications (0 when none).
+pub fn notification_earliest_deadline() -> u64 {
+    let _l = TIMER_LOCK.lock();
+    let mut best = 0u64;
+    for a in timer_arms().iter() {
+        if a.deadline != 0 && (best == 0 || a.deadline < best) { best = a.deadline; }
+    }
+    best
+}
+
+/// Take all notifications whose timer deadline is `<= now`: returns up to 16
+/// (id, badge) pairs and removes those arms. Called from the timer ISR;
+/// signalling happens after the lock is released.
+pub fn notification_take_due_timers(now: u64) -> [(u64, u64); 16] {
+    let mut out = [(0u64, 0u64); 16];
+    let mut n = 0usize;
+    let _l = TIMER_LOCK.lock();
+    let arms = timer_arms();
+    let mut i = 0usize;
+    while i < arms.len() {
+        if n < out.len() && arms[i].deadline != 0 && arms[i].deadline <= now {
+            out[n] = (arms[i].id, arms[i].badge);
+            n += 1;
+            arms.swap_remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    out
 }

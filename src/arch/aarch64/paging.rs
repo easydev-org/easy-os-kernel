@@ -244,21 +244,6 @@ pub fn probe_mapped_size(pml4: u64, vaddr: u64) -> u64 {
 /// Map a 4 KiB page using existing page tables only (seL4 explicit PageTable
 /// model: never allocates intermediate tables). Returns false if a table is
 /// missing or a block leaf blocks the walk.
-/// P1-3 extension: copy the 4 KiB L3 leaf descriptor at `src_va` in
-/// `src_root` to `dst_va` in `dst_root` (same PA and permission bits). Returns
-/// false when the source leaf is absent or the destination leaf table is missing.
-pub fn copy_leaf_entry(dst_root: u64, src_va: u64, dst_va: u64, src_root: u64) -> bool {
-    unsafe {
-        let Some((sl3, si3)) = walk_to_l3(src_root, src_va) else { return false };
-        let e = read_entry(sl3, si3);
-        if e & D_VALID == 0 || (e & D_TABLE) != D_TABLE { return false; }
-        let Some((dl3, di3)) = walk_to_l3(dst_root, dst_va) else { return false };
-        write_entry(dl3, di3, e);
-        core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
-        true
-    }
-}
-
 pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) -> bool {
     unsafe {
         let Some((l3, i3)) = walk_to_l3(pml4, vaddr) else { return false };

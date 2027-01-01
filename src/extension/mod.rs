@@ -232,42 +232,16 @@ pub mod fastpath_ext {
     pub fn enabled() -> bool { super::ENABLED }
 }
 
-/// P1-1: batched Page_Map / Page_Unmap — see `page_range.rs`.
-#[cfg(not(easyos_strict_sel4))]
-pub mod page_range;
-#[cfg(easyos_strict_sel4)]
-pub mod page_range {
-    pub const MAX_PAGES: u64 = 64;
-    pub const INV_EXT_PAGEMAPRANGE: u32 = 0xE000_0001;
-    pub const INV_EXT_PAGEUNMAPRANGE: u32 = 0xE000_0002;
-    #[inline] pub fn is_ext_label(_label: u32) -> bool { false }
-    pub(crate) fn frame_invoke(
-        _a: &crate::syscall::Args, _cap: crate::cap::Cap, _slot: crate::cspace::SlotRef,
-        _length: u64, _is_call: bool,
-    ) -> Result<(), u64> { Err(crate::abi::SE_ILLEGAL_OPERATION) }
-}
-
 /// P1-2: timer notification — see `timer_notify.rs`.
 #[cfg(not(easyos_strict_sel4))]
 pub mod timer_notify;
 #[cfg(easyos_strict_sel4)]
 pub mod timer_notify {
     pub const SYS_EXT_NTFN_TIMEOUT: i64 = -1000;
-    #[inline] pub fn arm(_ntfn_id: u64, _timeout_us: u64) -> u64 { 3 }
+    pub const MAX_TIMERS: usize = 256;
+    #[inline] pub fn arm(_ntfn_id: u64, _timeout_us: u64, _badge: u64) -> u64 { 3 }
     #[inline] pub fn fire_due(_now: u64) -> bool { false }
     #[inline] pub fn next_deadline() -> Option<u64> { None }
     #[inline] pub fn cancel(_ntfn_id: u64) {}
 }
 
-/// P1-3: VSpace clone — see `vspace_clone.rs`.
-#[cfg(not(easyos_strict_sel4))]
-pub mod vspace_clone;
-#[cfg(easyos_strict_sel4)]
-pub mod vspace_clone {
-    pub const INV_EXT_VSPACECLONE: u32 = 0xE000_0003;
-    #[inline] pub fn is_ext_label(_label: u32) -> bool { false }
-    pub(crate) fn vspace_invoke(
-        _a: &crate::syscall::Args, _vs_id: u64, _length: u64,
-        _slot: crate::cspace::SlotRef,
-    ) -> Result<(), u64> { Err(crate::abi::SE_ILLEGAL_OPERATION) }
-}

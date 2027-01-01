@@ -784,54 +784,6 @@ pub fn probe_mapped_size(pml4: u64, vaddr: u64) -> u64 {
 /// Map a 4 KiB page using existing page tables only (seL4 Page_Map: no
 /// implicit intermediate-table allocation). Returns false when a table is
 /// missing or a huge leaf blocks the walk.
-/// P1-3 extension: copy the 4 KiB leaf entry at `src_va` in `src_root` to
-/// `dst_va` in `dst_root` (same physical frame and raw permission/attribute
-/// bits). Returns false when the source leaf is absent/huge or the
-/// destination leaf table does not exist.
-pub fn copy_leaf_entry(dst_root: u64, src_va: u64, dst_va: u64, src_root: u64) -> bool {
-    let si4 = PageTable::idx(src_va, 3);
-    let si3 = PageTable::idx(src_va, 2);
-    let si2 = PageTable::idx(src_va, 1);
-    let si1 = PageTable::idx(src_va, 0);
-    let di4 = PageTable::idx(dst_va, 3);
-    let di3 = PageTable::idx(dst_va, 2);
-    let di2 = PageTable::idx(dst_va, 1);
-    let di1 = PageTable::idx(dst_va, 0);
-    unsafe {
-        let se4 = *((src_root as *const u64).add(si4));
-        if se4 & PTE_PRESENT == 0 { return false; }
-        let spdpt = (se4 & !0xfff) as *const u64;
-        let se3 = *spdpt.add(si3);
-        if se3 & PTE_PRESENT == 0 || se3 & PTE_HUGE != 0 { return false; }
-        let spd = (se3 & !0xfff) as *const u64;
-        let se2 = *spd.add(si2);
-        if se2 & PTE_PRESENT == 0 || se2 & PTE_HUGE != 0 { return false; }
-        let spt = (se2 & !0xfff) as *const u64;
-        let se1 = *spt.add(si1);
-        if se1 & PTE_PRESENT == 0 { return false; }
-        let de4 = *((dst_root as *const u64).add(di4));
-        if de4 & PTE_PRESENT == 0 { return false; }
-        let dpdpt = (de4 & !0xfff) as *mut u64;
-        let de3 = *dpdpt.add(di3);
-        if de3 & PTE_PRESENT == 0 || de3 & PTE_HUGE != 0 { return false; }
-        let dpd = (de3 & !0xfff) as *mut u64;
-        let de2 = *dpd.add(di2);
-        if de2 & PTE_PRESENT == 0 || de2 & PTE_HUGE != 0 { return false; }
-        let dpt = (de2 & !0xfff) as *mut u64;
-        // Propagate the user bit through the intermediate levels like map_page.
-        if se1 & PTE_USER != 0 {
-            *((dst_root as *mut u64).add(di4)) |= PTE_USER;
-            *dpdpt.add(di3) |= PTE_USER;
-            *dpd.add(di2) |= PTE_USER;
-        }
-        *dpt.add(di1) = se1;
-        if read_cr3() == dst_root {
-            core::arch::asm!("invlpg [{}]", in(reg) dst_va, options(nostack));
-        }
-        true
-    }
-}
-
 pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) -> bool {
     let i4 = PageTable::idx(vaddr, 3);
     let i3 = PageTable::idx(vaddr, 2);
