@@ -92,6 +92,15 @@ VTX=y, X86_64_VTX_64BIT_GUESTS=y, ARM_HYPERVISOR_SUPPORT=y`）与 easyos
 | IOMMU | x86 VT-d：IOSpace CapData(rid)、IOPageTable context/二级表、DMA 权限；ARM SMMUv2 的 SIDControl/CBControl/SID/CB caps（`seL4_CapSMMUSIDControl`/`seL4_CapSMMUCBControl`、`ARMSIDIssueSIDManager`/`ARMSIDBindCB`/`ARMCBIssueCBManager`，CONFIG_ARM_SMMU） | x86 VT-d 对齐；aarch64 SMMUv3 域（stage-2 I/O 页表 + 全局 stream table + 每域 VMID）、CMD_CFGI_STE/CMD_TLBI_S2_IPA + CMD_SYNC、EVTQ drain、GERROR，经 QEMU `-machine virt,iommu=smmuv3` 实机验证（`scripts/smmu_smoke.sh` SMMU_SMOKE_PASS cr0=0xd；`scripts/smmu_e2e.sh` SMMU_E2E_PASS）。riscv 有域 API（riscv-iommu-pci 无内存映射节点未实机）。完整中断重映射未做 | ⚠️ 能力模型偏差（见 §7.1） |
 | riscv 虚拟化 | seL4 riscv 无 VCPU | easyos 也无 ring-3 VCPU，保留内部 stage2 模块 | ✅ |
 
+## 7.2 easyos 扩展：syscall 委派与 Notification 定时器（非 seL4）
+
+| 项目 | seL4 | easyos | 状态 |
+|---|---|---|---|
+| `UnknownSyscall` fault | 原生：未知系统调用号 → `seL4_Fault_UnknownSyscall` + `SYSCALL_MSG_CTX` 寄存器消息，fault reply 写回并重启 | 同（`src/sched/ipc.rs` 的 `do_fault_transfer`/`handle_fault_reply`） | ✅ 对齐 |
+| `TCB_FLAG_SYSCALL_DELEGATE`（bit 16，`TCB_SetFlags`） | 无此标志；seL4 线程的 syscall 总按 seL4 系统调用分发 | 置位后该线程**每条** `syscall` 指令都变成 `UnknownSyscall` fault 投递到其 fault endpoint（P0-1；`src/extension/syscall_delegate.rs`）；fastpath 回退慢路径；`easyos_strict_sel4` 构建忽略该位 | ➕ 扩展 |
+| `SYS_EXT_NTFN_TIMEOUT`（-1000） | 无（内核定时器只服务 MCS 预算/超时端点） | 扩展 syscall：`Untyped` 的 Notification cap + `timeout_us`，到期由内核以 arm 时 cap 的 badge 触发 `Send`（P1-2；`src/extension/timer_notify.rs`，每 Notification 一个定时器，上限 256）；被委派线程发 -1000 会作为 UnknownSyscall 交给其服务器 | ➕ 扩展 |
+| fault reply fastpath 不覆盖寄存器 | seL4 `doReplyTransfer` 对 fault reply 只 `handleFaultReply` 不拷贝 MR | 同（修复：fault reply 不再把 reply MR 当普通消息写入 msgInfo/badge/消息寄存器） | ✅ 对齐 |
+
 ## 8. 测试
 
 - 三架构 ktest（x86 KVM / aarch64 TCG / riscv64 TCG）全通过。
