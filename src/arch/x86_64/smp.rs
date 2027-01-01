@@ -184,6 +184,12 @@ pub fn enable_lapic() {
         wrmsr(0x1B, b);
         lapic_wr(0xF0, 0x1FF);
     }
+    // Publish the BSP's APIC id too: send_resched_ipi(0) / shootdown IPIs read
+    // APIC_OF_CORE[0]; leaving it 0xff silently dropped every IPI aimed at the
+    // BSP, so a waiter woken on an AP core (e.g. the notification timer ISR on
+    // CPU 1) never ran on its affinity core 0.
+    let id = unsafe { ((lapic_rd(0x20) >> 24) & 0xff) as u8 };
+    crate::percpu::APIC_OF_CORE[0].store(id, Ordering::Relaxed);
 }
 
 /// Enable the local APIC on an application processor and publish its APIC id

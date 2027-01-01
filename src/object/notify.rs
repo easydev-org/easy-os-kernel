@@ -118,6 +118,28 @@ pub fn notification_state(id: u64) -> u8 {
     unsafe { core::ptr::read_volatile(&raw const ntfn_state_mut(e).state) }
 }
 
+/// seL4 `receiveSignal` atomic wait: under NOTIFY_LOCK, if the notification
+/// is ACTIVE the pending badge is consumed and `None` is returned (the
+/// caller is woken immediately); otherwise the notification becomes WAITING
+/// and `tid` is queued. Doing the check and the queue insertion under one
+/// lock is required: a signal (e.g. the notification timer ISR on another
+/// core) arriving between a lock-free state check and the queue push would
+/// be overwritten by NTFN_WAITING and the waiter would sleep forever.
+pub fn notification_try_wait(id: u64, tid: usize) -> Option<u64> {
+    let _l = NOTIFY_LOCK.lock();
+    let Some(e) = entry(id) else { return Some(0) };
+    if e.ty != ObjType::Notification { return Some(0); }
+    if ntfn_state_mut(e).state == NTFN_ACTIVE {
+        let b = ntfn_state_mut(e).badge;
+        ntfn_state_mut(e).badge = 0;
+        ntfn_state_mut(e).state = NTFN_IDLE;
+        return Some(b);
+    }
+    ntfn_state_mut(e).state = NTFN_WAITING;
+    ntfn_state_mut(e).q.push(tid);
+    None
+}
+
 pub fn notification_set_waiting(id: u64, tid: usize) {
     let _l = NOTIFY_LOCK.lock();
     if let Some(e) = entry(id) {

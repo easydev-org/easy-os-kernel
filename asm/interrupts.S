@@ -162,6 +162,16 @@ isr_tlb:
     pushq $0x30
     jmp isr_common
 
+/* Reschedule IPI (vector 0x31): cross-core wakeup enqueued a thread on this
+ * core; force a reschedule on trap return. Without a dedicated IDT gate this
+ * vector fell through to isr_spurious and cross-core wakeups were silently
+ * dropped (packed waiters woken from another core never ran). */
+    .global isr_resched
+isr_resched:
+    pushq $0
+    pushq $0x31
+    jmp isr_common
+
 /* Device IRQ stubs (vectors 0x40..0x5f): virtio-mmio GSIs routed by the IOAPIC.
  * GSI = vector - 0x40. isr_dispatch delivers the IRQ to a bound Notification. */
     /* Catch-all spurious handler: any stray hardware vector that lands on an

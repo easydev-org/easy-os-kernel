@@ -85,6 +85,7 @@ extern "C" {
     fn isr_gp();
     fn isr_df();
     fn isr_tlb();
+    fn isr_resched();
     fn isr_de();
     fn isr_ud();
     fn isr_nm();
@@ -154,6 +155,8 @@ pub fn init() {
         (*IDT.get()).0[0x20].set(isr_timer as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
         // TLB shootdown IPI (vector 0x30): flush the current space's TLB.
         (*IDT.get()).0[0x30].set(isr_tlb as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
+        // Reschedule IPI (vector 0x31): cross-core wakeup.
+        (*IDT.get()).0[0x31].set(isr_resched as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
         (*IDT.get()).0[0x40].set(isr_dev40 as *const () as u64, crate::gdt::KCODE, 0x8E, 0);
         // seL4 int_iommu = 156 (0x9c): VT-d fault event interrupt. The kernel
         // prints and clears fault records (vtd_handle_fault); not a user IRQ.
@@ -310,9 +313,8 @@ fn isr_dispatch_inner(f: &mut TrapFrame) {
             sched::preempt(f.cs & 3 == 3);
         }
         0x31 => {
-            // Reschedule IPI (cross-core wakeup): service the scheduler when
-            // returning to user mode, then EOI.
              { crate::smp::lapic_eoi() };
+            sched::request_resched();
             sched::preempt(f.cs & 3 == 3);
         }
         0x30 => {

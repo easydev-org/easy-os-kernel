@@ -197,7 +197,7 @@ pub(crate) fn notification_deliver_wake(tid: usize, ntfn_id: u64, badge: u64) {
     t.last_badge = badge;
     t.blk_kind = BLK_NONE;
     regs::set(&mut t.regs, regs::BADGE_REG, badge);
-    if t.state == ST_BLOCKED {
+    if t.state == ST_BLOCKED || t.state == ST_RUNNABLE {
         t.state = ST_RUNNABLE;
         crate::sched::sc_unblock_check(tid);
         rq_enqueue_locked(tid);
@@ -895,28 +895,37 @@ pub(crate) fn complete_signal(ntfn: u64, thread: usize) {
 
 /// seL4 `receiveSignal`: wait on a Notification.
 pub(crate) fn receive_signal(thread: usize, ntfn_id: u64, is_blocking: bool) {
-    if crate::object::notification_state(ntfn_id) == crate::object::NTFN_ACTIVE {
-        complete_signal(ntfn_id, thread);
-        return;
-    }
-    if is_blocking {
-        // seL4 receiveSignal: maybeReturnSchedContext before blocking so the
-        // thread can passively wait for SC donations.
-        if task_ref(thread).bound_ntfn != 0 && task_ref(thread).sc_donated_from >= 0 {
-            let _ = return_donated_sc_locked(thread);
+    if !is_blocking {
+        if crate::object::notification_state(ntfn_id) == crate::object::NTFN_ACTIVE {
+            complete_signal(ntfn_id, thread);
+            return;
         }
-        {
-            let t = task_mut(thread);
-            t.state = ST_BLOCKED;
-            t.blk_kind = BLK_NOTIFY;
-            t.blk_obj = ntfn_id;
-        }
-        crate::object::notification_set_waiting(ntfn_id, thread);
-        request_resched();
-    } else {
         let t = task_mut(thread);
         t.last_badge = 0;
         regs::set(&mut t.regs, regs::BADGE_REG, 0);
+        return;
+    }
+    // seL4 receiveSignal: maybeReturnSchedContext before blocking so the
+    // thread can passively wait for SC donations.
+    if task_ref(thread).bound_ntfn != 0 && task_ref(thread).sc_donated_from >= 0 {
+        let _ = return_donated_sc_locked(thread);
+    }
+    // Atomically consume a pending signal or queue as waiter (lost-wakeup fix).
+    match crate::object::notification_try_wait(ntfn_id, thread) {
+        Some(badge) => {
+            let t = task_mut(thread);
+            t.last_badge = badge;
+            regs::set(&mut t.regs, regs::BADGE_REG, badge);
+        }
+        None => {
+            {
+                let t = task_mut(thread);
+                t.state = ST_BLOCKED;
+                t.blk_kind = BLK_NOTIFY;
+                t.blk_obj = ntfn_id;
+            }
+            request_resched();
+        }
     }
 }
 
