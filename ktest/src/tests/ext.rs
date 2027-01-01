@@ -55,8 +55,11 @@ pub extern "C" fn ext_fault_handler(_arg: u64) -> ! {
         core::ptr::write_volatile(&raw mut EXT_H_LABEL, mi_label(o.info));
         core::ptr::write_volatile(&raw mut EXT_H_LEN, n as u64);
         core::ptr::write_volatile(&raw mut EXT_H_SCNO, words[N_SYSCALL_MSG]);
-        // Reply label 0 echoing every register: the faulter restarts at the
-        // instruction after its syscall.
+        // Reply label 0: the fault reply writes the register context back
+        // (seL4 handleFaultReply). Overwrite R8 (msg index 7) and R10 (index 9)
+        // so the child can verify the write-back reached its registers.
+        words[7] = 0xF00D;
+        words[9] = 0xFEED;
         let m = (N_SYSCALL_MSG + 1).min(24);
         let mrs = [words[0], words[1], words[2], words[3]];
         let mut w = 4usize;
@@ -72,8 +75,11 @@ pub extern "C" fn ext_delegated_child(_arg: u64) -> ! {
     unsafe {
         // Delegated syscall: 0x1234 is not a seL4 syscall number; the thread
         // must get an UnknownSyscall fault carrying the whole register context.
-        let _ = syscall_raw(0x1234, 0x11, 0x22, [0x33, 0x44, 0x55, 0x66], 0, 0);
-        core::ptr::write_volatile(&raw mut EXT_F_DONE, 1);
+        let o = syscall_raw(0x1234, 0x11, 0x22, [0x33, 0x44, 0x55, 0x66], 0, 0);
+        // The fault reply wrote the registers back: MR0 is R10, MR1 is R8.
+        if o.mr[0] == 0xFEED && o.mr[1] == 0xF00D {
+            core::ptr::write_volatile(&raw mut EXT_F_DONE, 1);
+        }
         loop { sys_yield(); }
     }
 }

@@ -236,12 +236,20 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
         let ct = unsafe { task_mut_at(tbase, caller) };
         ct.pending_reply_obj = ct.saved_reply_obj;
         ct.saved_reply_obj = 0;
-        for i in 0..len { regs::set_mr(&mut ct.regs, i, regs::get_mr(&cur.regs, i)); }
-        regs::set(&mut ct.regs, regs::MSGINFO_REG, mi_new(mi_label(mi_from_word(info)), 0, 0, len as u64));
-        regs::set(&mut ct.regs, regs::BADGE_REG, 0);
-        ct.last_badge = 0;
+        // A fault reply restarts the caller with the register context written
+        // by handleFaultReply (above). It is NOT a normal IPC message: copying
+        // the reply MRs into the caller's message registers / msgInfo / badge
+        // would overwrite the restored R8/R9/R10/R15/RSI/RDI (seL4
+        // doReplyTransfer calls handleFaultReply and returns; no MR copy).
+        if !is_fault_reply {
+            for i in 0..len { regs::set_mr(&mut ct.regs, i, regs::get_mr(&cur.regs, i)); }
+            regs::set(&mut ct.regs, regs::MSGINFO_REG, mi_new(mi_label(mi_from_word(info)), 0, 0, len as u64));
+            regs::set(&mut ct.regs, regs::BADGE_REG, 0);
+            ct.last_badge = 0;
+        } else {
+            ct.fault = crate::object::FaultInfo::null();
+        }
         ct.faulting = false;
-        if is_fault_reply { ct.fault = crate::object::FaultInfo::null(); }
         ct.blk_kind = BLK_NONE;
         ct.blk_obj = 0;
         ct.state = ST_RUNNABLE;
