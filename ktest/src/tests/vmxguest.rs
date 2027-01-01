@@ -176,3 +176,7 @@ pub(crate) unsafe fn run() {
         put_str("\n");
     }
 }
+
+/// Non-x86: VT-x is x86_64-only, so there is no VMX guest test to run.
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) unsafe fn run() {}

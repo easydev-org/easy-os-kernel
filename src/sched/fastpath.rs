@@ -177,7 +177,13 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     if ct.pending_reply_obj != reply_obj || ct.state != ST_BLOCKED || ct.blk_kind != BLK_REPLY {
         return false;
     }
-    if ct.fault.ty != FAULT_NULL { return false; }
+    // A fault reply (seL4 doReplyTransfer -> handleFaultReply) is also handled
+    // on this fastpath when the reply has label 0 (the restart label): the
+    // reply MRs are copied into the faulted caller's register context exactly
+    // like handleFaultReply does, and the caller restarts. A non-zero label
+    // makes the caller inactive in seL4, which stays on the slow path.
+    let is_fault_reply = ct.fault.ty != FAULT_NULL;
+    if is_fault_reply && mi_label(mi_from_word(info)) != 0 { return false; }
     if ct.pref_cpu as usize != core { return false; }
     if ct.domain != cur.domain { return false; }
     // seL4 fastpath_reply_recv: caller VTable root must be valid + mapped.
@@ -221,6 +227,12 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     // Reply transfer: unlink the caller from its reply, copy the server's MRs,
     // re-arm a sporadic SC and make the caller runnable in one pass.
     {
+        if is_fault_reply {
+            // seL4 handleFaultReply: copy the reply MRs into the faulted
+            // caller's register context (UnknownSyscall: 18 regs, UserException:
+            // 3, Timeout: 19). The label-0 reply always restarts the thread.
+            let _ = crate::sched::ipc::handle_fault_reply(caller, tid);
+        }
         let ct = unsafe { task_mut_at(tbase, caller) };
         ct.pending_reply_obj = ct.saved_reply_obj;
         ct.saved_reply_obj = 0;
@@ -229,6 +241,7 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
         regs::set(&mut ct.regs, regs::BADGE_REG, 0);
         ct.last_badge = 0;
         ct.faulting = false;
+        if is_fault_reply { ct.fault = crate::object::FaultInfo::null(); }
         ct.blk_kind = BLK_NONE;
         ct.blk_obj = 0;
         ct.state = ST_RUNNABLE;
