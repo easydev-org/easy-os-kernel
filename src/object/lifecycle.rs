@@ -239,6 +239,13 @@ pub fn destroy_by_kind(id: u64, kind: crate::cap::ObjKind) -> usize {
             crate::object::cnode_remove(id);
             0
         }
+        // IOPort object ids are registry ids (ioport_register), not Entry
+        // pointers: `destroy(id)` would dereference `id` as an Entry in
+        // `idx(id)` (#GP). Tear the registry entry down directly.
+        ObjKind::IoPort(_) => {
+            let _bkl = crate::sync::BKL.lock();
+            destroy_registry(id)
+        }
         _ => destroy(id),
     }
 }
