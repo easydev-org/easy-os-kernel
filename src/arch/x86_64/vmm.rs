@@ -23,6 +23,9 @@ static LAST_PGS: AtomicUsize = AtomicUsize::new(0);
 static LAST_PKGS: AtomicUsize = AtomicUsize::new(0);
 
 fn record_exit(reason: u16, qual: u64, rip: u64) {
+    // easyos extension: VM-exit diagnostic ring (strict seL4 mode keeps no
+    // kernel-side exit history; the VMM reads exit info through the ABI).
+    if !crate::extension::x86_vmx::diag_ring_enabled() { return; }
     let i = EXIT_IDX.fetch_add(1, Ordering::Relaxed) % 16;
     EXIT_LOG[i*3].store(reason as usize, Ordering::Relaxed);
     EXIT_LOG[i*3+1].store(qual as usize, Ordering::Relaxed);
@@ -31,6 +34,7 @@ fn record_exit(reason: u16, qual: u64, rip: u64) {
 
 /// Dump the recent exit ring to the serial console (called on fatal user faults).
 pub fn dump_exit_log() {
+    if !crate::extension::x86_vmx::diag_ring_enabled() { return; }
     let idx = EXIT_IDX.load(Ordering::Relaxed);
     // Also dump guest RSP and top-of-stack (return addresses) for the most recent exit.
     if idx >= 1 {
@@ -1288,7 +1292,7 @@ pub fn run(id: u64) -> Option<u64> {
     // Capture CR2 immediately after VM-exit: on a guest #PF, CR2 holds the faulting
     // LINEAR address (not available in any VMCS field). This is pure mechanism —
     // policy (what to do about it) stays in the ring-3 VMM.
-    {
+    if crate::extension::x86_vmx::diag_ring_enabled() {
         let cr2: u64;
         unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nostack)) };
         LAST_CR2.store(cr2 as usize, Ordering::Relaxed);
@@ -1306,8 +1310,10 @@ pub fn run(id: u64) -> Option<u64> {
     v.guest_gs_base = vmread(VMCS_GUEST_GS_BASE);
     v.guest_fs_base = vmread(VMCS_GUEST_FS_BASE);
     // Capture the PHYSICAL GS/KGS as seen at VM-exit (diagnostics).
-    LAST_PGS.store(rdmsr(IA32_GS_BASE) as usize, Ordering::Relaxed);
-    LAST_PKGS.store(pkgs as usize, Ordering::Relaxed);
+    if crate::extension::x86_vmx::diag_ring_enabled() {
+        LAST_PGS.store(rdmsr(IA32_GS_BASE) as usize, Ordering::Relaxed);
+        LAST_PKGS.store(pkgs as usize, Ordering::Relaxed);
+    }
     if r == u64::MAX {
         // VM-entry failed. Print raw return, vmcs_pa, load_vmcs result, instr-error.
         crate::serial::write_str("[mk]   VMFAIL r=");
@@ -1328,7 +1334,9 @@ pub fn run(id: u64) -> Option<u64> {
     }
     // Hardware sets launch-state on VMLAUNCH, but under nested KVM the launch is
     // emulated; record it in VMCS memory (offset 8) so a later VMRESUME passes.
-    if !was_launched {
+    // easyos extension (nested-KVM compat); strict seL4 mode relies on the
+    // hardware launch state only.
+    if !was_launched && crate::extension::x86_vmx::nested_kvm_compat() {
         unsafe { core::ptr::write_unaligned((v.vmcs_pa + 8) as *mut u32, 1); }
     }
     let reason = (v.last_exit_reason & 0xffff) as u16;

@@ -499,7 +499,9 @@ fn handle_yield(tid: usize) {
 
 /// seL4 `SysVMEnter` (x86 VTX): enter the guest bound to the current thread's
 /// VCPU, then copy the exit information into the message registers per
-/// libsel4/arch/x86/sel4/arch/vmenter.h.
+/// libsel4/arch/x86/sel4/arch/vmenter.h. x86_64 only (aarch64/riscv have no
+/// SysVMEnter syscall; the caller is cfg-gated to x86_64).
+#[cfg(target_arch = "x86_64")]
 fn handle_vm_enter(tid: usize, vcpu_obj: u64) {
     let h = match object::vcpu_handle(vcpu_obj) { Some(h) => h, _ => {
         // No VCPU (VTX unavailable): treat as an unknown syscall.
@@ -1462,7 +1464,7 @@ fn finalise_mapping(cap: Cap) {
                         }
                         #[cfg(target_arch = "aarch64")]
                         if let Some(root) = object::ept_pml4_pa(object::ept_pml4_by_ref(cap.mapped_asid())) {
-                            let _ = crate::arch::aarch64::stage2::unmap(root, cap.mapped_vaddr());
+                            let _ = crate::extension::aarch64::stage2::unmap(root, cap.mapped_vaddr());
                         }
                     }
                     crate::cap::MAP_IOSPACE => {
@@ -2134,8 +2136,14 @@ fn decode_tcb_invocation(
         _ => {
             // seL4 x86 TCB_SetEPTRoot (CONFIG_VTX only): extra cap must be an
             // EPT PML4 cap; install its root as the thread's VCPU EPT root.
+            // aarch64 has no TCB_SetEPTRoot in seL4: that is an easyos
+            // extension (extension::arm_stage2), rejected in strict mode.
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             if label == crate::abi::arch_labels::INV_TCBSETEPTROOT {
+                #[cfg(target_arch = "aarch64")]
+                if !crate::extension::arm_stage2::tcb_set_eptroot_enabled() {
+                    return Err(SE_ILLEGAL_OPERATION);
+                }
                 if extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
                 let ecap = extra.caps[0];
                 let ept_id = match ecap.kind() {
@@ -3010,6 +3018,7 @@ fn decode_frame_invocation(
         // aarch64 stage-2 guest mapping: an EPT PML4 cap (OT_ARM_STAGE2, the
         // stage-2 root object) maps a Frame at a guest-physical address IPA.
         #[cfg(target_arch = "aarch64")]
+        if crate::extension::arm_stage2::object_enabled() {
         if let ObjKind::EptPml4(s2_id) = vspace_cap.kind() {
             if !vspace_cap.mapped() || vspace_cap.map_type() != crate::cap::MAP_EPT {
                 error::set_invalid_capability(1);
@@ -3023,10 +3032,10 @@ fn decode_frame_invocation(
             if gpa & (size - 1) != 0 { return Err(SE_ALIGNMENT_ERROR); }
             let root = object::ept_pml4_pa(s2_id).ok_or(SE_INVALID_CAPABILITY)?;
             let cap_rights = cur.rights();
-            let mut perms = crate::arch::aarch64::stage2::S2_R;
-            if rights.contains(Rights::WRITE) && cap_rights.contains(Rights::WRITE) { perms |= crate::arch::aarch64::stage2::S2_W; }
-            if rights.contains(Rights::READ) && cap_rights.contains(Rights::READ) { perms |= crate::arch::aarch64::stage2::S2_X; }
-            if !crate::arch::aarch64::stage2::map_attr(root, gpa, phys, size, perms, attr) {
+            let mut perms = crate::extension::aarch64::stage2::S2_R;
+            if rights.contains(Rights::WRITE) && cap_rights.contains(Rights::WRITE) { perms |= crate::extension::aarch64::stage2::S2_W; }
+            if rights.contains(Rights::READ) && cap_rights.contains(Rights::READ) { perms |= crate::extension::aarch64::stage2::S2_X; }
+            if !crate::extension::aarch64::stage2::map_attr(root, gpa, phys, size, perms, attr) {
                 return Err(SE_DELETE_FIRST);
             }
             let s2_asid = vspace_cap.mapped_asid();
@@ -3035,6 +3044,7 @@ fn decode_frame_invocation(
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, is_call);
             return Ok(());
+        }
         }
         // seL4 decodeX86FrameInvocation / decodeARMFrameInvocation:
         // isValidNativeRoot(vspaceCap) — the VSpace root must have an ASID
@@ -3244,7 +3254,7 @@ fn decode_frame_invocation(
             #[cfg(target_arch = "aarch64")]
             if cap.map_type() == crate::cap::MAP_EPT {
                 if let Some(root) = object::ept_pml4_pa(object::ept_pml4_by_ref(cap.mapped_asid())) {
-                    if crate::arch::aarch64::stage2::unmap(root, cap.mapped_vaddr()) { done = true; }
+                    if crate::extension::aarch64::stage2::unmap(root, cap.mapped_vaddr()) { done = true; }
                 }
             }
             #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]

@@ -144,7 +144,7 @@ pub fn grant_root_caps(t: usize) -> bool {
     // cap, the same seL4 master_iospace_cap slot as x86.
     #[cfg(target_arch = "aarch64")]
     {
-        let io = crate::arch::aarch64::iommu::boot_root();
+        let io = crate::extension::aarch64::iommu::boot_root();
         if io != 0 {
             let _ = crate::sched::give_cap_at(t, CAP_IO_SPACE, ObjKind::IOSpace(io), Rights::ALL, 0);
         }
@@ -415,8 +415,9 @@ pub fn grant_root_caps(t: usize) -> bool {
     // max 256 MiB) so large desktops can create tens of thousands of Frame
     // objects without exhausting it (issue #33).
     let ram_frames = (crate::pmm::ram_top() / crate::pmm::FRAME_SIZE as u64) as usize;
-    let scaled = ram_frames / 50;
-    let reserve_frames: usize = scaled.max(8192).min(65536);
+    // easyos extension: kernel-metadata reserve kept out of the untyped list
+    // (0 in `--cfg easyos_strict_sel4` builds).
+    let reserve_frames: usize = crate::extension::boot::reserve_frames(ram_frames);
     // seL4 create_untypeds iterates ALL free regions of the boot memory map,
     // not only the largest one; keep the small kernel reserve out of the first
     // (usually largest) run only so multiple RAM segments are all exposed.

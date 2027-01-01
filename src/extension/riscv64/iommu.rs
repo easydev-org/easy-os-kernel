@@ -6,7 +6,7 @@
 //! entry per device id (deviceid < 64) with the I/O page-table root PA and a
 //! mode word (Sv39x4, VMID 0), matching the seL4/NOVA DMA-domain model.
 
-use crate::arch::riscv64::stage2;
+use crate::extension::riscv64::stage2;
 
 pub const MAX_DOMAINS: usize = 8;
 

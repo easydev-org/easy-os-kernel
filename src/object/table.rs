@@ -536,7 +536,7 @@ pub fn iospace_is_live(root: u64) -> bool {
     #[cfg(target_arch = "x86_64")]
     { root != 0 && root == crate::arch::x86_64::iommu::root_table() }
     #[cfg(target_arch = "aarch64")]
-    { root != 0 && root == crate::arch::aarch64::iommu::boot_root() }
+    { root != 0 && root == crate::extension::aarch64::iommu::boot_root() }
     #[cfg(target_arch = "riscv64")]
     { let _ = root; false }
 }

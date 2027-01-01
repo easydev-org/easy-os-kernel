@@ -11,7 +11,7 @@
 //! registers. Hardware programming (SMMU_BASE + SMMU_CR0/STRTAB_BASE) is the
 //! platform layer's job and is a no-op on QEMU virt without an emulated SMMU.
 
-use crate::arch::aarch64::stage2;
+use crate::extension::aarch64::stage2;
 
 pub const MAX_DOMAINS: usize = 8;
 

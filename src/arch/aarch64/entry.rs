@@ -570,7 +570,7 @@ pub extern "C" fn kmain_arm() -> ! {
                     None => false,
                 };
                 if ok_ste && ok_prog {
-                    crate::arch::aarch64::iommu::install_boot_root(root);
+                    crate::extension::aarch64::iommu::install_boot_root(root);
                     crate::vmm::iommu_platform_attach_at(root, 0);
                 }
                 crate::serial::write_str("[mk-arm] SMMU base=");
@@ -587,7 +587,7 @@ pub extern "C" fn kmain_arm() -> ! {
                 crate::serial::write_u32(ok_un as u32);
                 crate::serial::write_str(" sterb=");
                 crate::serial::write_u32(ok_ste_rb as u32);
-                if let Some((id, cr0, cr0ack, strtab, cfg)) = crate::arch::aarch64::iommu::smmu_regs(smmu_base) {
+                if let Some((id, cr0, cr0ack, strtab, cfg)) = crate::extension::aarch64::iommu::smmu_regs(smmu_base) {
                     crate::serial::write_str(" id=");
                     crate::serial::write_hex(id as u64);
                     crate::serial::write_str(" cr0=");
@@ -600,23 +600,23 @@ pub extern "C" fn kmain_arm() -> ! {
                     crate::serial::write_hex(cfg as u64);
                 }
                 crate::serial::write_str("\n");
-                if let Some((g, gn)) = crate::arch::aarch64::iommu::smmu_gerror(smmu_base) {
+                if let Some((g, gn)) = crate::extension::aarch64::iommu::smmu_gerror(smmu_base) {
                     crate::serial::write_str("[mk-arm] SMMU gerror=");
                     crate::serial::write_hex(g as u64);
                     crate::serial::write_str(" gerrorn=");
                     crate::serial::write_hex(gn as u64);
                     crate::serial::write_str(" clr=");
-                    crate::serial::write_u32(crate::arch::aarch64::iommu::smmu_clear_gerror(smmu_base) as u32);
+                    crate::serial::write_u32(crate::extension::aarch64::iommu::smmu_clear_gerror(smmu_base) as u32);
                     crate::serial::write_str("\n");
                 }
                 // Command queue: CFGI_STE + TLBI_S2_IPA + CMD_SYNC must be
                 // consumed by the model (CMDQ_CONS advances); event queue
                 // drain must see no pending fault (0 events) after the
                 // scratch map/unmap.
-                let ok_cfgi = crate::arch::aarch64::iommu::invalidate_ste(smmu_base, 0);
-                let ok_tlbi = crate::arch::aarch64::iommu::invalidate_iotlb(smmu_base, 1, scratch);
+                let ok_cfgi = crate::extension::aarch64::iommu::invalidate_ste(smmu_base, 0);
+                let ok_tlbi = crate::extension::aarch64::iommu::invalidate_iotlb(smmu_base, 1, scratch);
                 let mut first = (0u8, 0u32, 0u64);
-                let n_ev = crate::arch::aarch64::iommu::evtq_drain(smmu_base, Some(&mut first));
+                let n_ev = crate::extension::aarch64::iommu::evtq_drain(smmu_base, Some(&mut first));
                 let ok_evt = n_ev == 0;
                 crate::serial::write_str("[mk-arm] SMMU cmdq cfgi=");
                 crate::serial::write_u32(ok_cfgi as u32);

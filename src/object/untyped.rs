@@ -198,9 +198,10 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                     return Some((base, ObjKind::Frame(base)));
                 }
                 OT_ARM_STAGE2 => {
-                    // easyos aarch64 stage-2 root (x86 EPT PML4 analogue): the
-                    // table page is the object's own untyped memory (already
-                    // zeroed by Untyped_Retype).
+                    // easyos aarch64 extension: stage-2 root (x86 EPT PML4
+                    // analogue) as a first-class object; seL4 aarch64 has no
+                    // such object type (strict mode rejects the retype).
+                    if !crate::extension::arm_stage2::object_enabled() { return None; }
                     if !crate::object::ept_register(base, crate::object::EptKind::Pml4) { return None; }
                     let id = base;
                     return Some((id, ObjKind::EptPml4(id)));

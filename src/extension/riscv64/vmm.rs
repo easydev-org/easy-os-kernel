@@ -9,26 +9,26 @@
 #![allow(dead_code)]
 
 /// G-stage root creation/destruction (hgatp Sv39x4 root).
-pub fn ept_create() -> Option<u64> { crate::arch::riscv64::stage2::create_root() }
-pub fn ept_destroy(root: u64) { crate::arch::riscv64::stage2::destroy_root(root) }
-pub fn ept_destroy_children(root: u64) { crate::arch::riscv64::stage2::destroy_root_children(root) }
+pub fn ept_create() -> Option<u64> { crate::extension::riscv64::stage2::create_root() }
+pub fn ept_destroy(root: u64) { crate::extension::riscv64::stage2::destroy_root(root) }
+pub fn ept_destroy_children(root: u64) { crate::extension::riscv64::stage2::destroy_root_children(root) }
 pub fn ept_map(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
-    crate::arch::riscv64::stage2::map(root, gpa, hpa, size, perms)
+    crate::extension::riscv64::stage2::map(root, gpa, hpa, size, perms)
 }
-pub fn ept_unmap(root: u64, gpa: u64) -> bool { crate::arch::riscv64::stage2::unmap(root, gpa) }
-pub fn ept_translate(root: u64, gpa: u64) -> Option<(u64, u64)> { crate::arch::riscv64::stage2::translate(root, gpa) }
+pub fn ept_unmap(root: u64, gpa: u64) -> bool { crate::extension::riscv64::stage2::unmap(root, gpa) }
+pub fn ept_translate(root: u64, gpa: u64) -> Option<(u64, u64)> { crate::extension::riscv64::stage2::translate(root, gpa) }
 
 /// IOSpace / IOMMU helpers.
-pub fn iommu_create() -> Option<u64> { crate::arch::riscv64::iommu::create() }
-pub fn iommu_destroy(root: u64) { crate::arch::riscv64::iommu::destroy(root) }
+pub fn iommu_create() -> Option<u64> { crate::extension::riscv64::iommu::create() }
+pub fn iommu_destroy(root: u64) { crate::extension::riscv64::iommu::destroy(root) }
 pub fn iommu_map(root: u64, iova: u64, hpa: u64, size: u64, perms: u64) -> bool {
-    crate::arch::riscv64::iommu::map(root, iova, hpa, size, perms)
+    crate::extension::riscv64::iommu::map(root, iova, hpa, size, perms)
 }
-pub fn iommu_unmap(root: u64, iova: u64) -> bool { crate::arch::riscv64::iommu::unmap(root, iova) }
-pub fn iommu_translate(root: u64, iova: u64) -> Option<(u64, u64)> { crate::arch::riscv64::iommu::translate(root, iova) }
-pub fn iommu_attach(root: u64, rid: u16) -> bool { crate::arch::riscv64::iommu::attach_device(root, rid) }
-pub fn iommu_context(root: u64, rid: u16) -> Option<(bool, u64, u64)> { crate::arch::riscv64::iommu::context_entry(root, rid) }
-pub fn iommu_platform_attach_at(root: u64, base: u64) -> bool { crate::arch::riscv64::iommu::platform_attach_at(root, base) }
+pub fn iommu_unmap(root: u64, iova: u64) -> bool { crate::extension::riscv64::iommu::unmap(root, iova) }
+pub fn iommu_translate(root: u64, iova: u64) -> Option<(u64, u64)> { crate::extension::riscv64::iommu::translate(root, iova) }
+pub fn iommu_attach(root: u64, rid: u16) -> bool { crate::extension::riscv64::iommu::attach_device(root, rid) }
+pub fn iommu_context(root: u64, rid: u16) -> Option<(bool, u64, u64)> { crate::extension::riscv64::iommu::context_entry(root, rid) }
+pub fn iommu_platform_attach_at(root: u64, base: u64) -> bool { crate::extension::riscv64::iommu::platform_attach_at(root, base) }
 
 // ---------------------------------------------------------------------------
 // Generic-code hooks: seL4 riscv has no VCPU object type, so every VCPU /

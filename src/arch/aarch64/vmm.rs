@@ -466,35 +466,35 @@ pub fn inject_irq(id: u64, vector: u8) -> bool {
 }
 
 // ---- stage-2 (VTTBR_EL2) object model: the aarch64 analogue of x86 EPT ----
-pub fn ept_create() -> Option<u64> { crate::arch::aarch64::stage2::create_root() }
-pub fn ept_destroy(root: u64) { crate::arch::aarch64::stage2::destroy_root(root) }
-pub fn ept_destroy_children(root: u64) { crate::arch::aarch64::stage2::destroy_root_children(root) }
+pub fn ept_create() -> Option<u64> { crate::extension::aarch64::stage2::create_root() }
+pub fn ept_destroy(root: u64) { crate::extension::aarch64::stage2::destroy_root(root) }
+pub fn ept_destroy_children(root: u64) { crate::extension::aarch64::stage2::destroy_root_children(root) }
 pub fn ept_map(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
-    crate::arch::aarch64::stage2::map(root, gpa, hpa, size, perms)
+    crate::extension::aarch64::stage2::map(root, gpa, hpa, size, perms)
 }
-pub fn ept_unmap(root: u64, gpa: u64) -> bool { crate::arch::aarch64::stage2::unmap(root, gpa) }
-pub fn ept_translate(root: u64, gpa: u64) -> Option<(u64, u64)> { crate::arch::aarch64::stage2::translate(root, gpa) }
+pub fn ept_unmap(root: u64, gpa: u64) -> bool { crate::extension::aarch64::stage2::unmap(root, gpa) }
+pub fn ept_translate(root: u64, gpa: u64) -> Option<(u64, u64)> { crate::extension::aarch64::stage2::translate(root, gpa) }
 
 /// Program the vCPU's VTTBR_EL2 to the stage-2 root (seL4 VCPU_SetEPTP):
 /// the kernel validates the Ept object's root and writes the register.
 pub fn set_eptp(id: u64, root: u64) -> bool {
     if root == 0 { return false; }
     match vcpu(id) {
-        Some(v) => { v.vttbr = crate::arch::aarch64::stage2::vttbr(root); true }
+        Some(v) => { v.vttbr = crate::extension::aarch64::stage2::vttbr(root); true }
         None => false,
     }
 }
 pub fn get_eptp(id: u64) -> Option<u64> { vcpu(id).map(|v| v.vttbr) }
-pub fn iommu_create() -> Option<u64> { crate::arch::aarch64::iommu::create() }
-pub fn iommu_destroy(root: u64) { crate::arch::aarch64::iommu::destroy(root) }
+pub fn iommu_create() -> Option<u64> { crate::extension::aarch64::iommu::create() }
+pub fn iommu_destroy(root: u64) { crate::extension::aarch64::iommu::destroy(root) }
 pub fn iommu_map(root: u64, iova: u64, hpa: u64, size: u64, perms: u64) -> bool {
-    crate::arch::aarch64::iommu::map(root, iova, hpa, size, perms)
+    crate::extension::aarch64::iommu::map(root, iova, hpa, size, perms)
 }
-pub fn iommu_unmap(root: u64, iova: u64) -> bool { crate::arch::aarch64::iommu::unmap(root, iova) }
-pub fn iommu_translate(root: u64, iova: u64) -> Option<(u64, u64)> { crate::arch::aarch64::iommu::translate(root, iova) }
-pub fn iommu_attach(root: u64, rid: u16) -> bool { crate::arch::aarch64::iommu::attach_device(root, rid) }
-pub fn iommu_context(root: u64, rid: u16) -> Option<(bool, u64, u64)> { crate::arch::aarch64::iommu::context_entry(root, rid) }
-pub fn iommu_platform_attach_at(root: u64, base: u64) -> bool { crate::arch::aarch64::iommu::platform_attach_at(root, base) }
+pub fn iommu_unmap(root: u64, iova: u64) -> bool { crate::extension::aarch64::iommu::unmap(root, iova) }
+pub fn iommu_translate(root: u64, iova: u64) -> Option<(u64, u64)> { crate::extension::aarch64::iommu::translate(root, iova) }
+pub fn iommu_attach(root: u64, rid: u16) -> bool { crate::extension::aarch64::iommu::attach_device(root, rid) }
+pub fn iommu_context(root: u64, rid: u16) -> Option<(bool, u64, u64)> { crate::extension::aarch64::iommu::context_entry(root, rid) }
+pub fn iommu_platform_attach_at(root: u64, base: u64) -> bool { crate::extension::aarch64::iommu::platform_attach_at(root, base) }
 // ---- EL1 system register save/restore (seL4 vcpu_save/restore) ----
 // The kernel runs at EL2 with HCR_EL2.E2H=1 (VHE); the *_el12 aliases access
 // the guest EL1 register bank, and SP_EL1/ELR_EL1/SPSR_EL1 are already handled

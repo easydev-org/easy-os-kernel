@@ -60,6 +60,12 @@ pub fn alloc_ipc_buffer_for(root: u64, tid: usize) -> u64 {
     alloc_ipc_buffer_at(root, ipc_buffer_va_for(tid))
 }
 pub fn alloc_ipc_buffer(root: u64) -> u64 { alloc_ipc_buffer_at(root, IPC_BUF_VA) }
+/// IPC buffer VA for a task the kernel creates itself: the easyos extension
+/// chooses `IPC_BUF_VA + tid*4096`; strict seL4 mode assigns no VA (the task
+/// configures its buffer with `TCB_SetIPCBuffer`, as seL4 requires).
+pub fn kernel_ipc_buffer_va(tid: usize) -> Option<u64> {
+    crate::extension::ipc_buffer::auto_va(tid, IPC_BUF_VA)
+}
 
 pub fn free_ipc_buffer(t: &mut Task) {
     let p = t.ipcbuf_phys;
@@ -154,9 +160,10 @@ pub fn create_task_in_space(parent: usize, root: u64, entry: u64, stack_top: u64
     let _ = parent;
     t.pref_cpu = crate::smp::this_cpu() as u8;
     let _ = create_task_cspace(tid);
-    let ipc_va = ipc_buffer_va_for(tid);
-    t.ipcbuf_phys = alloc_ipc_buffer_at(root, ipc_va);
-    t.ipcbuf_va = if t.ipcbuf_phys != 0 { ipc_va } else { 0 };
+    if let Some(ipc_va) = kernel_ipc_buffer_va(tid) {
+        t.ipcbuf_phys = alloc_ipc_buffer_at(root, ipc_va);
+        t.ipcbuf_va = if t.ipcbuf_phys != 0 { ipc_va } else { 0 };
+    }
     Some(tid)
 }
 
@@ -288,8 +295,12 @@ pub fn spawn(image: &[u8]) -> Option<usize> {
     t.pref_cpu = crate::smp::this_cpu() as u8;
     let _ = create_task_cspace(tid);
     // Root task keeps the seL4 ipcBuffer vptr at IPC_BUF_VA (BootInfo.ipcBuffer).
-    t.ipcbuf_phys = alloc_ipc_buffer(pml4);
-    t.ipcbuf_va = if t.ipcbuf_phys != 0 { IPC_BUF_VA } else { 0 };
+    // The easyos extension chooses IPC_BUF_VA itself for the root task (the
+    // BootInfo contract fixes it); strict seL4 mode assigns no VA.
+    if crate::extension::ipc_buffer::root_va_enabled() {
+        t.ipcbuf_phys = alloc_ipc_buffer(pml4);
+        t.ipcbuf_va = if t.ipcbuf_phys != 0 { IPC_BUF_VA } else { 0 };
+    }
     crate::object::tcb_set_tid(tcb_id, tid as i32);
     crate::object::tcb_set_entry_stack(tcb_id, entry, user::USER_STACK_TOP);
     crate::object::tcb_set_ipcbuf_va(tcb_id, t.ipcbuf_va);
