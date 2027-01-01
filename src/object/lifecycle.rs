@@ -273,6 +273,7 @@ fn destroy_entry_obj(i: usize, ty: ObjType) -> usize {
             crate::object::tcb_cte_unregister(frame);
         }
         ObjType::Notification => {
+            crate::extension::timer_notify::cancel(id);
             // seL4 finaliseCap(notification) -> schedContextMaybeUnbindNtfn,
             // unbindMaybeNotification, cancelAllSignals. The notification's
             // own wait queue is the only place waiters are linked (no TCB

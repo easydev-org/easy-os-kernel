@@ -416,3 +416,207 @@ pub(crate) fn fastpath_signal_pre(tid: usize, cptr: u64) -> bool {
         _ => false,
     }
 }
+
+
+// ===========================================================================
+// P0-2: fastpath extensions (easyos extension, gated by extension::ENABLED)
+// ===========================================================================
+//
+// seL4's fastpath covers Call, ReplyRecv and (CONFIG_SIGNAL_FASTPATH) Send to
+// a Notification. The three below handle the equally common same-core cases
+// without the generic invocation decoder:
+//
+//   * `fastpath_send`  — `SysSend` to an Endpoint whose head receiver is
+//     blocked and immediately runnable: transfer the MRs (<= 4, no extra
+//     caps) and make the receiver runnable. A non-call send never switches.
+//   * `fastpath_recv`  — `SysRecv`/`SysWait` on an Endpoint whose head sender
+//     is blocked in a plain send: transfer the sender's MRs into the receiver
+//     and wake the sender. The current thread stays running.
+//   * `fastpath_yield` — `SysYield` when the current thread is round-robin
+//     (or has no bound SC) and no higher-priority thread is queued: charge the
+//     budget inline and keep running (no schedule() round trip).
+//
+// Each handler validates every precondition before modifying any state and
+// returns false ("take the slow path") otherwise, so semantics are unchanged.
+
+/// True when the extension fastpaths are available.
+#[inline(always)]
+fn fp_ext_on() -> bool { crate::extension::ENABLED }
+
+/// seL4 `fastpath_signal`-style state for a bound-notification-active check.
+#[inline(always)]
+fn ntfn_pending(t: &Task) -> bool {
+    t.bound_ntfn != 0 && crate::object::notification_state(t.bound_ntfn) == crate::object::NTFN_ACTIVE
+}
+
+/// P0-2: `SysSend` on an Endpoint with a blocked receiver.
+/// The receiver becomes runnable (enqueued on this core); the sender stays
+/// runnable and keeps running unless the receiver has a higher priority, in
+/// which case the slow path is taken (the generic scheduler decides).
+#[inline(always)]
+pub(crate) fn fastpath_send(tid: usize, cptr: u64, info: u64) -> bool {
+    if !fp_ext_on() { return false; }
+    if !mi_ok(info) { return false; }
+    let tbase = tasks_base();
+    let cur = unsafe { task_at(tbase, tid) };
+    if cur.fault.ty != FAULT_NULL { return false; }
+    let core = crate::smp::this_cpu() & (MAX_CORES - 1);
+    if cur.pref_cpu as usize != core { return false; }
+    let cap = match crate::cspace::fast_lookup_cap_t(cur, cptr) { Some(c) => c, None => return false };
+    if cap.cap_type() != crate::cap::captype::ENDPOINT { return false; }
+    if !cap.can_send() { return false; }
+    // A Call (grant right) needs the reply-object path: leave it to fastpath_call.
+    if cap.can_grant() { return false; }
+    let ep_id = cap.endpoint_ptr();
+    if ep_id == 0 { return false; }
+    let _l = crate::sync::sched_lock_nosave();
+    let e = ep(ep_id);
+    let dest = match e.receivers.peek() { Some(d) => d, None => return false };
+    if !valid_tid(dest) || dest == tid { return false; }
+    let dt = unsafe { task_at(tbase, dest) };
+    if dt.state != ST_BLOCKED || dt.blk_kind != BLK_RECV { return false; }
+    if dt.fault.ty != FAULT_NULL { return false; }
+    if dt.pref_cpu as usize != core { return false; }
+    if dt.domain != cur.domain { return false; }
+    if ntfn_pending(dt) { return false; }
+    // A waiting receiver must already have a schedulable SC: a plain Send has
+    // no donation (that is the Call path, which fastpath_call handles); with
+    // dt.sc_obj == 0 the slow path donates the sender's SC instead.
+    let sc_id = dt.sc_obj;
+    if sc_id == 0 || dt.sc_ptr.is_null() || !crate::object::sc_live(sc_id) { return false; }
+    if crate::object::sc_core(sc_id) as usize != core { return false; }
+    if !crate::object::sc_thread_pickable(sc_id, crate::clock::now()) { return false; }
+    // The slow path enqueues the receiver at the head and requests a
+    // reschedule, so the sender keeps running only when it is the highest
+    // priority runnable thread and strictly outranks the receiver.
+    if dt.prio >= cur.prio { return false; }
+    let dom = unsafe {
+        let d = *super::SCHED_DOMAIN[core].get();
+        if d < 0 { 0usize } else { (d as usize).min(MAX_DOMAINS - 1) }
+    };
+    if !super::rq_is_highest_prio(core, dom, cur.prio) { return false; }
+
+    // ---- point of no return ----
+    e.receivers.pop_head_fast(dest);
+    let badge = cap.badge();
+    let len = mi_length(mi_from_word(info)) as usize;
+    {
+        let rt = unsafe { task_mut_at(tbase, dest) };
+        for i in 0..len { regs::set_mr(&mut rt.regs, i, regs::get_mr(&cur.regs, i)); }
+        regs::set(&mut rt.regs, regs::MSGINFO_REG, mi_new(mi_label(mi_from_word(info)), 0, 0, len as u64));
+        regs::set(&mut rt.regs, regs::BADGE_REG, badge);
+        rt.last_badge = badge;
+        rt.blk_kind = BLK_NONE;
+        rt.blk_obj = 0;
+        rt.queued_recv_ep = 0;
+        rt.state = ST_RUNNABLE;
+    }
+    if dt.sc_period() != 0 { crate::object::sc_refill_unblock(sc_id, crate::clock::now()); }
+    crate::sched::rq_push_locked(core, dest);
+    // The sender stays current (strictly higher priority than dest).
+    true
+}
+
+/// P0-2: `SysRecv`/`SysWait` on an Endpoint whose head sender is a blocked
+/// plain `SysSend`. Mirrors the receiver side of seL4 `receiveIPC` EPState_Send:
+/// transfer the sender's MRs, record the badge and wake the sender.
+/// A queued `Call` sender (blk_is_call) carries a reply object; such sends
+/// need the reply path, so the fastpath declines them.
+#[inline(always)]
+pub(crate) fn fastpath_recv(tid: usize, cptr: u64, is_blocking: bool, reply_cptr: u64) -> bool {
+    if !fp_ext_on() { return false; }
+    // Blocking receives only: a non-blocking receive's failed-transfer
+    // semantics stay on the slow path.
+    if !is_blocking { return false; }
+    let tbase = tasks_base();
+    let cur = unsafe { task_at(tbase, tid) };
+    if cur.fault.ty != FAULT_NULL { return false; }
+    let core = crate::smp::this_cpu() & (MAX_CORES - 1);
+    if cur.pref_cpu as usize != core { return false; }
+    let cap = match crate::cspace::fast_lookup_cap_t(cur, cptr) { Some(c) => c, None => return false };
+    if cap.cap_type() != crate::cap::captype::ENDPOINT || !cap.can_receive() { return false; }
+    let ep_id = cap.endpoint_ptr();
+    if ep_id == 0 { return false; }
+    // SysRecv (can_reply) also needs the Reply cap to resolve; only the plain
+    // SysWait path (can_reply = false) is handled here.
+    let _ = reply_cptr;
+    if ntfn_pending(cur) { return false; }
+
+    let _l = crate::sync::sched_lock_nosave();
+    let e = ep(ep_id);
+    let sender = match e.senders.peek() { Some(s) => s, None => return false };
+    if !valid_tid(sender) || sender == tid { return false; }
+    let st = unsafe { task_at(tbase, sender) };
+    if st.state != ST_BLOCKED || st.blk_kind != BLK_SEND { return false; }
+    if st.blk_is_call { return false; }
+    if st.fault.ty != FAULT_NULL { return false; }
+    if st.pref_cpu as usize != core { return false; }
+    if st.domain != cur.domain { return false; }
+    // The reply object the receiver passed to Recv must be executable as a
+    // plain receive: seL4 receiveIPC with a non-zero reply object expects an
+    // unowned/own reply; keep the reply bookkeeping on the slow path.
+    if cur.pending_reply_obj != 0 { return false; }
+    // The sender must have a schedulable SC (no donation happens here).
+    let sc_id = st.sc_obj;
+    if sc_id == 0 || st.sc_ptr.is_null() || !crate::object::sc_live(sc_id) { return false; }
+    if crate::object::sc_core(sc_id) as usize != core { return false; }
+    if !crate::object::sc_thread_pickable(sc_id, crate::clock::now()) { return false; }
+    let mi = regs::get(&st.regs, regs::MSGINFO_REG);
+    if !mi_ok(mi) { return false; }
+    // The fastpath keeps the receiver running; require it to strictly outrank
+    // the woken sender and be the highest priority runnable thread.
+    if st.prio >= cur.prio { return false; }
+    let dom = unsafe {
+        let d = *super::SCHED_DOMAIN[core].get();
+        if d < 0 { 0usize } else { (d as usize).min(MAX_DOMAINS - 1) }
+    };
+    if !super::rq_is_highest_prio(core, dom, cur.prio) { return false; }
+
+    // ---- point of no return ----
+    e.senders.pop();
+    let badge = st.blk_badge;
+    let len = mi_length(mi_from_word(mi)) as usize;
+    {
+        let rt = unsafe { task_mut_at(tbase, tid) };
+        for i in 0..len { regs::set_mr(&mut rt.regs, i, regs::get_mr(&st.regs, i)); }
+        regs::set(&mut rt.regs, regs::MSGINFO_REG, mi_new(mi_label(mi_from_word(mi)), 0, 0, len as u64));
+        regs::set(&mut rt.regs, regs::BADGE_REG, badge);
+        rt.last_badge = badge;
+    }
+    {
+        let s = unsafe { task_mut_at(tbase, sender) };
+        s.blk_kind = BLK_NONE;
+        s.blk_obj = 0;
+        s.queued_send_ep = 0;
+        s.state = ST_RUNNABLE;
+    }
+    if st.sc_period() != 0 {
+        crate::object::sc_refill_unblock(sc_id, crate::clock::now());
+    }
+    crate::sched::rq_push_locked(core, sender);
+    true
+}
+
+/// P0-2: `SysYield` fastpath. When the current thread has no configured
+/// scheduling context (sc_obj == 0, or an SC without a refill list) and there
+/// is no other runnable thread in the active domain on this core, seL4
+/// `handleYield` -> `yieldBudget` + `schedule()` would re-pick this same
+/// thread: the whole schedule() round trip is skipped.
+#[inline(always)]
+pub(crate) fn fastpath_yield(tid: usize, core: usize) -> bool {
+    if !fp_ext_on() { return false; }
+    if !valid_tid(tid) { return false; }
+    let cur = task_fast(tid);
+    if cur.fault.ty != FAULT_NULL { return false; }
+    if cur.pref_cpu as usize != core { return false; }
+    if cur.state != ST_RUNNABLE && cur.state != ST_RESTART { return false; }
+    // A configured SC must go through yield_budget: an exhausted sporadic SC
+    // may be postponed, and a round-robin SC must have its budget charged.
+    if cur.sc_obj != 0 { return false; }
+    if crate::sched::YIELD_TO_PENDING.load(Ordering::Relaxed) != 0 { return false; }
+    // No other runnable thread in the active domain on this core (the bitmap
+    // does not include the currently-running thread).
+    if super::rq_has_runnable_locked(core) { return false; }
+    // The thread stays current; nothing to charge (no SC).
+    true
+}

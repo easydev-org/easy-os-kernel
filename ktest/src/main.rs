@@ -41,6 +41,7 @@ unsafe fn main() -> ! {
     tests::smp::run();
     tests::smpstress::run();
     tests::errno::run();
+    tests::ext::run();
     tests::finalise::run();
     tests::iommu::run();
     tests::audit::run();

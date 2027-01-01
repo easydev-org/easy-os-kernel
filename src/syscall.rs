@@ -34,16 +34,16 @@ pub fn bump_syscall() {
 }
 
 /// Decoded syscall arguments.
-struct Args {
-    tid: usize,
-    info: u64,
-    length: u64,
-    label: u64,
-    cptr: u64,
-    reply_cptr: u64,
-    nbsend_recv_dest: u64,
-    extra: sched::CapXfer,
-    is_call: bool,
+pub(crate) struct Args {
+    pub(crate) tid: usize,
+    pub(crate) info: u64,
+    pub(crate) length: u64,
+    pub(crate) label: u64,
+    pub(crate) cptr: u64,
+    pub(crate) reply_cptr: u64,
+    pub(crate) nbsend_recv_dest: u64,
+    pub(crate) extra: sched::CapXfer,
+    pub(crate) is_call: bool,
 }
 impl Args {
     fn extra_caps_n(&self) -> usize { self.extra.n }
@@ -54,7 +54,7 @@ impl Args {
 }
 
 /// Read a syscall argument: MR0..MR3 in registers, the rest from the IPC buffer.
-fn get_arg(tid: usize, i: usize) -> u64 {
+pub(crate) fn get_arg(tid: usize, i: usize) -> u64 {
     let t = sched::task_ref(tid);
     if i < 4 {
         regs::get_mr(&t.regs, i)
@@ -73,6 +73,8 @@ fn get_arg(tid: usize, i: usize) -> u64 {
 /// an x86_64 miss, where false means "take the slow path untouched").
 #[inline(never)]
 pub fn fastpath_try(tid: usize) -> bool {
+    // easyos extension P0-1: delegated TCBs take the UnknownSyscall path.
+    if crate::extension::syscall_delegate::delegated(tid) { return false; }
     // Callers (arch entry paths) validate the current tid before dispatching;
     // avoid the second TASKS_LEN load on every syscall.
     let t = sched::task_fast(tid);
@@ -88,6 +90,14 @@ pub fn fastpath_try(tid: usize) -> bool {
     } else if scno == SYS_SEND {
         // seL4 CONFIG_SIGNAL_FASTPATH: SysSend to a Notification.
         sched::fastpath_signal(tid, cptr)
+            // easyos extension P0-2: SysSend to a waiting Endpoint receiver.
+            || sched::fastpath_send(tid, cptr, info)
+    } else if scno == SYS_WAIT {
+        // easyos extension P0-2: Wait that finds a queued plain sender.
+        sched::fastpath_recv(tid, cptr, true, 0)
+    } else if scno == SYS_YIELD {
+        let core = crate::smp::this_cpu() & (crate::smp::MAX_CPUS - 1);
+        sched::fastpath_yield(tid, core)
     } else {
         false
     }
@@ -115,11 +125,47 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
     }
     bump_syscall();
     error::reset();
+    // easyos extension P0-1: a TCB with TCB_FLAG_SYSCALL_DELEGATE turns every
+    // syscall instruction into a seL4 UnknownSyscall fault carrying the full
+    // register context (seL4 handleUnknownSyscall layout), so a ring-3 ABI
+    // server can handle it with one fault reply instead of
+    // TCB_ReadRegisters + TCB_WriteRegisters.
+    if crate::extension::syscall_delegate::delegated(tid) {
+        return crate::extension::syscall_delegate::deliver(tid, scno);
+    }
     let nbsend_recv_dest = regs::get(&t.regs, regs::NBSEND_RECV_DEST);
     let a = Args {
         tid, info, length: mi_length(mi_from_word(info)), label: mi_label(info), cptr, reply_cptr, nbsend_recv_dest,
         extra: sched::CapXfer::empty(), is_call: false,
     };
+    // easyos extension P1-2: arm a Notification timer (extension syscall,
+    // outside seL4's -1..-33 space; strict builds treat it as unknown).
+    if sys == crate::extension::timer_notify::SYS_EXT_NTFN_TIMEOUT {
+        if !crate::extension::ENABLED {
+            handle_unknown_syscall(tid, scno);
+            return scno;
+        }
+        let rc = match cspace::lookup_cap(tid, cptr) {
+            Ok((cap, _)) if cap.cap_type() == crate::cap::captype::NOTIFICATION && cap.can_send() => {
+                let ntfn_id = cap.notification_ptr();
+                let us = regs::get_mr(&sched::task_ref(tid).regs, 0);
+                let r = crate::extension::timer_notify::arm(ntfn_id, us);
+                if r == 0 {
+                    sched::mcs::set_next_interrupt();
+                    sched::request_resched();
+                }
+                r
+            }
+            _ => SE_INVALID_CAPABILITY,
+        };
+        let t = sched::task_mut(tid);
+        // Extension syscall result: MR0 = 0 on success, seL4_Error code on
+        // failure; msgInfo = empty (length 0).
+        regs::set_mr(&mut t.regs, 0, rc);
+        regs::set(&mut t.regs, regs::MSGINFO_REG, mi_new(0, 0, 0, 0));
+        regs::set(&mut t.regs, regs::BADGE_REG, 0);
+        return scno;
+    }
     // Debug / extension syscalls (seL4 handleUnknownSyscall path).
     match sys {
         SYS_DEBUG_PUT_CHAR => {
@@ -2104,7 +2150,15 @@ fn decode_tcb_invocation(
             let clear = get_arg(tid, 0);
             let set = get_arg(tid, 1);
             // seL4: flags = (flags & ~clear) | (set & TCB_FLAG_MASK).
-            let flags = (object::tcb_flags(tcb_id) & !clear) | (set & TCB_FLAG_MASK);
+            // easyos extension P0-1: TCB_FLAG_SYSCALL_DELEGATE is an extension
+            // flag outside seL4's TCB_FLAG_MASK; it is settable/clearable
+            // through the same TCB_SetFlags invocation when the extension is
+            // enabled (strict builds ignore it like any other unknown bit).
+            let mut flag_mask = TCB_FLAG_MASK;
+            if crate::extension::ENABLED {
+                flag_mask |= crate::extension::syscall_delegate::TCB_FLAG_SYSCALL_DELEGATE;
+            }
+            let flags = (object::tcb_flags(tcb_id) & !clear) | (set & flag_mask);
             object::tcb_set_flags(tcb_id, flags);
             if target_tid != 0 { sched::task_mut(target_tid).fpu_disabled = (flags & TCB_FLAG_FPU_DISABLED) != 0; }
             // seL4 invokeSetFlags: fpuDisabled set -> fpuRelease(thread):
@@ -3372,6 +3426,9 @@ fn decode_frame_invocation(
         }
         #[cfg(not(target_arch = "aarch64"))]
         { return Err(SE_ILLEGAL_OPERATION); }
+    } else if crate::extension::ENABLED && crate::extension::page_range::is_ext_label(label) {
+        // easyos extension P1-1: batched Page_Map / Page_Unmap range.
+        crate::extension::page_range::frame_invoke(a, cap, slot, length, is_call)
     } else if label == page_getaddr_label() {
         let phys = frame_id;
         if is_call {
@@ -3732,6 +3789,10 @@ fn arm_cache_flush(label: u32, root: u64, start: u64, end: u64, pstart: u64) -> 
 fn arm_cache_flush(_label: u32, _root: u64, _start: u64, _end: u64, _pstart: u64) -> bool { false }
 
 fn decode_vspace_invocation(a: &Args, vs_id: u64, length: u64, slot: cspace::SlotRef) -> Result<(), u64> {
+    // easyos extension P1-3: VSpace clone (extension namespace label).
+    if crate::extension::ENABLED && crate::extension::vspace_clone::is_ext_label(a.label as u32) {
+        return crate::extension::vspace_clone::vspace_invoke(a, vs_id, length, slot);
+    }
     let _ = a;
     #[cfg(target_arch = "aarch64")]
     let tid = a.tid;

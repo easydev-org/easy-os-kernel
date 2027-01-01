@@ -1486,6 +1486,12 @@ pub(crate) fn next_interrupt_locked(core: usize, now: u64) -> u64 {
         let rt = rel_ready_time(h);
         if rt < next { next = rt; }
     }
+    // easyos extension P1-2: an armed notification timer may be earlier than
+    // the current SC's budget / release-queue head.
+    if let Some(dt) = crate::extension::timer_notify::next_deadline() {
+        let nd = now.saturating_add(dt);
+        if nd < next { next = nd; }
+    }
     // The domain schedule is still driven by the periodic 100 Hz tick (the
     // domain duration values are configured in 100 Hz ticks); do not fold
     // ksDomainTime into the counter-based deadline.

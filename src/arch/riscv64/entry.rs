@@ -290,6 +290,8 @@ pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
         // as an IRQHandler and never signalled to user space).
         let _ = crate::sched::sc_tick(crate::clock::now());
     let _ = crate::sched::domain_tick();
+        // easyos extension P1-2: fire armed notification timers.
+        let _ = crate::extension::timer_notify::fire_due(crate::clock::now());
         let from_user = (f.mstatus & (3 << 11)) == 0; // MPP == U(00)
         if from_user {
             let w = trapwords_rv(f);

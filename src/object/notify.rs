@@ -106,6 +106,12 @@ pub fn notification_bound_take(id: u64) -> Option<(i32, u64)> {
 /// byte is only ever written under NOTIFY_LOCK with interrupts disabled, so a
 /// plain volatile read is sufficient for the fastpath's conservative check.
 #[inline(always)]
+/// True when `id` is a live Notification object (extension timer check).
+pub fn notification_exists(id: u64) -> bool {
+    let _l = NOTIFY_LOCK.lock();
+    match entry(id) { Some(e) => e.ty == ObjType::Notification, None => false }
+}
+
 pub fn notification_state(id: u64) -> u8 {
     let Some(e) = entry(id) else { return 0 };
     unsafe { core::ptr::read_volatile(&raw const ntfn_state_mut(e).state) }

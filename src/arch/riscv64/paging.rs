@@ -198,6 +198,21 @@ fn leaf_flags(flags: u64) -> u64 {
 /// Map a 4 KiB page using existing page tables only (seL4 explicit PageTable
 /// model: never allocates intermediate tables). Returns false if a table is
 /// missing or a megapage leaf blocks the walk.
+/// P1-3 extension: copy the 4 KiB leaf PTE at `src_va` in `src_root` to
+/// `dst_va` in `dst_root` (same PA and permission bits). Returns false when the
+/// source leaf is absent or the destination leaf table is missing.
+pub fn copy_leaf_entry(dst_root: u64, src_va: u64, dst_va: u64, src_root: u64) -> bool {
+    unsafe {
+        let Some((sl0, si0)) = walk_to_l0(src_root, src_va) else { return false };
+        let e = read_entry(sl0, si0);
+        if e & V == 0 || e & (R | W | X) == 0 { return false; }
+        let Some((dl0, di0)) = walk_to_l0(dst_root, dst_va) else { return false };
+        write_entry(dl0, di0, e);
+        core::arch::asm!("sfence.vma", options(nomem, nostack));
+        true
+    }
+}
+
 pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) -> bool {
     unsafe {
         let Some((l0, i0)) = walk_to_l0(pml4, vaddr) else { return false };

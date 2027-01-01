@@ -298,6 +298,9 @@ fn isr_dispatch_inner(f: &mut TrapFrame) {
             // kernel-context preemption here.
             let _ = sched::sc_tick(crate::clock::now());
             let _ = sched::domain_tick();
+            // easyos extension P1-2: fire armed notification timers whose
+            // deadline passed (they request a reschedule via notify_signal).
+            let _ = crate::extension::timer_notify::fire_due(crate::clock::now());
             sched::preempt(f.cs & 3 == 3);
         }
         0x31 => {
@@ -470,6 +473,8 @@ fn words_apply(f: &mut TrapFrame, w: &[u64]) {
 /// stored the user registers directly into the current task's saved frame.
 #[inline(always)]
 fn fastpath_try_inline(tid: usize) -> bool {
+    // easyos extension P0-1: delegated TCBs take the UnknownSyscall path.
+    if crate::extension::syscall_delegate::delegated(tid) { return false; }
     let t = crate::sched::task_fast(tid);
     let scno = t.regs[crate::regs::SCNO_REG] as i64;
     let info = t.regs[crate::regs::MSGINFO_REG];
@@ -481,6 +486,12 @@ fn fastpath_try_inline(tid: usize) -> bool {
         crate::sched::fastpath_reply_recv(tid, cptr, info, reply_cptr)
     } else if scno == crate::abi::SYS_SEND {
         crate::sched::fastpath_signal(tid, cptr)
+            || crate::sched::fastpath_send(tid, cptr, info)
+    } else if scno == crate::abi::SYS_WAIT {
+        crate::sched::fastpath_recv(tid, cptr, true, 0)
+    } else if scno == crate::abi::SYS_YIELD {
+        let core = crate::smp::this_cpu() & (crate::smp::MAX_CPUS - 1);
+        crate::sched::fastpath_yield(tid, core)
     } else {
         false
     }

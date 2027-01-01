@@ -490,6 +490,8 @@ fn irq_handler_arm_inner(f: &mut TrapFrame) -> *mut TrapFrame {
     // replenish expired periods (same as x86_64's timer path).
     let _ = crate::sched::sc_tick(crate::clock::now());
     let _ = crate::sched::domain_tick();
+    // easyos extension P1-2: fire armed notification timers.
+    let _ = crate::extension::timer_notify::fire_due(crate::clock::now());
     // Preempt only when the IRQ interrupted EL0 user code. Taking a preemption inside
     // the kernel (e.g. during a syscall) can switch away mid-syscall and corrupt the
     // frame/return value; x86 likewise never preempts kernel code.

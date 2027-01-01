@@ -20,7 +20,7 @@ pub use interface::{
     idle_halt, new_kernel_space, page_size, read_space, load_kernel_cr3,
     tlb_flush_all, unmap_frame, probe_paddr, pt_table_at, slot_present_at, attach_table, detach_table, default_attrs, set_hw_tls_base, set_hw_extra_gp, save_user_gp_state, fpu_reset_current, fpu_enable_hw, fpu_disable_hw,
     counter, counter_hz, set_deadline_ticks,
-    unmap_va, protect_va, map_page_size, map_device_page, probe_mapped_size, send_tlb_shootdown, probe_user_paddr, unmap_frame_sized, split_huge, classify_fault, user_top, arch_halt, sanitise_register, sanitise_register_info, tls_base_valid,
+    unmap_va, copy_leaf_entry, protect_va, map_page_size, map_device_page, probe_mapped_size, send_tlb_shootdown, probe_user_paddr, unmap_frame_sized, split_huge, classify_fault, user_top, arch_halt, sanitise_register, sanitise_register_info, tls_base_valid,
 };
 #[allow(unused_imports)]
 pub use interface::{UNIX_PC_IDX, UNIX_SYSCALL_LEN, TRAP_WORDS};
