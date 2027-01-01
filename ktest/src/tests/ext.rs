@@ -56,10 +56,18 @@ pub extern "C" fn ext_fault_handler(_arg: u64) -> ! {
         core::ptr::write_volatile(&raw mut EXT_H_LEN, n as u64);
         core::ptr::write_volatile(&raw mut EXT_H_SCNO, words[N_SYSCALL_MSG]);
         // Reply label 0: the fault reply writes the register context back
-        // (seL4 handleFaultReply). Overwrite R8 (msg index 7) and R10 (index 9)
-        // so the child can verify the write-back reached its registers.
-        words[7] = 0xF00D;
-        words[9] = 0xFEED;
+        // (seL4 handleFaultReply). Overwrite two message registers so the
+        // child can verify the write-back reached its registers. Per arch the
+        // SYSCALL_MSG_CTX -> message-register mapping differs:
+        //   x86_64: msg[7]=R8 (MR1), msg[9]=R10 (MR0)
+        //   aarch64: SYSCALL_MSG_CTX[2]=x2 (MR0), [3]=x3 (MR1)
+        //   riscv64: SYSCALL_MSG_CTX[5]=a2 (MR0), [6]=a3 (MR1)
+        #[cfg(target_arch = "x86_64")]
+        { words[7] = 0xF00D; words[9] = 0xFEED; }
+        #[cfg(target_arch = "aarch64")]
+        { words[2] = 0xFEED; words[3] = 0xF00D; }
+        #[cfg(target_arch = "riscv64")]
+        { words[5] = 0xFEED; words[6] = 0xF00D; }
         let m = (N_SYSCALL_MSG + 1).min(24);
         let mrs = [words[0], words[1], words[2], words[3]];
         let mut w = 4usize;
@@ -76,8 +84,16 @@ pub extern "C" fn ext_delegated_child(_arg: u64) -> ! {
         // Delegated syscall: 0x1234 is not a seL4 syscall number; the thread
         // must get an UnknownSyscall fault carrying the whole register context.
         let o = syscall_raw(0x1234, 0x11, 0x22, [0x33, 0x44, 0x55, 0x66], 0, 0);
-        // The fault reply wrote the registers back: MR0 is R10, MR1 is R8.
-        if o.mr[0] == 0xFEED && o.mr[1] == 0xF00D {
+        // The fault reply wrote the registers back (see the arch mapping in
+        // the handler): x86_64 MR0=R10(0xFEED) MR1=R8(0xF00D);
+        // aarch64 MR1=X1(0xF00D) MR2=X2(0xFEED); riscv64 MR0=a2(0xFEED) MR1=a3(0xF00D).
+        #[cfg(target_arch = "x86_64")]
+        let ok = o.mr[0] == 0xFEED && o.mr[1] == 0xF00D;
+        #[cfg(target_arch = "aarch64")]
+        let ok = o.mr[0] == 0xFEED && o.mr[1] == 0xF00D;
+        #[cfg(target_arch = "riscv64")]
+        let ok = o.mr[0] == 0xFEED && o.mr[1] == 0xF00D;
+        if ok {
             core::ptr::write_volatile(&raw mut EXT_F_DONE, 1);
         }
         loop { sys_yield(); }
