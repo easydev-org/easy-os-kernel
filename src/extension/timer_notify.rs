@@ -29,10 +29,10 @@
 //! authority is exactly a Notification cap's send right — arm uses the same
 //! cap rights check as Send and delivers the same badge.
 
-/// Extension syscall number (outside seL4's -1..-33 space).
-pub const SYS_EXT_NTFN_TIMEOUT: i64 = -1000;
+/// Extension syscall number (outside seL4's -1..-33 space); shared constant.
+pub const SYS_EXT_NTFN_TIMEOUT: i64 = crate::abi::SYS_EXT_NTFN_TIMEOUT;
 /// Maximum simultaneously armed notification timers (bounded kernel memory).
-pub const MAX_TIMERS: usize = 256;
+pub const MAX_TIMERS: usize = crate::abi::MAX_EXT_TIMERS as usize;
 
 /// Convert a microsecond timeout to an absolute kernel-counter deadline.
 fn counter_deadline_us(timeout_us: u64) -> u64 {

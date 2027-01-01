@@ -17,8 +17,9 @@
 //! Without the flag (and in `--cfg easyos_strict_sel4` builds) a thread's
 //! syscalls are dispatched normally.
 
-/// Extension TCB flag bit (outside seL4's `TCB_FLAG_MASK`).
-pub const TCB_FLAG_SYSCALL_DELEGATE: u64 = 1 << 16;
+/// Extension TCB flag bit (outside seL4's `TCB_FLAG_MASK`). Re-exported from
+/// the shared ABI so downstream lators use the same definition.
+pub const TCB_FLAG_SYSCALL_DELEGATE: u64 = crate::abi::TCB_FLAG_SYSCALL_DELEGATE;
 
 /// True when `tid`'s TCB has the delegate flag and the extension is enabled.
 #[inline]

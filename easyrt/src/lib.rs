@@ -767,6 +767,22 @@ pub unsafe fn tcb_write_registers(tcb: CPtr, resume: bool, count: u64, regs: &[u
 pub unsafe fn tcb_set_flags(tcb: CPtr, clear: u64, set: u64) -> Result<u64> {
     invoke_ret1(tcb, INV_TCBSETFLAGS, &[clear, set], &[])
 }
+/// easyos extension: enable/disable syscall delegation on `tcb`
+/// (`TCB_FLAG_SYSCALL_DELEGATE`, see `abi::TCB_FLAG_SYSCALL_DELEGATE`).
+/// When enabled, every `syscall` instruction of that thread is delivered as a
+/// seL4 UnknownSyscall fault with the full register context; its fault reply
+/// writes the registers back and restarts the thread.
+pub unsafe fn tcb_set_syscall_delegate(tcb: CPtr, enable: bool) -> Result<u64> {
+    let f = crate::TCB_FLAG_SYSCALL_DELEGATE;
+    if enable { tcb_set_flags(tcb, 0, f) } else { tcb_set_flags(tcb, f, 0) }
+}
+/// easyos extension: arm a one-shot timer (`timeout_us`, 0 = cancel) on the
+/// Notification cap `ntfn`; the timer signals the notification with the cap's
+/// badge. Returns 0 on success or an seL4 error code.
+pub unsafe fn ntfn_set_timeout(ntfn: CPtr, timeout_us: u64) -> u64 {
+    let o = syscall_raw(crate::SYS_EXT_NTFN_TIMEOUT, ntfn, 0, [timeout_us, 0, 0, 0], 0, 0);
+    o.mr[0]
+}
 /// `TCB_SetTimeoutEndpoint`
 pub unsafe fn tcb_set_timeout_endpoint(tcb: CPtr, timeout_ep: CPtr) -> Result<()> {
     invoke(tcb, INV_TCBSETTIMEOUTENDPOINT, &[], &[timeout_ep])

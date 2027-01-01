@@ -352,6 +352,22 @@ pub const VPPIEVENT_IRQ: usize = 0;
 pub const TCB_FLAG_FPU_DISABLED: u64 = 0x1;
 pub const TCB_FLAG_MASK: u64 = TCB_FLAG_FPU_DISABLED;
 
+// ---- easyos extension ABI (not part of seL4; see src/extension/) ----------
+// All of these are compiled out under `--cfg easyos_strict_sel4`; downstream
+// lators (unixulator, darwulator, andrulator) use these constants/wrappers
+// instead of hard-coding the extension numbers.
+/// easyos extension TCB flag (TCB_SetFlags): every `syscall` instruction of
+/// the thread is delivered to its fault endpoint as a seL4 UnknownSyscall
+/// fault carrying the full register context (regs::SYSCALL_MSG_CTX), instead
+/// of being dispatched as a seL4 syscall. Outside seL4's TCB_FLAG_MASK.
+pub const TCB_FLAG_SYSCALL_DELEGATE: u64 = 1 << 16;
+/// easyos extension syscall (outside seL4's -1..-33 space): arm a one-shot
+/// timer on the Notification cap in the cap register after MR0 microseconds
+/// (0 cancels); the timer signals the notification with the cap's badge.
+pub const SYS_EXT_NTFN_TIMEOUT: i64 = -1000;
+/// Maximum simultaneously armed notification timers (kernel table cap).
+pub const MAX_EXT_TIMERS: usize = 256;
+
 // MCS scheduling-context limits (seL4 include/kernel/sporadic.h).
 /// Minimum budget in timer ticks (2 * WCET); one tick is the granularity here.
 pub const MIN_BUDGET_TICKS: u64 = 1;

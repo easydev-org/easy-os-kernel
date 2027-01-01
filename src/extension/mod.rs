@@ -219,7 +219,7 @@ pub mod x86_vcpu {
 pub mod syscall_delegate;
 #[cfg(easyos_strict_sel4)]
 pub mod syscall_delegate {
-    pub const TCB_FLAG_SYSCALL_DELEGATE: u64 = 1 << 16;
+    pub const TCB_FLAG_SYSCALL_DELEGATE: u64 = crate::abi::TCB_FLAG_SYSCALL_DELEGATE;
     #[inline] pub fn delegated(_tid: usize) -> bool { false }
     #[inline] pub fn deliver(_tid: usize, scno: u64) -> u64 { scno }
 }
@@ -237,8 +237,8 @@ pub mod fastpath_ext {
 pub mod timer_notify;
 #[cfg(easyos_strict_sel4)]
 pub mod timer_notify {
-    pub const SYS_EXT_NTFN_TIMEOUT: i64 = -1000;
-    pub const MAX_TIMERS: usize = 256;
+    pub const SYS_EXT_NTFN_TIMEOUT: i64 = crate::abi::SYS_EXT_NTFN_TIMEOUT;
+    pub const MAX_TIMERS: usize = crate::abi::MAX_EXT_TIMERS as usize;
     #[inline] pub fn arm(_ntfn_id: u64, _timeout_us: u64, _badge: u64) -> u64 { 3 }
     #[inline] pub fn fire_due(_now: u64) -> bool { false }
     #[inline] pub fn next_deadline() -> Option<u64> { None }
