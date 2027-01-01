@@ -123,6 +123,7 @@ unsafe fn sc6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
 }
 #[inline] unsafe fn sc3(n: u64, a: u64, b: u64, c: u64) -> i64 { sc6(n, a, b, c, 0, 0, 0) }
 #[inline] unsafe fn sc1(n: u64, a: u64) -> i64 { sc6(n, a, 0, 0, 0, 0, 0) }
+unsafe fn sc2(n: u64, a1: u64, a2: u64) -> i64 { sc6(n, a1, a2, 0, 0, 0, 0) }
 unsafe fn write_fd(fd: u64, buf: *const u8, len: u64) -> i64 { sc3(SYS_WRITE, fd, buf as u64, len) }
 unsafe fn read_fd(fd: u64, buf: *mut u8, len: u64) -> i64 { sc3(SYS_READ, fd, buf as u64, len) }
 
@@ -374,6 +375,10 @@ static mut REPLY_FD: [u64; 16] = [0; 16];
 static mut REPLY_NEXT: usize = 1;
 
 static mut NOTIF_BITS: [u64; 8] = [0; 8];
+/// easyos extension SYS_EXT_NTFN_TIMEOUT on base-linux: pending timer (us) and
+/// the badge the timer signal delivers (the arming cap's badge).
+static mut NOTIF_TIMEOUT_US: [u64; 8] = [0; 8];
+static mut NOTIF_TIMEOUT_BADGE: [u64; 8] = [0; 8];
 static mut NOTIF_NEXT: usize = 1;
 
 // Spawned/forked tasks: helper state for release/fork.
@@ -540,6 +545,24 @@ pub unsafe fn dispatch(
             let inti = if len > 2 { words[2] } else { mr[2] };
             put_msg(1, &[eip, ppc, inti, u64::MAX, u64::MAX], 0, 0)
         }
+        crate::SYS_EXT_NTFN_TIMEOUT => {
+            // easyos extension: arm a one-shot timer on a Notification cap.
+            // base-linux models it by sleeping in do_recv when the waiter
+            // blocks on that notification (host tests only).
+            match get_cap(cap) {
+                Some(o) if o.kind == K_NOTIF => {
+                    if o.rights & 1 == 0 { return err_out(SE_INVALID_CAPABILITY); }
+                    let idx = o.a as usize;
+                    if idx < 8 {
+                        NOTIF_TIMEOUT_US[idx] = mr[0];
+                        NOTIF_TIMEOUT_BADGE[idx] = if o.badge != 0 { o.badge } else { 1 };
+                    }
+                    ok_out()
+                }
+                Some(_) => err_out(SE_INVALID_CAPABILITY),
+                None => err_out(SE_INVALID_CAPABILITY),
+            }
+        }
         SYS_YIELD => {
             sc1(SYS_SCHED_YIELD, 0);
             SysOut { cap: 0, info: 0, mr: [0; 4] }
@@ -689,6 +712,18 @@ unsafe fn do_recv(cap: u64, reply_cap: u64, reply_obj: Option<Obj>, blocking: bo
     if o.kind == K_NOTIF {
         if o.rights & 2 == 0 { return err_out(SE_INVALID_CAPABILITY); }
         let idx = o.a as usize;
+        if idx < 8 && NOTIF_TIMEOUT_US[idx] != 0 {
+            // easyos extension timer: sleep the timeout, deliver the arming
+            // cap's badge (the kernel would signal the notification).
+            let us = NOTIF_TIMEOUT_US[idx];
+            NOTIF_TIMEOUT_US[idx] = 0;
+            let badge = NOTIF_TIMEOUT_BADGE[idx];
+            let ts = [ (us / 1_000_000) as i64, ((us % 1_000_000) * 1000) as i64 ];
+            let _ = sc2(SYS_NANOSLEEP, ts.as_ptr() as u64, 0);
+            let mut out = put_msg(0, &[], 0, badge);
+            out.cap = badge;
+            return out;
+        }
         if blocking {
             let mut v = [0u64; 1];
             let r = read_fd(o.b, v.as_mut_ptr() as *mut u8, 8);
