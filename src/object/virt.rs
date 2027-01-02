@@ -50,8 +50,11 @@ pub fn forget_pagetable_pages() {
 /// VSpace is being torn down and the page is about to be freed.
 pub fn forget_pagetable_page(pa: u64) {
     if pa == 0 || crate::pmm::ram_top() == 0 { return; }
-    if let Some((_, borrowed)) = crate::object::pagetable_lookup(pa) {
-        if borrowed { let _ = crate::object::pagetable_unregister(pa); }
+    // Callers (free_user_space walks) pass the page's physical address; the
+    // PageTable registry is keyed by the object id (kernel pointer).
+    let id = crate::arch::pa_to_va(pa);
+    if let Some((_, borrowed)) = crate::object::pagetable_lookup(id) {
+        if borrowed { let _ = crate::object::pagetable_unregister(id); }
     }
 }
 
@@ -95,6 +98,15 @@ pub fn pagetable_pa(id: u64) -> Option<u64> {
 pub fn pagetable_object_by_pa(pa: u64, level: u64) -> Option<u64> {
     if pa == 0 { return None; }
     let id = crate::arch::pa_to_va(pa);
+    if let Some((_, true)) = crate::object::pagetable_lookup(id) { return Some(id); }
+    create_pagetable_borrowed(id, level)
+}
+
+/// Borrow a page-table page identified by its kernel pointer (the value
+/// `pt_table_at` returns). seL4's lookupPTSlot returns the pte/table pointer
+/// directly; no paddr round-trip.
+pub fn pagetable_object_at(id: u64, level: u64) -> Option<u64> {
+    if id == 0 { return None; }
     if let Some((_, true)) = crate::object::pagetable_lookup(id) { return Some(id); }
     create_pagetable_borrowed(id, level)
 }

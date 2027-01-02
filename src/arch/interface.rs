@@ -434,8 +434,9 @@ pub fn read_space() -> u64 { Impl::read_space() }
 /// Load the kernel/idle address space root (used when no task is runnable).
 #[inline]
 pub fn load_kernel_cr3(root: u64) {
+    // `root` is the kernel VSpace root pointer (seL4 workspace root pptr).
     #[cfg(target_arch = "x86_64")]
-    unsafe { crate::arch::x86_64::paging::load_cr3_value(root); }
+    unsafe { crate::arch::x86_64::paging::load_cr3_value(crate::arch::x86_64::paging::cr3_value(root, 0)); }
     #[cfg(target_arch = "aarch64")]
     unsafe { crate::arch::aarch64::paging::load_cr3(root); }
     #[cfg(target_arch = "riscv64")]

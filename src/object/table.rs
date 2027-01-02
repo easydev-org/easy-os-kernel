@@ -399,11 +399,11 @@ pub fn pagetable_is_live(pa: u64) -> bool {
 }
 /// True when `pa` is a live PageTable object carved from untyped memory
 /// (so a VSpace teardown must not free the page to the PMM).
-pub fn pagetable_is_untyped_page_raw(pa: u64) -> bool {
-    if pa == 0 { return false; }
+pub fn pagetable_is_untyped_page_raw(id: u64) -> bool {
+    if id == 0 { return false; }
     let v = pagetables();
     for r in v.iter().rev() {
-        if r.pa == pa { return !r.borrowed && !r.freeable && !pmm::in_kernel_meta(pa); }
+        if r.pa == id { return !r.borrowed && !r.freeable && !pmm::in_kernel_meta(crate::arch::va_to_pa(id)); }
     }
     false
 }
@@ -420,13 +420,16 @@ pub fn pagetable_for_each(mut f: impl FnMut(u64, u64, bool)) {
 /// page for the root CNode/TCB/SC).
 #[inline]
 pub(crate) fn entry_from_untyped(e: &Entry) -> bool {
+    // `e.frame` is the object's kernel pointer (pptr); the kernel metadata
+    // pool is tracked in physical addresses, so convert at this boundary.
+    let pa = crate::arch::va_to_pa(e.frame);
     match e.ty {
         ObjType::Untyped => true,
-        ObjType::Frame => !pmm::in_kernel_meta(e.frame),
-        ObjType::PageTable => !pmm::in_kernel_meta(e.frame) && !pagetable_borrowed_id(e),
-        ObjType::CNode => e.frame != 0 && !pmm::in_kernel_meta(e.frame),
-        ObjType::Tcb => e.frame != 0 && !pmm::in_kernel_meta(e.frame),
-        ObjType::SchedContext => e.frame != 0 && !pmm::in_kernel_meta(e.frame),
+        ObjType::Frame => !pmm::in_kernel_meta(pa),
+        ObjType::PageTable => !pmm::in_kernel_meta(pa) && !pagetable_borrowed_id(e),
+        ObjType::CNode => e.frame != 0 && !pmm::in_kernel_meta(pa),
+        ObjType::Tcb => e.frame != 0 && !pmm::in_kernel_meta(pa),
+        ObjType::SchedContext => e.frame != 0 && !pmm::in_kernel_meta(pa),
         _ => e.frame != 0,
     }
 }
@@ -677,24 +680,29 @@ pub fn cnode_remove(id: u64) -> bool {
     false
 }
 
-/// All live CNode/TCB-embedded CTE arrays as `(base pptr, slot count)`, used
-/// by `cspace::cte_to_slot` to resolve an MDB token (seL4 CTE pointer) back to
-/// its (CNode, slot index).
-pub fn cnode_spans() -> alloc::vec::Vec<(u64, u32)> {
-    let mut out: alloc::vec::Vec<(u64, u32)> = alloc::vec::Vec::new();
+/// Resolve an MDB token (seL4 `CTE_REF` pointer: CNode base pptr + index*32)
+/// back to `(CNode object id, slot index)` by finding the live CTE table whose
+/// range contains it. Allocation-free (called on every MDB link walk); the
+/// flat scans only touch the live CNode/TCB-embedded tables (typically a few).
+#[inline]
+pub fn cte_token_to_slot(token: u64) -> Option<(u64, usize)> {
     for r in cnodes().iter() {
         if r.id != 0 && !r.table.is_null() {
-            let cap = unsafe { (*r.table).capacity() as u32 };
-            if cap > 0 { out.push((r.id, cap)); }
+            let cap = unsafe { (*r.table).capacity() as u64 };
+            if cap > 0 && token >= r.id && token < r.id + (cap << 5) {
+                return Some((r.id, ((token - r.id) >> 5) as usize));
+            }
         }
     }
     for &(b, ptr) in tcb_ctes().iter() {
         if b != 0 && !ptr.is_null() {
-            let cap = unsafe { (*ptr).capacity() as u32 };
-            if cap > 0 { out.push((b, cap)); }
+            let cap = unsafe { (*ptr).capacity() as u64 };
+            if cap > 0 && token >= b && token < b + (cap << 5) {
+                return Some((b, ((token - b) >> 5) as usize));
+            }
         }
     }
-    out
+    None
 }
 
 /// CNode capability table by object id (CNode id = CTE array base).
@@ -973,7 +981,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
             Some(ep)
         }
         ObjType::PageTable => {
-            let frame = crate::arch::pa_to_va(crate::pagetable::alloc_table_frame()?);
+            let frame = crate::pagetable::alloc_table_frame()?;
             if !pagetable_register(frame, 3, false, true) { pmm::free_frame(crate::arch::va_to_pa(frame)); return None; }
             Some(frame)
         }
@@ -1479,8 +1487,11 @@ impl UntypedPageIndex {
     pub fn build() -> UntypedPageIndex {
         let mut pages: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
         for r in pagetables().iter() {
-            if !r.borrowed && !r.freeable && !pmm::in_kernel_meta(r.pa) {
-                pages.push(r.pa);
+            // `r.pa` is the PageTable object id (kernel pointer); the index is
+            // compared against physical frame addresses by free_user_space.
+            let pa = crate::arch::va_to_pa(r.pa);
+            if !r.borrowed && !r.freeable && !pmm::in_kernel_meta(pa) {
+                pages.push(pa);
             }
         }
         pages.sort_unstable();

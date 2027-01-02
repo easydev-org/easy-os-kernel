@@ -691,7 +691,7 @@ pub fn grant_root_caps(t: usize) -> bool {
             }
         }
         for k in 0..nv {
-            if let Some(pid) = object::pagetable_object_by_pa(vas[k].0, vas[k].1) {
+            if let Some(pid) = object::pagetable_object_at(vas[k].0, vas[k].1) {
                 let cap = Cap::new(ObjKind::PageTable(pid), Rights::ALL, 0);
                 if crate::sched::give_cap_raw(t, img_slot, cap) { img_slot += 1; }
             }

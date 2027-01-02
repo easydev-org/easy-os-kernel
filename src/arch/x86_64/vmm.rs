@@ -1186,6 +1186,13 @@ pub fn get_eptp(id: u64) -> Option<u64> {
     }
 }
 
+/// Physical address of the EPT root currently installed as the vCPU's EPTP
+/// (seL4 `vcpu->last_ept_root`): EPTP bits 51:12 hold it, low bits are the
+/// walk length / memory type.
+pub fn eptp_root_pa(id: u64) -> Option<u64> {
+    get_eptp(id).map(|e| e & 0x000f_ffff_ffff_f000)
+}
+
 /// Bind a TCB object id to this vCPU (seL4 VCPU_SetTCB). 0 unbinds.
 pub fn set_tcb(id: u64, tcb_id: u64) -> bool {
     match vcpu(id) { Some(v) => { v.bound_tcb = tcb_id; true } None => false }

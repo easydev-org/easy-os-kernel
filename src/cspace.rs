@@ -384,13 +384,11 @@ pub fn slot_token(slot: SlotRef) -> u64 {
 #[inline]
 pub fn cte_to_slot(token: u64) -> SlotRef {
     if token < 0x1000_0000 { return SlotRef { cnode_id: 0, index: (token >> 5) as usize }; }
-    // Locate the CNode whose CTE array contains `token`.
-    for (id, cap) in crate::object::cnode_spans() {
-        if token >= id && token < id + ((cap as u64) << 5) {
-            return SlotRef { cnode_id: id, index: ((token - id) >> 5) as usize };
-        }
+    // Locate the CNode whose CTE array contains `token` (allocation-free).
+    match crate::object::cte_token_to_slot(token) {
+        Some((id, index)) => SlotRef { cnode_id: id, index },
+        None => SlotRef { cnode_id: 0, index: (token >> 5) as usize },
     }
-    SlotRef { cnode_id: 0, index: (token >> 5) as usize }
 }
 
 #[inline]

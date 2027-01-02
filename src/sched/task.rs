@@ -20,7 +20,7 @@ fn alloc_task_slot_locked() -> Option<usize> {
     for i in 1..task_count() {
         if task(i).state == ST_UNUSED { return Some(i); }
     }
-    let active = paging::read_cr3() & !0xfff;
+    let active = crate::arch::read_space() & !0xfff;
     for i in 1..task_count() {
         let t = task_mut(i);
         let reclaimable = t.state == ST_DEAD && t.cr3 != 0

@@ -1112,16 +1112,33 @@ pub fn asid_pool_find_free_slot() -> Option<u64> {
 /// the object id of the registered ASID pool (0 = none).
 static ASID_TABLE: crate::sync::SyncCell<[u64; 8]> = crate::sync::SyncCell::new([0; 8]);
 
-/// seL4 `asid_map_t`: entry = (type << 62) | (root & 0xffff_ffff_ffff), type
-/// 0 = none (free), 1 = VSpace, 2 = EPT; bit 61 marks an allocated slot
-/// (allocated before the caller installs the root via asid_map_set). The
-/// 512-entry array lives in the pool object's own untyped memory (see
-/// `asid_pool_array` in table.rs).
+/// seL4 x86_64 `asid_map_t` (`include/arch/x86/arch/64/mode/object/
+/// structures.bf`):
+///   tagged_union asid_map type { tag asid_map_none 0; tag asid_map_vspace 1;
+///                                tag asid_map_ept 2 }
+///   block asid_map_vspace { field_high vspace_root 48; padding 14; field type 2 }
+///   block asid_map_ept    { field_high ept_root    48; padding 14; field type 2 }
+/// i.e. words[0] = (root48 << 16) | type, where root48 is the low 48 bits of
+/// the kernel pointer (`field_high`, getter sign-extends bit 47). `type == 0`
+/// (`asid_map_none`) means the ASID slot is free — there is no separate
+/// occupied bit. The 512-entry array lives in the pool object's own untyped
+/// memory (seL4 `asid_pool_t::array`).
 pub const ASID_MAP_VSPACE: u8 = 1;
 pub const ASID_MAP_EPT: u8 = 2;
 pub const ASID_MAP_INVALID: u8 = 0;
-const ASID_MAP_OCCUPIED: u64 = 1 << 61;
-const ASID_MAP_TYPE_SHIFT: u32 = 62;
+const ASID_MAP_TYPE_MASK: u64 = 0x3;
+const ASID_MAP_ROOT_SHIFT: u32 = 16;
+
+#[inline]
+fn asid_map_pack(ty: u8, root: u64) -> u64 {
+    ((root & 0x0000_ffff_ffff_ffff) << ASID_MAP_ROOT_SHIFT) | (ty as u64 & ASID_MAP_TYPE_MASK)
+}
+#[inline]
+fn asid_map_root(v: u64) -> u64 {
+    // seL4 field_high(48) getter: sign-extend bit 47 back to 64 bits.
+    let r = (v >> ASID_MAP_ROOT_SHIFT) & 0x0000_ffff_ffff_ffff;
+    if r & (1 << 47) != 0 { r | 0xffff_0000_0000_0000 } else { r }
+}
 
 fn asid_pool_for_asid(asid: u64) -> Option<&'static mut [u64; crate::object::ASID_POOL_ENTRIES]> {
     let base_slot = (asid >> crate::abi::ASID_POOL_INDEX_BITS) as usize;
@@ -1139,9 +1156,7 @@ pub fn asid_map_set(asid: u64, ty: u8, root: u64) {
     if pool_id == 0 { return; }
     if let Some(arr) = crate::object::asid_pool_array_at(pool_id) {
         if slot < arr.len() {
-            arr[slot] = ASID_MAP_OCCUPIED
-                | ((ty as u64 & 0x3) << ASID_MAP_TYPE_SHIFT)
-                | (root & 0x0000_ffff_ffff_ffff);
+            arr[slot] = asid_map_pack(ty, root);
         }
     }
 }
@@ -1155,8 +1170,9 @@ pub fn asid_map_entry(asid: u64) -> (u8, u64) {
     let pool_id = asid_pool_at_base(asid >> crate::abi::ASID_POOL_INDEX_BITS);
     if pool_id == 0 { return (ASID_MAP_INVALID, 0); }
     let v = unsafe { core::ptr::read_volatile((pool_id as *const u64).add(slot)) };
-    if v & ASID_MAP_OCCUPIED == 0 { (ASID_MAP_INVALID, 0) }
-    else { (((v >> ASID_MAP_TYPE_SHIFT) & 0x3) as u8, v & 0x0000_ffff_ffff_ffff) }
+    let ty = (v & ASID_MAP_TYPE_MASK) as u8;
+    if ty == ASID_MAP_INVALID { (ASID_MAP_INVALID, 0) }
+    else { (ty, asid_map_root(v)) }
 }
 
 /// seL4 findMapForASID / asid_map_get_type.
@@ -1165,10 +1181,7 @@ pub fn asid_map_type(asid: u64) -> u8 {
     let pool_id = asid_pool_at_base(asid >> crate::abi::ASID_POOL_INDEX_BITS);
     if pool_id == 0 { return ASID_MAP_INVALID; }
     match crate::object::asid_pool_array_at(pool_id) {
-        Some(arr) if slot < arr.len() => {
-            let v = arr[slot];
-            if v & ASID_MAP_OCCUPIED == 0 { ASID_MAP_INVALID } else { ((v >> ASID_MAP_TYPE_SHIFT) & 0x3) as u8 }
-        }
+        Some(arr) if slot < arr.len() => (arr[slot] & ASID_MAP_TYPE_MASK) as u8,
         _ => ASID_MAP_INVALID,
     }
 }
@@ -1231,8 +1244,11 @@ pub fn asid_pool_alloc(pool_id: u64) -> Option<u64> {
     // ASID 0 is asidInvalid in seL4: skip bit 0 of the first pool.
     for bit in 0..crate::object::ASID_POOL_ENTRIES {
         if base + bit as u64 == 0 { continue; }
-        if arr[bit] == 0 {
-            arr[bit] = ASID_MAP_OCCUPIED; // placeholder: caller installs type/root
+        if arr[bit] & ASID_MAP_TYPE_MASK == 0 {
+            // Reserve the slot with type=1 (vspace) until the caller installs
+            // the real type/root via asid_map_set (seL4 performs the scan and
+            // the install in one invocation without a visible intermediate).
+            arr[bit] = ASID_MAP_VSPACE as u64;
             return Some(base + bit as u64);
         }
     }
@@ -1270,11 +1286,29 @@ pub fn asid_pool_free(asid: u64) {
     }
 }
 
+/// seL4 `deleteASID(asid, vspace)`: clear the slot only if it still maps
+/// `vspace` (type == asid_map_vspace and the stored root equals `vspace`).
+pub fn asid_pool_free_for(asid: u64, vspace: u64) {
+    if asid == 0 || vspace == 0 { return; }
+    let (ty, root) = asid_map_entry(asid);
+    if ty != ASID_MAP_VSPACE || root != vspace { return; }
+    let slot = (asid & ((1u64 << crate::abi::ASID_POOL_INDEX_BITS) - 1)) as usize;
+    if let Some(arr) = asid_pool_for_asid(asid) {
+        if slot < arr.len() { arr[slot] = 0; }
+    }
+}
+
 /// seL4 `deleteASID`: free the VSpace's ASID (if any) and clear the binding.
 pub fn vspace_free_asid(vs_id: u64) {
     if let Some(asid) = vspace_get_asid(vs_id) {
         if asid != 0 {
-            asid_pool_free(asid);
+            // seL4 deleteASID(asid, vspace): only clear the slot if it still
+            // maps this VSpace root (type == asid_map_vspace and root equal).
+            if let Some(root) = vspace_root(vs_id) {
+                asid_pool_free_for(asid, root);
+            } else {
+                asid_pool_free(asid);
+            }
             vspace_set_asid(vs_id, 0);
         }
     }
@@ -1428,9 +1462,11 @@ pub fn iospace_root(id: u64) -> Option<u64> {
     if crate::object::iospace_is_live(id) { Some(id) } else { None }
 }
 
-/// True when `pa` is the backing page of a live explicit EPT table object.
+/// True when `pa` (a physical page address derived from an EPT entry) is the
+/// backing page of a live explicit EPT table object. The EPT registry is keyed
+/// by the object id (kernel pointer), so convert here (seL4 paddr→pptr).
 pub fn ept_table_is_object(pa: u64) -> bool {
-    crate::object::ept_table_is_object_raw(pa)
+    crate::object::ept_table_is_object_raw(crate::arch::pa_to_va(pa))
 }
 
 pub fn ept_table_pa(id: u64) -> Option<u64> {

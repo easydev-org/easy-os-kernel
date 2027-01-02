@@ -123,7 +123,7 @@ pub fn destroy_leaf_final(id: u64) -> usize {
     // frames the kernel allocated itself). Guest frames live in an untyped.
     destroy_frame_final_locked(id);
     if let Some((_level, borrowed, freeable)) = crate::object::pagetable_unregister(id) {
-        if !borrowed && freeable { pmm::free_meta_or_frame(id); }
+        if !borrowed && freeable { pmm::free_meta_or_frame(crate::arch::va_to_pa(id)); }
         return 0;
     }
     // Non-leaf kinds keep the full teardown path.
@@ -160,7 +160,7 @@ fn destroy_frame_final_locked(id: u64) {
 pub fn destroy_pagetable_final(id: u64) -> usize {
     let _bkl = crate::sync::BKL.lock();
     if let Some((_level, borrowed, freeable)) = crate::object::pagetable_unregister(id) {
-        if !borrowed && freeable { pmm::free_meta_or_frame(id); }
+        if !borrowed && freeable { pmm::free_meta_or_frame(crate::arch::va_to_pa(id)); }
     }
     0
 }
@@ -215,7 +215,7 @@ pub fn destroy_by_kind(id: u64, kind: crate::cap::ObjKind) -> usize {
         ObjKind::PageTable(_) => {
             let _bkl = crate::sync::BKL.lock();
             if let Some((_level, borrowed, freeable)) = crate::object::pagetable_unregister(id) {
-                if !borrowed && freeable { pmm::free_meta_or_frame(id); }
+                if !borrowed && freeable { pmm::free_meta_or_frame(crate::arch::va_to_pa(id)); }
             }
             0
         }
@@ -365,7 +365,7 @@ fn destroy_registry(id: u64) -> usize {
         return 0;
     }
     if let Some((_level, borrowed, freeable)) = crate::object::pagetable_unregister(id) {
-        if !borrowed && freeable { pmm::free_meta_or_frame(id); }
+        if !borrowed && freeable { pmm::free_meta_or_frame(crate::arch::va_to_pa(id)); }
         return 0;
     }
     if crate::object::cnode_remove(id) {
@@ -404,7 +404,11 @@ fn destroy_registry(id: u64) -> usize {
         if kind == crate::object::EptKind::Pml4 {
             let ept_asid = crate::object::vspace::root_meta_get(id, crate::object::vspace::VS_META_ASID);
             if ept_asid != 0 {
-                crate::object::asid_pool_free(ept_asid);
+                // seL4 deleteASID(asid, vspace) requires matching root.
+                let (ty, root) = crate::object::asid_map_entry(ept_asid);
+                if ty == crate::object::ASID_MAP_EPT && root == id {
+                    crate::object::asid_pool_free(ept_asid);
+                }
                 crate::object::vspace::root_meta_set(id, crate::object::vspace::VS_META_ASID, 0);
             }
             crate::vmm::ept_destroy_children(id);
@@ -418,7 +422,7 @@ fn destroy_registry(id: u64) -> usize {
             for k in crate::object::live_entry_addrs() {
                 if (*objs())[k].live && (*objs())[k].ty == ObjType::Vcpu {
                     let h = (*objs())[k].frame;
-                    if h != 0 && crate::vmm::get_eptp(h) == Some(id) { crate::vmm::clear_eptp(h); }
+                    if h != 0 && crate::vmm::eptp_root_pa(h) == Some(crate::arch::va_to_pa(id)) { crate::vmm::clear_eptp(h); }
                 }
             }
         } else {
@@ -428,7 +432,7 @@ fn destroy_registry(id: u64) -> usize {
     }
     if let Some(freeable) = crate::object::asid_pool_unregister_obj(id) {
         crate::object::asid_pool_clear_slot(id);
-        if freeable { pmm::free_meta_or_frame(id); }
+        if freeable { pmm::free_meta_or_frame(crate::arch::va_to_pa(id)); }
         return 0;
     }
     // Unknown object id: nothing to do (seL4 finaliseCap on an untyped is a

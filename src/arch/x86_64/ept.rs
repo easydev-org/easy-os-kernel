@@ -46,9 +46,13 @@ pub fn invept(root: u64) {
     let cr4: u64;
     unsafe { core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nostack)) };
     if cr4 & (1 << 13) == 0 { return; }
+    // seL4 `invept(ept_pml4e_t *ept_pml4)`: the descriptor EPTP is the EPT
+    // root's PHYSICAL address (`pptr_to_paddr`), walk length 3 (4 levels),
+    // memory type 6 (WB). `root` is a kernel pointer (object pptr).
+    let root_pa = crate::arch::va_to_pa(root);
     #[repr(C, align(16))]
     struct InveptDesc { eptp: u64, reserved: u64 }
-    let d = InveptDesc { eptp: (root & 0x000f_ffff_ffff_f000) | (3 << 3) | 6, reserved: 0 };
+    let d = InveptDesc { eptp: (root_pa & 0x000f_ffff_ffff_f000) | (3 << 3) | 6, reserved: 0 };
     let _: u64;
     unsafe {
         core::arch::asm!(

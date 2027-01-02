@@ -1733,7 +1733,9 @@ pub fn shootdown_vspace_sync(root: u64, pcid: u16) {
         // currently loaded CR3 (the mutating ring-3 server runs in its own
         // VSpace). Without INVPCID all VSpaces share PCID 0, so flush the
         // current CR3 if it is the target.
-        let cur = crate::paging::read_cr3();
+        // read_cr3() is the hardware paddr; `root` is the VSpace root pptr
+        // (seL4 `pptr_to_paddr(vspace) != getCurrentUserVSpaceRoot()`).
+        let cur = crate::arch::pa_to_va(crate::paging::read_cr3());
         if pcid != 0 && crate::cpu::INVPCID_ENABLED.load(core::sync::atomic::Ordering::Relaxed) {
             unsafe { crate::paging::invalidate_pcid(pcid) };
         } else if cur == root & !0xfff {
@@ -2252,7 +2254,7 @@ pub fn reclaim_dead() {
     if DEAD_TASKS.load(Ordering::Relaxed) == 0 { return; }
     let cur_tid = cur();
     let active = if cur_tid != 0 && valid_tid(cur_tid) { task(cur_tid).cr3 & !0xfff }
-                 else { paging::read_cr3() & !0xfff };
+                 else { crate::arch::read_space() & !0xfff };
     let _l = crate::sync::SCHED.lock();
     let mut remaining = 0usize;
     for i in 1..task_count() {
@@ -2455,7 +2457,9 @@ static BOOT_CR3: AtomicU64 = AtomicU64::new(0);
 static YIELD_TO_PENDING: AtomicUsize = AtomicUsize::new(0);
 
 pub fn run() {
-    let boot_cr3 = paging::read_cr3();
+    // Idle root as a kernel pointer (seL4 workspace root), consistent with
+    // task.cr3 (pptr) and CORE.cr3_root (pptr).
+    let boot_cr3 = crate::arch::read_space();
     BOOT_CR3.store(boot_cr3, Ordering::Relaxed);
     init_domain_schedule();
     ipc::reset_eps();
@@ -2535,7 +2539,7 @@ pub fn task_run_info(tid: usize) -> (u64,u64,u64,u64) {
 }
 
 pub fn ap_sched_init(core: usize) {
-    let idle_cr3 = paging::read_cr3();
+    let idle_cr3 = crate::arch::read_space();
     unsafe {
         CORE[core & (MAX_CORES - 1)].cur_tid.store(0, Ordering::Relaxed);
         if BOOT_CR3.load(Ordering::Relaxed) == 0 { BOOT_CR3.store(idle_cr3, Ordering::Relaxed); }
