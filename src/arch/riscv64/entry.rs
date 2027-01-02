@@ -259,6 +259,7 @@ const MCAUSE_STI: u64 = 0x8000_0000_0000_0005;
 
 #[no_mangle]
 pub extern "C" fn trap_handler_rv(f: &mut TrapFrame) -> *mut TrapFrame {
+    crate::benchmark::entry_hook();
     let cause = f.mcause;
     if cause == crate::arch::riscv64::smp::MSI_CAUSE {
         // TLB shootdown IPI (CLINT MSIP): clear it and flush this hart's TLB.

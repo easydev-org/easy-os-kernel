@@ -232,6 +232,8 @@ pub fn reload() {
 /// the idle loop's timer) return normally to the interrupted kernel frame.
 #[no_mangle]
 pub extern "C" fn isr_dispatch(frame: *mut TrapFrame) {
+    // seL4 c_entry_hook (interrupt / exception entry).
+    crate::benchmark::entry_hook();
     let f = unsafe { &mut *frame };
     let from_user = (f.cs & 3) == 3;
     if from_user && f.vector == 0x80 {
@@ -487,17 +489,29 @@ fn fastpath_try_inline(tid: usize) -> bool {
     let scno = t.regs[crate::regs::SCNO_REG] as i64;
     let info = t.regs[crate::regs::MSGINFO_REG];
     let cptr = t.regs[crate::regs::CAP_REG];
+    // seL4 c_traps.c: record the entry word BEFORE calling the fastpath
+    // (a fastpath hit returns to user mode directly via fastpath_restore).
     if scno == crate::abi::SYS_CALL {
+        crate::benchmark::set_kernel_entry(crate::benchmark::syscall_entry_word(
+            (-scno) as u64, 0, true, crate::abi::mi_label(info)));
         crate::sched::fastpath_call(tid, cptr, info)
     } else if scno == crate::abi::SYS_REPLY_RECV {
+        crate::benchmark::set_kernel_entry(crate::benchmark::syscall_entry_word(
+            (-scno) as u64, 0, true, crate::abi::mi_label(info)));
         let reply_cptr = t.regs[crate::regs::REPLY_REG];
         crate::sched::fastpath_reply_recv(tid, cptr, info, reply_cptr)
     } else if scno == crate::abi::SYS_SEND {
+        crate::benchmark::set_kernel_entry(crate::benchmark::syscall_entry_word(
+            (-scno) as u64, 0, true, crate::abi::mi_label(info)));
         crate::sched::fastpath_signal(tid, cptr)
             || crate::sched::fastpath_send(tid, cptr, info)
     } else if scno == crate::abi::SYS_WAIT {
+        crate::benchmark::set_kernel_entry(crate::benchmark::syscall_entry_word(
+            (-scno) as u64, 0, true, crate::abi::mi_label(info)));
         crate::sched::fastpath_recv(tid, cptr, true, 0)
     } else if scno == crate::abi::SYS_YIELD {
+        crate::benchmark::set_kernel_entry(crate::benchmark::syscall_entry_word(
+            (-scno) as u64, 0, true, crate::abi::mi_label(info)));
         let core = crate::smp::this_cpu() & (crate::smp::MAX_CPUS - 1);
         crate::sched::fastpath_yield(tid, core)
     } else {
@@ -511,6 +525,8 @@ fn fastpath_try_inline(tid: usize) -> bool {
 /// is one straight-line code path (seL4 c_handle_syscall -> fastpath_*).
 #[no_mangle]
 pub extern "C" fn syscall_dispatch_entry() -> ! {
+    // seL4 c_entry_hook (CONFIG_BENCHMARK_TRACK_KERNEL_ENTRIES): entry timestamp.
+    crate::benchmark::entry_hook();
     let tid = crate::sched::cur_tid();
     if tid != 0 && crate::sched::valid_tid(tid) {
         // seL4 arch_c_entry_hook: capture user FS/GS base before any fastpath
@@ -529,6 +545,7 @@ pub extern "C" fn syscall_dispatch_entry() -> ! {
 }
 
 fn syscall(f: &mut TrapFrame) {
+    crate::benchmark::entry_hook();
     // seL4 syscall entry: the caller's register context is kept in the TCB so
     // the arch-neutral dispatcher can read/write it, then copied back into the
     // trap frame before returning to user mode.

@@ -883,6 +883,8 @@ fn return_to_user_core(core: usize) -> ! {
                             (((rip as i64) << 16) >> 16) as u64 == rip
                         }
                 };
+                // seL4 c_exit_hook (benchmark_track_exit) before returning.
+                crate::benchmark::exit_hook();
                 if sysret_ok {
                     unsafe { user::enter_user_frame_sysret(fptr, ksp) }
                 } else {
@@ -904,6 +906,7 @@ fn return_to_user_core(core: usize) -> ! {
                     crate::object::vspace_tlb_bitmap_set(cr3, core);
                 }
                 let fpu = if fpu_disabled { FpuArea::init_state() } else { let tcb = task_ref(tid).tcb_obj; if tcb != 0 { crate::object::tcb_fpu(tcb) } else { FpuArea::init_state() } };
+                crate::benchmark::exit_hook();
                 unsafe { user::enter_user_frame_fpu(cr3, task_ref(tid).regs.as_ptr(), fpu.0.as_ptr(), ksp) }
             }
             #[cfg(target_arch = "riscv64")]
@@ -918,6 +921,7 @@ fn return_to_user_core(core: usize) -> ! {
                     crate::object::vspace_tlb_bitmap_set(cr3, core);
                 }
                 let fpu = if fpu_disabled { FpuArea::init_state() } else { let tcb = task_ref(tid).tcb_obj; if tcb != 0 { crate::object::tcb_fpu(tcb) } else { FpuArea::init_state() } };
+                crate::benchmark::exit_hook();
                 unsafe { user::enter_user_frame_fpu(cr3, task_ref(tid).regs.as_ptr(), fpu.0.as_ptr(), ksp) }
             }
         }
@@ -1908,6 +1912,8 @@ pub(crate) fn fastpath_restore(next: usize) -> ! {
     }
     let ksp = if core == 0 { crate::gdt::kernel_stack_top() } else { crate::smp::ap_stack_top_pub(core) };
     let slot = crate::smp::gs_regs_addr(core);
+    // seL4 c_exit_hook (fastpath_call / reply_recv end at restore_user_context).
+    crate::benchmark::exit_hook();
     unsafe { user::fastpath_restore_sysret(fptr, ksp, slot) }
 }
 

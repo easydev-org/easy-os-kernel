@@ -635,3 +635,4 @@ pub(crate) fn fastpath_yield(tid: usize, core: usize) -> bool {
     // The thread stays current; nothing to charge (no SC).
     true
 }
+

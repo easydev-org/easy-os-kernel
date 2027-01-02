@@ -350,6 +350,7 @@ fn words_apply_arm(f: &mut TrapFrame, w: &[u64]) {
 /// shared syscall dispatcher. x8=num, x0..x4=args, result -> x0.
 #[no_mangle]
 pub extern "C" fn svc_handler(f: &mut TrapFrame) -> *mut TrapFrame {
+    crate::benchmark::entry_hook();
     // The lower-EL synchronous vector serves BOTH svc (EC=0x15) and user faults
     // (data abort EC=0x24/0x25, instruction abort 0x20/0x21, etc). Non-SVC = a fault:
     // delegate/kill the offending task (like x86's page-fault path) instead of
@@ -385,6 +386,7 @@ pub extern "C" fn svc_handler(f: &mut TrapFrame) -> *mut TrapFrame {
 /// now re-arm the timer and yield so user tasks make progress).
 #[no_mangle]
 pub extern "C" fn irq_handler_arm(f: &mut TrapFrame) -> *mut TrapFrame {
+    crate::benchmark::entry_hook();
     let from_user = (f.spsr & 0xf) == 0;
     if from_user {
         let w = trapwords_arm(f);

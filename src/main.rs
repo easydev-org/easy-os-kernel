@@ -32,6 +32,7 @@ pub(crate) use arch::aarch64::{boot, acpi, ioapic, cpu, paging, smp, gdt, idt, t
 pub(crate) use arch::riscv64::{boot, acpi, ioapic, cpu, paging, smp, gdt, idt, timer, serial, user, platform};
 #[cfg(target_arch = "riscv64")]
 pub(crate) use extension::riscv64::vmm;
+mod benchmark;
 mod boot_task;
 mod cpio_ro;
 mod cap;

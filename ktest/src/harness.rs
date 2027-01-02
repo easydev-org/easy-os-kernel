@@ -35,6 +35,11 @@ pub(crate) const SYS_DEBUG_DUMP_SCHEDULER: i64 = -13;
 pub(crate) const SYS_DEBUG_SNAPSHOT: i64 = -16;
 pub(crate) const SYS_DEBUG_NAME_THREAD: i64 = -17;
 pub(crate) const SYS_SET_TLS_BASE: i64 = -33;
+pub(crate) const SYS_BENCHMARK_FLUSH_CACHES: i64 = -21;
+pub(crate) const SYS_BENCHMARK_RESET_LOG: i64 = -22;
+pub(crate) const SYS_BENCHMARK_FINALIZE_LOG: i64 = -23;
+pub(crate) const SYS_BENCHMARK_SET_LOG_BUFFER: i64 = -24;
+pub(crate) const SYS_BENCHMARK_NULL_SYSCALL: i64 = -25;
 
 // ---- invocation labels (seL4 XML, MCS/SMP/VTX/IOMMU) ----
 pub(crate) const TCB_FLAG_FPU_DISABLED: u64 = 0x1;
@@ -808,7 +813,9 @@ pub(crate) unsafe fn cap_revoke(slot: u64) -> u64 {
 /// is returned by its cap slot.
 pub(crate) static mut THREAD_STACKS: [[u8; 8192]; 8] = [[0; 8192]; 8];
 pub(crate) static mut THREAD_STACK_NEXT: usize = 0;
-
+/// Frame cap currently mapped at each thread IPC-buffer VA (so a reused slot
+/// unmaps the previous mapping first: seL4 riscv Page_Map returns DeleteFirst
+/// if the VA is still mapped).
 pub(crate) unsafe fn new_thread(entry: u64) -> u64 {
     let ut = boot_untyped();
     let tcb = retype(ut, OT_TCB, 0, 1);
@@ -822,9 +829,19 @@ pub(crate) unsafe fn new_thread(entry: u64) -> u64 {
     // Each thread gets its own IPC buffer frame mapped at IPC_BUF_VA + idx*0x1000.
     let ipcbuf_frame = make_frame();
     if is_err(ipcbuf_frame) { return ipcbuf_frame; }
-    let buf_va = IPC_BUF_VA + ((idx as u64) + 1) * 0x1000;
+    let mut buf_va = IPC_BUF_VA + ((idx as u64) + 1) * 0x1000;
     SHARED_BUF[14] = buf_va;
-    let r = map_frame(SELF_VSPACE, ipcbuf_frame, buf_va, R_READWRITE, 0);
+    let mut r = map_frame(SELF_VSPACE, ipcbuf_frame, buf_va, R_READWRITE, 0);
+    if r == SE_DELETE_FIRST {
+        // A previous thread that owned this slot's IPC buffer was not
+        // finalised (its Frame cap was not deleted), so the VA is still
+        // mapped (seL4 riscv Page_Map rejects an already-mapped VA). Fall back
+        // to a fresh VA in a disjoint private window; tests that compute the
+        // thread IPC buffer VA themselves (ext.rs) use slots that are free on
+        // their first allocation and never take this path.
+        buf_va = IPC_BUF_VA + 0x0100_0000 + (idx as u64 + 1) * 0x1000;
+        r = map_frame(SELF_VSPACE, ipcbuf_frame, buf_va, R_READWRITE, 0);
+    }
     if is_err(r) { return r; }
     let r = invoke_caps(tcb, INV_TCBCONFIGURE,
         &[0, 0, buf_va], &[SELF_CNODE, SELF_VSPACE, ipcbuf_frame]);

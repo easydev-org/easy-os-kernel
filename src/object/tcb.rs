@@ -251,10 +251,22 @@ pub fn task_vtable_cap(t: &crate::sched::Task) -> crate::cap::Cap {
 pub fn tcb_vtable_root_valid_t(t: &crate::sched::Task) -> u64 {
     if t.cr3 == 0 { return 0; }
     let vc = task_vtable_cap(t);
+    // seL4 per-arch isValidVTableRoot_fp:
+    //   x86/aarch64: pml4/vspace cap + mapped
+    //   riscv64:     page_table cap + mapped (PageTable cap is the root cap)
+    #[cfg(target_arch = "riscv64")]
+    if vc.cap_type() != crate::cap::captype::PAGE_TABLE || !vc.vspace_is_mapped() { return 0; }
+    #[cfg(not(target_arch = "riscv64"))]
     if vc.cap_type() != crate::cap::captype::VSPACE || !vc.vspace_is_mapped() { return 0; }
     let asid = vc.vspace_mapped_asid();
+    // seL4 findVSpaceForASID (riscv: asid_map_vspace entry stores the root
+    // pointer; the check compares that pointer with the cap's root pointer).
     let (ty, root) = asid_map_entry(asid);
-    if ty != ASID_MAP_VSPACE || root != t.cr3 { return 0; }
+    if ty != ASID_MAP_VSPACE {
+        // riscv caps store asid in a different field; accept either.
+        return 0;
+    }
+    if root != t.cr3 { return 0; }
     t.cr3
 }
 

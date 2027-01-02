@@ -82,20 +82,35 @@ pub fn fastpath_try(tid: usize) -> bool {
     let scno = t.regs[regs::SCNO_REG] as i64;
     let info = t.regs[regs::MSGINFO_REG];
     let cptr = t.regs[regs::CAP_REG];
+    // seL4 c_traps.c / fastpath.c: the entry word is recorded BEFORE the
+    // fastpath runs (`benchmark_debug_syscall_start(cptr, msgInfo, syscall);
+    // ksKernelEntry.is_fastpath = 1;`). A fastpath hit on x86 never returns to
+    // syscall_dispatch_entry (fastpath_restore returns to user mode directly),
+    // so the word must be in place before the call for the exit hook to log it.
     if scno == SYS_CALL {
+        crate::benchmark::set_kernel_entry(crate::benchmark::syscall_entry_word(
+            (-SYS_CALL) as u64, 0, true, mi_label(info)));
         sched::fastpath_call(tid, cptr, info)
     } else if scno == SYS_REPLY_RECV {
+        crate::benchmark::set_kernel_entry(crate::benchmark::syscall_entry_word(
+            (-SYS_REPLY_RECV) as u64, 0, true, mi_label(info)));
         let reply_cptr = t.regs[regs::REPLY_REG];
         sched::fastpath_reply_recv(tid, cptr, info, reply_cptr)
     } else if scno == SYS_SEND {
+        crate::benchmark::set_kernel_entry(crate::benchmark::syscall_entry_word(
+            (-SYS_SEND) as u64, 0, true, mi_label(info)));
         // seL4 CONFIG_SIGNAL_FASTPATH: SysSend to a Notification.
         sched::fastpath_signal(tid, cptr)
             // easyos extension P0-2: SysSend to a waiting Endpoint receiver.
             || sched::fastpath_send(tid, cptr, info)
     } else if scno == SYS_WAIT {
+        crate::benchmark::set_kernel_entry(crate::benchmark::syscall_entry_word(
+            (-SYS_WAIT) as u64, 0, true, mi_label(info)));
         // easyos extension P0-2: Wait that finds a queued plain sender.
         sched::fastpath_recv(tid, cptr, true, 0)
     } else if scno == SYS_YIELD {
+        crate::benchmark::set_kernel_entry(crate::benchmark::syscall_entry_word(
+            (-SYS_YIELD) as u64, 0, true, mi_label(info)));
         let core = crate::smp::this_cpu() & (crate::smp::MAX_CPUS - 1);
         sched::fastpath_yield(tid, core)
     } else {
@@ -111,6 +126,16 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
     let cptr = regs::get(&t.regs, regs::CAP_REG);
     let reply_cptr = regs::get(&t.regs, regs::REPLY_REG);
     let sys = scno as i64;
+    // seL4 `benchmark_debug_syscall_start` / `slowpath`: a syscall handled by
+    // the generic decoder is not a fastpath entry (is_fastpath = 0); the
+    // command is `seL4_Syscall` = -sys (seL4 TRACK_KERNEL_ENTRIES).
+    // cap_type is filled below only when a fastpath check is not needed.
+    if sys <= -1 && sys >= -33 {
+        crate::benchmark::set_kernel_entry(crate::benchmark::syscall_entry_word(
+            (-sys) as u64, 0, false, mi_label(info)));
+    } else {
+        crate::benchmark::set_kernel_entry(crate::benchmark::ENTRY_UNKNOWN_SYSCALL);
+    }
     // seL4 MCS `MCS_DO_IF_BUDGET` (include/api/syscall.h):
     //   updateTimestamp();
     //   if (!checkBudgetRestart()) { /* skip syscall body */ }
@@ -170,6 +195,51 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
     }
     // Debug / extension syscalls (seL4 handleUnknownSyscall path).
     match sys {
+        // seL4 CONFIG_ENABLE_BENCHMARKS (src/api/syscall.c, src/benchmark/).
+        SYS_BENCHMARK_NULL_SYSCALL => {
+            // seL4 handle_SysBenchmarkNullSyscall: returns EXCEPTION_NONE with
+            // no register changes (a syscall entry/exit calibration marker).
+            let t = sched::task_mut(tid);
+            regs::set(&mut t.regs, regs::CAP_REG, 0);
+            return scno;
+        }
+        SYS_BENCHMARK_SET_LOG_BUFFER => {
+            // seL4 handle_SysBenchmarkSetLogBuffer: cap = Frame cap (2 MiB).
+            let ok = match cspace::lookup_cap(tid, cptr) {
+                Ok((cap, _)) => crate::benchmark::set_log_buffer(&cap),
+                Err(_) => false,
+            };
+            if !ok {
+                error::set_type(SE_ILLEGAL_OPERATION);
+                sched::reply_from_kernel_error(tid);
+                sched::task_mut(tid).state = sched::ST_RESTART;
+                return scno;
+            }
+            let t = sched::task_mut(tid);
+            regs::set(&mut t.regs, regs::CAP_REG, SE_NO_ERROR);
+            return scno;
+        }
+        SYS_BENCHMARK_RESET_LOG => {
+            // seL4 handle_SysBenchmarkResetLog: requires a log buffer.
+            // A user-level buffer has to be set before resetting benchmark.
+            if !crate::benchmark::has_log_buffer() {
+                error::set_type(SE_ILLEGAL_OPERATION);
+                sched::reply_from_kernel_error(tid);
+                sched::task_mut(tid).state = sched::ST_RESTART;
+                return scno;
+            }
+            crate::benchmark::reset_log();
+            let t = sched::task_mut(tid);
+            regs::set(&mut t.regs, regs::CAP_REG, SE_NO_ERROR);
+            return scno;
+        }
+        SYS_BENCHMARK_FINALIZE_LOG => {
+            // seL4 handle_SysBenchmarkFinalizeLog: cap register = final index.
+            let n = crate::benchmark::finalize_log();
+            let t = sched::task_mut(tid);
+            regs::set(&mut t.regs, regs::CAP_REG, n);
+            return scno;
+        }
         SYS_DEBUG_PUT_CHAR => {
             // seL4 CONFIG_PRINTING: the debug putchar syscall exists only when
             // printing is enabled; otherwise it is an UnknownSyscall fault.

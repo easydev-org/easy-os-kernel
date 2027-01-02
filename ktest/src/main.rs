@@ -47,6 +47,7 @@ unsafe fn main() -> ! {
     tests::audit::run();
     tests::audit::run_untyped_provenance();
     tests::audit::run_invariants();
+    tests::align::run();
     let failed = FAILED;
     if failed == 0 {
         put_str("KTEST_ALL_PASS\n");
