@@ -92,6 +92,87 @@ el1_entry:
     mov x0, #3
     msr cntkctl_el1, x0
     isb
+    // ---- high-half kernel mapping (seL4 aarch64 layout) ----
+    // Build an early TTBR1 root in .boot.data (physical addresses):
+    //   L0[511] -> L1
+    //   L1[0]   -> L2_dev : 512 x 2 MiB device blocks (0..1 GiB MMIO)
+    //   L1[1]   -> 1 GiB normal block at 0x4000_0000 (RAM)
+    //   L1[2..510] -> 1 GiB normal blocks
+    //   L1[511] -> L2_elf : 2 MiB normal blocks at KERNEL_ELF_BASE -> 0x4000_0000
+    // After the MMU is on, execution continues at the high-half VMA
+    // (KERNEL_ELF_BASE) and kmain_arm builds the final root in Rust.
+    adrp x2, __a64_boot_l0
+    add  x2, x2, :lo12:__a64_boot_l0
+    adrp x3, __a64_boot_l1
+    add  x3, x3, :lo12:__a64_boot_l1
+    adrp x4, __a64_boot_l2_elf
+    add  x4, x4, :lo12:__a64_boot_l2_elf
+    adrp x5, __a64_boot_l2_dev
+    add  x5, x5, :lo12:__a64_boot_l2_dev
+    // L0[0] = L1 (early low identity for the MMU-on instruction stream and
+    // the boot DTB/MMIO reads), L0[511] = L1 (high-half direct map).
+    orr x6, x3, #3
+    str x6, [x2, #0]
+    str x6, [x2, #(511*8)]
+    // L1[0] = L2_dev | table
+    orr x6, x5, #3
+    str x6, [x3, #0]
+    // L1[511] = L2_elf | table
+    orr x6, x4, #3
+    str x6, [x3, #(511*8)]
+    // L2_dev: 512 x 2 MiB device blocks (pa = i * 2 MiB)
+    movz x6, #0x0401
+    movk x6, #0x0040, lsl #48       // (1<<54) UXN | AF | device | valid
+    mov x7, #0                       // i
+    mov x8, #0                       // pa
+1:  orr x9, x8, x6
+    str x9, [x5, x7, lsl #3]
+    add x8, x8, #0x200000
+    add x7, x7, #1
+    cmp x7, #512
+    b.ne 1b
+    // L2_elf: 64 MiB (32 x 2 MiB) normal blocks: KERNEL_ELF_BASE -> 0x4000_0000
+    movz x6, #0x0705
+    movk x6, #0x0040, lsl #48       // (1<<54) UXN | AF | SH | normal | valid
+    mov x7, #0
+    mov x8, #0x40000000
+2:  orr x9, x8, x6
+    str x9, [x4, x7, lsl #3]
+    add x8, x8, #0x200000
+    add x7, x7, #1
+    cmp x7, #32
+    b.ne 2b
+    // L1[1..510] = 1 GiB normal blocks
+    mov x7, #1
+    mov x8, #0x40000000             // pa = 1 GiB
+    mov x12, #0x40000000
+3:  orr x9, x8, x6
+    str x9, [x3, x7, lsl #3]
+    add x8, x8, x12
+    add x7, x7, #1
+    cmp x7, #511
+    b.ne 3b
+    // TCR_EL1: T0SZ=16, T1SZ=16, 4K granule both, WB/ISH both, IPS=40-bit
+    ldr x0, =0x235103510
+    msr tcr_el1, x0
+    movz x0, #0x00ff
+    msr mair_el1, x0
+    msr ttbr1_el1, x2
+    msr ttbr0_el1, x2
+    dsb sy
+    isb
+    tlbi vmalle1
+    dsb sy
+    isb
+    // SCTLR_EL1: clear A/I/C, set M (MMU on)
+    mrs x0, sctlr_el1
+    bic x0, x0, #4
+    bic x0, x0, #0x1000
+    bic x0, x0, #2
+    orr x0, x0, #1
+    msr sctlr_el1, x0
+    isb
+    // Now high-half addresses are valid: install vectors, then jump high.
     ldr x1, =_vectors
     msr vbar_el1, x1
     // Under VHE (E2H=1, TGE=1) exceptions from EL0 are taken to EL2 using
@@ -104,26 +185,42 @@ el1_entry:
     msr vbar_el2, x1
 3:
     isb
-    cbnz x10, ap_entry_asm
+    cbnz x10, 4f
     ldr x1, =_stack_top
     mov sp, x1
-    bl kmain_arm
-1:  wfe
-    b 1b
-
-// Application-processor entry (EL1): per-core stack from AP_STACKS[core], then
-// the Rust per-core bring-up (MMU + GIC + timer + scheduler loop).
-ap_entry_asm:
+    ldr x16, =kmain_arm
+    blr x16
+    b 5f
+4:
     ldr x1, =AP_STACKS
     mov x2, #32768
     add x1, x1, x2
     mul x2, x10, x2
     add sp, x1, x2
     mov x0, x10
-    bl ap_entry_arm
-2:  wfe
-    b 2b
+    ldr x16, =ap_entry_arm
+    blr x16
+5:  wfe
+    b 5b
 
+    // Early boot page tables (physical addresses, in .boot.data).
+    .section .boot.data, "aw"
+    .balign 4096
+    .global __a64_boot_l0
+__a64_boot_l0: .space 4096
+    .balign 4096
+    .global __a64_boot_l1
+__a64_boot_l1: .space 4096
+    .balign 4096
+    .global __a64_boot_l2_elf
+__a64_boot_l2_elf: .space 4096
+    .balign 4096
+    .global __a64_boot_l2_dev
+__a64_boot_l2_dev: .space 4096
+
+    // Vectors + handlers live in the high-half image (.text), so they remain
+    // mapped via TTBR1 after TTBR0 is switched to a user VSpace.
+    .section .text.vectors, "ax"
     .balign 2048
 .global _vectors
 _vectors:
@@ -271,35 +368,32 @@ pub struct TrapFrame { pub x: [u64; 31], pub elr: u64, pub spsr: u64, pub sp_el0
 pub static KERNEL_ROOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 unsafe fn mmu_on() {
-    // mmu_on_t0sz16: 4-level page tables (L0-top) with T0SZ=16 (48-bit VA) so the
-    // user VA base 0x80_0000_0000 (512 GiB) is reachable AND the low identity map
-    // (kernel at 0x4000_0000, UART/GIC MMIO) still works. new_kernel_space builds
-    // L0[0]->L1 with 1 GiB blocks: L1[0]=0..1GiB device, L1[1]=1..2GiB normal (kernel).
+    // `_start` already built the kernel root and loaded it into TTBR1 (high
+    // half: PPTR_BASE direct map + KERNEL_ELF_BASE image) with the early low
+    // identity map in TTBR0. Keep TTBR1 as the permanent kernel root and give
+    // TTBR0 a fresh user root (the boot/root-task VSpace).
     let root = crate::arch::aarch64::paging::boot_root();
     KERNEL_ROOT.store(root, core::sync::atomic::Ordering::SeqCst);
     mmu_on_root(root);
 }
 
 unsafe fn mmu_on_root(root: u64) {
-    const MAIR: u64 = 0x00FF;
-    // T0SZ=16 -> 48-bit VA, 4 levels; IRGN0/ORGN0=WB, SH0=inner; IPS=40-bit.
-    const TCR: u64 = 16 | (1 << 8) | (1 << 10) | (3 << 12) | (2u64 << 32);
+    // TTBR1 = kernel root (shared by all cores), TTBR0 = fresh user root.
+    let user_root = crate::arch::aarch64::paging::new_kernel_space();
     core::arch::asm!(
-        "msr mair_el1, {m}", "msr tcr_el1, {t}", "msr ttbr0_el1, {l}",
+        "msr ttbr1_el1, {k}",
+        "msr ttbr0_el1, {u}",
         "dsb sy", "isb", "ic iallu", "tlbi vmalle1", "dsb sy", "isb",
         "mrs x0, sctlr_el1", "bic x0, x0, #4", "bic x0, x0, #0x1000", "bic x0, x0, #2",
-        // PAN (SCTLR_EL1.SPAN=0 + SCTLR_EL1.PAN=1 where FEAT_PAN is present):
-        // the kernel never dereferences user VAs directly (all user copies go
-        // through probe_user_paddr), so privileged loads/stores to EL0 pages
-        // must fault. Probe ID_AA64MMFR1_EL1.PAN[23:20] first so the write to
-        // the PAN bit is a no-op on CPUs without the feature.
+        // PAN (SCTLR_EL1.SPAN=0 + SCTLR_EL1.PAN=1 where FEAT_PAN is present).
         "mrs x1, id_aa64mmfr1_el1", "lsr x1, x1, #20", "and x1, x1, #0xf",
         "cbz x1, 1f",
         "bic x0, x0, #(1 << 23)", // SPAN=0: PAN applies at EL0 too
         "orr x0, x0, #(1 << 22)", // PAN=1
         "1:",
         "orr x0, x0, #1", "msr sctlr_el1, x0", "isb",
-        m = in(reg) MAIR, t = in(reg) TCR, l = in(reg) root,
+        k = in(reg) crate::arch::aarch64::paging::va_to_pa(root),
+        u = in(reg) crate::arch::aarch64::paging::va_to_pa(user_root),
     );
 }
 

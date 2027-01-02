@@ -15,7 +15,7 @@ case "$ARCH" in
   aarch64)
     rustc --edition 2021 --target aarch64-unknown-none \
       -C opt-level=2 -C panic=abort -C relocation-model=static \
-      -C link-arg=-Tsrc/arch/aarch64/link.ld -C link-arg=-nostdlib \
+      -C link-arg=-Tsrc/arch/aarch64/mini.ld -C link-arg=-nostdlib \
       -o "$OUT" src/arch/aarch64/main.rs
     ;;
   riscv64)

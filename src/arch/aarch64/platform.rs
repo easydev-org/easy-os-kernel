@@ -19,7 +19,7 @@ pub fn init(dtb: Option<&[u8]>) -> bool {
     }
     false
 }
-pub fn set_dtb(addr: usize) { unsafe { *DTB.get() = addr; } scan_virtio(); }
+pub fn set_dtb(addr: usize) { unsafe { *DTB.get() = crate::arch::aarch64::paging::pa_to_va(addr as u64) as usize; } scan_virtio(); }
 pub fn slot_count() -> usize { unsafe { *NSLOTS.get() } }
 
 /// The harness pins the virt DTB at 0x4800_0000; walk it for virtio,mmio nodes.
@@ -85,11 +85,13 @@ pub fn slot_irq(i: u64) -> Option<u32> {
 pub fn dtb_info() -> Option<(u64, u64)> {
     unsafe {
         let dtb = *DTB.get();
+        // DTB is stored as a kernel pointer (pa_to_va); report the physical address.
+        let dtb_pa = if (dtb as u64) >= crate::arch::aarch64::paging::PPTR_BASE { crate::arch::aarch64::paging::va_to_pa(dtb as u64) } else { dtb as u64 };
         if dtb == 0 { return None; }
         let be32 = |p: *const u8| u32::from_be_bytes([*p, *p.add(1), *p.add(2), *p.add(3)]);
         if be32(dtb as *const u8) != 0xd00d_feed { return None; }
         let total = be32((dtb as *const u8).add(4)) as u64;
-        Some((dtb as u64, total))
+        Some((dtb_pa, total))
     }
 }
 

@@ -820,13 +820,13 @@ impl Cap {
         #[cfg(target_arch = "x86_64")]
         { Cap::pack(captype::VCPU, 0, id) }
         #[cfg(target_arch = "aarch64")]
-        { Cap::pack(captype::VCPU, (id & 0x0000_ffff_ffff_ffff) << 11, 0) }
+        { Cap::pack(captype::VCPU, pptr_encode(id) << 11, 0) }
         #[cfg(target_arch = "riscv64")]
         { Cap::pack(captype::VCPU, 0, id) }
     }
     #[inline] pub fn vcpu_ptr(&self) -> u64 {
         #[cfg(target_arch = "x86_64")] { self.words[1] }
-        #[cfg(target_arch = "aarch64")] { (self.words[0] >> 11) & 0x0000_ffff_ffff_ffff }
+        #[cfg(target_arch = "aarch64")] { pptr_decode((self.words[0] >> 11) & 0x0000_ffff_ffff_ffff) }
         #[cfg(target_arch = "riscv64")] { self.words[1] }
     }
 

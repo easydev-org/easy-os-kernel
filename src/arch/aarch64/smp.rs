@@ -52,7 +52,7 @@ pub fn send_resched_ipi(core: usize) {
             let val: u64 = (target as u64) | ((RESCHED_SGI as u64) << 24);
             core::arch::asm!("msr icc_sgi0r_el1, {}", in(reg) val, options(nomem, nostack));
         } else {
-            core::ptr::write_volatile((0x0800_0000usize + 0xF00) as *mut u32, target << 16 | RESCHED_SGI);
+            core::ptr::write_volatile((crate::arch::aarch64::paging::pa_to_va(0x0800_0000 + 0xF00) as usize) as *mut u32, target << 16 | RESCHED_SGI);
         }
         core::arch::asm!("dsb sy", options(nomem, nostack));
     }
@@ -69,7 +69,7 @@ pub fn send_sgi(target: usize, irq: u32) {
             let val: u64 = (target_mask as u64) | ((irq as u64) << 24);
             core::arch::asm!("msr icc_sgi0r_el1, {}", in(reg) val, options(nomem, nostack));
         } else {
-            core::ptr::write_volatile((0x0800_0000usize + 0xF00) as *mut u32,
+            core::ptr::write_volatile((crate::arch::aarch64::paging::pa_to_va(0x0800_0000 + 0xF00) as usize) as *mut u32,
                 target_mask << 16 | (irq & 0xf));
         }
         core::arch::asm!("dsb sy", options(nomem, nostack));
@@ -100,7 +100,7 @@ pub fn send_tlb_shootdown(core: usize) {
             let val: u64 = (target as u64) | ((TLB_SHOOTDOWN_SGI as u64) << 24);
             core::arch::asm!("msr icc_sgi0r_el1, {}", in(reg) val, options(nomem, nostack));
         } else {
-            core::ptr::write_volatile((0x0800_0000usize + 0xF00) as *mut u32, target << 16 | TLB_SHOOTDOWN_SGI);
+            core::ptr::write_volatile((crate::arch::aarch64::paging::pa_to_va(0x0800_0000 + 0xF00) as usize) as *mut u32, target << 16 | TLB_SHOOTDOWN_SGI);
         }
         core::arch::asm!("dsb sy", options(nomem, nostack));
     }

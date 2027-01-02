@@ -142,9 +142,9 @@ pub fn build_from_segments(segs: &[crate::sched::Seg], _stack_top: u64) -> Optio
     let span = end - base;
     let frames = ((span + pg::PAGE - 1) / pg::PAGE) as usize;
     let phys = crate::pmm::alloc_contiguous(frames)?;
-    unsafe { core::ptr::write_bytes(phys as *mut u8, 0, frames * pg::PAGE as usize) };
+    unsafe { core::ptr::write_bytes(pg::pa_to_va(phys) as *mut u8, 0, frames * pg::PAGE as usize) };
     for s in segs {
-        let dst = (phys + (s.vaddr - base)) as *mut u8;
+        let dst = (pg::pa_to_va(phys) + (s.vaddr - base)) as *mut u8;
         if s.filesz > 0 {
             unsafe { core::ptr::copy_nonoverlapping(s.src as *const u8, dst, s.filesz as usize) };
         }

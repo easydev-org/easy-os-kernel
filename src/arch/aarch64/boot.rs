@@ -10,12 +10,13 @@
 
 // DTB pinned by the harness.
 pub const DTB_ADDR: usize = 0x4800_0000;
+#[inline(always)] fn dtb_va() -> usize { crate::arch::aarch64::paging::pa_to_va(DTB_ADDR as u64) as usize }
 
 fn be32(p: *const u8) -> u32 { unsafe { u32::from_be_bytes([*p,*p.add(1),*p.add(2),*p.add(3)]) } }
 
 /// Walk the DTB `/memory` node reg entries calling f(addr,size) for each RAM range.
 pub fn for_each_ram<F: FnMut(u64, u64)>(_start_info: u64, mut f: F) -> usize {
-    let dtb = DTB_ADDR;
+    let dtb = dtb_va();
     unsafe {
         let base = dtb as *const u8;
         if be32(base) != 0xd00d_feed { return 0; }
@@ -62,7 +63,7 @@ pub fn for_each_ram<F: FnMut(u64, u64)>(_start_info: u64, mut f: F) -> usize {
 
 /// Boot cmdline from the DTB `/chosen/bootargs` property (empty if absent).
 pub fn cmdline(_si: u64) -> &'static [u8] {
-    let dtb = DTB_ADDR;
+    let dtb = dtb_va();
     unsafe {
         let base = dtb as *const u8;
         if be32(base) != 0xd00d_feed { return &[]; }
@@ -109,7 +110,7 @@ pub fn module(_si: u64, i: usize) -> Option<(u64, u64)> {
 /// Walk the DTB and find the /chosen node's linux,initrd-start/end (or
 /// linux,initrd-start/end under /chosen). Returns (start, end) physical range.
 pub fn chosen_initrd() -> Option<(u64, u64)> {
-    let dtb = DTB_ADDR;
+    let dtb = dtb_va();
     unsafe {
         let base = dtb as *const u8;
         if be32(base) != 0xd00d_feed { return None; }

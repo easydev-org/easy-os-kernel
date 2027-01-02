@@ -1,11 +1,14 @@
 //! aarch64 PL011 serial — same API as x86 serial.rs so shared core code works.
 
-const UART0: usize = 0x0900_0000;
+const UART0_PA: usize = 0x0900_0000;
+
+#[inline(always)]
+fn uart0() -> usize { crate::arch::aarch64::paging::pa_to_va(UART0_PA as u64) as usize }
 
 unsafe fn putc_raw(c: u8) {
-    let fr = (UART0 + 0x18) as *const u32;
+    let fr = (uart0() + 0x18) as *const u32;
     while (core::ptr::read_volatile(fr) & (1 << 5)) != 0 {}
-    core::ptr::write_volatile(UART0 as *mut u32, c as u32);
+    core::ptr::write_volatile(uart0() as *mut u32, c as u32);
 }
 
 pub fn init() {}

@@ -178,6 +178,8 @@ pub fn destroy(id: u64) -> bool {
 /// Resolve a VCPU handle (the untyped object base physical address) to its
 /// in-object `Vcpu` state struct. Returns None if not a live VCPU object.
 fn vcpu(id: u64) -> Option<&'static mut Vcpu> {
+    // `id` is the VCPU object's kernel pointer (pptr); the object page is
+    // 4 KiB aligned and directly mapped in the high half.
     if id < VCPU_OBJECT_BYTES || id & (VCPU_OBJECT_BYTES - 1) != 0 { return None; }
     let p = id as *mut Vcpu;
     unsafe {
@@ -259,8 +261,8 @@ pub fn vgic_maintenance_idx() -> (u64, bool) {
         eisr = ich_read_eisr();
     } else {
         eisr = unsafe {
-            core::ptr::read_volatile((GICH + 0x020) as *const u32) as u64
-                | (core::ptr::read_volatile((GICH + 0x024) as *const u32) as u64) << 32
+            core::ptr::read_volatile((gich() + 0x020) as *const u32) as u64
+                | (core::ptr::read_volatile((gich() + 0x024) as *const u32) as u64) << 32
         };
     }
     for i in 0..VCPU_NUM_LR {
@@ -273,7 +275,7 @@ pub fn vgic_maintenance_idx() -> (u64, bool) {
                 ich_write_lr(i, lr2);
                 if let Some(v) = vcpu_from_cur() { v.lr[i] = lr2; }
             } else {
-                let lr_off = GICH + 0x100 + i * 4;
+                let lr_off = gich() + 0x100 + i * 4;
                 let lr = unsafe { core::ptr::read_volatile(lr_off as *const u32) };
                 let lr2 = lr & !(1u32 << 19);
                 unsafe { core::ptr::write_volatile(lr_off as *mut u32, lr2); }
@@ -608,13 +610,15 @@ fn save_guest_el1(v: &mut Vcpu) {
 
 // ---- vGIC virtual CPU interface save/restore (GICv2 GICH/GICV, GICv3 ICH_*) ----
 // qemu-arm-virt (GICv2) maps GICV at 0x0804_0000 and GICH at 0x0803_0000.
-const GICH: usize = 0x0803_0000;
-const GICV: usize = 0x0804_0000;
+const GICH_PA: usize = 0x0803_0000;
+const GICV_PA: usize = 0x0804_0000;
+#[inline(always)] fn gich() -> usize { crate::arch::aarch64::paging::pa_to_va(GICH_PA as u64) as usize }
+#[inline(always)] fn gicv() -> usize { crate::arch::aarch64::paging::pa_to_va(GICV_PA as u64) as usize }
 fn gic_virt_present() -> bool {
     if crate::arch::aarch64::timer::gic_v3() { return true; }
     // GICH_HCR at offset 0; a zero VTR means no virtual interface.
-    unsafe { core::ptr::read_volatile((GICH + 0x000) as *const u32) != 0
-        || core::ptr::read_volatile((GICH + 0x004) as *const u32) != 0 }
+    unsafe { core::ptr::read_volatile((gich() + 0x000) as *const u32) != 0
+        || core::ptr::read_volatile((gich() + 0x004) as *const u32) != 0 }
 }
 
 // GICv3 virtual CPU interface (system registers, seL4 gic_v3.h):
@@ -709,9 +713,9 @@ fn vgic_save_host(v: &mut Vcpu) {
         return;
     }
     unsafe {
-        v.vgic_hcr = core::ptr::read_volatile((GICH + 0x000) as *const u32) as u64;
-        v.vgic_vmcr = core::ptr::read_volatile((GICV + 0x008) as *const u32) as u64;
-        v.vgic_apr = core::ptr::read_volatile((GICV + 0x070) as *const u32) as u64;
+        v.vgic_hcr = core::ptr::read_volatile((gich() + 0x000) as *const u32) as u64;
+        v.vgic_vmcr = core::ptr::read_volatile((gicv() + 0x008) as *const u32) as u64;
+        v.vgic_apr = core::ptr::read_volatile((gicv() + 0x070) as *const u32) as u64;
     }
 }
 fn vgic_restore_host(v: &Vcpu) {
@@ -723,10 +727,10 @@ fn vgic_restore_host(v: &Vcpu) {
         return;
     }
     unsafe {
-        core::ptr::write_volatile((GICH + 0x000) as *mut u32, v.vgic_hcr as u32);
-        core::ptr::write_volatile((GICH + 0x004) as *mut u32, 0); // VTR stays ROS
-        core::ptr::write_volatile((GICV + 0x008) as *mut u32, v.vgic_vmcr as u32);
-        core::ptr::write_volatile((GICV + 0x070) as *mut u32, v.vgic_apr as u32);
+        core::ptr::write_volatile((gich() + 0x000) as *mut u32, v.vgic_hcr as u32);
+        core::ptr::write_volatile((gich() + 0x004) as *mut u32, 0); // VTR stays ROS
+        core::ptr::write_volatile((gicv() + 0x008) as *mut u32, v.vgic_vmcr as u32);
+        core::ptr::write_volatile((gicv() + 0x070) as *mut u32, v.vgic_apr as u32);
     }
 }
 fn vgic_restore_guest(v: &Vcpu) {
@@ -742,14 +746,14 @@ fn vgic_restore_guest(v: &Vcpu) {
     }
     unsafe {
         // List registers: low 32 bits at GICH_LR0..n (stride 4), high bits at
-        // GICH_APR? GICv2 GICH LR stride is 4 bytes for 32-bit, 8 for 64-bit
+        // GICH_APR? GICv2 gich() LR stride is 4 bytes for 32-bit, 8 for 64-bit
         // LR without GICH_VTR.LRStride. Use 4-byte stride (GICv2).
         for i in 0..VCPU_NUM_LR {
-            core::ptr::write_volatile((GICH + 0x100 + i * 4) as *mut u32, v.lr[i] as u32);
+            core::ptr::write_volatile((gich() + 0x100 + i * 4) as *mut u32, v.lr[i] as u32);
         }
-        core::ptr::write_volatile((GICV + 0x008) as *mut u32, v.vgic_vmcr as u32);
-        core::ptr::write_volatile((GICV + 0x070) as *mut u32, v.vgic_apr as u32);
-        core::ptr::write_volatile((GICH + 0x000) as *mut u32, v.vgic_hcr as u32);
+        core::ptr::write_volatile((gicv() + 0x008) as *mut u32, v.vgic_vmcr as u32);
+        core::ptr::write_volatile((gicv() + 0x070) as *mut u32, v.vgic_apr as u32);
+        core::ptr::write_volatile((gich() + 0x000) as *mut u32, v.vgic_hcr as u32);
     }
 }
 fn vgic_save_guest(v: &mut Vcpu) {
@@ -763,7 +767,7 @@ fn vgic_save_guest(v: &mut Vcpu) {
     }
     unsafe {
         for i in 0..VCPU_NUM_LR {
-            let lo = core::ptr::read_volatile((GICH + 0x100 + i * 4) as *const u32) as u64;
+            let lo = core::ptr::read_volatile((gich() + 0x100 + i * 4) as *const u32) as u64;
             v.lr[i] = lo;
         }
     }

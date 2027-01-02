@@ -53,7 +53,7 @@ fn stream_table() -> Option<u64> {
         let cur = *STREAM_TABLE.get();
         if cur != 0 { return Some(cur); }
         let f = crate::pmm::alloc_meta_frame().or_else(crate::pmm::alloc_frame)?;
-        core::ptr::write_bytes(f as *mut u8, 0, crate::pmm::FRAME_SIZE);
+        core::ptr::write_bytes(crate::arch::aarch64::paging::pa_to_va(f) as *mut u8, 0, crate::pmm::FRAME_SIZE);
         *STREAM_TABLE.get() = f;
         Some(f)
     }
@@ -123,7 +123,7 @@ pub fn attach_device(s2_root: u64, sid: u16) -> bool {
     let ste_tbl = match stream_table() { Some(t) => t, None => return false };
     let vmid = unsafe { (*DOMAINS.get())[i].vmid };
     unsafe {
-        let ste = (ste_tbl as *mut u64).add((sid as usize) * 4);
+        let ste = (crate::arch::aarch64::paging::pa_to_va(ste_tbl) as *mut u64).add((sid as usize) * 4);
         // ARM SMMUv3 STE layout (IHI 0070 table 5-54, Linux arm-smmu-v3.h):
         //   word 0: V(bit0) | CFG[3:1] = 6 (S2 translation) | S1FMT[5:4] = 0
         //   word 1: S1DSS[1:0] = 0 (terminate; no stage-1) | SHCFG incoming
@@ -174,7 +174,7 @@ pub fn context_entry(s2_root: u64, sid: u16) -> Option<(bool, u64, u64)> {
     let _i = dom_index(s2_root)?;
     let ste_tbl = stream_table()?;
     unsafe {
-        let ste = (ste_tbl as *const u64).add((sid as usize) * 4);
+        let ste = (crate::arch::aarch64::paging::pa_to_va(ste_tbl) as *const u64).add((sid as usize) * 4);
         let w0 = core::ptr::read_volatile(ste);
         let w2 = core::ptr::read_volatile(ste.add(2));
         let w3 = core::ptr::read_volatile(ste.add(3));
@@ -202,7 +202,7 @@ static EVTQ_BASE: crate::sync::SyncCell<u64> = crate::sync::SyncCell::new(0);
 
 fn alloc_queue() -> Option<u64> {
     let f = crate::pmm::alloc_meta_frame().or_else(crate::pmm::alloc_frame)?;
-    unsafe { core::ptr::write_bytes(f as *mut u8, 0, crate::pmm::FRAME_SIZE) };
+    unsafe { core::ptr::write_bytes(crate::arch::aarch64::paging::pa_to_va(f) as *mut u8, 0, crate::pmm::FRAME_SIZE) };
     Some(f)
 }
 
@@ -261,8 +261,8 @@ fn cmdq_issue(base: u64, cmds: &[[u64; 2]]) -> bool {
     let cr3 = crate::paging::read_cr3();
     if cr3 != 0 { crate::paging::map_mmio(cr3, base); }
     unsafe {
-        let prod_reg = (base + 0x98) as *mut u32;
-        let cons_reg = (base + 0x9c) as *const u32;
+        let prod_reg = crate::arch::aarch64::paging::pa_to_va(base + 0x98) as *mut u32;
+        let cons_reg = crate::arch::aarch64::paging::pa_to_va(base + 0x9c) as *const u32;
         let mut prod = core::ptr::read_volatile(prod_reg);
         let mut cons = core::ptr::read_volatile(cons_reg);
         if prod & 0x8000_0000 != 0 { prod &= 0x7fff_ffff; }
@@ -276,14 +276,14 @@ fn cmdq_issue(base: u64, cmds: &[[u64; 2]]) -> bool {
         let total = cmds.len() as u32 + 1;
         for c in cmds.iter() {
             let slot = ((p + n) & q_mask) as usize;
-            let dst = (cq as *mut u64).add(slot * CMDQ_ENT_DWORDS);
+            let dst = (crate::arch::aarch64::paging::pa_to_va(cq) as *mut u64).add(slot * CMDQ_ENT_DWORDS);
             core::ptr::write_volatile(dst, c[0]);
             core::ptr::write_volatile(dst.add(1), c[1]);
             n += 1;
         }
         let sync = cmd_sync();
         let slot = ((p + n) & q_mask) as usize;
-        let dst = (cq as *mut u64).add(slot * CMDQ_ENT_DWORDS);
+        let dst = (crate::arch::aarch64::paging::pa_to_va(cq) as *mut u64).add(slot * CMDQ_ENT_DWORDS);
         core::ptr::write_volatile(dst, sync[0]);
         core::ptr::write_volatile(dst.add(1), sync[1]);
         n += 1;
@@ -324,14 +324,14 @@ pub fn evtq_drain(base: u64, first: Option<&mut (u8, u32, u64)>) -> usize {
     let cr3 = crate::paging::read_cr3();
     if cr3 != 0 { crate::paging::map_mmio(cr3, base); }
     unsafe {
-        let cons_reg = (base + 0xac) as *mut u32;
+        let cons_reg = crate::arch::aarch64::paging::pa_to_va(base + 0xac) as *mut u32;
         let mut cons = core::ptr::read_volatile(cons_reg) & 0x7fff_ffff;
         let q_mask = (1u32 << EVTQ_LOG2SIZE) - 1;
         let mut n = 0usize;
         let mut first_slot: Option<(u8, u32, u64)> = None;
         loop {
             let slot = (cons & q_mask) as usize;
-            let src = (eq as *const u64).add(slot * EVTQ_ENT_DWORDS);
+            let src = (crate::arch::aarch64::paging::pa_to_va(eq) as *const u64).add(slot * EVTQ_ENT_DWORDS);
             let w0 = core::ptr::read_volatile(src);
             // EVTQ_0: ID[7:0], SID[63:32]; EVTQ_1: event-specific low bits.
             let id = (w0 & 0xff) as u8;
@@ -391,10 +391,10 @@ const STRTAB_LOG2SIZE: u32 = 6;
 fn program_smmu(base: u64, ste_tbl: u64) -> bool {
     if base == 0 || ste_tbl == 0 { return false; }
     unsafe {
-        let cr0 = (base + SMMU_CR0) as *mut u32;
-        let cr0ack = (base + SMMU_CR0ACK) as *const u32;
-        let strtab = (base + SMMU_STRTAB_BASE) as *mut u64;
-        let cfg = (base + SMMU_STRTAB_BASE_CFG) as *mut u32;
+        let cr0 = crate::arch::aarch64::paging::pa_to_va(base + SMMU_CR0) as *mut u32;
+        let cr0ack = crate::arch::aarch64::paging::pa_to_va(base + SMMU_CR0ACK) as *const u32;
+        let strtab = crate::arch::aarch64::paging::pa_to_va(base + SMMU_STRTAB_BASE) as *mut u64;
+        let cfg = crate::arch::aarch64::paging::pa_to_va(base + SMMU_STRTAB_BASE_CFG) as *mut u32;
         core::ptr::write_volatile(cr0, 0);
         // STRTAB_BASE_ADDR_MASK = bits 51:6; STE table is 4 KiB aligned.
         core::ptr::write_volatile(strtab, ste_tbl & 0x000f_ffff_ffff_ffc0);
@@ -403,13 +403,13 @@ fn program_smmu(base: u64, ste_tbl: u64) -> bool {
         // with SMMUEN (the model requires the queues before CMDQEN/EVTQEN).
         let mut want = SMMU_CR0_SMMUEN;
         if let Some((cq, eq)) = ensure_queues() {
-            core::ptr::write_volatile((base + 0x90) as *mut u64, q_base(cq, CMDQ_LOG2SIZE));
-            core::ptr::write_volatile((base + 0xa0) as *mut u64, q_base(eq, EVTQ_LOG2SIZE));
+            core::ptr::write_volatile(crate::arch::aarch64::paging::pa_to_va(base + 0x90) as *mut u64, q_base(cq, CMDQ_LOG2SIZE));
+            core::ptr::write_volatile(crate::arch::aarch64::paging::pa_to_va(base + 0xa0) as *mut u64, q_base(eq, EVTQ_LOG2SIZE));
             // Producer/consumer pointers start at 0 (fresh queues).
-            core::ptr::write_volatile((base + 0x98) as *mut u32, 0);
-            core::ptr::write_volatile((base + 0x9c) as *mut u32, 0);
-            core::ptr::write_volatile((base + 0xa8) as *mut u32, 0);
-            core::ptr::write_volatile((base + 0xac) as *mut u32, 0);
+            core::ptr::write_volatile(crate::arch::aarch64::paging::pa_to_va(base + 0x98) as *mut u32, 0);
+            core::ptr::write_volatile(crate::arch::aarch64::paging::pa_to_va(base + 0x9c) as *mut u32, 0);
+            core::ptr::write_volatile(crate::arch::aarch64::paging::pa_to_va(base + 0xa8) as *mut u32, 0);
+            core::ptr::write_volatile(crate::arch::aarch64::paging::pa_to_va(base + 0xac) as *mut u32, 0);
             want |= SMMU_CR0_EVTQEN | SMMU_CR0_CMDQEN;
         }
         core::ptr::write_volatile(cr0, want);
@@ -456,11 +456,11 @@ pub fn smmu_regs(base: u64) -> Option<(u32, u32, u32, u64, u32)> {
         crate::paging::map_mmio(cr3, base + 0x1000);
     }
     unsafe {
-        let id = core::ptr::read_volatile((base + 0x04) as *const u32);
-        let cr0 = core::ptr::read_volatile((base + SMMU_CR0) as *const u32);
-        let cr0ack = core::ptr::read_volatile((base + SMMU_CR0ACK) as *const u32);
-        let strtab = core::ptr::read_volatile((base + SMMU_STRTAB_BASE) as *const u64);
-        let cfg = core::ptr::read_volatile((base + SMMU_STRTAB_BASE_CFG) as *const u32);
+        let id = core::ptr::read_volatile(crate::arch::aarch64::paging::pa_to_va(base + 0x04) as *const u32);
+        let cr0 = core::ptr::read_volatile(crate::arch::aarch64::paging::pa_to_va(base + SMMU_CR0) as *const u32);
+        let cr0ack = core::ptr::read_volatile(crate::arch::aarch64::paging::pa_to_va(base + SMMU_CR0ACK) as *const u32);
+        let strtab = core::ptr::read_volatile(crate::arch::aarch64::paging::pa_to_va(base + SMMU_STRTAB_BASE) as *const u64);
+        let cfg = core::ptr::read_volatile(crate::arch::aarch64::paging::pa_to_va(base + SMMU_STRTAB_BASE_CFG) as *const u32);
         Some((id, cr0, cr0ack, strtab, cfg))
     }
 }
@@ -473,8 +473,8 @@ pub fn smmu_gerror(base: u64) -> Option<(u32, u32)> {
     let cr3 = crate::paging::read_cr3();
     if cr3 != 0 { crate::paging::map_mmio(cr3, base); }
     unsafe {
-        Some((core::ptr::read_volatile((base + 0x60) as *const u32),
-              core::ptr::read_volatile((base + 0x64) as *const u32)))
+        Some((core::ptr::read_volatile(crate::arch::aarch64::paging::pa_to_va(base + 0x60) as *const u32),
+              core::ptr::read_volatile(crate::arch::aarch64::paging::pa_to_va(base + 0x64) as *const u32)))
     }
 }
 
@@ -485,12 +485,12 @@ pub fn smmu_clear_gerror(base: u64) -> bool {
     let cr3 = crate::paging::read_cr3();
     if cr3 != 0 { crate::paging::map_mmio(cr3, base); }
     unsafe {
-        let g = core::ptr::read_volatile((base + 0x60) as *const u32) & 0x1fd;
-        let gn = core::ptr::read_volatile((base + 0x64) as *const u32);
+        let g = core::ptr::read_volatile(crate::arch::aarch64::paging::pa_to_va(base + 0x60) as *const u32) & 0x1fd;
+        let gn = core::ptr::read_volatile(crate::arch::aarch64::paging::pa_to_va(base + 0x64) as *const u32);
         let pend = g & !gn;
         if pend == 0 { return false; }
-        core::ptr::write_volatile((base + 0x64) as *mut u32, gn | pend);
-        core::ptr::read_volatile((base + 0x60) as *const u32) & 0x1fd == 0
+        core::ptr::write_volatile(crate::arch::aarch64::paging::pa_to_va(base + 0x64) as *mut u32, gn | pend);
+        core::ptr::read_volatile(crate::arch::aarch64::paging::pa_to_va(base + 0x60) as *const u32) & 0x1fd == 0
     }
 }
 

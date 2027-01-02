@@ -37,7 +37,7 @@ fn idx(va: u64, level: u32) -> usize {
 
 fn alloc_table() -> Option<u64> {
     let f = pmm::alloc_frame()?;
-    unsafe { core::ptr::write_bytes(f as *mut u8, 0, pmm::FRAME_SIZE) };
+    unsafe { core::ptr::write_bytes(crate::arch::aarch64::paging::pa_to_va(f) as *mut u8, 0, pmm::FRAME_SIZE) };
     Some(f)
 }
 
@@ -72,7 +72,7 @@ pub fn destroy_root_children(root: u64) {
     if root == 0 { return; }
     tlbi_stage2();
     for i in 0..512usize {
-        let e = unsafe { core::ptr::read_volatile((root as *const u64).add(i)) };
+        let e = unsafe { core::ptr::read_volatile((crate::arch::aarch64::paging::pa_to_va(root) as *const u64).add(i)) };
         if e & VALID == 0 || e & TABLE == 0 { continue; }
         let pa = e & ADDR_MASK;
         if pa != 0 { free_level(pa, 2); }
@@ -88,7 +88,7 @@ pub fn destroy_root(root: u64) {
 fn free_level(table: u64, level: u32) {
     if level > 0 {
         for i in 0..512usize {
-            let e = unsafe { core::ptr::read_volatile((table as *mut u64).add(i)) };
+            let e = unsafe { core::ptr::read_volatile((crate::arch::aarch64::paging::pa_to_va(table) as *mut u64).add(i)) };
             if e & VALID == 0 || e & TABLE == 0 { continue; }
             let pa = e & ADDR_MASK;
             if pa != 0 { free_level(pa, level - 1); }
@@ -98,7 +98,7 @@ fn free_level(table: u64, level: u32) {
 }
 
 fn ensure_child(table: u64, i: usize) -> Option<u64> {
-    let e = unsafe { core::ptr::read_volatile((table as *mut u64).add(i)) };
+    let e = unsafe { core::ptr::read_volatile((crate::arch::aarch64::paging::pa_to_va(table) as *mut u64).add(i)) };
     if e & VALID != 0 {
         // An existing table entry is followed; an existing block leaf (valid
         // with type=0) blocks the walk (seL4 Page_Map returns a conflict, it
@@ -108,7 +108,7 @@ fn ensure_child(table: u64, i: usize) -> Option<u64> {
         if pa != 0 { return Some(pa); }
     }
     let child = alloc_table()?;
-    unsafe { core::ptr::write_volatile((table as *mut u64).add(i), child | VALID | TABLE) };
+    unsafe { core::ptr::write_volatile((crate::arch::aarch64::paging::pa_to_va(table) as *mut u64).add(i), child | VALID | TABLE) };
     Some(child)
 }
 
@@ -153,18 +153,18 @@ fn map_inner(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64, cacheable: bo
     let l1 = match ensure_child(root, i0) { Some(t) => t, None => return false };
     let l2 = match ensure_child(l1, i1) { Some(t) => t, None => return false };
     if size == 0x20_0000 {
-        let e = unsafe { core::ptr::read_volatile((l2 as *mut u64).add(i2)) };
+        let e = unsafe { core::ptr::read_volatile((crate::arch::aarch64::paging::pa_to_va(l2) as *mut u64).add(i2)) };
         if e & VALID != 0 { return false; }
         let attr = leaf_attr(perms, cacheable) & !TABLE; // block descriptor (type=0)
-        unsafe { core::ptr::write_volatile((l2 as *mut u64).add(i2), (hpa & !0x1f_ffff) | attr) };
+        unsafe { core::ptr::write_volatile((crate::arch::aarch64::paging::pa_to_va(l2) as *mut u64).add(i2), (hpa & !0x1f_ffff) | attr) };
         tlbi_stage2();
         return true;
     }
     let l3 = match ensure_child(l2, i2) { Some(t) => t, None => return false };
-    let e = unsafe { core::ptr::read_volatile((l3 as *mut u64).add(i3)) };
+    let e = unsafe { core::ptr::read_volatile((crate::arch::aarch64::paging::pa_to_va(l3) as *mut u64).add(i3)) };
     if e & VALID != 0 { return false; }
     let attr = leaf_attr(perms, cacheable) | TABLE; // page descriptor (type=1)
-    unsafe { core::ptr::write_volatile((l3 as *mut u64).add(i3), (hpa & ADDR_MASK) | attr) };
+    unsafe { core::ptr::write_volatile((crate::arch::aarch64::paging::pa_to_va(l3) as *mut u64).add(i3), (hpa & ADDR_MASK) | attr) };
     tlbi_stage2();
     true
 }
@@ -176,24 +176,24 @@ pub fn unmap(root: u64, gpa: u64) -> bool {
     let i1 = idx(gpa, 2);
     let i2 = idx(gpa, 1);
     let i3 = idx(gpa, 0);
-    let e0 = unsafe { core::ptr::read_volatile((root as *mut u64).add(i0)) };
+    let e0 = unsafe { core::ptr::read_volatile((crate::arch::aarch64::paging::pa_to_va(root) as *mut u64).add(i0)) };
     if e0 & VALID == 0 || e0 & TABLE == 0 { return false; }
     let l1 = e0 & ADDR_MASK;
-    let e1 = unsafe { core::ptr::read_volatile((l1 as *mut u64).add(i1)) };
+    let e1 = unsafe { core::ptr::read_volatile((crate::arch::aarch64::paging::pa_to_va(l1) as *mut u64).add(i1)) };
     if e1 & VALID == 0 || e1 & TABLE == 0 { return false; }
     let l2 = e1 & ADDR_MASK;
-    let e2 = unsafe { core::ptr::read_volatile((l2 as *mut u64).add(i2)) };
+    let e2 = unsafe { core::ptr::read_volatile((crate::arch::aarch64::paging::pa_to_va(l2) as *mut u64).add(i2)) };
     if e2 & VALID == 0 { return false; }
     if e2 & TABLE == 0 {
         // 2 MiB block leaf.
-        unsafe { core::ptr::write_volatile((l2 as *mut u64).add(i2), 0) };
+        unsafe { core::ptr::write_volatile((crate::arch::aarch64::paging::pa_to_va(l2) as *mut u64).add(i2), 0) };
         tlbi_stage2();
         return true;
     }
     let l3 = e2 & ADDR_MASK;
-    let e3 = unsafe { core::ptr::read_volatile((l3 as *mut u64).add(i3)) };
+    let e3 = unsafe { core::ptr::read_volatile((crate::arch::aarch64::paging::pa_to_va(l3) as *mut u64).add(i3)) };
     if e3 & VALID == 0 { return false; }
-    unsafe { core::ptr::write_volatile((l3 as *mut u64).add(i3), 0) };
+    unsafe { core::ptr::write_volatile((crate::arch::aarch64::paging::pa_to_va(l3) as *mut u64).add(i3), 0) };
     tlbi_stage2();
     true
 }
@@ -206,13 +206,13 @@ pub fn translate(root: u64, gpa: u64) -> Option<(u64, u64)> {
     let i1 = idx(gpa, 2);
     let i2 = idx(gpa, 1);
     let i3 = idx(gpa, 0);
-    let e0 = unsafe { core::ptr::read_volatile((root as *mut u64).add(i0)) };
+    let e0 = unsafe { core::ptr::read_volatile((crate::arch::aarch64::paging::pa_to_va(root) as *mut u64).add(i0)) };
     if e0 & VALID == 0 || e0 & TABLE == 0 { return None; }
     let l1 = e0 & ADDR_MASK;
-    let e1 = unsafe { core::ptr::read_volatile((l1 as *mut u64).add(i1)) };
+    let e1 = unsafe { core::ptr::read_volatile((crate::arch::aarch64::paging::pa_to_va(l1) as *mut u64).add(i1)) };
     if e1 & VALID == 0 || e1 & TABLE == 0 { return None; }
     let l2 = e1 & ADDR_MASK;
-    let e2 = unsafe { core::ptr::read_volatile((l2 as *mut u64).add(i2)) };
+    let e2 = unsafe { core::ptr::read_volatile((crate::arch::aarch64::paging::pa_to_va(l2) as *mut u64).add(i2)) };
     if e2 & VALID == 0 { return None; }
     if e2 & TABLE == 0 {
         // 2 MiB block leaf: base bits [47:21].
@@ -221,7 +221,7 @@ pub fn translate(root: u64, gpa: u64) -> Option<(u64, u64)> {
         return Some((hpa, decode_perms(e2)));
     }
     let l3 = e2 & ADDR_MASK;
-    let e3 = unsafe { core::ptr::read_volatile((l3 as *mut u64).add(i3)) };
+    let e3 = unsafe { core::ptr::read_volatile((crate::arch::aarch64::paging::pa_to_va(l3) as *mut u64).add(i3)) };
     if e3 & VALID == 0 { return None; }
     let hpa = (e3 & ADDR_MASK) | (gpa & 0xfff);
     Some((hpa, decode_perms(e3)))
