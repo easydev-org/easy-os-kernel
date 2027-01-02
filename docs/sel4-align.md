@@ -440,12 +440,17 @@ Resolved in kernel `97a3ad8` + `cf95ac3` + `589a15b` + this commit:
   (riscv64: PAGE_TABLE cap + mapped).
 
 Remaining tracked structural deviations (not behavioural / ABI-visible):
-- **aarch64 / riscv64 direct map**: identity-linked (`pptr == paddr`) rather
-  than seL4's high-half `PPTR_BASE` (aarch64 `0xffffff8000000000`, riscv64
-  `0xffffffc000000000`) window; the constants are recorded in each arch's
-  `paging.rs` and the decision is documented in `docs/KERNEL-ABI.md`
-  "Kernel address-space layout". `arch/interface.rs` forwards `pa_to_va` /
-  `va_to_pa` / `kimg_pa` to the arch owner.
+- **aarch64 direct map**: migrated to the seL4 high-half layout — the kernel
+  is linked at `KERNEL_ELF_BASE` (`.boot` at physical `0x4000_0000`), `_start`
+  builds the TTBR1 root (L0[511] -> L1: `L1[0]` -> 512 x 2 MiB Device blocks
+  for the low 1 GiB MMIO, `L1[1..510]` 1 GiB Normal blocks, `L1[511]` -> L2
+  with 2 MiB Normal blocks mapping `KERNEL_ELF_BASE` to the image), TTBR0 is
+  the per-task user VSpace (no kernel mappings), `pa_to_va(pa) = PPTR_BASE +
+  pa`, `va_to_pa`/`kimg_pa` handle the image window, and all platform MMIO
+  (UART/GIC/GICH/GICV/SMMU) and DTB/ACPI reads go through `pa_to_va`.
+- **riscv64 direct map**: still identity-linked (satp single root; the
+  high-half window needs `L2[256..]` direct map + image at `KERNEL_ELF_BASE`
+  + low identity removal) — the remaining follow-up.
 - **object registries** (partially resolved): the EPT, I/O page-table,
   I/O-port and ASID-pool registries (`EPTS`, `IOPTS`, `IOPORT_REGS`,
   `ASID_POOLS`) are removed:

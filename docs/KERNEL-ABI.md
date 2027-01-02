@@ -379,20 +379,21 @@ ASID map, PMM bitmap) carry physical addresses converted at the boundary.
 | arch | direct map (`PPTR_BASE`) | kernel image (`KERNEL_ELF_BASE`) | device window |
 |---|---|---|---|
 | x86_64 | `0xffffff8000000000` (PML4[511], 1 GiB leaves, XD=0, RW+global) | `0xffffffff80100000` (`PPTR_TOP + 0x100000`, PDPT[510]) | `KDEV_BASE = 0xffffffffc0000000` (4 KiB PT: `PPTR_APIC`, `PPTR_IOAPIC_START`, `PPTR_DRHU_START`; PCD+WT+global) |
-| aarch64 | identity (`pptr == paddr`), low identity map 1 GiB blocks | linked at physical `0x4000_0000` | identity map (GIC/UART are in the low direct map) |
+| aarch64 | `0xffffff8000000000` (`PPTR_BASE`, TTBR1 L0[511]; L1[0] = 512 x 2 MiB Device blocks for low 1 GiB MMIO, L1[1..510] 1 GiB Normal blocks) | `KERNEL_ELF_BASE = 0xffffffffc0000000` (L1[511] -> L2: 2 MiB Normal blocks to physical `0x4000_0000`; `.boot` stays at `0x4000_0000`) | `KDEV_BASE = 0xffffffffffc00000` reserved; platform MMIO via direct-map Device blocks |
 | riscv64 | identity (`pptr == paddr`), low identity map 2 MiB megapages | linked at physical `0x8000_0000` | identity map (CLINT/PLIC/UART in the low direct map) |
 
 - **x86_64** matches seL4 `include/plat/pc99/plat/64/plat_mode/machine/hardware.h`
   exactly (`PPTR_BASE`, `PPTR_TOP`, `KERNEL_ELF_BASE`, `KDEV_BASE`), and
   `copyGlobalMappings` copies PML4[510..511] into every new VSpace (the low
   half is user-private).
-- **aarch64 / riscv64** are **identity-linked** (ABI decision): the arch's
-  `paging.rs` owns the `PPTR_*` constants for reference and the identity
-  `pa_to_va`/`va_to_pa`/`kimg_pa`; `arch/interface.rs` forwards to that owner.
-  Aarch64/riscv64 VSpaces therefore share the low identity map with the
-  kernel (`copyGlobalMappings` on aarch64 copies L0[0]) instead of seL4's
-  high-half `PPTR_BASE` window; this is the remaining issue-#46 follow-up
-  tracked in `docs/sel4-align.md`.
+- **aarch64** uses the seL4 high-half layout: TTBR1 is the shared kernel root
+  (`PPTR_BASE` direct map + `KERNEL_ELF_BASE` image window), TTBR0 is the
+  per-task user VSpace (user mappings only); `pa_to_va(pa) = PPTR_BASE + pa`,
+  `va_to_pa` handles the direct map and the image window, `kimg_pa` maps image
+  symbols. The kernel is linked at `KERNEL_ELF_BASE` (LMA `0x4000_0000`).
+- **riscv64** is still identity-linked (satp has a single root): the high-half
+  migration (`L2[256..]` direct map, image at `KERNEL_ELF_BASE`, MMIO via
+  `pa_to_va`) is the remaining follow-up in `docs/sel4-align.md`.
 - seL4 benchmark kernel-entry tracking is implemented
   (`CONFIG_BENCHMARK_TRACK_KERNEL_ENTRIES`): `BenchmarkSetLogBuffer`
   (`-24`, requires a 2 MiB LargePage Frame), `BenchmarkResetLog` (`-22`),
