@@ -274,5 +274,27 @@ pub(crate) unsafe fn run() {
             check(r == 0, "align_ioport_reissue_after_delete");
             if r == 0 { mark_slot(iop2); let _ = cap_delete(iop2); }
         }
+
+        // ---- 5) Kernel-owned Frame finalisation derived from PMM state ----
+        // seL4: a Frame object is the physical page; a kernel-allocated frame
+        // (RAM page belonging to no untyped) is returned to the PMM on final
+        // cap delete, a guest frame carved from an untyped is NOT (it stays
+        // owned by the untyped). No KERNEL_FRAMES registry: ownership is
+        // derived from in_boot_untyped/in_kernel_meta.
+        // A frame retyped from the boot untyped must not return its page to
+        // the PMM: delete it and re-retype the same untyped page range again
+        // (the untyped free index keeps moving, so simply verify deletion and
+        // reuse of the untyped succeed).
+        let gf = retype(ut, OT_PAGE, 12, 1);
+        check(!is_err(gf), "align_guest_frame_create");
+        if !is_err(gf) {
+            let r = cap_delete(gf);
+            check(r == 0, "align_guest_frame_delete");
+            // The page is still owned by the untyped: retyping from the same
+            // untyped continues to succeed (the PMM never handed it back).
+            let gf2 = retype(ut, OT_PAGE, 12, 1);
+            check(!is_err(gf2), "align_guest_frame_retype_after_delete");
+            if !is_err(gf2) { let _ = cap_delete(gf2); }
+        }
     }
 }

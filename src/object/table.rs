@@ -228,56 +228,19 @@ pub(crate) const DEAD: Entry = Entry {
 // `resetUntypedCap`). Boot RAM untyped ranges are kept only in `pmm` for the
 // PMM's "never return untyped memory to the free pool" guard.
 
-// ---- Kernel-owned RAM frames (seL4: a Frame object is the physical page
-// itself — no object state, no global registry. Its base/size/device flag live
-// in the Frame capability (capFBasePtr / capFSize / capFIsDevice) and every
-// invocation reads them from the cap. easyos only keeps a tiny list of RAM
-// frames the *kernel itself* allocated from the PMM (bootinfo, root IPC buffer,
-// extra bootinfo pages, kernel-created frames) so finalisation can return them
-// to the PMM; frames carved from a user untyped are not tracked at all. ----
+// ---- Kernel-owned RAM frames -------------------------------------------
+// seL4: a Frame object is the physical page itself — no object state and no
+// global registry (base/size/device live in the capability). A frame the
+// kernel itself allocated from the PMM (bootinfo, root IPC buffer, extra
+// bootinfo pages) is a RAM page that belongs to no untyped; guest frames are
+// carved from an untyped (boot untyped range) and must never be returned to
+// the PMM. Ownership is derived from PMM state, no bookkeeping list.
 
-#[derive(Clone, Copy)]
-struct KernelFrame {
-    base: u64,
-    size: u64,
-}
-
-static KERNEL_FRAMES: SyncCell<Option<alloc::vec::Vec<KernelFrame>>> = SyncCell::new(None);
-
-fn kernel_frames() -> &'static mut alloc::vec::Vec<KernelFrame> {
-    unsafe {
-        if (*KERNEL_FRAMES.get()).is_none() { *KERNEL_FRAMES.get() = Some(alloc::vec::Vec::new()); }
-        (*KERNEL_FRAMES.get()).as_mut().unwrap()
-    }
-}
-
-/// Record a kernel-allocated RAM frame (from the PMM, not from an untyped)
-/// so its finalisation returns the page to the PMM. Guest frames retyped from
-/// an untyped are never registered here.
-pub fn kernel_frame_register(base: u64, size: u64) -> bool {
-    if base == 0 || size == 0 { return false; }
-    let v = kernel_frames();
-    for r in v.iter_mut() {
-        if r.base == base { r.size = size; return true; }
-    }
-    if v.try_reserve(1).is_err() { return false; }
-    v.push(KernelFrame { base, size });
-    true
-}
-
-/// Remove a kernel-allocated RAM frame from the bookkeeping list; returns its
-/// size when this was a kernel-owned frame (the caller returns it to the PMM).
-pub fn kernel_frame_unregister(base: u64) -> Option<u64> {
-    let v = kernel_frames();
-    if let Some(pos) = v.iter().position(|r| r.base == base) {
-        return Some(v.swap_remove(pos).size);
-    }
-    None
-}
-
-/// True when `base` is a live kernel-allocated RAM frame.
+/// True when `base` is a kernel-allocated RAM frame (inside RAM, not in any
+/// untyped range and not kernel metadata) that finalisation returns to the PMM.
 pub fn is_kernel_frame(base: u64) -> bool {
-    kernel_frames().iter().any(|r| r.base == base)
+    base != 0 && pmm::overlaps_ram(base, pmm::FRAME_SIZE as u64)
+        && !pmm::in_boot_untyped(base) && !pmm::in_kernel_meta(base)
 }
 
 // ---- Kernel-global Endpoint/Reply registries (seL4: the 16 B endpoint_t and
@@ -497,11 +460,11 @@ pub fn cte_token_to_slot(token: u64) -> Option<(u64, usize)> {
             }
         }
     }
-    for &(b, ptr) in tcb_ctes().iter() {
-        if b != 0 && !ptr.is_null() {
-            let cap = unsafe { (*ptr).capacity() as u64 };
-            if cap > 0 && token >= b && token < b + (cap << 5) {
-                return Some((b, ((token - b) >> 5) as usize));
+    for v in unsafe { &*TCB_CTE_VIEWS.get() }.iter() {
+        if v.base != 0 {
+            let cap = v.tbl.capacity() as u64;
+            if cap > 0 && token >= v.base && token < v.base + (cap << 5) {
+                return Some((v.base, ((token - v.base) >> 5) as usize));
             }
         }
     }
@@ -519,57 +482,61 @@ pub fn cnode_table(id: u64) -> Option<&'static mut crate::cap::CapTable> {
 }
 
 /// TCB embedded CNode (`TCB_PTR_CTE_PTR(tcb, i)`): the TCB object's own
-/// `cte_t[TCB_CNODE_SLOTS]` array at offset 0, treated as a fixed CTE table
-/// whose "cnode id" is the TCB object base address (seL4 `TCB_PTR_CTE_PTR`
-/// derives the CTE from the TCB pointer the same way). This makes the TCB
-/// slots first-class MDB entries: `cteInsert`/`cteDelete`/`isFinalCapability`
-/// link them into the global MDB list exactly like CNode slots.
-///
-/// The table is a view over the TCB object's untyped memory (`owned=false`,
-/// no heap allocation): `tcb_cte_register` records a small CapTable descriptor
-/// keyed by the TCB base, `tcb_cte_unregister` drops it on TCB destroy.
-static TCB_CTES: SyncCell<Option<alloc::vec::Vec<(u64, *mut crate::cap::CapTable)>>> = SyncCell::new(None);
-
-fn tcb_ctes() -> &'static mut alloc::vec::Vec<(u64, *mut crate::cap::CapTable)> {
-    unsafe {
-        if (*TCB_CTES.get()).is_none() { *TCB_CTES.get() = Some(alloc::vec::Vec::new()); }
-        (*TCB_CTES.get()).as_mut().unwrap()
-    }
+/// `cte_t[TCB_CNODE_SLOTS]` array at offset 0, viewed as a fixed CapTable
+/// whose "cnode id" is the TCB object base (seL4 derives the CTE from the TCB
+/// pointer the same way). There is no object registry: the view is a derived
+/// descriptor (`CapTable` is {ctes, bits, owned}) validated against the TCB's
+/// live in-object Entry on every lookup and dropped when the TCB is destroyed.
+struct TcbCteView { base: u64, tbl: crate::cap::CapTable }
+impl TcbCteView {
+    const fn empty() -> Self { TcbCteView { base: 0, tbl: crate::cap::CapTable::new() } }
 }
+static TCB_CTE_VIEWS: SyncCell<[TcbCteView; 256]> =
+    SyncCell::new([const { TcbCteView::empty() }; 256]);
 
-/// Register the embedded CTE table of TCB object at `base` (its `cte_t[16]`
-/// array). Called when the TCB object is created.
-pub fn tcb_cte_register(base: u64) -> bool {
-    if base == 0 || tcb_cte_lookup(base).is_some() { return base != 0; }
-    let mut t = crate::cap::CapTable::new();
-    if !t.init_in_place(base, crate::cap::TCB_CNODE_RADIX) { return false; }
-    let ptr = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(t));
-    let v = tcb_ctes();
-    if v.try_reserve(1).is_err() {
-        unsafe { drop(alloc::boxed::Box::from_raw(ptr)); }
-        return false;
-    }
-    v.push((base, ptr));
-    true
-}
+/// No-op: a TCB's embedded CTE view is derived on demand from object memory.
+pub fn tcb_cte_register(_base: u64) -> bool { true }
 
-/// Drop the embedded CTE table descriptor of TCB object at `base` (the TCB
-/// object memory itself is freed by the object teardown).
+/// Drop the derived view for TCB base `base` (called on TCB destroy).
 pub fn tcb_cte_unregister(base: u64) {
-    let v = tcb_ctes();
-    if let Some(pos) = v.iter().position(|&(b, _)| b == base) {
-        let (_, ptr) = v.swap_remove(pos);
-        if !ptr.is_null() { unsafe { drop(alloc::boxed::Box::from_raw(ptr)); } }
+    let views = unsafe { &mut *TCB_CTE_VIEWS.get() };
+    for v in views.iter_mut() {
+        if v.base == base { v.base = 0; v.tbl = crate::cap::CapTable::new(); }
     }
 }
 
-/// CTE table view of a live TCB object's embedded slots.
+/// CTE table view of a live TCB object's embedded slots (derived from the
+/// object memory; no registry entry is kept for the TCB object itself).
 pub fn tcb_cte_lookup(base: u64) -> Option<&'static mut crate::cap::CapTable> {
-    let v = tcb_ctes();
-    for &(b, ptr) in v.iter() {
-        if b == base && !ptr.is_null() { return Some(unsafe { &mut *ptr }); }
+    if base == 0 || (base as usize) & 7 != 0 { return None; }
+    let ep = base + crate::cap::tcb_entry_offset() as u64;
+    match idx(ep) {
+        Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb && (*objs())[i].frame == base => {}
+        _ => return None,
     }
-    None
+    let views = unsafe { &mut *TCB_CTE_VIEWS.get() };
+    for v in views.iter_mut() {
+        if v.base == base { return Some(unsafe { &mut *(&mut v.tbl as *mut crate::cap::CapTable) }); }
+    }
+    let mut k = None;
+    for (j, v) in views.iter().enumerate() {
+        if v.base == 0 { k = Some(j); break; }
+    }
+    let k = match k {
+        Some(j) => j,
+        None => {
+            let mut victim = 0usize;
+            for (j, v) in views.iter().enumerate() {
+                let ep = v.base + crate::cap::tcb_entry_offset() as u64;
+                if idx(ep).map(|i| !(*objs())[i].live).unwrap_or(true) { victim = j; break; }
+            }
+            victim
+        }
+    };
+    views[k].base = base;
+    views[k].tbl = crate::cap::CapTable::new();
+    views[k].tbl.init_in_place(base, crate::cap::TCB_CNODE_RADIX);
+    Some(unsafe { &mut *(&mut views[k].tbl as *mut crate::cap::CapTable) })
 }
 
 /// CNode radix (bits) by object id.
@@ -733,12 +700,11 @@ fn new_entry(ty: ObjType) -> Entry {
 /// new PMM page). `from_untyped` marks kernel-owned boot memory that must not
 /// be returned to the PMM on destroy. Avoids the PMM page leak of calling
 /// `create(Frame)` and overwriting `e.frame` (A43/A44/B6).
-pub fn create_frame_at(pa: u64, size: u64, pmm_owned: bool) -> Option<u64> {
-    let _bkl = crate::sync::BKL.lock();
+pub fn create_frame_at(pa: u64, size: u64, _pmm_owned: bool) -> Option<u64> {
     if pa == 0 || size == 0 { return None; }
-    // seL4: a Frame object is just the physical page (id = pptr); only a
-    // kernel-owned PMM frame is remembered (keyed by paddr) for release.
-    if pmm_owned && !kernel_frame_register(pa, size) { return None; }
+    // seL4: a Frame object is just the physical page (id = pptr). Whether
+    // finalisation returns it to the PMM is derived from PMM ownership
+    // (is_kernel_frame), not from a registry.
     Some(crate::arch::pa_to_va(pa))
 }
 
@@ -748,7 +714,6 @@ pub fn create(ty: ObjType) -> Option<u64> {
         ObjType::Frame => {
             let f = crate::arch::pa_to_va(pmm::alloc_frame()?);
             unsafe { core::ptr::write_bytes(f as *mut u8, 0, pmm::FRAME_SIZE) };
-            if !kernel_frame_register(crate::arch::va_to_pa(f), 4096) { pmm::free_frame(crate::arch::va_to_pa(f)); return None; }
             Some(f)
         }
         ObjType::VSpace => {

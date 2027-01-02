@@ -6,7 +6,7 @@ authority-model alignment with seL4 in the kernel repository, verified by
 
 | target | accelerator | ktest (current) |
 |---|---|---|
-| x86_64 | KVM | 896 PASS / 0 FAIL |
+| x86_64 | KVM | 899 PASS / 0 FAIL |
 | aarch64 | TCG (virt, secure=on) | 746 PASS / 0 FAIL |
 | riscv64 | TCG (virt) | 733 PASS / 0 FAIL |
 
@@ -465,9 +465,13 @@ Remaining tracked structural deviations (not behavioural / ABI-visible):
     vspace.c`). `PAGETABLES`, `UntypedPageIndex` and the borrowed/freeable
     flags are gone; `free_user_space` relies on `in_boot_untyped` /
     `in_kernel_meta` ownership.
-  Still global vectors: `CNODES`/`CNODE_MAP`, `TCB_CTES`, `KERNEL_FRAMES`,
-  `TASKS_VEC` (seL4 derives this state from the object memory itself, e.g.
-  the VSpace TLB bitmap lives in the root page).
+  * `KERNEL_FRAMES` and `TCB_CTES` are gone: Frame ownership is derived from
+    PMM state (`is_kernel_frame`: RAM, not in any untyped, not kernel meta),
+    and a TCB's embedded CTE table is a derived `CapTable` view validated
+    against the TCB's in-object Entry (no heap-allocated descriptor list).
+  Still global: `CNODES`/`CNODE_MAP` (the CNode descriptor map; the CTE
+  array itself is the object's untyped memory), `TASKS_VEC` (scheduler task
+  slots).
 - **syscall.rs** is a single module (~4.5k lines) with per-arch cfg branches
   and direct `arch::x86_64` EPT/IOAPIC references; seL4 splits invocations
   per object (`src/object/*.c`, `src/arch/*/kernel/vspace.c`).

@@ -138,16 +138,13 @@ pub fn destroy_frame_final(id: u64) -> usize {
 }
 
 /// Lock held: return a kernel-owned RAM frame (bootinfo / ipcbuf / extra
-/// bootinfo pages, i.e. what `create_frame_at(.., pmm_owned=true)` recorded)
-/// to the PMM. Guest frames carved from an untyped are not in this list and
-/// need no teardown (seL4: Frame object == the physical page itself).
+/// bootinfo pages: a RAM page belonging to no untyped) to the PMM. Guest
+/// frames carved from an untyped are skipped (seL4: Frame object == the
+/// physical page itself; ownership is derived from PMM state).
 fn destroy_frame_final_locked(id: u64) {
     let pa = crate::arch::va_to_pa(id);
-    if let Some(size) = crate::object::kernel_frame_unregister(pa) {
-        let pages = core::cmp::max(1, (size / pmm::FRAME_SIZE as u64) as usize);
-        for p in 0..pages {
-            pmm::free_frame(pa + (p * pmm::FRAME_SIZE) as u64);
-        }
+    if crate::object::is_kernel_frame(pa) {
+        pmm::free_frame(pa);
     }
 }
 
