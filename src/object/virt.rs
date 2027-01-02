@@ -20,17 +20,7 @@ pub fn pagetable_pa(id: u64) -> Option<u64> {
 /// pdpt_cap). Other architectures return None (level is determined by the
 /// lookupPTSlot walk, not by the object).
 pub fn pagetable_level_from_cap(cap: &crate::cap::Cap) -> Option<u64> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        match cap.cap_type() {
-            crate::cap::captype::PDPT => Some(1),
-            crate::cap::captype::PAGE_DIRECTORY => Some(2),
-            crate::cap::captype::PAGE_TABLE => Some(3),
-            _ => None,
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    { let _ = cap; None }
+    crate::arch::arch_syscall::pagetable_level_from_cap(cap)
 }
 
 /// Object id of a page-table page that `pt_table_at` resolved (seL4

@@ -343,10 +343,7 @@ pub fn set_irq_handler_trigger(id: u64, trigger: bool) {
     let irq = irq_of_handler(id);
     if irq == IRQ_NONE { return; }
     irq_state_mut(irq).trigger = trigger;
-    #[cfg(target_arch = "aarch64")]
-    { let _ = crate::arch::aarch64::timer::gic_set_trigger(irq as u32, trigger); }
-    #[cfg(target_arch = "riscv64")]
-    { let _ = crate::arch::riscv64::plic::set_trigger(irq as u32, trigger); }
+    crate::arch::arch_syscall::set_irq_trigger_arch(irq as u32, trigger);
 }
 
 pub fn set_irq_handler_pin(id: u64, ioapic: u8, pin: u8) {

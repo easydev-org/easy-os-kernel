@@ -317,12 +317,7 @@ pub(crate) fn entry_from_untyped(e: &Entry) -> bool {
 pub fn iospace_register(_root: u64) -> bool { true }
 pub fn iospace_unregister(_root: u64) -> bool { false }
 pub fn iospace_is_live(root: u64) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    { root != 0 && root == crate::arch::x86_64::iommu::root_table() }
-    #[cfg(target_arch = "aarch64")]
-    { root != 0 && root == crate::extension::aarch64::iommu::boot_root() }
-    #[cfg(target_arch = "riscv64")]
-    { let _ = root; false }
+    crate::arch::arch_syscall::iospace_root_live(root)
 }
 
 // ---- CNode CTE views (seL4: a CNode object is its cte_t array in its own

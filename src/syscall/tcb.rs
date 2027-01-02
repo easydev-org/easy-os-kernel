@@ -62,12 +62,7 @@ pub(super) fn decode_tcb_invocation(
             let mut extra = object::tcb_extra_gp(tcb_id);
             // seL4 Arch_getSanitiseRegisterInfo(dest): aarch64 allows EL1 SPSR
             // modes only when the destination has a bound VCPU; x86/riscv false.
-            let arch_info = {
-                #[cfg(target_arch = "aarch64")]
-                { object::tcb_vcpu(tcb_id).is_some() }
-                #[cfg(not(target_arch = "aarch64"))]
-                { false }
-            };
+            let arch_info = crate::arch::arch_syscall::sanitise_arch_info(tcb_id);
             for i in 0..n {
                 let sv = crate::arch::sanitise_register_info(regs::ctx_reg_id(i), vals[i], arch_info);
                 regs::ctx_set(&mut r, &mut tls, &mut extra, i, sv);
@@ -111,12 +106,7 @@ pub(super) fn decode_tcb_invocation(
                 if transfer_frame { (0, nf) } else { (0, 0) },
                 if transfer_integer { (nf, ntotal) } else { (nf, nf) },
             ];
-            let arch_info = {
-                #[cfg(target_arch = "aarch64")]
-                { object::tcb_vcpu(tcb_id).is_some() }
-                #[cfg(not(target_arch = "aarch64"))]
-                { false }
-            };
+            let arch_info = crate::arch::arch_syscall::sanitise_arch_info(tcb_id);
             {
                 let mut r = object::tcb_regs(tcb_id);
                 let mut tls = object::tcb_tls_base(tcb_id);
@@ -474,12 +464,7 @@ pub(super) fn decode_tcb_invocation(
             // seL4 invokeSetTLSBase: setRegister(thread, TLS_BASE,
             // sanitiseRegister(TLS_BASE, tls_base, archInfo)); if target is the
             // current thread force a reschedule so the new TLS base is loaded.
-            let arch_info = {
-                #[cfg(target_arch = "aarch64")]
-                { object::tcb_vcpu(tcb_id).is_some() }
-                #[cfg(not(target_arch = "aarch64"))]
-                { false }
-            };
+            let arch_info = crate::arch::arch_syscall::sanitise_arch_info(tcb_id);
             let tls = crate::arch::sanitise_register_info(regs::TLS_BASE, tls, arch_info);
             if target_tid != 0 {
                 sched::set_tls_base(target_tid, tls);
@@ -538,41 +523,10 @@ pub(super) fn decode_tcb_invocation(
             Ok(())
         }
         _ => {
-            // seL4 x86 TCB_SetEPTRoot (CONFIG_VTX only): extra cap must be an
-            // EPT PML4 cap; install its root as the thread's VCPU EPT root.
-            // aarch64 has no TCB_SetEPTRoot in seL4: that is an easyos
-            // extension (extension::arm_stage2), rejected in strict mode.
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            if label == crate::abi::arch_labels::INV_TCBSETEPTROOT {
-                #[cfg(target_arch = "aarch64")]
-                if !crate::extension::arm_stage2::tcb_set_eptroot_enabled() {
-                    return Err(SE_ILLEGAL_OPERATION);
-                }
-                if extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
-                let ecap = extra.caps[0];
-                let ept_id = match ecap.kind() {
-                    ObjKind::EptPml4(id) => id,
-                    _ => return Err(SE_ILLEGAL_OPERATION),
-                };
-                // seL4 decodeSetEPTRoot: the EPT PML4 must be mapped (assigned
-                // an ASID via ASIDPoolAssign -> findEPTForASID finds it);
-                // an unmapped EPT cap is IllegalOperation.
-                if !ecap.mapped() || object::asid_map_type(ecap.mapped_asid()) != object::ASID_MAP_EPT {
-                    return Err(SE_ILLEGAL_OPERATION);
-                }
-                let pa = object::ept_pml4_pa(ept_id).ok_or(SE_INVALID_CAPABILITY)?;
-                // seL4 performSetEPTRoot: store the EPT root on the TCB and apply
-                // it to the bound VCPU if there is one (ordering-independent:
-                // binding the VCPU later applies the stored root, A25).
-                object::tcb_set_vcpu_ept(tcb_id, ept_id);
-                if let Some(vc) = object::tcb_vcpu(tcb_id) {
-                    if let Some(h) = object::vcpu_handle(vc) {
-                        let _ = crate::vmm::set_ept_root(h, pa, ept_id);
-                    }
-                }
-                sched::task_mut(tid).state = sched::ST_RUNNABLE;
-                complete_invocation_success(tid, is_call);
-                return Ok(());
+            // Arch-specific TCB invocations (x86 TCB_SetEPTRoot; aarch64
+            // TCB_SetEPTRoot easyos extension; none on riscv64).
+            if let Some(r) = crate::arch::arch_syscall::decode_tcb_arch_extra(a, tcb_id, label, extra, length) {
+                return r;
             }
             let _ = tcb_id;
             return Err(SE_ILLEGAL_OPERATION);

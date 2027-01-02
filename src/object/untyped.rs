@@ -11,7 +11,7 @@ pub(crate) fn max_alloc_pages() -> usize {
     (pmm::ram_top() / pmm::FRAME_SIZE as u64) as usize
 }
 
-fn init_entry(ty: ObjType, frame: u64, len: u64, _from_untyped: bool) -> Entry {
+pub(crate) fn init_entry(ty: ObjType, frame: u64, len: u64, _from_untyped: bool) -> Entry {
     let mut e = DEAD;
     e.live = true;
     e.ty = ty;
@@ -36,48 +36,7 @@ pub fn object_size_bits(new_type: u64, user_obj_size: u64) -> Option<u32> {
 }
 
 pub fn arch_object_size_bits(new_type: u64, _user_obj_size: u64) -> Option<u32> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let b = match new_type {
-            OT_X86_PDPT => PAGE_TABLE_BITS,
-            OT_X64_PML4 => PAGE_TABLE_BITS,
-            OT_X64_HUGE_PAGE => HUGE_PAGE_BITS,
-            OT_X86_4K => PAGE_BITS,
-            OT_X86_LARGE_PAGE => LARGE_PAGE_BITS,
-            OT_X86_PAGE_TABLE => PAGE_TABLE_BITS,
-            OT_X86_PAGE_DIRECTORY => PAGE_TABLE_BITS,
-            OT_X86_IO_PAGE_TABLE => PAGE_TABLE_BITS,
-            OT_X86_VCPU => 14,
-            OT_X86_EPT_PML4 | OT_X86_EPT_PDPT | OT_X86_EPT_PD | OT_X86_EPT_PT => PAGE_TABLE_BITS,
-            _ => return None,
-        };
-        return Some(b);
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        let b = match new_type {
-            OT_ARM_HUGE_PAGE => HUGE_PAGE_BITS,
-            OT_ARM_VSPACE => VSPACE_BITS,
-            OT_ARM_SMALL_PAGE => PAGE_BITS,
-            OT_ARM_LARGE_PAGE => LARGE_PAGE_BITS,
-            OT_ARM_PAGE_TABLE => PAGE_TABLE_BITS,
-            OT_ARM_VCPU => 12,
-            OT_ARM_STAGE2 => VSPACE_BITS,
-            _ => return None,
-        };
-        return Some(b);
-    }
-    #[cfg(target_arch = "riscv64")]
-    {
-        let b = match new_type {
-            OT_RISCV_GIGA_PAGE => HUGE_PAGE_BITS,
-            OT_RISCV_4K_PAGE => PAGE_BITS,
-            OT_RISCV_MEGA_PAGE => LARGE_PAGE_BITS,
-            OT_RISCV_PAGE_TABLE => PAGE_TABLE_BITS,
-            _ => return None,
-        };
-        return Some(b);
-    }
+    crate::arch::arch_syscall::arch_object_size_bits(new_type)
 }
 
 /// Retype one object of `new_type` at physical address `base`, returning its
@@ -93,133 +52,7 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
         OT_SCHED_CONTEXT => ObjType::SchedContext,
         OT_REPLY => ObjType::Reply,
         _ => {
-            #[cfg(target_arch = "x86_64")]
-            match new_type {
-                OT_X64_PML4 => {
-                    // seL4 VSpace root: the page-table page is the object's own
-                    // untyped memory (base is a kernel pptr); the VSpace id is
-                    // the root pptr (seL4 vspace_root_t*).
-                    let _ = crate::arch::x86_64::paging::init_vspace_root(base);
-                    let e = init_entry(ObjType::VSpace, base, 0, true);
-                    let ep = base + VSPACE_ENTRY_OFF as u64;
-                    if !place_object_entry(0, e, ep) { return None; }
-                    let id = ep;
-                    return Some((id, ObjKind::VSpace(id)));
-                }
-                // seL4 Arch_createObject(PageTable/PageDirectory/PDPT): the
-                // table page itself is the object (no registry); the capability
-                // type carries the level (PAGE_TABLE / PAGE_DIRECTORY / PDPT).
-                OT_X86_PAGE_TABLE | OT_X86_PAGE_DIRECTORY | OT_X86_PDPT => {
-                    return Some((base, ObjKind::PageTable(base)));
-                }
-                OT_X64_HUGE_PAGE | OT_X86_LARGE_PAGE | OT_X86_4K => {
-                    let sz = if new_type == OT_X64_HUGE_PAGE { FRAME_SIZE_HUGE }
-                             else if new_type == OT_X86_LARGE_PAGE { FRAME_SIZE_LARGE }
-                             else { FRAME_SIZE_SMALL };
-                    // seL4: a Frame object is the physical page itself; no
-                    // object state is created and nothing is registered. The
-                    // capability carries base/size/isDevice.
-                    let _ = sz;
-                    return Some((base, ObjKind::Frame(base)));
-                }
-                OT_X86_VCPU => {
-                    // seL4 Arch_createObject(seL4_X86_VCPUObject): the VCPU
-                    // object lives in 2^14 bytes carved from the untyped; the
-                    // last 64 bytes hold the object's Entry record.
-                    let _ = crate::vmm::create(base);
-                    let mut e = init_entry(ObjType::Vcpu, base, 0, true);
-                    e.frame = base;
-                    e.mmio_len = 1 << 14;
-                    let ep = base + crate::arch::x86_64::vmm::VCPU_ENTRY_OFF;
-                    if !place_object_entry(0, e, ep) { return None; }
-                    let id = ep;
-                    return Some((id, ObjKind::Vcpu(id)));
-                }
-                // seL4 Arch_createObject: EPT table / I/O page-table objects
-                // are the untyped page itself (already zeroed by Untyped_Retype).
-                // The object pointer is the page pptr; the capability kind
-                // (EptPml4/EptPdpt/EptPd/EptPt/IoPageTable) carries the type
-                // and the object is found via the ASID map (findEPTForASID) —
-                // no kernel-global registry (seL4 object model).
-                OT_X86_EPT_PML4 => return Some((base, ObjKind::EptPml4(base))),
-                OT_X86_EPT_PDPT => return Some((base, ObjKind::EptPdpt(base))),
-                OT_X86_EPT_PD => return Some((base, ObjKind::EptPd(base))),
-                OT_X86_EPT_PT => return Some((base, ObjKind::EptPt(base))),
-                OT_X86_IO_PAGE_TABLE => return Some((base, ObjKind::IoPageTable(base))),
-                _ => {}
-            }
-            #[cfg(target_arch = "aarch64")]
-            match new_type {
-                OT_ARM_VSPACE => {
-                    let _ = crate::arch::aarch64::paging::init_vspace_root(base);
-                    let e = init_entry(ObjType::VSpace, base, 0, true);
-                    let ep = base + VSPACE_ENTRY_OFF as u64;
-                    if !place_object_entry(0, e, ep) { return None; }
-                    let id = ep;
-                    return Some((id, ObjKind::VSpace(id)));
-                }
-                OT_ARM_PAGE_TABLE => return Some((base, ObjKind::PageTable(base))),
-                OT_ARM_HUGE_PAGE | OT_ARM_LARGE_PAGE | OT_ARM_SMALL_PAGE => {
-                    let sz = if new_type == OT_ARM_HUGE_PAGE { FRAME_SIZE_HUGE }
-                             else if new_type == OT_ARM_LARGE_PAGE { FRAME_SIZE_LARGE }
-                             else { FRAME_SIZE_SMALL };
-                    // seL4: a Frame object is the physical page itself; no
-                    // object state is created and nothing is registered.
-                    let _ = sz;
-                    return Some((base, ObjKind::Frame(base)));
-                }
-                OT_ARM_STAGE2 => {
-                    // easyos aarch64 extension: stage-2 root (x86 EPT PML4
-                    // analogue) as a first-class object; seL4 aarch64 has no
-                    // such object type (strict mode rejects the retype).
-                    if !crate::extension::arm_stage2::object_enabled() { return None; }
-                    // stage-2 root: object pointer is the page itself.
-                    return Some((base, ObjKind::EptPml4(base)));
-                }
-                OT_ARM_VCPU => {
-                    // seL4 Arch_createObject(seL4_ARM_VCPUObject): the VCPU state
-                    // lives in the 4 KiB object's untyped memory at `base`; the
-                    // last 64 bytes hold the object's Entry record.
-                    let _ = crate::vmm::create(base);
-                    let mut e = init_entry(ObjType::Vcpu, base, 0, true);
-                    e.frame = base;
-                    e.mmio_len = 4096;
-                    let ep = base + crate::arch::aarch64::vmm::VCPU_ENTRY_OFF;
-                    if !place_object_entry(0, e, ep) { return None; }
-                    let id = ep;
-                    return Some((id, ObjKind::Vcpu(id)));
-                }
-                _ => {}
-            }
-            #[cfg(target_arch = "riscv64")]
-            match new_type {
-                OT_RISCV_GIGA_PAGE | OT_RISCV_MEGA_PAGE | OT_RISCV_4K_PAGE => {
-                    let sz = if new_type == OT_RISCV_GIGA_PAGE { FRAME_SIZE_HUGE }
-                             else if new_type == OT_RISCV_MEGA_PAGE { FRAME_SIZE_LARGE }
-                             else { FRAME_SIZE_SMALL };
-                    // seL4: a Frame object is the physical page itself; no
-                    // object state is created and nothing is registered.
-                    let _ = sz;
-                    return Some((base, ObjKind::Frame(base)));
-                }
-                OT_RISCV_PAGE_TABLE => {
-                    if user_size == 0 {
-                        // seL4 VSpace root: the object's own untyped page is
-                        // the L2 root table (init_vspace_root builds the kernel
-                        // identity map in place, like x86/aarch64).
-                        let _ = crate::arch::riscv64::paging::init_vspace_root(base);
-                        let mut e = init_entry(ObjType::VSpace, base, 0, true);
-                        e.frame = base;
-                        let ep = base + VSPACE_ENTRY_OFF as u64;
-                        if !place_object_entry(0, e, ep) { return None; }
-                        let id = ep;
-                        return Some((id, ObjKind::VSpace(id)));
-                    }
-                    return Some((base, ObjKind::PageTable(base)));
-                }
-                _ => {}
-            }
-            return None;
+            return crate::arch::arch_syscall::retype_arch(new_type, base, user_size);
         }
     };
     let (_ty, id, kind) = match ty {
@@ -317,57 +150,7 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
 /// emit the same with SSE2 16-byte stores (x86_64) / volatile word stores.
 #[inline]
 pub fn fast_zero(s: u64, n: usize) {
-    if n == 0 { return; }
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        let mut p = s as *mut u8;
-        let mut rem = n;
-        core::arch::asm!(
-            "pxor xmm0, xmm0",
-            "2:",
-            "cmp rdx, 64",
-            "jb 3f",
-            "movdqu [rdi], xmm0",
-            "movdqu [rdi+16], xmm0",
-            "movdqu [rdi+32], xmm0",
-            "movdqu [rdi+48], xmm0",
-            "add rdi, 64",
-            "sub rdx, 64",
-            "jmp 2b",
-            "3:",
-            "cmp rdx, 16",
-            "jb 4f",
-            "movdqu [rdi], xmm0",
-            "add rdi, 16",
-            "sub rdx, 16",
-            "jmp 3b",
-            "4:",
-            "test rdx, rdx",
-            "jz 5f",
-            "xor eax, eax",
-            "6:",
-            "mov byte ptr [rdi], al",
-            "inc rdi",
-            "dec rdx",
-            "jnz 6b",
-            "5:",
-            inout("rdi") p,
-            inout("rdx") rem,
-            out("rax") _,
-            out("xmm0") _,
-            options(nostack),
-        );
-        let _ = (p, rem);
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    unsafe {
-        let p = s as *mut u64;
-        let words = n / 8;
-        for i in 0..words { core::ptr::write_volatile(p.add(i), 0); }
-        let rem = n % 8;
-        let tail = (s + (n - rem) as u64) as *mut u8;
-        for i in 0..rem { core::ptr::write_volatile(tail.add(i), 0); }
-    }
+    crate::arch::arch_syscall::fast_zero(s, n);
 }
 
 pub fn create_boot_untyped(base: u64, bytes: u64) -> Option<u64> {
@@ -396,14 +179,7 @@ pub const FRAME_SIZE_HUGE: u64 = 0x4000_0000;
 
 /// seL4 frame capability size field (0=4K, 1=large, 2=huge) for a retype type.
 pub fn frame_cap_size_index(new_type: u64) -> u8 {
-    #[cfg(target_arch = "x86_64")]
-    { if new_type == OT_X64_HUGE_PAGE { return 2; } if new_type == OT_X86_LARGE_PAGE { return 1; } }
-    #[cfg(target_arch = "aarch64")]
-    { if new_type == OT_ARM_HUGE_PAGE { return 2; } if new_type == OT_ARM_LARGE_PAGE { return 1; } }
-    #[cfg(target_arch = "riscv64")]
-    { if new_type == OT_RISCV_GIGA_PAGE { return 2; } if new_type == OT_RISCV_MEGA_PAGE { return 1; } }
-    let _ = new_type;
-    0
+    crate::arch::arch_syscall::frame_cap_size_index(new_type)
 }
 
 #[allow(dead_code)]

@@ -447,9 +447,13 @@ ASID map, PMM bitmap) carry physical addresses converted at the boundary.
   SC / notification binding fields store `tcb_t*` handles. Notification bound-TCB (`ntfnBoundTCB`)
   and VCPU bound-TCB live in the notification/VCPU objects, not the Entry.
 - Kernel-internal / boot mappings (kernel image, IPC buffers, BootInfo,
-  device MMIO) still use a kernel-side `map_page_alloc` helper that may
-  allocate intermediate tables from the PMM; ring-3 `Page_Map` does not.
-  (removed) `Page_Map` implicit intermediate-table allocation.
+  device MMIO) use a kernel-side `map_page_alloc` helper that may allocate
+  intermediate tables from the PMM. This is the boot/kernel-only counterpart
+  of seL4's `map_kernel_window` / `newVSpace` boot helpers: ring-3 `Page_Map`
+  never allocates page tables (missing intermediate tables are
+  `FailedLookup`; ring 3 creates PageTable objects and maps them), and the
+  shared object decoders only call the checked `map_page`/`map_page_size`.
+  `(removed) Page_Map` implicit intermediate-table allocation.
 - (removed) `easyos_payload`/`EASY_BOOTINFO_PAYLOAD` boot chunk (an extra BootInfo
   chunk, allowed by seL4).
 - x86 VMM nested-KVM compatibility heuristics (guest MSR shadows, EFER/IA32e

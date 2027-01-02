@@ -112,14 +112,7 @@ pub(super) fn decode_untyped_invocation(
         error::set_not_enough_memory(untyped_free);
         return Err(SE_NOT_ENOUGH_MEMORY);
     }
-    let is_frame_type = {
-        #[cfg(target_arch = "x86_64")]
-        { matches!(new_type, OT_X64_HUGE_PAGE | OT_X86_4K | OT_X86_LARGE_PAGE) }
-        #[cfg(target_arch = "aarch64")]
-        { matches!(new_type, OT_ARM_HUGE_PAGE | OT_ARM_SMALL_PAGE | OT_ARM_LARGE_PAGE) }
-        #[cfg(target_arch = "riscv64")]
-        { matches!(new_type, OT_RISCV_GIGA_PAGE | OT_RISCV_4K_PAGE | OT_RISCV_MEGA_PAGE) }
-    };
+    let is_frame_type = crate::arch::arch_syscall::is_arch_frame_type(new_type);
     // seL4: a device untyped may only be retyped into frames or a child
     // untyped (seL4_UntypedObject); other kernel objects are rejected.
     if device && !is_frame_type && new_type != OT_UNTYPED {
@@ -177,13 +170,8 @@ pub(super) fn decode_untyped_invocation(
         // type encodes the table level (x86 page_table_cap / page_directory_cap
         // / pdpt_cap); no level is stored in the object.
         let new_cap = match kind {
-            #[cfg(target_arch = "x86_64")]
-            ObjKind::PageTable(id) => match new_type {
-                OT_X86_PAGE_TABLE => Cap::page_table(id, 3, false, 0, 0),
-                OT_X86_PAGE_DIRECTORY => Cap::page_table(id, 2, false, 0, 0),
-                OT_X86_PDPT => Cap::page_table(id, 1, false, 0, 0),
-                _ => Cap::from_kind(kind),
-            },
+            ObjKind::PageTable(id) => crate::arch::arch_syscall::pagetable_cap_for_retype(id, new_type)
+                .unwrap_or_else(|| Cap::from_kind(kind)),
             _ => Cap::from_kind(kind),
         };
         let new_cap = match new_cap.cap_type() {

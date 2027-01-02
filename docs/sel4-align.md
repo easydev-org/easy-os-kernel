@@ -502,9 +502,13 @@ Remaining tracked structural deviations (not behavioural / ABI-visible):
   asid, cnode, domain, ept, ioport, irq, schedctx, tcb, untyped, vcpu,
   vspace — mirroring seL4 `src/object/*.c` + `src/arch/*/kernel/vspace.c`);
   the main file keeps `dispatch`/fastpath/`handle_*`/`Args` and is ~1.1k
-  lines. Per-arch `cfg` branches remain inside the object decoders (seL4 has
-  per-arch vspace/objecttype files instead), and no `arch::x86_64` etc. names
-  remain (all through `crate::arch::` interfaces).
+  lines. The per-architecture invocation decoders (arch labels, IRQ/IOPort/
+  EPT/VCPU/PageTable/VSpace decoding, frame map/unmap extras, cap type words,
+  arch object sizes/retype, VMM/TLS hooks) live in
+  `src/arch/<arch>/syscall.rs` (seL4 `src/arch/<arch>/object/*.c` +
+  `src/arch/<arch>/kernel/vspace.c`) and are reached through the
+  `crate::arch::arch_syscall` interface; `src/syscall/` and `src/object/`
+  contain no `cfg(target_arch)` branches.
 
 ### Global untyped bookkeeping table (`UNTYPEDS`) — resolved
 

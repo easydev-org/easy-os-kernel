@@ -19,3 +19,5 @@ pub(crate) mod impl_arch;
 pub use impl_arch::Riscv64;
 
 pub(crate) mod entry;
+
+pub(crate) mod syscall;

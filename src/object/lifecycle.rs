@@ -253,13 +253,7 @@ pub fn destroy_by_kind(id: u64, kind: crate::cap::ObjKind) -> usize {
                     if tcb_vcpu_ept(tcb) == id { tcb_set_vcpu_ept(tcb, 0); }
                 }
             }
-            #[cfg(target_arch = "x86_64")]
-            for k in crate::object::live_entry_addrs() {
-                if (*objs())[k].live && (*objs())[k].ty == ObjType::Vcpu {
-                    let h = (*objs())[k].frame;
-                    if h != 0 && crate::vmm::eptp_root_pa(h) == Some(crate::arch::va_to_pa(id)) { crate::vmm::clear_eptp(h); }
-                }
-            }
+            crate::arch::arch_syscall::clear_ept_vcpu_hw(id);
             0
         }
         ObjKind::EptPdpt(_) | ObjKind::EptPd(_) | ObjKind::EptPt(_) => {

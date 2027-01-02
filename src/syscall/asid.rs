@@ -11,12 +11,7 @@ use super::*;
 pub(super) fn decode_asid_control_invocation(a: &Args, length: u64) -> Result<(), u64> {
     let extra = a.extra;
     let tid = a.tid;
-    #[cfg(target_arch = "x86_64")]
-    let label = crate::abi::arch_labels::INV_X86ASIDCONTROLMAKEPOOL;
-    #[cfg(target_arch = "aarch64")]
-    let label = crate::abi::arch_labels::INV_ARMASIDCONTROLMAKEPOOL;
-    #[cfg(target_arch = "riscv64")]
-    let label = crate::abi::arch_labels::INV_RISCVASIDCONTROLMAKEPOOL;
+    let label = crate::arch::arch_syscall::asid_control_makepool_label();
     if a.label as u32 != label { return Err(SE_ILLEGAL_OPERATION); }
     if length < 2 || extra.n < 2 { return Err(SE_TRUNCATED_MESSAGE); }
     let index = get_arg(tid, 0);
@@ -67,21 +62,13 @@ pub(super) fn decode_asid_control_invocation(a: &Args, length: u64) -> Result<()
 pub(super) fn decode_asid_pool_invocation(a: &Args, pool_id: u64) -> Result<(), u64> {
     let extra = a.extra;
     let tid = a.tid;
-    #[cfg(target_arch = "x86_64")]
-    let label = crate::abi::arch_labels::INV_X86ASIDPOOLASSIGN;
-    #[cfg(target_arch = "aarch64")]
-    let label = crate::abi::arch_labels::INV_ARMASIDPOOLASSIGN;
-    #[cfg(target_arch = "riscv64")]
-    let label = crate::abi::arch_labels::INV_RISCVASIDPOOLASSIGN;
+    let label = crate::arch::arch_syscall::asid_pool_assign_label();
     if a.label as u32 != label { return Err(SE_ILLEGAL_OPERATION); }
     if extra.n == 0 { return Err(SE_TRUNCATED_MESSAGE); }
     let vcap = extra.caps[0];
     // seL4: the VSpace root cap must be invalid/unmapped (not yet assigned an
     // ASID). x86 also accepts an EPT PML4 cap (asid_map_ept).
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    let is_ept = matches!(vcap.kind(), ObjKind::EptPml4(_));
-    #[cfg(target_arch = "riscv64")]
-    let is_ept = false;
+    let is_ept = crate::arch::arch_syscall::asid_pool_accepts_ept(&vcap) && matches!(vcap.kind(), ObjKind::EptPml4(_));
     let vs_id = match vcap.kind() {
         ObjKind::VSpace(id) => id,
         ObjKind::EptPml4(id) if is_ept => id,

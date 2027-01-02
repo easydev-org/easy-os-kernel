@@ -249,13 +249,10 @@ pub fn task_vtable_cap(t: &crate::sched::Task) -> crate::cap::Cap {
 pub fn tcb_vtable_root_valid_t(t: &crate::sched::Task) -> u64 {
     if t.cr3 == 0 { return 0; }
     let vc = task_vtable_cap(t);
-    // seL4 per-arch isValidVTableRoot_fp:
+    // seL4 per-arch isValidVTableRoot_fp (arch-supplied predicate):
     //   x86/aarch64: pml4/vspace cap + mapped
     //   riscv64:     page_table cap + mapped (PageTable cap is the root cap)
-    #[cfg(target_arch = "riscv64")]
-    if vc.cap_type() != crate::cap::captype::PAGE_TABLE || !vc.vspace_is_mapped() { return 0; }
-    #[cfg(not(target_arch = "riscv64"))]
-    if vc.cap_type() != crate::cap::captype::VSPACE || !vc.vspace_is_mapped() { return 0; }
+    if !crate::arch::arch_syscall::is_vtable_root_cap(&vc) { return 0; }
     let asid = vc.vspace_mapped_asid();
     // seL4 findVSpaceForASID (riscv: asid_map_vspace entry stores the root
     // pointer; the check compares that pointer with the cap's root pointer).
@@ -347,8 +344,10 @@ pub fn tcb_set_regs(tcb_id: u64, regs: &[u64]) {
     if let Some(b) = tcb_base(tcb_id) {
         let s = unsafe { tcb_state_mut(b) };
         for k in 0..n { s.regs[k] = regs[k]; }
-        #[cfg(target_arch = "riscv64")]
-        { let i = crate::regs::TLS_BASE as usize; if i < s.regs.len() { s.tls_base = s.regs[i]; } }
+        if crate::regs::TLS_BASE >= 0 {
+            let i = crate::regs::TLS_BASE as usize;
+            if i < s.regs.len() { s.tls_base = s.regs[i]; }
+        }
         s.regs_valid = true;
         return;
     }
@@ -356,8 +355,10 @@ pub fn tcb_set_regs(tcb_id: u64, regs: &[u64]) {
     if tid != 0 && crate::sched::valid_tid(tid as usize) {
         let t = crate::sched::task_mut(tid as usize);
         for k in 0..n { t.regs[k] = regs[k]; }
-        #[cfg(target_arch = "riscv64")]
-        { let i = crate::regs::TLS_BASE as usize; if i < t.regs.len() { t.tls_base = t.regs[i]; } }
+        if crate::regs::TLS_BASE >= 0 {
+            let i = crate::regs::TLS_BASE as usize;
+            if i < t.regs.len() { t.tls_base = t.regs[i]; }
+        }
         t.regs_valid = true;
     }
 }
@@ -370,8 +371,7 @@ pub fn tcb_set_tls_base(tcb_id: u64, v: u64) {
     let _ = tcb_with_state(tcb_id, |s| {
         s.tls_base = v;
         // riscv64: TLS_BASE is tp (x4) inside the saved GPR context.
-        #[cfg(target_arch = "riscv64")]
-        { let i = crate::regs::TLS_BASE as usize; if i < s.regs.len() { s.regs[i] = v; } }
+        crate::arch::arch_syscall::sync_tls_reg(&mut s.regs, v);
     });
     mirror_task(tcb_id, |t| t.tls_base = v);
 }
@@ -390,8 +390,7 @@ pub fn tcb_set_tls_for_task(tid: usize, v: u64) {
     if tcb != 0 { tcb_set_tls_base(tcb, v); }
     let t = crate::sched::task_mut(tid);
     t.tls_base = v;
-    #[cfg(target_arch = "riscv64")]
-    { let i = crate::regs::TLS_BASE as usize; if i < t.regs.len() { t.regs[i] = v; } }
+    crate::arch::arch_syscall::sync_tls_reg(&mut t.regs, v);
 }
 
 /// Authoritative IPC blocking state (seL4 tcbState + reply fields).
@@ -1406,22 +1405,12 @@ pub fn task_of_vcpu(vcpu_id: u64) -> Option<usize> {
 /// (`ARMVCPU_ReadReg`/`WriteReg`) and has no VMCS invocation.
 pub fn vcpu_vmread(vcpu_id: u64, field: u64) -> Option<u64> {
     let h = vcpu_handle(vcpu_id)?;
-    #[cfg(target_arch = "x86_64")]
-    { crate::vmm::vmread_field(h, field as u32) }
-    #[cfg(target_arch = "aarch64")]
-    { crate::vmm::vcpu_read_reg(h, field as u32) }
-    #[cfg(target_arch = "riscv64")]
-    { let _ = (h, field); None }
+    crate::arch::arch_syscall::vmm_vmread(h, field)
 }
 
 pub fn vcpu_vmwrite(vcpu_id: u64, field: u64, val: u64) -> bool {
     let Some(h) = vcpu_handle(vcpu_id) else { return false };
-    #[cfg(target_arch = "x86_64")]
-    { crate::vmm::vmwrite_field(h, field as u32, val) }
-    #[cfg(target_arch = "aarch64")]
-    { crate::vmm::vcpu_write_reg(h, field as u32, val) }
-    #[cfg(target_arch = "riscv64")]
-    { let _ = (h, field, val); false }
+    crate::arch::arch_syscall::vmm_vmwrite(h, field, val)
 }
 
 /// TCB-bound VCPU object id (seL4 tcbArch.tcbVCPU).

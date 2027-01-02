@@ -20,3 +20,5 @@ pub mod platform;
 
 pub(crate) mod impl_arch;
 pub use impl_arch::X86_64;
+
+pub(crate) mod syscall;

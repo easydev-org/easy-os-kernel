@@ -35,8 +35,7 @@ pub(crate) const VS_META_TLB: usize = 510;
 #[inline]
 pub(crate) fn root_meta_get(root: u64, slot: usize) -> u64 {
     if root == 0 { return 0; }
-    #[cfg(target_arch = "riscv64")]
-    {
+    if !crate::arch::arch_syscall::root_meta_in_entries() {
         // Sv39 has no spare L2 entry for per-root metadata: entries 256..511
         // are the kernel half (direct map / image / KDEV). Store the ASID in
         // the VSpace object's Entry (mmio_len); PCID/TLB generation are unused.
@@ -45,25 +44,19 @@ pub(crate) fn root_meta_get(root: u64, slot: usize) -> u64 {
         }
         return 0;
     }
-    #[cfg(not(target_arch = "riscv64"))]
-    {
-        unsafe { core::ptr::read_volatile((root as *const u64).add(slot)) >> 1 }
-    }
+    unsafe { core::ptr::read_volatile((root as *const u64).add(slot)) >> 1 }
 }
 
 #[inline]
 pub(crate) fn root_meta_set(root: u64, slot: usize, v: u64) {
     if root == 0 { return; }
-    #[cfg(target_arch = "riscv64")]
-    {
+    if !crate::arch::arch_syscall::root_meta_in_entries() {
         if slot == VS_META_ASID {
             if let Some(i) = vspace_entry(root) { (*objs())[i].mmio_len = v; }
         }
+        return;
     }
-    #[cfg(not(target_arch = "riscv64"))]
-    {
-        unsafe { core::ptr::write_volatile((root as *mut u64).add(slot), (v & 0x7fff_ffff_ffff_ffff) << 1); }
-    }
+    unsafe { core::ptr::write_volatile((root as *mut u64).add(slot), (v & 0x7fff_ffff_ffff_ffff) << 1); }
 }
 
 /// Find the live VSpace object whose root page is `root` (slow path only:
@@ -127,7 +120,7 @@ pub fn bump_vspace_tlb(root: u64) {
 #[inline]
 pub fn vspace_tlb_bitmap_set(root: u64, core: usize) {
     if root == 0 { return; }
-    #[cfg(target_arch = "riscv64")] { let _ = (root, core); return; }
+    if !crate::arch::arch_syscall::root_meta_in_entries() { let _ = core; return; }
     let bit = 1u64 << ((core & 63) + 1);
     unsafe {
         // seL4's x86 tlb_bitmap_set is a plain OR under the single big kernel
@@ -149,7 +142,7 @@ pub fn vspace_tlb_bitmap_set(root: u64, core: usize) {
 #[inline]
 pub fn vspace_tlb_bitmap_clear(root: u64, core: usize) {
     if root == 0 { return; }
-    #[cfg(target_arch = "riscv64")] { let _ = (root, core); return; }
+    if !crate::arch::arch_syscall::root_meta_in_entries() { let _ = core; return; }
     let bit = 1u64 << ((core & 63) + 1);
     unsafe {
         let p = (root as *const core::sync::atomic::AtomicU64).add(VS_META_TLB);

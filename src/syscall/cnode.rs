@@ -366,28 +366,7 @@ pub(super) fn finalise_mapping(cap: Cap) {
                             object::note_vspace_mutation(root);
                         }
                     }
-                    crate::cap::MAP_EPT => {
-                        #[cfg(target_arch = "x86_64")]
-                        {
-                            let root = object::ept_pml4_by_ref(cap.mapped_asid());
-                            if root != 0 {
-                                let _ = crate::arch::ept_unmap(root, cap.mapped_vaddr());
-                            }
-                        }
-                        #[cfg(target_arch = "aarch64")]
-                        if let Some(root) = object::ept_pml4_pa(object::ept_pml4_by_ref(cap.mapped_asid())) {
-                            let _ = crate::arch::stage2_unmap(root, cap.mapped_vaddr());
-                        }
-                    }
-                    crate::cap::MAP_IOSPACE => {
-                        #[cfg(target_arch = "x86_64")]
-                        // seL4 Arch_finaliseCap(frame, X86_MappingIOSpace):
-                        // unmapIOPage(cap) — the PCI request id is the cap's
-                        // mapped ASID (capFMappedASID).
-                        crate::vmm::iommu_unmap_iopage(cap.mapped_asid() as u16,
-                            cap.mapped_vaddr(), cap.frame_base());
-                    }
-                    _ => {}
+                    _ => crate::arch::arch_syscall::finalise_arch_mapping(cap, &cap.kind()),
                 }
             }
         }
@@ -405,45 +384,18 @@ pub(super) fn finalise_mapping(cap: Cap) {
             }
         }
         ObjKind::EptPdpt(id) | ObjKind::EptPd(id) | ObjKind::EptPt(id) => {
-            #[cfg(target_arch = "x86_64")]
-            if cap.ept_is_mapped() {
-                let table_pa = object::ept_table_pa(id).unwrap_or(0);
-                let pml4_id = object::ept_pml4_by_ref(cap.ept_mapped_asid());
-                if pml4_id != 0 {
-                    let root = pml4_id;
-                    let level = match cap.kind() {
-                        ObjKind::EptPdpt(_) => 1u32,
-                        ObjKind::EptPd(_) => 2,
-                        _ => 3,
-                    };
-                    let _ = crate::arch::ept_detach_table(root, level, cap.ept_mapped_addr(), table_pa);
-                }
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            { let _ = (id, cap); }
+            let _ = id;
+            crate::arch::arch_syscall::finalise_arch_mapping(cap, &cap.kind());
         }
         ObjKind::IoPageTable(id) => {
-            #[cfg(target_arch = "x86_64")]
-            if cap.mapped() {
-                let table_pa = object::iopt_pa(id).unwrap_or(0);
-                let rid = cap.mapped_asid() as u16;
-                let ioaddr = cap.mapped_vaddr();
-                let level = cap.io_page_table_level();
-                crate::vmm::iommu_delete_iopt(rid, ioaddr, level, table_pa);
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            { let _ = (id, cap); }
+            let _ = id;
+            crate::arch::arch_syscall::finalise_arch_mapping(cap, &cap.kind());
         }
         ObjKind::IOSpace(_) => {
-            // seL4 Arch_finaliseCap(io_space, final) -> unmapVTDContextEntry:
-            // clear the PCI device's context entry when the final IOSpace
-            // capability is deleted (master cap has rid 0 = no entry).
-            #[cfg(target_arch = "x86_64")]
-            if cap.io_space_pci_device() != 0 {
-                crate::vmm::iommu_unmap_context(cap.io_space_pci_device() as u16);
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            { let _ = cap; }
+            crate::arch::arch_syscall::finalise_arch_mapping(cap, &cap.kind());
+        }
+        ObjKind::IoPort(_) => {
+            crate::arch::arch_syscall::finalise_arch_mapping(cap, &cap.kind());
         }
         _ => {}
     }
@@ -525,17 +477,8 @@ pub fn finalise_cap(cap: Cap, is_final: bool) {
             // allocation bitmap (the cap itself carries the range).
             let first = cap.io_port_first();
             let last = cap.io_port_last();
-            #[cfg(target_arch = "x86_64")]
             if is_final {
-                for k in object::live_entry_addrs() {
-                    if (*object::objs())[k].live && (*object::objs())[k].ty == object::ObjType::Vcpu {
-                        let h = (*object::objs())[k].frame;
-                        if h != 0 { let _ = crate::vmm::set_io_bitmap(h, first as u16, last as u16, true); }
-                    }
-                }
-            }
-            let _ = is_final;
-            if is_final {
+                crate::arch::arch_syscall::finalise_arch_mapping(cap, &kind);
                 object::ioport_set_range(first, last, false);
             }
         }

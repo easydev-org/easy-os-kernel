@@ -366,20 +366,14 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             // target = capRegister, irq = msgInfoRegister; target >
             // CONFIG_MAX_NUM_NODES or irq > 15 halts the kernel; other arches
             // halt ("not supported on this architecture").
-            #[cfg(target_arch = "aarch64")]
-            {
-                let target = cptr;
-                let irq = info;
-                if crate::arch::irq_trigger_arch(irq, target).is_err() {
+            if crate::arch::arch_syscall::debug_send_ipi_supported() {
+                if crate::arch::irq_trigger_arch(info, cptr).is_err() {
                     crate::arch::arch_halt();
                 }
                 return scno;
             }
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                let _ = (cptr, info);
-                crate::arch::arch_halt();
-            }
+            let _ = (cptr, info);
+            crate::arch::arch_halt();
         }
         SYS_DEBUG_DUMP_SCHEDULER => {
             // seL4 DebugDumpScheduler (CONFIG_PRINTING): report runnable TCBs.
@@ -401,8 +395,7 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             let sanitised = crate::arch::sanitise_register_info(regs::TLS_BASE, cptr, false);
             let t = sched::task_mut(tid);
             t.tls_base = sanitised;
-            #[cfg(target_arch = "riscv64")]
-            { let i = regs::TLS_BASE as usize; if i < t.regs.len() { t.regs[i] = sanitised; } }
+            crate::arch::arch_syscall::set_saved_tls_reg(&mut t.regs, sanitised);
             sched::set_user_fs_base(t.tls_base);
             return scno;
         }
@@ -414,8 +407,7 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
     // SysVMEnter: a thread bound to a VCPU enters the guest directly on the
     // next return to user mode (seL4 ThreadState_RunningVM + restore_vmx /
     // vcpu_restore on switch); SYS_VM_ENTER is therefore an unknown syscall.
-    #[cfg(target_arch = "x86_64")]
-    if sys == SYS_VM_ENTER {
+    if crate::arch::arch_syscall::is_vm_enter_syscall(sys) {
         let vc = sched::task_ref(tid).vcpu_obj;
         if vc != 0 {
             handle_vm_enter(tid, vc);
@@ -489,31 +481,11 @@ fn cap_type_word_cap(cap: &Cap) -> u64 {
         ObjKind::AsidPool(_) => 13,             // asid_pool_cap
         ObjKind::Frame(_) => 1,                 // frame_cap
         ObjKind::PageTable(pt_id) => {
-            #[cfg(target_arch = "x86_64")]
-            {
-                // seL4 x86: PT=3, PD=5, PDPT=7 (level 3/2/1), from the cap type.
-                let _ = pt_id;
-                match object::pagetable_level_from_cap(cap) {
-                    Some(1) => 7,
-                    Some(2) => 5,
-                    _ => 3,
-                }
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            { let _ = pt_id; 3 } // page_table_cap
+            let _ = pt_id;
+            crate::arch::arch_syscall::cap_type_arch(&ObjKind::PageTable(0), cap).unwrap_or(3)
         }
-        #[cfg(target_arch = "x86_64")]
-        ObjKind::VSpace(_) => 9,                // pml4_cap
-        #[cfg(target_arch = "aarch64")]
-        ObjKind::VSpace(_) => 9,                // vspace_cap
-        #[cfg(target_arch = "riscv64")]
-        ObjKind::VSpace(_) => 3,                // riscv has no separate vspace cap
-        #[cfg(target_arch = "x86_64")]
-        ObjKind::Vcpu(_) => 21,                 // vcpu_cap
-        #[cfg(target_arch = "aarch64")]
-        ObjKind::Vcpu(_) => 15,                 // vcpu_cap (riscv has none)
-        #[cfg(target_arch = "riscv64")]
-        ObjKind::Vcpu(_) => 0,                  // seL4 riscv has no vcpu cap type
+        ObjKind::VSpace(_) => crate::arch::arch_syscall::cap_type_arch(&ObjKind::VSpace(0), cap).unwrap_or(3),
+        ObjKind::Vcpu(_) => crate::arch::arch_syscall::cap_type_arch(&ObjKind::Vcpu(0), cap).unwrap_or(0),
         ObjKind::EptPml4(_) => 29,              // ept_pml4_cap
         ObjKind::EptPdpt(_) => 27,              // ept_pdpt_cap
         ObjKind::EptPd(_) => 25,                // ept_pd_cap
@@ -532,9 +504,7 @@ fn cap_type_word_cap(cap: &Cap) -> u64 {
 fn debug_capdl_dump(tid: usize) {
     let mut w = crate::serial::write_str;
     w("[capdl] arch ");
-    #[cfg(target_arch = "x86_64")] w("x86_64");
-    #[cfg(target_arch = "aarch64")] w("aarch64");
-    #[cfg(target_arch = "riscv64")] w("riscv64");
+    w(crate::arch::arch_syscall::ARCH_NAME);
     w("\nobjects {\n");
     // Untyped regions (the untyped object is the memory region itself).
     object::for_each_live_object(|id, ty, frame, mmio_len, _dev| {
@@ -656,8 +626,7 @@ fn handle_yield(tid: usize) {
 /// seL4 `SysVMEnter` (x86 VTX): enter the guest bound to the current thread's
 /// VCPU, then copy the exit information into the message registers per
 /// libsel4/arch/x86/sel4/arch/vmenter.h. x86_64 only (aarch64/riscv have no
-/// SysVMEnter syscall; the caller is cfg-gated to x86_64).
-#[cfg(target_arch = "x86_64")]
+/// SysVMEnter syscall; the caller is arch-gated via `is_vm_enter_syscall`).
 fn handle_vm_enter(tid: usize, vcpu_obj: u64) {
     let h = match object::vcpu_handle(vcpu_obj) { Some(h) => h, _ => {
         // No VCPU (VTX unavailable): treat as an unknown syscall.
@@ -1029,10 +998,7 @@ fn decode_invocation(
             decode_vspace_invocation(a, vs_id, length, slot)
         }
         ObjKind::Vcpu(vcpu_id) => {
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            { decode_vcpu_invocation(a, vcpu_id, length, is_call) }
-            #[cfg(target_arch = "riscv64")]
-            { let _ = (vcpu_id, length, is_call); Err(SE_ILLEGAL_OPERATION) }
+            decode_vcpu_invocation(a, vcpu_id, length, is_call)
         }
         ObjKind::IoPortControl => {
             decode_ioport_control_invocation(a, length)
