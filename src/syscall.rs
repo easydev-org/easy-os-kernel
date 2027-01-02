@@ -1520,9 +1520,11 @@ fn finalise_mapping(cap: Cap) {
                     }
                     crate::cap::MAP_EPT => {
                         #[cfg(target_arch = "x86_64")]
-                        let root = object::ept_pml4_by_ref(cap.mapped_asid());
-                        if root != 0 {
-                            let _ = crate::arch::x86_64::ept::unmap(root, cap.mapped_vaddr());
+                        {
+                            let root = object::ept_pml4_by_ref(cap.mapped_asid());
+                            if root != 0 {
+                                let _ = crate::arch::x86_64::ept::unmap(root, cap.mapped_vaddr());
+                            }
                         }
                         #[cfg(target_arch = "aarch64")]
                         if let Some(root) = object::ept_pml4_pa(object::ept_pml4_by_ref(cap.mapped_asid())) {

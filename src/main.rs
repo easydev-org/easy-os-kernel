@@ -95,6 +95,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     // window, all in PML4[511]). The low identity map disappears here, so
     // every physical access goes through ptrFromPAddr and user VSpaces can own
     // the whole low half.
+    #[cfg(target_arch = "x86_64")]
     {
         let root = paging::init_kernel_root();
         serial::write_str("[mk]   high-half kernel root cr3=0x");
