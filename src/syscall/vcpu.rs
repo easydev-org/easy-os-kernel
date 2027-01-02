@@ -23,7 +23,7 @@ pub(super) fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_cal
                 if prev_tcb != 0 && prev_tcb != tcb_id {
                     object::tcb_set_vcpu(prev_tcb, 0);
                     let ptid = object::tcb_bound_tid(prev_tcb);
-                    if ptid > 0 && (ptid as usize) < sched::task_count() {
+                    if ptid != 0 && sched::valid_tid(ptid as usize) {
                         let t = sched::task_mut(ptid as usize);
                         if t.vcpu_obj == vcpu_id { t.vcpu_obj = 0; }
                     }
@@ -37,7 +37,7 @@ pub(super) fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_cal
                     }
                 }
                 let bound = object::tcb_bound_tid(tcb_id);
-                if bound >= 0 && (bound as usize) < sched::task_count() {
+                if bound != 0 && sched::valid_tid(bound as usize) {
                     sched::task_mut(bound as usize).vcpu_obj = vcpu_id;
                 }
                 object::tcb_set_vcpu(tcb_id, vcpu_id);
@@ -197,7 +197,7 @@ pub(super) fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_cal
                 if prev_tcb != 0 && prev_tcb != tcb_id {
                     object::tcb_set_vcpu(prev_tcb, 0);
                     let ptid = object::tcb_bound_tid(prev_tcb);
-                    if ptid > 0 && (ptid as usize) < sched::task_count() {
+                    if ptid != 0 && sched::valid_tid(ptid as usize) {
                         let t = sched::task_mut(ptid as usize);
                         if t.vcpu_obj == vcpu_id { t.vcpu_obj = 0; }
                     }
@@ -212,7 +212,7 @@ pub(super) fn decode_vcpu_invocation(a: &Args, vcpu_id: u64, length: u64, is_cal
                     }
                 }
                 let bound = object::tcb_bound_tid(tcb_id);
-                if bound >= 0 && (bound as usize) < sched::task_count() {
+                if bound != 0 && sched::valid_tid(bound as usize) {
                     sched::task_mut(bound as usize).vcpu_obj = vcpu_id;
                 }
                 object::tcb_set_vcpu(tcb_id, vcpu_id);

@@ -158,7 +158,7 @@ impl Drop for McsGuard {
 /// paths and the PMM's own spinlock don't take it.
 pub static BKL: SpinLock = SpinLock::new();
 
-/// The scheduler lock: serializes access to the shared task table (`TASKS`) and
+/// The scheduler lock: serializes access to the shared thread/queue state and
 /// per-core scheduling state during pick/update. It is on the IPC fastpath and
 /// taken by every core, so it is an MCS *queue* lock (like seL4's SMP kernel
 /// lock) rather than a test-and-set spinlock — avoiding cache-line herding among

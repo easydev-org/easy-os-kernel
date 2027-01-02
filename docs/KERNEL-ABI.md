@@ -46,7 +46,7 @@ The ABI is the **seL4 ABI** (MCS + SMP + VTX + IOMMU reference configuration):
 `TCB_SetIPCBuffer(addr)` (1024-byte aligned, non-device Frame); the root
 task's IPC buffer VA is `BootInfo.ipcBuffer` (`IPC_BUF_VA` x86/aarch64 =
 `0x80_3000_0000`, riscv = `0x23_1000_0000`); tasks created in a shared
-VSpace get `IPC_BUF_VA + tid*4096`. Layout (u64 words): 0 msgInfo,
+VSpace get `IPC_BUF_VA + ((handle >> 12) & 0xff) * 4096`. Layout (u64 words): 0 msgInfo,
 1 userData, 2..9 MR0..MR7, 10..13 MR8..MR11 (within `seL4_MsgMaxLength`=120
 words total from index 2), 14..21 extraCaps CPtrs, 22 receive badge,
 23 receive CNode, 24 receive index, 25 receive depth.
@@ -439,13 +439,12 @@ ASID map, PMM bitmap) carry physical addresses converted at the boundary.
   is only a capability (`capPtr`/`capBlockSize`/`capFreeIndex`/`capIsDevice`)
   plus MDB children, as in seL4, and VSpace teardown uses the boot untyped
   ranges (`pmm::in_boot_untyped`) and the Frame registry for ownership checks;
-  a CNode's `CapTable` is registered in a
-  kernel-global CNode table keyed by CNode object id rather than embedded in
-  `Entry`. The scheduler operates on the TCB object's own
-  `tcb_t` (`Task` is `TcbObjectState`); the tid -> slot vector is only the
-  scheduler index, not a copy of thread state. The root task's TCB is
-  created before scheduling starts (`sched::spawn`), so no thread uses a
-  standalone scheduler allocation. Notification bound-TCB (`ntfnBoundTCB`)
+  a CNode's `CapTable` is a derived view (validated against the object's
+  Entry), not a registry. There is no scheduler task table (§ `TASKS_VEC`
+  removed): a thread handle is the kernel pointer (`tcb_t*`) of the TCB
+  object's in-memory state (`Task` is `TcbObjectState`), 0 means idle/none,
+  thread iteration walks the live TCB objects, and queue links / reply /
+  SC / notification binding fields store `tcb_t*` handles. Notification bound-TCB (`ntfnBoundTCB`)
   and VCPU bound-TCB live in the notification/VCPU objects, not the Entry.
 - Kernel-internal / boot mappings (kernel image, IPC buffers, BootInfo,
   device MMIO) still use a kernel-side `map_page_alloc` helper that may

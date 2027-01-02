@@ -26,14 +26,6 @@ unsafe fn arch_idle_irq() {
     #[cfg(target_arch = "riscv64")] { core::arch::asm!("csrsi sstatus, 2", "wfi", options(nomem, nostack)); }
 }
 
-/// Soft sanity bound only (tids are `usize`; the task table grows on demand
-/// like seL4's TCB object table, bounded by memory/CSpace, not a fixed array).
-/// Hard memory-safety bound on the task table while `Task` still lives in a
-/// separate table from the TCB object (seL4 has no fixed table: a thread *is*
-/// its TCB carved from untyped). Kept as an explicit upper bound for the
-/// PMM-backed `Task` allocations; audit 4.5 model convergence target.
-pub const TASK_TABLE_HARD_LIMIT: usize = 65536;
-
 pub const ST_UNUSED: u8 = 0;
 pub const ST_RUNNABLE: u8 = 1;
 pub const ST_BLOCKED: u8 = 2;
@@ -120,6 +112,9 @@ pub struct Task {
     pub bound_ntfn: u64,
     /// TCB object id bound to this task (0 = none).
     pub tcb_obj: u64,
+    /// The thread handle itself (`tcb_t*`): the address of this state inside
+    /// its TCB object. Validated by `valid_tid` without an object-table scan.
+    pub tcb_self: u64,
     /// VCPU object id bound to this task (seL4 VCPU_SetTCB).
     pub vcpu_obj: u64,
     /// Saved user register context (arch TrapFrame layout).
@@ -153,29 +148,32 @@ pub struct Task {
     /// `scTcb`), not by copying fields.
     pub sc_obj: u64,
     pub sc_ptr: *mut crate::object::ScState,
-    pub sc_donated_from: i32,
-    /// seL4 scYieldFrom target (task tid, -1 = none).
-    pub sc_yield_from: i32,
+    /// Donor thread handle (seL4 tcb_t*; 0 = none).
+    pub sc_donated_from: u64,
+    /// seL4 scYieldFrom target (tcb_t*; 0 = none).
+    pub sc_yield_from: u64,
     /// seL4 `tcbYieldTo`: the SchedContext id this caller is yielding to
     /// (0 = none); cleared when the target SC is switched in
     /// (`schedContext_completeYieldTo`).
     pub tcb_yield_to: u64,
-    pub ticks_run: u64,
     pub queued_send_ep: u64,
     pub queued_recv_ep: u64,
-    pub ep_prev: u32,
-    pub ep_next: u32,
+    /// Intrusive wait-queue links: TCB object state pointers (seL4 tcb_t*;
+    /// 0 = none). One pair serves both endpoint directions (a thread is only
+    /// ever blocked on one queue).
+    pub ep_prev: u64,
+    pub ep_next: u64,
     pub ep_side: u8,
-    /// seL4 tcbSchedPrev/tcbSchedNext/tcbQueued: intrusive ready-queue links.
-    pub sched_prev: u32,
-    pub sched_next: u32,
+    /// seL4 tcbSchedPrev/tcbSchedNext/tcbQueued: intrusive ready-queue links
+    /// (tcb_t* handles).
+    pub sched_prev: u64,
+    pub sched_next: u64,
     pub sched_queued: bool,
     /// seL4 `tcbInReleaseQueue` + release-queue links (sorted by rTime).
-    pub rel_prev: u32,
-    pub rel_next: u32,
+    pub rel_prev: u64,
+    pub rel_next: u64,
     pub rel_queued: bool,
     // seL4 tcb_t fields: the thread struct is the TCB object's in-memory state.
-    pub tid: i32,
     pub name: [u8; 16],
     pub ept: u64,
     /// Arch extra GP context register: x86_64 GS_BASE, aarch64 TPIDRRO_EL0.
@@ -219,7 +217,7 @@ impl Task {
             ipcbuf_cap: crate::cap::EMPTY_CAP,
             fault_cap: crate::cap::EMPTY_CAP,
             timeout_cap: crate::cap::EMPTY_CAP,
-            bound_ntfn: 0, tcb_obj: 0, vcpu_obj: 0,
+            bound_ntfn: 0, tcb_obj: 0, tcb_self: 0, vcpu_obj: 0,
             regs: [0u64; crate::arch::TRAP_WORDS], regs_valid: false, tls_base: 0,
             shared_vspace: false,
             blk_kind: BLK_NONE, blk_obj: 0, blk_badge: 0, blk_can_grant: false,
@@ -230,54 +228,30 @@ impl Task {
             lookup_fault: crate::error::LookupFault::none(),
             faulting: false,
             pref_cpu: 0, prio: 128, domain: 0, mcp: 255,
-            sc_obj: 0, sc_ptr: core::ptr::null_mut(), sc_donated_from: -1,
-            sc_yield_from: -1, tcb_yield_to: 0, ticks_run: 0,
+            sc_obj: 0, sc_ptr: core::ptr::null_mut(), sc_donated_from: 0,
+            sc_yield_from: 0, tcb_yield_to: 0,
             queued_send_ep: 0, queued_recv_ep: 0,
             ep_prev: 0, ep_next: 0, ep_side: 0,
             sched_prev: 0, sched_next: 0, sched_queued: false,
             rel_prev: 0, rel_next: 0, rel_queued: false,
-            tid: -1, name: [0u8; 16], ept: 0, extra_gp: 0, fpu: FpuArea::init_state(), flags: 0,
+            name: [0u8; 16], ept: 0, extra_gp: 0, fpu: FpuArea::init_state(), flags: 0,
         }
     }
 }
 
-static TASKS_VEC: SyncCell<Option<alloc::vec::Vec<*mut Task>>> = SyncCell::new(None);
-
-/// The growable task table (index = tid). Grows on demand.
-/// A raw (ptr,len) mirror is kept in atomics so the hot `task()` lookup does
-/// not re-check the Option / unwrap / Vec header on every access.
-static TASKS_PTR: AtomicU64 = AtomicU64::new(0);
-static TASKS_LEN: AtomicUsize = AtomicUsize::new(0);
-
-fn sync_task_cache(v: &alloc::vec::Vec<*mut Task>) {
-    TASKS_PTR.store(v.as_ptr() as u64, Ordering::Relaxed);
-    TASKS_LEN.store(v.len(), Ordering::Relaxed);
+/// Number of live TCB threads is not tracked in a table (seL4: threads are
+/// TCB objects); iteration walks the live TCB objects.
+pub fn all_tids() -> impl Iterator<Item = usize> {
+    crate::object::tcb_states().map(|p| p as usize)
 }
 
-fn tasks_vec() -> &'static mut alloc::vec::Vec<*mut Task> {
-    unsafe {
-        if (*TASKS_VEC.get()).is_none() {
-            let mut v = alloc::vec::Vec::new();
-            v.push(core::ptr::null_mut()); // tid 0 = idle/root context
-            *TASKS_VEC.get() = Some(v);
-        }
-        let v = (*TASKS_VEC.get()).as_mut().unwrap();
-        if TASKS_PTR.load(Ordering::Relaxed) != v.as_ptr() as u64
-            || TASKS_LEN.load(Ordering::Relaxed) != v.len() {
-            sync_task_cache(v);
-        }
-        v
-    }
-}
-
-/// Number of task slots currently allocated (tid < task_count()).
+/// A thread handle is the kernel pointer (`tcb_t*`) of a TCB object's
+/// in-memory state (seL4 `tcb_t*`); 0 denotes the idle context / none.
 #[inline(always)]
-pub fn task_count() -> usize {
-    let n = TASKS_LEN.load(Ordering::Relaxed);
-    if n != 0 { n } else { tasks_vec().len() }
+pub fn valid_tid(tid: usize) -> bool {
+    if tid == 0 || (tid & 7) != 0 { return false; }
+    unsafe { (*(tid as *const Task)).tcb_self == tid as u64 }
 }
-#[inline(always)]
-pub fn valid_tid(tid: usize) -> bool { tid != 0 && tid < task_count() }
 static CURRENT: SyncCell<usize> = SyncCell::new(0);
 
 pub const MAX_PCID: u16 = 4094;
@@ -296,40 +270,23 @@ fn pcid_alloc() -> u16 {
     }
 }
 
-/// Static thread state for tid 0 (the idle/root context) and the shared
-/// read-only empty slot. Every real thread's `tcb_t` lives in its TCB
-/// object's own untyped memory (`bind_task_to_tcb_state`); no scheduler
-/// slot allocates a standalone Task from the PMM.
+/// Static thread state for the idle context (handle 0). Every real thread's
+/// `tcb_t` lives in its TCB object's own untyped memory: the handle IS the
+/// address of that state.
 static TASK0: SyncCell<Task> = SyncCell::new(Task::new());
-static EMPTY_TASK: SyncCell<Task> = SyncCell::new(Task::new());
 
-/// Return the `tcb_t` for `i`. TCB-bound threads use the TCB object's memory;
-/// tid 0 uses the static idle Task; a detached/never-bound slot maps to the
-/// shared empty Task (read-only by contract; writers bind a TCB first).
+/// Resolve a thread handle: 0 = idle static state, otherwise the TCB object's
+/// in-memory `tcb_t`. Callers validate handles with `valid_tid` where the
+/// handle comes from untrusted capability data.
 #[inline(always)]
-fn ensure_task(i: usize) -> *mut Task {
-    let len = TASKS_LEN.load(Ordering::Relaxed);
-    if len != 0 {
-        if i < len {
-            let ptr = TASKS_PTR.load(Ordering::Relaxed) as *const *mut Task;
-            let p = unsafe { *ptr.add(i) };
-            if !p.is_null() { return p; }
-        }
-        return EMPTY_TASK.get();
-    }
-    if i == 0 { return TASK0.get(); }
-    if i >= TASK_TABLE_HARD_LIMIT { return EMPTY_TASK.get(); }
-    unsafe {
-        let tasks = tasks_vec();
-        if i < tasks.len() && !tasks[i].is_null() { return tasks[i]; }
-        EMPTY_TASK.get()
-    }
+fn resolve_handle(i: usize) -> *mut Task {
+    if i == 0 { TASK0.get() } else { i as *mut Task }
 }
 
 pub const MAX_CORES: usize = 8;
 #[repr(C, align(64))]
 pub struct Pad64<T>(pub T);
-/// Per-core hot scheduler state on one cache line: current tid, cached user
+/// Per-core hot scheduler state on one cache line: current thread, cached user
 /// vspace (root, cr3 value, tlb gen) and FPU ownership/CR0.TS. Reads/writes on
 /// the owning core happen with interrupts disabled, so plain atomics avoid
 /// locked RMW and multiple cache-line touches per syscall return.
@@ -361,6 +318,7 @@ static CORE: [CoreSched; MAX_CORES] = [const {
         gs_base: AtomicU64::new(0),
     }
 }; MAX_CORES];
+
 static FPU_RELEASE_REQ: [Pad64<AtomicBool>; MAX_CORES] = [const { Pad64(AtomicBool::new(false)) }; MAX_CORES];
 
 /// Service a pending remote FPU release request on this core (called from the
@@ -745,7 +703,7 @@ pub fn save_current_user_context(words: &[u64]) {
 /// entry, which bypasses `save_current_user_context`).
 #[inline]
 pub fn save_current_user_gp_state(tid: usize) {
-    if tid == 0 || tid >= task_count() { return; }
+    if !valid_tid(tid) { return; }
     let t = task_mut_fast(tid);
     crate::arch::save_user_gp_state(t);
 }
@@ -992,119 +950,31 @@ pub fn set_pref_cpu(tid: usize, cpu: u8) {
 
 
 
-/// Extend the tid index to include slot `i` with a detached (null) pointer.
-/// The caller binds the slot to a TCB object's in-memory tcb_t.
-pub fn grow_task_index(i: usize) -> Option<()> {
-    if i >= TASK_TABLE_HARD_LIMIT { return None; }
-    unsafe {
-        let tasks = tasks_vec();
-        if i >= tasks.len() { tasks.resize(i + 1, core::ptr::null_mut()); sync_task_cache(tasks); }
-    }
-    Some(())
+/// A TCB object's thread handle (seL4 `tcb_t*`): the kernel pointer of its
+/// in-memory thread state, or None when the TCB is dead.
+pub fn tcb_task_handle(tcb_id: u64) -> Option<usize> {
+    crate::object::tcb_state_ptr(tcb_id).map(|p| p as usize)
 }
 
-/// Point tid `tid` at the TCB object's in-memory thread state (the single
-/// authoritative `tcb_t`), migrating any standalone scheduler slot contents
-/// and returning the old slot's backing frame (if any) for release.
-pub fn bind_task_to_tcb_state(tid: usize, tcb_id: u64) -> Option<u64> {
-    if tid == 0 || tid >= TASK_TABLE_HARD_LIMIT { return None; }
-    let state_ptr = crate::object::tcb_state_ptr(tcb_id)?;
-    unsafe {
-        let tasks = tasks_vec();
-        if tid >= tasks.len() { tasks.resize(tid + 1, core::ptr::null_mut()); }
-        sync_task_cache(tasks);
-        // The scheduler slot points directly at the TCB object's in-memory
-        // tcb_t. No standalone Task memory exists, so there is nothing to
-        // migrate or release (an existing pointer is another TCB object's
-        // state and is never freed here).
-        tasks[tid] = state_ptr as *mut Task;
-    }
-    None
-}
-
-/// Detach tid `tid` from TCB-object memory (called when the TCB is destroyed);
-/// the slot becomes free for reuse.
-pub fn detach_task_slot(tid: usize) {
-    if tid == 0 { return; }
-    unsafe {
-        let tasks = tasks_vec();
-        if tid < tasks.len() {
-            let p = tasks[tid];
-            if !p.is_null() { tasks[tid] = core::ptr::null_mut(); sync_task_cache(tasks); }
-        }
-    }
-}
 #[inline(always)]
-pub fn task_mut(i: usize) -> &'static mut Task { unsafe { &mut *ensure_task(i) } }
+pub fn task_mut(i: usize) -> &'static mut Task { unsafe { &mut *resolve_handle(i) } }
 #[inline(always)]
-pub fn task(i: usize) -> &'static Task {
-    let len = TASKS_LEN.load(Ordering::Relaxed);
-    if i < len {
-        let ptr = TASKS_PTR.load(Ordering::Relaxed) as *const *mut Task;
-        let p = unsafe { *ptr.add(i) };
-        if !p.is_null() { return unsafe { &*p }; }
-        return unsafe { &*EMPTY_TASK.get() };
-    }
-    if len != 0 { return unsafe { &*EMPTY_TASK.get() }; }
-    unsafe {
-        let tasks = tasks_vec();
-        if i >= tasks.len() || tasks[i].is_null() { return &*EMPTY_TASK.get(); }
-        &*tasks[i]
-    }
-}
+pub fn task(i: usize) -> &'static Task { unsafe { &*resolve_handle(i) } }
 
 #[inline(always)]
 pub fn task_ref(i: usize) -> &'static Task { task(i) }
 
-/// Task pointer for an already-validated tid (`valid_tid(i)` true). Skips the
-/// length/null checks of `task()`: the task table is only grown before a tid is
-/// issued and every live tid maps to a TCB object's in-memory `Task`.
 #[inline(always)]
-pub fn task_fast(i: usize) -> &'static Task {
-    unsafe {
-        let ptr = TASKS_PTR.load(Ordering::Relaxed) as *const *mut Task;
-        &**ptr.add(i)
-    }
-}
+pub fn task_fast(i: usize) -> &'static Task { task(i) }
 #[inline(always)]
-pub fn task_mut_fast(i: usize) -> &'static mut Task {
-    unsafe {
-        let ptr = TASKS_PTR.load(Ordering::Relaxed) as *const *mut Task;
-        &mut **ptr.add(i)
-    }
-}
-
-/// Snapshot of the task-table base pointer for the duration of one fastpath
-/// (the table is only grown under the scheduler lock; the fastpath holds the
-/// core lock and never grows it). Passing this around avoids re-loading the
-/// atomic `TASKS_PTR` on every task lookup in the hot path.
-#[inline(always)]
-pub fn tasks_base() -> *const *mut Task {
-    TASKS_PTR.load(Ordering::Relaxed) as *const *mut Task
-}
-#[inline(always)]
-pub unsafe fn task_at(base: *const *mut Task, i: usize) -> &'static Task {
-    &**base.add(i)
-}
-#[inline(always)]
-pub unsafe fn task_mut_at(base: *const *mut Task, i: usize) -> &'static mut Task {
-    &mut **base.add(i)
-}
+pub fn task_mut_fast(i: usize) -> &'static mut Task { task_mut(i) }
 
 /// Mirror the scheduler's IPC blocking/call state into the bound TCB object
 /// (the TCB object is authoritative; Task is the scheduler cache).
 pub fn sync_blk_to_tcb(tid: usize) {
-    if tid == 0 || tid >= task_count() { return; }
-    let t = task(tid);
-    if t.tcb_obj == 0 { return; }
-    // The bound TCB's in-memory state IS this Task, so the sync is already
-    // done in place. Only detached copies need mirroring.
-    let state = crate::object::tcb_state_ptr(t.tcb_obj).unwrap_or(0) as *const Task;
-    if (t as *const Task) == state { return; }
-    crate::object::tcb_sync_thread(t.tcb_obj, t.state, t.fault, t.lookup_fault,
-        (t.blk_kind, t.blk_obj, t.blk_badge, t.blk_can_grant, t.blk_can_grant_reply,
-         t.blk_is_call, t.pending_reply_obj, t.saved_reply_obj, t.last_badge,
-         t.faulting));
+    let _ = tid;
+    // The thread state IS the TCB object's in-memory `tcb_t`; there is no
+    // second copy to mirror.
 }
 
 /// TCB embedded-slot authoritative capability getters: return the cap stored
@@ -1180,10 +1050,10 @@ pub fn suspend_task(tid: usize) -> bool {
     }
     ipc::cancel_ipc_locked(tid);
     // seL4 suspend(): cancel any pending yield-to on the target.
-    if t.sc_yield_from >= 0 {
+    if t.sc_yield_from != 0 {
         let y = t.sc_yield_from as usize;
-        t.sc_yield_from = -1;
-        if y < task_count() { task_mut(y).sc_yield_from = -1; }
+        t.sc_yield_from = 0;
+        if valid_tid(y) { task_mut(y).sc_yield_from = 0; }
     }
     rq_remove_locked(tid);
     t.state = ST_SUSPENDED;
@@ -1206,7 +1076,7 @@ const L1_WORDS: usize = NUM_PRIORITIES / 64; // 4
 const L2_WORDS: usize = NUM_PRIORITIES / 64; // 4 per L1 word
 
 #[derive(Clone, Copy)]
-pub struct RqHead { head: u32, tail: u32 }
+pub struct RqHead { head: u64, tail: u64 }
 impl RqHead { pub const fn new() -> Self { RqHead { head: 0, tail: 0 } } }
 
 static RQ_HEADS: SyncCell<[[[RqHead; NUM_PRIORITIES]; MAX_DOMAINS]; MAX_CORES]> =
@@ -1227,9 +1097,9 @@ static RQ_COUNT: [Pad64<core::sync::atomic::AtomicUsize>; MAX_CORES] = [
 ];
 
 #[inline]
-fn rq_enc(tid: usize) -> u32 { (tid + 1) as u32 }
+fn rq_enc(tid: usize) -> u64 { tid as u64 }
 #[inline]
-fn rq_dec(v: u32) -> Option<usize> { if v == 0 { None } else { Some((v - 1) as usize) } }
+fn rq_dec(v: u64) -> Option<usize> { if v == 0 { None } else { Some(v as usize) } }
 #[inline]
 fn l1_index(prio: usize) -> usize { prio >> 6 }
 #[inline]
@@ -1380,10 +1250,10 @@ pub(crate) fn rq_remove_from_core_locked(core: usize, tid: usize) {
 /// TCBs sorted by `refill_head(sc)->rTime` (tcb.c tcbReleaseEnqueue /
 /// tcbReleaseDequeue / find_time_after). Threads in this queue are RUNNABLE
 /// but not in a ready queue; `awaken()` moves the ready ones back.
-static REL_HEAD: [core::sync::atomic::AtomicU32; MAX_CORES] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; MAX_CORES];
-static REL_TAIL: [core::sync::atomic::AtomicU32; MAX_CORES] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; MAX_CORES];
+static REL_HEAD: [core::sync::atomic::AtomicU64; MAX_CORES] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CORES];
+static REL_TAIL: [core::sync::atomic::AtomicU64; MAX_CORES] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CORES];
 
 /// Ready time (head refill rTime) of a queued TCB; u64::MAX when no SC.
 #[inline]
@@ -1416,7 +1286,7 @@ pub(crate) fn rel_enqueue_locked(tid: usize) {
     }
     // Insert before the first node whose ready time is > new_t (sorted).
     let mut cur = head;
-    let mut insert_before = 0u32;
+    let mut insert_before = 0u64;
     while let Some(n) = rq_dec(cur) {
         if rel_ready_time(n) > new_t { insert_before = cur; break; }
         let nx = task(n).rel_next;
@@ -1463,8 +1333,8 @@ pub(crate) fn rel_remove_locked(tid: usize) {
 
 /// seL4 `release_q_non_empty_and_ready`: head of the release queue is ready
 /// (head.rTime <= ksCurTime).
-pub(crate) unsafe fn REL_HEAD_GET(core: usize) -> u32 { REL_HEAD[core & (MAX_CORES - 1)].load(Ordering::Relaxed) }
-pub(crate) fn rq_dec_u32(v: u32) -> Option<usize> { if v == 0 { None } else { Some((v - 1) as usize) } }
+pub(crate) unsafe fn REL_HEAD_GET(core: usize) -> u64 { REL_HEAD[core & (MAX_CORES - 1)].load(Ordering::Relaxed) }
+pub(crate) fn rq_dec_u32(v: u64) -> Option<usize> { if v == 0 { None } else { Some(v as usize) } }
 
 pub(crate) fn rel_head_ready_locked(core: usize, now: u64) -> bool {
     let head = REL_HEAD[core & (MAX_CORES - 1)].load(Ordering::Relaxed);
@@ -1550,8 +1420,11 @@ fn rq_pop_locked(core: usize) -> usize {
         let head = unsafe { (*RQ_HEADS.get())[c][dom][prio].head };
         let mut cur = head;
         let mut pick = 0usize;
+        let mut guard = 0u32;
         while let Some(q) = rq_dec(cur) {
-            if q >= task_count() {
+            guard += 1;
+            if guard > 1_000_000 || !valid_tid(q) {
+                if guard > 1_000_000 { break; }
                 rq_remove_from_core_locked(c, q);
                 cur = head;
                 continue;
@@ -2029,9 +1902,9 @@ pub fn schedule() {
                 // seL4 activateThread: complete a pending yield-to when the
                 // target is switched in.
                 let yf = task(next).sc_yield_from;
-                if yf >= 0 {
-                    task_mut(next).sc_yield_from = -1;
-                    if yf != 0 && yf as usize != next && valid_tid(yf as usize) && task(yf as usize).state == ST_BLOCKED {
+                if yf != 0 {
+                    task_mut(next).sc_yield_from = 0;
+                    if yf as usize != next && valid_tid(yf as usize) && task(yf as usize).state == ST_BLOCKED {
                         let t = task_mut(yf as usize);
                         t.state = ST_RUNNABLE;
                         t.blk_kind = BLK_NONE;
@@ -2042,7 +1915,7 @@ pub fn schedule() {
                 // is the SC now being activated has its yield completed.
                 if YIELD_TO_PENDING.load(Ordering::Relaxed) != 0 {
                     let next_sc = task(next).sc_obj;
-                    for i in 1..task_count() {
+                    for i in all_tids() {
                         if i == next { continue; }
                         let ty = task(i).tcb_yield_to;
                         if ty != 0 && ty == next_sc {
@@ -2143,7 +2016,7 @@ pub fn set_task_domain(tid: usize, domain: u8) -> bool {
     true
 }
 pub fn task_domain_of(tid: usize) -> u8 {
-    if tid >= task_count() { return 0; }
+    if !valid_tid(tid) { return 0; }
     task(tid).domain
 }
 
@@ -2193,10 +2066,15 @@ pub fn kill_task(tid: usize) -> bool {
         }
     }
     let _l = crate::sync::SCHED.lock();
-    let t = task_mut(tid);
-    if t.state == ST_UNUSED || t.state == ST_DEAD { return false; }
+    if task_ref(tid).state == ST_UNUSED || task_ref(tid).state == ST_DEAD { return false; }
     ipc::cancel_ipc_locked(tid);
     fpu_release(tid);
+    // The TCB object (and its in-memory tcb_t) may be freed right after
+    // kill_task returns; unlink it from every scheduler/endpoint queue now so
+    // no stale handle stays in a ready/release/wait queue.
+    rq_remove_locked(tid);
+    rel_remove_locked(tid);
+    let t = task_mut(tid);
     t.state = ST_DEAD;
     note_dead_task();
     crate::object::release_task_objects(tid);
@@ -2221,7 +2099,7 @@ pub(crate) fn domain_expired() -> bool {
 /// becomes runnable (e.g. Resume or IPC wake), advancing the SC head refill to
 /// now and merging overlapping replenishments.
 pub fn sc_unblock_check(tid: usize) {
-    if tid == 0 || tid >= task_count() { return; }
+    if !valid_tid(tid) { return; }
     let sc = task_ref(tid).sc_obj;
     if sc != 0 && crate::object::sc_live(sc) {
         crate::object::sc_refill_unblock(sc, crate::clock::now());
@@ -2256,19 +2134,9 @@ pub fn resume_task(tid: usize) -> bool {
 
 pub fn reset_task_slot(tid: usize, t: &mut Task) {
     if t.sched_queued { rq_remove_locked(tid); }
-    if t.tcb_obj != 0 {
-        // TCB-bound slot: the memory is the TCB object, not a scheduler slot
-        // to wipe. Detach the tid so it can be reused.
-        detach_task_slot(tid);
-        return;
-    }
+    // The thread state lives in the TCB object; a dead thread's TCB is
+    // finalised separately (the state memory is never a scheduler slot).
     crate::object::unbind_tcb_task(tid);
-    // A detached slot maps to the shared empty Task; only wipe a real
-    // per-slot Task (never the shared sentinel or tid 0's static state).
-    if (t as *mut Task) != EMPTY_TASK.get() && (t as *mut Task) != TASK0.get() {
-        *t = Task::new();
-    }
-    detach_task_slot(tid);
 }
 
 static DEAD_TASKS: AtomicUsize = AtomicUsize::new(0);
@@ -2280,7 +2148,7 @@ pub fn reclaim_dead() {
                  else { crate::arch::read_space() & !0xfff };
     let _l = crate::sync::SCHED.lock();
     let mut remaining = 0usize;
-    for i in 1..task_count() {
+    for i in all_tids() {
         if i == cur_tid { continue; }
         let t = task_mut(i);
         if t.state != ST_DEAD { continue; }
@@ -2384,84 +2252,68 @@ impl Msg {
     }
 }
 
+/// Intrusive circular doubly-linked wait queue stored as ONE 64-bit head
+/// pointer (`tcb_t*`; 0 = empty, tail = head.ep_prev), so an Endpoint object
+/// with its two queues is still 16 bytes (seL4 `endpoint_t`).
 #[derive(Clone, Copy)]
 pub struct WaitQ {
-    head: u32,
-    tail: u32,
+    head: u64,
 }
 impl WaitQ {
-    pub const fn new() -> WaitQ { WaitQ { head: 0, tail: 0 } }
-    #[inline] pub fn head(&self) -> u32 { self.head }
+    pub const fn new() -> WaitQ { WaitQ { head: 0 } }
+    #[inline] pub const fn from_head(head: u64) -> WaitQ { WaitQ { head: head & !3 } }
+    #[inline] pub fn head(&self) -> u64 { self.head }
     #[inline] pub fn is_empty(&self) -> bool { self.head == 0 }
-    #[inline] pub fn peek(&self) -> Option<usize> { Self::link_get(self.head) }
-    fn link_get(v: u32) -> Option<usize> { if v == 0 { None } else { Some((v - 1) as usize) } }
-    fn enc(tid: usize) -> u32 { (tid + 1) as u32 }
+    #[inline] pub fn peek(&self) -> Option<usize> { if self.head == 0 { None } else { Some(self.head as usize) } }
     #[inline(always)]
     pub fn push(&mut self, tid: usize) {
         if !valid_tid(tid) { return; }
-        let t = task_mut(tid);
-        t.ep_prev = self.tail;
-        t.ep_next = 0;
-        if self.tail != 0 {
-            if let Some(pt) = Self::link_get(self.tail) { task_mut(pt).ep_next = Self::enc(tid); }
-        } else {
-            self.head = Self::enc(tid);
-        }
-        self.tail = Self::enc(tid);
+        self.push_valid(tid);
     }
-    /// Append an already-validated tid (fastpath: the receiver tid was checked
-    /// earlier in the same critical section; avoids re-checking valid_tid and a
-    /// second table lookup on the common empty-queue case).
     #[inline(always)]
     pub fn push_valid(&mut self, tid: usize) {
-        let t = task_mut_fast(tid);
-        t.ep_prev = self.tail;
-        t.ep_next = 0;
-        if self.tail != 0 {
-            if let Some(pt) = Self::link_get(self.tail) { task_mut_fast(pt).ep_next = Self::enc(tid); }
+        let t = task_mut(tid);
+        let h = self.head;
+        if h == 0 {
+            t.ep_prev = tid as u64;
+            t.ep_next = tid as u64;
+            self.head = tid as u64;
         } else {
-            self.head = Self::enc(tid);
+            let tail = task(h as usize).ep_prev;
+            t.ep_prev = tail;
+            t.ep_next = h;
+            task_mut(h as usize).ep_prev = tid as u64;
+            task_mut(tail as usize).ep_next = tid as u64;
         }
-        self.tail = Self::enc(tid);
     }
     #[inline]
     pub fn pop(&mut self) -> Option<usize> {
-        let h = Self::link_get(self.head)?;
+        let h = self.head;
+        if h == 0 { return None; }
+        let h = h as usize;
         self.remove(h);
         Some(h)
     }
-    /// seL4 fastpath dequeue: pop the head node whose tid is already known
-    /// (`head == tid`), avoiding valid_tid and the linked-list walk when the
-    /// queue is a single node (the common fastpath case).
     #[inline(always)]
     pub fn pop_head_fast(&mut self, tid: usize) {
-        let t = task_mut_fast(tid);
-        let next = t.ep_next;
-        t.ep_prev = 0;
-        t.ep_next = 0;
-        t.ep_side = 0;
-        self.head = next;
-        if next != 0 {
-            if let Some(nt) = Self::link_get(next) { task_mut_fast(nt).ep_prev = 0; }
-        } else {
-            self.tail = 0;
-        }
+        self.remove(tid);
     }
     #[inline(always)]
     pub fn remove(&mut self, tid: usize) {
-        if !valid_tid(tid) { return; }
+        if self.head == 0 { return; }
         let t = task_mut(tid);
         let prev = t.ep_prev;
         let next = t.ep_next;
         t.ep_prev = 0;
         t.ep_next = 0;
         t.ep_side = 0;
-        if prev != 0 {
-            if let Some(pt) = Self::link_get(prev) { task_mut(pt).ep_next = next; }
-        } else { self.head = next; }
-        if next != 0 {
-            if let Some(nt) = Self::link_get(next) { task_mut(nt).ep_prev = prev; }
-        } else { self.tail = prev; }
+        if next == tid as u64 {
+            self.head = 0;
+            return;
+        }
+        if prev != 0 { task_mut(prev as usize).ep_next = next; }
+        if next != 0 { task_mut(next as usize).ep_prev = prev; }
+        if self.head == tid as u64 { self.head = next; }
     }
 }
 
@@ -2486,13 +2338,9 @@ pub fn run() {
     BOOT_CR3.store(boot_cr3, Ordering::Relaxed);
     init_domain_schedule();
     ipc::reset_eps();
-    unsafe {
-        for i in 0..task_count() {
-            if !(*TASKS_VEC.get()).as_ref().unwrap()[i].is_null() {
-                task_mut(i).queued_send_ep = 0;
-                task_mut(i).queued_recv_ep = 0;
-            }
-        }
+    for i in all_tids() {
+        task_mut(i).queued_send_ep = 0;
+        task_mut(i).queued_recv_ep = 0;
     }
     unsafe {
         let _l = crate::sync::SCHED.lock();
@@ -2504,7 +2352,7 @@ pub fn run() {
             }
             RQ_COUNT[c].0.store(0, Ordering::Release);
         }
-        for i in 1..task_count() {
+        for i in all_tids() {
             if is_runnable_state(task(i).state) { rq_enqueue_locked(i); }
         }
     }
@@ -2522,7 +2370,7 @@ pub fn run() {
 }
 
 fn any_runnable() -> bool {
-    for i in 1..task_count() {
+    for i in all_tids() {
         if is_runnable_state(task(i).state) { return true; }
     }
     false
@@ -2540,7 +2388,7 @@ fn sc_task_postponed(tid: usize, _now: u64) -> bool {
 
 fn any_pickable() -> bool {
     let now = crate::clock::now();
-    for i in 1..task_count() {
+    for i in all_tids() {
         let t = task(i);
         if !is_runnable_state(t.state) { continue; }
         if !sc_task_postponed(i, now) { return true; }
@@ -2549,7 +2397,7 @@ fn any_pickable() -> bool {
 }
 
 fn all_user_tasks_done() -> bool {
-    for i in 1..task_count() {
+    for i in all_tids() {
         let s = task(i).state;
         if is_runnable_state(s) || s == ST_BLOCKED { return false; }
     }
@@ -2677,7 +2525,7 @@ pub fn yield_to(caller: usize, target: usize, lower_prio: bool) {
             // on the target; both are enqueued and the target runs next.
             ct.tcb_yield_to = task_ref(target).sc_obj;
             YIELD_TO_PENDING.fetch_add(1, Ordering::Relaxed);
-            task_mut(target).sc_yield_from = caller as i32;
+            task_mut(target).sc_yield_from = caller as u64;
             if valid_tid(target) { rq_remove_locked(target); rq_enqueue_locked(target); }
             yielded = true;
         } else if target_schedulable {
@@ -2697,7 +2545,7 @@ pub fn yield_to(caller: usize, target: usize, lower_prio: bool) {
 }
 
 pub fn set_pref_cpu_pub(tid: usize, core: u8) {
-    if tid == 0 || tid >= task_count() { return; }
+    if !valid_tid(tid) { return; }
     if core as usize >= MAX_CORES { return; }
     let _l = crate::sync::SCHED.lock();
     let old = task(tid).pref_cpu;

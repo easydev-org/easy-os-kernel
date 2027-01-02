@@ -38,7 +38,7 @@ pub fn abort_endpoint_waiters(q: &mut Endpoint) {
     let _l = crate::sync::sched_lock();
     while let Some(tid) = q.senders.pop() {
         clear_queue_slot(tid, true);
-        if tid < task_count() {
+        if valid_tid(tid) {
             let t = task_mut(tid);
             if t.state == ST_BLOCKED {
                 t.blk_kind = BLK_NONE;
@@ -49,12 +49,12 @@ pub fn abort_endpoint_waiters(q: &mut Endpoint) {
     }
     while let Some(tid) = q.receivers.pop() {
         clear_queue_slot(tid, false);
-        if tid < task_count() {
+        if valid_tid(tid) {
             let t = task_mut(tid);
             if t.state == ST_BLOCKED {
                 if t.pending_reply_obj != 0 {
                     let ro = t.pending_reply_obj;
-                    crate::object::reply_obj_set(ro, -1);
+                    crate::object::reply_obj_set(ro, 0);
                     t.pending_reply_obj = 0;
                 }
                 t.blk_kind = BLK_NONE;
@@ -91,7 +91,7 @@ pub(crate) fn cancel_ipc_locked(tid: usize) {
             // object and set the thread Inactive.
             if t.blk_kind == BLK_RECV && t.pending_reply_obj != 0 {
                 let robj = t.pending_reply_obj;
-                crate::object::reply_obj_set(robj, -1);
+                crate::object::reply_obj_set(robj, 0);
                 t.pending_reply_obj = 0;
             }
             t.blk_kind = BLK_NONE;
@@ -114,7 +114,7 @@ pub(crate) fn cancel_ipc_locked(tid: usize) {
                 } else {
                     crate::object::reply_chain_break(robj);
                 }
-                crate::object::reply_obj_set(robj, -1);
+                crate::object::reply_obj_set(robj, 0);
                 t.pending_reply_obj = 0;
             }
             t.blk_kind = BLK_NONE;
@@ -133,7 +133,7 @@ fn maybe_donate_ntfn_sc(tid: usize, ntfn_id: u64) {
     if task_ref(tid).sc_obj != 0 { return; }
     let sc_id = crate::object::notification_sc_unlocked(ntfn_id);
     if sc_id == 0 { return; }
-    if crate::object::sc_bound_task(sc_id) >= 0 { return; }
+    if crate::object::sc_bound_task(sc_id) != 0 { return; }
     if let Some((b, p)) = crate::object::sc_config(sc_id) {
         if crate::object::sc_bind(sc_id, tid) {
             // NB: called with SCHED held (notification_wake_bound) or
@@ -170,7 +170,7 @@ pub(crate) fn notification_wake_bound(tid: usize, ntfn_id: u64, badge: u64) -> b
         // would cancel the thread (cancelIPC) or double-link the reply.
         let robj = task_ref(tid).pending_reply_obj;
         if robj != 0 {
-            crate::object::reply_obj_set(robj, -1);
+            crate::object::reply_obj_set(robj, 0);
             task_mut(tid).pending_reply_obj = 0;
         }
     }
@@ -208,7 +208,7 @@ pub(crate) fn notification_deliver_wake(tid: usize, ntfn_id: u64, badge: u64) {
 /// Notification object destroyed: wake all waiters.
 pub(crate) fn abort_notification_waiters(ntfn_id: u64) {
     let _l = crate::sync::SCHED.lock();
-    for i in 1..task_count() {
+    for i in all_tids() {
         let t = task_mut(i);
         if t.state == ST_BLOCKED && t.blk_kind == BLK_NOTIFY && t.blk_obj == ntfn_id {
             t.blk_kind = BLK_NONE;
@@ -496,7 +496,7 @@ pub(crate) fn do_reply_transfer(sender: usize, reply_obj: u64, can_grant: bool) 
         Some(v) => v,
         None => return None,
     };
-    if caller < 0 { return None; }
+    if caller == 0 { return None; }
     let caller = caller as usize;
     if !valid_tid(caller) { return None; }
     // Same-core reply transfer (the common pinned-pair case): use this core's
@@ -527,7 +527,7 @@ pub(crate) fn do_reply_transfer(sender: usize, reply_obj: u64, can_grant: bool) 
     } else {
         crate::object::reply_chain_break(reply_obj);
     }
-    crate::object::reply_obj_set(reply_obj, -1);
+    crate::object::reply_obj_set(reply_obj, 0);
     // seL4 doReplyTransfer: a sporadic SC of the woken caller is unblocked
     // before the reply transfer.
     let caller_sc = task_ref(caller).sc_obj;
@@ -674,7 +674,7 @@ pub(crate) fn send_ipc(blocking: bool, do_call: bool, badge: u64,
                     // seL4 reply_link_caller: the reply's replyTCBPtr names the
                     // caller; the caller's pending_reply_obj names the reply
                     // (no call-sequence counter, matching seL4).
-                    crate::object::reply_obj_set(reply_obj, thread as i32);
+                    crate::object::reply_obj_set(reply_obj, thread as u64);
                     let ct = task_mut(thread);
                     ct.saved_reply_obj = ct.pending_reply_obj;
                     ct.pending_reply_obj = reply_obj;
@@ -753,7 +753,7 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
     // -> cancelIPC(reply_tcb)).
     if reply_obj != 0 {
         if let Some(caller) = crate::object::reply_obj_info(reply_obj) {
-            if caller >= 0 && caller as usize != thread {
+            if caller != 0 && caller as usize != thread {
                 let c = caller as usize;
                 // seL4 cancelIPC(reply_tcb): the reply object may be owned by a
                 // caller BlockedOnReply (Call) or by a callee BlockedOnReceive
@@ -764,7 +764,7 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
                     let _l = crate::sync::sched_lock();
                     let t = task_mut(c);
                     if t.pending_reply_obj == reply_obj {
-                        crate::object::reply_obj_set(reply_obj, -1);
+                        crate::object::reply_obj_set(reply_obj, 0);
                         t.pending_reply_obj = 0;
                     }
                     if t.blk_kind == BLK_RECV { dequeue_from_eps(c); }
@@ -801,7 +801,7 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
                         let st = task_mut(sender);
                         st.saved_reply_obj = st.pending_reply_obj;
                         st.pending_reply_obj = reply_obj;
-                        crate::object::reply_obj_set(reply_obj, sender as i32);
+                        crate::object::reply_obj_set(reply_obj, sender as u64);
                         crate::object::reply_obj_set_grant(reply_obj, recv_can_grant);
                         st.state = ST_BLOCKED;
                         st.blk_kind = BLK_REPLY;
@@ -838,7 +838,7 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
             // pending notification, return any SC donated through the thread's
             // bound notification so the thread can passively wait for donations
             // from endpoint callers (maybeReturnSchedContext) (A33).
-            if ntfn != 0 && task_ref(thread).sc_donated_from >= 0 {
+            if ntfn != 0 && task_ref(thread).sc_donated_from != 0 {
                 let _ = return_donated_sc_locked(thread);
             }
             let t = task_mut(thread);
@@ -850,7 +850,7 @@ pub(crate) fn receive_ipc(thread: usize, ep_id: u64, is_blocking: bool, reply_ob
             // while the callee is blocked on receive (reply_obj_info exposes
             // this to a later receiveIPC's cancelIPC check).
             if reply_obj != 0 {
-                crate::object::reply_obj_set(reply_obj, thread as i32);
+                crate::object::reply_obj_set(reply_obj, thread as u64);
                 // seL4 receiveIPC: replyTCB.replyCanGrant = the Recv endpoint
                 // cap's capCanGrant (the replier's grant right).
                 crate::object::reply_obj_set_grant(reply_obj, recv_can_grant);
@@ -907,7 +907,7 @@ pub(crate) fn receive_signal(thread: usize, ntfn_id: u64, is_blocking: bool) {
     }
     // seL4 receiveSignal: maybeReturnSchedContext before blocking so the
     // thread can passively wait for SC donations.
-    if task_ref(thread).bound_ntfn != 0 && task_ref(thread).sc_donated_from >= 0 {
+    if task_ref(thread).bound_ntfn != 0 && task_ref(thread).sc_donated_from != 0 {
         let _ = return_donated_sc_locked(thread);
     }
     // Atomically consume a pending signal or queue as waiter (lost-wakeup fix).
@@ -984,15 +984,15 @@ pub(crate) fn donate_sc_locked(caller: usize, rid: usize) -> bool {
     // round-robin SC has period == 0 but is still a scheduling context.
     if ct.sc_obj == 0 || !crate::object::sc_live(ct.sc_obj) { return false; }
     let rt = task_ref(rid);
-    if rt.sc_obj != 0 || rt.sc_donated_from >= 0 { return false; }
+    if rt.sc_obj != 0 || rt.sc_donated_from != 0 { return false; }
     let obj = ct.sc_obj;
     task_mut(caller).set_sc(0);
     {
         let r = task_mut(rid);
         r.set_sc(obj);
-        r.sc_donated_from = caller as i32;
+        r.sc_donated_from = caller as u64;
         // seL4 schedContext_donate: sc->scTcb = dest.
-        if !r.sc_ptr.is_null() { unsafe { (*r.sc_ptr).tcb = rid as i32; } }
+        if !r.sc_ptr.is_null() { unsafe { (*r.sc_ptr).tcb = rid as u64; } }
     }
     true
 }
@@ -1001,18 +1001,18 @@ pub(crate) fn donate_sc_locked(caller: usize, rid: usize) -> bool {
 pub(crate) fn return_donated_sc_locked(tid: usize) -> bool {
     let srv = task_ref(tid);
     let donor = srv.sc_donated_from;
-    if donor < 0 { return false; }
+    if donor == 0 { return false; }
     let d = donor as usize;
     let obj = srv.sc_obj;
     {
         let s = task_mut(tid);
         s.set_sc(0);
-        s.sc_donated_from = -1;
+        s.sc_donated_from = 0;
     }
-    if d < task_count() && d != 0 {
+    if d != 0 && valid_tid(d) {
         let c = task_mut(d);
         c.set_sc(obj);
-        if !c.sc_ptr.is_null() { unsafe { (*c.sc_ptr).tcb = d as i32; } }
+        if !c.sc_ptr.is_null() { unsafe { (*c.sc_ptr).tcb = d as u64; } }
     }
     true
 }
@@ -1025,40 +1025,30 @@ pub(crate) fn return_donated_sc_locked(tid: usize) -> bool {
 /// Returns the donated SC object id (0 on failure, no state modified).
 #[inline(always)]
 pub(crate) fn fastpath_donate_sc_push(caller: usize, dest: usize, reply_obj: u64) {
-    let tb = tasks_base();
-    fastpath_donate_sc_push_t(tb, caller, dest, reply_obj);
-}
-
-/// Same as [`fastpath_donate_sc_push`] with the task-table base already
-/// snapshotted by the fastpath (avoids repeated atomic table loads).
-#[inline(always)]
-pub(crate) fn fastpath_donate_sc_push_t(
-    tbase: *const *mut Task, caller: usize, dest: usize, reply_obj: u64,
-) {
-    let ct = unsafe { task_at(tbase, caller) };
+    let ct = task_ref(caller);
     let sc = ct.sc_obj;
     let sc_ptr = ct.sc_ptr;
     debug_assert!(sc != 0 && !sc_ptr.is_null());
-    debug_assert!(unsafe { task_at(tbase, dest) }.sc_obj == 0 && dest != caller);
+    debug_assert!(task_ref(dest).sc_obj == 0 && dest != caller);
     // seL4 fastpath_call MCS: the SC is moved to the passive dest by pointer
     // only (tcbSchedContext = sc, scTcb = dest), then reply_push(sc, reply)
     // links the reply object as the SC's call-stack head.
     {
-        let c = unsafe { task_mut_at(tbase, caller) };
+        let c = task_mut(caller);
         c.sc_obj = 0;
         c.sc_ptr = core::ptr::null_mut();
     }
     {
-        let r = unsafe { task_mut_at(tbase, dest) };
+        let r = task_mut(dest);
         r.sc_obj = sc;
         r.sc_ptr = sc_ptr;
-        r.sc_donated_from = caller as i32;
+        r.sc_donated_from = caller as u64;
         // seL4 fastpath_call MCS: sc->scTcb = dest.
-        if !sc_ptr.is_null() { unsafe { (*sc_ptr).tcb = dest as i32; } }
+        if !sc_ptr.is_null() { unsafe { (*sc_ptr).tcb = dest as u64; } }
     }
     // seL4 fastpath_call MCS: link the reply to the caller (replyTCBPtr) and
     // push it onto the donated SC's call stack in one ReplyState pass.
-    crate::object::reply_obj_link_and_push_sc(reply_obj, crate::object::reply_state_at(reply_obj), caller as i32, sc, sc_ptr);
+    crate::object::reply_obj_link_and_push_sc(reply_obj, crate::object::reply_state_at(reply_obj), caller as u64, sc, sc_ptr);
 }
 
 /// seL4 `schedContext_donate(sc, caller)` on the ReplyRecv fastpath: the server
@@ -1067,31 +1057,22 @@ pub(crate) fn fastpath_donate_sc_push_t(
 /// relation was verified (`srv.sc_donated_from == caller`).
 #[inline(always)]
 pub(crate) fn fastpath_return_sc_to_caller(tid: usize, caller: usize) {
-    fastpath_return_sc_to_caller_t(tasks_base(), tid, caller);
-}
-
-/// Same as [`fastpath_return_sc_to_caller`] with the task-table base already
-/// snapshotted by the fastpath.
-#[inline(always)]
-pub(crate) fn fastpath_return_sc_to_caller_t(
-    tbase: *const *mut Task, tid: usize, caller: usize,
-) {
-    let srv = unsafe { task_at(tbase, tid) };
+    let srv = task_ref(tid);
     let obj = srv.sc_obj;
     let sc_ptr = srv.sc_ptr;
-    debug_assert!(srv.sc_donated_from == caller as i32);
+    debug_assert!(srv.sc_donated_from == caller as u64);
     {
-        let s = unsafe { task_mut_at(tbase, tid) };
+        let s = task_mut(tid);
         s.sc_obj = 0;
         s.sc_ptr = core::ptr::null_mut();
-        s.sc_donated_from = -1;
+        s.sc_donated_from = 0;
     }
     {
-        let c = unsafe { task_mut_at(tbase, caller) };
+        let c = task_mut(caller);
         c.sc_obj = obj;
         c.sc_ptr = sc_ptr;
         // seL4 fastpath_reply_recv MCS: sc->scTcb = caller.
-        if !sc_ptr.is_null() { unsafe { (*sc_ptr).tcb = caller as i32; } }
+        if !sc_ptr.is_null() { unsafe { (*sc_ptr).tcb = caller as u64; } }
     }
 }
 
@@ -1101,9 +1082,8 @@ pub fn cancel_badged_sends(ep_id: u64, badge: u64) -> u64 {
     let e = ep(ep_id);
     let mut keep: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
     let mut n = 0u64;
-    let tc = task_count();
     while let Some(sid) = e.senders.pop() {
-        if sid < tc && task_ref(sid).blk_badge == badge && task_ref(sid).blk_kind == BLK_SEND {
+        if valid_tid(sid) && task_ref(sid).blk_badge == badge && task_ref(sid).blk_kind == BLK_SEND {
             clear_queue_slot(sid, true);
             if task_ref(sid).state == ST_BLOCKED {
                 let t = task_mut(sid);

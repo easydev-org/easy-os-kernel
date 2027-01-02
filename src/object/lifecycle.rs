@@ -224,7 +224,7 @@ pub fn destroy_by_kind(id: u64, kind: crate::cap::ObjKind) -> usize {
         ObjKind::Reply(_) => {
             let _bkl = crate::sync::BKL.lock();
             let target = reply_state_at(id).to();
-            if target >= 0 && (target as usize) < crate::sched::task_count() {
+            if target != 0 && crate::sched::valid_tid(target as usize) {
                 crate::sched::cancel_reply_target(target as usize, id);
             }
             0
@@ -306,10 +306,8 @@ fn destroy_entry_obj(i: usize, ty: ObjType) -> usize {
     match ty {
         ObjType::Tcb => {
             let bound = tcb_bound_tid(id);
-            if bound > 0 && (bound as usize) < crate::sched::task_count() {
-                let tid = bound as usize;
-                let _ = crate::sched::kill_task(tid);
-                crate::sched::detach_task_slot(tid);
+            if bound != 0 && crate::sched::valid_tid(bound as usize) {
+                let _ = crate::sched::kill_task(bound as usize);
             }
             crate::object::tcb_cte_unregister(frame);
         }
@@ -322,16 +320,16 @@ fn destroy_entry_obj(i: usize, ty: ObjType) -> usize {
             // the scheduler lock entirely.
             let (bound, sc, state) = {
                 let st = ntfn_state_mut(&mut (*objs())[i]);
-                (st.bound_tcb, st.sc, st.state)
+                (st.bound_tcb, st.sc, st.state())
             };
             if sc != 0 { crate::object::sc_unbind_ntfn(sc); }
-            if state != crate::object::NTFN_IDLE || bound >= 0 {
+            if state != crate::object::NTFN_IDLE || bound != 0 {
                 crate::object::unbind_notification_irq(id);
                 crate::sched::abort_notification_waiters(id);
             }
-            if bound >= 0 {
+            if bound != 0 {
                 let t = bound as usize;
-                if t > 0 && t < crate::sched::task_count() {
+                if crate::sched::valid_tid(t) {
                     let tk = crate::sched::task_mut(t);
                     if tk.bound_ntfn == id { tk.bound_ntfn = 0; }
                 }
@@ -349,7 +347,7 @@ fn destroy_entry_obj(i: usize, ty: ObjType) -> usize {
         }
         ObjType::SchedContext => {
             let bound = sc_state_mut(&mut (*objs())[i]).tcb;
-            if bound > 0 && (bound as usize) < crate::sched::task_count() {
+            if bound != 0 && crate::sched::valid_tid(bound as usize) {
                 crate::sched::unbind_sc_from_task(bound as usize);
             }
             crate::object::sc_unbind_ntfn(id);

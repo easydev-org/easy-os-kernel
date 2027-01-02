@@ -231,7 +231,7 @@ pub(super) fn prepare_tcb_finalise(tcb_id: u64) {
         }
     }
     let bound = object::tcb_bound_tid(tcb_id);
-    if bound >= 0 && (bound as usize) < sched::task_count() {
+    if bound != 0 && sched::valid_tid(bound as usize) {
         let _ = sched::suspend_task(bound as usize);
     }
 }

@@ -101,8 +101,7 @@ pub(crate) fn get_arg(tid: usize, i: usize) -> u64 {
 pub fn fastpath_try(tid: usize) -> bool {
     // easyos extension P0-1: delegated TCBs take the UnknownSyscall path.
     if crate::extension::syscall_delegate::delegated(tid) { return false; }
-    // Callers (arch entry paths) validate the current tid before dispatching;
-    // avoid the second TASKS_LEN load on every syscall.
+    // Callers (arch entry paths) validate the current tid before dispatching.
     let t = sched::task_fast(tid);
     // Direct indexed reads (the frame is a fixed [u64; TRAP_WORDS] array).
     let scno = t.regs[regs::SCNO_REG] as i64;
@@ -325,7 +324,7 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             };
             let out = {
                 let bound = object::tcb_bound_tid(id);
-                if bound > 0 && (bound as usize) < sched::task_count() {
+                if bound != 0 && sched::valid_tid(bound as usize) {
                     sched::task_ref(bound as usize).pref_cpu as u64
                 } else { 0 }
             };
@@ -385,7 +384,7 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
         SYS_DEBUG_DUMP_SCHEDULER => {
             // seL4 DebugDumpScheduler (CONFIG_PRINTING): report runnable TCBs.
             crate::serial::write_str("[mk] scheduler dump: tasks=");
-            crate::serial::write_u32(sched::task_count() as u32);
+            crate::serial::write_u32(sched::all_tids().count() as u32);
             crate::serial::write_str("\n");
             return scno;
         }
@@ -572,7 +571,7 @@ fn debug_capdl_dump(tid: usize) {
     w("}\ncaps {\n");
     // Per-TCB capability slots: CSpace root slots, VSpace/IPC buffer/fault
     // endpoint, plus the TCB's own CNode table.
-    for t in 1..sched::task_count() {
+    for t in sched::all_tids() {
         let tcb_id = sched::task_ref(t).tcb_obj;
         if tcb_id == 0 { continue; }
         if t == tid { /* root task: still printed like seL4's non-idle TCBs */ }
@@ -924,7 +923,7 @@ fn handle_recv(tid: usize, is_blocking: bool, can_reply: bool) {
         }
         ObjKind::Notification(ntfn_id) => {
             let bound = object::notification_bound_tcb(ntfn_id);
-            if !cap.can_receive() || (bound >= 0 && bound as usize != tid) {
+            if !cap.can_receive() || (bound != 0 && bound as usize != tid) {
                 let t = sched::task_mut(tid);
                 t.fault = object::FaultInfo { ty: FAULT_CAP, addr: cptr, in_receive_phase: true, ..object::FaultInfo::null() };
                 t.lookup_fault = error::LookupFault::missing_capability(0);

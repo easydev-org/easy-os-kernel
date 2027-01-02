@@ -70,7 +70,7 @@ pub(super) fn decode_sched_control_invocation(a: &Args, core: u64, length: u64) 
         (budget_ticks, period_ticks)
     };
     let bound = object::sc_bound_task(sc_id);
-    let bound_tid = if bound > 0 && (bound as usize) < sched::task_count() { bound as usize } else { 0 };
+    let bound_tid = if bound != 0 && sched::valid_tid(bound as usize) { bound as usize } else { 0 };
     // seL4 invokeSchedControl_ConfigureFlags:
     //   * budget == period           -> refill_new(..., period 0)
     //   * active SC + runnable bound -> refill_update(period, budget, max_refills)
@@ -143,11 +143,11 @@ pub(super) fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: boo
             let c = extra.caps[0];
             match c.kind() {
                 ObjKind::Tcb(tcb_id) => {
-                    if object::sc_bound_task(sc_id) >= 0 || object::tcb_sc(tcb_id) != 0 { return Err(SE_ILLEGAL_OPERATION); }
+                    if object::sc_bound_task(sc_id) != 0 || object::tcb_sc(tcb_id) != 0 { return Err(SE_ILLEGAL_OPERATION); }
                     // seL4 decodeSchedContext_Bind: a blocked target TCB requires
                     // a schedulable (released) SC.
                     let btid = object::tcb_bound_tid(tcb_id);
-                    if btid > 0 && (btid as usize) < sched::task_count() {
+                    if btid != 0 && sched::valid_tid(btid as usize) {
                         let bt = sched::task_ref(btid as usize);
                         let blocked = bt.state == sched::ST_BLOCKED;
                         if blocked && !object::sc_released(sc_id) { return Err(SE_ILLEGAL_OPERATION); }
@@ -155,7 +155,7 @@ pub(super) fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: boo
                     object::sc_bind(sc_id, object::tcb_bound_tid(tcb_id) as usize);
                     object::tcb_set_sc(tcb_id, sc_id);
                     let bound = object::tcb_bound_tid(tcb_id);
-                    if bound > 0 && (bound as usize) < sched::task_count() {
+                    if bound != 0 && sched::valid_tid(bound as usize) {
                         if let Some((b, p)) = object::sc_config(sc_id) {
                             sched::bind_sc_refills_pub(bound as usize, sc_id, b, p);
                         }
@@ -183,9 +183,9 @@ pub(super) fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: boo
                 ObjKind::Tcb(tcb_id) => {
                     let bound = object::tcb_bound_tid(tcb_id);
                     if object::sc_bound_task(sc_id) != bound { return Err(SE_ILLEGAL_OPERATION); }
-                    if bound > 0 && bound as usize == tid { return Err(SE_ILLEGAL_OPERATION); }
+                    if bound != 0 && bound as usize == tid { return Err(SE_ILLEGAL_OPERATION); }
                     object::tcb_set_sc(tcb_id, 0);
-                    if bound > 0 && (bound as usize) < sched::task_count() { sched::unbind_sc_from_task(bound as usize); }
+                    if bound != 0 && sched::valid_tid(bound as usize) { sched::unbind_sc_from_task(bound as usize); }
                     object::sc_unbind_task(if bound > 0 { bound as usize } else { 0 });
                     object::sc_unbind_replies(sc_id);
                     object::sc_complete_yield_to(sc_id);
@@ -204,8 +204,8 @@ pub(super) fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: boo
         }
         INV_SCHEDCONTEXTUNBIND => {
             let bound = object::sc_bound_task(sc_id);
-            if bound > 0 && bound as usize == tid { return Err(SE_ILLEGAL_OPERATION); }
-            if bound > 0 && (bound as usize) < sched::task_count() {
+            if bound != 0 && bound as usize == tid { return Err(SE_ILLEGAL_OPERATION); }
+            if bound != 0 && sched::valid_tid(bound as usize) {
                 sched::unbind_sc_from_task(bound as usize);
                 object::tcb_set_sc(object::tcb_of_task(bound as usize), 0);
             }
@@ -223,7 +223,7 @@ pub(super) fn decode_sched_context_invocation(a: &Args, sc_id: u64, is_call: boo
             // TCB that is not the current thread and whose priority is within
             // the caller's MCP.
             let bound = object::sc_bound_task(sc_id);
-            if bound <= 0 || (bound as usize) >= sched::task_count() {
+            if bound == 0 || !sched::valid_tid(bound as usize) {
                 return Err(SE_ILLEGAL_OPERATION); // inactive SC
             }
             let target = bound as usize;

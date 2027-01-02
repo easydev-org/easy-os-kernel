@@ -15,18 +15,7 @@ pub(super) fn decode_tcb_invocation(
     let tid = a.tid;
     let label = a.label as u32;
     let bound = object::tcb_bound_tid(tcb_id);
-    let mut target_tid = if bound > 0 && (bound as usize) < sched::task_count() { bound as usize } else { 0 };
-    match label {
-        INV_TCBCONFIGURE | INV_TCBSETSPACE | INV_TCBSETIPCBUFFER | INV_TCBWRITEREGISTERS
-        | INV_TCBSETSCHEDPARAMS | INV_TCBSETPRIORITY | INV_TCBSETMCPRIORITY
-        | INV_TCBSETTLSBASE | INV_TCBSETFLAGS | INV_TCBBINDNOTIFICATION
-        | INV_TCBRESUME | INV_TCBSUSPEND | INV_TCBCOPYREGISTERS | INV_TCBSETTIMEOUTENDPOINT => {
-            if target_tid == 0 {
-                if let Some(t) = sched::ensure_task_for_tcb(tcb_id) { target_tid = t; }
-            }
-        }
-        _ => {}
-    }
+    let target_tid = if bound != 0 && sched::valid_tid(bound as usize) { bound as usize } else { 0 };
     match label {
         INV_TCBREADREGISTERS => {
             if length < 2 { return Err(SE_TRUNCATED_MESSAGE); }
@@ -107,7 +96,7 @@ pub(super) fn decode_tcb_invocation(
                 _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
             };
             let src_tid = object::tcb_bound_tid(src_tcb);
-            let src_tid = if src_tid > 0 && (src_tid as usize) < sched::task_count() { src_tid as usize } else { 0 };
+            let src_tid = if src_tid != 0 && sched::valid_tid(src_tid as usize) { src_tid as usize } else { 0 };
             let suspend_src = flags & 1 != 0;
             let resume_target = flags & 2 != 0;
             let transfer_frame = flags & 4 != 0;
@@ -351,7 +340,7 @@ pub(super) fn decode_tcb_invocation(
                 if object::tcb_sc(tcb_id) != 0 && object::tcb_sc(tcb_id) != sc_id {
                     return Err(SE_ILLEGAL_OPERATION);
                 }
-                if object::sc_bound_task(sc_id) >= 0 && object::sc_bound_task(sc_id) as usize != target_tid {
+                if object::sc_bound_task(sc_id) != 0 && object::sc_bound_task(sc_id) as usize != target_tid {
                     return Err(SE_ILLEGAL_OPERATION);
                 }
                 if target_tid != 0 && sched::task_ref(target_tid).state == sched::ST_BLOCKED {
@@ -388,8 +377,8 @@ pub(super) fn decode_tcb_invocation(
                     object::tcb_set_sc(tcb_id, 0);
                 }
                 let old_tid = object::tcb_bound_tid(tcb_id);
-                let old_tid = if old_tid > 0 { old_tid as usize } else { target_tid };
-                if old_tid != 0 && old_tid < sched::task_count() {
+                let old_tid = if old_tid != 0 { old_tid as usize } else { target_tid };
+                if old_tid != 0 && sched::valid_tid(old_tid) {
                     sched::unbind_sc_from_task(old_tid);
                     object::sc_unbind_task(old_tid);
                 }
@@ -436,7 +425,7 @@ pub(super) fn decode_tcb_invocation(
         INV_TCBRESUME => {
             if target_tid != 0 {
                 let t = sched::task_ref(target_tid);
-                if t.state == sched::ST_SUSPENDED {
+                if t.state == sched::ST_SUSPENDED || t.state == sched::ST_INACTIVE {
                     sched::start_task(target_tid);
                 } else {
                     sched::resume_task(target_tid);
@@ -457,10 +446,10 @@ pub(super) fn decode_tcb_invocation(
             };
             if object::tcb_bound_ntfn(tcb_id) != 0 { return Err(SE_ILLEGAL_OPERATION); }
             if !ncap.can_receive() { return Err(SE_ILLEGAL_OPERATION); }
-            if object::notification_bound_tcb(ntfn_id) >= 0 { return Err(SE_ILLEGAL_OPERATION); }
+            if object::notification_bound_tcb(ntfn_id) != 0 { return Err(SE_ILLEGAL_OPERATION); }
             if object::notification_has_waiters(ntfn_id) { return Err(SE_ILLEGAL_OPERATION); }
             object::tcb_set_bound_ntfn(tcb_id, ntfn_id);
-            if !object::notification_bind_tcb(ntfn_id, if target_tid != 0 { target_tid as i32 } else { -1 }) {
+            if !object::notification_bind_tcb(ntfn_id, target_tid as u64) {
                 object::tcb_set_bound_ntfn(tcb_id, 0);
                 return Err(SE_ILLEGAL_OPERATION);
             }

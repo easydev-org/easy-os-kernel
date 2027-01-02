@@ -15,26 +15,28 @@ pub const NTFN_ACTIVE: u8 = 2;
 pub fn notify_signal(id: u64, badge: u64) -> bool {
     let _l = NOTIFY_LOCK.lock();
     let e = match entry(id) { Some(e) if e.ty == ObjType::Notification => e, _ => return false };
-    match ntfn_state_mut(e).state {
+    match ntfn_state_mut(e).state() {
         NTFN_IDLE => {
             let tcb = ntfn_state_mut(e).bound_tcb;
-            if tcb >= 0 {
+            if tcb != 0 {
                 if crate::sched::notification_wake_bound(tcb as usize, id, badge) {
                     return true;
                 }
             }
-            ntfn_state_mut(e).state = NTFN_ACTIVE;
-            ntfn_state_mut(e).badge = badge;
+            let st = ntfn_state_mut(e);
+            st.set_state(NTFN_ACTIVE);
+            st.badge = badge;
             true
         }
         NTFN_WAITING => {
-            if let Some(tid) = ntfn_state_mut(e).q.pop() {
+            if let Some(tid) = ntfn_state_mut(e).q_pop() {
                 crate::sched::clear_queue_slot_pub(tid, false);
                 crate::sched::notification_deliver_wake(tid, id, badge);
-                if ntfn_state_mut(e).q.head() == 0 { ntfn_state_mut(e).state = NTFN_IDLE; }
+                let st = ntfn_state_mut(e);
+                if st.q_is_empty() { st.set_state(NTFN_IDLE); }
                 return true;
             }
-            ntfn_state_mut(e).state = NTFN_IDLE;
+            ntfn_state_mut(e).set_state(NTFN_IDLE);
             true
         }
         NTFN_ACTIVE => {
@@ -46,14 +48,13 @@ pub fn notify_signal(id: u64, badge: u64) -> bool {
 }
 
 /// Fastpath view of a notification (called with NOTIFY_LOCK held):
-/// `(state, bound_tcb, wait-queue head tid (0 if empty))`.
+/// `(state, bound_tcb handle, wait-queue head handle (0 if empty))`.
 #[inline(always)]
-pub(crate) fn fastpath_ntfn_snapshot(id: u64) -> Option<(u8, i32, usize)> {
+pub(crate) fn fastpath_ntfn_snapshot(id: u64) -> Option<(u8, u64, usize)> {
     let e = entry(id)?;
     if e.ty != ObjType::Notification { return None; }
     let st = ntfn_state_mut(e);
-    let head = match st.q.head() { 0 => 0usize, h => (h - 1) as usize };
-    Some((st.state, st.bound_tcb, head))
+    Some((st.state(), st.bound_tcb, st.q_head() as usize))
 }
 
 /// Fastpath Waiting case: remove the head waiter `tid` from the notification
@@ -63,8 +64,8 @@ pub(crate) fn fastpath_ntfn_pop_head(id: u64, tid: usize) -> bool {
     match entry(id) {
         Some(e) => {
             let st = ntfn_state_mut(e);
-            st.q.remove(tid);
-            st.q.head() == 0
+            st.q_remove(tid);
+            st.q_is_empty()
         }
         None => false,
     }
@@ -72,7 +73,7 @@ pub(crate) fn fastpath_ntfn_pop_head(id: u64, tid: usize) -> bool {
 
 #[inline(always)]
 pub(crate) fn fastpath_ntfn_set_idle(id: u64) {
-    if let Some(e) = entry(id) { ntfn_state_mut(e).state = NTFN_IDLE; }
+    if let Some(e) = entry(id) { ntfn_state_mut(e).set_state(NTFN_IDLE); }
 }
 
 /// Fastpath Active case: OR the badge into the pending identifier.
@@ -86,19 +87,19 @@ pub(crate) fn fastpath_ntfn_or_active(id: u64, badge: u64) {
 pub(crate) fn fastpath_ntfn_set_active(id: u64, badge: u64) {
     if let Some(e) = entry(id) {
         let st = ntfn_state_mut(e);
-        st.state = NTFN_ACTIVE;
+        st.set_state(NTFN_ACTIVE);
         st.badge = badge;
     }
 }
 
 /// Wake the bound TCB if it is blocked on receive (seL4 sendSignal idle case).
-pub fn notification_bound_take(id: u64) -> Option<(i32, u64)> {
+pub fn notification_bound_take(id: u64) -> Option<(u64, u64)> {
     let _l = NOTIFY_LOCK.lock();
     let e = entry(id)?;
-    if e.ty != ObjType::Notification || ntfn_state_mut(e).state != NTFN_ACTIVE { return None; }
+    if e.ty != ObjType::Notification || ntfn_state_mut(e).state() != NTFN_ACTIVE { return None; }
     let b = ntfn_state_mut(e).badge;
     ntfn_state_mut(e).badge = 0;
-    ntfn_state_mut(e).state = NTFN_IDLE;
+    ntfn_state_mut(e).set_state(NTFN_IDLE);
     Some((ntfn_state_mut(e).bound_tcb, b))
 }
 
@@ -115,7 +116,7 @@ pub fn notification_exists(id: u64) -> bool {
 
 pub fn notification_state(id: u64) -> u8 {
     let Some(e) = entry(id) else { return 0 };
-    unsafe { core::ptr::read_volatile(&raw const ntfn_state_mut(e).state) }
+    unsafe { core::ptr::read_volatile(&raw const ntfn_state_mut(e).q_word) as u8 & 3 }
 }
 
 /// seL4 `receiveSignal` atomic wait: under NOTIFY_LOCK, if the notification
@@ -129,14 +130,15 @@ pub fn notification_try_wait(id: u64, tid: usize) -> Option<u64> {
     let _l = NOTIFY_LOCK.lock();
     let Some(e) = entry(id) else { return Some(0) };
     if e.ty != ObjType::Notification { return Some(0); }
-    if ntfn_state_mut(e).state == NTFN_ACTIVE {
+    if ntfn_state_mut(e).state() == NTFN_ACTIVE {
         let b = ntfn_state_mut(e).badge;
         ntfn_state_mut(e).badge = 0;
-        ntfn_state_mut(e).state = NTFN_IDLE;
+        ntfn_state_mut(e).set_state(NTFN_IDLE);
         return Some(b);
     }
-    ntfn_state_mut(e).state = NTFN_WAITING;
-    ntfn_state_mut(e).q.push(tid);
+    let st = ntfn_state_mut(e);
+    st.set_state(NTFN_WAITING);
+    st.q_push(tid);
     None
 }
 
@@ -144,8 +146,9 @@ pub fn notification_set_waiting(id: u64, tid: usize) {
     let _l = NOTIFY_LOCK.lock();
     if let Some(e) = entry(id) {
         if e.ty == ObjType::Notification {
-            ntfn_state_mut(e).state = NTFN_WAITING;
-            ntfn_state_mut(e).q.push(tid);
+            let st = ntfn_state_mut(e);
+            st.set_state(NTFN_WAITING);
+            st.q_push(tid);
         }
     }
 }
@@ -154,19 +157,20 @@ pub fn notification_remove_waiter(id: u64, tid: usize) {
     let _l = NOTIFY_LOCK.lock();
     if let Some(e) = entry(id) {
         if e.ty == ObjType::Notification {
-            ntfn_state_mut(e).q.remove(tid);
-            if ntfn_state_mut(e).q.head() == 0 && ntfn_state_mut(e).state == NTFN_WAITING { ntfn_state_mut(e).state = NTFN_IDLE; }
+            let st = ntfn_state_mut(e);
+            st.q_remove(tid);
+            if st.q_is_empty() && st.state() == NTFN_WAITING { st.set_state(NTFN_IDLE); }
         }
     }
 }
 
-pub fn notification_bind_tcb(notif_id: u64, tid: i32) -> bool {
+pub fn notification_bind_tcb(notif_id: u64, tid: u64) -> bool {
     let _l = NOTIFY_LOCK.lock();
     match entry(notif_id) {
         Some(e) if e.ty == ObjType::Notification => {
             // seL4: a notification can only be bound to one TCB; never silently
             // steal the binding from another TCB/notification.
-            if tid >= 0 {
+            if tid != 0 {
                 for i in crate::object::live_entry_addrs() {
                     if (*objs())[i].live && (*objs())[i].ty == ObjType::Notification
                         && ntfn_state_mut(&mut (*objs())[i]).bound_tcb == tid
@@ -186,7 +190,7 @@ pub fn notification_bind_tcb(notif_id: u64, tid: i32) -> bool {
 pub fn notification_unbind_tcb(notif_id: u64) {
     let _l = NOTIFY_LOCK.lock();
     if let Some(e) = entry(notif_id) {
-        if e.ty == ObjType::Notification { ntfn_state_mut(e).bound_tcb = -1; }
+        if e.ty == ObjType::Notification { ntfn_state_mut(e).bound_tcb = 0; }
     }
 }
 
@@ -194,16 +198,16 @@ pub fn notification_unbind_tcb(notif_id: u64) {
 pub fn notification_has_waiters(notif_id: u64) -> bool {
     let _l = NOTIFY_LOCK.lock();
     match entry(notif_id) {
-        Some(e) if e.ty == ObjType::Notification => ntfn_state_mut(e).q.head() != 0,
+        Some(e) if e.ty == ObjType::Notification => !ntfn_state_mut(e).q_is_empty(),
         _ => false,
     }
 }
 
-pub fn notification_bound_tcb(notif_id: u64) -> i32 {
+pub fn notification_bound_tcb(notif_id: u64) -> u64 {
     let _l = NOTIFY_LOCK.lock();
     match entry(notif_id) {
         Some(e) if e.ty == ObjType::Notification => ntfn_state_mut(e).bound_tcb,
-        _ => -1,
+        _ => 0,
     }
 }
 
@@ -236,10 +240,10 @@ pub fn notification_take_active(id: u64) -> Option<u64> {
     let _l = NOTIFY_LOCK.lock();
     let e = entry(id)?;
     if e.ty != ObjType::Notification { return None; }
-    if ntfn_state_mut(e).state != NTFN_ACTIVE { return None; }
+    if ntfn_state_mut(e).state() != NTFN_ACTIVE { return None; }
     let b = ntfn_state_mut(e).badge;
     ntfn_state_mut(e).badge = 0;
-    ntfn_state_mut(e).state = NTFN_IDLE;
+    ntfn_state_mut(e).set_state(NTFN_IDLE);
     Some(b)
 }
 
@@ -376,9 +380,6 @@ pub fn bind_irq_via_handler(handler_id: u64, notif_id: u64) -> bool {
     // replaces any previous notification for this line.
     let st = irq_state_mut(irq);
     st.notif = notif_id;
-    if let Some(e) = entry(notif_id) {
-        if e.ty == ObjType::Notification { ntfn_state_mut(e).irq = irq; }
-    }
     true
 }
 
@@ -387,16 +388,9 @@ pub fn unbind_notification_irq(notif_id: u64) -> bool {
     // IRQ line remembers the line in its NtfnState so teardown clears that one
     // line instead of scanning the 256-entry IRQ table.
     let mut found = false;
-    if let Some(e) = entry(notif_id) {
-        if e.ty == ObjType::Notification {
-            let st = ntfn_state_mut(e);
-            let irq = st.irq as usize;
-            if irq < 256 {
-                let is = unsafe { &mut (*IRQ_TABLE.get())[irq] };
-                if is.notif == notif_id { is.notif = 0; found = true; }
-            }
-            st.irq = 0xff;
-        }
+    for irq in 0..256usize {
+        let is = unsafe { &mut (*IRQ_TABLE.get())[irq] };
+        if is.notif == notif_id { is.notif = 0; found = true; }
     }
     found
 }

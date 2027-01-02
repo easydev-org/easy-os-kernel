@@ -27,8 +27,7 @@ fn mi_ok(info: u64) -> bool {
 #[inline(always)]
 pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     if !mi_ok(info) { return false; }
-    let tbase = tasks_base();
-    let cur = unsafe { task_at(tbase, tid) };
+    let cur = task_ref(tid);
     if cur.fault.ty != FAULT_NULL { return false; }
     let core = crate::smp::this_cpu() & (MAX_CORES - 1);
     if cur.pref_cpu as usize != core { return false; }
@@ -45,7 +44,7 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     let dest = match e.receivers.peek() { Some(d) => d, None => return false };
     if !valid_tid(dest) { return false; }
     if dest == tid { return false; }
-    let dt = unsafe { task_at(tbase, dest) };
+    let dt = task_ref(dest);
     // seL4 MCS: the destination must be blocked on receive and have no
     // pending reply object of its own (its reply object is the one it passed
     // to Recv, which the caller's Call links).
@@ -62,7 +61,7 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     // reply object it passed to Recv must exist and be linked to it.
     let reply_obj = dt.pending_reply_obj;
     if reply_obj == 0 { return false; }
-    if !crate::object::reply_obj_is_fp(reply_obj, dest as i32) { return false; }
+    if !crate::object::reply_obj_is_fp(reply_obj, dest as u64) { return false; }
     if dt.sc_obj != 0 { return false; }
     // cur.sc_ptr is the cached live ScState (null for an unbound/dead SC);
     // the slow path revalidates, so the fastpath does not re-deref the Entry.
@@ -82,7 +81,7 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
 
     // Message transfer (MRs + msgInfo + badge); <= 4 MRs, no extra caps.
     {
-        let rt = unsafe { task_mut_at(tbase, dest) };
+        let rt = task_mut(dest);
         for i in 0..len { regs::set_mr(&mut rt.regs, i, regs::get_mr(&cur.regs, i)); }
         regs::set(&mut rt.regs, regs::MSGINFO_REG, mi_new(mi_label(mi_from_word(info)), 0, 0, len as u64));
         regs::set(&mut rt.regs, regs::BADGE_REG, badge);
@@ -98,7 +97,7 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     // replyTCB pointer; replyCanGrant was already set by the receiver's Recv
     // endpoint cap (receiveIPC) and is preserved.
     {
-        let ct = unsafe { task_mut_at(tbase, tid) };
+        let ct = task_mut(tid);
         ct.saved_reply_obj = ct.pending_reply_obj;
         ct.pending_reply_obj = reply_obj;
         ct.state = ST_BLOCKED;
@@ -114,7 +113,7 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
     // seL4 fastpath_call MCS: the SC is moved to the passive dest, then
     // reply_push(sc, reply) links the reply object as the SC's call-stack
     // head (reply->replySC = sc only for the head).
-    fastpath_donate_sc_push_t(tbase, tid, dest, reply_obj);
+    fastpath_donate_sc_push(tid, dest, reply_obj);
     if donated_period != 0 {
         crate::object::sc_refill_unblock(donated_sc, crate::clock::now());
     }
@@ -132,8 +131,7 @@ pub(crate) fn fastpath_call(tid: usize, cptr: u64, info: u64) -> bool {
 #[inline(always)]
 pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: u64) -> bool {
     if !mi_ok(info) { return false; }
-    let tbase = tasks_base();
-    let cur = unsafe { task_at(tbase, tid) };
+    let cur = task_ref(tid);
     if cur.fault.ty != FAULT_NULL { return false; }
     let core = crate::smp::this_cpu() & (MAX_CORES - 1);
     if cur.pref_cpu as usize != core { return false; }
@@ -167,13 +165,13 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
         let r = crate::object::reply_state_at(reply_obj);
         if r.prev != 0 { return false; }
         let to = r.to();
-        if to < 0 { return false; }
+        if to == 0 { return false; }
         (to, r.sc)
     };
     let caller = caller_i as usize;
-    if caller == 0 || caller >= TASKS_LEN.load(Ordering::Relaxed) { return false; }
+    if !valid_tid(caller) { return false; }
     if caller == tid { return false; }
-    let ct = unsafe { task_at(tbase, caller) };
+    let ct = task_ref(caller);
     if ct.pending_reply_obj != reply_obj || ct.state != ST_BLOCKED || ct.blk_kind != BLK_REPLY {
         return false;
     }
@@ -203,7 +201,7 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     // Set the server BlockedOnReceive on the endpoint with the reply object and
     // record replyCanGrant from this Recv endpoint cap (seL4 endpoint.c).
     {
-        let st = unsafe { task_mut_at(tbase, tid) };
+        let st = task_mut(tid);
         st.state = ST_BLOCKED;
         st.blk_kind = BLK_RECV;
         st.blk_obj = ep_id;
@@ -216,11 +214,11 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
     // replyCanGrant) and pop it from the SC call stack (validated head) in a
     // single ReplyState pass, then push the server on the endpoint's receive
     // queue.
-    crate::object::reply_obj_link_and_pop_head_sc(reply_obj, tid as i32, ep_cap.can_grant(), sc_ptr_before);
+    crate::object::reply_obj_link_and_pop_head_sc(reply_obj, tid as u64, ep_cap.can_grant(), sc_ptr_before);
     e.receivers.push_valid(tid);
     // Donate the SC back to the caller (schedContext_donate).
-    if cur.sc_donated_from == caller as i32 {
-        fastpath_return_sc_to_caller_t(tbase, tid, caller);
+    if cur.sc_donated_from == caller as u64 {
+        fastpath_return_sc_to_caller(tid, caller);
     } else {
         let _ = return_donated_sc_locked(tid);
     }
@@ -233,7 +231,7 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
             // 3, Timeout: 19). The label-0 reply always restarts the thread.
             let _ = crate::sched::ipc::handle_fault_reply(caller, tid);
         }
-        let ct = unsafe { task_mut_at(tbase, caller) };
+        let ct = task_mut(caller);
         ct.pending_reply_obj = ct.saved_reply_obj;
         ct.saved_reply_obj = 0;
         // A fault reply restarts the caller with the register context written
@@ -303,8 +301,7 @@ pub(crate) fn fastpath_signal(tid: usize, cptr: u64) -> bool {
 /// entering the slow path).
 #[inline]
 pub(crate) fn fastpath_signal_pre(tid: usize, cptr: u64) -> bool {
-    let tbase = tasks_base();
-    let cur = unsafe { task_at(tbase, tid) };
+    let cur = task_ref(tid);
     if cur.fault.ty != FAULT_NULL { return false; }
     let core = crate::smp::this_cpu() & (MAX_CORES - 1);
     if cur.pref_cpu as usize != core { return false; }
@@ -333,7 +330,7 @@ pub(crate) fn fastpath_signal_pre(tid: usize, cptr: u64) -> bool {
             return true;
         }
         crate::object::NTFN_IDLE => {
-            if bound < 0 {
+            if bound == 0 {
                 crate::object::fastpath_ntfn_set_active(ntfn_id, badge);
                 return true;
             }
@@ -343,7 +340,7 @@ pub(crate) fn fastpath_signal_pre(tid: usize, cptr: u64) -> bool {
             // on its own bound notification too).
             let dest = bound as usize;
             if !valid_tid(dest) { return false; }
-            let dt = unsafe { task_at(tbase, dest) };
+            let dt = task_ref(dest);
             if !(dt.state == ST_BLOCKED && dt.blk_kind == BLK_RECV) { return false; }
             // Wake the bound TCB blocked on receive (seL4 sendSignal Idle +
             // cancelIPC_fp). Same checks as the slow notification_wake_bound.
@@ -360,7 +357,7 @@ pub(crate) fn fastpath_signal_pre(tid: usize, cptr: u64) -> bool {
             if dt.prio > cur.prio { return false; }
             // ---- point of no return ----
             let _sl = crate::sync::sched_lock_nosave();
-            let rt = unsafe { task_mut_at(tbase, dest) };
+            let rt = task_mut(dest);
             crate::sched::dequeue_from_eps(dest);
             rt.blk_kind = BLK_NONE;
             rt.blk_obj = 0;
@@ -384,7 +381,7 @@ pub(crate) fn fastpath_signal_pre(tid: usize, cptr: u64) -> bool {
         crate::object::NTFN_WAITING => {
             let dest = head;
             if !valid_tid(dest) || dest == tid { return false; }
-            let dt = unsafe { task_at(tbase, dest) };
+            let dt = task_ref(dest);
             if !(dt.state == ST_BLOCKED && dt.blk_kind == BLK_NOTIFY && dt.blk_obj == ntfn_id) { return false; }
             if dt.fault.ty != FAULT_NULL { return false; }
             if dt.domain != cur.domain { return false; }
@@ -400,7 +397,7 @@ pub(crate) fn fastpath_signal_pre(tid: usize, cptr: u64) -> bool {
             // ---- point of no return ----
             let _sl = crate::sync::sched_lock_nosave();
             let empty = crate::object::fastpath_ntfn_pop_head(ntfn_id, dest);
-            let rt = unsafe { task_mut_at(tbase, dest) };
+            let rt = task_mut(dest);
             rt.blk_kind = BLK_NONE;
             rt.blk_obj = 0;
             rt.last_badge = badge;
@@ -465,8 +462,7 @@ fn ntfn_pending(t: &Task) -> bool {
 pub(crate) fn fastpath_send(tid: usize, cptr: u64, info: u64) -> bool {
     if !fp_ext_on() { return false; }
     if !mi_ok(info) { return false; }
-    let tbase = tasks_base();
-    let cur = unsafe { task_at(tbase, tid) };
+    let cur = task_ref(tid);
     if cur.fault.ty != FAULT_NULL { return false; }
     let core = crate::smp::this_cpu() & (MAX_CORES - 1);
     if cur.pref_cpu as usize != core { return false; }
@@ -481,7 +477,7 @@ pub(crate) fn fastpath_send(tid: usize, cptr: u64, info: u64) -> bool {
     let e = ep(ep_id);
     let dest = match e.receivers.peek() { Some(d) => d, None => return false };
     if !valid_tid(dest) || dest == tid { return false; }
-    let dt = unsafe { task_at(tbase, dest) };
+    let dt = task_ref(dest);
     if dt.state != ST_BLOCKED || dt.blk_kind != BLK_RECV { return false; }
     if dt.fault.ty != FAULT_NULL { return false; }
     if dt.pref_cpu as usize != core { return false; }
@@ -511,7 +507,7 @@ pub(crate) fn fastpath_send(tid: usize, cptr: u64, info: u64) -> bool {
     let badge = cap.badge();
     let len = mi_length(mi_from_word(info)) as usize;
     {
-        let rt = unsafe { task_mut_at(tbase, dest) };
+        let rt = task_mut(dest);
         for i in 0..len { regs::set_mr(&mut rt.regs, i, regs::get_mr(&cur.regs, i)); }
         regs::set(&mut rt.regs, regs::MSGINFO_REG, mi_new(mi_label(mi_from_word(info)), 0, 0, len as u64));
         regs::set(&mut rt.regs, regs::BADGE_REG, badge);
@@ -541,8 +537,7 @@ pub(crate) fn fastpath_recv(tid: usize, cptr: u64, is_blocking: bool, reply_cptr
     // Blocking receives only: a non-blocking receive's failed-transfer
     // semantics stay on the slow path.
     if !is_blocking { return false; }
-    let tbase = tasks_base();
-    let cur = unsafe { task_at(tbase, tid) };
+    let cur = task_ref(tid);
     if cur.fault.ty != FAULT_NULL { return false; }
     let core = crate::smp::this_cpu() & (MAX_CORES - 1);
     if cur.pref_cpu as usize != core { return false; }
@@ -559,7 +554,7 @@ pub(crate) fn fastpath_recv(tid: usize, cptr: u64, is_blocking: bool, reply_cptr
     let e = ep(ep_id);
     let sender = match e.senders.peek() { Some(s) => s, None => return false };
     if !valid_tid(sender) || sender == tid { return false; }
-    let st = unsafe { task_at(tbase, sender) };
+    let st = task_ref(sender);
     if st.state != ST_BLOCKED || st.blk_kind != BLK_SEND { return false; }
     if st.blk_is_call { return false; }
     if st.fault.ty != FAULT_NULL { return false; }
@@ -592,14 +587,14 @@ pub(crate) fn fastpath_recv(tid: usize, cptr: u64, is_blocking: bool, reply_cptr
     let badge = st.blk_badge;
     let len = mi_length(mi_from_word(mi)) as usize;
     {
-        let rt = unsafe { task_mut_at(tbase, tid) };
+        let rt = task_mut(tid);
         for i in 0..len { regs::set_mr(&mut rt.regs, i, regs::get_mr(&st.regs, i)); }
         regs::set(&mut rt.regs, regs::MSGINFO_REG, mi_new(mi_label(mi_from_word(mi)), 0, 0, len as u64));
         regs::set(&mut rt.regs, regs::BADGE_REG, badge);
         rt.last_badge = badge;
     }
     {
-        let s = unsafe { task_mut_at(tbase, sender) };
+        let s = task_mut(sender);
         s.blk_kind = BLK_NONE;
         s.blk_obj = 0;
         s.queued_send_ep = 0;

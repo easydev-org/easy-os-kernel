@@ -27,7 +27,7 @@ pub(super) fn decode_domain_invocation(a: &Args, length: u64) -> Result<(), u64>
             };
             object::tcb_set_domain(tcb_id, domain as u8);
             let bound = object::tcb_bound_tid(tcb_id);
-            if bound > 0 && (bound as usize) < sched::task_count() {
+            if bound != 0 && sched::valid_tid(bound as usize) {
                 sched::set_task_domain(bound as usize, domain as u8);
                 if bound as usize == tid { sched::request_resched(); }
             }

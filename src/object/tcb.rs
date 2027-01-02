@@ -38,6 +38,8 @@ pub fn init_tcb_object_memory(base: u64) {
         }
         let st = (base + crate::cap::tcb_state_offset() as u64) as *mut TcbObjectState;
         core::ptr::write(st, crate::sched::Task::new());
+        // seL4: a freshly created TCB object is ThreadState_Inactive.
+        (*st).state = crate::sched::ST_INACTIVE;
     }
 }
 
@@ -87,31 +89,27 @@ pub fn tcb_config(tcb_id: u64) -> Option<(u64, u64)> {
     tcb_with_state(tcb_id, |s| (s.entry, s.user_rsp))
 }
 
-pub fn tcb_bound_tid(tcb_id: u64) -> i32 {
-    tcb_with_state(tcb_id, |s| s.tid).unwrap_or(-1)
+/// Thread handle (`tcb_t*`) of a TCB object, or 0 if not a live TCB. In seL4
+/// the TCB object *is* the thread; this is its state pointer.
+pub fn tcb_bound_tid(tcb_id: u64) -> u64 {
+    tcb_state_ptr(tcb_id).unwrap_or(0)
 }
 
+#[allow(dead_code)]
 pub fn tcb_create_for_task(tid: usize) -> u64 {
-    let id = match crate::object::create(ObjType::Tcb) { Some(id) => id, None => return 0 };
-    tcb_set_tid(id, tid as i32);
-    id
+    let _ = tid;
+    match crate::object::create(ObjType::Tcb) { Some(id) => id, None => 0 }
 }
 
 #[allow(dead_code)]
 pub fn tcb_of_task(tid: usize) -> u64 {
-    if tid == 0 || tid >= crate::sched::task_count() { return 0; }
-    for i in crate::object::live_entry_addrs() {
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb
-            && tcb_bound_tid(crate::object::obj_id_at(i)) == tid as i32 {
-            return crate::object::obj_id_at(i);
-        }
-    }
-    0
+    if !crate::sched::valid_tid(tid) { return 0; }
+    crate::sched::task_ref(tid).tcb_obj
 }
 
-pub fn tcb_set_tid(tcb_id: u64, tid: i32) {
-    let _ = tcb_with_state(tcb_id, |s| { s.tid = tid; });
-}
+/// Kept for callers that used to record a dense tid: the handle is derived
+/// from the TCB object pointer itself (no separate field).
+pub fn tcb_set_tid(_tcb_id: u64, _tid: u64) {}
 
 /// Get the capability in one of the TCB's embedded CNode slots.
 /// Read the cap stored in TCB embedded slot `slot` of live TCB `tcb_id`.
@@ -132,7 +130,7 @@ pub fn tcb_slot(tcb_id: u64, slot: usize) -> crate::cap::Cap {
 /// (`root_cap` / `ipcbuf_cap` / `fault_cap` / `timeout_cap`).
 pub fn tcb_mirror_slot(tcb_id: u64, slot: usize, cap: crate::cap::Cap) {
     let tid = tcb_bound_tid(tcb_id);
-    if tid > 0 && (tid as usize) < crate::sched::task_count() {
+    if tid != 0 && crate::sched::valid_tid(tid as usize) {
         let t = crate::sched::task_mut(tid as usize);
         match slot {
             crate::cap::TCB_CTABLE => t.root_cap = cap,
@@ -336,7 +334,7 @@ pub fn tcb_regs(tcb_id: u64) -> [u64; crate::arch::TRAP_WORDS] {
         return unsafe { tcb_state_mut(b).regs };
     }
     let tid = tcb_bound_tid(tcb_id);
-    if tid > 0 && (tid as usize) < crate::sched::task_count() {
+    if tid != 0 && crate::sched::valid_tid(tid as usize) {
         return crate::sched::task_ref(tid as usize).regs;
     }
     [0u64; crate::arch::TRAP_WORDS]
@@ -355,7 +353,7 @@ pub fn tcb_set_regs(tcb_id: u64, regs: &[u64]) {
         return;
     }
     let tid = tcb_bound_tid(tcb_id);
-    if tid > 0 && (tid as usize) < crate::sched::task_count() {
+    if tid != 0 && crate::sched::valid_tid(tid as usize) {
         let t = crate::sched::task_mut(tid as usize);
         for k in 0..n { t.regs[k] = regs[k]; }
         #[cfg(target_arch = "riscv64")]
@@ -546,7 +544,7 @@ pub fn sc_add_refill(sc_id: u64, budget: u64, period: u64) -> bool {
     if budget == 0 || period == 0 { return false; }
     match idx(sc_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext
-            && sc_state_mut(&mut (*objs())[i]).tcb < 0 =>
+            && sc_state_mut(&mut (*objs())[i]).tcb == 0 =>
         {
             let n = sc_state_mut(&mut (*objs())[i]).refill_n as usize;
             if n == 0 || n >= sc_refill_cap(&(*objs())[i]) { return false; }
@@ -866,40 +864,32 @@ pub fn sc_bind(sc_id: u64, tid: usize) -> bool {
     match idx(sc_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
             let cur = sc_state_mut(&mut (*objs())[i]).tcb;
-            if cur >= 0 && cur as usize != tid { return false; }
-            sc_state_mut(&mut (*objs())[i]).tcb = tid as i32;
+            if cur != 0 && cur as usize != tid { return false; }
+            sc_state_mut(&mut (*objs())[i]).tcb = tid as u64;
             true
         }
         _ => false,
     }
 }
 
-pub fn unbind_tcb_task(tid: usize) {
-    if tid == 0 || tid >= crate::sched::task_count() { return; }
-    let t = tid;
-    for i in crate::object::live_entry_addrs() {
-        let id = crate::object::obj_id_at(i);
-        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb && tcb_bound_tid(id) == t as i32 {
-            tcb_set_tid(id, -1);
-        }
-    }
-}
+pub fn unbind_tcb_task(_tid: usize) {}
 
 pub fn release_task_objects(tid: usize) {
-    if tid == 0 || tid >= crate::sched::task_count() { return; }
-    let t = tid;
+    if !crate::sched::valid_tid(tid) { return; }
+    let t = tid as u64;
     for i in crate::object::live_entry_addrs() {
         if !(*objs())[i].live { continue; }
         match (*objs())[i].ty {
             ObjType::SchedContext => {
-                if sc_state_mut(&mut (*objs())[i]).tcb == t as i32 { sc_state_mut(&mut (*objs())[i]).tcb = -1; }
+                if sc_state_mut(&mut (*objs())[i]).tcb == t { sc_state_mut(&mut (*objs())[i]).tcb = 0; }
             }
             ObjType::Notification => {
-                if ntfn_state_mut(&mut (*objs())[i]).bound_tcb == t as i32 { ntfn_state_mut(&mut (*objs())[i]).bound_tcb = -1; }
+                if ntfn_state_mut(&mut (*objs())[i]).bound_tcb == t { ntfn_state_mut(&mut (*objs())[i]).bound_tcb = 0; }
                 let _nl = NOTIFY_LOCK.lock();
-                ntfn_state_mut(&mut (*objs())[i]).q.remove(tid);
-                if ntfn_state_mut(&mut (*objs())[i]).q.head() == 0 && ntfn_state_mut(&mut (*objs())[i]).state == NTFN_WAITING {
-                    ntfn_state_mut(&mut (*objs())[i]).state = NTFN_IDLE;
+                let st = ntfn_state_mut(&mut (*objs())[i]);
+                st.q_remove(tid);
+                if st.q_is_empty() && st.state() == NTFN_WAITING {
+                    st.set_state(NTFN_IDLE);
                 }
             }
             _ => {}
@@ -913,8 +903,8 @@ pub fn sc_unbind_tcb_by_sc(sc_id: u64) {
     if let Some(i) = idx(sc_id) {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext {
             let t = sc_state_mut(&mut (*objs())[i]).tcb;
-            sc_state_mut(&mut (*objs())[i]).tcb = -1;
-            if t >= 0 && (t as usize) < crate::sched::task_count() {
+            sc_state_mut(&mut (*objs())[i]).tcb = 0;
+            if t != 0 && crate::sched::valid_tid(t as usize) {
                 crate::sched::unbind_sc_from_task(t as usize);
             }
         }
@@ -922,22 +912,22 @@ pub fn sc_unbind_tcb_by_sc(sc_id: u64) {
 }
 
 pub fn sc_unbind_task(tid: usize) -> u64 {
-    if tid == 0 || tid >= crate::sched::task_count() { return 0; }
+    if !crate::sched::valid_tid(tid) { return 0; }
     for i in crate::object::live_entry_addrs() {
         if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext
-            && sc_state_mut(&mut (*objs())[i]).tcb == tid as i32
+            && sc_state_mut(&mut (*objs())[i]).tcb == tid as u64
         {
-            sc_state_mut(&mut (*objs())[i]).tcb = -1;
+            sc_state_mut(&mut (*objs())[i]).tcb = 0;
             return crate::object::obj_id_at(i);
         }
     }
     0
 }
 
-pub fn sc_bound_task(sc_id: u64) -> i32 {
+pub fn sc_bound_task(sc_id: u64) -> u64 {
     match idx(sc_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => sc_state_mut(&mut (*objs())[i]).tcb,
-        _ => -1,
+        _ => 0,
     }
 }
 
@@ -1049,7 +1039,7 @@ pub fn sc_charge_consumed(sc_id: u64, n: u64) {
 pub fn sc_bind_ntfn(sc_id: u64, ntfn_id: u64) -> bool {
     let si = match idx(sc_id) { Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => i, _ => return false };
     let ni = match idx(ntfn_id) { Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::Notification => i, _ => return false };
-    if sc_state_mut(&mut (*objs())[si]).tcb >= 0 || sc_state_mut(&mut (*objs())[si]).ntfn != 0 { return false; }
+    if sc_state_mut(&mut (*objs())[si]).tcb != 0 || sc_state_mut(&mut (*objs())[si]).ntfn != 0 { return false; }
     if ntfn_state_mut(&mut (*objs())[ni]).sc != 0 { return false; }
     ntfn_state_mut(&mut (*objs())[ni]).sc = sc_id;
     sc_state_mut(&mut (*objs())[si]).ntfn = ntfn_id;
@@ -1408,7 +1398,7 @@ pub fn task_of_vcpu(vcpu_id: u64) -> Option<usize> {
     let t = vcpu_tcb(vcpu_id);
     if t == 0 { return None; }
     let tid = tcb_bound_tid(t);
-    if tid > 0 && (tid as usize) < crate::sched::task_count() { Some(tid as usize) } else { None }
+    if tid != 0 && crate::sched::valid_tid(tid as usize) { Some(tid as usize) } else { None }
 }
 
 /// Generic VCPU register access for the x86 ReadVMCS/WriteVMCS invocations.
@@ -1485,9 +1475,9 @@ pub fn sc_unbind_replies(sc_id: u64) {
 /// the target's yield flag lives in the task. Drop any task's sc_yield_from
 /// pointing at this SC.
 pub fn sc_complete_yield_to(sc_id: u64) {
-    for tid in 1..crate::sched::task_count() {
+    for tid in crate::sched::all_tids() {
         let t = crate::sched::task_mut(tid);
-        if t.sc_obj == sc_id { t.sc_yield_from = -1; }
+        if t.sc_obj == sc_id { t.sc_yield_from = 0; }
     }
 }
 
@@ -1528,10 +1518,12 @@ pub fn sc_core(sc_id: u64) -> u64 {
 /// seL4 `sc_released(sc)` evaluated for the TCB currently attached to `sc_id`:
 /// the SC is schedulable (has budget) and its head refill has remaining budget.
 pub fn sc_released_for_tcb(sc_id: u64, tid: usize) -> bool {
-    let _ = tid;
     match idx(sc_id) {
         Some(i) if (*objs())[i].live && (*objs())[i].ty == ObjType::SchedContext => {
             let e = &(*objs())[i];
+            let bound = sc_state_mut(e).tcb;
+            // The SC is only released for the TCB it is bound to (or unbound).
+            if tid != 0 && bound != 0 && bound != tid as u64 { return false; }
             if sc_state_mut(e).refill_max == 0 { return false; }
             let h = refill_head_val(e);
             // seL4 sc_released: refill_ready (head rTime <= now) and sufficient

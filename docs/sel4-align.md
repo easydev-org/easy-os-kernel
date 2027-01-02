@@ -490,8 +490,14 @@ Remaining tracked structural deviations (not behavioural / ABI-visible):
     untyped memory; the radix is carried by the capability and the kernel
     keeps only a derived `CapTable` view cache (validated/released on
     destroy), no descriptor map.
-  Still global: `TASKS_VEC` (scheduler task slots; the `tcb_t` state itself
-  lives in the TCB object's untyped memory).
+  * `TASKS_VEC` / `TASKS_PTR` / `TASKS_LEN` are gone: there is no scheduler
+    task table. A thread handle is the kernel pointer (`tcb_t*`) of its TCB
+    object's in-memory state (0 = idle/none, seL4 `tcb_t*`); thread iteration
+    walks the live TCB objects (`tcb_states`), queue links (endpoint/ready/
+    release) are 64-bit handles, a `WaitQ` is a single circular head pointer
+    (Endpoint/NtfnState stay 16/32 bytes), ReplyState/ScState/NtfnState store
+    `tcb_t*` handles, and `valid_tid` validates the handle through the state's
+    own `tcb_self`/`tcb_obj` fields.
 - **syscall.rs** has been split per object (`src/syscall/<object>.rs`:
   asid, cnode, domain, ept, ioport, irq, schedctx, tcb, untyped, vcpu,
   vspace — mirroring seL4 `src/object/*.c` + `src/arch/*/kernel/vspace.c`);

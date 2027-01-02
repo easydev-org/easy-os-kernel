@@ -101,7 +101,7 @@ pub fn commit_time(now: u64) -> u64 { commit_time_for(cur_tid(), now) }
 pub fn commit_time_for(tid: usize, now: u64) -> u64 {
     let c = core_idx();
     let consumed = CONSUMED[c].swap(0, Ordering::Relaxed);
-    if tid == 0 || !valid_tid(tid) { return consumed; }
+    if !valid_tid(tid) { return consumed; }
     let t = task_ref(tid);
     let sc = t.sc_obj;
     if sc == 0 || !crate::object::sc_live(sc) { return consumed; }
@@ -178,7 +178,7 @@ pub fn postpone(tid: usize) {
 
 /// seL4 `chargeBudget(consumed, canTimeoutFault)`.
 pub fn charge_budget(tid: usize, consumed: u64, can_timeout_fault: bool) -> u64 {
-    if tid == 0 || !valid_tid(tid) { return 0; }
+    if !valid_tid(tid) { return 0; }
     let sc = task_ref(tid).sc_obj;
     // Callers update timestamps first (MCS_DO_IF_BUDGET / timer_check /
     // handleYield), so `cur_time()` is the reference time. Do NOT clamp with
@@ -211,7 +211,7 @@ pub fn charge_budget(tid: usize, consumed: u64, can_timeout_fault: bool) -> u64 
 /// (which may deliver a Timeout fault) and false.
 pub fn check_budget() -> bool {
     let tid = cur_tid();
-    if tid == 0 || !valid_tid(tid) { return true; }
+    if !valid_tid(tid) { return true; }
     let sc = task_ref(tid).sc_obj;
     let now = cur_time();
     let consumption = CONSUMED[core_idx()].load(Ordering::Relaxed);
@@ -247,7 +247,7 @@ pub fn check_budget_restart() -> bool {
     let ok = check_budget();
     if !ok {
         let tid = cur_tid();
-        if tid != 0 && valid_tid(tid) && is_runnable_state(task_ref(tid).state) {
+        if valid_tid(tid) && is_runnable_state(task_ref(tid).state) {
             task_mut(tid).state = ST_RESTART;
         }
     }

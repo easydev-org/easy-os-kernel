@@ -283,6 +283,7 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             let ep = base + crate::cap::tcb_entry_offset() as u64;
             if !place_object_entry(0, e, ep) { return None; }
             crate::object::init_tcb_object_memory(base);
+            crate::object::tcb_bind_self(ep);
             // seL4 TCB_PTR_CTE_PTR: the embedded cte_t[16] array is part of the
             // global MDB; register it as a CTE table keyed by the TCB base.
             crate::object::tcb_cte_register(base);

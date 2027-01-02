@@ -25,7 +25,7 @@ pub const TCB_FLAG_SYSCALL_DELEGATE: u64 = crate::abi::TCB_FLAG_SYSCALL_DELEGATE
 #[inline]
 pub fn delegated(tid: usize) -> bool {
     if !super::ENABLED { return false; }
-    if tid == 0 || tid >= crate::sched::task_count() { return false; }
+    if !crate::sched::valid_tid(tid) { return false; }
     crate::sched::task_ref(tid).flags & TCB_FLAG_SYSCALL_DELEGATE != 0
 }
 

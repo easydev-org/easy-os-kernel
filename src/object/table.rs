@@ -44,23 +44,34 @@ impl EpState {
     pub(crate) const fn new() -> Self { EpState { q: crate::sched::Endpoint::new() } }
 }
 
-/// Notification object state (seL4 `notification_t`).
+/// Notification object state (seL4 `notification_t`, 32 bytes so it fits
+/// before the object's Entry at NOTIFICATION_ENTRY_OFF). The 2-bit signal
+/// state is packed into the low bits of the wait-queue head word (TCB state
+/// pointers are >= 64-byte aligned), so the object stays within 32 bytes.
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub(crate) struct NtfnState {
     /// Bound SchedContext object id.
     pub(crate) sc: u64,
-    /// seL4 NtfnState (0=Idle,1=Waiting,2=Active).
-    pub(crate) state: u8,
-    /// seL4 `ntfnBoundTCB` (tid, -1 = none): lives in the notification object.
-    pub(crate) bound_tcb: i32,
-    pub(crate) q: crate::sched::WaitQ,
+    /// Wait-queue head (`tcb_t*` in bits 2..) | signal state in bits 0..1.
+    pub(crate) q_word: u64,
+    /// seL4 `ntfnBoundTCB` (tcb_t*; 0 = none): lives in the notification object.
+    pub(crate) bound_tcb: u64,
     pub(crate) badge: u64,
-    /// IRQ line this notification is bound to as an IRQ handler's notif
-    /// (seL4 irq_handler_cap slot; 0xff = none).
-    pub(crate) irq: u8,
 }
 impl NtfnState {
-    pub(crate) const fn new() -> Self { NtfnState { sc: 0, state: 0, bound_tcb: -1, q: crate::sched::WaitQ::new(), badge: 0, irq: 0xff } }
+    pub(crate) const fn new() -> Self { NtfnState { sc: 0, q_word: 0, bound_tcb: 0, badge: 0 } }
+    #[inline] pub(crate) fn state(&self) -> u8 { (self.q_word & 3) as u8 }
+    #[inline] pub(crate) fn set_state(&mut self, s: u8) { self.q_word = (self.q_word & !3) | (s as u64 & 3); }
+    #[inline] pub(crate) fn q_head(&self) -> u64 { self.q_word & !3 }
+    #[inline] pub(crate) fn set_q_head(&mut self, h: u64) { self.q_word = (self.q_word & 3) | (h & !3); }
+    #[inline] pub(crate) fn q_is_empty(&self) -> bool { self.q_head() == 0 }
+    #[inline] pub(crate) fn q(pub_head: u64) -> crate::sched::WaitQ { crate::sched::WaitQ::from_head(pub_head) }
+    #[inline] pub(crate) fn q_mut(&mut self) -> crate::sched::WaitQ { crate::sched::WaitQ::from_head(self.q_head()) }
+    #[inline] pub(crate) fn set_q(&mut self, q: crate::sched::WaitQ) { self.set_q_head(q.head()); }
+    #[inline] pub(crate) fn q_push(&mut self, tid: usize) { let mut q = self.q_mut(); q.push(tid); self.set_q(q); }
+    #[inline] pub(crate) fn q_remove(&mut self, tid: usize) { let mut q = self.q_mut(); q.remove(tid); self.set_q(q); }
+    #[inline] pub(crate) fn q_pop(&mut self) -> Option<usize> { let mut q = self.q_mut(); let r = q.pop(); self.set_q(q); r }
 }
 
 /// SchedContext object state (seL4 `sched_context_t`): budget/period, refill
@@ -78,7 +89,7 @@ pub(crate) struct ScState {
     /// seL4 `scReply`: head reply object of this SC's call stack (0 = none).
     /// `reply->replySC` is non-NULL only for the head (seL4 reply_push/pop).
     pub(crate) reply: u64,
-    pub(crate) tcb: i32,
+    pub(crate) tcb: u64,
     pub(crate) core: u8,
     pub(crate) sporadic: bool,
     pub(crate) refill_n: u8,
@@ -89,7 +100,7 @@ pub(crate) struct ScState {
 impl ScState {
     pub(crate) const fn new() -> Self {
         ScState {
-            budget: 0, period: 0, tcb: -1, badge: 0, sporadic: false,
+            budget: 0, period: 0, tcb: 0, badge: 0, sporadic: false,
             consumed: 0, ntfn: 0, reply: 0, refill_n: 0,
             refill_head: 0, refill_tail: 0, refill_max: 0, core: 0,
         }
@@ -102,7 +113,8 @@ impl ScState {
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub(crate) struct ReplyState {
-    /// replyTCB.replyTCBPtr (tid; -1 = none) | replyTCB.replyCanGrant in bit 32.
+    /// replyTCB.replyTCBPtr (tcb_t*; 0 = none) | replyTCB.replyCanGrant in bit 0
+    /// (TCB state pointers are >= 64-byte aligned).
     pub(crate) tcb_grant: u64,
     pub(crate) sc: u64,
     pub(crate) prev: u64,
@@ -110,15 +122,15 @@ pub(crate) struct ReplyState {
 }
 impl ReplyState {
     pub(crate) const fn new() -> Self {
-        ReplyState { tcb_grant: u64::MAX, sc: 0, prev: 0, next: 0 }
+        ReplyState { tcb_grant: 0, sc: 0, prev: 0, next: 0 }
     }
-    #[inline] pub(crate) fn to(&self) -> i32 { self.tcb_grant as u32 as i32 }
-    #[inline] pub(crate) fn set_to(&mut self, tid: i32) {
-        self.tcb_grant = (self.tcb_grant & 0xffff_ffff_0000_0000) | (tid as u32 as u64);
+    #[inline] pub(crate) fn to(&self) -> u64 { self.tcb_grant & !1 }
+    #[inline] pub(crate) fn set_to(&mut self, tcb: u64) {
+        self.tcb_grant = (self.tcb_grant & 1) | (tcb & !1);
     }
-    #[inline] pub(crate) fn can_grant(&self) -> bool { (self.tcb_grant >> 32) & 1 != 0 }
+    #[inline] pub(crate) fn can_grant(&self) -> bool { self.tcb_grant & 1 != 0 }
     #[inline] pub(crate) fn set_can_grant(&mut self, g: bool) {
-        self.tcb_grant = (self.tcb_grant & !(1 << 32)) | ((g as u64) << 32);
+        self.tcb_grant = (self.tcb_grant & !1) | (g as u64);
     }
 }
 
@@ -403,7 +415,7 @@ pub fn cnode_remove(id: u64) -> bool {
             v.base = 0;
             v.tbl = crate::cap::CapTable::new();
             // Drop cached CapTable pointers for tasks whose CSpace was this CNode.
-            for t in 1..crate::sched::task_count() {
+            for t in crate::sched::all_tids() {
                 if crate::sched::task_ref(t).cspace == id {
                     crate::sched::task_mut(t).cnode_tbl = core::ptr::null_mut();
                 }
@@ -604,6 +616,39 @@ impl core::ops::IndexMut<usize> for ObjTable {
 
 /// Snapshot of all live Entry addresses (allocation-free callers avoid this;
 /// scanners that may mutate the object list during iteration use the snapshot).
+/// Iterate the live TCB objects' in-memory thread-state pointers (seL4
+/// thread enumeration; no scheduler task table).
+/// Set the self-handle (`tcb_t*`) of a freshly created TCB object.
+#[inline]
+pub fn tcb_bind_self(tcb_id: u64) {
+    if let Some(i) = idx(tcb_id) {
+        if (*objs())[i].live && (*objs())[i].ty == ObjType::Tcb && (*objs())[i].frame != 0 {
+            let sp = (*objs())[i].frame + crate::cap::tcb_state_offset() as u64;
+            unsafe {
+                let t = &mut *(sp as *mut crate::sched::Task);
+                t.tcb_self = sp;
+                t.tcb_obj = tcb_id;
+            }
+        }
+    }
+}
+
+pub fn tcb_states() -> impl Iterator<Item = u64> {
+    let addrs = live_entry_addrs();
+    let mut k = 0usize;
+    core::iter::from_fn(move || {
+        while k < addrs.len() {
+            let i = addrs[k];
+            k += 1;
+            let e = unsafe { &*(i as *const Entry) };
+            if e.live && e.ty == ObjType::Tcb && e.frame != 0 {
+                return Some(e.frame + crate::cap::tcb_state_offset() as u64);
+            }
+        }
+        None
+    })
+}
+
 pub(crate) fn live_entry_addrs() -> alloc::vec::Vec<usize> {
     let mut out = alloc::vec::Vec::new();
     let mut cur = unsafe { *ENTRY_LIST_HEAD.get() };
@@ -745,6 +790,7 @@ pub fn create(ty: ObjType) -> Option<u64> {
                 return None;
             }
             crate::object::init_tcb_object_memory(base);
+            crate::object::tcb_bind_self(ep);
             crate::object::tcb_cte_register(base);
             Some(ep)
         }
@@ -946,7 +992,7 @@ pub fn endpoint_queue(id: u64) -> Option<&'static mut crate::sched::Endpoint> {
 pub fn endpoint_queue_by_index(_i: usize) -> Option<&'static mut crate::sched::Endpoint> { None }
 
 #[inline(always)]
-pub fn reply_obj_set(id: u64, caller: i32) -> bool {
+pub fn reply_obj_set(id: u64, caller: u64) -> bool {
     if id == 0 { return false; }
     reply_state_at(id).set_to(caller);
     true
@@ -960,11 +1006,10 @@ pub fn reply_obj_set_grant(id: u64, can_grant: bool) {
 /// Set replyTCBPtr and replyCanGrant in one state write (fastpath_reply_recv
 /// BlockedOnReceive: `reply_tcb_new(thread, capCanGrant)`).
 #[inline(always)]
-pub fn reply_obj_link_tcb_grant(id: u64, caller: i32, can_grant: bool) {
+pub fn reply_obj_link_tcb_grant(id: u64, caller: u64, can_grant: bool) {
     if id != 0 {
         let r = reply_state_at(id);
-        let g = if can_grant { 1u64 << 32 } else { 0 };
-        r.tcb_grant = g | (caller as u32 as u64);
+        r.tcb_grant = (caller & !1) | (can_grant as u64);
     }
 }
 /// SchedContext state for object id `sc_id` (None if not a live SC). The SC's
@@ -997,7 +1042,7 @@ pub fn reply_obj_push_sc(id: u64, sc_id: u64) {
 /// `reply` to `caller` (preserving replyCanGrant, which was set by the
 /// receiver's Recv endpoint cap) and push it onto `sc_id`'s call stack.
 #[inline(always)]
-pub fn reply_obj_link_and_push(id: u64, caller: i32, sc_id: u64) {
+pub fn reply_obj_link_and_push(id: u64, caller: u64, sc_id: u64) {
     if id == 0 || sc_id == 0 { return; }
     let r = reply_state_at(id);
     let sc = match sc_state_of(sc_id) { Some(s) => s, None => return };
@@ -1007,11 +1052,11 @@ pub fn reply_obj_link_and_push(id: u64, caller: i32, sc_id: u64) {
 /// Same as `reply_obj_link_and_push` with the SC's `ScState` pointer already
 /// loaded by the fastpath (no second Entry dereference).
 #[inline(always)]
-pub fn reply_obj_link_and_push_sc(id: u64, r: &'static mut ReplyState, caller: i32, sc_id: u64, sc_ptr: *mut ScState) {
+pub fn reply_obj_link_and_push_sc(id: u64, r: &'static mut ReplyState, caller: u64, sc_id: u64, sc_ptr: *mut ScState) {
     let sc = unsafe { &mut *sc_ptr };
     let last = sc.reply;
     if last != 0 { reply_state_at(last).sc = 0; }
-    r.tcb_grant = (r.tcb_grant & 0xffff_ffff_0000_0000) | (caller as u32 as u64);
+    r.tcb_grant = (r.tcb_grant & 1) | (caller & !1);
     r.next = 0;
     r.prev = last;
     if last != 0 { reply_state_at(last).next = id; }
@@ -1024,11 +1069,10 @@ pub fn reply_obj_link_and_push_sc(id: u64, r: &'static mut ReplyState, caller: i
 /// from the SC's call stack (it is the validated head). One pass over the
 /// ReplyState instead of `reply_obj_link_tcb_grant` + `reply_obj_pop_head`.
 #[inline(always)]
-pub fn reply_obj_link_and_pop_head(id: u64, caller: i32, can_grant: bool, sc_id: u64) {
+pub fn reply_obj_link_and_pop_head(id: u64, caller: u64, can_grant: bool, sc_id: u64) {
     if id == 0 { return; }
     let r = reply_state_at(id);
-    let g = if can_grant { 1u64 << 32 } else { 0 };
-    r.tcb_grant = g | (caller as u32 as u64);
+    r.tcb_grant = (caller & !1) | (can_grant as u64);
     r.sc = 0;
     r.prev = 0;
     if sc_id != 0 {
@@ -1038,11 +1082,10 @@ pub fn reply_obj_link_and_pop_head(id: u64, caller: i32, can_grant: bool, sc_id:
 
 /// Same as `reply_obj_link_and_pop_head` with the SC pointer already loaded.
 #[inline(always)]
-pub fn reply_obj_link_and_pop_head_sc(id: u64, caller: i32, can_grant: bool, sc_ptr: *mut ScState) {
+pub fn reply_obj_link_and_pop_head_sc(id: u64, caller: u64, can_grant: bool, sc_ptr: *mut ScState) {
     if id == 0 { return; }
     let r = reply_state_at(id);
-    let g = if can_grant { 1u64 << 32 } else { 0 };
-    r.tcb_grant = g | (caller as u32 as u64);
+    r.tcb_grant = (caller & !1) | (can_grant as u64);
     r.sc = 0;
     r.prev = 0;
     if !sc_ptr.is_null() { unsafe { (*sc_ptr).reply = 0; } }
@@ -1091,7 +1134,7 @@ pub fn reply_obj_can_grant(id: u64) -> bool {
 
 /// True when the reply object's `replyTCBPtr` names `caller`.
 #[inline(always)]
-pub fn reply_obj_is(id: u64, caller: i32) -> bool {
+pub fn reply_obj_is(id: u64, caller: u64) -> bool {
     id != 0 && reply_state_at(id).to() == caller
 }
 
@@ -1100,29 +1143,29 @@ pub fn reply_obj_is(id: u64, caller: i32) -> bool {
 /// call stack). One ReplyState load, no Entry validation (caller validated the
 /// cap/reply object chain).
 #[inline(always)]
-pub fn reply_obj_is_fp(id: u64, caller: i32) -> bool {
+pub fn reply_obj_is_fp(id: u64, caller: u64) -> bool {
     if id == 0 { return false; }
     let r = reply_state_at(id);
-    r.tcb_grant as u32 as i32 == caller && r.sc == 0
+    (r.tcb_grant & !1) == (caller & !1) && r.sc == 0
 }
 
 #[inline(always)]
-pub fn reply_obj_info(id: u64) -> Option<i32> {
+pub fn reply_obj_info(id: u64) -> Option<u64> {
     if id == 0 { return None; }
     let t = reply_state_at(id).to();
-    if t >= 0 { Some(t) } else { None }
+    if t != 0 { Some(t) } else { None }
 }
 
 /// Fastpath view of a reply that must be the head of its call chain
 /// (replyPrev == NULL) and linked to a caller: returns `(replyTCB, replySC)`
 /// with the single ReplyState read.
 #[inline(always)]
-pub fn reply_obj_fp_head(id: u64) -> Option<(i32, u64)> {
+pub fn reply_obj_fp_head(id: u64) -> Option<(u64, u64)> {
     if id == 0 { return None; }
     let r = reply_state_at(id);
     if r.prev != 0 { return None; }
     let to = r.to();
-    if to < 0 { return None; }
+    if to == 0 { return None; }
     Some((to, r.sc))
 }
 

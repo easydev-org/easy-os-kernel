@@ -76,7 +76,6 @@ pub fn grant_root_caps(t: usize) -> bool {
         0 => { puts("[mk]   TCB missing\n"); return false; }
         id => id,
     };
-    object::tcb_set_tid(tcb_id, t as i32);
     {
         let tt = crate::sched::task_ref(t);
         object::tcb_set_entry_stack(tcb_id, tt.entry, tt.user_rsp);
