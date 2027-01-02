@@ -122,10 +122,6 @@ pub fn destroy_leaf_final(id: u64) -> usize {
     // down except returning a kernel-owned PMM frame (e.g. bootinfo/ipcbuf
     // frames the kernel allocated itself). Guest frames live in an untyped.
     destroy_frame_final_locked(id);
-    if let Some((_level, borrowed, freeable)) = crate::object::pagetable_unregister(id) {
-        if !borrowed && freeable { pmm::free_meta_or_frame(crate::arch::va_to_pa(id)); }
-        return 0;
-    }
     // Non-leaf kinds keep the full teardown path.
     drop(_bkl);
     destroy(id)
@@ -155,13 +151,15 @@ fn destroy_frame_final_locked(id: u64) {
     }
 }
 
-/// seL4 Arch_finaliseCap(page table) object teardown.
+/// seL4 Arch_finaliseCap(page table) object teardown: a PageTable object is
+/// the table page itself; only kernel-allocated tables (kernel metadata pool)
+/// are returned to the PMM (retyped untyped pages are owned by their untyped
+/// and skipped by the PMM). No registry.
 #[inline]
 pub fn destroy_pagetable_final(id: u64) -> usize {
     let _bkl = crate::sync::BKL.lock();
-    if let Some((_level, borrowed, freeable)) = crate::object::pagetable_unregister(id) {
-        if !borrowed && freeable { pmm::free_meta_or_frame(crate::arch::va_to_pa(id)); }
-    }
+    let pa = crate::arch::va_to_pa(id);
+    if crate::pmm::in_kernel_meta(pa) { pmm::free_meta_or_frame(pa); }
     0
 }
 
@@ -214,9 +212,8 @@ pub fn destroy_by_kind(id: u64, kind: crate::cap::ObjKind) -> usize {
         }
         ObjKind::PageTable(_) => {
             let _bkl = crate::sync::BKL.lock();
-            if let Some((_level, borrowed, freeable)) = crate::object::pagetable_unregister(id) {
-                if !borrowed && freeable { pmm::free_meta_or_frame(crate::arch::va_to_pa(id)); }
-            }
+            let pa = crate::arch::va_to_pa(id);
+            if crate::pmm::in_kernel_meta(pa) { pmm::free_meta_or_frame(pa); }
             0
         }
         ObjKind::Endpoint(_) => {
@@ -401,10 +398,6 @@ fn destroy_registry(id: u64) -> usize {
     // carved from an untyped are not kernel frames and must NOT be freed here.
     if crate::object::is_kernel_frame(crate::arch::va_to_pa(id)) {
         destroy_frame_final_locked(id);
-        return 0;
-    }
-    if let Some((_level, borrowed, freeable)) = crate::object::pagetable_unregister(id) {
-        if !borrowed && freeable { pmm::free_meta_or_frame(crate::arch::va_to_pa(id)); }
         return 0;
     }
     if crate::object::cnode_remove(id) {

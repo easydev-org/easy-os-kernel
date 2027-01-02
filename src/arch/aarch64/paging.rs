@@ -406,33 +406,34 @@ pub unsafe fn load_cr3(pml4: u64) {
 }
 pub fn cr3_value(pml4: u64, _pcid: u16) -> u64 { pml4 }
 /// Remove PageTable page `child_pa` from its parent at `level`/`vaddr`.
-pub fn detach_table(root: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
+pub fn detach_table(root: u64, _level: u64, vaddr: u64, child_pa: u64) -> bool {
+    // seL4 unmapPageTable(asid, vptr, target_pt): walk down from the root and
+    // clear the first table entry that points at `child_pa` — the PageTable
+    // capability carries no level on aarch64.
     if root == 0 || child_pa == 0 { return false; }
     let i0 = ((vaddr >> 39) & 0x1ff) as usize;
     let i1 = ((vaddr >> 30) & 0x1ff) as usize;
     let i2 = ((vaddr >> 21) & 0x1ff) as usize;
     unsafe {
-        if level == 1 {
-            let e = read_entry(root, i0);
-            if e & D_VALID == 0 || (e & D_TABLE) == 0 || (e & 0x0000_FFFF_FFFF_F000) != child_pa { return false; }
+        let e0 = read_entry(root, i0);
+        if e0 & D_VALID == 0 || (e0 & D_TABLE) == 0 { return false; }
+        if (e0 & 0x0000_FFFF_FFFF_F000) == child_pa {
             write_entry(root, i0, 0);
         } else {
-            let e0 = read_entry(root, i0);
-            if e0 & D_VALID == 0 || (e0 & D_TABLE) == 0 { return false; }
             let l1 = e0 & 0x0000_FFFF_FFFF_F000;
-            if level == 2 {
-                let e = read_entry(l1, i1);
-                if e & D_VALID == 0 || (e & D_TABLE) == 0 || (e & 0x0000_FFFF_FFFF_F000) != child_pa { return false; }
+            let e1 = read_entry(l1, i1);
+            if e1 & D_VALID == 0 || (e1 & D_TABLE) == 0 { return false; }
+            if (e1 & 0x0000_FFFF_FFFF_F000) == child_pa {
                 write_entry(l1, i1, 0);
             } else {
-                let e1 = read_entry(l1, i1);
-                if e1 & D_VALID == 0 || (e1 & D_TABLE) == 0 { return false; }
                 let l2 = e1 & 0x0000_FFFF_FFFF_F000;
-                if level == 3 {
-                    let e = read_entry(l2, i2);
-                    if e & D_VALID == 0 || (e & D_TABLE) == 0 || (e & 0x0000_FFFF_FFFF_F000) != child_pa { return false; }
+                let e2 = read_entry(l2, i2);
+                if e2 & D_VALID == 0 || (e2 & D_TABLE) == 0 { return false; }
+                if (e2 & 0x0000_FFFF_FFFF_F000) == child_pa {
                     write_entry(l2, i2, 0);
-                } else { return false; }
+                } else {
+                    return false;
+                }
             }
         }
         core::arch::asm!("dsb sy", "isb", "tlbi vmalle1", "dsb sy", "isb", options(nomem, nostack));
@@ -580,8 +581,8 @@ pub fn free_user_space(pml4: u64) {
             if e0 & D_VALID != 0 { empty = false; break; }
         }
         if empty {
-            if !crate::pmm::in_boot_untyped(pml4) && !crate::pmm::in_kernel_meta(pml4) {
-                crate::object::forget_pagetable_page(pml4);
+            // seL4 deleteASID: untyped pages are skipped by free_meta_or_frame.
+            if !crate::pmm::in_boot_untyped(pml4) {
                 crate::pmm::free_meta_or_frame(pml4);
             }
             return;
@@ -589,7 +590,6 @@ pub fn free_user_space(pml4: u64) {
     }
     // seL4 deleteASID: only kernel/VSpace-owned page tables are freed here;
     // mapped leaf frames belong to their Frame capabilities.
-    let untyped_pt = crate::object::UntypedPageIndex::build();
     unsafe {
         for i0 in 0..256usize {
             let e0 = read_entry(pml4, i0);
@@ -605,23 +605,19 @@ pub fn free_user_space(pml4: u64) {
                     if e2 & D_VALID == 0 { continue; }
                     if (e2 & D_TABLE) != D_TABLE { continue; }
                     let l3 = e2 & 0x0000_FFFF_FFFF_F000;
-                    if i0 != 0 && !untyped_pt.contains(l3) && !crate::pmm::in_boot_untyped(l3) {
-                        crate::object::forget_pagetable_page(l3);
+                    if i0 != 0 && !crate::pmm::in_boot_untyped(l3) {
                         crate::pmm::free_meta_or_frame(l3);
                     }
                 }
-                if i0 != 0 && !untyped_pt.contains(l2) && !crate::pmm::in_boot_untyped(l2) {
-                    crate::object::forget_pagetable_page(l2);
+                if i0 != 0 && !crate::pmm::in_boot_untyped(l2) {
                     crate::pmm::free_meta_or_frame(l2);
                 }
             }
-            if i0 != 0 && !untyped_pt.contains(l1) && !crate::pmm::in_boot_untyped(l1) {
-                crate::object::forget_pagetable_page(l1);
+            if i0 != 0 && !crate::pmm::in_boot_untyped(l1) {
                 crate::pmm::free_meta_or_frame(l1);
             }
         }
-        if !untyped_pt.contains(pml4) && !crate::pmm::in_boot_untyped(pml4) {
-            crate::object::forget_pagetable_page(pml4);
+        if !crate::pmm::in_boot_untyped(pml4) {
             crate::pmm::free_meta_or_frame(pml4);
         }
     }

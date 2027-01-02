@@ -281,7 +281,7 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
         }
         SYS_DEBUG_CAP_IDENTIFY => {
             let out = match cspace::lookup_cap(tid, cptr) {
-                Ok((cap, _)) => cap_type_word(cap.kind()),
+                Ok((cap, _)) => cap_type_word_cap(&cap),
                 Err(_) => 0,
             };
             let t = sched::task_mut(tid);
@@ -446,8 +446,8 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
 const SEL4_VMENTER_RESULT_FAULT: u64 = 1;
 const SEL4_VMENTER_RESULT_NOTIF: u64 = 0;
 
-fn cap_type_word(k: ObjKind) -> u64 {
-    match k {
+fn cap_type_word_cap(cap: &Cap) -> u64 {
+    match cap.kind() {
         ObjKind::Empty => 0,                    // null_cap
         ObjKind::Untyped(_) => 2,               // untyped_cap
         ObjKind::Endpoint(_) => 4,              // endpoint_cap
@@ -466,10 +466,11 @@ fn cap_type_word(k: ObjKind) -> u64 {
         ObjKind::PageTable(pt_id) => {
             #[cfg(target_arch = "x86_64")]
             {
-                // seL4 x86: PT=3, PD=5, PDPT=7 (level 3/2/1).
-                match object::pagetable_level(pt_id).unwrap_or(3) {
-                    1 => 7,
-                    2 => 5,
+                // seL4 x86: PT=3, PD=5, PDPT=7 (level 3/2/1), from the cap type.
+                let _ = pt_id;
+                match object::pagetable_level_from_cap(cap) {
+                    Some(1) => 7,
+                    Some(2) => 5,
                     _ => 3,
                 }
             }
@@ -1193,7 +1194,19 @@ fn decode_untyped_invocation(
                 return Err(SE_NOT_ENOUGH_MEMORY);
             }
         };
-        let new_cap = Cap::from_kind(kind);
+        // seL4 Arch_createObject(PageTable/PageDirectory/PDPT): the capability
+        // type encodes the table level (x86 page_table_cap / page_directory_cap
+        // / pdpt_cap); no level is stored in the object.
+        let new_cap = match kind {
+            #[cfg(target_arch = "x86_64")]
+            ObjKind::PageTable(id) => match new_type {
+                OT_X86_PAGE_TABLE => Cap::page_table(id, 3, false, 0, 0),
+                OT_X86_PAGE_DIRECTORY => Cap::page_table(id, 2, false, 0, 0),
+                OT_X86_PDPT => Cap::page_table(id, 1, false, 0, 0),
+                _ => Cap::from_kind(kind),
+            },
+            _ => Cap::from_kind(kind),
+        };
         let new_cap = match new_cap.cap_type() {
             crate::cap::captype::SCHED_CONTEXT => new_cap.sched_context_set_size_bits(user_obj_size as u8),
             crate::cap::captype::UNTYPED => new_cap.set_block_size_device(user_obj_size as u8, device),
@@ -1616,7 +1629,10 @@ fn finalise_mapping(cap: Cap) {
             if cap.mapped() && cap.map_type() == crate::cap::MAP_VSPACE {
                 if let Some(table_pa) = object::pagetable_pa(id) {
                     let vaddr = cap.mapped_vaddr();
-                    let level = object::pagetable_level(id).unwrap_or(3);
+                    // seL4 Arch_finaliseCap(page_table): unmapPageTable(asid,
+                    // vptr, pt) finds the table in the tree by pointer for
+                    // arm/riscv; x86 uses the cap type's level.
+                    let level = object::pagetable_level_from_cap(&cap).unwrap_or(3);
                     let _ = object::vspace_detach_table(mapped_vs_id(cap), level, vaddr, table_pa);
                     if let Some(root) = object::vspace_root(mapped_vs_id(cap)) { object::note_vspace_mutation(root); }
                 }
@@ -3675,18 +3691,23 @@ fn decode_pagetable_invocation(
     #[cfg(target_arch = "x86_64")]
     {
         use crate::abi::arch_labels::*;
+        // seL4 decodeX86MMUInvocation: the capability type selects the level
+        // (page_table_cap=PT=3, page_directory_cap=PD=2, pdpt_cap=1); a cap
+        // invoked with another level's label is IllegalOperation.
+        let cap = slot.cap(tid);
+        let cap_level = object::pagetable_level_from_cap(&cap);
         if label == INV_X86PDPTMAP || label == INV_X86PDPTUNMAP {
-            if object::pagetable_level(pt_id) != Some(1) { return Err(SE_ILLEGAL_OPERATION); }
+            if cap_level != Some(1) { return Err(SE_ILLEGAL_OPERATION); }
             return x86_table_invoke(a, pt_id, slot, length, 1, label == INV_X86PDPTMAP);
         }
         if label == INV_X86PAGEDIRECTORYMAP || label == INV_X86PAGEDIRECTORYUNMAP {
-            if object::pagetable_level(pt_id) != Some(2) { return Err(SE_ILLEGAL_OPERATION); }
+            if cap_level != Some(2) { return Err(SE_ILLEGAL_OPERATION); }
             return x86_table_invoke(a, pt_id, slot, length, 2, label == INV_X86PAGEDIRECTORYMAP);
         }
         if label == INV_X86PAGETABLEMAP || label == INV_X86PAGETABLEUNMAP {
             // X86PageTableMap/Unmap are only valid on a level-3 PageTable cap;
             // a PDPT/PD cap invoked with these labels is IllegalOperation.
-            if object::pagetable_level(pt_id) != Some(3) { return Err(SE_ILLEGAL_OPERATION); }
+            if cap_level != Some(3) { return Err(SE_ILLEGAL_OPERATION); }
         }
     }
     #[cfg(target_arch = "aarch64")]
@@ -3715,7 +3736,6 @@ fn decode_pagetable_invocation(
                 Some(l) => l,
                 None => return Err(SE_DELETE_FIRST),
             };
-            object::pagetable_set_level(pt_id, level);
             let bits = match level { 1 => 39u32, 2 => 30, _ => 21 };
             let mapped_vaddr = vaddr & !((1u64 << bits) - 1);
             let mut nc = cap;
@@ -3776,7 +3796,6 @@ fn decode_pagetable_invocation(
                 Some(l) => l,
                 None => return Err(SE_DELETE_FIRST),
             };
-            object::pagetable_set_level(pt_id, level);
             let mapped_vaddr = vaddr & !((1u64 << (12 + 9 * (2 - level + 1) as u32)) - 1);
             let vs_asid = object::vspace_get_asid(vs_id).unwrap_or(0);
             cap = cap.set_mapped(true, crate::cap::MAP_VSPACE, vs_asid, mapped_vaddr);
@@ -3829,7 +3848,7 @@ fn decode_pagetable_invocation(
         let vs_id = match vs_cap.kind() { ObjKind::VSpace(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
         let root = object::vspace_root(vs_id).ok_or(SE_INVALID_CAPABILITY)?;
         let table_pa = object::pagetable_pa(pt_id).ok_or(SE_INVALID_CAPABILITY)?;
-        let level = object::pagetable_level(pt_id).unwrap_or(3);
+        let level = object::pagetable_level_from_cap(&cap).unwrap_or(3);
         // seL4 lookupPDSlot/lookupPDPTSlot: the parent table must exist; a
         // missing parent is FailedLookup with the missing bits left.
         if let Some(bits) = crate::arch::table_parent_missing_bits(root, level, vaddr) {
@@ -3859,7 +3878,7 @@ fn decode_pagetable_invocation(
         if cap.mapped() && cap.map_type() == crate::cap::MAP_VSPACE {
             if let Some(table_pa) = object::pagetable_pa(pt_id) {
                 let vaddr = cap.mapped_vaddr();
-                let level = object::pagetable_level(pt_id).unwrap_or(3);
+                let level = object::pagetable_level_from_cap(&cap).unwrap_or(3);
                 let _ = object::vspace_detach_table(mapped_vs_id(cap), level, vaddr, table_pa);
                 // seL4 clearMemory: zero the detached table page so stale
                 // entries cannot resurface.

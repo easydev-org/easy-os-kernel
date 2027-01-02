@@ -692,7 +692,9 @@ pub fn grant_root_caps(t: usize) -> bool {
         }
         for k in 0..nv {
             if let Some(pid) = object::pagetable_object_at(vas[k].0, vas[k].1) {
-                let cap = Cap::new(ObjKind::PageTable(pid), Rights::ALL, 0);
+                // seL4 userImagePaging: PageTable caps at their own level
+                // (x86 cap type = level; aarch64/riscv single page_table_cap).
+                let cap = Cap::page_table(pid, vas[k].1 as u8, false, 0, 0);
                 if crate::sched::give_cap_raw(t, img_slot, cap) { img_slot += 1; }
             }
         }

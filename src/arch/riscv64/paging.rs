@@ -95,7 +95,6 @@ fn build_identity_l2(l2: u64) {
 /// This covers device MMIO + the kernel image + the loader-pinned DTB at 0x8700_0000.
 pub fn new_kernel_space() -> u64 {
     let l2 = alloc_frame().unwrap_or(0x8020_0000);
-    let _ = crate::object::register_pagetable_page(l2, 0);
     build_identity_l2(l2);
     l2
 }
@@ -517,24 +516,24 @@ pub fn detach_table_auto(root: u64, vaddr: u64, child_pa: u64) -> bool {
 }
 
 /// Remove PageTable page `child_pa` from its parent at `level`/`vaddr`.
-pub fn detach_table(root: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
+pub fn detach_table(root: u64, _level: u64, vaddr: u64, child_pa: u64) -> bool {
+    // seL4 unmapPageTable(asid, vptr, target_pt): walk down from the root and
+    // clear the first table entry pointing at `child_pa` — the riscv
+    // PageTable capability carries no level.
     if root == 0 || child_pa == 0 { return false; }
     let i2 = ((vaddr >> 30) & 0x1ff) as usize;
     let i1 = ((vaddr >> 21) & 0x1ff) as usize;
     unsafe {
-        if level == 1 {
-            let e = read_entry(root, i2);
-            if e & V == 0 || e & (R | W | X) != 0 || (((e >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12) != child_pa { return false; }
+        let e2 = read_entry(root, i2);
+        if e2 & V == 0 || e2 & (R | W | X) != 0 { return false; }
+        if (((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12) == child_pa {
             write_entry(root, i2, 0);
         } else {
-            let e2 = read_entry(root, i2);
-            if e2 & V == 0 || e2 & (R | W | X) != 0 { return false; }
             let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
-            if level == 2 {
-                let e = read_entry(l1, i1);
-                if e & V == 0 || e & (R | W | X) != 0 || (((e >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12) != child_pa { return false; }
-                write_entry(l1, i1, 0);
-            } else { return false; }
+            let e1 = read_entry(l1, i1);
+            if e1 & V == 0 || e1 & (R | W | X) != 0 { return false; }
+            if (((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12) != child_pa { return false; }
+            write_entry(l1, i1, 0);
         }
         core::arch::asm!("sfence.vma", options(nomem, nostack));
         true
@@ -566,7 +565,6 @@ pub fn pt_table_at(root: u64, level: u64, vaddr: u64) -> Option<u64> {
 pub fn free_user_space(pml4: u64) {
     if pml4 == 0 { return; }
     // Issue #39: snapshot once per teardown (O(entries log entries)).
-    let untyped_pt = crate::object::UntypedPageIndex::build();
     unsafe {
         for i2 in 4..256usize {
             let e2 = read_entry(pml4, i2);
@@ -576,21 +574,18 @@ pub fn free_user_space(pml4: u64) {
                 let e1 = read_entry(l1, i1);
                 if e1 & V == 0 || e1 & (R | W | X) != 0 { continue; }
                 let l0 = ((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
-                if !untyped_pt.contains(l0) {
-                    crate::object::forget_pagetable_page(l0);
+                if !crate::pmm::in_boot_untyped(l0) {
                     crate::pmm::free_meta_or_frame(l0);
                 }
             }
-            if !untyped_pt.contains(l1) {
-                crate::object::forget_pagetable_page(l1);
+            if !crate::pmm::in_boot_untyped(l1) {
                 crate::pmm::free_meta_or_frame(l1);
             }
         }
         // Only free the root page when it is a kernel-allocated VSpace root
         // (create(VSpace) / new_kernel_space); retyped untyped roots are owned
         // by their untyped, not the PMM. Mirrors x86_64/aarch64.
-        if !untyped_pt.contains(pml4) && !crate::pmm::in_boot_untyped(pml4) {
-            crate::object::forget_pagetable_page(pml4);
+        if !crate::pmm::in_boot_untyped(pml4) {
             crate::pmm::free_meta_or_frame(pml4);
         }
     }

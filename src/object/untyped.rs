@@ -106,20 +106,11 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                     let id = ep;
                     return Some((id, ObjKind::VSpace(id)));
                 }
-                OT_X86_PAGE_TABLE => {
-                    if !crate::object::pagetable_register(base, 3, false, false) { return None; }
-                    let id = base;
-                    return Some((id, ObjKind::PageTable(id)));
-                }
-                OT_X86_PAGE_DIRECTORY => {
-                    if !crate::object::pagetable_register(base, 2, false, false) { return None; }
-                    let id = base;
-                    return Some((id, ObjKind::PageTable(id)));
-                }
-                OT_X86_PDPT => {
-                    if !crate::object::pagetable_register(base, 1, false, false) { return None; }
-                    let id = base;
-                    return Some((id, ObjKind::PageTable(id)));
+                // seL4 Arch_createObject(PageTable/PageDirectory/PDPT): the
+                // table page itself is the object (no registry); the capability
+                // type carries the level (PAGE_TABLE / PAGE_DIRECTORY / PDPT).
+                OT_X86_PAGE_TABLE | OT_X86_PAGE_DIRECTORY | OT_X86_PDPT => {
+                    return Some((base, ObjKind::PageTable(base)));
                 }
                 OT_X64_HUGE_PAGE | OT_X86_LARGE_PAGE | OT_X86_4K => {
                     let sz = if new_type == OT_X64_HUGE_PAGE { FRAME_SIZE_HUGE }
@@ -167,11 +158,7 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                     let id = ep;
                     return Some((id, ObjKind::VSpace(id)));
                 }
-                OT_ARM_PAGE_TABLE => {
-                    if !crate::object::pagetable_register(base, 3, false, false) { return None; }
-                    let id = base;
-                    return Some((id, ObjKind::PageTable(id)));
-                }
+                OT_ARM_PAGE_TABLE => return Some((base, ObjKind::PageTable(base))),
                 OT_ARM_HUGE_PAGE | OT_ARM_LARGE_PAGE | OT_ARM_SMALL_PAGE => {
                     let sz = if new_type == OT_ARM_HUGE_PAGE { FRAME_SIZE_HUGE }
                              else if new_type == OT_ARM_LARGE_PAGE { FRAME_SIZE_LARGE }
@@ -228,9 +215,7 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                         let id = ep;
                         return Some((id, ObjKind::VSpace(id)));
                     }
-                    if !crate::object::pagetable_register(base, 3, false, false) { return None; }
-                    let id = base;
-                    return Some((id, ObjKind::PageTable(id)));
+                    return Some((base, ObjKind::PageTable(base)));
                 }
                 _ => {}
             }

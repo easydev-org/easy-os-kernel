@@ -306,75 +306,6 @@ pub fn reply_for_each(_f: impl FnMut(u64)) {}
 // kernel keeps the live table registry keyed by page address for ownership
 // checks and teardown) ----
 
-#[derive(Clone, Copy)]
-struct PageTableReg {
-    pa: u64,
-    level: u64,
-    borrowed: bool,
-    freeable: bool,
-}
-
-static PAGETABLES: SyncCell<Option<alloc::vec::Vec<PageTableReg>>> = SyncCell::new(None);
-
-fn pagetables() -> &'static mut alloc::vec::Vec<PageTableReg> {
-    unsafe {
-        if (*PAGETABLES.get()).is_none() { *PAGETABLES.get() = Some(alloc::vec::Vec::new()); }
-        (*PAGETABLES.get()).as_mut().unwrap()
-    }
-}
-
-/// Register a PageTable object at page `pa` with `level`; `borrowed` marks a
-/// VSpace-owned table page, `freeable` a PMM-allocated kernel table.
-pub fn pagetable_register(pa: u64, level: u64, borrowed: bool, freeable: bool) -> bool {
-    if pa == 0 || level > 3 { return false; }
-    let v = pagetables();
-    for r in v.iter_mut().rev() {
-        if r.pa == pa {
-            r.level = level; r.borrowed = borrowed; r.freeable = freeable;
-            return true;
-        }
-    }
-    if v.try_reserve(1).is_err() { return false; }
-    v.push(PageTableReg { pa, level, borrowed, freeable });
-    true
-}
-/// Remove a PageTable object from the registry.
-pub fn pagetable_unregister(pa: u64) -> Option<(u64, bool, bool)> {
-    let v = pagetables();
-    if let Some(pos) = v.iter().rposition(|r| r.pa == pa) {
-        let r = v.swap_remove(pos);
-        return Some((r.level, r.borrowed, r.freeable));
-    }
-    None
-}
-/// `(level, borrowed)` of the live PageTable at `pa`.
-pub fn pagetable_lookup(pa: u64) -> Option<(u64, bool)> {
-    let v = pagetables();
-    for r in v.iter().rev() {
-        if r.pa == pa { return Some((r.level, r.borrowed)); }
-    }
-    None
-}
-/// True when `pa` is a live PageTable object.
-pub fn pagetable_is_live(pa: u64) -> bool {
-    pagetable_lookup(pa).is_some()
-}
-/// True when `pa` is a live PageTable object carved from untyped memory
-/// (so a VSpace teardown must not free the page to the PMM).
-pub fn pagetable_is_untyped_page_raw(id: u64) -> bool {
-    if id == 0 { return false; }
-    let v = pagetables();
-    for r in v.iter().rev() {
-        if r.pa == id { return !r.borrowed && !r.freeable && !pmm::in_kernel_meta(crate::arch::va_to_pa(id)); }
-    }
-    false
-}
-/// Iterate every live PageTable `(pa, level, borrowed)`.
-pub fn pagetable_for_each(mut f: impl FnMut(u64, u64, bool)) {
-    let v = pagetables();
-    for r in v.iter() { f(r.pa, r.level, r.borrowed); }
-}
-
 /// seL4 `from_untyped` is not stored: an object's untyped ownership is
 /// derived from its type and backing address. Frames/PageTables created by
 /// the kernel use the kernel metadata pool (never mapped as untyped memory);
@@ -388,7 +319,9 @@ pub(crate) fn entry_from_untyped(e: &Entry) -> bool {
     match e.ty {
         ObjType::Untyped => true,
         ObjType::Frame => !pmm::in_kernel_meta(pa),
-        ObjType::PageTable => !pmm::in_kernel_meta(pa) && !pagetable_borrowed_id(e),
+        // A PageTable object is the page itself; kernel-allocated tables live
+        // in the kernel metadata pool, retyped ones in an untyped.
+        ObjType::PageTable => !pmm::in_kernel_meta(pa),
         ObjType::CNode => e.frame != 0 && !pmm::in_kernel_meta(pa),
         ObjType::Tcb => e.frame != 0 && !pmm::in_kernel_meta(pa),
         ObjType::SchedContext => e.frame != 0 && !pmm::in_kernel_meta(pa),
@@ -795,13 +728,6 @@ fn new_entry(ty: ObjType) -> Entry {
     e
 }
 
-/// True when a PageTable Entry is a borrowed VSpace table page (level byte
-/// carries the 0x100 borrowed flag).
-#[inline]
-pub(crate) fn pagetable_borrowed_id(e: &Entry) -> bool {
-    e.ty == ObjType::PageTable && (e.mmio_len & 0x100) != 0
-}
-
 /// Create a Frame object backed by an already-owned physical page `pa`
 /// (seL4 boot: the frame is carved from existing memory without allocating a
 /// new PMM page). `from_untyped` marks kernel-owned boot memory that must not
@@ -851,9 +777,10 @@ pub fn create(ty: ObjType) -> Option<u64> {
             Some(ep)
         }
         ObjType::PageTable => {
-            let frame = crate::pagetable::alloc_table_frame()?;
-            if !pagetable_register(frame, 3, false, true) { pmm::free_frame(crate::arch::va_to_pa(frame)); return None; }
-            Some(frame)
+            // seL4 createObject(PageTable): the object is the table page; its
+            // level lives in the capability (x86) or is derived from the tree
+            // walk (aarch64/riscv). No registry.
+            crate::pagetable::alloc_table_frame()
         }
         ObjType::CNode => {
             // seL4 createObject(CNode): the CTE array is the CNode object; its
@@ -1315,7 +1242,6 @@ pub fn object_extent(id: u64) -> Option<(u64, u64)> {
     // Untyped caps are compared from their own capPtr/capBlockSize in
     // `sameRegionAs`; do not consult the base-keyed bookkeeping table here
     // (a child untyped at offset 0 shares its parent's base address).
-    if pagetable_is_live(id) { return Some((id, 4096)); }
     if let Some(r) = cnode_radix(id) {
         return Some((id, 1u64 << (r as u32 + crate::abi::SLOT_BITS)));
     }
@@ -1339,36 +1265,6 @@ pub fn object_extent(id: u64) -> Option<(u64, u64)> {
     };
     if e.frame == 0 { return None; }
     Some((e.frame, size))
-}
-
-/// Sorted snapshot of physical pages that are live PageTable objects carved
-/// from untyped memory (so VSpace teardown must not free them to the PMM).
-/// Built once per teardown (issue #39: `pagetable_is_untyped_page` linearly
-/// scanned the PageTable registry per table page).
-pub struct UntypedPageIndex {
-    pages: alloc::vec::Vec<u64>,
-}
-
-impl UntypedPageIndex {
-    pub fn build() -> UntypedPageIndex {
-        let mut pages: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-        for r in pagetables().iter() {
-            // `r.pa` is the PageTable object id (kernel pointer); the index is
-            // compared against physical frame addresses by free_user_space.
-            let pa = crate::arch::va_to_pa(r.pa);
-            if !r.borrowed && !r.freeable && !pmm::in_kernel_meta(pa) {
-                pages.push(pa);
-            }
-        }
-        pages.sort_unstable();
-        pages.dedup();
-        UntypedPageIndex { pages }
-    }
-
-    #[inline]
-    pub fn contains(&self, pa: u64) -> bool {
-        self.pages.binary_search(&pa).is_ok()
-    }
 }
 
 /// seL4 `break_reply_chain_at`: unlink a reply from its neighbours and, if it

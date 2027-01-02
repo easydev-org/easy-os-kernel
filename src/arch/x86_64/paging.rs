@@ -1205,8 +1205,9 @@ pub fn free_user_space(pml4: u64) {
         }
         if empty {
             let pml4_pa = va_to_pa(pml4);
-            if !pmm::in_boot_untyped(pml4_pa) && !pmm::in_kernel_meta(pml4_pa) {
-                crate::object::forget_pagetable_page(pml4_pa);
+            // seL4 deleteASID: only kernel-owned tables are returned; untyped
+            // pages are skipped by free_meta_or_frame's in_boot_untyped check.
+            if !pmm::in_boot_untyped(pml4_pa) {
                 pmm::free_meta_or_frame(pml4_pa);
             }
             return;
@@ -1216,7 +1217,6 @@ pub fn free_user_space(pml4: u64) {
     // tables the kernel/VSpace owns (module-level table pages that are not
     // untyped-backed); the mapped leaf frames belong to their Frame
     // capabilities (untyped memory) and are NEVER released here.
-    let untyped_pt = crate::object::UntypedPageIndex::build();
     unsafe {
         let pml4p = pml4 as *mut u64;
         for i4 in 1..508usize {
@@ -1234,26 +1234,22 @@ pub fn free_user_space(pml4: u64) {
                     if e2 & PTE_HUGE != 0 { continue; }
                     let pt = tw(e2 & !0xfff);
                     let pa = va_to_pa(pt as u64);
-                    if !untyped_pt.contains(pa) && !pmm::in_boot_untyped(pa) {
-                        crate::object::forget_pagetable_page(pa);
+                    if !pmm::in_boot_untyped(pa) {
                         pmm::free_meta_or_frame(pa);
                     }
                 }
                 let pa = va_to_pa(pd as u64);
-                if !untyped_pt.contains(pa) && !pmm::in_boot_untyped(pa) {
-                    crate::object::forget_pagetable_page(pa);
+                if !pmm::in_boot_untyped(pa) {
                     pmm::free_meta_or_frame(pa);
                 }
             }
             let pa = va_to_pa(pdpt as u64);
-            if !untyped_pt.contains(pa) && !pmm::in_boot_untyped(pa) {
-                crate::object::forget_pagetable_page(pa);
+            if !pmm::in_boot_untyped(pa) {
                 pmm::free_meta_or_frame(pa);
             }
         }
         let pml4_pa = va_to_pa(pml4);
-        if !untyped_pt.contains(pml4_pa) && !pmm::in_boot_untyped(pml4_pa) {
-            crate::object::forget_pagetable_page(pml4_pa);
+        if !pmm::in_boot_untyped(pml4_pa) {
             pmm::free_meta_or_frame(pml4_pa);
         }
     }

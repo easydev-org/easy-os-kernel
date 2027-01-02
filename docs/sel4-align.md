@@ -6,7 +6,7 @@ authority-model alignment with seL4 in the kernel repository, verified by
 
 | target | accelerator | ktest (current) |
 |---|---|---|
-| x86_64 | KVM | 895 PASS / 0 FAIL |
+| x86_64 | KVM | 896 PASS / 0 FAIL |
 | aarch64 | TCG (virt, secure=on) | 746 PASS / 0 FAIL |
 | riscv64 | TCG (virt) | 733 PASS / 0 FAIL |
 
@@ -457,10 +457,17 @@ Remaining tracked structural deviations (not behavioural / ABI-visible):
     seL4 `src/arch/x86/object/ioport.c`); the kernel keeps only the
     `x86KSAllocatedIOPorts` bitmap, freed on final cap deletion;
   * ASID pools exist while their `x86KSASIDTable` slot is set; the pool
-    object is the untyped page itself (boot pool in the kernel meta pool).
-  Still global vectors: `PAGETABLES`, `CNODES`/`CNODE_MAP`, `TCB_CTES`,
-  `KERNEL_FRAMES`, `TASKS_VEC` (seL4 derives this state from the object
-  memory itself, e.g. the VSpace TLB bitmap lives in the root page).
+    object is the untyped page itself (boot pool in the kernel meta pool);
+  * PageTable is the table page itself (pptr = page): on x86_64 the
+    capability type carries the level (`page_table_cap`/`page_directory_cap`/
+    `pdpt_cap`), on aarch64/riscv64 `lookupPTSlot` picks the level and
+    `unmapPageTable` searches the tree by pointer (seL4 `src/arch/*/kernel/
+    vspace.c`). `PAGETABLES`, `UntypedPageIndex` and the borrowed/freeable
+    flags are gone; `free_user_space` relies on `in_boot_untyped` /
+    `in_kernel_meta` ownership.
+  Still global vectors: `CNODES`/`CNODE_MAP`, `TCB_CTES`, `KERNEL_FRAMES`,
+  `TASKS_VEC` (seL4 derives this state from the object memory itself, e.g.
+  the VSpace TLB bitmap lives in the root page).
 - **syscall.rs** is a single module (~4.5k lines) with per-arch cfg branches
   and direct `arch::x86_64` EPT/IOAPIC references; seL4 splits invocations
   per object (`src/object/*.c`, `src/arch/*/kernel/vspace.c`).
