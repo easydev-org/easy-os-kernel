@@ -1610,9 +1610,13 @@ impl Cap {
     /// (capIOPTLevel, w0 bits 48..51) is stored; the base pointer (w1 low 48
     /// bits) is never disturbed.
     pub fn set_iopt_ios(self, _ios_id: u64, level: u8) -> Cap {
+        // Only the level (w0 bits 48..51) changes here. w1 holds the table
+        // base pointer in its low 48 bits and the ioasid in bits 48..63, so
+        // it must be preserved verbatim (x86 kernel pointers use bits 32..47
+        // as well; masking them off corrupts the base pointer and breaks
+        // sameRegionAs/revocation for the parent untyped).
         let w0 = (self.words[0] & !(0xf << 48)) | ((level as u64 & 0xf) << 48);
-        let w1 = self.words[1] & 0xffff_0000_ffff_ffff;
-        Cap { words: [w0, w1] }
+        Cap { words: [w0, self.words[1]] }
     }
     #[inline]
     pub fn iopt_ios_id(&self) -> u64 { 0 }
