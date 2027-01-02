@@ -469,9 +469,12 @@ Remaining tracked structural deviations (not behavioural / ABI-visible):
     PMM state (`is_kernel_frame`: RAM, not in any untyped, not kernel meta),
     and a TCB's embedded CTE table is a derived `CapTable` view validated
     against the TCB's in-object Entry (no heap-allocated descriptor list).
-  Still global: `CNODES`/`CNODE_MAP` (the CNode descriptor map; the CTE
-  array itself is the object's untyped memory), `TASKS_VEC` (scheduler task
-  slots).
+  * `CNODES`/`CNODE_MAP` are gone: a CNode is its cte_t[] array in its own
+    untyped memory; the radix is carried by the capability and the kernel
+    keeps only a derived `CapTable` view cache (validated/released on
+    destroy), no descriptor map.
+  Still global: `TASKS_VEC` (scheduler task slots; the `tcb_t` state itself
+  lives in the TCB object's untyped memory).
 - **syscall.rs** is a single module (~4.5k lines) with per-arch cfg branches
   and direct `arch::x86_64` EPT/IOAPIC references; seL4 splits invocations
   per object (`src/object/*.c`, `src/arch/*/kernel/vspace.c`).

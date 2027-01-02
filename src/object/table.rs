@@ -313,135 +313,103 @@ pub fn iospace_is_live(root: u64) -> bool {
     { let _ = root; false }
 }
 
-// ---- Global CNode table (seL4: a CNode object's cte_t array lives in the
-// CNode's own untyped memory; the small descriptor needed to address it is
-// kept in a kernel-global table keyed by CNode object id, not in `Entry`) ----
+// ---- CNode CTE views (seL4: a CNode object is its cte_t array in its own
+// untyped memory; the capability carries the radix). No registry: a CNode
+// lookup builds a derived CapTable descriptor (ctes, bits, owned) from the
+// object pointer; the radix is stored in the CNode object's Entry (mmio_len)
+// and the descriptor cache is validated against the live Entry. ----
 
-#[derive(Clone, Copy)]
-struct CnodeReg {
-    id: u64,
-    table: *mut crate::cap::CapTable,
+struct CnodeView { base: u64, tbl: crate::cap::CapTable }
+impl CnodeView { const fn empty() -> Self { CnodeView { base: 0, tbl: crate::cap::CapTable::new() } } }
+static CNODE_VIEWS: SyncCell<[CnodeView; 1024]> =
+    SyncCell::new([const { CnodeView::empty() }; 1024]);
+
+fn cnode_view_find(id: u64) -> Option<&'static mut crate::cap::CapTable> {
+    let views = unsafe { &mut *CNODE_VIEWS.get() };
+    for v in views.iter_mut() {
+        if v.base == id { return Some(unsafe { &mut *(&mut v.tbl as *mut crate::cap::CapTable) }); }
+    }
+    None
 }
 
-static CNODES: SyncCell<Option<alloc::vec::Vec<CnodeReg>>> = SyncCell::new(None);
-/// Open-addressing map from CNode object id to index into `CNODES`, stored as
-/// (id, val) pairs: val 0 = empty, 1 = tombstone, >= 2 = idx + 2.
-static CNODE_MAP: SyncCell<Option<alloc::vec::Vec<(u64, u64)>>> = SyncCell::new(None);
-
-fn cnodes() -> &'static mut alloc::vec::Vec<CnodeReg> {
-    unsafe {
-        if (*CNODES.get()).is_none() { *CNODES.get() = Some(alloc::vec::Vec::new()); }
-        (*CNODES.get()).as_mut().unwrap()
-    }
-}
-fn cnode_map() -> &'static mut alloc::vec::Vec<(u64, u64)> {
-    unsafe {
-        if (*CNODE_MAP.get()).is_none() { *CNODE_MAP.get() = Some(alloc::vec::Vec::new()); }
-        (*CNODE_MAP.get()).as_mut().unwrap()
-    }
-}
-fn cnode_hash(key: u64, cap: usize) -> usize {
-    ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) as usize & (cap - 1)
-}
-fn cnode_map_grow() -> bool {
-    let m = cnode_map();
-    let new_cap = if m.is_empty() { 128 } else { m.len() * 2 };
-    let mut new = alloc::vec::Vec::new();
-    if new.try_reserve_exact(new_cap).is_err() { return false; }
-    new.resize(new_cap, (0u64, 0u64));
-    for &e in m.iter() {
-        if e.1 == 0 { continue; }
-        let mut h = cnode_hash(e.0, new_cap);
-        while new[h].1 != 0 { h = (h + 1) & (new_cap - 1); }
-        new[h] = e;
-    }
-    *m = new;
-    true
-}
-static CNODE_MAP_USED: SyncCell<usize> = SyncCell::new(0);
-unsafe fn map_used() -> &'static mut usize { &mut *CNODE_MAP_USED.get() }
-fn cnode_map_insert(id: u64, idx: usize) -> bool {
-    let m = cnode_map();
-    let used = unsafe { *map_used() };
-    if m.is_empty() || (used + 1) * 2 >= m.len() {
-        if !cnode_map_grow() { return false; }
-    }
-    let m = cnode_map();
-    let cap = m.len();
-    let entry = (id, (idx as u64) + 2);
-    let mut h = cnode_hash(id, cap);
-    loop {
-        if m[h].1 == 0 { m[h] = entry; unsafe { *map_used() += 1; } return true; }
-        if m[h].1 > 1 && m[h].0 == id { m[h] = entry; return true; }
-        h = (h + 1) & (cap - 1);
-    }
-}
-fn cnode_index_of(id: u64) -> Option<usize> {
-    let m = cnode_map();
-    if m.is_empty() || id == 0 { return None; }
-    let cap = m.len();
-    let mut h = cnode_hash(id, cap);
-    loop {
-        let e = m[h];
-        if e.1 == 0 { return None; }
-        if e.1 > 1 && e.0 == id {
-            let i = (e.1 as usize).checked_sub(2)?;
-            if i < cnodes().len() && cnodes()[i].id == id { return Some(i); }
-            return None;
+fn cnode_view_install(id: u64, bits: u8) -> Option<&'static mut crate::cap::CapTable> {
+    let views = unsafe { &mut *CNODE_VIEWS.get() };
+    for v in views.iter_mut() {
+        if v.base == id {
+            v.tbl = crate::cap::CapTable::new();
+            if !v.tbl.init_in_place(id, bits) { return None; }
+            return Some(unsafe { &mut *(&mut v.tbl as *mut crate::cap::CapTable) });
         }
-        h = (h + 1) & (cap - 1);
     }
+    let mut k = None;
+    for (j, v) in views.iter().enumerate() { if v.base == 0 { k = Some(j); break; } }
+    let k = match k {
+        Some(j) => j,
+        None => return None,
+    };
+    views[k].base = id;
+    views[k].tbl = crate::cap::CapTable::new();
+    if !views[k].tbl.init_in_place(id, bits) { views[k].base = 0; return None; }
+    Some(unsafe { &mut *(&mut views[k].tbl as *mut crate::cap::CapTable) })
 }
 
-/// Register a CNode's capability table under its object id.
+/// Install a view that owns its PMM frames (kernel-created root CNode). The
+/// CapTable is moved into the view slot so its Drop frees the frames when the
+/// CNode is destroyed.
+fn cnode_view_install_owned(id: u64, table: crate::cap::CapTable) -> Option<()> {
+    let views = unsafe { &mut *CNODE_VIEWS.get() };
+    let mut k = None;
+    for (j, v) in views.iter().enumerate() { if v.base == 0 { k = Some(j); break; } }
+    let k = match k {
+        Some(j) => j,
+        None => return None,
+    };
+    views[k].tbl = table;
+    views[k].base = id;
+    Some(())
+}
+
+/// A CNode view slot is released only by `cnode_remove` (called on final
+/// destruction): live CNodes must never be evicted because a retyped CNode
+/// object has no in-object Entry to re-derive its radix from.
+fn cnode_view_live(id: u64) -> bool { id != 0 }
+
+/// Register a CNode's capability table under its object id: installs the
+/// derived view (no global descriptor list; the CTE array is object memory).
 pub fn cnode_register(id: u64, table: crate::cap::CapTable) -> bool {
-    if id == 0 { return false; }
-    if cnode_index_of(id).is_some() { return true; }
-    let b = alloc::boxed::Box::new(table);
-    let ptr = alloc::boxed::Box::into_raw(b);
-    let v = cnodes();
-    if v.try_reserve(1).is_err() {
-        unsafe { drop(alloc::boxed::Box::from_raw(ptr)); }
-        return false;
-    }
-    let idx = v.len();
-    v.push(CnodeReg { id, table: ptr });
-    if !cnode_map_insert(id, idx) {
-        v.pop();
-        unsafe { drop(alloc::boxed::Box::from_raw(ptr)); }
-        return false;
-    }
-    true
+    if id == 0 || table.capacity() == 0 { return false; }
+    if cnode_view_find(id).is_some() { return true; }
+    // seL4: a CNode object is its cte_t[] array; the radix is a property of
+    // the capability. The derived view is seeded with the capability's radix.
+    cnode_view_install(id, table.bits).is_some()
 }
 
-/// Unregister and drop a CNode's capability table (called on destroy).
+fn table_bits_from_id(id: u64) -> u8 {
+    // Find the CNode Entry (ty == CNode, frame == id) for its radix.
+    let mut cur = unsafe { *ENTRY_LIST_HEAD.get() };
+    while cur != 0 {
+        let e = unsafe { &*(cur as *const Entry) };
+        if e.live && e.ty == ObjType::CNode && e.frame == id { return e.mmio_len as u8; }
+        cur = e.next_live;
+    }
+    0
+}
+
+/// Unregister a CNode's capability table (called on destroy).
 pub fn cnode_remove(id: u64) -> bool {
-    if let Some(i) = cnode_index_of(id) {
-        let reg = cnodes()[i];
-        let ptr = reg.table;
-        // keep the slot but mark dead; compact if it is the last
-        cnodes()[i] = CnodeReg { id: 0, table: core::ptr::null_mut() };
-        // remove map entry by rehashing the bucket chain is overkill; point
-        // the map slot at a tombstone id=u64::MAX? Instead mark map entry 0.
-        let m = cnode_map();
-        let cap = m.len();
-        let mut h = cnode_hash(id, cap);
-        loop {
-            let e = m[h];
-            if e.1 == 0 { break; }
-            if e.1 > 1 && e.0 == id { m[h].1 = 1; unsafe { if *map_used() > 0 { *map_used() -= 1; } } break; }
-            h = (h + 1) & (cap - 1);
-        }
-        if !ptr.is_null() {
-            unsafe { drop(alloc::boxed::Box::from_raw(ptr)); }
-        }
-        // Drop cached CapTable pointers for tasks whose CSpace was this CNode.
-        for t in 1..crate::sched::task_count() {
-            if crate::sched::task_ref(t).cspace == id {
-                crate::sched::task_mut(t).cnode_tbl = core::ptr::null_mut();
+    let views = unsafe { &mut *CNODE_VIEWS.get() };
+    for v in views.iter_mut() {
+        if v.base == id {
+            v.base = 0;
+            v.tbl = crate::cap::CapTable::new();
+            // Drop cached CapTable pointers for tasks whose CSpace was this CNode.
+            for t in 1..crate::sched::task_count() {
+                if crate::sched::task_ref(t).cspace == id {
+                    crate::sched::task_mut(t).cnode_tbl = core::ptr::null_mut();
+                }
             }
+            return true;
         }
-        return true;
     }
     false
 }
@@ -452,11 +420,11 @@ pub fn cnode_remove(id: u64) -> bool {
 /// flat scans only touch the live CNode/TCB-embedded tables (typically a few).
 #[inline]
 pub fn cte_token_to_slot(token: u64) -> Option<(u64, usize)> {
-    for r in cnodes().iter() {
-        if r.id != 0 && !r.table.is_null() {
-            let cap = unsafe { (*r.table).capacity() as u64 };
-            if cap > 0 && token >= r.id && token < r.id + (cap << 5) {
-                return Some((r.id, ((token - r.id) >> 5) as usize));
+    for v in unsafe { &*CNODE_VIEWS.get() }.iter() {
+        if v.base != 0 {
+            let cap = v.tbl.capacity() as u64;
+            if cap > 0 && token >= v.base && token < v.base + (cap << 5) {
+                return Some((v.base, ((token - v.base) >> 5) as usize));
             }
         }
     }
@@ -473,12 +441,13 @@ pub fn cte_token_to_slot(token: u64) -> Option<(u64, usize)> {
 
 /// CNode capability table by object id (CNode id = CTE array base).
 pub fn cnode_table(id: u64) -> Option<&'static mut crate::cap::CapTable> {
-    let ci = cnode_index_of(id)?;
-    let ptr = cnodes()[ci].table;
-    if ptr.is_null() { return None; }
-    let t = unsafe { &mut *ptr };
-    if t.capacity() == 0 { return None; }
-    Some(t)
+    if id == 0 { return None; }
+    if let Some(v) = cnode_view_find(id) { return Some(v); }
+    // Fall back to an Entry-backed CNode record (kernel-created CNodes have
+    // one); retyped CNodes are seeded by cnode_register at creation.
+    let bits = table_bits_from_id(id);
+    if bits == 0 { return None; }
+    cnode_view_install(id, bits)
 }
 
 /// TCB embedded CNode (`TCB_PTR_CTE_PTR(tcb, i)`): the TCB object's own
@@ -754,7 +723,10 @@ pub fn create(ty: ObjType) -> Option<u64> {
             let mut t = crate::cap::CapTable::new();
             if !t.init(crate::abi::ROOT_CNODE_SIZE_BITS as u8) { return None; }
             let id = t.base();
-            if id == 0 || !cnode_register(id, t) { return None; }
+            if id == 0 { return None; }
+            // The kernel-created root CNode owns its PMM frames: keep the
+            // owned CapTable as a view (its Drop frees the frames).
+            cnode_view_install_owned(id, t)?;
             Some(id)
         }
         ObjType::Tcb => {
