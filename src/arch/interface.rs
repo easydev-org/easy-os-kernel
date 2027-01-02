@@ -100,7 +100,7 @@ use crate::arch::riscv64::Riscv64 as Impl;
 // (Delegating to Impl avoids naming the concrete arch at every call site.)
 
 /// Physical <-> kernel virtual direct-map conversion (issue #46): physical
-/// memory is direct-mapped at the arch's direct-map base (x86_64 PBASE;
+/// memory is direct-mapped at the arch's direct-map base (x86_64 PPTR_BASE;
 /// identity on aarch64/riscv64 for now).
 #[inline]
 pub fn pa_to_va(pa: u64) -> u64 {
@@ -117,7 +117,8 @@ pub fn va_to_pa(va: u64) -> u64 {
     { va }
 }
 /// Physical address of a kernel-image symbol (x86_64 links the image in its
-/// own high window KBASE; other arches are identity-linked).
+/// own high window (x86_64 PPTR_TOP/KERNEL_ELF_BASE); other arches are
+/// identity-linked).
 #[inline]
 pub fn kimg_pa(va: u64) -> u64 {
     #[cfg(target_arch = "x86_64")]

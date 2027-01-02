@@ -86,7 +86,7 @@ pub fn pagetable_is_untyped_page(pa: u64) -> bool {
 
 /// Physical address of a PageTable object's table page.
 pub fn pagetable_pa(id: u64) -> Option<u64> {
-    if crate::object::pagetable_is_live(id) { Some(id) } else { None }
+    if crate::object::pagetable_is_live(id) { Some(crate::arch::va_to_pa(id)) } else { None }
 }
 
 /// Find the PageTable object registered for physical page `pa` at `level`, or
@@ -94,13 +94,14 @@ pub fn pagetable_pa(id: u64) -> Option<u64> {
 /// task image's page tables).
 pub fn pagetable_object_by_pa(pa: u64, level: u64) -> Option<u64> {
     if pa == 0 { return None; }
-    if let Some((_, true)) = crate::object::pagetable_lookup(pa) { return Some(pa); }
-    create_pagetable_borrowed(pa, level)
+    let id = crate::arch::pa_to_va(pa);
+    if let Some((_, true)) = crate::object::pagetable_lookup(id) { return Some(id); }
+    create_pagetable_borrowed(id, level)
 }
 
 /// Backing page physical address of an IOPageTable object.
 pub fn iopt_pa(id: u64) -> Option<u64> {
-    if crate::object::iopt_is_live(id) { Some(id) } else { None }
+    if crate::object::iopt_is_live(id) { Some(crate::arch::va_to_pa(id)) } else { None }
 }
 
 pub fn vcpu_read_reg(id: u64, field: u64) -> Option<u64> {

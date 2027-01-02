@@ -81,7 +81,8 @@ pub fn leaf_entry(page_pa: u64, perms: u64) -> u64 {
 
 /// Allocate a zeroed table frame for a PageTable object.
 pub fn alloc_table_frame() -> Option<u64> {
-    let f = pmm::alloc_meta_frame().or_else(pmm::alloc_frame)?;
-    unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(f) as *mut u8, 0, pmm::FRAME_SIZE) };
+    // Returns the table page's kernel pointer (pptr).
+    let f = crate::arch::pa_to_va(pmm::alloc_meta_frame().or_else(pmm::alloc_frame)?);
+    unsafe { core::ptr::write_bytes(f as *mut u8, 0, pmm::FRAME_SIZE) };
     Some(f)
 }

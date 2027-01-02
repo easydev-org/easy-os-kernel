@@ -221,12 +221,12 @@ impl Cap {
 
     #[inline]
     pub fn untyped(base: u64, block_size: u8, is_device: bool, free_index: u64) -> Cap {
-        Cap::pack(captype::UNTYPED, base & 0x0000_ffff_ffff_ffff,
+        Cap::pack(captype::UNTYPED, pptr_encode(base),
             ((free_index & 0xffff_ffff_ffff) << UNTYPED_FREEINDEX_SHIFT)
             | ((is_device as u64) << UNTYPED_ISDEVICE_SHIFT)
             | (block_size as u64 & UNTYPED_BLOCKSIZE_MASK))
     }
-    #[inline] pub fn untyped_ptr(&self) -> u64 { self.words[0] & 0x0000_ffff_ffff_ffff }
+    #[inline] pub fn untyped_ptr(&self) -> u64 { pptr_decode(self.words[0]) }
     #[inline] pub fn untyped_free_index(&self) -> u64 { (self.words[1] >> UNTYPED_FREEINDEX_SHIFT) & 0xffff_ffff_ffff }
     #[inline] pub fn untyped_block_size(&self) -> u8 { (self.words[1] & UNTYPED_BLOCKSIZE_MASK) as u8 }
     #[inline] pub fn untyped_is_device(&self) -> bool { (self.words[1] >> UNTYPED_ISDEVICE_SHIFT) & 1 != 0 }
@@ -250,9 +250,9 @@ impl Cap {
     #[inline]
     pub fn endpoint(ep: u64, badge: u64, rights: Rights) -> Cap {
         let f = (rights.0 as u64) << EP_FLAGS_SHIFT;
-        Cap::pack(captype::ENDPOINT, (ep & ptr_mask()) | f, badge)
+        Cap::pack(captype::ENDPOINT, pptr_encode(ep) | f, badge)
     }
-    #[inline] pub fn endpoint_ptr(&self) -> u64 { self.words[0] & ptr_mask() }
+    #[inline] pub fn endpoint_ptr(&self) -> u64 { pptr_decode(self.words[0]) }
     #[inline] pub fn endpoint_badge(&self) -> u64 { self.words[1] }
 
     #[inline]
@@ -260,9 +260,9 @@ impl Cap {
         // notification_cap: bit 57 = CanSend, bit 58 = CanReceive
         let f = ((rights.contains(Rights::READ) as u64) << 58)
               | ((rights.contains(Rights::WRITE) as u64) << 57);
-        Cap::pack(captype::NOTIFICATION, (ntfn & ptr_mask()) | f, badge)
+        Cap::pack(captype::NOTIFICATION, pptr_encode(ntfn) | f, badge)
     }
-    #[inline] pub fn notification_ptr(&self) -> u64 { self.words[0] & ptr_mask() }
+    #[inline] pub fn notification_ptr(&self) -> u64 { pptr_decode(self.words[0]) }
     #[inline] pub fn notification_badge(&self) -> u64 { self.words[1] }
 
     #[inline]
@@ -270,19 +270,20 @@ impl Cap {
     #[inline] pub fn reply_ptr(&self) -> u64 { self.words[1] }
 
     #[inline]
-    pub fn thread(tcb: u64) -> Cap { Cap::pack(captype::THREAD, tcb & ptr_mask(), 0) }
-    #[inline] pub fn thread_ptr(&self) -> u64 { self.words[0] & ptr_mask() }
+    pub fn thread(tcb: u64) -> Cap { Cap::pack(captype::THREAD, pptr_encode(tcb), 0) }
+    #[inline] pub fn thread_ptr(&self) -> u64 { pptr_decode(self.words[0]) }
 
     #[inline]
     pub fn cnode(id: u64, radix: u8, guard: u64, guard_size: u8) -> Cap {
-        let idbits = (id & 0x7f_ffff_ffff) << 8;
+        // seL4 cnode_cap: field_ptr(1) capCNodePtr 47 bits = ptr >> 1.
+        let idbits = (id & 0xffff_ffff_fffe) >> 1;
         let w0 = ((radix as u64 & 0x3f) << CNODE_RADIX_SHIFT)
             | ((guard_size as u64 & 0x3f) << CNODE_GUARDSIZE_SHIFT)
             | idbits;
         let w1 = guard;
         Cap::pack(captype::CNODE, w0, w1)
     }
-    #[inline] pub fn cnode_ptr(&self) -> u64 { (self.words[0] & 0x7fff_ffff_ffff) >> 8 }
+    #[inline] pub fn cnode_ptr(&self) -> u64 { pptr_decode((self.words[0] & 0x7fff_ffff_ffff) << 1) }
     #[inline] pub fn cnode_radix(&self) -> u8 { ((self.words[0] >> CNODE_RADIX_SHIFT) & 0x3f) as u8 }
     #[inline] pub fn cnode_guard_size(&self) -> u8 { ((self.words[0] >> CNODE_GUARDSIZE_SHIFT) & 0x3f) as u8 }
     #[inline] pub fn cnode_guard(&self) -> u64 { self.words[1] }
@@ -295,18 +296,17 @@ impl Cap {
 
     #[inline]
     pub fn zombie(id: u64, zombie_type: u8, number: u64) -> Cap {
-        // seL4 Zombie_new: capZombieType stores the type (TCB = 0x40) and the
-        // number occupies MASK(bits+1) of capZombieID. easyos carries the full
-        // 64-bit object id in the unused 54 bits of word0 (padding in seL4's
-        // zombie_cap) so ids never need truncation.
+        // seL4 Zombie_new: capZombieType stores the type (TCB = 0x40) in
+        // word0 bits 0..6; capZombieID (word1) holds the object pointer with
+        // `number` in its low MASK(bits+1) bits (the pointer is aligned to
+        // the zombie's slot size).
         let bits = if zombie_type == ZOMBIE_TCB { TCB_CNODE_RADIX as u32 } else { zombie_type as u32 };
-        let zid = number & ((1u64 << (bits + 1)) - 1);
-        let idbits = (id & 0x003f_ffff_ffff_ffff) << 5;
-        Cap::pack(captype::ZOMBIE, (zombie_type as u64 & ZOMBIE_TYPE_MASK) | idbits, zid)
+        let mask = (1u64 << (bits + 1)) - 1;
+        let zid = (id & !mask) | (number & mask);
+        Cap::pack(captype::ZOMBIE, zombie_type as u64 & ZOMBIE_TYPE_MASK, zid)
     }
     #[inline] pub fn zombie_type(&self) -> u8 { (self.words[0] & ZOMBIE_TYPE_MASK) as u8 }
     #[inline] pub fn zombie_id(&self) -> u64 { self.words[1] }
-    #[inline] pub fn zombie_obj(&self) -> u64 { (self.words[0] >> 5) & 0x003f_ffff_ffff_ffff }
     #[inline] pub fn zombie_bits(&self) -> u32 {
         let t = self.zombie_type();
         if t == ZOMBIE_TCB as u8 { TCB_CNODE_RADIX as u32 } else { t as u32 }
@@ -315,15 +315,17 @@ impl Cap {
         let r = self.zombie_bits();
         self.zombie_id() & ((1u64 << (r + 1)) - 1)
     }
-    #[inline] pub fn zombie_ptr(&self) -> u64 { self.zombie_obj() }
-    /// Full-width zombie object id (easyos stores the 64-bit id shifted left
-    /// by (bits+1); callers needing ids above 2^57 use this catastrophic-case
-    /// helper only when the plain encoding would overflow).
+    /// seL4 cap_zombie_cap_get_capZombiePtr: pointer bits of capZombieID.
+    #[inline] pub fn zombie_ptr(&self) -> u64 {
+        let r = self.zombie_bits();
+        self.zombie_id() & !((1u64 << (r + 1)) - 1)
+    }
     #[inline] pub fn zombie_obj_id(&self) -> u64 { self.zombie_ptr() }
     #[inline]
     pub fn zombie_set_number(self, n: u64) -> Cap {
         let r = self.zombie_bits();
-        Cap { words: [self.words[0], n & ((1u64 << (r + 1)) - 1)] }
+        let mask = (1u64 << (r + 1)) - 1;
+        Cap { words: [self.words[0], (self.words[1] & !mask) | (n & mask)] }
     }
 
     #[inline] pub fn irq_control() -> Cap { Cap::pack(captype::IRQ_CONTROL, 0, 0) }
@@ -337,10 +339,10 @@ impl Cap {
     }
     #[inline] pub fn domain() -> Cap { Cap::pack(captype::DOMAIN, 0, 0) }
     #[inline] pub fn sched_context(id: u64, size_bits: u8) -> Cap {
-        let w1 = ((id & 0xffff_ffff_ffff) << 16) | ((size_bits as u64 & 0x3f) << 10);
+        let w1 = (pptr_encode(id) << 16) | ((size_bits as u64 & 0x3f) << 10);
         Cap::pack(captype::SCHED_CONTEXT, 0, w1)
     }
-    #[inline] pub fn sched_context_ptr(&self) -> u64 { (self.words[1] >> 16) & 0xffff_ffff_ffff }
+    #[inline] pub fn sched_context_ptr(&self) -> u64 { pptr_decode(self.words[1] >> 16) }
     #[inline] pub fn sched_context_size_bits(&self) -> u8 { ((self.words[1] >> 10) & 0x3f) as u8 }
     #[inline]
     pub fn sched_context_set_size_bits(self, sz: u8) -> Cap {
@@ -357,11 +359,13 @@ impl Cap {
 
     #[inline]
     pub fn asid_pool(base: u64, id: u64) -> Cap {
-        let w0 = ((base & 0xffff) << 40) | (id & 0x00ff_ffff_ffff);
+        // seL4 x86_64 asid_pool_cap: capASIDBase 12 bits @47, capASIDPool
+        // (field_high, 37 bits = ptr >> 11) @11.
+        let w0 = ((base & 0xfff) << 47) | ((id & 0xffff_ffff_f800) >> 11);
         Cap::pack(captype::ASID_POOL, w0, 0)
     }
-    #[inline] pub fn asid_pool_base(&self) -> u64 { (self.words[0] >> 40) & 0xffff }
-    #[inline] pub fn asid_pool_ptr(&self) -> u64 { self.words[0] & 0x00ff_ffff_ffff }
+    #[inline] pub fn asid_pool_base(&self) -> u64 { (self.words[0] >> 47) & 0xfff }
+    #[inline] pub fn asid_pool_ptr(&self) -> u64 { pptr_decode((self.words[0] & 0x1fffffffff) << 11) }
 
     #[inline]
     pub fn frame(id: u64, size: u64, vm_rights: u64, is_device: bool, map_type: u64,
@@ -420,16 +424,16 @@ impl Cap {
         #[cfg(target_arch = "riscv64")] { self.words[0] & 0x7f_ffff_ffff }
     }
     #[inline] pub fn frame_base(&self) -> u64 {
-        #[cfg(target_arch = "riscv64")] { self.words[1] & 0x7f_ffff_ffff }
-        #[cfg(not(target_arch = "riscv64"))] { self.words[1] & 0x0000_ffff_ffff_ffff }
+        #[cfg(target_arch = "riscv64")] { pptr_decode(self.words[1]) }
+        #[cfg(not(target_arch = "riscv64"))] { pptr_decode(self.words[1]) }
     }
     /// Set the frame base address (object id).
     #[inline]
     pub fn frame_set_base(self, id: u64) -> Cap {
         #[cfg(target_arch = "riscv64")]
-        { let w1 = (self.words[1] & !0x7f_ffff_ffff) | (id & 0x7f_ffff_ffff); Cap { words: [self.words[0], w1] } }
+        { let w1 = (self.words[1] & !0x7f_ffff_ffff) | pptr_encode(id); Cap { words: [self.words[0], w1] } }
         #[cfg(not(target_arch = "riscv64"))]
-        { let w1 = (self.words[1] & !0x0000_ffff_ffff_ffff) | (id & 0x0000_ffff_ffff_ffff); Cap { words: [self.words[0], w1] } }
+        { let w1 = (self.words[1] & !0x0000_ffff_ffff_ffff) | pptr_encode(id); Cap { words: [self.words[0], w1] } }
     }
     #[inline]
     pub fn frame_set_size(self, size: u64) -> Cap {
@@ -555,8 +559,8 @@ impl Cap {
         #[cfg(target_arch = "riscv64")] { self.words[0] & 0x7f_ffff_ffff }
     }
     #[inline] pub fn page_table_base(&self) -> u64 {
-        #[cfg(target_arch = "riscv64")] { self.words[1] & 0x7f_ffff_ffff }
-        #[cfg(not(target_arch = "riscv64"))] { self.words[1] & 0x0000_ffff_ffff_ffff }
+        #[cfg(target_arch = "riscv64")] { pptr_decode(self.words[1]) }
+        #[cfg(not(target_arch = "riscv64"))] { pptr_decode(self.words[1]) }
     }
     #[inline]
     pub fn page_table_set_mapped(self, is_mapped: bool, asid: u64, addr: u64) -> Cap {
@@ -658,9 +662,11 @@ impl Cap {
         #[cfg(not(target_arch = "x86_64"))] { (self.words[1] >> 48) & 0xffff }
     }
     #[inline] pub fn vspace_base(&self) -> u64 {
+        // x86_64 pml4_cap: capPML4BasePtr is a full 64-bit word (seL4
+        // `field capPML4BasePtr 64`), i.e. the kernel pptr itself.
         #[cfg(target_arch = "x86_64")] { self.words[1] }
-        #[cfg(target_arch = "aarch64")] { self.words[1] & 0x0000_ffff_ffff_ffff }
-        #[cfg(target_arch = "riscv64")] { self.words[1] & 0x7f_ffff_ffff }
+        #[cfg(target_arch = "aarch64")] { pptr_decode(self.words[1]) }
+        #[cfg(target_arch = "riscv64")] { pptr_decode(self.words[1]) }
     }
     #[inline]
     pub fn vspace_set_mapped(self, is_mapped: bool, asid: u64) -> Cap {
@@ -731,7 +737,7 @@ impl Cap {
     #[inline] pub fn io_page_table_level(&self) -> u8 { ((self.words[0] >> 48) & 0xf) as u8 }
     #[inline] pub fn io_page_table_mapped_addr(&self) -> u64 { self.words[0] & 0x0000_ffff_ffff_ffff }
     #[inline] pub fn io_page_table_ioasid(&self) -> u64 { (self.words[1] >> 48) & 0xffff }
-    #[inline] pub fn io_page_table_base(&self) -> u64 { self.words[1] & 0x0000_ffff_ffff_ffff }
+    #[inline] pub fn io_page_table_base(&self) -> u64 { pptr_decode(self.words[1]) }
     #[inline]
     pub fn io_page_table_set_mapped(self, is_mapped: bool, level: u8, addr: u64, ioasid: u64) -> Cap {
         let w0 = (self.words[0] & !((1u64 << 52) | (0xf << 48) | 0x0000_ffff_ffff_ffff))
@@ -931,6 +937,17 @@ const fn ptr_mask() -> u64 {
     { 0x0000_ffff_ffff_ffff }
 }
 
+/// seL4 bitfield `field_ptr`: pointers are stored as the low 48 bits of the
+/// kernel pointer (pptr) and the getter sign-extends bit 47 back to 64 bits
+/// (`0xffff000000000000`), so a high-half kernel pointer round-trips exactly.
+#[inline(always)]
+pub const fn pptr_encode(p: u64) -> u64 { p & ptr_mask() }
+#[inline(always)]
+pub const fn pptr_decode(v: u64) -> u64 {
+    let v = v & ptr_mask();
+    if v & (1 << 47) != 0 { v | 0xffff_0000_0000_0000 } else { v }
+}
+
 pub const fn frame_size_bits(size: u8) -> u32 {
     match size {
         0 => crate::abi::PAGE_BITS,
@@ -1036,14 +1053,17 @@ impl CapTable {
 
     /// Base address of the CTE array (the CNode object id).
     #[inline]
-    pub fn base(&self) -> u64 { if self.ctes.is_null() { 0 } else { crate::arch::va_to_pa(self.ctes as u64) } }
+    /// Base address of the CTE array (the CNode object id, a kernel pptr).
+    #[inline]
+    pub fn base(&self) -> u64 { self.ctes as u64 }
 
     /// seL4 `createObject(CNode)`: the cte_t array is the object's untyped
     /// memory (`base .. base + 2^(bits+SlotBits)`), already zeroed.
     pub fn init_in_place(&mut self, base: u64, bits: u8) -> bool {
         if base == 0 || bits < 1 || bits > 20 { return false; }
         if (base as usize) & (core::mem::align_of::<Cte>() - 1) != 0 { return false; }
-        let p = crate::arch::pa_to_va(base) as *mut Cte;
+        // `base` is the CTE array's kernel pointer (seL4 CNode pointer).
+        let p = base as *mut Cte;
         // The untyped memory was zeroed by resetUntypedCap (or is boot-zero);
         // Cte::EMPTY is all-zero, so no per-slot initialisation is needed
         // (seL4 createObject(CapTable) only creates the cap).
@@ -1064,7 +1084,7 @@ impl CapTable {
         let frames = (bytes + crate::pmm::FRAME_SIZE - 1) / crate::pmm::FRAME_SIZE;
         let base = match crate::pmm::alloc_contiguous(frames) { Some(b) => b, None => return false };
         let p = crate::arch::pa_to_va(base) as *mut Cte;
-        crate::object::fast_zero(base, bytes);
+        crate::object::fast_zero(p as u64, bytes);
         let _ = (p, n);
         self.ctes = p;
         self.bits = bits;

@@ -25,23 +25,23 @@ pub(crate) static VSPACE_LOCK: crate::sync::SpinLock = crate::sync::SpinLock::ne
 /// entries (seL4's `tlb_bitmap_init`/`tlb_bitmap_set` store TLB state in the
 /// root page's reserved top entries). User VAs stop at `user_top()` (index
 /// <= 255 on all three architectures), so entries 508..511 are unused by user
-/// mappings and by the kernel image window (index 511, KBASE). Values are stored
+/// mappings and by the kernel window (index 510 = TLBBITMAP_PPTR metadata, 511 = PPTR_BASE). Values are stored
 /// shifted left by one so bit 0 (the hardware present/valid bit) stays clear:
 /// every page-table walker skips them as non-present.
-pub(crate) const VS_META_ASID: usize = 506;
-pub(crate) const VS_META_TLB: usize = 505;
-pub(crate) const VS_META_GEN_PCID: usize = 504;
+pub(crate) const VS_META_ASID: usize = 508;
+pub(crate) const VS_META_GEN_PCID: usize = 509;
+pub(crate) const VS_META_TLB: usize = 510;
 
 #[inline]
 pub(crate) fn root_meta_get(root: u64, slot: usize) -> u64 {
     if root == 0 { return 0; }
-    unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(root) as *const u64).add(slot)) >> 1 }
+    unsafe { core::ptr::read_volatile((root as *const u64).add(slot)) >> 1 }
 }
 
 #[inline]
 pub(crate) fn root_meta_set(root: u64, slot: usize, v: u64) {
     if root == 0 { return; }
-    unsafe { core::ptr::write_volatile((crate::arch::pa_to_va(root) as *mut u64).add(slot), (v & 0x7fff_ffff_ffff_ffff) << 1); }
+    unsafe { core::ptr::write_volatile((root as *mut u64).add(slot), (v & 0x7fff_ffff_ffff_ffff) << 1); }
 }
 
 /// Find the live VSpace object whose root page is `root` (slow path only:
@@ -113,7 +113,7 @@ pub fn vspace_tlb_bitmap_set(root: u64, core: usize) {
         // Once the bit is already set (the common case after the first switch
         // into this VSpace: the bit is only cleared by a shootdown while this
         // core is not running it) a plain load skips the locked OR.
-        let p = (crate::arch::pa_to_va(root) as *const core::sync::atomic::AtomicU64).add(VS_META_TLB);
+        let p = (root as *const core::sync::atomic::AtomicU64).add(VS_META_TLB);
         if (*p).load(core::sync::atomic::Ordering::Relaxed) & bit == 0 {
             (*p).fetch_or(bit, core::sync::atomic::Ordering::Release);
         }
@@ -128,7 +128,7 @@ pub fn vspace_tlb_bitmap_clear(root: u64, core: usize) {
     if root == 0 { return; }
     let bit = 1u64 << ((core & 63) + 1);
     unsafe {
-        let p = (crate::arch::pa_to_va(root) as *const core::sync::atomic::AtomicU64).add(VS_META_TLB);
+        let p = (root as *const core::sync::atomic::AtomicU64).add(VS_META_TLB);
         (*p).fetch_and(!bit, core::sync::atomic::Ordering::Release);
     }
 }

@@ -625,20 +625,24 @@ const _: () = assert!(VCPU_HOST_STACK_SIZE >= 1024);
 /// Arch_createObject(seL4_X86_VCPUObject)): VMCS/IO bitmap/FPU state/host exit
 /// stack all live inside the object page; no PMM side-table page allocations.
 pub fn create(base: u64) -> Option<u64> {
+    // `base` is the VCPU object's kernel pointer (seL4 VCPU_PTR); the VMCS,
+    // I/O bitmap, FPU area and host stack are physical addresses derived from
+    // its paddr (hardware VMCS/VMXON fields take physical addresses).
     if base == 0 || base & (VCPU_OBJECT_BYTES - 1) != 0 { return None; }
     crate::serial::write_str("[vmm] create: vmxon_core\n");
     let rev = vmxon_core()?;
-    let vmcs_pa = base;
-    let io_pa = base + VCPU_OFF_IO;
-    let fpu_pa = base + VCPU_OFF_FPU;
-    let host_stack_pa = base + VCPU_OFF_HOST_STACK;
+    let base_pa = crate::arch::va_to_pa(base);
+    let vmcs_pa = base_pa;
+    let io_pa = base_pa + VCPU_OFF_IO;
+    let fpu_pa = base_pa + VCPU_OFF_FPU;
+    let host_stack_pa = base_pa + VCPU_OFF_HOST_STACK;
     unsafe {
-        core::ptr::write_bytes(crate::arch::pa_to_va(vmcs_pa) as *mut u8, 0, 4096);
-        core::ptr::write_unaligned(crate::arch::pa_to_va(vmcs_pa) as *mut u32, rev);
+        core::ptr::write_bytes(base as *mut u8, 0, 4096);
+        core::ptr::write_unaligned(base as *mut u32, rev);
         // I/O bitmap: seL4 vcpu_init starts with every port trapped (~0).
-        core::ptr::write_bytes(crate::arch::pa_to_va(io_pa) as *mut u8, 0xff, 8192);
-        core::ptr::write_bytes(crate::arch::pa_to_va(fpu_pa) as *mut u8, 0, 1024);
-        core::ptr::write_bytes(crate::arch::pa_to_va(host_stack_pa) as *mut u8, 0, VCPU_HOST_STACK_SIZE as usize);
+        core::ptr::write_bytes((base + VCPU_OFF_IO) as *mut u8, 0xff, 8192);
+        core::ptr::write_bytes((base + VCPU_OFF_FPU) as *mut u8, 0, 1024);
+        core::ptr::write_bytes((base + VCPU_OFF_HOST_STACK) as *mut u8, 0, VCPU_HOST_STACK_SIZE as usize);
     }
     let vpa = vmcs_pa;
     let err: u8;
@@ -701,7 +705,7 @@ pub fn create(base: u64) -> Option<u64> {
 
     // The whole Vcpu state struct lives in the object page at VCPU_OFF_STATE.
     let id = base;
-    let v = unsafe { &mut *((crate::arch::pa_to_va(base) + VCPU_OFF_STATE) as *mut Vcpu) };
+    let v = unsafe { &mut *((base + VCPU_OFF_STATE) as *mut Vcpu) };
     *v = Vcpu {
         last_exit_reason: 0, last_exit_qual: 0, launched: 0, marker: 0, guest_rax: 0, vmcs_pa,
         host_cr3: crate::paging::read_cr3(),
@@ -765,7 +769,7 @@ pub fn destroy(id: u64) -> bool {
 /// in-object `Vcpu` state struct. Returns None if not a live VCPU object.
 fn vcpu(id: u64) -> Option<&'static mut Vcpu> {
     if id < VCPU_OBJECT_BYTES || id & (VCPU_OBJECT_BYTES - 1) != 0 { return None; }
-    let p = (crate::arch::pa_to_va(id) + VCPU_OFF_STATE) as *mut Vcpu;
+    let p = (id + VCPU_OFF_STATE) as *mut Vcpu;
     unsafe {
         if core::ptr::read_volatile(core::ptr::addr_of!((*p).live)) != VCPU_LIVE_MAGIC { return None; }
         Some(&mut *p)

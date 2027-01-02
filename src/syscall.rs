@@ -1504,7 +1504,7 @@ fn finalise_mapping(cap: Cap) {
             // from the cap itself (capFBasePtr / capFSize), never a registry.
             if cap.mapped() {
                 let size = 1u64 << crate::cap::frame_size_bits(cap.frame_size() as u8);
-                let phys = Some(cap.frame_base());
+                let phys = Some(crate::arch::va_to_pa(cap.frame_base()));
                 match cap.map_type() {
                     crate::cap::MAP_VSPACE => {
                         let vs_id = mapped_vs_id(cap);
@@ -1520,7 +1520,8 @@ fn finalise_mapping(cap: Cap) {
                     }
                     crate::cap::MAP_EPT => {
                         #[cfg(target_arch = "x86_64")]
-                        if let Some(root) = object::ept_pml4_pa(object::ept_pml4_by_ref(cap.mapped_asid())) {
+                        let root = object::ept_pml4_by_ref(cap.mapped_asid());
+                        if root != 0 {
                             let _ = crate::arch::x86_64::ept::unmap(root, cap.mapped_vaddr());
                         }
                         #[cfg(target_arch = "aarch64")]
@@ -1555,7 +1556,8 @@ fn finalise_mapping(cap: Cap) {
             if cap.ept_is_mapped() {
                 let table_pa = object::ept_table_pa(id).unwrap_or(0);
                 let pml4_id = object::ept_pml4_by_ref(cap.ept_mapped_asid());
-                if let Some(root) = object::ept_pml4_pa(pml4_id) {
+                if pml4_id != 0 {
+                    let root = pml4_id;
                     let level = match cap.kind() {
                         ObjKind::EptPdpt(_) => 1u32,
                         ObjKind::EptPd(_) => 2,
@@ -1869,7 +1871,7 @@ fn decode_tcb_invocation(
             {
                 let mut ipb_phys = 0u64;
                 if let ObjKind::Frame(_) = bcap.kind() {
-                    ipb_phys = bcap.frame_base() + (buffer_addr & 0xfff);
+                    ipb_phys = crate::arch::va_to_pa(bcap.frame_base()) + (buffer_addr & 0xfff);
                 }
                 object::tcb_set_ipcbuf_phys(tcb_id, ipb_phys);
             }
@@ -1950,7 +1952,7 @@ fn decode_tcb_invocation(
             object::tcb_set_ipcbuf_va(tcb_id, buffer_addr);
             let mut ipb_phys = 0u64;
             if let ObjKind::Frame(_) = bcap.kind() {
-                ipb_phys = bcap.frame_base() + (buffer_addr & 0xfff);
+                ipb_phys = crate::arch::va_to_pa(bcap.frame_base()) + (buffer_addr & 0xfff);
             }
             object::tcb_set_ipcbuf_phys(tcb_id, ipb_phys);
             if target_tid != 0 {
@@ -3095,7 +3097,7 @@ fn decode_frame_invocation(
             }
             let gpa = vaddr;
             let size = frame_sz;
-            let phys = frame_id;
+            let phys = crate::arch::va_to_pa(frame_id);
             let mut cur = cap;
             if cur.mapped() { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
             if gpa & (size - 1) != 0 { return Err(SE_ALIGNMENT_ERROR); }
@@ -3124,7 +3126,7 @@ fn decode_frame_invocation(
         }
         let vs_id = match vspace_cap.kind() { ObjKind::VSpace(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
         let size = frame_sz;
-        let phys = frame_id;
+        let phys = crate::arch::va_to_pa(frame_id);
         let cap_rights = cap.rights();
         let cur = cap;
         // seL4 X86Frame/X86Page_Map: a mapped frame cap can only be remapped
@@ -3265,7 +3267,7 @@ fn decode_frame_invocation(
             let rid = io_cap.io_space_pci_device() as u16;
             // seL4: ioaddr is masked to the page size (no AlignmentError).
             let ioaddr = ioaddr & !0xfff;
-            let phys = frame_id;
+            let phys = crate::arch::va_to_pa(frame_id);
             // seL4: write = dmaAllowWrite && vmRights == VMReadWrite;
             // read = dmaAllowRead && vmRights != VMKernelOnly.
             let dma_rights = Rights::from_word(get_arg(tid, 0));
@@ -3300,7 +3302,7 @@ fn decode_frame_invocation(
         // only this cap's mapping (mapped VSpace + VA), sized to the frame.
         let mut cap = cap;
         let size = frame_sz;
-        let phys = Some(frame_id);
+        let phys = Some(crate::arch::va_to_pa(frame_id));
         if cap.mapped() {
             let mut done = false;
             #[cfg(target_arch = "x86_64")]
@@ -3314,7 +3316,8 @@ fn decode_frame_invocation(
                     done = true;
                 }
                 crate::cap::MAP_EPT => {
-                    if let Some(root) = object::ept_pml4_pa(object::ept_pml4_by_ref(cap.mapped_asid())) {
+                    let root = object::ept_pml4_by_ref(cap.mapped_asid());
+                    if root != 0 {
                         if crate::arch::x86_64::ept::unmap(root, cap.mapped_vaddr()) { done = true; }
                     }
                 }
@@ -3369,9 +3372,9 @@ fn decode_frame_invocation(
             };
             let ept_asid_raw = extra.caps[0].ept_mapped_asid();
             let ept_asid = if ept_asid_raw != 0 { ept_asid_raw } else { ept_id & 0xffff };
-            let root = object::ept_pml4_pa(ept_id).ok_or(SE_INVALID_CAPABILITY)?;
+            let root = ept_id;
             let size = frame_sz;
-            let phys = frame_id;
+            let phys = crate::arch::va_to_pa(frame_id);
             let mut cur = cap;
             if cur.mapped() { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
             // seL4 ept.c: gpa is masked down to the EPT page size (no AlignmentError).
@@ -3431,7 +3434,7 @@ fn decode_frame_invocation(
                 error::set_range_error(0, page_size - 1);
                 return Err(SE_RANGE_ERROR);
             }
-            let phys = frame_id;
+            let phys = crate::arch::va_to_pa(frame_id);
             let pstart = phys + start;
             let base = cap.mapped_vaddr();
             let _ = arm_cache_flush(label, root, base + start, base + end, pstart);
@@ -3442,7 +3445,7 @@ fn decode_frame_invocation(
         #[cfg(not(target_arch = "aarch64"))]
         { return Err(SE_ILLEGAL_OPERATION); }
     } else if label == page_getaddr_label() {
-        let phys = frame_id;
+        let phys = crate::arch::va_to_pa(frame_id);
         if is_call {
             let t = sched::task_mut(tid);
             regs::set_mr(&mut t.regs, 0, phys);
@@ -4180,10 +4183,7 @@ fn decode_ept_invocation(a: &Args, cap: Cap, slot: cspace::SlotRef, length: u64)
                 };
                 let ept_asid_raw = a.extra.caps[0].ept_mapped_asid();
                 let ept_asid = if ept_asid_raw != 0 { ept_asid_raw } else { pml4_id & 0xffff };
-                let root = object::ept_pml4_pa(pml4_id).ok_or_else(|| {
-                    error::set_invalid_capability(1);
-                    SE_INVALID_CAPABILITY
-                })?;
+                let root = pml4_id;
                 // seL4 decodeX86EPTInvocation dispatches on the invocation
                 // label; a label/table kind mismatch is IllegalOperation.
                 let (table_id, level) = match (label, cap.kind()) {
@@ -4226,7 +4226,7 @@ fn decode_ept_invocation(a: &Args, cap: Cap, slot: cspace::SlotRef, length: u64)
                 // seL4 unmapEPT*: the parent EPT and GPA come from the
                 // capability's mappedASID/mappedAddress (no object side copy).
                 let pml4_id = object::ept_pml4_by_ref(cur.ept_mapped_asid());
-                let root = object::ept_pml4_pa(pml4_id).ok_or(SE_INVALID_CAPABILITY)?;
+                let root = pml4_id;
                 let _ = crate::arch::x86_64::ept::detach_table(root, level as u32, cur.ept_mapped_addr(), table_pa);
                 // seL4 clearMemory: zero the detached table page.
                 unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(table_pa) as *mut u8, 0, 4096) };

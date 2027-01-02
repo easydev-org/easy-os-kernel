@@ -372,22 +372,25 @@ pub fn same_object_as(a: &Cap, b: &Cap) -> bool {
     same_region_as(a, b)
 }
 
-/// MDB link token for a slot: `CTE_REF(cte)` equivalent.  The CNode object id
-/// lives in the high bits, the slot index in the low 24 bits; 0 is null.
+/// MDB link token for a slot: seL4 `CTE_REF(cte)` — the kernel pointer (pptr)
+/// of the CTE itself (`cnode base pptr + index * sizeof(Cte)`, 32-byte
+/// aligned). A slot in the calling task's root CNode (`cnode_id == 0`) is
+/// encoded as `index << 5` (no real CNode lives in the low half).
 #[inline]
 pub fn slot_token(slot: SlotRef) -> u64 {
-    // seL4 `mdbNext` is a 2-bit-aligned pointer: keep the low two bits zero
-    // by shifting the slot index left by 2 (MdbNode masks `next & !0x3`).
-    // easyos encodes the CTE location as (CNode object id, slot index):
-    //   bits 2..21  : slot index (20 bits, matching the maximum CNode radix)
-    //   bits 22..61 : CNode object id (40 bits of physical address)
-    // This makes the MDB list global across CNodes and tasks like seL4's
-    // CTE_REF pointers, without per-table ambiguity.
-    ((slot.cnode_id & 0xff_ffff_ffff) << 22) | ((slot.index as u64 & 0xf_ffff) << 2)
+    if slot.cnode_id == 0 { return (slot.index as u64) << 5; }
+    slot.cnode_id + ((slot.index as u64) << 5)
 }
 #[inline]
 pub fn cte_to_slot(token: u64) -> SlotRef {
-    SlotRef { cnode_id: token >> 22, index: ((token >> 2) & 0xf_ffff) as usize }
+    if token < 0x1000_0000 { return SlotRef { cnode_id: 0, index: (token >> 5) as usize }; }
+    // Locate the CNode whose CTE array contains `token`.
+    for (id, cap) in crate::object::cnode_spans() {
+        if token >= id && token < id + ((cap as u64) << 5) {
+            return SlotRef { cnode_id: id, index: ((token - id) >> 5) as usize };
+        }
+    }
+    SlotRef { cnode_id: 0, index: (token >> 5) as usize }
 }
 
 #[inline]

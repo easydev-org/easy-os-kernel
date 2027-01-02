@@ -30,9 +30,10 @@ unsafe fn ioapic_wr(reg: u32, val: u32) {
 /// Initialise the IOAPIC: identity-map its MMIO window into the kernel, cache
 /// every redirection entry as masked (seL4 `single_ioapic_init`).
 pub fn init() {
-    let cr3 = crate::paging::read_cr3();
-    let _ = cr3;
-    IOAPIC_VA.store(crate::arch::pa_to_va(IOAPIC_BASE), Ordering::Relaxed);
+    // seL4 maps the IOAPIC at PPTR_IOAPIC_START in the KDEV window.
+    let va = crate::arch::x86_64::paging::map_mmio_global(IOAPIC_BASE);
+    let _ = va;
+    IOAPIC_VA.store(crate::arch::x86_64::paging::PPTR_IOAPIC_START, Ordering::Relaxed);
     for g in 0..IOAPIC_NIRQS {
         // seL4 masks all pins and sets vector 0 until a handler maps one.
         ioapic_map_pin(0, g, 0, 0, 0);

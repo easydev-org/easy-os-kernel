@@ -1,15 +1,16 @@
 ENTRY(_start32)
-/* seL4-style x86_64 layout (issue #46):
+/* seL4 x86_64 layout (issue #46):
  *   - .boot (the PVH stub) stays at physical 0x100000 so the ELF entry point
  *     is a 32-bit PVH physical address;
- *   - the Rust kernel image is linked at KBASE = 0xffffffff80000000
- *     (PML4[511]) with LMA = VMA - KBASE;
- *   - physical memory is direct-mapped at PBASE = 0xffff800000000000
- *     (PML4[256]): virt = pa + PBASE;
- *   - user VSpaces copy only the high-half PML4 entries (copyGlobalMappings),
- *     leaving PML4[0..255] entirely to user mappings. */
-__kbase = 0xFFFFFFFF80000000;
-__pbase = 0xFFFF800000000000;
+ *   - the Rust kernel image is linked at KERNEL_ELF_BASE = PPTR_TOP + 0x100000
+ *     = 0xffffffff80100000 (PML4[511], PDPT[510]) with LMA = VMA - PPTR_TOP;
+ *   - physical memory is direct-mapped at PPTR_BASE = 0xffffff8000000000
+ *     (PML4[511], PDPT[0..509]): ptrFromPAddr(pa) = PPTR_BASE + pa;
+ *   - user VSpaces copy only the kernel PML4 entries (copyGlobalMappings:
+ *     510 = per-VSpace metadata / TLB bitmap slot, 511 = kernel window),
+ *     leaving PML4[0..509] entirely to user mappings. */
+__kbase = 0xFFFFFFFF80000000;   /* seL4 PPTR_TOP (KERNEL_ELF_BASE = PPTR_TOP + 0x100000 maps paddr 1M) */
+__pbase = 0xFFFFFF8000000000;   /* seL4 PPTR_BASE: direct map (PML4[511]) */
 SECTIONS {
   . = 0x100000;
   .note.Xen : { KEEP(*(.note.Xen)) }
@@ -18,7 +19,7 @@ SECTIONS {
   . = ALIGN(4096);
   __boot_end = .;
 
-  . = __kbase + 0x200000;       /* kernel at physical 2 MiB */
+  . = __kbase + 0x200000;       /* .text at physical 2 MiB = PPTR_TOP + LMA */
 
   .text : AT(ADDR(.text) - __kbase) { *(.text .text.*) }
 

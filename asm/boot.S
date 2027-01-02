@@ -3,21 +3,22 @@
  * 2 MiB pages) -> enter long mode -> jump to the high-half kernel entry ->
  * 64-bit Rust kmain.
  *
- * Memory model (issue #46, seL4-style):
+ * Memory model (issue #46, seL4 x86_64 layout):
  *   - the boot stub (.boot) is linked at physical 0x100000 so the ELF entry
  *     point stays a 32-bit PVH physical address (QEMU scans the Xen note);
- *   - the Rust kernel is linked at KBASE = 0xffffffff80000000 (PML4[511]) and
- *     physical memory is direct-mapped at PBASE = 0xffff800000000000
- *     (PML4[256]): virt = phys + PBASE;
- *   - boot_pml4 maps PML4[0] (low identity, transition only), PML4[256]
- *     (direct map) and PML4[511] (kernel window), all backed by the same
- *     low 1 GiB (boot_pd 512 x 2 MiB huge pages);
- *   - once kmain has built the real kernel root (high direct map + kernel
- *     window, no low identity except the 0x8000 AP trampoline page) it
- *     switches CR3; user VSpaces copy only the high PML4 entries. */
+ *   - the Rust kernel is linked at PPTR_TOP = 0xffffffff80000000 (PML4[511],
+ *     PDPT[510]); physical memory is direct-mapped at PPTR_BASE =
+ *     0xffffff8000000000 (PML4[511], PDPT[0..509]);
+ *   - boot_pml4 maps PML4[0] (low identity, transition only) and PML4[511] ->
+ *     boot_pdpt_k, which carries 1 GiB leaves for PPTR_BASE (PDPT[0]) and
+ *     PPTR_TOP (PDPT[510]);
+ *   - once kmain has built the real kernel root (PPTR_BASE direct map for
+ *     0..509 GiB, KERNEL_ELF_BASE at PDPT[510], KDEV_BASE 4K PT at PDPT[511],
+ *     plus the 0x8000 AP trampoline page) it switches CR3; user VSpaces copy
+ *     only PML4[510..511]. */
 
-    .set KBASE, 0xFFFFFFFF80000000
-    .set PBASE, 0xFFFF800000000000
+    .set KBASE, 0xFFFFFFFF80000000   /* seL4 PPTR_TOP: kernel ELF window (KERNEL_ELF_BASE = PPTR_TOP + 0x100000) */
+    .set PBASE, 0xFFFFFF8000000000   /* seL4 PPTR_BASE: direct map */
 
     .section .note.Xen, "a"
     .align 4
@@ -41,29 +42,32 @@ _start32:
     /* Zero the page tables (they live in .bss, but be explicit). */
     movl $(boot_pml4 - KBASE), %edi
     xorl %eax, %eax
-    movl $(4096*5/4), %ecx
+    movl $(4096*4/4), %ecx
     rep stosl
 
-    /* PML4[0] -> PDPT (low identity during transition) */
+    /* PML4[0] -> boot PDPT (low identity, transition only) */
     movl $(boot_pdpt - KBASE), %eax
     orl  $0x3, %eax
     movl %eax, (boot_pml4 - KBASE)
-    /* PML4[256] -> PDPT (high direct map at PBASE) */
-    movl %eax, (boot_pml4 - KBASE + 256*8)
-    /* PML4[511] -> kernel PDPT (kernel image window at KBASE) */
+    /* PML4[511] -> kernel PDPT (seL4: PPTR_BASE = PML4[511] PDPT[0],
+       KERNEL_ELF_BASE = PPTR_TOP = PML4[511] PDPT[510], KDEV = PDPT[511]) */
     movl $(boot_pdpt_k - KBASE), %eax
     orl  $0x3, %eax
     movl %eax, (boot_pml4 - KBASE + 511*8)
-    /* PDPT[0] -> PD (identity + direct map) */
+    /* boot PDPT[0] -> boot PD (2 MiB pages covering low 1 GiB) */
     movl $(boot_pd - KBASE), %eax
     orl  $0x3, %eax
     movl %eax, (boot_pdpt - KBASE)
-    /* kernel PDPT[510] -> kernel PD (KBASE = 511*512GiB + 510*1GiB) */
-    movl $(boot_pd_k - KBASE), %eax
-    orl  $0x3, %eax
+    /* kernel PDPT[0] = 1 GiB leaf phys 0 (direct map PPTR_BASE) */
+    movl $0x83, %eax
+    movl %eax, (boot_pdpt_k - KBASE)
+    movl $0, (boot_pdpt_k - KBASE + 4)
+    /* kernel PDPT[510] = 1 GiB leaf phys 0 (kernel ELF window PPTR_TOP) */
+    movl $0x83, %eax
     movl %eax, (boot_pdpt_k - KBASE + 510*8)
+    movl $0, (boot_pdpt_k - KBASE + 510*8 + 4)
 
-    /* PD: 512 entries of 2 MiB huge pages => first 1 GiB (identity + direct) */
+    /* boot PD: 512 entries of 2 MiB huge pages => low 1 GiB identity */
     movl $(boot_pd - KBASE), %edi
     xorl %ecx, %ecx
 1:
@@ -76,20 +80,6 @@ _start32:
     incl %ecx
     cmpl $512, %ecx
     jb 1b
-
-    /* Kernel window PD: 512 entries of 2 MiB => phys 0..1 GiB at KBASE */
-    movl $(boot_pd_k - KBASE), %edi
-    xorl %ecx, %ecx
-2:
-    movl %ecx, %eax
-    shll $21, %eax
-    orl  $0x83, %eax
-    movl %eax, (%edi)
-    movl $0, 4(%edi)
-    addl $8, %edi
-    incl %ecx
-    cmpl $512, %ecx
-    jb 2b
 
     /* CR3 = PML4 (physical) */
     movl $(boot_pml4 - KBASE), %eax
@@ -111,7 +101,8 @@ _start32:
     orl $0x80000001, %eax
     movl %eax, %cr0
 
-    /* 32-bit phase: GDT pointer must carry the PHYSICAL base of gdt64. */
+    /* 32-bit phase: the GDT lives in the kernel image at KBASE + phys; its
+       physical base is gdt64 - KBASE. */
     lgdt (gdt64_ptr_lo - KBASE)
     ljmp $0x08, $_start64   /* _start64 is in .boot (physical) */
 
@@ -170,8 +161,6 @@ boot_pdpt:
 boot_pd:
     .skip 4096
 boot_pdpt_k:
-    .skip 4096
-boot_pd_k:
     .skip 4096
     .align 16
 stack32:

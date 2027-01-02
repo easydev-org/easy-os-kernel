@@ -94,7 +94,9 @@ impl Arch for X86_64 {
         crate::paging::new_kernel_space()
     }
     fn read_space() -> u64 {
-        crate::paging::read_cr3()
+        // seL4 read_space(): the current VSpace root pointer (kernel pptr),
+        // not the raw CR3 physical address.
+        crate::arch::pa_to_va(crate::paging::read_cr3())
     }
     fn free_user_space(space: u64) {
         crate::paging::free_user_space(space);
@@ -114,7 +116,7 @@ impl Arch for X86_64 {
 
     fn tlb_flush_all() {
         // Reload CR3 (no PCID tag) to flush the non-global TLB for the current space.
-        unsafe { crate::arch::x86_64::paging::load_cr3(crate::arch::x86_64::paging::read_cr3() & !0xfff); }
+        unsafe { crate::arch::x86_64::paging::load_cr3(crate::arch::pa_to_va(crate::arch::x86_64::paging::read_cr3() & !0xfff)); }
     }
     fn counter() -> u64 {
         let lo: u32; let hi: u32;

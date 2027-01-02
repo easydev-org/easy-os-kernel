@@ -10,7 +10,7 @@ The kernel's authority model is capabilities, not uid/root/paths.
 
 | Milestone | What | State |
 |---|---|---|
-| **M0** | PVH boot stub → long mode → high-half kernel (direct map at PBASE, image at KBASE, issue #46) → COM1 serial | ✅ prints `RUST-MK-OK` |
+| **M0** | PVH boot stub → long mode → seL4 high-half kernel (`PPTR_BASE` direct map, `PPTR_TOP` image, `KDEV_BASE` devices, issue #46) → COM1 serial | ✅ prints `RUST-MK-OK` |
 | **M1** | Capability table (mint / derive / revoke) + endpoint message IPC | ✅ 6/6 PASS |
 | **M2a** | PVH `hvm_start_info` memory-map parsing | ✅ reports RAM regions |
 | **M2b** | Physical frame allocator (bitmap) + kernel heap (`GlobalAlloc`) | ✅ alloc/contig/heap PASS |
@@ -59,7 +59,7 @@ src/heap.rs   Bump allocator over contiguous PMM frames (GlobalAlloc).
 src/elf.rs    Minimal static ELF64 loader (non-PIE, rejects PT_INTERP/DYNAMIC).
 src/gdt.rs    GDT (kernel/user code+data, TSS) for ring-3 transitions.
 src/idt.rs    IDT + trap dispatch (#PF, #GP, #DF) + syscall gate (DPL=3).
-src/paging.rs Per-process page tables; high-half kernel direct map (PBASE) + image window (KBASE), user VSpace low half private (issue #46).
+src/paging.rs Per-process page tables; seL4 x86_64 layout (PPTR_BASE direct map, PPTR_TOP kernel ELF, KDEV_BASE devices in PML4[511]), user VSpace low half private (issue #46).
 src/user.rs   Build user address space + `enter_user_iretq` primitive.
 src/sched/     Preemptive/cooperative scheduler, per-task kernel stacks +
               context switch, blocking rendezvous IPC with capability transfer.
@@ -143,18 +143,29 @@ by adding methods or writing ring-3 servers, not by growing the syscall table.
     **zero virtio code** (`virtio.rs` deleted).
 
 - **Boot:** QEMU's PVH loader hands us `hvm_start_info` in `%ebx`; the stub (`.boot`
-  at physical 0x100000) stashes it, builds a 1 GiB map with 2 MiB pages that
-  covers the low identity (transition only), the direct map at `PBASE =
-  0xffff800000000000` (PML4[256]) and the kernel image window at `KBASE =
-  0xffffffff80000000` (PML4[511]), enters long mode, jumps to the high-half
-  entry and passes the pointer to `kmain`. After PMM init `kmain` switches to the
-  high-half kernel root (direct map + image window + the 0x8000 AP trampoline
-  page); the low identity map is gone. No GRUB, no multiboot parser needed.
-- **Address space (issue #46, seL4-style):** the kernel is linked at `KBASE` and
-  accesses physical memory through the direct map (`pa_to_va(pa) = PBASE + pa`).
-  Every new VSpace copies only the high-half kernel PML4 entries
-  (`copyGlobalMappings`, PML4[256..512]); the low half (PML4[0..256]) is private
-  to the user, so non-PIE `ET_EXEC` binaries at 0x400000 / 0x401000 load and map
+  at physical 0x100000) stashes it, builds the initial page tables: a 2 MiB low
+  identity map (transition only) in PML4[0] and, in PML4[511], the seL4 kernel
+  PDPT with a 1 GiB direct-map leaf at PDPT[0] (`PPTR_BASE`) and a 1 GiB kernel
+  ELF leaf at PDPT[510] (`PPTR_TOP`); it enters long mode, jumps to the
+  high-half entry and passes the pointer to `kmain`. After PMM init `kmain`
+  switches to the seL4 kernel root (`PPTR_BASE` direct map for 0..509 GiB,
+  `KERNEL_ELF_BASE = PPTR_TOP + 0x100000` at PDPT[510], `KDEV_BASE` 4 KiB device
+  page table at PDPT[511], plus the 0x8000 AP trampoline page); the low identity
+  map is gone. No GRUB, no multiboot parser needed.
+- **Address space (issue #46, seL4-aligned):** constants and layout follow
+  `include/plat/pc99/plat/64/plat_mode/machine/hardware.h`:
+  `PPTR_BASE = 0xffffff8000000000` (PML4[511], `ptrFromPAddr(pa) = PPTR_BASE + pa`),
+  `PPTR_TOP = 0xffffffff80000000`, `KERNEL_ELF_BASE = 0xffffffff80100000`
+  (kernel linked there), `KDEV_BASE = 0xffffffffc0000000` (APIC at `PPTR_APIC`,
+  IOAPIC at `PPTR_IOAPIC_START`, VT-d units at `PPTR_DRHU_START + i*PAGE`, each a
+  4 KiB PTE with PCD|PWT|global|RW and XD=0). All kernel mappings have XD=0
+  (matching seL4). Object ids / `Entry.frame` / cap pointers are kernel pointers
+  (`pptr`), encoded in capabilities with seL4's `field_ptr` rule (48-bit value,
+  bit 47 sign-extended to 64 bits); hardware-boundary fields (PTE, CR3, EPT,
+  VMCS, IOMMU) store physical addresses. Every new VSpace copies only
+  `copyGlobalMappings` (PML4[510] = per-VSpace metadata / TLB bitmap slot,
+  PML4[511] = kernel window); the low half (PML4[0..510]) is private to the
+  user, so non-PIE `ET_EXEC` binaries at 0x400000 / 0x401000 load and map
   normally.
 - **Memory:** a bitmap PMM (4 KiB frames, up to 4 GiB) over the RAM regions from
   the PVH memmap; a bump heap grows from contiguous PMM runs.
@@ -162,8 +173,8 @@ by adding methods or writing ring-3 servers, not by growing the syscall table.
   outright. Non-PIE images load at their link-time addresses.
 - **Ring-3 isolation:** a GDT with user code/data (DPL=3) + a TSS (rsp0 for
   kernel-stack-on-interrupt) and an IST1 for #PF/#DF; per-process page tables put
-  the kernel direct map / image window (supervisor) in the high half
-  (PML4[256..512]) and the user image (U/S=1) anywhere in the low half.
+  the kernel window (supervisor, PML4[510..511]) in the high half and the user
+  image (U/S=1) anywhere in the low half.
   `int 0x80` is a DPL=3 gate.
 - **Scheduler + IPC (M4, seL4 per-CPU kernel stack model):** one static kernel
   stack per CPU (not per task). Trap entry switches to the CPU stack, saves the

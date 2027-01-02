@@ -170,7 +170,7 @@ pub fn asid_pool_is_live(base: u64) -> bool {
 #[inline]
 pub(crate) fn asid_pool_array_at(base: u64) -> Option<&'static mut [u64; ASID_POOL_ENTRIES]> {
     if asid_pool_is_live(base) {
-        Some(unsafe { &mut *(crate::arch::pa_to_va(base) as *mut [u64; ASID_POOL_ENTRIES]) })
+        Some(unsafe { &mut *(base as *mut [u64; ASID_POOL_ENTRIES]) })
     } else {
         None
     }
@@ -180,7 +180,7 @@ pub(crate) fn asid_pool_array_at(base: u64) -> Option<&'static mut [u64; ASID_PO
 /// the 4 KiB object page is the asid_map_t array (all entries `asid_map_none`).
 pub fn init_asid_pool_memory(base: u64, _base_asid: u64) {
     if base == 0 { return; }
-    unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(base) as *mut u8, 0, 1usize << crate::abi::ASID_POOL_BITS); }
+    unsafe { core::ptr::write_bytes(base as *mut u8, 0, 1usize << crate::abi::ASID_POOL_BITS); }
 }
 
 /// PageTable / EPT / IOPageTable mapping metadata lives in the capability
@@ -677,6 +677,26 @@ pub fn cnode_remove(id: u64) -> bool {
     false
 }
 
+/// All live CNode/TCB-embedded CTE arrays as `(base pptr, slot count)`, used
+/// by `cspace::cte_to_slot` to resolve an MDB token (seL4 CTE pointer) back to
+/// its (CNode, slot index).
+pub fn cnode_spans() -> alloc::vec::Vec<(u64, u32)> {
+    let mut out: alloc::vec::Vec<(u64, u32)> = alloc::vec::Vec::new();
+    for r in cnodes().iter() {
+        if r.id != 0 && !r.table.is_null() {
+            let cap = unsafe { (*r.table).capacity() as u32 };
+            if cap > 0 { out.push((r.id, cap)); }
+        }
+    }
+    for &(b, ptr) in tcb_ctes().iter() {
+        if b != 0 && !ptr.is_null() {
+            let cap = unsafe { (*ptr).capacity() as u32 };
+            if cap > 0 { out.push((b, cap)); }
+        }
+    }
+    out
+}
+
 /// CNode capability table by object id (CNode id = CTE array base).
 pub fn cnode_table(id: u64) -> Option<&'static mut crate::cap::CapTable> {
     let ci = cnode_index_of(id)?;
@@ -752,7 +772,7 @@ pub fn cnode_radix(id: u64) -> Option<u8> {
 /// mappings (user VAs only reach entries 0..255) and by the kernel identity
 /// map (entry 0). Metadata entries 509..511 sit after it. 64-byte aligned.
 pub(crate) const VSPACE_ENTRY_OFF: usize = 496 * 8;
-const _: () = assert!(VSPACE_ENTRY_OFF + core::mem::size_of::<Entry>() <= 504 * 8);
+const _: () = assert!(VSPACE_ENTRY_OFF + core::mem::size_of::<Entry>() <= 508 * 8);
 const _: () = assert!(VSPACE_ENTRY_OFF % 64 == 0);
 
 /// Write `e` as the object's bookkeeping Entry at `ptr` (inside the object's
@@ -766,7 +786,7 @@ pub(crate) fn place_object_entry(_i: usize, mut e: Entry, ptr: u64) -> bool {
     e.live = true;
     unsafe {
         e.next_live = *ENTRY_LIST_HEAD.get();
-        core::ptr::write(crate::arch::pa_to_va(ptr) as *mut Entry, e);
+        core::ptr::write(ptr as *mut Entry, e);
         *ENTRY_LIST_HEAD.get() = ptr;
         if *LIVE_OBJS.get() < usize::MAX { *LIVE_OBJS.get() += 1; }
     }
@@ -780,16 +800,16 @@ pub(crate) static LIVE_OBJS: SyncCell<usize> = SyncCell::new(0);
 unsafe fn unlink_live(addr: u64) {
     let head = ENTRY_LIST_HEAD.get();
     if *head == addr {
-        *head = (*(crate::arch::pa_to_va(addr) as *const Entry)).next_live;
+        *head = (*(addr as *const Entry)).next_live;
         return;
     }
     let mut cur = *head;
     let mut guard = 0u64;
     while cur != 0 && guard < 1_000_000 {
         guard += 1;
-        let e = &mut *(crate::arch::pa_to_va(cur) as *mut Entry);
+        let e = &mut *(cur as *mut Entry);
         if e.next_live == addr {
-            e.next_live = (*(crate::arch::pa_to_va(addr) as *const Entry)).next_live;
+            e.next_live = (*(addr as *const Entry)).next_live;
             return;
         }
         cur = e.next_live;
@@ -816,14 +836,14 @@ impl ObjTable {
     #[inline]
     pub(crate) fn index_of_ptr(&self, id: u64) -> Option<usize> {
         if id < 0x1000 || (id & 7) != 0 { return None; }
-        let e = unsafe { &*(crate::arch::pa_to_va(id) as *const Entry) };
+        let e = unsafe { &*(id as *const Entry) };
         if e.magic != ENTRY_MAGIC || !e.live { return None; }
         Some(id as usize)
     }
     #[inline]
-    fn get(&self, i: usize) -> &Entry { unsafe { &*(crate::arch::pa_to_va(i as u64) as *const Entry) } }
+    fn get(&self, i: usize) -> &Entry { unsafe { &*(i as *const Entry) } }
     #[inline]
-    fn get_mut(&mut self, i: usize) -> &mut Entry { unsafe { &mut *(crate::arch::pa_to_va(i as u64) as *mut Entry) } }
+    fn get_mut(&mut self, i: usize) -> &mut Entry { unsafe { &mut *(i as *mut Entry) } }
 }
 impl core::ops::Index<usize> for ObjTable {
     type Output = Entry;
@@ -843,7 +863,7 @@ pub(crate) fn live_entry_addrs() -> alloc::vec::Vec<usize> {
     let mut guard = 0u64;
     while cur != 0 && guard < 1_000_000 {
         guard += 1;
-        let e = unsafe { &*(crate::arch::pa_to_va(cur) as *const Entry) };
+        let e = unsafe { &*(cur as *const Entry) };
         if e.magic != ENTRY_MAGIC || !e.live { break; }
         out.push(cur as usize);
         cur = e.next_live;
@@ -863,7 +883,7 @@ pub(crate) fn alloc_obj_slot() -> Option<usize> { Some(0) }
 pub(crate) fn free_obj_slot(i: usize) {
     if i < 0x1000 { return; }
     unsafe {
-        let e = &mut *(crate::arch::pa_to_va(i as u64) as *mut Entry);
+        let e = &mut *(i as *mut Entry);
         if e.magic == ENTRY_MAGIC && e.live {
             e.live = false;
             e.magic = 0;
@@ -885,7 +905,7 @@ pub(crate) fn obj_id_at(i: usize) -> u64 { i as u64 }
 #[inline(always)]
 pub(crate) fn idx(id: u64) -> Option<usize> {
     if id < 0x1000 || (id & 7) != 0 { return None; }
-    let e = unsafe { &*(crate::arch::pa_to_va(id) as *const Entry) };
+    let e = unsafe { &*(id as *const Entry) };
     if e.magic != ENTRY_MAGIC || !e.live { return None; }
     Some(id as usize)
 }
@@ -912,19 +932,19 @@ pub(crate) fn pagetable_borrowed_id(e: &Entry) -> bool {
 pub fn create_frame_at(pa: u64, size: u64, pmm_owned: bool) -> Option<u64> {
     let _bkl = crate::sync::BKL.lock();
     if pa == 0 || size == 0 { return None; }
-    // seL4: a Frame object is just the physical page; no registry entry. Only
-    // a kernel-owned PMM frame is remembered (to return it to the PMM later).
+    // seL4: a Frame object is just the physical page (id = pptr); only a
+    // kernel-owned PMM frame is remembered (keyed by paddr) for release.
     if pmm_owned && !kernel_frame_register(pa, size) { return None; }
-    Some(pa)
+    Some(crate::arch::pa_to_va(pa))
 }
 
 /// Create a new object of `ty`; returns its object id.
 pub fn create(ty: ObjType) -> Option<u64> {
     match ty {
         ObjType::Frame => {
-            let f = pmm::alloc_frame()?;
-            unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(f) as *mut u8, 0, pmm::FRAME_SIZE) };
-            if !kernel_frame_register(f, 4096) { pmm::free_frame(f); return None; }
+            let f = crate::arch::pa_to_va(pmm::alloc_frame()?);
+            unsafe { core::ptr::write_bytes(f as *mut u8, 0, pmm::FRAME_SIZE) };
+            if !kernel_frame_register(crate::arch::va_to_pa(f), 4096) { pmm::free_frame(crate::arch::va_to_pa(f)); return None; }
             Some(f)
         }
         ObjType::VSpace => {
@@ -940,21 +960,21 @@ pub fn create(ty: ObjType) -> Option<u64> {
             // from the kernel metadata pool so its core + refill queue live in
             // object memory like retyped SCs (seL4 boot creates it from untyped).
             // Its bookkeeping Entry record lives in the last 24 bytes of the page.
-            let page = pmm::alloc_meta_contiguous(1)?;
+            let page = crate::arch::pa_to_va(pmm::alloc_meta_contiguous(1)?);
             let mut e = new_entry(ObjType::SchedContext);
             e.frame = page;
             e.mmio_len = pmm::FRAME_SIZE as u64;
             crate::object::init_sched_context_memory(page, 12);
             let ep = page + pmm::FRAME_SIZE as u64 - ENTRY_BYTES as u64;
             if !place_object_entry(0, e, ep) {
-                pmm::free_meta_or_frame(page);
+                pmm::free_meta_or_frame(crate::arch::va_to_pa(page));
                 return None;
             }
             Some(ep)
         }
         ObjType::PageTable => {
-            let frame = crate::pagetable::alloc_table_frame()?;
-            if !pagetable_register(frame, 3, false, true) { pmm::free_frame(frame); return None; }
+            let frame = crate::arch::pa_to_va(crate::pagetable::alloc_table_frame()?);
+            if !pagetable_register(frame, 3, false, true) { pmm::free_frame(crate::arch::va_to_pa(frame)); return None; }
             Some(frame)
         }
         ObjType::CNode => {
@@ -972,14 +992,14 @@ pub fn create(ty: ObjType) -> Option<u64> {
             // tcb_t state at TCB_OFFSET, inside 1<<TCB_BITS contiguous bytes.
             let bytes = 1usize << crate::abi::TCB_BITS;
             let frames = (bytes + pmm::FRAME_SIZE - 1) / pmm::FRAME_SIZE;
-            let base = pmm::alloc_meta_contiguous(frames)?;
-            unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(base) as *mut u8, 0, bytes); }
+            let base = crate::arch::pa_to_va(pmm::alloc_meta_contiguous(frames)?);
+            unsafe { core::ptr::write_bytes(base as *mut u8, 0, bytes); }
             let mut e = new_entry(ObjType::Tcb);
             e.frame = base;
             e.mmio_len = bytes as u64;
             let ep = base + crate::cap::tcb_entry_offset() as u64;
             if !place_object_entry(0, e, ep) {
-                for f in 0..frames { pmm::free_frame(base + (f * pmm::FRAME_SIZE) as u64); }
+                for f in 0..frames { pmm::free_frame(crate::arch::va_to_pa(base) + (f * pmm::FRAME_SIZE) as u64); }
                 return None;
             }
             crate::object::init_tcb_object_memory(base);
@@ -1040,7 +1060,7 @@ static EMPTY_EP: SyncCell<crate::sched::Endpoint> = SyncCell::new(crate::sched::
 #[inline(always)]
 pub(crate) fn ep_queue_at(base: u64) -> &'static mut crate::sched::Endpoint {
     if base != 0 {
-        unsafe { &mut *(crate::arch::pa_to_va(base) as *mut crate::sched::Endpoint) }
+        unsafe { &mut *(base as *mut crate::sched::Endpoint) }
     } else {
         unsafe { &mut *EMPTY_EP.get() }
     }
@@ -1057,7 +1077,7 @@ static EMPTY_NTFN: SyncCell<NtfnState> = SyncCell::new(NtfnState::new());
 /// wait queue. Retype zeroes the object memory, so bound_tcb must be set.
 pub fn init_notification_object_memory(base: u64) {
     if base == 0 { return; }
-    unsafe { core::ptr::write(crate::arch::pa_to_va(base) as *mut NtfnState, NtfnState::new()); }
+    unsafe { core::ptr::write(base as *mut NtfnState, NtfnState::new()); }
 }
 
 /// seL4 `notification_t` lives in the notification object's own untyped memory.
@@ -1065,7 +1085,7 @@ pub(crate) fn ntfn_state_mut(e: &mut Entry) -> &'static mut NtfnState {
     if e.ty == ObjType::Notification && e.frame != 0
         && e.mmio_len >= core::mem::size_of::<NtfnState>() as u64
     {
-        unsafe { &mut *(crate::arch::pa_to_va(e.frame) as *mut NtfnState) }
+        unsafe { &mut *(e.frame as *mut NtfnState) }
     } else {
         unsafe { &mut *EMPTY_NTFN.get() }
     }
@@ -1088,7 +1108,7 @@ static EMPTY_SC: SyncCell<ScState> = SyncCell::new(ScState::new());
 /// seL4 `sched_context_t` lives in the SC object's own untyped memory.
 pub(crate) fn sc_state_mut(e: &Entry) -> &'static mut ScState {
     if e.ty == ObjType::SchedContext && e.frame != 0 && e.mmio_len >= SC_CORE_SIZE as u64 {
-        unsafe { &mut *(crate::arch::pa_to_va(e.frame) as *mut ScState) }
+        unsafe { &mut *(e.frame as *mut ScState) }
     } else {
         unsafe { &mut *EMPTY_SC.get() }
     }
@@ -1112,13 +1132,13 @@ pub(crate) fn sc_refill_cap(e: &Entry) -> usize {
 #[inline]
 pub(crate) fn sc_refill_get(e: &Entry, idx: usize) -> (u64, u64) {
     if idx >= sc_refill_cap(e) { return (0, 0); }
-    unsafe { *((crate::arch::pa_to_va(e.frame) + SC_CORE_SIZE as u64) as *const (u64, u64)).add(idx) }
+    unsafe { *((e.frame + SC_CORE_SIZE as u64) as *const (u64, u64)).add(idx) }
 }
 
 #[inline]
 pub(crate) fn sc_refill_set(e: &Entry, idx: usize, v: (u64, u64)) {
     if idx >= sc_refill_cap(e) { return; }
-    unsafe { *((crate::arch::pa_to_va(e.frame) + SC_CORE_SIZE as u64) as *mut (u64, u64)).add(idx) = v; }
+    unsafe { *((e.frame + SC_CORE_SIZE as u64) as *mut (u64, u64)).add(idx) = v; }
 }
 
 /// Initialise a SchedContext object's memory (seL4 createObject(SchedContext)):
@@ -1127,8 +1147,8 @@ pub fn init_sched_context_memory(base: u64, size_bits: u32) {
     if base == 0 || size_bits < crate::abi::MIN_SCHED_CONTEXT_BITS || size_bits > 20 { return; }
     let bytes = 1usize << size_bits;
     unsafe {
-        core::ptr::write_bytes(crate::arch::pa_to_va(base) as *mut u8, 0, bytes);
-        core::ptr::write(crate::arch::pa_to_va(base) as *mut ScState, ScState::new());
+        core::ptr::write_bytes(base as *mut u8, 0, bytes);
+        core::ptr::write(base as *mut ScState, ScState::new());
     }
 }
 
@@ -1158,7 +1178,7 @@ static EMPTY_REPLY: SyncCell<ReplyState> = SyncCell::new(ReplyState::new());
 #[inline(always)]
 pub(crate) fn reply_state_at(base: u64) -> &'static mut ReplyState {
     if base != 0 {
-        unsafe { &mut *(crate::arch::pa_to_va(base) as *mut ReplyState) }
+        unsafe { &mut *(base as *mut ReplyState) }
     } else {
         unsafe { &mut *EMPTY_REPLY.get() }
     }
@@ -1167,7 +1187,7 @@ pub(crate) fn reply_state_at(base: u64) -> &'static mut ReplyState {
 /// Initialise a reply object's in-untyped state (seL4 createObject(Reply)).
 pub fn init_reply_object_memory(base: u64) {
     if base == 0 { return; }
-    unsafe { core::ptr::write(crate::arch::pa_to_va(base) as *mut ReplyState, ReplyState::new()); }
+    unsafe { core::ptr::write(base as *mut ReplyState, ReplyState::new()); }
 }
 
 const _: () = assert!(core::mem::size_of::<ReplyState>()
@@ -1210,9 +1230,9 @@ pub fn reply_obj_link_tcb_grant(id: u64, caller: i32, can_grant: bool) {
 #[inline(always)]
 pub(crate) fn sc_state_of(sc_id: u64) -> Option<&'static mut ScState> {
     if sc_id < 0x1000 || (sc_id & 7) != 0 { return None; }
-    let e = unsafe { &*(crate::arch::pa_to_va(sc_id) as *const Entry) };
+    let e = unsafe { &*(sc_id as *const Entry) };
     if e.magic != ENTRY_MAGIC || !e.live || e.ty != ObjType::SchedContext || e.frame == 0 { return None; }
-    Some(unsafe { &mut *(crate::arch::pa_to_va(e.frame) as *mut ScState) })
+    Some(unsafe { &mut *(e.frame as *mut ScState) })
 }
 
 /// seL4 `reply_push(sc, reply)` (MCS, include/object/reply.h): push `reply` on
@@ -1373,7 +1393,7 @@ pub fn for_each_live_object(mut f: impl FnMut(u64, ObjType, u64, u64, bool)) {
     let mut guard = 0u64;
     while cur != 0 && guard < 1_000_000 {
         guard += 1;
-        let e = unsafe { &*(crate::arch::pa_to_va(cur) as *const Entry) };
+        let e = unsafe { &*(cur as *const Entry) };
         if e.magic != ENTRY_MAGIC || !e.live { break; }
         let next = e.next_live;
         f(cur, e.ty, e.frame, e.mmio_len, e.device);

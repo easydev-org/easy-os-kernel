@@ -146,10 +146,11 @@ pub fn destroy_frame_final(id: u64) -> usize {
 /// to the PMM. Guest frames carved from an untyped are not in this list and
 /// need no teardown (seL4: Frame object == the physical page itself).
 fn destroy_frame_final_locked(id: u64) {
-    if let Some(size) = crate::object::kernel_frame_unregister(id) {
+    let pa = crate::arch::va_to_pa(id);
+    if let Some(size) = crate::object::kernel_frame_unregister(pa) {
         let pages = core::cmp::max(1, (size / pmm::FRAME_SIZE as u64) as usize);
         for p in 0..pages {
-            pmm::free_frame(id + (p * pmm::FRAME_SIZE) as u64);
+            pmm::free_frame(pa + (p * pmm::FRAME_SIZE) as u64);
         }
     }
 }
@@ -342,10 +343,10 @@ fn destroy_entry_obj(i: usize, ty: ObjType) -> usize {
     // frame to the PMM.
     match ty {
         ObjType::SchedContext => {
-            if frame != 0 { pmm::free_meta_or_frame(frame); }
+            if frame != 0 { pmm::free_meta_or_frame(crate::arch::va_to_pa(frame)); }
         }
         _ => {
-            if frame != 0 { pmm::free_frame(frame); }
+            if frame != 0 { pmm::free_frame(crate::arch::va_to_pa(frame)); }
         }
     }
     0
@@ -359,7 +360,7 @@ fn destroy_registry(id: u64) -> usize {
     // seL4 finaliseCap(frame): no object state; only kernel-owned PMM frames
     // (bootinfo/ipcbuf/extra bootinfo) are returned to the PMM. Guest frames
     // carved from an untyped are not kernel frames and must NOT be freed here.
-    if crate::object::is_kernel_frame(id) {
+    if crate::object::is_kernel_frame(crate::arch::va_to_pa(id)) {
         destroy_frame_final_locked(id);
         return 0;
     }
@@ -396,7 +397,7 @@ fn destroy_registry(id: u64) -> usize {
         return 0;
     }
     if crate::object::iopt_unregister(id) {
-        unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(id) as *mut u8, 0, 4096) };
+        unsafe { core::ptr::write_bytes(id as *mut u8, 0, 4096) };
         return 0;
     }
     if let Some(kind) = crate::object::ept_unregister(id) {
@@ -421,7 +422,7 @@ fn destroy_registry(id: u64) -> usize {
                 }
             }
         } else {
-            unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(id) as *mut u8, 0, 4096) };
+            unsafe { core::ptr::write_bytes(id as *mut u8, 0, 4096) };
         }
         return 0;
     }

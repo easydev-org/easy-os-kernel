@@ -443,7 +443,7 @@ pub fn grant_root_caps(t: usize) -> bool {
             let count = (size / crate::pmm::FRAME_SIZE as u64) as usize;
             if crate::pmm::take_run(first, count) {
                 let size_bits = size.trailing_zeros() as u8;
-                if let Some(uid) = object::create_boot_untyped(cur, size) {
+                if let Some(uid) = object::create_boot_untyped(crate::arch::pa_to_va(cur), size) {
                     let mut cap = Cap::new(ObjKind::Untyped(uid), Rights::ALL, 0);
                     cap = cap.set_block_size_device(size_bits, false);
                     if crate::sched::give_cap_raw(t, slot as usize, cap) {
@@ -466,7 +466,7 @@ pub fn grant_root_caps(t: usize) -> bool {
         let pg = dev_pages[k].0;
         let bits = dev_bits[k];
         let size = 1u64 << bits;
-        if let Some(uid) = object::create_device_untyped(pg, size) {
+        if let Some(uid) = object::create_device_untyped(crate::arch::pa_to_va(pg), size) {
             let mut cap = Cap::new(ObjKind::Untyped(uid), Rights::ALL, 0);
             cap = cap.set_block_size_device(bits, true);
             if crate::sched::give_cap_raw(t, slot as usize, cap) {

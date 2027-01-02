@@ -78,11 +78,21 @@ static UNIT_COUNT: SyncCell<usize> = SyncCell::new(0);
 
 #[inline]
 fn rd32(base: u64, off: u64) -> u32 {
-    unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(base) + off) as *const u32) }
+    unsafe { core::ptr::read_volatile((kdev_va(base) + off) as *const u32) }
 }
 #[inline]
 fn wr32(base: u64, off: u64, v: u32) {
-    unsafe { core::ptr::write_volatile((crate::arch::pa_to_va(base) + off) as *mut u32, v) };
+    unsafe { core::ptr::write_volatile((kdev_va(base) + off) as *mut u32, v) };
+}
+
+/// Kernel virtual address of a VT-d unit register page (seL4 maps each DRHU
+/// page at PPTR_DRHU_START + i*PAGE via the KDEV page table).
+fn kdev_va(base_pa: u64) -> u64 {
+    // The VT-d register page lives in the KDEV window (PCD|PWT|global 4 KiB
+    // PTE installed by map_mmio_global), exactly like seL4's PPTR_DRHU_START.
+    let va = crate::arch::x86_64::paging::kdev_va_for(base_pa);
+    if va != 0 { return va; }
+    crate::arch::x86_64::paging::map_mmio_global(base_pa)
 }
 
 /// The global VT-d root table physical address (0 before `create()`).

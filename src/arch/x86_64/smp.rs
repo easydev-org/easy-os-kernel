@@ -152,11 +152,12 @@ extern "C" {
 
 #[inline]
 unsafe fn lapic_rd(off: u64) -> u32 {
-    core::ptr::read_volatile((crate::arch::pa_to_va(APIC_BASE) + off) as *const u32)
+    // seL4 PPTR_APIC = KDEV_BASE (PCD+WT global page in the kernel page table).
+    core::ptr::read_volatile((crate::arch::x86_64::paging::PPTR_APIC + off) as *const u32)
 }
 #[inline]
 unsafe fn lapic_wr(off: u64, v: u32) {
-    core::ptr::write_volatile((crate::arch::pa_to_va(APIC_BASE) + off) as *mut u32, v);
+    core::ptr::write_volatile((crate::arch::x86_64::paging::PPTR_APIC + off) as *mut u32, v);
 }
 #[inline]
 unsafe fn wrmsr(msr: u32, v: u64) {
@@ -171,7 +172,9 @@ unsafe fn rdmsr(msr: u32) -> u64 {
 }
 
 pub fn map_lapic() {
-    // LAPIC MMIO is part of the high direct map (pa_to_va(APIC_BASE)).
+    // seL4 maps the LAPIC page at PPTR_APIC in the KDEV window (global_root
+    // installs it at KDEV_BASE); nothing to do per-VSpace.
+    let _ = crate::arch::x86_64::paging::map_mmio_global(APIC_BASE);
 }
 
 pub fn enable_lapic() {

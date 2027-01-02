@@ -32,28 +32,28 @@ fn tcb_base(id: u64) -> Option<u64> {
 pub fn init_tcb_object_memory(base: u64) {
     if base == 0 { return; }
     unsafe {
-        let ctes = crate::arch::pa_to_va(base) as *mut crate::cap::Cte;
+        let ctes = base as *mut crate::cap::Cte;
         for k in 0..crate::cap::TCB_CNODE_SLOTS {
             core::ptr::write(ctes.add(k), crate::cap::Cte::EMPTY);
         }
-        let st = (crate::arch::pa_to_va(base) + crate::cap::tcb_state_offset() as u64) as *mut TcbObjectState;
+        let st = (base + crate::cap::tcb_state_offset() as u64) as *mut TcbObjectState;
         core::ptr::write(st, crate::sched::Task::new());
     }
 }
 
 #[inline]
 unsafe fn tcb_ctes(base: u64) -> &'static mut [crate::cap::Cte; crate::cap::TCB_CNODE_SLOTS] {
-    &mut *(crate::arch::pa_to_va(base) as *mut [crate::cap::Cte; crate::cap::TCB_CNODE_SLOTS])
+    &mut *(base as *mut [crate::cap::Cte; crate::cap::TCB_CNODE_SLOTS])
 }
 
 #[inline]
 unsafe fn tcb_state_mut(base: u64) -> &'static mut TcbObjectState {
-    &mut *((crate::arch::pa_to_va(base) + crate::cap::tcb_state_offset() as u64) as *mut TcbObjectState)
+    &mut *((base + crate::cap::tcb_state_offset() as u64) as *mut TcbObjectState)
 }
 
 /// Pointer to the TCB object's in-memory thread state (the single `tcb_t`).
 pub fn tcb_state_ptr(tcb_id: u64) -> Option<u64> {
-    tcb_base(tcb_id).map(|b| crate::arch::pa_to_va(b) + crate::cap::tcb_state_offset() as u64)
+    tcb_base(tcb_id).map(|b| b + crate::cap::tcb_state_offset() as u64)
 }
 
 pub fn tcb_configure(tcb_id: u64, entry: u64, stack: u64) -> bool {
@@ -237,7 +237,7 @@ pub fn task_vtable_cap(t: &crate::sched::Task) -> crate::cap::Cap {
     if t.tcb_obj == 0 { return crate::cap::EMPTY_CAP; }
     let base = (t as *const crate::sched::Task as u64)
         .wrapping_sub(crate::cap::tcb_state_offset() as u64);
-    if t.tcb_obj != crate::arch::va_to_pa(base.wrapping_add(crate::cap::tcb_entry_offset() as u64)) {
+    if t.tcb_obj != base.wrapping_add(crate::cap::tcb_entry_offset() as u64) {
         return crate::cap::EMPTY_CAP;
     }
     unsafe { (*(base as *const [crate::cap::Cte; crate::cap::TCB_CNODE_SLOTS]))[TCB_VTABLE].cap }
@@ -846,7 +846,7 @@ fn schedule_used(e: &mut Entry, new: (u64, u64)) {
 #[inline(always)]
 pub fn sc_live(sc_id: u64) -> bool {
     if sc_id < 0x1000 || (sc_id & 7) != 0 { return false; }
-    let e = unsafe { &*(crate::arch::pa_to_va(sc_id) as *const crate::object::Entry) };
+    let e = unsafe { &*(sc_id as *const crate::object::Entry) };
     e.magic == crate::object::ENTRY_MAGIC && e.live && e.ty == crate::object::ObjType::SchedContext
 }
 
@@ -1075,9 +1075,9 @@ pub fn create_asid_pool(base_asid: u64, _phys: u64) -> Option<u64> {
     // Kernel-created pool (boot init pool): give it its own 4 KiB page from
     // the kernel metadata pool for the asid_map_t array (seL4 carves the pool
     // from untyped; the boot pool is created before user untyped is usable).
-    let page = crate::pmm::alloc_meta_contiguous(1)?;
+    let page = crate::arch::pa_to_va(crate::pmm::alloc_meta_contiguous(1)?);
     if !crate::object::asid_pool_register_obj(page, true) {
-        crate::pmm::free_meta_or_frame(page);
+        crate::pmm::free_meta_or_frame(crate::arch::va_to_pa(page));
         return None;
     }
     crate::object::init_asid_pool_memory(page, base_asid);
@@ -1087,6 +1087,7 @@ pub fn create_asid_pool(base_asid: u64, _phys: u64) -> Option<u64> {
 /// seL4 `performASIDControlInvocation`: the ASID pool is created inside the
 /// caller's 4 KiB untyped page (the page becomes the pool object).
 pub fn create_asid_pool_from_untyped(base_asid: u64, phys: u64) -> Option<u64> {
+    // `phys` is the untyped page's kernel pointer (pptr).
     if phys == 0 { return None; }
     if !crate::object::asid_pool_register_obj(phys, false) { return None; }
     crate::object::init_asid_pool_memory(phys, base_asid);
@@ -1153,7 +1154,7 @@ pub fn asid_map_entry(asid: u64) -> (u8, u64) {
     let slot = (asid & ((1u64 << crate::abi::ASID_POOL_INDEX_BITS) - 1)) as usize;
     let pool_id = asid_pool_at_base(asid >> crate::abi::ASID_POOL_INDEX_BITS);
     if pool_id == 0 { return (ASID_MAP_INVALID, 0); }
-    let v = unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(pool_id) as *const u64).add(slot)) };
+    let v = unsafe { core::ptr::read_volatile((pool_id as *const u64).add(slot)) };
     if v & ASID_MAP_OCCUPIED == 0 { (ASID_MAP_INVALID, 0) }
     else { (((v >> ASID_MAP_TYPE_SHIFT) & 0x3) as u8, v & 0x0000_ffff_ffff_ffff) }
 }
@@ -1369,7 +1370,7 @@ pub fn vcpu_tcb(vcpu_id: u64) -> u64 {
 
 /// Phys address of an EPT PML4 object page (seL4 cap_ept_pml4_cap base ptr).
 pub fn ept_pml4_pa(id: u64) -> Option<u64> {
-    if crate::object::ept_kind_of(id) == Some(crate::object::EptKind::Pml4) { Some(id) } else { None }
+    if crate::object::ept_kind_of(id) == Some(crate::object::EptKind::Pml4) { Some(crate::arch::va_to_pa(id)) } else { None }
 }
 
 /// Phys address of a VCPU object's bound TCB? helper for task lookup.
@@ -1433,7 +1434,7 @@ pub fn ept_table_is_object(pa: u64) -> bool {
 }
 
 pub fn ept_table_pa(id: u64) -> Option<u64> {
-    if crate::object::ept_kind_of(id).is_some() { Some(id) } else { None }
+    if crate::object::ept_kind_of(id).is_some() { Some(crate::arch::va_to_pa(id)) } else { None }
 }
 
 /// Clear pending IPC state on an unbound TCB (seL4 suspend/cancelIPC).

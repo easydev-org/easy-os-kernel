@@ -97,7 +97,8 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
             match new_type {
                 OT_X64_PML4 => {
                     // seL4 VSpace root: the page-table page is the object's own
-                    // untyped memory; copyGlobalMappings initialises PML4[0].
+                    // untyped memory (base is a kernel pptr); the VSpace id is
+                    // the root pptr (seL4 vspace_root_t*).
                     let _ = crate::arch::x86_64::paging::init_vspace_root(base);
                     let e = init_entry(ObjType::VSpace, base, 0, true);
                     let ep = base + VSPACE_ENTRY_OFF as u64;
@@ -351,7 +352,7 @@ pub fn fast_zero(s: u64, n: usize) {
     if n == 0 { return; }
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        let mut p = crate::arch::pa_to_va(s) as *mut u8;
+        let mut p = s as *mut u8;
         let mut rem = n;
         core::arch::asm!(
             "pxor xmm0, xmm0",
@@ -392,7 +393,7 @@ pub fn fast_zero(s: u64, n: usize) {
     }
     #[cfg(not(target_arch = "x86_64"))]
     unsafe {
-        let p = crate::arch::pa_to_va(s) as *mut u64;
+        let p = s as *mut u64;
         let words = n / 8;
         for i in 0..words { core::ptr::write_volatile(p.add(i), 0); }
         let rem = n % 8;
@@ -402,8 +403,8 @@ pub fn fast_zero(s: u64, n: usize) {
 }
 
 pub fn create_boot_untyped(base: u64, bytes: u64) -> Option<u64> {
-    crate::pmm::set_boot_untyped_range(base, bytes);
     if base == 0 || bytes == 0 || bytes % pmm::FRAME_SIZE as u64 != 0 { return None; }
+    crate::pmm::set_boot_untyped_range(crate::arch::va_to_pa(base), bytes);
     let id = base;
     BOOT_UNTYPED_ID.store(id, Ordering::Relaxed);
     Some(id)
@@ -413,7 +414,8 @@ pub fn create_boot_untyped(base: u64, bytes: u64) -> Option<u64> {
 /// the range is NOT RAM, never zeroed, never returned to the PMM; only Frames may
 /// be retyped from it).
 pub fn create_device_untyped(base: u64, bytes: u64) -> Option<u64> {
-    if base == 0 || bytes == 0 || !bytes.is_power_of_two() || base & (bytes - 1) != 0 { return None; }
+    let pa = crate::arch::va_to_pa(base);
+    if base == 0 || bytes == 0 || !bytes.is_power_of_two() || pa & (bytes - 1) != 0 { return None; }
     if bytes < pmm::FRAME_SIZE as u64 { return None; }
     Some(base)
 }

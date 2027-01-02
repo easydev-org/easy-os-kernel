@@ -90,15 +90,16 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     serial::write_str("[mk] M2b: physical page allocator + heap\n");
     pmm::init(start_info);
     pmm::report();
-    // issue #46: switch from the boot identity map to the high-half kernel
-    // root (direct map at PBASE + kernel window at KBASE). The low identity
-    // map disappears here, so every physical access goes through pa_to_va and
-    // user VSpaces can own the whole low half.
+    // issue #46: switch from the boot identity map to the seL4 x86_64 kernel
+    // root (PPTR_BASE direct map, PPTR_TOP kernel ELF window, KDEV_BASE device
+    // window, all in PML4[511]). The low identity map disappears here, so
+    // every physical access goes through ptrFromPAddr and user VSpaces can own
+    // the whole low half.
     {
         let root = paging::init_kernel_root();
         serial::write_str("[mk]   high-half kernel root cr3=0x");
         serial::write_hex(root);
-        serial::write_str(" (PBASE direct map + KBASE image)\n");
+        serial::write_str(" (PPTR_BASE direct map + PPTR_TOP image + KDEV)\n");
     }
     // Reserve the ACPI table pages right after the identity map covers them and
     // before any other kernel/user allocation can reuse those frames.
