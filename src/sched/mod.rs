@@ -81,10 +81,13 @@ impl FpuArea {
         #[cfg(target_arch = "x86_64")]
         {
             let mut b = [0u8; 1024];
-            b[0] = 0x7f; b[1] = 0x03;
-            b[4] = 0xff; b[5] = 0xff;
-            b[24] = 0x80; b[25] = 0x1f;
-            b[512] = 0x07;
+            b[0] = 0x7f; b[1] = 0x03; // FCW = 0x037f (default: extended precision, round-nearest)
+            // FXSAVE abridged FTW: 0x00 = all x87 registers empty (a non-zero
+            // bit marks a *non-empty* tag; 0xffff would make every x87 push
+            // overflow the stack -> #IS -> QNaN results for fadd/fdiv/fld).
+            b[4] = 0x00; b[5] = 0x00;
+            b[24] = 0x80; b[25] = 0x1f; // MXCSR = 0x1f80
+            b[512] = 0x07;              // XSTATE_BV = x87|SSE|AVX
             FpuArea(b)
         }
     }
