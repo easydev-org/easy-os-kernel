@@ -1088,10 +1088,6 @@ pub fn create_asid_pool(base_asid: u64, _phys: u64) -> Option<u64> {
     // the kernel metadata pool for the asid_map_t array (seL4 carves the pool
     // from untyped; the boot pool is created before user untyped is usable).
     let page = crate::arch::pa_to_va(crate::pmm::alloc_meta_contiguous(1)?);
-    if !crate::object::asid_pool_register_obj(page, true) {
-        crate::pmm::free_meta_or_frame(crate::arch::va_to_pa(page));
-        return None;
-    }
     crate::object::init_asid_pool_memory(page, base_asid);
     Some(page)
 }
@@ -1101,7 +1097,6 @@ pub fn create_asid_pool(base_asid: u64, _phys: u64) -> Option<u64> {
 pub fn create_asid_pool_from_untyped(base_asid: u64, phys: u64) -> Option<u64> {
     // `phys` is the untyped page's kernel pointer (pptr).
     if phys == 0 { return None; }
-    if !crate::object::asid_pool_register_obj(phys, false) { return None; }
     crate::object::init_asid_pool_memory(phys, base_asid);
     Some(phys)
 }
@@ -1220,7 +1215,7 @@ pub fn asid_pool_register_slot(pool_id: u64, base: u64) {
 
 /// Base ASID (`base << ASID_POOL_INDEX_BITS`) of a live AsidPool object.
 pub fn asid_pool_base_of(pool_id: u64) -> Option<u64> {
-    if !crate::object::asid_pool_is_live(pool_id) { return None; }
+    if pool_id == 0 { return None; }
     let n = 1u64 << crate::abi::NUM_ASID_POOLS_BITS;
     for b in 0..n {
         if unsafe { (*ASID_TABLE.get())[b as usize] } == pool_id {
@@ -1231,7 +1226,7 @@ pub fn asid_pool_base_of(pool_id: u64) -> Option<u64> {
 }
 
 pub fn asid_pool_registered(pool_id: u64) -> bool {
-    if !crate::object::asid_pool_is_live(pool_id) { return false; }
+    if pool_id == 0 { return false; }
     let base = match asid_pool_base_of(pool_id) {
         Some(b) => b >> crate::abi::ASID_POOL_INDEX_BITS,
         None => return false,
@@ -1250,7 +1245,6 @@ pub fn asid_pool_at_base(base: u64) -> u64 {
 }
 
 pub fn asid_pool_alloc(pool_id: u64) -> Option<u64> {
-    if !crate::object::asid_pool_is_live(pool_id) { return None; }
     let base = asid_pool_base_of(pool_id)?;
     let arr = match crate::object::asid_pool_array_at(pool_id) { Some(a) => a, None => return None };
     // ASID 0 is asidInvalid in seL4: skip bit 0 of the first pool.
@@ -1379,18 +1373,6 @@ pub fn ioport_set_range(first: u64, last: u64, set: bool) {
     if set { words[high_word] |= m; } else { words[high_word] &= !m; }
 }
 
-/// seL4 `ensurePortOperationAllowed`: [start, start+size) inside the cap range.
-pub fn ioport_operation_allowed(id: u64, start: u64, size: u64) -> bool {
-    match ioport_range(id) {
-        Some((f, l)) => start >= f && start + size - 1 <= l,
-        None => false,
-    }
-}
-
-pub fn create_ioport(first: u64, last: u64) -> Option<u64> {
-    crate::object::ioport_register(first, last)
-}
-
 /// seL4 VCPU_SetTCB: the bound TCB pointer lives in the VCPU object's own
 /// state (vmm Vcpu.bound_tcb), not in the object table.
 pub fn vcpu_set_tcb(vcpu_id: u64, tcb_id: u64) -> bool {
@@ -1457,11 +1439,6 @@ pub fn vcpu_vmwrite(vcpu_id: u64, field: u64, val: u64) -> bool {
 
 /// EPT PML4 object id recorded on a TCB via TCB_SetEPTRoot.
 
-
-/// I/O port capability range (first, last).
-pub fn ioport_range(id: u64) -> Option<(u64, u64)> {
-    crate::object::ioport_lookup(id)
-}
 
 /// Create an IOSpace object (seL4 master_iospace_cap / IOMMU DMA domain): the
 /// backing I/O page-table root is allocated by the arch IOMMU module.

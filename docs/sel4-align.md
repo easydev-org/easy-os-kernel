@@ -6,7 +6,7 @@ authority-model alignment with seL4 in the kernel repository, verified by
 
 | target | accelerator | ktest (current) |
 |---|---|---|
-| x86_64 | KVM | 890 PASS / 0 FAIL |
+| x86_64 | KVM | 895 PASS / 0 FAIL |
 | aarch64 | TCG (virt, secure=on) | 746 PASS / 0 FAIL |
 | riscv64 | TCG (virt) | 733 PASS / 0 FAIL |
 
@@ -446,15 +446,21 @@ Remaining tracked structural deviations (not behavioural / ABI-visible):
   `paging.rs` and the decision is documented in `docs/KERNEL-ABI.md`
   "Kernel address-space layout". `arch/interface.rs` forwards `pa_to_va` /
   `va_to_pa` / `kimg_pa` to the arch owner.
-- **object registries** (partially resolved): the EPT and I/O page-table
-  registries (`EPTS`, `IOPTS`) are removed — EPT/IOPT objects are
-  self-describing (the capability kind names EptPml4/EptPdpt/EptPd/EptPt/
-  IoPageTable; `asid_map_ept` stores the root pptr and `findEPTForASID`
-  resolves it, as in seL4 `src/arch/x86/kernel/ept.c`; finalise uses the
-  cap's own mapped ASID for `deleteEPTASID`). Still global vectors:
-  `ASID_POOLS`, `PAGETABLES`, `IOPORT_REGS`, `CNODES`/`CNODE_MAP`,
-  `TCB_CTES`, `KERNEL_FRAMES`, `TASKS_VEC` (seL4 derives this state from the
-  object memory itself, e.g. the VSpace TLB bitmap lives in the root page).
+- **object registries** (partially resolved): the EPT, I/O page-table,
+  I/O-port and ASID-pool registries (`EPTS`, `IOPTS`, `IOPORT_REGS`,
+  `ASID_POOLS`) are removed:
+  * EPT/IOPT objects are self-describing (capability kind EptPml4/EptPdpt/
+    EptPd/EptPt/IoPageTable; `asid_map_ept` stores the root pptr and
+    `findEPTForASID` resolves it, as in seL4 `src/arch/x86/kernel/ept.c`;
+    finalise uses the cap's own mapped ASID for `deleteEPTASID`);
+  * IOPort is a pure capability (`cap_io_port_cap` carries first/last port,
+    seL4 `src/arch/x86/object/ioport.c`); the kernel keeps only the
+    `x86KSAllocatedIOPorts` bitmap, freed on final cap deletion;
+  * ASID pools exist while their `x86KSASIDTable` slot is set; the pool
+    object is the untyped page itself (boot pool in the kernel meta pool).
+  Still global vectors: `PAGETABLES`, `CNODES`/`CNODE_MAP`, `TCB_CTES`,
+  `KERNEL_FRAMES`, `TASKS_VEC` (seL4 derives this state from the object
+  memory itself, e.g. the VSpace TLB bitmap lives in the root page).
 - **syscall.rs** is a single module (~4.5k lines) with per-arch cfg branches
   and direct `arch::x86_64` EPT/IOAPIC references; seL4 splits invocations
   per object (`src/object/*.c`, `src/arch/*/kernel/vspace.c`).

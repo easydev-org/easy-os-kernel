@@ -1737,6 +1737,26 @@ pub fn finalise_cap(cap: Cap, is_final: bool) {
                 let _ = object::destroy_by_kind(id, kind);
             }
         }
+        ObjKind::IoPort(_) => {
+            // seL4 Arch_finaliseCap(io_port_cap) + Arch_postCapDeletion: clear
+            // any VCPU I/O-bitmap mappings and free the port range in the
+            // allocation bitmap (the cap itself carries the range).
+            let first = cap.io_port_first();
+            let last = cap.io_port_last();
+            #[cfg(target_arch = "x86_64")]
+            if is_final {
+                for k in object::live_entry_addrs() {
+                    if (*object::objs())[k].live && (*object::objs())[k].ty == object::ObjType::Vcpu {
+                        let h = (*object::objs())[k].frame;
+                        if h != 0 { let _ = crate::vmm::set_io_bitmap(h, first as u16, last as u16, true); }
+                    }
+                }
+            }
+            let _ = is_final;
+            if is_final {
+                object::ioport_set_range(first, last, false);
+            }
+        }
         _ => {
             if is_final {
                 let id = crate::cap::obj_id_of(kind);
@@ -4470,9 +4490,10 @@ fn decode_ioport_control_invocation(a: &Args, length: u64) -> Result<(), u64> {
         let root = extra.caps[0];
         let dest = cspace::lookup_target_slot(tid, root, index, depth)?;
         if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
-        let pid = object::create_ioport(first_port, last_port).ok_or(SE_NOT_ENOUGH_MEMORY)?;
+        // seL4 invokeX86PortControl: setIOPortMask + cteInsert(cap_io_port_cap
+        // carrying the range). No kernel object/registry: the cap is the object.
         object::ioport_set_range(first_port, last_port, true);
-        dest.set(tid, Cap::io_port_with_id(pid, first_port, last_port));
+        dest.set(tid, Cap::io_port(first_port, last_port));
         sched::task_mut(tid).state = sched::ST_RUNNABLE;
         complete_invocation_success(tid, a.is_call);
         Ok(())

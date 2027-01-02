@@ -696,13 +696,15 @@ impl Cap {
         Cap::pack(captype::IO_PORT, w0, 0)
     }
     #[inline]
-    pub fn io_port_with_id(id: u64, first: u64, last: u64) -> Cap {
-        // easyos keys IoPort objects by id: carry it in word0 bits 8..39
-        // (low 32 bits) + word1 (high bits); the IoPort object owns the range.
-        let w0 = ((first & 0xffff) << 40) | ((last & 0xffff) << 24) | ((id & 0xffff) << 8);
-        Cap::pack(captype::IO_PORT, w0, id >> 16)
+    pub fn io_port_with_id(_id: u64, first: u64, last: u64) -> Cap {
+        // seL4 cap_io_port_cap: the capability itself carries the port range
+        // (capIOPortFirstPort/LastPort); there is no kernel-global IOPort
+        // object or registry. The object identity is the range.
+        Cap::io_port(first, last)
     }
-    #[inline] pub fn io_port_id(&self) -> u64 { ((self.words[0] >> 8) & 0xffff) | (self.words[1] << 16) }
+    /// seL4 io_port_cap has no object pointer; derive a stable identity from
+    /// the range for MDB sameObjectAs comparisons.
+    #[inline] pub fn io_port_id(&self) -> u64 { (self.io_port_first() << 16) | self.io_port_last() }
     #[inline] pub fn io_port_first(&self) -> u64 { (self.words[0] >> 40) & 0xffff }
     #[inline] pub fn io_port_last(&self) -> u64 { (self.words[0] >> 24) & 0xffff }
 

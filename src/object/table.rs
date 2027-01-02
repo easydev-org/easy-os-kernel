@@ -130,50 +130,12 @@ impl ReplyState {
 pub(crate) const ASID_POOL_ENTRIES: usize = 1usize << crate::abi::ASID_POOL_INDEX_BITS;
 const _: () = assert!(ASID_POOL_ENTRIES * 8 == (1usize << crate::abi::ASID_POOL_BITS));
 
-#[derive(Clone, Copy)]
-struct AsidPoolReg {
-    base: u64,
-    freeable: bool,
-}
-static ASID_POOLS: SyncCell<Option<alloc::vec::Vec<AsidPoolReg>>> = SyncCell::new(None);
-fn asid_pools() -> &'static mut alloc::vec::Vec<AsidPoolReg> {
-    unsafe {
-        if (*ASID_POOLS.get()).is_none() { *ASID_POOLS.get() = Some(alloc::vec::Vec::new()); }
-        (*ASID_POOLS.get()).as_mut().unwrap()
-    }
-}
-
-/// Register an ASID pool object at its 4 KiB page base `base`.
-pub fn asid_pool_register_obj(base: u64, freeable: bool) -> bool {
-    if base == 0 { return false; }
-    let v = asid_pools();
-    for r in v.iter_mut() {
-        if r.base == base { r.freeable = freeable; return true; }
-    }
-    if v.try_reserve(1).is_err() { return false; }
-    v.push(AsidPoolReg { base, freeable });
-    true
-}
-/// Remove an ASID pool object; returns whether its page is kernel-freeable.
-pub fn asid_pool_unregister_obj(base: u64) -> Option<bool> {
-    let v = asid_pools();
-    if let Some(pos) = v.iter().position(|r| r.base == base) {
-        return Some(v.swap_remove(pos).freeable);
-    }
-    None
-}
-/// True when `base` is a live ASID pool object.
-pub fn asid_pool_is_live(base: u64) -> bool {
-    asid_pools().iter().any(|r| r.base == base)
-}
-/// The `asid_map_t` array of a live ASID pool at `base`.
+/// The `asid_map_t` array of an ASID pool object at `base`: the pool is the
+/// untyped page itself (seL4 asid_pool_t*), resolved from the kernel ASID
+/// table (x86KSASIDTable) — no registry.
 #[inline]
 pub(crate) fn asid_pool_array_at(base: u64) -> Option<&'static mut [u64; ASID_POOL_ENTRIES]> {
-    if asid_pool_is_live(base) {
-        Some(unsafe { &mut *(base as *mut [u64; ASID_POOL_ENTRIES]) })
-    } else {
-        None
-    }
+    if base == 0 { None } else { Some(unsafe { &mut *(base as *mut [u64; ASID_POOL_ENTRIES]) }) }
 }
 
 /// Initialise an ASID pool object's memory (seL4 createObject(ASIDPool)):
@@ -438,37 +400,6 @@ pub(crate) fn entry_from_untyped(e: &Entry) -> bool {
 // These object kinds are 4 KiB table pages or small metadata records; their
 // object id is the page address (or a tagged registry id) and no Entry-pool
 // record is allocated.
-
-struct IoportReg { id: u64, first: u64, last: u64 }
-static IOPORT_REGS: SyncCell<Option<alloc::vec::Vec<IoportReg>>> = SyncCell::new(None);
-static IOPORT_NEXT: SyncCell<u64> = SyncCell::new(0x8000_0000_0000_0000);
-fn ioport_regs() -> &'static mut alloc::vec::Vec<IoportReg> {
-    unsafe {
-        if (*IOPORT_REGS.get()).is_none() { *IOPORT_REGS.get() = Some(alloc::vec::Vec::new()); }
-        (*IOPORT_REGS.get()).as_mut().unwrap()
-    }
-}
-/// Register an I/O port range object and return its tagged id.
-pub fn ioport_register(first: u64, last: u64) -> Option<u64> {
-    if first > last || last > 0xffff { return None; }
-    let v = ioport_regs();
-    if v.try_reserve(1).is_err() { return None; }
-    let id = unsafe { *IOPORT_NEXT.get() };
-    unsafe { *IOPORT_NEXT.get() = id.wrapping_add(1); }
-    v.push(IoportReg { id, first, last });
-    Some(id)
-}
-pub fn ioport_unregister(id: u64) -> Option<(u64, u64)> {
-    let v = ioport_regs();
-    if let Some(pos) = v.iter().position(|r| r.id == id) {
-        let r = v.swap_remove(pos);
-        return Some((r.first, r.last));
-    }
-    None
-}
-pub fn ioport_lookup(id: u64) -> Option<(u64, u64)> {
-    ioport_regs().iter().find(|r| r.id == id).map(|r| (r.first, r.last))
-}
 
 // seL4: the VT-d root/context tables are kernel-global state
 // (x86KSvtdRootTable), not per-object memory — an IOSpace capability is only
@@ -1385,7 +1316,6 @@ pub fn object_extent(id: u64) -> Option<(u64, u64)> {
     // `sameRegionAs`; do not consult the base-keyed bookkeeping table here
     // (a child untyped at offset 0 shares its parent's base address).
     if pagetable_is_live(id) { return Some((id, 4096)); }
-    if asid_pool_is_live(id) { return Some((id, 1u64 << crate::abi::ASID_POOL_BITS)); }
     if let Some(r) = cnode_radix(id) {
         return Some((id, 1u64 << (r as u32 + crate::abi::SLOT_BITS)));
     }

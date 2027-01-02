@@ -240,13 +240,6 @@ pub fn destroy_by_kind(id: u64, kind: crate::cap::ObjKind) -> usize {
             crate::object::cnode_remove(id);
             0
         }
-        // IOPort object ids are registry ids (ioport_register), not Entry
-        // pointers: `destroy(id)` would dereference `id` as an Entry in
-        // `idx(id)` (#GP). Tear the registry entry down directly.
-        ObjKind::IoPort(_) => {
-            let _bkl = crate::sync::BKL.lock();
-            destroy_registry(id)
-        }
         // seL4 finaliseCap(ept_* / io_page_table): the object page belongs to
         // the capability; clear it and release kernel state. No registry.
         ObjKind::IoPageTable(_) => {
@@ -278,6 +271,19 @@ pub fn destroy_by_kind(id: u64, kind: crate::cap::ObjKind) -> usize {
         ObjKind::EptPdpt(_) | ObjKind::EptPd(_) | ObjKind::EptPt(_) => {
             let _bkl = crate::sync::BKL.lock();
             unsafe { core::ptr::write_bytes(id as *mut u8, 0, 4096) };
+            0
+        }
+        ObjKind::AsidPool(_) => {
+            // seL4 finaliseCap(asid_pool_cap) -> deleteASIDPool: clear the
+            // kernel ASID-table slot pointing at the pool (x86KSASIDTable).
+            // Untyped-carved pools own no kernel frame; the boot pool's page
+            // lives in the kernel metadata pool (returned via free_meta_or_frame
+            // only for kernel-created pools, detected by in_kernel_meta).
+            let _bkl = crate::sync::BKL.lock();
+            crate::object::asid_pool_clear_slot(id);
+            if crate::pmm::in_kernel_meta(crate::arch::va_to_pa(id)) {
+                pmm::free_meta_or_frame(crate::arch::va_to_pa(id));
+            }
             0
         }
         _ => destroy(id),
@@ -417,22 +423,6 @@ fn destroy_registry(id: u64) -> usize {
             st.pin = 255;
             return 0;
         }
-    }
-    if let Some((first, last)) = crate::object::ioport_unregister(id) {
-        #[cfg(target_arch = "x86_64")]
-        for k in crate::object::live_entry_addrs() {
-            if (*objs())[k].live && (*objs())[k].ty == ObjType::Vcpu {
-                let h = (*objs())[k].frame;
-                if h != 0 { let _ = crate::vmm::set_io_bitmap(h, first as u16, last as u16, true); }
-            }
-        }
-        crate::object::ioport_set_range(first, last, false);
-        return 0;
-    }
-    if let Some(freeable) = crate::object::asid_pool_unregister_obj(id) {
-        crate::object::asid_pool_clear_slot(id);
-        if freeable { pmm::free_meta_or_frame(crate::arch::va_to_pa(id)); }
-        return 0;
     }
     // Unknown object id: nothing to do (seL4 finaliseCap on an untyped is a
     // no-op; children are only revoked by CNode_Revoke).

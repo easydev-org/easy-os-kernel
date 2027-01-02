@@ -246,5 +246,33 @@ pub(crate) unsafe fn run() {
             }
             let _ = cap_delete(pdpt);
         }
+
+        // ---- 4) IOPort caps carry the range; no kernel IOPort registry ----
+        // seL4 cap_io_port_cap: first/last port live in the capability; the
+        // kernel only keeps the x86KSAllocatedIOPorts bitmap.
+        let iop = free_slot_from(64);
+        let r = invoke_caps(CAP_IO_PORT_CONTROL, al::X86_IOPORT_CONTROL_ISSUE,
+            &[0x100, 0x103, iop, ROOT_DEPTH], &[SELF_CNODE]);
+        check(r == 0, "align_ioport_issue");
+        if r == 0 {
+            mark_slot(iop);
+            let r = invoke_caps(iop, al::X86_IOPORT_IN8, &[0x100], &[]);
+            check(r == 0, "align_ioport_in_range");
+            let r = invoke_caps(iop, al::X86_IOPORT_IN8, &[0x104], &[]);
+            check(r == SE_ILLEGAL_OPERATION, "align_ioport_out_of_range");
+            // Range occupied -> overlapping issue is RevokeFirst.
+            let d_over = free_slot_from(64);
+            let r = invoke_caps(CAP_IO_PORT_CONTROL, al::X86_IOPORT_CONTROL_ISSUE,
+                &[0x102, 0x105, d_over, ROOT_DEPTH], &[SELF_CNODE]);
+            check(r == SE_REVOKE_FIRST, "align_ioport_overlap_revoke_first");
+            // Deleting the final cap frees the range in the bitmap: issuing
+            // the same range again succeeds (Arch_postCapDeletion).
+            let _ = cap_delete(iop);
+            let iop2 = free_slot_from(64);
+            let r = invoke_caps(CAP_IO_PORT_CONTROL, al::X86_IOPORT_CONTROL_ISSUE,
+                &[0x100, 0x103, iop2, ROOT_DEPTH], &[SELF_CNODE]);
+            check(r == 0, "align_ioport_reissue_after_delete");
+            if r == 0 { mark_slot(iop2); let _ = cap_delete(iop2); }
+        }
     }
 }
