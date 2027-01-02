@@ -6,9 +6,9 @@ authority-model alignment with seL4 in the kernel repository, verified by
 
 | target | accelerator | ktest (current) |
 |---|---|---|
-| x86_64 | KVM | 542 PASS / 0 FAIL |
-| aarch64 | TCG (virt, secure=on) | 438 PASS / 0 FAIL |
-| riscv64 | TCG (virt) | 436 PASS / 0 FAIL |
+| x86_64 | KVM | 876 PASS / 0 FAIL |
+| aarch64 | TCG (virt, secure=on) | 746 PASS / 0 FAIL |
+| riscv64 | TCG (virt) | 733 PASS / 0 FAIL |
 
 The authoritative current state is the source tree; audit history and the
 remaining fix list live on the `sel4-ref-audit` branch:
@@ -418,6 +418,41 @@ reference + ktest name here and in `run_invariants`.
 
 
 ## Known deviations to fix (tracked)
+
+### issue #46 follow-ups: pointer / address-space alignment (status 2027-01-02)
+
+Resolved in kernel `97a3ad8` + `cf95ac3` + `589a15b` + this commit:
+- x86_64 layout constants / kernel mappings match seL4 pc99 x86_64
+  (`PPTR_BASE=0xffffff8000000000`, `PPTR_TOP=0xffffffff80000000`,
+  `KERNEL_ELF_BASE=0xffffffff80100000`, `KDEV_BASE=0xffffffffc0000000`; XD=0;
+  KDEV 4 KiB `PCD|PWT|global|RW` PTEs; `copyGlobalMappings` copies
+  PML4[510..511]).
+- Object ids, `Entry.frame` and cap pointers are kernel pointers (pptr),
+  encoded in caps with seL4 `field_ptr` semantics (48-bit value, bit 47
+  sign-extended); hardware fields convert at the boundary (`va_to_pa`).
+- `asid_map_t` uses seL4 x86_64 bf layout `(root48 << 16) | type` (0 none,
+  1 vspace, 2 ept) with field_high sign extension; `deleteASID` clears only
+  when type + root match.
+- seL4 benchmark kernel-entry log (`BenchmarkSetLogBuffer/ResetLog/
+  FinalizeLog/NullSyscall`) is implemented; ktest `tests/align.rs` proves
+  fastpath Call/ReplyRecv hits (`is_fastpath=1`) and ASID reuse, and
+  `tcb_vtable_root_valid_t` matches seL4 per-arch `isValidVTableRoot_fp`
+  (riscv64: PAGE_TABLE cap + mapped).
+
+Remaining tracked structural deviations (not behavioural / ABI-visible):
+- **aarch64 / riscv64 direct map**: identity-linked (`pptr == paddr`) rather
+  than seL4's high-half `PPTR_BASE` (aarch64 `0xffffff8000000000`, riscv64
+  `0xffffffc000000000`) window; the constants are recorded in each arch's
+  `paging.rs` and the decision is documented in `docs/KERNEL-ABI.md`
+  "Kernel address-space layout". `arch/interface.rs` forwards `pa_to_va` /
+  `va_to_pa` / `kimg_pa` to the arch owner.
+- **object registries**: `ASID_POOLS`, `PAGETABLES`, `EPTS`, `IOPTS`,
+  `IOPORT_REGS`, `CNODES`/`CNODE_MAP`, `TCB_CTES`, `KERNEL_FRAMES`,
+  `TASKS_VEC` are global vectors (seL4 derives this state from the object
+  memory itself, e.g. the VSpace TLB bitmap lives in the root page).
+- **syscall.rs** is a single module (~4.5k lines) with per-arch cfg branches
+  and direct `arch::x86_64` EPT/IOAPIC references; seL4 splits invocations
+  per object (`src/object/*.c`, `src/arch/*/kernel/vspace.c`).
 
 ### Global untyped bookkeeping table (`UNTYPEDS`) — resolved
 

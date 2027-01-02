@@ -345,10 +345,9 @@ pub fn dispatch(tid: usize, scno: u64) -> u64 {
             {
                 let target = cptr;
                 let irq = info;
-                if target > crate::arch::aarch64::smp::MAX_CPUS as u64 || irq > 15 {
+                if crate::arch::irq_trigger_arch(irq, target).is_err() {
                     crate::arch::arch_halt();
                 }
-                crate::arch::aarch64::smp::send_sgi(target as usize, irq as u32);
                 return scno;
             }
             #[cfg(not(target_arch = "aarch64"))]
@@ -1593,12 +1592,12 @@ fn finalise_mapping(cap: Cap) {
                         {
                             let root = object::ept_pml4_by_ref(cap.mapped_asid());
                             if root != 0 {
-                                let _ = crate::arch::x86_64::ept::unmap(root, cap.mapped_vaddr());
+                                let _ = crate::arch::ept_unmap(root, cap.mapped_vaddr());
                             }
                         }
                         #[cfg(target_arch = "aarch64")]
                         if let Some(root) = object::ept_pml4_pa(object::ept_pml4_by_ref(cap.mapped_asid())) {
-                            let _ = crate::extension::aarch64::stage2::unmap(root, cap.mapped_vaddr());
+                            let _ = crate::arch::stage2_unmap(root, cap.mapped_vaddr());
                         }
                     }
                     crate::cap::MAP_IOSPACE => {
@@ -1635,7 +1634,7 @@ fn finalise_mapping(cap: Cap) {
                         ObjKind::EptPd(_) => 2,
                         _ => 3,
                     };
-                    let _ = crate::arch::x86_64::ept::detach_table(root, level, cap.ept_mapped_addr(), table_pa);
+                    let _ = crate::arch::ept_detach_table(root, level, cap.ept_mapped_addr(), table_pa);
                 }
             }
             #[cfg(not(target_arch = "x86_64"))]
@@ -2507,7 +2506,7 @@ fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) 
                 if !dest.is_empty(tid) { return Err(SE_DELETE_FIRST); }
                 let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
                 object::set_irq_handler_trigger(hid, trigger);
-                let _ = crate::arch::aarch64::timer::gic_route(irq as u32);
+                let _ = crate::arch::irq_trigger_arch(irq as u64, 0);
                 dest.set(tid, Cap::irq_handler_with_obj(irq as u64, hid));
                 sched::task_mut(tid).state = sched::ST_RUNNABLE;
                 complete_invocation_success(tid, a.is_call);
@@ -2537,7 +2536,7 @@ fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) 
                 let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
                 object::set_irq_handler_trigger(hid, trigger);
                 // seL4 TriggerCore: route the PPI/SGI to the target core.
-                let _ = crate::arch::aarch64::timer::gic_route_core(irq as u32, target as u32);
+                let _ = crate::arch::irq_trigger_core_arch(irq as u64, target as u64);
                 dest.set(tid, Cap::irq_handler_with_obj(irq as u64, hid));
                 sched::task_mut(tid).state = sched::ST_RUNNABLE;
                 complete_invocation_success(tid, a.is_call);
@@ -2582,7 +2581,7 @@ fn decode_irq_control_invocation(a: &Args, _slot: cspace::SlotRef, length: u64) 
         let hid = object::create_irq_handler(irq).ok_or(SE_NOT_ENOUGH_MEMORY)?;
         object::set_irq_handler_trigger(hid, trigger);
         // seL4 riscv: route the PLIC source to this hart when the handler is issued.
-        let _ = crate::arch::riscv64::plic::route(irq as u32);
+        let _ = crate::arch::irq_trigger_arch(irq as u64, 0);
         dest.set(tid, Cap::irq_handler_with_obj(irq as u64, hid));
         sched::task_mut(tid).state = sched::ST_RUNNABLE;
         complete_invocation_success(tid, a.is_call);
@@ -2637,8 +2636,8 @@ fn decode_x86_irq_control_invocation(
         let pin = get_arg(tid, 3);
         let level = get_arg(tid, 4);
         let polarity = get_arg(tid, 5);
-        crate::arch::x86_64::ioapic::decode_map_pin(ioapic, pin, level, polarity)?;
-        if !crate::arch::x86_64::ioapic::map_pin(ioapic as u32, pin as u32, level as u32, polarity as u32, vector) {
+        crate::arch::ioapic_decode_map_pin(ioapic, pin, level, polarity)?;
+        if !crate::arch::ioapic_map_pin(ioapic as u32, pin as u32, level as u32, polarity as u32, vector) {
             error::set_range_error(0, 1);
             return Err(SE_RANGE_ERROR);
         }
@@ -2683,19 +2682,19 @@ fn decode_irq_handler_invocation(a: &Args, irq_id: u64) -> Result<(), u64> {
             object::set_irq_handler_active(irq_id, false);
             #[cfg(target_arch = "x86_64")]
             if let Some((io, pin)) = object::irq_handler_pin(irq_id) {
-                let _ = crate::arch::x86_64::ioapic::mask_pin(io as u32, pin as u32, false);
+                let _ = crate::arch::ioapic_mask_pin(io as u32, pin as u32, false);
             }
             #[cfg(target_arch = "aarch64")]
             {
                 let irq = object::irq_of_handler(irq_id);
-                if irq != 255 { let _ = crate::arch::aarch64::timer::gic_mask(irq as u32, false); }
+                if irq != 255 { crate::arch::irq_ack_arch(irq as u64); }
             }
             #[cfg(target_arch = "riscv64")]
             {
                 // seL4 riscv PLIC: AckIRQ completes the claimed source
                 // (QEMU PLIC needs complete after the handler acked).
                 let irq = object::irq_of_handler(irq_id);
-                if irq != 255 { crate::arch::riscv64::plic::complete(irq as u32); }
+                if irq != 255 { crate::arch::irq_ack_arch(irq as u64); }
             }
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
             complete_invocation_success(tid, a.is_call);
@@ -3175,10 +3174,11 @@ fn decode_frame_invocation(
             if gpa & (size - 1) != 0 { return Err(SE_ALIGNMENT_ERROR); }
             let root = object::ept_pml4_pa(s2_id).ok_or(SE_INVALID_CAPABILITY)?;
             let cap_rights = cur.rights();
-            let mut perms = crate::extension::aarch64::stage2::S2_R;
-            if rights.contains(Rights::WRITE) && cap_rights.contains(Rights::WRITE) { perms |= crate::extension::aarch64::stage2::S2_W; }
-            if rights.contains(Rights::READ) && cap_rights.contains(Rights::READ) { perms |= crate::extension::aarch64::stage2::S2_X; }
-            if !crate::extension::aarch64::stage2::map_attr(root, gpa, phys, size, perms, attr) {
+            // seL4 vm rights bits: READ=1, WRITE=2, EXEC=4.
+            let mut perms = 0u64;
+            if rights.contains(Rights::WRITE) && cap_rights.contains(Rights::WRITE) { perms |= 2; }
+            if rights.contains(Rights::READ) && cap_rights.contains(Rights::READ) { perms |= 1; }
+            if !crate::arch::stage2_map_attr(root, gpa, phys, size, perms, attr) {
                 return Err(SE_DELETE_FIRST);
             }
             let s2_asid = vspace_cap.mapped_asid();
@@ -3390,7 +3390,7 @@ fn decode_frame_invocation(
                 crate::cap::MAP_EPT => {
                     let root = object::ept_pml4_by_ref(cap.mapped_asid());
                     if root != 0 {
-                        if crate::arch::x86_64::ept::unmap(root, cap.mapped_vaddr()) { done = true; }
+                        if crate::arch::ept_unmap(root, cap.mapped_vaddr()) { done = true; }
                     }
                 }
                 _ => {}
@@ -3398,7 +3398,7 @@ fn decode_frame_invocation(
             #[cfg(target_arch = "aarch64")]
             if cap.map_type() == crate::cap::MAP_EPT {
                 if let Some(root) = object::ept_pml4_pa(object::ept_pml4_by_ref(cap.mapped_asid())) {
-                    if crate::extension::aarch64::stage2::unmap(root, cap.mapped_vaddr()) { done = true; }
+                    if crate::arch::stage2_unmap(root, cap.mapped_vaddr()) { done = true; }
                 }
             }
             #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -3451,7 +3451,6 @@ fn decode_frame_invocation(
             if cur.mapped() { error::set_invalid_capability(0); return Err(SE_INVALID_CAPABILITY); }
             // seL4 ept.c: gpa is masked down to the EPT page size (no AlignmentError).
             let gpa = gpa & !(size - 1);
-            let mem_type = crate::arch::x86_64::ept::ept_cache_from_attr(attr);
             let cap_rights = cur.rights();
             // seL4 makeEPTPTE/makeEPTPDELargePage: VMKernelOnly (no read with
             // rights mask/intersection) yields an invalid PTE, i.e. no guest
@@ -3460,11 +3459,12 @@ fn decode_frame_invocation(
             let can_read = (rights.contains(Rights::READ) || rights.contains(Rights::WRITE))
                 && (cap_rights.contains(Rights::READ) || cap_rights.contains(Rights::WRITE));
             if !can_read { return Err(SE_INVALID_CAPABILITY); }
-            let mut perms = crate::arch::x86_64::ept::EPT_R | crate::arch::x86_64::ept::EPT_X;
+            // seL4 VM rights bits: READ=1, WRITE=2, EXEC=4.
+            let mut perms = 1u64 | 4u64;
             if rights.contains(Rights::WRITE) && cap_rights.contains(Rights::WRITE) {
-                perms |= crate::arch::x86_64::ept::EPT_W;
+                perms |= 2u64;
             }
-            if !crate::arch::x86_64::ept::map_attr(root, gpa, phys, size, perms, mem_type) { return Err(SE_DELETE_FIRST); }
+            if !crate::arch::ept_map_attr(root, gpa, phys, size, perms, attr) { return Err(SE_DELETE_FIRST); }
             cur = cur.set_mapped(true, crate::cap::MAP_EPT, ept_asid, gpa);
             slot.set(tid, cur);
             sched::task_mut(tid).state = sched::ST_RUNNABLE;
@@ -3665,7 +3665,7 @@ fn decode_pagetable_invocation(
             let vs_id = match vs_cap.kind() { ObjKind::VSpace(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
             let root = object::vspace_root(vs_id).ok_or(SE_INVALID_CAPABILITY)?;
             let table_pa = object::pagetable_pa(pt_id).ok_or(SE_INVALID_CAPABILITY)?;
-            let level = match crate::arch::aarch64::paging::attach_table_auto(root, vaddr, table_pa) {
+            let level = match crate::arch::attach_table_auto(root, vaddr, table_pa) {
                 Some(l) => l,
                 None => return Err(SE_DELETE_FIRST),
             };
@@ -3691,7 +3691,7 @@ fn decode_pagetable_invocation(
                 if let Some(table_pa) = object::pagetable_pa(pt_id) {
                     let vaddr = cap.mapped_vaddr();
                     if let Some(root) = object::vspace_root(mapped_vs_id(cap)) {
-                        let _ = crate::arch::aarch64::paging::detach_table_auto(root, vaddr, table_pa);
+                        let _ = crate::arch::detach_table_auto(root, vaddr, table_pa);
                         unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(table_pa) as *mut u8, 0, crate::arch::page_size() as usize) };
                         object::note_vspace_mutation(root);
                     }
@@ -3726,7 +3726,7 @@ fn decode_pagetable_invocation(
             let vs_id = match vs_cap.kind() { ObjKind::VSpace(id) => id, _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); } };
             let root = object::vspace_root(vs_id).ok_or(SE_INVALID_CAPABILITY)?;
             let table_pa = object::pagetable_pa(pt_id).ok_or(SE_INVALID_CAPABILITY)?;
-            let level = match crate::arch::riscv64::paging::attach_table_auto(root, vaddr, table_pa) {
+            let level = match crate::arch::attach_table_auto(root, vaddr, table_pa) {
                 Some(l) => l,
                 None => return Err(SE_DELETE_FIRST),
             };
@@ -3750,7 +3750,7 @@ fn decode_pagetable_invocation(
                 if let Some(table_pa) = object::pagetable_pa(pt_id) {
                     let vaddr = cap.mapped_vaddr();
                     if let Some(root) = object::vspace_root(mapped_vs_id(cap)) {
-                        let _ = crate::arch::riscv64::paging::detach_table_auto(root, vaddr, table_pa);
+                        let _ = crate::arch::detach_table_auto(root, vaddr, table_pa);
                         unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(table_pa) as *mut u8, 0, crate::arch::page_size() as usize) };
                         object::note_vspace_mutation(root);
                     }
@@ -3920,7 +3920,7 @@ fn decode_vspace_invocation(a: &Args, vs_id: u64, length: u64, slot: cspace::Slo
             let _ = asid;
             // lookupPTSlot(vspaceRoot, start): resolve the leaf page containing
             // start. If it is not mapped, succeed silently (no stale data).
-            let (pa, leaf_size, writable) = match crate::arch::aarch64::paging::resolve_leaf(root, start) {
+            let (pa, leaf_size, writable) = match crate::arch::resolve_leaf(root, start) {
                 Some(v) => v,
                 None => {
                     sched::task_mut(tid).state = sched::ST_RUNNABLE;
@@ -4268,10 +4268,10 @@ fn decode_ept_invocation(a: &Args, cap: Cap, slot: cspace::SlotRef, length: u64)
                 // seL4 masks the GPA down to the table's own span (no AlignmentError).
                 let align = 1u64 << (12 + 9 * (3 - level + 1));
                 let gpa = gpa & !(align - 1);
-                if crate::arch::x86_64::ept::table_at(root, level as u32, gpa).is_some() {
+                if crate::arch::ept_table_at(root, level as u32, gpa).is_some() {
                     return Err(SE_DELETE_FIRST);
                 }
-                if !crate::arch::x86_64::ept::attach_table(root, level as u32, gpa, table_pa) {
+                if !crate::arch::ept_attach_table(root, level as u32, gpa, table_pa) {
                     return Err(SE_DELETE_FIRST);
                 }
                 cur = cur.set_mapped(true, crate::cap::MAP_EPT, ept_asid, gpa);
@@ -4299,7 +4299,7 @@ fn decode_ept_invocation(a: &Args, cap: Cap, slot: cspace::SlotRef, length: u64)
                 // capability's mappedASID/mappedAddress (no object side copy).
                 let pml4_id = object::ept_pml4_by_ref(cur.ept_mapped_asid());
                 let root = pml4_id;
-                let _ = crate::arch::x86_64::ept::detach_table(root, level as u32, cur.ept_mapped_addr(), table_pa);
+                let _ = crate::arch::ept_detach_table(root, level as u32, cur.ept_mapped_addr(), table_pa);
                 // seL4 clearMemory: zero the detached table page.
                 unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(table_pa) as *mut u8, 0, 4096) };
                 let nc = cur.clear_ept_mapping();

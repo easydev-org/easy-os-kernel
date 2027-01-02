@@ -21,6 +21,10 @@ pub use interface::{
     tlb_flush_all, unmap_frame, probe_paddr, pt_table_at, slot_present_at, attach_table, detach_table, default_attrs, set_hw_tls_base, set_hw_extra_gp, save_user_gp_state, fpu_reset_current, fpu_enable_hw, fpu_disable_hw,
     counter, counter_hz, set_deadline_ticks, pa_to_va, va_to_pa, kimg_pa,
     unmap_va, protect_va, map_page_size, map_device_page, probe_mapped_size, send_tlb_shootdown, probe_user_paddr, unmap_frame_sized, split_huge, classify_fault, user_top, arch_halt, sanitise_register, sanitise_register_info, tls_base_valid,
+    attach_table_auto, detach_table_auto, resolve_leaf,
+    irq_trigger_arch, irq_trigger_core_arch, irq_ack_arch, stage2_map_attr, stage2_unmap,
+    ept_unmap, ept_detach_table, ept_attach_table, ept_table_at, ept_map_attr,
+    ioapic_decode_map_pin, ioapic_map_pin, ioapic_mask_pin,
 };
 #[allow(unused_imports)]
 pub use interface::{UNIX_PC_IDX, UNIX_SYSCALL_LEN, TRAP_WORDS};

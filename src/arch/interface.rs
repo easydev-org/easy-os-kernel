@@ -74,6 +74,15 @@ pub trait Arch {
     /// Remove a PageTable's page from its parent table at `level` for `vaddr`
     /// (only if the parent entry currently points to `child_pa`).
     fn detach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool;
+    /// seL4 auto-level PageTableMap (aarch64 `lookupPTSlot`/riscv): install
+    /// `child_pa` at the first free level along the walk; returns the level.
+    /// Default: not supported (x86 has per-level Map/Unmap labels instead).
+    fn attach_table_auto(_space: u64, _vaddr: u64, _child_pa: u64) -> Option<u64> { None }
+    /// Auto-level PageTableUnmap counterpart of `attach_table_auto`.
+    fn detach_table_auto(_space: u64, _vaddr: u64, _child_pa: u64) -> bool { false }
+    /// Resolve the leaf mapping covering `vaddr` as `(paddr, leaf_size, writable)`
+    /// for seL4 `Page_CleanInvalidate` / cache-op invocations.
+    fn resolve_leaf(_space: u64, _vaddr: u64) -> Option<(u64, u64, bool)> { None }
 
     #[allow(dead_code)] // used only on non-x86 bulk-map paths
     fn tlb_flush_all();
@@ -99,32 +108,42 @@ use crate::arch::riscv64::Riscv64 as Impl;
 // ---- free-function forwarders so the core can call crate::arch::map_page(..) ----
 // (Delegating to Impl avoids naming the concrete arch at every call site.)
 
-/// Physical <-> kernel virtual direct-map conversion (issue #46): physical
-/// memory is direct-mapped at the arch's direct-map base (x86_64 PPTR_BASE;
-/// identity on aarch64/riscv64 for now).
+/// Physical <-> kernel virtual pointer conversion (seL4 `ptrFromPAddr` /
+/// `addrFromPPtr`): each arch's paging module is the single owner of the
+/// direct-map rule and the kernel address-space constants.
+///   * x86_64: seL4 high-half layout (`PPTR_BASE = 0xffffff8000000000` direct
+///     map, `PPTR_TOP = 0xffffffff80000000` kernel ELF window);
+///   * aarch64 / riscv64: identity direct map (`pptr == paddr`), see the
+///     ABI decision in docs/KERNEL-ABI.md "Kernel address-space layout".
 #[inline]
 pub fn pa_to_va(pa: u64) -> u64 {
     #[cfg(target_arch = "x86_64")]
     { crate::arch::x86_64::paging::pa_to_va(pa) }
-    #[cfg(not(target_arch = "x86_64"))]
-    { pa }
+    #[cfg(target_arch = "aarch64")]
+    { crate::arch::aarch64::paging::pa_to_va(pa) }
+    #[cfg(target_arch = "riscv64")]
+    { crate::arch::riscv64::paging::pa_to_va(pa) }
 }
 #[inline]
 pub fn va_to_pa(va: u64) -> u64 {
     #[cfg(target_arch = "x86_64")]
     { crate::arch::x86_64::paging::va_to_pa(va) }
-    #[cfg(not(target_arch = "x86_64"))]
-    { va }
+    #[cfg(target_arch = "aarch64")]
+    { crate::arch::aarch64::paging::va_to_pa(va) }
+    #[cfg(target_arch = "riscv64")]
+    { crate::arch::riscv64::paging::va_to_pa(va) }
 }
-/// Physical address of a kernel-image symbol (x86_64 links the image in its
-/// own high window (x86_64 PPTR_TOP/KERNEL_ELF_BASE); other arches are
-/// identity-linked).
+/// Physical address of a kernel-image symbol (seL4 `addrFromKPPtr`).
+/// x86_64 links the image in its own high window (PPTR_TOP/KERNEL_ELF_BASE);
+/// aarch64/riscv64 are identity-linked.
 #[inline]
 pub fn kimg_pa(va: u64) -> u64 {
     #[cfg(target_arch = "x86_64")]
     { crate::arch::x86_64::paging::kimg_pa(va) }
-    #[cfg(not(target_arch = "x86_64"))]
-    { va }
+    #[cfg(target_arch = "aarch64")]
+    { crate::arch::aarch64::paging::kimg_pa(va) }
+    #[cfg(target_arch = "riscv64")]
+    { crate::arch::riscv64::paging::kimg_pa(va) }
 }
 
 #[inline]
@@ -450,6 +469,12 @@ pub fn pt_table_at(space: u64, level: u64, vaddr: u64) -> Option<u64> { Impl::pt
 pub fn slot_present_at(space: u64, level: u64, vaddr: u64) -> bool { Impl::slot_present_at(space, level, vaddr) }
 #[inline]
 pub fn attach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool { Impl::attach_table(space, level, vaddr, child_pa) }
+#[inline]
+pub fn attach_table_auto(space: u64, vaddr: u64, child_pa: u64) -> Option<u64> { Impl::attach_table_auto(space, vaddr, child_pa) }
+#[inline]
+pub fn detach_table_auto(space: u64, vaddr: u64, child_pa: u64) -> bool { Impl::detach_table_auto(space, vaddr, child_pa) }
+#[inline]
+pub fn resolve_leaf(space: u64, vaddr: u64) -> Option<(u64, u64, bool)> { Impl::resolve_leaf(space, vaddr) }
 #[allow(dead_code)]
 pub fn tlb_flush_all() { Impl::tlb_flush_all() }
 /// Full physical address (base + in-page offset) for `vaddr` in `space`, or None.
@@ -481,6 +506,148 @@ pub fn probe_user_paddr(space: u64, vaddr: u64, write: bool) -> Option<u64> {
 /// trap-frame convention (x86: vector + error code; aarch64: ESR EC + ESR;
 /// riscv: scause + scause). Returns `(is_vm_fault, instruction_fault,
 /// fsr_or_code, number)` so shared code never hard-codes x86 vector numbers.
+// ---- arch-specific VMM / IRQ / stage-2 forwarding (syscall.rs stays arch-neutral)
+
+/// seL4 `ARMIRQIssueIRQHandlerTrigger` / riscv IRQ trigger (per-arch SGI/PLIC).
+#[inline]
+pub fn irq_trigger_arch(irq: u64, target: u64) -> Result<(), u64> {
+    #[cfg(target_arch = "x86_64")] { let _ = (irq, target); Err(crate::abi::SE_ILLEGAL_OPERATION) }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if target > crate::arch::aarch64::smp::MAX_CPUS as u64 || irq > 15 { return Err(crate::abi::SE_INVALID_ARGUMENT); }
+        crate::arch::aarch64::smp::send_sgi(target as usize, irq as u32);
+        Ok(())
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        let _ = target;
+        if crate::arch::riscv64::plic::route(irq as u32) { Ok(()) } else { Err(crate::abi::SE_INVALID_ARGUMENT) }
+    }
+}
+/// seL4 `ARMIRQIssueIRQHandlerTriggerCore` / riscv IRQ trigger on a core.
+#[inline]
+pub fn irq_trigger_core_arch(irq: u64, target: u64) -> Result<(), u64> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::arch::aarch64::timer::gic_route_core(irq as u32, target as u32);
+        let _ = irq;
+        Ok(())
+    }
+    #[cfg(target_arch = "riscv64")]
+    { let _ = (irq, target); Ok(()) }
+    #[cfg(target_arch = "x86_64")]
+    { let _ = (irq, target); Err(crate::abi::SE_ILLEGAL_OPERATION) }
+}
+/// seL4 `AckIRQ` path: per-arch interrupt-controller acknowledge.
+#[inline]
+pub fn irq_ack_arch(irq: u64) {
+    #[cfg(target_arch = "aarch64")]
+    { crate::arch::aarch64::timer::gic_mask(irq as u32, false); }
+    #[cfg(target_arch = "riscv64")]
+    { crate::arch::riscv64::plic::complete(irq as u32); }
+    #[cfg(target_arch = "x86_64")]
+    { let _ = irq; }
+}
+/// aarch64 stage-2 (SMMU/VCPU) helpers; x86 uses EPT, riscv has no VCPU.
+/// Map a guest frame into the stage-2/EPT root for MAP_EPT.
+#[inline]
+pub fn stage2_map_attr(root: u64, gpa: u64, hpa: u64, size: u64, rights: u64, attr: u64) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut perms = crate::extension::aarch64::stage2::S2_R;
+        if rights & 2 != 0 { perms |= crate::extension::aarch64::stage2::S2_W; }
+        if rights & 1 != 0 { perms |= crate::extension::aarch64::stage2::S2_X; }
+        crate::extension::aarch64::stage2::map_attr(root, gpa, hpa, size, perms, attr)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    { let _ = (root, gpa, hpa, size, rights, attr); false }
+}
+/// Map_EPT unmap on the stage-2/EPT root (aarch64 stage2; x86 via ept_unmap).
+#[inline]
+pub fn stage2_unmap(root: u64, gpa: u64) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    { crate::extension::aarch64::stage2::unmap(root, gpa) }
+    #[cfg(not(target_arch = "aarch64"))]
+    { let _ = (root, gpa); false }
+}
+
+// ---- EPT / IOAPIC forwarding (x86_64-only mechanism; stubs on other arches)
+
+/// seL4 `eptUnmap`: remove the EPT mapping covering `gpa` in EPT root `root`
+/// (a kernel pointer). Returns true if a mapping was removed.
+#[inline]
+pub fn ept_unmap(root: u64, gpa: u64) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    { crate::arch::x86_64::ept::unmap(root, gpa) }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let _ = (root, gpa); false }
+}
+/// seL4 `unmapEPTPDPT/PD/PT`: detach a lower EPT table at `gpa`.
+#[inline]
+pub fn ept_detach_table(root: u64, level: u32, gpa: u64, child_pa: u64) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    { crate::arch::x86_64::ept::detach_table(root, level, gpa, child_pa) }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let _ = (root, level, gpa, child_pa); false }
+}
+/// seL4 `attachEPTPDPT/PD/PT`: install a lower EPT table at `gpa`.
+#[inline]
+pub fn ept_attach_table(root: u64, level: u32, gpa: u64, child_pa: u64) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    { crate::arch::x86_64::ept::attach_table(root, level, gpa, child_pa) }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let _ = (root, level, gpa, child_pa); false }
+}
+/// seL4 `lookupEPTPDPTSlot/...`: is an EPT table installed at `gpa`/`level`?
+#[inline]
+pub fn ept_table_at(root: u64, level: u32, gpa: u64) -> Option<u64> {
+    #[cfg(target_arch = "x86_64")]
+    { crate::arch::x86_64::ept::table_at(root, level, gpa) }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let _ = (root, level, gpa); None }
+}
+/// seL4 `makeEPTPTE`: map an EPT leaf (`size` 4K/2M/1G) with the given VM
+/// rights + memory type (`vm_attributes_t`, seL4 `eptCacheFromVmAttr`).
+/// `perms` uses seL4 VM rights bits (READ=1, WRITE=2, EXEC=4).
+#[inline]
+pub fn ept_map_attr(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64, attr: u64) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mem_type = crate::arch::x86_64::ept::ept_cache_from_attr(attr);
+        let mut p = 0u64;
+        if perms & 1 != 0 { p |= crate::arch::x86_64::ept::EPT_R; }
+        if perms & 2 != 0 { p |= crate::arch::x86_64::ept::EPT_W; }
+        if perms & 4 != 0 { p |= crate::arch::x86_64::ept::EPT_X; }
+        crate::arch::x86_64::ept::map_attr(root, gpa, hpa, size, p, mem_type)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let _ = (root, gpa, hpa, size, perms, attr); false }
+}
+/// seL4 `decodeIRQControlInvocation` IOAPIC pin decode (x86 only).
+#[inline]
+pub fn ioapic_decode_map_pin(ioapic: u64, pin: u64, level: u64, polarity: u64) -> Result<(), u64> {
+    #[cfg(target_arch = "x86_64")]
+    { crate::arch::x86_64::ioapic::decode_map_pin(ioapic, pin, level, polarity) }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let _ = (ioapic, pin, level, polarity); Err(crate::abi::SE_ILLEGAL_OPERATION) }
+}
+/// seL4 `ioapic_map_pin_to_vector`.
+#[inline]
+pub fn ioapic_map_pin(ioapic: u32, pin: u32, level: u32, polarity: u32, vector: u8) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    { crate::arch::x86_64::ioapic::map_pin(ioapic, pin, level, polarity, vector) }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let _ = (ioapic, pin, level, polarity, vector); false }
+}
+/// seL4 `ioapic_mask`.
+#[inline]
+pub fn ioapic_mask_pin(ioapic: u32, pin: u32, mask: bool) {
+    #[cfg(target_arch = "x86_64")]
+    { let _ = crate::arch::x86_64::ioapic::mask_pin(ioapic, pin, mask); }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let _ = (ioapic, pin, mask); }
+}
+
 /// Highest valid user virtual address (exclusive). seL4 USER_TOP.
 pub const fn user_top() -> u64 {
     // seL4 `seL4_UserTop` (libsel4/sel4_arch_include/*/sel4_arch/constants.h).

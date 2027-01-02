@@ -368,6 +368,40 @@ flush when that core is no longer running the VSpace, matching seL4
   AsidPool) and allocated in 4 KiB PMM slabs (no KernelHeap 1024-byte
   size-class rounding).
 
+## Kernel address-space layout (seL4 alignment, issue #46)
+
+The kernel pointer (`pptr`) model follows seL4: objects, capabilities and
+`Entry.frame` hold kernel pointers; `ptrFromPAddr`/`addrFromPPtr`
+(`arch::pa_to_va`/`arch::va_to_pa`) are the only physical<->kernel-pointer
+translation, and hardware fields (PTE, CR3/TTBR0/satp, EPTP, VMCS, IOMMU,
+ASID map, PMM bitmap) carry physical addresses converted at the boundary.
+
+| arch | direct map (`PPTR_BASE`) | kernel image (`KERNEL_ELF_BASE`) | device window |
+|---|---|---|---|
+| x86_64 | `0xffffff8000000000` (PML4[511], 1 GiB leaves, XD=0, RW+global) | `0xffffffff80100000` (`PPTR_TOP + 0x100000`, PDPT[510]) | `KDEV_BASE = 0xffffffffc0000000` (4 KiB PT: `PPTR_APIC`, `PPTR_IOAPIC_START`, `PPTR_DRHU_START`; PCD+WT+global) |
+| aarch64 | identity (`pptr == paddr`), low identity map 1 GiB blocks | linked at physical `0x4000_0000` | identity map (GIC/UART are in the low direct map) |
+| riscv64 | identity (`pptr == paddr`), low identity map 2 MiB megapages | linked at physical `0x8000_0000` | identity map (CLINT/PLIC/UART in the low direct map) |
+
+- **x86_64** matches seL4 `include/plat/pc99/plat/64/plat_mode/machine/hardware.h`
+  exactly (`PPTR_BASE`, `PPTR_TOP`, `KERNEL_ELF_BASE`, `KDEV_BASE`), and
+  `copyGlobalMappings` copies PML4[510..511] into every new VSpace (the low
+  half is user-private).
+- **aarch64 / riscv64** are **identity-linked** (ABI decision): the arch's
+  `paging.rs` owns the `PPTR_*` constants for reference and the identity
+  `pa_to_va`/`va_to_pa`/`kimg_pa`; `arch/interface.rs` forwards to that owner.
+  Aarch64/riscv64 VSpaces therefore share the low identity map with the
+  kernel (`copyGlobalMappings` on aarch64 copies L0[0]) instead of seL4's
+  high-half `PPTR_BASE` window; this is the remaining issue-#46 follow-up
+  tracked in `docs/sel4-align.md`.
+- seL4 benchmark kernel-entry tracking is implemented
+  (`CONFIG_BENCHMARK_TRACK_KERNEL_ENTRIES`): `BenchmarkSetLogBuffer`
+  (`-24`, requires a 2 MiB LargePage Frame), `BenchmarkResetLog` (`-22`),
+  `BenchmarkFinalizeLog` (`-23`, returns the entry count in the cap
+  register), `BenchmarkNullSyscall` (`-25`); each log record is seL4's
+  16-byte `benchmark_track_kernel_entry_t` (`start_time`, `duration`,
+  `entry` word: path:3, syscall_no:4, cap_type:5, is_fastpath:1,
+  invocation_tag:19).
+
 ## Deliberate differences from seL4
 
 - Kernel-internal allocations (page tables, kernel metadata and the

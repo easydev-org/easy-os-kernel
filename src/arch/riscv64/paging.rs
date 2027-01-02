@@ -5,9 +5,37 @@
 //! Sv39 PTE: bit0 V, bit1 R, bit2 W, bit3 X, bit4 U, bit5 G, bit7 D, bit6 A,
 //! bits[53:10] PPN. A leaf has R|W|X != 0; a non-leaf (pointer) has them 0.
 //! VA layout at 39 bits: [38:30]=L2 idx, [29:21]=L1 idx, [20:12]=L0 idx, [11:0]=offset.
+//!
+//! Kernel address-space model (ABI decision, see docs/KERNEL-ABI.md
+//! "Kernel address-space layout"): riscv64 is **identity-linked**
+//! (`pptr == paddr`): the kernel image is linked at physical `0x8000_0000`,
+//! the direct map is the low identity map (L2[0..4], 2 MiB megapages), and
+//! device MMIO (CLINT/PLIC/UART) is reached through the same identity map.
+//! `PPTR_BASE` / `PPTR_TOP` below record the seL4 riscv64 constants for
+//! reference; making riscv64 use seL4's high-half PPTR window is tracked as
+//! the remaining issue-#46 follow-up (docs/sel4-align.md). This module is the
+//! single owner of the physical<->kernel-pointer rule.
 #![allow(dead_code)]
 
 pub const PAGE: u64 = 4096;
+
+/// seL4 `include/arch/riscv/arch/64/mode/hardware.h` constants (reference).
+pub const PPTR_BASE: u64 = 0xffff_ffc0_0000_0000;
+pub const PPTR_TOP: u64 = 0xffff_ffff_8000_0000;
+pub const KERNEL_ELF_PADDR_BASE: u64 = 0x8000_0000;
+pub const KERNEL_ELF_BASE: u64 = 0xffff_ffff_8000_0000;
+pub const KDEV_BASE: u64 = 0xffff_ffff_c000_0000;
+
+/// `ptrFromPAddr`: physical address -> kernel pointer. riscv64 currently uses
+/// the identity direct map (`pptr == paddr`).
+#[inline(always)]
+pub const fn pa_to_va(pa: u64) -> u64 { pa }
+/// `addrFromPPtr`: kernel pointer -> physical address (identity).
+#[inline(always)]
+pub const fn va_to_pa(va: u64) -> u64 { va }
+/// `addrFromKPPtr` for a kernel-image symbol: identity layout.
+#[inline(always)]
+pub const fn kimg_pa(va: u64) -> u64 { va }
 pub const PTE_PRESENT: u64 = 1 << 0;
 pub const PTE_WRITE: u64 = 1 << 1;
 pub const PTE_USER: u64 = 1 << 2;

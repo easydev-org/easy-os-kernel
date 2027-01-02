@@ -1,9 +1,38 @@
 //! aarch64 4-level page tables (4 KiB granule, 48-bit VA). Same API as x86 paging.rs
 //! so the shared core (object/sched/syscall) is unchanged. The "space" handle is the
 //! physical address of the L0 table (analogous to x86 CR3).
+//!
+//! Kernel address-space model (ABI decision, see docs/KERNEL-ABI.md
+//! "Kernel address-space layout"): aarch64 is **identity-linked**
+//! (`pptr == paddr`): the kernel image is linked at physical `0x4000_0000`,
+//! the direct map is the low identity map (`L0[0]`, 1 GiB blocks), and device
+//! MMIO (GIC/UART) is reached through the same identity map. `PPTR_BASE` /
+//! `PPTR_TOP` / `KERNEL_ELF_BASE` below record the seL4 non-hypervisor x86
+//! constants for reference; making aarch64 use seL4's high-half PPTR window
+//! is tracked as the remaining issue-#46 follow-up (docs/sel4-align.md).
+//! This module is the single owner of the physical<->kernel-pointer rule.
 #![allow(dead_code)]
 
 pub const PAGE: u64 = 4096;
+
+/// seL4 `include/arch/arm/arch/64/mode/hardware.h` constants (reference).
+pub const PPTR_BASE: u64 = 0xffff_ff80_0000_0000;
+pub const PPTR_TOP: u64 = 0xffff_ffff_c000_0000;
+pub const KERNEL_ELF_PADDR_BASE: u64 = 0x4000_0000;
+pub const KERNEL_ELF_BASE: u64 = 0xffff_ffff_c000_0000;
+pub const KDEV_BASE: u64 = 0xffff_ffff_ffe0_0000;
+
+/// `ptrFromPAddr`: physical address -> kernel pointer. aarch64 currently uses
+/// the identity direct map (`pptr == paddr`).
+#[inline(always)]
+pub const fn pa_to_va(pa: u64) -> u64 { pa }
+/// `addrFromPPtr`: kernel pointer -> physical address (identity).
+#[inline(always)]
+pub const fn va_to_pa(va: u64) -> u64 { va }
+/// `addrFromKPPtr` for a kernel-image symbol: the image is linked at its
+/// physical load address `0x4000_0000` (identity layout).
+#[inline(always)]
+pub const fn kimg_pa(va: u64) -> u64 { va }
 // Arch-neutral PTE flag bits (kept identical numerically to x86 so core code works;
 // translated to real aarch64 descriptors in map_page).
 pub const PTE_PRESENT: u64 = 1 << 0;
