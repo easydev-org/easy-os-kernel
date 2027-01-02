@@ -23,6 +23,32 @@ pub const PTE_PAT_HUGE: u64 = 1 << 12; // PAT bit for 2 MiB / 1 GiB leaves
 pub const PTE_GLOBAL: u64 = 1 << 8;
 pub const PTE_NX: u64 = 1 << 63;
 
+/// seL4-style x86_64 address-space split (issue #46):
+///   - `PBASE`: physical direct map (`virt = phys + PBASE`, PML4[256]);
+///   - `KBASE`: kernel image window (PML4[511]), the kernel is linked at
+///     `KBASE + 0x100000`.
+/// User VSpaces copy only the high-half PML4 entries (256..512) and own the
+/// whole low half (PML4[0..256]).
+pub const PBASE: u64 = 0xffff_8000_0000_0000;
+pub const KBASE: u64 = 0xffff_ffff_8000_0000;
+
+#[inline(always)]
+pub const fn pa_to_va(pa: u64) -> u64 { pa.wrapping_add(PBASE) }
+/// Virtual -> physical: the kernel image window (KBASE) or the direct map
+/// (PBASE). Kernel statics live in the image at KBASE + phys; frames and
+/// page-table pages are accessed through PBASE + phys.
+#[inline(always)]
+pub const fn va_to_pa(va: u64) -> u64 {
+    if va >= KBASE { va.wrapping_sub(KBASE) } else { va.wrapping_sub(PBASE) }
+}
+/// Physical address of a kernel-image symbol (linked at KBASE + phys).
+#[inline(always)]
+pub const fn kimg_pa(va: u64) -> u64 { va.wrapping_sub(KBASE) }
+
+/// Mutable page-table word pointer for physical address `pa`.
+#[inline(always)]
+fn tw(pa: u64) -> *mut u64 { pa_to_va(pa) as *mut u64 }
+
 const ENTRIES: usize = 512;
 
 #[repr(C, align(4096))]
@@ -49,7 +75,7 @@ fn alloc_table() -> u64 {
     // CRITICAL: a recycled frame may hold stale page-table entries (e.g. the LAPIC
     // MMIO mapping) from a freed address space. Zero it before use, or the new
     // table inherits bogus entries and map_page walks into device memory.
-    unsafe { core::ptr::write_bytes(f as *mut u8, 0, pmm::FRAME_SIZE) };
+    unsafe { core::ptr::write_bytes(pa_to_va(f) as *mut u8, 0, pmm::FRAME_SIZE) };
     f
 }
 
@@ -62,7 +88,7 @@ static EMERGENCY_TABLE: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 fn emergency_table() -> u64 {
     let cur = EMERGENCY_TABLE.load(core::sync::atomic::Ordering::Relaxed);
     if cur != 0 { return cur; }
-    let base = &raw const EMERGENCY_TABLE_STORAGE as u64;
+    let base = va_to_pa(&raw const EMERGENCY_TABLE_STORAGE as u64);
     let _ = EMERGENCY_TABLE.compare_exchange(0, base, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed);
     EMERGENCY_TABLE.load(core::sync::atomic::Ordering::Relaxed)
 }
@@ -76,19 +102,18 @@ fn global_root() -> u64 {
     let g = GLOBAL_ROOT.load(core::sync::atomic::Ordering::Acquire);
     if g != 0 { return g; }
     let pml4 = alloc_table();
+    // ---- high direct map: PML4[256] = PBASE, 2 MiB huge pages ----
     let pdpt = alloc_table();
-    unsafe {
-        *(pml4 as *mut u64) = pdpt | PTE_PRESENT | PTE_WRITE;
-    }
+    unsafe { *tw(pml4).add(256) = pdpt | PTE_PRESENT | PTE_WRITE; }
     let ram_top = crate::pmm::ram_top();
     let cover = core::cmp::max(ram_top + 0xFFF, 0x4000_0000);
     let gigs = ((cover + 0x3FFF_FFFF) / 0x4000_0000) as usize;
     unsafe {
-        let pdptp = pdpt as *mut u64;
+        let pdptp = tw(pdpt);
         for gi in 0..gigs {
             let pd = alloc_table();
             *pdptp.add(gi) = pd | PTE_PRESENT | PTE_WRITE;
-            let pdp = pd as *mut u64;
+            let pdp = tw(pd);
             let base_gib = (gi as u64) * 0x4000_0000;
             for i in 0..512u64 {
                 let pa = base_gib + i * 0x20_0000;
@@ -97,11 +122,47 @@ fn global_root() -> u64 {
             }
         }
     }
-    map_page_alloc(pml4, 0xfee0_0000, 0xfee0_0000, PTE_PRESENT | PTE_WRITE | PTE_PCD | PTE_GLOBAL);
-    map_page_alloc(pml4, 0xfec0_0000, 0xfec0_0000, PTE_PRESENT | PTE_WRITE | PTE_PCD | PTE_GLOBAL);
+    // LAPIC / IOAPIC MMIO through the direct map.
+    map_page_alloc(pml4, pa_to_va(0xfee0_0000), 0xfee0_0000, PTE_PRESENT | PTE_WRITE | PTE_PCD | PTE_GLOBAL);
+    map_page_alloc(pml4, pa_to_va(0xfec0_0000), 0xfec0_0000, PTE_PRESENT | PTE_WRITE | PTE_PCD | PTE_GLOBAL);
+    // ---- kernel image window: PML4[511] = KBASE, phys 0..1 GiB ----
+    let kpdpt = alloc_table();
+    let kpd = alloc_table();
+    unsafe {
+        *tw(pml4).add(511) = kpdpt | PTE_PRESENT | PTE_WRITE;
+        // KBASE = PML4[511] + PDPT[510] (510 * 1 GiB)
+        *tw(kpdpt).add(510) = kpd | PTE_PRESENT | PTE_WRITE;
+        let pdp = tw(kpd);
+        for i in 0..512u64 {
+            let pa = i * 0x20_0000;
+            *pdp.add(i as usize) = pa | PTE_PRESENT | PTE_WRITE | PTE_HUGE | PTE_GLOBAL;
+        }
+    }
+    // ---- low identity page for the AP trampoline (0x8000..0xa000) ----
+    // Only the kernel root has this; user VSpaces copy the high half only.
+    // APs run on the kernel root while executing the real-mode/32-bit
+    // trampoline at 0x8000 and then jump to the high-half ap_main.
+    for pg in [0x8000u64, 0x9000, 0xa000, 0xb000, 0xc000, 0xd000, 0xe000, 0xf000] {
+        map_page_alloc(pml4, pg, pg, PTE_PRESENT | PTE_WRITE);
+    }
     let _ = GLOBAL_ROOT.compare_exchange(0, pml4, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire);
     GLOBAL_ROOT.load(core::sync::atomic::Ordering::Acquire)
 }
+
+/// Build the kernel VSpace root (high direct map + kernel image window +
+/// trampoline page) and switch CR3 to it. Called once from kmain after PMM
+/// init so the low identity map of the boot page tables disappears.
+pub fn init_kernel_root() -> u64 {
+    let g = global_root();
+    if g != 0 {
+        unsafe { load_cr3(g); }
+        flush_current_tlb();
+    }
+    g
+}
+
+/// Physical address of the shared kernel VSpace root (for tests/diagnostics).
+pub fn kernel_root_pa() -> u64 { global_root() }
 
 /// Initialise a VSpace root page (from an untyped or fresh frame): zero it and
 /// copy the shared kernel PML4[0] entry (seL4 `copyGlobalMappings`).
@@ -109,10 +170,22 @@ pub fn init_vspace_root(base: u64) -> bool {
     if base == 0 || base & 0xfff != 0 { return false; }
     let g = global_root();
     if g == 0 { return false; }
-    // The untyped memory was already zeroed by Untyped_Retype; only install
-    // the shared kernel PML4[0] entry (seL4 copyGlobalMappings).
-    unsafe { *(base as *mut u64) = *(g as *const u64); }
+    // seL4 copyGlobalMappings: copy the high-half kernel PML4 entries
+    // (256..512: direct map, kernel image window). The low half (PML4[0..256])
+    // is left empty so user mappings can use any low address (issue #46).
+    copy_global_mappings(base, g);
     true
+}
+
+/// Copy PML4[256..512] from kernel root `g` into `base` (zeroing the low
+/// half). Shared by init_vspace_root and new_kernel_space.
+fn copy_global_mappings(base: u64, g: u64) {
+    unsafe {
+        let dst = tw(base);
+        let src = tw(g) as *const u64;
+        for i in 0..256usize { *dst.add(i) = 0; }
+        for i in 256..512usize { *dst.add(i) = *src.add(i); }
+    }
 }
 
 /// Install `child_pa` (a PageTable's page) into the parent table at `level`
@@ -127,15 +200,15 @@ pub fn attach_table(pml4: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
     let i2 = PageTable::idx(vaddr, 1);
     unsafe {
         if level == 1 {
-            let e = (pml4 as *mut u64).add(i4);
+            let e = tw(pml4).add(i4);
             if *e & PTE_PRESENT != 0 { return false; }
             *e = child_pa | PTE_PRESENT | PTE_WRITE | PTE_USER;
             if read_cr3() == pml4 { flush_current_tlb(); }
             return true;
         }
-        let e4 = *((pml4 as *const u64).add(i4));
+        let e4 = *((tw(pml4) as *const u64).add(i4));
         if e4 & PTE_PRESENT == 0 || e4 & PTE_HUGE != 0 { return false; }
-        let pdpt = (e4 & !0xfff) as *mut u64;
+        let pdpt = tw(e4 & !0xfff);
         if level == 2 {
             let e = pdpt.add(i3);
             if *e & PTE_PRESENT != 0 { return false; }
@@ -145,7 +218,7 @@ pub fn attach_table(pml4: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
         }
         let e3 = *pdpt.add(i3);
         if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 { return false; }
-        let pd = (e3 & !0xfff) as *mut u64;
+        let pd = tw(e3 & !0xfff);
         if level == 3 {
             let e = pd.add(i2);
             if *e & PTE_PRESENT != 0 { return false; }
@@ -167,13 +240,13 @@ pub fn detach_table(pml4: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
     let i2 = PageTable::idx(vaddr, 1);
     unsafe {
         if level == 1 {
-            let e = (pml4 as *mut u64).add(i4);
+            let e = tw(pml4).add(i4);
             if *e & PTE_PRESENT == 0 || *e & PTE_HUGE != 0 || (*e & !0xfff) != child_pa { return false; }
             *e = 0;
         } else {
-            let e4 = *((pml4 as *const u64).add(i4));
+            let e4 = *((tw(pml4) as *const u64).add(i4));
             if e4 & PTE_PRESENT == 0 || e4 & PTE_HUGE != 0 { return false; }
-            let pdpt = (e4 & !0xfff) as *mut u64;
+            let pdpt = tw(e4 & !0xfff);
             if level == 2 {
                 let e = pdpt.add(i3);
                 if *e & PTE_PRESENT == 0 || *e & PTE_HUGE != 0 || (*e & !0xfff) != child_pa { return false; }
@@ -181,7 +254,7 @@ pub fn detach_table(pml4: u64, level: u64, vaddr: u64, child_pa: u64) -> bool {
             } else {
                 let e3 = *pdpt.add(i3);
                 if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 { return false; }
-                let pd = (e3 & !0xfff) as *mut u64;
+                let pd = tw(e3 & !0xfff);
                 if level == 3 {
                     let e = pd.add(i2);
                     if *e & PTE_PRESENT == 0 || *e & PTE_HUGE != 0 || (*e & !0xfff) != child_pa { return false; }
@@ -205,15 +278,15 @@ pub fn pt_table_at(pml4: u64, level: u64, vaddr: u64) -> Option<u64> {
     let i2 = PageTable::idx(vaddr, 1);
     unsafe {
         if level == 0 { return Some(pml4); }
-        let e4 = *((pml4 as *const u64).add(i4));
+        let e4 = *((tw(pml4) as *const u64).add(i4));
         if e4 & PTE_PRESENT == 0 { return None; }
         let pdpt = e4 & !0xfff;
         if level == 1 { return Some(pdpt); }
-        let e3 = *((pdpt as *const u64).add(i3));
+        let e3 = *((tw(pdpt) as *const u64).add(i3));
         if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 { return None; }
         let pd = e3 & !0xfff;
         if level == 2 { return Some(pd); }
-        let e2 = *((pd as *const u64).add(i2));
+        let e2 = *((tw(pd) as *const u64).add(i2));
         if e2 & PTE_PRESENT == 0 || e2 & PTE_HUGE != 0 { return None; }
         Some(e2 & !0xfff)
     }
@@ -230,14 +303,14 @@ pub fn slot_present_at(pml4: u64, level: u64, vaddr: u64) -> bool {
     let i3 = PageTable::idx(vaddr, 2);
     let i2 = PageTable::idx(vaddr, 1);
     unsafe {
-        let e4 = *((pml4 as *const u64).add(i4));
+        let e4 = *((tw(pml4) as *const u64).add(i4));
         if e4 & PTE_PRESENT == 0 { return false; }
         if level <= 1 { return true; }
-        let pdpt = (e4 & !0xfff) as *const u64;
+        let pdpt = tw(e4 & !0xfff) as *const u64;
         let e3 = *pdpt.add(i3);
         if e3 & PTE_PRESENT == 0 { return false; }
         if level == 2 { return true; }
-        let pd = (e3 & !0xfff) as *const u64;
+        let pd = tw(e3 & !0xfff) as *const u64;
         let e2 = *pd.add(i2);
         e2 & PTE_PRESENT != 0
     }
@@ -248,7 +321,7 @@ pub fn slot_present_at(pml4: u64, level: u64, vaddr: u64) -> bool {
 pub fn new_kernel_space() -> u64 {
     let pml4 = alloc_table();
     let g = global_root();
-    unsafe { *(pml4 as *mut u64) = *(g as *const u64); }
+    copy_global_mappings(pml4, g);
     pml4
 }
 
@@ -261,17 +334,17 @@ pub fn missing_leaf_bits(pml4: u64, vaddr: u64, size: u64) -> Option<u64> {
     let i3 = PageTable::idx(vaddr, 2);
     let i2 = PageTable::idx(vaddr, 1);
     unsafe {
-        let e4 = *((pml4 as *const u64).add(i4));
+        let e4 = *((tw(pml4) as *const u64).add(i4));
         if e4 & PTE_PRESENT == 0 { return Some(39); }
         if size == 0x4000_0000 { return None; }
-        let pdpt = (e4 & !0xfff) as *const u64;
+        let pdpt = tw(e4 & !0xfff) as *const u64;
         let e3 = *pdpt.add(i3);
         if size == 0x20_0000 {
             if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 { return Some(30); }
             return None;
         }
         if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 { return Some(30); }
-        let pd = (e3 & !0xfff) as *const u64;
+        let pd = tw(e3 & !0xfff) as *const u64;
         let e2 = *pd.add(i2);
         if e2 & PTE_PRESENT == 0 || e2 & PTE_HUGE != 0 { return Some(21); }
         None
@@ -286,10 +359,10 @@ pub fn table_parent_missing_bits(pml4: u64, level: u64, vaddr: u64) -> Option<u6
     let _ = PageTable::idx(vaddr, 1);
     unsafe {
         if level <= 1 { return None; }
-        let e4 = *((pml4 as *const u64).add(i4));
+        let e4 = *((tw(pml4) as *const u64).add(i4));
         if e4 & PTE_PRESENT == 0 { return Some(39); }
         if level == 2 { return None; }
-        let pdpt = (e4 & !0xfff) as *const u64;
+        let pdpt = tw(e4 & !0xfff) as *const u64;
         let e3 = *pdpt.add(i3);
         if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 { return Some(30); }
         None
@@ -314,7 +387,7 @@ fn get_or_alloc(table: u64, index: usize, flags: u64) -> u64 {
 
 fn get_or_alloc_lvl(table: u64, index: usize, flags: u64, child_level: u64) -> u64 {
     unsafe {
-        let e = &mut *(table as *mut u64).add(index);
+        let e = &mut *tw(table).add(index);
         if *e & PTE_PRESENT == 0 {
             let next = alloc_table();
             let _ = child_level;
@@ -341,7 +414,7 @@ const PTE_PERM_MASK_HUGE: u64 = 0xfff | PTE_PAT_HUGE | PTE_NX;
 #[inline]
 fn is_huge_leaf(table: u64, index: usize) -> bool {
     unsafe {
-        let e = *((table as *const u64).add(index));
+        let e = *((tw(table) as *const u64).add(index));
         e & PTE_PRESENT != 0 && e & PTE_HUGE != 0
     }
 }
@@ -353,17 +426,17 @@ pub fn probe_mapping(pml4: u64, vaddr: u64) -> Option<u64> {
     let i2 = PageTable::idx(vaddr, 1);
     let i1 = PageTable::idx(vaddr, 0);
     unsafe {
-        let e4 = *((pml4 as *const u64).add(i4));
+        let e4 = *((tw(pml4) as *const u64).add(i4));
         if e4 & PTE_PRESENT == 0 { return None; }
-        let pdpt = (e4 & !0xfff) as *const u64;
+        let pdpt = tw(e4 & !0xfff) as *const u64;
         let e3 = *pdpt.add(i3);
         if e3 & PTE_PRESENT == 0 { return None; }
         if e3 & PTE_HUGE != 0 { return Some((e3 & 0x0000_FFFF_C000_0000) | (vaddr & 0x3ff_ffff)); }
-        let pd = (e3 & !0xfff) as *const u64;
+        let pd = tw(e3 & !0xfff) as *const u64;
         let e2 = *pd.add(i2);
         if e2 & PTE_PRESENT == 0 { return None; }
         if e2 & PTE_HUGE != 0 { return Some((e2 & 0x0000_FFFF_FFE0_0000) | (vaddr & 0x1f_ffff)); }
-        let pt = (e2 & !0xfff) as *const u64;
+        let pt = tw(e2 & !0xfff) as *const u64;
         let e1 = *pt.add(i1);
         if e1 & PTE_PRESENT == 0 { return None; }
         Some(e1 & 0x0000_FFFF_FFFF_F000)
@@ -388,9 +461,9 @@ pub fn unmap_va(pml4: u64, vaddr: u64) -> bool {
     let i2 = PageTable::idx(va, 1);
     let i1 = PageTable::idx(va, 0);
     unsafe {
-        let e4 = *((pml4 as *const u64).add(i4));
+        let e4 = *((tw(pml4) as *const u64).add(i4));
         if e4 & PTE_PRESENT == 0 { return false; }
-        let pdpt = (e4 & !0xfff) as *mut u64;
+        let pdpt = tw(e4 & !0xfff);
         let e3 = *pdpt.add(i3);
         if e3 & PTE_PRESENT == 0 { return false; }
         if e3 & PTE_HUGE != 0 {
@@ -401,7 +474,7 @@ pub fn unmap_va(pml4: u64, vaddr: u64) -> bool {
             }
             return true;
         }
-        let pd = (e3 & !0xfff) as *mut u64;
+        let pd = tw(e3 & !0xfff);
         let e2 = *pd.add(i2);
         if e2 & PTE_PRESENT == 0 { return false; }
         if e2 & PTE_HUGE != 0 {
@@ -412,7 +485,7 @@ pub fn unmap_va(pml4: u64, vaddr: u64) -> bool {
             }
             return true;
         }
-        let pt = (e2 & !0xfff) as *mut u64;
+        let pt = tw(e2 & !0xfff);
         let e1 = *pt.add(i1);
         if e1 & PTE_PRESENT == 0 { return false; }
         *pt.add(i1) = 0;
@@ -432,9 +505,9 @@ pub fn protect_va(pml4: u64, vaddr: u64, flags: u64) -> bool {
     let i2 = PageTable::idx(va, 1);
     let i1 = PageTable::idx(va, 0);
     unsafe {
-        let e4 = *((pml4 as *const u64).add(i4));
+        let e4 = *((tw(pml4) as *const u64).add(i4));
         if e4 & PTE_PRESENT == 0 { return false; }
-        let pdpt = (e4 & !0xfff) as *mut u64;
+        let pdpt = tw(e4 & !0xfff);
         let e3 = *pdpt.add(i3);
         if e3 & PTE_PRESENT == 0 { return false; }
         if e3 & PTE_HUGE != 0 {
@@ -447,7 +520,7 @@ pub fn protect_va(pml4: u64, vaddr: u64, flags: u64) -> bool {
             }
             return true;
         }
-        let pd = (e3 & !0xfff) as *mut u64;
+        let pd = tw(e3 & !0xfff);
         let e2 = *pd.add(i2);
         if e2 & PTE_PRESENT == 0 { return false; }
         if e2 & PTE_HUGE != 0 {
@@ -460,7 +533,7 @@ pub fn protect_va(pml4: u64, vaddr: u64, flags: u64) -> bool {
             }
             return true;
         }
-        let pt = (e2 & !0xfff) as *mut u64;
+        let pt = tw(e2 & !0xfff);
         let e1 = *pt.add(i1);
         if e1 & PTE_PRESENT == 0 { return false; }
         // Keep the frame address + global bit; replace the permission bits.
@@ -481,17 +554,17 @@ pub fn probe_pte(pml4: u64, vaddr: u64) -> Option<u64> {
     let i2 = PageTable::idx(vaddr, 1);
     let i1 = PageTable::idx(vaddr, 0);
     unsafe {
-        let e4 = *((pml4 as *const u64).add(i4));
+        let e4 = *((tw(pml4) as *const u64).add(i4));
         if e4 & PTE_PRESENT == 0 { return None; }
-        let pdpt = (e4 & !0xfff) as *const u64;
+        let pdpt = tw(e4 & !0xfff) as *const u64;
         let e3 = *pdpt.add(i3);
         if e3 & PTE_PRESENT == 0 { return None; }
         if e3 & PTE_HUGE != 0 { return Some(e3); }
-        let pd = (e3 & !0xfff) as *const u64;
+        let pd = tw(e3 & !0xfff) as *const u64;
         let e2 = *pd.add(i2);
         if e2 & PTE_PRESENT == 0 { return None; }
         if e2 & PTE_HUGE != 0 { return Some(e2); }
-        let pt = (e2 & !0xfff) as *const u64;
+        let pt = tw(e2 & !0xfff) as *const u64;
         let e1 = *pt.add(i1);
         if e1 & PTE_PRESENT == 0 { return None; }
         Some(e1)
@@ -501,7 +574,11 @@ pub fn probe_pte(pml4: u64, vaddr: u64) -> Option<u64> {
 /// Identity-map a physical MMIO page into `pml4` at the same address, caching
 /// disabled (PCD) — required for device registers. Uses 4 KiB pages.
 pub fn map_mmio(pml4: u64, paddr: u64) {
-    map_page_alloc(pml4, paddr & !0xfff, paddr & !0xfff, PTE_PRESENT | PTE_WRITE | PTE_PCD);
+    // Kernel MMIO is accessed through the high direct map (PBASE + paddr);
+    // map it there when it is outside the boot RAM direct map.
+    let va = pa_to_va(paddr & !0xfff);
+    if probe_mapping(pml4, va).is_some() { return; }
+    map_page_alloc(pml4, va, paddr & !0xfff, PTE_PRESENT | PTE_WRITE | PTE_PCD | PTE_GLOBAL);
 }
 
 /// Map a device MMIO page in the shared global kernel root (seL4 global
@@ -511,7 +588,12 @@ pub fn map_mmio(pml4: u64, paddr: u64) {
 pub fn map_mmio_global(paddr: u64) {
     let g = global_root();
     if g == 0 { return; }
-    map_page_alloc(g, paddr & !0xfff, paddr & !0xfff,
+    // Already covered by the direct map (identity at PBASE + paddr); nothing
+    // to install unless the physical page lies above the boot RAM direct map.
+    let _ = g;
+    let va = pa_to_va(paddr & !0xfff);
+    if probe_mapping(g, va).is_some() { return; }
+    map_page_alloc(g, va, paddr & !0xfff,
         PTE_PRESENT | PTE_WRITE | PTE_PCD | PTE_GLOBAL);
     // Invalidate any stale non-present entries on the current core (the TLB
     // may have cached a faulting translation for this address).
@@ -564,13 +646,13 @@ pub fn map_identity_range(pml4: u64, from: u64, to: u64) {
         // Walk/create PML4[i4] -> PDPT and PDPT[i3] -> PD (2 MiB granularity: a 1 GiB
         // PDPT entry holds a PD of 512 x 2 MiB leaves; i2 indexes it).
         unsafe {
-            let pml4e = (pml4 as *mut u64).add(i4);
+            let pml4e = tw(pml4).add(i4);
             let pdpt = if *pml4e & PTE_PRESENT == 0 {
                 let t = alloc_table();
                 *pml4e = t | PTE_PRESENT | PTE_WRITE;
                 t
             } else { *pml4e & !0xfff };
-            let pdpte = (pdpt as *mut u64).add(i3);
+            let pdpte = tw(pdpt).add(i3);
             let pd = if *pdpte & PTE_PRESENT == 0 {
                 let t = alloc_table();
                 *pdpte = t | PTE_PRESENT | PTE_WRITE;
@@ -579,7 +661,7 @@ pub fn map_identity_range(pml4: u64, from: u64, to: u64) {
                 // Already a 1 GiB huge leaf covering this range — skip.
                 pa += 0x20_0000; continue;
             } else { *pdpte & !0xfff };
-            let pde = (pd as *mut u64).add(i2);
+            let pde = tw(pd).add(i2);
             if *pde & PTE_PRESENT == 0 {
                 *pde = pa | flags;
             }
@@ -605,10 +687,10 @@ pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -
     let i3 = PageTable::idx(vaddr, 2);
     let i2 = PageTable::idx(vaddr, 1);
     unsafe {
-        let e4 = (pml4 as *mut u64).add(i4);
+        let e4 = tw(pml4).add(i4);
         if *e4 & PTE_PRESENT == 0 || *e4 & PTE_HUGE != 0 { return false; }
         if flags & PTE_USER != 0 { *e4 |= PTE_USER; }
-        let pdpt = (*e4 & !0xfff) as *mut u64;
+        let pdpt = tw(*e4 & !0xfff);
         if size == 0x4000_0000 {
             let e3 = pdpt.add(i3);
             if *e3 & PTE_PRESENT != 0 { return false; }
@@ -623,7 +705,7 @@ pub fn map_page_size(pml4: u64, vaddr: u64, paddr: u64, flags: u64, size: u64) -
         let e3 = pdpt.add(i3);
         if *e3 & PTE_PRESENT == 0 || *e3 & PTE_HUGE != 0 { return false; }
         if flags & PTE_USER != 0 { *e3 |= PTE_USER; }
-        let pd = (*e3 & !0xfff) as *mut u64;
+        let pd = tw(*e3 & !0xfff);
         let e2 = pd.add(i2);
         if *e2 & PTE_PRESENT != 0 { return false; }
         let hf = if flags & PTE_PAT != 0 { (flags & !PTE_PAT) | PTE_PAT_HUGE } else { flags };
@@ -649,11 +731,11 @@ pub fn unmap_frame_sized(pml4: u64, frame: u64, size: u64) -> usize {
         lo < lhi && hi > base
     };
     unsafe {
-        let pml4p = pml4 as *mut u64;
+        let pml4p = tw(pml4);
         for i4 in 0..256usize {
             let e4 = *pml4p.add(i4);
-            if e4 & PTE_PRESENT == 0 || i4 == 0 { continue; }
-            let pdpt = (e4 & !0xfff) as *mut u64;
+            if e4 & PTE_PRESENT == 0 { continue; }
+            let pdpt = tw(e4 & !0xfff);
             for i3 in 0..512usize {
                 let e3 = *pdpt.add(i3);
                 if e3 & PTE_PRESENT == 0 { continue; }
@@ -668,7 +750,7 @@ pub fn unmap_frame_sized(pml4: u64, frame: u64, size: u64) -> usize {
                     }
                     continue;
                 }
-                let pd = (e3 & !0xfff) as *mut u64;
+                let pd = tw(e3 & !0xfff);
                 for i2 in 0..512usize {
                     let e2 = *pd.add(i2);
                     if e2 & PTE_PRESENT == 0 { continue; }
@@ -683,7 +765,7 @@ pub fn unmap_frame_sized(pml4: u64, frame: u64, size: u64) -> usize {
                         }
                         continue;
                     }
-                    let pt = (e2 & !0xfff) as *mut u64;
+                    let pt = tw(e2 & !0xfff);
                     for i1 in 0..512usize {
                         let e1 = *pt.add(i1);
                         if e1 & PTE_PRESENT == 0 { continue; }
@@ -714,34 +796,36 @@ pub fn split_huge(pml4: u64, vaddr: u64) -> bool {
     let i3 = PageTable::idx(vaddr, 2);
     let i2 = PageTable::idx(vaddr, 1);
     unsafe {
-        let e4 = *((pml4 as *const u64).add(i4));
+        let e4 = *((tw(pml4) as *const u64).add(i4));
         if e4 & PTE_PRESENT == 0 { return false; }
-        let pdpt = (e4 & !0xfff) as *mut u64;
+        let pdpt = tw(e4 & !0xfff);
         let e3 = *pdpt.add(i3);
         if e3 & PTE_PRESENT == 0 { return false; }
         if e3 & PTE_HUGE != 0 {
             // 1 GiB -> 512 x 2 MiB leaf PDEs carrying the same permissions.
             let base = e3 & 0x0000_FFFF_C000_0000;
             let flags = e3 & PTE_PERM_MASK;
-            let pd = alloc_table() as *mut u64;
+            let pd_pa = alloc_table();
+            let pd = tw(pd_pa);
             for i in 0..512usize {
                 *pd.add(i) = (base + (i as u64) * 0x20_0000) | flags | PTE_PRESENT | PTE_HUGE;
             }
-            *pdpt.add(i3) = (pd as u64) | PTE_PRESENT | PTE_WRITE | (flags & PTE_USER);
+            *pdpt.add(i3) = pd_pa | PTE_PRESENT | PTE_WRITE | (flags & PTE_USER);
             if read_cr3() == pml4 { flush_current_tlb(); }
             return true;
         }
-        let pd = (e3 & !0xfff) as *mut u64;
+        let pd = tw(e3 & !0xfff);
         let e2 = *pd.add(i2);
         if e2 & PTE_PRESENT == 0 || e2 & PTE_HUGE == 0 { return false; }
         // 2 MiB -> 512 x 4 KiB leaf PTEs carrying the same permissions.
         let base = e2 & 0x0000_FFFF_FFE0_0000;
         let flags = e2 & PTE_PERM_MASK;
-        let pt = alloc_table() as *mut u64;
+        let pt_pa = alloc_table();
+        let pt = tw(pt_pa);
         for i in 0..512usize {
             *pt.add(i) = (base + (i as u64) * PAGE) | flags | PTE_PRESENT;
         }
-        *pd.add(i2) = (pt as u64) | PTE_PRESENT | PTE_WRITE | (flags & PTE_USER);
+        *pd.add(i2) = pt_pa | PTE_PRESENT | PTE_WRITE | (flags & PTE_USER);
         if read_cr3() == pml4 { flush_current_tlb(); }
         true
     }
@@ -764,17 +848,17 @@ pub fn probe_mapped_size(pml4: u64, vaddr: u64) -> u64 {
     let i2 = PageTable::idx(vaddr, 1);
     let i1 = PageTable::idx(vaddr, 0);
     unsafe {
-        let e4 = *((pml4 as *const u64).add(i4));
+        let e4 = *((tw(pml4) as *const u64).add(i4));
         if e4 & PTE_PRESENT == 0 { return 0; }
-        let pdpt = (e4 & !0xfff) as *const u64;
+        let pdpt = tw(e4 & !0xfff) as *const u64;
         let e3 = *pdpt.add(i3);
         if e3 & PTE_PRESENT == 0 { return 0; }
         if e3 & PTE_HUGE != 0 { return 0x4000_0000; }
-        let pd = (e3 & !0xfff) as *const u64;
+        let pd = tw(e3 & !0xfff) as *const u64;
         let e2 = *pd.add(i2);
         if e2 & PTE_PRESENT == 0 { return 0; }
         if e2 & PTE_HUGE != 0 { return 0x20_0000; }
-        let pt = (e2 & !0xfff) as *const u64;
+        let pt = tw(e2 & !0xfff) as *const u64;
         let e1 = *pt.add(i1);
         if e1 & PTE_PRESENT == 0 { return 0; }
         PAGE
@@ -790,18 +874,18 @@ pub fn map_page(pml4: u64, vaddr: u64, paddr: u64, flags: u64) -> bool {
     let i2 = PageTable::idx(vaddr, 1);
     let i1 = PageTable::idx(vaddr, 0);
     unsafe {
-        let e4 = (pml4 as *mut u64).add(i4);
+        let e4 = tw(pml4).add(i4);
         if *e4 & PTE_PRESENT == 0 || *e4 & PTE_HUGE != 0 { return false; }
         if flags & PTE_USER != 0 { *e4 |= PTE_USER; }
-        let pdpt = (*e4 & !0xfff) as *mut u64;
+        let pdpt = tw(*e4 & !0xfff);
         let e3 = pdpt.add(i3);
         if *e3 & PTE_PRESENT == 0 || *e3 & PTE_HUGE != 0 { return false; }
         if flags & PTE_USER != 0 { *e3 |= PTE_USER; }
-        let pd = (*e3 & !0xfff) as *mut u64;
+        let pd = tw(*e3 & !0xfff);
         let e2 = pd.add(i2);
         if *e2 & PTE_PRESENT == 0 || *e2 & PTE_HUGE != 0 { return false; }
         if flags & PTE_USER != 0 { *e2 |= PTE_USER; }
-        let pt = (*e2 & !0xfff) as *mut u64;
+        let pt = tw(*e2 & !0xfff);
         let e1 = pt.add(i1);
         *e1 = (paddr & !0xfff) | flags | PTE_PRESENT;
         if read_cr3() == pml4 {
@@ -825,7 +909,7 @@ pub fn map_page_alloc(pml4: u64, vaddr: u64, paddr: u64, flags: u64) {
     if is_huge_leaf(pd, i2) { return; }
     let pt = get_or_alloc_lvl(pd, i2, flags, 3);
     unsafe {
-        let e = (pt as *mut u64).add(i1);
+        let e = tw(pt).add(i1);
         *e = (paddr & !0xfff) | flags | PTE_PRESENT;
         if read_cr3() == pml4 {
             core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack));
@@ -886,13 +970,13 @@ pub fn unmap_frame(pml4: u64, frame: u64) -> usize {
     let want = frame & !0xfff;
     let mut cleared = 0;
     unsafe {
-        let pml4p = pml4 as *mut u64;
+        let pml4p = tw(pml4);
         for i4 in 0..256usize {
             let e4 = *pml4p.add(i4);
-            if e4 & PTE_PRESENT == 0 || i4 == 0 {
+            if e4 & PTE_PRESENT == 0 {
                 continue;
             }
-            let pdpt = (e4 & !0xfff) as *mut u64;
+            let pdpt = tw(e4 & !0xfff);
             for i3 in 0..512usize {
                 let e3 = *pdpt.add(i3);
                 if e3 & PTE_PRESENT == 0 {
@@ -911,7 +995,7 @@ pub fn unmap_frame(pml4: u64, frame: u64) -> usize {
                     }
                     continue;
                 }
-                let pd = (e3 & !0xfff) as *mut u64;
+                let pd = tw(e3 & !0xfff);
                 for i2 in 0..512usize {
                     let e2 = *pd.add(i2);
                     if e2 & PTE_PRESENT == 0 {
@@ -930,7 +1014,7 @@ pub fn unmap_frame(pml4: u64, frame: u64) -> usize {
                         }
                         continue;
                     }
-                    let pt = (e2 & !0xfff) as *mut u64;
+                    let pt = tw(e2 & !0xfff);
                     for i1 in 0..512usize {
                         let e1 = *pt.add(i1);
                         if e1 & PTE_PRESENT == 0 {
@@ -1027,7 +1111,7 @@ pub fn free_user_space(pml4: u64) {
     // PageTable registry) when there are no user mappings at all. seL4
     // deleteASID on an unused VSpace is likewise O(1).
     unsafe {
-        let pml4p = pml4 as *const u64;
+        let pml4p = tw(pml4) as *const u64;
         let mut empty = true;
         for i4 in 1..256usize {
             if *pml4p.add(i4) & PTE_PRESENT != 0 { empty = false; break; }
@@ -1046,34 +1130,34 @@ pub fn free_user_space(pml4: u64) {
     // capabilities (untyped memory) and are NEVER released here.
     let untyped_pt = crate::object::UntypedPageIndex::build();
     unsafe {
-        let pml4p = pml4 as *mut u64;
+        let pml4p = tw(pml4);
         for i4 in 1..256usize {
             let e4 = *pml4p.add(i4);
             if e4 & PTE_PRESENT == 0 { continue; }
-            let pdpt = (e4 & !0xfff) as *mut u64;
+            let pdpt = tw(e4 & !0xfff);
             for i3 in 0..512usize {
                 let e3 = *pdpt.add(i3);
                 if e3 & PTE_PRESENT == 0 { continue; }
                 if e3 & PTE_HUGE != 0 { continue; }
-                let pd = (e3 & !0xfff) as *mut u64;
+                let pd = tw(e3 & !0xfff);
                 for i2 in 0..512usize {
                     let e2 = *pd.add(i2);
                     if e2 & PTE_PRESENT == 0 { continue; }
                     if e2 & PTE_HUGE != 0 { continue; }
-                    let pt = (e2 & !0xfff) as *mut u64;
-                    let pa = pt as u64;
+                    let pt = tw(e2 & !0xfff);
+                    let pa = va_to_pa(pt as u64);
                     if !untyped_pt.contains(pa) && !pmm::in_boot_untyped(pa) {
                         crate::object::forget_pagetable_page(pa);
                         pmm::free_meta_or_frame(pa);
                     }
                 }
-                let pa = pd as u64;
+                let pa = va_to_pa(pd as u64);
                 if !untyped_pt.contains(pa) && !pmm::in_boot_untyped(pa) {
                     crate::object::forget_pagetable_page(pa);
                     pmm::free_meta_or_frame(pa);
                 }
             }
-            let pa = pdpt as u64;
+            let pa = va_to_pa(pdpt as u64);
             if !untyped_pt.contains(pa) && !pmm::in_boot_untyped(pa) {
                 crate::object::forget_pagetable_page(pa);
                 pmm::free_meta_or_frame(pa);

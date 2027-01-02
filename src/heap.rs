@@ -129,8 +129,9 @@ unsafe impl GlobalAlloc for KernelHeap {
         match pmm::alloc_contiguous(frames) {
             Some(b) => {
                 let total = frames * pmm::FRAME_SIZE;
-                let payload = ((b as usize + HEADER + align - 1) & !(align - 1)) as usize;
-                *((payload - HEADER) as *mut usize) = b as usize;
+                let va = crate::arch::pa_to_va(b) as usize;
+                let payload = ((va + HEADER + align - 1) & !(align - 1)) as usize;
+                *((payload - HEADER) as *mut usize) = va;
                 *((payload - HEADER + 8) as *mut usize) = total;
                 HEAP_LOCK.unlock(_if_was);
                 payload as *mut u8
@@ -157,8 +158,9 @@ unsafe impl GlobalAlloc for KernelHeap {
         if c >= NCLASSES {
             // Large dedicated block: free its frames back to the PMM.
             let frames = sz / pmm::FRAME_SIZE;
+            let pa = crate::arch::va_to_pa(blk as u64);
             for k in 0..frames {
-                pmm::free_frame(blk as u64 + (k * pmm::FRAME_SIZE) as u64);
+                pmm::free_frame(pa + (k * pmm::FRAME_SIZE) as u64);
             }
             return;
         }
@@ -184,8 +186,9 @@ unsafe fn grow(want: usize) -> bool {
         if let Some(b) = pmm::alloc_contiguous(frames) {
             unsafe {
                 let st = &mut *STATE.get();
-                st.cur = b as usize;
-                st.end = b as usize + frames * pmm::FRAME_SIZE;
+                let va = crate::arch::pa_to_va(b) as usize;
+                st.cur = va;
+                st.end = va + frames * pmm::FRAME_SIZE;
             }
             return true;
         }

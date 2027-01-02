@@ -78,11 +78,11 @@ static UNIT_COUNT: SyncCell<usize> = SyncCell::new(0);
 
 #[inline]
 fn rd32(base: u64, off: u64) -> u32 {
-    unsafe { core::ptr::read_volatile((base + off) as *const u32) }
+    unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(base) + off) as *const u32) }
 }
 #[inline]
 fn wr32(base: u64, off: u64, v: u32) {
-    unsafe { core::ptr::write_volatile((base + off) as *mut u32, v) };
+    unsafe { core::ptr::write_volatile((crate::arch::pa_to_va(base) + off) as *mut u32, v) };
 }
 
 /// The global VT-d root table physical address (0 before `create()`).
@@ -93,7 +93,7 @@ fn ensure_root_table() -> u64 {
     if r != 0 { return r; }
     let f = match pmm::alloc_frame() { Some(f) => f, None => return 0 };
     unsafe {
-        core::ptr::write_bytes(f as *mut u8, 0, pmm::FRAME_SIZE);
+        core::ptr::write_bytes(crate::arch::pa_to_va(f) as *mut u8, 0, pmm::FRAME_SIZE);
         *ROOT_TABLE.get() = f;
     }
     f
@@ -118,10 +118,10 @@ fn ctx_table_for_bus(bus: usize, create_if_missing: bool) -> u64 {
     if rt == 0 { return 0; }
     let ct = match pmm::alloc_frame() { Some(f) => f, None => return 0 };
     unsafe {
-        core::ptr::write_bytes(ct as *mut u8, 0, pmm::FRAME_SIZE);
+        core::ptr::write_bytes(crate::arch::pa_to_va(ct) as *mut u8, 0, pmm::FRAME_SIZE);
         (*CTX_TABLES.get())[bus] = ct;
         // vtd_rte: present bit 0, ctp bits 63:12.
-        core::ptr::write_volatile((rt as *mut u64).add(bus), (ct & ADDR_MASK) | 1);
+        core::ptr::write_volatile((crate::arch::pa_to_va(rt) as *mut u64).add(bus), (ct & ADDR_MASK) | 1);
     }
     ct
 }
@@ -134,12 +134,12 @@ fn cte_read(rid: u16) -> Option<(u64, u64)> {
     let devfn = (rid & 0xff) as usize;
     let rt = root_table();
     if rt == 0 { return None; }
-    let re = unsafe { core::ptr::read_volatile((rt as *const u64).add(bus)) };
+    let re = unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(rt) as *const u64).add(bus)) };
     if re & 1 == 0 { return None; }
     let ct = re & ADDR_MASK;
     if ct == 0 { return None; }
     unsafe {
-        let p = (ct as *const u64).add(devfn * 2);
+        let p = (crate::arch::pa_to_va(ct) as *const u64).add(devfn * 2);
         Some((core::ptr::read_volatile(p), core::ptr::read_volatile(p.add(1))))
     }
 }
@@ -151,7 +151,7 @@ fn cte_write(rid: u16, lo: u64, hi: u64) -> bool {
     let ct = ctx_table_for_bus(bus, true);
     if ct == 0 { return false; }
     unsafe {
-        let p = (ct as *mut u64).add(devfn * 2);
+        let p = (crate::arch::pa_to_va(ct) as *mut u64).add(devfn * 2);
         core::ptr::write_volatile(p, lo);
         core::ptr::write_volatile(p.add(1), hi);
     }
@@ -202,7 +202,7 @@ fn lookup_resolve(tbl: u64, translation: u64, levels_to_resolve: u32, levels_rem
         let shift = INDEX_BITS * (LEVELS - 1 - (levels_to_resolve - remaining));
         let idx = ((translation >> shift) & 0x1ff) as usize;
         let slot = tbl + (idx as u64) * 8;
-        let e = unsafe { core::ptr::read_volatile(slot as *const u64) };
+        let e = unsafe { core::ptr::read_volatile(crate::arch::pa_to_va(slot) as *const u64) };
         if !pte_is_table(e) || remaining == 0 {
             return Some((slot, remaining));
         }
@@ -289,9 +289,9 @@ pub fn map_iopt(rid: u16, domain_id: u16, ioaddr: u64, table_pa: u64) -> Result<
         None => return Err(SE_FAILED_LOOKUP),
     };
     let _ = hi;
-    let cur = unsafe { core::ptr::read_volatile(slot as *const u64) };
+    let cur = unsafe { core::ptr::read_volatile(crate::arch::pa_to_va(slot) as *const u64) };
     if pte_addr(cur) != 0 { return Err(SE_DELETE_FIRST); }
-    unsafe { core::ptr::write_volatile(slot as *mut u64, pte_new(table_pa, true, true)); }
+    unsafe { core::ptr::write_volatile(crate::arch::pa_to_va(slot) as *mut u64, pte_new(table_pa, true, true)); }
     invalidate_context_cache();
     invalidate_iotlb();
     Ok((LEVELS - remaining) as u8)
@@ -311,9 +311,9 @@ pub fn map_iopage(rid: u16, ioaddr: u64, hpa: u64, write: bool, read: bool) -> R
         None => return Err(SE_FAILED_LOOKUP),
     };
     if remaining != 0 { return Err(SE_FAILED_LOOKUP); }
-    let cur = unsafe { core::ptr::read_volatile(slot as *const u64) };
+    let cur = unsafe { core::ptr::read_volatile(crate::arch::pa_to_va(slot) as *const u64) };
     if pte_addr(cur) != 0 { return Err(SE_DELETE_FIRST); }
-    unsafe { core::ptr::write_volatile(slot as *mut u64, pte_new(hpa, write, read)); }
+    unsafe { core::ptr::write_volatile(crate::arch::pa_to_va(slot) as *mut u64, pte_new(hpa, write, read)); }
     invalidate_iotlb();
     Ok(())
 }
@@ -326,9 +326,9 @@ pub fn unmap_iopage(rid: u16, ioaddr: u64, frame_pa: u64) {
     let asr = cte_asr(lo);
     if let Some((slot, remaining)) = lookup_iopt(asr, ioaddr) {
         if remaining != 0 { return; }
-        let e = unsafe { core::ptr::read_volatile(slot as *const u64) };
+        let e = unsafe { core::ptr::read_volatile(crate::arch::pa_to_va(slot) as *const u64) };
         if pte_addr(e) == 0 || pte_addr(e) != (frame_pa & ADDR_MASK) { return; }
-        unsafe { core::ptr::write_volatile(slot as *mut u64, 0); }
+        unsafe { core::ptr::write_volatile(crate::arch::pa_to_va(slot) as *mut u64, 0); }
         invalidate_iotlb();
     }
 }
@@ -350,9 +350,9 @@ pub fn delete_iopt(rid: u16, ioaddr: u64, level: u8, table_pa: u64) {
     let lv = level as u32;
     if lv >= LEVELS { return; }
     if let Some((slot, _rem)) = lookup_resolve(asr, ioaddr >> 12, lv - 1, lv - 1) {
-        let e = unsafe { core::ptr::read_volatile(slot as *const u64) };
+        let e = unsafe { core::ptr::read_volatile(crate::arch::pa_to_va(slot) as *const u64) };
         if pte_addr(e) == 0 || pte_addr(e) != (table_pa & ADDR_MASK) { return; }
-        unsafe { core::ptr::write_volatile(slot as *mut u64, 0); }
+        unsafe { core::ptr::write_volatile(crate::arch::pa_to_va(slot) as *mut u64, 0); }
         invalidate_iotlb();
     }
 }
@@ -514,7 +514,7 @@ pub fn translate_for_rid(rid: u16, iova: u64) -> Option<u64> {
     if !cte_present(lo) { return None; }
     let (slot, remaining) = lookup_iopt(cte_asr(lo), iova)?;
     if remaining != 0 { return None; }
-    let e = unsafe { core::ptr::read_volatile(slot as *const u64) };
+    let e = unsafe { core::ptr::read_volatile(crate::arch::pa_to_va(slot) as *const u64) };
     if pte_addr(e) == 0 { return None; }
     Some(pte_addr(e) | (iova & 0xfff))
 }

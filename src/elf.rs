@@ -173,7 +173,8 @@ pub fn load_into(bytes: &[u8], phys_dst: u64) -> Result<(u64, u64, u64, usize), 
     let hdr: ElfHeader = unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const ElfHeader) };
     let ph_size = core::mem::size_of::<ProgramHeader>();
     let span = (end - base) as usize;
-    unsafe { core::ptr::write_bytes(phys_dst as *mut u8, 0, span) };
+    let dst_va = crate::arch::pa_to_va(phys_dst);
+    unsafe { core::ptr::write_bytes(dst_va as *mut u8, 0, span) };
     let mut done = 0;
     for i in 0..hdr.e_phnum as usize {
         let ph: ProgramHeader = unsafe {
@@ -187,7 +188,7 @@ pub fn load_into(bytes: &[u8], phys_dst: u64) -> Result<(u64, u64, u64, usize), 
         if src_off + n > bytes.len() {
             return Err(ElfError::BadSegment);
         }
-        let dst = (phys_dst as usize + (ph.p_vaddr - base) as usize) as *mut u8;
+        let dst = (dst_va as usize + (ph.p_vaddr - base) as usize) as *mut u8;
         unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr().add(src_off), dst, n) };
         done += 1;
     }

@@ -99,6 +99,33 @@ use crate::arch::riscv64::Riscv64 as Impl;
 // ---- free-function forwarders so the core can call crate::arch::map_page(..) ----
 // (Delegating to Impl avoids naming the concrete arch at every call site.)
 
+/// Physical <-> kernel virtual direct-map conversion (issue #46): physical
+/// memory is direct-mapped at the arch's direct-map base (x86_64 PBASE;
+/// identity on aarch64/riscv64 for now).
+#[inline]
+pub fn pa_to_va(pa: u64) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    { crate::arch::x86_64::paging::pa_to_va(pa) }
+    #[cfg(not(target_arch = "x86_64"))]
+    { pa }
+}
+#[inline]
+pub fn va_to_pa(va: u64) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    { crate::arch::x86_64::paging::va_to_pa(va) }
+    #[cfg(not(target_arch = "x86_64"))]
+    { va }
+}
+/// Physical address of a kernel-image symbol (x86_64 links the image in its
+/// own high window KBASE; other arches are identity-linked).
+#[inline]
+pub fn kimg_pa(va: u64) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    { crate::arch::x86_64::paging::kimg_pa(va) }
+    #[cfg(not(target_arch = "x86_64"))]
+    { va }
+}
+
 #[inline]
 pub fn counter() -> u64 { Impl::counter() }
 #[inline]

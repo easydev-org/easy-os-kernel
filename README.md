@@ -10,7 +10,7 @@ The kernel's authority model is capabilities, not uid/root/paths.
 
 | Milestone | What | State |
 |---|---|---|
-| **M0** | PVH boot stub → long mode → identity map (1 GiB, 2 MiB pages) → COM1 serial | ✅ prints `RUST-MK-OK` |
+| **M0** | PVH boot stub → long mode → high-half kernel (direct map at PBASE, image at KBASE, issue #46) → COM1 serial | ✅ prints `RUST-MK-OK` |
 | **M1** | Capability table (mint / derive / revoke) + endpoint message IPC | ✅ 6/6 PASS |
 | **M2a** | PVH `hvm_start_info` memory-map parsing | ✅ reports RAM regions |
 | **M2b** | Physical frame allocator (bitmap) + kernel heap (`GlobalAlloc`) | ✅ alloc/contig/heap PASS |
@@ -59,7 +59,7 @@ src/heap.rs   Bump allocator over contiguous PMM frames (GlobalAlloc).
 src/elf.rs    Minimal static ELF64 loader (non-PIE, rejects PT_INTERP/DYNAMIC).
 src/gdt.rs    GDT (kernel/user code+data, TSS) for ring-3 transitions.
 src/idt.rs    IDT + trap dispatch (#PF, #GP, #DF) + syscall gate (DPL=3).
-src/paging.rs Per-process page tables; identity-map low 1 GiB, map user image.
+src/paging.rs Per-process page tables; high-half kernel direct map (PBASE) + image window (KBASE), user VSpace low half private (issue #46).
 src/user.rs   Build user address space + `enter_user_iretq` primitive.
 src/sched/     Preemptive/cooperative scheduler, per-task kernel stacks +
               context switch, blocking rendezvous IPC with capability transfer.
@@ -142,17 +142,29 @@ by adding methods or writing ring-3 servers, not by growing the syscall table.
     device and reads its MAC via the same Device-cap/DMA path. The kernel has
     **zero virtio code** (`virtio.rs` deleted).
 
-- **Boot:** QEMU's PVH loader hands us `hvm_start_info` in `%ebx`; the stub stashes
-  it, builds a 1 GiB identity map with 2 MiB pages, enters long mode, and passes
-  the pointer to `kmain`. No GRUB, no multiboot parser needed.
+- **Boot:** QEMU's PVH loader hands us `hvm_start_info` in `%ebx`; the stub (`.boot`
+  at physical 0x100000) stashes it, builds a 1 GiB map with 2 MiB pages that
+  covers the low identity (transition only), the direct map at `PBASE =
+  0xffff800000000000` (PML4[256]) and the kernel image window at `KBASE =
+  0xffffffff80000000` (PML4[511]), enters long mode, jumps to the high-half
+  entry and passes the pointer to `kmain`. After PMM init `kmain` switches to the
+  high-half kernel root (direct map + image window + the 0x8000 AP trampoline
+  page); the low identity map is gone. No GRUB, no multiboot parser needed.
+- **Address space (issue #46, seL4-style):** the kernel is linked at `KBASE` and
+  accesses physical memory through the direct map (`pa_to_va(pa) = PBASE + pa`).
+  Every new VSpace copies only the high-half kernel PML4 entries
+  (`copyGlobalMappings`, PML4[256..512]); the low half (PML4[0..256]) is private
+  to the user, so non-PIE `ET_EXEC` binaries at 0x400000 / 0x401000 load and map
+  normally.
 - **Memory:** a bitmap PMM (4 KiB frames, up to 4 GiB) over the RAM regions from
   the PVH memmap; a bump heap grows from contiguous PMM runs.
 - **Static ELF, no ld.so by design:** the loader rejects `PT_INTERP`/`PT_DYNAMIC`
   outright. Non-PIE images load at their link-time addresses.
 - **Ring-3 isolation:** a GDT with user code/data (DPL=3) + a TSS (rsp0 for
   kernel-stack-on-interrupt) and an IST1 for #PF/#DF; per-process page tables put
-  the kernel identity map (supervisor) in PML4[0] and the user image (U/S=1) in
-  PML4[1] (512 GiB). `int 0x80` is a DPL=3 gate.
+  the kernel direct map / image window (supervisor) in the high half
+  (PML4[256..512]) and the user image (U/S=1) anywhere in the low half.
+  `int 0x80` is a DPL=3 gate.
 - **Scheduler + IPC (M4, seL4 per-CPU kernel stack model):** one static kernel
   stack per CPU (not per task). Trap entry switches to the CPU stack, saves the
   interrupted user register/FPU context into the TCB (`Task`), runs the

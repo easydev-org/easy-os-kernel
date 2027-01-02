@@ -24,11 +24,11 @@ fn acpi_mapped(a: u64) -> bool {
     (a >= 0x100000 || (a >= 0xe0000 && a < 0x100000)) && a < top
 }
 #[inline]
-fn rd8(a: u64) -> u8 { if !acpi_mapped(a) { return 0; } unsafe { core::ptr::read_unaligned(a as *const u8) } }
+fn rd8(a: u64) -> u8 { if !acpi_mapped(a) { return 0; } unsafe { core::ptr::read_unaligned(crate::arch::pa_to_va(a) as *const u8) } }
 #[inline]
-fn rd16(a: u64) -> u16 { if !acpi_mapped(a) || !acpi_mapped(a + 1) { return 0; } unsafe { core::ptr::read_unaligned(a as *const u16) } }
+fn rd16(a: u64) -> u16 { if !acpi_mapped(a) || !acpi_mapped(a + 1) { return 0; } unsafe { core::ptr::read_unaligned(crate::arch::pa_to_va(a) as *const u16) } }
 #[inline]
-fn rd32(a: u64) -> u32 { if !acpi_mapped(a) || !acpi_mapped(a + 3) { return 0; } unsafe { core::ptr::read_unaligned(a as *const u32) } }
+fn rd32(a: u64) -> u32 { if !acpi_mapped(a) || !acpi_mapped(a + 3) { return 0; } unsafe { core::ptr::read_unaligned(crate::arch::pa_to_va(a) as *const u32) } }
 
 pub const MAX_CPUS: usize = 8;
 
@@ -102,9 +102,9 @@ pub fn probe_topology(rsdp: u64) -> bool {
 /// Must run before `pmm::init`.
 pub fn reserve_tables(rsdp: u64) {
     if rsdp == 0 { return; }
-    let raw8 = |a: u64| -> u8 { unsafe { core::ptr::read_unaligned(a as *const u8) } };
-    let raw32 = |a: u64| -> u32 { unsafe { core::ptr::read_unaligned(a as *const u32) } };
-    let raw64 = |a: u64| -> u64 { unsafe { core::ptr::read_unaligned(a as *const u64) } };
+    let raw8 = |a: u64| -> u8 { unsafe { core::ptr::read_unaligned(crate::arch::pa_to_va(a) as *const u8) } };
+    let raw32 = |a: u64| -> u32 { unsafe { core::ptr::read_unaligned(crate::arch::pa_to_va(a) as *const u32) } };
+    let raw64 = |a: u64| -> u64 { unsafe { core::ptr::read_unaligned(crate::arch::pa_to_va(a) as *const u64) } };
     if raw8(rsdp) != b'R' || raw8(rsdp + 1) != b'S' || raw8(rsdp + 2) != b'D' || raw8(rsdp + 3) != b' ' { return; }
     let rev = raw8(rsdp + 15);
     let root = if rev >= 2 { raw64(rsdp + 24) } else { raw32(rsdp + 16) as u64 };

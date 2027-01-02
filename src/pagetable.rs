@@ -55,12 +55,12 @@ pub fn slot_index(level: u64, vaddr: u64) -> Option<usize> {
 
 /// Read the raw 64-bit entry at `(table_pa, slot)`.
 pub fn read_entry(table_pa: u64, slot: usize) -> u64 {
-    unsafe { core::ptr::read_volatile((table_pa as *const u64).add(slot)) }
+    unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(table_pa) as *const u64).add(slot)) }
 }
 
 /// Write the raw 64-bit entry at `(table_pa, slot)`.
 pub fn write_entry(table_pa: u64, slot: usize, val: u64) {
-    unsafe { core::ptr::write_volatile((table_pa as *mut u64).add(slot), val) }
+    unsafe { core::ptr::write_volatile((crate::arch::pa_to_va(table_pa) as *mut u64).add(slot), val) }
 }
 
 /// Build a non-leaf entry pointing at `child_pa` (present|write, no user bit
@@ -82,6 +82,6 @@ pub fn leaf_entry(page_pa: u64, perms: u64) -> u64 {
 /// Allocate a zeroed table frame for a PageTable object.
 pub fn alloc_table_frame() -> Option<u64> {
     let f = pmm::alloc_meta_frame().or_else(pmm::alloc_frame)?;
-    unsafe { core::ptr::write_bytes(f as *mut u8, 0, pmm::FRAME_SIZE) };
+    unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(f) as *mut u8, 0, pmm::FRAME_SIZE) };
     Some(f)
 }

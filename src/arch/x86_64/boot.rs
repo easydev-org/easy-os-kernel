@@ -40,7 +40,7 @@ pub fn rsdp_addr(start_info: u64) -> u64 {
     if start_info == 0 {
         return 0;
     }
-    let si = unsafe { &*(start_info as *const HvmStartInfo) };
+    let si = unsafe { &*(crate::arch::pa_to_va(start_info) as *const HvmStartInfo) };
     if si.magic != PVH_MAGIC {
         return 0;
     }
@@ -53,13 +53,13 @@ pub fn for_each_ram<F: FnMut(u64, u64)>(start_info: u64, mut f: F) -> usize {
     if start_info == 0 {
         return 0;
     }
-    let si = unsafe { &*(start_info as *const HvmStartInfo) };
+    let si = unsafe { &*(crate::arch::pa_to_va(start_info) as *const HvmStartInfo) };
     if si.magic != PVH_MAGIC || si.memmap_paddr == 0 {
         return 0;
     }
     let entries = unsafe {
         core::slice::from_raw_parts(
-            si.memmap_paddr as *const MemMapEntry,
+            crate::arch::pa_to_va(si.memmap_paddr) as *const MemMapEntry,
             si.memmap_entries as usize,
         )
     };
@@ -77,11 +77,11 @@ pub fn for_each_ram<F: FnMut(u64, u64)>(start_info: u64, mut f: F) -> usize {
 /// `f(addr, size, ty)` with the multiboot memory type (1 = RAM).
 pub fn for_each_mmap<F: FnMut(u64, u64, u32)>(start_info: u64, mut f: F) -> usize {
     if start_info == 0 { return 0; }
-    let si = unsafe { &*(start_info as *const HvmStartInfo) };
+    let si = unsafe { &*(crate::arch::pa_to_va(start_info) as *const HvmStartInfo) };
     if si.magic != PVH_MAGIC || si.memmap_paddr == 0 { return 0; }
     let entries = unsafe {
         core::slice::from_raw_parts(
-            si.memmap_paddr as *const MemMapEntry,
+            crate::arch::pa_to_va(si.memmap_paddr) as *const MemMapEntry,
             si.memmap_entries as usize,
         )
     };
@@ -109,10 +109,10 @@ pub fn dtb(_start_info: u64) -> Option<&'static [u8]> {
 /// Boot cmdline from the PVH `hvm_start_info.cmdline_paddr` (empty if absent).
 pub fn cmdline(start_info: u64) -> &'static [u8] {
     if start_info == 0 { return &[]; }
-    let si = unsafe { &*(start_info as *const HvmStartInfo) };
+    let si = unsafe { &*(crate::arch::pa_to_va(start_info) as *const HvmStartInfo) };
     if si.magic != PVH_MAGIC || si.cmdline_paddr == 0 { return &[]; }
     unsafe {
-        let p = si.cmdline_paddr as *const u8;
+        let p = crate::arch::pa_to_va(si.cmdline_paddr) as *const u8;
         let mut n = 0usize;
         while n < 4096 && *p.add(n) != 0 { n += 1; }
         core::slice::from_raw_parts(p, n)
@@ -123,11 +123,11 @@ pub fn module(start_info: u64, i: usize) -> Option<(u64, u64)> {
     if start_info == 0 {
         return None;
     }
-    let si = unsafe { &*(start_info as *const HvmStartInfo) };
+    let si = unsafe { &*(crate::arch::pa_to_va(start_info) as *const HvmStartInfo) };
     if si.magic != PVH_MAGIC || si.modlist_paddr == 0 || i >= si.nr_modules as usize {
         return None;
     }
-    let e = (si.modlist_paddr as usize + i * 24) as *const u64;
+    let e = (crate::arch::pa_to_va(si.modlist_paddr) as usize + i * 24) as *const u64;
     let paddr = unsafe { core::ptr::read_volatile(e) };
     let size = unsafe { core::ptr::read_volatile(e.add(1)) };
     if paddr == 0 || size == 0 {

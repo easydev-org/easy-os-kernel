@@ -3529,7 +3529,7 @@ fn x86_table_invoke(
                 let vaddr = cap.mapped_vaddr();
                 let _ = object::vspace_detach_table(mapped_vs_id(cap), level, vaddr, table_pa);
                 // seL4 clearMemory: zero the detached table page.
-                unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
+                unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(table_pa) as *mut u8, 0, crate::arch::page_size() as usize) };
                 if let Some(root) = object::vspace_root(mapped_vs_id(cap)) { object::note_vspace_mutation(root); }
             }
             let mut nc = cap;
@@ -3617,7 +3617,7 @@ fn decode_pagetable_invocation(
                     let vaddr = cap.mapped_vaddr();
                     if let Some(root) = object::vspace_root(mapped_vs_id(cap)) {
                         let _ = crate::arch::aarch64::paging::detach_table_auto(root, vaddr, table_pa);
-                        unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
+                        unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(table_pa) as *mut u8, 0, crate::arch::page_size() as usize) };
                         object::note_vspace_mutation(root);
                     }
                     }
@@ -3676,7 +3676,7 @@ fn decode_pagetable_invocation(
                     let vaddr = cap.mapped_vaddr();
                     if let Some(root) = object::vspace_root(mapped_vs_id(cap)) {
                         let _ = crate::arch::riscv64::paging::detach_table_auto(root, vaddr, table_pa);
-                        unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
+                        unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(table_pa) as *mut u8, 0, crate::arch::page_size() as usize) };
                         object::note_vspace_mutation(root);
                     }
                     }
@@ -3742,7 +3742,7 @@ fn decode_pagetable_invocation(
                 let _ = object::vspace_detach_table(mapped_vs_id(cap), level, vaddr, table_pa);
                 // seL4 clearMemory: zero the detached table page so stale
                 // entries cannot resurface.
-                unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, crate::arch::page_size() as usize) };
+                unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(table_pa) as *mut u8, 0, crate::arch::page_size() as usize) };
                 if let Some(root) = object::vspace_root(mapped_vs_id(cap)) { object::note_vspace_mutation(root); }
             }
             cap = cap.set_mapped(false, crate::cap::MAP_NONE, 0, 0);
@@ -4229,7 +4229,7 @@ fn decode_ept_invocation(a: &Args, cap: Cap, slot: cspace::SlotRef, length: u64)
                 let root = object::ept_pml4_pa(pml4_id).ok_or(SE_INVALID_CAPABILITY)?;
                 let _ = crate::arch::x86_64::ept::detach_table(root, level as u32, cur.ept_mapped_addr(), table_pa);
                 // seL4 clearMemory: zero the detached table page.
-                unsafe { core::ptr::write_bytes(table_pa as *mut u8, 0, 4096) };
+                unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(table_pa) as *mut u8, 0, 4096) };
                 let nc = cur.clear_ept_mapping();
                 slot.set(tid, nc);
             }
@@ -4323,7 +4323,7 @@ fn decode_iopagetable_invocation(
                     let level = cap.io_page_table_level();
                     crate::vmm::iommu_delete_iopt(rid, ioaddr, level, table_pa.unwrap_or(0));
                     if let Some(pa) = table_pa {
-                        unsafe { core::ptr::write_bytes(pa as *mut u8, 0, 4096) };
+                        unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(pa) as *mut u8, 0, 4096) };
                     }
                     cap = cap.set_mapped(false, crate::cap::MAP_NONE, 0, 0).set_iopt_ios(0, 0);
                     slot.set(tid, cap);

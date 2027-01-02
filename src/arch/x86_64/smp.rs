@@ -152,11 +152,11 @@ extern "C" {
 
 #[inline]
 unsafe fn lapic_rd(off: u64) -> u32 {
-    core::ptr::read_volatile((APIC_BASE + off) as *const u32)
+    core::ptr::read_volatile((crate::arch::pa_to_va(APIC_BASE) + off) as *const u32)
 }
 #[inline]
 unsafe fn lapic_wr(off: u64, v: u32) {
-    core::ptr::write_volatile((APIC_BASE + off) as *mut u32, v);
+    core::ptr::write_volatile((crate::arch::pa_to_va(APIC_BASE) + off) as *mut u32, v);
 }
 #[inline]
 unsafe fn wrmsr(msr: u32, v: u64) {
@@ -171,8 +171,7 @@ unsafe fn rdmsr(msr: u32) -> u64 {
 }
 
 pub fn map_lapic() {
-    let cr3 = paging::read_cr3();
-    paging::map_mmio(cr3, APIC_BASE);
+    // LAPIC MMIO is part of the high direct map (pa_to_va(APIC_BASE)).
 }
 
 pub fn enable_lapic() {
@@ -389,16 +388,16 @@ fn place_trampoline_at(base: u64, cr3: u64, stack_top: u64) {
         let s = &__trampoline_start as *const u8;
         let e = &__trampoline_end as *const u8;
         let len = e as usize - s as usize;
-        let dst = base as *mut u8;
+        let dst = crate::arch::pa_to_va(base) as *mut u8;
         core::ptr::copy_nonoverlapping(s, dst, len);
         // A copy of the REAL kernel GDT right after the trampoline code so the AP
         // enters 64-bit already on the kernel's selectors (CS=0x08). The GDT
         // image lives at base+0x400 and its lgdt descriptor at base+0x4B0.
         crate::gdt::copy_gdt_to(base + 0x400);
         // fixed slots the trampoline reads (see trampoline.S), base-relative.
-        core::ptr::write_unaligned((base + 0x1F0) as *mut u64, cr3);
-        core::ptr::write_unaligned((base + 0x1F8) as *mut u64, ap_main as *const () as usize as u64);
-        core::ptr::write_unaligned((base + 0x1E0) as *mut u64, stack_top);
+        core::ptr::write_unaligned((crate::arch::pa_to_va(base) + 0x1F0) as *mut u64, cr3);
+        core::ptr::write_unaligned((crate::arch::pa_to_va(base) + 0x1F8) as *mut u64, ap_main as *const () as usize as u64);
+        core::ptr::write_unaligned((crate::arch::pa_to_va(base) + 0x1E0) as *mut u64, stack_top);
     }
 }
 

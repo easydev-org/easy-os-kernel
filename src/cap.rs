@@ -1036,14 +1036,14 @@ impl CapTable {
 
     /// Base address of the CTE array (the CNode object id).
     #[inline]
-    pub fn base(&self) -> u64 { self.ctes as u64 }
+    pub fn base(&self) -> u64 { if self.ctes.is_null() { 0 } else { crate::arch::va_to_pa(self.ctes as u64) } }
 
     /// seL4 `createObject(CNode)`: the cte_t array is the object's untyped
     /// memory (`base .. base + 2^(bits+SlotBits)`), already zeroed.
     pub fn init_in_place(&mut self, base: u64, bits: u8) -> bool {
         if base == 0 || bits < 1 || bits > 20 { return false; }
         if (base as usize) & (core::mem::align_of::<Cte>() - 1) != 0 { return false; }
-        let p = base as *mut Cte;
+        let p = crate::arch::pa_to_va(base) as *mut Cte;
         // The untyped memory was zeroed by resetUntypedCap (or is boot-zero);
         // Cte::EMPTY is all-zero, so no per-slot initialisation is needed
         // (seL4 createObject(CapTable) only creates the cap).
@@ -1063,7 +1063,7 @@ impl CapTable {
         let bytes = n * core::mem::size_of::<Cte>();
         let frames = (bytes + crate::pmm::FRAME_SIZE - 1) / crate::pmm::FRAME_SIZE;
         let base = match crate::pmm::alloc_contiguous(frames) { Some(b) => b, None => return false };
-        let p = base as *mut Cte;
+        let p = crate::arch::pa_to_va(base) as *mut Cte;
         crate::object::fast_zero(base, bytes);
         let _ = (p, n);
         self.ctes = p;
@@ -1167,7 +1167,7 @@ impl Drop for CapTable {
             let n = self.capacity();
             let bytes = n * core::mem::size_of::<Cte>();
             let frames = (bytes + crate::pmm::FRAME_SIZE - 1) / crate::pmm::FRAME_SIZE;
-            let base = self.ctes as u64;
+            let base = crate::arch::va_to_pa(self.ctes as u64);
             for f in 0..frames {
                 crate::pmm::free_frame(base + (f * crate::pmm::FRAME_SIZE) as u64);
             }

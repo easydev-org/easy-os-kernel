@@ -45,7 +45,7 @@ fn alloc_task_slot_locked() -> Option<usize> {
 pub fn alloc_ipc_buffer_at(root: u64, va: u64) -> u64 {
     if root == 0 { return 0; }
     let phys = match crate::pmm::alloc_frame() { Some(p) => p, None => return 0 };
-    unsafe { core::ptr::write_bytes(phys as *mut u8, 0, crate::pmm::FRAME_SIZE) };
+    unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(phys) as *mut u8, 0, crate::pmm::FRAME_SIZE) };
     crate::arch::map_page(root, va, phys,
         crate::arch::map::READ | crate::arch::map::WRITE | crate::arch::map::USER);
     phys

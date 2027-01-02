@@ -404,7 +404,7 @@ const VMX_CR0_KERNEL_OWNED_BITS: u32 = (1 << 30) | (1 << 29) | (0x3ff << 19) | (
 #[repr(C, align(4096))]
 struct MsrBitmap([u8; 4096]);
 static MSR_BITMAP: crate::sync::SyncCell<MsrBitmap> = crate::sync::SyncCell::new(MsrBitmap([0u8; 4096]));
-fn msr_bitmap_pa() -> u64 { unsafe { (*MSR_BITMAP.get()).0.as_ptr() as u64 } }
+fn msr_bitmap_pa() -> u64 { crate::arch::va_to_pa(unsafe { (*MSR_BITMAP.get()).0.as_ptr() as u64 }) }
 
 /// Per-core VMXON region (4 KiB, VMCS revision id at offset 0). seL4 keeps the
 /// VMXON region in kernel-managed state, not as a user untyped object.
@@ -463,7 +463,7 @@ pub fn trap_io(id: u64, port: u16, trap: bool) {
         };
         let bit = 1u8 << ((port as u64) & 7);
         unsafe {
-            let p = (base + off) as *mut u8;
+            let p = (crate::arch::pa_to_va(base) + off) as *mut u8;
             if trap { *p |= bit; } else { *p &= !bit; }
         }
     }
@@ -474,7 +474,7 @@ pub fn trap_io(id: u64, port: u16, trap: bool) {
 /// Set (trap=1) or clear (trap=0) the MSR-bitmap bit for `msr` (bit=1 means trap -> VM-exit).
 pub fn trap_msr(_id: u64, msr: u32, trap: bool) {
     {
-        let base = msr_bitmap_pa() as *mut u8;
+        let base = crate::arch::pa_to_va(msr_bitmap_pa()) as *mut u8;
         let (r_off, w_off): (usize, usize) = if msr < 0x2000 {
             ((msr as usize) / 8, 0x800 + (msr as usize) / 8)
         } else if (0xc000_0000..0xc000_2000).contains(&msr) {
@@ -492,7 +492,7 @@ pub fn trap_msr(_id: u64, msr: u32, trap: bool) {
 
 pub fn msr_passthrough(_id: u64, msr: u32) {
     {
-        let base = msr_bitmap_pa() as *mut u8;
+        let base = crate::arch::pa_to_va(msr_bitmap_pa()) as *mut u8;
         // ranges: 0x0000-0x1FFF and 0xC0000000-0xC0001FFF, read half [0..0x800),
         // write half [0x800..0x1000). One byte per 8 MSRs; bit = msr & 7.
         let (r_off, w_off): (usize, usize) = if msr < 0x2000 {
@@ -582,10 +582,10 @@ fn vmxon_on(core: usize) -> Option<u32> {
         return None;
     }
     write_cr4(read_cr4() | (1 << 13));
-    let region_pa = unsafe { (*VMXON_REGIONS[c].get()).0.as_ptr() as u64 };
+    let region_pa = crate::arch::va_to_pa(unsafe { (*VMXON_REGIONS[c].get()).0.as_ptr() as u64 });
     unsafe {
-        core::ptr::write_bytes(region_pa as *mut u8, 0, 4096);
-        core::ptr::write_unaligned(region_pa as *mut u32, revision);
+        core::ptr::write_bytes(crate::arch::pa_to_va(region_pa) as *mut u8, 0, 4096);
+        core::ptr::write_unaligned(crate::arch::pa_to_va(region_pa) as *mut u32, revision);
     }
     let err: u8;
     unsafe { asm!("vmxon [{r}]", "setna {e}", r = in(reg) &region_pa, e = out(reg_byte) err, options(nostack)); }
@@ -633,12 +633,12 @@ pub fn create(base: u64) -> Option<u64> {
     let fpu_pa = base + VCPU_OFF_FPU;
     let host_stack_pa = base + VCPU_OFF_HOST_STACK;
     unsafe {
-        core::ptr::write_bytes(vmcs_pa as *mut u8, 0, 4096);
-        core::ptr::write_unaligned(vmcs_pa as *mut u32, rev);
+        core::ptr::write_bytes(crate::arch::pa_to_va(vmcs_pa) as *mut u8, 0, 4096);
+        core::ptr::write_unaligned(crate::arch::pa_to_va(vmcs_pa) as *mut u32, rev);
         // I/O bitmap: seL4 vcpu_init starts with every port trapped (~0).
-        core::ptr::write_bytes(io_pa as *mut u8, 0xff, 8192);
-        core::ptr::write_bytes(fpu_pa as *mut u8, 0, 1024);
-        core::ptr::write_bytes(host_stack_pa as *mut u8, 0, VCPU_HOST_STACK_SIZE as usize);
+        core::ptr::write_bytes(crate::arch::pa_to_va(io_pa) as *mut u8, 0xff, 8192);
+        core::ptr::write_bytes(crate::arch::pa_to_va(fpu_pa) as *mut u8, 0, 1024);
+        core::ptr::write_bytes(crate::arch::pa_to_va(host_stack_pa) as *mut u8, 0, VCPU_HOST_STACK_SIZE as usize);
     }
     let vpa = vmcs_pa;
     let err: u8;
@@ -673,7 +673,7 @@ pub fn create(base: u64) -> Option<u64> {
     vmwrite(VMCS_HOST_GDTR_BASE, gdt_base);
     vmwrite(VMCS_HOST_IDTR_BASE, idt_base);
     extern "C" { fn vmx_exit_trampoline(); }
-    vmwrite(VMCS_HOST_RSP, host_stack_pa + VCPU_HOST_STACK_SIZE);
+    vmwrite(VMCS_HOST_RSP, crate::arch::pa_to_va(host_stack_pa) + VCPU_HOST_STACK_SIZE);
     vmwrite(VMCS_HOST_RIP, vmx_exit_trampoline as *const () as u64);
     vmwrite(VMCS_CTL_IOA, io_pa);
     vmwrite(VMCS_CTL_IOB, io_pa + 4096);
@@ -701,7 +701,7 @@ pub fn create(base: u64) -> Option<u64> {
 
     // The whole Vcpu state struct lives in the object page at VCPU_OFF_STATE.
     let id = base;
-    let v = unsafe { &mut *((base + VCPU_OFF_STATE) as *mut Vcpu) };
+    let v = unsafe { &mut *((crate::arch::pa_to_va(base) + VCPU_OFF_STATE) as *mut Vcpu) };
     *v = Vcpu {
         last_exit_reason: 0, last_exit_qual: 0, launched: 0, marker: 0, guest_rax: 0, vmcs_pa,
         host_cr3: crate::paging::read_cr3(),
@@ -765,7 +765,7 @@ pub fn destroy(id: u64) -> bool {
 /// in-object `Vcpu` state struct. Returns None if not a live VCPU object.
 fn vcpu(id: u64) -> Option<&'static mut Vcpu> {
     if id < VCPU_OBJECT_BYTES || id & (VCPU_OBJECT_BYTES - 1) != 0 { return None; }
-    let p = (id + VCPU_OFF_STATE) as *mut Vcpu;
+    let p = (crate::arch::pa_to_va(id) + VCPU_OFF_STATE) as *mut Vcpu;
     unsafe {
         if core::ptr::read_volatile(core::ptr::addr_of!((*p).live)) != VCPU_LIVE_MAGIC { return None; }
         Some(&mut *p)
@@ -1151,7 +1151,7 @@ pub fn set_ept_root(id: u64, ept_root_pa: u64, ept_root_obj: u64) -> bool {
 pub fn set_io_bitmap(id: u64, low: u16, high: u16, trap: bool) -> bool {
     let v = match vcpu(id) { Some(v) => v, None => return false };
     if v.io_bitmap_pa == 0 { return false; }
-    let base = v.io_bitmap_pa as *mut u8;
+    let base = crate::arch::pa_to_va(v.io_bitmap_pa) as *mut u8;
     let mut p = low as usize;
     let end = (high as usize).min(0xffff);
     while p <= end {
@@ -1272,7 +1272,7 @@ pub fn run(id: u64) -> Option<u64> {
     let host_fpu_al = ((host_fpu.as_mut_ptr() as usize + 63) & !63) as *mut u8;
     unsafe { fpu_save(host_fpu_al); }
     {
-        let g = v.fpu_pa as *mut u8;
+        let g = crate::arch::pa_to_va(v.fpu_pa) as *mut u8;
         let g_al = ((g as usize + 63) & !63) as *mut u8;
         if v.marker == 0 {
             // first entry: give the guest a clean hardware-default FPU state
@@ -1284,7 +1284,7 @@ pub fn run(id: u64) -> Option<u64> {
     // Guest FPU state is live now: save it back into the vCPU, then restore
     // the caller's state before returning to the VMM task.
     unsafe {
-        let g = v.fpu_pa as *mut u8;
+        let g = crate::arch::pa_to_va(v.fpu_pa) as *mut u8;
         let g_al = ((g as usize + 63) & !63) as *mut u8;
         fpu_save(g_al);
         fpu_load(host_fpu_al);
@@ -1337,7 +1337,7 @@ pub fn run(id: u64) -> Option<u64> {
     // easyos extension (nested-KVM compat); strict seL4 mode relies on the
     // hardware launch state only.
     if !was_launched && crate::extension::x86_vmx::nested_kvm_compat() {
-        unsafe { core::ptr::write_unaligned((v.vmcs_pa + 8) as *mut u32, 1); }
+        unsafe { core::ptr::write_unaligned((crate::arch::pa_to_va(v.vmcs_pa) + 8) as *mut u32, 1); }
     }
     let reason = (v.last_exit_reason & 0xffff) as u16;
     record_exit(reason, v.last_exit_qual, vmread(0x681e));

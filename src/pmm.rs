@@ -254,7 +254,7 @@ pub fn init(start_info: u64) {
     let bb = bitmap_bytes_for(need_frames);
     let bb_pages = ((bb + FRAME_SIZE - 1) / FRAME_SIZE) as u64;
     // Bitmap lives at [reserved_end, reserved_end + bb_pages*FRAME_SIZE).
-    let bits_ptr = reserved_end as *mut u8;
+    let bits_ptr = crate::arch::pa_to_va(reserved_end) as *mut u8;
     let new_reserved_end = reserved_end + bb_pages * FRAME_SIZE as u64;
 
     unsafe {
@@ -304,7 +304,7 @@ pub fn init(start_info: u64) {
     unlock();
 }
 
-/// Allocate one frame; returns its physical address (== pointer under identity map).
+/// Allocate one frame; returns its physical address (dereference via pa_to_va).
 pub fn alloc_frame() -> Option<u64> {
     lock();
     let mut found = None;
@@ -611,5 +611,5 @@ extern "C" {
     static __kernel_end: u8;
 }
 fn kernel_end() -> u64 {
-    unsafe { &__kernel_end as *const u8 as u64 }
+    unsafe { crate::arch::kimg_pa(&__kernel_end as *const u8 as u64) }
 }

@@ -396,7 +396,7 @@ fn destroy_registry(id: u64) -> usize {
         return 0;
     }
     if crate::object::iopt_unregister(id) {
-        unsafe { core::ptr::write_bytes(id as *mut u8, 0, 4096) };
+        unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(id) as *mut u8, 0, 4096) };
         return 0;
     }
     if let Some(kind) = crate::object::ept_unregister(id) {
@@ -421,7 +421,7 @@ fn destroy_registry(id: u64) -> usize {
                 }
             }
         } else {
-            unsafe { core::ptr::write_bytes(id as *mut u8, 0, 4096) };
+            unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(id) as *mut u8, 0, 4096) };
         }
         return 0;
     }

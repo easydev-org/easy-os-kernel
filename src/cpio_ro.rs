@@ -44,7 +44,7 @@ pub fn is_fs(base: u64, len: usize) -> bool {
     if base == 0 || len < 110 {
         return false;
     }
-    let d = unsafe { core::slice::from_raw_parts(base as *const u8, 6) };
+    let d = unsafe { core::slice::from_raw_parts(crate::arch::pa_to_va(base) as *const u8, 6) };
     d == MAGIC_NEWC
 }
 
@@ -54,7 +54,7 @@ pub fn find(base: u64, len: usize, want: &[u8]) -> Option<(*const u8, usize)> {
     if !is_fs(base, len) {
         return None;
     }
-    let img = unsafe { core::slice::from_raw_parts(base as *const u8, len) };
+    let img = unsafe { core::slice::from_raw_parts(crate::arch::pa_to_va(base) as *const u8, len) };
     let mut off = 0usize;
     loop {
         if off + 110 > len { return None; }

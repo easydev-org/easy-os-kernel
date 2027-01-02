@@ -37,6 +37,7 @@ rustc \
   -C opt-level=3 \
   -C panic=abort \
   -C relocation-model=static \
+  -C code-model=kernel \
   -C link-arg=-Tlink.ld \
   -C link-arg=-nostdlib \
   -C link-arg="-zmax-page-size=0x1000" \

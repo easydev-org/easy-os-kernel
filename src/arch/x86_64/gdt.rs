@@ -123,11 +123,12 @@ pub fn copy_gdt_to(dst: u64) -> u64 {
     unsafe {
         let src = GDT.get() as *const Gdt as *const u8;
         let n = core::mem::size_of::<Gdt>();
-        core::ptr::copy_nonoverlapping(src, dst as *mut u8, n);
+        core::ptr::copy_nonoverlapping(src, crate::arch::pa_to_va(dst) as *mut u8, n);
         // 6-byte descriptor right after the GDT image.
         let desc = (dst + n as u64 + 15) & !0xF;
-        core::ptr::write_unaligned(desc as *mut u16, (n - 1) as u16);
-        core::ptr::write_unaligned((desc + 2) as *mut u32, dst as u32);
+        let dv = crate::arch::pa_to_va(desc);
+        core::ptr::write_unaligned(dv as *mut u16, (n - 1) as u16);
+        core::ptr::write_unaligned((dv + 2) as *mut u32, dst as u32);
         desc
     }
 }

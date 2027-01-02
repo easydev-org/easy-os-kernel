@@ -33,7 +33,7 @@ fn ept_idx(va: u64, level: u32) -> usize {
 
 fn alloc_table() -> Option<u64> {
     let f = pmm::alloc_frame()?;
-    unsafe { core::ptr::write_bytes(f as *mut u8, 0, pmm::FRAME_SIZE) };
+    unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(f) as *mut u8, 0, pmm::FRAME_SIZE) };
     Some(f)
 }
 
@@ -80,7 +80,7 @@ fn table_owned_by_object(pa: u64) -> bool {
 pub fn destroy_root_children(root: u64) {
     if root == 0 { return; }
     for i in 0..512usize {
-        let e = unsafe { core::ptr::read_volatile((root as *mut u64).add(i)) };
+        let e = unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(root) as *mut u64).add(i)) };
         if e & EPT_R == 0 { continue; }
         let pa = e & EPT_ADDR_MASK;
         if pa == 0 { continue; }
@@ -92,7 +92,7 @@ fn release_level(table: u64, level: u32) {
     if table == 0 { return; }
     if level > 0 {
         for i in 0..512usize {
-            let e = unsafe { core::ptr::read_volatile((table as *mut u64).add(i)) };
+            let e = unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(table) as *mut u64).add(i)) };
             if e & EPT_R == 0 || e & EPT_PS != 0 { continue; }
             let pa = e & EPT_ADDR_MASK;
             if pa != 0 { release_level(pa, level - 1); }
@@ -114,7 +114,7 @@ fn free_level(table: u64, level: u32) {
     if table == 0 { return; }
     if level > 0 {
         for i in 0..512usize {
-            let e = unsafe { core::ptr::read_volatile((table as *mut u64).add(i)) };
+            let e = unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(table) as *mut u64).add(i)) };
             if e & EPT_R == 0 || e & EPT_PS != 0 { continue; }
             let pa = e & EPT_ADDR_MASK;
             if pa != 0 { free_level(pa, level - 1); }
@@ -125,7 +125,7 @@ fn free_level(table: u64, level: u32) {
 
 /// Ensure the next-level table exists for `entry`.
 fn ensure_child(table: u64, idx: usize) -> Option<u64> {
-    let e = unsafe { core::ptr::read_volatile((table as *mut u64).add(idx)) };
+    let e = unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(table) as *mut u64).add(idx)) };
     if e & EPT_R != 0 {
         // An existing 2 MiB / 1 GiB leaf (PS set) blocks the walk: never
         // descend into it as a table nor overwrite it with a new table.
@@ -134,7 +134,7 @@ fn ensure_child(table: u64, idx: usize) -> Option<u64> {
         if pa != 0 { return Some(pa); }
     }
     let child = alloc_table()?;
-    unsafe { core::ptr::write_volatile((table as *mut u64).add(idx), child | EPT_R | EPT_W | EPT_X) };
+    unsafe { core::ptr::write_volatile((crate::arch::pa_to_va(table) as *mut u64).add(idx), child | EPT_R | EPT_W | EPT_X) };
     Some(child)
 }
 
@@ -170,24 +170,24 @@ pub fn map_attr(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64, mem_type: 
     let pdpt = match ensure_child(root, i4) { Some(t) => t, None => return false };
     if size == 0x4000_0000 {
         // 1 GiB leaf lives in the PDPT (seL4 EPT large page / PDPTE 1G).
-        let e = unsafe { core::ptr::read_volatile((pdpt as *mut u64).add(i3)) };
+        let e = unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(pdpt) as *mut u64).add(i3)) };
         if e & EPT_R != 0 { return false; }
-        unsafe { core::ptr::write_volatile((pdpt as *mut u64).add(i3), (hpa & 0x000f_ffff_c000_0000) | p | EPT_PS) };
+        unsafe { core::ptr::write_volatile((crate::arch::pa_to_va(pdpt) as *mut u64).add(i3), (hpa & 0x000f_ffff_c000_0000) | p | EPT_PS) };
         invept(root);
         return true;
     }
     let pd = match ensure_child(pdpt, i3) { Some(t) => t, None => return false };
     if size == 0x20_0000 {
-        let e = unsafe { core::ptr::read_volatile((pd as *mut u64).add(i2)) };
+        let e = unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(pd) as *mut u64).add(i2)) };
         if e & EPT_R != 0 { return false; }
-        unsafe { core::ptr::write_volatile((pd as *mut u64).add(i2), (hpa & EPT_ADDR_MASK) | p | EPT_PS) };
+        unsafe { core::ptr::write_volatile((crate::arch::pa_to_va(pd) as *mut u64).add(i2), (hpa & EPT_ADDR_MASK) | p | EPT_PS) };
         invept(root);
         return true;
     }
     let pt = match ensure_child(pd, i2) { Some(t) => t, None => return false };
-    let e = unsafe { core::ptr::read_volatile((pt as *mut u64).add(i1)) };
+    let e = unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(pt) as *mut u64).add(i1)) };
     if e & EPT_R != 0 { return false; }
-    unsafe { core::ptr::write_volatile((pt as *mut u64).add(i1), (hpa & EPT_ADDR_MASK) | p) };
+    unsafe { core::ptr::write_volatile((crate::arch::pa_to_va(pt) as *mut u64).add(i1), (hpa & EPT_ADDR_MASK) | p) };
     invept(root);
     true
 }
@@ -200,29 +200,29 @@ pub fn unmap(root: u64, gpa: u64) -> bool {
     let i3 = ept_idx(gpa, 2);
     let i2 = ept_idx(gpa, 1);
     let i1 = ept_idx(gpa, 0);
-    let e4 = unsafe { core::ptr::read_volatile((root as *mut u64).add(i4)) };
+    let e4 = unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(root) as *mut u64).add(i4)) };
     if e4 & EPT_R == 0 { return false; }
     let pdpt = e4 & EPT_ADDR_MASK;
-    let e3 = unsafe { core::ptr::read_volatile((pdpt as *mut u64).add(i3)) };
+    let e3 = unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(pdpt) as *mut u64).add(i3)) };
     if e3 & EPT_R == 0 { return false; }
     if e3 & EPT_PS != 0 {
         // 1 GiB leaf in the PDPT.
-        unsafe { core::ptr::write_volatile((pdpt as *mut u64).add(i3), 0) };
+        unsafe { core::ptr::write_volatile((crate::arch::pa_to_va(pdpt) as *mut u64).add(i3), 0) };
         invept(root);
         return true;
     }
     let pd = e3 & EPT_ADDR_MASK;
-    let e2 = unsafe { core::ptr::read_volatile((pd as *mut u64).add(i2)) };
+    let e2 = unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(pd) as *mut u64).add(i2)) };
     if e2 & EPT_R == 0 { return false; }
     if e2 & EPT_PS != 0 {
-        unsafe { core::ptr::write_volatile((pd as *mut u64).add(i2), 0) };
+        unsafe { core::ptr::write_volatile((crate::arch::pa_to_va(pd) as *mut u64).add(i2), 0) };
         invept(root);
         return true;
     }
     let pt = e2 & EPT_ADDR_MASK;
-    let e1 = unsafe { core::ptr::read_volatile((pt as *mut u64).add(i1)) };
+    let e1 = unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(pt) as *mut u64).add(i1)) };
     if e1 & EPT_R == 0 { return false; }
-    unsafe { core::ptr::write_volatile((pt as *mut u64).add(i1), 0) };
+    unsafe { core::ptr::write_volatile((crate::arch::pa_to_va(pt) as *mut u64).add(i1), 0) };
     invept(root);
     true
 }
@@ -232,11 +232,11 @@ pub fn unmap(root: u64, gpa: u64) -> bool {
 pub fn translate(root: u64, gpa: u64) -> Option<(u64, u64)> {
     if root == 0 { return None; }
     let i4 = ept_idx(gpa, 3);
-    let e4 = unsafe { core::ptr::read_volatile((root as *mut u64).add(i4)) };
+    let e4 = unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(root) as *mut u64).add(i4)) };
     if e4 & EPT_R == 0 { return None; }
     let pdpt = e4 & EPT_ADDR_MASK;
     let i3 = ept_idx(gpa, 2);
-    let e3 = unsafe { core::ptr::read_volatile((pdpt as *mut u64).add(i3)) };
+    let e3 = unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(pdpt) as *mut u64).add(i3)) };
     if e3 & EPT_R == 0 { return None; }
     if e3 & EPT_PS != 0 {
         let base = e3 & 0x000f_ffff_c000_0000;
@@ -244,7 +244,7 @@ pub fn translate(root: u64, gpa: u64) -> Option<(u64, u64)> {
     }
     let pd = e3 & EPT_ADDR_MASK;
     let i2 = ept_idx(gpa, 1);
-    let e2 = unsafe { core::ptr::read_volatile((pd as *mut u64).add(i2)) };
+    let e2 = unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(pd) as *mut u64).add(i2)) };
     if e2 & EPT_R == 0 { return None; }
     if e2 & EPT_PS != 0 {
         let base = e2 & 0x000f_ffff_ffe0_0000;
@@ -252,7 +252,7 @@ pub fn translate(root: u64, gpa: u64) -> Option<(u64, u64)> {
     }
     let pt = e2 & EPT_ADDR_MASK;
     let i1 = ept_idx(gpa, 0);
-    let e1 = unsafe { core::ptr::read_volatile((pt as *mut u64).add(i1)) };
+    let e1 = unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(pt) as *mut u64).add(i1)) };
     if e1 & EPT_R == 0 { return None; }
     Some(((e1 & EPT_ADDR_MASK) | (gpa & 0xfff), e1 & EPT_PERM_MASK))
 }
@@ -262,17 +262,17 @@ pub fn translate(root: u64, gpa: u64) -> Option<(u64, u64)> {
 pub fn table_at(root: u64, level: u32, gpa: u64) -> Option<u64> {
     if root == 0 { return None; }
     let i4 = ept_idx(gpa, 3);
-    let e4 = unsafe { core::ptr::read_volatile((root as *const u64).add(i4)) };
+    let e4 = unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(root) as *const u64).add(i4)) };
     if e4 & EPT_R == 0 { return None; }
     let pdpt = e4 & EPT_ADDR_MASK;
     if level == 1 { return Some(pdpt); }
     let i3 = ept_idx(gpa, 2);
-    let e3 = unsafe { core::ptr::read_volatile((pdpt as *const u64).add(i3)) };
+    let e3 = unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(pdpt) as *const u64).add(i3)) };
     if e3 & EPT_R == 0 || e3 & EPT_PS != 0 { return None; }
     let pd = e3 & EPT_ADDR_MASK;
     if level == 2 { return Some(pd); }
     let i2 = ept_idx(gpa, 1);
-    let e2 = unsafe { core::ptr::read_volatile((pd as *const u64).add(i2)) };
+    let e2 = unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(pd) as *const u64).add(i2)) };
     if e2 & EPT_R == 0 || e2 & EPT_PS != 0 { return None; }
     Some(e2 & EPT_ADDR_MASK)
 }
@@ -289,27 +289,27 @@ pub fn attach_table(root: u64, level: u32, gpa: u64, child_pa: u64) -> bool {
             // Attach the PDPT under the PML4 at i4. EPT PML4E format: bits 2:0
             // R/W/X, bits 51:12 address (no present bit; hardware treats 0 as
             // not-present). Non-leaf entries use R|W|X.
-            let e = (root as *mut u64).add(i4);
+            let e = (crate::arch::pa_to_va(root) as *mut u64).add(i4);
             if *e & EPT_ADDR_MASK != 0 { return false; }
             *e = (child_pa & EPT_ADDR_MASK) | EPT_R | EPT_W | EPT_X;
             invept(root);
             return true;
         }
-        let e4 = core::ptr::read_volatile((root as *const u64).add(i4));
+        let e4 = core::ptr::read_volatile((crate::arch::pa_to_va(root) as *const u64).add(i4));
         if e4 & EPT_R == 0 { return false; }
         let pdpt = e4 & EPT_ADDR_MASK;
         if level == 2 {
-            let e = (pdpt as *mut u64).add(i3);
+            let e = (crate::arch::pa_to_va(pdpt) as *mut u64).add(i3);
             if *e & EPT_ADDR_MASK != 0 { return false; }
             *e = (child_pa & EPT_ADDR_MASK) | EPT_R | EPT_W | EPT_X;
             invept(root);
             return true;
         }
-        let e3 = core::ptr::read_volatile((pdpt as *const u64).add(i3));
+        let e3 = core::ptr::read_volatile((crate::arch::pa_to_va(pdpt) as *const u64).add(i3));
         if e3 & EPT_R == 0 || e3 & EPT_PS != 0 { return false; }
         let pd = e3 & EPT_ADDR_MASK;
         if level == 3 {
-            let e = (pd as *mut u64).add(i2);
+            let e = (crate::arch::pa_to_va(pd) as *mut u64).add(i2);
             if *e & EPT_ADDR_MASK != 0 { return false; }
             *e = (child_pa & EPT_ADDR_MASK) | EPT_R | EPT_W | EPT_X;
             invept(root);
@@ -328,23 +328,23 @@ pub fn detach_table(root: u64, level: u32, gpa: u64, child_pa: u64) -> bool {
     let i2 = ept_idx(gpa, 1);
     unsafe {
         if level == 1 {
-            let e = (root as *mut u64).add(i4);
+            let e = (crate::arch::pa_to_va(root) as *mut u64).add(i4);
             if *e & EPT_R == 0 || (*e & EPT_ADDR_MASK) != child_pa { return false; }
             *e = 0; invept(root); return true;
         }
-        let e4 = core::ptr::read_volatile((root as *const u64).add(i4));
+        let e4 = core::ptr::read_volatile((crate::arch::pa_to_va(root) as *const u64).add(i4));
         if e4 & EPT_R == 0 { return false; }
         let pdpt = e4 & EPT_ADDR_MASK;
         if level == 2 {
-            let e = (pdpt as *mut u64).add(i3);
+            let e = (crate::arch::pa_to_va(pdpt) as *mut u64).add(i3);
             if *e & EPT_R == 0 || (*e & EPT_ADDR_MASK) != child_pa { return false; }
             *e = 0; invept(root); return true;
         }
-        let e3 = core::ptr::read_volatile((pdpt as *const u64).add(i3));
+        let e3 = core::ptr::read_volatile((crate::arch::pa_to_va(pdpt) as *const u64).add(i3));
         if e3 & EPT_R == 0 || e3 & EPT_PS != 0 { return false; }
         let pd = e3 & EPT_ADDR_MASK;
         if level == 3 {
-            let e = (pd as *mut u64).add(i2);
+            let e = (crate::arch::pa_to_va(pd) as *mut u64).add(i2);
             if *e & EPT_R == 0 || (*e & EPT_ADDR_MASK) != child_pa { return false; }
             *e = 0; invept(root); return true;
         }

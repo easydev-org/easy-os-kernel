@@ -31,10 +31,8 @@ unsafe fn ioapic_wr(reg: u32, val: u32) {
 /// every redirection entry as masked (seL4 `single_ioapic_init`).
 pub fn init() {
     let cr3 = crate::paging::read_cr3();
-    if cr3 != 0 {
-        crate::paging::map_mmio(cr3, IOAPIC_BASE);
-    }
-    IOAPIC_VA.store(IOAPIC_BASE, Ordering::Relaxed);
+    let _ = cr3;
+    IOAPIC_VA.store(crate::arch::pa_to_va(IOAPIC_BASE), Ordering::Relaxed);
     for g in 0..IOAPIC_NIRQS {
         // seL4 masks all pins and sets vector 0 until a handler maps one.
         ioapic_map_pin(0, g, 0, 0, 0);

@@ -57,7 +57,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
 
     // ---- M2a: parse PVH boot info / memory map ----
     serial::write_str("[mk] M2a: PVH boot info / memory map\n");
-    let si = unsafe { &*(start_info as *const boot::HvmStartInfo) };
+    let si = unsafe { &*(crate::arch::pa_to_va(start_info) as *const boot::HvmStartInfo) };
     #[cfg(target_arch = "x86_64")]
     crate::boot_task::set_pvh_start_info(start_info);
     let bootstrap_mod: Option<(u64, u64)> = boot::module(start_info, 0); // captured early (start_info low page is only identity-mapped before paging setup)
@@ -90,21 +90,15 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     serial::write_str("[mk] M2b: physical page allocator + heap\n");
     pmm::init(start_info);
     pmm::report();
-    // The bootloader set up a fixed 1 GiB identity map. Now that PMM knows the real
-    // RAM extent, extend the LIVE boot CR3 to cover all managed RAM (> 1 GiB), so
-    // the kernel can dereference/zero every frame it hands out (large guest RAM).
-    // Must run BEFORE ACPI table reservation: with >1 GiB RAM QEMU places the
-    // ACPI tables above 1 GiB, and reserve_tables reads them through the
-    // identity map (issue #42).
+    // issue #46: switch from the boot identity map to the high-half kernel
+    // root (direct map at PBASE + kernel window at KBASE). The low identity
+    // map disappears here, so every physical access goes through pa_to_va and
+    // user VSpaces can own the whole low half.
     {
-        let top = pmm::ram_top();
-        if top > (1u64 << 30) {
-            let cr3 = paging::read_cr3() & !0xfff;
-            paging::map_identity_range(cr3, 1u64 << 30, top);
-            serial::write_str("[mk]   extended identity map to RAM top=");
-            serial::write_u64(top);
-            serial::write_str("\n");
-        }
+        let root = paging::init_kernel_root();
+        serial::write_str("[mk]   high-half kernel root cr3=0x");
+        serial::write_hex(root);
+        serial::write_str(" (PBASE direct map + KBASE image)\n");
     }
     // Reserve the ACPI table pages right after the identity map covers them and
     // before any other kernel/user allocation can reuse those frames.

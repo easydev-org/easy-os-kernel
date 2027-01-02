@@ -199,7 +199,7 @@ pub fn grant_root_caps(t: usize) -> bool {
         Some(p) => p,
         None => { puts("[mk]   bootinfo frame alloc failed\n"); return false; }
     };
-    unsafe { core::ptr::write_bytes(bi_phys as *mut u8, 0, crate::pmm::FRAME_SIZE) };
+    unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(bi_phys) as *mut u8, 0, crate::pmm::FRAME_SIZE) };
     let bi_id = match object::create_frame_at(bi_phys, 4096, true) {
         Some(id) => id,
         None => { puts("[mk]   bootinfo frame object failed\n"); return false; }
@@ -512,7 +512,7 @@ pub fn grant_root_caps(t: usize) -> bool {
     let extra_pages = raw_pages.next_power_of_two().min(MAX_EXTRA_BI_PAGES);
     let extra_cap = extra_pages * 0x1000;
     let extra_phys = match crate::pmm::alloc_contiguous(extra_pages) {
-        Some(p) => { unsafe { core::ptr::write_bytes(p as *mut u8, 0, extra_cap) }; p }
+        Some(p) => { unsafe { core::ptr::write_bytes(crate::arch::pa_to_va(p) as *mut u8, 0, extra_cap) }; p }
         None => { puts("[mk]   extra bootinfo frames alloc failed\n"); return false; }
     };
     let extra_slot = slot;
@@ -537,7 +537,7 @@ pub fn grant_root_caps(t: usize) -> bool {
 
     // Write extra BootInfo chunks.
     {
-        let ep = extra_phys as *mut u64;
+        let ep = crate::arch::pa_to_va(extra_phys) as *mut u64;
         let mut off: usize = 0;
         // seL4 platform chunks (seL4_BootInfoHeader ids from bootinfo_types.h):
         //   x86: ACPI RSDP (3, 36 bytes) and TSC frequency (5, u32);
@@ -552,7 +552,7 @@ pub fn grant_root_caps(t: usize) -> bool {
             const MAX_ENTRIES: usize = 50;
             let mut n = 0usize;
             let si = PVH_START_INFO.load(core::sync::atomic::Ordering::Relaxed);
-            let base_ptr = unsafe { (extra_phys as *mut u8).add(off + BOOTINFO_HEADER_BYTES + 4) };
+            let base_ptr = unsafe { (crate::arch::pa_to_va(extra_phys) as *mut u8).add(off + BOOTINFO_HEADER_BYTES + 4) };
             if off + BOOTINFO_HEADER_BYTES + 4 + MAX_ENTRIES * 24 <= extra_cap {
                 if si != 0 {
                     crate::boot::for_each_mmap(si, |addr, size, ty| {
@@ -591,7 +591,7 @@ pub fn grant_root_caps(t: usize) -> bool {
                     core::ptr::write_unaligned(hp as *mut u64, 3); // SEL4_BOOTINFO_HEADER_X86_ACPI_RSDP
                     core::ptr::write_unaligned(hp.add(8) as *mut u64, (BOOTINFO_HEADER_BYTES + 36) as u64);
                     let dst = (ep as *mut u8).add(off + BOOTINFO_HEADER_BYTES);
-                    let src = rsdp_pa as *const u8;
+                    let src = crate::arch::pa_to_va(rsdp_pa) as *const u8;
                     for i in 0..36 { *dst.add(i) = core::ptr::read_volatile(src.add(i)); }
                 }
                 off += BOOTINFO_HEADER_BYTES + 36;
@@ -619,7 +619,7 @@ pub fn grant_root_caps(t: usize) -> bool {
                     core::ptr::write_unaligned(hp as *mut u64, 6); // SEL4_BOOTINFO_HEADER_FDT
                     core::ptr::write_unaligned(hp.add(8) as *mut u64, (BOOTINFO_HEADER_BYTES + sz8) as u64);
                     let dst = (ep as *mut u8).add(off + BOOTINFO_HEADER_BYTES);
-                    let src = dtb_pa as *const u8;
+                    let src = crate::arch::pa_to_va(dtb_pa) as *const u8;
                     for i in 0..dtb_sz as usize { *dst.add(i) = core::ptr::read_volatile(src.add(i)); }
                     for i in dtb_sz as usize..sz8 { *dst.add(i) = 0; }
                 }
@@ -701,7 +701,7 @@ pub fn grant_root_caps(t: usize) -> bool {
     slot = img_slot as u64;
 
     // ---- Write BootInfo ----
-    let bi = bi_phys as *mut u64;
+    let bi = crate::arch::pa_to_va(bi_phys) as *mut u64;
     unsafe {
         *bi.add(BI_EXTRA_LEN) = extra_len;
         *bi.add(BI_NODE_ID) = 0;
@@ -796,7 +796,7 @@ pub fn spawn_root_task(paddr: u64, size: u64) -> Option<usize> {
             puts("[mk]   cpio initramfs; locating /init\n");
             crate::cpio_ro::find_init(paddr, size_us)
         } else {
-            Some((paddr as *const u8, size_us))
+            Some((crate::arch::pa_to_va(paddr) as *const u8, size_us))
         };
         let (ptr, len) = init_img?;
         let img = core::slice::from_raw_parts(ptr, len);

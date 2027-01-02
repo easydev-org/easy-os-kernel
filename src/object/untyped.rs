@@ -351,7 +351,7 @@ pub fn fast_zero(s: u64, n: usize) {
     if n == 0 { return; }
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        let mut p = s as *mut u8;
+        let mut p = crate::arch::pa_to_va(s) as *mut u8;
         let mut rem = n;
         core::arch::asm!(
             "pxor xmm0, xmm0",
@@ -392,7 +392,7 @@ pub fn fast_zero(s: u64, n: usize) {
     }
     #[cfg(not(target_arch = "x86_64"))]
     unsafe {
-        let p = s as *mut u64;
+        let p = crate::arch::pa_to_va(s) as *mut u64;
         let words = n / 8;
         for i in 0..words { core::ptr::write_volatile(p.add(i), 0); }
         let rem = n % 8;

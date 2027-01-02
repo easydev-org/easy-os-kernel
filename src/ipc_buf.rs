@@ -10,13 +10,13 @@ use crate::abi::*;
 #[inline]
 pub fn read(t: &Task, idx: usize) -> u64 {
     if t.ipcbuf_phys == 0 || idx >= (IPC_BUF_BYTES / 8) { return 0; }
-    unsafe { core::ptr::read_volatile((t.ipcbuf_phys + (idx as u64) * 8) as *const u64) }
+    unsafe { core::ptr::read_volatile((crate::arch::pa_to_va(t.ipcbuf_phys) + (idx as u64) * 8) as *const u64) }
 }
 
 #[inline]
 pub fn write(t: &mut Task, idx: usize, v: u64) {
     if t.ipcbuf_phys == 0 || idx >= (IPC_BUF_BYTES / 8) { return; }
-    unsafe { core::ptr::write_volatile((t.ipcbuf_phys + (idx as u64) * 8) as *mut u64, v) }
+    unsafe { core::ptr::write_volatile((crate::arch::pa_to_va(t.ipcbuf_phys) + (idx as u64) * 8) as *mut u64, v) }
 }
 
 #[inline]
