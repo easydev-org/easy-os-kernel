@@ -1,12 +1,68 @@
-# rust-microkernel
+# rust-microkernel (easyos kernel)
 
-A capability-based microkernel written in `no_std` Rust, booting on
-`qemu-system-x86_64 -machine microvm`.
+A capability-based microkernel written in `no_std` Rust, targeting three
+architectures:
+
+| target | boot platform | accelerator in CI |
+|---|---|---|
+| x86_64 | `qemu-system-x86_64 -machine microvm` (PVH) | KVM |
+| aarch64 | `qemu-system-aarch64 -machine virt,secure=on` | TCG |
+| riscv64 | `qemu-system-riscv64 -machine virt` (S-mode kernel) | TCG |
 
 Not POSIX. No libc. No dynamic linking. Statically linked, self-contained.
 The kernel's authority model is capabilities, not uid/root/paths.
 
-## Status
+**Release: `v0.0.1`** — first seL4-aligned, three-architecture milestone.
+See [`CHANGELOG.md`](CHANGELOG.md) for the release notes and
+[`DEVELOP.md`](DEVELOP.md) for the build/test/architecture guide.
+
+## seL4 alignment
+
+The kernel implements the seL4 ABI and object model: seL4 capability
+derivation/revoke (MDB), endpoint/notification IPC, reply objects, MCS
+scheduling contexts (budget/period/refill, timeout faults, yield-to),
+explicit PageTable/VSpace objects (ring-3 `Page_Map` never allocates
+intermediate tables), untyped retype, VCPU/EPT (x86/aarch64) and IOMMU,
+and an in-object `Entry`/state layout with no global object registries and
+no scheduler task table (a thread handle is the TCB's `tcb_t*`). The
+per-architecture invocation decoders live in `src/arch/<arch>/syscall.rs`
+(seL4 `src/arch/<arch>/object/*.c`), so the shared decoders contain no
+`cfg(target_arch)` branches. Details and the current status:
+[`docs/sel4-align.md`](docs/sel4-align.md),
+[`docs/KERNEL-ABI.md`](docs/KERNEL-ABI.md),
+[`docs/sel4-vs-easyos-comparison.md`](docs/sel4-vs-easyos-comparison.md).
+
+### Regression status (v0.0.1)
+
+| suite | target | result |
+|---|---|---|
+| `ktest/build.sh` | x86_64 (KVM) | 899 passed / 0 failed |
+| `ktest/build.sh` | aarch64 (TCG) | 746 passed / 0 failed |
+| `ktest/build.sh` | riscv64 (TCG) | 733 passed / 0 failed |
+| coreland `tests/run_qemu_arch.sh` | aarch64 / riscv64 | PASS |
+| coreland `tests/issue46_smoke.sh`, `tests/run_qemu.sh` | x86_64 | PASS |
+
+## Build & test (quick start)
+
+```bash
+./build.sh                         # x86_64 product kernel -> build/kernel.elf
+bash scripts/build-full-arch.sh aarch64 /tmp/kernel-a64.elf
+bash scripts/build-full-arch.sh riscv64 /tmp/kernel-rv.elf
+bash ktest/build.sh x86_64         # kernel regression suite (also aarch64 / riscv64)
+```
+
+Requirements: a `rustc` with the `x86_64-unknown-none`,
+`aarch64-unknown-none` and `riscv64-unknown-none` targets, `ld`/`objcopy`,
+and QEMU (`qemu-system-x86_64` with `/dev/kvm` for the x86_64 suite,
+`qemu-system-aarch64`, `qemu-system-riscv64`). The product kernel is
+self-contained: userland arrives at boot via `-initrd` (see
+`docs/KERNEL-ABI.md`).
+
+## Historical milestones (single-architecture bring-up, M0–M29)
+
+The table below records the original x86_64 bring-up path; the kernel has
+since been reorganised around the seL4 model on all three architectures
+(see "seL4 alignment" above).
 
 | Milestone | What | State |
 |---|---|---|

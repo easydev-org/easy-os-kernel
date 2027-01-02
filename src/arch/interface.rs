@@ -248,11 +248,16 @@ pub fn sanitise_register_info(reg: i32, v: u64, arch_info: bool) -> u64 {
             // PMODE_SERROR); easyos runs at secure EL1 with Group-0 GIC lines
             // signalled as FIQ, so both FIQ and IRQ must stay unmasked and only
             // the high condition-flag bits are preserved.
+            #[allow(non_upper_case_globals)]
+            #[allow(non_upper_case_globals)]
             const PMODE_EL0t: u64 = 0;
+            #[allow(non_upper_case_globals)]
             const PMODE_EL1t: u64 = 4;
+            #[allow(non_upper_case_globals)]
             const PMODE_EL1h: u64 = 5;
             const PSTATE_USER: u64 = 0;
             if arch_info {
+                #[allow(non_upper_case_globals)]
                 match v & 0x1f {
                     PMODE_EL0t | PMODE_EL1t | PMODE_EL1h => return v,
                     _ => {}

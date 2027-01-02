@@ -264,12 +264,13 @@ fn cmdq_issue(base: u64, cmds: &[[u64; 2]]) -> bool {
         let prod_reg = crate::arch::aarch64::paging::pa_to_va(base + 0x98) as *mut u32;
         let cons_reg = crate::arch::aarch64::paging::pa_to_va(base + 0x9c) as *const u32;
         let mut prod = core::ptr::read_volatile(prod_reg);
-        let mut cons = core::ptr::read_volatile(cons_reg);
+        let cons = core::ptr::read_volatile(cons_reg);
         if prod & 0x8000_0000 != 0 { prod &= 0x7fff_ffff; }
-        if cons & 0x8000_0000 != 0 { cons &= 0x7fff_ffff; }
+        let cons = if cons & 0x8000_0000 != 0 { cons & 0x7fff_ffff } else { cons };
+        let _ = cons;
         let q_entries = 1u32 << CMDQ_LOG2SIZE;
         let q_mask = q_entries - 1;
-        let mut p = prod & q_mask;
+        let p = prod & q_mask;
         // Write the commands + CMD_SYNC (2 entries for the sync cmd? sync is
         // one 16-byte entry like any other command).
         let mut n = 0u32;
@@ -286,7 +287,6 @@ fn cmdq_issue(base: u64, cmds: &[[u64; 2]]) -> bool {
         let dst = (crate::arch::aarch64::paging::pa_to_va(cq) as *mut u64).add(slot * CMDQ_ENT_DWORDS);
         core::ptr::write_volatile(dst, sync[0]);
         core::ptr::write_volatile(dst.add(1), sync[1]);
-        n += 1;
         core::arch::asm!("dsb ishst", options(nomem, nostack));
         let new_prod = (prod + total) & 0x7fff_ffff;
         core::ptr::write_volatile(prod_reg, new_prod);

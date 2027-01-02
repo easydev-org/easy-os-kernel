@@ -33,6 +33,7 @@ pub fn bump_tick(core: usize) {
 /// Per-core cached user CR3 value (seL4 x64KSCurrentUserCR3): lets the
 /// context-switch path skip redundant CR3 writes when the address space has
 /// not changed.
+#[allow(dead_code)]
 pub static CUR_USER_CR3: [core::sync::atomic::AtomicU64; MAX_CPUS] = [
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
@@ -41,6 +42,7 @@ pub static CUR_USER_CR3: [core::sync::atomic::AtomicU64; MAX_CPUS] = [
 ];
 
 /// Per-core cached user FS_BASE (seL4 x86KSCurrentFSBase).
+#[allow(dead_code)]
 pub static CUR_USER_FS_BASE: [core::sync::atomic::AtomicU64; MAX_CPUS] = [
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
@@ -50,6 +52,7 @@ pub static CUR_USER_FS_BASE: [core::sync::atomic::AtomicU64; MAX_CPUS] = [
 
 /// Per-core cached user GS_BASE (seL4 x86KSCurrentGSBase): the cached value is
 /// the user GS base, stored in IA32_KERNEL_GS_BASE while the kernel runs.
+#[allow(dead_code)]
 pub static CUR_USER_GS_BASE: [core::sync::atomic::AtomicU64; MAX_CPUS] = [
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),

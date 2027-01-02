@@ -403,6 +403,7 @@ pub fn cpu_identity() -> ([u8; 12], u32) {
 /// nominal 1 GHz only if that fails too.
 static TSC_HZ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Set the calibrated TSC frequency (from the PIT measurement at boot).
+#[allow(dead_code)]
 pub fn set_tsc_hz(hz: u64) {
     if hz != 0 { TSC_HZ.store(hz, Ordering::Relaxed); }
 }

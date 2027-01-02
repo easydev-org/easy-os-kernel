@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use super::*;
-use super::vspace::{mapped_vs_id, cap_has_children};
+use super::vspace::mapped_vs_id;
 
 
 // ---------------------------------------------------------------------------

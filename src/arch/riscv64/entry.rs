@@ -461,6 +461,7 @@ pub struct TrapFrame {
 impl TrapFrame {
     #[allow(dead_code)]
     #[inline] pub fn x(&self, n: usize) -> u64 { if n >= 1 && n <= 31 { self.regs[n - 1] } else { 0 } }
+    #[allow(dead_code)]
     #[inline] pub fn set_x(&mut self, n: usize, v: u64) { if n >= 1 && n <= 31 { self.regs[n - 1] = v; } }
 }
 
@@ -471,6 +472,7 @@ fn trapwords_rv(f: &TrapFrame) -> [u64; crate::arch::TRAP_WORDS] {
     w[32] = f.mstatus;
     w
 }
+#[allow(dead_code)]
 fn words_apply_rv(f: &mut TrapFrame, w: &[u64]) {
     for i in 0..31 { if i < w.len() { f.regs[i] = w[i]; } }
     if w.len() > 31 { f.mepc = w[31]; }

@@ -2,13 +2,13 @@
 
 本报告对比上游 **seL4**（17.0.0-dev，参考配置 `MCS=y, SMP=y, IOMMU=y,
 VTX=y, X86_64_VTX_64BIT_GUESTS=y, ARM_HYPERVISOR_SUPPORT=y`）与 easyos
-（本仓库 `sel4-align` 分支）的内核机制。结论先行：
+（本仓库 `main`，v0.0.1）的内核机制。结论先行：
 
-> easyos 的 ABI、能力模型、对象模型、IPC、MCS 调度、VSpace/PageTable、
-> 中断、VCPU/IOMMU 已按 seL4 语义实现；剩余差异主要是内部对象来源
-> （PMM 而非 untyped）、若干平台扩展机制，以及审计清单中尚未处理的
-> 小项。完整审计与修复优先级见 `sel4-ref-audit` 分支的
-> `docs/sel4-align-fix-plan.md`。
+> easyos 的 ABI、能力模型、对象模型（对象状态位于各自 untyped 内存中的
+> 对象页内，无全局对象注册表、无调度器任务表）、IPC、MCS 调度、
+> VSpace/PageTable、中断、VCPU/IOMMU 已按 seL4 语义实现；剩余差异主要
+> 是若干平台扩展机制（见下表 ➕ 项）。完整审计与修复优先级见
+> `sel4-ref-audit` 分支的 `docs/sel4-align-fix-plan.md`。
 
 图例：✅ 对齐 / ⚠️ 部分对齐或有差异 / ➕ easyos 扩展 / ❌ 未对齐。
 

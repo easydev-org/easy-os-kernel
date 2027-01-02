@@ -18,7 +18,7 @@ pub(super) fn decode_asid_control_invocation(a: &Args, length: u64) -> Result<()
     let depth = get_arg(tid, 1);
     let untyped_cap = extra.caps[0];
     let root_cap = extra.caps[1];
-    let (untyped_id, block_size, is_device) = match untyped_cap.kind() {
+    let (_untyped_id, block_size, is_device) = match untyped_cap.kind() {
         ObjKind::Untyped(id) => (id, untyped_cap.block_size(), untyped_cap.is_device()),
         _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
     };

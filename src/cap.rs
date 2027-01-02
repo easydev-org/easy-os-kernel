@@ -368,6 +368,7 @@ impl Cap {
     #[inline] pub fn asid_pool_ptr(&self) -> u64 { pptr_decode((self.words[0] & 0x1fffffffff) << 11) }
 
     #[inline]
+    #[allow(unused_variables)]
     pub fn frame(id: u64, size: u64, vm_rights: u64, is_device: bool, map_type: u64,
                  mapped_asid: u64, mapped_addr: u64) -> Cap {
         #[cfg(target_arch = "x86_64")]
@@ -1059,8 +1060,6 @@ pub struct CapTable {
 impl CapTable {
     pub const fn new() -> Self { CapTable { ctes: core::ptr::null_mut(), bits: 0, owned: false } }
 
-    /// Base address of the CTE array (the CNode object id).
-    #[inline]
     /// Base address of the CTE array (the CNode object id, a kernel pptr).
     #[inline]
     pub fn base(&self) -> u64 { self.ctes as u64 }

@@ -432,6 +432,7 @@ fn trapwords_arm(f: &TrapFrame) -> [u64; crate::arch::TRAP_WORDS] {
     w[34] = f.sp;
     w
 }
+#[allow(dead_code)]
 fn words_apply_arm(f: &mut TrapFrame, w: &[u64]) {
     for i in 0..31 { if i < w.len() { f.x[i] = w[i]; } }
     if w.len() > 31 { f.elr = w[31]; }

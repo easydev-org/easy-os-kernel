@@ -17,8 +17,10 @@ static SBI_OK: AtomicBool = AtomicBool::new(false);
 /// Set while a probe ecall is in flight so the M-mode trap handler can turn
 /// the ECALL-from-M trap into a clean "unsupported" result.
 /// Probe guard read by the M-mode trap handler (single boot-time writer).
+#[allow(dead_code)]
 pub static PROBE_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Probe result slot (single boot-time writer).
+#[allow(dead_code)]
 pub static PROBE_RESULT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
 
 #[inline]
@@ -42,6 +44,7 @@ pub fn probe() -> bool {
     ok
 }
 
+#[allow(dead_code)]
 pub fn available() -> bool { SBI_OK.load(Ordering::SeqCst) }
 
 /// Program the next timer deadline (absolute `stime_value`).

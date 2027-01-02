@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "easy-abi"
-version = "0.1.0"
+version = "0.0.1"
 
 [[package]]
 name = "easyrt"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "easy-abi",
 ]

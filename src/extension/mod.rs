@@ -1,4 +1,5 @@
 //! easyos extensions — deliberate behaviour beyond the seL4 ABI / mechanism model.
+#![allow(dead_code)]
 //!
 //! Everything in this module is an **easyos extension** (see
 //! `docs/sel4-vs-easyos-comparison.md`, "➕ easyos 扩展"): it is not part of

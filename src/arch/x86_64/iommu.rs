@@ -397,14 +397,14 @@ fn process_faults(b: u64) {
     let mut fri = (fsts >> 8) & 0xff;
     loop {
         let fr = b + fro + (fri as u64) * 16;
-        let addr_lo = rd32(b, (fr - b));
+        let addr_lo = rd32(b, fr - b);
         let addr_hi = rd32(b, (fr - b) + 4);
         let sid = rd32(b, (fr - b) + 8) & 0xffff;
         let w12 = rd32(b, (fr - b) + 12);
         if w12 & (1 << 31) == 0 { break; }
         let fault_type = (w12 >> 30) & 1;
         let reason = w12 & 0xff;
-        let mut w = crate::serial::write_str;
+        let w = crate::serial::write_str;
         w("IOMMU: DMA ");
         w(if fault_type != 0 { "read" } else { "write" });
         w(" page fault from 0x");

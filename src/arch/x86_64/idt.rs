@@ -474,6 +474,7 @@ fn trapwords(f: &TrapFrame) -> [u64; crate::arch::TRAP_WORDS] {
     for i in 0..crate::arch::TRAP_WORDS { w[i] = unsafe { core::ptr::read(p.add(i)) }; }
     w
 }
+#[allow(dead_code)]
 fn words_apply(f: &mut TrapFrame, w: &[u64]) {
     let p = f as *mut TrapFrame as *mut u64;
     for i in 0..crate::arch::TRAP_WORDS { if i < w.len() { unsafe { core::ptr::write(p.add(i), w[i]) }; } }

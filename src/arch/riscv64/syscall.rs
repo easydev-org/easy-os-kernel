@@ -5,6 +5,7 @@
 
 use crate::abi::*;
 use crate::abi::arch_labels::*;
+#[allow(unused_imports)]
 use crate::cap::{Cap, ObjKind, Rights};
 use crate::cspace;
 use crate::error;

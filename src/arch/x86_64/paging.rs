@@ -149,7 +149,7 @@ fn global_root() -> u64 {
         let kpt = alloc_table();
         *pdptp.add(511) = va_to_pa(kpd) | PTE_PRESENT | PTE_WRITE;
         *(kpd as *mut u64).add(0) = va_to_pa(kpt) | PTE_PRESENT | PTE_WRITE;
-        let kptp = (kpt as *mut u64);
+        let kptp = kpt as *mut u64;
         let dev_flags = PTE_PRESENT | PTE_WRITE | PTE_PCD | PTE_PWT | PTE_GLOBAL;
         // PPTR_APIC = KDEV_BASE (index 0), PPTR_IOAPIC_START = +0x1000 (1),
         // PPTR_DRHU_START = +0x2000 (2..): filled as IOMMUs are discovered.
@@ -818,7 +818,7 @@ pub fn unmap_frame_sized(pml4: u64, frame: u64, size: u64) -> usize {
         lo < lhi && hi > base
     };
     unsafe {
-        let pml4p = (pml4 as *mut u64);
+        let pml4p = pml4 as *mut u64;
         for i4 in 0..508usize {
             let e4 = *pml4p.add(i4);
             if e4 & PTE_PRESENT == 0 { continue; }
@@ -1057,7 +1057,7 @@ pub fn unmap_frame(pml4: u64, frame: u64) -> usize {
     let want = frame & !0xfff;
     let mut cleared = 0;
     unsafe {
-        let pml4p = (pml4 as *mut u64);
+        let pml4p = pml4 as *mut u64;
         for i4 in 0..508usize {
             let e4 = *pml4p.add(i4);
             if e4 & PTE_PRESENT == 0 {

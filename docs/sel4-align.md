@@ -1,4 +1,4 @@
-# seL4 alignment status (branch `sel4-align`)
+# seL4 alignment status (release v0.0.1, branch `main`)
 
 Formal verification is out of scope; this document tracks functional /
 authority-model alignment with seL4 in the kernel repository, verified by
@@ -39,7 +39,9 @@ full re-audit of `e3b97184` with fix priority P0–P3). `docs/sel4-beyond-seL4.m
 - Per-thread IPC buffer: 1024 bytes at the address supplied by
   `TCB_SetIPCBuffer` (root task gets the kernel-selected `BootInfo.ipcBuffer`,
   `IPC_BUF_VA` on x86/aarch64 = `0x80_3000_0000`, riscv = `0x23_1000_0000`);
-  tasks sharing a VSpace get distinct VAs (`IPC_BUF_VA + tid*4096`).
+  tasks sharing a VSpace get distinct VAs derived from the TCB handle
+  (`IPC_BUF_VA + ((handle >> 12) & 0xff) * 4096`; ring 3 supplies its own
+  address via `TCB_SetIPCBuffer`).
 - MessageInfo/MR/IPC buffer layout per `libsel4` (word 0 msgInfo, words 2..9
   MR0..7, words 14..21 extraCaps CPtrs, word 22 receive badge).
 
@@ -233,11 +235,13 @@ reference + ktest name here and in `run_invariants`.
   inside the 16 KiB VCPU object memory (the MSR bitmap is the shared
   kernel-wide static page as in seL4); aarch64 VCPU state (`Vcpu`: GPRs, EL1
   system regs, vGIC list registers, host EL1 save area) lives inside the 4 KiB
-  VCPU object memory. The kernel Entry pool has been eliminated: all object
-  metadata now lives in-object (TCB/VSpace/VCPU/Notification/SchedContext
-  Entries) or in kernel-global tables/registries keyed by object id (Frame,
-  PageTable, ASID pool, Endpoint, Reply, Untyped, CNode, IrqHandler, IoPort,
-  IOSpace, EPT/IOPageTable).
+  VCPU object memory. The kernel Entry pool and the global object
+  registries have been eliminated: all object metadata lives in the object's
+  own untyped memory (TCB/VSpace/VCPU/Notification/SchedContext/Endpoint/
+  Reply state + in-object `Entry`), in the capability itself (Frame/PageTable/
+  IOPort/IOSpace/EPT mapping fields), or in the per-type kernel tables that
+  seL4 itself keeps (the IRQ state table, the ASID table, the `asid_map_t`
+  array inside the ASID pool object, and the PMM's boot-untyped ranges).
 - Object/side-table convergence (largely completed; the remaining notes
   below record the history). `Cap` is now the seL4 16-byte `cap_t` tagged
   union (two words, 5-bit `capType` in bits 59..63) with a 16-byte
@@ -281,15 +285,14 @@ reference + ktest name here and in `run_invariants`.
   the global object directory no longer exists: every live Entry-backed
   object is linked into an intrusive live-object list through its own in-object
   `Entry::next_live`, and object ids are the Entry addresses themselves
-  (validated by the Entry's magic). The scheduler no longer keeps a mirror copy of
-  thread state: `Task` is `TcbObjectState` (one struct), a TCB-bound thread's
-  scheduler slot points directly at the TCB object's own `tcb_t` in untyped
-  memory, and only the tid -> TCB-pointer vector remains as the scheduler
-  index (the equivalent of seL4's TCB pointer lookups; it is not an object
-  directory — object identity and metadata live in the object's own Entry). Every thread
-  (including the root task: `sched::spawn` creates its TCB object first and
-  `grant_root_caps` reuses it) has its scheduler slot bound directly to its
-  TCB object's `tcb_t`; no standalone scheduler `Task` memory is allocated.
+  (validated by the Entry's magic). The scheduler keeps no mirror copy of
+  thread state and no task table: `Task` is `TcbObjectState` (one struct), a
+  thread handle is the kernel pointer (`tcb_t*`) of the TCB object's own
+  in-memory state (0 = idle/none, seL4 `tcb_t*`), and every thread (including
+  the root task: `sched::spawn` creates its TCB object first and
+  `grant_root_caps` reuses it) is identified by that handle; thread iteration
+  walks the live TCB objects. No standalone scheduler `Task` memory is
+  allocated.
   `Entry` no longer carries copies of Endpoint/Notification/Reply/
   SchedContext state, the notification bound TCB (seL4 `ntfnBoundTCB`) or the
   VCPU bound TCB: those all resolve from the object's own untyped memory /
@@ -328,26 +331,26 @@ reference + ktest name here and in `run_invariants`.
   `untyped_parent`/`untyped_children`, and `FrameState` is folded into the
   flat `Entry` record (`mmio_len` carries the frame size / PageTable level /
   VCPU size, `device` the MMIO flag). CNode capability tables are no longer
-  embedded in `Entry`: a CNode's `CapTable` (the descriptor of its `cte_t`
-  array, which itself lives in the CNode's untyped memory) is kept in a
-  kernel-global CNode table keyed by CNode object id, with the radix in
-  `Entry.mmio_len`. Untyped objects have no `Entry` at all: an untyped object
+  embedded in `Entry`: a CNode's `cte_t` array lives in the CNode's untyped
+  memory, its radix is carried by the capability, and the kernel keeps only a
+  derived `CapTable` view cache validated against the object's Entry (no
+  descriptor map). Untyped objects have no `Entry` at all: an untyped object
   is the memory region itself (id = region base, as in seL4), with
-  size/device in a kernel-global untyped table. Frame, PageTable, ASID pool,
-  Endpoint and Reply objects have no `Entry` at all either: their object id
-  is the physical page / table page / pool page / untyped memory address, and
-  their metadata lives in kernel-global tables (Frame table: base/size/
-  device/freeable; PageTable table: pa/level/borrowed/freeable; ASID pool
-  registry keyed by page base; Endpoint/Reply registries of live bases, with
-  wait queues / `reply_t` read directly from object memory). CNode (id = CTE
-  array base), IrqHandler (id = IRQ line), IoPort (tagged id), IOSpace (id =
-  IOMMU root page), EPT PML4/PDPT/PD/PT and I/O page tables (id = table page)
-  are likewise represented by kernel-global registries / tables, not Entries.
-  The kernel Entry pool has been eliminated, and so has the object directory:
-  live Entry-backed objects form an intrusive list through `Entry::next_live`
-  in their own untyped memory, and `init_object_table` reserves nothing.
+  size/device/allocated state tracked by the capability and its MDB children
+  (no kernel-global untyped table). Frame, PageTable, ASID pool, Endpoint,
+  Reply, CNode, IoPort, IOSpace, EPT and I/O page-table objects are
+  self-describing: their object id is the physical page / table page / pool
+  page / untyped memory address (or the IRQ line for IrqHandler / a tagged
+  id for IoPort), mapping metadata lives in the capability itself
+  (seL4 `Arch_finaliseCap`), and wait queues / `reply_t` are read directly
+  from object memory. The kernel Entry pool has been eliminated, and so has
+  the object directory: live Entry-backed objects form an intrusive list
+  through `Entry::next_live` in their own untyped memory, and
+  `init_object_table` reserves nothing.
 - (removed) `easyos_payload` / `EASY_BOOTINFO_PAYLOAD` boot chunk (seL4-legal extra
   BootInfo chunk, platform extension).
+- (removed) scheduler task table `TASKS_VEC` (see "object registries" above);
+  thread handles are `tcb_t*` pointers, as in seL4.
 - x86 VMM MSR switching follows seL4's manual `wrmsr` mechanism (neither
   seL4 nor easyos uses VMCS MSR load/store lists): guest `STAR/LSTAR/CSTAR/
   FMASK` and `KERNEL_GS_BASE` are written unconditionally before entry, and
@@ -463,9 +466,10 @@ Remaining tracked structural deviations (not behavioural / ABI-visible):
   kernel stack top in U-mode; `this_cpu()` is derived from the SP offset into
   `_kernel_stacks` (S-mode cannot read `mhartid`); `pptr_decode` sign-extends
   from bit 38 for Sv39.
-- **object registries** (partially resolved): the EPT, I/O page-table,
+- **object registries** (resolved): the EPT, I/O page-table,
   I/O-port and ASID-pool registries (`EPTS`, `IOPTS`, `IOPORT_REGS`,
-  `ASID_POOLS`) are removed:
+  `ASID_POOLS`, `FRAMES`, `KERNEL_FRAMES`, `PAGETABLES`, `TCB_CTES`, `CNODES`,
+  `CNODE_MAP`, `UNTYPEDS` and `TASKS_VEC`) are removed:
   * EPT/IOPT objects are self-describing (capability kind EptPml4/EptPdpt/
     EptPd/EptPt/IoPageTable; `asid_map_ept` stores the root pptr and
     `findEPTForASID` resolves it, as in seL4 `src/arch/x86/kernel/ept.c`;

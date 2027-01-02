@@ -2,7 +2,6 @@
 #![allow(dead_code)]
 
 use super::*;
-use crate::pmm;
 
 /// Per-root TLB generation + canonical PCID (ASID). A VSpace's PCID belongs to
 /// the VSpace, not to a task (seL4: ASID is a property of the address space), so

@@ -15,6 +15,7 @@
 //!
 //! This is a seL4 feature (not an easyos extension): the syscall numbers and
 //! the record layout follow seL4 exactly.
+#![allow(dead_code)]
 
 /// `kernel_entry_t` path values (seL4 libsel4 benchmark_track_types.h).
 pub const ENTRY_UNKNOWN: u64 = 0;

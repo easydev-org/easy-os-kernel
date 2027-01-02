@@ -1,7 +1,7 @@
 //! Scheduler and thread management (seL4 task model).
 #![allow(dead_code)]
 
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::SyncCell;
 
 use crate::cap::{Cap, CapTable, ObjKind};
@@ -782,6 +782,7 @@ fn return_to_user_core(core: usize) -> ! {
                 let t = task_ref(tid);
                 (t.cr3, t.tls_base, t.extra_gp, t.fpu_disabled, t.regs.as_ptr())
             };
+            let _ = (extra_gp, fptr);
             #[cfg(target_arch = "x86_64")]
             {
                 if cr3 != 0 {
@@ -1333,6 +1334,7 @@ pub(crate) fn rel_remove_locked(tid: usize) {
 
 /// seL4 `release_q_non_empty_and_ready`: head of the release queue is ready
 /// (head.rTime <= ksCurTime).
+#[allow(non_snake_case)]
 pub(crate) unsafe fn REL_HEAD_GET(core: usize) -> u64 { REL_HEAD[core & (MAX_CORES - 1)].load(Ordering::Relaxed) }
 pub(crate) fn rq_dec_u32(v: u64) -> Option<usize> { if v == 0 { None } else { Some(v as usize) } }
 
@@ -1618,6 +1620,7 @@ fn live_vspace_mask(root: u64, me: usize) -> u32 {
 
 pub fn shootdown_vspace_sync(root: u64, pcid: u16) {
     if root == 0 { return; }
+    let _ = pcid;
     let me = crate::smp::this_cpu() & (MAX_CORES - 1);
     #[cfg(target_arch = "x86_64")]
     {
@@ -2321,8 +2324,10 @@ mod fastpath;
 mod ipc;
 pub mod mcs;
 mod task;
+#[allow(unused_imports)]
 pub use fastpath::*;
 pub use ipc::*;
+#[allow(unused_imports)]
 pub use mcs::*;
 pub use task::*;
 

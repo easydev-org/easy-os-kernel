@@ -208,7 +208,6 @@ pub(crate) fn fastpath_reply_recv(tid: usize, cptr: u64, info: u64, reply_cptr: 
         st.pending_reply_obj = reply_obj;
         st.queued_recv_ep = ep_id;
     }
-    let sc_before = cur.sc_obj;
     let sc_ptr_before = cur.sc_ptr;
     // seL4 ReplyRecv: re-link the reply to the server (BlockedOnReceive with
     // replyCanGrant) and pop it from the SC call stack (validated head) in a

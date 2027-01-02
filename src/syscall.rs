@@ -30,7 +30,7 @@ pub(crate) mod untyped;
 pub(crate) mod vcpu;
 pub(crate) mod vspace;
 
-pub(crate) use cnode::{delete_slot, empty_slot_and_finalise, finalise_cap, finalise_cap_value, insert_cap_with_mdb};
+pub(crate) use cnode::{empty_slot_and_finalise, finalise_cap, finalise_cap_value};
 use asid::{decode_asid_control_invocation, decode_asid_pool_invocation};
 use cnode::decode_cnode_invocation;
 use domain::decode_domain_invocation;
@@ -502,7 +502,7 @@ fn cap_type_word_cap(cap: &Cap) -> u64 {
 /// kernel objects and the capability map in capDL text format. Root/idle TCBs
 /// are skipped like seL4's `print_objects`/`print_caps`.
 fn debug_capdl_dump(tid: usize) {
-    let mut w = crate::serial::write_str;
+    let w = crate::serial::write_str;
     w("[capdl] arch ");
     w(crate::arch::arch_syscall::ARCH_NAME);
     w("\nobjects {\n");
