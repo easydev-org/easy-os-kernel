@@ -475,9 +475,13 @@ Remaining tracked structural deviations (not behavioural / ABI-visible):
     destroy), no descriptor map.
   Still global: `TASKS_VEC` (scheduler task slots; the `tcb_t` state itself
   lives in the TCB object's untyped memory).
-- **syscall.rs** is a single module (~4.5k lines) with per-arch cfg branches
-  and direct `arch::x86_64` EPT/IOAPIC references; seL4 splits invocations
-  per object (`src/object/*.c`, `src/arch/*/kernel/vspace.c`).
+- **syscall.rs** has been split per object (`src/syscall/<object>.rs`:
+  asid, cnode, domain, ept, ioport, irq, schedctx, tcb, untyped, vcpu,
+  vspace — mirroring seL4 `src/object/*.c` + `src/arch/*/kernel/vspace.c`);
+  the main file keeps `dispatch`/fastpath/`handle_*`/`Args` and is ~1.1k
+  lines. Per-arch `cfg` branches remain inside the object decoders (seL4 has
+  per-arch vspace/objecttype files instead), and no `arch::x86_64` etc. names
+  remain (all through `crate::arch::` interfaces).
 
 ### Global untyped bookkeeping table (`UNTYPEDS`) — resolved
 
