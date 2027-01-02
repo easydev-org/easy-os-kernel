@@ -947,7 +947,13 @@ pub const fn pptr_encode(p: u64) -> u64 { p & ptr_mask() }
 #[inline(always)]
 pub const fn pptr_decode(v: u64) -> u64 {
     let v = v & ptr_mask();
-    if v & (1 << 47) != 0 { v | 0xffff_0000_0000_0000 } else { v }
+    // Sv39 canonical addresses: bits 63..39 are the sign extension of bit 38
+    // (seL4 `base 64(39,1)` / field_high 39). x86/aarch64 use 48-bit VAs with
+    // sign extension from bit 47.
+    #[cfg(target_arch = "riscv64")]
+    { if v & (1 << 38) != 0 { v | !0x7f_ffff_ffff } else { v } }
+    #[cfg(not(target_arch = "riscv64"))]
+    { if v & (1 << 47) != 0 { v | 0xffff_0000_0000_0000 } else { v } }
 }
 
 pub const fn frame_size_bits(size: u8) -> u32 {

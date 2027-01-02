@@ -36,7 +36,7 @@ fn ppn_pa(e: u64) -> u64 { ((e >> 10) & PPN_MASK) << 12 }
 /// frames). Returns its physical address.
 pub fn create_root() -> Option<u64> {
     let base = pmm::alloc_contiguous_aligned(4, 0x4000)?;
-    unsafe { core::ptr::write_bytes(base as *mut u8, 0, 4 * pmm::FRAME_SIZE) };
+    unsafe { core::ptr::write_bytes(crate::arch::riscv64::paging::pa_to_va(base) as *mut u8, 0, 4 * pmm::FRAME_SIZE) };
     Some(base)
 }
 
@@ -53,7 +53,7 @@ pub fn destroy_root_children(root: u64) {
     if root == 0 { return; }
     // Root: 2048 entries over 4 frames.
     for i in 0..2048usize {
-        let e = unsafe { core::ptr::read_volatile((root as *mut u64).add(i)) };
+        let e = unsafe { core::ptr::read_volatile((crate::arch::riscv64::paging::pa_to_va(root) as *mut u64).add(i)) };
         if e & V == 0 || e & (R | W | X) != 0 { continue; }
         let l1 = ppn_pa(e);
         if l1 != 0 { free_level(l1, 1); }
@@ -71,7 +71,7 @@ pub fn destroy_root(root: u64) {
 fn free_level(table: u64, level: u32) {
     if level > 0 {
         for i in 0..512usize {
-            let e = unsafe { core::ptr::read_volatile((table as *mut u64).add(i)) };
+            let e = unsafe { core::ptr::read_volatile((crate::arch::riscv64::paging::pa_to_va(table) as *mut u64).add(i)) };
             if e & V == 0 || e & (R | W | X) != 0 { continue; }
             let child = ppn_pa(e);
             if child != 0 { free_level(child, level - 1); }
@@ -82,12 +82,12 @@ fn free_level(table: u64, level: u32) {
 
 fn alloc_table() -> Option<u64> {
     let f = pmm::alloc_frame()?;
-    unsafe { core::ptr::write_bytes(f as *mut u8, 0, pmm::FRAME_SIZE) };
+    unsafe { core::ptr::write_bytes(crate::arch::riscv64::paging::pa_to_va(f) as *mut u8, 0, pmm::FRAME_SIZE) };
     Some(f)
 }
 
 fn ensure_child(table: u64, i: usize) -> Option<u64> {
-    let e = unsafe { core::ptr::read_volatile((table as *mut u64).add(i)) };
+    let e = unsafe { core::ptr::read_volatile((crate::arch::riscv64::paging::pa_to_va(table) as *mut u64).add(i)) };
     if e & V != 0 {
         // A valid leaf (megapage: R|W|X set) blocks the walk: never overwrite
         // it with a new lower-level table (same rule as x86 EPT / aarch64
@@ -97,7 +97,7 @@ fn ensure_child(table: u64, i: usize) -> Option<u64> {
         if pa != 0 { return Some(pa); }
     }
     let child = alloc_table()?;
-    unsafe { core::ptr::write_volatile((table as *mut u64).add(i), (pte_ppn(child) << 10) | V) };
+    unsafe { core::ptr::write_volatile((crate::arch::riscv64::paging::pa_to_va(table) as *mut u64).add(i), (pte_ppn(child) << 10) | V) };
     Some(child)
 }
 
@@ -121,18 +121,18 @@ pub fn map(root: u64, gpa: u64, hpa: u64, size: u64, perms: u64) -> bool {
     let i0 = ((gpa >> 12) & 0x1ff) as usize;
     let l1 = match ensure_child(root, i2) { Some(t) => t, None => return false };
     if size == 0x20_0000 {
-        let e = unsafe { core::ptr::read_volatile((l1 as *mut u64).add(i1)) };
+        let e = unsafe { core::ptr::read_volatile((crate::arch::riscv64::paging::pa_to_va(l1) as *mut u64).add(i1)) };
         if e & V != 0 { return false; }
         let f = leaf_flags(perms);
-        unsafe { core::ptr::write_volatile((l1 as *mut u64).add(i1), (pte_ppn(hpa) << 10) | f) };
+        unsafe { core::ptr::write_volatile((crate::arch::riscv64::paging::pa_to_va(l1) as *mut u64).add(i1), (pte_ppn(hpa) << 10) | f) };
         tlbi_stage2();
         return true;
     }
     let l0 = match ensure_child(l1, i1) { Some(t) => t, None => return false };
-    let e = unsafe { core::ptr::read_volatile((l0 as *mut u64).add(i0)) };
+    let e = unsafe { core::ptr::read_volatile((crate::arch::riscv64::paging::pa_to_va(l0) as *mut u64).add(i0)) };
     if e & V != 0 { return false; }
     let f = leaf_flags(perms);
-    unsafe { core::ptr::write_volatile((l0 as *mut u64).add(i0), (pte_ppn(hpa) << 10) | f) };
+    unsafe { core::ptr::write_volatile((crate::arch::riscv64::paging::pa_to_va(l0) as *mut u64).add(i0), (pte_ppn(hpa) << 10) | f) };
     tlbi_stage2();
     true
 }
@@ -146,17 +146,17 @@ pub fn unmap(root: u64, gpa: u64) -> bool {
     let e2 = unsafe { core::ptr::read_volatile((root as *mut u64).add(i2)) };
     if e2 & V == 0 || e2 & (R | W | X) != 0 { return false; }
     let l1 = ppn_pa(e2);
-    let e1 = unsafe { core::ptr::read_volatile((l1 as *mut u64).add(i1)) };
+    let e1 = unsafe { core::ptr::read_volatile((crate::arch::riscv64::paging::pa_to_va(l1) as *mut u64).add(i1)) };
     if e1 & V == 0 { return false; }
     if e1 & (R | W | X) != 0 {
-        unsafe { core::ptr::write_volatile((l1 as *mut u64).add(i1), 0) };
+        unsafe { core::ptr::write_volatile((crate::arch::riscv64::paging::pa_to_va(l1) as *mut u64).add(i1), 0) };
         tlbi_stage2();
         return true;
     }
     let l0 = ppn_pa(e1);
-    let e0 = unsafe { core::ptr::read_volatile((l0 as *mut u64).add(i0)) };
+    let e0 = unsafe { core::ptr::read_volatile((crate::arch::riscv64::paging::pa_to_va(l0) as *mut u64).add(i0)) };
     if e0 & V == 0 { return false; }
-    unsafe { core::ptr::write_volatile((l0 as *mut u64).add(i0), 0) };
+    unsafe { core::ptr::write_volatile((crate::arch::riscv64::paging::pa_to_va(l0) as *mut u64).add(i0), 0) };
     tlbi_stage2();
     true
 }
@@ -170,14 +170,14 @@ pub fn translate(root: u64, gpa: u64) -> Option<(u64, u64)> {
     let e2 = unsafe { core::ptr::read_volatile((root as *mut u64).add(i2)) };
     if e2 & V == 0 || e2 & (R | W | X) != 0 { return None; }
     let l1 = ppn_pa(e2);
-    let e1 = unsafe { core::ptr::read_volatile((l1 as *mut u64).add(i1)) };
+    let e1 = unsafe { core::ptr::read_volatile((crate::arch::riscv64::paging::pa_to_va(l1) as *mut u64).add(i1)) };
     if e1 & V == 0 { return None; }
     if e1 & (R | W | X) != 0 {
         let base = ppn_pa(e1) & !0x1f_ffff;
         return Some((base | (gpa & 0x1f_ffff), decode_perms(e1)));
     }
     let l0 = ppn_pa(e1);
-    let e0 = unsafe { core::ptr::read_volatile((l0 as *mut u64).add(i0)) };
+    let e0 = unsafe { core::ptr::read_volatile((crate::arch::riscv64::paging::pa_to_va(l0) as *mut u64).add(i0)) };
     if e0 & V == 0 { return None; }
     Some(((ppn_pa(e0) & !0xfff) | (gpa & 0xfff), decode_perms(e0)))
 }

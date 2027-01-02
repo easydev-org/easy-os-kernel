@@ -1,10 +1,12 @@
 //! riscv64 NS16550-compatible UART (QEMU virt @ 0x1000_0000) — same API as the
 //! x86/aarch64 serial modules so shared core code is unchanged.
-const UART0: usize = 0x1000_0000;
+const UART0_PA: usize = 0x1000_0000;
+#[inline(always)]
+fn uart0() -> usize { crate::arch::riscv64::paging::pa_to_va(UART0_PA as u64) as usize }
 unsafe fn putc_raw(c: u8) {
-    let l = (UART0 + 5) as *const u8;
+    let l = (uart0() + 5) as *const u8;
     while (core::ptr::read_volatile(l) & 0x20) == 0 {}
-    core::ptr::write_volatile(UART0 as *mut u8, c);
+    core::ptr::write_volatile(uart0() as *mut u8, c);
 }
 pub fn init() {}
 pub fn write_byte(b: u8) {

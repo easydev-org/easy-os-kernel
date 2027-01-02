@@ -70,6 +70,7 @@ impl Arch for Riscv64 {
     fn detach_table(space: u64, level: u64, vaddr: u64, child_pa: u64) -> bool { crate::arch::riscv64::paging::detach_table(space, level, vaddr, child_pa) }
     fn attach_table_auto(space: u64, vaddr: u64, child_pa: u64) -> Option<u64> { crate::arch::riscv64::paging::attach_table_auto(space, vaddr, child_pa) }
     fn detach_table_auto(space: u64, vaddr: u64, child_pa: u64) -> bool { crate::arch::riscv64::paging::detach_table_auto(space, vaddr, child_pa) }
+    fn resolve_leaf(space: u64, vaddr: u64) -> Option<(u64, u64, bool)> { crate::arch::riscv64::paging::resolve_leaf(space, vaddr) }
 
     fn tlb_flush_all() { unsafe { core::arch::asm!("sfence.vma", options(nomem, nostack)); } }
     fn counter() -> u64 {

@@ -448,9 +448,21 @@ Remaining tracked structural deviations (not behavioural / ABI-visible):
   the per-task user VSpace (no kernel mappings), `pa_to_va(pa) = PPTR_BASE +
   pa`, `va_to_pa`/`kimg_pa` handle the image window, and all platform MMIO
   (UART/GIC/GICH/GICV/SMMU) and DTB/ACPI reads go through `pa_to_va`.
-- **riscv64 direct map**: still identity-linked (satp single root; the
-  high-half window needs `L2[256..]` direct map + image at `KERNEL_ELF_BASE`
-  + low identity removal) — the remaining follow-up.
+- **riscv64 S-mode + direct map**: migrated to the seL4 model — the kernel
+  runs in S-mode (M-mode boot shim in `.boot` at physical `0x80000000` opens
+  PMP, delegates exceptions/interrupts, implements a minimal SBI for
+  `set_timer`/`send_ipi`/`get_spec_version` via the CLINT and injects
+  STIP/SSIP, builds the Sv39 root and `mret`s to the high-half S entry). The
+  Sv39 root uses the seL4 layout: `PPTR_BASE = 0xffffffc000000000` direct map
+  (L2[256..510] 1 GiB leaves), `KERNEL_ELF_BASE = PPTR_TOP = 0xffffffff80000000`
+  (L2[510] aliasing L2[258], 2 MiB blocks covering 0x80000000..0xc0000000),
+  `KDEV_BASE` L2[511] reserved; user VSpace roots copy the shared kernel half
+  L2[256..512]. Platform MMIO (UART/PLIC/CLINT) and DTB/ACPI reads go through
+  `pa_to_va`; PLIC uses the S-mode context (2*hart+1); traps use
+  `stvec/sepc/sstatus/scause/stval/sret` with `sscratch` = 0 in S-mode and the
+  kernel stack top in U-mode; `this_cpu()` is derived from the SP offset into
+  `_kernel_stacks` (S-mode cannot read `mhartid`); `pptr_decode` sign-extends
+  from bit 38 for Sv39.
 - **object registries** (partially resolved): the EPT, I/O page-table,
   I/O-port and ASID-pool registries (`EPTS`, `IOPTS`, `IOPORT_REGS`,
   `ASID_POOLS`) are removed:

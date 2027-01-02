@@ -10,7 +10,7 @@ pub const STARTUP_VA: u64 = 0x2C_0000_0000;
 pub const SHARED_VA_STRIDE: u64 = 0x1000;
 
 /// Enter U-mode with the full register frame from the TCB register context
-/// (35 u64 words: regs[0..31] = x1..x31, mepc, mstatus, mcause, mtval).
+/// (35 u64 words: regs[0..31] = x1..x31, sepc, sstatus, scause, stval).
 pub unsafe fn enter_user_frame(space: u64, frame: *const u64) -> ! {
     crate::arch::riscv64::paging::load_cr3(space);
     // t4 (x29) is the frame base during the restore, then the base itself is
@@ -19,8 +19,8 @@ pub unsafe fn enter_user_frame(space: u64, frame: *const u64) -> ! {
     core::arch::asm!(
         "fence.i",
         "mv t4, {f}",
-        "ld t3, 248(t4)", "csrw mepc, t3",
-        "ld t3, 256(t4)", "li t5, 0x6000", "or t3, t3, t5", "csrw mstatus, t3",
+        "ld t3, 248(t4)", "csrw sepc, t3",
+        "ld t3, 256(t4)", "li t5, 0x6000", "or t3, t3, t5", "csrw sstatus, t3",
         "ld x1, 0(t4)",
         "ld x2, 8(t4)",
         "ld x3, 16(t4)",
@@ -53,21 +53,22 @@ pub unsafe fn enter_user_frame(space: u64, frame: *const u64) -> ! {
         "ld x30, 232(x5)",
         "ld x31, 240(x5)",
         "ld x5, 32(x5)",
-        "mret",
+        "sret",
         f = in(reg) f,
         options(noreturn),
     );
 }
 
 /// Enter U-mode restoring the full TCB register frame + FPU state, and set
-/// mscratch to this CPU's static kernel stack top `ksp`. Never returns.
+/// sscratch to this CPU's static kernel stack top `ksp` (so the trap vector
+/// switches from the user stack to the kernel stack). Never returns.
 pub unsafe fn enter_user_frame_fpu(space: u64, frame: *const u64, fpu: *const u8, ksp: u64) -> ! {
     // The caller (return_to_user_core) has already loaded satp when the
     // address space changed; do not sfence.vma on every same-space return.
     let _ = space;
     core::arch::asm!(
         "fence.i",
-        "csrw mscratch, {ksp}",
+        "csrw sscratch, {ksp}",
         "fld f0,   0(t3)",
         "fld f1,   8(t3)",
         "fld f2,  16(t3)",
@@ -102,8 +103,8 @@ pub unsafe fn enter_user_frame_fpu(space: u64, frame: *const u64, fpu: *const u8
         "fld f31,248(t3)",
         "ld t3, 256(t3)",
         "fscsr t3",
-        "ld t3, 248(t4)", "csrw mepc, t3",
-        "ld t3, 256(t4)", "li t5, 0x6000", "or t3, t3, t5", "csrw mstatus, t3",
+        "ld t3, 248(t4)", "csrw sepc, t3",
+        "ld t3, 256(t4)", "li t5, 0x6000", "or t3, t3, t5", "csrw sstatus, t3",
         "ld x1, 0(t4)",
         "ld x2, 8(t4)",
         "ld x3, 16(t4)",
@@ -136,7 +137,7 @@ pub unsafe fn enter_user_frame_fpu(space: u64, frame: *const u64, fpu: *const u8
         "ld x30, 232(x5)",
         "ld x31, 240(x5)",
         "ld x5, 32(x5)",
-        "mret",
+        "sret",
         ksp = in(reg) ksp,
         in("t3") fpu,
         in("t4") frame as usize,
@@ -147,27 +148,25 @@ pub unsafe fn enter_user_frame_fpu(space: u64, frame: *const u64, fpu: *const u8
 /// Enter U-mode at `entry` (a0=arg) in `space`, stack `user_rsp`. Never returns.
 pub unsafe fn enter_user_iretq(space: u64, entry: u64, user_rsp: u64, arg: u64) -> ! {
     crate::arch::riscv64::paging::load_cr3(space);
-    // mstatus setup in Rust (clear MIE, set MPIE, clear MPP -> U), then a minimal
-    // asm that only writes mepc/satp/sp/a0 and mret. Clobbering is declared so the
-    // compiler does not place any input operand in a register the asm overwrites
-    // (a previous version used t0..t4 undeclared, corrupting the mepc operand).
+    // sstatus setup in Rust (clear SIE, set SPIE, clear SPP -> U), then a minimal
+    // asm that only writes sepc/satp/sp/a0 and sret.
     let mut ms: u64;
-    core::arch::asm!("csrr {}, mstatus", out(reg) ms);
-    ms &= !(1u64 << 3);        // MIE = 0
-    ms |= 1u64 << 7;           // MPIE = 1
-    ms &= !(3u64 << 11);       // MPP = 0 (U)
+    core::arch::asm!("csrr {}, sstatus", out(reg) ms);
+    ms &= !(1u64 << 1);        // SIE = 0
+    ms |= 1u64 << 5;           // SPIE = 1
+    ms &= !(1u64 << 8);        // SPP = 0 (U)
     ms |= 3u64 << 13;          // FS = Dirty (U-mode FP enabled)
     let satp: u64;
     core::arch::asm!("csrr {}, satp", out(reg) satp);
     core::arch::asm!(
-        "csrw mstatus, {ms}",
-        "csrw mepc, {e}",
+        "csrw sstatus, {ms}",
+        "csrw sepc, {e}",
         "csrw satp, {s}",
         "sfence.vma",
         "fence.i",              // I-cache coherence: user code was just written by stores
         "mv sp, {sp}",
         "mv a0, {arg}",
-        "mret",
+        "sret",
         ms = in(reg) ms,
         e = in(reg) entry,
         s = in(reg) satp,
@@ -191,9 +190,9 @@ pub fn build_from_segments(segs: &[crate::sched::Seg], _stack_top: u64) -> Optio
     let span = end - base;
     let frames = ((span + pg::PAGE - 1) / pg::PAGE) as usize;
     let phys = crate::pmm::alloc_contiguous(frames)?;
-    unsafe { core::ptr::write_bytes(phys as *mut u8, 0, frames * pg::PAGE as usize) };
+    unsafe { core::ptr::write_bytes(pg::pa_to_va(phys) as *mut u8, 0, frames * pg::PAGE as usize) };
     for s in segs {
-        let dst = (phys + (s.vaddr - base)) as *mut u8;
+        let dst = (pg::pa_to_va(phys) + (s.vaddr - base)) as *mut u8;
         if s.filesz > 0 { unsafe { core::ptr::copy_nonoverlapping(s.src as *const u8, dst, s.filesz as usize) }; }
     }
     let mut off = 0u64;

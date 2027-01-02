@@ -1,32 +1,35 @@
 //! riscv64 PLIC (Platform-Level Interrupt Controller) — QEMU virt at
-//! 0x0c00_0000. The kernel runs in M-mode, so external device interrupts are
-//! delivered as machine external interrupts (mcause = 0x8000_0000_0000_000B).
-//! A ring-3 driver binds an IRQHandler (source number from the DTB) to a
-//! Notification; `route(source)` enables that source for the boot hart's
-//! M-mode context and raises its priority above the threshold.
+//! 0x0c00_0000. The kernel runs in S-mode, so external device interrupts are
+//! delivered as supervisor external interrupts (scause 0x8000_0000_0000_0009)
+//! through the hart's S-mode PLIC context (context 2*hart + 1; context 0/2 are
+//! the M-mode contexts). A ring-3 driver binds an IRQHandler (source number
+//! from the DTB) to a Notification; `route(source)` enables that source for the
+//! current hart's S-mode context.
 #![allow(dead_code)]
 
 pub const PLIC_BASE: usize = 0x0c00_0000;
-/// Hart 0 M-mode context (QEMU virt: context 0 = hart0 M, 1 = hart0 S, ...).
-const CTX: usize = 0;
 
+#[inline(always)]
+fn va(off: usize) -> usize { crate::arch::riscv64::paging::pa_to_va((PLIC_BASE + off) as u64) as usize }
 #[inline]
-fn priority_base() -> usize { PLIC_BASE }
+fn priority_addr(src: u32) -> usize { va(4 * src as usize) }
+/// Enable bits for hart `core`'s S-mode context (context 2*core + 1).
 #[inline]
-fn enable_base(core: usize) -> usize { PLIC_BASE + 0x2000 + 0x80 * (core & 7) + 0x20 * (CTX & 1) }
+fn enable_base(core: usize) -> usize { va(0x2000 + 0x80 * (2 * (core & 7) + 1)) }
 #[inline]
-fn threshold_addr(core: usize) -> usize { PLIC_BASE + 0x20_0000 + 0x1000 * (2 * (core & 7) + (CTX & 1)) }
+fn threshold_addr(core: usize) -> usize { va(0x20_0000 + 0x1000 * (2 * (core & 7) + 1)) }
 #[inline]
 fn claim_addr(core: usize) -> usize { threshold_addr(core) + 4 }
 
-/// Enable source `src` for the given hart's M-mode context (priority 1,
+/// Enable source `src` for the given hart's S-mode context (priority 1,
 /// threshold 0 so any pending source is delivered).
 pub fn route_on(core: usize, src: u32) -> bool {
     if src == 0 || src >= 1024 { return false; }
     unsafe {
-        let prio = core::ptr::read_volatile((priority_base() + 4 * src as usize) as *const u32);
+        let pa = priority_addr(src);
+        let prio = core::ptr::read_volatile(pa as *const u32);
         if prio == 0 {
-            core::ptr::write_volatile((priority_base() + 4 * src as usize) as *mut u32, 1);
+            core::ptr::write_volatile(pa as *mut u32, 1);
         }
         let eb = enable_base(core) as *mut u32;
         let word = (src / 32) as usize;
@@ -34,8 +37,8 @@ pub fn route_on(core: usize, src: u32) -> bool {
         let cur = core::ptr::read_volatile(eb.add(word));
         core::ptr::write_volatile(eb.add(word), cur | bit);
         core::ptr::write_volatile(threshold_addr(core) as *mut u32, 0);
-        // Machine external interrupt enable (mie.MEIE = bit 11).
-        core::arch::asm!("csrs mie, {}", in(reg) (1u64 << 11), options(nomem, nostack));
+        // Supervisor external interrupt enable (sie.SEIE = bit 9).
+        core::arch::asm!("csrs sie, {}", in(reg) (1u64 << 9), options(nomem, nostack));
         core::arch::asm!("fence iorw, iorw", options(nomem, nostack));
     }
     true
@@ -59,11 +62,8 @@ pub fn complete(src: u32) {
     unsafe { core::ptr::write_volatile(claim_addr(c) as *mut u32, src) }
 }
 
-
 /// Configure the PLIC trigger type for `src`: QEMU's PLIC has fixed
-/// level-triggered behaviour; the register at 0x1000 + 4*src (trigger type) is
-/// only present in the PLIC spec v1.0.0 draft and is ignored by QEMU. Keep the
-/// call as the seL4 `setIRQTrigger` hook so the invocation behaves consistently.
+/// level-triggered behaviour; keep the call as the seL4 `setIRQTrigger` hook.
 pub fn set_trigger(src: u32, _edge: bool) -> bool {
     if src == 0 || src >= 1024 { return false; }
     true

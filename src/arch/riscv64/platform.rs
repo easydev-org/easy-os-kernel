@@ -14,7 +14,8 @@ pub fn slot_count() -> usize { unsafe { *NSLOTS.get() } }
 
 pub fn scan_virtio() {
     unsafe {
-        let dtb = *DTB.get(); if dtb == 0 { return; }
+        let dtb_pa = *DTB.get(); if dtb_pa == 0 { return; }
+        let dtb = crate::arch::riscv64::paging::pa_to_va(dtb_pa as u64) as usize;
         let base = dtb as *const u8;
         let be32 = |p: *const u8| u32::from_be_bytes([*p, *p.add(1), *p.add(2), *p.add(3)]);
         if be32(base) != 0xd00d_feed { return; }
@@ -70,12 +71,13 @@ pub fn slot_irq(i: u64) -> Option<u32> {
 /// Boot DTB physical address and total size (seL4 BootInfo FDT chunk).
 pub fn dtb_info() -> Option<(u64, u64)> {
     unsafe {
-        let dtb = *DTB.get();
-        if dtb == 0 { return None; }
+        let dtb_pa = *DTB.get();
+        if dtb_pa == 0 { return None; }
+        let dtb_va = crate::arch::riscv64::paging::pa_to_va(dtb_pa as u64) as usize;
         let be32 = |p: *const u8| u32::from_be_bytes([*p, *p.add(1), *p.add(2), *p.add(3)]);
-        if be32(dtb as *const u8) != 0xd00d_feed { return None; }
-        let total = be32((dtb as *const u8).add(4)) as u64;
-        Some((dtb as u64, total))
+        if be32(dtb_va as *const u8) != 0xd00d_feed { return None; }
+        let total = be32((dtb_va as *const u8).add(4)) as u64;
+        Some((dtb_pa as u64, total))
     }
 }
 

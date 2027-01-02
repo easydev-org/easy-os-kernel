@@ -34,8 +34,11 @@ fn be64(p: *const u8) -> u64 {
 /// Walk the DTB: count `cpu@N` nodes, record the GIC distributor/CPU/redistributor
 /// addresses, UART, RTC, PSCI method and memory bank. Returns the CPU count.
 pub fn parse_dtb(dtb: usize) -> usize {
+    // `dtb` is the physical address from the boot ABI; the kernel reads it
+    // through the direct map (pa_to_va).
+    let va = crate::arch::riscv64::paging::pa_to_va(dtb as u64) as usize;
     unsafe {
-        parse_dtb_inner(dtb)
+        parse_dtb_inner(va)
     }
 }
 

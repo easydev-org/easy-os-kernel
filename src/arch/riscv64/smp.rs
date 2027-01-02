@@ -10,10 +10,16 @@ pub static AP_STAGE: [Pad64<core::sync::atomic::AtomicU64>; MAX_CPUS] =
 pub static AP_GO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub static AP_READY_ANY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+extern "C" { static _kernel_stacks: u8; }
+
+/// Current core index. S-mode cannot read `mhartid`; the per-CPU kernel stacks
+/// are a contiguous array (64 KiB per core, see link.ld), so the core index is
+/// the stack pointer's offset into it.
 pub fn this_cpu() -> usize {
-    let id: u64;
-    unsafe { core::arch::asm!("csrr {}, mhartid", out(reg) id, options(nomem, nostack)) };
-    (id & 0xff) as usize
+    let sp: u64;
+    unsafe { core::arch::asm!("mv {}, sp", out(reg) sp, options(nomem, nostack)) };
+    let base = (&raw const _kernel_stacks) as u64;
+    (((sp.wrapping_sub(base)) >> 16) as usize) & 7
 }
 pub fn enable_lapic_timer_periodic(_vec: u32) { crate::arch::riscv64::timer::init(100); }
 pub fn enable_lapic_timer(_vec: u32) { crate::arch::riscv64::timer::init(100); }
@@ -30,48 +36,37 @@ pub struct ApStack(pub [u8; 32768]);
 #[used]
 pub static AP_STACKS: crate::sync::SyncCell<[ApStack; MAX_CPUS]> = crate::sync::SyncCell::new([const { ApStack([0u8; 32768]) }; MAX_CPUS]);
 
-/// TLB shootdown IPI = machine software interrupt (MSI), mcause
-/// 0x8000_0000_0000_0003. Delivered by writing CLINT MSIP bit 0 of the target
-/// hart (CLINT @ 0x0200_0000 + 4*hart).
-pub const CLINT: usize = 0x0200_0000;
-pub const MSI_CAUSE: u64 = 0x8000_0000_0000_0003;
+/// TLB shootdown IPI = supervisor software interrupt (scause
+/// 0x8000_0000_0000_0001), delivered through the SBI send_ipi call (the
+/// M-mode shim sets the target's CLINT MSIP and injects `mip.SSIP`).
+pub const MSI_CAUSE: u64 = 0x8000_0000_0000_0001;
 
-/// True once the CLINT IPI path is usable (set at boot on the BSP).
+/// True once the IPI path is usable (set at boot).
 pub static IPI_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 pub fn init_ipi() {
-    // Enable machine software interrupt (mie.MSIE = bit 3) and mark ready.
-    unsafe { core::arch::asm!("csrs mie, {}", in(reg) (1u64 << 3), options(nomem, nostack)); }
+    // Enable supervisor software interrupt (sie.SSIE = bit 1) and mark ready.
+    unsafe { core::arch::asm!("csrs sie, {}", in(reg) (1u64 << 1), options(nomem, nostack)); }
     IPI_READY.store(true, core::sync::atomic::Ordering::SeqCst);
 }
 
 pub fn send_tlb_shootdown(core: usize) {
     if !IPI_READY.load(core::sync::atomic::Ordering::Relaxed) { return; }
     if core >= MAX_CPUS { return; }
-    if crate::arch::riscv64::sbi::available() {
-        // SBI send_ipi(hart_mask, hart_mask_base): bit `core` of the mask.
-        crate::arch::riscv64::sbi::send_ipi(1u64 << (core & 63), 0);
-        return;
-    }
-    unsafe {
-        core::ptr::write_volatile((CLINT + 4 * core) as *mut u32, 1);
-    }
+    // SBI send_ipi(hart_mask, hart_mask_base): bit `core` of the mask.
+    crate::arch::riscv64::sbi::send_ipi(1u64 << (core & 63), 0);
 }
 
-/// Send a reschedule IPI (machine software interrupt) to `core`.
+/// Send a reschedule IPI to `core`.
 pub fn send_resched_ipi(core: usize) {
     if !IPI_READY.load(core::sync::atomic::Ordering::Relaxed) { return; }
     if core >= MAX_CPUS { return; }
-    if crate::arch::riscv64::sbi::available() {
-        crate::arch::riscv64::sbi::send_ipi(1u64 << (core & 63), 0);
-        return;
-    }
-    unsafe { core::ptr::write_volatile((CLINT + 4 * core) as *mut u32, 1); }
+    crate::arch::riscv64::sbi::send_ipi(1u64 << (core & 63), 0);
 }
 
 pub fn clear_ipi() {
-    let c = crate::arch::riscv64::smp::this_cpu();
-    unsafe { core::ptr::write_volatile((CLINT + 4 * c) as *mut u32, 0); }
+    // Clear the pending supervisor software interrupt (sip.SSIP = bit 1).
+    unsafe { core::arch::asm!("csrc sip, {}", in(reg) (1u64 << 1), options(nomem, nostack)); }
 }
 
 /// Flush this hart's TLB for the current address space (called from the MSI

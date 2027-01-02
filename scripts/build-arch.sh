@@ -21,7 +21,7 @@ case "$ARCH" in
   riscv64)
     rustc --edition 2021 --target riscv64gc-unknown-none-elf \
       -C opt-level=2 -C panic=abort -C relocation-model=static \
-      -C link-arg=-Tsrc/arch/riscv64/link.ld -C link-arg=-nostdlib \
+      -C link-arg=-Tsrc/arch/riscv64/mini-rv.ld -C link-arg=-nostdlib \
       -o "$OUT" src/arch/riscv64/main.rs
     ;;
   *) echo "unknown arch: $ARCH" >&2; exit 2 ;;

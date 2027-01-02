@@ -14,17 +14,19 @@ pub const DTB_ADDR: usize = 0x8700_0000;
 static DTB: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(DTB_ADDR);
 pub fn set_dtb(a: usize) { DTB.store(a, core::sync::atomic::Ordering::Relaxed) }
 fn dtb_ptr() -> usize { DTB.load(core::sync::atomic::Ordering::Relaxed) }
+/// Kernel pointer to the boot DTB (via the direct map).
+fn dtb_va() -> usize { crate::arch::riscv64::paging::pa_to_va(dtb_ptr() as u64) as usize }
 
 fn be32(p: *const u8) -> u32 { unsafe { u32::from_be_bytes([*p,*p.add(1),*p.add(2),*p.add(3)]) } }
 
 pub fn for_each_ram<F: FnMut(u64, u64)>(_si: u64, mut f: F) -> usize {
-    let base = dtb_ptr() as *const u8;
+    let base = dtb_va() as *const u8;
     unsafe {
         if be32(base) != 0xd00d_feed { return 0; }
         let total = be32(base.add(4)) as usize;
         let off_rsv = be32(base.add(16)) as usize;
-        let off_struct = dtb_ptr() + off_rsv;
-        let end = dtb_ptr() + total;
+        let off_struct = dtb_va() + off_rsv;
+        let end = dtb_va() + total;
         let mut p = off_struct as *const u8;
         let mut node_is_mem = false; let mut count = 0usize;
         while (p as usize) < end {
@@ -54,15 +56,15 @@ pub fn for_each_ram<F: FnMut(u64, u64)>(_si: u64, mut f: F) -> usize {
 
 /// Boot cmdline from the DTB `/chosen/bootargs` property (empty if absent).
 pub fn cmdline(_si: u64) -> &'static [u8] {
-    let dtb = DTB_ADDR;
+    let dtb = crate::arch::riscv64::paging::pa_to_va(DTB_ADDR as u64) as usize;
     unsafe {
         let base = dtb as *const u8;
         if be32(base) != 0xd00d_feed { return &[]; }
         let total = be32(base.add(4)) as usize;
         let off_rsv = be32(base.add(16)) as usize;
-        let off_struct = dtb + off_rsv;
-        let off_strings = dtb + be32(base.add(12)) as usize;
-        let end = dtb + total;
+        let off_struct = crate::arch::riscv64::paging::pa_to_va(dtb as u64) as usize + off_rsv;
+        let off_strings = crate::arch::riscv64::paging::pa_to_va(dtb as u64) as usize + be32(base.add(12)) as usize;
+        let end = crate::arch::riscv64::paging::pa_to_va(dtb as u64) as usize + total;
         let mut p = off_struct as *const u8;
         let mut in_chosen = false;
         while (p as usize) < end {
@@ -93,14 +95,14 @@ pub fn cmdline(_si: u64) -> &'static [u8] {
 /// (seL4 platform TIMER_FREQUENCY, which comes from the same DTS property).
 /// Falls back to the QEMU virt 10 MHz timebase when the DTB/property is absent.
 pub fn timebase_hz() -> u64 {
-    let base = dtb_ptr() as *const u8;
+    let base = dtb_va() as *const u8;
     unsafe {
         if be32(base) != 0xd00d_feed { return 10_000_000; }
         let total = be32(base.add(4)) as usize;
         let off_rsv = be32(base.add(16)) as usize;
-        let off_struct = dtb_ptr() + off_rsv;
-        let off_strings = dtb_ptr() + be32(base.add(12)) as usize;
-        let end = dtb_ptr() + total;
+        let off_struct = dtb_va() + off_rsv;
+        let off_strings = dtb_va() + be32(base.add(12)) as usize;
+        let end = dtb_va() + total;
         let mut p = off_struct as *const u8;
         let mut found = 0u64;
         while (p as usize) < end {
@@ -131,14 +133,14 @@ pub fn module(_si: u64, i: usize) -> Option<(u64, u64)> {
     chosen_initrd().map(|(a,b)| (a, b-a))
 }
 pub fn chosen_initrd() -> Option<(u64, u64)> {
-    let base = dtb_ptr() as *const u8;
+    let base = dtb_va() as *const u8;
     unsafe {
         if be32(base) != 0xd00d_feed { return None; }
         let total = be32(base.add(4)) as usize;
         let off_rsv = be32(base.add(16)) as usize;
-        let off_struct = dtb_ptr() + off_rsv;
-        let off_strings = dtb_ptr() + be32(base.add(12)) as usize;
-        let end = dtb_ptr() + total;
+        let off_struct = dtb_va() + off_rsv;
+        let off_strings = dtb_va() + be32(base.add(12)) as usize;
+        let end = dtb_va() + total;
         let mut p = off_struct as *const u8;
         let mut in_chosen = false; let mut start=None; let mut stop=None;
         while (p as usize) < end {

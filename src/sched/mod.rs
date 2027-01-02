@@ -23,7 +23,7 @@ unsafe fn arch_idle() {
 unsafe fn arch_idle_irq() {
     #[cfg(target_arch = "x86_64")] core::arch::asm!("sti; hlt", options(nomem, nostack));
     #[cfg(target_arch = "aarch64")] { core::arch::asm!("msr daifclr, #0xf", "wfe", options(nomem, nostack)); }
-    #[cfg(target_arch = "riscv64")] { core::arch::asm!("csrsi mstatus, 8", "wfi", options(nomem, nostack)); }
+    #[cfg(target_arch = "riscv64")] { core::arch::asm!("csrsi sstatus, 2", "wfi", options(nomem, nostack)); }
 }
 
 /// Soft sanity bound only (tids are `usize`; the task table grows on demand
@@ -1719,14 +1719,28 @@ pub fn stall_and_shootdown_vspace(root: u64) {
 /// is not cleared on switch-out; stale bits are cleared by `invalidateLocalASID`
 /// after a shootdown when the core is no longer running this VSpace.
 fn live_vspace_mask(root: u64, me: usize) -> u32 {
-    let bm = crate::object::vspace_tlbbitmap(root);
-    let mut eff = 0u32;
-    for c in 0..MAX_CORES {
-        if c == me { continue; }
-        if bm & (1u64 << c) == 0 { continue; }
-        eff |= 1u32 << c;
+    #[cfg(target_arch = "riscv64")]
+    {
+        // Sv39 roots have no spare metadata slot for a TLB bitmap: scan the
+        // per-core cached VSpace root instead.
+        let mut eff = 0u32;
+        for c in 0..MAX_CORES {
+            if c == me { continue; }
+            if CORE[c].cr3_root.load(Ordering::Relaxed) == root { eff |= 1u32 << c; }
+        }
+        return eff;
     }
-    eff
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let bm = crate::object::vspace_tlbbitmap(root);
+        let mut eff = 0u32;
+        for c in 0..MAX_CORES {
+            if c == me { continue; }
+            if bm & (1u64 << c) == 0 { continue; }
+            eff |= 1u32 << c;
+        }
+        eff
+    }
 }
 
 pub fn shootdown_vspace_sync(root: u64, pcid: u16) {
