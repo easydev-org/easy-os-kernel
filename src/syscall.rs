@@ -1711,6 +1711,24 @@ pub fn finalise_cap(cap: Cap, is_final: bool) {
                 let _ = object::destroy_by_kind(id, kind);
             }
         }
+        ObjKind::EptPml4(id) => {
+            // seL4 Arch_finaliseCap(ept_pml4_cap): deleteEPTASID(asid, ept)
+            // with the cap's own mapped ASID (the ASID map stores the root
+            // pointer, so no per-object side state is needed).
+            if is_final {
+                let asid = cap.ept_mapped_asid();
+                if asid != 0 { object::delete_ept_asid(asid, id); }
+                let _ = object::destroy_by_kind(id, kind);
+            }
+        }
+        ObjKind::EptPdpt(id) | ObjKind::EptPd(id) | ObjKind::EptPt(id) => {
+            // seL4 Arch_finaliseCap(ept_pdpt/pd/pt_cap): unmap from the parent
+            // EPT (finalise_mapping), then clear the table page.
+            if is_final {
+                finalise_mapping(cap);
+                let _ = object::destroy_by_kind(id, kind);
+            }
+        }
         ObjKind::IOSpace(id) => {
             // seL4 finaliseCap(io_space_cap): unmapVTDContextEntry on final
             // delete. The global VT-d root/context tables stay kernel state.
@@ -3079,8 +3097,10 @@ fn decode_asid_pool_invocation(a: &Args, pool_id: u64) -> Result<(), u64> {
         error::set_failed_lookup(false, error::LookupFault::invalid_root());
         return Err(SE_FAILED_LOOKUP);
     }
+    // seL4 performASIDPoolInvocation: the ASID map stores the root pointer
+    // (capPML4BasePtr / capVSpaceBasePtr) — a kernel pointer, not a paddr.
     let _root = if is_ept {
-        object::ept_pml4_pa(vs_id).ok_or(SE_INVALID_CAPABILITY)?
+        vs_id
     } else {
         object::vspace_root(vs_id).ok_or(SE_INVALID_CAPABILITY)?
     };
@@ -3088,7 +3108,6 @@ fn decode_asid_pool_invocation(a: &Args, pool_id: u64) -> Result<(), u64> {
     let asid = match object::asid_pool_alloc(pool_id) { Some(a) => a, None => return Err(SE_DELETE_FIRST) };
     if is_ept {
         object::asid_map_set(asid, object::ASID_MAP_EPT, _root);
-        object::ept_set_asid(vs_id, asid);
     } else {
         object::vspace_set_asid(vs_id, asid);
         object::vspace_assign_pool(_root, pool_id, asid);
@@ -3442,8 +3461,15 @@ fn decode_frame_invocation(
                 ObjKind::EptPml4(id) => id,
                 _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
             };
-            let ept_asid_raw = extra.caps[0].ept_mapped_asid();
-            let ept_asid = if ept_asid_raw != 0 { ept_asid_raw } else { ept_id & 0xffff };
+            // seL4 decodeX86EPTPageMap: the EPT PML4 cap must be mapped (ASID
+            // assigned) and findEPTForASID(asid) must resolve to this root.
+            if !extra.caps[0].mapped() || extra.caps[0].map_type() != crate::cap::MAP_EPT {
+                error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY);
+            }
+            let ept_asid = extra.caps[0].ept_mapped_asid();
+            if ept_asid == 0 || object::ept_pml4_by_asid(ept_asid) != ept_id {
+                error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY);
+            }
             let root = ept_id;
             let size = frame_sz;
             let phys = crate::arch::va_to_pa(frame_id);
@@ -4253,8 +4279,15 @@ fn decode_ept_invocation(a: &Args, cap: Cap, slot: cspace::SlotRef, length: u64)
                     ObjKind::EptPml4(id) => id,
                     _ => { error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY); }
                 };
-                let ept_asid_raw = a.extra.caps[0].ept_mapped_asid();
-                let ept_asid = if ept_asid_raw != 0 { ept_asid_raw } else { pml4_id & 0xffff };
+                // seL4 decodeX86EPTPDPT/PD/PTInvocation: the parent EPT PML4
+                // cap must be mapped (ASID assigned) and resolve via the ASID map.
+                if !a.extra.caps[0].mapped() || a.extra.caps[0].map_type() != crate::cap::MAP_EPT {
+                    error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY);
+                }
+                let ept_asid = a.extra.caps[0].ept_mapped_asid();
+                if ept_asid == 0 || object::ept_pml4_by_asid(ept_asid) != pml4_id {
+                    error::set_invalid_capability(1); return Err(SE_INVALID_CAPABILITY);
+                }
                 let root = pml4_id;
                 // seL4 decodeX86EPTInvocation dispatches on the invocation
                 // label; a label/table kind mismatch is IllegalOperation.

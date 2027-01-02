@@ -1415,8 +1415,10 @@ pub fn vcpu_tcb(vcpu_id: u64) -> u64 {
 }
 
 /// Phys address of an EPT PML4 object page (seL4 cap_ept_pml4_cap base ptr).
+/// The caller holds an `EptPml4` cap (the cap kind already names the object);
+/// the object pointer is the page pptr, converted at the hardware boundary.
 pub fn ept_pml4_pa(id: u64) -> Option<u64> {
-    if crate::object::ept_kind_of(id) == Some(crate::object::EptKind::Pml4) { Some(crate::arch::va_to_pa(id)) } else { None }
+    if id == 0 { None } else { Some(crate::arch::va_to_pa(id)) }
 }
 
 /// Phys address of a VCPU object's bound TCB? helper for task lookup.
@@ -1474,15 +1476,10 @@ pub fn iospace_root(id: u64) -> Option<u64> {
     if crate::object::iospace_is_live(id) { Some(id) } else { None }
 }
 
-/// True when `pa` (a physical page address derived from an EPT entry) is the
-/// backing page of a live explicit EPT table object. The EPT registry is keyed
-/// by the object id (kernel pointer), so convert here (seL4 paddr→pptr).
-pub fn ept_table_is_object(pa: u64) -> bool {
-    crate::object::ept_table_is_object_raw(crate::arch::pa_to_va(pa))
-}
-
+/// Phys address of an explicit EPT table object (EptPdpt/EptPd/EptPt cap).
+/// The cap kind identifies the object; `id` is the page pptr.
 pub fn ept_table_pa(id: u64) -> Option<u64> {
-    if crate::object::ept_kind_of(id).is_some() { Some(crate::arch::va_to_pa(id)) } else { None }
+    if id == 0 { None } else { Some(crate::arch::va_to_pa(id)) }
 }
 
 /// Clear pending IPC state on an unbound TCB (seL4 suspend/cancelIPC).
@@ -1596,39 +1593,27 @@ pub fn mapped_vs_id(cap: &crate::cap::Cap) -> u64 {
     }
 }
 
-/// EPT PML4 object id whose assigned ASID equals `asid` (seL4
-/// findEPTForASID: walk the ASID map asid_map_ept -> ept_root).
+/// seL4 `findEPTForASID`: look up the ASID in the ASID map; a slot of type
+/// `asid_map_ept` yields the EPT root pointer (stored as a kernel pointer by
+/// `performASIDPoolInvocation`). No registry scan.
 pub fn ept_pml4_by_asid(asid: u64) -> u64 {
     if asid == 0 { return 0; }
-    let mut found = 0u64;
-    crate::object::ept_for_each(|pa, kind| {
-        if found == 0 && kind == crate::object::EptKind::Pml4
-            && crate::object::vspace::root_meta_get(pa, crate::object::vspace::VS_META_ASID) == asid
-        {
-            found = pa;
-        }
-    });
-    found
+    let (ty, root) = asid_map_entry(asid);
+    if ty == ASID_MAP_EPT { root } else { 0 }
 }
 
-/// Resolve an EPT cap payload value to the EPT PML4 object id: first as an
-/// ASID (seL4 `asid_map_ept`), otherwise as the low 16 bits of the object id
-/// (easyos compatibility for caps that were never ASID-assigned).
-pub fn ept_pml4_by_ref(v: u64) -> u64 {
-    let by_asid = ept_pml4_by_asid(v);
-    if by_asid != 0 { return by_asid; }
-    let mut found = 0u64;
-    crate::object::ept_for_each(|pa, kind| {
-        if found == 0 && kind == crate::object::EptKind::Pml4 && (pa & 0xffff) == (v & 0xffff) {
-            found = pa;
-        }
-    });
-    found
+/// Resolve a capability's mapped ASID to the EPT PML4 object pointer
+/// (seL4 `findEPTForASID(capPML4MappedASID)`).
+pub fn ept_pml4_by_ref(asid: u64) -> u64 {
+    ept_pml4_by_asid(asid)
 }
 
-/// Assign the ASID to an EPT PML4 object (performASIDPoolInvocation for EPT).
-pub fn ept_set_asid(id: u64, asid: u64) {
-    if crate::object::ept_kind_of(id) == Some(crate::object::EptKind::Pml4) {
-        crate::object::vspace::root_meta_set(id, crate::object::vspace::VS_META_ASID, asid);
+/// seL4 `deleteEPTASID(asid, ept)`: clear the ASID slot only when it still
+/// maps this EPT root (type == asid_map_ept and stored root equals `root`).
+pub fn delete_ept_asid(asid: u64, root: u64) {
+    if asid == 0 || root == 0 { return; }
+    let (ty, r) = asid_map_entry(asid);
+    if ty == ASID_MAP_EPT && r == root {
+        asid_pool_free(asid);
     }
 }

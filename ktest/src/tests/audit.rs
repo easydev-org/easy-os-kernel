@@ -245,6 +245,8 @@ pub(crate) unsafe fn run() {
         check(!is_err(ept), "audit_d25_ept_create");
         let pdpt = retype(ut2, OT_X86_EPT_PDPT, 12, 1);
         check(!is_err(pdpt), "audit_d25_pdpt_create");
+        let r = invoke_caps(ASID_POOL_SLOT, al::ASID_POOL_ASSIGN, &[], &[ept]);
+        check(r == 0, "audit_d25_ept_asid");
         let r = invoke_caps(pdpt, al::X86_EPTPDPT_MAP, &[1u64 << 39, 0], &[ept]);
         check(r == 0, "audit_d25_pdpt_map");
         // Delete the PML4 cap: must not free/reuse the explicit PDPT page.
@@ -257,6 +259,8 @@ pub(crate) unsafe fn run() {
         check(!is_err(ept2), "audit_d25_ept2_create");
         let pdpt2 = retype(ut2, OT_X86_EPT_PDPT, 12, 1);
         check(!is_err(pdpt2), "audit_d25_pdpt2_create");
+        let r = invoke_caps(ASID_POOL_SLOT, al::ASID_POOL_ASSIGN, &[], &[ept2]);
+        check(r == 0, "audit_d25_ept2_asid");
         let r = invoke_caps(pdpt2, al::X86_EPTPDPT_MAP, &[1u64 << 39, 0], &[ept2]);
         check(r == 0, "audit_d25_pdpt2_map");
         let _ = cap_delete(pdpt2);
@@ -271,6 +275,8 @@ pub(crate) unsafe fn run() {
         check(!is_err(ept), "audit_d24_ept_create");
         let pdpt = retype(ut2, OT_X86_EPT_PDPT, 12, 1);
         check(!is_err(pdpt), "audit_d24_pdpt_create");
+        let r = invoke_caps(ASID_POOL_SLOT, al::ASID_POOL_ASSIGN, &[], &[ept]);
+        check(r == 0, "audit_d24_ept_asid");
         let r = invoke_caps(pdpt, al::X86_EPTPDPT_MAP, &[(1u64 << 39) + 0x1234, 0], &[ept]);
         check(r == 0, "audit_d24_ept_map_unaligned_ok");
         let _ = cap_delete(pdpt);

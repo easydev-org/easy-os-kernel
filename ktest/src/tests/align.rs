@@ -200,4 +200,51 @@ pub(crate) unsafe fn run() {
     let r = asid_pool_assign(vs_c);
     check(r == 0, "align_asid_reuse_after_delete");
     let _ = cap_delete(vs_c);
+
+    // ---- 3) EPT objects are self-describing (seL4 object model) ----
+    // No global EPT registry: the capability kind names the object
+    // (EptPml4/EptPdpt/EptPd/EptPt), the ASID map (asid_map_ept) resolves
+    // the EPT root for an ASID, and the root pointer is the object page.
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::harness::al;
+        let ut = boot_untyped();
+        let ept = retype(ut, OT_X86_EPT_PML4, 12, 1);
+        check(!is_err(ept), "align_ept_pml4_create");
+        let pdpt = retype(ut, OT_X86_EPT_PDPT, 12, 1);
+        check(!is_err(pdpt), "align_ept_pdpt_create");
+        if !is_err(ept) && !is_err(pdpt) {
+            // seL4 decodeX86EPTPDPTMap: an EPT PML4 without an assigned ASID
+            // (findEPTForASID fails) is InvalidCapability(1).
+            let r = invoke_caps(pdpt, al::X86_EPTPDPT_MAP, &[1u64 << 39, 0], &[ept]);
+            check(r == SE_INVALID_CAPABILITY, "align_ept_map_requires_asid");
+            // ASIDPoolAssign installs asid_map_ept(root pptr) and writes the
+            // mapped cap back (capPML4MappedASID).
+            let r = asid_pool_assign(ept);
+            check(r == 0, "align_ept_asid_assign");
+            let r = invoke_caps(pdpt, al::X86_EPTPDPT_MAP, &[1u64 << 39, 0], &[ept]);
+            check(r == 0, "align_ept_pdpt_map_after_asid");
+            // findEPTForASID resolves the same root for the EPT frame map
+            // (X86_PageMapEPT uses the extra EPT PML4 cap's mapped ASID).
+            let fr = retype(ut, OT_PAGE, 12, 1);
+            check(!is_err(fr), "align_ept_frame_create");
+            if !is_err(fr) {
+                let r = invoke_caps(fr, al::X86_PAGE_MAP_EPT, &[0x1000u64, R_READWRITE, 0], &[ept]);
+                check(r == 0, "align_ept_frame_map");
+            }
+            // Deleting the EPT PML4 cap runs deleteEPTASID(asid, root): the
+            // ASID slot is freed, so a fresh EPT PML4 can be assigned an ASID
+            // (and the explicit PDPT page is not freed: it is untyped memory).
+            let r = cap_delete(ept);
+            check(r == 0, "align_ept_delete");
+            let ept2 = retype(ut, OT_X86_EPT_PML4, 12, 1);
+            check(!is_err(ept2), "align_ept2_create");
+            if !is_err(ept2) {
+                let r = asid_pool_assign(ept2);
+                check(r == 0, "align_ept_asid_reuse_after_delete");
+                let _ = cap_delete(ept2);
+            }
+            let _ = cap_delete(pdpt);
+        }
+    }
 }

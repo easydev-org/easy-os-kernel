@@ -247,6 +247,39 @@ pub fn destroy_by_kind(id: u64, kind: crate::cap::ObjKind) -> usize {
             let _bkl = crate::sync::BKL.lock();
             destroy_registry(id)
         }
+        // seL4 finaliseCap(ept_* / io_page_table): the object page belongs to
+        // the capability; clear it and release kernel state. No registry.
+        ObjKind::IoPageTable(_) => {
+            let _bkl = crate::sync::BKL.lock();
+            unsafe { core::ptr::write_bytes(id as *mut u8, 0, 4096) };
+            0
+        }
+        ObjKind::EptPml4(_) => {
+            // seL4 deleteEPTASID is handled by the caller (finalise_cap has
+            // the cap's mapped ASID); here: release implicit lower tables,
+            // drop TCB/VCPU references and clear the root page's children.
+            let _bkl = crate::sync::BKL.lock();
+            crate::vmm::ept_destroy_children(id);
+            for k in crate::object::live_entry_addrs() {
+                if (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb {
+                    let tcb = crate::object::obj_id_at(k);
+                    if tcb_vcpu_ept(tcb) == id { tcb_set_vcpu_ept(tcb, 0); }
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            for k in crate::object::live_entry_addrs() {
+                if (*objs())[k].live && (*objs())[k].ty == ObjType::Vcpu {
+                    let h = (*objs())[k].frame;
+                    if h != 0 && crate::vmm::eptp_root_pa(h) == Some(crate::arch::va_to_pa(id)) { crate::vmm::clear_eptp(h); }
+                }
+            }
+            0
+        }
+        ObjKind::EptPdpt(_) | ObjKind::EptPd(_) | ObjKind::EptPt(_) => {
+            let _bkl = crate::sync::BKL.lock();
+            unsafe { core::ptr::write_bytes(id as *mut u8, 0, 4096) };
+            0
+        }
         _ => destroy(id),
     }
 }
@@ -394,40 +427,6 @@ fn destroy_registry(id: u64) -> usize {
             }
         }
         crate::object::ioport_set_range(first, last, false);
-        return 0;
-    }
-    if crate::object::iopt_unregister(id) {
-        unsafe { core::ptr::write_bytes(id as *mut u8, 0, 4096) };
-        return 0;
-    }
-    if let Some(kind) = crate::object::ept_unregister(id) {
-        if kind == crate::object::EptKind::Pml4 {
-            let ept_asid = crate::object::vspace::root_meta_get(id, crate::object::vspace::VS_META_ASID);
-            if ept_asid != 0 {
-                // seL4 deleteASID(asid, vspace) requires matching root.
-                let (ty, root) = crate::object::asid_map_entry(ept_asid);
-                if ty == crate::object::ASID_MAP_EPT && root == id {
-                    crate::object::asid_pool_free(ept_asid);
-                }
-                crate::object::vspace::root_meta_set(id, crate::object::vspace::VS_META_ASID, 0);
-            }
-            crate::vmm::ept_destroy_children(id);
-            for k in crate::object::live_entry_addrs() {
-                if (*objs())[k].live && (*objs())[k].ty == ObjType::Tcb {
-                    let tcb = crate::object::obj_id_at(k);
-                    if tcb_vcpu_ept(tcb) == id { tcb_set_vcpu_ept(tcb, 0); }
-                }
-            }
-            #[cfg(target_arch = "x86_64")]
-            for k in crate::object::live_entry_addrs() {
-                if (*objs())[k].live && (*objs())[k].ty == ObjType::Vcpu {
-                    let h = (*objs())[k].frame;
-                    if h != 0 && crate::vmm::eptp_root_pa(h) == Some(crate::arch::va_to_pa(id)) { crate::vmm::clear_eptp(h); }
-                }
-            }
-        } else {
-            unsafe { core::ptr::write_bytes(id as *mut u8, 0, 4096) };
-        }
         return 0;
     }
     if let Some(freeable) = crate::object::asid_pool_unregister_obj(id) {

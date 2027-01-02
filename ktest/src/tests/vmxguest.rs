@@ -66,6 +66,9 @@ pub(crate) unsafe fn run() {
     w64(gva, 0, 0x3);
     let _ = invoke0(pages[4], page_unmap_label());
     // EPT: code page at GPA 0 (guest RIP 0), page tables identity at their PAs.
+    // seL4: the EPT PML4 must be ASID-assigned before mapping frames into it.
+    let r = invoke_caps(ASID_POOL_SLOT, ASID_POOL_ASSIGN, &[], &[ept]);
+    check(r == 0, "vmxguest_asid_assign");
     if invoke_caps(pages[0], X86_PAGE_MAP_EPT, &[0, R_READWRITE | 4, 0], &[ept]) != 0 {
         check(false, "vmxguest_ept_map"); return;
     }
@@ -76,9 +79,7 @@ pub(crate) unsafe fn run() {
     }
     check(true, "vmxguest_ept_map");
 
-    // EPT ASID assign + TCB_SetEPTRoot on the TCB that runs the guest.
-    let r = invoke_caps(ASID_POOL_SLOT, ASID_POOL_ASSIGN, &[], &[ept]);
-    check(r == 0, "vmxguest_asid_assign");
+    // TCB_SetEPTRoot on the TCB that runs the guest.
     let r = invoke_caps(SELF_TCB, X86_TCB_SET_EPT_ROOT, &[], &[ept]);
     check(r == 0, "vmxguest_tcb_set_ept_root");
 

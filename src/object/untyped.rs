@@ -144,34 +144,17 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                     let id = ep;
                     return Some((id, ObjKind::Vcpu(id)));
                 }
-                OT_X86_EPT_PML4 => {
-                    // seL4 Arch_createObject(seL4_X86_EPTPML4Object): the EPT
-                    // PML4 table page is the object's own untyped memory (already
-                    // zeroed by Untyped_Retype), not a PMM allocation.
-                    if !crate::object::ept_register(base, crate::object::EptKind::Pml4) { return None; }
-                    let id = base;
-                    return Some((id, ObjKind::EptPml4(id)));
-                }
-                OT_X86_EPT_PDPT => {
-                    if !crate::object::ept_register(base, crate::object::EptKind::Pdpt) { return None; }
-                    let id = base;
-                    return Some((id, ObjKind::EptPdpt(id)));
-                }
-                OT_X86_EPT_PD => {
-                    if !crate::object::ept_register(base, crate::object::EptKind::Pd) { return None; }
-                    let id = base;
-                    return Some((id, ObjKind::EptPd(id)));
-                }
-                OT_X86_EPT_PT => {
-                    if !crate::object::ept_register(base, crate::object::EptKind::Pt) { return None; }
-                    let id = base;
-                    return Some((id, ObjKind::EptPt(id)));
-                }
-                OT_X86_IO_PAGE_TABLE => {
-                    if !crate::object::iopt_register(base) { return None; }
-                    let id = base;
-                    return Some((id, ObjKind::IoPageTable(id)));
-                }
+                // seL4 Arch_createObject: EPT table / I/O page-table objects
+                // are the untyped page itself (already zeroed by Untyped_Retype).
+                // The object pointer is the page pptr; the capability kind
+                // (EptPml4/EptPdpt/EptPd/EptPt/IoPageTable) carries the type
+                // and the object is found via the ASID map (findEPTForASID) —
+                // no kernel-global registry (seL4 object model).
+                OT_X86_EPT_PML4 => return Some((base, ObjKind::EptPml4(base))),
+                OT_X86_EPT_PDPT => return Some((base, ObjKind::EptPdpt(base))),
+                OT_X86_EPT_PD => return Some((base, ObjKind::EptPd(base))),
+                OT_X86_EPT_PT => return Some((base, ObjKind::EptPt(base))),
+                OT_X86_IO_PAGE_TABLE => return Some((base, ObjKind::IoPageTable(base))),
                 _ => {}
             }
             #[cfg(target_arch = "aarch64")]
@@ -203,9 +186,8 @@ pub fn retype_one(new_type: u64, base: u64, user_size: u64, device: bool) -> Opt
                     // analogue) as a first-class object; seL4 aarch64 has no
                     // such object type (strict mode rejects the retype).
                     if !crate::extension::arm_stage2::object_enabled() { return None; }
-                    if !crate::object::ept_register(base, crate::object::EptKind::Pml4) { return None; }
-                    let id = base;
-                    return Some((id, ObjKind::EptPml4(id)));
+                    // stage-2 root: object pointer is the page itself.
+                    return Some((base, ObjKind::EptPml4(base)));
                 }
                 OT_ARM_VCPU => {
                     // seL4 Arch_createObject(seL4_ARM_VCPUObject): the VCPU state

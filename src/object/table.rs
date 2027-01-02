@@ -439,67 +439,6 @@ pub(crate) fn entry_from_untyped(e: &Entry) -> bool {
 // object id is the page address (or a tagged registry id) and no Entry-pool
 // record is allocated.
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum EptKind { Pml4, Pdpt, Pd, Pt }
-
-#[derive(Clone, Copy)]
-struct EptReg { pa: u64, kind: EptKind }
-static EPTS: SyncCell<Option<alloc::vec::Vec<EptReg>>> = SyncCell::new(None);
-fn epts() -> &'static mut alloc::vec::Vec<EptReg> {
-    unsafe {
-        if (*EPTS.get()).is_none() { *EPTS.get() = Some(alloc::vec::Vec::new()); }
-        (*EPTS.get()).as_mut().unwrap()
-    }
-}
-pub fn ept_register(pa: u64, kind: EptKind) -> bool {
-    if pa == 0 { return false; }
-    let v = epts();
-    for r in v.iter_mut() {
-        if r.pa == pa { r.kind = kind; return true; }
-    }
-    if v.try_reserve(1).is_err() { return false; }
-    v.push(EptReg { pa, kind });
-    true
-}
-pub fn ept_unregister(pa: u64) -> Option<EptKind> {
-    let v = epts();
-    if let Some(pos) = v.iter().position(|r| r.pa == pa) {
-        return Some(v.swap_remove(pos).kind);
-    }
-    None
-}
-pub fn ept_kind_of(pa: u64) -> Option<EptKind> {
-    epts().iter().find(|r| r.pa == pa).map(|r| r.kind)
-}
-pub fn ept_for_each(mut f: impl FnMut(u64, EptKind)) {
-    for r in epts().iter() { f(r.pa, r.kind); }
-}
-pub fn ept_table_is_object_raw(pa: u64) -> bool {
-    matches!(ept_kind_of(pa), Some(EptKind::Pdpt) | Some(EptKind::Pd) | Some(EptKind::Pt))
-}
-
-static IOPTS: SyncCell<Option<alloc::vec::Vec<u64>>> = SyncCell::new(None);
-fn iopts() -> &'static mut alloc::vec::Vec<u64> {
-    unsafe {
-        if (*IOPTS.get()).is_none() { *IOPTS.get() = Some(alloc::vec::Vec::new()); }
-        (*IOPTS.get()).as_mut().unwrap()
-    }
-}
-pub fn iopt_register(pa: u64) -> bool {
-    if pa == 0 { return false; }
-    let v = iopts();
-    if v.contains(&pa) { return true; }
-    if v.try_reserve(1).is_err() { return false; }
-    v.push(pa);
-    true
-}
-pub fn iopt_unregister(pa: u64) -> bool {
-    let v = iopts();
-    if let Some(pos) = v.iter().position(|&p| p == pa) { v.swap_remove(pos); return true; }
-    false
-}
-pub fn iopt_is_live(pa: u64) -> bool { iopts().contains(&pa) }
-
 struct IoportReg { id: u64, first: u64, last: u64 }
 static IOPORT_REGS: SyncCell<Option<alloc::vec::Vec<IoportReg>>> = SyncCell::new(None);
 static IOPORT_NEXT: SyncCell<u64> = SyncCell::new(0x8000_0000_0000_0000);
@@ -1449,9 +1388,6 @@ pub fn object_extent(id: u64) -> Option<(u64, u64)> {
     if asid_pool_is_live(id) { return Some((id, 1u64 << crate::abi::ASID_POOL_BITS)); }
     if let Some(r) = cnode_radix(id) {
         return Some((id, 1u64 << (r as u32 + crate::abi::SLOT_BITS)));
-    }
-    if ept_kind_of(id).is_some() || iopt_is_live(id) {
-        return Some((id, 4096));
     }
     let i = idx(id)?;
     let e = &(*objs())[i];

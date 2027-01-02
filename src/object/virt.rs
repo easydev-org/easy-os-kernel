@@ -111,9 +111,11 @@ pub fn pagetable_object_at(id: u64, level: u64) -> Option<u64> {
     create_pagetable_borrowed(id, level)
 }
 
-/// Backing page physical address of an IOPageTable object.
+/// Backing page physical address of an IOPageTable object. The caller holds
+/// an `IoPageTable` cap whose base pointer is `id` (seL4 cap_io_page_table_cap
+/// basePtr); the object is the page itself (no registry lookup).
 pub fn iopt_pa(id: u64) -> Option<u64> {
-    if crate::object::iopt_is_live(id) { Some(crate::arch::va_to_pa(id)) } else { None }
+    if id == 0 { None } else { Some(crate::arch::va_to_pa(id)) }
 }
 
 pub fn vcpu_read_reg(id: u64, field: u64) -> Option<u64> {

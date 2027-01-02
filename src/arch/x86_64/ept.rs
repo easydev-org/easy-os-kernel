@@ -69,13 +69,6 @@ pub fn invept(root: u64) {
 /// Allocate a zeroed EPT root (PML4) frame. Returns its physical address.
 pub fn create_root() -> Option<u64> { alloc_table().map(crate::arch::pa_to_va) }
 
-/// True if `pa` is the backing page of a live explicit EPT table object
-/// (EptPdpt/EptPd/EptPt). Such pages are owned and finalised by their own
-/// capability/object, not by the EPT PML4's finalise.
-fn table_owned_by_object(pa: u64) -> bool {
-    crate::object::ept_table_is_object(pa)
-}
-
 /// Free every lower EPT table reachable from `root` that was implicitly
 /// allocated by the kernel, leaving `root` itself intact (its page belongs to
 /// the EPT PML4 kernel object). Tables owned by explicit capability objects
@@ -102,9 +95,11 @@ fn release_level(table: u64, level: u32) {
             if pa != 0 { release_level(pa, level - 1); }
         }
     }
-    if !table_owned_by_object(table) {
-        pmm::free_frame(table);
-    }
+    // Explicit EPT table objects live in untyped memory handed to the root
+    // task (pmm::free_frame skips boot-untyped frames), so only implicitly
+    // allocated kernel tables are returned to the PMM — seL4 finalise of the
+    // PML4 never frees capability-owned table objects.
+    pmm::free_frame(table);
 }
 
 /// Free every EPT table reachable from `root`, including `root` itself.

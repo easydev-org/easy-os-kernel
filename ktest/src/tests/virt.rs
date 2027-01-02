@@ -176,6 +176,9 @@ pub(crate) unsafe fn run_vtx() {
     if is_err(ept) { return; }
     let ept_pa = retype(ut, OT_PAGE, 12, 1);
     check(!is_err(ept_pa), "vtx_ept_frame_retype");
+    // seL4 decodeX86EPTPageMap: the EPT PML4 must be mapped (ASID assigned).
+    let r = invoke_caps(ASID_POOL_SLOT, al::ASID_POOL_ASSIGN, &[], &[ept]);
+    check(r == 0, "vtx_ept_asid_assign");
     let gpa = 0x1000u64;
     let r = invoke_caps(ept_pa, X86_PAGE_MAP_EPT,
         &[gpa, R_READWRITE, 0], &[ept]);
@@ -254,11 +257,11 @@ pub(crate) unsafe fn run_vtx() {
 
         // 4) TCB_SetEPTRoot requires a mapped (ASID-assigned) EPT PML4 extra cap.
         // seL4: an EPT PML4 without an ASID (not assigned via ASIDPoolAssign)
-        // is rejected with InvalidCapability(1).
-        let r = invoke_caps(tcb, X86_TCB_SET_EPT_ROOT, &[], &[ept]);
+        // is rejected with IllegalOperation.
+        let ept_unm = retype(ut, OT_X86_EPT_PML4, 12, 1);
+        check(!is_err(ept_unm), "vtx_ept_unmapped_retype");
+        let r = invoke_caps(tcb, X86_TCB_SET_EPT_ROOT, &[], &[ept_unm]);
         check(r == SE_ILLEGAL_OPERATION, "vtx_tcb_set_ept_root_unmapped_rejected");
-        let r = invoke_caps(ASID_POOL_SLOT, al::ASID_POOL_ASSIGN, &[], &[ept]);
-        check(r == 0, "vtx_ept_asid_assign");
         let r = invoke_caps(tcb, X86_TCB_SET_EPT_ROOT, &[], &[ept]);
         if vtx_host { check(r == 0, "vtx_tcb_set_ept_root"); }
         else { check(r == SE_ILLEGAL_OPERATION || r == 0, "vtx_tcb_set_ept_root_no_vtx"); }
